@@ -23,8 +23,8 @@ type Make = dyn Fn(&str, &[&[u8]]) -> io::Result<Config> + Send + Sync;
 pub struct TlsPolicy {
     make: Option<Arc<Make>>,
     configured: Arc<async_lock::Mutex<Option<RootCertStore>>>,
-    /// The verifier can wait for disk or network.
-    blocks: bool,
+    /// Overrides what the configuration says about Extended Master Secret.
+    ems: Option<bool>,
 }
 impl fmt::Debug for TlsPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -52,16 +52,14 @@ impl TlsPolicy {
     /// the wait for it, not the lookup.
     #[cfg(feature = "system-trust")]
     pub fn with_system_trust(trust: straumr_tls::SystemTrust) -> Self {
-        let blocks = trust.blocks();
-        let policy = Self::custom(move |name, offer| {
+        Self::custom(move |name, offer| {
             Ok(Config::builder()
                 .os_rng()
                 .system_trust(&trust)
                 .server_name(name)
                 .alpn(alpn(offer))
                 .build())
-        });
-        Self { blocks, ..policy }
+        })
     }
     /// Accept any certificate, which lets anyone on the path read and change
     /// the traffic.
@@ -76,14 +74,27 @@ impl TlsPolicy {
         })
     }
     /// Build the configuration for a server name and the ALPN protocols to
-    /// offer. Use this for a client identity or another verifier. It runs on
-    /// the executor, where no timeout can interrupt it, so it must not block.
+    /// offer. Use this for a client identity or another verifier. The closure
+    /// runs on the executor, where no timeout can interrupt it, so it must not
+    /// block. A verifier that says it [blocks] runs on the blocking pool,
+    /// whichever constructor built the policy.
+    ///
+    /// [blocks]: straumr_tls::tls::CertificateVerifier::blocks
     pub fn custom(
         make: impl Fn(&str, &[&[u8]]) -> io::Result<Config> + Send + Sync + 'static,
     ) -> Self {
         Self {
             make: Some(Arc::new(make)),
             ..Self::default()
+        }
+    }
+    /// Set to false only to reach TLS 1.2 servers that predate RFC 7627.
+    /// Such a session cannot resume or export keying material. Applies over
+    /// whatever the configuration says, for every constructor.
+    pub fn require_extended_master_secret(self, required: bool) -> Self {
+        Self {
+            ems: Some(required),
+            ..self
         }
     }
     pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
@@ -94,7 +105,20 @@ impl TlsPolicy {
         heard: &AtomicBool,
     ) -> io::Result<TlsStream<S>> {
         let name = name.strip_suffix('.').unwrap_or(name);
-        let config = if let Some(make) = &self.make {
+        let config = self.config(name, offer).await?;
+        let conn = Connection::client(&config).map_err(invalid)?;
+        let blocks = conn.verifier_blocks();
+        let stream = TlsStream::handshake(io, conn, heard, blocks).await?;
+        if stream.protocol().is_some_and(|p| !offer.contains(&p)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected ALPN",
+            ));
+        }
+        Ok(stream)
+    }
+    async fn config(&self, name: &str, offer: &[&[u8]]) -> io::Result<Config> {
+        let mut config = if let Some(make) = &self.make {
             make(name, offer)?
         } else {
             let mut cache = self.configured.lock().await;
@@ -108,15 +132,10 @@ impl TlsPolicy {
                 .alpn(alpn(offer))
                 .build()
         };
-        let conn = Connection::client(&config).map_err(invalid)?;
-        let stream = TlsStream::handshake(io, conn, heard, self.blocks).await?;
-        if stream.protocol().is_some_and(|p| !offer.contains(&p)) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unexpected ALPN",
-            ));
+        if let Some(required) = self.ems {
+            config.require_extended_master_secret = required;
         }
-        Ok(stream)
+        Ok(config)
     }
 }
 fn invalid(e: straumr_tls::tls::Error) -> io::Error {
@@ -405,6 +424,9 @@ mod tests {
                 .map_err(|_| AlertDescription::InternalError)?;
             self.verdict
         }
+        fn blocks(&self) -> bool {
+            true
+        }
     }
 
     fn connect(
@@ -454,16 +476,14 @@ mod tests {
         for verdict in [Ok(()), Err(AlertDescription::UNKNOWN_CA)] {
             let (asked, questions) = async_channel::unbounded();
             let slow = Arc::new(Slow { asked, verdict });
-            let policy = TlsPolicy {
-                blocks: true,
-                ..TlsPolicy::custom(move |name, _| {
-                    Ok(Config::builder()
-                        .os_rng()
-                        .server_name(name)
-                        .platform_verifier(slow.clone())
-                        .build())
-                })
-            };
+            // Built with `custom`: the verifier alone says it blocks.
+            let policy = TlsPolicy::custom(move |name, _| {
+                Ok(Config::builder()
+                    .os_rng()
+                    .server_name(name)
+                    .platform_verifier(slow.clone())
+                    .build())
+            });
             let (client, server) = connect(policy, async move {
                 // Only runs while the handshake is waiting.
                 while let Ok(reply) = questions.recv().await {
@@ -484,6 +504,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The switch reaches the configuration whichever constructor built the
+    /// policy, and a policy that never set it leaves the configuration alone.
+    /// What the setting does in a TLS 1.2 handshake is straumr-tls's to test.
+    #[test]
+    fn extended_master_secret_switch_reaches_every_config() {
+        let lax = |b: bool| {
+            Ok(Config::builder()
+                .os_rng()
+                .require_extended_master_secret(b)
+                .build())
+        };
+        let ems = |policy: &TlsPolicy| {
+            futures_lite::future::block_on(policy.config("example.com", &[]))
+                .unwrap()
+                .require_extended_master_secret
+        };
+        let roots = || TlsPolicy::with_roots(RootCertStore::new());
+        assert!(ems(&roots()));
+        assert!(!ems(&roots().require_extended_master_secret(false)));
+        assert!(!ems(&TlsPolicy::dangerously_accept_invalid_certificates()
+            .require_extended_master_secret(false)));
+        assert!(!ems(&TlsPolicy::custom(move |_, _| lax(false))));
+        assert!(ems(
+            &TlsPolicy::custom(move |_, _| lax(false)).require_extended_master_secret(true)
+        ));
     }
 
     #[cfg(feature = "system-trust")]

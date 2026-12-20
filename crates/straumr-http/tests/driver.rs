@@ -882,3 +882,115 @@ fn forwarding_checks_credentials_only_while_writing_the_head() {
     assert_eq!(r.text().unwrap(), "ok");
     t.join().unwrap();
 }
+
+/// A listener on a fresh socket path under the target directory.
+#[cfg(unix)]
+fn unix_listener(name: &str) -> (std::path::PathBuf, std::os::unix::net::UnixListener) {
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("{name}-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    (path, l)
+}
+
+/// The request reaches the socket with the URL's host in `Host`, as kvakk's
+/// calls to tailscaled's LocalAPI need, and a silent peer runs into the head
+/// deadline exactly as over TCP.
+#[cfg(unix)]
+#[test]
+fn unix_socket_carries_host_and_keeps_deadlines() {
+    let (path, l) = unix_listener("driver-unix");
+    let serve = thread::spawn(move || {
+        let mut heads = Vec::new();
+        for answer in [true, false] {
+            let (mut s, _) = l.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut buf = Vec::new();
+            while !buf.ends_with(b"\r\n\r\n") {
+                let mut b = [0];
+                s.read_exact(&mut b).unwrap();
+                buf.push(b[0]);
+            }
+            heads.push(String::from_utf8(buf).unwrap().to_ascii_lowercase());
+            if answer {
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .unwrap();
+            } else {
+                // Hold the connection open and say nothing.
+                let _ = s.read(&mut [0]);
+            }
+        }
+        heads
+    });
+    let c = BlockingClient::new(Config {
+        connector: Arc::new(Unix::new(&path)),
+        ..setup()
+    });
+    let url = "http://local-tailscaled.sock/localapi/v0/status";
+    let body = c
+        .send(Request::get(url).unwrap())
+        .and_then(BlockingResponse::bytes)
+        .unwrap();
+    assert_eq!(body, b"ok");
+    let mut quiet = Request::get(url).unwrap();
+    quiet.head_timeout = Some(T);
+    let started = std::time::Instant::now();
+    assert_eq!(c.send(quiet).err(), Some(Error::HeadTimeout));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    drop(c);
+    let heads = serve.join().unwrap();
+    assert!(
+        heads[0].starts_with("get /localapi/v0/status http/1.1\r\n"),
+        "{}",
+        heads[0]
+    );
+    assert!(
+        heads[0].contains("\r\nhost: local-tailscaled.sock\r\n"),
+        "{}",
+        heads[0]
+    );
+    // A path with nobody listening fails to connect.
+    std::fs::remove_file(&path).unwrap();
+    let c = BlockingClient::new(Config {
+        connector: Arc::new(Unix::new(&path)),
+        ..setup()
+    });
+    assert_eq!(
+        c.send(Request::get(url).unwrap()).err(),
+        Some(Error::Connect)
+    );
+}
+
+#[cfg(all(unix, feature = "tokio"))]
+#[test]
+fn unix_socket_on_tokio() {
+    let (path, l) = unix_listener("driver-unix-tokio");
+    let serve = thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut buf = Vec::new();
+        while !buf.ends_with(b"\r\n\r\n") {
+            let mut b = [0];
+            s.read_exact(&mut b).unwrap();
+            buf.push(b[0]);
+        }
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+            .unwrap();
+        String::from_utf8(buf).unwrap().to_ascii_lowercase()
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let body = runtime.block_on(async {
+        let c = Client::tokio(Config {
+            connector: Arc::new(Unix::new(&path)),
+            ..setup()
+        });
+        let r = c.send(Request::get("http://daemon/v1").unwrap()).await?;
+        r.bytes().await
+    });
+    assert_eq!(body.unwrap(), b"hello");
+    assert!(serve.join().unwrap().contains("\r\nhost: daemon\r\n"));
+    let _ = std::fs::remove_file(&path);
+}

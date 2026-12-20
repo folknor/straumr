@@ -13,7 +13,14 @@ and set `Config::connector` to `Arc::new(Direct(TlsPolicy::with_roots(roots)))`.
 With the `system-trust` feature, `TlsPolicy::with_system_trust` lets Windows
 decide on Windows and uses the installed root bundle elsewhere.
 `TlsPolicy::custom` supplies the complete config for a name and ALPN offer.
-`Tcp` remains available for plain HTTP only.
+Whatever built the policy, a verifier whose `CertificateVerifier::blocks` is
+true runs on the blocking pool, off the executor.
+`require_extended_master_secret(false)` lets any policy reach TLS 1.2 servers
+that predate RFC 7627; straumr-ws `Dialer::with_tls` and straumr-proxy's
+`with_proxy_tls` and `with_origin_tls` take the same policy.
+`Tcp` remains available for plain HTTP only. On Unix, `Unix::new(path)` sends
+every connection to one Unix socket, such as a local daemon's HTTP API: the
+URL's host still goes in `Host`, and the timeouts apply as over TCP.
 
 ```rust,no_run
 use straumr_http::{BlockingClient, Request, Result};

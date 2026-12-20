@@ -30,6 +30,8 @@ pub use bytes::Bytes;
 pub use client::{BlockingClient, BlockingResponse, Client, Config, Redirect, Response};
 #[cfg(feature = "client")]
 pub use http::{self, HeaderMap, Method, StatusCode};
+#[cfg(all(feature = "client", unix))]
+pub use transport::Unix;
 #[cfg(feature = "client")]
 pub use transport::{
     Connect, Connector, Direct, Duplex, ForwardProxy, Protocol, Target, Tcp, Transport,

@@ -79,6 +79,53 @@ impl Connector for Direct {
         })
     }
 }
+/// Every connection goes to one Unix socket, such as a local daemon's API.
+/// The URL still names the host, which the request carries in `Host`, and an
+/// `https` URL still authenticates that host with the TLS policy. Timeouts
+/// apply as over TCP.
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+pub struct Unix {
+    path: std::path::PathBuf,
+    tls: TlsPolicy,
+}
+#[cfg(unix)]
+impl Unix {
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            tls: TlsPolicy::default(),
+        }
+    }
+    /// The policy for `https` URLs over the socket.
+    pub fn with_tls(self, tls: TlsPolicy) -> Self {
+        Self { tls, ..self }
+    }
+}
+#[cfg(unix)]
+impl Connector for Unix {
+    fn connect(&self, target: Target) -> Connect {
+        let (path, tls) = (self.path.clone(), self.tls.clone());
+        Box::pin(async move {
+            let io: Box<dyn Duplex> = match target.driver {
+                Driver::Blocking => Box::new(
+                    async_net::unix::UnixStream::connect(&path)
+                        .await
+                        .map_err(|_| Error::Connect)?,
+                ),
+                #[cfg(feature = "tokio")]
+                Driver::Tokio => {
+                    use tokio_util::compat::TokioAsyncReadCompatExt;
+                    let s = tokio::net::UnixStream::connect(&path)
+                        .await
+                        .map_err(|_| Error::Connect)?;
+                    Box::new(s.compat())
+                }
+            };
+            target.origin(io, &tls).await.map_err(|_| Error::OriginTls)
+        })
+    }
+}
 impl Transport {
     pub fn origin(io: impl Duplex + 'static, protocol: Protocol) -> Self {
         Self {
