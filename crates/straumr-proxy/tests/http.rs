@@ -151,7 +151,9 @@ fn system_trust_refuses_a_private_origin() {
             .with_origin_tls(TlsPolicy::with_system_trust(trust)),
     );
     let url = format!("https://localhost:{}/", https.port());
-    let e = c.send(Request::get(&url).unwrap()).unwrap_err();
+    let Err(e) = c.send(Request::get(&url).unwrap()) else {
+        panic!("the private origin was accepted");
+    };
     assert!(matches!(e, straumr_http::Error::OriginTls), "{e:?}");
     assert!(log.lock().unwrap().is_empty());
 }

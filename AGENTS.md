@@ -33,7 +33,9 @@ So do not be timid:
   but no AVX2, BMI1/2, ADX, MOVBE or SHA-NI. Fast paths are chosen at run time,
   with a portable fallback for everything.
 - **Sans-IO cores**, with thin drivers on top.
-- rustls, ring, aws-lc, hyper and tokio are not dependencies of any crate here.
+- rustls, ring, aws-lc and hyper are not dependencies of any crate here. tokio
+  is allowed only behind an off-by-default feature, as one driver over a core
+  that does not know about it.
 
 ## Layout
 
@@ -41,7 +43,12 @@ So do not be timid:
 |---|---|
 | `crates/straumr` | umbrella, re-exports |
 | `crates/straumr-tls` | TLS 1.2 + 1.3, X.509, crypto, trust roots, ureq connector |
-| `crates/straumr-server` | HTTP/1.1 server |
+| `crates/straumr-server` | HTTP/1.1 server, web layer, TLS listener, test stub |
+| `crates/straumr-ws` | WebSocket client and server, and dialing |
+| `crates/straumr-http` | HTTP/1.1 and HTTP/2 client |
+| `crates/straumr-proxy` | proxy discovery and tunnels |
+| `crates/straumr-sftp` | SFTP client over the system `ssh` |
+| `docs/` | standing rules for working here, `check-time.md` first |
 | `reference/` | upstream sources to read and copy from; gitignored, never edit |
 | `research/` | research notes; gitignored. Written from reading, not running: leads, not facts |
 
@@ -63,6 +70,15 @@ line, what was changed. Upstream license texts go in the crate's `LICENSES/`.
 - Builds and tests go through `brokkr` (`brokkr man` lists the topics); raw
   cargo is blocked. Its lock queues concurrent runs, so wait, and do not kill
   other runs.
+- This machine is shared with agents in other projects, and the brokkr lock is
+  what shares it. Anything heavy goes through `brokkr` so that it holds the
+  lock: fuzzers, soaks, load tests, benchmarks and mutation runs as much as
+  builds. Never start them directly or leave them running in the background.
+  The lock holds up everyone else, so keep each such run to a couple of minutes
+  and release it in between. If something really needs longer, do not run it:
+  leave the command in your report. The time limit is for those runs only:
+  `brokkr check` and `brokkr test` take the time they take, and the full gate is
+  still yours to run.
 - Commit only your own paths, named explicitly. Include `Cargo.lock` when it
   changed. End commit messages with `Coded by an LLM.`
 - Never publish to crates.io, push, or create remotes.
