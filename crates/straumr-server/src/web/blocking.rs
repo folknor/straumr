@@ -45,11 +45,13 @@ use super::{
     App, Body, Config, ContextInfo, Peer, Reply, Request, Source, Upgrade, Upgraded,
     drive::{Meter, Wire, budget, drive},
 };
+#[cfg(feature = "tls")]
+use crate::blocking::adapter::Transport;
 use crate::{
     BodyFraming, ServerConn, ServerEvent,
     blocking::{
         Deadline, ListenerEvent, Phase, ShutdownHandle, StopToken, Stream as _,
-        adapter::{Link, Transport},
+        adapter::Link,
         endpoint,
         listener::{Bound, Events, Listen, Origin, Slot},
     },
@@ -253,13 +255,14 @@ impl Worker {
         let info = ContextInfo {
             peer: origin.peer.map_or(Peer::Unix, Peer::Tcp),
             id: slot.id,
+            #[cfg(feature = "tokio")]
+            shutdown: None,
             stop: Some(self.stop.clone()),
             #[cfg(feature = "tls")]
             tls: match &link.stream {
                 Transport::Tls(stream) => Some(stream.info().clone()),
                 Transport::Plain(_) => None,
             },
-            ..ContextInfo::default()
         };
         let mut wire = Direct {
             link: Some(link),
