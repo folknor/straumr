@@ -1,0 +1,805 @@
+//! Servers that lie, stall or vanish.
+
+mod common;
+
+use std::io::{self, Read, Write};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::*;
+use straumr_sftp::{
+    Attrs, DownloadCheckpoint, DownloadOptions, Error, Leftover, Length, Publication,
+    SessionOptions, UploadCheckpoint, UploadOptions,
+};
+
+const POSIX_RENAME: &[(&str, &str)] = &[("posix-rename@openssh.com", "1")];
+
+fn impatient() -> SessionOptions {
+    SessionOptions {
+        idle_timeout: Duration::from_millis(300),
+        ..quick()
+    }
+}
+
+/// Serves `content` as any file, with `chunk` bytes per reply at most.
+fn file(content: Vec<u8>, chunk: usize) -> impl FnMut(&Seen) -> Option<Vec<u8>> + Send {
+    move |r| {
+        Some(match r.kind {
+            OPEN => handle(r.id, b"h"),
+            CLOSE => status(r.id, 0),
+            FSTAT => attrs(r.id, content.len() as u64, 1),
+            READ => {
+                let (offset, len) = r.range();
+                let rest = content.get(offset as usize..).unwrap_or_default();
+                match rest.len().min(len as usize).min(chunk) {
+                    0 => status(r.id, 1),
+                    n => data(r.id, &rest[..n]),
+                }
+            }
+            kind => panic!("request {kind}"),
+        })
+    }
+}
+
+#[test]
+fn a_protocol_error_during_startup_is_reported_as_such() {
+    for (reply, text) in [
+        (vec![0, 0, 0, 0], "length"),
+        (vec![255, 255, 255, 255], "length"),
+        (b"motd: hello\n".to_vec(), "text instead of SFTP"),
+        (fields().u32(2).message(2), "version 2"),
+        (status(0, 0), "unknown request"),
+    ] {
+        let error = scripted(quick(), move |_, write| write.write_all(&reply)).unwrap_err();
+        assert!(
+            matches!(&error, Error::Protocol(m) if m.contains(text)),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_server_that_says_nothing_hits_the_connect_timeout() {
+    let options = SessionOptions {
+        connect_timeout: Duration::from_millis(200),
+        ..quick()
+    };
+    let started = Instant::now();
+    let error = scripted(options, |read, _| {
+        read.read_to_end(&mut Vec::new()).map(drop)
+    })
+    .unwrap_err();
+    assert!(
+        matches!(error, Error::TimedOut("connecting to the server")),
+        "{error}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn a_reply_to_an_unknown_request_ends_the_session() {
+    let mut sftp = answering(quick(), &[], |r| Some(status(r.id + 1, 0)));
+    assert!(matches!(sftp.stat("/a"), Err(Error::Protocol(_))));
+    assert!(!sftp.is_usable());
+    assert!(matches!(sftp.stat("/a"), Err(Error::Disconnected)));
+}
+
+#[test]
+fn a_trickle_of_bytes_is_not_progress() {
+    let mut sftp = scripted(impatient(), |read, write| {
+        write.write_all(&version(&[]))?;
+        let request = read_request(read)?;
+        for byte in attrs(request.id, 1, 1) {
+            write.write_all(&[byte])?;
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        Ok(())
+    })
+    .unwrap();
+    let started = Instant::now();
+    assert!(matches!(sftp.stat("/a"), Err(Error::TimedOut(_))));
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn the_deadline_holds_against_a_busy_server() {
+    // Every reply is prompt and carries one byte of an endless file.
+    let mut sftp = answering(quick(), &[], |r| {
+        Some(match r.kind {
+            OPEN => handle(r.id, b"h"),
+            FSTAT => status(r.id, 8),
+            READ => data(r.id, b"x"),
+            _ => status(r.id, 0),
+        })
+    });
+    let started = Instant::now();
+    sftp.set_deadline(Some(started + Duration::from_millis(300)));
+    let error = sftp.download("/endless", io::sink()).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::TimedOut("the deadline for the session has passed")
+        ),
+        "{error}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn a_server_that_stops_reading_cannot_hold_an_upload() {
+    let mut sftp = scripted(impatient(), |read, write| {
+        write.write_all(&version(&[]))?;
+        let open = read_request(read)?;
+        write.write_all(&handle(open.id, b"h"))?;
+        std::thread::sleep(Duration::from_secs(5));
+        Ok(())
+    })
+    .unwrap();
+    let started = Instant::now();
+    let error = sftp.upload("/a", io::repeat(7)).unwrap_err();
+    assert!(matches!(error, Error::TimedOut(_)), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn both_sides_writing_at_once_do_not_deadlock() {
+    // The server sends a reply as large as it can for every write it reads,
+    // without reading ahead. The pipes hold far less than one window.
+    let padded = |id| {
+        fields()
+            .u32(id)
+            .u32(0)
+            .bytes(&[b'.'; 100_000])
+            .bytes(b"")
+            .message(101)
+    };
+    let mut sftp = answering(quick(), &[], move |r| {
+        Some(match r.kind {
+            OPEN => handle(r.id, b"h"),
+            FSTAT => status(r.id, 8),
+            _ => padded(r.id),
+        })
+    });
+    assert_eq!(
+        sftp.upload("/a", io::repeat(1).take(5_000_000)).unwrap(),
+        5_000_000
+    );
+}
+
+#[test]
+fn an_endless_listing_is_cut_off() {
+    const ENTRIES: [[&[u8]; 2]; 2] = [[b"a", b"b"], [b".", b".."]];
+    for entries in &ENTRIES {
+        let options = SessionOptions {
+            max_entries: 1000,
+            ..quick()
+        };
+        let mut sftp = answering(options, &[], move |r| {
+            Some(match r.kind {
+                OPENDIR => handle(r.id, b"d"),
+                READDIR => names(r.id, entries),
+                _ => status(r.id, 0),
+            })
+        });
+        let error = sftp.read_dir("/").unwrap_err();
+        assert!(matches!(error, Error::LimitExceeded(_)), "{error}");
+        assert!(sftp.is_usable(), "the server kept to the protocol");
+    }
+}
+
+fn listing_of(name: &'static [u8]) -> straumr_sftp::Result<Vec<straumr_sftp::DirEntry>> {
+    let mut sent = false;
+    let mut sftp = answering(quick(), &[], move |r| {
+        Some(match r.kind {
+            OPENDIR => handle(r.id, b"d"),
+            READDIR if !std::mem::replace(&mut sent, true) => names(r.id, &[b".", name, b".."]),
+            READDIR => status(r.id, 1),
+            _ => status(r.id, 0),
+        })
+    });
+    sftp.read_dir("/in")
+}
+
+#[test]
+fn names_that_are_paths_are_refused() {
+    for name in [
+        b"".as_slice(),
+        b"/",
+        b"../x",
+        b"/etc/passwd",
+        b"a/b",
+        b"a\0b",
+    ] {
+        let error = listing_of(name).unwrap_err();
+        assert!(matches!(error, Error::Protocol(_)), "{name:?}: {error}");
+    }
+    // Harmless on the server, not all of them here.
+    for (name, local) in [
+        (b"order.edi".as_slice(), true),
+        ("ordre-æøå.edi".as_bytes(), true),
+        (b"...x", true),
+        (b"COMMON.txt", true),
+        (b"\xff", false),
+        (b"..\\x", false),
+        (b"C:x", false),
+        (b"x\x1b[2J", false),
+        (b"con.txt", false),
+        (b"COM1", false),
+        ("lpt\u{b2}.a".as_bytes(), false),
+        (b"x.", false),
+        (b"x ", false),
+    ] {
+        let entries = listing_of(name).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name.as_bytes(), name);
+        assert_eq!(entries[0].name.as_local().is_some(), local, "{name:?}");
+        assert!(!entries[0].name.to_string().contains('\x1b'));
+        assert_eq!(entries[0].name.in_dir("/in"), [b"/in/", name].concat());
+    }
+}
+
+#[test]
+fn an_error_in_the_middle_of_a_listing_is_not_its_end() {
+    let mut first = true;
+    let mut sftp = answering(quick(), &[], move |r| {
+        Some(match r.kind {
+            OPENDIR => handle(r.id, b"d"),
+            READDIR if std::mem::take(&mut first) => names(r.id, &[b"a"]),
+            READDIR => status(r.id, 4),
+            _ => status(r.id, 0),
+        })
+    });
+    assert_eq!(sftp.read_dir("/").unwrap_err().status(), Some(4));
+}
+
+#[test]
+fn text_in_an_error_is_made_safe_to_print() {
+    let mut sftp = answering(quick(), &[], |r| {
+        let body = fields()
+            .u32(r.id)
+            .u32(3)
+            .bytes(b"no\x1b[2J\r\nroot: ok")
+            .bytes(b"");
+        Some(body.message(101))
+    });
+    let error = sftp.stat("/a\nb").unwrap_err();
+    assert!(error.is_permission_denied());
+    assert!(!error.to_string().contains(char::is_control), "{error}");
+}
+
+#[test]
+fn bad_paths_are_refused_before_anything_is_sent() {
+    let mut sftp = answering(quick(), &[], |r| panic!("request {}", r.kind));
+    assert!(matches!(sftp.stat(""), Err(Error::InvalidPath(_))));
+    assert!(matches!(
+        sftp.remove_file("a\0b"),
+        Err(Error::InvalidPath(_))
+    ));
+    assert!(matches!(
+        sftp.rename("a", "b\0"),
+        Err(Error::InvalidPath(_))
+    ));
+    assert!(matches!(
+        sftp.upload_atomic("/dir/", io::empty(), &UploadOptions::default()),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[test]
+fn short_reads_are_completed() {
+    let content = pattern(100_000);
+    for chunk in [1000, 4097, 32_768] {
+        let mut sftp = answering(quick(), &[], file(content.clone(), chunk));
+        assert_eq!(sftp.read("/a", 100_000).unwrap(), content, "{chunk}");
+    }
+}
+
+#[test]
+fn replies_out_of_order_are_put_in_order() {
+    let content = pattern(500_000);
+    let served = content.clone();
+    let mut sftp = scripted(quick(), move |read, write| {
+        write.write_all(&version(&[]))?;
+        let mut answer = file(served.clone(), usize::MAX);
+        let mut held = Vec::new();
+        let mut reads = 0;
+        loop {
+            let request = read_request(read)?;
+            let reply = answer(&request).unwrap();
+            if request.kind != READ {
+                write.write_all(&reply)?;
+                continue;
+            }
+            held.push(reply);
+            reads += 1;
+            // 500 000 bytes are sixteen reads, all asked for at once.
+            if reads == 16 {
+                for reply in held.drain(..).rev() {
+                    write.write_all(&reply)?;
+                }
+            }
+        }
+    })
+    .unwrap();
+    assert_eq!(sftp.read("/a", 500_000).unwrap(), content);
+}
+
+#[test]
+fn the_size_limit_holds_for_every_kind_of_file() {
+    for length in [Length::Stat, Length::UntilEof] {
+        for (max, fits) in [(9_999, false), (10_000, true), (10_001, true)] {
+            let mut sftp = answering(quick(), &[], file(pattern(10_000), usize::MAX));
+            let options = DownloadOptions {
+                length,
+                max_size: Some(max),
+                ..DownloadOptions::default()
+            };
+            let mut got = Vec::new();
+            let result =
+                sftp.download_with("/a", &mut got, &options, &mut DownloadCheckpoint::default());
+            assert!(got.len() as u64 <= max);
+            match result {
+                Ok(size) => assert!(fits && size == 10_000),
+                Err(Error::LimitExceeded(_)) => assert!(!fits),
+                Err(error) => panic!("{error}"),
+            }
+            assert!(sftp.is_usable());
+        }
+    }
+}
+
+#[test]
+fn a_file_that_shrinks_or_changes_is_reported() {
+    // Says 5000 bytes, has 3000.
+    let mut inner = file(pattern(3000), usize::MAX);
+    let mut sftp = answering(quick(), &[], move |r| match r.kind {
+        FSTAT => Some(attrs(r.id, 5000, 1)),
+        _ => inner(r),
+    });
+    let mut checkpoint = DownloadCheckpoint::default();
+    let options = DownloadOptions::default();
+    let error = sftp
+        .download_with("/a", io::sink(), &options, &mut checkpoint)
+        .unwrap_err();
+    assert!(matches!(error, Error::Changed(_)), "{error}");
+    assert_eq!(checkpoint, DownloadCheckpoint::default());
+
+    // Gets a new modification time during the transfer.
+    let changing = || {
+        let mut inner = file(pattern(3000), usize::MAX);
+        let mut time = 0;
+        answering(quick(), &[], move |r| match r.kind {
+            FSTAT => {
+                time += 1;
+                Some(attrs(r.id, 3000, time))
+            }
+            _ => inner(r),
+        })
+    };
+    assert!(matches!(
+        changing().download("/a", io::sink()),
+        Err(Error::Changed(_))
+    ));
+    let options = DownloadOptions {
+        allow_changes: true,
+        ..DownloadOptions::default()
+    };
+    let size = changing()
+        .download_with(
+            "/a",
+            io::sink(),
+            &options,
+            &mut DownloadCheckpoint::default(),
+        )
+        .unwrap();
+    assert_eq!(size, 3000);
+}
+
+/// Accepts a number of bytes, then fails.
+struct Full(Vec<u8>, usize);
+
+impl Write for Full {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let room = (self.1 - self.0.len()).min(buf.len()).min(777);
+        if room == 0 {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        self.0.extend(&buf[..room]);
+        Ok(room)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_failed_sink_leaves_an_exact_checkpoint_and_a_usable_session() {
+    let content = pattern(300_000);
+    let mut sftp = answering(quick(), &[], file(content.clone(), usize::MAX));
+    let mut sink = Full(Vec::new(), 123_456);
+    let mut checkpoint = DownloadCheckpoint::default();
+    let options = DownloadOptions::default();
+    let error = sftp
+        .download_with("/a", &mut sink, &options, &mut checkpoint)
+        .unwrap_err();
+    assert!(matches!(error, Error::Local(_)), "{error}");
+    assert_eq!(checkpoint.offset, 123_456);
+    assert!(matches!(
+        sftp.download_with("/b", &mut sink, &options, &mut checkpoint),
+        Err(Error::InvalidPath(_))
+    ));
+    sink.1 = usize::MAX;
+    let size = sftp
+        .download_with("/a", &mut sink, &options, &mut checkpoint)
+        .unwrap();
+    assert_eq!(size, 300_000);
+    assert!(sink.0 == content);
+}
+
+#[test]
+fn an_upload_checkpoint_stops_at_the_first_failed_write() {
+    let (sender, handles) = mpsc::channel();
+    let mut writes = 0;
+    let mut sftp = answering(quick(), &[], move |r| {
+        Some(match r.kind {
+            OPEN => handle(r.id, b"h"),
+            // The fourth write fails, and those after it succeed.
+            WRITE => {
+                writes += 1;
+                status(r.id, if writes == 4 { 4 } else { 0 })
+            }
+            CLOSE => {
+                sender.send(r.field().0.to_vec()).unwrap();
+                status(r.id, 0)
+            }
+            kind => panic!("request {kind}"),
+        })
+    });
+    let mut checkpoint = UploadCheckpoint::default();
+    let source = pattern(1_000_000);
+    let error = sftp
+        .upload_with(
+            "/a",
+            source.as_slice(),
+            &UploadOptions::default(),
+            &mut checkpoint,
+        )
+        .unwrap_err();
+    assert_eq!(error.status(), Some(4));
+    assert_eq!(checkpoint.offset, 3 * 32 * 1024);
+    assert_eq!(handles.recv().unwrap(), b"h", "the file was closed");
+    assert!(sftp.is_usable());
+}
+
+#[test]
+fn an_upload_resumes_only_onto_a_long_enough_file() {
+    let mut sftp = answering(quick(), &[], |r| {
+        Some(match r.kind {
+            OPEN => handle(r.id, b"h"),
+            FSTAT => attrs(r.id, 10, 1),
+            CLOSE => status(r.id, 0),
+            kind => panic!("request {kind}"),
+        })
+    });
+    let mut checkpoint = UploadCheckpoint {
+        path: b"/a".to_vec(),
+        offset: 11,
+        created: true,
+    };
+    let options = UploadOptions::default();
+    let error = sftp
+        .upload_with("/a", io::empty(), &options, &mut checkpoint)
+        .unwrap_err();
+    assert!(matches!(error, Error::Changed(_)), "{error}");
+    assert_eq!(checkpoint, UploadCheckpoint::default());
+}
+
+#[test]
+fn a_failed_close_or_wrong_size_fails_the_upload() {
+    for (size, close) in [(5, 4), (4, 0)] {
+        let mut closes = 0;
+        let mut sftp = answering(quick(), &[], move |r| {
+            Some(match r.kind {
+                OPEN => handle(r.id, b"h"),
+                FSTAT => attrs(r.id, size, 1),
+                CLOSE => {
+                    closes += 1;
+                    assert_eq!(closes, 1);
+                    status(r.id, close)
+                }
+                _ => status(r.id, 0),
+            })
+        });
+        let mut checkpoint = UploadCheckpoint::default();
+        let options = UploadOptions::default();
+        let result = sftp.upload_with("/a", &b"12345"[..], &options, &mut checkpoint);
+        match result.unwrap_err() {
+            Error::SizeMismatch {
+                expected: 5,
+                actual: 4,
+            } => assert_eq!(size, 4),
+            error => assert_eq!((error.status(), size), (Some(4), 5)),
+        }
+        assert_eq!(checkpoint == UploadCheckpoint::default(), size == 4);
+        sftp.remove_file("/a").unwrap();
+    }
+}
+
+/// A server for atomic uploads: `fault` picks the status for a request or ends
+/// the connection.
+fn atomic(
+    fault: impl Fn(&Seen) -> Option<u32> + Send + 'static,
+) -> (straumr_sftp::Sftp, Arc<Mutex<Vec<u8>>>) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let kinds = Arc::clone(&log);
+    let sftp = answering(quick(), POSIX_RENAME, move |r| {
+        kinds.lock().unwrap().push(r.kind);
+        Some(match fault(r)? {
+            0 if r.kind == OPEN => handle(r.id, b"h"),
+            0 if r.kind == FSTAT => status(r.id, 8),
+            code => status(r.id, code),
+        })
+    });
+    (sftp, log)
+}
+
+#[test]
+fn a_failed_atomic_upload_removes_only_its_own_file() {
+    // Which request fails, and what must follow it.
+    for (bad, rest) in [
+        (OPEN, &[][..]),
+        (WRITE, &[CLOSE, REMOVE]),
+        (CLOSE, &[REMOVE]),
+        (EXTENDED, &[REMOVE]),
+    ] {
+        let (mut sftp, log) = atomic(move |r| Some(if r.kind == bad { 4 } else { 0 }));
+        let error = sftp
+            .upload_atomic("/d/a", &b"x"[..], &UploadOptions::default())
+            .unwrap_err();
+        assert_eq!(error.status(), Some(4), "{bad}");
+        let log = log.lock().unwrap();
+        let after = log.iter().position(|&kind| kind == bad).unwrap() + 1;
+        assert_eq!(&log[after..], rest, "{bad}");
+        if bad != OPEN {
+            let record = sftp.interrupted_upload().unwrap();
+            assert_eq!(record.publication, Publication::NotPublished);
+            assert_eq!(record.leftover, Leftover::None);
+            assert!(record.temporary.starts_with(b"/d/.straumr-"));
+        }
+    }
+}
+
+#[test]
+fn a_temporary_file_that_stays_is_reported() {
+    let (mut sftp, _) = atomic(|r| {
+        Some(if matches!(r.kind, EXTENDED | REMOVE) {
+            3
+        } else {
+            0
+        })
+    });
+    let options = UploadOptions::default();
+    let error = sftp.upload_atomic("/a", &b"x"[..], &options).unwrap_err();
+    assert!(error.is_permission_denied(), "{error}");
+    assert_eq!(
+        sftp.interrupted_upload().unwrap().leftover,
+        Leftover::Present
+    );
+}
+
+#[test]
+fn a_connection_lost_during_the_rename_is_an_unknown_outcome() {
+    let (mut sftp, _) = atomic(|r| (r.kind != EXTENDED).then_some(0));
+    let options = UploadOptions::default();
+    let error = sftp.upload_atomic("/a", &b"x"[..], &options).unwrap_err();
+    let Error::CommitUnknown { temporary, source } = &error else {
+        panic!("{error}");
+    };
+    assert!(matches!(**source, Error::Closed(_)));
+    let record = sftp.interrupted_upload().unwrap();
+    assert_eq!(&record.temporary, temporary);
+    assert_eq!(record.publication, Publication::Unknown);
+    assert_eq!(record.leftover, Leftover::Unknown);
+
+    // Lost earlier, the target is certainly untouched.
+    let (mut sftp, _) = atomic(|r| (r.kind != WRITE).then_some(0));
+    let error = sftp.upload_atomic("/a", &b"x"[..], &options).unwrap_err();
+    assert!(matches!(error, Error::Closed(_)), "{error}");
+    let record = sftp.interrupted_upload().unwrap();
+    assert_eq!(record.publication, Publication::NotPublished);
+    assert_eq!(record.leftover, Leftover::Present);
+}
+
+#[test]
+fn a_file_from_another_session_is_refused() {
+    let server = || answering(quick(), &[], file(pattern(10), 10));
+    let (mut one, mut two) = (server(), server());
+    let file = one.open("/a", 1, &Attrs::default()).unwrap();
+    assert!(matches!(two.file_attrs(&file), Err(Error::InvalidPath(_))));
+    let mut buf = [0; 20];
+    assert_eq!(one.read_at(&file, 4, &mut buf).unwrap(), 6);
+    one.close_file(file).unwrap();
+}
+
+#[test]
+fn the_interrupt_is_called_when_the_session_ends() {
+    let (server_read, client_write) = io::pipe().unwrap();
+    let (client_read, _server_write) = io::pipe().unwrap();
+    let (sender, called) = mpsc::channel();
+    let options = SessionOptions {
+        connect_timeout: Duration::from_millis(100),
+        ..quick()
+    };
+    let interrupt = Box::new(move || sender.send(()).unwrap());
+    let result = straumr_sftp::Sftp::from_io(client_read, client_write, Some(interrupt), options);
+    assert!(matches!(result, Err(Error::TimedOut(_))));
+    called.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(server_read);
+}
+
+#[test]
+fn only_a_missing_fstat_is_forgiven() {
+    for (code, fine) in [(8, true), (4, true), (3, false), (2, false)] {
+        let mut sftp = answering(quick(), &[], move |r| {
+            Some(match r.kind {
+                OPEN => handle(r.id, b"h"),
+                FSTAT => status(r.id, code),
+                _ => status(r.id, 0),
+            })
+        });
+        assert_eq!(sftp.upload("/a", &b"x"[..]).is_ok(), fine, "{code}");
+    }
+}
+
+#[test]
+fn an_exclusive_upload_continues_in_the_file_it_made() {
+    let mut exists = false;
+    let mut failed = false;
+    let mut sftp = answering(quick(), &[], move |r| {
+        Some(match r.kind {
+            OPEN => {
+                let exclusive = r.field().1[3] & 0x20 != 0;
+                if exclusive && std::mem::replace(&mut exists, true) {
+                    status(r.id, 4)
+                } else {
+                    handle(r.id, b"h")
+                }
+            }
+            FSTAT => attrs(r.id, 0, 1),
+            WRITE if !std::mem::replace(&mut failed, true) => status(r.id, 4),
+            _ => status(r.id, 0),
+        })
+    });
+    let options = UploadOptions {
+        exclusive: true,
+        ..UploadOptions::default()
+    };
+    let mut checkpoint = UploadCheckpoint::default();
+    let data = &b"x"[..];
+    sftp.upload_with("/a", data, &options, &mut checkpoint)
+        .unwrap_err();
+    assert_eq!((checkpoint.offset, checkpoint.created), (0, true));
+    // The second attempt gets past the open. This server then states a size
+    // of zero, so the upload as a whole still fails.
+    let error = sftp
+        .upload_with("/a", data, &options, &mut checkpoint)
+        .unwrap_err();
+    assert!(matches!(error, Error::SizeMismatch { .. }), "{error}");
+    // Someone else's file is still refused.
+    let mut fresh = UploadCheckpoint::default();
+    let error = sftp
+        .upload_with("/a", data, &options, &mut fresh)
+        .unwrap_err();
+    assert_eq!(error.status(), Some(4));
+    assert!(!fresh.created);
+}
+
+#[test]
+fn attributes_without_content_count_against_a_listing() {
+    // Thirty thousand empty pairs per entry: small on the wire, not in memory.
+    let mut attrs = fields().u32(0x8000_0000).u32(30_000);
+    for _ in 0..30_000 {
+        attrs = attrs.bytes(b"").bytes(b"");
+    }
+    let mut sftp = answering(quick(), &[], move |r| {
+        Some(match r.kind {
+            OPENDIR => handle(r.id, b"d"),
+            READDIR => {
+                let mut body = fields().u32(r.id).u32(1).bytes(b"a").bytes(b"");
+                body.0.extend(&attrs.0);
+                body.message(104)
+            }
+            _ => status(r.id, 0),
+        })
+    });
+    assert!(matches!(sftp.read_dir("/"), Err(Error::LimitExceeded(_))));
+}
+
+#[test]
+fn nothing_is_sent_once_the_deadline_has_passed() {
+    let mut sftp = answering(quick(), &[], |r| panic!("request {}", r.kind));
+    sftp.set_deadline(Some(Instant::now()));
+    assert!(matches!(
+        sftp.upload("/a", &b"x"[..]),
+        Err(Error::TimedOut(_))
+    ));
+}
+
+/// Hands out one chunk at a time, each only after the server has the last.
+struct InStep(mpsc::Receiver<()>, u32);
+
+impl Read for InStep {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.1 == 0 {
+            return Ok(0);
+        }
+        if self.1 < 20 {
+            let wait = Duration::from_secs(5);
+            self.0.recv_timeout(wait).map_err(io::Error::other)?;
+        }
+        self.1 -= 1;
+        buf.fill(1);
+        Ok(buf.len())
+    }
+}
+
+#[test]
+fn chunks_are_sent_while_the_source_blocks() {
+    let (sender, arrived) = mpsc::channel();
+    let mut sftp = answering(quick(), &[], move |r| {
+        Some(match r.kind {
+            OPEN => handle(r.id, b"h"),
+            FSTAT => status(r.id, 8),
+            WRITE => {
+                sender.send(()).unwrap();
+                status(r.id, 0)
+            }
+            _ => status(r.id, 0),
+        })
+    });
+    let sent = sftp.upload("/a", InStep(arrived, 20)).unwrap();
+    assert_eq!(sent, 20 * 32 * 1024);
+}
+
+#[test]
+fn an_empty_file_that_grows_does_not_empty_the_local_one() {
+    let dir = Scratch::new();
+    let local = dir.path("local");
+    std::fs::write(&local, "precious").unwrap();
+    let mut size = 0;
+    let mut sftp = answering(quick(), &[], move |r| {
+        Some(match r.kind {
+            OPEN => handle(r.id, b"h"),
+            FSTAT => {
+                size += 1;
+                attrs(r.id, size - 1, 1)
+            }
+            _ => status(r.id, 0),
+        })
+    });
+    let options = DownloadOptions::default();
+    let error = sftp
+        .download_file("/a", &local, &options, &mut DownloadCheckpoint::default())
+        .unwrap_err();
+    assert!(matches!(error, Error::Changed(_)), "{error}");
+    assert_eq!(std::fs::read(&local).unwrap(), b"precious");
+}
+
+#[test]
+fn a_lost_connection_is_noticed_before_the_source_is_read_again() {
+    struct Slow(u32);
+    impl Read for Slow {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0 += 1;
+            assert!(self.0 < 20, "still reading long after the end");
+            std::thread::sleep(Duration::from_millis(50));
+            Ok(buf.len())
+        }
+    }
+    let mut sftp = answering(quick(), &[], |r| {
+        (r.kind == OPEN).then(|| handle(r.id, b"h"))
+    });
+    let error = sftp.upload("/a", Slow(0)).unwrap_err();
+    assert!(matches!(error, Error::Closed(_)), "{error}");
+}

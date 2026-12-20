@@ -1,0 +1,280 @@
+//! Options and results of the operations.
+
+use std::fmt;
+use std::time::Duration;
+
+use crate::error::{Error, Result, sanitize_line};
+use crate::wire::Attrs;
+
+/// Limits that hold for a whole session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionOptions {
+    /// Time allowed from the call until the session can be used. It covers
+    /// the network connection, the key exchange and the login. Starting the
+    /// process counts too but cannot be interrupted.
+    pub connect_timeout: Duration,
+    /// How long to wait without progress. Progress is a complete reply, or
+    /// output accepted by the transport; a server that sends a reply one byte
+    /// at a time makes none. Time spent in a local source or sink is free.
+    pub idle_timeout: Duration,
+    /// Bytes per read and write request. The server's own limits can lower it.
+    pub chunk_size: u32,
+    /// How many reads or writes of a transfer are in flight at once.
+    pub window: usize,
+    /// How many entries one directory listing may have. A fixed limit on its
+    /// memory holds as well.
+    pub max_entries: usize,
+}
+
+impl Default for SessionOptions {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(60),
+            chunk_size: 32 * 1024,
+            window: 64,
+            max_entries: 1_000_000,
+        }
+    }
+}
+
+/// How [`download_with`](crate::Sftp::download_with) decides where the file
+/// ends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Length {
+    /// At the size the file has when it is opened. Falls back to
+    /// [`Length::UntilEof`] if the server does not state a size.
+    #[default]
+    Stat,
+    /// Where the server reports the end. For files whose stated size means
+    /// nothing, such as those in `/proc`.
+    UntilEof,
+}
+
+/// Options for a download.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DownloadOptions {
+    /// Where the file ends.
+    pub length: Length,
+    /// Fail if the file is larger than this, counted from its first byte.
+    pub max_size: Option<u64>,
+    /// Accept a file whose size or modification time changes during the
+    /// transfer. Otherwise that is [`Error::Changed`]. Files read with
+    /// [`Length::UntilEof`] are never checked.
+    pub allow_changes: bool,
+}
+
+/// Options for an upload.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UploadOptions {
+    /// Permission bits for the file. Without this the server decides.
+    pub mode: Option<u32>,
+    /// Fail if the file exists.
+    pub exclusive: bool,
+    /// Ask the server to flush the file to storage before it is closed. Fails
+    /// with [`Error::Unsupported`] if the server cannot. This does not flush
+    /// the directory that holds the name.
+    pub fsync: bool,
+}
+
+/// How far a download has come.
+///
+/// Keep it to resume: give the same value again, with the sink positioned at
+/// `offset`. It is advanced as the sink accepts bytes, so it stays right when
+/// an operation times out or its future is dropped.
+///
+/// Resuming is refused if the remote size or modification time differ. That
+/// catches most changes but proves nothing: modification times count whole
+/// seconds and can be set. The caller must know that the remote file, on the
+/// same server and account, is the same version.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DownloadCheckpoint {
+    /// The remote path. Empty until the first attempt.
+    pub path: Vec<u8>,
+    /// Bytes delivered to the sink.
+    pub offset: u64,
+    /// The size of the remote file when it was opened.
+    pub size: Option<u64>,
+    /// The modification time of the remote file when it was opened.
+    pub mtime: Option<u64>,
+}
+
+/// How far an upload has come.
+///
+/// `offset` covers only an unbroken run of writes that the server has
+/// acknowledged. Acknowledged does not mean stored durably.
+///
+/// Keep it to resume: give the same value again, with the source positioned
+/// at `offset`. The remote file is first cut back to `offset`. The caller must
+/// know that the source is unchanged, that nobody else writes the remote file,
+/// and, after a lost connection, that the server is done with the old one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UploadCheckpoint {
+    /// The remote path. Empty until the first attempt.
+    pub path: Vec<u8>,
+    /// Bytes the server has acknowledged.
+    pub offset: u64,
+    /// Whether the server has opened the file for this upload. An exclusive
+    /// upload that was cut short then continues in the file it made. If it was
+    /// cut short before the server's answer to the open, this stays false and
+    /// the file may exist; another attempt then fails.
+    pub created: bool,
+}
+
+/// What is known about the target of an atomic upload that did not finish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Publication {
+    /// The target has the new contents.
+    Published,
+    /// The target was not touched.
+    NotPublished,
+    /// The connection ended before the server answered the rename.
+    Unknown,
+}
+
+/// What is known about a temporary file left by an atomic upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leftover {
+    /// There is none.
+    None,
+    /// The server kept it: it refused to remove it, or could not be asked.
+    Present,
+    /// It may or may not exist.
+    Unknown,
+}
+
+/// The record of an atomic upload that failed or whose future was dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterruptedUpload {
+    /// The path that was to be replaced.
+    pub path: Vec<u8>,
+    /// The temporary name next to it.
+    pub temporary: Vec<u8>,
+    /// The state of `path`.
+    pub publication: Publication,
+    /// The state of `temporary`.
+    pub leftover: Leftover,
+}
+
+/// A name from a directory listing: never empty, never `.` or `..`, and
+/// without a slash or a NUL byte.
+///
+/// That makes it safe to append to a remote directory. It may still hold any
+/// other byte, so use [`RemoteName::as_local`] before making a local file.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RemoteName(Vec<u8>);
+
+impl RemoteName {
+    /// Check a name sent by a server.
+    pub(crate) fn new(name: Vec<u8>) -> Result<Self> {
+        if name.is_empty()
+            || name == b"."
+            || name == b".."
+            || name.contains(&b'/')
+            || name.contains(&0)
+        {
+            return Err(Error::Protocol(format!(
+                "a directory listing holds the unsafe name {:?}",
+                sanitize_line(&name)
+            )));
+        }
+        Ok(Self(name))
+    }
+
+    /// The bytes of the name.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The name as text, if it is UTF-8.
+    pub fn to_str(&self) -> Option<&str> {
+        std::str::from_utf8(&self.0).ok()
+    }
+
+    /// The name, if it can be one local file name on Unix and on Windows: text
+    /// without separators, drive or stream syntax, control characters or
+    /// device names. A local file of that name may still exist, and may be a
+    /// link that leads elsewhere.
+    pub fn as_local(&self) -> Option<&str> {
+        let name = self.to_str()?;
+        let forbidden = |c: char| c.is_control() || r#"<>:"/\|?*"#.contains(c);
+        if name.contains(forbidden) || name.ends_with(['.', ' ']) {
+            return None;
+        }
+        let stem = name.split('.').next().unwrap_or(name).trim_end();
+        let stem = stem.to_uppercase();
+        let numbered = ["COM", "LPT"].iter().any(|device| {
+            stem.strip_prefix(device).is_some_and(|rest| {
+                matches!(
+                    rest,
+                    "0" | "1"
+                        | "2"
+                        | "3"
+                        | "4"
+                        | "5"
+                        | "6"
+                        | "7"
+                        | "8"
+                        | "9"
+                        | "\u{b9}"
+                        | "\u{b2}"
+                        | "\u{b3}"
+                )
+            })
+        });
+        let device = matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        );
+        (!numbered && !device).then_some(name)
+    }
+
+    /// This name inside the remote directory `dir`.
+    pub fn in_dir(&self, dir: impl AsRef<[u8]>) -> Vec<u8> {
+        let mut path = dir.as_ref().to_vec();
+        if !path.is_empty() && !path.ends_with(b"/") {
+            path.push(b'/');
+        }
+        path.extend_from_slice(&self.0);
+        path
+    }
+}
+
+impl AsRef<[u8]> for RemoteName {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Display for RemoteName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&sanitize_line(&self.0))
+    }
+}
+
+impl fmt::Debug for RemoteName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", String::from_utf8_lossy(&self.0))
+    }
+}
+
+/// One entry of a directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    /// The entry's name.
+    pub name: RemoteName,
+    /// Its attributes, without following a symbolic link.
+    pub attrs: Attrs,
+}
+
+/// An open remote file. It belongs to the session that opened it.
+///
+/// Give it back with `close`. Dropping it leaves the file open on the server
+/// until the connection ends.
+#[derive(Debug)]
+#[must_use = "close the file, or it stays open on the server"]
+pub struct RemoteFile {
+    pub(crate) handle: Vec<u8>,
+    pub(crate) session: u64,
+    pub(crate) path: String,
+}

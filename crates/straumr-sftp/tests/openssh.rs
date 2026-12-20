@@ -1,0 +1,387 @@
+//! The real `ssh` and `sshd`, in a world of their own.
+//!
+//! `ssh` starts `sshd -i` as its proxy command, so nothing listens on a port
+//! and no other host is involved. All keys and known hosts are made for the
+//! test under `target/`.
+#![cfg(unix)]
+
+mod common;
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use common::{Scratch, pattern, quick};
+use straumr_sftp::{Auth, Error, HostKeyPolicy, SessionOptions, Sftp, SshConfig, SshConfigFile};
+
+const HOST: &str = "Sftp.Test.Invalid";
+
+struct World {
+    dir: Scratch,
+    user: String,
+}
+
+impl World {
+    fn new() -> Self {
+        let dir = Scratch::new();
+        let user = Command::new("id").arg("-un").output().unwrap().stdout;
+        let user = String::from_utf8(user).unwrap().trim().to_owned();
+        let world = Self { dir, user };
+        world.keygen("host", "");
+        world.keygen("key", "");
+        world.keygen("locked", "pass phrase's \"$x\" %h");
+        world.keygen("stranger", "");
+        let public =
+            |name: &str| fs::read_to_string(world.dir.path(&format!("{name}.pub"))).unwrap();
+        fs::write(
+            world.dir.path("authorized"),
+            public("key") + &public("locked"),
+        )
+        .unwrap();
+        fs::write(
+            world.dir.path("known"),
+            format!("sftp.test.invalid {}", public("host")),
+        )
+        .unwrap();
+        fs::write(
+            world.dir.path("wrong"),
+            format!("sftp.test.invalid {}", public("stranger")),
+        )
+        .unwrap();
+        fs::write(world.dir.path("empty"), "").unwrap();
+        let config = format!(
+            "HostKey {}\nAuthorizedKeysFile {}\nStrictModes no\nUsePAM no\nPidFile none\n\
+             KbdInteractiveAuthentication no\nSubsystem sftp internal-sftp\n",
+            world.dir.remote("host"),
+            world.dir.remote("authorized"),
+        );
+        fs::write(world.dir.path("sshd_config"), config).unwrap();
+        world
+    }
+
+    fn keygen(&self, name: &str, passphrase: &str) {
+        let status = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-C", "test", "-N", passphrase, "-f"])
+            .arg(self.dir.path(name))
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    fn script(&self, name: &str, body: &str) -> PathBuf {
+        let path = self.dir.path(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    fn proxy(&self) -> String {
+        let sshd = ["/usr/sbin/sshd", "/usr/bin/sshd"]
+            .into_iter()
+            .find(|path| Path::new(path).exists())
+            .expect("these tests need OpenSSH's sshd");
+        format!("{sshd} -i -f '{}'", self.dir.remote("sshd_config"))
+    }
+
+    fn config(&self, auth: Auth) -> SshConfig {
+        SshConfig::new(HOST)
+            .user(&self.user)
+            .known_hosts(self.dir.path("known"))
+            .auth(auth)
+            .option("ProxyCommand", self.proxy())
+    }
+
+    fn key(&self, name: &str, passphrase: Option<&str>) -> Auth {
+        Auth::Key {
+            path: self.dir.path(name),
+            passphrase: passphrase.map(Into::into),
+        }
+    }
+}
+
+fn connect(config: &SshConfig) -> straumr_sftp::Result<Sftp> {
+    Sftp::connect_with(
+        config,
+        SessionOptions {
+            connect_timeout: Duration::from_secs(10),
+            ..quick()
+        },
+    )
+}
+
+#[test]
+fn a_key_opens_a_working_session() {
+    let world = World::new();
+    let mut sftp = connect(&world.config(world.key("key", None))).unwrap();
+    let content = pattern(5_000_000);
+    sftp.upload_atomic(
+        world.dir.remote("f"),
+        content.as_slice(),
+        &Default::default(),
+    )
+    .unwrap();
+    assert!(sftp.read(world.dir.remote("f"), u64::MAX).unwrap() == content);
+    sftp.close().unwrap();
+}
+
+#[test]
+fn an_encrypted_key_needs_its_passphrase() {
+    let world = World::new();
+    let passphrase = "pass phrase's \"$x\" %h";
+    connect(&world.config(world.key("locked", Some(passphrase)))).unwrap();
+    for wrong in [None, Some("wrong")] {
+        let error = connect(&world.config(world.key("locked", wrong))).unwrap_err();
+        assert!(matches!(error, Error::Authentication(_)), "{error}");
+    }
+}
+
+#[test]
+fn paths_with_every_special_character_are_taken_literally() {
+    let world = World::new();
+    let odd = world.dir.path("odd %h \"q\" #\\ ~ it's");
+    fs::create_dir(&odd).unwrap();
+    for name in ["locked", "known"] {
+        fs::copy(world.dir.path(name), odd.join(name)).unwrap();
+    }
+    let auth = Auth::Key {
+        path: odd.join("locked"),
+        passphrase: Some("pass phrase's \"$x\" %h".into()),
+    };
+    let config = world.config(auth).known_hosts(odd.join("known"));
+    connect(&config).unwrap();
+}
+
+#[test]
+fn unknown_and_changed_host_keys_are_refused() {
+    let world = World::new();
+    for (known, text) in [
+        ("empty", "No ED25519 host key is known"),
+        ("wrong", "HAS CHANGED"),
+    ] {
+        for policy in [HostKeyPolicy::Strict, HostKeyPolicy::AcceptNew] {
+            if (known, policy) == ("empty", HostKeyPolicy::AcceptNew) {
+                continue;
+            }
+            let config = world
+                .config(world.key("key", None))
+                .known_hosts(world.dir.path(known))
+                .host_key_policy(policy);
+            match connect(&config).unwrap_err() {
+                Error::HostKey(failure) => {
+                    assert!(failure.message.contains(text), "{failure}");
+                    assert!(failure.exit.unwrap().contains("255"));
+                }
+                error => panic!("{known}: {error}"),
+            }
+        }
+    }
+    // Nothing was written by the refusals.
+    assert_eq!(fs::read(world.dir.path("empty")).unwrap(), b"");
+
+    let config = world
+        .config(world.key("key", None))
+        .known_hosts(world.dir.path("new"))
+        .host_key_policy(HostKeyPolicy::AcceptNew);
+    connect(&config).unwrap();
+    let strict = config.host_key_policy(HostKeyPolicy::Strict);
+    connect(&strict).unwrap();
+}
+
+#[test]
+fn a_port_has_its_own_host_key() {
+    let world = World::new();
+    let config = world.config(world.key("key", None)).port(2222);
+    assert!(matches!(connect(&config), Err(Error::HostKey(_))));
+    let known = fs::read_to_string(world.dir.path("known")).unwrap();
+    let known = known.replace("sftp.test.invalid", "[sftp.test.invalid]:2222");
+    fs::write(world.dir.path("known"), known).unwrap();
+    connect(&config).unwrap();
+}
+
+#[test]
+fn refused_credentials_are_an_authentication_error() {
+    let world = World::new();
+    for auth in [
+        world.key("stranger", None),
+        // This sshd has no right to check passwords, so it refuses them all.
+        Auth::Password("wrong".into()),
+    ] {
+        let started = Instant::now();
+        let error = connect(&world.config(auth)).unwrap_err();
+        assert!(matches!(error, Error::Authentication(_)), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(8));
+    }
+}
+
+/// The built-in askpass answers one exact question, so this pins the question
+/// the installed `ssh` asks, and that nothing else is answered.
+#[test]
+fn the_password_is_given_for_the_question_ssh_asks() {
+    let world = World::new();
+    let key = fs::read_to_string(world.dir.path("host.pub")).unwrap();
+    let known = format!("sftp.test.invalid {key}[sftp.test.invalid]:2222 {key}");
+    fs::write(world.dir.path("known"), known).unwrap();
+    let asked = world.dir.path("asked");
+    let body = format!("printf '%s' \"$1\" > '{}'; echo no", asked.display());
+    let recorder = world.script("ask", &body);
+    for port in [22, 2222] {
+        let config = world.config(Auth::Password("sesame".into())).port(port);
+        let error = connect(&config.clone().askpass(&recorder)).unwrap_err();
+        assert!(matches!(error, Error::Authentication(_)), "{error}");
+        let question = fs::read_to_string(&asked).unwrap();
+
+        // Run the askpass program as ssh would, in the environment of ssh.
+        let command = config.command(Duration::from_secs(1)).unwrap();
+        let variables: Vec<_> = command
+            .get_envs()
+            .filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned())))
+            .collect();
+        let get = |name: &str| variables.iter().find(|(n, _)| n == name).unwrap().1.clone();
+        assert_eq!(get("SSH_ASKPASS_REQUIRE"), "force");
+        let answer = |question: &str| {
+            let output = Command::new(get("SSH_ASKPASS"))
+                .env_clear()
+                .envs(variables.clone())
+                .arg(question)
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert_eq!(answer(&question), "sesame\n", "{question}");
+        assert_eq!(
+            answer("Are you sure you want to continue connecting (yes/no)? "),
+            ""
+        );
+        // The secret is nowhere on the command line.
+        assert!(!format!("{:?}", command.get_args().collect::<Vec<_>>()).contains("sesame"));
+    }
+}
+
+#[test]
+fn a_hanging_connection_is_given_up_on_time() {
+    let world = World::new();
+    let config = world.config(world.key("key", None));
+    let fake = world.script("hang", "exec sleep 30");
+    // A hang of ssh itself, and one of the network below it.
+    for config in [
+        config.clone().program(fake),
+        SshConfig::new(HOST).option("ProxyCommand", "sleep 30"),
+    ] {
+        let options = SessionOptions {
+            connect_timeout: Duration::from_millis(500),
+            ..quick()
+        };
+        let started = Instant::now();
+        let error = Sftp::connect_with(&config, options).unwrap_err();
+        assert!(matches!(error, Error::TimedOut(_)), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+}
+
+#[test]
+fn a_closed_connection_is_no_authentication_failure() {
+    let config = SshConfig::new(HOST).option("ProxyCommand", "false");
+    let error = connect(&config).unwrap_err();
+    assert!(matches!(error, Error::Connect(_)), "{error}");
+}
+
+#[test]
+fn the_caller_cannot_undo_the_fixed_options() {
+    let world = World::new();
+    let config = world
+        .config(world.key("key", None))
+        .known_hosts(world.dir.path("wrong"))
+        .option("StrictHostKeyChecking", "no");
+    assert!(matches!(connect(&config), Err(Error::HostKey(_))));
+}
+
+#[test]
+fn a_configuration_file_is_read_only_on_request() {
+    let world = World::new();
+    let file = world.dir.path("ssh_config");
+    // `Quiet` would hide the reason of a failure, and a terminal would break
+    // the protocol. Both are overruled.
+    fs::write(
+        &file,
+        format!(
+            "LogLevel QUIET\nRequestTTY force\nRemoteCommand id\nProxyCommand {}\n",
+            world.proxy()
+        ),
+    )
+    .unwrap();
+    let config = SshConfig::new(HOST)
+        .user(&world.user)
+        .known_hosts(world.dir.path("known"))
+        .config_file(SshConfigFile::File(file));
+    connect(&config.clone().auth(world.key("key", None))).unwrap();
+    let error = connect(&config.clone().auth(world.key("stranger", None))).unwrap_err();
+    assert!(matches!(error, Error::Authentication(_)), "{error}");
+    // The configuration can run programs, which would see the secret.
+    let error = connect(&config.auth(Auth::Password("x".into()))).unwrap_err();
+    assert!(matches!(error, Error::InvalidConfig(_)), "{error}");
+}
+
+#[test]
+fn unusable_settings_fail_before_anything_runs() {
+    let world = World::new();
+    let program = world.script("marker", &format!("touch '{}'", world.dir.remote("ran")));
+    let config = || world.config(world.key("key", None)).program(&program);
+    let locked = |p: &str| world.key("locked", Some(p));
+    let pipe = world.dir.path("pipe");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (what, config) in [
+        ("host", SshConfig::new("-oProxyCommand=x").program(&program)),
+        ("user", config().user("-oProxyCommand=x")),
+        ("port", config().port(0)),
+        ("key", config().auth(world.key("missing", None))),
+        (
+            "known hosts",
+            config().known_hosts(world.dir.path("missing")),
+        ),
+        ("directory", config().known_hosts(world.dir.path(""))),
+        ("passphrase", config().auth(locked("a\nb"))),
+        (
+            "password",
+            SshConfig::new(HOST)
+                .program(&program)
+                .auth(Auth::Password("x".into())),
+        ),
+        (
+            "variable",
+            config().user("a=b").auth(Auth::Password("x".into())),
+        ),
+        ("option name", config().option("-x", "y")),
+        ("option value", config().option("LogLevel", "x\ny")),
+        ("pipe", config().known_hosts(&pipe)),
+        ("leak", config().auth(locked("x")).option("sendenv", "*")),
+    ] {
+        let error = connect(&config).unwrap_err();
+        assert!(matches!(error, Error::InvalidConfig(_)), "{what}: {error}");
+    }
+    assert!(!world.dir.path("ran").exists());
+}
+
+#[test]
+fn text_after_the_server_has_spoken_is_not_about_the_login() {
+    let world = World::new();
+    // Says VERSION with the limits extension, then poses as ssh.
+    let body =
+        "printf '\\0\\0\\0\\040\\2\\0\\0\\0\\3\\0\\0\\0\\022limits@openssh.com\\0\\0\\0\\0011'
+echo 'Host key verification failed.' >&2
+exit 255";
+    let config = world
+        .config(Auth::Default)
+        .program(world.script("pose", body));
+    match connect(&config).unwrap_err() {
+        Error::Connect(failure) => assert!(failure.message.contains("Host key")),
+        error => panic!("{error}"),
+    }
+}

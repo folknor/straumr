@@ -1,0 +1,10 @@
+plainwire-sftp-proto and plainwire-sftp | https://github.com/duh-vcs/plainwire
+Commits c68691e7ae2bf550b45bbb591e1e9a87740a3a5b and
+319636c0662046b46c0d43840183497b42ae9621
+MIT: Copyright (c) 2026 Dan Habot
+Apache-2.0: the license text, without a copyright line.
+src/wire.rs began as the protocol crate: the message numbers, the attribute
+encoding, the request and reply layouts and the split decoder. Requests now
+borrow their fields and are written into one buffer, the missing requests and
+the OpenSSH extensions were added, lengths are checked, and decoding is strict.
+The driver crate was read and informed the operations. None of it is copied.
