@@ -1,0 +1,28 @@
+ws-net | https://github.com/jamesgober/ws-net
+Commit 0fa0c31867d0b3048cfd8e3df437ee89f118cf0f
+License: Apache-2.0 OR MIT (LICENSES/ws-net-APACHE, LICENSES/ws-net-MIT)
+MIT: Copyright (c) 2026 James Gober
+Apache-2.0: Copyright 2025 James Gober.
+The sans-IO engine (connection, frames, handshake, policy, limits, keepalive,
+prepared messages, SHA-1, base64), the shape of the blocking driver, their
+tests, and most of the fuzz targets in fuzz/src/main.rs. Changed:
+permessage-deflate, the extension parser, and no_std support removed; the
+client refuses any Sec-WebSocket-Extensions field; the message timeout also
+covers incomplete frame headers and control frames; the default frame limit
+raised to the message limit; limits and keepalive set on the client handshake;
+messages moved out instead of copied; frames the connection queues by itself
+(Pongs, keepalive Pings) not counted against the caller's output budget; the
+blocking driver's timeouts, write failures, idle clock, and close deadline
+rewritten. New: src/tokio.rs, src/ending.rs, src/url.rs, the examples,
+everything in autobahn/, the fuzzer itself (fuzz/src/engine.rs, fuzz/src/drivers.rs),
+and tests/{async_driver,async_model,blocking_driver,connections}.rs.
+
+parse-net | https://github.com/jamesgober/parse-net
+Commit 611f4182c624537bb958d5cc060bcdb5f4c9deaf
+License: Apache-2.0 OR MIT (LICENSES/parse-net-APACHE, LICENSES/parse-net-MIT)
+MIT: Copyright (c) 2026 James Gober
+Apache-2.0: Copyright 2025 James Gober.
+src/grammar.rs: the token, Host, and Origin rules and their test cases,
+rewritten to the handshake's needs without spans and error kinds. Its
+quote-aware list parser is replaced by a plain split at commas, since every
+list in a handshake holds tokens and a member that is not one is refused.

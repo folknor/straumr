@@ -1,0 +1,211 @@
+//! A small coverage-guided fuzzer: mutate an input from the corpus, run it,
+//! and keep it when it reached an edge, or an order of magnitude of visits to
+//! one, that no input did before. The counters are LLVM's (see
+//! `.cargo/config.toml`); every instrumented module hands its own to
+//! `__sanitizer_cov_8bit_counters_init` before `main`.
+
+use std::{
+    fs,
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+/// The counters of each module, as start and length.
+static MODULES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+#[unsafe(no_mangle)]
+extern "C" fn __sanitizer_cov_8bit_counters_init(start: *mut u8, end: *mut u8) {
+    let module = (start as usize, end as usize - start as usize);
+    let mut modules = MODULES.lock().unwrap();
+    if module.1 > 0 && !modules.contains(&module) {
+        modules.push(module);
+    }
+}
+
+/// Every module's counters. Only this thread runs instrumented code.
+fn counters(modules: &[(usize, usize)], mut each: impl FnMut(usize, &mut u8)) {
+    let mut index = 0;
+    for &(start, len) in modules {
+        for offset in 0..len {
+            // SAFETY: LLVM gave this range of writable, static counters, and
+            // nothing else refers to it while this runs.
+            each(index, unsafe { &mut *((start + offset) as *mut u8) });
+            index += 1;
+        }
+    }
+}
+
+/// Orders of magnitude of a count, one bit each.
+fn bucket(count: u8) -> u8 {
+    match count {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 4,
+        4..=7 => 8,
+        8..=15 => 16,
+        16..=31 => 32,
+        32..=127 => 64,
+        _ => 128,
+    }
+}
+
+/// xorshift64*.
+pub struct Rng(pub u64);
+
+impl Rng {
+    pub fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    pub fn below(&mut self, n: usize) -> usize {
+        ((self.next() >> 33) as usize) % n.max(1)
+    }
+}
+
+const MAX_LEN: usize = 4096;
+const BYTES: [u8; 16] = [
+    0, 1, 2, 8, 9, 10, 125, 126, 127, 128, 0x81, 0x82, 0x88, 0x89, 0xFE, 0xFF,
+];
+
+fn mutate(input: &mut Vec<u8>, other: &[u8], words: &[&[u8]], rng: &mut Rng) {
+    for _ in 0..1 + rng.below(6) {
+        let at = rng.below(input.len() + 1);
+        let here = input.get(at).copied();
+        match (rng.below(9), here) {
+            (0, Some(b)) => input[at] = b ^ (1 << rng.below(8)),
+            (1, Some(_)) => input[at] = BYTES[rng.below(BYTES.len())],
+            (2, Some(_)) => input[at] = rng.next() as u8,
+            (3, Some(b)) => input[at] = b.wrapping_add(rng.below(9) as u8).wrapping_sub(4),
+            (4, Some(_)) => {
+                let n = 1 + rng.below((input.len() - at).min(64));
+                drop(input.drain(at..at + n));
+            }
+            (5, Some(_)) => {
+                let n = 1 + rng.below((input.len() - at).min(64));
+                let piece = input[at..at + n].to_vec();
+                let to = rng.below(input.len() + 1);
+                drop(input.splice(to..to, piece));
+            }
+            (6, _) if !words.is_empty() => {
+                let word = words[rng.below(words.len())];
+                drop(input.splice(at..at, word.iter().copied()));
+            }
+            (7, _) if !other.is_empty() => {
+                let from = rng.below(other.len());
+                let n = 1 + rng.below(other.len() - from);
+                drop(input.splice(at..at, other[from..from + n].iter().copied()));
+            }
+            _ => {
+                let byte = rng.next() as u8;
+                input.insert(at, byte);
+            }
+        }
+    }
+    input.truncate(MAX_LEN);
+}
+
+fn save(directory: &Path, input: &[u8]) -> std::io::Result<String> {
+    fs::create_dir_all(directory)?;
+    let hash = input.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    let path = directory.join(format!("{hash:016x}"));
+    fs::write(&path, input)?;
+    Ok(path.display().to_string())
+}
+
+/// Runs `target` for `time`. The corpus is read from and added to
+/// `corpus/NAME`; an input that panics goes to `artifacts/NAME`. Returns
+/// whether none did.
+pub fn fuzz(
+    name: &str,
+    target: fn(&[u8]),
+    seeds: &[Vec<u8>],
+    words: &[&[u8]],
+    time: Duration,
+    seed: u64,
+) -> std::io::Result<bool> {
+    let modules = MODULES.lock().unwrap().clone();
+    let edges: usize = modules.iter().map(|m| m.1).sum();
+    assert!(edges > 0, "built without coverage: run it from fuzz/");
+    let corpus_dir = Path::new("corpus").join(name);
+    let mut queue: Vec<Vec<u8>> = vec![Vec::new()];
+    queue.extend(seeds.iter().cloned());
+    if let Ok(entries) = fs::read_dir(&corpus_dir) {
+        for entry in entries {
+            queue.push(fs::read(entry?.path())?);
+        }
+    }
+    let mut rng = Rng(seed | 1);
+    let mut corpus: Vec<Vec<u8>> = Vec::new();
+    let mut seen = vec![0u8; edges];
+    let start = Instant::now();
+    let mut report = start;
+    let mut runs = 0u64;
+    while start.elapsed() < time {
+        let fresh = queue.pop();
+        let given = fresh.is_some();
+        let input = fresh.unwrap_or_else(|| {
+            // The newer half gets more of the turns.
+            let pick = |rng: &mut Rng| {
+                let from = if rng.below(2) == 0 {
+                    corpus.len() / 2
+                } else {
+                    0
+                };
+                from + rng.below(corpus.len() - from)
+            };
+            let mut input = corpus[pick(&mut rng)].clone();
+            let other = pick(&mut rng);
+            mutate(&mut input, &corpus[other], words, &mut rng);
+            input
+        });
+        counters(&modules, |_, c| *c = 0);
+        let began = Instant::now();
+        let result = catch_unwind(AssertUnwindSafe(|| target(&input)));
+        let took = began.elapsed();
+        runs += 1;
+        if result.is_err() || took > Duration::from_secs(5) {
+            let path = save(&Path::new("artifacts").join(name), &input)?;
+            println!("{name}: FAILED after {runs} runs ({took:?}), input in {path}");
+            return Ok(false);
+        }
+        let mut new = false;
+        counters(&modules, |i, c| {
+            let b = bucket(*c);
+            if b & !seen[i] != 0 {
+                seen[i] |= b;
+                new = true;
+            }
+        });
+        if new {
+            if !given {
+                let _ = save(&corpus_dir, &input)?;
+            }
+            corpus.push(input);
+        } else if corpus.is_empty() {
+            corpus.push(input);
+        }
+        if report.elapsed() > Duration::from_secs(60) {
+            report = Instant::now();
+            let reached = seen.iter().filter(|&&b| b != 0).count();
+            println!(
+                "{name}: {runs} runs, {} inputs, {reached} edges",
+                corpus.len()
+            );
+        }
+    }
+    let reached = seen.iter().filter(|&&b| b != 0).count();
+    println!(
+        "{name}: passed, {runs} runs in {:?}, {} inputs, {reached} of {edges} edges",
+        start.elapsed(),
+        corpus.len()
+    );
+    Ok(true)
+}

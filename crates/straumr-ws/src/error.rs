@@ -1,0 +1,523 @@
+//! Error types: protocol and usage errors on an open connection
+//! ([`WsError`]) and opening-handshake refusals ([`HandshakeError`]).
+
+use std::{fmt, io};
+
+use crate::{close::CloseCode, conn::State};
+
+/// Why a connection failed, or why a call was refused.
+///
+/// Two kinds, told apart by [`close_code`](WsError::close_code):
+///
+/// - **Connection failures** (`Some(code)`): the peer broke the protocol, a
+///   budget was exceeded, or the transport ended early. The connection fails
+///   as RFC 6455 section 7.1.7 requires: it queues a Close frame with that
+///   code (except for 1006, which is never sent), stops reading, and reports
+///   the error once. Flush the output, then close the socket.
+/// - **Refused calls** (`None`): [`InvalidArgument`](WsError::InvalidArgument)
+///   and [`InvalidState`](WsError::InvalidState). The call did nothing and
+///   the connection is unchanged.
+///
+/// # Examples
+///
+/// ```
+/// use straumr_ws::{CloseCode, Connection, WsError};
+///
+/// let mut conn = Connection::server();
+/// // An unmasked frame from a client.
+/// assert_eq!(conn.feed(&[0x81, 0x02, b'h', b'i']), 4);
+/// let err = conn.poll().unwrap_err();
+/// assert_eq!(err, WsError::UnmaskedFrame);
+/// assert_eq!(err.close_code(), Some(CloseCode::PROTOCOL_ERROR));
+/// ```
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WsError {
+    /// RSV1, RSV2, or RSV3 is set. This crate negotiates no extension, so no
+    /// frame may set them (a compressed frame does). Close code 1002.
+    ReservedBits,
+    /// Opcode 0x3 to 0x7 or 0xB to 0xF. Close code 1002.
+    ReservedOpcode,
+    /// A control frame (close, ping, pong) without FIN. Close code 1002.
+    FragmentedControl,
+    /// A received control frame with a payload over 125 bytes. Close code
+    /// 1002. (The frame codec, [`FrameHeader::encode`](crate::frame::FrameHeader::encode),
+    /// also reports it for a header it refuses to write.)
+    ControlTooLong,
+    /// A payload length not in its shortest encoding, or a 64-bit length
+    /// with the most significant bit set. Close code 1002.
+    InvalidLength,
+    /// A server received an unmasked frame. Close code 1002.
+    UnmaskedFrame,
+    /// A client received a masked frame. Close code 1002.
+    MaskedFrame,
+    /// A continuation frame with no fragmented message in progress. Close
+    /// code 1002.
+    UnexpectedContinuation,
+    /// A new text or binary frame while a fragmented message is in progress.
+    /// Close code 1002.
+    ExpectedContinuation,
+    /// A text message (or close reason) that is not valid UTF-8, detected as
+    /// soon as the offending byte arrives. Close code 1007.
+    InvalidUtf8,
+    /// A frame larger than [`Limits::max_frame`](crate::Limits::max_frame),
+    /// refused from its header. Close code 1009.
+    FrameTooLarge,
+    /// A message larger than
+    /// [`Limits::max_message`](crate::Limits::max_message), refused before
+    /// the frame that would exceed it is read. Close code 1009.
+    MessageTooLarge,
+    /// A Close frame with a one-byte payload. Close code 1002.
+    InvalidClosePayload,
+    /// A received Close frame whose status code may not appear on the wire
+    /// (1005, 1006, 1015, or an unassigned code). Close code 1002.
+    InvalidCloseCode,
+    /// The peer closed the transport without a closing handshake. No Close
+    /// frame can be sent; the status is 1006 (abnormal closure).
+    UnexpectedEof,
+    /// A refused call: an argument the protocol does not allow, such as a
+    /// Ping payload over 125 bytes, a close code that may not be sent, or a
+    /// close reason over 123 bytes. The text names the rule. Nothing was
+    /// sent and the connection is unchanged.
+    InvalidArgument(&'static str),
+    /// A refused call: made in the wrong state, for example sending after a
+    /// Close frame was sent. The text names the rule. Nothing was sent and
+    /// the connection is unchanged.
+    InvalidState(&'static str),
+    /// Refused: this client has no masking keys because the operating
+    /// system's random source failed when it was created
+    /// ([`Connection::client`](crate::Connection::client)). Nothing was
+    /// queued; create the connection again with
+    /// [`Connection::try_client`](crate::Connection::try_client) and fail the
+    /// connection attempt if it errors.
+    RandomUnavailable,
+    /// Refused: the send would take the pending output over
+    /// [`Limits::max_output`](crate::Limits::max_output). Nothing was
+    /// queued. Write the output and retry once
+    /// [`buffered_output`](crate::Connection::buffered_output) has fallen,
+    /// or close by policy (1008, or 1013 Try Again Later): the peer is not
+    /// reading.
+    OutputFull,
+    /// No byte arrived for the keepalive's idle timeout. A Close with 1001
+    /// (Going Away) was queued; flush it with a short write deadline, then
+    /// close the transport.
+    IdleTimeout,
+    /// The peer did not answer this end's Close within the close timeout.
+    /// Nothing more is sent (1006 is reported, never sent); close the
+    /// transport.
+    CloseTimeout,
+    /// A data message, a frame header, or a control frame stayed incomplete
+    /// past the message timeout (a slow peer holds its memory). A Close with 1008 was queued; flush it,
+    /// then close the transport.
+    MessageTimeout,
+    /// Memory for an incoming message could not be allocated: the system
+    /// is out of memory (the message itself was within its budget). A
+    /// Close with 1011 (Internal Error) was queued instead of the process
+    /// aborting; flush it, then close the transport, and lower the budgets
+    /// or the number of connections.
+    AllocationFailed,
+}
+
+impl WsError {
+    /// For a connection failure, its status code: the code of the Close
+    /// frame queued in the output, or 1006 for
+    /// [`UnexpectedEof`](WsError::UnexpectedEof) (nothing can be sent then).
+    /// `None` for a refused call, which leaves the connection unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_ws::{CloseCode, WsError};
+    ///
+    /// assert_eq!(WsError::InvalidUtf8.close_code(), Some(CloseCode::INVALID_PAYLOAD));
+    /// assert_eq!(WsError::FrameTooLarge.close_code(), Some(CloseCode::MESSAGE_TOO_BIG));
+    /// assert_eq!(WsError::UnexpectedEof.close_code(), Some(CloseCode::ABNORMAL));
+    /// assert_eq!(WsError::InvalidArgument("x").close_code(), None);
+    /// assert_eq!(WsError::InvalidState("x").close_code(), None);
+    /// ```
+    #[must_use]
+    pub const fn close_code(&self) -> Option<CloseCode> {
+        match self {
+            Self::ReservedBits
+            | Self::ReservedOpcode
+            | Self::FragmentedControl
+            | Self::ControlTooLong
+            | Self::InvalidLength
+            | Self::UnmaskedFrame
+            | Self::MaskedFrame
+            | Self::UnexpectedContinuation
+            | Self::ExpectedContinuation
+            | Self::InvalidClosePayload
+            | Self::InvalidCloseCode => Some(CloseCode::PROTOCOL_ERROR),
+            Self::InvalidUtf8 => Some(CloseCode::INVALID_PAYLOAD),
+            Self::FrameTooLarge | Self::MessageTooLarge => Some(CloseCode::MESSAGE_TOO_BIG),
+            Self::UnexpectedEof => Some(CloseCode::ABNORMAL),
+            Self::IdleTimeout => Some(CloseCode::GOING_AWAY),
+            Self::CloseTimeout => Some(CloseCode::ABNORMAL),
+            Self::MessageTimeout => Some(CloseCode::POLICY_VIOLATION),
+            Self::AllocationFailed => Some(CloseCode::INTERNAL_ERROR),
+            Self::InvalidArgument(_)
+            | Self::InvalidState(_)
+            | Self::RandomUnavailable
+            | Self::OutputFull => None,
+        }
+    }
+}
+
+impl fmt::Display for WsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::ReservedBits => "reserved bits set, and no extension was negotiated",
+            Self::ReservedOpcode => "reserved opcode",
+            Self::FragmentedControl => "fragmented control frame",
+            Self::ControlTooLong => "control frame payload over 125 bytes",
+            Self::InvalidLength => "payload length not minimally encoded or over 2^63",
+            Self::UnmaskedFrame => "unmasked frame from a client",
+            Self::MaskedFrame => "masked frame from a server",
+            Self::UnexpectedContinuation => "continuation frame without a message in progress",
+            Self::ExpectedContinuation => "new data frame inside a fragmented message",
+            Self::InvalidUtf8 => "text is not valid UTF-8",
+            Self::FrameTooLarge => "frame exceeds the configured limit",
+            Self::MessageTooLarge => "message exceeds the configured limit",
+            Self::InvalidClosePayload => "close frame payload of one byte",
+            Self::InvalidCloseCode => "close status code not allowed on the wire",
+            Self::UnexpectedEof => "transport closed without a closing handshake",
+            Self::InvalidArgument(rule) => return write!(f, "invalid argument: {rule}"),
+            Self::InvalidState(rule) => return write!(f, "invalid call order: {rule}"),
+            Self::RandomUnavailable => "no masking keys: the OS random source failed",
+            Self::OutputFull => "the send would exceed the output budget",
+            Self::IdleTimeout => "no input within the idle timeout",
+            Self::CloseTimeout => "the peer did not answer the Close within the close timeout",
+            Self::MessageTimeout => "a message stayed incomplete past the message timeout",
+            Self::AllocationFailed => "memory for an incoming message could not be allocated",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl core::error::Error for WsError {}
+
+/// Why an opening handshake was refused.
+///
+/// On the server, answer with [`write_response`](HandshakeError::write_response)
+/// (or, behind an HTTP layer, with [`status`](HandshakeError::status) and,
+/// for [`UnsupportedVersion`](HandshakeError::UnsupportedVersion), the
+/// `sec-websocket-version: 13` header RFC 6455 section 4.4 requires), then
+/// close the connection. On the client, the connection cannot be used.
+///
+/// # Examples
+///
+/// ```
+/// use straumr_ws::{HandshakeError, ServerHandshake};
+///
+/// let headers = [("Host", &b"a"[..]), ("Upgrade", b"websocket"), ("Connection", b"Upgrade"),
+///                ("Sec-WebSocket-Version", b"8"), ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ==")];
+/// let err = ServerHandshake::from_request("GET", "/", headers).unwrap_err();
+/// assert_eq!(err, HandshakeError::UnsupportedVersion);
+/// assert_eq!(err.status(), 426);
+/// ```
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HandshakeError {
+    /// The request method is not `GET`.
+    NotGet,
+    /// The head is not strict HTTP/1.1: a bad request or status line (only
+    /// `HTTP/1.1` is accepted), a bare CR or LF, a malformed field line,
+    /// or (from [`from_request`](crate::ServerHandshake::from_request)) a
+    /// target that is empty or not visible ASCII.
+    MalformedHead,
+    /// The head did not end within
+    /// [`ServerHandshake::MAX_HEAD`](crate::ServerHandshake::MAX_HEAD)
+    /// bytes. Answered with 431.
+    HeadTooLarge,
+    /// No `Host` field, more than one, or one that is not visible ASCII.
+    InvalidHost,
+    /// More than one `Origin` field, or one that is not visible ASCII.
+    InvalidOrigin,
+    /// No `Upgrade` field listing `websocket`.
+    MissingUpgrade,
+    /// No `Connection` field listing `upgrade`.
+    MissingConnectionUpgrade,
+    /// No `Sec-WebSocket-Key` field, or more than one.
+    MissingKey,
+    /// `Sec-WebSocket-Key` is not the base64 encoding of 16 bytes.
+    InvalidKey,
+    /// `Sec-WebSocket-Version` is missing, repeated, or not `13`.
+    UnsupportedVersion,
+    /// A `Sec-WebSocket-Protocol` entry is not a token, or the protocol the
+    /// server chose was not offered.
+    InvalidProtocol,
+    /// The client side: the response status is not 101.
+    NotSwitching(u16),
+    /// The client side: `Sec-WebSocket-Accept` is missing or does not match
+    /// the key that was sent.
+    AcceptMismatch,
+    /// The client side: the server accepted an extension that was not
+    /// offered: this client offers none, so any `Sec-WebSocket-Extensions`.
+    UnexpectedExtension,
+    /// A host, path, or origin passed to
+    /// [`ClientHandshake`](crate::ClientHandshake) is empty or contains
+    /// whitespace or control characters, or the path does not start with
+    /// `/`.
+    InvalidRequest,
+    /// The upgrade request declares a body (`Transfer-Encoding`, or a
+    /// `Content-Length` other than `0`). The bytes after the head must be
+    /// WebSocket frames only, or a front proxy that reads the body would
+    /// disagree with this end about where the frames start (request
+    /// smuggling). Answer `400`.
+    UnexpectedBody,
+    /// The server's policy refused the `Origin` (or its absence): the page
+    /// is not one allowed to connect (cross-site WebSocket hijacking).
+    /// Answer `403`.
+    OriginRefused,
+    /// The server's policy requires a subprotocol and the client offered
+    /// none of the server's. Answer `400`.
+    ProtocolRequired,
+    /// The client side: the operating system's random source failed, so no
+    /// unpredictable nonce exists for this handshake. Nothing is written;
+    /// retry later or fail the connection attempt.
+    RandomUnavailable,
+    /// The server's policy refused the `Host`: it is not one of this
+    /// server's names (DNS rebinding). Answer `403`.
+    HostRefused,
+}
+
+impl HandshakeError {
+    /// The HTTP status a server should answer a refused request with: 426
+    /// for an unsupported version, 431 for an oversized head, 403 for a
+    /// refused Origin, 400 otherwise (client-side errors also report 400,
+    /// and [`RandomUnavailable`](Self::RandomUnavailable) 500; they are not
+    /// answered).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert_eq!(straumr_ws::HandshakeError::InvalidKey.status(), 400);
+    /// assert_eq!(straumr_ws::HandshakeError::UnsupportedVersion.status(), 426);
+    /// assert_eq!(straumr_ws::HandshakeError::OriginRefused.status(), 403);
+    /// ```
+    #[must_use]
+    pub const fn status(&self) -> u16 {
+        match self {
+            Self::UnsupportedVersion => 426,
+            Self::HeadTooLarge => 431,
+            Self::OriginRefused | Self::HostRefused => 403,
+            Self::RandomUnavailable => 500,
+            _ => 400,
+        }
+    }
+
+    /// Appends the complete HTTP response refusing the request: the
+    /// [`status`](Self::status) line, `sec-websocket-version: 13` for an
+    /// unsupported version, an empty body, and `connection: close`. Close
+    /// the connection after writing it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut out = Vec::new();
+    /// straumr_ws::HandshakeError::MissingUpgrade.write_response(&mut out);
+    /// assert_eq!(out, b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+    /// ```
+    pub fn write_response(&self, out: &mut Vec<u8>) {
+        // budget: fixed
+        out.extend_from_slice(match self.status() {
+            426 => &b"HTTP/1.1 426 Upgrade Required\r\nsec-websocket-version: 13\r\n"[..],
+            431 => b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
+            403 => b"HTTP/1.1 403 Forbidden\r\n",
+            500 => b"HTTP/1.1 500 Internal Server Error\r\n",
+            _ => b"HTTP/1.1 400 Bad Request\r\n",
+        });
+        out.extend_from_slice(b"content-length: 0\r\nconnection: close\r\n\r\n");
+    }
+}
+
+impl fmt::Display for HandshakeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotGet => f.write_str("the opening handshake must be a GET request"),
+            Self::MalformedHead => f.write_str("the HTTP head is not well-formed HTTP/1.1"),
+            Self::HeadTooLarge => f.write_str("the HTTP head exceeds 16 KiB"),
+            Self::InvalidHost => f.write_str("missing, repeated, or invalid Host"),
+            Self::InvalidOrigin => f.write_str("repeated or invalid Origin"),
+            Self::MissingUpgrade => f.write_str("missing `Upgrade: websocket`"),
+            Self::MissingConnectionUpgrade => f.write_str("missing `Connection: upgrade`"),
+            Self::MissingKey => f.write_str("missing or repeated Sec-WebSocket-Key"),
+            Self::InvalidKey => f.write_str("Sec-WebSocket-Key is not 16 base64-encoded bytes"),
+            Self::UnsupportedVersion => f.write_str("Sec-WebSocket-Version must be 13"),
+            Self::InvalidProtocol => f.write_str("invalid or unoffered subprotocol"),
+            Self::NotSwitching(status) => {
+                write!(
+                    f,
+                    "server answered {status} instead of 101 Switching Protocols"
+                )
+            }
+            Self::AcceptMismatch => f.write_str("Sec-WebSocket-Accept does not match the key"),
+            Self::UnexpectedExtension => {
+                f.write_str("server accepted an extension that was not offered")
+            }
+            Self::InvalidRequest => f.write_str(
+                "host, path, or origin is empty or contains whitespace or control characters",
+            ),
+            Self::UnexpectedBody => f.write_str(
+                "the upgrade request declares a body (Transfer-Encoding or Content-Length)",
+            ),
+            Self::OriginRefused => f.write_str("the Origin is not allowed to connect"),
+            Self::ProtocolRequired => f.write_str("none of the server's subprotocols was offered"),
+            Self::RandomUnavailable => f.write_str("the operating system's random source failed"),
+            Self::HostRefused => f.write_str("the Host is not one of this server's names"),
+        }
+    }
+}
+
+impl core::error::Error for HandshakeError {}
+
+/// Why a driver call ([`blocking`](crate::blocking) or `tokio`) failed.
+///
+/// # Examples
+///
+/// ```
+/// use straumr_ws::{Error, HandshakeError, WsError};
+///
+/// let e = Error::from(WsError::InvalidUtf8);
+/// assert_eq!(e.to_string(), "protocol: text is not valid UTF-8");
+/// assert!(matches!(Error::from(HandshakeError::OriginRefused), Error::Handshake(_)));
+/// assert!(Error::from(std::io::Error::from(std::io::ErrorKind::TimedOut)).is_timeout());
+/// ```
+#[non_exhaustive]
+#[derive(Debug)]
+pub enum Error {
+    /// The stream failed.
+    Io(io::Error),
+    /// The connection failed, with its Close frame sent if one could be; or
+    /// a call was refused.
+    Protocol(WsError),
+    /// The opening handshake was refused. On the server side the refusal was
+    /// written first. A client finds the server's status in
+    /// [`HandshakeError::NotSwitching`].
+    Handshake(HandshakeError),
+    /// The connection is closed, or closing after this end's Close: nothing
+    /// more can be sent, or, from a receive, nothing more will arrive.
+    Closed,
+}
+
+impl Error {
+    /// The error of a send the engine refused in `state`.
+    pub(crate) fn refused(e: WsError, state: State) -> Self {
+        match e {
+            WsError::InvalidState(_) if state != State::Open => Self::Closed,
+            e => Self::Protocol(e),
+        }
+    }
+
+    /// Whether the stream timed out or would have blocked. In the blocking
+    /// driver the connection is intact then: call again to go on.
+    ///
+    /// # Examples
+    ///
+    /// See [`Error`].
+    #[must_use]
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Io(e) if is_timeout(e))
+    }
+}
+
+/// Whether `e` says "not now" rather than "broken". A socket's read timeout
+/// is `WouldBlock` on Unix and `TimedOut` on Windows.
+pub(crate) fn is_timeout(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
+/// The same error again: `io::Error` cannot be cloned.
+pub(crate) fn again(e: &io::Error) -> io::Error {
+    // budget: fixed: one error message
+    match e.raw_os_error() {
+        Some(code) => io::Error::from_raw_os_error(code),
+        None => io::Error::new(e.kind(), e.to_string()),
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "i/o: {e}"),
+            Self::Protocol(e) => write!(f, "protocol: {e}"),
+            Self::Handshake(e) => write!(f, "handshake: {e}"),
+            Self::Closed => f.write_str("the connection is closed"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Protocol(e) => Some(e),
+            Self::Handshake(e) => Some(e),
+            Self::Closed => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<WsError> for Error {
+    fn from(e: WsError) -> Self {
+        Self::Protocol(e)
+    }
+}
+
+impl From<HandshakeError> for Error {
+    fn from(e: HandshakeError) -> Self {
+        Self::Handshake(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::string::ToString;
+
+    use super::*;
+
+    #[test]
+    fn test_ws_error_protocol_errors_map_to_close_codes() {
+        assert_eq!(
+            WsError::ReservedOpcode.close_code(),
+            Some(CloseCode::PROTOCOL_ERROR)
+        );
+        assert_eq!(
+            WsError::MessageTooLarge.close_code(),
+            Some(CloseCode::MESSAGE_TOO_BIG)
+        );
+        assert_eq!(
+            WsError::UnexpectedEof.close_code(),
+            Some(CloseCode::ABNORMAL)
+        );
+        assert_eq!(WsError::InvalidArgument("x").close_code(), None);
+    }
+
+    #[test]
+    fn test_errors_display_states_rule() {
+        assert_eq!(
+            WsError::InvalidState("closed").to_string(),
+            "invalid call order: closed"
+        );
+        assert_eq!(
+            WsError::InvalidArgument("too long").to_string(),
+            "invalid argument: too long"
+        );
+        assert!(
+            HandshakeError::NotSwitching(404)
+                .to_string()
+                .contains("404")
+        );
+        assert_eq!(HandshakeError::UnsupportedVersion.status(), 426);
+    }
+}

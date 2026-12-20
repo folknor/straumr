@@ -1,0 +1,33 @@
+[package]
+name = "straumr-ws"
+description = "Pure-Rust WebSocket client and server: a sans-IO engine with blocking and tokio drivers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# The async driver. It needs tokio for its traits, its timer, and to ask
+# whether a task has used its share of a turn.
+tokio = ["dep:tokio", "dep:futures-core", "dep:futures-sink"]
+
+[dependencies]
+getrandom = "0.4"
+tokio = { version = "1", optional = true, default-features = false, features = ["rt", "time"] }
+futures-core = { version = "0.3", optional = true, default-features = false }
+futures-sink = { version = "0.3", optional = true, default-features = false }
+
+[[example]]
+name = "autobahn"
+required-features = ["tokio"]
+
+[[example]]
+name = "connections"
+required-features = ["tokio"]
+
+[dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+proptest = { version = "1", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }

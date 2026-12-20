@@ -1,0 +1,152 @@
+//! WebSocket (RFC 6455), client and server.
+//!
+//! The protocol is a sans-IO engine, [`Connection`]: bytes in, messages out,
+//! and the other way round, with every size bounded. Two drivers run it over
+//! a stream the caller opened, TLS or not:
+//!
+//! - [`blocking`], over any `Read + Write`;
+//! - `tokio` (feature `tokio`, off by default), over any
+//!   `AsyncRead + AsyncWrite`, with halves two tasks can hold.
+//!
+//! ## A blocking client
+//!
+//! ```no_run
+//! use std::net::TcpStream;
+//! use straumr_ws::{ClientHandshake, Limits, WsUrl, blocking};
+//!
+//! let url = WsUrl::parse("ws://127.0.0.1:9222/devtools/page/1")?;
+//! let stream = TcpStream::connect((url.host(), url.port()))?;
+//! let handshake = ClientHandshake::try_new()?.with_limits(Limits::new().with_max_message(1 << 30));
+//! let (mut ws, _protocol) =
+//!     blocking::connect_with(stream, url.authority(), url.target(), &handshake)?;
+//! ws.send_text(r#"{"id":1,"method":"Page.enable"}"#)?;
+//! println!("{:?}", ws.read()?);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! ## A server behind any HTTP server
+//!
+//! [`ServerHandshake::from_request`] takes the method, the target, and the
+//! header fields as `(name, value)` pairs, and gives back the fields of the
+//! `101`. The HTTP server sends them, then hands over the stream and
+//! whatever bytes it had read past the head.
+//!
+//! ```
+//! use straumr_ws::{AcceptPolicy, Limits, ServerHandshake};
+//!
+//! # let headers = [("Host", &b"a.example"[..]), ("Upgrade", b"websocket"), ("Connection", b"Upgrade"),
+//! #     ("Sec-WebSocket-Version", b"13"), ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ=="),
+//! #     ("Sec-WebSocket-Protocol", b"jmap")];
+//! let policy = AcceptPolicy::new()
+//!     .with_protocols(&["jmap"])?
+//!     .with_limits(Limits::new().with_max_message(64 * 1024));
+//! let handshake = ServerHandshake::from_request("GET", "/ws", headers)?;
+//! let decision = policy.check(&handshake)?; // Origin, Host, subprotocol
+//! for (name, value) in handshake.response_fields(decision.protocol)? {
+//!     // Add each to a `101 Switching Protocols` response.
+//!     # let _ = (name, value);
+//! }
+//! let connection = policy.connection();
+//! // blocking::WebSocket::from_upgraded(stream, &leftover, connection)
+//! # let _ = connection;
+//! # Ok::<(), straumr_ws::HandshakeError>(())
+//! ```
+//!
+//! A refusal ([`HandshakeError`]) knows its HTTP [`status`](HandshakeError::status).
+//! Without an HTTP server, [`blocking::accept`] and its async counterpart read
+//! the request from the stream themselves.
+//!
+//! ## What is enforced
+//!
+//! Masking direction, reserved bits and opcodes, control-frame rules,
+//! minimal length encoding, fragmentation order, UTF-8 as it arrives, close
+//! codes, and the [`Limits`] on frames and messages. A violation fails the
+//! connection with the matching close code ([`WsError::close_code`]). Pings
+//! are answered and Close frames echoed by the engine: an application must
+//! not answer a Ping itself.
+//!
+//! What a peer sends cannot grow memory past the budgets: reassembly grows
+//! with the bytes that arrive, never with the length a header claims, and a
+//! message that stops arriving times out ([`Keepalive`], 60 s by default).
+//! An idle connection holds no buffers at all
+//! ([`Connection::release_memory`]; the async driver does this by itself).
+//!
+//! There are no extensions. A server declines every offer by not answering
+//! it, a client fails a server that accepts one, and a compressed frame is a
+//! protocol error, refused from its header.
+//!
+//! ## Broadcast
+//!
+//! A [`PreparedMessage`] is encoded once and cheap to clone: put a clone in
+//! each subscriber's queue.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod base64;
+pub mod blocking;
+mod close;
+mod conn;
+mod ending;
+mod error;
+pub mod frame;
+mod grammar;
+mod handshake;
+mod head;
+mod keepalive;
+mod keys;
+mod limits;
+mod message;
+mod policy;
+mod prepared;
+mod sha1;
+#[cfg(feature = "tokio")]
+pub mod tokio;
+mod url;
+
+pub use close::{CloseCode, CloseFrame};
+pub use conn::{Connection, Event, Role, Sender, State};
+pub use error::{Error, HandshakeError, WsError};
+pub use handshake::{
+    AcceptKey, ClientHandshake, HeadReader, ResponseFields, ServerHandshake, Verified, accept_key,
+};
+pub use keepalive::{Keepalive, Millis, Tick};
+pub use limits::Limits;
+pub use message::{Message, MessageKind, Stats};
+pub use policy::{AcceptPolicy, Accepted, Acceptor, Decision, OriginPolicy, accept, write_refusal};
+pub use prepared::PreparedMessage;
+pub use url::WsUrl;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test_public_types_send_and_sync_compile() {
+        fn assert<T: Send + Sync>() {}
+        assert::<crate::Connection>();
+        assert::<crate::ServerHandshake>();
+        assert::<crate::ClientHandshake>();
+        assert::<crate::WsError>();
+        assert::<crate::HandshakeError>();
+        assert::<crate::Error>();
+        assert::<crate::Limits>();
+        assert::<crate::HeadReader>();
+        assert::<crate::AcceptPolicy>();
+        assert::<crate::OriginPolicy>();
+        assert::<crate::Acceptor>();
+        assert::<crate::Accepted>();
+        assert::<crate::PreparedMessage>();
+        assert::<crate::Message>();
+        assert::<crate::Keepalive>();
+        assert::<crate::Stats>();
+        assert::<crate::Sender<'static>>();
+        assert::<crate::WsUrl>();
+    }
+
+    #[test]
+    fn test_connection_inline_size_at_most_512_bytes() {
+        // Many idle connections: the inline part is what an idle one costs
+        // once its buffers are released.
+        let size = core::mem::size_of::<crate::Connection>();
+        assert!(size <= 512, "size_of::<Connection>() = {size}");
+    }
+}
