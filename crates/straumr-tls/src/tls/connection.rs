@@ -138,12 +138,6 @@ enum ResumptionSessionKind {
 /// `config.max_version`.
 pub struct Connection {
     inner: Engine,
-    /// Pending outbound DTLS datagrams; [`Connection::pop`] returns one per
-    /// call. Empty for TLS engines, which return their entire write buffer
-    /// in one call. Always constructed (keeps the connection constructors
-    /// uniform); only read on the DTLS paths, hence dead when `dtls` is off.
-    #[cfg_attr(not(any()), allow(dead_code))]
-    pending_dtls: alloc::collections::VecDeque<Vec<u8>>,
     /// Transparent pluggable signer (from [`Config::signer`]), brokered by
     /// [`Connection::drive`]. `None` when the identity signs in-process.
     signer: Option<alloc::sync::Arc<dyn super::signer::HandshakeSigner>>,
@@ -695,7 +689,6 @@ impl Connection {
             }));
             return Ok(Connection {
                 inner,
-                pending_dtls: alloc::collections::VecDeque::new(),
                 signer: config.signer.clone(),
                 active_sign: None,
                 aborted: false,
@@ -710,7 +703,6 @@ impl Connection {
         };
         Ok(Connection {
             inner,
-            pending_dtls: alloc::collections::VecDeque::new(),
             signer: config.signer.clone(),
             active_sign: None,
             aborted: false,
@@ -755,7 +747,6 @@ impl Connection {
                     let inner = Engine::ServerTls13(Box::new(build_tls13_server(config)?));
                     return Ok(Connection {
                         inner,
-                        pending_dtls: alloc::collections::VecDeque::new(),
                         signer: config.signer.clone(),
                         active_sign: None,
                         aborted: false,
@@ -765,7 +756,6 @@ impl Connection {
                     let inner = Engine::ServerTls12(Box::new(build_tls12_server(config)?));
                     return Ok(Connection {
                         inner,
-                        pending_dtls: alloc::collections::VecDeque::new(),
                         signer: config.signer.clone(),
                         active_sign: None,
                         aborted: false,
@@ -784,7 +774,6 @@ impl Connection {
             }));
             return Ok(Connection {
                 inner,
-                pending_dtls: alloc::collections::VecDeque::new(),
                 signer: config.signer.clone(),
                 active_sign: None,
                 aborted: false,
@@ -797,7 +786,6 @@ impl Connection {
         };
         Ok(Connection {
             inner,
-            pending_dtls: alloc::collections::VecDeque::new(),
             signer: config.signer.clone(),
             active_sign: None,
             aborted: false,
@@ -986,12 +974,11 @@ impl Connection {
             Engine::ServerTlsAuto(c) => c.feed(wire_in)?,
             Engine::ClientTlsAuto(c) => c.feed(wire_in)?,
         }
-        // Eagerly pull DTLS datagrams into the buffer.
         Ok(wire_in.len())
     }
 
-    /// Wire bytes the engine wants to send to the peer. For TLS, this is a
-    /// contiguous stream slice; for DTLS, this is one datagram per call.
+    /// Wire bytes the engine wants to send to the peer. This is a
+    /// contiguous stream slice.
     pub fn pop(&mut self) -> Result<Vec<u8>, Error> {
         let bytes: Vec<u8> = match &mut self.inner {
             Engine::ClientTls13(c) => c.write_tls(),
@@ -1155,7 +1142,7 @@ impl Connection {
     /// over, stop using it - and never let both sides write: two writers
     /// would reuse a sequence number, and with it an AEAD nonce.
     pub fn export_established(&self) -> Result<super::ExportedState, Error> {
-        if self.aborted || self.active_sign.is_some() || !self.pending_dtls.is_empty() {
+        if self.aborted || self.active_sign.is_some() {
             return Err(Error::InappropriateState);
         }
         let st = match &self.inner {
@@ -1217,7 +1204,6 @@ impl Connection {
         };
         Ok(Connection {
             inner,
-            pending_dtls: alloc::collections::VecDeque::new(),
             signer: config.signer.clone(),
             active_sign: None,
             aborted: false,
@@ -1493,28 +1479,6 @@ impl Connection {
         }
     }
 
-    fn tls12_client_mut(&mut self) -> Option<&mut super::conn::ClientConnection12> {
-        match &mut self.inner {
-            Engine::ClientTls12(c) => Some(c),
-            Engine::ClientTlsAuto(a) => match &mut a.inner {
-                ClientInner::Tls12(c) => Some(c),
-                ClientInner::Tls13(_) => None,
-            },
-            _ => None,
-        }
-    }
-
-    fn tls12_server_mut(&mut self) -> Option<&mut super::conn::ServerConnection12<ConfigRng>> {
-        match &mut self.inner {
-            Engine::ServerTls12(c) => Some(c),
-            Engine::ServerTlsAuto(a) => match &mut a.resolved {
-                Some(ResolvedServer::Tls12(c)) => Some(c),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
     fn tls12_server(&self) -> Option<&super::conn::ServerConnection12<ConfigRng>> {
         match &self.inner {
             Engine::ServerTls12(c) => Some(c),
@@ -1698,39 +1662,7 @@ impl Connection {
         }
     }
 
-    /// TLS 1.2 secure renegotiation (RFC 5746). On a client, sends a new
-    /// ClientHello (client-initiated renegotiation, OpenSSL's `R` in
-    /// `s_client`); on a server, sends a `HelloRequest` asking the client to
-    /// renegotiate (server-initiated, which the client may decline with a
-    /// `no_renegotiation` warning). The new handshake runs under the current
-    /// keys; drain it with [`pop`](Self::pop) and keep feeding the peer's
-    /// bytes as usual. [`renegotiation_count`](Self::renegotiation_count)
-    /// rises when it completes; application data sent meanwhile is held
-    /// back until then, and data the peer sends meanwhile is delivered.
-    ///
-    /// Errors with [`Error::InappropriateState`] unless
-    /// [`Config::renegotiation`](super::Config::renegotiation) is enabled and
-    /// the connection is an established TLS 1.2 session with an AEAD suite
-    /// (not a `tls-legacy` version), negotiated Extended Master Secret, has
-    /// no renegotiation already in flight and has not sent `close_notify`.
-    /// TLS 1.3 has no renegotiation (see
-    /// [`request_key_update`](Self::request_key_update)); neither do DTLS
-    /// and QUIC here.
-    pub fn renegotiate(&mut self) -> Result<(), Error> {
-        if self.aborted {
-            return Err(Error::InappropriateState);
-        }
-        if let Some(c) = self.tls12_client_mut() {
-            c.renegotiate()
-        } else if let Some(c) = self.tls12_server_mut() {
-            c.renegotiate()
-        } else {
-            Err(Error::InappropriateState)
-        }
-    }
-
-    /// Completed TLS 1.2 renegotiations on this connection (either side
-    /// initiating). Always 0 on other protocol versions.
+    #[cfg(test)]
     pub fn renegotiation_count(&self) -> u32 {
         if let Some(c) = self.tls12_client() {
             c.renegotiation_count()
@@ -1740,42 +1672,6 @@ impl Connection {
             0
         }
     }
-
-    /// Whether a TLS 1.2 renegotiation handshake is in flight.
-    /// [`is_handshake_complete`](Self::is_handshake_complete) stays `true`
-    /// meanwhile: the established session keeps working.
-    pub fn is_renegotiating(&self) -> bool {
-        if let Some(c) = self.tls12_client() {
-            c.is_renegotiating()
-        } else if let Some(c) = self.tls12_server() {
-            c.is_renegotiating()
-        } else {
-            false
-        }
-    }
-
-    /// Server: client-initiated TLS 1.2 renegotiation requests received so
-    /// far, accepted or declined (a ClientHello answering our
-    /// [`renegotiate`](Self::renegotiate) is not counted). 0 on a client.
-    pub fn peer_renegotiation_requests(&self) -> u32 {
-        self.tls12_server()
-            .map_or(0, |c| c.peer_renegotiation_requests())
-    }
-
-    /// Server: `true` once the client exceeded
-    /// [`RenegotiationPolicy::client_limit`](super::RenegotiationPolicy::client_limit)
-    /// (sticky). Under
-    /// [`RenegotiationLimitAction::Notify`](super::RenegotiationLimitAction::Notify)
-    /// this is the event to act on - PHP's `reneg_limit_callback`, whose
-    /// `true` return keeps the stream open; call [`close`](Self::close)
-    /// otherwise. Under `Close` the connection has already failed with
-    /// [`Error::RenegotiationLimitExceeded`], under `Refuse` the
-    /// renegotiation was declined.
-    pub fn renegotiation_limit_exceeded(&self) -> bool {
-        self.tls12_server()
-            .is_some_and(|c| c.renegotiation_limit_exceeded())
-    }
-
     /// RFC 7250: `true` when the peer authenticated with a raw public key
     /// (a bare `SubjectPublicKeyInfo`) rather than an X.509 chain - the
     /// negotiated `server_certificate_type` on a client, the negotiated
@@ -2206,9 +2102,6 @@ fn tls13_server_config_from_identity(id: &super::config::Identity) -> super::con
         super::config::SigningKey::Ed25519(k) => {
             super::conn::ServerConfig::with_ed25519(chain, k.clone())
         }
-        super::config::SigningKey::Ed448(k) => {
-            super::conn::ServerConfig::with_ed448(chain, k.clone())
-        }
         super::config::SigningKey::External { schemes } => {
             super::conn::ServerConfig::with_external(chain, schemes.clone())
         }
@@ -2546,9 +2439,6 @@ pub(crate) fn client_cert_from_signing(
         }
         super::config::SigningKey::Ed25519(k) => {
             super::conn::ClientCertConfig::with_ed25519(id.cert_chain.clone(), k.clone())
-        }
-        super::config::SigningKey::Ed448(k) => {
-            super::conn::ClientCertConfig::with_ed448(id.cert_chain.clone(), k.clone())
         }
         super::config::SigningKey::External { schemes } => {
             super::conn::ClientCertConfig::with_external(id.cert_chain.clone(), schemes.clone())
@@ -3722,28 +3612,14 @@ mod tests {
     fn auto_server_eddsa_serves_tls13_and_tls12() {
         let mut rng = HmacDrbg::<Sha256>::new(b"tls-auto-eddsa", b"nonce", &[]);
         let ed25519 = crate::ec::Ed25519PrivateKey::generate(&mut rng);
-        let ed448 = crate::ec::Ed448PrivateKey::generate(&mut rng);
-        let cfgs = [
-            (
-                auto_server_cfg_with_key(
-                    &CertSigner::Ed25519(&ed25519),
-                    super::super::config::SigningKey::Ed25519(ed25519.clone()),
-                ),
-                0x0807u16,
+        let cfgs = [(
+            auto_server_cfg_with_key(
+                &CertSigner::Ed25519(&ed25519),
+                super::super::config::SigningKey::Ed25519(ed25519.clone()),
             ),
-            (
-                auto_server_cfg_with_key(
-                    &CertSigner::Ed448(&ed448),
-                    super::super::config::SigningKey::Ed448(ed448.clone()),
-                ),
-                0x0808u16,
-            ),
-        ];
+            0x0807u16,
+        )];
         for (cfg, scheme) in &cfgs {
-            if *scheme == 0x0808 {
-                assert!(Connection::server(cfg).is_err());
-                continue;
-            }
             let mut c13 = Connection::client(&tls13_client_cfg(None)).unwrap();
             let mut s13 = Connection::server(cfg).unwrap();
             drive_pair(&mut c13, &mut s13);

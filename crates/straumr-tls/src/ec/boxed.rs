@@ -244,10 +244,6 @@ mod fixed {
     use crate::ec::ecdsa::{bits2int, generate_k};
     use crate::ec::p256::P256;
     use crate::ec::reduce_256;
-    use crate::ec::secp256k1::ecdsa::{
-        Secp256k1EcdsaPrivateKey, Secp256k1EcdsaPublicKey, Secp256k1EcdsaSignature,
-    };
-    use crate::ec::secp256k1::{AffinePoint, Scalar};
     use crate::hash::Digest;
     use crate::zeroize::Zeroize;
     use alloc::vec::Vec;
@@ -270,19 +266,6 @@ mod fixed {
     /// 256-bit curve.
     fn from_fe(v: &Fe) -> BoxedUint {
         BoxedUint::from_limbs(v.as_limbs().to_vec())
-    }
-
-    /// `v` as 32 big-endian bytes on the stack (no heap copy of a secret).
-    fn be32(v: &BoxedUint) -> [u8; 32] {
-        let mut fe = to_fe(v);
-        let mut out = [0u8; 32];
-        fe.write_be_bytes(&mut out);
-        fe.zeroize();
-        out
-    }
-
-    fn from_be(b: &[u8]) -> BoxedUint {
-        from_fe(&Fe::from_be_bytes(b))
     }
 
     /// A public point, declassified as the generic path does (its encoders
@@ -419,110 +402,12 @@ mod fixed {
         let (x, y) = p256_double_mul(&u1, &u2, &to_fe(rx), &to_fe(ry))?;
         Some((from_fe(&x), from_fe(&y)))
     }
-
-    // --- secp256k1 ---
-
-    fn k256_key(d: &BoxedUint) -> Secp256k1EcdsaPrivateKey {
-        let mut b = be32(d);
-        let key = Secp256k1EcdsaPrivateKey::from_bytes(&b);
-        b.zeroize();
-        key.expect("d in [1,n-1]")
-    }
-
-    fn k256_sec1(x: &BoxedUint, y: &BoxedUint) -> [u8; 65] {
-        let mut out = [0u8; 65];
-        out[0] = 0x04;
-        out[1..33].copy_from_slice(&be32(x));
-        out[33..].copy_from_slice(&be32(y));
-        out
-    }
-
-    fn k256_point(sec1: &[u8; 65]) -> (BoxedUint, BoxedUint) {
-        public_point(from_be(&sec1[1..33]), from_be(&sec1[33..]))
-    }
-
-    fn k256_sig(sig: &Secp256k1EcdsaSignature) -> (BoxedUint, BoxedUint) {
-        public_point(from_be(&sig.r_bytes()), from_be(&sig.s_bytes()))
-    }
-
-    pub(super) fn k256_public_key(d: &BoxedUint) -> (BoxedUint, BoxedUint) {
-        k256_point(&k256_key(d).public_key().to_sec1())
-    }
-
-    pub(super) fn k256_diffie_hellman(
-        d: &BoxedUint,
-        px: &BoxedUint,
-        py: &BoxedUint,
-    ) -> Result<Vec<u8>, Error> {
-        let peer = AffinePoint::from_sec1(&k256_sec1(px, py))?;
-        let mut b = be32(d);
-        let scalar = Scalar::from_bytes_be(&b);
-        b.zeroize();
-        let shared = peer
-            .to_projective()
-            .mul(&scalar?)
-            .to_affine()
-            .ok_or(Error::InvalidInput)?;
-        let mut x = shared.x_bytes();
-        let v = x.to_vec();
-        x.zeroize();
-        Ok(v)
-    }
-
-    /// Raw (not low-S) RFC 6979 signature `(r, s)`.
-    pub(super) fn k256_sign<D: Digest>(
-        d: &BoxedUint,
-        prehash: &[u8],
-    ) -> Result<(BoxedUint, BoxedUint), Error> {
-        Ok(k256_sig(&k256_key(d).sign_prehash::<D>(prehash)?))
-    }
-
-    /// Low-S signature and recovery id.
-    pub(super) fn k256_sign_recoverable<D: Digest>(
-        d: &BoxedUint,
-        prehash: &[u8],
-    ) -> Result<(BoxedUint, BoxedUint, u8), Error> {
-        let (sig, recid) = k256_key(d).sign_prehash_recoverable::<D>(prehash)?;
-        let (r, s) = k256_sig(&sig);
-        Ok((r, s, recid))
-    }
-
-    fn k256_signature(r: &BoxedUint, s: &BoxedUint) -> Secp256k1EcdsaSignature {
-        Secp256k1EcdsaSignature::from_components(&be32(r), &be32(s))
-    }
-
-    /// ECDSA verification; `r, s` already range-checked against `n`.
-    pub(super) fn k256_verify(
-        x: &BoxedUint,
-        y: &BoxedUint,
-        prehash: &[u8],
-        r: &BoxedUint,
-        s: &BoxedUint,
-    ) -> bool {
-        match Secp256k1EcdsaPublicKey::from_sec1(&k256_sec1(x, y)) {
-            Ok(pk) => pk.verify_prehash(prehash, &k256_signature(r, s)).is_ok(),
-            Err(_) => false,
-        }
-    }
-
-    /// Public-key recovery; `recid ≤ 3` and `r, s` already range-checked, so
-    /// every error left is `Error::Verification`, as on the generic path.
-    pub(super) fn k256_recover(
-        prehash: &[u8],
-        r: &BoxedUint,
-        s: &BoxedUint,
-        recid: u8,
-    ) -> Result<(BoxedUint, BoxedUint), Error> {
-        let pk = k256_signature(r, s).recover_prehash(prehash, recid)?;
-        Ok(k256_point(&pk.to_sec1()))
-    }
 }
 
 /// The public key `d·G` for a scalar `d ∈ [1, n-1]` on `curve`.
 fn derive_public_key(curve: &BoxedCurve, d: &BoxedUint) -> BoxedEcdsaPublicKey {
     let (x, y) = match curve.id() {
         Some(CurveId::P256) => fixed::p256_public_key(d),
-        Some(CurveId::Secp256k1) => fixed::k256_public_key(d),
         _ => return derive_public_key_generic(curve, d),
     };
     BoxedEcdsaPublicKey {
@@ -673,7 +558,6 @@ impl BoxedEcdsaPublicKey {
     pub fn verify_prehash(&self, prehash: &[u8], sig: &BoxedEcdsaSignature) -> Result<(), Error> {
         let fast = match self.curve.id() {
             Some(CurveId::P256) => fixed::p256_verify,
-            Some(CurveId::Secp256k1) => fixed::k256_verify,
             _ => return self.verify_prehash_generic(prehash, sig),
         };
         let c = self.curve.curve();
@@ -807,10 +691,6 @@ impl BoxedEcdsaPrivateKey {
     /// at the application layer. Prefer [`sign`](Self::sign) whenever the full
     /// message is available.
     pub fn sign_prehash<D: Digest>(&self, prehash: &[u8]) -> Result<BoxedEcdsaSignature, Error> {
-        if self.curve == CurveId::Secp256k1 {
-            let (r, s) = fixed::k256_sign::<D>(&self.d, prehash)?;
-            return Ok(BoxedEcdsaSignature { r, s });
-        }
         let (r, s, _, _) = self.sign_prehash_inner::<D>(prehash)?;
         Ok(BoxedEcdsaSignature { r, s })
     }
@@ -923,10 +803,6 @@ impl BoxedEcdsaPrivateKey {
         &self,
         prehash: &[u8],
     ) -> Result<(BoxedEcdsaSignature, u8), Error> {
-        if self.curve == CurveId::Secp256k1 {
-            let (r, s, recid) = fixed::k256_sign_recoverable::<D>(&self.d, prehash)?;
-            return Ok((BoxedEcdsaSignature { r, s }, recid));
-        }
         if !self.curve.cofactor_is_one() {
             return Err(Error::InvalidInput);
         }
@@ -1099,10 +975,6 @@ impl BoxedEcdsaSignature {
         let n = c.order();
         if !in_range(&self.r, &n) || !in_range(&self.s, &n) {
             return Err(Error::Verification);
-        }
-        if fast && curve == CurveId::Secp256k1 {
-            let (x, y) = fixed::k256_recover(prehash, &self.r, &self.s, recid)?;
-            return Ok(BoxedEcdsaPublicKey { curve, x, y });
         }
 
         // R.x = r + (recid>>1)·n; decompress (lift_x) rejects an x ≥ p or an
@@ -1576,7 +1448,6 @@ impl BoxedEcdhPrivateKey {
         }
         match self.curve.id() {
             Some(CurveId::P256) => fixed::p256_diffie_hellman(&self.d, &peer.x, &peer.y),
-            Some(CurveId::Secp256k1) => fixed::k256_diffie_hellman(&self.d, &peer.x, &peer.y),
             _ => self.diffie_hellman_generic(peer),
         }
     }
@@ -1711,332 +1582,9 @@ mod tests {
         sk.public_key().verify::<Sha512>(b"sample", &sig).unwrap();
     }
 
-    // Brainpool (RFC 5639) sign+verify round-trip on each curve, using the
-    // curve's matched hash (P256r1/SHA-256, P384r1/SHA-384, P512r1/SHA-512).
-    #[test]
-    fn brainpool_sign_verify_roundtrip() {
-        let mut rng = HmacDrbg::<Sha256>::new(b"brainpool-rt", b"nonce", &[]);
-
-        // P256r1 / SHA-256.
-        let sk = BoxedEcdsaPrivateKey::generate(CurveId::BrainpoolP256r1, &mut rng);
-        let pk = sk.public_key();
-        let sig = sk.sign::<Sha256>(b"hello brainpool p256").unwrap();
-        pk.verify::<Sha256>(b"hello brainpool p256", &sig).unwrap();
-        assert!(pk.verify::<Sha256>(b"tampered", &sig).is_err());
-        let sec1 = pk.to_sec1();
-        assert_eq!(
-            BoxedEcdsaPublicKey::from_sec1(CurveId::BrainpoolP256r1, &sec1)
-                .unwrap()
-                .to_sec1(),
-            sec1
-        );
-
-        // P384r1 / SHA-384.
-        let sk = BoxedEcdsaPrivateKey::generate(CurveId::BrainpoolP384r1, &mut rng);
-        let pk = sk.public_key();
-        let sig = sk.sign::<Sha384>(b"hello brainpool p384").unwrap();
-        pk.verify::<Sha384>(b"hello brainpool p384", &sig).unwrap();
-        assert!(pk.verify::<Sha384>(b"tampered", &sig).is_err());
-
-        // P512r1 / SHA-512.
-        let sk = BoxedEcdsaPrivateKey::generate(CurveId::BrainpoolP512r1, &mut rng);
-        let pk = sk.public_key();
-        let sig = sk.sign::<Sha512>(b"hello brainpool p512").unwrap();
-        pk.verify::<Sha512>(b"hello brainpool p512", &sig).unwrap();
-        assert!(pk.verify::<Sha512>(b"tampered", &sig).is_err());
-    }
-
-    // Authoritative known-answer vectors from Google/C2SP Wycheproof
-    // (`ecdsa_brainpool{P256,P384,P512}r1_sha{256,384,512}_test.json`,
-    // testvectors_v1). Each pins a published (public key, message, DER
-    // signature) triple that MUST verify, anchoring the Brainpool curve
-    // arithmetic and ECDSA verify path against an independent reference. RFC
-    // 6979 itself carries no Brainpool deterministic vectors, so a verify-only
-    // KAT against an external suite is the strongest pin available.
-    // The fixtures are DER-encoded signatures, so the case needs the codec.
-    #[test]
-    fn brainpool_wycheproof_kat() {
-        // All three groups use tcId 2: msg = "Msg" (0x4d7367), result "valid".
-        let msg = from_hex("4d7367");
-
-        // brainpoolP256r1 / SHA-256.
-        let pk = BoxedEcdsaPublicKey::from_sec1(
-            CurveId::BrainpoolP256r1,
-            &from_hex(
-                "042676bd1e3fd83f3328d1af941442c036760f09587729419053083eb61d1ed2\
-                 2c2cf769688a5ffd67da1899d243e66bcabe21f9e78335263bf5308b8e41a71b39",
-            ),
-        )
-        .unwrap();
-        let sig = BoxedEcdsaSignature::from_der(&from_hex(
-            "304502200ff9279a0775740b7db8bec07f9a0401b7903886cb198c1b18c46de067\
-             3b31c30221008b3c8686bd1a1508b5b785e762fece8c6cf19b6156983e5c36b2bbe724d6c23e",
-        ))
-        .unwrap();
-        pk.verify::<Sha256>(&msg, &sig).unwrap();
-        // A one-byte tweak to the message must fail.
-        assert!(pk.verify::<Sha256>(b"msg", &sig).is_err());
-
-        // brainpoolP384r1 / SHA-384.
-        let pk = BoxedEcdsaPublicKey::from_sec1(
-            CurveId::BrainpoolP384r1,
-            &from_hex(
-                "046c9aaba343cb2faf098319cc4d15ea218786f55c8cf0a8b668091170a6422f\
-                 6c2498945a8164a4b6f27cdd11e800da501be961b37b09804610ce0df40dd8236\
-                 c75a12d0c8014b163464a4aeba7cb18d20d3222083ec4a941852f24aa3d5d84e3",
-            ),
-        )
-        .unwrap();
-        let sig = BoxedEcdsaSignature::from_der(&from_hex(
-            "3064023001057e36ad00f79e7c1cfcf4dea301e4e2350644d5eff4d4c7f23cdd2f4f\
-             236093ff27e33eb44fd804b2f0daf5c327a402302a9b2b910dd23b994cac12f32282\
-             8461094c8790481b392569c6674ac2eca74dd74957d94456548546b65bd50558f4a6",
-        ))
-        .unwrap();
-        pk.verify::<Sha384>(&msg, &sig).unwrap();
-
-        // brainpoolP512r1 / SHA-512.
-        let pk = BoxedEcdsaPublicKey::from_sec1(
-            CurveId::BrainpoolP512r1,
-            &from_hex(
-                "041ec7fe2275860c3bc0e4e6e459af7e16985d37adba7351ac357a7c397e0752\
-                 2ea41bcca8e89777fe05b8f0d9dc8c614004fcaf30a97001a5011a159f46fcd54\
-                 43cbc1ddfc7ac89a1a2f8eef77bf9bba8ade73da2100cb6a371546b495fb5ea88\
-                 5eb631645e79591db659c49266d263d5cbd3403081cb407536efe9a5bec69955",
-            ),
-        )
-        .unwrap();
-        let sig = BoxedEcdsaSignature::from_der(&from_hex(
-            "3081840240225dc2310177ce6267efde9937eff898fb0bad12b0dbeb4fa9c6be6e2\
-             0f88563e6d2991d47a648b0ba5a7039842dbf883bbd735df793cce0d136023fbfc9b\
-             e95024000d59783d8bd050cf728b3506c16ee4a78ac26c12fd33dadb6ee8146372e4\
-             fb2a880ef77eb20ac90f3a4275c1718a033a7c0b2df538eb35827330154191153cb",
-        ))
-        .unwrap();
-        pk.verify::<Sha512>(&msg, &sig).unwrap();
-    }
-
-    /// The SEC 2 / FIPS 186-4 / RFC 5639 small curves: every curve signs and
-    /// verifies with each of SHA-224/256/384/512 (digests both narrower and
-    /// wider than the order), a tampered message fails, the raw `r ‖ s`
-    /// encoding is `2·order_len` bytes (one byte per half more than the
-    /// coordinates on the 161/225-bit-order curves), and the DER form
-    /// round-trips through the curve-bounded parser. Compressed SEC1 keys
-    /// decode to the same point - this is what exercises Tonelli-Shanks on
-    /// P-224 (`p ≡ 1 mod 4`) and secp224k1 (`p ≡ 5 mod 8`).
-    #[test]
-    fn small_curves_sign_verify_roundtrip() {
-        use crate::hash::Sha224;
-        let mut rng = HmacDrbg::<Sha256>::new(b"small-curves", b"nonce", &[]);
-        for curve in [
-            CurveId::P224,
-            CurveId::BrainpoolP224r1,
-            CurveId::BrainpoolP320r1,
-        ] {
-            let sk = BoxedEcdsaPrivateKey::generate(curve, &mut rng);
-            let pk = sk.public_key();
-            let msg = b"hello small curve";
-            let sigs = [
-                sk.sign::<Sha224>(msg).unwrap(),
-                sk.sign::<Sha256>(msg).unwrap(),
-                sk.sign::<Sha384>(msg).unwrap(),
-                sk.sign::<Sha512>(msg).unwrap(),
-            ];
-            pk.verify::<Sha224>(msg, &sigs[0]).unwrap();
-            pk.verify::<Sha256>(msg, &sigs[1]).unwrap();
-            pk.verify::<Sha384>(msg, &sigs[2]).unwrap();
-            pk.verify::<Sha512>(msg, &sigs[3]).unwrap();
-            assert!(
-                pk.verify::<Sha256>(b"tampered", &sigs[1]).is_err(),
-                "{curve:?}"
-            );
-            assert!(
-                pk.verify::<Sha384>(msg, &sigs[1]).is_err(),
-                "{curve:?} hash"
-            );
-            for sig in &sigs {
-                assert_eq!(
-                    sig.to_bytes(curve).len(),
-                    2 * curve.order_len(),
-                    "{curve:?}"
-                );
-                {
-                    let der = sig.to_der(curve);
-                    let back = BoxedEcdsaSignature::from_der_for_curve(&der, curve).unwrap();
-                    assert_eq!(&back, sig, "{curve:?} DER round-trip");
-                }
-            }
-
-            // Uncompressed and compressed SEC1 round-trips.
-            let sec1 = pk.to_sec1();
-            assert_eq!(sec1.len(), 1 + 2 * curve.field_len());
-            assert_eq!(
-                BoxedEcdsaPublicKey::from_sec1(curve, &sec1)
-                    .unwrap()
-                    .to_sec1(),
-                sec1
-            );
-            let flen = curve.field_len();
-            let mut compressed = alloc::vec![0x02 | (sec1[2 * flen] & 1)];
-            compressed.extend_from_slice(&sec1[1..1 + flen]);
-            assert_eq!(
-                BoxedEcdsaPublicKey::from_sec1(curve, &compressed)
-                    .unwrap()
-                    .to_sec1(),
-                sec1,
-                "{curve:?} compressed"
-            );
-            // The other parity is the negated point (x, p − y).
-            compressed[0] ^= 1;
-            let other = BoxedEcdsaPublicKey::from_sec1(curve, &compressed).unwrap();
-            assert_ne!(other.to_sec1(), sec1);
-            assert_eq!(other.add(&pk).map(|_| ()), Err(Error::InvalidInput));
-
-            // ECDH agrees both ways and is field-width.
-            let a = BoxedEcdhPrivateKey::generate(curve, &mut rng);
-            let b = BoxedEcdhPrivateKey::generate(curve, &mut rng);
-            let ab = a.diffie_hellman(&b.public_key()).unwrap();
-            assert_eq!(ab, b.diffie_hellman(&a.public_key()).unwrap());
-            assert_eq!(ab.len(), curve.field_len());
-        }
-    }
-
-    /// RFC 6979 A.2.3 (P-192) and A.2.4 (P-224): deterministic signatures
-    /// over "sample" with SHA-1/224/256/384/512, plus the P-192 "test"
-    /// vector with SHA-256. These pin the nonce derivation with an
-    /// `order_len`-byte octet string and the truncation of a digest wider
-    /// than the order (SHA-384/512 on a 192/224-bit `n`).
-    #[test]
-    fn rfc6979_p192_p224_vectors() {
-        use crate::hash::{Sha1, Sha224};
-        let p224 = BoxedEcdsaPrivateKey::from_bytes(
-            CurveId::P224,
-            &from_hex("f220266e1105bfe3083e03ec7a3a654651f45e37167e88600bf257c1"),
-        )
-        .unwrap();
-        assert_eq!(
-            p224.public_key().to_sec1(),
-            from_hex(
-                "0400cf08da5ad719e42707fa431292dea11244d64fc51610d94b130d6c\
-                 eeab6f3debe455e3dbf85416f7030cbd94f34f2d6f232c69f3c1385a"
-            )
-        );
-        // (curve key, message, r ‖ s, hash tag)
-        let check = |sk: &BoxedEcdsaPrivateKey, sig: BoxedEcdsaSignature, rs: &str| {
-            let curve = sk.curve();
-            assert_eq!(sig.to_bytes(curve), from_hex(rs), "{curve:?} {rs}");
-        };
-        // P-192 (with `legacy-ec`).
-
-        // P-192, "sample".
-
-        // P-192, "test".
-
-        // P-224, "sample".
-        check(
-            &p224,
-            p224.sign::<Sha1>(b"sample").unwrap(),
-            "22226f9d40a96e19c4a301ce5b74b115303c0f3a4fd30fc257fb57ac\
-             66d1cdd83e3af75605dd6e2feff196d30aa7ed7a2edf7af475403d69",
-        );
-        check(
-            &p224,
-            p224.sign::<Sha224>(b"sample").unwrap(),
-            "1cdfe6662dde1e4a1ec4cdedf6a1f5a2fb7fbd9145c12113e6abfd3e\
-             a6694fd7718a21053f225d3f46197ca699d45006c06f871808f43ebc",
-        );
-        check(
-            &p224,
-            p224.sign::<Sha256>(b"sample").unwrap(),
-            "61aa3da010e8e8406c656bc477a7a7189895e7e840cdfe8ff42307ba\
-             bc814050dab5d23770879494f9e0a680dc1af7161991bde692b10101",
-        );
-        check(
-            &p224,
-            p224.sign::<Sha384>(b"sample").unwrap(),
-            "0b115e5e36f0f9ec81f1325a5952878d745e19d7bb3eabfaba77e953\
-             830f34ccdfe826ccfdc81eb4129772e20e122348a2bbd889a1b1af1d",
-        );
-        check(
-            &p224,
-            p224.sign::<Sha512>(b"sample").unwrap(),
-            "074bd1d979d5f32bf958ddc61e4fb4872adcafeb2256497cdac30397\
-             a4ceca196c3d5a1ff31027b33185dc8ee43f288b21ab342e5d8eb084",
-        );
-        // And they verify.
-        let sig = p224.sign::<Sha256>(b"sample").unwrap();
-        p224.public_key().verify::<Sha256>(b"sample", &sig).unwrap();
-    }
-
-    /// One published verify KAT per new curve, from Wycheproof
-    /// (`ecdsa_<curve>_<sha>_test.json`, testvectors_v1, tcId 2: msg "Msg",
-    /// result valid). RFC 6979 has no vectors for the secp160/192k1/224k1
-    /// or the 224/320-bit Brainpool curves, so an external verify pin is
-    /// the strongest available; on the 161/225-bit-order curves it also
-    /// pins the 21/29-byte DER INTEGER widths.
-    #[test]
-    fn small_curves_wycheproof_kat() {
-        use crate::hash::Sha224;
-        type Verify = fn(&BoxedEcdsaPublicKey, &[u8], &BoxedEcdsaSignature) -> Result<(), Error>;
-        let msg = from_hex("4d7367");
-        let cases: &[(CurveId, &str, &str, Verify)] = &[
-            (
-                CurveId::P224,
-                "044c246670658a1d41f5d77bce246cbe386ac22848e269b9d4cd67c466ddd947153d39b2d42533a460def26880408caf2dd3dd48fe888cd176",
-                "303d021d00f4b68df62b9238363ccc1bbee00deb3fb2693f7894178e14eeac596a021c7f51c9451adacd2bcbc721f7df0643d7cd18a6b52064b507e1912f23",
-                |pk, m, s| pk.verify::<Sha256>(m, s),
-            ),
-            (
-                CurveId::BrainpoolP224r1,
-                "04b554fc25e9f098eaf1466c35328c97305d0d4aa0e4462e8baf7a8e7ed08fc40eb01dc855577baea9e3070770616f57b17ea9854cad93881a",
-                "303c021c4dabc5fe962b5f8a6681e94a2165d9b6be1940f20e27ceb73fc4ea7d021c746e9bba7efb90fcecc263c229a16d809d3547c28a26cd71a52abdc5",
-                |pk, m, s| pk.verify::<Sha224>(m, s),
-            ),
-            (
-                CurveId::BrainpoolP320r1,
-                "0444ab2320c2297b66114428df33fe641956f82033893398af3b49b0023179201c27d26dd65121c06e0c59524c938f19daffc2a9a4679dba7cf1991ced4700592bb75e98cf77dbf6c584c2f72735152921",
-                "3055022826fd695ee1cc50c2661c2434f8699577af181304bceb7690c538b03463df24334395e791f6750ff6022900b322618cd50c6a7cffcb419ec05b67ec6a117088c78d57cecdd224902d391892ca03e4bc1bd0467b",
-                |pk, m, s| pk.verify::<Sha384>(m, s),
-            ),
-        ];
-        for &(curve, key, sig, verify) in cases {
-            let pk = BoxedEcdsaPublicKey::from_sec1(curve, &from_hex(key)).unwrap();
-            let sig = BoxedEcdsaSignature::from_der_for_curve(&from_hex(sig), curve).unwrap();
-            verify(&pk, &msg, &sig).unwrap_or_else(|e| panic!("{curve:?}: {e:?}"));
-            assert!(
-                verify(&pk, b"msg", &sig).is_err(),
-                "{curve:?} tweaked message"
-            );
-        }
-    }
-
-    #[test]
-    fn secp256k1_sign_verify_roundtrip() {
-        let mut rng = HmacDrbg::<Sha256>::new(b"secp256k1-key", b"nonce", &[]);
-        let sk = BoxedEcdsaPrivateKey::generate(CurveId::Secp256k1, &mut rng);
-        let pk = sk.public_key();
-        let sig = sk.sign::<Sha256>(b"hello secp256k1").unwrap();
-        pk.verify::<Sha256>(b"hello secp256k1", &sig).unwrap();
-        assert!(pk.verify::<Sha256>(b"tampered", &sig).is_err());
-
-        // SEC1 round-trip (validates the on-curve check).
-        let sec1 = pk.to_sec1();
-        assert_eq!(
-            BoxedEcdsaPublicKey::from_sec1(CurveId::Secp256k1, &sec1)
-                .unwrap()
-                .to_sec1(),
-            sec1
-        );
-    }
-
     #[test]
     fn ec_private_key_sec1_roundtrip() {
-        for curve in [
-            CurveId::P256,
-            CurveId::P384,
-            CurveId::P521,
-            CurveId::Secp256k1,
-        ] {
+        for curve in [CurveId::P256, CurveId::P384, CurveId::P521] {
             let mut rng = HmacDrbg::<Sha256>::new(b"sec1", b"n", &[]);
             let sk = BoxedEcdsaPrivateKey::generate(curve, &mut rng);
 
@@ -2053,12 +1601,7 @@ mod tests {
     // uncompressed form, across every supported curve - i.e. a correct lift_x.
     #[test]
     fn from_sec1_compressed_roundtrip() {
-        for curve in [
-            CurveId::P256,
-            CurveId::P384,
-            CurveId::P521,
-            CurveId::Secp256k1,
-        ] {
+        for curve in [CurveId::P256, CurveId::P384, CurveId::P521] {
             let mut rng = HmacDrbg::<Sha256>::new(b"compressed", b"n", &[]);
             let flen = curve.field_len();
             for _ in 0..4 {
@@ -2073,15 +1616,15 @@ mod tests {
             }
         }
         // A bad tag / length is rejected.
-        assert!(BoxedEcdsaPublicKey::from_sec1(CurveId::Secp256k1, &[0x05; 33]).is_err());
-        assert!(BoxedEcdsaPublicKey::from_sec1(CurveId::Secp256k1, &[0x02; 10]).is_err());
+        assert!(BoxedEcdsaPublicKey::from_sec1(CurveId::P256, &[0x05; 33]).is_err());
+        assert!(BoxedEcdsaPublicKey::from_sec1(CurveId::P256, &[0x02; 10]).is_err());
     }
 
     // Point addition agrees with the group law: a·G + b·G == (a+b)·G, and the
     // sum of a point and its negation (the identity) is rejected.
     #[test]
     fn public_key_point_add() {
-        let curve = CurveId::Secp256k1;
+        let curve = CurveId::P256;
         let g = |k: u64| {
             let mut b = [0u8; 32];
             b[24..].copy_from_slice(&k.to_be_bytes());
@@ -2102,14 +1645,14 @@ mod tests {
         assert!(g(7).add(&neg_g).is_err());
 
         // Mismatched curves are rejected.
-        let p256g = {
-            let mut b = [0u8; 32];
-            b[31] = 2;
-            BoxedEcdsaPrivateKey::from_bytes(CurveId::P256, &b)
+        let p384g = {
+            let mut b = [0u8; 48];
+            b[47] = 2;
+            BoxedEcdsaPrivateKey::from_bytes(CurveId::P384, &b)
                 .unwrap()
                 .public_key()
         };
-        assert!(g(2).add(&p256g).is_err());
+        assert!(g(2).add(&p384g).is_err());
     }
 
     #[test]
@@ -2287,12 +1830,7 @@ x2dqVh/sT12MnE=\n\
     fn boxed_signature_r_s_accessors_roundtrip() {
         // Generate a real signature, then deconstruct/reconstruct via r/s.
         let mut rng = HmacDrbg::<Sha256>::new(b"sig-rs", b"n", &[]);
-        for curve in [
-            CurveId::P256,
-            CurveId::P384,
-            CurveId::P521,
-            CurveId::Secp256k1,
-        ] {
+        for curve in [CurveId::P256, CurveId::P384, CurveId::P521] {
             let sk = BoxedEcdsaPrivateKey::generate(curve, &mut rng);
             let sig = sk.sign::<Sha256>(b"hello").unwrap();
 
@@ -2313,12 +1851,7 @@ x2dqVh/sT12MnE=\n\
         // signature that still verifies, and applying it a second time
         // must be a no-op (idempotence).
         let mut rng = HmacDrbg::<Sha256>::new(b"low-s", b"n", &[]);
-        for curve in [
-            CurveId::P256,
-            CurveId::P384,
-            CurveId::P521,
-            CurveId::Secp256k1,
-        ] {
+        for curve in [CurveId::P256, CurveId::P384, CurveId::P521] {
             let sk = BoxedEcdsaPrivateKey::generate(curve, &mut rng);
             let pk = sk.public_key();
             let sig = sk.sign::<Sha256>(b"low-s message").unwrap();
@@ -2352,38 +1885,9 @@ x2dqVh/sT12MnE=\n\
         assert_eq!(high.to_low_s(curve), low);
     }
 
-    // Public-key recovery against a published go-ethereum vector
-    // (crypto/signature_test.go): Ecrecover(hash, r‖s‖v) == uncompressed key.
-    // Exercises the full secp256k1 ecrecover path end to end.
-    #[test]
-    fn ecrecover_ethereum_vector() {
-        let msg = from_hex("ce0677bb30baa8cf067c88db9811f4333d131bf8bcf12fe7065d211dce971008");
-        let r = from_hex("90f27b8b488db00b00606796d2987f6a5f59ae62ea05effe84fef5b8b0e54998");
-        let s = from_hex("4a691139ad57a3f0b906637673aa2f63d1f55cb1a69199d4009eea23ceaddc93");
-        let recid = 1u8; // the trailing v byte of the test signature
-        let sig = BoxedEcdsaSignature::from_components(
-            BoxedUint::from_be_bytes(&r),
-            BoxedUint::from_be_bytes(&s),
-        );
-        let pk = sig
-            .recover_prehash(CurveId::Secp256k1, &msg, recid)
-            .unwrap();
-        let expected = from_hex(
-            "04e32df42865e97135acfb65f3bae71bdc86f4d49150ad6a440b6f158781098\
-             80a0a2b2667f7e725ceea70c673093bf67663e0312623c8e091b13cf2c0f11ef652",
-        );
-        assert_eq!(pk.to_sec1(), expected);
-        // A wrong recovery id must not yield the same key.
-        let other = sig.recover_prehash(CurveId::Secp256k1, &msg, 0).unwrap();
-        assert_ne!(other.to_sec1(), expected);
-    }
-
-    // sign_recoverable → recover round-trips back to the signer's public key,
-    // and the emitted signature is low-S, on both a curve with n < p
-    // (secp256k1) and one with n > p (P-256).
     #[test]
     fn sign_recoverable_round_trips() {
-        for curve in [CurveId::Secp256k1, CurveId::P256, CurveId::P384] {
+        for curve in [CurveId::P256, CurveId::P384] {
             let mut rng = HmacDrbg::<Sha256>::new(b"recoverable", &[curve.field_len() as u8], &[]);
             for i in 0..8u8 {
                 let sk = BoxedEcdsaPrivateKey::generate(curve, &mut rng);
@@ -2408,7 +1912,7 @@ x2dqVh/sT12MnE=\n\
 
     #[test]
     fn recover_rejects_bad_inputs() {
-        let curve = CurveId::Secp256k1;
+        let curve = CurveId::P256;
         let mut rng = HmacDrbg::<Sha256>::new(b"recover-neg", b"n", &[]);
         let sk = BoxedEcdsaPrivateKey::generate(curve, &mut rng);
         let (sig, recid) = sk.sign_recoverable::<Sha256>(b"hello").unwrap();
@@ -2504,7 +2008,8 @@ x2dqVh/sT12MnE=\n\
     fn fixed_backends_match_generic() {
         use crate::hash::{Digest, Sha256, Sha512};
         let one = BoxedUint::from_u64(1);
-        for curve in [CurveId::P256, CurveId::Secp256k1] {
+        {
+            let curve = CurveId::P256;
             let n = curve.curve().order();
             let mut st = 0x5eed_0000 ^ curve as u64;
             let mut scalars = vec![
@@ -2670,7 +2175,6 @@ x2dqVh/sT12MnE=\n\
             (CurveId::P256, 32),
             (CurveId::P384, 48),
             (CurveId::P521, 66),
-            (CurveId::Secp256k1, 32),
         ] {
             let sk = BoxedEcdsaPrivateKey::from_bytes(curve, &[0x01, 0x23]).unwrap();
             let b = sk.to_bytes();

@@ -49,47 +49,6 @@ fn quarter_round(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
     s[b] = (s[b] ^ s[c]).rotate_left(7);
 }
 
-/// HChaCha20 (draft-irtf-cfrg-xchacha §2.2): a keyed hash producing a 256-bit
-/// subkey from a 256-bit key and a 128-bit nonce. It runs the 20-round ChaCha20
-/// permutation over `constants ‖ key ‖ nonce16` and returns the first and last
-/// four state words **without** the final feed-forward addition. Used to derive
-/// the per-message subkey in [`XChaCha20`] and
-/// [`XChaCha20Poly1305`](super::XChaCha20Poly1305); equivalent to libsodium's
-/// `crypto_core_hchacha20` with the default constant (`c = NULL`).
-///
-/// Constant time. The output is a full-strength key: wipe it when done.
-pub fn hchacha20(key: &[u8; 32], nonce16: &[u8; 16]) -> [u8; 32] {
-    let mut s = [0u32; 16];
-    s[0..4].copy_from_slice(&CONSTANTS);
-    for (word, chunk) in s[4..12].iter_mut().zip(key.chunks_exact(4)) {
-        *word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-    }
-    for (word, chunk) in s[12..16].iter_mut().zip(nonce16.chunks_exact(4)) {
-        *word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-    }
-
-    for _ in 0..10 {
-        quarter_round(&mut s, 0, 4, 8, 12);
-        quarter_round(&mut s, 1, 5, 9, 13);
-        quarter_round(&mut s, 2, 6, 10, 14);
-        quarter_round(&mut s, 3, 7, 11, 15);
-        quarter_round(&mut s, 0, 5, 10, 15);
-        quarter_round(&mut s, 1, 6, 11, 12);
-        quarter_round(&mut s, 2, 7, 8, 13);
-        quarter_round(&mut s, 3, 4, 9, 14);
-    }
-
-    let mut out = [0u8; 32];
-    // Output words 0..=3 followed by 12..=15 (no final add).
-    for (i, &idx) in [0usize, 1, 2, 3, 12, 13, 14, 15].iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&s[idx].to_le_bytes());
-    }
-    // `s[4..12]` held the input key verbatim before the permutation and the
-    // rest of the matrix is the subkey; neither belongs in a dead frame.
-    wipe_words(&mut s);
-    out
-}
-
 /// A ChaCha20 cipher keyed with a 256-bit key.
 ///
 /// # Variants and counter overflow
@@ -418,54 +377,6 @@ fn djb_nonce12(counter_hi: u32, nonce: &[u8; 8]) -> [u8; 12] {
     n[..4].copy_from_slice(&counter_hi.to_le_bytes());
     n[4..].copy_from_slice(nonce);
     n
-}
-
-/// The XChaCha20 stream cipher: ChaCha20 with a 192-bit nonce
-/// (draft-irtf-cfrg-xchacha §2.3; libsodium `crypto_stream_xchacha20`).
-///
-/// Each call derives the subkey `HChaCha20(key, nonce[0..16])` and runs the
-/// original 64-bit-counter ChaCha20 with `nonce[16..24]`. With a counter
-/// below `2³²` this is the same keystream that
-/// [`XChaCha20Poly1305`](super::XChaCha20Poly1305) uses (whose inner nonce is
-/// `[0; 4] ‖ nonce[16..24]`). The nonce is long enough to pick at random.
-#[derive(Clone)]
-pub struct XChaCha20 {
-    key: [u8; 32],
-}
-
-impl Drop for XChaCha20 {
-    fn drop(&mut self) {
-        self.key.zeroize();
-    }
-}
-
-impl ZeroizeOnDrop for XChaCha20 {}
-
-impl XChaCha20 {
-    /// Creates an XChaCha20 cipher from a 32-byte key.
-    pub fn new(key: &[u8; 32]) -> Self {
-        XChaCha20 { key: *key }
-    }
-
-    /// XORs the keystream for `nonce` into `buf` in place, starting at
-    /// 64-byte block `counter` (libsodium `crypto_stream_xchacha20_xor_ic`;
-    /// `counter = 0` gives `crypto_stream_xchacha20_xor`).
-    ///
-    /// Returns [`CounterOverflow`], with `buf` untouched, only if the 64-bit
-    /// counter would pass `2⁶⁴ − 1`; from `counter = 0` that cannot happen.
-    pub fn apply_keystream(
-        &self,
-        nonce: &[u8; 24],
-        counter: u64,
-        buf: &mut [u8],
-    ) -> Result<(), CounterOverflow> {
-        let n16: &[u8; 16] = nonce[..16].try_into().expect("16 bytes");
-        let tail: &[u8; 8] = nonce[16..].try_into().expect("8 bytes");
-        let mut subkey = hchacha20(&self.key, n16);
-        let inner = ChaCha20::new(&subkey);
-        subkey.zeroize();
-        inner.apply_keystream_djb(tail, counter, buf)
-    }
 }
 
 /// AVX-512 16-way ChaCha20 keystream (x86_64). Same shape as the AVX2 kernel
@@ -1265,19 +1176,6 @@ mod tests {
     }
 
     #[test]
-    fn xchacha_draft_hchacha20() {
-        // draft-irtf-cfrg-xchacha §2.2.1 test vector.
-        let key =
-            from_hex::<32>("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
-        let nonce = from_hex::<16>("000000090000004a0000000031415927");
-        let out = hchacha20(&key, &nonce);
-        assert_eq!(
-            out,
-            from_hex::<32>("82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc")
-        );
-    }
-
-    #[test]
     fn rfc8439_encryption() {
         // RFC 8439 §2.4.2: encrypt the sunscreen plaintext at initial counter 1.
         let key =
@@ -1485,58 +1383,6 @@ only one tip for the future, sunscreen would be it.";
             Err(CounterOverflow)
         );
         assert_eq!(buf, msg);
-    }
-
-    /// libsodium `crypto_core_hchacha20` and `crypto_stream_xchacha20_xor_ic`
-    /// (counter `2³² − 2`, so the 64-bit counter carries).
-    #[test]
-    fn xchacha20_matches_libsodium() {
-        let (key, nonce, msg) = xcheck_inputs();
-        let n16: [u8; 16] = nonce[..16].try_into().unwrap();
-        assert_eq!(
-            hchacha20(&key, &n16),
-            from_hex::<32>("001b38f1bc654a0470f0172049103eccb67d8bb16b11d2a468db66a2dd53d47d")
-        );
-        let x = XChaCha20::new(&key);
-        let mut buf = msg;
-        x.apply_keystream(&nonce, 0xffff_fffe, &mut buf).unwrap();
-        assert_eq!(
-            buf,
-            from_hex::<200>(
-                "77d5d28d9de11cde63b48477ea8de070b6d8316dc6403009c44aff78fe04b0bb\
-                 14bf77d2c2f2d978c6f94d6eff0f03cc22496971543e8b3a14421c26147e8f25\
-                 fb049f571cab9236d3f229723612b9ed1b6d1e30a87af433b1b2e42dbd1a3d7f\
-                 62672e9f4ec76c507e78ca9522271b1f04561fe62914f9246d549eeb5f262855\
-                 f988d94a8dbb5326f49670757d0048b3edf6b3925fa53ae02b2bab98ac6cad2b\
-                 fc5522a9e34179dcc911bf000b69d69848917abf1167140d52c6c7fefe91f6a2\
-                 cdc2a3ecc6071683"
-            )
-        );
-        x.apply_keystream(&nonce, 0xffff_fffe, &mut buf).unwrap();
-        assert_eq!(buf, msg);
-    }
-
-    /// XChaCha20 at counter 1 is the keystream XChaCha20-Poly1305 encrypts
-    /// with (draft-irtf-cfrg-xchacha §A.3.1 plaintext and ciphertext).
-    #[test]
-    fn xchacha20_matches_aead_keystream() {
-        let key =
-            from_hex::<32>("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
-        let nonce = from_hex::<24>("404142434445464748494a4b4c4d4e4f5051525354555657");
-        let mut buf = *b"Ladies and Gentlemen of the class of '99: If I could offer you \
-only one tip for the future, sunscreen would be it.";
-        XChaCha20::new(&key)
-            .apply_keystream(&nonce, 1, &mut buf)
-            .unwrap();
-        assert_eq!(
-            buf,
-            from_hex::<114>(
-                "bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb\
-                 731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213b452\
-                 2f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff9\
-                 21f9664c97637da9768812f615c68b13b52e"
-            )
-        );
     }
 
     /// The AVX2 8-way and AVX-512 16-way keystreams must each equal the

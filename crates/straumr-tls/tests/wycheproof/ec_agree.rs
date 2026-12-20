@@ -9,8 +9,8 @@
 use crate::common::{Expected, Fields, Outcome, check, check_eq, load, outcome_of, run_with};
 use straumr_tls::bignum::BoxedUint;
 use straumr_tls::ec::{
-    BoxedEcdhPrivateKey, BoxedEcdsaPublicKey, CurveId, Ed448PublicKey, Ed448Signature,
-    Ed25519PublicKey, Ed25519Signature, X448PrivateKey, X25519PrivateKey,
+    BoxedEcdhPrivateKey, BoxedEcdsaPublicKey, CurveId, Ed25519PublicKey, Ed25519Signature,
+    X25519PrivateKey,
 };
 use straumr_tls::x509::AnyPublicKey;
 
@@ -23,25 +23,6 @@ pub fn curve_id(name: &str) -> Option<CurveId> {
         "secp256r1" => CurveId::P256,
         "secp384r1" => CurveId::P384,
         "secp521r1" => CurveId::P521,
-        "secp256k1" => CurveId::Secp256k1,
-        "brainpoolP256r1" => CurveId::BrainpoolP256r1,
-        "brainpoolP384r1" => CurveId::BrainpoolP384r1,
-        "brainpoolP512r1" => CurveId::BrainpoolP512r1,
-        #[cfg(any())]
-        "secp160k1" => CurveId::Secp160k1,
-        #[cfg(any())]
-        "secp160r1" => CurveId::Secp160r1,
-        #[cfg(any())]
-        "secp160r2" => CurveId::Secp160r2,
-        #[cfg(any())]
-        "secp192k1" => CurveId::Secp192k1,
-        #[cfg(any())]
-        "secp192r1" => CurveId::P192,
-        #[cfg(any())]
-        "secp224k1" => CurveId::Secp224k1,
-        "secp224r1" => CurveId::P224,
-        "brainpoolP224r1" => CurveId::BrainpoolP224r1,
-        "brainpoolP320r1" => CurveId::BrainpoolP320r1,
         _ => return None,
     })
 }
@@ -115,7 +96,7 @@ fn ecdh_spki() {
 /// compressed point is the `p ≡ 1 (mod 4)` Tonelli-Shanks decompression.
 #[test]
 fn ecdh_ecpoint() {
-    for name in ["secp224r1", "secp256r1", "secp384r1", "secp521r1"] {
+    for name in ["secp256r1", "secp384r1", "secp521r1"] {
         run_with(
             &load(&format!("ecdh_{name}_ecpoint")),
             ecdh_strict,
@@ -191,15 +172,24 @@ fn sec1(x: &[u8], y: &[u8]) -> Vec<u8> {
 #[test]
 fn ec_prime_order_curves() {
     check("ec_prime_order_curves", |_, case| {
-        // Curves the crate does not implement (the twisted Brainpool curves,
-        // brainpoolP160r1/P192r1, FRP256v1) - and, without `legacy-ec`, the
-        // sub-112-bit SEC 2 curves - are counted as skipped.
-        let Some(curve) = curve_id(case.str("name")) else {
-            return Outcome::Skipped;
-        };
         let p = strip(&case.hex("p")).to_vec();
         let flen = p.len();
         let (gx, gy) = (pad(&case.hex("gx"), flen), pad(&case.hex("gy"), flen));
+        let g = sec1(&gx, &gy);
+        use straumr_tls::der::{encode_bit_string, encode_sequence, oid_tlv};
+        let arcs: Vec<u64> = case
+            .str("oid")
+            .split('.')
+            .map(|a| a.parse().unwrap())
+            .collect();
+        let algid = encode_sequence(&[oid_tlv(&[1, 2, 840, 10045, 2, 1]), oid_tlv(&arcs)].concat());
+        let spki = encode_sequence(&[algid, encode_bit_string(&g)].concat());
+        let Some(curve) = curve_id(case.str("name")) else {
+            return match AnyPublicKey::from_spki_der(&spki) {
+                Err(straumr_tls::x509::Error::UnsupportedAlgorithm) => Outcome::Accepted,
+                _ => Outcome::Wrong("excluded named curve was not rejected as unsupported"),
+            };
+        };
         let n = BoxedUint::from_be_bytes(&case.hex("n"));
         // Scalars are order-width: one byte more than a coordinate on
         // secp160k1/r1/r2 and secp224k1, whose `n` is a bit wider than `p`.
@@ -207,7 +197,7 @@ fn ec_prime_order_curves() {
         if nlen != curve.order_len() || flen != curve.field_len() {
             return Outcome::Wrong("field_len / order_len");
         }
-        let g = sec1(&gx, &gy);
+
         // Every supported curve has prime order; the API cannot express `h`.
         if case.int("h") != 1 {
             return Outcome::Wrong("cofactor");
@@ -233,15 +223,6 @@ fn ec_prime_order_curves() {
             return Outcome::Wrong("(n-1)*G != -G");
         }
         {
-            use straumr_tls::der::{encode_bit_string, encode_sequence, oid_tlv};
-            let arcs: Vec<u64> = case
-                .str("oid")
-                .split('.')
-                .map(|a| a.parse().unwrap())
-                .collect();
-            let algid =
-                encode_sequence(&[oid_tlv(&[1, 2, 840, 10045, 2, 1]), oid_tlv(&arcs)].concat());
-            let spki = encode_sequence(&[algid, encode_bit_string(&g)].concat());
             match AnyPublicKey::from_spki_der(&spki) {
                 Ok(AnyPublicKey::Ecdsa(k)) if k.curve() == curve && k.to_sec1() == g => {}
                 _ => return Outcome::Wrong("named-curve OID"),
@@ -291,16 +272,6 @@ fn x25519() {
     });
 }
 
-#[test]
-fn x448() {
-    run_with(&load("x448"), xdh_strict, |_, case| {
-        xdh_case(case, case.hex_array("public"), |pk| {
-            let sk = X448PrivateKey::from_bytes(case.hex_array("private")?);
-            sk.diffie_hellman(pk).ok()
-        })
-    });
-}
-
 /// SPKI public / PKCS#8 private keys. `InvalidPublic` is an SPKI for another
 /// algorithm (an EC named curve), which parses but is not an X25519 key.
 #[test]
@@ -312,20 +283,6 @@ fn x25519_asn() {
         };
         xdh_case(case, public, |pk| {
             let sk = X25519PrivateKey::from_pkcs8_der(&case.hex("private")).ok()?;
-            sk.diffie_hellman(pk).ok()
-        })
-    });
-}
-
-#[test]
-fn x448_asn() {
-    run_with(&load("x448_asn"), xdh_strict, |_, case| {
-        let public = match AnyPublicKey::from_spki_der(&case.hex("public")) {
-            Ok(AnyPublicKey::X448(k)) => Some(k.to_bytes()),
-            _ => None,
-        };
-        xdh_case(case, public, |pk| {
-            let sk = X448PrivateKey::from_pkcs8_der(&case.hex("private")).ok()?;
             sk.diffie_hellman(pk).ok()
         })
     });
@@ -359,24 +316,5 @@ fn ed25519() {
         };
         let pk = Ed25519PublicKey::from_bytes(raw);
         outcome_of(pk.verify(&case.hex("msg"), &Ed25519Signature::from_bytes(sig)))
-    });
-}
-
-/// The Ed448 vectors use an empty context, i.e. plain `verify`.
-#[test]
-fn ed448() {
-    check("ed448", |group, case| {
-        let raw: [u8; 57] = group.hex_array("publicKey.pk").expect("57-byte key");
-        if !spki_matches(group, &raw, |k| match k {
-            AnyPublicKey::Ed448(k) => Some(k.to_bytes().to_vec()),
-            _ => None,
-        }) {
-            return Outcome::Wrong("publicKeyDer");
-        }
-        let Some(sig) = case.hex_array::<114>("sig") else {
-            return Outcome::Rejected;
-        };
-        let pk = Ed448PublicKey::from_bytes(raw);
-        outcome_of(pk.verify(&case.hex("msg"), &Ed448Signature::from_bytes(sig)))
     });
 }

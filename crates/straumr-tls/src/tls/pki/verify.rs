@@ -2511,28 +2511,25 @@ mod tests {
 
     #[test]
     fn excluded_curves_rejected_even_with_relaxed_policy() {
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
-        use crate::hash::Sha256;
-        use crate::rng::HmacDrbg;
-        use crate::x509::CertSigner;
-        let mut rng = HmacDrbg::<Sha256>::new(b"verify-ec-floor", b"n", &[]);
+        use crate::der::{encode_bit_string, encode_sequence, oid_tlv};
+        use crate::x509::oid;
         for curve in [
-            CurveId::Secp256k1,
-            CurveId::P224,
-            CurveId::BrainpoolP224r1,
-            CurveId::BrainpoolP320r1,
+            oid::SECP256K1,
+            oid::SM2_P256V1,
+            oid::SECP224R1,
+            oid::BRAINPOOL_P224R1,
+            oid::BRAINPOOL_P256R1,
+            oid::BRAINPOOL_P320R1,
+            oid::BRAINPOOL_P384R1,
+            oid::BRAINPOOL_P512R1,
         ] {
-            let sk = BoxedEcdsaPrivateKey::generate(curve, &mut rng);
-            let signer = CertSigner::Ecdsa(&sk);
-            let name = DistinguishedName::common_name("floor.example");
-            let cert = Certificate::self_signed_general(&signer, &name, &validity(), 1, true, &[])
-                .unwrap();
-            let mut store = RootCertStore::new();
-            store.add_der(cert.to_der().to_vec()).unwrap();
+            let alg = encode_sequence(&[oid_tlv(oid::EC_PUBLIC_KEY), oid_tlv(curve)].concat());
+            let spki = encode_sequence(&[alg, encode_bit_string(&[4; 65])].concat());
+            // Reject the algorithm identifier before attempting point decoding.
             for p in [policy(), policy().with_min_ec_bits(224)] {
                 assert!(matches!(
-                    verify_chain(&store, &[cert.to_der().to_vec()], None, &p),
-                    Err(Error::BadCertificate)
+                    super::spki_key(&spki, &p),
+                    Err(crate::x509::Error::UnsupportedAlgorithm)
                 ));
             }
         }

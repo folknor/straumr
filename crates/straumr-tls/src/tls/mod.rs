@@ -30,7 +30,7 @@ mod tests_options;
 mod version;
 
 pub use config::{
-    CertificateVerifier, ClientAuth, Config, ConfigBuilder, ConnectionId, EntropySource, Identity,
+    CertificateVerifier, ClientAuth, Config, ConfigBuilder, EntropySource, Identity,
     PeerCertificates, SigningKey,
 };
 #[cfg(test)]
@@ -47,7 +47,9 @@ pub use keylog::{WriterKeyLog, file_keylog};
 pub use peek::{ClientHelloInfo, peek_client_hello};
 pub use pki::{CrlStore, PolicyOptions, RootCertStore};
 pub use psk::{ExternalPsk, PskKeyExchangeMode};
-pub use reneg::{RenegotiationLimit, RenegotiationLimitAction, RenegotiationPolicy};
+#[cfg(test)]
+pub(crate) use reneg::RenegotiationLimit;
+pub(crate) use reneg::{RenegotiationLimitAction, RenegotiationPolicy};
 pub use secret::Secret32;
 pub use signer::LocalSigner;
 /// Former name of [`HandshakeSigner`], re-exported for back-compat.

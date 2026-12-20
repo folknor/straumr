@@ -11,7 +11,7 @@ mod gcm;
 mod poly1305;
 pub use aes::{Aes128, Aes192, Aes256};
 pub use cbc::Cbc;
-pub use chacha20::{ChaCha20, XChaCha20, hchacha20};
+pub use chacha20::ChaCha20;
 pub use chacha20poly1305::ChaCha20Poly1305;
 pub use ctr::Ctr;
 pub use gcm::{Aes128Gcm, Aes256Gcm, Gcm};

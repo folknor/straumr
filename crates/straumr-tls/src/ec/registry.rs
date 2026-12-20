@@ -29,8 +29,7 @@
 
 use crate::der::{Reader, parse_oid};
 use crate::ec::{
-    BoxedEcdsaPublicKey, BoxedEcdsaSignature, CurveId, Ed448PublicKey, Ed448Signature,
-    Ed25519PublicKey, Ed25519Signature,
+    BoxedEcdsaPublicKey, BoxedEcdsaSignature, CurveId, Ed25519PublicKey, Ed25519Signature,
 };
 use crate::hash::{Sha256, Sha384, Sha512};
 use crate::signature_registry::SignatureAlgorithm;
@@ -48,11 +47,7 @@ fn ecdsa_spki_curve(spki: &[u8]) -> Result<(CurveId, &[u8]), Error> {
         return Err(Error::UnsupportedAlgorithm);
     }
     let curve_arcs = parse_oid(algid.read_oid()?)?;
-    // Every named curve the boxed ECDSA verifier supports, except SM2: an
-    // `sm2p256v1` key signs SM2 (its own scheme, `Sm2WithSm3`), not ECDSA.
-    let curve = CurveId::from_named_curve_oid(&curve_arcs)
-        .filter(|c| *c != CurveId::Sm2p256v1)
-        .ok_or(Error::UnsupportedAlgorithm)?;
+    let curve = CurveId::from_named_curve_oid(&curve_arcs).ok_or(Error::UnsupportedAlgorithm)?;
     // RFC 5480 §2.1.1: nothing may follow the namedCurve OID; and nothing
     // may follow the subjectPublicKey BIT STRING (mirrors
     // `x509::pubkey::from_spki_der`).
@@ -77,11 +72,7 @@ fn parse_ecdsa_spki(spki: &[u8]) -> Result<(CurveId, BoxedEcdsaPublicKey), Error
 /// its own scheme) - under the same acceptance rules as the SPKI path.
 fn ecdsa_key(key: &AnyPublicKey, curve: Option<CurveId>) -> Result<&BoxedEcdsaPublicKey, Error> {
     match key {
-        AnyPublicKey::Ecdsa(k)
-            if curve.map_or(k.curve() != CurveId::Sm2p256v1, |c| k.curve() == c) =>
-        {
-            Ok(k)
-        }
+        AnyPublicKey::Ecdsa(k) if curve.is_none_or(|c| k.curve() == c) => Ok(k),
         _ => Err(Error::UnsupportedAlgorithm),
     }
 }
@@ -96,14 +87,9 @@ fn ecdsa_key(key: &AnyPublicKey, curve: Option<CurveId>) -> Result<&BoxedEcdsaPu
 /// policy.
 pub(crate) fn curve_order_bits(curve: CurveId) -> u32 {
     match curve {
-        CurveId::P256 | CurveId::Secp256k1 | CurveId::Sm2p256v1 | CurveId::BrainpoolP256r1 => 256,
-        CurveId::P384 | CurveId::BrainpoolP384r1 => 384,
+        CurveId::P256 => 256,
+        CurveId::P384 => 384,
         CurveId::P521 => 521,
-        CurveId::BrainpoolP512r1 => 512,
-        CurveId::BrainpoolP320r1 => 320,
-        CurveId::P224 | CurveId::BrainpoolP224r1 => 224,
-        // The SEC 2 Koblitz/random 160-bit curves have a 161-bit order and
-        // secp224k1 a 225-bit one (see `CurveId::order_len`).
     }
 }
 
@@ -150,14 +136,6 @@ fn verify_ed25519(key: &Ed25519PublicKey, message: &[u8], signature: &[u8]) -> R
         .map_err(|_| Error::Verification)
 }
 
-/// Verifies a raw 114-byte `R‖S` Ed448 signature over `message`; X.509 /
-/// TLS use the empty context (pure Ed448, RFC 8032 §5.2).
-fn verify_ed448(key: &Ed448PublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error> {
-    let bytes: [u8; 114] = signature.try_into().map_err(|_| Error::Malformed)?;
-    key.verify(message, &Ed448Signature::from_bytes(bytes))
-        .map_err(|_| Error::Verification)
-}
-
 /// Parses an Ed25519 SPKI and returns the 32-byte key.
 fn parse_ed25519_spki(spki: &[u8]) -> Result<Ed25519PublicKey, Error> {
     let mut reader = Reader::new(spki);
@@ -175,25 +153,6 @@ fn parse_ed25519_spki(spki: &[u8]) -> Result<Ed25519PublicKey, Error> {
     reader.finish()?;
     let bytes: [u8; 32] = key_bits.try_into().map_err(|_| Error::Malformed)?;
     Ok(Ed25519PublicKey::from_bytes(bytes))
-}
-
-/// Parses an Ed448 SPKI and returns the 57-byte key.
-fn parse_ed448_spki(spki: &[u8]) -> Result<Ed448PublicKey, Error> {
-    let mut reader = Reader::new(spki);
-    let mut outer = reader.read_sequence()?;
-    let mut algid = outer.read_sequence()?;
-    let alg = parse_oid(algid.read_oid()?)?;
-    if alg.as_slice() != oid::ID_ED448 {
-        return Err(Error::UnsupportedAlgorithm);
-    }
-    // RFC 8410 §3: the AlgorithmIdentifier is the bare OID, no parameters.
-    algid.finish()?;
-    let key_bits = outer.read_bit_string()?;
-    outer.finish()?;
-    // Nothing may follow the SubjectPublicKeyInfo SEQUENCE itself.
-    reader.finish()?;
-    let bytes: [u8; 57] = key_bits.try_into().map_err(|_| Error::Malformed)?;
-    Ok(Ed448PublicKey::from_bytes(bytes))
 }
 
 /// Shared ECDSA strict verify: the curve in the SPKI must equal
@@ -447,67 +406,6 @@ strict_ecdsa_entry!(
     Sha384,
     &[]
 );
-
-// secp256k1 - no TLS scheme; opt-in for X.509 chains carrying secp256k1.
-strict_ecdsa_entry!(
-    /// secp256k1 with SHA-256. Policy-only.
-    EcdsaSecp256k1Sha256,
-    "ecdsa-secp256k1-sha256",
-    CurveId::Secp256k1,
-    Sha256,
-    &[]
-);
-strict_ecdsa_entry!(
-    /// secp256k1 with SHA-384. Policy-only.
-    EcdsaSecp256k1Sha384,
-    "ecdsa-secp256k1-sha384",
-    CurveId::Secp256k1,
-    Sha384,
-    &[]
-);
-strict_ecdsa_entry!(
-    /// secp256k1 with SHA-512. Policy-only.
-    EcdsaSecp256k1Sha512,
-    "ecdsa-secp256k1-sha512",
-    CurveId::Secp256k1,
-    Sha512,
-    &[]
-);
-
-// Brainpool (RFC 5639) - matched curve/hash pairs. RFC 8734 allocates TLS
-// 1.3 `SignatureScheme` code points for exactly these pairs
-// (`ecdsa_brainpoolP{256,384,512}r1tls13_sha{256,384,512}`), so like the
-// NIST pairs they serve TLS 1.3 `CertificateVerify` dispatch; X.509 chain
-// signatures still reach them through the any-curve `ecdsa-with-SHA*`
-// entries above. The code points are TLS 1.3 only (RFC 8734 §2).
-strict_ecdsa_entry!(
-    /// `ecdsa_brainpoolP256r1tls13_sha256` - brainpoolP256r1 + SHA-256.
-    /// TLS 1.3 scheme `0x081A` (RFC 8734).
-    EcdsaBrainpoolP256r1Sha256,
-    "ecdsa-brainpoolP256r1-sha256",
-    CurveId::BrainpoolP256r1,
-    Sha256,
-    &[0x081A]
-);
-strict_ecdsa_entry!(
-    /// `ecdsa_brainpoolP384r1tls13_sha384` - brainpoolP384r1 + SHA-384.
-    /// TLS 1.3 scheme `0x081B` (RFC 8734).
-    EcdsaBrainpoolP384r1Sha384,
-    "ecdsa-brainpoolP384r1-sha384",
-    CurveId::BrainpoolP384r1,
-    Sha384,
-    &[0x081B]
-);
-strict_ecdsa_entry!(
-    /// `ecdsa_brainpoolP512r1tls13_sha512` - brainpoolP512r1 + SHA-512.
-    /// TLS 1.3 scheme `0x081C` (RFC 8734).
-    EcdsaBrainpoolP512r1Sha512,
-    "ecdsa-brainpoolP512r1-sha512",
-    CurveId::BrainpoolP512r1,
-    Sha512,
-    &[0x081C]
-);
-
 /// `ed25519` - pure Ed25519 (RFC 8032 / RFC 8410).
 /// X.509 OID `1.3.101.112`; TLS scheme `0x0807`.
 pub(crate) struct Ed25519;
@@ -533,36 +431,6 @@ impl SignatureAlgorithm for Ed25519 {
     ) -> Result<(), Error> {
         match key {
             AnyPublicKey::Ed25519(k) => verify_ed25519(k, message, signature),
-            _ => Err(Error::UnsupportedAlgorithm),
-        }
-    }
-}
-
-/// `ed448` - pure Ed448 (RFC 8032 / RFC 8410).
-/// X.509 OID `1.3.101.113`; TLS scheme `0x0808`.
-pub(crate) struct Ed448;
-
-impl SignatureAlgorithm for Ed448 {
-    fn id(&self) -> &'static str {
-        "ed448"
-    }
-    fn x509_oids(&self) -> &'static [&'static [u64]] {
-        &[oid::ID_ED448]
-    }
-    fn tls_schemes(&self) -> &'static [u16] {
-        &[0x0808]
-    }
-    fn verify(&self, spki: &[u8], message: &[u8], signature: &[u8]) -> Result<(), Error> {
-        verify_ed448(&parse_ed448_spki(spki)?, message, signature)
-    }
-    fn verify_key(
-        &self,
-        key: &AnyPublicKey,
-        message: &[u8],
-        signature: &[u8],
-    ) -> Result<(), Error> {
-        match key {
-            AnyPublicKey::Ed448(k) => verify_ed448(k, message, signature),
             _ => Err(Error::UnsupportedAlgorithm),
         }
     }
@@ -618,12 +486,12 @@ mod tests {
             BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng).public_key(),
         )
         .to_spki_der();
-        let p224 = AnyPublicKey::Ecdsa(
-            BoxedEcdsaPrivateKey::generate(CurveId::P224, &mut rng).public_key(),
+        let p384 = AnyPublicKey::Ecdsa(
+            BoxedEcdsaPrivateKey::generate(CurveId::P384, &mut rng).public_key(),
         )
         .to_spki_der();
-        let bp320 = AnyPublicKey::Ecdsa(
-            BoxedEcdsaPrivateKey::generate(CurveId::BrainpoolP320r1, &mut rng).public_key(),
+        let p521 = AnyPublicKey::Ecdsa(
+            BoxedEcdsaPrivateKey::generate(CurveId::P521, &mut rng).public_key(),
         )
         .to_spki_der();
         let ed =
@@ -637,14 +505,14 @@ mod tests {
         ] {
             let algo = find_by_id(id).unwrap();
             assert_eq!(algo.ec_curve_bits(&p256), Some(256), "{id}");
-            assert_eq!(algo.ec_curve_bits(&p224), Some(224), "{id}");
-            assert_eq!(algo.ec_curve_bits(&bp320), Some(320), "{id}");
+            assert_eq!(algo.ec_curve_bits(&p384), Some(384), "{id}");
+            assert_eq!(algo.ec_curve_bits(&p521), Some(521), "{id}");
             assert_eq!(algo.ec_curve_bits(&ed), None, "{id}");
             assert_eq!(algo.ec_curve_bits(&[]), None, "{id}");
         }
         let strict = find_by_id("ecdsa-secp256r1-sha256").unwrap();
         assert_eq!(strict.ec_curve_bits(&p256), Some(256));
-        assert_eq!(strict.ec_curve_bits(&p224), None);
+        assert_eq!(strict.ec_curve_bits(&p384), None);
         assert_eq!(find_by_id("ed25519").unwrap().ec_curve_bits(&ed), None);
     }
 
@@ -660,9 +528,6 @@ mod tests {
         let modern = SignaturePolicy::modern();
         let algo = find_by_id("ecdsa-with-sha256").unwrap();
         for &curve in CurveId::ALL {
-            if curve == CurveId::Sm2p256v1 {
-                continue;
-            }
             let spki =
                 AnyPublicKey::Ecdsa(BoxedEcdsaPrivateKey::generate(curve, &mut rng).public_key())
                     .to_spki_der();
@@ -680,17 +545,6 @@ mod tests {
             );
         }
         // Spot checks on the documented boundary.
-        let p224 = AnyPublicKey::Ecdsa(
-            BoxedEcdsaPrivateKey::generate(CurveId::P224, &mut rng).public_key(),
-        )
-        .to_spki_der();
-        assert!(!modern.permits(algo, &p224));
-        assert!(modern.clone().with_min_ec_bits(224).permits(algo, &p224));
-        let bp224 = AnyPublicKey::Ecdsa(
-            BoxedEcdsaPrivateKey::generate(CurveId::BrainpoolP224r1, &mut rng).public_key(),
-        )
-        .to_spki_der();
-        assert!(!modern.permits(algo, &bp224));
         // The floor never touches non-EC entries.
         let ed =
             AnyPublicKey::Ed25519(crate::ec::Ed25519PrivateKey::generate(&mut rng).public_key())
@@ -712,9 +566,6 @@ mod tests {
         let modern = SignaturePolicy::modern();
         let algo = find_by_id("ecdsa-with-sha256").unwrap();
         for &curve in CurveId::ALL {
-            if curve == CurveId::Sm2p256v1 {
-                continue;
-            }
             let spki =
                 AnyPublicKey::Ecdsa(BoxedEcdsaPrivateKey::generate(curve, &mut rng).public_key())
                     .to_spki_der();
@@ -727,16 +578,7 @@ mod tests {
                 "{curve:?}"
             );
         }
-        for curve in [
-            CurveId::P256,
-            CurveId::P384,
-            CurveId::P521,
-            CurveId::Secp256k1,
-            CurveId::BrainpoolP256r1,
-            CurveId::BrainpoolP320r1,
-            CurveId::BrainpoolP384r1,
-            CurveId::BrainpoolP512r1,
-        ] {
+        for curve in [CurveId::P256, CurveId::P384, CurveId::P521] {
             let spki =
                 AnyPublicKey::Ecdsa(BoxedEcdsaPrivateKey::generate(curve, &mut rng).public_key())
                     .to_spki_der();
@@ -825,20 +667,6 @@ mod tests {
             algo.verify(&spki_with_junk(&spki, &null, false), b"hi", &sig)
                 .is_err()
         );
-
-        let sk = crate::ec::Ed448PrivateKey::generate(&mut rng);
-        let spki = AnyPublicKey::Ed448(sk.public_key()).to_spki_der();
-        let sig = sk.sign(b"hi").to_bytes();
-        let algo = find_by_id("ed448").unwrap();
-        algo.verify(&spki, b"hi", &sig).unwrap();
-        assert!(
-            algo.verify(&spki_with_junk(&spki, &null, true), b"hi", &sig)
-                .is_err()
-        );
-        assert!(
-            algo.verify(&spki_with_junk(&spki, &null, false), b"hi", &sig)
-                .is_err()
-        );
     }
 
     /// Bytes after the SubjectPublicKeyInfo SEQUENCE itself are rejected by
@@ -863,74 +691,10 @@ mod tests {
         let sk = crate::ec::Ed25519PrivateKey::generate(&mut rng);
         let spki = AnyPublicKey::Ed25519(sk.public_key()).to_spki_der();
         check("ed25519", &spki, &sk.sign(b"hi").to_bytes());
-
-        let sk = crate::ec::Ed448PrivateKey::generate(&mut rng);
-        let spki = AnyPublicKey::Ed448(sk.public_key()).to_spki_der();
-        check("ed448", &spki, &sk.sign(b"hi").to_bytes());
     }
 
     /// secp256k1 entries are registered but not on the modern() whitelist;
     /// the verify path itself works once an explicit policy permits it.
-    #[test]
-    fn secp256k1_verify_via_registry() {
-        let mut rng = HmacDrbg::<Sha256>::new(b"reg-ec-k1", b"n", &[]);
-        let sk = BoxedEcdsaPrivateKey::generate(CurveId::Secp256k1, &mut rng);
-        let pk = AnyPublicKey::Ecdsa(sk.public_key());
-        let spki = pk.to_spki_der();
-        let sig = sk.sign::<Sha256>(b"hi").unwrap().to_der(CurveId::Secp256k1);
-
-        let algo = find_by_id("ecdsa-secp256k1-sha256").unwrap();
-        algo.verify(&spki, b"hi", &sig).unwrap();
-        // The OID-keyed any-curve SHA-256 entry also accepts it (different OID
-        // path: chains signed with secp256k1 carry `ecdsa-with-SHA256`).
-        let any = find_by_id("ecdsa-with-sha256").unwrap();
-        any.verify(&spki, b"hi", &sig).unwrap();
-    }
-
-    /// Brainpool (RFC 5639) strict-pair entries verify end-to-end through the
-    /// registry, and the OID-keyed any-curve entry accepts the same curve via
-    /// the `ecdsa-with-SHA*` chain-dispatch path.
-    #[test]
-    fn brainpool_verify_via_registry() {
-        for (curve, id, oid_id) in [
-            (
-                CurveId::BrainpoolP256r1,
-                "ecdsa-brainpoolP256r1-sha256",
-                "ecdsa-with-sha256",
-            ),
-            (
-                CurveId::BrainpoolP384r1,
-                "ecdsa-brainpoolP384r1-sha384",
-                "ecdsa-with-sha384",
-            ),
-            (
-                CurveId::BrainpoolP512r1,
-                "ecdsa-brainpoolP512r1-sha512",
-                "ecdsa-with-sha512",
-            ),
-        ] {
-            let mut rng =
-                HmacDrbg::<Sha256>::new(b"reg-brainpool", &[curve.field_len() as u8], &[]);
-            let sk = BoxedEcdsaPrivateKey::generate(curve, &mut rng);
-            let pk = AnyPublicKey::Ecdsa(sk.public_key());
-            let spki = pk.to_spki_der();
-            // Sign with the curve's matched hash so the verify entries line up.
-            let sig = match curve {
-                CurveId::BrainpoolP256r1 => sk.sign::<Sha256>(b"hi").unwrap().to_der(curve),
-                CurveId::BrainpoolP384r1 => sk.sign::<Sha384>(b"hi").unwrap().to_der(curve),
-                _ => sk.sign::<Sha512>(b"hi").unwrap().to_der(curve),
-            };
-
-            let algo = find_by_id(id).unwrap();
-            algo.verify(&spki, b"hi", &sig).unwrap();
-            assert!(algo.verify(&spki, b"other", &sig).is_err());
-
-            // The OID-keyed any-curve entry (X.509 chain dispatch) also accepts it.
-            let any = find_by_id(oid_id).unwrap();
-            any.verify(&spki, b"hi", &sig).unwrap();
-        }
-    }
-
     #[test]
     fn ed25519_verify_via_registry() {
         use crate::ec::Ed25519PrivateKey;
@@ -943,25 +707,5 @@ mod tests {
         let algo = find_by_id("ed25519").unwrap();
         algo.verify(&spki, b"hi", &sig).unwrap();
         assert!(algo.verify(&spki, b"other", &sig).is_err());
-    }
-
-    #[test]
-    fn ed448_verify_via_registry() {
-        use crate::ec::Ed448PrivateKey;
-        let mut rng = HmacDrbg::<Sha256>::new(b"reg-ed448", b"n", &[]);
-        let sk = Ed448PrivateKey::generate(&mut rng);
-        let pk = AnyPublicKey::Ed448(sk.public_key());
-        let spki = pk.to_spki_der();
-        // X.509 / TLS Ed448 signatures use the empty context.
-        let sig = sk.sign(b"hi").to_bytes().to_vec();
-
-        let algo = find_by_id("ed448").unwrap();
-        algo.verify(&spki, b"hi", &sig).unwrap();
-        assert!(algo.verify(&spki, b"other", &sig).is_err());
-
-        // The X.509 OID (1.3.101.113) and the TLS scheme (0x0808) both resolve
-        // to this entry.
-        assert_eq!(find_by_oid(oid::ID_ED448).unwrap().id(), "ed448");
-        assert_eq!(find_by_tls_scheme(0x0808).unwrap().id(), "ed448");
     }
 }

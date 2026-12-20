@@ -18,9 +18,7 @@ use super::DEFAULT_GROUPS;
 use super::common::{ConnectionCore, Incoming};
 use crate::cipher::{Aes256, Gcm};
 use crate::ec::x25519::X25519PrivateKey;
-use crate::ec::{
-    BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, CurveId, Ed448PrivateKey, Ed25519PrivateKey,
-};
+use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, CurveId, Ed25519PrivateKey};
 use crate::hash::{Hmac, Sha256, Sha384};
 use crate::mlkem::{ENCAPS_KEY_BYTES, MlKem768EncapsKey};
 use crate::rng::RngCore;
@@ -195,7 +193,6 @@ pub(crate) enum ServerKey {
     /// An Ed25519 key; signs with `ed25519`.
     Ed25519(Ed25519PrivateKey),
     /// An Ed448 key; signs with `ed448`.
-    Ed448(Ed448PrivateKey),
 
     /// An external key: signing is performed out-of-band by the caller. The
     /// handshake suspends at `CertificateVerify` and resumes once the caller
@@ -453,18 +450,19 @@ impl ServerConfig {
         Self::from_key(cert_chain, ServerKey::Ed25519(key))
     }
 
-    /// A configuration presenting `cert_chain` (leaf first) and signing with an
-    /// Ed448 private `key`.
-    pub fn with_ed448(cert_chain: Vec<Vec<u8>>, key: Ed448PrivateKey) -> Self {
-        Self::from_key(cert_chain, ServerKey::Ed448(key))
-    }
-
     /// A configuration presenting `cert_chain` (leaf first) whose
     /// `CertificateVerify` is signed out-of-band by the caller. `schemes` are
     /// the IANA `SignatureScheme` code points the external key can produce,
     /// most-preferred first. See [`ServerKey::External`].
     pub fn with_external(cert_chain: Vec<Vec<u8>>, schemes: Vec<u16>) -> Self {
-        let schemes = schemes.into_iter().map(SignatureScheme).collect();
+        let schemes = {
+            let supported = ext::offered_signature_schemes();
+            schemes
+                .into_iter()
+                .map(SignatureScheme)
+                .filter(|s| supported.contains(s))
+                .collect()
+        };
         Self::from_key(cert_chain, ServerKey::External { schemes })
     }
 

@@ -143,7 +143,6 @@ pub trait ExportableState: Sized {
 
 /// Algorithm tags (second byte of every state).
 pub(super) mod tag {
-    pub(crate) const MD5: u8 = 3;
     pub(crate) const SHA1: u8 = 4;
     pub(crate) const SHA224: u8 = 5;
     pub(crate) const SHA256: u8 = 6;
@@ -334,9 +333,9 @@ pub(super) use impl_exportable_state;
 #[cfg(test)]
 mod tests {
     use super::super::{
-        Digest, ExportableState, ExtendableOutput, HashAlgorithm, Hasher, Keccak256, Md5, Sha1,
+        Digest, ExportableState, ExtendableOutput, HashAlgorithm, Hasher, Keccak256, Sha1,
         Sha3_224, Sha3_256, Sha3_384, Sha3_512, Sha224, Sha256, Sha384, Sha512, Sha512_224,
-        Sha512_256, Shake128, Shake256, compress, md5,
+        Sha512_256, Shake128, Shake256, compress,
     };
     use super::{STATE_FORMAT_VERSION, StateError};
 
@@ -427,7 +426,6 @@ mod tests {
 
     #[test]
     fn digest_states_round_trip() {
-        roundtrip::<Md5>();
         roundtrip::<Sha1>();
         roundtrip::<Sha224>();
         roundtrip::<Sha256>();
@@ -475,27 +473,27 @@ mod tests {
 
     #[test]
     fn inconsistent_states_are_rejected() {
-        // MD5 layout: header, 4 words, u64 byte count, u8 buffered, buffer.
-        let mut h = Md5::new();
+        // SHA-256 layout: header, 8 words, u64 byte count, u8 buffered, buffer.
+        let mut h = Sha256::new();
         h.update(b"abc");
         let good = h.export_state();
-        let count = 2 + 16;
+        let count = 2 + 32;
         let buffered = count + 8;
 
         let mut s = good;
         s[count] = 4; // 4 bytes absorbed, 3 buffered
-        assert_eq!(Md5::from_state(&s).err(), Some(StateError::Inconsistent));
+        assert_eq!(Sha256::from_state(&s).err(), Some(StateError::Inconsistent));
         let mut s = good;
         s[buffered] = 64; // a full block never sits in the buffer
         s[count] = 64;
-        assert_eq!(Md5::from_state(&s).err(), Some(StateError::Inconsistent));
+        assert_eq!(Sha256::from_state(&s).err(), Some(StateError::Inconsistent));
         let mut s = good;
         s[buffered + 1 + 3] = 1; // stale byte past the buffered data
-        assert_eq!(Md5::from_state(&s).err(), Some(StateError::Inconsistent));
+        assert_eq!(Sha256::from_state(&s).err(), Some(StateError::Inconsistent));
         // Any whole number of earlier blocks is fine as long as it agrees.
         let mut s = good;
         s[count..count + 8].copy_from_slice(&(64u64 * 1000 + 3).to_le_bytes());
-        assert!(Md5::from_state(&s).is_ok());
+        assert!(Sha256::from_state(&s).is_ok());
 
         // SHA-3: the buffered count must stay below the rate.
         let mut h = Sha3_256::new();
@@ -550,22 +548,6 @@ mod tests {
     /// exported chaining value advances by over one block.
     #[test]
     fn compression_functions() {
-        let mut padded = [0u8; 64];
-        padded[..3].copy_from_slice(b"abc");
-        padded[3] = 0x80;
-        padded[56..].copy_from_slice(&24u64.to_le_bytes());
-        let iv = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
-        let to_le = |st: [u32; 4]| -> [u8; 16] {
-            let mut out = [0u8; 16];
-            for (o, w) in out.chunks_exact_mut(4).zip(st) {
-                o.copy_from_slice(&w.to_le_bytes());
-            }
-            out
-        };
-        let mut st = iv;
-        compress::md5(&mut st, &padded);
-        assert_eq!(to_le(st), md5(b"abc"));
-
         let block = [0x61u8; 64];
         macro_rules! one_block_32 {
             ($ty:ty, $f:path, $w:literal) => {{
@@ -576,7 +558,6 @@ mod tests {
                 assert_eq!(st, words32::<$w>(&h.export_state()));
             }};
         }
-        one_block_32!(Md5, compress::md5, 4);
         one_block_32!(Sha1, compress::sha1, 5);
         one_block_32!(Sha224, compress::sha256, 8);
         one_block_32!(Sha256, compress::sha256, 8);

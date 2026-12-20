@@ -128,21 +128,8 @@ pub(crate) fn offered_signature_schemes_tls12() -> Vec<SignatureScheme> {
 /// order. Peers may only sign a `CertificateVerify` with one of these
 /// (RFC 8446 §4.4.3), so the receiving side checks against this list.
 pub(crate) fn offered_signature_schemes() -> Vec<SignatureScheme> {
-    // Offered by default, like every other scheme the registry can verify
-    // and `SignaturePolicy::modern()` permits: the RFC 8734 Brainpool code
-    // points are IANA-registered TLS 1.3 schemes, and a Brainpool server
-    // identity can only be authenticated if the client offers them (RFC 8446
-    // §4.4.3 forbids the server signing under a scheme the client did not
-    // list). They sit after the NIST curves and RSA-PSS in preference order.
-    // The `rsa_pss_pss_*` schemes (RFC 8446 §4.2.3) are offered for the
-    // same reason: an identity whose leaf carries an `id-RSASSA-PSS` SPKI
-    // can only sign under them, and all three digests are listed because a
-    // PSS-restricted key pins the digest the peer must use. The
-    // `rsa_pss_rsae_*` family is offered with all three digests too, so a
-    // peer that signs SHA-512 PSS over an `rsaEncryption` key (as the
-    // registry verifies and `SignaturePolicy::modern()` permits) is not
-    // turned away for a scheme we could have accepted.
-    let base = [
+    // Both PSS families support all three digests. PSS SPKIs may pin one.
+    alloc::vec![
         SignatureScheme::ED25519,
         SignatureScheme::ECDSA_SECP256R1_SHA256,
         SignatureScheme::ECDSA_SECP384R1_SHA384,
@@ -153,14 +140,7 @@ pub(crate) fn offered_signature_schemes() -> Vec<SignatureScheme> {
         SignatureScheme::RSA_PSS_PSS_SHA256,
         SignatureScheme::RSA_PSS_PSS_SHA384,
         SignatureScheme::RSA_PSS_PSS_SHA512,
-    ];
-    // ML-DSA (draft-ietf-tls-mldsa). The TLS 1.3 wire format carries the raw
-    // FIPS 204 signature in the CertificateVerify body, no DER wrapping. Only
-    // advertised when the `mldsa` feature is compiled in.
-
-    let mldsa: [SignatureScheme; 0] = [];
-
-    base.iter().chain(mldsa.iter()).copied().collect()
+    ]
 }
 
 /// `application_layer_protocol_negotiation` (RFC 7301): a list of

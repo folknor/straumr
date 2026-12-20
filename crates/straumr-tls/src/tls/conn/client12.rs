@@ -2240,6 +2240,7 @@ impl ClientConnection12 {
     /// issued the ticket; one whose stored form carries no such pin is
     /// eligible only when the policy sets
     /// [`allow_peer_certificate_change`](crate::tls::RenegotiationPolicy::allow_peer_certificate_change).
+    #[cfg(test)]
     pub fn renegotiate(&mut self) -> Result<(), Error> {
         if !self.config.renegotiation.enabled || !self.renegotiation_eligible() {
             return Err(Error::InappropriateState);
@@ -2249,11 +2250,13 @@ impl ClientConnection12 {
     }
 
     /// Completed renegotiations on this connection.
+    #[cfg(test)]
     pub fn renegotiation_count(&self) -> u32 {
         self.reneg.completed
     }
 
     /// Whether a renegotiation handshake is in flight.
+    #[cfg(test)]
     pub fn is_renegotiating(&self) -> bool {
         self.reneg.active
     }
@@ -3137,7 +3140,6 @@ impl ClientConnection12 {
             }
             // Raw R‖S (64 / 114 bytes); Ed448 under the empty context.
             ClientKey::Ed25519(k) => k.sign(&to_sign).to_bytes().to_vec(),
-            ClientKey::Ed448(k) => k.sign(&to_sign).to_bytes().to_vec(),
             // ML-DSA has no TLS 1.2 scheme (`suitable_client_cert_scheme`
             // refused the identity); classic TLS 1.2 client-cert external
             // signing is out of scope.

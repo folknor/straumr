@@ -3,10 +3,7 @@
 use crate::ct::{Choice, ConstantTimeEq};
 use crate::zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// A 32-byte symmetric secret held by a [`Config`](super::Config) (the
-/// session-ticket key, the DTLS cookie secrets) or a
-/// `QuicConfig` (the `quic` feature's retry secret), wiped when
-/// dropped.
+/// The session-ticket key held by [Config](super::Config). It is wiped on drop.
 ///
 /// A bare `[u8; 32]` field is `Copy` and is never cleared, so a dropped or
 /// reassigned config used to leave its long-lived keys behind in freed
@@ -168,23 +165,11 @@ mod tests {
     fn config_struct_update_still_compiles_and_secrets_are_wrapped() {
         let cfg = Config {
             ticket_key: Some([0x5a; 32].into()),
-            cookie_secret: Some(Secret32::new([0x01; 32])),
             ..Config::default()
         };
         assert_eq!(cfg.ticket_key, Some(Secret32::from([0x5a; 32])));
-        assert_eq!(cfg.cookie_secret.as_ref().map(|s| s.as_bytes()[0]), Some(1));
-        assert!(cfg.previous_cookie_secret.is_none());
-        let via_builder = Config::builder()
-            .ticket_key([0x5a; 32])
-            .cookie_secret(Secret32::from([0x01; 32]))
-            .previous_cookie_secret([0x02; 32])
-            .build();
+        let via_builder = Config::builder().ticket_key([0x5a; 32]).build();
         assert_eq!(via_builder.ticket_key, cfg.ticket_key);
-        assert_eq!(via_builder.cookie_secret, cfg.cookie_secret);
-        assert_eq!(
-            via_builder.previous_cookie_secret,
-            Some([0x02u8; 32].into())
-        );
         assert!(!core::mem::needs_drop::<u8>());
     }
 }

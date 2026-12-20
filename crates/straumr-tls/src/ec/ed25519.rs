@@ -1035,7 +1035,7 @@ mod tests {
             encode_bit_string, encode_context, encode_integer, encode_null, encode_octet_string,
             encode_sequence, oid_tlv,
         };
-        use crate::ec::{ed448, x448, x25519};
+        use crate::ec::x25519;
 
         fn check(oid: &[u64], secret: &[u8], public: &[u8], parse: &dyn Fn(&[u8]) -> bool) {
             let build = |version: u8, params: bool, pk: bool| {
@@ -1069,22 +1069,10 @@ mod tests {
             Ed25519PrivateKey::from_pkcs8_der(d).is_ok()
         });
 
-        let seed = [0x43u8; 57];
-        let sk = ed448::Ed448PrivateKey::from_bytes(seed);
-        check(ed448::ED448_OID, &seed, &sk.public_key().to_bytes(), &|d| {
-            ed448::Ed448PrivateKey::from_pkcs8_der(d).is_ok()
-        });
-
         let scalar = [0x44u8; 32];
         let sk = x25519::X25519PrivateKey::from_bytes(scalar);
         check(x25519::X25519_OID, &scalar, &sk.public_key(), &|d| {
             x25519::X25519PrivateKey::from_pkcs8_der(d).is_ok()
-        });
-
-        let scalar = [0x45u8; 56];
-        let sk = x448::X448PrivateKey::from_bytes(scalar);
-        check(x448::X448_OID, &scalar, &sk.public_key(), &|d| {
-            x448::X448PrivateKey::from_pkcs8_der(d).is_ok()
         });
     }
 

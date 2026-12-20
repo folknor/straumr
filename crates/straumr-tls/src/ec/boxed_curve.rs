@@ -373,8 +373,6 @@ mod tests {
     fn explicit_named_parameters_map_to_curve_id() {
         let p256 = BoxedCurve::from_der(PARAMS[23].1).unwrap();
         assert_eq!(p256.id(), Some(CurveId::P256));
-        let p224 = BoxedCurve::from_der(PARAMS[13].1).unwrap();
-        assert_eq!(p224.id(), Some(CurveId::P224));
         // A key OpenSSL wrote with explicit P-256 parameters loads as a
         // P-256 key, and re-encodes with the named-curve OID.
         let key = BoxedEcdsaPrivateKey::from_sec1_pem(include_str!(

@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use super::{AnyPublicKey, Error, PssHash, PssRestriction, algorithm_identifier, oid};
 use crate::der::{encode_sequence, oid_tlv};
-use crate::ec::{BoxedEcdsaPrivateKey, CurveId, Ed448PrivateKey, Ed25519PrivateKey};
+use crate::ec::{BoxedEcdsaPrivateKey, CurveId, Ed25519PrivateKey};
 use crate::hash::{Digest, Sha256, Sha384, Sha512};
 
 use crate::rsa::BoxedRsaPrivateKey;
@@ -55,8 +55,6 @@ pub enum CertSigner<'a> {
 
     /// An Ed25519 signing key.
     Ed25519(&'a Ed25519PrivateKey),
-    /// An Ed448 signing key.
-    Ed448(&'a Ed448PrivateKey),
 }
 
 /// The signature algorithm of an externally held (TPM/HSM) CA key.
@@ -104,8 +102,6 @@ pub enum SignatureAlgId {
     EcdsaSha512,
     /// `id-Ed25519` (PureEdDSA, RFC 8410). Signature is the raw 64-byte R‖S.
     Ed25519,
-    /// `id-Ed448` (PureEdDSA, RFC 8410). Signature is the raw 114-byte R‖S.
-    Ed448,
 }
 
 impl SignatureAlgId {
@@ -122,7 +118,6 @@ impl SignatureAlgId {
             SignatureAlgId::EcdsaSha384 => oid::ECDSA_WITH_SHA384,
             SignatureAlgId::EcdsaSha512 => oid::ECDSA_WITH_SHA512,
             SignatureAlgId::Ed25519 => oid::ID_ED25519,
-            SignatureAlgId::Ed448 => oid::ID_ED448,
         }
     }
 
@@ -188,20 +183,12 @@ impl CertSigner<'_> {
             CertSigner::Rsa(_) => oid::SHA256_WITH_RSA,
             CertSigner::RsaPss(..) => oid::ID_RSASSA_PSS,
             CertSigner::Ecdsa(k) => match k.curve() {
-                CurveId::P256
-                | CurveId::Secp256k1
-                | CurveId::Sm2p256v1
-                | CurveId::BrainpoolP256r1
-                | CurveId::P224
-                | CurveId::BrainpoolP224r1 => oid::ECDSA_WITH_SHA256,
-                CurveId::P384 | CurveId::BrainpoolP384r1 | CurveId::BrainpoolP320r1 => {
-                    oid::ECDSA_WITH_SHA384
-                }
-                CurveId::P521 | CurveId::BrainpoolP512r1 => oid::ECDSA_WITH_SHA512,
+                CurveId::P256 => oid::ECDSA_WITH_SHA256,
+                CurveId::P384 => oid::ECDSA_WITH_SHA384,
+                CurveId::P521 => oid::ECDSA_WITH_SHA512,
             },
 
             CertSigner::Ed25519(_) => oid::ID_ED25519,
-            CertSigner::Ed448(_) => oid::ID_ED448,
         }
     }
 
@@ -236,16 +223,9 @@ impl CertSigner<'_> {
                 let curve = k.curve();
                 // Must agree with `sig_alg_oid` above.
                 let sig = match curve {
-                    CurveId::P256
-                    | CurveId::Secp256k1
-                    | CurveId::Sm2p256v1
-                    | CurveId::BrainpoolP256r1
-                    | CurveId::P224
-                    | CurveId::BrainpoolP224r1 => k.sign::<Sha256>(tbs),
-                    CurveId::P384 | CurveId::BrainpoolP384r1 | CurveId::BrainpoolP320r1 => {
-                        k.sign::<Sha384>(tbs)
-                    }
-                    CurveId::P521 | CurveId::BrainpoolP512r1 => k.sign::<Sha512>(tbs),
+                    CurveId::P256 => k.sign::<Sha256>(tbs),
+                    CurveId::P384 => k.sign::<Sha384>(tbs),
+                    CurveId::P521 => k.sign::<Sha512>(tbs),
                 }
                 .map_err(|_| Error::Verification)?;
                 Ok(sig.to_der(curve))
@@ -254,8 +234,6 @@ impl CertSigner<'_> {
 
             // Ed25519 is PureEdDSA: the raw 64-byte R‖S over the message itself.
             CertSigner::Ed25519(k) => Ok(k.sign(tbs).to_bytes().to_vec()),
-            // Ed448 is PureEdDSA with the empty context: the raw 114-byte R‖S.
-            CertSigner::Ed448(k) => Ok(k.sign(tbs).to_bytes().to_vec()),
         }
     }
 
@@ -269,7 +247,6 @@ impl CertSigner<'_> {
             CertSigner::Ecdsa(k) => AnyPublicKey::Ecdsa(k.public_key()),
 
             CertSigner::Ed25519(k) => AnyPublicKey::Ed25519(k.public_key()),
-            CertSigner::Ed448(k) => AnyPublicKey::Ed448(k.public_key()),
         }
     }
 }

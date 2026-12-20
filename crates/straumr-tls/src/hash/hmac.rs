@@ -375,7 +375,6 @@ mod tests {
         check::<crate::hash::Sha512>();
         check::<crate::hash::Sha512_224>();
         check::<crate::hash::Sha512_256>();
-        check::<crate::hash::Md5>();
     }
 
     /// The raw-compression `hmac_short` fast path (behind `finalize` and
@@ -460,7 +459,6 @@ mod tests {
         check::<crate::hash::Sha512>(true);
         check::<crate::hash::Sha512_224>(true);
         check::<crate::hash::Sha512_256>(true);
-        check::<crate::hash::Md5>(true);
         check::<crate::hash::Sha3_256>(false);
     }
 

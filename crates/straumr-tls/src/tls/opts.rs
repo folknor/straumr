@@ -25,9 +25,7 @@ use alloc::vec::Vec;
 use crate::signature_registry::SignaturePolicy;
 use crate::x509::Time;
 
-use super::config::{
-    CertificateVerifier, ClientAuth, Config, ConnectionId, EntropySource, Identity,
-};
+use super::config::{CertificateVerifier, ClientAuth, Config, EntropySource, Identity};
 use super::connection::ResumptionSession;
 use super::groups::NamedGroup;
 use super::keylog::KeyLog;
@@ -48,9 +46,6 @@ pub(crate) struct ConfigParts<'a> {
     pub client: ClientOpts<'a>,
     /// Options only server builders consume.
     pub server: ServerOpts<'a>,
-    /// Options only DTLS builders consume.
-    #[cfg_attr(not(any()), allow(dead_code))]
-    pub dtls: DtlsOpts<'a>,
 }
 
 /// Options that concern both roles of every protocol.
@@ -101,17 +96,6 @@ pub(crate) struct ServerOpts<'a> {
     pub preferred_key_exchange_group: Option<NamedGroup>,
 }
 
-/// Options only the DTLS engines consume.
-#[cfg_attr(not(any()), allow(dead_code))]
-pub(crate) struct DtlsOpts<'a> {
-    pub cookie_secret: Option<&'a Secret32>,
-    pub previous_cookie_secret: Option<&'a Secret32>,
-    pub require_cookie: bool,
-    pub max_record_size: usize,
-    pub peer_address: &'a [u8],
-    pub connection_id: Option<&'a ConnectionId>,
-}
-
 impl Config {
     /// Borrows this config as the option groups the engine builders consume.
     ///
@@ -149,12 +133,6 @@ impl Config {
             expected_raw_public_keys,
             expected_client_raw_public_keys,
             preferred_key_exchange_group,
-            cookie_secret,
-            previous_cookie_secret,
-            require_cookie,
-            max_record_size,
-            peer_address,
-            connection_id,
             key_log,
             rng,
             signer,
@@ -206,14 +184,6 @@ impl Config {
                 replay_window: replay_window.as_ref(),
                 expected_client_raw_public_keys,
                 preferred_key_exchange_group: *preferred_key_exchange_group,
-            },
-            dtls: DtlsOpts {
-                cookie_secret: cookie_secret.as_ref(),
-                previous_cookie_secret: previous_cookie_secret.as_ref(),
-                require_cookie: *require_cookie,
-                max_record_size: *max_record_size,
-                peer_address,
-                connection_id: connection_id.as_ref(),
             },
         }
     }

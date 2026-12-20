@@ -18,12 +18,6 @@
 //! the aarch64 SHA extensions for SHA-1, SHA-256 and SHA-512); the results
 //! are identical either way.
 
-/// One MD5 (RFC 1321) compression.
-#[inline]
-pub fn md5(state: &mut [u32; 4], block: &[u8; 64]) {
-    super::md5::compress(state, block);
-}
-
 /// One SHA-1 (FIPS 180-4) compression.
 #[inline]
 pub fn sha1(state: &mut [u32; 5], block: &[u8; 64]) {

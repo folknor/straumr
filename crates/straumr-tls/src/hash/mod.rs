@@ -9,7 +9,6 @@ pub(crate) mod keccak;
 // leaf pairs (aarch64, where it is always compiled with `std`).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) mod keccak_x4;
-mod md5;
 mod sha1;
 pub(crate) mod sha256;
 // The multi-buffer kernels exist for the hash-based signature schemes' WOTS
@@ -40,7 +39,6 @@ pub use hmac::{
     Hmac, HmacSha224, HmacSha256, HmacSha384, HmacSha512, HmacSha512_224, HmacSha512_256,
 };
 pub use keccak::KeccakReader;
-pub use md5::{Md5, md5};
 pub use sha1::{Sha1, sha1};
 pub use sha3::{
     Keccak256, Sha3_224, Sha3_256, Sha3_384, Sha3_512, keccak256, sha3_224, sha3_256, sha3_384,

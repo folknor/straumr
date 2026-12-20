@@ -421,8 +421,6 @@ hash_algorithms! {
     Keccak256 => crate::hash::Keccak256, "keccak256" | "keccak-256", legacy: false;
     /// SHA-1 - legacy interop only; collisions are practical (SHAttered).
     Sha1 => crate::hash::Sha1, "sha1" | "sha-1", legacy: true;
-    /// MD5 - legacy interop only; collisions are trivial.
-    Md5 => crate::hash::Md5, "md5", legacy: true;
 }
 
 /// Bridges a runtime [`HashAlgorithm`] into code that is generic over a
@@ -507,10 +505,6 @@ macro_rules! dispatch_digest {
             }
             $crate::hash::HashAlgorithm::Sha1 => {
                 type $d = $crate::hash::Sha1;
-                $body
-            }
-            $crate::hash::HashAlgorithm::Md5 => {
-                type $d = $crate::hash::Md5;
                 $body
             }
             // The `legacy-hashes` variants exist only when *this* crate was
@@ -687,8 +681,7 @@ macro_rules! exportable_algorithms {
             Sha3_384,
             Sha3_512,
             Keccak256,
-            Sha1,
-            Md5
+            Sha1
         )
     };
 }
@@ -1112,8 +1105,7 @@ mod tests {
     #[test]
     fn legacy_flags() {
         for &alg in HashAlgorithm::ALL {
-            let expect = matches!(alg, HashAlgorithm::Md5 | HashAlgorithm::Sha1)
-                || is_legacy_hashes_variant(alg);
+            let expect = matches!(alg, HashAlgorithm::Sha1) || is_legacy_hashes_variant(alg);
             assert_eq!(alg.is_legacy(), expect, "{alg}");
         }
     }

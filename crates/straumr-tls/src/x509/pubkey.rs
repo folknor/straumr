@@ -9,9 +9,7 @@ use crate::der::{
     Reader, encode_bit_string, encode_context, encode_integer, encode_sequence, oid_tlv, parse_oid,
     pem_decode, pem_encode, tag,
 };
-use crate::ec::{
-    BoxedEcdsaPublicKey, CurveId, Ed448PublicKey, Ed25519PublicKey, X448PublicKey, X25519PublicKey,
-};
+use crate::ec::{BoxedEcdsaPublicKey, CurveId, Ed25519PublicKey, X25519PublicKey};
 use crate::rsa::BoxedRsaPublicKey;
 
 const SPKI_LABEL: &str = "PUBLIC KEY";
@@ -22,14 +20,6 @@ fn curve_oid(curve: CurveId) -> &'static [u64] {
         CurveId::P256 => oid::PRIME256V1,
         CurveId::P384 => oid::SECP384R1,
         CurveId::P521 => oid::SECP521R1,
-        CurveId::Secp256k1 => oid::SECP256K1,
-        CurveId::Sm2p256v1 => oid::SM2_P256V1,
-        CurveId::BrainpoolP256r1 => oid::BRAINPOOL_P256R1,
-        CurveId::BrainpoolP384r1 => oid::BRAINPOOL_P384R1,
-        CurveId::BrainpoolP512r1 => oid::BRAINPOOL_P512R1,
-        CurveId::P224 => oid::SECP224R1,
-        CurveId::BrainpoolP224r1 => oid::BRAINPOOL_P224R1,
-        CurveId::BrainpoolP320r1 => oid::BRAINPOOL_P320R1,
     }
 }
 
@@ -360,10 +350,6 @@ pub enum AnyPublicKey {
     Ed25519(Ed25519PublicKey),
     /// An X25519 key-agreement public key.
     X25519(X25519PublicKey),
-    /// An X448 key-agreement public key.
-    X448(X448PublicKey),
-    /// An Ed448 public key.
-    Ed448(Ed448PublicKey),
 }
 
 impl AnyPublicKey {
@@ -395,20 +381,10 @@ impl AnyPublicKey {
                 let algid = encode_sequence(&oid_tlv(oid::ID_ED25519));
                 encode_sequence(&[algid, encode_bit_string(&k.to_bytes())].concat())
             }
-            AnyPublicKey::Ed448(k) => {
-                // RFC 8410: AlgorithmIdentifier is the bare OID (no parameters).
-                let algid = encode_sequence(&oid_tlv(oid::ID_ED448));
-                encode_sequence(&[algid, encode_bit_string(&k.to_bytes())].concat())
-            }
             AnyPublicKey::X25519(k) => {
                 let algid = encode_sequence(&oid_tlv(oid::ID_X25519));
                 encode_sequence(&[algid, encode_bit_string(k.as_bytes())].concat())
             }
-            AnyPublicKey::X448(k) => {
-                let algid = encode_sequence(&oid_tlv(oid::ID_X448));
-                encode_sequence(&[algid, encode_bit_string(k.as_bytes())].concat())
-            } // ML-DSA (draft-ietf-lamps-dilithium-certificates): bare OID, no
-              // parameters; key bytes are the raw FIPS 204 encoding.
         }
     }
 
@@ -503,26 +479,12 @@ impl AnyPublicKey {
             spki.finish()?;
             let bytes: [u8; 32] = key_bits.try_into().map_err(|_| Error::Malformed)?;
             Ok(AnyPublicKey::Ed25519(Ed25519PublicKey::from_bytes(bytes)))
-        } else if alg.as_slice() == oid::ID_ED448 {
-            // RFC 8410 §3: AlgorithmIdentifier MUST be the bare OID - no
-            // parameters at all.
-            algid.finish()?;
-            let key_bits = spki.read_bit_string()?;
-            spki.finish()?;
-            let bytes: [u8; 57] = key_bits.try_into().map_err(|_| Error::Malformed)?;
-            Ok(AnyPublicKey::Ed448(Ed448PublicKey::from_bytes(bytes)))
         } else if alg.as_slice() == oid::ID_X25519 {
             algid.finish()?;
             let key_bits = spki.read_bit_string()?;
             spki.finish()?;
             let bytes: [u8; 32] = key_bits.try_into().map_err(|_| Error::Malformed)?;
             Ok(AnyPublicKey::X25519(X25519PublicKey::from_bytes(bytes)))
-        } else if alg.as_slice() == oid::ID_X448 {
-            algid.finish()?;
-            let key_bits = spki.read_bit_string()?;
-            spki.finish()?;
-            let bytes: [u8; 56] = key_bits.try_into().map_err(|_| Error::Malformed)?;
-            Ok(AnyPublicKey::X448(X448PublicKey::from_bytes(bytes)))
         } else {
             Err(Error::UnsupportedAlgorithm)
         }
@@ -723,25 +685,6 @@ mod tests {
         // Ed25519 signatures are raw 64-byte R‖S, verified under id-Ed25519.
         let sig = sk.sign(b"hello").to_bytes();
         let alg = SignatureAlgorithmIdentifier::from_oid(oid::ID_ED25519);
-        parsed.verify(&alg, b"hello", &sig).unwrap();
-        assert!(parsed.verify(&alg, b"other", &sig).is_err());
-    }
-
-    #[test]
-    fn ed448_spki_roundtrip_and_verify() {
-        use crate::ec::Ed448PrivateKey;
-        let mut rng = HmacDrbg::<Sha256>::new(b"spki-ed448", b"n", &[]);
-        let sk = Ed448PrivateKey::generate(&mut rng);
-        let any = AnyPublicKey::Ed448(sk.public_key());
-
-        let pem = any.to_spki_pem();
-        let parsed = AnyPublicKey::from_spki_pem(&pem).unwrap();
-        assert!(matches!(parsed, AnyPublicKey::Ed448(_)));
-
-        // Ed448 signatures are raw 114-byte R‖S (empty context), verified
-        // under id-Ed448.
-        let sig = sk.sign(b"hello").to_bytes();
-        let alg = SignatureAlgorithmIdentifier::from_oid(oid::ID_ED448);
         parsed.verify(&alg, b"hello", &sig).unwrap();
         assert!(parsed.verify(&alg, b"other", &sig).is_err());
     }

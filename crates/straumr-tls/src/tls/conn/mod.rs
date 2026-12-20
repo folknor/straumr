@@ -4716,7 +4716,6 @@ mod tls12_loopback_tests {
     /// offers the Brainpool code points.
     #[test]
     fn server12_refuses_keys_without_a_tls12_signature_scheme() {
-        use crate::tls::Error;
         use crate::tls::codec::SignatureScheme;
         use crate::tls::codec::extension as ext;
         let tls12 = ext::parse_signature_algorithms(&ext::signature_algorithms_tls12().1).unwrap();
@@ -4759,49 +4758,6 @@ mod tls12_loopback_tests {
             assert!(
                 policy.permits(algo, &[]),
                 "{scheme:?} offered but not permitted by SignaturePolicy::modern()"
-            );
-        }
-        for curve in [
-            CurveId::BrainpoolP256r1,
-            CurveId::BrainpoolP384r1,
-            CurveId::BrainpoolP512r1,
-            CurveId::Secp256k1,
-        ] {
-            let mut rng = HmacDrbg::<Sha256>::new(b"loopback-ec12-nokey", b"nonce", &[]);
-            let key = BoxedEcdsaPrivateKey::generate(curve, &mut rng);
-            let name = DistinguishedName::common_name("loopback.example");
-            let validity = Validity::new(
-                Time::utc(2024, 1, 1, 0, 0, 0),
-                Time::utc(2034, 1, 1, 0, 0, 0),
-            );
-            let cert = Certificate::self_signed_general(
-                &CertSigner::Ecdsa(&key),
-                &name,
-                &validity,
-                1,
-                false,
-                &["loopback.example"],
-            )
-            .unwrap();
-            let der = cert.to_der().to_vec();
-            let server_config = ServerConfig12::with_ecdsa(alloc::vec![der.clone()], key);
-            let mut roots = RootCertStore::new();
-            roots.add_der(der).unwrap();
-            let mut crng = HmacDrbg::<Sha256>::new(b"loopback12-client", b"nonce", &[]);
-            let srng = HmacDrbg::<Sha256>::new(b"loopback12-server", b"nonce", &[]);
-            let mut client = ClientConnection12::new_with_offer(
-                client_config12(roots),
-                "loopback.example",
-                &mut crng,
-                &[CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256],
-                &[NamedGroup::X25519],
-            );
-            let mut server = ServerConnection12::new(server_config, srng);
-            let ch = client.write_tls();
-            server.read_tls(&ch);
-            assert!(
-                matches!(server.process_new_packets(), Err(Error::UnsupportedKeyType)),
-                "{curve:?}"
             );
         }
     }
@@ -5654,8 +5610,8 @@ mod tls12_loopback_tests {
 
     /// An EdDSA self-signed server config (`ed448 = false`: Ed25519) plus
     /// its certificate DER.
-    fn eddsa_server12(ed448: bool) -> (ServerConfig12, Vec<u8>) {
-        use crate::ec::{Ed448PrivateKey, Ed25519PrivateKey};
+    fn eddsa_server12() -> (ServerConfig12, Vec<u8>) {
+        use crate::ec::Ed25519PrivateKey;
         let mut rng = HmacDrbg::<Sha256>::new(b"loopback-eddsa12-key", b"nonce", &[]);
         let name = DistinguishedName::common_name("loopback.example");
         let validity = Validity::new(
@@ -5675,21 +5631,12 @@ mod tls12_loopback_tests {
             .to_der()
             .to_vec()
         };
-        if ed448 {
-            let key = Ed448PrivateKey::generate(&mut rng);
-            let der = issue(&CertSigner::Ed448(&key));
-            (
-                ServerConfig12::with_ed448(alloc::vec![der.clone()], key),
-                der,
-            )
-        } else {
-            let key = Ed25519PrivateKey::generate(&mut rng);
-            let der = issue(&CertSigner::Ed25519(&key));
-            (
-                ServerConfig12::with_ed25519(alloc::vec![der.clone()], key),
-                der,
-            )
-        }
+        let key = Ed25519PrivateKey::generate(&mut rng);
+        let der = issue(&CertSigner::Ed25519(&key));
+        (
+            ServerConfig12::with_ed25519(alloc::vec![der.clone()], key),
+            der,
+        )
     }
 
     /// Drives `client` and `server` to completion, `tamper` seeing every
@@ -5759,12 +5706,11 @@ mod tls12_loopback_tests {
     #[test]
     fn tls12_eddsa_identities_both_ends() {
         use super::ClientCertConfig;
-        use crate::ec::{Ed448PrivateKey, Ed25519PrivateKey};
+        use crate::ec::Ed25519PrivateKey;
         use crate::tls::codec::SignatureScheme;
 
         {
-            let server_ed448 = false;
-            let (server_config, server_cert_der) = eddsa_server12(server_ed448);
+            let (server_config, server_cert_der) = eddsa_server12();
             let mut roots = RootCertStore::new();
             roots.add_der(server_cert_der).unwrap();
 
@@ -5775,7 +5721,7 @@ mod tls12_loopback_tests {
                 Time::utc(2024, 1, 1, 0, 0, 0),
                 Time::utc(2034, 1, 1, 0, 0, 0),
             );
-            let (cc, client_cert_der, client_scheme) = if !server_ed448 {
+            let (cc, client_cert_der, client_scheme) = {
                 let key = Ed25519PrivateKey::generate(&mut crng_seed);
                 let der = Certificate::self_signed_general(
                     &CertSigner::Ed25519(&key),
@@ -5792,24 +5738,6 @@ mod tls12_loopback_tests {
                     ClientCertConfig::with_ed25519(alloc::vec![der.clone()], key),
                     der,
                     SignatureScheme::ED25519,
-                )
-            } else {
-                let key = Ed448PrivateKey::generate(&mut crng_seed);
-                let der = Certificate::self_signed_general(
-                    &CertSigner::Ed448(&key),
-                    &client_name,
-                    &validity,
-                    1,
-                    false,
-                    &["eddsa12-client"],
-                )
-                .unwrap()
-                .to_der()
-                .to_vec();
-                (
-                    ClientCertConfig::with_ed448(alloc::vec![der.clone()], key),
-                    der,
-                    SignatureScheme::ED448,
                 )
             };
             let mut server_roots = RootCertStore::new();
@@ -5831,12 +5759,10 @@ mod tls12_loopback_tests {
                 client.negotiated_cipher_suite(),
                 Some(CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256.0)
             );
-            let server_scheme = if server_ed448 {
-                SignatureScheme::ED448
-            } else {
-                SignatureScheme::ED25519
-            };
-            assert_eq!(client.peer_signature_scheme(), Some(server_scheme.0));
+            assert_eq!(
+                client.peer_signature_scheme(),
+                Some(SignatureScheme::ED25519.0)
+            );
             assert_eq!(server.peer_signature_scheme(), Some(client_scheme.0));
             assert_eq!(server.peer_certificates().len(), 1);
 
@@ -5878,7 +5804,7 @@ mod tls12_loopback_tests {
         ];
         for (eddsa, scheme, tamper, expected) in cases {
             let (server_config, server_cert_der) = if eddsa {
-                eddsa_server12(false)
+                eddsa_server12()
             } else {
                 ecdsa_server12()
             };

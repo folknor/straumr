@@ -10,10 +10,7 @@
 use crate::common::{Fields, Outcome, check, outcome_of};
 use straumr_tls::bignum::BoxedUint;
 use straumr_tls::ec::ecdsa::{EcdsaPublicKey, Signature as P256Signature};
-use straumr_tls::ec::{
-    BoxedEcdsaPublicKey, BoxedEcdsaSignature, CurveId, Secp256k1EcdsaPublicKey,
-    Secp256k1EcdsaSignature,
-};
+use straumr_tls::ec::{BoxedEcdsaPublicKey, BoxedEcdsaSignature, CurveId};
 use straumr_tls::hash::{
     Sha3_224, Sha3_256, Sha3_384, Sha3_512, Sha224, Sha256, Sha384, Sha512, shake128, shake256,
 };
@@ -46,25 +43,6 @@ fn curve_of(name: &str) -> CurveId {
         "secp256r1" => CurveId::P256,
         "secp384r1" => CurveId::P384,
         "secp521r1" => CurveId::P521,
-        "secp256k1" => CurveId::Secp256k1,
-        "brainpoolP256r1" => CurveId::BrainpoolP256r1,
-        "brainpoolP384r1" => CurveId::BrainpoolP384r1,
-        "brainpoolP512r1" => CurveId::BrainpoolP512r1,
-        #[cfg(any())]
-        "secp160k1" => CurveId::Secp160k1,
-        #[cfg(any())]
-        "secp160r1" => CurveId::Secp160r1,
-        #[cfg(any())]
-        "secp160r2" => CurveId::Secp160r2,
-        #[cfg(any())]
-        "secp192k1" => CurveId::Secp192k1,
-        #[cfg(any())]
-        "secp192r1" => CurveId::P192,
-        #[cfg(any())]
-        "secp224k1" => CurveId::Secp224k1,
-        "secp224r1" => CurveId::P224,
-        "brainpoolP224r1" => CurveId::BrainpoolP224r1,
-        "brainpoolP320r1" => CurveId::BrainpoolP320r1,
         other => panic!("unsupported curve {other}"),
     }
 }
@@ -120,7 +98,7 @@ fn verify(pk: &BoxedEcdsaPublicKey, sha: &str, msg: &[u8], sig: &BoxedEcdsaSigna
 /// their own DER parsers and arithmetic. `None` when the curve or hash has
 /// no native pairing; a parse failure is `Some(Rejected)`.
 fn native(enc: Enc, curve: CurveId, sha: &str, group: &Fields, case: &Fields) -> Option<Outcome> {
-    if curve != CurveId::P256 && curve != CurveId::Secp256k1 {
+    if curve != CurveId::P256 {
         return None;
     }
     let msg = case.hex("msg");
@@ -145,21 +123,11 @@ fn native(enc: Enc, curve: CurveId, sha: &str, group: &Fields, case: &Fields) ->
     let key = group.hex("publicKey.uncompressed");
     let sig = case.hex("sig");
     let fixed: Option<[u8; 64]> = sig.as_slice().try_into().ok();
-    let (r, low_s) = if curve == CurveId::P256 {
+    let (r, low_s) = {
         let pk = EcdsaPublicKey::from_sec1(&key).expect("P-256 group key");
         let sig = match enc {
             Enc::P1363 => fixed.map(|b| P256Signature::from_bytes(&b)),
             _ => P256Signature::from_der(&sig).ok(),
-        };
-        let Some(sig) = sig else {
-            return Some(Outcome::Rejected);
-        };
-        (pk.verify_prehash(&prehash, &sig), sig.is_low_s())
-    } else {
-        let pk = Secp256k1EcdsaPublicKey::from_sec1(&key).expect("secp256k1 group key");
-        let sig = match enc {
-            Enc::P1363 => fixed.map(|b| Secp256k1EcdsaSignature::from_bytes(&b)),
-            _ => Secp256k1EcdsaSignature::from_der(&sig).ok(),
         };
         let Some(sig) = sig else {
             return Some(Outcome::Rejected);

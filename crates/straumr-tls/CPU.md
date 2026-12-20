@@ -43,3 +43,38 @@ capabilities. The latter preserves the XMM AES/GHASH tier where supported.
 The mask applies to the unit-test build, not to production libraries linked
 by integration tests. The test `cpu_profile_tier` checks the selected tier.
 Actual execution of a hardware kernel still requires a suitable host.
+
+## Source inventory
+
+Counts are lexical, before macro expansion, with tests and all architectures
+included. The table records the CPU feature boundary for each file. It does
+not establish the memory safety of the pointer operations.
+
+| File under src | Unsafe blocks | Target attributes | Dispatch or operation |
+|---|---:|---:|---|
+| `bignum/ifma.rs` | 5 | 8 | run, pow_public_u64 and normalize test check enabled() |
+| `bignum/safegcd.rs` | 1 | 0 | Compiler barrier only |
+| `cipher/aes/aes_arm.rs` | 12 | 12 | Hardware backend selected with Arm AES and NEON |
+| `cipher/aes/aesni.rs` | 7 | 8 | Hardware backend selected with AES and SSE2 |
+| `cipher/aes/mod.rs` | 12 | 0 | Private backend discriminator stored by key setup |
+| `cipher/aes/wide_x86.rs` | 115 | 7 | Tier dispatch and GHASH table setup as described above |
+| `cipher/chacha20.rs` | 24 | 3 | simd512, simd or neon supported() before keystream and tests |
+| `cipher/chacha20poly1305.rs` | 2 | 1 | stitch_ready() before entering stitched_avx512 |
+| `cipher/clmul.rs` | 24 | 23 | GCM tier or clmul::supported(), including direct tests |
+| `cipher/gcm.rs` | 9 | 0 | Stored hardware tier, test_cap::caps or clmul::supported() |
+| `cipher/poly1305.rs` | 19 | 2 | IFMA and AVX2 supported() before block dispatch |
+| `cpu.rs` | 5 | 1 | CPUID on x86-64, XSAVE and OSXSAVE before XGETBV |
+| `ec/curve25519/ifma.rs` | 27 | 4 | cpu_has_ifma() at kernel entry |
+| `ec/p256_field.rs` | 1 | 0 | Compiler barrier only |
+| `hash/keccak_x4.rs` | 16 | 3 | supported2, supported or supported8 asserted on entry |
+| `hash/sha1.rs` | 4 | 0 | sha1_supported() for dispatch and direct tests |
+| `hash/sha256.rs` | 4 | 0 | sha256_supported() for dispatch and direct tests |
+| `hash/sha512.rs` | 12 | 5 | SHA-512 backend probe and matching direct test guards |
+| `hash/sha_hw.rs` | 12 | 5 | SHA probes above for single and multi-block paths |
+| `rng/linux_getrandom.rs` | 7 | 0 | Architecture-specific syscall ABI and test writes |
+| `rng/mod.rs` | 3 | 0 | Platform entropy API and file descriptor test |
+| `rng/wasm.rs` | 1 | 0 | Host entropy import |
+| `tls/connection.rs` | 1 | 0 | Test file descriptor borrow |
+| `tls/signer.rs` | 2 | 0 | Platform polling and descriptor API |
+| `zeroize.rs` | 12 | 0 | Volatile memory accesses, slice and container handling |
+| Total | 337 | 82 | |

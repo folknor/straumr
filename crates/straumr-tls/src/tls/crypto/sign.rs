@@ -57,16 +57,6 @@ pub(crate) fn tls_signature_scheme_for_curve(curve: CurveId) -> Option<Signature
         CurveId::P256 => Some(SignatureScheme::ECDSA_SECP256R1_SHA256),
         CurveId::P384 => Some(SignatureScheme::ECDSA_SECP384R1_SHA384),
         CurveId::P521 => Some(SignatureScheme::ECDSA_SECP521R1_SHA512),
-        CurveId::BrainpoolP256r1 => Some(SignatureScheme::ECDSA_BRAINPOOLP256R1TLS13_SHA256),
-        CurveId::BrainpoolP384r1 => Some(SignatureScheme::ECDSA_BRAINPOOLP384R1TLS13_SHA384),
-        CurveId::BrainpoolP512r1 => Some(SignatureScheme::ECDSA_BRAINPOOLP512R1TLS13_SHA512),
-        // No TLS 1.3 signature scheme exists for secp256k1, SM2, the SEC 2
-        // 160/192/224-bit curves or the 224/320-bit Brainpool curves.
-        CurveId::Secp256k1
-        | CurveId::Sm2p256v1
-        | CurveId::P224
-        | CurveId::BrainpoolP224r1
-        | CurveId::BrainpoolP320r1 => None,
     }
 }
 
@@ -300,7 +290,6 @@ pub(crate) fn signature_scheme_for(key: &ServerKey) -> Option<SignatureScheme> {
         ServerKey::RsaPss(_, hash) => rsa_pss_pss_scheme(*hash),
         ServerKey::Ecdsa(k) => return tls_signature_scheme_for_curve(k.curve()),
         ServerKey::Ed25519(_) => SignatureScheme::ED25519,
-        ServerKey::Ed448(_) => SignatureScheme::ED448,
         // External keys advertise a list; the concrete scheme is negotiated
         // against the peer's offer at handshake time (the engine stores it and
         // never reaches the inline sign path). Report the preferred entry as a
@@ -330,16 +319,14 @@ pub(crate) fn sign_certificate_verify<R: RngCore>(
         ServerKey::Ecdsa(k) => {
             let curve = k.curve();
             let sig = match curve {
-                CurveId::P384 | CurveId::BrainpoolP384r1 => k.sign::<Sha384>(content),
-                CurveId::P521 | CurveId::BrainpoolP512r1 => k.sign::<Sha512>(content),
+                CurveId::P384 => k.sign::<Sha384>(content),
+                CurveId::P521 => k.sign::<Sha512>(content),
                 _ => k.sign::<Sha256>(content),
             }
             .map_err(|_| Error::HandshakeFailure)?;
             sig.to_der(curve)
         }
         ServerKey::Ed25519(k) => k.sign(content).to_bytes().to_vec(),
-        // Ed448: raw 114-byte R‖S over the empty context (pure Ed448).
-        ServerKey::Ed448(k) => k.sign(content).to_bytes().to_vec(),
         // ML-DSA: raw FIPS 204 signature bytes; no DER wrapping. Hedged
         // with the supplied RNG.
 
@@ -411,8 +398,8 @@ pub(crate) fn sign_client_certificate_verify(
         ClientKey::Ecdsa(k) => {
             let curve = k.curve();
             let sig = match curve {
-                CurveId::P384 | CurveId::BrainpoolP384r1 => k.sign::<Sha384>(content),
-                CurveId::P521 | CurveId::BrainpoolP512r1 => k.sign::<Sha512>(content),
+                CurveId::P384 => k.sign::<Sha384>(content),
+                CurveId::P521 => k.sign::<Sha512>(content),
                 _ => k.sign::<Sha256>(content),
             }
             .map_err(|_| Error::HandshakeFailure)?;
@@ -420,8 +407,6 @@ pub(crate) fn sign_client_certificate_verify(
         }
         ClientKey::Ed25519(k) => k.sign(content).to_bytes().to_vec(),
         // Ed448: raw 114-byte R‖S over the empty context (pure Ed448).
-        ClientKey::Ed448(k) => k.sign(content).to_bytes().to_vec(),
-
         ClientKey::External { .. } => return Err(Error::HandshakeFailure),
     })
 }
@@ -552,10 +537,7 @@ pub(crate) fn verify_signature_tls12(
 /// `ECDHE_ECDSA` cipher suite: RFC 8422 §2.2 / §5.3 - "the certificate MUST
 /// contain an ECDSA- or EdDSA-capable public key".
 pub(crate) fn key_fits_ecdhe_ecdsa(key: &AnyPublicKey) -> bool {
-    matches!(
-        key,
-        AnyPublicKey::Ecdsa(_) | AnyPublicKey::Ed25519(_) | AnyPublicKey::Ed448(_)
-    )
+    matches!(key, AnyPublicKey::Ecdsa(_) | AnyPublicKey::Ed25519(_))
 }
 
 fn verify_with(
@@ -617,7 +599,7 @@ mod tests {
     /// algorithm.
     #[test]
     fn every_server_key_type_round_trips_certificate_verify() {
-        use crate::ec::{BoxedEcdsaPrivateKey, Ed448PrivateKey, Ed25519PrivateKey};
+        use crate::ec::{BoxedEcdsaPrivateKey, Ed25519PrivateKey};
         use crate::rng::HmacDrbg;
         use crate::rsa::BoxedRsaPrivateKey;
         use crate::x509::AnyPublicKey;
@@ -670,36 +652,8 @@ mod tests {
                 )
                 .is_err()
             );
-            // And the curve floor holds: P-224 fails the modern policy.
-            let p224 = BoxedEcdsaPrivateKey::generate(CurveId::P224, &mut rng);
-            let sig224 = p224.sign::<Sha256>(msg).unwrap().to_der(CurveId::P224);
-            assert!(matches!(
-                verify_signature_tls12(
-                    SignatureScheme::ECDSA_SECP256R1_SHA256,
-                    &AnyPublicKey::Ecdsa(p224.public_key()),
-                    msg,
-                    &sig224,
-                    &policy
-                ),
-                Err(Error::BadCertificate)
-            ));
         }
-        let bp256 = BoxedEcdsaPrivateKey::generate(CurveId::BrainpoolP256r1, &mut rng);
-        let bp384 = BoxedEcdsaPrivateKey::generate(CurveId::BrainpoolP384r1, &mut rng);
-        let bp512 = BoxedEcdsaPrivateKey::generate(CurveId::BrainpoolP512r1, &mut rng);
         let ed25519 = Ed25519PrivateKey::generate(&mut rng);
-        let ed448 = Ed448PrivateKey::generate(&mut rng);
-
-        // secp256k1 and SM2 have no IANA scheme: refused, never signed under
-        // a NIST code point.
-        for curve in [CurveId::Secp256k1, CurveId::Sm2p256v1] {
-            let key = ServerKey::Ecdsa(BoxedEcdsaPrivateKey::generate(curve, &mut rng));
-            assert_eq!(signature_scheme_for(&key), None, "{curve:?}");
-            assert!(matches!(
-                sign_certificate_verify(&key, &content, &mut rng),
-                Err(Error::UnsupportedKeyType)
-            ));
-        }
 
         // Only pushed to under `mldsa`.
         #[allow(unused_mut)]
@@ -749,29 +703,9 @@ mod tests {
                 SignatureScheme::ECDSA_SECP521R1_SHA512,
             ),
             (
-                ServerKey::Ecdsa(bp256.clone()),
-                AnyPublicKey::Ecdsa(bp256.public_key()),
-                SignatureScheme::ECDSA_BRAINPOOLP256R1TLS13_SHA256,
-            ),
-            (
-                ServerKey::Ecdsa(bp384.clone()),
-                AnyPublicKey::Ecdsa(bp384.public_key()),
-                SignatureScheme::ECDSA_BRAINPOOLP384R1TLS13_SHA384,
-            ),
-            (
-                ServerKey::Ecdsa(bp512.clone()),
-                AnyPublicKey::Ecdsa(bp512.public_key()),
-                SignatureScheme::ECDSA_BRAINPOOLP512R1TLS13_SHA512,
-            ),
-            (
                 ServerKey::Ed25519(ed25519.clone()),
                 AnyPublicKey::Ed25519(ed25519.public_key()),
                 SignatureScheme::ED25519,
-            ),
-            (
-                ServerKey::Ed448(ed448.clone()),
-                AnyPublicKey::Ed448(ed448.public_key()),
-                SignatureScheme::ED448,
             ),
         ];
 
@@ -1172,7 +1106,7 @@ mod tests {
             SignatureScheme::RSA_PSS_PSS_SHA384,
             SignatureScheme::RSA_PSS_PSS_SHA512,
             SignatureScheme::ED25519,
-            SignatureScheme::ED448,
+            SignatureScheme(0x0808),
             // (sha1, rsa), (sha1, ecdsa), (sha224, ecdsa): defined, if not
             // acceptable to the default policy.
             SignatureScheme(0x0201),
@@ -1217,7 +1151,7 @@ mod tests {
         expected.push(SignatureScheme::RSA_PKCS1_SHA384);
         assert_eq!(tls12, expected);
         assert!(tls12.contains(&SignatureScheme::ED25519));
-        assert!(!tls12.contains(&SignatureScheme::ED448));
+        assert!(!tls12.contains(&SignatureScheme(0x0808)));
     }
 
     /// The (D)TLS 1.2 RSA scheme choice (RFC 5246 §7.4.1.4.1, RFC 8446
@@ -1337,7 +1271,7 @@ mod tests {
     /// 5246 §7.2.2), where TLS 1.3 reports `BadCertificate`.
     #[test]
     fn tls12_verifier_dispatches_eddsa_and_refuses_the_rest() {
-        use crate::ec::{BoxedEcdsaPrivateKey, Ed448PrivateKey, Ed25519PrivateKey};
+        use crate::ec::{BoxedEcdsaPrivateKey, Ed25519PrivateKey};
         use crate::rng::HmacDrbg;
         use crate::x509::AnyPublicKey;
 
@@ -1345,20 +1279,15 @@ mod tests {
         let policy = SignaturePolicy::modern();
         let msg = b"client_random || server_random || ServerECDHParams";
         let ed25519 = Ed25519PrivateKey::generate(&mut rng);
-        let ed448 = Ed448PrivateKey::generate(&mut rng);
         let p256 = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
         let k25519 = AnyPublicKey::Ed25519(ed25519.public_key());
-        let k448 = AnyPublicKey::Ed448(ed448.public_key());
         let kp256 = AnyPublicKey::Ecdsa(p256.public_key());
         let s25519 = ed25519.sign(msg).to_bytes().to_vec();
-        let s448 = ed448.sign(msg).to_bytes().to_vec();
         let sp256 = p256.sign::<Sha256>(msg).unwrap().to_der(CurveId::P256);
 
         // The happy paths, identical in both versions.
-        for (scheme, key, sig) in [
-            (SignatureScheme::ED25519, &k25519, &s25519),
-            (SignatureScheme::ED448, &k448, &s448),
-        ] {
+        {
+            let (scheme, key, sig) = (SignatureScheme::ED25519, &k25519, &s25519);
             verify_signature_tls12(scheme, key, msg, sig, &policy).unwrap();
             verify_signature(scheme, key, msg, sig, &policy).unwrap();
         }
@@ -1367,10 +1296,7 @@ mod tests {
         // and the reverse, ed25519 over an Ed448 key.
         for (scheme, key, sig) in [
             (SignatureScheme::ECDSA_SECP256R1_SHA256, &k25519, &s25519),
-            (SignatureScheme::ECDSA_SECP256R1_SHA256, &k448, &s448),
             (SignatureScheme::ED25519, &kp256, &sp256),
-            (SignatureScheme::ED448, &kp256, &sp256),
-            (SignatureScheme::ED25519, &k448, &s448),
             (SignatureScheme::RSA_PSS_RSAE_SHA256, &k25519, &s25519),
         ] {
             assert!(
@@ -1409,10 +1335,6 @@ mod tests {
             ),
             Err(Error::Decode)
         ));
-        assert!(matches!(
-            verify_signature_tls12(SignatureScheme::ED448, &k448, msg, &s25519, &policy),
-            Err(Error::Decode)
-        ));
         // A signature that does not verify: `decrypt_error` on 1.2,
         // `bad_certificate` on 1.3.
         let mut bad = s25519.clone();
@@ -1435,24 +1357,16 @@ mod tests {
             ),
             Err(Error::DecryptError)
         ));
-        let mut bad = s448.clone();
-        bad[60] ^= 1;
-        assert!(matches!(
-            verify_signature_tls12(SignatureScheme::ED448, &k448, msg, &bad, &policy),
-            Err(Error::DecryptError)
-        ));
         // The policy still gates EdDSA: with `ed25519` struck off, the
         // scheme is refused as `BadCertificate` (the registry never runs).
-        let no_ed = SignaturePolicy::empty().permit("ed448");
+        let no_ed = SignaturePolicy::empty();
         assert!(matches!(
             verify_signature_tls12(SignatureScheme::ED25519, &k25519, msg, &s25519, &no_ed),
             Err(Error::BadCertificate)
         ));
-        verify_signature_tls12(SignatureScheme::ED448, &k448, msg, &s448, &no_ed).unwrap();
         // RFC 8422 §2.2: EdDSA keys authenticate the `ECDHE_ECDSA` suites,
         // as ECDSA ones do; RSA keys do not.
         assert!(key_fits_ecdhe_ecdsa(&k25519));
-        assert!(key_fits_ecdhe_ecdsa(&k448));
         assert!(key_fits_ecdhe_ecdsa(&kp256));
         let rsa = crate::test_util::rsa_test_key_a();
         let rsa = BoxedRsaPrivateKey::from_pkcs1_der(&rsa.to_pkcs1_der()).unwrap();

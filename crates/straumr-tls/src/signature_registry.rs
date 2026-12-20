@@ -204,15 +204,7 @@ pub static ALGORITHMS: &[&'static dyn SignatureAlgorithm] = &[
     &crate::ec::registry::EcdsaP384Sha512,
     &crate::ec::registry::EcdsaP521Sha256,
     &crate::ec::registry::EcdsaP521Sha384,
-    &crate::ec::registry::EcdsaSecp256k1Sha256,
-    &crate::ec::registry::EcdsaSecp256k1Sha384,
-    &crate::ec::registry::EcdsaSecp256k1Sha512,
-    // Brainpool (RFC 5639) matched curve/hash pairs - policy-only, no TLS scheme.
-    &crate::ec::registry::EcdsaBrainpoolP256r1Sha256,
-    &crate::ec::registry::EcdsaBrainpoolP384r1Sha384,
-    &crate::ec::registry::EcdsaBrainpoolP512r1Sha512,
     &crate::ec::registry::Ed25519,
-    &crate::ec::registry::Ed448,
     // SM2 (GB/T 32918.2, RFC 8998) - not on modern(); explicit opt-in.
     // Composite ML-DSA (RFC 10073): ML-DSA + ECDSA / EdDSA under one OID.
     // SLH-DSA (FIPS 205) × 12 parameter sets. None are on `modern()`;
@@ -369,15 +361,7 @@ mod policy {
                 "ecdsa-secp256r1-sha256",
                 "ecdsa-secp384r1-sha384",
                 "ecdsa-secp521r1-sha512",
-                // RFC 8734: the Brainpool matched pairs have TLS 1.3 code
-                // points of their own, so they are permitted like the NIST
-                // pairs (chain signatures over Brainpool already were, via
-                // the OID-keyed entries).
-                "ecdsa-brainpoolP256r1-sha256",
-                "ecdsa-brainpoolP384r1-sha384",
-                "ecdsa-brainpoolP512r1-sha512",
                 "ed25519",
-                "ed448",
                 "ml-dsa-44",
                 "ml-dsa-65",
                 "ml-dsa-87",
@@ -388,11 +372,8 @@ mod policy {
                 "mldsa44-ecdsa-p256-sha256",
                 "mldsa65-ecdsa-p256-sha512",
                 "mldsa65-ecdsa-p384-sha512",
-                "mldsa65-ecdsa-brainpoolP256r1-sha512",
                 "mldsa65-ed25519-sha512",
                 "mldsa87-ecdsa-p384-sha512",
-                "mldsa87-ecdsa-brainpoolP384r1-sha512",
-                "mldsa87-ed448-shake256",
                 "mldsa87-ecdsa-p521-sha512",
             ];
             let mut permitted = Vec::new();
@@ -642,7 +623,6 @@ mod tests {
             .try_permit("ed25519")
             .unwrap();
         assert!(policy.permits(algo, &[]));
-        assert!(!policy.permits(find_by_id("ed448").unwrap(), &[]));
     }
 
     /// Every `x509::CertSigner` variant issues a self-signed certificate
@@ -656,7 +636,7 @@ mod tests {
     /// they are permitted too), and SLH-DSA is opt-in only.
     #[test]
     fn every_cert_signer_verifies_through_registry_and_policy() {
-        use crate::ec::{BoxedEcdsaPrivateKey, CurveId, Ed448PrivateKey, Ed25519PrivateKey};
+        use crate::ec::{BoxedEcdsaPrivateKey, CurveId, Ed25519PrivateKey};
         use crate::hash::Sha256;
         use crate::rng::HmacDrbg;
         use crate::rsa::BoxedRsaPrivateKey;
@@ -672,20 +652,12 @@ mod tests {
 
         let rsa = crate::test_util::rsa_test_key_a();
         let rsa = BoxedRsaPrivateKey::from_pkcs1_der(&rsa.to_pkcs1_der()).unwrap();
-        let ec: alloc::vec::Vec<BoxedEcdsaPrivateKey> = [
-            CurveId::P256,
-            CurveId::P384,
-            CurveId::P521,
-            CurveId::Secp256k1,
-            CurveId::BrainpoolP256r1,
-            CurveId::BrainpoolP384r1,
-            CurveId::BrainpoolP512r1,
-        ]
-        .into_iter()
-        .map(|c| BoxedEcdsaPrivateKey::generate(c, &mut rng))
-        .collect();
+        let ec: alloc::vec::Vec<BoxedEcdsaPrivateKey> =
+            [CurveId::P256, CurveId::P384, CurveId::P521]
+                .into_iter()
+                .map(|c| BoxedEcdsaPrivateKey::generate(c, &mut rng))
+                .collect();
         let ed25519 = Ed25519PrivateKey::generate(&mut rng);
-        let ed448 = Ed448PrivateKey::generate(&mut rng);
 
         // (signer, registry id the signature AlgorithmIdentifier must resolve
         // to under the subject key, permitted by modern()).
@@ -711,12 +683,7 @@ mod tests {
             (CertSigner::Ecdsa(&ec[0]), "ecdsa-with-sha256", true),
             (CertSigner::Ecdsa(&ec[1]), "ecdsa-with-sha384", true),
             (CertSigner::Ecdsa(&ec[2]), "ecdsa-with-sha512", true),
-            (CertSigner::Ecdsa(&ec[3]), "ecdsa-with-sha256", true),
-            (CertSigner::Ecdsa(&ec[4]), "ecdsa-with-sha256", true),
-            (CertSigner::Ecdsa(&ec[5]), "ecdsa-with-sha384", true),
-            (CertSigner::Ecdsa(&ec[6]), "ecdsa-with-sha512", true),
             (CertSigner::Ed25519(&ed25519), "ed25519", true),
-            (CertSigner::Ed448(&ed448), "ed448", true),
         ];
 
         for (signer, id, permitted) in &cases {

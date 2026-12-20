@@ -1,9 +1,5 @@
-//! ML-KEM - the FIPS 203 module-lattice key-encapsulation mechanism (the
-//! standardized form of Kyber), in all three parameter sets:
-//!
-//!  - [`MlKem512`]  / [`MlKem512DecapsKey`]  / [`MlKem512EncapsKey`]  / [`MlKem512Ciphertext`]
+//! ML-KEM-768 (FIPS 203).
 //!  - [`MlKem768`]  / [`MlKem768DecapsKey`]  / [`MlKem768EncapsKey`]  / [`MlKem768Ciphertext`]
-//!  - [`MlKem1024`] / [`MlKem1024DecapsKey`] / [`MlKem1024EncapsKey`] / [`MlKem1024Ciphertext`]
 //!
 //! This is a `no_std`, allocation-free implementation: keys, ciphertexts and
 //! all intermediate state live on the stack as fixed-size arrays.
@@ -18,9 +14,8 @@
 //!
 //! # Test-vector coverage
 //!
-//! Unit tests cover the FIPS 203 reference flow at all three parameter
-//! sets, backed by **NIST ACVP** keyGen / encapDecap vectors extracted from
-//! the ACVP-Server corpus (`testdata/mlkem{512,768,1024}_{keygen,encap,decap}.kat`,
+//! Unit tests cover ML-KEM-768 with NIST ACVP keyGen and encapDecap vectors from
+//! the ACVP-Server corpus (`testdata/mlkem768_{keygen,encap,decap}.kat`,
 //! a trimmed slice of the multi-megabyte upstream set). These are
 //! complemented by deterministic constructors (`from_seeds`,
 //! `encapsulate_deterministic`) and OpenSSL 3.5 byte-compatibility fixtures,
@@ -73,13 +68,8 @@ fn secret_tlv(tag: u8, parts: &[&[u8]]) -> crate::zeroize::Zeroizing<alloc::vec:
     out
 }
 
-/// Marker for one ML-KEM parameter set; carries no data, only used to choose
-/// among the typed APIs by name.
-pub struct MlKem512;
 /// Marker for ML-KEM-768 (the default and most widely deployed set).
 pub struct MlKem768;
-/// Marker for ML-KEM-1024 (highest security level).
-pub struct MlKem1024;
 
 /// Size in bytes of an ML-KEM-768 encapsulation key (kept for back-compat).
 pub const ENCAPS_KEY_BYTES: usize = kem::ek_bytes(3);
@@ -91,12 +81,8 @@ pub const CIPHERTEXT_BYTES: usize = kem::ct_bytes(3, 10, 4);
 pub const SHARED_SECRET_BYTES: usize = 32;
 
 mod oids {
-    /// `id-alg-ml-kem-512`  - 2.16.840.1.101.3.4.4.1.
-    pub(crate) const ML_KEM_512: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 4, 1];
     /// `id-alg-ml-kem-768`  - 2.16.840.1.101.3.4.4.2.
     pub(crate) const ML_KEM_768: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 4, 2];
-    /// `id-alg-ml-kem-1024` - 2.16.840.1.101.3.4.4.3.
-    pub(crate) const ML_KEM_1024: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 4, 3];
 }
 
 /// Emits the per-set newtype wrappers and impls for one ML-KEM parameter set.
@@ -623,22 +609,6 @@ macro_rules! ml_kem_set {
 }
 
 ml_kem_set!(
-    "ML-KEM-512 (FIPS 203, security level 1)",
-    MlKem512DecapsKey,
-    MlKem512EncapsKey,
-    MlKem512Ciphertext,
-    2,
-    3,
-    2,
-    10,
-    4,
-    /* ek */ 800,
-    /* dk */ 1632,
-    /* ct */ 768,
-    ML_KEM_512
-);
-
-ml_kem_set!(
     "ML-KEM-768 (FIPS 203, security level 3)",
     MlKem768DecapsKey,
     MlKem768EncapsKey,
@@ -652,22 +622,6 @@ ml_kem_set!(
     /* dk */ 2400,
     /* ct */ 1088,
     ML_KEM_768
-);
-
-ml_kem_set!(
-    "ML-KEM-1024 (FIPS 203, security level 5)",
-    MlKem1024DecapsKey,
-    MlKem1024EncapsKey,
-    MlKem1024Ciphertext,
-    4,
-    2,
-    2,
-    11,
-    5,
-    /* ek */ 1568,
-    /* dk */ 3168,
-    /* ct */ 1568,
-    ML_KEM_1024
 );
 
 // ML-KEM itself is allocator-free; the KAT fixtures here are variable-length
@@ -765,17 +719,6 @@ mod tests {
     }
 
     acvp_mlkem_tests!(
-        acvp_mlkem512_keygen,
-        acvp_mlkem512_encap,
-        acvp_mlkem512_decap,
-        MlKem512DecapsKey,
-        MlKem512EncapsKey,
-        MlKem512Ciphertext,
-        "../../testdata/mlkem512_keygen.kat",
-        "../../testdata/mlkem512_encap.kat",
-        "../../testdata/mlkem512_decap.kat"
-    );
-    acvp_mlkem_tests!(
         acvp_mlkem768_keygen,
         acvp_mlkem768_encap,
         acvp_mlkem768_decap,
@@ -785,17 +728,6 @@ mod tests {
         "../../testdata/mlkem768_keygen.kat",
         "../../testdata/mlkem768_encap.kat",
         "../../testdata/mlkem768_decap.kat"
-    );
-    acvp_mlkem_tests!(
-        acvp_mlkem1024_keygen,
-        acvp_mlkem1024_encap,
-        acvp_mlkem1024_decap,
-        MlKem1024DecapsKey,
-        MlKem1024EncapsKey,
-        MlKem1024Ciphertext,
-        "../../testdata/mlkem1024_keygen.kat",
-        "../../testdata/mlkem1024_encap.kat",
-        "../../testdata/mlkem1024_decap.kat"
     );
 
     // ACVP FIPS 203 `encapsulationKeyCheck` / `decapsulationKeyCheck` vectors
@@ -830,25 +762,11 @@ mod tests {
     }
 
     acvp_mlkem_keycheck_tests!(
-        acvp_mlkem512_keycheck,
-        MlKem512DecapsKey,
-        MlKem512EncapsKey,
-        "../../testdata/mlkem512_ekcheck.kat",
-        "../../testdata/mlkem512_dkcheck.kat"
-    );
-    acvp_mlkem_keycheck_tests!(
         acvp_mlkem768_keycheck,
         MlKem768DecapsKey,
         MlKem768EncapsKey,
         "../../testdata/mlkem768_ekcheck.kat",
         "../../testdata/mlkem768_dkcheck.kat"
-    );
-    acvp_mlkem_keycheck_tests!(
-        acvp_mlkem1024_keycheck,
-        MlKem1024DecapsKey,
-        MlKem1024EncapsKey,
-        "../../testdata/mlkem1024_ekcheck.kat",
-        "../../testdata/mlkem1024_dkcheck.kat"
     );
 
     /// The implicit-rejection secret `K̄ = J(z ‖ c)` against an independent
@@ -897,27 +815,11 @@ mod tests {
         // FIPS 203 §8.
         assert_eq!(
             (
-                MlKem512DecapsKey::ENCAPS_KEY_BYTES,
-                MlKem512DecapsKey::DECAPS_KEY_BYTES,
-                MlKem512DecapsKey::CIPHERTEXT_BYTES,
-            ),
-            (800, 1632, 768)
-        );
-        assert_eq!(
-            (
                 MlKem768DecapsKey::ENCAPS_KEY_BYTES,
                 MlKem768DecapsKey::DECAPS_KEY_BYTES,
                 MlKem768DecapsKey::CIPHERTEXT_BYTES,
             ),
             (1184, 2400, 1088)
-        );
-        assert_eq!(
-            (
-                MlKem1024DecapsKey::ENCAPS_KEY_BYTES,
-                MlKem1024DecapsKey::DECAPS_KEY_BYTES,
-                MlKem1024DecapsKey::CIPHERTEXT_BYTES,
-            ),
-            (1568, 3168, 1568)
         );
     }
 
@@ -928,55 +830,6 @@ mod tests {
         let (ct, ss_a) = ek.encapsulate(&mut rng);
         let ss_b = dk.decapsulate(&ct);
         assert_eq!(ss_a, ss_b);
-    }
-
-    #[test]
-    fn roundtrip_512() {
-        let mut rng = HmacDrbg::<Sha256>::new(b"mlkem-512", b"nonce", &[]);
-        let (dk, ek) = MlKem512DecapsKey::generate(&mut rng);
-        let (ct, ss_a) = ek.encapsulate(&mut rng);
-        let ss_b = dk.decapsulate(&ct);
-        assert_eq!(ss_a, ss_b);
-    }
-
-    #[test]
-    fn roundtrip_1024() {
-        let mut rng = HmacDrbg::<Sha256>::new(b"mlkem-1024", b"nonce", &[]);
-        let (dk, ek) = MlKem1024DecapsKey::generate(&mut rng);
-        let (ct, ss_a) = ek.encapsulate(&mut rng);
-        let ss_b = dk.decapsulate(&ct);
-        assert_eq!(ss_a, ss_b);
-    }
-
-    #[test]
-    fn implicit_rejection_512() {
-        let mut rng = HmacDrbg::<Sha256>::new(b"reject-512", b"nonce", &[]);
-        let (dk, ek) = MlKem512DecapsKey::generate(&mut rng);
-        let (ct, ss) = ek.encapsulate(&mut rng);
-        let mut bad = ct.to_bytes();
-        bad[0] ^= 1;
-        let rejected = dk.decapsulate(&MlKem512Ciphertext::from_bytes(bad));
-        assert_ne!(rejected, ss);
-        // Deterministic: same bad ciphertext maps to the same rejection secret.
-        assert_eq!(
-            rejected,
-            dk.decapsulate(&MlKem512Ciphertext::from_bytes(bad))
-        );
-    }
-
-    #[test]
-    fn implicit_rejection_1024() {
-        let mut rng = HmacDrbg::<Sha256>::new(b"reject-1024", b"nonce", &[]);
-        let (dk, ek) = MlKem1024DecapsKey::generate(&mut rng);
-        let (ct, ss) = ek.encapsulate(&mut rng);
-        let mut bad = ct.to_bytes();
-        bad[0] ^= 1;
-        let rejected = dk.decapsulate(&MlKem1024Ciphertext::from_bytes(bad));
-        assert_ne!(rejected, ss);
-        assert_eq!(
-            rejected,
-            dk.decapsulate(&MlKem1024Ciphertext::from_bytes(bad))
-        );
     }
 
     /// ML-KEM-768 byte-compat with OpenSSL 3.5 (deterministic keygen with
@@ -1080,20 +933,10 @@ mod tests {
     #[test]
     fn pkcs8_roundtrip_each_set() {
         let mut rng = HmacDrbg::<Sha256>::new(b"pkcs8", b"nonce", &[]);
-        // 512
-        let (dk, _) = MlKem512DecapsKey::generate(&mut rng);
-        let pem = dk.to_pkcs8_pem();
-        let parsed = MlKem512DecapsKey::from_pkcs8_pem(&pem).unwrap();
-        assert_eq!(parsed.to_bytes(), dk.to_bytes());
         // 768
         let (dk, _) = MlKem768DecapsKey::generate(&mut rng);
         let pem = dk.to_pkcs8_pem();
         let parsed = MlKem768DecapsKey::from_pkcs8_pem(&pem).unwrap();
-        assert_eq!(parsed.to_bytes(), dk.to_bytes());
-        // 1024
-        let (dk, _) = MlKem1024DecapsKey::generate(&mut rng);
-        let pem = dk.to_pkcs8_pem();
-        let parsed = MlKem1024DecapsKey::from_pkcs8_pem(&pem).unwrap();
         assert_eq!(parsed.to_bytes(), dk.to_bytes());
     }
 
@@ -1210,28 +1053,18 @@ mod tests {
     #[test]
     fn decaps_key_from_bytes_validated_catches_corruption() {
         let mut rng = HmacDrbg::<Sha256>::new(b"validated", b"nonce", &[]);
-        // ML-KEM-512.
-        let (dk, _) = MlKem512DecapsKey::generate(&mut rng);
+        let (dk, _) = MlKem768DecapsKey::generate(&mut rng);
         let good = dk.to_bytes();
-        assert!(MlKem512DecapsKey::from_bytes_validated(good).is_ok());
+        assert!(MlKem768DecapsKey::from_bytes_validated(good).is_ok());
         let mut bad = good;
         // Flip a byte inside the H(ek) digest field. Offset:
-        // pke_dk = 384 * k = 768; ek_size = 800 → H starts at 1568,
+        // pke_dk = 384 * 3 = 1152, ek_size = 1184, H starts at 2336,
         // 32 bytes long.
-        bad[1570] ^= 1;
+        bad[2338] ^= 1;
         // Trusted-input fast path: no check.
-        let _trusted = MlKem512DecapsKey::from_bytes(bad);
+        let _trusted = MlKem768DecapsKey::from_bytes(bad);
         // Strict path: must reject.
-        assert!(MlKem512DecapsKey::from_bytes_validated(bad).is_err());
-
-        // ML-KEM-1024.
-        let (dk, _) = MlKem1024DecapsKey::generate(&mut rng);
-        let good = dk.to_bytes();
-        assert!(MlKem1024DecapsKey::from_bytes_validated(good).is_ok());
-        let mut bad = good;
-        // pke_dk = 384 * 4 = 1536; ek_size = 1568 → H starts at 3104.
-        bad[3105] ^= 1;
-        assert!(MlKem1024DecapsKey::from_bytes_validated(bad).is_err());
+        assert!(MlKem768DecapsKey::from_bytes_validated(bad).is_err());
     }
 
     /// FIPS 203 §7.2 applied to the embedded encapsulation key: a
@@ -1265,9 +1098,7 @@ mod tests {
                 assert!(<$dk>::from_bytes_validated(dk.to_bytes()).is_ok());
             }};
         }
-        check!(MlKem512DecapsKey, 2, 800);
         check!(MlKem768DecapsKey, 3, 1184);
-        check!(MlKem1024DecapsKey, 4, 1568);
     }
 
     /// FIPS 203 §7.2 - `from_spki_der` must reject an encapsulation key

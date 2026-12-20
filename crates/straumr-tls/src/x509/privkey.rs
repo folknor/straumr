@@ -10,9 +10,7 @@
 
 use super::{Error, oid};
 use crate::der::{Reader, parse_oid, pem_decode, tag};
-use crate::ec::{
-    BoxedEcdsaPrivateKey, Ed448PrivateKey, Ed25519PrivateKey, X448PrivateKey, X25519PrivateKey,
-};
+use crate::ec::{BoxedEcdsaPrivateKey, Ed25519PrivateKey, X25519PrivateKey};
 use crate::rsa::BoxedRsaPrivateKey;
 use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
@@ -36,12 +34,8 @@ pub enum AnyPrivateKey {
     Ecdsa(BoxedEcdsaPrivateKey),
     /// An Ed25519 private key.
     Ed25519(Ed25519PrivateKey),
-    /// An Ed448 private key.
-    Ed448(Ed448PrivateKey),
     /// An X25519 key-agreement private key.
     X25519(X25519PrivateKey),
-    /// An X448 key-agreement private key.
-    X448(X448PrivateKey),
 }
 
 impl core::fmt::Debug for AnyPrivateKey {
@@ -51,9 +45,7 @@ impl core::fmt::Debug for AnyPrivateKey {
             AnyPrivateKey::Rsa(_) => "Rsa",
             AnyPrivateKey::Ecdsa(_) => "Ecdsa",
             AnyPrivateKey::Ed25519(_) => "Ed25519",
-            AnyPrivateKey::Ed448(_) => "Ed448",
             AnyPrivateKey::X25519(_) => "X25519",
-            AnyPrivateKey::X448(_) => "X448",
         };
         write!(f, "AnyPrivateKey::{kind}(<redacted>)")
     }
@@ -99,8 +91,7 @@ impl AnyPrivateKey {
             AnyPrivateKey::Rsa(k) => CertSigner::Rsa(k),
             AnyPrivateKey::Ecdsa(k) => CertSigner::Ecdsa(k),
             AnyPrivateKey::Ed25519(k) => CertSigner::Ed25519(k),
-            AnyPrivateKey::Ed448(k) => CertSigner::Ed448(k),
-            AnyPrivateKey::X25519(_) | AnyPrivateKey::X448(_) => {
+            AnyPrivateKey::X25519(_) => {
                 return Err(Error::UnsupportedAlgorithm);
             }
         })
@@ -160,17 +151,9 @@ impl AnyPrivateKey {
             Ok(AnyPrivateKey::Ed25519(
                 Ed25519PrivateKey::from_pkcs8_der(plain).map_err(|_| Error::Malformed)?,
             ))
-        } else if alg == oid::ID_ED448 {
-            Ok(AnyPrivateKey::Ed448(
-                Ed448PrivateKey::from_pkcs8_der(plain).map_err(|_| Error::Malformed)?,
-            ))
         } else if alg == oid::ID_X25519 {
             Ok(AnyPrivateKey::X25519(
                 X25519PrivateKey::from_pkcs8_der(plain).map_err(|_| Error::Malformed)?,
-            ))
-        } else if alg == oid::ID_X448 {
-            Ok(AnyPrivateKey::X448(
-                X448PrivateKey::from_pkcs8_der(plain).map_err(|_| Error::Malformed)?,
             ))
         } else {
             Err(Error::UnsupportedAlgorithm)

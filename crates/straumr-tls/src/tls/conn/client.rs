@@ -14,9 +14,7 @@
 
 use super::common::{ConnectionCore, Incoming};
 use crate::ec::x25519::X25519PrivateKey;
-use crate::ec::{
-    BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, CurveId, Ed448PrivateKey, Ed25519PrivateKey,
-};
+use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, CurveId, Ed25519PrivateKey};
 use crate::hash::{Hmac, Sha256, Sha384};
 use crate::mlkem::{CIPHERTEXT_BYTES, MlKem768Ciphertext, MlKem768DecapsKey};
 use crate::rng::RngCore;
@@ -122,7 +120,6 @@ pub(crate) enum ClientKey {
     Ecdsa(BoxedEcdsaPrivateKey),
     Ed25519(Ed25519PrivateKey),
     /// An Ed448 client key (TLS 1.3 only).
-    Ed448(Ed448PrivateKey),
 
     /// An external client key: `CertificateVerify` is signed out-of-band by
     /// the caller via the suspend/resume API. `schemes` are the IANA
@@ -183,20 +180,19 @@ impl ClientCertConfig {
         }
     }
 
-    /// A client cert + Ed448 signing key.
-    pub fn with_ed448(chain: Vec<Vec<u8>>, key: Ed448PrivateKey) -> Self {
-        ClientCertConfig {
-            chain,
-            key: ClientKey::Ed448(key),
-        }
-    }
-
     /// A client cert whose `CertificateVerify` is signed out-of-band by the
     /// caller. `schemes` are the IANA `SignatureScheme` code points the
     /// external key can produce, most-preferred first. See [`ClientKey::External`].
     pub fn with_external(chain: Vec<Vec<u8>>, schemes: Vec<u16>) -> Self {
         let key = ClientKey::External {
-            schemes: schemes.into_iter().map(SignatureScheme).collect(),
+            schemes: {
+                let supported = ext::offered_signature_schemes();
+                schemes
+                    .into_iter()
+                    .map(SignatureScheme)
+                    .filter(|s| supported.contains(s))
+                    .collect()
+            },
         }
         .bound_to_leaf(&chain);
         ClientCertConfig { chain, key }
@@ -255,7 +251,6 @@ impl ClientCertConfig {
                 return crate::tls::crypto::sign::tls_signature_scheme_for_curve(k.curve());
             }
             ClientKey::Ed25519(_) => SignatureScheme::ED25519,
-            ClientKey::Ed448(_) => SignatureScheme::ED448,
 
             // Representative only; the concrete scheme is negotiated against the
             // server's CertificateRequest.
@@ -4666,7 +4661,7 @@ mod tests {
         let cc = ClientCertConfig::with_external(
             alloc::vec![alloc::vec![0x30, 0x00]],
             alloc::vec![
-                SignatureScheme::ED448.0,
+                SignatureScheme(0x0808).0,
                 SignatureScheme::ECDSA_SECP384R1_SHA384.0
             ],
         );

@@ -1656,7 +1656,7 @@ mod tests {
     /// `[k + n]P == [k]P` with `k + n` stored in extra limbs.
     #[test]
     fn wide_scalar_is_reduced() {
-        let c = CurveId::P224.curve();
+        let c = CurveId::P256.curve();
         let n = c.order();
         let k = BoxedUint::from_u64(12345);
         let mut limbs = k.add(&n).as_limbs().to_vec();
@@ -1718,9 +1718,6 @@ mod tests {
             (CurveId::P256, ACoeff::MinusThree),
             (CurveId::P384, ACoeff::MinusThree),
             (CurveId::P521, ACoeff::MinusThree),
-            (CurveId::Sm2p256v1, ACoeff::MinusThree),
-            (CurveId::Secp256k1, ACoeff::Zero),
-            (CurveId::BrainpoolP256r1, ACoeff::General),
         ] {
             assert_eq!(id.curve().a_kind(), kind, "{id:?}");
         }

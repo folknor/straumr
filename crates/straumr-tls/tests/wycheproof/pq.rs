@@ -64,25 +64,11 @@ macro_rules! kem_set {
 }
 
 kem_set!(
-    Kem512,
-    "ML-KEM-512",
-    MlKem512DecapsKey,
-    MlKem512EncapsKey,
-    MlKem512Ciphertext
-);
-kem_set!(
     Kem768,
     "ML-KEM-768",
     MlKem768DecapsKey,
     MlKem768EncapsKey,
     MlKem768Ciphertext
-);
-kem_set!(
-    Kem1024,
-    "ML-KEM-1024",
-    MlKem1024DecapsKey,
-    MlKem1024EncapsKey,
-    MlKem1024Ciphertext
 );
 
 /// Splits the 64-byte `d‖z` keygen seed; `None` on a wrong length.
@@ -186,6 +172,4 @@ macro_rules! kem_tests {
     };
 }
 
-kem_tests!(Kem512: mlkem_512, mlkem_512_encaps, mlkem_512_keygen_seed, mlkem_512_semi_expanded_decaps);
 kem_tests!(Kem768: mlkem_768, mlkem_768_encaps, mlkem_768_keygen_seed, mlkem_768_semi_expanded_decaps);
-kem_tests!(Kem1024: mlkem_1024, mlkem_1024_encaps, mlkem_1024_keygen_seed, mlkem_1024_semi_expanded_decaps);

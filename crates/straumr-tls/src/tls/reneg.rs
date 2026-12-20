@@ -56,6 +56,7 @@ use alloc::vec::Vec;
 /// [`RenegotiationPolicy::client_limit`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[non_exhaustive]
+#[allow(dead_code)] // Only the disabled policy is constructed outside internal engine tests.
 pub enum RenegotiationLimitAction {
     /// Abort the connection: a fatal `handshake_failure` alert is sent and
     /// processing fails with
@@ -173,12 +174,8 @@ impl Default for RenegotiationPolicy {
     }
 }
 
+#[cfg(test)]
 impl RenegotiationPolicy {
-    /// Renegotiation disabled (the default).
-    pub fn disabled() -> Self {
-        Self::default()
-    }
-
     /// Renegotiation enabled, with the default client limit (PHP's 2 per
     /// 300 s, closing the connection when exceeded) and no certificate
     /// change.
@@ -192,12 +189,6 @@ impl RenegotiationPolicy {
     /// Replaces [`client_limit`](Self::client_limit).
     pub fn with_client_limit(mut self, limit: Option<RenegotiationLimit>) -> Self {
         self.client_limit = limit;
-        self
-    }
-
-    /// Replaces [`on_limit_exceeded`](Self::on_limit_exceeded).
-    pub fn with_limit_action(mut self, action: RenegotiationLimitAction) -> Self {
-        self.on_limit_exceeded = action;
         self
     }
 

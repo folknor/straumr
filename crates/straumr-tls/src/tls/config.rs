@@ -1,16 +1,10 @@
-//! Unified configuration shared between TLS 1.2, TLS 1.3, DTLS 1.2, and
-//! DTLS 1.3, in both client and server roles.
-//!
-//! The library currently has eight per-(version, role) config types ;
-//! [`Config`] collapses them into one. Role is chosen at
-//! [`super::Connection`] construction time; version is bounded by
-//! [`Config::min_version`] / [`Config::max_version`].
+//! Shared TLS client and server configuration. Select a role at connection construction.
 
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::ec::{BoxedEcdsaPrivateKey, Ed448PrivateKey, Ed25519PrivateKey};
+use crate::ec::{BoxedEcdsaPrivateKey, Ed25519PrivateKey};
 use crate::rsa::BoxedRsaPrivateKey;
 use crate::signature_registry::SignaturePolicy;
 
@@ -18,7 +12,7 @@ use super::groups::NamedGroup;
 use super::keylog::KeyLog;
 use super::pki::{CrlStore, RootCertStore};
 use super::psk::{ExternalPsk, PskKeyExchangeMode};
-use super::reneg::{RenegotiationLimit, RenegotiationLimitAction, RenegotiationPolicy};
+use super::reneg::RenegotiationPolicy;
 use super::secret::Secret32;
 use super::version::ProtocolVersion;
 use crate::x509::Time;
@@ -52,8 +46,6 @@ pub enum SigningKey {
     /// Ed25519 key; signs `ed25519`. In (D)TLS 1.2 it authenticates the
     /// `ECDHE_ECDSA` suites (RFC 8422 §2.2, §5.1.3).
     Ed25519(Ed25519PrivateKey),
-    /// Ed448 key; signs `ed448` (the same versions as Ed25519).
-    Ed448(Ed448PrivateKey),
     /// An **external** signing key: no key material is held in-process. When the
     /// handshake needs the `CertificateVerify` (or DTLS 1.2 `ServerKeyExchange`)
     /// signature it suspends; the caller fetches the bytes via
@@ -106,7 +98,6 @@ impl SigningKey {
             SigningKey::Rsa(k) => AnyPublicKey::Rsa(k.public_key()),
             SigningKey::Ecdsa(k) => AnyPublicKey::Ecdsa(k.public_key()),
             SigningKey::Ed25519(k) => AnyPublicKey::Ed25519(k.public_key()),
-            SigningKey::Ed448(k) => AnyPublicKey::Ed448(k.public_key()),
             SigningKey::External { .. } => return None,
         })
     }
@@ -162,39 +153,6 @@ fn leaf_certifies(chain: &[Vec<u8>], key: &crate::x509::AnyPublicKey) -> Result<
     }
 }
 
-/// The DTLS connection ID (RFC 9146) an endpoint wants to receive, set
-/// with [`ConfigBuilder::connection_id`] / [`ConfigBuilder::connection_id_len`].
-///
-/// Each side of a DTLS connection names the CID it wants the *peer* to put
-/// in every protected record it sends (RFC 9146 §3), so that a server can
-/// route a datagram to its connection by
-/// `dtls::peek_connection_id` when the
-/// 4-tuple changed (NAT rebinding, a mobile client), and an endpoint can
-/// follow the peer to a new address under the RFC 9146 §6 rules
-/// ([`Connection::datagram_allows_peer_address_update`](super::Connection::datagram_allows_peer_address_update)).
-/// CIDs are visible on the wire and link every record of a connection
-/// (RFC 9146 §8); on DTLS 1.3 fresh ones can be issued and switched to
-/// mid-session (RFC 9147 §9), on DTLS 1.2 the one negotiated lasts.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ConnectionId {
-    /// This exact CID (at most
-    /// `dtls::MAX_LOCAL_CID_LEN` bytes).
-    /// Empty means "send me no CID, I will still send yours": the peer's
-    /// records stay in the RFC 6347 / plain unified-header form. A server
-    /// that routes by CID gives every connection a distinct value of one
-    /// length; a fixed value is otherwise for tests and interop.
-    Fixed(Vec<u8>),
-    /// A CID of this many bytes (1 to
-    /// `dtls::MAX_LOCAL_CID_LEN`) drawn
-    /// from [`ConfigBuilder::rng`] when the connection is created - the
-    /// recommended form: unguessable by an off-path attacker, and one
-    /// length for every connection so a server can parse any datagram's
-    /// CID. The DTLS 1.3 engines draw spare CIDs of the same length for
-    /// `NewConnectionId` from the same source.
-    Random(usize),
-}
-
 /// Client-authentication policy for a server (mTLS).
 #[derive(Clone)]
 #[non_exhaustive]
@@ -216,25 +174,14 @@ impl ClientAuth {
     }
 }
 
-/// Unified configuration for a TLS or DTLS endpoint, client or server.
-///
-/// Fields are arranged in five blocks: protocol versions, identity / trust
-/// anchors / signing-algorithm policy, client-side knobs, server-side
-/// knobs, and DTLS-specific knobs (inert when the negotiated version is
-/// TLS).
-///
-/// `#[non_exhaustive]` because TLS evolves continuously (PQ-hybrid groups,
-/// ECH, RFC 8879 cert compression, future RFCs) - every new knob would
-/// otherwise be a source-breaking change. Construct via [`Config::default`]
-/// or [`Config::builder`].
+/// Configuration for TLS 1.2 and TLS 1.3. Use [Config::builder] to configure a peer.
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct Config {
     // ---- Protocol versions ----
     /// Lowest version this endpoint is willing to negotiate.
     pub min_version: ProtocolVersion,
-    /// Highest version. The (TLS vs DTLS) discriminator is encoded here;
-    /// `min_version` and `max_version` must agree on this dimension.
+    /// Highest supported version.
     pub max_version: ProtocolVersion,
 
     // ---- Identity ----
@@ -358,45 +305,15 @@ pub struct Config {
     /// a resumption still prefers the suite its ticket was issued under, so
     /// that 0-RTT stays possible.
     pub prefer_server_cipher_order: bool,
-    /// Client (TLS 1.3 / QUIC): the groups the first ClientHello carries a
-    /// `key_share` entry for (RFC 8446 §4.2.8). Every supported group is
-    /// still advertised in `supported_groups`; a server preferring one
-    /// without a share answers with a HelloRetryRequest and the client
-    /// retries with it (§4.1.4). `None` (the default) sends a share for
-    /// every group of a [`key_exchange_groups`](Self::key_exchange_groups)
-    /// restriction - no round trip, at the cost of a larger hello - and,
-    /// without one, for the first three of the default offer
-    /// (`X25519MLKEM768`, `x25519`, `secp256r1` - the browsers' set): a
-    /// share for each of the other four (`secp384r1`, `SecP256r1MLKEM768`,
-    /// `SecP384r1MLKEM1024`, `secp521r1`) would add some 3 kB and a 1.7 ms
-    /// P-384 scalar multiplication to every ClientHello for groups few
-    /// servers select, so those cost one HelloRetryRequest when a server
-    /// insists on them. Groups the client does not offer are
-    /// ignored; a list that names none of them sends no shares at all,
-    /// which is legal and makes any TLS 1.3 server ask for one. Honoured
-    /// by the DTLS 1.3 client the same way; inert on the server and on
-    /// (D)TLS 1.2 (no key shares).
+    /// TLS 1.3 initial key shares. By default, X25519MLKEM768, X25519 and
+    /// P-256 are sent. A server may request P-384 with HelloRetryRequest.
     pub key_shares: Option<Vec<NamedGroup>>,
     /// The (EC)DHE / hybrid key-exchange groups this endpoint uses, in
     /// preference order. `None` (the default) is the groups of
     /// [`NamedGroup::ALL`], in that order.
     ///
-    /// Client (TLS 1.3 / QUIC): the `supported_groups` offer, in this
-    /// order, with a `key_share` for each (narrowed further by
-    /// [`key_shares`](Self::key_shares)).
-    /// Server (TLS 1.3 / QUIC): the accept-set, selected in THIS order
-    /// rather than the client's (the default included) - the first listed
-    /// group the client shared wins; when
-    /// the client shared none of them but advertised one, the server asks
-    /// for it with a HelloRetryRequest (RFC 8446 §4.1.4). Fail-closed: an
-    /// empty list, or one naming no implemented group, makes
-    /// [`Connection::client`](crate::tls::Connection::client) /
-    /// [`Connection::server`](crate::tls::Connection::server) error instead
-    /// of widening back to the defaults. DTLS 1.3 behaves as TLS 1.3; the
-    /// DTLS 1.2 client offers the listed groups it implements (X25519,
-    /// P-256, P-384, P-521 - no ML-KEM hybrid) and the DTLS 1.2 server
-    /// selects among them in this order. Inert on TLS 1.2, whose engines
-    /// negotiate from their own fixed list (the same four curves).
+    /// TLS 1.3 clients advertise these groups in order. Servers select a shared
+    /// group or request a retry. TLS 1.2 uses X25519, P-256 and P-384.
     pub key_exchange_groups: Option<Vec<NamedGroup>>,
     /// `record_size_limit` extension (RFC 8449). `None` = library default.
     pub record_size_limit: Option<u16>,
@@ -412,19 +329,7 @@ pub struct Config {
     /// covers every version from 1.0 up); SSL 3.0 has no extended master
     /// secret, so an SSL 3.0 handshake is refused unless this is `false`.
     pub require_extended_master_secret: bool,
-    /// TLS 1.2 secure renegotiation (RFC 5746). Off by default: a peer's
-    /// renegotiation request is declined with a warning `no_renegotiation`
-    /// alert and the connection carries on. When enabled, a renegotiation
-    /// must also run Extended Master Secret on both handshakes and keep the
-    /// peer's certificate (see [`RenegotiationPolicy`]); the server
-    /// additionally rate-limits client-initiated renegotiations
-    /// ([`RenegotiationPolicy::client_limit`], PHP's `reneg_limit` /
-    /// `reneg_window`). Start one with
-    /// [`Connection::renegotiate`](super::Connection::renegotiate).
-    /// Honoured by the TLS 1.2 engines (client and server, the modern AEAD
-    /// suites); inert on TLS 1.3, QUIC and DTLS, and on the `tls-legacy`
-    /// versions, where requests are always declined.
-    pub renegotiation: RenegotiationPolicy,
+    pub(crate) renegotiation: RenegotiationPolicy,
 
     // ---- RFC 7250 raw public keys (TLS 1.3 and TLS 1.2) ----
     /// Server-cert-type preference list offered in the `server_certificate_type`
@@ -488,65 +393,6 @@ pub struct Config {
     ///
     /// Inert on the client side and outside TLS 1.3.
     pub preferred_key_exchange_group: Option<NamedGroup>,
-
-    // ---- Encrypted Client Hello (draft-ietf-tls-esni-22) ----
-
-    // ---- RFC 8879 certificate compression (TLS 1.3 only) ----
-
-    // ---- DTLS-only (inert when version is TLS) ----
-    /// 32-byte secret for stateless cookie issuance / validation. `None` on
-    /// the DTLS server = cookie exchange is skipped (test-only). Wiped when
-    /// the `Config` is dropped (see [`Secret32`]).
-    pub cookie_secret: Option<Secret32>,
-    /// The cookie secret in use before the last rotation. Cookies are
-    /// minted only under [`Self::cookie_secret`] but accepted under either,
-    /// so rotating does not strand clients whose cookie is in flight; one
-    /// generation only - a cookie from two rotations ago is refused.
-    pub previous_cookie_secret: Option<Secret32>,
-    /// When `true`, the DTLS server mandates a cookie round-trip before
-    /// allocating per-connection state. Default `true` on server, ignored
-    /// on client. **Setting this to `false` turns the server into a >3x
-    /// traffic amplifier toward spoofed source addresses** - see
-    /// [`ConfigBuilder::no_cookie`] for the full warning; tests only.
-    pub require_cookie: bool,
-    /// Ceiling on the size of an emitted DTLS handshake record, header
-    /// included (default 1200; RFC 9147 §4.4). The DTLS 1.3 engines
-    /// fragment every outbound handshake message so that each fragment,
-    /// framed as its own record and datagram, fits within it, and size
-    /// their ACK records to it as well. Application payloads are not
-    /// fragmented: one record per `send` call, capped at 2^14 bytes, so
-    /// callers keep payloads under the path MTU themselves. DTLS 1.2 uses
-    /// a fixed 1100-byte fragment (one record each) irrespective of this.
-    pub max_record_size: usize,
-    /// DTLS server: canonical binary encoding of the peer's transport
-    /// address, bound into every HelloVerifyRequest / HelloRetryRequest
-    /// cookie so that the cookie proves the source address is actually
-    /// reachable (RFC 6347 §4.2.1, RFC 9147 §5.1).
-    ///
-    /// Empty (the default) means "unknown". A DTLS server built with
-    /// [`Self::require_cookie`] set and an empty `peer_address` **fails
-    /// closed**: it rejects the ClientHello with
-    /// [`Error::InappropriateState`](crate::tls::Error::InappropriateState) rather than minting an
-    /// address-independent cookie, because such a cookie is replayable from
-    /// any spoofed source and turns the server into a ~15-30x UDP
-    /// reflection amplifier.
-    ///
-    /// The value must be a *canonical* encoding - the recommended shape is
-    /// a 16-byte IPv6 address (IPv4 written as its v4-mapped form
-    /// `::ffff:a.b.c.d`) followed by the 2-byte big-endian port, as
-    /// produced by [`ConfigBuilder::peer_address`]. Never pass a textual
-    /// form: an attacker who can vary the spelling (`1.2.3.4:80` vs
-    /// `001.002.003.004:80`) can mint distinct cookies for one address.
-    pub peer_address: Vec<u8>,
-    /// DTLS: negotiate RFC 9146 connection IDs, receiving under this one.
-    /// `None` (the default) neither offers nor answers the `connection_id`
-    /// extension. A client offers it in the ClientHello; a server answers
-    /// a client that offered it (a client that did not gets none). Whether
-    /// CIDs were negotiated, and which, is read back from
-    /// [`Connection::local_connection_id`](super::Connection::local_connection_id)
-    /// / [`peer_connection_id`](super::Connection::peer_connection_id).
-    /// Inert on TLS and QUIC. See [`ConnectionId`].
-    pub connection_id: Option<ConnectionId>,
 
     // ---- Observability ----
     /// Optional sink receiving every traffic / master secret as it is
@@ -773,12 +619,6 @@ impl Default for Config {
             expected_raw_public_keys: Vec::new(),
             expected_client_raw_public_keys: Vec::new(),
             preferred_key_exchange_group: None,
-            cookie_secret: None,
-            previous_cookie_secret: None,
-            require_cookie: true,
-            max_record_size: 1200,
-            peer_address: Vec::new(),
-            connection_id: None,
             key_log: None,
             rng: None,
             signer: None,
@@ -798,16 +638,6 @@ impl Config {
         }
     }
 
-    /// True if this configuration's version range is DTLS.
-    pub fn is_dtls(&self) -> bool {
-        matches!(
-            self.max_version,
-            ProtocolVersion::DTLSv1_0 | ProtocolVersion::DTLSv1_2 | ProtocolVersion::DTLSv1_3
-        )
-    }
-
-    /// Validate that the version range is internally consistent (min ≤ max,
-    /// same TLS/DTLS family).
     pub(crate) fn check_versions(&self) -> Result<(), super::Error> {
         if !matches!(
             self.min_version,
@@ -832,7 +662,6 @@ impl Config {
         if let Some(id) = &self.identity {
             use crate::ec::CurveId;
             match &id.key {
-                SigningKey::Ed448(_) => return Err(super::Error::InappropriateState),
                 SigningKey::Ecdsa(k)
                     if !matches!(
                         k.named_curve(),
@@ -844,23 +673,11 @@ impl Config {
                 _ => {}
             }
         }
-        let min_dtls = is_dtls(self.min_version);
-        let max_dtls = is_dtls(self.max_version);
-        if min_dtls != max_dtls {
-            return Err(super::Error::InappropriateState);
-        }
         if version_rank(self.min_version) > version_rank(self.max_version) {
             return Err(super::Error::InappropriateState);
         }
         Ok(())
     }
-}
-
-fn is_dtls(v: ProtocolVersion) -> bool {
-    matches!(
-        v,
-        ProtocolVersion::DTLSv1_0 | ProtocolVersion::DTLSv1_2 | ProtocolVersion::DTLSv1_3
-    )
 }
 
 /// Rank of a [`ProtocolVersion`] for the min/max ordering. Higher is more
@@ -880,55 +697,7 @@ fn version_rank(v: ProtocolVersion) -> u8 {
 }
 
 /// Fluent builder for [`Config`].
-///
-/// # Which protocols honour which option
-///
-/// One `Config` serves every engine, but not every option has a meaning on
-/// every protocol. The table below is the contract; an option marked
-/// **refused** makes [`Connection::client`](super::Connection::client) /
-/// [`Connection::server`](super::Connection::server) fail (with
-/// [`Error::InappropriateState`](super::Error::InappropriateState) unless
-/// noted) rather than silently drop the setting, because dropping it would
-/// weaken what the caller asked for. **inert** means the option has no
-/// effect on that protocol by design (the field docs say why).
-///
-/// | Option | TLS 1.3 | TLS 1.2 | DTLS 1.3 | DTLS 1.2 | QUIC |
-/// |---|---|---|---|---|---|
-/// | `versions` / `min_version` / `max_version` | yes | yes | yes | yes | inert (TLS 1.3 only) |
-/// | `rng`, `roots`, `crls`, `verification_time`, `signature_policy` / `min_rsa_key_bits`, `key_log` | yes | yes | yes | yes | yes |
-/// | `server_name`, `verify_certificates` | yes | yes | yes | yes | yes |
-/// | `identity` / `try_identity` (server) | yes | RSA, ECDSA, Ed25519, Ed448 | yes | RSA, ECDSA, Ed25519, Ed448, External | yes, not External |
-/// | `identity` (client, mTLS) | yes | yes | yes | yes, not External | yes |
-/// | `private_key` / `try_private_key` ([`HandshakeSigner`](super::HandshakeSigner)) | yes | no ([`UnsupportedVersion`](super::Error::UnsupportedVersion)) | yes | server only (a client's is **refused**) | **refused** |
-/// | `client_auth` | yes | yes | yes | yes | yes |
-/// | `alpn` | yes | yes | yes | yes | yes (required) |
-/// | `cipher_suites` (client) | yes | yes | yes | yes | yes (GCM / ChaCha20 only: RFC 9001 §5.3) |
-/// | `cipher_suites` (server) | yes | yes | yes | yes | yes |
-/// | `prefer_server_cipher_order` (server) | yes | yes | yes | yes | yes |
-/// | `key_shares` (client) | yes | inert | yes | inert | yes |
-/// | `key_exchange_groups` | yes | inert | yes | yes (X25519, P-256, P-384) | yes |
-/// | `record_size_limit` | yes | yes | **refused** | **refused** | inert (no records) |
-/// | `require_extended_master_secret` | inert | yes | inert | yes | inert |
-/// | `renegotiation` / `allow_renegotiation` / `renegotiation_limit` | inert | yes (not the `tls-legacy` versions) | inert | inert (not supported) | inert |
-/// | `stapled_ocsp_response` | yes | yes | inert | inert | yes |
-/// | `stapled_crl` | yes | inert | inert | inert | yes |
-/// | `ticket_key` | yes | yes | yes | yes (RFC 5077 tickets) | yes |
-/// | `max_early_data`, `replay_window` | yes (not under a pinned `verification_time`) | inert | yes, with a `ticket_key` (not under a pinned `verification_time`) | inert (no 0-RTT) | via `QuicConfig::enable_early_data` |
-/// | `resumption_session` | yes | yes | yes | yes | via `QuicConfig::resumption` |
-/// | `psk_modes` | yes | inert | yes (`psk_dhe_ke` only) | inert | yes |
-/// | `external_psk` | yes | inert (certificate handshake) | **refused** | **refused** | yes |
-/// | `preferred_key_exchange_group` | yes | inert | inert | inert | yes |
-/// | RFC 7250 raw public keys / cert-type preferences | yes | yes | **refused** | **refused** | yes |
-/// | `ech` / `ech_server` | yes | inert | **refused** | **refused** | yes |
-/// | `cert_compression_algorithms`, `own_cert_compression_algorithms` | yes | inert | inert | inert | yes |
-/// | `cookie_secret`, `previous_cookie_secret`, `no_cookie`, `peer_address` | inert | inert | yes | yes | inert |
-/// | `max_record_size` | inert | inert | yes | inert (fixed 1100) | inert |
-/// | `connection_id` / `connection_id_len` | inert | inert | yes | yes | inert |
-/// | `certificate_verifier` | yes | yes | **refused** | **refused** | yes |
-///
-/// Internally every engine builder consumes the same exhaustive split of
-/// `Config`, so a new option cannot be added without deciding, for each
-/// protocol, whether it is forwarded, refused, or inert.
+/// Choose versions, credentials, trust roots and protocol options before calling [Self::build].
 pub struct ConfigBuilder {
     inner: Config,
 }
@@ -948,12 +717,6 @@ impl ConfigBuilder {
     pub fn versions(mut self, min: ProtocolVersion, max: ProtocolVersion) -> Self {
         self.inner.min_version = min;
         self.inner.max_version = max;
-        self
-    }
-    /// Shorthand: bind both ends to a DTLS range (1.2..=1.3).
-    pub fn dtls(mut self) -> Self {
-        self.inner.min_version = ProtocolVersion::DTLSv1_2;
-        self.inner.max_version = ProtocolVersion::DTLSv1_3;
         self
     }
     /// Shorthand: bind both ends to a TLS range (1.2..=1.3).
@@ -1007,13 +770,6 @@ impl ConfigBuilder {
     /// chain is empty or the leaf does not parse. A [`SigningKey::External`]
     /// holds no key material and is installed unchecked. See
     /// [`Identity::check_key_matches_leaf`].
-    ///
-    /// Also fails with [`Error::UnsupportedKeyType`](super::Error::UnsupportedKeyType)
-    /// for an ECDSA key on secp256k1 or SM2: neither curve has an IANA TLS
-    /// `SignatureScheme`, so the identity could never sign a handshake any
-    /// conformant peer verifies. Brainpool keys are accepted - RFC 8734
-    /// assigns them TLS 1.3 code points - and refused only by a TLS 1.2 /
-    /// DTLS 1.2 handshake, with the same error.
     pub fn try_identity(self, chain: Vec<Vec<u8>>, key: SigningKey) -> Result<Self, super::Error> {
         if let SigningKey::Ecdsa(k) = &key
             && super::crypto::sign::tls_signature_scheme_for_curve(k.curve()).is_none()
@@ -1185,102 +941,6 @@ impl ConfigBuilder {
         self.inner.client_auth = Some(auth);
         self
     }
-    /// DTLS server: long-lived 32-byte cookie secret (a `[u8; 32]` or a
-    /// [`Secret32`]).
-    pub fn cookie_secret(mut self, secret: impl Into<Secret32>) -> Self {
-        self.inner.cookie_secret = Some(secret.into());
-        self.inner.require_cookie = true;
-        self
-    }
-    /// DTLS server: the cookie secret that [`Self::cookie_secret`] just
-    /// replaced. Cookies minted under it stay valid for their max-age, so
-    /// a rotation does not abort handshakes in flight
-    /// ([`Config::previous_cookie_secret`]).
-    pub fn previous_cookie_secret(mut self, secret: impl Into<Secret32>) -> Self {
-        self.inner.previous_cookie_secret = Some(secret.into());
-        self
-    }
-    /// DTLS server: disable the cookie exchange (tests only).
-    ///
-    /// # Warning: amplification / DoS vector
-    ///
-    /// With the cookie exchange off, a single ClientHello from a spoofed
-    /// source address makes the server allocate per-connection state,
-    /// perform an asymmetric signature, and emit its full multi-KB
-    /// certificate flight to an unverified address - well over 3x
-    /// amplification toward a victim of the attacker's choosing
-    /// (RFC 6347 §4.2.1 / RFC 9147 §5.1). Never disable cookies on a
-    /// server reachable from untrusted networks; production servers
-    /// should call [`Self::cookie_secret`] instead.
-    pub fn no_cookie(mut self) -> Self {
-        self.inner.require_cookie = false;
-        self
-    }
-    /// DTLS server: bind cookies to this peer transport address.
-    ///
-    /// `addr` must be the *canonical binary* encoding of the datagram
-    /// source the [`Connection`](crate::tls::Connection) will be fed from:
-    /// 16 bytes of IPv6 address (an IPv4 peer written as its v4-mapped
-    /// form `::ffff:a.b.c.d`) followed by the 2-byte big-endian port. Use
-    /// [`Self::peer_socket_addr`] to build it from a
-    /// [`std::net::SocketAddr`]. Passing a textual rendering instead would
-    /// let an attacker mint several distinct cookies for one address by
-    /// varying the spelling.
-    ///
-    /// Without this, the cookie proves only that *someone* completed a
-    /// round trip with these ClientHello bytes - not that the source
-    /// address is reachable - so a harvested cookie can be replayed from
-    /// arbitrary spoofed addresses for the cookie lifetime. A cookie-
-    /// requiring server with no peer address therefore refuses to handshake
-    /// at all; see [`Config::peer_address`].
-    #[cfg_attr(
-        not(all()),
-        doc = "",
-        doc = "[`Self::peer_socket_addr`]: crate#no_std",
-        doc = "[`std::net::SocketAddr`]: crate#no_std"
-    )]
-    pub fn peer_address(mut self, addr: Vec<u8>) -> Self {
-        self.inner.peer_address = addr;
-        self
-    }
-    /// DTLS server: bind cookies to `addr`, encoded canonically.
-    ///
-    /// Convenience wrapper over [`Self::peer_address`] that produces the
-    /// required 18-byte `v6-or-v4-mapped ‖ port_be` encoding.
-    pub fn peer_socket_addr(self, addr: std::net::SocketAddr) -> Self {
-        let ip = match addr.ip() {
-            std::net::IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
-            std::net::IpAddr::V6(v6) => v6.octets(),
-        };
-        let mut out = Vec::with_capacity(18);
-        out.extend_from_slice(&ip);
-        out.extend_from_slice(&addr.port().to_be_bytes());
-        self.peer_address(out)
-    }
-    /// DTLS: target MTU for emitted records.
-    pub fn max_record_size(mut self, n: usize) -> Self {
-        self.inner.max_record_size = n;
-        self
-    }
-    /// DTLS: negotiate RFC 9146 connection IDs and receive under exactly
-    /// `cid` ([`ConnectionId::Fixed`]; see [`Config::connection_id`]).
-    /// Longer than `dtls::MAX_LOCAL_CID_LEN`
-    /// is refused when the connection is built
-    /// ([`Error::InappropriateState`](super::Error::InappropriateState)).
-    pub fn connection_id(mut self, cid: Vec<u8>) -> Self {
-        self.inner.connection_id = Some(ConnectionId::Fixed(cid));
-        self
-    }
-    /// DTLS: negotiate RFC 9146 connection IDs and receive under a random
-    /// `len`-byte one ([`ConnectionId::Random`]; see
-    /// [`Config::connection_id`]) drawn from [`Self::rng`] per connection.
-    /// `len` outside `1..=``dtls::MAX_LOCAL_CID_LEN`
-    /// is refused when the connection is built
-    /// ([`Error::InappropriateState`](super::Error::InappropriateState)).
-    pub fn connection_id_len(mut self, len: usize) -> Self {
-        self.inner.connection_id = Some(ConnectionId::Random(len));
-        self
-    }
     /// TLS 1.3 server: DER bytes of a CRL to staple to the leaf cert.
     pub fn stapled_crl(mut self, der: Vec<u8>) -> Self {
         self.inner.stapled_crl = Some(der);
@@ -1336,31 +996,6 @@ impl ConfigBuilder {
     /// stacks already mandate EMS).
     pub fn require_extended_master_secret(mut self, required: bool) -> Self {
         self.inner.require_extended_master_secret = required;
-        self
-    }
-    /// Replaces the TLS 1.2 renegotiation policy. See
-    /// [`Config::renegotiation`].
-    pub fn renegotiation(mut self, policy: RenegotiationPolicy) -> Self {
-        self.inner.renegotiation = policy;
-        self
-    }
-    /// Enables (or disables) TLS 1.2 secure renegotiation (RFC 5746),
-    /// keeping the rest of the policy. See [`Config::renegotiation`].
-    pub fn allow_renegotiation(mut self, enabled: bool) -> Self {
-        self.inner.renegotiation.enabled = enabled;
-        self
-    }
-    /// Server: limits client-initiated renegotiations to `max` per
-    /// `window_secs` seconds (PHP's `reneg_limit` / `reneg_window`; `None`
-    /// lifts the limit) and sets what exceeding it does. See
-    /// [`RenegotiationLimit`].
-    pub fn renegotiation_limit(
-        mut self,
-        limit: Option<RenegotiationLimit>,
-        on_exceeded: RenegotiationLimitAction,
-    ) -> Self {
-        self.inner.renegotiation.client_limit = limit;
-        self.inner.renegotiation.on_limit_exceeded = on_exceeded;
         self
     }
     /// Sets the `server_certificate_type` preference list (RFC 7250). On the
@@ -1521,7 +1156,6 @@ impl SigningKey {
             SigningKey::Rsa(k) => super::conn::ServerKey::Rsa(k.clone()),
             SigningKey::Ecdsa(k) => super::conn::ServerKey::Ecdsa(k.clone()),
             SigningKey::Ed25519(k) => super::conn::ServerKey::Ed25519(k.clone()),
-            SigningKey::Ed448(k) => super::conn::ServerKey::Ed448(k.clone()),
             SigningKey::External { schemes } => super::conn::ServerKey::External {
                 schemes: schemes
                     .iter()
@@ -1546,7 +1180,6 @@ impl SigningKey {
             SigningKey::Ed25519(k) => {
                 Some(super::conn::ServerConfig12::with_ed25519(chain, k.clone()))
             }
-            SigningKey::Ed448(k) => Some(super::conn::ServerConfig12::with_ed448(chain, k.clone())),
             _ => None,
         }
     }
@@ -1580,6 +1213,15 @@ mod tests {
     /// `try_identity` accepts the key the leaf certifies and rejects any
     /// other key with a distinct, config-time error (the mismatch used to be
     /// visible only as a signature failure on the peer).
+    #[test]
+    fn renegotiation_is_unavailable() {
+        let mut config = Config::builder().os_rng().server_name("localhost").build();
+        assert!(!config.renegotiation.enabled);
+        config.renegotiation.enabled = true;
+        assert!(super::super::Connection::client(&config).is_err());
+        assert!(super::super::Connection::server(&config).is_err());
+    }
+
     #[test]
     fn try_identity_rejects_key_that_does_not_match_leaf() {
         let right = Ed25519PrivateKey::from_bytes([0x11; 32]);
@@ -1637,7 +1279,7 @@ mod tests {
     /// under a NIST code point would only fail on the peer - and accepts
     /// the NIST and Brainpool curves (RFC 8446 / RFC 8734 code points).
     #[test]
-    fn try_identity_refuses_curves_without_a_tls_signature_scheme() {
+    fn try_identity_accepts_nist_signing_keys() {
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::rng::HmacDrbg;
         let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"try-identity-curves", b"n", &[]);
@@ -1658,24 +1300,7 @@ mod tests {
             .unwrap();
             (vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key))
         };
-        for curve in [CurveId::Secp256k1, CurveId::Sm2p256v1] {
-            let (chain, key) = identity_for(curve, &mut rng);
-            assert!(
-                matches!(
-                    Config::builder().try_identity(chain, key),
-                    Err(super::super::Error::UnsupportedKeyType)
-                ),
-                "{curve:?} must be refused"
-            );
-        }
-        for curve in [
-            CurveId::P256,
-            CurveId::P384,
-            CurveId::P521,
-            CurveId::BrainpoolP256r1,
-            CurveId::BrainpoolP384r1,
-            CurveId::BrainpoolP512r1,
-        ] {
+        for curve in [CurveId::P256, CurveId::P384, CurveId::P521] {
             let (chain, key) = identity_for(curve, &mut rng);
             assert!(
                 Config::builder().try_identity(chain, key).is_ok(),

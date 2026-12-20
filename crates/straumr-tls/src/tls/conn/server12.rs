@@ -349,12 +349,6 @@ impl ServerConfig12 {
         Self::from_key(cert_chain, ServerKey::Ed25519(key))
     }
 
-    /// [`Self::with_ed25519`] for an Ed448 key, signing with `ed448`
-    /// (0x0808) under the empty context (RFC 8422 §5.10).
-    pub fn with_ed448(cert_chain: Vec<Vec<u8>>, key: crate::ec::Ed448PrivateKey) -> Self {
-        Self::from_key(cert_chain, ServerKey::Ed448(key))
-    }
-
     /// Sets the ALPN protocols the server is willing to negotiate.
     pub fn with_alpn(mut self, protocols: Vec<Vec<u8>>) -> Self {
         self.alpn_protocols = protocols;
@@ -462,7 +456,7 @@ impl ServerConfig12 {
     fn sig_kind(&self) -> SigKind {
         match &self.key {
             ServerKey::Rsa(_) | ServerKey::RsaPss(..) => SigKind::Rsa,
-            ServerKey::Ecdsa(_) | ServerKey::Ed25519(_) | ServerKey::Ed448(_) => SigKind::Ecdsa,
+            ServerKey::Ecdsa(_) | ServerKey::Ed25519(_) => SigKind::Ecdsa,
             // Other variants are inhabited by the shared `ServerKey` enum but
             // are unreachable through the public TLS-1.2 constructors. Default
             // to a kind that will fail to match any of our suites.
@@ -501,7 +495,6 @@ impl ServerConfig12 {
                     .filter(|s| !s.is_brainpool_tls13())
             }
             ServerKey::Ed25519(_) => Some(SignatureScheme::ED25519),
-            ServerKey::Ed448(_) => Some(SignatureScheme::ED448),
             // ML-DSA has no TLS 1.2 definition, and this engine has no
             // external-signer path. Neither is reachable through the
             // constructors above.
@@ -1589,6 +1582,7 @@ impl<R: RngCore> ServerConnection12<R> {
     /// eligible: connected, TLS 1.2 with an AEAD suite (not a `tls-legacy`
     /// version), Extended Master Secret negotiated, no renegotiation in
     /// flight, no `close_notify` sent.
+    #[cfg(test)]
     pub fn renegotiate(&mut self) -> Result<(), Error> {
         if !self.config.renegotiation.enabled || !self.renegotiation_eligible() {
             return Err(Error::InappropriateState);
@@ -1603,17 +1597,20 @@ impl<R: RngCore> ServerConnection12<R> {
     }
 
     /// Completed renegotiations on this connection.
+    #[cfg(test)]
     pub fn renegotiation_count(&self) -> u32 {
         self.reneg.completed
     }
 
     /// Whether a renegotiation handshake is in flight.
+    #[cfg(test)]
     pub fn is_renegotiating(&self) -> bool {
         self.reneg.active
     }
 
     /// Client-initiated renegotiation requests received (accepted or not;
     /// those answering our `HelloRequest` are not counted).
+    #[cfg(test)]
     pub fn peer_renegotiation_requests(&self) -> u32 {
         self.reneg.peer_requests
     }
@@ -1621,6 +1618,7 @@ impl<R: RngCore> ServerConnection12<R> {
     /// Sticky: the client exceeded
     /// [`RenegotiationPolicy::client_limit`](crate::tls::RenegotiationPolicy::client_limit)
     /// (whatever the configured action).
+    #[cfg(test)]
     pub fn renegotiation_limit_exceeded(&self) -> bool {
         self.reneg.limit_exceeded
     }
@@ -2739,7 +2737,6 @@ impl<R: RngCore> ServerConnection12<R> {
             // Ed448 with the empty context. The signature is the raw octet
             // string, 64 / 114 bytes.
             ServerKey::Ed25519(k) => k.sign(&to_sign).to_bytes().to_vec(),
-            ServerKey::Ed448(k) => k.sign(&to_sign).to_bytes().to_vec(),
             // ML-DSA / external keys: `signature_scheme` found no scheme
             // above, so this is not reached.
             _ => return Err(Error::UnsupportedKeyType),
