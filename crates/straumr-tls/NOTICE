@@ -1,0 +1,15 @@
+Crypto, ASN.1, X.509, TLS and associated tests and fixtures adapted from
+https://github.com/KarpelesLab/purecrypto commit 965061f748f8891731e45e747e82ee3830e65556
+Copyright (c) 2026 Karpelès Lab Inc. MIT, see LICENSES/purecrypto-MIT.
+Selected modules and feature branches, renamed crate references, restricted
+TLS negotiation and added CPU test masks, root loading and I/O integration.
+
+Connector integration adapted from https://github.com/algesten/ureq
+69f5491ddb278a709a815f902ba82f0a9c448a66, src/tls/rustls.rs.
+Copyright (c) 2019 Martin Algesten. MIT, see LICENSES/ureq-MIT.
+Uses straumr-tls and the public transport API with elapsed-time accounting.
+
+Wycheproof vectors from https://github.com/C2SP/wycheproof
+Copyright Google Inc. and Wycheproof contributors, Apache-2.0
+(see LICENSES/Wycheproof-Apache-2.0). Converted by purecrypto to text.
+Each file header identifies its upstream JSON file and commit.

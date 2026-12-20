@@ -1,0 +1,19 @@
+[package]
+name = "straumr-tls"
+description = "Pure-Rust TLS 1.2 and 1.3 with X.509 path validation and a sans-IO core."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["client", "server", "webpki-roots"]
+client = []
+server = []
+ureq = ["client", "dep:ureq"]
+webpki-roots = ["dep:webpki-root-certs"]
+native-roots = []
+
+[dependencies]
+ureq = {version = "3.6", optional = true, default-features = false}
+webpki-root-certs = {version = "1", optional = true}
