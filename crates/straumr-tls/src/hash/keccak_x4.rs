@@ -41,8 +41,7 @@ pub(crate) fn keccak_p_x8(state: &mut [u64; MAX_STATE]) {
     unsafe { avx512::keccak_p_x8(state) }
 }
 
-/// The maximum rate handled by [`KeccakX4`] (SHAKE128's 168 bytes).
-pub(crate) const MAX_RATE: usize = 168;
+pub(crate) use super::keccak::MAX_RATE;
 
 /// Whether the 4-way Keccak backend is available on this CPU.
 pub(crate) fn supported() -> bool {

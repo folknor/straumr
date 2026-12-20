@@ -135,7 +135,7 @@ pub(super) fn keccak_p(a: &mut [u64; 25]) {
 }
 
 /// The maximum supported rate (SHAKE128), bounding the absorb buffer.
-const MAX_RATE: usize = 168;
+pub(crate) const MAX_RATE: usize = 168;
 
 /// A Keccak sponge supporting absorption then (incremental) squeezing.
 #[derive(Clone)]

@@ -97,8 +97,7 @@ as live (tls-crypto: "the largest finding"):
   `embedded-roots` and `cacrt`'s blocklist, none of which exist;
   `RootCertStore::native` documented as "The installed Linux system store
   alone" (`roots.rs:22`) while `load` also serves BSDs and macOS.
-- Stale numbers (tls-crypto A5): `ec/curves.rs:159-160` "the four curves",
-  CPU.md "79 attributes / 298 unsafe blocks in 23 files" and "17,893 cases in 81
+- Stale numbers (tls-crypto A5): CPU.md "79 attributes / 298 unsafe blocks in 23 files" and "17,893 cases in 81
   files", `kdf/pbes2.rs:112,116-117,163` restating `10_000`/`10_000_000`/
   `600_000`. Reword per the house rule; not enforceable beyond deleting.
 
@@ -170,8 +169,7 @@ Reported by: tls-crypto (B5, B6, B7).
 - P-256 `b`, `Gx`, `Gy`, `n` in `ec/curves.rs:37-43` and `ec/p256.rs:22-37`;
   tests compare the generator but not `b` or `n`. Fix: `p256.rs` reads
   `CurveId::P256.params()`.
-- `MAX_RATE = 168` in `hash/keccak.rs:134` and `hash/keccak_x4.rs:37`;
-  `MAX_LIMBS = 9` in `ec/weierstrass.rs:27` and `bignum/safegcd.rs:89`;
+- `MAX_LIMBS = 9` in `ec/weierstrass.rs:27` and `bignum/safegcd.rs:89`;
   `ec/boxed.rs:650` `MAX_ORDER_LEN = 66` and the 72-byte buffer in
   `ec/mod.rs:47`; the `O_CLOEXEC` per-OS table twice (`rng/mod.rs:233-251`,
   `352-370`).
@@ -246,18 +244,10 @@ statement inside tests. `pbes2::try_encrypt` takes `salt_len: usize` unbounded
 Fix: `Pbes2Limits` (or `decrypt_with`) and an error carrying the observed
 count; one `limits.rs` (or `RsaPolicy` of HYG-011 plus `Pbes2Limits`).
 
-## HYG-017 - RSA blinding try-lock and other crypto shared state
+## HYG-017 - Per-thread Unix entropy file descriptors
 
-Reported by: tls-crypto (E2, E4).
-
-(The lock-stuck-on-panic defect is BUG entry "RSA blinding try-lock stays held
-after a panic".) `uses_left` and the table are written only under the lock and
-`Relaxed` is sound only because of Acquire/Release on `lock`; the
-`#[cfg(test)] set_busy` (`rsa/blinding.rs:210`) writes `lock` directly, a second
-writer bypassing the protocol. Per-thread `/dev/urandom` fd
-(`rng/mod.rs:149-153`) is one fd per thread that drew entropy, kept until thread
-exit; moot on Linux, the path on every other Unix; a process-wide
-`OnceLock<File>` is simpler and bounded.
+The fallback in `rng/mod.rs` retains one `/dev/urandom` fd per thread that
+draws entropy. A process-wide `OnceLock<File>` would bound the descriptor count.
 
 ## HYG-018 - RSA blinding still reaches ambient entropy
 
@@ -620,8 +610,7 @@ against upstream head but cannot fail offline.
 
 Decide how to organize the test-only bignum inverse and prime routines,
 RSA prime generation and PSS, ECDH, and their helpers. Keep their independent
-verification coverage. Describe PBES2's `KdfChoice` in terms of the KDFs it
-actually represents. Review whether Wycheproof parser failures need the
+verification coverage. Review whether Wycheproof parser failures need the
 entire test-vector record.
 
 ## HYG-041 - CPU dispatch assumes a baseline x86-64 build, unchecked

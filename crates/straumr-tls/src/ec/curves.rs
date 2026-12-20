@@ -156,8 +156,7 @@ macro_rules! curve_params {
     };
 }
 
-// The limb count covers the wider of `p` and `n` (the four curves whose
-// order outgrows the field by a bit still round to the field's limb count).
+// Each limb count covers both the field modulus and the group order.
 curve_params!(P256Params, P256_ENGINE, CurveId::P256, 4);
 curve_params!(P384Params, P384_ENGINE, CurveId::P384, 6);
 curve_params!(P521Params, P521_ENGINE, CurveId::P521, 9);

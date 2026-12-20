@@ -3858,12 +3858,17 @@ stHJrkevmapsUcI1zWxYKH/5C4VKRT7+Tk4P1cVTH8GmOuJQdXAMP6sCAwEAAQ==
         let left = key.blind_cache.uses_left();
         assert!(left > 0 && left < REFRESH_INTERVAL);
 
-        key.blind_cache.set_busy(true);
+        let guard = key.blind_cache.try_lock().expect("cache available");
         assert_eq!(key.sign_pkcs1v15::<Sha256>(b"cache").unwrap(), sig0);
         assert_eq!(key.blind_cache.uses_left(), left, "busy cache untouched");
-        key.blind_cache.set_busy(false);
+        drop(guard);
 
         let clone = key.clone();
+        let refresh = std::panic::catch_unwind(|| {
+            clone.blind_cache.take(&clone.mont, 0, || panic!("refresh"));
+        });
+        assert!(refresh.is_err());
+        assert!(clone.blind_cache.try_lock().is_some());
         assert_eq!(clone.blind_cache.uses_left(), 0);
         assert_eq!(clone.sign_pkcs1v15::<Sha256>(b"cache").unwrap(), sig0);
     }

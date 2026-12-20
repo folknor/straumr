@@ -250,16 +250,6 @@ long ALPN lists, many external PSKs, a large resumption ticket or long
 `Connection::client`. `conn/client12.rs:911` `.expect("ClientHello encodes")` is
 the same class. Should be `Result`.
 
-## BUG-023 - RSA blinding try-lock stays held after a panic
-
-Reported by: tls-crypto (E1).
-
-`rsa/blinding.rs:140-149`: if `refresh()` or a `mont_*` call panics while held,
-`lock` stays `true` for good and every later operation on that key silently
-takes the stateless path (correct, about 20% slower, invisible); the release
-`store(false)` is not in a drop guard. Fix: a guard whose `Drop` releases it,
-the only way to get `&mut` access.
-
 ## BUG-024 - KDE proxy settings mis-join IPv6 hosts and ports
 
 Reported by: proxy (1.3).

@@ -141,16 +141,15 @@ impl BlindingCache {
         if mont.limbs() != self.limbs {
             return None;
         }
-        if self
-            .lock
+        let _guard = self.try_lock()?;
+        self.take_locked(mont, t, refresh)
+    }
+
+    pub(super) fn try_lock(&self) -> Option<BlindingLock<'_>> {
+        self.lock
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            return None;
-        }
-        let out = self.take_locked(mont, t, refresh);
-        self.lock.store(false, Ordering::Release);
-        out
+            .ok()?;
+        Some(BlindingLock { cache: self })
     }
 
     fn take_locked(
@@ -207,14 +206,19 @@ impl BlindingCache {
     }
 }
 
+pub(super) struct BlindingLock<'a> {
+    cache: &'a BlindingCache,
+}
+
+impl Drop for BlindingLock<'_> {
+    fn drop(&mut self) {
+        self.cache.lock.store(false, Ordering::Release);
+    }
+}
+
 // Used only by the `boxed` tests, which share their `der` gate.
 #[cfg(test)]
 impl BlindingCache {
-    /// Holds (or releases) the try-lock, as a concurrent user would.
-    pub(super) fn set_busy(&self, busy: bool) {
-        self.lock.store(busy, Ordering::SeqCst);
-    }
-
     /// Operations left before the next refresh (0: empty).
     pub(super) fn uses_left(&self) -> u32 {
         self.uses_left.load(Ordering::SeqCst)

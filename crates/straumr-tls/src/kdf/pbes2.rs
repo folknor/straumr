@@ -48,14 +48,10 @@ use crate::hash::{Sha256, Sha512};
 use crate::kdf::pbkdf2;
 use crate::rng::RngCore;
 
-/// Choice of key-derivation function for the outer envelope. Today
-/// PBKDF2 with one of the listed PRFs is the only KDF supported; the
-/// enum exists so scrypt (RFC 7914) can be added later without an API
-/// break.
+/// PBKDF2 pseudorandom function and iteration count for the outer envelope.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum KdfChoice {
-    /// PBKDF2 with HMAC-SHA-256. Default iteration count: 600_000
-    /// (matching OWASP 2023 guidance - bump as compute scales).
+    /// PBKDF2 with HMAC-SHA-256, used by default in [`Pbes2Params`].
     Pbkdf2HmacSha256 {
         /// Iteration count fed to PBKDF2.
         iterations: u32,
