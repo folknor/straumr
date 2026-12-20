@@ -91,7 +91,9 @@ error becomes a 500, or the right 4xx if the request body was at fault, and a
 logging layer finds it in `Reply::error()`.
 
 `tcp`, `tls`, `unix` and `bind_unix` each add a listener, as many as you want.
-They share the connection limit and the shutdown. When the limit is reached,
+They share the connection limit and the shutdown. A request's `info.listener`
+says which one it came in on, counting from zero in the order they were added,
+so that each listener can trust its own forwarding header. When the limit is reached,
 idle keep-alive connections make room for new peers. `shutdown()` lets requests
 in progress finish within `drain_timeout`, `abort()` does not wait.
 
@@ -122,7 +124,8 @@ With `tokio`, the same `App` runs on tasks. `route` takes async handlers.
 Blocking handlers work here too, on worker threads, and `route` works on the
 blocking server for futures that need no Tokio. The second argument stops the
 server when it completes, and active requests then get `drain_timeout` to
-finish.
+finish. A Tokio `Server` serves one listener; give each its own
+`Server::listener` number to tell them apart in `info.listener`.
 
 ```rust,no_run
 use straumr_server::{Response, web::{App, runtime::Server}};

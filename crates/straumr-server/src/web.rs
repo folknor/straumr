@@ -253,6 +253,11 @@ pub enum Peer {
 pub struct ContextInfo {
     pub peer: Peer,
     pub id: u64,
+    /// Which listener the connection came in on, so that each can have its
+    /// own trust, such as which forwarding header to believe. On
+    /// [`blocking::Server`] it counts the listeners in the order they were
+    /// added, from zero. On the Tokio server it is `Server::listener`.
+    pub listener: usize,
     #[cfg(feature = "tokio")]
     pub shutdown: Option<tokio::sync::watch::Receiver<bool>>,
     /// Set by [`blocking::Server`].

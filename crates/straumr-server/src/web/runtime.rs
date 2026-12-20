@@ -205,6 +205,9 @@ pub struct Server {
     pub admission_timeout: Duration,
     pub handshake_timeout: Duration,
     pub drain_timeout: Duration,
+    /// Reported as [`ContextInfo::listener`], to tell apart several servers
+    /// that share an `App`, one per listener.
+    pub listener: usize,
 }
 impl Server {
     pub fn new(app: App) -> Self {
@@ -216,6 +219,7 @@ impl Server {
             admission_timeout: Duration::from_secs(5),
             handshake_timeout: Duration::from_secs(10),
             drain_timeout: Duration::from_secs(30),
+            listener: 0,
         }
     }
     pub async fn tcp(
@@ -420,6 +424,7 @@ impl Server {
             let info = ContextInfo {
                 peer,
                 id,
+                listener: self.listener,
                 shutdown: Some(rx.clone()),
                 ..ContextInfo::default()
             };

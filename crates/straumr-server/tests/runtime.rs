@@ -165,10 +165,17 @@ async fn unix_listener() {
     let mut app = App::default();
     app.route("GET", "/", 0, |r| async move {
         assert!(matches!(r.info.peer, Peer::Unix));
+        assert_eq!(r.info.listener, 7);
         Response::new(204).close().into()
     });
     let (tx, rx) = oneshot::channel();
-    let task = tokio::spawn(local.serve(Server::new(app), async { rx.await.unwrap() }));
+    let task = tokio::spawn(local.serve(
+        Server {
+            listener: 7,
+            ..Server::new(app)
+        },
+        async { rx.await.unwrap() },
+    ));
     let mut s = tokio::net::UnixStream::connect(&path).await.unwrap();
     s.write_all(GET).await.unwrap();
     let mut out = String::new();

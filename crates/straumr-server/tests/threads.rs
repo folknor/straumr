@@ -150,7 +150,10 @@ fn several_listeners_share_one_server() {
             Peer::Unix => "unix".into(),
             Peer::InProcess => unreachable!(),
         };
-        Response::text(200, &format!("{peer} {}", req.info.id))
+        Response::text(
+            200,
+            &format!("{peer} {} {}", req.info.id, req.info.listener),
+        )
     });
     let second = TcpListener::bind("127.0.0.1:0").unwrap();
     let other = second.local_addr().unwrap();
@@ -159,10 +162,17 @@ fn several_listeners_share_one_server() {
     let path = format!("threads-{}.sock", std::process::id());
     #[cfg(unix)]
     let server = server.bind_unix(&path).unwrap();
+    // Listeners count from zero in the order they were added, and
+    // `Running::start` adds the last one.
+    let last = if cfg!(unix) { 2 } else { 1 };
     let mut server = Running::start(server);
-    assert!(server.ask(&get("/")).ends_with("127.0.0.1 1"));
+    assert!(
+        server
+            .ask(&get("/"))
+            .ends_with(&format!("127.0.0.1 1 {last}"))
+    );
     let first = std::mem::replace(&mut server.addr, other);
-    assert!(server.ask(&get("/")).ends_with("127.0.0.1 2"));
+    assert!(server.ask(&get("/")).ends_with("127.0.0.1 2 0"));
     #[cfg(unix)]
     {
         let mut peer = std::os::unix::net::UnixStream::connect(&path).unwrap();
@@ -170,7 +180,7 @@ fn several_listeners_share_one_server() {
         peer.shutdown(Shutdown::Write).unwrap();
         let mut out = String::new();
         peer.read_to_string(&mut out).unwrap();
-        assert!(out.ends_with("unix 3"), "{out}");
+        assert!(out.ends_with("unix 3 1"), "{out}");
     }
     server.finish();
     assert!(TcpStream::connect(first).is_err());

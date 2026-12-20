@@ -255,6 +255,7 @@ impl Worker {
         let info = ContextInfo {
             peer: origin.peer.map_or(Peer::Unix, Peer::Tcp),
             id: slot.id,
+            listener: origin.source,
             #[cfg(feature = "tokio")]
             shutdown: None,
             stop: Some(self.stop.clone()),
