@@ -140,9 +140,9 @@ pbkdf2_tests! {
 
 // ---- PBES2 -------------------------------------------------------------
 //
-// The `PbeTest` vectors are the bare RFC 8018 §6.2 scheme — PBKDF2-HMAC-H
+// The `PbeTest` vectors are the bare RFC 8018 §6.2 scheme - PBKDF2-HMAC-H
 // derives the AES key, AES-CBC with PKCS#7 padding encrypts `msg` under
-// `iv` — not a PKCS#8 `EncryptedPrivateKeyInfo`. They are checked as that
+// `iv` - not a PKCS#8 `EncryptedPrivateKeyInfo`. They are checked as that
 // composition through the public `try_pbkdf2` + `Cbc` API in both
 // directions. The crate's PKCS#8 wrapper (`kdf::pbes2::decrypt`) cannot
 // accept any of them: every case uses 4096 iterations and the wrapper's
