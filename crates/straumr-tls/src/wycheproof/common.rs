@@ -138,6 +138,16 @@ pub struct TestFile {
     pub groups: Vec<Group>,
 }
 
+impl TestFile {
+    /// Select cases after the loader has checked the complete file's count.
+    pub fn select(mut self, mut keep: impl FnMut(&Fields) -> bool) -> Self {
+        for group in &mut self.groups {
+            group.tests.retain(&mut keep);
+        }
+        self
+    }
+}
+
 /// Where the converted vectors live.
 pub fn vector_path(name: &str) -> PathBuf {
     PathBuf::from(

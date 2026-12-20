@@ -6,7 +6,9 @@
 //! The Wycheproof EdDSA groups carry only the public key, so the signing
 //! path is not pinned here (the crate's own RFC 8032 unit tests do that).
 
-use super::common::{Expected, Fields, Outcome, check, check_eq, load, outcome_of, run_with};
+use super::common::{
+    Expected, Fields, Outcome, TestFile, check, check_eq, load, outcome_of, run_with,
+};
 use crate::bignum::BoxedUint;
 use crate::ec::{
     BoxedEcdhPrivateKey, BoxedEcdsaPublicKey, CurveId, Ed25519PublicKey, Ed25519Signature,
@@ -67,12 +69,14 @@ fn ecdh_strict(_: &Fields, case: &Fields) -> Option<Expected> {
     }
 }
 
-/// One test per curve, so the curves run in parallel.
+/// Run curves in parallel and split the slow P-521 files by case ID parity.
 macro_rules! per_curve {
-    ($run:ident: $($test:ident => $name:literal),* $(,)?) => {$(
+    ($run:ident: $($test:ident => $name:literal $(, $shard:literal)?);* $(;)?) => {$(
         #[test]
         fn $test() {
-            $run($name);
+            let file = load($name);
+            $(let file = file.select(|case| case.tc_id() % 2 == $shard);)?
+            $run(&file);
         }
     )*};
 }
@@ -81,48 +85,42 @@ macro_rules! per_curve {
 // `ecdh_<curve>.txt` file. A key on another curve (`WrongCurve`) parses but
 // is not a peer key for this one; `diffie_hellman` would refuse it too.
 per_curve! {ecdh_spki:
-    ecdh_spki_secp256r1 => "secp256r1",
-    ecdh_spki_secp384r1 => "secp384r1",
-    ecdh_spki_secp521r1 => "secp521r1",
+    ecdh_spki_secp256r1 => "ecdh_secp256r1";
+    ecdh_spki_secp384r1 => "ecdh_secp384r1";
+    ecdh_spki_secp521r1_even => "ecdh_secp521r1", 0;
+    ecdh_spki_secp521r1_odd => "ecdh_secp521r1", 1;
 }
 
-fn ecdh_spki(name: &str) {
-    run_with(
-        &load(&format!("ecdh_{name}")),
-        ecdh_strict,
-        |group, case| {
-            let curve = curve_id(group.str("curve")).expect("supported curve");
-            ecdh_case(
-                curve,
-                case,
-                |curve, der| match AnyPublicKey::from_spki_der(der) {
-                    Ok(AnyPublicKey::Ecdsa(k)) if k.curve() == curve => Some(k),
-                    _ => None,
-                },
-            )
-        },
-    );
+fn ecdh_spki(file: &TestFile) {
+    run_with(file, ecdh_strict, |group, case| {
+        let curve = curve_id(group.str("curve")).expect("supported curve");
+        ecdh_case(
+            curve,
+            case,
+            |curve, der| match AnyPublicKey::from_spki_der(der) {
+                Ok(AnyPublicKey::Ecdsa(k)) if k.curve() == curve => Some(k),
+                _ => None,
+            },
+        )
+    });
 }
 
 // Raw SEC1 peer points (uncompressed and compressed). The secp224r1 file's
 // compressed point is the `p ≡ 1 (mod 4)` Tonelli-Shanks decompression.
 per_curve! {ecdh_ecpoint:
-    ecdh_ecpoint_secp256r1 => "secp256r1",
-    ecdh_ecpoint_secp384r1 => "secp384r1",
-    ecdh_ecpoint_secp521r1 => "secp521r1",
+    ecdh_ecpoint_secp256r1 => "ecdh_secp256r1_ecpoint";
+    ecdh_ecpoint_secp384r1 => "ecdh_secp384r1_ecpoint";
+    ecdh_ecpoint_secp521r1_even => "ecdh_secp521r1_ecpoint", 0;
+    ecdh_ecpoint_secp521r1_odd => "ecdh_secp521r1_ecpoint", 1;
 }
 
-fn ecdh_ecpoint(name: &str) {
-    run_with(
-        &load(&format!("ecdh_{name}_ecpoint")),
-        ecdh_strict,
-        |group, case| {
-            let curve = curve_id(group.str("curve")).expect("supported curve");
-            ecdh_case(curve, case, |curve, sec1| {
-                BoxedEcdsaPublicKey::from_sec1(curve, sec1).ok()
-            })
-        },
-    );
+fn ecdh_ecpoint(file: &TestFile) {
+    run_with(file, ecdh_strict, |group, case| {
+        let curve = curve_id(group.str("curve")).expect("supported curve");
+        ecdh_case(curve, case, |curve, sec1| {
+            BoxedEcdsaPublicKey::from_sec1(curve, sec1).ok()
+        })
+    });
 }
 
 // ---------------------------------------------------------------------------

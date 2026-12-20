@@ -1,4 +1,4 @@
-use super::common::{Fields, Outcome, check, check_eq};
+use super::common::{Fields, Outcome, check, check_eq, load, run};
 use crate::{
     cipher::{Aes128, Aes256, BlockCipher, Cbc},
     hash::{Digest, Hmac, Sha1, Sha3_256, Sha3_512, Sha256, Sha384, Sha512},
@@ -110,6 +110,23 @@ fn pbkdf2_case<D: Digest>(case: &Fields) -> Outcome {
     }
 }
 
+#[test]
+fn pbkdf2_hmacsha1() {
+    pbkdf2_hmacsha1_cases(false);
+}
+
+#[test]
+fn pbkdf2_hmacsha1_large_iteration_count() {
+    pbkdf2_hmacsha1_cases(true);
+}
+
+fn pbkdf2_hmacsha1_cases(large: bool) {
+    // The RFC 6070 long chain is one serial case. Run it separately so
+    // the remaining cases can finish independently.
+    let file = load("pbkdf2_hmacsha1").select(|case| case.has_flag("LargeIterationCount") == large);
+    run(&file, |_, case| pbkdf2_case::<Sha1>(case));
+}
+
 macro_rules! pbkdf2_tests {
     ($($test:ident => $digest:ty),* $(,)?) => {$(
         #[test]
@@ -120,7 +137,6 @@ macro_rules! pbkdf2_tests {
 }
 
 pbkdf2_tests! {
-    pbkdf2_hmacsha1 => Sha1,
     pbkdf2_hmacsha256 => Sha256,
     pbkdf2_hmacsha384 => Sha384,
     pbkdf2_hmacsha512 => Sha512,
