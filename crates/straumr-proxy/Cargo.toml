@@ -10,9 +10,9 @@ repository.workspace = true
 [features]
 default = ["http", "webpki-roots"]
 # The straumr-http Connector.
-http = ["dep:straumr-http"]
+http = ["straumr-http/client"]
 # Dial on tokio sockets. The caller's runtime needs IO enabled.
-tokio = ["dep:tokio", "dep:tokio-util", "straumr-http?/tokio"]
+tokio = ["dep:tokio", "straumr-http/tokio"]
 # Run PAC scripts with the Boa engine. Windows and macOS run them natively.
 pac = ["http", "dep:boa_engine"]
 webpki-roots = ["straumr-tls/webpki-roots"]
@@ -20,19 +20,16 @@ native-roots = ["straumr-tls/native-roots"]
 
 [dependencies]
 straumr-tls = { path = "../straumr-tls", version = "0.1.0", default-features = false, features = ["client"] }
-straumr-http = { path = "../straumr-http", version = "0.1.0", optional = true }
+straumr-http = { path = "../straumr-http", version = "0.1.0", default-features = false }
 async-io = "2"
 async-lock = "3"
-async-net = "2"
 blocking = "1"
 futures-lite = "2"
-socket2 = "0.6"
 url = "2"
 http = "1"
 percent-encoding = "2"
 base64 = "0.23"
 tokio = { version = "1", optional = true, features = ["net"] }
-tokio-util = { version = "0.7", optional = true, features = ["compat"] }
 boa_engine = { version = "0.22", optional = true, default-features = false }
 
 [target.'cfg(windows)'.dependencies]

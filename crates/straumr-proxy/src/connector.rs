@@ -4,7 +4,7 @@ use crate::{
     TlsPolicy,
     logins::{Logins, Permit},
     proxy::bare,
-    socket::{Reactor, Socket, dial, resolve},
+    socket::{Driver, Socket, dial, resolve},
     tls::{TlsStream, is_certificate_error},
 };
 use futures_lite::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, future};
@@ -59,6 +59,27 @@ impl Default for ProxyConnector {
     }
 }
 
+pub(crate) struct Plan {
+    pub end: Instant,
+    pub full_budget: bool,
+    pub forward: bool,
+}
+impl Plan {
+    fn tunnel(end: Instant) -> Self {
+        Self {
+            end,
+            full_budget: true,
+            forward: false,
+        }
+    }
+}
+#[cfg_attr(not(feature = "http"), allow(dead_code))]
+pub(crate) struct Forward {
+    pub auth: Option<http::HeaderValue>,
+    pub permit: Option<Permit>,
+}
+type Opened = (Tunnel, Option<Forward>);
+
 /// How far an attempt came. It outlives the attempt when time runs out.
 #[derive(Default)]
 struct Progress {
@@ -98,9 +119,7 @@ impl ProxyConnector {
         }
     }
     /// For everything from the lookup to the open stream, 9 seconds by
-    /// default. Routes that remain share what is left of it. Keep it below
-    /// the connect timeout of an HTTP client on top, or that client gives up
-    /// before the second route has its turn.
+    /// default. Routes share the time remaining under this and the HTTP deadline.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -165,8 +184,15 @@ impl ProxyConnector {
         let end = Instant::now() + self.timeout;
         self.report(
             target,
-            self.open(target, None, Reactor::AsyncIo, self.keepalive, end)
-                .await,
+            self.open(
+                target,
+                None,
+                Driver::Blocking,
+                self.keepalive,
+                Plan::tunnel(end),
+            )
+            .await
+            .map(|(t, _)| t),
         )
     }
     /// The same on sockets of the tokio runtime this is called in.
@@ -175,8 +201,15 @@ impl ProxyConnector {
         let end = Instant::now() + self.timeout;
         self.report(
             target,
-            self.open(target, None, Reactor::Tokio, self.keepalive, end)
-                .await,
+            self.open(
+                target,
+                None,
+                Driver::Tokio,
+                self.keepalive,
+                Plan::tunnel(end),
+            )
+            .await
+            .map(|(t, _)| t),
         )
     }
     /// The same for blocking code. The socket has no timeouts set.
@@ -205,10 +238,11 @@ impl ProxyConnector {
         &self,
         target: &Target,
         address: Option<SocketAddr>,
-        reactor: Reactor,
+        reactor: Driver,
         keepalive: Option<Duration>,
-        end: Instant,
-    ) -> Result<Tunnel> {
+        plan: Plan,
+    ) -> Result<Opened> {
+        let end = plan.end;
         let routes = until(end, self.lookup(target)).await?;
         let routes = self.order(routes);
         let asked = match address {
@@ -228,9 +262,11 @@ impl ProxyConnector {
             let error = match &route {
                 Route::Direct => {
                     let attempt = async {
-                        let list = resolve(&bare(&asked.host), asked.port).await?;
-                        let socket = dial(list, reactor, keepalive).await?;
-                        Ok(Tunnel(Inner::Tcp(socket)))
+                        let list = resolve(&bare(&asked.host), asked.port)
+                            .await
+                            .map_err(Error::Dial)?;
+                        let socket = dial(list, reactor, keepalive).await.map_err(Error::Dial)?;
+                        Ok((Tunnel(Inner::Tcp(socket)), None))
                     };
                     match until(share, attempt).await {
                         Ok(tunnel) => return Ok(tunnel),
@@ -239,7 +275,37 @@ impl ProxyConnector {
                 }
                 Route::Proxy(proxy) => {
                     let seen = Progress::default();
-                    let attempt = self.attempt(proxy, &asked, reactor, keepalive, &seen);
+                    let attempt = async {
+                        if plan.forward
+                            && matches!(proxy.scheme, crate::Scheme::Http | crate::Scheme::Https)
+                            && !self
+                                .provider
+                                .as_ref()
+                                .is_some_and(|provider| provider.wants(proxy))
+                            && proxy
+                                .headers
+                                .iter()
+                                .all(|(name, _)| name == http::header::PROXY_AUTHORIZATION)
+                        {
+                            if proxy.headers.len() > 1 {
+                                return Err(Error::Invalid("duplicate proxy authorization"));
+                            }
+                            let (auth, permit) = match proxy.headers.first() {
+                                Some((_, header)) => (Some(header.clone()), None),
+                                None => (
+                                    proxy.basic_authorization()?,
+                                    self.shared.logins.admit(proxy).await?,
+                                ),
+                            };
+                            seen.contacted.store(true, Relaxed);
+                            let io = self.reach(proxy, reactor, keepalive, &seen).await?;
+                            Ok((io, Some(Forward { auth, permit })))
+                        } else {
+                            self.attempt(proxy, &asked, reactor, keepalive, &seen)
+                                .await
+                                .map(|io| (io, None))
+                        }
+                    };
                     let e = match until(share, attempt).await {
                         Ok(tunnel) => {
                             self.down().remove(&proxy.to_string());
@@ -252,7 +318,11 @@ impl ProxyConnector {
                         Error::ProxyTls { certificate, .. } => !certificate,
                         _ => false,
                     };
-                    if silent && seen.contacted.load(Relaxed) && !seen.connected.load(Relaxed) {
+                    if silent
+                        && seen.contacted.load(Relaxed)
+                        && !seen.connected.load(Relaxed)
+                        && (plan.full_budget || !matches!(e, Error::Timeout))
+                    {
                         self.down().insert(proxy.to_string(), Instant::now());
                     }
                     if !silent || seen.answered.load(Relaxed) {
@@ -293,14 +363,15 @@ impl ProxyConnector {
         &self,
         proxy: &Proxy,
         target: &Target,
-        reactor: Reactor,
+        reactor: Driver,
         keepalive: Option<Duration>,
         seen: &Progress,
     ) -> Result<Tunnel> {
         let targets = if proxy.scheme.resolves_locally() && target.ip().is_none() {
             let v4 = proxy.scheme == crate::Scheme::Socks4;
             let list: Vec<_> = resolve(&bare(&target.host), target.port)
-                .await?
+                .await
+                .map_err(Error::Dial)?
                 .into_iter()
                 .filter(|a| a.is_ipv4() || !v4)
                 .take(4)
@@ -353,13 +424,13 @@ impl ProxyConnector {
     async fn reach(
         &self,
         proxy: &Proxy,
-        reactor: Reactor,
+        reactor: Driver,
         keepalive: Option<Duration>,
         seen: &Progress,
     ) -> Result<Tunnel> {
         let host = bare(&proxy.host);
-        let list = resolve(&host, proxy.port).await?;
-        let socket = dial(list, reactor, keepalive).await?;
+        let list = resolve(&host, proxy.port).await.map_err(Error::Dial)?;
+        let socket = dial(list, reactor, keepalive).await.map_err(Error::Dial)?;
         if proxy.scheme != crate::Scheme::Https {
             return Ok(Tunnel(Inner::Tcp(socket)));
         }

@@ -17,13 +17,8 @@ pub struct Target {
     pub protocol: Protocol,
     pub keepalive: Option<Duration>,
     pub driver: Driver,
-}
-#[derive(Clone, Copy, Default)]
-pub enum Driver {
-    #[default]
-    Blocking,
-    #[cfg(feature = "tokio")]
-    Tokio,
+    /// Absolute budget shared by resolution, every route and both TLS layers.
+    pub deadline: Instant,
 }
 impl Target {
     pub fn authority(&self) -> &str {
@@ -32,7 +27,14 @@ impl Target {
 }
 pub trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
+/// A single forward exchange. Credentials stay outside the origin request.
+pub trait ForwardProxy: Send {
+    fn authorization(&self) -> Option<&HeaderValue>;
+    fn before_write(&mut self) -> Result<()>;
+    fn response(&mut self, status: StatusCode) -> Result<()>;
+}
 pub struct Transport {
+    pub forward: Option<Box<dyn ForwardProxy>>,
     pub io: Box<dyn Duplex>,
     pub protocol: Protocol,
 }
@@ -41,9 +43,14 @@ pub type Connect = Pin<Box<dyn Future<Output = Result<Transport>> + Send>>;
 /// host even if the physical address is overridden. Proxy setup, including
 /// any CONNECT negotiation, finishes before returning.
 pub trait Connector: Send + Sync {
+    /// Separate origin pool entries when a route can depend on the path.
+    fn path_dependent(&self, _url: &Url) -> bool {
+        false
+    }
     fn connect(&self, target: Target) -> Connect;
 }
 
+/// Plain TCP only.
 pub struct Tcp;
 impl Connector for Tcp {
     fn connect(&self, target: Target) -> Connect {
@@ -51,42 +58,82 @@ impl Connector for Tcp {
             if target.url.scheme() != "http" {
                 return Err(Error::Connect);
             }
-            let addr = target.address.map(|a| a.to_string()).unwrap_or_else(|| {
-                format!(
-                    "{}:{}",
-                    target.url.host_str().unwrap_or_default(),
-                    target.url.port_or_known_default().unwrap_or(80)
-                )
-            });
-            let keep = |socket: socket2::SockRef<'_>| -> io::Result<()> {
-                socket.set_tcp_nodelay(true)?;
-                if let Some(t) = target.keepalive {
-                    socket.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(t))?;
-                }
-                Ok(())
-            };
-            let io: Box<dyn Duplex> = match target.driver {
-                Driver::Blocking => {
-                    let stream = async_net::TcpStream::connect(addr)
-                        .await
-                        .map_err(|_| Error::Connect)?;
-                    keep((&stream).into()).map_err(|_| Error::Connect)?;
-                    Box::new(stream)
-                }
-                #[cfg(feature = "tokio")]
-                Driver::Tokio => {
-                    use tokio_util::compat::TokioAsyncReadCompatExt;
-                    let stream = tokio::net::TcpStream::connect(addr)
-                        .await
-                        .map_err(|_| Error::Connect)?;
-                    keep((&stream).into()).map_err(|_| Error::Connect)?;
-                    Box::new(stream.compat())
-                }
-            };
-            Ok(Transport {
-                io,
-                protocol: target.protocol,
-            })
+            let io = target.dial().await?;
+            Ok(Transport::origin(io, target.protocol))
         })
+    }
+}
+
+/// Direct HTTP and authenticated HTTPS, without proxy discovery.
+#[derive(Default, Clone)]
+pub struct Direct(pub TlsPolicy);
+impl Connector for Direct {
+    fn connect(&self, target: Target) -> Connect {
+        let tls = self.0.clone();
+        Box::pin(async move {
+            let io = target.dial().await?;
+            target.origin(io, &tls).await.map_err(|_| Error::OriginTls)
+        })
+    }
+}
+impl Transport {
+    pub fn origin(io: impl Duplex + 'static, protocol: Protocol) -> Self {
+        Self {
+            io: Box::new(io),
+            protocol,
+            forward: None,
+        }
+    }
+}
+impl Target {
+    fn host(&self) -> &str {
+        self.url
+            .host_str()
+            .unwrap_or_default()
+            .trim_matches(['[', ']'])
+    }
+    async fn dial(&self) -> Result<socket::Socket> {
+        let list = match self.address {
+            Some(addr) => vec![addr],
+            None => socket::resolve(
+                self.host(),
+                self.url.port_or_known_default().ok_or(Error::Invalid)?,
+            )
+            .await
+            .map_err(|_| Error::Connect)?,
+        };
+        socket::dial(list, self.driver, self.keepalive)
+            .await
+            .map_err(|_| Error::Connect)
+    }
+    /// Apply the same origin authentication and ALPN to direct and tunneled IO.
+    pub async fn origin(
+        &self,
+        io: impl Duplex + 'static,
+        policy: &TlsPolicy,
+    ) -> io::Result<Transport> {
+        match self.url.scheme() {
+            "http" => return Ok(Transport::origin(io, self.protocol)),
+            "https" => {}
+            _ => return Err(io::ErrorKind::InvalidInput.into()),
+        }
+        let offer: &[&[u8]] = match self.protocol {
+            Protocol::Http1 => &[b"http/1.1"],
+            Protocol::Http2 => &[b"h2", b"http/1.1"],
+        };
+        let tls = policy
+            .connect(
+                io,
+                self.host(),
+                offer,
+                &std::sync::atomic::AtomicBool::default(),
+            )
+            .await?;
+        let protocol = match tls.protocol() {
+            Some(b"h2") => Protocol::Http2,
+            Some(b"http/1.1") | None => Protocol::Http1,
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        Ok(Transport::origin(tls, protocol))
     }
 }

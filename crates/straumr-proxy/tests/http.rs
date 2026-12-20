@@ -100,7 +100,10 @@ fn errors_hold_no_secrets() {
         .unwrap()
         .push(format!("{error:?} {error} {target:?}"));
     let e = client(connector).send(Request::get("https://o.x/secret?token").unwrap());
-    assert!(matches!(e.err(), Some(straumr_http::Error::Connect)));
+    assert!(matches!(
+        e.err(),
+        Some(straumr_http::Error::ProxyAuthenticationRejected)
+    ));
     let seen = seen.lock().unwrap();
     assert!(seen.len() >= 3 && seen[0].contains("refused the credentials"));
     for text in seen.iter() {
@@ -266,4 +269,228 @@ mod pac {
                 .is_err()
         );
     }
+}
+
+fn forward(routes: ProxyConnector) -> BlockingClient {
+    BlockingClient::new(Config {
+        connector: Arc::new(HttpConnector::new(routes).forward_http()),
+        ..Config::default()
+    })
+}
+
+#[test]
+fn forward_absolute_form_and_redirect_isolation() {
+    use std::io::Write;
+    let (origin, seen) = http_origin();
+    let log = Log::default();
+    let requests = log.clone();
+    let proxy = serve(move |mut s| {
+        requests.lock().unwrap().push(head(&mut s));
+        write!(
+            s,
+            "HTTP/1.1 302 Found\r\nLocation: http://{origin}/target\r\nContent-Length: 0\r\n\r\n"
+        )
+        .unwrap();
+    });
+    let resolver = Resolver::explicit(&ProxyConfig {
+        all: format!("http://u:p@{proxy}"),
+        no_proxy: "127.0.0.1".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let c = forward(ProxyConnector::new(resolver));
+    let mut req = Request::get("http://example.invalid:81/path?q=one#fragment")
+        .unwrap()
+        .bearer("secret")
+        .unwrap();
+    req.redirects = Some(straumr_http::Redirect::Follow(1));
+    assert_eq!(c.send(req).unwrap().text().unwrap(), "origin");
+    assert!(contains(
+        &log,
+        "GET http://example.invalid:81/path?q=one HTTP/1.1\r\n"
+    ));
+    assert!(contains(&log, "host: example.invalid:81\r\n"));
+    assert!(contains(&log, "proxy-authorization: Basic dTpw\r\n"));
+    assert!(contains(&log, "connection: close\r\n"));
+    assert!(contains(&seen, "GET /target "));
+    assert!(!contains(&seen, "authorization"));
+}
+
+#[test]
+fn forward_407_is_terminal_and_remembered() {
+    use std::io::Write;
+    use straumr_http::Error;
+    for (login, error) in [
+        ("", Error::ProxyAuthenticationRequired),
+        ("u:p@", Error::ProxyAuthenticationRejected),
+    ] {
+        let log = Log::default();
+        let requests = log.clone();
+        let proxy = serve(move |mut s| {
+            requests.lock().unwrap().push(head(&mut s));
+            s.write_all(b"HTTP/1.1 407 Login\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        let route = ProxyConnector::new(explicit(&format!("http://{login}{proxy}")));
+        let c = forward(route.clone());
+        let send = || {
+            c.send(Request::new(straumr_http::Method::POST, "http://example.invalid/").unwrap())
+                .err()
+        };
+        assert_eq!(send(), Some(error));
+        if !login.is_empty() {
+            assert_eq!(send(), Some(error));
+            assert_eq!(log.lock().unwrap().len(), 1);
+            route.clear_refusals();
+            assert_eq!(send(), Some(error));
+            assert_eq!(log.lock().unwrap().len(), 2);
+        } else {
+            assert!(!contains(&log, "proxy-authorization"));
+            assert_eq!(log.lock().unwrap().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn direct_tls_and_tunnel_refusals_keep_their_meaning() {
+    use std::io::Write;
+    use straumr_http::Error;
+    let proxy = serve(|mut s| {
+        head(&mut s);
+        s.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").unwrap();
+    });
+    let c = forward(ProxyConnector::new(explicit(&format!("http://{proxy}"))));
+    assert_eq!(
+        c.send(Request::get("https://example.invalid/").unwrap())
+            .err(),
+        Some(Error::ProxyRefused(403))
+    );
+}
+
+#[cfg(all(feature = "pac", not(windows), not(target_os = "macos")))]
+#[test]
+fn pac_path_changes_do_not_reuse_direct_connections() {
+    let (origin, seen) = http_origin();
+    let (proxy, log) = proxy(Rules::default());
+    let script = format!(
+        "function FindProxyForURL(url,host) {{ return url.endsWith('/direct') ? 'DIRECT' : 'PROXY {proxy}'; }}"
+    );
+    let c = BlockingClient::new(Config {
+        max_connections_per_host: 1,
+        connector: Arc::new(HttpConnector::new(ProxyConnector::new(
+            Resolver::pac_script(&script),
+        ))),
+        ..Config::default()
+    });
+    for path in ["direct", "tunnel"] {
+        let r = c
+            .send(Request::get(&format!("http://{origin}/{path}")).unwrap())
+            .unwrap();
+        assert_eq!(r.text().unwrap(), "origin");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(log.lock().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "requires public Internet and trusted roots"]
+fn public_https_through_local_tunnels() {
+    use straumr_http::Protocol;
+    let (addr, log) = proxy(Rules::default());
+    for scheme in ["http", "socks5h"] {
+        for (url, protocol) in [
+            ("https://example.com/", Protocol::Http1),
+            ("https://www.cloudflare.com/", Protocol::Http2),
+        ] {
+            let connector =
+                HttpConnector::new(ProxyConnector::new(explicit(&format!("{scheme}://{addr}"))))
+                    .forward_http();
+            let c = BlockingClient::new(Config {
+                connector: Arc::new(connector),
+                protocol,
+                ..Config::default()
+            });
+            let r = c.send(Request::get(url).unwrap()).unwrap();
+            eprintln!("{scheme} {url} {:?} {}", r.protocol, r.status);
+            assert_eq!(r.protocol, protocol);
+            assert!(!r.bytes().unwrap().is_empty());
+        }
+    }
+    assert_eq!(log.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn node_forward_and_curl_through_local_routes() {
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Command, Stdio},
+    };
+    if Command::new("node").arg("--version").output().is_err()
+        || Command::new("curl").arg("--version").output().is_err()
+    {
+        return;
+    }
+    let mut node = Command::new("node")
+        .args([
+            "-e",
+            r#"
+const http = require('node:http')
+const origin = http.createServer((req,res) => {
+    res.end(req.headers['proxy-authorization'] ? 'leaked' : req.url)
+})
+origin.listen(0,'127.0.0.1',()=>{
+    const base = 'http://127.0.0.1:'+origin.address().port
+    const proxy = http.createServer((req,res)=>{
+        if(req.url !== base+'/test?q=1' || req.headers['proxy-authorization'] !== 'Basic dTpw') {
+            res.writeHead(407).end()
+            return
+        }
+        http.get(req.url,up=>up.pipe(res))
+    })
+    proxy.listen(0,'127.0.0.1',()=>console.log(base+' '+proxy.address().port))
+})
+process.stdin.resume()
+process.stdin.on('end',()=>process.exit(0))
+"#,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(node.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let (origin, port) = line.trim().split_once(' ').unwrap();
+    let url = format!("{origin}/test?q=1");
+    let (addr, log) = proxy(Rules::default());
+    for (route, tunnel) in [
+        (format!("http://u:p@127.0.0.1:{port}"), false),
+        (format!("http://{addr}"), true),
+        (format!("socks5h://{addr}"), true),
+    ] {
+        let routes = ProxyConnector::new(explicit(&route));
+        let c = if tunnel {
+            client(routes)
+        } else {
+            forward(routes)
+        };
+        let r = c.send(Request::get(&url).unwrap()).unwrap();
+        assert_eq!(r.text().unwrap(), "/test?q=1");
+        let mut curl = Command::new("curl");
+        curl.args(["-q", "-fsS", "--noproxy", "", "--proxy", &route]);
+        if tunnel && route.starts_with("http:") {
+            curl.arg("--proxytunnel");
+        }
+        let output = curl.arg(&url).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"/test?q=1");
+    }
+    drop(node.stdin.take());
+    assert!(node.wait().unwrap().success());
+    assert_eq!(log.lock().unwrap().len(), 4);
 }

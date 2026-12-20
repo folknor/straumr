@@ -40,6 +40,7 @@ pub fn reader(headers: &mut HeaderMap, source: Reader) -> Result<Reader> {
                 session: Decompressor::new(DecoderConfig::default().with_limits(limits))
                     .into_session(),
                 flush: false,
+                finished: false,
             })
         }
         _ => return Err(Error::Decode),
@@ -83,6 +84,7 @@ struct Zstd {
     input: BufReader<Reader>,
     session: mzstd::DecoderSessionOwned,
     flush: bool,
+    finished: bool,
 }
 impl AsyncRead for Zstd {
     fn poll_read(
@@ -92,6 +94,13 @@ impl AsyncRead for Zstd {
     ) -> Poll<io::Result<usize>> {
         let s = self.get_mut();
         loop {
+            if s.finished {
+                if !ready!(Pin::new(&mut s.input).poll_fill_buf(cx))?.is_empty() {
+                    return Poll::Ready(Err(io::Error::other(Error::Decode)));
+                }
+                return Poll::Ready(Ok(0));
+            }
+            let flushing = s.flush;
             let p = if s.flush {
                 s.session.flush(out)
             } else {
@@ -105,8 +114,71 @@ impl AsyncRead for Zstd {
             .map_err(|_| io::Error::other(Error::Decode))?;
             Pin::new(&mut s.input).consume(p.consumed);
             s.flush = p.status == DecoderStatus::NeedsOutput;
-            if p.produced > 0 || p.status == DecoderStatus::Finished {
+            s.finished = p.status == DecoderStatus::Finished;
+            if p.consumed == 0 && p.produced == 0 && !s.finished && flushing == s.flush {
+                return Poll::Ready(Err(io::Error::other(Error::Decode)));
+            }
+            if p.produced > 0 {
                 return Poll::Ready(Ok(p.produced));
+            }
+        }
+    }
+}
+
+/// Count encoded input independently of the expansion limit. Periodically
+/// yield even when a decoder consumes input without emitting a single byte.
+pub(super) fn bounded(source: Reader, left: u64) -> Reader {
+    Box::new(Bounded {
+        source,
+        left,
+        turns: 0,
+    })
+}
+struct Bounded {
+    source: Reader,
+    left: u64,
+    turns: u8,
+}
+impl AsyncRead for Bounded {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        let s = self.get_mut();
+        if s.turns == 16 {
+            s.turns = 0;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        s.turns += 1;
+        let max = (out.len() as u64).min(s.left.saturating_add(1)) as usize;
+        let n = ready!(Pin::new(&mut s.source).poll_read(cx, &mut out[..max]))?;
+        s.left = s
+            .left
+            .checked_sub(n as u64)
+            .ok_or_else(|| io::Error::other(Error::Limit))?;
+        Poll::Ready(Ok(n))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_lite::{AsyncReadExt, future::block_on, io::Cursor};
+    use proptest::prelude::*;
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+        #[test]
+        fn arbitrary_codings_are_bounded(bytes in prop::collection::vec(any::<u8>(),0..128), split in 1usize..128) {
+            for coding in ["gzip","br","zstd"] {
+                let mut h = HeaderMap::new();
+                h.insert(CONTENT_ENCODING,HeaderValue::from_static(coding));
+                let source = bounded(Box::new(Cursor::new(bytes.clone())),split as u64);
+                let mut stream = reader(&mut h,source).unwrap().take(4096);
+                let mut output = Vec::new();
+                let _ = block_on(stream.read_to_end(&mut output));
+                prop_assert!(output.len()<=4096);
             }
         }
     }

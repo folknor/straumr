@@ -324,6 +324,21 @@ impl Handshake {
             }
             _ => return Err(Error::Protocol("not an HTTP response")),
         };
+        // No line may disappear from the framing decision because its name
+        // was malformed. Keep CONNECT's optional reason and exact read boundary.
+        for line in head.split(|b| *b == b'\n').skip(1) {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.is_empty() {
+                break;
+            }
+            let valid = line.iter().position(|b| *b == b':').is_some_and(|i| {
+                http::HeaderName::from_bytes(&line[..i]).is_ok()
+                    && http::HeaderValue::from_bytes(&line[i + 1..]).is_ok()
+            });
+            if !valid {
+                return Err(Error::Protocol("malformed proxy header"));
+            }
+        }
         let fields = Fields(head);
         match status {
             101 => Err(Error::Protocol("upgrade that was not asked for")),
@@ -640,7 +655,7 @@ impl<'a> Fields<'a> {
                 .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
                 .and_then(|s| s.parse::<usize>().ok())
                 .ok_or(Error::Protocol("response length"))?;
-            if length.is_some_and(|old| old != n) {
+            if length.is_some() {
                 return Err(Error::Protocol("response length"));
             }
             length = Some(n);

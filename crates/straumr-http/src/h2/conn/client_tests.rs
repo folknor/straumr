@@ -915,3 +915,104 @@ fn matching_acks_are_exempt_once() {
     c.feed(&ack.repeat(1001));
     assert!(c.poll().is_err());
 }
+
+#[test]
+fn window_credit_is_bounded_even_after_useful_work() {
+    for stream in [StreamId::ZERO, sid(1), sid(3)] {
+        let mut c = client_with_stream("GET");
+        let other = c.send_request(&get("/"), true).unwrap();
+        c.reset(other, ErrorCode::CANCEL);
+        for _ in 0..2000 {
+            c.record_work();
+        }
+        let mut wire = vec![];
+        frame::encode(
+            &Frame::WindowUpdate {
+                stream,
+                increment: 1,
+            },
+            16384,
+            &mut wire,
+        )
+        .unwrap();
+        c.feed(&wire.repeat(1001));
+        assert!(drain_client(&mut c).contains(&C::Error(ConnErrorKind::ControlFlood)));
+    }
+}
+
+#[test]
+fn sensitive_fields_do_not_enter_the_dynamic_table() {
+    let mut c = client_with_stream("GET");
+    let req = RequestParts {
+        fields: &[("x-private", b"password")],
+        ..get("/")
+    };
+    let size = c.encoder.table_size();
+    c.send_request_sensitive(&req, true, &[true]).unwrap();
+    assert_eq!(c.encoder.table_size(), size);
+}
+
+#[test]
+fn informational_heads_forbid_content_length() {
+    let mut c = client_with_stream("GET");
+    let events = headers(
+        &mut c,
+        &mut Encoder::new(4096),
+        1,
+        &[(b":status", b"103"), (b"content-length", b"0")],
+        false,
+    );
+    assert!(matches!(events.first(), Some(C::Rejected { .. })));
+}
+
+#[test]
+fn repeated_settings_preserve_intermediate_limits() {
+    let mut c = client_with_stream("GET");
+    assert!(c.encoder.table_size() > 0);
+    let mut wire = vec![];
+    frame::settings_frame(
+        &[
+            (SettingId::HEADER_TABLE_SIZE, 0),
+            (SettingId::HEADER_TABLE_SIZE, 4096),
+        ],
+        16384,
+        &mut wire,
+    )
+    .unwrap();
+    c.feed(&wire);
+    assert!(drain_client(&mut c).is_empty());
+    assert_eq!(c.encoder.table_size(), 0);
+    assert_eq!(c.encoder.table_max(), 4096);
+
+    wire.clear();
+    frame::encode(
+        &Frame::WindowUpdate {
+            stream: sid(1),
+            increment: 1,
+        },
+        16384,
+        &mut wire,
+    )
+    .unwrap();
+    frame::settings_frame(
+        &[
+            (SettingId::INITIAL_WINDOW_SIZE, MAX_WINDOW),
+            (SettingId::INITIAL_WINDOW_SIZE, 65535),
+        ],
+        16384,
+        &mut wire,
+    )
+    .unwrap();
+    c.feed(&wire);
+    assert_eq!(drain_client(&mut c), [C::Error(ConnErrorKind::FlowControl)]);
+}
+#[test]
+fn stream_errors_cannot_precede_initial_settings() {
+    let mut c = ClientConn::new(Config::new());
+    c.send_request(&get("/"), true).unwrap();
+    c.feed(&[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
+    assert_eq!(
+        drain_client(&mut c),
+        [C::Error(ConnErrorKind::Protocol(Violation::SettingsFirst))]
+    );
+}

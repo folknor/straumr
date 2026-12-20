@@ -252,10 +252,11 @@ impl Config {
     /// The control frame budget (default 1000 and 10): `SETTINGS` after
     /// the first, `PING`, `PRIORITY`, `PRIORITY_UPDATE`, empty `DATA`
     /// without `END_STREAM`, frames of unknown type, and frames for closed
-    /// streams. The connection ends once they exceed `floor` and also
+    /// streams, plus all window updates. Burst credit is capped at the largest
+    /// of 1000, floor and ratio, replenished by work. The connection ends
+    /// on credit exhaustion or once control frames exceed `floor` and also
     /// `ratio` times the requests and `DATA` frames received and the `DATA`
-    /// frames sent (a peer's late `WINDOW_UPDATE`s answer those). Cost: two
-    /// counters.
+    /// frames sent (a peer's late `WINDOW_UPDATE`s answer those).
     #[must_use]
     pub const fn control_budget(mut self, floor: u32, ratio: u32) -> Self {
         self.control_floor = floor;
@@ -620,8 +621,9 @@ pub struct Connection<R: Role> {
     send_window: i64,
     resets: u32,
     completed: u32,
-    control: u32,
-    work: u32,
+    control: u64,
+    work: u64,
+    credit: u32,
     peer_goaway: bool,
     probe: Option<[u8; 8]>,
     events: VecDeque<Queued>,
@@ -708,6 +710,7 @@ impl<R: Role> Connection<R> {
             completed: 0,
             control: 0,
             work: 0,
+            credit: config.control_floor.max(config.control_ratio).max(1000),
             peer_goaway: false,
             probe: None,
             events: VecDeque::new(),
@@ -1015,10 +1018,26 @@ impl<R: Role> Connection<R> {
         Ok(())
     }
 
+    fn record_work(&mut self) {
+        self.work = self.work.saturating_add(1);
+        // A long transfer cannot bank an unbounded future burst.
+        self.credit = self.credit.saturating_add(self.config.control_ratio).min(
+            self.config
+                .control_floor
+                .max(self.config.control_ratio)
+                .max(1000),
+        );
+    }
+
     fn charge_control(&mut self) -> Result<(), Fail> {
+        self.credit = self
+            .credit
+            .checked_sub(1)
+            .ok_or(ConnErrorKind::ControlFlood)?;
         self.control = self.control.saturating_add(1);
-        let allowed = u64::from(self.config.control_ratio) * (u64::from(self.work) + 1);
-        if self.control > self.config.control_floor && u64::from(self.control) > allowed {
+        let allowed =
+            u64::from(self.config.control_ratio).saturating_mul(self.work.saturating_add(1));
+        if self.control > u64::from(self.config.control_floor) && self.control > allowed {
             return Err(ConnErrorKind::ControlFlood);
         }
         Ok(())
@@ -1096,6 +1115,9 @@ impl<R: Role> Connection<R> {
             Ok(Decoded::Incomplete { .. }) => return Ok(None),
             Ok(Decoded::Frame { frame, len }) => (frame, len),
             Ok(Decoded::StreamError { stream, error, len }) => {
+                if self.state == State::FirstSettings {
+                    return Err(ConnErrorKind::Protocol(Violation::SettingsFirst));
+                }
                 if self.collecting.is_some() {
                     return Err(ConnErrorKind::Protocol(Violation::ContinuationExpected));
                 }
@@ -1203,7 +1225,7 @@ impl<R: Role> Connection<R> {
                     self.charge_control()?;
                     return Ok(Step::Nothing);
                 }
-                self.work = self.work.saturating_add(1);
+                self.record_work();
                 let payload_at = at + frame::HEADER_LEN + usize::from(padding.is_some());
                 if self.config.auto_release {
                     self.release(stream, data.len());
@@ -1330,20 +1352,26 @@ impl<R: Role> Connection<R> {
                 if self.settings_seen > 1 {
                     self.charge_control()?;
                 }
-                let before = self.peer;
-                self.peer.apply(&s);
-                if self.peer.header_table_size != before.header_table_size {
-                    self.encoder
-                        .set_peer_max_size(self.peer.header_table_size as usize);
+                // A setting may repeat. Preserve intermediate evictions and
+                // overflow checks in one pass, then visit each stream once.
+                let initial = self.peer.initial_window_size;
+                let mut peak = initial;
+                let mut low = self.peer.header_table_size;
+                for (id, value) in s.iter() {
+                    self.peer.set(id, value);
+                    low = low.min(self.peer.header_table_size);
+                    peak = peak.max(self.peer.initial_window_size);
                 }
-                let delta = i64::from(self.peer.initial_window_size)
-                    - i64::from(before.initial_window_size);
-                if delta != 0 {
+                self.encoder.set_peer_max_size(low as usize);
+                self.encoder
+                    .set_peer_max_size(self.peer.header_table_size as usize);
+                let delta = i64::from(self.peer.initial_window_size) - i64::from(initial);
+                if delta != 0 || peak != initial {
                     for (id, st) in &mut self.streams {
-                        st.send_window += delta;
-                        if st.send_window > i64::from(MAX_WINDOW) {
+                        if st.send_window + i64::from(peak - initial) > i64::from(MAX_WINDOW) {
                             return Err(ConnErrorKind::FlowControl);
                         }
+                        st.send_window += delta;
                         if delta > 0 && st.wants_write && st.send_window > 0 {
                             st.wants_write = false;
                             self.events
@@ -1413,6 +1441,7 @@ impl<R: Role> Connection<R> {
                 Ok(Step::Nothing)
             }
             Frame::WindowUpdate { stream, increment } => {
+                self.charge_control()?;
                 let inc = i64::from(increment);
                 if stream.is_zero() {
                     self.send_window += inc;
@@ -1441,9 +1470,6 @@ impl<R: Role> Connection<R> {
                     }));
                 }
                 let Some(s) = self.streams.get_mut(&stream.value()) else {
-                    if !self.recent_resets.contains(&stream.value()) {
-                        self.charge_control()?;
-                    }
                     return Ok(Step::Nothing);
                 };
                 s.send_window += inc;
@@ -1527,7 +1553,7 @@ impl<R: Role> Connection<R> {
             self.reset_for_peer(stream, ErrorCode::REFUSED_STREAM, false)?;
             return Ok(Step::Nothing);
         }
-        self.work = self.work.saturating_add(1);
+        self.record_work();
         let mut s = Stream {
             peer_ended: end_stream,
             local_ended: false,
@@ -1649,7 +1675,7 @@ impl<R: Role> Connection<R> {
             Err(m) => return reject(self, Rejection::Malformed(m)),
         };
         if status < 200 {
-            if end_stream || status == 101 {
+            if end_stream || status == 101 || content_length.is_some() {
                 return reject(self, Rejection::Malformed(Malformed::Status));
             }
             return Ok(Step::Informational { stream, status });
@@ -1659,7 +1685,7 @@ impl<R: Role> Connection<R> {
         if end_stream && !bodiless && content_length.is_some_and(|n| n > 0) {
             return reject(self, Rejection::Malformed(Malformed::ContentLength));
         }
-        self.work = self.work.saturating_add(1);
+        self.record_work();
         if let Some(s) = self.streams.get_mut(&id) {
             s.response_status = Some(status);
             s.bodiless = bodiless;
@@ -1969,7 +1995,7 @@ impl<R: Role> Connection<R> {
                 let last = chunks.peek().is_none();
                 // The peer's `WINDOW_UPDATE`s answer these, and may arrive
                 // after the stream closed: they are weighed against them.
-                self.work = self.work.saturating_add(1);
+                self.record_work();
                 self.write_frame(&Frame::Data {
                     stream,
                     end_stream: end && last,
@@ -2156,6 +2182,17 @@ impl Connection<Client> {
         request: &RequestParts<'_>,
         end_stream: bool,
     ) -> Result<StreamId, SendError> {
+        self.send_request_sensitive(request, end_stream, &[])
+    }
+
+    /// The flags correspond to regular fields, in order. A true flag forces
+    /// never-indexed representation, even for a name unknown to HPACK.
+    pub fn send_request_sensitive(
+        &mut self,
+        request: &RequestParts<'_>,
+        end_stream: bool,
+        sensitive: &[bool],
+    ) -> Result<StreamId, SendError> {
         match self.state {
             State::Closed => return Err(SendError::Closed),
             State::Draining { .. } => return Err(SendError::GoingAway),
@@ -2258,10 +2295,13 @@ impl Connection<Client> {
         block.clear();
         self.encoder.encode(
             pseudo.into_iter().chain(spans.iter().map(|&(a, b, i)| {
-                HeaderField::new(
-                    names.get(a..b).unwrap_or_default(),
-                    request.fields.get(i).map_or(&[][..], |f| f.1),
-                )
+                let name = names.get(a..b).unwrap_or_default();
+                let value = request.fields.get(i).map_or(&[][..], |f| f.1);
+                if sensitive.get(i).copied().unwrap_or(false) {
+                    HeaderField::sensitive(name, value)
+                } else {
+                    HeaderField::new(name, value)
+                }
             })),
             &mut block,
         );

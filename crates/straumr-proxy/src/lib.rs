@@ -12,11 +12,11 @@ mod logins;
 mod pac;
 mod proxy;
 mod resolver;
-mod socket;
+pub(crate) use straumr_http::socket;
 #[cfg(windows)]
 mod sspi;
 mod system;
-mod tls;
+pub(crate) use straumr_http::tls;
 
 pub use crate::auth::{Exchange, LoginPolicy, LoginProvider, LoginScheme};
 pub use crate::bypass::{Bypass, Dialect};

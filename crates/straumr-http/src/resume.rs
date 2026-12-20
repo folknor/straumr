@@ -24,6 +24,22 @@ fn single(headers: &HeaderMap, name: HeaderName) -> Result<&str> {
     }
     v.to_str().map_err(|_| Error::Resume)
 }
+#[derive(Clone)]
+pub(crate) struct Download {
+    url: Url,
+    offset: u64,
+    etag: String,
+    total: Option<u64>,
+}
+/// Also pin the complete length learned from the original response.
+pub fn download_sized(url: &str, offset: u64, etag: &str, total: u64) -> Result<Request> {
+    if offset >= total {
+        return Err(Error::Resume);
+    }
+    let mut req = download(url, offset, etag)?;
+    req.resume.as_mut().unwrap().total = Some(total);
+    Ok(req)
+}
 /// Reject a 200 restart before returning any bytes to an appending caller.
 pub fn download(url: &str, offset: u64, etag: &str) -> Result<Request> {
     if !tag(etag.as_bytes()) {
@@ -32,11 +48,38 @@ pub fn download(url: &str, offset: u64, etag: &str) -> Result<Request> {
     let mut r = Request::get(url)?
         .range(offset, None)?
         .header("if-range", etag)?;
+    r.url.set_fragment(None);
+    r.resume = Some(Download {
+        url: r.url.clone(),
+        offset,
+        etag: etag.to_owned(),
+        total: None,
+    });
     r.redirects = Some(Redirect::Manual);
     Ok(r)
 }
-pub(super) fn check(sent: &HeaderMap, status: u16, h: &HeaderMap) -> Result<Option<u64>> {
-    if !sent.contains_key(IF_RANGE) {
+impl Download {
+    pub(super) fn validate(&self, req: &Request) -> Result<()> {
+        if req.url != self.url
+            || req.method != Method::GET
+            || !req.body.is_empty()
+            || !matches!(req.redirects, Some(Redirect::Manual))
+            || single(&req.headers, IF_RANGE)? != self.etag
+            || single(&req.headers, RANGE)? != format!("bytes={}-", self.offset)
+            || !single(&req.headers, ACCEPT_ENCODING)?.eq_ignore_ascii_case("identity")
+        {
+            return Err(Error::Resume);
+        }
+        Ok(())
+    }
+}
+pub(super) fn check(
+    pin: Option<&Download>,
+    sent: &HeaderMap,
+    status: u16,
+    h: &HeaderMap,
+) -> Result<Option<u64>> {
+    if pin.is_none() && !sent.contains_key(IF_RANGE) {
         return Ok(None);
     }
     let etag = single(sent, IF_RANGE)?;
@@ -59,6 +102,18 @@ pub(super) fn check(sent: &HeaderMap, status: u16, h: &HeaderMap) -> Result<Opti
     let (a, b) = range.split_once('-').ok_or(Error::Resume)?;
     let (a, b, total) = (decimal(a)?, decimal(b)?, decimal(total)?);
     if a != decimal(offset)? || a > b || b.checked_add(1) != Some(total) {
+        return Err(Error::Resume);
+    }
+    if pin.is_some_and(|pin| {
+        pin.offset != a || pin.etag != etag || pin.total.is_some_and(|n| n != total)
+    }) || h.contains_key(CONTENT_TYPE)
+        && single(h, CONTENT_TYPE)?
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case("multipart/byteranges")
+    {
         return Err(Error::Resume);
     }
     let len = total - a;
@@ -121,4 +176,24 @@ pub fn next_expected(json: &serde_json::Value, total: u64) -> Result<u64> {
         return Err(Error::Resume);
     }
     Ok(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    proptest::proptest! {
+        #[test]
+        fn intervals_require_exact_coverage(a in 0u64..u64::MAX, b in proptest::num::u64::ANY,
+            total in proptest::num::u64::ANY, offset in proptest::num::u64::ANY) {
+            let req = download("https://a/",offset,"\"one\"").unwrap();
+            let mut h = HeaderMap::new();
+            h.insert(ETAG,HeaderValue::from_static("\"one\""));
+            h.insert(CONTENT_RANGE,format!("bytes {a}-{b}/{total}").parse().unwrap());
+            let got = check(req.resume.as_ref(),&req.headers,206,&h);
+            proptest::prop_assert_eq!(got.is_ok(),a==offset && a<=b && b.checked_add(1)==Some(total));
+            let end = offset.saturating_add(1);
+            h.insert(CONTENT_RANGE,format!("bytes {offset}-{offset}/{end}").parse().unwrap());
+            proptest::prop_assert_eq!(check(req.resume.as_ref(),&req.headers,206,&h).is_ok(),offset<u64::MAX);
+        }
+    }
 }

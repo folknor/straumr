@@ -1,6 +1,6 @@
 //! Dialling, and the one socket type over both reactors.
-use crate::{Error, Result};
 use futures_lite::{AsyncRead, AsyncWrite, FutureExt};
+use std::io::Result;
 use std::{
     future::Future,
     io,
@@ -12,14 +12,14 @@ use std::{
 
 /// Which reactor sockets belong to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum Reactor {
+pub enum Driver {
     #[default]
-    AsyncIo,
+    Blocking,
     #[cfg(feature = "tokio")]
     Tokio,
 }
 #[derive(Debug)]
-pub(crate) enum Socket {
+pub enum Socket {
     AsyncIo(async_net::TcpStream),
     #[cfg(feature = "tokio")]
     Tokio(tokio_util::compat::Compat<tokio::net::TcpStream>),
@@ -81,7 +81,7 @@ impl Socket {
 
 async fn connect(
     addr: SocketAddr,
-    reactor: Reactor,
+    reactor: Driver,
     keepalive: Option<Duration>,
 ) -> io::Result<Socket> {
     let tune = |s: socket2::SockRef<'_>| -> io::Result<()> {
@@ -92,13 +92,13 @@ async fn connect(
         Ok(())
     };
     Ok(match reactor {
-        Reactor::AsyncIo => {
+        Driver::Blocking => {
             let s = async_net::TcpStream::connect(addr).await?;
             tune((&s).into())?;
             Socket::AsyncIo(s)
         }
         #[cfg(feature = "tokio")]
-        Reactor::Tokio => {
+        Driver::Tokio => {
             use tokio_util::compat::TokioAsyncReadCompatExt;
             let s = tokio::net::TcpStream::connect(addr).await?;
             tune((&s).into())?;
@@ -107,15 +107,13 @@ async fn connect(
     })
 }
 
-pub(crate) async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+pub async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
     let list = match host.parse::<IpAddr>() {
         Ok(ip) => vec![SocketAddr::new(ip, port)],
-        Err(_) => async_net::resolve((host, port))
-            .await
-            .map_err(Error::Dial)?,
+        Err(_) => async_net::resolve((host, port)).await?,
     };
     if list.is_empty() {
-        return Err(Error::Dial(io::ErrorKind::NotFound.into()));
+        return Err(io::ErrorKind::NotFound.into());
     }
     Ok(list)
 }
@@ -136,9 +134,9 @@ fn interleave(list: Vec<SocketAddr>) -> Vec<SocketAddr> {
 }
 /// The first address to accept wins. Another attempt joins whenever one fails
 /// or 250 ms pass, as in RFC 8305.
-pub(crate) async fn dial(
+pub async fn dial(
     list: Vec<SocketAddr>,
-    reactor: Reactor,
+    reactor: Driver,
     keepalive: Option<Duration>,
 ) -> Result<Socket> {
     type Attempt = Pin<Box<dyn Future<Output = io::Result<Socket>> + Send>>;
@@ -171,7 +169,7 @@ pub(crate) async fn dial(
                 timer = async_io::Timer::after(Duration::from_millis(250));
             } else if running.is_empty() {
                 let e = std::mem::replace(&mut last, io::ErrorKind::NotFound.into());
-                return Poll::Ready(Err(Error::Dial(e)));
+                return Poll::Ready(Err(e));
             }
         }
     })
@@ -192,16 +190,13 @@ mod tests {
         let live = live.local_addr().unwrap();
         futures_lite::future::block_on(async {
             let start = Instant::now();
-            let s = dial(vec![dead, live], Reactor::AsyncIo, None)
+            let s = dial(vec![dead, live], Driver::Blocking, None)
                 .await
                 .unwrap();
             assert_eq!(s.into_std().unwrap().peer_addr().unwrap(), live);
             assert!(start.elapsed() < Duration::from_secs(5));
             for list in [vec![dead], vec![]] {
-                assert!(matches!(
-                    dial(list, Reactor::AsyncIo, None).await,
-                    Err(Error::Dial(_))
-                ));
+                assert!(dial(list, Driver::Blocking, None).await.is_err());
             }
         });
         let a = |s: &str| s.parse().unwrap();

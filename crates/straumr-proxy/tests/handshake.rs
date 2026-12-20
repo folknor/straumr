@@ -494,3 +494,43 @@ proptest! {
         let _ = drive(&mut Script::new(bytes), &mut handshake);
     }
 }
+
+#[test]
+fn malformed_connect_fields_are_never_skipped() {
+    for line in [
+        "Content-Length : 9",
+        " header: folded",
+        "without-colon",
+        "field: bad\x01",
+    ] {
+        let reply = format!("HTTP/1.1 200 OK\r\n{line}\r\n\r\n");
+        let mut hs = Handshake::new(
+            &Proxy::parse("p").unwrap(),
+            &Target::parse("https://a.x/").unwrap(),
+        )
+        .unwrap();
+        assert!(drive(&mut Script::new(reply.as_bytes()), &mut hs).is_err());
+        let mut fields = [straumr_http::h1::FieldSpan::default(); 8];
+        assert!(
+            straumr_http::h1::parse_response_head(
+                reply.as_bytes(),
+                &straumr_http::h1::Limits::new(),
+                straumr_http::h1::Method::Connect,
+                &mut fields
+            )
+            .is_err()
+        );
+    }
+}
+proptest! {
+    #[test]
+    fn routing_text_and_authorities(text in ".{0,128}") {
+        use straumr_proxy::{Bypass,Dialect,parse_pac_result};
+        let _ = Proxy::parse(&text);
+        let _ = Target::parse(&text);
+        let _ = parse_pac_result(&text);
+        for dialect in [Dialect::NoProxy,Dialect::WinInet,Dialect::MacOs,Dialect::GSettings,Dialect::Kde,Dialect::KdeReversed] {
+            let _ = Bypass::parse(&text,dialect).matches(&Target::parse("https://a.x/").unwrap());
+        }
+    }
+}

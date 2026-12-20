@@ -1,3 +1,4 @@
+#![cfg(feature = "client")]
 use serde_json::Value;
 use std::{
     io::{BufRead, BufReader, Cursor},
@@ -138,6 +139,14 @@ fn interop_compression() {
             assert_eq!(r.bytes().unwrap(), vec![90; 100000]);
             let r = c.send(p.get(&format!("/{encoding}/bad"))).unwrap();
             assert!(r.bytes().is_err(), "accepted truncated {encoding}");
+            let r = c.send(p.get(&format!("/{encoding}/junk"))).unwrap();
+            assert!(
+                r.bytes().is_err(),
+                "accepted trailing junk after {encoding}"
+            );
+            let mut req = p.get(&format!("/{encoding}"));
+            req.limit = Some(1024);
+            assert_eq!(c.send(req).unwrap().bytes().unwrap_err(), Error::Limit);
         }
         assert_eq!(
             c.send(p.get("/gzip/multi")).unwrap().bytes().unwrap().len(),
@@ -237,4 +246,168 @@ fn interop_byte_streams() {
                 );
             })
     })
+}
+
+#[test]
+#[ignore = "requires public Internet and trusted roots"]
+fn interop_public_https() {
+    for (host, protocol) in [
+        ("https://example.com/", Protocol::Http1),
+        ("https://www.cloudflare.com/", Protocol::Http2),
+    ] {
+        let cfg = Config {
+            protocol,
+            total_timeout: Duration::from_secs(20),
+            ..Config::default()
+        };
+        let response = BlockingClient::new(cfg.clone())
+            .send(Request::get(host).unwrap())
+            .unwrap();
+        eprintln!(
+            "blocking {host} {:?} {}",
+            response.protocol, response.status
+        );
+        assert_eq!(response.protocol, protocol);
+        assert!(!response.bytes().unwrap().is_empty());
+        #[cfg(feature = "tokio")]
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let r = Client::tokio(cfg)
+                    .send(Request::get(host).unwrap())
+                    .await
+                    .unwrap();
+                eprintln!("tokio {host} {:?} {}", r.protocol, r.status);
+                assert_eq!(r.protocol, protocol);
+                assert!(!r.bytes().await.unwrap().is_empty());
+            });
+    }
+}
+
+#[test]
+fn interop_curl_and_node() {
+    if Command::new("node").arg("--version").output().is_err()
+        || Command::new("curl").arg("--version").output().is_err()
+    {
+        return;
+    }
+    for (protocol, option) in [
+        (Protocol::Http1, "--http1.1"),
+        (Protocol::Http2, "--http2-prior-knowledge"),
+    ] {
+        let peer = Peer::new(protocol);
+        let output = Command::new("curl")
+            .args([
+                "-q",
+                "--noproxy",
+                "*",
+                option,
+                "-fsS",
+                "--data-binary",
+                "hello",
+                &format!("{}/echo", peer.base),
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let r = BlockingClient::new(peer.config())
+            .send(peer.post("/echo").body(Body::bytes(b"hello")))
+            .unwrap();
+        assert_eq!(r.bytes().unwrap(), output.stdout);
+    }
+}
+
+#[test]
+fn interop_node_https() {
+    use std::{io::Write, sync::Arc};
+    use straumr_tls::{
+        ec::{BoxedEcdsaPrivateKey, CurveId},
+        rng::OsRng,
+        tls::RootCertStore,
+        x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
+    };
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut OsRng);
+    let cert = Certificate::self_signed_general(
+        &CertSigner::Ecdsa(&key),
+        &DistinguishedName::common_name("localhost"),
+        &Validity::new(
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2045, 1, 1, 0, 0, 0),
+        ),
+        1,
+        false,
+        &["localhost"],
+    )
+    .unwrap();
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert.to_der().to_vec()).unwrap();
+    for protocol in [Protocol::Http1, Protocol::Http2] {
+        let mut child = Command::new("node")
+            .args([
+                "-e",
+                r#"
+const lines = require("node:readline").createInterface({input:process.stdin})
+lines.once("line", line => {
+    const options = JSON.parse(line)
+    const reply = (req,res) => res.end("hello")
+    const server = options.h2 ? require("node:http2").createSecureServer(options,reply)
+                              : require("node:https").createServer(options,reply)
+    server.listen(0,"127.0.0.1",()=>console.log(server.address().port))
+})
+lines.on("close",()=>process.exit(0))
+"#,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.as_mut().unwrap(),"{}",serde_json::json!({"h2":protocol == Protocol::Http2, "key":key.to_pkcs8_pem(),"cert":cert.to_pem()})).unwrap();
+        let mut port = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut port)
+            .unwrap();
+        let peer = Peer {
+            child,
+            protocol,
+            base: format!("https://localhost:{}", port.trim()),
+        };
+        let address = format!("127.0.0.1:{}", port.trim()).parse().unwrap();
+        let mut cfg = Config {
+            protocol: Protocol::Http2,
+            addresses: [
+                ("localhost".into(), address),
+                ("wrong.invalid".into(), address),
+            ]
+            .into(),
+            ..peer.config()
+        };
+        assert!(matches!(
+            BlockingClient::new(cfg.clone()).send(peer.get("/")),
+            Err(Error::OriginTls)
+        ));
+        cfg.connector = Arc::new(Direct(TlsPolicy::with_roots(roots.clone())));
+        let c = BlockingClient::new(cfg.clone());
+        assert!(matches!(
+            c.send(Request::get("https://wrong.invalid/").unwrap()),
+            Err(Error::OriginTls)
+        ));
+        let r = c.send(peer.get("/")).unwrap();
+        assert_eq!(r.protocol, protocol);
+        assert_eq!(r.text().unwrap(), "hello");
+        #[cfg(feature = "tokio")]
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let r = Client::tokio(cfg).send(peer.get("/")).await.unwrap();
+                assert_eq!(r.protocol, protocol);
+                assert_eq!(r.text().await.unwrap(), "hello");
+            });
+    }
 }

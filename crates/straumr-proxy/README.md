@@ -4,11 +4,13 @@ Finds the proxy for a connection and opens a tunnel through it: CONNECT,
 SOCKS 4, 4a, 5 and 5h, and TLS to the proxy.
 
 ```rust,no_run
+# #[cfg(feature = "http")]
+# fn example() -> straumr_http::Result<()> {
 use straumr_http::{BlockingClient, Config, Request};
 use straumr_proxy::{HttpConnector, ProxyConnector, Resolver};
 use std::sync::Arc;
 
-# fn main() -> straumr_http::Result<()> {
+
 let proxies = ProxyConnector::new(Resolver::default())
     .on_failure(|target, error| eprintln!("{target:?}: {error}"));
 let client = BlockingClient::new(Config {
@@ -19,9 +21,26 @@ let page = client.send(Request::get("https://example.com/")?)?.text()?;
 # drop(page);
 # Ok(())
 # }
+# fn main() {}
 ```
 
-Anything that is not HTTP takes the stream itself:
+The HTTP adapter defaults to CONNECT even for plain HTTP. For proxies that
+require absolute form, use `HttpConnector::new(proxies).forward_http()`.
+This sends one plain HTTP/1.1 request per connection to an HTTP(S) proxy.
+HTTPS origins, address overrides, HTTP/2, connection-bound authentication
+and extra CONNECT fields still use tunnels. A plain HTTP tunnel does not
+encrypt the origin traffic. Plain HTTP connections are pooled by path since
+PAC scripts can choose different routes within an origin.
+
+The HTTP client's connect deadline bounds the complete route and TLS setup.
+A 407 from a forward proxy or CONNECT maps to `ProxyAuthenticationRequired`
+or `ProxyAuthenticationRejected`. No request is replayed. The first use of
+a password serializes other attempts until the proxy returns a final head,
+which may wait on the origin. A 407 inside a tunnel is an origin response.
+The socket and TLS adapters come from straumr-http even when the `http`
+feature is disabled. The high-level HTTP client stays optional.
+
+Other protocols take the stream itself.
 
 ```rust,no_run
 use straumr_proxy::{ProxyConnector, Target};

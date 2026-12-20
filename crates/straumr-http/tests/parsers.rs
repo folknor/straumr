@@ -1,0 +1,73 @@
+//! Deterministic boundaries and randomized payloads. No native fuzz runtime.
+use proptest::prelude::*;
+use straumr_http::{
+    h1,
+    h2::{conn, frame, hpack},
+};
+
+fn engines(bytes: &[u8], split: usize) -> (usize, bool) {
+    let mut client = conn::ClientConn::new(conn::Config::new());
+    let mut events = 0;
+    for chunk in bytes.chunks(split) {
+        assert_eq!(client.feed(chunk), chunk.len());
+        loop {
+            match client.poll() {
+                Ok(Some(_)) => events += 1,
+                Ok(None) => break,
+                Err(_) => return (events, true),
+            }
+        }
+    }
+    (events, false)
+}
+
+proptest! {
+    #[test]
+    fn frames_fields_and_fragmentation(payload in prop::collection::vec(any::<u8>(),0..1024), kind in 0u8..20, flags in any::<u8>(), stream in 0u32..4, split in 1usize..32) {
+        let mut bytes = (payload.len() as u32).to_be_bytes()[1..].to_vec();
+        bytes.extend([kind,flags]);
+        bytes.extend(stream.to_be_bytes());
+        bytes.extend(&payload);
+        let _ = frame::decode(&payload,16384);
+        if let Ok(frame::Decoded::Frame{len,..}) = frame::decode(&bytes,16384) {
+            prop_assert_eq!(len,bytes.len());
+        }
+        let mut wire = vec![];
+        frame::settings_frame(&[],16384,&mut wire).unwrap();
+        wire.extend(bytes);
+        prop_assert_eq!(engines(&wire,split),engines(&wire,wire.len()));
+        let _ = conn::PriorityParams::try_parse(&payload);
+        let _ = frame::Settings::from_payload(&payload);
+        let mut coded = Vec::new();
+        let mut decoded = Vec::new();
+        let _ = hpack::huffman::decode(&payload,&mut decoded);
+        decoded.clear();
+        hpack::huffman::encode(&payload,&mut coded);
+        hpack::huffman::decode(&coded,&mut decoded).unwrap();
+        prop_assert_eq!(&payload,&decoded);
+        let mut decoder = hpack::Decoder::new(256);
+        let mut fields = hpack::HeaderList::new(512);
+        let _ = decoder.decode(&payload,&mut fields);
+        prop_assert!(decoder.table_size() <= 256);
+        prop_assert!(fields.iter().map(|f|f.size()).sum::<usize>() <= 512);
+        let mut chunks = h1::ChunkedDecoder::new(&h1::Limits::new());
+        let _ = chunks.decode(&payload,true);
+        let mut scratch = [h1::FieldSpan::default();64];
+        let limits = h1::Limits::new();
+        let _ = h1::parse_request_head(&payload,&limits,&mut scratch);
+        let _ = h1::parse_response_head(&payload,&limits,h1::Method::Get,&mut scratch);
+    }
+    #[cfg(feature="client")]
+    #[test]
+    fn application_headers(text in "[ -~]{0,128}", n in any::<u64>()) {
+        use straumr_http::{Request,HeaderMap,retry_after,resume};
+        let _ = Request::get(&text);
+        let mut headers = HeaderMap::new();
+        headers.insert("range",text.parse().unwrap());
+        headers.insert("retry-after",text.parse().unwrap());
+        let _ = retry_after(&headers,std::time::UNIX_EPOCH);
+        if let Ok(offset) = resume::acknowledged(&headers,n) { prop_assert!(offset<=n); }
+        let value = serde_json::json!({"nextExpectedRanges":[text]});
+        if let Ok(offset) = resume::next_expected(&value,n) { prop_assert!(offset<n); }
+    }
+}

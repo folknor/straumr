@@ -43,15 +43,25 @@ pub(super) struct Entry {
     tx: Sender<Job>,
     cap: Arc<Capacity>,
     protocol: Protocol,
+    reusable: bool,
 }
 impl Entry {
-    pub fn available(&self) -> bool {
+    pub fn closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+    fn available(&self) -> bool {
         !self.tx.is_closed() && !self.cap.retired.load(SeqCst)
     }
     pub fn idle(&self) -> bool {
         self.cap.used.load(SeqCst) == 0
     }
     pub fn reserve(&self) -> Option<Reservation> {
+        if !self.reusable {
+            return None;
+        }
+        self.reserve_initial()
+    }
+    fn reserve_initial(&self) -> Option<Reservation> {
         if !self.available() {
             return None;
         }
@@ -77,6 +87,7 @@ impl Entry {
 }
 pub(super) struct Reservation(Entry, Arc<Permit>);
 pub(super) struct Head {
+    pub upload_complete: Arc<AtomicBool>,
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub protocol: Protocol,
@@ -100,8 +111,19 @@ impl Reservation {
                 protocol: self.0.protocol,
             })
             .map_err(|_| Error::NotSent)?;
-        let head = rx.recv().await.map_err(|_| Error::NotSent)??;
+        let head = rx.recv().await.map_err(|_| Error::Transport)??;
         Ok((head, Box::new(body)))
+    }
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        // The task can disappear during runtime shutdown or an unwinding reader.
+        let mut data = self.pipe.data.lock().unwrap();
+        if data.done.is_none() {
+            data.done = Some(Err(Error::Transport));
+            drop(data);
+            self.pipe.reader.wake();
+        }
     }
 }
 struct Job {
@@ -164,6 +186,11 @@ impl AsyncRead for Incoming {
 struct Exchange {
     job: Job,
     upload: Option<Reader>,
+    left: Option<u64>,
+    // Bytes ahead of the end of this body in the shared output queue.
+    queued: Option<usize>,
+    complete: Arc<AtomicBool>,
+    success: bool,
     chunk: Vec<u8>,
     pos: usize,
     waiting: Option<Instant>,
@@ -198,12 +225,14 @@ impl Exchange {
             return Err(Error::Protocol);
         }
         self.answered = true;
+        self.success = status.is_success();
         if self.upload.is_some() && (self.waiting.is_some() || !status.is_success()) {
             self.upload = None;
             self.stopped = true;
             self.waiting = None;
         }
         let _ = self.job.tx.try_send(Ok(Head {
+            upload_complete: self.complete.clone(),
             status,
             headers,
             protocol: self.job.protocol,
@@ -219,7 +248,10 @@ impl Exchange {
         if !self.answered && self.head_end < t.0 {
             t = (self.head_end, Error::HeadTimeout)
         }
-        if self.idle_end < t.0 && self.job.pipe.data.lock().unwrap().bytes.is_empty() {
+        if (self.answered || self.upload.is_some())
+            && self.idle_end < t.0
+            && self.job.pipe.data.lock().unwrap().bytes.is_empty()
+        {
             t = (self.idle_end, Error::IdleTimeout)
         }
         t
@@ -250,13 +282,24 @@ impl Wire {
             c.reset(key, ErrorCode::CANCEL)
         }
     }
-    fn begin(&mut self, r: &Request) -> Result<StreamId> {
+    fn begin(&mut self, r: &Request, forward: Option<&dyn ForwardProxy>) -> Result<StreamId> {
         let host = &r.url[url::Position::BeforeHost..url::Position::AfterPort];
         let path = &r.url[url::Position::BeforePath..url::Position::AfterQuery];
         let empty = r.body.is_empty();
         match self {
             Self::One(c, out) => {
-                let mut head = h1::Request::new(r.method.as_str(), path).header("host", host);
+                let target = if forward.is_some() {
+                    r.url.as_str()
+                } else {
+                    path
+                };
+                let mut head = h1::Request::new(r.method.as_str(), target).header("host", host);
+                if let Some(proxy) = forward {
+                    head = head.close();
+                    if let Some(value) = proxy.authorization() {
+                        head = head.header("proxy-authorization", value.as_bytes());
+                    }
+                }
                 for (k, v) in &r.headers {
                     head = head.header(k.as_str(), v.as_bytes())
                 }
@@ -288,7 +331,8 @@ impl Wire {
                 if !empty && r.expect_continue {
                     fields.push(("expect", b"100-continue"))
                 }
-                c.send_request(
+                let sensitive: Vec<_> = r.headers.iter().map(|(_, v)| v.is_sensitive()).collect();
+                c.send_request_sensitive(
                     &conn::RequestParts {
                         method: r.method.as_str(),
                         scheme: if r.url.scheme() == "https" {
@@ -301,6 +345,7 @@ impl Wire {
                         fields: &fields,
                     },
                     empty,
+                    &sensitive,
                 )
                 .map_err(|e| match e {
                     conn::SendError::Busy
@@ -331,6 +376,9 @@ impl Wire {
 
 struct Session {
     wire: Wire,
+    forward: Option<Box<dyn ForwardProxy>>,
+    forward_head: usize,
+    wrote_head: bool,
     active: BTreeMap<StreamId, Exchange>,
     cfg: Arc<Config>,
     cap: Arc<Capacity>,
@@ -355,32 +403,55 @@ fn headers<'a>(items: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> Result<Head
 impl Session {
     fn admit(&mut self, mut job: Job, now: Instant) {
         if job.tx.is_closed() {
+            if self.active.is_empty() {
+                self.empty_since = Some(now);
+            }
             return;
         }
         if now >= job.end || self.cap.retired.load(SeqCst) {
+            if self.active.is_empty() {
+                self.empty_since = Some(now);
+            }
             let _ = job.tx.try_send(Err(Error::NotSent));
             return;
         }
-        let key = match self.wire.begin(&job.req) {
+        if self.forward.is_some() && job.req.url.scheme() != "http" {
+            let _ = job.tx.try_send(Err(Error::Invalid));
+            self.cap.retired.store(true, SeqCst);
+            return;
+        }
+        let key = match self.wire.begin(&job.req, self.forward.as_deref()) {
             Ok(k) => k,
             Err(e) => {
+                if self.active.is_empty() {
+                    self.empty_since = Some(now);
+                }
                 let _ = job.tx.try_send(Err(e));
                 return;
             }
         };
+        if self.forward.is_some() {
+            self.forward_head = self.wire.output().len();
+        }
+        let left = job.req.body.length;
         let upload = (!job.req.body.is_empty())
             .then(|| std::mem::replace(&mut job.req.body, Body::empty()).open());
         let waiting = (upload.is_some() && job.req.expect_continue)
             .then(|| after(now, self.cfg.continue_timeout));
+        let head_end = after(now, job.req.head_timeout.unwrap_or(self.cfg.head_timeout));
         self.active.insert(
             key,
             Exchange {
                 job,
+                left,
+                queued: None,
+                success: false,
+                complete: Arc::new(AtomicBool::new(upload.is_none())),
                 upload,
                 chunk: Vec::new(),
                 pos: 0,
                 waiting,
-                head_end: after(now, self.cfg.head_timeout),
+                head_end,
                 idle_end: after(now, self.cfg.idle_timeout),
                 interim: 0,
                 answered: false,
@@ -390,6 +461,11 @@ impl Session {
     }
     fn end(&mut self, key: StreamId, result: Result<()>, now: Instant) {
         if let Some(x) = self.active.remove(&key) {
+            let result = if result.is_ok() && x.success && !x.complete.load(SeqCst) {
+                Err(Error::Upload)
+            } else {
+                result
+            };
             if result.is_err() || x.stopped || x.upload.is_some() {
                 self.wire.reset(key);
                 if key == H1 {
@@ -457,6 +533,13 @@ impl Session {
                         h1::ClientEvent::NeedInput => break,
                         h1::ClientEvent::Continue => x.waiting = None,
                         h1::ClientEvent::Response(r) => {
+                            if let Some(mut proxy) = self.forward.take() {
+                                self.cap.retired.store(true, SeqCst);
+                                proxy.response(
+                                    StatusCode::from_u16(r.status())
+                                        .map_err(|_| Error::Protocol)?,
+                                )?;
+                            }
                             x.head(
                                 r.status(),
                                 headers(r.headers().map(|(k, v)| (k.as_bytes(), v)))?,
@@ -613,7 +696,9 @@ impl Session {
             self.end(k, Err(e), now)
         }
         if self.active.is_empty() {
-            if self.cap.retired.load(SeqCst) {
+            if self.cap.retired.load(SeqCst)
+                || self.forward.is_some() && self.cap.used.load(SeqCst) == 0
+            {
                 return Err(Error::NotSent);
             }
             if let Some(start) = self.empty_since {
@@ -674,6 +759,15 @@ impl Session {
             }
             match self.wire.send(key, &x.chunk[x.pos..]) {
                 Ok(n) => {
+                    if let Some(left) = &mut x.left {
+                        *left -= n as u64;
+                    }
+                    if (x.left == Some(0) || x.chunk.is_empty())
+                        && x.queued.is_none()
+                        && !x.complete.load(SeqCst)
+                    {
+                        x.queued = Some(self.wire.output().len());
+                    }
                     if x.chunk.is_empty() {
                         x.upload = None;
                         changed = true
@@ -701,7 +795,14 @@ impl Session {
     }
 }
 
-pub(super) fn spawn(transport: Transport, cfg: Arc<Config>, driver: Driver) -> Result<Entry> {
+pub(super) fn spawn(
+    transport: Transport,
+    cfg: Arc<Config>,
+    driver: Driver,
+) -> Result<(Entry, Reservation)> {
+    if transport.forward.is_some() && transport.protocol != Protocol::Http1 {
+        return Err(Error::Invalid);
+    }
     let protocol = transport.protocol;
     let (tx, rx) = async_channel::bounded(STREAMS);
     let cap = Arc::new(Capacity::default());
@@ -730,7 +831,17 @@ pub(super) fn spawn(transport: Transport, cfg: Arc<Config>, driver: Driver) -> R
         ))),
     };
     let now = Instant::now();
+    let entry = Entry {
+        tx,
+        cap: cap.clone(),
+        protocol,
+        reusable: transport.forward.is_none(),
+    };
+    let reservation = entry.reserve_initial().ok_or(Error::NotSent)?;
     let session = Session {
+        forward: transport.forward,
+        forward_head: 0,
+        wrote_head: false,
         wire,
         active: BTreeMap::new(),
         cfg,
@@ -755,7 +866,7 @@ pub(super) fn spawn(transport: Transport, cfg: Arc<Config>, driver: Driver) -> R
             tokio::spawn(task);
         }
     }
-    Ok(Entry { tx, cap, protocol })
+    Ok((entry, reservation))
 }
 
 async fn pump(mut s: Session, mut io: Box<dyn Duplex>, rx: Receiver<Job>) {
@@ -794,6 +905,13 @@ async fn pump(mut s: Session, mut io: Box<dyn Duplex>, rx: Receiver<Job>) {
             }
             progress |= s.uploads(cx, now);
             if !s.wire.output().is_empty() {
+                if s.forward_head > 0
+                    && let Some(proxy) = &mut s.forward
+                {
+                    proxy
+                        .before_write()
+                        .map_err(|e| if s.wrote_head { Error::Transport } else { e })?;
+                }
                 match Pin::new(&mut io).poll_write(cx, s.wire.output()) {
                     Poll::Ready(Ok(0) | Err(_)) => return Poll::Ready(Err(Error::Transport)),
                     Poll::Ready(Ok(n)) => {
@@ -802,6 +920,17 @@ async fn pump(mut s: Session, mut io: Box<dyn Duplex>, rx: Receiver<Job>) {
                         if s.probe_bytes != 0 && s.ping_end.is_some() {
                             s.probe_bytes = s.probe_bytes.saturating_sub(n);
                             s.ping_end = Some(after(now, s.cfg.ping_timeout));
+                        }
+                        s.wrote_head = true;
+                        s.forward_head = s.forward_head.saturating_sub(n);
+                        for x in s.active.values_mut() {
+                            if let Some(queued) = &mut x.queued {
+                                *queued = queued.saturating_sub(n);
+                                if *queued == 0 {
+                                    x.complete.store(true, SeqCst);
+                                    x.queued = None;
+                                }
+                            }
                         }
                         s.wire.consume(n);
                         flush = true;
@@ -832,6 +961,10 @@ async fn pump(mut s: Session, mut io: Box<dyn Duplex>, rx: Receiver<Job>) {
     })
     .await;
     s.cap.retired.store(true, SeqCst);
+    rx.close();
+    while let Ok(job) = rx.try_recv() {
+        let _ = job.tx.try_send(Err(Error::NotSent));
+    }
     for (_, x) in s.active {
         x.finish(result)
     }

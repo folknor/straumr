@@ -1,15 +1,24 @@
 # straumr-http
 
-The default client speaks plain HTTP/1.1. Select `Protocol::Http2` for the
-cleartext HTTP/2 connection preface (prior knowledge). The built-in connector
-refuses HTTPS. No environment proxies or automatic retries are used.
+The default client speaks HTTP/1.1 over plain TCP or authenticated TLS.
+Select `Protocol::Http2` to offer h2 with HTTP/1.1 fallback over TLS or to
+use HTTP/2 prior knowledge over plain TCP. Both drivers use `Direct` and
+straumr-tls. Neither consults proxy settings or retries requests automatically.
+
+Default features enable `client` and bundled Mozilla roots. The Linux
+`native-roots` feature adds the system bundle. Enabled root sources combine
+across the dependency graph. For a fixed trust policy, build a
+`straumr_tls::tls::RootCertStore`, add extra roots with `add_der` or `add_pem`
+and set `Config::connector` to `Arc::new(Direct(TlsPolicy::with_roots(roots)))`.
+`TlsPolicy::custom` supplies the complete config for a name and ALPN offer.
+`Tcp` remains available for plain HTTP only.
 
 ```rust,no_run
 use straumr_http::{BlockingClient, Request, Result};
 
 fn download() -> Result<()> {
     let client = BlockingClient::default();
-    let mut response = client.send(Request::get("http://localhost/archive")?)?;
+    let mut response = client.send(Request::get("https://example.com/archive")?)?;
     if response.status.is_success() {
         std::io::copy(&mut response, &mut std::io::stdout())?;
     }
@@ -55,12 +64,26 @@ connection on saturation until the origin cap, then fails admission. Set
 `max_idle_per_host` to zero to disable reuse. The body limit counts bytes
 delivered after decoding. Use a smaller per-request limit for untrusted JSON.
 
-The connect timeout includes name resolution. Head and idle timers begin at
-dispatch. Waiting for the application to consume buffered bytes suspends
-the idle timeout. The total deadline covers the redirect chain and reads.
-The continue timer permits upload when a peer ignores the expectation.
+The connect timeout includes pool admission, DNS, route setup and TLS.
+The absolute head timer starts at dispatch. Set `Request::head_timeout` for
+long uploads. Idle time counts during upload and response body transfer,
+pausing while the application has buffered bytes. The total deadline covers
+the redirect chain and reads. The continue timer permits upload when a peer
+ignores the expectation. Set `wire_limit` for a separate pre-decoding cap.
+The HTTP/2 control budget counts window updates and limits accumulated credit.
+Very long quiet sessions with frequent peer pings can reach the limit.
+
+A server can finish its response before the upload. Check
+`Response::upload_complete()` to see whether the transport accepted the body.
+An early success with missing upload bytes preserves the response status and
+reports `Upload` at body end. Only the server can confirm persistence.
+A 204 with framing fields, including a zero Content-Length, is rejected.
 
 ## Policy
+
+Set `https_only` to prohibit cleartext. With `https_or_loopback`, cleartext
+is limited to direct loopback addresses or localhost pinned to loopback.
+That exception bypasses custom connectors and rejects nonlocal overrides.
 
 Redirects default to manual. Follow mode refuses HTTPS downgrades, strips
 credentials and custom headers across origins, and returns the original
@@ -68,10 +91,15 @@ response when following would require replaying a stream or sending a body
 to another origin. A 308 without Location remains a response.
 `retry_after` takes the caller's clock. `NotSent` indicates failed admission
 before encoding. `Refused` reports an HTTP/2 refusal before a response.
-Treat ambiguous connection failures as potentially processed.
+A later redirect hop that fails admission or connection setup yields
+`RedirectAfterDispatch`. Treat ambiguous failures as potentially processed.
+A proxy authentication error can follow dispatch, including on a redirect.
 
 `resume::download` sends an identity range with a strong validator and
-requires a matching 206, ETag, Content-Range and byte count. On a resume
+requires a matching 206, ETag, Content-Range and byte count.
+Pass the complete URL including signed query parameters. Changing it after
+construction invalidates the request. Prefer `resume::download_sized` to
+also pin the original total length. Stage bytes until EOF confirms the size. On a resume
 error do not append further. Start over if the representation changed.
 For uploads pass a reader restricted to one chunk to `resume::upload`.
 Use the server's acknowledged offset after each attempt, with

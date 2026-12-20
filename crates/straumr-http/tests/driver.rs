@@ -1,3 +1,4 @@
+#![cfg(feature = "client")]
 use std::{
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
@@ -215,7 +216,9 @@ fn driver_override_redirect() {
             .unwrap()
     });
     let (from, t) = server(move |mut s| {
-        assert!(head(&mut s).contains("host: site.invalid\r\n"));
+        let received = head(&mut s);
+        assert!(received.contains("host: site.invalid\r\n"));
+        assert!(received.contains("user-agent: secret"));
         write!(
             s,
             "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\n\r\n"
@@ -224,6 +227,11 @@ fn driver_override_redirect() {
     });
     let mut cfg = Config {
         redirects: Redirect::Follow(1),
+        user_agent: Some({
+            let mut agent = http::HeaderValue::from_static("secret");
+            agent.set_sensitive(true);
+            agent
+        }),
         ..setup()
     };
     cfg.addresses.insert(
@@ -562,4 +570,315 @@ fn driver_auth_and_form() {
             .unwrap()
     );
     t.join().unwrap()
+}
+
+#[test]
+fn driver_redirect_errors_are_not_first_hop_refusals() {
+    let (url, t) = server(|mut s| {
+        assert!(head(&mut s).starts_with("post "));
+        s.write_all(b"HTTP/1.1 303 See Other\r\nLocation: http://other.invalid/\r\nContent-Length: 0\r\n\r\n").unwrap();
+    });
+    let c = BlockingClient::new(Config {
+        redirects: Redirect::Follow(1),
+        https_or_loopback: true,
+        ..setup()
+    });
+    assert_eq!(
+        c.send(Request::new(Method::POST, &url).unwrap()).err(),
+        Some(Error::RedirectAfterDispatch)
+    );
+    t.join().unwrap();
+}
+
+#[test]
+fn driver_loopback_is_direct_and_cannot_be_overridden_off_host() {
+    let never = Arc::new(Never(AtomicUsize::new(0)));
+    let c = BlockingClient::new(Config {
+        connector: never.clone(),
+        https_or_loopback: true,
+        addresses: [("localhost".into(), "192.0.2.1:80".parse().unwrap())].into(),
+        ..setup()
+    });
+    for url in ["http://localhost/", "http://a.test/"] {
+        assert_eq!(
+            c.send(Request::get(url).unwrap()).err(),
+            Some(Error::Invalid)
+        );
+    }
+    let (url, t) = server(|mut s| {
+        head(&mut s);
+        s.write_all(b"HTTP/1.1 407 Origin\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+    });
+    assert_eq!(c.send(Request::get(&url).unwrap()).unwrap().status, 407);
+    t.join().unwrap();
+    assert_eq!(never.0.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn driver_head_and_idle_are_separate() {
+    let result = exchange(
+        Config {
+            idle_timeout: T,
+            head_timeout: T * 6,
+            ..setup()
+        },
+        |s| {
+            thread::sleep(T * 2);
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+        },
+    );
+    assert_eq!(result.unwrap(), b"ok");
+    let (url, t) = server(|mut s| {
+        head(&mut s);
+        thread::sleep(T * 3)
+    });
+    let mut req = Request::get(&url).unwrap();
+    req.head_timeout = Some(T);
+    assert_eq!(
+        BlockingClient::new(setup()).send(req).err(),
+        Some(Error::HeadTimeout)
+    );
+    t.join().unwrap();
+}
+
+#[test]
+fn driver_resume_pins_size_and_representation() {
+    for (size, extra) in [
+        (7, ""),
+        (6, "Content-Type: multipart/byteranges; boundary=x\r\n"),
+    ] {
+        let (url, t) = server(move |mut s| {
+            head(&mut s);
+            write!(s,"HTTP/1.1 206 Partial\r\nETag: \"a\"\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\n{extra}\r\ndef").unwrap();
+        });
+        let request = resume::download_sized(&url, 3, "\"a\"", size).unwrap();
+        assert_eq!(
+            BlockingClient::new(setup()).send(request).err(),
+            Some(Error::Resume)
+        );
+        t.join().unwrap();
+    }
+}
+
+#[test]
+fn driver_wire_limit_and_no_content_framing() {
+    assert_eq!(
+        exchange(
+            Config {
+                wire_limit: 2,
+                ..setup()
+            },
+            |s| s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc")
+                .unwrap()
+        ),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        exchange(setup(), |s| s
+            .write_all(b"HTTP/1.1 204 Empty\r\nContent-Length: 0\r\n\r\n")
+            .unwrap()),
+        Err(Error::Protocol)
+    );
+    assert!(
+        Request::get("http://a/")
+            .unwrap()
+            .basic("x:y", "z")
+            .is_err()
+    );
+    assert!(
+        Request::get("http://a/")
+            .unwrap()
+            .bearer("x\r\nInjected: true")
+            .is_err()
+    );
+    assert!(
+        Request::get("http://a/")
+            .unwrap()
+            .bearer("secret")
+            .unwrap()
+            .headers["authorization"]
+            .is_sensitive()
+    );
+}
+
+#[test]
+fn driver_deadline_reaches_connector_and_late_success_is_dropped() {
+    struct Slow;
+    impl Connector for Slow {
+        fn connect(&self, target: Target) -> Connect {
+            assert!(
+                target
+                    .deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    <= T
+            );
+            Box::pin(async move {
+                thread::sleep(T * 2);
+                Ok(Transport::origin(
+                    futures_lite::io::Cursor::new(Vec::new()),
+                    Protocol::Http1,
+                ))
+            })
+        }
+    }
+    let c = BlockingClient::new(Config {
+        connector: Arc::new(Slow),
+        connect_timeout: T,
+        ..setup()
+    });
+    assert_eq!(
+        c.send(Request::get("http://a/").unwrap()).err(),
+        Some(Error::ConnectTimeout)
+    );
+}
+
+#[cfg(feature = "tokio")]
+#[test]
+fn driver_cancellation_releases_dial_and_task_loss_wakes_body() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let never = Arc::new(Never(AtomicUsize::new(0)));
+    let c = Client::tokio(Config {
+        connector: never.clone(),
+        protocol: Protocol::Http2,
+        max_connections_per_host: 1,
+        ..setup()
+    });
+    runtime.block_on(async {
+        for _ in 0..3 {
+            assert!(
+                futures_lite::future::poll_once(c.send(Request::get("http://a/").unwrap()))
+                    .await
+                    .is_none()
+            );
+        }
+    });
+    assert_eq!(never.0.load(Ordering::SeqCst), 3);
+    let (url, t) = server(|mut s| {
+        head(&mut s);
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\na")
+            .unwrap();
+        assert_eq!(s.read(&mut [0]).unwrap(), 0);
+    });
+    let response = runtime
+        .block_on(Client::tokio(setup()).send(Request::get(&url).unwrap()))
+        .unwrap();
+    drop(runtime);
+    assert_eq!(
+        futures_lite::future::block_on(response.bytes()),
+        Err(Error::Transport)
+    );
+    t.join().unwrap();
+}
+
+#[test]
+fn early_success_preserves_status_and_reports_unsent_upload() {
+    for protocol in [Protocol::Http1, Protocol::Http2] {
+        let (url, t) = match protocol {
+            Protocol::Http1 => server(|mut s| {
+                head(&mut s);
+                s.write_all(b"HTTP/1.1 204 Empty\r\n\r\n").unwrap();
+            }),
+            Protocol::Http2 => h2_peer(|s| {
+                let _ = s.write_all(&[frame(1, 5, 1, &[0x89]), frame(3, 0, 1, &[0; 4])].concat());
+            }),
+        };
+        let mut request = Request::new(Method::PUT, &url)
+            .unwrap()
+            .body(Body::bytes(b"not sent"));
+        request.expect_continue = true;
+        let response = BlockingClient::new(Config {
+            protocol,
+            ..setup()
+        })
+        .send(request)
+        .unwrap();
+        assert_eq!(response.status, 204);
+        assert!(!response.upload_complete());
+        assert_eq!(response.bytes(), Err(Error::Upload));
+        t.join().unwrap();
+    }
+}
+
+#[test]
+fn zero_length_and_mutated_resume_are_checked_before_dial() {
+    let never = Arc::new(Never(AtomicUsize::new(0)));
+    let c = BlockingClient::new(Config {
+        connector: never.clone(),
+        ..setup()
+    });
+    let request = Request::new(Method::POST, "http://a/")
+        .unwrap()
+        .body(Body::reader(io::Cursor::new(b"extra"), Some(0)));
+    assert_eq!(c.send(request).err(), Some(Error::Upload));
+    for i in 0..5 {
+        let mut request = resume::download("http://a/a#fragment", 123, "\"tag\"").unwrap();
+        match i {
+            0 => request.url.set_path("/b"),
+            1 => request.method = Method::HEAD,
+            2 => request.headers.clear(),
+            3 => request.redirects = Some(Redirect::Follow(2)),
+            _ => request = request.header("accept-encoding", "gzip").unwrap(),
+        }
+        assert_eq!(c.send(request).err(), Some(Error::Resume));
+    }
+    assert_eq!(never.0.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn forwarding_checks_credentials_only_while_writing_the_head() {
+    struct Route(Arc<std::sync::atomic::AtomicBool>);
+    impl ForwardProxy for Route {
+        fn authorization(&self) -> Option<&http::HeaderValue> {
+            None
+        }
+        fn before_write(&mut self) -> Result<()> {
+            if self.0.load(Ordering::SeqCst) {
+                Err(Error::ProxyAuthenticationRejected)
+            } else {
+                Ok(())
+            }
+        }
+        fn response(&mut self, _: StatusCode) -> Result<()> {
+            Ok(())
+        }
+    }
+    impl Connector for Route {
+        fn connect(&self, target: Target) -> Connect {
+            let login = Route(self.0.clone());
+            Box::pin(async move {
+                let mut stream = Tcp.connect(target).await?;
+                stream.forward = Some(Box::new(login));
+                Ok(stream)
+            })
+        }
+    }
+    let revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let c = BlockingClient::new(Config {
+        connector: Arc::new(Route(revoked.clone())),
+        ..setup()
+    });
+    let (url, t) = server(move |mut s| {
+        assert!(head(&mut s).starts_with("put http://"));
+        revoked.store(true, Ordering::SeqCst);
+        s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+        let mut data = [0; 3];
+        s.read_exact(&mut data).unwrap();
+        assert_eq!(&data, b"abc");
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+    });
+    let mut req = Request::new(Method::PUT, &url)
+        .unwrap()
+        .body(Body::bytes(b"abc"));
+    req.expect_continue = true;
+    let r = c.send(req).unwrap();
+    assert!(r.upload_complete());
+    assert_eq!(r.text().unwrap(), "ok");
+    t.join().unwrap();
 }

@@ -14,3 +14,5 @@ Apache-2.0: Copyright (C) 2025 James Gober. [https://jamesgober.com]
 src/h2 including the frame, HPACK and connection tests. Adapted imports,
 formatting and punctuation, added client keepalive probes and ACK matching, and
 separated outbound HPACK storage from incoming continuation assembly.
+Extended control accounting, repeated settings handling, sensitive field
+encoding and client response validation. Added regression tests.

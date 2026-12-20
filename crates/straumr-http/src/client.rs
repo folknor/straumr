@@ -42,6 +42,10 @@ pub struct Config {
     pub connector: Arc<dyn Connector>,
     pub redirects: Redirect,
     pub https_only: bool,
+    /// Require HTTPS except for direct, pinned loopback HTTP.
+    pub https_or_loopback: bool,
+    /// Limit representation bytes before content decoding.
+    pub wire_limit: u64,
     pub decode: bool,
     pub body_limit: u64,
     pub user_agent: Option<HeaderValue>,
@@ -63,9 +67,11 @@ impl Default for Config {
             max_idle_per_host: 8,
             max_connections_per_host: 64,
             addresses: HashMap::new(),
-            connector: Arc::new(Tcp),
+            connector: Arc::new(Direct::default()),
             redirects: Redirect::Manual,
             https_only: false,
+            https_or_loopback: false,
+            wire_limit: 2 << 30,
             decode: true,
             body_limit: 2 << 30,
             user_agent: None,
@@ -74,10 +80,11 @@ impl Default for Config {
 }
 #[derive(Default)]
 struct Origin {
-    connections: Vec<Entry>,
+    connections: Vec<(Option<String>, Entry)>,
+    negotiated_h1: bool,
     dialing: usize,
     gate: Arc<async_lock::Mutex<()>>,
-    failure: Option<(Instant, Error)>,
+    failure: Option<(Instant, Option<String>, Error)>,
 }
 type Pool = Arc<Mutex<HashMap<String, Origin>>>;
 struct Dial(Pool, String);
@@ -120,26 +127,40 @@ impl Client {
         }
     }
 
-    async fn acquire(&self, url: &Url) -> Result<Reservation> {
+    async fn acquire(
+        &self,
+        url: &Url,
+        total: Instant,
+        local: Option<SocketAddr>,
+    ) -> Result<Reservation> {
         let cfg = &self.cfg;
         let key = url.origin().ascii_serialization();
         let started = Instant::now();
-        let gate = {
+        let deadline = after(started, cfg.connect_timeout).min(total);
+        let partition =
+            (local.is_none() && cfg.connector.path_dependent(url)).then(|| url.path().to_owned());
+        let (gate, serialize) = {
             let mut pool = self.pool.lock().unwrap();
             if pool.len() >= 256 && !pool.contains_key(&key) {
                 pool.retain(|_, p| {
                     p.dialing != 0
                         || Arc::strong_count(&p.gate) > 1
-                        || p.connections.iter().any(|c| c.available() && !c.idle())
+                        || p.connections.iter().any(|(_, c)| !c.closed() && !c.idle())
                 });
                 if pool.len() >= 256 {
                     return Err(Error::Limit);
                 }
             }
-            pool.entry(key.clone()).or_default().gate.clone()
+            let p = pool.entry(key.clone()).or_default();
+            (p.gate.clone(), !p.negotiated_h1)
         };
-        let _lock = if cfg.protocol == Protocol::Http2 {
-            Some(gate.lock().await)
+        let _lock = if cfg.protocol == Protocol::Http2 && serialize {
+            Some(
+                until(deadline, Error::ConnectTimeout, async {
+                    Ok(gate.lock().await)
+                })
+                .await?,
+            )
         } else {
             None
         };
@@ -147,8 +168,8 @@ impl Client {
             let mut pool = self.pool.lock().unwrap();
             let p = pool.get_mut(&key).ok_or(Error::NotSent)?;
             let mut idle = 0;
-            p.connections.retain(|c| {
-                if !c.available() {
+            p.connections.retain(|(_, c)| {
+                if c.closed() {
                     return false;
                 }
                 if c.idle() {
@@ -160,14 +181,24 @@ impl Client {
             });
             if cfg.max_idle_per_host > 0
                 && !cfg.pool_idle.is_zero()
-                && let Some(r) = p.connections.iter().find_map(Entry::reserve)
+                && let Some(r) = p
+                    .connections
+                    .iter()
+                    .filter(|(k, _)| *k == partition)
+                    .find_map(|(_, c)| c.reserve())
             {
                 return Ok(r);
             }
-            if let Some((when, e)) = p.failure
+            if let Some((when, ref k, e)) = p.failure
                 && when >= started
+                && *k == partition
             {
                 return Err(e);
+            }
+            if p.connections.len() + p.dialing >= cfg.max_connections_per_host
+                && let Some(i) = p.connections.iter().position(|(_, c)| c.idle())
+            {
+                p.connections.swap_remove(i);
             }
             if p.connections.len() + p.dialing >= cfg.max_connections_per_host {
                 return Err(Error::NotSent);
@@ -177,34 +208,42 @@ impl Client {
         let _dial = Dial(self.pool.clone(), key.clone());
         let target = Target {
             url: url.clone(),
-            address: cfg
+            deadline,
+            address: local.or(cfg
                 .addresses
                 .get(url.host_str().ok_or(Error::Invalid)?)
-                .copied(),
+                .copied()),
             protocol: cfg.protocol,
             keepalive: cfg.tcp_keepalive,
             driver: self.driver,
         };
-        let transport = until(
-            after(started, cfg.connect_timeout),
-            Error::ConnectTimeout,
-            cfg.connector.connect(target),
-        )
+        let transport = until(deadline, Error::ConnectTimeout, async {
+            if local.is_some() {
+                Tcp.connect(target).await
+            } else {
+                cfg.connector.connect(target).await
+            }
+        })
         .await;
+        if Instant::now() >= total {
+            return Err(Error::TotalTimeout);
+        }
         let stream = match transport {
-            Ok(t) => t,
+            Ok(t) if Instant::now() < deadline => t,
+            Ok(_) => return Err(Error::ConnectTimeout),
             Err(e) => {
                 if let Some(p) = self.pool.lock().unwrap().get_mut(&key) {
-                    p.failure = Some((Instant::now(), e))
+                    p.failure = Some((Instant::now(), partition, e))
                 }
                 return Err(e);
             }
         };
-        let entry = session::spawn(stream, cfg.clone(), self.driver)?;
-        let r = entry.reserve().ok_or(Error::NotSent)?;
+        let is_h1 = stream.protocol == Protocol::Http1;
+        let (entry, r) = session::spawn(stream, cfg.clone(), self.driver)?;
         let mut pool = self.pool.lock().unwrap();
         let p = pool.get_mut(&key).ok_or(Error::NotSent)?;
-        p.connections.push(entry);
+        p.negotiated_h1 = is_h1;
+        p.connections.push((partition, entry));
         Ok(r)
     }
 
@@ -213,12 +252,35 @@ impl Client {
             Instant::now(),
             req.timeout.unwrap_or(self.cfg.total_timeout),
         );
-        until(end, Error::TotalTimeout, self.follow(req, end)).await
+        let mut redirected = false;
+        let result = or(self.follow(req, end, &mut redirected), async {
+            async_io::Timer::at(end).await;
+            Err(Error::TotalTimeout)
+        })
+        .await;
+        match result {
+            Err(
+                Error::Invalid
+                | Error::Limit
+                | Error::Connect
+                | Error::OriginTls
+                | Error::ConnectTimeout
+                | Error::NotSent
+                | Error::Refused,
+            ) if redirected => Err(Error::RedirectAfterDispatch),
+            result => result,
+        }
     }
-    async fn follow(&self, mut req: Request, end: Instant) -> Result<Response> {
+    async fn follow(
+        &self,
+        mut req: Request,
+        end: Instant,
+        redirected: &mut bool,
+    ) -> Result<Response> {
         let cfg = &self.cfg;
         let redirects = req.redirects.unwrap_or(cfg.redirects);
         let mut hops = 0;
+        let mut left_origin = false;
         loop {
             req.url.set_fragment(None);
             if !matches!(req.url.scheme(), "http" | "https")
@@ -247,7 +309,34 @@ impl Client {
             }) {
                 return Err(Error::Invalid);
             }
-            if let Some(agent) = &cfg.user_agent {
+            let local = if cfg.https_or_loopback && req.url.scheme() == "http" {
+                let ip = match req.url.host() {
+                    Some(url::Host::Domain("localhost")) => std::net::Ipv4Addr::LOCALHOST.into(),
+                    Some(url::Host::Ipv4(ip)) if ip.is_loopback() => ip.into(),
+                    Some(url::Host::Ipv6(ip)) if ip.is_loopback() => ip.into(),
+                    _ => return Err(Error::Invalid),
+                };
+                let addr = cfg
+                    .addresses
+                    .get(req.url.host_str().ok_or(Error::Invalid)?)
+                    .copied()
+                    .unwrap_or(SocketAddr::new(
+                        ip,
+                        req.url.port_or_known_default().ok_or(Error::Invalid)?,
+                    ));
+                if !addr.ip().is_loopback() {
+                    return Err(Error::Invalid);
+                }
+                Some(addr)
+            } else {
+                None
+            };
+            if req.headers.len() > 2048 {
+                return Err(Error::Limit);
+            }
+            if let Some(agent) = &cfg.user_agent
+                && (!left_origin || !agent.is_sensitive())
+            {
                 req.headers.entry(USER_AGENT).or_insert(agent.clone());
             }
             let range = req.headers.contains_key(RANGE);
@@ -266,6 +355,16 @@ impl Client {
             {
                 return Err(Error::Limit);
             }
+            if let Some(pin) = &req.resume {
+                pin.validate(&req)?;
+            }
+            // A declared zero is already a complete body on the wire. Prove
+            // EOF before acquiring a connection, even with Expect enabled.
+            if req.body.length == Some(0) && !req.body.is_empty() {
+                let mut reader = std::mem::replace(&mut req.body, Body::empty()).open();
+                reader.read(&mut [0]).await.map_err(|_| Error::Upload)?;
+                req.expect_continue = false;
+            }
             let limit = req.limit.unwrap_or(cfg.body_limit);
             let method = req.method.clone();
             let url = req.url.clone();
@@ -273,9 +372,15 @@ impl Client {
             let empty = req.body.is_empty();
             let mut headers = req.headers.clone();
             let expect_continue = req.expect_continue;
-            let reserve = self.acquire(&url).await?;
+            let pin = req.resume.clone();
+            let head_timeout = req.head_timeout;
+            if Instant::now() >= end {
+                return Err(Error::TotalTimeout);
+            }
+            let reserve = self.acquire(&url, end, local).await?;
             let (mut head, reader) = reserve.start(req, end).await?;
-            let expected = resume::check(&headers, head.status.as_u16(), &head.headers)?;
+            let expected =
+                resume::check(pin.as_ref(), &headers, head.status.as_u16(), &head.headers)?;
             let status = head.status.as_u16();
             if !matches!(redirects, Redirect::Manual)
                 && head.status.is_redirection()
@@ -306,7 +411,9 @@ impl Client {
                         return Err(Error::Redirect);
                     }
                     hops += 1;
+                    *redirected = true;
                     if cross {
+                        left_origin = true;
                         let mut clean = HeaderMap::new();
                         for k in [ACCEPT, ACCEPT_LANGUAGE, ACCEPT_ENCODING, USER_AGENT] {
                             if let Some(v) = headers.get(&k)
@@ -339,6 +446,8 @@ impl Client {
                         },
                         expect_continue: !rewrite && expect_continue,
                         timeout: None,
+                        head_timeout,
+                        resume: None,
                         redirects: None,
                         limit: Some(limit),
                     };
@@ -346,6 +455,7 @@ impl Client {
                     continue;
                 }
             }
+            let reader = decode::bounded(reader, cfg.wire_limit);
             let reader = if cfg.decode
                 && !range
                 && method != Method::HEAD
@@ -365,6 +475,7 @@ pub struct Response {
     pub url: Url,
     pub protocol: Protocol,
     pub headers: HeaderMap,
+    upload_complete: Arc<std::sync::atomic::AtomicBool>,
     reader: Option<Reader>,
     timer: async_io::Timer,
     end: Instant,
@@ -385,12 +496,19 @@ impl Response {
             url,
             protocol: head.protocol,
             headers: head.headers,
+            upload_complete: head.upload_complete,
             reader: Some(reader),
             timer: async_io::Timer::at(end),
             end,
             left,
             expected,
         }
+    }
+    /// Whether the transport has accepted the request body. A successful
+    /// response can arrive earlier. This does not prove remote persistence.
+    pub fn upload_complete(&self) -> bool {
+        self.upload_complete
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
     pub async fn chunk(&mut self) -> Result<Option<Vec<u8>>> {
         let mut data = vec![0; 16384];
@@ -425,7 +543,13 @@ impl AsyncRead for Response {
             return Poll::Ready(Err(io::Error::other(Error::TotalTimeout)));
         }
         let reader = s.reader.as_mut().unwrap();
-        let n = match std::task::ready!(Pin::new(reader).poll_read(cx, out)) {
+        let max = s
+            .left
+            .min(s.expected.unwrap_or(u64::MAX))
+            .saturating_add(1)
+            .min(16384)
+            .min(out.len() as u64) as usize;
+        let n = match std::task::ready!(Pin::new(reader).poll_read(cx, &mut out[..max])) {
             Ok(n) => n,
             Err(e) => {
                 s.reader = None;

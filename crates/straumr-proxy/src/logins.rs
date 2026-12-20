@@ -133,6 +133,14 @@ impl Permit {
             _ => Ok(()),
         }
     }
+    #[cfg(feature = "http")]
+    pub fn forwarding(&mut self) -> Result<()> {
+        self.check()?;
+        // Silence after a proven login may just mean a slow origin.
+        let unknown = self.entry.lock().state == State::Unknown;
+        self.pending = unknown;
+        Ok(())
+    }
     pub fn accepted(&self) {
         let mut login = self.entry.lock();
         if login.state == State::Unknown {

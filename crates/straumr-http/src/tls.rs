@@ -17,8 +17,11 @@ const MAX_QUIET: usize = 1 << 20;
 type Make = dyn Fn(&str, &[&[u8]]) -> io::Result<Config> + Send + Sync;
 /// How a TLS peer is authenticated. The default trusts the root sets that
 /// are compiled in, see the `webpki-roots` and `native-roots` features.
-#[derive(Clone)]
-pub struct TlsPolicy(Arc<Make>);
+#[derive(Clone, Default)]
+pub struct TlsPolicy(
+    Option<Arc<Make>>,
+    Arc<async_lock::Mutex<Option<RootCertStore>>>,
+);
 impl fmt::Debug for TlsPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("TlsPolicy(..)")
@@ -26,18 +29,6 @@ impl fmt::Debug for TlsPolicy {
 }
 fn alpn(offer: &[&[u8]]) -> Vec<Vec<u8>> {
     offer.iter().map(|p| p.to_vec()).collect()
-}
-impl Default for TlsPolicy {
-    fn default() -> Self {
-        Self::custom(|name, offer| {
-            Ok(Config::builder()
-                .os_rng()
-                .roots(RootCertStore::configured()?)
-                .server_name(name)
-                .alpn(alpn(offer))
-                .build())
-        })
-    }
 }
 impl TlsPolicy {
     /// Trust exactly these roots.
@@ -69,24 +60,45 @@ impl TlsPolicy {
     pub fn custom(
         make: impl Fn(&str, &[&[u8]]) -> io::Result<Config> + Send + Sync + 'static,
     ) -> Self {
-        Self(Arc::new(make))
+        Self(Some(Arc::new(make)), Arc::default())
     }
-    pub(crate) async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
+    pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         io: S,
         name: &str,
         offer: &[&[u8]],
         heard: &AtomicBool,
     ) -> io::Result<TlsStream<S>> {
-        let config = (self.0)(name.trim_end_matches('.'), offer)?;
+        let name = name.strip_suffix('.').unwrap_or(name);
+        let config = if let Some(make) = &self.0 {
+            make(name, offer)?
+        } else {
+            let mut cache = self.1.lock().await;
+            if cache.is_none() {
+                *cache = Some(blocking::unblock(RootCertStore::configured).await?);
+            }
+            Config::builder()
+                .os_rng()
+                .roots(cache.as_ref().unwrap().clone())
+                .server_name(name)
+                .alpn(alpn(offer))
+                .build()
+        };
         let conn = Connection::client(&config).map_err(invalid)?;
-        TlsStream::handshake(io, conn, heard).await
+        let stream = TlsStream::handshake(io, conn, heard).await?;
+        if stream.protocol().is_some_and(|p| !offer.contains(&p)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected ALPN",
+            ));
+        }
+        Ok(stream)
     }
 }
 fn invalid(e: straumr_tls::tls::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e)
 }
-pub(crate) fn is_certificate_error(e: &io::Error) -> bool {
+pub fn is_certificate_error(e: &io::Error) -> bool {
     e.get_ref()
         .and_then(|e| e.downcast_ref::<straumr_tls::tls::Error>())
         .is_some_and(straumr_tls::tls::Error::is_certificate_error)
@@ -117,7 +129,7 @@ impl<S> TlsStream<S> {
     }
     /// The stream, the session and the decrypted bytes nobody has read.
     /// Only for a session with no ciphertext left to write.
-    pub(crate) fn into_parts(mut self) -> io::Result<(S, Connection, Vec<u8>)> {
+    pub fn into_parts(mut self) -> io::Result<(S, Connection, Vec<u8>)> {
         self.check()?;
         self.pull()?;
         if self.written < self.wire.len() {

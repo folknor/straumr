@@ -42,6 +42,7 @@ function serve(req, res) {
   if (encode) {
     let data = encode(Buffer.alloc(100000, 90))
     if (path.endsWith("/bad")) data = data.subarray(0, data.length - 1)
+    if (path.endsWith("/junk")) data = Buffer.concat([data,Buffer.from("junk")])
     if (path.endsWith("/multi")) data = Buffer.concat([data,data])
     res.writeHead(200, {"content-encoding":encoding, "content-length":data.length})
     res.end(data)
