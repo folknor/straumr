@@ -2334,6 +2334,7 @@ impl ClientConnection12 {
 
             crate::tls::pki::check_stapled_ocsp_for_issuer(
                 &self.config.roots,
+                &self.config.crls,
                 &self.leaf_issuer.take().ok_or(Error::BadCertificate)?,
                 &leaf,
                 &ocsp,

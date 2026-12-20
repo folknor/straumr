@@ -3,6 +3,7 @@
 mod crls;
 mod ocsp;
 mod policy;
+mod public_suffix;
 mod search;
 mod store;
 mod verify;

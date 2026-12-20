@@ -191,6 +191,7 @@ impl ResumptionSession {
             && evidence.staple.as_deref().is_none_or(|staple| {
                 super::pki::check_stapled_ocsp_for_issuer(
                     &config.roots,
+                    &config.crls,
                     &path.leaf_issuer,
                     &leaf,
                     staple,

@@ -1,47 +1,38 @@
-reject pathlen::validation-ignores-pathlen-in-leaf TLS rejects unpinned CA leaves
-accept pathlen::max-chain-depth-0-exhausted Fixed TLS path bound, no per-call depth override
-accept pathlen::max-chain-depth-1-exhausted Fixed TLS path bound, no per-call depth override
-accept rfc5280::aki::leaf-missing-aki Key identifiers are hints, issuer name and signature decide
-accept rfc5280::aki::intermediate-missing-aki Key identifiers are hints, issuer name and signature decide
-accept rfc5280::aki::cross-signed-root-missing-aki Key identifiers are hints, issuer name and signature decide
-accept rfc5280::crl::crlnumber-missing Advisory CRLs, no current authenticated revocation of this serial
-accept rfc5280::crl::issuer-missing-crlsign Advisory CRLs, no current authenticated revocation of this serial
-accept rfc5280::crl::crl-invalid-signature Advisory CRLs, no current authenticated revocation of this serial
-accept rfc5280::crl::crl-wrong-signing-key Advisory CRLs, no current authenticated revocation of this serial
-accept rfc5280::crl::this-update-in-future Advisory CRLs, no current authenticated revocation of this serial
-accept rfc5280::crl::next-update-in-past Advisory CRLs, no current authenticated revocation of this serial
-accept rfc5280::crl::crl-validity-no-overlap Advisory CRLs, no current authenticated revocation of this serial
-accept rfc5280::nc::permitted-dns-match-noncritical Enforce even noncritical constraints
-accept rfc5280::nc::invalid-dnsname-leading-period Leading dot denotes subdomains only
-accept rfc5280::pc::ica-noncritical-pc Enforce even noncritical constraints
-accept rfc5280::ski::root-missing-ski Issuer key identifiers are optional for path validation
-accept rfc5280::ski::intermediate-missing-ski Issuer key identifiers are optional for path validation
-accept rfc5280::validity::expired-root Anchor dates outside the path
-accept rfc5280::root-non-critical-basic-constraints Anchor basic constraints enforced regardless of criticality
-reject rfc5280::ca-as-leaf TLS rejects unpinned CA leaves
-reject rfc9881::ml-dsa-44 Unsupported ML-DSA
-reject rfc9881::ml-dsa-65 Unsupported ML-DSA
-reject rfc9881::ml-dsa-87 Unsupported ML-DSA
-accept webpki::aki::root-with-aki-missing-keyidentifier Key identifiers are hints, issuer name and signature decide
-accept webpki::aki::root-with-aki-authoritycertissuer Key identifiers are hints, issuer name and signature decide
-accept webpki::aki::root-with-aki-authoritycertserialnumber Key identifiers are hints, issuer name and signature decide
-accept webpki::aki::root-with-aki-all-fields Key identifiers are hints, issuer name and signature decide
-accept webpki::aki::root-with-aki-ski-mismatch Key identifiers are hints, issuer name and signature decide
-accept webpki::cn::ipv4-hex-mismatch Only SAN establishes identity
-accept webpki::cn::ipv4-leading-zeros-mismatch Only SAN establishes identity
-accept webpki::cn::ipv6-uppercase-mismatch Only SAN establishes identity
-accept webpki::cn::ipv6-uncompressed-mismatch Only SAN establishes identity
-accept webpki::cn::ipv6-non-rfc5952-mismatch Only SAN establishes identity
-accept webpki::cn::punycode-not-in-san Only SAN establishes identity
-accept webpki::cn::not-in-san Only SAN establishes identity
-accept webpki::cn::case-mismatch Only SAN establishes identity
-accept webpki::crl::crl-duplicate-revoked-serial Advisory CRLs, no current authenticated revocation of this serial
-accept webpki::eku::ee-anyeku Check required purpose when EKU present, allow extra purposes and either criticality
-accept webpki::eku::ee-critical-eku Check required purpose when EKU present, allow extra purposes and either criticality
-accept webpki::eku::ee-without-eku Check required purpose when EKU present, allow extra purposes and either criticality
-accept webpki::eku::root-has-eku Check required purpose when EKU present, allow extra purposes and either criticality
-accept webpki::san::public-suffix-multi-label-wildcard-san Two-label minimum suffix, no public suffix list
-accept webpki::san::san-critical-with-nonempty-subject Critical SAN processed with any subject
-accept webpki::malformed-aia No AIA fetching, unused noncritical extension
-accept webpki::forbidden-rsa-not-divisible-by-8-in-root Check actual bit length, no octet alignment rule
-accept webpki::forbidden-rsa-key-not-divisible-by-8-in-leaf Check actual bit length, no octet alignment rule
+reject pathlen::validation-ignores-pathlen-in-leaf The leaf is a CA certificate; an unpinned CA leaf is refused, as rustls-webpki does
+accept pathlen::max-chain-depth-0-exhausted Harness option: the API has a fixed bound of ten certificates below the anchor and no per-call depth
+accept pathlen::max-chain-depth-1-exhausted Harness option: the API has a fixed bound of ten certificates below the anchor and no per-call depth
+accept rfc5280::aki::leaf-missing-aki RFC 5280 4.2.1.1 binds issuing CAs; paths are found by issuer name and signature, as in Chromium and rustls-webpki
+accept rfc5280::aki::intermediate-missing-aki RFC 5280 4.2.1.1 binds issuing CAs; paths are found by issuer name and signature, as in Chromium and rustls-webpki
+accept rfc5280::aki::cross-signed-root-missing-aki RFC 5280 4.2.1.1 binds issuing CAs; the anchor is a name and key, its own AKI is not path input
+accept rfc5280::nc::permitted-dns-match-noncritical Constraints are enforced whatever the critical bit, which only ever narrows; the critical bit binds the CA
+accept rfc5280::nc::invalid-dnsname-leading-period A leading-dot dNSName constraint is read as subdomains only, narrower than the bare name, as OpenSSL and Go read it
+accept rfc5280::pc::ica-noncritical-pc Policy constraints are enforced whatever the critical bit; marking them critical binds the CA, not the relying party
+accept rfc5280::ski::root-missing-ski RFC 5280 4.2.1.2 binds issuing CAs; key identifiers play no part in path validation
+accept rfc5280::ski::intermediate-missing-ski RFC 5280 4.2.1.2 binds issuing CAs; key identifiers play no part in path validation
+accept rfc5280::validity::expired-root RFC 5280 6.1.1(d) makes the anchor a name and key without dates; Chromium and rustls-webpki ignore root expiry too
+accept rfc5280::root-non-critical-basic-constraints The anchor's basicConstraints are enforced whatever the critical bit; marking it critical binds the CA
+reject rfc5280::ca-as-leaf The leaf is a CA certificate; an unpinned CA leaf is refused, as rustls-webpki does
+reject rfc9881::ml-dsa-44 ML-DSA keys are outside the TLS profile, which has no signature scheme to use them
+reject rfc9881::ml-dsa-65 ML-DSA keys are outside the TLS profile, which has no signature scheme to use them
+reject rfc9881::ml-dsa-87 ML-DSA keys are outside the TLS profile, which has no signature scheme to use them
+accept webpki::aki::root-with-aki-missing-keyidentifier BR 7.1.2.1.3 binds the root's issuer; the anchor is a name and key and its AKI is not read
+accept webpki::aki::root-with-aki-authoritycertissuer BR 7.1.2.1.3 binds the root's issuer; the anchor is a name and key and its AKI is not read
+accept webpki::aki::root-with-aki-authoritycertserialnumber BR 7.1.2.1.3 binds the root's issuer; the anchor is a name and key and its AKI is not read
+accept webpki::aki::root-with-aki-all-fields BR 7.1.2.1.3 binds the root's issuer; the anchor is a name and key and its AKI is not read
+accept webpki::aki::root-with-aki-ski-mismatch BR 7.1.2.1.3 binds the root's issuer; the anchor is a name and key and its AKI is not read
+accept webpki::cn::ipv4-hex-mismatch RFC 9525: identity comes from the SAN only and the CN is never read, as in Chromium; BR 7.1.4.3 binds the CA
+accept webpki::cn::ipv4-leading-zeros-mismatch RFC 9525: identity comes from the SAN only and the CN is never read, as in Chromium; BR 7.1.4.3 binds the CA
+accept webpki::cn::ipv6-uppercase-mismatch RFC 9525: identity comes from the SAN only and the CN is never read, as in Chromium; BR 7.1.4.3 binds the CA
+accept webpki::cn::ipv6-uncompressed-mismatch RFC 9525: identity comes from the SAN only and the CN is never read, as in Chromium; BR 7.1.4.3 binds the CA
+accept webpki::cn::ipv6-non-rfc5952-mismatch RFC 9525: identity comes from the SAN only and the CN is never read, as in Chromium; BR 7.1.4.3 binds the CA
+accept webpki::cn::punycode-not-in-san RFC 9525: identity comes from the SAN only and the CN is never read, as in Chromium; BR 7.1.4.3 binds the CA
+accept webpki::cn::not-in-san RFC 9525: identity comes from the SAN only and the CN is never read, as in Chromium; BR 7.1.4.3 binds the CA
+accept webpki::cn::case-mismatch RFC 9525: identity comes from the SAN only and the CN is never read, as in Chromium; BR 7.1.4.3 binds the CA
+accept webpki::eku::ee-anyeku The leaf lists serverAuth, which is required; the extra anyExtendedKeyUsage BR 7.1.2.7.10 forbids binds the CA
+accept webpki::eku::ee-critical-eku The leaf lists serverAuth, which is required; the critical bit BR 7.1.2.7.6 forbids binds the CA
+accept webpki::eku::ee-without-eku RFC 5280 4.2.1.12: no EKU leaves the key unrestricted; Chromium and Go accept it, BR 7.1.2.7.6 binds the CA
+accept webpki::eku::root-has-eku The root's EKU is enforced as a constraint and lists serverAuth; BR 7.1.2.1.2 forbidding it binds the CA
+accept webpki::san::san-critical-with-nonempty-subject RFC 5280 4.2.1.6 lets a critical SAN be processed whatever the subject; the BR rule on its critical bit binds the CA
+accept webpki::malformed-aia AIA is never fetched or read, and RFC 5280 4.2 lets a noncritical extension go unprocessed
+accept webpki::forbidden-rsa-not-divisible-by-8-in-root The key is judged by its bit length against the policy floor; BR 6.1.5 octet alignment binds the CA
+accept webpki::forbidden-rsa-key-not-divisible-by-8-in-leaf The key is judged by its bit length against the policy floor; BR 6.1.5 octet alignment binds the CA

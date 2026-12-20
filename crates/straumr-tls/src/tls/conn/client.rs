@@ -3316,6 +3316,7 @@ impl ClientConnection {
             if let Some(ocsp) = self.peer_ocsp_response.as_deref() {
                 crate::tls::pki::check_stapled_ocsp_for_issuer(
                     &self.config.roots,
+                    &crls,
                     &key.leaf_issuer,
                     &leaf,
                     ocsp,

@@ -231,7 +231,7 @@ impl Search<'_> {
                 check_revocation(
                     &child.cert,
                     &issuer.key,
-                    Some(&issuer.cert),
+                    issuer.cert.key_usage().map_err(|_| Error::BadCertificate)?,
                     self.crls,
                     self.time,
                     self.policy,
@@ -280,7 +280,7 @@ impl Search<'_> {
             check_revocation(
                 &top.cert,
                 &a.key,
-                None,
+                a.key_usage,
                 self.crls,
                 self.time,
                 self.policy,

@@ -61,6 +61,9 @@ pub(crate) struct LeafIssuer {
     /// encoded in the issuing certificate (its `subjectPublicKey` BIT STRING
     /// content is what `issuerKeyHash` is computed over).
     pub(crate) spki_der: Vec<u8>,
+    /// The issuer's keyUsage mask, which decides whether a CRL it signed
+    /// can speak for a delegated OCSP responder it certified.
+    pub(crate) key_usage: Option<u16>,
 }
 
 impl LeafIssuer {
@@ -68,6 +71,7 @@ impl LeafIssuer {
         LeafIssuer {
             name_der: anchor.subject_der.clone(),
             spki_der: anchor.spki_der.clone(),
+            key_usage: anchor.key_usage,
         }
     }
 
@@ -78,6 +82,7 @@ impl LeafIssuer {
                 .map_err(|_| Error::BadCertificate)?
                 .to_vec(),
             spki_der: cert.spki_der().map_err(|_| Error::BadCertificate)?.to_vec(),
+            key_usage: cert.key_usage().map_err(|_| Error::BadCertificate)?,
         })
     }
 }
@@ -223,11 +228,9 @@ pub(crate) fn verify_chain(
 /// Like [`verify_chain`], but additionally consults `crls` for revocation
 /// after the regular signature/anchoring checks succeed.
 ///
-/// CRL coverage is **opt-in advisory**: a chain is rejected only when a CRL
-/// from `crls` whose issuer matches and whose signature verifies under the
-/// chain issuer's key contains the cert's serial. CRLs signed by an unknown
-/// key, or whose issuer name does not appear in the chain, are silently
-/// ignored.
+/// CRL coverage is **opt-in per issuer**: an issuer no CRL in `crls` names
+/// is not checked, and one that is named must have a usable CRL for each
+/// certificate it signed on the path ([`check_revocation`]).
 ///
 /// The live TLS entry point requires a usable clock.
 pub(crate) fn verify_chain_with_crls(
@@ -397,24 +400,36 @@ fn verify_chain_inner(
     .verify(chain)
 }
 
-/// Consults `crls` for any CRL whose issuer name matches `cert.issuer_der()`
-/// and whose signature verifies against `issuer_key`. If a matching CRL
-/// lists `cert.serial_bytes()`, the cert is revoked (returns
-/// [`Error::CertificateRevoked`]).
+/// Decides the revocation status of `cert` from the CRLs in `crls` that
+/// name its issuer (RFC 5280 §6.3).
 ///
-/// A CRL outside its `thisUpdate..=nextUpdate` window (when `now` is given)
-/// is treated as "not covering" - advisory behavior. CRLs that fail their
-/// own signature verification under the issuer key are silently skipped
-/// (an attacker cannot make us reject a chain by injecting a forged CRL).
+/// Configuring a CRL for an issuer is what asks for revocation checking of
+/// the certificates it signed, so the rule has three outcomes:
 ///
-/// An intermediate with keyUsage must assert cRLSign. For a locally
-/// trusted anchor retain the conservative veto of an authenticated CRL
-/// even when its own certificate lacks cRLSign.
-/// CRL signatures consume the same shared work allowance as path signatures.
+/// * No CRL in the store names the issuer: nothing was asked, `Ok`.
+/// * At least one of them is *usable* - signed by `issuer_key` under an
+///   algorithm `policy` permits, current at `now` (`thisUpdate <= now`, and
+///   `now <= nextUpdate` when present), and carrying the `cRLNumber` RFC 5280
+///   §5.2.3 requires: the cert is revoked ([`Error::CertificateRevoked`]) if
+///   any usable CRL lists its serial, otherwise `Ok`.
+/// * CRLs name the issuer but none is usable, or the issuer's keyUsage
+///   withholds `cRLSign` (§4.2.1.3, §6.3.3(f)), so none can be: the status
+///   is undetermined and the path fails closed with
+///   [`Error::BadCertificate`]. A forged, stale or future-dated list cannot
+///   hide a revocation, which is what rustls-webpki (unknown status denied)
+///   and OpenSSL (`unable to get CRL`, `CRL has expired`) do as well.
+///
+/// The store only ever holds complete CRLs: a delta CRL or one with an
+/// issuingDistributionPoint is refused when it is added, so "names the
+/// issuer" means "claims to cover every certificate the issuer signed".
+///
+/// `issuer_key_usage` is the issuer's keyUsage mask, whether it is an
+/// intermediate or the trust anchor. CRL signatures consume the same shared
+/// work allowance as path signatures.
 pub(super) fn check_revocation(
     cert: &Certificate,
     issuer_key: &AnyPublicKey,
-    issuer_cert: Option<&Certificate>,
+    issuer_key_usage: Option<u16>,
     crls: &CrlStore,
     now: Option<&Time>,
     policy: &SignaturePolicy,
@@ -422,64 +437,56 @@ pub(super) fn check_revocation(
 ) -> Result<(), Error> {
     let cert_issuer = cert.issuer_der().map_err(|_| Error::BadCertificate)?;
     let serial = cert.serial_bytes().map_err(|_| Error::BadCertificate)?;
-    // Re-encoded only when a CRL for this issuer reaches the policy check
-    // (most issuers have none).
-    let mut issuer_spki: Option<Vec<u8>> = None;
-    // RFC 5280 §6.3.3: a key used to sign a CRL MUST assert `cRLSign` in its
-    // keyUsage extension when one is present. This is a property of the
-    // issuer alone, so evaluate it once: an issuer that cannot validly sign
-    // CRLs makes every candidate CRL inadmissible.
-    if let Some(issuer) = issuer_cert
-        && let Some(mask) = issuer.key_usage().map_err(|_| Error::BadCertificate)?
-        && (mask & KU_CRL_SIGN) == 0
-    {
+    let mut candidates = crls.crls_with_issuer(cert_issuer).peekable();
+    if candidates.peek().is_none() {
         return Ok(());
     }
-    for crl in crls.crls_with_issuer(cert_issuer) {
+    if issuer_key_usage.is_some_and(|mask| mask & KU_CRL_SIGN == 0) {
+        return Err(Error::BadCertificate);
+    }
+    let issuer_spki = issuer_key.to_spki_der();
+    let mut usable = false;
+    for crl in candidates {
         // RFC 5280 §5.1.1.2: the CRL's `signatureAlgorithm` must be one we
         // accept under `policy` - the same whitelist that gates cert-chain
-        // signatures. A CRL signed with e.g. SHA-1-RSA is silently ignored
-        // (treated as "not consulted") under `SignaturePolicy::modern()`.
+        // signatures.
         let Ok(crl_sig_alg) = crl.signature_algorithm() else {
             continue;
         };
         let Some(crl_algo) = issuer_key.signature_algorithm(&crl_sig_alg) else {
             continue;
         };
-        if !policy.permits_certificate(
-            crl_algo,
-            issuer_spki.get_or_insert_with(|| issuer_key.to_spki_der()),
-        ) {
+        if !policy.permits_certificate(crl_algo, &issuer_spki) {
             continue;
         }
-        if !work.check_crl(
-            crl,
-            issuer_key,
-            issuer_spki.as_deref().ok_or(Error::BadCertificate)?,
-        )? {
+        if !matches!(crl.crl_number(), Ok(Some(_))) {
             continue;
         }
-        // Skip CRLs that are not currently valid (advisory: stale CRL ≈ no CRL).
         if let Some(n) = now {
             let this_update = crl.this_update().map_err(|_| Error::BadCertificate)?;
             let next_update = crl.next_update().map_err(|_| Error::BadCertificate)?;
-            let covers = match next_update {
-                Some(na) => Validity::new(this_update.clone(), na).accepts(n),
-                // No nextUpdate ⇒ treat as not stale (RFC 5280 allows nextUpdate
-                // to be omitted; clients accept indefinite freshness).
+            let current = match next_update {
+                Some(na) => Validity::new(this_update, na).accepts(n),
+                // RFC 5280 lets nextUpdate be omitted: no stated expiry.
                 None => Validity::new(this_update, n.clone()).accepts(n),
             };
-            if !covers {
+            if !current {
                 continue;
             }
         }
-        // A covering, validly-signed CRL gets the deciding vote.
-        let revoked = crl.is_revoked(serial).map_err(|_| Error::BadCertificate)?;
-        if revoked {
+        if !work.check_crl(crl, issuer_key, &issuer_spki)? {
+            continue;
+        }
+        usable = true;
+        if crl.is_revoked(serial).map_err(|_| Error::BadCertificate)? {
             return Err(Error::CertificateRevoked);
         }
     }
-    Ok(())
+    if usable {
+        Ok(())
+    } else {
+        Err(Error::BadCertificate)
+    }
 }
 
 /// Verifies the signature on `cert` under `issuer_key`, gating on `policy`.
@@ -1491,14 +1498,19 @@ fn dns_name_matches(pattern: &str, host: &str) -> bool {
         // partial (`f*.example.com` is forbidden - already prevented by
         // requiring the prefix `*.`).
         //
-        // Reject a wildcard immediately below a TLD. This does not
-        // cover multi-label public suffixes such as co.uk.
-        if !suffix.contains('.') {
-            return false;
-        }
+        // Refuse a wildcard over a public suffix (CA/B Forum BR §3.2.2.6),
+        // as browsers do: `*.com` and `*.co.uk` cover nothing. The host
+        // must not be a public suffix either, which catches the children
+        // of a PSL wildcard rule (`*.kawasaki.jp` over `foo.kawasaki.jp`).
+        // Together these are Chromium's rule: the host's registry, ICANN
+        // section only, must be shorter than the wildcard's remainder.
         match host.split_once('.') {
             Some((label, rest)) => {
-                !label.is_empty() && !rest.is_empty() && rest.eq_ignore_ascii_case(suffix)
+                !label.is_empty()
+                    && !rest.is_empty()
+                    && rest.eq_ignore_ascii_case(suffix)
+                    && !super::public_suffix::is_public_suffix(suffix)
+                    && !super::public_suffix::is_public_suffix(host)
             }
             None => false,
         }
@@ -2058,6 +2070,30 @@ mod tests {
     /// were matched as DNS names, and a name with an empty label
     /// (`victim.com..`) as a different host from `victim.com`. Both are now
     /// refused by the dNSName / CN matcher on either side.
+    /// A wildcard over a public suffix covers nothing; one over a
+    /// registrable domain, or a private-section suffix, still matches.
+    #[test]
+    fn wildcard_over_public_suffix_matches_nothing() {
+        for (pattern, host) in [
+            ("*.com", "example.com"),
+            ("*.co.uk", "example.co.uk"),
+            ("*.CO.UK", "Example.co.uk"),
+            ("*.kawasaki.jp", "foo.kawasaki.jp"),
+            ("*.intranet", "host.intranet"),
+        ] {
+            assert!(!dns_name_matches(pattern, host), "{pattern} {host}");
+        }
+        for (pattern, host) in [
+            ("*.example.co.uk", "www.example.co.uk"),
+            ("*.example.com", "www.example.com"),
+            ("*.city.kawasaki.jp", "www.city.kawasaki.jp"),
+            ("*.github.io", "user.github.io"),
+            ("example.co.uk", "example.co.uk"),
+        ] {
+            assert!(dns_name_matches(pattern, host), "{pattern} {host}");
+        }
+    }
+
     #[test]
     fn dns_matcher_refuses_inet_aton_forms_and_empty_labels() {
         for host in ["10.1", "2130706433", "0x7f.1", "0x7f000001", "127.0.1"] {
@@ -2384,11 +2420,11 @@ mod tests {
         .unwrap();
     }
 
-    /// A CRL outside its `thisUpdate..=nextUpdate` window is advisory:
-    /// the chain validates even though the leaf serial would otherwise
-    /// be revoked.
+    /// A CRL outside its `thisUpdate..=nextUpdate` window cannot say whether
+    /// the leaf is revoked now, and it is the only CRL for the issuer: the
+    /// status is undetermined and the chain fails closed.
     #[test]
-    fn expired_crl_is_advisory() {
+    fn expired_crl_fails_closed() {
         use crate::tls::pki::CrlStore;
         use crate::x509::{CertSigner, CrlBuilder};
         let ca_key = rsa_test_key_a();
@@ -2429,21 +2465,37 @@ mod tests {
         crls.add_der(crl.to_der().to_vec()).unwrap();
 
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
-        // Advisory: the expired CRL does not block the chain.
-        verify_chain_with_crls(
-            &store,
-            &crls,
-            &[leaf.to_der().to_vec()],
-            Some(&now),
-            &policy(),
-        )
-        .unwrap();
+        assert_eq!(
+            verify_chain_with_crls(
+                &store,
+                &crls,
+                &[leaf.to_der().to_vec()],
+                Some(&now),
+                &policy(),
+            )
+            .err(),
+            Some(Error::BadCertificate)
+        );
+        // Inside its window the same CRL revokes.
+        assert_eq!(
+            verify_chain_with_crls(
+                &store,
+                &crls,
+                &[leaf.to_der().to_vec()],
+                Some(&Time::utc(2024, 7, 1, 0, 0, 0)),
+                &policy(),
+            )
+            .err(),
+            Some(Error::CertificateRevoked)
+        );
     }
 
-    /// A CRL whose signature does not match the issuer key (e.g. signed by
-    /// a different key) is silently ignored by chain validation.
+    /// A CRL whose signature does not verify under the issuer key cannot
+    /// revoke anything, but it cannot vouch for the leaf either: with no
+    /// authentic CRL for the issuer the chain fails closed rather than
+    /// passing as unrevoked.
     #[test]
-    fn crl_signed_by_wrong_key_is_ignored() {
+    fn crl_signed_by_wrong_key_fails_closed() {
         use crate::tls::pki::CrlStore;
         use crate::x509::{CertSigner, CrlBuilder};
         let ca_key = rsa_test_key_a();
@@ -2466,8 +2518,7 @@ mod tests {
         store.add_der(root.to_der().to_vec()).unwrap();
 
         // CRL signed by the OTHER key, not the CA. is_revoked would say
-        // true, but the signature won't verify under the CA, so the CRL is
-        // ignored.
+        // true, but the signature won't verify under the CA.
         let bogus_signer_key = crate::rsa::BoxedRsaPrivateKey::from_pkcs1_pem(include_str!(
             "../../../testdata/rsa2048_test_b.pem"
         ))
@@ -2479,24 +2530,28 @@ mod tests {
         let mut crls = CrlStore::new();
         crls.add_der(crl.to_der().to_vec()).unwrap();
 
-        verify_chain_with_crls(
-            &store,
-            &crls,
-            &[leaf.to_der().to_vec()],
-            Some(&Time::utc(2026, 1, 1, 0, 0, 0)),
-            &policy(),
-        )
-        .unwrap();
+        assert_eq!(
+            verify_chain_with_crls(
+                &store,
+                &crls,
+                &[leaf.to_der().to_vec()],
+                Some(&Time::utc(2026, 1, 1, 0, 0, 0)),
+                &policy(),
+            )
+            .err(),
+            Some(Error::BadCertificate)
+        );
     }
 
     /// RFC 5280 §6.3.3: a key used to sign a CRL must assert `cRLSign` in its
     /// keyUsage extension when one is present. An intermediate CA that carries
     /// keyUsage with `keyCertSign` but WITHOUT `cRLSign` cannot validly sign a
-    /// CRL, so a CRL it signs revoking the leaf must be ignored - the chain
-    /// still validates. The companion `crl_with_crlsign_issuer_revokes` test
-    /// confirms an issuer that *does* assert `cRLSign` revokes as expected.
+    /// CRL, so the CRL it signs is not authoritative and the leaf's status is
+    /// undetermined: the chain fails closed. The companion
+    /// `crl_with_crlsign_issuer_revokes` test confirms an issuer that *does*
+    /// assert `cRLSign` revokes as expected.
     #[test]
-    fn crl_issuer_without_crlsign_is_ignored() {
+    fn crl_issuer_without_crlsign_fails_closed() {
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
         use crate::rng::HmacDrbg;
         use crate::tls::pki::CrlStore;
@@ -2564,18 +2619,22 @@ mod tests {
         let mut store = RootCertStore::new();
         store.add_der(root.to_der().to_vec()).unwrap();
 
-        // The intermediate signs a CRL revoking the leaf (serial 77). Because
-        // the intermediate lacks cRLSign, RFC 5280 §6.3.3 says it is not a
-        // valid CRL signer, so the CRL is skipped and the leaf is NOT revoked.
-        let mut b = CrlBuilder::new(&int_name, Time::utc(2026, 1, 1, 0, 0, 0), None);
-        b.revoke(&[77], Time::utc(2026, 1, 2, 0, 0, 0), None);
+        // The intermediate signs a CRL that does not even list the leaf.
+        // Because the intermediate lacks cRLSign, it is not a valid CRL
+        // signer, and the empty list proves nothing either way.
+        let b = CrlBuilder::new(&int_name, Time::utc(2026, 1, 1, 0, 0, 0), None);
         let crl = b.sign(&int_signer).unwrap();
         let mut crls = CrlStore::new();
         crls.add_der(crl.to_der().to_vec()).unwrap();
 
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
         let chain = alloc::vec![leaf.to_der().to_vec(), int.to_der().to_vec()];
-        verify_chain_with_crls(&store, &crls, &chain, Some(&now), &policy()).unwrap();
+        assert_eq!(
+            verify_chain_with_crls(&store, &crls, &chain, Some(&now), &policy()).err(),
+            Some(Error::BadCertificate)
+        );
+        // Without the CRL nothing asked for revocation checking.
+        verify_chain_with_crls(&store, &CrlStore::new(), &chain, Some(&now), &policy()).unwrap();
     }
 
     /// Sanity counterpart to `crl_issuer_without_crlsign_is_ignored`: the same
@@ -2745,13 +2804,16 @@ mod tests {
             Err(Error::CertificateRevoked)
         ));
 
-        // A pure flood consults nothing valid and leaves the chain accepted -
-        // the budget bounds the work rather than changing the verdict.
+        // A pure flood holds no authentic CRL for the issuer, so the status
+        // is undetermined; past the budget the work bound decides first.
         let mut flood = CrlStore::new();
         for i in 0..32 {
             flood.add_der(junk(i as u8)).unwrap();
         }
-        verify_chain_with_crls(&store, &flood, &chain, Some(&now), &policy()).unwrap();
+        assert!(matches!(
+            verify_chain_with_crls(&store, &flood, &chain, Some(&now), &policy()),
+            Err(Error::BadCertificate)
+        ));
         for i in 32..64 {
             flood.add_der(junk(i)).unwrap();
         }
@@ -2792,9 +2854,9 @@ mod tests {
     /// H-4 - RFC 5280 §5.1.1.2: weak CRL signature algorithms must be
     /// gated by the same `SignaturePolicy` that gates the certificate
     /// path. A CRL signed with SHA-1-RSA under `SignaturePolicy::modern()`
-    /// must be silently dropped - the chain still validates the cert as
-    /// not revoked. Under an explicit `permit("rsa-pkcs1-sha1")` opt-in,
-    /// the same CRL is consulted and revokes the leaf.
+    /// is not usable, so it neither revokes nor vouches. Under an explicit
+    /// `permit("rsa-pkcs1-sha1")` opt-in, the same CRL is consulted and
+    /// revokes the leaf.
     #[test]
     fn crl_signed_with_sha1_rejected_under_modern_policy() {
         use crate::der::{encode_bit_string, encode_sequence};
@@ -2841,6 +2903,11 @@ mod tests {
         body.extend_from_slice(&ca_name.to_der());
         body.extend_from_slice(&Time::utc(2026, 1, 1, 0, 0, 0).to_der_choice());
         body.extend_from_slice(&encode_sequence(&entry));
+        // crlExtensions [0] { cRLNumber 1 }.
+        body.extend_from_slice(&[
+            0xa0, 0x0e, 0x30, 0x0c, 0x30, 0x0a, 0x06, 0x03, 0x55, 0x1d, 0x14, 0x04, 0x03, 0x02,
+            0x01, 0x01,
+        ]);
         let tbs = encode_sequence(&body);
         let sig = ca_key.sign_pkcs1v15::<Sha1>(&tbs).unwrap();
         let crl_der = encode_sequence(&[tbs, algid_sha1, encode_bit_string(&sig)].concat());
@@ -2849,15 +2916,19 @@ mod tests {
         let mut crls = CrlStore::new();
         crls.add_der(crl.to_der().to_vec()).unwrap();
 
-        // Under modern policy: CRL is ignored, leaf validates as not revoked.
-        verify_chain_with_crls(
-            &store,
-            &crls,
-            &[leaf.to_der().to_vec()],
-            Some(&Time::utc(2026, 1, 1, 0, 0, 0)),
-            &policy(),
-        )
-        .unwrap();
+        // Under modern policy the CRL cannot be used, and it is the only one
+        // for the issuer: the status is undetermined and the chain refused.
+        assert_eq!(
+            verify_chain_with_crls(
+                &store,
+                &crls,
+                &[leaf.to_der().to_vec()],
+                Some(&Time::utc(2026, 1, 1, 0, 0, 0)),
+                &policy(),
+            )
+            .err(),
+            Some(Error::BadCertificate)
+        );
 
         // Sanity: under an explicit SHA-1 opt-in, the same CRL revokes the leaf.
         let with_sha1 = SignaturePolicy::modern().permit("rsa-pkcs1-sha1");

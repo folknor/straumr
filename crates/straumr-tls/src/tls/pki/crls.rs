@@ -4,19 +4,19 @@
 //! holds CRLs as parsed [`CertificateRevocationList`] objects, indexed by
 //! their issuer name (raw DER, RFC 5280 §7.1 byte-exact comparison).
 //!
-//! Revocation checking is **opt-in advisory** by default:
-//!   * If the store has no CRL covering a cert's issuer, the cert is not
-//!     considered revoked (i.e. the lack of a CRL is not failure).
-//!   * If a CRL covering the issuer is present and signed by the issuer
-//!     key (verified at chain-validation time), the cert is rejected
-//!     iff [`CertificateRevocationList::is_revoked`] returns `true`.
-//!   * CRLs from the store whose signature does *not* verify against the
-//!     issuer chain are silently ignored (an attacker cannot poison the
-//!     store with a forged CRL to deny service).
+//! Revocation checking is **opt-in per issuer**:
+//!   * If the store has no CRL naming a cert's issuer, nothing asked for
+//!     that issuer to be checked and the cert is not considered revoked.
+//!   * If CRLs naming the issuer are present, at least one must be usable -
+//!     signed by the issuer key under the signature policy, current, and
+//!     carrying a `cRLNumber` - and the cert is rejected iff a usable one
+//!     lists it ([`CertificateRevocationList::is_revoked`]).
+//!   * If none of them is usable, the status is undetermined and the path
+//!     fails closed. Only the party that configured or stapled the CRLs can
+//!     cause that, and it already decides whom it trusts.
 //!
-//! A stricter "every cert MUST be covered" mode is not currently
-//! plumbed; the design space is left open for a future `policy.require_crl`
-//! field.
+//! The checks run at chain-validation time, where the issuer key is known
+//! (`tls::pki::verify::check_revocation`).
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;

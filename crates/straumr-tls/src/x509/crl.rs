@@ -162,16 +162,16 @@ impl CrlBuilder {
     /// Starts a new CRL keyed by `issuer`.
     ///
     /// RFC 5280 §5.2.3 requires conforming CRL issuers to include a
-    /// `cRLNumber` extension; set one with [`crl_number`](Self::crl_number)
-    /// (a CRL built without it is still well-formed and parses, but is not
-    /// conformant).
+    /// `cRLNumber` extension, and the chain validator refuses a CRL without
+    /// one, so the builder starts at `cRLNumber` 1. Pass the issuer's
+    /// persisted counter to [`crl_number`](Self::crl_number) instead.
     pub fn new(issuer: &DistinguishedName, this_update: Time, next_update: Option<Time>) -> Self {
         CrlBuilder {
             issuer_der: issuer.to_der(),
             this_update,
             next_update,
             entries: Vec::new(),
-            crl_number: None,
+            crl_number: Some(alloc::vec![1]),
         }
     }
 
@@ -763,6 +763,18 @@ impl CertificateRevocationList {
                 });
             }
         }
+        // A serial listed twice is malformed: the two entries can disagree on
+        // date and reason, a differential on a signed object (CA/Browser Forum
+        // servercert issue 589; rustls-webpki and x509-limbo reject it too).
+        // Compared by magnitude, as `is_revoked` matches.
+        let mut serials: Vec<&[u8]> = out
+            .iter()
+            .map(|e| strip_leading_sign_zero(&e.serial))
+            .collect();
+        serials.sort_unstable();
+        if serials.windows(2).any(|w| w[0] == w[1]) {
+            return Err(Error::Malformed);
+        }
         Ok(out)
     }
 
@@ -1032,9 +1044,13 @@ mod tests {
         let crl = b.sign(&signer).unwrap();
 
         let mut der = crl.to_der().to_vec();
-        // Flip a byte inside the TBS.
-        let idx = der.len() / 3;
-        der[idx] ^= 1;
+        // Flip a byte of the issuer name's text inside the TBS.
+        let name = dn.to_der();
+        let start = der
+            .windows(name.len())
+            .position(|w| w == name.as_slice())
+            .unwrap();
+        der[start + name.len() - 1] ^= 1;
         let bad = CertificateRevocationList::from_der(der).unwrap();
         assert!(bad.verify_signature_with(&signer.public_key()).is_err());
 
@@ -1356,7 +1372,7 @@ mod tests {
 
     /// `CrlBuilder::crl_number` emits a non-critical `cRLNumber`
     /// (RFC 5280 §5.2.3) that survives sign → parse → verify, alongside the
-    /// revoked entries; a CRL built without it reports `None`.
+    /// revoked entries; a CRL built without a call carries 1.
     #[test]
     fn builder_emits_crl_number() {
         let key = rsa_a();
@@ -1395,11 +1411,11 @@ mod tests {
         let parsed = CertificateRevocationList::from_der(crl.to_der().to_vec()).unwrap();
         assert_eq!(parsed.crl_number().unwrap(), Some(alloc::vec![0x05]));
 
-        // No number set → none reported.
+        // No number set → the builder's conformant default of 1.
         let crl = CrlBuilder::new(&dn, Time::utc(2026, 1, 1, 0, 0, 0), None)
             .sign(&signer)
             .unwrap();
-        assert_eq!(crl.crl_number().unwrap(), None);
+        assert_eq!(crl.crl_number().unwrap(), Some(alloc::vec![0x01]));
     }
 
     #[test]

@@ -59,19 +59,44 @@ fn check_stapled_ocsp(
         policy,
     )?
     .leaf_issuer;
-    check_stapled_ocsp_for_issuer(store, &issuer, leaf, ocsp_der, policy, now)
+    check_stapled_ocsp_for_issuer(
+        store,
+        &super::CrlStore::new(),
+        &issuer,
+        leaf,
+        ocsp_der,
+        policy,
+        now,
+    )
 }
 
 /// Bind the staple to the path selected with the caller's CRLs.
+///
+/// A response the issuer signed itself needs nothing more. One signed by a
+/// delegated responder (RFC 6960 §4.2.2.2) rests on a CA-issued end-entity
+/// certificate that never passed through the chain validator, so it is
+/// held to what the path would have asked of it:
+///
+/// * the store's distrust list, by fingerprint and by public key;
+/// * revocation, per RFC 6960 §4.2.2.2.1. A responder certificate carrying
+///   `id-pkix-ocsp-nocheck` is exempt, as the CA asked. Otherwise it is
+///   checked against `crls` exactly as the leaf it speaks for: no CRL
+///   naming the issuer means none was asked for, a usable CRL decides, and
+///   CRLs that name the issuer without one being usable leave its status
+///   undetermined and the staple refused. A revoked or undetermined
+///   responder makes the staple invalid, not the leaf revoked.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_stapled_ocsp_for_issuer(
     store: &RootCertStore,
+    crls: &super::CrlStore,
     issuer: &super::verify::LeafIssuer,
     leaf: &Certificate,
     ocsp_der: &[u8],
     policy: &SignaturePolicy,
     now: Option<&Time>,
 ) -> Result<(), Error> {
-    let resp = OcspResponse::from_der(ocsp_der.to_vec()).map_err(|_| Error::OcspResponseInvalid)?;
+    let invalid = |_| Error::OcspResponseInvalid;
+    let resp = OcspResponse::from_der(ocsp_der.to_vec()).map_err(invalid)?;
     let status = resp
         .check_for_cert_with_issuer_info(
             leaf,
@@ -79,29 +104,50 @@ pub(crate) fn check_stapled_ocsp_for_issuer(
             &issuer.spki_der,
             &OcspCheckOptions::new(policy).with_time(now),
         )
-        .map_err(|_| Error::OcspResponseInvalid)?;
-    // A delegated responder certificate is a CA-issued end-entity
-    // certificate that never passes through the chain validator, so the
-    // store's distrust list (fingerprints and public keys) was never
-    // applied to it: a distrusted responder key could keep vouching for
-    // revoked leaves. The x509 check above verified the response either
-    // with the issuer key or, failing that, with the embedded responder's;
-    // when the responder is distrusted, accept the response only if the
-    // issuer key signed it itself (the embedded certificate then played
-    // no part).
-    if let Some(responder) = resp.delegated_responder_cert().ok().flatten()
-        && store.check_distrust(&responder).is_err()
+        .map_err(invalid)?;
+    let issuer_key = crate::x509::AnyPublicKey::from_spki_der(&issuer.spki_der).map_err(invalid)?;
+    // The x509 check verified the response either with the issuer key or,
+    // failing that, with the embedded responder's.
+    if resp
+        .verify_signature_with_policy(&issuer_key, policy)
+        .is_err()
     {
-        let issuer_key = crate::x509::AnyPublicKey::from_spki_der(&issuer.spki_der)
+        let responder = resp
+            .delegated_responder_cert()
+            .ok()
+            .flatten()
+            .ok_or(Error::OcspResponseInvalid)?;
+        store
+            .check_distrust(&responder)
             .map_err(|_| Error::OcspResponseInvalid)?;
-        resp.verify_signature_with_policy(&issuer_key, policy)
+        if !has_ocsp_nocheck(&responder).map_err(invalid)? {
+            super::verify::check_revocation(
+                &responder,
+                &issuer_key,
+                issuer.key_usage,
+                crls,
+                now,
+                policy,
+                &mut super::search::Work::default(),
+            )
             .map_err(|_| Error::OcspResponseInvalid)?;
+        }
     }
     match status {
         OcspCertStatus::Good => Ok(()),
         OcspCertStatus::Revoked { .. } => Err(Error::CertificateRevoked),
         OcspCertStatus::Unknown => Err(Error::OcspResponseInvalid),
     }
+}
+
+/// Whether `cert` carries `id-pkix-ocsp-nocheck` (RFC 6960 §4.2.2.2.1),
+/// whose value is NULL. Any other value is not the extension the CA
+/// meant, so the responder stays subject to revocation checking.
+fn has_ocsp_nocheck(cert: &Certificate) -> Result<bool, crate::x509::Error> {
+    Ok(cert
+        .extensions()?
+        .iter()
+        .any(|e| e.oid == crate::x509::oid::ID_PKIX_OCSP_NOCHECK && e.value == [0x05, 0x00]))
 }
 
 #[cfg(test)]
@@ -325,6 +371,7 @@ mod tests {
             LeafIssuer {
                 name_der: intermediate.subject_der().unwrap().to_vec(),
                 spki_der: intermediate.spki_der().unwrap().to_vec(),
+                key_usage: None,
             }
         );
 
@@ -396,6 +443,110 @@ mod tests {
         run(&by_key, &direct).unwrap();
     }
 
+    /// RFC 6960 §4.2.2.2.1: a delegated responder without
+    /// `id-pkix-ocsp-nocheck` is checked against the configured CRLs like
+    /// the leaf it speaks for. Revoked or undetermined, its staple is
+    /// invalid; with no CRL for the issuer, or with the nocheck marker, it
+    /// stands. A staple the issuer signed itself never consults them.
+    #[test]
+    fn delegated_responder_revocation_follows_crls_unless_nocheck() {
+        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
+        use crate::rng::HmacDrbg;
+        use crate::x509::{CrlBuilder, Extension};
+        let p = pki();
+        let policy = SignaturePolicy::modern();
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"ocsp-nocheck", b"n", &[]);
+        let responder_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
+        let root_name = DistinguishedName::common_name("Stapling Root");
+        let responder = |serial: u64, nocheck: bool| {
+            let mut exts = vec![
+                extension::basic_constraints(false, None),
+                extension::extended_key_usage(&[crate::x509::oid::ID_KP_OCSP_SIGNING]),
+            ];
+            if nocheck {
+                exts.push(Extension {
+                    oid: crate::x509::oid::ID_PKIX_OCSP_NOCHECK.to_vec(),
+                    critical: false,
+                    value: vec![0x05, 0x00],
+                });
+            }
+            Certificate::issue_with_extensions(
+                &CertSigner::Rsa(&p.root_key),
+                &root_name,
+                &DistinguishedName::common_name("OCSP Responder"),
+                &AnyPublicKey::Ecdsa(responder_key.public_key()),
+                &validity(),
+                serial,
+                &exts,
+            )
+            .unwrap()
+        };
+        let staple = |responder: Option<&Certificate>| {
+            let b = OcspResponseBuilder::good(
+                &p.leaf,
+                &p.root,
+                Time::utc(2026, 4, 1, 0, 0, 0),
+                Some(Time::utc(2026, 6, 1, 0, 0, 0)),
+            )
+            .unwrap();
+            match responder {
+                Some(r) => b
+                    .delegated_responder_cert(der(r))
+                    .sign(&CertSigner::Ecdsa(&responder_key)),
+                None => b.sign(&CertSigner::Rsa(&p.root_key)),
+            }
+            .unwrap()
+            .to_der()
+            .to_vec()
+        };
+        let crl = |revoked: &[u8], signer: &CertSigner<'_>, next: Time| {
+            let mut b = CrlBuilder::new(&root_name, Time::utc(2026, 1, 1, 0, 0, 0), Some(next));
+            if !revoked.is_empty() {
+                b.revoke(revoked, Time::utc(2026, 2, 1, 0, 0, 0), None);
+            }
+            let mut store = CrlStore::new();
+            store
+                .add_der(b.sign(signer).unwrap().to_der().to_vec())
+                .unwrap();
+            store
+        };
+        let root = CertSigner::Rsa(&p.root_key);
+        let later = Time::utc(2027, 1, 1, 0, 0, 0);
+        let revokes_21 = crl(&[21], &root, later.clone());
+        let clean = crl(&[], &root, later.clone());
+        let stale = crl(&[], &root, Time::utc(2026, 2, 1, 0, 0, 0));
+        let forged = crl(&[], &CertSigner::Ecdsa(&responder_key), later);
+        let issuer = leaf_issuer(&p.store, &[der(&p.leaf)], &policy).unwrap();
+        let run = |crls: &CrlStore, ocsp: &[u8]| {
+            check_stapled_ocsp_for_issuer(
+                &p.store,
+                crls,
+                &issuer,
+                &p.leaf,
+                ocsp,
+                &policy,
+                Some(&now()),
+            )
+        };
+
+        let checked = staple(Some(&responder(21, false)));
+        run(&CrlStore::new(), &checked).unwrap();
+        run(&clean, &checked).unwrap();
+        for crls in [&revokes_21, &stale, &forged] {
+            assert_eq!(run(crls, &checked), Err(Error::OcspResponseInvalid));
+        }
+
+        let exempt = staple(Some(&responder(21, true)));
+        for crls in [&CrlStore::new(), &clean, &revokes_21, &stale, &forged] {
+            run(crls, &exempt).unwrap();
+        }
+
+        let direct = staple(None);
+        for crls in [&CrlStore::new(), &revokes_21, &stale, &forged] {
+            run(crls, &direct).unwrap();
+        }
+    }
+
     /// The standalone resolver agrees with what the verifier recorded, for
     /// every chain shape, and the anchor identity is byte-exact with the
     /// root certificate's own Name / SPKI.
@@ -406,6 +557,7 @@ mod tests {
         let expected = LeafIssuer {
             name_der: p.root.subject_der().unwrap().to_vec(),
             spki_der: p.root.spki_der().unwrap().to_vec(),
+            key_usage: p.root.key_usage().unwrap(),
         };
         for chain in [
             vec![der(&p.leaf)],

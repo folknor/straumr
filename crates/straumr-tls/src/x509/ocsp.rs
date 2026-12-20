@@ -1087,8 +1087,8 @@ fn verify_cert_signature_with_policy(
 /// recognized set is basicConstraints, keyUsage, extKeyUsage, and
 /// subjectAltName - the extensions the surrounding `check_for_cert_with_options`
 /// logic actually evaluates - plus `id-pkix-ocsp-nocheck` (RFC 6960
-/// §4.2.2.2.1), whose semantics ("don't revocation-check the responder") are
-/// trivially honored here since responder certs are not revocation-checked.
+/// §4.2.2.2.1), whose semantics ("don't revocation-check the responder") the
+/// TLS layer honours when it checks the responder against its CRLs.
 /// A critical `nameConstraints` is rejected outright: constraints restrict
 /// certificates *issued by* the holder, the responder is required to be an
 /// end-entity (CA:TRUE is rejected above), and nothing in this path evaluates

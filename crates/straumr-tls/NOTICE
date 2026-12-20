@@ -34,3 +34,9 @@ Case identifiers in tests/limbo-policy.txt from https://github.com/C2SP/x509-lim
 commit 5a527272010712a5f27ba70eaacb3cc3e72f30cd, Apache-2.0
 (see LICENSES/x509-limbo-Apache-2.0). Copyright the x509-limbo contributors.
 Only identifiers are retained. The outcomes and reasons are local observations.
+
+src/tls/pki/public_suffix_list.rs is generated data from the ICANN section of
+the Public Suffix List, https://publicsuffix.org/, Mozilla Public License 2.0
+(see LICENSES/PublicSuffixList-MPL-2.0). Copyright the Public Suffix List
+contributors. Rules are converted to lowercase A-labels and sorted. The
+generator, src/tls/pki/public_suffix_list.py, and the matcher are ours.
