@@ -192,12 +192,67 @@ mod asynchronous {
     };
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+    /// Give the executor one turn.
+    async fn yield_now() {
+        let mut yielded = false;
+        poll_fn(|cx| {
+            if yielded {
+                return Poll::Ready(());
+            }
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await
+    }
+
+    /// Run `f` on a new thread and wait for it without blocking the
+    /// executor. Needs no runtime, so tokio's `rt` stays out.
+    async fn off_thread<T: Send + 'static>(
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> io::Result<T> {
+        use std::sync::{Arc, Mutex};
+        type Slot<T> = Mutex<(Option<T>, Option<core::task::Waker>)>;
+        let slot: Arc<Slot<T>> = Arc::new(Mutex::new((None, None)));
+        let done = slot.clone();
+        std::thread::Builder::new()
+            .name("straumr-tls-verify".into())
+            .spawn(move || {
+                let value = f();
+                let mut slot = done.lock().unwrap_or_else(|e| e.into_inner());
+                slot.0 = Some(value);
+                if let Some(waker) = slot.1.take() {
+                    waker.wake();
+                }
+            })?;
+        Ok(poll_fn(|cx| {
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.0.take() {
+                Some(value) => Poll::Ready(value),
+                None => {
+                    slot.1 = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        })
+        .await)
+    }
+
     impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
         /// Complete a client or server handshake over a Tokio stream.
         /// For STARTTLS, finish the cleartext exchange and flush it first.
         /// Apply the caller's deadline to the entire future.
+        ///
+        /// When the connection's verifier
+        /// [blocks](crate::tls::Connection::verifier_blocks), as
+        /// `SystemTrust` does on Windows, received handshake bytes are fed on
+        /// a thread of their own so the executor keeps running. Cancelling
+        /// the future then ends the wait, not the check.
         pub async fn new_async(io: S, conn: Connection) -> io::Result<Self> {
             let mut stream = Self::start(io, conn);
+            if stream.conn.verifier_blocks() {
+                return stream.handshake_off_thread().await;
+            }
             poll_fn(|cx| {
                 for _ in 0..32 {
                     let step = stream.conn.drive().map_err(invalid)?;
@@ -231,6 +286,79 @@ mod asynchronous {
             })
             .await?;
             Ok(stream)
+        }
+
+        async fn handshake_off_thread(mut self) -> io::Result<Self> {
+            loop {
+                let step = self.conn.drive().map_err(invalid)?;
+                match step {
+                    Step::WantSigner(Some(_)) => {
+                        return Err(io::Error::new(
+                            ErrorKind::Unsupported,
+                            "TLS signer needs an external readiness driver",
+                        ));
+                    }
+                    Step::WantSigner(None) => {
+                        yield_now().await;
+                        continue;
+                    }
+                    _ => (),
+                }
+                poll_fn(|cx| self.drain_wire(cx)).await?;
+                match step {
+                    Step::Complete => return Ok(self),
+                    Step::WantRead => {}
+                    _ => continue,
+                }
+                let input = poll_fn(|cx| {
+                    let mut storage = alloc::vec![0; 16384];
+                    let mut buf = ReadBuf::new(&mut storage);
+                    ready!(Pin::new(&mut self.io).poll_read(cx, &mut buf))?;
+                    let n = buf.filled().len();
+                    storage.truncate(n);
+                    Poll::Ready(io::Result::Ok(storage))
+                })
+                .await?;
+                if input.is_empty() {
+                    self.feed(&input)?;
+                    continue;
+                }
+                let Self {
+                    io,
+                    conn,
+                    plain,
+                    offset,
+                    closed,
+                    failed,
+                    wire,
+                    written,
+                } = self;
+                let (conn, result) = off_thread(move || {
+                    let mut conn = conn;
+                    let result = conn.feed(&input).map(|_| ());
+                    (conn, result)
+                })
+                .await?;
+                self = Self {
+                    io,
+                    conn,
+                    plain,
+                    offset,
+                    closed,
+                    failed,
+                    wire,
+                    written,
+                };
+                if let Err(e) = result {
+                    self.failed = true;
+                    poll_fn(|cx| {
+                        self.send_last_alert(cx);
+                        Poll::Ready(())
+                    })
+                    .await;
+                    return Err(invalid(e));
+                }
+            }
         }
 
         // Keep the ciphertext and cursor across Pending, including when

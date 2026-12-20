@@ -32,6 +32,8 @@ mod connector;
 mod roots;
 #[cfg(feature = "ureq")]
 pub use connector::TlsConnector;
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+pub use roots::{NativeRoots, Skipped};
 #[cfg(feature = "system-trust")]
 mod system;
 #[cfg(feature = "system-trust")]

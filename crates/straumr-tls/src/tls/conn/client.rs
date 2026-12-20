@@ -3334,6 +3334,7 @@ impl ClientConnection {
             Some(self.reference_name()),
             self.config.verify_certificates,
             true,
+            self.peer_ocsp_response.as_deref(),
         )?;
 
         let th = self.core.transcript.current_hash();

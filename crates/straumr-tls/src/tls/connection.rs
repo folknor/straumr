@@ -204,6 +204,9 @@ impl ResumptionSession {
 
 struct Platform(Arc<dyn super::CertificateVerifier>);
 impl super::CertificateVerifier for Platform {
+    fn blocks(&self) -> bool {
+        self.0.blocks()
+    }
     fn verify(&self, peer: &super::PeerCertificates<'_>) -> Result<(), AlertDescription> {
         self.check(peer).map_err(|e| {
             e.certificate_alert()
@@ -308,6 +311,8 @@ pub struct Connection {
     /// Whether anything has been received yet.
     heard: bool,
     capture: Option<Capture>,
+    /// A verifier may wait on disk or network inside `feed`.
+    blocks: bool,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -830,6 +835,10 @@ impl Connection {
         config.check_versions()?;
         let mut prepared = config.clone();
         let capture = prepare_client(&mut prepared)?;
+        let blocks = prepared
+            .certificate_verifier
+            .as_ref()
+            .is_some_and(|v| v.blocks());
         let config = &prepared;
         // When the range spans TLS 1.2 and 1.3 (e.g. the default
         // `min 1.2 / max 1.3`), the client speaks first and so must offer both
@@ -858,6 +867,7 @@ impl Connection {
                 aborted: false,
                 heard: false,
                 capture,
+                blocks,
             });
         }
         let inner = match config.max_version {
@@ -874,7 +884,16 @@ impl Connection {
             aborted: false,
             heard: false,
             capture,
+            blocks,
         })
+    }
+
+    /// Whether [`feed`](Self::feed) can wait on disk or network during the
+    /// handshake, because the configured platform verifier
+    /// [blocks](super::CertificateVerifier::blocks). An async driver then
+    /// feeds handshake bytes on another thread.
+    pub fn verifier_blocks(&self) -> bool {
+        self.blocks
     }
 
     /// Build a server connection. Picks the engine from `config.max_version`.
@@ -920,6 +939,7 @@ impl Connection {
                         aborted: false,
                         heard: false,
                         capture: None,
+                        blocks: false,
                     });
                 }
                 (false, true) => {
@@ -931,6 +951,7 @@ impl Connection {
                         aborted: false,
                         heard: false,
                         capture: None,
+                        blocks: false,
                     });
                 }
                 (false, false) => return Err(Error::NoUsableCipherSuites),
@@ -951,6 +972,7 @@ impl Connection {
                 aborted: false,
                 heard: false,
                 capture: None,
+                blocks: false,
             });
         }
         let inner = match config.max_version {
@@ -965,6 +987,7 @@ impl Connection {
             aborted: false,
             heard: false,
             capture: None,
+            blocks: false,
         })
     }
 
@@ -1415,6 +1438,7 @@ impl Connection {
             aborted: false,
             heard: true,
             capture: None,
+            blocks: false,
         })
     }
 

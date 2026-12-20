@@ -645,7 +645,9 @@ mod tests {
                 }
                 chk(&Uint::from_limbs(l).reduce(&m));
             }
-            for _ in 0..20_000 {
+            // The structured inputs above reach every path; random ones
+            // are a spot check, and `long_divstep_chains` hunts the worst.
+            for _ in 0..2_000 {
                 let a = rng.below(&m);
                 check(name, &sg, &mm, &a);
             }

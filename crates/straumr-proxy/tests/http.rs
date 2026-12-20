@@ -138,6 +138,23 @@ fn origin_certificates_and_address_overrides() {
     assert_eq!(page.unwrap(), "origin");
     assert!(contains(&proxy_log, &format!("CONNECT {https} ")));
 }
+/// The forwarded `system-trust` feature: the machine does not know the test
+/// origin's certificate, so a tunnelled request to it is refused.
+#[cfg(feature = "system-trust")]
+#[test]
+fn system_trust_refuses_a_private_origin() {
+    let (https, log, _) = https_origin();
+    let (addr, _) = proxy(Rules::default());
+    let trust = straumr_tls::SystemTrust::new().unwrap();
+    let c = client(
+        ProxyConnector::new(explicit(&format!("http://{addr}")))
+            .with_origin_tls(TlsPolicy::with_system_trust(trust)),
+    );
+    let url = format!("https://localhost:{}/", https.port());
+    let e = c.send(Request::get(&url).unwrap()).unwrap_err();
+    assert!(matches!(e, straumr_http::Error::OriginTls), "{e:?}");
+    assert!(log.lock().unwrap().is_empty());
+}
 #[test]
 fn http2_is_negotiated_with_the_origin() {
     // This server offers only HTTP/1.1, which a client that prefers version 2

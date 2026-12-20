@@ -61,8 +61,10 @@ impl CertificateVerifier for Verifier {
             .server_name
             .filter(|_| peer.peer_is_server)
             .ok_or(FAILED)?;
-        // The hook has no stapled OCSP response to pass on yet.
-        check(peer.chain, name, None, &self.0)
+        check(peer.chain, name, peer.ocsp_response, &self.0)
+    }
+    fn blocks(&self) -> bool {
+        true
     }
 }
 

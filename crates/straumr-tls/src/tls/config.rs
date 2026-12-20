@@ -509,6 +509,15 @@ pub trait CertificateVerifier: Send + Sync {
     /// Checks `peer`; `Err(alert)` refuses it with that alert.
     fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), super::AlertDescription>;
 
+    /// Whether `verify` can wait on disk or network. A connection using such
+    /// a verifier reports it through
+    /// [`Connection::verifier_blocks`](super::Connection::verifier_blocks),
+    /// and `TlsStream::new_async` then feeds handshake bytes on another
+    /// thread. The default is `false`.
+    fn blocks(&self) -> bool {
+        false
+    }
+
     /// `verify` with the error the connection reports.
     #[doc(hidden)]
     fn check(&self, peer: &PeerCertificates<'_>) -> Result<(), super::Error> {
@@ -533,6 +542,10 @@ pub struct PeerCertificates<'a> {
     /// `true` when this is a server's chain (we are the client), `false`
     /// for a client certificate a server checks (mTLS).
     pub peer_is_server: bool,
+    /// The DER `OCSPResponse` the server stapled (RFC 6066 §8), unchecked
+    /// when [`verified`](Self::verified) is `false`. `None` when the server
+    /// stapled nothing and on the server role.
+    pub ocsp_response: Option<&'a [u8]>,
 }
 
 /// A caller-supplied entropy source (e.g. a TPM/HSM RNG), installed via

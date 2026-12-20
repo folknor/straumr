@@ -17,6 +17,8 @@ dial = ["dep:straumr-http", "dep:async-io", "dep:futures-lite"]
 # Whom `dial` trusts by default.
 webpki-roots = ["dial", "straumr-http?/webpki-roots"]
 native-roots = ["dial", "straumr-http?/native-roots"]
+# `TlsPolicy::with_system_trust` for `Dialer::with_tls`.
+system-trust = ["dial", "straumr-http?/system-trust"]
 
 [dependencies]
 straumr-http = { path = "../straumr-http", version = "0.1.0", optional = true, default-features = false, features = ["client"] }

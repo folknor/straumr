@@ -48,34 +48,398 @@ impl RootCertStore {
             .filter(|der| self.add_der(der.as_ref().to_vec()).is_ok())
             .count()
     }
-    /// Load the first installed Linux CA bundle, skipping unsupported certificates.
+    /// Load the installed roots, see [`add_native_roots_reporting`]
+    /// (Self::add_native_roots_reporting), and return how many were added.
+    /// `NotFound` if there is no source at all, `InvalidData` if the sources
+    /// held no usable root.
     #[cfg(any(feature = "native-roots", feature = "system-trust"))]
     pub fn add_native_roots(&mut self) -> std::io::Result<usize> {
-        use std::io::{Error, ErrorKind};
-        for path in [
-            "/etc/ssl/certs/ca-certificates.crt",
-            "/etc/pki/tls/certs/ca-bundle.crt",
-            "/etc/ssl/ca-bundle.pem",
-            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
-            "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
-            "/etc/ssl/cert.pem",
-        ] {
-            let pem = match std::fs::read_to_string(path) {
-                Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                other => other?,
-            };
-            let n = pem
-                .split_inclusive("-----END CERTIFICATE-----")
-                .filter_map(|s| s.find("-----BEGIN CERTIFICATE-----").map(|i| &s[i..]))
-                .filter(|s| self.add_pem(s).is_ok())
-                .count();
-            return if n > 0 {
-                Ok(n)
-            } else {
-                Err(Error::new(ErrorKind::InvalidData, path))
-            };
+        self.add_native_roots_reporting().into_result()
+    }
+
+    /// Load the installed roots the way OpenSSL and Go find them on Linux,
+    /// the BSDs and macOS:
+    ///
+    /// 1. the file named by `SSL_CERT_FILE`, or else the first bundle file
+    ///    of the known locations that can be read;
+    /// 2. the hashed certificate directories named by `SSL_CERT_DIR`
+    ///    (separated by `:`), or else the known ones. Only files named like
+    ///    `c_rehash` names them (`5ad8a5d6.0`) count, so the bundle that
+    ///    usually sits in the same directory is not read twice.
+    ///
+    /// A certificate found twice is added once. A file that cannot be read
+    /// and a certificate that does not parse or is refused as an anchor are
+    /// skipped and listed in the report; they do not stop the load.
+    ///
+    /// On macOS this reads the bundle file the system ships, not the trust
+    /// settings of the keychains: roots an administrator added to or removed
+    /// from the keychain are not seen.
+    #[cfg(any(feature = "native-roots", feature = "system-trust"))]
+    pub fn add_native_roots_reporting(&mut self) -> NativeRoots {
+        native::load(self, &native::Sources::from_env())
+    }
+}
+
+/// What [`RootCertStore::add_native_roots_reporting`] did.
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct NativeRoots {
+    /// Roots added.
+    pub loaded: usize,
+    /// Files and directories that were read, whether or not they held roots.
+    pub sources: alloc::vec::Vec<std::path::PathBuf>,
+    /// What was left out, and why.
+    pub skipped: alloc::vec::Vec<Skipped>,
+}
+
+/// A file or a certificate in it that [`NativeRoots`] left out.
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Skipped {
+    pub path: std::path::PathBuf,
+    /// The position of the certificate in the file, counting from 0, or
+    /// `None` when the whole file was left out.
+    pub index: Option<usize>,
+    pub reason: alloc::string::String,
+}
+
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+impl core::fmt::Display for Skipped {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.index {
+            Some(i) => write!(f, "{} #{i}: {}", self.path.display(), self.reason),
+            None => write!(f, "{}: {}", self.path.display(), self.reason),
         }
-        Err(ErrorKind::NotFound.into())
+    }
+}
+
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+impl NativeRoots {
+    pub(crate) fn into_result(self) -> std::io::Result<usize> {
+        use std::io::{Error, ErrorKind};
+        if self.loaded > 0 {
+            return Ok(self.loaded);
+        }
+        if self.sources.is_empty() {
+            return Err(Error::new(
+                ErrorKind::NotFound,
+                "no root certificate bundle or directory installed",
+            ));
+        }
+        let mut why = alloc::string::String::from("no usable root certificate");
+        for s in self.skipped.iter().take(3) {
+            why.push_str("; ");
+            why.push_str(&alloc::string::ToString::to_string(s));
+        }
+        Err(Error::new(ErrorKind::InvalidData, why))
+    }
+}
+
+#[cfg(any(feature = "native-roots", feature = "system-trust"))]
+mod native {
+    use super::{NativeRoots, RootCertStore, Skipped};
+    use alloc::{string::ToString, vec::Vec};
+    use std::{
+        collections::HashSet,
+        ffi::OsString,
+        io::ErrorKind,
+        path::{Path, PathBuf},
+    };
+
+    /// Bundle files, the first readable one wins. Most come from Go's
+    /// `crypto/x509` and `openssl-probe`.
+    const FILES: &[&str] = &[
+        // Debian, Ubuntu, Gentoo, Arch (a link), Void
+        "/etc/ssl/certs/ca-certificates.crt",
+        // Fedora, RHEL 6
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        // openSUSE
+        "/etc/ssl/ca-bundle.pem",
+        // OpenELEC
+        "/etc/pki/tls/cacert.pem",
+        // CentOS, RHEL 7 and later
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        // Arch
+        "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
+        // Alpine, OpenBSD, macOS
+        "/etc/ssl/cert.pem",
+        // FreeBSD
+        "/usr/local/etc/ssl/cert.pem",
+        // DragonFly
+        "/usr/local/share/certs/ca-root-nss.crt",
+        // NetBSD
+        "/etc/openssl/certs/ca-certificates.crt",
+    ];
+
+    /// Hashed directories, all of them are read.
+    const DIRS: &[&str] = &[
+        "/etc/ssl/certs",
+        "/etc/pki/tls/certs",
+        "/usr/local/share/certs",
+        "/etc/openssl/certs",
+    ];
+
+    pub(super) struct Sources {
+        pub files: Vec<PathBuf>,
+        /// Read only the first that exists.
+        pub first_file_only: bool,
+        pub dirs: Vec<PathBuf>,
+    }
+
+    impl Sources {
+        pub fn from_env() -> Self {
+            let var = |name| std::env::var_os(name).filter(|v: &OsString| !v.is_empty());
+            let (files, first_file_only) = match var("SSL_CERT_FILE") {
+                Some(file) => (alloc::vec![PathBuf::from(file)], false),
+                None => (FILES.iter().map(PathBuf::from).collect(), true),
+            };
+            let dirs = match var("SSL_CERT_DIR") {
+                Some(dirs) => std::env::split_paths(&dirs).collect(),
+                None => DIRS.iter().map(PathBuf::from).collect(),
+            };
+            Self {
+                files,
+                first_file_only,
+                dirs,
+            }
+        }
+    }
+
+    pub(super) fn load(store: &mut RootCertStore, sources: &Sources) -> NativeRoots {
+        let mut out = NativeRoots::default();
+        let mut seen = HashSet::new();
+        let skip = |out: &mut NativeRoots, path: &Path, e: std::io::Error| {
+            out.skipped.push(Skipped {
+                path: path.to_path_buf(),
+                index: None,
+                reason: e.to_string(),
+            });
+        };
+        for path in &sources.files {
+            match std::fs::read(path) {
+                Ok(bytes) => {
+                    out.sources.push(path.clone());
+                    add_file(store, &mut seen, &mut out, path, &bytes);
+                    if sources.first_file_only {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound && sources.first_file_only => {}
+                Err(e) => skip(&mut out, path, e),
+            }
+        }
+        for dir in &sources.dirs {
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => {
+                    skip(&mut out, dir, e);
+                    continue;
+                }
+            };
+            out.sources.push(dir.clone());
+            let mut names: Vec<_> = entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(hashed))
+                .collect();
+            names.sort();
+            for path in names {
+                match std::fs::read(&path) {
+                    Ok(bytes) => add_file(store, &mut seen, &mut out, &path, &bytes),
+                    // A dangling link left behind by a removed certificate.
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => skip(&mut out, &path, e),
+                }
+            }
+        }
+        out
+    }
+
+    /// `c_rehash` names: eight hex digits, a dot, a decimal counter. An `r`
+    /// before the dot names a CRL, which is no root.
+    fn hashed(name: &str) -> bool {
+        let Some((hash, n)) = name.split_once('.') else {
+            return false;
+        };
+        hash.len() == 8
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            && !n.is_empty()
+            && n.bytes().all(|b| b.is_ascii_digit())
+    }
+
+    const BEGIN: &str = "-----BEGIN ";
+    const END: &str = "-----END ";
+
+    /// Every PEM certificate in a file, or the file as one DER certificate.
+    fn add_file(
+        store: &mut RootCertStore,
+        seen: &mut HashSet<[u8; 32]>,
+        out: &mut NativeRoots,
+        path: &Path,
+        bytes: &[u8],
+    ) {
+        let mut skip = |index, reason: &str| {
+            out.skipped.push(Skipped {
+                path: path.to_path_buf(),
+                index,
+                reason: reason.to_string(),
+            })
+        };
+        let mut loaded = 0;
+        let mut add = |der: Vec<u8>| -> Result<(), crate::tls::Error> {
+            if seen.insert(crate::hash::sha256(&der)) {
+                store.add_der(der)?;
+                loaded += 1;
+            }
+            Ok(())
+        };
+        // OpenSSL takes a DER file in a hashed directory too.
+        if bytes.first() == Some(&0x30) {
+            if let Err(e) = add(bytes.to_vec()) {
+                skip(None, &e.to_string());
+            }
+            out.loaded += loaded;
+            return;
+        }
+        let Ok(text) = core::str::from_utf8(bytes) else {
+            skip(None, "neither PEM nor DER");
+            return;
+        };
+        let mut rest = text;
+        let mut index = 0;
+        let mut found = false;
+        while let Some(start) = rest.find(BEGIN) {
+            let block = &rest[start..];
+            let Some(end) = block.find(END) else {
+                skip(Some(index), "unterminated PEM block");
+                break;
+            };
+            let close = block[end..].find('\n').map_or(block.len(), |i| end + i);
+            let pem = &block[..close];
+            rest = &block[close..];
+            let label = pem[BEGIN.len()..].split("-----").next().unwrap_or("");
+            match label {
+                "CERTIFICATE" => {}
+                // A CRL or a key in a bundle is no business of ours.
+                l if !l.contains("CERTIFICATE") => continue,
+                // OpenSSL's TRUSTED CERTIFICATE carries trust settings this
+                // store cannot honour, so it is left out rather than trusted
+                // for everything.
+                l => {
+                    skip(Some(index), &alloc::format!("{l} is not supported"));
+                    index += 1;
+                    continue;
+                }
+            }
+            found = true;
+            let result = crate::der::pem_decode(pem, "CERTIFICATE")
+                .map_err(|_| "malformed PEM".to_string())
+                .and_then(|der| add(der).map_err(|e| e.to_string()));
+            if let Err(reason) = result {
+                skip(Some(index), &reason);
+            }
+            index += 1;
+        }
+        if !found && index == 0 {
+            skip(None, "no certificate in file");
+        }
+        out.loaded += loaded;
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A fresh self-signed certificate, a new key every call.
+        fn pem() -> alloc::string::String {
+            use crate::x509::{Certificate, Time, Validity};
+            let valid = Validity::new(
+                Time::utc(2024, 1, 1, 0, 0, 0),
+                Time::utc(2044, 1, 1, 0, 0, 0),
+            );
+            let (cert, _) = Certificate::loopback_server(&valid, &[]).unwrap();
+            crate::der::pem_encode("CERTIFICATE", cert.to_der())
+        }
+
+        fn scratch(name: &str) -> PathBuf {
+            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/test-native-roots")
+                .join(name);
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        #[test]
+        fn hashed_names() {
+            assert!(hashed("5ad8a5d6.0"));
+            assert!(hashed("5AD8A5D6.12"));
+            assert!(!hashed("5ad8a5d6.r0"));
+            assert!(!hashed("ca-certificates.crt"));
+            assert!(!hashed("5ad8a5d.0"));
+        }
+
+        /// Bad entries are skipped and reported, good ones still load, a
+        /// root seen in the bundle and in the directory counts once, and the
+        /// bundle in the hashed directory is not read.
+        #[test]
+        fn skips_and_reports() {
+            let dir = scratch("skips");
+            let good = pem();
+            let other = pem();
+            let bundle = dir.join("bundle.pem");
+            let broken = good.replace("MI", "!!");
+            std::fs::write(
+                &bundle,
+                alloc::format!(
+                    "{good}{broken}-----BEGIN X509 CRL-----\nAA==\n-----END X509 CRL-----\n{other}"
+                ),
+            )
+            .unwrap();
+            let hashed_dir = dir.join("certs");
+            std::fs::create_dir_all(&hashed_dir).unwrap();
+            std::fs::write(hashed_dir.join("00000000.0"), &good).unwrap();
+            std::fs::write(hashed_dir.join("00000001.0"), "garbage").unwrap();
+            std::fs::write(hashed_dir.join("ca-certificates.crt"), "garbage").unwrap();
+            let sources = Sources {
+                files: alloc::vec![dir.join("missing.pem"), bundle.clone()],
+                first_file_only: true,
+                dirs: alloc::vec![hashed_dir.clone(), dir.join("nowhere")],
+            };
+            let mut store = RootCertStore::new();
+            let report = load(&mut store, &sources);
+            assert_eq!(report.loaded, 2, "{report:?}");
+            assert_eq!(store.len(), 2);
+            assert_eq!(report.sources, [bundle.clone(), hashed_dir.clone()]);
+            let skipped: Vec<_> = report
+                .skipped
+                .iter()
+                .map(|s| (s.path.clone(), s.index))
+                .collect();
+            assert_eq!(
+                skipped,
+                [(bundle, Some(1)), (hashed_dir.join("00000001.0"), None)],
+                "{report:?}"
+            );
+        }
+
+        /// A named file that is missing is reported, not silently passed.
+        #[test]
+        fn named_file_missing() {
+            let dir = scratch("named");
+            let sources = Sources {
+                files: alloc::vec![dir.join("absent.pem")],
+                first_file_only: false,
+                dirs: Vec::new(),
+            };
+            let report = load(&mut RootCertStore::new(), &sources);
+            assert_eq!(report.skipped.len(), 1);
+            let e = report.into_result().unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::NotFound);
+        }
     }
 }
 

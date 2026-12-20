@@ -682,6 +682,66 @@ fn tokio_starttls_and_truncation() {
     });
 }
 
+/// A verifier that blocks runs off the executor: on a single-threaded
+/// runtime it waits for a task that can only run if the executor is free.
+#[cfg(feature = "tokio")]
+#[test]
+fn tokio_blocking_verifier_leaves_the_executor_alone() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use straumr_tls::tls::{AlertDescription, CertificateVerifier, PeerCertificates};
+    use tokio::io::duplex;
+    struct Waits(Mutex<mpsc::Receiver<()>>);
+    impl CertificateVerifier for Waits {
+        fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
+            let rx = self.0.lock().unwrap();
+            rx.recv_timeout(Duration::from_secs(10))
+                .map_err(|_| AlertDescription::InternalError)
+        }
+        fn blocks(&self) -> bool {
+            true
+        }
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        for version in [TLSv1_2, TLSv1_3] {
+            let (tx, rx) = mpsc::channel();
+            let (key, cert, _, roots) = support::identity("ed");
+            let server = Config::builder()
+                .os_rng()
+                .identity(vec![cert.to_der().to_vec()], key)
+                .build();
+            let client = Config::builder()
+                .os_rng()
+                .roots(roots)
+                .versions(version, version)
+                .server_name("localhost")
+                .certificate_verifier(Arc::new(Waits(Mutex::new(rx))))
+                .build();
+            let client = Connection::client(&client).unwrap();
+            assert!(client.verifier_blocks());
+            let (a, b) = duplex(1 << 16);
+            let peer = tokio::spawn(async move {
+                TlsStream::new_async(a, Connection::server(&server).unwrap())
+                    .await
+                    .map(|_| ())
+            });
+            let release = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                tx.send(()).unwrap();
+            });
+            tokio::time::timeout(Duration::from_secs(12), TlsStream::new_async(b, client))
+                .await
+                .unwrap()
+                .unwrap();
+            release.await.unwrap();
+            peer.await.unwrap().unwrap();
+        }
+    });
+}
+
 /// The async driver must deliver the fatal alert before reporting a protocol
 /// error, as the blocking one does. Without it the peer sees a bare EOF.
 #[cfg(feature = "tokio")]

@@ -368,6 +368,27 @@ fn test_untrusted_certificates_are_refused() {
     assert!(blocking::dial(&named, &request(), &dialer).is_ok());
 }
 
+/// The forwarded `system-trust` feature: the machine does not know the test
+/// server's certificate.
+#[cfg(feature = "system-trust")]
+#[test]
+fn test_system_trust_refuses_a_private_server() {
+    let (addr, _) = secure_echo();
+    let trust = straumr_tls::SystemTrust::new().unwrap();
+    let dialer = Dialer::new().with_tls(TlsPolicy::with_system_trust(trust));
+    let url = format!("wss://localhost:{}/", addr.port());
+    fails(&url, &request(), &dialer, |e| {
+        let untrusted = matches!(
+            e,
+            DialError::Tls {
+                certificate: true,
+                ..
+            }
+        );
+        assert!(untrusted, "{e:?}");
+    });
+}
+
 /// Never finishes, like a lookup that hangs.
 struct Stuck;
 impl Connector for Stuck {

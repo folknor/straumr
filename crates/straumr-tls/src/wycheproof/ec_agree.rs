@@ -28,9 +28,6 @@ pub fn curve_id(name: &str) -> Option<CurveId> {
     })
 }
 
-/// Every curve with an `ecdh_<curve>.txt` file; all are implemented.
-const ECDH_CURVES: [&str; 3] = ["secp256r1", "secp384r1", "secp521r1"];
-
 // ---------------------------------------------------------------------------
 // ECDH
 // ---------------------------------------------------------------------------
@@ -70,45 +67,62 @@ fn ecdh_strict(_: &Fields, case: &Fields) -> Option<Expected> {
     }
 }
 
-/// SPKI-encoded peer keys. A key on another curve (`WrongCurve`) parses but
-/// is not a peer key for this one; `diffie_hellman` would refuse it too.
-#[test]
-fn ecdh_spki() {
-    for name in ECDH_CURVES {
-        run_with(
-            &load(&format!("ecdh_{name}")),
-            ecdh_strict,
-            |group, case| {
-                let curve = curve_id(group.str("curve")).expect("supported curve");
-                ecdh_case(
-                    curve,
-                    case,
-                    |curve, der| match AnyPublicKey::from_spki_der(der) {
-                        Ok(AnyPublicKey::Ecdsa(k)) if k.curve() == curve => Some(k),
-                        _ => None,
-                    },
-                )
-            },
-        );
-    }
+/// One test per curve, so the curves run in parallel.
+macro_rules! per_curve {
+    ($run:ident: $($test:ident => $name:literal),* $(,)?) => {$(
+        #[test]
+        fn $test() {
+            $run($name);
+        }
+    )*};
 }
 
-/// Raw SEC1 peer points (uncompressed and compressed). The secp224r1 file's
-/// compressed point is the `p ≡ 1 (mod 4)` Tonelli-Shanks decompression.
-#[test]
-fn ecdh_ecpoint() {
-    for name in ["secp256r1", "secp384r1", "secp521r1"] {
-        run_with(
-            &load(&format!("ecdh_{name}_ecpoint")),
-            ecdh_strict,
-            |group, case| {
-                let curve = curve_id(group.str("curve")).expect("supported curve");
-                ecdh_case(curve, case, |curve, sec1| {
-                    BoxedEcdsaPublicKey::from_sec1(curve, sec1).ok()
-                })
-            },
-        );
-    }
+// SPKI-encoded peer keys, one test for every curve with an
+// `ecdh_<curve>.txt` file. A key on another curve (`WrongCurve`) parses but
+// is not a peer key for this one; `diffie_hellman` would refuse it too.
+per_curve! {ecdh_spki:
+    ecdh_spki_secp256r1 => "secp256r1",
+    ecdh_spki_secp384r1 => "secp384r1",
+    ecdh_spki_secp521r1 => "secp521r1",
+}
+
+fn ecdh_spki(name: &str) {
+    run_with(
+        &load(&format!("ecdh_{name}")),
+        ecdh_strict,
+        |group, case| {
+            let curve = curve_id(group.str("curve")).expect("supported curve");
+            ecdh_case(
+                curve,
+                case,
+                |curve, der| match AnyPublicKey::from_spki_der(der) {
+                    Ok(AnyPublicKey::Ecdsa(k)) if k.curve() == curve => Some(k),
+                    _ => None,
+                },
+            )
+        },
+    );
+}
+
+// Raw SEC1 peer points (uncompressed and compressed). The secp224r1 file's
+// compressed point is the `p ≡ 1 (mod 4)` Tonelli-Shanks decompression.
+per_curve! {ecdh_ecpoint:
+    ecdh_ecpoint_secp256r1 => "secp256r1",
+    ecdh_ecpoint_secp384r1 => "secp384r1",
+    ecdh_ecpoint_secp521r1 => "secp521r1",
+}
+
+fn ecdh_ecpoint(name: &str) {
+    run_with(
+        &load(&format!("ecdh_{name}_ecpoint")),
+        ecdh_strict,
+        |group, case| {
+            let curve = curve_id(group.str("curve")).expect("supported curve");
+            ecdh_case(curve, case, |curve, sec1| {
+                BoxedEcdsaPublicKey::from_sec1(curve, sec1).ok()
+            })
+        },
+    );
 }
 
 // ---------------------------------------------------------------------------

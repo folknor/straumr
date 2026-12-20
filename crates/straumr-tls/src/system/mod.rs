@@ -31,8 +31,11 @@ mod windows;
 /// under the limits Windows itself has. The call blocks the thread that feeds
 /// the connection and no timeout interrupts it, see [`blocks`](Self::blocks).
 ///
-/// Elsewhere the roots are read from the installed bundle once, here, and the
-/// built-in verifier does the rest, as with `RootCertStore::native`.
+/// Elsewhere the roots are read once, here, as
+/// [`RootCertStore::add_native_roots_reporting`](crate::tls::RootCertStore::add_native_roots_reporting)
+/// finds them, and the built-in verifier does the rest. On macOS that is the
+/// bundle file the system ships, not the keychain trust settings: doing those
+/// means Security.framework, which this crate does not call yet.
 ///
 /// Use the result as the only source of trust: on Windows, other roots, CRLs,
 /// raw keys, a fixed time or a changed signature policy in the same
@@ -43,6 +46,8 @@ pub struct SystemTrust {
     verifier: alloc::sync::Arc<windows::Verifier>,
     #[cfg(not(windows))]
     roots: crate::tls::RootCertStore,
+    #[cfg(not(windows))]
+    skipped: Vec<crate::Skipped>,
 }
 
 impl core::fmt::Debug for SystemTrust {
@@ -82,8 +87,10 @@ impl SystemTrust {
                     .add_der(extra.der)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
             }
-            roots.add_native_roots()?;
-            Ok(Self { roots })
+            let report = roots.add_native_roots_reporting();
+            let skipped = report.skipped.clone();
+            report.into_result()?;
+            Ok(Self { roots, skipped })
         }
     }
 
@@ -91,6 +98,15 @@ impl SystemTrust {
     /// network. An async driver then has to do that on another thread.
     pub fn blocks(&self) -> bool {
         cfg!(windows)
+    }
+
+    /// Installed root files and certificates that were left out because
+    /// they could not be read or used. Always empty on Windows.
+    pub fn skipped(&self) -> &[crate::Skipped] {
+        #[cfg(windows)]
+        return &[];
+        #[cfg(not(windows))]
+        &self.skipped
     }
 }
 

@@ -941,6 +941,7 @@ pub(crate) fn run_certificate_verifier(
     server_name: Option<&str>,
     verified: bool,
     peer_is_server: bool,
+    ocsp_response: Option<&[u8]>,
 ) -> Result<(), Error> {
     let Some(verifier) = verifier else {
         return Ok(());
@@ -950,6 +951,7 @@ pub(crate) fn run_certificate_verifier(
         server_name,
         verified,
         peer_is_server,
+        ocsp_response,
     })
 }
 

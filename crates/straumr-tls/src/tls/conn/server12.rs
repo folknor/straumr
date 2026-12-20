@@ -2098,6 +2098,7 @@ impl<R: RngCore> ServerConnection12<R> {
             None,
             true,
             false,
+            None,
         )?;
         self.transcript.update(raw);
         self.client_cert_chain = chain;

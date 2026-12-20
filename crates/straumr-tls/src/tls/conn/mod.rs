@@ -210,6 +210,19 @@ mod test_fixtures {
     pub(super) fn client_config12(roots: RootCertStore) -> ClientConfig12 {
         ClientConfig12::new(roots).with_verification_time(fixture_time())
     }
+
+    /// Remembers the staple a verifier was shown.
+    #[derive(Default)]
+    pub(super) struct SeenStaple(pub std::sync::Mutex<Option<Option<alloc::vec::Vec<u8>>>>);
+    impl crate::tls::CertificateVerifier for SeenStaple {
+        fn verify(
+            &self,
+            peer: &crate::tls::PeerCertificates<'_>,
+        ) -> Result<(), crate::tls::AlertDescription> {
+            *self.0.lock().unwrap() = Some(peer.ocsp_response.map(<[u8]>::to_vec));
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4360,6 +4373,8 @@ mod loopback_tests {
         roots.add_der(root_der).unwrap();
         let mut config = client_config(roots);
         config.verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
+        let seen = alloc::sync::Arc::new(super::test_fixtures::SeenStaple::default());
+        config.certificate_verifier = Some(seen.clone());
 
         let mut crng = HmacDrbg::<Sha256>::new(b"ocsp-good-c", b"nonce", &[]);
         let srng = HmacDrbg::<Sha256>::new(b"ocsp-good-s", b"nonce", &[]);
@@ -4383,6 +4398,7 @@ mod loopback_tests {
         }
         assert!(!client.is_handshaking(), "client did not finish");
         assert!(!server.is_handshaking(), "server did not finish");
+        assert_eq!(*seen.0.lock().unwrap(), Some(Some(der.clone())));
         assert_eq!(client.peer_ocsp_response().map(|v| v.to_vec()), Some(der));
     }
 
@@ -7776,6 +7792,8 @@ mod tls12_loopback_tests {
         roots.add_der(root_der).unwrap();
         let mut cfg = client_config12(roots);
         cfg.verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
+        let seen = alloc::sync::Arc::new(super::test_fixtures::SeenStaple::default());
+        cfg.certificate_verifier = Some(seen.clone());
 
         let mut crng = HmacDrbg::<Sha256>::new(b"tls12-ocsp-good-c", b"nonce", &[]);
         let srng = HmacDrbg::<Sha256>::new(b"tls12-ocsp-good-s", b"nonce", &[]);
@@ -7798,6 +7816,8 @@ mod tls12_loopback_tests {
         }
         assert!(!client.is_handshaking(), "client did not finish");
         assert!(!server.is_handshaking(), "server did not finish");
+        // The verifier ran after CertificateStatus, so it saw the staple.
+        assert_eq!(*seen.0.lock().unwrap(), Some(Some(der.clone())));
         assert_eq!(client.peer_ocsp_response().map(|v| v.to_vec()), Some(der));
     }
 

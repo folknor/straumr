@@ -2959,6 +2959,7 @@ impl<R: RngCore> ServerConnection<R> {
             None,
             true,
             false,
+            None,
         )?;
         self.client_cert_chain = chain;
         self.client_leaf_key = Some(leaf_key);

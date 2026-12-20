@@ -2234,13 +2234,6 @@ impl ClientConnection12 {
                 crate::tls::pki::cert_key(&leaf, &self.config.signature_policy)
                     .map_err(|_| Error::BadCertificate)?
             };
-            super::common::run_certificate_verifier(
-                &self.config.certificate_verifier,
-                &chain,
-                Some(&self.server_name),
-                self.config.verify_certificates,
-                true,
-            )?;
             (chain, key)
         };
 
@@ -2262,13 +2255,27 @@ impl ClientConnection12 {
         self.transcript.update(raw);
         // RFC 6066 §8: when the server echoed `status_request` in SH it owes
         // us a `CertificateStatus` message next; otherwise jump straight to
-        // ServerKeyExchange.
-        self.state = if self.server_echoed_ocsp_staple {
-            State::WaitCertificateStatus
+        // ServerKeyExchange. The caller's verifier waits for the staple.
+        if self.server_echoed_ocsp_staple {
+            self.state = State::WaitCertificateStatus;
         } else {
-            State::WaitServerKeyExchange
-        };
+            self.run_verifier()?;
+            self.state = State::WaitServerKeyExchange;
+        }
         Ok(())
+    }
+
+    /// The caller's verifier, once the optional `CertificateStatus` is in,
+    /// so that it sees the staple.
+    fn run_verifier(&self) -> Result<(), Error> {
+        super::common::run_certificate_verifier(
+            &self.config.certificate_verifier,
+            &self.cert_chain,
+            Some(&self.server_name),
+            self.config.verify_certificates,
+            true,
+            self.peer_ocsp_response.as_deref(),
+        )
     }
 
     /// Test-only: emits any record under the client's write keys.
@@ -2294,6 +2301,7 @@ impl ClientConnection12 {
             // status_request extension in the server hello message". The
             // flight then simply continues with the message that would have
             // followed the staple.
+            self.run_verifier()?;
             self.state = self.state_after_certificate_status();
             return match self.state {
                 State::WaitServerHelloDone => self.on_server_hello_done(msg_type, body, raw),
@@ -2311,6 +2319,7 @@ impl ClientConnection12 {
         // public key (RFC 7250) has no issuer to bind a staple to: the
         // response is not authoritative for anything and is not retained.
         if self.negotiated_server_cert_type == cert_type::RAW_PUBLIC_KEY {
+            self.run_verifier()?;
             self.transcript.update(raw);
             self.state = self.state_after_certificate_status();
             return Ok(());
@@ -2333,6 +2342,7 @@ impl ClientConnection12 {
             )?;
         }
         self.peer_ocsp_response = Some(ocsp);
+        self.run_verifier()?;
         self.transcript.update(raw);
         self.state = self.state_after_certificate_status();
         Ok(())

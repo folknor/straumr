@@ -1274,14 +1274,36 @@ mod tests {
     /// hit every digit/register boundary of the IFMA layout: RSA prime and
     /// modulus sizes, odd sizes one bit past a limb or digit boundary, the
     /// largest width the IFMA backend takes (6654 bits) and one past it.
+    ///
+    /// Split by width so the slow wide cases run in parallel.
+    const DISPATCHED_POW_SIZES: [usize; 25] = [
+        62, 64, 65, 127, 256, 414, 415, 512, 1022, 1023, 1024, 1025, 1038, 1039, 1536, 2047, 2048,
+        2049, 3072, 3326, 3327, 4096, 4097, 6654, 6655,
+    ];
     #[test]
-    fn dispatched_pow_matches_portable() {
-        let mut rng = 0x1f3a_9b2c_77d1_0e45u64;
-        let sizes = [
-            62usize, 64, 65, 127, 256, 414, 415, 512, 1022, 1023, 1024, 1025, 1038, 1039, 1536,
-            2047, 2048, 2049, 3072, 3326, 3327, 4096, 4097, 6654, 6655,
-        ];
-        for (si, &bits) in sizes.iter().enumerate() {
+    fn dispatched_pow_matches_portable_to_1039() {
+        dispatched_pow_matches_portable(0..14);
+    }
+    #[test]
+    fn dispatched_pow_matches_portable_to_3072() {
+        dispatched_pow_matches_portable(14..19);
+    }
+    #[test]
+    fn dispatched_pow_matches_portable_to_3327() {
+        dispatched_pow_matches_portable(19..21);
+    }
+    #[test]
+    fn dispatched_pow_matches_portable_to_4097() {
+        dispatched_pow_matches_portable(21..23);
+    }
+    #[test]
+    fn dispatched_pow_matches_portable_to_6655() {
+        dispatched_pow_matches_portable(23..25);
+    }
+    fn dispatched_pow_matches_portable(range: core::ops::Range<usize>) {
+        let mut rng = 0x1f3a_9b2c_77d1_0e45u64 ^ range.start as u64;
+        for si in range {
+            let bits = DISPATCHED_POW_SIZES[si];
             let shape = si % 3;
             let n = random_modulus(&mut rng, bits, shape);
             let m = BoxedMontModulus::new(&n);
