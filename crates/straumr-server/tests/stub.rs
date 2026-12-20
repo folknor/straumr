@@ -113,6 +113,41 @@ fn disconnect_before_reply() {
 }
 
 #[test]
+fn reset_instead_of_a_fin() {
+    for cut in [None, Some(4)] {
+        let stub = Stub::start(vec![Rule::scripted(
+            1,
+            |_| true,
+            move |_| match cut {
+                None => Reply::disconnect().reset(),
+                Some(n) => Reply::new(Response::new(200))
+                    .stream(Some(6), [b"abcdef".to_vec()])
+                    .cut_off(n)
+                    .reset(),
+            },
+        )])
+        .unwrap();
+        let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: stub\r\n\r\n")
+            .unwrap();
+        let mut wire = Vec::new();
+        let error = client.read_to_end(&mut wire).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionReset,
+            "{wire:?}"
+        );
+        // The reset may overtake what was sent before it, never add to it.
+        match cut {
+            None => assert!(wire.is_empty()),
+            Some(_) => assert!(!wire.ends_with(b"e") && !wire.ends_with(b"f")),
+        }
+        assert!(stub.verified());
+    }
+}
+
+#[test]
 fn delays_head_and_each_chunk() {
     use std::{
         io::{BufRead, BufReader},

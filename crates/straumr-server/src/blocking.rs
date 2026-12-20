@@ -254,6 +254,12 @@ impl Deadline {
         Self(start.checked_add(budget))
     }
 
+    /// When it passes, if ever.
+    #[cfg(feature = "web")]
+    pub(crate) fn end(self) -> Option<Instant> {
+        self.0
+    }
+
     pub(crate) fn left(self, now: Instant) -> io::Result<Duration> {
         let left = self
             .0

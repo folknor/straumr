@@ -10,7 +10,11 @@ use std::{
 use straumr_server::{
     Response,
     blocking::{ListenerEvent, Phase, ShutdownHandle},
-    web::{App, Peer, Reply, Request, Upgraded, blocking::Server, blocking::Stream, headers},
+    web::{
+        App, Peer, Reply, Request, Upgraded,
+        blocking::{Event, Next, Notify, Server, Stream},
+        headers,
+    },
 };
 use straumr_ws::{CloseCode, Connection, Message, ServerHandshake, blocking::WebSocket};
 
@@ -625,4 +629,92 @@ fn foreign_upgrades_and_abort() {
     let stop = server.stop.clone();
     server.ended();
     assert_eq!(stop.wait(TIME), 0);
+}
+
+fn parked(subscribers: std::sync::Arc<std::sync::Mutex<Vec<Notify>>>) -> App {
+    let mut app = App::default();
+    app.blocking_route("GET", "/ws", 0, move |req| {
+        let subscribers = subscribers.clone();
+        let h = req.head.view();
+        let Ok(ws) = ServerHandshake::from_request(h.method_str(), h.target(), h.headers()) else {
+            return Response::new(400).into();
+        };
+        let head = Response::switching_protocols("websocket")
+            .header("sec-websocket-accept", ws.accept_key().as_bytes());
+        Reply::session(head, move |up, notify| {
+            subscribers.lock().unwrap().push(notify);
+            let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, Connection::server());
+            Ok(move |event: Event| {
+                let failed = io::Error::other;
+                match event {
+                    Event::Notified => ws.send_text("news").map_err(failed)?,
+                    Event::Stopping => {
+                        ws.close(CloseCode::GOING_AWAY, "").map_err(failed)?;
+                    }
+                    Event::Readable => {}
+                }
+                loop {
+                    match ws.read() {
+                        Ok(message) if message.is_data() => ws.send(&message).map_err(failed)?,
+                        Ok(_) => {}
+                        Err(e) if e.is_timeout() => return Ok(Next::Wait),
+                        Err(straumr_ws::Error::Closed) => {
+                            ws.get_mut().close()?;
+                            return Ok(Next::Close);
+                        }
+                        Err(e) => return Err(failed(e)),
+                    }
+                }
+            })
+        })
+    });
+    app
+}
+
+#[test]
+fn parked_sessions_echo_hear_news_and_drain() {
+    let subscribers = std::sync::Arc::default();
+    let server = Running::start(Server::new(parked(std::sync::Arc::clone(&subscribers))));
+    // A frame in the same packet as the handshake.
+    let mut peer = server.connect();
+    peer.write_all(b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n\x81\x81\x01\x02\x03\x04Y").unwrap();
+    assert!(head(&mut peer).starts_with("HTTP/1.1 101"));
+    let mut frame = [0; 3];
+    peer.read_exact(&mut frame).unwrap();
+    assert_eq!(&frame, b"\x81\x01X");
+    // Half a frame, then the rest: the session waits in between.
+    peer.write_all(b"\x81\x82\x01\x02").unwrap();
+    thread::sleep(Duration::from_millis(20));
+    peer.write_all(b"\x03\x04ok").unwrap();
+    peer.read_exact(&mut [0; 4]).unwrap();
+    drop(peer);
+
+    let mut clients: Vec<_> = (0..20)
+        .map(|_| straumr_ws::blocking::connect(server.connect(), "a", "/ws").unwrap())
+        .collect();
+    for (i, ws) in clients.iter_mut().enumerate() {
+        ws.send_text(&format!("hello {i}")).unwrap();
+        assert_eq!(ws.read().unwrap().as_text(), Some(&*format!("hello {i}")));
+    }
+    for notify in subscribers.lock().unwrap().iter() {
+        notify.notify();
+        notify.notify();
+    }
+    for ws in &mut clients {
+        assert_eq!(ws.read().unwrap().as_text(), Some("news"));
+    }
+    server.stop.shutdown();
+    for ws in &mut clients {
+        // A second ring may have come apart from the first.
+        let message = match ws.read().unwrap() {
+            news if news.as_text() == Some("news") => ws.read().unwrap(),
+            message => message,
+        };
+        let Message::Close(Some((code, _))) = message else {
+            panic!("no goodbye: {message:?}");
+        };
+        assert_eq!(code, CloseCode::GOING_AWAY);
+        assert!(matches!(ws.read(), Err(straumr_ws::Error::Closed)));
+    }
+    assert_eq!(server.ended(), 0);
 }

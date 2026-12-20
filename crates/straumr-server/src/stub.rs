@@ -23,8 +23,9 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 //!
-//! Pass `None` to [Reply::stream] for chunked HTTP/1.1, or return
-//! [Reply::disconnect] to close the socket before the final response.
+//! Pass `None` to [Reply::stream] for chunked HTTP/1.1, return
+//! [Reply::disconnect] to close the socket before the final response, and add
+//! [Reply::reset] to end the connection with a TCP reset instead of a FIN.
 use crate::{
     BodyPlan, HttpDate, HttpError, OwnedRequestHead, Response, ServerConn, ServerEvent,
     blocking::{Config, Deadline},
@@ -77,6 +78,7 @@ pub struct Reply {
     head_delay: Duration,
     chunk_delay: Duration,
     cut_off: Option<usize>,
+    reset: bool,
 }
 
 impl Reply {
@@ -87,6 +89,7 @@ impl Reply {
             head_delay: Duration::ZERO,
             chunk_delay: Duration::ZERO,
             cut_off: None,
+            reset: false,
         }
     }
 
@@ -135,9 +138,32 @@ impl Reply {
         self
     }
 
+    /// End with a reset (`SO_LINGER` zero, then close) where the reply ends:
+    /// at once with [disconnect](Self::disconnect), after the
+    /// [cut-off](Self::cut_off), or after the complete reply. The client sees
+    /// `ECONNRESET`, also in a read that waits for more; what it has not read
+    /// yet may be lost.
+    pub fn reset(mut self) -> Self {
+        self.reset = true;
+        self
+    }
+
     fn send(self, stream: &mut TcpStream, conn: &mut ServerConn) -> io::Result<()> {
+        let reset = self.reset;
+        let result = self.reply(stream, conn, reset);
+        if reset {
+            // The close that follows sends the reset.
+            rustix::net::sockopt::set_socket_linger(&*stream, Some(Duration::ZERO))?;
+        }
+        result
+    }
+
+    fn reply(self, stream: &mut TcpStream, conn: &mut ServerConn, reset: bool) -> io::Result<()> {
         thread::sleep(self.head_delay);
         let Some(mut response) = self.response else {
+            if reset {
+                return Ok(());
+            }
             return stream.shutdown(Shutdown::Write);
         };
         let secs = SystemTime::now()

@@ -184,6 +184,26 @@ impl Stream {
     }
 }
 
+impl Stream {
+    /// Read decrypted bytes that are there without waiting. `None` when the
+    /// records that have arrived hold none. A record cut short stays where
+    /// it is until the rest comes.
+    #[cfg(feature = "web")]
+    pub(crate) fn try_read(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        self.start(self.read);
+        self.tls.get_mut().probe = Some(PROBES);
+        self.socket.set_nonblocking(true)?;
+        let result = self.tls.read(buf);
+        self.tls.get_mut().probe = None;
+        self.socket.set_nonblocking(false)?;
+        match result {
+            Ok(n) => Ok(Some(n)),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.start(self.read);

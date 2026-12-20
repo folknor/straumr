@@ -1,0 +1,644 @@
+//! Where the connections of [`super::blocking::Server`] wait without a
+//! thread: between requests, before the first one, and between the messages
+//! of a parked session. One thread watches them all through the system's
+//! readiness poller (epoll on Linux and Android, kqueue on the BSDs and
+//! macOS, `poll` elsewhere) and hands each that has work to a thread, reusing
+//! threads that have just finished.
+use crate::blocking::endpoint::Endpoint;
+use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap},
+    io,
+    net::UdpSocket,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// Why a parked connection runs again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reason {
+    Ready,
+    Expired,
+    Notified,
+    Stopping,
+}
+
+pub(crate) type Task = Box<dyn FnOnce(Reason) + Send>;
+/// Threads waiting for work, each with the way to hand it some.
+type Spare = Vec<(u64, mpsc::Sender<(Task, Reason)>)>;
+
+/// How long a thread with nothing to do waits for another connection.
+const SPARE: Duration = Duration::from_secs(10);
+/// How soon a connection that found no thread tries again.
+const RETRY: Duration = Duration::from_millis(25);
+
+struct Parked {
+    socket: Endpoint,
+    deadline: Option<Instant>,
+    task: Task,
+}
+
+#[derive(Default)]
+struct Table {
+    parked: HashMap<u64, Parked>,
+    timers: BinaryHeap<Reverse<(Instant, u64)>>,
+    /// When the poller wakes up next, if it is waiting.
+    next: Option<Instant>,
+    /// Connections that found no thread.
+    backlog: Vec<(Task, Reason)>,
+    done: bool,
+}
+
+pub(crate) struct Poller {
+    sys: sys::Sys,
+    table: Mutex<Table>,
+    /// Threads waiting for work, newest last.
+    spare: Mutex<Spare>,
+    ids: std::sync::atomic::AtomicU64,
+}
+
+impl Poller {
+    /// Start the poller's thread, which ends after [`finish`](Self::finish).
+    pub fn start() -> io::Result<(Arc<Self>, thread::JoinHandle<()>)> {
+        let poller = Arc::new(Self {
+            sys: sys::Sys::new()?,
+            table: Mutex::default(),
+            spare: Mutex::default(),
+            ids: Default::default(),
+        });
+        let watcher = poller.clone();
+        let thread = thread::Builder::new()
+            .name("straumr-poll".into())
+            .spawn(move || watcher.watch())?;
+        Ok((poller, thread))
+    }
+
+    fn table(&self) -> MutexGuard<'_, Table> {
+        self.table.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wait for `socket` to have input, for `deadline` or for a notification.
+    /// Once the poller has finished, the task is dropped instead.
+    pub fn park(
+        self: &Arc<Self>,
+        key: u64,
+        socket: Endpoint,
+        deadline: Option<Instant>,
+        task: Task,
+    ) {
+        let mut table = self.table();
+        if table.done {
+            drop(table);
+            drop(task);
+            return;
+        }
+        if self.sys.add(&socket, key).is_err() {
+            // Without a registration it has to wait on a thread.
+            drop(table);
+            return self.dispatch(task, Reason::Ready);
+        }
+        if let Some(at) = deadline {
+            table.timers.push(Reverse((at, key)));
+            if table.next.is_some_and(|next| at < next) {
+                self.sys.ring();
+            }
+        }
+        let old = table.parked.insert(
+            key,
+            Parked {
+                socket,
+                deadline,
+                task,
+            },
+        );
+        drop(table);
+        debug_assert!(old.is_none(), "parked twice");
+    }
+
+    /// Take a parked connection back.
+    pub fn take(&self, key: u64) -> Option<Task> {
+        let parked = self.table().parked.remove(&key)?;
+        self.sys.delete(&parked.socket, key);
+        Some(parked.task)
+    }
+
+    /// Run a parked connection now. False if it was not parked.
+    pub fn notify(self: &Arc<Self>, key: u64) -> bool {
+        match self.take(key) {
+            Some(task) => {
+                self.dispatch(task, Reason::Notified);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The server is stopping: everyone hears of it.
+    pub fn stopping(self: &Arc<Self>) {
+        let keys: Vec<u64> = self.table().parked.keys().copied().collect();
+        for key in keys {
+            if let Some(task) = self.take(key) {
+                self.dispatch(task, Reason::Stopping);
+            }
+        }
+    }
+
+    /// Drop whoever is still parked and end the poller's thread.
+    pub fn finish(&self) {
+        let mut table = self.table();
+        table.done = true;
+        let parked = std::mem::take(&mut table.parked);
+        let backlog = std::mem::take(&mut table.backlog);
+        drop(table);
+        for (key, entry) in &parked {
+            self.sys.delete(&entry.socket, *key);
+        }
+        drop((parked, backlog));
+        self.sys.ring();
+    }
+
+    /// Give a connection a thread: a spare one, or a new one.
+    pub fn dispatch(self: &Arc<Self>, task: Task, reason: Reason) {
+        let mut job = (task, reason);
+        {
+            // Sending under the lock tells a spare thread that times out
+            // whether it was picked.
+            let mut spare = self.spare();
+            while let Some((_, tx)) = spare.pop() {
+                match tx.send(job) {
+                    Ok(()) => return,
+                    Err(mpsc::SendError(back)) => job = back,
+                }
+            }
+        }
+        // Handed over this way so that a failed spawn gives it back.
+        let first = Arc::new(Mutex::new(Some(job)));
+        let handed = first.clone();
+        let poller = self.clone();
+        let spawned = thread::Builder::new()
+            .name("straumr-http".into())
+            .spawn(move || {
+                let job = handed.lock().unwrap_or_else(PoisonError::into_inner).take();
+                drop(handed);
+                if let Some(job) = job {
+                    poller.work(job);
+                }
+            });
+        if spawned.is_err() {
+            let job = first.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(job) = job {
+                let mut table = self.table();
+                if table.done {
+                    drop(table);
+                    drop(job);
+                    return;
+                }
+                table.backlog.push(job);
+                if table.next.is_some() {
+                    self.sys.ring();
+                }
+            }
+        }
+    }
+
+    fn spare(&self) -> MutexGuard<'_, Spare> {
+        self.spare.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A thread of the pool: run jobs until none comes for a while.
+    fn work(self: Arc<Self>, mut job: (Task, Reason)) {
+        let id = self.ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        loop {
+            let (task, reason) = job;
+            task(reason);
+            self.spare().push((id, tx.clone()));
+            job = match rx.recv_timeout(SPARE) {
+                Ok(job) => job,
+                Err(_) => {
+                    let mut spare = self.spare();
+                    match spare.iter().position(|(i, _)| *i == id) {
+                        Some(at) => {
+                            spare.remove(at);
+                            return;
+                        }
+                        // Picked just now: the job was sent under the lock.
+                        None => match rx.try_recv() {
+                            Ok(job) => job,
+                            Err(_) => return,
+                        },
+                    }
+                }
+            };
+        }
+    }
+
+    fn watch(self: &Arc<Self>) {
+        let mut keys = Vec::new();
+        loop {
+            let timeout = {
+                let mut table = self.table();
+                if table.done {
+                    return;
+                }
+                let now = Instant::now();
+                let mut next = None;
+                while let Some(Reverse((at, key))) = table.timers.peek().copied() {
+                    let live = table
+                        .parked
+                        .get(&key)
+                        .is_some_and(|p| p.deadline == Some(at));
+                    if !live {
+                        table.timers.pop();
+                    } else {
+                        next = Some(at);
+                        break;
+                    }
+                }
+                if !table.backlog.is_empty() {
+                    let retry = now + RETRY;
+                    next = Some(next.map_or(retry, |at: Instant| at.min(retry)));
+                }
+                table.next = Some(next.unwrap_or(now + Duration::from_secs(3600)));
+                next.map(|at| at.saturating_duration_since(now))
+            };
+            keys.clear();
+            if self.sys.wait(&mut keys, timeout).is_err() {
+                // Nothing a retry would not see again; do not spin.
+                thread::sleep(RETRY);
+            }
+            for &key in &keys {
+                if let Some(task) = self.take(key) {
+                    self.dispatch(task, Reason::Ready);
+                }
+            }
+            let (expired, backlog) = {
+                let mut table = self.table();
+                table.next = None;
+                let now = Instant::now();
+                let mut expired = Vec::new();
+                while let Some(Reverse((at, key))) = table.timers.peek().copied() {
+                    if at > now {
+                        break;
+                    }
+                    table.timers.pop();
+                    if table
+                        .parked
+                        .get(&key)
+                        .is_some_and(|p| p.deadline == Some(at))
+                    {
+                        let parked = table.parked.remove(&key).expect("looked up");
+                        self.sys.delete(&parked.socket, key);
+                        expired.push(parked.task);
+                    }
+                }
+                (expired, std::mem::take(&mut table.backlog))
+            };
+            for task in expired {
+                self.dispatch(task, Reason::Expired);
+            }
+            for (task, reason) in backlog {
+                self.dispatch(task, reason);
+            }
+        }
+    }
+}
+
+/// The key of the bell, which wakes the poller's thread.
+const BELL: u64 = u64::MAX;
+
+/// A datagram socket connected to itself. Portable, and it needs no handle
+/// of a kind the poller cannot watch.
+struct Bell(UdpSocket);
+impl Bell {
+    fn new() -> io::Result<Self> {
+        let socket = UdpSocket::bind("127.0.0.1:0").or_else(|_| UdpSocket::bind("[::1]:0"))?;
+        socket.connect(socket.local_addr()?)?;
+        socket.set_nonblocking(true)?;
+        Ok(Self(socket))
+    }
+    fn ring(&self) {
+        // A full queue rings already.
+        let _ = self.0.send(&[0]);
+    }
+    fn drain(&self) {
+        let mut buf = [0; 64];
+        while self.0.recv(&mut buf).is_ok() {}
+    }
+}
+
+fn timespec(timeout: Duration) -> rustix::event::Timespec {
+    // A day at most: old Linux kernels refuse timeouts past 24 days.
+    let timeout = timeout.min(Duration::from_secs(86400));
+    rustix::event::Timespec {
+        tv_sec: timeout.as_secs() as _,
+        tv_nsec: timeout.subsec_nanos() as _,
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod sys {
+    use super::{BELL, Bell, Duration, Endpoint, io, timespec};
+    use rustix::{
+        buffer::spare_capacity,
+        event::epoll::{self, CreateFlags, EventData, EventFlags},
+        fd::OwnedFd,
+    };
+
+    pub(super) struct Sys {
+        epoll: OwnedFd,
+        bell: Bell,
+    }
+    impl Sys {
+        pub fn new() -> io::Result<Self> {
+            let epoll = epoll::create(CreateFlags::CLOEXEC)?;
+            let bell = Bell::new()?;
+            epoll::add(&epoll, &bell.0, EventData::new_u64(BELL), EventFlags::IN)?;
+            Ok(Self { epoll, bell })
+        }
+        /// Watch until the next event, which removes the watch but for
+        /// [`delete`](Self::delete).
+        pub fn add(&self, socket: &Endpoint, key: u64) -> io::Result<()> {
+            let flags = EventFlags::IN | EventFlags::RDHUP | EventFlags::ONESHOT;
+            Ok(epoll::add(
+                &self.epoll,
+                socket.fd(),
+                EventData::new_u64(key),
+                flags,
+            )?)
+        }
+        pub fn delete(&self, socket: &Endpoint, _key: u64) {
+            let _ = epoll::delete(&self.epoll, socket.fd());
+        }
+        pub fn ring(&self) {
+            self.bell.ring();
+        }
+        pub fn wait(&self, keys: &mut Vec<u64>, timeout: Option<Duration>) -> io::Result<()> {
+            let mut events = Vec::with_capacity(1024);
+            let timeout = timeout.map(timespec);
+            match epoll::wait(&self.epoll, spare_capacity(&mut events), timeout.as_ref()) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(e) => return Err(e.into()),
+            }
+            for event in &events {
+                let data = event.data;
+                match data.u64() {
+                    BELL => self.bell.drain(),
+                    key => keys.push(key),
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+mod sys {
+    use super::{BELL, Bell, Duration, Endpoint, io};
+    use rustix::{
+        buffer::spare_capacity,
+        event::kqueue::{self, Event, EventFilter, EventFlags},
+        fd::{AsRawFd, OwnedFd},
+    };
+
+    pub(super) struct Sys {
+        kqueue: OwnedFd,
+        bell: Bell,
+    }
+    impl Sys {
+        pub fn new() -> io::Result<Self> {
+            let sys = Self {
+                kqueue: kqueue::kqueue()?,
+                bell: Bell::new()?,
+            };
+            sys.change(sys.bell.0.as_raw_fd(), EventFlags::ADD, BELL)?;
+            Ok(sys)
+        }
+        fn change(&self, fd: std::os::fd::RawFd, flags: EventFlags, key: u64) -> io::Result<()> {
+            let udata = std::ptr::without_provenance_mut(key as usize);
+            let change = [Event::new(EventFilter::Read(fd), flags, udata)];
+            let mut none = Vec::new();
+            // SAFETY: kevent's contract is that the descriptors it watches
+            // stay open while they are registered. A parked connection's
+            // socket is owned by the table that registered it and is deleted
+            // from the queue before it is handed back, and the kernel drops
+            // the registration of a closed descriptor in any case.
+            #[allow(unsafe_code)]
+            unsafe {
+                kqueue::kevent(&self.kqueue, &change, spare_capacity(&mut none), None)?;
+            }
+            Ok(())
+        }
+        pub fn add(&self, socket: &Endpoint, key: u64) -> io::Result<()> {
+            let flags = EventFlags::ADD | EventFlags::ONESHOT;
+            self.change(socket.fd().as_raw_fd(), flags, key)
+        }
+        pub fn delete(&self, socket: &Endpoint, key: u64) {
+            // Gone already if it fired.
+            let _ = self.change(socket.fd().as_raw_fd(), EventFlags::DELETE, key);
+        }
+        pub fn ring(&self) {
+            self.bell.ring();
+        }
+        pub fn wait(&self, keys: &mut Vec<u64>, timeout: Option<Duration>) -> io::Result<()> {
+            let mut events = Vec::with_capacity(1024);
+            let timeout = timeout.map(|t| t.min(Duration::from_secs(86400)));
+            // SAFETY: as in `change`.
+            #[allow(unsafe_code)]
+            let result =
+                unsafe { kqueue::kevent(&self.kqueue, &[], spare_capacity(&mut events), timeout) };
+            match result {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(e) => return Err(e.into()),
+            }
+            for event in &events {
+                match event.udata().addr() as u64 {
+                    k if k == BELL as usize as u64 => self.bell.drain(),
+                    key => keys.push(key),
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// `poll` over a set rebuilt for every wait. It scales with the number of
+/// parked connections, which epoll and kqueue do not.
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))
+))]
+mod fallback {
+    use super::{BELL, Bell, Duration, Endpoint, HashMap, Mutex, PoisonError, io, timespec};
+    use rustix::event::{PollFd, PollFlags, poll};
+
+    pub(super) struct Sys {
+        set: Mutex<HashMap<u64, Endpoint>>,
+        bell: Bell,
+    }
+    impl Sys {
+        pub fn new() -> io::Result<Self> {
+            Ok(Self {
+                set: Mutex::default(),
+                bell: Bell::new()?,
+            })
+        }
+        fn set(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Endpoint>> {
+            self.set.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+        pub fn add(&self, socket: &Endpoint, key: u64) -> io::Result<()> {
+            self.set().insert(key, socket.clone());
+            // The wait in progress does not watch it yet.
+            self.bell.ring();
+            Ok(())
+        }
+        pub fn delete(&self, _socket: &Endpoint, key: u64) {
+            self.set().remove(&key);
+        }
+        pub fn ring(&self) {
+            self.bell.ring();
+        }
+        pub fn wait(&self, keys: &mut Vec<u64>, timeout: Option<Duration>) -> io::Result<()> {
+            let set: Vec<(u64, Endpoint)> =
+                self.set().iter().map(|(k, s)| (*k, s.clone())).collect();
+            let mut fds = Vec::with_capacity(set.len() + 1);
+            fds.push(PollFd::new(&self.bell.0, PollFlags::IN));
+            for (_, socket) in &set {
+                fds.push(socket.poll_fd());
+            }
+            let timeout = timeout.map(timespec);
+            match poll(&mut fds, timeout.as_ref()) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(e) => return Err(e.into()),
+            }
+            if !fds[0].revents().is_empty() {
+                self.bell.drain();
+            }
+            for (fd, (key, _)) in fds[1..].iter().zip(&set) {
+                if !fd.revents().is_empty() {
+                    debug_assert_ne!(*key, BELL);
+                    keys.push(*key);
+                }
+            }
+            Ok(())
+        }
+    }
+}
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+)))]
+use fallback as sys;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::Write,
+        net::{TcpListener, TcpStream},
+    };
+
+    fn pair() -> (TcpStream, Endpoint) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, Endpoint::Tcp(Arc::new(server)))
+    }
+
+    macro_rules! backend {
+        ($name:ident, $sys:ty) => {
+            #[test]
+            fn $name() {
+                let sys = <$sys>::new().unwrap();
+                let (mut client, socket) = pair();
+                let (_quiet, other) = pair();
+                sys.add(&socket, 7).unwrap();
+                sys.add(&other, 8).unwrap();
+                let mut keys = Vec::new();
+                // Rings and quiet sockets are not reported.
+                sys.ring();
+                sys.wait(&mut keys, Some(Duration::from_millis(20)))
+                    .unwrap();
+                sys.wait(&mut keys, Some(Duration::from_millis(20)))
+                    .unwrap();
+                assert!(keys.is_empty(), "{keys:?}");
+                client.write_all(b"x").unwrap();
+                let end = Instant::now() + Duration::from_secs(5);
+                while keys.is_empty() && Instant::now() < end {
+                    sys.wait(&mut keys, Some(Duration::from_secs(1))).unwrap();
+                }
+                assert_eq!(keys, [7]);
+                // Deleted, it stays quiet though its input is unread.
+                sys.delete(&socket, 7);
+                keys.clear();
+                sys.wait(&mut keys, Some(Duration::from_millis(20)))
+                    .unwrap();
+                assert!(keys.is_empty(), "{keys:?}");
+                // Added again, it is reported again.
+                sys.add(&socket, 9).unwrap();
+                while keys.is_empty() && Instant::now() < end {
+                    sys.wait(&mut keys, Some(Duration::from_secs(1))).unwrap();
+                }
+                assert_eq!(keys, [9]);
+            }
+        };
+    }
+    backend!(native_backend, sys::Sys);
+    backend!(poll_backend, fallback::Sys);
+
+    #[test]
+    fn parks_expires_notifies_and_stops() {
+        let (poller, watcher) = Poller::start().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let task = |tx: mpsc::Sender<(u64, Reason)>, key| -> Task {
+            Box::new(move |why| tx.send((key, why)).unwrap())
+        };
+        let (mut client, socket) = pair();
+        let (_c2, quiet) = pair();
+        let (_c3, late) = pair();
+        let soon = Instant::now() + Duration::from_millis(30);
+        poller.park(1, socket, None, task(tx.clone(), 1));
+        poller.park(2, quiet.clone(), Some(soon), task(tx.clone(), 2));
+        poller.park(3, late, None, task(tx.clone(), 3));
+        client.write_all(b"x").unwrap();
+        let mut got = [rx.recv().unwrap(), rx.recv().unwrap()];
+        got.sort_by_key(|g| g.0);
+        assert_eq!(got, [(1, Reason::Ready), (2, Reason::Expired)]);
+        assert!(Instant::now() >= soon);
+        assert!(poller.notify(3));
+        assert_eq!(rx.recv().unwrap(), (3, Reason::Notified));
+        assert!(!poller.notify(3));
+        poller.park(4, quiet, None, task(tx.clone(), 4));
+        poller.stopping();
+        assert_eq!(rx.recv().unwrap(), (4, Reason::Stopping));
+        // Parked after the end, a task is dropped.
+        poller.finish();
+        watcher.join().unwrap();
+        let (_c5, gone) = pair();
+        poller.park(5, gone, None, task(tx, 5));
+        assert!(rx.recv().is_err());
+    }
+}

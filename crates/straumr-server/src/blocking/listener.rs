@@ -92,6 +92,9 @@ struct Shared {
     changed: Condvar,
     rejected: AtomicU64,
     dropped: AtomicU64,
+    /// Told of every stop, outside the registry lock.
+    #[cfg(feature = "web")]
+    on_stop: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 /// May outlive the server, including after a fatal accept error.
@@ -127,6 +130,26 @@ impl ShutdownHandle {
             }
         }
         self.0.changed.notify_all();
+        drop(state);
+        #[cfg(feature = "web")]
+        if let Some(hook) = &*self
+            .0
+            .on_stop
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            hook();
+        }
+    }
+
+    /// Run `hook` on every stop, after the sockets have been woken.
+    #[cfg(feature = "web")]
+    pub(crate) fn on_stop(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self
+            .0
+            .on_stop
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
     }
 
     /// Make sure that `wanted` connections between requests are closing.

@@ -49,6 +49,7 @@ pub mod blocking;
 pub(crate) mod drive;
 #[cfg(unix)]
 mod local;
+mod park;
 mod sync;
 pub use crate::blocking::StopToken;
 pub use drive::{Config, Upgraded, serve_connection};
@@ -69,6 +70,13 @@ type Reader = Box<dyn AsyncRead + Unpin + Send>;
 type SyncReader = Box<dyn io::Read + Send>;
 type Producer = Box<dyn FnOnce(&mut dyn io::Write) -> io::Result<()> + Send>;
 type Takeover = Box<dyn FnOnce(Upgraded<blocking::Stream>) -> io::Result<()> + Send>;
+type Opening = Box<
+    dyn FnOnce(
+            Upgraded<blocking::Stream>,
+            blocking::Notify,
+        ) -> io::Result<Box<dyn blocking::Session>>
+        + Send,
+>;
 type Task<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type Handler = Arc<dyn Fn(Request) -> Task<Reply> + Send + Sync>;
 type Layer = Arc<dyn Fn(Request, Next) -> Task<Reply> + Send + Sync>;
@@ -104,12 +112,15 @@ impl Source {
 pub(crate) enum Upgrade {
     State(Box<dyn Any + Send>),
     Takeover(Takeover),
+    Session(Opening),
 }
 impl Upgrade {
     fn into_state(self) -> Box<dyn Any + Send> {
         match self {
             Self::State(state) => state,
-            Self::Takeover(_) => unreachable!("only the blocking server takes it"),
+            Self::Takeover(_) | Self::Session(_) => {
+                unreachable!("only the blocking server takes it")
+            }
         }
     }
 }
@@ -465,6 +476,62 @@ impl Reply {
     ) -> Self {
         let mut reply = Self::from(response);
         reply.upgrade = Some(Upgrade::Takeover(Box::new(session)));
+        reply
+    }
+    /// Keep the connection on [`blocking::Server`] without a thread of its
+    /// own. `open` runs once the handshake response is sent, and returns the
+    /// [`Session`](blocking::Session) that is then called whenever the peer
+    /// sends something, the [`Notify`](blocking::Notify) is rung, or the
+    /// server stops. In between it waits on the server's poller. Reads on
+    /// its stream never wait: they say [`WouldBlock`](io::ErrorKind::WouldBlock)
+    /// when nothing has arrived. Other drivers answer 500.
+    ///
+    /// ```
+    /// use std::{io, sync::{Arc, Mutex}};
+    /// use straumr_server::{Response, web::{App, Reply, blocking::{Event, Next, Notify}}};
+    /// use straumr_ws::{Connection, Message, blocking::WebSocket};
+    ///
+    /// let mut app = App::default();
+    /// let subscribers = Arc::new(Mutex::new(Vec::<Notify>::new()));
+    /// app.blocking_route("GET", "/ws", 0, move |req| {
+    ///     let subscribers = subscribers.clone();
+    ///     let h = req.head.view();
+    ///     let Ok(ws) = straumr_ws::ServerHandshake::from_request(h.method_str(), h.target(), h.headers()) else {
+    ///         return Response::new(400).into();
+    ///     };
+    ///     let head = Response::switching_protocols("websocket")
+    ///         .header("sec-websocket-accept", ws.accept_key().as_bytes());
+    ///     Reply::session(head, move |up, notify| {
+    ///         subscribers.lock().unwrap().push(notify);
+    ///         let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, Connection::server());
+    ///         Ok(move |event: Event| {
+    ///             if event == Event::Notified {
+    ///                 ws.send_text("news").map_err(io::Error::other)?;
+    ///             }
+    ///             // Read until nothing more has arrived.
+    ///             loop {
+    ///                 match ws.read() {
+    ///                     Ok(Message::Text(text)) => ws.send_text(&text).map_err(io::Error::other)?,
+    ///                     Ok(_) => {}
+    ///                     Err(e) if e.is_timeout() => return Ok(Next::Wait),
+    ///                     Err(_) => return Ok(Next::Close),
+    ///                 }
+    ///             }
+    ///         })
+    ///     })
+    /// });
+    /// ```
+    pub fn session<S: blocking::Session>(
+        response: Response,
+        open: impl FnOnce(Upgraded<blocking::Stream>, blocking::Notify) -> io::Result<S>
+        + Send
+        + 'static,
+    ) -> Self {
+        let mut reply = Self::from(response);
+        let open: Opening = Box::new(move |up, notify| {
+            open(up, notify).map(|s| Box::new(s) as Box<dyn blocking::Session>)
+        });
+        reply.upgrade = Some(Upgrade::Session(open));
         reply
     }
     pub fn into_reader(self) -> impl AsyncRead + Unpin + Send {

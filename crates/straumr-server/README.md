@@ -16,7 +16,7 @@ and the small blocking server. Everything else is a feature:
 | `json`, `form`, `multipart` | Request and response formats for `web` |
 | `files` | Static files with ranges and precompressed variants |
 | `compression` | gzip and zstd responses |
-| `stub` | A loopback server with expectations, for tests |
+| `stub` | A loopback server with expectations and transport faults (delays, cut-offs, resets), for tests |
 
 ## A small blocking server
 
@@ -46,7 +46,10 @@ fn main() -> std::io::Result<()> {
 
 ## An application on threads
 
-With `web`. Every connection has a thread, and handlers run on it.
+With `web`. A connection has a thread while it has work, and handlers run on
+it. Between requests it waits on the system's readiness poller (epoll, kqueue,
+or `poll` elsewhere) without one, so thousands of idle keep-alive peers cost
+little more than their sockets.
 
 ```rust,no_run
 use std::{io, net::TcpListener};
@@ -144,8 +147,12 @@ Server::new(app).tcp(listener, async { stop.await.unwrap() }).await?;
 ## WebSocket
 
 A route validates the handshake, then hands the connection over. This uses
-straumr-ws. On the blocking server the session is a closure on the
-connection's thread. Plain, TLS and Unix connections look the same to it.
+straumr-ws. On the blocking server `Reply::takeover` runs the session as a
+closure on the connection's thread. `Reply::session` keeps it on the poller
+instead and calls it when the peer sends something, when its `Notify` is rung
+from another thread, and when the server stops; its reads never wait. That is
+the one for many mostly idle sockets. Plain, TLS and Unix connections look the
+same to either.
 
 ```rust
 use std::io;

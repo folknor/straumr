@@ -46,6 +46,11 @@ pub struct Upgraded<S> {
 }
 pub(crate) trait Wire {
     async fn read(&mut self, b: &mut [u8], deadline: Deadline) -> io::Result<usize>;
+    /// Read the first bytes of a head, between requests or before the first.
+    /// The wait may be long, so a driver can let go of its thread meanwhile.
+    async fn idle_read(&mut self, b: &mut [u8], deadline: Deadline) -> io::Result<usize> {
+        self.read(b, deadline).await
+    }
     async fn write(&mut self, b: &[u8], deadline: Deadline) -> io::Result<()>;
     async fn close(&mut self, unread: bool) -> io::Result<()>;
     async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> io::Result<usize> {
@@ -548,7 +553,7 @@ pub(crate) async fn drive(
                         let mut first = [0; 512];
                         let waiting = c.requests_served() > 0;
                         let n = w
-                            .read(
+                            .idle_read(
                                 &mut first,
                                 if waiting { budget(cfg.idle_timeout) } else { d },
                             )

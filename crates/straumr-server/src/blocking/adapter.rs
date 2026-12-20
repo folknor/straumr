@@ -139,6 +139,15 @@ impl Link {
     pub fn read(&mut self, buf: &mut [u8], d: Deadline) -> io::Result<usize> {
         self.with(|driver, stream| driver.attempt(stream, d, true, |s| s.read(buf)))
     }
+    /// Read what has arrived without waiting. `None` if nothing has.
+    pub fn try_read(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        let result = match &mut self.stream {
+            Transport::Plain(socket) => socket.try_read(buf),
+            #[cfg(feature = "tls")]
+            Transport::Tls(stream) => stream.try_read(buf),
+        };
+        result.map_err(cancelled)
+    }
     pub fn write(&mut self, data: &[u8], d: Deadline) -> io::Result<()> {
         self.with(|driver, stream| driver.output(stream, d, &[data]))
     }

@@ -15,7 +15,7 @@ straumr-tls = { path = "../straumr-tls", version = "0.1", default-features = fal
 
 [features]
 default = []
-web = ["dep:futures-lite", "dep:async-channel", "dep:blocking", "dep:base64"]
+web = ["dep:futures-lite", "dep:async-channel", "dep:blocking", "dep:base64", "dep:rustix"]
 tokio = ["web", "dep:tokio", "dep:socket2", "dep:tokio-util", "straumr-ws/tokio", "straumr-tls?/tokio"]
 tls = ["dep:straumr-tls"]
 json = ["web", "dep:serde", "dep:serde_json"]
@@ -23,7 +23,7 @@ form = ["web", "dep:serde", "dep:serde_urlencoded"]
 multipart = ["web"]
 files = ["web", "dep:httpdate", "dep:rustix"]
 compression = ["web", "dep:mzstd"]
-stub = []
+stub = ["dep:rustix"]
 
 [dependencies]
 straumr-tls = { path = "../straumr-tls", version = "0.1", default-features = false, features = ["server"], optional = true }
@@ -39,6 +39,7 @@ mzstd = { version = "0.2.18", default-features = false, features = ["std", "comp
 tokio = { version = "1", default-features = false, features = ["net", "rt", "time", "sync", "macros", "io-util"], optional = true }
 tokio-util = { version = "0.7", features = ["compat"], optional = true }
 socket2 = { version = "0.6", features = ["all"], optional = true }
+rustix = { version = "1", features = ["event", "net"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"], optional = true }

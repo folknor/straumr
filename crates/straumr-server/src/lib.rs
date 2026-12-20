@@ -32,7 +32,9 @@
 //! Add `tokio` for async listeners. The `files`,
 //! `compression`, `multipart`, `json` and `form` features extend the application
 //! layer independently. With `tls`, every listener serves HTTPS. The loopback test server requires only `stub`.
-#![forbid(unsafe_code)]
+// Denied rather than forbidden for kqueue alone, whose `kevent` binding is
+// unsafe; nothing else may use it.
+#![deny(unsafe_code)]
 extern crate alloc;
 
 mod body;

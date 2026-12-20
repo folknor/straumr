@@ -40,6 +40,52 @@ impl Endpoint {
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         each!(self, s => s.shutdown(how))
     }
+    /// The descriptor, for a readiness poller.
+    #[cfg(feature = "web")]
+    pub(crate) fn fd(&self) -> rustix::fd::BorrowedFd<'_> {
+        #[cfg(unix)]
+        use std::os::fd::AsFd as _;
+        #[cfg(windows)]
+        use std::os::windows::io::AsSocket as _;
+        match self {
+            #[cfg(unix)]
+            Self::Tcp(socket) => socket.as_fd(),
+            #[cfg(windows)]
+            Self::Tcp(socket) => socket.as_socket(),
+            #[cfg(unix)]
+            Self::Unix(socket) => socket.as_fd(),
+        }
+    }
+    #[cfg(feature = "web")]
+    #[allow(
+        dead_code,
+        reason = "for the poll fallback, where epoll and kqueue are missing"
+    )]
+    pub(crate) fn poll_fd(&self) -> rustix::event::PollFd<'_> {
+        let flags = rustix::event::PollFlags::IN;
+        match self {
+            Self::Tcp(socket) => rustix::event::PollFd::new(&**socket, flags),
+            #[cfg(unix)]
+            Self::Unix(socket) => rustix::event::PollFd::new(&**socket, flags),
+        }
+    }
+    /// Read what is there without waiting. `None` if nothing is.
+    #[cfg(feature = "web")]
+    pub(crate) fn try_read(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        self.set_nonblocking(true)?;
+        let result = loop {
+            match (&mut &*self).read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                result => break result,
+            }
+        };
+        self.set_nonblocking(false)?;
+        match result {
+            Ok(n) => Ok(Some(n)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
     pub(super) fn setup(&self) -> io::Result<()> {
         self.set_nonblocking(false)?;
         match self {
