@@ -40,20 +40,66 @@ does the same for either role over a Tokio transport, and the stream
 implements `AsyncRead` and `AsyncWrite`. See [HANDSHAKE.md](HANDSHAKE.md) for
 STARTTLS, receive limits and TLS 1.2 peers without Extended Master Secret.
 
-Enable `ureq` and chain `TlsConnector::default()` after your underlying
-transport. Use `TlsConnector::with_roots(store)` to supply the entire trust
-store. Both connectors and core builders offer
-`dangerously_accept_invalid_certificates()` for unauthenticated testing.
-This exposes the connection to interception. The ureq integration uses
-the public unversioned interface in ureq 3.6 with default features disabled.
+If the first byte from the peer cannot begin a TLS record, as with plain HTTP
+on a TLS port, either role fails at once with `Error::NotTls`.
+
+## Using it with ureq
+
+Enable the `ureq` feature and put `TlsConnector` last in the connector chain.
+`ConnectProxyConnector` comes first so that a proxy from the agent's
+configuration is used. Leave it out if you never want one.
 
 ```rust,ignore
-use straumr_tls::TlsConnector;
-use ureq::unversioned::{resolver::DefaultResolver, transport::{Connector, TcpConnector}};
-let chain = ().chain(TcpConnector::default()).chain(TlsConnector::default());
-let agent = ureq::Agent::with_parts(ureq::Agent::config_builder().build(),
-    chain, DefaultResolver::default());
+use straumr_tls::{TlsConnector, tls};
+use ureq::{Agent, unversioned::{
+    resolver::DefaultResolver,
+    transport::{ConnectProxyConnector, Connector, TcpConnector},
+}};
+
+let agent = Agent::with_parts(
+    Agent::config_builder().build(),
+    ().chain(ConnectProxyConnector::default())
+        .chain(TcpConnector::default())
+        .chain(TlsConnector::default()),
+    DefaultResolver::default(),
+);
 ```
+
+`TlsConnector::with_roots(store)` supplies the entire trust store instead of
+the bundled Mozilla roots. `dangerously_accept_invalid_certificates()`, also on
+the core builder, is for unauthenticated testing and exposes the connection to
+interception. The integration uses the public unversioned interface of ureq 3.6
+and turns ureq's default features off. Enable the ones you need, such as `json`
+or `gzip`, on your own ureq dependency.
+
+A TLS failure arrives as `ureq::Error::Io`. Downcast to get the reason:
+
+```rust,ignore
+fn tls_error(error: &ureq::Error) -> Option<&tls::Error> {
+    match error {
+        ureq::Error::Io(io) => io.get_ref()?.downcast_ref(),
+        _ => None,
+    }
+}
+
+match tls_error(&error) {
+    Some(tls::Error::CertificateNameMismatch) => "issued for another name",
+    Some(tls::Error::CertificateExpired) => "expired or not yet valid",
+    Some(tls::Error::SelfSignedCertificate) => "self-signed and not trusted",
+    Some(tls::Error::UnknownIssuer) => "issued by an unknown CA",
+    Some(e) if e.is_certificate_error() => "refused for another reason",
+    Some(tls::Error::NotTls) => "the server does not speak TLS",
+    _ => "not about the certificate",
+};
+```
+
+With a platform verifier, `CertificateRejected` carries its alert instead,
+except for a wrong name and a self-signed certificate.
+
+Some old TLS 1.2 servers lack Extended Master Secret and are refused with
+`Error::ExtendedMasterSecretRequired`. For such a server only, use
+`TlsConnector::default().require_extended_master_secret(false)`. This gives up
+session tickets and exporters. See [HANDSHAKE.md](HANDSHAKE.md).
 
 The vendored implementation includes shared internal code from a larger
 toolkit. Some low-level modules and their upstream documentation refer to

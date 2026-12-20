@@ -508,6 +508,12 @@ pub struct Config {
 pub trait CertificateVerifier: Send + Sync {
     /// Checks `peer`; `Err(alert)` refuses it with that alert.
     fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), super::AlertDescription>;
+
+    /// `verify` with the error the connection reports.
+    #[doc(hidden)]
+    fn check(&self, peer: &PeerCertificates<'_>) -> Result<(), super::Error> {
+        self.verify(peer).map_err(super::Error::CertificateRejected)
+    }
 }
 
 /// What a [`CertificateVerifier`] is shown.

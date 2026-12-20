@@ -1,0 +1,614 @@
+#![cfg(all(feature = "ureq", feature = "server"))]
+
+mod support;
+
+use std::{
+    io::{self, Cursor, Read, Write},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use straumr_tls::{
+    TlsConnector, TlsStream,
+    tls::{Config, Connection, Error as TlsError, RootCertStore},
+};
+use ureq::{
+    Agent, Error, SendBody, Timeout,
+    config::ConfigBuilder,
+    unversioned::{
+        resolver::DefaultResolver,
+        transport::{
+            Buffers, ConnectProxyConnector, ConnectionDetails, Connector, NextTimeout,
+            TcpConnector, Transport,
+        },
+    },
+};
+
+const GUARD: Duration = Duration::from_secs(3);
+const DEADLINE: Duration = Duration::from_millis(250);
+const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
+fn config() -> ConfigBuilder<ureq::typestate::AgentScope> {
+    Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(GUARD))
+        .http_status_as_error(false)
+}
+
+fn agent(config: ureq::config::Config, tls: TlsConnector) -> Agent {
+    Agent::with_parts(
+        config,
+        ().chain(ConnectProxyConnector::default())
+            .chain(TcpConnector::default())
+            .chain(tls),
+        DefaultResolver::default(),
+    )
+}
+
+fn accept(listener: &TcpListener) -> TcpStream {
+    let deadline = Instant::now() + GUARD;
+    let socket = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => panic!("accept failed: {error}"),
+        }
+    };
+    socket.set_nonblocking(false).unwrap();
+    socket.set_read_timeout(Some(GUARD)).unwrap();
+    socket.set_write_timeout(Some(GUARD)).unwrap();
+    socket
+}
+
+fn secure(socket: TcpStream, config: &Config) -> io::Result<TlsStream<TcpStream>> {
+    TlsStream::new(socket, Connection::server(config).unwrap())
+}
+
+fn peer(
+    serve: impl FnOnce(TcpListener, Config) + Send + 'static,
+) -> (String, RootCertStore, Vec<u8>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!(
+        "https://localhost:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let (key, cert, _, roots) = support::identity("ed");
+    let der = cert.to_der().to_vec();
+    let config = Config::builder()
+        .os_rng()
+        .identity(vec![der.clone()], key)
+        .build();
+    let task = thread::spawn(move || serve(listener, config));
+    (url, roots, der, task)
+}
+
+fn head(io: &mut impl Read) -> String {
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        io.read_exact(&mut byte).unwrap();
+        bytes.push(byte[0]);
+        assert!(bytes.len() <= 8192, "request head too large");
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
+fn header<'a>(head: &'a str, name: &str) -> &'a str {
+    head.lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .unwrap_or_else(|| panic!("missing {name} in {head:?}"))
+        .1
+        .trim()
+}
+
+fn ok_peer(listener: TcpListener, config: Config) {
+    let mut tls = secure(accept(&listener), &config).unwrap();
+    assert!(head(&mut tls).starts_with("GET / HTTP/1.1\r\n"));
+    tls.write_all(OK).unwrap();
+    tls.close().unwrap();
+}
+
+#[test]
+fn ureq_projects_json_and_status() {
+    let payload = serde_json::json!({"alive":true});
+    let sent = payload.to_string();
+    let (url, roots, _, task) = peer(move |listener, cfg| {
+        let mut tls = secure(accept(&listener), &cfg).unwrap();
+        let request = head(&mut tls);
+        assert!(request.starts_with("POST /v1/heartbeat HTTP/1.1\r\n"));
+        assert_eq!(header(&request, "content-type"), "application/json");
+        assert_eq!(header(&request, "x-request-id"), "heartbeat-1");
+        let mut body = vec![0; header(&request, "content-length").parse().unwrap()];
+        tls.read_exact(&mut body).unwrap();
+        assert_eq!(body, sent.as_bytes());
+        tls.write_all(
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 2\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .unwrap();
+        tls.close().unwrap();
+    });
+    let client = agent(config().build(), TlsConnector::with_roots(roots));
+    // The TLS crate disables ureq default features. Serialize via serde_json.
+    let mut response = client
+        .post(format!("{url}/v1/heartbeat"))
+        .header("content-type", "application/json")
+        .header("x-request-id", "heartbeat-1")
+        .send(payload.to_string())
+        .unwrap();
+    assert_eq!(response.status(), 429);
+    assert_eq!(response.headers()["retry-after"], "2");
+    assert_eq!(
+        serde_json::from_reader::<_, serde_json::Value>(response.body_mut().as_reader()).unwrap(),
+        serde_json::json!({})
+    );
+    task.join().unwrap();
+}
+
+#[test]
+fn ureq_projects_form_and_header_limit() {
+    const FORM: &str = "grant_type=client_credentials";
+    let (url, roots, _, task) = peer(|listener, cfg| {
+        let mut tls = secure(accept(&listener), &cfg).unwrap();
+        let request = head(&mut tls);
+        assert!(request.starts_with("POST /token HTTP/1.1\r\n"));
+        assert_eq!(
+            header(&request, "content-type"),
+            "application/x-www-form-urlencoded"
+        );
+        assert_eq!(header(&request, "accept-encoding"), "identity");
+        assert_eq!(header(&request, "content-length"), FORM.len().to_string());
+        let mut form = [0; FORM.len()];
+        tls.read_exact(&mut form).unwrap();
+        assert_eq!(form.as_slice(), FORM.as_bytes());
+        tls.write_all(OK).unwrap();
+
+        let request = head(&mut tls);
+        assert!(request.starts_with("GET /events?limit=2 HTTP/1.1\r\n"));
+        assert_eq!(header(&request, "authorization"), "Bearer loopback-token");
+        assert_eq!(header(&request, "user-agent"), "ureq-project-test");
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nX-Large: {}\r\nContent-Length: 0\r\n\r\n",
+            "x".repeat(1024)
+        );
+        tls.write_all(response.as_bytes()).unwrap();
+    });
+    let client = agent(
+        config()
+            .https_only(true)
+            .accept_encoding("identity")
+            .user_agent("ureq-project-test")
+            .max_response_header_size(512)
+            .build(),
+        TlsConnector::with_roots(roots),
+    );
+    let mut response = client
+        .post(format!("{url}/token"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .send(FORM)
+        .unwrap();
+    assert_eq!(response.body_mut().read_to_string().unwrap(), "ok");
+    let error = client
+        .get(format!("{url}/events"))
+        .query("limit", "2")
+        .header("authorization", "Bearer loopback-token")
+        .call()
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::LargeResponseHeader(actual, 512) if actual > 512),
+        "{error:?}"
+    );
+    task.join().unwrap();
+}
+
+#[test]
+fn ureq_projects_streams() {
+    const CHUNK: [u8; 4096] = [0x5a; 4096];
+    const LENGTH: usize = 4 * CHUNK.len();
+    let (url, roots, _, task) = peer(|listener, cfg| {
+        let mut tls = secure(accept(&listener), &cfg).unwrap();
+        let request = head(&mut tls);
+        assert!(request.starts_with("POST /blob HTTP/1.1\r\n"));
+        assert_eq!(header(&request, "content-length"), LENGTH.to_string());
+        assert_eq!(header(&request, "expect"), "100-continue");
+        assert!(!request.to_ascii_lowercase().contains("transfer-encoding:"));
+        // While the client is waiting for 100, it must send no body records.
+        let socket = tls.get_mut();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(30)))
+            .unwrap();
+        let error = socket
+            .peek(&mut [0; 1])
+            .expect_err("body arrived before 100");
+        assert!(matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ));
+        socket.set_read_timeout(Some(GUARD)).unwrap();
+        tls.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+        let mut part = [0; CHUNK.len()];
+        for _ in 0..4 {
+            tls.read_exact(&mut part).unwrap();
+            assert_eq!(part, CHUNK);
+        }
+        tls.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        let request = head(&mut tls);
+        assert!(request.starts_with("GET /blob HTTP/1.1\r\n"));
+        assert_eq!(header(&request, "range"), format!("bytes=0-{}", LENGTH - 1));
+        write!(
+            tls,
+            "HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\nContent-Range: bytes 0-{}/{LENGTH}\r\nX-Blob-Size: {LENGTH}\r\n\r\n",
+            LENGTH - 1,
+        )
+        .unwrap();
+        for _ in 0..4 {
+            write!(tls, "{:x}\r\n", CHUNK.len()).unwrap();
+            tls.write_all(&CHUNK).unwrap();
+            tls.write_all(b"\r\n").unwrap();
+        }
+        tls.write_all(b"0\r\n\r\n").unwrap();
+        tls.close().unwrap();
+    });
+    let client = agent(
+        config()
+            .timeout_await_100(Some(Duration::from_secs(1)))
+            .build(),
+        TlsConnector::with_roots(roots),
+    );
+    let mut upload = Cursor::new(CHUNK)
+        .chain(Cursor::new(CHUNK))
+        .chain(Cursor::new(CHUNK))
+        .chain(Cursor::new(CHUNK));
+    let response = client
+        .post(format!("{url}/blob"))
+        .header("content-type", "application/octet-stream")
+        .header("content-length", LENGTH.to_string())
+        .header("expect", "100-continue")
+        .send(SendBody::from_reader(&mut upload))
+        .unwrap();
+    assert_eq!(response.status(), 201);
+    assert!(response.into_body().read_to_vec().unwrap().is_empty());
+    let response = client
+        .get(format!("{url}/blob"))
+        .header("range", format!("bytes=0-{}", LENGTH - 1))
+        .call()
+        .unwrap();
+    assert_eq!(response.status(), 206);
+    assert_eq!(
+        response.headers()["content-range"],
+        format!("bytes 0-{}/{LENGTH}", LENGTH - 1)
+    );
+    assert_eq!(response.headers()["x-blob-size"], LENGTH.to_string());
+    let mut download = response.into_body().into_reader();
+    let mut part = [0; CHUNK.len()];
+    for _ in 0..4 {
+        download.read_exact(&mut part).unwrap();
+        assert_eq!(part, CHUNK);
+    }
+    assert_eq!(download.read(&mut part).unwrap(), 0);
+    task.join().unwrap();
+}
+
+#[test]
+fn ureq_projects_gzip() {
+    // gzip encoding of "hello from gzip". Decoding requires ureq's gzip feature.
+    const GZIP: &[u8] = &[
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 203, 72, 205, 201, 201, 87, 72, 43, 202, 207, 85, 72,
+        175, 202, 44, 0, 0, 100, 170, 142, 181, 15, 0, 0, 0,
+    ];
+    let (encoding, advertised) = mpsc::channel();
+    let (url, roots, _, task) = peer(move |listener, cfg| {
+        let mut tls = secure(accept(&listener), &cfg).unwrap();
+        let request = head(&mut tls);
+        let accepts_gzip = request
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(name, _)| name.eq_ignore_ascii_case("accept-encoding"))
+            .flat_map(|(_, value)| value.split(','))
+            .any(|coding| coding.trim() == "gzip");
+        encoding.send(accepts_gzip).unwrap();
+        write!(
+            tls,
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            GZIP.len()
+        )
+        .unwrap();
+        tls.write_all(GZIP).unwrap();
+        tls.close().unwrap();
+    });
+    let client = agent(config().build(), TlsConnector::with_roots(roots));
+    let response = client.get(&url).call().unwrap();
+    let mut bytes = Vec::new();
+    response
+        .into_body()
+        .into_reader()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    let expected: &[u8] = if advertised.recv_timeout(GUARD).unwrap() {
+        b"hello from gzip"
+    } else {
+        GZIP
+    };
+    assert_eq!(bytes, expected);
+    task.join().unwrap();
+}
+
+#[test]
+fn ureq_projects_redirects_and_pooling() {
+    for follow in [false, true] {
+        for reuse in [false, true] {
+            let (url, roots, _, task) = peer(move |listener, cfg| {
+                let mut tls = secure(accept(&listener), &cfg).unwrap();
+                assert!(head(&mut tls).starts_with("GET /start HTTP/1.1\r\n"));
+                tls.write_all(b"HTTP/1.1 302 Found\r\nLocation: /end\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+                if !reuse {
+                    // Keep the first socket alive while waiting for a second.
+                    tls = secure(accept(&listener), &cfg).unwrap();
+                }
+                assert!(head(&mut tls).starts_with("GET /end HTTP/1.1\r\n"));
+                tls.write_all(OK).unwrap();
+                tls.close().unwrap();
+            });
+            let client = agent(
+                config()
+                    .max_redirects(if follow { 3 } else { 0 })
+                    .max_idle_connections(if reuse { 1 } else { 0 })
+                    .build(),
+                TlsConnector::with_roots(roots),
+            );
+            let mut response = client.get(format!("{url}/start")).call().unwrap();
+            if !follow {
+                assert_eq!(response.status(), 302);
+                assert_eq!(response.headers()["location"], "/end");
+                assert!(response.body_mut().read_to_vec().unwrap().is_empty());
+                response = client.get(format!("{url}/end")).call().unwrap();
+            }
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.body_mut().read_to_string().unwrap(), "ok");
+            task.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn ureq_projects_proxy_connect() {
+    let (url, roots, _, task) = peer(|listener, cfg| {
+        let mut socket = accept(&listener);
+        // The tunnel terminates at this same process. No direct TLS listener
+        // exists at the requested authority.
+        assert!(head(&mut socket).starts_with("CONNECT localhost:443 HTTP/1.1\r\n"));
+        socket
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .unwrap();
+        let mut tls = secure(socket, &cfg).unwrap();
+        assert!(head(&mut tls).starts_with("GET /tunnel HTTP/1.1\r\n"));
+        tls.write_all(OK).unwrap();
+        tls.close().unwrap();
+    });
+    let proxy = ureq::Proxy::new(&url.replacen("https:", "http:", 1)).unwrap();
+    let client = agent(
+        config().proxy(Some(proxy)).build(),
+        TlsConnector::with_roots(roots),
+    );
+    assert_eq!(
+        client
+            .get("https://localhost/tunnel")
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap(),
+        "ok"
+    );
+    task.join().unwrap();
+}
+
+fn tls_error(error: &ureq::Error) -> Option<&TlsError> {
+    match error {
+        ureq::Error::Io(io) => io.get_ref()?.downcast_ref::<TlsError>(),
+        _ => None,
+    }
+}
+
+fn reject_peer(listener: TcpListener, cfg: Config) {
+    let error = secure(accept(&listener), &cfg)
+        .err()
+        .expect("client must reject");
+    assert!(
+        matches!(
+            error.get_ref().and_then(|e| e.downcast_ref::<TlsError>()),
+            Some(TlsError::AlertReceived(_))
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn ureq_projects_errors_and_trust() {
+    for wrong_name in [false, true] {
+        let (url, roots, _, task) = peer(reject_peer);
+        let (url, roots, expected) = if wrong_name {
+            (
+                url.replace("localhost", "127.0.0.1"),
+                roots,
+                TlsError::CertificateNameMismatch,
+            )
+        } else {
+            (url, RootCertStore::new(), TlsError::SelfSignedCertificate)
+        };
+        let error = agent(config().build(), TlsConnector::with_roots(roots))
+            .get(url)
+            .call()
+            .unwrap_err();
+        let error = tls_error(&error).expect("TLS error in ureq IO error");
+        assert!(error.is_certificate_error());
+        assert_eq!(*error, expected);
+        task.join().unwrap();
+    }
+
+    let (url, _, _, task) = peer(ok_peer);
+    let insecure =
+        TlsConnector::with_roots(RootCertStore::new()).dangerously_accept_invalid_certificates();
+    assert_eq!(
+        agent(config().build(), insecure)
+            .get(url.replace("localhost", "127.0.0.1"))
+            .call()
+            .unwrap()
+            .status(),
+        200
+    );
+    task.join().unwrap();
+
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap();
+    drop(socket);
+    let error = agent(config().build(), TlsConnector::default())
+        .get(format!("https://{addr}/"))
+        .call()
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Io(ref e) if e.kind() == io::ErrorKind::ConnectionRefused),
+        "{error:?}"
+    );
+    assert!(tls_error(&error).is_none());
+}
+
+#[cfg(all(feature = "system-trust", target_os = "linux"))]
+#[test]
+fn ureq_projects_linux_roots_with_extra() {
+    use straumr_tls::SystemTrust;
+    let (url, _, _, task) = peer(reject_peer);
+    let system = SystemTrust::new().unwrap();
+    let error = agent(config().build(), TlsConnector::with_system_trust(&system))
+        .get(url)
+        .call()
+        .unwrap_err();
+    assert_eq!(tls_error(&error), Some(&TlsError::SelfSignedCertificate));
+    task.join().unwrap();
+
+    let (url, _, der, task) = peer(ok_peer);
+    let system = SystemTrust::with_extra_roots([der]).unwrap();
+    let mut response = agent(config().build(), TlsConnector::with_system_trust(&system))
+        .get(url)
+        .call()
+        .unwrap();
+    assert_eq!(response.body_mut().read_to_string().unwrap(), "ok");
+    task.join().unwrap();
+}
+
+#[derive(Debug)]
+struct IdleTransport;
+
+impl<T: Transport> Connector<T> for IdleTransport {
+    type Out = WithIdle<T>;
+
+    fn connect(
+        &self,
+        _: &ConnectionDetails,
+        previous: Option<T>,
+    ) -> Result<Option<Self::Out>, Error> {
+        Ok(previous.map(WithIdle))
+    }
+}
+
+#[derive(Debug)]
+struct WithIdle<T>(T);
+
+impl<T: Transport> Transport for WithIdle<T> {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.0.buffers()
+    }
+
+    fn transmit_output(&mut self, n: usize, timeout: NextTimeout) -> Result<(), Error> {
+        self.0.transmit_output(n, timeout)
+    }
+
+    fn await_input(&mut self, mut timeout: NextTimeout) -> Result<bool, Error> {
+        timeout = timeout.for_read();
+        timeout.per_read = None;
+        self.0.await_input(timeout)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.0.is_open()
+    }
+}
+
+#[test]
+fn ureq_projects_transport_timeouts() {
+    for handshake in [true, false] {
+        for reason in [Timeout::Connect, Timeout::PerRead, Timeout::Global] {
+            let (release, stalled) = mpsc::channel::<()>();
+            let (url, roots, _, task) = peer(move |listener, cfg| {
+                let mut socket = accept(&listener);
+                if handshake {
+                    socket.read_exact(&mut [0; 5]).unwrap();
+                    let _ = stalled.recv_timeout(GUARD);
+                } else {
+                    let mut tls = secure(socket, &cfg).unwrap();
+                    head(&mut tls);
+                    tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\no")
+                        .unwrap();
+                    if reason == Timeout::Connect {
+                        // A connection deadline must stop applying after TLS setup.
+                        thread::sleep(DEADLINE * 2);
+                        tls.write_all(b"k").unwrap();
+                        tls.close().unwrap();
+                    } else {
+                        let _ = stalled.recv_timeout(GUARD);
+                    }
+                }
+            });
+            let cfg = config()
+                .max_idle_connections(0)
+                .timeout_connect((reason == Timeout::Connect).then_some(DEADLINE))
+                .timeout_per_read((reason == Timeout::PerRead).then_some(DEADLINE))
+                .timeout_global(Some(if reason == Timeout::Global {
+                    DEADLINE
+                } else {
+                    GUARD
+                }))
+                .build();
+            let client = Agent::with_parts(
+                cfg,
+                ().chain(TcpConnector::default())
+                    .chain(IdleTransport)
+                    .chain(TlsConnector::with_roots(roots)),
+                DefaultResolver::default(),
+            );
+            let response = client.get(&url).call();
+            if handshake {
+                let error = response.unwrap_err();
+                assert!(
+                    matches!(error, Error::Timeout(actual) if actual == reason),
+                    "{error:?}"
+                );
+            } else {
+                let mut response = response.unwrap();
+                if reason == Timeout::Connect {
+                    assert_eq!(response.body_mut().read_to_string().unwrap(), "ok");
+                } else {
+                    let mut reader = response.body_mut().as_reader();
+                    let mut byte = [0];
+                    reader.read_exact(&mut byte).unwrap();
+                    assert_eq!(byte, [b'o']);
+                    let error = Error::from(reader.read_exact(&mut byte).unwrap_err());
+                    assert!(
+                        matches!(error, Error::Timeout(actual) if actual == reason),
+                        "{error:?}"
+                    );
+                }
+            }
+            drop(release);
+            task.join().unwrap();
+        }
+    }
+}

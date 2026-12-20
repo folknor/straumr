@@ -1357,8 +1357,15 @@ pub(crate) fn verify_hostname(cert: &Certificate, host: &str) -> Result<(), Erro
     if matched {
         Ok(())
     } else {
-        Err(Error::BadCertificate)
+        Err(Error::CertificateNameMismatch)
     }
+}
+
+/// Whether `cert` names itself as its issuer and its own key signed it.
+pub(crate) fn is_self_signed(cert: &Certificate, policy: &SignaturePolicy) -> bool {
+    matches!((cert.subject_der(), cert.issuer_der()), (Ok(s), Ok(i)) if s == i)
+        && cert_key(cert, policy)
+            .is_ok_and(|key| verify_cert_against_issuer(cert, &key, policy).is_ok())
 }
 
 pub(crate) fn is_ip_literal(host: &str) -> bool {
@@ -1607,7 +1614,7 @@ mod tests {
         let policy = policy();
         assert!(matches!(
             verify_chain(&empty, &[root.to_der().to_vec()], None, &policy),
-            Err(Error::UnknownIssuer)
+            Err(Error::SelfSignedCertificate)
         ));
 
         // Empty chain.

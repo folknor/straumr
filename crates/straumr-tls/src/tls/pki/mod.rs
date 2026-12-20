@@ -19,7 +19,8 @@ pub use policy::PolicyOptions;
 pub use store::RootCertStore;
 #[allow(unused_imports)]
 pub(crate) use verify::{
-    ChainPurpose, cert_key, is_ip_literal, platform_leaf, reference_name, spki_key, verify_chain,
-    verify_chain_for_purpose, verify_chain_with_crls, verify_chain_with_crls_for_purpose,
-    verify_chain_with_policy, verify_client_chain, verify_hostname,
+    ChainPurpose, cert_key, is_ip_literal, is_self_signed, platform_leaf, reference_name, spki_key,
+    verify_chain, verify_chain_for_purpose, verify_chain_with_crls,
+    verify_chain_with_crls_for_purpose, verify_chain_with_policy, verify_client_chain,
+    verify_hostname,
 };

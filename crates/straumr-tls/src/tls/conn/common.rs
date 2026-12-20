@@ -945,14 +945,12 @@ pub(crate) fn run_certificate_verifier(
     let Some(verifier) = verifier else {
         return Ok(());
     };
-    verifier
-        .verify(&crate::tls::PeerCertificates {
-            chain,
-            server_name,
-            verified,
-            peer_is_server,
-        })
-        .map_err(Error::CertificateRejected)
+    verifier.check(&crate::tls::PeerCertificates {
+        chain,
+        server_name,
+        verified,
+        peer_is_server,
+    })
 }
 
 #[cfg(test)]

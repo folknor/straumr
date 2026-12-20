@@ -226,7 +226,7 @@ mod tests {
         assert_eq!(fragments(&payload, 100).count(), 1);
         // An empty payload is one empty record, not zero records.
         let empty: Vec<&[u8]> = fragments(&[], 4).collect();
-        assert_eq!(empty, [&[][..]]);
+        assert_eq!(empty, [b""]);
         // A degenerate cap of 0 is treated as 1 rather than looping forever.
         assert_eq!(fragments(&payload, 0).count(), 10);
     }

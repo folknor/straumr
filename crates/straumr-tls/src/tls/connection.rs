@@ -205,10 +205,32 @@ impl ResumptionSession {
 struct Platform(Arc<dyn super::CertificateVerifier>);
 impl super::CertificateVerifier for Platform {
     fn verify(&self, peer: &super::PeerCertificates<'_>) -> Result<(), AlertDescription> {
-        let bad = AlertDescription::BadCertificate;
-        super::pki::platform_leaf(peer.chain.first().ok_or(bad)?, peer.server_name.ok_or(bad)?)
-            .map_err(|_| bad)?;
-        self.0.verify(peer)
+        self.check(peer).map_err(|e| {
+            e.certificate_alert()
+                .unwrap_or(AlertDescription::BadCertificate)
+        })
+    }
+    fn check(&self, peer: &super::PeerCertificates<'_>) -> Result<(), Error> {
+        let bad = Error::CertificateRejected(AlertDescription::BadCertificate);
+        let (Some(leaf), Some(name)) = (peer.chain.first(), peer.server_name) else {
+            return Err(bad);
+        };
+        super::pki::platform_leaf(leaf, name).map_err(|e| match e {
+            Error::CertificateNameMismatch => e,
+            _ => bad,
+        })?;
+        self.0.verify(peer).map_err(|alert| {
+            // The alert cannot say it, so look at the certificate.
+            let policy = crate::signature_registry::SignaturePolicy::modern();
+            if alert == AlertDescription::UNKNOWN_CA
+                && crate::x509::Certificate::from_der(leaf.clone())
+                    .is_ok_and(|c| super::pki::is_self_signed(&c, &policy))
+            {
+                Error::SelfSignedCertificate
+            } else {
+                Error::CertificateRejected(alert)
+            }
+        })
     }
 }
 
@@ -283,6 +305,8 @@ pub struct Connection {
     active_sign: Option<Box<dyn super::signer::SignOp>>,
     /// An explicit abort or failed feed allows only draining queued data.
     aborted: bool,
+    /// Whether anything has been received yet.
+    heard: bool,
     capture: Option<Capture>,
 }
 
@@ -832,6 +856,7 @@ impl Connection {
                 signer: config.signer.clone(),
                 active_sign: None,
                 aborted: false,
+                heard: false,
                 capture,
             });
         }
@@ -847,6 +872,7 @@ impl Connection {
             signer: config.signer.clone(),
             active_sign: None,
             aborted: false,
+            heard: false,
             capture,
         })
     }
@@ -892,6 +918,7 @@ impl Connection {
                         signer: config.signer.clone(),
                         active_sign: None,
                         aborted: false,
+                        heard: false,
                         capture: None,
                     });
                 }
@@ -902,6 +929,7 @@ impl Connection {
                         signer: config.signer.clone(),
                         active_sign: None,
                         aborted: false,
+                        heard: false,
                         capture: None,
                     });
                 }
@@ -921,6 +949,7 @@ impl Connection {
                 signer: config.signer.clone(),
                 active_sign: None,
                 aborted: false,
+                heard: false,
                 capture: None,
             });
         }
@@ -934,6 +963,7 @@ impl Connection {
             signer: config.signer.clone(),
             active_sign: None,
             aborted: false,
+            heard: false,
             capture: None,
         })
     }
@@ -1105,6 +1135,20 @@ impl Connection {
         // selection buffers. Preserve empty feeds used to drive pending work.
         // Latch failure before processing. On a protocol error the caller
         // must still be able to drain any queued alert.
+        if !self.heard
+            && let Some(first) = wire_in.first()
+        {
+            // Another protocol's text would be taken for a record header and
+            // a length that never arrives.
+            if matches!(
+                super::ContentType::from_u8(*first),
+                super::ContentType::Unknown(_)
+            ) {
+                self.abort_with_alert(AlertDescription::UnexpectedMessage)?;
+                return Err(Error::NotTls);
+            }
+            self.heard = true;
+        }
         self.aborted = true;
         let mut rest = wire_in;
         while rest.len() > 32768 {
@@ -1369,6 +1413,7 @@ impl Connection {
             signer: config.signer.clone(),
             active_sign: None,
             aborted: false,
+            heard: true,
             capture: None,
         })
     }
@@ -2619,10 +2664,12 @@ mod tests {
                     drive_pair(&mut client, &mut peer);
                     assert!(client.take_session().is_none());
                 } else {
-                    assert!(matches!(
-                        try_drive_pair(&mut client, &mut peer),
-                        Err(Error::CertificateRejected(_))
-                    ));
+                    let expected = if ok {
+                        Error::CertificateNameMismatch
+                    } else {
+                        Error::CertificateRejected(AlertDescription::BadCertificate)
+                    };
+                    assert_eq!(try_drive_pair(&mut client, &mut peer).err(), Some(expected));
                 }
             }
             let mut conflict = cfg(true).server_name("tls.example").build();

@@ -351,8 +351,11 @@ fn pki_public_hosts() {
         ("login.microsoftonline.com", None),
         ("github.com", None),
         ("expired.badssl.com", Some(Error::CertificateExpired)),
-        ("wrong.host.badssl.com", Some(Error::BadCertificate)),
-        ("self-signed.badssl.com", Some(Error::UnknownIssuer)),
+        (
+            "wrong.host.badssl.com",
+            Some(Error::CertificateNameMismatch),
+        ),
+        ("self-signed.badssl.com", Some(Error::SelfSignedCertificate)),
     ] {
         let tcp = TcpStream::connect((host, 443)).unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();

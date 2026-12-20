@@ -1213,7 +1213,7 @@ mod loopback_tests {
 
         assert_eq!(
             drive_until_client_error(&mut client, &mut server),
-            crate::tls::Error::BadCertificate
+            crate::tls::Error::CertificateNameMismatch
         );
     }
 
@@ -2134,8 +2134,8 @@ mod loopback_tests {
     }
 
     /// mTLS rejection: server requires a client cert from a SPECIFIC root,
-    /// client presents one from a DIFFERENT root → server rejects with
-    /// `BadCertificate`.
+    /// client presents a self-signed one → server rejects with
+    /// `SelfSignedCertificate`.
     #[test]
     fn mtls_rejects_untrusted_client() {
         use crate::tls::{ClientCertConfig, RootCertStore};
@@ -2216,8 +2216,8 @@ mod loopback_tests {
             }
         }
         assert!(
-            matches!(server_err, Some(crate::tls::Error::UnknownIssuer)),
-            "expected UnknownIssuer from server, got {server_err:?}"
+            matches!(server_err, Some(crate::tls::Error::SelfSignedCertificate)),
+            "expected SelfSignedCertificate from server, got {server_err:?}"
         );
     }
 

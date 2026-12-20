@@ -19,6 +19,18 @@ fn local() -> (TcpListener, Config, RootCertStore) {
         .build();
     (TcpListener::bind("127.0.0.1:0").unwrap(), cfg, roots)
 }
+fn cfg_versions(
+    cfg: &Config,
+    (min, max): (
+        straumr_tls::tls::ProtocolVersion,
+        straumr_tls::tls::ProtocolVersion,
+    ),
+) -> Config {
+    let mut cfg = cfg.clone();
+    cfg.min_version = min;
+    cfg.max_version = max;
+    cfg
+}
 fn limited(socket: TcpStream) -> TcpStream {
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -130,6 +142,199 @@ fn drivers_untrusted_peer_gets_fatal_alert() {
         );
         peer.join().unwrap();
     }
+}
+
+/// Each reason for a refusal has its own error, and the alert RFC 8446 section
+/// 6.2 names for it.
+#[test]
+fn drivers_tell_certificate_failures_apart() {
+    use straumr_tls::{
+        ec::{BoxedEcdsaPrivateKey, CurveId},
+        rng::OsRng,
+        tls::{AlertDescription, Error, SigningKey},
+        x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
+    };
+    let validity = Validity::new(
+        Time::utc(2024, 1, 1, 0, 0, 0),
+        Time::utc(2045, 1, 1, 0, 0, 0),
+    );
+    let ca_key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut OsRng);
+    let ca_name = DistinguishedName::common_name("test CA");
+    let ca_signer = CertSigner::Ecdsa(&ca_key);
+    let ca =
+        Certificate::self_signed_general(&ca_signer, &ca_name, &validity, 1, true, &[]).unwrap();
+    let mut ca_roots = RootCertStore::new();
+    ca_roots.add_der(ca.to_der().to_vec()).unwrap();
+    let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut OsRng);
+    let signer = CertSigner::Ecdsa(&key);
+    let localhost = DistinguishedName::common_name("localhost");
+    let issued = Certificate::issue_general(
+        &ca_signer,
+        &ca_name,
+        &localhost,
+        &signer.public_key(),
+        &validity,
+        2,
+        false,
+        &["localhost"],
+    )
+    .unwrap();
+    let own =
+        Certificate::self_signed_general(&signer, &localhost, &validity, 3, false, &["localhost"])
+            .unwrap();
+    // Trusts another certificate of the same name.
+    let (_, _, _, namesake) = support::identity("p256");
+    let empty = RootCertStore::new;
+    let unknown = AlertDescription::UNKNOWN_CA;
+    for version in [TLSv1_2, TLSv1_3] {
+        for (cert, roots, name, year, error, alert) in [
+            (
+                &issued,
+                ca_roots.clone(),
+                "other.example",
+                2030,
+                Error::CertificateNameMismatch,
+                AlertDescription::BadCertificate,
+            ),
+            (
+                &issued,
+                ca_roots.clone(),
+                "localhost",
+                2046,
+                Error::CertificateExpired,
+                AlertDescription::CertificateExpired,
+            ),
+            (
+                &issued,
+                empty(),
+                "localhost",
+                2030,
+                Error::UnknownIssuer,
+                unknown,
+            ),
+            (
+                &own,
+                empty(),
+                "localhost",
+                2030,
+                Error::SelfSignedCertificate,
+                unknown,
+            ),
+            (
+                &own,
+                namesake.clone(),
+                "localhost",
+                2030,
+                Error::SelfSignedCertificate,
+                unknown,
+            ),
+        ] {
+            let server = Config::builder()
+                .os_rng()
+                .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key.clone()))
+                .build();
+            let client = Config::builder()
+                .os_rng()
+                .versions(version, version)
+                .roots(roots)
+                .server_name(name)
+                .verification_time(Time::utc(year, 1, 1, 0, 0, 0))
+                .build();
+            let mut server = Connection::server(&server).unwrap();
+            let mut client = Connection::client(&client).unwrap();
+            server.feed(&client.pop().unwrap()).unwrap();
+            let got = client.feed(&server.pop().unwrap()).unwrap_err();
+            assert_eq!(got, error);
+            assert!(got.is_certificate_error());
+            assert_eq!(
+                server.feed(&client.pop().unwrap()).unwrap_err(),
+                Error::AlertReceived(alert),
+                "{error:?}"
+            );
+        }
+    }
+}
+
+/// A platform verifier answers with an alert only. The wrong name and the
+/// self-signed certificate are still told apart.
+#[test]
+fn drivers_tell_platform_failures_apart() {
+    use std::sync::Arc;
+    use straumr_tls::tls::{AlertDescription, CertificateVerifier, Error, PeerCertificates};
+    struct Unknown;
+    impl CertificateVerifier for Unknown {
+        fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
+            Err(AlertDescription::UNKNOWN_CA)
+        }
+    }
+    for version in [TLSv1_2, TLSv1_3] {
+        for (name, error) in [
+            ("other.example", Error::CertificateNameMismatch),
+            ("localhost", Error::SelfSignedCertificate),
+        ] {
+            let (_, cfg, _) = local();
+            let client = Config::builder()
+                .os_rng()
+                .versions(version, version)
+                .server_name(name)
+                .platform_verifier(Arc::new(Unknown))
+                .build();
+            let mut server = Connection::server(&cfg).unwrap();
+            let mut client = Connection::client(&client).unwrap();
+            server.feed(&client.pop().unwrap()).unwrap();
+            assert_eq!(client.feed(&server.pop().unwrap()).unwrap_err(), error);
+        }
+    }
+}
+
+/// Another protocol is refused at its first byte, not after a timeout.
+#[test]
+fn drivers_refuse_plain_text() {
+    use straumr_tls::tls::{AlertDescription, Error, peek_client_hello};
+    let (_, cfg, roots) = local();
+    for versions in [(TLSv1_2, TLSv1_2), (TLSv1_3, TLSv1_3), (TLSv1_2, TLSv1_3)] {
+        let server = cfg_versions(&cfg, versions);
+        let client = Config::builder()
+            .os_rng()
+            .versions(versions.0, versions.1)
+            .roots(roots.clone())
+            .server_name("localhost")
+            .build();
+        for text in [
+            "G",
+            "GET / HTTP/1.1\r\n\r\n",
+            "HTTP/1.1 400 Bad Request\r\n",
+            "SSH-2.0",
+        ] {
+            assert_eq!(peek_client_hello(text.as_bytes()), Err(Error::NotTls));
+            for mut conn in [
+                Connection::server(&server).unwrap(),
+                Connection::client(&client).unwrap(),
+            ] {
+                conn.pop().unwrap();
+                assert_eq!(conn.feed(text.as_bytes()), Err(Error::NotTls));
+                assert!(!Error::NotTls.is_certificate_error());
+                let alert = [2, AlertDescription::UnexpectedMessage.as_u8()];
+                assert!(conn.pop().unwrap().ends_with(&alert));
+                assert_eq!(conn.feed(b"more"), Err(Error::InappropriateState));
+            }
+        }
+    }
+
+    // The server still waits for the peer, so only the first bytes can tell.
+    let (listener, cfg, _) = local();
+    let mut plain = limited(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+    plain.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+    let error = TlsStream::new(
+        limited(listener.accept().unwrap().0),
+        Connection::server(&cfg).unwrap(),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(
+        error.get_ref().and_then(|e| e.downcast_ref::<Error>()),
+        Some(&Error::NotTls)
+    );
 }
 
 #[test]

@@ -539,7 +539,7 @@ fn client_verification_failures_send_matching_alerts() {
             key: SigningKey::Ecdsa(ecdsa_key(b"alert-ss")),
             roots: ca.roots(),
             crls: None,
-            local: Error::UnknownIssuer,
+            local: Error::SelfSignedCertificate,
             alert: AlertDescription::UNKNOWN_CA,
         },
         Case {
@@ -575,7 +575,7 @@ fn client_verification_failures_send_matching_alerts() {
             key: wrong_key,
             roots: ca.roots(),
             crls: None,
-            local: Error::BadCertificate,
+            local: Error::CertificateNameMismatch,
             alert: AlertDescription::BadCertificate,
         },
     ];

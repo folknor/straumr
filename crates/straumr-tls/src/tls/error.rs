@@ -172,10 +172,12 @@ pub enum Error {
     UnsupportedVersion,
     /// The peer's certificate could not be validated (maps to
     /// `bad_certificate`): it is malformed, a chain signature does not verify
-    /// or uses an algorithm / key size the signature policy refuses, the
-    /// leaf does not match the expected host name, a constraint is violated,
-    /// or the key is distrusted. The more specific chain failures have
-    /// variants of their own: [`UnknownIssuer`](Self::UnknownIssuer),
+    /// or uses an algorithm / key size the signature policy refuses, a
+    /// constraint is violated, or the key is distrusted. The more specific
+    /// failures have variants of their own:
+    /// [`CertificateNameMismatch`](Self::CertificateNameMismatch),
+    /// [`UnknownIssuer`](Self::UnknownIssuer),
+    /// [`SelfSignedCertificate`](Self::SelfSignedCertificate),
     /// [`CertificateExpired`](Self::CertificateExpired),
     /// [`CertificateRevoked`](Self::CertificateRevoked) and, for a
     /// [`CertificateVerifier`](crate::tls::CertificateVerifier) rejection,
@@ -225,10 +227,18 @@ pub enum Error {
     /// one. Maps to `certificate_required`.
     CertificateRequired,
     /// The peer's chain does not lead to a trust anchor: the issuer of its
-    /// topmost certificate is neither in the trust store nor in the chain
-    /// (a self-signed certificate that is not trusted included). Maps to
-    /// `unknown_ca` (48), as in OpenSSL and rustls.
+    /// topmost certificate is neither in the trust store nor in the chain.
+    /// Maps to `unknown_ca` (48), as in OpenSSL and rustls. A peer whose own
+    /// certificate is self-signed gives
+    /// [`SelfSignedCertificate`](Self::SelfSignedCertificate) instead.
     UnknownIssuer,
+    /// The peer's own certificate is signed with its own key and is not
+    /// trusted. Nothing else is said about it: the name has not been checked.
+    /// Maps to `unknown_ca` (48).
+    SelfSignedCertificate,
+    /// The certificate is trusted but was not issued for the name the client
+    /// asked for. Maps to `bad_certificate` (42).
+    CertificateNameMismatch,
     /// A certificate in the peer's chain is outside its validity period at
     /// the verification time: expired, or not yet valid. Maps to
     /// `certificate_expired` (45), as in OpenSSL and rustls.
@@ -303,6 +313,9 @@ pub enum Error {
     /// understand (an exporter newer than the importer, or not an exported
     /// state at all). Nothing was imported; close the connection.
     UnsupportedExportFormat,
+    /// The first byte received cannot begin a TLS record: the peer speaks
+    /// another protocol, such as plain HTTP. Maps to `unexpected_message`.
+    NotTls,
 }
 
 impl core::fmt::Display for Error {
@@ -331,6 +344,12 @@ impl core::fmt::Display for Error {
             Error::CertificateRequired => f.write_str("server required a client certificate"),
             Error::CertificateRevoked => f.write_str("peer certificate revoked"),
             Error::UnknownIssuer => f.write_str("peer certificate issued by an unknown CA"),
+            Error::SelfSignedCertificate => {
+                f.write_str("peer certificate is self-signed and not trusted")
+            }
+            Error::CertificateNameMismatch => {
+                f.write_str("peer certificate is not valid for the requested name")
+            }
             Error::CertificateExpired => f.write_str("peer certificate expired or not yet valid"),
             Error::CertificateRejected(a) => {
                 write!(f, "peer certificate rejected by the verifier ({a:?})")
@@ -362,6 +381,7 @@ impl core::fmt::Display for Error {
             Error::UnsupportedExportFormat => {
                 f.write_str("unsupported exported connection-state format version")
             }
+            Error::NotTls => f.write_str("peer is not speaking TLS (plain HTTP on a TLS port?)"),
         }
     }
 }
@@ -371,7 +391,9 @@ impl core::error::Error for Error {}
 impl Error {
     /// `true` for every error that says the peer's certificate was not
     /// accepted: [`BadCertificate`](Self::BadCertificate),
+    /// [`CertificateNameMismatch`](Self::CertificateNameMismatch),
     /// [`UnknownIssuer`](Self::UnknownIssuer),
+    /// [`SelfSignedCertificate`](Self::SelfSignedCertificate),
     /// [`CertificateExpired`](Self::CertificateExpired),
     /// [`CertificateRevoked`](Self::CertificateRevoked),
     /// [`OcspResponseInvalid`](Self::OcspResponseInvalid) and
@@ -385,7 +407,9 @@ impl Error {
             self,
             Error::BadCertificate
                 | Error::PathLimit
+                | Error::CertificateNameMismatch
                 | Error::UnknownIssuer
+                | Error::SelfSignedCertificate
                 | Error::CertificateExpired
                 | Error::CertificateRevoked
                 | Error::OcspResponseInvalid
@@ -398,8 +422,12 @@ impl Error {
     /// choice to the engine's own table.
     pub(crate) fn certificate_alert(&self) -> Option<AlertDescription> {
         match self {
-            Error::PathLimit => Some(AlertDescription::BadCertificate),
-            Error::UnknownIssuer => Some(AlertDescription::UNKNOWN_CA),
+            Error::PathLimit | Error::CertificateNameMismatch => {
+                Some(AlertDescription::BadCertificate)
+            }
+            Error::UnknownIssuer | Error::SelfSignedCertificate => {
+                Some(AlertDescription::UNKNOWN_CA)
+            }
             Error::CertificateExpired => Some(AlertDescription::CertificateExpired),
             Error::CertificateRevoked => Some(AlertDescription::CERTIFICATE_REVOKED),
             Error::CertificateRejected(a) => Some(*a),

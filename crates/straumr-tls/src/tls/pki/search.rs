@@ -160,11 +160,30 @@ impl Search<'_> {
         candidates[1..]
             .sort_by_cached_key(|c| self.roots.anchors_with_subject(&c.issuer).next().is_none());
         let mut work = Work::default();
-        let issuer = self.walk(&candidates, &rejected, &mut alloc::vec![0], &mut work)?;
+        let issuer = self
+            .walk(&candidates, &rejected, &mut alloc::vec![0], &mut work)
+            .map_err(|e| self.blame_self_signed(&candidates[0], e))?;
         Ok(VerifiedChain {
             leaf_key: candidates.swap_remove(0).key,
             leaf_issuer: issuer,
         })
+    }
+
+    /// A self-signed leaf that no anchor vouches for failed for that reason,
+    /// even if an unrelated anchor of the same name made it look forged.
+    fn blame_self_signed(&self, leaf: &Candidate, e: Error) -> Error {
+        let spki = leaf.key.to_spki_der();
+        if matches!(e, Error::UnknownIssuer | Error::BadCertificate)
+            && !self
+                .roots
+                .anchors_with_subject(&leaf.subject)
+                .any(|a| a.spki_der == spki)
+            && is_self_signed(&leaf.cert, self.policy)
+        {
+            Error::SelfSignedCertificate
+        } else {
+            e
+        }
     }
 
     fn walk(
