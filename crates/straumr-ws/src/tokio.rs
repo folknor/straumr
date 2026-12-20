@@ -110,7 +110,7 @@ use crate::{
     error::{Error, WsError, again},
     handshake::{ClientHandshake, HeadReader, ServerHandshake},
     keepalive::{Millis, Tick},
-    message::Message,
+    message::{Message, MessageKind, Received},
     policy::{AcceptPolicy, Acceptor},
     prepared::PreparedMessage,
 };
@@ -604,6 +604,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
     }
 
     fn poll_recv(&mut self, turn: &mut Turn<'_, '_>) -> Poll<Option<Result<Message, Error>>> {
+        self.poll_recv_into(turn, None).map(|r| {
+            r.map(|r| {
+                r.map(|r| match r {
+                    Received::Control(message) => message,
+                    // Only a buffer given to `poll_recv_into` takes data apart.
+                    Received::Data(MessageKind::Text) => Message::Text(String::new()),
+                    Received::Data(MessageKind::Binary) => Message::Binary(Vec::new()),
+                })
+            })
+        })
+    }
+
+    /// As `poll_recv`, with a data message moved into `into`. Data messages
+    /// otherwise come as `Received::Control` too.
+    fn poll_recv_into(
+        &mut self,
+        turn: &mut Turn<'_, '_>,
+        mut into: Option<&mut Vec<u8>>,
+    ) -> Poll<Option<Result<Received, Error>>> {
         // Something was read in this poll. Before that, time that passed may
         // be the caller's: its input is still in the stream.
         let mut read = false;
@@ -613,18 +632,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
         loop {
             match &mut self.phase {
                 Phase::Open | Phase::Closing => {}
-                Phase::Ending(_) => return self.poll_end(turn).map(Some),
+                Phase::Ending(_) => {
+                    return self.poll_end(turn).map(|r| Some(r.map(Received::Control)));
+                }
                 Phase::Ended(failure) => return Poll::Ready(failure.take().map(Err)),
             }
             let late = self.expired();
-            match self.conn.poll_owned() {
+            match self.conn.poll_owned(into.as_deref_mut()) {
                 Ok(Polled::Message(message)) if message.is_close() => {
                     self.end(Ok(message), turn);
                     continue;
                 }
                 // Only the peer's Close is still looked for.
-                Ok(Polled::Message(_)) if late => continue,
-                Ok(Polled::Message(message)) => {
+                Ok(Polled::Message(_) | Polled::Data(_)) if late => continue,
+                Ok(polled @ (Polled::Message(_) | Polled::Data(_))) => {
                     // An unfinished message may be overdue behind this one.
                     // The connection fails now; the caller hears of it next.
                     if let Err(e) = self.conn.check_progress(self.now()) {
@@ -633,7 +654,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                     // The Pong leaves now if it can. A failure or a wait is
                     // found again by the next poll.
                     let _ = self.poll_drain(turn);
-                    return Poll::Ready(Some(Ok(message)));
+                    return Poll::Ready(Some(Ok(match polled {
+                        Polled::Data(kind) => Received::Data(kind),
+                        Polled::Message(message) => Received::Control(message),
+                        Polled::NeedInput | Polled::Closed => continue,
+                    })));
                 }
                 // Frames that complete no message must not keep the clock
                 // from being looked at. Past the deadline the search has its
@@ -656,7 +681,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                 }
             }
             if late && self.ending.exhausted() {
-                return self.give_up(WsError::CloseTimeout.into(), turn);
+                return self
+                    .give_up(WsError::CloseTimeout.into(), turn)
+                    .map(|r| r.map(|r| r.map(Received::Control)));
             }
 
             // A write and a read take turns, so that neither a slow reader
@@ -690,7 +717,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                 }
                 Filled::Failed(e) => {
                     self.read_done = true;
-                    return self.give_up(Error::Io(e), turn);
+                    return self
+                        .give_up(Error::Io(e), turn)
+                        .map(|r| r.map(|r| r.map(Received::Control)));
                 }
                 // This side is woken to go on.
                 Filled::Skipped => return Poll::Pending,
@@ -704,7 +733,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                 // caller that was slow to come back is not an idle peer.
                 Filled::Nothing => {
                     if self.write_failed.is_some() || self.expired() {
-                        return self.give_up(WsError::CloseTimeout.into(), turn);
+                        return self
+                            .give_up(WsError::CloseTimeout.into(), turn)
+                            .map(|r| r.map(|r| r.map(Received::Control)));
                     }
                     match self.conn.on_time(self.now()) {
                         Ok(Tick::PingQueued) => continue,
@@ -1021,7 +1052,11 @@ where
                 let mut response = Vec::new();
                 refused.write_response(&mut response);
                 // Best effort: the refusal is the error that matters.
-                let _ = write_all(&mut stream, &response).await;
+                if let Err(error) = write_all(&mut stream, &response).await {
+                    straumr_diagnostics::report!(
+                        straumr_diagnostics::Event::WsRefusalWriteFailed { kind: error.kind() }
+                    );
+                }
                 return Err(Error::Handshake(refused));
             }
         }
@@ -1325,6 +1360,28 @@ macro_rules! receiving {
             /// See the [module](self).
             pub async fn recv(&mut self) -> Option<Result<Message, Error>> {
                 poll_fn(|cx| self.drive(Side::Recv, cx, |core, turn| core.poll_recv(turn))).await
+            }
+
+            /// As [`recv`](Self::recv), with a data message moved into
+            /// `into` (cleared first) rather than returned owned. The
+            /// connection keeps `into`'s old allocation for the next message,
+            /// so a caller that reuses one buffer allocates nothing per
+            /// message. Control messages come owned. Cancelled, it has taken
+            /// nothing: a message is moved only when the call returns it.
+            ///
+            /// # Errors
+            ///
+            /// As [`recv`](Self::recv).
+            pub async fn recv_into(
+                &mut self,
+                into: &mut Vec<u8>,
+            ) -> Option<Result<Received, Error>> {
+                poll_fn(|cx| {
+                    self.drive(Side::Recv, cx, |core, turn| {
+                        core.poll_recv_into(turn, Some(&mut *into))
+                    })
+                })
+                .await
             }
 
             /// Completes the closing handshake, starting it with

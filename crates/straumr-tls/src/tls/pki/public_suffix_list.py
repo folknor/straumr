@@ -6,14 +6,11 @@ matcher in public_suffix.rs are ours. Only the ICANN section is used: a
 wildcard over a private-section suffix (github.io, herokuapp.com) is how
 those operators serve their own subdomains, and browsers accept it.
 
-Fetch the current list into the build directory, then run this from the
-workspace root:
+Pipe the current list in and redirect stdout to the chosen output file:
 
     gh api -H "Accept: application/vnd.github.raw" \
-        repos/publicsuffix/list/contents/public_suffix_list.dat \
-        > target/public_suffix_list.dat
-    python3 -I crates/straumr-tls/src/tls/pki/public_suffix_list.py \
-        target/public_suffix_list.dat
+        repos/publicsuffix/list/contents/public_suffix_list.dat | \
+        python3 -I crates/straumr-tls/src/tls/pki/public_suffix_list.py
 
 Nothing is fetched when the crate builds or runs.
 """
@@ -22,7 +19,6 @@ import hashlib
 import pathlib
 import sys
 
-OUT = pathlib.Path(__file__).with_name("public_suffix_list.rs")
 BEGIN = "// ===BEGIN ICANN DOMAINS==="
 END = "// ===END ICANN DOMAINS==="
 
@@ -39,9 +35,9 @@ def ascii_name(rule):
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit(f"usage: {sys.argv[0]} public_suffix_list.dat")
-    raw = pathlib.Path(sys.argv[1]).read_bytes()
+    if len(sys.argv) > 2:
+        sys.exit(f"usage: {sys.argv[0]} [public_suffix_list.dat]")
+    raw = pathlib.Path(sys.argv[1]).read_bytes() if len(sys.argv) == 2 else sys.stdin.buffer.read()
     text = raw.decode("utf-8")
     lines = text.splitlines()
     notice = []
@@ -89,7 +85,7 @@ def main():
     out.append(table("WILDCARD", "`*.P` rules, as `P`: every child of `P` is a public suffix.", wildcard))
     out.append("\n")
     out.append(table("EXCEPTION", "`!N` rules, as `N`: not a public suffix despite a wildcard.", exception))
-    OUT.write_text("".join(out), encoding="utf-8")
+    sys.stdout.write("".join(out))
 
 
 if __name__ == "__main__":

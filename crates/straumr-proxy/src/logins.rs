@@ -86,7 +86,17 @@ impl Logins {
     }
     /// Wait for permission to send the credentials of a proxy. None when it
     /// has no credentials.
-    pub async fn admit(&self, proxy: &Proxy) -> Result<Option<Permit>> {
+    #[cfg(test)]
+    async fn admit(&self, proxy: &Proxy) -> Result<Option<Permit>> {
+        let clock: Arc<dyn straumr_http::Clock> = Arc::new(straumr_http::SystemClock);
+        self.admit_with_clock(proxy, &clock).await
+    }
+
+    pub async fn admit_with_clock(
+        &self,
+        proxy: &Proxy,
+        clock: &Arc<dyn straumr_http::Clock>,
+    ) -> Result<Option<Permit>> {
         let Some(entry) = self.entry(proxy) else {
             return Ok(None);
         };
@@ -98,7 +108,8 @@ impl Logins {
                     login.state,
                     login.not_before,
                     Permit {
-                        entry: entry.clone(),
+                        entry: Arc::clone(&entry),
+                        clock: Arc::clone(clock),
                         _gate: gate,
                         pending: false,
                     },
@@ -113,7 +124,7 @@ impl Logins {
         let gate = entry.gate.lock_arc().await;
         let (_, not_before, permit) = open(Some(gate))?;
         if let Some(at) = not_before {
-            async_io::Timer::at(at).await;
+            clock.sleep_until(at).await;
         }
         Ok(Some(permit))
     }
@@ -122,6 +133,7 @@ impl Logins {
 /// Held for one route attempt. Dropping it while the proxy owes an answer to
 /// the password makes the next attempt wait longer.
 pub(crate) struct Permit {
+    clock: Arc<dyn straumr_http::Clock>,
     entry: Arc<Entry>,
     _gate: Option<MutexGuardArc<()>>,
     /// The password was sent and nothing has come back yet.
@@ -136,7 +148,7 @@ impl Permit {
             _ => Ok(()),
         }
     }
-    #[cfg(feature = "http")]
+    #[cfg(feature = "http-connector")]
     pub fn forwarding(&mut self) -> Result<()> {
         self.check()?;
         // Silence after a proven login may just mean a slow origin.
@@ -174,7 +186,7 @@ impl Drop for Permit {
             let mut login = self.entry.lock();
             login.doubts += 1;
             let wait = Duration::from_secs(1 << login.doubts.min(6));
-            login.not_before = Some(Instant::now() + wait);
+            login.not_before = self.clock.now().checked_add(wait);
         }
     }
 }

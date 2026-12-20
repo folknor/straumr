@@ -70,7 +70,7 @@ pub fn parse_oid(body: &[u8]) -> Result<Vec<u64>, Error> {
     let mut arcs = Vec::new();
     let mut acc: u64 = 0;
     let mut started = false;
-    for &b in body.iter() {
+    for &b in body {
         // Canonical encoding: the first byte of a multi-byte arc must not
         // be 0x80 (that would be a redundant leading-zero continuation).
         if !started && b == 0x80 {

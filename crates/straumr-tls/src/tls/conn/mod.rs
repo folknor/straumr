@@ -23,6 +23,8 @@ pub(crate) use client::ClientKey;
 pub(crate) use client12::ClientConfig12;
 pub(crate) use client12::ClientConnection12;
 pub(crate) use client12::StoredSession12;
+// The buffer hand-over behind `Connection::pop_into` and `recv_into`.
+pub(crate) use common::drain_into;
 // The handshake-message ceiling: RFC 8879 §5 wants the same limit on a
 // decompressed Certificate as on a plain one, and the DTLS 1.2 engines cap
 // their plaintext handshake reassembly at it.
@@ -3724,7 +3726,7 @@ mod loopback_tests {
         let mut ks_body = Vec::new();
         put_u16(&mut ks_body, group.0);
         crate::tls::codec::with_len_u16(&mut ks_body, |b| {
-            b.extend_from_slice(&alloc::vec![0u8; key_len])
+            b.extend_from_slice(&alloc::vec![0u8; key_len]);
         });
         let sh = ServerHello {
             random: [0x44; 32],
@@ -4589,7 +4591,7 @@ mod loopback_tests {
         let (_ty, hsbody) = read_handshake(&mut c).unwrap();
         let mut ch2 = ClientHello::decode(hsbody).unwrap();
         let _ = ext::find; // keep import live across cfg combos
-        for (t, b) in ch2.extensions.iter_mut() {
+        for (t, b) in &mut ch2.extensions {
             if *t == ExtensionType::SIGNATURE_ALGORITHMS {
                 *b = alloc::vec![0x00, 0x02, 0x08, 0x07];
             }

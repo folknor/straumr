@@ -44,6 +44,8 @@ pub(crate) fn wipe(buf: &mut [u8]) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
+    /// The signing salt could not be obtained.
+    Entropy(crate::rng::RngError),
     /// The message (or encoded digest) is too long for the modulus.
     MessageTooLong,
     /// A signature length does not match the modulus size.
@@ -58,6 +60,7 @@ pub enum Error {
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let msg = match self {
+            Error::Entropy(error) => return error.fmt(f),
             Error::MessageTooLong => "message too long for RSA modulus",
             Error::InvalidLength => "signature length mismatch",
             Error::Verification => "RSA signature verification failed",

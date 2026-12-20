@@ -28,8 +28,8 @@ mod tests_options;
 mod version;
 
 pub use config::{
-    CertificateVerifier, ClientAuth, Config, ConfigBuilder, EntropySource, Identity,
-    PeerCertificates, SigningKey,
+    CertificateVerifier, ClientAuth, Clock, Config, ConfigBuilder, EntropySource, Identity,
+    PeerCertificates, SigningKey, SystemClock,
 };
 #[cfg(test)]
 pub(crate) use conn::ClientCertConfig;
@@ -43,7 +43,7 @@ pub use handover::ExportedState;
 pub use keylog::KeyLog;
 pub use keylog::{WriterKeyLog, file_keylog};
 pub use peek::{ClientHelloInfo, peek_client_hello};
-pub use pki::{CrlStore, PolicyOptions, RootCertStore};
+pub use pki::{CrlStore, RootCertStore};
 pub use psk::{ExternalPsk, PskKeyExchangeMode};
 pub use secret::Secret32;
 pub use signer::LocalSigner;

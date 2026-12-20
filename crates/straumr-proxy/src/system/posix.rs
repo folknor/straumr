@@ -170,7 +170,7 @@ pub(super) fn read(timeout: std::time::Duration) -> Result<Option<SystemSettings
         match std::fs::read_to_string(dir.join("kioslaverc")) {
             Ok(text) => Ok(kde(&text)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(_) => Err(crate::Error::Invalid("kioslaverc")),
+            Err(error) => Err(crate::Error::KdeSettings(error)),
         }
     };
     let network = || {

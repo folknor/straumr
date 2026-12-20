@@ -18,7 +18,9 @@
 //!
 //! Every attack in the plan's threat table has a budget here, and none
 //! needs a clock: each weighs what the peer costs against the work it asked
-//! for. See [`Config`] for the defaults and what each one costs.
+//! for. See [`Config`] for the defaults and what each one costs. The one
+//! clock is opt-in: the [adaptive window](Config::adaptive_window) reads the
+//! time the driver hands to [`set_time`](Connection::set_time).
 //!
 //! # Examples
 //!
@@ -64,6 +66,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+mod bdp;
 mod error;
 mod fields;
 mod priority;
@@ -113,6 +116,7 @@ pub struct Config {
     max_output: u32,
     auto_release: bool,
     connect_protocol: bool,
+    adaptive_window: bool,
 }
 
 impl Default for Config {
@@ -143,7 +147,24 @@ impl Config {
             max_output: 256 * 1024,
             auto_release: false,
             connect_protocol: false,
+            adaptive_window: false,
         }
+    }
+
+    /// Grows the stream and connection windows toward the measured
+    /// bandwidth-delay product (default off), as hyper does: a single
+    /// stream's throughput is otherwise capped at window / round trip, so
+    /// 64 KiB over 100 ms is 640 KB/s. While body bytes arrive, a `PING`
+    /// measures the round trip; a sample whose bytes reach 2/3 of the window
+    /// doubles both windows, by a new `SETTINGS_INITIAL_WINDOW_SIZE` and a
+    /// connection `WINDOW_UPDATE`, up to 16 MiB. Samples go on as long as
+    /// bytes do, further apart once the estimate holds still. Needs the time
+    /// from [`set_time`](Connection::set_time). Memory: what the application
+    /// leaves unreleased, up to the grown window per stream.
+    #[must_use]
+    pub const fn adaptive_window(mut self, on: bool) -> Self {
+        self.adaptive_window = on;
+        self
     }
 
     /// `SETTINGS_MAX_CONCURRENT_STREAMS` (default 100). A stream holds its
@@ -544,6 +565,8 @@ enum Step {
 }
 
 const SHUTDOWN_PING: [u8; 8] = *b"h2-net\x00\x01";
+/// The adaptive window's round-trip sample.
+const BDP_PING: [u8; 8] = *b"h2-net\x00\x02";
 
 mod sealed {
     pub trait Sealed {}
@@ -633,6 +656,10 @@ pub struct Connection<R: Role> {
     pending_priority: BTreeMap<u32, PriorityParams>,
     /// The client's next stream identifier (odd, from 1).
     next_stream: u32,
+    /// The adaptive window's estimate, when it is on.
+    bdp: Option<bdp::Bdp>,
+    /// The driver's clock, as of its last [`set_time`](Self::set_time).
+    now: Option<std::time::Instant>,
     role: core::marker::PhantomData<R>,
 }
 
@@ -717,6 +744,10 @@ impl<R: Role> Connection<R> {
             error: None,
             pending_priority: BTreeMap::new(),
             next_stream: 1,
+            bdp: config
+                .adaptive_window
+                .then(|| bdp::Bdp::new(config.stream_window)),
+            now: None,
             role: core::marker::PhantomData,
         };
         conn.send_preface();
@@ -756,6 +787,44 @@ impl<R: Role> Connection<R> {
                 increment: c.connection_window - 65_535,
             });
             self.recv_window = i64::from(c.connection_window);
+        }
+    }
+
+    /// The time now, for the [adaptive window](Config::adaptive_window): a
+    /// driver that turns it on calls this before each [`feed`](Self::feed).
+    /// Without it the window stays where it started.
+    pub fn set_time(&mut self, now: std::time::Instant) {
+        self.now = Some(now);
+    }
+
+    /// Moves both receive windows up to `window`. The peer applies the
+    /// stream delta to every open stream once it reads the `SETTINGS`;
+    /// counting it here at once only lets this side accept those bytes
+    /// early.
+    fn grow_window(&mut self, window: u32) {
+        let window = window.min(MAX_WINDOW);
+        if window > self.config.stream_window {
+            let delta = i64::from(window - self.config.stream_window);
+            self.config.stream_window = window;
+            for s in self.streams.values_mut() {
+                s.recv_window += delta;
+            }
+            // The value is within the setter's bounds.
+            let _ = frame::settings_frame(
+                &[(SettingId::INITIAL_WINDOW_SIZE, window)],
+                frame::DEFAULT_MAX_FRAME_SIZE,
+                &mut self.out,
+            );
+            self.settings_unacked += 1;
+        }
+        if window > self.config.connection_window {
+            let increment = window - self.config.connection_window;
+            self.config.connection_window = window;
+            self.recv_window += i64::from(increment);
+            self.write_frame(&Frame::WindowUpdate {
+                stream: StreamId::ZERO,
+                increment,
+            });
         }
     }
 
@@ -1226,6 +1295,15 @@ impl<R: Role> Connection<R> {
                     return Ok(Step::Nothing);
                 }
                 self.record_work();
+                if self.state == State::Open
+                    && let (Some(b), Some(now)) = (&mut self.bdp, self.now)
+                    && b.data(data.len(), now)
+                {
+                    self.write_frame(&Frame::Ping {
+                        ack: false,
+                        payload: BDP_PING,
+                    });
+                }
                 let payload_at = at + frame::HEADER_LEN + usize::from(padding.is_some());
                 if self.config.auto_release {
                     self.release(stream, data.len());
@@ -1387,6 +1465,17 @@ impl<R: Role> Connection<R> {
                 if ack {
                     if self.probe == Some(payload) {
                         self.probe = None;
+                        return Ok(Step::Nothing);
+                    }
+                    // Our own sample's answer, at most one per one sent.
+                    if payload == BDP_PING
+                        && let Some(b) = &mut self.bdp
+                        && b.sampling()
+                    {
+                        let grown = self.now.and_then(|now| b.pong(now));
+                        if let Some(window) = grown {
+                            self.grow_window(window);
+                        }
                         return Ok(Step::Nothing);
                     }
                     if payload == SHUTDOWN_PING

@@ -21,22 +21,6 @@ are in `notes/hygiene.md`.
 
 ---
 
-## BUG-001 - `Acceptor::set_identity` ignores `Config::rng` for the ticket key
-
-Reported by: server (6c, bugs 1).
-
-`straumr-server` `tls.rs` `Acceptor::set_identity` regenerates the ticket key
-with `OsRng.fill_bytes` directly, while `prepare` installs `config.rng`; an
-operator who configured a deterministic or HSM RNG gets it ignored. The hunter
-calls this a correctness finding, not only hygiene. Fix: use `config.rng`.
-
-## BUG-002 - `LocalSigner` draws RSA-PSS salts from `OsRng`, bypassing `Config::rng`
-
-Reported by: tls-protocol (6.2).
-
-`signer.rs:317,327`: the docs promise `Config::rng` (the HSM/TPM source) covers
-"RSA-PSS salts" (`config.rs:384`).
-
 ## BUG-003 - The tokio server drops every connection error and panic
 
 Reported by: server (3a, 4a, bugs 2).

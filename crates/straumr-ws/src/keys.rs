@@ -13,9 +13,20 @@
 //!
 //! The purpose of masking is that a peer cannot predict the keys of frames
 //! it has not seen; it is not encryption.
-use std::vec::Vec;
+use std::{sync::Arc, vec::Vec};
 
-use crate::sha1::Sha1;
+use sha1::{Digest, Sha1};
+
+use crate::WsError;
+
+pub(crate) type MaskEntropy = dyn Fn(&mut [u8]) -> Result<(), WsError> + Send + Sync;
+
+fn fill(source: Option<&MaskEntropy>, dest: &mut [u8]) -> Result<(), WsError> {
+    match source {
+        Some(fill) => fill(dest),
+        None => getrandom::fill(dest).map_err(|_| WsError::RandomUnavailable),
+    }
+}
 
 /// Keys drawn from the OS per refill: 256 keys.
 const OS_BATCH: usize = 1024;
@@ -28,8 +39,12 @@ pub(crate) enum MaskGen {
         pool: [u8; 20],
         used: usize,
     },
-    /// Batches from the OS cryptographic source.
-    Os { pool: Vec<u8>, used: usize },
+    /// Batches from a caller-supplied source or the operating system.
+    Batched {
+        pool: Vec<u8>,
+        used: usize,
+        source: Option<Arc<MaskEntropy>>,
+    },
 }
 
 impl MaskGen {
@@ -45,10 +60,22 @@ impl MaskGen {
     /// Keys from the OS, the first batch drawn now so a failing source is
     /// reported at construction. `None` when the source fails.
     pub(crate) fn from_os() -> Option<Self> {
+        Self::from_source(None).ok()
+    }
+
+    pub(crate) fn from_source(source: Option<Arc<MaskEntropy>>) -> Result<Self, WsError> {
         // budget: fixed: `OS_BATCH`
         let mut pool = std::vec![0u8; OS_BATCH];
-        getrandom::fill(&mut pool).ok()?;
-        Some(Self::Os { pool, used: 0 })
+        if let Err(error) = fill(source.as_deref(), &mut pool) {
+            pool.fill(0);
+            let _wiped = core::hint::black_box(&mut pool);
+            return Err(error);
+        }
+        Ok(Self::Batched {
+            pool,
+            used: 0,
+            source,
+        })
     }
 
     /// Overwrites the secret state and the unused keys with zeros.
@@ -63,7 +90,7 @@ impl MaskGen {
                 let _ = core::hint::black_box(seed);
                 let _ = core::hint::black_box(pool);
             }
-            Self::Os { pool, used } => {
+            Self::Batched { pool, used, .. } => {
                 pool.iter_mut().for_each(|b| *b = 0);
                 *used = pool.len();
                 let _ = core::hint::black_box(pool);
@@ -73,7 +100,7 @@ impl MaskGen {
 
     /// Frees an OS batch; the next key refills it.
     pub(crate) fn release(&mut self) {
-        if let Self::Os { pool, used } = self {
+        if let Self::Batched { pool, used, .. } = self {
             pool.iter_mut().for_each(|b| *b = 0);
             drop(core::mem::take(pool));
             *used = 0;
@@ -84,7 +111,7 @@ impl MaskGen {
     pub(crate) fn heap(&self) -> usize {
         match self {
             Self::Derived { .. } => 0,
-            Self::Os { pool, .. } => pool.capacity(),
+            Self::Batched { pool, .. } => pool.capacity(),
         }
     }
 
@@ -100,8 +127,8 @@ impl MaskGen {
                 if *used + 4 > pool.len() {
                     let mut h = Sha1::new();
                     h.update(seed.as_slice());
-                    h.update(&counter.to_le_bytes());
-                    *pool = h.finish();
+                    h.update(counter.to_le_bytes());
+                    *pool = h.finalize().into();
                     *counter = counter.wrapping_add(1);
                     *used = 0;
                 }
@@ -109,13 +136,17 @@ impl MaskGen {
                 *used += 4;
                 Some(k)
             }
-            Self::Os { pool, used } => {
+            Self::Batched { pool, used, source } => {
                 if *used + 4 > pool.len() {
                     if pool.len() < OS_BATCH {
                         // budget: fixed: `OS_BATCH`
                         pool.resize(OS_BATCH, 0);
                     }
-                    getrandom::fill(pool).ok()?;
+                    *used = pool.len();
+                    if fill(source.as_deref(), pool).is_err() {
+                        pool.fill(0);
+                        return None;
+                    }
                     *used = 0;
                 }
                 let k = take4(pool, *used);
@@ -182,6 +213,27 @@ mod tests {
         assert!(g.next_key().is_some());
         g.wipe();
     }
+    #[test]
+    fn failed_refill_after_release_discards_partial_output() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        let calls = AtomicU8::new(0);
+        let mut masks = MaskGen::from_source(Some(Arc::new(move |bytes| {
+            let call = calls.fetch_add(1, Ordering::Relaxed);
+            bytes.fill(call + 1);
+            if call == 1 {
+                Err(WsError::RandomUnavailable)
+            } else {
+                Ok(())
+            }
+        })))
+        .unwrap();
+        assert_eq!(masks.next_key(), Some([1; 4]));
+        masks.release();
+        assert_eq!(masks.next_key(), None);
+        assert_eq!(masks.next_key(), Some([3; 4]));
+    }
+
     #[test]
     fn test_os_seed_two_draws_differ() {
         let (a, b) = (os_seed().unwrap(), os_seed().unwrap());

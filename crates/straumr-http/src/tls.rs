@@ -14,6 +14,8 @@ pub struct TlsPolicy {
     configured: Arc<async_lock::Mutex<Option<RootCertStore>>>,
     /// Overrides what the configuration says about Extended Master Secret.
     ems: Option<bool>,
+    entropy: Option<Arc<dyn straumr_tls::tls::EntropySource>>,
+    clock: Option<Arc<dyn straumr_tls::tls::Clock>>,
 }
 impl fmt::Debug for TlsPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -28,7 +30,6 @@ impl TlsPolicy {
     pub fn with_roots(roots: RootCertStore) -> Self {
         Self::custom(move |name, offer| {
             Ok(Config::builder()
-                .os_rng()
                 .roots(roots.clone())
                 .server_name(name)
                 .alpn(alpn(offer))
@@ -43,7 +44,6 @@ impl TlsPolicy {
     pub fn with_system_trust(trust: straumr_tls::SystemTrust) -> Self {
         Self::custom(move |name, offer| {
             Ok(Config::builder()
-                .os_rng()
                 .system_trust(&trust)
                 .server_name(name)
                 .alpn(alpn(offer))
@@ -55,7 +55,6 @@ impl TlsPolicy {
     pub fn dangerously_accept_invalid_certificates() -> Self {
         Self::custom(|name, offer| {
             Ok(Config::builder()
-                .os_rng()
                 .server_name(name)
                 .alpn(alpn(offer))
                 .dangerously_accept_invalid_certificates()
@@ -86,6 +85,18 @@ impl TlsPolicy {
             ..self
         }
     }
+    /// Overrides the TLS entropy source for any trust policy.
+    pub fn with_entropy(mut self, entropy: Arc<dyn straumr_tls::tls::EntropySource>) -> Self {
+        self.entropy = Some(entropy);
+        self
+    }
+
+    /// Overrides the TLS certificate and ticket clock for any trust policy.
+    pub fn with_clock(mut self, clock: Arc<dyn straumr_tls::tls::Clock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
     /// Build the client session for a server name, offering these ALPN
     /// protocols. Hand it to [`TlsStream::new_async`] for a tokio stream or
     /// [`TlsStream::new_futures`] for a futures-io one, or use [`connect`].
@@ -104,8 +115,10 @@ impl TlsPolicy {
         name: &str,
         offer: &[&[u8]],
     ) -> io::Result<TlsStream<S>> {
-        let conn = self.client(name, offer).await?;
-        let stream = TlsStream::new_futures(io, conn).await?;
+        let conn = self.client(name, offer).await.inspect_err(report_failure)?;
+        let stream = TlsStream::new_futures(io, conn)
+            .await
+            .inspect_err(report_failure)?;
         if stream.protocol().is_some_and(|p| !offer.contains(&p)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -123,7 +136,6 @@ impl TlsPolicy {
                 *cache = Some(blocking::unblock(RootCertStore::configured).await?);
             }
             Config::builder()
-                .os_rng()
                 .roots(cache.as_ref().unwrap().clone())
                 .server_name(name)
                 .alpn(alpn(offer))
@@ -132,9 +144,22 @@ impl TlsPolicy {
         if let Some(required) = self.ems {
             config.require_extended_master_secret = required;
         }
+        if let Some(entropy) = &self.entropy {
+            config.rng = Some(Arc::clone(entropy));
+        }
+        if let Some(clock) = &self.clock {
+            config.clock = Arc::clone(clock);
+        }
         Ok(config)
     }
 }
+fn report_failure(error: &io::Error) {
+    straumr_diagnostics::report!(straumr_diagnostics::Event::HttpTlsFailed {
+        certificate: is_certificate_error(error),
+        kind: error.kind(),
+    });
+}
+
 fn invalid(e: straumr_tls::tls::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e)
 }

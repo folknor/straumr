@@ -60,12 +60,12 @@ impl<T> Router<T> {
 
     fn add(&mut self, method: &str, pattern: &str, value: T, app: bool) {
         assert!(
-            crate::scan::is_token(method.as_bytes()),
+            straumr_http_core::grammar::is_token(method.as_bytes()),
             "invalid route method"
         );
         assert!(
             pattern.starts_with('/')
-                && crate::scan::is_target_chars(pattern.as_bytes())
+                && straumr_http_core::grammar::is_target_chars(pattern.as_bytes())
                 && !pattern.contains('?'),
             "invalid route pattern"
         );

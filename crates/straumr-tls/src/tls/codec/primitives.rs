@@ -139,13 +139,13 @@ u16_id!(
         /// ml-dsa-44 (draft-ietf-tls-mldsa). The TLS 1.3 wire format for
         /// these schemes carries the raw ML-DSA signature bytes in the
         /// `CertificateVerify` body (no DER wrapping).
-        #[cfg_attr(not(any()), allow(dead_code))]
+        #[allow(dead_code)]
         MLDSA44 = 0x0904,
         /// ml-dsa-65 (draft-ietf-tls-mldsa).
-        #[cfg_attr(not(any()), allow(dead_code))]
+        #[allow(dead_code)]
         MLDSA65 = 0x0905,
         /// ml-dsa-87 (draft-ietf-tls-mldsa).
-        #[cfg_attr(not(any()), allow(dead_code))]
+        #[allow(dead_code)]
         MLDSA87 = 0x0906,
     }
 );
@@ -245,7 +245,7 @@ u16_id!(
         /// covers the CLIENT's mTLS `Certificate`. When a peer chooses one of
         /// the offered algorithms, it sends a `CompressedCertificate`
         /// handshake message (type 25) in place of `Certificate`.
-        #[cfg_attr(not(any()), allow(dead_code))]
+        #[allow(dead_code)]
         COMPRESS_CERTIFICATE = 0x001b,
         /// extended_master_secret (RFC 7627). Empty-body extension that, when
         /// echoed by both peers in CH/SH, switches the TLS 1.2 master-secret
@@ -288,7 +288,7 @@ u16_id!(
         /// the sender wants to RECEIVE in the peer's protected records; an
         /// empty one means "I will send with a CID but do not need one".
         /// Offered in the ClientHello, answered in the ServerHello.
-        #[cfg_attr(not(any()), allow(dead_code))]
+        #[allow(dead_code)]
         CONNECTION_ID = 0x0036,
         /// renegotiation_info (RFC 5746). In TLS 1.2 ClientHello/ServerHello,
         /// an empty body advertises support for secure renegotiation.
@@ -303,7 +303,7 @@ u16_id!(
         /// the empty marker that signals "this is the inner CH"
         /// (in the inner CH). On the server side, EncryptedExtensions
         /// carries the `retry_configs` form when the server rejects ECH.
-        #[cfg_attr(not(any()), allow(dead_code))]
+        #[allow(dead_code)]
         ENCRYPTED_CLIENT_HELLO = 0xfe0d,
         /// ech_outer_extensions (draft-ietf-tls-esni-22 §5.1). In the
         /// inner CH only, lists outer-CH extension types that the inner

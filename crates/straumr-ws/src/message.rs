@@ -138,6 +138,20 @@ pub enum MessageKind {
     Binary,
 }
 
+/// What a driver's `read_into` (blocking) or `recv_into` (Tokio) delivered.
+///
+/// A data message lands in the caller's buffer, which the connection keeps
+/// the old allocation of for the next one: a caller that reuses one buffer
+/// allocates nothing per message. Control messages come owned, as from
+/// `read` and `recv`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Received {
+    /// A data message, now in the caller's buffer. Text is valid UTF-8.
+    Data(MessageKind),
+    /// A Ping, Pong or Close.
+    Control(Message),
+}
+
 /// A connection's counters, for metrics and rate limiting (frame floods,
 /// ping floods, byte rates). Every counter saturates at `u64::MAX`.
 ///

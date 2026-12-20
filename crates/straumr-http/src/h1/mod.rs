@@ -1,44 +1,14 @@
-//! Sans-IO http-net engine.
+//! The sans-IO HTTP/1.1 engine: straumr-http-core, with its client side.
 
-mod body;
-mod buffer;
-mod chunked;
-mod client;
-mod date;
-mod error;
-mod forward;
-mod head;
-mod limits;
-mod message;
-mod method;
-mod preface;
-mod raw;
-mod redact;
-mod scan;
-mod server;
-pub mod status;
-mod write;
-
-pub use chunked::{ChunkStep, ChunkedDecoder};
-pub use client::{ClientConn, ClientEvent, ClientLeniency};
-pub use date::{DateCache, HttpDate};
-pub use error::HttpError;
-pub use forward::is_hop_by_hop;
-pub use head::{
-    BodyFraming, FieldSpan, HeaderValues, Headers, ListElements, RequestHead, ResponseHead, Span,
-    TargetForm, Version,
+pub use straumr_http_core::{
+    BodyFraming, BodyPlan, ChunkStep, ChunkedDecoder, ClientConn, ClientEvent, ClientLeniency,
+    DateCache, FieldSpan, H2_PREFACE, HeadFacts, HeaderValues, Headers, HttpDate, HttpError,
+    Limits, ListElements, Method, MethodSet, OutgoingBody, Output, OwnedRequestHead, Parsed,
+    ParsedRequest, ParsedResponse, Progress, RawHead, Request, RequestHead, Response, ResponseHead,
+    ResponseHeadRef, ServerConn, ServerEvent, Span, StatusClass, TargetForm, Version, grammar,
+    is_h2_preface, is_hop_by_hop, is_tunnel, parse_request_head, parse_response_head,
+    reason_phrase, status, status_allows_body, status_class,
 };
-pub use limits::Limits;
-pub use message::{Request, Response};
-pub use method::{Method, MethodSet};
-pub use preface::is_h2_preface;
-pub use raw::{
-    HeadFacts, OwnedRequestHead, Parsed, ParsedRequest, ParsedResponse, RawHead,
-    parse_request_head, parse_response_head,
-};
-pub use server::{Progress, ServerConn, ServerEvent};
-pub use status::{StatusClass, reason_phrase, status_allows_body, status_class};
-pub use write::{BodyPlan, OutgoingBody, Output, ResponseHeadRef};
 
 /// The crate version, as published (`CARGO_PKG_VERSION`).
 ///

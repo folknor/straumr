@@ -9,6 +9,14 @@
 //! Operations are constant time in the secret key and message; the only
 //! data-dependent branching is the rejection sampling of the public matrix
 //! `Â`, which depends solely on the public seed `ρ`.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
+#![allow(
+    clippy::cast_possible_wrap,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
 
 use super::poly::{self, N, Poly};
 use crate::hash::{ExtendableOutput, Shake128, XofReader, shake256};

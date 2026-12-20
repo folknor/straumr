@@ -18,6 +18,10 @@
 //! complemented by deterministic constructors (`from_seeds`,
 //! `encapsulate_deterministic`) and OpenSSL 3.5 byte-compatibility fixtures,
 //! making the algorithm testable against external implementations.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 pub(crate) mod indcpa;
 pub(crate) mod kem;
@@ -232,13 +236,18 @@ impl MlKem768EncapsKey {
         &self,
         rng: &mut R,
     ) -> (MlKem768Ciphertext, [u8; SHARED_SECRET_BYTES]) {
-        let mut m = [0u8; 32];
-        rng.fill_bytes(&mut m);
-        let out = self.encapsulate_deterministic(&m);
-        // `m` (with the public `H(ek)`) fully determines the shared
-        // secret; wipe it before it drops, mirroring `generate`.
-        crate::zeroize::Zeroize::zeroize(&mut m);
-        out
+        self.try_encapsulate(rng)
+            .expect("encapsulation entropy failed")
+    }
+
+    /// Encapsulates or reports the entropy source's error.
+    pub fn try_encapsulate<R: RngCore>(
+        &self,
+        rng: &mut R,
+    ) -> Result<(MlKem768Ciphertext, [u8; SHARED_SECRET_BYTES]), crate::rng::RngError> {
+        let mut m = crate::zeroize::Zeroizing::new([0; 32]);
+        rng.try_fill_bytes(&mut m[..])?;
+        Ok(self.encapsulate_deterministic(&m))
     }
 
     /// Encapsulates with an explicit message `m` (ML-KEM.Encaps_internal).

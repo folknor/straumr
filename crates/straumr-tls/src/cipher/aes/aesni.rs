@@ -116,15 +116,15 @@ pub(super) unsafe fn encrypt_blocks(round_keys: &[u8], nr: usize, blocks: &mut [
             for (j, bj) in b.iter_mut().enumerate() {
                 *bj = _mm_loadu_si128(c.as_ptr().add(j * 16) as *const __m128i);
             }
-            for bj in b.iter_mut() {
+            for bj in &mut b {
                 *bj = _mm_xor_si128(*bj, ks[0]);
             }
             for &k in ks.iter().take(nr).skip(1) {
-                for bj in b.iter_mut() {
+                for bj in &mut b {
                     *bj = _mm_aesenc_si128(*bj, k);
                 }
             }
-            for bj in b.iter_mut() {
+            for bj in &mut b {
                 *bj = _mm_aesenclast_si128(*bj, ks[nr]);
             }
             for (j, &bj) in b.iter().enumerate() {
@@ -165,15 +165,15 @@ pub(super) unsafe fn decrypt_blocks(round_keys: &[u8], nr: usize, blocks: &mut [
             for (j, bj) in b.iter_mut().enumerate() {
                 *bj = _mm_loadu_si128(c.as_ptr().add(j * 16) as *const __m128i);
             }
-            for bj in b.iter_mut() {
+            for bj in &mut b {
                 *bj = _mm_xor_si128(*bj, ks[nr]);
             }
             for r in (1..nr).rev() {
-                for bj in b.iter_mut() {
+                for bj in &mut b {
                     *bj = _mm_aesdec_si128(*bj, ks[r]);
                 }
             }
-            for bj in b.iter_mut() {
+            for bj in &mut b {
                 *bj = _mm_aesdeclast_si128(*bj, ks[0]);
             }
             for (j, &bj) in b.iter().enumerate() {

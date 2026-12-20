@@ -4,6 +4,10 @@
 //!
 //! This is what the TLS and X.509 layers use, where the peer's curve is known
 //! only at parse time.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use super::Error;
 use super::boxed_curve::BoxedCurve;
@@ -16,7 +20,7 @@ const EC_PUBLIC_KEY_OID: &[u64] = &[1, 2, 840, 10045, 2, 1];
 use crate::bignum::BoxedUint;
 use crate::ct::Choice;
 use crate::hash::{Digest, Hmac};
-use crate::rng::{CryptoRng, RngCore};
+use crate::rng::{CryptoRng, RngCore, RngError};
 use crate::zeroize::{Zeroize, Zeroizing};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -124,11 +128,14 @@ pub(super) fn bits2int(data: &[u8], qlen: usize) -> BoxedUint {
 /// roughly `2^-7` on a band of residues. We instead reject any sample `≥ n`
 /// (and zero) and resample - bias collapses to zero.
 ///
-/// Unbounded: every caller is an infallible `generate` constructor with no
-/// error channel, so an RNG that never yields an in-range value (e.g. one
-/// stuck at all zeros) makes it loop forever. With a working RNG a draw is
+/// An RNG that never yields an in-range value (e.g. one stuck at all
+/// zeros) makes this loop forever. With a working RNG a draw is
 /// accepted with probability above 1/2.
-fn random_scalar<R: RngCore>(curve: &BoxedCurve, n: &BoxedUint, rng: &mut R) -> BoxedUint {
+fn random_scalar<R: RngCore>(
+    curve: &BoxedCurve,
+    n: &BoxedUint,
+    rng: &mut R,
+) -> Result<BoxedUint, RngError> {
     let bytes = curve.order_len();
     // Mask the high byte to `n.bit_len()` bits so the draw is uniform over
     // `[0, 2^n.bit_len())` rather than `[0, 2^(8*order_len))` - without this
@@ -141,18 +148,17 @@ fn random_scalar<R: RngCore>(curve: &BoxedCurve, n: &BoxedUint, rng: &mut R) -> 
         (1u8 << high_keep_bits) - 1
     };
     loop {
-        let mut buf = vec![0u8; bytes];
-        rng.fill_bytes(&mut buf);
+        let mut buf = Zeroizing::new(vec![0u8; bytes]);
+        rng.try_fill_bytes(&mut buf)?;
         buf[0] &= high_mask;
         let candidate = BoxedUint::from_be_bytes(&buf);
         // The raw bytes are the secret scalar; don't leave them on the heap.
-        buf.zeroize();
         // Accept iff 1 ≤ candidate < n; non-short-circuiting `&` so the
         // candidate's low limbs don't shape the timing of a rejection. The
         // verdict is public (FIPS 186-5 A.4.2 rejection sampling: only the
         // retry count, independent of the accepted scalar, is observable).
         if in_range(&candidate, n) {
-            return candidate;
+            return Ok(candidate);
         }
     }
 }
@@ -531,10 +537,18 @@ impl BoxedEcdsaPrivateKey {
     /// accepted: an RNG that never yields one (e.g. stuck at all zeros) makes
     /// it loop forever.
     pub fn generate<R: RngCore + CryptoRng>(curve: impl Into<BoxedCurve>, rng: &mut R) -> Self {
+        Self::try_generate(curve, rng).expect("key generation entropy failed")
+    }
+
+    /// Generates a private key or returns the entropy source's error.
+    pub fn try_generate<R: RngCore + CryptoRng>(
+        curve: impl Into<BoxedCurve>,
+        rng: &mut R,
+    ) -> Result<Self, RngError> {
         let curve = curve.into();
         let n = curve.curve().order();
-        let d = random_scalar(&curve, &n, rng);
-        BoxedEcdsaPrivateKey { curve, d }
+        let d = random_scalar(&curve, &n, rng)?;
+        Ok(Self { curve, d })
     }
 
     /// The secret scalar `d` as a big-endian byte string of the curve's
@@ -1059,10 +1073,18 @@ impl BoxedEcdhPrivateKey {
     /// accepted: an RNG that never yields one (e.g. stuck at all zeros) makes
     /// it loop forever.
     pub fn generate<R: RngCore>(curve: impl Into<BoxedCurve>, rng: &mut R) -> Self {
+        Self::try_generate(curve, rng).expect("key generation entropy failed")
+    }
+
+    /// Generates a private key or returns the entropy source's error.
+    pub fn try_generate<R: RngCore>(
+        curve: impl Into<BoxedCurve>,
+        rng: &mut R,
+    ) -> Result<Self, RngError> {
         let curve = curve.into();
         let n = curve.curve().order();
-        let d = random_scalar(&curve, &n, rng);
-        BoxedEcdhPrivateKey { curve, d }
+        let d = random_scalar(&curve, &n, rng)?;
+        Ok(Self { curve, d })
     }
 
     /// Creates an ECDH private key from a big-endian scalar on `curve`.

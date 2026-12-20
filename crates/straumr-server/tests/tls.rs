@@ -3,7 +3,7 @@
 use std::{
     io::{self, ErrorKind, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::mpsc,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -642,8 +642,13 @@ fn websocket_over_a_blocking_stream() {
     assert_eq!(ws.get_mut().read(&mut [0; 8]).unwrap(), 0);
 }
 
-fn pem_file(name: &str, id: &Identity) -> String {
-    let path = format!("{}/{name}.pem", env!("CARGO_TARGET_TMPDIR"));
+fn pem_file(scratch: &straumr_test_support::Scratch, name: &str, id: &Identity) -> String {
+    let path = scratch
+        .path()
+        .join(format!("{name}.pem"))
+        .into_os_string()
+        .into_string()
+        .unwrap();
     std::fs::write(&path, id.certificate_pem()).unwrap();
     path
 }
@@ -652,10 +657,11 @@ fn pem_file(name: &str, id: &Identity) -> String {
 fn openssl_s_client() {
     for kind in ALL {
         let id = identity();
-        let ca = pem_file(&format!("s-client-{kind:?}"), &id);
+        let scratch = straumr_test_support::Scratch::new("server-ca");
+        let ca = pem_file(&scratch, &format!("s-client-{kind:?}"), &id);
         let server = start(kind, Acceptor::new(id).unwrap(), TIME, 8);
         let run = |version: &str, alpn: &str, input: &[u8]| {
-            let mut child = Command::new("openssl")
+            let mut child = straumr_test_support::require_peer("openssl")
                 .args(["s_client", "-connect", &server.addr.to_string()])
                 .args(["-CAfile", &ca, "-verify_return_error"])
                 .args(["-servername", "localhost", "-verify_hostname", "localhost"])
@@ -692,7 +698,8 @@ fn openssl_s_client() {
 fn node_https() {
     for kind in ALL {
         let id = identity();
-        let ca = pem_file(&format!("node-{kind:?}"), &id);
+        let scratch = straumr_test_support::Scratch::new("server-ca");
+        let ca = pem_file(&scratch, &format!("node-{kind:?}"), &id);
         let server = start(kind, Acceptor::new(id).unwrap(), TIME, 8);
         let script = r#"
 const https = require('https');
@@ -708,7 +715,7 @@ const get = () => new Promise((ok, fail) => https.get(
   process.stdout.write(b[0]);
   agent.destroy();
 })().catch(e => { console.error(e); process.exit(1); });"#;
-        let out = Command::new("node")
+        let out = straumr_test_support::require_peer("node")
             .args(["-e", script, &server.addr.port().to_string(), &ca])
             .output()
             .unwrap();
@@ -722,24 +729,29 @@ const get = () => new Promise((ok, fail) => https.get(
 #[test]
 fn identities_and_configuration() {
     let openssl = |args: &[&str]| {
-        let out = Command::new("openssl").args(args).output().unwrap();
+        let out = straumr_test_support::require_peer("openssl")
+            .args(args)
+            .output()
+            .unwrap();
         assert!(out.status.success(), "{out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
-    let path = format!("{}/identity-key.pem", env!("CARGO_TARGET_TMPDIR"));
+    let scratch = straumr_test_support::Scratch::new("server-identity");
+    let path = scratch.path().join("identity-key.pem");
+    let path = path.to_str().unwrap();
     for kind in ["P-256", "rsa:2048", "ed25519"] {
         let mut args = vec!["req", "-x509", "-nodes", "-subj", "/CN=localhost"];
-        args.extend(["-addext", "subjectAltName=DNS:localhost", "-keyout", &path]);
+        args.extend(["-addext", "subjectAltName=DNS:localhost", "-keyout", path]);
         match kind {
             "P-256" => args.extend(["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256"]),
             other => args.extend(["-newkey", other]),
         }
         let cert = openssl(&args);
-        let pkcs8 = std::fs::read_to_string(&path).unwrap();
+        let pkcs8 = std::fs::read_to_string(path).unwrap();
         let mut forms = vec![pkcs8];
         if kind != "ed25519" {
             let tool = if kind == "P-256" { "ec" } else { "rsa" };
-            let mut args = vec![tool, "-in", &path];
+            let mut args = vec![tool, "-in", path];
             if tool == "rsa" {
                 args.push("-traditional");
             }

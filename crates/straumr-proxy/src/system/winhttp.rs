@@ -69,7 +69,7 @@ pub(super) fn read() -> Result<Option<SystemSettings>> {
         // SAFETY: reads the error the call above left on this thread.
         return match unsafe { GetLastError() } {
             ERROR_FILE_NOT_FOUND => Ok(None),
-            _ => Err(Error::Invalid("system proxy settings")),
+            code => Err(Error::WinHttpSettings(code)),
         };
     }
     // SAFETY: success hands over three strings, each possibly null.

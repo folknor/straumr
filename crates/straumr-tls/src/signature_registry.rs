@@ -1,7 +1,7 @@
 //! A registry of digital-signature algorithms, and a whitelist policy
 //! controlling which algorithms a verifier accepts.
 //!
-//! `purecrypto`'s X.509 chain validation and TLS 1.3 `CertificateVerify` paths
+//! `straumr-tls`'s X.509 chain validation and TLS 1.3 `CertificateVerify` paths
 //! used to each carry a hand-rolled `match` on the algorithm identifier (an
 //! OID for X.509, a `SignatureScheme` code point for TLS). The two switches
 //! duplicated dispatch logic and only handled the subset they were wired for.
@@ -48,7 +48,7 @@ use crate::x509::Error;
 // `x509::Error` and the per-primitive impls re-use the SPKI parsers in
 // `src/x509/pubkey.rs`. Without `x509`, none of these types exist.
 
-/// A signature algorithm purecrypto can verify.
+/// A signature algorithm straumr-tls can verify.
 ///
 /// Implementors are zero-sized types in `src/{rsa,ec,mldsa,slhdsa}/registry.rs`
 /// that delegate to the primitive's existing `verify` method after parsing the
@@ -165,7 +165,7 @@ pub trait SignatureAlgorithm: Sync + 'static {
     }
 }
 
-/// All signature algorithms purecrypto knows. Lookups are linear; the slice
+/// All signature algorithms straumr-tls knows. Lookups are linear; the slice
 /// is small so this is cheap.
 pub static ALGORITHMS: &[&'static dyn SignatureAlgorithm] = &[
     // Legacy SHA-1 / RSA - opt-in only.

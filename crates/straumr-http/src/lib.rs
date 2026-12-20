@@ -1,4 +1,4 @@
-#![cfg_attr(feature="client", doc = include_str!("../README.md"))]
+#![cfg_attr(feature = "high-level-client", doc = include_str!("../README.md"))]
 #![forbid(unsafe_code)]
 extern crate alloc;
 pub mod h1;
@@ -10,39 +10,39 @@ pub use socket::Driver;
 pub use straumr_tls;
 pub use tls::{TlsPolicy, TlsStream};
 
-#[cfg(feature = "client")]
+#[cfg(feature = "high-level-client")]
 mod body;
-#[cfg(feature = "client")]
+#[cfg(feature = "high-level-client")]
 mod client;
-#[cfg(feature = "client")]
+#[cfg(feature = "high-level-client")]
 mod decode;
-#[cfg(feature = "client")]
+#[cfg(feature = "high-level-client")]
 pub mod resume;
-#[cfg(feature = "client")]
+#[cfg(feature = "high-level-client")]
 mod session;
-#[cfg(feature = "client")]
+#[cfg(feature = "high-level-client")]
 mod transport;
-#[cfg(feature = "client")]
+#[cfg(feature = "high-level-client")]
 pub use body::{Body, Multipart};
-#[cfg(feature = "client")]
+#[cfg(feature = "high-level-client")]
 pub use bytes::Bytes;
-#[cfg(feature = "client")]
+#[cfg(feature = "high-level-client")]
 pub use client::{BlockingClient, BlockingResponse, Client, Config, Redirect, Response};
-#[cfg(feature = "client")]
+#[cfg(feature = "high-level-client")]
 pub use http::{self, HeaderMap, Method, StatusCode};
-#[cfg(all(feature = "client", unix))]
+#[cfg(all(feature = "high-level-client", unix))]
 pub use transport::Unix;
-#[cfg(feature = "client")]
+#[cfg(feature = "high-level-client")]
 pub use transport::{
     Connect, Connector, Direct, Duplex, ForwardProxy, Protocol, Target, Tcp, Transport,
 };
-#[cfg(feature = "client")]
+#[cfg(feature = "high-level-client")]
 pub use url::Url;
-#[cfg(feature = "client")]
+#[cfg(feature = "high-level-client")]
 mod request;
-#[cfg(feature = "client")]
+#[cfg(feature = "high-level-client")]
 pub use request::*;
-#[cfg(feature = "client")]
+#[cfg(feature = "high-level-client")]
 use {
     http::header::*,
     serde::Serialize,
@@ -51,3 +51,6 @@ use {
         time::{Duration, Instant},
     },
 };
+
+mod clock;
+pub use clock::{Clock, SystemClock};

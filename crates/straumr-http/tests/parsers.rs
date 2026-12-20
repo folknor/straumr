@@ -57,7 +57,7 @@ proptest! {
         let _ = h1::parse_request_head(&payload,&limits,&mut scratch);
         let _ = h1::parse_response_head(&payload,&limits,h1::Method::Get,&mut scratch);
     }
-    #[cfg(feature="client")]
+    #[cfg(feature = "high-level-client")]
     #[test]
     fn application_headers(text in "[ -~]{0,128}", n in any::<u64>()) {
         use straumr_http::{Request,HeaderMap,retry_after,resume};

@@ -19,7 +19,7 @@ impl RootCertStore {
             .clone()
     }
 
-    /// The installed Linux system store alone, without bundled roots.
+    /// The installed system trust store, without bundled roots.
     #[cfg(any(feature = "native-roots", feature = "system-trust"))]
     pub fn native() -> std::io::Result<Self> {
         let mut roots = Self::new();
@@ -286,7 +286,7 @@ mod native {
                 path: path.to_path_buf(),
                 index,
                 reason: reason.to_string(),
-            })
+            });
         };
         let mut loaded = 0;
         let mut add = |der: Vec<u8>| -> Result<(), crate::tls::Error> {
@@ -364,15 +364,6 @@ mod native {
             crate::der::pem_encode("CERTIFICATE", cert.to_der())
         }
 
-        fn scratch(name: &str) -> PathBuf {
-            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/test-native-roots")
-                .join(name);
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            dir
-        }
-
         #[test]
         fn hashed_names() {
             assert!(hashed("5ad8a5d6.0"));
@@ -387,7 +378,8 @@ mod native {
         /// bundle in the hashed directory is not read.
         #[test]
         fn skips_and_reports() {
-            let dir = scratch("skips");
+            let dir = straumr_test_support::Scratch::new("skips");
+            let dir = dir.path();
             let good = pem();
             let other = pem();
             let bundle = dir.join("bundle.pem");
@@ -429,9 +421,9 @@ mod native {
         /// A named file that is missing is reported, not silently passed.
         #[test]
         fn named_file_missing() {
-            let dir = scratch("named");
+            let dir = straumr_test_support::Scratch::new("named");
             let sources = Sources {
-                files: alloc::vec![dir.join("absent.pem")],
+                files: alloc::vec![dir.path().join("absent.pem")],
                 first_file_only: false,
                 dirs: Vec::new(),
             };

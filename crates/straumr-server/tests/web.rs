@@ -357,19 +357,14 @@ fn validators_before_ranges() {
 #[test]
 fn disk_variants_and_traversal() {
     use files::*;
-    let root = format!("test-tree-{}", std::process::id());
+    let scratch = straumr_test_support::Scratch::new("web");
+    let root = scratch.path().join("public");
     std::fs::create_dir(&root).unwrap();
-    struct Clean(String);
-    impl Drop for Clean {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap()
-        }
-    }
-    let _clean = Clean(root.clone());
-    std::fs::write(format!("{root}/a"), b"original").unwrap();
-    std::fs::write(format!("{root}/a.br"), b"brotli").unwrap();
-    std::os::unix::fs::symlink("..", format!("{root}/link")).unwrap();
-    std::os::unix::fs::symlink("../Cargo.toml", format!("{root}/a.gz")).unwrap();
+    std::fs::write(scratch.path().join("Cargo.toml"), b"private").unwrap();
+    std::fs::write(root.join("a"), b"original").unwrap();
+    std::fs::write(root.join("a.br"), b"brotli").unwrap();
+    std::os::unix::fs::symlink("..", root.join("link")).unwrap();
+    std::os::unix::fs::symlink("../Cargo.toml", root.join("a.gz")).unwrap();
     let dir = Directory::open(&root).unwrap();
     for path in [
         "..",
@@ -420,10 +415,7 @@ fn disk_variants_and_traversal() {
 #[cfg(feature = "compression")]
 #[test]
 fn independent_codecs() {
-    use std::{
-        io::Write,
-        process::{Command, Stdio},
-    };
+    use std::{io::Write, process::Stdio};
     for (coding, tool) in [("gzip", "gzip"), ("zstd", "zstd")] {
         let h = head(&format!("Accept-Encoding: {coding}\r\n"));
         let data = b"abcdefghijk".repeat(100000);
@@ -440,7 +432,7 @@ fn independent_codecs() {
         );
         block_on(reply.into_reader().read_to_end(&mut out)).unwrap();
         assert!(out.len() < data.len() / 10);
-        let mut cmd = Command::new(tool)
+        let mut cmd = straumr_test_support::require_peer(tool)
             .arg("-dc")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

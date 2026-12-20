@@ -266,7 +266,10 @@ fn independent_collection_cap_and_bare_errors() {
 
 #[test]
 fn empty_policy_closes_on_partial_timeout_and_tiny_heads_still_detect_h2() {
-    for input in [b"GET /".as_slice(), crate::preface::H2_PREFACE] {
+    for input in [
+        b"GET /".as_slice(),
+        straumr_http_core::H2_PREFACE.as_slice(),
+    ] {
         let now = Cell::new(Instant::now());
         let mut stream = Script::new(&now, input);
         stream.read_size = 1;

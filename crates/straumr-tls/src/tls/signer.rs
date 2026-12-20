@@ -23,10 +23,7 @@
 //! [`AsyncFd`](https://docs.rs/tokio/latest/tokio/io/unix/struct.AsyncFd.html)
 //! for an async one. In-process keys never go [`Pending`] and so never block.
 //!
-//! This whole module is `#[cfg(all())]`: [`Readiness`] wraps an OS
-//! file descriptor, and the crate confines all descriptor use behind `std`
-//! (mirroring [`crate::rng`] and [`super::keylog`]) so the `no_std` core keeps
-//! building on bare targets.
+//! On Unix, [`Readiness`] wraps an OS file descriptor.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -48,7 +45,6 @@ use super::error::Error;
 /// `start_sign`. In-process keys can be obtained from a
 /// [`SigningKey`](super::config::SigningKey) via
 /// [`LocalSigner`].
-#[cfg_attr(not(all()), doc = "", doc = "[`LocalSigner`]: crate#no_std")]
 pub trait HandshakeSigner: Send + Sync {
     /// The IANA `SignatureScheme` code points (RFC 8446 §4.2.3) this key can
     /// produce, most-preferred first. Advertised to the peer; the engine
@@ -61,6 +57,17 @@ pub trait HandshakeSigner: Send + Sync {
     /// already framed them. Returns a non-blocking [`SignOp`] driving the work.
     fn start_sign(&self, scheme: u16, message: &[u8]) -> Result<Box<dyn SignOp>, Error>;
 
+    /// Begins signing with access to the connection's entropy source.
+    /// Device signers can use their own source through `start_sign`.
+    fn start_sign_with_entropy(
+        &self,
+        scheme: u16,
+        message: &[u8],
+        _entropy: &dyn super::EntropySource,
+    ) -> Result<Box<dyn SignOp>, Error> {
+        self.start_sign(scheme, message)
+    }
+
     /// The DER `SubjectPublicKeyInfo` of the public half of this key, when the
     /// signer can produce it.
     ///
@@ -72,7 +79,6 @@ pub trait HandshakeSigner: Send + Sync {
     /// skips the check - a device driver that can read the public key back
     /// (PKCS#11 `CKA_PUBLIC_KEY_INFO`, a TPM `ReadPublic`) should override it.
     /// [`LocalSigner`] always returns it.
-    #[cfg_attr(not(all()), doc = "", doc = "[`LocalSigner`]: crate#no_std")]
     fn public_key_spki(&self) -> Option<Vec<u8>> {
         None
     }
@@ -185,8 +191,7 @@ impl Readiness {
 
 // The std fd traits are the async integration seam: an `AsyncFd`/`SourceFd`
 // takes the `Readiness` token directly, so the caller registers readiness with
-// its reactor without ever learning what device is behind the fd. `std` only
-// (the module is `#[cfg(all())]`), unix only (fds).
+// its reactor without learning what device is behind the file descriptor.
 #[cfg(unix)]
 impl std::os::fd::AsRawFd for Readiness {
     fn as_raw_fd(&self) -> std::os::fd::RawFd {
@@ -259,15 +264,7 @@ mod sys {
 /// on the first [`resume`](SignOp::resume) - it never blocks and exposes no
 /// [`Readiness`].
 ///
-/// Note: RSA-PSS / ML-DSA salts here come from the platform
-/// [`OsRng`](crate::rng::OsRng), independent of any
-/// [`EntropySource`](super::EntropySource) on the `Config`. Callers needing the
-/// config RNG for in-process signing should use
-/// [`ConfigBuilder::identity`](super::ConfigBuilder::identity) instead.
-///
-/// `std` only: it draws salts from [`OsRng`](crate::rng::OsRng). A `no_std`
-/// caller implements [`HandshakeSigner`] for its own (device or in-process) key
-/// directly.
+/// A connection supplies its configured entropy for RSA-PSS salts.
 pub struct LocalSigner {
     key: SigningKey,
 }
@@ -307,6 +304,26 @@ impl HandshakeSigner for LocalSigner {
     }
 
     fn start_sign(&self, scheme: u16, message: &[u8]) -> Result<Box<dyn SignOp>, Error> {
+        self.start_sign_with_entropy(scheme, message, &crate::rng::OsRng)
+    }
+
+    fn start_sign_with_entropy(
+        &self,
+        scheme: u16,
+        message: &[u8],
+        entropy: &dyn super::EntropySource,
+    ) -> Result<Box<dyn SignOp>, Error> {
+        struct Source<'a>(&'a dyn super::EntropySource);
+        impl crate::rng::RngCore for Source<'_> {
+            fn fill_bytes(&mut self, dest: &mut [u8]) {
+                self.0.fill(dest);
+            }
+
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
+                self.0.try_fill(dest)
+            }
+        }
+        let mut rng = Source(entropy);
         // Sign eagerly; the op is immediately Done.
         let sig = match &self.key {
             // The negotiated scheme picks the PSS digest.
@@ -314,19 +331,14 @@ impl HandshakeSigner for LocalSigner {
                 k,
                 super::codec::SignatureScheme(scheme),
                 message,
-                &mut crate::rng::OsRng,
+                &mut rng,
             )?,
             // Every other key fixes its own scheme (already what `schemes()`
             // advertised and what the engine negotiated), so `scheme` is
             // informational.
             _ => {
                 let server_key = self.key.to_server_key_13();
-                super::crypto::sign_certificate_verify(
-                    &server_key,
-                    message,
-                    &mut crate::rng::OsRng,
-                )?
-                .1
+                super::crypto::sign_certificate_verify(&server_key, message, &mut rng)?.1
             }
         };
         Ok(Box::new(ReadySignOp { sig: Some(sig) }))

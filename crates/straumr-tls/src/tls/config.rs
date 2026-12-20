@@ -181,10 +181,40 @@ pub(crate) enum ServerAuth {
     Platform(Arc<dyn CertificateVerifier>),
 }
 
+/// Supplies TLS certificate, ticket and replay-window timestamps.
+/// Share the same clock among connections sharing a replay window.
+pub trait Clock: Send + Sync {
+    /// Seconds since the Unix epoch, or `None` if wall time is unavailable.
+    fn unix_seconds(&self) -> Option<u64>;
+
+    /// A monotonically advancing timestamp for replay-window expiry.
+    fn monotonic(&self) -> std::time::Instant;
+}
+
+/// The operating system's wall and monotonic clocks.
+#[derive(Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn unix_seconds(&self) -> Option<u64> {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|duration| duration.as_secs())
+    }
+
+    fn monotonic(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
+}
+
 /// Configuration for TLS 1.2 and TLS 1.3. Use [Config::builder] to configure a peer.
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct Config {
+    /// Clock for built-in certificate verification, tickets and replay expiry.
+    /// Platform verifiers may apply the platform's own time policy.
+    pub clock: Arc<dyn Clock>,
     // ---- Protocol versions ----
     /// Lowest version this endpoint is willing to negotiate.
     pub min_version: ProtocolVersion,
@@ -216,11 +246,10 @@ pub struct Config {
     /// Required for client role.
     pub server_name: Option<String>,
     pub(crate) server_auth: ServerAuth,
-    /// Clock used for cert validity (`notBefore`/`notAfter`). Applies to the
-    /// server certificate the client verifies AND to the client certificate a
-    /// server verifies under mTLS. `None` = system clock under `std`.
+    /// Optional fixed time for built-in certificate validity checks
+    /// (`notBefore`/`notAfter`), including mTLS. Otherwise use [`Self::clock`].
     ///
-    /// Ticket lifetimes always use the live system clock.
+    /// Ticket lifetimes always use [`Self::clock`].
     pub verification_time: Option<Time>,
 
     // ---- Server-side ----
@@ -385,22 +414,9 @@ pub struct Config {
     /// hedging, session-ticket nonces). Shared (`Arc`) across every
     /// connection built from this `Config`.
     ///
-    /// There is no implicit default: `None` makes
-    /// [`Connection::client`](super::Connection::client) /
-    /// [`server`](super::Connection::server) fail with
-    /// [`Error::MissingEntropySource`](super::Error::MissingEntropySource),
-    /// because the sans-I/O engine takes entropy as an input. Under `std`,
-    /// [`ConfigBuilder::os_rng`][os_rng] installs the platform
-    /// [`OsRng`][crate::rng::OsRng] in one call; supply your own
-    /// [`EntropySource`] through [`ConfigBuilder::rng`] to route entropy
-    /// through a hardware device (TPM/HSM).
-    #[cfg_attr(all(), doc = "", doc = "[os_rng]: ConfigBuilder::os_rng")]
-    #[cfg_attr(
-        not(all()),
-        doc = "",
-        doc = "[crate::rng::OsRng]: crate#no_std",
-        doc = "[os_rng]: crate#no_std"
-    )]
+    /// Defaults to the platform entropy source where available. Install a
+    /// caller-owned source with [`ConfigBuilder::rng`]. A missing source
+    /// causes [`super::Error::MissingEntropySource`] at construction.
     pub rng: Option<Arc<dyn EntropySource>>,
 
     /// Transparent pluggable private key (TPM/HSM or in-process), installed via
@@ -554,19 +570,19 @@ pub struct PeerCertificates<'a> {
 /// Implementations MUST be cryptographically secure - the bytes seed keys,
 /// nonces, and signature salts. `fill` takes `&self` (not `&mut self`) so one
 /// source can be shared across connections behind an `Arc`; the implementation
-/// owns any interior synchronization. It must fill the whole buffer or abort:
-/// there is no short-read or error return, matching [`OsRng`][crate::rng::OsRng].
-#[cfg_attr(not(all()), doc = "", doc = "[crate::rng::OsRng]: crate#no_std")]
+/// owns any interior synchronization. A successful draw fills the entire buffer.
 pub trait EntropySource: Send + Sync {
     /// Fills `dest` entirely with cryptographically secure random bytes.
     fn fill(&self, dest: &mut [u8]);
+
+    /// Fills the whole buffer or reports failure.
+    fn try_fill(&self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
+        self.fill(dest);
+        Ok(())
+    }
 }
 
-/// The platform [`OsRng`](crate::rng::OsRng) as an [`EntropySource`], so a
-/// `std` caller can opt into OS entropy explicitly with
-/// `.rng(alloc::sync::Arc::new(OsRng))`. There is no implicit default: a
-/// sans-I/O engine takes entropy as an input, so the source is always chosen
-/// by the caller.
+/// Adapts the platform RNG for shared use by endpoints.
 #[cfg(any(unix, windows, // wasm: matches the targets for which `rng::OsRng` is defined.
         all(target_arch = "wasm32", target_os = "unknown")))]
 impl EntropySource for crate::rng::OsRng {
@@ -575,6 +591,11 @@ impl EntropySource for crate::rng::OsRng {
         // `OsRng` is a stateless ZST; a fresh value is equivalent.
         let mut r = crate::rng::OsRng;
         r.fill_bytes(dest);
+    }
+
+    fn try_fill(&self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
+        use crate::rng::RngCore;
+        crate::rng::OsRng.try_fill_bytes(dest)
     }
 }
 
@@ -589,6 +610,7 @@ impl Default for Config {
             signature_policy: SignaturePolicy::modern(),
             server_name: None,
             server_auth: ServerAuth::Builtin,
+            clock: Arc::new(SystemClock),
             verification_time: None,
             client_auth: None,
             stapled_crl: None,
@@ -610,6 +632,9 @@ impl Default for Config {
             expected_client_raw_public_keys: Vec::new(),
             preferred_key_exchange_group: None,
             key_log: None,
+            #[cfg(any(unix, windows, all(target_arch = "wasm32", target_os = "unknown")))]
+            rng: Some(Arc::new(crate::rng::OsRng)),
+            #[cfg(not(any(unix, windows, all(target_arch = "wasm32", target_os = "unknown"))))]
             rng: None,
             signer: None,
             resumption: None,
@@ -692,6 +717,12 @@ pub struct ConfigBuilder {
 }
 
 impl ConfigBuilder {
+    /// Supplies the clock used for certificate validity and resumption.
+    pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.inner.clock = clock;
+        self
+    }
+
     /// Lowest version this endpoint will negotiate.
     pub fn min_version(mut self, v: ProtocolVersion) -> Self {
         self.inner.min_version = v;
@@ -717,7 +748,6 @@ impl ConfigBuilder {
     /// Routes all of this endpoint's randomness through `source` (e.g. a
     /// TPM/HSM RNG) instead of the platform [`OsRng`][crate::rng::OsRng]. See
     /// [`Config::rng`] / [`EntropySource`].
-    #[cfg_attr(not(all()), doc = "", doc = "[crate::rng::OsRng]: crate#no_std")]
     pub fn rng(mut self, source: Arc<dyn EntropySource>) -> Self {
         self.inner.rng = Some(source);
         self
@@ -725,10 +755,7 @@ impl ConfigBuilder {
     /// Uses the platform [`OsRng`](crate::rng::OsRng) as this endpoint's
     /// entropy source: shorthand for `.rng(Arc::new(OsRng))`.
     ///
-    /// The engine never picks an RNG on its own (see [`Config::rng`]); this
-    /// is the explicit opt-in for the common case. Only available where
-    /// `OsRng` is (`std` on a platform with an OS entropy source), so a
-    /// `no_std` build keeps requiring [`rng`](Self::rng).
+    /// Available on targets with an operating-system entropy source.
     #[cfg(any(unix, windows, all(target_arch = "wasm32", target_os = "unknown")))]
     pub fn os_rng(self) -> Self {
         self.rng(Arc::new(crate::rng::OsRng))
@@ -778,7 +805,6 @@ impl ConfigBuilder {
     ///
     /// Performs no key/certificate consistency check; see
     /// [`try_private_key`](Self::try_private_key).
-    #[cfg_attr(not(all()), doc = "", doc = "[super::LocalSigner]: crate#no_std")]
     pub fn private_key(
         mut self,
         chain: Vec<Vec<u8>>,
@@ -957,7 +983,6 @@ impl ConfigBuilder {
     /// clock a `no_std` server has - the TLS 1.3 and DTLS 1.3 servers
     /// neither advertise nor accept early data, replay window or not: every
     /// 0-RTT flight falls back to the 1-RTT handshake.
-    #[cfg_attr(not(all()), doc = "", doc = "[`Self::replay_window`]: crate#no_std")]
     pub fn max_early_data(mut self, max: u32) -> Self {
         self.inner.max_early_data_size = max;
         self
@@ -1088,7 +1113,6 @@ impl ConfigBuilder {
     /// secret as the engine derives it. The format is NSS
     /// `SSLKEYLOGFILE`. Use [`super::WriterKeyLog`] for a ready-made
     /// implementation over any `std::io::Write`.
-    #[cfg_attr(not(all()), doc = "", doc = "[`super::WriterKeyLog`]: crate#no_std")]
     pub fn key_log(mut self, sink: Arc<dyn KeyLog>) -> Self {
         self.inner.key_log = Some(sink);
         self

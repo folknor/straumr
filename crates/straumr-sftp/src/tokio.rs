@@ -22,7 +22,7 @@ use ::tokio::time::{Sleep, sleep_until};
 
 use crate::api::shared_methods;
 use crate::client::Client;
-use crate::error::{Error, Failure, Result};
+use crate::error::{Error, Failure, PipeFailure, Result};
 use crate::session::Session;
 use crate::ssh::{SshConfig, Tail, classify};
 use crate::transport::{Sink, Source, Transport};
@@ -37,6 +37,7 @@ struct Process {
 }
 
 struct Pipes {
+    clock: fn() -> Instant,
     /// Both are dropped when the session ends, which closes them.
     read: Option<Pin<Box<dyn AsyncRead + Send>>>,
     write: Option<Pin<Box<dyn AsyncWrite + Send>>>,
@@ -48,6 +49,7 @@ struct Pipes {
     reported: u64,
     unflushed: bool,
     write_failed: bool,
+    failure: Option<PipeFailure>,
 }
 
 impl Pipes {
@@ -66,11 +68,20 @@ impl Pipes {
                 }
                 // Replies to earlier requests may still come, and then the end
                 // of the other pipe.
-                _ => self.write_failed = true,
+                Err(error) => {
+                    self.failure
+                        .get_or_insert(PipeFailure::new("writing SFTP input", &error));
+                    self.write_failed = true;
+                }
+                Ok(_) => self.write_failed = true,
             }
         }
         if self.unflushed && !self.write_failed {
-            self.write_failed = ready!(write.as_mut().poll_flush(cx)).is_err();
+            if let Err(error) = ready!(write.as_mut().poll_flush(cx)) {
+                self.failure
+                    .get_or_insert(PipeFailure::new("flushing SFTP input", &error));
+                self.write_failed = true;
+            }
             self.unflushed = false;
         }
         Poll::Ready(())
@@ -84,9 +95,13 @@ impl Transport for Pipes {
         session: &mut Session,
         deadline: Instant,
     ) -> Poll<Result<()>> {
-        if Instant::now() >= deadline {
+        if (self.clock)() >= deadline {
             return Poll::Ready(Err(Error::TimedOut("")));
         }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the write side's progress is read from `written`, not from this poll"
+        )]
         let _ = self.poll_output(cx, session);
         let wrote = std::mem::replace(&mut self.reported, self.written) != self.written;
         let Some(read) = &mut self.read else {
@@ -97,7 +112,12 @@ impl Transport for Pipes {
             Poll::Ready(Ok(())) if !buf.filled().is_empty() => {
                 return Poll::Ready(session.receive(buf.filled()));
             }
-            Poll::Ready(_) => return Poll::Ready(Err(Error::Closed(Failure::default()))),
+            Poll::Ready(Err(error)) => {
+                self.failure
+                    .get_or_insert(PipeFailure::new("reading SFTP output", &error));
+                return Poll::Ready(Err(Error::Closed(Failure::default())));
+            }
+            Poll::Ready(Ok(())) => return Poll::Ready(Err(Error::Closed(Failure::default()))),
             Poll::Pending => {}
         }
         if wrote {
@@ -108,6 +128,10 @@ impl Transport for Pipes {
     }
 
     fn pump(&mut self, cx: &mut Context<'_>, session: &mut Session) -> Result<()> {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the write side's progress is read from `written`, not from this poll"
+        )]
         let _ = self.poll_output(cx, session);
         // Ends soon: there are only so many replies to wait for, and one too
         // many is an error.
@@ -115,7 +139,20 @@ impl Transport for Pipes {
             let mut buf = ReadBuf::new(&mut self.buf);
             match read.as_mut().poll_read(cx, &mut buf) {
                 Poll::Ready(Ok(())) if !buf.filled().is_empty() => session.receive(buf.filled())?,
-                Poll::Ready(_) => return Err(Error::Closed(Failure::default())),
+                Poll::Ready(Err(error)) => {
+                    self.failure
+                        .get_or_insert(PipeFailure::new("reading SFTP output", &error));
+                    return Err(Error::Closed(Failure {
+                        io: self.failure,
+                        ..Failure::default()
+                    }));
+                }
+                Poll::Ready(Ok(())) => {
+                    return Err(Error::Closed(Failure {
+                        io: self.failure,
+                        ..Failure::default()
+                    }));
+                }
                 Poll::Pending => break,
             }
         }
@@ -123,7 +160,7 @@ impl Transport for Pipes {
     }
 
     fn poll_deadline(&mut self, cx: &mut Context<'_>, deadline: Instant) -> Poll<()> {
-        if Instant::now() >= deadline {
+        if (self.clock)() >= deadline {
             return Poll::Ready(());
         }
         let deadline = deadline.into();
@@ -143,10 +180,18 @@ impl Transport for Pipes {
     fn poll_failure(&mut self, cx: &mut Context<'_>, deadline: Instant) -> Poll<Failure> {
         let late = self.poll_deadline(cx, deadline).is_ready();
         let Some(process) = &mut self.process else {
-            return Poll::Ready(Failure::default());
+            return Poll::Ready(Failure {
+                io: self.failure,
+                ..Failure::default()
+            });
         };
         let exit = match std::pin::pin!(process.child.wait()).poll(cx) {
-            Poll::Ready(exit) => exit.ok().map(|exit| exit.to_string().into()),
+            Poll::Ready(Ok(exit)) => Some(exit.to_string().into()),
+            Poll::Ready(Err(error)) => {
+                self.failure
+                    .get_or_insert(PipeFailure::new("waiting for ssh", &error));
+                None
+            }
             Poll::Pending if late => None,
             Poll::Pending => return Poll::Pending,
         };
@@ -155,7 +200,9 @@ impl Transport for Pipes {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if tail.ended || late {
-            return Poll::Ready(tail.failure(exit));
+            let mut failure = tail.failure(exit);
+            failure.io = self.failure;
+            return Poll::Ready(failure);
         }
         tail.waker = Some(cx.waker().clone());
         Poll::Pending
@@ -179,11 +226,11 @@ impl Transport for Pipes {
         }
         ready!(self.poll_output(cx, session));
         if let Some(write) = &mut self.write {
-            let _ = ready!(write.as_mut().poll_shutdown(cx));
+            drop(ready!(write.as_mut().poll_shutdown(cx)));
             self.write = None;
         }
         if let Some(process) = &mut self.process {
-            let _ = ready!(std::pin::pin!(process.child.wait()).poll(cx));
+            drop(ready!(std::pin::pin!(process.child.wait()).poll(cx)));
         }
         Poll::Ready(())
     }
@@ -193,7 +240,12 @@ impl Transport for Pipes {
         self.write = None;
         if let Some(process) = &mut self.process {
             // Tokio reaps a killed child that is dropped.
-            let _ = process.child.start_kill();
+            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopRequested);
+            if let Err(error) = process.child.start_kill() {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopFailed {
+                    kind: error.kind()
+                });
+            }
         }
     }
 }
@@ -233,6 +285,16 @@ pub struct Sftp {
 }
 
 impl Sftp {
+    /// Supplies cryptographically secure bytes for unique atomic-upload names.
+    #[must_use]
+    pub fn with_entropy(
+        mut self,
+        fill: impl Fn(&mut [u8]) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.client.entropy = Box::new(fill);
+        self
+    }
+
     /// Connect with `ssh` and the default options.
     pub async fn connect(config: &SshConfig) -> Result<Self> {
         Self::connect_with(config, SessionOptions::default()).await
@@ -240,7 +302,7 @@ impl Sftp {
 
     /// Connect with `ssh`.
     pub async fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
-        let started = Instant::now();
+        let started = (options.clock)();
         let command = config.command(options.connect_timeout)?;
         Self::from_process(command, options, true, started).await
     }
@@ -248,7 +310,8 @@ impl Sftp {
     /// Run `command` and speak SFTP over its standard input and output, as
     /// with a local `sftp-server`.
     pub async fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
-        Self::from_process(command, options, false, Instant::now()).await
+        let started = (options.clock)();
+        Self::from_process(command, options, false, started).await
     }
 
     async fn from_process(
@@ -280,7 +343,13 @@ impl Sftp {
         ::tokio::spawn(async move {
             let mut buf = [0; 4096];
             loop {
-                let count = stderr.read(&mut buf).await.unwrap_or(0);
+                let count = stderr.read(&mut buf).await.unwrap_or_else(|error| {
+                    straumr_diagnostics::report!(straumr_diagnostics::Event::SftpReadFailed {
+                        stderr: true,
+                        kind: error.kind(),
+                    });
+                    0
+                });
                 let mut tail = tail.lock().unwrap_or_else(PoisonError::into_inner);
                 tail.push(&buf[..count]);
                 tail.ended = count == 0;
@@ -309,7 +378,7 @@ impl Sftp {
         write: impl AsyncWrite + Send + 'static,
         options: SessionOptions,
     ) -> Result<Self> {
-        let started = Instant::now();
+        let started = (options.clock)();
         Self::start(Box::pin(read), Box::pin(write), None, options, started).await
     }
 
@@ -321,6 +390,7 @@ impl Sftp {
         started: Instant,
     ) -> Result<Self> {
         let pipes = Pipes {
+            clock: options.clock,
             read: Some(read),
             write: Some(write),
             process,
@@ -330,6 +400,7 @@ impl Sftp {
             reported: 0,
             unflushed: false,
             write_failed: false,
+            failure: None,
         };
         let client = Client::start(pipes, options, started).await?;
         Ok(Self { client })

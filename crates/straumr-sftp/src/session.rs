@@ -268,6 +268,12 @@ impl Session {
         }
     }
 
+    /// Hand back the buffer of a [`Reply::Data`] once its bytes are used, so
+    /// a later read reply is decoded into it rather than into a new one.
+    pub fn recycle(&mut self, data: Vec<u8>) {
+        self.decoder.recycle(data);
+    }
+
     /// The reply to `id`, once it has arrived. It is handed out once.
     pub fn take_reply(&mut self, id: RequestId) -> Option<Reply> {
         self.replies.remove(&id.0)

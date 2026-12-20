@@ -6,27 +6,11 @@ use super::*;
 use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::{
-    Arc, Condvar, Mutex, MutexGuard, PoisonError,
+    Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
     atomic::{AtomicU64, Ordering},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Phase {
-    Setup,
-    Spawn,
-    /// TLS only.
-    Handshake,
-    Head,
-    Handler,
-    Continue,
-    Body,
-    Completion,
-    Response,
-    Linger,
-    Connection,
-    /// A callback that took the connection over.
-    Upgrade,
-}
+pub use straumr_diagnostics::ServerPhase as Phase;
 
 /// Best-effort diagnostics. IDs start at one and include rejected accepts.
 #[derive(Debug)]
@@ -45,11 +29,15 @@ pub enum ListenerEvent {
     AcceptRetry(io::Error),
     Failure {
         id: u64,
+        peer: Option<SocketAddr>,
+        listener: usize,
         phase: Phase,
         error: io::Error,
     },
     Panicked {
         id: u64,
+        peer: Option<SocketAddr>,
+        listener: usize,
         phase: Phase,
     },
     LingerLimit {
@@ -89,6 +77,7 @@ impl Entry {
 #[derive(Default)]
 struct Shared {
     state: Mutex<Registry>,
+    clock: OnceLock<fn() -> Instant>,
     changed: Condvar,
     rejected: AtomicU64,
     dropped: AtomicU64,
@@ -102,6 +91,22 @@ struct Shared {
 pub struct ShutdownHandle(Arc<Shared>);
 
 impl ShutdownHandle {
+    pub(crate) fn with_clock(clock: fn() -> Instant) -> Self {
+        Self(Arc::new(Shared {
+            clock: OnceLock::from(clock),
+            ..Shared::default()
+        }))
+    }
+
+    pub(crate) fn now(&self) -> Instant {
+        self.0.clock.get().copied().unwrap_or(Instant::now)()
+    }
+
+    #[cfg(feature = "web")]
+    pub(crate) fn initialize_clock(&self, clock: fn() -> Instant) {
+        let _configured = self.0.clock.get_or_init(|| clock);
+    }
+
     fn lock(&self) -> MutexGuard<'_, Registry> {
         self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -122,7 +127,7 @@ impl ShutdownHandle {
         if state.forced || (state.stopped.is_some() && !force) {
             return;
         }
-        state.stopped.get_or_insert_with(Instant::now);
+        state.stopped.get_or_insert_with(|| self.now());
         state.forced = force;
         for entry in state.active.values() {
             if force || entry.reading_head {
@@ -131,6 +136,7 @@ impl ShutdownHandle {
         }
         self.0.changed.notify_all();
         drop(state);
+        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStopping { forced: force });
         #[cfg(feature = "web")]
         if let Some(hook) = &*self
             .0
@@ -183,13 +189,13 @@ impl ShutdownHandle {
     /// Zero is final only after stop. A handler counts itself, so wait from
     /// outside handlers. Application-owned worker threads need their own join.
     pub fn wait(&self, timeout: Duration) -> usize {
-        self.wait_until(Deadline::new(Instant::now(), timeout), false)
+        self.wait_until(Deadline::new(self.now(), timeout), false)
     }
 
     fn wait_until(&self, deadline: Deadline, draining: bool) -> usize {
         let mut state = self.lock();
         while !state.active.is_empty() && !(draining && state.forced) {
-            let Ok(left) = deadline.left(Instant::now()) else {
+            let Ok(left) = deadline.left(self.now()) else {
                 break;
             };
             state = self
@@ -225,8 +231,8 @@ impl StopToken {
     }
     /// Sleep for `timeout`, or less when the server stops. True once it does.
     pub fn wait(&self, timeout: Duration) -> bool {
-        let end = Deadline::new(Instant::now(), timeout);
-        while let Ok(left) = end.left(Instant::now()) {
+        let end = Deadline::new(self.0.now(), timeout);
+        while let Ok(left) = end.left(self.0.now()) {
             if self.stopping() {
                 return true;
             }
@@ -244,6 +250,36 @@ pub(crate) struct Events {
 
 impl Events {
     fn emit(&self, event: ListenerEvent) {
+        use straumr_diagnostics::Event;
+        straumr_diagnostics::report!(match &event {
+            ListenerEvent::Rejected { id, .. } | ListenerEvent::RejectedUnix { id, .. } => {
+                Event::ServerRejected { id: *id }
+            }
+            ListenerEvent::AcceptRetry(error) => Event::ServerAcceptRetry { kind: error.kind() },
+            ListenerEvent::Failure {
+                id,
+                listener,
+                phase,
+                error,
+                ..
+            } => Event::ServerFailed {
+                id: *id,
+                listener: *listener,
+                phase: *phase,
+                kind: error.kind(),
+            },
+            ListenerEvent::Panicked {
+                id,
+                listener,
+                phase,
+                ..
+            } => Event::ServerPanicked {
+                id: *id,
+                listener: *listener,
+                phase: *phase
+            },
+            ListenerEvent::LingerLimit { id } => Event::ServerLingerLimit { id: *id },
+        });
         if let Some(tx) = &self.tx
             && tx.try_send(event).is_err()
         {
@@ -255,6 +291,8 @@ impl Events {
 /// One registered connection, until the last holder drops it.
 pub(crate) struct Slot {
     pub id: u64,
+    peer: Option<SocketAddr>,
+    listener: usize,
     events: Events,
     socket: Option<Endpoint>,
     phase: Mutex<Phase>,
@@ -282,6 +320,16 @@ impl Slot {
     pub fn current(&self) -> Phase {
         *self.phase.lock().unwrap_or_else(PoisonError::into_inner)
     }
+    pub fn failure(&self, phase: Phase, error: io::Error) {
+        self.emit(ListenerEvent::Failure {
+            id: self.id,
+            peer: self.peer,
+            listener: self.listener,
+            phase,
+            error,
+        });
+    }
+
     pub fn emit(&self, event: ListenerEvent) {
         self.events.emit(event);
     }
@@ -307,7 +355,7 @@ impl Slot {
     pub fn idle(&self, idle: bool) {
         let mut state = self.stop().lock();
         let entry = state.active.get_mut(&self.id).expect("registered");
-        entry.idle = idle.then(Instant::now);
+        entry.idle = idle.then(|| self.stop().now());
     }
 
     /// Whether a stop or an eviction shut the read side of a socket.
@@ -328,7 +376,7 @@ impl Slot {
         }
         match state.stopped {
             Some(start) => Deadline::new(start, drain)
-                .left(Instant::now())
+                .left(self.stop().now())
                 .map_err(|_| io::ErrorKind::Interrupted.into()),
             None => Ok(Duration::MAX),
         }
@@ -340,6 +388,8 @@ impl Drop for Slot {
         if thread::panicking() {
             self.emit(ListenerEvent::Panicked {
                 id: self.id,
+                peer: self.peer,
+                listener: self.listener,
                 phase: self.current(),
             });
         }
@@ -375,7 +425,10 @@ impl Server {
         Ok(Self {
             listener,
             config,
-            events: Events::default(),
+            events: Events {
+                stop: ShutdownHandle::with_clock(config.clock),
+                ..Events::default()
+            },
             #[cfg(feature = "tls")]
             tls: None,
         })
@@ -445,7 +498,7 @@ impl Server {
             drain_timeout: config.drain_timeout,
         };
         listen.serve(move |slot, origin| {
-            let driver = Driver::new(config, origin.start, Some(slot), &Instant::now);
+            let driver = Driver::new(config, origin.start, Some(slot), &config.clock);
             #[cfg(feature = "tls")]
             if let Some(acceptor) = &tls {
                 return driver.secure(slot, acceptor, &handler);
@@ -511,6 +564,7 @@ impl Listen {
         drop(self);
         let start = stop.lock().stopped.expect("stopped");
         let survivors = stop.wait_until(Deadline::new(start, drain), true);
+        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerDrained { survivors });
         stop.abort();
         result.map(|()| survivors)
     }
@@ -527,7 +581,8 @@ impl Listen {
         while stop.lock().stopped.is_none() {
             // Arrival order is also expiry order.
             while let Some(peer) = waiting.pop_front() {
-                if peer.origin.start.elapsed() >= self.admission_timeout {
+                if stop.now().saturating_duration_since(peer.origin.start) >= self.admission_timeout
+                {
                     self.reject(peer.id, peer.origin.peer);
                 } else if let Some(peer) = self.admit(peer, &run) {
                     waiting.push_front(peer);
@@ -538,7 +593,7 @@ impl Listen {
             let mut quiet = true;
             // One peer from each listener in turn, so none starves another.
             for (source, (bound, retry)) in self.sources.iter().zip(&mut retries).enumerate() {
-                if retry.until.is_some_and(|at| Instant::now() < at) {
+                if retry.until.is_some_and(|at| stop.now() < at) {
                     continue;
                 }
                 let (socket, peer) = match bound.source.accept() {
@@ -549,7 +604,7 @@ impl Listen {
                             self.events.emit(ListenerEvent::AcceptRetry(error));
                         }
                         retry.reported = true;
-                        retry.until = Instant::now().checked_add(self.accept_retry);
+                        retry.until = stop.now().checked_add(self.accept_retry);
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -560,7 +615,7 @@ impl Listen {
                 let origin = Origin {
                     source,
                     peer,
-                    start: Instant::now(),
+                    start: stop.now(),
                 };
                 let mut next = Some(Waiting { id, socket, origin });
                 if waiting.is_empty() {
@@ -616,17 +671,26 @@ impl Listen {
             );
         }
         let Waiting { id, socket, origin } = peer;
+        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerAccepted {
+            id,
+            listener: origin.source
+        });
         let slot = Slot {
             id,
+            peer: origin.peer,
+            listener: origin.source,
             socket: Some(socket),
             events: self.events.clone(),
             phase: Mutex::new(Phase::Setup),
         };
         if let Err(error) = slot.socket().setup() {
+            slot.failure(Phase::Setup, error);
             drop(slot);
-            self.backoff(id, Phase::Setup, error);
+            self.events.stop.pause(self.accept_retry);
             return None;
         }
+        let peer = origin.peer;
+        let listener = origin.source;
         let worker = run.clone();
         let spawned = thread::Builder::new()
             .name("straumr-http".into())
@@ -637,15 +701,16 @@ impl Listen {
                 worker(&slot, origin);
             });
         if let Err(error) = spawned {
-            self.backoff(id, Phase::Spawn, error);
+            self.events.emit(ListenerEvent::Failure {
+                id,
+                peer,
+                listener,
+                phase: Phase::Spawn,
+                error,
+            });
+            self.events.stop.pause(self.accept_retry);
         }
         None
-    }
-
-    fn backoff(&self, id: u64, phase: Phase, error: io::Error) {
-        self.events
-            .emit(ListenerEvent::Failure { id, phase, error });
-        self.events.stop.pause(self.accept_retry);
     }
 }
 

@@ -1,10 +1,11 @@
 //! Request policy helpers. Choose one forwarding header per listener.
-use crate::{RequestHead, Response, scan::is_token};
+use crate::{RequestHead, Response};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
+use straumr_http_core::grammar::is_token;
 
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()

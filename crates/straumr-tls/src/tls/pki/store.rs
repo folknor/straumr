@@ -68,8 +68,7 @@ pub(crate) struct TrustAnchor {
 /// A store can also carry a *distrust list*: public keys and certificates
 /// that must never be accepted, wherever they appear in a chain (a
 /// compromised intermediate, a disabled root reached through a cross-sign).
-/// See [`RootCertStore::distrust_spki_sha256`]. The embedded bundle
-/// (`RootCertStore::with_embedded_roots`, feature `embedded-roots`) loads `cacrt`'s blocklist into it.
+/// See [`RootCertStore::distrust_spki_sha256`].
 ///
 /// Cloning a store is cheap: the anchors are shared behind a reference
 /// count (every connection built from a [`crate::tls::Config`] takes its own
@@ -278,14 +277,6 @@ impl RootCertStore {
             .iter()
             .map(|h| (0u8, h))
             .chain(self.distrusted.cert_sha256.iter().map(|h| (1u8, h)))
-    }
-
-    /// Clone the entire store (compatibility shim for the unified
-    /// [`crate::tls::Config`] builder, which holds a single
-    /// [`RootCertStore`] used to seed both client trust anchors and
-    /// server-side mTLS trust anchors).
-    pub fn clone_store(&self) -> Self {
-        self.clone()
     }
 
     /// Iterates over every trust anchor whose subject `Name` DER matches

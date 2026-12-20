@@ -73,7 +73,9 @@ impl Time {
         if !(1..=12).contains(&month) {
             return Err(Error::Malformed);
         }
-        if !(1..=days_in_month(year as u16, month)).contains(&day) {
+        if !(1..=days_in_month(u16::try_from(year).map_err(|_| Error::Malformed)?, month))
+            .contains(&day)
+        {
             return Err(Error::Malformed);
         }
         if hour > 23 || minute > 59 || second > 59 {
@@ -84,16 +86,16 @@ impl Time {
 
     /// Builds a time from a Unix timestamp (seconds since 1970-01-01 UTC).
     pub fn from_unix(secs: u64) -> Time {
-        let days = (secs / 86_400) as i64;
+        let days = i64::try_from(secs / 86_400).expect("u64 seconds divided into days fit i64");
         let tod = secs % 86_400;
         let (year, month, day) = civil_from_days(days);
         Time::utc(
-            year as u64,
+            u64::try_from(year).expect("unsigned Unix seconds represent years from 1970"),
             month,
             day,
-            (tod / 3600) as u8,
-            ((tod % 3600) / 60) as u8,
-            (tod % 60) as u8,
+            u8::try_from(tod / 3600).expect("hour is below 24"),
+            u8::try_from((tod % 3600) / 60).expect("minute is below 60"),
+            u8::try_from(tod % 60).expect("second is below 60"),
         )
     }
 
@@ -116,11 +118,8 @@ impl Time {
     /// Callers that must fail closed on unparsable times use this.
     pub fn to_unix_checked(&self) -> Option<u64> {
         let (y, m, d, hh, mm, ss) = self.components()?;
-        let days = days_from_civil(y as i64, m, d);
-        if days < 0 {
-            return None;
-        }
-        Some((days as u64) * 86_400 + (hh as u64) * 3600 + (mm as u64) * 60 + ss as u64)
+        let days = u64::try_from(days_from_civil(i64::try_from(y).ok()?, m, d)).ok()?;
+        Some(days * 86_400 + u64::from(hh) * 3600 + u64::from(mm) * 60 + u64::from(ss))
     }
 
     /// The raw ASN.1 time string (e.g. `"240131120000Z"`).
@@ -326,8 +325,8 @@ fn civil_from_days(days: i64) -> (i64, u8, u8) {
     let y = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u8;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
+    let d = u8::try_from(doy - (153 * mp + 2) / 5 + 1).expect("day of month is 1 through 31");
+    let m = u8::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).expect("month is 1 through 12");
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 

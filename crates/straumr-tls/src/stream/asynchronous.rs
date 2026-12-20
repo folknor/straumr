@@ -80,7 +80,7 @@ async fn yield_now() {
         cx.waker().wake_by_ref();
         Poll::Pending
     })
-    .await
+    .await;
 }
 
 /// Run `f` on a new thread and wait for it without blocking the executor.
@@ -214,7 +214,10 @@ impl<S> TlsStream<S> {
         self.check()?;
         loop {
             if self.written == self.wire.len() {
-                self.wire = self.conn.pop().map_err(invalid)?;
+                // The written buffer goes back to the engine for the next
+                // records, and its output buffer comes out to be written.
+                self.wire.clear();
+                self.conn.pop_into(&mut self.wire).map_err(invalid)?;
                 self.written = 0;
                 if self.wire.is_empty() {
                     break;
@@ -241,9 +244,7 @@ impl<S> TlsStream<S> {
     // The caller sees the protocol error, so there is no later poll to
     // finish this write. Offer the queued alert to the transport once.
     fn send_last_alert<W: Wire<S>>(&mut self, cx: &mut Context<'_>) {
-        if let Ok(alert) = self.conn.pop() {
-            self.wire.extend_from_slice(&alert);
-        }
+        let _ = self.conn.pop_into(&mut self.wire);
         while self.written < self.wire.len() {
             match W::write(&mut self.io, cx, &self.wire[self.written..]) {
                 Poll::Ready(Ok(n)) if n > 0 => self.written += n,

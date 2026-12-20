@@ -51,6 +51,7 @@ struct Table {
 }
 
 pub(crate) struct Poller {
+    clock: fn() -> Instant,
     sys: sys::Sys,
     table: Mutex<Table>,
     /// Threads waiting for work, newest last.
@@ -60,8 +61,9 @@ pub(crate) struct Poller {
 
 impl Poller {
     /// Start the poller's thread, which ends after [`finish`](Self::finish).
-    pub fn start() -> io::Result<(Arc<Self>, thread::JoinHandle<()>)> {
+    pub fn start(clock: fn() -> Instant) -> io::Result<(Arc<Self>, thread::JoinHandle<()>)> {
         let poller = Arc::new(Self {
+            clock,
             sys: sys::Sys::new()?,
             table: Mutex::default(),
             spare: Mutex::default(),
@@ -242,7 +244,7 @@ impl Poller {
                 if table.done {
                     return;
                 }
-                let now = Instant::now();
+                let now = (self.clock)();
                 let mut next = None;
                 while let Some(Reverse((at, key))) = table.timers.peek().copied() {
                     let live = table
@@ -276,7 +278,7 @@ impl Poller {
             let (expired, backlog) = {
                 let mut table = self.table();
                 table.next = None;
-                let now = Instant::now();
+                let now = (self.clock)();
                 let mut expired = Vec::new();
                 while let Some(Reverse((at, key))) = table.timers.peek().copied() {
                     if at > now {
@@ -611,7 +613,7 @@ mod tests {
 
     #[test]
     fn parks_expires_notifies_and_stops() {
-        let (poller, watcher) = Poller::start().unwrap();
+        let (poller, watcher) = Poller::start(Instant::now).unwrap();
         let (tx, rx) = mpsc::channel();
         let task = |tx: mpsc::Sender<(u64, Reason)>, key| -> Task {
             Box::new(move |why| tx.send((key, why)).unwrap())

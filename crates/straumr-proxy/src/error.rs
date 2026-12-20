@@ -11,6 +11,21 @@ pub enum Error {
     Unsupported(&'static str),
     /// Name resolution or the TCP connection failed, before anything was sent.
     Dial(io::Error),
+    /// Resolving or reaching the origin failed before sending a request.
+    OriginDial(io::Error),
+    /// Resolving or reaching the configured proxy failed.
+    ProxyDial(io::Error),
+    /// A named environment setting could not be read as a proxy.
+    InvalidEnvironment(ProxyVariable),
+    /// A system settings helper failed to provide readable settings.
+    SettingsProgram {
+        program: &'static str,
+        cause: SettingsProgramFailure,
+    },
+    /// Reading KDE's proxy configuration failed.
+    KdeSettings(io::Error),
+    /// WinHTTP could not return the current user's proxy configuration.
+    WinHttpSettings(u32),
     /// The connection broke after it was made.
     Io(io::Error),
     Timeout,
@@ -24,6 +39,8 @@ pub enum Error {
     OriginTls(io::Error),
     /// The proxy wants a login and none is configured that it accepts.
     AuthenticationRequired,
+    /// Could not obtain entropy for proxy authentication.
+    Entropy(straumr_tls::rng::RngError),
     /// The proxy refused the credentials. Also returned without dialling
     /// while the refusal is remembered. See `ProxyConnector::clear_refusals`.
     AuthenticationRejected,
@@ -42,18 +59,74 @@ pub enum Error {
     /// The settings name a PAC script and this build cannot run one.
     MissingEngine,
 }
+/// Why a system proxy helper did not provide settings.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum SettingsProgramFailure {
+    Spawn(io::Error),
+    MissingOutput,
+    ReadOutput,
+    OutputLimit,
+    InvalidUtf8,
+    Unavailable,
+}
+
+impl fmt::Display for SettingsProgramFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Spawn(_) => "could not start",
+            Self::MissingOutput => "missing standard output pipe",
+            Self::ReadOutput => "could not read output or wait for exit within the deadline",
+            Self::OutputLimit => "output limit exceeded",
+            Self::InvalidUtf8 => "output is not UTF-8",
+            Self::Unavailable => "did not return settings",
+        })
+    }
+}
+
+/// Environment variable used to select a proxy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProxyVariable {
+    Http,
+    Https,
+    All,
+}
+
+impl fmt::Display for ProxyVariable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Http => "HTTP_PROXY",
+            Self::Https => "HTTPS_PROXY",
+            Self::All => "ALL_PROXY",
+        })
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SettingsProgram { program, cause } => write!(f, "{program}: {cause}"),
+            Self::KdeSettings(_) => f.write_str("could not read kioslaverc"),
+            Self::WinHttpSettings(code) => write!(
+                f,
+                "WinHttpGetIEProxyConfigForCurrentUser failed with code {code}"
+            ),
             Self::Invalid(what) => write!(f, "invalid {what}"),
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
+            Self::OriginDial(_) => f.write_str("connection to the origin failed"),
+            Self::ProxyDial(_) => f.write_str("connection to the proxy failed"),
+            Self::InvalidEnvironment(variable) => {
+                write!(f, "invalid proxy environment variable {variable}")
+            }
             Self::Dial(_) => f.write_str("connection failed"),
             Self::Io(_) => f.write_str("connection to the proxy broke"),
             Self::Timeout => f.write_str("connection setup timed out"),
             Self::ProxyTls { .. } => f.write_str("TLS to the proxy failed"),
             Self::OriginTls(_) => f.write_str("TLS to the origin failed"),
+            Self::Entropy(error) => error.fmt(f),
             Self::AuthenticationRequired => f.write_str("the proxy requires authentication"),
             Self::AuthenticationRejected => f.write_str("the proxy refused the credentials"),
             Self::Refused { status } => {
@@ -72,9 +145,17 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Dial(e) | Self::Io(e) | Self::OriginTls(e) | Self::ProxyTls { source: e, .. } => {
-                Some(e)
+            Self::SettingsProgram {
+                cause: SettingsProgramFailure::Spawn(error),
+                ..
             }
+            | Self::KdeSettings(error) => Some(error),
+            Self::Dial(e)
+            | Self::OriginDial(e)
+            | Self::ProxyDial(e)
+            | Self::Io(e)
+            | Self::OriginTls(e)
+            | Self::ProxyTls { source: e, .. } => Some(e),
             _ => None,
         }
     }
@@ -82,10 +163,10 @@ impl std::error::Error for Error {
 impl From<Error> for io::Error {
     fn from(e: Error) -> Self {
         let kind = match &e {
-            Error::Dial(e) | Error::Io(e) => e.kind(),
+            Error::Dial(e) | Error::OriginDial(e) | Error::ProxyDial(e) | Error::Io(e) => e.kind(),
             Error::Timeout => io::ErrorKind::TimedOut,
             Error::Closed => io::ErrorKind::UnexpectedEof,
-            Error::Invalid(_) => io::ErrorKind::InvalidInput,
+            Error::Invalid(_) | Error::InvalidEnvironment(_) => io::ErrorKind::InvalidInput,
             Error::Protocol(_) => io::ErrorKind::InvalidData,
             _ => io::ErrorKind::Other,
         };

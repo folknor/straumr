@@ -7,6 +7,10 @@
 //!
 //! A given (key, nonce) pair must **never** be reused: nonce reuse in GCM is
 //! catastrophic, revealing the hash subkey and breaking authenticity.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use super::{AeadError, BlockCipher, TagMismatch};
 use crate::ct::ConstantTimeEq;

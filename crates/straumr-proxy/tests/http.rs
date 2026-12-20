@@ -1,5 +1,5 @@
 //! The connector under a straumr-http client, and PAC scripts over HTTP.
-#![cfg(feature = "http")]
+#![cfg(feature = "http-connector")]
 mod support;
 use std::sync::{Arc, Mutex};
 use straumr_http::{BlockingClient, Config, Request};
@@ -272,11 +272,12 @@ mod pac {
     fn scripts_from_files_and_text() {
         let target = Target::parse("https://a.x/").unwrap();
         let text = "function FindProxyForURL(u, h) { return 'SOCKS5 s:1; DIRECT'; }";
-        let path = format!("{}/proxy-test.pac", env!("CARGO_TARGET_TMPDIR"));
+        let scratch = straumr_test_support::Scratch::new("pac");
+        let path = scratch.path().join("proxy-test.pac");
         std::fs::write(&path, text).unwrap();
         for r in [
             Resolver::pac_script(text),
-            Resolver::pac_url(&format!("file://{path}")),
+            Resolver::pac_url(&format!("file://{}", path.display())),
         ] {
             let routes = r.lookup(&target).unwrap();
             assert!(matches!(&routes[..], [Route::Proxy(p), Route::Direct]
@@ -416,7 +417,7 @@ fn pac_path_changes_do_not_reuse_direct_connections() {
 fn public_https_through_local_tunnels() {
     use straumr_http::Protocol;
     let (addr, log) = proxy(Rules::default());
-    for scheme in ["http", "socks5h"] {
+    for scheme in ["http-connector", "socks5h"] {
         for (url, protocol) in [
             ("https://example.com/", Protocol::Http1),
             ("https://www.cloudflare.com/", Protocol::Http2),
@@ -442,14 +443,12 @@ fn public_https_through_local_tunnels() {
 fn node_forward_and_curl_through_local_routes() {
     use std::{
         io::{BufRead, BufReader},
-        process::{Command, Stdio},
+        process::Stdio,
     };
-    if Command::new("node").arg("--version").output().is_err()
-        || Command::new("curl").arg("--version").output().is_err()
-    {
+    if !straumr_test_support::has_peer("node") || !straumr_test_support::has_peer("curl") {
         return;
     }
-    let mut node = Command::new("node")
+    let mut node = straumr_test_support::require_peer("node")
         .args([
             "-e",
             r#"
@@ -496,7 +495,7 @@ process.stdin.on('end',()=>process.exit(0))
         };
         let r = c.send(Request::get(&url).unwrap()).unwrap();
         assert_eq!(r.text().unwrap(), "/test?q=1");
-        let mut curl = Command::new("curl");
+        let mut curl = straumr_test_support::require_peer("curl");
         curl.args(["-q", "-fsS", "--noproxy", "", "--proxy", &route]);
         if tunnel && route.starts_with("http:") {
             curl.arg("--proxytunnel");

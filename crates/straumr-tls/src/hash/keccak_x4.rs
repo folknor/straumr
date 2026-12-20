@@ -1,6 +1,14 @@
 //! Four-way AVX2 and eight-way AVX-512 SHAKE sponges for ML-KEM.
 #![allow(unsafe_code)]
 #![allow(unused_unsafe)]
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
+#![allow(
+    clippy::cast_possible_wrap,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
 /// Streams processed in parallel (AVX2 64-bit lane count).
 pub(crate) const LANES: usize = 4;
 
@@ -162,7 +170,7 @@ mod avx512 {
             for (i, vi) in v.iter_mut().enumerate() {
                 *vi = _mm512_loadu_si512(p.add(8 * i) as *const _);
             }
-            for &rc in RC.iter() {
+            for &rc in &RC {
                 round(&mut v, _mm512_set1_epi64(rc as i64));
             }
             for (i, vi) in v.iter().enumerate() {
@@ -268,7 +276,7 @@ mod avx2 {
             for (i, vi) in v.iter_mut().enumerate() {
                 *vi = _mm256_loadu_si256(p.add(4 * i) as *const __m256i);
             }
-            for &rc in RC.iter() {
+            for &rc in &RC {
                 round(&mut v, _mm256_set1_epi64x(rc as i64));
             }
             for (i, vi) in v.iter().enumerate() {

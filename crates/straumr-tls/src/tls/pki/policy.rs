@@ -44,7 +44,7 @@ const MAX_POLICY_TREE_NODES: usize = 1000;
 /// inputs). Construct via [`PolicyOptions::require`]; the default
 /// [`PolicyOptions::none`] sets no additional policy requirements.
 #[derive(Clone, Debug, Default)]
-pub struct PolicyOptions {
+pub(crate) struct PolicyOptions {
     /// The `user-initial-policy-set`. `None` means the special value
     /// `any-policy` (no restriction on acceptable policies). `Some(set)`
     /// restricts the acceptable policies to `set`; an empty `set` means the
@@ -76,6 +76,7 @@ impl PolicyOptions {
     /// is NOT in force - it requires a policy yet accepts none, so every chain
     /// is rejected; pass at least one OID (or `any_policy`) for a useful
     /// constraint.
+    #[cfg(test)]
     pub fn require(policies: &[&[u64]]) -> Self {
         PolicyOptions {
             initial_policies: Some(policies.iter().map(|p| p.to_vec()).collect()),

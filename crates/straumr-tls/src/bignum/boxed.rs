@@ -5,6 +5,10 @@
 //! known at parse time - most importantly RSA public keys read from a
 //! certificate, whose modulus size varies. The fixed-size [`Uint`](super::Uint)
 //! remains the choice when the width is known at compile time.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use super::mul::mac;
 use super::uint::{LIMB_BITS, Limb, adc, sbb};

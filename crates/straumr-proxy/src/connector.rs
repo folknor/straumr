@@ -37,12 +37,17 @@ struct Shared {
 /// to authenticate itself are final.
 #[derive(Clone)]
 pub struct ProxyConnector {
+    pub(crate) entropy: Arc<dyn straumr_tls::tls::EntropySource>,
+    pub(crate) clock: Arc<dyn straumr_http::Clock>,
     resolver: Resolver,
     timeout: Duration,
     keepalive: Option<Duration>,
     limits: Limits,
     proxy_tls: TlsPolicy,
-    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "http-connector"),
+        expect(dead_code, reason = "Only the HTTP integration consumes this state")
+    )]
     pub(crate) origin_tls: TlsPolicy,
     provider: Option<Arc<dyn LoginProvider>>,
     observer: Option<Arc<Observer>>,
@@ -73,7 +78,10 @@ impl Plan {
         }
     }
 }
-#[cfg_attr(not(feature = "http"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "http-connector"),
+    expect(dead_code, reason = "Only the HTTP integration consumes this state")
+)]
 pub(crate) struct Forward {
     /// Sent with the request, unless a Digest nonce answers it instead.
     pub auth: Option<http::HeaderValue>,
@@ -84,23 +92,27 @@ type Opened = (Tunnel, Option<Forward>);
 
 /// How far an attempt came. It outlives the attempt when time runs out.
 #[derive(Default)]
-struct Progress {
+struct AttemptProgress {
     contacted: AtomicBool,
-    connected: AtomicBool,
+    proxy_ready: AtomicBool,
     /// The proxy sent a byte, in TLS or after it.
     answered: Arc<AtomicBool>,
     /// The first refusal, while other addresses of the origin are tried.
     refusal: Mutex<Option<Error>>,
 }
 
-pub(crate) async fn until<T>(end: Instant, f: impl Future<Output = Result<T>>) -> Result<T> {
+pub(crate) async fn until<T>(
+    clock: &dyn straumr_http::Clock,
+    end: Instant,
+    f: impl Future<Output = Result<T>>,
+) -> Result<T> {
     let result = future::or(f, async {
-        async_io::Timer::at(end).await;
+        clock.sleep_until(end).await;
         Err(Error::Timeout)
     })
     .await;
     // An executor that was held up can find both ready.
-    if result.is_ok() && Instant::now() >= end {
+    if result.is_ok() && clock.now() >= end {
         return Err(Error::Timeout);
     }
     result
@@ -109,9 +121,13 @@ pub(crate) async fn until<T>(end: Instant, f: impl Future<Output = Result<T>>) -
 impl ProxyConnector {
     pub fn new(resolver: Resolver) -> Self {
         Self {
+            clock: Arc::clone(resolver.clock()),
             resolver,
-            timeout: Duration::from_secs(9),
-            keepalive: Some(Duration::from_secs(60)),
+            entropy: Arc::new(straumr_tls::rng::OsRng),
+            // Let the proxy report its own timeout before the HTTP client does.
+            timeout: straumr_http::socket::DEFAULT_CONNECT_TIMEOUT
+                .saturating_sub(Duration::from_secs(1)),
+            keepalive: Some(straumr_http::socket::DEFAULT_TCP_KEEPALIVE),
             limits: Limits::default(),
             proxy_tls: TlsPolicy::default(),
             origin_tls: TlsPolicy::default(),
@@ -120,6 +136,18 @@ impl ProxyConnector {
             shared: Arc::default(),
         }
     }
+    /// Supplies entropy for tunnel and forwarding Digest authentication.
+    pub fn with_entropy(mut self, entropy: Arc<dyn straumr_tls::tls::EntropySource>) -> Self {
+        self.entropy = entropy;
+        self
+    }
+
+    /// Supplies timestamps and deadline wakeups for connection attempts.
+    pub fn with_clock(mut self, clock: Arc<dyn straumr_http::Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
     /// For everything from the lookup to the open stream, 9 seconds by
     /// default. Routes share the time remaining under this and the HTTP deadline.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -183,7 +211,7 @@ impl ProxyConnector {
     /// Open a stream to the target on async-io sockets. It works under any
     /// executor. TLS to the origin is up to the caller.
     pub async fn connect(&self, target: &Target) -> Result<Tunnel> {
-        let end = Instant::now() + self.timeout;
+        let end = self.clock.now() + self.timeout;
         self.report(
             target,
             self.open(
@@ -200,7 +228,7 @@ impl ProxyConnector {
     /// The same on sockets of the tokio runtime this is called in.
     #[cfg(feature = "tokio")]
     pub async fn connect_tokio(&self, target: &Target) -> Result<Tunnel> {
-        let end = Instant::now() + self.timeout;
+        let end = self.clock.now() + self.timeout;
         self.report(
             target,
             self.open(
@@ -226,9 +254,9 @@ impl ProxyConnector {
         }
         result
     }
-    #[cfg(feature = "http")]
+    #[cfg(feature = "http-connector")]
     pub(crate) fn deadline(&self) -> Instant {
-        Instant::now() + self.timeout
+        self.clock.now() + self.timeout
     }
     async fn lookup(&self, target: &Target) -> Result<Vec<Route>> {
         let (resolver, target) = (self.resolver.clone(), target.clone());
@@ -245,7 +273,7 @@ impl ProxyConnector {
         plan: Plan,
     ) -> Result<Opened> {
         let end = plan.end;
-        let routes = until(end, self.lookup(target)).await?;
+        let routes = until(self.clock.as_ref(), end, self.lookup(target)).await?;
         let routes = self.order(routes);
         let asked = match address {
             Some(a) => {
@@ -258,7 +286,7 @@ impl ProxyConnector {
         let mut left = routes.len();
         let mut last = Error::Timeout;
         for route in routes {
-            let now = Instant::now();
+            let now = self.clock.now();
             let share = now + end.saturating_duration_since(now) / left.max(1) as u32;
             left -= 1;
             let error = match &route {
@@ -266,17 +294,19 @@ impl ProxyConnector {
                     let attempt = async {
                         let list = resolve(&bare(&asked.host), asked.port)
                             .await
-                            .map_err(Error::Dial)?;
-                        let socket = dial(list, reactor, keepalive).await.map_err(Error::Dial)?;
+                            .map_err(Error::OriginDial)?;
+                        let socket = dial(list, reactor, keepalive)
+                            .await
+                            .map_err(Error::OriginDial)?;
                         Ok((Tunnel(Inner::Tcp(socket)), None))
                     };
-                    match until(share, attempt).await {
+                    match until(self.clock.as_ref(), share, attempt).await {
                         Ok(tunnel) => return Ok(tunnel),
                         Err(e) => e,
                     }
                 }
                 Route::Proxy(proxy) => {
-                    let seen = Progress::default();
+                    let seen = AttemptProgress::default();
                     let attempt = async {
                         if plan.forward
                             && matches!(proxy.scheme, crate::Scheme::Http | crate::Scheme::Https)
@@ -296,7 +326,11 @@ impl ProxyConnector {
                             let (auth, permit) = match proxy.headers.first() {
                                 Some((_, header)) => (Some(header.clone()), None),
                                 None => {
-                                    let permit = self.shared.logins.admit(proxy).await?;
+                                    let permit = self
+                                        .shared
+                                        .logins
+                                        .admit_with_clock(proxy, &self.clock)
+                                        .await?;
                                     // Once the proxy has asked for Digest,
                                     // the password is not sent as Basic.
                                     digest = permit
@@ -326,7 +360,7 @@ impl ProxyConnector {
                                 .map(|io| (io, None))
                         }
                     };
-                    let e = match until(share, attempt).await {
+                    let e = match until(self.clock.as_ref(), share, attempt).await {
                         Ok(tunnel) => {
                             self.down().remove(&proxy.to_string());
                             return Ok(tunnel);
@@ -334,35 +368,45 @@ impl ProxyConnector {
                         Err(e) => e,
                     };
                     let silent = match &e {
-                        Error::Dial(_) | Error::Timeout | Error::Closed | Error::Io(_) => true,
+                        Error::Dial(_)
+                        | Error::OriginDial(_)
+                        | Error::ProxyDial(_)
+                        | Error::Timeout
+                        | Error::Closed
+                        | Error::Io(_) => true,
                         Error::ProxyTls { certificate, .. } => !certificate,
                         _ => false,
                     };
                     if silent
                         && seen.contacted.load(Relaxed)
-                        && !seen.connected.load(Relaxed)
+                        && !seen.proxy_ready.load(Relaxed)
                         && (plan.full_budget || !matches!(e, Error::Timeout))
                     {
-                        self.down().insert(proxy.to_string(), Instant::now());
+                        self.down().insert(proxy.to_string(), self.clock.now());
+                        straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyMarkedDown);
                     }
                     if !silent || seen.answered.load(Relaxed) {
                         // A refusal is worth more than the silence after it.
                         let refusal = seen.refusal.into_inner();
-                        return Err(match refusal.unwrap_or_else(|e| e.into_inner()) {
+                        let error = match refusal.unwrap_or_else(|e| e.into_inner()) {
                             Some(refusal) if silent => refusal,
                             _ => e,
-                        });
+                        };
+                        straumr_diagnostics::report!(route_failure(true, &error));
+                        return Err(error);
                     }
                     e
                 }
             };
+            straumr_diagnostics::report!(route_failure(matches!(route, Route::Proxy(_)), &error));
             last = error;
         }
         Err(last)
     }
     fn down(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
         let mut down = self.shared.down.lock().unwrap_or_else(|e| e.into_inner());
-        down.retain(|_, at| at.elapsed() < Duration::from_secs(300));
+        let now = self.clock.now();
+        down.retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(300));
         down
     }
     /// Proxies that are down go last, but never behind a direct route: a
@@ -385,13 +429,13 @@ impl ProxyConnector {
         target: &Target,
         reactor: Driver,
         keepalive: Option<Duration>,
-        seen: &Progress,
+        seen: &AttemptProgress,
     ) -> Result<Tunnel> {
         let targets = if proxy.scheme.resolves_locally() && target.ip().is_none() {
             let v4 = proxy.scheme == crate::Scheme::Socks4;
             let list: Vec<_> = resolve(&bare(&target.host), target.port)
                 .await
-                .map_err(Error::Dial)?
+                .map_err(Error::OriginDial)?
                 .into_iter()
                 .filter(|a| a.is_ipv4() || !v4)
                 .take(4)
@@ -404,19 +448,24 @@ impl ProxyConnector {
         } else {
             vec![target.clone()]
         };
-        let mut permit = self.shared.logins.admit(proxy).await?;
+        let mut permit = self
+            .shared
+            .logins
+            .admit_with_clock(proxy, &self.clock)
+            .await?;
         let mut left = targets.len();
         for target in &targets {
             left -= 1;
             let mut handshake =
-                Handshake::with(proxy, target, self.limits.clone(), self.provider.clone())?;
+                Handshake::with(proxy, target, self.limits.clone(), self.provider.clone())?
+                    .with_entropy(Arc::clone(&self.entropy));
             if let Some(session) = permit.as_ref().and_then(Permit::session) {
                 handshake.resume(session)?;
             }
             let result = loop {
                 seen.contacted.store(true, Relaxed);
                 let mut tunnel = self.reach(proxy, reactor, keepalive, seen).await?;
-                seen.connected.store(true, Relaxed);
+                seen.proxy_ready.store(true, Relaxed);
                 match negotiate(&mut tunnel, &mut handshake, seen, &mut permit).await {
                     Ok(true) => break Ok(tunnel),
                     Ok(false) => handshake.reconnected(),
@@ -452,15 +501,17 @@ impl ProxyConnector {
         proxy: &Proxy,
         reactor: Driver,
         keepalive: Option<Duration>,
-        seen: &Progress,
+        seen: &AttemptProgress,
     ) -> Result<Tunnel> {
         let host = bare(&proxy.host);
-        let list = resolve(&host, proxy.port).await.map_err(Error::Dial)?;
-        let socket = dial(list, reactor, keepalive).await.map_err(Error::Dial)?;
+        let list = resolve(&host, proxy.port).await.map_err(Error::ProxyDial)?;
+        let socket = dial(list, reactor, keepalive)
+            .await
+            .map_err(Error::ProxyDial)?;
         if proxy.scheme != crate::Scheme::Https {
             return Ok(Tunnel(Inner::Tcp(socket)));
         }
-        let offer: &[&[u8]] = &[b"http/1.1"];
+        let offer: &[&[u8]] = &[straumr_tls::ALPN_HTTP_11];
         let socket = Heard {
             socket,
             heard: seen.answered.clone(),
@@ -480,7 +531,7 @@ impl ProxyConnector {
 async fn negotiate(
     io: &mut Tunnel,
     handshake: &mut Handshake,
-    seen: &Progress,
+    seen: &AttemptProgress,
     permit: &mut Option<Permit>,
 ) -> Result<bool> {
     let mut buf = [0; 4096];
@@ -725,4 +776,25 @@ impl io::Write for BlockingTunnel {
             Blocking::Tls { stream, .. } => stream.flush(),
         }
     }
+}
+
+fn route_failure(proxied: bool, error: &Error) -> straumr_diagnostics::Event {
+    use straumr_diagnostics::{Event, ProxyRouteFailure as Cause};
+    let cause = match error {
+        Error::OriginDial(error) => Cause::OriginUnreachable(error.kind()),
+        Error::ProxyDial(error) => Cause::ProxyUnreachable(error.kind()),
+        Error::Io(error) | Error::Dial(error) => Cause::Io(error.kind()),
+        Error::Timeout => Cause::Timeout,
+        Error::OriginTls(_) => Cause::OriginTls,
+        Error::ProxyTls { certificate, .. } => Cause::ProxyTls {
+            certificate: *certificate,
+        },
+        Error::AuthenticationRequired | Error::AuthenticationRejected => Cause::Authentication,
+        Error::Refused { status } => Cause::HttpRefusal(*status),
+        Error::Socks(code) => Cause::SocksRefusal(*code),
+        Error::Closed => Cause::Closed,
+        Error::Protocol(_) => Cause::Protocol,
+        _ => Cause::Other,
+    };
+    Event::ProxyRouteFailed { proxied, cause }
 }

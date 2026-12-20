@@ -143,6 +143,10 @@ pub enum HeadErrors {
 /// Limits for each transport phase. The head budget includes keep-alive idle time.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
+    /// Monotonic time used by the blocking driver and listener.
+    pub clock: fn() -> Instant,
+    /// Wall time for the HTTP Date header.
+    pub wall_time: fn() -> SystemTime,
     /// Parser budgets, including the maximum permitted request body.
     pub limits: crate::Limits,
     /// Independent maximum bytes to collect after admission. This lets
@@ -177,6 +181,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            clock: Instant::now,
+            wall_time: SystemTime::now,
             limits: crate::Limits::new(),
             connection_timeout: None,
             handshake_timeout: Duration::from_secs(10),
@@ -296,7 +302,7 @@ where
     F: FnOnce(Result<Vec<u8>, BodyError>) -> Response,
 {
     config.validate_simple()?;
-    Driver::new(config, Instant::now(), None, &Instant::now)
+    Driver::new(config, (config.clock)(), None, &config.clock)
         .drive(&mut stream, &|head, _| simple(handler(head)))
 }
 
@@ -341,11 +347,7 @@ impl<'a> Driver<'a> {
     }
     fn failure(&self, phase: Phase, error: io::Error) {
         if let Some(slot) = self.slot {
-            slot.emit(ListenerEvent::Failure {
-                id: self.id(),
-                phase,
-                error,
-            });
+            slot.failure(phase, error);
         }
     }
 
@@ -486,7 +488,7 @@ impl<'a> Driver<'a> {
         self.phase(Phase::Response);
         let deadline = Deadline::new((self.clock)(), self.config.write_timeout);
         let mut out = Vec::new();
-        let secs = SystemTime::now()
+        let secs = (self.config.wall_time)()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
@@ -496,7 +498,7 @@ impl<'a> Driver<'a> {
                 "blocking driver requires a buffered final response",
             ))
         } else {
-            conn.respond_head_dated(&response, Some(date.as_bytes()), &mut out)
+            conn.respond_head_dated(&response, Some(&date), &mut out)
         };
         let plan = match result {
             Ok(plan) => plan,
@@ -504,7 +506,7 @@ impl<'a> Driver<'a> {
                 self.failure(Phase::Response, io::Error::other(error));
                 out.clear();
                 response = Response::text(500, "Invalid response").close();
-                conn.respond_head_dated(&response, Some(date.as_bytes()), &mut out)
+                conn.respond_head_dated(&response, Some(&date), &mut out)
                     .map_err(io::Error::other)?
             }
         };
@@ -686,7 +688,7 @@ impl<'a> Driver<'a> {
                             .max_head_bytes()
                             // Even tiny separate limits must let the engine
                             // disambiguate the HTTP/2 preface.
-                            .max(crate::preface::H2_PREFACE.len())
+                            .max(straumr_http_core::H2_PREFACE.len())
                             .saturating_sub(conn.remaining_input().len());
                         if let Err(e) = self.receive(stream, &mut conn, head_deadline, cap) {
                             if self.slot.is_some_and(Slot::stopping) {

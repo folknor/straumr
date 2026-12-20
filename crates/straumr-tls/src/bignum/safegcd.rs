@@ -36,6 +36,18 @@
 //! 32-bit ones LLVM expands them inline into 32×32 multiplies (no
 //! `__multi3` call on thumbv7em) - the same exposure as the crate's other
 //! `u128` arithmetic.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
+#![allow(
+    clippy::cast_possible_wrap,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
+#![allow(
+    clippy::cast_sign_loss,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
 
 use super::Uint;
 use barrier::opaque;
@@ -552,7 +564,7 @@ mod tests {
         }
         for _ in 0..300 {
             let mut l = [0u64; L];
-            for w in l.iter_mut() {
+            for w in &mut l {
                 *w = rng.next();
             }
             chk(&Uint::from_limbs(l).reduce(&m));

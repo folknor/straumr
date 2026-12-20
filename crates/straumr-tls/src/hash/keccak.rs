@@ -1,4 +1,8 @@
 //! Keccak-f[1600] sponge for SHA-3 and SHAKE.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 use super::XofReader;
 
 /// Keccak-f[1600] round constants.
@@ -119,13 +123,13 @@ pub(super) fn keccak_p(a: &mut [u64; 25]) {
     // Enter the lane-complemented representation, run the (identical) rounds,
     // and leave it again. The pattern is round-invariant, so the round count
     // does not matter.
-    for &i in COMPLEMENTED.iter() {
+    for &i in &COMPLEMENTED {
         a[i] = !a[i];
     }
     for &rc in &RC {
         round(a, rc);
     }
-    for &i in COMPLEMENTED.iter() {
+    for &i in &COMPLEMENTED {
         a[i] = !a[i];
     }
 }
@@ -213,7 +217,7 @@ impl Keccak {
     /// which [`squeeze`](Keccak::squeeze) yields the output stream.
     pub(super) fn finalize(&mut self, pad: u8) {
         let len = self.buf_len;
-        for b in self.buf[len..self.rate].iter_mut() {
+        for b in &mut self.buf[len..self.rate] {
             *b = 0;
         }
         self.buf[len] ^= pad;
@@ -316,7 +320,7 @@ mod tests {
             }
             bytewise.finalize(0x1f);
             let mut expect = [0u8; 600];
-            for b in expect.iter_mut() {
+            for b in &mut expect {
                 bytewise.squeeze(core::slice::from_mut(b));
             }
 

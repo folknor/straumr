@@ -60,8 +60,8 @@ From the workspace root, set `RUSTFLAGS=-Ctarget-cpu=x86-64` before running
 executables were built locally. All three fingerprints had that baseline.
 The two machines used the same binaries. On kdbrain the fixture root
 `STRAUMR_TEST_ROOT` pointed to the copied crate directory containing
-`testdata/wycheproof`, with a writable `../../target` and TMPDIR inside
-the test directory.
+`testdata/wycheproof`. See the [test environment](../../docs/test-environment.md)
+for current fixture and scratch settings.
 
 With `STRAUMR_EXPECT_XMM=1` on the Xeon, `tls_gcm_dispatch` checked the
 baseline and recorded completion inside the fused kernel for both seal

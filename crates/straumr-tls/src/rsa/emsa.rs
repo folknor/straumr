@@ -509,7 +509,8 @@ fn emsa_pss_encode<S: PssHasher, R: RngCore>(
 
     // DB = PS(0x00...) ‖ 0x01 ‖ salt, with the salt drawn in place.
     em[..db_len].fill(0);
-    rng.fill_bytes(&mut em[db_len - s_len..db_len]);
+    rng.try_fill_bytes(&mut em[db_len - s_len..db_len])
+        .map_err(Error::Entropy)?;
 
     // H = Hash(0x00⁸ ‖ mHash ‖ salt), streamed rather than buffered.
     let h = {

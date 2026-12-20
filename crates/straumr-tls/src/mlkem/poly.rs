@@ -6,6 +6,18 @@
 //! Barrett reductions and the length-256 negacyclic NTT. All routines are
 //! branch-free in their coefficient data, so secret polynomials leak nothing
 //! through timing.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
+#![allow(
+    clippy::cast_possible_wrap,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
+#![allow(
+    clippy::cast_sign_loss,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
 
 /// The polynomial degree (number of coefficients).
 pub(crate) const N: usize = 256;
@@ -76,7 +88,7 @@ impl Poly {
 
     /// Barrett-reduces every coefficient toward the centered range.
     pub(crate) fn reduce(&mut self) {
-        for c in self.c.iter_mut() {
+        for c in &mut self.c {
             *c = barrett_reduce(*c);
         }
     }
@@ -86,7 +98,7 @@ impl Poly {
     #[allow(clippy::wrong_self_convention)]
     pub(crate) fn to_mont(&mut self) {
         const F: i16 = 1353; // 2³² mod q
-        for c in self.c.iter_mut() {
+        for c in &mut self.c {
             *c = montgomery_reduce(*c as i32 * F as i32);
         }
     }
@@ -450,7 +462,7 @@ mod tests {
     fn cbd2_in_range() {
         let buf = [0xa5u8; 128];
         let p = cbd2(&buf);
-        for &c in p.c.iter() {
+        for &c in &p.c {
             assert!((-2..=2).contains(&c), "cbd coeff {c} out of range");
         }
     }

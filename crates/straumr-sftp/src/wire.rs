@@ -342,7 +342,8 @@ impl Request<'_> {
             return written.and(Err(Error::LimitExceeded("the request is too long")));
         }
         // MAX_PACKET is far below u32::MAX.
-        out[start..start + 4].copy_from_slice(&(length as u32).to_be_bytes());
+        out[start..start + 4]
+            .copy_from_slice(&u32::try_from(length).unwrap_or(u32::MAX).to_be_bytes());
         Ok(())
     }
 
@@ -535,6 +536,12 @@ pub enum Message {
 impl Message {
     /// Parse one message, given without its length prefix.
     pub fn decode(packet: &[u8]) -> Result<Self> {
+        Self::decode_reusing(packet, &mut Vec::new())
+    }
+
+    /// [`decode`](Self::decode), with the bytes of a `DATA` reply copied
+    /// into a buffer taken from `spare` if it holds one.
+    fn decode_reusing(packet: &[u8], spare: &mut Vec<Vec<u8>>) -> Result<Self> {
         let mut r = Reader(packet);
         let kind = r.u8()?;
         if kind == kind::VERSION {
@@ -572,7 +579,13 @@ impl Message {
                 }
                 Reply::Handle(handle.to_vec())
             }
-            kind::DATA => Reply::Data(r.bytes()?.to_vec()),
+            kind::DATA => {
+                let bytes = r.bytes()?;
+                let mut data = spare.pop().unwrap_or_default();
+                data.clear();
+                data.extend_from_slice(bytes);
+                Reply::Data(data)
+            }
             kind::NAME => {
                 let count = r.u32()?;
                 let mut names = Vec::new();
@@ -673,9 +686,25 @@ impl StatVfs {
 pub struct Decoder {
     buffer: Vec<u8>,
     start: usize,
+    /// Spent `DATA` buffers, filled again by the next replies.
+    spare: Vec<Vec<u8>>,
 }
 
+/// How many spent `DATA` buffers a [`Decoder`] keeps. A read reply is up to
+/// the server's packet size, tens to hundreds of KiB, so a new one per reply
+/// often goes through `mmap` under glibc; a few spares cover a transfer that
+/// hands each buffer back before it waits for the next reply.
+const SPARE_DATA: usize = 4;
+
 impl Decoder {
+    /// Take back the buffer of a [`Reply::Data`] once its bytes are used, to
+    /// decode a later reply into instead of allocating one.
+    pub fn recycle(&mut self, data: Vec<u8>) {
+        if self.spare.len() < SPARE_DATA && data.capacity() <= MAX_PACKET {
+            self.spare.push(data);
+        }
+    }
+
     /// Add bytes received.
     pub fn feed(&mut self, bytes: &[u8]) {
         if self.start > 0 {
@@ -712,7 +741,7 @@ impl Decoder {
         let Some(packet) = rest.get(..length) else {
             return Ok(None);
         };
-        let message = Message::decode(packet)?;
+        let message = Message::decode_reusing(packet, &mut self.spare)?;
         self.start += 4 + length;
         Ok(Some(message))
     }

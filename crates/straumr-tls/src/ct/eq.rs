@@ -1,4 +1,12 @@
 //! Constant-time equality.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
+#![allow(
+    clippy::cast_sign_loss,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
 
 use super::Choice;
 

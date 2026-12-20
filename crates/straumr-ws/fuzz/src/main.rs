@@ -3,7 +3,8 @@
 //! The targets up to the differential one are ws-net's, adapted.
 
 mod drivers;
-mod engine;
+
+use straumr_fuzz_engine::Target;
 
 use std::{
     io::{self, Read, Write},
@@ -423,13 +424,6 @@ const URL_WORDS: &[&[u8]] = &[
     b"null",
 ];
 
-type Target = (
-    &'static str,
-    fn(&[u8]),
-    &'static [&'static [u8]],
-    &'static [u8],
-);
-
 const TARGETS: &[Target] = &[
     ("frame_header", frame_header, FRAME_WORDS, b"\x81\x05"),
     (
@@ -486,38 +480,5 @@ const TARGETS: &[Target] = &[
 ];
 
 fn main() -> io::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let find = |name: &str| {
-        TARGETS
-            .iter()
-            .find(|t| t.0 == name)
-            .ok_or_else(|| io::Error::other(format!("no target {name}")))
-    };
-    let number = |s: &str| s.parse::<u64>().map_err(io::Error::other);
-    match args[..] {
-        ["replay", name, file] => {
-            find(name)?.1(&std::fs::read(file)?);
-            println!("{name}: passed");
-            Ok(())
-        }
-        [name, seconds] | [name, seconds, _] => {
-            let &(name, target, words, seed) = find(name)?;
-            let time = Duration::from_secs(number(seconds)?);
-            let random = args.get(2).map_or(Ok(1), |s| number(s))?;
-            if !engine::fuzz(name, target, &[seed.to_vec()], words, time, random)? {
-                std::process::exit(1);
-            }
-            Ok(())
-        }
-        _ => {
-            println!("targets:");
-            for t in TARGETS {
-                println!("  {}", t.0);
-            }
-            Err(io::Error::other(
-                "usage: TARGET SECONDS [SEED] | replay TARGET FILE",
-            ))
-        }
-    }
+    straumr_fuzz_engine::main(TARGETS)
 }

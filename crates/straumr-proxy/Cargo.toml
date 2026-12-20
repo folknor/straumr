@@ -8,34 +8,36 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["http", "webpki-roots"]
+default = ["http-connector", "webpki-roots", "public-suffix"]
+public-suffix = ["straumr-tls/public-suffix", "straumr-http/public-suffix"]
 # The straumr-http Connector.
-http = ["straumr-http/client"]
+http-connector = ["straumr-http/high-level-client"]
 # Dial on tokio sockets. The caller's runtime needs IO enabled.
 tokio = ["dep:tokio", "straumr-http/tokio"]
 # Run PAC scripts with the Boa engine. Windows and macOS run them natively.
-pac = ["http", "dep:boa_engine"]
+pac = ["http-connector", "dep:boa_engine"]
 webpki-roots = ["straumr-tls/webpki-roots"]
 native-roots = ["straumr-tls/native-roots"]
 # Trust what the machine trusts, see `TlsPolicy::with_system_trust`.
 system-trust = ["straumr-http/system-trust"]
 
 [dependencies]
-straumr-tls = { path = "../straumr-tls", version = "0.1.0", default-features = false, features = ["client"] }
-straumr-http = { path = "../straumr-http", version = "0.1.0", default-features = false }
-async-io = "2"
-async-lock = "3"
-blocking = "1"
-futures-lite = "2"
-url = "2"
-http = "1"
-percent-encoding = "2"
-base64 = "0.23"
-tokio = { version = "1", optional = true, features = ["net"] }
-boa_engine = { version = "0.22", optional = true, default-features = false }
+straumr-diagnostics.workspace = true
+straumr-tls = { workspace = true, features = ["client"] }
+straumr-http.workspace = true
+async-io.workspace = true
+async-lock.workspace = true
+blocking.workspace = true
+futures-lite.workspace = true
+url.workspace = true
+http.workspace = true
+percent-encoding.workspace = true
+base64.workspace = true
+tokio = { workspace = true, optional = true, features = ["net"] }
+boa_engine = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Networking_WinHttp",
     "Win32_Security_Authentication_Identity",
@@ -44,10 +46,10 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-straumr-tls = { path = "../straumr-tls", features = ["server"] }
-proptest = { version = "1", default-features = false, features = ["std"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+straumr-test-support.workspace = true
+straumr-tls = { workspace = true, features = ["client", "server", "webpki-roots", "public-suffix"] }
+proptest = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
-[lints.rust]
-# Set by hand to type-check the macOS module on another host.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(straumr_check_macos)"] }
+[lints]
+workspace = true

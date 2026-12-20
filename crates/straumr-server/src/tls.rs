@@ -32,14 +32,14 @@ use std::{
     io,
     net::TcpStream,
     sync::{Arc, PoisonError, RwLock},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 /// The TLS crate, for [`Config`](straumr_tls::tls::Config) and its types.
 pub use straumr_tls;
 use straumr_tls::{
     der::{pem_decode, pem_encode},
     ec::BoxedEcdsaPrivateKey,
-    rng::{OsRng, RngCore},
+    rng::{CryptoRng, OsRng, RngCore},
     rsa::BoxedRsaPrivateKey,
     tls::{self, Config, Connection, ProtocolVersion, Secret32, SigningKey},
     x509::{AnyPrivateKey, Certificate, Pkcs8ReadOptions, Time, Validity},
@@ -53,11 +53,51 @@ pub use stream::Stream;
 #[cfg(feature = "tokio")]
 pub type AsyncStream = straumr_tls::TlsStream<tokio::net::TcpStream>;
 
-const HTTP: &[u8] = b"http/1.1";
+use straumr_tls::ALPN_HTTP_11;
 const DAY: u64 = 86400;
 
 fn invalid(error: impl Into<Box<dyn Error + Send + Sync>>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, error)
+}
+
+#[derive(Debug)]
+struct IdentityInput {
+    field: IdentityField,
+    source: Box<dyn Error + Send + Sync>,
+}
+
+#[derive(Debug)]
+enum IdentityField {
+    Certificate(usize),
+    PrivateKey,
+    LeafAndKey,
+}
+
+impl std::fmt::Display for IdentityInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.field {
+            IdentityField::Certificate(index) => write!(f, "certificate at index {index}"),
+            IdentityField::PrivateKey => f.write_str("private key"),
+            IdentityField::LeafAndKey => f.write_str("leaf certificate and private key"),
+        }?;
+        write!(f, ": {}", self.source)
+    }
+}
+
+impl Error for IdentityInput {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+fn identity_input(
+    field: IdentityField,
+    error: impl Into<Box<dyn Error + Send + Sync>>,
+) -> io::Error {
+    invalid(IdentityInput {
+        field,
+        source: error.into(),
+    })
 }
 
 /// A certificate chain, leaf first, with the private key of the leaf.
@@ -73,25 +113,38 @@ impl Identity {
         let mut rest = chain;
         while let Some(n) = rest.find(END) {
             let (block, tail) = rest.split_at(n + END.len());
-            certs.push(pem_decode(block, "CERTIFICATE").map_err(invalid)?);
+            let cert = pem_decode(block, "CERTIFICATE")
+                .map_err(|error| identity_input(IdentityField::Certificate(certs.len()), error))?;
+            certs.push(cert);
             rest = tail;
         }
         if rest.contains("-----BEGIN CERTIFICATE-----") {
-            return Err(invalid("unterminated certificate"));
+            return Err(identity_input(
+                IdentityField::Certificate(certs.len()),
+                "unterminated PEM block",
+            ));
         }
         let key = if key.contains("-----BEGIN EC PRIVATE KEY-----") {
-            AnyPrivateKey::Ecdsa(BoxedEcdsaPrivateKey::from_sec1_pem(key).map_err(invalid)?)
+            AnyPrivateKey::Ecdsa(
+                BoxedEcdsaPrivateKey::from_sec1_pem(key)
+                    .map_err(|error| identity_input(IdentityField::PrivateKey, error))?,
+            )
         } else if key.contains("-----BEGIN RSA PRIVATE KEY-----") {
-            AnyPrivateKey::Rsa(BoxedRsaPrivateKey::from_pkcs1_pem(key).map_err(invalid)?)
+            AnyPrivateKey::Rsa(
+                BoxedRsaPrivateKey::from_pkcs1_pem(key)
+                    .map_err(|error| identity_input(IdentityField::PrivateKey, error))?,
+            )
         } else {
-            AnyPrivateKey::from_pkcs8_pem(key, Pkcs8ReadOptions::new()).map_err(invalid)?
+            AnyPrivateKey::from_pkcs8_pem(key, Pkcs8ReadOptions::new())
+                .map_err(|error| identity_input(IdentityField::PrivateKey, error))?
         };
         Self::checked(certs, key)
     }
 
     /// DER certificates, leaf first, and an unencrypted PKCS#8 key.
     pub fn from_der(chain: Vec<Vec<u8>>, pkcs8: &[u8]) -> io::Result<Self> {
-        let key = AnyPrivateKey::from_pkcs8_der(pkcs8, Pkcs8ReadOptions::new()).map_err(invalid)?;
+        let key = AnyPrivateKey::from_pkcs8_der(pkcs8, Pkcs8ReadOptions::new())
+            .map_err(|error| identity_input(IdentityField::PrivateKey, error))?;
         Self::checked(chain, key)
     }
 
@@ -103,7 +156,9 @@ impl Identity {
             _ => return Err(invalid("the private key cannot sign")),
         };
         let identity = tls::Identity::new(chain, key);
-        identity.check_key_matches_leaf().map_err(invalid)?;
+        identity
+            .check_key_matches_leaf()
+            .map_err(|error| identity_input(IdentityField::LeafAndKey, error))?;
         Ok(Self(identity))
     }
 
@@ -112,15 +167,27 @@ impl Identity {
     /// and for a year, so a process that lives longer has to renew it with
     /// [`Acceptor::set_identity`].
     pub fn self_signed(names: &[&str]) -> io::Result<Self> {
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_secs();
+        Self::self_signed_with_sources(names, &tls::SystemClock, &mut OsRng)
+    }
+
+    /// Generates a self-signed identity using caller-supplied time and entropy.
+    pub fn self_signed_with_sources(
+        names: &[&str],
+        clock: &dyn tls::Clock,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> io::Result<Self> {
+        let now = clock
+            .unix_seconds()
+            .ok_or_else(|| io::Error::other("certificate clock unavailable"))?;
+        let expires = now
+            .checked_add(365 * DAY)
+            .ok_or_else(|| io::Error::other("certificate expiry is out of range"))?;
         let validity = Validity::new(
             Time::from_unix(now.saturating_sub(DAY)),
-            Time::from_unix(now + 365 * DAY),
+            Time::from_unix(expires),
         );
-        let (cert, key) = Certificate::loopback_server(&validity, names).map_err(invalid)?;
+        let (cert, key) =
+            Certificate::loopback_server_with_rng(&validity, names, rng).map_err(invalid)?;
         Self::checked(vec![cert.to_der().to_vec()], AnyPrivateKey::Ecdsa(key))
     }
 
@@ -188,7 +255,12 @@ impl Acceptor {
         config.raw_public_key_spki = None;
         if config.ticket_key.is_some() {
             let mut key = Secret32::zeroed();
-            OsRng.fill_bytes(key.as_mut_bytes());
+            config
+                .rng
+                .as_ref()
+                .ok_or_else(|| io::Error::other("missing TLS entropy source"))?
+                .try_fill(key.as_mut_bytes())
+                .map_err(io::Error::other)?;
             config.ticket_key = Some(key);
         }
         *slot = prepare(config)?;
@@ -206,9 +278,19 @@ impl Acceptor {
     /// `web::blocking::Server` does it for you. Call it on the connection's
     /// thread, not in the accept loop.
     pub fn accept(&self, socket: TcpStream, budget: Duration) -> io::Result<Stream> {
+        self.accept_with_clock(socket, budget, Instant::now)
+    }
+
+    /// Performs a blocking handshake using the caller's monotonic clock.
+    pub fn accept_with_clock(
+        &self,
+        socket: TcpStream,
+        budget: Duration,
+        clock: fn() -> Instant,
+    ) -> io::Result<Stream> {
         socket.set_nonblocking(false)?;
-        let end = crate::blocking::Deadline::new(Instant::now(), budget);
-        Stream::accept(self.connection()?, Arc::new(socket), None, end)
+        let end = crate::blocking::Deadline::new(clock(), budget);
+        Stream::accept(self.connection()?, Arc::new(socket), None, end, clock)
     }
 
     /// Perform the handshake on any Tokio stream. Put a timeout around it.
@@ -229,9 +311,9 @@ fn prepare(mut config: Config) -> io::Result<Arc<Config>> {
         return Err(invalid("external signers are not supported"));
     }
     if config.alpn_protocols.is_empty() {
-        config.alpn_protocols.push(HTTP.to_vec());
+        config.alpn_protocols.push(ALPN_HTTP_11.to_vec());
     }
-    if config.alpn_protocols.iter().any(|p| p != HTTP) {
+    if config.alpn_protocols.iter().any(|p| p != ALPN_HTTP_11) {
         return Err(invalid("this server only speaks http/1.1"));
     }
     if config.rng.is_none() {
@@ -241,4 +323,53 @@ fn prepare(mut config: Config) -> io::Result<Arc<Config>> {
     config.max_early_data_size = 0;
     Connection::server(&config).map_err(invalid)?;
     Ok(Arc::new(config))
+}
+
+#[cfg(test)]
+mod entropy_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use straumr_tls::{
+        hash::Sha256,
+        rng::{HmacDrbg, RngError},
+    };
+
+    struct TicketEntropy(AtomicBool);
+    impl tls::EntropySource for TicketEntropy {
+        fn fill(&self, _: &mut [u8]) {
+            panic!("ticket rotation called the infallible entropy API");
+        }
+
+        fn try_fill(&self, dest: &mut [u8]) -> Result<(), RngError> {
+            if self.0.load(Ordering::Relaxed) {
+                return Err(RngError::Unavailable);
+            }
+            dest.fill(0x9a);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn identity_rotation_uses_configured_ticket_entropy_and_is_atomic() {
+        let mut rng = HmacDrbg::<Sha256>::new(b"ticket rotation fixture", b"nonce", &[]);
+        let identity =
+            Identity::self_signed_with_sources(&["localhost"], &tls::SystemClock, &mut rng)
+                .unwrap();
+        let entropy = Arc::new(TicketEntropy(AtomicBool::new(false)));
+        let source = Arc::clone(&entropy);
+        let config = Config::builder().rng(source).ticket_key([0x33; 32]).build();
+        let acceptor = Acceptor::with_config(config, identity.clone()).unwrap();
+        acceptor.set_identity(identity.clone()).unwrap();
+        let saved = acceptor.0.read().unwrap().clone();
+        assert_eq!(saved.ticket_key.as_ref().unwrap().as_bytes(), &[0x9a; 32]);
+        entropy.0.store(true, Ordering::Relaxed);
+        let error = acceptor.set_identity(identity).unwrap_err();
+        assert!(
+            error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<RngError>())
+                .is_some()
+        );
+        assert!(Arc::ptr_eq(&saved, &acceptor.0.read().unwrap()));
+    }
 }

@@ -7,7 +7,7 @@ mod connector;
 mod digest;
 mod error;
 mod handshake;
-#[cfg(feature = "http")]
+#[cfg(feature = "http-connector")]
 mod http;
 mod logins;
 mod md;
@@ -24,9 +24,9 @@ pub(crate) use straumr_http::tls;
 pub use crate::auth::{Exchange, LoginPolicy, LoginProvider, LoginScheme};
 pub use crate::bypass::{Bypass, Dialect};
 pub use crate::connector::{BlockingTunnel, ProxyConnector, Tunnel};
-pub use crate::error::{Error, Result};
+pub use crate::error::{Error, ProxyVariable, Result, SettingsProgramFailure};
 pub use crate::handshake::{Handshake, Limits, Progress, Step, drive};
-#[cfg(feature = "http")]
+#[cfg(feature = "http-connector")]
 pub use crate::http::HttpConnector;
 pub use crate::ntlm::Ntlm;
 #[cfg(feature = "pac")]

@@ -83,22 +83,24 @@ fn tags(h: &RequestHead<'_>, field: &str, tag: &str, strong: bool) -> bool {
 }
 impl Meta<'_> {
     fn plan(&self, h: &RequestHead<'_>) -> (Response, Option<(u64, u64)>) {
-        let modified = self.modified.map(httpdate::fmt_http_date);
+        use straumr_http_core::HttpDate;
+        let m = self
+            .modified
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        let modified = m.map(HttpDate::from_unix_seconds);
         let date = |name: &str| {
             unique(h, name)
                 .ok()
                 .flatten()
-                .and_then(|v| httpdate::parse_http_date(v).ok())
+                .and_then(HttpDate::parse_unix_seconds)
         };
-        let m = modified
-            .as_ref()
-            .and_then(|s| httpdate::parse_http_date(s).ok());
         let response = |code| {
             let mut r = Response::new(code)
                 .header("vary", "Accept-Encoding")
                 .header("etag", &self.tag);
             if let Some(d) = &modified {
-                r = r.header("last-modified", d)
+                r = r.header("last-modified", d.as_str());
             }
             r
         };
@@ -250,9 +252,13 @@ mod disk {
     pub struct Directory(File);
     impl Directory {
         pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
+            let root = root.as_ref();
             let dir = File::open(root)?;
             if !dir.metadata()?.is_dir() {
-                return Err(io::ErrorKind::NotADirectory.into());
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    format!("document root {}", root.display()),
+                ));
             }
             Ok(Self(dir))
         }
@@ -305,7 +311,7 @@ mod disk {
             }
             let modified = meta.modified().ok().filter(|t| {
                 t.duration_since(UNIX_EPOCH)
-                    .is_ok_and(|d| d.as_secs() < 253402300800)
+                    .is_ok_and(|d| d.as_secs() <= straumr_http_core::HttpDate::MAX_SECONDS)
             });
             let tag = format!(
                 "W/\"{coding}-{}-{}-{}-{}-{}\"",

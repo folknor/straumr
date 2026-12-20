@@ -3,6 +3,10 @@
 //! These are the comparisons needed by constant-time bignum arithmetic (e.g.
 //! deciding a conditional subtraction). They are defined for unsigned types
 //! only; signed ordering needs separate handling of the sign bit.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use super::Choice;
 

@@ -187,7 +187,6 @@ impl DistinguishedName {
 /// carry several, so this walks the raw RDNSequence instead of relying on
 /// the single [`DistinguishedName::email_address`] slot.
 // Consumed only by the `tls`-gated path validator (`tls::pki`).
-#[cfg_attr(not(all()), allow(dead_code))]
 pub(crate) fn email_addresses_in_name(name_der: &[u8]) -> Result<Vec<String>, Error> {
     let mut out = Vec::new();
     let mut reader = Reader::new(name_der);

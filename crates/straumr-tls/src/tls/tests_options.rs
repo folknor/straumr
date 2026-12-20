@@ -582,9 +582,9 @@ fn client_verification_failures_send_matching_alerts() {
     for v in [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2] {
         for case in &cases {
             let server_cfg = server_builder(v, v, case.chain.clone(), case.key.clone()).build();
-            let mut b = verifying_client(v, v, case.roots.clone_store());
+            let mut b = verifying_client(v, v, case.roots.clone());
             if let Some(crls) = &case.crls {
-                b = b.crls(crls.clone_store());
+                b = b.crls(crls.clone());
             }
             let client_cfg = b.build();
             let mut client = Connection::client(&client_cfg).unwrap();

@@ -194,7 +194,7 @@ fn a_refused_digest_password_is_not_sent_again() {
     assert!(heads[1].starts_with("CONNECT localhost:25 ") && heads[1].contains("Digest "));
 }
 
-#[cfg(feature = "http")]
+#[cfg(feature = "http-connector")]
 #[test]
 fn digest_on_forwarded_requests() {
     use straumr_http::{BlockingClient, Config, Error as HttpError, Request};

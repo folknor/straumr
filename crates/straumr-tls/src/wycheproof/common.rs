@@ -150,12 +150,10 @@ impl TestFile {
 
 /// Where the converted vectors live.
 pub fn vector_path(name: &str) -> PathBuf {
-    PathBuf::from(
-        std::env::var_os("STRAUMR_TEST_ROOT").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
-    )
-    .join("testdata")
-    .join("wycheproof")
-    .join(format!("{name}.txt"))
+    straumr_test_support::fixtures(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata")
+        .join("wycheproof")
+        .join(format!("{name}.txt"))
 }
 
 /// Loads `testdata/wycheproof/<name>.txt`.

@@ -1,0 +1,8 @@
+# The fuzz engine every fuzz package in the tree shares. No part of a
+# published crate.
+[package]
+name = "straumr-fuzz-engine"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"

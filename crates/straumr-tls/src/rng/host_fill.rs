@@ -1,5 +1,5 @@
 //! Chunked, fail-closed filling from a host entropy import that cannot signal
-//! failure - the browser / generic-host `purecrypto.random_get` backend in
+//! failure - the browser / generic-host `straumr_tls.random_get` backend in
 //! [`wasm`](super::wasm).
 //!
 //! The import has no return value, so a glue implementation that silently
@@ -27,6 +27,10 @@
 //!
 //! The logic is pure so it can be unit-tested natively with mock hosts; the
 //! module is compiled on the wasm target that uses it and under `test`.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 /// Largest request handed to the host in one call. Equals the per-call cap
 /// of `crypto.getRandomValues`, so glue need not chunk on its side.
@@ -88,35 +92,36 @@ pub(super) fn check(chunk: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Fills `dest` through `host`, handing it between [`TAIL_WINDOW`] and
-/// [`MAX_CHUNK`] bytes per call and failing closed (panicking) on any chunk
-/// the host did not fill.
-pub(super) fn fill_chunked(dest: &mut [u8], mut host: impl FnMut(&mut [u8])) {
+/// Fills `dest` through `host`. Each call draws at least one full
+/// sentinel window.
+pub(super) fn try_fill_chunked(
+    dest: &mut [u8],
+    mut host: impl FnMut(&mut [u8]),
+) -> Result<(), &'static str> {
     for chunk in dest.chunks_mut(MAX_CHUNK) {
         if chunk.len() < TAIL_WINDOW {
-            // Only the last chunk can be this short. Draw a full window so
-            // the sentinel check keeps its 2^-128 false-positive rate, then
-            // hand back the prefix. The unused tail is fresh entropy nobody
-            // will consume; wipe it rather than leave it on the stack.
-            let mut scratch = [0u8; TAIL_WINDOW];
-            fill_one(&mut scratch, &mut host);
+            let mut scratch = crate::zeroize::Zeroizing::new([0u8; TAIL_WINDOW]);
+            fill_one(&mut *scratch, &mut host)?;
             chunk.copy_from_slice(&scratch[..chunk.len()]);
-            crate::zeroize::Zeroize::zeroize(&mut scratch);
         } else {
-            fill_one(chunk, &mut host);
+            fill_one(chunk, &mut host)?;
         }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn fill_chunked(dest: &mut [u8], host: impl FnMut(&mut [u8])) {
+    if let Err(what) = try_fill_chunked(dest, host) {
+        panic!("straumr_tls.random_get host import {what}");
     }
 }
 
-/// One poisoned, checked host call over `chunk` (`TAIL_WINDOW..=MAX_CHUNK`
-/// bytes).
-fn fill_one(chunk: &mut [u8], host: &mut impl FnMut(&mut [u8])) {
+fn fill_one(chunk: &mut [u8], host: &mut impl FnMut(&mut [u8])) -> Result<(), &'static str> {
     debug_assert!((TAIL_WINDOW..=MAX_CHUNK).contains(&chunk.len()));
     poison(chunk);
     host(chunk);
-    if let Err(what) = check(chunk) {
-        panic!("purecrypto.random_get host import {what}");
-    }
+    check(chunk)
 }
 
 // The mock host records every request length in a `Vec`, and two of the cases
@@ -152,7 +157,7 @@ mod tests {
         }
         /// Writes the first `n` bytes of `buf` (the rest is left as-is).
         fn write_prefix(&mut self, buf: &mut [u8], n: usize) {
-            for b in buf[..n].iter_mut() {
+            for b in &mut buf[..n] {
                 *b = self.next();
             }
         }

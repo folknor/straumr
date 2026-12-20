@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     ec::{BoxedEcdsaPrivateKey, CurveId},
-    rng::{OsRng, RngCore},
+    rng::{CryptoRng, OsRng, RngCore},
     rsa::BoxedRsaPrivateKey,
 };
 use alloc::{vec, vec::Vec};
@@ -38,6 +38,15 @@ impl Certificate {
         validity: &Validity,
         extra_names: &[&str],
     ) -> Result<(Self, BoxedEcdsaPrivateKey), Error> {
+        Self::loopback_server_with_rng(validity, extra_names, &mut OsRng)
+    }
+
+    /// Creates the same identity with a caller-supplied cryptographic RNG.
+    pub fn loopback_server_with_rng(
+        validity: &Validity,
+        extra_names: &[&str],
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<(Self, BoxedEcdsaPrivateKey), Error> {
         use core::net::IpAddr;
         if !validity.accepts(&validity.not_before) {
             return Err(Error::Expired);
@@ -55,9 +64,9 @@ impl Certificate {
                 names.push(san);
             }
         }
-        let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut OsRng);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, rng).map_err(Error::Entropy)?;
         let mut serial = [0; 8];
-        OsRng.fill_bytes(&mut serial);
+        rng.try_fill_bytes(&mut serial).map_err(Error::Entropy)?;
         let cert = Self::self_signed_with_extensions(
             &CertSigner::Ecdsa(&key),
             &DistinguishedName::common_name("127.0.0.1"),
@@ -102,8 +111,15 @@ impl Ps256Signer {
     }
     /// Sign the original message bytes, e.g. the ASCII JWT signing input.
     pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
-        Ok(self
-            .0
-            .sign_pss::<crate::hash::Sha256, _>(message, &mut OsRng)?)
+        self.sign_with_rng(message, &mut OsRng)
+    }
+
+    /// Signs with a caller-supplied cryptographic source for the PSS salt.
+    pub fn sign_with_rng(
+        &self,
+        message: &[u8],
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<Vec<u8>, Error> {
+        Ok(self.0.sign_pss::<crate::hash::Sha256, _>(message, rng)?)
     }
 }

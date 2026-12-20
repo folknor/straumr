@@ -5,6 +5,10 @@
 //! Montgomery-form values is computed with [`MontModulus::mont_mul`], which
 //! yields `abR^-1 mod N` - i.e. the Montgomery form of `ab mod N` - using the
 //! CIOS algorithm with no data-dependent branches.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use super::Uint;
 use super::mul::mac;
@@ -681,7 +685,7 @@ mod tests {
     fn sqr_matches_mul_width<const L: usize>(rng: &mut u64) {
         for _ in 0..4 {
             let mut n_limbs = [0 as Limb; L];
-            for l in n_limbs.iter_mut() {
+            for l in &mut n_limbs {
                 *l = splitmix64(rng);
             }
             n_limbs[0] |= 1; // odd
@@ -761,7 +765,7 @@ mod tests {
     fn r2_matches_width<const L: usize>(rng: &mut u64) {
         for k in 0..8 {
             let mut v = [0 as Limb; L];
-            for l in v.iter_mut() {
+            for l in &mut v {
                 *l = splitmix64(rng);
             }
             // Full-width, short (leading zero limbs, as a half-width RSA

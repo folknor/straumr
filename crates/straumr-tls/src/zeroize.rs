@@ -58,8 +58,7 @@ pub trait Zeroize {
 ///
 /// This is purely documentary - it carries no methods - and lets generic code
 /// and readers see at a glance that a type takes care of its own cleanup.
-/// [`Zeroizing`] implements it; so does [`key::Secret`][crate::key::Secret].
-#[cfg_attr(not(any()), doc = "", doc = "[crate::key::Secret]: crate")]
+/// [`Zeroizing`] implements it.
 pub trait ZeroizeOnDrop {}
 
 /// Marker for `Copy` types whose [`Default`] value is the all-zero bit
@@ -232,14 +231,12 @@ impl Zeroize for Box<str> {
 /// [`ct::ConstantTimeEq`](crate::ct::ConstantTimeEq) instead.
 ///
 /// ```
-/// # #[cfg(all())] {
 /// use straumr_tls::zeroize::Zeroizing;
 ///
 /// let mut buf: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(64));
 /// buf.extend_from_slice(b"shared secret");
 /// assert_eq!(&buf[..6], b"shared");
 /// // dropped here: contents and spare capacity wiped
-/// # }
 /// ```
 pub struct Zeroizing<Z: Zeroize>(Z);
 

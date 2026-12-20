@@ -1,4 +1,29 @@
 //! OS-aware runtime probes. Only the test binary can mask features.
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TestProfile {
+    Host,
+    Portable,
+    SandyBridge,
+}
+
+#[cfg(test)]
+pub(crate) fn test_profile() -> TestProfile {
+    static PROFILE: std::sync::OnceLock<TestProfile> = std::sync::OnceLock::new();
+    *PROFILE.get_or_init(|| match std::env::var("STRAUMR_TEST_CPU").as_deref() {
+        Err(std::env::VarError::NotPresent) => TestProfile::Host,
+        Ok("portable") => TestProfile::Portable,
+        Ok("sandybridge") => TestProfile::SandyBridge,
+        _ => panic!("STRAUMR_TEST_CPU must be portable or sandybridge"),
+    })
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) fn expect_xmm() -> bool {
+    std::env::var_os("STRAUMR_EXPECT_XMM").is_some()
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::is_x86_feature_detected as has;
@@ -84,19 +109,19 @@ mod x86 {
             #[cfg(test)]
             let raw = {
                 let mut f = raw;
-                match std::env::var("STRAUMR_TEST_CPU").as_deref() {
-                    Ok("portable") => {
+                match super::test_profile() {
+                    super::TestProfile::Portable => {
                         f.sse2 = false;
                         f.bmi1 = false;
                         f.bmi2 = false;
                     }
-                    Ok("sandybridge") => {
+                    super::TestProfile::SandyBridge => {
                         f.avx2 = false;
                         f.sha = false;
                         f.bmi1 = false;
                         f.bmi2 = false;
                     }
-                    _ => {}
+                    super::TestProfile::Host => {}
                 }
                 f
             };
@@ -119,7 +144,7 @@ mod x86 {
     fn probes_match_supported_features() {
         let raw = Features::detect();
         let f = *features();
-        if std::env::var_os("STRAUMR_TEST_CPU").is_none() {
+        if super::test_profile() == super::TestProfile::Host {
             assert_eq!(f, raw.checked());
         }
         assert!(!aes() || has!("aes"));
@@ -207,10 +232,7 @@ macro_rules! arm_has {
 #[inline]
 pub(crate) fn neon() -> bool {
     #[cfg(test)]
-    if matches!(
-        std::env::var("STRAUMR_TEST_CPU").as_deref(),
-        Ok("portable" | "sandybridge")
-    ) {
+    if test_profile() != TestProfile::Host {
         return false;
     }
     arm_has!("neon")

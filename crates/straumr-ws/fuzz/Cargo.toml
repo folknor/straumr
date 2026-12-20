@@ -1,5 +1,6 @@
-# Coverage-guided fuzzing, in Rust alone: libFuzzer is C++, so src/engine.rs
-# does its part. A workspace of its own, and no part of the published crate.
+# Coverage-guided fuzzing, in Rust alone: libFuzzer is C++, so the shared
+# engine in fuzz/engine does its part. A workspace of its own, and no part of
+# the published crate.
 #
 #     brokkr run TARGET SECONDS [SEED]      (from this directory)
 [package]
@@ -10,7 +11,8 @@ publish = false
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-straumr-ws = { path = "..", features = ["tokio"] }
+straumr-fuzz-engine = { path = "../../../fuzz/engine" }
+straumr-ws ={ path = "..", features = ["tokio"] }
 tokio = { version = "1", default-features = false, features = ["rt", "time", "test-util"] }
 # The other side of the differential target. Pure Rust without its TLS features.
 tungstenite = { version = "0.30", default-features = false }

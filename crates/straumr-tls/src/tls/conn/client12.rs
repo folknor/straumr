@@ -106,6 +106,7 @@ pub(crate) struct ClientConfig12 {
     /// server certificate verification fails with `BadCertificate` rather
     /// than skipping the validity checks.
     pub verification_time: Option<Time>,
+    pub(crate) clock: alloc::sync::Arc<dyn crate::tls::Clock>,
     /// ALPN protocols to offer (RFC 7301), in preference order. Empty
     /// suppresses the extension.
     pub alpn_protocols: Vec<Vec<u8>>,
@@ -204,6 +205,7 @@ impl ClientConfig12 {
             certificate_verifier: None,
             verify_certificates: true,
             verification_time: None,
+            clock: alloc::sync::Arc::new(crate::tls::SystemClock),
             alpn_protocols: Vec::new(),
             cipher_suites: None,
             groups: GROUPS_12.to_vec(),
@@ -477,7 +479,7 @@ impl Drop for StoredSession12 {
 /// offering it to `server_name` under this config - the check the TLS 1.3
 /// client applies to its own sessions.
 fn drop_unusable_session(config: &mut ClientConfig12, server_name: &str) {
-    let now = system_now();
+    let now = config.clock.unix_seconds().map(Time::from_unix);
     if config
         .session
         .as_ref()
@@ -666,13 +668,9 @@ enum State {
     Closed,
 }
 
-/// The system clock, when available; `None` for `no_std`.
+#[cfg(test)]
 fn system_now() -> Option<Time> {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|d| Time::from_unix(d.as_secs()))
+    crate::tls::connection::clock().map(Time::from_unix)
 }
 
 /// A TLS 1.2 client connection.
@@ -924,11 +922,11 @@ impl ClientConnection12 {
     ) -> Result<Self, Error> {
         let mut config = config;
         drop_unusable_session(&mut config, server_name);
-        let x25519 = X25519PrivateKey::generate(rng);
-        let p256 = BoxedEcdhPrivateKey::generate(CurveId::P256, rng);
-        let p384 = BoxedEcdhPrivateKey::generate(CurveId::P384, rng);
+        let x25519 = X25519PrivateKey::try_generate(rng).map_err(Error::Entropy)?;
+        let p256 = BoxedEcdhPrivateKey::try_generate(CurveId::P256, rng).map_err(Error::Entropy)?;
+        let p384 = BoxedEcdhPrivateKey::try_generate(CurveId::P384, rng).map_err(Error::Entropy)?;
         let mut random: Random = [0u8; 32];
-        rng.fill_bytes(&mut random);
+        rng.try_fill_bytes(&mut random).map_err(Error::Entropy)?;
 
         let offered_suites: Vec<CipherSuite> = suites
             .iter()
@@ -946,9 +944,10 @@ impl ClientConnection12 {
             .filter(|s| !s.ticket.is_empty())
             .map(|_| {
                 let mut sid = alloc::vec![0u8; 32];
-                rng.fill_bytes(&mut sid);
-                sid
-            });
+                rng.try_fill_bytes(&mut sid).map_err(Error::Entropy)?;
+                Ok::<_, Error>(sid)
+            })
+            .transpose()?;
 
         // RFC 7627 applies to every TLS version from 1.0 up, so the
         // ClientHello always carries `extended_master_secret` - on the
@@ -960,7 +959,7 @@ impl ClientConnection12 {
             signing_seed: crate::tls::crypto::sign::SigningSeed::reserve(
                 config.client_cert.as_ref(),
                 rng,
-            ),
+            )?,
             config,
             server_name: String::from(server_name),
             state: State::WaitServerHello,
@@ -1099,9 +1098,9 @@ impl ClientConnection12 {
                 None => Vec::new(),
             };
 
-        let x25519 = X25519PrivateKey::generate(rng);
-        let p256 = BoxedEcdhPrivateKey::generate(CurveId::P256, rng);
-        let p384 = BoxedEcdhPrivateKey::generate(CurveId::P384, rng);
+        let x25519 = X25519PrivateKey::try_generate(rng).map_err(Error::Entropy)?;
+        let p256 = BoxedEcdhPrivateKey::try_generate(CurveId::P256, rng).map_err(Error::Entropy)?;
+        let p384 = BoxedEcdhPrivateKey::try_generate(CurveId::P384, rng).map_err(Error::Entropy)?;
 
         let mut conn = ClientConnection12 {
             signing_seed,
@@ -1421,6 +1420,12 @@ impl ClientConnection12 {
         core::mem::take(&mut self.outbuf)
     }
 
+    /// [`write_tls`](Self::write_tls) appending to `out`; returns the count.
+    /// Into an empty `out` the buffers trade places, so nothing allocates.
+    pub fn write_tls_into(&mut self, out: &mut Vec<u8>) -> usize {
+        super::common::drain_into(&mut self.outbuf, out)
+    }
+
     /// Whether there are bytes queued for transmission.
     pub fn wants_write(&self) -> bool {
         !self.outbuf.is_empty()
@@ -1495,6 +1500,13 @@ impl ClientConnection12 {
     /// Removes and returns any received application plaintext.
     pub fn take_received_plaintext(&mut self) -> Vec<u8> {
         core::mem::take(&mut self.app_in)
+    }
+
+    /// [`take_received_plaintext`](Self::take_received_plaintext) appending
+    /// to `out`; returns the count. Into an empty `out` the buffers trade
+    /// places, so nothing allocates.
+    pub fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
+        super::common::drain_into(&mut self.app_in, out)
     }
 
     /// Queues a `close_notify` warning alert. Idempotent: a second call is a
@@ -2214,7 +2226,11 @@ impl ClientConnection12 {
                 .map_err(|_| Error::BadCertificate)?;
 
             let key = if self.config.verify_certificates {
-                let now = self.config.verification_time.clone().or_else(system_now);
+                let now = self
+                    .config
+                    .verification_time
+                    .clone()
+                    .or_else(|| self.config.clock.unix_seconds().map(Time::from_unix));
                 // no_std has no clock (`system_now` is `None`): without a
                 // configured `verification_time`, chain validation would run
                 // with no reference time and silently skip every notBefore /
@@ -2328,7 +2344,11 @@ impl ClientConnection12 {
             let leaf_der = self.cert_chain.first().ok_or(Error::BadCertificate)?;
             let leaf = crate::x509::Certificate::from_der(leaf_der.clone())
                 .map_err(|_| Error::BadCertificate)?;
-            let now = self.config.verification_time.clone().or_else(system_now);
+            let now = self
+                .config
+                .verification_time
+                .clone()
+                .or_else(|| self.config.clock.unix_seconds().map(Time::from_unix));
             // Same no_std guard as the chain check: a staple checked with no
             // reference time has no thisUpdate / nextUpdate window at all.
 
@@ -2666,7 +2686,12 @@ impl ClientConnection12 {
             // could not encode. Like the TLS 1.3 client, keep only tickets up
             // to `MAX_SESSION_TICKET_LEN`; the handshake itself is unaffected.
             if !nst.ticket.is_empty() && nst.ticket.len() <= super::client::MAX_SESSION_TICKET_LEN {
-                self.received_ticket = system_now().map(|time| (nst.ticket, time));
+                self.received_ticket = self
+                    .config
+                    .clock
+                    .unix_seconds()
+                    .map(Time::from_unix)
+                    .map(|time| (nst.ticket, time));
                 self.received_ticket_lifetime = nst.lifetime;
             }
             self.transcript.update(raw);
@@ -2840,7 +2865,9 @@ fn alert_for(error: &Error) -> AlertDescription {
         }
         Error::RecordOverflow => AlertDescription::RecordOverflow,
         Error::UnsupportedExtension => AlertDescription::UnsupportedExtension,
-        Error::TooManyRecords | Error::PlaintextBufferFull => AlertDescription::InternalError,
+        Error::TooManyRecords | Error::PlaintextBufferFull | Error::Entropy(_) => {
+            AlertDescription::InternalError
+        }
         Error::NoApplicationProtocol => AlertDescription::NoApplicationProtocol,
         Error::DecryptError => AlertDescription::DecryptError,
         Error::CertificateRequired => AlertDescription::CertificateRequired,

@@ -1,5 +1,9 @@
-//! Unlinks a bound socket path. Adapted from net-io local.rs under MIT. See NOTICE.
-use std::{io, path::PathBuf};
+//! Unix socket path handling. The identity check is adapted from net-io
+//! local.rs and the stale-socket probe from rama-unix, both under MIT. See NOTICE.
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 pub(super) struct SocketFile {
     path: PathBuf,
@@ -12,11 +16,14 @@ impl SocketFile {
         Ok(Self { path, id })
     }
 }
-fn identity(path: &std::path::Path) -> io::Result<(u64, u64)> {
+fn identity(path: &Path) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let meta = std::fs::symlink_metadata(path)?;
     if !meta.file_type().is_socket() {
-        return Err(io::ErrorKind::InvalidInput.into());
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a Unix socket", path.display()),
+        ));
     }
     Ok((meta.dev(), meta.ino()))
 }
@@ -26,5 +33,104 @@ impl Drop for SocketFile {
         if identity(&self.path).ok() == Some(self.id) {
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+}
+
+/// Clear `path` for a bind: remove a socket file that no listener serves, as
+/// a SIGKILL, OOM kill or abort leaves behind. A missing path is fine. Anything
+/// that is not a socket, a symlink included, is `AlreadyExists` and is never
+/// removed; a live listener is `AddrInUse`.
+pub(super) fn prepare(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !meta.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} exists and is not a Unix socket", path.display()),
+        ));
+    }
+    // On the BSDs a stream connect is also refused by a live listener whose
+    // backlog is full; a datagram connect is refused only when nothing is
+    // bound to the path, so a working server's socket is never deleted.
+    let probe = std::os::unix::net::UnixDatagram::unbound()?;
+    probe.set_nonblocking(true)?;
+    match probe.connect(path) {
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "unix socket path is served by a live listener",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prepare;
+    use std::{io, os::unix::net::UnixListener};
+
+    #[test]
+    fn a_stale_socket_is_removed() {
+        let scratch = straumr_test_support::Scratch::new("stale");
+        let dir = scratch.path();
+        let path = dir.join("s.sock");
+        // std listeners leave their socket file behind.
+        drop(UnixListener::bind(&path).unwrap());
+        assert!(path.exists());
+        prepare(&path).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_missing_path_is_fine() {
+        let scratch = straumr_test_support::Scratch::new("missing");
+        let dir = scratch.path();
+        prepare(&dir.join("none.sock")).unwrap();
+    }
+
+    #[test]
+    fn a_live_listener_keeps_its_path() {
+        let scratch = straumr_test_support::Scratch::new("live");
+        let dir = scratch.path();
+        let path = dir.join("live.sock");
+        let live = UnixListener::bind(&path).unwrap();
+        let dgram = dir.join("dgram.sock");
+        let _d = std::os::unix::net::UnixDatagram::bind(&dgram).unwrap();
+        for p in [&path, &dgram] {
+            assert_eq!(prepare(p).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        }
+        std::os::unix::net::UnixStream::connect(&path).unwrap();
+        live.accept().unwrap();
+    }
+
+    #[test]
+    fn other_files_are_left_alone() {
+        let scratch = straumr_test_support::Scratch::new("other");
+        let dir = scratch.path();
+        let file = dir.join("file.sock");
+        std::fs::write(&file, "data").unwrap();
+        let stale = dir.join("stale.sock");
+        drop(UnixListener::bind(&stale).unwrap());
+        let link = dir.join("link.sock");
+        std::os::unix::fs::symlink(&stale, &link).unwrap();
+        for p in [file.as_path(), link.as_path(), dir] {
+            assert_eq!(prepare(p).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "data");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(stale.exists());
     }
 }

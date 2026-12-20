@@ -127,6 +127,7 @@ pub(crate) struct ServerConfig12 {
     /// `no_std` targets or for reproducible verification via
     /// [`ServerConfig12::with_verification_time`].
     verification_time: Option<crate::x509::Time>,
+    pub(crate) clock: alloc::sync::Arc<dyn crate::tls::Clock>,
     /// Optional DER-encoded OCSP response stapled when the client opted
     /// into OCSP stapling via the `status_request` extension. On TLS 1.2
     /// the bytes are emitted as the body of a `CertificateStatus`
@@ -228,6 +229,7 @@ impl ServerConfig12 {
             ticket_lifetime: 7200,
             crls: crate::tls::pki::CrlStore::new(),
             verification_time: None,
+            clock: alloc::sync::Arc::new(crate::tls::SystemClock),
             stapled_ocsp_response: None,
             key_log: None,
             require_ems: true,
@@ -889,6 +891,12 @@ impl<R: RngCore> ServerConnection12<R> {
         core::mem::take(&mut self.outbuf)
     }
 
+    /// [`write_tls`](Self::write_tls) appending to `out`; returns the count.
+    /// Into an empty `out` the buffers trade places, so nothing allocates.
+    pub fn write_tls_into(&mut self, out: &mut Vec<u8>) -> usize {
+        super::common::drain_into(&mut self.outbuf, out)
+    }
+
     /// Whether there are bytes queued for transmission.
     pub fn wants_write(&self) -> bool {
         !self.outbuf.is_empty()
@@ -962,6 +970,13 @@ impl<R: RngCore> ServerConnection12<R> {
     /// Removes and returns any received application plaintext.
     pub fn take_received_plaintext(&mut self) -> Vec<u8> {
         core::mem::take(&mut self.app_in)
+    }
+
+    /// [`take_received_plaintext`](Self::take_received_plaintext) appending
+    /// to `out`; returns the count. Into an empty `out` the buffers trade
+    /// places, so nothing allocates.
+    pub fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
+        super::common::drain_into(&mut self.app_in, out)
     }
 
     /// Queues a `close_notify` warning alert. Idempotent: a second call is a
@@ -1507,7 +1522,9 @@ impl<R: RngCore> ServerConnection12<R> {
             self.transcript.update(raw);
 
             let mut server_random: Random = [0u8; 32];
-            self.rng.fill_bytes(&mut server_random);
+            self.rng
+                .try_fill_bytes(&mut server_random)
+                .map_err(Error::Entropy)?;
             // RFC 8446 §4.1.3: ONLY a TLS-1.3-capable server that negotiates
             // TLS 1.2 embeds the `DOWNGRD\x01` sentinel - it tells a 1.3-aware
             // client "I support 1.3 but we're at 1.2", which the client treats
@@ -1608,7 +1625,9 @@ impl<R: RngCore> ServerConnection12<R> {
         // version-spanning server that negotiated down to 1.2). A pinned 1.2
         // server must NOT set it, or 1.3-capable clients abort the handshake.
         let mut server_random: Random = [0u8; 32];
-        self.rng.fill_bytes(&mut server_random);
+        self.rng
+            .try_fill_bytes(&mut server_random)
+            .map_err(Error::Entropy)?;
         if self.config.supports_tls13 {
             apply_downgrade_sentinel(&mut server_random);
         }
@@ -1649,7 +1668,7 @@ impl<R: RngCore> ServerConnection12<R> {
     }
 
     fn ticket_now(&self) -> Option<u64> {
-        crate::tls::connection::clock().filter(|t| *t != 0)
+        self.config.clock.unix_seconds().filter(|t| *t != 0)
     }
 
     /// Whether this engine can issue / accept RFC 5077 tickets: a key must be
@@ -2085,11 +2104,22 @@ impl<R: RngCore> ServerConnection12<R> {
         // to the system clock under `std` (F1) and failing closed when there
         // is no clock at all. mTLS: the leaf is a client cert, so require
         // `id-kp-clientAuth` EKU.
+        let now = self
+            .config
+            .verification_time
+            .clone()
+            .or_else(|| {
+                self.config
+                    .clock
+                    .unix_seconds()
+                    .map(crate::x509::Time::from_unix)
+            })
+            .ok_or(Error::CertificateExpired)?;
         let leaf_key = crate::tls::pki::verify_client_chain(
             &policy.roots,
             &self.config.crls,
             &chain,
-            self.config.verification_time.as_ref(),
+            Some(&now),
             &self.config.signature_policy,
         )?;
         super::common::run_certificate_verifier(
@@ -2173,19 +2203,21 @@ impl<R: RngCore> ServerConnection12<R> {
         // Generate our ephemeral key and capture the on-wire share.
         let point: Vec<u8> = match group {
             NamedGroup::X25519 => {
-                let sk = X25519PrivateKey::generate(&mut self.rng);
+                let sk = X25519PrivateKey::try_generate(&mut self.rng).map_err(Error::Entropy)?;
                 let pk = sk.public_key().to_vec();
                 self.x25519 = Some(sk);
                 pk
             }
             NamedGroup::SECP256R1 => {
-                let sk = BoxedEcdhPrivateKey::generate(CurveId::P256, &mut self.rng);
+                let sk = BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut self.rng)
+                    .map_err(Error::Entropy)?;
                 let pk = sk.public_key().to_sec1();
                 self.p256 = Some(sk);
                 pk
             }
             NamedGroup::SECP384R1 => {
-                let sk = BoxedEcdhPrivateKey::generate(CurveId::P384, &mut self.rng);
+                let sk = BoxedEcdhPrivateKey::try_generate(CurveId::P384, &mut self.rng)
+                    .map_err(Error::Entropy)?;
                 let pk = sk.public_key().to_sec1();
                 self.p384 = Some(sk);
                 pk
@@ -2476,7 +2508,7 @@ impl<R: RngCore> ServerConnection12<R> {
             let ticket = seal_ticket(&mut self.rng, &key, &plain_bytes);
             super::wipe(&mut plain_bytes);
             super::wipe(&mut key);
-            ticket
+            ticket?
         };
         let nst = NewSessionTicket12 {
             lifetime: self.config.ticket_lifetime,
@@ -2564,7 +2596,9 @@ fn alert_for(error: &Error) -> AlertDescription {
         }
         Error::InappropriateFallback => AlertDescription::INAPPROPRIATE_FALLBACK,
         Error::RecordOverflow => AlertDescription::RecordOverflow,
-        Error::TooManyRecords | Error::PlaintextBufferFull => AlertDescription::InternalError,
+        Error::TooManyRecords | Error::PlaintextBufferFull | Error::Entropy(_) => {
+            AlertDescription::InternalError
+        }
         Error::NoApplicationProtocol => AlertDescription::NoApplicationProtocol,
         Error::DecryptError => AlertDescription::DecryptError,
         Error::CertificateRequired => AlertDescription::CertificateRequired,
@@ -3317,7 +3351,7 @@ mod tests {
             alpn: None,
             client_leaf,
         };
-        seal_ticket(&mut engine.rng, &key, &plain.encode())
+        seal_ticket(&mut engine.rng, &key, &plain.encode()).unwrap()
     }
 
     fn ticket_engine(config: ServerConfig12) -> ServerConnection12<HmacDrbg<Sha256>> {
@@ -3457,7 +3491,7 @@ mod tests {
             client_leaf: None,
         };
         // Sealed under the raw configured key, as the old code did.
-        let legacy_ticket = seal_ticket(&mut engine.rng, &key, &plain.encode());
+        let legacy_ticket = seal_ticket(&mut engine.rng, &key, &plain.encode()).unwrap();
         let mut server = ticket_engine(cfg());
         assert!(server.try_resume(&legacy_ticket, &[TICKET_SUITE]).is_none());
     }
@@ -3595,7 +3629,7 @@ mod tests {
             alpn: Some(b"h2".to_vec()),
             client_leaf: None,
         };
-        let ticket = seal_ticket(&mut issuer.rng, &seal, &plain.encode());
+        let ticket = seal_ticket(&mut issuer.rng, &seal, &plain.encode()).unwrap();
 
         // This ClientHello offered no ALPN: nothing may be sent back.
         let mut silent = ticket_engine(cfg());

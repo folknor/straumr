@@ -6,15 +6,15 @@ or a slow test in a library's unit tests.
 
 ## Rules, and what holds each
 
-- **Every feature is checked, in one sweep.** The `all` entry in `brokkr.toml`
-  lists every feature of every crate, package-qualified, with `packages`
-  naming every member, because this is a virtual workspace. It is the shape
-  brokkr's no-`[[check]]` fallback ran (`--all-features`), and it stays:
-  a build break behind a feature is invisible at default features. A feature
-  added to a crate goes into that list too. Nothing checks this but review.
-  Every extra `[[check]]` entry is another lane, and lanes run one after
-  another, so a cheaper shape (say no-default-features) belongs in a
-  `[[lint_sweep]]`, which runs clippy and no tests.
+- **The test sweep enables every feature.** The workspace script compares
+  the package and feature lists in the `all` sweep against the manifests.
+  Separate clippy sweeps build defaults, no defaults, server web and stub,
+  and the ureq connector without bundled roots. Windows MSVC and AArch64
+  Linux musl sweeps require the corresponding rustup standard libraries.
+  Cross-target sweeps type-check their targets and run no target binaries.
+- **Local test defaults.** An unqualified `brokkr test` selects
+  `straumr-server`. The dev profile optimizes dependencies at level 2 to
+  reduce test execution time.
 - **The test binaries run concurrently.** `parallel = { budget = "cores" }`
   on the sweep. Without it cargo runs the binaries one after another, and the
   test phase is the sum of every binary's slowest tail. The budget follows the
@@ -65,3 +65,6 @@ alone for 5.8 s on 7 of 16 slots. Its slowest unit tests were
 `bignum::safegcd::tests::matches_fermat_on_edges_and_random` (13.9 s) and
 `bignum::boxed_montgomery::tests::dispatched_pow_matches_portable` (6.9 s);
 those two set the floor of the whole test phase.
+
+The full gate checks for installed interop peers. See [Test
+environment](test-environment.md) for the tool list and scratch settings.

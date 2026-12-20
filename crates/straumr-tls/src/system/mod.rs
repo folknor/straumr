@@ -72,9 +72,16 @@ impl SystemTrust {
     pub fn with_extra_roots(roots: impl IntoIterator<Item = Vec<u8>>) -> io::Result<Self> {
         let extras = roots
             .into_iter()
-            .map(Extra::parse)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            .enumerate()
+            .map(|(index, der)| {
+                Extra::parse(der).map_err(|error| {
+                    straumr_diagnostics::report!(
+                        straumr_diagnostics::Event::TlsExtraRootRejected { index }
+                    );
+                    io::Error::new(io::ErrorKind::InvalidInput, ExtraRootError { index, error })
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         #[cfg(windows)]
         return Ok(Self {
             verifier: alloc::sync::Arc::new(windows::Verifier::new(extras)),
@@ -160,13 +167,49 @@ struct Extra {
     issues: bool,
 }
 
+#[derive(Debug)]
+struct ExtraRootError {
+    index: usize,
+    error: ExtraError,
+}
+
+impl core::fmt::Display for ExtraRootError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "extra root at index {}: {}", self.index, self.error)
+    }
+}
+
+impl core::error::Error for ExtraRootError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match &self.error {
+            ExtraError::X509(error) => Some(error),
+            ExtraError::IssuerMismatch => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum ExtraError {
+    X509(crate::x509::Error),
+    IssuerMismatch,
+}
+
+impl core::fmt::Display for ExtraError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::X509(error) => error.fmt(f),
+            Self::IssuerMismatch => f.write_str("subject and issuer differ"),
+        }
+    }
+}
+
 impl Extra {
-    fn parse(der: Vec<u8>) -> Result<Self, Error> {
+    fn parse(der: Vec<u8>) -> Result<Self, ExtraError> {
         const KEY_CERT_SIGN: u16 = crate::x509::KeyUsageBits::KEY_CERT_SIGN.0;
-        let bad = |_| Error::BadCertificate;
+        let bad = ExtraError::X509;
         let cert = Certificate::parse_der(&der).map_err(bad)?;
         if cert.subject_der().map_err(bad)? != cert.issuer_der().map_err(bad)? {
-            return Err(Error::BadCertificate);
+            return Err(ExtraError::IssuerMismatch);
         }
         let ca = match cert.basic_constraints().map_err(bad)? {
             Some((ca, _)) => ca,

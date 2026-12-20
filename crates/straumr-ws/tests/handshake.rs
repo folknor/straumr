@@ -368,7 +368,7 @@ fn test_extra_headers_reserved_and_bad_values_refused() {
         let h = straumr_ws::ClientHandshake::with_nonce([0; 16]).with_header(name, value);
         assert_eq!(
             h.write_request("a", "/", &mut out),
-            Err(straumr_ws::HandshakeError::InvalidRequest),
+            Err(straumr_ws::HandshakeError::InvalidExtraHeader),
             "{name}"
         );
     }
@@ -381,7 +381,7 @@ fn test_extra_headers_reserved_and_bad_values_refused() {
     .unwrap();
     assert_eq!(
         server.write_response_with(None, &[("Sec-WebSocket-Accept", b"x")], &mut out),
-        Err(straumr_ws::HandshakeError::InvalidRequest)
+        Err(straumr_ws::HandshakeError::InvalidExtraHeader)
     );
     assert!(out.is_empty());
     server

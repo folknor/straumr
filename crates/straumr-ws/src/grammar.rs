@@ -1,5 +1,6 @@
 //! The RFC 9110 grammar the opening handshake needs: tokens, optional
 //! whitespace, field values, `#rule` lists of them, `Host`, and `Origin`.
+//! Tokens, OWS, field values, and protocols are straumr-http-core's.
 //! What does not parse is refused, never skipped.
 
 use std::{
@@ -7,64 +8,9 @@ use std::{
     str::FromStr,
 };
 
-/// `tchar` (RFC 9110 section 5.6.2).
-const fn is_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-
-/// `field-vchar / SP / HTAB / obs-text` (RFC 9110 section 5.5).
-const fn is_field_text(b: u8) -> bool {
-    matches!(b, b'\t' | 0x20..=0x7e | 0x80..)
-}
-
-const fn is_ows(b: u8) -> bool {
-    b == b' ' || b == b'\t'
-}
-
-/// Whether `s` is a token: non-empty, every byte `tchar`.
-pub(crate) fn is_token(s: &[u8]) -> bool {
-    !s.is_empty() && s.iter().all(|&b| is_tchar(b))
-}
-
-/// Whether `s` holds no control byte other than a tab.
-pub(crate) fn is_field_value(s: &[u8]) -> bool {
-    s.iter().all(|&b| is_field_text(b))
-}
-
-/// `s` without leading and trailing SP and HTAB. `trim_ascii` would also
-/// strip vertical tab and form feed, which must be refused, not removed.
-pub(crate) fn trim_ows(mut s: &[u8]) -> &[u8] {
-    while let [first, rest @ ..] = s {
-        if !is_ows(*first) {
-            break;
-        }
-        s = rest;
-    }
-    while let [rest @ .., last] = s {
-        if !is_ows(*last) {
-            break;
-        }
-        s = rest;
-    }
-    s
-}
+// Tokens, OWS, field values, and protocols are the HTTP engine's own rules,
+// so a handshake accepts exactly what the server's parser does.
+pub(crate) use straumr_http_core::grammar::{is_field_value, is_protocol, is_token, trim_ows};
 
 /// The elements of a `#rule` list (RFC 9110 section 5.6.1), trimmed, empty
 /// ones skipped. Every list in a handshake has tokens for elements, so a
@@ -75,12 +21,6 @@ pub(crate) fn list(value: &[u8]) -> impl Iterator<Item = &[u8]> {
         .split(|&b| b == b',')
         .map(trim_ows)
         .filter(|e| !e.is_empty())
-}
-
-/// `protocol = protocol-name [ "/" protocol-version ]` (RFC 9110 section
-/// 7.8), both tokens.
-pub(crate) fn is_protocol(s: &[u8]) -> bool {
-    s.splitn(2, |&b| b == b'/').all(is_token)
 }
 
 /// A host (RFC 3986 section 3.2.2).
@@ -116,7 +56,7 @@ impl Host<'_> {
             let text = std::str::from_utf8(inner).ok()?;
             return Ipv6Addr::from_str(text).ok().map(Host::V6);
         }
-        if s.is_empty() || !s.iter().all(|&b| is_reg_name(b)) {
+        if s.is_empty() || s.contains(&b'%') {
             return None;
         }
         let bare = s.strip_suffix(b".").unwrap_or(s);
@@ -135,28 +75,6 @@ impl Host<'_> {
     }
 }
 
-/// `unreserved / sub-delims` (RFC 3986).
-const fn is_reg_name(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'-' | b'.'
-                | b'_'
-                | b'~'
-                | b'!'
-                | b'$'
-                | b'&'
-                | b'\''
-                | b'('
-                | b')'
-                | b'*'
-                | b'+'
-                | b','
-                | b';'
-                | b'='
-        )
-}
-
 /// `uri-host [ ":" port ]`, the host never empty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HostPort<'a> {
@@ -169,6 +87,11 @@ pub(crate) struct HostPort<'a> {
 impl<'a> HostPort<'a> {
     /// Parses an authority exactly as given: no whitespace, no userinfo.
     pub(crate) fn parse(s: &'a [u8]) -> Option<Self> {
+        // The HTTP core validates wire syntax. WebSocket origin policy also
+        // needs a concrete IP or name and a port that can be used to connect.
+        if !straumr_http_core::grammar::is_host_value(s) {
+            return None;
+        }
         let split = if s.first() == Some(&b'[') {
             s.iter().position(|&b| b == b']')? + 1
         } else {

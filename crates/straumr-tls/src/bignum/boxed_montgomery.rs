@@ -3,6 +3,14 @@
 //! A runtime-width port of [`MontModulus`](super::MontModulus): same CIOS
 //! multiplication and square-and-multiply-always exponentiation, over
 //! `Vec<Limb>` scratch so the modulus width is chosen at runtime.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
+#![allow(
+    clippy::cast_sign_loss,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
 
 use super::boxed::{BoxedUint, adc_limbs, sbb_limbs, select_limbs};
 use super::montgomery::{inv_mod_2_64, mont_mul_kernel, mont_sqr_kernel};
@@ -715,7 +723,7 @@ impl BoxedMontModulus {
         zeroize_limbs(&mut acc);
         zeroize_limbs(&mut t);
         zeroize_limbs(&mut nxt);
-        for entry in table.iter_mut() {
+        for entry in &mut table {
             zeroize_limbs(entry);
         }
         result
@@ -726,7 +734,6 @@ impl BoxedMontModulus {
     /// the same public bound `bits`. On the IFMA backend, two moduli of the
     /// same width run in lock step (the RSA CRT halves); otherwise this is
     /// two `pow_bits` calls.
-    #[cfg_attr(not(all()), allow(dead_code))]
     pub(crate) fn pow_bits_pair(
         ma: &Self,
         base_a: &BoxedUint,
@@ -775,7 +782,6 @@ impl BoxedMontModulus {
     /// Two independent [`pow2_bits`](Self::pow2_bits), run in lock step on
     /// the IFMA backend when the moduli have the same width.
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(not(all()), allow(dead_code))]
     pub(crate) fn pow2_bits_pair(
         ma: &Self,
         (a1, x1, b1, y1): (&BoxedUint, &BoxedUint, &BoxedUint, &BoxedUint),
@@ -815,7 +821,7 @@ impl BoxedMontModulus {
                 ],
                 [&mut oa, &mut ob],
             );
-            for v in ins.iter_mut() {
+            for v in &mut ins {
                 zeroize_limbs(v);
             }
             return (BoxedUint::from_limbs(oa), BoxedUint::from_limbs(ob));

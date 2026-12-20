@@ -55,7 +55,7 @@ fn drivers_close_and_truncation() {
                 s.write_all(&[5; 40000]).unwrap();
                 if clean {
                     s.close().unwrap();
-                    assert_eq!(s.read(&mut [0]).unwrap(), 0)
+                    assert_eq!(s.read(&mut [0]).unwrap(), 0);
                 }
             });
             let cfg = Config::builder()
@@ -74,9 +74,9 @@ fn drivers_close_and_truncation() {
             assert_eq!(out, vec![5; 40000]);
             if clean {
                 assert_eq!(result.unwrap(), 40000);
-                assert_eq!(s.read(&mut [1]).unwrap(), 0)
+                assert_eq!(s.read(&mut [1]).unwrap(), 0);
             } else {
-                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof)
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
             }
             peer.join().unwrap();
         }
@@ -474,16 +474,16 @@ mod http {
                 assert!(matches!(
                     response.unwrap_err(),
                     ureq::Error::Timeout(ureq::Timeout::PerRead)
-                ))
+                ));
             } else {
                 let body = response.unwrap().body_mut().read_to_string();
                 if mode == "ok" || mode == "explicitly insecure" {
-                    assert_eq!(body.unwrap(), "hello")
+                    assert_eq!(body.unwrap(), "hello");
                 } else {
                     assert!(matches!(
                         body.unwrap_err(),
                         ureq::Error::Timeout(ureq::Timeout::PerRead)
-                    ))
+                    ));
                 }
             }
             peer.join().unwrap();

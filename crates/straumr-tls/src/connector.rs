@@ -92,7 +92,7 @@ impl<T: Transport> Connector<T> for TlsConnector {
             .os_rng()
             .server_name(host)
             .require_extended_master_secret(!self.allow_legacy_ems)
-            .alpn(vec![b"http/1.1".to_vec()]);
+            .alpn(vec![crate::ALPN_HTTP_11.to_vec()]);
         let cfg = match &self.trust {
             Trust::Roots(r) => cfg.roots(r.clone()),
             Trust::Dangerous => cfg.dangerously_accept_invalid_certificates(),

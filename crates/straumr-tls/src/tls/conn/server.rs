@@ -142,12 +142,6 @@ impl ReplayWindow {
     /// the connection may accept 0-RTT; `false` indicates a replay - or a
     /// window full of live binders, in which case 0-RTT is refused (fail
     /// closed) rather than a live binder evicted.
-    pub(crate) fn check_and_insert(&self, binder: &[u8]) -> bool {
-        self.check_and_insert_at(binder, std::time::Instant::now())
-    }
-
-    /// [`check_and_insert`](Self::check_and_insert) against an explicit
-    /// clock, so tests can drive expiry deterministically.
     fn check_and_insert_at(&self, binder: &[u8], now: std::time::Instant) -> bool {
         let mut inner = self.inner.lock().expect("replay window poisoned");
         // Sweep expired entries first: they can no longer pass the
@@ -162,6 +156,8 @@ impl ReplayWindow {
             return false;
         }
         if inner.order.len() >= inner.cap {
+            drop(inner);
+            straumr_diagnostics::report!(straumr_diagnostics::Event::TlsReplayWindowFull);
             return false;
         }
         let expiry = now + std::time::Duration::from_millis(REPLAY_WINDOW_RETENTION_MS);
@@ -290,6 +286,7 @@ pub(crate) struct ServerConfig {
     /// than accepted with its validity period unchecked. Set explicitly via
     /// [`ServerConfig::with_verification_time`].
     verification_time: Option<crate::x509::Time>,
+    pub(crate) clock: alloc::sync::Arc<dyn crate::tls::Clock>,
     /// Optional DER-encoded CRL to staple as a per-certificate extension
     /// on the leaf entry of the TLS 1.3 `Certificate` message
     /// (purecrypto-private extension `0xFE10`). The client validates the
@@ -395,6 +392,7 @@ impl ServerConfig {
             signature_policy: SignaturePolicy::modern(),
             crls: crate::tls::pki::CrlStore::new(),
             verification_time: None,
+            clock: alloc::sync::Arc::new(crate::tls::SystemClock),
             stapled_crl: None,
             stapled_ocsp_response: None,
             server_cert_type_preference: alloc::vec![0u8],
@@ -1152,13 +1150,13 @@ impl<R: RngCore> ServerConnection<R> {
         // Build the HRR extension list. On an ECH-accepted CH1 we
         // append an `encrypted_client_hello` extension carrying 8 zero
         // bytes as the placeholder for the HRR signal (draft §7.2.1).
-        #[cfg_attr(not(any()), allow(unused_mut))]
+        #[allow(unused_mut)]
         let mut hrr_extensions = alloc::vec![
             ext::hrr_key_share(selected_group),
             ext::server_supported_versions(),
         ];
 
-        #[cfg_attr(not(any()), allow(unused_mut))]
+        #[allow(unused_mut)]
         let mut hrr = ServerHello {
             random: HRR_RANDOM,
             session_id: ch.session_id.clone(),
@@ -1276,6 +1274,12 @@ impl<R: RngCore> ServerConnection<R> {
     /// Removes and returns bytes queued for transmission.
     pub fn write_tls(&mut self) -> Vec<u8> {
         self.core.write_tls()
+    }
+
+    /// [`write_tls`](Self::write_tls) appending to `out`; returns the count.
+    /// Into an empty `out` the buffers trade places, so nothing allocates.
+    pub fn write_tls_into(&mut self, out: &mut Vec<u8>) -> usize {
+        self.core.write_tls_into(out)
     }
 
     /// Whether there are bytes queued for transmission.
@@ -1462,6 +1466,13 @@ impl<R: RngCore> ServerConnection<R> {
     /// and must be drained explicitly via [`Self::take_early_data`].
     pub fn take_received_plaintext(&mut self) -> Vec<u8> {
         self.core.take_received()
+    }
+
+    /// [`take_received_plaintext`](Self::take_received_plaintext) appending
+    /// to `out`; returns the count. Into an empty `out` the buffers trade
+    /// places, so nothing allocates.
+    pub fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
+        self.core.take_received_into(out)
     }
 
     /// Removes and returns any accepted 0-RTT early-data plaintext.
@@ -1876,7 +1887,7 @@ impl<R: RngCore> ServerConnection<R> {
         if accept_early
             && let Some(window) = self.config.replay_window.as_ref()
             && let Some(s) = psk_state.as_ref()
-            && !window.check_and_insert(&s.selected_binder)
+            && !window.check_and_insert_at(&s.selected_binder, self.config.clock.monotonic())
         {
             // Key the replay window on the binder of the *actually-selected*
             // identity (the first whose ticket decrypted), not `binders[0]`.
@@ -2363,7 +2374,9 @@ impl<R: RngCore> ServerConnection<R> {
 
         // Server random and ephemeral key share.
         let mut random: Random = [0u8; 32];
-        self.rng.fill_bytes(&mut random);
+        self.rng
+            .try_fill_bytes(&mut random)
+            .map_err(Error::Entropy)?;
         // ECH (draft §7.2): when ECH is accepted the last 8 bytes of
         // `random` carry the `accept_confirmation` MAC, computed below
         // after the handshake secret is available. Zero them now so the
@@ -2400,7 +2413,7 @@ impl<R: RngCore> ServerConnection<R> {
         // `mut` is only required on the ECH-accept path (we patch the
         // accept signal into the encoded bytes). The `cfg_attr` keeps
         // non-ECH builds clean of `unused_mut`.
-        #[cfg_attr(not(any()), allow(unused_mut))]
+        #[allow(unused_mut)]
         let mut server_hello = ServerHello {
             random,
             session_id: ch.session_id.clone(),
@@ -2636,7 +2649,7 @@ impl<R: RngCore> ServerConnection<R> {
     ) -> Result<(Vec<u8>, Secret), Error> {
         match group {
             NamedGroup::X25519 => {
-                let sk = X25519PrivateKey::generate(&mut self.rng);
+                let sk = X25519PrivateKey::try_generate(&mut self.rng).map_err(Error::Entropy)?;
                 let peer: [u8; 32] = client_pub.try_into().map_err(|_| Error::Decode)?;
                 // RFC 8446 §7.4.2: reject the all-zero (small-order) DH output.
                 let mut shared = sk
@@ -2649,7 +2662,8 @@ impl<R: RngCore> ServerConnection<R> {
                 Ok((sk.public_key().to_vec(), secret))
             }
             NamedGroup::SECP256R1 => {
-                let sk = BoxedEcdhPrivateKey::generate(CurveId::P256, &mut self.rng);
+                let sk = BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut self.rng)
+                    .map_err(Error::Entropy)?;
                 // Uncompressed form only (RFC 8446 §4.2.8.2).
                 let peer = kex::peer_point(CurveId::P256, client_pub)?;
                 let mut shared = sk
@@ -2660,7 +2674,8 @@ impl<R: RngCore> ServerConnection<R> {
                 Ok((sk.public_key().to_sec1(), secret))
             }
             NamedGroup::SECP384R1 => {
-                let sk = BoxedEcdhPrivateKey::generate(CurveId::P384, &mut self.rng);
+                let sk = BoxedEcdhPrivateKey::try_generate(CurveId::P384, &mut self.rng)
+                    .map_err(Error::Entropy)?;
                 // Uncompressed form only (RFC 8446 §4.2.8.2).
                 let peer = kex::peer_point(CurveId::P384, client_pub)?;
                 let mut shared = sk
@@ -2687,8 +2702,10 @@ impl<R: RngCore> ServerConnection<R> {
                 // encapsulator's noise polynomials.
                 let validated_ek = MlKem768EncapsKey::from_bytes_validated(ek)
                     .map_err(|_| Error::IllegalParameter)?;
-                let (ct, mut ml_ss) = validated_ek.encapsulate(&mut self.rng);
-                let sk = X25519PrivateKey::generate(&mut self.rng);
+                let (ct, mut ml_ss) = validated_ek
+                    .try_encapsulate(&mut self.rng)
+                    .map_err(Error::Entropy)?;
+                let sk = X25519PrivateKey::try_generate(&mut self.rng).map_err(Error::Entropy)?;
                 // RFC 8446 §7.4.2: reject the all-zero X25519 contribution
                 // even though the ML-KEM half is independently secure.
                 let mut x_ss = sk
@@ -2946,11 +2963,22 @@ impl<R: RngCore> ServerConnection<R> {
         // the configured verification time, falling back to the system clock
         // under `std` (F1) and failing closed when there is no clock at all.
         // mTLS: leaf is a client cert, so require `id-kp-clientAuth` EKU.
+        let now = self
+            .config
+            .verification_time
+            .clone()
+            .or_else(|| {
+                self.config
+                    .clock
+                    .unix_seconds()
+                    .map(crate::x509::Time::from_unix)
+            })
+            .ok_or(Error::CertificateExpired)?;
         let leaf_key = crate::tls::pki::verify_client_chain(
             &policy.roots,
             &self.config.crls,
             &chain,
-            self.config.verification_time.as_ref(),
+            Some(&now),
             &self.config.signature_policy,
         )?;
         super::common::run_certificate_verifier(
@@ -3111,7 +3139,9 @@ impl<R: RngCore> ServerConnection<R> {
 
         // ticket_nonce: 4 random bytes is enough (RFC: <1..255>).
         let mut ticket_nonce = [0u8; 4];
-        self.rng.fill_bytes(&mut ticket_nonce);
+        self.rng
+            .try_fill_bytes(&mut ticket_nonce)
+            .map_err(Error::Entropy)?;
 
         // PSK = HKDF-Expand-Label(rms, "resumption", ticket_nonce).
         let hash_len = suite.hash.output_len();
@@ -3122,7 +3152,9 @@ impl<R: RngCore> ServerConnection<R> {
         // assembled because the ticket embeds a copy - the §8.2 freshness
         // check needs it back to de-obfuscate the client's reported age.
         let mut age_add_bytes = [0u8; 4];
-        self.rng.fill_bytes(&mut age_add_bytes);
+        self.rng
+            .try_fill_bytes(&mut age_add_bytes)
+            .map_err(Error::Entropy)?;
         let ticket_age_add = u32::from_be_bytes(age_add_bytes);
 
         // ticket plaintext (see `TicketPlaintext` for the layout). The
@@ -3165,7 +3197,7 @@ impl<R: RngCore> ServerConnection<R> {
             &key,
             &ticket13_aad(self.peer_server_name.as_deref()),
             &plain,
-        );
+        )?;
         drop(plain);
         // `NewSessionTicket.ticket` is `opaque ticket<1..2^16-1>`
         // (RFC 8446 §4.6.1). A client leaf that still fits the plaintext's
@@ -3423,7 +3455,6 @@ struct AcceptedPsk {
     /// `binders.first()` would let an attacker park junk at identity index 0
     /// and the real ticket at a later index, then vary the index-0 junk binder
     /// to replay the same early-data flight past the window.
-    #[cfg_attr(not(all()), allow(dead_code))]
     selected_binder: Vec<u8>,
     /// The client leaf certificate (DER) the issuing handshake
     /// authenticated, when it did; restored into `peer_certificates()`.
@@ -3488,7 +3519,7 @@ impl<R: RngCore> ServerConnection<R> {
 
     // A pinned certificate time disables 0-RTT, never ticket expiry.
     fn ticket_clock(&self) -> Option<(u64, bool)> {
-        let now = crate::tls::connection::clock();
+        let now = self.config.clock.unix_seconds();
         #[cfg(test)]
         let now = self.test_ticket_time.or(now);
         now.filter(|t| *t != 0)
@@ -4004,9 +4035,9 @@ pub(crate) fn seal_ticket13<R: RngCore>(
     key: &[u8; 32],
     aad: &[u8],
     plain: &TicketPlaintext,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, Error> {
     let mut nonce = [0u8; 12];
-    rng.fill_bytes(&mut nonce);
+    rng.try_fill_bytes(&mut nonce).map_err(Error::Entropy)?;
     let gcm = Gcm::new(Aes256::new(key));
     // Plaintext until `encrypt` overwrites it in place; `Zeroizing` covers
     // the copy that `Vec` growth may have left behind.
@@ -4016,7 +4047,7 @@ pub(crate) fn seal_ticket13<R: RngCore>(
     ticket.extend_from_slice(&nonce);
     ticket.extend_from_slice(&buf);
     ticket.extend_from_slice(&tag);
-    ticket
+    Ok(ticket)
 }
 
 /// Decrypts a ticket bound to `key`. The wire layout is `nonce(12) ‖
@@ -4208,7 +4239,9 @@ fn alert_for(error: &Error) -> AlertDescription {
             AlertDescription::IllegalParameter
         }
         Error::RecordOverflow => AlertDescription::RecordOverflow,
-        Error::TooManyRecords | Error::PlaintextBufferFull => AlertDescription::InternalError,
+        Error::TooManyRecords | Error::PlaintextBufferFull | Error::Entropy(_) => {
+            AlertDescription::InternalError
+        }
         Error::NoApplicationProtocol => AlertDescription::NoApplicationProtocol,
         Error::UnsupportedExtension => AlertDescription::UnsupportedExtension,
         Error::MissingExtension => AlertDescription::MissingExtension,
@@ -4534,7 +4567,7 @@ mod tests {
             client_leaf: None,
         }
         .encode();
-        let real12 = super::super::ticket12::seal_ticket(&mut rng, &key, &plain12);
+        let real12 = super::super::ticket12::seal_ticket(&mut rng, &key, &plain12).unwrap();
         assert!(super::decrypt_ticket(&key, None, &real12, now, 0).is_none());
     }
 

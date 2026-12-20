@@ -631,7 +631,7 @@ impl ServerHandshake {
 ///
 /// # Errors
 ///
-/// [`HandshakeError::InvalidRequest`] for a status outside 400 to 599;
+/// [`HandshakeError::InvalidStatus`] for a status outside 400 to 599;
 /// nothing is written.
 ///
 /// # Examples
@@ -650,7 +650,7 @@ pub fn write_refusal(
     out: &mut Vec<u8>,
 ) -> Result<(), HandshakeError> {
     if !(400..=599).contains(&status) {
-        return Err(HandshakeError::InvalidRequest);
+        return Err(HandshakeError::InvalidStatus);
     }
     let reason = match status {
         400 => "Bad Request",
@@ -689,10 +689,6 @@ pub struct Accepted {
     pub response: Vec<u8>,
     /// The server end, holding the frames that followed the head.
     pub connection: Connection,
-    /// Input bytes used: all of them, the head and the frames after it
-    /// (given to `connection` with
-    /// [`feed_all`](crate::Connection::feed_all)).
-    pub consumed: usize,
     /// The request, for routing on its target.
     pub handshake: ServerHandshake,
 }
@@ -734,7 +730,6 @@ pub struct Accepted {
 ///
 /// let mut accepted = straumr_ws::accept(&wire)?.expect("complete head");
 /// assert!(accepted.response.starts_with(b"HTTP/1.1 101 "));
-/// assert_eq!(accepted.consumed, wire.len());
 /// assert_eq!(accepted.handshake.target(), "/chat");
 /// match accepted.connection.poll()? {
 ///     Event::Text(text) => assert_eq!(text, "Hello"),
@@ -770,7 +765,7 @@ pub fn accept(bytes: &[u8]) -> Result<Option<Accepted>, HandshakeError> {
 ///         accepted = Some(a);
 ///     }
 /// }
-/// assert_eq!(accepted.expect("complete").consumed, request.len());
+/// assert!(accepted.expect("complete").response.starts_with(b"HTTP/1.1 101 "));
 /// # Ok::<(), straumr_ws::HandshakeError>(())
 /// ```
 #[derive(Clone, Debug, Default)]
@@ -807,7 +802,7 @@ impl Acceptor {
     ///
     /// # Errors
     ///
-    /// As [`accept`]; [`HandshakeError::InvalidRequest`] when `bytes` is
+    /// As [`accept`]; [`HandshakeError::BufferShrank`] when `bytes` is
     /// shorter than on the previous call.
     ///
     /// # Examples
@@ -825,7 +820,6 @@ impl Acceptor {
         Ok(Some(Accepted {
             response,
             connection,
-            consumed: head_len + rest.len(),
             handshake,
         }))
     }
@@ -990,7 +984,7 @@ mod tests {
             let mut out = Vec::new();
             assert_eq!(
                 write_refusal(bad, None, &mut out),
-                Err(HandshakeError::InvalidRequest)
+                Err(HandshakeError::InvalidStatus)
             );
             assert!(out.is_empty());
         }

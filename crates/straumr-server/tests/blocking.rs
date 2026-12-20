@@ -1,6 +1,5 @@
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -76,7 +75,7 @@ fn test_expect_keep_alive_and_curl() {
     assert!(head(&mut stream).starts_with(b"HTTP/1.1 200 "));
     stream.shutdown(Shutdown::Both).unwrap();
 
-    let output = Command::new("curl")
+    let output = straumr_test_support::require_peer("curl")
         .args([
             "--silent",
             "--show-error",
@@ -607,7 +606,8 @@ fn panic_and_invalid_output_are_observable_and_release_capacity() {
         rx.recv_timeout(Duration::from_secs(2)).unwrap(),
         ListenerEvent::Panicked {
             id: 1,
-            phase: Phase::Handler
+            phase: Phase::Handler,
+            ..
         }
     ));
     assert_eq!(stop.wait(Duration::from_secs(2)), 0);

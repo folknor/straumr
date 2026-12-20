@@ -13,10 +13,44 @@ pub struct Failure {
     /// The end of what the process wrote to standard error, with control
     /// characters escaped. Part of it can be text chosen by the server.
     pub message: String,
+    /// The first transport I/O failure, when one was observed.
+    pub io: Option<PipeFailure>,
+}
+
+/// The local operation and OS status of an SFTP pipe failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PipeFailure {
+    /// The local pipe operation that failed.
+    pub operation: &'static str,
+    /// The standard I/O error category.
+    pub kind: io::ErrorKind,
+    /// The platform error number, when the OS supplied one.
+    pub os_code: Option<i32>,
+}
+
+impl PipeFailure {
+    pub(crate) fn new(operation: &'static str, error: &io::Error) -> Self {
+        Self {
+            operation,
+            kind: error.kind(),
+            os_code: error.raw_os_error(),
+        }
+    }
 }
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(error) = self.io {
+            write!(f, "{} failed ({:?}", error.operation, error.kind)?;
+            if let Some(code) = error.os_code {
+                write!(f, ", OS error {code}")?;
+            }
+            f.write_str(")")?;
+            if self.exit.is_none() && self.message.is_empty() {
+                return Ok(());
+            }
+            f.write_str(": ")?;
+        }
         match (&self.exit, self.message.is_empty()) {
             (Some(exit), true) => write!(f, "{exit}, with no message"),
             (Some(exit), false) => write!(f, "{} ({exit})", self.message),
@@ -38,8 +72,17 @@ pub enum Error {
     InvalidConfig(String),
     /// A remote path is empty or holds a NUL byte. Nothing was sent.
     InvalidPath(&'static str),
+    /// Could not generate a temporary upload name.
+    RandomUnavailable,
     /// The `ssh` process could not be started.
     Spawn(io::Error),
+    /// A named SFTP driver thread could not be started.
+    WorkerSpawn {
+        /// Name of the driver thread.
+        name: &'static str,
+        /// The thread creation error.
+        source: io::Error,
+    },
     /// No SFTP session could be set up.
     Connect(Failure),
     /// `ssh` refused the server's host key.
@@ -114,7 +157,8 @@ impl Error {
     pub fn is_fatal(&self) -> bool {
         matches!(
             self,
-            Error::Spawn(_)
+            Error::WorkerSpawn { .. }
+                | Error::Spawn(_)
                 | Error::Connect(_)
                 | Error::HostKey(_)
                 | Error::Authentication(_)
@@ -131,7 +175,9 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::InvalidConfig(text) => write!(f, "invalid SSH settings: {text}"),
+            Error::RandomUnavailable => f.write_str("temporary upload name entropy unavailable"),
             Error::InvalidPath(text) => write!(f, "invalid remote path: {text}"),
+            Error::WorkerSpawn { name, source } => write!(f, "cannot start {name}: {source}"),
             Error::Spawn(error) => write!(f, "cannot start ssh: {error}"),
             Error::Connect(failure) => write!(f, "cannot open an SFTP session: {failure}"),
             Error::HostKey(failure) => write!(f, "host key verification failed: {failure}"),
@@ -176,7 +222,9 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Error::Spawn(error) | Error::Local(error) => Some(error),
+            Error::WorkerSpawn { source, .. } | Error::Spawn(source) | Error::Local(source) => {
+                Some(source)
+            }
             Error::CommitUnknown { source, .. } => Some(source.as_ref()),
             _ => None,
         }
@@ -188,7 +236,9 @@ impl From<Error> for io::Error {
         use crate::wire::status;
         let kind = match &error {
             Error::InvalidConfig(_) | Error::InvalidPath(_) => io::ErrorKind::InvalidInput,
-            Error::Spawn(inner) | Error::Local(inner) => inner.kind(),
+            Error::WorkerSpawn { source, .. } | Error::Spawn(source) | Error::Local(source) => {
+                source.kind()
+            }
             Error::Connect(_) | Error::HostKey(_) => io::ErrorKind::ConnectionRefused,
             Error::Authentication(_) => io::ErrorKind::PermissionDenied,
             Error::TimedOut(_) => io::ErrorKind::TimedOut,
@@ -204,7 +254,7 @@ impl From<Error> for io::Error {
                 _ => io::ErrorKind::Other,
             },
             Error::Unsupported(_) => io::ErrorKind::Unsupported,
-            Error::LimitExceeded(_) => io::ErrorKind::Other,
+            Error::LimitExceeded(_) | Error::RandomUnavailable => io::ErrorKind::Other,
         };
         io::Error::new(kind, error)
     }

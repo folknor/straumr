@@ -8,6 +8,7 @@ use std::{
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum Error {
     Invalid,
+    RandomUnavailable,
     Connect,
     OriginTls,
     Proxy,
@@ -169,8 +170,7 @@ pub fn retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
         return Some(Duration::from_secs(s.parse().ok()?));
     }
     Some(
-        httpdate::parse_http_date(s)
-            .ok()?
+        (std::time::UNIX_EPOCH + Duration::from_secs(crate::h1::HttpDate::parse_unix_seconds(s)?))
             .duration_since(now)
             .unwrap_or_default(),
     )

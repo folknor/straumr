@@ -206,7 +206,11 @@ impl Ticket12Plaintext {
 /// Random 96-bit nonces bound the key's lifetime: the caller must rotate
 /// `key` well before 2^32 tickets have been sealed under it (NIST SP
 /// 800-38D §8.3).
-pub(crate) fn seal_ticket<R: RngCore>(rng: &mut R, key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
+pub(crate) fn seal_ticket<R: RngCore>(
+    rng: &mut R,
+    key: &[u8; 32],
+    plain: &[u8],
+) -> Result<Vec<u8>, crate::tls::Error> {
     seal_ticket_with_aad(rng, key, TICKET12_AAD, plain)
 }
 
@@ -218,9 +222,10 @@ pub(crate) fn seal_ticket_with_aad<R: RngCore>(
     key: &[u8; 32],
     aad: &[u8],
     plain: &[u8],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, crate::tls::Error> {
     let mut nonce = [0u8; NONCE_LEN];
-    rng.fill_bytes(&mut nonce);
+    rng.try_fill_bytes(&mut nonce)
+        .map_err(crate::tls::Error::Entropy)?;
     let gcm = Gcm::new(Aes256::new(key));
     let mut buf = plain.to_vec();
     let tag = gcm.encrypt(&nonce, aad, &mut buf);
@@ -228,7 +233,7 @@ pub(crate) fn seal_ticket_with_aad<R: RngCore>(
     ticket.extend_from_slice(&nonce);
     ticket.extend_from_slice(&buf);
     ticket.extend_from_slice(&tag);
-    ticket
+    Ok(ticket)
 }
 
 /// Decrypts a ticket sealed by `seal_ticket`. Returns `None` on any
@@ -409,7 +414,7 @@ mod tests {
         let mut rng = HmacDrbg::<Sha256>::new(b"ticket12", b"nonce", &[]);
         let key = [0x42u8; 32];
         let plain = b"the quick brown fox jumps over the lazy dog";
-        let ticket = seal_ticket(&mut rng, &key, plain);
+        let ticket = seal_ticket(&mut rng, &key, plain).unwrap();
         assert!(ticket.len() > NONCE_LEN + TAG_LEN);
         let recovered = open_ticket(&key, &ticket).unwrap();
         assert_eq!(recovered, plain);
@@ -420,7 +425,7 @@ mod tests {
         let mut rng = HmacDrbg::<Sha256>::new(b"ticket12-tamper", b"nonce", &[]);
         let key = [0x42u8; 32];
         let plain = b"payload";
-        let mut ticket = seal_ticket(&mut rng, &key, plain);
+        let mut ticket = seal_ticket(&mut rng, &key, plain).unwrap();
         // Flip a byte inside the ciphertext.
         let i = ticket.len() / 2;
         ticket[i] ^= 1;

@@ -280,6 +280,8 @@ pub enum Error {
     /// `.rng(alloc::sync::Arc::new(crate::rng::OsRng))` under `std`, or a
     /// hardware [`crate::tls::EntropySource`]). Fail-closed at construction.
     MissingEntropySource,
+    /// The configured entropy source could not fulfill a request.
+    Entropy(crate::rng::RngError),
     /// A DTLS 1.3 peer sent more `RequestConnectionId` messages than this
     /// engine will answer (RFC 9147 §9: "endpoints MAY handle an excessive
     /// number of RequestConnectionId messages by terminating the connection
@@ -361,6 +363,7 @@ impl core::fmt::Display for Error {
             Error::NoUsableCipherSuites => {
                 f.write_str("cipher_suites restriction matches no supported cipher suite")
             }
+            Error::Entropy(error) => error.fmt(f),
             Error::MissingEntropySource => {
                 f.write_str("Config has no entropy source (set ConfigBuilder::rng)")
             }

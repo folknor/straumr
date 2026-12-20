@@ -40,6 +40,14 @@
 //! The backend is used only when the CPU reports AVX-512F + AVX-512 IFMA (and
 //! the OS saves ZMM state). Test profiles can disable it.
 #![allow(unsafe_code)]
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
+#![allow(
+    clippy::cast_possible_wrap,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
 // The kernels index parallel register arrays (`a[v]`, `n[v]`, `l[v]`) by
 // the same register number; iterator chains would obscure that.
 #![allow(clippy::needless_range_loop)]
@@ -196,7 +204,6 @@ impl IfmaModulus {
 
     /// Whether two moduli can share a two-way call (same digit count, small
     /// enough for the paired kernels).
-    #[cfg_attr(not(all()), allow(dead_code))]
     pub(crate) fn pairs_with(&self, other: &IfmaModulus) -> bool {
         self.d == other.d && self.v <= MAX_PAIR_V
     }
@@ -258,10 +265,10 @@ pub(crate) fn run<const K: usize>(
     // state) at run time, which is every target feature the kernels use.
     unsafe {
         if K == 1 {
-            dispatch!(v, ladder, K, (ms, jobs, outs), 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
+            dispatch!(v, ladder, K, (ms, jobs, outs), 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16);
         } else {
             assert!(v <= MAX_PAIR_V, "ifma::run: pair too wide");
-            dispatch!(v, ladder, K, (ms, jobs, outs), 1 2 3 4 5 6 7 8)
+            dispatch!(v, ladder, K, (ms, jobs, outs), 1 2 3 4 5 6 7 8);
         }
     }
 }
@@ -296,7 +303,7 @@ pub(crate) fn pow_public_u64(m: &IfmaModulus, base: &[Limb], exp: u64, out: &mut
     assert!(supported(), "ifma::pow_public_u64 without IFMA support");
     // SAFETY: as in `run`.
     unsafe {
-        dispatch!(m.v, pow_public_impl, (m, base, exp, out), 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
+        dispatch!(m.v, pow_public_impl, (m, base, exp, out), 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16);
     }
 }
 
@@ -561,7 +568,7 @@ fn ladder<const V: usize, const K: usize>(
             }
         }
     }
-    for p in plain.iter_mut() {
+    for p in &mut plain {
         wipe_all(p);
     }
 
@@ -598,7 +605,7 @@ fn ladder<const V: usize, const K: usize>(
     }
     wipe_all(&mut res);
     wipe_all(&mut acc);
-    for t in tables.iter_mut() {
+    for t in &mut tables {
         wipe_all(t);
     }
 }

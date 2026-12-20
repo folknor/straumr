@@ -94,9 +94,16 @@ pub(super) fn check(
     }
     let path = Path::build(&store, &leaf)?;
     let report = path.report(path.policy(&mut name, 0)?)?;
-    decide::verdict(&report, extras, || {
+    let verdict = decide::verdict(&report, extras, || {
         path.policy(&mut name, CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG)
-    })
+    });
+    if verdict.is_err() {
+        straumr_diagnostics::report!(straumr_diagnostics::Event::TlsWindowsTrustRejected {
+            policy: report.policy,
+            status: report.status,
+        });
+    }
+    verdict
 }
 
 fn size_u32<T>() -> u32 {

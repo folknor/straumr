@@ -321,6 +321,38 @@ impl Deflater {
             finished: false,
         }
     }
+    /// Return to the state [`build`](Self::build) leaves, keeping every
+    /// allocation, so one encoder serves response after response. The
+    /// tables are zeroed as a fresh one has them: the output of a reset
+    /// encoder is byte for byte that of a new one.
+    pub fn reset(&mut self) {
+        self.win.fill(0);
+        self.strstart = 1;
+        self.lookahead = 0;
+        self.block_start = 1;
+        self.chain_budget = CHAIN_BANK;
+        self.budget_pos = 0;
+        self.slid = 0;
+        self.head.fill(0);
+        self.prev.fill(0);
+        self.match_available = false;
+        self.match_length = MIN_MATCH - 1;
+        self.match_start = 0;
+        self.prev_length = MIN_MATCH - 1;
+        self.prev_match = 0;
+        self.misses = 0;
+        self.syms.fill(0);
+        self.nsyms = 0;
+        *self.scratch = BlockScratch::new();
+        self.pending.clear();
+        self.pending_pos = 0;
+        self.bitbuf = 0;
+        self.bitcnt = 0;
+        self.total_in = 0;
+        self.total_out = 0;
+        self.flush_written = false;
+        self.finished = false;
+    }
     pub fn compress(
         &mut self,
         input: &[u8],

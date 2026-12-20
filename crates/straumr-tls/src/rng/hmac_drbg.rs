@@ -1,5 +1,9 @@
 //! HMAC-DRBG - deterministic random bit generator (NIST SP 800-90A), generic
 //! over any [`Digest`].
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use super::{CryptoRng, RngCore};
 use crate::hash::{Digest, Hmac};
@@ -44,7 +48,6 @@ use crate::hash::{Digest, Hmac};
 /// For one-shot key generation, signatures, and other transient secrets
 /// in a single-process context, [`OsRng`][super::OsRng] is the simpler
 /// choice. Reach for `HmacDrbg` when you specifically need determinism.
-#[cfg_attr(not(all()), doc = "", doc = "[super::OsRng]: crate#no_std")]
 #[derive(Clone)]
 pub struct HmacDrbg<D: Digest> {
     /// HMAC keyed with the current key `K`: the ipad/opad blocks absorbed

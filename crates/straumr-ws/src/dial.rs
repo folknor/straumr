@@ -14,7 +14,8 @@ use std::{
 
 use futures_lite::{AsyncRead, AsyncWrite, future};
 use straumr_http::{
-    Connector, Driver, Duplex, Error as HttpError, Protocol, Target, TlsPolicy, Url, socket, tls,
+    Clock, Connector, Driver, Duplex, Error as HttpError, Protocol, Target, TlsPolicy, Url, socket,
+    tls,
 };
 
 use crate::{
@@ -33,6 +34,8 @@ enum Route {
     Direct(TlsPolicy),
     Connector(Arc<dyn Connector>),
 }
+
+type Entropy = dyn Fn(&mut [u8]) -> Result<(), HandshakeError> + Send + Sync;
 
 /// How connections are opened: the route, the TLS trust, and the deadline.
 /// Keep one for many connections; clones share the loaded trust roots.
@@ -61,6 +64,8 @@ enum Route {
 #[derive(Clone)]
 pub struct Dialer {
     route: Route,
+    clock: Option<Arc<dyn Clock>>,
+    entropy: Option<Arc<Entropy>>,
     timeout: Duration,
     keepalive: Option<Duration>,
     address: Option<SocketAddr>,
@@ -83,6 +88,9 @@ impl Default for Dialer {
 }
 
 impl Dialer {
+    /// Default budget for the full WebSocket opening handshake.
+    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
     /// A direct route, 30 seconds to be ready, TCP keepalive after 60.
     ///
     /// # Examples
@@ -92,10 +100,28 @@ impl Dialer {
     pub fn new() -> Self {
         Self {
             route: Route::Direct(TlsPolicy::default()),
-            timeout: Duration::from_secs(30),
-            keepalive: Some(Duration::from_secs(60)),
+            clock: None,
+            entropy: None,
+            timeout: Self::DEFAULT_TIMEOUT,
+            keepalive: Some(straumr_http::socket::DEFAULT_TCP_KEEPALIVE),
             address: None,
         }
+    }
+
+    /// Supplies timestamps and deadline wakeups for opening a connection.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    /// Supplies cryptographically secure bytes for the opening nonce and
+    /// the connection's masking keys.
+    pub fn with_entropy(
+        mut self,
+        fill: impl Fn(&mut [u8]) -> Result<(), HandshakeError> + Send + Sync + 'static,
+    ) -> Self {
+        self.entropy = Some(Arc::new(fill));
+        self
     }
 
     /// The time for everything from the name lookup to the verified `101`,
@@ -190,7 +216,7 @@ impl Dialer {
         end: Instant,
     ) -> Result<Box<dyn Duplex>, DialError> {
         let target = Target {
-            url: http_url(url).ok_or(DialError::Invalid(HandshakeError::InvalidRequest))?,
+            url: http_url(url).ok_or(DialError::Invalid(HandshakeError::ParserDisagreement))?,
             address: self.address,
             protocol: Protocol::Http1,
             keepalive: self.keepalive,
@@ -200,12 +226,18 @@ impl Dialer {
         };
         let transport = match &self.route {
             Route::Connector(connector) => {
-                until(end, Stage::Connector, async {
-                    connector.connect(target).await.map_err(|e| match e {
-                        HttpError::ConnectTimeout => DialError::Timeout(Stage::Connector),
-                        e => DialError::Connector(e),
-                    })
-                })
+                until(
+                    self.clock.as_deref(),
+                    driver,
+                    end,
+                    Stage::Connector,
+                    async {
+                        connector.connect(target).await.map_err(|e| match e {
+                            HttpError::ConnectTimeout => DialError::Timeout(Stage::Connector),
+                            e => DialError::Connector(e),
+                        })
+                    },
+                )
                 .await?
             }
             Route::Direct(policy) => {
@@ -213,7 +245,7 @@ impl Dialer {
                     // budget: fixed: one address
                     Some(address) => vec![address],
                     None => {
-                        until(end, Stage::Resolve, async {
+                        until(self.clock.as_deref(), driver, end, Stage::Resolve, async {
                             socket::resolve(url.host(), url.port())
                                 .await
                                 .map_err(DialError::Connect)
@@ -221,13 +253,13 @@ impl Dialer {
                         .await?
                     }
                 };
-                let socket = until(end, Stage::Connect, async {
+                let socket = until(self.clock.as_deref(), driver, end, Stage::Connect, async {
                     socket::dial(list, driver, self.keepalive)
                         .await
                         .map_err(DialError::Connect)
                 })
                 .await?;
-                until(end, Stage::Tls, async {
+                until(self.clock.as_deref(), driver, end, Stage::Tls, async {
                     target
                         .origin(socket, policy)
                         .await
@@ -252,28 +284,50 @@ impl Dialer {
         handshake: &ClientHandshake,
         driver: Driver,
     ) -> Result<Opened, DialError> {
-        let now = Instant::now();
+        let now = match (&self.clock, driver) {
+            (Some(clock), _) => clock.now(),
+            #[cfg(feature = "tokio")]
+            (None, Driver::Tokio) => ::tokio::time::Instant::now().into_std(),
+            (None, Driver::Blocking) => Instant::now(),
+        };
         let end = now
             .checked_add(self.timeout)
             .unwrap_or_else(|| now + Duration::from_secs(10 * 365 * 86400));
         // All that can be wrong with the request, before anything is dialled.
         let url = WsUrl::parse(url).map_err(DialError::Invalid)?;
-        let handshake = handshake.renewed().map_err(DialError::Invalid)?;
+        let handshake = if let Some(fill) = &self.entropy {
+            let mut nonce = [0; 16];
+            fill(&mut nonce).map_err(DialError::Invalid)?;
+            handshake.with_fresh_nonce(nonce)
+        } else {
+            handshake.renewed().map_err(DialError::Invalid)?
+        };
         // It is for a proxy, and this request goes to the server.
         if handshake.has_header("proxy-authorization") {
-            return Err(DialError::Invalid(HandshakeError::InvalidRequest));
+            return Err(DialError::Invalid(HandshakeError::ProxyCredentialToServer));
         }
         let mut request = Vec::new();
         handshake
             .write_request(url.authority(), url.target(), &mut request)
             .map_err(DialError::Invalid)?;
-        let connection = handshake
-            .connection()
-            .map_err(|_| DialError::Invalid(HandshakeError::RandomUnavailable))?;
+        let connection = if let Some(fill) = self.entropy.clone() {
+            handshake.connection_with_entropy(move |dest| {
+                fill(dest).map_err(|_| crate::WsError::RandomUnavailable)
+            })
+        } else {
+            handshake.connection()
+        }
+        .map_err(DialError::ConnectionSetup)?;
 
         let mut io = self.connect(&url, driver, end).await?;
-        let (protocol, leftover) =
-            until(end, Stage::Upgrade, upgrade(&mut io, &request, &handshake)).await?;
+        let (protocol, leftover) = until(
+            self.clock.as_deref(),
+            driver,
+            end,
+            Stage::Upgrade,
+            upgrade(&mut io, &request, &handshake),
+        )
+        .await?;
         Ok(Opened {
             io,
             leftover,
@@ -285,7 +339,9 @@ impl Dialer {
 
 /// The URL as the connector and the proxy rules see it. `None` if `Url` reads
 /// another host out of it than [`WsUrl`] did: the route would be chosen for
-/// one server and the credentials meant for the other.
+/// one server and the credentials meant for the other. The connector API
+/// takes a WHATWG URL, while the upgrade request uses the original target
+/// bytes, including dot segments and percent-encoding.
 fn http_url(url: &WsUrl) -> Option<Url> {
     let scheme = if url.is_secure() { "https" } else { "http" };
     // budget: caller: the caller's URL
@@ -301,12 +357,21 @@ fn http_url(url: &WsUrl) -> Option<Url> {
 }
 
 async fn until<T>(
+    clock: Option<&dyn Clock>,
+    driver: Driver,
     end: Instant,
     stage: Stage,
     work: impl Future<Output = Result<T, DialError>>,
 ) -> Result<T, DialError> {
     future::or(work, async {
-        async_io::Timer::at(end).await;
+        match (clock, driver) {
+            (Some(clock), _) => clock.sleep_until(end).await,
+            #[cfg(feature = "tokio")]
+            (None, Driver::Tokio) => ::tokio::time::sleep_until(end.into()).await,
+            (None, Driver::Blocking) => {
+                async_io::Timer::at(end).await;
+            }
+        }
         Err(DialError::Timeout(stage))
     })
     .await
@@ -414,7 +479,7 @@ pub enum Stage {
 /// use straumr_ws::{ClientHandshake, DialError, Dialer, HandshakeError, blocking};
 ///
 /// match blocking::dial("http://a.example/", &ClientHandshake::new(), &Dialer::new()) {
-///     Err(DialError::Invalid(e)) => assert_eq!(e, HandshakeError::InvalidRequest),
+///     Err(DialError::Invalid(e)) => assert_eq!(e, HandshakeError::InvalidScheme),
 ///     Err(DialError::Refused(r)) if r.status() == 401 => println!("log in again"),
 ///     Err(DialError::Tls { certificate: true, .. }) => println!("not trusted"),
 ///     Err(DialError::Timeout(stage)) => println!("too slow: {stage:?}"),
@@ -426,6 +491,8 @@ pub enum Stage {
 pub enum DialError {
     /// The URL or the request cannot be sent. Nothing was dialled.
     Invalid(HandshakeError),
+    /// The WebSocket connection could not be initialized.
+    ConnectionSetup(crate::WsError),
     /// The name lookup or the TCP connection failed.
     Connect(io::Error),
     /// TLS with the server failed.
@@ -453,6 +520,7 @@ impl fmt::Display for DialError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(e) => write!(f, "invalid request: {e}"),
+            Self::ConnectionSetup(e) => write!(f, "WebSocket setup failed: {e}"),
             Self::Connect(e) => write!(f, "connection failed: {e}"),
             Self::Tls {
                 source,
@@ -480,6 +548,7 @@ impl std::error::Error for DialError {
             Self::Invalid(e) | Self::Handshake(e) => Some(e),
             Self::Connect(e) | Self::Io(e) | Self::Tls { source: e, .. } => Some(e),
             Self::Connector(e) => Some(e),
+            Self::ConnectionSetup(e) => Some(e),
             Self::Refused(_) | Self::Timeout(_) => None,
         }
     }
@@ -597,7 +666,16 @@ pub(crate) mod blocking {
             read_timeout: None,
             write_timeout: None,
         };
-        let ws = WebSocket::from_upgraded(stream, &opened.leftover, opened.connection);
+        let ws = if let Some(clock) = dialer.clock.clone() {
+            WebSocket::from_upgraded_with_clock(
+                stream,
+                &opened.leftover,
+                opened.connection,
+                move || clock.now(),
+            )
+        } else {
+            WebSocket::from_upgraded(stream, &opened.leftover, opened.connection)
+        };
         Ok((ws, opened.protocol))
     }
 

@@ -1,4 +1,8 @@
 //! Probabilistic primality testing (Miller-Rabin) and random prime generation.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use crate::bignum::{MontModulus, Uint, mod_u32_with_recip, recip_u32};
 use crate::ct::{Choice, ConditionallySelectable, ConstantTimeEq, ConstantTimeLess};
@@ -397,7 +401,7 @@ pub(crate) fn random_prime_boxed<R: RngCore>(
                 // `BoxedUint` below without being reallocated.)
                 let mut limbs = start.to_vec();
                 let mut carry = delta;
-                for limb in limbs.iter_mut() {
+                for limb in &mut limbs {
                     let (s, c) = limb.overflowing_add(carry);
                     *limb = s;
                     carry = c as u64;

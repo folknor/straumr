@@ -21,9 +21,12 @@ pub mod signature_registry;
 // The two roles share the connection state machine and handover helpers.
 #[cfg_attr(not(all(feature = "client", feature = "server")), allow(dead_code))]
 pub mod tls;
+
+/// ALPN protocol identifier for HTTP/1.1.
+pub const ALPN_HTTP_11: &[u8] = b"http/1.1";
 pub mod x509;
 mod zeroize;
-pub use zeroize::{ZeroizeOnDrop, Zeroizing};
+pub use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 mod stream;
 pub use stream::TlsStream;

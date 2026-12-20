@@ -51,7 +51,8 @@ impl WsUrl {
     ///
     /// # Errors
     ///
-    /// [`HandshakeError::InvalidRequest`].
+    /// [`HandshakeError::InvalidScheme`] for an unsupported scheme and
+    /// [`HandshakeError::InvalidUrl`] for other malformed URLs.
     ///
     /// # Examples
     ///
@@ -62,8 +63,20 @@ impl WsUrl {
     ///     assert!(WsUrl::parse(bad).is_err(), "{bad}");
     /// }
     /// ```
+    ///
+    /// ```
+    /// use straumr_ws::{HandshakeError, WsUrl};
+    /// assert_eq!(WsUrl::parse("http://a/"), Err(HandshakeError::InvalidScheme));
+    /// ```
     pub fn parse(url: &str) -> Result<Self, HandshakeError> {
-        Self::read(url).ok_or(HandshakeError::InvalidRequest)
+        if let Some((scheme, _)) = url.split_once("://")
+            && crate::grammar::is_token(scheme.as_bytes())
+            && !scheme.eq_ignore_ascii_case("ws")
+            && !scheme.eq_ignore_ascii_case("wss")
+        {
+            return Err(HandshakeError::InvalidScheme);
+        }
+        Self::read(url).ok_or(HandshakeError::InvalidUrl)
     }
 
     fn read(url: &str) -> Option<Self> {
@@ -223,8 +236,6 @@ mod tests {
             "ws:",
             "ws:/a",
             "ws:///x",
-            "http://a",
-            "wsx://a",
             " ws://a",
             "ws://a\r\nx: y",
             "ws://a/\u{e6}",
@@ -242,7 +253,7 @@ mod tests {
         ] {
             assert_eq!(
                 WsUrl::parse(bad),
-                Err(HandshakeError::InvalidRequest),
+                Err(HandshakeError::InvalidUrl),
                 "{bad:?}"
             );
         }

@@ -37,6 +37,10 @@
 //! lengths.
 #![allow(unsafe_code)]
 #![allow(unused_unsafe)]
+#![allow(
+    clippy::cast_possible_wrap,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
 
 use core::arch::x86_64::*;
 
@@ -517,16 +521,16 @@ fn round_fence() {
 #[inline(always)]
 unsafe fn encrypt_n<V: Lanes, const NR: usize, const N: usize>(b: &mut [V; G], k: &[V; 15]) {
     unsafe {
-        for x in b[..N].iter_mut() {
+        for x in &mut b[..N] {
             *x = x.xor(k[0]);
         }
         for kr in &k[1..NR] {
-            for x in b[..N].iter_mut() {
+            for x in &mut b[..N] {
                 *x = x.enc(*kr);
             }
             round_fence();
         }
-        for x in b[..N].iter_mut() {
+        for x in &mut b[..N] {
             *x = x.enc_last(k[NR]);
         }
     }
@@ -536,16 +540,16 @@ unsafe fn encrypt_n<V: Lanes, const NR: usize, const N: usize>(b: &mut [V; G], k
 #[inline(always)]
 unsafe fn decrypt_n<V: Lanes, const NR: usize, const N: usize>(b: &mut [V; G], k: &[V; 15]) {
     unsafe {
-        for x in b[..N].iter_mut() {
+        for x in &mut b[..N] {
             *x = x.xor(k[NR]);
         }
         for r in (1..NR).rev() {
-            for x in b[..N].iter_mut() {
+            for x in &mut b[..N] {
                 *x = x.dec(k[r]);
             }
             round_fence();
         }
-        for x in b[..N].iter_mut() {
+        for x in &mut b[..N] {
             *x = x.dec_last(k[0]);
         }
     }
@@ -664,7 +668,7 @@ unsafe fn ctr_group<V: Lanes, const NR: usize, const N: usize>(k: &[V; 15], c: &
         }
         *c = ctr_add::<V>(*c, inc(N * V::L));
         {
-            for x in b[..N].iter_mut() {
+            for x in &mut b[..N] {
                 *x = x.bswap();
             }
         }
@@ -1519,14 +1523,14 @@ mod tests {
 #[cfg(test)]
 #[test]
 fn cpu_profile_tier() {
-    match std::env::var("STRAUMR_TEST_CPU").as_deref() {
-        Ok("portable") => assert!(tier().is_none()),
-        Ok("sandybridge")
+    match crate::cpu::test_profile() {
+        crate::cpu::TestProfile::Portable => assert!(tier().is_none()),
+        crate::cpu::TestProfile::SandyBridge
             if std::is_x86_feature_detected!("aes")
                 && std::is_x86_feature_detected!("pclmulqdq")
                 && std::is_x86_feature_detected!("ssse3") =>
         {
-            assert!(matches!(tier(), Some(Tier::Xmm)))
+            assert!(matches!(tier(), Some(Tier::Xmm)));
         }
         _ => {}
     }
@@ -1547,7 +1551,7 @@ fn tls_gcm_dispatch() {
     let alg = AeadAlg::Aes128Gcm;
     let mut wire = alloc::vec::Vec::new();
     let expected = tier().map(|t| (1usize << (t as usize - 1), data.len() / 16));
-    if std::env::var_os("STRAUMR_EXPECT_XMM").is_some() {
+    if crate::cpu::expect_xmm() {
         assert!(!core::hint::black_box(cfg!(any(
             target_feature = "avx",
             target_feature = "aes",

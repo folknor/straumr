@@ -5,6 +5,10 @@
 //! parsed from a certificate). They share the EMSA padding code in
 //! [`super::emsa`] with the const-generic keys, so PKCS#1 v1.5 and PSS behave
 //! identically.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -3063,7 +3067,7 @@ mod tests {
         let k = 257;
         let mut nb = vec![0u8; k];
         let mut x = 0x9e37_79b9_7f4a_7c15u64;
-        for b in nb.iter_mut() {
+        for b in &mut nb {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;

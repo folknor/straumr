@@ -26,6 +26,10 @@
 //!
 //! ECDSA signatures are DER-encoded `Ecdsa-Sig-Value` per RFC 5480, in both
 //! X.509 chain signatures and TLS 1.3 `CertificateVerify`.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use crate::der::{Reader, parse_oid};
 use crate::ec::{

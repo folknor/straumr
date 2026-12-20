@@ -572,7 +572,6 @@ impl Certificate {
     ///   first magnitude byte is set. CAs that issue 21+ octet serials are
     ///   non-conformant and have been used in past trust-store confusion
     ///   attacks to collide with shorter serials in CRL/OCSP comparisons.
-    #[allow(dead_code)]
     pub(crate) fn serial_bytes(&self) -> Result<&[u8], Error> {
         let tbs = self.parts()?.tbs;
         let mut outer = Reader::new(tbs);
@@ -641,7 +640,6 @@ impl Certificate {
     /// (RFC 5280 §7.1 requires byte equality for issuer/subject linking).
     // Consumed only by the `tls`-gated path validator (`tls::pki`); dead under a
     // bare `x509` build (e.g. `--features pkcs12 --no-default-features`).
-    #[cfg_attr(not(all()), allow(dead_code))]
     pub(crate) fn issuer_der(&self) -> Result<&[u8], Error> {
         let mut seq = self.tbs_after_algid()?;
         let bytes = seq.read_element()?;
@@ -785,7 +783,6 @@ impl Certificate {
     /// `CertID` (RFC 6960 §4.1.1): the hash MUST be over the SubjectPublicKey
     /// BIT STRING's value content excluding the tag, length, and number-of-
     /// unused-bits octets.
-    #[allow(dead_code)]
     pub(crate) fn subject_public_key_bits(&self) -> Result<&[u8], Error> {
         let mut seq = self.tbs_after_algid()?;
         DistinguishedName::decode(&mut seq)?; // issuer
@@ -1001,7 +998,6 @@ impl Certificate {
     /// the chain validator to tell whether a name-constraint form it cannot
     /// evaluate would actually apply to this certificate.
     // Consumed only by the `tls`-gated path validator (`tls::pki`).
-    #[cfg_attr(not(all()), allow(dead_code))]
     pub(crate) fn subject_alt_name_forms(&self) -> Result<u16, Error> {
         let mut forms = 0u16;
         self.walk_extensions(|id, _critical, value| {
@@ -1023,7 +1019,6 @@ impl Certificate {
     /// `(tag, content)` pair, in wire order; empty when there is no such
     /// extension. Used by the chain validator to compare the name set of a
     /// re-issued pinned certificate against the pinned anchor's byte-for-byte.
-    #[cfg_attr(not(all()), allow(dead_code))]
     pub(crate) fn subject_alt_name_entries(&self) -> Result<Vec<(u8, Vec<u8>)>, Error> {
         let mut out = Vec::new();
         self.walk_extensions(|id, _critical, value| {
@@ -2964,7 +2959,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let key = cert.subject_public_key().unwrap();
         match &key {
             crate::x509::AnyPublicKey::Ecdsa(k) => {
-                assert_eq!(k.curve(), crate::ec::CurveId::P384)
+                assert_eq!(k.curve(), crate::ec::CurveId::P384);
             }
             _ => panic!("expected ECDSA P-384"),
         }
@@ -3219,7 +3214,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         for n in 0..=32u32 {
             let mut mask = [0u8; 4];
             let mut bits = n;
-            for byte in mask.iter_mut() {
+            for byte in &mut mask {
                 let take = bits.min(8);
                 *byte = if take == 0 { 0 } else { 0xffu8 << (8 - take) };
                 bits -= take;

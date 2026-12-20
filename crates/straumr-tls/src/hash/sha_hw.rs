@@ -14,6 +14,14 @@
 //! in `super`.
 #![allow(unsafe_code)]
 #![allow(unused_unsafe)]
+#![allow(
+    clippy::cast_possible_wrap,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
+#![allow(
+    clippy::cast_sign_loss,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
 
 /// Whether a hardware SHA-256 backend is available.
 #[cfg(target_arch = "x86_64")]
@@ -53,7 +61,7 @@ pub(super) unsafe fn compress256_blocks(h: &mut [u32; 8], data: &[u8]) {
     // SAFETY: only called after `sha256_supported()` confirmed the features.
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        x86::compress256_blocks(h, data)
+        x86::compress256_blocks(h, data);
     }
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -126,7 +134,7 @@ pub(super) unsafe fn compress_sha1_blocks(h: &mut [u32; 5], data: &[u8]) {
     // SAFETY: only called after `sha1_supported()` confirmed the features.
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        x86::compress_sha1_blocks(h, data)
+        x86::compress_sha1_blocks(h, data);
     }
     #[cfg(target_arch = "aarch64")]
     unsafe {

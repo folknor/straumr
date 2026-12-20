@@ -270,7 +270,10 @@ impl Target {
     /// only the origin of a secure URL.
     #[cfg_attr(
         not(any(windows, target_os = "macos", feature = "pac")),
-        allow(dead_code)
+        expect(
+            dead_code,
+            reason = "Windows, macOS and the script backend consume the PAC URL"
+        )
     )]
     pub(crate) fn pac_url(&self) -> String {
         let (path, default) = match self.scheme.as_str() {

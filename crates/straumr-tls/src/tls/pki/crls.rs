@@ -30,11 +30,17 @@ use crate::x509::CertificateRevocationList;
 /// and copied only when a shared store is added to.
 #[derive(Clone, Default)]
 pub struct CrlStore {
-    crls: Arc<Vec<CertificateRevocationList>>,
+    crls: Arc<Vec<StoredCrl>>,
     /// SHA-256 of each CRL's DER, in the same order as `crls`: computed
     /// once at insertion so session-ticket sealing keys can be bound to the
     /// store's contents without rehashing every CRL per handshake.
     digests: Arc<Vec<[u8; 32]>>,
+}
+
+#[derive(Clone)]
+struct StoredCrl {
+    crl: CertificateRevocationList,
+    issuer_der: Vec<u8>,
 }
 
 impl CrlStore {
@@ -57,9 +63,13 @@ impl CrlStore {
             .map_err(|_| Error::BadCertificate)?;
         // Cheap sanity: issuer must parse and entries must decode.
         crl.issuer().map_err(|_| Error::BadCertificate)?;
+        let issuer_der = crl
+            .issuer_der()
+            .map_err(|_| Error::BadCertificate)?
+            .to_vec();
         crl.entries().map_err(|_| Error::BadCertificate)?;
         let d: [u8; 32] = <crate::hash::Sha256 as crate::hash::Digest>::digest(crl.to_der());
-        Arc::make_mut(&mut self.crls).push(crl);
+        Arc::make_mut(&mut self.crls).push(StoredCrl { crl, issuer_der });
         Arc::make_mut(&mut self.digests).push(d);
         Ok(())
     }
@@ -80,12 +90,6 @@ impl CrlStore {
         self.crls.is_empty()
     }
 
-    /// Clone the entire store (compatibility shim for the unified
-    /// [`crate::tls::Config`] builder).
-    pub fn clone_store(&self) -> Self {
-        self.clone()
-    }
-
     /// Iterates every CRL whose issuer `Name` DER matches `name_der`.
     pub(crate) fn crls_with_issuer<'a>(
         &'a self,
@@ -93,7 +97,8 @@ impl CrlStore {
     ) -> impl Iterator<Item = &'a CertificateRevocationList> + 'a {
         self.crls
             .iter()
-            .filter(move |crl| crl.issuer_der().map(|d| d == name_der).unwrap_or(false))
+            .filter(move |stored| stored.issuer_der.as_slice() == name_der)
+            .map(|stored| &stored.crl)
     }
 
     /// SHA-256 of every CRL's DER, in insertion order. Session-ticket

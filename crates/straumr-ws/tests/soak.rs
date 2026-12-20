@@ -148,18 +148,11 @@ fn deliver(from: &mut Connection, to: &mut Connection, budget: usize) {
     }
 }
 
-fn env(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
-}
-
 #[test]
 #[ignore = "long-running: set STRAUMR_WS_SOAK_SECS and STRAUMR_WS_SOAK_PAIRS"]
 fn test_soak_memory_bounded_no_growth() {
-    let pairs_n = env("STRAUMR_WS_SOAK_PAIRS", 10_000) as usize;
-    let secs = env("STRAUMR_WS_SOAK_SECS", 60);
+    let pairs_n = test_env::soak_pairs();
+    let secs = test_env::soak_seconds();
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let base = CURRENT.load(Ordering::Relaxed);
     let mut pairs: Vec<Pair> = (0..pairs_n).map(|i| pair(i as u64)).collect();
@@ -275,3 +268,6 @@ fn test_soak_memory_bounded_no_growth() {
         );
     }
 }
+
+#[path = "support/test_env.rs"]
+mod test_env;

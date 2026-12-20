@@ -48,7 +48,7 @@
 //! has its socket shut. Running code cannot be interrupted otherwise.
 use super::{
     App, Body, Config, ContextInfo, Peer, Reply, Request, Source, Upgrade, Upgraded,
-    drive::{Meter, Wire, budget, drive},
+    drive::{Meter, Wire, drive},
     park::{Poller, Reason},
 };
 #[cfg(feature = "tls")]
@@ -168,12 +168,20 @@ impl Server {
     }
 
     /// Bind a Unix socket in a directory that only the operator can write to,
-    /// and remove it when the server ends. A path that exists is an error, and
-    /// one that somebody has replaced since is not removed.
+    /// and remove it when the server ends. A socket file no listener serves
+    /// (left by a crash) is replaced; a live listener's path is `AddrInUse`,
+    /// and any other file is `AlreadyExists` and left alone. A path that
+    /// somebody has replaced since binding is not removed at the end.
     #[cfg(unix)]
     pub fn bind_unix(mut self, path: impl Into<std::path::PathBuf>) -> io::Result<Self> {
         let path = std::path::absolute(path.into())?;
-        let listener = UnixListener::bind(&path)?;
+        super::local::prepare(&path)?;
+        let listener = UnixListener::bind(&path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("binding Unix socket {}: {error}", path.display()),
+            )
+        })?;
         self.files.push(super::local::SocketFile::new(path)?);
         Ok(self.unix(listener))
     }
@@ -202,7 +210,8 @@ impl Server {
         }
         #[cfg(unix)]
         let _files = self.files;
-        let (poller, watcher) = Poller::start()?;
+        self.events.stop.initialize_clock(self.config.clock);
+        let (poller, watcher) = Poller::start(self.config.clock)?;
         let told = Arc::downgrade(&poller);
         self.events.stop.on_stop(move || {
             if let Some(poller) = told.upgrade() {
@@ -265,8 +274,7 @@ impl Worker {
                 let phase = owned.current();
                 // Cutting a handshake short is part of stopping.
                 if phase != Phase::Handshake || !owned.woken() {
-                    let id = owned.id;
-                    owned.emit(ListenerEvent::Failure { id, phase, error });
+                    owned.failure(phase, error);
                 }
             }
         });
@@ -287,6 +295,7 @@ impl Worker {
             None => link,
         };
         let info = ContextInfo {
+            clock: Some(self.config.clock),
             peer: origin.peer.map_or(Peer::Unix, Peer::Tcp),
             id: slot.id,
             listener: origin.source,
@@ -565,7 +574,13 @@ impl Wire for Direct<'_> {
         }
         result
     }
-    async fn idle_read(&mut self, b: &mut [u8], d: Deadline) -> io::Result<usize> {
+    async fn idle_read(
+        &mut self,
+        b: &mut [u8],
+        d: Deadline,
+        shrink: &mut (dyn FnMut() + Send),
+    ) -> io::Result<usize> {
+        let mut shrink_at = Some(self.link().now() + super::drive::IDLE_SHRINK);
         loop {
             let result = self.link().try_read(b);
             if self.head && self.slot().woken() {
@@ -574,10 +589,19 @@ impl Wire for Direct<'_> {
             if let Some(n) = result? {
                 return Ok(n);
             }
-            d.left(Instant::now())?;
+            let now = self.link().now();
+            if shrink_at.is_some_and(|at| now >= at) {
+                shrink();
+                shrink_at = None;
+            }
+            d.left(now)?;
+            let deadline = match (d.end(), shrink_at) {
+                (Some(end), Some(at)) => Some(end.min(at)),
+                (end, at) => end.or(at),
+            };
             let ask = Ask {
                 socket: self.slot().socket().clone(),
-                deadline: d.end(),
+                deadline,
                 rung: None,
             };
             Parking::new(self.cell, ask).await;
@@ -733,18 +757,20 @@ impl Upload {
         if self.meter.interim() {
             let mut out = Vec::new();
             let sent = match self.conn.send_continue(&mut out) {
-                Ok(()) => self.link.write(&out, budget(self.write)),
+                Ok(()) => self
+                    .link
+                    .write(&out, Deadline::new(self.link.now(), self.write)),
                 Err(e) => Err(io::Error::other(e)),
             };
             sent.map_err(|e| self.lost(e))?;
         }
-        let start = Instant::now();
+        let start = self.link.now();
         let end = self.meter.deadline(start);
         let result = loop {
             if recalled.load(Ordering::Acquire) {
                 return Err(ErrorKind::UnexpectedEof.into());
             }
-            let left = match end.left(Instant::now()) {
+            let left = match end.left(self.link.now()) {
                 Ok(left) => left,
                 Err(e) => break Err(e),
             };
@@ -752,12 +778,16 @@ impl Upload {
             if buf.is_empty() {
                 break Err(io::Error::other("parser input full"));
             }
-            match self.link.read(buf, budget(left.min(SLICE))) {
+            match self
+                .link
+                .read(buf, Deadline::new(self.link.now(), left.min(SLICE)))
+            {
                 Err(e) if e.kind() == ErrorKind::TimedOut => {}
                 result => break result,
             }
         };
-        self.meter.waited(start);
+        self.meter
+            .waited(self.link.now().saturating_duration_since(start));
         match result {
             Ok(0) => self.conn.feed_eof(),
             Ok(n) => {
@@ -861,14 +891,14 @@ impl Read for Stream {
             self.link.remaining()?;
             return self.link.try_read(buf)?.ok_or(ErrorKind::WouldBlock.into());
         }
-        let end = budget(self.read);
+        let end = Deadline::new(self.link.now(), self.read);
         loop {
             let drain = self.link.remaining()?;
             if !self.told && self.link.slot.stopping() {
                 self.told = true;
                 return Err(ErrorKind::TimedOut.into());
             }
-            let slice = end.left(Instant::now())?.min(drain).min(SLICE);
+            let slice = end.left(self.link.now())?.min(drain).min(SLICE);
             self.link.stream.read_timeout(slice)?;
             match self.link.stream.read(buf) {
                 Err(e)

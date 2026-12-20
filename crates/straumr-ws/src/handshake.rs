@@ -19,15 +19,15 @@ use std::{
 };
 
 use crate::{
-    base64,
     conn::Connection,
     error::HandshakeError,
     grammar::{self, is_token},
     head::{self, is_visible},
     keepalive::Keepalive,
     limits::Limits,
-    sha1::Sha1,
 };
+use base64_022::{Engine, engine::general_purpose::STANDARD};
+use sha1::{Digest, Sha1};
 
 /// The GUID RFC 6455 section 1.3 appends to the client's key.
 const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -100,9 +100,11 @@ pub fn accept_key(key: &[u8]) -> AcceptKey {
     let mut h = Sha1::new();
     h.update(key);
     h.update(GUID);
-    let digest = h.finish();
+    let digest = h.finalize();
     let mut out = [0u8; 28];
-    base64::encode_into(&digest, &mut out);
+    STANDARD
+        .encode_slice(digest, &mut out)
+        .expect("SHA-1 encodes to 28 bytes");
     AcceptKey(out)
 }
 
@@ -224,7 +226,7 @@ fn check_extra(name: &str, value: &[u8]) -> Result<(), HandshakeError> {
         || value.first().is_some_and(|b| *b == b' ' || *b == b'\t')
         || value.last().is_some_and(|b| *b == b' ' || *b == b'\t')
     {
-        return Err(HandshakeError::InvalidRequest);
+        return Err(HandshakeError::InvalidExtraHeader);
     }
     Ok(())
 }
@@ -383,7 +385,7 @@ impl ServerHandshake {
             return Err(HandshakeError::MissingKey);
         }
         let mut nonce = [0u8; 24];
-        if key.len() != 24 || base64::decode_into(key, &mut nonce) != Some(16) {
+        if key.len() != 24 || STANDARD.decode_slice(key, &mut nonce).ok() != Some(16) {
             return Err(HandshakeError::InvalidKey);
         }
         // Two Origins would let a policy check read one and a later layer
@@ -570,7 +572,7 @@ impl ServerHandshake {
     /// # Errors
     ///
     /// [`HandshakeError::InvalidProtocol`] for a protocol that was not
-    /// offered; [`HandshakeError::InvalidRequest`] for a bad extra header.
+    /// offered; [`HandshakeError::InvalidExtraHeader`] for a bad extra header.
     /// Nothing is written then.
     ///
     /// # Examples
@@ -586,7 +588,7 @@ impl ServerHandshake {
     /// h.write_response_with(None, &[("x-served-by", b"edge-1")], &mut out)?;
     /// assert!(out.ends_with(b"x-served-by: edge-1\r\n\r\n"));
     /// let bad = h.write_response_with(None, &[("Upgrade", b"h2c")], &mut out);
-    /// assert_eq!(bad, Err(HandshakeError::InvalidRequest));
+    /// assert_eq!(bad, Err(HandshakeError::InvalidExtraHeader));
     /// # Ok::<(), HandshakeError>(())
     /// ```
     pub fn write_response_with(
@@ -838,7 +840,9 @@ impl ClientHandshake {
     #[must_use]
     pub fn with_nonce(nonce: [u8; 16]) -> Self {
         let mut key = [0u8; 24];
-        base64::encode_into(&nonce, &mut key);
+        STANDARD
+            .encode_slice(nonce, &mut key)
+            .expect("16 bytes encode to 24 bytes");
         Self {
             expected: accept_key(&key),
             key,
@@ -854,13 +858,20 @@ impl ClientHandshake {
     /// The same request with a fresh nonce.
     #[cfg(feature = "dial")]
     pub(crate) fn renewed(&self) -> Result<Self, HandshakeError> {
-        let fresh = Self::try_new()?;
-        Ok(Self {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|_| HandshakeError::RandomUnavailable)?;
+        Ok(self.with_fresh_nonce(nonce))
+    }
+
+    #[cfg(feature = "dial")]
+    pub(crate) fn with_fresh_nonce(&self, nonce: [u8; 16]) -> Self {
+        let fresh = Self::with_nonce(nonce);
+        Self {
             key: fresh.key,
             expected: fresh.expected,
             unusable: false,
             ..self.clone()
-        })
+        }
     }
 
     #[cfg(feature = "dial")]
@@ -960,7 +971,7 @@ impl ClientHandshake {
     /// assert!(out.ends_with(b"authorization: Bearer t0k3n\r\n\r\n"));
     ///
     /// let bad = ClientHandshake::with_nonce([0; 16]).with_header("Sec-WebSocket-Key", b"x");
-    /// assert_eq!(bad.write_request("a", "/", &mut out), Err(HandshakeError::InvalidRequest));
+    /// assert_eq!(bad.write_request("a", "/", &mut out), Err(HandshakeError::InvalidExtraHeader));
     /// # Ok::<(), HandshakeError>(())
     /// ```
     #[must_use]
@@ -1075,6 +1086,17 @@ impl ClientHandshake {
     /// ```
     pub fn connection(&self) -> Result<Connection, crate::WsError> {
         Ok(Connection::try_client()?
+            .with_limits(self.limits)
+            .with_keepalive(self.keepalive))
+    }
+
+    /// Makes a client connection using the caller's cryptographic source
+    /// for masking keys.
+    pub fn connection_with_entropy(
+        &self,
+        fill: impl Fn(&mut [u8]) -> Result<(), crate::WsError> + Send + Sync + 'static,
+    ) -> Result<Connection, crate::WsError> {
+        Ok(Connection::try_client_with_entropy(fill)?
             .with_limits(self.limits)
             .with_keepalive(self.keepalive))
     }
@@ -1305,7 +1327,7 @@ impl HeadReader {
     ///
     /// # Errors
     ///
-    /// As [`ServerHandshake::from_head`]; [`HandshakeError::InvalidRequest`]
+    /// As [`ServerHandshake::from_head`]; [`HandshakeError::BufferShrank`]
     /// when `bytes` is shorter than what was already scanned.
     ///
     /// # Examples
@@ -1346,7 +1368,7 @@ impl HeadReader {
     /// # Errors
     ///
     /// As [`ClientHandshake::verify_head`];
-    /// [`HandshakeError::InvalidRequest`] when `bytes` is shorter than what
+    /// [`HandshakeError::BufferShrank`] when `bytes` is shorter than what
     /// was already scanned.
     ///
     /// # Examples

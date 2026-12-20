@@ -275,6 +275,30 @@ Handshakes count against `max_connections` and have their own
 `handshake_timeout`. For an accept loop of your own, call `Acceptor::accept` on
 each connection's thread and pass the stream to `web::serve_connection`.
 
+## Memory allocator
+
+The server never sets a global allocator and needs none in particular. It
+avoids allocating per request by reusing buffers, which works the same under
+any allocator:
+
+- A connection keeps its parse buffer, field index and response buffers
+  from one keep-alive request to the next, and frees them only after it has
+  been idle for a second, so an idle connection holds little.
+- An upload's body chunks go back to the connection to be filled again
+  rather than being copied into a new buffer each.
+- A compressed reply takes its gzip or zstd encoder from a small per-thread
+  cache and gives it back, instead of building a few hundred KiB of tables
+  each time.
+- Under the Tokio driver, `blocking_route` and `sync_layer` calls run on a
+  pool of threads, at most `max_workers` at once, and a pooled thread that
+  has had nothing to do for ten seconds ends.
+
+A request handed to a worker thread is still freed there, and a reply
+crosses back. If a profile of a busy service shows glibc's `malloc` and
+`free` contending, choose another allocator in the application
+(`tikv-jemallocator`, `mimalloc`) or tune glibc with `GLIBC_TUNABLES`. That
+is the application's decision, never this library's.
+
 ## Borrowed code
 
 Parts of the engine come from other MIT and Apache-2.0 projects. See

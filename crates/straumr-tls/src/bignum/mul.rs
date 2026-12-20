@@ -3,6 +3,10 @@
 //! The widening product of two `LIMBS`-limb integers needs `2 * LIMBS` limbs,
 //! which cannot be named in a return type on stable Rust. It is therefore
 //! returned as `(low, high)` halves.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use super::Uint;
 use super::uint::Limb;

@@ -1,6 +1,6 @@
 //! Constant-time primitives.
 //!
-//! This module is the foundation of `purecrypto`: every operation here runs in
+//! This module is the foundation of `straumr-tls`: every operation here runs in
 //! time independent of the secret values it touches, so higher layers (MAC
 //! comparison, conditional field arithmetic, scalar selection, ...) can be
 //! built without secret-dependent branches or memory accesses.
@@ -20,6 +20,10 @@
 //!
 //! Converting a [`Choice`] into a plain [`bool`] is the one deliberately
 //! *variable-time* operation - do it only once a value is no longer secret.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 // These markers document where a value becomes public.
 #[inline(always)]

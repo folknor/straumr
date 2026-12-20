@@ -7,7 +7,16 @@
 //! generated data in `public_suffix_list.rs` (MPL-2.0, see NOTICE) and
 //! regenerated with `public_suffix_list.py` beside it. Nothing is fetched at
 //! run time.
+//!
+//! The list is compiled in only with the `public-suffix` feature, on by
+//! default. Without it only the implicit `*` rule is left: every single
+//! label is a public suffix, so `*.com` and `*.intranet` still cover
+//! nothing, but a multi-label suffix is not known, and a wildcard one level
+//! above it (`*.co.uk` over `example.co.uk`, `*.kawasaki.jp` over
+//! `foo.kawasaki.jp`) then matches. The other wildcard rules in
+//! `verify::dns_name_matches` do not depend on the list and stay.
 
+#[cfg(feature = "public-suffix")]
 #[path = "public_suffix_list.rs"]
 mod list;
 
@@ -15,6 +24,7 @@ mod list;
 /// suffix under the PSL algorithm: an exception rule says it is not, an
 /// exact rule or a wildcard over its parent says it is, and any single
 /// label is one by the implicit `*` rule, known TLD or not.
+#[cfg(feature = "public-suffix")]
 pub(crate) fn is_public_suffix(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     let found = |table: &[&str], key: &str| table.binary_search(&key).is_ok();
@@ -30,10 +40,18 @@ pub(crate) fn is_public_suffix(name: &str) -> bool {
     }
 }
 
+/// Without the list, only the implicit `*` rule: a single label is a public
+/// suffix, any longer name is not. See the module docs for what this loses.
+#[cfg(not(feature = "public-suffix"))]
+pub(crate) fn is_public_suffix(name: &str) -> bool {
+    !name.contains('.')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(feature = "public-suffix")]
     #[test]
     fn tables_are_sorted_for_binary_search() {
         for table in [list::EXACT, list::WILDCARD, list::EXCEPTION] {
@@ -41,6 +59,18 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "public-suffix"))]
+    #[test]
+    fn implicit_rule_only_without_the_list() {
+        for suffix in ["com", "uk", "intranet", "xn--p1ai"] {
+            assert!(is_public_suffix(suffix), "{suffix}");
+        }
+        for name in ["co.uk", "example.com", "foo.kawasaki.jp", "github.io"] {
+            assert!(!is_public_suffix(name), "{name}");
+        }
+    }
+
+    #[cfg(feature = "public-suffix")]
     #[test]
     fn psl_algorithm() {
         for suffix in [

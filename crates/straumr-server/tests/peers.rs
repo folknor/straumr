@@ -33,7 +33,6 @@ fn app() -> App {
 }
 #[test]
 fn curl_node() {
-    use std::process::Command;
     let (listener, addr) = socket();
     let server = thread::spawn(move || {
         for _ in 0..2 {
@@ -42,7 +41,7 @@ fn curl_node() {
         }
     });
     let url = format!("http://{addr}/echo");
-    let curl = Command::new("curl")
+    let curl = straumr_test_support::require_peer("curl")
         .args([
             "--noproxy",
             "*",
@@ -61,7 +60,7 @@ fn curl_node() {
         .unwrap();
     assert!(curl.status.success(), "{curl:?}");
     assert_eq!(curl.stdout, b"abc");
-    let node = Command::new("node")
+    let node = straumr_test_support::require_peer("node")
         .args([
             "-e",
             r#"const http=require('http');

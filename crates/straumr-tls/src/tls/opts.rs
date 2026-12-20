@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 use crate::signature_registry::SignaturePolicy;
 use crate::x509::Time;
 
-use super::config::{CertificateVerifier, ClientAuth, Config, EntropySource, Identity};
+use super::config::{CertificateVerifier, ClientAuth, Clock, Config, EntropySource, Identity};
 use super::connection::ResumptionSession;
 use super::groups::NamedGroup;
 use super::keylog::KeyLog;
@@ -49,6 +49,7 @@ pub(crate) struct ConfigParts<'a> {
 
 /// Options that concern both roles of every protocol.
 pub(crate) struct CommonOpts<'a> {
+    pub clock: &'a Arc<dyn Clock>,
     pub min_version: ProtocolVersion,
     pub max_version: ProtocolVersion,
     pub identity: Option<&'a Identity>,
@@ -102,6 +103,7 @@ impl Config {
     /// group. Do not add `..` to the pattern below.
     pub(crate) fn parts(&self) -> ConfigParts<'_> {
         let Config {
+            clock,
             min_version,
             max_version,
             identity,
@@ -140,6 +142,7 @@ impl Config {
         } = self;
         ConfigParts {
             common: CommonOpts {
+                clock,
                 min_version: *min_version,
                 max_version: *max_version,
                 identity: identity.as_ref(),

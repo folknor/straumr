@@ -184,7 +184,7 @@ impl fmt::Display for WsError {
             Self::UnexpectedEof => "transport closed without a closing handshake",
             Self::InvalidArgument(rule) => return write!(f, "invalid argument: {rule}"),
             Self::InvalidState(rule) => return write!(f, "invalid call order: {rule}"),
-            Self::RandomUnavailable => "no masking keys: the OS random source failed",
+            Self::RandomUnavailable => "could not obtain masking keys",
             Self::OutputFull => "the send would exceed the output budget",
             Self::IdleTimeout => "no input within the idle timeout",
             Self::CloseTimeout => "the peer did not answer the Close within the close timeout",
@@ -260,6 +260,20 @@ pub enum HandshakeError {
     /// whitespace or control characters, or the path does not start with
     /// `/`.
     InvalidRequest,
+    /// URL scheme must be ws or wss.
+    InvalidScheme,
+    /// The WebSocket URL contains an invalid authority or request target.
+    InvalidUrl,
+    /// An extra handshake header has a reserved name or invalid syntax.
+    InvalidExtraHeader,
+    /// Proxy authorization cannot be sent to the WebSocket server.
+    ProxyCredentialToServer,
+    /// WebSocket URL could not be represented as an HTTP target.
+    ParserDisagreement,
+    /// Handshake buffer is shorter than the bytes already scanned.
+    BufferShrank,
+    /// Refusal status must be between 400 and 599.
+    InvalidStatus,
     /// The upgrade request declares a body (`Transfer-Encoding`, or a
     /// `Content-Length` other than `0`). The bytes after the head must be
     /// WebSocket frames only, or a front proxy that reads the body would
@@ -273,7 +287,7 @@ pub enum HandshakeError {
     /// The server's policy requires a subprotocol and the client offered
     /// none of the server's. Answer `400`.
     ProtocolRequired,
-    /// The client side: the operating system's random source failed, so no
+    /// The client side: the random source failed, so no
     /// unpredictable nonce exists for this handshake. Nothing is written;
     /// retry later or fail the connection attempt.
     RandomUnavailable,
@@ -356,6 +370,19 @@ impl fmt::Display for HandshakeError {
             Self::UnexpectedExtension => {
                 f.write_str("server accepted an extension that was not offered")
             }
+            Self::InvalidScheme => f.write_str("URL scheme must be ws or wss"),
+            Self::InvalidUrl => f.write_str("invalid WebSocket URL"),
+            Self::InvalidExtraHeader => f.write_str("reserved or malformed extra handshake header"),
+            Self::ProxyCredentialToServer => {
+                f.write_str("proxy authorization cannot be sent to the WebSocket server")
+            }
+            Self::ParserDisagreement => {
+                f.write_str("WebSocket URL could not be represented as an HTTP target")
+            }
+            Self::BufferShrank => {
+                f.write_str("handshake buffer is shorter than the bytes already scanned")
+            }
+            Self::InvalidStatus => f.write_str("refusal status must be between 400 and 599"),
             Self::InvalidRequest => f.write_str(
                 "host, path, or origin is empty or contains whitespace or control characters",
             ),
@@ -364,7 +391,7 @@ impl fmt::Display for HandshakeError {
             ),
             Self::OriginRefused => f.write_str("the Origin is not allowed to connect"),
             Self::ProtocolRequired => f.write_str("none of the server's subprotocols was offered"),
-            Self::RandomUnavailable => f.write_str("the operating system's random source failed"),
+            Self::RandomUnavailable => f.write_str("the random source failed"),
             Self::HostRefused => f.write_str("the Host is not one of this server's names"),
         }
     }

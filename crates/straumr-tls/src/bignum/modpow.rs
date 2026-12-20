@@ -1,4 +1,8 @@
 //! Constant-time modular exponentiation and inversion.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use super::MontModulus;
 use super::Uint;
@@ -184,16 +188,8 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
     /// `LIMBS` and the (public) width of `N`; the arithmetic is the masked
     /// kernel and add/select code, so neither `x` nor a secret `N` steers
     /// anything.
-    #[cfg_attr(
-        all(),
-        doc = "",
-        doc = "[`BoxedMontModulus::reduce`]: super::BoxedMontModulus::reduce"
-    )]
-    #[cfg_attr(
-        not(all()),
-        doc = "",
-        doc = "[`BoxedMontModulus::reduce`]: crate#no_std"
-    )]
+    #[doc = ""]
+    #[doc = "[`BoxedMontModulus::reduce`]: super::BoxedMontModulus::reduce"]
     pub fn reduce(&self, x: &Uint<LIMBS>) -> Uint<LIMBS> {
         let s = self.limbs();
         let xl = x.as_limbs();
@@ -324,7 +320,7 @@ mod tests {
     fn pow_variants_width<const L: usize>(rng: &mut u64) {
         let rand = |rng: &mut u64| {
             let mut v = [0u64; L];
-            for l in v.iter_mut() {
+            for l in &mut v {
                 *l = splitmix64(rng);
             }
             Uint::<L>::from_limbs(v)
@@ -384,7 +380,7 @@ mod tests {
             assert_eq!(m.limbs(), top);
             for _ in 0..3 {
                 let mut v = [0 as Limb; L];
-                for l in v.iter_mut() {
+                for l in &mut v {
                     *l = splitmix64(rng);
                 }
                 let x = Uint::<L>::from_limbs(v);

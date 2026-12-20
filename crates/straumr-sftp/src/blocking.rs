@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::api::shared_methods;
 use crate::client::Client;
-use crate::error::{Error, Failure, Result};
+use crate::error::{Error, Failure, PipeFailure, Result};
 use crate::session::Session;
 use crate::ssh::{SshConfig, Tail, classify};
 use crate::transport::{Blocking, Transport, retry};
@@ -40,6 +40,7 @@ struct State {
     received: Vec<u8>,
     /// Nothing more will be received. Bytes already received still count.
     read_ended: bool,
+    failure: Option<PipeFailure>,
     /// On its way to the writer.
     outgoing: Vec<u8>,
     written: u64,
@@ -72,9 +73,8 @@ impl Shared {
     fn wait_until<'a>(
         &self,
         guard: MutexGuard<'a, State>,
-        deadline: Instant,
+        left: Duration,
     ) -> MutexGuard<'a, State> {
-        let left = deadline.saturating_duration_since(Instant::now());
         self.changed
             .wait_timeout(guard, left)
             .unwrap_or_else(PoisonError::into_inner)
@@ -84,7 +84,10 @@ impl Shared {
     fn hand_over(&self, state: &mut State, session: &mut Session) {
         let room = state.outgoing.len() < SEND_BUFFER && !state.write_failed;
         if room && !session.output().is_empty() {
-            state.outgoing.append(&mut session.take_output());
+            // Copied, so the session's output keeps its allocation.
+            let count = session.output().len();
+            state.outgoing.extend_from_slice(session.output());
+            session.consume_output(count);
             self.changed.notify_all();
         }
     }
@@ -92,7 +95,17 @@ impl Shared {
     fn read_loop(&self, mut from: impl Read) {
         let mut buf = vec![0; 64 * 1024];
         loop {
-            let count = retry(|| from.read(&mut buf)).unwrap_or(0).min(buf.len());
+            let mut failure = None;
+            let count = retry(|| from.read(&mut buf))
+                .unwrap_or_else(|error| {
+                    failure = Some(PipeFailure::new("reading SFTP output", &error));
+                    straumr_diagnostics::report!(straumr_diagnostics::Event::SftpReadFailed {
+                        stderr: false,
+                        kind: error.kind(),
+                    });
+                    0
+                })
+                .min(buf.len());
             let mut state = self.lock();
             while state.received.len() >= RECEIVE_BUFFER && !state.stop {
                 state = self.wait(state);
@@ -100,6 +113,7 @@ impl Shared {
             state.received.extend_from_slice(&buf[..count]);
             let end = count == 0 || state.stop;
             state.read_ended = end;
+            state.failure = state.failure.or(failure);
             drop(state);
             self.changed.notify_all();
             if end {
@@ -109,24 +123,30 @@ impl Shared {
     }
 
     fn write_loop(&self, mut to: impl Write) {
+        // Trades places with `outgoing` on each batch, so the two buffers go
+        // round between this thread and the session's instead of one being
+        // allocated by one thread and freed by the other.
+        let mut buffer = Vec::new();
         loop {
             let mut state = self.lock();
-            let buffer = loop {
+            let more = loop {
                 if state.stop {
-                    break None;
+                    break false;
                 }
                 if !state.outgoing.is_empty() {
-                    break Some(std::mem::take(&mut state.outgoing));
+                    buffer.clear();
+                    std::mem::swap(&mut state.outgoing, &mut buffer);
+                    break true;
                 }
                 if state.finish {
-                    break None;
+                    break false;
                 }
                 state = self.wait(state);
             };
             drop(state);
-            let Some(buffer) = buffer else {
+            if !more {
                 break;
-            };
+            }
             let mut rest = buffer.as_slice();
             let mut failed = false;
             while !rest.is_empty() && !failed {
@@ -137,10 +157,21 @@ impl Shared {
                         self.lock().written += count as u64;
                         self.changed.notify_all();
                     }
-                    _ => failed = true,
+                    Err(error) => {
+                        self.lock()
+                            .failure
+                            .get_or_insert(PipeFailure::new("writing SFTP input", &error));
+                        failed = true;
+                    }
+                    Ok(_) => failed = true,
                 }
             }
-            failed = failed || retry(|| to.flush()).is_err();
+            if !failed && let Err(error) = retry(|| to.flush()) {
+                self.lock()
+                    .failure
+                    .get_or_insert(PipeFailure::new("flushing SFTP input", &error));
+                failed = true;
+            }
             if failed {
                 self.lock().write_failed = true;
                 break;
@@ -174,6 +205,7 @@ impl Process {
 }
 
 struct Pipes {
+    clock: fn() -> Instant,
     shared: Arc<Shared>,
     process: Option<Process>,
     interrupt: Option<Interrupt>,
@@ -193,6 +225,7 @@ impl Pipes {
         let shared = Arc::new(Shared::default());
         // Built first: dropping it on an error below stops what was started.
         let pipes = Self {
+            clock: Instant::now,
             shared: Arc::clone(&shared),
             process,
             interrupt,
@@ -206,7 +239,7 @@ impl Pipes {
     }
 
     fn step(&mut self, session: &mut Session, deadline: Instant) -> Result<()> {
-        if Instant::now() >= deadline {
+        if (self.clock)() >= deadline {
             return Err(Error::TimedOut(""));
         }
         let mut state = self.shared.lock();
@@ -229,10 +262,12 @@ impl Pipes {
             if wrote {
                 return Ok(());
             }
-            if Instant::now() >= deadline {
+            if (self.clock)() >= deadline {
                 return Err(Error::TimedOut(""));
             }
-            state = self.shared.wait_until(state, deadline);
+            state = self
+                .shared
+                .wait_until(state, deadline.saturating_duration_since((self.clock)()));
         }
     }
 
@@ -242,14 +277,18 @@ impl Pipes {
             self.shared.hand_over(&mut state, session);
             state.finish |= session.output().is_empty();
             self.shared.changed.notify_all();
-            if state.writer_gone || Instant::now() >= deadline {
+            if state.writer_gone || (self.clock)() >= deadline {
                 break;
             }
-            state = self.shared.wait_until(state, deadline);
+            state = self
+                .shared
+                .wait_until(state, deadline.saturating_duration_since((self.clock)()));
         }
         drop(state);
         if let Some(process) = &mut self.process {
-            poll_until(deadline, || !matches!(process.child.try_wait(), Ok(None)));
+            poll_until(self.clock, deadline, || {
+                !matches!(process.child.try_wait(), Ok(None))
+            });
         }
     }
 
@@ -258,15 +297,20 @@ impl Pipes {
         self.shared.changed.notify_all();
         if let Some(interrupt) = self.interrupt.take() {
             // This is the caller's code and may block.
-            let _ = spawn("sftp-interrupt", interrupt);
+            drop(spawn("sftp-interrupt", interrupt));
         }
         if let Some(mut process) = self.process.take() {
-            let _ = process.child.kill();
+            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopRequested);
+            if let Err(error) = process.child.kill() {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopFailed {
+                    kind: error.kind()
+                });
+            }
             // It is gone at once as a rule. If not, do not wait here.
             if matches!(process.child.try_wait(), Ok(None)) {
-                let _ = spawn("sftp-reap", move || {
-                    let _ = process.child.wait();
-                });
+                drop(spawn("sftp-reap", move || {
+                    drop(process.child.wait());
+                }));
             }
         }
     }
@@ -293,17 +337,21 @@ impl Transport for Pipes {
         self.shared.hand_over(&mut state, session);
         let bytes = std::mem::take(&mut state.received);
         let ended = state.read_ended;
+        let failure = state.failure;
         drop(state);
         self.shared.changed.notify_all();
         session.receive(&bytes)?;
         if ended {
-            return Err(Error::Closed(Failure::default()));
+            return Err(Error::Closed(Failure {
+                io: failure,
+                ..Failure::default()
+            }));
         }
         Ok(())
     }
 
     fn poll_deadline(&mut self, _: &mut Context<'_>, deadline: Instant) -> Poll<()> {
-        if Instant::now() >= deadline {
+        if (self.clock)() >= deadline {
             Poll::Ready(())
         } else {
             Poll::Pending
@@ -317,12 +365,13 @@ impl Transport for Pipes {
     fn poll_failure(&mut self, _: &mut Context<'_>, deadline: Instant) -> Poll<Failure> {
         let mut last = Failure::default();
         if let Some(process) = &mut self.process {
-            poll_until(deadline, || {
+            poll_until(self.clock, deadline, || {
                 let (failure, complete) = process.failure();
                 last = failure;
                 complete
             });
         }
+        last.io = self.shared.lock().failure;
         Poll::Ready(last)
     }
 
@@ -350,10 +399,10 @@ impl Transport for Pipes {
 }
 
 /// The standard library cannot wait for a process with a time limit.
-fn poll_until(deadline: Instant, mut done: impl FnMut() -> bool) {
+fn poll_until(clock: fn() -> Instant, deadline: Instant, mut done: impl FnMut() -> bool) {
     let mut pause = Duration::from_millis(1);
     while !done() {
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = deadline.saturating_duration_since(clock());
         if left.is_zero() {
             return;
         }
@@ -362,12 +411,20 @@ fn poll_until(deadline: Instant, mut done: impl FnMut() -> bool) {
     }
 }
 
-fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> Result<()> {
+fn spawn(name: &'static str, body: impl FnOnce() + Send + 'static) -> Result<()> {
     thread::Builder::new()
         .name(name.to_owned())
         .spawn(body)
         .map(drop)
-        .map_err(Error::Spawn)
+        .map_err(|error| {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpWorkerStartFailed {
+                kind: error.kind()
+            });
+            Error::WorkerSpawn {
+                name,
+                source: error,
+            }
+        })
 }
 
 /// Poll once. The blocking driver does its waiting inside the poll.
@@ -434,6 +491,16 @@ pub struct Sftp {
 }
 
 impl Sftp {
+    /// Supplies cryptographically secure bytes for unique atomic-upload names.
+    #[must_use]
+    pub fn with_entropy(
+        mut self,
+        fill: impl Fn(&mut [u8]) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.client.entropy = Box::new(fill);
+        self
+    }
+
     /// Connect with `ssh` and the default options.
     pub fn connect(config: &SshConfig) -> Result<Self> {
         Self::connect_with(config, SessionOptions::default())
@@ -441,7 +508,7 @@ impl Sftp {
 
     /// Connect with `ssh`.
     pub fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
-        let started = Instant::now();
+        let started = (options.clock)();
         let command = config.command(options.connect_timeout)?;
         Self::from_process(command, options, true, started)
     }
@@ -449,7 +516,8 @@ impl Sftp {
     /// Run `command` and speak SFTP over its standard input and output, as
     /// with a local `sftp-server`.
     pub fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
-        Self::from_process(command, options, false, Instant::now())
+        let started = (options.clock)();
+        Self::from_process(command, options, false, started)
     }
 
     fn from_process(
@@ -478,7 +546,13 @@ impl Sftp {
         spawn("sftp-stderr", move || {
             let mut buf = [0; 4096];
             loop {
-                let count = retry(|| stderr.read(&mut buf)).unwrap_or(0);
+                let count = retry(|| stderr.read(&mut buf)).unwrap_or_else(|error| {
+                    straumr_diagnostics::report!(straumr_diagnostics::Event::SftpReadFailed {
+                        stderr: true,
+                        kind: error.kind(),
+                    });
+                    0
+                });
                 let mut tail = tail.lock().unwrap_or_else(PoisonError::into_inner);
                 tail.push(&buf[..count]);
                 tail.ended = count == 0;
@@ -503,11 +577,12 @@ impl Sftp {
         interrupt: Option<Box<dyn FnOnce() + Send>>,
         options: SessionOptions,
     ) -> Result<Self> {
-        let started = Instant::now();
+        let started = (options.clock)();
         Self::start(Pipes::new(read, write, None, interrupt)?, options, started)
     }
 
-    fn start(pipes: Pipes, options: SessionOptions, started: Instant) -> Result<Self> {
+    fn start(mut pipes: Pipes, options: SessionOptions, started: Instant) -> Result<Self> {
+        pipes.clock = options.clock;
         run(Client::start(pipes, options, started)).map(|client| Self { client })
     }
 

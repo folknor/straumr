@@ -1,4 +1,8 @@
 //! SHA-256 (FIPS 180-4), built on a shared 32-bit SHA-2 core.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use super::Digest;
 
@@ -251,10 +255,7 @@ const fn rotr(x: u32, n: u32) -> u32 {
 /// otherwise. Both produce identical state and are constant-time.
 #[inline]
 #[cfg_attr(
-    any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", any(all(), target_feature = "sha2"))
-    ),
+    any(target_arch = "x86_64", target_arch = "aarch64"),
     allow(unsafe_code)
 )]
 pub(crate) fn compress256(h: &mut [u32; 8], block: &[u8; 64]) {
@@ -275,10 +276,7 @@ pub(crate) fn compress256(h: &mut [u32; 8], block: &[u8; 64]) {
 /// otherwise loops the software compression.
 #[inline]
 #[cfg_attr(
-    any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", any(all(), target_feature = "sha2"))
-    ),
+    any(target_arch = "x86_64", target_arch = "aarch64"),
     allow(unsafe_code)
 )]
 fn compress256_blocks(h: &mut [u32; 8], data: &[u8]) {
@@ -455,7 +453,7 @@ mod tests {
             let h_hw = h_sw;
             let mut block = [0u8; 64];
             next(); // advance
-            for b in block.iter_mut() {
+            for b in &mut block {
                 *b = (next() >> 24) as u8;
             }
             let mut a = h_sw;
@@ -471,11 +469,11 @@ mod tests {
         // Davies-Meyer feed-forward in the multi-block path.
         for nblocks in [1usize, 2, 5, 16] {
             let mut start = H256;
-            for v in start.iter_mut() {
+            for v in &mut start {
                 *v ^= next() as u32;
             }
             let mut blocks = alloc::vec![0u8; nblocks * 64];
-            for b in blocks.iter_mut() {
+            for b in &mut blocks {
                 *b = (next() >> 24) as u8;
             }
             let mut h_hw = start;

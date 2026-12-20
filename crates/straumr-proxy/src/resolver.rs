@@ -61,10 +61,27 @@ impl Table {
             "https" | "wss" => "https",
             _ => "all",
         };
-        match self.proxies.get(own).or_else(|| self.proxies.get("all")) {
+        use crate::error::ProxyVariable;
+        let selected = self
+            .proxies
+            .get(own)
+            .map(|value| {
+                let variable = match own {
+                    "http" => ProxyVariable::Http,
+                    "https" => ProxyVariable::Https,
+                    _ => ProxyVariable::All,
+                };
+                (variable, value)
+            })
+            .or_else(|| {
+                self.proxies
+                    .get("all")
+                    .map(|value| (ProxyVariable::All, value))
+            });
+        match selected {
             None => Ok(vec![Route::Direct]),
-            Some(Some(proxy)) => Ok(vec![Route::Proxy(proxy.clone())]),
-            Some(None) => Err(Error::Invalid("proxy environment variable")),
+            Some((_, Some(proxy))) => Ok(vec![Route::Proxy(proxy.clone())]),
+            Some((variable, None)) => Err(Error::InvalidEnvironment(variable)),
         }
     }
 }
@@ -85,6 +102,7 @@ struct System {
     failure: PacFailure,
 }
 struct Inner {
+    clock: Arc<dyn straumr_http::Clock>,
     kind: Kind,
     engine: Engine,
     timeout: Duration,
@@ -122,6 +140,10 @@ impl Resolver {
             options: Options::default(),
         }
     }
+    pub(crate) fn clock(&self) -> &Arc<dyn straumr_http::Clock> {
+        &self.0.clock
+    }
+
     fn plain(kind: Kind) -> Self {
         Options::default().build(kind)
     }
@@ -203,10 +225,15 @@ impl Resolver {
         let refresh = system.refresh;
         let mut read = system.read.lock().unwrap_or_else(|e| e.into_inner());
         match &*read {
-            Some((at, s)) if refresh.is_none_or(|r| at.elapsed() < r) => Ok(s.clone()),
+            Some((at, s))
+                if refresh
+                    .is_none_or(|r| self.0.clock.now().saturating_duration_since(*at) < r) =>
+            {
+                Ok(s.clone())
+            }
             _ => {
                 let s = SystemSettings::read(self.0.timeout)?;
-                *read = Some((Instant::now(), s.clone()));
+                *read = Some((self.0.clock.now(), s.clone()));
                 Ok(s)
             }
         }
@@ -224,7 +251,11 @@ impl Inner {
             // finding nothing.
             match self.engine.evaluate(&Source::Detect, target) {
                 Ok(Pac::Routes(routes)) => return Ok(routes),
-                Ok(Pac::Unreachable) | Err(Error::MissingEngine) => {}
+                Ok(Pac::Unreachable) | Err(Error::MissingEngine) => {
+                    straumr_diagnostics::report!(
+                        straumr_diagnostics::Event::ProxyDiscoveryUnavailable,
+                    );
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -239,7 +270,9 @@ impl Inner {
                 Pac::Unreachable if failure == PacFailure::Error => {
                     return Err(Error::Pac("the script cannot be reached"));
                 }
-                Pac::Unreachable => {}
+                Pac::Unreachable => {
+                    straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPacFallback);
+                }
             }
         }
         s.manual(target)
@@ -247,6 +280,7 @@ impl Inner {
 }
 
 struct Options {
+    clock: Arc<dyn straumr_http::Clock>,
     pac_timeout: Duration,
     auto_logon: bool,
     logins: Vec<Proxy>,
@@ -254,6 +288,7 @@ struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            clock: Arc::new(straumr_http::SystemClock),
             pac_timeout: Duration::from_secs(3),
             auto_logon: false,
             logins: Vec::new(),
@@ -264,6 +299,7 @@ impl Options {
     fn build(self, kind: Kind) -> Resolver {
         Resolver(Arc::new(Inner {
             kind,
+            clock: self.clock,
             engine: Engine::new(self.pac_timeout, self.auto_logon),
             timeout: self.pac_timeout,
             logins: self.logins,
@@ -281,6 +317,12 @@ pub struct ResolverBuilder {
     options: Options,
 }
 impl ResolverBuilder {
+    /// Supplies the clock for cached system settings.
+    pub fn clock(mut self, clock: Arc<dyn straumr_http::Clock>) -> Self {
+        self.options.clock = clock;
+        self
+    }
+
     /// Read these variables and not those of the process.
     pub fn environment<K: Into<OsString>, V: Into<OsString>>(
         mut self,
@@ -417,7 +459,7 @@ mod tests {
             .build();
         show(r.lookup(&Target::parse(url).unwrap()))
     }
-    const BAD: &str = "invalid proxy environment variable";
+    const BAD: &str = "invalid proxy environment variable HTTPS_PROXY";
 
     #[test]
     fn variables() {

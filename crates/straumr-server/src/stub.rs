@@ -35,7 +35,7 @@ use std::{
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{Arc, Mutex, mpsc},
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 /// A complete request, including its decoded body.
 #[derive(Clone)]
@@ -148,9 +148,9 @@ impl Reply {
         self
     }
 
-    fn send(self, stream: &mut TcpStream, conn: &mut ServerConn) -> io::Result<()> {
+    fn send(self, stream: &mut TcpStream, conn: &mut ServerConn, config: Config) -> io::Result<()> {
         let reset = self.reset;
-        let result = self.reply(stream, conn, reset);
+        let result = self.reply(stream, conn, reset, config);
         if reset {
             // The close that follows sends the reset.
             rustix::net::sockopt::set_socket_linger(&*stream, Some(Duration::ZERO))?;
@@ -158,7 +158,13 @@ impl Reply {
         result
     }
 
-    fn reply(self, stream: &mut TcpStream, conn: &mut ServerConn, reset: bool) -> io::Result<()> {
+    fn reply(
+        self,
+        stream: &mut TcpStream,
+        conn: &mut ServerConn,
+        reset: bool,
+        config: Config,
+    ) -> io::Result<()> {
         thread::sleep(self.head_delay);
         let Some(mut response) = self.response else {
             if reset {
@@ -166,7 +172,7 @@ impl Reply {
             }
             return stream.shutdown(Shutdown::Write);
         };
-        let secs = SystemTime::now()
+        let secs = (config.wall_time)()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
@@ -175,11 +181,11 @@ impl Reply {
             .request()
             .is_some_and(|head| head.method() == crate::Method::Head);
         let mut out = Vec::new();
-        let plan = match conn.respond_head_dated(&response, Some(date.as_bytes()), &mut out) {
+        let plan = match conn.respond_head_dated(&response, Some(&date), &mut out) {
             Ok(plan) => plan,
             Err(_) => {
                 response = Response::text(500, "Invalid response");
-                conn.respond_head_dated(&response, Some(date.as_bytes()), &mut out)
+                conn.respond_head_dated(&response, Some(&date), &mut out)
                     .map_err(io::Error::other)?
             }
         };
@@ -226,6 +232,7 @@ struct Counts {
     // Increment before invoking any fixture code and remove only on success.
     // This also covers callbacks that unwind on the connection thread.
     incomplete: usize,
+    unmatched: usize,
 }
 
 pub struct Stub {
@@ -237,6 +244,11 @@ pub struct Stub {
 }
 impl Stub {
     pub fn start(rules: Vec<Rule>) -> io::Result<Self> {
+        Self::start_with_config(rules, Config::default())
+    }
+
+    /// Starts a stub with caller-supplied clocks and request limits.
+    pub fn start_with_config(rules: Vec<Rule>, config: Config) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
@@ -246,10 +258,10 @@ impl Stub {
         let counts = Arc::new(Mutex::new(Counts {
             remaining: rules.iter().map(|r| r.times).collect(),
             incomplete: 0,
+            unmatched: 0,
         }));
         let tracker = counts.clone();
         let worker = thread::Builder::new().spawn(move || {
-            let config = Config::default();
             thread::scope(|scope| {
                 let mut workers = Vec::<thread::ScopedJoinHandle<'_, ()>>::new();
                 while matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
@@ -266,7 +278,15 @@ impl Stub {
                             Ok((stream, _)) => {
                                 let (rules, log, tracker) = (&rules, &log, &tracker);
                                 workers.push(scope.spawn(move || {
-                                    let _ = serve_call(stream, config, rules, log, tracker);
+                                    if let Err(error) =
+                                        serve_call(stream, config, rules, log, tracker)
+                                    {
+                                        straumr_diagnostics::report!(
+                                            straumr_diagnostics::Event::ServerStubFailed {
+                                                kind: error.kind()
+                                            }
+                                        );
+                                    }
                                 }));
                                 continue;
                             }
@@ -305,18 +325,29 @@ impl Stub {
     }
     pub fn verified(&self) -> bool {
         let counts = self.counts.lock().unwrap();
-        counts.incomplete == 0 && counts.remaining.iter().all(|n| *n == 0)
+        counts.incomplete == 0 && counts.unmatched == 0 && counts.remaining.iter().all(|n| *n == 0)
     }
 }
 impl Drop for Stub {
     fn drop(&mut self) {
         let _ = self.stop.send(());
-        let done = matches!(self.worker.take().unwrap().join(), Ok(Ok(())));
+        let worker = self.worker.take().unwrap().join();
         if !thread::panicking() {
+            match worker {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => panic!("HTTP stub listener failed: {error}"),
+                Err(_) => panic!("HTTP stub listener panicked"),
+            }
+            let counts = self.counts.lock().unwrap();
             assert!(
-                done && self.verified(),
-                "unmet HTTP expectations, unmatched call or worker failure"
-            )
+                counts.incomplete == 0
+                    && counts.unmatched == 0
+                    && counts.remaining.iter().all(|n| *n == 0),
+                "HTTP stub has {} incomplete calls, {} unmatched calls, and remaining calls per rule {:?}",
+                counts.incomplete,
+                counts.unmatched,
+                counts.remaining,
+            );
         }
     }
 }
@@ -335,7 +366,7 @@ fn serve_call(
     conn.set_keep_alive(false);
     let mut head = None;
     let mut body = Vec::new();
-    let mut deadline = Deadline::new(Instant::now(), config.head_timeout);
+    let mut deadline = Deadline::new((config.clock)(), config.head_timeout);
     loop {
         match conn.poll() {
             Ok(ServerEvent::Request(request)) => {
@@ -352,7 +383,7 @@ fn serve_call(
                 {
                     break;
                 }
-                deadline = Deadline::new(Instant::now(), config.body_timeout);
+                deadline = Deadline::new((config.clock)(), config.body_timeout);
                 if expects_continue {
                     let mut out = Vec::new();
                     conn.send_continue(&mut out).map_err(io::Error::other)?;
@@ -387,13 +418,22 @@ fn serve_call(
                     || Reply::new(Response::new(404)),
                     |(_, rule)| (rule.reply)(&call),
                 );
-                if chosen.is_some() {
-                    counts.lock().unwrap().incomplete -= 1;
+                {
+                    let mut counts = counts
+                        .lock()
+                        .map_err(|_| io::Error::other("HTTP stub expectation lock poisoned"))?;
+                    counts.incomplete -= 1;
+                    if chosen.is_none() {
+                        counts.unmatched += 1;
+                    }
                 }
-                return reply.send(&mut stream, &mut conn);
+                if chosen.is_none() {
+                    straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStubUnmatched);
+                }
+                return reply.send(&mut stream, &mut conn, config);
             }
             Ok(ServerEvent::NeedInput) => {
-                stream.set_read_timeout(Some(deadline.left(Instant::now())?))?;
+                stream.set_read_timeout(Some(deadline.left((config.clock)())?))?;
                 let buf = conn.read_buf();
                 match stream.read(buf) {
                     Ok(0) => conn.feed_eof(),

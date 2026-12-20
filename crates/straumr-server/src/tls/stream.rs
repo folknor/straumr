@@ -18,6 +18,7 @@ const PROBES: usize = 16;
 /// One TLS operation can take many socket operations, and a read can write.
 /// They all share the deadline `end`, so a trickling peer gains nothing.
 struct Wire {
+    clock: fn() -> Instant,
     socket: Arc<TcpStream>,
     slot: Option<Arc<Slot>>,
     end: Deadline,
@@ -32,7 +33,7 @@ impl Wire {
         mut op: impl FnMut(&TcpStream) -> io::Result<T>,
     ) -> io::Result<T> {
         loop {
-            let left = self.end.left(Instant::now())?;
+            let left = self.end.left((self.clock)())?;
             timeout(&self.socket, Some(left.min(LONG)))?;
             match op(&self.socket) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
@@ -103,9 +104,11 @@ impl Stream {
         socket: Arc<TcpStream>,
         slot: Option<Arc<Slot>>,
         end: Deadline,
+        clock: fn() -> Instant,
     ) -> io::Result<Self> {
         let tls = TlsStream::new(
             Wire {
+                clock,
                 socket: socket.clone(),
                 slot,
                 end,
@@ -156,7 +159,8 @@ impl Stream {
     }
 
     fn start(&mut self, budget: Duration) {
-        self.tls.get_mut().end = Deadline::new(Instant::now(), budget);
+        let wire = self.tls.get_mut();
+        wire.end = Deadline::new((wire.clock)(), budget);
     }
 
     /// Look for a departed peer without waiting for one. Requests cannot

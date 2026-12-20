@@ -1,13 +1,3 @@
-#![cfg(all(
-    feature = "tls",
-    feature = "server-tls",
-    feature = "web",
-    feature = "http",
-    feature = "ws",
-    feature = "proxy",
-    feature = "ureq"
-))]
-
 #[path = "../examples/support/ureq.rs"]
 mod connector;
 #[path = "../examples/support/upgrade.rs"]

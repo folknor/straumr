@@ -8,6 +8,7 @@ use crate::{
     x509::{AnyPublicKey, Certificate, Time},
 };
 use alloc::vec::Vec;
+use straumr_diagnostics::{CertificateRejection, Event, report};
 
 struct Candidate {
     cert: Certificate,
@@ -139,15 +140,24 @@ impl Search<'_> {
         {
             return Err(Error::PathLimit);
         }
-        let mut candidates = alloc::vec![self.candidate(leaf, true)?];
+        let mut candidates = alloc::vec![self.candidate(leaf, true).inspect_err(|error| {
+            report!(Event::TlsCertificateRejected {
+                index: 0,
+                cause: rejection(error)
+            });
+        })?];
         let mut rejected = Vec::new();
-        for der in &chain[1..] {
+        for (index, der) in chain.iter().enumerate().skip(1) {
             if candidates.iter().any(|c| c.cert.to_der() == der) {
                 continue;
             }
             match self.candidate(der, false) {
                 Ok(c) => candidates.push(c),
                 Err(e) => {
+                    report!(Event::TlsCertificateRejected {
+                        index,
+                        cause: rejection(&e)
+                    });
                     if let Ok(c) = Certificate::from_der(der.clone())
                         && let Ok(name) = c.subject_der()
                     {
@@ -301,6 +311,16 @@ impl Search<'_> {
             Some(issuer) => LeafIssuer::from_cert(issuer),
             None => Ok(LeafIssuer::from_anchor(a)),
         }
+    }
+}
+
+fn rejection(error: &Error) -> CertificateRejection {
+    match error {
+        Error::CertificateExpired => CertificateRejection::Expired,
+        Error::CertificateRevoked => CertificateRejection::Revoked,
+        Error::UnknownIssuer => CertificateRejection::UnknownIssuer,
+        Error::PathLimit => CertificateRejection::PathLimit,
+        _ => CertificateRejection::Invalid,
     }
 }
 

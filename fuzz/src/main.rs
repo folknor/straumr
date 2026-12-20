@@ -1,0 +1,453 @@
+//! `straumr-fuzz TARGET SECONDS [SEED]`, or `replay TARGET FILE`.
+//!
+//! Parsers that take bytes from the network, beyond straumr-ws (which has
+//! its own package). The list of what to cover follows rama's
+//! `fuzz/fuzz_targets` (MIT OR Apache-2.0), mapped onto straumr's parsers;
+//! DER and X.509 have no rama target and are designed here. Every target must
+//! not panic on any input, and some check a property besides.
+
+use std::time::Instant;
+
+use straumr_fuzz_engine::Target;
+use straumr_http::h2::{
+    conn::{self, ClientConn, Event, RequestParts, Scheme, ServerConn},
+    hpack::{Decoder, HeaderList},
+};
+use straumr_proxy::{Bypass, Dialect, Handshake, Proxy, Step, parse_pac_result};
+use straumr_tls::{
+    der::{self, Reader},
+    tls::peek_client_hello,
+    x509::{
+        AnyPrivateKey, AnyPublicKey, Certificate, CertificateRevocationList, CertificationRequest,
+        OcspResponse, Pkcs8ReadOptions, SignatureAlgorithmIdentifier,
+    },
+};
+
+fn text(data: &[u8]) -> &str {
+    let end = std::str::from_utf8(data).map_or_else(|e| e.valid_up_to(), str::len);
+    std::str::from_utf8(&data[..end]).unwrap_or_default()
+}
+
+/// Walks every element, into constructed ones, as deep as DER nests.
+fn der_walk(data: &[u8]) {
+    fn walk(mut r: Reader<'_>, depth: u32) {
+        while !r.is_empty() {
+            let Ok((tag, body)) = r.read_any() else {
+                return;
+            };
+            let mut inner = Reader::new(body);
+            match tag {
+                der::tag::INTEGER => drop(inner.read_integer_bytes()),
+                der::tag::BOOLEAN => drop(inner.read_boolean()),
+                der::tag::OID => drop(der::parse_oid(body)),
+                _ if tag & 0x20 != 0 && depth < 64 => walk(inner, depth + 1),
+                _ => {}
+            }
+        }
+    }
+    walk(Reader::new(data), 0);
+    let mut r = Reader::new(data);
+    let _ = r.read_sequence().map(|s| s.finish());
+}
+
+fn x509(data: &[u8]) {
+    let Ok(c) = Certificate::parse_der(data) else {
+        return;
+    };
+    let _ = c.check_well_formed();
+    let _ = (c.issuer(), c.subject(), c.validity(), c.spki_der());
+    let _ = (
+        c.subject_alt_names(),
+        c.subject_alt_ips(),
+        c.subject_alt_emails(),
+    );
+    let _ = (c.subject_alt_uris(), c.subject_alt_directory_names());
+    let _ = (c.basic_constraints(), c.name_constraints(), c.key_usage());
+    let _ = (
+        c.certificate_policies(),
+        c.policy_mappings(),
+        c.policy_constraints(),
+    );
+    let _ = (
+        c.inhibit_any_policy(),
+        c.extended_key_usages(),
+        c.extensions(),
+    );
+    let _ = (c.sct_list_extension(), c.signature_algorithm());
+    let _ = c.subject_public_key_insecure();
+    // What parsed re-parses from its own encoding.
+    assert!(Certificate::parse_der(c.to_der()).is_ok());
+}
+
+fn crl(data: &[u8]) {
+    if let Ok(l) = CertificateRevocationList::from_der(data.to_vec()) {
+        let _ = (l.issuer(), l.this_update(), l.next_update(), l.crl_number());
+        let _ = (l.entries(), l.is_revoked(&[1]), l.signature_algorithm());
+    }
+}
+
+fn ocsp(data: &[u8]) {
+    if let Ok(o) = OcspResponse::from_der(data.to_vec()) {
+        let _ = (
+            o.response_status(),
+            o.responses(),
+            o.nonce(),
+            o.produced_at(),
+        );
+        let _ = (o.delegated_responder_cert(), o.signature_algorithm());
+    }
+}
+
+/// Keys and the other DER objects a peer or a file hands over.
+fn keys(data: &[u8]) {
+    let _ = AnyPublicKey::from_spki_der_insecure(data);
+    let _ = AnyPublicKey::from_spki_der(data);
+    let _ = AnyPrivateKey::from_pkcs8_der(data, Pkcs8ReadOptions::default());
+    let _ = SignatureAlgorithmIdentifier::from_der(data);
+    let _ = CertificationRequest::from_der(data.to_vec());
+}
+
+/// Base64 that decodes encodes back to something that decodes the same.
+fn pem(data: &[u8]) {
+    let s = text(data);
+    let _ = der::pem_decode(s, "CERTIFICATE");
+    if let Ok(bytes) = der::base64_decode(s) {
+        assert_eq!(
+            der::base64_decode(&der::base64_encode(&bytes)).ok(),
+            Some(bytes)
+        );
+    }
+}
+
+/// A ClientHello that is complete stays complete with more bytes behind it,
+/// and no prefix of it is an error: a split never changes the verdict.
+fn client_hello(data: &[u8]) {
+    let Ok(Some(_)) = peek_client_hello(data) else {
+        return;
+    };
+    let mut more = data.to_vec();
+    more.extend_from_slice(&[0x17, 3, 3, 0, 0]);
+    assert!(matches!(peek_client_hello(&more), Ok(Some(_))));
+    for cut in 0..data.len() {
+        assert!(peek_client_hello(&data[..cut]).is_ok(), "prefix {cut}");
+    }
+}
+
+/// One table across blocks, so a block can poison the next one's state. A
+/// decoded list stays within its budget in RFC 9113 terms. (An empty name is
+/// HPACK-legal; the connection's field checks refuse it.)
+fn hpack(data: &[u8]) {
+    const BUDGET: usize = 16 * 1024;
+    let mut decoder = Decoder::new(4096);
+    let mut list = HeaderList::new(BUDGET);
+    let split = usize::from(data.first().copied().unwrap_or(0)).min(data.len());
+    for block in [&data[..split], &data[split..]] {
+        list.clear();
+        if decoder.decode(block, &mut list).is_err() {
+            return;
+        }
+        let size: usize = list.iter().map(|f| f.name.len() + f.value.len() + 32).sum();
+        assert!(size <= BUDGET, "{size}");
+    }
+}
+
+/// Feeds `data` in pieces of the sizes its own bytes choose, releasing every
+/// body byte, until the connection fails or the input ends.
+fn drive<R: conn::Role>(c: &mut conn::Connection<R>, data: &[u8]) {
+    let mut rest = data;
+    while !rest.is_empty() {
+        let size = 1 + usize::from(rest[0]) * 7;
+        let piece = &rest[1..rest.len().min(1 + size)];
+        rest = &rest[(1 + piece.len()).min(rest.len())..];
+        let mut piece = piece;
+        while !piece.is_empty() {
+            let n = c.feed(piece);
+            piece = &piece[n..];
+            loop {
+                match c.poll() {
+                    Ok(Some(Event::Data { stream, data, .. })) => {
+                        let n = data.len();
+                        c.release(stream, n);
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => return,
+                }
+            }
+            let out = c.output().len();
+            c.consume_output(out);
+            if n == 0 {
+                return;
+            }
+        }
+    }
+}
+
+fn h2_client(data: &[u8]) {
+    let mut c = ClientConn::new(conn::Config::new().adaptive_window(true));
+    c.set_time(Instant::now());
+    let get = RequestParts {
+        method: "GET",
+        scheme: Scheme::Https,
+        authority: "example.com",
+        path: "/",
+        fields: &[],
+    };
+    let _ = c.send_request(&get, true);
+    let _ = c.send_request(&get, false);
+    drive(&mut c, data);
+}
+
+fn h2_server(data: &[u8]) {
+    let mut wire = straumr_http::h2::frame::PREFACE.to_vec();
+    wire.extend_from_slice(data);
+    let mut s = ServerConn::new(conn::Config::new().connect_protocol(true));
+    let mut rest = &wire[..];
+    while !rest.is_empty() {
+        let n = s.feed(rest);
+        rest = &rest[n..];
+        loop {
+            match s.poll() {
+                Ok(Some(Event::Request { stream, .. })) => {
+                    let _ = s.send_headers(stream, 200, &[], false);
+                    let _ = s.send_data(stream, b"hello", true);
+                }
+                Ok(Some(Event::Data { stream, data, .. })) => {
+                    let n = data.len();
+                    s.release(stream, n);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => return,
+            }
+        }
+        let out = s.output().len();
+        s.consume_output(out);
+        if n == 0 {
+            return;
+        }
+    }
+}
+
+/// A proxy's replies, for each scheme, read as the driver would: never more
+/// than the handshake asks for.
+fn proxy_reply(data: &[u8]) {
+    let Some((&which, mut reply)) = data.split_first() else {
+        return;
+    };
+    let (proxy, target) = match which % 5 {
+        0 => ("http://p.example:3128", "https://t.example/"),
+        1 => ("http://u:pw@p.example:3128", "https://t.example/"),
+        2 => ("socks4://p.example:1080", "https://192.0.2.1/"),
+        3 => ("socks5h://p.example:1080", "https://t.example/"),
+        _ => ("socks5h://u:pw@p.example:1080", "https://t.example/"),
+    };
+    let (Ok(proxy), Ok(target)) = (Proxy::parse(proxy), straumr_proxy::Target::parse(target))
+    else {
+        return;
+    };
+    let Ok(mut h) = Handshake::new(&proxy, &target) else {
+        return;
+    };
+    for _ in 0..10_000 {
+        match h.step() {
+            Step::Send(bytes) => {
+                let n = bytes.len();
+                h.sent(n);
+            }
+            Step::Receive(max) => {
+                assert!(max > 0);
+                if reply.is_empty() {
+                    let _ = h.eof();
+                    return;
+                }
+                let n = max.min(reply.len());
+                if h.received(&reply[..n]).is_err() {
+                    return;
+                }
+                reply = &reply[n..];
+            }
+            Step::Reconnect => h.reconnected(),
+            Step::Open => return,
+        }
+    }
+}
+
+/// A proxy URL that parses prints as one that parses to the same proxy.
+fn proxy_url(data: &[u8]) {
+    let s = text(data);
+    if let Ok(p) = Proxy::parse(s) {
+        let shown = p.to_string();
+        let again = Proxy::parse(&shown).expect("a printed proxy parses");
+        assert_eq!(again.to_string(), shown);
+    }
+    let _ = parse_pac_result(s);
+}
+
+/// Bypass lists from the environment and the OS settings, matched against a
+/// target named by the same bytes.
+fn bypass(data: &[u8]) {
+    let s = text(data);
+    let (list, host) = s.split_once('\n').unwrap_or((s, "a.example"));
+    let Ok(target) = straumr_proxy::Target::new("https", host, 443) else {
+        return;
+    };
+    for dialect in [
+        Dialect::NoProxy,
+        Dialect::WinInet,
+        Dialect::MacOs,
+        Dialect::GSettings,
+    ] {
+        let _ = Bypass::parse(list, dialect).matches(&target);
+    }
+}
+
+const DER_WORDS: &[&[u8]] = &[
+    b"\x30\x80",
+    b"\x30\x81\xff",
+    b"\x30\x82\x01\x00",
+    b"\x02\x01\x00",
+    b"\x06\x03\x55\x1d\x11",
+    b"\x04\x00",
+    b"\x03\x01\x00",
+    b"\x05\x00",
+    b"\xa0\x03",
+    b"\x17\x0d",
+    b"\x18\x0f",
+    b"\x0c\x00",
+    b"\x13\x00",
+    b"\x01\x01\xff",
+];
+const B64_WORDS: &[&[u8]] = &[
+    b"-----BEGIN CERTIFICATE-----\n",
+    b"-----END CERTIFICATE-----\n",
+    b"=",
+    b"==",
+    b"\r\n",
+];
+const TLS_WORDS: &[&[u8]] = &[
+    b"\x16\x03\x01",
+    b"\x16\x03\x03",
+    b"\x01\x00\x00",
+    b"\x00\x00",
+    b"\x00\x10",
+    b"\x00\x2b",
+    b"\x00\x0d",
+    b"\x00\x0a",
+    b"\x03\x04",
+    b"\x13\x01",
+    b"\x02h2",
+];
+const H2_WORDS: &[&[u8]] = &[
+    b"\x00\x00\x00\x04\x00\x00\x00\x00\x00",
+    b"\x00\x00\x00\x04\x01\x00\x00\x00\x00",
+    b"\x00\x00\x08\x06\x00\x00\x00\x00\x00",
+    b"\x00\x00\x04\x08\x00\x00\x00\x00\x00",
+    b"\x01\x04\x00\x00\x00\x01",
+    b"\x00\x00\x09\x01\x05\x00\x00\x00\x01",
+    b"\x00\x00\x00\x09\x04\x00\x00\x00\x01",
+    b"\x00\x00\x08\x07\x00\x00\x00\x00\x00",
+    b"\x88",
+    b"\x82",
+    b"\x3f\xe1\x1f",
+    b"\x40\x0a",
+    b"\x7f\xff\xff\xff\x0f",
+];
+const PROXY_WORDS: &[&[u8]] = &[
+    b"HTTP/1.1 200 OK\r\n\r\n",
+    b"HTTP/1.1 407 x\r\n",
+    b"Proxy-Authenticate: Basic\r\n",
+    b"Content-Length: 5\r\n",
+    b"Transfer-Encoding: chunked\r\n",
+    b"\r\n",
+    b"\x05\x00",
+    b"\x05\x02",
+    b"\x01\x00",
+    b"\x00\x5a",
+    b"\x05\x00\x00\x01",
+    b"\x05\x00\x00\x03",
+];
+const URL_WORDS: &[&[u8]] = &[
+    b"http://",
+    b"https://",
+    b"socks5h://",
+    b"socks4a://",
+    b"@",
+    b":",
+    b"[::1]",
+    b"%40",
+    b"PROXY ",
+    b"DIRECT",
+    b";",
+    b"*",
+    b".",
+    b"<local>",
+    b"<-loopback>",
+    b"/8",
+    b"\n",
+];
+
+const TARGETS: &[Target] = &[
+    (
+        "der",
+        der_walk,
+        DER_WORDS,
+        b"\x30\x06\x02\x01\x05\x01\x01\xff",
+    ),
+    ("x509", x509, DER_WORDS, b"\x30\x03\x30\x01\x00"),
+    ("crl", crl, DER_WORDS, b"\x30\x03\x30\x01\x00"),
+    ("ocsp", ocsp, DER_WORDS, b"\x30\x03\x0a\x01\x00"),
+    ("keys", keys, DER_WORDS, b"\x30\x05\x30\x03\x06\x01\x00"),
+    (
+        "pem",
+        pem,
+        B64_WORDS,
+        b"-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n",
+    ),
+    (
+        "client_hello",
+        client_hello,
+        TLS_WORDS,
+        b"\x16\x03\x01\x00\x04\x01\x00\x00\x00",
+    ),
+    (
+        "hpack",
+        hpack,
+        H2_WORDS,
+        b"\x02\x82\x86\x84\x41\x0bexample.com",
+    ),
+    (
+        "h2_client",
+        h2_client,
+        H2_WORDS,
+        b"\x01\x00\x00\x00\x04\x00\x00\x00\x00\x00",
+    ),
+    (
+        "h2_server",
+        h2_server,
+        H2_WORDS,
+        b"\x00\x00\x00\x04\x00\x00\x00\x00\x00",
+    ),
+    (
+        "proxy_reply",
+        proxy_reply,
+        PROXY_WORDS,
+        b"\x00HTTP/1.1 200 OK\r\n\r\n",
+    ),
+    (
+        "proxy_url",
+        proxy_url,
+        URL_WORDS,
+        b"socks5h://u:p@[::1]:1080",
+    ),
+    (
+        "bypass",
+        bypass,
+        URL_WORDS,
+        b".example.com, 10.0.0.0/8, *.corp\na.corp",
+    ),
+];
+
+fn main() -> std::io::Result<()> {
+    straumr_fuzz_engine::main(TARGETS)
+}

@@ -4,7 +4,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     time::{Duration, Instant},
 };
 use straumr_tls::{
@@ -15,8 +15,8 @@ use straumr_tls::{
 struct Peer(Child);
 impl Drop for Peer {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        drop(self.0.kill());
+        drop(self.0.wait());
     }
 }
 fn bound(s: TcpStream) -> TcpStream {
@@ -26,7 +26,7 @@ fn bound(s: TcpStream) -> TcpStream {
 }
 
 fn exchange(code: u16, suite: &str, group: &str, kind: &str, scheme: &str) {
-    scenario(code, suite, group, kind, scheme, Case::Normal)
+    scenario(code, suite, group, kind, scheme, Case::Normal);
 }
 
 #[derive(Copy, Clone, PartialEq, Debug)]
@@ -44,14 +44,8 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
     use straumr_tls::tls::{ClientAuth, Error, NamedGroup};
     eprintln!("{suite} {group} {scheme} {case:?}");
     let (key, cert, pem, roots) = support::identity(kind);
-    let dir = std::path::PathBuf::from(
-        std::env::var_os("STRAUMR_TEST_ROOT").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
-    )
-    .join(format!(
-        "../../target/peer-{}-{code}-{group}-{kind}-{scheme}-{case:?}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&dir).unwrap();
+    let scratch = straumr_test_support::Scratch::new("peer");
+    let dir = scratch.path();
     fs::write(dir.join("cert.pem"), cert.to_pem()).unwrap();
     fs::write(dir.join("key.pem"), pem).unwrap();
     let v13 = code >> 8 == 0x13;
@@ -97,8 +91,8 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
             if second && case != Case::Resume {
                 break;
             }
-            let mut cmd = Command::new("openssl");
-            cmd.current_dir(&dir)
+            let mut cmd = straumr_test_support::require_peer("openssl");
+            cmd.current_dir(dir)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped());
             if server {
@@ -301,7 +295,6 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
             }
         }
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 const RSA: &[(&str, &str)] = &[

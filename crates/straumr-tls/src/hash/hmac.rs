@@ -5,6 +5,10 @@
 //!
 //! `Hmac::new` seeds the hash state with `K' ^ ipad` / `K' ^ opad`, so the
 //! whole first compression is driven by the key. Use a digest without secret-indexed loads.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 use super::Digest;
 use crate::ct::{Choice, ConstantTimeEq};
 
@@ -135,7 +139,6 @@ impl<D: Digest> Hmac<D> {
     /// path ([`Digest::hmac_short`]) when the message fits one padded block,
     /// which also skips cloning and wiping a second pair of hashers; else
     /// clones the keyed state and streams.
-    #[cfg_attr(not(any(all(), all())), allow(dead_code))]
     pub(crate) fn mac_parts(&self, parts: &[&[u8]]) -> D::Output {
         if let Some(tag) = D::hmac_short(&self.inner, &self.outer, parts) {
             return tag;
@@ -151,7 +154,6 @@ impl<D: Digest> Hmac<D> {
     /// `u = HMAC(K, u)` and XORs the new `u` into `acc`. Uses the digest's
     /// raw-compression fast path ([`Digest::hmac_iterate`]) when it has one,
     /// else clones the keyed state per round.
-    #[cfg_attr(not(all()), allow(dead_code))]
     pub(crate) fn iterate_xor(&self, u: &mut D::Output, acc: &mut D::Output, rounds: u32) {
         if D::hmac_iterate(&self.inner, &self.outer, u, acc, rounds) {
             return;

@@ -296,7 +296,7 @@ impl Wire {
                 let mut head = h1::Request::new(r.method.as_str(), target).header("host", host);
                 if let Some(proxy) = forward {
                     head = head.close();
-                    if let Some(value) = proxy.authorization(r.method.as_str(), target) {
+                    if let Some(value) = proxy.try_authorization(r.method.as_str(), target)? {
                         head = head.header("proxy-authorization", value.as_bytes());
                     }
                 }
@@ -500,6 +500,7 @@ impl Session {
                     if bytes.is_empty() {
                         return Err(Error::Truncated);
                     }
+                    c.set_time(now);
                     c.feed(bytes)
                 }
             };
@@ -579,6 +580,7 @@ impl Session {
                         | Event::Rejected { stream, .. }
                         | Event::Reset { stream, .. } => stream,
                         Event::GoAway { .. } => {
+                            straumr_diagnostics::report!(straumr_diagnostics::Event::HttpGoAway);
                             self.cap.retired.store(true, SeqCst);
                             continue;
                         }
@@ -670,6 +672,7 @@ impl Session {
                 }
             }
             if self.ping_end.is_some_and(|t| now >= t) {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::HttpPingTimeout);
                 return Err(Error::PingTimeout);
             }
             next = next.min(self.ping_end.unwrap_or_else(|| after(self.quiet, interval)));
@@ -833,10 +836,11 @@ pub(super) fn spawn(
             conn::Config::new()
                 .stream_window(65535)
                 .connection_window(1 << 23)
+                .adaptive_window(true)
                 .max_header_list_size(65536),
         ))),
     };
-    let now = Instant::now();
+    let now = cfg.clock.now();
     let entry = Entry {
         tx,
         cap: cap.clone(),
@@ -877,13 +881,13 @@ pub(super) fn spawn(
 
 async fn pump(mut s: Session, mut io: Box<dyn Duplex>, rx: Receiver<Job>) {
     let mut rx = Box::pin(rx);
-    let mut timer = async_io::Timer::never();
+    let mut timer = None;
     let mut buf = vec![0; BLOCK];
     let mut flush = false;
     let result: Result<()> = std::future::poll_fn(|cx| {
         // Limit work per wake even when both ends are continuously ready.
         for _ in 0..32 {
-            let now = Instant::now();
+            let now = s.cfg.clock.now();
             let mut progress = false;
             let next = s.tick(now)?;
             if s.readable() {
@@ -956,10 +960,16 @@ async fn pump(mut s: Session, mut io: Box<dyn Duplex>, rx: Receiver<Job>) {
                 }
             }
             if !progress {
-                timer.set_at(next);
-                if Pin::new(&mut timer).poll(cx).is_pending() {
+                let (deadline, sleep) =
+                    timer.get_or_insert_with(|| (next, s.cfg.clock.sleep_until(next)));
+                if *deadline != next {
+                    *deadline = next;
+                    *sleep = s.cfg.clock.sleep_until(next);
+                }
+                if sleep.as_mut().poll(cx).is_pending() {
                     return Poll::Pending;
                 }
+                timer = None;
             }
         }
         cx.waker().wake_by_ref();
@@ -967,6 +977,7 @@ async fn pump(mut s: Session, mut io: Box<dyn Duplex>, rx: Receiver<Job>) {
     })
     .await;
     s.cap.retired.store(true, SeqCst);
+    straumr_diagnostics::report!(straumr_diagnostics::Event::HttpConnectionRetired);
     rx.close();
     while let Ok(job) = rx.try_recv() {
         let _ = job.tx.try_send(Err(Error::NotSent));

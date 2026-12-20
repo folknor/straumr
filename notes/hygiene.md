@@ -30,87 +30,12 @@ see HYG-060.
 
 ---
 
-## HYG-001 - One HTTP/1.1 engine held in three diverged copies
+## HYG-001 - Duplicate upstream HTTP conformance suites and version aliases
 
-Reported by: http (section 0), workspace (A1, A2, K), server (1l, 10f).
-Three scopes reported this.
-
-- `crates/straumr-http/src/h1/` (17 grammar files plus `client.rs`, `mod.rs`),
-  `crates/straumr-server/src/` and `crates/straumr-http-core/src/` hold the h1
-  engine. http: only `redact.rs` is byte-identical between http and server;
-  `git diff --no-index --stat` shows `head.rs` 588 lines, `server.rs` 441,
-  `scan.rs` 287, `raw.rs` 233, `buffer.rs` 180, `limits.rs` 148 changed.
-  workspace: `h1/server.rs` vs `http-core/src/server.rs` differ by 394+/67-,
-  `h1/scan.rs` vs `http-core/src/scan.rs` by 230+/57-. The `Limits` APIs have
-  split: straumr-http has `with_max_interim`/`with_pipeline_depth`, the server
-  has `with_max_head_bytes`. http-core was mid-creation during the hunt.
-- Dead in straumr-http (http): the server half (`h1/server.rs` 1720 lines,
-  `write.rs`, `date.rs`/`DateCache`, `forward.rs`, `parse_request_head`,
-  `MethodSet`, `message::Response`) has no production caller; `session.rs` uses
-  only `ClientConn`, `Request`, `Limits`, `HttpError`, `ClientEvent`; no sibling
-  imports `straumr_http::h1`. It is reached only by straumr-http's own tests and
-  by `h2/conn/fields.rs` for the h2 server role, which is also unused in
-  production. `pub mod h1` is unconditional (workspace), so straumr-http with
-  `client` off still exports a server engine and h2.
-- `h1::VERSION` and `h2::VERSION` (`h1/mod.rs:50`, `h2/mod.rs:18`) are relics
-  of the vendored `http-net`/`h2-net` and now report straumr-http's version;
-  each has a test that only checks it equals `CARGO_PKG_VERSION` (http).
-- The http-net test suite exists twice (workspace A2): `straumr-http/tests/
-  {adversarial, alloc, conformance, connection_control, forwarding, head_only,
-  interim, linearity, pipelining_reuse, prop_*, redaction, rfc_cases,
-  smuggling, trailers, wipe_growth}.rs` and `straumr-server/tests/upstream_*.rs`,
-  diverged (adversarial 6+/224-, conformance 3+/260-, smuggling 85+/88-,
-  `tests/common/reference.rs` 107+/2-), each with its own
-  `.proptest-regressions` and an `#[allow(unsafe_code)]` in `wipe_growth`.
-  http: roughly half of straumr-http's integration tests pin server behaviour
-  of a copy nobody ships.
-- Server copies to delete when http-core lands (server 1l, 10f): `redact.rs`
-  (`CREDENTIAL_PARTS`), `forward.rs` (`HOP_BY_HOP`), much of `head.rs`. Check
-  they are deleted, not left beside the new crate.
-- `straumr-http/NOTICE` "The server crate also has a copy with its own local
-  grammar" is stale (workspace A1, E5).
-
-Fix: http-core is the one owner; delete both other copies; straumr-http keeps
-client glue and depends on http-core; h1 server tests move once to http-core;
-reconcile the `Limits` split deliberately; decide whether the h2 server role
-stays (if so, with the grammar).
-Enforcement: `[[dependency_rule]]` requiring straumr-http -> straumr-http-core;
-a textlint or script check refusing `src/h1/` under straumr-http, or files named
-`scan.rs`/`chunked.rs` outside http-core, or definitions of
-`fn parse_request_head`/`struct Limits` elsewhere; a check that no two crates
-hold test files with the same upstream stem (workspace, http).
-
-## HYG-002 - parse-net taken three ways at two versions
-
-Reported by: workspace (A3, K), http (1.5, 10).
-
-`straumr-http` pins `parse-net = "=0.7.0"`, used only by `h1/date.rs` and
-`h1/scan.rs`; `straumr-http-core` vendors the 0.10.0 form (NOTICE: differs in
-the calendar clamp); `straumr-ws` vendors its own rewrite of the token/Host/
-Origin rules in `src/grammar.rs`. Client and server therefore disagree on date
-clamping for the same input, by construction (workspace). The `ccu` line
-parse-net 0.7.0 -> 0.10.0 is this pin. The answer is not to bump it but to drop
-the dependency with HYG-001; ws's grammar either reads http-core's or states
-why it cannot.
-Enforcement: deny.toml `[bans] deny = [{ crate = "parse-net", reason =
-"vendored in straumr-http-core" }]`, which `check_deps.py` already enforces.
-
-## HYG-003 - HTTP dates formatted and parsed by several implementations
-
-Reported by: server (1h), http (1.5).
-
-- server: `date.rs` `MAX_SECONDS = 253_402_300_799` and `web/files.rs`
-  `Directory::find` `d.as_secs() < 253402300800` spell the year-9999 bound
-  twice (agreeing today). `date.rs` `HttpDate` formats `Date`; the `files`
-  feature pulls in `httpdate` to format `last-modified` and parse.
-- http: `request.rs:retry_after` uses `httpdate`, `h1/date.rs` has its own
-  formatter, parse-net supplies a third (`parse_net::HttpDate`,
-  `civil_from_days`).
-
-Fix: one implementation (add parsing to `date.rs` / http-core and drop
-`httpdate`, or use `httpdate` for both).
-Enforcement: dependency rule (`cargo deny` bans or brokkr manifest check)
-forbidding `httpdate` once replaced.
+Reconcile the diverged HTTP and server upstream integration suites in the
+core, preserving their distinct coverage. Check whether the public
+`h1::VERSION` and `h2::VERSION` aliases and their manifest-equality tests
+still serve callers. The HTTP/2 server role remains a separate API decision.
 
 ## HYG-004 - Documentation describes the crate straumr-tls was cut from
 
@@ -184,123 +109,19 @@ Enforcement: a test parsing `Cargo.toml` `[features]` and rejecting any
 `` `name` feature `` or `feature = "name"` in `src/**` that is not declared
 (tls-crypto).
 
-## HYG-005 - Constant-condition `cfg`/`cfg_attr` residue
+## HYG-006 - Predecessor names in TLS formats, crypto labels and prose
 
-Reported by: tls-crypto (A4, J), tls-protocol (10.1), tls-trust (10.2).
-Three scopes reported this.
+Review the handover magic (`PCTLSEST`) with a format version bump and
+migration plan. Review the predecessor labels in TLS resumption tickets,
+RSA blinding derivation and X.509 PSS salt derivation independently of the
+remaining predecessor names in TLS comments and test fixtures.
 
-`not(all())`, `not(any())`, `not(all(all(), all()))`, `not(any(all(), all()))`,
-`any(any(unix, windows), ...)`, `cfg_attr(all(), ..)`, `#[cfg(all())]`: leftovers
-of removed gates, always true or always false.
-- tls-crypto: `rng/mod.rs:28,115-116,125-126`, `rng/hmac_drbg.rs:47`,
-  `rsa/keys.rs:476-481,508-513` (+2), `zeroize.rs:62`, `hash/hmac.rs:138,154`,
-  `bignum/ifma.rs:199`, `bignum/boxed_montgomery.rs:729,778`, `bignum/modpow.rs`,
-  `ec/x25519.rs:263`; also `tls/config.rs` (6), `tls/codec/primitives.rs` (6),
-  `tls/conn/server.rs` (4), `x509/cert.rs` (3). `#[cfg_attr(not(all()),
-  allow(dead_code))]` on `hmac::iterate_xor`, `pow_bits_pair`,
-  `pow2_bits_pair`, `pairs_with` never applies and decides nothing.
-- tls-protocol: intra-doc link shims `#[cfg_attr(not(all()), doc = "", doc =
-  "[..]: crate#no_std")]` at `config.rs:398,559,720,781,960,1091`,
-  `connection.rs:90`, `signer.rs:51,75`; `#[cfg_attr(not(any()), allow(...))]`
-  (always true, a disguised unconditional allow) at `server.rs:1155,1161,2403`,
-  `codec/handshake.rs:52,57,69`, `codec/primitives.rs`; `cfg_attr(all(), ..)`
-  `config.rs:397`; `#[cfg(all())]` doctest `connection.rs:1031`.
-- tls-trust: `cert.rs:644,1004,1026`, `x509/name.rs:190`.
+## HYG-007 - CPU mask coverage in the gate
 
-Enforcement: a text rule rejecting `all()`, `any()`, `not(all())`,
-`not(any())`, `cfg(all())` and `all(all(), ...)` inside `cfg`/`cfg_attr`.
-
-## HYG-006 - The predecessor crate's name in live identifiers and on disk
-
-Reported by: tls-crypto (A2), tls-protocol (10.5).
-
-- `rng/wasm.rs:62` `#[link(wasm_import_module = "purecrypto")]`: every
-  embedder must supply an import module named after another project; also
-  `rng/host_fill.rs:2,118` (panic text), `wasm.rs:10,34,53`.
-- Domain-separation label `b"purecrypto-rsa-blinding-seed-v1"` at
-  `rsa/keys.rs:266` and `rsa/boxed.rs:189` (see HYG-010).
-- Handover magic `"PCTLSEST"` (`handover.rs:57`) - a wire format, renaming
-  needs a format bump; keylog probe `.purecrypto-keylog-probe-*`
-  (`keylog.rs:256`); test dirs `purecrypto-keylog-*`.
-- Prose: `zeroize.rs:5`, `ct/mod.rs:3`, `ct/select.rs:17-19`,
-  `signature_registry.rs:4,51,168`, `connection.rs:1615` "purecrypto
-  negotiates"; `ct/select.rs` documents `conditional_select_b_if_true` by a
-  comparison table with purecrypto.
-
-## HYG-007 - `STRAUMR_TEST_CPU`: four sites, two meanings, plus a second capping mechanism
-
-Reported by: tls-crypto (B1, B2, E3, B8 last item), workspace (H).
-
-`cpu.rs:87` (x86, applied once in a `OnceLock`), `cpu.rs:122`
-(`var_os(..).is_none()`, a different test of "unset"), `cpu.rs:211` (aarch64,
-re-read on every `neon()` call, not cached; `cpu.rs:209-215`) and
-`cipher/aes/wide_x86.rs:1522` (restates each profile's meaning). Profile names
-`"portable"`/`"sandybridge"` are literals at each site. The arches have
-diverged: on aarch64 "sandybridge" means no NEON, same as "portable". An
-unknown value (`portible`) is silently ignored. `wide_x86::test_cap` is a
-second, thread-local capping mechanism used only for AES/GCM.
-- The masked paths are not in the gate: CPU.md says to run `cipher::`,
-  `hash::`, `wycheproof::` under each mask by hand; no brokkr lane sets the
-  variable. SHA-256 (no SHA-NI), SHA-512, ChaCha20, Poly1305, keccak_x4 and
-  scalar EC/bignum fallbacks are differential-tested only against the host's
-  tier (tls-crypto B2).
-- "RUNNING x / SKIPPED x" reporting is hand-rolled about 25 times in 12 files
-  in three formats (`chacha20.rs:1175-1184`, `poly1305.rs:1476`,
-  `sha256.rs:437`, `wide_x86.rs:121`, ...).
-
-Fix: one `cpu::Profile` enum parsed once (unknown = panic in tests); a
-thread-local cap at `cpu.rs` level for every backend, which removes the env var
-and puts every tier in one gate run; one `cpu::test_tiers(what)` helper.
-Enforcement: by type; a text rule allowing `STRAUMR_TEST_CPU` only in `cpu.rs`;
-by test once the cap exists.
-
-## HYG-008 - `STRAUMR_TEST_ROOT` resolution copied at five sites, meanings split
-
-Reported by: tls-crypto (F2, K), tls-protocol (1.8), workspace (H).
-Three scopes reported this.
-
-`wycheproof/common.rs:154`, `tls/keylog.rs:478,575,618`, `tests/openssl.rs:48`,
-each `var_os(..).unwrap_or_else(|| CARGO_MANIFEST_DIR)`. wycheproof joins
-`testdata/...`; keylog and openssl join `../../target`, assuming the crate is
-exactly two levels below a writable `target/`. An empty value becomes
-cwd-relative everywhere. Only `CPU.md:62` documents it, incidentally.
-Fix: one dev-only `test_root()` helper rejecting empty values and returning
-separate `fixtures()` and `scratch()` paths (scratch = `CARGO_TARGET_TMPDIR` or
-a crate-owned path; see HYG-009).
-Enforcement: text rule allowing `STRAUMR_TEST_ROOT` in one file only.
-
-## HYG-009 - Tests and tools write into cargo's `target/` or the source tree
-
-Reported by: tls-protocol (11.3), tls-trust (11.1, 11.2), tls-crypto (K),
-server (11d), workspace (I). Several scopes reported this.
-
-- `tests/openssl.rs:51` writes `../../target/peer-*` holding private keys,
-  removed only on success (`:304`); keylog tests write
-  `../../target/purecrypto-*` (tls-protocol).
-- `roots.rs:367-374` `scratch` does `CARGO_MANIFEST_DIR/../../target/
-  test-native-roots/<name>` then `remove_dir_all`/`create_dir_all`; with
-  `CARGO_TARGET_DIR` set or as a packaged crate it writes beside the registry
-  source; two `parallel` processes running `skips_and_reports` collide on the
-  fixed name (tls-trust).
-- `public_suffix_list.py:12-16` tells the operator to download into
-  `target/public_suffix_list.dat` (tls-trust 11.2).
-- `crates/straumr-server/tests/web.rs` `disk_variants_and_traversal` creates
-  `test-tree-<pid>` in the cwd (the crate root, beside `src/`), cleaned in
-  `Drop` only, and a symlink to `../Cargo.toml` that couples it to the cwd;
-  `tests/tls.rs` already uses `CARGO_TARGET_TMPDIR` (server 11d).
-- `crates/straumr/examples/tls_server.rs` writes `localhost.pem` into the cwd
-  (repo root per README), not in `.gitignore` (workspace I).
-
-`target/` belongs to cargo: `cargo clean` destroys it, review never sees it, a
-failed run leaves PEM keys behind; `../../target` breaks under
-`CARGO_TARGET_DIR`.
-Fix: `env!("CARGO_TARGET_TMPDIR")`, a project-owned scratch dir through the
-helper of HYG-008, or in-memory data (`load` taking `&dyn Fs` or bytes); the PSL
-input piped in or placed in a project-owned directory; the example printing the
-PEM to stdout.
-Enforcement: grep rule against `"target/` and `../../target` in sources; a
-textlint against relative `create_dir(`/`fs::write(` in `tests/`, or against
-`std::process::id()` in path construction outside `CARGO_TARGET_TMPDIR`.
+The TLS unit tests parse one typed CPU profile through the CPU probes. The full
+gate still runs only the host profile. Extend coverage to portable and
+Sandy Bridge caps without relying on manual runs, and consolidate the
+AES/GCM-specific thread-local caps and per-backend tier reporting.
 
 ## HYG-010 - RSA: two private-key implementations, two blinding policies
 
@@ -383,27 +204,13 @@ Fix: one `ct::barrier` with `opaque`/`mask_from_bit` used everywhere.
 Enforcement: text rule that `black_box` and `asm!("/* {0} */"` appear only in
 `ct/` (and tests/benches).
 
-## HYG-014 - Entropy failure panics, with no fallible path; absence swallowed
+## HYG-014 - RSA blinding still uses the infallible OS entropy adapter
 
-Reported by: tls-crypto (C1, C3, G, K).
-
-`RngCore` has only `fill_bytes` (`rng/mod.rs:57-76`): `getrandom` errno
-(`rng/mod.rs:202-207`), `/dev/urandom` open/read (`:261,267`), `ProcessPrng`
-(`:305`) and the wasm sentinel (`host_fill.rs:118`) all panic. The texts name
-nothing an operator can act on (`"getrandom(2) failed with errno 1"`; EPERM not
-decoded) and the documented escape hatch does not exist (HYG-004).
-`try_os_entropy` (`rng/mod.rs:105-130`, `rsa/keys.rs:211-237`) silently falls
-back to the deterministic seed plus counter on a target with no OS RNG (today
-wasi), logged and counted nowhere; its comment ("cannot be made fallible
-without a breaking change") is a pre-1.0 non-reason. Host side: the Linux
-getrandom arch list (`linux_getrandom.rs:77-86`) falls back to `/dev/urandom`
-silently on other arches (untested, no lane builds them); without `/dev`,
-non-Linux Unix panics on first draw. The crate has no logging channel, so these
-degradations can never be observed (a counter or `debug!` hook would).
-Fix: `try_fill_bytes -> Result<(), RngError>` with `fill_bytes` as the
-panicking default; TLS handshakes turn failure into an alert or connection
-error.
-Enforcement: by signature.
+`rsa/keys.rs` calls `rng::try_os_entropy` for per-instance and per-operation
+blinding salts. The adapter panics on OS failure and silently relies on the
+key-derived fallback on targets without an OS source. The fallible entropy
+API used by the TLS handshake does not yet cover this path. Wasm's legacy
+void-returning host ABI can also trap instead of reporting a host error.
 
 ## HYG-015 - Public crypto constructors that accept bad input and panic later
 
@@ -452,57 +259,21 @@ writer bypassing the protocol. Per-thread `/dev/urandom` fd
 exit; moot on Linux, the path on every other Unix; a process-wide
 `OnceLock<File>` is simpler and bounded.
 
-## HYG-018 - Ambient OS randomness bypassing injected RNGs
+## HYG-018 - RSA blinding still reaches ambient entropy
 
-Reported by: tls-crypto (F1), tls-protocol (6.2), http (6), proxy (6.2),
-ws (6), sftp (6.2), server (6c). Several scopes reported this.
+Fixed-size and boxed RSA private keys draw blinding salts during construction,
+cloning and private operations through `rsa::keys::{fresh_blind_salt,
+per_op_blind_salt}`. Supplying the TLS entropy source now controls the PSS
+salt, but these separate side-channel protections still draw from the OS.
 
-- tls-crypto: `rsa::keys::fresh_blind_salt`/`per_op_blind_salt` reach `OsRng`
-  through `try_os_entropy`; the boxed key takes `t` the same way (check
-  `boxed.rs`); production RSA signing cannot be made deterministic. Fix:
-  blinding takes the caller's RNG or a key holds `Box<dyn RngCore>`.
-- tls-protocol: `keylog.rs` uses pid + nanos + a static counter for the probe
-  name. (The `LocalSigner` PSS-salt bypass is a BUG entry.)
-- http: `getrandom::fill` for the multipart boundary (`body.rs:455`) and
-  `.os_rng()` in every `TlsPolicy` constructor (`tls.rs:31,46,58,126`);
-  multipart output untestable byte for byte. Inject via
-  `Multipart::with_boundary` or a config RNG.
-- proxy: `OsRng` directly in `digest.rs` `Session::authorization` (cnonce) and
-  `ntlm.rs` `Client::step`; inner functions take the value, so low cost.
-  Enforceable with `disallowed_methods` on `OsRng::fill_bytes` outside those
-  wrappers.
-- ws: `keys.rs` and `handshake.rs` have injection (`with_nonce`,
-  `connection_with_seed`, `client_with_seed`) and a typed failure - good;
-  `ClientHandshake::renewed()` inside `dial` always reaches the OS.
-- sftp: `temporary_name` takes unpredictability from `std::hash::RandomState`,
-  an undocumented std detail (each thread seeds once and increments `k0`, so
-  the two halves come from related keys); not injectable. Use `getrandom` or a
-  handed-in generator; textlint banning `RandomState` in `crates/*/src/`.
-- server 6c (`Acceptor::set_identity`) is a BUG entry.
+## HYG-019 - Windows platform verification uses its own wall clock
 
-## HYG-019 - straumr-tls: wall clock read directly in several places, with different fallbacks
-
-Reported by: tls-protocol (2.5, 6.1, 11.5), tls-trust (1.4, 5.3, 6.1, 6.3).
-Two scopes reported this.
-
-Sites: `connection.rs:142`/`143` `clock()`, `conn/client.rs:584` `system_now()`,
-`conn/client12.rs:670` (verbatim copy), `conn/server.rs:146` `Instant::now()`
-for the replay window, `keylog.rs:247`, `verify.rs:374 system_now`,
-`conn/mod.rs:2450`. Fallbacks differ: `client.rs:4055/4104` fall back to
-`Time::from_unix(0)`, `verify.rs` fails closed. `Config::verification_time`
-injects time for certificates only (`config.rs:223`: "Ticket lifetimes always
-use the live system clock"), so certificate validity, ticket age and replay
-expiry can be judged against different clocks in one handshake; workarounds at
-`conn/mod.rs:2449`, `client12.rs:3676`. Fixed wall-clock timeouts in tests
-(`ureq_projects.rs:28-29,224` 3 s/250 ms/30 ms, `drivers.rs:447,460` 1 s, 12 s
-in tokio tests) follow from it. Windows passes null time and engine
-(`windows.rs:218-231`, documented), so `verification_time` cannot apply there.
-The verify entry-point fan-out carries three clock rules (HYG-030).
-Fix: `Time::now() -> Option<Time>` in `x509/time.rs` as only reader, and a
-`Clock` trait on `Config` (`unix_secs()`, `monotonic()`) used by tests and
-`verification_time` alike.
-Enforcement: text rule banning `SystemTime::now`/`Instant::now` in `src/tls/**`
-(tls-trust: outside `x509/time.rs`) outside the default `Clock`.
+Built-in TLS certificate verification, ticket ages and replay expiry can use
+the clock from `Config`. The Windows platform verifier calls
+`CertGetCertificateChain` with a null verification time and still uses the
+platform's time policy. The explicit certificate time override is still
+separate from ticket age. It must not turn a frozen verification time into
+permission to accept early data.
 
 ## HYG-020 - Ticket lifetime and session caps spelled in several places, already diverged
 
@@ -808,28 +579,13 @@ Fix: expose `Sources` so callers read the env once.
 Enforcement: grep rule, `SSL_CERT_` only in `roots.rs`. (The silent
 `SSL_CERT_FILE` fallback is a BUG entry.)
 
-## HYG-036 - Trust failures shed their subject
+## HYG-036 - Trust path failures still lose candidate and certificate context
 
-Reported by: tls-trust (3.1, 4.2, 4.3, 4.4, 4.5, 4.6).
-
-`.map_err(|_| Error::BadCertificate)` throughout `store.rs`, `search.rs`,
-`verify.rs`, `crls.rs`, `system/mod.rs`; `native::add_file` records "bad
-certificate"; `SystemTrust::with_extra_roots` (`system/mod.rs:73-77`) returns
-`InvalidInput(BadCertificate)` without which root or why. CRLs skipped for
-algorithm, missing cRLNumber, staleness or bad signature are `continue`d
-silently (`verify.rs:449-479`), final verdict indistinguishable from a malformed
-certificate. `remember()` (`search.rs:307`) keeps one of several failures;
-Windows verdicts lose `dwError`/`dwErrorStatus` in `decide::alert`.
-`CrlStore::crls_with_issuer` swallows a parse error (`crls.rs:96`,
-`.unwrap_or(false)`), unreachable in practice; cache `issuer_der` at insertion.
-`oid.rs:54` `.expect("OID first sub-identifier overflows u64")` in production:
-check whether wire bytes reach it. `windows.rs:60-63` maps a missing
-`server_name` or client-verifier use to `InternalError` on the wire; confirm
-unreachable or map to a local error.
-Fix: carry index and reason through `Extra::parse`; `x509::Error` gets a
-`Display` the TLS error wraps; a `VerifyReport` or optional observer recording
-candidate rejections, CRL decisions and platform codes. Not mechanically
-enforceable beyond "errors carry a report" as a type.
+Root/CRL store insertion and path search still map several X.509 failures to
+`BadCertificate`. Track the path candidate or chain index and keep the
+structured rejection reason for each failed path. Audit native root skip
+reasons, missing Windows verification names, and the OID
+encoder's first-subidentifier overflow assumption.
 
 ## HYG-037 - Trust shared state and growth
 
@@ -850,18 +606,6 @@ hashed file without a size cap or `is_file()` check (`roots.rs:250`); a FIFO
 `report.chains == 1` (probably intended, uncommented). `search.rs:145` O(n^2) over
 at most 64: fine.
 
-## HYG-038 - Dead and misleading trust API surface
-
-Reported by: tls-trust (10.2, 10.3, 10.4).
-
-Plain `#[allow(dead_code)]` at `x509/cert.rs:575`, `cert.rs:788`,
-`der/mod.rs:349` (each needs a caller check). `PolicyOptions` is re-exported
-(`tls/mod.rs:46`) with no public consumer; production always passes
-`PolicyOptions::none()`; wire it into `ConfigBuilder` or make it `pub(crate)`.
-`RootCertStore::clone_store`/`CrlStore::clone_store` (`store.rs:287`,
-`crls.rs:85`) are shims identical to `Clone::clone` (callers in
-`connection.rs`, `tests_options.rs`).
-
 ## HYG-039 - PSL data: generator unchecked, input version unrecorded
 
 Reported by: tls-trust (11.2), workspace (G).
@@ -872,31 +616,13 @@ matches the generator. Fix: record the commit/date; a script check regenerating
 in memory and comparing (given a recorded input); a brokkr check could warn
 against upstream head but cannot fail offline.
 
-## HYG-040 - Crypto code that is no longer load-bearing
+## HYG-040 - Test-only crypto helpers and inherited documentation
 
-Reported by: tls-crypto (J, other).
-
-- `cfg(test)`-only production-shaped modules: `bignum/inverse.rs`,
-  `bignum/ct_inverse.rs` (all four exports `#[cfg(test)]`, duplicating
-  `safegcd.rs`'s job), `bignum/prime.rs`, `rsa/prime.rs`, `rsa/pss.rs`,
-  `ec/ecdh.rs`, `RsaPrivateKey::generate`, `uint::{SIEVE_*, mod_small_limbs,
-  ...}`; thousands of lines with side-channel docs shipping in nothing;
-  `bignum/mod.rs:40-42` explains a feature gate that is now `cfg(test)`. Move
-  under `tests/support`/a `testkit` module or say once that they are oracles.
-- `linux_getrandom::Error::{Other, BadCount}` `#[allow(dead_code)]` is fine, but
-  the doc names a nonexistent `IoError` (`linux_getrandom.rs:48`).
-- `urandom_fd_is_cloexec` (`rng/mod.rs:339-403`) opens a new fd with the flag
-  and checks the flag; the cached fd is never inspected, so it passes whatever
-  `urandom_fill` does: a tautology.
-- `KdfChoice` exists "so scrypt can be added later without an API break"
-  (`pbes2.rs:43-46`): harmless pre-1.0 compatibility argument.
-- `wycheproof/common.rs` `Fields::str` panics with the whole record (`{:?}
-  self.0`), which includes test-vector private keys; test-only, judged fine.
-  Production key-type `Debug` derives were not exhaustively audited
-  (tls-crypto I).
-- `Zeroize` is not exported (`lib.rs:26` exports only `ZeroizeOnDrop`,
-  `Zeroizing`), so `Zeroizing<Z: Zeroize>` has a bound users cannot name; the
-  module doc promises it "mirrors the zeroize crate API".
+Decide how to organize the test-only bignum inverse and prime routines,
+RSA prime generation and PSS, ECDH, and their helpers. Keep their independent
+verification coverage. Describe PBES2's `KdfChoice` in terms of the KDFs it
+actually represents. Review whether Wycheproof parser failures need the
+entire test-vector record.
 
 ## HYG-041 - CPU dispatch assumes a baseline x86-64 build, unchecked
 
@@ -981,28 +707,15 @@ from the wire found in the engine.
 Enforcement: `BLOCK` the one constant and textlint `16384` under `src/web`;
 share the probe constant from `blocking`.
 
-## HYG-045 - Server tunables with no injection point; monotonic clock read directly
+## HYG-045 - Server tunables and blocking waits
 
-Reported by: server (2a, 2d, 6b, 10c).
-
-Hard-coded: `park.rs` `SPARE` (10 s) and `RETRY`; `web/blocking.rs` `SLICE`
-(100 ms); `runtime.rs` `Setup for TcpStream` keepalive 60 s and
-`TCP_USER_TIMEOUT = max(write, 90 s)` (Linux only); `sync.rs` `Workers::default`
-(256) and `wait_stop` 50 ms poll; `listener.rs` accept `pause(5 ms)`;
-`context.rs` `Context::wait` 5 ms poll; 1 ms WouldBlock sleep; `Upload::run`
-yield every 128 events; `idle_read` 512 bytes; zstd level 1; gzip header bytes;
-`Unblock` 32768. The 5 ms polls are latency floors an operator would want to
-know. `blocking::Driver` takes a clock (`&dyn Fn() -> Instant`, used by
-`blocking/tests.rs`; production passes `&Instant::now` at every call) but the
-socket timeouts it sets are real; everything else (`listener.rs`, `park.rs`,
-`runtime.rs`, `drive.rs`, `tls/stream.rs`, `stub.rs`, `sync.rs`) reads
-`Instant::now()`, so `tests/threads.rs`, `tests/tls.rs`, `tests/blocking.rs`
-sleep 20-200 ms dozens of times with `elapsed() < 1-2 s` asserts; `SPARE` cannot
-be exercised without waiting 10 s.
-Fix: fields on a struct (a struct cannot be missing a field; a table of
-tunables is not enforceable); extend the clock injection.
-Enforcement: textlint on `Instant::now` in `web/` and `blocking/listener.rs`
-once a clock is threaded.
+Fixed defaults that still lack tuning include `park.rs`'s spare lifetime and
+retry policy, the blocking web driver's read slices, the TCP keepalive and
+user timeout settings in `runtime.rs`, `Workers`'s default limit, stop and
+accept polling intervals, the upload yield frequency, idle buffer size, zstd
+level, gzip header bytes and the unblocking buffer size. The listener and
+connection drivers now read injected monotonic time, but kernel socket waits,
+condition-variable waits and Tokio wakeups still use their driver's timers.
 
 ## HYG-046 - Server `Limits` clamp instead of refusing
 
@@ -1013,26 +726,13 @@ Reported by: server (2b).
 silently. Fix: `Limits::validate() -> Result` called at `Server::bind` and
 `Server::new().serve()`. Enforcement: a test.
 
-## HYG-047 - Server diagnostics: `ListenerEvent` lacks subjects, moments and severity
+## HYG-047 - Server diagnostics still miss several fallback and resource events
 
-Reported by: server (3b, 3c, 3d, 3e, 9c).
-
-(The tokio server having no channel at all is a BUG entry.) `Failure { id,
-phase, error }` names no peer or listener; only `Rejected` carries `peer`; no
-`Accepted { id, peer, listener }` event; `web::blocking::Server` serves several
-listeners. No events for stop requested, drain started/expired with N survivors
-(only returned from `serve`), forced abort, poller wait error (`park.rs`
-`watch` sleeps silently), `Poller::park` registration failure (silent thread
-fallback), thread-spawn failure in `dispatch` (silent backlog), worker spawn
-failure in `sync.rs` `launch` (silent 503), `pipe` producer spawn failure, zstd
-construction failure (silent 500), idle keep-alive eviction. No `Display` and no
-severity: `Rejected` and `Panicked` are the same kind of value. `dropped_events`
-counted but never surfaced; do not add a "dropped" event that itself drops.
-`HttpError` values embedded in `Failure` were not found to carry field values.
-Fix: `peer` and `listener` in `Failure`/`Panicked` or an `Accepted` event; a
-`level()` or `Display` owned by the crate.
-Enforcement: a test formatting every `HttpError::ALL` and asserting no input
-bytes.
+Report idle keep-alive eviction, poll wait/registration failures, executor
+fallback and worker/producer spawn failures, and compression setup failures.
+The Tokio task panic event still lacks the connection ID and phase, and
+Tokio admission drops need per-connection reporting. Cover error redaction
+with a test across the full HTTP error inventory.
 
 ## HYG-048 - Server Date header from `SystemTime::now()` at four sites; `DateCache` unused
 
@@ -1071,21 +771,12 @@ Reported by: server (1j, 1k, 4c, 5d, 5e, 5f).
   `build.rs` `cfg(kqueue)` alias, or one `macro_rules!` plus a test that exactly
   one `Sys` exists.
 
-## HYG-050 - Server errors without a subject
+## HYG-050 - Stub verification does not identify individual failed expectations
 
-Reported by: server (4a, 4b).
-
-`bind_unix`/`Local::bind`: `UnixListener::bind` errors and `SocketFile::new`'s
-`InvalidInput` (`local.rs` `identity`, "not a socket") carry no path.
-`files.rs` `Directory::open` `NotADirectory` without path. `tls.rs`
-`invalid(..)`: `Identity::from_pem` errors do not say which certificate or
-whether chain or key. `stub.rs` `Drop for Stub` asserts "unmet HTTP
-expectations, unmatched call or worker failure" - three causes, naming none,
-though `counts.remaining`, the 404 path and the `join()` result are known; the
-worker's `io::Error` is discarded by `matches!(.., Ok(Ok(())))` and
-per-connection `serve_call` errors by `let _ =`. `runtime.rs`'s
-`request_timeout` layer turns any `timed` error into 503
-(`unwrap_or_else(|_| ..)`), hiding future error kinds.
+Stub verification reports remaining counts per rule, incomplete and
+unmatched counts, and listener-worker failure. Give fixture rules and
+unmatched calls safe identifying context in the assertion, and retain the
+cause of an incomplete connection alongside the count.
 
 ## HYG-051 - Server shared descriptor mode, call-order invariants and hook locking
 
@@ -1157,195 +848,31 @@ Reported by: server (11b, 11e, 11f, 11g, 11h).
 - `Entry::wake` relies on `shutdown(SHUT_RD)` waking a blocked `recv`, true on
   Linux, only some states on macOS/BSD; the gate is Linux-only.
 
-## HYG-055 - TCP keepalive 60 s and connect timeout defaults restated across crates
+## HYG-057 - Remaining diagnostic coverage gaps
 
-Reported by: proxy (1.6), ws (1.10, 1.7), server (2a).
+Use the shared diagnostics channel for unavailable OS entropy outside TLS,
+blinding-cache contention, HTTP origin-pool eviction, and proxy PAC worker
+quarantine and password backoff, settings
+refresh and selection, skipped bypass entries and individual failed WPAD
+candidates. SSH cleanup and local-operation diagnostics are tracked with
+the SFTP errors. Server worker and platform fallback events are tracked
+with server diagnostics.
 
-`ProxyConnector::new` `timeout: 9 s`, `keepalive: Some(60 s)`;
-`straumr-http/src/client.rs` `Config::default` `connect_timeout: 10 s`,
-`tcp_keepalive: Some(60 s)`; ws `Dialer::new()` `keepalive:
-Some(Duration::from_secs(60))`; `straumr-server/src/web/runtime.rs` 60 s. The
-9 vs 10 looks deliberate (proxy error reported first) but nothing says or keeps
-it. ws docs restate defaults: `Keepalive` 5 s close / 60 s message
-(`keepalive.rs`) as "60 s by default" in `lib.rs`; `Dialer::new()` doc "30
-seconds ... TCP keepalive after 60" - hard-coded drifting specifics.
-Fix: one `pub const` in straumr-http's socket layer read by proxy and ws;
-derive the proxy timeout (`DEFAULT_CONNECT_TIMEOUT - 1 s`) or always use
-`request.deadline`; public constants such as `Dialer::DEFAULT_TIMEOUT`.
-Enforcement: a test asserting the ordering.
+## HYG-058 - OpenSSL listener port handoff
 
-## HYG-056 - ALPN id `http/1.1` spelled in several crates
-
-Reported by: server (1l), tls-protocol (1.9).
-
-`straumr-server/src/tls.rs` `const HTTP = b"http/1.1"`,
-`straumr-http/src/transport.rs`, `straumr-proxy/src/connector.rs`, the TLS
-crate (`connector.rs:95`, right for ureq; copy in `tests/openssl.rs:84,145`,
-fine). Belongs in http-core or straumr-tls as a named constant. tls-protocol
-notes the connector gives no way to offer `h2`.
-
-## HYG-057 - No diagnostic channel in any crate; significant events leave no trace
-
-Reported by: tls-crypto (G), tls-protocol (3.1, 3.2), tls-trust (3.1, 3.2),
-http (3.1, 3.2, 3.3), proxy (3.1, 3.2), ws (3), sftp (3.1, 3.2), server (3,
-overview), workspace (L). Every library scope reported this.
-
-No `log`, `tracing` or hook in any manifest; the ledger has no ruling (sftp);
-`docs/lints.md` records straumr has no output owner (proxy). No stray
-`println!`/`eprintln!` in production `src/` in any scope; test and example
-prints only (`tests/openssl.rs:45`, `roots.rs:455,467`, `tests/pki.rs:373,376`,
-`tests/limbo.rs:97,102`, `examples/straumr-fetch.rs:16`, the proxy README
-`on_failure` example, the sftp README, ws `fuzz/src/{main,engine}.rs` which is
-a CLI). Events invisible today, per scope:
-- tls-protocol: dropped resumption (`prepare_client` sets
-  `cfg.resumption = None` at `connection.rs:272,281` for about six reasons), a
-  discarded oversized ticket, 0-RTT refused because the replay window is full,
-  keylog write failure, `ClientTlsAuto`'s 1.3-to-1.2 decision. Fix: optional
-  event sink on `Config` (`Arc<dyn TlsEvents>`) with typed reasons, so a new
-  drop site must pick one.
-- tls-trust: see HYG-036 (`VerifyReport` or observer).
-- tls-crypto: no OS entropy, blinding cache stuck busy (a counter or `debug!`
-  hook).
-- http: connection retirement, GOAWAY (`session.rs:581`), ping timeout, TLS
-  failure cause, origin eviction at 256, a dial failure cached and replayed to
-  other waiters (`client.rs:192-197,237`), Happy Eyeballs fallback, decoder
-  rejection, redirect hops. `Display for Error` is `write!(f, "HTTP
-  {self:?}")` (`request.rs:45`), so operator text is derived `Debug` (`HTTP
-  Reset(8)`). Fix: `Config::observer: Option<Arc<dyn Fn(&Event)>>`.
-- proxy: only `ProxyConnector::on_failure(target, error)`, with the final error
-  and no route; silent: a proxy marked down for 300 s, earlier failover errors
-  (`open` keeps `last = error`), a system PAC script unreachable and routing
-  silently falling back to manual proxies or DIRECT (`PacFailure::NextSource`,
-  default; the hunter calls this the most security-relevant routing decision
-  the crate makes), each failed WPAD candidate, a quarantined PAC worker, a
-  password refused or in backoff, settings re-read and which desktop won,
-  skipped bypass entries, a missing helper program. `Proxy`'s `Display` is safe
-  to print, so the route can be passed. Fix: `on_event(&Event)` with
-  `ProxyDown`, `RouteFailed`, `PacFallback`, ...; `on_failure` becomes one
-  variant. Enforcement once it exists: `disallowed_macros` for
-  `eprintln!`/`println!`/`log::*` in the crate.
-- ws: auto Pong suppressed, keepalive Ping timeout, close-timeout fired, a
-  refusal not written (`let _ = stream.write_all(&response)`); `Stats`
-  (`message.rs`) could carry counters. `DialError` deliberately quotes no URL
-  (right for secrets) so an operator line names no host; document "add the
-  host yourself"; `Stage` and resolved `SocketAddr` are safe to carry.
-- sftp: ssh killed on timeout/drop (`Pipes::stop`, tokio `abort`), `AcceptNew`
-  key recorded, transient handle close refused, interrupt/reap thread spawn
-  failure, temp file left behind, ssh warnings during a successful session kept
-  in `Tail` and dropped. Until a channel exists, a test can assert `Failure`
-  carries non-fatal warnings on request. Not enforceable until the workspace
-  adopts a channel.
-- server: see HYG-047 and the BUG entry on the tokio server.
-
-## HYG-058 - Tests depending on host programs: silent pass, unnamed panic, or no skip
-
-Reported by: server (4b, 11c), http (11), proxy (6.5), sftp (11.6),
-tls-protocol (11.4, 11.6), tls-trust (11.4), workspace (G). Several scopes
-reported this; they describe different failure shapes per site.
-
-- Silently pass when the tool is missing: straumr-http `tests/interop.rs:60,
-  162,291,331` (`return;` when `node`/`curl` absent; `tests/peer.js` resolved
-  from cwd); proxy `tests/http.rs` `node_forward_and_curl_through_local_routes`.
-  workspace: the `Command::new("node").arg("--version").output().is_err()` then
-  return pattern recurs for openssl/ssh/curl in tls, server, proxy and sftp
-  tests (seven files).
-- Panic with an unnamed `NotFound`: server `Command::new("curl"|"node"|
-  "openssl"|"gzip"|"zstd").output().unwrap()` in `tests/blocking.rs`,
-  `tests/peers.rs`, `tests/tls.rs`, `tests/web.rs` (`independent_codecs`); none
-  `#[ignore]`d.
-- Panic with a message: sftp `openssh.rs`, `interop.rs`
-  (`expect("these tests need ...")`) without `sshd`/`sftp-server`; `World::new`
-  runs `id -un`, `ssh-keygen`, `sshd -i` with `UsePAM no`, `StrictModes no`.
-- Fail: tls `tests/openssl.rs` needs OpenSSL 3.5+ (ML-KEM groups, `-no_ems`),
-  not ignored; it binds `127.0.0.1:0`, drops the listener (`listen.take()`,
-  `:92`) and tells `s_server` the port (TOCTOU under `parallel`); polls
-  `sleep(10ms)` under a 4 s budget (`:184`).
-- Ignored, acceptable: tls `drivers.rs:495` `public_https` (public internet);
-  `tests/pki.rs:382` `openssl s_client` (gate it or skip with a message instead
-  of `unwrap()` on spawn).
-- Real host state in the gate: proxy `tests/tunnel.rs`
-  `this_machine_can_be_read` runs `SystemSettings::read(5 s)` against real
-  gsettings/nmcli/`kioslaverc`.
-
-`docs/check-time.md` says "the gate needs no internet" and covers
-public-internet tests, but nothing states the gate needs node, openssl, curl,
-gzip, zstd, ssh; a gate that passes without them is not the gate that ran on
-the build host (workspace).
-Fix: one `require_peer("node")`/`tool("node")` helper that names the tool and
-either panics or is `#[ignore]`-driven; a documented list of required peers in
-`docs/`.
-Enforcement: textlint refusing the `--version").output().is_err()` idiom
-outside the helper; a `script_check` verifying tools exist before the test
-phase.
+The OpenSSL integration suite binds a loopback port and releases it before
+starting `s_server`. A concurrent process can claim the port before the peer
+binds it. Replace that handoff with a peer-owned listener and report startup
+failure directly instead of waiting for the connection deadline.
 
 ## HYG-059 - The gate compiles one configuration: feature subsets and other targets never built
 
-Reported by: tls-protocol (10.3), server (10e), proxy (10), tls-crypto (A3, K).
+The new sweeps need a green run across the shared tree. AArch64 currently
+fails in the TLS carry-less multiplication code. macOS and armv7/Thumb have
+no installed standard libraries here. The TLS role flags still gate entry
+points while compiling both engines. Proxy platform reachability and the
+server files API on Windows remain separate portability work.
 
-- straumr-tls `client`/`server` gate exactly three items
-  (`connection.rs:834,904,1410`) and `tests/openssl.rs:1`; engine code compiles
-  either way (`lib.rs:22` blanket-allows the dead code); no build has them off;
-  `connector.rs:102` `not(feature = "webpki-roots")` is never compiled. Make
-  them gate the engines or delete them.
-- straumr-server: `#[cfg(not(feature = "tls"))] tls: false` branches
-  (`listener.rs`, `web/blocking.rs`), `web` without `tokio`, `stub` alone and
-  the default build are never compiled; `files` on Windows compiles to a feature
-  with no `Directory` (`#[cfg(unix)]`); the `lib.rs` README doctest runs only
-  with `tokio` and `tls`. Fix: `[[check]]` entries for default features, `web`
-  only and `stub` only (cost note in `docs/check-time.md`).
-- straumr-proxy: `system/winhttp.rs`, `sspi.rs`, `wininet::read`'s caller and
-  the `#[cfg(windows)]` arms are never type-checked, not since the
-  `windows-sys` bump to 0.101 (and a 0.61 -> 0.101 outdated listing is
-  pending). The macOS switch `straumr_check_macos` (declared in
-  `unexpected_cfgs`, documented in cfnetwork.rs) is passed by no lane; under it
-  `pac::Engine` still does not call cfnetwork (`cfg(target_os = "macos")`), and
-  `#![cfg_attr(not(target_os = "macos"), allow(dead_code))]` hides the whole of
-  cfnetwork.rs from the dead-code lint. WPAD, script fetching, `Source::Location`
-  under Boa and `system/process.rs` are compiled but unreachable on Windows and
-  macOS with `pac` on. Fix: a `[[lint_sweep]]` with `--target
-  x86_64-pc-windows-gnu` and `aarch64-apple-darwin` (if brokkr's sweep takes a
-  target; pure-Rust `windows-sys` needs no linker), or delete the cfg; `cfg` on
-  the unreachable arms.
-- straumr-tls armv7/Thumb `asm!` "in the DEFAULT set" and non-listed getrandom
-  arches are built by nothing (tls-crypto).
-
-## HYG-060 - `docs/lints.md` and the enforcement in place disagree
-
-Reported by: proxy (intro, other, 4.3), workspace (J, intro), and the intro
-sections of tls-crypto, tls-protocol, tls-trust, ws, sftp, http. The reports
-disagree on what `brokkr.toml` holds.
-
-- proxy: `docs/lints.md` says `brokkr.toml` has a `[manifest]` check
-  (`lints_workspace_required`), a `deps` script check and text rules
-  (`gremlins`, `docs-cite-no-line-numbers`, `durable-text-never-cites-notes`,
-  `build-scripts-set-no-rustc-env`); the `brokkr.toml` the proxy hunter read
-  holds only `[[check]] all`, `[test]` and `[bin]`, possibly because of
-  parallel lint-adoption work. tls-crypto, tls-protocol and tls-trust also read
-  a single `[[check]]` and no text rules. ws, sftp and workspace read
-  `[manifest] lints_workspace_required`, `[[textlint]]` rules (sftp: three) and
-  a `[[script_check]]`; workspace adds `[[dependency_rule]]`, `member-check`
-  and `--audit` per `brokkr check --help`, and notes brokkr treats every
-  warning as an error. http names workspace clippy lints, the single sweep and
-  `docs/check-time.md`.
-- `docs/lints.md` says `unfulfilled_lint_expectations` "is denied";
-  `Cargo.toml` has `warn` (true in effect under brokkr; the text should say so
-  once) (proxy, workspace).
-- `docs/lints.md` "unsafe" lists `forbid` crates as straumr, straumr-http,
-  straumr-sftp, straumr-ws; straumr-http-core also forbids; straumr-proxy is
-  `deny` with exceptions in `sspi.rs`, `system/cfnetwork.rs`,
-  `system/winhttp.rs` (workspace). Script check comparing each `lib.rs`
-  attribute to the doc, or reword to "every crate without an exception".
-- `docs/lints.md` left out natle's `disallowed_methods`, `print_stdout`,
-  `print_stderr` because "straumr has no such owners yet"; proxy argues several
-  findings need those owners.
-- Unverified (proxy 4.3): the workspace sets `cast_possible_truncation = "warn"`
-  and straumr-proxy has no `#[expect]`, yet `as u8`/`as u16`/`as u32` appear in
-  `handshake.rs` (`socks5_request` `name.len() as u8`, relying on
-  `parse_host`'s 255 cap in `proxy.rs`), `ntlm.rs` `authenticate`, `sspi.rs`,
-  `winhttp.rs`; either clippy is not run over it in the gate or the warnings are
-  tolerated. Worth one `brokkr check`. ws 4.4 similarly asks to check
-  `base64.rs`'s `String::from_utf8(out).unwrap()` against an apparent
-  `unwrap_used` deny.
 
 ## HYG-061 - Blanket and stale `allow(dead_code)` instead of per-item `expect`
 
@@ -1362,11 +889,9 @@ Reported by: tls-protocol (10.4), tls-trust (10.1, 10.2), proxy (10), sftp
   `#[cfg(test)]`, ships an `expect`); `server12.rs:782-852` five
   `// not yet surfaced` methods; `ReplayWindow::with_capacity` and ticket
   builders; about 20 `codec/primitives.rs` codepoints.
-- tls-trust: see HYG-030 and HYG-038.
+- tls-trust: see HYG-030.
 - proxy: `#[cfg_attr(not(any(windows, target_os="macos", feature="pac")),
-  allow(dead_code))]` on `Pac`, `Target::pac_url`, `Engine.timeout`, and
-  `#[cfg_attr(not(feature = "http"), allow(dead_code))]` on `origin_tls`,
-  `Forward`: `allow` where `docs/lints.md` requires `expect`.
+  allow(dead_code))]` in platform-specific modules needs a feature-matrix check.
 - sftp: `#![allow(dead_code, ...)]` over all of `tests/common/mod.rs`.
 
 Fix: remove the blanket allows and let the compiler list what is dead;
@@ -1375,126 +900,29 @@ Enforcement: clippy `allow_attributes` (restriction, at warn) or
 `allow_attributes_without_reason`; a text rule banning crate/module-level
 `allow(dead_code)` and `allow\(dead_code` in `crates/**/tests/`.
 
-## HYG-062 - Dependency versions spelled per crate, some drifted
-
-Reported by: workspace (B).
-
-No `[workspace.dependencies]`. `mzstd` `0.2.17` (straumr-http) vs `0.2.18`
-(straumr-server), lock has 0.2.18 so http's floor is a lie; `straumr-*` path
-deps `version = "0.1.0"` (umbrella, http, proxy, ws) vs `"0.1"` (server) vs none
-(dev-deps); `windows-sys` `0.101` in tls and proxy with different feature lists,
-lock also carries 0.61.2 transitively (the `ccu` line); `tokio "1"` in eight
-places; `base64 0.23`, `getrandom 0.4`, `socket2 0.6`, `serde`, `serde_json`,
-`serde_urlencoded 0.7`, `httpdate`, `async-io 2`, `async-lock 3`,
-`async-channel 2`, `blocking 1`, `futures-lite 2`, `url 2`, `http 1`,
-`tokio-util 0.7` in two to three crates each; `ureq 3.6` umbrella dev and tls
-normal+dev; `proptest 1` five crates; `httparse 1.10` http and server dev;
-`rustix 1` twice inside straumr-server (`[dependencies]` event,net and
-`[target.'cfg(unix)']` fs, both switched by `dep:rustix`). `deny.toml`
-`multiple-versions = "warn"` with two `windows-sys` and two `hashbrown` in the
-lock, surfaced by nothing since `check_deps.py` ignores the key.
-Fix: `[workspace.dependencies]` with versions and every member's path+version;
-`foo.workspace = true`.
-Enforcement: a script check (in `check_deps.py`) reading each manifest with
-`tomllib` refusing entries without `workspace = true`, or a textlint over
-`crates/*/Cargo.toml` (not the fuzz manifest).
-
 ## HYG-063 - Features that mean different things in different crates
 
-Reported by: workspace (B smell, C, K), server (10a, 10b).
+TLS role flags still gate entry points, and the umbrella still enables
+both roles. Server Tokio support depends on its web layer. Server
+public-suffix forwarding needs a policy decision for client authentication.
+The umbrella proxy feature still selects the HTTP connector for compatibility.
 
-- `client`: TLS client role (tls); client half of the h1 engine (http-core);
-  "everything" in straumr-http (default-on; without it the crate still builds
-  sockets, TLS, h1 server and h2 with parse-net, async-io, async-net, blocking,
-  socket2 non-optional).
-- `tokio`: a driver toggle everywhere except straumr-server, where it implies
-  `web` and names `straumr-ws/tokio`, though straumr-ws is only a
-  dev-dependency: a production feature carrying a test switch, doing nothing for
-  a downstream user (server and workspace both report this). Fix:
-  `[[test]] required-features` or a dev-only feature.
-- `webpki-roots`/`native-roots`/`system-trust` on straumr-ws imply `dial`; the
-  umbrella default includes `webpki-roots` forwarding `straumr-ws?/webpki-roots`,
-  so any umbrella user enabling `ws` gets `dial` (straumr-http, async-io,
-  futures-lite); the README documents rather than fixes it. Forward weakly
-  without `dial`.
-- `native-roots` in straumr-tls is empty (`native-roots = []`), gating
-  `any(native-roots, system-trust)`, forwarding elsewhere; umbrella
-  `system-trust` forces `tls` on, `native-roots`/`webpki-roots` do not.
-- `public-suffix`: pure forwarding in ws and server. In ws it compiles nothing
-  without `dial`, yet is ws's only default. In straumr-server it forwards to
-  `straumr-tls?/public-suffix`, a client-side wildcard name check; the server's
-  `Acceptor` does no peer host-name verification, no server code mentions it,
-  and the server enables tls with `default-features = false, features =
-  ["server"]`; it still has to be enumerated in `brokkr.toml`. Before deleting,
-  confirm with the TLS owner whether `ClientAuth` name checks read the list
-  (server).
-- `http` in straumr-proxy means "the straumr-http Connector", though straumr-http
-  is non-optional (proxy takes `socket` and `tls` from it); umbrella `proxy`
-  forces `straumr-proxy/http`, so proxy discovery needs the whole client.
-- Umbrella `http` enables `straumr-http-core?/client` though straumr-http does
-  not depend on http-core; the README line describes a coupling only the
-  umbrella has (real after HYG-001).
-- Umbrella `tls` forces both `client` and `server`; no client-only spelling.
-
-Enforcement: partly; a script check that same-named features share a shape
-(forwarding-only or listed exceptions) and no feature names a dev-only
-dependency. The naming is review-only.
-
-## HYG-064 - The `brokkr.toml` feature list is a hand-kept copy of every manifest
-
-Reported by: workspace (D, J).
-
-`[[check]] all` lists every feature of every crate; `docs/check-time.md`: "A
-feature added to a crate is added here too. Nothing checks this but review."
-Complete today. `packages` restates `members = ["crates/*"]`. `[test]
-default_package = "straumr-server"` is undocumented and arbitrary;
-`[profile.dev.package."*"] opt-level = 2` undocumented.
-Enforcement: a `[[script_check]]` comparing each manifest's `[features]` with the
-`all` entry, or a brokkr `all_features = true` key (docs/lints.md notes brokkr
-has none).
 
 ## HYG-065 - Licence, NOTICE and attribution drift
 
-Reported by: workspace (E, K).
+Borrowed licence files and NOTICE references now agree. Add an explicit
+package file inventory covering TLS fixtures and each crate's proptest
+regressions. Verify packaged contents and remaining per-source copyright
+lines against upstream.
 
-1. `straumr-server/LICENSES/parse-net-{APACHE,MIT}` remain while the server
-   NOTICE no longer mentions parse-net; git shows them staged-deleted and
-   re-added untracked, so a deletion was reversed.
-2. parse-net 611f418 copyright differs: ws `Apache-2.0: Copyright 2025 James
-   Gober.`; http-core `Apache-2.0: Copyright (C) 2025 James Gober.
-   [https://jamesgober.com]`. One is not upstream's text.
-3. Three LICENSES naming conventions (`h2-net-LICENSE-APACHE` in http, proxy,
-   sftp; `http-net-APACHE` in server, http-core, ws; `purecrypto-MIT` in tls);
-   NOTICE entries vary on carrying a `License:` line.
-4. `straumr-http-core/NOTICE` says "src/h1: ..." but http-core has a flat
-   `src/` (being written now; flag for its author).
-5. `straumr-http/NOTICE` stale (HYG-001).
-6. The project's own licence text is nowhere, though every crate publishes
-   `MIT OR Apache-2.0`.
-7. straumr-ws and straumr-http-core have no README.md.
-8. No manifest has `include`/`exclude`: ws would ship `fuzz/` and `autobahn/`;
-   tls ships `testdata/` and the `.py` generator; `proptest-regressions` ship
-   everywhere (the MPL-2.0 note in tls's manifest is right because of this).
-
-Enforcement: a script check that every `LICENSES/` file is named by its NOTICE
-and vice versa, one name pattern, each entry carries `License:`; same `URL +
-commit` pairs carry identical copyright lines; existence of root licences and
-READMEs; `include` lists plus brokkr's publish-cycle phase.
 
 ## HYG-066 - `scripts/check_deps.py` enforces less than it and the docs claim
 
-Reported by: workspace (F, J).
+An uncached registry manifest remains reported as unread, leaving its
+licence and links unchecked. The native-interface exceptions live in Python.
+Cargo-deny graph and organization settings are documented as cargo-deny
+settings and are outside the repository script.
 
-Ignores `wildcards = "deny"`, `multiple-versions`, `[sources] allow-registry`
-(hard-codes `CRATES_IO`), `allow-org`, `[graph]`; a `*` version would pass.
-Never reads `crates/straumr-ws/fuzz/Cargo.lock` (with `tungstenite`), though
-AGENTS.md says the rule includes dev-dependencies; glob every `Cargo.lock`.
-Windows- and macOS-only packages are "unread" on the Linux gate host, so their
-licences and `links` keys are never checked ("cargo deny check covers them where
-it is installed" - nothing runs it). `CARGO_HOME` empty is treated as a relative
-`""` (cargo treats it as unset). `glob(...)[0]` across registry index dirs picks
-an arbitrary copy. `PURE_RUST_SYS` lives in the script while deny.toml holds
-every other policy list; move it into deny.toml.
 
 ## HYG-067 - ws fuzz workspace: duplicate target list, cwd-relative writes, pinned triple
 
@@ -1533,44 +961,18 @@ check or doc found. Decide whether `autobahn/` is load-bearing; if so, vendor a
 minimal translator (seven fixers), bind port 0 and print it, and add a brokkr
 alias or a docs line.
 
-## HYG-069 - `STRAUMR_*` environment variables have no registry
-
-Reported by: workspace (H), tls-crypto (B1, F2, K), tls-protocol (1.8).
-
-Test-only knobs: `STRAUMR_TEST_ROOT` (HYG-008), `STRAUMR_TEST_CPU` (HYG-007),
-`STRAUMR_EXPECT_XMM`, `STRAUMR_WS_MODEL_SEEDS`, `STRAUMR_WS_SOAK_PAIRS`,
-`STRAUMR_WS_SOAK_SECS`; only CPU.md and `soak.rs` comments mention them.
-Fix: one `test_env` helper per crate and a table in `docs/` of every
-`STRAUMR_*` variable.
-Enforcement: textlint refusing `"STRAUMR_` outside the helper files.
-
 ## HYG-070 - Umbrella crate tests and examples
 
-Reported by: workspace (I).
+The umbrella family test has manifest-level feature requirements. Its
+shared example helpers still use path modules, and independent examples
+retain their own ports and timeout policies.
 
-`tests/family.rs` gates itself with `#![cfg(all(feature = ...))]`, compiling to
-an empty passing binary otherwise; use `[[test]] required-features` as the
-examples and straumr-ws do. Example ports `8080`, `8081`, `8443` spelled in
-examples and README (`8081` in both `async_server.rs` and `ws_client.rs`).
-Timeouts `LIMIT = 5s` in family.rs, `5s` three times in ws_client.rs, `10s` in
-`examples/support/ureq.rs` (shared by test and example). `examples/support/*.rs`
-pulled into the test with `#[path = ...]`. README
-`straumr::ws::blocking::connect(socket, "localhost", "/ws")` vs family.rs
-`localhost:PORT`: the README form may be wrong for a non-default port; verify
-with the ws owner. (`localhost.pem` written to the cwd is in HYG-009.)
 
 ## HYG-071 - Repository files and durable docs
 
-Reported by: workspace (J).
+The root contains empty, read-only tool directories (.agents, .aws,
+.codex). Their creator remains unverified.
 
-`AGENTS.md` Layout has no row for `crates/straumr-http-core`, and "Start with
-`research/STRAUMR-PROMPT.md`" points a durable doc at a gitignored path (extend
-the `durable-text-never-cites-notes` textlint to `\bresearch/` in AGENTS.md and
-READMEs, or say the pointer is local). `.gitignore` lacks `/notes` (transient by
-rule, untracked by discipline only) and example artefacts (`localhost.pem`).
-Empty `.agents/`, `.aws/`, `.codex/` at the root, used by nothing (an `.aws/` is
-surprising; worth knowing who creates it). `CLAUDE.md` 11 bytes (fine).
-`.hrafnar.toml` holds only `[_audit] id` (read by the tool; configures nothing).
 
 ## HYG-072 - straumr-http limits are literals at each site, several not tunable
 
@@ -1727,20 +1129,6 @@ Reported by: http (9).
 will `{:?}` `headers` (`HeaderMap` prints values); add a redacting `Debug`
 reusing `redact.rs`'s rule. (The HPACK credential leak is a BUG entry.)
 
-## HYG-079 - straumr-http has no clock injection
-
-Reported by: http (2.4).
-
-Every timeout reads `Instant::now()` (`client.rs:138,229,233,237,253,378,542`,
-`session.rs:886`) and arms `async_io::Timer`; `tests/driver.rs` runs on wall
-time with `T = 70 ms` and `thread::sleep(T * 3)` (lines 14, 156, 167, 182, 378,
-444, 535, 627, 635, 719), slow and race-prone under the parallel gate. The
-sans-IO `Session` takes `now` everywhere except `pump()` and `Client::acquire`.
-Fix: a `Clock` from `Config` into `pump`/`acquire`/`Response`; test `Session`
-with a synthetic clock.
-Enforcement: clippy `disallowed-methods` for `std::time::Instant::now` outside
-one `clock.rs` (clippy.toml supports it).
-
 ## HYG-080 - straumr-proxy: two parsers of the proxy environment variables, already diverged
 
 Reported by: proxy (1.1, 2.3).
@@ -1834,31 +1222,15 @@ Enforcement: partly, a text rule forbidding `Duration::from_secs(`/
 `from_millis(` literals in `crates/straumr-proxy/src/` outside the defaults
 module and `#[cfg(test)]`.
 
-## HYG-084 - straumr-proxy errors: reused strings, no subject, swallowed causes
+## HYG-084 - Proxy diagnostics still lose PAC and manual-settings context
 
-Reported by: proxy (1.8, 3.2, 4.1, 4.2).
-
-`Error::Invalid("system proxy settings")` for an unparseable manual proxy,
-`WinHttpGetIEProxyConfig` failure and missing/failed `scutil`;
-`Error::Pac("the script cannot be reached")` twice in resolver.rs;
-`Invalid("proxy environment variable")` without which; `Invalid("answer from a
-settings program")` (process.rs `FAILED`) for gsettings/nmcli/scutil, timeout,
-too long or not UTF-8; `Pac("...")` without whose script; `Dial(io::Error)`/
-`Timeout` without proxy vs origin; `on_failure` gets no route. Swallowed:
-connector `open` drops all but the last route error; `pac/script.rs` `fetch`
-sets `unreachable` by whichever `on_failure` ran last, so with
-`Redirect::Follow(3)` a reachable PAC server redirecting to an unreachable host
-counts as "no way to the server" and the request goes around the proxy
-(arguable, implicit); `wpad::candidates` swallows nmcli errors (by design);
-posix `kioslaverc` maps every non-NotFound error to `Invalid("kioslaverc")`,
-losing EACCES vs EISDIR. The rule that `Error` never quotes a URL, credential,
-script or proxy output is deliberate and good. (The cfnetwork panic and WinHTTP
-timeout routing around the PAC are a BUG entry.)
-Fix: `Invalid { what: Subject }` with `Subject` an enum (`EnvVar(&'static
-str)`, `Program(&'static str)`, `Bypass`, ...) and `Dial { to: Hop }` with
-`Hop::Proxy(Proxy)`/`Hop::Origin`.
-Enforcement: by type (a subject that cannot hold a `String` cannot leak one),
-with `errors_hold_no_secrets` covering the rest.
+Distinguish invalid manual proxy settings and give named PAC and WPAD
+fetch/evaluation errors a typed source without exposing their URLs or
+script contents. PAC fetch currently remembers only the last callback
+error and can treat a reachable PAC server with an unreachable redirect
+destination as unreachable. Carry enough fetch progress to distinguish
+these cases and test system fallback. Classify settings helper output-read
+failures separately from deadline expiry.
 
 ## HYG-085 - straumr-proxy: two handshake drivers and two password-refusal verdicts
 
@@ -1988,25 +1360,12 @@ are plain; make `Credentials.password` `Zeroizing<Vec<u8>>`. `Bypass` derives
 `Debug` printing rules and `skipped` (host names; not secret only by
 convention).
 
-## HYG-091 - straumr-proxy dead or misleading surface and docs
+## HYG-091 - Proxy bypass diagnostics and readiness tracking
 
-Reported by: proxy (10, other).
-
-`Bypass::skipped()` public, read only by its unit test (HYG-080).
-`Handshake::answered()` public, no caller or test (connector uses
-`Progress.answered`). `Ntlm::start`'s `Err(Error::Unsupported("Negotiate outside
-Windows"))` unreachable through the handshake (`Ntlm::schemes()` returns only
-`[Ntlm]`). `handshake::Progress` (public enum) and `connector::Progress`
-(private struct of atomics) collide in name. README: "`ResolverBuilder::login`
-adds a login to a discovered proxy" is narrower than the mechanism (applied to
-every route `lookup` returns; harmless). README failover paragraph has a hard
-wrap mid-sentence. `connector.rs` `open`: the forward path sets
-`seen.contacted` but never `seen.connected`, so a non-certificate forward TLS
-failure marks the proxy down; in the tunnel path `connected` is set only after
-`reach` succeeds, so `connected` means "reached and TLS done", and the name
-misleads. `digest.rs`: a shared `Session` hands out `nc` atomically but can send
-out of order; Squid with `nonce_strictness on` rejects that (comment or one
-nonce per connection).
+`Bypass::skipped()` is exercised by its unit test. Settle its API and
+production consumer with HYG-080. Review whether the proxy-ready flag
+should be recorded in the forward path after `reach`, alongside the
+tunnel path. Exercise any failover change with an ordinary regression test.
 
 ## HYG-092 - straumr-ws drivers duplicate the accept loop, write loop and read size
 
@@ -2068,20 +1427,13 @@ Reported by: ws (1.6).
 Fix: `write_response` calls `write_refusal`.
 Enforcement: a test that every status ws writes matches http-core's reason.
 
-## HYG-096 - straumr-ws: two URL parsers, and sha1/base64 re-implemented
+## HYG-096 - WebSocket dial maps its URL through the HTTP connector's parser
 
-Reported by: ws (1.8, 1.9).
-
-`WsUrl::parse` (own grammar in `url.rs`/`grammar.rs`) then `dial::http_url`
-re-serialises and re-parses with `straumr_http::Url`, comparing host and port
-to catch disagreement; fails closed but as `InvalidRequest`; the fuzz `url`
-target covers one side. Fix: parse once with `straumr_http::Url` in dial and
-keep `WsUrl` a thin scheme mapping, or add a differential fuzz target
-`url_vs_http`. `src/sha1.rs` and `src/base64.rs` duplicate
-`straumr-tls/src/hash/sha1` and `der/pem.rs` `base64_*`, with a good reason (ws
-without `dial` does not pull in TLS) and nothing keeping them in step. Fix: a
-tiny shared leaf crate (or http-core, if that is the low leaf); else shared RFC
-vectors in both suites.
+`WsUrl` validates the authority and preserves the exact wire request target.
+The connector API takes a WHATWG `Url`; `dial::http_url` maps to HTTP(S) and
+verifies that the connector sees the same host and port. Reconcile the URL
+representations without changing the request target or connector contract,
+or cover the mapping with differential tests across the accepted URL grammar.
 
 ## HYG-097 - straumr-ws tunables outside `Limits`; limits clamp silently
 
@@ -2101,41 +1453,12 @@ Fix: `Limits::validate() -> Result<Self, InvalidLimit>` called by
 Enforcement: textlint on `const [A-Z_]+: usize = \d+ \* 1024` outside
 `limits.rs` (approximate).
 
-## HYG-098 - straumr-ws clocks: blocking driver not injectable, tokio dial on async-io
+## HYG-098 - Blocking WebSocket dialing still uses async-io
 
-Reported by: ws (2.3, 6, other).
-
-`blocking::WebSocket` holds `start: Instant` and every deadline is
-`self.start.elapsed()`; `tests/blocking_driver.rs` uses real sleeps (300 ms,
-200 ms, 400 ms, 120 ms) and upper bounds a loaded host misses ("< 600 ms",
-"< 5 s"). The engine is clock-free (`on_time(Millis)`). `dial` uses
-`std::time::Instant::now()` and `async_io::Timer` even under `Driver::Tokio`
-(through `until`), so `tokio::time::pause()` does not affect it (likely why
-`tests/dial.rs` has `LIMIT = 20 s`, `SHORT = 200 ms`) and async-io starts a
-second hidden reactor thread in a tokio process.
-Fix: a `Clock` (`fn now() -> Millis`) on the blocking driver defaulting to
-`Instant`; the tokio dial path on `tokio::time`; the blocking path a plain
-deadline on socket timeouts.
-
-## HYG-099 - straumr-ws error variants that mislabel their cause
-
-Reported by: ws (4.1, 4.2, 4.4, other).
-
-`HandshakeError::InvalidRequest` Display ("host, path, or origin is empty or
-contains whitespace or control characters") is also returned for
-`write_refusal` with a status outside 400..=599, a buffer shorter than last time
-given to `HeadReader`/`Acceptor`, `WsUrl`/`Url` disagreement, a handshake
-carrying `proxy-authorization`, and (per the doctest) a wrong scheme
-`blocking::dial("http://...")`. Split into `InvalidScheme`,
-`ProxyCredentialToServer`, `ParserDisagreement`, `BufferShrank`,
-`InvalidStatus` (the enum is `#[non_exhaustive]`); a test that each variant's
-Display is produced by a reachable path; the review rule is not mechanical.
-`dial` maps `handshake.connection()` errors with `.map_err(|_|
-DialError::Invalid(HandshakeError::RandomUnavailable))`, true today only
-because `Connection::try_client` fails only on the RNG; map by variant or
-return `HandshakeError`. `base64.rs` `String::from_utf8(out).unwrap()` is
-infallible by construction. `DialError` `Refused`/`Timeout` without a source is
-fine.
+The blocking connection driver takes a clock. Tokio opening uses Tokio's
+default clock and timer or the dialer's supplied clock. The blocking opener
+still resolves, connects and waits on a handshake through async-io instead of
+using a blocking socket deadline throughout.
 
 ## HYG-100 - straumr-ws locking, growth audit and secrets
 
@@ -2157,14 +1480,6 @@ derived over stored headers (`Cookie`, `Authorization` into server logs) - the
 hunter found no manual impl by grep and says check it first.
 Enforcement: a test building each public type with a sentinel secret in every
 header and URL field and asserting it is absent from `{:?}` and `{}`.
-
-## HYG-101 - straumr-ws `Accepted::consumed` carries no information
-
-Reported by: ws (10).
-
-Always `bytes.len()` (`consumed: head_len + rest.len()`, `rest` all of
-`bytes[head_len..]`); its doc says "all of them". Delete it.
-`HeadReader::server`/`client` storing and replaying `failed` is live.
 
 ## HYG-102 - straumr-sftp constants spelled per site and unlisted
 
@@ -2256,31 +1571,16 @@ Fix: `SshConfig::validate()`/`build() -> ValidatedSshConfig` required by
 Enforcement: by type; textlints banning `Instant::now` and `std::env::` outside
 one module each.
 
-## HYG-106 - straumr-sftp errors swallowed or without subject
+## HYG-106 - SFTP errors still lack cleanup and operation context
 
-Reported by: sftp (1.9, 4.1, 4.2, 4.3, 4.4, 4.5).
-
-`read_loop` `retry(...).unwrap_or(0)` turns any read error into EOF, giving
-`Error::Closed(Failure::default())` ("no further detail"); `write_loop` and
-tokio `poll_output` keep only `write_failed: bool`; stderr readers likewise;
-tokio `poll_failure` drops `child.wait()` errors with `.ok()`; for `from_io` the
-dropped `io::Error` was the only diagnostic. `Pipes::stop` `let _ =`s
-`child.kill()` and the interrupt and reap thread spawns; if the interrupt thread
-cannot spawn, reader and writer threads stay blocked for good, unreported.
-No subject: `Protocol("a reply that does not fit request {id}")`, `"a reply to
-unknown request {id}"`, `refused`'s `"an unfit reply to {operation}"`,
-`LimitExceeded(&'static str)` (and one message "too many entries in a
-directory" for both `max_entries` and the `MAX_LISTING` byte budget),
-`Changed(String)`, `SizeMismatch`, `Error::Local(io::Error)` from
-`download_file`/`upload_file`, `Error::Spawn(io::Error)` not naming the program.
-Wrong variant: `InvalidPath` for "the file belongs to another session"
-(`check_file`) and "the checkpoint is for another file" (both `InvalidInput`
-via `From`); `Connect` and `HostKey` both `ConnectionRefused`. Placeholders:
-transports return `Error::TimedOut("")` rewritten by `Client::step`/`start`;
-`Failure::default()` likewise. No panic reachable from wire or settings found.
-Fix: keep the first `io::Error` and attach it to `Closed`; `path` fields;
-`LimitExceeded` a struct with a subject; a private transport `Step` enum.
-Enforcement: by signature; a test with an erroring reader.
+Capture stderr pipe errors and blocking child wait/kill/reap errors in
+connection failure detail where possible. Attach local path or operation
+context to file I/O and limits, preserve the executable name from
+caller-supplied commands, and
+give cross-session handles/checkpoints their own errors. Replace
+transport timeout placeholders with a private result type. Add events for
+accepted new host keys, refused handle close and retained temporary files;
+ssh stderr text must stay out of diagnostic events.
 
 ## HYG-107 - straumr-sftp path checks and server-value checks per call site
 

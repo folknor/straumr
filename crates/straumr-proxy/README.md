@@ -4,7 +4,7 @@ Finds the proxy for a connection and opens a tunnel through it: CONNECT,
 SOCKS 4, 4a, 5 and 5h, and TLS to the proxy.
 
 ```rust,no_run
-# #[cfg(feature = "http")]
+# #[cfg(feature = "http-connector")]
 # fn example() -> straumr_http::Result<()> {
 use straumr_http::{BlockingClient, Config, Request};
 use straumr_proxy::{HttpConnector, ProxyConnector, Resolver};
@@ -37,7 +37,7 @@ A 407 from a forward proxy or CONNECT maps to `ProxyAuthenticationRequired`
 or `ProxyAuthenticationRejected`. No request is replayed. The first use of
 a password serializes other attempts until the proxy returns a final head,
 which may wait on the origin. A 407 inside a tunnel is an origin response.
-The socket and TLS adapters come from straumr-http even when the `http`
+The socket and TLS adapters come from straumr-http even when the `http-connector`
 feature is disabled. The high-level HTTP client stays optional.
 
 Other protocols take the stream itself.
@@ -115,7 +115,7 @@ so that retries do not lock the account. Until a password is known to work,
 one connection at a time tries it. An HTTP proxy can open a tunnel without
 looking at the password, which then counts as working.
 
-`ResolverBuilder::login` adds a login to a discovered proxy with that exact
+`ResolverBuilder::login` adds a login to each returned proxy route with that exact
 scheme, host and port.
 
 Negotiate and NTLM take a `LoginProvider`. `Sspi` is the one for Windows.
@@ -129,8 +129,8 @@ Negotiate (Kerberos) is Windows only: there is no Kerberos client here, and
 ## Failover
 
 The next route is tried when a proxy never sends a byte. A refusal, a broken
-reply and a failed TLS handshake with a proxy that answered are final. A direct route is used only
-where the list of routes has one.
+reply and a failed TLS handshake with a proxy that answered are final. A
+direct route is used only where the list of routes has one.
 
 The handshake itself is `Handshake`, which does no IO. `drive` runs it on a
 stream of your own.

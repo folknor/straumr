@@ -1,4 +1,8 @@
 //! Modular inverse via the extended Euclidean algorithm.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use super::Uint;
 use crate::ct::ConstantTimeLess;

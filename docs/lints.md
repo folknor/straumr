@@ -1,0 +1,116 @@
+# Lints and conventions
+
+What `brokkr check` holds the tree to beyond compiling and passing its tests,
+where each rule came from, and how to write an exception. The policy is the
+one the owner's other brokkr workspaces (bifrost, natle, mogwai, piners,
+brokkr itself) share, plus what straumr needs on its own.
+
+## The clippy and rustc lints
+
+`[workspace.lints]` in the root `Cargo.toml` is the whole policy, and a
+crate inherits it with `[lints] workspace = true`. The
+`[manifest]` check `lints_workspace_required = true` in `brokkr.toml`
+enforces workspace lint inheritance for every member. Run
+`brokkr clippy -p <crate> --all-features` to inspect a crate's diagnostics.
+
+The clippy list is the house list: the style, error-handling, async-safety,
+type-safety and no-placeholder groups that bifrost, natle and brokkr deny,
+with `regex_creation_in_loops`, `needless_pass_by_value` and
+`let_underscore_must_use` that brokkr, mogwai and piners add. The cast lints
+(`cast_possible_truncation`, `cast_sign_loss`, `cast_possible_wrap`) matter
+most here: a length that silently wraps in a parser is a protocol bug.
+`unfulfilled_lint_expectations` is a workspace warning. Brokkr treats it as a gate failure, so a stale `#[expect]` fails.
+
+Left out, on purpose:
+
+- mogwai and piners also deny `match_same_arms`, `redundant_else`,
+  `unnested_or_patterns` and `map_unwrap_or`. Two of five workspaces is a
+  project choice, not the house standard.
+- brokkr denies `unwrap_used`, `expect_used`, `panic`, `too_many_lines` and
+  `cognitive_complexity`. That is a binary's policy; a library crate's tests
+  and its proven-infallible internals are written with them.
+- mogwai and piners deny `unreachable_pub`, `rust_2018_idioms` and friends at
+  the rustc level, and the rustdoc link lints with them. The rustdoc lints do
+  nothing without a rustdoc phase in the check, which costs check time
+  (`check-time.md`); they are not adopted until that is measured.
+- natle's `print_stdout`, `print_stderr` and `disallowed_methods` guard its
+  logging and environment owners. Straumr routes event logging through the
+  optional adapter in `straumr-diagnostics`.
+
+## unsafe
+
+`unsafe_code` is set crate by crate in each `lib.rs`, not in the workspace
+table. Crates without unsafe code use `forbid`. Crates with scoped
+exceptions use `deny`. The exceptions
+are `#[allow(unsafe_code)]` on the one module or item that needs it, each with
+its `SAFETY` comments: the CPU-feature dispatch and intrinsics in
+`straumr-tls` (ciphers, hashes, bignum, the RNG and zeroizing), the OS trust
+and proxy APIs, and the kqueue calls in `straumr-server`. A new exception is
+as narrow as those, never crate-wide.
+
+## Writing an exception
+
+A lint that does not fit code that is right as it is gets
+`#[expect(clippy::lint, reason = "...")]` on the narrowest item that needs
+it: the statement or the function. `expect` rather than `allow`, so the
+exception fails once it stops matching anything. The one wider scope is a
+module whose whole job is what the lint objects to: the cast lints in the
+`straumr-tls` arithmetic modules (bignum, ec, mlkem, cipher, hash, ct, rng,
+rsa, kdf), where taking the low bits of a `u128` product or reinterpreting a
+mask is the algorithm. Those take a module-level `#![allow(..., reason = ...)]`
+naming only the cast lints that file fires; `allow`, because a module's casts
+can sit under `cfg(test)` or one architecture, where an `expect` would fire as
+unfulfilled on the other build. Never on a crate. Protocol and parsing code
+(TLS records, X.509, SFTP) gets no module scope: a length that wraps there is
+a bug, so each cast is a `try_from` or a sited `expect` with its proof.
+
+## Dependencies: deny.toml
+
+`deny.toml` is cargo-deny's file, and `scripts/check_deps.py` enforces the subset below in
+`brokkr check` (the `deps` script check) without cargo-deny or the network,
+against the workspace and standalone fuzz lockfiles:
+
+- registries listed in `[sources] allow-registry` and repository path packages;
+- wildcard policy for repository dependency declarations and duplicate-version
+  policy per lockfile;
+- no crate in `[bans] deny`: the C toolchain crates (`cc`, `cmake`,
+  `pkg-config`), the C TLS and crypto stacks, the C compression libraries;
+- no `-sys` crate and no `links` key, except the ones the script lists as pure
+  Rust (`linux-raw-sys`, `windows-sys`: OS interfaces bound in Rust, with no
+  C build);
+- every licence expression satisfied by `[licenses] allow`, which lists only
+  what the closure uses, plus one per-crate exception each for `MPL-2.0` (the
+  Public Suffix List data in `straumr-tls`) and `CDLA-Permissive-2.0` (the
+  Mozilla roots in `webpki-root-certs`). An exception for a crate that has
+  left the lockfile fails, so a stale one is removed.
+
+Licences are read from the registry cache. A package for another target that
+the gate has yet to download is reported as unread. Cargo-deny graph and
+organization settings apply only when running cargo-deny. A new dependency with a new licence
+is added to `allow` only after reading its licence, with the crate named in a
+comment if only one crate needs it.
+
+The separate `workspace` script checks dependency inheritance, production
+features that mention dev-only dependencies, and the all-feature sweep inventory.
+
+## Text conventions
+
+In `brokkr.toml`, all text-only and fast:
+
+- `gremlins` (brokkr's default scan, no table): no curly quotes, typographic
+  dashes, ellipses or invisible characters in source or docs.
+- `docs-cite-no-line-numbers`: docs cite a file and a symbol, never a file
+  with a line number after a colon, since line numbers drift.
+- `durable-text-never-cites-notes`: code, docs and manifests never point into
+  the transient findings folder; they carry the context inline instead.
+- `build-scripts-set-no-rustc-env`: a changing build-script env recompiles
+  the package graph on every check.
+
+Not adopted: natle's and piners' no-shouting family. straumr quotes RFC 2119
+requirement keywords (MUST, SHOULD, MUST NOT) throughout, and in a protocol
+stack those capitals are the specification's, not emphasis.
+
+## Formatting
+
+`rustfmt` defaults, as in every other workspace; there is no `rustfmt.toml`.
+Run `brokkr fmt` before committing.

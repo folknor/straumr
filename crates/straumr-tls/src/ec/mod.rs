@@ -1,5 +1,9 @@
 //! P-256, P-384 and P-521 arithmetic, Ed25519 signatures and X25519 key exchange.
 //! Use [BoxedEcdsaPrivateKey] and [CurveId] for runtime selection.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 pub mod boxed;
 mod boxed_curve;
 mod curve25519;

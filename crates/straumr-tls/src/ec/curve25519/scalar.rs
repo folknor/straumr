@@ -5,6 +5,10 @@
 //! `Scalar` newtype in [`crate::ec::edwards25519::hazmat`] /
 //! [`crate::ec::ristretto255`]. Every product and hash output is reduced by
 //! [`reduce512`], a constant-time Barrett reduction specialised to `L`.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use crate::bignum::Uint;
 use crate::ct::{Choice, ConditionallySelectable};

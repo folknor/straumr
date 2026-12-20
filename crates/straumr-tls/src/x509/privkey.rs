@@ -214,7 +214,7 @@ mod tests {
         let der = sk.to_pkcs8_der();
         match AnyPrivateKey::from_pkcs8_der(&der, Pkcs8ReadOptions::new()).unwrap() {
             AnyPrivateKey::Ecdsa(k) => {
-                assert_eq!(k.public_key().to_sec1(), sk.public_key().to_sec1())
+                assert_eq!(k.public_key().to_sec1(), sk.public_key().to_sec1());
             }
             other => panic!("wrong variant: {other:?}"),
         }

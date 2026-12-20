@@ -290,6 +290,7 @@ pub(crate) struct ClientConfig {
     /// server certificate verification fails with `BadCertificate` rather
     /// than skipping the validity checks.
     pub verification_time: Option<Time>,
+    pub(crate) clock: alloc::sync::Arc<dyn crate::tls::Clock>,
     /// ALPN protocols to offer (RFC 7301), in preference order. Empty
     /// suppresses the extension. Example: `[b"h2".to_vec(), b"http/1.1".to_vec()]`.
     pub alpn_protocols: Vec<Vec<u8>>,
@@ -391,6 +392,7 @@ impl ClientConfig {
             certificate_verifier: None,
             verify_certificates: true,
             verification_time: None,
+            clock: alloc::sync::Arc::new(crate::tls::SystemClock),
             alpn_protocols: Vec::new(),
             cipher_suites: None,
             record_size_limit: None,
@@ -580,13 +582,9 @@ impl core::fmt::Debug for StoredSession {
     }
 }
 
-/// The current time from the system clock, when available.
+#[cfg(test)]
 fn system_now() -> Option<Time> {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|d| Time::from_unix(d.as_secs()))
+    crate::tls::connection::clock().map(Time::from_unix)
 }
 
 /// The client handshake progress.
@@ -1262,17 +1260,18 @@ impl ClientConnection {
         } else {
             &[][..]
         };
-        let x25519 = X25519PrivateKey::generate(rng);
-        let p256 = BoxedEcdhPrivateKey::generate(CurveId::P256, rng);
-        let p384 = BoxedEcdhPrivateKey::generate(CurveId::P384, rng);
+        let x25519 = X25519PrivateKey::try_generate(rng).map_err(Error::Entropy)?;
+        let p256 = BoxedEcdhPrivateKey::try_generate(CurveId::P256, rng).map_err(Error::Entropy)?;
+        let p384 = BoxedEcdhPrivateKey::try_generate(CurveId::P384, rng).map_err(Error::Entropy)?;
         let mut mlkem_seeds = Zeroizing::new([0u8; 64]);
-        rng.fill_bytes(&mut mlkem_seeds[..]);
+        rng.try_fill_bytes(&mut mlkem_seeds[..])
+            .map_err(Error::Entropy)?;
         // Whether this ClientHello also offers TLS 1.2 (set by the
         // version-spanning client front-end via `ClientConfig::offer_tls12`).
         // Captured before `config` is moved into the struct below.
         let offer_tls12 = config.offer_tls12;
         let mut random: Random = [0u8; 32];
-        rng.fill_bytes(&mut random);
+        rng.try_fill_bytes(&mut random).map_err(Error::Entropy)?;
         // Private seed for the ECH GREASE HKDF expansion (see the
         // `ech_grease_seed` field). Drawn alongside the CH random so
         // both share the same RNG provenance but the seed is never
@@ -1293,7 +1292,10 @@ impl ClientConnection {
         //    (see `MAX_SESSION_TICKET_LEN`).
         let mut config = config;
         if let Some(session) = config.session.as_ref() {
-            let expired = system_now()
+            let expired = config
+                .clock
+                .unix_seconds()
+                .map(Time::from_unix)
                 .and_then(|now| now.to_unix().checked_sub(session.received_at.to_unix()))
                 .is_none_or(|age| age >= u64::from(session.lifetime_seconds.min(604800)));
             let wrong_mode = config.verify_certificates != session.verify_certificates;
@@ -1340,18 +1342,22 @@ impl ClientConnection {
         // downgraded engine the server resumed. Real ECH keeps the offer off
         // (above) for the same reason as the 1.3 session: the sealed hello
         // must not be traded for a ticket.
-        let now = system_now();
+        let now = config.clock.unix_seconds();
         if !offer_tls12
             || config.tls12_session.as_ref().is_some_and(|s| {
                 s.ticket.len() > MAX_SESSION_TICKET_LEN
-                    || !s.usable_for(server_name, config.verify_certificates, now)
+                    || !s.usable_for(
+                        server_name,
+                        config.verify_certificates,
+                        now.map(Time::from_unix),
+                    )
             })
         {
             config.tls12_session = None;
         }
         let legacy_session_id = if config.tls12_session.is_some() {
             let mut sid = alloc::vec![0u8; 32];
-            rng.fill_bytes(&mut sid);
+            rng.try_fill_bytes(&mut sid).map_err(Error::Entropy)?;
             sid
         } else {
             Vec::new()
@@ -1376,7 +1382,7 @@ impl ClientConnection {
             signing_seed: crate::tls::crypto::sign::SigningSeed::reserve(
                 config.client_cert.as_ref(),
                 rng,
-            ),
+            )?,
             config,
             server_name: String::from(server_name),
             state: State::WaitServerHello,
@@ -1424,7 +1430,7 @@ impl ClientConnection {
             psk_mode: None,
             external_psk_identity: None,
             psk_accepted: false,
-            handshake_start: system_now(),
+            handshake_start: now.map(Time::from_unix),
             stored_session: None,
             rms: None,
             early_data_offered: false,
@@ -1831,6 +1837,12 @@ impl ClientConnection {
         self.core.write_tls()
     }
 
+    /// [`write_tls`](Self::write_tls) appending to `out`; returns the count.
+    /// Into an empty `out` the buffers trade places, so nothing allocates.
+    pub fn write_tls_into(&mut self, out: &mut Vec<u8>) -> usize {
+        self.core.write_tls_into(out)
+    }
+
     /// Whether there are bytes queued for transmission.
     pub fn wants_write(&self) -> bool {
         self.core.wants_write()
@@ -1968,6 +1980,13 @@ impl ClientConnection {
     /// Removes and returns any received application plaintext.
     pub fn take_received_plaintext(&mut self) -> Vec<u8> {
         self.core.take_received()
+    }
+
+    /// [`take_received_plaintext`](Self::take_received_plaintext) appending
+    /// to `out`; returns the count. Into an empty `out` the buffers trade
+    /// places, so nothing allocates.
+    pub fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
+        self.core.take_received_into(out)
     }
 
     /// Queues a `close_notify`.
@@ -2128,6 +2147,7 @@ impl ClientConnection {
                 // to the encoder): keep it visible via `last_session_ticket`
                 // but never build a resumable session from it.
                 if received.ticket.len() > MAX_SESSION_TICKET_LEN {
+                    straumr_diagnostics::report!(straumr_diagnostics::Event::TlsOversizedTicket);
                     return Ok(());
                 }
 
@@ -2138,7 +2158,8 @@ impl ClientConnection {
                     let hash_len = suite.hash.output_len();
                     let mut psk = Zeroizing::new(alloc::vec![0u8; hash_len]);
                     psk_from_resumption(suite.hash, rms, &nst.ticket_nonce, &mut psk);
-                    let Some(received_at) = system_now() else {
+                    let Some(received_at) = self.config.clock.unix_seconds().map(Time::from_unix)
+                    else {
                         return Ok(());
                     };
                     self.stored_session = Some(StoredSession {
@@ -3285,7 +3306,11 @@ impl ClientConnection {
         // unless the configuration disables certificate verification. The
         // signature policy applies to every chain signature.
         let leaf_key = if self.config.verify_certificates {
-            let now = self.config.verification_time.clone().or_else(system_now);
+            let now = self
+                .config
+                .verification_time
+                .clone()
+                .or_else(|| self.config.clock.unix_seconds().map(Time::from_unix));
             // no_std has no clock (`system_now` is `None`): without a
             // configured `verification_time`, chain validation would run with
             // no reference time and silently skip every notBefore / notAfter
@@ -3666,7 +3691,9 @@ fn alert_for(error: &Error) -> AlertDescription {
             AlertDescription::IllegalParameter
         }
         Error::RecordOverflow => AlertDescription::RecordOverflow,
-        Error::TooManyRecords | Error::PlaintextBufferFull => AlertDescription::InternalError,
+        Error::TooManyRecords | Error::PlaintextBufferFull | Error::Entropy(_) => {
+            AlertDescription::InternalError
+        }
         Error::NoApplicationProtocol => AlertDescription::NoApplicationProtocol,
         Error::UnsupportedExtension => AlertDescription::UnsupportedExtension,
         Error::MissingExtension => AlertDescription::MissingExtension,

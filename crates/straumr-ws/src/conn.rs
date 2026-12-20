@@ -145,6 +145,8 @@ impl Event<'_> {
 #[derive(Debug)]
 pub(crate) enum Polled {
     Message(Message),
+    /// A data message, moved into the caller's buffer.
+    Data(MessageKind),
     NeedInput,
     Closed,
 }
@@ -753,6 +755,7 @@ impl Writer {
         if self.automatic(start) + size > AUTOMATIC
             || total > self.max_output.saturating_add(AUTOMATIC as u64)
         {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::WsPongSuppressed);
             return;
         }
         self.out.truncate(start);
@@ -931,6 +934,15 @@ impl Connection {
         Self::with_role(Role::Server, None)
     }
 
+    /// A client connection whose masking batches come from the caller's
+    /// cryptographically secure source, including refills after idle release.
+    pub fn try_client_with_entropy(
+        fill: impl Fn(&mut [u8]) -> Result<(), WsError> + Send + Sync + 'static,
+    ) -> Result<Self, WsError> {
+        let masks = MaskGen::from_source(Some(std::sync::Arc::new(fill)))?;
+        Ok(Self::with_role(Role::Client, Some(masks)))
+    }
+
     /// The client end, with masking keys derived from a seed drawn from the
     /// operating system's cryptographic random source.
     ///
@@ -962,7 +974,7 @@ impl Connection {
     /// # Errors
     ///
     /// [`WsError::RandomUnavailable`] when the OS random source cannot
-    /// supply the 32-byte seed.
+    /// supply the first batch of masking keys.
     ///
     /// # Examples
     ///
@@ -1915,6 +1927,7 @@ impl Connection {
                 }
                 if due(clock.close_sent, clock.close).is_some_and(|d| d <= now) {
                     writer.timed_out = true;
+                    straumr_diagnostics::report!(straumr_diagnostics::Event::WsCloseTimeout);
                 }
             }
             return Ok(Tick::Nothing);
@@ -1931,6 +1944,7 @@ impl Connection {
             }
             if is_due(clock.close_sent, clock.close) {
                 writer.timed_out = true;
+                straumr_diagnostics::report!(straumr_diagnostics::Event::WsCloseTimeout);
                 return Err(writer.fail(WsError::CloseTimeout));
             }
         }
@@ -1938,6 +1952,7 @@ impl Connection {
             if clock.close_sent == UNSET {
                 clock.close_sent = now; // the queued 1001
             }
+            straumr_diagnostics::report!(straumr_diagnostics::Event::WsIdleTimeout);
             return Err(writer.fail(WsError::IdleTimeout));
         }
         if progress_overdue(clock, reader, now) {
@@ -2247,9 +2262,20 @@ impl Connection {
     }
 
     /// As [`poll`](Self::poll), with the message owned: a reassembled one is
-    /// moved out, not copied.
-    pub(crate) fn poll_owned(&mut self) -> Result<Polled, WsError> {
-        match self.poll()? {
+    /// moved out, not copied. With `into`, a data message goes into it by
+    /// [`detach_message`](Self::detach_message) instead, and the connection
+    /// keeps `into`'s old allocation for the next one.
+    pub(crate) fn poll_owned(&mut self, into: Option<&mut Vec<u8>>) -> Result<Polled, WsError> {
+        let event = self.poll()?;
+        if matches!(event, Event::Text(_) | Event::Binary(_))
+            && let Some(into) = into
+        {
+            return Ok(match self.detach_message(into) {
+                Some(kind) => Polled::Data(kind),
+                None => Polled::NeedInput,
+            });
+        }
+        match event {
             Event::NeedInput => return Ok(Polled::NeedInput),
             Event::Closed => return Ok(Polled::Closed),
             // Large data is taken from the reader below.
@@ -2327,7 +2353,9 @@ impl Connection {
         match lent {
             Lent::Reassembled(MessageKind::Text) => {
                 let text = core::mem::take(&mut r.text).into_bytes();
-                r.msg = core::mem::replace(into, text);
+                // `into` was cleared, so it is valid UTF-8 and the text
+                // buffer goes on in the caller's allocation.
+                r.text = String::from_utf8(core::mem::replace(into, text)).unwrap_or_default();
                 Some(MessageKind::Text)
             }
             Lent::Reassembled(kind) => {

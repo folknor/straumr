@@ -72,7 +72,6 @@ proptest! {
                     BodyPlan::Raw => got.extend_from_slice(r.body_bytes().expect("full body")),
                     BodyPlan::None => prop_assert!(kind <= 1, "None for a streamed body"),
                     BodyPlan::Stream => prop_assert!(kind >= 2, "Stream for a full body"),
-                    _ => unreachable!("unknown plan"),
                 }
                 prop_assert_eq!(&got, &expected);
                 if plan != BodyPlan::Stream {

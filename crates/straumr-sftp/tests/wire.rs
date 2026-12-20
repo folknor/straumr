@@ -289,13 +289,21 @@ fn every_truncated_or_extended_message_is_an_error() {
 
 #[test]
 fn bad_lengths_are_refused_from_the_prefix_alone() {
-    for length in [0, MAX_PACKET as u32 + 1, u32::MAX] {
+    for length in [
+        0,
+        u32::try_from(MAX_PACKET).expect("MAX_PACKET fits a u32") + 1,
+        u32::MAX,
+    ] {
         let mut decoder = Decoder::default();
         decoder.feed(&length.to_be_bytes());
         assert!(decoder.next_message().is_err(), "{length}");
     }
     let mut decoder = Decoder::default();
-    decoder.feed(&(MAX_PACKET as u32).to_be_bytes());
+    decoder.feed(
+        &u32::try_from(MAX_PACKET)
+            .expect("MAX_PACKET fits a u32")
+            .to_be_bytes(),
+    );
     assert!(decoder.next_message().unwrap().is_none());
 }
 
@@ -448,7 +456,8 @@ fn outstanding_requests_are_bounded_but_cleanup_still_fits() {
     assert!(session.request(&Request::OpenDir { path: b"p" }).is_err());
     session.take_output();
     session.abandon_all().unwrap();
-    for id in 0..straumr_sftp::session::MAX_OUTSTANDING as u32 {
+    for id in 0..u32::try_from(straumr_sftp::session::MAX_OUTSTANDING).expect("the cap fits a u32")
+    {
         session.receive(&handle(id, b"h")).unwrap();
     }
     assert_eq!(
@@ -513,9 +522,9 @@ proptest! {
 
     #[test]
     fn arbitrary_bodies_never_panic(body in proptest::collection::vec(any::<u8>(), 0..200)) {
-        let _ = Message::decode(&body);
-        let _ = Limits::decode(&body);
-        let _ = StatVfs::decode(&body);
+        drop(Message::decode(&body));
+        drop(Limits::decode(&body));
+        drop(StatVfs::decode(&body));
     }
 }
 
@@ -556,7 +565,8 @@ fn abandoned_replies_are_checked_like_any_other() {
 #[test]
 fn uncollected_replies_count_as_outstanding() {
     let mut session = ready();
-    for id in 0..straumr_sftp::session::MAX_OUTSTANDING as u32 {
+    for id in 0..u32::try_from(straumr_sftp::session::MAX_OUTSTANDING).expect("the cap fits a u32")
+    {
         session.request(&Request::Stat { path: b"p" }).unwrap();
         session.take_output();
         session.receive(&attrs(id, 1, 1)).unwrap();

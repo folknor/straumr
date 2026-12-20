@@ -1,0 +1,18 @@
+[package]
+name = "straumr-diagnostics"
+description = "Structured diagnostics for the straumr networking stack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+observer = []
+log = ["observer", "dep:log"]
+
+[dependencies]
+log = { workspace = true, optional = true }
+
+[lints]
+workspace = true

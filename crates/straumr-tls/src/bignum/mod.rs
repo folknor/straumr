@@ -37,9 +37,7 @@ pub use inverse::inv_mod;
 #[cfg(test)]
 pub use inverse::inv_mod_boxed;
 pub use montgomery::MontModulus;
-// The prime-testing helpers are only reached from `prime` (above) and
-// `rsa::prime`; gate them the same way so other feature sets stay free of
-// dead code.
+// Prime testing supports the test-only RSA key generator.
 pub use uint::{LIMB_BITS, Limb, Uint};
 #[cfg(test)]
 pub(crate) use uint::{mod_small_limbs, mod_u32_with_recip, recip_u32, trailing_zeros_step};

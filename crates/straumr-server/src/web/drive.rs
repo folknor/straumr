@@ -8,6 +8,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
+    /// Monotonic time for request and response deadlines.
+    pub clock: fn() -> Instant,
+    /// Wall time for the HTTP Date header.
+    pub wall_time: fn() -> SystemTime,
     pub limits: Limits,
     pub idle_timeout: Duration,
     pub head_timeout: Duration,
@@ -25,6 +29,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            clock: Instant::now,
+            wall_time: SystemTime::now,
             limits: Limits::new().with_max_body(u64::MAX),
             idle_timeout: Duration::from_secs(60),
             head_timeout: Duration::from_secs(30),
@@ -48,7 +54,17 @@ pub(crate) trait Wire {
     async fn read(&mut self, b: &mut [u8], deadline: Deadline) -> io::Result<usize>;
     /// Read the first bytes of a head, between requests or before the first.
     /// The wait may be long, so a driver can let go of its thread meanwhile.
-    async fn idle_read(&mut self, b: &mut [u8], deadline: Deadline) -> io::Result<usize> {
+    /// `shrink` frees the connection's idle memory. A driver that can wait on
+    /// a timer calls it once the wait passes [`IDLE_SHRINK`], so a keep-alive
+    /// peer quick with its next request finds its buffers still there;
+    /// otherwise it calls it first.
+    async fn idle_read(
+        &mut self,
+        b: &mut [u8],
+        deadline: Deadline,
+        shrink: &mut (dyn FnMut() + Send),
+    ) -> io::Result<usize> {
+        shrink();
         self.read(b, deadline).await
     }
     async fn write(&mut self, b: &[u8], deadline: Deadline) -> io::Result<()>;
@@ -100,8 +116,9 @@ pub fn serve_connection<S: Stream>(
     stream: S,
     app: &App,
     cfg: Config,
-    info: ContextInfo,
+    mut info: ContextInfo,
 ) -> io::Result<Option<Upgraded<S>>> {
+    info.clock = Some(cfg.clock);
     let mut wire = Socket(stream, cfg);
     Ok(
         block_on(drive(&mut wire, app, cfg, info.clone(), true))?.map(|(leftover, upgrade)| {
@@ -136,8 +153,15 @@ impl App {
     }
 }
 pub(super) const BLOCK: usize = 16384;
-pub(super) fn budget(d: Duration) -> Deadline {
-    Deadline::new(Instant::now(), d)
+/// How long a connection waits between requests before it frees its
+/// buffers. Freeing them after every request would allocate them again for
+/// the next one, often on another thread; keeping them for ever would cost
+/// every idle keep-alive connection its buffers.
+pub(super) const IDLE_SHRINK: Duration = Duration::from_secs(1);
+impl Config {
+    pub(super) fn budget(&self, duration: Duration) -> Deadline {
+        Deadline::new((self.clock)(), duration)
+    }
 }
 async fn receive(w: &mut impl Wire, c: &mut ServerConn, d: Deadline) -> io::Result<()> {
     let dest = c.read_buf();
@@ -154,7 +178,10 @@ async fn receive(w: &mut impl Wire, c: &mut ServerConn, d: Deadline) -> io::Resu
 }
 
 struct Upload {
-    demand: async_channel::Receiver<()>,
+    /// Each demand for a packet brings back the one the reader emptied.
+    demand: async_channel::Receiver<Vec<u8>>,
+    /// The next packet's buffer, filled from the parser.
+    spare: Vec<u8>,
     send: async_channel::Sender<Packet>,
     failure: Arc<AtomicU16>,
     meter: Meter,
@@ -173,7 +200,7 @@ impl Meter {
             progress: 0,
             window: cfg.upload_timeout,
             full: cfg.upload_timeout,
-            total: budget(cfg.upload_total.unwrap_or(Duration::MAX)),
+            total: cfg.budget(cfg.upload_total.unwrap_or(Duration::MAX)),
             expect,
         }
     }
@@ -195,8 +222,8 @@ impl Meter {
             self.window.min(self.total.left(start).unwrap_or_default()),
         )
     }
-    pub fn waited(&mut self, start: Instant) {
-        self.window = self.window.saturating_sub(start.elapsed());
+    pub fn waited(&mut self, elapsed: Duration) {
+        self.window = self.window.saturating_sub(elapsed);
     }
 }
 impl Upload {
@@ -204,7 +231,8 @@ impl Upload {
         let (tx, demand) = async_channel::bounded(1);
         let (send, rx) = async_channel::bounded(1);
         let mut body = Body::new(Box::new(Incoming {
-            demand: Some(tx),
+            back: Some(tx),
+            pull: true,
             data: Box::pin(rx),
             pending: false,
             ended: false,
@@ -214,6 +242,7 @@ impl Upload {
         (
             Self {
                 demand,
+                spare: Vec::new(),
                 send,
                 failure,
                 meter: Meter::new(&cfg, expect),
@@ -242,13 +271,14 @@ impl Upload {
                 futures_lite::future::yield_now().await;
                 events = 0;
             }
-            let demand = or(async { Some(task.as_mut().await) }, async {
-                let _ = self.demand.recv().await;
-                None
+            let demand = or(async { Err(task.as_mut().await) }, async {
+                Ok(self.demand.recv().await.ok())
             })
             .await;
-            if let Some(reply) = demand {
-                return Ok(reply);
+            match demand {
+                Err(reply) => return Ok(reply),
+                Ok(Some(spent)) if spent.capacity() > 0 => self.spare = spent,
+                Ok(_) => {}
             }
             if self.demand.is_closed() {
                 return Ok(task.await);
@@ -264,7 +294,10 @@ impl Upload {
                     }
                     Ok(ServerEvent::Body(bytes)) => {
                         self.meter.received(bytes.len());
-                        if self.send.try_send(Ok(bytes.to_vec())).is_err() {
+                        self.spare.clear();
+                        self.spare.extend_from_slice(bytes);
+                        let packet = std::mem::take(&mut self.spare);
+                        if self.send.try_send(Ok(packet)).is_err() {
                             return Ok(task.await);
                         }
                         break;
@@ -277,9 +310,9 @@ impl Upload {
                         if self.meter.interim() {
                             let mut out = vec![];
                             c.send_continue(&mut out).map_err(io::Error::other)?;
-                            w.write(&out, budget(cfg.write_timeout)).await?;
+                            w.write(&out, cfg.budget(cfg.write_timeout)).await?;
                         }
-                        let start = Instant::now();
+                        let start = (cfg.clock)();
                         let d = self.meter.deadline(start);
                         let result = or(async { Ok(Some(task.as_mut().await)) }, async {
                             // A cancelled read retains its outstanding demand, but
@@ -294,7 +327,8 @@ impl Upload {
                             .await
                         })
                         .await;
-                        self.meter.waited(start);
+                        self.meter
+                            .waited((cfg.clock)().saturating_duration_since(start));
                         if self.send.is_closed() {
                             if let Ok(Some(reply)) = result {
                                 return Ok(reply);
@@ -323,7 +357,7 @@ type TaskOrBorrow<'a> = Pin<Box<dyn Future<Output = Reply> + Send + 'a>>;
 struct Sink<'a, W> {
     w: &'a mut W,
     c: &'a mut ServerConn,
-    timeout: Duration,
+    cfg: Config,
     buf: Vec<u8>,
     out: Vec<u8>,
     left: Option<u64>,
@@ -341,8 +375,11 @@ impl<W: Wire> Sink<'_, W> {
         self.c
             .send_body(&self.buf, &mut self.out)
             .map_err(io::Error::other)?;
-        block_on(self.w.write(&self.out, budget(self.timeout)))
-            .inspect_err(|e| self.failed = Some(e.kind()))?;
+        block_on(
+            self.w
+                .write(&self.out, self.cfg.budget(self.cfg.write_timeout)),
+        )
+        .inspect_err(|e| self.failed = Some(e.kind()))?;
         if let Some(left) = &mut self.left {
             *left -= self.buf.len() as u64;
         }
@@ -413,6 +450,17 @@ async fn expect_eof(w: &mut impl Wire, source: &mut Source) -> io::Result<()> {
     Ok(())
 }
 
+/// The buffers a connection writes its responses through, kept from one
+/// response to the next instead of allocated for each.
+#[derive(Default)]
+struct Out {
+    /// Wire bytes: a head, a framed body block, the body's end.
+    wire: Vec<u8>,
+    /// A block read from a streamed reply's source.
+    block: Vec<u8>,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn answer(
     w: &mut impl Wire,
     c: &mut ServerConn,
@@ -421,13 +469,14 @@ async fn answer(
     head: bool,
     old: bool,
     upgrade: bool,
+    bufs: &mut Out,
 ) -> io::Result<Option<Upgrade>> {
-    if old && matches!(reply.response.body, crate::message::OutBody::Chunked) {
+    if old && reply.response.outgoing_body() == crate::OutgoingBody::Chunked {
         reply = Response::new(505).close().into()
     }
     let tunnel = c
         .request()
-        .is_some_and(|h| crate::server::is_tunnel(h.method(), reply.response.status()));
+        .is_some_and(|h| straumr_http_core::is_tunnel(h.method(), reply.response.status()));
     if tunnel != reply.upgrade.is_some()
         || (tunnel && !(upgrade && reply.upgrade.as_ref().is_some_and(|u| w.takes(u))))
         || (reply.response.body_bytes().is_none() != reply.source.is_some())
@@ -436,33 +485,34 @@ async fn answer(
     }
     // For length zero the head itself completes the download.
     if !head
-        && matches!(reply.response.body, crate::message::OutBody::Length(0))
+        && reply.response.outgoing_body() == crate::OutgoingBody::Length(0)
         && expect_eof(w, reply.source.as_mut().unwrap()).await.is_err()
     {
         reply = Response::new(500).close().into();
     }
     let date = crate::HttpDate::from_unix_seconds(
-        SystemTime::now()
+        (cfg.wall_time)()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs(),
     );
-    let mut out = Vec::new();
-    let plan = match c.respond_head_dated(&reply.response, Some(date.as_bytes()), &mut out) {
+    let out = &mut bufs.wire;
+    out.clear();
+    let plan = match c.respond_head_dated(&reply.response, Some(&date), out) {
         Ok(plan) => plan,
         Err(_) => {
             out.clear();
             reply = Response::new(500).close().into();
-            c.respond_head_only(&reply.response, &mut out)
+            c.respond_head_only(&reply.response, out)
                 .map_err(io::Error::other)?
         }
     };
-    w.write(&out, budget(cfg.write_timeout)).await?;
+    w.write(out, cfg.budget(cfg.write_timeout)).await?;
     match plan {
         BodyPlan::None => {}
         BodyPlan::Raw => {
             for part in reply.response.body_bytes().unwrap().chunks(BLOCK) {
-                w.write(part, budget(cfg.write_timeout)).await?
+                w.write(part, cfg.budget(cfg.write_timeout)).await?
             }
         }
         BodyPlan::Stream => {
@@ -474,14 +524,14 @@ async fn answer(
                 let Some(Source::Push(producer)) = reply.source.take() else {
                     unreachable!()
                 };
-                let left = match reply.response.body {
-                    crate::message::OutBody::Length(n) => Some(n),
+                let left = match reply.response.outgoing_body() {
+                    crate::OutgoingBody::Length(n) => Some(n),
                     _ => None,
                 };
                 let mut sink = Sink {
                     w: &mut *w,
                     c: &mut *c,
-                    timeout: cfg.write_timeout,
+                    cfg,
                     buf: Vec::new(),
                     out: Vec::new(),
                     left,
@@ -490,31 +540,32 @@ async fn answer(
                 producer(&mut sink)?;
                 sink.finish()?;
             } else if !head && !c.length_reached() {
-                let mut buf = vec![0; BLOCK];
+                let buf = &mut bufs.block;
+                buf.resize(BLOCK, 0);
                 let source = reply.source.as_mut().unwrap();
                 loop {
-                    let n = w.source(source, &mut buf).await?;
+                    let n = w.source(source, buf).await?;
                     if n == 0 {
                         break;
                     }
                     out.clear();
-                    c.send_body(&buf[..n], &mut out).map_err(io::Error::other)?;
+                    c.send_body(&buf[..n], out).map_err(io::Error::other)?;
                     // Once Content-Length bytes are on the wire there is no
                     // way to signal a late source error. Hold the final block.
                     let last = c.length_reached();
                     if last {
                         expect_eof(w, source).await?;
                     }
-                    w.write(&out, budget(cfg.write_timeout)).await?;
+                    w.write(out, cfg.budget(cfg.write_timeout)).await?;
                     if last {
                         break;
                     }
                 }
             }
             out.clear();
-            c.end_body(&mut out).map_err(io::Error::other)?;
+            c.end_body(out).map_err(io::Error::other)?;
             if !out.is_empty() {
-                w.write(&out, budget(cfg.write_timeout)).await?
+                w.write(out, cfg.budget(cfg.write_timeout)).await?
             }
         }
     }
@@ -525,14 +576,16 @@ pub(crate) async fn drive(
     w: &mut impl Wire,
     app: &App,
     cfg: Config,
-    info: ContextInfo,
+    mut info: ContextInfo,
     upgrade: bool,
 ) -> io::Result<Option<(Vec<u8>, Upgrade)>> {
+    info.clock = Some(cfg.clock);
     let mut c = ServerConn::with_limits(cfg.limits);
     c.set_keep_alive(cfg.keep_alive);
+    let mut bufs = Out::default();
     loop {
         w.head(true);
-        let mut d = budget(cfg.head_timeout);
+        let mut d = cfg.budget(cfg.head_timeout);
         let head = loop {
             if w.stopping() {
                 // TLS peers are owed a close_notify.
@@ -548,18 +601,26 @@ pub(crate) async fn drive(
                 }
                 Ok(ServerEvent::NeedInput) => {
                     let result = if c.progress() == Progress::Idle {
-                        c.shrink_idle();
                         w.idle(c.requests_served() > 0);
                         let mut first = [0; 512];
                         let waiting = c.requests_served() > 0;
+                        let mut shrink = || {
+                            c.shrink_idle();
+                            bufs = Out::default();
+                        };
                         let n = w
                             .idle_read(
                                 &mut first,
-                                if waiting { budget(cfg.idle_timeout) } else { d },
+                                if waiting {
+                                    cfg.budget(cfg.idle_timeout)
+                                } else {
+                                    d
+                                },
+                                &mut shrink,
                             )
                             .await;
                         if waiting {
-                            d = budget(cfg.head_timeout)
+                            d = cfg.budget(cfg.head_timeout);
                         }
                         w.idle(false);
                         n.map(|n| {
@@ -587,6 +648,7 @@ pub(crate) async fn drive(
                                 false,
                                 false,
                                 false,
+                                &mut bufs,
                             )
                             .await?;
                         }
@@ -604,6 +666,7 @@ pub(crate) async fn drive(
                         false,
                         false,
                         false,
+                        &mut bufs,
                     )
                     .await?;
                     w.close(true).await?;
@@ -627,7 +690,10 @@ pub(crate) async fn drive(
         if w.stopping() {
             c.set_keep_alive(false)
         }
-        let state = Box::pin(answer(w, &mut c, cfg, reply, is_head, old, upgrade)).await?;
+        let state = Box::pin(answer(
+            w, &mut c, cfg, reply, is_head, old, upgrade, &mut bufs,
+        ))
+        .await?;
         if c.is_upgraded() {
             return Ok(Some((
                 c.remaining_input().to_vec(),

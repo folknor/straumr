@@ -2,14 +2,14 @@
 //!
 //! `ssh` starts `sshd -i` as its proxy command, so nothing listens on a port
 //! and no other host is involved. All keys and known hosts are made for the
-//! test under `target/`.
+//! test in a temporary directory.
 #![cfg(unix)]
 
 mod common;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,11 @@ struct World {
 impl World {
     fn new() -> Self {
         let dir = Scratch::new();
-        let user = Command::new("id").arg("-un").output().unwrap().stdout;
+        let user = straumr_test_support::require_peer("id")
+            .arg("-un")
+            .output()
+            .unwrap()
+            .stdout;
         let user = String::from_utf8(user).unwrap().trim().to_owned();
         let world = Self { dir, user };
         world.keygen("host", "");
@@ -62,7 +66,7 @@ impl World {
     }
 
     fn keygen(&self, name: &str, passphrase: &str) {
-        let status = Command::new("ssh-keygen")
+        let status = straumr_test_support::require_peer("ssh-keygen")
             .args(["-q", "-t", "ed25519", "-C", "test", "-N", passphrase, "-f"])
             .arg(self.dir.path(name))
             .status()
@@ -78,15 +82,14 @@ impl World {
     }
 
     fn proxy(&self) -> String {
-        let sshd = ["/usr/sbin/sshd", "/usr/bin/sshd"]
-            .into_iter()
-            .find(|path| Path::new(path).exists())
-            .expect("these tests need OpenSSH's sshd");
-        format!("{sshd} -i -f '{}'", self.dir.remote("sshd_config"))
+        let sshd = straumr_test_support::require_path("sshd");
+        let sshd = sshd.to_str().unwrap().replace('\'', "'\\''");
+        format!("'{sshd}' -i -f '{}'", self.dir.remote("sshd_config"))
     }
 
     fn config(&self, auth: Auth) -> SshConfig {
         SshConfig::new(HOST)
+            .program(straumr_test_support::require_path("ssh"))
             .user(&self.user)
             .known_hosts(self.dir.path("known"))
             .auth(auth)
@@ -267,7 +270,9 @@ fn a_hanging_connection_is_given_up_on_time() {
     // A hang of ssh itself, and one of the network below it.
     for config in [
         config.clone().program(fake),
-        SshConfig::new(HOST).option("ProxyCommand", "sleep 30"),
+        SshConfig::new(HOST)
+            .program(straumr_test_support::require_path("ssh"))
+            .option("ProxyCommand", "sleep 30"),
     ] {
         let options = SessionOptions {
             connect_timeout: Duration::from_millis(500),
@@ -282,7 +287,9 @@ fn a_hanging_connection_is_given_up_on_time() {
 
 #[test]
 fn a_closed_connection_is_no_authentication_failure() {
-    let config = SshConfig::new(HOST).option("ProxyCommand", "false");
+    let config = SshConfig::new(HOST)
+        .program(straumr_test_support::require_path("ssh"))
+        .option("ProxyCommand", "false");
     let error = connect(&config).unwrap_err();
     assert!(matches!(error, Error::Connect(_)), "{error}");
 }
@@ -312,6 +319,7 @@ fn a_configuration_file_is_read_only_on_request() {
     )
     .unwrap();
     let config = SshConfig::new(HOST)
+        .program(straumr_test_support::require_path("ssh"))
         .user(&world.user)
         .known_hosts(world.dir.path("known"))
         .config_file(SshConfigFile::File(file));
@@ -331,7 +339,7 @@ fn unusable_settings_fail_before_anything_runs() {
     let locked = |p: &str| world.key("locked", Some(p));
     let pipe = world.dir.path("pipe");
     assert!(
-        Command::new("mkfifo")
+        straumr_test_support::require_peer("mkfifo")
             .arg(&pipe)
             .status()
             .unwrap()

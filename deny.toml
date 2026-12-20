@@ -1,0 +1,106 @@
+# cargo-deny configuration
+# https://embarkstudios.github.io/cargo-deny/
+#
+# straumr is a pure-Rust stack: no C compiler in any build, and no crate that
+# wraps a C library. The licence set is what the dependency closure actually
+# carries, so an unexpected licence fails loudly instead of slipping through a
+# generous allowance. `brokkr check` enforces the documented subset through
+# scripts/check_deps.py, which reads it and Cargo.lock without cargo-deny or
+# the network; `cargo deny check` reads the same file. docs/lints.md has the
+# rules and how to change them.
+
+[graph]
+all-features = true
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+# =============================================================================
+# Licences
+# =============================================================================
+[licenses]
+# Every licence the locked closure uses, all permissive. The slash forms some
+# crates still publish (`MIT/Apache-2.0`, `BSD-3-Clause/MIT`) parse as OR
+# expressions over these. LGPL-2.1-or-later (r-efi) and BSL-1.0 (ryu) appear
+# only inside OR expressions that resolve to MIT or Apache-2.0, so they are
+# not listed.
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-3-Clause",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+  "0BSD",
+]
+
+confidence-threshold = 0.8
+
+# Each exception admits one licence for one crate, never the whole graph.
+exceptions = [
+  # The Public Suffix List data embedded in straumr-tls
+  # (src/tls/pki/public_suffix_list.rs). The code itself is MIT OR Apache-2.0.
+  { crate = "straumr-tls", allow = ["MPL-2.0"] },
+  # The Mozilla root certificates, as webpki-root-certs publishes them.
+  { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
+]
+
+[licenses.private]
+# straumr's own crates are checked against the list above, not skipped.
+ignore = false
+registries = []
+
+# =============================================================================
+# Banned crates
+# =============================================================================
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+
+# A C toolchain or a C library in the build. scripts/check_deps.py also refuses
+# any `-sys` crate and any `links` key it does not list as pure Rust, so a C
+# wrapper missing from this list still fails there.
+deny = [
+  { crate = "parse-net", reason = "HTTP grammar lives in straumr-http-core" },
+  { crate = "httpdate", reason = "HTTP dates live in straumr-http-core" },
+  { crate = "cc", reason = "no C compiler in the build" },
+  { crate = "cmake", reason = "no C compiler in the build" },
+  { crate = "pkg-config", reason = "no system C library" },
+  { crate = "vcpkg", reason = "no system C library" },
+  { crate = "bindgen", reason = "no C bindings" },
+  { crate = "openssl", reason = "straumr is the TLS stack" },
+  { crate = "openssl-sys", reason = "straumr is the TLS stack" },
+  { crate = "native-tls", reason = "straumr is the TLS stack" },
+  { crate = "rustls", reason = "straumr is the TLS stack" },
+  { crate = "hyper", reason = "straumr provides its own HTTP engines" },
+  { crate = "ring", reason = "C and assembly crypto; straumr-tls has its own" },
+  { crate = "aws-lc-rs", reason = "C crypto; straumr-tls has its own" },
+  { crate = "aws-lc-sys", reason = "C crypto; straumr-tls has its own" },
+  { crate = "libz-sys", reason = "C zlib; zlib-rs is the pure Rust one" },
+  { crate = "zstd-sys", reason = "C zstd" },
+  { crate = "brotli-sys", reason = "C brotli; brotli is the pure Rust one" },
+  { crate = "libssh2-sys", reason = "straumr-sftp is the SSH stack" },
+  { crate = "libsqlite3-sys", reason = "C SQLite" },
+  { crate = "curl-sys", reason = "C libcurl" },
+]
+allow = []
+skip = []
+skip-tree = []
+
+# =============================================================================
+# Sources
+# =============================================================================
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[sources.allow-org]
+github = []
+gitlab = []
+bitbucket = []

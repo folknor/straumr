@@ -1,5 +1,5 @@
 use super::{Reader, Reply, Source, SyncReader, coding::score};
-use crate::{RequestHead, Response, Version, message::OutBody};
+use crate::{OutgoingBody, RequestHead, Response, Version};
 use futures_lite::{AsyncRead, io::Cursor};
 use std::{
     io,
@@ -16,9 +16,70 @@ enum Codec {
     Gzip(Box<encoder::Deflater>, crc::Crc32),
     Zstd(Box<mzstd::EncoderSessionOwned>),
 }
+
+/// Encoders kept per codec on each thread. A gzip encoder holds a few
+/// hundred KiB of zeroed tables and a zstd one its context, so building one
+/// per response is the costliest allocation in the web layer, and its large
+/// blocks go through `mmap` under glibc. Threads are pooled by every driver,
+/// so the bound is this many per codec per thread, whatever the global
+/// allocator.
+const KEEP: usize = 2;
+
+#[derive(Default)]
+struct Spare {
+    gzip: Vec<Box<encoder::Deflater>>,
+    zstd: Vec<Box<mzstd::EncoderSessionOwned>>,
+}
+thread_local! {
+    static SPARE: std::cell::RefCell<Spare> = std::cell::RefCell::default();
+}
+
+impl Codec {
+    fn gzip() -> Self {
+        let spare = SPARE.try_with(|s| s.borrow_mut().gzip.pop()).ok().flatten();
+        let enc = match spare {
+            Some(mut enc) => {
+                enc.reset();
+                enc
+            }
+            None => Box::new(encoder::Deflater::fast()),
+        };
+        Self::Gzip(enc, crc::Crc32::new())
+    }
+    fn zstd() -> Option<Self> {
+        let spare = SPARE.try_with(|s| s.borrow_mut().zstd.pop()).ok().flatten();
+        if let Some(mut enc) = spare {
+            enc.reinit(Default::default());
+            return Some(Self::Zstd(enc));
+        }
+        let cfg = mzstd::EncoderConfig::default().with_level(mzstd::Level::try_from(1).ok()?);
+        let enc = mzstd::Compressor::new(cfg).ok()?;
+        Some(Self::Zstd(Box::new(enc.into_session(Default::default()))))
+    }
+}
+
+/// Hands its encoder to the spares of whichever thread drops the reply, so
+/// it is reused there rather than freed across threads.
+struct Pooled(Option<Codec>);
+impl Drop for Pooled {
+    fn drop(&mut self) {
+        let Some(codec) = self.0.take() else { return };
+        let _ = SPARE.try_with(|s| {
+            let Ok(mut s) = s.try_borrow_mut() else {
+                return;
+            };
+            match codec {
+                Codec::Gzip(enc, _) if s.gzip.len() < KEEP => s.gzip.push(enc),
+                Codec::Zstd(enc) if s.zstd.len() < KEEP => s.zstd.push(enc),
+                _ => {}
+            }
+        });
+    }
+}
+
 struct Encoded<S> {
     source: S,
-    codec: Codec,
+    codec: Pooled,
     left: Option<u64>,
     output: Cursor<Vec<u8>>,
     done: bool,
@@ -38,8 +99,11 @@ impl<S> Encoded<S> {
         let out = self.output.get_mut();
         out.clear();
         let mut block = [0; 16384];
+        let Some(codec) = &mut self.codec.0 else {
+            return Err(io::Error::other("encoder already released"));
+        };
         loop {
-            let (used, made, more) = match &mut self.codec {
+            let (used, made, more) = match codec {
                 Codec::Gzip(enc, crc) => {
                     let flush = if end {
                         encoder::Flush::Finish
@@ -75,7 +139,7 @@ impl<S> Encoded<S> {
                 return Err(io::Error::other("stalled encoder"));
             }
         }
-        if end && let Codec::Gzip(_, crc) = &self.codec {
+        if end && let Codec::Gzip(_, crc) = codec {
             out.extend_from_slice(&crc.finish().to_le_bytes());
             out.extend_from_slice(&(crc.len() as u32).to_le_bytes());
         }
@@ -146,12 +210,9 @@ impl Reply {
                     .trim_ascii()
                     .eq_ignore_ascii_case(b"text/event-stream")
             })
-            && !r.fields().split(|&b| b == b'\n').any(|line| {
-                let Some(i) = line.iter().position(|&b| b == b':') else {
-                    return false;
-                };
-                line[..i].eq_ignore_ascii_case(b"cache-control")
-                    && line[i + 1..]
+            && !r.header_fields().any(|(name, value)| {
+                name.eq_ignore_ascii_case(b"cache-control")
+                    && value
                         .split(|&b| b == b',')
                         .any(|s| s.trim_ascii().eq_ignore_ascii_case(b"no-transform"))
             });
@@ -167,32 +228,28 @@ impl Reply {
             };
         }
         let (name, codec, prefix) = if zstd >= gzip {
-            let cfg =
-                mzstd::EncoderConfig::default().with_level(mzstd::Level::try_from(1).unwrap());
-            let Ok(enc) = mzstd::Compressor::new(cfg) else {
+            let Some(codec) = Codec::zstd() else {
                 return Response::new(500).into();
             };
-            (
-                "zstd",
-                Codec::Zstd(Box::new(enc.into_session(Default::default()))),
-                vec![],
-            )
+            ("zstd", codec, vec![])
         } else {
             (
                 "gzip",
-                Codec::Gzip(Box::new(encoder::Deflater::fast()), crc::Crc32::new()),
+                Codec::gzip(),
                 vec![31, 139, 8, 0, 0, 0, 0, 0, 4, 255],
             )
         };
-        let original = std::mem::replace(&mut self.response.body, OutBody::Chunked);
-        let left = match original {
-            OutBody::Full(bytes) => {
+        let codec = Pooled(Some(codec));
+        let left = match self.response.outgoing_body() {
+            OutgoingBody::Length(n) => Some(n),
+            OutgoingBody::Chunked => None,
+            _ => {
+                let bytes = self.response.take_body().unwrap_or_default();
                 self.source = Some(Source::Async(Box::new(Cursor::new(bytes))));
                 None
             }
-            OutBody::Length(n) => Some(n),
-            OutBody::Chunked => None,
         };
+        self.response = self.response.chunked();
         let Some(source) = self.source else {
             return Response::new(500).into();
         };

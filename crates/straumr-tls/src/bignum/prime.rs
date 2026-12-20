@@ -4,6 +4,10 @@
 //! group validation (`dh`). The two features are independent of each other,
 //! so the shared core lives here in `bignum` - which both depend on - rather
 //! than one feature depending on the other.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use super::{
     BoxedMontModulus, BoxedUint, Limb, mod_small_limbs, mod_u32_with_recip, recip_u32,

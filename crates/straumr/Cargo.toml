@@ -8,12 +8,15 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["tls", "server", "webpki-roots"]
+default = ["tls", "server", "webpki-roots", "public-suffix"]
+# The Public Suffix List (MPL-2.0 data), see straumr-tls.
+public-suffix = ["straumr-tls?/public-suffix", "straumr-server?/public-suffix", "straumr-http?/public-suffix", "straumr-ws?/public-suffix", "straumr-proxy?/public-suffix"]
 tls = ["dep:straumr-tls"]
 server = ["dep:straumr-server"]
-http = ["dep:straumr-http", "straumr-http/client"]
+http-core = ["dep:straumr-http-core"]
+http = ["dep:straumr-http", "straumr-http/high-level-client", "straumr-http-core?/client"]
 ws = ["dep:straumr-ws"]
-proxy = ["dep:straumr-proxy", "straumr-proxy/http"]
+proxy = ["dep:straumr-proxy", "straumr-proxy/http-connector"]
 sftp = ["dep:straumr-sftp"]
 tokio = ["straumr-tls?/tokio", "straumr-server?/tokio", "straumr-http?/tokio", "straumr-ws?/tokio", "straumr-proxy?/tokio", "straumr-sftp?/tokio"]
 ureq = ["tls", "straumr-tls/ureq"]
@@ -23,7 +26,7 @@ ws-dial = ["ws", "straumr-ws/dial"]
 native-roots = ["straumr-tls?/native-roots", "straumr-http?/native-roots", "straumr-proxy?/native-roots", "straumr-ws?/native-roots"]
 webpki-roots = ["straumr-tls?/webpki-roots", "straumr-http?/webpki-roots", "straumr-proxy?/webpki-roots", "straumr-ws?/webpki-roots"]
 server-tls = ["server", "straumr-server/tls"]
-system-trust = ["tls", "straumr-tls/system-trust", "straumr-http?/system-trust", "straumr-proxy?/system-trust", "straumr-ws?/system-trust"]
+system-trust = ["straumr-tls?/system-trust", "straumr-http?/system-trust", "straumr-proxy?/system-trust", "straumr-ws?/system-trust"]
 web = ["server", "straumr-server/web"]
 json = ["server", "straumr-server/json"]
 form = ["server", "straumr-server/form"]
@@ -33,16 +36,18 @@ compression = ["server", "straumr-server/compression"]
 stub = ["server", "straumr-server/stub"]
 
 [dependencies]
-straumr-tls = { version = "0.1.0", path = "../straumr-tls", optional = true, default-features = false, features = ["client", "server"] }
-straumr-server = { version = "0.1.0", path = "../straumr-server", optional = true, default-features = false }
-straumr-http = { version = "0.1.0", path = "../straumr-http", optional = true, default-features = false }
-straumr-ws = { version = "0.1.0", path = "../straumr-ws", optional = true, default-features = false }
-straumr-proxy = { version = "0.1.0", path = "../straumr-proxy", optional = true, default-features = false }
-straumr-sftp = { version = "0.1.0", path = "../straumr-sftp", optional = true, default-features = false }
+straumr-diagnostics.workspace = true
+straumr-tls = { workspace = true, optional = true, features = ["client", "server"] }
+straumr-server = { workspace = true, optional = true }
+straumr-http = { workspace = true, optional = true }
+straumr-http-core = { workspace = true, optional = true }
+straumr-ws = { workspace = true, optional = true }
+straumr-proxy = { workspace = true, optional = true }
+straumr-sftp = { workspace = true, optional = true }
 
 [dev-dependencies]
-tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
-ureq = { version = "3.6", default-features = false }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+ureq.workspace = true
 
 [[example]]
 name = "https_get"
@@ -71,3 +76,10 @@ required-features = ["ws-dial"]
 [[example]]
 name = "sftp_upload"
 required-features = ["sftp"]
+
+[[test]]
+name = "family"
+required-features = ["tls", "server-tls", "web", "http", "ws", "proxy", "ureq"]
+
+[lints]
+workspace = true

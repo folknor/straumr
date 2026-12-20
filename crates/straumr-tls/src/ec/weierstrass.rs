@@ -17,6 +17,14 @@
 //! Point addition uses the Renes-Costello-Batina **complete** formulas
 //! (Algorithms 4 and 6), correct for all inputs including the identity and equal points,
 //! so the constant-time ladder has one fixed operation sequence.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
+#![allow(
+    clippy::cast_sign_loss,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
 
 use crate::bignum::BoxedUint;
 use crate::bignum::{Limb, MontModulus, Uint};
@@ -164,7 +172,7 @@ pub(crate) fn mont_mul<const L: usize>(
     // `ts1` (which only lives within one iteration).
     let mut t = [0 as Limb; L];
     let mut ts: Limb = 0;
-    for &bi in b.iter() {
+    for &bi in b {
         let mut carry = 0;
         for j in 0..L {
             let (s, c) = mac(t[j], a[j], bi, carry);

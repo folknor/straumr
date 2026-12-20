@@ -1,4 +1,8 @@
 //! ECDSA over NIST P-256, with RFC 6979 deterministic nonces.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use super::p256::Fe;
 use super::reduce_256;

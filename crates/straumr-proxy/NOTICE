@@ -1,6 +1,6 @@
 coqui-proxy | https://github.com/Boriken-Dev/coqui-proxy
 Commit 91191c86ac4bf093dcfa721131b572f3a75ec3e6
-License: MIT OR Apache-2.0
+License: MIT OR Apache-2.0 (LICENSES/coqui-proxy-APACHE, LICENSES/coqui-proxy-MIT)
 MIT: Copyright (c) 2026 jose-pr <jose-pr@coqui.dev>
 src/pac/prelude.js unchanged. Adapted and largely rewritten from it: src/bypass.rs,
 src/sspi.rs, src/system, src/pac and the settings dumps in their tests. Changed:
@@ -9,3 +9,13 @@ do not match names, the desktop in use decides, PAC downloads go through
 straumr-http, and CFNetwork and WinHTTP sit behind one evaluator. Its MPL-2.0
 dependency coqui-net-acl was not used.
 The handshake, drivers, TLS and login bookkeeping are not derived from it.
+
+rama | https://github.com/plabayo/rama
+Commit 37cda2388c71e8a69851e84309f453f3c923f37e
+License: MIT (LICENSES/rama-MIT)
+MIT: Copyright (c) 2022-2026 Glen Henri J. De Cauwsemaecker
+rama-pac/src/env/predicate.rs glob_match, convert_addr and localHostOrDomainIs,
+adapted in src/bypass.rs and src/pac/script.rs; the per-evaluation budget idea of
+rama-pac/src/env/budget.rs, rewritten for one Boa thread. tests/pac.rs ports cases
+from rama-pac/tests/suites/hostile.rs and env.rs, and tests/support/representative.pac
+is rama-pac/tests/fixtures/representative.pac unchanged.

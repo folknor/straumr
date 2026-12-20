@@ -1,5 +1,9 @@
 //! SHA-384 and SHA-512 (FIPS 180-4), built on a
 //! shared 64-bit SHA-2 core.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use super::Digest;
 
@@ -353,10 +357,7 @@ pub(crate) fn compress512(h: &mut [u64; 8], block: &[u8; 128]) {
 /// per pass.
 #[inline]
 #[cfg_attr(
-    any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", any(all(), target_feature = "sha2"))
-    ),
+    any(target_arch = "x86_64", target_arch = "aarch64"),
     allow(unsafe_code)
 )]
 pub(crate) fn compress512_blocks(h: &mut [u64; 8], data: &[u8]) {

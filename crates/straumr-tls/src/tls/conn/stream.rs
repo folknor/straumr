@@ -38,7 +38,7 @@ pub trait ConnectionIo {
 
 impl ConnectionIo for ClientConnection {
     fn read_tls(&mut self, bytes: &[u8]) {
-        ClientConnection::read_tls(self, bytes)
+        ClientConnection::read_tls(self, bytes);
     }
     fn write_tls(&mut self) -> Vec<u8> {
         ClientConnection::write_tls(self)
@@ -65,7 +65,7 @@ impl ConnectionIo for ClientConnection {
 
 impl<R: RngCore> ConnectionIo for ServerConnection<R> {
     fn read_tls(&mut self, bytes: &[u8]) {
-        ServerConnection::read_tls(self, bytes)
+        ServerConnection::read_tls(self, bytes);
     }
     fn write_tls(&mut self) -> Vec<u8> {
         ServerConnection::write_tls(self)
@@ -359,8 +359,8 @@ mod tests {
             let (mut sock, _) = listener.accept().unwrap();
             let mut buf = [0u8; 4096];
             let _ = sock.read(&mut buf).unwrap();
-            let _ = sock.write_all(&[21, 0x03, 0x03, 0, 2, 1, 0]);
-            let _ = sock.flush();
+            drop(sock.write_all(&[21, 0x03, 0x03, 0, 2, 1, 0]));
+            drop(sock.flush());
         });
 
         let mut roots = RootCertStore::new();

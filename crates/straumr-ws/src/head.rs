@@ -13,7 +13,7 @@
 
 use crate::{
     error::HandshakeError,
-    grammar::{is_field_value, is_token, trim_ows},
+    grammar::{is_field_value, is_token},
 };
 
 /// The largest head accepted, request line and fields together.
@@ -40,15 +40,8 @@ impl<'a> Head<'a> {
 /// arrives in pieces is scanned once in total, not once per piece.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Scan {
-    /// Bytes scanned so far.
-    pos: usize,
-    /// Start of the line being scanned.
-    line_start: usize,
-    /// The byte before `pos`.
-    prev: u8,
-    /// Bytes examined over every call, for the linear-work test.
-    #[cfg(test)]
-    examined: usize,
+    scanner: straumr_http_core::UpgradeHeadScan,
+    last_len: usize,
 }
 
 /// Splits the head off the front of `bytes`: `Ok(None)` until the blank
@@ -68,49 +61,24 @@ pub(crate) fn split_resume<'a>(
     state: &mut Scan,
     bytes: &'a [u8],
 ) -> Result<Option<Head<'a>>, HandshakeError> {
-    if bytes.len() < state.pos {
-        return Err(HandshakeError::InvalidRequest);
+    if bytes.len() < state.last_len {
+        return Err(HandshakeError::BufferShrank);
     }
-    let window = bytes.get(..MAX_HEAD).unwrap_or(bytes);
-    let mut end = None;
-    for (i, &b) in window.iter().enumerate().skip(state.pos) {
-        #[cfg(test)]
-        {
-            state.examined += 1;
+    let parsed = state.scanner.scan(bytes, MAX_HEAD).map_err(|error| {
+        use straumr_http_core::HttpError;
+        match error {
+            HttpError::HeadersTooLarge
+            | HttpError::StartLineTooLong
+            | HttpError::FieldLineTooLong => HandshakeError::HeadTooLarge,
+            _ => HandshakeError::MalformedHead,
         }
-        match b {
-            b'\n' if state.prev != b'\r' => return Err(HandshakeError::MalformedHead),
-            b'\n' if i == state.line_start + 1 => {
-                // An empty line: the head ends here.
-                end = Some(i + 1);
-                break;
-            }
-            b'\n' => state.line_start = i + 1,
-            _ if state.prev == b'\r' => return Err(HandshakeError::MalformedHead),
-            _ => {}
-        }
-        state.prev = b;
-        state.pos = i + 1;
-    }
-    let Some(len) = end else {
-        return if bytes.len() >= MAX_HEAD {
-            Err(HandshakeError::HeadTooLarge)
-        } else {
-            Ok(None)
-        };
+    })?;
+    let Some((first, len)) = parsed else {
+        state.last_len = bytes.len();
+        return Ok(None);
     };
-    state.pos = len;
-    // `len` is at least 2 (the blank line) and every line ends in CRLF.
-    let head = bytes.get(..len.saturating_sub(2)).unwrap_or(&[]);
-    let first_end = head
-        .windows(2)
-        .position(|w| w == b"\r\n")
-        .ok_or(HandshakeError::MalformedHead)?;
-    let first = head.get(..first_end).unwrap_or(&[]);
-    let fields = head.get(first_end + 2..).unwrap_or(&[]);
-    if first.is_empty() || lines(fields).any(|line| field(line).is_none()) {
-        return Err(HandshakeError::MalformedHead);
-    }
+    state.last_len = len;
+    let fields = &bytes[first.len() + 2..len - 2];
     Ok(Some(Head { first, fields, len }))
 }
 
@@ -125,19 +93,7 @@ fn lines(block: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 /// Parses one field line, or `None` if it is malformed.
 fn field(line: &[u8]) -> Option<(&str, &[u8])> {
-    let colon = line.iter().position(|&b| b == b':')?;
-    let (name, rest) = line.split_at_checked(colon)?;
-    // A token name also refuses leading whitespace (obsolete line folding)
-    // and whitespace before the colon.
-    if !is_token(name) {
-        return None;
-    }
-    let value = trim_ows(rest.get(1..).unwrap_or(&[]));
-    // Field text: no C0 control other than tab, no DEL.
-    if !is_field_value(value) {
-        return None;
-    }
-    Some((core::str::from_utf8(name).ok()?, value))
+    straumr_http_core::parse_field_line(line).ok()
 }
 
 /// The method and target of a request line `METHOD SP target SP HTTP/1.1`.
@@ -196,7 +152,7 @@ mod tests {
     }
 
     #[test]
-    fn test_split_resume_bytewise_scans_each_byte_once() {
+    fn test_split_resume_accepts_bytewise_input() {
         let mut wire = b"GET / HTTP/1.1\r\n".to_vec();
         while wire.len() < MAX_HEAD - 40 {
             wire.extend_from_slice(b"X-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n");
@@ -211,9 +167,7 @@ mod tests {
             }
         }
         assert_eq!(len, Some(wire.len()));
-        // Linear: every byte examined once, not once per call (the one-shot
-        // form would examine about n * n / 2 = 134 million bytes here).
-        assert_eq!(state.examined, wire.len());
+        assert_eq!(state.last_len, wire.len());
     }
 
     #[test]

@@ -46,13 +46,14 @@ So do not be timid:
 | `crates/straumr-server` | HTTP/1.1 server, web layer, TLS listener, test stub |
 | `crates/straumr-ws` | WebSocket client and server, and dialing |
 | `crates/straumr-http` | HTTP/1.1 and HTTP/2 client |
+| `crates/straumr-http-core` | Shared HTTP/1.1 grammar and sans-IO engines |
 | `crates/straumr-proxy` | proxy discovery and tunnels |
 | `crates/straumr-sftp` | SFTP client over the system `ssh` |
 | `docs/` | standing rules for working here, `check-time.md` first |
 | `reference/` | upstream sources to read and copy from; gitignored, never edit |
 | `research/` | research notes; gitignored. Written from reading, not running: leads, not facts |
 
-Start with `research/STRAUMR-PROMPT.md`.
+In a checkout with local research notes, start with `research/STRAUMR-PROMPT.md`.
 
 ## Borrowed code
 

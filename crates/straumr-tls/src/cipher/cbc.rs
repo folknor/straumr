@@ -4,6 +4,10 @@
 //! only; callers must pad the plaintext (e.g. PKCS#7) so its length is a
 //! multiple of 16. It provides confidentiality only - it is unauthenticated.
 //! A (key, IV) pair must never be reused, and the IV must be unpredictable.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use super::{BlockCipher, InvalidLength};
 use crate::zeroize::{Zeroize, ZeroizeOnDrop};

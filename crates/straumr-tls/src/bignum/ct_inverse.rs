@@ -18,6 +18,10 @@
 //! Both return "no inverse" (`gcd ≠ 1`) as a [`CtOption`]; whether the caller
 //! turns that into a branch is its own decision (RSA key generation does,
 //! since the retry is public by nature).
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use super::{LIMB_BITS, Uint};
 use crate::ct::{Choice, ConditionallySelectable, ConstantTimeEq, ConstantTimeLess, CtOption};

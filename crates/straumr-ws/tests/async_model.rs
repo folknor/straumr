@@ -279,10 +279,7 @@ fn run(seed: u64) {
 /// `STRAUMR_WS_MODEL_SEEDS` runs more than the default.
 #[test]
 fn test_async_model_every_wake_arrives() {
-    let seeds: u64 = std::env::var("STRAUMR_WS_MODEL_SEEDS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(3000);
+    let seeds = test_env::model_seeds();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .start_paused(true)
@@ -293,3 +290,6 @@ fn test_async_model_every_wake_arrives() {
         run(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5DEE_CE66);
     }
 }
+
+#[path = "support/test_env.rs"]
+mod test_env;

@@ -94,6 +94,7 @@ impl Driver<'_> {
             slot.tcp().ok_or(io::ErrorKind::Unsupported)?,
             Some(slot.clone()),
             Deadline::new((self.clock)(), budget),
+            self.config.clock,
         )
     }
 }

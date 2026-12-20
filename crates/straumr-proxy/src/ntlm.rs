@@ -5,22 +5,42 @@ use crate::{
     auth::{Exchange, LoginPolicy, LoginProvider, LoginScheme},
     md::{Md4, hmac_md5},
 };
-use straumr_tls::{
-    Zeroizing,
-    hash::Digest,
-    rng::{OsRng, RngCore},
-};
+use straumr_tls::{Zeroizing, hash::Digest, rng::OsRng, tls::EntropySource};
 
 /// Logs in with NTLMv2 to the proxies its policy names, as the user in the
 /// proxy's credentials: `DOMAIN\user` or `user@domain`. Negotiate is left to
 /// `Sspi` on Windows.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Ntlm {
+    entropy: std::sync::Arc<dyn EntropySource>,
+    time: fn() -> std::time::SystemTime,
     policy: LoginPolicy,
 }
 impl Ntlm {
+    /// Supplies the client challenge entropy and fallback timestamp.
+    pub fn with_sources(
+        mut self,
+        entropy: std::sync::Arc<dyn EntropySource>,
+        time: fn() -> std::time::SystemTime,
+    ) -> Self {
+        self.entropy = entropy;
+        self.time = time;
+        self
+    }
+
     pub fn new(policy: LoginPolicy) -> Self {
-        Self { policy }
+        Self {
+            policy,
+            entropy: std::sync::Arc::new(OsRng),
+            time: std::time::SystemTime::now,
+        }
+    }
+}
+impl std::fmt::Debug for Ntlm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ntlm")
+            .field("policy", &self.policy)
+            .finish_non_exhaustive()
     }
 }
 impl LoginProvider for Ntlm {
@@ -32,9 +52,14 @@ impl LoginProvider for Ntlm {
     }
     fn start(&self, scheme: LoginScheme, proxy: &Proxy) -> Result<Box<dyn Exchange>> {
         match (scheme, &proxy.credentials) {
-            (LoginScheme::Ntlm, Some(login)) => Ok(Box::new(Client::new(login)?)),
+            (LoginScheme::Ntlm, Some(login)) => Ok(Box::new(Client::with_sources(
+                login,
+                std::sync::Arc::clone(&self.entropy),
+                self.time,
+            )?)),
             (LoginScheme::Ntlm, None) => Err(Error::AuthenticationRequired),
-            _ => Err(Error::Unsupported("Negotiate outside Windows")),
+            // Direct LoginProvider callers can request an unsupported scheme.
+            _ => Err(Error::Unsupported("NTLM provider requires the NTLM scheme")),
         }
     }
 }
@@ -70,6 +95,8 @@ fn utf16(text: &str) -> Zeroizing<Vec<u8>> {
 
 /// What the client keeps between its two messages.
 struct Client {
+    entropy: std::sync::Arc<dyn EntropySource>,
+    time: fn() -> std::time::SystemTime,
     user: Zeroizing<Vec<u8>>,
     domain: Zeroizing<Vec<u8>>,
     /// NTOWFv2, the only thing kept that is derived from the password.
@@ -78,7 +105,20 @@ struct Client {
     done: bool,
 }
 impl Client {
+    #[cfg(test)]
     fn new(login: &Credentials) -> Result<Self> {
+        Self::with_sources(
+            login,
+            std::sync::Arc::new(OsRng),
+            std::time::SystemTime::now,
+        )
+    }
+
+    fn with_sources(
+        login: &Credentials,
+        entropy: std::sync::Arc<dyn EntropySource>,
+        time: fn() -> std::time::SystemTime,
+    ) -> Result<Self> {
         fn text(b: &[u8]) -> Result<&str> {
             std::str::from_utf8(b).map_err(|_| Error::Invalid("NTLM credentials"))
         }
@@ -86,6 +126,8 @@ impl Client {
         let (domain, user) = user.split_once('\\').unwrap_or(("", user));
         let password = Zeroizing::new(text(&login.password)?.to_owned());
         Ok(Self {
+            entropy,
+            time,
             key: Zeroizing::new(ntowf_v2(user, domain, &password)),
             user: utf16(user),
             domain: utf16(domain),
@@ -103,9 +145,9 @@ impl Exchange for Client {
             return Ok(Some(self.negotiate.clone()));
         };
         let mut client = [0u8; 8];
-        OsRng.fill_bytes(&mut client);
+        self.entropy.try_fill(&mut client).map_err(Error::Entropy)?;
         self.done = true;
-        authenticate(self, challenge, client, filetime()).map(Some)
+        authenticate(self, challenge, client, filetime((self.time)())).map(Some)
     }
 }
 
@@ -126,12 +168,16 @@ fn negotiate() -> Vec<u8> {
     m
 }
 
-fn filetime() -> u64 {
-    let since = std::time::SystemTime::now()
+fn filetime(now: std::time::SystemTime) -> u64 {
+    let since = now
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     // 100 ns ticks since 1601.
-    (since.as_secs() + 11_644_473_600) * 10_000_000 + u64::from(since.subsec_nanos() / 100)
+    since
+        .as_secs()
+        .saturating_add(11_644_473_600)
+        .saturating_mul(10_000_000)
+        .saturating_add(u64::from(since.subsec_nanos() / 100))
 }
 
 struct Parsed<'a> {

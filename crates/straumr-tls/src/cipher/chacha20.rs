@@ -8,6 +8,14 @@
 //!
 //! A given (key, nonce) pair must **never** be reused with overlapping counter
 //! ranges: as with any stream cipher, keystream reuse destroys confidentiality.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
+#![allow(
+    clippy::cast_possible_wrap,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
 
 use super::CounterOverflow;
 

@@ -92,7 +92,7 @@ impl<'a> Context<'a> {
             }
             self.check()?;
             let left = self.live()?;
-            let wait = deadline.saturating_duration_since(Instant::now());
+            let wait = deadline.saturating_duration_since((self.driver.clock)());
             if wait.is_zero() {
                 return Ok(match rx.try_recv() {
                     Ok(reply) => Wait::Ready(reply),

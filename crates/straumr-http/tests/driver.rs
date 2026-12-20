@@ -1,4 +1,4 @@
-#![cfg(feature = "client")]
+#![cfg(feature = "high-level-client")]
 use std::{
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
@@ -883,23 +883,15 @@ fn forwarding_checks_credentials_only_while_writing_the_head() {
     t.join().unwrap();
 }
 
-/// A listener on a fresh socket path under the target directory.
-#[cfg(unix)]
-fn unix_listener(name: &str) -> (std::path::PathBuf, std::os::unix::net::UnixListener) {
-    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("{name}-{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
-    (path, l)
-}
-
 /// The request reaches the socket with the URL's host in `Host`, as kvakk's
 /// calls to tailscaled's LocalAPI need, and a silent peer runs into the head
 /// deadline exactly as over TCP.
 #[cfg(unix)]
 #[test]
 fn unix_socket_carries_host_and_keeps_deadlines() {
-    let (path, l) = unix_listener("driver-unix");
+    let scratch = straumr_test_support::Scratch::new("driver-unix");
+    let path = scratch.path().join("s.sock");
+    let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
     let serve = thread::spawn(move || {
         let mut heads = Vec::new();
         for answer in [true, false] {
@@ -964,7 +956,9 @@ fn unix_socket_carries_host_and_keeps_deadlines() {
 #[cfg(all(unix, feature = "tokio"))]
 #[test]
 fn unix_socket_on_tokio() {
-    let (path, l) = unix_listener("driver-unix-tokio");
+    let scratch = straumr_test_support::Scratch::new("driver-unix-tokio");
+    let path = scratch.path().join("s.sock");
+    let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
     let serve = thread::spawn(move || {
         let (mut s, _) = l.accept().unwrap();
         s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -992,5 +986,4 @@ fn unix_socket_on_tokio() {
     });
     assert_eq!(body.unwrap(), b"hello");
     assert!(serve.join().unwrap().contains("\r\nhost: daemon\r\n"));
-    let _ = std::fs::remove_file(&path);
 }

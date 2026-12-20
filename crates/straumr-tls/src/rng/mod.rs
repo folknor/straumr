@@ -2,30 +2,18 @@
 //!
 //! [`RngCore`] is the byte-source interface; [`CryptoRng`] marks generators
 //! that are cryptographically secure. [`HmacDrbg`] is a deterministic
-//! SP 800-90A generator built on our HMAC, and (with `std`) [`OsRng`] draws
+//! SP 800-90A generator built on our HMAC, and [`OsRng`] draws
 //! directly from the operating system's entropy pool. The OS-side source
 //! varies by target:
 //!
-//! * **Apple** (macOS, iOS, tvOS, watchOS, visionOS): `arc4random_buf(3)`
-//!   from `libSystem`. Always seeded by the kernel before userspace runs;
-//!   no early-boot caveat.
+//! * **Apple** (macOS, iOS, tvOS, watchOS, visionOS): `getentropy(3)`
+//!   from `libSystem`.
 //! * **Windows**: `ProcessPrng` from `bcryptprimitives.dll`.
-//! * **Linux with the `linux-getrandom` feature** (part of the crate's
-//!   default feature set): `getrandom(2)` via raw syscalls (no `libc` dep).
-//!   Blocks until the kernel CSPRNG is seeded - recommended for processes
-//!   that may start very early in boot. Supported arches: x86_64, aarch64,
-//!   armv7, riscv64; other Linux arches, and kernels without the syscall,
-//!   transparently fall through to `/dev/urandom`. Only `ENOSYS` triggers
-//!   that fallback: a sandbox (seccomp, gVisor, ...) that denies the syscall
-//!   with `EPERM` makes [`OsRng`] fail closed - it panics rather than
-//!   quietly switching to `/dev/urandom`, since a refused entropy syscall is
-//!   indistinguishable from a kernel-level entropy failure. Builds that must
-//!   run under such a sandbox can opt out of the feature (e.g.
-//!   `--no-default-features` plus the features they need) to get the
-//!   `/dev/urandom` path back.
-//! * **Linux without that feature**: `/dev/urandom` (per-thread cached fd).
+//! * **Linux** uses `getrandom(2)` on supported architectures. An
+//!   unsupported architecture or an `ENOSYS` result falls back to the
+//!   per-thread `/dev/urandom` file descriptor. Other syscall errors are
+//!   returned by [`RngCore::try_fill_bytes`].
 //! * **Other Unix** (FreeBSD, OpenBSD, NetBSD, etc.): `/dev/urandom`.
-#![cfg_attr(not(all()), doc = "", doc = "[`OsRng`]: crate#no_std")]
 
 mod hmac_drbg;
 #[cfg(target_os = "linux")]
@@ -34,11 +22,7 @@ mod linux_getrandom;
 #[cfg(test)]
 pub(crate) mod nist_kat;
 
-// WebAssembly entropy backends. `wasm32` has no ambient OS CSPRNG, so `OsRng`
-// routes to the host: an imported function on `wasm32-unknown-unknown`, or
-// `wasi_snapshot_preview1::random_get` on `wasm32-wasip1` (feature
-// `wasi-getrandom`). The gate matches exactly one available backend so the
-// `wasm` module never compiles without one.
+// On wasm32-unknown-unknown, the embedder supplies the entropy import.
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod wasm;
 // Chunked, sentinel-checked filling for the browser/generic-host import
@@ -53,10 +37,36 @@ pub use wasm::OsRng;
 
 pub use hmac_drbg::HmacDrbg;
 
+/// The requested entropy could not be obtained.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RngError {
+    /// A system call or device operation returned an OS error.
+    Os(i32),
+    /// The entropy provider did not fulfill the request.
+    Unavailable,
+}
+
+impl core::fmt::Display for RngError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Os(code) => write!(f, "OS entropy failed (error {code})"),
+            Self::Unavailable => f.write_str("entropy source unavailable"),
+        }
+    }
+}
+
+impl core::error::Error for RngError {}
+
 /// A source of random bytes.
 pub trait RngCore {
     /// Fills `dest` entirely with random bytes.
     fn fill_bytes(&mut self, dest: &mut [u8]);
+
+    /// Fills the entire buffer or reports a failure. Discard the buffer on error.
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
 
     /// Returns the next random `u32` (little-endian from [`Self::fill_bytes`]).
     #[inline]
@@ -88,7 +98,10 @@ pub trait CryptoRng {}
 impl<R: RngCore + ?Sized> RngCore for &mut R {
     #[inline]
     fn fill_bytes(&mut self, dest: &mut [u8]) {
-        (**self).fill_bytes(dest)
+        (**self).fill_bytes(dest);
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
+        (**self).try_fill_bytes(dest)
     }
     #[inline]
     fn next_u32(&mut self) -> u32 {
@@ -112,8 +125,7 @@ impl<R: CryptoRng + ?Sized> CryptoRng for &mut R {}
 /// not a `Result`: these callers cannot be made fallible without a breaking
 /// change, and a missing OS CSPRNG must degrade to the previous (still
 /// constant-time) behaviour rather than abort an operation.
-#[cfg(any(any(unix, windows), all(target_arch = "wasm32", target_os = "unknown")))]
-#[cfg_attr(not(all()), allow(dead_code))]
+#[cfg(any(unix, windows, all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn try_os_entropy(dest: &mut [u8]) -> bool {
     let mut rng = OsRng;
     rng.fill_bytes(dest);
@@ -122,8 +134,7 @@ pub(crate) fn try_os_entropy(dest: &mut [u8]) -> bool {
 
 /// No OS CSPRNG on this target (bare-metal `no_std`): the caller keeps its
 /// deterministic fallback. See the `cfg`-enabled sibling for the contract.
-#[cfg(not(any(any(unix, windows), all(target_arch = "wasm32", target_os = "unknown"))))]
-#[cfg_attr(not(all()), allow(dead_code))]
+#[cfg(not(any(unix, windows, all(target_arch = "wasm32", target_os = "unknown"))))]
 pub(crate) fn try_os_entropy(dest: &mut [u8]) -> bool {
     let _ = dest;
     false
@@ -139,81 +150,82 @@ pub struct OsRng;
 // Per-thread cached `/dev/urandom` file handle. Keep one open file per
 // thread to avoid the open/close overhead that dominates the cost of a
 // small entropy draw. `/dev/urandom` survives indefinitely under POSIX,
-// so a cached handle stays valid for the thread's lifetime. RefCell is
-// fine here: the borrow is uncontended (one thread); a panic between
-// `borrow_mut` and unborrow would poison the cell, but the only
-// operation inside the borrow is `read_exact`, whose panic path would
-// terminate the thread anyway via the `expect` below.
-//
-// Skipped on Apple targets: arc4random_buf is always used there.
+// so a cached handle stays valid for the thread's lifetime. File errors
+// are returned by the fallible API. Apple uses the system entropy call.
 #[cfg(all(unix, not(target_vendor = "apple")))]
 std::thread_local! {
     static URANDOM: core::cell::RefCell<Option<std::fs::File>> =
         const { core::cell::RefCell::new(None) };
 }
 
-// Apple platforms (macOS, iOS, tvOS, watchOS, visionOS) expose
-// `arc4random_buf(3)` from libSystem, which is always linked. The
-// function is documented to always succeed (failure aborts the
-// process); the kernel seeds the underlying CSPRNG before any user
-// process runs, so there's no early-boot caveat to worry about.
-//
-// The extern declaration is wrapped in a submodule so the
-// `#![allow(unsafe_code)]` scope is local - the rest of mod.rs stays
-// under the crate-wide `unsafe_code = "deny"` policy.
 #[cfg(all(unix, target_vendor = "apple"))]
 mod os_apple {
     #![allow(unsafe_code)]
+    use super::RngError;
+
     unsafe extern "C" {
-        pub(super) fn arc4random_buf(buf: *mut core::ffi::c_void, len: usize);
+        fn getentropy(buf: *mut core::ffi::c_void, len: usize) -> i32;
+    }
+
+    pub(super) fn fill(dest: &mut [u8]) -> Result<(), RngError> {
+        // getentropy accepts at most 256 bytes per call.
+        for chunk in dest.chunks_mut(256) {
+            // SAFETY: chunk is writable for exactly the requested length.
+            if unsafe { getentropy(chunk.as_mut_ptr().cast(), chunk.len()) } != 0 {
+                let error = std::io::Error::last_os_error();
+                return Err(error
+                    .raw_os_error()
+                    .map_or(RngError::Unavailable, RngError::Os));
+            }
+        }
+        Ok(())
     }
 }
 
 #[cfg(unix)]
 impl RngCore for OsRng {
     fn fill_bytes(&mut self, dest: &mut [u8]) {
+        self.try_fill_bytes(dest).expect("OS entropy failed");
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
         if dest.is_empty() {
-            return;
+            return Ok(());
         }
 
-        // Apple platforms - always use arc4random_buf. The two
-        // mutually-exclusive cfg blocks below ensure each target sees
-        // exactly one branch, so there's no `unreachable_code` lint.
         #[cfg(target_vendor = "apple")]
         {
-            // SAFETY: arc4random_buf writes exactly `len` bytes into a
-            // caller-supplied buffer and has no failure mode (it
-            // aborts the process on internal CSPRNG failure).
-            #[allow(unsafe_code)]
-            unsafe {
-                os_apple::arc4random_buf(dest.as_mut_ptr() as *mut core::ffi::c_void, dest.len());
-            }
+            os_apple::fill(dest)
         }
 
         #[cfg(not(target_vendor = "apple"))]
         {
-            // Linux with the `linux-getrandom` feature: try the syscall
+            // Linux: try the syscall
             // first; fall back to /dev/urandom on ENOSYS or unsupported
-            // arch, panic on any other errno.
+            // arch, report any other errno.
             #[cfg(target_os = "linux")]
             match linux_getrandom::try_getrandom(dest) {
-                Ok(()) => return,
+                Ok(()) => return Ok(()),
                 Err(linux_getrandom::Error::NotImplemented) => {} // fall through
                 Err(linux_getrandom::Error::Other(e)) => {
-                    panic!("getrandom(2) failed with errno {e}");
+                    return Err(RngError::Os(e));
                 }
                 Err(linux_getrandom::Error::BadCount) => {
-                    panic!("getrandom(2) returned an impossible byte count");
+                    return Err(RngError::Unavailable);
                 }
             }
 
-            urandom_fill(dest);
+            urandom_fill(dest).map_err(|error| {
+                error
+                    .raw_os_error()
+                    .map_or(RngError::Unavailable, RngError::Os)
+            })
         }
     }
 }
 
 #[cfg(all(unix, not(target_vendor = "apple")))]
-fn urandom_fill(dest: &mut [u8]) {
+fn urandom_fill(dest: &mut [u8]) -> std::io::Result<()> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -257,15 +269,11 @@ fn urandom_fill(dest: &mut [u8]) {
                 std::fs::OpenOptions::new()
                     .read(true)
                     .custom_flags(O_CLOEXEC)
-                    .open("/dev/urandom")
-                    .expect("failed to open /dev/urandom"),
+                    .open("/dev/urandom")?,
             );
         }
-        slot.as_mut()
-            .unwrap()
-            .read_exact(dest)
-            .expect("failed to read entropy from /dev/urandom");
-    });
+        slot.as_mut().unwrap().read_exact(dest)
+    })
 }
 
 #[cfg(unix)]
@@ -280,7 +288,7 @@ impl CryptoRng for OsRng {}
 #[cfg(windows)]
 mod os_windows {
     #![allow(unsafe_code)]
-    use super::{CryptoRng, RngCore};
+    use super::{CryptoRng, RngCore, RngError};
 
     // `BOOL ProcessPrng(PBYTE pbData, SIZE_T cbData)` - documented to always
     // succeed (it returns TRUE), drawing from the same CSPRNG as BCryptGenRandom.
@@ -298,11 +306,18 @@ mod os_windows {
 
     impl RngCore for OsRng {
         fn fill_bytes(&mut self, dest: &mut [u8]) {
+            self.try_fill_bytes(dest).expect("OS entropy failed");
+        }
+
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
             if dest.is_empty() {
-                return;
+                return Ok(());
             }
             let ok = unsafe { ProcessPrng(dest.as_mut_ptr(), dest.len()) };
-            assert!(ok != 0, "ProcessPrng failed to produce entropy");
+            if ok == 0 {
+                return Err(RngError::Unavailable);
+            }
+            Ok(())
         }
     }
 
@@ -328,59 +343,14 @@ mod tests {
         assert_ne!(a, b);
     }
 
-    // Regression: F1 (audit 04-rng.md) - the cached `/dev/urandom` fd MUST
-    // carry FD_CLOEXEC so it is not inherited across `execve(2)`. The
-    // `O_CLOEXEC` open flag sets that fd flag at creation time; this test
-    // primes the per-thread cache by drawing some bytes, then re-opens
-    // `/dev/urandom` the same way and confirms the flag is present on the
-    // freshly opened fd (the cached fd lives behind a `thread_local!` so we
-    // can't borrow it without restructuring; opening a second time
-    // exercises the same code path).
+    // Open via the fallback even on Linux hosts with getrandom support.
     #[cfg(all(unix, not(target_vendor = "apple")))]
     #[test]
     fn urandom_fd_is_cloexec() {
-        use std::os::unix::fs::OpenOptionsExt;
-        use std::os::unix::io::AsRawFd;
+        use std::os::fd::AsRawFd;
 
-        // Prime the per-thread cache so the open path runs at least once.
-        let mut rng = OsRng;
-        let mut buf = [0u8; 16];
-        rng.fill_bytes(&mut buf);
-
-        // Re-open with the same flags and verify FD_CLOEXEC. Mirrors the
-        // O_CLOEXEC value used by `urandom_fill`.
-        #[cfg(target_os = "linux")]
-        const O_CLOEXEC: i32 = 0o2_000_000;
-        #[cfg(target_os = "freebsd")]
-        const O_CLOEXEC: i32 = 0x0010_0000;
-        #[cfg(target_os = "openbsd")]
-        const O_CLOEXEC: i32 = 0x0001_0000;
-        #[cfg(target_os = "netbsd")]
-        const O_CLOEXEC: i32 = 0x0040_0000;
-        #[cfg(any(target_os = "illumos", target_os = "solaris"))]
-        const O_CLOEXEC: i32 = 0x80_0000;
-        #[cfg(not(any(
-            target_os = "linux",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-            target_os = "illumos",
-            target_os = "solaris"
-        )))]
-        const O_CLOEXEC: i32 = 0;
-
-        // On targets where we don't set the flag (no known O_CLOEXEC
-        // constant), the test is informational: the stdlib usually sets
-        // it anyway on modern Rust, but we don't guarantee it here.
-        if O_CLOEXEC == 0 {
-            return;
-        }
-
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_CLOEXEC)
-            .open("/dev/urandom")
-            .expect("open /dev/urandom");
+        urandom_fill(&mut [0; 16]).unwrap();
+        let fd = URANDOM.with(|cell| cell.borrow().as_ref().expect("cached fd").as_raw_fd());
 
         // F_GETFD = 1, FD_CLOEXEC = 1 (both fixed across Unix). Use raw
         // libc-style probe via a tiny extern; we deliberately don't pull
@@ -394,7 +364,7 @@ mod tests {
         const F_GETFD: i32 = 1;
         const FD_CLOEXEC: i32 = 1;
         #[allow(unsafe_code)]
-        let flags = unsafe { probe::fcntl(f.as_raw_fd(), F_GETFD) };
+        let flags = unsafe { probe::fcntl(fd, F_GETFD) };
         assert!(flags >= 0, "fcntl(F_GETFD) failed");
         assert!(
             flags & FD_CLOEXEC != 0,

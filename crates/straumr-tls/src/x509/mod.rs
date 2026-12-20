@@ -26,9 +26,7 @@ pub use crl::{CertificateRevocationList, CrlBuilder, CrlReason, PreparedCrl, Rev
 pub use csr::CertificationRequest;
 pub use extension::{Extension, GeneralName, KeyUsageBits};
 pub use name::DistinguishedName;
-#[cfg_attr(not(all()), allow(unused_imports))]
 pub(crate) use name::decode_directory_string;
-#[cfg_attr(not(all()), allow(unused_imports))]
 pub(crate) use name::email_addresses_in_name;
 pub use ocsp::{
     OcspCertStatus, OcspCheckOptions, OcspRequest, OcspRequestBuilder, OcspResponse,
@@ -239,6 +237,8 @@ pub enum Error {
     Der(crate::der::Error),
     /// An RSA error (e.g. signature verification failure).
     Rsa(crate::rsa::Error),
+    /// An identity could not obtain entropy.
+    Entropy(crate::rng::RngError),
     /// The certificate uses an algorithm this implementation does not support.
     UnsupportedAlgorithm,
     /// A structural problem in the certificate.
@@ -271,6 +271,7 @@ impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Error::Der(e) => write!(f, "X.509 DER error: {e}"),
+            Error::Entropy(e) => e.fmt(f),
             Error::Rsa(e) => write!(f, "X.509 RSA error: {e}"),
             Error::UnsupportedAlgorithm => f.write_str("unsupported X.509 algorithm"),
             Error::Malformed => f.write_str("malformed X.509 certificate"),

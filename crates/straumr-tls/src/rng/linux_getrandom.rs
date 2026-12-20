@@ -1,7 +1,6 @@
 //! Linux `getrandom(2)` via raw syscall - no `libc` dependency.
 //!
-//! When the `linux-getrandom` feature is enabled and we are on a supported
-//! Linux architecture, [`OsRng::fill_bytes`](super::OsRng) prefers
+//! On a supported Linux architecture, [`OsRng::fill_bytes`](super::OsRng) prefers
 //! `getrandom(2)` over reading `/dev/urandom`. The two relevant differences
 //! versus `/dev/urandom`:
 //!
@@ -27,16 +26,25 @@
 //! On armv7 the syscall number lives in `r7`, which is also the Thumb frame
 //! pointer and therefore reserved by LLVM - naming it as an `asm!` operand is a
 //! hard compile error on any Thumb-mode target (`thumbv7neon-unknown-linux-*`).
-//! [`getrandom_syscall`] saves and restores it around the trap instead. CI
-//! `cargo check`s both `arm-unknown-linux-gnueabihf` (ARM mode) and
-//! `thumbv7neon-unknown-linux-gnueabihf` (Thumb mode) so this cannot regress
-//! into a feature that is in the DEFAULT set yet silently unbuildable.
+//! [`getrandom_syscall`] saves and restores it around the trap instead.
 //!
 //! The syscall is interrupted by signals (`EINTR`) and may return fewer
 //! bytes than requested for `len > 256`; [`try_getrandom`] handles both by
 //! looping.
 
 #![allow(unsafe_code)]
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
+#![allow(
+    clippy::cast_possible_wrap,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
+#![allow(
+    clippy::cast_sign_loss,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
 // syscall asm - `rng/` is one of the two unsafe carve-outs
 // Under Miri the syscall `asm!` is never invoked (try_getrandom takes the
 // `/dev/urandom` fallback), leaving the per-arch `getrandom_syscall` helpers
@@ -45,7 +53,7 @@
 
 /// Reasons [`try_getrandom`] can fail. The caller (in `super::OsRng`)
 /// distinguishes between `NotImplemented` (definitely fall back to
-/// `/dev/urandom`) and `IoError` (the syscall failed for a reason that
+/// `/dev/urandom`) and `Other` or `BadCount` (the syscall failed for a reason that
 /// should panic, because falling back to `/dev/urandom` would hide a
 /// kernel-level entropy failure).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

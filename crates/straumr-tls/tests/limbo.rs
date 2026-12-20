@@ -10,7 +10,7 @@ use straumr_tls::{
 fn validate(t: &Value) -> Result<(), Error> {
     let mut roots = RootCertStore::new();
     for a in t["trusted_certs"].as_array().unwrap() {
-        let _ = roots.add_pem(a.as_str().unwrap());
+        drop(roots.add_pem(a.as_str().unwrap()));
     }
     let mut crls = CrlStore::new();
     for c in t["crls"].as_array().unwrap() {

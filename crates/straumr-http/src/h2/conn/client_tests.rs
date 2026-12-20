@@ -1016,3 +1016,111 @@ fn stream_errors_cannot_precede_initial_settings() {
         [C::Error(ConnErrorKind::Protocol(Violation::SettingsFirst))]
     );
 }
+
+/// Moves the client's output into the server, and drains the server.
+fn to_server(c: &mut ClientConn, s: &mut ServerConn) {
+    let out = c.output().to_vec();
+    let n = s.feed(&out);
+    c.consume_output(n);
+    drain_server(s);
+}
+/// Moves all the server's output into the client; returns the body bytes.
+fn to_client(s: &mut ServerConn, c: &mut ClientConn) -> usize {
+    let mut body = 0;
+    loop {
+        let out = s.output().to_vec();
+        if out.is_empty() {
+            return body;
+        }
+        let n = c.feed(&out);
+        s.consume_output(n);
+        for e in drain_client(c) {
+            match e {
+                C::Data { data, .. } => body += data.len(),
+                C::Error(e) => panic!("{e:?}"),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// A `RST_STREAM(NO_ERROR)` before `END_STREAM` ends the body with a reset,
+/// never with a clean end, so a truncated download cannot look complete
+/// (rama #1402). The session turns the reset into `Error::Reset`.
+#[test]
+fn a_no_error_reset_before_the_end_is_not_a_clean_end() {
+    let (mut c, mut s) = pair(Config::new());
+    let stream = c.send_request(&get("/file"), true).unwrap();
+    pump(&mut c, &mut s);
+    s.send_headers(stream, 200, &[("content-length", b"10")], false)
+        .unwrap();
+    s.send_data(stream, b"half", false).unwrap();
+    s.reset(stream, ErrorCode::NO_ERROR);
+    let (ce, _) = pump(&mut c, &mut s);
+    assert!(
+        !ce.iter().any(|e| matches!(e, C::Data { end: true, .. })),
+        "{ce:?}"
+    );
+    assert_eq!(
+        ce.last(),
+        Some(&C::Reset {
+            stream: 1,
+            code: ErrorCode::NO_ERROR,
+            remote: true
+        }),
+        "{ce:?}"
+    );
+}
+
+#[test]
+fn adaptive_window_keeps_growing_across_samples() {
+    use std::time::{Duration, Instant};
+    let mut c = ClientConn::new(Config::new().stream_window(65_535).adaptive_window(true));
+    let mut s = ServerConn::new(Config::new().max_output(1 << 26));
+    let mut now = Instant::now();
+    c.set_time(now);
+    pump(&mut c, &mut s);
+    let stream = c.send_request(&get("/big"), true).unwrap();
+    to_server(&mut c, &mut s);
+    s.send_headers(stream, 200, &[], false).unwrap();
+    let chunk = vec![7u8; 1 << 20];
+    let mut windows = vec![c.config.stream_window];
+    let mut per_trip = vec![];
+    for _ in 0..12 {
+        // One round trip: the server fills what window it has, the client
+        // reads it and pings, and the answer comes back 100 ms later.
+        now += Duration::from_secs(11);
+        c.set_time(now);
+        while s.send_data(stream, &chunk, false).unwrap() > 0 {}
+        per_trip.push(to_client(&mut s, &mut c));
+        to_server(&mut c, &mut s);
+        now += Duration::from_millis(100);
+        c.set_time(now);
+        to_client(&mut s, &mut c);
+        to_server(&mut c, &mut s);
+        windows.push(c.config.stream_window);
+    }
+    // Growth does not stop after the first sample, and it reaches the cap.
+    let grown = windows.windows(2).filter(|w| w[1] > w[0]).count();
+    assert!(grown >= 5, "{windows:?}");
+    assert_eq!(windows.last(), Some(&bdp::LIMIT), "{windows:?}");
+    assert!(c.config.connection_window >= bdp::LIMIT);
+    // And the server could use it: a round trip carries the window.
+    assert!(
+        per_trip.last().is_some_and(|n| *n > 8 << 20),
+        "{per_trip:?}"
+    );
+
+    // Off, nothing pings and nothing grows.
+    let mut c = ClientConn::new(Config::new().stream_window(65_535));
+    let mut s = ServerConn::new(Config::new());
+    c.set_time(now);
+    pump(&mut c, &mut s);
+    let stream = c.send_request(&get("/big"), true).unwrap();
+    to_server(&mut c, &mut s);
+    s.send_headers(stream, 200, &[], false).unwrap();
+    while s.send_data(stream, &chunk, false).unwrap() > 0 {}
+    to_client(&mut s, &mut c);
+    assert!(!c.output().windows(8).any(|w| w == BDP_PING));
+    assert_eq!(c.config.stream_window, 65_535);
+}

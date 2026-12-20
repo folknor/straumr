@@ -77,7 +77,7 @@ use crate::{
     error::{Error, WsError, again, is_timeout},
     handshake::{ClientHandshake, HeadReader, ServerHandshake},
     keepalive::{Millis, Tick},
-    message::Message,
+    message::{Message, MessageKind, Received},
     policy::{AcceptPolicy, Acceptor},
 };
 
@@ -168,7 +168,11 @@ pub fn accept_with<S: Read + Write>(
                 let mut response = Vec::new();
                 refused.write_response(&mut response);
                 // Best effort: the refusal is the error that matters.
-                let _ = stream.write_all(&response).and_then(|()| stream.flush());
+                if let Err(error) = stream.write_all(&response).and_then(|()| stream.flush()) {
+                    straumr_diagnostics::report!(
+                        straumr_diagnostics::Event::WsRefusalWriteFailed { kind: error.kind() }
+                    );
+                }
                 return Err(Error::Handshake(refused));
             }
         }
@@ -279,6 +283,7 @@ pub struct WebSocket<S> {
     stream: S,
     connection: Connection,
     start: Instant,
+    clock: Box<dyn Fn() -> Instant + Send + Sync>,
     /// Why writing stopped. It stays: nothing is written after it.
     write_failed: Option<io::Error>,
     /// Why the echo of the peer's Close did not leave, until it is reported.
@@ -323,15 +328,26 @@ impl<S: Read + Write> WebSocket<S> {
     /// assert_eq!(ws.read()?, Message::from("Hello"));
     /// # Ok::<(), straumr_ws::Error>(())
     /// ```
-    pub fn from_upgraded(stream: S, leftover: &[u8], mut connection: Connection) -> Self {
+    pub fn from_upgraded(stream: S, leftover: &[u8], connection: Connection) -> Self {
+        Self::from_upgraded_with_clock(stream, leftover, connection, Instant::now)
+    }
+
+    /// Continues an upgraded stream using a caller-supplied monotonic clock.
+    pub fn from_upgraded_with_clock(
+        stream: S,
+        leftover: &[u8],
+        mut connection: Connection,
+        clock: impl Fn() -> Instant + Send + Sync + 'static,
+    ) -> Self {
         // Starts the idle clock; nothing can be due yet.
-        let _ = connection.on_time(Millis(0));
+        let _idle_tick = connection.on_time(Millis(0));
         connection.feed_all(leftover);
         let ending = Ending::new(connection.take_close_timeout());
         Self {
             stream,
             connection,
-            start: Instant::now(),
+            start: clock(),
+            clock: Box::new(clock),
             write_failed: None,
             unreported: None,
             held: None,
@@ -344,19 +360,21 @@ impl<S: Read + Write> WebSocket<S> {
     }
 
     fn now(&self) -> Millis {
-        Millis::from_duration(self.start.elapsed())
+        Millis::from_duration((self.clock)().saturating_duration_since(self.start))
     }
 
     /// Starts the deadline once the connection is no longer open, whoever
     /// ended it.
     fn watch(&mut self) {
         if self.connection.state() != State::Open {
-            self.ending.start(self.start.elapsed());
+            self.ending
+                .start((self.clock)().saturating_duration_since(self.start));
         }
     }
 
     fn expired(&self) -> bool {
-        self.ending.expired(self.start.elapsed())
+        self.ending
+            .expired((self.clock)().saturating_duration_since(self.start))
     }
 
     /// What to report for `e`: the write that failed first, if one did.
@@ -401,23 +419,59 @@ impl<S: Read + Write> WebSocket<S> {
     ///
     /// See [`from_upgraded`](Self::from_upgraded).
     pub fn read(&mut self) -> Result<Message, Error> {
+        Ok(match self.receive(None)? {
+            Received::Control(message) => message,
+            // Only a buffer given to `receive` takes data apart.
+            Received::Data(MessageKind::Text) => Message::Text(String::new()),
+            Received::Data(MessageKind::Binary) => Message::Binary(Vec::new()),
+        })
+    }
+
+    /// As [`read`](Self::read), with a data message moved into `into`
+    /// (cleared first) rather than returned owned. The connection keeps
+    /// `into`'s old allocation for the next message, so a caller that reuses
+    /// one buffer allocates nothing per message. Control messages come owned.
+    ///
+    /// # Errors
+    ///
+    /// As [`read`](Self::read).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Cursor;
+    /// use straumr_ws::{Connection, MessageKind, Received, blocking::WebSocket};
+    ///
+    /// // A masked "Hello" that arrived with the request head.
+    /// let leftover = [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58];
+    /// let mut ws = WebSocket::from_upgraded(Cursor::new(Vec::new()), &leftover, Connection::server());
+    /// let mut buf = Vec::new();
+    /// assert_eq!(ws.read_into(&mut buf)?, Received::Data(MessageKind::Text));
+    /// assert_eq!(buf, b"Hello");
+    /// # Ok::<(), straumr_ws::Error>(())
+    /// ```
+    pub fn read_into(&mut self, into: &mut Vec<u8>) -> Result<Received, Error> {
+        self.receive(Some(into))
+    }
+
+    fn receive(&mut self, mut into: Option<&mut Vec<u8>>) -> Result<Received, Error> {
         if let Some(e) = self.overdue.take() {
             let _ = self.flush();
             return Err(self.failure(e));
         }
         loop {
             if self.held.is_some() {
-                return self.deliver_close();
+                return self.deliver_close().map(Received::Control);
             }
             self.watch();
             let late = self.expired();
-            match self.connection.poll_owned() {
+            match self.connection.poll_owned(into.as_deref_mut()) {
                 Ok(Polled::Message(message)) if message.is_close() => {
                     self.held = Some(message);
                     continue;
                 }
-                Ok(Polled::Message(_)) if late => continue,
-                Ok(Polled::Message(message)) => {
+                Ok(Polled::Message(_) | Polled::Data(_)) if late => continue,
+                Ok(polled @ (Polled::Message(_) | Polled::Data(_))) => {
                     // An unfinished message may be overdue behind this one.
                     // The connection fails now; the caller hears of it next.
                     self.overdue = self.connection.check_progress(self.now()).err();
@@ -426,7 +480,11 @@ impl<S: Read + Write> WebSocket<S> {
                     if self.connection.buffered_output() > 0 {
                         let _ = self.flush();
                     }
-                    return Ok(message);
+                    return Ok(match polled {
+                        Polled::Data(kind) => Received::Data(kind),
+                        Polled::Message(message) => Received::Control(message),
+                        Polled::NeedInput | Polled::Closed => continue,
+                    });
                 }
                 Ok(Polled::Closed) => {
                     if self.dead {
@@ -505,7 +563,8 @@ impl<S: Read + Write> WebSocket<S> {
                     return Err(Error::Io(e));
                 }
                 Err(e) => {
-                    self.ending.start(self.start.elapsed());
+                    self.ending
+                        .start((self.clock)().saturating_duration_since(self.start));
                     self.dead = true;
                     return Err(Error::Io(e));
                 }
@@ -752,7 +811,8 @@ impl<S: Read + Write> WebSocket<S> {
                 Err(e) => {
                     if !is_timeout(&e) {
                         self.write_failed = Some(again(&e));
-                        self.ending.start(self.start.elapsed());
+                        self.ending
+                            .start((self.clock)().saturating_duration_since(self.start));
                     }
                     return Err(Error::Io(e));
                 }

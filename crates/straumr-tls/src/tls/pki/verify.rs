@@ -372,11 +372,7 @@ pub(crate) fn verify_client_chain(
 
 /// The system clock as a [`Time`]; `None` on `no_std`, which has none.
 fn system_now() -> Option<Time> {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|d| Time::from_unix(d.as_secs()))
+    crate::tls::Clock::unix_seconds(&crate::tls::SystemClock).map(Time::from_unix)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -446,20 +442,25 @@ pub(super) fn check_revocation(
     }
     let issuer_spki = issuer_key.to_spki_der();
     let mut usable = false;
+    use straumr_diagnostics::{CrlRejection, Event, report};
     for crl in candidates {
         // RFC 5280 §5.1.1.2: the CRL's `signatureAlgorithm` must be one we
         // accept under `policy` - the same whitelist that gates cert-chain
         // signatures.
         let Ok(crl_sig_alg) = crl.signature_algorithm() else {
+            report!(Event::TlsCrlSkipped(CrlRejection::InvalidAlgorithm));
             continue;
         };
         let Some(crl_algo) = issuer_key.signature_algorithm(&crl_sig_alg) else {
+            report!(Event::TlsCrlSkipped(CrlRejection::UnsupportedAlgorithm));
             continue;
         };
         if !policy.permits_certificate(crl_algo, &issuer_spki) {
+            report!(Event::TlsCrlSkipped(CrlRejection::DisallowedAlgorithm));
             continue;
         }
         if !matches!(crl.crl_number(), Ok(Some(_))) {
+            report!(Event::TlsCrlSkipped(CrlRejection::MissingOrInvalidNumber));
             continue;
         }
         if let Some(n) = now {
@@ -471,10 +472,12 @@ pub(super) fn check_revocation(
                 None => Validity::new(this_update, n.clone()).accepts(n),
             };
             if !current {
+                report!(Event::TlsCrlSkipped(CrlRejection::OutsideValidity));
                 continue;
             }
         }
         if !work.check_crl(crl, issuer_key, &issuer_spki)? {
+            report!(Event::TlsCrlSkipped(CrlRejection::InvalidSignature));
             continue;
         }
         usable = true;
@@ -2076,12 +2079,27 @@ mod tests {
     fn wildcard_over_public_suffix_matches_nothing() {
         for (pattern, host) in [
             ("*.com", "example.com"),
+            ("*.intranet", "host.intranet"),
+            ("*.1.2.3", "4.1.2.3"),
+            ("w*.example.com", "www.example.com"),
+            ("www.*.example.com", "www.a.example.com"),
+            ("*.example.com", "a.b.example.com"),
+        ] {
+            assert!(!dns_name_matches(pattern, host), "{pattern} {host}");
+        }
+        // Multi-label suffixes are known only from the list: without the
+        // `public-suffix` feature these wildcards match, which is the one
+        // thing turning it off costs.
+        for (pattern, host) in [
             ("*.co.uk", "example.co.uk"),
             ("*.CO.UK", "Example.co.uk"),
             ("*.kawasaki.jp", "foo.kawasaki.jp"),
-            ("*.intranet", "host.intranet"),
         ] {
-            assert!(!dns_name_matches(pattern, host), "{pattern} {host}");
+            assert_eq!(
+                dns_name_matches(pattern, host),
+                !cfg!(feature = "public-suffix"),
+                "{pattern} {host}"
+            );
         }
         for (pattern, host) in [
             ("*.example.co.uk", "www.example.co.uk"),

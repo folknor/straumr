@@ -1,4 +1,4 @@
-use std::{fs, process::Command};
+use std::fs;
 use straumr_tls::{
     ec::{BoxedEcdsaPrivateKey, CurveId},
     rng::{OsRng, RngCore},
@@ -170,9 +170,8 @@ impl Graph {
 #[test]
 fn pki_openssl_differential() {
     let g = Graph::new();
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("../../target/verify-{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
+    let scratch = straumr_test_support::Scratch::new("verify");
+    let dir = scratch.path();
     fs::write(dir.join("ca.pem"), g.root.to_pem()).unwrap();
     let good = g.intermediate(true, Ku::KEY_CERT_SIGN, vec![]);
     let mut broken = g.leaf.to_der().to_vec();
@@ -242,8 +241,8 @@ fn pki_openssl_differential() {
     ] {
         fs::write(dir.join("issuer.pem"), inter.to_pem()).unwrap();
         fs::write(dir.join("leaf.pem"), leaf.to_pem()).unwrap();
-        let output = Command::new("openssl")
-            .current_dir(&dir)
+        let output = straumr_test_support::require_peer("openssl")
+            .current_dir(dir)
             .args([
                 "verify",
                 "-x509_strict",
@@ -278,7 +277,6 @@ fn pki_openssl_differential() {
             expected
         );
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -332,7 +330,7 @@ fn pki_alternate_paths_and_mutations() {
         );
         chain[0][index] = leaf[index];
         assert!(Certificate::parse_der(&leaf[..index]).is_err());
-        let _ = Certificate::parse_der(&random[..n % random.len()]);
+        drop(Certificate::parse_der(&random[..n % random.len()]));
     }
 }
 
@@ -340,6 +338,9 @@ fn pki_alternate_paths_and_mutations() {
 #[test]
 #[ignore = "public TLS interop"]
 fn pki_public_hosts() {
+    if !straumr_test_support::has_peer("openssl") {
+        return;
+    }
     use std::{net::TcpStream, time::Duration};
     use straumr_tls::{
         TlsStream,
@@ -379,7 +380,7 @@ fn pki_public_hosts() {
                 // The BadSSL TLS 1.2 servers omit EMS. Preserve the default
                 // refusal, then feed the actual chain to the verifier directly.
                 assert!(error == &Error::HandshakeFailure || error == &expected);
-                let output = Command::new("openssl")
+                let output = straumr_test_support::require_peer("openssl")
                     .args([
                         "s_client",
                         "-connect",

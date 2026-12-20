@@ -15,7 +15,7 @@ mod types;
 pub mod wire;
 
 pub use blocking::Sftp;
-pub use error::{Error, Failure, Result};
+pub use error::{Error, Failure, PipeFailure, Result};
 pub use ssh::{Auth, HostKeyPolicy, Secret, SshConfig, SshConfigFile};
 pub use types::{
     DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Leftover, Length,

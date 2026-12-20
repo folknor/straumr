@@ -30,7 +30,6 @@ use crate::zeroize::{Zeroize, ZeroizeOnDrop};
 /// not wiped by this type, so callers that fill a stack buffer from an RNG
 /// should zeroize it after handing it over (or fill a `Secret32` directly via
 /// [`as_mut_bytes`](Self::as_mut_bytes)).
-#[cfg_attr(not(any()), doc = "", doc = "[`QuicConfig`]: crate")]
 #[derive(Clone)]
 pub struct Secret32([u8; 32]);
 
@@ -45,13 +44,11 @@ impl Secret32 {
     /// outside a wiping container:
     ///
     /// ```
-    /// # #[cfg(all())] {
     /// use straumr_tls::rng::{OsRng, RngCore};
     /// use straumr_tls::tls::Secret32;
     ///
     /// let mut secret = Secret32::zeroed();
     /// OsRng.fill_bytes(secret.as_mut_bytes());
-    /// # }
     /// ```
     pub const fn zeroed() -> Self {
         Self([0u8; 32])

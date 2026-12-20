@@ -34,7 +34,14 @@
 //! is an arithmetic mask (behind the same [`mask_from_bit`] barrier as the
 //! scalar ladder) that selects the permutation index vector of
 //! `vpermq`, whose timing does not depend on the indices.
-
+#![allow(
+    clippy::cast_possible_wrap,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
+#![allow(
+    clippy::cast_sign_loss,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
 // Plain indexed loops on purpose: `core::array::from_fn` / iterator
 // closures are not compiled with the caller's target features, so the
 // intrinsics inside them were emitted out of line (a 12x slowdown).

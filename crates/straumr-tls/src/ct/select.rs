@@ -1,4 +1,12 @@
 //! Constant-time conditional selection.
+#![allow(
+    clippy::cast_possible_wrap,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
+#![allow(
+    clippy::cast_sign_loss,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
 
 use super::Choice;
 
@@ -14,9 +22,9 @@ use super::Choice;
 ///
 /// | call | `choice` true | `choice` false |
 /// | --- | --- | --- |
-/// | `purecrypto` [`conditional_select(a, b, c)`](Self::conditional_select) | `a` | `b` |
+/// | `straumr-tls` [`conditional_select(a, b, c)`](Self::conditional_select) | `a` | `b` |
 /// | `subtle` `conditional_select(a, b, c)` | `b` | `a` |
-/// | `purecrypto` [`conditional_select_b_if_true(a, b, c)`](Self::conditional_select_b_if_true) | `b` | `a` |
+/// | `straumr-tls` [`conditional_select_b_if_true(a, b, c)`](Self::conditional_select_b_if_true) | `b` | `a` |
 ///
 /// Code ported from `subtle` should call
 /// [`conditional_select_b_if_true`](Self::conditional_select_b_if_true), which

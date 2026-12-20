@@ -4,6 +4,10 @@
 //! 5×51-bit limb backend (`ec::curve25519::field::Fe`). The scalar
 //! multiplication is the Montgomery ladder with constant-time conditional
 //! swaps.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use crate::ct::ConstantTimeEq;
 use crate::ec::curve25519::field::Field;
@@ -212,9 +216,14 @@ impl X25519PrivateKey {
     /// type through ephemeral key-share generation; production callers should
     /// pass `OsRng` or an HMAC-DRBG seeded from one.
     pub fn generate<R: RngCore>(rng: &mut R) -> Self {
-        let mut scalar = [0u8; 32];
-        rng.fill_bytes(&mut scalar);
-        X25519PrivateKey { scalar }
+        Self::try_generate(rng).expect("key generation entropy failed")
+    }
+
+    /// Generates a private key or returns the entropy source's error.
+    pub fn try_generate<R: RngCore>(rng: &mut R) -> Result<Self, crate::rng::RngError> {
+        let mut key = Self { scalar: [0; 32] };
+        rng.try_fill_bytes(&mut key.scalar)?;
+        Ok(key)
     }
 
     /// Creates a private key from raw scalar bytes (clamped on use).
@@ -256,11 +265,7 @@ impl X25519PrivateKey {
 
 /// An X25519 public key - the 32-byte u-coordinate sent to a peer.
 ///
-/// A thin newtype over the raw bytes so X25519 keys can participate in the
-/// unified [`key`][crate::key] traits, which pass peer public keys as
-/// `&dyn PublicKey`. The low-level [`X25519PrivateKey::public_key`] and
-/// [`X25519PrivateKey::diffie_hellman`] still take and return raw `[u8; 32]`.
-#[cfg_attr(not(any()), doc = "", doc = "[crate::key]: crate")]
+/// A thin newtype over the raw bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct X25519PublicKey([u8; 32]);
 
@@ -371,12 +376,12 @@ mod tests {
         us[7] = hex32("5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157");
         us[8] = BASE_POINT;
         let mut rng = HmacDrbg::<Sha256>::new(b"x25519-ifma-differential", b"nonce", &[]);
-        for u in us[9..].iter_mut() {
+        for u in &mut us[9..] {
             rng.fill_bytes(u);
         }
         let mut ks = [[0u8; 32]; 24];
         ks[1] = [0xff; 32];
-        for k in ks[2..].iter_mut() {
+        for k in &mut ks[2..] {
             rng.fill_bytes(k);
         }
         for u in &us {
@@ -609,7 +614,7 @@ mod tests {
         cases[2][0] = 7;
         cases[2][31] = 0x80;
         cases[3][31] = 0x40;
-        for c in cases[4..].iter_mut() {
+        for c in &mut cases[4..] {
             for w in c.chunks_mut(8) {
                 w.copy_from_slice(&next().to_le_bytes());
             }

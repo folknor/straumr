@@ -1,39 +1,45 @@
 http-net | https://github.com/jamesgober/http-net
 Commit 63f04e036aa95181cbb883a6850a6fa28b356f05
+License: MIT OR Apache-2.0 (LICENSES/http-net-APACHE, LICENSES/http-net-MIT)
 MIT: Copyright (c) 2026 James Gober
 Apache-2.0: Copyright 2025 James Gober.
-Server engine, response writer, shared HTTP types, and server tests.
-Renamed crate references, removed client code and client-only test cases,
-localized shared grammar, and normalized punctuation for the workspace.
-Changed buffer compaction, polling during an early streamed response, the
-IP-literal and Transfer-Encoding grammars, combined request head limits, and the tests that cover them.
-
-parse-net | https://github.com/jamesgober/parse-net
-Commit 611f4182c624537bb958d5cc060bcdb5f4c9deaf
-MIT: Copyright (c) 2026 James Gober
-Apache-2.0: Copyright (C) 2025 James Gober. [https://jamesgober.com]
-Byte classification, token and OWS helpers, decimal and field validation,
-and civil calendar helpers. Extracted the HTTP subset and adapted it to
-local error types.
+Server tests (tests/upstream_*.rs). Renamed crate references, removed
+client-only test cases, and normalized punctuation for the workspace.
+Changed the tests that cover buffer compaction, polling during an early
+streamed response, the IP-literal and Transfer-Encoding grammars, and
+combined request head limits. The server engine, response writer, and
+shared HTTP types came from http-net too and now live in straumr-http-core,
+whose NOTICE covers them.
 
 serve-net | https://github.com/jamesgober/serve-net
 Commit 295bc9b32eb8894eed7e3e82dbf3bb3b3c4396fb
+License: MIT (LICENSES/serve-net-MIT)
 MIT: Copyright (c) 2026 James Gober
 src/forwarded.rs reverse elements and node parsers, adapted to local
 request fields, trust predicate and strict missing and unknown policy.
 
 web-net | https://github.com/jamesgober/web-net
 Commit e3659862afd9c4b69621d19d595d17713335c32b
+License: MIT (LICENSES/web-net-MIT)
 MIT: Copyright (c) 2026 James Gober
 src/assets.rs segment and device checks, always refuse hidden names.
 
 net-io | https://github.com/jamesgober/net-io
 Commit 577bc8d416921f028c84f0782ca0e3ca533c3dcb
+License: MIT (LICENSES/net-io-MIT)
 MIT: Copyright (c) 2026 James Gober
 src/local.rs socket identity check adapted in src/web/local.rs for Unix listener cleanup.
 
+rama | https://github.com/plabayo/rama
+Commit 37cda2388c71e8a69851e84309f453f3c923f37e
+License: MIT (LICENSES/rama-MIT)
+MIT: Copyright (c) 2022-2026 Glen Henri J. De Cauwsemaecker
+rama-unix/src/server/listener.rs remove_stale_socket and its tests, made
+synchronous in src/web/local.rs as prepare.
+
 compress-lib | https://github.com/jamesgober/compress-lib
 Commit 3e0460b62ac313be6ee8b910ca7cc45f1b4e5267
+License: MIT (LICENSES/compress-lib-MIT)
 MIT: Copyright (c) 2026 James Gober
 src/deflate encoder and Huffman tables, progress and checksum/crc32.
 Extracted the fast streaming encoder, removed dictionary, configuration,

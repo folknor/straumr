@@ -28,7 +28,9 @@ pub struct TlsStream<S> {
     failed: bool,
     /// Bytes taken in since the last application data came out.
     quiet: usize,
-    #[cfg(any(feature = "tokio", feature = "futures-io"))]
+    /// Ciphertext on its way to the transport. It trades places with the
+    /// engine's output buffer on every flush (`Connection::pop_into`), so
+    /// neither is freed and allocated again per record.
     wire: Vec<u8>,
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
     written: usize,
@@ -50,7 +52,6 @@ impl<S> TlsStream<S> {
             closed: false,
             failed: false,
             quiet: 0,
-            #[cfg(any(feature = "tokio", feature = "futures-io"))]
             wire: Vec::new(),
             #[cfg(any(feature = "tokio", feature = "futures-io"))]
             written: 0,
@@ -59,7 +60,9 @@ impl<S> TlsStream<S> {
     fn fill(&mut self) -> io::Result<bool> {
         self.check()?;
         if self.offset == self.plain.len() {
-            self.plain = self.conn.recv().map_err(invalid)?;
+            // The spent buffer goes back to the engine for the next records.
+            self.plain.clear();
+            self.conn.recv_into(&mut self.plain).map_err(invalid)?;
             self.offset = 0;
             if !self.plain.is_empty() {
                 self.quiet = 0;
@@ -204,8 +207,10 @@ impl<S: Read + Write> Write for TlsStream<S> {
         self.check()?;
         // Never resume a connection after losing part of an encrypted record.
         self.failed = true;
-        let wire = self.conn.pop().map_err(invalid)?;
-        self.io.write_all(&wire)?;
+        self.wire.clear();
+        self.conn.pop_into(&mut self.wire).map_err(invalid)?;
+        self.io.write_all(&self.wire)?;
+        self.wire.clear();
         self.io.flush()?;
         self.failed = false;
         Ok(())

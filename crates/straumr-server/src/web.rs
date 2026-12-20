@@ -126,8 +126,13 @@ impl Upgrade {
 }
 
 struct Incoming {
-    /// Absent if the sender runs ahead on its own.
-    demand: Option<async_channel::Sender<()>>,
+    /// Where each emptied packet goes back to the sender, to be filled again,
+    /// so packets alternate between a few buffers instead of being freed here,
+    /// often on another thread than the one that allocated them.
+    back: Option<async_channel::Sender<Vec<u8>>>,
+    /// Whether the sender waits for the emptied packet as its demand for the
+    /// next one. Otherwise it runs ahead on its own and the return may drop.
+    pull: bool,
     data: Receiver,
     pending: bool,
     ended: bool,
@@ -148,10 +153,17 @@ impl AsyncRead for Incoming {
                 return Poll::Ready(Ok(n));
             }
             if !self.pending {
-                if let Some(demand) = &self.demand {
-                    demand
-                        .try_send(())
-                        .map_err(|_| io::ErrorKind::UnexpectedEof)?;
+                let mut spent = std::mem::take(self.current.get_mut());
+                self.current.set_position(0);
+                spent.clear();
+                match &self.back {
+                    Some(back) if self.pull => back
+                        .try_send(spent)
+                        .map_err(|_| io::ErrorKind::UnexpectedEof)?,
+                    Some(back) => {
+                        let _ = back.try_send(spent);
+                    }
+                    None => {}
                 }
                 self.pending = true;
             }
@@ -262,6 +274,8 @@ pub enum Peer {
 }
 #[derive(Clone, Default)]
 pub struct ContextInfo {
+    /// Monotonic time used for handler deadlines, when supplied by the driver.
+    pub clock: Option<fn() -> std::time::Instant>,
     pub peer: Peer,
     pub id: u64,
     /// Which listener the connection came in on, so that each can have its
@@ -649,7 +663,7 @@ impl App {
     }
     fn decorate(&self, mut reply: Reply) -> Reply {
         if self.cors {
-            reply.response = reply.response.permissive_origin().header("vary", "Origin")
+            reply.response = permissive_origin(reply.response).header("vary", "Origin")
         }
         reply
     }
@@ -679,6 +693,18 @@ impl App {
             handler: handler.clone(),
         })
     }
+}
+
+/// `response` open to every origin. A proxied reply may already carry its
+/// own policy, and browsers refuse a final response that names more than one
+/// origin, so that policy is replaced rather than added to.
+fn permissive_origin(response: Response) -> Response {
+    response
+        .without_header("access-control-allow-origin")
+        .without_header("access-control-expose-headers")
+        .without_header("access-control-allow-credentials")
+        .header("access-control-allow-origin", "*")
+        .header("access-control-expose-headers", "*")
 }
 
 /// Decode one raw UTF-8 path capture. A plus sign stays literal. Never

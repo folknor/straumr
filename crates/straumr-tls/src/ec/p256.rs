@@ -5,6 +5,14 @@
 //! `a·R mod p`, converted once at the SEC1 boundary ([`P256::lift_affine`]
 //! / [`P256::to_affine`]) so the point formulas and the precomputed
 //! generator table never convert.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
+#![allow(
+    clippy::cast_sign_loss,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
 
 use super::p256_field as field;
 use super::p256_gtable::{P256_GEN_TABLE, P256_GEN_TOP};
@@ -1023,7 +1031,7 @@ mod tests {
         };
         // base = [B^i]G; entry j of window i is [(2j + 1)·B^i]G.
         let mut base = curve.generator();
-        for window in P256_GEN_TABLE.iter() {
+        for window in &P256_GEN_TABLE {
             let two_base = curve.double(&base);
             let mut acc = base;
             for (j, entry) in window.iter().enumerate() {

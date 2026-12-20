@@ -1,5 +1,7 @@
 #[path = "support/upgrade.rs"]
 mod upgrade;
+#[path = "support/ws_endpoint.rs"]
+mod ws_endpoint;
 
 use std::{future::pending, io};
 use straumr::{
@@ -10,7 +12,7 @@ use tokio::net::TcpListener;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
-    let listener = TcpListener::bind("127.0.0.1:8081").await?;
+    let listener = TcpListener::bind(ws_endpoint::ADDRESS).await?;
     let mut app = App::default();
     upgrade::echo_route(&mut app);
     Server::new(app)

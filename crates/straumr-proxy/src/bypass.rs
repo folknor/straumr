@@ -100,10 +100,8 @@ impl Bypass {
                                 .strip_suffix(name.as_str())
                                 .is_some_and(|front| front.is_empty() || front.ends_with('.'))
                     }
-                    Rule::Glob(pattern) => glob(pattern.as_bytes(), host.as_bytes()),
-                    Rule::AddressGlob(pattern) => {
-                        ip.is_some_and(|a| glob(pattern.as_bytes(), a.to_string().as_bytes()))
-                    }
+                    Rule::Glob(pattern) => glob(pattern, host),
+                    Rule::AddressGlob(pattern) => ip.is_some_and(|a| glob(pattern, &a.to_string())),
                     Rule::Network(network, bits) => {
                         ip.is_some_and(|a| contains(*network, *bits, a))
                     }
@@ -215,26 +213,51 @@ pub(crate) fn contains(network: IpAddr, bits: u8, address: IpAddr) -> bool {
         _ => false,
     }
 }
-/// `*` and `?` wildcards. Backtracks to the last star only.
-pub(crate) fn glob(pattern: &[u8], text: &[u8]) -> bool {
+/// `*` and `?` wildcards, for patterns the operator wrote.
+pub(crate) fn glob(pattern: &str, text: &str) -> bool {
+    let mut steps = u64::MAX;
+    glob_within(pattern, text, &mut steps).unwrap_or(false)
+}
+/// `*` any run of characters and `?` exactly one character, line terminators
+/// included; everything else is literal. Backtracks to the last star only, so
+/// the worst case is len(pattern) x len(text) steps: each step costs one of
+/// `steps`, and None means they ran out. Adapted from rama-pac's `glob_match`
+/// under MIT. See NOTICE.
+pub(crate) fn glob_within(pattern: &str, text: &str, steps: &mut u64) -> Option<bool> {
     let (mut p, mut t) = (0, 0);
-    let mut star = None;
+    // The last star, and how much of the text it has swallowed so far.
+    let mut star: Option<(usize, usize)> = None;
     while t < text.len() {
-        if pattern.get(p) == Some(&b'*') {
-            star = Some((p, t));
-            p += 1;
-        } else if pattern.get(p) == Some(&b'?') || pattern.get(p) == text.get(t) {
-            p += 1;
-            t += 1;
-        } else if let Some((at, from)) = star {
-            star = Some((at, from + 1));
-            p = at + 1;
-            t = from + 1;
-        } else {
-            return false;
+        *steps = steps.checked_sub(1)?;
+        let actual = text[t..].chars().next();
+        match pattern[p..].chars().next() {
+            Some('*') => {
+                star = Some((p, t));
+                p += 1;
+            }
+            Some('?') => {
+                t += actual.map_or(1, char::len_utf8);
+                p += 1;
+            }
+            Some(c) if Some(c) == actual => {
+                t += c.len_utf8();
+                p += c.len_utf8();
+            }
+            _ => {
+                // Let the last star swallow one more character and retry.
+                let Some((at, from)) = star else {
+                    return Some(false);
+                };
+                let Some(swallow) = text[from..].chars().next() else {
+                    return Some(false);
+                };
+                p = at + 1;
+                t = from + swallow.len_utf8();
+                star = Some((at, t));
+            }
         }
     }
-    pattern[p..].iter().all(|b| *b == b'*')
+    Some(pattern[p..].chars().all(|c| c == '*'))
 }
 
 #[cfg(test)]

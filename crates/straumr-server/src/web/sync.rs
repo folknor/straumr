@@ -10,8 +10,9 @@ use futures_lite::{future::block_on, io::Cursor};
 use std::{
     io::{self, Read, Write},
     sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -61,6 +62,68 @@ impl Workers {
     }
 }
 
+/// How long a pooled thread waits for its next job before it ends.
+const LINGER: Duration = Duration::from_secs(10);
+type Job = Box<dyn FnOnce() + Send>;
+/// A pooled thread waiting for a job, newest last.
+struct Idle {
+    id: u64,
+    tx: mpsc::SyncSender<Job>,
+}
+static IDLE: Mutex<Vec<Idle>> = Mutex::new(Vec::new());
+static THREADS: AtomicU64 = AtomicU64::new(0);
+fn idle() -> MutexGuard<'static, Vec<Idle>> {
+    IDLE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Run `job` on a pooled thread, starting one only when none is idle. The
+/// limits stay with the callers' permits; the pool only keeps threads, so a
+/// call costs no thread spawn and runs where the allocator's thread cache is
+/// already warm. The newest idle thread is taken first, and one left idle for
+/// [`LINGER`] ends.
+fn spawn(job: Job) -> io::Result<()> {
+    let mut job = job;
+    loop {
+        let next = idle().pop();
+        let Some(next) = next else { break };
+        match next.tx.send(job) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::SendError(back)) => job = back,
+        }
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    tx.send(job).map_err(|_| io::Error::other("pool channel"))?;
+    let id = THREADS.fetch_add(1, Ordering::Relaxed);
+    std::thread::Builder::new()
+        .name("straumr-sync".into())
+        .spawn(move || work(id, &tx, &rx))
+        .map(drop)
+}
+/// A panicking job ends its thread, which was in no idle list at the time.
+fn work(id: u64, tx: &mpsc::SyncSender<Job>, rx: &mpsc::Receiver<Job>) {
+    let Ok(mut job) = rx.recv() else { return };
+    loop {
+        job();
+        idle().push(Idle { id, tx: tx.clone() });
+        job = match rx.recv_timeout(LINGER) {
+            Ok(job) => job,
+            Err(_) => {
+                let mut list = idle();
+                if let Some(at) = list.iter().position(|i| i.id == id) {
+                    list.swap_remove(at);
+                    return;
+                }
+                drop(list);
+                // Taken from the list just now: its job is on the way.
+                match rx.recv() {
+                    Ok(job) => job,
+                    Err(_) => return,
+                }
+            }
+        };
+    }
+}
+
 /// A worker keeps its permit until the call returns, even if nobody waits.
 fn launch(
     permit: Option<Permit>,
@@ -73,7 +136,7 @@ fn launch(
         // Async handlers inside a synchronous layer still need their runtime.
         #[cfg(feature = "tokio")]
         let runtime = tokio::runtime::Handle::try_current().ok();
-        let _ = std::thread::Builder::new().spawn(move || {
+        let _ = spawn(Box::new(move || {
             #[cfg(feature = "tokio")]
             let _entered = runtime.as_ref().map(|r| r.enter());
             if !tx.is_closed() {
@@ -82,7 +145,7 @@ fn launch(
                 drop(permit);
                 let _ = tx.try_send(reply);
             }
-        });
+        }));
     }
     Box::pin(async move {
         rx.recv()
@@ -217,9 +280,10 @@ impl ContextInfo {
         if let Some(stop) = &self.stop {
             return stop.wait(timeout);
         }
-        let start = Instant::now();
+        let clock = self.clock.unwrap_or(Instant::now);
+        let start = clock();
         while !self.stopping() {
-            let left = timeout.saturating_sub(start.elapsed());
+            let left = timeout.saturating_sub(clock().saturating_duration_since(start));
             if left.is_zero() {
                 return false;
             }
@@ -253,6 +317,9 @@ impl BlockingBody {
 
 struct PipeWriter {
     tx: async_channel::Sender<Packet>,
+    /// Blocks the reader has emptied, to be filled again here: a block
+    /// goes round between the two sides instead of being freed by the reader.
+    back: async_channel::Receiver<Vec<u8>>,
     buf: Vec<u8>,
 }
 impl Write for PipeWriter {
@@ -269,27 +336,35 @@ impl Write for PipeWriter {
         if self.buf.is_empty() {
             return Ok(());
         }
+        let next = self
+            .back
+            .try_recv()
+            .unwrap_or_else(|_| Vec::with_capacity(BLOCK));
         self.tx
-            .send_blocking(Ok(std::mem::take(&mut self.buf)))
+            .send_blocking(Ok(std::mem::replace(&mut self.buf, next)))
             .map_err(|_| io::ErrorKind::BrokenPipe.into())
     }
 }
-/// Run a producer on its own thread, one block ahead of the reader.
+/// Run a producer on a pooled thread, one block ahead of the reader.
 pub(super) fn pipe(producer: Producer) -> Reader {
     let (tx, rx) = async_channel::bounded(1);
-    let spawned = std::thread::Builder::new().spawn(move || {
+    // Room for every block in flight, so a spent one is never dropped.
+    let (back_tx, back) = async_channel::bounded(3);
+    let spawned = spawn(Box::new(move || {
         let mut out = PipeWriter {
             tx,
-            buf: Vec::new(),
+            back,
+            buf: Vec::with_capacity(BLOCK),
         };
         // Only this last packet makes a clean end. A panic leaves it out.
         let end = producer(&mut out).and_then(|()| out.flush());
         let _ = out.tx.send_blocking(end.map(|()| Vec::new()));
-    });
+    }));
     // Without a thread the sender is gone, and the reader fails.
     drop(spawned);
     Box::new(Incoming {
-        demand: None,
+        back: Some(back_tx),
+        pull: false,
         data: Box::pin(rx),
         pending: false,
         ended: false,

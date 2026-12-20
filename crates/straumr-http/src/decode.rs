@@ -8,23 +8,40 @@ use std::{
     task::{Context, Poll, ready},
 };
 
+/// The one coding to undo, or None to hand the body over as it came. Every
+/// field and every list element counts alike (RFC 9110 section 8.4), and
+/// `identity` is no coding. A body with more than one coding, one this
+/// client does not know, or a field it cannot read is passed on undecoded
+/// with its headers intact, so the caller sees what happened instead of
+/// losing the response; `x-gzip` is `gzip` (RFC 9110 section 8.4.1.3).
+fn coding(headers: &HeaderMap) -> Option<&'static str> {
+    let mut found = None;
+    for value in headers.get_all(CONTENT_ENCODING) {
+        for token in value.to_str().ok()?.split(',').map(str::trim) {
+            let known = match token.to_ascii_lowercase().as_str() {
+                "" | "identity" => continue,
+                "gzip" | "x-gzip" => "gzip",
+                "br" => "br",
+                "zstd" => "zstd",
+                _ => return None,
+            };
+            if found.replace(known).is_some() {
+                return None;
+            }
+        }
+    }
+    found
+}
+
 pub fn reader(headers: &mut HeaderMap, source: Reader) -> Result<Reader> {
-    let mut values = headers.get_all(CONTENT_ENCODING).iter();
-    let Some(v) = values.next() else {
+    if !headers.contains_key(CONTENT_ENCODING) {
+        return Ok(source);
+    }
+    let Some(coding) = coding(headers) else {
         return Ok(source);
     };
-    if values.next().is_some() {
-        return Err(Error::Decode);
-    }
     let input = BufReader::new(source);
-    let decoded: Reader = match v
-        .to_str()
-        .map_err(|_| Error::Decode)?
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "identity" => return Ok(input.into_inner()),
+    let decoded: Reader = match coding {
         "gzip" => {
             let mut gzip = GzipDecoder::new(input);
             gzip.multiple_members(true);
@@ -43,7 +60,7 @@ pub fn reader(headers: &mut HeaderMap, source: Reader) -> Result<Reader> {
                 finished: false,
             })
         }
-        _ => return Err(Error::Decode),
+        _ => return Ok(input.into_inner()),
     };
     headers.remove(CONTENT_LENGTH);
     headers.remove(CONTENT_ENCODING);
@@ -75,6 +92,7 @@ impl AsyncRead for Brotli {
         let n = ready!(Pin::new(&mut self.0).poll_read(cx, out))?;
         // Decoder EOF cannot hide a missing HTTP terminator or trailing data.
         if n == 0 && !ready!(Pin::new(self.0.get_mut()).poll_fill_buf(cx))?.is_empty() {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDecodeRejected);
             return Poll::Ready(Err(io::Error::other(Error::Decode)));
         }
         Poll::Ready(Ok(n))
@@ -96,6 +114,7 @@ impl AsyncRead for Zstd {
         loop {
             if s.finished {
                 if !ready!(Pin::new(&mut s.input).poll_fill_buf(cx))?.is_empty() {
+                    straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDecodeRejected);
                     return Poll::Ready(Err(io::Error::other(Error::Decode)));
                 }
                 return Poll::Ready(Ok(0));
@@ -116,6 +135,7 @@ impl AsyncRead for Zstd {
             s.flush = p.status == DecoderStatus::NeedsOutput;
             s.finished = p.status == DecoderStatus::Finished;
             if p.consumed == 0 && p.produced == 0 && !s.finished && flushing == s.flush {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDecodeRejected);
                 return Poll::Ready(Err(io::Error::other(Error::Decode)));
             }
             if p.produced > 0 {
@@ -167,6 +187,52 @@ mod tests {
     use super::*;
     use futures_lite::{AsyncReadExt, future::block_on, io::Cursor};
     use proptest::prelude::*;
+
+    fn map(fields: &[&'static str]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(CONTENT_LENGTH, HeaderValue::from_static("5"));
+        for f in fields {
+            h.append(CONTENT_ENCODING, HeaderValue::from_static(f));
+        }
+        h
+    }
+    #[test]
+    fn which_coding_is_undone() {
+        for (fields, expected) in [
+            (&["gzip"][..], Some("gzip")),
+            (&["X-GZIP"], Some("gzip")),
+            (&[" br "], Some("br")),
+            (&["zstd"], Some("zstd")),
+            (&["identity, gzip"], Some("gzip")),
+            (&["gzip,"], Some("gzip")),
+            (&["identity"], None),
+            (&["gzip, br"], None),
+            (&["gzip", "br"], None),
+            (&["gzip", "gzip"], None),
+            (&["deflate"], None),
+            (&["compress"], None),
+            (&["gzip;q=1"], None),
+        ] {
+            assert_eq!(coding(&map(fields)), expected, "{fields:?}");
+        }
+    }
+    #[test]
+    fn stacked_and_unknown_codings_pass_through() {
+        for fields in [&["gzip, br"][..], &["gzip", "br"], &["x-unknown"]] {
+            let mut h = map(fields);
+            let before = h.clone();
+            let source: Reader = Box::new(Cursor::new(b"\x00raw\xff".to_vec()));
+            let mut out = Vec::new();
+            block_on(reader(&mut h, source).unwrap().read_to_end(&mut out)).unwrap();
+            assert_eq!(out, b"\x00raw\xff", "{fields:?}");
+            assert_eq!(h, before, "{fields:?}");
+        }
+        // A known coding is undone and its headers go.
+        let mut h = map(&["x-gzip"]);
+        let source: Reader = Box::new(Cursor::new(Vec::new()));
+        let _ = reader(&mut h, source).unwrap();
+        assert!(!h.contains_key(CONTENT_ENCODING) && !h.contains_key(CONTENT_LENGTH));
+    }
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
         #[test]

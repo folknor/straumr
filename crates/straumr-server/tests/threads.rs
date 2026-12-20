@@ -163,7 +163,9 @@ fn several_listeners_share_one_server() {
     let other = second.local_addr().unwrap();
     let server = Server::new(app).tcp(second);
     #[cfg(unix)]
-    let path = format!("threads-{}.sock", std::process::id());
+    let scratch = straumr_test_support::Scratch::new("threads");
+    #[cfg(unix)]
+    let path = scratch.path().join("s.sock");
     #[cfg(unix)]
     let server = server.bind_unix(&path).unwrap();
     // Listeners count from zero in the order they were added, and

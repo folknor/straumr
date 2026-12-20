@@ -1,14 +1,16 @@
 //! Options and results of the operations.
 
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result, sanitize_line};
 use crate::wire::Attrs;
 
 /// Limits that hold for a whole session.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct SessionOptions {
+    /// Monotonic time used for connection and I/O deadlines.
+    pub clock: fn() -> Instant,
     /// Time allowed from the call until the session can be used. It covers
     /// the network connection, the key exchange and the login. Starting the
     /// process counts too but cannot be interrupted.
@@ -26,9 +28,23 @@ pub struct SessionOptions {
     pub max_entries: usize,
 }
 
+impl PartialEq for SessionOptions {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::fn_addr_eq(self.clock, other.clock)
+            && self.connect_timeout == other.connect_timeout
+            && self.idle_timeout == other.idle_timeout
+            && self.chunk_size == other.chunk_size
+            && self.window == other.window
+            && self.max_entries == other.max_entries
+    }
+}
+
+impl Eq for SessionOptions {}
+
 impl Default for SessionOptions {
     fn default() -> Self {
         Self {
+            clock: Instant::now,
             connect_timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(60),
             chunk_size: 32 * 1024,

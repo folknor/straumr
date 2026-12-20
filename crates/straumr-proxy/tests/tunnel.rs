@@ -196,7 +196,7 @@ fn failover() {
     assert_eq!(count.load(SeqCst), 1);
     assert!(matches!(
         through(&[&down]).connect_blocking(&at(origin)),
-        Err(Error::Dial(_))
+        Err(Error::ProxyDial(_))
     ));
     // Any answer ends the search, even where a direct route is next.
     for reply in [
@@ -404,6 +404,7 @@ fn tls_traffic_without_data_comes_to_an_end() {
     assert!(start.elapsed() < Duration::from_secs(12));
 }
 #[test]
+#[ignore = "reads the host desktop proxy settings"]
 fn this_machine_can_be_read() {
     straumr_proxy::SystemSettings::read(Duration::from_secs(5)).unwrap();
 }

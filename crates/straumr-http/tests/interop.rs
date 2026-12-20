@@ -1,8 +1,8 @@
-#![cfg(feature = "client")]
+#![cfg(feature = "high-level-client")]
 use serde_json::Value;
 use std::{
     io::{BufRead, BufReader, Cursor},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     time::Duration,
 };
 use straumr_http::*;
@@ -20,8 +20,8 @@ impl Drop for Peer {
 }
 impl Peer {
     fn new(protocol: Protocol) -> Self {
-        let mut child = Command::new("node")
-            .arg("tests/peer.js")
+        let mut child = straumr_test_support::require_peer("node")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/peer.js"))
             .arg(if protocol == Protocol::Http2 {
                 "h2"
             } else {
@@ -57,7 +57,7 @@ impl Peer {
     }
 }
 fn both(f: impl Fn(&Peer)) {
-    if Command::new("node").arg("--version").output().is_err() {
+    if !straumr_test_support::has_peer("node") {
         eprintln!("Node unavailable");
         return;
     }
@@ -159,7 +159,7 @@ fn interop_compression() {
 }
 #[test]
 fn interop_pool_race_keepalive() {
-    if Command::new("node").arg("--version").output().is_err() {
+    if !straumr_test_support::has_peer("node") {
         return;
     }
     let p = Peer::new(Protocol::Http2);
@@ -288,9 +288,7 @@ fn interop_public_https() {
 
 #[test]
 fn interop_curl_and_node() {
-    if Command::new("node").arg("--version").output().is_err()
-        || Command::new("curl").arg("--version").output().is_err()
-    {
+    if !straumr_test_support::has_peer("node") || !straumr_test_support::has_peer("curl") {
         return;
     }
     for (protocol, option) in [
@@ -298,7 +296,7 @@ fn interop_curl_and_node() {
         (Protocol::Http2, "--http2-prior-knowledge"),
     ] {
         let peer = Peer::new(protocol);
-        let output = Command::new("curl")
+        let output = straumr_test_support::require_peer("curl")
             .args([
                 "-q",
                 "--noproxy",
@@ -328,7 +326,7 @@ fn interop_node_https() {
         tls::RootCertStore,
         x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
     };
-    if Command::new("node").arg("--version").output().is_err() {
+    if !straumr_test_support::has_peer("node") {
         return;
     }
     let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut OsRng);
@@ -347,7 +345,7 @@ fn interop_node_https() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert.to_der().to_vec()).unwrap();
     for protocol in [Protocol::Http1, Protocol::Http2] {
-        let mut child = Command::new("node")
+        let mut child = straumr_test_support::require_peer("node")
             .args([
                 "-e",
                 r#"

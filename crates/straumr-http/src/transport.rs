@@ -35,6 +35,11 @@ pub trait ForwardProxy: Send {
     /// The `Proxy-Authorization` value for a request with this method and
     /// absolute-form target. Digest answers each request on its own.
     fn authorization(&self, method: &str, uri: &str) -> Option<HeaderValue>;
+
+    /// Builds credentials or reports a local failure before sending the request.
+    fn try_authorization(&self, method: &str, uri: &str) -> Result<Option<HeaderValue>> {
+        Ok(self.authorization(method, uri))
+    }
     fn before_write(&mut self) -> Result<()>;
     /// `challenges` are the response's `Proxy-Authenticate` values.
     fn response(&mut self, status: StatusCode, challenges: &[&[u8]]) -> Result<()>;
@@ -171,13 +176,13 @@ impl Target {
             _ => return Err(io::ErrorKind::InvalidInput.into()),
         }
         let offer: &[&[u8]] = match self.protocol {
-            Protocol::Http1 => &[b"http/1.1"],
-            Protocol::Http2 => &[b"h2", b"http/1.1"],
+            Protocol::Http1 => &[straumr_tls::ALPN_HTTP_11],
+            Protocol::Http2 => &[b"h2", straumr_tls::ALPN_HTTP_11],
         };
         let tls = policy.connect(io, self.host(), offer).await?;
         let protocol = match tls.protocol() {
             Some(b"h2") => Protocol::Http2,
-            Some(b"http/1.1") | None => Protocol::Http1,
+            Some(straumr_tls::ALPN_HTTP_11) | None => Protocol::Http1,
             _ => return Err(io::ErrorKind::InvalidData.into()),
         };
         Ok(Transport::origin(tls, protocol))

@@ -4,6 +4,10 @@
 //! column-major order (`state[4*col + row]`), matching FIPS-197. All
 //! transforms are branchless and table-free, so encryption time does not
 //! depend on key or data values.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 pub(crate) mod gf;
 

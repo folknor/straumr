@@ -3,7 +3,7 @@
 use super::{Pac, Source, parse_pac_result, wpad};
 use crate::{
     Error, Resolver, Result, Target,
-    bypass::{contains, glob},
+    bypass::{contains, glob_within},
 };
 use boa_engine::{
     Context, JsArgs, JsError, JsResult, JsString, JsValue, NativeFunction, Source as Code,
@@ -105,14 +105,16 @@ fn start(text: Arc<str>, timeout: Duration) -> Result<Sender<Question>> {
     thread::Builder::new()
         .name("straumr-pac".into())
         .stack_size(16 << 20)
-        .spawn(move || work(&text, &ready_tx, &rx))
+        .spawn(move || work(&text, timeout, &ready_tx, &rx))
         .map_err(Error::Io)?;
     ready
         .recv_timeout(timeout)
         .map_err(|_| Error::Pac("the script takes too long to load"))??;
     Ok(tx)
 }
-fn work(text: &str, ready: &Sender<Result<()>>, questions: &Receiver<Question>) {
+fn work(text: &str, timeout: Duration, ready: &Sender<Result<()>>, questions: &Receiver<Question>) {
+    // Top-level code may call the host functions too.
+    arm(timeout);
     let mut context = match load(text) {
         Ok(context) => context,
         Err(_) => {
@@ -122,6 +124,7 @@ fn work(text: &str, ready: &Sender<Result<()>>, questions: &Receiver<Question>) 
     };
     let _ = ready.send(Ok(()));
     while let Ok(q) = questions.recv() {
+        arm(timeout);
         // What a script throws can quote the URL, so it is not passed on.
         let answer = ask(&mut context, &q.url, &q.host)
             .map_err(|_| Error::Pac("the script failed"))
@@ -177,19 +180,19 @@ fn joined(list: &[IpAddr]) -> JsResult<JsValue> {
 }
 const FUNCTIONS: &[(&str, usize, Function)] = &[
     ("dnsResolve", 1, |_, a, c| {
-        match resolve(&arg(a, 0, c)?).iter().find(|a| a.is_ipv4()) {
+        match resolve(&arg(a, 0, c)?)?.iter().find(|a| a.is_ipv4()) {
             Some(ip) => string(&ip.to_string()),
             None => Ok(JsValue::null()),
         }
     }),
     ("dnsResolveEx", 1, |_, a, c| {
-        joined(&resolve(&arg(a, 0, c)?))
+        joined(&resolve(&arg(a, 0, c)?)?)
     }),
     ("isResolvable", 1, |_, a, c| {
-        Ok(resolve(&arg(a, 0, c)?).iter().any(IpAddr::is_ipv4).into())
+        Ok(resolve(&arg(a, 0, c)?)?.iter().any(IpAddr::is_ipv4).into())
     }),
     ("isResolvableEx", 1, |_, a, c| {
-        Ok((!resolve(&arg(a, 0, c)?).is_empty()).into())
+        Ok((!resolve(&arg(a, 0, c)?)?.is_empty()).into())
     }),
     ("myIpAddress", 0, |_, _, _| {
         string(
@@ -204,18 +207,18 @@ const FUNCTIONS: &[(&str, usize, Function)] = &[
     }),
     ("isInNet", 3, |_, a, c| {
         let (host, net, mask) = (arg(a, 0, c)?, arg(a, 1, c)?, arg(a, 2, c)?);
-        let (Ok(net), Ok(mask)) = (net.parse::<Ipv4Addr>(), mask.parse::<Ipv4Addr>()) else {
+        let (Some(net), Some(mask)) = (reference_ipv4(&net), reference_ipv4(&mask)) else {
             return Ok(false.into());
         };
         let within = |ip: &IpAddr| match ip {
             IpAddr::V4(ip) => (ip.to_bits() ^ net.to_bits()) & mask.to_bits() == 0,
             IpAddr::V6(_) => false,
         };
-        Ok(resolve(&host)
-            .iter()
-            .find(|a| a.is_ipv4())
-            .is_some_and(within)
-            .into())
+        let host = match reference_ipv4(&host) {
+            Some(ip) => vec![IpAddr::V4(ip)],
+            None => resolve(&host)?,
+        };
+        Ok(host.iter().find(|a| a.is_ipv4()).is_some_and(within).into())
     }),
     ("isInNetEx", 2, |_, a, c| {
         let (ip, prefix) = (arg(a, 0, c)?, arg(a, 1, c)?);
@@ -224,8 +227,15 @@ const FUNCTIONS: &[(&str, usize, Function)] = &[
             let max = if net.is_ipv4() { 32 } else { 128 };
             (bits <= max).then_some((ip.parse().ok()?, net, bits))
         });
+        // As browsers, an address and a prefix of the other family compare
+        // through the IPv4-mapped form.
+        let within = |ip: IpAddr, net: IpAddr, bits: u8| match (ip, net) {
+            (IpAddr::V4(v4), IpAddr::V6(_)) => contains(net, bits, v4.to_ipv6_mapped().into()),
+            (IpAddr::V6(_), IpAddr::V4(_)) => contains(net, bits, ip.to_canonical()),
+            _ => contains(net, bits, ip),
+        };
         Ok(parsed
-            .is_some_and(|(ip, net, bits)| contains(net, bits, ip))
+            .is_some_and(|(ip, net, bits)| within(ip, net, bits))
             .into())
     }),
     ("sortIpAddressList", 1, |_, a, c| {
@@ -244,11 +254,18 @@ const FUNCTIONS: &[(&str, usize, Function)] = &[
         joined(&list)
     }),
     ("getClientVersion", 0, |_, _, _| string("1.0")),
+    // Every character but `*` and `?` is literal, where browsers turn the
+    // pattern into a regex and leave the other metacharacters live. That is
+    // on purpose: an unparenthesised `|` there anchors only one branch, so a
+    // client can pick its own URL into a rule. See research/ledger.md.
     ("shExpMatch", 2, |_, a, c| {
-        Ok(glob(arg(a, 1, c)?.as_bytes(), arg(a, 0, c)?.as_bytes()).into())
+        let (text, pattern) = (arg(a, 0, c)?, arg(a, 1, c)?);
+        Ok(spend(|b| glob_within(&pattern, &text, &mut b.steps))?.into())
     }),
     ("isPlainHostName", 1, |_, a, c| {
-        Ok((!arg(a, 0, c)?.contains(['.', ':'])).into())
+        // As Chromium: an address literal is not plain, but `[::1]` is.
+        let host = arg(a, 0, c)?;
+        Ok((!host.contains('.') && host.parse::<IpAddr>().is_err()).into())
     }),
     ("dnsDomainIs", 2, |_, a, c| {
         let (host, domain) = (arg(a, 0, c)?, arg(a, 1, c)?);
@@ -257,37 +274,155 @@ const FUNCTIONS: &[(&str, usize, Function)] = &[
             .ends_with(&domain.to_ascii_lowercase())
             .into())
     }),
+    // The reference is `host == hostdom || hostdom.startsWith(host + ".")`, so
+    // a partly qualified host matches too.
     ("localHostOrDomainIs", 2, |_, a, c| {
         let (host, full) = (arg(a, 0, c)?, arg(a, 1, c)?);
-        Ok((host == full || !host.contains('.') && full.split('.').next() == Some(&host)).into())
+        let (h, f) = (host.as_bytes(), full.as_bytes());
+        Ok((h.eq_ignore_ascii_case(f)
+            || f.len() > h.len() && f[h.len()] == b'.' && f[..h.len()].eq_ignore_ascii_case(h))
+        .into())
+    }),
+    ("isValidIpAddress", 1, |_, a, c| {
+        Ok(reference_ipv4(&arg(a, 0, c)?).is_some().into())
     }),
     ("dnsDomainLevels", 1, |_, a, c| {
         Ok((arg(a, 0, c)?.matches('.').count() as f64).into())
     }),
     ("convert_addr", 1, |_, a, c| {
-        Ok(arg(a, 0, c)?
-            .parse::<Ipv4Addr>()
-            .map_or(0.0, |ip| f64::from(ip.to_bits()))
-            .into())
+        Ok(convert_addr(&arg(a, 0, c)?).into())
     }),
     ("alert", 1, |_, _, _| Ok(JsValue::undefined())),
 ];
 
+/// What one call may spend in the host functions. Boa's loop and recursion
+/// limits count bytecode, and the caller's timeout only stops waiting, so
+/// native work has to bound itself or it keeps the worker thread busy after
+/// the caller has gone on. Running out throws instead of answering false: a
+/// false would let a client pad its own URL until a rule stops matching.
+/// Adapted from rama-pac's per-evaluation budget under MIT. See NOTICE.
+#[derive(Clone, Copy)]
+struct Budget {
+    /// Glob comparisons, across every `shExpMatch` of the call. Far above
+    /// what a real rule set spends, which is thousands.
+    steps: u64,
+    /// Names sent to the resolver. Repeats are answered from `NAMES`.
+    lookups: u32,
+    /// After this no host function does any more work.
+    until: Instant,
+}
+const MAX_GLOB_STEPS: u64 = 50_000_000;
+const MAX_LOOKUPS: u32 = 32;
 thread_local! {
     /// Of the one script that runs on this thread.
     static NAMES: RefCell<HashMap<String, (Instant, Vec<IpAddr>)>> = RefCell::default();
+    static BUDGET: std::cell::Cell<Option<Budget>> = const { std::cell::Cell::new(None) };
+}
+/// A fresh budget for the call about to run.
+fn arm(timeout: Duration) {
+    let now = Instant::now();
+    BUDGET.set(Some(Budget {
+        steps: MAX_GLOB_STEPS,
+        lookups: MAX_LOOKUPS,
+        until: now.checked_add(timeout).unwrap_or(now),
+    }));
+}
+/// Run `work` against this call's budget; None from it means spent.
+fn spend<T>(work: impl FnOnce(&mut Budget) -> Option<T>) -> JsResult<T> {
+    let exhausted = || -> JsError {
+        boa_engine::JsNativeError::range()
+            .with_message("the host function budget of this call is spent")
+            .into()
+    };
+    let mut budget = BUDGET.get().ok_or_else(exhausted)?;
+    if Instant::now() >= budget.until {
+        return Err(exhausted());
+    }
+    let out = work(&mut budget);
+    BUDGET.set(Some(budget));
+    out.ok_or_else(exhausted)
+}
+/// The PAC reference's dotted quad: four groups of one to three digits, each
+/// at most 255. Leading zeros are decimal, which `Ipv4Addr` refuses.
+fn reference_ipv4(text: &str) -> Option<Ipv4Addr> {
+    let mut octets = [0u8; 4];
+    let mut groups = text.split('.');
+    for octet in &mut octets {
+        let group = groups.next()?;
+        if group.is_empty() || group.len() > 3 || !group.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *octet = group.parse().ok()?;
+    }
+    groups.next().is_none().then_some(Ipv4Addr::from(octets))
+}
+/// The reference computes this with JS bitwise operators: each group is
+/// coerced to a number (one that is not contributes 0) and the result is a
+/// signed int32, so `255.255.255.255` is -1. Adapted from rama-pac under MIT.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the operand is finite and reduced to 0..2^32 first, as JS ToUint32 does"
+)]
+fn convert_addr(text: &str) -> f64 {
+    let mut groups = text.split('.');
+    let mut bits = 0u32;
+    for shift in [24u32, 16, 8, 0] {
+        let octet = groups
+            .next()
+            .and_then(js_number)
+            .filter(|n| n.is_finite())
+            .map_or(0, |n| (n.trunc().rem_euclid(4_294_967_296.0) as u32) & 0xff);
+        bits |= octet << shift;
+    }
+    f64::from(bits.cast_signed())
+}
+/// A group as JS `Number()` reads it, or None for NaN.
+fn js_number(group: &str) -> Option<f64> {
+    let group = group.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if group.is_empty() {
+        return Some(0.0);
+    }
+    let radix = |prefix: &str, radix: u32| {
+        group
+            .strip_prefix(prefix)
+            .or_else(|| group.strip_prefix(&prefix.to_ascii_uppercase()))
+            .map(|digits| u64::from_str_radix(digits, radix).ok().map(|v| v as f64))
+    };
+    if let Some(n) = radix("0x", 16)
+        .or_else(|| radix("0o", 8))
+        .or_else(|| radix("0b", 2))
+    {
+        return n;
+    }
+    // Rust accepts spellings JS does not, such as "inf" and "nan".
+    if group
+        .bytes()
+        .any(|b| b.is_ascii_alphabetic() && !matches!(b, b'e' | b'E'))
+        && !group.trim_start_matches(['+', '-']).starts_with("Infinity")
+    {
+        return None;
+    }
+    group.parse().ok()
 }
 /// The system resolver has no time limit, so it runs on a thread that may be
 /// left behind.
-fn resolve(host: &str) -> Vec<IpAddr> {
+fn resolve(host: &str) -> JsResult<Vec<IpAddr>> {
     if let Ok(ip) = host.parse() {
-        return vec![ip];
+        return Ok(vec![ip]);
     }
-    NAMES.with_borrow_mut(|names| {
+    let cached = NAMES.with_borrow_mut(|names| {
         names.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(30));
-        if let Some((_, list)) = names.get(host) {
-            return list.clone();
-        }
+        names.get(host).map(|(_, list)| list.clone())
+    });
+    if let Some(list) = cached {
+        return Ok(list);
+    }
+    spend(|b| {
+        b.lookups = b.lookups.checked_sub(1)?;
+        Some(())
+    })?;
+    Ok(NAMES.with_borrow_mut(|names| {
         if names.len() >= 256 {
             return Vec::new();
         }
@@ -305,7 +440,7 @@ fn resolve(host: &str) -> Vec<IpAddr> {
             .unwrap_or_default();
         names.insert(host.into(), (Instant::now(), list.clone()));
         list
-    })
+    }))
 }
 /// The source address of the default route. Connecting a UDP socket only
 /// asks the routing table and sends nothing.
@@ -407,8 +542,10 @@ fn fetch(location: &str, timeout: Duration) -> std::result::Result<Option<Vec<u8
     let connector = crate::ProxyConnector::new(Resolver::direct())
         .with_timeout(timeout)
         .on_failure(move |_, e| {
-            *seen.lock().unwrap_or_else(|e| e.into_inner()) =
-                matches!(e, Error::Dial(_) | Error::Timeout);
+            *seen.lock().unwrap_or_else(|e| e.into_inner()) = matches!(
+                e,
+                Error::Dial(_) | Error::OriginDial(_) | Error::ProxyDial(_) | Error::Timeout
+            );
         });
     let client = BlockingClient::new(Config {
         connector: Arc::new(HttpConnector::new(connector)),
@@ -466,6 +603,26 @@ mod tests {
                 "::1;10.0.0.9;10.0.0.10",
             ),
             ("convert_addr('1.2.3.4')", "16909060"),
+            // Signed int32, and a group that is not a number is 0.
+            ("convert_addr('255.255.255.255')", "-1"),
+            ("convert_addr('1.x.3.4')", "16777988"),
+            ("convert_addr('0x10.0.0.1')", "268435457"),
+            ("localHostOrDomainIs('www.x', 'www.x.y')", "true"),
+            ("localHostOrDomainIs('ww', 'www.x')", "false"),
+            ("localHostOrDomainIs('WWW', 'www.x')", "true"),
+            ("isValidIpAddress('010.001.002.003')", "true"),
+            ("isValidIpAddress('256.1.2.3')", "false"),
+            ("isValidIpAddress('1.2.3')", "false"),
+            ("isValidIpAddress('1.2.3.4.5')", "false"),
+            ("isValidIpAddress('::1')", "false"),
+            ("isInNet('010.1.2.3', '10.1.0.0', '255.255.0.0')", "true"),
+            // `?` is one character, not one byte, and nothing else is special.
+            ("shExpMatch('bücher.de', 'b?cher.de')", "true"),
+            ("shExpMatch('bü', 'b??')", "false"),
+            ("shExpMatch('vpn7.corp', 'vpn[0-9].corp')", "false"),
+            ("shExpMatch('a.corp', 'a.corp|b.corp')", "false"),
+            ("shExpMatch('foo5.jpg', '*o?.jpg')", "true"),
+            ("shExpMatch('foo.jpg', '.jpg')", "false"),
             ("dnsResolve('192.0.2.7')", "192.0.2.7"),
             ("dnsResolve('name.invalid') === null", "true"),
             ("isResolvable('192.0.2.7')", "true"),
@@ -508,6 +665,38 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(3));
         let deep = "function f() { return f(); } return f();";
         assert!(run(deep, "http://a.x/").is_err());
+    }
+    #[test]
+    fn host_function_budget() {
+        arm(Duration::from_secs(5));
+        // Address literals and cached names cost no lookup.
+        BUDGET.set(BUDGET.get().map(|b| Budget { lookups: 0, ..b }));
+        assert_eq!(
+            resolve("192.0.2.1").unwrap(),
+            [IpAddr::from([192, 0, 2, 1])]
+        );
+        NAMES.with_borrow_mut(|n| n.insert("cached.x".into(), (Instant::now(), Vec::new())));
+        assert!(resolve("cached.x").unwrap().is_empty());
+        // A spent budget throws before asking the resolver.
+        assert!(resolve("never.asked.invalid").is_err());
+        arm(Duration::from_secs(5));
+        let ok = spend(|b| glob_within("*", &"a".repeat(1000), &mut b.steps)).unwrap();
+        assert!(ok);
+        // One step for the star and one per character it swallows.
+        assert_eq!(BUDGET.get().unwrap().steps, MAX_GLOB_STEPS - 1001);
+        // Past the deadline no host function works.
+        arm(Duration::ZERO);
+        assert!(spend(|_| Some(())).is_err());
+    }
+    #[test]
+    fn a_pathological_glob_throws_promptly() {
+        // Hours of native work unbounded. Running out is an error, never
+        // false, so padding a URL cannot turn a rule off.
+        let body = "var t = 'a'.repeat(7000000), p = '*' + 'a'.repeat(900000) + 'b';
+            return shExpMatch(t, p) ? 'PROXY a:1' : 'DIRECT';";
+        let start = Instant::now();
+        assert!(run(body, "http://a.x/").is_err());
+        assert!(start.elapsed() < Duration::from_secs(4));
     }
     #[test]
     fn limits_are_per_call() {

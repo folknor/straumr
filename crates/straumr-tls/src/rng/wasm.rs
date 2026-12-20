@@ -2,12 +2,9 @@
 //!
 //! `wasm32` has no ambient operating-system CSPRNG the way Unix (`/dev/urandom`)
 //! or Windows (`ProcessPrng`) do, so entropy must be routed in from the host.
-//! Two interchangeable backends are provided here, selected purely by the build
-//! target (and, for WASI, one opt-in feature) - mirroring how `linux-getrandom`
-//! selects between `getrandom(2)` and `/dev/urandom` on Linux:
 //!
 //! * **Browser / generic host** - `wasm32-unknown-unknown`. Calls an imported
-//!   host function `purecrypto.random_get(ptr, len)` that the embedder must
+//!   host function `straumr_tls.random_get(ptr, len)` that the embedder must
 //!   supply, typically wired to `crypto.getRandomValues` in the browser or
 //!   `crypto.randomFillSync` under Node. There is no error return (matching the
 //!   other platforms' [`OsRng`]): the host glue MUST fill the whole buffer or
@@ -23,15 +20,11 @@
 //!   [`host_fill`](super::host_fill). Do not rely on this as a randomness
 //!   check - it only rejects "the host did not write (all of) the bytes".
 //!
-//! * **WASI preview 1** - `wasm32-wasip1` with the `wasi-getrandom` feature.
-//!   Calls `random_get` from the `wasi_snapshot_preview1` module; no host glue
-//!   is needed because the WASI runtime provides it.
-//!
 //! Example browser wiring (JS), given the instance's linear `memory`:
 //!
 //! ```js
 //! const imports = {
-//!   purecrypto: {
+//!   straumr_tls: {
 //!     random_get(ptr, len) {
 //!       // `len` is always 16..=65536 (the crypto.getRandomValues per-call
 //!       // cap): the library chunks larger requests, and pads shorter ones,
@@ -50,16 +43,15 @@ use super::{CryptoRng, RngCore};
 
 /// Operating-system entropy source (WebAssembly).
 ///
-/// Draws from the host: the imported `purecrypto.random_get` on
-/// `wasm32-unknown-unknown`, or `wasi_snapshot_preview1::random_get` on
-/// `wasm32-wasip1` (feature `wasi-getrandom`).
+/// Draws from the host: the imported `straumr_tls.random_get` on
+/// `wasm32-unknown-unknown`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OsRng;
 
 // --- Browser / generic host import backend --------------------------------
 #[cfg(target_os = "unknown")]
 mod backend {
-    #[link(wasm_import_module = "purecrypto")]
+    #[link(wasm_import_module = "straumr_tls")]
     unsafe extern "C" {
         /// Fills `len` bytes starting at `ptr` with CSPRNG output. Supplied by
         /// the embedder; the contract is to write exactly `len` bytes or trap.
@@ -68,29 +60,29 @@ mod backend {
         pub(super) fn random_get(ptr: *mut u8, len: usize);
     }
 
-    pub(super) fn fill(dest: &mut [u8]) {
+    pub(super) fn fill(dest: &mut [u8]) -> Result<(), super::super::RngError> {
         // The host import has no return value, so it cannot report failure;
         // `host_fill` chunks the request, pre-poisons each chunk with a
-        // sentinel pattern and panics (fails closed, like every sibling
-        // backend) if the host did not overwrite all of it. See that
+        // sentinel pattern and reports failure if the host did not overwrite
+        // all of it. See that
         // module's docs for the failure modes this guards against.
-        crate::rng::host_fill::fill_chunked(dest, |chunk| {
+        crate::rng::host_fill::try_fill_chunked(dest, |chunk| {
             // SAFETY: `chunk` is a valid, uniquely-borrowed slice of
             // `chunk.len()` bytes living in linear memory; the host contract
             // is to write exactly that many bytes into it and nothing beyond.
             unsafe { random_get(chunk.as_mut_ptr(), chunk.len()) };
-        });
+        })
+        .map_err(|_| super::super::RngError::Unavailable)
     }
 }
 
-// --- WASI preview 1 backend -----------------------------------------------
-
 impl RngCore for OsRng {
     fn fill_bytes(&mut self, dest: &mut [u8]) {
-        if dest.is_empty() {
-            return;
-        }
-        backend::fill(dest);
+        self.try_fill_bytes(dest).expect("host entropy failed");
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), super::RngError> {
+        backend::fill(dest)
     }
 }
 

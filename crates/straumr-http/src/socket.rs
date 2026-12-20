@@ -1,5 +1,10 @@
 //! Dialling, and the one socket type over both reactors.
 use futures_lite::{AsyncRead, AsyncWrite, FutureExt};
+/// Default budget for establishing an HTTP connection.
+pub const DEFAULT_CONNECT_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(10);
+
+pub use straumr_http_core::DEFAULT_TCP_KEEPALIVE;
+
 use std::io::Result;
 use std::{
     future::Future,
@@ -107,9 +112,22 @@ async fn connect(
     })
 }
 
+/// `localhost` and every name below it are loopback without asking DNS
+/// (RFC 6761 section 6.3), so a resolver or a network cannot point them
+/// elsewhere. Version 4 first: a local server bound only to 127.0.0.1 is
+/// the common case.
+fn loopback_name(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    host == "localhost" || host.ends_with(".localhost")
+}
+
 pub async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
     let list = match host.parse::<IpAddr>() {
         Ok(ip) => vec![SocketAddr::new(ip, port)],
+        Err(_) if loopback_name(host) => vec![
+            SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port),
+            SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), port),
+        ],
         Err(_) => async_net::resolve((host, port)).await?,
     };
     if list.is_empty() {
@@ -144,6 +162,7 @@ pub async fn dial(
     let mut running: Vec<Attempt> = Vec::new();
     let mut timer = async_io::Timer::never();
     let mut next = true;
+    let mut started = false;
     let mut last = io::Error::from(io::ErrorKind::NotFound);
     std::future::poll_fn(|cx| {
         loop {
@@ -165,6 +184,9 @@ pub async fn dial(
             next = false;
             timer = async_io::Timer::never();
             if let Some(addr) = waiting.next() {
+                if std::mem::replace(&mut started, true) {
+                    straumr_diagnostics::report!(straumr_diagnostics::Event::HttpAlternateAddress);
+                }
                 running.push(Box::pin(connect(addr, reactor, keepalive)));
                 timer = async_io::Timer::after(Duration::from_millis(250));
             } else if running.is_empty() {
@@ -209,5 +231,17 @@ mod tests {
             ]),
             [a("[::1]:1"), a("1.1.1.1:1"), a("[::2]:1"), a("[::3]:1")]
         );
+    }
+    #[test]
+    fn localhost_names_never_reach_dns() {
+        let loopback: Vec<SocketAddr> =
+            vec!["127.0.0.1:8".parse().unwrap(), "[::1]:8".parse().unwrap()];
+        for name in ["localhost", "LocalHost.", "app.localhost", "a.b.localhost."] {
+            let got = futures_lite::future::block_on(resolve(name, 8)).unwrap();
+            assert_eq!(got, loopback, "{name}");
+        }
+        for name in ["localhost.example", "notlocalhost", "localhostx"] {
+            assert!(!loopback_name(name), "{name}");
+        }
     }
 }

@@ -70,7 +70,7 @@ impl HttpConnector {
                 })),
             });
         }
-        until(end, async {
+        until(self.routes.clock.as_ref(), end, async {
             request
                 .origin(tunnel, &self.routes.origin_tls)
                 .await
@@ -86,11 +86,22 @@ struct Exchange {
 }
 impl ForwardProxy for Exchange {
     fn authorization(&self, method: &str, uri: &str) -> Option<http::HeaderValue> {
+        self.try_authorization(method, uri).ok().flatten()
+    }
+    fn try_authorization(
+        &self,
+        method: &str,
+        uri: &str,
+    ) -> straumr_http::Result<Option<http::HeaderValue>> {
         match &self.login.digest {
-            // A request that cannot be answered goes without, and the 407
-            // brings a nonce that can.
-            Some((session, login)) => session.authorization(login, method, uri).ok(),
-            None => self.login.auth.clone(),
+            Some((session, login)) => {
+                match session.authorization(login, method, uri, self.routes.entropy.as_ref()) {
+                    Ok(value) => Ok(Some(value)),
+                    Err(Error::Entropy(_)) => Err(HttpError::RandomUnavailable),
+                    Err(_) => Ok(None),
+                }
+            }
+            None => Ok(self.login.auth.clone()),
         }
     }
     fn before_write(&mut self) -> straumr_http::Result<()> {
@@ -164,15 +175,18 @@ impl Connector for HttpConnector {
 }
 fn reduce(e: Error) -> HttpError {
     match e {
+        Error::Entropy(_) => HttpError::RandomUnavailable,
         Error::Timeout => HttpError::ConnectTimeout,
-        Error::Invalid(_) | Error::Unsupported(_) => HttpError::Invalid,
+        Error::Invalid(_) | Error::InvalidEnvironment(_) | Error::Unsupported(_) => {
+            HttpError::Invalid
+        }
         Error::OriginTls(_) => HttpError::OriginTls,
         Error::ProxyTls { .. } => HttpError::ProxyTls,
         Error::AuthenticationRequired => HttpError::ProxyAuthenticationRequired,
         Error::AuthenticationRejected => HttpError::ProxyAuthenticationRejected,
         Error::Refused { status } => HttpError::ProxyRefused(status),
         Error::Socks(code) => HttpError::Socks(code),
-        Error::Dial(_) => HttpError::Connect,
+        Error::Dial(_) | Error::OriginDial(_) | Error::ProxyDial(_) => HttpError::Connect,
         _ => HttpError::Proxy,
     }
 }

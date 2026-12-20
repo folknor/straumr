@@ -5,6 +5,10 @@
 //! multiplicative inverse followed by an affine transform - **without any
 //! lookup table** - so every operation runs in time independent of its
 //! (secret) input.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 // The scalar byte-at-a-time S-box below is the oracle the bitsliced circuit
 // is tested against (here and in `cipher::sbox_bitsliced`, whose ARIA /

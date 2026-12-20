@@ -5,7 +5,7 @@ Select `Protocol::Http2` to offer h2 with HTTP/1.1 fallback over TLS or to
 use HTTP/2 prior knowledge over plain TCP. Both drivers use `Direct` and
 straumr-tls. Neither consults proxy settings or retries requests automatically.
 
-Default features enable `client` and bundled Mozilla roots. The Linux
+Default features enable `high-level-client` and bundled Mozilla roots. The Linux
 `native-roots` feature adds the system bundle. Enabled root sources combine
 across the dependency graph. For a fixed trust policy, build a
 `straumr_tls::tls::RootCertStore`, add extra roots with `add_der` or `add_pem`
@@ -81,6 +81,10 @@ the redirect chain and reads. The continue timer permits upload when a peer
 ignores the expectation. Set `wire_limit` for a separate pre-decoding cap.
 The HTTP/2 control budget counts window updates and limits accumulated credit.
 Very long quiet sessions with frequent peer pings can reach the limit.
+HTTP/2 receive windows start at 64 KiB per stream and grow toward the measured
+bandwidth-delay product, up to 16 MiB, so a single download over a long link
+is not capped at 64 KiB per round trip. An unread response can then hold up
+to its grown window in memory.
 
 A server can finish its response before the upload. Check
 `Response::upload_complete()` to see whether the transport accepted the body.

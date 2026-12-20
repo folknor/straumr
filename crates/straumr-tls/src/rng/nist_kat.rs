@@ -5,6 +5,10 @@
 //!
 //! Test-only: it is a deterministic generator with no prediction
 //! resistance and must never back real key generation.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use super::{CryptoRng, RngCore};
 use crate::cipher::{Aes256, BlockCipher};

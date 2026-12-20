@@ -2,9 +2,8 @@
 #![allow(dead_code, reason = "each test file uses its own part")]
 
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use straumr_sftp::{Result, SessionOptions, Sftp};
@@ -36,12 +35,14 @@ impl Fields {
         self
     }
     pub fn bytes(self, value: &[u8]) -> Self {
-        let mut fields = self.u32(value.len() as u32);
+        let mut fields = self.u32(u32::try_from(value.len()).expect("a fixture field fits a u32"));
         fields.0.extend(value);
         fields
     }
     pub fn message(self, kind: u8) -> Vec<u8> {
-        let mut out = (self.0.len() as u32 + 1).to_be_bytes().to_vec();
+        let mut out = (u32::try_from(self.0.len()).expect("a fixture message fits a u32") + 1)
+            .to_be_bytes()
+            .to_vec();
         out.push(kind);
         out.extend(self.0);
         out
@@ -78,7 +79,9 @@ pub fn data(id: u32, data: &[u8]) -> Vec<u8> {
 }
 
 pub fn names(id: u32, names: &[&[u8]]) -> Vec<u8> {
-    let mut body = fields().u32(id).u32(names.len() as u32);
+    let mut body = fields()
+        .u32(id)
+        .u32(u32::try_from(names.len()).expect("a fixture count fits a u32"));
     for name in names {
         body = body.bytes(name).bytes(b"-rw-r--r-- long").u32(0);
     }
@@ -138,7 +141,7 @@ pub fn read_message(from: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
 
 pub fn read_request(from: &mut impl Read) -> io::Result<Seen> {
     let (kind, mut body) = read_message(from)?;
-    let id = u32::from_be_bytes(body[..4].try_into().unwrap());
+    let id = u32::from_be_bytes(body[..4].try_into().map_err(io::Error::other)?);
     body.drain(..4);
     Ok(Seen { kind, id, body })
 }
@@ -152,6 +155,10 @@ pub fn quick() -> SessionOptions {
 }
 
 /// Connect to a server that runs `script` after reading the opening message.
+#[expect(
+    clippy::unwrap_in_result,
+    reason = "a test fixture: no pipe means a broken host"
+)]
 pub fn scripted(
     options: SessionOptions,
     script: impl FnOnce(&mut io::PipeReader, &mut io::PipeWriter) -> io::Result<()> + Send + 'static,
@@ -186,24 +193,15 @@ pub fn answering(
     .unwrap()
 }
 
-/// A directory under `target/` that goes away with this value.
-pub struct Scratch(PathBuf);
+/// A temporary directory that goes away with this value.
+pub struct Scratch(straumr_test_support::Scratch);
 
 impl Scratch {
     pub fn new() -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let name = format!(
-            "sftp-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
+        Self(straumr_test_support::Scratch::new("sftp"))
     }
     pub fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
+        self.0.path().join(name)
     }
     /// The same as a remote path.
     pub fn remote(&self, name: &str) -> String {
@@ -211,24 +209,9 @@ impl Scratch {
     }
 }
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// The installed OpenSSH server side. These tests need it.
 pub fn sftp_server() -> Command {
-    let path = [
-        "/usr/lib/openssh/sftp-server",
-        "/usr/lib/ssh/sftp-server",
-        "/usr/libexec/openssh/sftp-server",
-        "/usr/libexec/sftp-server",
-    ]
-    .into_iter()
-    .find(|path| Path::new(path).exists())
-    .expect("these tests need OpenSSH's sftp-server");
-    Command::new(path)
+    straumr_test_support::require_peer("sftp-server")
 }
 
 pub fn pattern(length: usize) -> Vec<u8> {

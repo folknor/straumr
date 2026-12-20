@@ -26,6 +26,7 @@ pub enum Redirect {
 /// spans queueing, DNS, redirects, headers and the last read of the body.
 #[derive(Clone)]
 pub struct Config {
+    pub clock: Arc<dyn Clock>,
     pub protocol: Protocol,
     pub connect_timeout: Duration,
     pub head_timeout: Duration,
@@ -54,13 +55,14 @@ impl Default for Config {
     fn default() -> Self {
         let secs = Duration::from_secs;
         Self {
+            clock: Arc::new(SystemClock),
             protocol: Protocol::Http1,
-            connect_timeout: secs(10),
+            connect_timeout: crate::socket::DEFAULT_CONNECT_TIMEOUT,
             head_timeout: secs(120),
             idle_timeout: secs(30),
             total_timeout: secs(600),
             continue_timeout: secs(1),
-            tcp_keepalive: Some(secs(60)),
+            tcp_keepalive: Some(crate::socket::DEFAULT_TCP_KEEPALIVE),
             ping_interval: Some(secs(30)),
             ping_timeout: secs(10),
             pool_idle: secs(60),
@@ -104,10 +106,15 @@ pub struct Client {
 #[derive(Clone)]
 pub struct BlockingClient(Client);
 
-async fn until<T>(end: Instant, error: Error, f: impl Future<Output = Result<T>>) -> Result<T> {
+async fn until<T>(
+    clock: &dyn Clock,
+    end: Instant,
+    error: Error,
+    f: impl Future<Output = Result<T>>,
+) -> Result<T> {
     or(
         async {
-            async_io::Timer::at(end).await;
+            clock.sleep_until(end).await;
             Err(error)
         },
         f,
@@ -135,7 +142,7 @@ impl Client {
     ) -> Result<Reservation> {
         let cfg = &self.cfg;
         let key = url.origin().ascii_serialization();
-        let started = Instant::now();
+        let started = self.cfg.clock.now();
         let deadline = after(started, cfg.connect_timeout).min(total);
         let partition =
             (local.is_none() && cfg.connector.path_dependent(url)).then(|| url.path().to_owned());
@@ -156,7 +163,7 @@ impl Client {
         };
         let _lock = if cfg.protocol == Protocol::Http2 && serialize {
             Some(
-                until(deadline, Error::ConnectTimeout, async {
+                until(cfg.clock.as_ref(), deadline, Error::ConnectTimeout, async {
                     Ok(gate.lock().await)
                 })
                 .await?,
@@ -193,6 +200,8 @@ impl Client {
                 && when >= started
                 && *k == partition
             {
+                drop(pool);
+                straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDialFailureReused);
                 return Err(e);
             }
             if p.connections.len() + p.dialing >= cfg.max_connections_per_host
@@ -218,7 +227,7 @@ impl Client {
             driver: self.driver,
             tunnel: false,
         };
-        let transport = until(deadline, Error::ConnectTimeout, async {
+        let transport = until(cfg.clock.as_ref(), deadline, Error::ConnectTimeout, async {
             if local.is_some() {
                 Tcp.connect(target).await
             } else {
@@ -226,15 +235,16 @@ impl Client {
             }
         })
         .await;
-        if Instant::now() >= total {
+        if self.cfg.clock.now() >= total {
             return Err(Error::TotalTimeout);
         }
         let stream = match transport {
-            Ok(t) if Instant::now() < deadline => t,
+            Ok(t) if self.cfg.clock.now() < deadline => t,
             Ok(_) => return Err(Error::ConnectTimeout),
             Err(e) => {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDialFailed);
                 if let Some(p) = self.pool.lock().unwrap().get_mut(&key) {
-                    p.failure = Some((Instant::now(), partition, e))
+                    p.failure = Some((self.cfg.clock.now(), partition, e));
                 }
                 return Err(e);
             }
@@ -250,12 +260,12 @@ impl Client {
 
     pub async fn send(&self, req: Request) -> Result<Response> {
         let end = after(
-            Instant::now(),
+            self.cfg.clock.now(),
             req.timeout.unwrap_or(self.cfg.total_timeout),
         );
         let mut redirected = false;
         let result = or(self.follow(req, end, &mut redirected), async {
-            async_io::Timer::at(end).await;
+            self.cfg.clock.sleep_until(end).await;
             Err(Error::TotalTimeout)
         })
         .await;
@@ -375,7 +385,7 @@ impl Client {
             let expect_continue = req.expect_continue;
             let pin = req.resume.clone();
             let head_timeout = req.head_timeout;
-            if Instant::now() >= end {
+            if self.cfg.clock.now() >= end {
                 return Err(Error::TotalTimeout);
             }
             let reserve = self.acquire(&url, end, local).await?;
@@ -413,6 +423,9 @@ impl Client {
                     }
                     hops += 1;
                     *redirected = true;
+                    straumr_diagnostics::report!(straumr_diagnostics::Event::HttpRedirect {
+                        cross_origin: cross
+                    });
                     if cross {
                         left_origin = true;
                         let mut clean = HeaderMap::new();
@@ -466,7 +479,15 @@ impl Client {
             } else {
                 reader
             };
-            return Ok(Response::new(head, url, reader, end, limit, expected));
+            return Ok(Response::new(
+                head,
+                url,
+                reader,
+                end,
+                limit,
+                expected,
+                &self.cfg.clock,
+            ));
         }
     }
 }
@@ -478,7 +499,8 @@ pub struct Response {
     pub headers: HeaderMap,
     upload_complete: Arc<std::sync::atomic::AtomicBool>,
     reader: Option<Reader>,
-    timer: async_io::Timer,
+    timer: Pin<Box<dyn Future<Output = ()> + Send>>,
+    clock: Arc<dyn Clock>,
     end: Instant,
     left: u64,
     expected: Option<u64>,
@@ -491,6 +513,7 @@ impl Response {
         end: Instant,
         left: u64,
         expected: Option<u64>,
+        clock: &Arc<dyn Clock>,
     ) -> Self {
         Self {
             status: head.status,
@@ -499,7 +522,8 @@ impl Response {
             headers: head.headers,
             upload_complete: head.upload_complete,
             reader: Some(reader),
-            timer: async_io::Timer::at(end),
+            timer: clock.sleep_until(end),
+            clock: Arc::clone(clock),
             end,
             left,
             expected,
@@ -539,7 +563,7 @@ impl AsyncRead for Response {
         if out.is_empty() || s.reader.is_none() {
             return Poll::Ready(Ok(0));
         }
-        if Instant::now() >= s.end || Pin::new(&mut s.timer).poll(cx).is_ready() {
+        if s.clock.now() >= s.end || s.timer.as_mut().poll(cx).is_ready() {
             s.reader = None;
             return Poll::Ready(Err(io::Error::other(Error::TotalTimeout)));
         }
@@ -637,5 +661,54 @@ impl tokio::io::AsyncRead for Response {
         let n = std::task::ready!(AsyncRead::poll_read(self, cx, buf.initialize_unfilled()))?;
         buf.advance(n);
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    struct TestClock {
+        time: Arc<Mutex<Instant>>,
+        armed: Arc<Mutex<Vec<Instant>>>,
+    }
+    impl Clock for TestClock {
+        fn now(&self) -> Instant {
+            *self.time.lock().unwrap()
+        }
+
+        fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            self.armed.lock().unwrap().push(deadline);
+            let time = Arc::clone(&self.time);
+            Box::pin(async move {
+                *time.lock().unwrap() = deadline;
+            })
+        }
+    }
+
+    #[test]
+    fn request_deadline_uses_supplied_clock_and_wakeup() {
+        let armed = Arc::new(Mutex::new(Vec::new()));
+        let time = Instant::now();
+        let cfg = Config {
+            clock: Arc::new(TestClock {
+                time: Arc::new(Mutex::new(time)),
+                armed: Arc::clone(&armed),
+            }),
+            total_timeout: Duration::from_secs(2),
+            ..Config::default()
+        };
+        let client = Client::new(cfg, Driver::Blocking);
+        let request = Request::new(Method::GET, "http://127.0.0.1/").unwrap();
+        assert!(matches!(
+            block_on(client.send(request)),
+            Err(Error::TotalTimeout)
+        ));
+        assert!(
+            armed
+                .lock()
+                .unwrap()
+                .contains(&(time + Duration::from_secs(2)))
+        );
     }
 }

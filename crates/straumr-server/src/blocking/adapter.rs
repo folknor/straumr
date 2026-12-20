@@ -18,6 +18,8 @@ impl Stream for std::os::unix::net::UnixStream {
 
 fn transport(web: &WebConfig) -> Config {
     Config {
+        clock: web.clock,
+        wall_time: web.wall_time,
         write_timeout: web.write_timeout,
         linger_timeout: web.linger_timeout,
         linger_bytes: web.linger_bytes,
@@ -27,19 +29,19 @@ fn transport(web: &WebConfig) -> Config {
 
 pub(crate) struct Socket<S>(pub S, pub WebConfig);
 impl<S> Socket<S> {
-    fn driver(&self) -> Driver<'static> {
-        Driver::new(transport(&self.1), Instant::now(), None, &Instant::now)
+    fn driver(cfg: &WebConfig) -> Driver<'_> {
+        Driver::new(transport(cfg), (cfg.clock)(), None, &cfg.clock)
     }
 }
 impl<S: Stream> Wire for Socket<S> {
     async fn read(&mut self, b: &mut [u8], d: Deadline) -> io::Result<usize> {
-        self.driver().attempt(&mut self.0, d, true, |s| s.read(b))
+        Self::driver(&self.1).attempt(&mut self.0, d, true, |s| s.read(b))
     }
     async fn write(&mut self, b: &[u8], d: Deadline) -> io::Result<()> {
-        self.driver().output(&mut self.0, d, &[b])
+        Self::driver(&self.1).output(&mut self.0, d, &[b])
     }
     async fn close(&mut self, unread: bool) -> io::Result<()> {
-        self.driver().close(&mut self.0, unread)
+        Self::driver(&self.1).close(&mut self.0, unread)
     }
 }
 
@@ -104,6 +106,10 @@ fn cancelled(error: io::Error) -> io::Error {
     }
 }
 impl Link {
+    pub(crate) fn now(&self) -> Instant {
+        (self.config.clock)()
+    }
+
     pub fn plain(slot: &Arc<Slot>, web: &WebConfig, drain_timeout: Duration) -> Self {
         Self {
             stream: Transport::Plain(slot.socket().clone()),
@@ -124,7 +130,7 @@ impl Link {
     ) -> io::Result<Self> {
         self.slot.phase(Phase::Handshake);
         self.config.handshake_timeout = budget;
-        let driver = Driver::new(self.config, start, Some(&self.slot), &Instant::now);
+        let driver = Driver::new(self.config, start, Some(&self.slot), &self.config.clock);
         let stream = driver.handshake(&self.slot, acceptor)?;
         self.stream = Transport::Tls(Box::new(stream));
         Ok(self)
@@ -133,7 +139,12 @@ impl Link {
         &mut self,
         op: impl FnOnce(&Driver<'_>, &mut Transport) -> io::Result<T>,
     ) -> io::Result<T> {
-        let driver = Driver::new(self.config, Instant::now(), Some(&self.slot), &Instant::now);
+        let driver = Driver::new(
+            self.config,
+            self.now(),
+            Some(&self.slot),
+            &self.config.clock,
+        );
         op(&driver, &mut self.stream).map_err(cancelled)
     }
     pub fn read(&mut self, buf: &mut [u8], d: Deadline) -> io::Result<usize> {

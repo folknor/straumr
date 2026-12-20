@@ -6,7 +6,7 @@ use crate::{Credentials, Error, Result, md::Md5};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use straumr_tls::{
     hash::{Digest, Sha256},
-    rng::{OsRng, RngCore},
+    tls::EntropySource,
 };
 
 /// One challenge of a `Proxy-Authenticate` field.
@@ -269,10 +269,13 @@ impl Session {
         login: &Credentials,
         method: &str,
         uri: &str,
+        entropy: &dyn EntropySource,
     ) -> Result<http::HeaderValue> {
         let mut cnonce = [0u8; 16];
-        OsRng.fill_bytes(&mut cnonce);
+        entropy.try_fill(&mut cnonce).map_err(Error::Entropy)?;
         let cnonce: String = cnonce.iter().map(|b| format!("{b:02x}")).collect();
+        // A shared session assigns unique counts, but concurrent requests can
+        // arrive out of order. Squid with nonce_strictness enabled rejects them.
         let nc = self.nc.fetch_add(1, Relaxed).wrapping_add(1);
         self.answer(login, method, uri, nc, &cnonce)
     }
@@ -476,8 +479,11 @@ mod tests {
         let expected = Hash::Md5.hex(&[format!("{ha1}:n:0000000a:c:auth:{ha2}").as_bytes()]);
         let v = s.answer(&login, "CONNECT", "h:443", 10, "c").unwrap();
         assert_eq!(field(&v, "response"), expected);
-        s.authorization(&login, "GET", "/").unwrap();
-        let v = s.authorization(&login, "GET", "/").unwrap();
+        s.authorization(&login, "GET", "/", &straumr_tls::rng::OsRng)
+            .unwrap();
+        let v = s
+            .authorization(&login, "GET", "/", &straumr_tls::rng::OsRng)
+            .unwrap();
         assert_eq!(field(&v, "nc"), "00000002");
     }
     #[test]

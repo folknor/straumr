@@ -13,6 +13,10 @@ use std::{
     net::IpAddr,
     sync::Arc,
 };
+use straumr_http::h1::{
+    BodyFraming, ChunkStep, ChunkedDecoder, FieldSpan, Limits as HttpLimits, Method, Parsed,
+    ResponseHead, Version, parse_response_head,
+};
 use url::Host;
 
 /// What the driver has to do next.
@@ -56,10 +60,7 @@ impl Default for Limits {
 enum State {
     Head,
     Body(usize),
-    ChunkSize,
-    ChunkData(usize),
-    ChunkEnd,
-    Trailer,
+    Chunked,
     Method,
     Login,
     Socks5,
@@ -70,6 +71,7 @@ enum State {
 }
 
 pub struct Handshake {
+    entropy: Arc<dyn straumr_tls::tls::EntropySource>,
     proxy: Proxy,
     host: Host<String>,
     port: u16,
@@ -82,13 +84,13 @@ pub struct Handshake {
     secret: bool,
     state: State,
     buf: Vec<u8>,
+    chunks: Option<ChunkedDecoder>,
     left: usize,
     legs: usize,
     /// The next request, queued once the body of a 407 has been read.
     next: Vec<u8>,
     disclosed: bool,
     accepted: bool,
-    answered: bool,
     /// The Digest nonce the last request answered.
     digest: Option<Arc<Session>>,
     /// A new nonce replaced one that went stale, which happens once.
@@ -96,6 +98,12 @@ pub struct Handshake {
 }
 
 impl Handshake {
+    /// Supplies entropy for HTTP Digest client nonces.
+    pub fn with_entropy(mut self, entropy: Arc<dyn straumr_tls::tls::EntropySource>) -> Self {
+        self.entropy = entropy;
+        self
+    }
+
     /// A tunnel to `target` through `proxy`. For a scheme that resolves
     /// locally, the host of `target` has to be an address already.
     pub fn new(proxy: &Proxy, target: &Target) -> Result<Self> {
@@ -108,6 +116,7 @@ impl Handshake {
         provider: Option<Arc<dyn LoginProvider>>,
     ) -> Result<Self> {
         let mut this = Self {
+            entropy: Arc::new(straumr_tls::rng::OsRng),
             proxy: proxy.clone(),
             host: target.host.clone(),
             port: target.port,
@@ -120,11 +129,11 @@ impl Handshake {
             secret: false,
             state: State::Head,
             buf: Vec::new(),
+            chunks: None,
             legs: 1,
             next: Vec::new(),
             disclosed: false,
             accepted: false,
-            answered: false,
             digest: None,
             renewed: false,
         };
@@ -181,10 +190,11 @@ impl Handshake {
                         .find(|s| self.buf.ends_with(s))
                         .map_or(0, |s| s.len())
                 }
-                State::Body(left) | State::ChunkData(left) => left.min(4096),
-                State::ChunkSize | State::ChunkEnd | State::Trailer => {
-                    2 - usize::from(self.buf.ends_with(b"\r"))
-                }
+                State::Body(left) => left.min(4096),
+                State::Chunked => self.chunks.as_ref().map_or(1, |chunks| {
+                    // Outside payload, read bytewise to stop exactly at the end.
+                    usize::try_from(chunks.remaining_chunk_data().clamp(1, 4096)).unwrap_or(1)
+                }),
                 State::Method | State::Login => 2 - n,
                 State::Socks4 => 8 - n,
                 State::Socks5 => self.socks5_len() - n,
@@ -229,10 +239,6 @@ impl Handshake {
     pub fn accepted(&self) -> bool {
         self.accepted
     }
-    /// The proxy sent at least one byte.
-    pub fn answered(&self) -> bool {
-        self.answered
-    }
 
     fn accept(&mut self, bytes: &[u8]) -> Result<()> {
         let max = match self.step() {
@@ -242,11 +248,9 @@ impl Handshake {
         if self.state == State::Failed || bytes.is_empty() || bytes.len() > max {
             return Err(Error::Protocol("handshake driven out of order"));
         }
-        self.answered = true;
         self.left -= bytes.len();
         match self.state {
             State::Body(left) => self.body(State::Body(left - bytes.len())),
-            State::ChunkData(left) => self.body(State::ChunkData(left - bytes.len())),
             State::Head => {
                 for &b in bytes {
                     if b == b'\n' && self.buf.last() != Some(&b'\r')
@@ -264,13 +268,30 @@ impl Handshake {
                     return Err(Error::Protocol("response head too long"));
                 }
             }
-            State::ChunkSize | State::ChunkEnd | State::Trailer => {
+            State::Chunked => {
                 self.buf.extend_from_slice(bytes);
-                if self.buf.ends_with(b"\r\n") {
-                    let line = std::mem::take(&mut self.buf);
-                    self.line(&line[..line.len() - 2])?;
-                } else if self.buf.len() > 1024 {
-                    return Err(Error::Protocol("chunk line too long"));
+                let chunks = self
+                    .chunks
+                    .as_mut()
+                    .ok_or(Error::Protocol("missing chunk decoder"))?;
+                let consumed = match chunks
+                    .decode(&self.buf, false)
+                    .map_err(|_| Error::Protocol("malformed chunked reply"))?
+                {
+                    ChunkStep::NeedMore { consumed } | ChunkStep::Done { consumed } => consumed,
+                    ChunkStep::Data { skip, len } => skip + len,
+                    ChunkStep::Trailers { skip, len } => {
+                        chunks
+                            .decode(b"", false)
+                            .map_err(|_| Error::Protocol("malformed chunk trailers"))?;
+                        skip + len
+                    }
+                    _ => return Err(Error::Protocol("unknown chunk event")),
+                };
+                self.buf.drain(..consumed);
+                if chunks.is_done() {
+                    self.chunks = None;
+                    self.body(State::Body(0));
                 }
             }
             _ => {
@@ -309,44 +330,23 @@ impl Handshake {
     }
 
     fn head(&mut self, head: &[u8]) -> Result<()> {
-        let (minor, status) = match head {
-            [
-                b'H',
-                b'T',
-                b'T',
-                b'P',
-                b'/',
-                b'1',
-                b'.',
-                minor @ (b'0' | b'1'),
-                b' ',
-                a @ b'1'..=b'9',
-                b @ b'0'..=b'9',
-                c @ b'0'..=b'9',
-                b' ' | b'\r',
-                ..,
-            ] => {
-                let digit = |d: &u8| u16::from(d - b'0');
-                (*minor, digit(a) * 100 + digit(b) * 10 + digit(c))
-            }
-            _ => return Err(Error::Protocol("not an HTTP response")),
+        let limits = HttpLimits::new()
+            .with_max_start_line(self.limits.head)
+            .with_max_header_bytes(self.limits.head)
+            .with_max_field_line(self.limits.head)
+            .with_max_headers(self.limits.head)
+            .with_max_head_bytes(self.limits.head)
+            .with_max_body(self.limits.total as u64);
+        let mut slots = vec![FieldSpan::default(); head.iter().filter(|&&b| b == b'\n').count()];
+        let Parsed::Complete { head, .. } =
+            parse_response_head(head, &limits, Method::Connect, &mut slots)
+                .map_err(|_| Error::Protocol("malformed proxy response"))?
+        else {
+            return Err(Error::Protocol("incomplete proxy response"));
         };
-        // No line may disappear from the framing decision because its name
-        // was malformed. Keep CONNECT's optional reason and exact read boundary.
-        for line in head.split(|b| *b == b'\n').skip(1) {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            if line.is_empty() {
-                break;
-            }
-            let valid = line.iter().position(|b| *b == b':').is_some_and(|i| {
-                http::HeaderName::from_bytes(&line[..i]).is_ok()
-                    && http::HeaderValue::from_bytes(&line[i + 1..]).is_ok()
-            });
-            if !valid {
-                return Err(Error::Protocol("malformed proxy header"));
-            }
-        }
-        let fields = Fields(head);
+        let response = head.view();
+        let fields = Fields(response);
+        let status = response.status();
         match status {
             101 => Err(Error::Protocol("upgrade that was not asked for")),
             // Interim. The total bounds how many there can be.
@@ -364,12 +364,12 @@ impl Handshake {
                 self.state = State::Open;
                 Ok(())
             }
-            407 => self.challenged(&fields, minor),
+            407 => self.challenged(&fields),
             status => Err(Error::Refused { status }),
         }
     }
 
-    fn challenged(&mut self, fields: &Fields<'_>, minor: u8) -> Result<()> {
+    fn challenged(&mut self, fields: &Fields<'_>) -> Result<()> {
         if self.legs >= self.limits.legs {
             return Err(Error::Protocol("login took too many requests"));
         }
@@ -402,7 +402,13 @@ impl Handshake {
             return Err(Error::AuthenticationRequired);
         };
         self.next = self.request(Some(&authorization));
-        match fields.framing(minor)? {
+        let framing = fields.framing();
+        if framing == Some(State::Chunked) {
+            self.chunks = Some(ChunkedDecoder::new(
+                &HttpLimits::new().with_max_body(self.left as u64),
+            ));
+        }
+        match framing {
             Some(next) => self.body(next),
             // A connection-bound login cannot move to another connection.
             None if !first => return Err(Error::Protocol("connection closed during the login")),
@@ -448,7 +454,8 @@ impl Handshake {
             .credentials
             .as_ref()
             .ok_or(Error::AuthenticationRequired)?;
-        let value = session.authorization(login, "CONNECT", &self.authority())?;
+        let value =
+            session.authorization(login, "CONNECT", &self.authority(), self.entropy.as_ref())?;
         self.digest = Some(Arc::new(session));
         Ok(Some(value.as_bytes().to_vec()))
     }
@@ -465,7 +472,8 @@ impl Handshake {
         {
             return Ok(());
         }
-        let value = session.authorization(login, "CONNECT", &self.authority())?;
+        let value =
+            session.authorization(login, "CONNECT", &self.authority(), self.entropy.as_ref())?;
         self.out = self.request(Some(value.as_bytes()));
         self.secret = true;
         self.digest = Some(session);
@@ -487,39 +495,9 @@ impl Handshake {
                 self.secret = true;
                 State::Head
             }
-            State::ChunkData(0) => State::ChunkEnd,
             state => state,
         };
     }
-    fn line(&mut self, line: &[u8]) -> Result<()> {
-        match self.state {
-            State::ChunkSize => {
-                let end = line
-                    .iter()
-                    .position(|b| matches!(b, b';' | b' ' | b'\t'))
-                    .unwrap_or(line.len());
-                let digits = std::str::from_utf8(&line[..end])
-                    .ok()
-                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()));
-                let size = digits
-                    .and_then(|s| usize::from_str_radix(s, 16).ok())
-                    .ok_or(Error::Protocol("chunk size"))?;
-                if size > self.left {
-                    return Err(Error::Protocol("reply too long"));
-                }
-                self.state = match size {
-                    0 => State::Trailer,
-                    n => State::ChunkData(n),
-                };
-            }
-            State::ChunkEnd if line.is_empty() => self.state = State::ChunkSize,
-            State::ChunkEnd => return Err(Error::Protocol("chunk end")),
-            _ if line.is_empty() => self.body(State::Body(0)),
-            _ => {}
-        }
-        Ok(())
-    }
-
     fn socks4(&self) -> Result<Vec<u8>> {
         let mut out = vec![4, 1];
         out.extend_from_slice(&self.port.to_be_bytes());
@@ -664,19 +642,12 @@ fn challenge(fields: &Fields<'_>, scheme: LoginScheme) -> Option<Option<Result<V
 }
 
 /// The header fields of a head that ends in an empty line.
-struct Fields<'a>(&'a [u8]);
+struct Fields<'a>(ResponseHead<'a>);
 impl<'a> Fields<'a> {
     fn all(&self, name: &str) -> impl Iterator<Item = &'a [u8]> {
         self.0
-            .split(|b| *b == b'\n')
-            .skip(1)
-            .filter_map(move |line| {
-                let line = line.strip_suffix(b"\r").unwrap_or(line);
-                let colon = line.iter().position(|b| *b == b':')?;
-                line[..colon]
-                    .eq_ignore_ascii_case(name.as_bytes())
-                    .then(|| line[colon + 1..].trim_ascii())
-            })
+            .headers()
+            .filter_map(move |(field, value)| field.eq_ignore_ascii_case(name).then_some(value))
     }
     /// What follows the name of an offered login scheme.
     fn offers(&self, scheme: &str) -> Option<&'a [u8]> {
@@ -706,46 +677,27 @@ impl<'a> Fields<'a> {
                 })
         })
     }
-    /// How to read past the body of a 407, or None when the connection
-    /// cannot be used again. Ambiguous framing is an error: guessing would
-    /// read the next reply from the wrong place.
-    fn framing(&self, minor: u8) -> Result<Option<State>> {
-        let has = |name, token: &str| {
+    /// How to read past a 407 while honoring the legacy Proxy-Connection field.
+    fn framing(&self) -> Option<State> {
+        let has = |name, token: &[u8]| {
             self.all(name).any(|v| {
                 v.split(|b| *b == b',')
-                    .any(|t| t.trim_ascii().eq_ignore_ascii_case(token.as_bytes()))
+                    .any(|t| straumr_http::h1::grammar::trim_ows(t).eq_ignore_ascii_case(token))
             })
         };
-        let mut length = None;
-        for value in self.all("content-length") {
-            let n = std::str::from_utf8(value)
-                .ok()
-                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|s| s.parse::<usize>().ok())
-                .ok_or(Error::Protocol("response length"))?;
-            if length.is_some() {
-                return Err(Error::Protocol("response length"));
-            }
-            length = Some(n);
-        }
-        let mut codings = self.all("transfer-encoding");
-        let coding = codings.next();
-        if coding.is_some_and(|c| !c.eq_ignore_ascii_case(b"chunked"))
-            || codings.next().is_some()
-            || coding.is_some() && (length.is_some() || minor == b'0')
+        let kept = has("connection", b"keep-alive") || has("proxy-connection", b"keep-alive");
+        if has("connection", b"close")
+            || has("proxy-connection", b"close")
+            || self.0.version() == Version::Http10 && !kept
         {
-            return Err(Error::Protocol("response framing"));
+            return None;
         }
-        let kept = has("connection", "keep-alive") || has("proxy-connection", "keep-alive");
-        if has("connection", "close") || has("proxy-connection", "close") || minor == b'0' && !kept
-        {
-            return Ok(None);
+        match self.0.framing() {
+            BodyFraming::Chunked => Some(State::Chunked),
+            BodyFraming::Length(n) => usize::try_from(n).ok().map(State::Body),
+            BodyFraming::None => Some(State::Body(0)),
+            _ => None,
         }
-        Ok(match (coding, length) {
-            (Some(_), _) => Some(State::ChunkSize),
-            (None, Some(n)) => Some(State::Body(n)),
-            (None, None) => None,
-        })
     }
 }
 

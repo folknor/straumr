@@ -1,9 +1,9 @@
 //! Incremental form-data reader. Consume through Ok(None) before publishing
 //! any upload. Filenames are untrusted metadata, never filesystem paths.
 use super::{Body, Request, headers::unique};
-use crate::scan::is_token;
 use futures_lite::AsyncReadExt;
 use std::io;
+use straumr_http_core::grammar::is_token;
 
 #[derive(Clone, Copy)]
 pub struct Limits {

@@ -9,7 +9,6 @@
 
 use std::collections::VecDeque;
 use std::future::poll_fn;
-use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -75,7 +74,10 @@ impl Atomic {
     }
 }
 
+type Entropy = dyn Fn(&mut [u8]) -> Result<()> + Send + Sync;
+
 pub(crate) struct Client<T> {
+    pub(crate) entropy: Box<Entropy>,
     session: Session,
     transport: T,
     options: SessionOptions,
@@ -103,6 +105,7 @@ impl<T: Transport> Client<T> {
         let mut client = Self {
             session: Session::new(),
             transport,
+            entropy: Box::new(|dest| getrandom::fill(dest).map_err(|_| Error::RandomUnavailable)),
             limits: Limits::default(),
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             dead: false,
@@ -174,7 +177,7 @@ impl<T: Transport> Client<T> {
         if self.dead {
             return Err(Error::Disconnected);
         }
-        let started = Instant::now();
+        let started = (self.options.clock)();
         let idle = after(started, self.idle_left);
         let deadline = self.deadline.map_or(idle, |hard| hard.min(idle));
         let before = (self.session.completed(), self.transport.bytes_written());
@@ -186,7 +189,8 @@ impl<T: Transport> Client<T> {
             Ok(()) => {
                 let now = (self.session.completed(), self.transport.bytes_written());
                 self.idle_left = if now == before {
-                    self.idle_left.saturating_sub(started.elapsed())
+                    self.idle_left
+                        .saturating_sub((self.options.clock)().saturating_duration_since(started))
                 } else {
                     self.options.idle_timeout
                 };
@@ -219,7 +223,7 @@ impl<T: Transport> Client<T> {
                 self.0.abort();
             }
         }
-        let until = after(Instant::now(), LAST_WORDS);
+        let until = after((self.options.clock)(), LAST_WORDS);
         let until = self.deadline.map_or(until, |hard| hard.min(until));
         let transport = Abort(&mut self.transport);
         poll_fn(|cx| transport.0.poll_failure(cx, until)).await
@@ -605,7 +609,12 @@ impl<T: Transport> Client<T> {
                 for (key, value) in &name.attrs.extended {
                     bytes += size_of_val(key) + key.len() + size_of_val(value) + value.len();
                 }
-                if bytes > MAX_LISTING || entries.len() >= self.options.max_entries {
+                if bytes > MAX_LISTING {
+                    return Err(Error::LimitExceeded(
+                        "directory listing exceeds its byte budget",
+                    ));
+                }
+                if entries.len() >= self.options.max_entries {
                     return Err(Error::LimitExceeded("too many entries in a directory"));
                 }
                 entries.push(DirEntry {
@@ -707,12 +716,15 @@ impl<T: Transport> Client<T> {
             let request = Request::Read {
                 handle: &file.handle,
                 offset: advance(offset, filled as u64)?,
-                len: (buf.len() - filled).min(self.read_chunk() as usize) as u32,
+                len: u32::try_from(buf.len() - filled)
+                    .unwrap_or(u32::MAX)
+                    .min(self.read_chunk()),
             };
             match self.call(&request).await? {
                 Reply::Data(data) => {
                     buf[filled..filled + data.len()].copy_from_slice(&data);
                     filled += data.len();
+                    self.session.recycle(data);
                 }
                 Reply::Status(s) if s.code == status::EOF => break,
                 other => return Err(refused(other, "read", &file.path)),
@@ -753,14 +765,15 @@ impl<T: Transport> Client<T> {
         let most = MAX_PACKET as u64 - OVERHEAD;
         let limit = self.limits.read.unwrap_or(DEFAULT_CHUNK).min(most);
         // At most MAX_PACKET, so it fits.
-        u64::from(self.options.chunk_size).clamp(1, limit) as u32
+        u32::try_from(u64::from(self.options.chunk_size).clamp(1, limit)).unwrap_or(u32::MAX)
     }
 
     fn write_chunk(&self) -> usize {
         let packet = self.limits.packet.unwrap_or(MAX_PACKET as u64);
         let packet = packet.min(MAX_PACKET as u64).saturating_sub(OVERHEAD);
         let limit = self.limits.write.unwrap_or(DEFAULT_CHUNK).min(packet);
-        u64::from(self.options.chunk_size).clamp(1, limit.max(1)) as usize
+        usize::try_from(u64::from(self.options.chunk_size).clamp(1, limit.max(1)))
+            .unwrap_or(usize::MAX)
     }
 
     /// Attributes of an open file, or none if the server cannot tell.
@@ -897,7 +910,7 @@ impl<T: Transport> Client<T> {
         let last = end.unwrap_or_else(|| limit.saturating_add(1));
         loop {
             while slots.len() < window && next < last {
-                let len = u64::from(chunk).min(last - next) as u32;
+                let len = chunk.min(u32::try_from(last - next).unwrap_or(u32::MAX));
                 let id = self.session.request(&Request::Read {
                     handle: &handle,
                     offset: next,
@@ -924,7 +937,7 @@ impl<T: Transport> Client<T> {
                 other => return Err(refused(other, "read", &show(path))),
             };
             // The session has checked that this is not more than was asked.
-            let got = data.len() as u32;
+            let got = u32::try_from(data.len()).unwrap_or(u32::MAX);
             if got < slot.len {
                 let (offset, len) = (slot.offset + u64::from(got), slot.len - got);
                 let id = self.session.request(&Request::Read {
@@ -941,6 +954,7 @@ impl<T: Transport> Client<T> {
             if deliver < data.len() {
                 return Err(TOO_LARGE);
             }
+            self.session.recycle(data);
             window = (window * 2).min(self.window());
         }
         if end.is_some() && !options.allow_changes {
@@ -1118,7 +1132,7 @@ impl<T: Transport> Client<T> {
         if options.fsync {
             self.need(extension::FSYNC, b"1", "fsync@openssh.com")?;
         }
-        let temporary = temporary_name(path)?;
+        let temporary = temporary_name(path, self.entropy.as_ref())?;
         self.settle().await?;
         self.interrupted = None;
         let result = self
@@ -1209,7 +1223,7 @@ impl<T: Transport> Client<T> {
         if self.dead {
             return result;
         }
-        let until = after(Instant::now(), self.options.idle_timeout);
+        let until = after((self.options.clock)(), self.options.idle_timeout);
         let until = self.deadline.map_or(until, |hard| hard.min(until));
         let (transport, session) = (&mut self.transport, &mut self.session);
         poll_fn(|cx| transport.poll_close(cx, session, until)).await;
@@ -1272,15 +1286,15 @@ fn refused(reply: Reply, operation: &'static str, path: &str) -> Error {
 }
 
 /// A name in the directory of `path` that nobody can guess.
-fn temporary_name(path: &[u8]) -> Result<Vec<u8>> {
+fn temporary_name(path: &[u8], entropy: &Entropy) -> Result<Vec<u8>> {
     let cut = path.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
     if matches!(&path[cut..], b"" | b"." | b"..") {
         return Err(Error::InvalidPath("it does not name a file"));
     }
     let mut name = path[..cut].to_vec();
-    // Each state is keyed from the system's random numbers.
-    let random = || RandomState::new().build_hasher().finish();
-    let tag = format!(".straumr-{:016x}{:016x}.part", random(), random());
+    let mut bytes = [0; 16];
+    entropy(&mut bytes)?;
+    let tag = format!(".straumr-{:032x}.part", u128::from_be_bytes(bytes));
     name.extend_from_slice(tag.as_bytes());
     Ok(name)
 }

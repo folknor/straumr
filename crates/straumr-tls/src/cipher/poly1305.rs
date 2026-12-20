@@ -15,6 +15,18 @@
 //! The (`r`, `s`) key is **single-use**: authenticating two messages under the
 //! same Poly1305 key reveals `r` and breaks the MAC. In ChaCha20-Poly1305 a
 //! fresh key is derived per record from the cipher keystream.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
+#![allow(
+    clippy::cast_possible_wrap,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
+#![allow(
+    clippy::cast_sign_loss,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
 
 use crate::zeroize::Zeroize;
 
@@ -1430,11 +1442,11 @@ mod tests {
         let mut data = Vec::new();
         for len in (0usize..=1024).chain([1500, 4096 + 17]) {
             let mut key = [0u8; 32];
-            for b in key.iter_mut() {
+            for b in &mut key {
                 *b = xorshift(&mut state) as u8;
             }
             data.resize(len, 0);
-            for b in data.iter_mut() {
+            for b in &mut data {
                 *b = xorshift(&mut state) as u8;
             }
             let expected = reference_tag(&key, &data);

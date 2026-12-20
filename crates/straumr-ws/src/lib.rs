@@ -87,7 +87,6 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-mod base64;
 pub mod blocking;
 mod close;
 mod conn;
@@ -105,7 +104,6 @@ mod limits;
 mod message;
 mod policy;
 mod prepared;
-mod sha1;
 #[cfg(feature = "tokio")]
 pub mod tokio;
 mod url;
@@ -120,7 +118,7 @@ pub use handshake::{
 };
 pub use keepalive::{Keepalive, Millis, Tick};
 pub use limits::Limits;
-pub use message::{Message, MessageKind, Stats};
+pub use message::{Message, MessageKind, Received, Stats};
 pub use policy::{AcceptPolicy, Accepted, Acceptor, Decision, OriginPolicy, accept, write_refusal};
 pub use prepared::PreparedMessage;
 #[cfg(feature = "dial")]

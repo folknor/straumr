@@ -1,6 +1,7 @@
 plainwire-sftp-proto and plainwire-sftp | https://github.com/duh-vcs/plainwire
 Commits c68691e7ae2bf550b45bbb591e1e9a87740a3a5b and
 319636c0662046b46c0d43840183497b42ae9621
+License: MIT OR Apache-2.0 (LICENSES/plainwire-APACHE, LICENSES/plainwire-MIT)
 MIT: Copyright (c) 2026 Dan Habot
 Apache-2.0: the license text, without a copyright line.
 src/wire.rs began as the protocol crate: the message numbers, the attribute

@@ -78,6 +78,21 @@ pub(crate) fn sni_host_name(server_name: &str) -> Option<&str> {
     (!server_name.is_empty() && !crate::tls::pki::is_ip_literal(server_name)).then_some(server_name)
 }
 
+/// Moves every byte of `from` to the end of `out` and returns how many.
+/// Both keep their allocations: into an empty `out` the two buffers trade
+/// places, so the engine's buffer and the caller's alternate and neither is
+/// freed or allocated again; otherwise the bytes are copied.
+pub(crate) fn drain_into(from: &mut Vec<u8>, out: &mut Vec<u8>) -> usize {
+    let n = from.len();
+    if out.is_empty() {
+        core::mem::swap(from, out);
+    } else {
+        out.extend_from_slice(from);
+    }
+    from.clear();
+    n
+}
+
 /// A decoded inbound message handed to the state machine.
 pub(crate) enum Incoming {
     /// A complete handshake message, including its 4-byte header.
@@ -355,6 +370,11 @@ impl ConnectionCore {
         core::mem::take(&mut self.outbuf)
     }
 
+    /// [`write_tls`](Self::write_tls) appending to `out`, by [`drain_into`].
+    pub(crate) fn write_tls_into(&mut self, out: &mut Vec<u8>) -> usize {
+        drain_into(&mut self.outbuf, out)
+    }
+
     /// Whether there are bytes queued for transmission.
     pub(crate) fn wants_write(&self) -> bool {
         !self.outbuf.is_empty()
@@ -406,6 +426,12 @@ impl ConnectionCore {
     /// [`Self::take_early_data`]).
     pub(crate) fn take_received(&mut self) -> Vec<u8> {
         core::mem::take(&mut self.app_in)
+    }
+
+    /// [`take_received`](Self::take_received) appending to `out`, by
+    /// [`drain_into`].
+    pub(crate) fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
+        drain_into(&mut self.app_in, out)
     }
 
     /// Drains any received (accepted) 0-RTT early-data plaintext. The bytes

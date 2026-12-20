@@ -8,43 +8,48 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-client = ["dep:async-channel", "dep:futures-util", "dep:bytes", "dep:async-compression", "dep:mzstd", "dep:http", "dep:url", "dep:httpdate", "dep:serde", "dep:serde_json", "dep:serde_urlencoded", "dep:base64", "dep:getrandom"]
-default = ["client", "webpki-roots"]
+high-level-client = ["dep:async-channel", "dep:futures-util", "dep:bytes", "dep:async-compression", "dep:mzstd", "dep:http", "dep:url", "dep:serde", "dep:serde_json", "dep:serde_urlencoded", "dep:base64", "dep:getrandom"]
+default = ["high-level-client", "webpki-roots", "public-suffix"]
+public-suffix = ["straumr-tls/public-suffix"]
 webpki-roots = ["straumr-tls/webpki-roots"]
 native-roots = ["straumr-tls/native-roots"]
 system-trust = ["straumr-tls/system-trust"]
 tokio = ["dep:tokio", "dep:tokio-util", "straumr-tls/tokio"]
 
 [dependencies]
-straumr-tls = { path = "../straumr-tls", version = "0.1.0", default-features = false, features = ["client", "futures-io"] }
-parse-net = "=0.7.0"
-async-io = "2"
-async-lock = "3"
-async-net = "2"
-async-channel = { optional = true, version = "2" }
-blocking = "1"
-futures-lite = "2"
-futures-util = { optional = true, version = "0.3", default-features = false, features = ["std", "io"] }
-bytes = { optional = true, version = "1" }
-async-compression = { optional = true, version = "0.4", default-features = false, features = ["futures-io", "gzip", "brotli"] }
-mzstd = { optional = true, version = "0.2.17", default-features = false, features = ["std", "decompression"] }
-socket2 = "0.6"
-tokio = { version = "1", optional = true, features = ["rt", "time", "net", "io-util"] }
-tokio-util = { version = "0.7", optional = true, features = ["compat"] }
-http = { optional = true, version = "1" }
-url = { optional = true, version = "2" }
-httpdate = { optional = true, version = "1" }
-serde = { optional = true, version = "1" }
-serde_json = { optional = true, version = "1" }
-serde_urlencoded = { optional = true, version = "0.7" }
-base64 = { optional = true, version = "0.23" }
-getrandom = { optional = true, version = "0.4" }
+straumr-diagnostics.workspace = true
+straumr-tls = { workspace = true, features = ["client", "futures-io"] }
+straumr-http-core = { workspace = true, features = ["client"] }
+async-io.workspace = true
+async-lock.workspace = true
+async-net.workspace = true
+async-channel = { workspace = true, optional = true }
+blocking.workspace = true
+futures-lite.workspace = true
+futures-util = { workspace = true, optional = true, features = ["std", "io"] }
+bytes = { workspace = true, optional = true }
+async-compression = { workspace = true, optional = true, features = ["futures-io", "gzip", "brotli"] }
+mzstd = { workspace = true, optional = true, features = ["std", "decompression"] }
+socket2.workspace = true
+tokio = { workspace = true, optional = true, features = ["rt", "time", "net", "io-util"] }
+tokio-util = { workspace = true, optional = true, features = ["compat"] }
+http = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+serde_urlencoded = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
 
 [dev-dependencies]
-straumr-tls = { path = "../straumr-tls", features = ["server"] }
-httparse = "1.10"
-proptest = { version = "1", default-features = false, features = ["std"] }
+straumr-test-support.workspace = true
+straumr-tls = { workspace = true, features = ["client", "server", "webpki-roots", "public-suffix"] }
+httparse.workspace = true
+proptest = { workspace = true, features = ["std"] }
 
 [[example]]
 name = "straumr-fetch"
-required-features = ["client"]
+required-features = ["high-level-client"]
+
+[lints]
+workspace = true

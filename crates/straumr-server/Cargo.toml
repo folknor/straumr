@@ -8,38 +8,44 @@ license.workspace = true
 repository.workspace = true
 
 [dev-dependencies]
-httparse = "1.10"
-proptest = { version = "1", default-features = false, features = ["std"] }
-straumr-ws = { path = "../straumr-ws", version = "0.1" }
-straumr-tls = { path = "../straumr-tls", version = "0.1", default-features = false, features = ["client", "server"] }
+straumr-test-support.workspace = true
+httparse.workspace = true
+proptest = { workspace = true, features = ["std"] }
+straumr-ws = { workspace = true, features = ["tokio"] }
+straumr-tls = { workspace = true, features = ["client", "server"] }
 
 [features]
-default = []
+default = ["public-suffix"]
+public-suffix = ["straumr-tls?/public-suffix"]
 web = ["dep:futures-lite", "dep:async-channel", "dep:blocking", "dep:base64", "dep:rustix"]
-tokio = ["web", "dep:tokio", "dep:socket2", "dep:tokio-util", "straumr-ws/tokio", "straumr-tls?/tokio"]
+tokio = ["web", "dep:tokio", "dep:socket2", "dep:tokio-util", "straumr-tls?/tokio"]
 tls = ["dep:straumr-tls"]
 json = ["web", "dep:serde", "dep:serde_json"]
 form = ["web", "dep:serde", "dep:serde_urlencoded"]
 multipart = ["web"]
-files = ["web", "dep:httpdate", "dep:rustix"]
+files = ["web", "dep:rustix"]
 compression = ["web", "dep:mzstd"]
 stub = ["dep:rustix"]
 
 [dependencies]
-straumr-tls = { path = "../straumr-tls", version = "0.1", default-features = false, features = ["server"], optional = true }
-futures-lite = { version = "2", optional = true }
-async-channel = { version = "2", optional = true }
-blocking = { version = "1", optional = true }
-base64 = { version = "0.23", optional = true }
-serde = { version = "1", optional = true }
-serde_json = { version = "1", optional = true }
-serde_urlencoded = { version = "0.7", optional = true }
-httpdate = { version = "1", optional = true }
-mzstd = { version = "0.2.18", default-features = false, features = ["std", "compression"], optional = true }
-tokio = { version = "1", default-features = false, features = ["net", "rt", "time", "sync", "macros", "io-util"], optional = true }
-tokio-util = { version = "0.7", features = ["compat"], optional = true }
-socket2 = { version = "0.6", features = ["all"], optional = true }
-rustix = { version = "1", features = ["event", "net"], optional = true }
+straumr-diagnostics.workspace = true
+straumr-http-core.workspace = true
+straumr-tls = { workspace = true, features = ["server"], optional = true }
+futures-lite = { workspace = true, optional = true }
+async-channel = { workspace = true, optional = true }
+blocking = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+serde_urlencoded = { workspace = true, optional = true }
+mzstd = { workspace = true, features = ["std", "compression"], optional = true }
+tokio = { workspace = true, features = ["net", "rt", "time", "sync", "macros", "io-util"], optional = true }
+tokio-util = { workspace = true, features = ["compat"], optional = true }
+socket2 = { workspace = true, features = ["all"], optional = true }
+rustix = { workspace = true, features = ["event", "net"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"], optional = true }
+rustix = { workspace = true, features = ["fs"], optional = true }
+
+[lints]
+workspace = true

@@ -49,12 +49,12 @@ pub(crate) mod hs_type {
     pub(crate) const KEY_UPDATE: u8 = 24;
     /// `request_connection_id` (RFC 9147 §5.2 / §9). DTLS 1.3 only: a
     /// post-handshake request for `num_cids` fresh connection IDs.
-    #[cfg_attr(not(any()), allow(dead_code))]
+    #[allow(dead_code)]
     pub(crate) const REQUEST_CONNECTION_ID: u8 = 9;
     /// `new_connection_id` (RFC 9147 §5.2 / §9). DTLS 1.3 only: a
     /// post-handshake message issuing connection IDs the peer is to send
     /// with, immediately or as spares.
-    #[cfg_attr(not(any()), allow(dead_code))]
+    #[allow(dead_code)]
     pub(crate) const NEW_CONNECTION_ID: u8 = 10;
     /// `compressed_certificate` (RFC 8879 §4). TLS 1.3+ only. Replaces a
     /// regular `Certificate` (type 11) on the wire when both peers have
@@ -66,7 +66,7 @@ pub(crate) mod hs_type {
     /// bytes (matching the BoringSSL / rustls convention; RFC 8879 leaves it
     /// unstated but the wire-bytes interpretation is what peers can both
     /// reproduce).
-    #[cfg_attr(not(any()), allow(dead_code))]
+    #[allow(dead_code)]
     pub(crate) const COMPRESSED_CERTIFICATE: u8 = 25;
 }
 
@@ -330,7 +330,7 @@ impl KeyUpdate {
         let mut out = Vec::new();
         put_u8(&mut out, hs_type::KEY_UPDATE);
         with_len_u24(&mut out, |b| {
-            put_u8(b, if self.request_update { 1 } else { 0 })
+            put_u8(b, if self.request_update { 1 } else { 0 });
         });
         out
     }

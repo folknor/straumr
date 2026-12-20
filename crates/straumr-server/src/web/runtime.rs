@@ -74,11 +74,15 @@ struct Socket<S> {
     idle: bool,
     head: bool,
 }
-async fn timed<T>(d: Deadline, task: impl Future<Output = io::Result<T>>) -> io::Result<T> {
-    let result = timeout(d.left(Instant::now())?, task)
+async fn timed<T>(
+    clock: fn() -> Instant,
+    d: Deadline,
+    task: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    let result = timeout(d.left(clock())?, task)
         .await
         .map_err(|_| io::ErrorKind::TimedOut)??;
-    d.left(Instant::now())?;
+    d.left(clock())?;
     Ok(result)
 }
 async fn stopped(stop: &mut watch::Receiver<bool>) {
@@ -89,21 +93,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<S> {
         tokio::select! {
             biased;
             _ = stopped(&mut self.stop), if self.head => Ok(0),
-            r = timed(d,self.stream.read(b)) => r,
+            r = timed(self.cfg.clock, d,self.stream.read(b)) => r,
             _ = self.evict.evicted(), if self.idle => Ok(0),
         }
     }
+    async fn idle_read(
+        &mut self,
+        b: &mut [u8],
+        d: Deadline,
+        shrink: &mut (dyn FnMut() + Send),
+    ) -> io::Result<usize> {
+        // Each branch but the timer is cancel-safe: a read dropped by it
+        // has taken no bytes.
+        tokio::select! {
+            biased;
+            _ = stopped(&mut self.stop), if self.head => return Ok(0),
+            r = timed(self.cfg.clock, d, self.stream.read(b)) => return r,
+            _ = self.evict.evicted(), if self.idle => return Ok(0),
+            () = tokio::time::sleep(super::drive::IDLE_SHRINK) => {}
+        }
+        shrink();
+        self.read(b, d).await
+    }
     async fn write(&mut self, b: &[u8], d: Deadline) -> io::Result<()> {
-        timed(d, async {
+        timed(self.cfg.clock, d, async {
             self.stream.write_all(b).await?;
             self.stream.flush().await
         })
         .await
     }
     async fn close(&mut self, unread: bool) -> io::Result<()> {
-        let d = Deadline::new(Instant::now(), self.cfg.linger_timeout);
+        let d = Deadline::new((self.cfg.clock)(), self.cfg.linger_timeout);
         timed(
-            Deadline::new(Instant::now(), self.cfg.write_timeout),
+            self.cfg.clock,
+            Deadline::new((self.cfg.clock)(), self.cfg.write_timeout),
             self.stream.shutdown(),
         )
         .await?;
@@ -112,7 +135,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<S> {
             let mut buf = vec![0; 4096];
             while left > 0 {
                 let n = left.min(buf.len());
-                match timed(d, self.stream.read(&mut buf[..n])).await {
+                match timed(self.cfg.clock, d, self.stream.read(&mut buf[..n])).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => left -= n,
                 }
@@ -122,7 +145,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<S> {
     }
     async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> io::Result<usize> {
         timed(
-            Deadline::new(Instant::now(), self.cfg.silence),
+            self.cfg.clock,
+            Deadline::new((self.cfg.clock)(), self.cfg.silence),
             futures_lite::AsyncReadExt::read(r.reader(), b),
         )
         .await
@@ -142,10 +166,11 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     app: &App,
     cfg: Config,
-    info: ContextInfo,
+    mut info: ContextInfo,
     evict: Arc<Pressure>,
     upgrade: bool,
 ) -> io::Result<Option<Upgraded<S>>> {
+    info.clock = Some(cfg.clock);
     let (_hold, rx) = watch::channel(false);
     let mut wire = Socket {
         stream,
@@ -183,11 +208,16 @@ impl App {
     /// slot until it returns.
     pub fn request_timeout(&mut self, budget: Duration) {
         self.layer(move |req, next| async move {
-            timed(Deadline::new(Instant::now(), budget), async {
-                Ok(next.run(req).await)
-            })
-            .await
-            .unwrap_or_else(|_| crate::Response::new(503).close().into())
+            let clock = req.info.clock.unwrap_or(Instant::now);
+            let deadline = Deadline::new(clock(), budget);
+            if let Ok(left) = deadline.left(clock())
+                && let Ok(reply) = timeout(left, next.run(req)).await
+                && deadline.left(clock()).is_ok()
+            {
+                return reply;
+            }
+            straumr_diagnostics::report!(straumr_diagnostics::Event::ServerRequestTimeout);
+            crate::Response::new(503).close().into()
         });
     }
 }
@@ -360,6 +390,7 @@ impl Server {
         if self.max_connections == 0 || self.max_pending == 0 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        use straumr_diagnostics::{Event as Diagnostic, ServerPhase, report};
         let mut tasks = JoinSet::new();
         let (stop, _) = watch::channel(false);
         let evict = Arc::new(Pressure::default());
@@ -371,26 +402,33 @@ impl Server {
         let result = loop {
             // Arrival order is also expiry order. Keep accepting under pressure
             // so waiters share elapsed time instead of waiting one budget each.
-            while pending
-                .front()
-                .is_some_and(|(_, _, start)| start.elapsed() >= self.admission_timeout)
-            {
+            while pending.front().is_some_and(|(_, _, start)| {
+                (self.config.clock)().saturating_duration_since(*start) >= self.admission_timeout
+            }) {
                 pending.pop_front();
             }
             evict.full.store(!pending.is_empty(), Ordering::Release);
-            let wait = pending
-                .front()
-                .map(|(_, _, start)| self.admission_timeout.saturating_sub(start.elapsed()));
-            let backoff =
-                retry.map(|start| Duration::from_millis(25).saturating_sub(start.elapsed()));
+            let wait = pending.front().map(|(_, _, start)| {
+                self.admission_timeout
+                    .saturating_sub((self.config.clock)().saturating_duration_since(*start))
+            });
+            let backoff = retry.map(|start| {
+                Duration::from_millis(25)
+                    .saturating_sub((self.config.clock)().saturating_duration_since(start))
+            });
             let (stream, peer) = tokio::select! {
                 biased;
                 _ = &mut shutdown => break Ok(()),
-                _ = tasks.join_next(), if !tasks.is_empty() => continue,
+                joined = tasks.join_next(), if !tasks.is_empty() => {
+                    if joined.is_some_and(|result| result.is_err()) {
+                        report!(Diagnostic::ServerTaskPanicked);
+                    }
+                    continue;
+                },
                 _ = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => continue,
                 _ = std::future::ready(()), if !pending.is_empty() && tasks.len() < self.max_connections => {
                     let (stream, peer, start) = pending.pop_front().unwrap();
-                    if start.elapsed() >= self.admission_timeout {
+                    if (self.config.clock)().saturating_duration_since(start) >= self.admission_timeout {
                         continue;
                     }
                     if !pending.is_empty() {
@@ -406,20 +444,25 @@ impl Server {
                     Ok(v) if tasks.len() < self.max_connections => v,
                     Ok((stream, peer)) => {
                         if pending.len() < self.max_pending && !self.admission_timeout.is_zero() {
-                            pending.push_back((stream, peer, Instant::now()));
+                            pending.push_back((stream, peer, (self.config.clock)()));
                             evict.full.store(true, Ordering::Release);
                             evict.idle.notify_one();
                         }
                         continue;
                     }
                     Err(e) if crate::blocking::listener::retryable_accept(&e) => {
-                        retry = Some(Instant::now());
+                        report!(Diagnostic::ServerAcceptRetry { kind: e.kind() });
+                        retry = Some((self.config.clock)());
                         continue;
                     }
                     Err(e) => break Err(e),
                 },
             };
             id += 1;
+            report!(Diagnostic::ServerAccepted {
+                id,
+                listener: self.listener
+            });
             let mut rx = stop.subscribe();
             let info = ContextInfo {
                 peer,
@@ -433,36 +476,66 @@ impl Server {
             let handshake = self.handshake_timeout;
             let evict = evict.clone();
             let hooks = hooks.clone();
+            let listener = self.listener;
             tasks.spawn(async move {
-                stream.setup(cfg.write_timeout)?;
-                let ready = tokio::select! {
-                    _ = stopped(&mut rx) => return Ok(()),
-                    r = timeout(handshake,(hooks.0)(stream)) => r.map_err(|_|io::ErrorKind::TimedOut)??,
-                };
-                #[cfg(feature = "tls")]
-                let info = ContextInfo {
-                    tls: ready.tls,
-                    ..info
-                };
-                if let Some(up) =
-                    connection(ready.stream, &app, cfg, info, evict, hooks.1.is_some()).await?
-                {
-                    let callback = hooks.1.as_ref().ok_or(io::ErrorKind::Unsupported)?;
-                    callback(up).await?;
+                let mut phase = ServerPhase::Setup;
+                let result = async {
+                    stream.setup(cfg.write_timeout)?;
+                    phase = ServerPhase::Handshake;
+                    let ready = tokio::select! {
+                        _ = stopped(&mut rx) => return Ok(()),
+                        r = timeout(handshake, (hooks.0)(stream)) => {
+                            r.map_err(|_| io::ErrorKind::TimedOut)??
+                        }
+                    };
+                    #[cfg(feature = "tls")]
+                    let info = ContextInfo {
+                        tls: ready.tls,
+                        ..info
+                    };
+                    phase = ServerPhase::Connection;
+                    if let Some(up) =
+                        connection(ready.stream, &app, cfg, info, evict, hooks.1.is_some()).await?
+                    {
+                        phase = ServerPhase::Upgrade;
+                        let callback = hooks.1.as_ref().ok_or(io::ErrorKind::Unsupported)?;
+                        callback(up).await?;
+                    }
+                    Ok::<(), io::Error>(())
                 }
-                Ok::<(), io::Error>(())
+                .await;
+                if let Err(error) = &result {
+                    report!(Diagnostic::ServerFailed {
+                        id,
+                        listener,
+                        phase,
+                        kind: error.kind()
+                    });
+                }
+                result
             });
         };
         drop(pending);
         evict.full.store(false, Ordering::Release);
         stop.send_replace(true);
+        report!(Diagnostic::ServerStopping { forced: false });
         if timeout(self.drain_timeout, async {
-            while tasks.join_next().await.is_some() {}
+            while let Some(result) = tasks.join_next().await {
+                if result.is_err() {
+                    report!(Diagnostic::ServerTaskPanicked);
+                }
+            }
         })
         .await
         .is_err()
         {
-            tasks.shutdown().await
+            report!(Diagnostic::ServerStopping { forced: true });
+            report!(Diagnostic::ServerDrained {
+                survivors: tasks.len()
+            });
+            tasks.shutdown().await;
+        } else {
+            report!(Diagnostic::ServerDrained { survivors: 0 });
         }
         result
     }
@@ -491,8 +564,9 @@ impl Setup for TcpStream {
     fn setup(&self, _write: Duration) -> io::Result<()> {
         self.set_nodelay(true)?;
         let socket = socket2::SockRef::from(self);
-        socket
-            .set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(Duration::from_secs(60)))?;
+        socket.set_tcp_keepalive(
+            &socket2::TcpKeepalive::new().with_time(straumr_http_core::DEFAULT_TCP_KEEPALIVE),
+        )?;
         #[cfg(target_os = "linux")]
         socket.set_tcp_user_timeout(Some(_write.max(Duration::from_secs(90))))?;
         Ok(())
@@ -513,8 +587,10 @@ pub fn sse() -> (tokio::io::DuplexStream, super::Reply) {
     (tx, super::Reply::sse(rx.compat()))
 }
 
-/// Bound Unix socket in an operator-controlled directory. Never remove a
-/// stale path at bind or unlink a replacement at shutdown.
+/// Bound Unix socket in an operator-controlled directory. At bind a socket
+/// file no listener serves (left by a crash) is replaced; a live listener's
+/// path is `AddrInUse` and any other file `AlreadyExists`. A replacement is
+/// never unlinked at shutdown.
 #[cfg(unix)]
 pub struct Local {
     listener: tokio::net::UnixListener,
@@ -524,7 +600,13 @@ pub struct Local {
 impl Local {
     pub fn bind(path: impl Into<std::path::PathBuf>) -> io::Result<Self> {
         let path = std::path::absolute(path.into())?;
-        let listener = tokio::net::UnixListener::bind(&path)?;
+        super::local::prepare(&path)?;
+        let listener = tokio::net::UnixListener::bind(&path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("binding Unix socket {}: {error}", path.display()),
+            )
+        })?;
         Ok(Self {
             listener,
             _file: super::local::SocketFile::new(path)?,

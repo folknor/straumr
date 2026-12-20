@@ -86,11 +86,17 @@ impl<W: std::io::Write + Send> WriterKeyLog<W> {
 impl<W: std::io::Write + Send> KeyLog for WriterKeyLog<W> {
     fn log(&self, label: &str, client_random: &[u8; 32], secret: &[u8]) {
         let line = keylog_line(label, client_random, secret);
-        // Errors here are intentionally swallowed: the handshake must not
-        // fail because the keylog file went away.
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = w.write_all(line.as_bytes());
-            let _ = w.flush();
+        use straumr_diagnostics::{Event, report};
+        // Key logging stays best effort. Report only local I/O kinds after
+        // releasing the writer lock, without the line, label or destination.
+        let (write, flush) = if let Ok(mut w) = self.writer.lock() {
+            (w.write_all(line.as_bytes()), w.flush())
+        } else {
+            report!(Event::TlsKeyLogUnavailable);
+            return;
+        };
+        for error in [write.err(), flush.err()].into_iter().flatten() {
+            report!(Event::TlsKeyLogFailed { kind: error.kind() });
         }
     }
 }
@@ -244,16 +250,13 @@ fn probe_uid_in(dir: &std::path::Path) -> std::io::Result<u32> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::sync::atomic::{AtomicU32, Ordering};
     static SEQ: AtomicU32 = AtomicU32::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
     let mut last = None;
     // The name only has to be unused: `create_new` fails on any existing
     // entry (a symbolic link included) rather than opening it, so a name
     // somebody guessed costs a retry, never a wrong answer.
     for _ in 0..8 {
         let name = alloc::format!(
-            ".purecrypto-keylog-probe-{}-{nanos:x}-{}",
+            ".straumr-tls-keylog-probe-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         );
@@ -269,7 +272,7 @@ fn probe_uid_in(dir: &std::path::Path) -> std::io::Result<u32> {
                 // re-pointed in a directory others can write to.
                 let uid = f.metadata().map(|m| m.uid());
                 drop(f);
-                let _ = std::fs::remove_file(&probe);
+                drop(std::fs::remove_file(&probe));
                 return uid;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
@@ -474,17 +477,8 @@ mod tests {
     #[test]
     fn file_keylog_refuses_symlinks_and_tightens_existing_files() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::path::PathBuf::from(
-            std::env::var_os("STRAUMR_TEST_ROOT")
-                .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
-        )
-        .join("../../target")
-        .join(alloc::format!(
-            "purecrypto-keylog-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = straumr_test_support::Scratch::new("keylog");
+        let dir = scratch.path();
 
         // A pre-existing, group/world-readable file: opened and tightened.
         let existing = dir.join("existing.log");
@@ -510,7 +504,7 @@ mod tests {
         assert!(!dir.join("nowhere.log").exists());
 
         // A directory is not a regular file.
-        assert!(file_keylog(&dir).is_err());
+        assert!(file_keylog(dir).is_err());
 
         // A second hard link to an existing file: refused, mode untouched.
         let linked = dir.join("linked.log");
@@ -536,14 +530,12 @@ mod tests {
         assert_eq!(std::fs::metadata(&fresh).unwrap().len(), 2 * len, "appends");
 
         // No probe file is left behind.
-        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        let leftovers: Vec<_> = std::fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|n| n.contains("keylog-probe"))
             .collect();
         assert!(leftovers.is_empty(), "probe files left: {leftovers:?}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A pre-existing keylog file owned by another user was accepted when
@@ -571,21 +563,12 @@ mod tests {
     #[test]
     fn file_creation_uid_matches_files_this_process_creates() {
         use std::os::unix::fs::MetadataExt;
-        let dir = std::path::PathBuf::from(
-            std::env::var_os("STRAUMR_TEST_ROOT")
-                .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
-        )
-        .join("../../target")
-        .join(alloc::format!(
-            "purecrypto-keylog-uid-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = straumr_test_support::Scratch::new("keylog");
+        let dir = scratch.path();
         let mine = dir.join("mine.log");
         std::fs::write(&mine, b"").unwrap();
         let uid = std::fs::metadata(&mine).unwrap().uid();
-        assert_eq!(probe_uid_in(&dir).unwrap(), uid);
+        assert_eq!(probe_uid_in(dir).unwrap(), uid);
         assert_eq!(file_creation_uid(&mine).unwrap(), uid);
         // A directory that does not exist: falls back to the temp dir.
         assert_eq!(
@@ -593,12 +576,7 @@ mod tests {
             uid
         );
         assert!(probe_uid_in(&dir.join("missing")).is_err());
-        assert_eq!(
-            std::fs::read_dir(&dir).unwrap().count(),
-            1,
-            "probes removed"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1, "probes removed");
     }
 
     /// The `O_NOFOLLOW` value is the kernel's for this target: on its own
@@ -614,17 +592,8 @@ mod tests {
         let Some(flag) = o_nofollow() else {
             return;
         };
-        let dir = std::path::PathBuf::from(
-            std::env::var_os("STRAUMR_TEST_ROOT")
-                .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
-        )
-        .join("../../target")
-        .join(alloc::format!(
-            "purecrypto-nofollow-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = straumr_test_support::Scratch::new("keylog");
+        let dir = scratch.path();
         let target = dir.join("target.log");
         std::fs::write(&target, b"").unwrap();
         let link = dir.join("link.log");
@@ -637,6 +606,5 @@ mod tests {
         };
         assert!(open(&target).is_ok(), "a regular file opens");
         assert!(open(&link).is_err(), "O_NOFOLLOW must refuse the link");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

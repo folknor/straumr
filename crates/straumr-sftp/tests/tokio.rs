@@ -7,7 +7,6 @@ use std::fs;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker, ready};
@@ -135,7 +134,8 @@ fn a_dropped_upload_resumes_exactly() {
             let mut checkpoint = UploadCheckpoint::default();
             let upload = sftp.upload_with(&path, &content[..], &options, &mut checkpoint);
             if drop_after(times, upload).await.is_none() {
-                let rest = &content[checkpoint.offset as usize..];
+                let rest = &content[usize::try_from(checkpoint.offset)
+                    .expect("the offset is within the content")..];
                 sftp.upload_with(&path, rest, &options, &mut checkpoint)
                     .await
                     .unwrap();
@@ -198,7 +198,7 @@ fn time_limits_hold() {
             ..quick()
         };
         let started = Instant::now();
-        let mut command = Command::new("sleep");
+        let mut command = straumr_test_support::require_peer("sleep");
         command.arg("30");
         let error = Sftp::from_command(command, options).await.unwrap_err();
         assert!(matches!(error, Error::TimedOut(_)), "{error}");
@@ -226,7 +226,7 @@ fn time_limits_hold() {
 #[test]
 fn a_process_that_fails_says_why() {
     run(async {
-        let mut command = Command::new("/bin/sh");
+        let mut command = straumr_test_support::require_peer("sh");
         command.args(["-c", "echo went wrong >&2; exit 7"]);
         match Sftp::from_command(command, quick()).await.unwrap_err() {
             Error::Connect(failure) => {
@@ -251,7 +251,7 @@ fn any_stream_will_do() {
         let mut pipes = tokio::io::join(child.stdout.take().unwrap(), child.stdin.take().unwrap());
         tokio::spawn(async move {
             let mut server = server;
-            let _ = tokio::io::copy_bidirectional(&mut server, &mut pipes).await;
+            drop(tokio::io::copy_bidirectional(&mut server, &mut pipes).await);
         });
         let mut sftp = Sftp::from_io(read, write, quick()).await.unwrap();
         let dir = Scratch::new();
@@ -401,7 +401,7 @@ fn chunks_are_sent_while_the_source_waits() {
         sender.send(()).unwrap();
         let mut sftp = scripted(&[], move |r| {
             if r.kind == WRITE {
-                let _ = sender.send(());
+                let _sent = sender.send(());
             }
             async move {
                 Some(match r.kind {
@@ -427,7 +427,7 @@ fn chunks_are_sent_while_the_source_waits() {
 fn the_process_is_killed_even_if_its_last_words_are_not_awaited() {
     run(async {
         let dir = Scratch::new();
-        let mut command = Command::new("/bin/sh");
+        let mut command = straumr_test_support::require_peer("sh");
         // Speaks SFTP, then closes its output and stays.
         command
             .args([

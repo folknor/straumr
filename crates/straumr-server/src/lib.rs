@@ -37,41 +37,16 @@
 #![deny(unsafe_code)]
 extern crate alloc;
 
-mod body;
-mod buffer;
-mod chunked;
-mod class;
-mod date;
-mod error;
-mod forward;
-mod head;
-mod limits;
-mod message;
-mod method;
-mod preface;
-mod raw;
-mod redact;
-mod scan;
-mod server;
-pub mod status;
-mod write;
-
-pub use chunked::{ChunkStep, ChunkedDecoder};
-pub use date::{DateCache, HttpDate};
-pub use error::HttpError;
-pub use forward::is_hop_by_hop;
-pub use head::{
-    BodyFraming, FieldSpan, HeaderValues, Headers, ListElements, RequestHead, Span, TargetForm,
-    Version,
+// The HTTP/1.1 message layer, grammar, and sans-IO engine are
+// straumr-http-core's, shared with the client; this crate adds the drivers.
+pub use straumr_http_core::{
+    BodyFraming, BodyPlan, ChunkStep, ChunkedDecoder, DateCache, FieldSpan, HeadFacts,
+    HeaderValues, Headers, HttpDate, HttpError, Limits, ListElements, Method, MethodSet,
+    OutgoingBody, Output, OwnedRequestHead, Parsed, ParsedRequest, Progress, RawHead, RequestHead,
+    Response, ResponseHeadRef, ServerConn, ServerEvent, Span, StatusClass, TargetForm, Version,
+    is_h2_preface, is_hop_by_hop, parse_request_head, reason_phrase, status, status_allows_body,
+    status_class,
 };
-pub use limits::Limits;
-pub use message::Response;
-pub use method::{Method, MethodSet};
-pub use preface::is_h2_preface;
-pub use raw::{HeadFacts, OwnedRequestHead, Parsed, ParsedRequest, RawHead, parse_request_head};
-pub use server::{Progress, ServerConn, ServerEvent};
-pub use status::{StatusClass, reason_phrase, status_allows_body, status_class};
-pub use write::{BodyPlan, OutgoingBody, Output, ResponseHeadRef};
 
 pub mod blocking;
 pub mod router;

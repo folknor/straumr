@@ -7,6 +7,10 @@
 //! 12-byte nonce, in-place buffer, 16-byte tag, constant-time tag check on open.
 //!
 //! As with any (key, nonce)-based AEAD, a nonce must never repeat under one key.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use super::chacha20::ChaCha20;
 use super::poly1305::Poly1305;

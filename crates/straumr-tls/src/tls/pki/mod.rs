@@ -15,7 +15,7 @@ pub(crate) use ocsp::check_stapled_ocsp_for_issuer;
 pub(crate) use verify::{LeafIssuer, verify_chain_with_crls_verified};
 pub(crate) const MAX_CERTIFICATE_ENTRIES: usize = 64;
 #[allow(unused_imports)]
-pub use policy::PolicyOptions;
+pub(crate) use policy::PolicyOptions;
 #[allow(unused_imports)]
 pub use store::RootCertStore;
 #[allow(unused_imports)]

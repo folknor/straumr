@@ -13,6 +13,18 @@
 //! workloads (Ed25519 signature verification): they take data-dependent
 //! branches and perform table lookups indexed by the scalar, so they must
 //! never see secret scalars or secret points.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
+#![allow(
+    clippy::cast_possible_wrap,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
+#![allow(
+    clippy::cast_sign_loss,
+    reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
+)]
 
 use super::base_table::{ED25519_BASE_2_256, ED25519_BASE_ODD, ED25519_BASE_TABLE};
 use super::field::{Fe, Field, ScalarInt, eq_mask, mask_from_bit};
@@ -609,7 +621,7 @@ impl Field {
         let out = to_ext(&add(&e, &last));
         last.zeroize();
         digits.zeroize();
-        for entry in table.iter_mut() {
+        for entry in &mut table {
             entry.zeroize();
         }
         out
@@ -886,7 +898,7 @@ mod tests {
             }
         };
         let mut base = f.base();
-        for window in ED25519_BASE_TABLE.iter() {
+        for window in &ED25519_BASE_TABLE {
             let mut acc = base;
             for (j, entry) in window.iter().enumerate() {
                 if j > 0 {
@@ -1195,7 +1207,7 @@ mod tests {
         scalars[5][31] = 0x80;
         scalars[6] = [0x88; 32]; // every signed radix-16 digit −8
         let mut rng = HmacDrbg::<Sha256>::new(b"ed25519-ref-formulas", b"nonce", &[]);
-        for s in scalars[7..].iter_mut() {
+        for s in &mut scalars[7..] {
             rng.fill_bytes(s);
         }
 
@@ -1252,7 +1264,7 @@ mod tests {
         scalars[2] = [0x88; 32];
         scalars[3] = [0x77; 32];
         scalars[4][0] = 1;
-        for s in scalars[5..].iter_mut() {
+        for s in &mut scalars[5..] {
             rng.fill_bytes(s);
         }
         for p in &points {

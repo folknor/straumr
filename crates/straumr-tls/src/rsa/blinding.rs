@@ -26,6 +26,10 @@
 //! `std`): an operation that finds the cache busy - another thread is using
 //! the same key - takes the stateless path (fresh blinder, inverse folded
 //! into the exponentiation) instead of waiting.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -219,7 +223,7 @@ impl BlindingCache {
 
 impl Drop for BlindingCache {
     fn drop(&mut self) {
-        for w in self.words.iter_mut() {
+        for w in &mut self.words {
             crate::zeroize::Zeroize::zeroize(w.get_mut());
         }
     }

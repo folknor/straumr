@@ -13,6 +13,24 @@ use straumr_sftp::{
     SessionOptions, UploadCheckpoint, UploadOptions,
 };
 
+#[test]
+fn pipe_read_error_keeps_its_subject() {
+    struct BrokenReader;
+    impl Read for BrokenReader {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    }
+
+    let result = straumr_sftp::Sftp::from_io(BrokenReader, io::sink(), None, impatient());
+    let Err(Error::Connect(failure)) = result else {
+        panic!("the read failure should stop SFTP startup");
+    };
+    let error = failure.io.expect("pipe error");
+    assert_eq!(error.operation, "reading SFTP output");
+    assert_eq!(error.kind, io::ErrorKind::PermissionDenied);
+}
+
 const POSIX_RENAME: &[(&str, &str)] = &[("posix-rename@openssh.com", "1")];
 
 fn impatient() -> SessionOptions {
@@ -31,7 +49,9 @@ fn file(content: Vec<u8>, chunk: usize) -> impl FnMut(&Seen) -> Option<Vec<u8>> 
             FSTAT => attrs(r.id, content.len() as u64, 1),
             READ => {
                 let (offset, len) = r.range();
-                let rest = content.get(offset as usize..).unwrap_or_default();
+                let rest = content
+                    .get(usize::try_from(offset).unwrap_or(usize::MAX)..)
+                    .unwrap_or_default();
                 match rest.len().min(len as usize).min(chunk) {
                     0 => status(r.id, 1),
                     n => data(r.id, &rest[..n]),

@@ -6,7 +6,7 @@ project = "straumr"
 # the server's `tls` and `web` family, WebSocket dial, `system-trust`, and
 # ureq. brokkr has no `all_features` key, so the features are listed, and
 # this is a virtual workspace, so `packages` names every member to make
-# `--features` legal. A feature added to a crate is added here too.
+# `--features` legal. The workspace script verifies the inventory against Cargo manifests.
 #
 # `parallel` runs the prebuilt test binaries concurrently under one budget of
 # tests in flight, instead of cargo running them one after another; without
@@ -18,37 +18,44 @@ project = "straumr"
 name = "all"
 packages = [
     "straumr",
+    "straumr-diagnostics",
     "straumr-http",
+    "straumr-http-core",
     "straumr-proxy",
     "straumr-server",
     "straumr-sftp",
+    "straumr-test-support",
     "straumr-tls",
     "straumr-ws",
 ]
 features = [
-    "straumr/tls", "straumr/server", "straumr/http", "straumr/ws",
+    "straumr-diagnostics/observer", "straumr-diagnostics/log",
+    "straumr/tls", "straumr/server", "straumr/http-core", "straumr/http", "straumr/ws",
     "straumr/proxy", "straumr/sftp", "straumr/tokio", "straumr/ureq",
     "straumr/pac", "straumr/futures-io", "straumr/ws-dial", "straumr/native-roots",
     "straumr/webpki-roots", "straumr/server-tls", "straumr/system-trust",
     "straumr/web", "straumr/json", "straumr/form", "straumr/multipart",
     "straumr/files", "straumr/compression", "straumr/stub",
-    "straumr-http/client", "straumr-http/webpki-roots",
+    "straumr/public-suffix",
+    "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
-    "straumr-http/tokio",
-    "straumr-proxy/http", "straumr-proxy/tokio", "straumr-proxy/pac",
+    "straumr-http/tokio", "straumr-http/public-suffix",
+    "straumr-http-core/client",
+    "straumr-proxy/http-connector", "straumr-proxy/tokio", "straumr-proxy/pac",
     "straumr-proxy/webpki-roots", "straumr-proxy/native-roots",
-    "straumr-proxy/system-trust",
+    "straumr-proxy/system-trust", "straumr-proxy/public-suffix",
     "straumr-server/web", "straumr-server/tokio", "straumr-server/tls",
     "straumr-server/json", "straumr-server/form", "straumr-server/multipart",
     "straumr-server/files", "straumr-server/compression",
-    "straumr-server/stub",
+    "straumr-server/stub", "straumr-server/public-suffix",
     "straumr-sftp/tokio",
     "straumr-tls/client", "straumr-tls/server", "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
-    "straumr-tls/futures-io",
+    "straumr-tls/futures-io", "straumr-tls/public-suffix",
     "straumr-ws/tokio", "straumr-ws/dial", "straumr-ws/webpki-roots",
     "straumr-ws/native-roots", "straumr-ws/system-trust",
+    "straumr-ws/public-suffix",
 ]
 parallel = { budget = "cores" }
 
@@ -58,3 +65,119 @@ default_package = "straumr-server"
 
 [bin]
 debug = true
+
+# The conventions below are the ones the owner's other workspaces share;
+# docs/lints.md says what each holds and why. All of them read text only and
+# cost the check well under a second.
+
+
+# Source line numbers drift the moment the file is edited. Cite the file and
+# the symbol instead.
+[[textlint]]
+name = "docs-cite-no-line-numbers"
+pattern = '\b[\w/.-]+\.rs:\d+'
+paths = ["README.md", "AGENTS.md", "docs/**/*.md", "crates/*/README.md"]
+message = "source line numbers drift; cite the file and the symbol instead"
+
+# notes/ carries no truth guarantee, so nothing durable may cite it: not a
+# doc, not a code comment, which outlives the note it would point at.
+[[textlint]]
+name = "durable-text-never-cites-notes"
+pattern = '\bnotes/'
+paths = ["README.md", "AGENTS.md", "docs/**/*.md", "crates/**/*.rs", "crates/**/*.md", "crates/**/Cargo.toml", "Cargo.toml", "deny.toml", "scripts/**/*.py"]
+message = "notes/ is transient; carry the context inline or cite docs/"
+
+# A build script's rustc-env reaches every target of its package, so a value
+# that changes recompiles the package and everything above it on every check.
+[[textlint]]
+name = "build-scripts-set-no-rustc-env"
+pattern = 'cargo::?rustc-env'
+paths = ["**/build.rs"]
+message = "a build script's rustc-env recompiles the whole package graph when it changes; read the value at run time instead"
+
+# Pure Rust: repository lockfiles against deny.toml (sources, bans, no -sys crate or
+# `links` wrapping C, licences). After clippy, so the build's sources are in
+# the registry cache to read licences from.
+[[script_check]]
+name = "deps"
+command = "python3 -I scripts/check_deps.py"
+expect = "deps ok"
+match = "last-line"
+stage = "pre-test"
+
+[[textlint]]
+name = "no-constant-cfg-predicates"
+pattern = '\b(?:all|any)\(\s*\)'
+paths = ["crates/straumr-tls/src/**/*.rs"]
+message = "simplify empty cfg predicates and their enclosing conditions"
+
+[manifest]
+lints_workspace_required = true
+
+[[lint_sweep]]
+name = "default"
+
+[[lint_sweep]]
+name = "minimal"
+no_default_features = true
+
+[[lint_sweep]]
+name = "server-web"
+packages = ["straumr-server"]
+features = ["web"]
+no_default_features = true
+
+[[lint_sweep]]
+name = "server-stub"
+packages = ["straumr-server"]
+features = ["stub"]
+no_default_features = true
+
+[[lint_sweep]]
+name = "tls-ureq"
+packages = ["straumr-tls"]
+features = ["ureq"]
+no_default_features = true
+
+# No sweep for other targets (Windows, AArch64, macOS): the owner does not
+# want them checked on every run. Type-check them by hand when that code
+# changes.
+
+[[script_check]]
+name = "workspace"
+command = "python3 -I scripts/check_workspace.py"
+expect = "workspace ok"
+match = "last-line"
+stage = "pre-test"
+
+[[textlint]]
+name = "test-scratch-outside-build-dir"
+pattern = 'CARGO_TARGET_TMPDIR|\.\./\.\./target'
+paths = ["crates/**/*.rs"]
+message = "use the test support Scratch directory for test output"
+
+[[textlint]]
+name = "test-peer-resolution"
+pattern = 'Command::new\("(openssl|curl|node|ssh|ssh-keygen|sshd|sftp-server|gzip|zstd)"\)'
+paths = ["crates/*/tests/**/*.rs"]
+message = "resolve host programs through straumr_test_support"
+
+[[textlint]]
+name = "test-environment-owners"
+pattern = '"STRAUMR_[A-Z_]+"'
+paths = ["crates/**/*.rs"]
+exclude = ["crates/straumr-test-support/src/lib.rs", "crates/straumr-tls/src/cpu.rs", "crates/straumr-ws/tests/support/test_env.rs"]
+message = "declare the variable in its test environment owner and document it in docs/test-environment.md"
+
+[[textlint]]
+name = "diagnostic-facade-owner"
+pattern = '\b(?:log|tracing)::(?:trace|debug|info|warn|error|log|event)!\s*\(|\b(?:use|extern crate)\s+(?:log|tracing)\b'
+paths = ["crates/*/src/**/*.rs"]
+exclude = ["crates/straumr-diagnostics/src/lib.rs"]
+message = "route library diagnostics through straumr-diagnostics"
+
+[[textlint]]
+name = "sftp-temporary-name-entropy"
+pattern = '\bRandomState\b'
+paths = ["crates/straumr-sftp/src/**/*.rs"]
+message = "use the session's fallible entropy source for temporary upload names"

@@ -72,3 +72,11 @@ else writes to it: the protocol cannot show that.
 lost during the rename, nobody can tell whether it happened. That is
 `Error::CommitUnknown`. In the same way, any change whose reply was lost may or
 may not have been made.
+
+## Memory allocator
+
+The crate never sets a global allocator and needs none in particular. A read
+reply is tens to hundreds of KiB, so the client hands each one's buffer back
+with `Session::recycle` once its bytes are delivered, and the next reply is
+decoded into it; a driver of its own does the same. Which allocator a service
+runs on is the application's decision.

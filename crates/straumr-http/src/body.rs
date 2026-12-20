@@ -125,11 +125,18 @@ impl AsyncRead for Checked {
 /// Streaming multipart/form-data with per-part length enforcement.
 #[derive(Default)]
 pub struct Multipart {
+    boundary_salt: Option<[u8; 16]>,
     parts: Vec<(String, Body)>,
 }
 impl Multipart {
     pub fn new() -> Self {
         Self::default()
+    }
+    /// Uses a caller-supplied salt for the multipart boundary. Choose a
+    /// fresh, unpredictable salt in production.
+    pub fn with_boundary_salt(mut self, salt: [u8; 16]) -> Self {
+        self.boundary_salt = Some(salt);
+        self
     }
     pub fn text(self, name: &str, value: impl Into<Vec<u8>>) -> Result<Self> {
         self.part(name, None, "text/plain; charset=utf-8", Body::bytes(value))
@@ -157,8 +164,14 @@ impl Multipart {
         Ok(self)
     }
     pub(crate) fn finish(self) -> Result<(Body, String)> {
-        let mut salt = [0; 16];
-        getrandom::fill(&mut salt).map_err(|_| Error::Invalid)?;
+        let salt = match self.boundary_salt {
+            Some(salt) => salt,
+            None => {
+                let mut salt = [0; 16];
+                getrandom::fill(&mut salt).map_err(|_| Error::RandomUnavailable)?;
+                salt
+            }
+        };
         let boundary = format!("straumr-{:032x}", u128::from_le_bytes(salt));
         let mut len = Some(0u64);
         let mut parts = std::collections::VecDeque::new();

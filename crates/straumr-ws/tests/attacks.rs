@@ -182,7 +182,7 @@ fn test_attack_slow_head_shrunk_buffer_refused() {
     assert_eq!(reader.server(&wire[..30]).unwrap(), None);
     assert_eq!(
         reader.server(&wire[..10]).unwrap_err(),
-        HandshakeError::InvalidRequest
+        HandshakeError::BufferShrank
     );
 }
 

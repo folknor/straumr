@@ -105,7 +105,10 @@ pub(crate) fn sign_rsa_pss<R: RngCore>(
         PssHash::Sha384 => key.sign_pss::<Sha384, _>(content, rng),
         PssHash::Sha512 => key.sign_pss::<Sha512, _>(content, rng),
     }
-    .map_err(|_| Error::HandshakeFailure)
+    .map_err(|error| match error {
+        crate::rsa::Error::Entropy(error) => Error::Entropy(error),
+        _ => Error::HandshakeFailure,
+    })
 }
 
 /// A (D)TLS 1.2 server's (or client's) preference among the schemes an RSA
@@ -201,13 +204,13 @@ impl SigningSeed {
     pub(crate) fn reserve(
         cert: Option<&crate::tls::conn::ClientCertConfig>,
         rng: &mut impl RngCore,
-    ) -> Option<Self> {
-        if !matches!(cert?.key, ClientKey::Rsa(_) | ClientKey::RsaPss(..)) {
-            return None;
+    ) -> Result<Option<Self>, Error> {
+        if !cert.is_some_and(|cert| matches!(cert.key, ClientKey::Rsa(_) | ClientKey::RsaPss(..))) {
+            return Ok(None);
         }
         let mut seed = Zeroizing::new([0; 32]);
-        rng.fill_bytes(&mut seed[..]);
-        Some(Self(seed))
+        rng.try_fill_bytes(&mut seed[..]).map_err(Error::Entropy)?;
+        Ok(Some(Self(seed)))
     }
 }
 

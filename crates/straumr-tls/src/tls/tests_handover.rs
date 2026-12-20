@@ -100,7 +100,7 @@ fn pump(c: &mut Connection, s: &mut Connection) {
 fn connect(client_cfg: &Config, server_cfg: &Config) -> (Connection, Connection) {
     let mut c = Connection::client(client_cfg).unwrap();
     let mut s = Connection::server(server_cfg).unwrap();
-    let _ = c.handshake();
+    drop(c.handshake());
     pump(&mut c, &mut s);
     assert!(c.is_handshake_complete() && s.is_handshake_complete());
     (c, s)
@@ -342,7 +342,7 @@ fn export_requires_quiescence() {
         let mut c = Connection::client(&client_cfg).unwrap();
         let mut s = Connection::server(&server_cfg).unwrap();
         refused(&s);
-        let _ = c.handshake();
+        drop(c.handshake());
         s.feed(&c.pop().unwrap()).unwrap();
         refused(&s);
         refused(&c);
@@ -437,7 +437,7 @@ fn import_rejects_bad_blobs() {
         for i in 10..good.len() {
             let mut v = good.clone();
             v[i] ^= 0x80;
-            let _ = Connection::import_established(&v, &server_cfg);
+            drop(Connection::import_established(&v, &server_cfg));
         }
     }
 }

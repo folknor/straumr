@@ -16,6 +16,10 @@
 //! some torsion-tainted signatures that a cofactorless verifier rejects (never
 //! the reverse for canonical inputs), so implementations disagree on those
 //! edge cases - do not use this for consensus-critical validation.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 use crate::ct::ConstantTimeLess;
 use crate::ec::Error;
 use crate::ec::curve25519::field::{Field, ScalarInt};

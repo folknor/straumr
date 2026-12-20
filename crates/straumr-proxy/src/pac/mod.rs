@@ -14,7 +14,10 @@ pub use script::PacScript;
 #[derive(Debug)]
 #[cfg_attr(
     not(any(windows, target_os = "macos", feature = "pac")),
-    allow(dead_code)
+    expect(
+        dead_code,
+        reason = "No PAC backend constructs these outcomes on this target"
+    )
 )]
 pub(crate) enum Pac {
     Routes(Vec<Route>),
@@ -62,7 +65,12 @@ fn parse_entry(entry: &str) -> Option<Route> {
         "SOCKS5" => Scheme::Socks5h,
         _ => return None,
     };
-    if place.contains(['/', '@']) {
+    // A host, an address literal and a port, nothing else: a second address,
+    // a login, a path, a query or a fragment would make `Proxy::parse` read
+    // something the script did not plainly name, and a name longer than DNS
+    // allows is no host.
+    let allowed = |c: char| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']');
+    if place.len() > 300 || !place.chars().all(allowed) {
         return None;
     }
     Proxy::parse(&format!("{}://{place}", scheme.as_str()))
@@ -83,7 +91,13 @@ pub(crate) struct Engine {
     session: Option<crate::system::winhttp::Session>,
     #[cfg(windows)]
     auto_logon: bool,
-    #[cfg_attr(not(any(target_os = "macos", feature = "pac")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "macos", feature = "pac")),
+        expect(
+            dead_code,
+            reason = "Only the macOS and script backends read this timeout"
+        )
+    )]
     timeout: Duration,
     #[cfg(feature = "pac")]
     scripts: script::Cache,

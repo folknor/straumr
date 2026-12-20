@@ -3,12 +3,107 @@ resolver = "3"
 members = ["crates/*"]
 exclude = ["reference"]
 
+[workspace.dependencies]
+async-channel = "2"
+async-compression = { version = "0.4", default-features = false }
+async-io = "2"
+async-lock = "3"
+async-net = "2"
+base64 = "0.23"
+base64-022 = { package = "base64", version = "0.22", default-features = false }
+blocking = "1"
+boa_engine = { version = "0.22", default-features = false }
+bytes = "1"
+futures-core = { version = "0.3", default-features = false }
+futures-io = "0.3"
+futures-lite = "2"
+futures-sink = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false }
+getrandom = "0.4"
+http = "1"
+httparse = "1.10"
+idna = "1.1"
+log = "0.4"
+mzstd = { version = "0.2.18", default-features = false }
+percent-encoding = "2"
+proptest = { version = "1", default-features = false }
+rustix = "1"
+serde = "1"
+serde_json = "1"
+serde_urlencoded = "0.7"
+sha1 = { version = "0.10", default-features = false }
+socket2 = "0.6"
+straumr-diagnostics = { version = "0.1.0", path = "crates/straumr-diagnostics" }
+straumr-http = { version = "0.1.0", path = "crates/straumr-http", default-features = false }
+straumr-http-core = { version = "0.1.0", path = "crates/straumr-http-core", default-features = false }
+straumr-proxy = { version = "0.1.0", path = "crates/straumr-proxy", default-features = false }
+straumr-server = { version = "0.1.0", path = "crates/straumr-server", default-features = false }
+straumr-sftp = { version = "0.1.0", path = "crates/straumr-sftp", default-features = false }
+straumr-test-support = { path = "crates/straumr-test-support", version = "0.1.0" }
+straumr-tls = { version = "0.1.0", path = "crates/straumr-tls", default-features = false }
+straumr-ws = { version = "0.1.0", path = "crates/straumr-ws", default-features = false }
+tokio = { version = "1", default-features = false }
+tokio-util = "0.7"
+ureq = { version = "3.6", default-features = false }
+url = "2"
+webpki-root-certs = "1"
+windows-sys = "0.101"
+
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/folknor/straumr"
+
+# The lint policy a member inherits through `[lints] workspace = true`. A
+# crate opts in once it is clean; docs/lints.md lists which have. The clippy list
+# is the one the owner's other workspaces share; docs/lints.md says where each
+# entry comes from and how an exception is written. `unsafe_code` is not here:
+# each crate's lib.rs sets it, and the crates that need unsafe scope it module
+# by module.
+[workspace.lints.rust]
+# An `#[expect]` whose lint no longer fires is a stale exception.
+unfulfilled_lint_expectations = "deny"
+# Set by hand to type-check straumr-proxy's macOS module on another host.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(straumr_check_macos)"] }
+
+[workspace.lints.clippy]
+# Style: modern idiomatic Rust
+uninlined_format_args = "deny"
+cloned_instead_of_copied = "deny"
+redundant_closure_for_method_calls = "deny"
+semicolon_if_nothing_returned = "deny"
+manual_string_new = "deny"
+explicit_iter_loop = "deny"
+implicit_clone = "deny"
+unnecessary_sort_by = "deny"
+collapsible_match = "deny"
+if_same_then_else = "deny"
+needless_borrow = "deny"
+ptr_arg = "deny"
+redundant_locals = "deny"
+regex_creation_in_loops = "deny"
+unnecessary_unwrap = "deny"
+wrong_self_convention = "deny"
+needless_pass_by_value = "deny"
+# Safety: strict error handling
+unwrap_in_result = "deny"
+ok_expect = "deny"
+let_underscore_must_use = "deny"
+# Async safety
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+# Type safety
+large_enum_variant = "deny"
+clone_on_ref_ptr = "deny"
+float_cmp = "deny"
+cast_sign_loss = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+# Safety: no debug/placeholder code
+dbg_macro = "deny"
+todo = "deny"
 
 [profile.dev.package."*"]
 opt-level = 2

@@ -625,6 +625,7 @@ impl Tail {
         Failure {
             exit: exit.map(|exit| exit.to_string_lossy().into_owned()),
             message: text.to_owned(),
+            io: None,
         }
     }
 }

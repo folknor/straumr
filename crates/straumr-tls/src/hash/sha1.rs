@@ -3,6 +3,10 @@
 //! Cryptographically broken for collision resistance (SHAttered); provided for
 //! interoperability (TLS PRF legacy, Git, HMAC-SHA1, etc.). Avoid for new
 //! signature schemes.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use super::Digest;
 use super::block::{MdState, words_to_bytes_be};
@@ -26,10 +30,7 @@ pub(crate) const K1: [u32; 4] = [0x5a82_7999, 0x6ed9_eba1, 0x8f1b_bcdc, 0xca62_c
 /// path otherwise. Both produce identical state and are constant-time.
 #[inline]
 #[cfg_attr(
-    any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", any(all(), target_feature = "sha2"))
-    ),
+    any(target_arch = "x86_64", target_arch = "aarch64"),
     allow(unsafe_code)
 )]
 pub(super) fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
@@ -50,10 +51,7 @@ pub(super) fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
 /// otherwise loops the software compression.
 #[inline]
 #[cfg_attr(
-    any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", any(all(), target_feature = "sha2"))
-    ),
+    any(target_arch = "x86_64", target_arch = "aarch64"),
     allow(unsafe_code)
 )]
 fn compress_blocks(state: &mut [u32; 5], data: &[u8]) {
@@ -244,7 +242,7 @@ mod tests {
             let h_hw = h_sw;
             let mut block = [0u8; 64];
             next(); // advance
-            for b in block.iter_mut() {
+            for b in &mut block {
                 *b = (next() >> 24) as u8;
             }
             let mut a = h_sw;
@@ -261,11 +259,11 @@ mod tests {
         // `sha1nexte`-based recovery of the carried `e`).
         for nblocks in [1usize, 2, 5, 16] {
             let mut start = IV;
-            for v in start.iter_mut() {
+            for v in &mut start {
                 *v ^= next() as u32;
             }
             let mut blocks = alloc::vec![0u8; nblocks * 64];
-            for b in blocks.iter_mut() {
+            for b in &mut blocks {
                 *b = (next() >> 24) as u8;
             }
             let mut h_hw = start;

@@ -315,7 +315,9 @@ fn transfers_resume_after_the_server_is_killed() {
             if self.1 == 0
                 && let Some(pid) = self.2.take()
             {
-                let status = Command::new("kill").args(["-9", &pid.to_string()]).status();
+                let status = straumr_test_support::require_peer("kill")
+                    .args(["-9", &pid.to_string()])
+                    .status();
                 assert!(status.unwrap().success());
             }
         }
@@ -340,7 +342,7 @@ fn transfers_resume_after_the_server_is_killed() {
     // The shell prints its own process id as the server's, then becomes it.
     let start = || {
         let pid = dir.path("pid");
-        let mut command = Command::new("/bin/sh");
+        let mut command = straumr_test_support::require_peer("sh");
         command
             .args(["-c", "echo $$ > \"$1\"; exec \"$2\"", "sh"])
             .arg(&pid)
@@ -472,7 +474,7 @@ fn a_refused_download_leaves_the_local_file_alone() {
 #[test]
 fn processes_that_hang_fail_or_talk_are_handled() {
     let start = |script: &str, connect: u64| {
-        let mut command = Command::new("/bin/sh");
+        let mut command = straumr_test_support::require_peer("sh");
         command.args(["-c", script]);
         let options = SessionOptions {
             connect_timeout: Duration::from_millis(connect),

@@ -23,15 +23,18 @@ use alloc::sync::Arc;
 /// it satisfies the `R: RngCore` bound the per-(version, role) engines are
 /// generic over (the public enum itself cannot be generic).
 ///
-/// There is deliberately no `OsRng` default - a sans-I/O engine takes entropy
-/// as an input, so the caller must always supply a source via
-/// [`ConfigBuilder::rng`](super::ConfigBuilder::rng). `OsRng` is just one
-/// [`EntropySource`] the caller may choose to pass.
+/// The protocol engines receive the selected source through their constructors.
 struct ConfigRng(alloc::sync::Arc<dyn super::config::EntropySource>);
 
 impl RngCore for ConfigRng {
     fn fill_bytes(&mut self, dest: &mut [u8]) {
         self.0.fill(dest);
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
+        self.0.try_fill(dest).inspect_err(|_| {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::TlsEntropyUnavailable);
+        })
     }
 }
 
@@ -45,7 +48,10 @@ impl CryptoRng for ConfigRng {}
 fn config_rng(cfg: &Config) -> Result<ConfigRng, Error> {
     match &cfg.rng {
         Some(src) => Ok(ConfigRng(src.clone())),
-        None => Err(Error::MissingEntropySource),
+        None => {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::TlsEntropyUnavailable);
+            Err(Error::MissingEntropySource)
+        }
     }
 }
 
@@ -87,11 +93,6 @@ pub enum Step {
     /// async: register its fd with your reactor), then call
     /// [`drive`](Connection::drive) again. `None` means the op has no waitable
     /// descriptor - just call `drive` again. In-process keys never yield this.
-    #[cfg_attr(
-        not(all()),
-        doc = "",
-        doc = "[super::signer::Readiness::wait]: crate#no_std"
-    )]
     WantSigner(Option<super::signer::Readiness>),
     /// The handshake is complete; application data may flow.
     Complete,
@@ -139,11 +140,9 @@ struct Capture {
     offered: Option<Arc<Evidence>>,
 }
 
+#[cfg(test)]
 pub(super) fn clock() -> Option<u64> {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .map(|t| t.as_secs())
+    super::Clock::unix_seconds(&super::SystemClock)
 }
 
 impl ResumptionSession {
@@ -266,10 +265,16 @@ fn prepare_client(cfg: &mut Config) -> Result<Option<Capture>, Error> {
         && cfg.signer.is_none()
         && cfg.raw_public_key_spki.is_none()
         && cfg.client_cert_type_preference == [0];
-    let Some(issued) =
-        clock().filter(|_| x509 && anonymous_client && cfg.certificate_verifier.is_none())
+    let Some(issued) = cfg
+        .clock
+        .unix_seconds()
+        .filter(|_| x509 && anonymous_client && cfg.certificate_verifier.is_none())
     else {
-        cfg.resumption = None;
+        if cfg.resumption.take().is_some() {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::TlsResumptionDiscarded {
+                eligible: false,
+            });
+        }
         return Ok(None);
     };
     let verified = matches!(cfg.server_auth, ServerAuth::Builtin);
@@ -279,6 +284,9 @@ fn prepare_client(cfg: &mut Config) -> Result<Option<Capture>, Error> {
         .is_some_and(|s| !s.valid(cfg, issued, verified))
     {
         cfg.resumption = None;
+        straumr_diagnostics::report!(straumr_diagnostics::Event::TlsResumptionDiscarded {
+            eligible: true,
+        });
     }
     Ok(Some(Capture {
         issued,
@@ -304,6 +312,7 @@ pub struct Connection {
     /// Transparent pluggable signer (from [`Config::signer`]), brokered by
     /// [`Connection::drive`]. `None` when the identity signs in-process.
     signer: Option<alloc::sync::Arc<dyn super::signer::HandshakeSigner>>,
+    signer_entropy: Option<Arc<dyn super::EntropySource>>,
     /// The in-flight external signing operation, while [`Connection::drive`] is
     /// waiting on the signer's device.
     active_sign: Option<Box<dyn super::signer::SignOp>>,
@@ -441,6 +450,14 @@ impl ServerConnectionAuto {
         }
     }
 
+    fn write_tls_into(&mut self, out: &mut Vec<u8>) -> usize {
+        match &mut self.resolved {
+            Some(ResolvedServer::Tls13(c)) => c.write_tls_into(out),
+            Some(ResolvedServer::Tls12(c)) => c.write_tls_into(out),
+            None => super::conn::drain_into(&mut self.aborted_out, out),
+        }
+    }
+
     /// Queues a fatal alert and closes. Before the ClientHello resolved the
     /// version there is no engine (and no key): the alert goes out as a
     /// plaintext record, and nothing further is ever processed.
@@ -474,6 +491,14 @@ impl ServerConnectionAuto {
             Some(ResolvedServer::Tls13(c)) => c.take_received_plaintext(),
             Some(ResolvedServer::Tls12(c)) => c.take_received_plaintext(),
             None => Vec::new(),
+        }
+    }
+
+    fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
+        match &mut self.resolved {
+            Some(ResolvedServer::Tls13(c)) => c.take_received_into(out),
+            Some(ResolvedServer::Tls12(c)) => c.take_received_into(out),
+            None => 0,
         }
     }
 
@@ -654,6 +679,7 @@ impl ClientConnectionAuto {
         c.read_tls(wire_in);
         c.process_new_packets()?;
         if c.downgrade_requested() {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::TlsServerSelected12);
             // Server selected TLS 1.2: build a 1.2 engine adopting our sent
             // ClientHello, then replay the full buffered server flight into it.
             let mut t12 = Box::new(build_tls12_client_adopt(
@@ -695,6 +721,13 @@ impl ClientConnectionAuto {
         }
     }
 
+    fn write_tls_into(&mut self, out: &mut Vec<u8>) -> usize {
+        match &mut self.inner {
+            ClientInner::Tls13(c) => c.write_tls_into(out),
+            ClientInner::Tls12(c) => c.write_tls_into(out),
+        }
+    }
+
     fn send_application_data(&mut self, app: &[u8]) -> Result<(), Error> {
         match &mut self.inner {
             ClientInner::Tls13(c) => c.send_application_data(app),
@@ -706,6 +739,13 @@ impl ClientConnectionAuto {
         match &mut self.inner {
             ClientInner::Tls13(c) => c.take_received_plaintext(),
             ClientInner::Tls12(c) => c.take_received_plaintext(),
+        }
+    }
+
+    fn take_received_into(&mut self, out: &mut Vec<u8>) -> usize {
+        match &mut self.inner {
+            ClientInner::Tls13(c) => c.take_received_into(out),
+            ClientInner::Tls12(c) => c.take_received_into(out),
         }
     }
 
@@ -864,6 +904,7 @@ impl Connection {
             return Ok(Connection {
                 inner,
                 signer: config.signer.clone(),
+                signer_entropy: config.rng.clone(),
                 active_sign: None,
                 aborted: false,
                 heard: false,
@@ -881,6 +922,7 @@ impl Connection {
         Ok(Connection {
             inner,
             signer: config.signer.clone(),
+            signer_entropy: config.rng.clone(),
             active_sign: None,
             aborted: false,
             heard: false,
@@ -936,6 +978,7 @@ impl Connection {
                     return Ok(Connection {
                         inner,
                         signer: config.signer.clone(),
+                        signer_entropy: config.rng.clone(),
                         active_sign: None,
                         aborted: false,
                         heard: false,
@@ -948,6 +991,7 @@ impl Connection {
                     return Ok(Connection {
                         inner,
                         signer: config.signer.clone(),
+                        signer_entropy: config.rng.clone(),
                         active_sign: None,
                         aborted: false,
                         heard: false,
@@ -969,6 +1013,7 @@ impl Connection {
             return Ok(Connection {
                 inner,
                 signer: config.signer.clone(),
+                signer_entropy: config.rng.clone(),
                 active_sign: None,
                 aborted: false,
                 heard: false,
@@ -984,6 +1029,7 @@ impl Connection {
         Ok(Connection {
             inner,
             signer: config.signer.clone(),
+            signer_entropy: config.rng.clone(),
             active_sign: None,
             aborted: false,
             heard: false,
@@ -1028,7 +1074,6 @@ impl Connection {
     /// signature, or the device transport.
     ///
     /// ```no_run
-    /// # #[cfg(all())] {
     /// # use straumr_tls::tls::{Connection, Step};
     /// # fn run(conn: &mut Connection, sock: &mut std::net::TcpStream) -> std::io::Result<()> {
     /// use std::io::{Read, Write};
@@ -1050,7 +1095,6 @@ impl Connection {
     /// }
     /// # Ok(())
     /// # }
-    /// # }
     /// ```
     pub fn drive(&mut self) -> Result<Step, Error> {
         // An aborted connection only flushes its fatal alert.
@@ -1068,7 +1112,11 @@ impl Connection {
         {
             let op = {
                 let signer = self.signer.as_ref().ok_or(Error::InappropriateState)?;
-                signer.start_sign(req.scheme, &req.message)?
+                let entropy = self
+                    .signer_entropy
+                    .as_deref()
+                    .ok_or(Error::MissingEntropySource)?;
+                signer.start_sign_with_entropy(req.scheme, &req.message, entropy)?
             };
             self.active_sign = Some(op);
         }
@@ -1251,22 +1299,34 @@ impl Connection {
     }
 
     /// [`recv`](Self::recv) appending to `out` instead of returning a new
-    /// buffer; returns the number of bytes appended. On a DTLS connection
-    /// the engine's receive buffer keeps its capacity, so a caller that
-    /// reuses `out` reads records without allocating.
+    /// buffer; returns the number of bytes appended. Into an empty `out` the
+    /// engine's buffer and `out` trade places, so a caller that empties and
+    /// reuses one buffer reads records without allocating or freeing.
     pub fn recv_into(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> {
-        let before = out.len();
-        out.extend_from_slice(&self.recv()?);
-        Ok(out.len() - before)
+        Ok(match &mut self.inner {
+            Engine::ClientTls13(c) => c.take_received_into(out),
+            Engine::ClientTls12(c) => c.take_received_into(out),
+            Engine::ServerTls13(c) => c.take_received_into(out),
+            Engine::ServerTls12(c) => c.take_received_into(out),
+            Engine::ServerTlsAuto(c) => c.take_received_into(out),
+            Engine::ClientTlsAuto(c) => c.take_received_into(out),
+        })
     }
 
     /// [`pop`](Self::pop) appending to `out` instead of returning a new
-    /// buffer - one datagram per call on DTLS - and returning the number of
-    /// bytes appended (0 when nothing is pending).
+    /// buffer, and returning the number of bytes appended (0 when nothing is
+    /// pending). Into an empty `out` the buffers trade places, as in
+    /// [`recv_into`](Self::recv_into), so the engine keeps an allocation to
+    /// seal the next records into.
     pub fn pop_into(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> {
-        let bytes = self.pop()?;
-        out.extend_from_slice(&bytes);
-        Ok(bytes.len())
+        Ok(match &mut self.inner {
+            Engine::ClientTls13(c) => c.write_tls_into(out),
+            Engine::ClientTls12(c) => c.write_tls_into(out),
+            Engine::ServerTls13(c) => c.write_tls_into(out),
+            Engine::ServerTls12(c) => c.write_tls_into(out),
+            Engine::ServerTlsAuto(c) => c.write_tls_into(out),
+            Engine::ClientTlsAuto(c) => c.write_tls_into(out),
+        })
     }
 
     /// Accepted 0-RTT early-data plaintext out (server side).
@@ -1435,6 +1495,7 @@ impl Connection {
         Ok(Connection {
             inner,
             signer: config.signer.clone(),
+            signer_entropy: config.rng.clone(),
             active_sign: None,
             aborted: false,
             heard: true,
@@ -2035,6 +2096,7 @@ fn resolve_server_name(
 pub(crate) fn tls13_client_config(cfg: &Config) -> Result<super::conn::ClientConfig, Error> {
     let parts = cfg.parts();
     let CommonOpts {
+        clock,
         min_version,
         max_version,
         identity,
@@ -2072,7 +2134,8 @@ pub(crate) fn tls13_client_config(cfg: &Config) -> Result<super::conn::ClientCon
         server_name,
     );
 
-    let mut cc = super::conn::ClientConfig::new(roots.clone_store());
+    let mut cc = super::conn::ClientConfig::new(roots.clone());
+    cc.clock = Arc::clone(clock);
     cc.verify_certificates = verify_certificates;
     cc.certificate_verifier = certificate_verifier.clone();
     cc.psk_modes = psk_modes.to_vec();
@@ -2110,7 +2173,7 @@ pub(crate) fn tls13_client_config(cfg: &Config) -> Result<super::conn::ClientCon
         cc = cc.with_alpn(alpn_protocols.to_vec());
     }
     if !crls.is_empty() {
-        cc = cc.with_crls(crls.clone_store());
+        cc = cc.with_crls(crls.clone());
     }
     if let Some(t) = verification_time {
         cc.verification_time = Some(t.clone());
@@ -2163,6 +2226,7 @@ fn groups12(groups: Option<&[super::NamedGroup]>) -> Result<Vec<super::codec::Na
 fn tls12_client_config(cfg: &Config) -> Result<super::conn::ClientConfig12, Error> {
     let parts = cfg.parts();
     let CommonOpts {
+        clock,
         min_version,
         max_version,
         identity,
@@ -2212,8 +2276,9 @@ fn tls12_client_config(cfg: &Config) -> Result<super::conn::ClientConfig12, Erro
 
     let _ = (min_version, max_version);
 
-    let mut cc = super::conn::ClientConfig12::new(roots.clone_store());
+    let mut cc = super::conn::ClientConfig12::new(roots.clone());
     cc.groups = groups12(key_exchange_groups)?;
+    cc.clock = Arc::clone(clock);
     cc.verify_certificates = verify_certificates;
     cc.certificate_verifier = certificate_verifier.clone();
     cc.cipher_suites = cipher_suites.map(<[u16]>::to_vec);
@@ -2221,7 +2286,7 @@ fn tls12_client_config(cfg: &Config) -> Result<super::conn::ClientConfig12, Erro
         cc = cc.with_alpn(alpn_protocols.to_vec());
     }
     if !crls.is_empty() {
-        cc = cc.with_crls(crls.clone_store());
+        cc = cc.with_crls(crls.clone());
     }
     if let Some(t) = verification_time {
         cc = cc.with_verification_time(t.clone());
@@ -2302,6 +2367,7 @@ fn tls13_server_config_from_identity(id: &super::config::Identity) -> super::con
 pub(crate) fn tls13_server_config(cfg: &Config) -> Result<super::conn::ServerConfig, Error> {
     let parts = cfg.parts();
     let CommonOpts {
+        clock,
         min_version,
         max_version,
         identity,
@@ -2354,15 +2420,16 @@ pub(crate) fn tls13_server_config(cfg: &Config) -> Result<super::conn::ServerCon
     };
     sc.psk_modes = psk_modes.to_vec();
     sc.external_psks = external_psks.to_vec();
+    sc.clock = Arc::clone(clock);
     sc.certificate_verifier = certificate_verifier.clone();
     if !alpn_protocols.is_empty() {
         sc = sc.with_alpn(alpn_protocols.to_vec());
     }
     if !crls.is_empty() {
-        sc = sc.with_crls(crls.clone_store());
+        sc = sc.with_crls(crls.clone());
     }
     if let Some(ca) = client_auth {
-        sc = sc.with_client_auth(ca.roots.clone_store(), ca.required);
+        sc = sc.with_client_auth(ca.roots.clone(), ca.required);
     }
     if client_auth.is_none()
         && let Some(tk) = ticket_key
@@ -2466,6 +2533,7 @@ fn build_tls12_server(cfg: &Config) -> Result<super::conn::ServerConnection12<Co
 fn tls12_server_config(cfg: &Config) -> Result<super::conn::ServerConfig12, Error> {
     let parts = cfg.parts();
     let CommonOpts {
+        clock,
         min_version,
         max_version,
         identity,
@@ -2536,6 +2604,7 @@ fn tls12_server_config(cfg: &Config) -> Result<super::conn::ServerConfig12, Erro
     sc = sc.with_supports_tls13(
         max_version == ProtocolVersion::TLSv1_3 && restriction_allows_tls13(cipher_suites),
     );
+    sc.clock = Arc::clone(clock);
     sc.certificate_verifier = certificate_verifier.clone();
     if let Some(list) = cipher_suites {
         // The accept-set and preference order (see `Config::cipher_suites`);
@@ -2550,13 +2619,13 @@ fn tls12_server_config(cfg: &Config) -> Result<super::conn::ServerConfig12, Erro
         sc = sc.with_alpn(alpn_protocols.to_vec());
     }
     if !crls.is_empty() {
-        sc = sc.with_crls(crls.clone_store());
+        sc = sc.with_crls(crls.clone());
     }
     if let Some(rsl) = record_size_limit {
         sc = sc.with_record_size_limit(rsl);
     }
     if let Some(ca) = client_auth {
-        sc = sc.with_client_auth(ca.roots.clone_store(), ca.required);
+        sc = sc.with_client_auth(ca.roots.clone(), ca.required);
     }
     if client_auth.is_none()
         && let Some(tk) = ticket_key
@@ -4536,6 +4605,30 @@ mod tests {
         assert!(server.negotiated_cipher_suite().is_none());
     }
 
+    #[test]
+    fn client_reports_entropy_failure_during_key_generation() {
+        use crate::rng::RngError;
+
+        struct Unavailable;
+        impl EntropySource for Unavailable {
+            fn fill(&self, _: &mut [u8]) {
+                panic!("handshake called the infallible entropy API");
+            }
+
+            fn try_fill(&self, _: &mut [u8]) -> Result<(), RngError> {
+                Err(RngError::Unavailable)
+            }
+        }
+
+        for mut config in [tls13_client_cfg(None), tls12_client_cfg()] {
+            config.rng = Some(Arc::new(Unavailable));
+            assert!(matches!(
+                Connection::client(&config),
+                Err(Error::Entropy(RngError::Unavailable))
+            ));
+        }
+    }
+
     /// A caller-supplied [`EntropySource`] (here an HMAC-DRBG behind a mutex)
     /// must feed every server-side random draw - server random, ephemeral
     /// (EC)DHE key, signature salts - so a full TLS 1.3 handshake completes
@@ -4911,6 +5004,19 @@ mod tests {
         use crate::rsa::BoxedRsaPrivateKey;
         use crate::x509::{CertSigner, Certificate, DistinguishedName, PssHash, Time, Validity};
         use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingEntropy(AtomicUsize);
+        impl EntropySource for CountingEntropy {
+            fn fill(&self, dest: &mut [u8]) {
+                self.try_fill(dest).unwrap();
+            }
+
+            fn try_fill(&self, dest: &mut [u8]) -> Result<(), crate::rng::RngError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                crate::rng::OsRng.try_fill_bytes(dest)
+            }
+        }
 
         let key = crate::test_util::rsa_test_key_a();
         let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
@@ -4947,10 +5053,12 @@ mod tests {
         assert_eq!(signer.schemes(), [0x0804, 0x0809, 0x080A, 0x080B]);
 
         for leaf in [pss_leaf, rsae_leaf] {
+            let entropy = Arc::new(CountingEntropy(AtomicUsize::new(0)));
+            let source = Arc::clone(&entropy);
             let server_cfg = Config::builder()
-                .rng(Arc::new(crate::rng::OsRng))
+                .rng(source)
                 .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
-                .try_private_key(alloc::vec![leaf], signer.clone())
+                .try_private_key(alloc::vec![leaf], Arc::clone(&signer))
                 .unwrap()
                 .build();
             let client_cfg = Config::builder()
@@ -4963,6 +5071,7 @@ mod tests {
             let mut client = Connection::client(&client_cfg).unwrap();
             // The server side goes through `drive()`, which brokers the
             // signer; the client through the plain loop.
+            let mut observed_signature = false;
             for _ in 0..32 {
                 loop {
                     let out = client.pop().unwrap();
@@ -4972,7 +5081,14 @@ mod tests {
                     server.feed(&out).unwrap();
                 }
                 loop {
-                    match server.drive().unwrap() {
+                    let signing = server.signature_request().is_some();
+                    let before = entropy.0.load(Ordering::Relaxed);
+                    let step = server.drive().unwrap();
+                    if signing {
+                        observed_signature = true;
+                        assert!(entropy.0.load(Ordering::Relaxed) > before);
+                    }
+                    match step {
                         Step::WantWrite => {
                             let out = server.pop().unwrap();
                             if out.is_empty() {
@@ -4988,6 +5104,7 @@ mod tests {
                     break;
                 }
             }
+            assert!(observed_signature);
             assert!(client.is_handshake_complete() && server.is_handshake_complete());
         }
     }

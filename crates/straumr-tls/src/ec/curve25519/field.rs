@@ -21,6 +21,10 @@
 //! accept limbs up to `2^54`, so sums of a few reduced elements are always
 //! safe inputs; to keep the invariant trivial to audit, `add`/`sub`/`neg`
 //! re-reduce their results before returning.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
+)]
 
 use crate::bignum::Uint;
 use crate::bignum::safegcd::SafegcdModulus;
@@ -841,7 +845,7 @@ mod tests {
         let edges = edge_values();
         let mut values = [[0u8; 32]; 74];
         values[..edges.len()].copy_from_slice(&edges);
-        for slot in values[edges.len()..].iter_mut() {
+        for slot in &mut values[edges.len()..] {
             rng.fill_bytes(slot);
         }
 
@@ -951,7 +955,7 @@ mod tests {
         let mut rng = HmacDrbg::<Sha256>::new(b"fe51-lazy-bounds", b"nonce", &[]);
         let mut rand_below = |bits: u32| -> [u64; 5] {
             let mut l = [0u64; 5];
-            for v in l.iter_mut() {
+            for v in &mut l {
                 let mut b = [0u8; 8];
                 rng.fill_bytes(&mut b);
                 *v = u64::from_le_bytes(b) & ((1u64 << bits) - 1);
@@ -975,7 +979,7 @@ mod tests {
         }
         // 2p − 1 as limbs (non-canonical, < 2^52 per limb).
         wide[15] = [TWO_P[0] - 1, TWO_P[1], TWO_P[2], TWO_P[3], TWO_P[4]];
-        for slot in wide[16..].iter_mut() {
+        for slot in &mut wide[16..] {
             *slot = rand_below(54);
         }
         for a in &wide {
@@ -1008,7 +1012,7 @@ mod tests {
         red[1] = [0; 5];
         red[2] = [RMAX, 0, RMAX, 0, RMAX];
         red[3] = [0, RMAX, 0, RMAX, 0];
-        for slot in red[4..].iter_mut() {
+        for slot in &mut red[4..] {
             let r = rand_below(51);
             // Mix of random reduced elements and ones pushed to the bound.
             *slot = Fe(r).sq().0;

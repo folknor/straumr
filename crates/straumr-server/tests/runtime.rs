@@ -160,8 +160,16 @@ async fn idle_and_handshake_do_not_block_drain() {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn unix_listener() {
-    let path = format!("portal-{}.sock", std::process::id());
+    let scratch = straumr_test_support::Scratch::new("portal");
+    let path = scratch.path().join("s.sock");
+    // A crashed predecessor leaves its socket file; the restart must not fail.
+    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
     let local = runtime::Local::bind(&path).unwrap();
+    // A second bind while this one listens is refused and keeps the path.
+    assert_eq!(
+        runtime::Local::bind(&path).err().unwrap().kind(),
+        std::io::ErrorKind::AddrInUse
+    );
     let mut app = App::default();
     app.route("GET", "/", 0, |r| async move {
         assert!(matches!(r.info.peer, Peer::Unix));
