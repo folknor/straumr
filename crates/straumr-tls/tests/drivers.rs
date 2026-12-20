@@ -1,0 +1,315 @@
+#![cfg(all(feature = "client", feature = "server"))]
+mod support;
+use std::{
+    io::{self, Read, Write},
+    net::{TcpListener, TcpStream},
+    thread,
+    time::Duration,
+};
+use straumr_tls::{
+    TlsStream,
+    tls::{Config, Connection, ProtocolVersion::*, RootCertStore},
+};
+
+fn local() -> (TcpListener, Config, RootCertStore) {
+    let (key, cert, _, roots) = support::identity("p256");
+    let cfg = Config::builder()
+        .os_rng()
+        .identity(vec![cert.to_der().to_vec()], key)
+        .build();
+    (TcpListener::bind("127.0.0.1:0").unwrap(), cfg, roots)
+}
+fn limited(socket: TcpStream) -> TcpStream {
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    socket
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    socket
+}
+#[test]
+fn drivers_close_and_truncation() {
+    for version in [TLSv1_2, TLSv1_3] {
+        for clean in [true, false] {
+            let (listener, cfg, roots) = local();
+            let addr = listener.local_addr().unwrap();
+            let peer = thread::spawn(move || {
+                let mut s = TlsStream::new(
+                    limited(listener.accept().unwrap().0),
+                    Connection::server(&cfg).unwrap(),
+                )
+                .unwrap();
+                s.write_all(&[5; 40000]).unwrap();
+                if clean {
+                    s.close().unwrap();
+                    assert_eq!(s.read(&mut [0]).unwrap(), 0)
+                }
+            });
+            let cfg = Config::builder()
+                .os_rng()
+                .versions(version, version)
+                .roots(roots)
+                .server_name("localhost")
+                .build();
+            let mut s = TlsStream::new(
+                limited(TcpStream::connect(addr).unwrap()),
+                Connection::client(&cfg).unwrap(),
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            let result = s.read_to_end(&mut out);
+            assert_eq!(out, vec![5; 40000]);
+            if clean {
+                assert_eq!(result.unwrap(), 40000);
+                assert_eq!(s.read(&mut [1]).unwrap(), 0)
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof)
+            }
+            peer.join().unwrap();
+        }
+    }
+}
+#[test]
+fn drivers_reject_bad_name_and_dates() {
+    use straumr_tls::x509::Time;
+    for (name, year) in [
+        ("other.example", 2030),
+        ("localhost", 2023),
+        ("localhost", 2046),
+    ] {
+        let (_, cfg, roots) = local();
+        let mut server = Connection::server(&cfg).unwrap();
+        let mut client = Connection::client(
+            &Config::builder()
+                .os_rng()
+                .roots(roots)
+                .server_name(name)
+                .verification_time(Time::utc(year, 1, 1, 0, 0, 0))
+                .build(),
+        )
+        .unwrap();
+        server.feed(&client.pop().unwrap()).unwrap();
+        let e = client.feed(&server.pop().unwrap()).unwrap_err();
+        assert!(e.is_certificate_error(), "{e:?}");
+    }
+}
+#[test]
+fn drivers_untrusted_peer_gets_fatal_alert() {
+    use straumr_tls::tls::Error;
+    for version in [TLSv1_2, TLSv1_3] {
+        let (listener, cfg, _) = local();
+        let addr = listener.local_addr().unwrap();
+        let peer = thread::spawn(move || {
+            let io = limited(listener.accept().unwrap().0);
+            let err = TlsStream::new(io, Connection::server(&cfg).unwrap())
+                .err()
+                .expect("untrusted handshake");
+            assert!(
+                matches!(
+                    err.get_ref().and_then(|e| e.downcast_ref::<Error>()),
+                    Some(Error::AlertReceived(_))
+                ),
+                "{err:?}"
+            );
+        });
+        let client = Config::builder()
+            .os_rng()
+            .server_name("localhost")
+            .versions(version, version)
+            .build();
+        let io = limited(TcpStream::connect(addr).unwrap());
+        let err = TlsStream::new(io, Connection::client(&client).unwrap())
+            .err()
+            .expect("empty trust store");
+        assert!(
+            err.get_ref()
+                .and_then(|e| e.downcast_ref::<Error>())
+                .is_some_and(Error::is_certificate_error),
+            "{err:?}"
+        );
+        peer.join().unwrap();
+    }
+}
+
+#[test]
+fn drivers_tamper() {
+    for v in [TLSv1_2, TLSv1_3] {
+        let (_, cfg, roots) = local();
+        let mut server = Connection::server(&cfg).unwrap();
+        let mut client = Connection::client(
+            &Config::builder()
+                .os_rng()
+                .roots(roots)
+                .server_name("localhost")
+                .versions(v, v)
+                .build(),
+        )
+        .unwrap();
+        for _ in 0..8 {
+            server.feed(&client.pop().unwrap()).unwrap();
+            client.feed(&server.pop().unwrap()).unwrap();
+            if client.is_handshake_complete() && server.is_handshake_complete() {
+                break;
+            }
+        }
+        client.send(b"protected").unwrap();
+        let mut record = client.pop().unwrap();
+        *record.last_mut().unwrap() ^= 1;
+        assert!(server.feed(&record).is_err());
+        assert!(server.recv().unwrap().is_empty());
+    }
+}
+#[cfg(feature = "ureq")]
+mod http {
+    use super::*;
+    use straumr_tls::TlsConnector;
+    use ureq::{
+        Agent,
+        unversioned::{
+            resolver::DefaultResolver,
+            transport::{
+                Buffers, ConnectionDetails, Connector, NextTimeout, TcpConnector, Transport,
+            },
+        },
+    };
+    /// Like bz's idle transport, require the ureq deadline to survive every
+    /// call into the underlying socket, including the first ClientHello.
+    #[derive(Debug)]
+    struct Observe;
+    impl<T: Transport> Connector<T> for Observe {
+        type Out = Watched<T>;
+
+        fn connect(
+            &self,
+            _: &ConnectionDetails,
+            previous: Option<T>,
+        ) -> Result<Option<Self::Out>, ureq::Error> {
+            Ok(previous.map(Watched))
+        }
+    }
+
+    #[derive(Debug)]
+    struct Watched<T>(T);
+    impl<T: Transport> Transport for Watched<T> {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            self.0.buffers()
+        }
+        fn transmit_output(&mut self, n: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+            check_timeout(timeout);
+            self.0.transmit_output(n, timeout)
+        }
+        fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+            check_timeout(timeout);
+            self.0.await_input(timeout)
+        }
+        fn is_open(&mut self) -> bool {
+            self.0.is_open()
+        }
+    }
+    fn check_timeout(t: NextTimeout) {
+        assert!(!t.after.is_not_happening());
+        assert!(*t.after <= Duration::from_secs(8));
+        assert_eq!(*t.per_read.unwrap(), Duration::from_millis(500));
+        assert_eq!(*t.per_write.unwrap(), Duration::from_secs(2));
+    }
+
+    fn agent(connector: TlsConnector) -> Agent {
+        let cfg = Agent::config_builder()
+            .proxy(None)
+            .timeout_global(Some(Duration::from_secs(8)))
+            .timeout_per_read(Some(Duration::from_millis(500)))
+            .timeout_per_write(Some(Duration::from_secs(2)))
+            .build();
+        Agent::with_parts(
+            cfg,
+            ().chain(TcpConnector::default())
+                .chain(Observe)
+                .chain(connector),
+            DefaultResolver::default(),
+        )
+    }
+    #[test]
+    fn drivers_ureq() {
+        for mode in ["ok", "handshake", "body", "explicitly insecure"] {
+            let (listener, cfg, roots) = local();
+            let url = format!(
+                "https://localhost:{}/",
+                listener.local_addr().unwrap().port()
+            );
+            let peer = thread::spawn(move || {
+                let socket = limited(listener.accept().unwrap().0);
+                if mode == "handshake" {
+                    let mut bytes = [0; 5];
+                    (&socket).read_exact(&mut bytes).unwrap();
+                    thread::sleep(Duration::from_secs(1));
+                    return;
+                }
+                let mut s = TlsStream::new(socket, Connection::server(&cfg).unwrap()).unwrap();
+                let mut req = Vec::new();
+                while !req.ends_with(b"\r\n\r\n") {
+                    let mut x = [0];
+                    s.read_exact(&mut x).unwrap();
+                    req.push(x[0]);
+                }
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhe")
+                    .unwrap();
+                if mode == "body" {
+                    thread::sleep(Duration::from_secs(1));
+                    return;
+                }
+                s.write_all(b"llo").unwrap();
+                s.close().unwrap();
+            });
+            let connector = if mode == "explicitly insecure" {
+                TlsConnector::with_roots(RootCertStore::new())
+                    .dangerously_accept_invalid_certificates()
+            } else {
+                TlsConnector::with_roots(roots)
+            };
+            let response = agent(connector).get(&url).call();
+            if mode == "handshake" {
+                assert!(matches!(
+                    response.unwrap_err(),
+                    ureq::Error::Timeout(ureq::Timeout::PerRead)
+                ))
+            } else {
+                let body = response.unwrap().body_mut().read_to_string();
+                if mode == "ok" || mode == "explicitly insecure" {
+                    assert_eq!(body.unwrap(), "hello")
+                } else {
+                    assert!(matches!(
+                        body.unwrap_err(),
+                        ureq::Error::Timeout(ureq::Timeout::PerRead)
+                    ))
+                }
+            }
+            peer.join().unwrap();
+        }
+    }
+    #[cfg(feature = "webpki-roots")]
+    #[test]
+    #[ignore = "requires public internet"]
+    fn public_https() {
+        let a = agent(TlsConnector::default());
+        for url in ["https://example.com/", "https://www.rust-lang.org/"] {
+            assert!(a.get(url).call().unwrap().status().is_success());
+        }
+    }
+}
+
+#[test]
+fn drivers_excluded_configuration() {
+    use straumr_tls::tls::NamedGroup;
+    let cfg = || Config::builder().os_rng().server_name("localhost");
+    for code in [0x19, 0x11eb, 0x11ed, 0x100, 0x101, 0x102, 0x103, 0x104] {
+        assert_eq!(NamedGroup::from_codepoint(code), None);
+    }
+    for config in [
+        cfg().versions(TLSv1_1, TLSv1_3),
+        cfg().cipher_suites(&[0x002f]),
+        cfg().cipher_suites(&[0x009c]),
+    ] {
+        assert!(Connection::client(&config.build()).is_err());
+    }
+}

@@ -66,6 +66,7 @@ impl<T: Transport> Connector<T> for TlsConnector {
             .unwrap_or(host);
         let roots = match &self.roots {
             Some(r) => r.clone(),
+            None if self.insecure => RootCertStore::new(),
             None => RootCertStore::configured()?,
         };
         let mut cfg = Config::builder()

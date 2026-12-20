@@ -86,7 +86,16 @@ impl<S: Read + Write> TlsStream<S> {
                 "TLS EOF without close_notify",
             ));
         }
-        self.conn.feed(&buf[..n]).map_err(invalid)?;
+        if let Err(error) = self.conn.feed(&buf[..n]) {
+            // The engine may have queued a fatal alert. Preserve the
+            // original protocol error even if the peer has gone away.
+            if let Ok(alert) = self.conn.pop()
+                && !alert.is_empty()
+            {
+                let _ = self.io.write_all(&alert).and_then(|()| self.io.flush());
+            }
+            return Err(invalid(error));
+        }
         self.failed = false;
         Ok(())
     }
