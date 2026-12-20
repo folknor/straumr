@@ -436,7 +436,7 @@ impl OcspResponse {
         let p = self.basic_parts()?;
         let alg = SignatureAlgorithmIdentifier::from_der(p.sig_algid)?;
         let algo = key.signature_algorithm(&alg).ok_or(Error::Verification)?;
-        if !policy.permits(algo, &key.to_spki_der()) {
+        if !policy.permits_certificate(algo, &key.to_spki_der()) {
             return Err(Error::Verification);
         }
         key.verify(&alg, p.tbs, p.signature)
@@ -661,6 +661,18 @@ impl OcspResponse {
             let responder = self
                 .delegated_responder_cert()?
                 .ok_or(Error::Verification)?;
+            let (responder, responder_key) =
+                Certificate::decode_checked(responder.to_der().to_vec())?;
+            // RFC 5280 §4.2.1.12 allows digitalSignature or nonRepudiation.
+            use super::KeyUsageBits as Ku;
+            let signing = Ku::DIGITAL_SIGNATURE | Ku::NON_REPUDIATION;
+            if responder.issuer_der()? != issuer_name_der
+                || responder
+                    .key_usage()?
+                    .is_some_and(|ku| ku & signing.0 == 0 || ku & Ku::KEY_CERT_SIGN.0 != 0)
+            {
+                return Err(Error::Verification);
+            }
             // The responder cert chains back to the issuer (single hop -
             // RFC 6960 §4.2.2.2 requires the delegation come from the same
             // CA that issued the certificate the response covers). Gate the
@@ -701,7 +713,6 @@ impl OcspResponse {
             {
                 return Err(Error::Verification);
             }
-            let responder_key = responder.subject_public_key()?;
             self.verify_signature_with_policy(&responder_key, policy)?;
         }
 
@@ -1063,7 +1074,7 @@ fn verify_cert_signature_with_policy(
     let algo = issuer_key
         .signature_algorithm(&sig_alg)
         .ok_or(Error::Verification)?;
-    if !policy.permits(algo, &issuer_key.to_spki_der()) {
+    if !policy.permits_certificate(algo, &issuer_key.to_spki_der()) {
         return Err(Error::Verification);
     }
     cert.verify_signature_with(issuer_key)
@@ -1949,6 +1960,58 @@ mod tests {
             .delegated_responder_cert(responder_cert.to_der().to_vec())
             .sign(&CertSigner::Ed25519(&responder_key))
             .unwrap()
+    }
+
+    #[test]
+    fn pki_delegation_requires_issuer_and_signing_usage() {
+        use crate::hash::Sha512;
+        use crate::x509::KeyUsageBits as Ku;
+        let (issuer, leaf, ca) = issuer_and_leaf();
+        let now = Time::utc(2026, 1, 1, 0, 0, 0);
+        let key = rsa_b();
+        let good = || OcspResponseBuilder::good(&leaf, &issuer, now.clone(), None).unwrap();
+        let direct = good()
+            .delegated_responder_cert(vec![0x30, 0])
+            .sign(&CertSigner::Rsa(&ca))
+            .unwrap();
+        assert!(direct.check_for_cert(&leaf, &issuer, Some(&now)).is_ok());
+        for (name, usage, accepted) in [
+            (issuer.subject().unwrap(), Ku::NON_REPUDIATION, true),
+            (issuer.subject().unwrap(), Ku::DIGITAL_SIGNATURE, true),
+            (issuer.subject().unwrap(), Ku::KEY_ENCIPHERMENT, false),
+            (
+                DistinguishedName::common_name("another CA"),
+                Ku::DIGITAL_SIGNATURE,
+                false,
+            ),
+        ] {
+            let prepared = Certificate::prepare(
+                SignatureAlgId::RsaPkcs1Sha512,
+                &name,
+                &DistinguishedName::common_name("responder"),
+                &AnyPublicKey::Rsa(key.public_key()),
+                &validity(),
+                12,
+                &[
+                    extension::key_usage(usage),
+                    extension::extended_key_usage(&[oid::ID_KP_OCSP_SIGNING]),
+                ],
+            );
+            let signature = ca.sign_pkcs1v15::<Sha512>(prepared.tbs()).unwrap();
+            let cert = prepared.finish(&signature);
+            let response = good()
+                .delegated_responder_cert(cert.to_der().to_vec())
+                .prepare(SignatureAlgId::RsaPkcs1Sha512)
+                .unwrap();
+            let signature = key.sign_pkcs1v15::<Sha512>(response.tbs()).unwrap();
+            assert_eq!(
+                response
+                    .finish(&signature)
+                    .check_for_cert(&leaf, &issuer, Some(&now))
+                    .is_ok(),
+                accepted
+            );
+        }
     }
 
     // Finding 3: a delegated OCSP responder must be an end-entity, not a CA. A

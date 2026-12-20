@@ -1,14 +1,8 @@
 //! Certificate-chain verification against a [`RootCertStore`].
 //!
-//! Given the peer's certificate chain (end-entity first, as sent in the TLS
-//! `Certificate` message), each certificate is checked to be signed by the
-//! next and names are matched issuer-to-subject, walking upward until a
-//! certificate issued by a trusted root in the store is reached. That first
-//! anchorable certificate terminates the path: any further certificates the
-//! peer supplied above it (e.g. a redundant or cross-signed root) are
-//! discarded. When a verification time is supplied, every certificate in the
-//! validated path - but not the trust anchor itself - is checked to be within
-//! its validity period.
+//! Search the supplied issuer pool with a shared work budget. Only the
+//! first certificate is positional. Every selected path is checked up to
+//! a local anchor, whose own validity window is outside the path.
 //!
 //! Per RFC 5280:
 //!   * every non-leaf certificate must carry `basicConstraints.cA = true`
@@ -28,8 +22,7 @@
 //!     `id-kp-serverAuth`.
 //!
 //! [`verify_hostname`] separately matches the end-entity certificate against
-//! the expected host name (subjectAltName dNSNames, falling back to the subject
-//! common name).
+//! the expected DNS or IP subject alternative name.
 
 use super::crls::CrlStore;
 use super::store::{RootCertStore, TrustAnchor};
@@ -45,23 +38,9 @@ pub(super) const KU_KEY_CERT_SIGN: u16 = 0x04;
 /// `keyUsage` bit-6 `cRLSign` (RFC 5280 §4.2.1.3 / §6.3.3).
 const KU_CRL_SIGN: u16 = 0x02;
 
-/// Upper bound on the length of a peer-supplied certificate chain. Each cert
-/// triggers a signature verification (RSA / ECDSA / PQ) plus repeated DN
-/// parsing; an unbounded chain is a DoS vector during TLS handshake. The
-/// value is generous - production CAs rarely exceed 4 - but caps the worst
-/// case at a few milliseconds of verification work.
-const MAX_CHAIN_LEN: usize = 10;
-
-/// Upper bound on the number of CRLs consulted for a single (certificate,
-/// issuer) pair. Each candidate CRL costs a public-key signature verification
-/// before any cheap filter can rule it out, and the candidate list is
-/// peer-controlled: a malicious TLS 1.3 server can staple hundreds of tiny
-/// CRLs sharing the leaf issuer's DN through the `CRL_RESPONSE` certificate-
-/// entry extension, multiplying by the chain length. Real deployments publish
-/// one CRL (occasionally a couple during a rollover) per issuer, so a low cap
-/// costs nothing and bounds the work at `MAX_CHAIN_LEN * MAX_CRLS_PER_ISSUER`
-/// verifications per handshake.
-const MAX_CRLS_PER_ISSUER: usize = 8;
+/// Maximum number of certificates on a selected path below the anchor.
+/// Search bounds the larger, unordered peer pool separately.
+pub(super) const MAX_CHAIN_LEN: usize = 10;
 
 /// The identity of the certificate that issued the end-entity certificate of
 /// a validated chain - what an OCSP `CertID` (RFC 6960 §4.1.1) and a
@@ -85,14 +64,14 @@ pub(crate) struct LeafIssuer {
 }
 
 impl LeafIssuer {
-    fn from_anchor(anchor: &TrustAnchor) -> Self {
+    pub(super) fn from_anchor(anchor: &TrustAnchor) -> Self {
         LeafIssuer {
             name_der: anchor.subject_der.clone(),
             spki_der: anchor.spki_der.clone(),
         }
     }
 
-    fn from_cert(cert: &Certificate) -> Result<Self, Error> {
+    pub(super) fn from_cert(cert: &Certificate) -> Result<Self, Error> {
         Ok(LeafIssuer {
             name_der: cert
                 .subject_der()
@@ -130,6 +109,33 @@ fn supported_key(key: &AnyPublicKey) -> bool {
     }
 }
 
+pub(super) fn check_key(
+    key: &AnyPublicKey,
+    policy: &SignaturePolicy,
+) -> Result<(), crate::x509::Error> {
+    use crate::ec::CurveId;
+    let allowed = match key {
+        AnyPublicKey::Rsa(k) | AnyPublicKey::RsaPss(k, _) => {
+            (policy.min_rsa_bits as usize..=8192).contains(&k.modulus().bit_len())
+        }
+        AnyPublicKey::Ecdsa(k) => {
+            policy.min_ec_bits
+                <= match k.named_curve() {
+                    Some(CurveId::P256) => 256,
+                    Some(CurveId::P384) => 384,
+                    Some(CurveId::P521) => 521,
+                    _ => 0,
+                }
+        }
+        _ => true,
+    };
+    if allowed && supported_key(key) {
+        Ok(())
+    } else {
+        Err(crate::x509::Error::UnsupportedAlgorithm)
+    }
+}
+
 /// The subject key of `cert`, parsed with the RSA floor `policy` calls for:
 /// the default 1024-bit parse floor, or - when the policy has been lowered
 /// below it - down to `rsa::MIN_RSA_INSECURE_BITS`. Every use of the key in
@@ -144,9 +150,7 @@ pub(crate) fn cert_key(
     } else {
         cert.subject_public_key()
     }?;
-    if !supported_key(&key) {
-        return Err(crate::x509::Error::UnsupportedAlgorithm);
-    }
+    check_key(&key, policy)?;
     Ok(key)
 }
 
@@ -160,9 +164,7 @@ pub(crate) fn spki_key(
     } else {
         AnyPublicKey::from_spki_der(spki)
     }?;
-    if !supported_key(&key) {
-        return Err(crate::x509::Error::UnsupportedAlgorithm);
-    }
+    check_key(&key, policy)?;
     Ok(key)
 }
 
@@ -174,69 +176,17 @@ pub(crate) struct VerifiedChain {
     pub(crate) leaf_key: AnyPublicKey,
     /// The leaf's actual issuer within the validated path (see
     /// [`LeafIssuer`]).
-    // The TLS clients resolve the issuer via `leaf_issuer()` in a later
-    // handshake step; this field serves tests / future internal callers.
-    #[allow(dead_code)]
     pub(crate) leaf_issuer: LeafIssuer,
 }
 
-/// Step (a) of the path walk: the first trust anchor in `store` whose subject
-/// `Name` byte-equals `cert`'s issuer (RFC 5280 §7.1) AND whose key verifies
-/// `cert`'s signature under `policy`. Several anchors may share a Name
-/// (cross-signed renewal), so the signature decides. `None` when `cert` is
-/// not directly anchored.
-///
-/// Shared by the verifier and by [`leaf_issuer`] so that both resolve the
-/// leaf's issuer identically.
-fn anchor_for<'a>(
-    store: &'a RootCertStore,
-    cert: &Certificate,
-    policy: &SignaturePolicy,
-) -> Result<Option<&'a TrustAnchor>, Error> {
-    let issuer_der = cert.issuer_der().map_err(|_| Error::BadCertificate)?;
-    // An anchor whose own certificate is distrusted by fingerprint
-    // (`RootCertStore::distrust_cert_sha256`) is not an anchor: the root
-    // certificate is never part of the validated path, so this is the only
-    // place its fingerprint can be honoured. Skipping it (rather than
-    // failing) lets another anchor with the same name still close the path.
-    Ok(store.anchors_with_subject(issuer_der).find(|anchor| {
-        !store.anchor_cert_distrusted(anchor)
-            && verify_cert_against_issuer(cert, &anchor.key, policy).is_ok()
-    }))
-}
-
-/// Resolves the issuer of `chain[0]` exactly as the chain verifier does -
-/// the matched trust anchor when the leaf anchors directly on the store,
-/// otherwise `chain[1]` (which must then verify the leaf's signature).
-///
-/// Intended for callers that hold an already-verified `chain` (the TLS
-/// clients validate the chain in one handshake step and the stapled OCSP
-/// response in another) and need the leaf's issuer without re-running full
-/// path validation. Because the verifier closes the path at the first
-/// anchored certificate, this is the ONLY correct way to obtain the leaf's
-/// issuer from a peer-supplied chain - `chain[1]` alone is peer-chosen and
-/// unvalidated whenever the leaf anchors directly.
-///
-/// Fails with `BadCertificate` when the leaf is neither anchored nor signed
-/// by `chain[1]` (i.e. when the chain would not have verified).
+#[cfg(test)]
 pub(crate) fn leaf_issuer(
     store: &RootCertStore,
     chain: &[Vec<u8>],
     policy: &SignaturePolicy,
 ) -> Result<LeafIssuer, Error> {
-    let leaf_der = chain.first().ok_or(Error::BadCertificate)?;
-    let leaf = Certificate::from_der(leaf_der.clone()).map_err(|_| Error::BadCertificate)?;
-    if let Some(anchor) = anchor_for(store, &leaf, policy)? {
-        return Ok(LeafIssuer::from_anchor(anchor));
-    }
-    let issuer_der = chain.get(1).ok_or(Error::BadCertificate)?;
-    let issuer = Certificate::from_der(issuer_der.clone()).map_err(|_| Error::BadCertificate)?;
-    let issuer_key = cert_key(&issuer, policy).map_err(|_| Error::BadCertificate)?;
-    verify_cert_against_issuer(&leaf, &issuer_key, policy)?;
-    if names_differ(&leaf, &issuer)? {
-        return Err(Error::BadCertificate);
-    }
-    LeafIssuer::from_cert(&issuer)
+    verify_chain_with_crls_verified(store, &CrlStore::new(), chain, None, policy)
+        .map(|v| v.leaf_issuer)
 }
 
 /// Verifies a certificate `chain` (end-entity first) against `store` and, on
@@ -247,13 +197,9 @@ pub(crate) fn leaf_issuer(
 /// validity period at that time (and a CRL outside its
 /// `thisUpdate..=nextUpdate` window is disregarded).
 ///
-/// SECURITY: `now = None` **skips every validity check** - `notBefore`,
-/// `notAfter`, and CRL freshness - so an expired, or not-yet-valid,
-/// certificate verifies. It exists only for callers that have already
-/// checked time themselves or that knowingly accept that risk (e.g. a
-/// `no_std` target with no clock); it is never a safe default. The same
-/// holds for the `now` parameter of every other `verify_chain*` entry point
-/// in this module.
+/// Internal path tests may omit time to exercise path construction alone.
+/// The handshake and public verification APIs require a clock and fail
+/// closed if neither a pinned time nor system time is available.
 ///
 /// `policy` is consulted for every signature in the chain (including the
 /// anchor signature on the topmost certificate). A chain whose certificate
@@ -283,9 +229,7 @@ pub(crate) fn verify_chain(
 /// key, or whose issuer name does not appear in the chain, are silently
 /// ignored.
 ///
-/// `now` is as for [`verify_chain`]: `None` skips all validity checks
-/// (certificate and CRL windows alike) and is only for callers that have
-/// already checked time or accept the risk.
+/// The live TLS entry point requires a usable clock.
 pub(crate) fn verify_chain_with_crls(
     store: &RootCertStore,
     crls: &CrlStore,
@@ -293,7 +237,8 @@ pub(crate) fn verify_chain_with_crls(
     now: Option<&Time>,
     policy: &SignaturePolicy,
 ) -> Result<AnyPublicKey, Error> {
-    verify_chain_with_crls_for_purpose(store, crls, chain, now, policy, ChainPurpose::Server)
+    let now = now.ok_or(Error::CertificateExpired)?;
+    verify_chain_with_crls_for_purpose(store, crls, chain, Some(now), policy, ChainPurpose::Server)
 }
 
 /// Like [`verify_chain_with_crls`], but returns the full [`VerifiedChain`] -
@@ -301,8 +246,7 @@ pub(crate) fn verify_chain_with_crls(
 /// for callers that go on to evaluate revocation data (a stapled OCSP
 /// response) keyed on the issuer.
 ///
-/// `now` is as for [`verify_chain`]: `None` skips all validity checks and is
-/// only for callers that have already checked time or accept the risk.
+/// Isolated path tests may pass `None` to skip time checks.
 #[allow(dead_code)] // useful for tests / future internal callers
 pub(crate) fn verify_chain_with_crls_verified(
     store: &RootCertStore,
@@ -340,8 +284,7 @@ pub(crate) enum ChainPurpose {
 /// [`verify_chain`] for an explicit [`ChainPurpose`] (server or mTLS client
 /// leaf).
 ///
-/// `now` is as for [`verify_chain`]: `None` skips all validity checks and is
-/// only for callers that have already checked time or accept the risk.
+/// Isolated path tests may pass `None` to skip time checks.
 #[allow(dead_code)] // useful for tests / future internal callers
 pub(crate) fn verify_chain_for_purpose(
     store: &RootCertStore,
@@ -358,15 +301,9 @@ pub(crate) fn verify_chain_for_purpose(
 /// §6.1 certificate-policy-tree processing over the validated path under
 /// `policy_opts`.
 ///
-/// Policy processing is **opt-in**: with [`super::PolicyOptions::none`] (the
-/// value every other entry point passes) this is identical to
-/// [`verify_chain_with_crls_for_purpose`] and the default validation behavior
-/// is unchanged. When the caller supplies an initial policy set / requires an
-/// explicit policy, a path whose computed policy tree cannot satisfy the
-/// requirement is rejected with [`Error::BadCertificate`].
+/// The default inputs still enforce constraints imposed by the chain.
 ///
-/// `now` is as for [`verify_chain`]: `None` skips all validity checks and is
-/// only for callers that have already checked time or accept the risk.
+/// Isolated path tests may pass `None` to skip time checks.
 #[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn verify_chain_with_policy(
     store: &RootCertStore,
@@ -383,8 +320,7 @@ pub(crate) fn verify_chain_with_policy(
 /// [`verify_chain_with_crls`] for an explicit [`ChainPurpose`] - the entry
 /// point the TLS servers use for mTLS client chains.
 ///
-/// `now` is as for [`verify_chain`]: `None` skips all validity checks and is
-/// only for callers that have already checked time or accept the risk.
+/// Isolated path tests may pass `None` to skip time checks.
 pub(crate) fn verify_chain_with_crls_for_purpose(
     store: &RootCertStore,
     crls: &CrlStore,
@@ -416,11 +352,7 @@ pub(crate) fn verify_chain_with_crls_for_purpose(
 /// period is checked at `verification_time` when the caller pinned one, at
 /// the system clock otherwise.
 ///
-/// With no clock at all - a `no_std` build and no pinned time - the
-/// `notBefore` / `notAfter` bounds could not be enforced, and a certificate
-/// whose validity was never checked must not authenticate anyone: the chain
-/// is refused with [`Error::BadCertificate`]. Under `std` the system clock
-/// always supplies a time, so that branch is unreachable there.
+/// Fail with [`Error::CertificateExpired`] if neither clock is available.
 pub(crate) fn verify_client_chain(
     roots: &RootCertStore,
     crls: &CrlStore,
@@ -428,15 +360,11 @@ pub(crate) fn verify_client_chain(
     verification_time: Option<&Time>,
     policy: &SignaturePolicy,
 ) -> Result<AnyPublicKey, Error> {
-    let now = verification_time.cloned().or_else(system_now);
-    verify_chain_with_crls_for_purpose(
-        roots,
-        crls,
-        chain,
-        now.as_ref(),
-        policy,
-        ChainPurpose::Client,
-    )
+    let now = verification_time
+        .cloned()
+        .or_else(system_now)
+        .ok_or(Error::CertificateExpired)?;
+    verify_chain_with_crls_for_purpose(roots, crls, chain, Some(&now), policy, ChainPurpose::Client)
 }
 
 /// The system clock as a [`Time`]; `None` on `no_std`, which has none.
@@ -458,175 +386,15 @@ fn verify_chain_inner(
     purpose: ChainPurpose,
     policy_opts: &super::policy::PolicyOptions,
 ) -> Result<VerifiedChain, Error> {
-    if chain.is_empty() {
-        return Err(Error::BadCertificate);
+    super::search::Search {
+        roots: store,
+        crls,
+        time: now,
+        policy,
+        purpose,
+        options: policy_opts,
     }
-    // Cap the chain length to bound verification cost (DoS protection).
-    if chain.len() > MAX_CHAIN_LEN {
-        return Err(Error::BadCertificate);
-    }
-
-    let certs: Vec<Certificate> = chain
-        .iter()
-        .map(|der| Certificate::from_der(der.clone()))
-        .collect::<Result<_, _>>()
-        .map_err(|_| Error::BadCertificate)?;
-
-    // Build and verify the trust path. Walk the supplied chain from the leaf
-    // (index 0) upward: each certificate must either be issued by a trusted
-    // anchor in `store` - at which point the path terminates - or be signed by
-    // the next certificate in the chain (which must itself be a CA, enforced
-    // below). The FIRST certificate whose issuer is a trusted anchor closes the
-    // path; any certificates the peer supplied ABOVE that point are discarded.
-    //
-    // Stopping at the first trusted anchor (rather than only anchoring the
-    // topmost supplied cert) is required, not merely lenient:
-    //   * a trust anchor may legitimately be reached below the top of the
-    //     presented chain - e.g. a server sends `[leaf, intermediate, transit
-    //     CA, cross-signed root]` where the *transit CA* is issued by a root we
-    //     already trust, and the final cross-signed root is anchored to some
-    //     other CA we don't carry; and
-    //   * a peer may append an expired or cross-signed copy of the root (e.g.
-    //     the 2021 "DST Root CA X3" cross-sign of ISRG Root X1).
-    // In both cases we trust the in-store anchor directly and never look above
-    // it. Consequently the validity, algorithm-identifier, critical-extension,
-    // and name/CA-constraint checks run over the validated path ONLY - never
-    // over the discarded tail (RFC 5280 §6.1: validation stops at a trust
-    // anchor, and the anchor itself is not validity-checked).
-    let mut anchor_at: Option<usize> = None;
-    let mut matched_anchor: Option<&TrustAnchor> = None;
-    // The leaf's issuer within the validated path: the anchor when certs[0]
-    // anchors directly, else certs[1]. Recorded here - NOT read back from
-    // `chain[1]` by callers - because when the leaf anchors directly the
-    // rest of the supplied chain is discarded unvalidated (see below).
-    let mut leaf_issuer: Option<LeafIssuer> = None;
-    for i in 0..certs.len() {
-        // (a) Is certs[i] issued directly by a trusted anchor? Anchors match by
-        //     byte-exact issuer/subject Name equality (RFC 5280 §7.1); several
-        //     anchors may share a Name (cross-signed renewal), so accept the
-        //     first whose key verifies certs[i]'s signature under `policy`.
-        if let Some(anchor) = anchor_for(store, &certs[i], policy)? {
-            // Path closes here: certs[0..=i] is the validated path. certs[i]
-            // may still be revoked by a CRL signed by the anchor.
-            // The anchor's full certificate is not retained by the store, so
-            // no `issuer_cert` is passed and its keyUsage does not gate CRL
-            // signing here (RFC 5280 excludes the trust anchor from
-            // constraint processing anyway, §6.1). Whether the anchor may
-            // *issue* certs[i] at all is checked by
-            // `enforce_anchor_constraints` once the path is closed.
-            check_revocation(&certs[i], &anchor.key, None, crls, now, policy)?;
-            anchor_at = Some(i + 1);
-            matched_anchor = Some(anchor);
-            if i == 0 {
-                leaf_issuer = Some(LeafIssuer::from_anchor(anchor));
-            }
-            break;
-        }
-
-        // (b) Not anchored: certs[i] must be signed by the next supplied cert.
-        //     Running off the top of the chain without reaching an anchor means
-        //     the chain does not lead to a trusted root - reject.
-        let Some(issuer) = certs.get(i + 1) else {
-            // An anchor carrying the issuer's name exists but did not verify
-            // the signature (a bad signature, or an algorithm / key size the
-            // policy refuses): the certificate is bad, not its issuer
-            // unknown. Otherwise nobody we trust issued it (`unknown_ca`).
-            let issuer_der = certs[i].issuer_der().map_err(|_| Error::BadCertificate)?;
-            return Err(if store.anchors_with_subject(issuer_der).next().is_some() {
-                Error::BadCertificate
-            } else {
-                Error::UnknownIssuer
-            });
-        };
-        let issuer_key = cert_key(issuer, policy).map_err(|_| Error::BadCertificate)?;
-        verify_cert_against_issuer(&certs[i], &issuer_key, policy)?;
-        if names_differ(&certs[i], issuer)? {
-            return Err(Error::BadCertificate);
-        }
-        check_revocation(&certs[i], &issuer_key, Some(issuer), crls, now, policy)?;
-        if i == 0 {
-            leaf_issuer = Some(LeafIssuer::from_cert(issuer)?);
-        }
-    }
-
-    // `anchor_at` is set whenever control reaches here: the loop either records
-    // the anchor and breaks, or returns BadCertificate on the no-anchor path.
-    let anchor_at = anchor_at.ok_or(Error::BadCertificate)?;
-    let path = &certs[..anchor_at];
-
-    // The store's distrust list (e.g. `cacrt`'s blocklist of compromised
-    // intermediates and disabled roots) applies to every certificate in the
-    // validated path and to the anchor's key: a blocked key is refused even
-    // when it is re-issued, cross-signed or installed as a root. (A root
-    // blocked by its certificate fingerprint was already passed over by
-    // `anchor_for`.)
-    for cert in path {
-        store.check_distrust(cert)?;
-    }
-    if let Some(anchor) = matched_anchor {
-        store.check_distrust_spki(&anchor.spki_der)?;
-    }
-
-    // The remaining per-certificate checks apply to the validated path only.
-    for cert in path {
-        // RFC 5280 §4.1.1.2 / §4.1.2.3: inner `signature` AlgorithmIdentifier
-        // in TBSCertificate MUST equal the outer `signatureAlgorithm`.
-        cert.check_signature_algid_consistent()
-            .map_err(|_| Error::BadCertificate)?;
-        // RFC 5280 §4.2: a `critical` extension whose OID we don't understand
-        // requires rejection. When the caller has enabled policy processing,
-        // the policy-related critical extensions (certificatePolicies,
-        // policyMappings, policyConstraints, inhibitAnyPolicy) ARE processed
-        // by `check_policies` below, so they count as recognized; with policy
-        // processing disabled (the default) they remain fail-closed exactly as
-        // before - the default path is unchanged.
-        check_critical_extensions_recognized(cert, policy_opts.policy_processing_enabled())?;
-    }
-
-    // Each certificate in the path must currently be within its validity
-    // period. The trust anchor itself is NOT validity-checked (RFC 5280 §6.1),
-    // which is exactly why a supplied-but-expired root above the anchor is
-    // harmless.
-    if let Some(now) = now {
-        for cert in path {
-            let validity = cert.validity().map_err(|_| Error::BadCertificate)?;
-            if !validity.accepts(now) {
-                return Err(Error::CertificateExpired);
-            }
-        }
-    }
-
-    // RFC 5280 §6.1.4 - nameConstraints accumulated across every CA in the
-    // path, applied to the certificates beneath each, critical or not. The
-    // matched trust anchor's own constraints (retained by the store at add
-    // time) seed the state, so a deliberately constrained root governs the
-    // whole path.
-    let anchor_nc = matched_anchor.and_then(|a| a.name_constraints.as_ref());
-    enforce_name_constraints(path, anchor_nc)?;
-
-    // RFC 5280 §4.2.1.9 / §4.2.1.3 / §4.2.1.12 enforcement (CA / keyUsage /
-    // extKeyUsage), over the validated path.
-    enforce_constraints(path, purpose)?;
-
-    // RFC 5937 - honour the constraints the matched trust anchor declared on
-    // itself (pathLenConstraint, extKeyUsage), when it declared any.
-    if let Some(anchor) = matched_anchor {
-        enforce_anchor_constraints(path, anchor, purpose)?;
-    }
-
-    // RFC 5280 §6.1.2-§6.1.5 - certificate-policy-tree processing. A no-op
-    // (returns immediately) when `policy_opts` does not enable policy
-    // processing, so the default path is unaffected.
-    super::policy::check_policies(path, policy_opts)?;
-
-    let leaf_key = cert_key(&certs[0], policy).map_err(|_| Error::BadCertificate)?;
-    // Set on the very first loop iteration on both the anchored and the
-    // in-chain branch (any other outcome returned early).
-    let leaf_issuer = leaf_issuer.ok_or(Error::BadCertificate)?;
-    Ok(VerifiedChain {
-        leaf_key,
-        leaf_issuer,
-    })
+    .verify(chain)
 }
 
 /// Consults `crls` for any CRL whose issuer name matches `cert.issuer_der()`
@@ -639,24 +407,18 @@ fn verify_chain_inner(
 /// own signature verification under the issuer key are silently skipped
 /// (an attacker cannot make us reject a chain by injecting a forged CRL).
 ///
-/// When `issuer_cert` is supplied (in-chain issuer; absent for a trust
-/// anchor, whose full certificate the store does not retain), RFC 5280
-/// §6.3.3 requires that a key used to sign a CRL assert the `cRLSign`
-/// keyUsage bit when a keyUsage extension is present. An issuer that carries
-/// keyUsage *without* `cRLSign` cannot validly sign a CRL, so any matching
-/// CRL is skipped (fail closed, exactly as the invalid-signature path does)
-/// rather than being given the deciding vote.
-///
-/// At most [`MAX_CRLS_PER_ISSUER`] candidate CRLs reach the (expensive)
-/// signature verification; see that constant for why the peer-controlled
-/// candidate list must be bounded.
-fn check_revocation(
+/// An intermediate with keyUsage must assert cRLSign. For a locally
+/// trusted anchor retain the conservative veto of an authenticated CRL
+/// even when its own certificate lacks cRLSign.
+/// CRL signatures consume the same shared work allowance as path signatures.
+pub(super) fn check_revocation(
     cert: &Certificate,
     issuer_key: &AnyPublicKey,
     issuer_cert: Option<&Certificate>,
     crls: &CrlStore,
     now: Option<&Time>,
     policy: &SignaturePolicy,
+    work: &mut super::search::Work,
 ) -> Result<(), Error> {
     let cert_issuer = cert.issuer_der().map_err(|_| Error::BadCertificate)?;
     let serial = cert.serial_bytes().map_err(|_| Error::BadCertificate)?;
@@ -666,20 +428,13 @@ fn check_revocation(
     // RFC 5280 §6.3.3: a key used to sign a CRL MUST assert `cRLSign` in its
     // keyUsage extension when one is present. This is a property of the
     // issuer alone, so evaluate it once: an issuer that cannot validly sign
-    // CRLs makes every candidate CRL inadmissible (fail closed, same as a
-    // forged-signature CRL) and there is nothing to verify.
+    // CRLs makes every candidate CRL inadmissible.
     if let Some(issuer) = issuer_cert
         && let Some(mask) = issuer.key_usage().map_err(|_| Error::BadCertificate)?
         && (mask & KU_CRL_SIGN) == 0
     {
         return Ok(());
     }
-    // Budget for the expensive step (see `MAX_CRLS_PER_ISSUER`). Only CRLs
-    // that survive every cheap filter and reach the signature verification
-    // consume it, and the store lists locally configured CRLs before
-    // peer-stapled ones - so a peer cannot spend the budget to hide a CRL the
-    // relying party configured itself.
-    let mut verifications_left = MAX_CRLS_PER_ISSUER;
     for crl in crls.crls_with_issuer(cert_issuer) {
         // RFC 5280 §5.1.1.2: the CRL's `signatureAlgorithm` must be one we
         // accept under `policy` - the same whitelist that gates cert-chain
@@ -691,23 +446,17 @@ fn check_revocation(
         let Some(crl_algo) = issuer_key.signature_algorithm(&crl_sig_alg) else {
             continue;
         };
-        if !policy.permits(
+        if !policy.permits_certificate(
             crl_algo,
             issuer_spki.get_or_insert_with(|| issuer_key.to_spki_der()),
         ) {
             continue;
         }
-        // Bound the peer-controlled public-key verification work. The
-        // signature check stays FIRST among the per-CRL work that can fail
-        // the chain, so the documented property above still holds: an
-        // attacker cannot make us reject a chain by injecting a CRL whose
-        // (unsigned, unauthenticated) body fails a later strict parse.
-        if verifications_left == 0 {
-            break;
-        }
-        verifications_left -= 1;
-        // Skip CRLs not signed by this issuer.
-        if crl.verify_signature_with(issuer_key).is_err() {
+        if !work.check_crl(
+            crl,
+            issuer_key,
+            issuer_spki.as_deref().ok_or(Error::BadCertificate)?,
+        )? {
             continue;
         }
         // Skip CRLs that are not currently valid (advisory: stale CRL ≈ no CRL).
@@ -718,7 +467,7 @@ fn check_revocation(
                 Some(na) => Validity::new(this_update.clone(), na).accepts(n),
                 // No nextUpdate ⇒ treat as not stale (RFC 5280 allows nextUpdate
                 // to be omitted; clients accept indefinite freshness).
-                None => true,
+                None => Validity::new(this_update, n.clone()).accepts(n),
             };
             if !covers {
                 continue;
@@ -740,12 +489,12 @@ fn check_revocation(
 /// entry a PSS-restricted key routes to depends on its restriction, not the
 /// OID alone), rejects any algorithm not on the whitelist (with
 /// `BadCertificate`), and only then delegates to the issuer key's verifier.
-fn verify_cert_against_issuer(
+pub(super) fn verify_cert_against_issuer(
     cert: &Certificate,
     issuer_key: &AnyPublicKey,
     policy: &SignaturePolicy,
 ) -> Result<(), Error> {
-    if !supported_key(issuer_key) {
+    if check_key(issuer_key, policy).is_err() {
         return Err(Error::BadCertificate);
     }
     let sig_alg = cert
@@ -755,7 +504,7 @@ fn verify_cert_against_issuer(
         .signature_algorithm(&sig_alg)
         .ok_or(Error::BadCertificate)?;
     let issuer_spki = issuer_key.to_spki_der();
-    if !policy.permits(algo, &issuer_spki) {
+    if !policy.permits_certificate(algo, &issuer_spki) {
         return Err(Error::BadCertificate);
     }
     cert.verify_signature_with(issuer_key)
@@ -783,7 +532,10 @@ const ANY_EXTENDED_KEY_USAGE: &[u64] = &[2, 5, 29, 37, 0];
 /// enforced here - the anchor is not part of `certs` (it lives in the
 /// [`RootCertStore`] and is excluded from processing per RFC 5280 §6.1) - but
 /// they are enforced separately by [`enforce_anchor_constraints`].
-fn enforce_constraints(certs: &[Certificate], purpose: ChainPurpose) -> Result<(), Error> {
+pub(super) fn enforce_constraints(
+    certs: &[Certificate],
+    purpose: ChainPurpose,
+) -> Result<(), Error> {
     let required = match purpose {
         ChainPurpose::Server => oid::ID_KP_SERVER_AUTH,
         ChainPurpose::Client => oid::ID_KP_CLIENT_AUTH,
@@ -856,11 +608,7 @@ fn enforce_constraints(certs: &[Certificate], purpose: ChainPurpose) -> Result<(
     let ekus = leaf
         .extended_key_usages()
         .map_err(|_| Error::BadCertificate)?;
-    if !ekus.is_empty()
-        && !ekus
-            .iter()
-            .any(|o| o.as_slice() == required || o.as_slice() == ANY_EXTENDED_KEY_USAGE)
-    {
+    if !ekus.is_empty() && !ekus.iter().any(|o| o.as_slice() == required) {
         return Err(Error::BadCertificate);
     }
     Ok(())
@@ -876,90 +624,15 @@ fn enforce_constraints(certs: &[Certificate], purpose: ChainPurpose) -> Result<(
 /// Every check fires **only when the anchor actually carries the extension**,
 /// so an ordinary root (the overwhelming majority: of the 117 embedded roots,
 /// two carry a pathLen and none carries an EKU) validates exactly as before.
-///
-/// * an anchor that *issues* a certificate other than itself must be
-///   allowed to issue certificates at all: `basicConstraints`, when present,
-///   must say `CA:TRUE`, and `keyUsage`, when present, must include
-///   `keyCertSign` - the same two rules [`enforce_constraints`] applies to
-///   in-chain CAs (RFC 5280 §4.2.1.9 / §4.2.1.3; OpenSSL
-///   `X509_V_ERR_INVALID_CA` / `X509_V_ERR_KEYUSAGE_NO_CERTSIGN`). The case
-///   this closes is the pinning pattern: a server's own self-signed
-///   end-entity certificate (`CA:FALSE`, `digitalSignature`) added to the
-///   store as its own anchor. That must keep validating the pinned
-///   certificate itself - the path is just the leaf, and its subject and
-///   SPKI are the anchor's - but the pinned key must NOT be able to sign a
-///   certificate for some other name and have it accepted, which is exactly
-///   what a `CA:FALSE` anchor without this check could do. A re-issued
-///   copy of such a pin (same subject and SPKI, different bytes) is accepted
-///   only when its `subjectAltName` entries are a subset of the anchor's,
-///   it has a `subjectAltName` extension exactly when the anchor does (a
-///   SAN-less re-mint would be matched by its commonName instead), and
-///   its `extKeyUsage` a subset of the anchor's (an anchor without EKU
-///   permits any): otherwise the pinned key could re-mint itself for another
-///   service's name. Validity is not bounded by the anchor's, so renewing a
-///   pin keeps working.
-/// * `pathLenConstraint = N` bounds the number of non-self-issued
-///   intermediates between the anchor and the leaf - here, everything in
-///   `path` above the leaf (RFC 5280 §4.2.1.9 / §6.1.4(h)).
-/// * a non-empty `extKeyUsage` must permit the purpose being validated for,
-///   or `anyExtendedKeyUsage`, mirroring the in-chain CA rule.
-fn enforce_anchor_constraints(
+pub(super) fn enforce_anchor_constraints(
     path: &[Certificate],
-    anchor: &super::store::TrustAnchor,
+    anchor: &TrustAnchor,
     purpose: ChainPurpose,
 ) -> Result<(), Error> {
-    // The topmost certificate of the validated path is the one the anchor
-    // signed. It is the anchor "itself" - the pin case - only when it is the
-    // whole path and carries the anchor's own subject and SPKI; a certificate
-    // the anchor's key signed for a different name or a different key is an
-    // issuance, whatever its serial or extensions say.
-    let top = path.last().ok_or(Error::BadCertificate)?;
-    let is_self = path.len() == 1
-        && top.subject_der().map_err(|_| Error::BadCertificate)? == anchor.subject_der.as_slice()
-        && top.spki_der().map_err(|_| Error::BadCertificate)? == anchor.spki_der.as_slice();
-    if !is_self {
-        if anchor.is_ca == Some(false) {
-            return Err(Error::BadCertificate);
-        }
-        if let Some(mask) = anchor.key_usage
-            && (mask & KU_KEY_CERT_SIGN) == 0
-        {
-            return Err(Error::BadCertificate);
-        }
-    } else if let Some(pin) = &anchor.pinned {
-        // The pinned key's holder can mint any certificate under the pinned
-        // subject and key; only a re-issue that claims no more than the pin
-        // is "the pin itself" (see [`super::store::PinnedIdentity`]).
-        if top.to_der() != pin.cert_der.as_slice() {
-            let sans = top
-                .subject_alt_name_entries()
-                .map_err(|_| Error::BadCertificate)?;
-            if !sans.iter().all(|e| pin.san_entries.contains(e)) {
-                return Err(Error::BadCertificate);
-            }
-            // The subset test is vacuous for a re-mint with no SAN
-            // extension, and such a certificate is matched by its subject
-            // commonName instead (`verify_hostname`) - a name a SAN-bearing
-            // pin never authenticated. The extension must be present
-            // exactly when the pin has it.
-            if top
-                .has_subject_alt_name()
-                .map_err(|_| Error::BadCertificate)?
-                != pin.has_san
-            {
-                return Err(Error::BadCertificate);
-            }
-            if !anchor.extended_key_usages.is_empty() {
-                let ekus = top
-                    .extended_key_usages()
-                    .map_err(|_| Error::BadCertificate)?;
-                // A leaf without EKU is unrestricted, but the anchor's own
-                // EKU is enforced against the purpose below regardless.
-                if !ekus.iter().all(|o| anchor.extended_key_usages.contains(o)) {
-                    return Err(Error::BadCertificate);
-                }
-            }
-        }
+    if (anchor.is_ca == Some(false) || anchor.key_usage.is_some_and(|m| m & KU_KEY_CERT_SIGN == 0))
+        && (path.len() != 1 || anchor.pinned.as_deref() != Some(path[0].to_der()))
+    {
+        return Err(Error::BadCertificate);
     }
     if let Some(plc) = anchor.path_len_constraint {
         let intermediates_below = path[1..]
@@ -1020,9 +693,11 @@ fn enforce_anchor_constraints(
 /// constraints are in scope for **every** certificate in the validated path
 /// - they seed the constraint state before the walk begins, exactly as an
 ///   in-chain CA's constraints govern everything beneath it.
-fn enforce_name_constraints(
+pub(super) fn enforce_name_constraints(
     certs: &[Certificate],
     anchor_constraints: Option<&crate::x509::NameConstraints>,
+    purpose: ChainPurpose,
+    work: &mut super::search::Work,
 ) -> Result<(), Error> {
     // Pre-parse each certificate's own constraints (only CAs, indices
     // 1..=last, can declare governing constraints; index 0 is the leaf). The
@@ -1058,7 +733,35 @@ fn enforce_name_constraints(
         // constraint is in scope, i.e. for certificates that have a
         // constraint-declaring CA above them.
         if !in_scope.is_empty() && !self_issued {
-            enforce_constraints_on_cert(cert, &in_scope, is_leaf)?;
+            let sans = cert
+                .subject_alt_name_entries()
+                .map_err(|_| Error::BadCertificate)?;
+            let mut names = sans.len() + 1;
+            if !sans.iter().any(|(tag, _)| *tag == 0x81) {
+                names += crate::x509::email_addresses_in_name(
+                    cert.subject_der().map_err(|_| Error::BadCertificate)?,
+                )
+                .map_err(|_| Error::BadCertificate)?
+                .len();
+            }
+            for nc in &in_scope {
+                for set in [&nc.excluded, &nc.permitted] {
+                    let count = set.dns.len()
+                        + set.ip.len()
+                        + set.email.len()
+                        + set.uri.len()
+                        + set.directory.len();
+                    work.comparisons = work.comparisons.saturating_add(names.saturating_mul(count));
+                    if work.comparisons > 100_000 {
+                        return Err(Error::PathLimit);
+                    }
+                }
+            }
+            enforce_constraints_on_cert(
+                cert,
+                &in_scope,
+                is_leaf && purpose == ChainPurpose::Server,
+            )?;
         }
         // This certificate's own constraints (if it is a CA that declared
         // any) now come into scope for every certificate below it.
@@ -1082,19 +785,9 @@ fn enforce_name_constraints(
 /// subtrees untouched, as the RFC requires.
 ///
 /// The names of `cert` that take part, by form:
-///   * dNSName - the SAN dNSName entries, plus (leaf only) the subject
-///     commonName when the certificate carries no subjectAltName extension
-///     at all and the CN is DNS-plausible: `verify_hostname` falls back to
-///     the leaf's CN under exactly that condition (RFC 6125 §6.4.4), so a
-///     dNSName constraint must govern it too, or a CA constrained by only
-///     EXCLUDED subtrees could issue a SAN-less leaf whose CN sits inside the
-///     excluded subtree. The fallback is keyed on SAN-extension *presence*,
-///     not on the dNSName list being empty, so the two functions stay in
-///     lockstep (an IP-only-SAN certificate's CN is ignored by both).
-///     IP-shaped CNs are kept out (inert for hostname verification, and
-///     `dns_name_matches` refuses IP-shaped patterns). Only the leaf's CN is
-///     ever consumed as a hostname, so an intermediate CA's CN - a display
-///     name such as `Corp Issuing CA 1` - is not held to dNSName subtrees.
+///   * dNSName - SAN entries. For SAN-less server leaves retain the
+///     conservative constraint on a DNS-like CN. This can only reject
+///     a path. Hostname authentication always requires a SAN.
 ///   * iPAddress - the SAN iPAddress entries.
 ///   * rfc822Name - the SAN rfc822Name entries, or, when there are none, the
 ///     PKCS#9 `emailAddress` attributes of the subject DN (§4.2.1.10).
@@ -1137,7 +830,7 @@ fn enforce_constraints_on_cert(
     let forms = cert.subject_alt_name_forms().map_err(bad)?;
     let subject_der = cert.subject_der().map_err(bad)?;
 
-    // CN fallback parity with `verify_hostname` (leaf only; see above).
+    // Conservatively constrain legacy CN assertions without authenticating them.
     if is_leaf
         && !has_san
         && let Some(cn) = cert.subject().map_err(bad)?.common_name
@@ -1201,6 +894,16 @@ fn enforce_constraints_on_cert(
         // A subtree form we cannot evaluate, constraining a form the
         // certificate presents: fail closed.
         if nc.unsupported_forms() & forms != 0 {
+            return Err(Error::BadCertificate);
+        }
+
+        if (!nc.permitted.email.is_empty() || !nc.excluded.email.is_empty())
+            && emails.iter().any(|e| {
+                e.split_once('@').is_none_or(|(user, host)| {
+                    user.is_empty() || host.contains('@') || reference_name(host).is_err()
+                })
+            })
+        {
             return Err(Error::BadCertificate);
         }
 
@@ -1574,7 +1277,7 @@ fn dn_in_subtree(name: &[u8], base: &[u8], fail_closed: bool) -> bool {
 /// subordinate certificate presents a name of that form. A critical
 /// `nameConstraints` that does not parse is rejected here (the leaf's is
 /// otherwise never parsed).
-fn check_critical_extensions_recognized(
+pub(super) fn check_critical_extensions_recognized(
     cert: &Certificate,
     policy_processing: bool,
 ) -> Result<(), Error> {
@@ -1590,11 +1293,8 @@ fn check_critical_extensions_recognized(
         {
             continue;
         }
-        // Policy-related critical extensions are "recognized" only when the
-        // caller enabled policy processing - `check_policies` then evaluates
-        // them. With policy processing off (the default) they fall through to
-        // the fail-closed unknown-critical rejection, preserving the
-        // pre-existing default behavior exactly.
+        // The default path validator processes these. Trust anchors
+        // are outside the policy tree and reject critical policy extensions.
         if policy_processing
             && (bytes == oid::CERTIFICATE_POLICIES
                 || bytes == oid::POLICY_MAPPINGS
@@ -1614,60 +1314,45 @@ fn check_critical_extensions_recognized(
     Ok(())
 }
 
-/// Whether `cert.issuer != issuer.subject`. Compared as raw DER bytes per
-/// RFC 5280 §7.1: any difference in encoding (PrintableString vs UTF8String,
-/// extra attributes, multi-valued RDNs) MUST result in a non-match, which the
-/// parsed-form comparison missed.
-fn names_differ(cert: &Certificate, issuer: &Certificate) -> Result<bool, Error> {
-    let cert_issuer = cert.issuer_der().map_err(|_| Error::BadCertificate)?;
-    let issuer_subject = issuer.subject_der().map_err(|_| Error::BadCertificate)?;
-    Ok(cert_issuer != issuer_subject)
+/// Normalize once, before SNI, session lookup and certificate matching.
+pub(crate) fn reference_name(host: &str) -> Result<alloc::string::String, Error> {
+    use idna::uts46::{AsciiDenyList, DnsLength, Hyphens, Uts46};
+    if let Ok(ip) = host.parse::<core::net::IpAddr>() {
+        return Ok(alloc::format!("{ip}"));
+    }
+    let ascii = Uts46::new()
+        .to_ascii(
+            host.as_bytes(),
+            AsciiDenyList::STD3,
+            Hyphens::CheckFirstLast,
+            DnsLength::VerifyAllowRootDot,
+        )
+        .map_err(|_| Error::BadCertificate)?;
+    let name = strip_trailing_dot(&ascii);
+    if name.is_empty() || looks_like_ip(name) {
+        return Err(Error::BadCertificate);
+    }
+    Ok(name.into())
 }
 
-/// Checks that the end-entity certificate identifies `host`. Uses the
-/// `subjectAltName` entries (RFC 6125); the subject commonName is consulted
-/// only when the certificate carries **no subjectAltName extension at all**
-/// (see `Certificate::has_subject_alt_name`).
+/// RFC 9525 uses only SAN identities. A CN cannot substitute for a SAN.
 pub(crate) fn verify_hostname(cert: &Certificate, host: &str) -> Result<(), Error> {
-    // If the caller asked for an IP-literal host, the only spec-correct
-    // SAN slot that can authorise it is iPAddress ([7]). Dispatch
-    // accordingly; dNSName entries and the CN fallback are not consulted
-    // for IP-literal reference identifiers (RFC 6125 §6.5.2).
-    if let Some(host_bytes) = parse_host_ip(host) {
-        let ips = cert.subject_alt_ips().map_err(|_| Error::BadCertificate)?;
-        let matched = ips.iter().any(|san| match (san, &host_bytes) {
-            (crate::x509::SanIp::V4(a), HostIp::V4(b)) => a == b,
-            (crate::x509::SanIp::V6(a), HostIp::V6(b)) => a == b,
-            _ => false,
-        });
-        return if matched {
-            Ok(())
-        } else {
-            Err(Error::BadCertificate)
-        };
-    }
-    // RFC 6125 §6.4.4 / CA-Browser Forum BR: the commonName fallback is
-    // conditioned on the ABSENCE of a subjectAltName extension, not on the
-    // absence of dNSName entries inside it. A certificate whose SAN holds
-    // only iPAddress / rfc822Name / uniformResourceIdentifier entries is
-    // still SAN-bearing, so its CN must be ignored - otherwise a legitimately
-    // issued IP-only certificate carrying a misleading
-    // `CN=login.bank.example` would authenticate that hostname.
-    let matched = if cert
-        .has_subject_alt_name()
-        .map_err(|_| Error::BadCertificate)?
-    {
-        let sans = cert
-            .subject_alt_names()
-            .map_err(|_| Error::BadCertificate)?;
-        sans.iter().any(|pattern| dns_name_matches(pattern, host))
-    } else {
-        cert.subject()
+    use core::net::IpAddr;
+    let name = reference_name(host)?;
+    let matched = if let Ok(ip) = name.parse::<IpAddr>() {
+        cert.subject_alt_ips()
             .map_err(|_| Error::BadCertificate)?
-            .common_name
-            .as_deref()
-            .map(|cn| dns_name_matches(cn, host))
-            .unwrap_or(false)
+            .iter()
+            .any(|san| match (san, ip) {
+                (crate::x509::SanIp::V4(a), IpAddr::V4(b)) => *a == b.octets(),
+                (crate::x509::SanIp::V6(a), IpAddr::V6(b)) => *a == b.octets(),
+                _ => false,
+            })
+    } else {
+        cert.subject_alt_names()
+            .map_err(|_| Error::BadCertificate)?
+            .iter()
+            .any(|pattern| dns_name_matches(pattern, &name))
     };
     if matched {
         Ok(())
@@ -1676,101 +1361,79 @@ pub(crate) fn verify_hostname(cert: &Certificate, host: &str) -> Result<(), Erro
     }
 }
 
-/// Whether `host` is an IPv4 or IPv6 literal - the reference identities
-/// [`verify_hostname`] matches against iPAddress SAN entries rather than
-/// dNSName ones - or merely IP-shaped (e.g. `"010.0.0.1"`, which the strict
-/// [`parse_ipv4`](crate::x509::cert::parse_ipv4) refuses because its
-/// leading zero reads as octal to `inet_aton`). Used to keep IP literals out
-/// of SNI (RFC 6066 §3); an IP-shaped string is no DNS hostname either, so
-/// it stays out too, exactly as before the IPv4 parser was tightened. Such
-/// a host authenticates nothing: it matches no iPAddress SAN (it does not
-/// parse) and no dNSName (the matcher refuses IP-shaped hosts).
 pub(crate) fn is_ip_literal(host: &str) -> bool {
-    parse_host_ip(host).is_some() || (!host.contains(':') && looks_like_ip(host))
+    host.parse::<core::net::IpAddr>().is_ok() || (!host.contains(':') && looks_like_ip(host))
 }
 
-/// Parsed IP-literal host. `None` means the host is not an IP literal
-/// (so dNSName matching is the right path).
-enum HostIp {
-    V4([u8; 4]),
-    V6([u8; 16]),
-}
-
-/// Parses an IP-literal host (IPv4 dotted-quad, or any colon-bearing
-/// string for IPv6). Returns `None` if the host is not an IP literal.
-fn parse_host_ip(host: &str) -> Option<HostIp> {
-    if !host.bytes().any(|b| b == b':') {
-        // Pure dotted-quad IPv4.
-        return crate::x509::cert::parse_ipv4(host).map(HostIp::V4);
-    }
-    parse_ipv6(host).map(HostIp::V6)
-}
-
-/// Parses an IPv6 literal in the canonical full or compressed forms
-/// (RFC 4291 §2.2). Embedded-IPv4 form (`::ffff:192.0.2.1`) is
-/// recognised on input - host machines accept it - and is returned as
-/// its 16-byte IPv6 representation. The SAN-side matcher then refuses
-/// to match it against a 16-byte iPAddress entry because
-/// [`Certificate::subject_alt_ips`] never surfaces IPv4-mapped-IPv6
-/// SAN entries. So a leaf claiming `::ffff:10.0.0.1` in iPAddress can
-/// match neither `10.0.0.1` (the 4-byte SAN that would have been
-/// correct) nor `::ffff:10.0.0.1` (rejected at parse).
-fn parse_ipv6(s: &str) -> Option<[u8; 16]> {
-    // Split on "::" to handle compression.
-    let (head, tail) = if let Some(idx) = s.find("::") {
-        let head = &s[..idx];
-        let tail = &s[idx + 2..];
-        if head.contains("::") || tail.contains("::") {
-            return None;
-        }
-        (head, tail)
-    } else {
-        (s, "")
-    };
-    let mut head_groups: alloc::vec::Vec<u16> = alloc::vec::Vec::new();
-    let mut tail_groups: alloc::vec::Vec<u16> = alloc::vec::Vec::new();
-    for (target, src) in [(&mut head_groups, head), (&mut tail_groups, tail)] {
-        if src.is_empty() {
-            continue;
-        }
-        for group in src.split(':') {
-            // Embedded-IPv4 in the last group (e.g. "::ffff:10.0.0.1") -
-            // expand to two 16-bit groups.
-            if group.contains('.') {
-                let v4 = crate::x509::cert::parse_ipv4(group)?;
-                target.push(((v4[0] as u16) << 8) | v4[1] as u16);
-                target.push(((v4[2] as u16) << 8) | v4[3] as u16);
-                continue;
-            }
-            if group.is_empty() || group.len() > 4 {
-                return None;
-            }
-            let g = u16::from_str_radix(group, 16).ok()?;
-            target.push(g);
-        }
-    }
-    let total = head_groups.len() + tail_groups.len();
-    if total > 8 {
-        return None;
-    }
-    let zero_groups = 8 - total;
-    // Compression `::` is required when total < 8 unless the original
-    // string contained one explicit `::`.
-    if zero_groups > 0 && !s.contains("::") {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    let mut i = 0;
-    for g in head_groups
-        .into_iter()
-        .chain(core::iter::repeat_n(0, zero_groups))
-        .chain(tail_groups)
+pub(crate) fn platform_leaf(der: &[u8], name: &str) -> Result<(), Error> {
+    let cert = Certificate::parse_der(der).map_err(|_| Error::BadCertificate)?;
+    if cert
+        .basic_constraints()
+        .map_err(|_| Error::BadCertificate)?
+        .is_some_and(|(ca, _)| ca)
+        || cert
+            .name_constraints()
+            .map_err(|_| Error::BadCertificate)?
+            .is_some()
+        || cert
+            .key_usage()
+            .map_err(|_| Error::BadCertificate)?
+            .is_some_and(|m| m & KU_KEY_CERT_SIGN != 0)
     {
-        out[i] = (g >> 8) as u8;
-        out[i + 1] = (g & 0xff) as u8;
-        i += 2;
+        return Err(Error::BadCertificate);
     }
-    Some(out)
+    check_critical_extensions_recognized(&cert, true)?;
+    enforce_constraints(core::slice::from_ref(&cert), ChainPurpose::Server)?;
+    verify_hostname(&cert, name)
+}
+
+impl crate::tls::Config {
+    /// Validate a server path without a service identity. This alone does
+    /// not authenticate any hostname. Use verify_server_chain for TLS.
+    pub fn verify_server_path(&self, chain: &[Vec<u8>]) -> Result<(), Error> {
+        let now = self.verification_time.clone().or_else(system_now);
+        verify_chain_with_crls(
+            &self.roots,
+            &self.crls,
+            chain,
+            now.as_ref(),
+            &self.signature_policy,
+        )
+        .map(|_| ())
+    }
+    /// Check a server chain using this configuration's built-in roots, CRLs,
+    /// clock and algorithm policy. No application callbacks or network I/O.
+    pub fn verify_server_chain(&self, chain: &[Vec<u8>], name: &str) -> Result<(), Error> {
+        self.verify_server_path(chain)?;
+        verify_hostname(
+            &Certificate::from_der(chain[0].clone()).map_err(|_| Error::BadCertificate)?,
+            name,
+        )
+    }
+    /// Check the TLS client purpose against the client-auth roots, or the
+    /// configured roots when there is no separate client-auth store.
+    /// Applications still need to authorize the certified client identity.
+    pub fn verify_client_chain(&self, chain: &[Vec<u8>]) -> Result<(), Error> {
+        verify_client_chain(
+            self.client_auth.as_ref().map_or(&self.roots, |a| &a.roots),
+            &self.crls,
+            chain,
+            self.verification_time.as_ref(),
+            &self.signature_policy,
+        )
+        .map(|_| ())
+    }
+}
+
+impl RootCertStore {
+    /// Check a leaf-first TLS server chain and its service identity at a supplied UTC time.
+    pub fn verify_server(&self, chain: &[Vec<u8>], name: &str, time: &Time) -> Result<(), Error> {
+        verify_chain(self, chain, Some(time), &SignaturePolicy::modern())?;
+        verify_hostname(
+            &Certificate::from_der(chain[0].clone()).map_err(|_| Error::BadCertificate)?,
+            name,
+        )
+    }
 }
 
 /// Strips a single trailing dot from a DNS name, if present.
@@ -1808,7 +1471,7 @@ fn dns_name_matches(pattern: &str, host: &str) -> bool {
     }
     let pattern = strip_trailing_dot(pattern);
     let host = strip_trailing_dot(host);
-    // RFC 6125 §6.5.2: dNSName / CN-fallback matching MUST NOT be used
+    // DNS matching must never be used
     // for IP-literal hosts. If either side looks IP-shaped, refuse the
     // match - IPs belong in the iPAddress SAN slot and have a separate
     // matcher.
@@ -1821,10 +1484,8 @@ fn dns_name_matches(pattern: &str, host: &str) -> bool {
         // partial (`f*.example.com` is forbidden - already prevented by
         // requiring the prefix `*.`).
         //
-        // The remainder must also keep at least two labels: `*.com` (or
-        // `*.co.uk`-shaped public suffixes, which we cannot enumerate) would
-        // otherwise let one certificate speak for an entire TLD. Requiring a
-        // dot in the remainder is the same floor browsers apply.
+        // Reject a wildcard immediately below a TLD. This does not
+        // cover multi-label public suffixes such as co.uk.
         if !suffix.contains('.') {
             return false;
         }
@@ -2253,7 +1914,7 @@ mod tests {
         assert!(verify_hostname(&san_cert, "svc.example.com").is_err()); // wildcard needs a label
         assert!(verify_hostname(&san_cert, "a.b.svc.example.com").is_err()); // one label only
 
-        // No SAN: falls back to the subject common name.
+        // RFC 9525 never authenticates a common name.
         let cn_cert = Certificate::self_signed(
             &rsa_key,
             &DistinguishedName::common_name("host.example"),
@@ -2262,7 +1923,7 @@ mod tests {
             false,
         )
         .unwrap();
-        verify_hostname(&cn_cert, "HOST.example").unwrap(); // case-insensitive
+        assert!(verify_hostname(&cn_cert, "HOST.example").is_err());
         assert!(verify_hostname(&cn_cert, "wrong.example").is_err());
     }
 
@@ -2624,7 +2285,10 @@ mod tests {
         let mismatched = Certificate::from_der(der).unwrap();
 
         let mut store = RootCertStore::new();
-        store.add_der(mismatched.to_der().to_vec()).unwrap();
+        assert_eq!(
+            store.add_der(mismatched.to_der().to_vec()),
+            Err(Error::BadCertificate)
+        );
 
         let with_sha1 = SignaturePolicy::modern().permit("rsa-pkcs1-sha1");
         assert!(matches!(
@@ -2682,15 +2346,21 @@ mod tests {
         crls.add_der(crl.to_der().to_vec()).unwrap();
 
         // The OK leaf still validates.
-        verify_chain_with_crls(&store, &crls, &[leaf_ok.to_der().to_vec()], None, &policy())
-            .unwrap();
+        verify_chain_with_crls(
+            &store,
+            &crls,
+            &[leaf_ok.to_der().to_vec()],
+            Some(&Time::utc(2026, 1, 1, 0, 0, 0)),
+            &policy(),
+        )
+        .unwrap();
         // The revoked leaf is rejected.
         assert!(matches!(
             verify_chain_with_crls(
                 &store,
                 &crls,
                 &[leaf_revoked.to_der().to_vec()],
-                None,
+                Some(&Time::utc(2026, 1, 1, 0, 0, 0)),
                 &policy(),
             ),
             Err(Error::CertificateRevoked)
@@ -2701,7 +2371,7 @@ mod tests {
             &store,
             &CrlStore::new(),
             &[leaf_revoked.to_der().to_vec()],
-            None,
+            Some(&Time::utc(2026, 1, 1, 0, 0, 0)),
             &policy(),
         )
         .unwrap();
@@ -2802,7 +2472,14 @@ mod tests {
         let mut crls = CrlStore::new();
         crls.add_der(crl.to_der().to_vec()).unwrap();
 
-        verify_chain_with_crls(&store, &crls, &[leaf.to_der().to_vec()], None, &policy()).unwrap();
+        verify_chain_with_crls(
+            &store,
+            &crls,
+            &[leaf.to_der().to_vec()],
+            Some(&Time::utc(2026, 1, 1, 0, 0, 0)),
+            &policy(),
+        )
+        .unwrap();
     }
 
     /// RFC 5280 §6.3.3: a key used to sign a CRL must assert `cRLSign` in its
@@ -2978,12 +2655,8 @@ mod tests {
         ));
     }
 
-    /// LOW: the candidate-CRL list is peer-controlled (TLS 1.3 stapled
-    /// `CRL_RESPONSE` entries), and each candidate costs a public-key
-    /// verification before anything cheap can rule it out. `check_revocation`
-    /// bounds that work at [`MAX_CRLS_PER_ISSUER`] verifications per chain
-    /// link. The cap must be comfortably above any real deployment: filler
-    /// below the cap must not hide a genuine revocation.
+    /// A revoking CRL after several bad signatures must still be checked.
+    /// Exhaustion of the shared signature budget must fail the path.
     #[test]
     fn crl_verification_budget_is_bounded_but_not_tight() {
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
@@ -3046,9 +2719,9 @@ mod tests {
         real.revoke(&[77], Time::utc(2026, 1, 2, 0, 0, 0), None);
         let real = real.sign(&root_signer).unwrap().to_der().to_vec();
 
-        // Filler up to one below the cap, genuine CRL last: still revoked.
+        // Filler up to one below the former per-issuer cap, genuine CRL last: still revoked.
         let mut crls = CrlStore::new();
-        for i in 0..(MAX_CRLS_PER_ISSUER - 1) {
+        for i in 0..7 {
             crls.add_der(junk(i as u8)).unwrap();
         }
         crls.add_der(real.clone()).unwrap();
@@ -3068,10 +2741,17 @@ mod tests {
         // A pure flood consults nothing valid and leaves the chain accepted -
         // the budget bounds the work rather than changing the verdict.
         let mut flood = CrlStore::new();
-        for i in 0..(MAX_CRLS_PER_ISSUER * 4) {
+        for i in 0..32 {
             flood.add_der(junk(i as u8)).unwrap();
         }
         verify_chain_with_crls(&store, &flood, &chain, Some(&now), &policy()).unwrap();
+        for i in 32..64 {
+            flood.add_der(junk(i)).unwrap();
+        }
+        assert!(matches!(
+            verify_chain_with_crls(&store, &flood, &chain, Some(&now), &policy()),
+            Err(Error::PathLimit)
+        ));
     }
 
     /// A chain whose signature algorithm is in the registry but not on the
@@ -3163,12 +2843,25 @@ mod tests {
         crls.add_der(crl.to_der().to_vec()).unwrap();
 
         // Under modern policy: CRL is ignored, leaf validates as not revoked.
-        verify_chain_with_crls(&store, &crls, &[leaf.to_der().to_vec()], None, &policy()).unwrap();
+        verify_chain_with_crls(
+            &store,
+            &crls,
+            &[leaf.to_der().to_vec()],
+            Some(&Time::utc(2026, 1, 1, 0, 0, 0)),
+            &policy(),
+        )
+        .unwrap();
 
         // Sanity: under an explicit SHA-1 opt-in, the same CRL revokes the leaf.
         let with_sha1 = SignaturePolicy::modern().permit("rsa-pkcs1-sha1");
         assert!(matches!(
-            verify_chain_with_crls(&store, &crls, &[leaf.to_der().to_vec()], None, &with_sha1,),
+            verify_chain_with_crls(
+                &store,
+                &crls,
+                &[leaf.to_der().to_vec()],
+                Some(&Time::utc(2026, 1, 1, 0, 0, 0)),
+                &with_sha1,
+            ),
             Err(Error::CertificateRevoked)
         ));
     }
@@ -3464,8 +3157,7 @@ mod tests {
             &leaf_exts("deep.example"),
         )
         .unwrap();
-        // The pinned certificate re-issued to itself (same subject, same
-        // key, new serial): still the pin, not an issuance.
+        // A new serial changes the certificate and invalidates the pin.
         let renewed = Certificate::self_signed_with_extensions(
             &pinned_signer,
             &pinned_name,
@@ -3490,7 +3182,7 @@ mod tests {
         );
         assert_eq!(
             check(&pinned, alloc::vec![renewed.to_der().to_vec()]),
-            Ok(())
+            Err(Error::BadCertificate)
         );
         assert_eq!(
             check(&pinned, alloc::vec![victim.to_der().to_vec()]),
@@ -3575,8 +3267,7 @@ mod tests {
             Err(Error::BadCertificate),
             "a re-minted pin must not widen the anchor's EKU"
         );
-        // Renewal with a new validity window and the same SAN/EKU still
-        // validates (validity is deliberately not bounded by the anchor's).
+        // Renewing the same identity still requires installing the new pin.
         let renewed_later = Certificate::self_signed_with_extensions(
             &pinned_signer,
             &pinned_name,
@@ -3590,9 +3281,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             check(&pinned, alloc::vec![renewed_later.to_der().to_vec()]),
-            Ok(())
+            Err(Error::BadCertificate)
         );
-        // A SAN-less anchor admits only SAN-less re-issues.
+        // A SAN-less anchor also rejects re-issues.
         let pinned_nosan = Certificate::self_signed_with_extensions(
             &pinned_signer,
             &pinned_name,
@@ -3617,7 +3308,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             check(&pinned_nosan, alloc::vec![renewed_nosan.to_der().to_vec()]),
-            Ok(())
+            Err(Error::BadCertificate)
         );
         assert_eq!(
             check(&pinned_nosan, alloc::vec![renewed.to_der().to_vec()]),
@@ -3653,13 +3344,13 @@ mod tests {
         )
         .unwrap();
         // This is what makes the re-mint dangerous if it were accepted.
-        verify_hostname(&san_dropped, "other.example").unwrap();
+        assert!(verify_hostname(&san_dropped, "other.example").is_err());
         assert_eq!(
             check(&pinned_cn_other, alloc::vec![san_dropped.to_der().to_vec()]),
             Err(Error::BadCertificate),
             "a SAN-bearing pin must not be re-minted without its SAN"
         );
-        // The pin itself, and a SAN-preserving renewal, still validate.
+        // Only the exact pin validates, even for a SAN-preserving renewal.
         assert_eq!(
             check(
                 &pinned_cn_other,
@@ -3680,7 +3371,7 @@ mod tests {
                 &pinned_cn_other,
                 alloc::vec![renewed_cn_other.to_der().to_vec()]
             ),
-            Ok(())
+            Err(Error::BadCertificate)
         );
 
         // Case 2: CA:TRUE but keyUsage without keyCertSign - may not issue.
@@ -3776,9 +3467,8 @@ mod tests {
     /// Regression: a self-signed v3 certificate with no `basicConstraints`
     /// (just a SAN - what many tools mint for a pinned server) used as a
     /// trust anchor was given the legacy "no basicConstraints ⇒ maybe CA"
-    /// allowance and could issue a leaf for any host name. As OpenSSL's
-    /// `check_ca`, that allowance is now kept only for v1/v2 certificates or
-    /// a v3 one asserting `keyCertSign`; otherwise the anchor is a pin.
+    /// allowance and could issue a leaf for any host name. Only v1/v2
+    /// retain that allowance.
     #[test]
     fn v3_anchor_without_basic_constraints_is_a_pin() {
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
@@ -3831,8 +3521,7 @@ mod tests {
             "a v3 anchor without basicConstraints or keyCertSign must not issue"
         );
 
-        // A v3 anchor without basicConstraints but asserting keyCertSign
-        // keeps the legacy CA allowance.
+        // A v3 CA must assert basicConstraints even with keyCertSign.
         let ku_ca = Certificate::self_signed_with_extensions(
             &pinned_signer,
             &pinned_name,
@@ -3843,7 +3532,19 @@ mod tests {
             )],
         )
         .unwrap();
-        assert_eq!(check(&ku_ca, &victim), Ok(()));
+        assert_eq!(check(&ku_ca, &victim), Err(Error::BadCertificate));
+        let ca = Certificate::self_signed_with_extensions(
+            &pinned_signer,
+            &pinned_name,
+            &validity(),
+            3,
+            &[
+                crate::x509::extension::basic_constraints(true, None),
+                key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
+            ],
+        )
+        .unwrap();
+        assert_eq!(check(&ca, &victim), Ok(()));
     }
 
     /// Regression: a SAN dNSName with a trailing dot used to slip past an
@@ -4002,7 +3703,9 @@ mod tests {
             extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
         ];
         if !leaf_sans.is_empty() {
-            leaf_exts.push(subject_alt_name(leaf_sans));
+            let mut san = subject_alt_name(leaf_sans);
+            san.critical = leaf_name == DistinguishedName::new();
+            leaf_exts.push(san);
         }
         let leaf_pub = crate::x509::AnyPublicKey::Ecdsa(leaf_key.public_key());
         let leaf = Certificate::issue_with_extensions(
@@ -4150,11 +3853,8 @@ mod tests {
     }
 
     #[test]
-    fn name_constraints_permitted_cn_fallback_accepted() {
-        // A SAN-less leaf whose DNS-plausible CN falls INSIDE the permitted
-        // subtree verifies: the CN stands in for the missing dNSName SAN on
-        // both the constraint side (here) and the hostname side
-        // (`verify_hostname`'s CN fallback), so the two must agree.
+    fn permitted_cn_does_not_authenticate_a_host() {
+        // Passing path constraints does not authenticate a DNS name.
         use crate::x509::GeneralName;
         let nc = crate::x509::extension::name_constraints(
             &[GeneralName::Dns(".good.example".into())],
@@ -4162,6 +3862,7 @@ mod tests {
         );
         let leaf_sans: [GeneralName; 0] = [];
         let (root, int, leaf) = build_chain_with_nc(nc, "host.good.example", &leaf_sans);
+        assert!(verify_hostname(&leaf, "host.good.example").is_err());
 
         let mut store = RootCertStore::new();
         store.add_der(root.to_der().to_vec()).unwrap();
@@ -4934,7 +4635,8 @@ mod tests {
         // A certificate issued directly by the distrusted root has no
         // issuer to resolve either.
         assert!(leaf_issuer(&s, &chain[1..], &policy()).is_err());
-        leaf_issuer(&store, &chain[1..], &policy()).unwrap();
+        assert!(leaf_issuer(&store, &chain[1..], &policy()).is_err()); // CA cannot be a TLS leaf
+        leaf_issuer(&store, &chain, &policy()).unwrap();
 
         // Distrusted before it was added: the order does not matter.
         let mut s = RootCertStore::new();
@@ -5297,7 +4999,9 @@ mod tests {
             extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
         ];
         if !leaf_sans.is_empty() {
-            leaf_exts.push(subject_alt_name(leaf_sans));
+            let mut san = subject_alt_name(leaf_sans);
+            san.critical = leaf_subject == &DistinguishedName::new();
+            leaf_exts.push(san);
         }
         leaf_exts.extend_from_slice(leaf_extra);
         let leaf_pub = crate::x509::AnyPublicKey::Ecdsa(leaf_key.public_key());

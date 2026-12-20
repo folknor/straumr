@@ -2,9 +2,9 @@
 use crate::{
     TlsStream,
     stream::invalid,
-    tls::{Config, Connection, RootCertStore},
+    tls::{CertificateVerifier, Config, Connection, RootCertStore},
 };
-use alloc::{boxed::Box, vec};
+use alloc::{boxed::Box, sync::Arc, vec};
 use std::{
     fmt,
     io::{self, Read, Write},
@@ -19,30 +19,36 @@ use ureq::{
     },
 };
 
-/// By default loads the enabled root sets. Use with_roots for explicit trust.
+/// Uses Mozilla roots by default. Native and custom trust are explicit.
 #[derive(Clone, Default)]
-pub struct TlsConnector {
-    roots: Option<RootCertStore>,
-    insecure: bool,
+pub struct TlsConnector(Trust);
+
+#[derive(Clone, Default)]
+enum Trust {
+    #[default]
+    Mozilla,
+    Roots(RootCertStore),
+    Platform(Arc<dyn CertificateVerifier>),
+    Dangerous,
 }
 impl fmt::Debug for TlsConnector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TlsConnector")
-            .field("insecure", &self.insecure)
+            .field("insecure", &matches!(self.0, Trust::Dangerous))
             .finish_non_exhaustive()
     }
 }
 impl TlsConnector {
     pub fn with_roots(roots: RootCertStore) -> Self {
-        Self {
-            roots: Some(roots),
-            insecure: false,
-        }
+        Self(Trust::Roots(roots))
+    }
+    /// Delegate trust to the platform as in ConfigBuilder::platform_verifier.
+    pub fn with_platform_verifier(verifier: Arc<dyn CertificateVerifier>) -> Self {
+        Self(Trust::Platform(verifier))
     }
     /// Disables server authentication, allowing active interception.
-    pub fn dangerously_accept_invalid_certificates(mut self) -> Self {
-        self.insecure = true;
-        self
+    pub fn dangerously_accept_invalid_certificates(self) -> Self {
+        Self(Trust::Dangerous)
     }
 }
 impl<T: Transport> Connector<T> for TlsConnector {
@@ -64,19 +70,25 @@ impl<T: Transport> Connector<T> for TlsConnector {
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
             .unwrap_or(host);
-        let roots = match &self.roots {
-            Some(r) => r.clone(),
-            None if self.insecure => RootCertStore::new(),
-            None => RootCertStore::configured()?,
-        };
-        let mut cfg = Config::builder()
+        let cfg = Config::builder()
             .os_rng()
-            .roots(roots)
             .server_name(host)
             .alpn(vec![b"http/1.1".to_vec()]);
-        if self.insecure {
-            cfg = cfg.dangerously_accept_invalid_certificates()
-        }
+        let cfg = match &self.0 {
+            Trust::Roots(r) => cfg.roots(r.clone()),
+            Trust::Dangerous => cfg.dangerously_accept_invalid_certificates(),
+            Trust::Platform(v) => cfg.platform_verifier(v.clone()),
+            #[cfg(feature = "webpki-roots")]
+            Trust::Mozilla => cfg.roots(RootCertStore::mozilla()),
+            #[cfg(not(feature = "webpki-roots"))]
+            Trust::Mozilla => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "enable webpki-roots or provide explicit trust",
+                )
+                .into());
+            }
+        };
         let conn = Connection::client(&cfg.build()).map_err(invalid)?;
         let mut adapter = TransportAdapter::new(t.boxed(), d.current_time.clone());
         let mut timeout = d.timeout;

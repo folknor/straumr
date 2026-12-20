@@ -440,11 +440,72 @@ impl Certificate {
     /// SEQUENCE with no trailing bytes). Rejecting trailing junk is
     /// important so `to_der()` returns the same bytes a hash of the cert
     /// would commit to - two implementations parsing the same blob agree.
+    /// This checks only the envelope. Use [Self::parse_der] for checked input.
     pub fn from_der(der: Vec<u8>) -> Result<Certificate, Error> {
         let mut r = Reader::new(&der);
         r.read_sequence()?;
         r.finish()?;
         Ok(Certificate { der })
+    }
+
+    /// Decode certificate fields and supported algorithms before returning.
+    /// This does not establish trust, check dates against a clock or verify a signature.
+    pub fn parse_der(der: &[u8]) -> Result<Self, Error> {
+        Self::decode_checked(der.to_vec()).map(|(cert, _)| cert)
+    }
+
+    pub(crate) fn decode_checked(der: Vec<u8>) -> Result<(Self, super::AnyPublicKey), Error> {
+        let cert = Self::from_der(der)?;
+        cert.check_well_formed()?;
+        cert.serial_bytes()?;
+        cert.check_signature_algid_consistent()?;
+        cert.signature_algorithm()?;
+        if cert.parts()?.signature.is_empty() || cert.issuer_der()? == [0x30, 0] {
+            return Err(Error::Malformed);
+        }
+        let valid = cert.validity()?;
+        if !valid.accepts(&valid.not_before) {
+            return Err(Error::Malformed);
+        }
+        cert.basic_constraints()?;
+        cert.key_usage()?;
+        cert.extended_key_usages()?;
+        cert.name_constraints()?;
+        cert.certificate_policies()?;
+        cert.policy_mappings()?;
+        cert.policy_constraints()?;
+        cert.inhibit_any_policy()?;
+        cert.subject_alt_ips()?;
+        cert.subject_alt_emails()?;
+        cert.subject_alt_uris()?;
+        cert.subject_alt_directory_names()?;
+        let critical = cert.critical_extension_oids()?;
+        let san_critical = critical.iter().any(|o| o == oid::SUBJECT_ALT_NAME);
+        if cert.subject_der()? == [0x30, 0] && !san_critical {
+            return Err(Error::Malformed);
+        }
+        for (tag, value) in cert.subject_alt_name_entries()? {
+            match tag {
+                0x81 | 0x82 | 0x86 | 0x87 | 0xa4 => (),
+                0x88 if !san_critical => {
+                    parse_oid(&value)?;
+                }
+                0xa0 | 0xa3 | 0xa5 if !san_critical && !value.is_empty() => (),
+                _ => return Err(Error::Malformed),
+            }
+        }
+        let key = cert.subject_public_key_insecure()?;
+        Ok((cert, key))
+    }
+
+    /// SHA-256 fingerprint over the original DER.
+    pub fn sha256_thumbprint(&self) -> [u8; 32] {
+        crate::hash::sha256(self.to_der())
+    }
+
+    /// Legacy SHA-1 identifier for JWT x5t. Use SHA-256 for trust decisions.
+    pub fn sha1_thumbprint(&self) -> [u8; 20] {
+        crate::hash::sha1(self.to_der())
     }
 
     /// Parses a PEM `CERTIFICATE` document. The decoded body goes through the
@@ -788,7 +849,7 @@ impl Certificate {
         let algo = issuer
             .signature_algorithm(&alg)
             .ok_or(Error::Verification)?;
-        if !policy.permits(algo, &issuer.to_spki_der()) {
+        if !policy.permits_certificate(algo, &issuer.to_spki_der()) {
             return Err(Error::Verification);
         }
         self.verify_signature_with(issuer)
@@ -836,18 +897,9 @@ impl Certificate {
     /// Whether the certificate carries a `subjectAltName` extension at all -
     /// regardless of which `GeneralName` variants it holds.
     ///
-    /// This is the predicate RFC 6125 §6.4.4 and the CA/Browser Forum Baseline
-    /// Requirements attach the commonName fallback to: the subject
-    /// commonName may stand in as a presented identifier **only** when the
-    /// certificate has NO subjectAltName extension. A certificate whose SAN
-    /// carries only `iPAddress` / `rfc822Name` / `uniformResourceIdentifier`
-    /// entries has an empty [`Certificate::subject_alt_names`] list but is
-    /// still SAN-bearing, and its commonName must be ignored - otherwise an
-    /// IP-only certificate with a misleading `CN=login.bank.example` would
-    /// authenticate that hostname.
-    ///
-    /// Callers doing their own identity matching want this predicate, not
-    /// `subject_alt_names().is_empty()`.
+    /// An IP-only SAN gives an empty [`Certificate::subject_alt_names`]
+    /// list but this method still returns true. TLS hostname verification
+    /// requires a matching DNS or IP SAN regardless of the common name.
     pub fn has_subject_alt_name(&self) -> Result<bool, Error> {
         let mut found = false;
         self.walk_extensions(|id, _critical, _value| {
@@ -1101,11 +1153,19 @@ impl Certificate {
                         return Err(Error::Malformed);
                     }
                     oids.push(pid);
-                    // Ignore the optional policyQualifiers (we don't surface
-                    // them) but require a clean structure: any remaining
-                    // element is the qualifiers SEQUENCE, which we skip.
+                    // Validate each PolicyQualifierInfo envelope even when
+                    // the application does not consume the qualifier value.
                     if !pi.is_empty() {
-                        pi.read_element()?;
+                        let mut qualifiers = pi.read_sequence()?;
+                        if qualifiers.is_empty() {
+                            return Err(Error::Malformed);
+                        }
+                        while !qualifiers.is_empty() {
+                            let mut qualifier = qualifiers.read_sequence()?;
+                            parse_oid(qualifier.read_oid()?)?;
+                            qualifier.read_element()?;
+                            qualifier.finish()?;
+                        }
                     }
                     pi.finish()?;
                 }
@@ -1291,7 +1351,12 @@ impl Certificate {
                 // not define or pads with zero octets a strict decoder
                 // would not emit - reject both rather than silently ignore
                 // the extra octets.
-                if bytes.len() > 2 || bytes.last() == Some(&0) {
+                if bytes.len() > 2
+                    || bytes
+                        .last()
+                        .is_none_or(|b| b.trailing_zeros() != u32::from(unused))
+                    || bytes.get(1).is_some_and(|b| *b != 0x80)
+                {
                     return Err(Error::Malformed);
                 }
                 let mut mask: u16 = 0;
@@ -1382,7 +1447,7 @@ impl Certificate {
             vr.finish()?;
             // INTEGER 0 ⇒ v1, INTEGER 1 ⇒ v2, INTEGER 2 ⇒ v3.
             match v {
-                [0] => Ok(1),
+                [0] => Err(Error::Malformed),
                 [1] => Ok(2),
                 [2] => Ok(3),
                 _ => Err(Error::Malformed),
@@ -1420,21 +1485,19 @@ impl Certificate {
         // and in that order. RFC 5280 §4.1.2.8 permits these in v2 / v3 only
         // - a v1 cert carrying them is malformed, and we will reject any
         // v1/v2 cert that exposes an extensions block below anyway.
-        if seq.peek_tag() == Some(0x81) {
-            seq.read_element()?;
+        // v2/v3 unique identifiers are IMPLICIT BIT STRINGs, in tag order.
+        for tag in [0x81, 0x82] {
+            if seq.peek_tag() == Some(tag) {
+                let raw = seq.read_tlv(tag)?;
+                let (&unused, bytes) = raw.split_first().ok_or(Error::Malformed)?;
+                if version == 1
+                    || unused > 7
+                    || (unused != 0 && bytes.last().is_none_or(|b| b & ((1 << unused) - 1) != 0))
+                {
+                    return Err(Error::Malformed);
+                }
+            }
         }
-        if seq.peek_tag() == Some(0x82) {
-            seq.read_element()?;
-        }
-        // What remains is the optional [3] EXPLICIT extensions wrapper
-        // (constructed context tag 0xA3) and nothing else. Any other element
-        // here - a stray `[4]`, a repeated unique ID, junk - is malformed.
-        // Returning "no extensions" on an unexpected tag (as this once did)
-        // silently dropped every extension of a certificate with a stray
-        // element spliced in before `[3]`: basicConstraints, keyUsage and the
-        // SAN all vanished while `check_well_formed` still passed, a parser
-        // differential against every verifier that parses TBSCertificate to
-        // the end.
         match seq.peek_tag() {
             None => {
                 seq.finish()?;
@@ -2882,9 +2945,8 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
             .unwrap();
         assert!(matches!(cert.key_usage(), Err(Error::Malformed)));
 
-        // Canonical counterpart { unused=1, bits=0x80 }: the unused LSB is 0,
-        // so it parses and yields the expected mask (bit 0 set = 0x80).
-        let good_bs = encode_tlv(tag::BIT_STRING, &[0x01, 0x80]);
+        // A named bit list must omit all seven trailing zeros.
+        let good_bs = encode_tlv(tag::BIT_STRING, &[0x07, 0x80]);
         let ext = Extension {
             oid: oid::KEY_USAGE.to_vec(),
             critical: true,
@@ -3989,8 +4051,10 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // Minimal encodings of the same usages parse.
         assert_eq!(with(&[0x07, 0x80]).unwrap(), Some(0x0080));
         assert_eq!(with(&[0x07, 0x80, 0x80]).unwrap(), Some(0x8080));
-        // The canonical empty keyUsage (`03 01 00`) is still accepted.
-        assert_eq!(with(&[0x00]).unwrap(), Some(0));
+        // RFC 5280 requires at least one asserted bit. Named bit lists
+        // must also encode the exact number of unused bits.
+        assert!(with(&[0x00]).is_err());
+        assert!(with(&[0x01, 0x80]).is_err());
     }
 
     /// A 512-bit RSA self-signed certificate made by OpenSSL 3.5

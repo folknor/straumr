@@ -144,8 +144,8 @@ impl Identity {
 /// [`ConfigBuilder::try_private_key`]: does `chain[0]` certify `key`?
 fn leaf_certifies(chain: &[Vec<u8>], key: &crate::x509::AnyPublicKey) -> Result<(), super::Error> {
     let leaf_der = chain.first().ok_or(super::Error::BadCertificate)?;
-    let leaf = crate::x509::Certificate::from_der(leaf_der.clone())
-        .map_err(|_| super::Error::BadCertificate)?;
+    let leaf =
+        crate::x509::Certificate::parse_der(leaf_der).map_err(|_| super::Error::BadCertificate)?;
     match leaf.subject_public_key_matches(key) {
         Ok(true) => Ok(()),
         Ok(false) => Err(super::Error::IdentityKeyMismatch),
@@ -172,6 +172,14 @@ impl ClientAuth {
     pub fn new(roots: RootCertStore, required: bool) -> Self {
         Self { roots, required }
     }
+}
+
+#[derive(Clone, Default)]
+pub(crate) enum ServerAuth {
+    #[default]
+    Builtin,
+    Dangerous,
+    Platform(Arc<dyn CertificateVerifier>),
 }
 
 /// Configuration for TLS 1.2 and TLS 1.3. Use [Config::builder] to configure a peer.
@@ -208,22 +216,7 @@ pub struct Config {
     /// SNI hostname offered AND verified in the peer leaf certificate.
     /// Required for client role.
     pub server_name: Option<String>,
-    /// Validate the peer's chain. Set `false` for pinned-key flows.
-    ///
-    /// # Warning: disables ALL peer authentication
-    ///
-    /// Setting this to `false` does not merely relax chain building - it
-    /// turns off *every* X.509 check the client performs: chain-to-anchor
-    /// validation, `notBefore`/`notAfter` expiry, CRL/OCSP revocation, AND
-    /// hostname / SAN matching against [`server_name`](Self::server_name).
-    /// The connection then trusts whatever leaf the peer presents, so any
-    /// active on-path attacker can substitute their own certificate and the
-    /// handshake will still complete - i.e. it is fully MITM-open. Only set
-    /// `false` when you authenticate the peer out-of-band (e.g. a pinned raw
-    /// public key via [`expected_raw_public_keys`](Self::expected_raw_public_keys),
-    /// or your own application-level key pin). Never disable it as a
-    /// convenience to silence a validation error.
-    pub(crate) verify_certificates: bool,
+    pub(crate) server_auth: ServerAuth,
     /// Clock used for cert validity (`notBefore`/`notAfter`). Applies to the
     /// server certificate the client verifies AND to the client certificate a
     /// server verifies under mTLS. `None` = system clock under `std`.
@@ -249,6 +242,7 @@ pub struct Config {
     /// (D)TLS 1.2 / (D)TLS 1.3 session-ticket key. `None` = no tickets
     /// issued.
     /// Wiped when the `Config` is dropped (see [`Secret32`]).
+    /// Ignored when client authentication is configured.
     pub ticket_key: Option<Secret32>,
     /// Cap on bytes the server accepts as 0-RTT early data. `0` = no 0-RTT.
     pub max_early_data_size: u32,
@@ -360,9 +354,8 @@ pub struct Config {
     /// the server's CertificateEntry body must constant-time match one of
     /// these entries - there is no X.509 PKI to fall back on, so trust must
     /// be established out-of-band. Hostname verification is skipped under
-    /// RawPublicKey. A non-empty allowlist is enforced whether or not
-    /// [`verify_certificates`](Self::verify_certificates) is on (it is the
-    /// out-of-band authentication that setting invites); with verification
+    /// RawPublicKey. A non-empty allowlist is enforced even when
+    /// certificate checks are disabled. With verification
     /// on and no allowlist a raw key is refused. On TLS 1.2 (and a
     /// version-spanning connection that negotiates 1.2) the same allowlist
     /// authenticates the server exactly as on TLS 1.3, and a
@@ -506,9 +499,8 @@ pub struct Config {
     /// default) runs only the built-in verification.
     ///
     /// Client role: called with the server's chain on every full handshake,
-    /// also when [`verify_certificates`](Self::verify_certificates) is off -
-    /// which is how a caller substitutes its own verification for the
-    /// built-in one. Server role: called with a client's chain under
+    /// even when built-in verification is disabled. For delegated trust
+    /// use [`ConfigBuilder::platform_verifier`]. Server role: called with a client's chain under
     /// [`client_auth`](Self::client_auth) once it validated against the
     /// client-auth roots. Not called for an RFC 7250 raw public key, for a
     /// resumed session (no certificate is exchanged), or when the peer sent
@@ -531,8 +523,7 @@ pub struct Config {
 ///
 /// The verifier can only reject: a chain the built-in verification refused
 /// fails before it is called (with that failure's own alert), so it cannot
-/// override a rejection. Turn [`Config::verify_certificates`] off on a
-/// client to take over the decision entirely.
+/// override a rejection. Use [`ConfigBuilder::platform_verifier`] to delegate server trust.
 pub trait CertificateVerifier: Send + Sync {
     /// Checks `peer`; `Err(alert)` refuses it with that alert.
     fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), super::AlertDescription>;
@@ -550,7 +541,7 @@ pub struct PeerCertificates<'a> {
     pub server_name: Option<&'a str>,
     /// `true` when the built-in verification ran and accepted the chain
     /// (trust anchor, validity, revocation, host name); `false` when it was
-    /// switched off with [`Config::verify_certificates`].
+    /// disabled or delegated to a platform verifier.
     pub verified: bool,
     /// `true` when this is a server's chain (we are the client), `false`
     /// for a client certificate a server checks (mTLS).
@@ -597,7 +588,7 @@ impl Default for Config {
             crls: CrlStore::new(),
             signature_policy: SignaturePolicy::modern(),
             server_name: None,
-            verify_certificates: true,
+            server_auth: ServerAuth::Builtin,
             verification_time: None,
             client_auth: None,
             stapled_crl: None,
@@ -885,11 +876,13 @@ impl ConfigBuilder {
     /// Passing `false` turns off *every* X.509 check the client performs -
     /// chain-to-anchor validation, expiry, CRL/OCSP revocation, AND hostname
     /// / SAN matching - leaving the connection fully MITM-open. Use it only
-    /// with out-of-band key pinning. See
-    /// [`Config::verify_certificates`](Config#structfield.verify_certificates)
-    /// for the full caveat.
+    /// with out-of-band key pinning.
     pub(crate) fn verify_certificates(mut self, v: bool) -> Self {
-        self.inner.verify_certificates = v;
+        self.inner.server_auth = if v {
+            ServerAuth::Builtin
+        } else {
+            ServerAuth::Dangerous
+        };
         self
     }
     /// Replace the signature-algorithm policy.
@@ -1125,6 +1118,15 @@ impl ConfigBuilder {
     /// [`Config::certificate_verifier`].
     pub fn certificate_verifier(mut self, verifier: Arc<dyn CertificateVerifier>) -> Self {
         self.inner.certificate_verifier = Some(verifier);
+        self
+    }
+
+    /// Delegate server trust, time and revocation to a platform verifier.
+    /// TLS checks leaf syntax, usage, SAN and proof of possession. This mode
+    /// requires X.509, the default algorithm policy and no other trust inputs.
+    /// Client tickets are disabled and the platform owns revocation checking.
+    pub fn platform_verifier(mut self, verifier: Arc<dyn CertificateVerifier>) -> Self {
+        self.inner.server_auth = ServerAuth::Platform(verifier);
         self
     }
 

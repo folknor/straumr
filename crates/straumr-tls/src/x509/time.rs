@@ -25,18 +25,14 @@ impl Time {
     ///
     /// # Out-of-range components
     ///
-    /// This constructor is infallible and does no calendar-range checking:
-    /// each component is emitted as two decimal digits *reduced modulo 100*
-    /// and the year modulo 10000. An impossible date (`2024-02-30`), an
-    /// out-of-range field (`hour = 25`), or a value ≥ 100 therefore yields a
-    /// `Time` that this crate's own parser rejects forever - a CA using it to
-    /// stamp `notBefore`/`notAfter` would issue certificates that never
-    /// validate, with no error at construction. Use
-    /// [`utc_checked`](Self::utc_checked) whenever the components come from
-    /// arithmetic or from outside the caller; the literals in this crate's
-    /// tests and in [`from_unix`](Self::from_unix) (whose civil-calendar
-    /// conversion cannot produce an invalid date) are already in range.
+    /// Invalid components produce a time that fails validity checks.
+    /// Use [Self::utc_checked] for a fallible constructor.
     pub fn utc(year: u64, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> Time {
+        if year > 9999 || [month, day, hour, minute, second].iter().any(|v| *v >= 100) {
+            return Time {
+                repr: String::from("00000000000000Z"),
+            };
+        }
         let mut repr = String::with_capacity(15);
         if (1950..=2049).contains(&year) {
             push2(&mut repr, (year % 100) as u8);
@@ -62,8 +58,7 @@ impl Time {
     /// (Feb 29 only in leap years), the hour exceeds 23, or the minute or
     /// second exceeds 59 - i.e. exactly the range [`Time`]'s parser enforces,
     /// so a value built here always round-trips. Prefer this over
-    /// [`utc`](Self::utc), whose silent modulo reduction can mint a `Time`
-    /// that no parser will ever accept.
+    /// [`utc`](Self::utc), which can represent invalid dates.
     pub fn utc_checked(
         year: u64,
         month: u8,
@@ -256,7 +251,7 @@ impl Time {
         // restriction that hour ∈ 0..=23, minute/second ∈ 0..=59, and the
         // year/month/day triple is a real Gregorian date (Feb 29 only on
         // leap years).
-        if !(1..=12).contains(&month) {
+        if year == 0 || !(1..=12).contains(&month) {
             return None;
         }
         if !(1..=days_in_month(year, month)).contains(&day) {
@@ -418,7 +413,9 @@ pub(super) fn read_time(reader: &mut Reader) -> Result<Time, Error> {
         return Err(Error::Malformed);
     }
     let s = core::str::from_utf8(value).map_err(|_| Error::Malformed)?;
-    Ok(Time::from_repr(s))
+    let time = Time::from_repr(s);
+    time.components().ok_or(Error::Malformed)?;
+    Ok(time)
 }
 
 #[cfg(test)]
@@ -514,13 +511,15 @@ mod tests {
     }
 
     /// `utc_checked` rejects exactly what the parser rejects, so anything it
-    /// builds round-trips; `utc` stays infallible (and silently modular).
+    /// builds round-trips; `utc` stays infallible.
     #[test]
     fn utc_checked_rejects_impossible_dates() {
         // The unchecked constructor happily mints a Time no parser accepts.
         assert!(Time::utc(2024, 2, 30, 0, 0, 0).components().is_none());
         assert!(Time::utc(2024, 1, 1, 25, 0, 0).components().is_none());
-        // ...and reduces components modulo 100 (day 132 -> "32").
+        // Large fields must not reduce modulo 100 into valid dates.
+        assert!(Time::utc(2024, 1, 101, 0, 0, 0).components().is_none());
+        assert!(Time::utc(12024, 1, 1, 0, 0, 0).components().is_none());
         assert!(Time::utc(2024, 1, 132, 0, 0, 0).components().is_none());
 
         // The checked one refuses them up front.

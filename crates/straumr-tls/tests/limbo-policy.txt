@@ -1,0 +1,47 @@
+reject pathlen::validation-ignores-pathlen-in-leaf TLS rejects unpinned CA leaves
+accept pathlen::max-chain-depth-0-exhausted Fixed TLS path bound, no per-call depth override
+accept pathlen::max-chain-depth-1-exhausted Fixed TLS path bound, no per-call depth override
+accept rfc5280::aki::leaf-missing-aki Key identifiers are hints, issuer name and signature decide
+accept rfc5280::aki::intermediate-missing-aki Key identifiers are hints, issuer name and signature decide
+accept rfc5280::aki::cross-signed-root-missing-aki Key identifiers are hints, issuer name and signature decide
+accept rfc5280::crl::crlnumber-missing Advisory CRLs, no current authenticated revocation of this serial
+accept rfc5280::crl::issuer-missing-crlsign Advisory CRLs, no current authenticated revocation of this serial
+accept rfc5280::crl::crl-invalid-signature Advisory CRLs, no current authenticated revocation of this serial
+accept rfc5280::crl::crl-wrong-signing-key Advisory CRLs, no current authenticated revocation of this serial
+accept rfc5280::crl::this-update-in-future Advisory CRLs, no current authenticated revocation of this serial
+accept rfc5280::crl::next-update-in-past Advisory CRLs, no current authenticated revocation of this serial
+accept rfc5280::crl::crl-validity-no-overlap Advisory CRLs, no current authenticated revocation of this serial
+accept rfc5280::nc::permitted-dns-match-noncritical Enforce even noncritical constraints
+accept rfc5280::nc::invalid-dnsname-leading-period Leading dot denotes subdomains only
+accept rfc5280::pc::ica-noncritical-pc Enforce even noncritical constraints
+accept rfc5280::ski::root-missing-ski Issuer key identifiers are optional for path validation
+accept rfc5280::ski::intermediate-missing-ski Issuer key identifiers are optional for path validation
+accept rfc5280::validity::expired-root Anchor dates outside the path
+accept rfc5280::root-non-critical-basic-constraints Anchor basic constraints enforced regardless of criticality
+reject rfc5280::ca-as-leaf TLS rejects unpinned CA leaves
+reject rfc9881::ml-dsa-44 Unsupported ML-DSA
+reject rfc9881::ml-dsa-65 Unsupported ML-DSA
+reject rfc9881::ml-dsa-87 Unsupported ML-DSA
+accept webpki::aki::root-with-aki-missing-keyidentifier Key identifiers are hints, issuer name and signature decide
+accept webpki::aki::root-with-aki-authoritycertissuer Key identifiers are hints, issuer name and signature decide
+accept webpki::aki::root-with-aki-authoritycertserialnumber Key identifiers are hints, issuer name and signature decide
+accept webpki::aki::root-with-aki-all-fields Key identifiers are hints, issuer name and signature decide
+accept webpki::aki::root-with-aki-ski-mismatch Key identifiers are hints, issuer name and signature decide
+accept webpki::cn::ipv4-hex-mismatch Only SAN establishes identity
+accept webpki::cn::ipv4-leading-zeros-mismatch Only SAN establishes identity
+accept webpki::cn::ipv6-uppercase-mismatch Only SAN establishes identity
+accept webpki::cn::ipv6-uncompressed-mismatch Only SAN establishes identity
+accept webpki::cn::ipv6-non-rfc5952-mismatch Only SAN establishes identity
+accept webpki::cn::punycode-not-in-san Only SAN establishes identity
+accept webpki::cn::not-in-san Only SAN establishes identity
+accept webpki::cn::case-mismatch Only SAN establishes identity
+accept webpki::crl::crl-duplicate-revoked-serial Advisory CRLs, no current authenticated revocation of this serial
+accept webpki::eku::ee-anyeku Check required purpose when EKU present, allow extra purposes and either criticality
+accept webpki::eku::ee-critical-eku Check required purpose when EKU present, allow extra purposes and either criticality
+accept webpki::eku::ee-without-eku Check required purpose when EKU present, allow extra purposes and either criticality
+accept webpki::eku::root-has-eku Check required purpose when EKU present, allow extra purposes and either criticality
+accept webpki::san::public-suffix-multi-label-wildcard-san Two-label minimum suffix, no public suffix list
+accept webpki::san::san-critical-with-nonempty-subject Critical SAN processed with any subject
+accept webpki::malformed-aia No AIA fetching, unused noncritical extension
+accept webpki::forbidden-rsa-not-divisible-by-8-in-root Check actual bit length, no octet alignment rule
+accept webpki::forbidden-rsa-key-not-divisible-by-8-in-leaf Check actual bit length, no octet alignment rule

@@ -111,7 +111,7 @@ impl Config {
             crls,
             signature_policy,
             server_name,
-            verify_certificates,
+            server_auth,
             verification_time,
             client_auth,
             stapled_crl,
@@ -169,7 +169,7 @@ impl Config {
             },
             client: ClientOpts {
                 server_name: server_name.as_deref(),
-                verify_certificates: *verify_certificates,
+                verify_certificates: matches!(server_auth, super::config::ServerAuth::Builtin),
                 key_shares: key_shares.as_deref(),
                 expected_raw_public_keys,
                 resumption,

@@ -272,6 +272,8 @@ mod policy {
     #[derive(Clone)]
     pub struct SignaturePolicy {
         permitted: Vec<&'static dyn SignatureAlgorithm>,
+        // Certificate signature only. The handshake offer is independent.
+        chain_sha512_rsa: bool,
         /// Minimum acceptable RSA modulus length, in bits.
         pub min_rsa_bits: u32,
         /// Minimum acceptable ECDSA / SM2 curve strength: the bit length of
@@ -384,6 +386,7 @@ mod policy {
             }
             SignaturePolicy {
                 permitted,
+                chain_sha512_rsa: true,
                 min_rsa_bits: 2048,
                 min_ec_bits: 256,
                 allow_binary_curves: false,
@@ -397,6 +400,7 @@ mod policy {
         pub fn empty() -> Self {
             SignaturePolicy {
                 permitted: Vec::new(),
+                chain_sha512_rsa: false,
                 min_rsa_bits: 2048,
                 min_ec_bits: 256,
                 allow_binary_curves: false,
@@ -482,6 +486,35 @@ mod policy {
                 return false;
             }
             self.allow_binary_curves || !algo.ec_binary_curve(spki)
+        }
+    }
+
+    impl SignaturePolicy {
+        pub(crate) fn permits_certificate(
+            &self,
+            algo: &dyn SignatureAlgorithm,
+            spki: &[u8],
+        ) -> bool {
+            if self.chain_sha512_rsa && algo.id() == "rsa-pkcs1-sha512" {
+                return algo
+                    .rsa_modulus_bits(spki)
+                    .is_some_and(|bits| bits >= self.min_rsa_bits);
+            }
+            self.permits(algo, spki)
+        }
+
+        pub(crate) fn is_modern(&self) -> bool {
+            let other = Self::modern();
+            self.chain_sha512_rsa == other.chain_sha512_rsa
+                && self.min_rsa_bits == other.min_rsa_bits
+                && self.min_ec_bits == other.min_ec_bits
+                && self.allow_binary_curves == other.allow_binary_curves
+                && self.permitted.len() == other.permitted.len()
+                && self
+                    .permitted
+                    .iter()
+                    .zip(other.permitted)
+                    .all(|(a, b)| algo_eq(*a, b))
         }
     }
 

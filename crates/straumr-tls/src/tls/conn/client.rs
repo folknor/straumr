@@ -4493,14 +4493,12 @@ mod tests {
             crate::x509::Time::utc(2024, 1, 1, 0, 0, 0),
             crate::x509::Time::utc(2034, 1, 1, 0, 0, 0),
         );
-        let der = crate::x509::Certificate::self_signed(
+        let der = crate::x509::Certificate::rsa_server_cert(
             &key,
             &crate::x509::DistinguishedName::common_name("loopback.example"),
             &validity,
-            1,
-            false,
+            "loopback.example",
         )
-        .unwrap()
         .to_der()
         .to_vec();
         let roots = || {

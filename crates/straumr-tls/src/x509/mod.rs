@@ -317,3 +317,6 @@ pub(crate) fn algorithm_identifier(algorithm: &[u64], null_params: bool) -> Vec<
     }
     encode_sequence(&body)
 }
+
+mod identity;
+pub use identity::Ps256Signer;

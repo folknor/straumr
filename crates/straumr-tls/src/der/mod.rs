@@ -171,10 +171,26 @@ impl<'a> Reader<'a> {
     /// tag number ≥ 31, so the form is rejected outright.
     fn read_tag(&mut self) -> Result<u8, Error> {
         let tag = self.read_u8()?;
-        if tag & 0x1f == 0x1f {
+        // DER has no end-of-contents marker. Universal tag 15 is reserved.
+        if tag & 0x1f == 0x1f || matches!(tag, 0 | 0x20 | 15 | 0x2f) {
             return Err(Error::Malformed);
         }
         Ok(tag)
+    }
+
+    /// X.690 §11.6 orders SET OF members by complete DER encoding.
+    pub(crate) fn read_set_of(&mut self) -> Result<Self, Error> {
+        let bytes = self.read_tlv(tag::SET)?;
+        let mut elements = Self::new(bytes);
+        let mut previous: &[u8] = &[];
+        while !elements.is_empty() {
+            let current = elements.read_element()?;
+            if current < previous {
+                return Err(Error::Malformed);
+            }
+            previous = current;
+        }
+        Ok(Self::new(bytes))
     }
 
     /// Reads a tag-length-value with the given `expected_tag`, returning the
@@ -560,6 +576,14 @@ mod tests {
         let n = encode_null();
         assert_eq!(n, vec![0x05, 0x00]);
         Reader::new(&n).read_null().unwrap();
+    }
+
+    #[test]
+    fn rejects_reserved_universal_tags() {
+        for tag in [0, 15, 0x20, 0x2f] {
+            assert_eq!(Reader::new(&[tag, 0]).read_element(), Err(Error::Malformed));
+            assert!(Reader::new(&[tag | 0x80, 0]).read_element().is_ok());
+        }
     }
 
     /// X.690 §8.1.2.4: an identifier octet with the low five bits all set

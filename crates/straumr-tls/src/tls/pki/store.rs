@@ -39,18 +39,7 @@ pub(crate) struct TrustAnchor {
     /// carries - and OpenSSL does. Enforced only when actually present, so
     /// anchors without the field behave exactly as before.
     pub(crate) path_len_constraint: Option<u32>,
-    /// The anchor's own `basicConstraints.cA` flag. `None` when the
-    /// certificate carries no `basicConstraints` extension and is either a
-    /// v1/v2 root or a v3 one whose `keyUsage` asserts `keyCertSign` (the
-    /// legacy-CA allowance, as OpenSSL's `check_ca`); a v3 certificate with
-    /// neither is recorded as `Some(false)`. A trust anchor is normally "a name and a key" (RFC
-    /// 5280 §6.1), but the pinning pattern - adding a server's own
-    /// *end-entity* certificate to the store so it anchors itself - puts
-    /// `CA:FALSE` certificates in here too. Such an anchor must be able to
-    /// vouch for itself and nothing else: without this flag the pinned
-    /// key could sign a certificate for any name and the result would
-    /// validate (OpenSSL: `X509_V_ERR_INVALID_CA`). Only consulted when the
-    /// anchor issues a certificate *other than itself*.
+    /// Only legacy pre-v3 anchors may issue without basicConstraints.
     pub(crate) is_ca: Option<bool>,
     /// The anchor's own `keyUsage` bit mask (wire order, bit 0 = MSB), `None`
     /// when the extension is absent. Like `is_ca`, consulted only when the
@@ -64,41 +53,8 @@ pub(crate) struct TrustAnchor {
     /// EKU-scoped root must permit the purpose the chain is being validated
     /// for, the same rule in-chain CAs obey.
     pub(crate) extended_key_usages: Vec<Vec<u64>>,
-    /// For an anchor that may NOT issue certificates (`CA:FALSE`, or a
-    /// `keyUsage` without `keyCertSign` - the pinned end-entity case), what
-    /// a re-issued copy of the pin is checked against; `None` for an anchor
-    /// that may issue. See [`PinnedIdentity`].
-    pub(crate) pinned: Option<PinnedIdentity>,
-}
-
-/// What a non-issuing (pinned end-entity) trust anchor retains so a
-/// one-certificate path carrying the anchor's subject and key can be told
-/// apart from a re-mint that claims more than the pin did.
-///
-/// The holder of a pinned key can sign any certificate under the pinned
-/// subject and key. Accepting every such certificate as "the pin itself"
-/// lets the key holder swap in another `subjectAltName` (and impersonate a
-/// different pinned service) or a wider `extKeyUsage`. A re-issued pin is
-/// therefore accepted only when it is byte-identical to the anchor, or when
-/// its SAN entries are a subset of the anchor's (byte-for-byte per
-/// `GeneralName`), it carries a `subjectAltName` extension exactly when the
-/// anchor does, and its EKU is a subset of the anchor's (an anchor without
-/// EKU permits any). The presence rule matters because host-name matching
-/// falls back to the subject commonName only for a certificate with no SAN
-/// extension: a re-mint that merely *dropped* the SAN of a SAN-bearing pin
-/// would pass the subset test vacuously and then authenticate the pin's CN,
-/// a name the pin itself never did. Validity is deliberately NOT bounded by the anchor's,
-/// so renewal of an expiring pin keeps working.
-#[derive(Clone)]
-pub(crate) struct PinnedIdentity {
-    /// The anchor certificate's full DER.
-    pub(crate) cert_der: Vec<u8>,
-    /// The anchor's `subjectAltName` entries as raw `(tag, content)` pairs,
-    /// empty when the anchor has no SAN extension.
-    pub(crate) san_entries: Vec<(u8, Vec<u8>)>,
-    /// Whether the anchor carries a `subjectAltName` extension at all (it
-    /// may be present yet hold no entries).
-    pub(crate) has_san: bool,
+    /// A non-issuing anchor trusts only this exact certificate.
+    pub(crate) pinned: Option<Vec<u8>>,
 }
 
 /// A set of trusted root certificates against which peer chains are verified.
@@ -163,7 +119,7 @@ impl RootCertStore {
     /// parse is rejected rather than added with its constraints silently
     /// ignored.
     pub fn add_der(&mut self, der: Vec<u8>) -> Result<(), Error> {
-        let cert = Certificate::from_der(der).map_err(|_| Error::BadCertificate)?;
+        let (cert, key) = Certificate::decode_checked(der).map_err(|_| Error::BadCertificate)?;
         let subject_der = cert
             .subject_der()
             .map_err(|_| Error::BadCertificate)?
@@ -173,9 +129,7 @@ impl RootCertStore {
         // `min_rsa_bits` (2048 by default) decides whether a small root
         // can anchor anything. A sub-1024-bit root therefore loads but
         // verifies nothing until the policy is lowered explicitly.
-        let key = cert
-            .subject_public_key_insecure()
-            .map_err(|_| Error::BadCertificate)?;
+        super::verify::check_critical_extensions_recognized(&cert, false)?;
         let spki_der = cert.spki_der().map_err(|_| Error::BadCertificate)?.to_vec();
         let cert_sha256 = crate::hash::sha256(cert.to_der());
         let name_constraints = cert.name_constraints().map_err(|_| Error::BadCertificate)?;
@@ -193,17 +147,11 @@ impl RootCertStore {
         // [`TrustAnchor::is_ca`] / [`TrustAnchor::key_usage`]): a pinned
         // end-entity certificate anchors itself and nothing else.
         let key_usage = cert.key_usage().map_err(|_| Error::BadCertificate)?;
-        // A certificate without `basicConstraints` is a CA only by legacy
-        // allowance, and that allowance is scoped the way OpenSSL's
-        // `check_ca` scopes it: a v1/v2 certificate (which cannot carry
-        // extensions at all) keeps it, while a v3 certificate must at least
-        // assert `keyCertSign` in a `keyUsage` extension. A self-signed v3
-        // end-entity certificate with only a SAN - the typical pin - would
-        // otherwise anchor any certificate its key signs, for any name.
+        // v1/v2 roots predate extensions. Treat v3 certificates without
+        // basicConstraints as exact pins, even if keyCertSign is present.
         let is_ca = match basic_constraints {
             Some((is_ca, _)) => Some(is_ca),
             None if cert.version().map_err(|_| Error::BadCertificate)? < 3 => None,
-            None if key_usage.is_some_and(|ku| (ku & super::verify::KU_KEY_CERT_SIGN) != 0) => None,
             None => Some(false),
         };
         let extended_key_usages = cert
@@ -211,19 +159,7 @@ impl RootCertStore {
             .map_err(|_| Error::BadCertificate)?;
         let may_issue = is_ca != Some(false)
             && key_usage.is_none_or(|ku| (ku & super::verify::KU_KEY_CERT_SIGN) != 0);
-        let pinned = if may_issue {
-            None
-        } else {
-            Some(PinnedIdentity {
-                san_entries: cert
-                    .subject_alt_name_entries()
-                    .map_err(|_| Error::BadCertificate)?,
-                has_san: cert
-                    .has_subject_alt_name()
-                    .map_err(|_| Error::BadCertificate)?,
-                cert_der: cert.to_der().to_vec(),
-            })
-        };
+        let pinned = (!may_issue).then(|| cert.to_der().to_vec());
         Arc::make_mut(&mut self.anchors).push(TrustAnchor {
             subject_der,
             key,

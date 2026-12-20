@@ -16,6 +16,7 @@
 //! signed the leaf - and evaluates the response against that.
 
 use super::store::RootCertStore;
+#[cfg(test)]
 use super::verify::leaf_issuer;
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::Error;
@@ -26,8 +27,9 @@ use alloc::vec::Vec;
 /// already parsed by the caller) against the leaf's actual issuer within
 /// `chain` as anchored by `store`.
 ///
-/// Callers MUST have verified `chain` against `store` first (this function
-/// only re-resolves the leaf → issuer link; it does not validate the path).
+/// Callers MUST have verified `chain` against `store` first, including configured
+/// CRLs. Repeat bounded path construction here to identify the issuer without
+/// depending on the order of the certificates in the peer message.
 ///
 /// Outcome mapping, unchanged from the previous inline checks in the TLS
 /// clients: a `good` status returns `Ok(())`; `revoked` returns
@@ -47,7 +49,14 @@ pub(crate) fn check_stapled_ocsp(
     policy: &SignaturePolicy,
     now: Option<&Time>,
 ) -> Result<(), Error> {
-    let issuer = leaf_issuer(store, chain, policy)?;
+    let issuer = super::verify::verify_chain_with_crls_verified(
+        store,
+        &super::CrlStore::new(),
+        chain,
+        now,
+        policy,
+    )?
+    .leaf_issuer;
     let resp = OcspResponse::from_der(ocsp_der.to_vec()).map_err(|_| Error::OcspResponseInvalid)?;
     let status = resp
         .check_for_cert_with_issuer_info(
@@ -405,11 +414,11 @@ mod tests {
         let empty = RootCertStore::new();
         assert_eq!(
             leaf_issuer(&empty, &[der(&p.leaf), der(&p.bogus)], &policy),
-            Err(Error::BadCertificate)
+            Err(Error::UnknownIssuer)
         );
         assert_eq!(
             leaf_issuer(&empty, &[der(&p.leaf)], &policy),
-            Err(Error::BadCertificate)
+            Err(Error::UnknownIssuer)
         );
     }
 }

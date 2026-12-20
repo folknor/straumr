@@ -181,6 +181,8 @@ pub enum Error {
     /// [`CertificateVerifier`](crate::tls::CertificateVerifier) rejection,
     /// [`CertificateRejected`](Self::CertificateRejected).
     BadCertificate,
+    /// The bounded certificate path search exhausted its work allowance.
+    PathLimit,
     /// A signature (CertificateVerify or chain) failed to verify.
     PeerMisbehaved,
     /// A fatal alert was received from the peer.
@@ -327,6 +329,7 @@ impl core::fmt::Display for Error {
             Error::BadRecordMac => f.write_str("TLS record authentication failed"),
             Error::HandshakeFailure => f.write_str("TLS handshake failure"),
             Error::UnsupportedVersion => f.write_str("unsupported TLS version"),
+            Error::PathLimit => f.write_str("certificate path work limit exceeded"),
             Error::BadCertificate => f.write_str("invalid certificate"),
             Error::PeerMisbehaved => f.write_str("peer misbehaved (bad signature)"),
             Error::AlertReceived(a) => write!(f, "received fatal alert: {a:?}"),
@@ -400,6 +403,7 @@ impl Error {
         matches!(
             self,
             Error::BadCertificate
+                | Error::PathLimit
                 | Error::UnknownIssuer
                 | Error::CertificateExpired
                 | Error::CertificateRevoked
@@ -413,6 +417,7 @@ impl Error {
     /// choice to the engine's own table.
     pub(crate) fn certificate_alert(&self) -> Option<AlertDescription> {
         match self {
+            Error::PathLimit => Some(AlertDescription::BadCertificate),
             Error::UnknownIssuer => Some(AlertDescription::UNKNOWN_CA),
             Error::CertificateExpired => Some(AlertDescription::CertificateExpired),
             Error::CertificateRevoked => Some(AlertDescription::CERTIFICATE_REVOKED),

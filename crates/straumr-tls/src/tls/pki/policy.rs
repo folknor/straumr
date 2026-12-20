@@ -2,12 +2,8 @@
 //!
 //! This implements the `valid_policy_tree` state machine (RFC 5280 §6.1.2 -
 //! §6.1.4) used to decide whether a validated certification path satisfies a
-//! caller-supplied policy requirement. It is an **opt-in** layer: the default
-//! TLS path runs with no policy constraint and never invokes this code, so
-//! existing callers are unaffected. A caller that supplies an
-//! `initial_policy_set` (and/or sets `initial_require_explicit_policy`) gets
-//! the chain rejected when the computed policy tree cannot satisfy the
-//! requirement.
+//! caller-supplied policy requirement. Even default inputs must process
+//! constraints imposed by CAs in the path.
 //!
 //! Inputs and conventions
 //! ----------------------
@@ -46,7 +42,7 @@ const MAX_POLICY_TREE_NODES: usize = 1000;
 
 /// Caller-supplied initial conditions for policy processing (RFC 5280 §6.1.1
 /// inputs). Construct via [`PolicyOptions::require`]; the default
-/// [`PolicyOptions::none`] disables policy processing entirely.
+/// [`PolicyOptions::none`] sets no additional policy requirements.
 #[derive(Clone, Debug, Default)]
 pub struct PolicyOptions {
     /// The `user-initial-policy-set`. `None` means the special value
@@ -69,9 +65,7 @@ pub struct PolicyOptions {
 }
 
 impl PolicyOptions {
-    /// No policy processing - the default. With this, policy-tree processing
-    /// is a no-op and every chain that the rest of validation accepts is
-    /// accepted.
+    /// Standard initial inputs with no additional policy requirements.
     pub fn none() -> Self {
         PolicyOptions::default()
     }
@@ -89,13 +83,6 @@ impl PolicyOptions {
             inhibit_policy_mapping: false,
             inhibit_any_policy: false,
         }
-    }
-
-    /// Whether policy processing is enabled at all. When neither an explicit
-    /// policy is required nor a policy set is constrained, the result of the
-    /// algorithm cannot reject a chain, so the caller can skip it.
-    pub(crate) fn policy_processing_enabled(&self) -> bool {
-        self.require_explicit_policy || self.initial_policies.is_some()
     }
 }
 
@@ -191,13 +178,7 @@ impl PolicyTree {
 /// policy set is empty, or if a certificate carries a critical
 /// policy-related extension that cannot be satisfied.
 ///
-/// When `opts` does not enable policy processing the function returns `Ok(())`
-/// immediately, guaranteeing the default validation path is byte-for-byte
-/// unchanged.
 pub(crate) fn check_policies(path: &[Certificate], opts: &PolicyOptions) -> Result<(), Error> {
-    if !opts.policy_processing_enabled() {
-        return Ok(());
-    }
     let n = path.len();
     if n == 0 {
         // An explicit policy was required but there is no certificate to carry
@@ -731,9 +712,7 @@ mod tests {
     }
 
     #[test]
-    fn default_options_are_noop() {
-        // No certificatePolicies anywhere; with policy processing disabled the
-        // chain validates (default behavior preserved).
+    fn default_options_allow_absent_policies() {
         let (store, chain) = build_chain(&[], &[]);
         verify(&store, &chain, &PolicyOptions::none()).unwrap();
     }
@@ -1042,10 +1021,7 @@ mod tests {
     }
 
     #[test]
-    fn critical_policy_constraints_only_accepted_when_processing() {
-        // A critical policyConstraints extension is rejected as an unknown
-        // critical extension by the DEFAULT path, but accepted (processed)
-        // when policy processing is enabled.
+    fn critical_policy_constraints_apply_with_default_inputs() {
         let crit_pc = {
             let mut e = extension::policy_constraints(Some(0), None);
             e.critical = true;
@@ -1058,8 +1034,10 @@ mod tests {
             ],
             &[extension::certificate_policies(&[POLICY_A])],
         );
-        // Default path: critical policyConstraints → unknown-critical reject.
-        assert!(verify(&store, &chain, &PolicyOptions::none()).is_err());
+        let (no_policy, missing) = build_chain(&[crit_pc], &[]);
+        assert!(verify(&no_policy, &missing, &PolicyOptions::none()).is_err());
+        // Default inputs still process critical policy constraints.
+        verify(&store, &chain, &PolicyOptions::none()).unwrap();
         // Policy-aware path: processed; chain valid for POLICY_A.
         verify(&store, &chain, &PolicyOptions::require(&[POLICY_A])).unwrap();
     }

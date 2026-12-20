@@ -53,3 +53,81 @@ let agent = ureq::Agent::with_parts(ureq::Agent::config_builder().build(),
 The vendored implementation includes shared internal code from a larger
 toolkit. Some low-level modules and their upstream documentation refer to
 algorithms and transports outside this TLS profile. See NOTICE for provenance.
+
+## Certificate trust
+
+The default ureq connector uses only the bundled Mozilla roots. Without
+`webpki-roots`, supply a trust source explicitly. To extend a single source,
+start with `RootCertStore::mozilla()` or `RootCertStore::native()?` and call
+`add_pem` once per private certificate. The native loader reads the first
+installed Linux CA bundle and skips unsupported entries. Use `configured()`
+for the union of all enabled sources.
+
+Server identity requires a SAN. The verifier normalizes DNS inputs with IDNA,
+ignores one terminal dot, matches IP SANs by address bytes and never falls
+back to the common name. A wildcard covers one entire leftmost label and
+needs two labels after it. There is no public suffix list check, so
+`*.co.uk` matches `example.co.uk`. Use additional application checks if you
+need public suffix restrictions.
+
+The first DER certificate is the leaf. The rest form an unordered issuer
+pool. Issuer names must match the subject DER exactly. Multi-valued RDNs
+must use DER set ordering. Up to 64 certificates, 128 KiB each and 512 KiB
+total, can supply a path of at most ten certificates below the anchor.
+Search shares a budget of 64 signatures including CRLs, 512 candidate
+expansions, 32 complete paths and 100,000 name comparisons. Exhaustion
+fails validation. The default policy requires RSA keys of at least 2048 bits
+and permits SHA-512 with RSA PKCS#1 for certificates and status signatures.
+
+An issuing v3 anchor needs CA basic constraints and, if key usage is
+present, permission to sign certificates. A non-issuing anchor pins the
+exact certificate. An explicit pin on a CA-issued leaf bypasses issuer
+discovery and its CRLs. The leaf still needs valid dates, usage and SAN.
+The issuing anchor's own dates are outside the path. CRLs are advisory.
+A current authenticated revocation vetoes a path. Stale or unauthenticated
+lists do not. A supplied OCSP staple must validate. Delegated responder
+certificates are checked for distrust, usage, issuer and validity but are
+not individually checked against configured CRLs.
+
+`Config::verify_server_chain` checks the built-in path and service name.
+`verify_server_path` omits the name. `verify_client_chain` checks the client
+purpose using client-auth roots if configured. The application authorizes
+the authenticated client. These offline checks do not run callbacks.
+`ConfigBuilder::platform_verifier` and `TlsConnector::with_platform_verifier`
+delegate server trust, time and revocation to a mandatory X.509 verifier.
+The TLS layer checks leaf syntax, usage, SAN and proof of possession. This
+mode excludes separate roots, CRLs, custom time or signature policy, raw
+keys, external PSKs and a second verifier.
+
+Before offering a verified session, the client rechecks the original chain,
+name and staple with the current policy. Renewal retains the original age
+limit of one day for TLS 1.2 or seven days for TLS 1.3. Client credentials,
+custom verifiers, raw keys and external PSKs disable client tickets.
+A server configured for optional or required client authentication ignores
+the ticket key.
+
+## Local identities and signing
+
+`x509::Certificate::loopback_server(&validity, &["localhost", "::1"])`
+generates a self-signed P-256 certificate and private key. The IP SAN
+127.0.0.1 is always present. Pass the key as `tls::SigningKey::Ecdsa` and
+install the exact certificate in the client's store.
+
+Use `Certificate::parse_der` to check structure before reading the issuer,
+subject, SANs, validity, SPKI or SHA-256 and legacy SHA-1 thumbprints.
+`from_der` and `from_pem` only check the outer envelope. Parsing alone
+does not establish trust. For PS256, `x509::Ps256Signer::from_pem` accepts
+unencrypted RSA PKCS#1 or PKCS#8 keys. `from_pkcs8_der` accepts binary
+PKCS#8. Call `sign` on the original message bytes.
+
+## Reproducing the comparisons
+
+Run `brokkr test -p straumr-tls --release pki_` from the workspace root for
+OpenSSL verification, mutations and live HTTPS peers. For the separate
+offline corpus test download [limbo.json](https://raw.githubusercontent.com/C2SP/x509-limbo/5a527272010712a5f27ba70eaacb3cc3e72f30cd/limbo.json)
+outside the source tree. Its SHA-256 is
+`5251fb2c621b3d3e46fb2ed618ee4a93097751479eb2d234306d487d99fac540`.
+Run `LIMBO_JSON=/path/to/limbo.json brokkr test -p straumr-tls --release compare_limbo`.
+The test checks all 9,810 outcomes. Each divergence is recorded by ID,
+direction and reason in `tests/limbo-policy.txt`. Both new and disappearing
+differences fail the comparison.

@@ -94,8 +94,7 @@ impl DistinguishedName {
             // silently dropping trailing ones (which would make two
             // differently-named certificates render identically). An empty
             // SET violates the SIZE (1..MAX) constraint and is rejected.
-            let set = seq.read_tlv(tag::SET)?;
-            let mut set_reader = Reader::new(set);
+            let mut set_reader = seq.read_set_of()?;
             if set_reader.is_empty() {
                 return Err(Error::Malformed);
             }
@@ -150,8 +149,7 @@ impl DistinguishedName {
     pub(crate) fn skip(reader: &mut Reader) -> Result<(), Error> {
         let mut seq = reader.read_sequence()?;
         while !seq.is_empty() {
-            let set = seq.read_tlv(tag::SET)?;
-            let mut set_reader = Reader::new(set);
+            let mut set_reader = seq.read_set_of()?;
             if set_reader.is_empty() {
                 return Err(Error::Malformed);
             }
@@ -196,8 +194,7 @@ pub(crate) fn email_addresses_in_name(name_der: &[u8]) -> Result<Vec<String>, Er
     let mut seq = reader.read_sequence()?;
     reader.finish()?;
     while !seq.is_empty() {
-        let set = seq.read_tlv(tag::SET)?;
-        let mut set_reader = Reader::new(set);
+        let mut set_reader = seq.read_set_of()?;
         if set_reader.is_empty() {
             return Err(Error::Malformed);
         }
@@ -443,6 +440,12 @@ mod tests {
         let set = encode_tlv(
             tag::SET,
             &[atv(oid::COMMON_NAME, "leaf"), atv(oid::ORGANIZATION, "org")].concat(),
+        );
+        let unsorted = encode_sequence(&set);
+        assert!(DistinguishedName::decode(&mut Reader::new(&unsorted)).is_err());
+        let set = encode_tlv(
+            tag::SET,
+            &[atv(oid::ORGANIZATION, "org"), atv(oid::COMMON_NAME, "leaf")].concat(),
         );
         let der = encode_sequence(&set);
         let mut r = Reader::new(&der);

@@ -6,21 +6,33 @@ impl ConfigBuilder {
     }
 }
 impl RootCertStore {
-    /// Start with the enabled Mozilla and Linux trust sources. With neither
-    /// feature this is an empty store. Add private CAs with add_der or add_pem.
+    /// The bundled Mozilla server roots alone.
+    #[cfg(feature = "webpki-roots")]
+    pub fn mozilla() -> Self {
+        static MOZILLA: std::sync::OnceLock<RootCertStore> = std::sync::OnceLock::new();
+        MOZILLA
+            .get_or_init(|| {
+                let mut roots = Self::new();
+                roots.add_webpki_roots();
+                roots
+            })
+            .clone()
+    }
+
+    /// The installed Linux system store alone, without bundled roots.
+    #[cfg(feature = "native-roots")]
+    pub fn native() -> std::io::Result<Self> {
+        let mut roots = Self::new();
+        roots.add_native_roots()?;
+        Ok(roots)
+    }
+
+    /// Union of enabled sources. Feature unification may add sources.
+    /// Use a source-specific constructor for a fixed trust policy.
     #[cfg_attr(not(feature = "native-roots"), allow(unused_mut))]
     pub fn configured() -> std::io::Result<Self> {
         #[cfg(feature = "webpki-roots")]
-        let mut roots = {
-            static MOZILLA: std::sync::OnceLock<RootCertStore> = std::sync::OnceLock::new();
-            MOZILLA
-                .get_or_init(|| {
-                    let mut roots = RootCertStore::new();
-                    roots.add_webpki_roots();
-                    roots
-                })
-                .clone()
-        };
+        let mut roots = Self::mozilla();
         #[cfg(not(feature = "webpki-roots"))]
         let mut roots = Self::new();
         #[cfg(feature = "native-roots")]
@@ -44,6 +56,8 @@ impl RootCertStore {
             "/etc/ssl/certs/ca-certificates.crt",
             "/etc/pki/tls/certs/ca-bundle.crt",
             "/etc/ssl/ca-bundle.pem",
+            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+            "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
             "/etc/ssl/cert.pem",
         ] {
             let pem = match std::fs::read_to_string(path) {
@@ -85,7 +99,10 @@ mod tests {
     fn native_bundle() {
         let mut store = super::RootCertStore::new();
         match store.add_native_roots() {
-            Ok(loaded) => assert!(loaded > 0),
+            Ok(loaded) => {
+                std::eprintln!("loaded {loaded} native certificates");
+                assert!(loaded > 0);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => panic!("{e}"),
         }

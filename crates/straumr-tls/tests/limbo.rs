@@ -1,0 +1,108 @@
+//! Offline x509-limbo comparison. Supply a local copy of limbo.json.
+use serde_json::Value;
+use std::collections::BTreeMap;
+use straumr_tls::{
+    der::pem_decode,
+    tls::{Config, CrlStore, Error, RootCertStore},
+    x509::{Certificate, Time},
+};
+
+fn validate(t: &Value) -> Result<(), Error> {
+    let mut roots = RootCertStore::new();
+    for a in t["trusted_certs"].as_array().unwrap() {
+        let _ = roots.add_pem(a.as_str().unwrap());
+    }
+    let mut crls = CrlStore::new();
+    for c in t["crls"].as_array().unwrap() {
+        crls.add_pem(c.as_str().unwrap())?;
+    }
+    let der = |c: &Value| {
+        pem_decode(c.as_str().unwrap(), "CERTIFICATE").map_err(|_| Error::BadCertificate)
+    };
+    let mut chain = vec![der(&t["peer_certificate"])?];
+    for c in t["untrusted_intermediates"].as_array().unwrap() {
+        chain.push(der(c)?);
+    }
+    let time = t["validation_time"].as_str().map(|s| {
+        assert!(s.ends_with("+00:00"));
+        let mut parts = s[..19].split(['-', 'T', ':']);
+        let year = parts.next().unwrap().parse().unwrap();
+        let mut part = || parts.next().unwrap().parse().unwrap();
+        Time::utc_checked(year, part(), part(), part(), part(), part()).unwrap()
+    });
+    let server = t["validation_kind"] == "SERVER";
+    let mut cfg = Config::builder().roots(roots).crls(crls).build();
+    cfg.verification_time = time;
+    let name = t["expected_peer_name"]["value"].as_str();
+    if let Some(name) = name
+        && (t["expected_peer_name"]["kind"] == "IP") != name.parse::<core::net::IpAddr>().is_ok()
+    {
+        return Err(Error::BadCertificate);
+    }
+    if server {
+        if let Some(name) = name {
+            cfg.verify_server_chain(&chain, name)?;
+        } else {
+            cfg.verify_server_path(&chain)?;
+        }
+    } else {
+        cfg.verify_client_chain(&chain)?;
+    }
+    let leaf = Certificate::parse_der(&chain[0]).map_err(|_| Error::BadCertificate)?;
+    if !server {
+        let emails = leaf
+            .subject_alt_emails()
+            .map_err(|_| Error::BadCertificate)?;
+        for n in t["expected_peer_names"].as_array().unwrap() {
+            if n["kind"] != "RFC822" || !emails.iter().any(|e| n["value"] == *e) {
+                return Err(Error::BadCertificate);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the external x509-limbo corpus"]
+fn compare_limbo() {
+    let data = std::fs::read(std::env::var("LIMBO_JSON").unwrap()).unwrap();
+    let json: Value = serde_json::from_slice(&data).unwrap();
+    // Pin every disagreement in both directions. A resolved discrepancy
+    // also requires review, so stale exceptions cannot accumulate.
+    let mut known = BTreeMap::new();
+    for line in include_str!("limbo-policy.txt").lines() {
+        let mut fields = line.splitn(3, ' ');
+        let outcome = fields.next().unwrap();
+        let id = fields.next().unwrap();
+        let reason = fields.next().unwrap();
+        assert!(!reason.is_empty());
+        assert!(known.insert(id, (outcome, reason)).is_none());
+    }
+    let mut unexpected = Vec::new();
+    let mut accepted = 0;
+    let mut rejected = 0;
+    let cases = json["testcases"].as_array().unwrap();
+    for t in cases {
+        let id = t["id"].as_str().unwrap();
+        let got = validate(t);
+        if got.is_ok() != (t["expected_result"] == "SUCCESS") {
+            let outcome = if got.is_ok() {
+                accepted += 1;
+                "accept"
+            } else {
+                rejected += 1;
+                "reject"
+            };
+            if !matches!(known.remove(id), Some((expected, _)) if expected == outcome) {
+                std::eprintln!("{id} {got:?} {}", t["features"]);
+                unexpected.push(id);
+            }
+        }
+    }
+    std::eprintln!(
+        "{} cases, {accepted} extra accepts, {rejected} extra rejects",
+        cases.len()
+    );
+    assert!(unexpected.is_empty(), "{unexpected:?}");
+    assert!(known.is_empty(), "unobserved differences: {known:?}");
+}

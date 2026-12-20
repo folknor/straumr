@@ -235,7 +235,7 @@ mod loopback_tests {
             Time::utc(2024, 1, 1, 0, 0, 0),
             Time::utc(2034, 1, 1, 0, 0, 0),
         );
-        let cert = Certificate::self_signed(&key, &name, &validity, 1, false).unwrap();
+        let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
         let der = cert.to_der().to_vec();
         let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
         (ServerConfig::with_rsa(alloc::vec![der.clone()], boxed), der)
@@ -4610,10 +4610,7 @@ mod tls12_loopback_tests {
             Time::utc(2024, 1, 1, 0, 0, 0),
             Time::utc(2034, 1, 1, 0, 0, 0),
         );
-        // `self_signed` uses the raw RsaPrivateKey path, which auto-includes a
-        // dNSName matching the CN - exactly what the TLS-1.2 client expects
-        // when verifying "loopback.example".
-        let cert = Certificate::self_signed(&key, &name, &validity, 1, false).unwrap();
+        let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
         let der = cert.to_der().to_vec();
         let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
         (
@@ -7921,7 +7918,7 @@ mod keylog_loopback_tests {
             Time::utc(2024, 1, 1, 0, 0, 0),
             Time::utc(2034, 1, 1, 0, 0, 0),
         );
-        let cert = Certificate::self_signed(&key, &name, &validity, 1, false).unwrap();
+        let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
         let der = cert.to_der().to_vec();
         let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
         (ServerConfig::with_rsa(alloc::vec![der.clone()], boxed), der)
@@ -8164,7 +8161,7 @@ mod audit_regression_tests {
             Time::utc(2024, 1, 1, 0, 0, 0),
             Time::utc(2034, 1, 1, 0, 0, 0),
         );
-        let cert = Certificate::self_signed(&key, &name, &validity, 1, false).unwrap();
+        let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
         let der = cert.to_der().to_vec();
         let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
         (ServerConfig::with_rsa(alloc::vec![der.clone()], boxed), der)
@@ -8878,7 +8875,7 @@ mod audit_regression_tests {
             Time::utc(2024, 1, 1, 0, 0, 0),
             Time::utc(2034, 1, 1, 0, 0, 0),
         );
-        let cert = Certificate::self_signed(&key, &name, &validity, 1, false).unwrap();
+        let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
         let der = cert.to_der().to_vec();
         let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
         let server_config = ServerConfig12::with_rsa(alloc::vec![der.clone()], boxed);
@@ -8954,7 +8951,7 @@ mod audit_regression_tests {
             Time::utc(2024, 1, 1, 0, 0, 0),
             Time::utc(2034, 1, 1, 0, 0, 0),
         );
-        let cert = Certificate::self_signed(&key, &name, &validity, 1, false).unwrap();
+        let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
         let der = cert.to_der().to_vec();
         let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
         let server_config = ServerConfig12::with_rsa(alloc::vec![der.clone()], boxed);
@@ -9071,7 +9068,7 @@ mod audit_regression_tests {
             Time::utc(2024, 1, 1, 0, 0, 0),
             Time::utc(2034, 1, 1, 0, 0, 0),
         );
-        let cert = Certificate::self_signed(&key, &name, &validity, 1, false).unwrap();
+        let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
         let der = cert.to_der().to_vec();
         let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
         let server_config = ServerConfig12::with_rsa(alloc::vec![der], boxed);
@@ -9350,7 +9347,7 @@ mod audit_regression_tests {
             Time::utc(2024, 1, 1, 0, 0, 0),
             Time::utc(2034, 1, 1, 0, 0, 0),
         );
-        let cert = Certificate::self_signed(&key, &name, &validity, 1, false).unwrap();
+        let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
         let der = cert.to_der().to_vec();
         let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
         let server_config = ServerConfig12::with_rsa(alloc::vec![der.clone()], boxed);
@@ -9587,7 +9584,7 @@ mod audit_regression_tests {
             Time::utc(2024, 1, 1, 0, 0, 0),
             Time::utc(2034, 1, 1, 0, 0, 0),
         );
-        let cert = Certificate::self_signed(&key, &name, &validity, 1, false).unwrap();
+        let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
         let der = cert.to_der().to_vec();
         let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
         let mut server_config = ServerConfig12::with_rsa(alloc::vec![der.clone()], boxed);
@@ -9899,7 +9896,7 @@ mod audit_regression_tests {
             Time::utc(2024, 1, 1, 0, 0, 0),
             Time::utc(2034, 1, 1, 0, 0, 0),
         );
-        let cert = Certificate::self_signed(&key, &name, &validity, 1, false).unwrap();
+        let cert = Certificate::rsa_server_cert(&key, &name, &validity, "loopback.example");
         let der = cert.to_der().to_vec();
         let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
         let mut cfg =
