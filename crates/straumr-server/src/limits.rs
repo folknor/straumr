@@ -14,7 +14,7 @@ const BODY_WINDOW: usize = 16 * 1024;
 /// is refused on the header line, a chunk size is checked against the
 /// remaining body budget before its data is read, and the connection's input
 /// buffer can never grow past [`buffer_capacity`](Limits::buffer_capacity):
-/// `head + max(head, max_trailer_bytes) + 16 KiB`, where
+/// `max_head_bytes + max(head, max_trailer_bytes) + 16 KiB`, where
 /// `head = max_start_line + max_header_bytes` (64 KiB with the defaults):
 /// room for a pinned head plus one partial chunk line or trailer section.
 ///
@@ -41,6 +41,7 @@ const BODY_WINDOW: usize = 16 * 1024;
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Limits {
+    head_bytes: Option<usize>,
     start_line: usize,
     header_bytes: usize,
     headers: usize,
@@ -69,6 +70,7 @@ impl Limits {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            head_bytes: None,
             start_line: 8 * 1024,
             header_bytes: 16 * 1024,
             headers: 100,
@@ -76,6 +78,25 @@ impl Limits {
             trailer_bytes: None,
             trailer_fields: None,
             body: 1024 * 1024,
+        }
+    }
+
+    /// Also limit the entire request head, including leading empty lines
+    /// and the final CRLF. Clamped to 24 bytes (the HTTP/2 preface) through
+    /// 32 MiB. The separate line and section limits still apply.
+    #[must_use]
+    pub const fn with_max_head_bytes(mut self, bytes: usize) -> Self {
+        self.head_bytes = Some(clamp(bytes, 24, 2 * HARD_CAP));
+        self
+    }
+
+    /// Effective combined budget. By default the two separate budgets add.
+    #[must_use]
+    pub const fn max_head_bytes(&self) -> usize {
+        let sum = self.start_line + self.header_bytes;
+        match self.head_bytes {
+            Some(n) if n < sum => n,
+            _ => sum,
         }
     }
 
@@ -283,7 +304,7 @@ impl Limits {
         self.body
     }
 
-    /// The input buffer's hard capacity, `head + max(head,
+    /// The input buffer's hard capacity, `max_head_bytes + max(head,
     /// max_trailer_bytes) + 16 KiB` where `head = max_start_line +
     /// max_header_bytes` (64 KiB with the defaults), so a driver can plan
     /// memory per connection.
@@ -291,7 +312,7 @@ impl Limits {
     /// The current message's head stays pinned while its body streams, and
     /// the decoder may need one whole chunk-size line or trailer section on
     /// top of it, so this always fits whatever the parser is waiting to
-    /// complete. A connection's memory is this buffer plus `max_headers`
+    /// complete, with space left to read into. A connection's memory is this buffer plus `max_headers`
     /// field records of 16 bytes each (and as many for trailers when they
     /// are reported).
     ///
@@ -309,7 +330,7 @@ impl Limits {
         let head = self.start_line + self.header_bytes;
         let trailers = self.max_trailer_bytes();
         let tail = if trailers > head { trailers } else { head };
-        head + tail + BODY_WINDOW
+        self.max_head_bytes() + tail + BODY_WINDOW
     }
 }
 

@@ -6,8 +6,8 @@ mod common;
 
 use common::{Ev, drive_server};
 use straumr_server::{
-    DateCache, HttpDate, HttpError, Limits, Method, Progress, Response, ServerConn, ServerEvent,
-    status_allows_body,
+    DateCache, HttpDate, HttpError, Limits, Method, OutgoingBody, Progress, Response,
+    ResponseHeadRef, ServerConn, ServerEvent, status_allows_body,
 };
 
 fn at_request_end(conn: &mut ServerConn) {
@@ -206,7 +206,7 @@ fn test_server_progress_answered_at_request_event_stays_idle() {
     }
 }
 
-/// FR-50: the client's progress at every step.
+/// The `date` a driver passes is written unless the response set its own.
 #[test]
 fn test_server_respond_with_date_and_caller_date_wins() {
     let mut cache = DateCache::new();
@@ -316,8 +316,38 @@ fn test_upgrade_protocols_omit_h2c_and_need_an_upgrade() {
     );
 }
 
-/// The 0.4 reserved names, any case: `trailer`, `keep-alive`, and
-/// `proxy-connection` on both builders, `te` on responses only.
+/// The 0.4 reserved names, any case, through the builder and a borrowed
+/// head. Nothing is written and a valid response can follow.
+#[test]
+fn test_reserved_names_0_4_are_refused_in_any_case() {
+    for name in ["trailer", "keep-alive", "proxy-connection", "te"] {
+        for spelled in [name.to_string(), name.to_ascii_uppercase()] {
+            let mut conn = ServerConn::new();
+            let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+            at_request_end(&mut conn);
+            let mut out = Vec::new();
+            assert_eq!(
+                conn.respond(&Response::new(200).header(&spelled, "x"), &mut out),
+                Err(HttpError::ReservedHeader),
+                "{spelled}"
+            );
+            let fields = [(spelled.as_str(), &b"x"[..])];
+            let head = ResponseHeadRef::new(200, &fields, OutgoingBody::Empty);
+            assert_eq!(
+                conn.write_head(&head, None, &mut out),
+                Err(HttpError::ReservedHeader),
+                "borrowed {spelled}"
+            );
+            assert!(out.is_empty(), "{spelled}");
+            conn.respond(&Response::new(204), &mut out).unwrap();
+            assert!(out.starts_with(b"HTTP/1.1 204 "));
+        }
+    }
+}
+
+/// E-46: a field line of exactly `max_field_line` passes, one byte more is
+/// `FieldLineTooLong` (431), whole and byte by byte, with the default 8 KiB
+/// budget and a small one.
 #[test]
 fn test_field_line_at_budget_passes_one_more_is_field_line_too_long() {
     for limits in [Limits::new(), Limits::new().with_max_field_line(64)] {

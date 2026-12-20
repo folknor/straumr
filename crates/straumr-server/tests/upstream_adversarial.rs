@@ -598,7 +598,53 @@ fn test_expect_variants_never_change_framing() {
 /// T-18, Host attacks (E-67 to E-72): an empty host before a port and a `%`
 /// not followed by two hex digits are refused; other RFC 3986 shapes are
 /// accepted. The same rules apply to authority-form and absolute-form
-/// targets and to an outgoing `host` field.
+/// targets.
+#[test]
+fn test_host_percent_escapes_and_empty_host_with_port() {
+    for bad in [":80", "a%zz", "a%4", "a%", "%", "a%g1"] {
+        let input = format!("GET / HTTP/1.1\r\nHost: {bad}\r\n\r\n");
+        assert_eq!(
+            server_error(input.as_bytes()),
+            Some(HttpError::InvalidHost),
+            "Host: {bad}"
+        );
+    }
+    for good in [
+        "a%41",
+        "[v1.fe80::a]",
+        "example.com:",
+        "example.com:99999",
+        "",
+    ] {
+        let input = format!("GET / HTTP/1.1\r\nHost: {good}\r\n\r\n");
+        let mut conn = ServerConn::new();
+        let _ = conn.feed(input.as_bytes());
+        let ServerEvent::Request(req) = conn.poll().unwrap() else {
+            panic!("Host: {good} refused");
+        };
+        assert_eq!(req.host(), Some(good));
+    }
+    for target in ["a%4:443", "a%zz:443", ":443"] {
+        let input = format!("CONNECT {target} HTTP/1.1\r\nHost: a:443\r\n\r\n");
+        assert_eq!(
+            server_error(input.as_bytes()),
+            Some(HttpError::InvalidTarget),
+            "CONNECT {target}"
+        );
+    }
+    for target in ["http://a%zz/", "http://a%4/x", "http://:80/"] {
+        let input = format!("GET {target} HTTP/1.1\r\nHost: a\r\n\r\n");
+        assert_eq!(
+            server_error(input.as_bytes()),
+            Some(HttpError::InvalidTarget),
+            "{target}"
+        );
+    }
+}
+
+/// T-20, h2c smuggling (E-141): `Upgrade: h2c` with `HTTP2-Settings` is
+/// never an upgrade offer; the request is served as plain HTTP/1.1 and the
+/// connection stays keep-alive.
 #[test]
 fn test_h2c_upgrade_is_served_as_http11() {
     let input = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAoAAA\r\n\r\nGET /next HTTP/1.1\r\nHost: a\r\n\r\n";
@@ -649,7 +695,7 @@ fn test_h2c_beside_websocket_offers_websocket_only() {
     assert!(conn.is_upgraded());
 }
 
-/// T-20: a client never asks for h2c.
+/// T-21: a 101 names a protocol the request offered, or is refused.
 #[test]
 fn test_switching_protocols_must_name_an_offered_protocol() {
     fn answer(offer: &str, protocol: &str) -> (Result<(), HttpError>, ServerConn) {
@@ -701,11 +747,8 @@ fn test_switching_protocols_must_name_an_offered_protocol() {
 // answers
 // ---------------------------------------------------------------------------
 
-/// T-21, upgrade smuggling: a client that asked to upgrade and got a final
-/// answer other than 101 (a 426, or a plain 200) stays in HTTP. The answer
-/// is read as an ordinary response framed by its own `Content-Length`, at
-/// every split; the connection never reports `Upgraded`, and `progress()`
-/// never says `Upgraded`.
+/// T-21, upgrade smuggling: the connection changes hands only once the
+/// upgrade request, body included, has been read.
 #[test]
 fn test_server_101_before_the_upgrade_request_body_is_read_is_refused() {
     let head = b"POST / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: websocket\r\nContent-Length: 5\r\n\r\n";

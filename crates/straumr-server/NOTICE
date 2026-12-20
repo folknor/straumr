@@ -5,6 +5,8 @@ Apache-2.0: Copyright 2025 James Gober.
 Server engine, response writer, shared HTTP types, and server tests.
 Renamed crate references, removed client code and client-only test cases,
 localized shared grammar, and normalized punctuation for the workspace.
+Changed buffer compaction, polling during an early streamed response, the
+IP-literal and Transfer-Encoding grammars, combined request head limits, and the tests that cover them.
 
 parse-net | https://github.com/jamesgober/parse-net
 Commit 611f4182c624537bb958d5cc060bcdb5f4c9deaf

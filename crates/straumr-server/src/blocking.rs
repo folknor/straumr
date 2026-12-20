@@ -1,14 +1,81 @@
 //! Blocking HTTP/1.1 over deadline-aware streams and a TCP listener.
+//!
+//! Use [Server::serve] for short synchronous callbacks. For queued work use
+//! [Server::serve_with_context]. A head handler admits work, then a body
+//! callback can move its reservation into a job and use [Context::wait].
+//! Keep a guard that withdraws an unclaimed job on drop around that wait.
+//! The queue must serialize withdrawal and claim and check expiry at claim.
+//! Claimed work owns its reservation until it finishes.
+//!
+//! ```no_run
+//! use std::{sync::mpsc, time::{Duration, Instant}};
+//! use straumr_server::{Limits, Response, blocking::*};
+//!
+//! fn serve(queue: mpsc::SyncSender<(Vec<u8>, mpsc::Sender<Response>)>) -> std::io::Result<usize> {
+//!     let config = Config {
+//!         connection: ConnectionPolicy::CancelOnDisconnect,
+//!         connection_timeout: Some(Duration::from_secs(300)),
+//!         head_timeout: Duration::from_secs(10),
+//!         body_timeout: Duration::from_secs(120),
+//!         write_timeout: Duration::from_secs(300),
+//!         limits: Limits::new().with_max_body(u64::MAX),
+//!         collection_limit: 1024,
+//!         ..Config::default()
+//!     };
+//!     Server::bind("127.0.0.1:8080", config)?.serve_with_context(move |head, _| {
+//!         match head.content_length() {
+//!             None => return Decision::Respond(Response::new(411)),
+//!             Some(n) if n > 1024 => return Decision::Respond(Response::new(413)),
+//!             _ => {}
+//!         }
+//!         let queue = queue.clone();
+//!         Decision::ReadBody(move |body: Result<Vec<u8>, BodyError>, ctx: &Context<'_>| {
+//!             let bytes = match body {
+//!                 Ok(bytes) => bytes,
+//!                 Err(BodyError::Timeout) => return Ok(Response::new(408)),
+//!                 Err(_) => return Ok(Response::new(400)),
+//!             };
+//!             ctx.check()?;
+//!             let (sender, receiver) = mpsc::channel();
+//!             let deadline = Instant::now() + Duration::from_secs(60);
+//!             // This example permits jobs to finish after the waiter leaves.
+//!             if queue.try_send((bytes, sender)).is_err() {
+//!                 return Ok(Response::new(503));
+//!             }
+//!             Ok(match ctx.wait(&receiver, deadline)? {
+//!                 Wait::Ready(reply) => reply,
+//!                 Wait::Closed => Response::new(500),
+//!                 Wait::Expired => Response::new(504),
+//!             })
+//!         })
+//!     })
+//! }
+//! ```
+//!
+//! The parser always rejects ambiguous framing and missing HTTP/1.1 Host.
+//! [HeadErrors] controls presentation only. Responses use HTTP/1.1 status
+//! lines even for HTTP/1.0 requests. A final response abandons any unread
+//! body. After flushing, the driver half-closes writes and only lingers for
+//! suspected unread data. Delivery is best effort if uploads race close or
+//! exceed either linger budget. A lingering socket still occupies a slot.
+//!
+//! To stop, keep a [ShutdownHandle] before entering the serve loop. Stop
+//! and admission share a lock. Once admitted, an exchange may finish until
+//! forced shutdown or the connection deadline. Callback entry is committed
+//! at the last cancellation check. Running code must cooperate. A forced
+//! read failure, reset, failed interim write or expired connection can drop
+//! a body callback without running it.
 
 use crate::{BodyFraming, HttpDate, RequestHead, Response, ServerConn, ServerEvent};
-use std::collections::HashMap;
+mod context;
+mod listener;
+pub use context::{Cancelled, Context, Wait};
+use listener::Slot;
+pub use listener::{ListenerEvent, Phase, Server, ShutdownHandle};
+use std::cell::Cell;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-    mpsc,
-};
+use std::net::{Shutdown, TcpStream};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -20,6 +87,20 @@ pub trait Stream: Read + Write {
     /// Half-close the write side under the current write timeout. Reads must
     /// remain usable for lingering close.
     fn finish_writing(&mut self) -> io::Result<()>;
+}
+
+impl Stream for &TcpStream {
+    fn read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.set_read_timeout(Some(timeout))
+    }
+
+    fn write_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.set_write_timeout(Some(timeout))
+    }
+
+    fn finish_writing(&mut self) -> io::Result<()> {
+        self.shutdown(Shutdown::Write)
+    }
 }
 
 impl Stream for TcpStream {
@@ -36,16 +117,42 @@ impl Stream for TcpStream {
     }
 }
 
+/// TCP cancellation monitoring is for single-exchange services only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionPolicy {
+    Close,
+    KeepAlive,
+    /// Treat EOF after successful body collection as cancellation, even
+    /// if the peer only closed its write side. Requires Server::serve_with_context.
+    CancelOnDisconnect,
+}
+
+/// Handling of invalid heads, before the application sees a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadErrors {
+    /// Include parser detail and answer partial head timeouts with 408.
+    Detailed,
+    /// Close on timeout, incomplete EOF or HTTP/2 preface. Empty error
+    /// responses, with unsupported versions and transfer codings mapped to 400.
+    Empty,
+}
+
 /// Limits for each transport phase. The head budget includes keep-alive idle time.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     /// Parser budgets, including the maximum permitted request body.
     pub limits: crate::Limits,
-    /// Optional total transport budget across requests and phases.
+    /// Independent maximum bytes to collect after admission. This lets
+    /// routing inspect a declared length above the application limit.
+    pub collection_limit: usize,
+    pub head_errors: HeadErrors,
+    /// Let the handler see unknown expectations instead of sending 417.
+    pub route_unknown_expectations: bool,
+    /// Optional total budget from acceptance across requests and phases.
     pub connection_timeout: Option<Duration>,
     /// Time to receive the next complete head.
     pub head_timeout: Duration,
-    /// Time to collect an admitted body, after any interim response is sent.
+    /// Time to collect an admitted body, including interim output.
     pub body_timeout: Duration,
     /// Time to write and flush each interim or final response.
     pub write_timeout: Duration,
@@ -53,11 +160,10 @@ pub struct Config {
     pub linger_timeout: Duration,
     /// Maximum additional transport bytes to discard during lingering close.
     pub linger_bytes: usize,
-    /// Reuse connections for sequential requests, including pipelined input.
-    pub keep_alive: bool,
+    pub connection: ConnectionPolicy,
     /// Simultaneous admitted TCP connections. Zero rejects new connections.
     pub max_connections: usize,
-    /// Backoff after a transient accept error.
+    /// Backoff after transient accept, setup or thread-spawn failure.
     pub accept_retry: Duration,
     /// Time to finish active exchanges after the listener stops accepting.
     pub drain_timeout: Duration,
@@ -73,7 +179,10 @@ impl Default for Config {
             write_timeout: Duration::from_secs(10),
             linger_timeout: Duration::from_secs(1),
             linger_bytes: 1024 * 1024,
-            keep_alive: false,
+            connection: ConnectionPolicy::Close,
+            collection_limit: 1024 * 1024,
+            head_errors: HeadErrors::Detailed,
+            route_unknown_expectations: false,
             max_connections: 64,
             accept_retry: Duration::from_millis(25),
             drain_timeout: Duration::from_secs(30),
@@ -93,6 +202,7 @@ pub enum Decision<F = fn(Result<Vec<u8>, BodyError>) -> Response> {
 #[derive(Debug)]
 pub enum BodyError {
     Timeout,
+    TooLarge,
     Malformed(crate::HttpError),
     Io(io::Error),
 }
@@ -100,6 +210,7 @@ pub enum BodyError {
 impl std::fmt::Display for BodyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::TooLarge => f.write_str("body exceeds collection limit"),
             Self::Timeout => f.write_str("request body deadline expired"),
             Self::Malformed(error) => std::fmt::Display::fmt(error, f),
             Self::Io(error) => std::fmt::Display::fmt(error, f),
@@ -110,460 +221,503 @@ impl std::fmt::Display for BodyError {
 impl std::error::Error for BodyError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Timeout => None,
+            Self::Timeout | Self::TooLarge => None,
             Self::Malformed(error) => Some(error),
             Self::Io(error) => Some(error),
         }
     }
 }
 
-fn left(start: Instant, budget: Duration) -> io::Result<Duration> {
-    let remaining = budget.saturating_sub(start.elapsed());
-    if remaining.is_zero() {
-        return Err(io::ErrorKind::TimedOut.into());
+impl Config {
+    fn validate_simple(self) -> io::Result<()> {
+        if self.connection == ConnectionPolicy::CancelOnDisconnect {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "disconnect monitoring requires Server::serve_with_context",
+            ));
+        }
+        Ok(())
     }
-    Ok(remaining)
 }
 
-fn read(
-    stream: &mut impl Stream,
-    buf: &mut [u8],
-    start: Instant,
-    budget: Duration,
-) -> io::Result<usize> {
-    loop {
-        stream.read_timeout(left(start, budget)?)?;
-        match stream.read(buf) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Ok(n) => {
-                left(start, budget)?;
-                return Ok(n);
-            }
-            result => return result,
+#[derive(Clone, Copy)]
+struct Deadline(Option<Instant>);
+
+impl Deadline {
+    fn new(start: Instant, budget: Duration) -> Self {
+        Self(start.checked_add(budget))
+    }
+
+    fn left(self, now: Instant) -> io::Result<Duration> {
+        let left = self
+            .0
+            .map_or(Duration::MAX, |end| end.saturating_duration_since(now));
+        if left.is_zero() {
+            Err(io::ErrorKind::TimedOut.into())
+        } else {
+            Ok(left)
         }
     }
 }
 
-fn write(
-    stream: &mut impl Stream,
-    mut data: &[u8],
-    start: Instant,
-    budget: Duration,
-) -> io::Result<()> {
-    while !data.is_empty() {
-        stream.write_timeout(left(start, budget)?)?;
-        match stream.write(data) {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => data = &data[n..],
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
+type Collected = Result<Vec<u8>, BodyError>;
+type Reply = Result<Response, Cancelled>;
 
-fn flush(stream: &mut impl Stream, start: Instant, budget: Duration) -> io::Result<()> {
-    loop {
-        stream.write_timeout(left(start, budget)?)?;
-        match stream.flush() {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            result => {
-                result?;
-                return left(start, budget).map(|_| ());
-            }
+fn simple<F>(decision: Decision<F>) -> Decision<impl FnOnce(Collected, &Context<'_>) -> Reply>
+where
+    F: FnOnce(Result<Vec<u8>, BodyError>) -> Response,
+{
+    match decision {
+        Decision::Respond(response) => Decision::Respond(response),
+        Decision::ReadBody(complete) => {
+            Decision::ReadBody(move |body, _: &Context<'_>| Ok(complete(body)))
         }
     }
 }
 
-fn receive(
-    stream: &mut impl Stream,
-    conn: &mut ServerConn,
-    start: Instant,
-    budget: Duration,
-) -> io::Result<()> {
-    let n = read(stream, conn.read_buf(), start, budget)?;
-    if n == 0 {
-        conn.feed_eof();
-    } else {
-        conn.commit(n);
-    }
-    Ok(())
-}
-
-fn is_timeout(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-    )
-}
-
-fn collect(
-    stream: &mut impl Stream,
-    conn: &mut ServerConn,
-    timeout: Duration,
-) -> Result<Vec<u8>, BodyError> {
-    let start = Instant::now();
-    let mut body = Vec::new();
-    loop {
-        left(start, timeout).map_err(|_| BodyError::Timeout)?;
-        match conn.poll().map_err(BodyError::Malformed)? {
-            ServerEvent::Body(bytes) => body.extend_from_slice(bytes),
-            ServerEvent::RequestEnd => return Ok(body),
-            ServerEvent::NeedInput => receive(stream, conn, start, timeout).map_err(|error| {
-                if is_timeout(&error) {
-                    BodyError::Timeout
-                } else {
-                    BodyError::Io(error)
-                }
-            })?,
-            _ => return Err(BodyError::Malformed(crate::HttpError::UnexpectedEof)),
-        }
-    }
-}
-
-fn send(
-    stream: &mut impl Stream,
-    conn: &mut ServerConn,
-    response: Response,
-    config: Config,
-) -> io::Result<()> {
-    let start = Instant::now();
-    let mut out = Vec::new();
-    let mut response = response;
-    if response.body_bytes().is_none() || response.status() < 200 {
-        response = Response::text(500, "Invalid final response").close();
-    }
-    let secs = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let date = HttpDate::from_unix_seconds(secs);
-    let plan = match conn.respond_head_dated(&response, Some(date.as_bytes()), &mut out) {
-        Ok(plan) => plan,
-        Err(_) => {
-            out.clear();
-            response = Response::text(500, "Invalid response").close();
-            conn.respond_head_dated(&response, Some(date.as_bytes()), &mut out)
-                .map_err(io::Error::other)?
-        }
-    };
-    write(stream, &out, start, config.write_timeout)?;
-    if plan == crate::BodyPlan::Raw {
-        write(
-            stream,
-            response.body_bytes().unwrap_or_default(),
-            start,
-            config.write_timeout,
-        )?;
-    }
-    flush(stream, start, config.write_timeout)
-}
-
-fn linger(stream: &mut impl Stream, config: Config) {
-    let start = Instant::now();
-    if config.linger_timeout.is_zero()
-        || stream.write_timeout(config.linger_timeout).is_err()
-        || stream.finish_writing().is_err()
-    {
-        return;
-    }
-    let mut bytes_left = config.linger_bytes;
-    let mut buf = [0; 4096];
-    while bytes_left > 0 {
-        let cap = bytes_left.min(buf.len());
-        match read(stream, &mut buf[..cap], start, config.linger_timeout) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => bytes_left -= n,
-        }
-    }
-}
-
-/// Drive a connection. A transport read during head parsing may include body
-/// bytes. The driver makes no further request reads before the decision.
+/// Drive a blocking stream. A head read can include body bytes. No further
+/// reads are made before the handler decides whether to collect the body.
 pub fn serve_connection<S, H, F>(mut stream: S, config: Config, handler: H) -> io::Result<()>
 where
     S: Stream,
     H: Fn(&RequestHead<'_>) -> Decision<F>,
     F: FnOnce(Result<Vec<u8>, BodyError>) -> Response,
 {
-    drive(&mut stream, config, &handler, &AtomicBool::new(false))
+    config.validate_simple()?;
+    Driver::new(config, Instant::now(), None, &Instant::now)
+        .drive(&mut stream, &|head, _| simple(handler(head)))
 }
 
-fn drive<S, H, F>(stream: &mut S, config: Config, handler: &H, stop: &AtomicBool) -> io::Result<()>
-where
-    S: Stream,
-    H: Fn(&RequestHead<'_>) -> Decision<F>,
-    F: FnOnce(Result<Vec<u8>, BodyError>) -> Response,
-{
-    let started = Instant::now();
-    let remaining = |budget: Duration| {
-        config.connection_timeout.map_or(budget, |total| {
-            budget.min(total.saturating_sub(started.elapsed()))
-        })
-    };
-    let output_config = || Config {
-        write_timeout: remaining(config.write_timeout),
-        ..config
-    };
-    let linger_config = || Config {
-        linger_timeout: remaining(config.linger_timeout),
-        ..config
-    };
-    let mut conn = ServerConn::with_limits(config.limits);
-    conn.set_keep_alive(config.keep_alive);
-    while !stop.load(Ordering::Acquire) {
-        let head_budget = remaining(config.head_timeout);
-        let start = Instant::now();
-        let (decision, expect, unread) = loop {
-            match conn.poll() {
-                Ok(ServerEvent::Request(head)) => {
-                    let decision = if head.has_unknown_expectation() {
-                        Decision::Respond(Response::new(417))
-                    } else {
-                        handler(&head)
-                    };
-                    break (
-                        decision,
-                        head.expects_continue(),
-                        head.framing() != BodyFraming::None,
-                    );
-                }
-                Ok(ServerEvent::NeedInput) => {
-                    if let Err(error) = receive(stream, &mut conn, start, head_budget) {
-                        if is_timeout(&error) && conn.progress() == crate::Progress::Head {
-                            conn.feed_eof();
-                            let _ = conn.poll();
-                            conn.set_keep_alive(false);
-                            send(stream, &mut conn, Response::new(408), output_config())?;
-                            linger(stream, linger_config());
-                            return Ok(());
-                        }
-                        return Err(error);
-                    }
-                }
-                // A bodiless request can already have its final answer.
-                Ok(ServerEvent::RequestEnd) => continue,
-                Ok(ServerEvent::Closed) => return Ok(()),
-                Err(error) => {
-                    send(
-                        stream,
-                        &mut conn,
-                        Response::from_error(&error),
-                        output_config(),
-                    )?;
-                    linger(stream, linger_config());
-                    return Ok(());
-                }
-                _ => return Err(io::Error::other("unexpected HTTP head state")),
-            }
-        };
-        let (response, early) = match decision {
-            Decision::Respond(response) => (response, unread),
-            Decision::ReadBody(complete) => {
-                if expect {
-                    let mut out = Vec::new();
-                    conn.send_continue(&mut out).map_err(io::Error::other)?;
-                    let budget = remaining(config.write_timeout);
-                    let start = Instant::now();
-                    write(stream, &out, start, budget)?;
-                    flush(stream, start, budget)?;
-                }
-                let body = collect(stream, &mut conn, remaining(config.body_timeout));
-                let failed = body.is_err();
-                (complete(body), failed)
-            }
-        };
-        if early || stop.load(Ordering::Acquire) {
-            conn.set_keep_alive(false);
+struct Driver<'a> {
+    config: Config,
+    start: Instant,
+    total: Deadline,
+    clock: &'a dyn Fn() -> Instant,
+    slot: Option<&'a Slot>,
+    discarded: Cell<bool>,
+}
+
+impl<'a> Driver<'a> {
+    fn new(
+        config: Config,
+        start: Instant,
+        slot: Option<&'a Slot>,
+        clock: &'a dyn Fn() -> Instant,
+    ) -> Self {
+        let total = Deadline(config.connection_timeout.and_then(|d| start.checked_add(d)));
+        Self {
+            config,
+            start,
+            total,
+            clock,
+            slot,
+            discarded: Cell::new(false),
         }
-        send(stream, &mut conn, response, output_config())?;
-        if !conn.keep_alive() || conn.is_upgraded() {
-            linger(stream, linger_config());
+    }
+
+    fn id(&self) -> u64 {
+        self.slot.map_or(0, |s| s.id)
+    }
+    fn phase(&self, phase: Phase) {
+        if let Some(slot) = self.slot {
+            slot.phase(phase);
+        }
+    }
+    fn failure(&self, phase: Phase, error: io::Error) {
+        if let Some(slot) = self.slot {
+            slot.emit(ListenerEvent::Failure {
+                id: self.id(),
+                phase,
+                error,
+            });
+        }
+    }
+
+    fn remaining(&self) -> io::Result<Duration> {
+        let drain = match self.slot {
+            Some(slot) => slot.remaining(self.config.drain_timeout)?,
+            None => Duration::MAX,
+        };
+        self.total
+            .left((self.clock)())
+            .inspect_err(|_| self.phase(Phase::Connection))
+            .map(|d| d.min(drain))
+    }
+
+    fn left(&self, deadline: Deadline) -> io::Result<Duration> {
+        let outer = self.remaining()?;
+        Ok(outer.min(deadline.left((self.clock)())?))
+    }
+
+    // Budget every attempt including flush and retries, and recheck after
+    // successful I/O. Socket timer rounding may wake us before expiry.
+    fn attempt<S: Stream, T>(
+        &self,
+        stream: &mut S,
+        deadline: Deadline,
+        reading: bool,
+        mut op: impl FnMut(&mut S) -> io::Result<T>,
+    ) -> io::Result<T> {
+        loop {
+            let budget = self.left(deadline)?.min(Duration::from_secs(86400));
+            if reading {
+                stream.read_timeout(budget)?;
+            } else {
+                stream.write_timeout(budget)?;
+            }
+            let result = op(stream);
+            let left = self.left(deadline)?;
+            match result {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    thread::sleep(left.min(Duration::from_millis(1)));
+                }
+                other => return other,
+            }
+        }
+    }
+
+    // Only after NeedInput. A zero-length destination never indicates EOF.
+    fn receive(
+        &self,
+        stream: &mut impl Stream,
+        conn: &mut ServerConn,
+        deadline: Deadline,
+        cap: usize,
+    ) -> io::Result<()> {
+        let buf = conn.read_buf();
+        let n = buf.len().min(cap);
+        if n == 0 {
+            return Err(io::Error::other(
+                "HTTP parser requested input without space",
+            ));
+        }
+        let n = self.attempt(stream, deadline, true, |s| s.read(&mut buf[..n]))?;
+        if n == 0 {
+            conn.feed_eof();
+        } else {
+            conn.commit(n);
+        }
+        Ok(())
+    }
+
+    fn output(
+        &self,
+        stream: &mut impl Stream,
+        deadline: Deadline,
+        parts: &[&[u8]],
+    ) -> io::Result<()> {
+        for mut data in parts.iter().copied() {
+            while !data.is_empty() {
+                let n = self.attempt(stream, deadline, false, |s| s.write(data))?;
+                if n == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                data = &data[n..];
+            }
+        }
+        self.attempt(stream, deadline, false, Write::flush)
+    }
+
+    fn collect(
+        &self,
+        stream: &mut impl Stream,
+        conn: &mut ServerConn,
+        deadline: Deadline,
+    ) -> Result<Vec<u8>, BodyError> {
+        let mut body = Vec::new();
+        loop {
+            self.left(deadline).map_err(|_| BodyError::Timeout)?;
+            let event = conn.poll().map_err(BodyError::Malformed)?;
+            self.left(deadline).map_err(|_| BodyError::Timeout)?;
+            match event {
+                ServerEvent::Body(bytes) => {
+                    if bytes.len() > self.config.collection_limit - body.len() {
+                        return Err(BodyError::TooLarge);
+                    }
+                    body.extend_from_slice(bytes);
+                }
+                ServerEvent::RequestEnd => return Ok(body),
+                ServerEvent::NeedInput => self
+                    .receive(stream, conn, deadline, usize::MAX)
+                    .map_err(|e| {
+                        if e.kind() == io::ErrorKind::TimedOut {
+                            BodyError::Timeout
+                        } else {
+                            BodyError::Io(e)
+                        }
+                    })?,
+                _ => {
+                    return Err(BodyError::Io(io::Error::other(
+                        "unexpected HTTP body state",
+                    )));
+                }
+            }
+        }
+    }
+
+    fn send(
+        &self,
+        stream: &mut impl Stream,
+        conn: &mut ServerConn,
+        mut response: Response,
+    ) -> io::Result<()> {
+        self.phase(Phase::Response);
+        let deadline = Deadline::new((self.clock)(), self.config.write_timeout);
+        let mut out = Vec::new();
+        let secs = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let date = HttpDate::from_unix_seconds(secs);
+        let result = if response.body_bytes().is_none() || response.status() < 200 {
+            Err(crate::HttpError::InvalidState(
+                "blocking driver requires a buffered final response",
+            ))
+        } else {
+            conn.respond_head_dated(&response, Some(date.as_bytes()), &mut out)
+        };
+        let plan = match result {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.failure(Phase::Response, io::Error::other(error));
+                out.clear();
+                response = Response::text(500, "Invalid response").close();
+                conn.respond_head_dated(&response, Some(date.as_bytes()), &mut out)
+                    .map_err(io::Error::other)?
+            }
+        };
+        let body = if plan == crate::BodyPlan::Raw {
+            response.body_bytes().unwrap_or_default()
+        } else {
+            &[]
+        };
+        self.output(stream, deadline, &[&out, body])
+    }
+
+    // Half-close even with no discard budget. A peer uploading past either
+    // cap may still see a reset. Successful flush never proves delivery.
+    fn close(&self, stream: &mut impl Stream, unread: bool) -> io::Result<()> {
+        self.phase(Phase::Linger);
+        let deadline = Deadline::new((self.clock)(), self.config.linger_timeout);
+        let budget = self
+            .remaining()?
+            .min(self.config.write_timeout)
+            .min(self.config.linger_timeout)
+            .min(Duration::from_secs(86400));
+        let setup = stream.write_timeout(budget.max(Duration::from_nanos(1)));
+        let finish = stream.finish_writing();
+        setup?;
+        finish?;
+        if !unread && !self.discarded.get() {
             return Ok(());
         }
-    }
-    Ok(())
-}
-
-/// Cooperative shutdown handle for a TCP listener.
-#[derive(Clone, Default)]
-pub struct ShutdownHandle(Arc<AtomicBool>);
-
-impl ShutdownHandle {
-    pub fn shutdown(&self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
-/// TCP listener with bounded admission and one std thread per admitted connection.
-pub struct Server {
-    listener: TcpListener,
-    config: Config,
-    stop: ShutdownHandle,
-}
-
-impl Server {
-    pub fn bind(addr: impl ToSocketAddrs, config: Config) -> io::Result<Self> {
-        Self::from_listener(TcpListener::bind(addr)?, config)
-    }
-
-    pub fn from_listener(listener: TcpListener, config: Config) -> io::Result<Self> {
-        listener.set_nonblocking(true)?;
-        Ok(Self {
-            listener,
-            config,
-            stop: ShutdownHandle::default(),
-        })
-    }
-
-    pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.listener.local_addr()
-    }
-
-    pub fn shutdown_handle(&self) -> ShutdownHandle {
-        self.stop.clone()
-    }
-
-    /// Stop accepting on shutdown and give active exchanges the drain budget.
-    /// At expiry active sockets are shut down. Application callbacks that
-    /// continue running own their state until they return.
-    pub fn serve<H, F>(self, handler: H) -> io::Result<()>
-    where
-        H: Fn(&RequestHead<'_>) -> Decision<F> + Send + Sync + 'static,
-        F: FnOnce(Result<Vec<u8>, BodyError>) -> Response,
-    {
-        self.serve_with_events(handler, |_| {})
-    }
-
-    /// Like serve, with listener events for monitoring and accept retry policy.
-    pub fn serve_with_events<H, F>(
-        self,
-        handler: H,
-        mut event: impl FnMut(ListenerEvent<'_>),
-    ) -> io::Result<()>
-    where
-        H: Fn(&RequestHead<'_>) -> Decision<F> + Send + Sync + 'static,
-        F: FnOnce(Result<Vec<u8>, BodyError>) -> Response,
-    {
-        let handler = Arc::new(handler);
-        let (done, finished) = mpsc::channel();
-        let mut active = HashMap::<u64, TcpStream>::new();
-        let mut next = 0u64;
-        let result = loop {
-            while let Ok((id, error)) = finished.try_recv() {
-                active.remove(&id);
-                if let Some(error) = error {
-                    event(ListenerEvent::ConnectionError(&error));
+        if self.config.linger_timeout.is_zero() {
+            return Ok(());
+        }
+        let mut left = self.config.linger_bytes;
+        let mut buf = [0; 4096];
+        while left > 0 {
+            let n = left.min(buf.len());
+            match self.attempt(stream, deadline, true, |s| s.read(&mut buf[..n])) {
+                Ok(0) => return Ok(()),
+                Ok(n) => left -= n,
+                Err(e) => {
+                    self.remaining()?;
+                    self.failure(Phase::Linger, e);
+                    return Ok(());
                 }
             }
-            if self.stop.0.load(Ordering::Acquire) {
-                break Ok(());
+        }
+        if let Some(slot) = self.slot {
+            slot.emit(ListenerEvent::LingerLimit { id: self.id() });
+        }
+        Ok(())
+    }
+
+    fn head_error(
+        &self,
+        stream: &mut impl Stream,
+        conn: &mut ServerConn,
+        error: Option<crate::HttpError>,
+    ) -> io::Result<()> {
+        use crate::HttpError::*;
+        self.remaining()?;
+        if self.slot.is_some_and(|s| !s.transition(false)) {
+            return Ok(());
+        }
+        let response = match (self.config.head_errors, error) {
+            (HeadErrors::Detailed, Some(e)) => Response::from_error(&e),
+            (HeadErrors::Detailed, None) => Response::new(408),
+            (HeadErrors::Empty, None | Some(UnexpectedEof | Http2Preface)) => return Ok(()),
+            (HeadErrors::Empty, Some(UnsupportedVersion | UnsupportedTransferEncoding)) => {
+                Response::new(400)
             }
-            match self.listener.accept() {
-                Ok((_stream, peer)) if active.len() >= self.config.max_connections => {
-                    event(ListenerEvent::Rejected(peer));
-                }
-                Ok((mut stream, _)) => {
-                    let id = next;
-                    next = next.wrapping_add(1);
-                    let setup = stream
-                        .set_nonblocking(false)
-                        .and_then(|()| stream.set_nodelay(true))
-                        .and_then(|()| stream.try_clone());
-                    let socket = match setup {
-                        Ok(socket) => socket,
-                        Err(error) => {
-                            event(ListenerEvent::ConnectionError(&error));
-                            continue;
-                        }
-                    };
-                    let stop = self.stop.clone();
-                    let config = self.config;
-                    let handler = Arc::clone(&handler);
-                    let completion = Completion {
-                        id,
-                        done: done.clone(),
-                        error: None,
-                    };
-                    match thread::Builder::new()
-                        .name("straumr-http".into())
-                        .spawn(move || {
-                            let mut completion = completion;
-                            completion.error = drive(&mut stream, config, &*handler, &stop.0).err();
-                            drop(stream);
-                        }) {
-                        Ok(_) => {
-                            active.insert(id, socket);
-                        }
-                        Err(error) => event(ListenerEvent::ConnectionError(&error)),
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) if retryable_accept(&error) => {
-                    event(ListenerEvent::AcceptRetry(&error));
-                    let started = Instant::now();
-                    while !self.stop.0.load(Ordering::Acquire) {
-                        let Ok(wait) = left(started, self.config.accept_retry) else {
-                            break;
-                        };
-                        thread::sleep(wait.min(Duration::from_millis(5)));
-                    }
-                }
-                Err(error) => break Err(error),
-            }
+            (HeadErrors::Empty, Some(e)) => Response::new(e.status().unwrap_or(400)),
         };
-        self.stop.shutdown();
-        drop(self.listener);
-        let start = Instant::now();
-        while !active.is_empty() {
-            let Ok(wait) = left(start, self.config.drain_timeout) else {
-                break;
-            };
-            let Ok((id, error)) = finished.recv_timeout(wait) else {
-                break;
-            };
-            active.remove(&id);
-            if let Some(error) = error {
-                event(ListenerEvent::ConnectionError(&error));
+        if matches!(conn.progress(), crate::Progress::Head) {
+            conn.feed_eof();
+            let _ = conn.poll();
+        }
+        conn.set_keep_alive(false);
+        self.send(stream, conn, response)?;
+        self.close(stream, true)
+    }
+
+    fn admitted<F>(
+        &self,
+        stream: &mut impl Stream,
+        conn: &mut ServerConn,
+        framing: BodyFraming,
+        expect: bool,
+        complete: F,
+    ) -> io::Result<(Response, bool)>
+    where
+        F: FnOnce(Collected, &Context<'_>) -> Reply,
+    {
+        let config = self.config;
+        let start = (self.clock)();
+        let deadline = Deadline::new(start, config.body_timeout);
+        self.phase(Phase::Body);
+        let over_limit =
+            matches!(framing, BodyFraming::Length(n) if n > config.collection_limit as u64);
+        let body = if over_limit {
+            Err(BodyError::TooLarge)
+        } else {
+            if expect {
+                self.phase(Phase::Continue);
+                let mut out = Vec::new();
+                conn.send_continue(&mut out).map_err(io::Error::other)?;
+                // Never append a final response to a partial interim one.
+                self.output(
+                    stream,
+                    Deadline::new(start, config.write_timeout.min(config.body_timeout)),
+                    &[&out],
+                )?;
+                self.phase(Phase::Body);
             }
+            self.collect(stream, conn, deadline)
+        };
+        self.remaining()?;
+        match body {
+            Err(BodyError::Io(e)) if e.kind() == io::ErrorKind::ConnectionReset => {
+                return Err(e);
+            }
+            Err(BodyError::Timeout) => self.failure(Phase::Body, io::ErrorKind::TimedOut.into()),
+            _ => {}
         }
-        for socket in active.values() {
-            let _ = socket.shutdown(Shutdown::Both);
+        let failed = body.is_err();
+        self.phase(Phase::Completion);
+        let ctx = Context::new(self, !failed);
+        ctx.check()?;
+        let response = complete(body, &ctx)?;
+        ctx.check()?;
+        Ok((response, failed))
+    }
+
+    fn drive<S, H, F>(&self, stream: &mut S, handler: &H) -> io::Result<()>
+    where
+        S: Stream,
+        H: Fn(&RequestHead<'_>, &Context<'_>) -> Decision<F>,
+        F: FnOnce(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Response, Cancelled>,
+    {
+        let config = self.config;
+        let mut conn = ServerConn::with_limits(config.limits);
+        conn.set_keep_alive(config.connection == ConnectionPolicy::KeepAlive);
+        let mut start = self.start;
+        loop {
+            self.phase(Phase::Head);
+            let head_deadline = Deadline::new(start, config.head_timeout);
+            let (decision, expect, framing) = loop {
+                if self.slot.is_some_and(Slot::stopping) {
+                    return Ok(());
+                }
+                self.remaining()?;
+                let event = conn.poll();
+                self.remaining()?;
+                if head_deadline.left((self.clock)()).is_err() {
+                    self.failure(Phase::Head, io::ErrorKind::TimedOut.into());
+                    if matches!(
+                        conn.progress(),
+                        crate::Progress::Idle | crate::Progress::Closed
+                    ) {
+                        return Ok(());
+                    }
+                    return self.head_error(stream, &mut conn, None);
+                }
+                match event {
+                    Ok(ServerEvent::Request(head)) => {
+                        if self.slot.is_some_and(|s| !s.transition(false)) {
+                            return Ok(());
+                        }
+                        self.left(head_deadline)?;
+                        self.phase(Phase::Handler);
+                        let ctx = Context::new(self, false);
+                        let decision = if head.has_unknown_expectation()
+                            && !config.route_unknown_expectations
+                        {
+                            Decision::Respond(Response::new(417))
+                        } else {
+                            handler(&head, &ctx)
+                        };
+                        ctx.check()?;
+                        break (decision, head.expects_continue(), head.framing());
+                    }
+                    Ok(ServerEvent::NeedInput) => {
+                        let cap = config
+                            .limits
+                            .max_head_bytes()
+                            // Even tiny separate limits must let the engine
+                            // disambiguate the HTTP/2 preface.
+                            .max(crate::preface::H2_PREFACE.len())
+                            .saturating_sub(conn.remaining_input().len());
+                        if let Err(e) = self.receive(stream, &mut conn, head_deadline, cap) {
+                            if self.slot.is_some_and(Slot::stopping) {
+                                return Ok(());
+                            }
+                            self.remaining()?;
+                            if e.kind() != io::ErrorKind::TimedOut {
+                                return Err(e);
+                            }
+                            self.failure(Phase::Head, e);
+                            if conn.progress() != crate::Progress::Head {
+                                return Ok(());
+                            }
+                            return self.head_error(stream, &mut conn, None);
+                        }
+                    }
+                    Ok(ServerEvent::RequestEnd) => continue,
+                    Ok(ServerEvent::Closed) => return Ok(()),
+                    Err(error) => return self.head_error(stream, &mut conn, Some(error)),
+                    _ => return Err(io::Error::other("unexpected HTTP head state")),
+                }
+            };
+            let (response, early) = match decision {
+                Decision::Respond(response) => (response, framing != BodyFraming::None),
+                Decision::ReadBody(complete) => {
+                    self.admitted(stream, &mut conn, framing, expect, complete)?
+                }
+            };
+            if early || self.slot.is_some_and(Slot::stopping) {
+                conn.set_keep_alive(false);
+            }
+            self.remaining()?;
+            self.send(stream, &mut conn, response)?;
+            if !conn.keep_alive()
+                || conn.is_upgraded()
+                || self.slot.is_some_and(|s| !s.transition(true))
+            {
+                return self.close(stream, early || !conn.remaining_input().is_empty());
+            }
+            start = (self.clock)();
         }
-        result
     }
 }
 
-struct Completion {
-    id: u64,
-    done: mpsc::Sender<(u64, Option<io::Error>)>,
-    error: Option<io::Error>,
-}
-
-impl Drop for Completion {
-    fn drop(&mut self) {
-        let _ = self.done.send((self.id, self.error.take()));
-    }
-}
-
-pub enum ListenerEvent<'a> {
-    Rejected(SocketAddr),
-    AcceptRetry(&'a io::Error),
-    ConnectionError(&'a io::Error),
-}
-
-fn retryable_accept(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::Interrupted
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::OutOfMemory
-    ) || (cfg!(target_os = "linux")
-        && matches!(
-            error.raw_os_error(),
-            Some(23 | 24 | 64 | 71 | 92 | 95 | 100 | 101 | 105 | 112 | 113)
-        ))
-}
+#[cfg(test)]
+mod tests;

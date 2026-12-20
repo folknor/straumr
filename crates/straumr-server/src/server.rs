@@ -51,9 +51,9 @@ pub enum ServerEvent<'a> {
     /// A request head arrived. Its body (if any) follows as
     /// [`Body`](ServerEvent::Body) events, then
     /// [`RequestEnd`](ServerEvent::RequestEnd). A response may be sent from
-    /// this point on; sending it while body bytes are still unread closes
-    /// the connection afterwards (a request without a body stays
-    /// keep-alive). If the head
+    /// this point on; starting it while body bytes are still unread abandons
+    /// the body (no more of it is reported) and closes the connection
+    /// afterwards (a request without a body stays keep-alive). If the head
     /// [`expects_continue`](RequestHead::expects_continue), answer with
     /// [`send_continue`](ServerConn::send_continue) or a final response
     /// before waiting for the body.
@@ -73,8 +73,15 @@ pub enum ServerEvent<'a> {
     /// [`commit`](ServerConn::commit)), or [`feed_eof`](ServerConn::feed_eof)
     /// if the peer closed.
     NeedInput,
-    /// The request is complete and its response has not been finished yet.
-    /// Pipelined requests wait in the buffer until it is.
+    /// No input can advance the exchange until its response is finished, so
+    /// do not read from the socket: start the response, or go on with
+    /// [`send_body`](ServerConn::send_body) and
+    /// [`end_body`](ServerConn::end_body) if it is streamed
+    /// ([`progress`](ServerConn::progress) tells which). Either the request
+    /// is complete, and pipelined ones wait in the buffer, or a streamed
+    /// response was started before the body was read or after a parse error,
+    /// and [`Closed`](ServerEvent::Closed) follows it. In that case the
+    /// client may never send the rest of the body.
     AwaitingResponse,
     /// A `101 Switching Protocols` (or a 2xx to `CONNECT`) was sent: the
     /// connection now belongs to the new protocol. Bytes that already arrived
@@ -329,9 +336,9 @@ impl ServerConn {
     }
 
     /// Copies as much of `bytes` into the input buffer as fits and returns
-    /// how many bytes were taken. Fewer than `bytes.len()` means the buffer
-    /// is full: [`poll`](Self::poll) until it asks for input, then feed the
-    /// rest.
+    /// how many bytes were taken. Fewer than `bytes.len()` (possibly none)
+    /// means the buffer is full: [`poll`](Self::poll) until it asks for
+    /// input, then feed the rest.
     ///
     /// # Examples
     ///
@@ -346,8 +353,14 @@ impl ServerConn {
 
     /// Spare space at the end of the input buffer, for reading from a
     /// socket without an intermediate copy. Follow with
-    /// [`commit`](Self::commit). It is empty only when the buffer is full of
-    /// input the parser has not been asked to process yet; poll first.
+    /// [`commit`](Self::commit).
+    ///
+    /// It is never empty after [`ServerEvent::NeedInput`]. At any other time
+    /// it can be, while input waits to be processed, even if a few bytes of
+    /// the buffer have been consumed: making room for those would copy the
+    /// whole window. Then [`poll`](Self::poll) until `NeedInput`. A socket
+    /// read into an empty slice returns 0, which is not the end of the
+    /// input.
     ///
     /// # Examples
     ///
@@ -420,15 +433,18 @@ impl ServerConn {
         loop {
             match self.state {
                 ReqState::Head => return self.poll_head(),
-                ReqState::Body => {
-                    if self.resp == RespState::Sent && !self.decoder.is_read() {
-                        // Answered before the body was read: the rest of the
-                        // body cannot be trusted to frame the next request.
+                // Answered before the body was read: the client may have
+                // stopped sending it, and the rest of it cannot be trusted
+                // to frame the next request.
+                ReqState::Body if !self.decoder.is_read() => match self.resp {
+                    RespState::Idle => return self.poll_body(),
+                    RespState::Streaming(_) => return Ok(ServerEvent::AwaitingResponse),
+                    RespState::Sent => {
                         self.state = ReqState::Closed;
                         return Ok(ServerEvent::Closed);
                     }
-                    return self.poll_body();
-                }
+                },
+                ReqState::Body => return self.poll_body(),
                 ReqState::Complete => {
                     if self.resp != RespState::Sent {
                         return Ok(ServerEvent::AwaitingResponse);
@@ -440,9 +456,18 @@ impl ServerConn {
                     self.next_exchange();
                 }
                 ReqState::Upgraded => return Ok(ServerEvent::Upgraded),
+                ReqState::Closed if matches!(self.resp, RespState::Streaming(_)) => {
+                    return Ok(ServerEvent::AwaitingResponse);
+                }
                 ReqState::Failed | ReqState::Closed => return Ok(ServerEvent::Closed),
             }
         }
+    }
+
+    /// The parser has used every complete byte: the buffer makes room.
+    fn need_input(&mut self) -> ServerEvent<'_> {
+        self.buf.await_input();
+        ServerEvent::NeedInput
     }
 
     fn poll_head(&mut self) -> Result<ServerEvent<'_>, HttpError> {
@@ -457,7 +482,7 @@ impl ServerConn {
                 Some(true) => return Err(self.fail(HttpError::Http2Preface)),
                 Some(false) => self.preface_undecided = false,
                 None if self.buf.is_eof() => self.preface_undecided = false,
-                None => return Ok(ServerEvent::NeedInput),
+                None => return Ok(self.need_input()),
             }
         }
         let msg = self.buf.from(start);
@@ -473,7 +498,7 @@ impl ServerConn {
                 }
                 return Err(self.fail(HttpError::UnexpectedEof));
             }
-            Scan::Partial => return Ok(ServerEvent::NeedInput),
+            Scan::Partial => return Ok(self.need_input()),
             Scan::Done(len) => len,
         };
         let info = interpret_request(
@@ -527,7 +552,7 @@ impl ServerConn {
                     self.state = ReqState::Complete;
                     Ok(ServerEvent::RequestEnd)
                 }
-                Step::NeedMore => Ok(ServerEvent::NeedInput),
+                Step::NeedMore => Ok(self.need_input()),
             };
         }
     }
@@ -625,6 +650,8 @@ impl ServerConn {
     /// With a full body the response is complete. With a streamed body
     /// ([`Response::chunked`], [`Response::content_length`]) follow with
     /// [`send_body`](Self::send_body) and [`end_body`](Self::end_body).
+    /// Started before the request body was read, either kind is the last
+    /// thing on the connection: to use the body, read it first.
     /// After a parse error, one response may still be sent; it is marked
     /// `connection: close`.
     ///
@@ -1393,7 +1420,7 @@ impl ServerConn {
     /// keeps out of trailers (framing, routing, authentication, request
     /// modifiers, response control, content handling: `content-length`,
     /// `host`, `authorization`, `set-cookie`, `content-type`, `date`, and
-    /// the rest of the list in `docs/API.md`) or for a body declared with
+    /// others of those kinds) or for a body declared with
     /// [`Response::content_length`]; the field errors of
     /// [`Response::header`]; [`HttpError::BodyLengthMismatch`] and
     /// [`HttpError::InvalidState`] as for [`end_body`](Self::end_body).
@@ -1565,6 +1592,262 @@ mod tests {
         conn.respond(&Response::new(413), &mut out).unwrap();
         assert!(out.windows(17).any(|w| w == b"connection: close"));
         assert!(matches!(conn.poll(), Ok(ServerEvent::Closed)));
+    }
+
+    /// A streamed response started before the body was read ends the reading:
+    /// whatever has arrived since, the next thing to do is finish it.
+    #[test]
+    fn test_early_streamed_response_asks_for_no_input() {
+        for (framing, rest) in [
+            ("Expect: 100-continue\r\nContent-Length: 1", ""),
+            ("Content-Length: 1", "x"),
+            ("Content-Length: 1", "eof"),
+            ("Transfer-Encoding: chunked", "not a chunk\r\n"),
+        ] {
+            let mut conn = ServerConn::new();
+            let head = alloc::format!("POST /up HTTP/1.1\r\nHost: a\r\n{framing}\r\n\r\n");
+            let _ = conn.feed(head.as_bytes());
+            assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
+            let mut out = Vec::new();
+            conn.respond(&Response::new(413).content_length(2), &mut out)
+                .unwrap();
+            assert!(out.windows(17).any(|w| w == b"connection: close"));
+            if rest == "eof" {
+                conn.feed_eof();
+            } else {
+                let _ = conn.feed(rest.as_bytes());
+            }
+            assert!(matches!(conn.poll(), Ok(ServerEvent::AwaitingResponse)));
+            assert_eq!(conn.progress(), Progress::WritingBody);
+            assert_eq!(conn.request().map(|r| r.path()), Some("/up"));
+            conn.send_body(b"n", &mut out).unwrap();
+            // A refused end leaves the response unfinished.
+            assert_eq!(conn.end_body(&mut out), Err(HttpError::BodyLengthMismatch));
+            assert!(matches!(conn.poll(), Ok(ServerEvent::AwaitingResponse)));
+            conn.send_body(b"o", &mut out).unwrap();
+            conn.end_body(&mut out).unwrap();
+            assert!(out.ends_with(b"\r\n\r\nno"));
+            assert!(matches!(conn.poll(), Ok(ServerEvent::Closed)));
+            assert_eq!(conn.progress(), Progress::Closed);
+        }
+    }
+
+    /// The last chunk's data is not the end of the body: its terminator may
+    /// be buffered, but it has not been read.
+    #[test]
+    fn test_streamed_response_before_the_last_chunk_abandons_the_body() {
+        let mut conn = ServerConn::new();
+        let _ = conn.feed(
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n\r\n",
+        );
+        assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
+        assert!(matches!(conn.poll(), Ok(ServerEvent::Body(b"x"))));
+        let mut out = Vec::new();
+        conn.respond(&Response::new(200).chunked(), &mut out)
+            .unwrap();
+        assert!(matches!(conn.poll(), Ok(ServerEvent::AwaitingResponse)));
+        conn.end_body(&mut out).unwrap();
+        assert!(matches!(conn.poll(), Ok(ServerEvent::Closed)));
+    }
+
+    /// With the body read (or absent), a stream does not hide the end of the
+    /// request, and the connection stays open.
+    #[test]
+    fn test_streamed_response_after_the_body_still_reports_the_request_end() {
+        for wire in [
+            &b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..],
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx",
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nT: 1\r\n\r\n",
+        ] {
+            let mut conn = ServerConn::new();
+            conn.set_report_trailers(true);
+            let _ = conn.feed(wire);
+            while !conn.body_read() {
+                let _ = conn.poll().unwrap();
+            }
+            let mut out = Vec::new();
+            conn.respond(&Response::new(200).chunked(), &mut out)
+                .unwrap();
+            assert!(matches!(conn.poll(), Ok(ServerEvent::RequestEnd)));
+            assert!(matches!(conn.poll(), Ok(ServerEvent::AwaitingResponse)));
+            conn.end_body(&mut out).unwrap();
+            assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
+        }
+    }
+
+    #[test]
+    fn test_streamed_error_response_is_awaited_before_closing() {
+        let mut conn = ServerConn::new();
+        let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n");
+        assert_eq!(conn.poll().unwrap_err(), HttpError::ObsFold);
+        let mut out = Vec::new();
+        conn.respond(&Response::new(400).chunked(), &mut out)
+            .unwrap();
+        assert!(matches!(conn.poll(), Ok(ServerEvent::AwaitingResponse)));
+        conn.end_body(&mut out).unwrap();
+        assert!(matches!(conn.poll(), Ok(ServerEvent::Closed)));
+    }
+
+    /// Serves `wire`, checking that a parser asking for input has room for
+    /// it; with `eager`, also reads whatever fits after every event.
+    /// Returns the number of requests and of body bytes.
+    fn serve(conn: &mut ServerConn, mut wire: &[u8], eager: bool) -> (usize, usize) {
+        let (mut requests, mut body) = (0, 0);
+        loop {
+            let waiting = match conn.poll().unwrap() {
+                ServerEvent::RequestEnd => {
+                    requests += 1;
+                    conn.respond(&Response::new(204), &mut Vec::new()).unwrap();
+                    false
+                }
+                ServerEvent::Body(b) => {
+                    body += b.len();
+                    false
+                }
+                ServerEvent::NeedInput => true,
+                _ => false,
+            };
+            if waiting && wire.is_empty() {
+                return (requests, body);
+            }
+            if waiting || eager {
+                let spare = conn.read_buf();
+                assert!(!waiting || !spare.is_empty(), "no room for input");
+                let n = spare.len().min(wire.len());
+                spare[..n].copy_from_slice(&wire[..n]);
+                conn.commit(n);
+                wire = &wire[n..];
+            }
+        }
+    }
+
+    /// Reading after every event must not move the window once per event:
+    /// compaction copies at most what has been consumed.
+    #[test]
+    fn test_eager_reads_copy_no_more_than_the_input() {
+        let mut chunks =
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        chunks.extend(b"1\r\nx\r\n".repeat(50_000));
+        chunks.extend_from_slice(b"0\r\n\r\n");
+        let requests = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".repeat(10_000);
+        for wipe in [false, true] {
+            for (wire, served) in [(&chunks, (1, 50_000)), (&requests, (10_000, 0))] {
+                let mut conn = ServerConn::new();
+                conn.set_wipe(wipe);
+                assert_eq!(serve(&mut conn, wire, true), served);
+                let cap = conn.limits.buffer_capacity();
+                assert!(conn.buf.compacted > 0, "the buffer never filled");
+                assert!(conn.buf.compacted <= wire.len(), "{}", conn.buf.compacted);
+                assert!(conn.buf.regrown < cap, "{}", conn.buf.regrown);
+            }
+        }
+    }
+
+    /// The compaction that frees less than it moves: a 22 KiB head and 11 KiB
+    /// of an unfinished trailer section behind 31 KiB of finished requests.
+    /// Both are copied once.
+    #[test]
+    fn test_waiting_parser_gets_room_for_one_copy_of_head_and_partial_trailers() {
+        const KIB: usize = 1024;
+        let padded = |start: &str, end: &str, len: usize| {
+            let pad = len - start.len() - end.len();
+            alloc::format!("{start}{}{end}", "p".repeat(pad))
+        };
+        let mut wire = padded("GET /", " HTTP/1.1\r\nHost: a\r\n\r\n", KIB).repeat(31);
+        wire.push_str(&padded("POST /", " HTTP/1.1\r\n", 7 * KIB));
+        wire.push_str(&padded("A: ", "\r\n", 7 * KIB));
+        wire.push_str(&padded("B: ", "\r\n", 7 * KIB));
+        wire.push_str(&padded(
+            "Host: a\r\nTransfer-Encoding: chunked\r\nC: ",
+            "\r\n\r\n",
+            KIB,
+        ));
+        wire.push_str("0\r\n");
+        assert_eq!(wire.len(), 53 * KIB + 3);
+        let unfinished = 11 * KIB - 3;
+        for _ in 0..15 {
+            wire.push_str(&padded("T: ", "\r\n", KIB));
+        }
+        wire.push_str("\r\n");
+        wire.push_str("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+
+        // Storage of full size, so the first read ends inside the trailers.
+        let mut conn = ServerConn::with_buffer(Vec::with_capacity(64 * KIB), Limits::new());
+        let (first, rest) = wire.as_bytes().split_at(64 * KIB);
+        assert_eq!(conn.feed(first), first.len());
+        for _ in 0..31 {
+            assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
+            assert!(matches!(conn.poll(), Ok(ServerEvent::RequestEnd)));
+            conn.respond(&Response::new(204), &mut Vec::new()).unwrap();
+        }
+        // It does not pay yet, and nobody is waiting.
+        assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
+        assert!(conn.read_buf().is_empty());
+        assert_eq!(conn.buf.compacted, 0);
+        assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
+        assert_eq!(conn.read_buf().len(), 31 * KIB + 3);
+        assert_eq!(conn.buf.compacted, 22 * KIB + unfinished);
+        assert_eq!(serve(&mut conn, rest, true), (2, 0));
+        assert_eq!(conn.buf.compacted, 22 * KIB + unfinished);
+    }
+
+    /// A parser asking for input finds room under every shape of limits, from
+    /// any storage, and the same requests come out.
+    #[test]
+    fn test_need_input_always_has_room() {
+        let minimal = b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n".repeat(2_000);
+        let long_target = alloc::format!(
+            "GET /{} HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
+            "p".repeat(900_000)
+        )
+        .repeat(5);
+        let mut long_trailers = Vec::new();
+        for _ in 0..20 {
+            long_trailers.extend_from_slice(
+                b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3;e=1\r\nabc\r\n0\r\n",
+            );
+            for _ in 0..30 {
+                long_trailers.extend_from_slice(b"T: ");
+                long_trailers.extend(core::iter::repeat_n(b't', 1000));
+                long_trailers.extend_from_slice(b"\r\n");
+            }
+            long_trailers.extend_from_slice(b"\r\n");
+        }
+        let tiny = Limits::new()
+            .with_max_start_line(16)
+            .with_max_header_bytes(26);
+        let cases = [
+            (&minimal[..], tiny, (2_000, 0)),
+            (
+                &minimal[..],
+                Limits::new().with_max_head_bytes(42),
+                (2_000, 0),
+            ),
+            (
+                long_target.as_bytes(),
+                Limits::new()
+                    .with_max_start_line(1 << 20)
+                    .with_max_header_bytes(26)
+                    .with_max_trailer_bytes(2),
+                (5, 0),
+            ),
+            (
+                &long_trailers[..],
+                Limits::new()
+                    .with_max_start_line(32)
+                    .with_max_header_bytes(64)
+                    .with_max_trailer_bytes(32 * 1024),
+                (20, 60),
+            ),
+        ];
+        for (wire, limits, served) in cases {
+            for eager in [false, true] {
+                for capacity in [0, 1, 5_000, 1 << 23] {
+                    let mut conn = ServerConn::with_buffer(Vec::with_capacity(capacity), limits);
+                    assert_eq!(serve(&mut conn, wire, eager), served);
+                }
+            }
+        }
     }
 
     #[test]

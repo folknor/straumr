@@ -204,7 +204,35 @@ fn test_server_trailers_bad_lines_are_refused_like_headers() {
     }
 }
 
-/// The client reports response trailers the same way.
+/// RFC 9110 section 6.5.1: `content-length`, `transfer-encoding`, and
+/// `host` in a trailer section are dropped from the trailer event, so
+/// nothing downstream merges or relays them. Other fields are reported; a
+/// section of only those fields gives no event, and the request still ends.
+#[test]
+fn test_trailers_drop_framing_and_routing_fields() {
+    let input = chunked_request(
+        b"Content-Length: 50\r\nDigest: sha-256=x\r\ntransfer-encoding: chunked\r\nHOST: evil\r\n",
+    );
+    let events = whole_and_bytewise(&input, Limits::new(), REPORT);
+    assert_eq!(
+        events[1..],
+        [
+            Ev::Body(b"Wiki".to_vec()),
+            Ev::Trailers(vec![("Digest".into(), b"sha-256=x".to_vec())]),
+            Ev::End,
+            Ev::Closed,
+        ]
+    );
+    let input = chunked_request(b"Content-Length: 50\r\nHost: evil\r\n");
+    let events = whole_and_bytewise(&input, Limits::new(), REPORT);
+    assert_eq!(
+        events[1..],
+        [Ev::Body(b"Wiki".to_vec()), Ev::End, Ev::Closed]
+    );
+}
+
+/// E-178: every forbidden field, in any case, is refused and nothing is
+/// written; a valid call afterwards still finishes the body.
 #[test]
 fn test_server_trailers_forbidden_fields_are_refused_and_write_nothing() {
     for &name in FORBIDDEN {
@@ -227,7 +255,7 @@ fn test_server_trailers_forbidden_fields_are_refused_and_write_nothing() {
     }
 }
 
-/// E-178 on the client: forbidden request trailers are refused too.
+/// Trailer fields must still be valid fields.
 #[test]
 fn test_server_trailers_invalid_fields_are_refused() {
     for (name, value, err) in [
@@ -247,8 +275,28 @@ fn test_server_trailers_invalid_fields_are_refused() {
     }
 }
 
-/// E-178: trailers on a `content_length` body are refused (on both sides);
-/// an empty trailer list is the same as `end_body`.
+/// E-178: trailers on a `content_length` body are refused; an empty trailer
+/// list is the same as `end_body`.
+#[test]
+fn test_trailers_on_content_length_body_are_refused() {
+    let (mut conn, mut out) = streaming_server(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    conn.respond(&Response::new(200).content_length(2), &mut out)
+        .unwrap();
+    conn.send_body(b"ok", &mut out).unwrap();
+    let before = out.clone();
+    assert_eq!(
+        conn.end_body_with_trailers(&[("x", b"1")], &mut out),
+        Err(HttpError::TrailerNotAllowed)
+    );
+    assert_eq!(conn.requests_served(), 0);
+    conn.end_body_with_trailers(&[], &mut out).unwrap();
+    assert_eq!(out, before);
+    assert_eq!(conn.requests_served(), 1);
+}
+
+/// FR-35: trailers are dropped with the body for an HTTP/1.0 client (close
+/// delimited) and for `HEAD`, but are still validated, so the same call
+/// fails the same way whatever framing the client forced.
 #[test]
 fn test_server_trailers_dropped_for_http10_and_head_but_validated() {
     for request in [
@@ -272,7 +320,8 @@ fn test_server_trailers_dropped_for_http10_and_head_but_validated() {
     }
 }
 
-/// Outgoing trailers parse back on the other side, any split.
+/// X-7: a list field is split on commas outside quoted strings only, across
+/// every line with that name.
 #[test]
 fn test_header_list_quoted_commas_do_not_split_elements() {
     let mut conn = ServerConn::new();

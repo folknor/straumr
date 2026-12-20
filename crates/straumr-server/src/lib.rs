@@ -67,3 +67,28 @@ pub use write::{BodyPlan, OutgoingBody, Output, ResponseHeadRef};
 
 pub mod blocking;
 pub mod router;
+
+/// Drivers move these between threads.
+#[cfg(test)]
+const _: () = {
+    const fn assert<T: Send + Sync>() {}
+    assert::<ServerConn>();
+    assert::<ServerEvent<'_>>();
+    assert::<Response>();
+    assert::<RequestHead<'_>>();
+    assert::<OwnedRequestHead>();
+    assert::<Headers<'_>>();
+    assert::<HeaderValues<'_, '_>>();
+    assert::<ChunkedDecoder>();
+    assert::<HttpError>();
+    assert::<Limits>();
+    assert::<Method>();
+    assert::<MethodSet>();
+    assert::<Version>();
+    assert::<BodyFraming>();
+    assert::<TargetForm>();
+    assert::<StatusClass>();
+    assert::<blocking::Server>();
+    assert::<blocking::Config>();
+    assert::<blocking::ShutdownHandle>();
+};

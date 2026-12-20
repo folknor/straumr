@@ -7,7 +7,10 @@
 mod common;
 
 use common::{Ev, drive_server};
-use straumr_server::{HttpError, Limits, Response, ServerConn, ServerEvent};
+use straumr_server::{
+    BodyFraming, FieldSpan, HttpError, Limits, Parsed, Response, ServerConn, ServerEvent,
+    parse_request_head,
+};
 
 const VECTORS: &[(&str, &[u8], HttpError)] = &[
     (
@@ -232,11 +235,120 @@ fn test_outgoing_messages_cannot_inject_framing() {
     conn.respond(&Response::new(200), &mut out).unwrap();
 }
 
-/// T-22, response splitting and CRLF injection through the builders: a CR,
-/// LF, or space in a request target or method, and a NUL, VT, CR, bare LF,
-/// or surrounding space in a field value, is refused with its documented
-/// error when the message is written (`send_request` / `respond`). Nothing
-/// is written, and the connection stays usable for a valid message.
+/// T-22, response splitting and CRLF injection through the builder: a NUL,
+/// VT, CR, bare LF, or surrounding space in a field value is refused with
+/// its documented error when the message is written. Nothing is written, and
+/// the connection stays usable for a valid message.
+#[test]
+fn test_builder_injection_is_refused_and_writes_nothing() {
+    let mut conn = ServerConn::new();
+    let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
+    let mut out = Vec::new();
+    for (value, expected) in [
+        (&b"a\0b"[..], HttpError::InvalidHeaderValue),
+        (b"a\x0bb", HttpError::InvalidHeaderValue),
+        (b"a ", HttpError::InvalidHeaderValue),
+        (b" a", HttpError::InvalidHeaderValue),
+        (b"a\t", HttpError::InvalidHeaderValue),
+        (b"a\nX-Injected: 1", HttpError::InvalidHeaderValue),
+        (b"a\r\nX-Injected: 1", HttpError::BareCr),
+    ] {
+        let response = Response::new(200).header("x-value", value);
+        assert_eq!(
+            conn.respond(&response, &mut out),
+            Err(expected),
+            "{:?}",
+            String::from_utf8_lossy(value)
+        );
+        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+    }
+    conn.respond(&Response::new(200), &mut out).unwrap();
+    assert!(out.starts_with(b"HTTP/1.1 200 OK\r\n"));
+}
+
+/// The verdict on a chunked POST with the field lines `te`.
+fn transfer_encoding_verdict(te: &str) -> Result<BodyFraming, HttpError> {
+    let input = format!("POST / HTTP/1.1\r\nHost: a\r\n{te}\r\n");
+    let mut fields = [FieldSpan::default(); 8];
+    match parse_request_head(input.as_bytes(), &Limits::new(), &mut fields)? {
+        Parsed::Complete { head, .. } => Ok(head.view().framing()),
+        _ => panic!("incomplete: {input}"),
+    }
+}
+
+/// Chunked framing has one spelling: a single field that says `chunked`, in
+/// any case. Every sequence of up to four of the pieces a value is made of
+/// is refused unless it is that.
+#[test]
+fn test_transfer_encoding_is_accepted_only_as_a_single_chunked() {
+    const PIECES: &[&str] = &[
+        "chunked", "CHUNKED", "gzip", ",", ";", "x", "=", "\"a,b\"", " ", "\t",
+    ];
+    let mut accepted = 0;
+    let mut values = vec![String::new()];
+    for _ in 0..=4 {
+        for value in &values {
+            let verdict = transfer_encoding_verdict(&format!("Transfer-Encoding: {value}\r\n"));
+            if value
+                .trim_matches([' ', '\t'])
+                .eq_ignore_ascii_case("chunked")
+            {
+                assert_eq!(verdict, Ok(BodyFraming::Chunked), "{value:?}");
+                accepted += 1;
+            } else {
+                assert!(
+                    matches!(
+                        verdict,
+                        Err(HttpError::InvalidTransferEncoding
+                            | HttpError::UnsupportedTransferEncoding)
+                    ),
+                    "{value:?}: {verdict:?}"
+                );
+            }
+        }
+        values = values
+            .iter()
+            .flat_map(|v| PIECES.iter().map(move |p| format!("{v}{p}")))
+            .collect();
+    }
+    assert!(accepted > 50, "{accepted}");
+}
+
+/// Empty elements and repeated fields are where a stricter hop and a laxer
+/// one part ways (RFC 9110 section 5.6.1.2 would have them ignored), so they
+/// are malformed. `501` is for a well-formed chain of codings this server
+/// does not have.
+#[test]
+fn test_transfer_encoding_refusals_have_the_right_error() {
+    const TE: &str = "Transfer-Encoding";
+    let invalid = Err(HttpError::InvalidTransferEncoding);
+    let unsupported = Err(HttpError::UnsupportedTransferEncoding);
+    for (te, expected) in [
+        (format!("{TE}: , chunked\r\n"), invalid),
+        (format!("{TE}: chunked,\r\n"), invalid),
+        (format!("{TE}: chunked, ,\r\n"), invalid),
+        (format!("{TE}:\r\n{TE}: chunked\r\n"), invalid),
+        (format!("{TE}: chunked\r\n{TE}:\r\n"), invalid),
+        (format!("{TE}: chunked\r\n{TE}: ,\r\n"), invalid),
+        (format!("{TE}: gzip,, chunked\r\n"), invalid),
+        (format!("{TE}: gzip;level, chunked\r\n"), invalid),
+        (format!("{TE}: gzip\r\n"), invalid),
+        (format!("{TE}: gzip, chunked\r\n"), unsupported),
+        (format!("{TE}: gzip;x=\"a,b\", chunked\r\n"), unsupported),
+        (
+            format!("{TE}: gzip, chunked\r\nContent-Length: 1\r\n"),
+            Err(HttpError::ConflictingFraming),
+        ),
+        (
+            format!("{TE}: chunked\r\nContent-Length: 1\r\n"),
+            Err(HttpError::ConflictingFraming),
+        ),
+    ] {
+        assert_eq!(transfer_encoding_verdict(&te), expected, "{te:?}");
+    }
+}
+
 #[test]
 fn test_transfer_encoding_split_across_fields_is_refused() {
     for (input, expected) in [

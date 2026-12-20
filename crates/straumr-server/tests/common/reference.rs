@@ -73,11 +73,65 @@ fn reg_name_ok(s: &[u8]) -> bool {
     })
 }
 
-fn ip_literal_ok(inner: &[u8]) -> bool {
-    !inner.is_empty()
-        && inner
-            .iter()
-            .all(|&b| b.is_ascii_hexdigit() || b":.vV".contains(&b))
+/// `dec-octet`, alternative by alternative.
+fn dec_octet_ok(s: &[u8]) -> bool {
+    matches!(
+        s,
+        [b'0'..=b'9']
+            | [b'1'..=b'9', b'0'..=b'9']
+            | [b'1', b'0'..=b'9', b'0'..=b'9']
+            | [b'2', b'0'..=b'4', b'0'..=b'9']
+            | [b'2', b'5', b'0'..=b'5']
+    )
+}
+
+/// How many 16-bit pieces a run of `h16 ":" ... h16` holds (none when it is
+/// empty). With `ls32_last` the last two may be an `IPv4address`.
+fn ipv6_pieces(s: &[u8], ls32_last: bool) -> Option<usize> {
+    if s.is_empty() {
+        return Some(0);
+    }
+    let parts: Vec<&[u8]> = s.split(|&b| b == b':').collect();
+    let mut pieces = 0;
+    for (i, part) in parts.iter().enumerate() {
+        let octets: Vec<&[u8]> = part.split(|&b| b == b'.').collect();
+        if (1..=4).contains(&part.len()) && part.iter().all(u8::is_ascii_hexdigit) {
+            pieces += 1;
+        } else if ls32_last
+            && i + 1 == parts.len()
+            && octets.len() == 4
+            && octets.iter().all(|o| dec_octet_ok(o))
+        {
+            pieces += 2;
+        } else {
+            return None;
+        }
+    }
+    Some(pieces)
+}
+
+/// `IPv6address / IPvFuture` (RFC 3986 section 3.2.2). The nine `IPv6address`
+/// alternatives say: eight pieces, or two runs around one `::` that stands
+/// for at least one piece.
+pub fn ip_literal_ok(inner: &[u8]) -> bool {
+    if let [b'v' | b'V', rest @ ..] = inner {
+        let mut parts = rest.splitn(2, |&b| b == b'.');
+        let (version, address) = (parts.next().unwrap_or(&[]), parts.next().unwrap_or(&[]));
+        return !version.is_empty()
+            && version.iter().all(u8::is_ascii_hexdigit)
+            && !address.is_empty()
+            && address
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:".contains(&b));
+    }
+    ipv6_pieces(inner, true) == Some(8)
+        || inner.windows(2).enumerate().any(|(i, w)| {
+            w == b"::"
+                && matches!(
+                    (ipv6_pieces(&inner[..i], false), ipv6_pieces(&inner[i + 2..], true)),
+                    (Some(left), Some(right)) if left + right <= 7
+                )
+        })
 }
 
 /// `uri-host [ ":" port ]`; `require_port` for CONNECT's authority-form.
@@ -296,14 +350,9 @@ pub fn reference(input: &[u8]) -> Option<RefRequest> {
         }
     }
     let lengths = named("content-length");
-    let codings: Vec<Vec<u8>> = named("transfer-encoding")
-        .iter()
-        .flat_map(|v| v.split(|&b| b == b','))
-        .map(|e| trim(e).to_vec())
-        .filter(|e| !e.is_empty())
-        .collect();
-    let has_te = !named("transfer-encoding").is_empty();
-    let body = if has_te {
+    let codings = named("transfer-encoding");
+    let body = if !codings.is_empty() {
+        // Stricter than the RFC's list rule: one field, no empty elements.
         let only_chunked = codings.len() == 1 && codings[0].eq_ignore_ascii_case(b"chunked");
         if !http11 || !lengths.is_empty() || !only_chunked {
             return None;

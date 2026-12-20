@@ -106,8 +106,9 @@ pub enum HttpError {
     /// An HTTP/1.1 request without a `Host` field.
     MissingHost,
     /// More than one `Host` field, or a `Host` value that is not
-    /// `host [":" port]`: also an empty host before a port (`:80`) and a
-    /// `%` not followed by two hex digits.
+    /// `host [":" port]`: also an empty host before a port (`:80`), a `%`
+    /// not followed by two hex digits, and brackets around anything but an
+    /// IPv6 address (without a zone) or an `IPvFuture` such as `v1.x`.
     InvalidHost,
     /// `Content-Length` is not a plain decimal number that fits in 64 bits
     /// (signs, lists, spaces, and empty values are all refused).
@@ -118,8 +119,11 @@ pub enum HttpError {
     /// Both `Content-Length` and `Transfer-Encoding` are present: the classic
     /// request smuggling vector, refused outright.
     ConflictingFraming,
-    /// `Transfer-Encoding` is empty, repeats `chunked`, or does not end in
-    /// `chunked`.
+    /// `Transfer-Encoding` is malformed, repeats `chunked`, gives it a
+    /// parameter, or does not end in it. An empty field or list element
+    /// (`, chunked`) is malformed too. RFC 9110 section 5.6.1.2 tells
+    /// recipients to ignore empty elements; they are refused because an
+    /// intermediary may have framed such a message differently.
     InvalidTransferEncoding,
     /// A transfer coding before the final `chunked` (for example
     /// `gzip, chunked`). Answer 501. A `Transfer-Encoding` that does not end
@@ -347,7 +351,9 @@ impl fmt::Display for HttpError {
             Self::InvalidContentLength => "Content-Length is not a single decimal number",
             Self::DuplicateContentLength => "Content-Length appears more than once",
             Self::ConflictingFraming => "both Content-Length and Transfer-Encoding are present",
-            Self::InvalidTransferEncoding => "Transfer-Encoding must end in a single chunked",
+            Self::InvalidTransferEncoding => {
+                "Transfer-Encoding is malformed or does not end in a single chunked"
+            }
             Self::UnsupportedTransferEncoding => "transfer coding other than chunked",
             Self::TransferEncodingInHttp10 => "Transfer-Encoding in an HTTP/1.0 message",
             Self::InvalidChunkSize => "invalid chunk size",

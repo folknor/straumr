@@ -4,7 +4,7 @@ use crate::{
     error::HttpError,
     head::{BodyFraming, HeadKind, HeadScanner, Scan, find_line},
     limits::Limits,
-    scan::{hex_value, is_ows, is_qdtext, is_tchar, push_decimal, push_hex},
+    scan::{hex_value, is_ows, is_tchar, push_decimal, push_hex, skip_ows, skip_value},
     write::Output,
 };
 
@@ -327,7 +327,7 @@ pub(crate) fn parse_chunk_line(line: &[u8]) -> Result<(u64, usize), HttpError> {
         rest = &rest[name_len..];
         let after_bws = skip_ows(rest);
         if let [b'=', value @ ..] = after_bws {
-            rest = skip_value(skip_ows(value))?;
+            rest = skip_value(skip_ows(value)).ok_or(HttpError::InvalidChunkExtension)?;
         }
         // Whitespace that is not followed by another extension is not part
         // of the grammar.
@@ -336,40 +336,6 @@ pub(crate) fn parse_chunk_line(line: &[u8]) -> Result<(u64, usize), HttpError> {
         }
     }
     Ok((size, line.len() - digits))
-}
-
-fn skip_ows(s: &[u8]) -> &[u8] {
-    let n = s.iter().take_while(|&&b| is_ows(b)).count();
-    &s[n..]
-}
-
-/// Skips a token or a quoted string, returning what follows it.
-fn skip_value(s: &[u8]) -> Result<&[u8], HttpError> {
-    if let [b'"', body @ ..] = s {
-        let mut i = 0;
-        while i < body.len() {
-            match body[i] {
-                b'"' => return Ok(&body[i + 1..]),
-                b'\\' => match body.get(i + 1) {
-                    Some(&b)
-                        if b == b'\t' || b == b' ' || (0x21..=0x7e).contains(&b) || b >= 0x80 =>
-                    {
-                        i += 2;
-                    }
-                    _ => return Err(HttpError::InvalidChunkExtension),
-                },
-                b if is_qdtext(b) => i += 1,
-                _ => return Err(HttpError::InvalidChunkExtension),
-            }
-        }
-        Err(HttpError::InvalidChunkExtension)
-    } else {
-        let n = s.iter().take_while(|&&b| is_tchar(b)).count();
-        if n == 0 {
-            return Err(HttpError::InvalidChunkExtension);
-        }
-        Ok(&s[n..])
-    }
 }
 
 /// How an outgoing body is written.

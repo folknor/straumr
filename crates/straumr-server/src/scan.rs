@@ -11,7 +11,9 @@
 //! counterpart answers differently (decisions D-59 and D-60): the
 //! request-target and `Host` checks, the reason phrase, the printable-run
 //! and byte-search scanners of the head's hot path, the infallible `#list`
-//! walker, and the number writers.
+//! walker, the strict `Transfer-Encoding` grammar, and the number writers.
+
+use core::net::Ipv6Addr;
 
 use crate::class;
 use crate::{error::HttpError, write::Output};
@@ -147,12 +149,7 @@ pub(crate) fn is_host_value(s: &[u8]) -> bool {
         // IP-literal: "[" ... "]" [ ":" port ]
         match s.iter().position(|&b| b == b']') {
             Some(close) => {
-                let inner = &s[1..close];
-                if inner.is_empty()
-                    || !inner
-                        .iter()
-                        .all(|&b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.' | b'v' | b'V'))
-                {
+                if !is_ip_literal(&s[1..close]) {
                     return false;
                 }
                 let rest = &s[close + 1..];
@@ -176,29 +173,52 @@ pub(crate) fn is_host_value(s: &[u8]) -> bool {
     if !host_pct_ok(host) {
         return false;
     }
-    let host_ok = host.iter().all(|&b| {
-        b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b'-' | b'.'
-                    | b'_'
-                    | b'~'
-                    | b'!'
-                    | b'$'
-                    | b'&'
-                    | b'\''
-                    | b'('
-                    | b')'
-                    | b'*'
-                    | b'+'
-                    | b','
-                    | b';'
-                    | b'='
-                    | b'%'
-            )
-    });
+    let host_ok = host.iter().all(|&b| b == b'%' || is_host_char(b));
     let port_ok = port.is_none_or(|p| p.iter().all(u8::is_ascii_digit));
     host_ok && port_ok
+}
+
+/// RFC 3986 `unreserved / sub-delims`.
+fn is_host_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+        )
+}
+
+/// What RFC 3986 section 3.2.2 allows between the brackets of an
+/// `IP-literal`: `IPv6address / IPvFuture`.
+///
+/// The standard library's IPv6 grammar is the RFC's, zone identifiers
+/// excluded; `tests/upstream_prop_reference.rs` holds it to a matcher written from the
+/// ABNF.
+fn is_ip_literal(inner: &[u8]) -> bool {
+    if let [b'v' | b'V', future @ ..] = inner {
+        // "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" )
+        let Some(dot) = find_byte(b'.', future) else {
+            return false;
+        };
+        let (version, address) = (&future[..dot], &future[dot + 1..]);
+        return !version.is_empty()
+            && version.iter().all(|&b| class::is_hexdig(b))
+            && !address.is_empty()
+            && address.iter().all(|&b| b == b':' || is_host_char(b));
+    }
+    core::str::from_utf8(inner).is_ok_and(|s| s.parse::<Ipv6Addr>().is_ok())
 }
 
 /// Whether every `%` in `host` starts a `%XX` triple.
@@ -302,6 +322,76 @@ fn element_end(s: &[u8]) -> usize {
         i += 1;
     }
     s.len()
+}
+
+/// Walks a `Transfer-Encoding` value, handing `each` every coding's name and
+/// whether it has parameters. `false` when the value is off the grammar
+///
+/// ```text
+/// coding *( OWS "," OWS coding )
+/// coding = token *( OWS ";" OWS token BWS "=" BWS ( token / quoted-string ) )
+/// ```
+///
+/// which has no empty elements. RFC 9110 section 5.6.1.2 tells recipients to
+/// ignore those, as [`list_elements`] does for every other field; here they
+/// are refused, because this field decides where the message ends and a hop
+/// that reads `, chunked` differently would end it elsewhere. No client has a
+/// reason to send one.
+pub(crate) fn transfer_codings<'a>(value: &'a [u8], mut each: impl FnMut(&'a [u8], bool)) -> bool {
+    let mut rest = value;
+    loop {
+        let Some((name, after)) = split_token(rest) else {
+            return false;
+        };
+        rest = skip_ows(after);
+        let mut params = false;
+        while let [b';', param @ ..] = rest {
+            let after = split_token(skip_ows(param))
+                .and_then(|(_, after)| skip_ows(after).strip_prefix(b"="))
+                .and_then(|value| skip_value(skip_ows(value)));
+            let Some(after) = after else {
+                return false;
+            };
+            rest = skip_ows(after);
+            params = true;
+        }
+        each(name, params);
+        match rest {
+            [] => return true,
+            [b',', next @ ..] => rest = skip_ows(next),
+            _ => return false,
+        }
+    }
+}
+
+/// The token `s` starts with and what follows it, if it starts with one.
+fn split_token(s: &[u8]) -> Option<(&[u8], &[u8])> {
+    let n = s.iter().take_while(|&&b| is_tchar(b)).count();
+    (n > 0).then(|| s.split_at(n))
+}
+
+pub(crate) fn skip_ows(s: &[u8]) -> &[u8] {
+    let n = s.iter().take_while(|&&b| is_ows(b)).count();
+    &s[n..]
+}
+
+/// Skips a token or a quoted string, returning what follows it.
+pub(crate) fn skip_value(s: &[u8]) -> Option<&[u8]> {
+    let [b'"', body @ ..] = s else {
+        return split_token(s).map(|(_, after)| after);
+    };
+    let mut i = 0;
+    loop {
+        match *body.get(i)? {
+            b'"' => return Some(&body[i + 1..]),
+            b'\\' => match *body.get(i + 1)? {
+                b'\t' | 0x20..=0x7e | 0x80..=0xff => i += 2,
+                _ => return None,
+            },
+            b if is_qdtext(b) => i += 1,
+            _ => return None,
+        }
+    }
 }
 
 /// Finds the first occurrence of `needle` in `hay`, eight bytes at a time.
@@ -447,6 +537,64 @@ mod tests {
         assert!(!is_host_value(b"a%4"));
         assert!(!is_host_value(b"a%"));
         assert!(!is_host_value(b"a%4:80"));
+    }
+
+    #[test]
+    fn test_host_value_ip_literals_follow_their_grammar() {
+        for good in [
+            "[::]",
+            "[::1]:",
+            "[1:2:3:4:5:6:7:8]:443",
+            "[1:2:3:4:5::192.0.2.1]",
+            "[::FFFF:192.0.2.1]",
+            "[v1.foo]",
+            "[Vf.a!$&'()*+,;=:]:80",
+        ] {
+            assert!(is_host_value(good.as_bytes()), "{good}");
+        }
+        for bad in [
+            "[]",
+            "[abc]",
+            "[v]",
+            "[v1]",
+            "[v1.]",
+            "[v.foo]",
+            "[vg.foo]",
+            "[v1.a%41]",
+            "[v1.a/b]",
+            "[1.2.3.4]",
+            "[1:2:3:4:5:6::192.0.2.1]",
+            "[1:2:3:4:5:6:7:8:9]",
+            "[1::2::3]",
+            "[12345::]",
+            "[::192.0.2.01]",
+            "[fe80::1%25eth0]",
+            "[::1]x",
+            "[::1]:8x",
+        ] {
+            assert!(!is_host_value(bad.as_bytes()), "{bad}");
+        }
+    }
+
+    #[test]
+    fn test_transfer_codings_grammar() {
+        fn walk(value: &str) -> Option<Vec<(&str, bool)>> {
+            let mut all = Vec::new();
+            transfer_codings(value.as_bytes(), |name, params| {
+                all.push((core::str::from_utf8(name).unwrap(), params));
+            })
+            .then_some(all)
+        }
+        assert_eq!(walk("chunked"), Some(vec![("chunked", false)]));
+        assert_eq!(
+            walk("a ; x = 1;y=\"\\\",\" \t, b"),
+            Some(vec![("a", true), ("b", false)])
+        );
+        for bad in [
+            "", ",", ",a", "a,", "a,,b", "a b", "a;", "a;x", "a;x=", "a;=1", "a;x=\"1", "a;x=1 2",
+        ] {
+            assert_eq!(walk(bad), None, "{bad}");
+        }
     }
 
     #[test]

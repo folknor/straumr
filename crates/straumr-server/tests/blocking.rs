@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use straumr_server::blocking::{
-    BodyError, Config, Decision, ListenerEvent, Server, Stream, serve_connection,
+    BodyError, Config, ConnectionPolicy, Decision, ListenerEvent, Server, Stream, serve_connection,
 };
 use straumr_server::{RequestHead, Response};
 
@@ -45,7 +45,7 @@ fn head(stream: &mut TcpStream) -> Vec<u8> {
 #[test]
 fn test_expect_keep_alive_and_curl() {
     let config = Config {
-        keep_alive: true,
+        connection: ConnectionPolicy::KeepAlive,
         ..Config::default()
     };
     let server = Server::bind("127.0.0.1:0", config).unwrap();
@@ -167,6 +167,17 @@ fn test_early_refusal_reaches_a_client_uploading_a_large_body() {
     assert!(response.ends_with(b"\r\n\r\ndenied"));
     sender.join().unwrap();
 
+    // A client may finish its entire upload before it looks for a refusal.
+    let mut late = connect(addr);
+    late.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 524288\r\n\r\n")
+        .unwrap();
+    late.write_all(&vec![b'x'; 524288]).unwrap();
+    late.shutdown(Shutdown::Write).unwrap();
+    response.clear();
+    late.read_to_end(&mut response).unwrap();
+    assert!(response.starts_with(b"HTTP/1.1 403 "));
+    assert!(response.ends_with(b"\r\n\r\ndenied"));
+
     let mut expect = connect(addr);
     expect.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 524288\r\nExpect: 100-continue\r\n\r\n").unwrap();
     response.clear();
@@ -188,20 +199,14 @@ fn test_connection_cap_and_shutdown_drain_deadline_under_load() {
     let addr = server.local_addr().unwrap();
     let stop = server.shutdown_handle();
     let (entered, waiting) = mpsc::channel();
-    let (rejected, rejection) = mpsc::channel();
+    let (rejected, rejection) = mpsc::sync_channel(8);
     let join = thread::spawn(move || {
         server
-            .serve_with_events(
-                move |req| {
-                    entered.send(()).unwrap();
-                    echo(req)
-                },
-                |event| {
-                    if matches!(event, ListenerEvent::Rejected(_)) {
-                        rejected.send(()).unwrap();
-                    }
-                },
-            )
+            .with_events(rejected)
+            .serve(move |req| {
+                entered.send(()).unwrap();
+                echo(req)
+            })
             .unwrap();
     });
     let mut active = connect(addr);
@@ -209,9 +214,11 @@ fn test_connection_cap_and_shutdown_drain_deadline_under_load() {
         .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n")
         .unwrap();
     waiting.recv_timeout(Duration::from_secs(2)).unwrap();
-    for _ in 0..8 {
+    for total in 1..=8 {
         let mut excess = connect(addr);
-        rejection.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            matches!(rejection.recv_timeout(Duration::from_secs(2)).unwrap(), ListenerEvent::Rejected { id, total:n, .. } if total==n && id==n+1)
+        );
         assert_eq!(excess.read(&mut [0]).unwrap(), 0);
     }
     let start = Instant::now();
@@ -224,7 +231,7 @@ fn test_connection_cap_and_shutdown_drain_deadline_under_load() {
 
 struct SlowWriter<'a> {
     request: &'a [u8],
-    written: usize,
+    budget: Duration,
 }
 
 impl Read for SlowWriter<'_> {
@@ -235,8 +242,11 @@ impl Read for SlowWriter<'_> {
 
 impl Write for SlowWriter<'_> {
     fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-        thread::sleep(Duration::from_millis(5));
-        self.written += 1;
+        let cost = Duration::from_millis(5);
+        thread::sleep(self.budget.min(cost));
+        if self.budget < cost {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         Ok(1)
     }
 
@@ -249,7 +259,8 @@ impl Stream for SlowWriter<'_> {
     fn read_timeout(&mut self, _: Duration) -> io::Result<()> {
         Ok(())
     }
-    fn write_timeout(&mut self, _: Duration) -> io::Result<()> {
+    fn write_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.budget = timeout;
         Ok(())
     }
     fn finish_writing(&mut self) -> io::Result<()> {
@@ -261,7 +272,7 @@ impl Stream for SlowWriter<'_> {
 fn test_slow_response_progress_does_not_refresh_write_deadline() {
     let stream = SlowWriter {
         request: GET,
-        written: 0,
+        budget: Duration::ZERO,
     };
     let config = Config {
         write_timeout: Duration::from_millis(60),
@@ -337,23 +348,20 @@ fn test_tcp_backpressure_ends_the_response_write() {
     let server = Server::bind("127.0.0.1:0", config).unwrap();
     let addr = server.local_addr().unwrap();
     let stop = server.shutdown_handle();
-    let (done, finished) = mpsc::channel();
+    let (done, finished) = mpsc::sync_channel(8);
     let join = thread::spawn(move || {
         server
-            .serve_with_events(
-                |_| -> Answer {
-                    Decision::Respond(Response::new(200).body(vec![0; 16 * 1024 * 1024]))
-                },
-                |event| {
-                    if let ListenerEvent::ConnectionError(error) = event {
-                        done.send(error.kind()).unwrap();
-                    }
-                },
-            )
+            .with_events(done)
+            .serve(|_| -> Answer {
+                Decision::Respond(Response::new(200).body(vec![0; 16 * 1024 * 1024]))
+            })
             .unwrap();
     });
     let mut stream = connect(addr);
     stream.write_all(GET).unwrap();
+    // Require actual body progress before withholding further window space.
+    assert!(head(&mut stream).starts_with(b"HTTP/1.1 200 "));
+    stream.read_exact(&mut [0; 4096]).unwrap();
     // Read a little at a time while the response fills the transport buffers.
     for _ in 0..5 {
         stream.read_exact(&mut [0]).unwrap();
@@ -361,8 +369,382 @@ fn test_tcp_backpressure_ends_the_response_write() {
     }
     assert!(matches!(
         finished.recv_timeout(Duration::from_secs(2)).unwrap(),
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ListenerEvent::Failure {phase: straumr_server::blocking::Phase::Response,error,..} if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
     ));
+    stop.shutdown();
+    join.join().unwrap();
+}
+
+#[test]
+fn combined_head_budget_is_split_invariant() {
+    use straumr_server::{
+        FieldSpan, HttpError, Limits, Parsed, ServerConn, ServerEvent, parse_request_head,
+    };
+    let wire = b"\r\nGET / HTTP/1.1\r\nHost: a\r\nX: b\r\n\r\nextra";
+    let end = wire.len() - 5;
+    for cap in [end - 1, end] {
+        let limits = Limits::new().with_max_head_bytes(cap);
+        let mut fields = [FieldSpan::default(); 4];
+        let parsed = parse_request_head(wire, &limits, &mut fields);
+        if cap == end {
+            assert!(matches!(parsed,Ok(Parsed::Complete{len,..}) if len==end));
+        } else {
+            assert!(matches!(parsed, Err(HttpError::HeadersTooLarge)));
+        }
+        for split in 0..=wire.len() {
+            let mut conn = ServerConn::with_limits(limits);
+            assert_eq!(conn.feed(&wire[..split]), split);
+            if split < cap {
+                assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
+                assert!(!conn.read_buf().is_empty());
+                assert_eq!(conn.feed(&wire[split..]), wire.len() - split);
+            }
+            if cap == end {
+                assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
+            } else {
+                assert_eq!(conn.poll().unwrap_err(), HttpError::HeadersTooLarge);
+            }
+        }
+    }
+}
+
+#[test]
+fn large_declared_length_and_unknown_expectation_can_reach_application_policy() {
+    let size = 64 * 1024;
+    let config = Config {
+        limits: straumr_server::Limits::new()
+            .with_max_start_line(size)
+            .with_max_header_bytes(size)
+            .with_max_head_bytes(size)
+            .with_max_field_line(size)
+            .with_max_body(u64::MAX),
+        collection_limit: 256 * 1024 * 1024,
+        route_unknown_expectations: true,
+        ..Config::default()
+    };
+    let server = Server::bind("127.0.0.1:0", config).unwrap();
+    let addr = server.local_addr().unwrap();
+    let stop = server.shutdown_handle();
+    let join = thread::spawn(move || {
+        server
+            .serve(|head| -> Answer {
+                assert!(head.has_unknown_expectation());
+                assert_eq!(head.content_length(), Some(u64::MAX));
+                let status = if head.method_str() == "GET" { 200 } else { 413 };
+                Decision::Respond(
+                    Response::new(status)
+                        .header("x-protocol", "1")
+                        .body(b"evidence".to_vec()),
+                )
+            })
+            .unwrap()
+    });
+    for (method, status) in [("GET", 200), ("POST", 413)] {
+        let mut c = connect(addr);
+        write!(
+            c,
+            "{method} / HTTP/1.1\r\nHost: a\r\nExpect: odd\r\nX: {}\r\nContent-Length: {}\r\n\r\n",
+            "a".repeat(60000),
+            u64::MAX
+        )
+        .unwrap();
+        let mut reply = String::new();
+        c.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with(&format!("HTTP/1.1 {status} ")));
+        assert!(reply.contains("x-protocol: 1\r\n"));
+        assert!(reply.ends_with("\r\n\r\nevidence"));
+    }
+    stop.shutdown();
+    join.join().unwrap();
+}
+
+#[test]
+fn shutdown_during_active_response_never_dispatches_pipeline_or_waits_for_idle() {
+    for pipeline in [true, false] {
+        let server = Server::bind(
+            "127.0.0.1:0",
+            Config {
+                connection: ConnectionPolicy::KeepAlive,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        let stop = server.shutdown_handle();
+        let signal = stop.clone();
+        let (tx, rx) = mpsc::channel();
+        let join = thread::spawn(move || {
+            server
+                .serve(move |_| -> Answer {
+                    tx.send(()).unwrap();
+                    signal.shutdown();
+                    Decision::Respond(Response::new(200))
+                })
+                .unwrap()
+        });
+        let mut c = connect(addr);
+        c.write_all(&GET.repeat(if pipeline { 2 } else { 1 }))
+            .unwrap();
+        assert!(head(&mut c).starts_with(b"HTTP/1.1 200 "));
+        let mut tail = Vec::new();
+        c.read_to_end(&mut tail).unwrap();
+        assert!(tail.is_empty());
+        drop(c);
+        assert_eq!(join.join().unwrap(), 0);
+        assert_eq!(rx.iter().count(), 1);
+        assert_eq!(stop.active(), 0);
+    }
+}
+
+#[test]
+fn idle_partial_and_keep_alive_readers_wake_without_dispatch() {
+    let server = Server::bind(
+        "127.0.0.1:0",
+        Config {
+            connection: ConnectionPolicy::KeepAlive,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    let addr = server.local_addr().unwrap();
+    let stop = server.shutdown_handle();
+    let (tx, rx) = mpsc::channel();
+    let join = thread::spawn(move || {
+        server
+            .serve(move |_| -> Answer {
+                tx.send(()).unwrap();
+                Decision::Respond(Response::new(200))
+            })
+            .unwrap()
+    });
+    let mut clients = [connect(addr), connect(addr), connect(addr)];
+    clients[1].write_all(b"GET /").unwrap();
+    clients[2].write_all(GET).unwrap();
+    assert!(head(&mut clients[2]).starts_with(b"HTTP/1.1 200 "));
+    assert_eq!(stop.active(), 3);
+    stop.shutdown();
+    for mut c in clients {
+        let _ = c.write_all(GET);
+        assert!(matches!(c.read(&mut [0]), Ok(0) | Err(_)));
+    }
+    assert_eq!(stop.wait(Duration::from_secs(2)), 0);
+    assert_eq!(join.join().unwrap(), 0);
+    assert_eq!(rx.iter().count(), 1);
+}
+
+#[test]
+fn aborted_body_drops_completion_and_stuck_handler_is_counted() {
+    use std::sync::{Arc, Mutex};
+    for stuck in [false, true] {
+        let server = Server::bind("127.0.0.1:0", Config::default()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let stop = server.shutdown_handle();
+        let (release, hold) = mpsc::channel();
+        let hold = Arc::new(Mutex::new(hold));
+        let (tx, rx) = mpsc::channel();
+        let join = thread::spawn(move || {
+            server
+                .serve(move |_| {
+                    tx.send(false).unwrap();
+                    if stuck {
+                        hold.lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap();
+                    }
+                    let tx = tx.clone();
+                    Decision::ReadBody(move |_| {
+                        tx.send(true).unwrap();
+                        Response::new(400)
+                    })
+                })
+                .unwrap()
+        });
+        let mut c = connect(addr);
+        c.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n")
+            .unwrap();
+        assert!(!rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        stop.abort();
+        let survivors = join.join().unwrap();
+        if stuck {
+            assert_eq!(survivors, 1);
+            assert_eq!(stop.wait(Duration::ZERO), 1);
+            release.send(()).unwrap();
+        }
+        assert_eq!(stop.wait(Duration::from_secs(2)), 0);
+        assert!(rx.recv().is_err());
+    }
+}
+
+#[test]
+fn panic_and_invalid_output_are_observable_and_release_capacity() {
+    use straumr_server::blocking::Phase;
+    let server = Server::bind(
+        "127.0.0.1:0",
+        Config {
+            max_connections: 1,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    let addr = server.local_addr().unwrap();
+    let stop = server.shutdown_handle();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let join = thread::spawn(move || {
+        server
+            .with_events(tx)
+            .serve(|req| -> Answer {
+                if req.path() == "/" {
+                    panic!("worker panic");
+                }
+                Decision::Respond(Response::new(200).header("invalid name", "x"))
+            })
+            .unwrap()
+    });
+    let mut c = connect(addr);
+    c.write_all(GET).unwrap();
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        ListenerEvent::Panicked {
+            id: 1,
+            phase: Phase::Handler
+        }
+    ));
+    assert_eq!(stop.wait(Duration::from_secs(2)), 0);
+    for _ in 0..3 {
+        let mut c = connect(addr);
+        c.write_all(b"GET /other HTTP/1.1\r\nHost: a\r\n\r\n")
+            .unwrap();
+        assert!(head(&mut c).starts_with(b"HTTP/1.1 500 "));
+        assert_eq!(stop.wait(Duration::from_secs(2)), 0);
+    }
+    stop.shutdown();
+    join.join().unwrap();
+    assert_eq!(stop.dropped_events(), 2);
+    assert!(
+        matches!(rx.recv().unwrap(),ListenerEvent::Failure{phase:Phase::Response,error,..} if error.get_ref().and_then(|e| e.downcast_ref::<straumr_server::HttpError>())==Some(&straumr_server::HttpError::InvalidHeaderName))
+    );
+}
+
+#[test]
+fn early_close_signals_cap_after_half_close_and_bounds_slow_uploads() {
+    let config = Config {
+        linger_bytes: 8,
+        linger_timeout: Duration::from_secs(2),
+        ..Config::default()
+    };
+    let server = Server::bind("127.0.0.1:0", config).unwrap();
+    let addr = server.local_addr().unwrap();
+    let stop = server.shutdown_handle();
+    let (tx, rx) = mpsc::sync_channel(4);
+    let join = thread::spawn(move || {
+        server
+            .with_events(tx)
+            .serve(|_| -> Answer { Decision::Respond(Response::text(403, "denied")) })
+            .unwrap()
+    });
+    let mut c = connect(addr);
+    c.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4096\r\n\r\n")
+        .unwrap();
+    let mut out = Vec::new();
+    c.read_to_end(&mut out).unwrap();
+    assert!(out.ends_with(b"\r\n\r\ndenied"));
+    assert_eq!(stop.active(), 1);
+    c.write_all(&[1; 4096]).unwrap();
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        ListenerEvent::LingerLimit { id: 1 }
+    ));
+    assert_eq!(stop.wait(Duration::from_secs(1)), 0);
+    stop.shutdown();
+    join.join().unwrap();
+}
+
+#[test]
+fn force_ends_an_in_progress_write() {
+    let server = Server::bind(
+        "127.0.0.1:0",
+        Config {
+            write_timeout: Duration::from_secs(30),
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    let addr = server.local_addr().unwrap();
+    let stop = server.shutdown_handle();
+    let (tx, rx) = mpsc::sync_channel(4);
+    let join = thread::spawn(move || {
+        server
+            .with_events(tx)
+            .serve(|_| -> Answer {
+                Decision::Respond(Response::new(200).body(vec![0; 32 * 1024 * 1024]))
+            })
+            .unwrap()
+    });
+    let mut c = connect(addr);
+    c.write_all(GET).unwrap();
+    assert!(head(&mut c).starts_with(b"HTTP/1.1 200 "));
+    c.read_exact(&mut [0; 4096]).unwrap();
+    stop.abort();
+    assert_eq!(stop.wait(Duration::from_secs(2)), 0);
+    join.join().unwrap();
+    assert!(
+        matches!(rx.recv().unwrap(), ListenerEvent::Failure{phase:straumr_server::blocking::Phase::Response,error,..} if error.kind()==io::ErrorKind::Interrupted)
+    );
+}
+
+#[test]
+fn late_reader_after_upload_over_discard_limit() {
+    use std::sync::Mutex;
+    let config = Config {
+        linger_bytes: 8,
+        linger_timeout: Duration::from_secs(2),
+        ..Config::default()
+    };
+    let server = Server::bind("127.0.0.1:0", config).unwrap();
+    let addr = server.local_addr().unwrap();
+    let stop = server.shutdown_handle();
+    let (tx, rx) = mpsc::sync_channel(2);
+    let (start, admitted) = mpsc::channel();
+    let (sent, upload) = mpsc::channel();
+    let upload = Mutex::new(upload);
+    let join = thread::spawn(move || {
+        server
+            .with_events(tx)
+            .serve(move |_| -> Answer {
+                start.send(()).unwrap();
+                upload
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+                Decision::Respond(Response::text(403, "denied"))
+            })
+            .unwrap()
+    });
+    let mut c = connect(addr);
+    c.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4096\r\n\r\n")
+        .unwrap();
+    admitted.recv_timeout(Duration::from_secs(2)).unwrap();
+    c.write_all(&[1; 4096]).unwrap();
+    sent.send(()).unwrap();
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        ListenerEvent::LingerLimit { id: 1 }
+    ));
+    assert_eq!(stop.wait(Duration::from_secs(2)), 0);
+    let mut out = Vec::new();
+    match c.read_to_end(&mut out) {
+        Ok(_) => {
+            assert!(out.starts_with(b"HTTP/1.1 403 "));
+            assert!(out.ends_with(b"\r\n\r\ndenied"));
+            eprintln!("over-cap upload received the complete refusal");
+        }
+        Err(e) => {
+            assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
+            eprintln!("over-cap upload reset after {} bytes", out.len());
+        }
+    }
     stop.shutdown();
     join.join().unwrap();
 }

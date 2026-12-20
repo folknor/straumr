@@ -18,7 +18,7 @@ use crate::{
     redact::{FieldName, FieldValue, Target},
     scan::{
         ListSplit, check_field_value, find_byte, is_host_value, is_ows, is_target_chars, is_tchar,
-        is_token, list_elements, parse_decimal, printable_run, trim_ows,
+        is_token, list_elements, parse_decimal, printable_run, transfer_codings, trim_ows,
     },
 };
 
@@ -367,6 +367,21 @@ impl LineScan {
                     (section, HttpError::HeadersTooLarge)
                 }
             };
+            // Count from the start of this message, including skipped CRLFs.
+            // A separate line limit wins a tie. Never scan into a body or
+            // pipeline beyond the combined budget, even on the fast path.
+            let (budget, too_long, msg) = if kind == HeadKind::Request {
+                let cap = limits.max_head_bytes();
+                let left = cap.saturating_sub(self.line_start);
+                let msg = &msg[..msg.len().min(cap)];
+                if left < budget {
+                    (left, HttpError::HeadersTooLarge, msg)
+                } else {
+                    (budget, too_long, msg)
+                }
+            } else {
+                (budget, too_long, msg)
+            };
             // The common field line in one pass. Anything else, and a line
             // whose search already began on earlier input, takes the general
             // path below, which decides exactly as it always has.
@@ -644,7 +659,6 @@ pub(crate) fn parse_version(v: &[u8]) -> Result<Version, HttpError> {
 struct FieldFacts {
     content_length: Option<u64>,
     te_seen: bool,
-    te_codings: usize,
     te_chunked: usize,
     te_last_chunked: bool,
     te_other: bool,
@@ -680,25 +694,18 @@ fn scan_fields(head: &[u8], fields: &[Field]) -> Result<FieldFacts, HttpError> {
                 Some(parse_decimal(value).ok_or(HttpError::InvalidContentLength)?);
         } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
             facts.te_seen = true;
-            for element in list_elements(value) {
-                let (coding, params) = match find_byte(b';', element) {
-                    Some(i) => (trim_ows(&element[..i]), true),
-                    None => (element, false),
-                };
-                if !is_token(coding) {
-                    return Err(HttpError::InvalidTransferEncoding);
-                }
-                facts.te_codings += 1;
-                if coding.eq_ignore_ascii_case(b"chunked") {
-                    if params {
-                        return Err(HttpError::InvalidTransferEncoding);
-                    }
+            let mut chunked_params = false;
+            let on_grammar = transfer_codings(value, |coding, params| {
+                facts.te_last_chunked = coding.eq_ignore_ascii_case(b"chunked");
+                if facts.te_last_chunked {
                     facts.te_chunked += 1;
-                    facts.te_last_chunked = true;
+                    chunked_params |= params;
                 } else {
                     facts.te_other = true;
-                    facts.te_last_chunked = false;
                 }
+            });
+            if !on_grammar || chunked_params {
+                return Err(HttpError::InvalidTransferEncoding);
             }
         } else if name.eq_ignore_ascii_case(b"connection") {
             for token in list_elements(value) {
@@ -731,6 +738,10 @@ fn scan_fields(head: &[u8], fields: &[Field]) -> Result<FieldFacts, HttpError> {
 }
 
 /// Applies RFC 9112 section 6 to the transfer-coding facts.
+///
+/// Every field holds at least one coding ([`transfer_codings`] refuses empty
+/// ones), so what is accepted is exactly one `Transfer-Encoding` field whose
+/// value is `chunked`, in any case. The rest only picks the error.
 fn transfer_framing(
     facts: &FieldFacts,
     version: Version,
@@ -744,7 +755,7 @@ fn transfer_framing(
     if facts.content_length.is_some() {
         return Err(HttpError::ConflictingFraming);
     }
-    if facts.te_codings == 0 || facts.te_chunked > 1 || !facts.te_last_chunked {
+    if facts.te_chunked != 1 || !facts.te_last_chunked {
         return Err(HttpError::InvalidTransferEncoding);
     }
     if facts.te_other {

@@ -145,8 +145,8 @@ const ACCEPT: &[Accept] = &[
         keep_alive: true,
     },
     Accept {
-        name: "transfer coding name is case-insensitive, empty list elements ignored",
-        input: b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: , Chunked ,\r\n\r\n1\r\nx\r\n0\r\n\r\n",
+        name: "transfer coding name is case-insensitive, OWS around it ignored",
+        input: b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \t Chunked \r\n\r\n1\r\nx\r\n0\r\n\r\n",
         method: "POST",
         target: "/",
         version: Version::Http11,
