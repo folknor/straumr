@@ -43,9 +43,9 @@ So do not be timid:
 | `crates/straumr-tls` | TLS 1.2 + 1.3, X.509, crypto, trust roots, ureq connector |
 | `crates/straumr-server` | HTTP/1.1 server |
 | `reference/` | upstream sources to read and copy from; gitignored, never edit |
-| `stack-map/` | research notes; gitignored. Written from reading, not running: leads, not facts |
+| `research/` | research notes; gitignored. Written from reading, not running: leads, not facts |
 
-Start with `stack-map/STRAUMR-PROMPT.md`.
+Start with `research/STRAUMR-PROMPT.md`.
 
 ## Borrowed code
 
