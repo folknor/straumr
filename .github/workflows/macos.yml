@@ -1,0 +1,87 @@
+name: macOS testing
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUST_BACKTRACE: '1'
+      RUSTUP_TOOLCHAIN: 1.95.0-aarch64-apple-darwin
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        id: rust
+        run: |
+          mkdir -p macos-logs
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal 2>&1 |
+            tee macos-logs/rust.txt
+      - name: Prepare interop peers
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p macos-logs
+          {
+            for formula in openssl@3 zstd; do
+              if ! brew list --versions "$formula"; then
+                brew install "$formula"
+              fi
+            done
+            openssl_bin="$(brew --prefix openssl@3)/bin"
+            zstd_bin="$(brew --prefix zstd)/bin"
+            printf '%s\n' "$openssl_bin" "$zstd_bin" >> "$GITHUB_PATH"
+            export PATH="$openssl_bin:$zstd_bin:$PATH"
+            command -v openssl curl node gzip zstd ssh ssh-keygen
+            test -x /usr/sbin/sshd
+            test -x /usr/libexec/sftp-server
+            openssl version | awk '
+              { print }
+              $1 == "OpenSSL" {
+                split($2, version, ".")
+                supported = version[1] > 3 || (version[1] == 3 && version[2] >= 5)
+              }
+              END { exit !supported }
+            '
+          } 2>&1 | tee macos-logs/peers.txt
+      - name: Native workspace tests
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        run: |
+          cargo test --locked --workspace --all-features --no-fail-fast -- --format pretty 2>&1 |
+            tee macos-logs/workspace.txt
+      - name: Require native poller test results
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        run: |
+          missing=0
+          for test in web::park::tests::native_backend web::park::tests::parks_expires_notifies_and_stops; do
+            if ! grep -Fx "test $test ... ok" macos-logs/workspace.txt; then
+              printf 'Required kqueue test did not pass: %s\n' "$test" >&2
+              missing=1
+            fi
+          done
+          exit "$missing"
+      - name: Read macOS proxy settings
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        # The hosted runner has no configured PAC URL for a native CFNetwork PAC exchange.
+        run: |
+          cargo test --locked -p straumr-proxy --all-features --test tunnel -- this_machine_can_be_read --ignored --exact 2>&1 |
+            tee macos-logs/proxy-settings.txt
+          if ! grep -Fx 'test this_machine_can_be_read ... ok' macos-logs/proxy-settings.txt; then
+            echo 'Required macOS proxy-settings test did not run' >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: macos-logs
+          path: macos-logs/
+          if-no-files-found: error

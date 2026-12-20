@@ -1,0 +1,91 @@
+name: Windows testing
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      RUST_BACKTRACE: '1'
+      RUSTUP_TOOLCHAIN: 1.95.0-x86_64-pc-windows-msvc
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        id: rust
+        run: |
+          New-Item -ItemType Directory -Force windows-logs | Out-Null
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal 2>&1 |
+            Tee-Object windows-logs/rust.txt
+          exit $LASTEXITCODE
+      - name: Prepare interop peers
+        if: ${{ !cancelled() }}
+        run: |
+          New-Item -ItemType Directory -Force windows-logs | Out-Null
+          choco install openssl zstandard --yes --no-progress 2>&1 |
+            Tee-Object windows-logs/peers.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $git = (Get-Command git.exe).Source
+          $gitTools = Join-Path (Split-Path (Split-Path $git)) 'usr\bin'
+          $openssl = Join-Path $env:ProgramFiles 'OpenSSL-Win64\bin'
+          $openssl, $gitTools | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:Path = "$openssl;$gitTools;$env:Path"
+          foreach ($peer in 'openssl', 'gzip', 'zstd', 'curl', 'node') {
+            (Get-Command "$peer.exe" -ErrorAction Stop).Source |
+              Tee-Object windows-logs/peers.txt -Append
+          }
+          $version = openssl version
+          $version | Tee-Object windows-logs/peers.txt -Append
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^OpenSSL ([0-9]+\.[0-9]+\.[0-9]+)' -or
+              [version]$Matches[1] -lt [version]'3.5.0') {
+            throw 'OpenSSL 3.5 or later is required for TLS interop'
+          }
+          # The real OpenSSH peer suites are cfg(unix).
+      - name: Native workspace tests
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        run: |
+          cargo test --locked --workspace --all-features --no-fail-fast -- --format pretty 2>&1 |
+            Tee-Object windows-logs/workspace.txt
+          exit $LASTEXITCODE
+      - name: Require CryptoAPI test results
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        # The fixtures supply extra roots directly to SystemTrust.
+        run: |
+          foreach ($test in @(
+            'system::tests::on_windows::system_many_checks',
+            'system::tests::on_windows::system_stapled_response',
+            'system_handshakes',
+            'http::system_ureq'
+          )) {
+            if (-not (Select-String -Path windows-logs/workspace.txt -Quiet -CaseSensitive -Pattern (
+              '^test ' + [regex]::Escape($test) + ' \.\.\. ok$'
+            ))) {
+              Write-Error "Required CryptoAPI test did not pass: $test" -ErrorAction Continue
+              $missing = $true
+            }
+          }
+          if ($missing) { exit 1 }
+      - name: Read Windows proxy settings
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        # The hosted runner has no configured PAC or authenticated proxy.
+        # This exercises WinHTTP settings discovery. Native PAC and SSPI exchanges lack a fixture.
+        run: |
+          cargo test --locked -p straumr-proxy --all-features --test tunnel -- this_machine_can_be_read --ignored --exact 2>&1 |
+            Tee-Object windows-logs/proxy-settings.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path windows-logs/proxy-settings.txt -Quiet -CaseSensitive -Pattern '^test this_machine_can_be_read \.\.\. ok$')) {
+            throw 'Required Windows proxy-settings test did not run'
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: windows-logs
+          path: windows-logs/
+          if-no-files-found: error
