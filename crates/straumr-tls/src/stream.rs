@@ -184,7 +184,7 @@ impl<S: Read + Write> TlsStream<S> {
             if let Ok(alert) = self.conn.pop()
                 && !alert.is_empty()
             {
-                let _ = self.io.write_all(&alert).and_then(|()| self.io.flush());
+                drop(self.io.write_all(&alert).and_then(|()| self.io.flush()));
             }
             return Err(error);
         }

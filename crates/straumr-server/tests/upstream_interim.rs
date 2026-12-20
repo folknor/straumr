@@ -5,7 +5,7 @@ use straumr_server::{HttpError, Response, ServerConn, ServerEvent};
 
 fn server_at_request_end(input: &[u8]) -> ServerConn {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(input);
+    let _feed_result = conn.feed(input);
     while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     conn
 }
@@ -38,14 +38,14 @@ fn test_server_send_informational_then_final_are_written_in_order() {
 #[test]
 fn test_server_send_informational_any_method_and_before_the_body() {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n");
+    let _feed_result = conn.feed(b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n");
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Request(_)));
     let mut out = Vec::new();
     conn.send_informational(&Response::new(103), &mut out)
         .unwrap();
 
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n");
+    let _feed_result = conn.feed(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n");
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Request(_)));
     conn.send_informational(&Response::new(102), &mut out)
         .unwrap();
@@ -109,7 +109,7 @@ fn test_server_send_informational_refusals() {
         conn.send_informational(&Response::new(103), &mut out),
         Err(HttpError::InvalidState(_))
     ));
-    let _ = conn.feed(b"GET / HTTP/1.1\r\n\r\n");
+    let _feed_result = conn.feed(b"GET / HTTP/1.1\r\n\r\n");
     assert!(conn.poll().is_err());
     assert!(matches!(
         conn.send_informational(&Response::new(103), &mut out),
@@ -122,7 +122,7 @@ fn test_server_send_informational_refusals() {
 #[test]
 fn test_server_send_continue_after_body_began_is_interim_not_allowed() {
     let mut conn = ServerConn::new();
-    let _ = conn
+    let _feed_result = conn
         .feed(b"PUT / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\nab");
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Request(_)));
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Body(b"ab")));

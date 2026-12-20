@@ -47,7 +47,7 @@ impl Workers {
                 (n < limit).then_some(n + 1)
             })
             .ok()
-            .map(|_| Permit(self.clone()))
+            .map(|_| Permit(std::sync::Arc::<_>::clone(self)))
     }
     /// Nested calls stay on the first worker and take no further permit.
     fn run(
@@ -136,14 +136,14 @@ fn launch(
         // Async handlers inside a synchronous layer still need their runtime.
         #[cfg(feature = "tokio")]
         let runtime = tokio::runtime::Handle::try_current().ok();
-        let _ = spawn(Box::new(move || {
+        let _new_result = spawn(Box::new(move || {
             #[cfg(feature = "tokio")]
             let _entered = runtime.as_ref().map(|r| r.enter());
             if !tx.is_closed() {
                 let reply = job(req);
                 // A keep-alive peer may issue its next request immediately.
                 drop(permit);
-                let _ = tx.try_send(reply);
+                drop(tx.try_send(reply));
             }
         }));
     }
@@ -188,10 +188,10 @@ impl App {
         max_body: u64,
         handler: impl Fn(Request) -> R + Send + Sync + 'static,
     ) {
-        let workers = self.workers.clone();
+        let workers = std::sync::Arc::<_>::clone(&self.workers);
         let handler = Arc::new(handler);
         let call = move |req| {
-            let handler = handler.clone();
+            let handler = Arc::clone(&handler);
             workers.run(req, move |req| handler(req).into())
         };
         self.routes
@@ -212,7 +212,7 @@ impl App {
         let slots = Arc::new(Workers::new(parallel));
         let handler = Arc::new(handler);
         self.route(method, path, max_body, move |req| {
-            let handler = handler.clone();
+            let handler = Arc::clone(&handler);
             match slots.permit() {
                 Some(permit) if req.inline => Box::pin(async move {
                     let _permit = permit;
@@ -244,10 +244,10 @@ impl App {
         &mut self,
         layer: impl Fn(Request, SyncNext) -> R + Send + Sync + 'static,
     ) {
-        let workers = self.workers.clone();
+        let workers = std::sync::Arc::<_>::clone(&self.workers);
         let layer = Arc::new(layer);
         self.layers.push(Arc::new(move |req, next| {
-            let layer = layer.clone();
+            let layer = Arc::clone(&layer);
             workers.run(req, move |req| layer(req, SyncNext(next)).into())
         }));
     }
@@ -271,7 +271,9 @@ impl ContextInfo {
         if self.shutdown.as_ref().is_some_and(|s| *s.borrow()) {
             return true;
         }
-        self.stop.as_ref().is_some_and(|s| s.stopping())
+        self.stop
+            .as_ref()
+            .is_some_and(super::super::blocking::listener::StopToken::stopping)
     }
     /// Sleep for `timeout`, or less when the server stops. Returns
     /// [`stopping`](Self::stopping). For synchronous code only. Async code
@@ -358,7 +360,7 @@ pub(super) fn pipe(producer: Producer) -> Reader {
         };
         // Only this last packet makes a clean end. A panic leaves it out.
         let end = producer(&mut out).and_then(|()| out.flush());
-        let _ = out.tx.send_blocking(end.map(|()| Vec::new()));
+        drop(out.tx.send_blocking(end.map(|()| Vec::new())));
     }));
     // Without a thread the sender is gone, and the reader fails.
     drop(spawned);

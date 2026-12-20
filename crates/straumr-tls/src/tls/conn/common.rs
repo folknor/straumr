@@ -233,7 +233,7 @@ impl ConnectionCore {
     /// `None` while the record layer is still in the clear. Drives the
     /// automatic `KeyUpdate` before the per-key cap (RFC 8446 §5.5).
     pub(crate) fn write_seq(&self) -> Option<u64> {
-        self.write.as_ref().map(|c| c.seq())
+        self.write.as_ref().map(RecordCrypter::seq)
     }
 
     /// Whether the record layer is at a clean boundary for an established-
@@ -459,9 +459,9 @@ impl ConnectionCore {
     ///   hash this code computes, and appending them would let a peer grow our
     ///   heap without bound, five bytes per `KeyUpdate`, for the life of the
     ///   connection.
-    pub(crate) fn emit_handshake(&mut self, message: Vec<u8>) {
-        self.transcript.update(&message);
-        self.emit_record(ContentType::Handshake, &message);
+    pub(crate) fn emit_handshake(&mut self, message: &[u8]) {
+        self.transcript.update(message);
+        self.emit_record(ContentType::Handshake, message);
     }
 
     /// Appends handshake-message bytes to the reassembly buffer, enforcing
@@ -542,7 +542,7 @@ impl ConnectionCore {
     /// The engines' `KeyUpdate` flood guard uses it: a `KeyUpdate` that was
     /// the only record under the key it retires extends a back-to-back run.
     pub(crate) fn read_records_under_current_key(&self) -> u64 {
-        self.read.as_ref().map_or(0, |c| c.seq())
+        self.read.as_ref().map_or(0, RecordCrypter::seq)
     }
 
     /// True once [`Self::send_close_notify`] has queued our `close_notify`.
@@ -1059,7 +1059,7 @@ mod tests {
         // at most 2^14 bytes, and the peer's limit does not apply.
         let mut core = ConnectionCore::new();
         core.set_peer_record_size_limit(64);
-        core.emit_handshake(alloc::vec![0u8; 40_000]);
+        core.emit_handshake(&alloc::vec![0u8; 40_000]);
         assert!(core.check_write_error().is_ok());
         let recs = records(&core.write_tls());
         assert_eq!(
@@ -1081,7 +1081,7 @@ mod tests {
             &secret,
         ));
         core.set_peer_record_size_limit(100);
-        core.emit_handshake(alloc::vec![0u8; 1000]);
+        core.emit_handshake(&alloc::vec![0u8; 1000]);
         assert!(core.check_write_error().is_ok());
         let recs = records(&core.write_tls());
         assert_eq!(recs.len(), 1000_usize.div_ceil(99));

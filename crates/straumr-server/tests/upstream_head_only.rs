@@ -8,7 +8,7 @@ use straumr_server::{BodyPlan, HttpError, Response, ServerConn, ServerEvent};
 /// A connection that has read `request` to its end.
 fn ready(request: &[u8]) -> ServerConn {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(request);
+    let _feed_result = conn.feed(request);
     loop {
         match conn.poll() {
             Ok(ServerEvent::RequestEnd) => return conn,

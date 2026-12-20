@@ -423,7 +423,7 @@ impl Certificate {
         let subject = csr.subject()?;
         let subject_key = csr.public_key()?;
         let sans = csr.subject_alt_names()?;
-        let san_refs: Vec<&str> = sans.iter().map(|s| s.as_str()).collect();
+        let san_refs: Vec<&str> = sans.iter().map(alloc::string::String::as_str).collect();
         Self::issue_general(
             signer,
             issuer,
@@ -1769,7 +1769,7 @@ pub(crate) fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
         if n > 255 {
             return None;
         }
-        out[count] = n as u8;
+        out[count] = u8::try_from(n).ok()?;
         count += 1;
     }
     if count != 4 {
@@ -3020,10 +3020,10 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let mut entry = alloc::vec![0x82u8];
         // single-byte length (every test value is short).
         assert!(value.len() < 128, "test helper assumes short value");
-        entry.push(value.len() as u8);
+        entry.push(u8::try_from(value.len()).unwrap());
         entry.extend_from_slice(value);
         // Wrap in SEQUENCE.
-        let mut seq = alloc::vec![0x30u8, entry.len() as u8];
+        let mut seq = alloc::vec![0x30u8, u8::try_from(entry.len()).unwrap()];
         seq.extend_from_slice(&entry);
         seq
     }
@@ -3159,9 +3159,9 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     /// Builds a synthetic `SubjectAltName` body containing a single
     /// iPAddress (tag 0x87) entry of the supplied length.
     fn san_with_ip(bytes: &[u8]) -> alloc::vec::Vec<u8> {
-        let mut entry = alloc::vec![0x87u8, bytes.len() as u8];
+        let mut entry = alloc::vec![0x87u8, u8::try_from(bytes.len()).unwrap()];
         entry.extend_from_slice(bytes);
-        let mut seq = alloc::vec![0x30u8, entry.len() as u8];
+        let mut seq = alloc::vec![0x30u8, u8::try_from(entry.len()).unwrap()];
         seq.extend_from_slice(&entry);
         seq
     }
@@ -3243,13 +3243,13 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // iPAddress [7] IMPLICIT OCTET STRING - primitive context-specific 7.
         let mut ip_tlv = alloc::vec::Vec::new();
         ip_tlv.push(0x87);
-        ip_tlv.push(bad.len() as u8);
+        ip_tlv.push(u8::try_from(bad.len()).unwrap());
         ip_tlv.extend_from_slice(&bad);
         let subtree = encode_sequence(&ip_tlv);
         // permittedSubtrees [0] IMPLICIT SEQUENCE OF GeneralSubtree
         let mut perm = alloc::vec::Vec::new();
         perm.push(0xA0); // context 0, constructed
-        perm.push(subtree.len() as u8);
+        perm.push(u8::try_from(subtree.len()).unwrap());
         perm.extend_from_slice(&subtree);
         let body = encode_sequence(&perm);
         assert!(super::parse_name_constraints(&body).is_err());
@@ -3268,12 +3268,12 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let dns = b"example.com";
         let mut dns_tlv = alloc::vec::Vec::new();
         dns_tlv.push(0x82); // dNSName [2] IMPLICIT IA5String
-        dns_tlv.push(dns.len() as u8);
+        dns_tlv.push(u8::try_from(dns.len()).unwrap());
         dns_tlv.extend_from_slice(dns);
         let subtree = encode_sequence(&dns_tlv);
         let mut perm = alloc::vec::Vec::new();
         perm.push(0xA0);
-        perm.push(subtree.len() as u8);
+        perm.push(u8::try_from(subtree.len()).unwrap());
         perm.extend_from_slice(&subtree);
         let body = encode_sequence(&perm);
         let nc = super::parse_name_constraints(&body).unwrap();
@@ -3314,7 +3314,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // entry - the empty list still poisons the whole extension.
         let mut perm = alloc::vec![0xA0u8];
         let subtree = encode_sequence(&[0x82, 0x01, b'a']);
-        perm.push(subtree.len() as u8);
+        perm.push(u8::try_from(subtree.len()).unwrap());
         perm.extend_from_slice(&subtree);
         perm.extend_from_slice(&[0xA1, 0x00]);
         assert!(super::parse_name_constraints(&encode_sequence(&perm)).is_err());
@@ -3436,17 +3436,17 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // field uses - and a bare NULL as trailing junk.
         let stray = [0xA4u8, 0x02, 0x05, 0x00];
         let junk = [0x05u8, 0x00];
-        fn structural<T>(r: Result<T, Error>) -> bool {
+        fn structural<T>(r: &Result<T, Error>) -> bool {
             matches!(
                 r,
                 Err(Error::Malformed | Error::Der(crate::der::Error::TrailingData))
             )
         }
         let assert_malformed = |cert: &Certificate, what: &str| {
-            assert!(structural(cert.basic_constraints()), "{what}");
-            assert!(structural(cert.subject_alt_names()), "{what}");
-            assert!(structural(cert.critical_extension_oids()), "{what}");
-            assert!(structural(cert.check_well_formed()), "{what}");
+            assert!(structural(&cert.basic_constraints()), "{what}");
+            assert!(structural(&cert.subject_alt_names()), "{what}");
+            assert!(structural(&cert.critical_extension_oids()), "{what}");
+            assert!(structural(&cert.check_well_formed()), "{what}");
         };
 
         // Baseline: the same forge path without splices parses.
@@ -3662,9 +3662,9 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     /// Wraps a dNSName byte string into a single `GeneralSubtree` SEQUENCE
     /// (`base` = dNSName `[2]`, tag 0x82), the unit `parse_subtrees` consumes.
     fn dns_subtree(name: &[u8]) -> alloc::vec::Vec<u8> {
-        let mut base = alloc::vec![0x82u8, name.len() as u8];
+        let mut base = alloc::vec![0x82u8, u8::try_from(name.len()).unwrap()];
         base.extend_from_slice(name);
-        let mut seq = alloc::vec![0x30u8, base.len() as u8];
+        let mut seq = alloc::vec![0x30u8, u8::try_from(base.len()).unwrap()];
         seq.extend_from_slice(&base);
         seq
     }

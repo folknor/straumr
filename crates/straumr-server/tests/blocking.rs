@@ -523,7 +523,7 @@ fn idle_partial_and_keep_alive_readers_wake_without_dispatch() {
     assert_eq!(stop.active(), 3);
     stop.shutdown();
     for mut c in clients {
-        let _ = c.write_all(GET);
+        drop(c.write_all(GET));
         assert!(matches!(c.read(&mut [0]), Ok(0) | Err(_)));
     }
     assert_eq!(stop.wait(Duration::from_secs(2)), 0);

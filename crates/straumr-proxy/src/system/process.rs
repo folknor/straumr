@@ -43,7 +43,7 @@ pub(crate) fn run(
     thread::spawn(move || {
         let mut out = Vec::new();
         let read = stdout.take(MAX).read_to_end(&mut out);
-        let _ = tx.send(read.is_ok().then_some(out));
+        drop(tx.send(read.is_ok().then_some(out)));
     });
     let end = Instant::now() + timeout;
     let out = rx.recv_timeout(timeout).ok().flatten();
@@ -55,8 +55,8 @@ pub(crate) fn run(
             }
             Ok(Some(status)) => break Some(status),
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                drop(child.kill());
+                drop(child.wait());
                 break None;
             }
         }

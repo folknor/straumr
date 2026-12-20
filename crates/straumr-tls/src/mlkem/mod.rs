@@ -232,6 +232,7 @@ impl MlKem768EncapsKey {
     /// / DTLS handshake layers can thread a single shared RNG type;
     /// production callers should pass `OsRng` or an HMAC-DRBG seeded
     /// from one.
+    #[cfg(test)]
     pub fn encapsulate<R: RngCore>(
         &self,
         rng: &mut R,

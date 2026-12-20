@@ -242,7 +242,7 @@ use straumr_server::web::{App, blocking::Server, runtime};
 
 # async fn run(listener: tokio::net::TcpListener, stop: impl Future<Output = ()>) -> std::io::Result<()> {
 let identity = Identity::self_signed(&["localhost"])?;
-std::fs::write("localhost.pem", identity.certificate_pem())?;
+print!("{}", identity.certificate_pem());
 let acceptor = Acceptor::new(identity)?;
 
 let mut app = App::default();

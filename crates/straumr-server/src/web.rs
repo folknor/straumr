@@ -161,7 +161,7 @@ impl AsyncRead for Incoming {
                         .try_send(spent)
                         .map_err(|_| io::ErrorKind::UnexpectedEof)?,
                     Some(back) => {
-                        let _ = back.try_send(spent);
+                        drop(back.try_send(spent));
                     }
                     None => {}
                 }
@@ -600,7 +600,7 @@ impl App {
     /// Allow all origins without credentials. Preflight bypasses application
     /// authentication. Actual requests still pass through the layers.
     pub fn permissive_cors(&mut self) {
-        self.cors = true
+        self.cors = true;
     }
     pub fn layer<F: Future<Output = Reply> + Send + 'static>(
         &mut self,
@@ -633,7 +633,7 @@ impl App {
         {
             return reply.into();
         }
-        let failure = req.body.failure.clone();
+        let failure = std::sync::Arc::<_>::clone(&req.body.failure);
         let next = match self.dispatch(&mut req) {
             Ok(next) => next,
             Err(response) => {
@@ -663,7 +663,7 @@ impl App {
     }
     fn decorate(&self, mut reply: Reply) -> Reply {
         if self.cors {
-            reply.response = permissive_origin(reply.response).header("vary", "Origin")
+            reply.response = permissive_origin(reply.response).header("vary", "Origin");
         }
         reply
     }
@@ -690,7 +690,7 @@ impl App {
             .collect();
         Ok(Next {
             layers: self.layers.clone().into_iter(),
-            handler: handler.clone(),
+            handler: std::sync::Arc::clone(handler),
         })
     }
 }
@@ -713,7 +713,7 @@ pub fn decode_component(s: &str) -> Option<String> {
     let mut bytes = s.bytes();
     let mut data = Vec::new();
     while let Some(b) = bytes.next() {
-        let hex = |b: u8| (b as char).to_digit(16).map(|n| n as u8);
+        let hex = |b: u8| (b as char).to_digit(16).and_then(|n| u8::try_from(n).ok());
         data.push(if b == b'%' {
             hex(bytes.next()?)? * 16 + hex(bytes.next()?)?
         } else {

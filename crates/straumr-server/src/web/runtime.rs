@@ -86,7 +86,7 @@ async fn timed<T>(
     Ok(result)
 }
 async fn stopped(stop: &mut watch::Receiver<bool>) {
-    let _ = stop.wait_for(|v| *v).await;
+    drop(stop.wait_for(|v| *v).await);
 }
 impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<S> {
     async fn read(&mut self, b: &mut [u8], d: Deadline) -> io::Result<usize> {
@@ -155,7 +155,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<S> {
         *self.stop.borrow()
     }
     fn idle(&mut self, idle: bool) {
-        self.idle = idle
+        self.idle = idle;
     }
     fn head(&mut self, head: bool) -> bool {
         self.head = head;
@@ -471,11 +471,11 @@ impl Server {
                 shutdown: Some(rx.clone()),
                 ..ContextInfo::default()
             };
-            let app = self.app.clone();
+            let app = std::sync::Arc::<_>::clone(&self.app);
             let cfg = self.config;
             let handshake = self.handshake_timeout;
-            let evict = evict.clone();
-            let hooks = hooks.clone();
+            let evict = std::sync::Arc::<_>::clone(&evict);
+            let hooks = std::sync::Arc::<_>::clone(&hooks);
             let listener = self.listener;
             tasks.spawn(async move {
                 let mut phase = ServerPhase::Setup;

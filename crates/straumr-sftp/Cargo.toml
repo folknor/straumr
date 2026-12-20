@@ -12,7 +12,7 @@ default = []
 tokio = ["dep:tokio"]
 
 [dependencies]
-getrandom = "0.4"
+getrandom.workspace = true
 straumr-diagnostics.workspace = true
 tokio = { workspace = true, optional = true, features = ["rt", "time", "process", "io-util"] }
 

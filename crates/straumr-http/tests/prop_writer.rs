@@ -75,7 +75,7 @@ fn request() -> impl Strategy<Value = &'static [u8]> {
 /// come.
 fn ready(request: &[u8]) -> ServerConn {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(request);
+    let _feed_result = conn.feed(request);
     loop {
         match conn.poll() {
             Ok(ServerEvent::Request(_) | ServerEvent::Body(_)) => {}

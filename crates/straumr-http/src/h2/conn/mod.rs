@@ -779,7 +779,8 @@ impl<R: Role> Connection<R> {
             params.push((SettingId::HEADER_TABLE_SIZE, c.header_table_size));
         }
         // Every value was checked by the setters.
-        let _ = frame::settings_frame(&params, frame::DEFAULT_MAX_FRAME_SIZE, &mut self.out);
+        let _settings_frame_result =
+            frame::settings_frame(&params, frame::DEFAULT_MAX_FRAME_SIZE, &mut self.out);
         self.settings_unacked += 1;
         if c.connection_window > 65_535 {
             self.write_frame(&Frame::WindowUpdate {
@@ -810,7 +811,7 @@ impl<R: Role> Connection<R> {
                 s.recv_window += delta;
             }
             // The value is within the setter's bounds.
-            let _ = frame::settings_frame(
+            let _settings_frame_result = frame::settings_frame(
                 &[(SettingId::INITIAL_WINDOW_SIZE, window)],
                 frame::DEFAULT_MAX_FRAME_SIZE,
                 &mut self.out,
@@ -1073,7 +1074,7 @@ impl<R: Role> Connection<R> {
         // Every frame written here is well formed and under the peer's
         // maximum (16,384 at least); an error would be a bug, and writing
         // nothing is the safe outcome.
-        let _ = frame::encode(f, self.peer.max_frame_size, &mut self.out);
+        let _encode_result = frame::encode(f, self.peer.max_frame_size, &mut self.out);
     }
 
     /// An answer to the peer (an acknowledgment or a reset), counted
@@ -1669,7 +1670,7 @@ impl<R: Role> Connection<R> {
                 stream,
                 reason: Rejection::HeadersTooLarge,
             });
-            let _ = self.send_head(stream, 431, &[], true);
+            let _send_head_result = self.send_head(stream, 431, &[], true);
             if !end_stream {
                 // Ask the client to stop sending the body (RFC 9113 8.1).
                 self.reset_for_peer(stream, ErrorCode::NO_ERROR, false)?;
@@ -1954,7 +1955,7 @@ impl<R: Role> Connection<R> {
             spans.push((start, names.len(), i));
         }
         let mut status_text = [0u8; 3];
-        status_text[0] = b'0' + (status / 100) as u8;
+        status_text[0] = b'0' + u8::try_from(status / 100).map_err(|_| SendError::Status)?;
         status_text[1] = b'0' + (status / 10 % 10) as u8;
         status_text[2] = b'0' + (status % 10) as u8;
         let mut block = core::mem::take(&mut self.outbound);
@@ -2059,7 +2060,8 @@ impl<R: Role> Connection<R> {
         let n = data.len().min(window).min(conn_window).min(room);
         let all = n == data.len();
         let taken = data.get(..n).unwrap_or_default();
-        s.send_window -= n as i64;
+        let debit = i64::try_from(n).map_err(|_| SendError::Body)?;
+        s.send_window -= debit;
         s.sent += n as u64;
         if !all {
             s.wants_write = true;
@@ -2068,7 +2070,7 @@ impl<R: Role> Connection<R> {
         if end {
             s.local_ended = true;
         }
-        self.send_window -= n as i64;
+        self.send_window -= debit;
         if taken.is_empty() {
             if end {
                 self.write_frame(&Frame::Data {

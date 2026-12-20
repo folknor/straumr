@@ -22,10 +22,10 @@ fn retry_fixtures() {
             .unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();
-        assert!(out.starts_with(&format!("HTTP/1.1 {status}")))
+        assert!(out.starts_with(&format!("HTTP/1.1 {status}")));
     }
     assert_eq!(server.calls().len(), 2);
-    assert!(server.verified())
+    assert!(server.verified());
 }
 
 #[test]
@@ -43,7 +43,7 @@ fn failed_fixture_is_not_a_completed_expectation() {
         let mut s = std::net::TcpStream::connect(stub.addr).unwrap();
         s.write_all(b"GET / HTTP/1.1\r\nHost: stub\r\n\r\n")
             .unwrap();
-        let _ = s.read_to_end(&mut vec![]);
+        drop(s.read_to_end(&mut vec![]));
         assert!(!stub.verified());
         assert_eq!(stub.calls().len(), 1);
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(stub))).is_err());
@@ -184,6 +184,6 @@ fn delays_head_and_each_chunk() {
         let mut byte = [0];
         client.read_exact(&mut byte).unwrap();
         assert_eq!(byte, [expected]);
-        assert!(start.elapsed() >= delay * (index as u32 + 2));
+        assert!(start.elapsed() >= delay * (u32::try_from(index).unwrap() + 2));
     }
 }

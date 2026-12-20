@@ -89,19 +89,23 @@ async fn off_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -
     use std::sync::{Arc, Mutex};
     type Slot<T> = Mutex<(Option<T>, Option<core::task::Waker>)>;
     let slot: Arc<Slot<T>> = Arc::new(Mutex::new((None, None)));
-    let done = slot.clone();
+    let done = std::sync::Arc::<_>::clone(&slot);
     std::thread::Builder::new()
         .name("straumr-tls-verify".into())
         .spawn(move || {
             let value = f();
-            let mut slot = done.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slot = done
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             slot.0 = Some(value);
             if let Some(waker) = slot.1.take() {
                 waker.wake();
             }
         })?;
     Ok(poll_fn(|cx| {
-        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match slot.0.take() {
             Some(value) => Poll::Ready(value),
             None => {
@@ -244,14 +248,14 @@ impl<S> TlsStream<S> {
     // The caller sees the protocol error, so there is no later poll to
     // finish this write. Offer the queued alert to the transport once.
     fn send_last_alert<W: Wire<S>>(&mut self, cx: &mut Context<'_>) {
-        let _ = self.conn.pop_into(&mut self.wire);
+        drop(self.conn.pop_into(&mut self.wire));
         while self.written < self.wire.len() {
             match W::write(&mut self.io, cx, &self.wire[self.written..]) {
                 Poll::Ready(Ok(n)) if n > 0 => self.written += n,
                 _ => return,
             }
         }
-        let _ = W::flush(&mut self.io, cx);
+        drop(W::flush(&mut self.io, cx));
     }
 
     fn receive_async<W: Wire<S>>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

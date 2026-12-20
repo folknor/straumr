@@ -57,8 +57,8 @@ fn test_keepalive_ping_carries_tick_and_is_sent_once() {
 #[test]
 fn test_keepalive_input_resets_idle_and_ping() {
     let mut conn = Connection::server().with_keepalive(editor_tool());
-    let _ = conn.on_time(Millis(0));
-    let _ = conn.feed(&client_frame(0xA, true, b""));
+    let _on_time_result = conn.on_time(Millis(0));
+    let _feed_result = conn.feed(&client_frame(0xA, true, b""));
     assert!(matches!(conn.poll(), Ok(Event::Pong(_))));
     assert_eq!(conn.on_time(Millis(29_000)), Ok(Tick::Nothing));
     assert_eq!(conn.next_deadline(), Some(Millis(59_000)));
@@ -72,7 +72,7 @@ fn test_keepalive_input_resets_idle_and_ping() {
 fn test_keepalive_idle_timeout_queues_close_1001_once() {
     let mut conn =
         Connection::server().with_keepalive(Keepalive::new().with_idle_timeout(secs(10)));
-    let _ = conn.on_time(Millis(0));
+    let _on_time_result = conn.on_time(Millis(0));
     let e = conn.on_time(Millis(10_000)).unwrap_err();
     assert_eq!(
         (e, e.close_code()),
@@ -89,7 +89,7 @@ fn test_keepalive_idle_timeout_queues_close_1001_once() {
 #[test]
 fn test_keepalive_close_timeout_sends_nothing_more() {
     let mut conn = Connection::client_with_seed([1; 32]).with_keepalive(Keepalive::new());
-    let _ = conn.on_time(Millis(100));
+    let _on_time_result = conn.on_time(Millis(100));
     conn.close(CloseCode::NORMAL, "").unwrap();
     let _ = drain(&mut conn);
     // The Close is first seen at 200 ms: due 5 s later, inclusive.
@@ -107,13 +107,13 @@ fn test_keepalive_close_timeout_sends_nothing_more() {
 fn test_keepalive_slow_message_fails_1008() {
     let k = Keepalive::new().with_message_timeout(secs(10));
     let mut conn = Connection::server().with_keepalive(k);
-    let _ = conn.on_time(Millis(0));
-    let _ = conn.feed(&client_frame(0x1, false, b"part"));
+    let _on_time_result = conn.on_time(Millis(0));
+    let _feed_result = conn.feed(&client_frame(0x1, false, b"part"));
     assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
     assert_eq!(conn.on_time(Millis(1_000)), Ok(Tick::Nothing));
     assert_eq!(conn.next_deadline(), Some(Millis(11_000)));
     // Trickling bytes does not extend the message deadline.
-    let _ = conn.feed(&client_frame(0x0, false, b"more"));
+    let _feed_result = conn.feed(&client_frame(0x0, false, b"more"));
     assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
     let e = conn.on_time(Millis(11_000)).unwrap_err();
     assert_eq!(
@@ -127,16 +127,16 @@ fn test_keepalive_slow_message_fails_1008() {
 fn test_keepalive_completed_message_clears_deadline() {
     let k = Keepalive::new().with_message_timeout(secs(10));
     let mut conn = Connection::server().with_keepalive(k);
-    let _ = conn.on_time(Millis(0));
-    let _ = conn.feed(&client_frame(0x1, false, b"a"));
-    let _ = conn.poll();
-    let _ = conn.on_time(Millis(1));
-    let _ = conn.feed(&client_frame(0x0, true, b"b"));
+    let _on_time_result = conn.on_time(Millis(0));
+    let _feed_result = conn.feed(&client_frame(0x1, false, b"a"));
+    drop(conn.poll());
+    let _on_time_result = conn.on_time(Millis(1));
+    let _feed_result = conn.feed(&client_frame(0x0, true, b"b"));
     assert!(matches!(conn.poll(), Ok(Event::Text("ab"))));
     assert_eq!(conn.on_time(Millis(20_000)), Ok(Tick::Nothing));
     // A new message gets a fresh deadline.
-    let _ = conn.feed(&client_frame(0x1, false, b"c"));
-    let _ = conn.poll();
+    let _feed_result = conn.feed(&client_frame(0x1, false, b"c"));
+    drop(conn.poll());
     assert_eq!(conn.on_time(Millis(25_000)), Ok(Tick::Nothing));
     assert_eq!(conn.next_deadline(), Some(Millis(35_000)));
 }
@@ -145,13 +145,13 @@ fn test_keepalive_completed_message_clears_deadline() {
 fn test_keepalive_clock_backwards_and_saturation() {
     let mut conn =
         Connection::server().with_keepalive(Keepalive::new().with_idle_timeout(secs(10)));
-    let _ = conn.on_time(Millis(50_000));
+    let _on_time_result = conn.on_time(Millis(50_000));
     // Time going backwards is no time passing.
     assert_eq!(conn.on_time(Millis(0)), Ok(Tick::Nothing));
     assert_eq!(conn.next_deadline(), Some(Millis(60_000)));
     let mut conn =
         Connection::server().with_keepalive(Keepalive::new().with_idle_timeout(Duration::MAX));
-    let _ = conn.on_time(Millis(u64::MAX - 1));
+    let _on_time_result = conn.on_time(Millis(u64::MAX - 1));
     assert_eq!(conn.on_time(Millis(u64::MAX - 1)), Ok(Tick::Nothing));
 }
 
@@ -161,7 +161,7 @@ fn test_should_close_transport_server_after_exchange() {
     assert!(!conn.should_close_transport());
     let mut close = 1000u16.to_be_bytes().to_vec();
     close.extend_from_slice(b"bye");
-    let _ = conn.feed(&client_frame(0x8, true, &close));
+    let _feed_result = conn.feed(&client_frame(0x8, true, &close));
     assert!(matches!(conn.poll(), Ok(Event::Close(Some(_)))));
     assert!(!conn.should_close_transport()); // the echo is not written
     let _ = drain(&mut conn);
@@ -171,7 +171,7 @@ fn test_should_close_transport_server_after_exchange() {
 #[test]
 fn test_should_close_transport_client_waits_for_eof() {
     let mut conn = Connection::client_with_seed([2; 32]);
-    let _ = conn.feed(&common::server_frame(0x8, true, &1000u16.to_be_bytes()));
+    let _feed_result = conn.feed(&common::server_frame(0x8, true, &1000u16.to_be_bytes()));
     assert!(matches!(conn.poll(), Ok(Event::Close(Some(_)))));
     let _ = drain(&mut conn);
     assert!(!conn.should_close_transport());

@@ -1781,7 +1781,7 @@ fn test_late_window_updates_after_a_close_are_not_a_flood() {
         assert_eq!(conn.open_streams(), 0);
         let mut c = Client::bare();
         for i in 0..updates {
-            let stream = 1 + 2 * (i as u32 % 20);
+            let stream = 1 + 2 * u32::try_from(i % 20).unwrap();
             c.frame(&Frame::WindowUpdate {
                 stream: sid(stream),
                 increment: 100,

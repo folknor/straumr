@@ -690,7 +690,7 @@ fn tokio_blocking_verifier_leaves_the_executor_alone() {
     struct Waits(Mutex<mpsc::Receiver<()>>);
     impl CertificateVerifier for Waits {
         fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
-            let rx = self.0.lock().unwrap();
+            let rx = self.0.lock().map_err(|_| AlertDescription::InternalError)?;
             rx.recv_timeout(Duration::from_secs(10))
                 .map_err(|_| AlertDescription::InternalError)
         }

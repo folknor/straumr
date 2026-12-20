@@ -9,7 +9,7 @@
 //! use straumr_server::tls::{Acceptor, Identity};
 //!
 //! let identity = Identity::self_signed(&["localhost", "::1"])?;
-//! std::fs::write("localhost.pem", identity.certificate_pem())?;
+//! print!("{}", identity.certificate_pem());
 //! let server = Server::bind("127.0.0.1:8443", Config::default())?
 //!     .with_tls(Acceptor::new(identity)?);
 //! server.serve(|_| -> Decision<fn(Result<Vec<u8>, BodyError>) -> Response> {

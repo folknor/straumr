@@ -47,7 +47,7 @@ impl CryptoRng for ConfigRng {}
 /// the caller did not install one: the engine never falls back to a default.
 fn config_rng(cfg: &Config) -> Result<ConfigRng, Error> {
     match &cfg.rng {
-        Some(src) => Ok(ConfigRng(src.clone())),
+        Some(src) => Ok(ConfigRng(std::sync::Arc::<_>::clone(src))),
         None => {
             straumr_diagnostics::report!(straumr_diagnostics::Event::TlsEntropyUnavailable);
             Err(Error::MissingEntropySource)
@@ -257,7 +257,7 @@ fn prepare_client(cfg: &mut Config) -> Result<Option<Capture>, Error> {
         {
             return Err(Error::InappropriateState);
         }
-        cfg.certificate_verifier = Some(Arc::new(Platform(verifier.clone())));
+        cfg.certificate_verifier = Some(Arc::new(Platform(std::sync::Arc::<_>::clone(verifier))));
     }
     // A remote server may restore a client identity from a ticket. Never
     // export one from a credentialed configuration or import one into it.
@@ -291,7 +291,10 @@ fn prepare_client(cfg: &mut Config) -> Result<Option<Capture>, Error> {
     Ok(Some(Capture {
         issued,
         verified,
-        offered: cfg.resumption.as_ref().map(|s| s.1.clone()),
+        offered: cfg
+            .resumption
+            .as_ref()
+            .map(|s| std::sync::Arc::<_>::clone(&s.1)),
     }))
 }
 
@@ -468,12 +471,12 @@ impl ServerConnectionAuto {
             None => {
                 self.config = None;
                 self.buffered = Vec::new();
-                let _ = super::codec::write_record(
+                drop(super::codec::write_record(
                     &mut self.aborted_out,
                     super::ContentType::Alert,
                     ProtocolVersion::TLSv1_2,
                     &[2, description.as_u8()],
-                );
+                ));
             }
         }
     }
@@ -614,7 +617,7 @@ impl ServerConnectionAuto {
         }
     }
 
-    fn provide_signature(&mut self, signature: Vec<u8>) -> Result<(), Error> {
+    fn provide_signature(&mut self, signature: &[u8]) -> Result<(), Error> {
         match &mut self.resolved {
             Some(ResolvedServer::Tls13(c)) => c.provide_signature(signature),
             _ => Err(Error::InappropriateState),
@@ -861,7 +864,7 @@ impl ClientConnectionAuto {
         }
     }
 
-    fn provide_signature(&mut self, signature: Vec<u8>) -> Result<(), Error> {
+    fn provide_signature(&mut self, signature: &[u8]) -> Result<(), Error> {
         match &mut self.inner {
             ClientInner::Tls13(c) => c.provide_signature(signature),
             ClientInner::Tls12(_) => Err(Error::InappropriateState),
@@ -1186,12 +1189,16 @@ impl Connection {
     /// # Errors
     /// Returns [`Error::InappropriateState`] if the handshake is not currently
     /// awaiting an external signature.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "The public signing API takes ownership of the signature supplied by the caller"
+    )]
     pub fn provide_signature(&mut self, signature: Vec<u8>) -> Result<(), Error> {
         match &mut self.inner {
-            Engine::ServerTls13(c) => c.provide_signature(signature),
-            Engine::ClientTls13(c) => c.provide_signature(signature),
-            Engine::ServerTlsAuto(c) => c.provide_signature(signature),
-            Engine::ClientTlsAuto(c) => c.provide_signature(signature),
+            Engine::ServerTls13(c) => c.provide_signature(&signature),
+            Engine::ClientTls13(c) => c.provide_signature(&signature),
+            Engine::ServerTlsAuto(c) => c.provide_signature(&signature),
+            Engine::ClientTlsAuto(c) => c.provide_signature(&signature),
             _ => Err(Error::InappropriateState),
         }
     }
@@ -2974,7 +2981,7 @@ mod tests {
         let client_cfg = tls13_client_builder().cipher_suites(&[AES_128]).build();
         let mut server = Connection::server(&server_cfg).unwrap();
         let mut client = Connection::client(&client_cfg).unwrap();
-        let _ = client.handshake();
+        drop(client.handshake());
         let ch = client.pop().unwrap();
         assert!(matches!(server.feed(&ch), Err(Error::HandshakeFailure)));
 
@@ -3031,12 +3038,12 @@ mod tests {
     fn drive_pair(client: &mut Connection, server: &mut Connection) {
         let mut completed = false;
         for _ in 0..64 {
-            let _ = client.handshake();
+            drop(client.handshake());
             let c = client.pop().unwrap();
             if !c.is_empty() {
                 server.feed(&c).unwrap();
             }
-            let _ = server.handshake();
+            drop(server.handshake());
             let s = server.pop().unwrap();
             if !s.is_empty() {
                 client.feed(&s).unwrap();
@@ -3175,7 +3182,7 @@ mod tests {
         let mut client = Connection::client(&client_cfg).unwrap();
         let mut server = Connection::server(&server_cfg).unwrap();
 
-        let _ = client.handshake();
+        drop(client.handshake());
         let ch1 = client.pop().unwrap();
         // One plaintext handshake record: 5-byte record header, then the
         // 4-byte handshake header, then the ClientHello structure.
@@ -3243,7 +3250,7 @@ mod tests {
             .key_exchange_groups(&[NamedGroup::Secp384r1, NamedGroup::X25519])
             .build();
         let mut client = Connection::client(&client_cfg).unwrap();
-        let _ = client.handshake();
+        drop(client.handshake());
         let ch1 = client.pop().unwrap();
         let hello = ClientHello::decode(&ch1[9..]).expect("ClientHello");
         let shares = ext::parse_client_key_shares(
@@ -3335,7 +3342,7 @@ mod tests {
             .build();
         let mut client = Connection::client(&client_cfg).unwrap();
         let mut server = Connection::server(&server_cfg).unwrap();
-        let _ = client.handshake();
+        drop(client.handshake());
         let ch = client.pop().unwrap();
         assert!(server.feed(&ch).is_err() || server.handshake().is_err());
     }
@@ -3352,7 +3359,7 @@ mod tests {
         use crate::tls::codec::extension as ext;
         use crate::tls::codec::{ClientHello, ExtensionType};
         let mut client = Connection::client(&tls13_client_cfg(None)).unwrap();
-        let _ = client.handshake();
+        drop(client.handshake());
         let ch1 = client.pop().unwrap();
         let hello = ClientHello::decode(&ch1[9..]).expect("ClientHello");
         let supported = ext::parse_supported_groups(
@@ -3471,14 +3478,14 @@ mod tests {
     /// returning that error; panics when both finish or stall instead.
     fn drive_until_error(client: &mut Connection, server: &mut Connection) -> Error {
         for _ in 0..16 {
-            let _ = client.handshake();
+            drop(client.handshake());
             let c = client.pop().unwrap_or_default();
             if !c.is_empty()
                 && let Err(e) = server.feed(&c)
             {
                 return e;
             }
-            let _ = server.handshake();
+            drop(server.handshake());
             let s = server.pop().unwrap_or_default();
             if !s.is_empty()
                 && let Err(e) = client.feed(&s)
@@ -3622,10 +3629,10 @@ mod tests {
         // the ServerHello's key exchange, and feed it to the strict one.
         let strict_cfg = client_cfg(&[PskDheKe], Some(session.clone()));
         let mut strict = Connection::client(&strict_cfg).unwrap();
-        let _ = strict.handshake();
+        drop(strict.handshake());
         let _ch = strict.pop().unwrap();
         let mut lax = Connection::client(&client_cfg(&[PskKe, PskDheKe], Some(session))).unwrap();
-        let _ = lax.handshake();
+        drop(lax.handshake());
         let ch = lax.pop().unwrap();
         let mut server = Connection::server(&server_cfg).unwrap();
         server.feed(&ch).unwrap();
@@ -3673,7 +3680,7 @@ mod tests {
         none.extensions
             .retain(|(t, _)| *t != ExtensionType::PRE_SHARED_KEY);
         let mut client = Connection::client(&client_cfg(&[PskKe, PskDheKe], None)).unwrap();
-        let _ = client.handshake();
+        drop(client.handshake());
         let _ = client.pop().unwrap();
         assert!(matches!(
             client.feed(&record(&none)),
@@ -3681,7 +3688,7 @@ mod tests {
         ));
         // A selected_identity past the offered list: illegal_parameter.
         let mut out_of_range = sh.clone();
-        for (t, body) in out_of_range.extensions.iter_mut() {
+        for (t, body) in &mut out_of_range.extensions {
             if *t == ExtensionType::PRE_SHARED_KEY {
                 *body = alloc::vec![0x00, 0x07];
             }
@@ -3977,7 +3984,7 @@ mod tests {
     fn pinned_tls13_server_rejects_tls12_client() {
         let mut client = Connection::client(&tls12_client_cfg()).unwrap();
         let mut server = Connection::server(&tls13_server_cfg(false)).unwrap();
-        let _ = client.handshake();
+        drop(client.handshake());
         let ch = client.pop().unwrap();
         assert!(!ch.is_empty());
         // The pinned 1.3 engine cannot negotiate the 1.2-only ClientHello: it
@@ -3994,7 +4001,7 @@ mod tests {
     fn auto_server_resolves_on_fragmented_client_hello() {
         let mut client = Connection::client(&tls12_client_cfg()).unwrap();
         let mut server = Connection::server(&auto_server_cfg()).unwrap();
-        let _ = client.handshake();
+        drop(client.handshake());
         let ch = client.pop().unwrap();
         assert!(ch.len() > 8);
         // Feed all but the last byte one at a time: must never resolve early.
@@ -4040,7 +4047,7 @@ mod tests {
     fn auto_server_resolves_a_client_hello_in_one_byte_records_fed_bytewise() {
         let mut client = Connection::client(&tls13_client_cfg(None)).unwrap();
         let mut server = Connection::server(&auto_server_cfg()).unwrap();
-        let _ = client.handshake();
+        drop(client.handshake());
         let ch = client.pop().unwrap();
         let wire = refragment_handshake_record(&ch, 1);
         assert!(wire.len() > 6 * 1000, "a fragmented CH of >1,000 records");
@@ -4067,7 +4074,7 @@ mod tests {
     fn auto_server_rejects_zero_length_handshake_fragment() {
         let mut client = Connection::client(&tls13_client_cfg(None)).unwrap();
         let mut server = Connection::server(&auto_server_cfg()).unwrap();
-        let _ = client.handshake();
+        drop(client.handshake());
         let ch = client.pop().unwrap();
         let mut wire = alloc::vec![22u8, 0x03, 0x01, 0x00, 0x00];
         wire.extend_from_slice(&ch);
@@ -4315,9 +4322,9 @@ mod tests {
         let cfg = resuming(session_from(&server13_0rtt));
         let mut client = Connection::client(&cfg).unwrap();
         let mut server = Connection::server(&tls12_server_cfg()).unwrap();
-        let _ = client.handshake();
+        drop(client.handshake());
         server.feed(&client.pop().unwrap()).unwrap();
-        let _ = server.handshake();
+        drop(server.handshake());
         assert!(matches!(
             client.feed(&server.pop().unwrap()),
             Err(Error::UnsupportedVersion)
@@ -4347,7 +4354,7 @@ mod tests {
         // negotiate. Drive a bounded loop and require that a feed fails.
         let mut errored = false;
         for _ in 0..16 {
-            let _ = client.handshake();
+            drop(client.handshake());
             let c = client.pop().unwrap_or_default();
             if !c.is_empty() && server.feed(&c).is_err() {
                 errored = true;
@@ -4379,7 +4386,7 @@ mod tests {
         // it negotiates 1.2 and sets the sentinel.
         let mut server = Connection::server(&auto_server_cfg()).unwrap();
         let mut stripped = Connection::client(&tls12_client_cfg()).unwrap();
-        let _ = stripped.handshake();
+        drop(stripped.handshake());
         let ch12 = stripped.pop().unwrap();
         server.feed(&ch12).unwrap();
         let sh_flight = server.pop().unwrap();
@@ -4388,7 +4395,7 @@ mod tests {
         // A real auto client (which offered 1.3) must treat the sentinel-bearing
         // 1.2 ServerHello as a downgrade attack and abort.
         let mut client = Connection::client(&auto_client_cfg()).unwrap();
-        let _ = client.pop(); // drain our ClientHello
+        drop(client.pop()); // drain our ClientHello
         assert!(matches!(
             client.feed(&sh_flight),
             Err(Error::IllegalParameter)
@@ -5140,6 +5147,10 @@ mod tests {
             fn schemes(&self) -> Vec<u16> {
                 alloc::vec![ECDSA_SECP256R1_SHA256]
             }
+            #[expect(
+                clippy::unwrap_in_result,
+                reason = "A failing local socket pair indicates a fixture failure rather than a signature verdict"
+            )]
             fn start_sign(&self, _scheme: u16, message: &[u8]) -> Result<Box<dyn SignOp>, Error> {
                 use std::io::Write;
                 let (near, mut far) = UnixStream::pair().unwrap();
@@ -5156,6 +5167,10 @@ mod tests {
             }
         }
         impl SignOp for DeviceOp {
+            #[expect(
+                clippy::unwrap_in_result,
+                reason = "Failure of the fixture signer to produce a signature must fail the test"
+            )]
             fn resume(&mut self) -> Result<SignProgress, Error> {
                 if !self.polled {
                     // First step: not ready yet - make the caller wait.
@@ -5300,7 +5315,7 @@ mod tests {
         // The version-spanning server never even resolves an engine: it must
         // report neither completion nor progress.
         let mut auto = Connection::server(&auto_server_cfg()).unwrap();
-        let _ = auto.feed(CLOSE_NOTIFY);
+        drop(auto.feed(CLOSE_NOTIFY));
         assert!(!auto.is_handshake_complete());
         assert!(auto.send(b"secret").is_err());
     }
@@ -5312,7 +5327,7 @@ mod tests {
         const CLOSE_NOTIFY: &[u8] = &[21, 0x03, 0x03, 0, 2, 1, 0];
         let mut client = Connection::client(&tls12_client_cfg()).unwrap();
         let mut server = Connection::server(&tls12_server_cfg()).unwrap();
-        let _ = client.handshake();
+        drop(client.handshake());
         let ch = client.pop().unwrap();
         server.feed(&ch).unwrap();
         let flight = server.pop().unwrap();

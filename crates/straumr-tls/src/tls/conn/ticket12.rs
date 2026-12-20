@@ -137,18 +137,22 @@ impl Ticket12Plaintext {
             .as_deref()
             .filter(|l| l.len() <= Self::MAX_CLIENT_LEAF_LEN);
         let mut out =
-            Vec::with_capacity(MIN_PLAIN_LEN + alpn.len() + 2 + leaf.map_or(0, |l| l.len()));
+            Vec::with_capacity(MIN_PLAIN_LEN + alpn.len() + 2 + leaf.map_or(0, <[u8]>::len));
         out.push(TICKET12_FORMAT);
         out.extend_from_slice(&self.cipher_suite.to_be_bytes());
         out.extend_from_slice(&self.master_secret);
         out.extend_from_slice(&self.creation_time.to_be_bytes());
         out.push(if self.ems_used { 1 } else { 0 });
-        out.push(alpn.len() as u8);
+        out.push(u8::try_from(alpn.len()).expect("negotiated ALPN is at most 255 bytes"));
         out.extend_from_slice(alpn);
         match leaf {
             Some(l) => {
                 out.push(1);
-                out.extend_from_slice(&(l.len() as u16).to_be_bytes());
+                out.extend_from_slice(
+                    &u16::try_from(l.len())
+                        .expect("oversized client leaves are omitted")
+                        .to_be_bytes(),
+                );
                 out.extend_from_slice(l);
             }
             None => out.push(0),

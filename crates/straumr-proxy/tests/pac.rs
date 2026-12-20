@@ -9,7 +9,7 @@ const EVIL: &str = "http://evil.example/";
 const GOOD: &str = "http://good.example/";
 
 fn ask(script: &PacScript, url: &str) -> straumr_proxy::Result<String> {
-    script.find_proxy(&Target::parse(url).unwrap())
+    script.find_proxy(&Target::parse(url)?)
 }
 fn script(text: &str) -> PacScript {
     PacScript::new(text, Duration::from_secs(5)).unwrap()

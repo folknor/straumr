@@ -5,8 +5,8 @@ fn quality(s: &str) -> Option<u16> {
     if f.len() > 3 || !f.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let n =
-        f.bytes().fold(0u16, |v, b| v * 10 + u16::from(b - b'0')) * 10u16.pow(3 - f.len() as u32);
+    let n = f.bytes().fold(0u16, |v, b| v * 10 + u16::from(b - b'0'))
+        * 10u16.pow(3 - u32::try_from(f.len()).expect("quality fraction has at most three digits"));
     match whole {
         "1" if n == 0 => Some(1000),
         "0" => Some(n),
@@ -33,10 +33,10 @@ pub fn score(h: &RequestHead<'_>, name: &str) -> u16 {
                     .unwrap_or(0),
             };
             if coding.eq_ignore_ascii_case(name) {
-                exact = Some(exact.unwrap_or(1000u16).min(q))
+                exact = Some(exact.unwrap_or(1000u16).min(q));
             }
             if coding == "*" {
-                wildcard = Some(wildcard.unwrap_or(1000u16).min(q))
+                wildcard = Some(wildcard.unwrap_or(1000u16).min(q));
             }
         }
     }

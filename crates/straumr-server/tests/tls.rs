@@ -111,6 +111,10 @@ fn switch(req: &web::Request) -> Response {
     )
 }
 
+#[expect(
+    clippy::unwrap_in_result,
+    reason = "A failed echo or close handshake must fail the TLS upgrade fixture"
+)]
 fn echo_blocking(up: web::Upgraded<web::blocking::Stream>) -> io::Result<()> {
     assert!(up.info.tls.is_some());
     let mut ws = straumr_ws::blocking::WebSocket::from_upgraded(
@@ -241,6 +245,10 @@ fn tcp(addr: SocketAddr) -> TcpStream {
     socket
 }
 
+#[expect(
+    clippy::unwrap_in_result,
+    reason = "Invalid fixture configuration must fail independently of the transport result"
+)]
 fn connect(addr: SocketAddr, config: ConfigBuilder) -> io::Result<TlsStream<TcpStream>> {
     TlsStream::new(tcp(addr), Connection::client(&config.build()).unwrap())
 }
@@ -324,15 +332,15 @@ fn stalled_dripping_and_garbage_handshakes() {
         let mut plain = tcp(server.addr);
         plain.write_all(GET).unwrap();
         let mut garbage = tcp(server.addr);
-        let _ = garbage.write_all(&[b'G'; 20000]);
+        drop(garbage.write_all(&[b'G'; 20000]));
         let mut reply = Vec::new();
-        let _ = garbage.read_to_end(&mut reply);
+        drop(garbage.read_to_end(&mut reply));
         assert!(!reply.starts_with(b"HTTP"));
         // All of them are still pending, and nobody else waits for that.
         ask(&mut connect(server.addr, trust(&id)).unwrap());
         assert!(start.elapsed() < budget, "{kind:?}");
         for peer in [&mut silent, &mut partial, &mut plain, &mut dripping] {
-            let _ = peer.read(&mut [0; 64]);
+            drop(peer.read(&mut [0; 64]));
             assert!(start.elapsed() >= budget - Duration::from_millis(50));
             assert!(
                 start.elapsed() < budget + Duration::from_millis(500),
@@ -413,7 +421,7 @@ fn shutdown_ends_handshakes_and_says_goodbye_to_idle_peers() {
             assert!(peer.connection().received_close_notify());
         }
         server.ended();
-        let _ = partial.read(&mut [0; 8]);
+        drop(partial.read(&mut [0; 8]));
     }
 }
 
@@ -512,7 +520,7 @@ fn truncated_upload_and_disconnects() {
         }
         assert_eq!(seen.recv_timeout(TIME).unwrap(), "waited false");
         let mut out = Vec::new();
-        let _ = s.read_to_end(&mut out);
+        drop(s.read_to_end(&mut out));
         assert!(out.is_empty());
     }
 
@@ -608,7 +616,7 @@ fn websocket_over_a_blocking_stream() {
     let peer = thread::spawn(move || {
         let stream = acceptor.accept(listener.accept().unwrap().0, TIME).unwrap();
         let info = ContextInfo {
-            tls: Some(stream.info().clone()),
+            tls: Some(std::sync::Arc::<_>::clone(stream.info())),
             ..ContextInfo::default()
         };
         let up = web::serve_connection(stream, &app(), web::Config::default(), info)
@@ -671,7 +679,7 @@ fn openssl_s_client() {
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            let _ = child.stdin.take().unwrap().write_all(input);
+            drop(child.stdin.take().unwrap().write_all(input));
             let out = child.wait_with_output().unwrap();
             let text = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
             (out.status.success(), text)

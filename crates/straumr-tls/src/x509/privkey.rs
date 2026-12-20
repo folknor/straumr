@@ -108,6 +108,10 @@ impl AnyPrivateKey {
     /// yields [`Error::UnsupportedAlgorithm`]. A wrong password (or otherwise
     /// undecryptable blob) yields [`Error::Malformed`]. An algorithm this crate
     /// does not support yields [`Error::UnsupportedAlgorithm`].
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "The public parser takes its options by value like the PEM entry point"
+    )]
     pub fn from_pkcs8_der(der: &[u8], opts: Pkcs8ReadOptions) -> Result<Self, Error> {
         // The decrypted PrivateKeyInfo is secret: keep it in a wiped buffer
         // for the per-type parser and let nothing of it outlive this call.

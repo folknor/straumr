@@ -287,7 +287,9 @@ impl ProxyConnector {
         let mut last = Error::Timeout;
         for route in routes {
             let now = self.clock.now();
-            let share = now + end.saturating_duration_since(now) / left.max(1) as u32;
+            let share = now
+                + end.saturating_duration_since(now)
+                    / u32::try_from(left.max(1)).unwrap_or(u32::MAX);
             left -= 1;
             let error = match &route {
                 Route::Direct => {
@@ -388,7 +390,8 @@ impl ProxyConnector {
                     if !silent || seen.answered.load(Relaxed) {
                         // A refusal is worth more than the silence after it.
                         let refusal = seen.refusal.into_inner();
-                        let error = match refusal.unwrap_or_else(|e| e.into_inner()) {
+                        let error = match refusal.unwrap_or_else(std::sync::PoisonError::into_inner)
+                        {
                             Some(refusal) if silent => refusal,
                             _ => e,
                         };
@@ -404,7 +407,11 @@ impl ProxyConnector {
         Err(last)
     }
     fn down(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
-        let mut down = self.shared.down.lock().unwrap_or_else(|e| e.into_inner());
+        let mut down = self
+            .shared
+            .down
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = self.clock.now();
         down.retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(300));
         down
@@ -487,7 +494,10 @@ impl ProxyConnector {
                 // Network or host unreachable, refused, or expired. Version 4
                 // has one code for everything, which says too little.
                 Err(Error::Socks(code @ 3..=6)) if left > 0 => {
-                    let mut refusal = seen.refusal.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut refusal = seen
+                        .refusal
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     refusal.get_or_insert(Error::Socks(code));
                 }
                 result => return result,
@@ -514,7 +524,7 @@ impl ProxyConnector {
         let offer: &[&[u8]] = &[straumr_tls::ALPN_HTTP_11];
         let socket = Heard {
             socket,
-            heard: seen.answered.clone(),
+            heard: std::sync::Arc::<_>::clone(&seen.answered),
         };
         let tls = self.proxy_tls.connect(socket, &host, offer);
         match tls.await {

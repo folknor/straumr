@@ -70,7 +70,7 @@ async fn tokio_echo(mut ws: ws::WebSocket<tokio::net::TcpStream>) {
             break;
         }
     }
-    let _ = ws.finish().await;
+    drop(ws.finish().await);
 }
 
 async fn tokio_server(port: u16) -> Result<()> {

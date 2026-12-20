@@ -33,7 +33,7 @@ fn public_key(group: &Fields) -> BoxedEcdsaPublicKey {
 }
 
 fn verify(pk: &BoxedEcdsaPublicKey, sha: &str, msg: &[u8], sig: &BoxedEcdsaSignature) -> Outcome {
-    outcome_of(match sha {
+    outcome_of(&match sha {
         "SHA-256" => pk.verify::<Sha256>(msg, sig),
         "SHA-384" => pk.verify::<Sha384>(msg, sig),
         "SHA-512" => pk.verify::<Sha512>(msg, sig),

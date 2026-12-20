@@ -24,7 +24,8 @@ fn closes(out: &[u8]) -> bool {
 #[test]
 fn test_server_set_keep_alive_false_before_respond_closes_after_it() {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n\r\n");
+    let _feed_result =
+        conn.feed(b"GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n\r\n");
     at_request_end(&mut conn);
     assert!(conn.keep_alive());
     conn.set_keep_alive(false);
@@ -40,7 +41,8 @@ fn test_server_set_keep_alive_false_before_respond_closes_after_it() {
 #[test]
 fn test_server_set_keep_alive_false_mid_stream_ends_after_the_response() {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\nGET /next HTTP/1.1\r\nHost: a\r\n\r\n");
+    let _feed_result =
+        conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\nGET /next HTTP/1.1\r\nHost: a\r\n\r\n");
     at_request_end(&mut conn);
     let mut out = Vec::new();
     conn.respond(&Response::new(200).chunked(), &mut out)
@@ -58,14 +60,14 @@ fn test_server_set_keep_alive_false_mid_stream_ends_after_the_response() {
 fn test_server_set_keep_alive_applies_early_and_cannot_force_open() {
     let mut conn = ServerConn::new();
     conn.set_keep_alive(false);
-    let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     at_request_end(&mut conn);
     let mut out = Vec::new();
     conn.respond(&Response::new(204), &mut out).unwrap();
     assert!(closes(&out));
 
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+    let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
     at_request_end(&mut conn);
     conn.set_keep_alive(true);
     assert!(!conn.keep_alive());
@@ -80,7 +82,7 @@ fn test_server_set_keep_alive_applies_early_and_cannot_force_open() {
 #[test]
 fn test_server_requests_served_counts_completed_responses() {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(
+    let _feed_result = conn.feed(
         b"GET /1 HTTP/1.1\r\nHost: a\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\n\r\nGET /3 HTTP/1.1\r\n\r\n",
     );
     let mut out = Vec::new();
@@ -100,7 +102,7 @@ fn test_server_requests_served_counts_completed_responses() {
     assert_eq!(conn.requests_served(), 3);
     // Interim responses are not completed responses.
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     at_request_end(&mut conn);
     conn.send_informational(&Response::new(103), &mut out)
         .unwrap();
@@ -113,15 +115,15 @@ fn test_server_progress_follows_each_phase() {
     let mut conn = ServerConn::new();
     let mut out = Vec::new();
     assert_eq!(conn.progress(), Progress::Idle);
-    let _ = conn.feed(b"POST / HTTP/1.1\r\n");
+    let _feed_result = conn.feed(b"POST / HTTP/1.1\r\n");
     assert!(matches!(conn.poll().unwrap(), ServerEvent::NeedInput));
     assert_eq!(conn.progress(), Progress::Head);
-    let _ = conn.feed(b"Host: a\r\nContent-Length: 4\r\n\r\nab");
+    let _feed_result = conn.feed(b"Host: a\r\nContent-Length: 4\r\n\r\nab");
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Request(_)));
     assert_eq!(conn.progress(), Progress::Body);
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Body(_)));
     assert_eq!(conn.progress(), Progress::Body);
-    let _ = conn.feed(b"cd");
+    let _feed_result = conn.feed(b"cd");
     at_request_end(&mut conn);
     assert_eq!(conn.progress(), Progress::AwaitingResponse);
     assert!(matches!(
@@ -137,20 +139,21 @@ fn test_server_progress_follows_each_phase() {
     assert!(matches!(conn.poll().unwrap(), ServerEvent::NeedInput));
     assert_eq!(conn.progress(), Progress::Idle);
     // An early answer with unread body bytes ends the connection.
-    let _ = conn.feed(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\n");
+    let _feed_result = conn.feed(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\n");
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Request(_)));
     conn.respond(&Response::new(413), &mut out).unwrap();
     assert_eq!(conn.progress(), Progress::Closed);
     // After a parse error one answer is still expected, then it is over.
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"GET / HTTP/1.1\r\n\r\n");
+    let _feed_result = conn.feed(b"GET / HTTP/1.1\r\n\r\n");
     assert!(conn.poll().is_err());
     assert_eq!(conn.progress(), Progress::AwaitingResponse);
     conn.respond(&Response::new(400), &mut out).unwrap();
     assert_eq!(conn.progress(), Progress::Closed);
     // An upgrade.
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: ws\r\n\r\n");
+    let _feed_result =
+        conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: ws\r\n\r\n");
     at_request_end(&mut conn);
     conn.respond(&Response::switching_protocols("ws"), &mut out)
         .unwrap();
@@ -187,7 +190,7 @@ fn test_server_progress_answered_at_request_event_stays_idle() {
         ),
     ] {
         let mut conn = ServerConn::new();
-        let _ = conn.feed(request);
+        let _feed_result = conn.feed(request);
         assert!(matches!(conn.poll().unwrap(), ServerEvent::Request(_)));
         conn.respond(&response, &mut out).unwrap();
         assert_eq!(
@@ -200,7 +203,7 @@ fn test_server_progress_answered_at_request_event_stays_idle() {
         assert_eq!(conn.progress(), expected);
         if expected == Progress::Idle {
             assert!(matches!(conn.poll().unwrap(), ServerEvent::NeedInput));
-            let _ = conn.feed(b"GET /next HTTP/1.1\r\nHost: a\r\n\r\n");
+            let _feed_result = conn.feed(b"GET /next HTTP/1.1\r\nHost: a\r\n\r\n");
             assert!(matches!(conn.poll().unwrap(), ServerEvent::Request(_)));
         }
     }
@@ -213,7 +216,8 @@ fn test_server_respond_with_date_and_caller_date_wins() {
     let date = *cache.update(1_000_000_000);
     assert_eq!(date, HttpDate::from_unix_seconds(1_000_000_000));
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    let _feed_result =
+        conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n");
     at_request_end(&mut conn);
     let mut out = Vec::new();
     conn.respond_with_date(&Response::new(204), &date, &mut out)
@@ -271,7 +275,7 @@ fn test_has_unknown_expectation_reported_never_frames() {
         ),
     ] {
         let mut conn = ServerConn::new();
-        let _ = conn.feed(input);
+        let _feed_result = conn.feed(input);
         let ServerEvent::Request(req) = conn.poll().unwrap() else {
             panic!()
         };
@@ -289,7 +293,7 @@ fn test_has_unknown_expectation_reported_never_frames() {
 fn test_upgrade_protocols_omit_h2c_and_need_an_upgrade() {
     let protocols = |input: &[u8]| -> Vec<Vec<u8>> {
         let mut conn = ServerConn::new();
-        let _ = conn.feed(input);
+        let _feed_result = conn.feed(input);
         let ServerEvent::Request(req) = conn.poll().unwrap() else {
             panic!()
         };
@@ -323,7 +327,7 @@ fn test_reserved_names_0_4_are_refused_in_any_case() {
     for name in ["trailer", "keep-alive", "proxy-connection", "te"] {
         for spelled in [name.to_string(), name.to_ascii_uppercase()] {
             let mut conn = ServerConn::new();
-            let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+            let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
             at_request_end(&mut conn);
             let mut out = Vec::new();
             assert_eq!(
@@ -378,7 +382,7 @@ fn test_field_line_refused_before_the_line_completes() {
     let mut conn = ServerConn::with_limits(limits);
     let mut partial = b"GET / HTTP/1.1\r\nHost: a\r\nX: ".to_vec();
     partial.extend(std::iter::repeat_n(b'v', 100));
-    let _ = conn.feed(&partial);
+    let _feed_result = conn.feed(&partial);
     assert_eq!(conn.poll().unwrap_err(), HttpError::FieldLineTooLong);
 }
 

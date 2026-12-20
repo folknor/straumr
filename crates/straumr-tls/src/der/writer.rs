@@ -6,18 +6,18 @@ use alloc::vec::Vec;
 /// Encodes a definite-form DER length.
 fn encode_length(len: usize, out: &mut Vec<u8>) {
     if len < 0x80 {
-        out.push(len as u8);
+        out.push(u8::try_from(len).expect("short DER length is below 128"));
         return;
     }
     let mut bytes = [0u8; core::mem::size_of::<usize>()];
     let mut n = 0;
     let mut l = len;
     while l > 0 {
-        bytes[n] = (l & 0xff) as u8;
+        bytes[n] = l.to_le_bytes()[0];
         l >>= 8;
         n += 1;
     }
-    out.push(0x80 | n as u8);
+    out.push(0x80 | u8::try_from(n).expect("length octets fit a usize"));
     for i in (0..n).rev() {
         out.push(bytes[i]);
     }

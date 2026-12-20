@@ -109,7 +109,7 @@ fn plain_handlers_layers_and_errors() {
 
     // An upload larger than any buffer, after a Continue, on one connection.
     let mut peer = server.connect();
-    let data: Vec<u8> = (0..90_000u32).map(|n| n as u8).collect();
+    let data: Vec<u8> = (0..90_000u32).map(|n| n.to_le_bytes()[0]).collect();
     for _ in 0..2 {
         peer.write_all(b"POST /echo HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 90000\r\n\r\n")
             .unwrap();
@@ -250,7 +250,7 @@ fn drain_ends_on_time() {
     let gate = std::sync::Mutex::new(gate);
     app.blocking_route("GET", "/stuck", 0, move |_| {
         entered.send(()).unwrap();
-        let _ = gate.lock().unwrap().recv();
+        let _lock_result = gate.lock().unwrap().recv();
         Response::new(204)
     });
     app.blocking_route("POST", "/", 10, |req| {
@@ -325,7 +325,7 @@ fn slow_clients() {
         assert!(head(&mut peer).starts_with("HTTP/1.1 408"));
         assert!(start.elapsed() >= SHORT && start.elapsed() < SHORT * 5);
         drop(peer);
-        let _ = drip.join();
+        drop(drip.join());
     }
     assert_eq!(reads.recv().unwrap(), Some(ErrorKind::TimedOut));
 
@@ -636,7 +636,7 @@ fn foreign_upgrades_and_abort() {
 fn parked(subscribers: std::sync::Arc<std::sync::Mutex<Vec<Notify>>>) -> App {
     let mut app = App::default();
     app.blocking_route("GET", "/ws", 0, move |req| {
-        let subscribers = subscribers.clone();
+        let subscribers = std::sync::Arc::<_>::clone(&subscribers);
         let h = req.head.view();
         let Ok(ws) = ServerHandshake::from_request(h.method_str(), h.target(), h.headers()) else {
             return Response::new(400).into();

@@ -312,7 +312,7 @@ impl Reader {
             let have = have + take;
             let seq = carry.get(..have).unwrap_or(&[]);
             if have < width {
-                *carry_len = have as u8;
+                *carry_len = u8::try_from(have).map_err(|_| WsError::InvalidUtf8)?;
                 return match core::str::from_utf8(seq) {
                     Err(e) if e.error_len().is_none() && !complete => Ok(()),
                     _ => Err(WsError::InvalidUtf8),
@@ -335,7 +335,7 @@ impl Reader {
             if let Some(dst) = carry.get_mut(..cut) {
                 dst.copy_from_slice(tail);
             }
-            *carry_len = cut as u8;
+            *carry_len = u8::try_from(cut).map_err(|_| WsError::InvalidUtf8)?;
         } else if complete && *carry_len > 0 {
             return Err(WsError::InvalidUtf8);
         }
@@ -689,7 +689,7 @@ impl Writer {
         let mask_bit = if key.is_some() { 0x80 } else { 0 };
         let mut n = 2;
         if len < 126 {
-            header[1] = mask_bit | len as u8;
+            header[1] = mask_bit | u8::try_from(len).map_err(|_| WsError::FrameTooLarge)?;
         } else if let Ok(short) = u16::try_from(len) {
             header[1] = mask_bit | 126;
             header[2..4].copy_from_slice(&short.to_be_bytes());
@@ -1544,7 +1544,8 @@ fn poll_inner<'r>(
 
             if header.opcode.is_control() {
                 // At most 125 bytes: wait until the whole frame is here.
-                let len = header.payload_len as usize;
+                let len = usize::try_from(header.payload_len)
+                    .map_err(|_| writer.fail(WsError::FrameTooLarge))?;
                 if available < len {
                     if reader.eof {
                         return Err(writer.fail(WsError::UnexpectedEof));
@@ -1613,7 +1614,9 @@ fn poll_inner<'r>(
                 // The whole single-frame message is buffered: unmask it in
                 // place and hand out a slice of the input, no copy.
                 let start = reader.pos + header_len;
-                let end = start + header.payload_len as usize;
+                let len = usize::try_from(header.payload_len)
+                    .map_err(|_| writer.fail(WsError::FrameTooLarge))?;
+                let end = start + len;
                 reader.pos = end;
                 let payload = reader.input.get_mut(start..end).unwrap_or(&mut []);
                 if let Some(key) = header.mask {

@@ -43,7 +43,7 @@ thread_local! {
 /// Records an allocation (or growth) of `grown` bytes and a release of
 /// `shrunk` bytes, if this thread is measuring.
 fn record(new_allocation: bool, grown: usize, shrunk: usize) {
-    let _ = COUNTERS.try_with(|c| {
+    let _try_with_result = COUNTERS.try_with(|c| {
         if !c.measuring.get() {
             return;
         }
@@ -119,7 +119,7 @@ fn measure<T>(f: impl FnOnce() -> T) -> (T, Measured) {
 fn test_counter_sees_allocations_so_zero_is_not_vacuous() {
     let (v, m) = measure(|| {
         let mut conn = ServerConn::new();
-        let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+        let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
         let n = conn.poll().is_ok();
         (n, std::hint::black_box(Vec::<u8>::with_capacity(64)))
     });

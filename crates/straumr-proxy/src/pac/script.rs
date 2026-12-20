@@ -59,7 +59,10 @@ impl PacScript {
             return Err(Error::Pac("the script is too long"));
         }
         let text: Arc<str> = text.into();
-        let worker = Mutex::new(Worker::Running(start(text.clone(), timeout)?));
+        let worker = Mutex::new(Worker::Running(start(
+            std::sync::Arc::<_>::clone(&text),
+            timeout,
+        )?));
         Ok(Self {
             text,
             timeout,
@@ -69,12 +72,15 @@ impl PacScript {
     /// What the script answers, such as `PROXY a:1; DIRECT`. It sees no
     /// query or login, and only the origin of a secure URL.
     pub fn find_proxy(&self, target: &Target) -> Result<String> {
-        let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        let mut worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Worker::Stuck(until) = *worker {
             if Instant::now() < until {
                 return Err(Error::Pac("the script takes too long"));
             }
-            *worker = Worker::Running(start(self.text.clone(), self.timeout)?);
+            *worker = Worker::Running(start(std::sync::Arc::<_>::clone(&self.text), self.timeout)?);
         }
         let Worker::Running(tx) = &*worker else {
             return Err(Error::Pac("the script stopped"));
@@ -118,18 +124,18 @@ fn work(text: &str, timeout: Duration, ready: &Sender<Result<()>>, questions: &R
     let mut context = match load(text) {
         Ok(context) => context,
         Err(_) => {
-            let _ = ready.send(Err(Error::Pac("the script does not load")));
+            drop(ready.send(Err(Error::Pac("the script does not load"))));
             return;
         }
     };
-    let _ = ready.send(Ok(()));
+    drop(ready.send(Ok(())));
     while let Ok(q) = questions.recv() {
         arm(timeout);
         // What a script throws can quote the URL, so it is not passed on.
         let answer = ask(&mut context, &q.url, &q.host)
             .map_err(|_| Error::Pac("the script failed"))
             .and_then(|a| a.ok_or(Error::Pac("the script did not answer with text")));
-        let _ = q.reply.send(answer);
+        drop(q.reply.send(answer));
     }
 }
 fn entry(context: &mut Context) -> JsResult<JsFunction> {
@@ -432,7 +438,7 @@ fn resolve(host: &str) -> JsResult<Vec<IpAddr>> {
             let list = (name.as_str(), 0)
                 .to_socket_addrs()
                 .map_or_else(|_| Vec::new(), |l| l.map(|a| a.ip()).collect());
-            let _ = tx.send(list);
+            drop(tx.send(list));
         });
         let list = spawned
             .ok()
@@ -469,7 +475,10 @@ impl Cache {
             Source::Location(s) | Source::Text(s) => s,
         };
         let script = {
-            let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cache = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             cache.retain(|_, (at, loaded)| {
                 at.elapsed().as_secs()
                     < match loaded {
@@ -482,7 +491,7 @@ impl Cache {
                 cache.insert(key.into(), (Instant::now(), loaded));
             }
             match &cache[key].1 {
-                Loaded::Script(script) => script.clone(),
+                Loaded::Script(script) => std::sync::Arc::<_>::clone(script),
                 Loaded::Unreachable => return Ok(Pac::Unreachable),
                 Loaded::Failed(why) => return Err(Error::Pac(why)),
             }
@@ -538,11 +547,13 @@ fn fetch(location: &str, timeout: Duration) -> std::result::Result<Option<Vec<u8
         return Ok(Some(bytes));
     }
     let unreachable = Arc::new(Mutex::new(false));
-    let seen = unreachable.clone();
+    let seen = std::sync::Arc::<_>::clone(&unreachable);
     let connector = crate::ProxyConnector::new(Resolver::direct())
         .with_timeout(timeout)
         .on_failure(move |_, e| {
-            *seen.lock().unwrap_or_else(|e| e.into_inner()) = matches!(
+            *seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = matches!(
                 e,
                 Error::Dial(_) | Error::OriginDial(_) | Error::ProxyDial(_) | Error::Timeout
             );
@@ -560,7 +571,13 @@ fn fetch(location: &str, timeout: Duration) -> std::result::Result<Option<Vec<u8
     let request = Request::get(location).map_err(|_| "script location")?;
     let response = match client.send(request) {
         Ok(response) => response,
-        Err(_) if *unreachable.lock().unwrap_or_else(|e| e.into_inner()) => return Ok(None),
+        Err(_)
+            if *unreachable
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =>
+        {
+            return Ok(None);
+        }
         Err(_) => return Err("the script cannot be fetched"),
     };
     if response.status != straumr_http::StatusCode::OK {
@@ -578,7 +595,7 @@ mod tests {
 
     fn run(body: &str, url: &str) -> Result<String> {
         let text = format!("function FindProxyForURL(url, host) {{ {body} }}");
-        PacScript::new(&text, Duration::from_secs(5))?.find_proxy(&Target::parse(url).unwrap())
+        PacScript::new(&text, Duration::from_secs(5))?.find_proxy(&Target::parse(url)?)
     }
     #[test]
     fn functions() {

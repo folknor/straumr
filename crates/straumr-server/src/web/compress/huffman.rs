@@ -2,6 +2,11 @@
 //! Huffman code construction for the encoder: length-limited code lengths
 //! from symbol frequencies, and canonical codes from lengths.
 
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "DEFLATE Huffman symbol indices and code lengths fit their table widths"
+)]
+
 pub(crate) const MAX_SYMBOLS: usize = 288;
 
 pub(crate) fn lengths(freq: &[u32], limit: u32, lens: &mut [u8]) {
@@ -77,7 +82,7 @@ pub(crate) fn lengths(freq: &[u32], limit: u32, lens: &mut [u8]) {
     let full = 1u64 << limit;
     let mut kraft: u64 = len[..n].iter().map(|&l| 1u64 << (limit - l)).sum();
     while kraft > full {
-        for l in len[..n].iter_mut() {
+        for l in &mut len[..n] {
             if *l < limit {
                 kraft -= 1u64 << (limit - *l - 1);
                 *l += 1;

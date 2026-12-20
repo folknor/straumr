@@ -31,7 +31,7 @@ impl Drop for SocketFile {
     fn drop(&mut self) {
         // Someone else may have bound the path since.
         if identity(&self.path).ok() == Some(self.id) {
-            let _ = std::fs::remove_file(&self.path);
+            drop(std::fs::remove_file(&self.path));
         }
     }
 }

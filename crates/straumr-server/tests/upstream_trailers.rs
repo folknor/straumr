@@ -135,7 +135,7 @@ fn test_server_trailers_framing_fields_do_not_reframe_the_next_request() {
 fn test_server_trailers_response_at_trailers_event_keeps_alive() {
     let mut conn = ServerConn::new();
     conn.set_report_trailers(true);
-    let _ = conn.feed(&chunked_request(b"X: 1\r\n"));
+    let _feed_result = conn.feed(&chunked_request(b"X: 1\r\n"));
     let mut out = Vec::new();
     loop {
         match conn.poll().unwrap() {
@@ -325,7 +325,7 @@ fn test_server_trailers_dropped_for_http10_and_head_but_validated() {
 #[test]
 fn test_header_list_quoted_commas_do_not_split_elements() {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(
+    let _feed_result = conn.feed(
         b"GET / HTTP/1.1\r\nHost: a\r\nX-L: a=\"1,2\", b\r\nX-L: , c=\"q\\\",x\"\r\nX-L:\r\n\r\n",
     );
     let ServerEvent::Request(req) = conn.poll().unwrap() else {
@@ -354,7 +354,7 @@ fn test_transfer_encoding_quoted_parameter_still_refused() {
 
 fn streaming_server(request: &[u8]) -> (ServerConn, Vec<u8>) {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(request);
+    let _feed_result = conn.feed(request);
     while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     (conn, Vec::new())
 }

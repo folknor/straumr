@@ -51,10 +51,14 @@ pub(crate) mod test_util {
         let mut out = [0u8; N];
         let mut i = 0;
         while i < N {
-            let hi = (bytes[2 * i] as char).to_digit(16).expect("invalid hex") as u8;
-            let lo = (bytes[2 * i + 1] as char)
-                .to_digit(16)
-                .expect("invalid hex") as u8;
+            let hi =
+                u8::try_from((bytes[2 * i] as char).to_digit(16).expect("invalid hex")).unwrap();
+            let lo = u8::try_from(
+                (bytes[2 * i + 1] as char)
+                    .to_digit(16)
+                    .expect("invalid hex"),
+            )
+            .unwrap();
             out[i] = (hi << 4) | lo;
             i += 1;
         }
@@ -69,8 +73,10 @@ pub(crate) mod test_util {
         digits
             .chunks(2)
             .map(|pair| {
-                let hi = (pair[0] as char).to_digit(16).expect("invalid hex") as u8;
-                let lo = (pair[1] as char).to_digit(16).expect("invalid hex") as u8;
+                let hi =
+                    u8::try_from((pair[0] as char).to_digit(16).expect("invalid hex")).unwrap();
+                let lo =
+                    u8::try_from((pair[1] as char).to_digit(16).expect("invalid hex")).unwrap();
                 (hi << 4) | lo
             })
             .collect()

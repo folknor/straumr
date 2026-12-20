@@ -168,7 +168,7 @@ proptest! {
         cuts in proptest::collection::vec(any::<usize>(), 0..12),
     ) {
         let mut server = ServerConn::new();
-        let _ = server.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+        let _feed_result = server.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
         while !matches!(server.poll().unwrap(), ServerEvent::RequestEnd) {}
         let mut response = Response::new(status);
         for (n, v) in &headers {
@@ -628,7 +628,7 @@ proptest! {
         cuts in proptest::collection::vec(any::<usize>(), 0..12),
     ) {
         let mut server = ServerConn::new();
-        let _ = server.feed(b"GET / HTTP/1.1\r\nHost: a\r\nTE: trailers\r\n\r\n");
+        let _feed_result = server.feed(b"GET / HTTP/1.1\r\nHost: a\r\nTE: trailers\r\n\r\n");
         while !matches!(server.poll().unwrap(), ServerEvent::RequestEnd) {}
         let mut wire = Vec::new();
         server.respond(&Response::new(200).chunked(), &mut wire).unwrap();
@@ -656,7 +656,7 @@ proptest! {
         cuts in proptest::collection::vec(any::<usize>(), 0..12),
     ) {
         let mut server = ServerConn::new();
-        let _ = server.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+        let _feed_result = server.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
         while !matches!(server.poll().unwrap(), ServerEvent::RequestEnd) {}
         let mut wire = Vec::new();
         for (status, fields) in &interims {

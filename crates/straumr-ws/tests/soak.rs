@@ -82,7 +82,7 @@ impl Rng {
     /// Heavy-tailed sizes: mostly small, sometimes up to `max`.
     fn size(&mut self, max: u64) -> usize {
         let bits = self.below(18);
-        (self.next() % (1u64 << bits).min(max).max(1)) as usize
+        usize::try_from(self.next() % (1u64 << bits).min(max).max(1)).unwrap()
     }
 }
 
@@ -156,7 +156,7 @@ fn test_soak_memory_bounded_no_growth() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let base = CURRENT.load(Ordering::Relaxed);
     let mut pairs: Vec<Pair> = (0..pairs_n).map(|i| pair(i as u64)).collect();
-    let payload = vec![b'x'; MAX_MESSAGE as usize];
+    let payload = vec![b'x'; usize::try_from(MAX_MESSAGE).unwrap()];
     let started = Instant::now();
     let mut clock = 0u64;
     let mut samples: Vec<usize> = Vec::new();
@@ -166,20 +166,23 @@ fn test_soak_memory_bounded_no_growth() {
     // At most this many pairs can be busy at their peak at once (the rest
     // drain or idle); every busy pair holds at most two input buffers, two
     // messages, and two outputs with growth slack.
-    let per_busy =
-        2 * (INPUT + 2 * MAX_MESSAGE as usize + 2 * (MAX_OUTPUT as usize + 407) + 64 * 1024);
+    let per_busy = 2
+        * (INPUT
+            + 2 * usize::try_from(MAX_MESSAGE).unwrap()
+            + 2 * (usize::try_from(MAX_OUTPUT).unwrap() + 407)
+            + 64 * 1024);
     let inline = pairs_n * 2 * std::mem::size_of::<Connection>();
     while started.elapsed() < Duration::from_secs(secs) {
         for _ in 0..10_000 {
             steps += 1;
-            let i = rng.below(pairs_n as u64) as usize;
+            let i = usize::try_from(rng.below(pairs_n as u64)).unwrap();
             let p = &mut pairs[i];
             match rng.below(100) {
                 0..=39 => {
                     let n = rng.size(MAX_MESSAGE);
                     let text = rng.below(2) == 0;
                     let c = &mut p.client;
-                    let _ = if text {
+                    let _send_text_result = if text {
                         c.send_text(std::str::from_utf8(&payload[..n]).unwrap_or(""))
                     } else {
                         c.send_binary(&payload[..n])
@@ -187,10 +190,10 @@ fn test_soak_memory_bounded_no_growth() {
                 }
                 40..=49 => {
                     let n = rng.size(MAX_MESSAGE);
-                    let _ = p.server.send_binary(&payload[..n]);
+                    let _send_binary_result = p.server.send_binary(&payload[..n]);
                 }
                 50..=54 => {
-                    let _ = p.client.send_ping(b"soak");
+                    let _send_ping_result = p.client.send_ping(b"soak");
                 }
                 55..=79 => {
                     // Slow readers take a little; fast ones take it all.
@@ -204,11 +207,11 @@ fn test_soak_memory_bounded_no_growth() {
                 }
                 90..=94 => {
                     clock += rng.below(5_000);
-                    let _ = p.client.on_time(Millis(clock));
-                    let _ = p.server.on_time(Millis(clock));
+                    let _on_time_result = p.client.on_time(Millis(clock));
+                    let _on_time_result = p.server.on_time(Millis(clock));
                 }
                 95..=96 => {
-                    let _ = p.client.close(CloseCode::NORMAL, "soak");
+                    let _close_result = p.client.close(CloseCode::NORMAL, "soak");
                     deliver(&mut p.client, &mut p.server, usize::MAX);
                     deliver(&mut p.server, &mut p.client, usize::MAX);
                 }

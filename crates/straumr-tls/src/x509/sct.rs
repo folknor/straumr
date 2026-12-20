@@ -366,9 +366,9 @@ pub fn serialize_sct_list(scts: &[Sct]) -> Vec<u8> {
 fn push_u24_vec(out: &mut Vec<u8>, data: &[u8]) {
     let n = data.len();
     debug_assert!(n < (1 << 24), "opaque<1..2^24-1> body too long: {n}");
-    out.push((n >> 16) as u8);
-    out.push((n >> 8) as u8);
-    out.push(n as u8);
+    out.push(n.to_le_bytes()[2]);
+    out.push(n.to_le_bytes()[1]);
+    out.push(n.to_le_bytes()[0]);
     out.extend_from_slice(data);
 }
 
@@ -380,8 +380,8 @@ fn push_u24_vec(out: &mut Vec<u8>, data: &[u8]) {
 fn push_u16_vec(out: &mut Vec<u8>, data: &[u8]) {
     let n = data.len();
     debug_assert!(n < (1 << 16), "opaque<..2^16-1> body too long: {n}");
-    out.push((n >> 8) as u8);
-    out.push(n as u8);
+    out.push(n.to_le_bytes()[1]);
+    out.push(n.to_le_bytes()[0]);
     out.extend_from_slice(data);
 }
 

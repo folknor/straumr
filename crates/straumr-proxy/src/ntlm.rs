@@ -269,7 +269,11 @@ fn authenticate(c: &Client, challenge: &[u8], client: [u8; 8], now: u64) -> Resu
     let mut info = Vec::new();
     for (id, value) in &pairs {
         info.extend_from_slice(&id.to_le_bytes());
-        info.extend_from_slice(&(value.len() as u16).to_le_bytes());
+        info.extend_from_slice(
+            &u16::try_from(value.len())
+                .map_err(|_| Error::Protocol("NTLM AV pair length"))?
+                .to_le_bytes(),
+        );
         info.extend_from_slice(value);
     }
     info.extend_from_slice(&[0; 4]);
@@ -309,17 +313,25 @@ fn authenticate(c: &Client, challenge: &[u8], client: [u8; 8], now: u64) -> Resu
         at += p.len();
     }
     let field = |m: &mut Vec<u8>, i: usize| {
-        let len = payload[i].len() as u16;
+        let len =
+            u16::try_from(payload[i].len()).expect("NTLM payload is bounded by the checked total");
         m.extend_from_slice(&len.to_le_bytes());
         m.extend_from_slice(&len.to_le_bytes());
-        m.extend_from_slice(&(offsets[i] as u32).to_le_bytes());
+        m.extend_from_slice(
+            &(u32::try_from(offsets[i]).expect("NTLM offsets are bounded by the checked total"))
+                .to_le_bytes(),
+        );
     };
     // LM, NT, domain, user, workstation, then no encrypted session key.
     for i in [3, 4, 0, 1, 2] {
         field(&mut m, i);
     }
     m.extend_from_slice(&[0, 0, 0, 0]);
-    m.extend_from_slice(&(total as u32).to_le_bytes());
+    m.extend_from_slice(
+        &u32::try_from(total)
+            .map_err(|_| Error::Protocol("NTLM challenge"))?
+            .to_le_bytes(),
+    );
     m.extend_from_slice(&flags.to_le_bytes());
     m.extend_from_slice(&OS_VERSION);
     m.extend_from_slice(&[0; 16]);

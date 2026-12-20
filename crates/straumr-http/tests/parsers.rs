@@ -24,11 +24,11 @@ fn engines(bytes: &[u8], split: usize) -> (usize, bool) {
 proptest! {
     #[test]
     fn frames_fields_and_fragmentation(payload in prop::collection::vec(any::<u8>(),0..1024), kind in 0u8..20, flags in any::<u8>(), stream in 0u32..4, split in 1usize..32) {
-        let mut bytes = (payload.len() as u32).to_be_bytes()[1..].to_vec();
+        let mut bytes = u32::try_from(payload.len()).unwrap().to_be_bytes()[1..].to_vec();
         bytes.extend([kind,flags]);
         bytes.extend(stream.to_be_bytes());
         bytes.extend(&payload);
-        let _ = frame::decode(&payload,16384);
+        let _decode_result = frame::decode(&payload,16384);
         if let Ok(frame::Decoded::Frame{len,..}) = frame::decode(&bytes,16384) {
             prop_assert_eq!(len,bytes.len());
         }
@@ -36,32 +36,32 @@ proptest! {
         frame::settings_frame(&[],16384,&mut wire).unwrap();
         wire.extend(bytes);
         prop_assert_eq!(engines(&wire,split),engines(&wire,wire.len()));
-        let _ = conn::PriorityParams::try_parse(&payload);
-        let _ = frame::Settings::from_payload(&payload);
+        let _try_parse_result = conn::PriorityParams::try_parse(&payload);
+        let _from_payload_result = frame::Settings::from_payload(&payload);
         let mut coded = Vec::new();
         let mut decoded = Vec::new();
-        let _ = hpack::huffman::decode(&payload,&mut decoded);
+        let _decode_result = hpack::huffman::decode(&payload,&mut decoded);
         decoded.clear();
         hpack::huffman::encode(&payload,&mut coded);
         hpack::huffman::decode(&coded,&mut decoded).unwrap();
         prop_assert_eq!(&payload,&decoded);
         let mut decoder = hpack::Decoder::new(256);
         let mut fields = hpack::HeaderList::new(512);
-        let _ = decoder.decode(&payload,&mut fields);
+        let _decode_result = decoder.decode(&payload,&mut fields);
         prop_assert!(decoder.table_size() <= 256);
         prop_assert!(fields.iter().map(|f|f.size()).sum::<usize>() <= 512);
         let mut chunks = h1::ChunkedDecoder::new(&h1::Limits::new());
-        let _ = chunks.decode(&payload,true);
+        let _decode_result = chunks.decode(&payload,true);
         let mut scratch = [h1::FieldSpan::default();64];
         let limits = h1::Limits::new();
-        let _ = h1::parse_request_head(&payload,&limits,&mut scratch);
-        let _ = h1::parse_response_head(&payload,&limits,h1::Method::Get,&mut scratch);
+        drop(h1::parse_request_head(&payload,&limits,&mut scratch));
+        drop(h1::parse_response_head(&payload,&limits,h1::Method::Get,&mut scratch));
     }
     #[cfg(feature = "high-level-client")]
     #[test]
     fn application_headers(text in "[ -~]{0,128}", n in any::<u64>()) {
         use straumr_http::{Request,HeaderMap,retry_after,resume};
-        let _ = Request::get(&text);
+        drop(Request::get(&text));
         let mut headers = HeaderMap::new();
         headers.insert("range",text.parse().unwrap());
         headers.insert("retry-after",text.parse().unwrap());

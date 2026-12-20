@@ -402,7 +402,8 @@ impl FrameHeader {
         let mut header = [0u8; MAX_HEADER_LEN];
         header[0] = b0;
         let at = if self.payload_len < 126 {
-            header[1] = mask_bit | self.payload_len as u8;
+            header[1] =
+                mask_bit | u8::try_from(self.payload_len).map_err(|_| WsError::FrameTooLarge)?;
             2
         } else if let Ok(n) = u16::try_from(self.payload_len) {
             header[1] = mask_bit | 126;
@@ -541,7 +542,7 @@ mod tests {
         let key = [0xde, 0xad, 0xbe, 0xef];
         for len in 0..40 {
             for offset in 0..9 {
-                let mut fast: Vec<u8> = (0..len as u8).collect();
+                let mut fast: Vec<u8> = (0..u8::try_from(len).unwrap()).collect();
                 let mut slow = fast.clone();
                 apply_mask(&mut fast, key, offset);
                 for (i, b) in slow.iter_mut().enumerate() {

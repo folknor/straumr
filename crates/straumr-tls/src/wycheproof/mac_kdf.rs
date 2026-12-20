@@ -17,7 +17,7 @@ fn hmac_case<D: Digest>(group: &Fields, case: &Fields) -> Outcome {
     let key = case.hex("key");
     let msg = case.hex("msg");
     let tag = case.hex("tag");
-    let tag_len = group.int("tagSize") as usize / 8;
+    let tag_len = usize::try_from(group.int("tagSize")).unwrap() / 8;
     let full = Hmac::<D>::mac(&key, &msg);
     let full = full.as_ref();
     let verified = bool::from(Hmac::<D>::new(&key).chain(&msg).verify(&tag));
@@ -67,7 +67,7 @@ hmac_tests! {
 /// `invalid` cases ask for more than `255 * HashLen`, which the fallible
 /// entry point refuses.
 fn hkdf_case<D: Digest>(case: &Fields) -> Outcome {
-    let mut out = vec![0u8; case.int("size") as usize];
+    let mut out = vec![0u8; usize::try_from(case.int("size")).unwrap()];
     let prk = hkdf_extract::<D>(&case.hex("salt"), &case.hex("ikm"));
     match try_hkdf_expand::<D>(&prk, &case.hex("info"), &mut out) {
         Ok(()) => check_eq(&out, &case.hex("okm"), "okm"),
@@ -98,7 +98,7 @@ fn pbkdf2_case<D: Digest>(case: &Fields) -> Outcome {
     let Ok(iterations) = u32::try_from(iterations) else {
         return Outcome::Rejected;
     };
-    let mut out = vec![0u8; case.int("dkLen") as usize];
+    let mut out = vec![0u8; usize::try_from(case.int("dkLen")).unwrap()];
     match try_pbkdf2::<D>(
         &case.hex("password"),
         &case.hex("salt"),
@@ -159,7 +159,7 @@ pbkdf2_tests! {
 fn pkcs7_pad(msg: &[u8]) -> Vec<u8> {
     let pad = 16 - msg.len() % 16;
     let mut out = msg.to_vec();
-    out.extend(std::iter::repeat_n(pad as u8, pad));
+    out.extend(std::iter::repeat_n(u8::try_from(pad).unwrap(), pad));
     out
 }
 

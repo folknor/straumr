@@ -90,7 +90,7 @@ fn echo_server(mut stream: TcpStream) -> Option<Got> {
         Err(e) => {
             let mut reply = Vec::new();
             e.write_response(&mut reply);
-            let _ = stream.write_all(&reply);
+            drop(stream.write_all(&reply));
             return None;
         }
     };
@@ -99,8 +99,9 @@ fn echo_server(mut stream: TcpStream) -> Option<Got> {
         .origin()
         .is_some_and(|o| o != "http://allowed.example")
     {
-        let _ = stream
-            .write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        drop(stream.write_all(
+            b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        ));
         return None;
     }
     let protocol = handshake.protocols().find(|p| *p == "echo");

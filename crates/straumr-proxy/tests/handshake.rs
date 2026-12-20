@@ -24,7 +24,7 @@ impl Script {
         }
     }
     fn rest(&self) -> &[u8] {
-        &self.reply.get_ref()[self.reply.position() as usize..]
+        &self.reply.get_ref()[usize::try_from(self.reply.position()).unwrap()..]
     }
     fn sent(&self) -> String {
         String::from_utf8_lossy(&self.written).into()
@@ -346,10 +346,14 @@ impl LoginProvider for Provider {
     }
     fn start(&self, scheme: LoginScheme, _: &Proxy) -> Result<Box<dyn Exchange>> {
         assert_eq!(scheme, LoginScheme::Ntlm);
-        Ok(Box::new(NtlmClient(self.0.clone(), 0)))
+        Ok(Box::new(NtlmClient(std::sync::Arc::<_>::clone(&self.0), 0)))
     }
 }
 impl Exchange for NtlmClient {
+    #[expect(
+        clippy::unwrap_in_result,
+        reason = "Poisoning the fake authentication transcript indicates a test failure"
+    )]
     fn step(&mut self, token: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
         self.0.0.lock().unwrap().push(token.map(Into::into));
         self.1 += 1;
@@ -362,7 +366,7 @@ fn ntlm(proxy: &str) -> (Handshake, Arc<Ntlm>) {
         &Proxy::parse(proxy).unwrap(),
         &Target::parse("https://o.x/").unwrap(),
         Limits::default(),
-        Some(Arc::new(Provider(seen.clone()))),
+        Some(Arc::new(Provider(std::sync::Arc::<_>::clone(&seen)))),
     );
     (handshake.unwrap(), seen)
 }
@@ -491,7 +495,7 @@ proptest! {
             Limits::default(),
             Some(Arc::new(Tokens)),
         ).unwrap();
-        let _ = drive(&mut Script::new(bytes), &mut handshake);
+        drop(drive(&mut Script::new(bytes), &mut handshake));
     }
 }
 
@@ -526,9 +530,9 @@ proptest! {
     #[test]
     fn routing_text_and_authorities(text in ".{0,128}") {
         use straumr_proxy::{Bypass,Dialect,parse_pac_result};
-        let _ = Proxy::parse(&text);
-        let _ = Target::parse(&text);
-        let _ = parse_pac_result(&text);
+        drop(Proxy::parse(&text));
+        drop(Target::parse(&text));
+        drop(parse_pac_result(&text));
         for dialect in [Dialect::NoProxy,Dialect::WinInet,Dialect::MacOs,Dialect::GSettings,Dialect::Kde,Dialect::KdeReversed] {
             let _ = Bypass::parse(&text,dialect).matches(&Target::parse("https://a.x/").unwrap());
         }

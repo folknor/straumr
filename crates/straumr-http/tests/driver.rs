@@ -37,10 +37,14 @@ fn server(f: impl FnOnce(TcpStream) + Send + 'static) -> (String, thread::JoinHa
     let url = format!("http://{}/", l.local_addr().unwrap());
     (url, thread::spawn(move || f(accept(&l))))
 }
+#[expect(
+    clippy::unwrap_in_result,
+    reason = "A malformed fixture request or a panicked peer must fail the test independently of the HTTP result"
+)]
 fn exchange(cfg: Config, serve: impl FnOnce(&mut TcpStream) + Send + 'static) -> Result<Vec<u8>> {
     let (url, t) = server(move |mut s| {
         head(&mut s);
-        serve(&mut s)
+        serve(&mut s);
     });
     let result = BlockingClient::new(cfg)
         .send(Request::get(&url).unwrap())
@@ -65,7 +69,7 @@ fn driver_hostile_framing() {
     ] {
         assert!(
             exchange(setup(), move |s| {
-                let _ = s.write_all(response.as_bytes());
+                drop(s.write_all(response.as_bytes()));
             })
             .is_err()
         );
@@ -99,7 +103,7 @@ fn driver_expect() {
             s.read_exact(&mut body).unwrap();
             assert_eq!(&body, b"test");
             s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-                .unwrap()
+                .unwrap();
         });
         let mut req = Request::new(Method::POST, &url)
             .unwrap()
@@ -112,7 +116,7 @@ fn driver_expect() {
         let r = c.send(req).unwrap();
         assert_eq!(r.status, if mode == 1 { 417 } else { 200 });
         r.bytes().unwrap();
-        t.join().unwrap()
+        t.join().unwrap();
     }
 }
 struct Never(AtomicUsize);
@@ -127,7 +131,7 @@ fn driver_deadlines() {
     let never = Arc::new(Never(AtomicUsize::new(0)));
     let c = BlockingClient::new(Config {
         protocol: Protocol::Http2,
-        connector: never.clone(),
+        connector: std::sync::Arc::<Never>::clone(&never),
         connect_timeout: T,
         ..setup()
     });
@@ -153,7 +157,7 @@ fn driver_deadlines() {
             |s| {
                 s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na")
                     .unwrap();
-                thread::sleep(T * 3)
+                thread::sleep(T * 3);
             }
         ),
         Err(Error::IdleTimeout)
@@ -193,7 +197,7 @@ fn driver_deadlines() {
 fn driver_bad_upload() {
     for length in [3, 5] {
         let (url, t) = server(|mut s| {
-            let _ = io::copy(&mut s, &mut io::sink());
+            drop(io::copy(&mut s, &mut io::sink()));
         });
         let r = Request::new(Method::PUT, &url)
             .unwrap()
@@ -202,7 +206,7 @@ fn driver_bad_upload() {
             BlockingClient::new(setup()).send(r),
             Err(Error::Upload)
         ));
-        t.join().unwrap()
+        t.join().unwrap();
     }
 }
 #[test]
@@ -213,7 +217,7 @@ fn driver_override_redirect() {
         assert!(!received.contains("cookie"));
         assert!(received.starts_with("get / "));
         s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-            .unwrap()
+            .unwrap();
     });
     let (from, t) = server(move |mut s| {
         let received = head(&mut s);
@@ -223,7 +227,7 @@ fn driver_override_redirect() {
             s,
             "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\n\r\n"
         )
-        .unwrap()
+        .unwrap();
     });
     let mut cfg = Config {
         redirects: Redirect::Follow(1),
@@ -251,7 +255,7 @@ fn driver_override_redirect() {
         "ok"
     );
     t.join().unwrap();
-    peer.join().unwrap()
+    peer.join().unwrap();
 }
 #[test]
 fn driver_policy() {
@@ -303,7 +307,7 @@ fn driver_policy() {
 }
 
 fn frame(kind: u8, flags: u8, id: u32, bytes: &[u8]) -> Vec<u8> {
-    let mut data = (bytes.len() as u32).to_be_bytes()[1..].to_vec();
+    let mut data = u32::try_from(bytes.len()).unwrap().to_be_bytes()[1..].to_vec();
     data.extend_from_slice(&[kind, flags]);
     data.extend_from_slice(&id.to_be_bytes());
     data.extend_from_slice(bytes);
@@ -326,9 +330,13 @@ fn h2_peer(f: impl FnOnce(&mut TcpStream) + Send + 'static) -> (String, thread::
         f(&mut s);
     })
 }
+#[expect(
+    clippy::unwrap_in_result,
+    reason = "A malformed fixture request or a panicked peer must fail the test independently of HTTP/2 handling"
+)]
 fn h2_result(data: Vec<u8>) -> Result<Vec<u8>> {
     let (url, t) = h2_peer(move |s| {
-        let _ = s.write_all(&data);
+        drop(s.write_all(&data));
     });
     let result = BlockingClient::new(Config {
         protocol: Protocol::Http2,
@@ -361,7 +369,7 @@ fn driver_h2_framing_floods_and_refusal() {
         frame(6, 0, 0, &[0; 8]).repeat(1100),
         [frame(1, 1, 1, &[0x88]), frame(9, 0, 1, &[]).repeat(40)].concat(),
     ] {
-        assert!(h2_result(bytes).is_err())
+        assert!(h2_result(bytes).is_err());
     }
 }
 #[test]
@@ -375,7 +383,7 @@ fn driver_h2_ping_timeout() {
                 break;
             }
         }
-        thread::sleep(T * 3)
+        thread::sleep(T * 3);
     });
     let c = BlockingClient::new(Config {
         protocol: Protocol::Http2,
@@ -387,7 +395,7 @@ fn driver_h2_ping_timeout() {
         c.send(Request::get(&url).unwrap()),
         Err(Error::PingTimeout)
     ));
-    t.join().unwrap()
+    t.join().unwrap();
 }
 #[test]
 fn driver_h2_expect_rejected_and_cancel() {
@@ -413,7 +421,7 @@ fn driver_h2_expect_rejected_and_cancel() {
     let response = c.send(r).unwrap();
     assert_eq!(response.status, 417);
     response.bytes().unwrap();
-    t.join().unwrap()
+    t.join().unwrap();
 }
 
 #[test]
@@ -430,7 +438,7 @@ fn driver_pool_expiry_and_unread_drop() {
             let mut s = accept(&l);
             head(&mut s);
             s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nb")
-                .unwrap()
+                .unwrap();
         });
         let c = BlockingClient::new(Config {
             pool_idle: T,
@@ -438,16 +446,16 @@ fn driver_pool_expiry_and_unread_drop() {
         });
         let r = c.send(Request::get(&url).unwrap()).unwrap();
         if unread {
-            drop(r)
+            drop(r);
         } else {
             assert_eq!(r.text().unwrap(), "a");
-            thread::sleep(T * 3)
+            thread::sleep(T * 3);
         }
         assert_eq!(
             c.send(Request::get(&url).unwrap()).unwrap().text().unwrap(),
             "b"
         );
-        t.join().unwrap()
+        t.join().unwrap();
     }
 }
 
@@ -471,7 +479,7 @@ fn driver_resume_rejects_unverified_responses() {
             .send(resume::download(&url, 3, "\"one\"").unwrap())
             .and_then(BlockingResponse::bytes);
         assert_eq!(result, Err(Error::Resume));
-        t.join().unwrap()
+        t.join().unwrap();
     }
 }
 
@@ -496,7 +504,7 @@ fn driver_manual_redirect_and_cross_origin_secrets() {
             )
             .unwrap();
         assert_eq!(r.status, 307);
-        t.join().unwrap()
+        t.join().unwrap();
     }
 }
 
@@ -510,7 +518,7 @@ fn driver_continue_exact_length_and_late_excess() {
     let (url, t) = server(|mut s| {
         let mut request = Vec::new();
         s.read_to_end(&mut request).unwrap();
-        assert!(!request.ends_with(b"abcd"))
+        assert!(!request.ends_with(b"abcd"));
     });
     let result = BlockingClient::new(setup()).send(
         Request::new(Method::PUT, &url)
@@ -518,7 +526,7 @@ fn driver_continue_exact_length_and_late_excess() {
             .body(Body::stream(reader, Some(4))),
     );
     assert!(matches!(result, Err(Error::Upload)));
-    t.join().unwrap()
+    t.join().unwrap();
 }
 
 #[test]
@@ -569,7 +577,7 @@ fn driver_auth_and_form() {
             .json::<bool>()
             .unwrap()
     );
-    t.join().unwrap()
+    t.join().unwrap();
 }
 
 #[test]
@@ -594,7 +602,7 @@ fn driver_redirect_errors_are_not_first_hop_refusals() {
 fn driver_loopback_is_direct_and_cannot_be_overridden_off_host() {
     let never = Arc::new(Never(AtomicUsize::new(0)));
     let c = BlockingClient::new(Config {
-        connector: never.clone(),
+        connector: std::sync::Arc::<Never>::clone(&never),
         https_or_loopback: true,
         addresses: [("localhost".into(), "192.0.2.1:80".parse().unwrap())].into(),
         ..setup()
@@ -632,7 +640,7 @@ fn driver_head_and_idle_are_separate() {
     assert_eq!(result.unwrap(), b"ok");
     let (url, t) = server(|mut s| {
         head(&mut s);
-        thread::sleep(T * 3)
+        thread::sleep(T * 3);
     });
     let mut req = Request::get(&url).unwrap();
     req.head_timeout = Some(T);
@@ -744,7 +752,7 @@ fn driver_cancellation_releases_dial_and_task_loss_wakes_body() {
         .unwrap();
     let never = Arc::new(Never(AtomicUsize::new(0)));
     let c = Client::tokio(Config {
-        connector: never.clone(),
+        connector: std::sync::Arc::<Never>::clone(&never),
         protocol: Protocol::Http2,
         max_connections_per_host: 1,
         ..setup()
@@ -785,7 +793,7 @@ fn early_success_preserves_status_and_reports_unsent_upload() {
                 s.write_all(b"HTTP/1.1 204 Empty\r\n\r\n").unwrap();
             }),
             Protocol::Http2 => h2_peer(|s| {
-                let _ = s.write_all(&[frame(1, 5, 1, &[0x89]), frame(3, 0, 1, &[0; 4])].concat());
+                drop(s.write_all(&[frame(1, 5, 1, &[0x89]), frame(3, 0, 1, &[0; 4])].concat()));
             }),
         };
         let mut request = Request::new(Method::PUT, &url)
@@ -809,7 +817,7 @@ fn early_success_preserves_status_and_reports_unsent_upload() {
 fn zero_length_and_mutated_resume_are_checked_before_dial() {
     let never = Arc::new(Never(AtomicUsize::new(0)));
     let c = BlockingClient::new(Config {
-        connector: never.clone(),
+        connector: std::sync::Arc::<Never>::clone(&never),
         ..setup()
     });
     let request = Request::new(Method::POST, "http://a/")
@@ -850,7 +858,7 @@ fn forwarding_checks_credentials_only_while_writing_the_head() {
     }
     impl Connector for Route {
         fn connect(&self, target: Target) -> Connect {
-            let login = Route(self.0.clone());
+            let login = Route(std::sync::Arc::<_>::clone(&self.0));
             Box::pin(async move {
                 let mut stream = Tcp.connect(target).await?;
                 stream.forward = Some(Box::new(login));
@@ -860,7 +868,7 @@ fn forwarding_checks_credentials_only_while_writing_the_head() {
     }
     let revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let c = BlockingClient::new(Config {
-        connector: Arc::new(Route(revoked.clone())),
+        connector: Arc::new(Route(std::sync::Arc::<_>::clone(&revoked))),
         ..setup()
     });
     let (url, t) = server(move |mut s| {
@@ -909,7 +917,7 @@ fn unix_socket_carries_host_and_keeps_deadlines() {
                     .unwrap();
             } else {
                 // Hold the connection open and say nothing.
-                let _ = s.read(&mut [0]);
+                drop(s.read(&mut [0]));
             }
         }
         heads

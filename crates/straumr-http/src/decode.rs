@@ -74,7 +74,11 @@ impl AsyncRead for Decoded {
         out: &mut [u8],
     ) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.0).poll_read(cx, out).map_err(|e| {
-            if e.get_ref().is_some_and(|x| x.is::<Error>()) {
+            if e.get_ref().is_some_and(
+                <dyn std::error::Error + std::marker::Send + std::marker::Sync + 'static>::is::<
+                    Error,
+                >,
+            ) {
                 e
             } else {
                 io::Error::other(Error::Decode)
@@ -172,7 +176,9 @@ impl AsyncRead for Bounded {
             return Poll::Pending;
         }
         s.turns += 1;
-        let max = (out.len() as u64).min(s.left.saturating_add(1)) as usize;
+        let max = out
+            .len()
+            .min(usize::try_from(s.left.saturating_add(1)).unwrap_or(usize::MAX));
         let n = ready!(Pin::new(&mut s.source).poll_read(cx, &mut out[..max]))?;
         s.left = s
             .left
@@ -243,7 +249,7 @@ mod tests {
                 let source = bounded(Box::new(Cursor::new(bytes.clone())),split as u64);
                 let mut stream = reader(&mut h,source).unwrap().take(4096);
                 let mut output = Vec::new();
-                let _ = block_on(stream.read_to_end(&mut output));
+                drop(block_on(stream.read_to_end(&mut output)));
                 prop_assert!(output.len()<=4096);
             }
         }

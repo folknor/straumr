@@ -183,7 +183,7 @@ pub(crate) fn tls12_exporter(
     seed.extend_from_slice(client_random);
     seed.extend_from_slice(server_random);
     if let Some(c) = context {
-        let len = c.len() as u16;
+        let len = u16::try_from(c.len()).expect("exporter context fits the TLS length field");
         seed.extend_from_slice(&len.to_be_bytes());
         seed.extend_from_slice(c);
     }

@@ -227,7 +227,11 @@ impl RecordCrypter {
         header[0] = ContentType::ApplicationData.as_u8();
         header[1] = 0x03;
         header[2] = 0x03;
-        header[3..5].copy_from_slice(&(fragment_len as u16).to_be_bytes());
+        header[3..5].copy_from_slice(
+            &u16::try_from(fragment_len)
+                .map_err(|_| Error::RecordOverflow)?
+                .to_be_bytes(),
+        );
 
         let nonce = self.next_nonce()?;
 
@@ -368,8 +372,9 @@ pub(crate) fn ct_find_last_nonzero(buf: &[u8]) -> Result<(u8, usize), Error> {
     let tail = blocks.remainder();
     for (bi, chunk) in blocks.enumerate() {
         let mut w = [0u64; WORDS];
-        for (word, bytes) in w.iter_mut().zip(chunk.chunks_exact(8)) {
-            *word = u64::from_le_bytes(bytes.try_into().expect("8-byte chunk"));
+        let (words, _) = chunk.as_chunks::<8>();
+        for (word, bytes) in w.iter_mut().zip(words) {
+            *word = u64::from_le_bytes(*bytes);
         }
         // The block holds a nonzero byte iff the OR of its words is
         // nonzero. One opaque all-ones/all-zeros mask per block then
@@ -381,7 +386,12 @@ pub(crate) fn ct_find_last_nonzero(buf: &[u8]) -> Result<(u8, usize), Error> {
             *saved ^= mask & (word ^ *saved);
         }
         // Truncating the mask keeps all-ones / all-zeros on 32-bit targets.
-        last_bi ^= (mask as usize) & (bi ^ last_bi);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "The low pointer-width bits preserve the all-ones or all-zeros mask"
+        )]
+        let index_mask = mask as usize;
+        last_bi ^= index_mask & (bi ^ last_bi);
         found_any |= block_nz;
     }
     // Within the saved block, the last word holding a nonzero byte, its
@@ -412,7 +422,7 @@ pub(crate) fn ct_find_last_nonzero(buf: &[u8]) -> Result<(u8, usize), Error> {
     }
     // The candidate (byte, index+1): `index+1` is the truncation index (one
     // past the content-type byte position).
-    let mut cur_byte = v as u8;
+    let mut cur_byte = v.to_le_bytes()[0];
     let mut cur_end = last_bi * BLOCK + last_wi * 8 + pos + 1;
     let base = buf.len() - tail.len();
     for (i, &b) in tail.iter().enumerate() {
@@ -516,7 +526,11 @@ mod tests {
             let buf: Vec<u8> = (0..len)
                 .map(|_| {
                     let r = next();
-                    if r % 8 < density { (r >> 8) as u8 } else { 0 }
+                    if r % 8 < density {
+                        r.to_le_bytes()[1]
+                    } else {
+                        0
+                    }
                 })
                 .collect();
             same_result(&buf);
@@ -593,7 +607,7 @@ mod tests {
             let mut inner = alloc::vec![0;size];
             inner[0] = 42;
             inner[1] = ContentType::ApplicationData.as_u8();
-            let [hi, lo] = ((size + AEAD_TAG_LEN) as u16).to_be_bytes();
+            let [hi, lo] = u16::try_from(size + AEAD_TAG_LEN).unwrap().to_be_bytes();
             // Authenticate the received legacy version even when it differs from 0303.
             let header = [23, 3, 1, hi, lo];
             let tag = aead.encrypt(&iv, &header, &mut inner);
@@ -627,7 +641,7 @@ mod tests {
         }
         let mut inner = b"still readable".to_vec();
         inner.push(ContentType::ApplicationData.as_u8());
-        let header = [23u8, 3, 3, 0, (inner.len() + 16) as u8];
+        let header = [23u8, 3, 3, 0, u8::try_from(inner.len() + 16).unwrap()];
         let tag = aead.encrypt(&nonce, &header, &mut inner);
         let mut fragment = inner;
         fragment.extend_from_slice(&tag);

@@ -34,7 +34,9 @@ struct Entry {
 }
 impl Entry {
     fn lock(&self) -> MutexGuard<'_, Login> {
-        self.login.lock().unwrap_or_else(|e| e.into_inner())
+        self.login
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 const MAX: usize = 64;
@@ -49,9 +51,12 @@ impl Logins {
             port: proxy.port,
             login: proxy.credentials.clone()?,
         };
-        let mut list = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut list = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((_, entry)) = list.iter().find(|(k, _)| *k == key) {
-            return Some(entry.clone());
+            return Some(std::sync::Arc::<_>::clone(entry));
         }
         if list.len() >= MAX {
             // Never a refusal, or one that an attempt is using. How many
@@ -72,7 +77,7 @@ impl Logins {
             }),
             gate: Arc::default(),
         });
-        list.push((key, entry.clone()));
+        list.push((key, std::sync::Arc::<_>::clone(&entry)));
         Some(entry)
     }
     pub fn refused(&self, proxy: &Proxy) -> bool {
@@ -82,7 +87,10 @@ impl Logins {
     /// An attempt that began before this keeps its old entry, so a refusal it
     /// still receives cannot undo the clearing.
     pub fn clear(&self) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
     /// Wait for permission to send the credentials of a proxy. None when it
     /// has no credentials.

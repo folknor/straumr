@@ -93,7 +93,7 @@ struct Dial(Pool, String);
 impl Drop for Dial {
     fn drop(&mut self) {
         if let Some(p) = self.0.lock().unwrap().get_mut(&self.1) {
-            p.dialing -= 1
+            p.dialing -= 1;
         }
     }
 }
@@ -159,7 +159,7 @@ impl Client {
                 }
             }
             let p = pool.entry(key.clone()).or_default();
-            (p.gate.clone(), !p.negotiated_h1)
+            (std::sync::Arc::<_>::clone(&p.gate), !p.negotiated_h1)
         };
         let _lock = if cfg.protocol == Protocol::Http2 && serialize {
             Some(
@@ -214,7 +214,7 @@ impl Client {
             }
             p.dialing += 1;
         }
-        let _dial = Dial(self.pool.clone(), key.clone());
+        let _dial = Dial(std::sync::Arc::<_>::clone(&self.pool), key.clone());
         let target = Target {
             url: url.clone(),
             deadline,
@@ -250,7 +250,7 @@ impl Client {
             }
         };
         let is_h1 = stream.protocol == Protocol::Http1;
-        let (entry, r) = session::spawn(stream, cfg.clone(), self.driver)?;
+        let (entry, r) = session::spawn(stream, std::sync::Arc::<_>::clone(cfg), self.driver)?;
         let mut pool = self.pool.lock().unwrap();
         let p = pool.get_mut(&key).ok_or(Error::NotSent)?;
         p.negotiated_h1 = is_h1;
@@ -582,7 +582,7 @@ impl AsyncRead for Response {
             }
         };
         if n == 0 {
-            s.reader = None
+            s.reader = None;
         }
         if n as u64 > s.left {
             s.reader = None;

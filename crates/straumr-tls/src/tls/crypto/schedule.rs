@@ -68,7 +68,7 @@ impl Secret {
         buf[..bytes.len()].copy_from_slice(bytes);
         Secret {
             buf,
-            len: bytes.len() as u8,
+            len: u8::try_from(bytes.len()).expect("secret fits the fixed buffer"),
         }
     }
 
@@ -127,10 +127,10 @@ fn expand_label<D: Digest>(secret: &[u8], label: &[u8], context: &[u8], out: &mu
         .expect("HKDF output length must fit in u16 (RFC 8446 §7.1 HkdfLabel.length)");
     let mut info = Vec::with_capacity(4 + 6 + label.len() + context.len());
     info.extend_from_slice(&label_length.to_be_bytes());
-    info.push((6 + label.len()) as u8);
+    info.push(u8::try_from(6 + label.len()).expect("prefixed TLS label length fits in one byte"));
     info.extend_from_slice(b"tls13 ");
     info.extend_from_slice(label);
-    info.push(context.len() as u8);
+    info.push(u8::try_from(context.len()).expect("TLS label context fits in one byte"));
     info.extend_from_slice(context);
 
     // The schedule's secrets are always exactly one hash output long

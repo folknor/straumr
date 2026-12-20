@@ -235,7 +235,9 @@ async fn test_async_split_both_ways_through_a_small_pipe() {
     ) -> Vec<Message> {
         let sender = tokio::spawn(async move {
             for i in 0..100usize {
-                send.send(Message::Ping(vec![i as u8])).await.unwrap();
+                send.send(Message::Ping(vec![u8::try_from(i).unwrap()]))
+                    .await
+                    .unwrap();
                 send.send("x".repeat(i * 37)).await.unwrap();
             }
             send
@@ -249,7 +251,7 @@ async fn test_async_split_both_ways_through_a_small_pipe() {
         }
         drop(sender.await.unwrap());
         // Keep answering until the other end has all of it too.
-        let _ = timeout(Duration::from_millis(50), recv.recv()).await;
+        drop(timeout(Duration::from_millis(50), recv.recv()).await);
         got
     }
     let (a, b) = duplex(7);
@@ -467,7 +469,7 @@ impl Wake for Inline {
         let half = self.half.lock().unwrap().take();
         if let Some(mut half) = half {
             let mut cx = Context::from_waker(Waker::noop());
-            let _ = pin!(half.recv()).poll(&mut cx);
+            drop(pin!(half.recv()).poll(&mut cx));
             *self.half.lock().unwrap() = Some(half);
         }
     }
@@ -1350,7 +1352,7 @@ async fn test_async_slow_writer_does_not_hide_a_close() {
     send.feed(vec![0u8; 50_000]).await.unwrap();
     stream.set(|s| s.input = client_frame(0x8, true, b""));
     // The close starts its deadline, and stops admission, at once.
-    let _ = once(pin!(recv.recv())).await;
+    drop(once(pin!(recv.recv())).await);
     assert!(matches!(send.feed("late").await, Err(Error::Closed)));
     let calls = stream.0.lock().unwrap().written_calls;
     assert!(calls <= 64, "{calls} writes in one poll");
@@ -1444,7 +1446,7 @@ async fn test_async_unfinished_message_times_out_under_a_ping_flood() {
                 return;
             }
             let mut pongs = [0; 512];
-            let _ = timeout(Duration::from_millis(1), peer.read(&mut pongs)).await;
+            drop(timeout(Duration::from_millis(1), peer.read(&mut pongs)).await);
             sleep(Duration::from_millis(250)).await;
         }
     });
@@ -1586,14 +1588,14 @@ async fn test_async_finish_lets_the_close_survive_unread_input() {
     let stream = TcpStream::connect(&addr).await.unwrap();
     let (mut recv, mut send) = ws::connect(stream, &addr, "/").await.unwrap().split();
     let sending = tokio::spawn(async move {
-        let _ = send.send(vec![0u8; 8 << 20]).await;
+        drop(send.send(vec![0u8; 8 << 20]).await);
     });
     assert_eq!(
         recv.recv().await.unwrap().unwrap(),
         Message::Close(Some((CloseCode::MESSAGE_TOO_BIG, String::new())))
     );
     sending.abort();
-    let _ = sending.await;
+    drop(sending.await);
     drop(recv);
     assert!(matches!(
         server.await.unwrap(),

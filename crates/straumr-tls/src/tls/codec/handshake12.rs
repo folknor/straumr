@@ -534,7 +534,7 @@ mod tests {
         expected.extend_from_slice(&sr);
         expected.push(0x03); // curve_type
         expected.extend_from_slice(&NamedGroup::SECP256R1.0.to_be_bytes());
-        expected.push(point.len() as u8);
+        expected.push(u8::try_from(point.len()).unwrap());
         expected.extend_from_slice(&point);
 
         assert_eq!(m, expected);

@@ -76,11 +76,11 @@ fn test_pong_behind_user_frame_kept() {
     // Replacing an unsent Pong is only allowed while it is the last thing
     // queued; a Pong behind a data frame must stay in order.
     let mut conn = Connection::server();
-    let _ = conn.feed(&client_frame(0x9, true, b"1"));
+    let _feed_result = conn.feed(&client_frame(0x9, true, b"1"));
     assert!(matches!(conn.poll().unwrap(), Event::Ping(b"1")));
     let _ = conn.output();
     conn.send_text("x").unwrap();
-    let _ = conn.feed(&client_frame(0x9, true, b"2"));
+    let _feed_result = conn.feed(&client_frame(0x9, true, b"2"));
     assert!(matches!(conn.poll().unwrap(), Event::Ping(b"2")));
     assert_eq!(
         conn.output(),
@@ -88,7 +88,7 @@ fn test_pong_behind_user_frame_kept() {
     );
     // A partly written Pong is never rewritten either.
     conn.advance_output(7);
-    let _ = conn.feed(&client_frame(0x9, true, b"3"));
+    let _feed_result = conn.feed(&client_frame(0x9, true, b"3"));
     assert!(matches!(conn.poll().unwrap(), Event::Ping(b"3")));
     assert_eq!(conn.output(), [0x01, b'2', 0x8A, 0x01, b'3']);
 }
@@ -106,7 +106,7 @@ fn test_reserve_lifted_budgets_capped_at_one_mib() {
     header.extend_from_slice(&(1u64 << 40).to_be_bytes());
     header.extend_from_slice(&[0, 0, 0, 0]);
     header.extend_from_slice(b"some bytes");
-    let _ = conn.feed(&header);
+    let _feed_result = conn.feed(&header);
     assert!(matches!(conn.poll().unwrap(), Event::NeedInput));
 }
 
@@ -248,7 +248,7 @@ fn test_invalid_text_not_lent_for_detach() {
     // A Text message that fails UTF-8 validation must not be left for
     // `detach_message` to hand out as Text.
     let mut conn = Connection::server();
-    let _ = conn.feed(&[0x81, 0x82, 0, 0, 0, 0, 0xc0, 0x80]);
+    let _feed_result = conn.feed(&[0x81, 0x82, 0, 0, 0, 0, 0xc0, 0x80]);
     assert_eq!(conn.poll().err(), Some(WsError::InvalidUtf8));
     let mut owned = Vec::new();
     assert_eq!(conn.detach_message(&mut owned), None);
@@ -299,7 +299,7 @@ fn test_client_full_output_fits_masked_pong_and_close() {
     assert_eq!(conn.buffered_output(), 1000);
     let mut ping = vec![0x89, 125];
     ping.extend_from_slice(&[0xab; 125]);
-    let _ = conn.feed(&ping);
+    let _feed_result = conn.feed(&ping);
     let _ = conn.poll().unwrap();
     assert_eq!(conn.buffered_output(), 1131);
     conn.close(CloseCode::NORMAL, &"x".repeat(123)).unwrap();
@@ -372,7 +372,7 @@ fn test_close_wait_after_failed_read_starts_at_next_tick() {
     // last tick before the read.
     let mut conn = Connection::server().with_keepalive(Keepalive::new());
     assert_eq!(conn.on_time(Millis(0)), Ok(Tick::Nothing));
-    let _ = conn.feed(&[0x81, 0x00]); // unmasked: a protocol error
+    let _feed_result = conn.feed(&[0x81, 0x00]); // unmasked: a protocol error
     assert!(conn.poll().is_err());
     assert!(conn.buffered_output() > 0); // Close 1002 queued
     assert_eq!(conn.on_time(Millis(20_000)), Ok(Tick::Nothing));
@@ -462,9 +462,9 @@ fn test_full_input_not_compacted_per_event() {
 #[test]
 fn test_detach_none_after_feed() {
     let mut conn = Connection::server();
-    let _ = conn.feed(&client_frame(0x1, true, b"abc"));
+    let _feed_result = conn.feed(&client_frame(0x1, true, b"abc"));
     assert!(matches!(conn.poll(), Ok(Event::Text("abc"))));
-    let _ = conn.feed(&client_frame(0x9, true, b""));
+    let _feed_result = conn.feed(&client_frame(0x9, true, b""));
     assert_eq!(conn.detach_message(&mut Vec::new()), None);
 }
 

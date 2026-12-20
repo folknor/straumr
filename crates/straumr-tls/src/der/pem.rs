@@ -80,7 +80,7 @@ pub fn base64_decode(s: &str) -> Result<Vec<u8>, Error> {
         bits += 6;
         if bits >= 8 {
             bits -= 8;
-            out.push((acc >> bits) as u8);
+            out.push((acc >> bits).to_le_bytes()[0]);
         }
     }
     if !total_data.is_multiple_of(4) {

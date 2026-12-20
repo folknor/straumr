@@ -45,6 +45,10 @@ struct Canonical {
 // Evaluated at compile time only (it initializes a static): an index out
 // of range fails the build, so none of these can panic at run time.
 #[allow(clippy::indexing_slicing)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Canonical table offsets and symbols are bounded by 257 entries"
+)]
 const fn canonical() -> Canonical {
     let mut c = Canonical {
         first: [0; 31],
@@ -84,6 +88,10 @@ static CANON: Canonical = canonical();
 // Evaluated at compile time only (it initializes a static): an index out
 // of range fails the build, so none of these can panic at run time.
 #[allow(clippy::indexing_slicing)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Short-table symbols are below 256 and code lengths are at most eight bits"
+)]
 const fn short_table() -> [(u8, u8); 256] {
     let mut t = [(0u8, 0u8); 256];
     let mut sym = 0usize;
@@ -129,14 +137,14 @@ pub fn encode(src: &[u8], out: &mut Vec<u8>) {
         bits += len;
         while bits >= 8 {
             bits -= 8;
-            out.push((acc >> bits) as u8);
+            out.push((acc >> bits).to_le_bytes()[0]);
         }
         // Keep only the bits not yet written.
         acc &= (1u64 << bits) - 1;
     }
     if bits > 0 {
         let pad = 8 - bits;
-        out.push(((acc << pad) | ((1u64 << pad) - 1)) as u8);
+        out.push(((acc << pad) | ((1u64 << pad) - 1)).to_le_bytes()[0]);
     }
 }
 
@@ -169,9 +177,9 @@ pub fn decode(src: &[u8], out: &mut Vec<u8>) -> Result<(), HpackError> {
         }
         // The next 8 bits, ones-filled past the end.
         let top8 = if bits >= 8 {
-            (acc >> (bits - 8)) as u8
+            (acc >> (bits - 8)).to_le_bytes()[0]
         } else {
-            ((acc << (8 - bits)) | ((1u64 << (8 - bits)) - 1)) as u8
+            ((acc << (8 - bits)) | ((1u64 << (8 - bits)) - 1)).to_le_bytes()[0]
         };
         if let Some(&(sym, len)) = SHORT.get(usize::from(top8)) {
             let len = u32::from(len);
@@ -186,7 +194,7 @@ pub fn decode(src: &[u8], out: &mut Vec<u8>) -> Result<(), HpackError> {
         let mut len = 9;
         let mut found = None;
         while len <= MAX_LEN.min(bits) {
-            let code = (acc >> (bits - len)) as u32;
+            let code = u32::try_from(acc >> (bits - len)).map_err(|_| HpackError::Huffman)?;
             let i = len as usize;
             let first = CANON.first.get(i).copied().unwrap_or(0);
             let count = CANON.count.get(i).copied().unwrap_or(0);
@@ -200,7 +208,7 @@ pub fn decode(src: &[u8], out: &mut Vec<u8>) -> Result<(), HpackError> {
         }
         match found {
             Some((sym, len)) if sym != EOS => {
-                out.push(sym as u8);
+                out.push(u8::try_from(sym).map_err(|_| HpackError::Huffman)?);
                 bits -= len;
                 acc &= (1u64 << bits) - 1;
             }

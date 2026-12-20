@@ -223,7 +223,10 @@ impl Resolver {
             return Ok(system.given.clone());
         }
         let refresh = system.refresh;
-        let mut read = system.read.lock().unwrap_or_else(|e| e.into_inner());
+        let mut read = system
+            .read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &*read {
             Some((at, s))
                 if refresh

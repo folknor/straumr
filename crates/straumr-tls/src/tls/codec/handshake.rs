@@ -528,7 +528,7 @@ mod tests {
         let encode_n = |n: usize| {
             let mut bytes = Vec::new();
             for i in 0..n {
-                bytes.extend_from_slice(&(i as u16).to_be_bytes());
+                bytes.extend_from_slice(&u16::try_from(i).unwrap().to_be_bytes());
                 bytes.extend_from_slice(&[0, 0]); // empty body
             }
             bytes

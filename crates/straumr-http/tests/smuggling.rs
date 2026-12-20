@@ -158,7 +158,7 @@ fn test_smuggling_vectors_are_refused() {
 #[test]
 fn test_connection_is_dead_after_an_error() {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(
+    let _feed_result = conn.feed(
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx\
           GET /next HTTP/1.1\r\nHost: a\r\n\r\n",
     );
@@ -193,7 +193,7 @@ fn test_pipelined_requests_are_framed_by_their_own_lengths() {
 #[test]
 fn test_outgoing_messages_cannot_inject_framing() {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     let mut out = Vec::new();
     for (bad, expected) in [
@@ -279,7 +279,7 @@ fn test_builder_injection_is_refused_and_writes_nothing() {
     assert!(out.starts_with(b"GET / HTTP/1.1\r\n"));
 
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     let mut out = Vec::new();
     for (value, expected) in [

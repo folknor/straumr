@@ -109,7 +109,7 @@ impl Stream {
         let tls = TlsStream::new(
             Wire {
                 clock,
-                socket: socket.clone(),
+                socket: std::sync::Arc::<_>::clone(&socket),
                 slot,
                 end,
                 probe: None,

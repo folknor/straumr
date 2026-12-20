@@ -85,10 +85,10 @@ fn frame_into(out: &mut Vec<u8>, b0: u8, payload: &[u8]) {
     out.push(b0);
     let len = payload.len();
     if len < 126 {
-        out.push(0x80 | len as u8);
+        out.push(0x80 | u8::try_from(len).unwrap());
     } else if len <= 0xFFFF {
         out.push(0x80 | 126);
-        out.extend_from_slice(&(len as u16).to_be_bytes());
+        out.extend_from_slice(&u16::try_from(len).unwrap().to_be_bytes());
     } else {
         out.push(0x80 | 127);
         out.extend_from_slice(&(len as u64).to_be_bytes());
@@ -231,7 +231,7 @@ fn test_memory_per_connection_matches_formula() {
     let prepared = PreparedMessage::text("broadcast");
     let mut conn = Connection::server()
         .with_keepalive(Keepalive::new().with_ping_interval(core::time::Duration::from_secs(60)));
-    let _ = conn.on_time(Millis(0));
+    let _on_time_result = conn.on_time(Millis(0));
     let _ = drive(&mut conn, &fragments);
     for _ in 0..100 {
         conn.send_prepared(&prepared).unwrap();
@@ -241,7 +241,7 @@ fn test_memory_per_connection_matches_formula() {
     let before = allocations();
     for round in 0..10 {
         let _ = drive(&mut conn, &fragments);
-        let _ = conn.on_time(Millis(round));
+        let _on_time_result = conn.on_time(Millis(round));
         for _ in 0..100 {
             conn.send_prepared(&prepared).unwrap();
         }

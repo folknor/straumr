@@ -917,7 +917,8 @@ mod tests {
             (&plain, &bare, None),
         ] {
             assert_eq!(
-                k.signature_algorithm(alg).map(|a| a.id()),
+                k.signature_algorithm(alg)
+                    .map(crate::signature_registry::SignatureAlgorithm::id),
                 id,
                 "{k:?} / {alg:?}"
             );

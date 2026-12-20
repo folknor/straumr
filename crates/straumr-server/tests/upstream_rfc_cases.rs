@@ -877,7 +877,7 @@ fn test_ten_thousand_one_byte_chunks_decode_correctly() {
 fn test_client_half_close_after_complete_request_still_gets_response() {
     // E-123: the client shut down its sending side after the request.
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     conn.feed_eof();
     assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
     assert!(matches!(conn.poll(), Ok(ServerEvent::RequestEnd)));
@@ -892,7 +892,7 @@ fn test_client_half_close_after_complete_request_still_gets_response() {
 fn test_unregistered_status_keeps_the_space_before_an_empty_reason() {
     // E-176: RFC 9112 section 4, `status-code SP [ reason-phrase ]`.
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     while !matches!(conn.poll(), Ok(ServerEvent::RequestEnd)) {}
     let mut out = Vec::new();
     conn.respond(&Response::new(299), &mut out).unwrap();
@@ -908,7 +908,7 @@ fn test_unregistered_status_keeps_the_space_before_an_empty_reason() {
 /// bytes written.
 fn error_answer(input: &[u8]) -> (HttpError, Vec<u8>) {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(input);
+    let _feed_result = conn.feed(input);
     conn.feed_eof();
     loop {
         match conn.poll() {
@@ -926,7 +926,7 @@ fn error_answer(input: &[u8]) -> (HttpError, Vec<u8>) {
 /// The first request head of `input`, fed whole, checked by `f`.
 fn with_head(input: &[u8], limits: Limits, f: impl FnOnce(&straumr_server::RequestHead<'_>)) {
     let mut conn = ServerConn::with_limits(limits);
-    let _ = conn.feed(input);
+    let _feed_result = conn.feed(input);
     match conn.poll() {
         Ok(ServerEvent::Request(r)) => f(&r),
         other => panic!(

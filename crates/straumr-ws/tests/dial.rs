@@ -34,7 +34,7 @@ fn serve(f: impl Fn(TcpStream) + Send + Sync + 'static) -> SocketAddr {
     thread::spawn(move || {
         for socket in listener.incoming().flatten() {
             socket.set_read_timeout(Some(LIMIT)).unwrap();
-            let f = f.clone();
+            let f = Arc::clone(&f);
             thread::spawn(move || f(socket));
         }
     });
@@ -44,7 +44,7 @@ fn serve(f: impl Fn(TcpStream) + Send + Sync + 'static) -> SocketAddr {
 /// A server that takes the connection and says nothing.
 fn silent() -> SocketAddr {
     serve(|mut s| {
-        let _ = io::copy(&mut s, &mut io::sink());
+        drop(io::copy(&mut s, &mut io::sink()));
     })
 }
 
@@ -52,8 +52,8 @@ fn silent() -> SocketAddr {
 fn answers(reply: &'static [u8]) -> SocketAddr {
     serve(move |mut s| {
         read_head(&mut s);
-        let _ = s.write_all(reply);
-        let _ = io::copy(&mut s, &mut io::sink());
+        drop(s.write_all(reply));
+        drop(io::copy(&mut s, &mut io::sink()));
     })
 }
 
@@ -72,7 +72,7 @@ fn echo<S: Read + Write>(stream: S) {
     let Ok((mut ws, request)) = blocking::accept_with(stream, &policy) else {
         return;
     };
-    let _ = ws.send_text(request.target());
+    drop(ws.send_text(request.target()));
     while let Ok(message) = ws.read() {
         if message.is_data() && ws.send(&message).is_err() {
             return;
@@ -120,7 +120,7 @@ fn secure_echo() -> (SocketAddr, TlsPolicy) {
 /// A CONNECT proxy that keeps the request heads.
 fn proxy() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
     let log = Arc::new(Mutex::new(Vec::new()));
-    let seen = log.clone();
+    let seen = std::sync::Arc::<_>::clone(&log);
     let addr = serve(move |mut client| {
         let head = String::from_utf8(read_head(&mut client)).unwrap();
         let place = head.split(' ').nth(1).unwrap_or_default().to_owned();
@@ -129,14 +129,14 @@ fn proxy() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
         let up = match TcpStream::connect(place.replace("localhost", "127.0.0.1")) {
             Ok(up) if connect => up,
             _ => {
-                let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+                drop(client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n"));
                 return;
             }
         };
         client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
         let copy = |mut from: TcpStream, mut to: TcpStream| {
-            let _ = io::copy(&mut from, &mut to);
-            let _ = to.shutdown(Shutdown::Write);
+            drop(io::copy(&mut from, &mut to));
+            drop(to.shutdown(Shutdown::Write));
         };
         let pair = (client.try_clone().unwrap(), up.try_clone().unwrap());
         thread::spawn(move || copy(pair.0, pair.1));
@@ -287,7 +287,7 @@ fn test_interim_responses_precede_the_answer() {
         // The first frame comes along with the head.
         reply.extend_from_slice(&[0x81, 2, b'h', b'i']);
         s.write_all(&reply).unwrap();
-        let _ = io::copy(&mut s, &mut io::sink());
+        drop(io::copy(&mut s, &mut io::sink()));
     });
     let url = format!("ws://{addr}/");
     let (mut ws, _) = blocking::dial(&url, &request(), &Dialer::new()).unwrap();
@@ -473,7 +473,7 @@ impl Connector for Wrong {
 fn test_connector_contract() {
     let addr = silent();
     let wrong = Wrong::default();
-    let asked = wrong.0.clone();
+    let asked = std::sync::Arc::<_>::clone(&wrong.0);
     let dialer = Dialer::new().with_connector(Arc::new(wrong));
     fails(&format!("ws://{addr}/a?b"), &request(), &dialer, |e| {
         let protocol = straumr_http::Error::Protocol;
@@ -489,7 +489,7 @@ fn test_connector_contract() {
 #[test]
 fn test_invalid_requests_dial_nothing() {
     let wrong = Wrong::default();
-    let asked = wrong.0.clone();
+    let asked = std::sync::Arc::<_>::clone(&wrong.0);
     let dialer = Dialer::new().with_connector(Arc::new(wrong));
     let good = "ws://a.example/";
     let plain = ClientHandshake::new();

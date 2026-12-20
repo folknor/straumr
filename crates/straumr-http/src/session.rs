@@ -81,7 +81,7 @@ impl Entry {
         }
         Some(Reservation(
             self.clone(),
-            Arc::new(Permit(self.cap.clone())),
+            Arc::new(Permit(std::sync::Arc::<_>::clone(&self.cap))),
         ))
     }
 }
@@ -97,8 +97,8 @@ impl Reservation {
         let (tx, rx) = async_channel::bounded(1);
         let pipe = Arc::new(Pipe::default());
         let body = Incoming {
-            pipe: pipe.clone(),
-            _permit: self.1.clone(),
+            pipe: std::sync::Arc::<_>::clone(&pipe),
+            _permit: std::sync::Arc::<_>::clone(&self.1),
         };
         self.0
             .tx
@@ -202,12 +202,13 @@ struct Exchange {
 }
 impl Exchange {
     fn finish(self, result: Result<()>) {
-        let pipe = self.job.pipe.clone();
+        let pipe = std::sync::Arc::<_>::clone(&self.job.pipe);
         if !self.answered {
-            let _ = self
-                .job
-                .tx
-                .try_send(Err(result.err().unwrap_or(Error::Protocol)));
+            drop(
+                self.job
+                    .tx
+                    .try_send(Err(result.err().unwrap_or(Error::Protocol))),
+            );
         }
         pipe.data.lock().unwrap().done = Some(result);
         drop(self);
@@ -231,8 +232,8 @@ impl Exchange {
             self.stopped = true;
             self.waiting = None;
         }
-        let _ = self.job.tx.try_send(Ok(Head {
-            upload_complete: self.complete.clone(),
+        let _try_send_result = self.job.tx.try_send(Ok(Head {
+            upload_complete: std::sync::Arc::<_>::clone(&self.complete),
             status,
             headers,
             protocol: self.job.protocol,
@@ -246,13 +247,13 @@ impl Exchange {
     fn deadline(&self) -> (Instant, Error) {
         let mut t = (self.job.end, Error::TotalTimeout);
         if !self.answered && self.head_end < t.0 {
-            t = (self.head_end, Error::HeadTimeout)
+            t = (self.head_end, Error::HeadTimeout);
         }
         if (self.answered || self.upload.is_some())
             && self.idle_end < t.0
             && self.job.pipe.data.lock().unwrap().bytes.is_empty()
         {
-            t = (self.idle_end, Error::IdleTimeout)
+            t = (self.idle_end, Error::IdleTimeout);
         }
         t
     }
@@ -279,7 +280,7 @@ impl Wire {
     }
     fn reset(&mut self, key: StreamId) {
         if let Self::Two(c) = self {
-            c.reset(key, ErrorCode::CANCEL)
+            c.reset(key, ErrorCode::CANCEL);
         }
     }
     fn begin(&mut self, r: &Request, forward: Option<&dyn ForwardProxy>) -> Result<StreamId> {
@@ -301,7 +302,7 @@ impl Wire {
                     }
                 }
                 for (k, v) in &r.headers {
-                    head = head.header(k.as_str(), v.as_bytes())
+                    head = head.header(k.as_str(), v.as_bytes());
                 }
                 if !empty {
                     head = match r.body.length {
@@ -309,7 +310,7 @@ impl Wire {
                         None => head.chunked(),
                     };
                     if r.expect_continue {
-                        head = head.expect_continue()
+                        head = head.expect_continue();
                     }
                 }
                 c.send_request(&head, out).map_err(|_| Error::Invalid)?;
@@ -329,7 +330,7 @@ impl Wire {
                     fields.push(("content-length", len.as_bytes()));
                 }
                 if !empty && r.expect_continue {
-                    fields.push(("expect", b"100-continue"))
+                    fields.push(("expect", b"100-continue"));
                 }
                 let sensitive: Vec<_> = r.headers.iter().map(|(_, v)| v.is_sensitive()).collect();
                 c.send_request_sensitive(
@@ -412,11 +413,11 @@ impl Session {
             if self.active.is_empty() {
                 self.empty_since = Some(now);
             }
-            let _ = job.tx.try_send(Err(Error::NotSent));
+            drop(job.tx.try_send(Err(Error::NotSent)));
             return;
         }
         if self.forward.is_some() && job.req.url.scheme() != "http" {
-            let _ = job.tx.try_send(Err(Error::Invalid));
+            drop(job.tx.try_send(Err(Error::Invalid)));
             self.cap.retired.store(true, SeqCst);
             return;
         }
@@ -426,7 +427,7 @@ impl Session {
                 if self.active.is_empty() {
                     self.empty_since = Some(now);
                 }
-                let _ = job.tx.try_send(Err(e));
+                drop(job.tx.try_send(Err(e)));
                 return;
             }
         };
@@ -469,7 +470,7 @@ impl Session {
             if result.is_err() || x.stopped || x.upload.is_some() {
                 self.wire.reset(key);
                 if key == H1 {
-                    self.cap.retired.store(true, SeqCst)
+                    self.cap.retired.store(true, SeqCst);
                 }
             }
             if self.active.is_empty() {
@@ -552,7 +553,7 @@ impl Session {
                                 headers(r.headers().map(|(k, v)| (k.as_bytes(), v)))?,
                             )?;
                             if x.stopped {
-                                out.clear()
+                                out.clear();
                             }
                         }
                         h1::ClientEvent::Body(b) => x.data(b),
@@ -561,9 +562,9 @@ impl Session {
                                 return Err(Error::Protocol);
                             }
                             if !c.is_reusable() || !out.is_empty() {
-                                self.cap.retired.store(true, SeqCst)
+                                self.cap.retired.store(true, SeqCst);
                             }
-                            done = Some(H1)
+                            done = Some(H1);
                         }
                         _ => return Err(Error::Protocol),
                     }
@@ -602,16 +603,16 @@ impl Session {
                                 headers(fields.iter().skip(1).map(|f| (f.name, f.value)))?,
                             )?;
                             if end_stream {
-                                done = Some(key)
+                                done = Some(key);
                             }
                         }
                         Event::Informational { status, .. } => {
                             x.interim += 1;
                             if x.interim > 16 {
-                                failure = Some((key, Error::Limit))
+                                failure = Some((key, Error::Limit));
                             }
                             if status == 100 {
-                                x.waiting = None
+                                x.waiting = None;
                             }
                         }
                         Event::Data {
@@ -619,7 +620,7 @@ impl Session {
                         } => {
                             x.data(data);
                             if end_stream {
-                                done = Some(key)
+                                done = Some(key);
                             }
                         }
                         Event::Trailers { .. } => done = Some(key),
@@ -636,22 +637,22 @@ impl Session {
                                 } else {
                                     Error::Reset(code.value())
                                 },
-                            ))
+                            ));
                         }
                         _ => {}
                     }
                 }
             }
             if let Some((key, e)) = failure {
-                self.end(key, Err(e), now)
+                self.end(key, Err(e), now);
             }
             if let Some(key) = done {
-                self.end(key, Ok(()), now)
+                self.end(key, Ok(()), now);
             }
         }
         if let Wire::Two(c) = &self.wire {
             if !c.awaiting_ping() {
-                self.ping_end = None
+                self.ping_end = None;
             }
             self.cap
                 .max
@@ -668,7 +669,7 @@ impl Session {
                 self.sequence = self.sequence.wrapping_add(1);
                 if c.ping(self.sequence.to_be_bytes()) {
                     self.probe_bytes = c.output().len();
-                    self.ping_end = Some(after(now, self.cfg.ping_timeout))
+                    self.ping_end = Some(after(now, self.cfg.ping_timeout));
                 }
             }
             if self.ping_end.is_some_and(|t| now >= t) {
@@ -680,10 +681,10 @@ impl Session {
         let mut failed = Vec::new();
         for (&key, x) in &mut self.active {
             let pipe = &x.job.pipe;
-            let n = std::mem::take(&mut pipe.data.lock().unwrap().released);
+            let n = std::mem::take(&mut pipe.data.lock().map_err(|_| Error::Transport)?.released);
             if n > 0 {
                 if let Wire::Two(c) = &mut self.wire {
-                    c.release(key, n)
+                    c.release(key, n);
                 }
                 x.idle_end = after(now, self.cfg.idle_timeout);
             }
@@ -695,14 +696,14 @@ impl Session {
             next = next.min(deadline);
             if let Some(wait) = x.waiting {
                 if now >= wait {
-                    x.waiting = None
+                    x.waiting = None;
                 } else {
-                    next = next.min(wait)
+                    next = next.min(wait);
                 }
             }
         }
         for (k, e) in failed {
-            self.end(k, Err(e), now)
+            self.end(k, Err(e), now);
         }
         if self.active.is_empty() {
             if self.cap.retired.load(SeqCst)
@@ -779,7 +780,7 @@ impl Session {
                     }
                     if x.chunk.is_empty() {
                         x.upload = None;
-                        changed = true
+                        changed = true;
                     }
                     if n > 0 {
                         self.turn = key;
@@ -793,7 +794,7 @@ impl Session {
         }
         for key in failed {
             self.end(key, Err(Error::Upload), now);
-            changed = true
+            changed = true;
         }
         changed
     }
@@ -843,7 +844,7 @@ pub(super) fn spawn(
     let now = cfg.clock.now();
     let entry = Entry {
         tx,
-        cap: cap.clone(),
+        cap: std::sync::Arc::<_>::clone(&cap),
         protocol,
         reusable: transport.forward.is_none(),
     };
@@ -855,7 +856,7 @@ pub(super) fn spawn(
         wire,
         active: BTreeMap::new(),
         cfg,
-        cap: cap.clone(),
+        cap: std::sync::Arc::<_>::clone(&cap),
         quiet: now,
         empty_since: None,
         ping_end: None,
@@ -946,7 +947,7 @@ async fn pump(mut s: Session, mut io: Box<dyn Duplex>, rx: Receiver<Job>) {
                         flush = true;
                         progress = true;
                         if let Some(x) = s.active.get_mut(&H1) {
-                            x.idle_end = after(now, s.cfg.idle_timeout)
+                            x.idle_end = after(now, s.cfg.idle_timeout);
                         }
                     }
                     Poll::Pending => {}
@@ -980,9 +981,9 @@ async fn pump(mut s: Session, mut io: Box<dyn Duplex>, rx: Receiver<Job>) {
     straumr_diagnostics::report!(straumr_diagnostics::Event::HttpConnectionRetired);
     rx.close();
     while let Ok(job) = rx.try_recv() {
-        let _ = job.tx.try_send(Err(Error::NotSent));
+        drop(job.tx.try_send(Err(Error::NotSent)));
     }
     for (_, x) in s.active {
-        x.finish(result)
+        x.finish(result);
     }
 }

@@ -28,7 +28,7 @@ async fn slow_reader_silence_and_truncation() {
                     let (tx, reply) = runtime::sse();
                     tokio::spawn(async move {
                         sleep(Duration::from_secs(1)).await;
-                        drop(tx)
+                        drop(tx);
                     });
                     reply
                 }
@@ -50,13 +50,13 @@ async fn slow_reader_silence_and_truncation() {
         .unwrap();
         let error = result.err().unwrap();
         if kind <= 1 {
-            assert_eq!(error.kind(), io::ErrorKind::TimedOut)
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         }
         let mut out = vec![];
         peer.read_to_end(&mut out).await.unwrap();
         assert!(!out.ends_with(b"\r\n0\r\n\r\n"));
         if kind == 2 {
-            assert!(out.ends_with(b"short"))
+            assert!(out.ends_with(b"short"));
         }
     }
 }
@@ -68,7 +68,7 @@ async fn shutdown_during_upload_and_upgrade() {
             Reply::upgrade(Response::switching_protocols("websocket"), 17usize)
         });
         app.route("POST", "/", 10, |r| async move {
-            let _ = r.body.collect(10).await;
+            drop(r.body.collect(10).await);
             Response::new(200).into()
         });
         let mut server = Server::new(app);
@@ -91,13 +91,13 @@ async fn shutdown_during_upload_and_upgrade() {
                 b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
             )
             .await
-            .unwrap()
+            .unwrap();
         } else {
             peer.write_all(
                 b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\nExpect: 100-continue\r\n\r\n",
             )
             .await
-            .unwrap()
+            .unwrap();
         }
         let mut prefix = [0; 12];
         peer.read_exact(&mut prefix).await.unwrap();
@@ -191,7 +191,7 @@ async fn unix_listener() {
     assert!(out.starts_with("HTTP/1.1 204"));
     tx.send(()).unwrap();
     task.await.unwrap().unwrap();
-    assert!(!std::path::Path::new(&path).exists())
+    assert!(!std::path::Path::new(&path).exists());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -223,7 +223,7 @@ async fn cancelled_demand_and_error_latch() {
             .await
             .unwrap();
         if test == 2 {
-            peer.write_all(b"nothex\r\n").await.unwrap()
+            peer.write_all(b"nothex\r\n").await.unwrap();
         }
         let cfg = Config {
             upload_timeout: SHORT,
@@ -245,7 +245,7 @@ async fn cancelled_demand_and_error_latch() {
         );
         assert!(out.contains("access-control-allow-origin: *"));
         if test == 2 {
-            assert!(out.ends_with("application rejected framing"))
+            assert!(out.ends_with("application rejected framing"));
         }
     }
 }
@@ -381,7 +381,7 @@ async fn request_budget_covers_upload_and_handler_but_not_subscription() {
         assert!(out.starts_with(&format!("HTTP/1.1 {status}")), "{out}");
         assert!(out.contains("x-observed: yes"));
         if status == 200 {
-            assert!(out.ends_with("{}\n\r\n0\r\n\r\n"))
+            assert!(out.ends_with("{}\n\r\n0\r\n\r\n"));
         }
     }
 }
@@ -390,9 +390,9 @@ async fn request_budget_covers_upload_and_handler_but_not_subscription() {
 async fn admission_waiters_expire_together_and_idle_slots_are_reused() {
     let mut app = App::default();
     let release = std::sync::Arc::new(tokio::sync::Notify::new());
-    let ready = release.clone();
+    let ready = std::sync::Arc::<_>::clone(&release);
     app.route("GET", "/", 0, move |req| {
-        let ready = ready.clone();
+        let ready = std::sync::Arc::<_>::clone(&ready);
         async move {
             if req.info.id == 1 {
                 let (mut tx, reply) = runtime::sse();
@@ -489,9 +489,9 @@ async fn erroring_download_never_commits_the_final_block() {
             assert!(result.is_err());
             assert!(headers.starts_with("HTTP/1.1 200"));
             if len.is_some() {
-                assert!(body.len() < 3)
+                assert!(body.len() < 3);
             } else {
-                assert_eq!(body, "3\r\nabc\r\n")
+                assert_eq!(body, "3\r\nabc\r\n");
             }
         }
     }

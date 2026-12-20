@@ -246,7 +246,7 @@ pub fn try_encrypt(
             buf.extend(core::iter::repeat_n(pad_len as u8, pad_len));
             Cbc::new(Aes256::new(&key), &iv)
                 .encrypt(&mut buf)
-                .expect("CBC encrypt: padded length is a multiple of 16");
+                .map_err(|_| Error::BadEncoding)?;
             (encode_aes256_cbc_algid(&iv), buf)
         }
     };

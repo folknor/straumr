@@ -576,7 +576,7 @@ impl<'a> Driver<'a> {
         };
         if matches!(conn.progress(), crate::Progress::Head) {
             conn.feed_eof();
-            let _ = conn.poll();
+            drop(conn.poll());
         }
         conn.set_keep_alive(false);
         self.send(stream, conn, response)?;

@@ -43,16 +43,16 @@ pub(crate) fn decode(input: &[u8], pos: &mut usize, n: u8) -> Result<usize, Hpac
 pub(crate) fn encode(value: usize, n: u8, flags: u8, out: &mut Vec<u8>) {
     let mask = (1usize << n) - 1;
     if value < mask {
-        out.push(flags | value as u8);
+        out.push(flags | u8::try_from(value).expect("value fits the prefix"));
         return;
     }
-    out.push(flags | mask as u8);
+    out.push(flags | u8::try_from(mask).expect("prefix is at most eight bits"));
     let mut rest = value - mask;
     while rest >= 0x80 {
-        out.push((rest & 0x7f) as u8 | 0x80);
+        out.push(u8::try_from(rest & 0x7f).expect("masked to seven bits") | 0x80);
         rest >>= 7;
     }
-    out.push(rest as u8);
+    out.push(u8::try_from(rest).expect("final HPACK integer octet is below 128"));
 }
 
 #[cfg(test)]

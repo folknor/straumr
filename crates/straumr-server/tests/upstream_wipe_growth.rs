@@ -63,7 +63,9 @@ static GLOBAL: Inspecting = Inspecting;
 /// Runs `exchange` with `marker` armed and returns how many freed blocks
 /// still held it.
 fn leaked_blocks(marker: &'static [u8], exchange: impl FnOnce()) -> usize {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     LEAKED.store(0, Ordering::Relaxed);
     MARKER_PTR.store(marker.as_ptr().cast_mut(), Ordering::Release);
     MARKER_LEN.store(marker.len(), Ordering::Release);
@@ -148,7 +150,7 @@ fn test_owned_head_wipe_zeroes_its_bytes_and_spare_capacity() {
         else {
             panic!("no head")
         };
-        let _ = head.view().copy_into(&mut bytes, &mut spans);
+        let _view_result = head.view().copy_into(&mut bytes, &mut spans);
         let short = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
         let mut slots = [FieldSpan::default(); 8];
         let Ok(Parsed::Complete { head, .. }) =

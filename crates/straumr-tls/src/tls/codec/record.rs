@@ -103,10 +103,10 @@ pub(crate) fn write_record(
     if fragment.len() > MAX_FRAGMENT_BLOCK {
         return Err(Error::RecordOverflow);
     }
+    let len = u16::try_from(fragment.len()).map_err(|_| Error::RecordOverflow)?;
     put_u8(out, ct.as_u8());
     put_u16(out, version.as_u16());
-    // Fits: `MAX_FRAGMENT_BLOCK` is well below `u16::MAX`.
-    put_u16(out, fragment.len() as u16);
+    put_u16(out, len);
     out.extend_from_slice(fragment);
     Ok(())
 }
@@ -157,11 +157,11 @@ mod tests {
     /// `record_overflow`, not a `decode_error`.
     #[test]
     fn oversized_length_field_is_record_overflow() {
-        let len = (MAX_FRAGMENT + 1) as u16;
+        let len = u16::try_from(MAX_FRAGMENT + 1).unwrap();
         let mut hdr = alloc::vec![23u8, 0x03, 0x03];
         hdr.extend_from_slice(&len.to_be_bytes());
         assert!(matches!(read_record(&hdr), Err(Error::RecordOverflow)));
-        let ok = (MAX_FRAGMENT as u16).to_be_bytes();
+        let ok = u16::try_from(MAX_FRAGMENT).unwrap().to_be_bytes();
         assert!(
             read_record(&[23u8, 0x03, 0x03, ok[0], ok[1]])
                 .unwrap()

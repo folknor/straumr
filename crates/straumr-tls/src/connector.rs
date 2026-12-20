@@ -96,7 +96,7 @@ impl<T: Transport> Connector<T> for TlsConnector {
         let cfg = match &self.trust {
             Trust::Roots(r) => cfg.roots(r.clone()),
             Trust::Dangerous => cfg.dangerously_accept_invalid_certificates(),
-            Trust::Platform(v) => cfg.platform_verifier(v.clone()),
+            Trust::Platform(v) => cfg.platform_verifier(std::sync::Arc::<_>::clone(v)),
             #[cfg(feature = "webpki-roots")]
             Trust::Mozilla => cfg.roots(RootCertStore::mozilla()),
             #[cfg(not(feature = "webpki-roots"))]
@@ -109,7 +109,14 @@ impl<T: Transport> Connector<T> for TlsConnector {
             }
         };
         let conn = Connection::client(&cfg.build()).map_err(invalid)?;
-        let mut adapter = TransportAdapter::new(t.boxed(), d.current_time.clone());
+        let mut adapter = TransportAdapter::new(
+            t.boxed(),
+            std::sync::Arc::<
+                dyn core::ops::Fn() -> ureq::unversioned::transport::time::Instant
+                    + core::marker::Send
+                    + core::marker::Sync,
+            >::clone(&d.current_time),
+        );
         let mut timeout = d.timeout;
         if let (Duration::Exact(limit), Instant::Exact(start), Instant::Exact(now)) =
             (timeout.after, d.now, (d.current_time)())
@@ -144,7 +151,10 @@ impl Transport for Secure {
         &mut self.buffers
     }
     fn transmit_output(&mut self, n: usize, timeout: NextTimeout) -> Result<(), Error> {
-        let s = self.stream.get_mut().unwrap();
+        let s = self
+            .stream
+            .get_mut()
+            .map_err(|_| io::Error::other("TLS stream lock poisoned"))?;
         s.get_mut().set_timeout(timeout);
         s.write_all(
             self.buffers
@@ -155,7 +165,10 @@ impl Transport for Secure {
         Ok(())
     }
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
-        let s = self.stream.get_mut().unwrap();
+        let s = self
+            .stream
+            .get_mut()
+            .map_err(|_| io::Error::other("TLS stream lock poisoned"))?;
         s.get_mut().set_timeout(timeout);
         let n = s.read(self.buffers.input_append_buf())?;
         self.buffers.input_appended(n);

@@ -35,7 +35,8 @@ fn test_absolute_form_authority_overrides_host() {
     // authority of an absolute-form target, so the two can never disagree
     // about which site is being asked for.
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"GET http://example.com:8080/a/b?x=1 HTTP/1.1\r\nHost: other.test\r\n\r\n");
+    let _feed_result =
+        conn.feed(b"GET http://example.com:8080/a/b?x=1 HTTP/1.1\r\nHost: other.test\r\n\r\n");
     let ServerEvent::Request(req) = conn.poll().unwrap() else {
         panic!("expected a request");
     };
@@ -49,7 +50,7 @@ fn test_absolute_form_authority_overrides_host() {
 #[test]
 fn test_absolute_form_with_empty_path_is_root() {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"GET http://example.com HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    let _feed_result = conn.feed(b"GET http://example.com HTTP/1.1\r\nHost: example.com\r\n\r\n");
     let ServerEvent::Request(req) = conn.poll().unwrap() else {
         panic!("expected a request");
     };
@@ -58,7 +59,7 @@ fn test_absolute_form_with_empty_path_is_root() {
     assert_eq!(req.host(), Some("example.com"));
 
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"GET http://example.com?q HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    let _feed_result = conn.feed(b"GET http://example.com?q HTTP/1.1\r\nHost: example.com\r\n\r\n");
     let ServerEvent::Request(req) = conn.poll().unwrap() else {
         panic!("expected a request");
     };
@@ -215,7 +216,7 @@ fn test_expect_continue_is_detected_only_when_it_applies() {
     ];
     for (input, expected) in cases {
         let mut conn = ServerConn::new();
-        let _ = conn.feed(input);
+        let _feed_result = conn.feed(input);
         let ServerEvent::Request(req) = conn.poll().unwrap() else {
             panic!("expected a request");
         };
@@ -231,7 +232,7 @@ fn test_expect_continue_is_detected_only_when_it_applies() {
 #[test]
 fn test_send_continue_then_body_then_final_response() {
     let mut conn = ServerConn::new();
-    let _ = conn
+    let _feed_result = conn
         .feed(b"PUT /f HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n");
     first_request(&mut conn).unwrap();
     let mut out = Vec::new();
@@ -243,7 +244,7 @@ fn test_send_continue_then_body_then_final_response() {
         Err(HttpError::InterimNotAllowed)
     );
     assert!(matches!(conn.poll().unwrap(), ServerEvent::NeedInput));
-    let _ = conn.feed(b"abc");
+    let _feed_result = conn.feed(b"abc");
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Body(b"abc")));
     assert!(matches!(conn.poll().unwrap(), ServerEvent::RequestEnd));
     out.clear();
@@ -262,7 +263,7 @@ fn test_send_continue_refused_out_of_place() {
         Err(HttpError::InvalidState(_))
     ));
     // HTTP/1.0 clients must never get a 1xx (RFC 9110 section 15.2).
-    let _ = conn.feed(b"POST / HTTP/1.0\r\nContent-Length: 1\r\n\r\n");
+    let _feed_result = conn.feed(b"POST / HTTP/1.0\r\nContent-Length: 1\r\n\r\n");
     first_request(&mut conn).unwrap();
     assert_eq!(
         conn.send_continue(&mut out),
@@ -270,7 +271,7 @@ fn test_send_continue_refused_out_of_place() {
     );
     // After the final response has started.
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n");
+    let _feed_result = conn.feed(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n");
     first_request(&mut conn).unwrap();
     conn.respond(&Response::new(413), &mut out).unwrap();
     out.clear();
@@ -286,7 +287,7 @@ fn test_final_response_instead_of_continue_closes() {
     // Refusing the body without reading it: the client may or may not send
     // it, so the connection cannot be reused (RFC 9110 section 10.1.1).
     let mut conn = ServerConn::new();
-    let _ = conn
+    let _feed_result = conn
         .feed(b"POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 10\r\n\r\n");
     first_request(&mut conn).unwrap();
     let mut out = Vec::new();
@@ -304,7 +305,8 @@ fn test_answer_at_request_event_keeps_bodiless_connection_alive() {
     // A GET has no body, so answering it as soon as its head arrives
     // leaves nothing unread: the connection must stay open.
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n");
+    let _feed_result =
+        conn.feed(b"GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n");
     first_request(&mut conn).unwrap();
     let mut out = Vec::new();
     conn.respond(&Response::text(200, "a"), &mut out).unwrap();
@@ -323,7 +325,7 @@ fn test_answer_at_request_event_keeps_bodiless_connection_alive() {
 #[test]
 fn test_answer_at_request_event_with_unread_body_still_closes() {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\n");
+    let _feed_result = conn.feed(b"POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\n");
     first_request(&mut conn).unwrap();
     let mut out = Vec::new();
     conn.respond(&Response::new(200), &mut out).unwrap();
@@ -531,7 +533,8 @@ fn test_client_refuses_response_smuggling_shapes() {
     // splitting is refused rather than queued.
     let mut conn = ClientConn::new();
     conn.send_request(&get, &mut Vec::new()).unwrap();
-    let _ = conn.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nzHTTP/1.1 200 OK\r\n\r\n");
+    let _feed_result =
+        conn.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nzHTTP/1.1 200 OK\r\n\r\n");
     while !matches!(conn.poll().unwrap(), ClientEvent::ResponseEnd) {}
     assert_eq!(conn.poll().unwrap_err(), HttpError::UnexpectedData);
 }
@@ -546,7 +549,7 @@ fn test_content_length_integer_edges() {
         let input = format!("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {n}\r\n\r\n");
         let limits = Limits::new().with_max_body(u64::MAX);
         let mut conn = ServerConn::with_limits(limits);
-        let _ = conn.feed(input.as_bytes());
+        let _feed_result = conn.feed(input.as_bytes());
         conn.poll().map(|e| match e {
             ServerEvent::Request(r) => r.framing(),
             _ => BodyFraming::None,
@@ -630,7 +633,7 @@ fn test_get_with_content_length_body_then_pipelined_request_frames_both() {
 #[test]
 fn test_early_answer_with_unread_body_closes_before_smuggled_request() {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(
+    let _feed_result = conn.feed(
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 30\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: a\r\n\r\n",
     );
     assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
@@ -671,7 +674,7 @@ fn test_expect_variants_never_change_framing() {
         assert_eq!(targets(&events), ["/a", "/b"], "{name}: {events:?}");
         assert!(events.contains(&Ev::Body(b"hello".to_vec())), "{name}");
         let mut conn = ServerConn::new();
-        let _ = conn.feed(input.as_bytes());
+        let _feed_result = conn.feed(input.as_bytes());
         let ServerEvent::Request(req) = conn.poll().unwrap() else {
             panic!("{name}");
         };
@@ -685,7 +688,7 @@ fn test_expect_variants_never_change_framing() {
     let events = whole_and_split(input);
     assert_eq!(targets(&events), ["/a", "/b"]);
     let mut conn = ServerConn::new();
-    let _ = conn.feed(input);
+    let _feed_result = conn.feed(input);
     let ServerEvent::Request(req) = conn.poll().unwrap() else {
         panic!();
     };
@@ -716,7 +719,7 @@ fn test_host_percent_escapes_and_empty_host_with_port() {
     ] {
         let input = format!("GET / HTTP/1.1\r\nHost: {good}\r\n\r\n");
         let mut conn = ServerConn::new();
-        let _ = conn.feed(input.as_bytes());
+        let _feed_result = conn.feed(input.as_bytes());
         let ServerEvent::Request(req) = conn.poll().unwrap() else {
             panic!("Host: {good} refused");
         };
@@ -760,7 +763,7 @@ fn test_h2c_upgrade_is_served_as_http11() {
     assert!(!events.iter().any(|e| matches!(e, Ev::Upgraded(_))));
 
     let mut conn = ServerConn::new();
-    let _ = conn.feed(input);
+    let _feed_result = conn.feed(input);
     let ServerEvent::Request(req) = conn.poll().unwrap() else {
         panic!();
     };
@@ -783,7 +786,7 @@ fn test_h2c_upgrade_is_served_as_http11() {
 #[test]
 fn test_h2c_beside_websocket_offers_websocket_only() {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(
+    let _feed_result = conn.feed(
         b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: h2c, websocket\r\n\r\n",
     );
     let ServerEvent::Request(req) = conn.poll().unwrap() else {
@@ -828,7 +831,7 @@ fn test_switching_protocols_must_name_an_offered_protocol() {
         let mut conn = ServerConn::new();
         let input =
             format!("GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: {offer}\r\n\r\n");
-        let _ = conn.feed(input.as_bytes());
+        let _feed_result = conn.feed(input.as_bytes());
         while !matches!(conn.poll(), Ok(ServerEvent::RequestEnd)) {}
         let mut out = Vec::new();
         let result = conn.respond(&Response::switching_protocols(protocol), &mut out);
@@ -949,7 +952,7 @@ fn test_client_101_without_an_upgrade_protocol_is_unexpected_upgrade() {
         let mut conn = ClientConn::new();
         conn.send_request(&upgrade_request(), &mut Vec::new())
             .unwrap();
-        let _ = conn.feed(answer);
+        let _feed_result = conn.feed(answer);
         assert_eq!(
             conn.poll().unwrap_err(),
             HttpError::UnexpectedUpgrade,
@@ -984,7 +987,7 @@ fn test_server_101_before_the_upgrade_request_body_is_read_is_refused() {
     assert!(!conn.is_upgraded());
 
     assert!(matches!(conn.poll().unwrap(), ServerEvent::NeedInput));
-    let _ = conn.feed(b"hello");
+    let _feed_result = conn.feed(b"hello");
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Body(b"hello")));
     assert!(matches!(conn.poll().unwrap(), ServerEvent::RequestEnd));
     conn.respond(&Response::switching_protocols("websocket"), &mut out)
@@ -1176,7 +1179,7 @@ fn test_error_answer_never_reflects_the_refused_bytes() {
         ),
     ] {
         let mut conn = ServerConn::new();
-        let _ = conn.feed(input);
+        let _feed_result = conn.feed(input);
         let err = conn.poll().unwrap_err();
         assert_eq!(err, expected);
         let mut out = Vec::new();

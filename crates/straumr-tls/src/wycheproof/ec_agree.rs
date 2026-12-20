@@ -298,6 +298,6 @@ fn ed25519() {
             return Outcome::Rejected;
         };
         let pk = Ed25519PublicKey::from_bytes(raw);
-        outcome_of(pk.verify(&case.hex("msg"), &Ed25519Signature::from_bytes(sig)))
+        outcome_of(&pk.verify(&case.hex("msg"), &Ed25519Signature::from_bytes(sig)))
     });
 }

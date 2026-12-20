@@ -989,13 +989,13 @@ impl<R: RngCore> ServerConnection12<R> {
         }
         self.sent_close_notify = true;
         let body = [1u8, AlertDescription::CloseNotify.as_u8()];
-        let _ = self.emit_alert(&body);
+        drop(self.emit_alert(&body));
     }
 
     /// Queues a fatal alert with `description` and closes the connection
     /// (see [`crate::tls::Connection::abort_with_alert`]).
     pub(crate) fn abort(&mut self, description: AlertDescription) {
-        let _ = self.emit_alert(&[2u8, description.as_u8()]); // level = fatal
+        drop(self.emit_alert(&[2u8, description.as_u8()])); // level = fatal
         self.close();
     }
 
@@ -1043,7 +1043,7 @@ impl<R: RngCore> ServerConnection12<R> {
         loop {
             match self.next_message() {
                 Ok(Some(Incoming::Handshake(msg))) => {
-                    if let Err(e) = self.handle_handshake(msg) {
+                    if let Err(e) = self.handle_handshake(&msg) {
                         self.fail(&e);
                         return Err(e);
                     }
@@ -1108,13 +1108,18 @@ impl<R: RngCore> ServerConnection12<R> {
 
     fn fail(&mut self, error: &Error) {
         let body = [2u8, alert_for(error).as_u8()];
-        let _ = self.emit_alert(&body);
+        drop(self.emit_alert(&body));
         self.close();
     }
 
     fn write_plain_record(&mut self, ct: ContentType, payload: &[u8]) {
         for chunk in fragments(payload, MAX_PLAINTEXT_FRAGMENT) {
-            let _ = write_record(&mut self.outbuf, ct, self.negotiated_version, chunk);
+            drop(write_record(
+                &mut self.outbuf,
+                ct,
+                self.negotiated_version,
+                chunk,
+            ));
         }
     }
 
@@ -1157,9 +1162,10 @@ impl<R: RngCore> ServerConnection12<R> {
     /// to 256 bytes of padding on a full fragment), `2^14 + 256` for AEAD
     /// suites and for the plaintext records before the client's CCS.
     fn inbound_fragment_cap(&self) -> usize {
-        self.client_crypter
-            .as_ref()
-            .map_or(crate::tls::codec::MAX_FRAGMENT, |c| c.max_fragment_len())
+        self.client_crypter.as_ref().map_or(
+            crate::tls::codec::MAX_FRAGMENT,
+            super::super::crypto::record_prot::RecordProtection::max_fragment_len,
+        )
     }
 
     /// Pulls the next decoded message from the inbound buffer.
@@ -1315,8 +1321,8 @@ impl<R: RngCore> ServerConnection12<R> {
         Some(self.hs_pending.drain(..total).collect())
     }
 
-    fn handle_handshake(&mut self, msg: Vec<u8>) -> Result<(), Error> {
-        let mut c = ReadCursor::new(&msg);
+    fn handle_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
+        let mut c = ReadCursor::new(msg);
         let (msg_type, body) = read_handshake(&mut c)?;
         self.budget.control()?;
 
@@ -1327,13 +1333,13 @@ impl<R: RngCore> ServerConnection12<R> {
         }
 
         match self.state {
-            State::WaitClientHello => self.on_client_hello(msg_type, body, &msg),
-            State::WaitClientCertificate => self.on_client_certificate(msg_type, body, &msg),
-            State::WaitClientKeyExchange => self.on_client_key_exchange(msg_type, body, &msg),
-            State::WaitClientCertVerify => self.on_client_cert_verify(msg_type, body, &msg),
-            State::WaitClientFinished => self.on_client_finished(msg_type, body, &msg),
+            State::WaitClientHello => self.on_client_hello(msg_type, body, msg),
+            State::WaitClientCertificate => self.on_client_certificate(msg_type, body, msg),
+            State::WaitClientKeyExchange => self.on_client_key_exchange(msg_type, body, msg),
+            State::WaitClientCertVerify => self.on_client_cert_verify(msg_type, body, msg),
+            State::WaitClientFinished => self.on_client_finished(msg_type, body, msg),
             State::WaitResumedClientFinished => {
-                self.on_resumed_client_finished(msg_type, body, &msg)
+                self.on_resumed_client_finished(msg_type, body, msg)
             }
             State::Connected if msg_type == hs_type::CLIENT_HELLO => {
                 if !self.declined_hello {
@@ -1699,9 +1705,9 @@ impl<R: RngCore> ServerConnection12<R> {
             Some(policy) => {
                 mac.update(&[1u8, u8::from(policy.required)]);
                 for (subject, spki) in policy.roots.anchor_identities() {
-                    mac.update(&(subject.len() as u32).to_be_bytes());
+                    mac.update(&u32::try_from(subject.len()).ok()?.to_be_bytes());
                     mac.update(subject);
-                    mac.update(&(spki.len() as u32).to_be_bytes());
+                    mac.update(&u32::try_from(spki.len()).ok()?.to_be_bytes());
                     mac.update(spki);
                 }
                 // A distrust entry added since the ticket was issued must
@@ -1731,7 +1737,7 @@ impl<R: RngCore> ServerConnection12<R> {
         // SNI-less tickets compatible.
         if let Some(name) = self.peer_server_name.as_deref() {
             mac.update(b"sni");
-            mac.update(&(name.len() as u32).to_be_bytes());
+            mac.update(&u32::try_from(name.len()).ok()?.to_be_bytes());
             mac.update(name.to_ascii_lowercase().as_bytes());
         }
         let out = mac.finalize();
@@ -2610,7 +2616,7 @@ fn alert_for(error: &Error) -> AlertDescription {
 
 impl<R: RngCore> super::stream::ConnectionIo for ServerConnection12<R> {
     fn read_tls(&mut self, bytes: &[u8]) {
-        ServerConnection12::read_tls(self, bytes)
+        ServerConnection12::read_tls(self, bytes);
     }
     fn write_tls(&mut self) -> Vec<u8> {
         ServerConnection12::write_tls(self)
@@ -2830,7 +2836,7 @@ mod tests {
         s.read_tls(&rec);
         // The first record alone is under the cap; draining it yields no
         // complete message yet (Ok(None) - buffer just grows).
-        let _ = s.process_new_packets();
+        drop(s.process_new_packets());
 
         // Now dribble plenty of plaintext handshake records (each 16 KiB of
         // body) until we cross the 128 KiB ceiling. One of these must fail
@@ -3199,16 +3205,28 @@ mod tests {
         // CertificateList: u24 outer length wrapping u24-prefixed entries.
         let mut entries = Vec::new();
         let len = cert_der.len();
-        entries.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
+        entries.extend_from_slice(&[
+            len.to_le_bytes()[2],
+            len.to_le_bytes()[1],
+            len.to_le_bytes()[0],
+        ]);
         entries.extend_from_slice(cert_der);
         let mut body = Vec::new();
         let outer = entries.len();
-        body.extend_from_slice(&[(outer >> 16) as u8, (outer >> 8) as u8, outer as u8]);
+        body.extend_from_slice(&[
+            outer.to_le_bytes()[2],
+            outer.to_le_bytes()[1],
+            outer.to_le_bytes()[0],
+        ]);
         body.extend_from_slice(&entries);
         let mut raw = Vec::with_capacity(4 + body.len());
         raw.push(hs_type::CERTIFICATE);
         let bl = body.len();
-        raw.extend_from_slice(&[(bl >> 16) as u8, (bl >> 8) as u8, bl as u8]);
+        raw.extend_from_slice(&[
+            bl.to_le_bytes()[2],
+            bl.to_le_bytes()[1],
+            bl.to_le_bytes()[0],
+        ]);
         raw.extend_from_slice(&body);
         (body, raw)
     }

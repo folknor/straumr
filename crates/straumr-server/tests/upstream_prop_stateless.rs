@@ -169,7 +169,7 @@ proptest! {
     #[test]
     fn prop_copied_head_rebuilds_the_same_view(input in near_request()) {
         let mut conn = ServerConn::new();
-        let _ = conn.feed(&input);
+        let _feed_result = conn.feed(&input);
         if let Ok(ServerEvent::Request(head)) = conn.poll() {
             let (mut bytes, mut fields) = (Vec::new(), Vec::new());
             let facts = head.copy_into(&mut bytes, &mut fields);

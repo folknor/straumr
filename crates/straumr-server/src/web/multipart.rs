@@ -115,9 +115,9 @@ fn headers(data: &[u8]) -> io::Result<Event> {
             }
             for (k, v) in params(v, "form-data")? {
                 if k.eq_ignore_ascii_case("name") && !v.is_empty() {
-                    name = Some(v)
+                    name = Some(v);
                 } else if k.eq_ignore_ascii_case("filename") {
-                    filename = Some(v)
+                    filename = Some(v);
                 } else {
                     return Err(invalid());
                 }
@@ -130,7 +130,7 @@ fn headers(data: &[u8]) -> io::Result<Event> {
             if ty.to_ascii_lowercase().starts_with("multipart/") {
                 return Err(invalid());
             }
-            content_type = Some(ty.to_string())
+            content_type = Some(ty.to_string());
         } else if k.eq_ignore_ascii_case("content-type")
             || (k.eq_ignore_ascii_case("content-transfer-encoding")
                 && !matches!(
@@ -176,7 +176,7 @@ impl Multipart {
     pub async fn next(&mut self) -> io::Result<Option<Event>> {
         let result = self.advance().await;
         if result.is_err() {
-            self.state = State::Failed
+            self.state = State::Failed;
         }
         result
     }

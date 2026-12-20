@@ -118,7 +118,7 @@ impl Time {
     /// Callers that must fail closed on unparsable times use this.
     pub fn to_unix_checked(&self) -> Option<u64> {
         let (y, m, d, hh, mm, ss) = self.components()?;
-        let days = u64::try_from(days_from_civil(i64::try_from(y).ok()?, m, d)).ok()?;
+        let days = u64::try_from(days_from_civil(i64::from(y), m, d)).ok()?;
         Some(days * 86_400 + u64::from(hh) * 3600 + u64::from(mm) * 60 + u64::from(ss))
     }
 

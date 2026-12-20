@@ -9,6 +9,13 @@
 //! as stored, fixed, or dynamic Huffman, whichever is smallest. Output waits
 //! in a pending buffer of at most one block until the caller drains it.
 
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "DEFLATE window offsets and symbol widths are bounded by the format, and bit output takes the low bits"
+)]
+
 use alloc::{vec, vec::Vec};
 
 use super::huffman;

@@ -29,7 +29,7 @@ fn exchange(s: &mut TcpStream) {
     while !head.ends_with(b"\r\n\r\n") {
         s.read_exact(&mut byte).unwrap();
         head.push(byte[0]);
-        assert!(head.len() < 4096)
+        assert!(head.len() < 4096);
     }
     assert!(head.starts_with(b"HTTP/1.1 204"), "{head:?}");
 }

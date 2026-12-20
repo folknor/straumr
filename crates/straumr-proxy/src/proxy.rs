@@ -268,13 +268,7 @@ impl Target {
     }
     /// What a PAC script may see. Never userinfo, a query or a fragment, and
     /// only the origin of a secure URL.
-    #[cfg_attr(
-        not(any(windows, target_os = "macos", feature = "pac")),
-        expect(
-            dead_code,
-            reason = "Windows, macOS and the script backend consume the PAC URL"
-        )
-    )]
+    #[cfg(any(test, windows, target_os = "macos", feature = "pac"))]
     pub(crate) fn pac_url(&self) -> String {
         let (path, default) = match self.scheme.as_str() {
             "http" | "ws" => (self.path.as_str(), 80),

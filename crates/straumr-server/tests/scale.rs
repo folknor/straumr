@@ -26,7 +26,7 @@ async fn head(peer: &mut TcpStream) -> String {
     let mut head = vec![];
     while !head.ends_with(b"\r\n\r\n") {
         head.push(peer.read_u8().await.unwrap());
-        assert!(head.len() < 4096)
+        assert!(head.len() < 4096);
     }
     String::from_utf8(head).unwrap()
 }
@@ -94,7 +94,7 @@ async fn scale_stream() {
                 break;
             }
             assert!(buf[..n].iter().all(|b| *b == 42));
-            total += n as u64
+            total += n as u64;
         }
         assert_eq!(total, N);
         Reply::reader(
@@ -118,7 +118,7 @@ async fn scale_stream() {
         }
         if i % 1024 == 1023 {
             samples.push(rss());
-            tokio::time::sleep(Duration::from_millis(15)).await
+            tokio::time::sleep(Duration::from_millis(15)).await;
         }
     }
     assert!(head(&mut s).await.starts_with("HTTP/1.1 200"));
@@ -130,7 +130,7 @@ async fn scale_stream() {
         }
         if i % 1024 == 1023 {
             samples.push(rss());
-            tokio::time::sleep(Duration::from_millis(30)).await
+            tokio::time::sleep(Duration::from_millis(30)).await;
         }
     }
     println!(

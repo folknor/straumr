@@ -27,7 +27,7 @@ fn wire(app: &Arc<App>, msg: &str) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let mut server = blocking::Server::new(App::default()).tcp(listener);
-    server.app = app.clone();
+    server.app = std::sync::Arc::<_>::clone(app);
     let stop = server.shutdown_handle();
     let task = std::thread::spawn(move || server.serve().unwrap());
     peer.write_all(msg.as_bytes()).unwrap();
@@ -140,7 +140,7 @@ fn escaped_body_cannot_read_another_request() {
         "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\n1234GET / HTTP/1.1\r\nHost: a\r\n\r\n",
     );
     assert!(out.contains("connection: close"));
-    assert!(block_on(rx.recv().unwrap().collect(100)).is_err())
+    assert!(block_on(rx.recv().unwrap().collect(100)).is_err());
 }
 #[test]
 fn forwarding_spoofs() {
@@ -248,7 +248,7 @@ fn direct_router_oauth_json_form() {
     assert_eq!(
         block_on(req.body.json::<serde_json::Value>(100)).unwrap()["x"],
         3
-    )
+    );
 }
 #[cfg(feature = "multipart")]
 #[test]
@@ -264,7 +264,7 @@ fn multipart_limits() {
             let mut data = vec![];
             while let Some(event) = m.next().await? {
                 if let Event::Data(d) = event {
-                    data.extend(d)
+                    data.extend(d);
                 }
             }
             Ok::<_, std::io::Error>(data)
@@ -285,7 +285,7 @@ fn multipart_limits() {
             ..limits
         },
     ] {
-        assert!(parse(sample, l).is_err())
+        assert!(parse(sample, l).is_err());
     }
     for data in [
         sample.replace("name=b", "name=b; name=a"),
@@ -293,7 +293,7 @@ fn multipart_limits() {
         sample.replace("--abc--", "--abc"),
         sample.replace("name=b", "name=b\r\nContent-Type: multipart/mixed"),
     ] {
-        assert!(parse(&data, limits).is_err())
+        assert!(parse(&data, limits).is_err());
     }
     assert_eq!(parse("--abc--\r\n", limits).unwrap(), b"");
     assert!(
@@ -305,7 +305,7 @@ fn multipart_limits() {
     );
     for n in 8090..8200 {
         let s = sample.replace("first", &"a".repeat(n));
-        assert_eq!(parse(&s, limits).unwrap().len(), n + 13)
+        assert_eq!(parse(&s, limits).unwrap().len(), n + 13);
     }
 }
 
@@ -351,7 +351,7 @@ fn validators_before_ranges() {
             status
         );
     }
-    assert_eq!(get("Accept-Encoding: *;q=0\r\n").status(), 406)
+    assert_eq!(get("Accept-Encoding: *;q=0\r\n").status(), 406);
 }
 #[cfg(all(feature = "files", unix))]
 #[test]
@@ -385,7 +385,7 @@ fn disk_variants_and_traversal() {
                 .response
                 .status(),
             404
-        )
+        );
     }
     let serve = |s: &str| dir.serve(&head(s).view(), "a", "text/plain");
     let reply = serve("Accept-Encoding: br, gzip;q=0\r\nRange: bytes=1-2\r\n");
@@ -410,7 +410,7 @@ fn disk_variants_and_traversal() {
             .response
             .status(),
         412
-    )
+    );
 }
 #[cfg(feature = "compression")]
 #[test]
@@ -480,7 +480,7 @@ fn independent_codecs() {
                 .header_value("content-encoding")
                 .unwrap_or_default(),
             expected.as_bytes()
-        )
+        );
     }
 }
 

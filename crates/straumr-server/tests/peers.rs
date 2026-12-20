@@ -109,7 +109,7 @@ fn websocket() {
     assert_eq!(ws.read().unwrap().as_text(), Some("hi"));
     let mut response = [0; 12];
     peer.read_exact(&mut response).unwrap();
-    assert_eq!(&response, b"HTTP/1.1 101")
+    assert_eq!(&response, b"HTTP/1.1 101");
 }
 use straumr_tls::{
     TlsStream,
@@ -189,7 +189,7 @@ fn tls_callback() {
     let mut out = String::new();
     s.read_to_string(&mut out).unwrap();
     assert!(out.ends_with("done"));
-    task.join().unwrap()
+    task.join().unwrap();
 }
 #[test]
 fn same_wire() {
@@ -210,7 +210,7 @@ fn same_wire() {
                             Response::text(200, "done"),
                         )
                     })
-                    .unwrap()
+                    .unwrap();
                 } else {
                     serve_connection(stream, &app(), config(), ContextInfo::default()).unwrap();
                 }

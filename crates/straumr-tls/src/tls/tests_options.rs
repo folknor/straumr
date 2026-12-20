@@ -255,6 +255,10 @@ fn ecdsa_identity() -> (Vec<Vec<u8>>, SigningKey) {
 
 /// Runs one handshake between `server_cfg` and `client_cfg` and returns
 /// the suite both sides agreed on, or the server's error.
+#[expect(
+    clippy::unwrap_in_result,
+    reason = "The fixture client must construct before negotiation can be checked"
+)]
 fn negotiate(server_cfg: &Config, client_cfg: &Config) -> Result<u16, Error> {
     let mut client = Connection::client(client_cfg).unwrap();
     let mut server = Connection::server(server_cfg)?;
@@ -681,6 +685,10 @@ impl Recorder {
 }
 
 impl crate::tls::CertificateVerifier for Recorder {
+    #[expect(
+        clippy::unwrap_in_result,
+        reason = "A poisoned fixture lock must fail the test independently of certificate verification"
+    )]
     fn verify(&self, peer: &crate::tls::PeerCertificates<'_>) -> Result<(), AlertDescription> {
         self.seen.lock().unwrap().push((
             peer.chain.to_vec(),
@@ -705,7 +713,7 @@ fn client_certificate_verifier_chooses_the_alert() {
         // Verification off: the verifier alone rejects, with its alert.
         let rejecter = Recorder::new(Err(AlertDescription::UNKNOWN_CA));
         let client_cfg = unverifying_client(v, v)
-            .certificate_verifier(rejecter.clone())
+            .certificate_verifier(std::sync::Arc::<Recorder>::clone(&rejecter))
             .build();
         let mut client = Connection::client(&client_cfg).unwrap();
         let mut server = Connection::server(&server_cfg).unwrap();
@@ -733,7 +741,7 @@ fn client_certificate_verifier_chooses_the_alert() {
         // and its approval lets the handshake complete.
         let approver = Recorder::new(Ok(()));
         let client_cfg = verifying_client(v, v, ca.roots())
-            .certificate_verifier(approver.clone())
+            .certificate_verifier(std::sync::Arc::<Recorder>::clone(&approver))
             .build();
         let mut client = Connection::client(&client_cfg).unwrap();
         let mut server = Connection::server(&server_cfg).unwrap();
@@ -746,7 +754,7 @@ fn client_certificate_verifier_chooses_the_alert() {
         // verifier is never consulted (it cannot override a rejection).
         let bystander = Recorder::new(Ok(()));
         let client_cfg = verifying_client(v, v, RootCertStore::new())
-            .certificate_verifier(bystander.clone())
+            .certificate_verifier(std::sync::Arc::<Recorder>::clone(&bystander))
             .build();
         let mut client = Connection::client(&client_cfg).unwrap();
         let mut server = Connection::server(&server_cfg).unwrap();
@@ -769,7 +777,7 @@ fn server_certificate_verifier_chooses_the_alert() {
         let server_cfg = server_builder(v, v, vec![server_leaf.clone()], server_key.clone())
             .client_auth(crate::tls::ClientAuth::new(ca.roots(), true))
             .verification_time(now())
-            .certificate_verifier(verifier.clone())
+            .certificate_verifier(std::sync::Arc::<Recorder>::clone(&verifier))
             .build();
         let client_cfg = unverifying_client(v, v)
             .identity(vec![client_leaf.clone()], client_key.clone())

@@ -86,7 +86,7 @@ pub(crate) trait Wire {
         let (upload, body) = Upload::new(
             cfg,
             req.head.view().expects_continue(),
-            req.body.failure.clone(),
+            std::sync::Arc::<_>::clone(&req.body.failure),
         );
         req.body = body;
         Box::pin(upload.run(self, c, cfg, Box::pin(app.call(req)))).await
@@ -136,6 +136,15 @@ impl Wire for Memory<'_> {
     async fn read(&mut self, b: &mut [u8], _: Deadline) -> io::Result<usize> {
         io::Read::read(&mut self.0, b)
     }
+    async fn idle_read(
+        &mut self,
+        b: &mut [u8],
+        deadline: Deadline,
+        _shrink: &mut (dyn FnMut() + Send),
+    ) -> io::Result<usize> {
+        // In-memory input is immediately available or already at EOF.
+        self.read(b, deadline).await
+    }
     async fn write(&mut self, b: &[u8], _: Deadline) -> io::Result<()> {
         self.1.extend_from_slice(b);
         Ok(())
@@ -170,9 +179,9 @@ async fn receive(w: &mut impl Wire, c: &mut ServerConn, d: Deadline) -> io::Resu
     }
     let n = w.read(dest, d).await?;
     if n == 0 {
-        c.feed_eof()
+        c.feed_eof();
     } else {
-        c.commit(n)
+        c.commit(n);
     }
     Ok(())
 }
@@ -209,7 +218,7 @@ impl Meter {
         self.progress += n;
         if self.progress >= BLOCK {
             self.progress %= BLOCK;
-            self.window = self.full
+            self.window = self.full;
         }
     }
     /// True once, if a Continue is due before the next read.
@@ -230,15 +239,19 @@ impl Upload {
     fn new(cfg: Config, expect: bool, failure: Arc<AtomicU16>) -> (Self, Body) {
         let (tx, demand) = async_channel::bounded(1);
         let (send, rx) = async_channel::bounded(1);
-        let mut body = Body::new(Box::new(Incoming {
-            back: Some(tx),
-            pull: true,
-            data: Box::pin(rx),
-            pending: false,
-            ended: false,
-            current: Cursor::new(vec![]),
-        }));
-        body.failure = failure.clone();
+        let body = Body {
+            source: Some(Box::new(Incoming {
+                back: Some(tx),
+                pull: true,
+                data: Box::pin(rx),
+                pending: false,
+                ended: false,
+                current: Cursor::new(Vec::new()),
+            })),
+            left: u64::MAX,
+            known: None,
+            failure: Arc::clone(&failure),
+        };
         (
             Self {
                 demand,
@@ -254,7 +267,7 @@ impl Upload {
     // Only a buffered error may replace the latched status.
     fn fail(&self, status: u16, error: io::Error) {
         self.failure.store(status, Ordering::Release);
-        let _ = self.send.try_send(Err(error));
+        drop(self.send.try_send(Err(error)));
         self.send.close();
     }
     async fn run(
@@ -265,12 +278,8 @@ impl Upload {
         mut task: TaskOrBorrow<'_>,
     ) -> io::Result<Reply> {
         let mut events = 0;
+        let mut terminal = None;
         loop {
-            events += 1;
-            if events == 128 {
-                futures_lite::future::yield_now().await;
-                events = 0;
-            }
             let demand = or(async { Err(task.as_mut().await) }, async {
                 Ok(self.demand.recv().await.ok())
             })
@@ -283,30 +292,50 @@ impl Upload {
             if self.demand.is_closed() {
                 return Ok(task.await);
             }
+            self.spare.clear();
             loop {
+                if let Some(result) = terminal.take() {
+                    match result {
+                        Ok(()) => drop(self.send.try_send(Ok(Vec::new()))),
+                        Err((status, error)) => self.fail(status, error),
+                    }
+                    return Ok(task.await);
+                }
+                events += 1;
+                if events == 128 {
+                    futures_lite::future::yield_now().await;
+                    events = 0;
+                }
                 match c.poll() {
                     Err(e) => {
-                        self.fail(
+                        terminal = Some(Err((
                             e.status().unwrap_or(400),
                             io::Error::new(io::ErrorKind::InvalidData, e),
-                        );
-                        return Ok(task.await);
+                        )));
+                        if !self.spare.is_empty() {
+                            break;
+                        }
                     }
                     Ok(ServerEvent::Body(bytes)) => {
                         self.meter.received(bytes.len());
-                        self.spare.clear();
+                        // Join decoded fragments already in the parser buffer.
+                        // This amortizes the task wakeup over a block of data.
                         self.spare.extend_from_slice(bytes);
-                        let packet = std::mem::take(&mut self.spare);
-                        if self.send.try_send(Ok(packet)).is_err() {
-                            return Ok(task.await);
+                        if self.spare.len() >= BLOCK {
+                            break;
                         }
-                        break;
                     }
                     Ok(ServerEvent::RequestEnd) => {
-                        let _ = self.send.try_send(Ok(Vec::new()));
-                        return Ok(task.await);
+                        terminal = Some(Ok(()));
+                        if !self.spare.is_empty() {
+                            break;
+                        }
                     }
                     Ok(ServerEvent::NeedInput) => {
+                        // Deliver available bytes before waiting for more input.
+                        if !self.spare.is_empty() {
+                            break;
+                        }
                         if self.meter.interim() {
                             let mut out = vec![];
                             c.send_continue(&mut out).map_err(io::Error::other)?;
@@ -347,6 +376,10 @@ impl Upload {
                     }
                     _ => return Err(io::Error::other("unexpected upload state")),
                 }
+            }
+            let packet = std::mem::take(&mut self.spare);
+            if self.send.try_send(Ok(packet)).is_err() {
+                return Ok(task.await);
             }
         }
     }
@@ -472,7 +505,7 @@ async fn answer(
     bufs: &mut Out,
 ) -> io::Result<Option<Upgrade>> {
     if old && reply.response.outgoing_body() == crate::OutgoingBody::Chunked {
-        reply = Response::new(505).close().into()
+        reply = Response::new(505).close().into();
     }
     let tunnel = c
         .request()
@@ -481,7 +514,7 @@ async fn answer(
         || (tunnel && !(upgrade && reply.upgrade.as_ref().is_some_and(|u| w.takes(u))))
         || (reply.response.body_bytes().is_none() != reply.source.is_some())
     {
-        reply = Response::new(500).close().into()
+        reply = Response::new(500).close().into();
     }
     // For length zero the head itself completes the download.
     if !head
@@ -512,7 +545,7 @@ async fn answer(
         BodyPlan::None => {}
         BodyPlan::Raw => {
             for part in reply.response.body_bytes().unwrap().chunks(BLOCK) {
-                w.write(part, cfg.budget(cfg.write_timeout)).await?
+                w.write(part, cfg.budget(cfg.write_timeout)).await?;
             }
         }
         BodyPlan::Stream => {
@@ -565,7 +598,7 @@ async fn answer(
             out.clear();
             c.end_body(out).map_err(io::Error::other)?;
             if !out.is_empty() {
-                w.write(out, cfg.budget(cfg.write_timeout)).await?
+                w.write(out, cfg.budget(cfg.write_timeout)).await?;
             }
         }
     }
@@ -625,9 +658,9 @@ pub(crate) async fn drive(
                         w.idle(false);
                         n.map(|n| {
                             if n == 0 {
-                                c.feed_eof()
+                                c.feed_eof();
                             } else {
-                                assert_eq!(c.feed(&first[..n]), n)
+                                assert_eq!(c.feed(&first[..n]), n);
                             }
                         })
                     } else {
@@ -639,7 +672,7 @@ pub(crate) async fn drive(
                         }
                         if c.progress() == Progress::Head {
                             c.feed_eof();
-                            let _ = c.poll();
+                            drop(c.poll());
                             answer(
                                 w,
                                 &mut c,
@@ -684,11 +717,11 @@ pub(crate) async fn drive(
         let is_head = h.method_str() == "HEAD";
         let mut req = Request::new(head, vec![]);
         req.info = info.clone();
-        let failure = req.body.failure.clone();
+        let failure = std::sync::Arc::<_>::clone(&req.body.failure);
         let reply = w.exchange(&mut c, app, cfg, req).await?;
         let unread = c.progress() == Progress::Body || failure.load(Ordering::Acquire) != 0;
         if w.stopping() {
-            c.set_keep_alive(false)
+            c.set_keep_alive(false);
         }
         let state = Box::pin(answer(
             w, &mut c, cfg, reply, is_head, old, upgrade, &mut bufs,

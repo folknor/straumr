@@ -7,7 +7,7 @@ static TABLES: [[u32; 256]; 16] = build_tables();
 
 const fn build_tables() -> [[u32; 256]; 16] {
     let mut tables = [[0u32; 256]; 16];
-    let mut i = 0;
+    let mut i = 0_u16;
     while i < 256 {
         let mut crc = i as u32;
         let mut bit = 0;
@@ -19,7 +19,7 @@ const fn build_tables() -> [[u32; 256]; 16] {
             };
             bit += 1;
         }
-        tables[0][i] = crc;
+        tables[0][i as usize] = crc;
         i += 1;
     }
     let mut k = 1;

@@ -674,7 +674,11 @@ mod tests {
             );
             for spki in [&rsae_spki, &unrestricted] {
                 let pk = AnyPublicKey::from_spki_der(spki).unwrap();
-                assert_eq!(pk.signature_algorithm(&algid).map(|a| a.id()), Some(id));
+                assert_eq!(
+                    pk.signature_algorithm(&algid)
+                        .map(crate::signature_registry::SignatureAlgorithm::id),
+                    Some(id)
+                );
                 pk.verify(&algid, b"hi", sig).unwrap();
                 assert!(pk.verify(&algid, b"hi", other).is_err());
             }

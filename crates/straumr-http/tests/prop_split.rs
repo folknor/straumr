@@ -339,7 +339,7 @@ fn drive_pipelined(pieces: &[&[u8]], heads: &[bool]) -> Vec<Ev> {
             }
             Ok(ClientEvent::Closed) => {
                 events.push(Ev::Closed);
-                events.push(Ev::Body(vec![conn.outstanding() as u8]));
+                events.push(Ev::Body(vec![u8::try_from(conn.outstanding()).unwrap()]));
                 return events;
             }
             Ok(other) => {

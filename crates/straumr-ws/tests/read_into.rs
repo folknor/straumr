@@ -19,9 +19,9 @@ thread_local! {
 }
 
 fn record() {
-    let _ = MEASURING.try_with(|m| {
+    let _measurement = MEASURING.try_with(|m| {
         if m.get() {
-            let _ = ALLOCATIONS.try_with(|a| a.set(a.get() + 1));
+            let _try_with_result = ALLOCATIONS.try_with(|a| a.set(a.get() + 1));
         }
     });
 }

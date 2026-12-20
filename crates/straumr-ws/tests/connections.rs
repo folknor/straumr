@@ -151,7 +151,7 @@ async fn test_ten_thousand_idle_connections() {
     let conn = Connection::server()
         .with_keepalive(Keepalive::new().with_ping_interval(Duration::from_secs(30)));
     let (mut recv, _send) = WebSocket::from_upgraded(a, &[], conn).split();
-    let _ = tokio::time::timeout(Duration::from_millis(1), first(&mut recv)).await;
+    drop(tokio::time::timeout(Duration::from_millis(1), first(&mut recv)).await);
     let with_timer = heap() - base - held;
     println!("split, with a keepalive: {with_timer} bytes");
     assert!(with_timer <= 1536, "{with_timer}");

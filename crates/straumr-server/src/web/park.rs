@@ -69,7 +69,7 @@ impl Poller {
             spare: Mutex::default(),
             ids: Default::default(),
         });
-        let watcher = poller.clone();
+        let watcher = std::sync::Arc::<_>::clone(&poller);
         let thread = thread::Builder::new()
             .name("straumr-poll".into())
             .spawn(move || watcher.watch())?;
@@ -176,8 +176,8 @@ impl Poller {
         }
         // Handed over this way so that a failed spawn gives it back.
         let first = Arc::new(Mutex::new(Some(job)));
-        let handed = first.clone();
-        let poller = self.clone();
+        let handed = std::sync::Arc::<_>::clone(&first);
+        let poller = std::sync::Arc::<_>::clone(self);
         let spawned = thread::Builder::new()
             .name("straumr-http".into())
             .spawn(move || {
@@ -322,7 +322,7 @@ impl Bell {
     }
     fn ring(&self) {
         // A full queue rings already.
-        let _ = self.0.send(&[0]);
+        drop(self.0.send(&[0]));
     }
     fn drain(&self) {
         let mut buf = [0; 64];
@@ -334,7 +334,10 @@ fn timespec(timeout: Duration) -> rustix::event::Timespec {
     // A day at most: old Linux kernels refuse timeouts past 24 days.
     let timeout = timeout.min(Duration::from_secs(86400));
     rustix::event::Timespec {
-        tv_sec: timeout.as_secs() as _,
+        tv_sec: timeout
+            .as_secs()
+            .try_into()
+            .expect("timeout is capped at a day"),
         tv_nsec: timeout.subsec_nanos() as _,
     }
 }
@@ -371,7 +374,7 @@ mod sys {
             )?)
         }
         pub fn delete(&self, socket: &Endpoint, _key: u64) {
-            let _ = epoll::delete(&self.epoll, socket.fd());
+            let _delete_result = epoll::delete(&self.epoll, socket.fd());
         }
         pub fn ring(&self) {
             self.bell.ring();

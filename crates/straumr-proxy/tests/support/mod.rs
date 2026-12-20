@@ -54,7 +54,7 @@ pub fn serve(f: impl Fn(TcpStream) + Send + Sync + 'static) -> SocketAddr {
     let f = Arc::new(f);
     thread::spawn(move || {
         for socket in listener.incoming().flatten() {
-            let f = f.clone();
+            let f = Arc::clone(&f);
             socket.set_read_timeout(Some(LIMIT)).unwrap();
             thread::spawn(move || f(socket));
         }
@@ -83,10 +83,10 @@ pub fn head(io: &mut impl Read) -> Vec<u8> {
 /// Says hello first, then echoes, as mail servers speak before the client.
 pub fn greeter() -> SocketAddr {
     serve(|mut s| {
-        let _ = s.write_all(b"hello\n");
+        drop(s.write_all(b"hello\n"));
         let mut buf = [0; 4096];
         while let Ok(n @ 1..) = s.read(&mut buf) {
-            let _ = s.write_all(&buf[..n]);
+            drop(s.write_all(&buf[..n]));
         }
     })
 }
@@ -108,13 +108,13 @@ fn http(io: &mut (impl Read + Write), log: &Log) {
 }
 pub fn http_origin() -> (SocketAddr, Log) {
     let log = Log::default();
-    let seen = log.clone();
+    let seen = std::sync::Arc::<_>::clone(&log);
     (serve(move |mut s| http(&mut s, &seen)), log)
 }
 pub fn https_origin() -> (SocketAddr, Log, TlsPolicy) {
     let (config, policy) = identity(&[b"http/1.1"]);
     let log = Log::default();
-    let seen = log.clone();
+    let seen = std::sync::Arc::<_>::clone(&log);
     let addr = serve(move |s| {
         if let Ok(mut s) = TlsStream::new(s, Connection::server(&config).unwrap()) {
             http(&mut s, &seen);
@@ -135,16 +135,16 @@ pub struct Rules {
 /// holds what clients sent to open tunnels.
 pub fn proxy(rules: Rules) -> (SocketAddr, Log) {
     let log = Log::default();
-    let seen = log.clone();
+    let seen = std::sync::Arc::<_>::clone(&log);
     let addr = serve(move |s| {
-        let _ = match &rules.tls {
+        drop(match &rules.tls {
             None => {
                 let mut client = s.try_clone().unwrap();
                 tunnel(&mut client, &rules, &seen).map(|up| splice(s, up))
             }
             Some(config) => TlsStream::new(s, Connection::server(config).unwrap())
                 .and_then(|mut tls| tunnel(&mut tls, &rules, &seen).map(|up| relay(tls, up))),
-        };
+        });
     });
     (addr, log)
 }
@@ -164,6 +164,10 @@ fn take<const N: usize>(io: &mut impl Read, log: &mut Vec<u8>) -> io::Result<[u8
     log.extend_from_slice(&buf);
     Ok(buf)
 }
+#[expect(
+    clippy::unwrap_in_result,
+    reason = "The fixture sends ASCII strings and invalid UTF-8 must fail the fixture"
+)]
 fn until_nul(io: &mut impl Read, log: &mut Vec<u8>) -> io::Result<String> {
     let mut out = Vec::new();
     loop {
@@ -173,6 +177,10 @@ fn until_nul(io: &mut impl Read, log: &mut Vec<u8>) -> io::Result<String> {
         }
     }
 }
+#[expect(
+    clippy::unwrap_in_result,
+    reason = "The fixture sends ASCII credentials and invalid UTF-8 must fail the fixture"
+)]
 fn counted(io: &mut impl Read, log: &mut Vec<u8>) -> io::Result<String> {
     let [n] = take(io, log)?;
     let mut out = Vec::new();
@@ -181,12 +189,20 @@ fn counted(io: &mut impl Read, log: &mut Vec<u8>) -> io::Result<String> {
     }
     Ok(String::from_utf8(out).unwrap())
 }
+#[expect(
+    clippy::unwrap_in_result,
+    reason = "Poisoning the shared test transcript indicates a fixture failure"
+)]
 fn tunnel(io: &mut (impl Read + Write), rules: &Rules, log: &Log) -> io::Result<TcpStream> {
     let mut sent = Vec::new();
     let result = negotiate(io, rules, &mut sent);
     log.lock().unwrap().push(sent);
     result
 }
+#[expect(
+    clippy::unwrap_in_result,
+    reason = "The test peer expects the recorded handshake to be ASCII"
+)]
 fn negotiate(
     io: &mut (impl Read + Write),
     rules: &Rules,
@@ -272,8 +288,8 @@ fn negotiate(
 }
 fn splice(client: TcpStream, up: TcpStream) {
     let copy = |mut from: TcpStream, mut to: TcpStream| {
-        let _ = io::copy(&mut from, &mut to);
-        let _ = to.shutdown(Shutdown::Write);
+        drop(io::copy(&mut from, &mut to));
+        drop(to.shutdown(Shutdown::Write));
     };
     let pair = (client.try_clone().unwrap(), up.try_clone().unwrap());
     thread::spawn(move || copy(pair.0, pair.1));
@@ -300,7 +316,7 @@ fn relay(mut tls: TlsStream<TcpStream>, mut up: TcpStream) {
         }
         match up.read(&mut buf) {
             Ok(0) => {
-                let _ = tls.close();
+                drop(tls.close());
                 return;
             }
             Ok(n) => {

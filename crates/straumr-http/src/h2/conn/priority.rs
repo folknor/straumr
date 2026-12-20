@@ -68,7 +68,9 @@ impl PriorityParams {
             };
             s.params()?;
             match (key, item) {
-                (b"u", Item::Int(u)) if (0..=7).contains(&u) => p.urgency = u as u8,
+                (b"u", Item::Int(u)) if (0..=7).contains(&u) => {
+                    p.urgency = u8::try_from(u).expect("urgency is between zero and seven");
+                }
                 (b"i", Item::Bool(i)) => p.incremental = i,
                 // Wrong type or out of range: ignored (RFC 9218 section 4).
                 (b"u", _) | (b"i", _) => {}

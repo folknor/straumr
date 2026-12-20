@@ -1502,20 +1502,16 @@ impl ClientConnection {
         // Otherwise build the plain (possibly GREASE) ClientHello via
         // build_client_hello with `ech_override = None`.
 
-        let hello = conn
-            .build_client_hello(
-                random,
-                String::from(server_name),
-                &effective_suites,
-                groups,
-                share_groups,
-                &[],
-                None,
-                None,
-            )
-            // See the `ech` arm above: CH1 carries only locally configured
-            // material, so this cannot be driven by a peer.
-            .expect("locally configured ClientHello exceeds the TLS wire limits");
+        let hello = conn.build_client_hello(
+            random,
+            server_name,
+            &effective_suites,
+            groups,
+            share_groups,
+            &[],
+            None,
+            None,
+        )?;
 
         // Pre-set the transcript alg so the CH update settles the
         // ClientEarlyTrafficSecret derivation below at the right hash.
@@ -1528,7 +1524,7 @@ impl ClientConnection {
         // seed the 1.2 engine's transcript with them (the 1.2 server hashed
         // these same bytes).
         conn.sent_client_hello = hello.clone();
-        conn.core.emit_handshake(hello);
+        conn.core.emit_handshake(&hello);
 
         // 0-RTT: install the client-early-traffic write key so the caller
         // can stream early data right after this constructor returns. The
@@ -1589,7 +1585,7 @@ impl ClientConnection {
     fn build_client_hello(
         &self,
         random: Random,
-        server_name: String,
+        server_name: &str,
         suites: &[CipherSuite],
         groups: &[NamedGroup],
         share_only: &[NamedGroup],
@@ -1667,7 +1663,7 @@ impl ClientConnection {
         // server name or the name is an IP literal (still verified against
         // the certificate's iPAddress SAN entries). This covers the ECH inner
         // hello too, whose padding then accounts for the missing extension.
-        if let Some(host) = super::common::sni_host_name(&server_name) {
+        if let Some(host) = super::common::sni_host_name(server_name) {
             extensions.insert(0, ext::server_name(host));
         }
         if !self.config.alpn_protocols.is_empty() {
@@ -1675,7 +1671,7 @@ impl ClientConnection {
                 .config
                 .alpn_protocols
                 .iter()
-                .map(|v| v.as_slice())
+                .map(alloc::vec::Vec::as_slice)
                 .collect();
             extensions.push(ext::alpn_protocols(&protos));
         }
@@ -1823,7 +1819,8 @@ impl ClientConnection {
                 now_s.saturating_sub(then_s).saturating_mul(1000)
             })
             .unwrap_or(0);
-        let elapsed_ms_u32 = elapsed_ms as u32;
+        let elapsed_ms_u32 = u32::try_from(elapsed_ms & u64::from(u32::MAX))
+            .expect("ticket age is reduced modulo 2^32");
         elapsed_ms_u32.wrapping_add(session.age_add)
     }
 
@@ -1928,7 +1925,7 @@ impl ClientConnection {
     /// state machine, bypassing the record layer. Used to exercise
     /// post-handshake rules a well-behaved peer's record stream cannot reach.
     #[cfg(test)]
-    pub(crate) fn handle_handshake_for_test(&mut self, msg: Vec<u8>) -> Result<(), Error> {
+    pub(crate) fn handle_handshake_for_test(&mut self, msg: &[u8]) -> Result<(), Error> {
         self.handle_handshake(msg)
     }
 
@@ -2013,7 +2010,7 @@ impl ClientConnection {
         loop {
             match self.core.next_message() {
                 Ok(Some(Incoming::Handshake(msg))) => {
-                    if let Err(e) = self.handle_handshake(msg) {
+                    if let Err(e) = self.handle_handshake(&msg) {
                         self.fail(&e);
                         return Err(e);
                     }
@@ -2104,16 +2101,16 @@ impl ClientConnection {
         self.pending_flight = None;
     }
 
-    fn handle_handshake(&mut self, msg: Vec<u8>) -> Result<(), Error> {
-        let mut c = ReadCursor::new(&msg);
+    fn handle_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
+        let mut c = ReadCursor::new(msg);
         let (msg_type, body) = read_handshake(&mut c)?;
 
         match self.state {
-            State::WaitServerHello => self.on_server_hello(msg_type, body, &msg),
-            State::WaitEncryptedExtensions => self.on_encrypted_extensions(msg_type, &msg),
-            State::WaitCertificate => self.on_certificate(msg_type, body, &msg),
-            State::WaitCertificateVerify => self.on_certificate_verify(msg_type, body, &msg),
-            State::WaitFinished => self.on_finished(msg_type, body, &msg),
+            State::WaitServerHello => self.on_server_hello(msg_type, body, msg),
+            State::WaitEncryptedExtensions => self.on_encrypted_extensions(msg_type, msg),
+            State::WaitCertificate => self.on_certificate(msg_type, body, msg),
+            State::WaitCertificateVerify => self.on_certificate_verify(msg_type, body, msg),
+            State::WaitFinished => self.on_finished(msg_type, body, msg),
             // Suspended mid-flight awaiting our own external signature; the peer
             // must not be sending anything yet.
             State::AwaitingCertVerifySignature => Err(Error::UnexpectedMessage),
@@ -2235,7 +2232,7 @@ impl ClientConnection {
         // Emit the message under the *current* write key (RFC 8446 §4.6.3:
         // "after sending a KeyUpdate, the sender SHALL send all its traffic
         // using the next generation of keys").
-        self.core.emit_handshake(ku.encode());
+        self.core.emit_handshake(&ku.encode());
 
         let prev = self
             .client_app_secret
@@ -2276,7 +2273,7 @@ impl ClientConnection {
             if legacy_selected {
                 return Err(Error::Decode);
             }
-            return self.on_hello_retry_request(sh, raw);
+            return self.on_hello_retry_request(&sh, raw);
         }
 
         // RFC 8446 §4.1.3: a ServerHello carrying the downgrade sentinel
@@ -2575,7 +2572,7 @@ impl ClientConnection {
     /// with the synthetic `message_hash`, validates the selected group is one
     /// we offered, and re-emits ClientHello2 narrowed to that group (echoing
     /// any cookie). Stays in `WaitServerHello` for the real ServerHello.
-    fn on_hello_retry_request(&mut self, hrr: ServerHello, raw: &[u8]) -> Result<(), Error> {
+    fn on_hello_retry_request(&mut self, hrr: &ServerHello, raw: &[u8]) -> Result<(), Error> {
         // Only one HRR per handshake (RFC §4.1.4: the client MUST abort with
         // unexpected_message if a second one arrives).
         if self.hrr_processed {
@@ -2736,7 +2733,7 @@ impl ClientConnection {
 
         let ch2_wire = self.build_client_hello(
             self.client_random,
-            self.server_name.clone(),
+            &self.server_name,
             &self.offered_suites.clone(),
             &self.offered_groups.clone(),
             &share_only,
@@ -2744,7 +2741,7 @@ impl ClientConnection {
             None,
             Some(self.core.transcript.buffered_bytes()),
         )?;
-        self.core.emit_handshake(ch2_wire);
+        self.core.emit_handshake(&ch2_wire);
         self.hrr_processed = true;
         // Remember the HRR-selected group so the real ServerHello's key_share
         // can be pinned to it (RFC 8446 §4.1.4). `None` when the HRR carried
@@ -3198,12 +3195,12 @@ impl ClientConnection {
         let mut stapled = crate::tls::pki::CrlStore::new();
         let mut stapled_ocsp: Option<Vec<u8>> = None;
         if let Some((_leaf, exts)) = entries.first() {
-            for (ty, data) in exts.iter() {
+            for (ty, data) in exts {
                 if *ty == crate::tls::codec::ExtensionType::CRL_RESPONSE {
                     // Best-effort: `add_der` enforces wire-format
                     // well-formedness; a malformed staple is dropped silently
                     // since stapling is purely advisory.
-                    let _ = stapled.add_der(data.clone());
+                    drop(stapled.add_der(data.clone()));
                 } else if *ty == crate::tls::codec::ExtensionType::STATUS_REQUEST {
                     // RFC 8446 §4.4.2.1: the leaf's `status_request`
                     // extension body is the RFC 6066 `CertificateStatus`
@@ -3443,7 +3440,7 @@ impl ClientConnection {
         if self.early_data_accepted {
             let mut eoed = alloc::vec![hs_type::END_OF_EARLY_DATA];
             eoed.extend_from_slice(&[0u8, 0, 0]); // u24 length = 0
-            self.core.emit_handshake(eoed);
+            self.core.emit_handshake(&eoed);
             let chts = self
                 .deferred_client_hs_secret
                 .take()
@@ -3505,7 +3502,7 @@ impl ClientConnection {
         let th_for_cfin = self.core.transcript.current_hash();
         let verify_data = finished_verify_data(suite.hash, chts, th_for_cfin.as_slice());
         let finished = build_finished(verify_data.as_slice());
-        self.core.emit_handshake(finished);
+        self.core.emit_handshake(&finished);
 
         // Derive resumption_master_secret over Hash(CH..client Finished). The
         // PSK for a future ticket is `HKDF-Expand-Label(rms, "resumption",
@@ -3555,7 +3552,7 @@ impl ClientConnection {
     /// ([`State::AwaitingCertVerifySignature`]); in any other state -
     /// notably after a fatal error or alert closed the connection - it is
     /// [`Error::InappropriateState`] and emits nothing.
-    pub(crate) fn provide_signature(&mut self, signature: Vec<u8>) -> Result<(), Error> {
+    pub(crate) fn provide_signature(&mut self, signature: &[u8]) -> Result<(), Error> {
         if self.state != State::AwaitingCertVerifySignature {
             return Err(Error::InappropriateState);
         }
@@ -3563,7 +3560,7 @@ impl ClientConnection {
             .pending_flight
             .take()
             .ok_or(Error::InappropriateState)?;
-        self.emit_client_certificate_verify(pf.scheme, &signature);
+        self.emit_client_certificate_verify(pf.scheme, signature);
         self.finish_client_flight(pf.suite, pf.cats, pf.sats)
     }
 
@@ -3629,7 +3626,7 @@ impl ClientConnection {
         // compressed like any other Certificate body (RFC 8879 §4: "the
         // resulting altered message is compressed instead").
 
-        self.core.emit_handshake(msg);
+        self.core.emit_handshake(&msg);
     }
 
     /// mTLS: sign the running transcript with the configured client key and
@@ -3664,7 +3661,7 @@ impl ClientConnection {
             b.extend_from_slice(&scheme.0.to_be_bytes());
             with_len_u16(b, |s| s.extend_from_slice(signature));
         });
-        self.core.emit_handshake(msg);
+        self.core.emit_handshake(&msg);
     }
 }
 
@@ -3819,7 +3816,11 @@ fn build_finished(verify_data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + verify_data.len());
     out.push(hs_type::FINISHED);
     let len = verify_data.len();
-    out.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
+    out.extend_from_slice(&[
+        len.to_le_bytes()[2],
+        len.to_le_bytes()[1],
+        len.to_le_bytes()[0],
+    ]);
     out.extend_from_slice(verify_data);
     out
 }
@@ -3960,20 +3961,20 @@ mod tests {
         // Wire bytes for one extension: type(2) || length(2) || body.
         let mut ext = alloc::vec::Vec::new();
         ext.extend_from_slice(&(ExtensionType::ALPN.0).to_be_bytes());
-        ext.extend_from_slice(&(alpn_body.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&u16::try_from(alpn_body.len()).unwrap().to_be_bytes());
         ext.extend_from_slice(&alpn_body);
         // Duplicate it.
         let mut all_exts = ext.clone();
         all_exts.extend_from_slice(&ext);
         // EE body = extensions_block_len(2) || all_exts.
         let mut body = alloc::vec::Vec::new();
-        body.extend_from_slice(&(all_exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&u16::try_from(all_exts.len()).unwrap().to_be_bytes());
         body.extend_from_slice(&all_exts);
         // Handshake header: msg_type(1=EE)=8 || length_u24 || body.
         let mut raw = alloc::vec::Vec::new();
         raw.push(hs_type::ENCRYPTED_EXTENSIONS);
         raw.push(0x00);
-        raw.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        raw.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
         raw.extend_from_slice(&body);
 
         let err = client
@@ -3991,7 +3992,12 @@ mod tests {
             ClientConnection::new(ClientConfig::new(RootCertStore::new()), "h", &mut rng).unwrap();
         // EE body = extensions_len(2)=0 ‖ one stray byte.
         let body = [0u8, 0, 0xFF];
-        let mut raw = alloc::vec![hs_type::ENCRYPTED_EXTENSIONS, 0x00, 0x00, body.len() as u8];
+        let mut raw = alloc::vec![
+            hs_type::ENCRYPTED_EXTENSIONS,
+            0x00,
+            0x00,
+            u8::try_from(body.len()).unwrap()
+        ];
         raw.extend_from_slice(&body);
         assert!(
             client
@@ -4100,10 +4106,10 @@ mod tests {
         exts.extend_from_slice(&ExtensionType::EARLY_DATA.0.to_be_bytes());
         exts.extend_from_slice(&0u16.to_be_bytes());
         let mut body = alloc::vec::Vec::new();
-        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&u16::try_from(exts.len()).unwrap().to_be_bytes());
         body.extend_from_slice(&exts);
         let mut raw = alloc::vec![hs_type::ENCRYPTED_EXTENSIONS, 0x00];
-        raw.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        raw.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
         raw.extend_from_slice(&body);
 
         let err = client
@@ -4215,7 +4221,7 @@ mod tests {
             body.extend_from_slice(&256u16.to_be_bytes());
             body.extend_from_slice(&[0u8; 256]);
             let mut raw = alloc::vec![hs_type::CERTIFICATE_VERIFY, 0];
-            raw.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            raw.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
             raw.extend_from_slice(&body);
             client.on_certificate_verify(hs_type::CERTIFICATE_VERIFY, &body, &raw)
         };
@@ -4242,17 +4248,17 @@ mod tests {
             let mut all_exts = alloc::vec::Vec::new();
             for i in 0..n {
                 // Distinct unknown extension type; empty body.
-                let ty = 0x1a1a_u16.wrapping_add(i as u16);
+                let ty = 0x1a1a_u16.wrapping_add(u16::try_from(i).unwrap());
                 all_exts.extend_from_slice(&ty.to_be_bytes());
                 all_exts.extend_from_slice(&0u16.to_be_bytes());
             }
             let mut body = alloc::vec::Vec::new();
-            body.extend_from_slice(&(all_exts.len() as u16).to_be_bytes());
+            body.extend_from_slice(&u16::try_from(all_exts.len()).unwrap().to_be_bytes());
             body.extend_from_slice(&all_exts);
             let mut raw = alloc::vec::Vec::new();
             raw.push(hs_type::ENCRYPTED_EXTENSIONS);
             raw.push(0x00);
-            raw.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            raw.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
             raw.extend_from_slice(&body);
             raw
         }
@@ -4307,14 +4313,19 @@ mod tests {
                 for a in algs {
                     list.extend_from_slice(&a.to_be_bytes());
                 }
-                exts.extend_from_slice(&((list.len() + 2) as u16).to_be_bytes());
-                exts.extend_from_slice(&(list.len() as u16).to_be_bytes());
+                exts.extend_from_slice(&u16::try_from(list.len() + 2).unwrap().to_be_bytes());
+                exts.extend_from_slice(&u16::try_from(list.len()).unwrap().to_be_bytes());
                 exts.extend_from_slice(&list);
             }
             let mut body = alloc::vec![0u8]; // empty certificate_request_context
-            body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+            body.extend_from_slice(&u16::try_from(exts.len()).unwrap().to_be_bytes());
             body.extend_from_slice(&exts);
-            let mut raw = alloc::vec![hs_type::CERTIFICATE_REQUEST, 0, 0, body.len() as u8];
+            let mut raw = alloc::vec![
+                hs_type::CERTIFICATE_REQUEST,
+                0,
+                0,
+                u8::try_from(body.len()).unwrap()
+            ];
             raw.extend_from_slice(&body);
             raw
         };
@@ -4394,14 +4405,14 @@ mod tests {
             let mut all = Vec::new();
             for (ty, body) in exts {
                 all.extend_from_slice(&ty.to_be_bytes());
-                all.extend_from_slice(&(body.len() as u16).to_be_bytes());
+                all.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
                 all.extend_from_slice(body);
             }
             let mut b = Vec::new();
-            b.extend_from_slice(&(all.len() as u16).to_be_bytes());
+            b.extend_from_slice(&u16::try_from(all.len()).unwrap().to_be_bytes());
             b.extend_from_slice(&all);
             let mut raw = alloc::vec![hs_type::ENCRYPTED_EXTENSIONS, 0];
-            raw.extend_from_slice(&(b.len() as u16).to_be_bytes());
+            raw.extend_from_slice(&u16::try_from(b.len()).unwrap().to_be_bytes());
             raw.extend_from_slice(&b);
             raw
         };
@@ -4598,7 +4609,7 @@ mod tests {
             let (_, ch) = hello(offer_tls12, alloc::vec![0xAB; len]);
             assert!(
                 ext::find(&ch.extensions, ExtensionType::SESSION_TICKET)
-                    .is_none_or(|t| t.is_empty())
+                    .is_none_or(<[u8]>::is_empty)
             );
             assert!(ch.session_id.is_empty());
         }
@@ -4663,7 +4674,7 @@ mod tests {
         let check_dead = |client: &mut ClientConnection| {
             assert!(client.pending_signature().is_none());
             assert!(matches!(
-                client.provide_signature(alloc::vec![0x33; 64]),
+                client.provide_signature(&[0x33; 64]),
                 Err(Error::InappropriateState)
             ));
             assert!(!client.is_handshake_complete());
@@ -4703,7 +4714,7 @@ mod tests {
 
         // Control: while genuinely suspended, the signature is accepted.
         let mut client = suspended(b"sig-live");
-        assert!(client.provide_signature(alloc::vec![0x33; 64]).is_ok());
+        assert!(client.provide_signature(&[0x33; 64]).is_ok());
         assert!(client.is_handshake_complete());
     }
 
@@ -4785,12 +4796,12 @@ mod tests {
             body.extend_from_slice(&0u32.to_be_bytes()); // ticket_age_add
             body.push(8); // nonce<0..255>
             body.extend_from_slice(&[0u8; 8]);
-            body.extend_from_slice(&(ticket_len as u16).to_be_bytes());
+            body.extend_from_slice(&u16::try_from(ticket_len).unwrap().to_be_bytes());
             body.extend(core::iter::repeat_n(0x5Au8, ticket_len));
             body.extend_from_slice(&[0, 0]); // no extensions
             let mut msg = alloc::vec![hs_type::NEW_SESSION_TICKET];
             let l = body.len();
-            msg.extend_from_slice(&[(l >> 16) as u8, (l >> 8) as u8, l as u8]);
+            msg.extend_from_slice(&[l.to_le_bytes()[2], l.to_le_bytes()[1], l.to_le_bytes()[0]]);
             msg.extend_from_slice(&body);
             msg
         }
@@ -4806,14 +4817,14 @@ mod tests {
         client.rms = Some(Secret::new(&[0x11u8; 32]));
 
         client
-            .handle_handshake_for_test(nst(MAX_SESSION_TICKET_LEN + 1))
+            .handle_handshake_for_test(&nst(MAX_SESSION_TICKET_LEN + 1))
             .unwrap();
         assert!(
             client.take_session().is_none(),
             "an unofferable ticket must not become a resumable session"
         );
         // Control: a normal-sized ticket still resumes.
-        client.handle_handshake_for_test(nst(64)).unwrap();
+        client.handle_handshake_for_test(&nst(64)).unwrap();
         assert!(client.take_session().is_some());
     }
 

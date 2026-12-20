@@ -70,7 +70,7 @@ impl Entry {
         } else {
             Shutdown::Both
         };
-        let _ = self.socket.shutdown(how);
+        drop(self.socket.shutdown(how));
     }
 }
 
@@ -309,7 +309,7 @@ impl Slot {
     #[cfg(feature = "tls")]
     pub fn tcp(&self) -> Option<Arc<TcpStream>> {
         match self.socket() {
-            Endpoint::Tcp(socket) => Some(socket.clone()),
+            Endpoint::Tcp(socket) => Some(std::sync::Arc::<_>::clone(socket)),
             #[cfg(unix)]
             Endpoint::Unix(_) => None,
         }
@@ -691,7 +691,7 @@ impl Listen {
         }
         let peer = origin.peer;
         let listener = origin.source;
-        let worker = run.clone();
+        let worker = Arc::clone(run);
         let spawned = thread::Builder::new()
             .name("straumr-http".into())
             .spawn(move || {

@@ -254,13 +254,13 @@ impl Stub {
         let addr = listener.local_addr()?;
         let (stop, stopped) = mpsc::channel();
         let calls = Arc::new(Mutex::new(vec![]));
-        let log = calls.clone();
+        let log = std::sync::Arc::<_>::clone(&calls);
         let counts = Arc::new(Mutex::new(Counts {
             remaining: rules.iter().map(|r| r.times).collect(),
             incomplete: 0,
             unmatched: 0,
         }));
-        let tracker = counts.clone();
+        let tracker = std::sync::Arc::<_>::clone(&counts);
         let worker = thread::Builder::new().spawn(move || {
             thread::scope(|scope| {
                 let mut workers = Vec::<thread::ScopedJoinHandle<'_, ()>>::new();
@@ -268,7 +268,7 @@ impl Stub {
                     let mut i = 0;
                     while i < workers.len() {
                         if workers[i].is_finished() {
-                            let _ = workers.swap_remove(i).join();
+                            drop(workers.swap_remove(i).join());
                         } else {
                             i += 1;
                         }
@@ -303,7 +303,7 @@ impl Stub {
                     }
                 }
                 for worker in workers {
-                    let _ = worker.join();
+                    drop(worker.join());
                 }
                 Ok(())
             })
@@ -330,7 +330,7 @@ impl Stub {
 }
 impl Drop for Stub {
     fn drop(&mut self) {
-        let _ = self.stop.send(());
+        let _shutdown = self.stop.send(());
         let worker = self.worker.take().unwrap().join();
         if !thread::panicking() {
             match worker {
@@ -375,7 +375,10 @@ fn serve_call(
                         .map_err(io::Error::other)?;
                     return stream.write_all(&body);
                 }
-                counts.lock().unwrap().incomplete += 1;
+                counts
+                    .lock()
+                    .map_err(|_| io::Error::other("stub counts lock poisoned"))?
+                    .incomplete += 1;
                 let expects_continue = request.expects_continue();
                 head = Some(request.to_owned());
                 if matches!(request.framing(), crate::BodyFraming::Length(n)
@@ -398,10 +401,12 @@ fn serve_call(
             }
             Ok(ServerEvent::RequestEnd) => {
                 let call = Call {
-                    head: head.unwrap(),
+                    head: head.ok_or_else(|| io::Error::other("request ended before its head"))?,
                     body,
                 };
-                log.lock().unwrap().push(call.clone());
+                log.lock()
+                    .map_err(|_| io::Error::other("stub log lock poisoned"))?
+                    .push(call.clone());
                 let chosen = rules.iter().enumerate().find(|(i, rule)| {
                     if counts.lock().unwrap().remaining[*i] == 0 || !(rule.matches)(&call) {
                         return false;

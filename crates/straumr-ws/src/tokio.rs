@@ -378,7 +378,7 @@ enum Filled {
 impl<S> Core<S> {
     fn new(stream: S, leftover: &[u8], mut conn: Connection) -> Self {
         // Starts the idle clock; nothing can be due yet.
-        let _ = conn.on_time(Millis(0));
+        let _initial_event = conn.on_time(Millis(0));
         conn.feed_all(leftover);
         let ending = Ending::new(conn.take_close_timeout());
         Self {
@@ -653,7 +653,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                     }
                     // The Pong leaves now if it can. A failure or a wait is
                     // found again by the next poll.
-                    let _ = self.poll_drain(turn);
+                    drop(self.poll_drain(turn));
                     return Poll::Ready(Some(Ok(match polled {
                         Polled::Data(kind) => Received::Data(kind),
                         Polled::Message(message) => Received::Control(message),

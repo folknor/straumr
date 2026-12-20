@@ -115,7 +115,9 @@ impl PreparedMessage {
             let op = if i == 0 { opcode } else { Opcode::Continuation };
             // Data frames of any length up to 2^63 - 1 encode; a slice is
             // never longer.
-            let _ = FrameHeader::new(op, i + 1 == count, piece.len() as u64).encode(&mut frames);
+            FrameHeader::new(op, i + 1 == count, piece.len() as u64)
+                .encode(&mut frames)
+                .expect("data frame payload length fits in 63 bits");
             frames.extend_from_slice(piece);
         }
         Self {

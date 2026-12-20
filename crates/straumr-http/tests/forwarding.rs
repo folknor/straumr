@@ -13,6 +13,10 @@ use straumr_http::h1::{
 
 /// A response's head fields, or the error, as a client with `lenient`
 /// obs-fold tolerance reads `pieces`.
+#[expect(
+    clippy::unwrap_in_result,
+    reason = "The fixture request must encode before the response parser is exercised"
+)]
 fn client_head(pieces: &[&[u8]], lenient: bool) -> Result<Vec<(String, Vec<u8>)>, HttpError> {
     let mut conn = ClientConn::new();
     conn.set_leniency(ClientLeniency::new().with_obs_fold_in_responses(lenient));
@@ -124,7 +128,7 @@ fn test_obs_fold_leniency_keeps_the_field_line_budget() {
     conn.set_leniency(ClientLeniency::new().with_obs_fold_in_responses(true));
     conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())
         .unwrap();
-    let _ = conn.feed(b"HTTP/1.1 200 OK\r\nX: aaaaaa\r\n bbbbbbbb\r\n\r\n");
+    let _feed_result = conn.feed(b"HTTP/1.1 200 OK\r\nX: aaaaaa\r\n bbbbbbbb\r\n\r\n");
     assert_eq!(conn.poll().unwrap_err(), HttpError::FieldLineTooLong);
 }
 
@@ -167,10 +171,10 @@ fn test_h2_preface_at_connection_start_at_every_split() {
     assert_eq!(HttpError::Http2Preface.status(), Some(505));
     // Below 24 bytes the connection waits rather than deciding.
     let mut conn = ServerConn::new();
-    let _ = conn.feed(&PREFACE[..20]);
+    let _feed_result = conn.feed(&PREFACE[..20]);
     assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
     // One error response is allowed, then the connection closes.
-    let _ = conn.feed(&PREFACE[20..]);
+    let _feed_result = conn.feed(&PREFACE[20..]);
     let err = conn.poll().unwrap_err();
     let mut out = Vec::new();
     conn.respond(&Response::from_error(&err), &mut out).unwrap();
@@ -199,7 +203,7 @@ fn test_h2_preface_only_at_connection_start() {
 
 fn received(input: &[u8]) -> (ServerConn, Request) {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(input);
+    let _feed_result = conn.feed(input);
     let request = match conn.poll() {
         Ok(ServerEvent::Request(head)) => Request::forward_from(&head),
         other => panic!("expected a request, got {other:?}"),
@@ -309,7 +313,7 @@ fn test_forward_from_refuses_upgrades_and_reports_builder_errors() {
 #[test]
 fn test_is_hop_by_hop_uses_every_connection_line() {
     let mut conn = ServerConn::new();
-    let _ =
+    let _feed_result =
         conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: a\r\nconnection: B, \"c\"\r\n\r\n");
     let ServerEvent::Request(head) = conn.poll().unwrap() else {
         panic!()
@@ -370,7 +374,7 @@ fn test_forward_from_drops_proxy_authorization() {
 fn test_end_to_end_headers_agree_with_is_hop_by_hop() {
     let input = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: X-A, x-b\r\nX-A: 1\r\nTE: trailers\r\nX-B: 2\r\nX-C: 3\r\nConnection: Zed\r\nZed: 4\r\n\r\n";
     let mut conn = ServerConn::new();
-    let _ = conn.feed(input);
+    let _feed_result = conn.feed(input);
     let Ok(ServerEvent::Request(req)) = conn.poll() else {
         panic!("request")
     };

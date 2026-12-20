@@ -67,7 +67,7 @@ fn tags(h: &RequestHead<'_>, field: &str, tag: &str, strong: bool) -> bool {
         let mut quoted = false;
         s.split(|c| {
             if c == '"' {
-                quoted = !quoted
+                quoted = !quoted;
             }
             c == ',' && !quoted
         })
@@ -160,7 +160,7 @@ impl Meta<'_> {
             ),
         };
         if self.encoding != "identity" {
-            r = r.header("content-encoding", self.encoding)
+            r = r.header("content-encoding", self.encoding);
         }
         (
             r.header("accept-ranges", "bytes")
@@ -197,7 +197,11 @@ pub fn embedded(h: &RequestHead<'_>, mime: &str, variants: &[Asset]) -> Reply {
     let (r, span) = meta.plan(h);
     match span {
         None => r.into(),
-        Some((s, n)) => r.body(&asset.data[s as usize..(s + n) as usize]).into(),
+        Some((s, n)) => {
+            let start = usize::try_from(s).expect("range starts within the asset");
+            let end = usize::try_from(s + n).expect("range ends within the asset");
+            r.body(&asset.data[start..end]).into()
+        }
     }
 }
 
@@ -281,7 +285,7 @@ mod disk {
                         Mode::empty(),
                     )
                     .ok()?,
-                )
+                );
             }
             let open = |ext: &str| {
                 let file =
@@ -303,7 +307,7 @@ mod disk {
                     file = candidate;
                     meta = m;
                     coding = enc;
-                    best = q
+                    best = q;
                 }
             }
             if best == 0 {

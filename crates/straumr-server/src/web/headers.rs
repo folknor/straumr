@@ -68,7 +68,7 @@ pub fn cookie<'a>(h: &RequestHead<'a>, key: &str) -> Option<&'a str> {
                 if found.is_some() || !cookie_value(value) || i != key.len() {
                     return None;
                 }
-                found = Some(value)
+                found = Some(value);
             }
         }
     }
@@ -84,10 +84,10 @@ pub fn session(name: &str, value: &str, secure: bool, max_age: Option<u64>) -> i
     }
     let mut s = format!("{name}={value}; Path=/; HttpOnly; SameSite=Lax");
     if secure {
-        s.push_str("; Secure")
+        s.push_str("; Secure");
     }
     if let Some(age) = max_age {
-        s.push_str(&format!("; Max-Age={age}"))
+        s.push_str(&format!("; Max-Age={age}"));
     }
     Ok(s)
 }
@@ -116,7 +116,7 @@ pub(super) fn preflight(h: &RequestHead<'_>) -> Option<Response> {
                 "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
             );
         if let Some(v) = headers {
-            r = r.header("access-control-allow-headers", v)
+            r = r.header("access-control-allow-headers", v);
         }
         Ok(r)
     }
@@ -131,13 +131,13 @@ pub fn event(id: Option<&str>, name: Option<&str>, data: &str) -> io::Result<Str
             if v.contains(['\r', '\n', '\0']) {
                 return Err(invalid());
             }
-            out.push_str(&format!("{key}: {v}\n"))
+            out.push_str(&format!("{key}: {v}\n"));
         }
     }
     for line in data.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
         out.push_str("data: ");
         out.push_str(line);
-        out.push('\n')
+        out.push('\n');
     }
     out.push('\n');
     Ok(out)

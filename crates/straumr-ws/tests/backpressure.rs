@@ -33,7 +33,7 @@ fn test_output_budget_close_and_pong_use_headroom() {
     let mut conn = budgeted(1000);
     conn.send_binary(&[0; 996]).unwrap();
     // A Ping arrives: its Pong is queued in the headroom.
-    let _ = conn.feed(&client_frame(0x9, true, &[7; 125]));
+    let _feed_result = conn.feed(&client_frame(0x9, true, &[7; 125]));
     assert!(matches!(conn.poll(), Ok(Event::Ping(_))));
     assert_eq!(conn.buffered_output(), 1000 + 127);
     // A Close with the longest reason still fits.
@@ -98,7 +98,7 @@ fn test_output_budget_exact_after_the_queue_was_compacted() {
     }
     conn.advance_output(70_000);
     let pending = 99 * 1004 - 70_000;
-    let _ = conn.feed(&client_frame(0x9, true, &[7; 125]));
+    let _feed_result = conn.feed(&client_frame(0x9, true, &[7; 125]));
     assert!(matches!(conn.poll(), Ok(Event::Ping(_))));
     assert_eq!(conn.buffered_output(), pending + 127);
     let fits = 100_000 - pending - 10;
@@ -119,7 +119,7 @@ fn test_output_budget_lifted_accepts_anything() {
 #[test]
 fn test_poll_split_reply_while_holding_message() {
     let mut conn = Connection::server();
-    let _ = conn.feed(&client_frame(0x1, true, b"ping me"));
+    let _feed_result = conn.feed(&client_frame(0x1, true, b"ping me"));
     let (event, mut sender) = conn.poll_split().unwrap();
     match event {
         Event::Text(text) => sender.send_text(text).unwrap(),
@@ -135,7 +135,7 @@ fn test_poll_split_reply_while_holding_message() {
 fn test_detach_message_matches_event_both_paths() {
     // Single frame, lent from the input buffer: copied.
     let mut conn = Connection::server();
-    let _ = conn.feed(&client_frame(0x2, true, &[1, 2, 3]));
+    let _feed_result = conn.feed(&client_frame(0x2, true, &[1, 2, 3]));
     assert!(matches!(conn.poll(), Ok(Event::Binary(_))));
     let mut owned = vec![9; 10];
     assert_eq!(conn.detach_message(&mut owned), Some(MessageKind::Binary));
@@ -144,7 +144,7 @@ fn test_detach_message_matches_event_both_paths() {
     let mut conn = Connection::server();
     let mut wire = client_frame(0x1, false, b"Hel");
     wire.extend_from_slice(&client_frame(0x0, true, b"lo"));
-    let _ = conn.feed(&wire);
+    let _feed_result = conn.feed(&wire);
     assert!(matches!(conn.poll(), Ok(Event::Text("Hello"))));
     let mut owned = Vec::with_capacity(1000);
     let old = owned.as_ptr();
@@ -152,13 +152,13 @@ fn test_detach_message_matches_event_both_paths() {
     assert_eq!(owned, b"Hello");
     assert_ne!(owned.as_ptr(), old);
     // Not after a control frame, and not twice.
-    let _ = conn.feed(&client_frame(0x9, true, b""));
+    let _feed_result = conn.feed(&client_frame(0x9, true, b""));
     assert!(matches!(conn.poll(), Ok(Event::Ping(_))));
     assert_eq!(conn.detach_message(&mut owned), None);
     assert_eq!(owned, b"Hello", "nothing changes on None");
     // The next message still arrives whole after a swap.
-    let _ = conn.feed(&client_frame(0x1, false, b"a"));
-    let _ = conn.feed(&client_frame(0x0, true, b"b"));
+    let _feed_result = conn.feed(&client_frame(0x1, false, b"a"));
+    let _feed_result = conn.feed(&client_frame(0x0, true, b"b"));
     let mut got = None;
     for _ in 0..4 {
         if let Ok(Event::Text(t)) = conn.poll() {
@@ -173,10 +173,10 @@ fn test_detach_message_matches_event_both_paths() {
 fn test_detach_message_after_feed_refused() {
     let mut conn = Connection::server().with_limits(Limits::new().with_input_buffer(256));
     let frame = client_frame(0x2, true, &[5; 100]);
-    let _ = conn.feed(&frame);
+    let _feed_result = conn.feed(&frame);
     assert!(matches!(conn.poll(), Ok(Event::Binary(_))));
     // Feeding may compact the buffer under the lent bytes.
-    let _ = conn.feed(&[0; 200]);
+    let _feed_result = conn.feed(&[0; 200]);
     let mut owned = Vec::new();
     assert_eq!(conn.detach_message(&mut owned), None);
 }
@@ -241,7 +241,7 @@ fn test_send_owned_messages_and_to_message() {
     ));
 
     let mut server = Connection::server();
-    let _ = server.feed(&client_frame(0x8, true, &[0x03, 0xE8, b'o', b'k']));
+    let _feed_result = server.feed(&client_frame(0x8, true, &[0x03, 0xE8, b'o', b'k']));
     let event = server.poll().unwrap();
     assert_eq!(
         event.to_message(),
@@ -276,8 +276,8 @@ fn test_stats_count_both_directions() {
 fn test_wipe_zeroes_and_fails() {
     let mut conn = Connection::client_with_seed([4; 32]);
     conn.send_text("secret").unwrap();
-    let _ = conn.feed(&common::server_frame(0x1, false, b"half a secr"));
-    let _ = conn.poll();
+    let _feed_result = conn.feed(&common::server_frame(0x1, false, b"half a secr"));
+    drop(conn.poll());
     conn.wipe();
     assert_eq!(conn.state(), State::Closed);
     assert!(conn.output().is_empty());
@@ -285,10 +285,10 @@ fn test_wipe_zeroes_and_fails() {
     assert!(conn.send_text("x").is_err());
     // A server's wipe in the middle of a message, then input is ignored.
     let mut server = Connection::server();
-    let _ = server.feed(&client_frame(0x1, false, b"a"));
-    let _ = server.poll();
+    let _feed_result = server.feed(&client_frame(0x1, false, b"a"));
+    drop(server.poll());
     server.wipe();
-    let _ = server.feed(&client_frame(0x0, true, b"b"));
+    let _feed_result = server.feed(&client_frame(0x0, true, b"b"));
     assert!(matches!(server.poll(), Ok(Event::Closed)));
 }
 
@@ -296,20 +296,20 @@ fn test_wipe_zeroes_and_fails() {
 fn test_release_memory_keeps_pending_frees_idle() {
     let mut conn = Connection::server();
     assert_eq!(conn.memory_in_use(), 0);
-    let _ = conn.feed(&client_frame(0x1, false, &[b'a'; 1000]));
-    let _ = conn.poll();
+    let _feed_result = conn.feed(&client_frame(0x1, false, &[b'a'; 1000]));
+    drop(conn.poll());
     conn.send_binary(&[0; 5000]).unwrap();
     conn.release_memory();
     // A partial message and pending output are kept.
     assert!(conn.memory_in_use() >= 1000 + 5000);
-    let _ = conn.feed(&client_frame(0x0, true, b"b"));
+    let _feed_result = conn.feed(&client_frame(0x0, true, b"b"));
     assert!(matches!(conn.poll(), Ok(Event::Text(_))));
     let n = conn.output().len();
     conn.advance_output(n);
     conn.release_memory();
     assert_eq!(conn.memory_in_use(), 0);
     // And the connection still works afterwards.
-    let _ = conn.feed(&client_frame(0x1, true, b"again"));
+    let _feed_result = conn.feed(&client_frame(0x1, true, b"again"));
     assert!(matches!(conn.poll(), Ok(Event::Text("again"))));
 }
 
@@ -328,7 +328,7 @@ fn test_retain_shrinks_buffers_after_burst() {
     wire.extend_from_slice(&client_frame(0x0, true, &[1; 50_000]));
     let (events, _) = drive(&mut conn, &wire.chunks(4096).collect::<Vec<_>>(), false);
     assert_eq!(events.len(), 1);
-    let _ = conn.poll();
+    drop(conn.poll());
     assert!(
         conn.memory_in_use() <= 2 * 64 * 1024,
         "{}",

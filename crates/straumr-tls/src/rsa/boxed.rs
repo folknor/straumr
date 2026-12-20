@@ -1282,6 +1282,10 @@ impl BoxedRsaPrivateKey {
     /// * [`Error::InvalidLength`] - `n` outside 256..=16384 bits.
     /// * [`Error::InvalidKey`] - any other inconsistency.
     #[allow(clippy::too_many_arguments)] // the eight RFC 8017 components
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "The public constructor takes ownership of the supplied private key components"
+    )]
     pub fn from_crt_components(
         n: BoxedUint,
         e: BoxedUint,
@@ -3926,7 +3930,7 @@ stHJrkevmapsUcI1zWxYKH/5C4VKRT7+Tk4P1cVTH8GmOuJQdXAMP6sCAwEAAQ==
         let sig0 = key.sign_pkcs1v15::<Sha256>(b"threads").unwrap();
         let handles: Vec<_> = (0..4)
             .map(|_| {
-                let key = key.clone();
+                let key = std::sync::Arc::<_>::clone(&key);
                 let sig0 = sig0.clone();
                 std::thread::spawn(move || {
                     for _ in 0..40 {

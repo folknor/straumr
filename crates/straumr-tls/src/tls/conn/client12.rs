@@ -1207,7 +1207,7 @@ impl ClientConnection12 {
                 .config
                 .alpn_protocols
                 .iter()
-                .map(|v| v.as_slice())
+                .map(alloc::vec::Vec::as_slice)
                 .collect();
             extensions.push(ext::alpn_protocols(&protos));
         }
@@ -1519,13 +1519,13 @@ impl ClientConnection12 {
         }
         self.sent_close_notify = true;
         let body = [1u8, AlertDescription::CloseNotify.as_u8()]; // level = warning
-        let _ = self.emit_alert(&body);
+        drop(self.emit_alert(&body));
     }
 
     /// Queues a fatal alert with `description` and closes the connection
     /// (see [`crate::tls::Connection::abort_with_alert`]).
     pub(crate) fn abort(&mut self, description: AlertDescription) {
-        let _ = self.emit_alert(&[2u8, description.as_u8()]); // level = fatal
+        drop(self.emit_alert(&[2u8, description.as_u8()])); // level = fatal
         self.close();
     }
 
@@ -1574,7 +1574,7 @@ impl ClientConnection12 {
         loop {
             match self.next_message() {
                 Ok(Some(Incoming::Handshake(msg))) => {
-                    if let Err(e) = self.handle_handshake(msg) {
+                    if let Err(e) = self.handle_handshake(&msg) {
                         self.fail(&e);
                         return Err(e);
                     }
@@ -1643,13 +1643,18 @@ impl ClientConnection12 {
 
     fn fail(&mut self, error: &Error) {
         let body = [2u8, alert_for(error).as_u8()]; // level = fatal
-        let _ = self.emit_alert(&body);
+        drop(self.emit_alert(&body));
         self.close();
     }
 
     fn write_plain_record(&mut self, ct: ContentType, payload: &[u8]) {
         for chunk in fragments(payload, MAX_PLAINTEXT_FRAGMENT) {
-            let _ = write_record(&mut self.outbuf, ct, self.negotiated_version, chunk);
+            drop(write_record(
+                &mut self.outbuf,
+                ct,
+                self.negotiated_version,
+                chunk,
+            ));
         }
     }
 
@@ -1684,9 +1689,10 @@ impl ClientConnection12 {
     /// to 256 bytes of padding on a full fragment), `2^14 + 256` for AEAD
     /// suites and for the plaintext records before the server's CCS.
     fn inbound_fragment_cap(&self) -> usize {
-        self.server_crypter
-            .as_ref()
-            .map_or(crate::tls::codec::MAX_FRAGMENT, |c| c.max_fragment_len())
+        self.server_crypter.as_ref().map_or(
+            crate::tls::codec::MAX_FRAGMENT,
+            super::super::crypto::record_prot::RecordProtection::max_fragment_len,
+        )
     }
 
     /// Pulls the next decoded message from the inbound buffer, or `Ok(None)`
@@ -1857,8 +1863,8 @@ impl ClientConnection12 {
         Some(self.hs_pending.drain(..total).collect())
     }
 
-    fn handle_handshake(&mut self, msg: Vec<u8>) -> Result<(), Error> {
-        let mut c = ReadCursor::new(&msg);
+    fn handle_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
+        let mut c = ReadCursor::new(msg);
         let (msg_type, body) = read_handshake(&mut c)?;
         self.budget.control()?;
 
@@ -1885,13 +1891,13 @@ impl ClientConnection12 {
         }
 
         match self.state {
-            State::WaitServerHello => self.on_server_hello(msg_type, body, &msg),
-            State::WaitCertificate => self.on_certificate(msg_type, body, &msg),
-            State::WaitCertificateStatus => self.on_certificate_status(msg_type, body, &msg),
-            State::WaitServerKeyExchange => self.on_server_key_exchange(msg_type, body, &msg),
-            State::WaitServerHelloDone => self.on_server_hello_done(msg_type, body, &msg),
+            State::WaitServerHello => self.on_server_hello(msg_type, body, msg),
+            State::WaitCertificate => self.on_certificate(msg_type, body, msg),
+            State::WaitCertificateStatus => self.on_certificate_status(msg_type, body, msg),
+            State::WaitServerKeyExchange => self.on_server_key_exchange(msg_type, body, msg),
+            State::WaitServerHelloDone => self.on_server_hello_done(msg_type, body, msg),
             State::WaitServerFinished | State::WaitResumedServerFinished => {
-                self.on_server_finished(msg_type, body, &msg)
+                self.on_server_finished(msg_type, body, msg)
             }
             State::Connected => Err(Error::UnexpectedMessage),
             State::Closed => Err(Error::UnexpectedMessage),
@@ -2879,7 +2885,7 @@ fn alert_for(error: &Error) -> AlertDescription {
 
 impl super::stream::ConnectionIo for ClientConnection12 {
     fn read_tls(&mut self, bytes: &[u8]) {
-        ClientConnection12::read_tls(self, bytes)
+        ClientConnection12::read_tls(self, bytes);
     }
     fn write_tls(&mut self) -> Vec<u8> {
         ClientConnection12::write_tls(self)
@@ -3039,7 +3045,7 @@ mod tests {
         )
         .unwrap();
         c.read_tls(&rec);
-        let _ = c.process_new_packets();
+        drop(c.process_new_packets());
 
         // Dribble plaintext handshake records until we cross the 128 KiB cap.
         let chunk = alloc::vec![0u8; 16 * 1024];
@@ -3169,8 +3175,7 @@ mod tests {
                 r,
                 Err(Error::ExtendedMasterSecretRequired | Error::HandshakeFailure)
             ),
-            "EMS opt-out should not trigger HandshakeFailure, got {:?}",
-            r
+            "EMS opt-out should not trigger HandshakeFailure, got {r:?}"
         );
     }
 
@@ -3208,6 +3213,10 @@ mod tests {
     /// default configuration leaves the wire format untouched.
     #[test]
     fn client12_offers_server_certificate_type_only_when_configured() {
+        #[expect(
+            clippy::unwrap_in_result,
+            reason = "The fixture always produces an initial TLS record before checking its offer"
+        )]
         fn offered(prefs: Vec<u8>) -> Option<Vec<u8>> {
             let mut rng = HmacDrbg::<Sha256>::new(b"c12-rpk-offer", b"nonce", &[]);
             let cfg =
@@ -3231,6 +3240,10 @@ mod tests {
     /// Drives a client that offered `prefs` for `server_certificate_type`
     /// through a synthesised ServerHello carrying `reply` (if any) and
     /// returns the outcome; on success the settled type is checked.
+    #[expect(
+        clippy::unwrap_in_result,
+        reason = "The fixture client must construct before testing its response to ServerHello"
+    )]
     fn rpk_server_hello_outcome(prefs: Vec<u8>, reply: Option<u8>) -> Result<(), Error> {
         let mut rng = HmacDrbg::<Sha256>::new(b"c12-rpk-sh", b"nonce", &[]);
         let cfg = ClientConfig12::new(RootCertStore::new())
@@ -3360,7 +3373,7 @@ mod tests {
         // The SH is processed (and fails verification later in the flight);
         // whatever the outcome, the consumed prefix is dropped and the
         // partial record is kept for the next call.
-        let _ = c.process_new_packets();
+        drop(c.process_new_packets());
         assert_eq!(c.in_off, 0, "the read cursor is reset by compaction");
         assert_eq!(
             c.inbuf.len(),
@@ -3474,7 +3487,12 @@ mod tests {
         let mut body = 3600u32.to_be_bytes().to_vec();
         body.extend_from_slice(&16u16.to_be_bytes());
         body.extend_from_slice(&[0xEE; 16]);
-        let mut msg = alloc::vec![hs_type::NEW_SESSION_TICKET, 0, 0, body.len() as u8];
+        let mut msg = alloc::vec![
+            hs_type::NEW_SESSION_TICKET,
+            0,
+            0,
+            u8::try_from(body.len()).unwrap()
+        ];
         msg.extend_from_slice(&body);
         let mut rec = Vec::new();
         write_record(
@@ -3532,13 +3550,13 @@ mod tests {
             c.state = State::WaitCertificate;
             c.suite = lookup_suite_12(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
             c.transcript.set_alg(c.suite.expect("suite set").hash);
-            let entry_len = der.len() as u32;
+            let entry_len = u32::try_from(der.len()).unwrap();
             let list_len = entry_len + 3;
             let mut body = list_len.to_be_bytes()[1..].to_vec();
             body.extend_from_slice(&entry_len.to_be_bytes()[1..]);
             body.extend_from_slice(&der);
             let mut raw = alloc::vec![hs_type::CERTIFICATE];
-            raw.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+            raw.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes()[1..]);
             raw.extend_from_slice(&body);
             c.on_certificate(hs_type::CERTIFICATE, &body, &raw)
         };
@@ -3644,14 +3662,14 @@ mod tests {
 
         let ticket_len = 65535usize;
         let mut body = 3600u32.to_be_bytes().to_vec();
-        body.extend_from_slice(&(ticket_len as u16).to_be_bytes());
+        body.extend_from_slice(&u16::try_from(ticket_len).unwrap().to_be_bytes());
         body.extend_from_slice(&alloc::vec![0xEE; ticket_len]);
         let n = body.len();
         let mut msg = alloc::vec![
             hs_type::NEW_SESSION_TICKET,
-            (n >> 16) as u8,
-            (n >> 8) as u8,
-            n as u8
+            n.to_le_bytes()[2],
+            n.to_le_bytes()[1],
+            n.to_le_bytes()[0]
         ];
         msg.extend_from_slice(&body);
         let mut rec = Vec::new();

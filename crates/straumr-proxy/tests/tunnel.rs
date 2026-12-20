@@ -31,7 +31,7 @@ fn talk(s: &mut (impl Read + Write)) {
     let mut hello = [0; 6];
     s.read_exact(&mut hello).unwrap();
     assert_eq!(&hello, b"hello\n");
-    let data: Vec<u8> = (0..100_000u32).map(|i| i as u8).collect();
+    let data: Vec<u8> = (0..100_000u32).map(|i| i.to_le_bytes()[0]).collect();
     for part in data.chunks(10_000) {
         s.write_all(part).unwrap();
         s.flush().unwrap();
@@ -181,11 +181,11 @@ fn failover() {
     let (live, down) = (format!("http://{live}"), format!("http://{}", dead()));
     let counted = |reply: &'static [u8]| {
         let count = Arc::new(AtomicUsize::new(0));
-        let seen = count.clone();
+        let seen = std::sync::Arc::<_>::clone(&count);
         let addr = serve(move |mut s| {
             seen.fetch_add(1, SeqCst);
             head(&mut s);
-            let _ = s.write_all(reply);
+            drop(s.write_all(reply));
         });
         (format!("http://{addr}"), count)
     };
@@ -236,16 +236,16 @@ fn socks_tries_the_other_addresses() {
     // always has several only through the first refusal.
     let origin = greeter();
     let tries = Arc::new(AtomicUsize::new(0));
-    let seen = tries.clone();
+    let seen = std::sync::Arc::<_>::clone(&tries);
     let addr = serve(move |mut s| {
         let mut buf = [0; 64];
-        let _ = s.read(&mut buf);
-        let _ = s.write_all(&[5, 2]);
-        let _ = s.read(&mut buf);
-        let _ = s.write_all(&[1, 0]);
-        let _ = s.read(&mut buf);
+        drop(s.read(&mut buf));
+        drop(s.write_all(&[5, 2]));
+        drop(s.read(&mut buf));
+        drop(s.write_all(&[1, 0]));
+        drop(s.read(&mut buf));
         if seen.fetch_add(1, SeqCst) == 0 {
-            let _ = s.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]);
+            drop(s.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]));
         }
         // The second connection goes silent.
         thread::sleep(Duration::from_secs(3));
@@ -291,7 +291,7 @@ fn bytes_after_the_reply_belong_to_the_tunnel() {
     const REPLY: &[u8] = b"HTTP/1.1 200 OK\r\n\r\nhello\nHTTP/1.1 407 No\r\n\r\n";
     let plain = serve(|mut s| {
         head(&mut s);
-        let _ = s.write_all(REPLY);
+        drop(s.write_all(REPLY));
         thread::sleep(Duration::from_millis(200));
     });
     let (server, policy) = identity(&[]);
@@ -335,8 +335,8 @@ fn a_proxy_that_fails_tls_after_answering_is_final() {
     ] {
         let addr = serve(move |mut s| {
             let mut hello = [0; 1024];
-            let _ = s.read(&mut hello);
-            let _ = s.write_all(reply);
+            drop(s.read(&mut hello));
+            drop(s.write_all(reply));
         });
         let c = through(&[&format!("https://{addr}"), "direct"]);
         let e = c.connect_blocking(&at(origin)).unwrap_err();
@@ -353,11 +353,11 @@ fn a_proxy_that_fails_tls_after_answering_is_final() {
 #[test]
 fn half_a_reply_to_a_password_slows_the_next_attempt() {
     let seen = Arc::new(AtomicUsize::new(0));
-    let count = seen.clone();
+    let count = std::sync::Arc::<_>::clone(&seen);
     let addr = serve(move |mut s| {
         head(&mut s);
         count.fetch_add(1, SeqCst);
-        let _ = s.write_all(b"H");
+        drop(s.write_all(b"H"));
     });
     let c = through(&[&format!("http://u:p@{addr}")]).with_timeout(Duration::from_millis(500));
     let target = Target::new("x", "o.x", 1).unwrap();

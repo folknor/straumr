@@ -118,7 +118,7 @@ impl DistinguishedName {
                 // when the decoded DN is later rendered. The byte-exact
                 // issuer/subject comparison used for chain building works on
                 // raw TLV bytes elsewhere and is unaffected by this check.
-                if s.chars().any(|c| c.is_control()) {
+                if s.chars().any(char::is_control) {
                     return Err(Error::Malformed);
                 }
                 let arcs = parse_oid(oid_body)?;
@@ -204,7 +204,7 @@ pub(crate) fn email_addresses_in_name(name_der: &[u8]) -> Result<Vec<String>, Er
             atv.finish()?;
             if parse_oid(oid_body)?.as_slice() == oid::EMAIL_ADDRESS {
                 let s = decode_directory_string(value_tag, value)?;
-                if s.chars().any(|c| c.is_control()) {
+                if s.chars().any(char::is_control) {
                     return Err(Error::Malformed);
                 }
                 out.push(s);
@@ -354,8 +354,8 @@ mod tests {
             for _ in 0..500 {
                 let mut m = der.clone();
                 for _ in 0..1 + next() % 3 {
-                    let i = (next() as usize) % m.len();
-                    m[i] = next() as u8;
+                    let i = usize::try_from(next() & usize::MAX as u64).unwrap() % m.len();
+                    m[i] = next().to_le_bytes()[0];
                 }
                 agree(&m);
             }
@@ -410,7 +410,7 @@ mod tests {
         let mut atv = alloc::vec![0x06u8, 0x03, 0x55, 0x04, 0x03];
         // value: UTF8String (0x0c) wrapping the raw bytes.
         atv.push(0x0c);
-        atv.push(value.len() as u8);
+        atv.push(u8::try_from(value.len()).unwrap());
         atv.extend_from_slice(value);
         let atv = encode_sequence(&atv); // AttributeTypeAndValue SEQUENCE
         let set = encode_tlv(tag::SET, &atv); // RelativeDistinguishedName SET
@@ -480,7 +480,7 @@ mod tests {
     fn name_with_cn_tag(tag: u8, body: &[u8]) -> Vec<u8> {
         let mut atv = alloc::vec![0x06u8, 0x03, 0x55, 0x04, 0x03];
         atv.push(tag);
-        atv.push(body.len() as u8);
+        atv.push(u8::try_from(body.len()).unwrap());
         atv.extend_from_slice(body);
         let atv = encode_sequence(&atv);
         let set = encode_tlv(crate::der::tag::SET, &atv);

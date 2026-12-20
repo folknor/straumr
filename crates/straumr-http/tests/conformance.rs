@@ -54,7 +54,7 @@ fn with_head(
     f: impl FnOnce(&straumr_http::h1::RequestHead<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(input);
+    let _feed_result = conn.feed(input);
     match conn.poll() {
         Ok(ServerEvent::Request(r)) => f(&r),
         other => Err(format!("expected a request head, got {other:?}")),
@@ -65,7 +65,7 @@ fn with_head(
 /// Returns the bytes written and whether the connection then closed.
 fn answer(input: &[u8], response: &Response) -> Result<(Vec<u8>, bool), String> {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(input);
+    let _feed_result = conn.feed(input);
     loop {
         match conn.poll() {
             Ok(ServerEvent::RequestEnd) => break,
@@ -581,8 +581,9 @@ const ROWS: &[Row] = &[
         statement: "a server that responds before reading the entire request body must close the connection (it cannot reuse it)",
         check: || {
             let mut conn = ServerConn::new();
-            let _ = conn.feed(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nab");
-            let _ = conn.poll();
+            let _feed_result =
+                conn.feed(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nab");
+            drop(conn.poll());
             let mut out = Vec::new();
             conn.respond(&Response::new(413), &mut out)
                 .map_err(|e| format!("{e:?}"))?;
@@ -598,7 +599,7 @@ const ROWS: &[Row] = &[
         statement: "a server MUST send responses to pipelined requests in the order the requests were received",
         check: || {
             let mut conn = ServerConn::new();
-            let _ =
+            let _feed_result =
                 conn.feed(b"GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n\r\n");
             let mut seen = Vec::new();
             loop {
@@ -653,7 +654,7 @@ const ROWS: &[Row] = &[
         statement: "a server receiving 100-continue in an HTTP/1.1 request with content sends 100 or a final status before waiting for the content",
         check: || {
             let mut conn = ServerConn::new();
-            let _ = conn.feed(
+            let _feed_result = conn.feed(
                 b"PUT /f HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n",
             );
             let expects =
@@ -682,8 +683,8 @@ const ROWS: &[Row] = &[
         statement: "a server MUST NOT send a 1xx response to an HTTP/1.0 client",
         check: || {
             let mut conn = ServerConn::new();
-            let _ = conn.feed(b"PUT /f HTTP/1.0\r\nContent-Length: 2\r\n\r\n");
-            let _ = conn.poll();
+            let _feed_result = conn.feed(b"PUT /f HTTP/1.0\r\nContent-Length: 2\r\n\r\n");
+            drop(conn.poll());
             ensure(
                 conn.send_continue(&mut Vec::new()).is_err(),
                 "100 Continue sent to HTTP/1.0",
@@ -721,7 +722,7 @@ const ROWS: &[Row] = &[
         statement: "a server MUST NOT switch to a protocol that was not indicated by the client",
         check: || {
             let mut conn = ServerConn::new();
-            let _ = conn.feed(
+            let _feed_result = conn.feed(
                 b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
             );
             while !matches!(conn.poll(), Ok(ServerEvent::RequestEnd)) {}
@@ -785,7 +786,7 @@ const ROWS: &[Row] = &[
         statement: "a server must not send a 1xx response to an HTTP/1.0 client",
         check: || {
             let mut conn = ServerConn::new();
-            let _ = conn.feed(b"GET / HTTP/1.0\r\n\r\n");
+            let _feed_result = conn.feed(b"GET / HTTP/1.0\r\n\r\n");
             while !matches!(conn.poll(), Ok(ServerEvent::RequestEnd)) {}
             let mut out = Vec::new();
             let hints = conn.send_informational(&Response::new(103), &mut out);
@@ -803,7 +804,7 @@ const ROWS: &[Row] = &[
         statement: "interim responses precede the final response, any number of them, and a client that did not ask for them skips them",
         check: || {
             let mut conn = ServerConn::new();
-            let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+            let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
             while !matches!(conn.poll(), Ok(ServerEvent::RequestEnd)) {}
             let mut out = Vec::new();
             conn.send_informational(&Response::new(103), &mut out)
@@ -834,7 +835,8 @@ const ROWS: &[Row] = &[
             conn.send_request(&r, &mut out)
                 .map_err(|e| format!("{e:?}"))?;
             let waiting = conn.is_waiting_for_continue();
-            let _ = conn.feed(b"HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n\r\n");
+            let _feed_result =
+                conn.feed(b"HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n\r\n");
             let final_first = matches!(conn.poll(), Ok(ClientEvent::Response(_)));
             let refused = conn.send_body(b"abc", &mut out).is_err();
             ensure(
@@ -865,7 +867,7 @@ const ROWS: &[Row] = &[
         statement: "a sender must not generate trailer fields that frame, route, authenticate, modify, or describe the message",
         check: || {
             let mut conn = ServerConn::new();
-            let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+            let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
             while !matches!(conn.poll(), Ok(ServerEvent::RequestEnd)) {}
             let mut out = Vec::new();
             conn.respond(&Response::new(200).chunked(), &mut out)
@@ -902,7 +904,7 @@ const ROWS: &[Row] = &[
         statement: "a proxy MUST remove the hop-by-hop fields, including every field the Connection field lists, before forwarding",
         check: || {
             let mut conn = ServerConn::new();
-            let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: up\r\nConnection: X-A\r\nX-A: 1\r\nKeep-Alive: 5\r\nTE: trailers\r\nAccept: */*\r\n\r\n");
+            let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: up\r\nConnection: X-A\r\nX-A: 1\r\nKeep-Alive: 5\r\nTE: trailers\r\nAccept: */*\r\n\r\n");
             let Ok(ServerEvent::Request(head)) = conn.poll() else {
                 return Err("no request".into());
             };
@@ -921,7 +923,8 @@ const ROWS: &[Row] = &[
         statement: "a proxy that forwards an absolute-form request MUST generate a new Host from the target, not forward the received Host",
         check: || {
             let mut conn = ServerConn::new();
-            let _ = conn.feed(b"GET http://public.test/a HTTP/1.1\r\nHost: internal.test\r\n\r\n");
+            let _feed_result =
+                conn.feed(b"GET http://public.test/a HTTP/1.1\r\nHost: internal.test\r\n\r\n");
             let Ok(ServerEvent::Request(head)) = conn.poll() else {
                 return Err("no request".into());
             };
@@ -946,7 +949,7 @@ const ROWS: &[Row] = &[
             );
             conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())
                 .map_err(|e| format!("{e:?}"))?;
-            let _ = conn.feed(folded);
+            let _feed_result = conn.feed(folded);
             match conn.poll() {
                 Ok(ClientEvent::Response(r)) => ensure(
                     r.header("x") == Some(&b"a   b"[..]),

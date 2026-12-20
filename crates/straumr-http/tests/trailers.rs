@@ -139,7 +139,7 @@ fn test_server_trailers_framing_fields_do_not_reframe_the_next_request() {
 fn test_server_trailers_response_at_trailers_event_keeps_alive() {
     let mut conn = ServerConn::new();
     conn.set_report_trailers(true);
-    let _ = conn.feed(&chunked_request(b"X: 1\r\n"));
+    let _feed_result = conn.feed(&chunked_request(b"X: 1\r\n"));
     let mut out = Vec::new();
     loop {
         match conn.poll().unwrap() {
@@ -278,7 +278,7 @@ fn test_client_trailers_cannot_reframe_the_next_pipelined_response() {
 
 fn streaming_server(request: &[u8]) -> (ServerConn, Vec<u8>) {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(request);
+    let _feed_result = conn.feed(request);
     while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     (conn, Vec::new())
 }
@@ -433,7 +433,7 @@ fn test_trailers_written_by_client_parse_on_server() {
 #[test]
 fn test_header_list_quoted_commas_do_not_split_elements() {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(
+    let _feed_result = conn.feed(
         b"GET / HTTP/1.1\r\nHost: a\r\nX-L: a=\"1,2\", b\r\nX-L: , c=\"q\\\",x\"\r\nX-L:\r\n\r\n",
     );
     let ServerEvent::Request(req) = conn.poll().unwrap() else {
@@ -467,7 +467,7 @@ fn test_client_trailers_debug_redacts_credentials() {
     conn.set_report_trailers(true);
     conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())
         .unwrap();
-    let _ = conn.feed(
+    let _feed_result = conn.feed(
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nSet-Cookie: sid=s3cr3t\r\n\r\n",
     );
     loop {
@@ -513,7 +513,7 @@ fn test_trailers_drop_framing_and_routing_fields() {
     conn.set_report_trailers(true);
     conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())
         .unwrap();
-    let _ = conn.feed(
+    let _feed_result = conn.feed(
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nHost: x\r\nX-Sum: 1\r\n\r\n",
     );
     let mut names = Vec::new();

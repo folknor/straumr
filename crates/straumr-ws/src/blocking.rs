@@ -347,6 +347,7 @@ impl<S: Read + Write> WebSocket<S> {
             stream,
             connection,
             start: clock(),
+            // budget: fixed: one clock handle
             clock: Box::new(clock),
             write_failed: None,
             unreported: None,
@@ -399,7 +400,7 @@ impl<S: Read + Write> WebSocket<S> {
     fn tick(&mut self) -> Result<(), Error> {
         let result = self.connection.on_time(self.now());
         if !matches!(result, Ok(Tick::Nothing)) {
-            let _ = self.flush();
+            drop(self.flush());
         }
         result.map(drop).map_err(Error::Protocol)
     }
@@ -456,7 +457,7 @@ impl<S: Read + Write> WebSocket<S> {
 
     fn receive(&mut self, mut into: Option<&mut Vec<u8>>) -> Result<Received, Error> {
         if let Some(e) = self.overdue.take() {
-            let _ = self.flush();
+            drop(self.flush());
             return Err(self.failure(e));
         }
         loop {
@@ -478,7 +479,7 @@ impl<S: Read + Write> WebSocket<S> {
                     // The Pong. A failure waits until what was received has
                     // been delivered, a timeout leaves it queued.
                     if self.connection.buffered_output() > 0 {
-                        let _ = self.flush();
+                        drop(self.flush());
                     }
                     return Ok(match polled {
                         Polled::Data(kind) => Received::Data(kind),
@@ -506,7 +507,7 @@ impl<S: Read + Write> WebSocket<S> {
                     // Asked first: the Close this failure queues may fail too,
                     // and that is no news.
                     let e = self.failure(e);
-                    let _ = self.flush();
+                    drop(self.flush());
                     return Err(e);
                 }
             }

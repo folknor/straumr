@@ -14,7 +14,7 @@ fn head(size: usize) -> Vec<u8> {
     let mut head = b"GET /linear HTTP/1.1\r\nHost: a\r\n".to_vec();
     let mut i = 0;
     while head.len() + 64 < size {
-        head.extend_from_slice(format!("X-Field-{i:04}: {:045}\r\n", i).as_bytes());
+        head.extend_from_slice(format!("X-Field-{i:04}: {i:045}\r\n").as_bytes());
         i += 1;
     }
     head.extend_from_slice(b"\r\n");
@@ -76,7 +76,7 @@ fn test_byte_at_a_time_cost_grows_linearly_with_the_head() {
 fn test_byte_at_a_time_parses_what_whole_input_parses() {
     let head = head(16 * 1024);
     let mut whole = ServerConn::with_limits(limits());
-    let _ = whole.feed(&head);
+    let _feed_result = whole.feed(&head);
     let ServerEvent::Request(expected) = whole.poll().expect("whole") else {
         panic!("no request");
     };

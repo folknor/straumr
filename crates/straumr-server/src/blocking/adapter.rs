@@ -113,7 +113,7 @@ impl Link {
     pub fn plain(slot: &Arc<Slot>, web: &WebConfig, drain_timeout: Duration) -> Self {
         Self {
             stream: Transport::Plain(slot.socket().clone()),
-            slot: slot.clone(),
+            slot: std::sync::Arc::<_>::clone(slot),
             config: Config {
                 drain_timeout,
                 ..transport(web)

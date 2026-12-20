@@ -146,8 +146,8 @@ const ACCEPT: &[Accept] = &[
         keep_alive: true,
     },
     Accept {
-        name: "transfer coding name is case-insensitive, empty list elements ignored",
-        input: b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: , Chunked ,\r\n\r\n1\r\nx\r\n0\r\n\r\n",
+        name: "request transfer coding name is case-insensitive",
+        input: b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: Chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n",
         method: "POST",
         target: "/",
         version: Version::Http11,
@@ -476,6 +476,11 @@ const REJECT: &[(&str, &[u8], HttpError)] = &[
         HttpError::ConflictingFraming,
     ),
     (
+        "empty elements in request Transfer-Encoding",
+        b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: , Chunked ,\r\n\r\n1\r\nx\r\n0\r\n\r\n",
+        HttpError::InvalidTransferEncoding,
+    ),
+    (
         "chunked not final",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n",
         HttpError::InvalidTransferEncoding,
@@ -706,6 +711,12 @@ const RESPONSES: &[ResponseCase] = &[
         expect: Ok((200, BodyFraming::Length(3), b"abc")),
     },
     ResponseCase {
+        name: "response transfer coding is case-insensitive with empty list elements",
+        request: get,
+        input: b"HTTP/1.1 200 OK\r\nTransfer-Encoding: , Chunked ,\r\n\r\n1\r\nx\r\n0\r\n\r\n",
+        expect: Ok((200, BodyFraming::Chunked, b"x")),
+    },
+    ResponseCase {
         name: "chunked with trailer",
         request: get,
         input:
@@ -876,7 +887,7 @@ fn test_http09_response_to_the_client_is_refused() {
 /// The first request head of `input`, fed whole, checked by `f`.
 fn with_head(input: &[u8], limits: Limits, f: impl FnOnce(&straumr_http::h1::RequestHead<'_>)) {
     let mut conn = ServerConn::with_limits(limits);
-    let _ = conn.feed(input);
+    let _feed_result = conn.feed(input);
     match conn.poll() {
         Ok(ServerEvent::Request(r)) => f(&r),
         other => panic!(
@@ -1081,7 +1092,7 @@ fn test_ten_thousand_one_byte_chunks_decode_correctly() {
 fn test_client_half_close_after_complete_request_still_gets_response() {
     // E-123: the client shut down its sending side after the request.
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     conn.feed_eof();
     assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
     assert!(matches!(conn.poll(), Ok(ServerEvent::RequestEnd)));
@@ -1097,7 +1108,7 @@ fn test_two_set_cookie_fields_are_never_joined() {
     // E-162
     let mut conn = ClientConn::new();
     conn.send_request(&get(), &mut Vec::new()).unwrap();
-    let _ = conn.feed(
+    let _feed_result = conn.feed(
         b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1; Path=/\r\nset-cookie: b=2, c=3\r\nContent-Length: 0\r\n\r\n",
     );
     let ClientEvent::Response(resp) = conn.poll().unwrap() else {
@@ -1112,7 +1123,7 @@ fn test_two_set_cookie_fields_are_never_joined() {
 fn test_unregistered_status_keeps_the_space_before_an_empty_reason() {
     // E-176: RFC 9112 section 4, `status-code SP [ reason-phrase ]`.
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     while !matches!(conn.poll(), Ok(ServerEvent::RequestEnd)) {}
     let mut out = Vec::new();
     conn.respond(&Response::new(299), &mut out).unwrap();
@@ -1128,7 +1139,7 @@ fn test_unregistered_status_keeps_the_space_before_an_empty_reason() {
 /// bytes written.
 fn error_answer(input: &[u8]) -> (HttpError, Vec<u8>) {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(input);
+    let _feed_result = conn.feed(input);
     conn.feed_eof();
     loop {
         match conn.poll() {
@@ -1181,7 +1192,7 @@ fn test_error_answer_to_head_has_no_content() {
         client
             .send_request(&Request::head("/").header("host", "a"), &mut Vec::new())
             .unwrap();
-        let _ = client.feed(&out);
+        let _feed_result = client.feed(&out);
         assert!(matches!(client.poll(), Ok(ClientEvent::Response(_))));
         assert!(matches!(client.poll(), Ok(ClientEvent::ResponseEnd)));
         assert!(client.remaining_input().is_empty());

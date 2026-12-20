@@ -1739,7 +1739,10 @@ mod tests {
             Time::utc(2026, 1, 1, 0, 0, 0).to_unix()
         );
         assert_eq!(
-            single.next_update.as_ref().map(|t| t.to_unix()),
+            single
+                .next_update
+                .as_ref()
+                .map(super::super::time::Time::to_unix),
             Some(Time::utc(2026, 1, 8, 0, 0, 0).to_unix())
         );
 

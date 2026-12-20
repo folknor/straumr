@@ -261,8 +261,8 @@ proptest! {
 
     #[test]
     fn prop_from_head_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..300)) {
-        let _ = ServerHandshake::from_head(&bytes);
-        let _ = ClientHandshake::with_nonce([0; 16]).verify_head(&bytes);
+        drop(ServerHandshake::from_head(&bytes));
+        let _with_nonce_result = ClientHandshake::with_nonce([0; 16]).verify_head(&bytes);
     }
 
     #[test]

@@ -217,6 +217,10 @@ mod test_fixtures {
     #[derive(Default)]
     pub(super) struct SeenStaple(pub std::sync::Mutex<Option<Option<alloc::vec::Vec<u8>>>>);
     impl crate::tls::CertificateVerifier for SeenStaple {
+        #[expect(
+            clippy::unwrap_in_result,
+            reason = "A poisoned fixture lock must fail the test independently of certificate verification"
+        )]
         fn verify(
             &self,
             peer: &crate::tls::PeerCertificates<'_>,
@@ -1204,7 +1208,7 @@ mod loopback_tests {
             let s = server.write_tls();
             if !s.is_empty() {
                 client.read_tls(&s);
-                let _ = client.process_new_packets();
+                drop(client.process_new_packets());
             }
             if c.is_empty() && s.is_empty() {
                 break;
@@ -1278,7 +1282,7 @@ mod loopback_tests {
             ticket: alloc::vec![0xab; 32],
             extensions: alloc::vec![(ExtensionType(0x002a), alloc::vec![0x00, 0x00, 0x40, 0x00],)],
         };
-        server.emit_post_handshake(nst.encode());
+        server.emit_post_handshake(&nst.encode());
         let s = server.write_tls();
         client.read_tls(&s);
         client.process_new_packets().unwrap();
@@ -1465,7 +1469,7 @@ mod loopback_tests {
         for _ in 0..2 {
             client
                 .handle_handshake_for_test(
-                    KeyUpdate {
+                    &KeyUpdate {
                         request_update: true,
                     }
                     .encode(),
@@ -1654,7 +1658,7 @@ mod loopback_tests {
         // Server writes 500 bytes; the client's record_size_limit caps each
         // server record's plaintext fragment at 63 (64 minus one byte for the
         // inner content type), so we should see ⌈500/63⌉ = 8 records.
-        let payload: alloc::vec::Vec<u8> = (0..500u16).map(|i| i as u8).collect();
+        let payload: alloc::vec::Vec<u8> = (0..500u16).map(|i| i.to_le_bytes()[0]).collect();
         server.send_application_data(&payload).unwrap();
         let s = server.write_tls();
 
@@ -1793,7 +1797,7 @@ mod loopback_tests {
     fn client_enforces_own_record_size_limit_on_receive() {
         let (mut client, mut server) = rsl_loopback(Some(256), Some(256), b"rsl-rx-client");
 
-        let ok: alloc::vec::Vec<u8> = (0..255u16).map(|i| i as u8).collect();
+        let ok: alloc::vec::Vec<u8> = (0..255u16).map(|i| u8::try_from(i).unwrap()).collect();
         server.emit_unfragmented_application_data_for_test(&ok);
         client.read_tls(&server.write_tls());
         client.process_new_packets().unwrap();
@@ -2224,7 +2228,7 @@ mod loopback_tests {
             let s = server.write_tls();
             if !s.is_empty() {
                 client.read_tls(&s);
-                let _ = client.process_new_packets();
+                drop(client.process_new_packets());
             }
             if c.is_empty() && s.is_empty() {
                 break;
@@ -2818,7 +2822,7 @@ mod loopback_tests {
         // it never installed the early-read key) or - more cleanly - it
         // will continue without accepting them. Either way, 0-RTT is NOT
         // accepted.
-        let _ = server_b.process_new_packets();
+        drop(server_b.process_new_packets());
         assert!(
             !server_b.early_data_accepted(),
             "replayed binder must NOT accept 0-RTT"
@@ -3560,7 +3564,7 @@ mod loopback_tests {
         // Hand-craft a KeyUpdate with body byte 0x02 (illegal).
         // Wire: type ‖ u24 length ‖ body.
         let msg = alloc::vec![hs_type::KEY_UPDATE, 0, 0, 1, 0x02];
-        server.emit_post_handshake(msg);
+        server.emit_post_handshake(&msg);
         let s = server.write_tls();
         client.read_tls(&s);
         let err = client.process_new_packets().unwrap_err();
@@ -4120,11 +4124,11 @@ mod loopback_tests {
         // Wrap as a Handshake message: type ‖ u24 length ‖ body.
         let mut msg = alloc::vec::Vec::new();
         msg.push(hs_type::NEW_SESSION_TICKET);
-        let blen = body.len() as u32;
+        let blen = u32::try_from(body.len()).unwrap();
         msg.extend_from_slice(&blen.to_be_bytes()[1..]);
         msg.extend_from_slice(&body);
 
-        server.emit_post_handshake(msg);
+        server.emit_post_handshake(&msg);
         let s = server.write_tls();
         client.read_tls(&s);
         // The client must error out (no stored ticket).
@@ -4376,7 +4380,9 @@ mod loopback_tests {
         let mut config = client_config(roots);
         config.verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
         let seen = alloc::sync::Arc::new(super::test_fixtures::SeenStaple::default());
-        config.certificate_verifier = Some(seen.clone());
+        config.certificate_verifier = Some(
+            std::sync::Arc::<super::test_fixtures::SeenStaple>::clone(&seen),
+        );
 
         let mut crng = HmacDrbg::<Sha256>::new(b"ocsp-good-c", b"nonce", &[]);
         let srng = HmacDrbg::<Sha256>::new(b"ocsp-good-s", b"nonce", &[]);
@@ -4401,7 +4407,7 @@ mod loopback_tests {
         assert!(!client.is_handshaking(), "client did not finish");
         assert!(!server.is_handshaking(), "server did not finish");
         assert_eq!(*seen.0.lock().unwrap(), Some(Some(der.clone())));
-        assert_eq!(client.peer_ocsp_response().map(|v| v.to_vec()), Some(der));
+        assert_eq!(client.peer_ocsp_response().map(<[u8]>::to_vec), Some(der));
     }
 
     /// Server staples a `revoked` OCSP response → client rejects with
@@ -4665,7 +4671,7 @@ mod tls12_loopback_tests {
         // enterprise arc.
         let padding = alloc::vec![0x5au8; 20_000];
         let mut value = alloc::vec![0x04, 0x82];
-        value.extend_from_slice(&(padding.len() as u16).to_be_bytes());
+        value.extend_from_slice(&u16::try_from(padding.len()).unwrap().to_be_bytes());
         value.extend_from_slice(&padding);
         let exts = [
             extension::basic_constraints(false, None),
@@ -4987,6 +4993,10 @@ mod tls12_loopback_tests {
     fn tls12_wrong_pinned_raw_public_key_is_refused() {
         use crate::tls::Error;
         use crate::tls::codec::cert_type;
+        #[expect(
+            clippy::unwrap_in_result,
+            reason = "Fixture setup and preliminary exchanges must succeed before the handshake outcome can be compared"
+        )]
         fn attempt(verify: bool, pin: Option<Vec<u8>>) -> Result<(), Error> {
             let (server_config, _spki) =
                 rpk_server12(alloc::vec![cert_type::RAW_PUBLIC_KEY, cert_type::X509]);
@@ -5039,6 +5049,10 @@ mod tls12_loopback_tests {
             Other,
             Nobody,
         }
+        #[expect(
+            clippy::unwrap_in_result,
+            reason = "Fixture setup and preliminary exchanges must succeed before the handshake outcome can be compared"
+        )]
         fn attempt(allow: Allow) -> Result<Vec<Vec<u8>>, Error> {
             let (server_config, server_der) = ecdsa_server12();
             let mut ckeygen = HmacDrbg::<Sha256>::new(b"crpk12-key", b"nonce", &[]);
@@ -5109,6 +5123,10 @@ mod tls12_loopback_tests {
     fn tls12_server_without_a_raw_public_key_refuses_a_raw_key_only_client() {
         use crate::tls::Error;
         use crate::tls::codec::cert_type;
+        #[expect(
+            clippy::unwrap_in_result,
+            reason = "Fixture setup and preliminary exchanges must succeed before the handshake outcome can be compared"
+        )]
         fn attempt(server_prefs: Vec<u8>, client_prefs: Vec<u8>) -> Result<Vec<Vec<u8>>, Error> {
             let (server_config, der) = ecdsa_server12();
             let server_config = server_config.with_server_cert_type_preference(server_prefs);
@@ -5201,7 +5219,7 @@ mod tls12_loopback_tests {
     /// A record header claiming a `len`-byte fragment, with no body.
     fn bare_record_header(len: usize) -> Vec<u8> {
         let mut h = alloc::vec![ContentType::ApplicationData.as_u8(), 0x03, 0x03];
-        h.extend_from_slice(&(len as u16).to_be_bytes());
+        h.extend_from_slice(&u16::try_from(len).unwrap().to_be_bytes());
         h
     }
 
@@ -6237,7 +6255,7 @@ mod tls12_loopback_tests {
             let s = server.write_tls();
             if !s.is_empty() {
                 client.read_tls(&s);
-                let _ = client.process_new_packets();
+                drop(client.process_new_packets());
             }
             if c.is_empty() && s.is_empty() {
                 break;
@@ -7000,7 +7018,7 @@ mod tls12_loopback_tests {
         let mut rec: Vec<u8> = Vec::new();
         rec.push(ContentType::Handshake.as_u8());
         rec.extend_from_slice(&[0x02, 0x00]); // SSL 2.0 (always rejected)
-        rec.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
         rec.extend_from_slice(&body);
         server.read_tls(&rec);
         assert!(matches!(
@@ -7019,7 +7037,7 @@ mod tls12_loopback_tests {
         let mut rec: Vec<u8> = Vec::new();
         rec.push(ContentType::Handshake.as_u8());
         rec.extend_from_slice(&[0x02, 0x00]); // SSL 2.0 (always rejected)
-        rec.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
         rec.extend_from_slice(&body);
         client.read_tls(&rec);
         assert!(matches!(
@@ -7751,7 +7769,7 @@ mod tls12_loopback_tests {
             let c = client.write_tls();
             if !c.is_empty() {
                 server.read_tls(&c);
-                let _ = server.process_new_packets();
+                drop(server.process_new_packets());
             }
             let s = server.write_tls();
             if !s.is_empty() {
@@ -7795,7 +7813,9 @@ mod tls12_loopback_tests {
         let mut cfg = client_config12(roots);
         cfg.verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
         let seen = alloc::sync::Arc::new(super::test_fixtures::SeenStaple::default());
-        cfg.certificate_verifier = Some(seen.clone());
+        cfg.certificate_verifier = Some(std::sync::Arc::<super::test_fixtures::SeenStaple>::clone(
+            &seen,
+        ));
 
         let mut crng = HmacDrbg::<Sha256>::new(b"tls12-ocsp-good-c", b"nonce", &[]);
         let srng = HmacDrbg::<Sha256>::new(b"tls12-ocsp-good-s", b"nonce", &[]);
@@ -7820,7 +7840,7 @@ mod tls12_loopback_tests {
         assert!(!server.is_handshaking(), "server did not finish");
         // The verifier ran after CertificateStatus, so it saw the staple.
         assert_eq!(*seen.0.lock().unwrap(), Some(Some(der.clone())));
-        assert_eq!(client.peer_ocsp_response().map(|v| v.to_vec()), Some(der));
+        assert_eq!(client.peer_ocsp_response().map(<[u8]>::to_vec), Some(der));
     }
 
     /// TLS 1.2: server staples a `revoked` OCSP response → client rejects
@@ -7909,7 +7929,7 @@ mod keylog_loopback_tests {
         let buf: Vec<u8> = Vec::new();
         let sink = Arc::new(WriterKeyLog::new(buf));
         // Inject the same sink on both sides.
-        server_config.key_log = Some(sink.clone());
+        server_config.key_log = Some(std::sync::Arc::<WriterKeyLog<_>>::clone(&sink));
 
         let mut roots = RootCertStore::new();
         roots.add_der(cert_der).unwrap();
@@ -7917,7 +7937,7 @@ mod keylog_loopback_tests {
         let mut crng = HmacDrbg::<Sha256>::new(b"kl-client", b"nonce", &[]);
         let srng = HmacDrbg::<Sha256>::new(b"kl-server", b"nonce", &[]);
         let mut client_config = ClientConfig::new(roots);
-        client_config.key_log = Some(sink.clone());
+        client_config.key_log = Some(std::sync::Arc::<WriterKeyLog<_>>::clone(&sink));
         let mut client = ClientConnection::new_with_offer(
             client_config,
             "loopback.example",
@@ -8024,13 +8044,13 @@ mod keylog_loopback_tests {
         let sink = Arc::new(WriterKeyLog::new(buf));
 
         let mut server_config = ServerConfig12::with_ecdsa(alloc::vec![cert_der.clone()], key);
-        server_config.key_log = Some(sink.clone());
+        server_config.key_log = Some(std::sync::Arc::<WriterKeyLog<_>>::clone(&sink));
 
         let mut roots = RootCertStore::new();
         roots.add_der(cert_der).unwrap();
 
         let mut client_config = ClientConfig12::new(roots);
-        client_config.key_log = Some(sink.clone());
+        client_config.key_log = Some(std::sync::Arc::<WriterKeyLog<_>>::clone(&sink));
 
         let mut client = ClientConnection12::new(client_config, "kl12.example", &mut crng).unwrap();
         let mut server = ServerConnection12::new(server_config, srng);
@@ -8236,7 +8256,7 @@ mod audit_regression_tests {
         forged.extend_from_slice(&ECDSA_SHA1.to_be_bytes());
         forged.extend_from_slice(&64u16.to_be_bytes());
         forged.extend_from_slice(&[0x5au8; 64]);
-        let err = server.handle_handshake_for_test(forged).unwrap_err();
+        let err = server.handle_handshake_for_test(&forged).unwrap_err();
         assert!(
             matches!(err, Error::IllegalParameter),
             "an unoffered CertificateVerify scheme must be illegal_parameter, got {err:?}"
@@ -8331,7 +8351,7 @@ mod audit_regression_tests {
             forged.extend_from_slice(&forged_scheme.0.to_be_bytes());
             forged.extend_from_slice(&256u16.to_be_bytes());
             forged.extend_from_slice(&[0x5au8; 256]);
-            let err = server.handle_handshake_for_test(forged).unwrap_err();
+            let err = server.handle_handshake_for_test(&forged).unwrap_err();
             assert!(
                 matches!(err, Error::PeerMisbehaved),
                 "{forged_scheme:?} under this leaf must be PeerMisbehaved, got {err:?}"
@@ -8367,7 +8387,7 @@ mod audit_regression_tests {
         // verify_data is garbage (well-formed, wrong MAC).
         let mut forged = alloc::vec![crate::tls::codec::hs_type::FINISHED, 0, 0, 32];
         forged.extend_from_slice(&[0u8; 32]);
-        let err = server.handle_handshake_for_test(forged).unwrap_err();
+        let err = server.handle_handshake_for_test(&forged).unwrap_err();
         assert!(
             matches!(err, Error::DecryptError),
             "a bad Finished must be decrypt_error, got {err:?}"
@@ -8826,7 +8846,7 @@ mod audit_regression_tests {
         finished.extend_from_slice(&[0u8; 32]);
         assert!(
             matches!(
-                server2.handle_handshake_for_test(finished),
+                server2.handle_handshake_for_test(&finished),
                 Err(Error::UnexpectedMessage)
             ),
             "Finished without EndOfEarlyData must be refused"
@@ -9388,9 +9408,9 @@ mod audit_regression_tests {
         msg.insert(comp_off + 2, 1);
         let body_len = msg.len() - 4;
         msg[1..4].copy_from_slice(&[
-            (body_len >> 16) as u8,
-            (body_len >> 8) as u8,
-            body_len as u8,
+            body_len.to_le_bytes()[2],
+            body_len.to_le_bytes()[1],
+            body_len.to_le_bytes()[0],
         ]);
         let mut wire = Vec::new();
         write_record(
@@ -9462,13 +9482,13 @@ mod audit_regression_tests {
             }
             .encode()
         };
-        client.handle_handshake_for_test(nst(0)).unwrap();
+        client.handle_handshake_for_test(&nst(0)).unwrap();
         assert!(
             client.take_session().is_none(),
             "a zero-lifetime ticket must not be cached"
         );
         // Control: a positive lifetime is cached as before.
-        client.handle_handshake_for_test(nst(3600)).unwrap();
+        client.handle_handshake_for_test(&nst(3600)).unwrap();
         assert!(client.take_session().is_some());
     }
 
@@ -9562,7 +9582,7 @@ mod audit_regression_tests {
         let der = cert.to_der().to_vec();
         let boxed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
         let mut server_config = ServerConfig12::with_rsa(alloc::vec![der.clone()], boxed);
-        server_config.key_log = Some(capture.clone());
+        server_config.key_log = Some(std::sync::Arc::<Capture>::clone(&capture));
         let mut roots = RootCertStore::new();
         roots.add_der(der).unwrap();
 
@@ -10304,7 +10324,7 @@ mod audit_regression_tests {
         let n = msg.len();
         msg[n - 32..].copy_from_slice(binder.as_ref());
         let mut rec = alloc::vec![0x16u8, 0x03, 0x03];
-        rec.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&u16::try_from(msg.len()).unwrap().to_be_bytes());
         rec.extend_from_slice(&msg);
 
         server.read_tls(&rec);
@@ -10401,7 +10421,7 @@ mod conformance {
                     &[0, 0, 1, 42]
                 };
                 let bytes = entry.repeat(count);
-                msg.extend_from_slice(&(bytes.len() as u32).to_be_bytes()[1..]);
+                msg.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_be_bytes()[1..]);
                 msg.extend(bytes);
                 if tls13 {
                     results.push(client::parse_certificate_list(&msg).map(|c| c.len()));

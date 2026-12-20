@@ -34,10 +34,10 @@ fn greet(s: &mut (impl Read + Write)) {
 }
 /// After a 200 the proxy is the target: it greets, then echoes.
 fn be_target(s: &mut TcpStream) {
-    let _ = s.write_all(b"hello\n");
+    drop(s.write_all(b"hello\n"));
     let mut buf = [0; 64];
     while let Ok(n @ 1..) = s.read(&mut buf) {
-        let _ = s.write_all(&buf[..n]);
+        drop(s.write_all(&buf[..n]));
     }
 }
 fn hex(parts: &[&str]) -> String {
@@ -71,7 +71,7 @@ impl DigestProxy {
             rotate,
             log: Mutex::default(),
         });
-        let server = this.clone();
+        let server = std::sync::Arc::<_>::clone(&this);
         (serve(move |mut s| server.connection(&mut s)), this)
     }
     fn heads(&self) -> Vec<String> {
@@ -127,10 +127,10 @@ impl DigestProxy {
                             *self.nonce.lock().unwrap() += 1;
                         }
                         if method == "CONNECT" {
-                            let _ = s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n");
+                            drop(s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n"));
                             be_target(s);
                         } else {
-                            let _ =
+                            let _write_result =
                                 s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\norigin");
                         }
                         return;
@@ -249,7 +249,7 @@ fn challenge() -> String {
 #[test]
 fn ntlm_on_one_connection() {
     let connections = Arc::new(AtomicUsize::new(0));
-    let seen = connections.clone();
+    let seen = std::sync::Arc::<_>::clone(&connections);
     let addr = serve(move |mut s| {
         seen.fetch_add(1, SeqCst);
         let reply = |s: &mut TcpStream, challenge: &str| {

@@ -116,7 +116,7 @@ fn test_close_during_outgoing_fragments_allowed() {
 fn test_pong_pending_written_before_close() {
     // A Ping answered before this end closes: the Pong precedes the Close.
     let mut server = Connection::server();
-    let _ = server.feed(&client_frame(0x9, true, b"hb"));
+    let _feed_result = server.feed(&client_frame(0x9, true, b"hb"));
     assert!(matches!(server.poll().unwrap(), Event::Ping(b"hb")));
     server.close(CloseCode::NORMAL, "").unwrap();
     let frames = decode_frames(server.output());
@@ -164,7 +164,7 @@ fn test_failure_after_close_sent_queues_nothing() {
 #[test]
 fn test_failure_reported_once_then_closed() {
     let mut server = Connection::server();
-    let _ = server.feed(&[0x83, 0x80, 0, 0, 0, 0]);
+    let _feed_result = server.feed(&[0x83, 0x80, 0, 0, 0, 0]);
     assert_eq!(server.poll().unwrap_err(), WsError::ReservedOpcode);
     assert!(matches!(server.poll().unwrap(), Event::Closed));
     assert!(matches!(server.poll().unwrap(), Event::Closed));

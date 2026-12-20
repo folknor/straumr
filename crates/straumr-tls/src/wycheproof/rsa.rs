@@ -136,7 +136,7 @@ fn pkcs1v15_verify() {
         run_with(&load(name), policy, |group, case| {
             let pk = keys.get(group.str("publicKeyDer"), || public_key(group, false));
             let (msg, sig) = (case.hex("msg"), case.hex("sig"));
-            with_digest!(group.str("sha"), D => outcome_of(pk.verify_pkcs1v15::<D>(&msg, &sig)))
+            with_digest!(group.str("sha"), D => outcome_of(&pk.verify_pkcs1v15::<D>(&msg, &sig)))
         });
     }
 }
@@ -195,7 +195,7 @@ fn pss_verify() {
             assert_eq!(group.str("mgf"), "MGF1");
             let pk = keys.get(group.str("publicKeyDer"), || public_key(group, pss_spki));
             let (msg, sig) = (case.hex("msg"), case.hex("sig"));
-            let slen = group.int("sLen") as usize;
+            let slen = usize::try_from(group.int("sLen")).unwrap();
             let (sha, mgf_sha) = (group.str("sha"), group.str("mgfSha"));
             if sha == mgf_sha {
                 with_digest!(sha, D => {

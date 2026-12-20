@@ -40,10 +40,10 @@ fn test_h2_preface_at_connection_start_at_every_split() {
     assert_eq!(HttpError::Http2Preface.status(), Some(505));
     // Below 24 bytes the connection waits rather than deciding.
     let mut conn = ServerConn::new();
-    let _ = conn.feed(&PREFACE[..20]);
+    let _feed_result = conn.feed(&PREFACE[..20]);
     assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
     // One error response is allowed, then the connection closes.
-    let _ = conn.feed(&PREFACE[20..]);
+    let _feed_result = conn.feed(&PREFACE[20..]);
     let err = conn.poll().unwrap_err();
     let mut out = Vec::new();
     conn.respond(&Response::from_error(&err), &mut out).unwrap();
@@ -76,7 +76,7 @@ fn test_h2_preface_only_at_connection_start() {
 #[test]
 fn test_is_hop_by_hop_uses_every_connection_line() {
     let mut conn = ServerConn::new();
-    let _ =
+    let _feed_result =
         conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: a\r\nconnection: B, \"c\"\r\n\r\n");
     let ServerEvent::Request(head) = conn.poll().unwrap() else {
         panic!()
@@ -95,7 +95,7 @@ fn test_is_hop_by_hop_uses_every_connection_line() {
 fn test_end_to_end_headers_agree_with_is_hop_by_hop() {
     let input = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: X-A, x-b\r\nX-A: 1\r\nTE: trailers\r\nX-B: 2\r\nX-C: 3\r\nConnection: Zed\r\nZed: 4\r\n\r\n";
     let mut conn = ServerConn::new();
-    let _ = conn.feed(input);
+    let _feed_result = conn.feed(input);
     let Ok(ServerEvent::Request(req)) = conn.poll() else {
         panic!("request")
     };

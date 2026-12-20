@@ -200,7 +200,7 @@ mod tests {
         for frag in msg.chunks(chunk.max(1)) {
             out.push(ContentType::Handshake.as_u8());
             out.extend_from_slice(&0x0301u16.to_be_bytes());
-            out.extend_from_slice(&(frag.len() as u16).to_be_bytes());
+            out.extend_from_slice(&u16::try_from(frag.len()).unwrap().to_be_bytes());
             out.extend_from_slice(frag);
         }
         out
@@ -286,9 +286,9 @@ mod tests {
         // (the trailing zeros are never decoded - we only ever ask for
         // "more bytes" here).
         let body_len = msg.len() - 4;
-        msg[1] = (body_len >> 16) as u8;
-        msg[2] = (body_len >> 8) as u8;
-        msg[3] = body_len as u8;
+        msg[1] = body_len.to_le_bytes()[2];
+        msg[2] = body_len.to_le_bytes()[1];
+        msg[3] = body_len.to_le_bytes()[0];
         let full = records(&msg, 6);
         // Every record boundary is a "need more bytes" call. Only strict
         // prefixes are fed: the padded body is not a decodable ClientHello,

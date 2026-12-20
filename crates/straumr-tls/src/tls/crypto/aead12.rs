@@ -323,7 +323,7 @@ impl RecordCrypter12 {
         if plaintext_len > (1usize << 14) {
             return Err(Error::RecordOverflow);
         }
-        let aad = aad_for(plaintext_len as u16);
+        let aad = aad_for(u16::try_from(plaintext_len).map_err(|_| Error::RecordOverflow)?);
         let nonce = self.aead_nonce(seq, explicit);
         let mut buf = ct_bytes.to_vec();
         if !self.aead.decrypt(&nonce, aad.as_ref(), &mut buf, &tag) {
@@ -350,7 +350,7 @@ impl RecordCrypter12 {
         if plaintext_len > (1usize << 14) {
             return Err(Error::RecordOverflow);
         }
-        let aad = aad_for(plaintext_len as u16);
+        let aad = aad_for(u16::try_from(plaintext_len).map_err(|_| Error::RecordOverflow)?);
         let mut tag = [0u8; TAG_LEN];
         tag.copy_from_slice(&fragment[explicit_len + plaintext_len..]);
         let (explicit, body) = fragment.split_at_mut(explicit_len);
@@ -389,7 +389,11 @@ impl RecordCrypter12 {
             return Err(Error::RecordOverflow);
         }
         self.check_write(content_type, payload)?;
-        let aad = Self::aad(self.seq, content_type, payload.len() as u16);
+        let aad = Self::aad(
+            self.seq,
+            content_type,
+            u16::try_from(payload.len()).map_err(|_| Error::RecordOverflow)?,
+        );
         let out = self.seal(self.seq, &aad, payload);
         self.seq += 1;
         Ok(out)
@@ -411,13 +415,18 @@ impl RecordCrypter12 {
             return Err(Error::RecordOverflow);
         }
         self.check_write(content_type, payload)?;
-        let aad = Self::aad(self.seq, content_type, payload.len() as u16);
+        let aad = Self::aad(
+            self.seq,
+            content_type,
+            u16::try_from(payload.len()).map_err(|_| Error::RecordOverflow)?,
+        );
         let fragment_len = self.explicit_len() + payload.len() + TAG_LEN;
+        let wire_len = u16::try_from(fragment_len).map_err(|_| Error::RecordOverflow)?;
         out.reserve(5 + fragment_len);
         out.push(content_type.as_u8());
         out.extend_from_slice(&version.as_u16().to_be_bytes());
         // Fits: at most 2^14 + 8 + 16.
-        out.extend_from_slice(&(fragment_len as u16).to_be_bytes());
+        out.extend_from_slice(&wire_len.to_be_bytes());
         self.seal_into(self.seq, &aad, payload, out);
         self.seq += 1;
         Ok(())
@@ -490,7 +499,7 @@ mod tests {
 
     /// A 5-byte TLS 1.2 record header for `fragment`.
     fn header(content_type: ContentType, fragment: &[u8]) -> [u8; 5] {
-        let len = (fragment.len() as u16).to_be_bytes();
+        let len = u16::try_from(fragment.len()).unwrap().to_be_bytes();
         [content_type.as_u8(), 0x03, 0x03, len[0], len[1]]
     }
 
@@ -511,7 +520,7 @@ mod tests {
             (AeadAlg::Aes256Gcm, 32),
             (AeadAlg::ChaCha20Poly1305, 32),
         ] {
-            let key: Vec<u8> = (0..key_len as u8).collect();
+            let key: Vec<u8> = (0..u8::try_from(key_len).unwrap()).collect();
             let (mut enc, mut dec) = pair(alg, &key, &iv_for(alg));
 
             let wire = enc.encrypt(ContentType::ApplicationData, &payload).unwrap();
@@ -591,7 +600,11 @@ mod tests {
             for (n, s) in nonce[4..].iter_mut().zip(seq.to_be_bytes()) {
                 *n ^= s;
             }
-            let aad = RecordCrypter12::aad(seq, ContentType::ApplicationData, payload.len() as u16);
+            let aad = RecordCrypter12::aad(
+                seq,
+                ContentType::ApplicationData,
+                u16::try_from(payload.len()).unwrap(),
+            );
             let mut expect = payload.to_vec();
             let tag = aead.encrypt(&nonce, &aad, &mut expect);
             expect.extend_from_slice(&tag);

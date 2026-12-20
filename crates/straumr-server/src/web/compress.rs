@@ -27,7 +27,15 @@ const KEEP: usize = 2;
 
 #[derive(Default)]
 struct Spare {
+    #[expect(
+        clippy::vec_box,
+        reason = "The cache retains the same boxed encoder that the active codec owns"
+    )]
     gzip: Vec<Box<encoder::Deflater>>,
+    #[expect(
+        clippy::vec_box,
+        reason = "The cache retains the same boxed session that the active codec owns"
+    )]
     zstd: Vec<Box<mzstd::EncoderSessionOwned>>,
 }
 thread_local! {
@@ -64,7 +72,7 @@ struct Pooled(Option<Codec>);
 impl Drop for Pooled {
     fn drop(&mut self) {
         let Some(codec) = self.0.take() else { return };
-        let _ = SPARE.try_with(|s| {
+        let _try_with_result = SPARE.try_with(|s| {
             let Ok(mut s) = s.try_borrow_mut() else {
                 return;
             };
@@ -141,7 +149,7 @@ impl<S> Encoded<S> {
         }
         if end && let Codec::Gzip(_, crc) = codec {
             out.extend_from_slice(&crc.finish().to_le_bytes());
-            out.extend_from_slice(&(crc.len() as u32).to_le_bytes());
+            out.extend_from_slice(&crc.len().to_le_bytes()[..4]);
         }
         self.done = end;
         Ok(())
@@ -151,7 +159,8 @@ impl io::Read for Encoded<SyncReader> {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         loop {
             let at = self.output.position();
-            let n = io::Read::read(&mut &self.output.get_ref()[at as usize..], b)?;
+            let start = usize::try_from(at).map_err(io::Error::other)?;
+            let n = io::Read::read(&mut &self.output.get_ref()[start..], b)?;
             self.output.set_position(at + n as u64);
             if n > 0 || self.done || b.is_empty() {
                 return Ok(n);

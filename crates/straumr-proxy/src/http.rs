@@ -28,10 +28,10 @@ impl HttpConnector {
         self
     }
     async fn open(&self, request: straumr_http::Target) -> straumr_http::Result<Transport> {
-        let target = Target::from_url(&request.url).map_err(reduce)?;
+        let target = Target::from_url(&request.url).map_err(|e| reduce(&e))?;
         self.routes
             .report(&target, self.transport(&request, &target).await)
-            .map_err(reduce)
+            .map_err(|e| reduce(&e))
     }
     async fn transport(
         &self,
@@ -106,7 +106,7 @@ impl ForwardProxy for Exchange {
     }
     fn before_write(&mut self) -> straumr_http::Result<()> {
         if let Some(permit) = &mut self.login.permit {
-            permit.forwarding().map_err(reduce)?;
+            permit.forwarding().map_err(|e| reduce(&e))?;
         }
         Ok(())
     }
@@ -159,7 +159,7 @@ impl ForwardProxy for Exchange {
             return self
                 .routes
                 .report(&self.target, Err(reason))
-                .map_err(reduce);
+                .map_err(|e| reduce(&e));
         }
         Ok(())
     }
@@ -173,7 +173,7 @@ impl Connector for HttpConnector {
         Box::pin(async move { this.open(target).await })
     }
 }
-fn reduce(e: Error) -> HttpError {
+fn reduce(e: &Error) -> HttpError {
     match e {
         Error::Entropy(_) => HttpError::RandomUnavailable,
         Error::Timeout => HttpError::ConnectTimeout,
@@ -184,8 +184,8 @@ fn reduce(e: Error) -> HttpError {
         Error::ProxyTls { .. } => HttpError::ProxyTls,
         Error::AuthenticationRequired => HttpError::ProxyAuthenticationRequired,
         Error::AuthenticationRejected => HttpError::ProxyAuthenticationRejected,
-        Error::Refused { status } => HttpError::ProxyRefused(status),
-        Error::Socks(code) => HttpError::Socks(code),
+        Error::Refused { status } => HttpError::ProxyRefused(*status),
+        Error::Socks(code) => HttpError::Socks(*code),
         Error::Dial(_) | Error::OriginDial(_) | Error::ProxyDial(_) => HttpError::Connect,
         _ => HttpError::Proxy,
     }

@@ -27,7 +27,7 @@ async fn shared_receiver_on_two_listeners() {
     });
     let first = Server::new(app);
     let mut second = Server::new(App::default());
-    second.app = first.app.clone();
+    second.app = std::sync::Arc::<_>::clone(&first.app);
     let mut servers = Vec::new();
     for server in [first, second] {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -157,7 +157,7 @@ async fn gateway_upload_sizes() {
             peer.write_all(format!("POST /{path} HTTP/1.1\r\nHost: gateway\r\nContent-Type: {ty}\r\nContent-Length: {len}\r\n\r\n{prefix}").as_bytes()).await.unwrap();
             let data = vec![b' '; 32768];
             for _ in 0..n / data.len() {
-                peer.write_all(&data).await.unwrap()
+                peer.write_all(&data).await.unwrap();
             }
             peer.write_all(&data[..n % data.len()]).await.unwrap();
             peer.write_all(suffix.as_bytes()).await.unwrap();

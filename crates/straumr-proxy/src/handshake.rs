@@ -147,7 +147,7 @@ impl Handshake {
                     None
                 };
                 this.secret = basic.is_some() || this.own_authorization();
-                this.out = this.request(basic.as_ref().map(|v| v.as_bytes()));
+                this.out = this.request(basic.as_ref().map(http::HeaderValue::as_bytes));
             }
             Scheme::Socks4 | Scheme::Socks4a => {
                 this.out = this.socks4()?;
@@ -541,7 +541,10 @@ impl Handshake {
             (None, host) => {
                 // A Target holds at most 255 bytes of name.
                 let name = bare(host);
-                out.extend_from_slice(&[3, name.len() as u8]);
+                out.extend_from_slice(&[
+                    3,
+                    u8::try_from(name.len()).expect("SOCKS target names are at most 255 bytes"),
+                ]);
                 out.extend_from_slice(name.as_bytes());
             }
         }
@@ -576,9 +579,14 @@ impl Handshake {
                 (0, _) => self.socks5_request(),
                 (2, Some(c)) => {
                     self.out = [
-                        &[1, c.user.len() as u8],
+                        &[
+                            1,
+                            u8::try_from(c.user.len())
+                                .map_err(|_| Error::Protocol("SOCKS usernames exceed 255 bytes"))?,
+                        ],
                         c.user.as_slice(),
-                        &[c.password.len() as u8],
+                        &[u8::try_from(c.password.len())
+                            .map_err(|_| Error::Protocol("SOCKS passwords exceed 255 bytes"))?],
                         &c.password,
                     ]
                     .concat();

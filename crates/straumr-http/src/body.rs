@@ -51,7 +51,7 @@ impl Body {
         match &self.source {
             Source::Bytes(bytes) => Some(Self {
                 length: self.length,
-                source: Source::Bytes(bytes.clone()),
+                source: Source::Bytes(std::sync::Arc::<_>::clone(bytes)),
             }),
             Source::Stream(_) => None,
         }
@@ -157,7 +157,7 @@ impl Multipart {
         HeaderValue::from_str(mime).map_err(|_| Error::Invalid)?;
         let mut head = format!("Content-Disposition: form-data; name=\"{}\"", quote(name)?);
         if let Some(file) = filename {
-            head.push_str(&format!("; filename=\"{}\"", quote(file)?))
+            head.push_str(&format!("; filename=\"{}\"", quote(file)?));
         }
         head.push_str(&format!("\r\nContent-Type: {mime}\r\n\r\n"));
         self.parts.push((head, body));

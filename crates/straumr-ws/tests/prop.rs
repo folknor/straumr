@@ -311,7 +311,7 @@ proptest! {
         let mut server = Connection::server().with_limits(limits);
         let (events, _) = drive(&mut server, &[&wire], false);
         match verdict {
-            Ok(()) => prop_assert_eq!(events, vec![Ev::Binary(vec![7; total as usize])]),
+            Ok(()) => prop_assert_eq!(events, vec![Ev::Binary(vec![7; usize::try_from(total).unwrap()])]),
             Err(e) => prop_assert_eq!(events, vec![Ev::Err(e)]),
         }
     }
@@ -603,7 +603,7 @@ proptest! {
             let (mut at, mut counted) = (0, 0);
             while at < all.len() {
                 let (h, n) = FrameHeader::decode(&all[at..]).unwrap().unwrap();
-                at += n + h.payload_len as usize;
+                at += n + usize::try_from(h.payload_len).unwrap();
                 if h.opcode != Opcode::Pong {
                     counted = at.saturating_sub(written.len());
                 }
@@ -631,8 +631,8 @@ proptest! {
                     Ok(())
                 }
                 Op::PeerPing => {
-                    let _ = conn.feed(&ping);
-                    let _ = conn.poll();
+                    let _feed_result = conn.feed(&ping);
+                    drop(conn.poll());
                     Ok(())
                 }
             };
@@ -664,7 +664,7 @@ proptest! {
         .with_limits(Limits::new().with_max_output(budget))
         .with_keepalive(keepalive);
         let mut now = 0;
-        let _ = conn.on_time(straumr_ws::Millis(now));
+        let _on_time_result = conn.on_time(straumr_ws::Millis(now));
         let mut wire = Vec::new();
         for (ping, written, wait) in steps {
             let payload = vec![7; ping];
@@ -673,11 +673,11 @@ proptest! {
             } else {
                 client_frame(0x9, true, &payload)
             };
-            let _ = conn.feed(&frame);
-            let _ = conn.poll();
-            let _ = conn.on_time(straumr_ws::Millis(now));
+            let _feed_result = conn.feed(&frame);
+            drop(conn.poll());
+            let _on_time_result = conn.on_time(straumr_ws::Millis(now));
             now += wait;
-            let _ = conn.on_time(straumr_ws::Millis(now));
+            let _on_time_result = conn.on_time(straumr_ws::Millis(now));
             prop_assert!(conn.buffered_output() as u64 <= budget + 276);
             let n = written.min(conn.output().len());
             wire.extend_from_slice(&conn.output()[..n]);
@@ -748,8 +748,8 @@ proptest! {
         prop_assert_eq!(conn.on_time(straumr_ws::Millis(now)), Ok(straumr_ws::Tick::Nothing));
         for (advance, input) in steps {
             if input {
-                let _ = conn.feed(&client_frame(0xA, true, b""));
-                let _ = conn.poll();
+                let _feed_result = conn.feed(&client_frame(0xA, true, b""));
+                drop(conn.poll());
             }
             now += advance;
             let deadline = conn.next_deadline();

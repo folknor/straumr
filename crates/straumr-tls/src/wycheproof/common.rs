@@ -260,7 +260,7 @@ where
             } else {
                 nfail += 1;
                 if nfail <= 40 {
-                    let _ = writeln!(
+                    let _tc_id_result = writeln!(
                         failures,
                         "  tcId {} expected {:?} got {:?} flags={:?} comment={:?}",
                         case.tc_id(),
@@ -340,7 +340,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// Convenience: map a `Result`-returning verify/decrypt to an [`Outcome`].
-pub fn outcome_of<T, E>(r: Result<T, E>) -> Outcome {
+pub fn outcome_of<T, E>(r: &Result<T, E>) -> Outcome {
     match r {
         Ok(_) => Outcome::Accepted,
         Err(_) => Outcome::Rejected,

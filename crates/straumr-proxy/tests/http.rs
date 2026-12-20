@@ -87,7 +87,7 @@ fn errors_hold_no_secrets() {
         tls: None,
     });
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let log = seen.clone();
+    let log = std::sync::Arc::<_>::clone(&seen);
     let connector = ProxyConnector::new(explicit(&format!("http://alice:hunter2@{addr}")))
         .on_failure(move |t, e| log.lock().unwrap().push(format!("{t:?} {e:?} {e}")));
     let url = "https://bob:sesame@o.x/secret?token";
@@ -202,7 +202,7 @@ mod pac {
     fn script_server(reply: String) -> String {
         let addr = serve(move |mut s| {
             head(&mut s);
-            let _ = s.write_all(reply.as_bytes());
+            drop(s.write_all(reply.as_bytes()));
         });
         format!("http://{addr}/proxy.pac")
     }
@@ -303,7 +303,7 @@ fn forward_absolute_form_and_redirect_isolation() {
     use std::io::Write;
     let (origin, seen) = http_origin();
     let log = Log::default();
-    let requests = log.clone();
+    let requests = std::sync::Arc::<_>::clone(&log);
     let proxy = serve(move |mut s| {
         requests.lock().unwrap().push(head(&mut s));
         write!(
@@ -345,7 +345,7 @@ fn forward_407_is_terminal_and_remembered() {
         ("u:p@", Error::ProxyAuthenticationRejected),
     ] {
         let log = Log::default();
-        let requests = log.clone();
+        let requests = std::sync::Arc::<_>::clone(&log);
         let proxy = serve(move |mut s| {
             requests.lock().unwrap().push(head(&mut s));
             s.write_all(b"HTTP/1.1 407 Login\r\nContent-Length: 0\r\n\r\n")

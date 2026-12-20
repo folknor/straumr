@@ -1119,7 +1119,7 @@ mod tests {
     #[test]
     fn exponential_policy_tree_is_capped() {
         let policies = policy_set(10);
-        let refs: Vec<&[u64]> = policies.iter().map(|p| p.as_slice()).collect();
+        let refs: Vec<&[u64]> = policies.iter().map(alloc::vec::Vec::as_slice).collect();
         let pairs: Vec<(&[u64], &[u64])> = refs
             .iter()
             .flat_map(|a| refs.iter().map(move |b| (*a, *b)))
@@ -1152,7 +1152,7 @@ mod tests {
     #[test]
     fn policy_extension_entry_caps() {
         let policies = policy_set(20);
-        let refs: Vec<&[u64]> = policies.iter().map(|p| p.as_slice()).collect();
+        let refs: Vec<&[u64]> = policies.iter().map(alloc::vec::Vec::as_slice).collect();
         let pairs: Vec<(&[u64], &[u64])> = refs
             .iter()
             .flat_map(|a| refs.iter().map(move |b| (*a, *b)))
@@ -1182,7 +1182,7 @@ mod tests {
             .unwrap()
         };
         let many = policy_set(257);
-        let many_refs: Vec<&[u64]> = many.iter().map(|p| p.as_slice()).collect();
+        let many_refs: Vec<&[u64]> = many.iter().map(alloc::vec::Vec::as_slice).collect();
         let ok = build(&[extension::certificate_policies(&many_refs[..256])]);
         assert_eq!(ok.certificate_policies().unwrap().unwrap().0.len(), 256);
         let over = build(&[extension::certificate_policies(&many_refs)]);

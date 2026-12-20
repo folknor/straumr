@@ -60,7 +60,7 @@ fn test_request_head_headers_and_event_debug_redact_every_spelling() {
     for name in SPELLINGS {
         let value = secret(name);
         let mut conn = ServerConn::new();
-        let _ = conn.feed(&request_with(name, &value));
+        let _feed_result = conn.feed(&request_with(name, &value));
         let event = conn.poll().unwrap();
         for shown in both(&event) {
             assert_redacted(&format!("ServerEvent::Request / {name}"), &shown, &value);
@@ -95,7 +95,7 @@ fn test_response_head_and_client_event_debug_redact_every_spelling() {
         let mut conn = ClientConn::new();
         conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())
             .unwrap();
-        let _ = conn.feed(&response_with(name, &value));
+        let _feed_result = conn.feed(&response_with(name, &value));
         let event = conn.poll().unwrap();
         for shown in both(&event) {
             assert_redacted(&format!("ClientEvent::Response / {name}"), &shown, &value);
@@ -144,7 +144,7 @@ fn test_builders_debug_redact_every_spelling() {
 #[test]
 fn test_repeated_credential_fields_are_each_redacted() {
     let mut conn = ServerConn::new();
-    let _ = conn
+    let _feed_result = conn
         .feed(b"GET / HTTP/1.1\r\nHost: a\r\nCookie: first=aaaa\r\ncookie: second=bbbbbb\r\n\r\n");
     let ServerEvent::Request(req) = conn.poll().unwrap() else {
         panic!("expected a request");
@@ -167,7 +167,7 @@ fn test_repeated_credential_fields_are_each_redacted() {
 #[test]
 fn test_empty_credential_value_is_redacted_as_zero_bytes() {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\nAuthorization:\r\n\r\n");
+    let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\nAuthorization:\r\n\r\n");
     let ServerEvent::Request(req) = conn.poll().unwrap() else {
         panic!("expected a request");
     };
@@ -186,7 +186,7 @@ fn test_owned_and_stateless_views_debug_redact_credentials() {
     let value = "Bearer s3cr3t";
     let input = request_with("Authorization", value);
     let mut conn = ServerConn::new();
-    let _ = conn.feed(&input);
+    let _feed_result = conn.feed(&input);
     let ServerEvent::Request(req) = conn.poll().unwrap() else {
         panic!("expected a request");
     };
@@ -261,7 +261,7 @@ fn test_response_head_ref_debug_redacts_every_spelling() {
 #[test]
 fn test_body_events_debug_print_lengths_only() {
     let mut server = ServerConn::new();
-    let _ =
+    let _feed_result =
         server.feed(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 16\r\n\r\npassword=s3cr3t!");
     assert!(matches!(server.poll(), Ok(ServerEvent::Request(_))));
     let event = server.poll().unwrap();
@@ -278,7 +278,7 @@ fn test_body_events_debug_print_lengths_only() {
     client
         .send_request(&Request::get("/").header("host", "a"), &mut Vec::new())
         .unwrap();
-    let _ = client.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\ntoken=s3cr3t!");
+    let _feed_result = client.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\ntoken=s3cr3t!");
     assert!(matches!(client.poll(), Ok(ClientEvent::Response(_))));
     let event = client.poll().unwrap();
     assert!(matches!(event, ClientEvent::Body(_)));
@@ -298,7 +298,7 @@ fn test_body_events_debug_print_lengths_only() {
 fn test_debug_redacts_custom_credential_fields_and_the_query() {
     let mut conn = ServerConn::new();
     let wire = b"GET /cb?access_token=SECRET1 HTTP/1.1\r\nHost: a\r\nX-Api-Key: SECRET2\r\nX-Auth-Token: SECRET3\r\nX-Session-Id: SECRET4\r\nX-Request-Id: visible\r\n\r\n";
-    let _ = conn.feed(wire);
+    let _feed_result = conn.feed(wire);
     let shown = match conn.poll().unwrap() {
         ServerEvent::Request(req) => format!("{req:?}"),
         other => panic!("{other:?}"),

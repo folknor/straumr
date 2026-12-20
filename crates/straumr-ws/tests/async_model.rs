@@ -161,7 +161,7 @@ fn run(seed: u64) {
     let outgoing: Vec<Message> = (0..rng.below(8)).map(|_| text(&mut rng)).collect();
     let mut script: VecDeque<Message> = (0..rng.below(10))
         .map(|i| match rng.below(2) {
-            0 => Message::Ping(vec![i as u8; rng.below(126)]),
+            0 => Message::Ping(vec![i.to_le_bytes()[0]; rng.below(126)]),
             _ => text(&mut rng),
         })
         .collect();

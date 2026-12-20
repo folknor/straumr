@@ -29,10 +29,10 @@ pub fn raw(b0: u8, mask: bool, payload: &[u8]) -> Vec<u8> {
     let m = if mask { 0x80 } else { 0 };
     let len = payload.len();
     if len < 126 {
-        out.push(m | len as u8);
+        out.push(m | u8::try_from(len).unwrap());
     } else if len <= 0xffff {
         out.push(m | 126);
-        out.extend_from_slice(&(len as u16).to_be_bytes());
+        out.extend_from_slice(&u16::try_from(len).unwrap().to_be_bytes());
     } else {
         out.push(m | 127);
         out.extend_from_slice(&(len as u64).to_be_bytes());
@@ -71,7 +71,7 @@ pub fn decode_frames(mut bytes: &[u8]) -> Vec<(Opcode, bool, Vec<u8>)> {
         let (h, n) = FrameHeader::decode(bytes)
             .expect("valid output")
             .expect("complete output");
-        let len = h.payload_len as usize;
+        let len = usize::try_from(h.payload_len).unwrap();
         let mut payload = bytes[n..n + len].to_vec();
         if let Some(k) = h.mask {
             apply_mask(&mut payload, k, 0);

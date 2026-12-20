@@ -15,7 +15,7 @@ struct Peer {
 impl Drop for Peer {
     fn drop(&mut self) {
         drop(self.child.stdin.take());
-        let _ = self.child.wait();
+        drop(self.child.wait());
     }
 }
 impl Peer {
@@ -62,7 +62,7 @@ fn both(f: impl Fn(&Peer)) {
         return;
     }
     for p in [Protocol::Http1, Protocol::Http2] {
-        f(&Peer::new(p))
+        f(&Peer::new(p));
     }
 }
 #[test]
@@ -95,7 +95,7 @@ fn interop_streams() {
             .send(resume::download(&(p.base.clone() + "/range"), 3, "\"v1\"").unwrap())
             .unwrap();
         assert_eq!(r.text().unwrap(), "defg");
-    })
+    });
 }
 #[test]
 fn interop_payloads() {
@@ -127,7 +127,7 @@ fn interop_payloads() {
             .unwrap();
         assert_eq!(r["headers"]["content-range"], "bytes 3-6/7");
         assert_eq!(r["body"], "defg");
-    })
+    });
 }
 #[test]
 fn interop_compression() {
@@ -155,7 +155,7 @@ fn interop_compression() {
         let mut req = p.get("/br");
         req.limit = Some(1024);
         assert_eq!(c.send(req).unwrap().bytes().unwrap_err(), Error::Limit);
-    })
+    });
 }
 #[test]
 fn interop_pool_race_keepalive() {
@@ -174,10 +174,10 @@ fn interop_pool_race_keepalive() {
             threads.push(s.spawn(|| {
                 barrier.wait();
                 c.send(p.get("/connections")).unwrap().text().unwrap()
-            }))
+            }));
         }
         for t in threads {
-            assert_eq!(t.join().unwrap(), "1")
+            assert_eq!(t.join().unwrap(), "1");
         }
     });
     let held = c.send(p.get("/large")).unwrap();
@@ -208,9 +208,9 @@ fn interop_tokio() {
                     .unwrap();
                 assert_eq!(r.bytes().await.unwrap(), vec![1; 200000]);
                 let r = c.send(p.get("/connections")).await.unwrap();
-                assert_eq!(r.text().await.unwrap(), "1")
-            })
-    })
+                assert_eq!(r.text().await.unwrap(), "1");
+            });
+    });
 }
 
 #[test]
@@ -235,7 +235,7 @@ fn interop_byte_streams() {
                 let mut stream = Box::pin(response.bytes_stream());
                 let mut out = Vec::new();
                 while let Some(data) = stream.next().await {
-                    out.extend_from_slice(&data.unwrap())
+                    out.extend_from_slice(&data.unwrap());
                 }
                 assert_eq!(out, b"onetwo");
                 let mut response = client.send(p.get("/large")).await.unwrap();
@@ -244,8 +244,8 @@ fn interop_byte_streams() {
                     tokio::io::copy(&mut response, &mut sink).await.unwrap(),
                     1 << 20
                 );
-            })
-    })
+            });
+    });
 }
 
 #[test]

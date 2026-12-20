@@ -101,13 +101,13 @@ fn exercise(end: End, claim: bool) {
     let held = Arc::new(AtomicBool::new(false));
     let (enqueue, queued) = mpsc::channel();
     let (drop_tx, dropped) = mpsc::channel();
-    let jobs = queue.clone();
-    let permit = held.clone();
+    let jobs = std::sync::Arc::<_>::clone(&queue);
+    let permit = std::sync::Arc::<_>::clone(&held);
     let join = thread::spawn(move || {
         s.serve_with_context(move |_, head| {
             assert_eq!(head.id(), 1);
-            let jobs = jobs.clone();
-            let held = permit.clone();
+            let jobs = std::sync::Arc::<_>::clone(&jobs);
+            let held = std::sync::Arc::<_>::clone(&permit);
             let enqueue = enqueue.clone();
             let drop_tx = drop_tx.clone();
             Decision::ReadBody(move |body: Result<Vec<u8>, BodyError>, ctx: &Context<'_>| {
@@ -172,7 +172,7 @@ fn exercise(end: End, claim: bool) {
         let event = events.recv_timeout(TIME).unwrap();
         match event {
             ListenerEvent::Failure { phase, error, .. } => {
-                assert_eq!((phase, error.kind()), expected)
+                assert_eq!((phase, error.kind()), expected);
             }
             other => panic!("{other:?}"),
         }

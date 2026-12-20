@@ -192,7 +192,7 @@ mod tests {
     proptest::proptest! {
         #[test]
         fn any_answer_parses(text in ".{0,300}") {
-            let _ = parse_pac_result(&text);
+            drop(parse_pac_result(&text));
         }
     }
 }

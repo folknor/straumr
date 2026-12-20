@@ -15,7 +15,7 @@ const INFORMATIONAL: Opts = Opts {
 
 fn server_at_request_end(input: &[u8]) -> ServerConn {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(input);
+    let _feed_result = conn.feed(input);
     while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     conn
 }
@@ -48,14 +48,14 @@ fn test_server_send_informational_then_final_are_written_in_order() {
 #[test]
 fn test_server_send_informational_any_method_and_before_the_body() {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n");
+    let _feed_result = conn.feed(b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n");
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Request(_)));
     let mut out = Vec::new();
     conn.send_informational(&Response::new(103), &mut out)
         .unwrap();
 
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n");
+    let _feed_result = conn.feed(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n");
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Request(_)));
     conn.send_informational(&Response::new(102), &mut out)
         .unwrap();
@@ -119,7 +119,7 @@ fn test_server_send_informational_refusals() {
         conn.send_informational(&Response::new(103), &mut out),
         Err(HttpError::InvalidState(_))
     ));
-    let _ = conn.feed(b"GET / HTTP/1.1\r\n\r\n");
+    let _feed_result = conn.feed(b"GET / HTTP/1.1\r\n\r\n");
     assert!(conn.poll().is_err());
     assert!(matches!(
         conn.send_informational(&Response::new(103), &mut out),
@@ -185,7 +185,7 @@ fn test_client_informational_head_is_informational() {
     conn.set_report_informational(true);
     conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())
         .unwrap();
-    let _ =
+    let _feed_result =
         conn.feed(b"HTTP/1.1 102 Processing\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
     let ClientEvent::Informational(r) = conn.poll().unwrap() else {
         panic!()
@@ -218,13 +218,13 @@ fn test_client_expect_continue_then_body_then_final() {
     assert!(out.ends_with(b"expect: 100-continue\r\ncontent-length: 4\r\n\r\n"));
     assert!(conn.is_waiting_for_continue());
     assert!(matches!(conn.poll().unwrap(), ClientEvent::NeedInput));
-    let _ = conn.feed(b"HTTP/1.1 100 Continue\r\n\r\n");
+    let _feed_result = conn.feed(b"HTTP/1.1 100 Continue\r\n\r\n");
     assert!(matches!(conn.poll().unwrap(), ClientEvent::Continue));
     assert!(!conn.is_waiting_for_continue());
     conn.send_body(b"data", &mut out).unwrap();
     conn.end_body(&mut out).unwrap();
     assert!(out.ends_with(b"\r\n\r\ndata"));
-    let _ = conn.feed(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n");
+    let _feed_result = conn.feed(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n");
     assert!(matches!(conn.poll().unwrap(), ClientEvent::Response(r) if r.status() == 201));
     assert!(matches!(conn.poll().unwrap(), ClientEvent::ResponseEnd));
     assert!(matches!(conn.poll().unwrap(), ClientEvent::Idle));
@@ -242,7 +242,7 @@ fn test_client_expect_continue_body_without_waiting() {
     assert!(!conn.is_waiting_for_continue());
     conn.send_body(b"ta", &mut out).unwrap();
     conn.end_body(&mut out).unwrap();
-    let _ = conn.feed(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n");
+    let _feed_result = conn.feed(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n");
     assert!(matches!(conn.poll().unwrap(), ClientEvent::Response(r) if r.status() == 204));
     assert!(matches!(conn.poll().unwrap(), ClientEvent::ResponseEnd));
     assert!(matches!(conn.poll().unwrap(), ClientEvent::Idle));
@@ -255,7 +255,7 @@ fn test_client_expect_continue_final_status_refuses_the_body() {
     let mut conn = ClientConn::new();
     let mut out = Vec::new();
     conn.send_request(&upload(), &mut out).unwrap();
-    let _ = conn.feed(b"HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n\r\n");
+    let _feed_result = conn.feed(b"HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n\r\n");
     assert!(matches!(conn.poll().unwrap(), ClientEvent::Response(r) if r.status() == 417));
     assert!(!conn.is_waiting_for_continue());
     let before = out.len();
@@ -316,23 +316,23 @@ fn test_expect_continue_round_trip_between_client_and_server() {
     let mut to_server = Vec::new();
     let mut to_client = Vec::new();
     client.send_request(&upload(), &mut to_server).unwrap();
-    let _ = server.feed(&to_server);
+    let _feed_result = server.feed(&to_server);
     to_server.clear();
     let ServerEvent::Request(req) = server.poll().unwrap() else {
         panic!()
     };
     assert!(req.expects_continue());
     server.send_continue(&mut to_client).unwrap();
-    let _ = client.feed(&to_client);
+    let _feed_result = client.feed(&to_client);
     to_client.clear();
     assert!(matches!(client.poll().unwrap(), ClientEvent::Continue));
     client.send_body(b"data", &mut to_server).unwrap();
     client.end_body(&mut to_server).unwrap();
-    let _ = server.feed(&to_server);
+    let _feed_result = server.feed(&to_server);
     assert!(matches!(server.poll().unwrap(), ServerEvent::Body(b"data")));
     assert!(matches!(server.poll().unwrap(), ServerEvent::RequestEnd));
     server.respond(&Response::new(204), &mut to_client).unwrap();
-    let _ = client.feed(&to_client);
+    let _feed_result = client.feed(&to_client);
     assert!(matches!(client.poll().unwrap(), ClientEvent::Response(r) if r.status() == 204));
 }
 
@@ -340,7 +340,7 @@ fn test_expect_continue_round_trip_between_client_and_server() {
 #[test]
 fn test_server_send_continue_after_body_began_is_interim_not_allowed() {
     let mut conn = ServerConn::new();
-    let _ = conn
+    let _feed_result = conn
         .feed(b"PUT / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\nab");
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Request(_)));
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Body(b"ab")));

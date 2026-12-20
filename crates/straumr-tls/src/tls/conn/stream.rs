@@ -285,6 +285,10 @@ mod tests {
     /// Runs a loopback where the server answers one request and then ends
     /// the connection - gracefully (close_notify first) or by just dropping
     /// the socket - and returns the client's read result after the response.
+    #[expect(
+        clippy::unwrap_in_result,
+        reason = "Fixture setup and the initial response must succeed before the EOF behavior is measured"
+    )]
     fn eof_after_response(graceful: bool) -> io::Result<usize> {
         let (server_config, cert_der) = rsa_server();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

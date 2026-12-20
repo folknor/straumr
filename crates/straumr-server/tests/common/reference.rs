@@ -276,7 +276,7 @@ pub fn chunk_size(l: &[u8]) -> Option<u64> {
                             || (0x5d..=0x7e).contains(&b)
                             || b >= 0x80 =>
                         {
-                            i += 1
+                            i += 1;
                         }
                         _ => return None,
                     }

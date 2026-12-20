@@ -234,14 +234,14 @@ proptest! {
 #[test]
 fn test_server_reset_reuses_the_object_for_a_new_socket() {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nab");
+    let _feed_result = conn.feed(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nab");
     assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
     conn.set_keep_alive(false);
     conn.reset();
     assert_eq!(conn.progress(), Progress::Idle);
     assert!(conn.keep_alive());
     assert_eq!(conn.requests_served(), 0);
-    let _ = conn.feed(b"GET /fresh HTTP/1.1\r\nHost: a\r\n\r\n");
+    let _feed_result = conn.feed(b"GET /fresh HTTP/1.1\r\nHost: a\r\n\r\n");
     let ServerEvent::Request(r) = conn.poll().unwrap() else {
         panic!("expected a request");
     };
@@ -252,10 +252,10 @@ fn test_server_reset_reuses_the_object_for_a_new_socket() {
 #[test]
 fn test_server_reset_checks_the_http2_preface_again() {
     let mut conn = ServerConn::new();
-    let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
     conn.reset();
-    let _ = conn.feed(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    let _feed_result = conn.feed(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
     assert_eq!(conn.poll().unwrap_err(), HttpError::Http2Preface);
 }
 
@@ -276,21 +276,21 @@ fn test_server_with_buffer_uses_up_to_the_capacity_and_gives_it_back() {
 fn test_shrink_idle_only_frees_an_idle_connection() {
     let mut conn = ServerConn::new();
     assert!(!conn.shrink_idle(), "nothing allocated yet");
-    let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\nGET /next");
+    let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\nGET /next");
     assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
     assert!(!conn.shrink_idle(), "E-186: mid-request");
     assert!(matches!(conn.poll(), Ok(ServerEvent::RequestEnd)));
     conn.respond(&Response::new(204), &mut Vec::new()).unwrap();
     assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
     assert!(!conn.shrink_idle(), "pipelined bytes are buffered");
-    let _ = conn.feed(b" HTTP/1.1\r\nHost: a\r\n\r\n");
+    let _feed_result = conn.feed(b" HTTP/1.1\r\nHost: a\r\n\r\n");
     assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
     assert!(matches!(conn.poll(), Ok(ServerEvent::RequestEnd)));
     conn.respond(&Response::new(204), &mut Vec::new()).unwrap();
     assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
     assert!(conn.shrink_idle());
     // The connection keeps working after a shrink.
-    let _ = conn.feed(b"GET /after HTTP/1.1\r\nHost: a\r\n\r\n");
+    let _feed_result = conn.feed(b"GET /after HTTP/1.1\r\nHost: a\r\n\r\n");
     assert!(matches!(conn.poll(), Ok(ServerEvent::Request(r)) if r.target() == "/after"));
 }
 
@@ -298,7 +298,7 @@ fn test_shrink_idle_only_frees_an_idle_connection() {
 fn test_client_reuse_reset_and_shrink() {
     let mut conn = ClientConn::with_buffer(Vec::with_capacity(4096), Limits::new());
     conn.send_request(&get("/"), &mut Vec::new()).unwrap();
-    let _ = conn.feed(&response("ok"));
+    let _feed_result = conn.feed(&response("ok"));
     let (bodies, last) = read_responses(&mut conn, &[], &[]);
     assert_eq!(bodies, ["ok"]);
     assert_eq!(last, "Idle");
@@ -326,12 +326,12 @@ fn test_wipe_zeroes_finished_requests_and_the_released_buffer() {
     let run = |wipe: bool| -> Vec<u8> {
         let mut conn = ServerConn::new();
         conn.set_wipe(wipe);
-        let _ = conn.feed(request.as_bytes());
+        let _feed_result = conn.feed(request.as_bytes());
         while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
         conn.respond(&Response::new(204), &mut Vec::new()).unwrap();
         // The next poll releases the finished request.
         assert!(matches!(conn.poll().unwrap(), ServerEvent::NeedInput));
-        let _ = conn.feed(b"GET /next HTTP/1.1\r\nHost: a\r\n\r\n");
+        let _feed_result = conn.feed(b"GET /next HTTP/1.1\r\nHost: a\r\n\r\n");
         assert!(matches!(conn.poll().unwrap(), ServerEvent::Request(_)));
         // Take the storage without wiping it on the way out, to see what
         // the buffer held while the next request was in progress.
@@ -354,7 +354,7 @@ fn test_wipe_zeroes_finished_requests_and_the_released_buffer() {
     // Released with wiping on: the storage comes back zeroed.
     let mut conn = ServerConn::new();
     conn.set_wipe(true);
-    let _ = conn.feed(request.as_bytes());
+    let _feed_result = conn.feed(request.as_bytes());
     assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
     let back = conn.into_buffer();
     assert!(back.iter().all(|&b| b == 0));
@@ -371,7 +371,7 @@ fn test_wipe_on_reset_zeroes_a_request_cut_off_mid_body() {
     let run = |wipe: bool| -> Vec<u8> {
         let mut conn = ServerConn::new();
         conn.set_wipe(wipe);
-        let _ = conn.feed(
+        let _feed_result = conn.feed(
             b"POST / HTTP/1.1\r\nHost: a\r\nCookie: session=RESET-SECRET\r\nContent-Length: 10\r\n\r\nab",
         );
         assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
@@ -449,7 +449,7 @@ fn test_no_pipelining_after_a_response_that_closes() {
         conn.send_request(&get("/1"), &mut out).unwrap();
         // Before the head arrives, pipelining is allowed.
         assert!(conn.can_send());
-        let _ = conn.feed(response);
+        let _feed_result = conn.feed(response);
         assert!(matches!(conn.poll(), Ok(ClientEvent::Response(r)) if !r.keep_alive()));
         assert!(matches!(conn.poll(), Ok(ClientEvent::Body(_))));
         assert!(!conn.can_send(), "{response:?}");
@@ -464,7 +464,7 @@ fn test_no_pipelining_after_a_response_that_closes() {
     // The same once the response is complete, before the poll that closes.
     let mut conn = ClientConn::with_limits(Limits::new().with_pipeline_depth(4));
     conn.send_request(&get("/1"), &mut Vec::new()).unwrap();
-    let _ = conn.feed(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+    let _feed_result = conn.feed(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
     assert!(matches!(conn.poll(), Ok(ClientEvent::Response(_))));
     assert!(matches!(conn.poll(), Ok(ClientEvent::ResponseEnd)));
     assert!(!conn.can_send());
@@ -472,7 +472,7 @@ fn test_no_pipelining_after_a_response_that_closes() {
     // A keep-alive response keeps the pipeline open.
     let mut conn = ClientConn::with_limits(Limits::new().with_pipeline_depth(4));
     conn.send_request(&get("/1"), &mut Vec::new()).unwrap();
-    let _ = conn.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab");
+    let _feed_result = conn.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab");
     assert!(matches!(conn.poll(), Ok(ClientEvent::Response(_))));
     assert!(matches!(conn.poll(), Ok(ClientEvent::Body(_))));
     assert!(conn.can_send());
@@ -490,7 +490,7 @@ fn test_outstanding_counts_the_response_that_failed() {
             conn.send_request(&get(&format!("/{i}")), &mut Vec::new())
                 .unwrap();
         }
-        let _ = conn.feed(wire);
+        let _feed_result = conn.feed(wire);
         if eof {
             conn.feed_eof();
         }
@@ -543,7 +543,7 @@ fn test_reuse_queries_agree_with_send_request_at_response_end() {
             ] {
                 let mut conn = ClientConn::with_limits(Limits::new().with_pipeline_depth(depth));
                 conn.send_request(&first, &mut Vec::new()).unwrap();
-                let _ = conn.feed(&response("ok"));
+                let _feed_result = conn.feed(&response("ok"));
                 while !matches!(conn.poll(), Ok(ClientEvent::ResponseEnd)) {}
                 assert!(conn.is_reusable());
                 assert!(conn.can_send());
@@ -551,7 +551,7 @@ fn test_reuse_queries_agree_with_send_request_at_response_end() {
                 assert_eq!(conn.progress(), Progress::Idle);
                 conn.send_request(&next, &mut Vec::new()).unwrap();
                 assert_eq!(conn.outstanding(), 1);
-                let _ = conn.feed(&response("again"));
+                let _feed_result = conn.feed(&response("again"));
                 let (bodies, _) = read_responses(&mut conn, b"", &[]);
                 assert_eq!(bodies, ["again"]);
             }
@@ -561,7 +561,7 @@ fn test_reuse_queries_agree_with_send_request_at_response_end() {
     let mut conn = ClientConn::with_limits(Limits::new().with_pipeline_depth(4));
     conn.send_request(&get("/1"), &mut Vec::new()).unwrap();
     conn.send_request(&get("/2"), &mut Vec::new()).unwrap();
-    let _ = conn.feed(&response("ok"));
+    let _feed_result = conn.feed(&response("ok"));
     while !matches!(conn.poll(), Ok(ClientEvent::ResponseEnd)) {}
     assert!(!conn.is_reusable());
     assert_eq!(conn.outstanding(), 1);
@@ -571,7 +571,7 @@ fn test_reuse_queries_agree_with_send_request_at_response_end() {
     conn.send_request(&get("/"), &mut Vec::new()).unwrap();
     let mut wire = response("ok");
     wire.extend_from_slice(b"x");
-    let _ = conn.feed(&wire);
+    let _feed_result = conn.feed(&wire);
     while !matches!(conn.poll(), Ok(ClientEvent::ResponseEnd)) {}
     assert!(!conn.is_reusable() && !conn.can_send());
     assert_eq!(

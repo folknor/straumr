@@ -33,7 +33,7 @@ thread_local! {
 }
 
 fn record(new_allocation: bool, grown: usize, shrunk: usize) {
-    let _ = COUNTERS.try_with(|c| {
+    let _try_with_result = COUNTERS.try_with(|c| {
         if !c.measuring.get() {
             return;
         }
@@ -83,6 +83,7 @@ struct Measured {
     allocations: usize,
     /// Every byte allocated or grown, freed or not.
     bytes: usize,
+    #[cfg(feature = "compression")]
     peak_bytes: usize,
 }
 
@@ -100,6 +101,7 @@ fn measure<T>(f: impl FnOnce() -> T) -> (T, Measured) {
         Measured {
             allocations: c.allocations.get(),
             bytes: c.bytes.get(),
+            #[cfg(feature = "compression")]
             peak_bytes: c.peak.get(),
         }
     });
@@ -123,10 +125,10 @@ mod compression {
     }
 
     fn compress(h: &OwnedRequestHead, data: &[u8], take: Option<usize>) -> Vec<u8> {
-        let reply = Reply::reader(
+        let reply = Reply::stream(
             Response::new(200),
             Some(data.len() as u64),
-            std::io::Cursor::new(data.to_vec()),
+            futures_lite::io::Cursor::new(data.to_vec()),
         )
         .compress(&h.view());
         let mut out = Vec::with_capacity(64 * 1024);

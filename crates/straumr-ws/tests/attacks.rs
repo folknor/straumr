@@ -210,7 +210,7 @@ fn test_attack_close_reason_control_characters_delivered_verbatim() {
     let mut conn = Connection::client_with_seed([9; 32]);
     let mut payload = 1000u16.to_be_bytes().to_vec();
     payload.extend_from_slice("bye\n\u{1b}[31mred".as_bytes());
-    let _ = conn.feed(&server_frame(0x8, true, &payload));
+    let _feed_result = conn.feed(&server_frame(0x8, true, &payload));
     match conn.poll().unwrap() {
         Event::Close(Some(frame)) => {
             assert_eq!(frame.code, CloseCode::NORMAL);
@@ -230,7 +230,7 @@ fn test_attack_close_reason_control_characters_delivered_verbatim() {
 #[test]
 fn test_attack_http_bytes_after_upgrade_fail_1002() {
     let mut conn = Connection::server();
-    let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: chat.example\r\n\r\n");
+    let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: chat.example\r\n\r\n");
     let e = conn.poll().unwrap_err();
     assert_eq!(e.close_code(), Some(CloseCode::PROTOCOL_ERROR));
     assert!(matches!(conn.poll(), Ok(Event::Closed)));
@@ -314,7 +314,7 @@ fn test_attack_header_flood_refused() {
 #[test]
 fn test_attack_unmasked_client_frame_fails_1002() {
     let mut conn = Connection::server();
-    let _ = conn.feed(&server_frame(0x1, true, b"GET /poison HTTP/1.1"));
+    let _feed_result = conn.feed(&server_frame(0x1, true, b"GET /poison HTTP/1.1"));
     assert_eq!(conn.poll().unwrap_err(), WsError::UnmaskedFrame);
     assert_eq!(conn.output(), [0x88, 0x02, 0x03, 0xEA]);
 }
@@ -344,7 +344,7 @@ fn test_attack_masking_keys_unpredictable_across_connections() {
 #[test]
 fn test_attack_masked_server_frame_fails_1002() {
     let mut conn = Connection::client_with_seed([1; 32]);
-    let _ = conn.feed(&client_frame(0x1, true, b"x"));
+    let _feed_result = conn.feed(&client_frame(0x1, true, b"x"));
     assert_eq!(conn.poll().unwrap_err(), WsError::MaskedFrame);
 }
 
@@ -354,7 +354,7 @@ fn test_attack_masked_server_frame_fails_1002() {
 fn test_attack_length_lie_fails_before_payload_1009() {
     let mut conn = Connection::server();
     // A header announcing 2^40 bytes, then nothing.
-    let _ = conn.feed(&[0x82, 0xFF, 0, 0, 0x01, 0, 0, 0, 0, 0, 1, 2, 3, 4]);
+    let _feed_result = conn.feed(&[0x82, 0xFF, 0, 0, 0x01, 0, 0, 0, 0, 0, 1, 2, 3, 4]);
     assert_eq!(conn.poll().unwrap_err(), WsError::FrameTooLarge);
     assert!(conn.memory_in_use() < 128 * 1024);
 }
@@ -364,7 +364,7 @@ fn test_attack_length_lie_fails_before_payload_1009() {
 #[test]
 fn test_attack_length_high_bit_fails_1002() {
     let mut conn = Connection::server();
-    let _ = conn.feed(&[0x82, 0xFF, 0x80, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4]);
+    let _feed_result = conn.feed(&[0x82, 0xFF, 0x80, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4]);
     assert_eq!(conn.poll().unwrap_err(), WsError::InvalidLength);
 }
 
@@ -397,19 +397,19 @@ fn test_attack_slow_message_idle_and_close_hang_time_out() {
         .with_idle_timeout(Duration::from_secs(60))
         .with_close_timeout(Duration::from_secs(5));
     let mut slow = Connection::server().with_keepalive(k);
-    let _ = slow.on_time(Millis(0));
-    let _ = slow.feed(&client_frame(0x2, false, b"1"));
-    let _ = slow.poll();
+    let _on_time_result = slow.on_time(Millis(0));
+    let _feed_result = slow.feed(&client_frame(0x2, false, b"1"));
+    drop(slow.poll());
     // A driver ticks after every read: the message's clock starts here.
-    let _ = slow.on_time(Millis(1));
+    let _on_time_result = slow.on_time(Millis(1));
     assert_eq!(slow.on_time(Millis(10_001)), Err(WsError::MessageTimeout));
     let mut idle = Connection::server().with_keepalive(k);
-    let _ = idle.on_time(Millis(0));
+    let _on_time_result = idle.on_time(Millis(0));
     assert_eq!(idle.on_time(Millis(60_000)), Err(WsError::IdleTimeout));
     let mut hang = Connection::server().with_keepalive(k);
-    let _ = hang.on_time(Millis(0));
+    let _on_time_result = hang.on_time(Millis(0));
     hang.close(CloseCode::NORMAL, "").unwrap();
-    let _ = hang.on_time(Millis(1));
+    let _on_time_result = hang.on_time(Millis(1));
     assert_eq!(hang.on_time(Millis(5_001)), Err(WsError::CloseTimeout));
     assert!(hang.should_close_transport());
 }
@@ -431,8 +431,8 @@ fn test_attack_slow_consumer_refused_at_budget_close_still_fits() {
 fn test_attack_many_idle_connections_hold_no_heap() {
     let mut conns: Vec<Connection> = (0..10_000).map(|_| Connection::server()).collect();
     for c in &mut conns {
-        let _ = c.feed(&client_frame(0x1, true, b"hello"));
-        let _ = c.poll();
+        let _feed_result = c.feed(&client_frame(0x1, true, b"hello"));
+        drop(c.poll());
         c.release_memory();
     }
     assert!(conns.iter().all(|c| c.memory_in_use() == 0));
@@ -469,7 +469,7 @@ fn test_attack_compressed_frame_fails_1002_from_its_header() {
         common::raw(0x80 | 0x40, true, &bomb),
     ]
     .concat();
-    let _ = conn.feed(&wire);
+    let _feed_result = conn.feed(&wire);
     assert_eq!(conn.poll().unwrap_err(), WsError::ReservedBits);
 }
 
@@ -484,7 +484,7 @@ fn test_attack_invalid_utf8_fails_1007() {
         &[0xFF],
     ] {
         let mut conn = Connection::server();
-        let _ = conn.feed(&client_frame(0x1, true, bad));
+        let _feed_result = conn.feed(&client_frame(0x1, true, bad));
         let e = conn.poll().unwrap_err();
         assert_eq!(
             (e, e.close_code()),
@@ -508,10 +508,10 @@ fn test_attack_extreme_arguments_never_panic() {
     );
     conn.commit(usize::MAX);
     conn.advance_output(usize::MAX);
-    let _ = conn.on_time(Millis(u64::MAX));
-    let _ = conn.send_binary(&[]);
-    let _ = conn.close(CloseCode::new(u16::MAX), "");
-    let _ = conn.poll();
+    let _on_time_result = conn.on_time(Millis(u64::MAX));
+    let _send_binary_result = conn.send_binary(&[]);
+    let _close_result = conn.close(CloseCode::new(u16::MAX), "");
+    drop(conn.poll());
     frame::apply_mask(&mut [0; 7], [1, 2, 3, 4], usize::MAX);
 }
 
@@ -520,13 +520,13 @@ fn test_attack_extreme_arguments_never_panic() {
 #[test]
 fn test_attack_revoked_session_close_1008_mid_message_then_input_ignored() {
     let mut conn = Connection::server();
-    let _ = conn.feed(&client_frame(0x1, false, b"half"));
-    let _ = conn.poll();
+    let _feed_result = conn.feed(&client_frame(0x1, false, b"half"));
+    drop(conn.poll());
     conn.close(CloseCode::POLICY_VIOLATION, "session ended")
         .unwrap();
     assert_eq!(&conn.output()[..4], [0x88, 0x0F, 0x03, 0xF0]);
     conn.wipe();
-    let _ = conn.feed(&client_frame(0x0, true, b" rest"));
+    let _feed_result = conn.feed(&client_frame(0x0, true, b" rest"));
     assert!(matches!(conn.poll(), Ok(Event::Closed)));
 }
 
@@ -546,8 +546,8 @@ fn test_attack_allocation_failure_closes_1011() {
 #[test]
 fn test_attack_debug_and_display_leak_no_payload() {
     let mut conn = Connection::server();
-    let _ = conn.feed(&client_frame(0x1, true, b"secret-token-123"));
-    let _ = conn.poll();
+    let _feed_result = conn.feed(&client_frame(0x1, true, b"secret-token-123"));
+    drop(conn.poll());
     conn.send_text("another-secret").unwrap();
     let debug = format!("{conn:?}");
     assert!(!debug.contains("secret"), "{debug}");

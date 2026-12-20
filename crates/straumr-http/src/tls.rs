@@ -191,7 +191,9 @@ mod tests {
     impl CertificateVerifier for Slow {
         fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
             let (reply, noticed) = mpsc::channel();
-            self.asked.try_send(reply).unwrap();
+            self.asked
+                .try_send(reply)
+                .map_err(|_| AlertDescription::InternalError)?;
             noticed
                 .recv_timeout(Duration::from_secs(20))
                 .map_err(|_| AlertDescription::InternalError)?;
@@ -203,7 +205,7 @@ mod tests {
     }
 
     fn connect(
-        policy: TlsPolicy,
+        policy: &TlsPolicy,
         also: impl Future<Output = ()>,
     ) -> (
         io::Result<TlsStream<async_io::Async<TcpStream>>>,
@@ -252,10 +254,10 @@ mod tests {
                 Ok(Config::builder()
                     .os_rng()
                     .server_name(name)
-                    .platform_verifier(slow.clone())
+                    .platform_verifier(std::sync::Arc::<Slow>::clone(&slow))
                     .build())
             });
-            let (client, server) = connect(policy, async move {
+            let (client, server) = connect(&policy, async move {
                 // Only runs while the handshake is waiting.
                 while let Ok(reply) = questions.recv().await {
                     reply.send(()).unwrap();
@@ -308,7 +310,7 @@ mod tests {
     #[test]
     fn system_trust_refuses_a_stranger() {
         let trust = straumr_tls::SystemTrust::new().unwrap();
-        let (client, _) = connect(TlsPolicy::with_system_trust(trust), async {});
+        let (client, _) = connect(&TlsPolicy::with_system_trust(trust), async {});
         let e = client.unwrap_err();
         let e = e.get_ref().unwrap().downcast_ref::<Error>().unwrap();
         assert_eq!(

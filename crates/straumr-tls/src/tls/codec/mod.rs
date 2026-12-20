@@ -144,7 +144,7 @@ pub(crate) fn with_len_u8(out: &mut Vec<u8>, f: impl FnOnce(&mut Vec<u8>)) {
     f(out);
     let len = out.len() - pos - 1;
     assert!(len <= 0xFF, "with_len_u8: block of {len} bytes exceeds 255");
-    out[pos] = len as u8;
+    out[pos] = u8::try_from(len).expect("length fits the checked wire field");
 }
 
 /// Writes a block produced by `f`, prefixed by its `u16` length.
@@ -162,7 +162,7 @@ pub(crate) fn with_len_u16(out: &mut Vec<u8>, f: impl FnOnce(&mut Vec<u8>)) {
         inner <= 0xFFFF,
         "with_len_u16: block of {inner} bytes exceeds 65535",
     );
-    let len = inner as u16;
+    let len = u16::try_from(inner).expect("length fits the checked wire field");
     out[pos..pos + 2].copy_from_slice(&len.to_be_bytes());
 }
 
@@ -178,6 +178,6 @@ pub(crate) fn with_len_u24(out: &mut Vec<u8>, f: impl FnOnce(&mut Vec<u8>)) {
         inner <= 0xFF_FFFF,
         "with_len_u24: block of {inner} bytes exceeds 16_777_215",
     );
-    let len = inner as u32;
+    let len = u32::try_from(inner).expect("length fits the checked wire field");
     out[pos..pos + 3].copy_from_slice(&len.to_be_bytes()[1..]);
 }

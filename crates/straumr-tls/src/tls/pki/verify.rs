@@ -2806,7 +2806,7 @@ mod tests {
         // Filler up to one below the former per-issuer cap, genuine CRL last: still revoked.
         let mut crls = CrlStore::new();
         for i in 0..7 {
-            crls.add_der(junk(i as u8)).unwrap();
+            crls.add_der(junk(u8::try_from(i).unwrap())).unwrap();
         }
         crls.add_der(real.clone()).unwrap();
         assert!(matches!(
@@ -2826,7 +2826,7 @@ mod tests {
         // is undetermined; past the budget the work bound decides first.
         let mut flood = CrlStore::new();
         for i in 0..32 {
-            flood.add_der(junk(i as u8)).unwrap();
+            flood.add_der(junk(u8::try_from(i).unwrap())).unwrap();
         }
         assert!(matches!(
             verify_chain_with_crls(&store, &flood, &chain, Some(&now), &policy()),
@@ -3703,15 +3703,19 @@ mod tests {
             .map(|_| ())
         };
         // Excluded "" → no DNS name may be issued.
-        let excluded_all =
-            crate::x509::extension::name_constraints(&[], &[GeneralName::Dns("".into())]);
+        let excluded_all = crate::x509::extension::name_constraints(
+            &[],
+            &[GeneralName::Dns(alloc::string::String::new())],
+        );
         assert_eq!(
             store_and_chain(excluded_all, &[GeneralName::Dns("host.example".into())]),
             Err(Error::BadCertificate)
         );
         // Permitted "" → every DNS name is inside the subtree.
-        let permitted_all =
-            crate::x509::extension::name_constraints(&[GeneralName::Dns("".into())], &[]);
+        let permitted_all = crate::x509::extension::name_constraints(
+            &[GeneralName::Dns(alloc::string::String::new())],
+            &[],
+        );
         assert_eq!(
             store_and_chain(permitted_all, &[GeneralName::Dns("host.example".into())]),
             Ok(())

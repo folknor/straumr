@@ -284,12 +284,7 @@ impl Dialer {
         handshake: &ClientHandshake,
         driver: Driver,
     ) -> Result<Opened, DialError> {
-        let now = match (&self.clock, driver) {
-            (Some(clock), _) => clock.now(),
-            #[cfg(feature = "tokio")]
-            (None, Driver::Tokio) => ::tokio::time::Instant::now().into_std(),
-            (None, Driver::Blocking) => Instant::now(),
-        };
+        let now = now(self.clock.as_deref(), driver);
         let end = now
             .checked_add(self.timeout)
             .unwrap_or_else(|| now + Duration::from_secs(10 * 365 * 86400));
@@ -356,6 +351,15 @@ fn http_url(url: &WsUrl) -> Option<Url> {
     (same && mapped.port_or_known_default() == Some(url.port())).then_some(mapped)
 }
 
+fn now(clock: Option<&dyn Clock>, driver: Driver) -> Instant {
+    match (clock, driver) {
+        (Some(clock), _) => clock.now(),
+        #[cfg(feature = "tokio")]
+        (None, Driver::Tokio) => ::tokio::time::Instant::now().into_std(),
+        (None, Driver::Blocking) => Instant::now(),
+    }
+}
+
 async fn until<T>(
     clock: Option<&dyn Clock>,
     driver: Driver,
@@ -363,6 +367,9 @@ async fn until<T>(
     stage: Stage,
     work: impl Future<Output = Result<T, DialError>>,
 ) -> Result<T, DialError> {
+    if now(clock, driver) >= end {
+        return Err(DialError::Timeout(stage));
+    }
     future::or(work, async {
         match (clock, driver) {
             (Some(clock), _) => clock.sleep_until(end).await,

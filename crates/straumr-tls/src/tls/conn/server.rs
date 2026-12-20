@@ -1172,7 +1172,7 @@ impl<R: RngCore> ServerConnection<R> {
         // `hash_with_appended` so the HRR-with-zeros doesn't pollute the
         // real transcript before we patch.
 
-        self.core.emit_handshake(hrr);
+        self.core.emit_handshake(&hrr);
 
         // Stash CH1's binding so we can validate CH2 against it, the suite
         // we picked, and the group we asked for.
@@ -1435,7 +1435,7 @@ impl<R: RngCore> ServerConnection<R> {
     /// state machine, bypassing the record layer. Used to exercise ordering
     /// rules a well-behaved peer's record stream cannot reach.
     #[cfg(test)]
-    pub(crate) fn handle_handshake_for_test(&mut self, msg: Vec<u8>) -> Result<(), Error> {
+    pub(crate) fn handle_handshake_for_test(&mut self, msg: &[u8]) -> Result<(), Error> {
         self.handle_handshake(msg)
     }
 
@@ -1506,7 +1506,7 @@ impl<R: RngCore> ServerConnection<R> {
     /// Only valid once the handshake completes; the caller is responsible for
     /// building a syntactically valid handshake message body.
     #[cfg(test)]
-    pub(crate) fn emit_post_handshake(&mut self, message: alloc::vec::Vec<u8>) {
+    pub(crate) fn emit_post_handshake(&mut self, message: &[u8]) {
         debug_assert!(matches!(self.state, State::Connected));
         self.core.emit_handshake(message);
     }
@@ -1533,7 +1533,7 @@ impl<R: RngCore> ServerConnection<R> {
         loop {
             match self.core.next_message() {
                 Ok(Some(Incoming::Handshake(msg))) => {
-                    if let Err(e) = self.handle_handshake(msg) {
+                    if let Err(e) = self.handle_handshake(&msg) {
                         self.core.send_alert(alert_for(&e));
                         self.close();
                         return Err(e);
@@ -1568,13 +1568,17 @@ impl<R: RngCore> ServerConnection<R> {
                     if self.state != State::Connected
                         && let Some(remaining) = self.early_data_remaining.as_mut()
                     {
-                        let consumed = plaintext_len as u64;
-                        if consumed > *remaining as u64 {
+                        let Ok(consumed) = u32::try_from(plaintext_len) else {
+                            self.core.send_alert(AlertDescription::UnexpectedMessage);
+                            self.close();
+                            return Err(Error::UnexpectedMessage);
+                        };
+                        if consumed > *remaining {
                             self.core.send_alert(AlertDescription::UnexpectedMessage);
                             self.close();
                             return Err(Error::UnexpectedMessage);
                         }
-                        *remaining -= consumed as u32;
+                        *remaining -= consumed;
                     }
                 }
                 Ok(Some(Incoming::Alert(alert))) => {
@@ -1628,14 +1632,14 @@ impl<R: RngCore> ServerConnection<R> {
         }
     }
 
-    fn handle_handshake(&mut self, msg: Vec<u8>) -> Result<(), Error> {
-        let mut c = ReadCursor::new(&msg);
+    fn handle_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
+        let mut c = ReadCursor::new(msg);
         let (msg_type, body) = read_handshake(&mut c)?;
         match self.state {
-            State::WaitClientHello => self.on_client_hello(msg_type, body, &msg),
-            State::WaitClientHelloRetry => self.on_client_hello_retry(msg_type, body, &msg),
-            State::WaitClientCertificate => self.on_client_certificate(msg_type, body, &msg),
-            State::WaitClientCertVerify => self.on_client_cert_verify(msg_type, body, &msg),
+            State::WaitClientHello => self.on_client_hello(msg_type, body, msg),
+            State::WaitClientHelloRetry => self.on_client_hello_retry(msg_type, body, msg),
+            State::WaitClientCertificate => self.on_client_certificate(msg_type, body, msg),
+            State::WaitClientCertVerify => self.on_client_cert_verify(msg_type, body, msg),
             State::WaitClientFinished => {
                 if self.early_data_accepted
                     && self.deferred_chts.is_some()
@@ -1664,10 +1668,10 @@ impl<R: RngCore> ServerConnection<R> {
                     self.early_data_remaining = None;
                     // Feed EOED into the transcript so client-Finished MAC
                     // matches the client's view.
-                    self.core.transcript.update(&msg);
+                    self.core.transcript.update(msg);
                     return Ok(());
                 }
-                self.on_client_finished(msg_type, body, &msg)
+                self.on_client_finished(msg_type, body, msg)
             }
             State::Connected => self.on_post_handshake(msg_type, body),
             _ => Err(Error::UnexpectedMessage),
@@ -1733,7 +1737,7 @@ impl<R: RngCore> ServerConnection<R> {
         let ku = KeyUpdate {
             request_update: request_peer_update,
         };
-        self.core.emit_handshake(ku.encode());
+        self.core.emit_handshake(&ku.encode());
         let prev = self
             .server_app_secret
             .as_ref()
@@ -2447,7 +2451,7 @@ impl<R: RngCore> ServerConnection<R> {
         // zero-tail SH appended so the signal hash does not pollute the
         // real transcript that emit_handshake_at will feed next.
 
-        self.core.emit_handshake(server_hello);
+        self.core.emit_handshake(&server_hello);
 
         let th = self.core.transcript.current_hash();
         let chts = ks.client_handshake_traffic_secret(th.as_slice());
@@ -2545,13 +2549,20 @@ impl<R: RngCore> ServerConnection<R> {
             b.extend_from_slice(&scheme.0.to_be_bytes());
             with_len_u16(b, |s| s.extend_from_slice(signature));
         });
-        self.core.emit_handshake(msg);
+        self.core.emit_handshake(&msg);
     }
 
     /// The flight tail shared by the inline and external-signing paths: sends
     /// the server `Finished`, derives the 1-RTT application secrets over
     /// `Hash(CH..server Finished)`, installs the server write key, stores the
     /// per-connection secrets/schedule, and advances the handshake state.
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::needless_pass_by_value,
+            reason = "Test engines retain the server handshake secret for assertions"
+        )
+    )]
     fn finish_server_flight(
         &mut self,
         suite: SuiteParams,
@@ -2611,7 +2622,7 @@ impl<R: RngCore> ServerConnection<R> {
     /// is `InappropriateState`. `pending_flight` is dropped on those paths
     /// too ([`Self::close`]), but the state is what is checked so the flight
     /// can never be replayed into a dead connection.
-    pub(crate) fn provide_signature(&mut self, signature: Vec<u8>) -> Result<(), Error> {
+    pub(crate) fn provide_signature(&mut self, signature: &[u8]) -> Result<(), Error> {
         if self.state != State::AwaitingCertVerifySignature || self.core.sent_close_notify() {
             return Err(Error::InappropriateState);
         }
@@ -2619,7 +2630,7 @@ impl<R: RngCore> ServerConnection<R> {
             .pending_flight
             .take()
             .ok_or(Error::InappropriateState)?;
-        self.emit_certificate_verify(pf.scheme, &signature);
+        self.emit_certificate_verify(pf.scheme, signature);
         self.finish_server_flight(pf.suite, pf.shts, pf.chts, pf.ks, pf.ch_random)
     }
 
@@ -2790,7 +2801,7 @@ impl<R: RngCore> ServerConnection<R> {
                 // is omitted entirely.
             });
         });
-        self.core.emit_handshake(msg);
+        self.core.emit_handshake(&msg);
     }
 
     fn send_certificate(&mut self) {
@@ -2814,7 +2825,7 @@ impl<R: RngCore> ServerConnection<R> {
                     with_len_u16(list, |_| {});
                 });
             });
-            self.core.emit_handshake(msg);
+            self.core.emit_handshake(&msg);
             return;
         }
         let mut msg = alloc::vec![hs_type::CERTIFICATE];
@@ -2856,7 +2867,7 @@ impl<R: RngCore> ServerConnection<R> {
         // || u24 len || body]`; we strip the 4-byte header and recompose
         // a `[hs_type::COMPRESSED_CERTIFICATE || u24 len || ...]` message.
 
-        self.core.emit_handshake(msg);
+        self.core.emit_handshake(&msg);
     }
 
     /// RFC 8446 §4.3.2: emit a `CertificateRequest` with the signature
@@ -2877,7 +2888,7 @@ impl<R: RngCore> ServerConnection<R> {
                 }
             });
         });
-        self.core.emit_handshake(msg);
+        self.core.emit_handshake(&msg);
     }
 
     fn send_finished(&mut self, suite: SuiteParams, shts: &Secret) {
@@ -2885,7 +2896,7 @@ impl<R: RngCore> ServerConnection<R> {
         let verify_data = finished_verify_data(suite.hash, shts, th.as_slice());
         let mut msg = alloc::vec![hs_type::FINISHED];
         with_len_u24(&mut msg, |b| b.extend_from_slice(verify_data.as_slice()));
-        self.core.emit_handshake(msg);
+        self.core.emit_handshake(&msg);
     }
 
     /// mTLS: process the client's `Certificate` message. Empty chain is
@@ -3223,7 +3234,7 @@ impl<R: RngCore> ServerConnection<R> {
             ticket,
             extensions,
         };
-        self.core.emit_handshake(nst.encode());
+        self.core.emit_handshake(&nst.encode());
         self.pending_nst = false;
         Ok(())
     }
@@ -3294,7 +3305,9 @@ impl<R: RngCore> ServerConnection<R> {
                 sent_key_updates: self.sent_key_updates,
                 consecutive_key_updates: self.consecutive_key_updates,
                 psk_used: self.psk_used,
-                psk_mode: self.psk_mode.map(|m| m.wire()),
+                psk_mode: self
+                    .psk_mode
+                    .map(super::super::psk::PskKeyExchangeMode::wire),
                 external_psk_identity: self.external_psk_identity.clone(),
                 hello_retry: self.hrr_selected_group.is_some(),
                 early_data_offered: self.early_data_offered,
@@ -3559,9 +3572,9 @@ impl<R: RngCore> ServerConnection<R> {
             Some(policy) => {
                 mac.update(&[1u8, u8::from(policy.required)]);
                 for (subject, spki) in policy.roots.anchor_identities() {
-                    mac.update(&(subject.len() as u32).to_be_bytes());
+                    mac.update(&u32::try_from(subject.len()).ok()?.to_be_bytes());
                     mac.update(subject);
-                    mac.update(&(spki.len() as u32).to_be_bytes());
+                    mac.update(&u32::try_from(spki.len()).ok()?.to_be_bytes());
                     mac.update(spki);
                 }
                 // A distrust entry added since the ticket was issued must
@@ -3765,7 +3778,7 @@ impl<R: RngCore> ServerConnection<R> {
                     age_checked: false,
                     suite: None,
                     selected_identity,
-                    selected_binder: presented.to_vec(),
+                    selected_binder: presented.clone(),
                     client_leaf: None,
                     client_auth_secs: 0,
                 }));
@@ -3855,7 +3868,7 @@ impl<R: RngCore> ServerConnection<R> {
                 age_checked: clock_live,
                 suite,
                 selected_identity,
-                selected_binder: presented.to_vec(),
+                selected_binder: presented.clone(),
                 client_leaf,
                 client_auth_secs,
             }));
@@ -3986,10 +3999,10 @@ impl TicketPlaintext {
                 + alpn.len()
                 + 1
                 + 2
-                + leaf.map_or(0, |l| l.len())
+                + leaf.map_or(0, <[u8]>::len)
                 + 8
                 + 1
-                + addr.map_or(0, |a| a.len()),
+                + addr.map_or(0, <[u8]>::len),
         ));
         plain.push(if addr.is_some() {
             TICKET13_FORMAT_ADDR
@@ -3999,21 +4012,25 @@ impl TicketPlaintext {
         plain.extend_from_slice(&self.creation_secs.to_be_bytes());
         plain.extend_from_slice(&self.age_add.to_be_bytes());
         plain.extend_from_slice(&self.suite.map(|s| s.0).unwrap_or(0).to_be_bytes());
-        plain.push(psk.len() as u8);
+        plain.push(u8::try_from(psk.len()).expect("PSK is clamped to 255 bytes"));
         plain.extend_from_slice(psk);
-        plain.push(alpn.len() as u8);
+        plain.push(u8::try_from(alpn.len()).expect("ALPN is at most 255 bytes"));
         plain.extend_from_slice(alpn);
         match leaf {
             Some(leaf) => {
                 plain.push(1);
-                plain.extend_from_slice(&(leaf.len() as u16).to_be_bytes());
+                plain.extend_from_slice(
+                    &u16::try_from(leaf.len())
+                        .expect("oversized client leaves are omitted")
+                        .to_be_bytes(),
+                );
                 plain.extend_from_slice(leaf);
                 plain.extend_from_slice(&self.client_auth_secs.to_be_bytes());
             }
             None => plain.push(0),
         }
         if let Some(addr) = addr {
-            plain.push(addr.len() as u8);
+            plain.push(u8::try_from(addr.len()).expect("oversized address contexts are omitted"));
             plain.extend_from_slice(addr);
         }
         plain
@@ -4314,7 +4331,7 @@ mod tests {
 
         // Frame the ClientHello as a plaintext handshake record and feed it.
         let mut record = alloc::vec![0x16, 0x03, 0x01];
-        record.extend_from_slice(&(client_hello.len() as u16).to_be_bytes());
+        record.extend_from_slice(&u16::try_from(client_hello.len()).unwrap().to_be_bytes());
         record.extend_from_slice(&client_hello);
         server.read_tls(&record);
         server.process_new_packets().unwrap();
@@ -4391,7 +4408,7 @@ mod tests {
         );
 
         let mut record = alloc::vec![0x16, 0x03, 0x01];
-        record.extend_from_slice(&(client_hello.len() as u16).to_be_bytes());
+        record.extend_from_slice(&u16::try_from(client_hello.len()).unwrap().to_be_bytes());
         record.extend_from_slice(&client_hello);
         server.read_tls(&record);
         server.process_new_packets().unwrap();
@@ -4412,7 +4429,7 @@ mod tests {
 
         // The late signature is refused and emits nothing.
         assert!(matches!(
-            server.provide_signature(alloc::vec![0u8; 256]),
+            server.provide_signature(&[0u8; 256]),
             Err(Error::InappropriateState)
         ));
         assert!(server.state == State::Closed);
@@ -4462,7 +4479,7 @@ mod tests {
         plain.extend_from_slice(&0u32.to_be_bytes()); // ticket_age_add
         plain.push(32);
         plain.extend_from_slice(&[0xABu8; 32]); // 32-byte PSK
-        plain.push(alpn.len() as u8);
+        plain.push(u8::try_from(alpn.len()).unwrap());
         plain.extend_from_slice(alpn);
         plain.push(0); // not client-authenticated
         let nonce = [0x42u8; 12];
@@ -4923,20 +4940,20 @@ mod tests {
             // identities block: each = vec_u16(identity) || u32(obfuscated_age)
             let mut ids = Vec::new();
             for tkt in [&junk_ticket, &real_ticket] {
-                ids.extend_from_slice(&(tkt.len() as u16).to_be_bytes());
+                ids.extend_from_slice(&u16::try_from(tkt.len()).unwrap().to_be_bytes());
                 ids.extend_from_slice(tkt);
                 ids.extend_from_slice(&0u32.to_be_bytes());
             }
             // binders block: each = vec_u8(binder)
             let mut bins = Vec::new();
             for b in [b0, b1] {
-                bins.push(b.len() as u8);
+                bins.push(u8::try_from(b.len()).unwrap());
                 bins.extend_from_slice(b);
             }
             let mut psk_body = Vec::new();
-            psk_body.extend_from_slice(&(ids.len() as u16).to_be_bytes());
+            psk_body.extend_from_slice(&u16::try_from(ids.len()).unwrap().to_be_bytes());
             psk_body.extend_from_slice(&ids);
-            psk_body.extend_from_slice(&(bins.len() as u16).to_be_bytes());
+            psk_body.extend_from_slice(&u16::try_from(bins.len()).unwrap().to_be_bytes());
             psk_body.extend_from_slice(&bins);
 
             // psk_key_exchange_modes = len_u8 || modes; mode 1 = psk_dhe_ke.
@@ -4994,19 +5011,31 @@ mod tests {
     fn encode_client_certificate_13(cert_der: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let mut entries = Vec::new();
         let len = cert_der.len();
-        entries.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
+        entries.extend_from_slice(&[
+            len.to_le_bytes()[2],
+            len.to_le_bytes()[1],
+            len.to_le_bytes()[0],
+        ]);
         entries.extend_from_slice(cert_der);
         entries.extend_from_slice(&[0u8, 0u8]); // u16 extensions length = 0
 
         let mut body = Vec::new();
         body.push(0u8); // certificate_request_context length = 0
         let outer = entries.len();
-        body.extend_from_slice(&[(outer >> 16) as u8, (outer >> 8) as u8, outer as u8]);
+        body.extend_from_slice(&[
+            outer.to_le_bytes()[2],
+            outer.to_le_bytes()[1],
+            outer.to_le_bytes()[0],
+        ]);
         body.extend_from_slice(&entries);
 
         let mut raw = alloc::vec![hs_type::CERTIFICATE];
         let bl = body.len();
-        raw.extend_from_slice(&[(bl >> 16) as u8, (bl >> 8) as u8, bl as u8]);
+        raw.extend_from_slice(&[
+            bl.to_le_bytes()[2],
+            bl.to_le_bytes()[1],
+            bl.to_le_bytes()[0],
+        ]);
         raw.extend_from_slice(&body);
         (body, raw)
     }
@@ -5107,16 +5136,16 @@ mod tests {
     fn psk_client_hello(ticket: &[u8], psk: &[u8], obfuscated_age: u32) -> (Vec<u8>, ClientHello) {
         let assemble = |binder: &[u8]| -> (Vec<u8>, ClientHello) {
             let mut ids = Vec::new();
-            ids.extend_from_slice(&(ticket.len() as u16).to_be_bytes());
+            ids.extend_from_slice(&u16::try_from(ticket.len()).unwrap().to_be_bytes());
             ids.extend_from_slice(ticket);
             ids.extend_from_slice(&obfuscated_age.to_be_bytes());
             let mut bins = Vec::new();
-            bins.push(binder.len() as u8);
+            bins.push(u8::try_from(binder.len()).unwrap());
             bins.extend_from_slice(binder);
             let mut psk_body = Vec::new();
-            psk_body.extend_from_slice(&(ids.len() as u16).to_be_bytes());
+            psk_body.extend_from_slice(&u16::try_from(ids.len()).unwrap().to_be_bytes());
             psk_body.extend_from_slice(&ids);
-            psk_body.extend_from_slice(&(bins.len() as u16).to_be_bytes());
+            psk_body.extend_from_slice(&u16::try_from(bins.len()).unwrap().to_be_bytes());
             psk_body.extend_from_slice(&bins);
             let modes_body: Vec<u8> = alloc::vec![1u8, 1u8];
             let ch = ClientHello {
@@ -5344,7 +5373,7 @@ mod tests {
         plain.extend_from_slice(&[0xABu8; 32]);
         plain.push(0); // no alpn
         plain.push(1); // client-authenticated
-        plain.extend_from_slice(&(leaf.len() as u16).to_be_bytes());
+        plain.extend_from_slice(&u16::try_from(leaf.len()).unwrap().to_be_bytes());
         plain.extend_from_slice(leaf);
         plain.extend_from_slice(&client_auth_secs.to_be_bytes());
         let nonce = [0x42u8; 12];

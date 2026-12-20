@@ -219,7 +219,7 @@ impl Server {
             }
         });
         let worker = Arc::new(Worker {
-            poller: poller.clone(),
+            poller: std::sync::Arc::<_>::clone(&poller),
             app: self.app,
             config: self.config,
             #[cfg(feature = "tls")]
@@ -247,7 +247,7 @@ impl Server {
         }
         .serve(move |slot, origin| worker.start(slot, origin));
         poller.finish();
-        let _ = watcher.join();
+        drop(watcher.join());
         result
     }
 }
@@ -268,7 +268,11 @@ impl Worker {
     /// Serve a connection that was just admitted, on its first thread.
     fn start(self: &Arc<Self>, slot: &Arc<Slot>, origin: Origin) {
         let cell = Arc::new(ParkCell::default());
-        let (worker, owned, inner) = (self.clone(), slot.clone(), cell.clone());
+        let (worker, owned, inner) = (
+            std::sync::Arc::<_>::clone(self),
+            std::sync::Arc::<_>::clone(slot),
+            std::sync::Arc::<_>::clone(&cell),
+        );
         let future = Box::pin(async move {
             if let Err(error) = worker.run(&owned, origin, &inner).await {
                 let phase = owned.current();
@@ -281,7 +285,7 @@ impl Worker {
         Exec {
             future,
             cell,
-            poller: self.poller.clone(),
+            poller: std::sync::Arc::<_>::clone(&self.poller),
             key: slot.id,
         }
         .run(None);
@@ -304,7 +308,7 @@ impl Worker {
             stop: Some(self.stop.clone()),
             #[cfg(feature = "tls")]
             tls: match &link.stream {
-                Transport::Tls(stream) => Some(stream.info().clone()),
+                Transport::Tls(stream) => Some(std::sync::Arc::<_>::clone(stream.info())),
                 Transport::Plain(_) => None,
             },
         };
@@ -338,7 +342,7 @@ impl Worker {
                 let rung = Arc::new(AtomicBool::new(false));
                 let notify = Notify {
                     key: slot.id,
-                    rung: rung.clone(),
+                    rung: std::sync::Arc::<_>::clone(&rung),
                     poller: Arc::downgrade(&self.poller),
                 };
                 let session = open(up(stream), notify)?;
@@ -374,7 +378,7 @@ async fn parked(
         let ask = Ask {
             socket: slot.socket().clone(),
             deadline: None,
-            rung: Some(rung.clone()),
+            rung: Some(std::sync::Arc::<_>::clone(&rung)),
         };
         event = match Parking::new(cell, ask).await {
             Reason::Stopping if !told => {
@@ -519,7 +523,7 @@ impl Exec {
             thread: thread::current(),
             woken: AtomicBool::new(false),
         });
-        let waker = Waker::from(signal.clone());
+        let waker = Waker::from(std::sync::Arc::<_>::clone(&signal));
         let mut cx = Context::from_waker(&waker);
         loop {
             if self.future.as_mut().poll(&mut cx).is_ready() {
@@ -532,7 +536,7 @@ impl Exec {
                 rung,
             }) = ask
             {
-                let (poller, key) = (self.poller.clone(), self.key);
+                let (poller, key) = (std::sync::Arc::<_>::clone(&self.poller), self.key);
                 poller.park(
                     key,
                     socket,
@@ -643,7 +647,7 @@ impl Wire for Direct<'_> {
             conn: std::mem::take(c),
             meter: Meter::new(&cfg, head.expects_continue()),
             write: cfg.write_timeout,
-            failure: req.body.failure.clone(),
+            failure: std::sync::Arc::<_>::clone(&req.body.failure),
             rest: Vec::new(),
             at: 0,
             ended: false,
@@ -653,8 +657,8 @@ impl Wire for Direct<'_> {
             upload: Mutex::new(Some(upload)),
             recalled: AtomicBool::new(false),
         }));
-        let failure = req.body.failure.clone();
-        req.body = Body::new(Box::new(Borrowed(lease.0.clone())));
+        let failure = std::sync::Arc::<_>::clone(&req.body.failure);
+        req.body = Body::new(Box::new(Borrowed(std::sync::Arc::<_>::clone(&lease.0))));
         req.body.failure = failure;
         let reply = app.call(req).await;
         let upload = lease.recall().expect("lent above");

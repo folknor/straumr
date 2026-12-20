@@ -219,7 +219,11 @@ impl Established {
         out.extend_from_slice(&FORMAT_VERSION.to_be_bytes());
         self.fields(&mut |tag, v| {
             out.push(tag);
-            out.extend_from_slice(&(v.len() as u32).to_be_bytes());
+            out.extend_from_slice(
+                &u32::try_from(v.len())
+                    .expect("export field length fits the format")
+                    .to_be_bytes(),
+            );
             out.extend_from_slice(v);
         });
         debug_assert_eq!(out.len(), len);

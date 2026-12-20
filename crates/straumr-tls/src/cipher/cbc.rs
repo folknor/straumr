@@ -42,11 +42,11 @@ impl<C: BlockCipher> Cbc<C> {
         if self.cipher.cbc_encrypt_hook(&mut self.chain, data) {
             return Ok(());
         }
-        for chunk in data.chunks_exact_mut(16) {
-            for (b, c) in chunk.iter_mut().zip(self.chain.iter()) {
+        let (blocks, _) = data.as_chunks_mut::<16>();
+        for block in blocks {
+            for (b, c) in block.iter_mut().zip(self.chain.iter()) {
                 *b ^= *c;
             }
-            let block: &mut [u8; 16] = chunk.try_into().unwrap();
             self.cipher.encrypt_block(block);
             self.chain = *block;
         }

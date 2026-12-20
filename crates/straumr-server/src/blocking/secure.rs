@@ -50,7 +50,7 @@ impl Driver<'_> {
         self.phase(Phase::Handshake);
         let session = match self.handshake(slot, acceptor) {
             Ok(stream) => {
-                let info = stream.info().clone();
+                let info = std::sync::Arc::<_>::clone(stream.info());
                 Session(RefCell::new(stream), info)
             }
             Err(error) => {
@@ -78,9 +78,11 @@ impl Driver<'_> {
                 if let Ok(left) = driver.remaining() {
                     let mut stream = &session;
                     let budget = left.min(self.config.write_timeout);
-                    let _ = stream
-                        .write_timeout(budget)
-                        .and_then(|()| stream.finish_writing());
+                    drop(
+                        stream
+                            .write_timeout(budget)
+                            .and_then(|()| stream.finish_writing()),
+                    );
                 }
             }
             Err(error) => driver.failure(slot.current(), error),
@@ -92,7 +94,7 @@ impl Driver<'_> {
         TlsStream::accept(
             acceptor.connection()?,
             slot.tcp().ok_or(io::ErrorKind::Unsupported)?,
-            Some(slot.clone()),
+            Some(std::sync::Arc::<_>::clone(slot)),
             Deadline::new((self.clock)(), budget),
             self.config.clock,
         )

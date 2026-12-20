@@ -84,7 +84,7 @@ pub fn split<'a>(input: &'a [u8], cuts: &[usize]) -> Vec<&'a [u8]> {
 pub fn first_offered(r: &straumr_http::h1::RequestHead<'_>) -> Option<String> {
     r.header_all("upgrade")
         .flat_map(|v| v.split(|&b| b == b','))
-        .map(|e| e.trim_ascii())
+        .map(<[u8]>::trim_ascii)
         .find(|e| !e.is_empty() && !e.eq_ignore_ascii_case(b"h2c") && !e.starts_with(b"h2c/"))
         .and_then(|e| std::str::from_utf8(e).ok())
         .map(str::to_string)
