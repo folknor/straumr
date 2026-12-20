@@ -8,10 +8,65 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["tls", "server"]
+default = ["tls", "server", "webpki-roots"]
 tls = ["dep:straumr-tls"]
 server = ["dep:straumr-server"]
+http = ["dep:straumr-http", "straumr-http/client"]
+ws = ["dep:straumr-ws"]
+proxy = ["dep:straumr-proxy", "straumr-proxy/http"]
+sftp = ["dep:straumr-sftp"]
+tokio = ["straumr-tls?/tokio", "straumr-server?/tokio", "straumr-http?/tokio", "straumr-ws?/tokio", "straumr-proxy?/tokio", "straumr-sftp?/tokio"]
+ureq = ["tls", "straumr-tls/ureq"]
+pac = ["proxy", "straumr-proxy/pac"]
+ws-dial = ["ws", "straumr-ws/dial"]
+native-roots = ["straumr-tls?/native-roots", "straumr-http?/native-roots", "straumr-proxy?/native-roots", "straumr-ws?/native-roots"]
+webpki-roots = ["straumr-tls?/webpki-roots", "straumr-http?/webpki-roots", "straumr-proxy?/webpki-roots", "straumr-ws?/webpki-roots"]
+server-tls = ["server", "straumr-server/tls"]
+system-trust = ["tls", "straumr-tls/system-trust", "straumr-http?/system-trust"]
+web = ["server", "straumr-server/web"]
+json = ["server", "straumr-server/json"]
+form = ["server", "straumr-server/form"]
+multipart = ["server", "straumr-server/multipart"]
+files = ["server", "straumr-server/files"]
+compression = ["server", "straumr-server/compression"]
+stub = ["server", "straumr-server/stub"]
 
 [dependencies]
-straumr-tls = { version = "0.1.0", path = "../straumr-tls", optional = true }
-straumr-server = { version = "0.1.0", path = "../straumr-server", optional = true }
+straumr-tls = { version = "0.1.0", path = "../straumr-tls", optional = true, default-features = false, features = ["client", "server"] }
+straumr-server = { version = "0.1.0", path = "../straumr-server", optional = true, default-features = false }
+straumr-http = { version = "0.1.0", path = "../straumr-http", optional = true, default-features = false }
+straumr-ws = { version = "0.1.0", path = "../straumr-ws", optional = true, default-features = false }
+straumr-proxy = { version = "0.1.0", path = "../straumr-proxy", optional = true, default-features = false }
+straumr-sftp = { version = "0.1.0", path = "../straumr-sftp", optional = true, default-features = false }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+ureq = { version = "3.6", default-features = false }
+
+[[example]]
+name = "https_get"
+required-features = ["ureq", "webpki-roots"]
+
+[[example]]
+name = "blocking_server"
+required-features = ["web"]
+
+[[example]]
+name = "async_server"
+required-features = ["server", "ws", "tokio"]
+
+[[example]]
+name = "pooled_client"
+required-features = ["http", "tokio", "webpki-roots"]
+
+[[example]]
+name = "tls_server"
+required-features = ["server-tls"]
+
+[[example]]
+name = "ws_client"
+required-features = ["ws-dial"]
+
+[[example]]
+name = "sftp_upload"
+required-features = ["sftp"]

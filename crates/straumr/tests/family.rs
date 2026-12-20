@@ -1,0 +1,409 @@
+#![cfg(all(
+    feature = "tls",
+    feature = "server-tls",
+    feature = "web",
+    feature = "http",
+    feature = "ws",
+    feature = "proxy",
+    feature = "ureq"
+))]
+
+#[path = "../examples/support/ureq.rs"]
+mod connector;
+#[path = "../examples/support/upgrade.rs"]
+mod upgrade;
+
+use std::{
+    io::{self, BufRead, BufReader, Write},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    sync::Arc,
+    thread,
+    time::Duration,
+};
+use straumr::{
+    http::{self, Body, Method, Protocol, Request, TlsPolicy},
+    proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver},
+    server::{
+        Response,
+        tls::{Acceptor, Identity},
+        web::{self, App, Reply},
+    },
+    tls::{
+        TlsConnector, TlsStream,
+        tls::{self, Connection, RootCertStore},
+    },
+    ws,
+};
+
+const LIMIT: Duration = Duration::from_secs(5);
+static PAYLOAD: &[u8] = &[b'x'; 96 * 1024];
+
+fn app() -> App {
+    let mut app = App::default();
+    app.route("GET", "/", 0, |_| async {
+        Response::text(200, "family").into()
+    });
+    app.route(
+        "POST",
+        "/echo",
+        PAYLOAD.len() as u64,
+        |request| async move {
+            assert_eq!(request.head.view().content_length(), None);
+            assert_eq!(
+                request.head.view().header_str("transfer-encoding"),
+                Some("chunked")
+            );
+            let data = request.body.collect(PAYLOAD.len()).await.unwrap();
+            Reply::reader(Response::new(200), None, io::Cursor::new(data))
+        },
+    );
+    upgrade::echo_route(&mut app);
+    app
+}
+
+fn identity() -> (Acceptor, RootCertStore) {
+    let identity = Identity::self_signed(&["localhost"]).unwrap();
+    let mut roots = RootCertStore::new();
+    roots.add_pem(&identity.certificate_pem()).unwrap();
+    (Acceptor::new(identity).unwrap(), roots)
+}
+
+fn client_tls(roots: RootCertStore) -> tls::Config {
+    tls::Config::builder()
+        .os_rng()
+        .roots(roots)
+        .server_name("localhost")
+        .build()
+}
+
+fn socket_timeouts(socket: &TcpStream) {
+    socket.set_read_timeout(Some(LIMIT)).unwrap();
+    socket.set_write_timeout(Some(LIMIT)).unwrap();
+}
+
+fn server_config() -> web::Config {
+    web::Config {
+        keep_alive: false,
+        ..web::Config::default()
+    }
+}
+
+fn blocking_origin() -> (SocketAddr, RootCertStore, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (acceptor, roots) = identity();
+    let task = thread::spawn(move || {
+        let socket = listener.accept().unwrap().0;
+        let stream = acceptor.accept(socket, LIMIT).unwrap();
+        if let Some(mut up) =
+            web::serve_connection(stream, &app(), server_config(), web::ContextInfo::default())
+                .unwrap()
+        {
+            up.stream.set_read_timeout(LIMIT);
+            up.stream.set_write_timeout(LIMIT);
+            let mut socket = ws::blocking::WebSocket::from_upgraded(
+                up.stream,
+                &up.leftover,
+                *up.state.downcast().unwrap(),
+            );
+            let message = socket.read().unwrap();
+            socket.send(&message).unwrap();
+        }
+    });
+    (address, roots, task)
+}
+
+fn client_config(roots: RootCertStore, proxy: Option<SocketAddr>) -> http::Config {
+    let policy = TlsPolicy::with_roots(roots);
+    let connector: Arc<dyn http::Connector> = if let Some(address) = proxy {
+        let resolver = Resolver::explicit(&ProxyConfig {
+            all: format!("http://{address}"),
+            ..ProxyConfig::default()
+        })
+        .unwrap();
+        Arc::new(HttpConnector::new(
+            ProxyConnector::new(resolver).with_origin_tls(policy),
+        ))
+    } else {
+        Arc::new(http::Direct(policy))
+    };
+    http::Config {
+        connector,
+        total_timeout: LIMIT,
+        ..http::Config::default()
+    }
+}
+
+fn url(address: SocketAddr) -> String {
+    format!("https://localhost:{}", address.port())
+}
+
+fn tunnel(origin: SocketAddr) -> (SocketAddr, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = thread::spawn(move || {
+        let socket = listener.accept().unwrap().0;
+        socket_timeouts(&socket);
+        let mut peer = BufReader::new(socket);
+        let mut line = String::new();
+        peer.read_line(&mut line).unwrap();
+        assert_eq!(
+            line,
+            format!("CONNECT localhost:{} HTTP/1.1\r\n", origin.port())
+        );
+        loop {
+            line.clear();
+            assert_ne!(peer.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut upstream = TcpStream::connect(origin).unwrap();
+        socket_timeouts(&upstream);
+        peer.get_mut()
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .unwrap();
+        thread::scope(|scope| {
+            let mut output = peer.get_ref().try_clone().unwrap();
+            let mut input = upstream.try_clone().unwrap();
+            let reply = scope.spawn(move || {
+                io::copy(&mut input, &mut output).unwrap();
+                output.shutdown(Shutdown::Write).unwrap();
+            });
+            io::copy(&mut peer, &mut upstream).unwrap();
+            upstream.shutdown(Shutdown::Write).unwrap();
+            reply.join().unwrap();
+        });
+    });
+    (address, task)
+}
+
+#[test]
+fn family_blocking_http1_and_connect() {
+    for through_proxy in [false, true] {
+        let (address, roots, server) = blocking_origin();
+        let proxy = through_proxy.then(|| tunnel(address));
+        let client = http::BlockingClient::new(client_config(roots, proxy.as_ref().map(|p| p.0)));
+        let response = client.send(Request::get(&url(address)).unwrap()).unwrap();
+        assert_eq!(response.protocol, Protocol::Http1);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.text().unwrap(), "family");
+        drop(client);
+        server.join().unwrap();
+        if let Some((_, task)) = proxy {
+            task.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn family_blocking_streaming() {
+    let (address, roots, server) = blocking_origin();
+    let client = http::BlockingClient::new(client_config(roots, None));
+    let request = Request::new(Method::POST, &format!("{}/echo", url(address)))
+        .unwrap()
+        .body(Body::reader(PAYLOAD, None));
+    let mut response = client.send(request).unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(response.headers["transfer-encoding"], "chunked");
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().unwrap() {
+        data.extend(chunk);
+    }
+    assert!(response.upload_complete());
+    assert_eq!(data, PAYLOAD);
+    server.join().unwrap();
+}
+
+#[test]
+fn family_blocking_websocket_tls() {
+    let (address, roots, server) = blocking_origin();
+    let socket = TcpStream::connect(address).unwrap();
+    socket_timeouts(&socket);
+    let stream = TlsStream::new(socket, Connection::client(&client_tls(roots)).unwrap()).unwrap();
+    let mut ws =
+        ws::blocking::connect(stream, &format!("localhost:{}", address.port()), "/ws").unwrap();
+    ws.send_text("family").unwrap();
+    assert_eq!(ws.read().unwrap().as_text(), Some("family"));
+    server.join().unwrap();
+}
+
+#[test]
+fn family_ureq_tls() {
+    let (address, roots, server) = blocking_origin();
+    let agent = connector::agent(TlsConnector::with_roots(roots));
+    let mut response = agent.get(url(address)).call().unwrap();
+    assert_eq!(response.body_mut().read_to_string().unwrap(), "family");
+    server.join().unwrap();
+}
+
+#[cfg(feature = "tokio")]
+mod asynchronous {
+    use super::*;
+    use tokio::{
+        net::{TcpListener, TcpStream},
+        task::JoinHandle,
+        time::timeout,
+    };
+
+    async fn origin() -> (SocketAddr, RootCertStore, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (acceptor, roots) = identity();
+        let task = tokio::spawn(async move {
+            timeout(LIMIT, async {
+                let socket = listener.accept().await.unwrap().0;
+                let (stream, _) = acceptor.accept_async(socket).await.unwrap();
+                if let Some(up) = web::runtime::serve_connection(
+                    stream,
+                    &app(),
+                    server_config(),
+                    web::ContextInfo::default(),
+                )
+                .await
+                .unwrap()
+                {
+                    let mut socket = ws::tokio::WebSocket::from_upgraded(
+                        up.stream,
+                        &up.leftover,
+                        *up.state.downcast().unwrap(),
+                    );
+                    let message = socket.recv().await.unwrap().unwrap();
+                    socket.send(message).await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        });
+        (address, roots, task)
+    }
+
+    #[tokio::test]
+    async fn family_http1_and_connect() {
+        for through_proxy in [false, true] {
+            let (address, roots, server) = origin().await;
+            let proxy = through_proxy.then(|| tunnel(address));
+            let client = http::Client::tokio(client_config(roots, proxy.as_ref().map(|p| p.0)));
+            let response = client
+                .send(Request::get(&url(address)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.protocol, Protocol::Http1);
+            assert_eq!(response.status, 200);
+            assert_eq!(response.text().await.unwrap(), "family");
+            drop(client);
+            server.await.unwrap();
+            if let Some((_, task)) = proxy {
+                task.join().unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn family_streaming() {
+        let (address, roots, server) = origin().await;
+        let client = http::Client::tokio(client_config(roots, None));
+        let request = Request::new(Method::POST, &format!("{}/echo", url(address)))
+            .unwrap()
+            .body(Body::tokio(PAYLOAD, None));
+        let mut response = client.send(request).await.unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.headers["transfer-encoding"], "chunked");
+        let mut data = Vec::new();
+        while let Some(chunk) = response.chunk().await.unwrap() {
+            data.extend(chunk);
+        }
+        assert!(response.upload_complete());
+        assert_eq!(data, PAYLOAD);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn family_websocket_tls() {
+        let (address, roots, server) = origin().await;
+        timeout(LIMIT, async {
+            let socket = TcpStream::connect(address).await.unwrap();
+            let stream =
+                TlsStream::new_async(socket, Connection::client(&client_tls(roots)).unwrap())
+                    .await
+                    .unwrap();
+            let mut ws =
+                ws::tokio::connect(stream, &format!("localhost:{}", address.port()), "/ws")
+                    .await
+                    .unwrap();
+            ws.send("family").await.unwrap();
+            assert_eq!(ws.recv().await.unwrap().unwrap().as_text(), Some("family"));
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn family_https_listener_with_websocket_route() {
+        timeout(LIMIT, async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (acceptor, roots) = identity();
+            let (shutdown, stopped) = tokio::sync::oneshot::channel();
+            let mut server = web::runtime::Server::new(app());
+            server.config = server_config();
+            let task = tokio::spawn(server.tls_with(
+                listener,
+                acceptor,
+                async { stopped.await.unwrap() },
+                |up| async move {
+                    let tls = up.info.tls.as_ref().expect("TLS upgrade metadata");
+                    assert_eq!(tls.server_name.as_deref(), Some("localhost"));
+                    let mut socket = ws::tokio::WebSocket::from_upgraded(
+                        up.stream,
+                        &up.leftover,
+                        *up.state.downcast().unwrap(),
+                    );
+                    let message = socket.recv().await.unwrap().map_err(io::Error::other)?;
+                    socket.send(message).await.map_err(io::Error::other)?;
+                    socket.finish().await.map_err(io::Error::other)
+                },
+            ));
+
+            let client = http::Client::tokio(client_config(roots.clone(), None));
+            let response = client
+                .send(Request::get(&url(address)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status, 200);
+            assert_eq!(response.text().await.unwrap(), "family");
+
+            let socket = TcpStream::connect(address).await.unwrap();
+            let connection = Connection::client(&client_tls(roots)).unwrap();
+            let stream = TlsStream::new_async(socket, connection).await.unwrap();
+            let mut socket =
+                ws::tokio::connect(stream, &format!("localhost:{}", address.port()), "/ws")
+                    .await
+                    .unwrap();
+            socket.send("secure echo").await.unwrap();
+            assert_eq!(
+                socket.recv().await.unwrap().unwrap().as_text(),
+                Some("secure echo")
+            );
+            socket.finish().await.unwrap();
+            shutdown.send(()).unwrap();
+            task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn family_ureq_to_tokio_server() {
+        let (address, roots, server) = origin().await;
+        tokio::task::spawn_blocking(move || {
+            let agent = connector::agent(TlsConnector::with_roots(roots));
+            let mut response = agent.get(url(address)).call().unwrap();
+            assert_eq!(response.body_mut().read_to_string().unwrap(), "family");
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
+    }
+}
