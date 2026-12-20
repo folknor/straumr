@@ -246,7 +246,19 @@ impl core::fmt::Debug for ServerConn {
     }
 }
 
+pub(crate) fn is_tunnel(method: Method, status: u16) -> bool {
+    status == 101 || (method == Method::Connect && (200..300).contains(&status))
+}
+
 impl ServerConn {
+    #[cfg(feature = "web")]
+    pub(crate) fn length_reached(&self) -> bool {
+        matches!(
+            self.resp,
+            RespState::Streaming(Encoder::Length { remaining: 0 })
+        )
+    }
+
     /// A connection with the default [`Limits`].
     ///
     /// # Examples
@@ -1163,7 +1175,7 @@ impl ServerConn {
             (self.info.method, self.info.version)
         };
         let bodiless = (100..200).contains(&status) || status == 204 || status == 304;
-        let tunnel = status == 101 || (method == Method::Connect && (200..300).contains(&status));
+        let tunnel = is_tunnel(method, status);
         if (bodiless || tunnel) && !matches!(body, OutgoingBody::Empty | OutgoingBody::Full(0)) {
             return Err(HttpError::BodyNotAllowed);
         }

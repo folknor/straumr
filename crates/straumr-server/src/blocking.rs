@@ -68,9 +68,11 @@
 
 use crate::{BodyFraming, HttpDate, RequestHead, Response, ServerConn, ServerEvent};
 mod context;
-mod listener;
+pub(crate) mod listener;
 pub use context::{Cancelled, Context, Wait};
 use listener::Slot;
+#[cfg(feature = "tls")]
+mod secure;
 pub use listener::{ListenerEvent, Phase, Server, ShutdownHandle};
 use std::cell::Cell;
 use std::io::{self, Read, Write};
@@ -150,6 +152,8 @@ pub struct Config {
     pub route_unknown_expectations: bool,
     /// Optional total budget from acceptance across requests and phases.
     pub connection_timeout: Option<Duration>,
+    /// Time from acceptance to complete a TLS handshake. Unused without TLS.
+    pub handshake_timeout: Duration,
     /// Time to receive the next complete head.
     pub head_timeout: Duration,
     /// Time to collect an admitted body, including interim output.
@@ -174,6 +178,7 @@ impl Default for Config {
         Self {
             limits: crate::Limits::new(),
             connection_timeout: None,
+            handshake_timeout: Duration::from_secs(10),
             head_timeout: Duration::from_secs(10),
             body_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(10),
@@ -241,14 +246,14 @@ impl Config {
 }
 
 #[derive(Clone, Copy)]
-struct Deadline(Option<Instant>);
+pub(crate) struct Deadline(Option<Instant>);
 
 impl Deadline {
-    fn new(start: Instant, budget: Duration) -> Self {
+    pub(crate) fn new(start: Instant, budget: Duration) -> Self {
         Self(start.checked_add(budget))
     }
 
-    fn left(self, now: Instant) -> io::Result<Duration> {
+    pub(crate) fn left(self, now: Instant) -> io::Result<Duration> {
         let left = self
             .0
             .map_or(Duration::MAX, |end| end.saturating_duration_since(now));
@@ -295,6 +300,8 @@ struct Driver<'a> {
     clock: &'a dyn Fn() -> Instant,
     slot: Option<&'a Slot>,
     discarded: Cell<bool>,
+    #[cfg(feature = "tls")]
+    tls: Option<&'a secure::Session>,
 }
 
 impl<'a> Driver<'a> {
@@ -312,6 +319,8 @@ impl<'a> Driver<'a> {
             clock,
             slot,
             discarded: Cell::new(false),
+            #[cfg(feature = "tls")]
+            tls: None,
         }
     }
 
@@ -527,6 +536,9 @@ impl<'a> Driver<'a> {
             match self.attempt(stream, deadline, true, |s| s.read(&mut buf[..n])) {
                 Ok(0) => return Ok(()),
                 Ok(n) => left -= n,
+                // A TLS peer often leaves without close_notify once it has the
+                // response. Nothing it sent here is used, so nothing is lost.
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(e) => {
                     self.remaining()?;
                     self.failure(Phase::Linger, e);
@@ -546,19 +558,12 @@ impl<'a> Driver<'a> {
         conn: &mut ServerConn,
         error: Option<crate::HttpError>,
     ) -> io::Result<()> {
-        use crate::HttpError::*;
         self.remaining()?;
         if self.slot.is_some_and(|s| !s.transition(false)) {
             return Ok(());
         }
-        let response = match (self.config.head_errors, error) {
-            (HeadErrors::Detailed, Some(e)) => Response::from_error(&e),
-            (HeadErrors::Detailed, None) => Response::new(408),
-            (HeadErrors::Empty, None | Some(UnexpectedEof | Http2Preface)) => return Ok(()),
-            (HeadErrors::Empty, Some(UnsupportedVersion | UnsupportedTransferEncoding)) => {
-                Response::new(400)
-            }
-            (HeadErrors::Empty, Some(e)) => Response::new(e.status().unwrap_or(400)),
+        let Some(response) = self.config.head_errors.response(error) else {
+            return Ok(());
         };
         if matches!(conn.progress(), crate::Progress::Head) {
             conn.feed_eof();
@@ -721,3 +726,20 @@ impl<'a> Driver<'a> {
 
 #[cfg(test)]
 mod tests;
+
+impl HeadErrors {
+    pub(crate) fn response(self, error: Option<crate::HttpError>) -> Option<Response> {
+        use crate::HttpError::*;
+        Some(match (self, error) {
+            (HeadErrors::Detailed, Some(e)) => Response::from_error(&e),
+            (HeadErrors::Detailed, None) => Response::new(408),
+            (HeadErrors::Empty, None | Some(UnexpectedEof | Http2Preface)) => return None,
+            (HeadErrors::Empty, Some(UnsupportedVersion | UnsupportedTransferEncoding)) => {
+                Response::new(400)
+            }
+            (HeadErrors::Empty, Some(e)) => Response::new(e.status().unwrap_or(400)),
+        })
+    }
+}
+#[cfg(feature = "web")]
+pub(crate) mod adapter;

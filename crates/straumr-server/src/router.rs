@@ -13,8 +13,25 @@ pub struct Router<T> {
 #[derive(Debug)]
 struct Route<T> {
     method: String,
-    pattern: String,
+    pattern: Vec<Segment>,
     value: T,
+}
+
+#[derive(Debug)]
+enum Segment {
+    Literal(String),
+    Param(String),
+    Rest(String),
+}
+
+impl Segment {
+    fn same_shape(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Literal(a), Self::Literal(b)) => a == b,
+            (Self::Param(_), Self::Param(_)) | (Self::Rest(_), Self::Rest(_)) => true,
+            _ => false,
+        }
+    }
 }
 
 impl<T> Default for Router<T> {
@@ -32,6 +49,16 @@ pub struct Matched<'a, T> {
 impl<T> Router<T> {
     /// Add a route. A duplicate method and path shape replaces the prior route.
     pub fn insert(&mut self, method: &str, pattern: &str, value: T) {
+        self.add(method, pattern, value, false);
+    }
+
+    // Only App supports terminal rest captures and rejects duplicate routes.
+    #[cfg(feature = "web")]
+    pub(crate) fn insert_app(&mut self, method: &str, pattern: &str, value: T) {
+        self.add(method, pattern, value, true);
+    }
+
+    fn add(&mut self, method: &str, pattern: &str, value: T, app: bool) {
         assert!(
             crate::scan::is_token(method.as_bytes()),
             "invalid route method"
@@ -46,19 +73,36 @@ impl<T> Router<T> {
             pattern.split('/').all(|part| part != ":"),
             "empty route parameter name"
         );
-        let parts = |part: &str| part.starts_with(':');
-        self.routes.retain(|route| {
-            route.method != method
-                || route.pattern.split('/').count() != pattern.split('/').count()
-                || !route
+        let mut parts = pattern.split('/').peekable();
+        let mut pattern = Vec::new();
+        while let Some(part) = parts.next() {
+            pattern.push(if let Some(name) = part.strip_prefix(':') {
+                Segment::Param(name.into())
+            } else if app && let Some(name) = part.strip_prefix('*') {
+                assert!(
+                    !name.is_empty() && parts.peek().is_none(),
+                    "invalid rest capture"
+                );
+                Segment::Rest(name.into())
+            } else {
+                Segment::Literal(part.into())
+            });
+        }
+        if let Some(i) = self.routes.iter().position(|route| {
+            route.method == method
+                && route.pattern.len() == pattern.len()
+                && route
                     .pattern
-                    .split('/')
-                    .zip(pattern.split('/'))
-                    .all(|(a, b)| a == b || (parts(a) && parts(b)))
-        });
+                    .iter()
+                    .zip(&pattern)
+                    .all(|(a, b)| a.same_shape(b))
+        }) {
+            assert!(!app, "duplicate route");
+            self.routes.remove(i);
+        }
         self.routes.push(Route {
             method: method.into(),
-            pattern: pattern.into(),
+            pattern,
             value,
         });
     }
@@ -66,29 +110,59 @@ impl<T> Router<T> {
     /// Match the request, or produce the 404 or 405 response.
     #[allow(clippy::result_large_err)]
     pub fn resolve<'a>(&'a self, request: &RequestHead<'a>) -> Result<Matched<'a, T>, Response> {
+        self.lookup(request, false)
+    }
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn lookup<'a>(
+        &'a self,
+        request: &RequestHead<'a>,
+        fallback: bool,
+    ) -> Result<Matched<'a, T>, Response> {
         let mut allowed = BTreeSet::new();
         let mut best = None;
         for route in &self.routes {
-            let pattern = route.pattern.split('/');
-            let path = request.path().split('/');
-            if pattern.clone().count() != path.clone().count() {
-                continue;
-            }
+            let mut path = request.path();
             let mut params = Vec::new();
             let mut rank = Vec::new();
-            let matches = pattern.zip(path).all(|(segment, value)| {
-                if let Some(name) = segment.strip_prefix(':') {
-                    params.push((name, value));
-                    rank.push(false);
-                    !value.is_empty()
-                } else {
-                    rank.push(true);
-                    segment == value
+            let mut done = false;
+            let matches = route.pattern.iter().all(|segment| {
+                if done {
+                    return false;
                 }
-            });
+                if let Segment::Rest(name) = segment {
+                    params.push((name.as_str(), path));
+                    rank.push(0);
+                    done = true;
+                    return true;
+                }
+                let value = if let Some((v, rest)) = path.split_once('/') {
+                    path = rest;
+                    v
+                } else {
+                    done = true;
+                    path
+                };
+                match segment {
+                    Segment::Param(name) => {
+                        params.push((name.as_str(), value));
+                        rank.push(1);
+                        !value.is_empty()
+                    }
+                    Segment::Literal(literal) => {
+                        rank.push(2);
+                        literal == value
+                    }
+                    Segment::Rest(_) => unreachable!(),
+                }
+            }) && done;
             if matches {
                 allowed.insert(route.method.as_str());
-                if request.method_str() == route.method
+                if fallback && route.method == "GET" {
+                    allowed.insert("HEAD");
+                }
+                let exact = request.method_str() == route.method;
+                let rank = (rank, exact);
+                if (exact || (fallback && request.method_str() == "HEAD" && route.method == "GET"))
                     && best.as_ref().is_none_or(|(previous, _)| rank > *previous)
                 {
                     best = Some((

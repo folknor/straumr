@@ -1,0 +1,537 @@
+#![cfg(feature = "web")]
+#[cfg(any(feature = "compression", all(feature = "files", unix)))]
+use futures_lite::AsyncReadExt;
+use futures_lite::{future::block_on, io::Cursor};
+use straumr_server::{
+    OwnedRequestHead, Response, ServerConn, ServerEvent,
+    web::{headers::*, *},
+};
+fn head(fields: &str) -> OwnedRequestHead {
+    let mut c = ServerConn::new();
+    let msg = format!("GET /path?q=a%2Bb HTTP/1.1\r\nHost: example\r\n{fields}\r\n");
+    assert_eq!(c.feed(msg.as_bytes()), msg.len());
+    let ServerEvent::Request(h) = c.poll().unwrap() else {
+        panic!()
+    };
+    h.to_owned()
+}
+fn wire(app: &App, msg: &str) -> String {
+    String::from_utf8(block_on(app.exchange(msg.as_bytes(), Config::default())).unwrap()).unwrap()
+}
+#[test]
+fn streaming_and_admission() {
+    assert_eq!(decode_component("a+b%252F").as_deref(), Some("a+b%2F"));
+    assert_eq!(decode_component("%zz"), None);
+    let mut app = App::default();
+    app.permissive_cors();
+    app.layer(|r, next| async move {
+        if r.head.view().method_str() == "POST" && r.head.view().path() == "/deny" {
+            return Response::new(401).into();
+        }
+        let mut reply = next.run(r).await;
+        reply.response = reply.response.header("test", "ok");
+        reply
+    });
+    app.route("POST", "/:a", 4, |r| async move {
+        let data = r.body.collect(4).await.unwrap_or_default();
+        Reply::stream(Response::new(200), None, Cursor::new(data))
+    });
+    app.route("GET", "/static/*rest", 0, |r| async move {
+        assert_eq!(r.param("rest"), Some("a/b"));
+        Response::text(200, "hello").into()
+    });
+    let ok = wire(
+        &app,
+        "POST /ok HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n1\r\nc\r\n0\r\n\r\nHEAD /static/a/b HTTP/1.1\r\nHost: a\r\n\r\n",
+    );
+    assert!(
+        ok.contains("test: ok")
+            && ok.contains("3\r\nabc\r\n0\r\n\r\nHTTP/1.1 200")
+            && !ok.contains("hello"),
+        "{ok}"
+    );
+    for (path, fields, code) in [
+        ("ok", "Content-Length: 5\r\n\r\n", 413),
+        (
+            "ok",
+            "Transfer-Encoding: chunked\r\n\r\n5\r\n12345\r\n0\r\n\r\n",
+            413,
+        ),
+        ("ok", "Transfer-Encoding: chunked\r\n\r\nZ\r\n", 400),
+        ("deny", "Content-Length: 3\r\n\r\n", 401),
+        (
+            "ok",
+            "Content-Encoding: gzip\r\nContent-Length: 1\r\n\r\n",
+            415,
+        ),
+        (
+            "ok",
+            "Content-Encoding: zstd\r\nContent-Length: 1\r\n\r\n",
+            415,
+        ),
+    ] {
+        let out = wire(
+            &app,
+            &format!("POST /{path} HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\n{fields}"),
+        );
+        assert!(
+            out.starts_with(&format!("HTTP/1.1 {code}")) && !out.contains("100 Continue"),
+            "{out}"
+        );
+    }
+    let missing = wire(&app, "GET /missing/route HTTP/1.1\r\nHost: a\r\n\r\n");
+    assert!(missing.starts_with("HTTP/1.1 404") && missing.contains("test: ok"));
+    let pre = wire(
+        &app,
+        "OPTIONS /deny HTTP/1.1\r\nHost: a\r\nOrigin: https://a\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: Authorization, Content-Type\r\n\r\n",
+    );
+    assert!(pre.starts_with("HTTP/1.1 204") && pre.contains("Authorization, Content-Type"));
+    assert!(
+        wire(
+            &app,
+            "OPTIONS /deny HTTP/1.1\r\nHost: a\r\nAccess-Control-Request-Method: POST\r\n\r\n"
+        )
+        .starts_with("HTTP/1.1 405")
+    );
+    assert!(wire(&app,"OPTIONS /deny HTTP/1.1\r\nHost: a\r\nOrigin: a\r\nAccess-Control-Request-Method: X Y\r\n\r\n").starts_with("HTTP/1.1 400"));
+    assert!(
+        wire(&app, "POST /ok HTTP/1.0\r\nContent-Length: 1\r\n\r\nx").starts_with("HTTP/1.1 505")
+    );
+}
+#[test]
+fn escaped_body_cannot_read_another_request() {
+    let mut app = App::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.route("POST", "/", 100, move |req| {
+        tx.send(req.body).unwrap();
+        async { Response::new(403).into() }
+    });
+    let out = wire(
+        &app,
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\n1234GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+    );
+    assert!(out.contains("connection: close"));
+    assert!(block_on(rx.recv().unwrap().collect(100)).is_err())
+}
+#[test]
+fn forwarding_spoofs() {
+    use Forwarding::*;
+    let resolve = |s: &str, which, hops| {
+        client_ip(
+            &head(s).view(),
+            "127.0.0.1".parse().unwrap(),
+            which,
+            hops,
+            |ip| ip.is_loopback(),
+        )
+    };
+    assert_eq!(
+        resolve(
+            "X-Forwarded-For: 10.0.0.1, 192.0.2.3\r\nX-Forwarded-For: ::ffff:127.0.0.1\r\n",
+            XForwardedFor,
+            2
+        )
+        .unwrap()
+        .to_string(),
+        "192.0.2.3"
+    );
+    assert_eq!(
+        resolve(
+            "Forwarded: for=192.0.2.2, for=\"[2001:db8::2]:42\"\r\n",
+            Forwarded,
+            1
+        )
+        .unwrap()
+        .to_string(),
+        "2001:db8::2"
+    );
+    assert_eq!(
+        resolve("X-Real-IP: 192.0.2.2\r\n", RealIp, 1)
+            .unwrap()
+            .to_string(),
+        "192.0.2.2"
+    );
+    for (s, h) in [
+        ("X-Real-IP: 1.2.3.4\r\nX-Real-IP: 5.6.7.8\r\n", RealIp),
+        ("Forwarded: for=unknown\r\n", Forwarded),
+        ("Forwarded: for=1.1.1.1;for=2.2.2.2\r\n", Forwarded),
+        ("X-Forwarded-For: 1.2.3.4, bad\r\n", XForwardedFor),
+        ("X-Forwarded-For: 1.2.3.4, ::1\r\n", XForwardedFor),
+        ("X-Real-IP: 1.2.3.4\r\n", XForwardedFor),
+    ] {
+        assert!(resolve(s, h, 1).is_err());
+        assert_eq!(
+            client_ip(&head(s).view(), "192.0.2.9".parse().unwrap(), h, 1, |_| {
+                false
+            })
+            .unwrap()
+            .to_string(),
+            "192.0.2.9"
+        );
+    }
+}
+#[test]
+fn session_auth_events() {
+    let h = head("Cookie: a=b; sid=123\r\nAuthorization: Bearer abc==\r\n");
+    assert_eq!(bearer(&h.view()), Some("abc=="));
+    assert_eq!(cookie(&h.view(), "sid"), Some("123"));
+    let bad = head(
+        "Cookie: sid=a\r\nCookie: sid=b\r\nAuthorization: Bearer abc\r\nAuthorization: Basic Zm9vOmJhcg==\r\n",
+    );
+    assert!(
+        cookie(&bad.view(), "sid").is_none()
+            && basic(&bad.view()).is_none()
+            && bearer(&bad.view()).is_none()
+    );
+    assert_eq!(
+        basic(&head("Authorization: Basic Zm9vOmJhcg==\r\n").view()).unwrap(),
+        ("foo".into(), "bar".into())
+    );
+    assert!(basic(&head("Authorization: Basic garbage\r\n").view()).is_none());
+    assert!(
+        session("__Host-a", "1", false, None).is_err()
+            && session("a", "x;bad", true, None).is_err()
+    );
+    assert!(
+        session("sid", "a", true, Some(0))
+            .unwrap()
+            .contains("Secure; Max-Age=0")
+    );
+    assert_eq!(
+        event(Some("7"), Some("change"), "a\r\nb\rc").unwrap(),
+        "id: 7\nevent: change\ndata: a\ndata: b\ndata: c\n\n"
+    );
+    assert!(event(None, Some("x\ny"), "").is_err());
+}
+#[cfg(all(feature = "json", feature = "form"))]
+#[test]
+fn direct_router_oauth_json_form() {
+    type Fields = std::collections::HashMap<String, String>;
+    let mut app = App::default();
+    app.route("GET", "/path", 12, |r| async move {
+        assert_eq!(r.query::<Fields>().unwrap()["q"], "a+b");
+        let form = r.body.form::<Fields>(12).await.unwrap();
+        Reply::json(200, &form).unwrap()
+    });
+    let resp = block_on(app.call(Request::new(head(""), b"x=a+b".to_vec())));
+    assert_eq!(resp.response.body_bytes().unwrap(), br#"{"x":"a b"}"#);
+    let req = Request::new(head(""), br#"{"x":3}"#.to_vec());
+    assert_eq!(
+        block_on(req.body.json::<serde_json::Value>(100)).unwrap()["x"],
+        3
+    )
+}
+#[cfg(feature = "multipart")]
+#[test]
+fn multipart_limits() {
+    use multipart::*;
+    let parse = |data: &str, limits: Limits| {
+        block_on(async {
+            let req = Request::new(
+                head("Content-Type: multipart/form-data; boundary=\"abc\"\r\n"),
+                data.as_bytes().to_vec(),
+            );
+            let mut m = Multipart::new(req, limits)?;
+            let mut data = vec![];
+            while let Some(event) = m.next().await? {
+                if let Event::Data(d) = event {
+                    data.extend(d)
+                }
+            }
+            Ok::<_, std::io::Error>(data)
+        })
+    };
+    let limits = Limits::default();
+    let sample = "--abc\r\nContent-Disposition: form-data; name=\"n\"; filename=\"../file;a\"\r\n\r\nfirst\r\n--abcXY\r\n--abc\r\nContent-Disposition: form-data; name=b\r\n\r\nlast\r\n--abc--\r\n";
+    assert_eq!(parse(sample, limits).unwrap(), b"first\r\n--abcXYlast");
+    for l in [
+        Limits { parts: 1, ..limits },
+        Limits { part: 3, ..limits },
+        Limits {
+            header: 10,
+            ..limits
+        },
+        Limits {
+            total: 10,
+            ..limits
+        },
+    ] {
+        assert!(parse(sample, l).is_err())
+    }
+    for data in [
+        sample.replace("name=b", "name=b; name=a"),
+        sample.replace("last", "last\r\n--abc--"),
+        sample.replace("--abc--", "--abc"),
+        sample.replace("name=b", "name=b\r\nContent-Type: multipart/mixed"),
+    ] {
+        assert!(parse(&data, limits).is_err())
+    }
+    assert_eq!(parse("--abc--\r\n", limits).unwrap(), b"");
+    assert!(
+        parse(
+            &sample.replace("name=b", "name=b\r\nContent-Transfer-Encoding: base64"),
+            limits
+        )
+        .is_err()
+    );
+    for n in 8090..8200 {
+        let s = sample.replace("first", &"a".repeat(n));
+        assert_eq!(parse(&s, limits).unwrap().len(), n + 13)
+    }
+}
+
+#[cfg(feature = "files")]
+#[test]
+fn validators_before_ranges() {
+    use files::*;
+    let get = |fields: &str| {
+        embedded(
+            &head(fields).view(),
+            "text/plain",
+            &[Asset {
+                data: b"abcdef",
+                encoding: "identity",
+                etag: "\"v1\"",
+            }],
+        )
+        .response
+    };
+    for (span, status, data) in [
+        ("bytes=1-3", 206, "bcd"),
+        ("bytes=-2", 206, "ef"),
+        ("bytes=4-", 206, "ef"),
+        ("bytes=-0", 416, ""),
+        ("bytes=999999999999999999999999-", 416, ""),
+        ("bytes=5-999999999999999999999", 206, "f"),
+        ("bytes=2-1", 200, "abcdef"),
+        ("bytes=0-1,2-3", 200, "abcdef"),
+    ] {
+        let r = get(&format!("Range: {span}\r\n"));
+        assert_eq!(r.status(), status);
+        assert_eq!(r.body_bytes().unwrap(), data.as_bytes());
+    }
+    for (cond, status) in [
+        ("If-Match: W/\"v1\"", 412),
+        ("If-None-Match: W/\"v1\"", 304),
+        ("If-Range: \"v1\"", 206),
+        ("If-Range: W/\"v1\"", 200),
+        ("Range: bytes=0-1", 200),
+    ] {
+        assert_eq!(
+            get(&format!("Range: bytes=2-3\r\n{cond}\r\n")).status(),
+            status
+        );
+    }
+    assert_eq!(get("Accept-Encoding: *;q=0\r\n").status(), 406)
+}
+#[cfg(all(feature = "files", unix))]
+#[test]
+fn disk_variants_and_traversal() {
+    use files::*;
+    let root = format!("test-tree-{}", std::process::id());
+    std::fs::create_dir(&root).unwrap();
+    struct Clean(String);
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap()
+        }
+    }
+    let _clean = Clean(root.clone());
+    std::fs::write(format!("{root}/a"), b"original").unwrap();
+    std::fs::write(format!("{root}/a.br"), b"brotli").unwrap();
+    std::os::unix::fs::symlink("..", format!("{root}/link")).unwrap();
+    std::os::unix::fs::symlink("../Cargo.toml", format!("{root}/a.gz")).unwrap();
+    let dir = Directory::open(&root).unwrap();
+    for path in [
+        "..",
+        "../Cargo.toml",
+        "a.gz",
+        "%2e%2e/Cargo.toml",
+        "link/Cargo.toml",
+        "%00",
+        "%2f",
+        "a%5cb",
+        "NUL",
+        "/a",
+        "a/",
+        "%ff",
+    ] {
+        assert_eq!(
+            dir.serve(&head("").view(), path, "text/plain")
+                .response
+                .status(),
+            404
+        )
+    }
+    let serve = |s: &str| dir.serve(&head(s).view(), "a", "text/plain");
+    let reply = serve("Accept-Encoding: br, gzip;q=0\r\nRange: bytes=1-2\r\n");
+    assert_eq!(reply.response.status(), 206);
+    assert_eq!(
+        reply.response.header_value("content-encoding").unwrap(),
+        b"br"
+    );
+    let mut out = vec![];
+    block_on(reply.into_reader().read_to_end(&mut out)).unwrap();
+    assert_eq!(out, b"ro");
+    let original = serve("").response;
+    let date = std::str::from_utf8(original.header_value("last-modified").unwrap()).unwrap();
+    assert_eq!(
+        serve(&format!("If-Modified-Since: {date}\r\n"))
+            .response
+            .status(),
+        304
+    );
+    assert_eq!(
+        serve("If-Unmodified-Since: Sun, 06 Nov 1994 08:49:37 GMT\r\n")
+            .response
+            .status(),
+        412
+    )
+}
+#[cfg(feature = "compression")]
+#[test]
+fn independent_codecs() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    for (coding, tool) in [("gzip", "gzip"), ("zstd", "zstd")] {
+        let h = head(&format!("Accept-Encoding: {coding}\r\n"));
+        let data = b"abcdefghijk".repeat(100000);
+        let mut out = vec![];
+        let reply = Reply::reader(
+            Response::new(200),
+            Some(data.len() as u64),
+            std::io::Cursor::new(data.clone()),
+        )
+        .compress(&h.view());
+        assert_eq!(
+            reply.response.header_value("content-encoding").unwrap(),
+            coding.as_bytes()
+        );
+        block_on(reply.into_reader().read_to_end(&mut out)).unwrap();
+        assert!(out.len() < data.len() / 10);
+        let mut cmd = Command::new(tool)
+            .arg("-dc")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = cmd.stdin.take().unwrap();
+        let sender = std::thread::spawn(move || stdin.write_all(&out).unwrap());
+        let got = cmd.wait_with_output().unwrap();
+        sender.join().unwrap();
+        assert!(got.status.success());
+        assert!(got.stdout == data);
+        for r in [
+            Response::new(206),
+            Response::new(200).header("content-type", "text/event-stream"),
+            Response::new(200).header("cache-control", "No-Transform"),
+        ] {
+            assert!(
+                Reply::from(r)
+                    .compress(&h.view())
+                    .response
+                    .header_value("content-encoding")
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            Reply::from(Response::new(200).header("content-encoding", "br"))
+                .compress(&h.view())
+                .response
+                .header_value("content-encoding")
+                .unwrap(),
+            b"br"
+        );
+    }
+    for (v, expected) in [
+        ("gzip;q=0, *;q=1", "zstd"),
+        ("gzip;q=1.1, zstd;q=0", ""),
+        ("gzip;q=0.5, zstd;q=0.4", "gzip"),
+        ("gzip;q=0.5, identity;q=1", ""),
+    ] {
+        let reply = Reply::from(Response::text(200, "x"))
+            .compress(&head(&format!("Accept-Encoding: {v}\r\n")).view());
+        assert_eq!(
+            reply
+                .response
+                .header_value("content-encoding")
+                .unwrap_or_default(),
+            expected.as_bytes()
+        )
+    }
+}
+
+#[cfg(feature = "compression")]
+#[test]
+fn reject_bombs_before_admission() {
+    let mut app = App::default();
+    app.route("POST", "/", 65536, |_| async {
+        panic!("compressed upload reached handler")
+    });
+    for coding in ["gzip", "zstd"] {
+        let h = head(&format!("Accept-Encoding: {coding}\r\n"));
+        let mut bomb = vec![];
+        let reader = std::io::Read::take(std::io::repeat(0), 4 << 20);
+        let reply = Reply::reader(Response::new(200), Some(4 << 20), reader).compress(&h.view());
+        block_on(reply.into_reader().read_to_end(&mut bomb)).unwrap();
+        assert!(bomb.len() < 65536);
+        let mut req=format!("POST / HTTP/1.1\r\nHost: a\r\nContent-Encoding: {coding}\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",bomb.len()).into_bytes();
+        req.extend(bomb);
+        let out = block_on(app.exchange(&req, Config::default())).unwrap();
+        assert!(out.starts_with(b"HTTP/1.1 415"));
+    }
+}
+
+#[test]
+fn direct_call_checks_buffered_length_before_dispatch() {
+    let mut app = App::default();
+    app.route("GET", "/path", 3, |_| async { Response::new(204).into() });
+    for (data, status) in [("abc", 204), ("abcd", 413)] {
+        let reply = block_on(app.call(Request::new(head(""), data.as_bytes().to_vec())));
+        assert_eq!(reply.response.status(), status);
+    }
+}
+
+#[test]
+fn handoff_needs_both_state_and_driver_support() {
+    for state in [false, true] {
+        let mut app = App::default();
+        app.layer(move |_, _| async move {
+            let r = Response::new(200);
+            if state {
+                Reply::upgrade(r, ())
+            } else {
+                r.into()
+            }
+        });
+        let response = wire(
+            &app,
+            "CONNECT example:443 HTTP/1.1\r\nHost: example:443\r\n\r\n",
+        );
+        assert!(response.starts_with("HTTP/1.1 500"), "{response}");
+    }
+}
+
+#[test]
+fn synchronous_tile_requests_reuse_the_only_worker_slot() {
+    let mut app = App::default();
+    app.permissive_cors();
+    app.sync_route("GET", "/tiles/:z/:x/:y", 0, 1, |r| {
+        assert_eq!(r.param("z"), Some("3"));
+        assert_eq!(r.param("x"), Some("2"));
+        assert_eq!(r.param("y"), Some("1"));
+        Response::new(200)
+            .header("content-encoding", "br")
+            .body(&b"tile"[..])
+            .into()
+    });
+    let out = wire(
+        &app,
+        &"GET /tiles/3/2/1 HTTP/1.1\r\nHost: example\r\nAccept-Encoding: br\r\n\r\n".repeat(16),
+    );
+    assert_eq!(out.matches("HTTP/1.1 200").count(), 16);
+    assert_eq!(out.matches("access-control-allow-origin: *").count(), 16);
+    assert_eq!(out.matches("content-encoding: br").count(), 16);
+}

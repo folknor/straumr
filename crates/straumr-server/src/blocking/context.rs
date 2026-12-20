@@ -40,6 +40,12 @@ impl<'a> Context<'a> {
         self.driver.id()
     }
 
+    /// What the TLS handshake settled, or nothing on a plain connection.
+    #[cfg(feature = "tls")]
+    pub fn tls(&self) -> Option<&crate::tls::Info> {
+        self.driver.tls.map(secure::Session::info)
+    }
+
     /// Remaining connection and shutdown budget, or MAX when unbounded.
     pub fn remaining(&self) -> Duration {
         self.driver.remaining().unwrap_or_default()
@@ -63,8 +69,7 @@ impl<'a> Context<'a> {
     pub fn check(&self) -> Result<(), Cancelled> {
         self.live()?;
         if self.monitor {
-            let socket = self.driver.slot.expect("TCP monitor").socket();
-            let result = probe(socket, &self.driver.discarded);
+            let result = self.driver.probe();
             // A shutdown waking the probe is local cancellation, not peer EOF.
             self.live()?;
             result.map_err(|e| self.cancel(e.kind()))?;
@@ -109,6 +114,17 @@ impl<'a> Context<'a> {
 impl From<Cancelled> for io::Error {
     fn from(reason: Cancelled) -> Self {
         reason.0.into()
+    }
+}
+
+impl Driver<'_> {
+    fn probe(&self) -> io::Result<()> {
+        #[cfg(feature = "tls")]
+        if let Some(session) = self.tls {
+            let budget = self.remaining()?.min(self.config.write_timeout);
+            return session.probe(budget, &self.discarded);
+        }
+        probe(self.slot.expect("TCP monitor").socket(), &self.discarded)
     }
 }
 

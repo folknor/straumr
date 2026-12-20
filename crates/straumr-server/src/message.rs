@@ -203,6 +203,31 @@ pub struct Response {
 }
 
 impl Response {
+    #[cfg(feature = "web")]
+    pub(crate) fn permissive_origin(mut self) -> Self {
+        // A proxied reply may already have its own policy. Multiple origins
+        // in the final response are not accepted by browsers.
+        let omit = [
+            "access-control-allow-origin",
+            "access-control-expose-headers",
+            "access-control-allow-credentials",
+        ];
+        if omit.iter().any(|name| self.header_value(name).is_some()) {
+            self.fields = self
+                .fields
+                .split_inclusive(|b| *b == b'\n')
+                .filter(|line| {
+                    let key = line.split(|b| *b == b':').next().unwrap_or_default();
+                    !omit.iter().any(|s| key.eq_ignore_ascii_case(s.as_bytes()))
+                })
+                .flatten()
+                .copied()
+                .collect();
+        }
+        self.header("access-control-allow-origin", "*")
+            .header("access-control-expose-headers", "*")
+    }
+
     /// A response with this status, no extra headers, and an empty body.
     ///
     /// The status is validated when the response is written (`100..=599`,

@@ -1,0 +1,196 @@
+use super::{Reader, Reply, coding::score};
+use crate::{RequestHead, Response, Version, message::OutBody};
+use futures_lite::{AsyncRead, io::Cursor};
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll, ready},
+};
+mod crc;
+mod encoder;
+mod huffman;
+mod progress;
+use progress::{Progress, Status};
+
+enum Codec {
+    Gzip(Box<encoder::Deflater>, crc::Crc32),
+    Zstd(Box<mzstd::EncoderSessionOwned>),
+}
+struct Encoded {
+    source: Reader,
+    codec: Codec,
+    left: Option<u64>,
+    output: Cursor<Vec<u8>>,
+    done: bool,
+}
+impl Encoded {
+    fn push(&mut self, mut data: &[u8]) -> io::Result<()> {
+        let end = data.is_empty();
+        if let Some(n) = &mut self.left {
+            *n = n
+                .checked_sub(data.len() as u64)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            if end && *n != 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        self.output.set_position(0);
+        let out = self.output.get_mut();
+        out.clear();
+        let mut block = [0; 16384];
+        loop {
+            let (used, made, more) = match &mut self.codec {
+                Codec::Gzip(enc, crc) => {
+                    let flush = if end {
+                        encoder::Flush::Finish
+                    } else {
+                        encoder::Flush::None
+                    };
+                    let p = enc.compress(data, &mut block, flush)?;
+                    crc.update(&data[..p.consumed]);
+                    (p.consumed, p.produced, p.status == Status::NeedsOutput)
+                }
+                Codec::Zstd(enc) => {
+                    let op = if end {
+                        mzstd::Operation::End
+                    } else {
+                        mzstd::Operation::Continue
+                    };
+                    let p = enc
+                        .process(data, &mut block, op)
+                        .map_err(io::Error::other)?;
+                    (
+                        p.consumed,
+                        p.produced,
+                        p.status == mzstd::EncoderStatus::NeedsOutput,
+                    )
+                }
+            };
+            out.extend_from_slice(&block[..made]);
+            data = &data[used..];
+            if !more && data.is_empty() {
+                break;
+            }
+            if made == 0 && used == 0 {
+                return Err(io::Error::other("stalled encoder"));
+            }
+        }
+        if end && let Codec::Gzip(_, crc) = &self.codec {
+            out.extend_from_slice(&crc.finish().to_le_bytes());
+            out.extend_from_slice(&(crc.len() as u32).to_le_bytes());
+        }
+        self.done = end;
+        Ok(())
+    }
+}
+impl AsyncRead for Encoded {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        b: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        loop {
+            let n = ready!(Pin::new(&mut self.output).poll_read(cx, b))?;
+            if n > 0 || self.done || b.is_empty() {
+                return Poll::Ready(Ok(n));
+            }
+            let mut input = [0; 16384];
+            let n = ready!(Pin::new(&mut self.source).poll_read(cx, &mut input))?;
+            self.push(&input[..n])?;
+            if self.output.get_ref().is_empty() && !self.done {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+        }
+    }
+}
+impl Reply {
+    /// Negotiate compression for a finite public representation. Encoders buffer
+    /// input, so leave live subscriptions uncompressed. Do not enable for
+    /// replies mixing secrets with reflected input. Caller-provided validators
+    /// and integrity fields describe the original bytes, so skip those replies.
+    pub fn compress(mut self, h: &RequestHead<'_>) -> Self {
+        let r = &self.response;
+        if r.status() != 200 || r.header_value("content-encoding").is_some() {
+            return self;
+        }
+        let allowed = h.version() == Version::Http11
+            && [
+                "etag",
+                "content-range",
+                "digest",
+                "content-digest",
+                "content-md5",
+            ]
+            .iter()
+            .all(|k| r.header_value(k).is_none())
+            && !r.header_value("content-type").is_some_and(|s| {
+                s.split(|&b| b == b';')
+                    .next()
+                    .unwrap()
+                    .trim_ascii()
+                    .eq_ignore_ascii_case(b"text/event-stream")
+            })
+            && !r.fields().split(|&b| b == b'\n').any(|line| {
+                let Some(i) = line.iter().position(|&b| b == b':') else {
+                    return false;
+                };
+                line[..i].eq_ignore_ascii_case(b"cache-control")
+                    && line[i + 1..]
+                        .split(|&b| b == b',')
+                        .any(|s| s.trim_ascii().eq_ignore_ascii_case(b"no-transform"))
+            });
+        self.response = self.response.header("vary", "Accept-Encoding");
+        let identity = score(h, "identity");
+        let gzip = score(h, "gzip");
+        let zstd = score(h, "zstd");
+        if !allowed || gzip.max(zstd) < identity || gzip.max(zstd) == 0 {
+            return if identity == 0 {
+                Response::new(406).header("vary", "Accept-Encoding").into()
+            } else {
+                self
+            };
+        }
+        let (name, codec, prefix) = if zstd >= gzip {
+            let cfg =
+                mzstd::EncoderConfig::default().with_level(mzstd::Level::try_from(1).unwrap());
+            let Ok(enc) = mzstd::Compressor::new(cfg) else {
+                return Response::new(500).into();
+            };
+            (
+                "zstd",
+                Codec::Zstd(Box::new(enc.into_session(Default::default()))),
+                vec![],
+            )
+        } else {
+            (
+                "gzip",
+                Codec::Gzip(Box::new(encoder::Deflater::fast()), crc::Crc32::new()),
+                vec![31, 139, 8, 0, 0, 0, 0, 0, 4, 255],
+            )
+        };
+        let original = std::mem::replace(&mut self.response.body, OutBody::Chunked);
+        let left = match original {
+            OutBody::Full(bytes) => {
+                self.source = Some(Box::new(Cursor::new(bytes)));
+                None
+            }
+            OutBody::Length(n) => Some(n),
+            OutBody::Chunked => None,
+        };
+        let Some(source) = self.source else {
+            return Response::new(500).into();
+        };
+        Reply::stream(
+            self.response.header("content-encoding", name),
+            None,
+            Encoded {
+                source,
+                codec,
+                left,
+                output: Cursor::new(prefix),
+                done: false,
+            },
+        )
+    }
+}

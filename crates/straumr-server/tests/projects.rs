@@ -1,0 +1,173 @@
+//! Combinations used by the HTTP services, over local transports.
+#![cfg(all(feature = "tokio", feature = "json", feature = "form"))]
+
+use straumr_server::{
+    Response,
+    web::{runtime::Server, *},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+};
+
+#[tokio::test(flavor = "current_thread")]
+async fn shared_receiver_on_two_listeners() {
+    let mut app = App::default();
+    app.request_timeout(std::time::Duration::from_secs(5));
+    app.layer(|req, next| async move {
+        assert!(matches!(req.info.peer,Peer::Tcp(addr) if addr.ip().is_loopback()));
+        assert_ne!(req.info.id, 0);
+        assert_eq!(headers::bearer(&req.head.view()), Some("test"));
+        next.run(req).await
+    });
+    app.route("POST", "/v1/events", 1 << 20, |req| async move {
+        let event = req.body.json::<serde_json::Value>(1 << 20).await.unwrap();
+        Reply::json(200, &event).unwrap()
+    });
+    let first = Server::new(app);
+    let mut second = Server::new(App::default());
+    second.app = first.app.clone();
+    let mut servers = Vec::new();
+    for server in [first, second] {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel();
+        servers.push((
+            addr,
+            tx,
+            tokio::spawn(server.tcp(l, async { rx.await.unwrap() })),
+        ));
+    }
+    for (addr, stop, running) in servers {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"POST /v1/events HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 7\r\n\r\n{\"n\":7}").await.unwrap();
+        let mut text = String::new();
+        s.read_to_string(&mut text).await.unwrap();
+        assert!(text.starts_with("HTTP/1.1 200") && text.ends_with(r#"{"n":7}"#));
+        stop.send(()).unwrap();
+        running.await.unwrap().unwrap();
+    }
+}
+
+#[cfg(all(feature = "files", unix))]
+#[tokio::test(flavor = "current_thread")]
+async fn portal_over_unix() {
+    let mut app = App::default();
+    app.route("POST", "/api/login", 128, |req| async move {
+        let fields = req
+            .body
+            .form::<std::collections::HashMap<String, String>>(128)
+            .await
+            .unwrap();
+        assert_eq!(fields["name"], "Portal User");
+        Response::new(204)
+            .header(
+                "set-cookie",
+                headers::session("sid", "example", true, None).unwrap(),
+            )
+            .into()
+    });
+    app.route("GET", "/assets/*path", 0, |req| async move {
+        assert_eq!(headers::cookie(&req.head.view(), "sid"), Some("example"));
+        assert_eq!(req.param("path"), Some("index.html"));
+        files::embedded(
+            &req.head.view(),
+            "text/html",
+            &[files::Asset {
+                data: b"<p>hello</p>",
+                encoding: "identity",
+                etag: "\"page\"",
+            }],
+        )
+    });
+    app.route("GET", "/api/events", 0, |_| async {
+        let (mut tx, reply) = runtime::sse();
+        tx.write_all(headers::event(Some("1"), None, "ready").unwrap().as_bytes())
+            .await
+            .unwrap();
+        reply
+    });
+    let path = format!("portal-flow-{}.sock", std::process::id());
+    let listener = runtime::Local::bind(&path).unwrap();
+    let (stop, rx) = oneshot::channel();
+    let task = tokio::spawn(listener.serve(Server::new(app), async { rx.await.unwrap() }));
+    let mut peer = tokio::net::UnixStream::connect(&path).await.unwrap();
+    peer.write_all(concat!(
+        "POST /api/login HTTP/1.1\r\nHost: local\r\nContent-Length: 16\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\nname=Portal+User",
+        "GET /assets/index.html HTTP/1.1\r\nHost: local\r\nCookie: sid=example\r\nRange: bytes=3-7\r\n\r\n",
+        "GET /api/events HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n"
+    ).as_bytes()).await.unwrap();
+    let mut out = String::new();
+    peer.read_to_string(&mut out).await.unwrap();
+    assert!(out.starts_with("HTTP/1.1 204"));
+    assert!(out.contains("set-cookie: sid=example; Path=/; HttpOnly; SameSite=Lax; Secure"));
+    assert!(out.contains("HTTP/1.1 206") && out.contains("\r\n\r\nhelloHTTP/1.1 200"));
+    assert!(out.ends_with("id: 1\ndata: ready\n\n\r\n0\r\n\r\n"));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[cfg(feature = "multipart")]
+#[tokio::test(flavor = "current_thread")]
+async fn gateway_upload_sizes() {
+    use multipart::{Event, Multipart};
+    const FILE: usize = 50 << 20;
+    const JSON: usize = 70 << 20;
+    const PRE: &str =
+        "--file\r\nContent-Disposition: form-data; name=doc; filename=invoice.pdf\r\n\r\n";
+    const END: &str = "\r\n--file--\r\n";
+    let mut app = App::default();
+    app.route("POST", "/documents", 52 << 20, |req| async move {
+        let mut upload = Multipart::new(req, multipart::Limits::default()).unwrap();
+        let mut n = 0;
+        let mut count = 0;
+        while let Some(event) = upload.next().await.unwrap() {
+            match event {
+                Event::Start { name, filename, .. } => {
+                    assert_eq!(name, "doc");
+                    assert_eq!(filename.as_deref(), Some("invoice.pdf"));
+                }
+                Event::Data(chunk) => n += chunk.len(),
+                Event::End => count += 1,
+            }
+        }
+        assert_eq!((n, count), (FILE, 1));
+        Response::new(204).into()
+    });
+    app.route("POST", "/sync", JSON as u64, |req| async move {
+        let value = req.body.json::<serde_json::Value>(JSON).await.unwrap();
+        assert_eq!(value["ok"], true);
+        Response::new(204).close().into()
+    });
+    let (mut peer, s) = tokio::io::duplex(64 << 10);
+    let send = async {
+        for (path, ty, prefix, n, suffix) in [
+            (
+                "documents",
+                "multipart/form-data; boundary=file",
+                PRE,
+                FILE,
+                END,
+            ),
+            ("sync", "application/json", "", JSON - 11, r#"{"ok":true}"#),
+        ] {
+            let len = prefix.len() + n + suffix.len();
+            peer.write_all(format!("POST /{path} HTTP/1.1\r\nHost: gateway\r\nContent-Type: {ty}\r\nContent-Length: {len}\r\n\r\n{prefix}").as_bytes()).await.unwrap();
+            let data = vec![b' '; 32768];
+            for _ in 0..n / data.len() {
+                peer.write_all(&data).await.unwrap()
+            }
+            peer.write_all(&data[..n % data.len()]).await.unwrap();
+            peer.write_all(suffix.as_bytes()).await.unwrap();
+        }
+        let mut replies = String::new();
+        peer.read_to_string(&mut replies).await.unwrap();
+        assert_eq!(replies.matches("HTTP/1.1 204").count(), 2, "{replies}");
+    };
+    let (result, ()) = tokio::join!(
+        runtime::serve_connection(s, &app, Config::default(), ContextInfo::default()),
+        send
+    );
+    result.unwrap();
+}

@@ -13,6 +13,8 @@ use std::sync::{
 pub enum Phase {
     Setup,
     Spawn,
+    /// TLS only.
+    Handshake,
     Head,
     Handler,
     Continue,
@@ -57,6 +59,7 @@ struct Registry {
 struct Entry {
     socket: Arc<TcpStream>,
     reading_head: bool,
+    tls: bool,
 }
 
 #[derive(Default)]
@@ -96,10 +99,22 @@ impl ShutdownHandle {
         state.forced = force;
         for entry in state.active.values() {
             if force || entry.reading_head {
-                let _ = entry.socket.shutdown(Shutdown::Both);
+                // Wake a TLS reader but let it send close_notify. Windows does
+                // not promise to wake a read on a half shutdown.
+                let how = if entry.tls && !force && !cfg!(windows) {
+                    Shutdown::Read
+                } else {
+                    Shutdown::Both
+                };
+                let _ = entry.socket.shutdown(how);
             }
         }
         self.0.changed.notify_all();
+    }
+
+    #[cfg(feature = "tls")]
+    pub(crate) fn stopping(&self) -> bool {
+        self.lock().stopped.is_some()
     }
 
     pub fn active(&self) -> usize {
@@ -164,16 +179,20 @@ pub(super) struct Slot {
     pub id: u64,
     events: Events,
     socket: Option<Arc<TcpStream>>,
-    phase: Cell<Phase>,
+    pub phase: Cell<Phase>,
 }
 
 impl Slot {
-    fn stop(&self) -> &ShutdownHandle {
+    pub(super) fn stop(&self) -> &ShutdownHandle {
         &self.events.stop
     }
 
     pub fn socket(&self) -> &TcpStream {
         self.socket.as_deref().expect("registered socket")
+    }
+    #[cfg(feature = "tls")]
+    pub fn shared_socket(&self) -> Arc<TcpStream> {
+        self.socket.clone().expect("registered socket")
     }
     pub fn phase(&self, phase: Phase) {
         self.phase.set(phase);
@@ -241,6 +260,8 @@ pub struct Server {
     listener: TcpListener,
     config: Config,
     events: Events,
+    #[cfg(feature = "tls")]
+    tls: Option<crate::tls::Acceptor>,
 }
 
 impl Server {
@@ -257,6 +278,8 @@ impl Server {
                 stop: ShutdownHandle::default(),
                 tx: None,
             },
+            #[cfg(feature = "tls")]
+            tls: None,
         })
     }
 
@@ -273,6 +296,16 @@ impl Server {
     #[must_use]
     pub fn with_events(mut self, tx: mpsc::SyncSender<ListenerEvent>) -> Self {
         self.events.tx = Some(tx);
+        self
+    }
+
+    /// Serve HTTPS. The handshake takes an admission slot and runs on the
+    /// connection's thread within [`Config::handshake_timeout`]. Keep a clone
+    /// of the acceptor to swap its certificate later.
+    #[cfg(feature = "tls")]
+    #[must_use]
+    pub fn with_tls(mut self, acceptor: crate::tls::Acceptor) -> Self {
+        self.tls = Some(acceptor);
         self
     }
 
@@ -298,8 +331,14 @@ impl Server {
         let stop = self.shutdown_handle();
         let _guard = Guard(stop.clone());
         let config = self.config;
+        #[cfg(feature = "tls")]
+        let tls = self.tls.clone();
         let result = self.accept(move |slot, start| {
             let driver = Driver::new(config, start, Some(slot), &Instant::now);
+            #[cfg(feature = "tls")]
+            if let Some(acceptor) = &tls {
+                return driver.secure(acceptor, &handler);
+            }
             let result = driver.drive(&mut slot.socket(), &handler);
             if let Err(error) = result {
                 driver.failure(slot.phase.get(), error);
@@ -313,10 +352,18 @@ impl Server {
         result.map(|()| survivors)
     }
 
+    fn encrypted(&self) -> bool {
+        #[cfg(feature = "tls")]
+        return self.tls.is_some();
+        #[cfg(not(feature = "tls"))]
+        false
+    }
+
     fn accept(&self, run: impl Fn(&Slot, Instant) + Send + Sync + 'static) -> io::Result<()> {
         let run = Arc::new(run);
         let stop = &self.events.stop;
         let mut id = 0u64;
+        let tls = self.encrypted();
         let mut retrying = false;
         while stop.lock().stopped.is_none() {
             let (stream, peer) = match self.listener.accept() {
@@ -359,6 +406,7 @@ impl Server {
                     Entry {
                         socket: socket.clone(),
                         reading_head: true,
+                        tls,
                     },
                 );
             }
@@ -401,7 +449,7 @@ impl Server {
     }
 }
 
-fn retryable_accept(error: &io::Error) -> bool {
+pub(crate) fn retryable_accept(error: &io::Error) -> bool {
     use io::ErrorKind::*;
     if matches!(
         error.kind(),

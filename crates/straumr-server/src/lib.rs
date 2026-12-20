@@ -1,4 +1,4 @@
-//! HTTP/1.1 server with a sans-IO engine and a blocking driver.
+//! HTTP/1.1 server with a sans-IO engine and optional streaming handlers.
 //!
 //! Feed bytes to [`ServerConn`] to drive HTTP without transport I/O. With
 //! [`blocking::Server`], the handler receives each validated head and decides
@@ -26,6 +26,11 @@
 //! })?;
 //! # Ok::<(), std::io::Error>(())
 //! ```
+//!
+//! Enable `web` for streaming routes, middleware and in-process dispatch.
+//! Add `tokio` for async listeners and graceful shutdown. The `files`,
+//! `compression`, `multipart`, `json` and `form` features extend the application
+//! layer independently. With `tls`, both listeners serve HTTPS. The loopback test server requires only `stub`.
 #![forbid(unsafe_code)]
 extern crate alloc;
 
@@ -92,3 +97,10 @@ const _: () = {
     assert::<blocking::Config>();
     assert::<blocking::ShutdownHandle>();
 };
+
+#[cfg(feature = "stub")]
+pub mod stub;
+#[cfg(feature = "tls")]
+pub mod tls;
+#[cfg(feature = "web")]
+pub mod web;

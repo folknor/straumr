@@ -1,0 +1,337 @@
+//! Representation selection for GET and HEAD. Disk trees must be maintained
+//! by a trusted publisher. Replace files atomically and refresh precompressed
+//! siblings together. Disk access is blocking, use a sync route or offload.
+use super::{Reply, coding::score, headers::unique};
+use crate::{RequestHead, Response};
+use std::time::SystemTime;
+#[cfg(unix)]
+use std::{
+    io::{self, Read, Seek},
+    time::UNIX_EPOCH,
+};
+
+struct Meta<'a> {
+    len: u64,
+    tag: String,
+    modified: Option<SystemTime>,
+    encoding: &'a str,
+    mime: &'a str,
+}
+fn number(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(s.bytes().fold(0u64, |n, b| {
+        n.saturating_mul(10).saturating_add(u64::from(b - b'0'))
+    }))
+}
+fn range(value: &str, len: u64) -> Option<Result<(u64, u64), ()>> {
+    let (unit, span) = value.split_once('=')?;
+    if !unit.eq_ignore_ascii_case("bytes") || span.contains(',') {
+        return None;
+    }
+    let (a, b) = span.trim_ascii().split_once('-')?;
+    let last = len.saturating_sub(1);
+    let (start, end) = if a.is_empty() {
+        (len.saturating_sub(number(b)?), last)
+    } else {
+        let n = number(a)?;
+        let m = if b.is_empty() {
+            last
+        } else {
+            let m = number(b)?;
+            if m < n {
+                return None;
+            }
+            m.min(last)
+        };
+        (n, m)
+    };
+    Some(if start >= len {
+        Err(())
+    } else {
+        Ok((start, end - start + 1))
+    })
+}
+fn weak(s: &str) -> &str {
+    s.strip_prefix("W/").unwrap_or(s)
+}
+fn tags(h: &RequestHead<'_>, field: &str, tag: &str, strong: bool) -> bool {
+    h.header_all(field).any(|line| {
+        let Ok(s) = std::str::from_utf8(line) else {
+            return false;
+        };
+        if s == "*" {
+            return true;
+        }
+        let mut quoted = false;
+        s.split(|c| {
+            if c == '"' {
+                quoted = !quoted
+            }
+            c == ',' && !quoted
+        })
+        .any(|v| {
+            let v = v.trim_ascii();
+            if strong {
+                !tag.starts_with("W/") && v == tag
+            } else {
+                weak(v) == weak(tag)
+            }
+        })
+    })
+}
+impl Meta<'_> {
+    fn plan(&self, h: &RequestHead<'_>) -> (Response, Option<(u64, u64)>) {
+        let modified = self.modified.map(httpdate::fmt_http_date);
+        let date = |name: &str| {
+            unique(h, name)
+                .ok()
+                .flatten()
+                .and_then(|v| httpdate::parse_http_date(v).ok())
+        };
+        let m = modified
+            .as_ref()
+            .and_then(|s| httpdate::parse_http_date(s).ok());
+        let response = |code| {
+            let mut r = Response::new(code)
+                .header("vary", "Accept-Encoding")
+                .header("etag", &self.tag);
+            if let Some(d) = &modified {
+                r = r.header("last-modified", d)
+            }
+            r
+        };
+        if !matches!(h.method_str(), "GET" | "HEAD") {
+            return (Response::new(405).header("allow", "GET, HEAD"), None);
+        }
+        let precondition_failed = if h.header("if-match").is_some() {
+            !tags(h, "if-match", &self.tag, true)
+        } else {
+            m.zip(date("if-unmodified-since"))
+                .is_some_and(|(a, b)| a > b)
+        };
+        if precondition_failed {
+            return (response(412), None);
+        }
+        let not_modified = if h.header("if-none-match").is_some() {
+            tags(h, "if-none-match", &self.tag, false)
+        } else {
+            m.zip(date("if-modified-since"))
+                .is_some_and(|(a, b)| a <= b)
+        };
+        if not_modified {
+            return (response(304), None);
+        }
+        let valid = match unique(h, "if-range") {
+            Ok(None) => true,
+            Ok(Some(v)) => {
+                // Disk mtimes can repeat within a second or be preserved
+                // across replacements. Never use one to splice two versions.
+                !self.tag.starts_with("W/") && v == self.tag
+            }
+            Err(_) => false,
+        };
+        let selected = if valid && h.method_str() == "GET" {
+            unique(h, "range")
+                .ok()
+                .flatten()
+                .and_then(|v| range(v, self.len))
+        } else {
+            None
+        };
+        let (mut r, start, count) = match selected {
+            None => (response(200), 0, self.len),
+            Some(Err(())) => {
+                return (
+                    response(416).header("content-range", format!("bytes */{}", self.len)),
+                    None,
+                );
+            }
+            Some(Ok((s, n))) => (
+                response(206).header(
+                    "content-range",
+                    format!("bytes {s}-{}/{}", s + n - 1, self.len),
+                ),
+                s,
+                n,
+            ),
+        };
+        if self.encoding != "identity" {
+            r = r.header("content-encoding", self.encoding)
+        }
+        (
+            r.header("accept-ranges", "bytes")
+                .header("content-type", self.mime),
+            Some((start, count)),
+        )
+    }
+}
+/// Supply a distinct, quoted strong entity tag for each immutable variant.
+/// Supported codings include identity, gzip, br and zstd.
+pub struct Asset {
+    pub data: &'static [u8],
+    pub encoding: &'static str,
+    pub etag: &'static str,
+}
+fn unavailable() -> Reply {
+    Response::new(406).header("vary", "Accept-Encoding").into()
+}
+pub fn embedded(h: &RequestHead<'_>, mime: &str, variants: &[Asset]) -> Reply {
+    let Some(asset) = variants
+        .iter()
+        .filter(|a| score(h, a.encoding) > 0)
+        .max_by_key(|a| score(h, a.encoding))
+    else {
+        return unavailable();
+    };
+    let meta = Meta {
+        len: asset.data.len() as u64,
+        tag: asset.etag.into(),
+        modified: None,
+        encoding: asset.encoding,
+        mime,
+    };
+    let (r, span) = meta.plan(h);
+    match span {
+        None => r.into(),
+        Some((s, n)) => r.body(&asset.data[s as usize..(s + n) as usize]).into(),
+    }
+}
+
+#[cfg(unix)]
+mod disk {
+    use super::*;
+    use rustix::fs::{Mode, OFlags, openat};
+    use std::{fs::File, os::unix::fs::MetadataExt, path::Path};
+    // Segment policy adapted from web-net under MIT, see NOTICE.
+    /// Windows device names, refused everywhere so a site behaves the same on
+    /// every system.
+    fn is_device_name(seg: &str) -> bool {
+        // Windows ignores spaces before the extension (`CON .txt`) and takes
+        // superscript digits as port numbers (`COM¹`).
+        let stem = seg
+            .split('.')
+            .next()
+            .unwrap_or(seg)
+            .trim_end()
+            .to_ascii_uppercase();
+        if matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) {
+            return true;
+        }
+        let Some(port) = stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+        else {
+            return false;
+        };
+        let mut chars = port.chars();
+        matches!(
+            (chars.next(), chars.next()),
+            (Some('0'..='9' | '¹' | '²' | '³'), None)
+        )
+    }
+
+    /// Whether a decoded segment may name a file.
+    fn safe_segment(seg: &str) -> bool {
+        !seg.is_empty()
+            && !seg.starts_with('.')
+            && !seg.contains([':', '\\', '/', '\0'])
+            && !seg.ends_with(['.', ' '])
+            && !is_device_name(seg)
+    }
+    fn segment(s: &str) -> Option<String> {
+        let s = crate::web::decode_component(s)?;
+        (safe_segment(&s) && !s.chars().any(char::is_control)).then_some(s)
+    }
+    pub struct Directory(File);
+    impl Directory {
+        pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
+            let dir = File::open(root)?;
+            if !dir.metadata()?.is_dir() {
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+            Ok(Self(dir))
+        }
+        /// Pass the raw, percent-encoded tail under the mount, without a leading slash.
+        pub fn serve(&self, h: &RequestHead<'_>, raw: &str, mime: &str) -> Reply {
+            self.find(h, raw, mime)
+                .unwrap_or_else(|| Response::new(404).into())
+        }
+        fn find(&self, h: &RequestHead<'_>, raw: &str, mime: &str) -> Option<Reply> {
+            let mut parent = self.0.try_clone().ok()?;
+            let mut parts = raw.split('/');
+            let name = segment(parts.next_back()?)?;
+            let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+            for part in parts {
+                parent = File::from(
+                    openat(
+                        &parent,
+                        segment(part)?,
+                        flags | OFlags::DIRECTORY,
+                        Mode::empty(),
+                    )
+                    .ok()?,
+                )
+            }
+            let open = |ext: &str| {
+                let file =
+                    File::from(openat(&parent, format!("{name}{ext}"), flags, Mode::empty()).ok()?);
+                let meta = file.metadata().ok()?;
+                meta.is_file().then_some((file, meta))
+            };
+            let (mut file, mut meta) = open("")?;
+            let original = meta.modified().ok();
+            let mut coding = "identity";
+            let mut best = score(h, coding);
+            for (enc, ext) in [("gzip", ".gz"), ("br", ".br"), ("zstd", ".zst")] {
+                let q = score(h, enc);
+                if q > 0
+                    && q >= best
+                    && let Some((candidate, m)) = open(ext)
+                    && m.modified().ok().zip(original).is_some_and(|(a, b)| a >= b)
+                {
+                    file = candidate;
+                    meta = m;
+                    coding = enc;
+                    best = q
+                }
+            }
+            if best == 0 {
+                return Some(unavailable());
+            }
+            let modified = meta.modified().ok().filter(|t| {
+                t.duration_since(UNIX_EPOCH)
+                    .is_ok_and(|d| d.as_secs() < 253402300800)
+            });
+            let tag = format!(
+                "W/\"{coding}-{}-{}-{}-{}-{}\"",
+                meta.dev(),
+                meta.ino(),
+                meta.len(),
+                meta.mtime(),
+                meta.mtime_nsec()
+            );
+            let (r, span) = Meta {
+                len: meta.len(),
+                tag,
+                modified,
+                encoding: coding,
+                mime,
+            }
+            .plan(h);
+            Some(match span {
+                None => r.into(),
+                Some((s, n)) => {
+                    file.seek(io::SeekFrom::Start(s)).ok()?;
+                    Reply::reader(r, Some(n), file.take(n))
+                }
+            })
+        }
+    }
+}
+#[cfg(unix)]
+pub use disk::Directory;

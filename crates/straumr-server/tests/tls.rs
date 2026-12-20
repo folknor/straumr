@@ -1,0 +1,696 @@
+//! HTTPS over both listeners, against our own client, OpenSSL and Node.
+#![cfg(all(feature = "tls", feature = "tokio"))]
+use std::{
+    io::{self, ErrorKind, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    process::{Command, Stdio},
+    sync::mpsc,
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use straumr_server::{
+    Response,
+    blocking::{self, BodyError, ConnectionPolicy, Decision, ListenerEvent, Phase},
+    tls::{Acceptor, Identity, Info},
+    web::{self, App, ContextInfo, Reply, runtime},
+};
+use straumr_tls::{
+    TlsStream,
+    tls::{
+        ClientAuth, Config, ConfigBuilder, Connection,
+        ProtocolVersion::{TLSv1_2, TLSv1_3},
+        RootCertStore, SigningKey,
+    },
+};
+use straumr_ws::ServerHandshake;
+
+const TIME: Duration = Duration::from_secs(5);
+const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+const LAST: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+type Answer = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
+type Finish =
+    fn(Result<Vec<u8>, BodyError>, &blocking::Context<'_>) -> Result<Response, blocking::Cancelled>;
+type ContextAnswer = Decision<Finish>;
+
+fn identity() -> Identity {
+    Identity::self_signed(&["localhost", "::1"]).unwrap()
+}
+
+fn describe(info: Option<&Info>) -> String {
+    let info = info.expect("TLS info");
+    format!(
+        "sni={} alpn={} certs={} {:?}",
+        info.server_name.as_deref().unwrap_or("-"),
+        String::from_utf8_lossy(info.alpn.as_deref().unwrap_or(b"-")),
+        info.client_certificates.len(),
+        info.version.unwrap(),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Blocking,
+    Tokio,
+}
+const BOTH: [Kind; 2] = [Kind::Blocking, Kind::Tokio];
+
+struct Running {
+    addr: SocketAddr,
+    stop: Box<dyn Fn()>,
+    join: JoinHandle<()>,
+}
+impl Running {
+    /// Stop and require a prompt end.
+    fn finish(self) {
+        (self.stop)();
+        self.ended();
+    }
+    fn ended(self) {
+        let start = Instant::now();
+        while !self.join.is_finished() {
+            assert!(start.elapsed() < Duration::from_secs(2), "slow shutdown");
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.join.join().unwrap();
+    }
+}
+
+fn app() -> App {
+    let mut app = App::default();
+    app.route("GET", "/", 0, |req| async move {
+        Response::text(200, &describe(req.info.tls.as_deref())).into()
+    });
+    app.route("GET", "/broken", 0, |_| async {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("lost the source"))
+            }
+        }
+        Reply::reader(
+            Response::new(200),
+            Some(9),
+            Read::chain(&b"part"[..], Broken),
+        )
+    });
+    app.route("GET", "/ws", 0, |req| async move {
+        let h = req.head.view();
+        let accepted = ServerHandshake::from_request(h.method_str(), h.target(), h.headers());
+        let reply = Response::switching_protocols("websocket").header(
+            "sec-websocket-accept",
+            accepted.unwrap().accept_key().as_bytes(),
+        );
+        Reply::upgrade(reply, ())
+    });
+    app
+}
+
+fn start(kind: Kind, acceptor: Acceptor, handshake: Duration, connections: usize) -> Running {
+    match kind {
+        Kind::Blocking => {
+            let config = blocking::Config {
+                connection: ConnectionPolicy::KeepAlive,
+                handshake_timeout: handshake,
+                max_connections: connections,
+                ..blocking::Config::default()
+            };
+            let server = blocking::Server::bind("127.0.0.1:0", config)
+                .unwrap()
+                .with_tls(acceptor);
+            let addr = server.local_addr().unwrap();
+            let stop = server.shutdown_handle();
+            let join = thread::spawn(move || {
+                let left = server.serve_with_context(|_, ctx| -> ContextAnswer {
+                    Decision::Respond(Response::text(200, &describe(ctx.tls())))
+                });
+                assert_eq!(left.unwrap(), 0);
+            });
+            Running {
+                addr,
+                stop: Box::new(move || stop.shutdown()),
+                join,
+            }
+        }
+        Kind::Tokio => {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let (stop, mut stopped) = tokio::sync::watch::channel(false);
+            let mut server = runtime::Server::new(app());
+            server.handshake_timeout = handshake;
+            server.max_connections = connections;
+            let join = thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                        let stop = async {
+                            stopped.wait_for(|v| *v).await.unwrap();
+                        };
+                        server.tls_with(listener, acceptor, stop, echo).await
+                    })
+                    .unwrap();
+            });
+            Running {
+                addr,
+                stop: Box::new(move || {
+                    stop.send_replace(true);
+                }),
+                join,
+            }
+        }
+    }
+}
+
+async fn echo(up: web::Upgraded<straumr_server::tls::AsyncStream>) -> io::Result<()> {
+    assert!(up.info.tls.is_some());
+    let mut ws = straumr_ws::tokio::WebSocket::from_upgraded(
+        up.stream,
+        &up.leftover,
+        straumr_ws::Connection::server(),
+    );
+    let text = ws.recv().await.unwrap().unwrap();
+    ws.send(format!("echo {}", text.as_text().unwrap()).as_str())
+        .await
+        .unwrap();
+    ws.close(straumr_ws::CloseCode::NORMAL, "").await.unwrap();
+    ws.finish().await.unwrap();
+    Ok(())
+}
+
+fn trust(identity: &Identity) -> ConfigBuilder {
+    let mut roots = RootCertStore::new();
+    roots.add_pem(&identity.certificate_pem()).unwrap();
+    Config::builder()
+        .os_rng()
+        .roots(roots)
+        .server_name("localhost")
+}
+
+fn tcp(addr: SocketAddr) -> TcpStream {
+    let socket = TcpStream::connect(addr).unwrap();
+    socket.set_read_timeout(Some(TIME)).unwrap();
+    socket.set_write_timeout(Some(TIME)).unwrap();
+    socket
+}
+
+fn connect(addr: SocketAddr, config: ConfigBuilder) -> io::Result<TlsStream<TcpStream>> {
+    TlsStream::new(tcp(addr), Connection::client(&config.build()).unwrap())
+}
+
+/// One keep-alive exchange whose body ends in the negotiated version.
+fn ask(stream: &mut TlsStream<TcpStream>) -> String {
+    stream.write_all(GET).unwrap();
+    let mut out = String::new();
+    while !out.contains("TLSv1_") || !out.ends_with(['2', '3']) {
+        let mut buf = [0; 1024];
+        let n = stream.read(&mut buf).unwrap();
+        assert_ne!(n, 0, "{out}");
+        out.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+    }
+    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+    out
+}
+
+#[test]
+fn versions_names_alpn_and_clean_close() {
+    for kind in BOTH {
+        let id = identity();
+        let server = start(kind, Acceptor::new(id.clone()).unwrap(), TIME, 8);
+        for (version, alpn) in [(TLSv1_2, true), (TLSv1_3, true), (TLSv1_3, false)] {
+            let mut config = trust(&id).versions(version, version);
+            if alpn {
+                config = config.alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+            }
+            let mut s = connect(server.addr, config).unwrap();
+            let seen = if alpn { "http/1.1" } else { "-" };
+            let want = format!("sni=localhost alpn={seen} certs=0 {version:?}");
+            assert!(ask(&mut s).ends_with(&want));
+            assert!(ask(&mut s).ends_with(&want));
+            s.write_all(LAST).unwrap();
+            let mut rest = String::new();
+            s.read_to_string(&mut rest).unwrap();
+            assert!(s.connection().received_close_notify());
+            assert!(rest.ends_with(&want), "{rest}");
+        }
+        server.finish();
+    }
+}
+
+#[test]
+fn swap_affects_only_later_handshakes() {
+    for kind in BOTH {
+        let (old, new) = (identity(), identity());
+        let acceptor = Acceptor::new(old.clone()).unwrap();
+        let server = start(kind, acceptor.clone(), TIME, 8);
+        let mut open = connect(server.addr, trust(&old)).unwrap();
+        ask(&mut open);
+        acceptor.set_identity(new.clone()).unwrap();
+        ask(&mut open);
+        assert!(connect(server.addr, trust(&old)).is_err());
+        ask(&mut connect(server.addr, trust(&new)).unwrap());
+        server.finish();
+    }
+}
+
+#[test]
+fn stalled_dripping_and_garbage_handshakes() {
+    let budget = Duration::from_millis(1500);
+    for kind in BOTH {
+        let id = identity();
+        let server = start(kind, Acceptor::new(id.clone()).unwrap(), budget, 8);
+        let start = Instant::now();
+        let mut silent = tcp(server.addr);
+        let mut partial = tcp(server.addr);
+        partial.write_all(&[22, 3, 1, 1, 0, 1]).unwrap();
+        let mut dripping = tcp(server.addr);
+        let mut writer = dripping.try_clone().unwrap();
+        let drip = thread::spawn(move || {
+            for byte in [22, 3, 1, 1, 0, 1, 0, 0].into_iter().chain([0; 90]) {
+                if writer.write_all(&[byte]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        });
+        // Read as a record header, this announces 8 KiB that never come.
+        let mut plain = tcp(server.addr);
+        plain.write_all(GET).unwrap();
+        let mut garbage = tcp(server.addr);
+        let _ = garbage.write_all(&[b'G'; 20000]);
+        let mut reply = Vec::new();
+        let _ = garbage.read_to_end(&mut reply);
+        assert!(!reply.starts_with(b"HTTP"));
+        // All of them are still pending, and nobody else waits for that.
+        ask(&mut connect(server.addr, trust(&id)).unwrap());
+        assert!(start.elapsed() < budget, "{kind:?}");
+        for peer in [&mut silent, &mut partial, &mut plain, &mut dripping] {
+            let _ = peer.read(&mut [0; 64]);
+            assert!(start.elapsed() >= budget - Duration::from_millis(50));
+            assert!(
+                start.elapsed() < budget + Duration::from_millis(500),
+                "{kind:?}"
+            );
+        }
+        drip.join().unwrap();
+        server.finish();
+    }
+}
+
+#[test]
+fn handshakes_hold_an_admission_slot() {
+    let id = identity();
+    let server = start(Kind::Tokio, Acceptor::new(id.clone()).unwrap(), TIME, 1);
+    let stalled = tcp(server.addr);
+    thread::sleep(Duration::from_millis(50));
+    let waiting = {
+        let addr = server.addr;
+        let config = trust(&id);
+        thread::spawn(move || ask(&mut connect(addr, config).unwrap()))
+    };
+    thread::sleep(Duration::from_millis(150));
+    assert!(!waiting.is_finished());
+    drop(stalled);
+    waiting.join().unwrap();
+    server.finish();
+
+    let (tx, events) = mpsc::sync_channel(8);
+    let config = blocking::Config {
+        max_connections: 1,
+        handshake_timeout: Duration::from_millis(300),
+        ..blocking::Config::default()
+    };
+    let server = blocking::Server::bind("127.0.0.1:0", config)
+        .unwrap()
+        .with_tls(Acceptor::new(id.clone()).unwrap())
+        .with_events(tx);
+    let addr = server.local_addr().unwrap();
+    let stop = server.shutdown_handle();
+    let join = thread::spawn(move || {
+        server.serve(|_| -> Answer { Decision::Respond(Response::new(204)) })
+    });
+    let _stalled = tcp(addr);
+    while stop.active() == 0 {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(connect(addr, trust(&id)).is_err());
+    let rejected = events.recv_timeout(TIME).unwrap();
+    assert!(matches!(rejected, ListenerEvent::Rejected { .. }));
+    match events.recv_timeout(TIME).unwrap() {
+        ListenerEvent::Failure { phase, error, .. } => {
+            assert_eq!(phase, Phase::Handshake);
+            assert_eq!(error.kind(), ErrorKind::TimedOut);
+        }
+        other => panic!("{other:?}"),
+    }
+    stop.shutdown();
+    assert_eq!(join.join().unwrap().unwrap(), 0);
+}
+
+#[test]
+fn shutdown_ends_handshakes_and_says_goodbye_to_idle_peers() {
+    for kind in BOTH {
+        let id = identity();
+        let server = start(kind, Acceptor::new(id.clone()).unwrap(), TIME, 8);
+        let mut partial = tcp(server.addr);
+        partial.write_all(&[22, 3, 1, 1, 0, 1]).unwrap();
+        let mut idle = connect(server.addr, trust(&id)).unwrap();
+        ask(&mut idle);
+        let mut fresh = connect(server.addr, trust(&id)).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        (server.stop)();
+        for peer in [&mut idle, &mut fresh] {
+            assert_eq!(peer.read(&mut [0; 8]).unwrap(), 0, "{kind:?}");
+            assert!(peer.connection().received_close_notify());
+        }
+        server.ended();
+        let _ = partial.read(&mut [0; 8]);
+    }
+}
+
+#[test]
+fn abandoned_response_has_no_close_notify() {
+    let id = identity();
+    let server = start(Kind::Tokio, Acceptor::new(id.clone()).unwrap(), TIME, 8);
+    let mut s = connect(server.addr, trust(&id)).unwrap();
+    s.write_all(b"GET /broken HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut out = Vec::new();
+    let error = s.read_to_end(&mut out).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+    assert!(!s.connection().received_close_notify());
+    assert!(out.starts_with(b"HTTP/1.1 200"));
+    server.finish();
+}
+
+#[test]
+fn truncated_upload_and_disconnects() {
+    let id = identity();
+    let config = blocking::Config {
+        connection: ConnectionPolicy::CancelOnDisconnect,
+        ..blocking::Config::default()
+    };
+    let server = blocking::Server::bind("127.0.0.1:0", config)
+        .unwrap()
+        .with_tls(Acceptor::new(id.clone()).unwrap());
+    let addr = server.local_addr().unwrap();
+    let stop = server.shutdown_handle();
+    let (tx, seen) = mpsc::channel();
+    let join = thread::spawn(move || {
+        server.serve_with_context(move |_, _| {
+            let tx = tx.clone();
+            Decision::ReadBody(
+                move |body: Result<Vec<u8>, BodyError>, ctx: &blocking::Context<'_>| {
+                    let bytes = match body {
+                        Err(BodyError::Io(e)) => {
+                            tx.send(format!("{:?}", e.kind())).unwrap();
+                            return Ok(Response::new(400));
+                        }
+                        body => body.unwrap(),
+                    };
+                    tx.send("started".into()).unwrap();
+                    let (_hold, rx) = mpsc::channel::<()>();
+                    let end = Instant::now() + Duration::from_millis(300);
+                    let result = ctx.wait(&rx, end);
+                    tx.send(format!("waited {}", result.is_ok())).unwrap();
+                    result?;
+                    Ok(Response::new(200).body(bytes))
+                },
+            )
+        })
+    });
+    let head = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\n";
+
+    let mut s = connect(addr, trust(&id)).unwrap();
+    s.write_all(head).unwrap();
+    s.write_all(b"ab").unwrap();
+    drop(s);
+    assert_eq!(seen.recv_timeout(TIME).unwrap(), "UnexpectedEof");
+
+    // Both a goodbye and a bare FIN cancel the wait.
+    for clean in [true, false] {
+        let mut s = connect(addr, trust(&id)).unwrap();
+        s.write_all(head).unwrap();
+        s.write_all(b"abc").unwrap();
+        assert_eq!(seen.recv_timeout(TIME).unwrap(), "started");
+        if clean {
+            s.close().unwrap();
+        } else {
+            s.get_mut().shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        assert_eq!(seen.recv_timeout(TIME).unwrap(), "waited false");
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        assert!(out.is_empty());
+    }
+
+    // Records that arrive during the wait leave the session in step, even
+    // when they make the probe write.
+    let mut s = connect(addr, trust(&id)).unwrap();
+    s.write_all(head).unwrap();
+    s.write_all(b"abc").unwrap();
+    assert_eq!(seen.recv_timeout(TIME).unwrap(), "started");
+    s.request_key_update().unwrap();
+    s.write_all(&[b'x'; 40000]).unwrap();
+    s.request_key_update().unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).unwrap();
+    assert_eq!(seen.recv_timeout(TIME).unwrap(), "waited true");
+    assert!(out.ends_with(b"\r\n\r\nabc"));
+    stop.shutdown();
+    assert_eq!(join.join().unwrap().unwrap(), 0);
+}
+
+#[test]
+fn client_certificates_reach_the_handler() {
+    use straumr_tls::{
+        ec::{BoxedEcdsaPrivateKey, CurveId},
+        rng::OsRng,
+        x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
+    };
+    let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut OsRng);
+    let cert = Certificate::self_signed_general(
+        &CertSigner::Ecdsa(&key),
+        &DistinguishedName::common_name("client"),
+        &Validity::new(
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2045, 1, 1, 0, 0, 0),
+        ),
+        1,
+        false,
+        &["client"],
+    )
+    .unwrap();
+    let chain = vec![cert.to_der().to_vec()];
+    for kind in BOTH {
+        let id = identity();
+        let mut roots = RootCertStore::new();
+        roots.add_der(chain[0].clone()).unwrap();
+        let config = Config::builder()
+            .client_auth(ClientAuth::new(roots, true))
+            .build();
+        let acceptor = Acceptor::with_config(config, id.clone()).unwrap();
+        let server = start(kind, acceptor, TIME, 8);
+        for version in [TLSv1_2, TLSv1_3] {
+            let config = trust(&id)
+                .versions(version, version)
+                .identity(chain.clone(), SigningKey::Ecdsa(key.clone()));
+            let out = ask(&mut connect(server.addr, config).unwrap());
+            assert!(out.contains("certs=1"), "{out}");
+            let anonymous = connect(server.addr, trust(&id).versions(version, version));
+            // A TLS 1.3 client learns of the refusal with its first read.
+            let refused = anonymous.and_then(|mut s| {
+                s.write_all(GET)?;
+                s.read(&mut [0; 64])
+            });
+            assert!(refused.is_err());
+        }
+        server.finish();
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn websocket_over_the_tokio_listener() {
+    let id = identity();
+    let server = start(Kind::Tokio, Acceptor::new(id.clone()).unwrap(), TIME, 8);
+    let socket = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    let client = Connection::client(&trust(&id).build()).unwrap();
+    let stream = TlsStream::new_async(socket, client).await.unwrap();
+    let mut ws = straumr_ws::tokio::connect(stream, "localhost", "/ws")
+        .await
+        .unwrap();
+    ws.send("hello").await.unwrap();
+    let reply = ws.recv().await.unwrap().unwrap();
+    assert_eq!(reply.as_text(), Some("echo hello"));
+    ws.finish().await.unwrap();
+    assert!(ws.get_ref().connection().received_close_notify());
+    server.finish();
+}
+
+#[test]
+fn websocket_over_a_blocking_stream() {
+    let id = identity();
+    let acceptor = Acceptor::new(id.clone()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = thread::spawn(move || {
+        let stream = acceptor.accept(listener.accept().unwrap().0, TIME).unwrap();
+        let info = ContextInfo {
+            tls: Some(stream.info().clone()),
+            ..ContextInfo::default()
+        };
+        let up = web::serve_connection(stream, &app(), web::Config::default(), info)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            describe(up.info.tls.as_deref()).find("sni=localhost"),
+            Some(0)
+        );
+        let mut stream = up.stream;
+        stream.set_read_timeout(TIME);
+        let mut ws = straumr_ws::blocking::WebSocket::from_upgraded(
+            stream,
+            &up.leftover,
+            straumr_ws::Connection::server(),
+        );
+        let text = ws.read().unwrap();
+        ws.send_text(&format!("echo {}", text.as_text().unwrap()))
+            .unwrap();
+        assert!(matches!(ws.read().unwrap(), straumr_ws::Message::Close(_)));
+        ws.finish().unwrap();
+        ws.get_mut().close().unwrap();
+    });
+    let stream = connect(addr, trust(&id)).unwrap();
+    let mut ws = straumr_ws::blocking::connect(stream, "localhost", "/ws").unwrap();
+    ws.send_text("hello").unwrap();
+    assert_eq!(ws.read().unwrap().as_text(), Some("echo hello"));
+    ws.close(straumr_ws::CloseCode::NORMAL, "").unwrap();
+    assert!(matches!(ws.read().unwrap(), straumr_ws::Message::Close(_)));
+    peer.join().unwrap();
+    assert_eq!(ws.get_mut().read(&mut [0; 8]).unwrap(), 0);
+}
+
+fn pem_file(name: &str, id: &Identity) -> String {
+    let path = format!("{}/{name}.pem", env!("CARGO_TARGET_TMPDIR"));
+    std::fs::write(&path, id.certificate_pem()).unwrap();
+    path
+}
+
+#[test]
+fn openssl_s_client() {
+    for kind in BOTH {
+        let id = identity();
+        let ca = pem_file(&format!("s-client-{kind:?}"), &id);
+        let server = start(kind, Acceptor::new(id).unwrap(), TIME, 8);
+        let run = |version: &str, alpn: &str, input: &[u8]| {
+            let mut child = Command::new("openssl")
+                .args(["s_client", "-connect", &server.addr.to_string()])
+                .args(["-CAfile", &ca, "-verify_return_error"])
+                .args(["-servername", "localhost", "-verify_hostname", "localhost"])
+                .args([version, "-alpn", alpn, "-ign_eof"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let _ = child.stdin.take().unwrap().write_all(input);
+            let out = child.wait_with_output().unwrap();
+            let text = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+            (out.status.success(), text)
+        };
+        for (flag, version) in [("-tls1_2", "TLSv1_2"), ("-tls1_3", "TLSv1_3")] {
+            let (ok, text) = run(flag, "h2,http/1.1", LAST);
+            assert!(ok, "{text}");
+            let body = format!("sni=localhost alpn=http/1.1 certs=0 {version}");
+            assert!(text.contains(&body), "{text}");
+            assert!(text.contains("Verify return code: 0 (ok)"), "{text}");
+            assert!(!text.contains("unexpected eof"), "{text}");
+
+            let (ok, text) = run(flag, "h2", LAST);
+            assert!(!ok && !text.contains("HTTP/1.1 200"), "{text}");
+            if kind == Kind::Blocking {
+                assert!(text.contains("no application protocol"), "{text}");
+            }
+        }
+        server.finish();
+    }
+}
+
+#[test]
+fn node_https() {
+    for kind in BOTH {
+        let id = identity();
+        let ca = pem_file(&format!("node-{kind:?}"), &id);
+        let server = start(kind, Acceptor::new(id).unwrap(), TIME, 8);
+        let script = r#"
+const https = require('https');
+const [port, ca] = process.argv.slice(1);
+const agent = new https.Agent({ keepAlive: true, maxSockets: 1, ca: require('fs').readFileSync(ca) });
+const get = () => new Promise((ok, fail) => https.get(
+  { host: 'localhost', family: 4, port, agent, timeout: 4000, ALPNProtocols: ['http/1.1'] },
+  r => { let s = ''; const from = r.socket.localPort; r.on('data', d => s += d); r.on('end', () => ok([s, from])); }
+).on('error', fail));
+(async () => {
+  const [a, b] = [await get(), await get()];
+  if (a[1] !== b[1]) throw new Error('connection was not reused');
+  process.stdout.write(b[0]);
+  agent.destroy();
+})().catch(e => { console.error(e); process.exit(1); });"#;
+        let out = Command::new("node")
+            .args(["-e", script, &server.addr.port().to_string(), &ca])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let body = String::from_utf8(out.stdout).unwrap();
+        assert!(body.contains("sni=localhost alpn=http/1.1"), "{body}");
+        server.finish();
+    }
+}
+
+#[test]
+fn identities_and_configuration() {
+    let openssl = |args: &[&str]| {
+        let out = Command::new("openssl").args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let path = format!("{}/identity-key.pem", env!("CARGO_TARGET_TMPDIR"));
+    for kind in ["P-256", "rsa:2048", "ed25519"] {
+        let mut args = vec!["req", "-x509", "-nodes", "-subj", "/CN=localhost"];
+        args.extend(["-addext", "subjectAltName=DNS:localhost", "-keyout", &path]);
+        match kind {
+            "P-256" => args.extend(["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256"]),
+            other => args.extend(["-newkey", other]),
+        }
+        let cert = openssl(&args);
+        let pkcs8 = std::fs::read_to_string(&path).unwrap();
+        let mut forms = vec![pkcs8];
+        if kind != "ed25519" {
+            let tool = if kind == "P-256" { "ec" } else { "rsa" };
+            let mut args = vec![tool, "-in", &path];
+            if tool == "rsa" {
+                args.push("-traditional");
+            }
+            forms.push(openssl(&args));
+            assert!(forms[1].contains(&format!("{} PRIVATE", tool.to_uppercase())));
+        }
+        for key in forms {
+            let id = Identity::from_pem(&cert, &key).unwrap();
+            let server = start(Kind::Blocking, Acceptor::new(id.clone()).unwrap(), TIME, 8);
+            ask(&mut connect(server.addr, trust(&id)).unwrap());
+            server.finish();
+            let chain = format!("{cert}{}", identity().certificate_pem());
+            let two = Identity::from_pem(&chain, &key).unwrap().certificate_pem();
+            assert_eq!(two.matches("BEGIN CERTIFICATE").count(), 2);
+            assert!(Identity::from_pem(&identity().certificate_pem(), &key).is_err());
+            assert!(Identity::from_pem("", &key).is_err());
+            assert!(Identity::from_pem(&cert[..cert.len() / 2], &key).is_err());
+        }
+        assert!(Identity::from_pem(&cert, &cert).is_err());
+    }
+    let h2 = Config::builder().alpn(vec![b"h2".to_vec()]).build();
+    assert!(Acceptor::with_config(h2, identity()).is_err());
+    assert!(Identity::self_signed(&["not a name"]).is_err());
+}

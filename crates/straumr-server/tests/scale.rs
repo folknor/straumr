@@ -1,0 +1,144 @@
+#![cfg(all(feature = "tokio", target_os = "linux"))]
+use std::time::Duration;
+use straumr_server::{
+    Response,
+    web::{App, Reply, runtime::Server},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+};
+
+fn rss() -> usize {
+    std::fs::read_to_string("/proc/self/status")
+        .unwrap()
+        .lines()
+        .find(|s| s.starts_with("VmRSS:"))
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+async fn head(peer: &mut TcpStream) -> String {
+    let mut head = vec![];
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(peer.read_u8().await.unwrap());
+        assert!(head.len() < 4096)
+    }
+    String::from_utf8(head).unwrap()
+}
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "20,000 descriptors, run with brokkr test -p straumr-server scale_idle"]
+async fn scale_idle() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut app = App::default();
+    app.route("GET", "/", 0, |_| async { Response::new(204).into() });
+    let mut server = Server::new(app);
+    server.max_connections = 10000;
+    server.config.idle_timeout = Duration::from_secs(180);
+    let (tx, rx) = oneshot::channel();
+    let running = tokio::spawn(server.tcp(listener, async { rx.await.unwrap() }));
+    let mut clients = Vec::new();
+    let start = rss();
+    for _ in 0..10000 {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(head(&mut s).await.starts_with("HTTP/1.1 204"));
+        clients.push(s);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    println!(
+        "10000 idle, RSS KiB including loopback clients {start} -> {}",
+        rss()
+    );
+    for s in &mut clients {
+        s.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(head(s).await.starts_with("HTTP/1.1 204"));
+    }
+    let mut extra = TcpStream::connect(addr).await.unwrap();
+    extra
+        .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), head(&mut extra))
+            .await
+            .unwrap()
+            .starts_with("HTTP/1.1 204")
+    );
+    tx.send(()).unwrap();
+    running.await.unwrap().unwrap();
+}
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "2 GiB loopback, run with brokkr test -p straumr-server scale_stream"]
+async fn scale_stream() {
+    const N: u64 = 1 << 30;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut app = App::default();
+    app.route("POST", "/", N, |mut req| async move {
+        use futures_lite::AsyncReadExt;
+        let mut buf = vec![0; 32768];
+        let mut total = 0;
+        loop {
+            let n = req.body.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            assert!(buf[..n].iter().all(|b| *b == 42));
+            total += n as u64
+        }
+        assert_eq!(total, N);
+        Reply::reader(
+            Response::new(200),
+            Some(N),
+            std::io::Read::take(std::io::repeat(17), N),
+        )
+    });
+    let (tx, rx) = oneshot::channel();
+    let running = tokio::spawn(Server::new(app).tcp(listener, async { rx.await.unwrap() }));
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(format!("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {N}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut samples = vec![];
+    let mut data = vec![42; 65536];
+    for i in 0..N / 65536 {
+        s.write_all(&data).await.unwrap();
+        if i % 32 == 31 {
+            tokio::time::sleep(Duration::from_millis(4)).await;
+        }
+        if i % 1024 == 1023 {
+            samples.push(rss());
+            tokio::time::sleep(Duration::from_millis(15)).await
+        }
+    }
+    assert!(head(&mut s).await.starts_with("HTTP/1.1 200"));
+    for i in 0..N / 65536 {
+        s.read_exact(&mut data).await.unwrap();
+        assert!(data.iter().all(|b| *b == 17));
+        if i % 32 == 31 {
+            tokio::time::sleep(Duration::from_millis(4)).await;
+        }
+        if i % 1024 == 1023 {
+            samples.push(rss());
+            tokio::time::sleep(Duration::from_millis(30)).await
+        }
+    }
+    println!(
+        "RSS KiB every 64 MiB, upload {:?}, download {:?}",
+        &samples[..16],
+        &samples[16..]
+    );
+    assert!(samples.iter().max().unwrap() - samples.iter().min().unwrap() < 16384);
+    tx.send(()).unwrap();
+    running.await.unwrap().unwrap();
+}

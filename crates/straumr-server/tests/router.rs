@@ -35,3 +35,25 @@ fn test_routes_match_method_and_path_and_report_allow() {
         }
     }
 }
+
+#[test]
+fn asterisks_remain_literal_in_the_standalone_router() {
+    let mut router = Router::default();
+    router.insert("GET", "/files/*", 1);
+    router.insert("GET", "/files/*name", 2);
+    router.insert("GET", "/files/*/page", 3);
+    for (path, value) in [
+        ("*", Some(1)),
+        ("*name", Some(2)),
+        ("*/page", Some(3)),
+        ("a", None),
+    ] {
+        let mut conn = ServerConn::new();
+        let wire = format!("GET /files/{path} HTTP/1.1\r\nHost: example\r\n\r\n");
+        assert_eq!(conn.feed(wire.as_bytes()), wire.len());
+        let ServerEvent::Request(head) = conn.poll().unwrap() else {
+            panic!()
+        };
+        assert_eq!(router.resolve(&head).ok().map(|r| *r.value), value);
+    }
+}

@@ -1,0 +1,483 @@
+#![cfg(feature = "tokio")]
+use std::{io, time::Duration};
+use straumr_server::{
+    Response,
+    web::{
+        runtime::{self, Server},
+        *,
+    },
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    time::{sleep, timeout},
+};
+const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+const SHORT: Duration = Duration::from_millis(75);
+
+#[tokio::test(flavor = "current_thread")]
+async fn slow_reader_silence_and_truncation() {
+    for kind in 0..4 {
+        let (s, mut peer) = tokio::io::duplex(512);
+        let mut app = App::default();
+        app.route("GET", "/", 0, move |_| async move {
+            match kind {
+                0 => Reply::tokio(Response::new(200), None, tokio::io::repeat(7)),
+                1 => {
+                    let (tx, reply) = runtime::sse();
+                    tokio::spawn(async move {
+                        sleep(Duration::from_secs(1)).await;
+                        drop(tx)
+                    });
+                    reply
+                }
+                2 => Reply::tokio(Response::new(200), Some(100), &b"short"[..]),
+                _ => Reply::tokio(Response::new(200), Some(2), &b"excess"[..]),
+            }
+        });
+        peer.write_all(GET).await.unwrap();
+        let cfg = Config {
+            write_timeout: SHORT,
+            silence: SHORT,
+            ..Config::default()
+        };
+        let result = timeout(
+            Duration::from_secs(2),
+            runtime::serve_connection(s, &app, cfg, ContextInfo::default()),
+        )
+        .await
+        .unwrap();
+        let error = result.err().unwrap();
+        if kind <= 1 {
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut)
+        }
+        let mut out = vec![];
+        peer.read_to_end(&mut out).await.unwrap();
+        assert!(!out.ends_with(b"\r\n0\r\n\r\n"));
+        if kind == 2 {
+            assert!(out.ends_with(b"short"))
+        }
+    }
+}
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_during_upload_and_upgrade() {
+    for ws in [false, true] {
+        let mut app = App::default();
+        app.route("GET", "/", 0, |_| async {
+            Reply::upgrade(Response::switching_protocols("websocket"), 17usize)
+        });
+        app.route("POST", "/", 10, |r| async move {
+            let _ = r.body.collect(10).await;
+            Response::new(200).into()
+        });
+        let mut server = Server::new(app);
+        server.drain_timeout = SHORT;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, rx) = oneshot::channel();
+        let task = tokio::spawn(server.tcp_with(
+            listener,
+            async { rx.await.unwrap() },
+            |s| async { Ok(s) },
+            |up| async move {
+                assert_eq!(*up.state.downcast::<usize>().unwrap(), 17);
+                std::future::pending().await
+            },
+        ));
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        if ws {
+            peer.write_all(
+                b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
+            )
+            .await
+            .unwrap()
+        } else {
+            peer.write_all(
+                b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\nExpect: 100-continue\r\n\r\n",
+            )
+            .await
+            .unwrap()
+        }
+        let mut prefix = [0; 12];
+        peer.read_exact(&mut prefix).await.unwrap();
+        assert_eq!(&prefix, if ws { b"HTTP/1.1 101" } else { b"HTTP/1.1 100" });
+        stop.send(()).unwrap();
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        peer.read_to_end(&mut vec![]).await.unwrap();
+    }
+}
+#[tokio::test(flavor = "current_thread")]
+async fn idle_and_handshake_do_not_block_drain() {
+    let mut app = App::default();
+    app.route("GET", "/", 0, |r| async move {
+        let mut rx = r.info.shutdown.unwrap();
+        let (mut tx, reply) = runtime::sse();
+        tokio::spawn(async move {
+            rx.wait_for(|v| *v).await.unwrap();
+            tx.write_all(headers::event(None, None, "bye").unwrap().as_bytes())
+                .await
+                .unwrap();
+        });
+        reply
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, rx) = oneshot::channel();
+    let task = tokio::spawn(Server::new(app).tcp_with(
+        listener,
+        async { rx.await.unwrap() },
+        |mut s| async move {
+            s.read_u8().await?;
+            Ok(s)
+        },
+        |_| async { Ok(()) },
+    ));
+    let mut silent = TcpStream::connect(addr).await.unwrap();
+    let mut partial = TcpStream::connect(addr).await.unwrap();
+    partial.write_all(b".GET ").await.unwrap();
+    let mut peer = TcpStream::connect(addr).await.unwrap();
+    peer.write_all(b".").await.unwrap();
+    peer.write_all(GET).await.unwrap();
+    let mut prefix = [0; 12];
+    peer.read_exact(&mut prefix).await.unwrap();
+    assert_eq!(&prefix, b"HTTP/1.1 200");
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let mut rest = String::new();
+    peer.read_to_string(&mut rest).await.unwrap();
+    assert!(rest.ends_with("data: bye\n\n\r\n0\r\n\r\n"), "{rest}");
+    assert_eq!(silent.read(&mut [0; 1]).await.unwrap(), 0);
+}
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn unix_listener() {
+    let path = format!("portal-{}.sock", std::process::id());
+    let local = runtime::Local::bind(&path).unwrap();
+    let mut app = App::default();
+    app.route("GET", "/", 0, |r| async move {
+        assert!(matches!(r.info.peer, Peer::Unix));
+        Response::new(204).close().into()
+    });
+    let (tx, rx) = oneshot::channel();
+    let task = tokio::spawn(local.serve(Server::new(app), async { rx.await.unwrap() }));
+    let mut s = tokio::net::UnixStream::connect(&path).await.unwrap();
+    s.write_all(GET).await.unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).await.unwrap();
+    assert!(out.starts_with("HTTP/1.1 204"));
+    tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert!(!std::path::Path::new(&path).exists())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancelled_demand_and_error_latch() {
+    for test in 0..3 {
+        let (mut peer, s) = tokio::io::duplex(2048);
+        let mut app = App::default();
+        app.permissive_cors();
+        app.route("POST", "/", 4096, move |mut r| async move {
+            use futures_lite::AsyncReadExt;
+            if test == 0 {
+                assert!(
+                    timeout(Duration::from_millis(5), r.body.read(&mut [0; 1]))
+                        .await
+                        .is_err()
+                );
+                drop(r.body);
+                sleep(Duration::from_millis(100)).await;
+                return Response::new(403).into();
+            }
+            assert!(r.body.read(&mut [0; 1]).await.is_err());
+            assert!(r.body.read(&mut [0; 1]).await.is_err());
+            if test == 1 {
+                return Response::new(200).into();
+            }
+            Response::text(400, "application rejected framing").into()
+        });
+        peer.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .await
+            .unwrap();
+        if test == 2 {
+            peer.write_all(b"nothex\r\n").await.unwrap()
+        }
+        let cfg = Config {
+            upload_timeout: SHORT,
+            linger_timeout: SHORT,
+            ..Config::default()
+        };
+        timeout(
+            Duration::from_secs(2),
+            runtime::serve_connection(s, &app, cfg, ContextInfo::default()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut out = String::new();
+        peer.read_to_string(&mut out).await.unwrap();
+        assert!(
+            out.starts_with(&format!("HTTP/1.1 {}", [403, 408, 400][test])),
+            "{out}"
+        );
+        assert!(out.contains("access-control-allow-origin: *"));
+        if test == 2 {
+            assert!(out.ends_with("application rejected framing"))
+        }
+    }
+}
+#[tokio::test(flavor = "current_thread")]
+async fn separate_idle_timer() {
+    let (mut peer, s) = tokio::io::duplex(512);
+    let mut app = App::default();
+    app.route("GET", "/", 0, |_| async { Response::new(204).into() });
+    let cfg = Config {
+        head_timeout: SHORT,
+        idle_timeout: Duration::from_millis(500),
+        ..Config::default()
+    };
+    let task = tokio::spawn(async move {
+        runtime::serve_connection(s, &app, cfg, ContextInfo::default())
+            .await
+            .unwrap()
+    });
+    peer.write_all(GET).await.unwrap();
+    let mut out = [0; 128];
+    let n = peer.read(&mut out).await.unwrap();
+    assert!(out[..n].starts_with(b"HTTP/1.1 204"));
+    sleep(Duration::from_millis(120)).await;
+    peer.write_all(GET).await.unwrap();
+    peer.shutdown().await.unwrap();
+    let mut response = String::new();
+    peer.read_to_string(&mut response).await.unwrap();
+    assert!(response.contains("HTTP/1.1 204"));
+    task.await.unwrap();
+}
+#[tokio::test(flavor = "current_thread")]
+async fn early_websocket_frame() {
+    let (mut peer, s) = tokio::io::duplex(1024);
+    let mut app = App::default();
+    app.route("GET", "/", 0, |r| async move {
+        let h = r.head.view();
+        let req =
+            straumr_ws::ServerHandshake::from_request(h.method_str(), h.target(), h.headers())
+                .unwrap();
+        Reply::upgrade(
+            Response::switching_protocols("websocket")
+                .header("sec-websocket-accept", req.accept_key().as_bytes()),
+            (),
+        )
+    });
+    peer.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n\x81\x81\x01\x02\x03\x04Y").await.unwrap();
+    let up = runtime::serve_connection(s, &app, Config::default(), ContextInfo::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(up.leftover.len(), 7);
+    let mut ws = straumr_ws::tokio::WebSocket::from_upgraded(
+        up.stream,
+        &up.leftover,
+        straumr_ws::Connection::server(),
+    );
+    assert_eq!(ws.recv().await.unwrap().unwrap().as_text(), Some("X"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stalled_upload_never_fakes_eof() {
+    let mut app = App::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    app.route("POST", "/", 100, move |r| {
+        let tx = tx.clone();
+        async move {
+            tokio::spawn(async move { tx.send(r.body.collect(100).await).await.unwrap() });
+            std::future::pending().await
+        }
+    });
+    let (mut peer, s) = tokio::io::duplex(1024);
+    let task = tokio::spawn(async move {
+        runtime::serve_connection(s, &app, Config::default(), ContextInfo::default()).await
+    });
+    peer.write_all(
+        b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\nExpect: 100-continue\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut prefix = [0; 12];
+    peer.read_exact(&mut prefix).await.unwrap();
+    assert_eq!(&prefix, b"HTTP/1.1 100");
+    task.abort();
+    assert!(task.await.is_err());
+    assert!(rx.recv().await.unwrap().is_err());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn request_budget_covers_upload_and_handler_but_not_subscription() {
+    let mut app = App::default();
+    app.layer(|r, next| async move {
+        let mut reply = next.run(r).await;
+        reply.response = reply.response.header("x-observed", "yes");
+        reply
+    });
+    app.request_timeout(SHORT);
+    app.route("POST", "/", 1024, |r| async move {
+        r.body.collect(1024).await.unwrap();
+        Response::new(204).into()
+    });
+    app.route("GET", "/", 0, |_| std::future::pending());
+    app.route("GET", "/alerts/json", 0, |_| async {
+        let (mut tx, rx) = tokio::io::duplex(64);
+        tokio::spawn(async move {
+            sleep(SHORT * 2).await;
+            tx.write_all(b"{}\n").await.unwrap();
+        });
+        Reply::tokio(Response::new(200).close(), None, rx)
+    });
+    for (request, status) in [
+        ("GET / HTTP/1.1\r\nHost: a\r\n\r\n", 503),
+        (
+            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n",
+            503,
+        ),
+        ("GET /alerts/json HTTP/1.1\r\nHost: a\r\n\r\n", 200),
+    ] {
+        let (mut peer, s) = tokio::io::duplex(1024);
+        peer.write_all(request.as_bytes()).await.unwrap();
+        let cfg = Config {
+            linger_timeout: Duration::ZERO,
+            ..Config::default()
+        };
+        timeout(
+            Duration::from_secs(2),
+            runtime::serve_connection(s, &app, cfg, ContextInfo::default()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut out = String::new();
+        peer.read_to_string(&mut out).await.unwrap();
+        assert!(out.starts_with(&format!("HTTP/1.1 {status}")), "{out}");
+        assert!(out.contains("x-observed: yes"));
+        if status == 200 {
+            assert!(out.ends_with("{}\n\r\n0\r\n\r\n"))
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn admission_waiters_expire_together_and_idle_slots_are_reused() {
+    let mut app = App::default();
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let ready = release.clone();
+    app.route("GET", "/", 0, move |req| {
+        let ready = ready.clone();
+        async move {
+            if req.info.id == 1 {
+                let (mut tx, reply) = runtime::sse();
+                tokio::spawn(async move {
+                    ready.notified().await;
+                    tx.shutdown().await.unwrap();
+                });
+                reply
+            } else {
+                Response::new(204).close().into()
+            }
+        }
+    });
+    let mut server = Server::new(app);
+    server.max_connections = 1;
+    server.max_pending = 4;
+    server.admission_timeout = Duration::from_millis(200);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, rx) = oneshot::channel();
+    let task = tokio::spawn(server.tcp(listener, async { rx.await.unwrap() }));
+    let mut active = TcpStream::connect(addr).await.unwrap();
+    active.write_all(GET).await.unwrap();
+    let mut prefix = [0; 12];
+    active.read_exact(&mut prefix).await.unwrap();
+    assert_eq!(&prefix, b"HTTP/1.1 200");
+    let mut waiting = Vec::new();
+    for _ in 0..4 {
+        waiting.push(TcpStream::connect(addr).await.unwrap());
+    }
+    let mut overflow = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(
+        timeout(SHORT, overflow.read(&mut prefix))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    timeout(Duration::from_millis(600), async {
+        for mut s in waiting {
+            assert_eq!(s.read(&mut prefix).await.unwrap(), 0);
+        }
+    })
+    .await
+    .unwrap();
+    let mut next = TcpStream::connect(addr).await.unwrap();
+    next.write_all(GET).await.unwrap();
+    release.notify_one();
+    timeout(Duration::from_secs(1), next.read_exact(&mut prefix))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&prefix, b"HTTP/1.1 204");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn erroring_download_never_commits_the_final_block() {
+    use std::io::Read;
+    struct Failed;
+    impl Read for Failed {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("fixture stream interrupted"))
+        }
+    }
+    for (len, method) in [
+        (Some(0), "GET"),
+        (Some(3), "GET"),
+        (None, "GET"),
+        (Some(0), "HEAD"),
+    ] {
+        let mut app = App::default();
+        app.route("GET", "/", 0, move |_| async move {
+            let bytes: &[u8] = if len == Some(0) { b"" } else { b"abc" };
+            Reply::reader(Response::new(200).close(), len, Read::chain(bytes, Failed))
+        });
+        let (mut peer, s) = tokio::io::duplex(1024);
+        peer.write_all(format!("{method} / HTTP/1.1\r\nHost: a\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let result =
+            runtime::serve_connection(s, &app, Config::default(), ContextInfo::default()).await;
+        let mut out = String::new();
+        peer.read_to_string(&mut out).await.unwrap();
+        let (headers, body) = out.split_once("\r\n\r\n").unwrap();
+        if method == "HEAD" {
+            result.unwrap();
+            assert!(headers.starts_with("HTTP/1.1 200"));
+        } else if len == Some(0) {
+            result.unwrap();
+            assert!(headers.starts_with("HTTP/1.1 500"));
+        } else {
+            assert!(result.is_err());
+            assert!(headers.starts_with("HTTP/1.1 200"));
+            if len.is_some() {
+                assert!(body.len() < 3)
+            } else {
+                assert_eq!(body, "3\r\nabc\r\n")
+            }
+        }
+    }
+}

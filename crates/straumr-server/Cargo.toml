@@ -9,3 +9,35 @@ license.workspace = true
 [dev-dependencies]
 httparse = "1.10"
 proptest = { version = "1", default-features = false, features = ["std"] }
+straumr-ws = { path = "../straumr-ws", version = "0.1" }
+straumr-tls = { path = "../straumr-tls", version = "0.1", default-features = false, features = ["client", "server"] }
+
+[features]
+default = []
+web = ["dep:futures-lite", "dep:async-channel", "dep:blocking", "dep:base64"]
+tokio = ["web", "dep:tokio", "dep:socket2", "dep:tokio-util", "straumr-ws/tokio", "straumr-tls?/tokio"]
+tls = ["dep:straumr-tls"]
+json = ["web", "dep:serde", "dep:serde_json"]
+form = ["web", "dep:serde", "dep:serde_urlencoded"]
+multipart = ["web"]
+files = ["web", "dep:httpdate", "dep:rustix"]
+compression = ["web", "dep:mzstd"]
+stub = []
+
+[dependencies]
+straumr-tls = { path = "../straumr-tls", version = "0.1", default-features = false, features = ["server"], optional = true }
+futures-lite = { version = "2", optional = true }
+async-channel = { version = "2", optional = true }
+blocking = { version = "1", optional = true }
+base64 = { version = "0.23", optional = true }
+serde = { version = "1", optional = true }
+serde_json = { version = "1", optional = true }
+serde_urlencoded = { version = "0.7", optional = true }
+httpdate = { version = "1", optional = true }
+mzstd = { version = "0.2.18", default-features = false, features = ["std", "compression"], optional = true }
+tokio = { version = "1", default-features = false, features = ["net", "rt", "time", "sync", "macros", "io-util"], optional = true }
+tokio-util = { version = "0.7", features = ["compat"], optional = true }
+socket2 = { version = "0.6", features = ["all"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"], optional = true }

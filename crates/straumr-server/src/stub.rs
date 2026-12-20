@@ -1,0 +1,392 @@
+//! Synchronous loopback HTTP fixtures with ordered matching and exact counts.
+//!
+//! ```
+//! use std::{io::{Read, Write}, net::TcpStream, time::Duration};
+//! use straumr_server::{Response, stub::{Reply, Rule, Stub}};
+//!
+//! let server = Stub::start(vec![Rule::scripted(1,
+//!     |call| call.head.view().query() == Some("page=1")
+//!         && call.head.view().header("x-test") == Some(&b"yes"[..])
+//!         && call.body == b"download",
+//!     |_| Reply::new(Response::new(200))
+//!         .stream(Some(6), [b"abc".to_vec(), b"def".to_vec()])
+//!         .head_delay(Duration::from_millis(5))
+//!         .chunk_delay(Duration::from_millis(5))
+//!         .cut_off(4),
+//! )])?;
+//! let mut client = TcpStream::connect(server.addr)?;
+//! client.write_all(b"POST /file?page=1 HTTP/1.1\r\nHost: stub\r\nContent-Length: 8\r\nx-test: yes\r\n\r\ndownload")?;
+//! let mut wire = Vec::new();
+//! client.read_to_end(&mut wire)?;
+//! assert!(wire.ends_with(b"\r\n\r\nabcd"));
+//! assert_eq!(server.calls()[0].body, b"download");
+//! # Ok::<(), std::io::Error>(())
+//! ```
+//!
+//! Pass `None` to [Reply::stream] for chunked HTTP/1.1, or return
+//! [Reply::disconnect] to close the socket before the final response.
+use crate::{
+    BodyPlan, HttpDate, HttpError, OwnedRequestHead, Response, ServerConn, ServerEvent,
+    blocking::{Config, Deadline},
+};
+use std::{
+    io::{self, Read, Write},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+/// A complete request, including its decoded body.
+#[derive(Clone)]
+pub struct Call {
+    pub head: OwnedRequestHead,
+    pub body: Vec<u8>,
+}
+pub struct Rule {
+    pub matches: Box<dyn Fn(&Call) -> bool + Send + Sync>,
+    pub reply: Box<dyn Fn(&Call) -> Reply + Send + Sync>,
+    pub times: usize,
+}
+impl Rule {
+    pub fn new(
+        times: usize,
+        matches: impl Fn(&Call) -> bool + Send + Sync + 'static,
+        reply: impl Fn(&Call) -> Response + Send + Sync + 'static,
+    ) -> Self {
+        Self::scripted(times, matches, move |call| Reply::new(reply(call)))
+    }
+
+    /// Match a request and choose a reply with optional transport faults.
+    pub fn scripted(
+        times: usize,
+        matches: impl Fn(&Call) -> bool + Send + Sync + 'static,
+        reply: impl Fn(&Call) -> Reply + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            times,
+            matches: Box::new(matches),
+            reply: Box::new(reply),
+        }
+    }
+}
+/// A final reply and the timing or transport behavior to apply to it.
+#[must_use]
+pub struct Reply {
+    response: Option<Response>,
+    chunks: Vec<Vec<u8>>,
+    head_delay: Duration,
+    chunk_delay: Duration,
+    cut_off: Option<usize>,
+}
+
+impl Reply {
+    pub fn new(response: Response) -> Self {
+        Self {
+            response: Some(response),
+            chunks: Vec::new(),
+            head_delay: Duration::ZERO,
+            chunk_delay: Duration::ZERO,
+            cut_off: None,
+        }
+    }
+
+    /// Close without sending a final response.
+    pub fn disconnect() -> Self {
+        let mut reply = Self::new(Response::new(200));
+        reply.response = None;
+        reply
+    }
+
+    /// Wait before writing the response head or disconnecting.
+    pub fn head_delay(mut self, delay: Duration) -> Self {
+        self.head_delay = delay;
+        self
+    }
+
+    /// Wait before writing each nonempty body chunk, including the first.
+    /// A buffered response counts as one chunk.
+    pub fn chunk_delay(mut self, delay: Duration) -> Self {
+        self.chunk_delay = delay;
+        self
+    }
+
+    /// Replace the body with these chunks. Set the declared length to their
+    /// total size for a complete fixed-length reply, or use `None` for
+    /// chunked HTTP/1.1 (close-delimited on HTTP/1.0).
+    pub fn stream(
+        mut self,
+        length: Option<u64>,
+        chunks: impl IntoIterator<Item = Vec<u8>>,
+    ) -> Self {
+        self.response = self.response.map(|response| match length {
+            Some(length) => response.content_length(length),
+            None => response.chunked(),
+        });
+        self.chunks = chunks.into_iter().collect();
+        self
+    }
+
+    /// Close after this many payload bytes, preserving the original framing
+    /// headers and omitting the terminating chunk if the limit is reached.
+    /// A fixed-length reply is detectably short when the limit is smaller
+    /// than the declared length.
+    pub fn cut_off(mut self, bytes: usize) -> Self {
+        self.cut_off = Some(bytes);
+        self
+    }
+
+    fn send(self, stream: &mut TcpStream, conn: &mut ServerConn) -> io::Result<()> {
+        thread::sleep(self.head_delay);
+        let Some(mut response) = self.response else {
+            return stream.shutdown(Shutdown::Write);
+        };
+        let secs = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let date = HttpDate::from_unix_seconds(secs);
+        let head_only = conn
+            .request()
+            .is_some_and(|head| head.method() == crate::Method::Head);
+        let mut out = Vec::new();
+        let plan = match conn.respond_head_dated(&response, Some(date.as_bytes()), &mut out) {
+            Ok(plan) => plan,
+            Err(_) => {
+                response = Response::text(500, "Invalid response");
+                conn.respond_head_dated(&response, Some(date.as_bytes()), &mut out)
+                    .map_err(io::Error::other)?
+            }
+        };
+        stream.write_all(&out)?;
+        if head_only {
+            return Ok(());
+        }
+        let chunks = match plan {
+            BodyPlan::Raw => vec![response.body_bytes().unwrap_or_default()],
+            BodyPlan::Stream => self.chunks.iter().map(Vec::as_slice).collect(),
+            _ => return Ok(()),
+        };
+        let mut remaining = self.cut_off;
+        for chunk in chunks {
+            let data = &chunk[..chunk.len().min(remaining.unwrap_or(usize::MAX))];
+            if !data.is_empty() {
+                thread::sleep(self.chunk_delay);
+                if plan == BodyPlan::Stream {
+                    out.clear();
+                    conn.send_body(data, &mut out).map_err(io::Error::other)?;
+                    stream.write_all(&out)?;
+                } else {
+                    stream.write_all(data)?;
+                }
+            }
+            if let Some(left) = &mut remaining {
+                *left -= data.len();
+                if *left == 0 {
+                    return Ok(());
+                }
+            }
+        }
+        if plan == BodyPlan::Stream && remaining != Some(0) {
+            out.clear();
+            conn.end_body(&mut out).map_err(io::Error::other)?;
+            stream.write_all(&out)?;
+        }
+        Ok(())
+    }
+}
+
+struct Counts {
+    remaining: Vec<usize>,
+    // Increment before invoking any fixture code and remove only on success.
+    // This also covers callbacks that unwind on the connection thread.
+    incomplete: usize,
+}
+
+pub struct Stub {
+    pub addr: SocketAddr,
+    stop: mpsc::Sender<()>,
+    worker: Option<thread::JoinHandle<io::Result<()>>>,
+    calls: Arc<Mutex<Vec<Call>>>,
+    counts: Arc<Mutex<Counts>>,
+}
+impl Stub {
+    pub fn start(rules: Vec<Rule>) -> io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        let (stop, stopped) = mpsc::channel();
+        let calls = Arc::new(Mutex::new(vec![]));
+        let log = calls.clone();
+        let counts = Arc::new(Mutex::new(Counts {
+            remaining: rules.iter().map(|r| r.times).collect(),
+            incomplete: 0,
+        }));
+        let tracker = counts.clone();
+        let worker = thread::Builder::new().spawn(move || {
+            let config = Config::default();
+            thread::scope(|scope| {
+                let mut workers = Vec::<thread::ScopedJoinHandle<'_, ()>>::new();
+                while matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                    let mut i = 0;
+                    while i < workers.len() {
+                        if workers[i].is_finished() {
+                            let _ = workers.swap_remove(i).join();
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if workers.len() < config.max_connections {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                let (rules, log, tracker) = (&rules, &log, &tracker);
+                                workers.push(scope.spawn(move || {
+                                    let _ = serve_call(stream, config, rules, log, tracker);
+                                }));
+                                continue;
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if !matches!(
+                        stopped.recv_timeout(Duration::from_millis(5)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        break;
+                    }
+                }
+                for worker in workers {
+                    let _ = worker.join();
+                }
+                Ok(())
+            })
+        })?;
+        Ok(Self {
+            addr,
+            stop,
+            worker: Some(worker),
+            calls,
+            counts,
+        })
+    }
+    pub fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+    /// Inspect complete requests in the order they were recorded.
+    pub fn calls(&self) -> std::sync::MutexGuard<'_, Vec<Call>> {
+        self.calls.lock().unwrap()
+    }
+    pub fn verified(&self) -> bool {
+        let counts = self.counts.lock().unwrap();
+        counts.incomplete == 0 && counts.remaining.iter().all(|n| *n == 0)
+    }
+}
+impl Drop for Stub {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        let done = matches!(self.worker.take().unwrap().join(), Ok(Ok(())));
+        if !thread::panicking() {
+            assert!(
+                done && self.verified(),
+                "unmet HTTP expectations, unmatched call or worker failure"
+            )
+        }
+    }
+}
+
+fn serve_call(
+    mut stream: TcpStream,
+    config: Config,
+    rules: &[Rule],
+    log: &Mutex<Vec<Call>>,
+    counts: &Mutex<Counts>,
+) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_nodelay(true)?;
+    stream.set_write_timeout(Some(config.write_timeout))?;
+    let mut conn = ServerConn::with_limits(config.limits);
+    conn.set_keep_alive(false);
+    let mut head = None;
+    let mut body = Vec::new();
+    let mut deadline = Deadline::new(Instant::now(), config.head_timeout);
+    loop {
+        match conn.poll() {
+            Ok(ServerEvent::Request(request)) => {
+                if request.has_unknown_expectation() {
+                    conn.respond(&Response::new(417), &mut body)
+                        .map_err(io::Error::other)?;
+                    return stream.write_all(&body);
+                }
+                counts.lock().unwrap().incomplete += 1;
+                let expects_continue = request.expects_continue();
+                head = Some(request.to_owned());
+                if matches!(request.framing(), crate::BodyFraming::Length(n)
+                    if n > config.collection_limit as u64)
+                {
+                    break;
+                }
+                deadline = Deadline::new(Instant::now(), config.body_timeout);
+                if expects_continue {
+                    let mut out = Vec::new();
+                    conn.send_continue(&mut out).map_err(io::Error::other)?;
+                    stream.write_all(&out)?;
+                }
+            }
+            Ok(ServerEvent::Body(chunk)) => {
+                if chunk.len() > config.collection_limit - body.len() {
+                    break;
+                }
+                body.extend_from_slice(chunk);
+            }
+            Ok(ServerEvent::RequestEnd) => {
+                let call = Call {
+                    head: head.unwrap(),
+                    body,
+                };
+                log.lock().unwrap().push(call.clone());
+                let chosen = rules.iter().enumerate().find(|(i, rule)| {
+                    if counts.lock().unwrap().remaining[*i] == 0 || !(rule.matches)(&call) {
+                        return false;
+                    }
+                    let mut counts = counts.lock().unwrap();
+                    let left = &mut counts.remaining[*i];
+                    if *left == 0 {
+                        return false;
+                    }
+                    *left -= 1;
+                    true
+                });
+                let reply = chosen.map_or_else(
+                    || Reply::new(Response::new(404)),
+                    |(_, rule)| (rule.reply)(&call),
+                );
+                if chosen.is_some() {
+                    counts.lock().unwrap().incomplete -= 1;
+                }
+                return reply.send(&mut stream, &mut conn);
+            }
+            Ok(ServerEvent::NeedInput) => {
+                stream.set_read_timeout(Some(deadline.left(Instant::now())?))?;
+                let buf = conn.read_buf();
+                match stream.read(buf) {
+                    Ok(0) => conn.feed_eof(),
+                    Ok(n) => conn.commit(n),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                let mut out = Vec::new();
+                conn.respond(&Response::from_error(&error), &mut out)
+                    .map_err(io::Error::other)?;
+                return stream.write_all(&out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    conn.respond(&Response::from_error(&HttpError::BodyTooLarge), &mut out)
+        .map_err(io::Error::other)?;
+    stream.write_all(&out)
+}

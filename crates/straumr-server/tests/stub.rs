@@ -1,0 +1,154 @@
+#![cfg(feature = "stub")]
+use std::io::{Read, Write};
+use straumr_server::{
+    Response,
+    stub::{Reply, Rule, Stub},
+};
+#[test]
+fn retry_fixtures() {
+    let server = Stub::start(vec![
+        Rule::new(
+            1,
+            |r| r.head.view().query() == Some("q=3"),
+            |_| Response::new(429).header("retry-after", "1"),
+        ),
+        Rule::new(1, |_| true, |_| Response::text(200, "ok")),
+    ])
+    .unwrap();
+    assert!(!server.verified());
+    for status in [429, 200] {
+        let mut s = std::net::TcpStream::connect(server.addr).unwrap();
+        s.write_all(b"GET /fetch?q=3 HTTP/1.1\r\nHost: stub\r\n\r\n")
+            .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with(&format!("HTTP/1.1 {status}")))
+    }
+    assert_eq!(server.calls().len(), 2);
+    assert!(server.verified())
+}
+
+#[test]
+fn failed_fixture_is_not_a_completed_expectation() {
+    for matcher in [false, true] {
+        let stub = Stub::start(vec![Rule::new(
+            1,
+            move |_| {
+                assert!(!matcher, "fixture matcher failed");
+                true
+            },
+            |_| panic!("fixture reply failed"),
+        )])
+        .unwrap();
+        let mut s = std::net::TcpStream::connect(stub.addr).unwrap();
+        s.write_all(b"GET / HTTP/1.1\r\nHost: stub\r\n\r\n")
+            .unwrap();
+        let _ = s.read_to_end(&mut vec![]);
+        assert!(!stub.verified());
+        assert_eq!(stub.calls().len(), 1);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(stub))).is_err());
+    }
+}
+
+#[test]
+fn streamed_and_cut_off_responses() {
+    for (length, cut, framing, payload) in [
+        (Some(6), None, "content-length: 6", "abcdef"),
+        (Some(6), Some(4), "content-length: 6", "abcd"),
+        (
+            None,
+            None,
+            "transfer-encoding: chunked",
+            "3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n",
+        ),
+        (
+            None,
+            Some(4),
+            "transfer-encoding: chunked",
+            "3\r\nabc\r\n1\r\nd\r\n",
+        ),
+        (None, Some(0), "transfer-encoding: chunked", ""),
+    ] {
+        let stub = Stub::start(vec![Rule::scripted(
+            1,
+            |call| {
+                call.head.view().query() == Some("q=3")
+                    && call.head.view().header("X-Test") == Some(&b"yes"[..])
+                    && call.body == b"data"
+            },
+            move |_| {
+                let reply = Reply::new(Response::new(200))
+                    .stream(length, [b"abc".to_vec(), b"def".to_vec()]);
+                match cut {
+                    Some(n) => reply.cut_off(n),
+                    None => reply,
+                }
+            },
+        )])
+        .unwrap();
+        let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
+        client
+            .write_all(b"POST /?q=3 HTTP/1.1\r\nHost: stub\r\nX-Test: yes\r\nContent-Length: 4\r\n\r\ndata")
+            .unwrap();
+        let mut wire = String::new();
+        client.read_to_string(&mut wire).unwrap();
+        let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+        assert!(head.lines().any(|line| line.eq_ignore_ascii_case(framing)));
+        assert_eq!(body, payload);
+        assert_eq!(stub.calls()[0].body, b"data");
+        assert!(stub.verified());
+    }
+}
+
+#[test]
+fn disconnect_before_reply() {
+    let stub = Stub::start(vec![Rule::scripted(1, |_| true, |_| Reply::disconnect())]).unwrap();
+    let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: stub\r\n\r\n")
+        .unwrap();
+    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    assert_eq!(stub.calls().len(), 1);
+    assert!(stub.verified());
+}
+
+#[test]
+fn delays_head_and_each_chunk() {
+    use std::{
+        io::{BufRead, BufReader},
+        time::{Duration, Instant},
+    };
+
+    let delay = Duration::from_millis(10);
+    let stub = Stub::start(vec![Rule::scripted(
+        1,
+        |_| true,
+        move |_| {
+            Reply::new(Response::new(200))
+                .stream(Some(2), [vec![b'a'], vec![b'b']])
+                .head_delay(delay)
+                .chunk_delay(delay)
+        },
+    )])
+    .unwrap();
+    let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
+    let start = Instant::now();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: stub\r\n\r\n")
+        .unwrap();
+    let mut client = BufReader::new(client);
+    loop {
+        let mut line = String::new();
+        assert_ne!(client.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    assert!(start.elapsed() >= delay);
+    for (index, expected) in b"ab".iter().copied().enumerate() {
+        let mut byte = [0];
+        client.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [expected]);
+        assert!(start.elapsed() >= delay * (index as u32 + 2));
+    }
+}
