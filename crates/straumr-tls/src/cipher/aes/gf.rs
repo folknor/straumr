@@ -13,7 +13,7 @@
 
 /// Multiplies two field elements in constant time (branchless Russian-peasant
 /// multiplication with reduction by `0x11b`).
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[inline]
 pub(crate) fn gf_mul(mut a: u8, mut b: u8) -> u8 {
     let mut product = 0u8;
@@ -36,7 +36,7 @@ pub(crate) fn gf_mul(mut a: u8, mut b: u8) -> u8 {
 ///
 /// Computed as `x²⁵⁴`; since `x²⁵⁵ = 1` for every nonzero `x`, this equals
 /// `x⁻¹`. The fixed addition chain runs in constant time.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[inline]
 pub(crate) fn gf_inv(x: u8) -> u8 {
     let x2 = gf_mul(x, x); // x^2
@@ -58,7 +58,7 @@ pub(crate) fn gf_inv(x: u8) -> u8 {
 }
 
 /// AES S-box: multiplicative inverse, then the forward affine transform.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[inline]
 pub(crate) fn sub_byte(x: u8) -> u8 {
     let inv = gf_inv(x);
@@ -67,7 +67,7 @@ pub(crate) fn sub_byte(x: u8) -> u8 {
 
 /// AES inverse S-box: inverse affine transform, then the multiplicative
 /// inverse.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[inline]
 pub(crate) fn inv_sub_byte(x: u8) -> u8 {
     let t = x.rotate_left(1) ^ x.rotate_left(3) ^ x.rotate_left(6) ^ 0x05;

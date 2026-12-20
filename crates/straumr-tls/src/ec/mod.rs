@@ -4,8 +4,9 @@ pub mod boxed;
 mod boxed_curve;
 mod curve25519;
 pub mod curves;
-pub mod ecdh;
-pub mod ecdsa;
+#[cfg(test)]
+mod ecdh;
+mod ecdsa;
 pub mod ed25519;
 mod p256;
 mod p256_field;
@@ -55,8 +56,7 @@ pub(crate) const fn uint_from_be_hex<const LIMBS: usize>(hex: &str) -> crate::bi
 /// Reduces any 256-bit `v` modulo a 256-bit modulus `n > 2²⁵⁵` (constant
 /// time).
 ///
-/// Every curve order and prime this is used with (P-256 and secp256k1 `n`)
-/// has its top bit set, so `v < 2²⁵⁶ < 2n` and one masked conditional
+/// The modulus has its top bit set, so `v < 2²⁵⁶ < 2n` and one masked conditional
 /// subtraction is the whole reduction. That replaces the 256-step bit-serial
 /// [`Uint::reduce`](crate::bignum::Uint::reduce) on hashes, nonces and
 /// x-coordinates.
@@ -105,7 +105,7 @@ mod tests {
     use crate::bignum::Uint;
 
     /// `reduce_256` must agree with the bit-serial long division for both
-    /// orders it serves, on edge values and a deterministic random sweep.
+    /// test moduli, on edge values and a deterministic random sweep.
     #[test]
     fn reduce_256_matches_long_division() {
         let orders: [Uint<4>; 2] = [

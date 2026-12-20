@@ -49,7 +49,6 @@ fn p_hash_impl<D: Digest>(secret: &[u8], seed: &[u8], out: &mut [u8]) {
 
 /// `P_hash(secret, seed)` dispatched on the negotiated hash, writing exactly
 /// `out.len()` bytes.
-#[allow(dead_code)]
 pub(crate) fn p_hash(hash: HashAlg, secret: &[u8], seed: &[u8], out: &mut [u8]) {
     match hash {
         HashAlg::Sha256 => p_hash_impl::<Sha256>(secret, seed, out),
@@ -62,7 +61,6 @@ pub(crate) fn p_hash(hash: HashAlg, secret: &[u8], seed: &[u8], out: &mut [u8]) 
 /// `out.len()` bytes are written; callers size the buffer to what they need
 /// (48 bytes for the master secret, the key-block size for key expansion,
 /// 12 bytes for Finished verify_data).
-#[allow(dead_code)]
 pub(crate) fn prf(hash: HashAlg, secret: &[u8], label: &[u8], seed: &[u8], out: &mut [u8]) {
     // Build label || seed in a contiguous buffer. The labels we use ("master
     // secret", "key expansion", "client finished", "server finished") are all
@@ -83,7 +81,6 @@ pub(crate) fn prf(hash: HashAlg, secret: &[u8], label: &[u8], seed: &[u8], out: 
 ///
 /// This is the classic derivation; extended master secret (RFC 7627) is a
 /// separate computation and is not implemented here.
-#[allow(dead_code)]
 pub(crate) fn master_secret(
     hash: HashAlg,
     premaster: &[u8],
@@ -109,7 +106,6 @@ pub(crate) fn master_secret(
 /// including ClientKeyExchange)` using the negotiated PRF hash. This binds
 /// the master secret to the full handshake transcript, closing the Triple
 /// Handshake attack class.
-#[allow(dead_code)]
 pub(crate) fn extended_master_secret(
     hash: HashAlg,
     premaster: &[u8],
@@ -137,7 +133,6 @@ pub(crate) fn extended_master_secret(
 /// `master_secret`. `out.len()` is the total number of key-block bytes the
 /// caller wants; for our AEAD-only suites that is `2 * (key_len + 4)` (two
 /// AEAD keys + two 4-byte implicit-nonce salts).
-#[allow(dead_code)]
 pub(crate) fn key_block(
     hash: HashAlg,
     master: &[u8; 48],
@@ -170,7 +165,6 @@ pub(crate) fn key_block(
 /// Label validation is left to the caller; RFC 5705 §6 forbids the
 /// handshake-internal labels (`"client finished"`, `"server finished"`,
 /// `"master secret"`, `"key expansion"`, `"extended master secret"`).
-#[allow(dead_code)]
 pub(crate) fn tls12_exporter(
     hash: HashAlg,
     master: &[u8; 48],
@@ -207,7 +201,6 @@ pub(crate) fn tls12_exporter(
 /// `"server finished"` for the server's. The transcript hash is the full
 /// concatenation of every handshake message exchanged up to (but not
 /// including) the Finished being produced.
-#[allow(dead_code)]
 pub(crate) fn finished_verify_data(
     hash: HashAlg,
     master: &[u8; 48],

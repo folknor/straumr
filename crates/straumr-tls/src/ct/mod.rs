@@ -16,37 +16,25 @@
 //! # What "constant time" means here
 //!
 //! These routines avoid secret-dependent branches and table indexing at the
-//! source level, and apply [`core::hint::black_box`] as an optimization
-//! barrier to discourage the compiler from reintroducing them. The emitted
-//! machine code of these primitives and of the crate's main secret-handling
-//! operations is checked in CI with Valgrind memcheck used as a taint
-//! tracker (`tests/ct_valgrind.rs`: release builds for x86_64, aarch64, i686
-//! and armv7, with detected and forced-portable CPU dispatch and with and
-//! without the precomputed curve tables; see `docs/validation.md`). That
-//! shows the code is data-oblivious, not that a
-//! given CPU is: variable-latency instructions and microarchitectural
-//! channels remain outside what any such tool can see.
+//! source level, and apply [`core::hint::black_box`] as an optimization barrier.
 //!
 //! Converting a [`Choice`] into a plain [`bool`] is the one deliberately
 //! *variable-time* operation - do it only once a value is no longer secret.
 
+// These markers document where a value becomes public.
+#[inline(always)]
+pub(crate) fn declassify(_: &[u8]) {}
+#[inline(always)]
+pub(crate) fn declassify_val<T: ?Sized>(_: &T) {}
+#[inline(always)]
+pub(crate) fn declassify_value<T: Copy>(value: T) -> T {
+    value
+}
+
 mod eq;
-mod negate;
 mod ord;
 mod select;
-// Always compiled so the library's declassification points build (to
-// nothing) without the feature; only the hidden `__ct-check` feature exposes
-// the entry points to the Valgrind harness.
-#[cfg_attr(not(any()), allow(dead_code, unreachable_pub))]
-mod valgrind;
-
-#[allow(unused_imports)] // which ones are used depends on the feature set
-pub(crate) use valgrind::{
-    check_defined_val, declassify, declassify_val, declassify_value, force_portable,
-};
-
 pub use eq::ConstantTimeEq;
-pub use negate::ConditionallyNegatable;
 pub use ord::{ConstantTimeGreater, ConstantTimeLess};
 pub use select::ConditionallySelectable;
 pub(crate) use select::limb_mask;
@@ -73,14 +61,8 @@ impl Choice {
 
     /// Converts to a [`bool`] that is **public by specification** although it
     /// is computed from secrets - a verification verdict, a
-    /// rejection-sampling accept bit - telling the Valgrind constant-time
-    /// harness (hidden `__ct-check` feature) not to report the branch taken
-    /// on it. Identical to `bool::from` in every other build.
-    ///
-    /// Every call site must say why the bit is public; never use this to
-    /// silence a finding. The list is mirrored in `docs/validation.md`.
+    /// rejection-sampling accept bit. Only branch on released results.
     #[inline(always)]
-    #[allow(dead_code)] // unused in the leanest feature sets
     pub(crate) fn declassify(self) -> bool {
         bool::from(declassify_value(self))
     }
@@ -193,14 +175,15 @@ impl ConditionallySelectable for Choice {
 /// branching on whether a value is present.
 ///
 /// The wrapped value is always materialized (even when "none"); it simply must
-/// not be observed unless [`is_some`](CtOption::is_some) is true. Combinators
-/// such as [`map`](CtOption::map) therefore always run their closure.
+/// not be observed unless [`is_some`](CtOption::is_some) is true.
 #[derive(Clone, Copy, Debug, Default)]
+#[cfg(test)]
 pub struct CtOption<T> {
     value: T,
     is_some: Choice,
 }
 
+#[cfg(test)]
 impl<T> CtOption<T> {
     /// Creates a new `CtOption` carrying `value`, present iff `is_some` is true.
     #[inline]
@@ -218,26 +201,6 @@ impl<T> CtOption<T> {
     #[inline]
     pub fn is_none(&self) -> Choice {
         !self.is_some
-    }
-
-    /// Applies `f` to the wrapped value, preserving the presence flag.
-    ///
-    /// `f` runs unconditionally (including in the "none" case), keeping the
-    /// operation constant time.
-    #[inline]
-    pub fn map<U, F: FnOnce(T) -> U>(self, f: F) -> CtOption<U> {
-        CtOption::new(f(self.value), self.is_some)
-    }
-
-    /// Applies `f` to the wrapped value and flattens the result: the outcome
-    /// is present only if both `self` and the `CtOption` returned by `f` are.
-    ///
-    /// `f` runs unconditionally (including in the "none" case, on the
-    /// materialized placeholder value), keeping the operation constant time.
-    #[inline]
-    pub fn and_then<U, F: FnOnce(T) -> CtOption<U>>(self, f: F) -> CtOption<U> {
-        let inner = f(self.value);
-        CtOption::new(inner.value, self.is_some & inner.is_some)
     }
 
     /// Returns the contained value, panicking if none is present.
@@ -278,6 +241,7 @@ impl<T> CtOption<T> {
 
     /// Converts to a plain [`Option`].
     ///
+    /// whose only observable is a key-generation retry).
     /// **Variable time**: this branches on the presence flag, so call it only
     /// once that flag is public (typically at the very end of a computation,
     /// to hand the result to non-constant-time code).
@@ -291,14 +255,11 @@ impl<T> CtOption<T> {
     }
 }
 
+#[cfg(test)]
 impl<T> CtOption<T> {
     /// [`into_option`](Self::into_option) for a presence flag that is
     /// **public by specification** (e.g. "`e` is invertible mod `φ(n)`",
-    /// whose only observable is a key-generation redraw): the flag is
-    /// declassified for the Valgrind constant-time harness (hidden
-    /// `__ct-check` feature). Identical to `into_option` in every other
-    /// build. The call site must say why the flag is public.
-    ///
+    /// whose only observable is a key-generation retry).
     /// **Variable time**, like `into_option`: it branches on the flag. Use
     /// it only where whether a value exists is not secret - the value
     /// itself is never inspected.
@@ -312,6 +273,7 @@ impl<T> CtOption<T> {
     }
 }
 
+#[cfg(test)]
 impl<T: ConditionallySelectable> CtOption<T> {
     /// Returns the contained value if present, otherwise `default`, selecting
     /// between them in constant time.
@@ -330,20 +292,6 @@ impl<T: ConditionallySelectable> CtOption<T> {
     pub fn unwrap_or_else<F: FnOnce() -> T>(self, f: F) -> T {
         let fallback = f();
         T::conditional_select(&self.value, &fallback, self.is_some)
-    }
-
-    /// Returns `self` if it holds a value, otherwise the `CtOption` produced
-    /// by `f`.
-    ///
-    /// `f` is called unconditionally and the result is selected in constant
-    /// time; the outcome is present if either side is.
-    #[inline]
-    pub fn or_else<F: FnOnce() -> CtOption<T>>(self, f: F) -> CtOption<T> {
-        let alt = f();
-        CtOption::new(
-            T::conditional_select(&self.value, &alt.value, self.is_some),
-            self.is_some | alt.is_some,
-        )
     }
 }
 
@@ -413,7 +361,6 @@ mod tests {
         assert!(!truthy(none.is_some()) && truthy(none.is_none()));
         assert_eq!(some.unwrap_or(99), 7);
         assert_eq!(none.unwrap_or(99), 99);
-        assert_eq!(some.map(|v| v + 1).unwrap_or(0), 8);
     }
 
     #[test]
@@ -458,55 +405,6 @@ mod tests {
         );
         // The fallback closure runs in both cases (timing independence).
         assert_eq!(calls, 2);
-    }
-
-    #[test]
-    fn ct_option_and_then() {
-        let some = CtOption::new(7u32, Choice::from(1));
-        let none = CtOption::new(7u32, Choice::from(0));
-        let to_some = |v: u32| CtOption::new(v * 2, Choice::from(1));
-        let to_none = |v: u32| CtOption::new(v * 2, Choice::from(0));
-
-        let r = some.and_then(to_some);
-        assert!(truthy(r.is_some()));
-        assert_eq!(r.unwrap_or(0), 14);
-
-        assert!(truthy(some.and_then(to_none).is_none()));
-        assert!(truthy(none.and_then(to_some).is_none()));
-        assert!(truthy(none.and_then(to_none).is_none()));
-
-        let mut calls = 0;
-        let _ = none.and_then(|v| {
-            calls += 1;
-            CtOption::new(v, Choice::from(1))
-        });
-        assert_eq!(calls, 1);
-    }
-
-    #[test]
-    fn ct_option_or_else() {
-        let some = CtOption::new(7u32, Choice::from(1));
-        let none = CtOption::new(7u32, Choice::from(0));
-        let alt_some = || CtOption::new(42u32, Choice::from(1));
-        let alt_none = || CtOption::new(42u32, Choice::from(0));
-
-        let r = some.or_else(alt_some);
-        assert!(truthy(r.is_some()));
-        assert_eq!(r.unwrap_or(0), 7);
-        let r = some.or_else(alt_none);
-        assert!(truthy(r.is_some()));
-        assert_eq!(r.unwrap_or(0), 7);
-        let r = none.or_else(alt_some);
-        assert!(truthy(r.is_some()));
-        assert_eq!(r.unwrap_or(0), 42);
-        assert!(truthy(none.or_else(alt_none).is_none()));
-
-        let mut calls = 0;
-        let _ = some.or_else(|| {
-            calls += 1;
-            CtOption::new(0u32, Choice::from(0))
-        });
-        assert_eq!(calls, 1);
     }
 
     #[test]

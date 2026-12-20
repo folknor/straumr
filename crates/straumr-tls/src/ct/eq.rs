@@ -7,6 +7,7 @@ pub trait ConstantTimeEq {
     /// Returns a [`Choice`] that is true iff `self` and `other` are equal.
     fn ct_eq(&self, other: &Self) -> Choice;
 
+    #[cfg(test)]
     /// Returns a [`Choice`] that is true iff `self` and `other` differ.
     #[inline]
     fn ct_ne(&self, other: &Self) -> Choice {

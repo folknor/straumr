@@ -4592,7 +4592,7 @@ mod tests {
             message: Vec<u8>,
             // `near` is the fd we expose; `_far` keeps the peer end (and its
             // pre-written byte) alive so `near` stays readable.
-            near: UnixStream,
+            near: Readiness,
             _far: UnixStream,
             polled: bool,
         }
@@ -4609,7 +4609,7 @@ mod tests {
                 Ok(Box::new(DeviceOp {
                     key: self.key.clone(),
                     message: message.to_vec(),
-                    near,
+                    near: Readiness::new(near.into()),
                     _far: far,
                     polled: false,
                 }))
@@ -4630,15 +4630,20 @@ mod tests {
                 Ok(SignProgress::Done(sig))
             }
             fn readiness(&self) -> Option<Readiness> {
-                // SAFETY: `near` is owned by this `DeviceOp`, which outlives
-                // every handshake step that polls the token; the socket is
-                // only closed when the op is dropped after `Done`.
-                #[allow(unsafe_code)]
-                Some(unsafe { Readiness::from_raw_fd(self.near.as_raw_fd()) })
+                Some(self.near.clone())
             }
         }
 
         let (key, leaf) = ecdsa_p256_identity();
+        // Retain a reactor token past the lifetime of the device operation.
+        let device = DeviceKey { key: key.clone() };
+        let op = device.start_sign(ECDSA_SECP256R1_SHA256, b"test").unwrap();
+        let token = op.readiness().unwrap();
+        drop(op);
+        let mut byte = [0];
+        let mut socket = UnixStream::from(token.as_fd().try_clone_to_owned().unwrap());
+        std::io::Read::read_exact(&mut socket, &mut byte).unwrap();
+        assert_eq!(&byte, b"x");
         let server_cfg = Config::builder()
             .rng(alloc::sync::Arc::new(crate::rng::OsRng))
             .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)

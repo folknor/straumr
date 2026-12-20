@@ -25,6 +25,7 @@ pub struct Uint<const LIMBS: usize> {
     limbs: [Limb; LIMBS],
 }
 
+#[cfg(test)]
 /// Constant-time `n mod p` over little-endian limbs for a **public**
 /// `0 < p < 2^32`: Horner over 32-bit chunks, each step reduced by a
 /// multiply-by-reciprocal (Lemire, Kaser & Kurz, "Faster remainder by direct
@@ -47,6 +48,7 @@ pub(crate) fn mod_small_limbs(limbs: &[Limb], p: u64) -> u64 {
     rem
 }
 
+#[cfg(test)]
 /// `(a · b) >> 128` for a 128-bit `a` and a `b < 2^32` - the high part of the
 /// 192-bit product, without a 256-bit type.
 #[inline]
@@ -56,6 +58,7 @@ fn mulhi_128_by_64(a: u128, b: u64) -> u64 {
     ((hi + (lo >> 64)) >> 64) as u64
 }
 
+#[cfg(test)]
 /// The 64-bit reciprocal `⌈2^64 / p⌉` behind [`mod_u32_with_recip`], for callers
 /// that reduce many values by the same public `p` (the prime sieves).
 #[inline]
@@ -64,6 +67,7 @@ pub(crate) fn recip_u32(p: u64) -> u64 {
     u64::MAX / p + 1
 }
 
+#[cfg(test)]
 /// Constant-time `v mod p` for `v, p < 2^32` (`p` public, nonzero) with the
 /// reciprocal `c = recip_u32(p)` precomputed (Lemire-Kaser-Kurz, exact for
 /// 32-bit operands with a 64-bit reciprocal).
@@ -83,13 +87,16 @@ pub(crate) fn mod_u32_with_recip(v: u64, p: u64, c: u64) -> u64 {
 /// start, but so is how many fresh draws the old loop took: both leak only
 /// the (public) rejection count, and the incremental search is the one
 /// OpenSSL and BoringSSL use.
+#[cfg(test)]
 pub(crate) const SIEVE_WINDOW: u64 = 1 << 15;
 
 /// Below this many bits the sieve could reject the primes of its own table
 /// (every prime below the bound divides itself), so candidates are drawn and
 /// tested one by one instead.
+#[cfg(test)]
 pub(crate) const SIEVE_MIN_BITS: usize = 32;
 
+#[cfg(test)]
 /// Branch-free fold step for counting the trailing zero bits of a
 /// multi-limb value, low limb first: `popcount(x | −x)` is `64 − tz(x)` for
 /// a nonzero limb and `0` for zero, so no `trailing_zeros` intrinsic (a loop
@@ -351,6 +358,7 @@ impl<const LIMBS: usize> Uint<LIMBS> {
         r
     }
 
+    #[cfg(test)]
     /// Returns `(quotient, remainder)` for `self / divisor` via bitwise long
     /// division. Constant time in the values; `divisor` must be nonzero.
     ///

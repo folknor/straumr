@@ -1,11 +1,6 @@
-//! RSA.
-//!
-//! Built on the constant-time [`bignum`](crate::bignum) layer and the
-//! [`rng`](crate::rng) CSPRNG. This module currently provides the
-//! number-theoretic groundwork - primality testing and prime generation; key
-//! types, key generation, and PKCS#1 operations are layered on top.
-
+//! RSA keys and PKCS#1 v1.5 and PSS signatures. Key generation is for fixtures.
 mod keys;
+#[cfg(test)]
 mod prime;
 
 mod blinding;
@@ -14,14 +9,14 @@ mod digest_info;
 // Allocation-free: works entirely in caller-supplied buffers.
 mod emsa;
 mod encoding;
-// Buffer-passing PKCS#1 / PSS / OAEP: available with or without `alloc`.
-mod nobuf;
 mod pkcs1;
+#[cfg(test)]
 mod pss;
 pub(crate) mod registry;
 
 pub use boxed::{BoxedRsaPrivateKey, BoxedRsaPublicKey, MIN_RSA_INSECURE_BITS};
 pub use keys::{RsaPrivateKey, RsaPublicKey};
+#[cfg(test)]
 pub use prime::{is_prime, random_prime};
 
 pub use digest_info::Pkcs1Digest;
@@ -51,10 +46,8 @@ pub(crate) fn wipe(buf: &mut [u8]) {
 pub enum Error {
     /// The message (or encoded digest) is too long for the modulus.
     MessageTooLong,
-    /// A ciphertext or signature length does not match the modulus size.
+    /// A signature length does not match the modulus size.
     InvalidLength,
-    /// Decryption failed: the recovered padding was malformed.
-    Decryption,
     /// Signature verification failed.
     Verification,
     /// The key's component values are not a well-formed RSA public/private key
@@ -66,8 +59,7 @@ impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let msg = match self {
             Error::MessageTooLong => "message too long for RSA modulus",
-            Error::InvalidLength => "ciphertext/signature length mismatch",
-            Error::Decryption => "RSA decryption error",
+            Error::InvalidLength => "signature length mismatch",
             Error::Verification => "RSA signature verification failed",
             Error::InvalidKey => "RSA key components are malformed",
         };

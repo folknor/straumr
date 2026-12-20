@@ -41,14 +41,6 @@ macro_rules! shake {
         pub fn $func(data: &[u8], out: &mut [u8]) {
             $name::xof(data, out);
         }
-
-        super::state::impl_exportable_state!(
-            $name,
-            super::state::tag::$tag,
-            Keccak::state_len($rate),
-            |s| s.keccak,
-            <$name as ExtendableOutput>::new()
-        );
     };
 }
 

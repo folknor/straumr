@@ -1,5 +1,6 @@
-use crate::common::{Fields, Outcome, check, check_eq};
-use straumr_tls::cipher::{Aes128, Aes192, Aes256, BlockCipher, ChaCha20Poly1305, Gcm};
+use super::common::{Fields, Outcome, check, check_eq};
+use crate::cipher::{Aes128, Aes256, BlockCipher, ChaCha20Poly1305, Gcm};
+use std::prelude::rust_2021::*;
 /// Runs one `AeadTest` case through an AEAD given closures for encrypt /
 /// decrypt. `enc` returns the tag (`None` when the mode refuses the
 /// parameters); `dec` returns whether the tag verified (`None` when the
@@ -81,31 +82,13 @@ macro_rules! keyed {
 
 fn gcm_with<C: BlockCipher>(cipher: C, group: &Fields, case: &Fields) -> Outcome {
     let gcm = Gcm::new(cipher);
-    let tag_len = group.int("tagSize") as usize / 8;
-    if tag_len == 16 {
-        return aead_case(
-            case,
-            |iv, aad, buf| gcm.try_encrypt(iv, aad, buf).ok().map(|t| t.to_vec()),
-            |iv, aad, buf, tag| {
-                let tag: [u8; 16] = tag.try_into().ok()?;
-                Some(gcm.try_decrypt(iv, aad, buf, &tag).is_ok())
-            },
-        );
-    }
-    // Truncated-tag groups go through the `*_truncated` entry points, which
-    // take 4..=16-byte tags and report any other length.
+    assert_eq!(group.int("tagSize"), 128);
     aead_case(
         case,
-        |iv, aad, buf| {
-            let mut tag = vec![0u8; tag_len];
-            gcm.try_encrypt_truncated(iv, aad, buf, &mut tag)
-                .ok()
-                .map(|()| tag)
-        },
-        |iv, aad, buf, tag| match gcm.try_decrypt_truncated(iv, aad, buf, tag) {
-            Ok(()) => Some(true),
-            Err(straumr_tls::cipher::AeadError::TagMismatch) => Some(false),
-            Err(_) => None,
+        |iv, aad, buf| gcm.try_encrypt(iv, aad, buf).ok().map(|t| t.to_vec()),
+        |iv, aad, buf, tag| {
+            let tag: [u8; 16] = tag.try_into().ok()?;
+            Some(gcm.try_decrypt(iv, aad, buf, &tag).is_ok())
         },
     )
 }
@@ -114,7 +97,7 @@ fn gcm_with<C: BlockCipher>(cipher: C, group: &Fields, case: &Fields) -> Outcome
 fn aes_gcm() {
     check(
         "aes_gcm",
-        |group, case| keyed!(group, case, gcm_with; 16 => Aes128, 24 => Aes192, 32 => Aes256),
+        |group, case| keyed!(group, case, gcm_with; 16 => Aes128, 32 => Aes256),
     );
 }
 

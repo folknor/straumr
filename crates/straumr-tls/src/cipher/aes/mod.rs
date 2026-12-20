@@ -1,6 +1,6 @@
 //! AES (FIPS-197) block cipher, constant-time.
 //!
-//! Supports 128-, 192- and 256-bit keys. The state is held as 16 bytes in
+//! Supports 128-, and 256-bit keys. The state is held as 16 bytes in
 //! column-major order (`state[4*col + row]`), matching FIPS-197. All
 //! transforms are branchless and table-free, so encryption time does not
 //! depend on key or data values.
@@ -32,11 +32,6 @@ enum AesBackend {
 /// result internally, so this is cheap to call per `Aes*::new()`.
 #[inline]
 fn detect_backend() -> AesBackend {
-    // The constant-time harness can force the portable path (the constant
-    // `false` outside the hidden `__ct-check` feature).
-    if crate::ct::force_portable() {
-        return AesBackend::Software;
-    }
     #[cfg(target_arch = "x86_64")]
     {
         if crate::cpu::aes() {
@@ -60,6 +55,7 @@ fn detect_backend() -> AesBackend {
 #[inline]
 #[allow(unsafe_code)]
 fn dispatch_encrypt_block<const NR: usize>(backend: AesBackend, rk: &[u8], block: &mut [u8; 16]) {
+    assert!(matches!(NR, 10 | 14) && rk.len() >= 16 * (NR + 1));
     match backend {
         AesBackend::Software => encrypt(rk, NR, block),
         #[cfg(target_arch = "x86_64")]
@@ -72,6 +68,7 @@ fn dispatch_encrypt_block<const NR: usize>(backend: AesBackend, rk: &[u8], block
 #[inline]
 #[allow(unsafe_code)]
 fn dispatch_decrypt_block<const NR: usize>(backend: AesBackend, rk: &[u8], block: &mut [u8; 16]) {
+    assert!(matches!(NR, 10 | 14) && rk.len() >= 16 * (NR + 1));
     match backend {
         AesBackend::Software => decrypt(rk, NR, block),
         #[cfg(target_arch = "x86_64")]
@@ -84,6 +81,7 @@ fn dispatch_decrypt_block<const NR: usize>(backend: AesBackend, rk: &[u8], block
 #[inline]
 #[allow(unsafe_code)]
 fn dispatch_encrypt_blocks<const NR: usize>(backend: AesBackend, rk: &[u8], blocks: &mut [u8]) {
+    assert!(matches!(NR, 10 | 14) && rk.len() >= 16 * (NR + 1));
     match backend {
         AesBackend::Software => crypt_blocks_soft::<false>(rk, NR, blocks),
         #[cfg(target_arch = "x86_64")]
@@ -99,6 +97,7 @@ fn dispatch_encrypt_blocks<const NR: usize>(backend: AesBackend, rk: &[u8], bloc
 #[inline]
 #[allow(unsafe_code)]
 fn dispatch_decrypt_blocks<const NR: usize>(backend: AesBackend, rk: &[u8], blocks: &mut [u8]) {
+    assert!(matches!(NR, 10 | 14) && rk.len() >= 16 * (NR + 1));
     match backend {
         AesBackend::Software => crypt_blocks_soft::<true>(rk, NR, blocks),
         #[cfg(target_arch = "x86_64")]
@@ -410,8 +409,6 @@ macro_rules! aes_variant {
         }
 
         impl BlockCipher for $name {
-            const BLOCK_SIZE: usize = 16;
-            const KEY_SIZE: usize = $key_bytes;
 
             #[inline]
             fn encrypt_block(&self, block: &mut [u8; 16]) {
@@ -456,18 +453,6 @@ macro_rules! aes_variant {
                 None
             }
 
-            // The fused CTR / CBC kernels of the hardware backend (x86_64);
-            // everything else keeps the modes' generic loops.
-            #[doc(hidden)]
-            fn ctr128_hook(&self, counter: &mut [u8; 16], blocks: &mut [u8]) -> bool {
-                #[cfg(target_arch = "x86_64")]
-                if let (AesBackend::Hardware, Some(t)) = (self.backend, wide_x86::tier()) {
-                    wide_x86::ctr::<$nr, { wide_x86::CTR128_BE }>(t, &self.rk, counter, blocks);
-                    return true;
-                }
-                let _ = (counter, blocks);
-                false
-            }
 
             #[doc(hidden)]
             fn cbc_encrypt_hook(&self, chain: &mut [u8; 16], blocks: &mut [u8]) -> bool {
@@ -513,14 +498,6 @@ aes_variant!(
     176
 );
 aes_variant!(
-    /// AES with a 192-bit key (12 rounds).
-    Aes192,
-    24,
-    6,
-    12,
-    208
-);
-aes_variant!(
     /// AES with a 256-bit key (14 rounds).
     Aes256,
     32,
@@ -559,17 +536,6 @@ mod tests {
         let mut block = from_hex::<16>("00112233445566778899aabbccddeeff");
         cipher.encrypt_block(&mut block);
         assert_eq!(block, from_hex::<16>("69c4e0d86a7b0430d8cdb78070b4c55a"));
-        cipher.decrypt_block(&mut block);
-        assert_eq!(block, from_hex::<16>("00112233445566778899aabbccddeeff"));
-    }
-
-    #[test]
-    fn fips197_aes192() {
-        let key = from_hex::<24>("000102030405060708090a0b0c0d0e0f1011121314151617");
-        let cipher = Aes192::new(&key);
-        let mut block = from_hex::<16>("00112233445566778899aabbccddeeff");
-        cipher.encrypt_block(&mut block);
-        assert_eq!(block, from_hex::<16>("dda97ca4864cdfe06eaf70a0ec0d7191"));
         cipher.decrypt_block(&mut block);
         assert_eq!(block, from_hex::<16>("00112233445566778899aabbccddeeff"));
     }
@@ -636,7 +602,7 @@ mod tests {
             }};
         }
         check!(Aes128, 16);
-        check!(Aes192, 24);
+
         check!(Aes256, 32);
     }
 

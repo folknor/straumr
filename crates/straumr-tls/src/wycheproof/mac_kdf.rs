@@ -1,12 +1,10 @@
-use crate::common::{Fields, Outcome, check, check_eq};
-use straumr_tls::{
-    cipher::{Aes128, Aes192, Aes256, BlockCipher, Cbc},
-    hash::{
-        Digest, Hmac, Sha1, Sha3_224, Sha3_256, Sha3_384, Sha3_512, Sha224, Sha256, Sha384, Sha512,
-        Sha512_224, Sha512_256,
-    },
-    kdf::{try_hkdf, try_pbkdf2},
+use super::common::{Fields, Outcome, check, check_eq};
+use crate::{
+    cipher::{Aes128, Aes256, BlockCipher, Cbc},
+    hash::{Digest, Hmac, Sha1, Sha3_256, Sha3_512, Sha256, Sha384, Sha512},
+    kdf::{hkdf_extract, try_hkdf_expand, try_pbkdf2},
 };
+use std::prelude::rust_2021::*;
 // ---- HMAC --------------------------------------------------------------
 
 /// One `MacTest` case for HMAC-`D`. The group's `tagSize` may be shorter
@@ -56,15 +54,10 @@ macro_rules! hmac_tests {
 
 hmac_tests! {
     hmac_sha1 => Sha1,
-    hmac_sha224 => Sha224,
     hmac_sha256 => Sha256,
     hmac_sha384 => Sha384,
     hmac_sha512 => Sha512,
-    hmac_sha512_224 => Sha512_224,
-    hmac_sha512_256 => Sha512_256,
-    hmac_sha3_224 => Sha3_224,
     hmac_sha3_256 => Sha3_256,
-    hmac_sha3_384 => Sha3_384,
     hmac_sha3_512 => Sha3_512,
 
 }
@@ -75,12 +68,8 @@ hmac_tests! {
 /// entry point refuses.
 fn hkdf_case<D: Digest>(case: &Fields) -> Outcome {
     let mut out = vec![0u8; case.int("size") as usize];
-    match try_hkdf::<D>(
-        &case.hex("salt"),
-        &case.hex("ikm"),
-        &case.hex("info"),
-        &mut out,
-    ) {
+    let prk = hkdf_extract::<D>(&case.hex("salt"), &case.hex("ikm"));
+    match try_hkdf_expand::<D>(&prk, &case.hex("info"), &mut out) {
         Ok(()) => check_eq(&out, &case.hex("okm"), "okm"),
         Err(_) => Outcome::Rejected,
     }
@@ -132,7 +121,6 @@ macro_rules! pbkdf2_tests {
 
 pbkdf2_tests! {
     pbkdf2_hmacsha1 => Sha1,
-    pbkdf2_hmacsha224 => Sha224,
     pbkdf2_hmacsha256 => Sha256,
     pbkdf2_hmacsha384 => Sha384,
     pbkdf2_hmacsha512 => Sha512,
@@ -217,10 +205,8 @@ fn pbes2_case<D: Digest, C: BlockCipher, const N: usize>(
 /// OID and `aes256-CBC-PAD`, and checks `kdf::pbes2::decrypt` applies its
 /// iteration-count floor (or, should a vector ever clear it, decrypts).
 fn pbes2_pkcs8_check(prf_oid: &[u64], case: &Fields) {
-    use straumr_tls::der::{
-        encode_integer, encode_null, encode_octet_string, encode_sequence, oid_tlv,
-    };
-    use straumr_tls::kdf::pbes2::{self, Error};
+    use crate::der::{encode_integer, encode_null, encode_octet_string, encode_sequence, oid_tlv};
+    use crate::kdf::pbes2::{self, Error};
     let iterations = case.int("iterationCount");
     let prf = encode_sequence(&[oid_tlv(prf_oid), encode_null()].concat());
     let pbkdf2_params = encode_sequence(
@@ -276,20 +262,13 @@ macro_rules! pbes2_tests {
 
 pbes2_tests! {
     pbes2_hmacsha1_aes_128 => Sha1, Aes128, 16;
-    pbes2_hmacsha1_aes_192 => Sha1, Aes192, 24;
     pbes2_hmacsha1_aes_256 => Sha1, Aes256, 32;
-    pbes2_hmacsha224_aes_128 => Sha224, Aes128, 16;
-    pbes2_hmacsha224_aes_192 => Sha224, Aes192, 24;
-    pbes2_hmacsha224_aes_256 => Sha224, Aes256, 32;
     pbes2_hmacsha256_aes_128 => Sha256, Aes128, 16;
-    pbes2_hmacsha256_aes_192 => Sha256, Aes192, 24;
     // hmacWithSHA256 (RFC 8018 §B.1.2)
     pbes2_hmacsha256_aes_256 => Sha256, Aes256, 32, pkcs8 &[1, 2, 840, 113549, 2, 9];
     pbes2_hmacsha384_aes_128 => Sha384, Aes128, 16;
-    pbes2_hmacsha384_aes_192 => Sha384, Aes192, 24;
     pbes2_hmacsha384_aes_256 => Sha384, Aes256, 32;
     pbes2_hmacsha512_aes_128 => Sha512, Aes128, 16;
-    pbes2_hmacsha512_aes_192 => Sha512, Aes192, 24;
     // hmacWithSHA512 (RFC 8018 §B.1.2)
     pbes2_hmacsha512_aes_256 => Sha512, Aes256, 32, pkcs8 &[1, 2, 840, 113549, 2, 11];
 }
@@ -323,7 +302,6 @@ fn aes_cbc_pkcs5() {
         let key = c.hex("key");
         match key.len() {
             16 => cbc_case(Aes128::new(&key.try_into().unwrap()), g, c),
-            24 => cbc_case(Aes192::new(&key.try_into().unwrap()), g, c),
             32 => cbc_case(Aes256::new(&key.try_into().unwrap()), g, c),
             _ => Outcome::Rejected,
         }

@@ -123,7 +123,7 @@ impl Poly1305 {
     /// Only valid once [`stitch_ready`](Self::stitch_ready) said so.
     #[cfg(target_arch = "x86_64")]
     pub(super) fn stitch(&mut self) -> ifma::Stitch<'_> {
-        debug_assert!(self.stitch_ready());
+        assert!(self.stitch_ready());
         ifma::Stitch::new(&mut self.st)
     }
 
@@ -256,7 +256,7 @@ mod imp {
         /// them.
         #[inline]
         pub(super) fn blocks4(&mut self, data: &[u8]) {
-            debug_assert!(!data.is_empty() && data.len().is_multiple_of(64));
+            assert!(!data.is_empty() && data.len().is_multiple_of(64));
             let mut r3 = mul(self.r2, self.r, self.s);
             let mut s3 = [r3[1] * 20, r3[2] * 20];
             let mut r4 = mul(self.r2, self.r2, self.s2);
@@ -319,7 +319,7 @@ mod imp {
         /// `ha + hb` is exactly the serial Horner value.
         #[inline]
         pub(super) fn blocks2(&mut self, data: &[u8]) {
-            debug_assert!(!data.is_empty() && data.len().is_multiple_of(32));
+            assert!(!data.is_empty() && data.len().is_multiple_of(32));
             let mut ha = self.h;
             let mut hb = [0u64; 3];
             let mut pairs = data.chunks_exact(32);
@@ -671,12 +671,12 @@ pub(super) mod ifma {
     const M42: i64 = 0x03ff_ffff_ffff;
 
     pub(super) fn supported() -> bool {
-        !crate::ct::force_portable() && crate::cpu::avx512ifma()
+        crate::cpu::avx512ifma()
     }
 
     /// Absorbs `data` (a non-empty multiple of 128 bytes) into `st`.
     pub(super) fn blocks(st: &mut imp::State, data: &[u8]) {
-        debug_assert!(!data.is_empty() && data.len().is_multiple_of(128));
+        assert!(supported() && !data.is_empty() && data.len().is_multiple_of(128));
         // SAFETY: `supported()` (checked by the caller) confirmed AVX-512F
         // and AVX-512 IFMA.
         unsafe { blocks_ifma(st, data) }
@@ -1052,12 +1052,12 @@ mod simd {
     const MASK26: u64 = 0x03ff_ffff;
 
     pub(super) fn supported() -> bool {
-        !crate::ct::force_portable() && crate::cpu::avx2()
+        crate::cpu::avx2()
     }
 
     /// Absorbs `data` (a non-empty multiple of 128 bytes) into `st.h`.
     pub(super) fn blocks(st: &mut Poly1305, data: &[u8]) {
-        debug_assert!(!data.is_empty() && data.len().is_multiple_of(128));
+        assert!(supported() && !data.is_empty() && data.len().is_multiple_of(128));
         // SAFETY: `supported()` (checked by the caller) confirmed AVX2.
         unsafe { blocks_avx2(st, data) }
     }

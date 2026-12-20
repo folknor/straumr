@@ -313,3 +313,89 @@ fn drivers_excluded_configuration() {
         assert!(Connection::client(&config.build()).is_err());
     }
 }
+
+#[cfg(feature = "webpki-roots")]
+#[test]
+#[ignore = "requires public internet"]
+fn public_versions() {
+    for version in [TLSv1_2, TLSv1_3] {
+        let cfg = Config::builder()
+            .os_rng()
+            .versions(version, version)
+            .roots(RootCertStore::configured().unwrap())
+            .server_name("example.com")
+            .alpn(vec![b"http/1.1".to_vec()])
+            .build();
+        let mut stream = TlsStream::new(
+            limited(TcpStream::connect("example.com:443").unwrap()),
+            Connection::client(&cfg).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stream.connection().negotiated_version(), Some(version));
+        stream
+            .write_all(b"HEAD / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut status = [0; 12];
+        stream.read_exact(&mut status).unwrap();
+        assert_eq!(&status, b"HTTP/1.1 200");
+        eprintln!(
+            "example.com {version:?} {:?} HTTP 200",
+            stream.connection().negotiated_cipher_suite_name()
+        );
+        stream.close().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "release CPU measurement"]
+fn cpu_handshakes() {
+    use straumr_tls::tls::NamedGroup::X25519;
+    for (v, suite) in [(TLSv1_2, 0xc02b), (TLSv1_3, 0x1301)] {
+        let (key, cert, _, roots) = support::identity("p256");
+        let cfg = || {
+            Config::builder()
+                .os_rng()
+                .versions(v, v)
+                .cipher_suites(&[suite])
+                .key_exchange_groups(&[X25519])
+                .key_shares(&[X25519])
+        };
+        let server = cfg()
+            .try_identity(vec![cert.to_der().to_vec()], key)
+            .unwrap()
+            .build();
+        let client = cfg().roots(roots).server_name("localhost").build();
+        let run = || {
+            let mut c = Connection::client(&client).unwrap();
+            let mut s = Connection::server(&server).unwrap();
+            while !(c.is_handshake_complete() && s.is_handshake_complete()) {
+                let a = c.pop().unwrap();
+                if !a.is_empty() {
+                    assert_eq!(s.feed(&a).unwrap(), a.len());
+                }
+                let b = s.pop().unwrap();
+                if !b.is_empty() {
+                    assert_eq!(c.feed(&b).unwrap(), b.len());
+                }
+                assert!(!a.is_empty() || !b.is_empty());
+            }
+            for peer in [&c, &s] {
+                assert_eq!(peer.negotiated_version(), Some(v));
+                assert_eq!(peer.negotiated_cipher_suite(), Some(suite));
+                assert_eq!(peer.negotiated_group(), Some(X25519));
+                assert!(!peer.resumed());
+            }
+        };
+        run();
+        let start = std::time::Instant::now();
+        let mut count = 0;
+        while start.elapsed() < Duration::from_secs(2) {
+            run();
+            count += 1;
+        }
+        eprintln!(
+            "{v:?} {count} full pairs, {:.1} handshakes/s",
+            f64::from(count) / start.elapsed().as_secs_f64()
+        );
+    }
+}

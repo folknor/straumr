@@ -6,13 +6,14 @@
 //! The Wycheproof EdDSA groups carry only the public key, so the signing
 //! path is not pinned here (the crate's own RFC 8032 unit tests do that).
 
-use crate::common::{Expected, Fields, Outcome, check, check_eq, load, outcome_of, run_with};
-use straumr_tls::bignum::BoxedUint;
-use straumr_tls::ec::{
+use super::common::{Expected, Fields, Outcome, check, check_eq, load, outcome_of, run_with};
+use crate::bignum::BoxedUint;
+use crate::ec::{
     BoxedEcdhPrivateKey, BoxedEcdsaPublicKey, CurveId, Ed25519PublicKey, Ed25519Signature,
     X25519PrivateKey,
 };
-use straumr_tls::x509::AnyPublicKey;
+use crate::x509::AnyPublicKey;
+use std::prelude::rust_2021::*;
 
 /// The Wycheproof curve name -> the crate's identifier (`None` = unsupported:
 /// the twisted Brainpool curves, FRP256v1, the 160/192-bit Brainpool curves,
@@ -110,36 +111,6 @@ fn ecdh_ecpoint() {
     }
 }
 
-/// Strips leading zero bytes (DER-style sign byte) and left-pads to `N`;
-/// `None` when the value does not fit.
-fn fit<const N: usize>(v: &[u8]) -> Option<[u8; N]> {
-    let v = strip(v);
-    let mut out = [0u8; N];
-    out.get_mut(N.checked_sub(v.len())?..)?.copy_from_slice(v);
-    Some(out)
-}
-
-/// The P-256 vectors again through the fixed-curve `ecdh` API, which takes
-/// only uncompressed points and a 32-byte scalar (so the compressed
-/// `acceptable` cases are rejected here).
-#[test]
-fn ecdh_p256_fixed() {
-    use straumr_tls::ec::ecdh::EcdhPrivateKey;
-    use straumr_tls::ec::ecdsa::EcdsaPublicKey;
-    check("ecdh_secp256r1_ecpoint", |_, case| {
-        let Ok(peer) = EcdsaPublicKey::from_sec1(&case.hex("public")) else {
-            return Outcome::Rejected;
-        };
-        let Some(d) = fit::<32>(&case.hex("private")) else {
-            return Outcome::Rejected;
-        };
-        match EcdhPrivateKey::from_bytes(&d).and_then(|sk| sk.diffie_hellman(&peer)) {
-            Ok(z) => check_eq(&z, &case.hex("shared"), "shared secret"),
-            Err(_) => Outcome::Rejected,
-        }
-    });
-}
-
 // ---------------------------------------------------------------------------
 // Curve parameters
 // ---------------------------------------------------------------------------
@@ -176,7 +147,7 @@ fn ec_prime_order_curves() {
         let flen = p.len();
         let (gx, gy) = (pad(&case.hex("gx"), flen), pad(&case.hex("gy"), flen));
         let g = sec1(&gx, &gy);
-        use straumr_tls::der::{encode_bit_string, encode_sequence, oid_tlv};
+        use crate::der::{encode_bit_string, encode_sequence, oid_tlv};
         let arcs: Vec<u64> = case
             .str("oid")
             .split('.')
@@ -186,7 +157,7 @@ fn ec_prime_order_curves() {
         let spki = encode_sequence(&[algid, encode_bit_string(&g)].concat());
         let Some(curve) = curve_id(case.str("name")) else {
             return match AnyPublicKey::from_spki_der(&spki) {
-                Err(straumr_tls::x509::Error::UnsupportedAlgorithm) => Outcome::Accepted,
+                Err(crate::x509::Error::UnsupportedAlgorithm) => Outcome::Accepted,
                 _ => Outcome::Wrong("excluded named curve was not rejected as unsupported"),
             };
         };

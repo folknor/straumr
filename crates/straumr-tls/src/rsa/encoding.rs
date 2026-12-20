@@ -15,6 +15,7 @@ use crate::zeroize::Zeroizing;
 
 const PUBLIC_LABEL: &str = "RSA PUBLIC KEY";
 const PRIVATE_LABEL: &str = "RSA PRIVATE KEY";
+#[cfg(test)]
 const SPKI_LABEL: &str = "PUBLIC KEY";
 const PKCS8_LABEL: &str = "PRIVATE KEY";
 
@@ -278,6 +279,7 @@ impl<const LIMBS: usize> RsaPublicKey<LIMBS> {
         )
     }
 
+    #[cfg(test)]
     /// Encodes the key as a PEM `-----BEGIN PUBLIC KEY-----` document
     /// (RFC 7468). Distinct from the legacy `RSA PUBLIC KEY` label which
     /// carries a bare PKCS#1 body.
@@ -306,6 +308,7 @@ impl<const LIMBS: usize> RsaPublicKey<LIMBS> {
         Self::from_pkcs1_der(key_bits)
     }
 
+    #[cfg(test)]
     /// Parses an SPKI PEM document (`-----BEGIN PUBLIC KEY-----`, RFC 7468).
     /// The legacy `RSA PUBLIC KEY` PKCS#1 label is **not** accepted here -
     /// use [`from_pkcs1_pem`](Self::from_pkcs1_pem) for that form.
@@ -505,6 +508,7 @@ impl<const LIMBS: usize> RsaPrivateKey<LIMBS> {
         Self::from_pkcs8_der(&inner)
     }
 
+    #[cfg(test)]
     /// PEM-wrapped variant of [`Self::from_pkcs8_der_encrypted`].
     pub fn from_pkcs8_pem_encrypted(pem: &str, password: &[u8]) -> Result<Self, Error> {
         let inner = Zeroizing::new(

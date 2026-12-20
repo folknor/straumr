@@ -84,11 +84,7 @@ pub trait CryptoRng {}
 
 // Forwarding impls so a `&mut R` (and therefore a `&mut dyn RngCore`) can be
 // used anywhere an `R: RngCore` is expected by value. Generic primitives in the
-// crate take the RNG as a sized `R: RngCore` parameter; these blanket impls are
-// what let a trait-object RNG (e.g. the `&mut dyn CryptoRngCore` the [`key`]
-// facade hands around) bridge into them.
-//
-// [`key`]: crate::key
+// crate take a sized RNG, including a mutable reference to a trait object.
 impl<R: RngCore + ?Sized> RngCore for &mut R {
     #[inline]
     fn fill_bytes(&mut self, dest: &mut [u8]) {
@@ -105,18 +101,6 @@ impl<R: RngCore + ?Sized> RngCore for &mut R {
 }
 
 impl<R: CryptoRng + ?Sized> CryptoRng for &mut R {}
-
-/// Object-safe combination of [`RngCore`] and [`CryptoRng`].
-///
-/// APIs that need a *secure* RNG behind a trait object take
-/// `&mut dyn CryptoRngCore` rather than two separate bounds (which `dyn` cannot
-/// express). The blanket impl covers every `T: RngCore + CryptoRng`, and the
-/// forwarding `RngCore`/`CryptoRng` impls on `&mut R` above make
-/// `&mut dyn CryptoRngCore` itself usable wherever a sized `R: RngCore +
-/// CryptoRng` is required.
-pub trait CryptoRngCore: RngCore + CryptoRng {}
-
-impl<T: RngCore + CryptoRng + ?Sized> CryptoRngCore for T {}
 
 /// Best-effort OS entropy for defence-in-depth paths that must stay
 /// infallible (currently the RSA blinding salts).

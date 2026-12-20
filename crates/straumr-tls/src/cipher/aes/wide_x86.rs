@@ -7,7 +7,7 @@
 //! | `Ymm` | 256-bit  | 2               | + AVX2, VAES, VPCLMULQDQ (YMM OS state) |
 //! | `Zmm` | 512-bit  | 4               | + AVX-512F/BW (opmask/ZMM OS state)     |
 //!
-//! The kernels (ECB, CTR with a 128- or 32-bit counter, CBC, GHASH and the
+//! The kernels (ECB, CBC, GHASH and the
 //! stitched AES-CTR + GHASH loop of GCM) are generic `#[inline(always)]`
 //! functions over the [`Lanes`] trait, whose methods are thin wrappers around
 //! one intrinsic each. They carry no `#[target_feature]` themselves: each tier
@@ -33,7 +33,7 @@
 //!
 //! Everything here is constant-time: AES rounds and carry-less multiplies
 //! are data-independent instructions, the counter arithmetic is branch-free
-//! (including the 128-bit carry), and the only branches are on public
+//! and the only branches are on public
 //! lengths.
 #![allow(unsafe_code)]
 #![allow(unused_unsafe)]
@@ -52,9 +52,6 @@ pub(crate) enum Tier {
 #[inline]
 fn detect() -> Option<Tier> {
     use crate::cpu;
-    if crate::ct::force_portable() {
-        return None;
-    }
     if !(cpu::sse2() && cpu::ssse3() && cpu::aes() && cpu::pclmulqdq()) {
         return None;
     }
@@ -68,7 +65,7 @@ fn detect() -> Option<Tier> {
 }
 
 /// The kernel tier to use, `None` when even the 128-bit kernels cannot run
-/// (no AES-NI/PCLMULQDQ/SSSE3, or the constant-time harness forced the
+/// (no AES-NI/PCLMULQDQ/SSSE3, or a test selected the
 /// portable path). In unit tests, capped by [`test_cap::with`].
 #[inline]
 pub(crate) fn tier() -> Option<Tier> {
@@ -155,20 +152,7 @@ pub(crate) trait Lanes: Copy {
     /// `[prev, cur₀, ..., cur_{L-2}]`: the vector one block behind `cur`.
     unsafe fn shift_in(prev: __m128i, cur: Self) -> Self;
     unsafe fn xor(self, o: Self) -> Self;
-    unsafe fn and(self, o: Self) -> Self;
-    unsafe fn or(self, o: Self) -> Self;
-    /// `!self & o`.
-    unsafe fn andnot(self, o: Self) -> Self;
-    unsafe fn add64(self, o: Self) -> Self;
     unsafe fn add32(self, o: Self) -> Self;
-    /// `self + d` as a 128-bit integer per lane, for `d` below 2⁶⁴ (low
-    /// half only): the 64-bit add plus the branch-free carry into the high
-    /// half, in each tier's cheapest form.
-    unsafe fn add128(self, d: Self) -> Self;
-    /// Logical right shift of each 64-bit element by 63.
-    unsafe fn srl63(self) -> Self;
-    /// Byte shift left by 8 within each 128-bit lane.
-    unsafe fn bsll8(self) -> Self;
     /// Byte reversal within each 128-bit lane.
     unsafe fn bswap(self) -> Self;
     /// Swaps the two 64-bit halves of each lane.
@@ -231,41 +215,8 @@ impl Lanes for Xmm {
         unsafe { Xmm(_mm_xor_si128(self.0, o.0)) }
     }
     #[inline(always)]
-    unsafe fn and(self, o: Self) -> Self {
-        unsafe { Xmm(_mm_and_si128(self.0, o.0)) }
-    }
-    #[inline(always)]
-    unsafe fn or(self, o: Self) -> Self {
-        unsafe { Xmm(_mm_or_si128(self.0, o.0)) }
-    }
-    #[inline(always)]
-    unsafe fn andnot(self, o: Self) -> Self {
-        unsafe { Xmm(_mm_andnot_si128(self.0, o.0)) }
-    }
-    #[inline(always)]
-    unsafe fn add64(self, o: Self) -> Self {
-        unsafe { Xmm(_mm_add_epi64(self.0, o.0)) }
-    }
-    #[inline(always)]
     unsafe fn add32(self, o: Self) -> Self {
         unsafe { Xmm(_mm_add_epi32(self.0, o.0)) }
-    }
-    #[inline(always)]
-    unsafe fn add128(self, d: Self) -> Self {
-        // carry = msb((c ∧ d) ∨ ((c ∨ d) ∧ ¬s)); SSE2 has no 64-bit compare.
-        unsafe {
-            let s = self.add64(d);
-            let carry = self.and(d).or(s.andnot(self.or(d))).srl63().bsll8();
-            s.add64(carry)
-        }
-    }
-    #[inline(always)]
-    unsafe fn srl63(self) -> Self {
-        unsafe { Xmm(_mm_srli_epi64::<63>(self.0)) }
-    }
-    #[inline(always)]
-    unsafe fn bsll8(self) -> Self {
-        unsafe { Xmm(_mm_slli_si128::<8>(self.0)) }
     }
     #[inline(always)]
     unsafe fn bswap(self) -> Self {
@@ -354,44 +305,8 @@ impl Lanes for Ymm {
         unsafe { Ymm(_mm256_xor_si256(self.0, o.0)) }
     }
     #[inline(always)]
-    unsafe fn and(self, o: Self) -> Self {
-        unsafe { Ymm(_mm256_and_si256(self.0, o.0)) }
-    }
-    #[inline(always)]
-    unsafe fn or(self, o: Self) -> Self {
-        unsafe { Ymm(_mm256_or_si256(self.0, o.0)) }
-    }
-    #[inline(always)]
-    unsafe fn andnot(self, o: Self) -> Self {
-        unsafe { Ymm(_mm256_andnot_si256(self.0, o.0)) }
-    }
-    #[inline(always)]
-    unsafe fn add64(self, o: Self) -> Self {
-        unsafe { Ymm(_mm256_add_epi64(self.0, o.0)) }
-    }
-    #[inline(always)]
     unsafe fn add32(self, o: Self) -> Self {
         unsafe { Ymm(_mm256_add_epi32(self.0, o.0)) }
-    }
-    #[inline(always)]
-    unsafe fn add128(self, d: Self) -> Self {
-        // The low half carried iff s < d (unsigned): a signed compare with
-        // both sides offset by 2⁶³ gives an all-ones mask, which moved to
-        // the high half and subtracted adds the carry.
-        unsafe {
-            let s = _mm256_add_epi64(self.0, d.0);
-            let bias = _mm256_set1_epi64x(i64::MIN);
-            let m = _mm256_cmpgt_epi64(_mm256_xor_si256(d.0, bias), _mm256_xor_si256(s, bias));
-            Ymm(_mm256_sub_epi64(s, _mm256_bslli_epi128::<8>(m)))
-        }
-    }
-    #[inline(always)]
-    unsafe fn srl63(self) -> Self {
-        unsafe { Ymm(_mm256_srli_epi64::<63>(self.0)) }
-    }
-    #[inline(always)]
-    unsafe fn bsll8(self) -> Self {
-        unsafe { Ymm(_mm256_bslli_epi128::<8>(self.0)) }
     }
     #[inline(always)]
     unsafe fn bswap(self) -> Self {
@@ -486,42 +401,8 @@ impl Lanes for Zmm {
         unsafe { Zmm(_mm512_xor_si512(self.0, o.0)) }
     }
     #[inline(always)]
-    unsafe fn and(self, o: Self) -> Self {
-        unsafe { Zmm(_mm512_and_si512(self.0, o.0)) }
-    }
-    #[inline(always)]
-    unsafe fn or(self, o: Self) -> Self {
-        unsafe { Zmm(_mm512_or_si512(self.0, o.0)) }
-    }
-    #[inline(always)]
-    unsafe fn andnot(self, o: Self) -> Self {
-        unsafe { Zmm(_mm512_andnot_si512(self.0, o.0)) }
-    }
-    #[inline(always)]
-    unsafe fn add64(self, o: Self) -> Self {
-        unsafe { Zmm(_mm512_add_epi64(self.0, o.0)) }
-    }
-    #[inline(always)]
     unsafe fn add32(self, o: Self) -> Self {
         unsafe { Zmm(_mm512_add_epi32(self.0, o.0)) }
-    }
-    #[inline(always)]
-    unsafe fn add128(self, d: Self) -> Self {
-        // As `Xmm` (a compare into a mask register and a masked add measured
-        // slower on Zen 5; the formula becomes one VPTERNLOGQ here).
-        unsafe {
-            let s = self.add64(d);
-            let carry = self.and(d).or(s.andnot(self.or(d))).srl63().bsll8();
-            s.add64(carry)
-        }
-    }
-    #[inline(always)]
-    unsafe fn srl63(self) -> Self {
-        unsafe { Zmm(_mm512_srli_epi64::<63>(self.0)) }
-    }
-    #[inline(always)]
-    unsafe fn bsll8(self) -> Self {
-        unsafe { Zmm(_mm512_bslli_epi128::<8>(self.0)) }
     }
     #[inline(always)]
     unsafe fn bswap(self) -> Self {
@@ -683,37 +564,9 @@ unsafe fn lane_index<V: Lanes>() -> V {
     unsafe { V::load(IDX.as_ptr() as *const u8) }
 }
 
-/// Counter flavours, as the const parameter of the CTR kernels. The counter
-/// register always holds the counter block as a little-endian 128-bit
-/// integer per lane, byte-reversed from memory for the big-endian forms.
-pub(crate) const CTR128_BE: u8 = 0; // CTR mode: whole block, big-endian, mod 2¹²⁸
-pub(crate) const CTR32_BE: u8 = 1; // GCM inc32: last 4 bytes, big-endian
-pub(crate) const CTR32_LE: u8 = 2; // AES-GCM-SIV: first 4 bytes, little-endian
-
-/// `c + d` per lane in the counter flavour `MODE` (`d` < 2⁶⁴ in the low
-/// half). The 128-bit form propagates the carry out of the low half
-/// branch-free ([`Lanes::add128`]).
 #[inline(always)]
-unsafe fn ctr_add<V: Lanes, const MODE: u8>(c: V, d: V) -> V {
-    unsafe {
-        if MODE == CTR128_BE {
-            c.add128(d)
-        } else {
-            c.add32(d)
-        }
-    }
-}
-
-/// The counter register form of a counter block (see [`CTR128_BE`]).
-#[inline(always)]
-unsafe fn ctr_to_reg<const MODE: u8>(b: __m128i) -> __m128i {
-    unsafe {
-        if MODE == CTR32_LE {
-            b
-        } else {
-            _mm_shuffle_epi8(b, rev_mask())
-        }
-    }
+unsafe fn ctr_add<V: Lanes>(c: V, d: V) -> V {
+    unsafe { c.add32(d) }
 }
 
 // --- ECB ----------------------------------------------------------------------
@@ -797,11 +650,7 @@ unsafe fn ecb_kernel<V: Lanes, const NR: usize, const DEC: bool>(rk: &[u8], buf:
 /// One group of `N` counter vectors: keystream from `c` (advanced past the
 /// group), XORed into the `N · L` blocks at `p`.
 #[inline(always)]
-unsafe fn ctr_group<V: Lanes, const NR: usize, const MODE: u8, const N: usize>(
-    k: &[V; 15],
-    c: &mut V,
-    p: *mut u8,
-) {
+unsafe fn ctr_group<V: Lanes, const NR: usize, const N: usize>(k: &[V; 15], c: &mut V, p: *mut u8) {
     unsafe {
         // A local array: kept in registers, not pinned to a stack slot.
         let mut b = [V::zero(); G];
@@ -810,11 +659,11 @@ unsafe fn ctr_group<V: Lanes, const NR: usize, const MODE: u8, const N: usize>(
             *x = if j == 0 {
                 *c
             } else {
-                ctr_add::<V, MODE>(*c, inc(j * V::L))
+                ctr_add::<V>(*c, inc(j * V::L))
             };
         }
-        *c = ctr_add::<V, MODE>(*c, inc(N * V::L));
-        if MODE != CTR32_LE {
+        *c = ctr_add::<V>(*c, inc(N * V::L));
+        {
             for x in b[..N].iter_mut() {
                 *x = x.bswap();
             }
@@ -829,9 +678,9 @@ unsafe fn ctr_group<V: Lanes, const NR: usize, const MODE: u8, const N: usize>(
 
 /// CTR over the `n` whole blocks at `p` with `V` vectors, then the 128-bit
 /// form for what is left below one vector. `c` is the first counter in the
-/// register form ([`ctr_to_reg`]); returns the counter after the last block.
+/// register form. Returns the counter after the last block.
 #[inline(always)]
-unsafe fn ctr_run<V: Lanes, const NR: usize, const MODE: u8>(
+unsafe fn ctr_run<V: Lanes, const NR: usize>(
     rk: *const u8,
     c: __m128i,
     mut p: *mut u8,
@@ -842,24 +691,24 @@ unsafe fn ctr_run<V: Lanes, const NR: usize, const MODE: u8>(
         let mut next = c;
         if n >= l {
             let mut k = enc_keys::<V, NR>(rk);
-            let mut cv = ctr_add::<V, MODE>(V::splat(c), lane_index());
+            let mut cv = ctr_add::<V>(V::splat(c), lane_index());
             while n >= G * l {
-                ctr_group::<V, NR, MODE, G>(&k, &mut cv, p);
+                ctr_group::<V, NR, G>(&k, &mut cv, p);
                 p = p.add(16 * G * l);
                 n -= G * l;
             }
             if n >= 4 * l {
-                ctr_group::<V, NR, MODE, 4>(&k, &mut cv, p);
+                ctr_group::<V, NR, 4>(&k, &mut cv, p);
                 p = p.add(64 * l);
                 n -= 4 * l;
             }
             if n >= 2 * l {
-                ctr_group::<V, NR, MODE, 2>(&k, &mut cv, p);
+                ctr_group::<V, NR, 2>(&k, &mut cv, p);
                 p = p.add(32 * l);
                 n -= 2 * l;
             }
             if n >= l {
-                ctr_group::<V, NR, MODE, 1>(&k, &mut cv, p);
+                ctr_group::<V, NR, 1>(&k, &mut cv, p);
                 p = p.add(16 * l);
                 n -= l;
             }
@@ -871,29 +720,13 @@ unsafe fn ctr_run<V: Lanes, const NR: usize, const MODE: u8>(
             let mut k = enc_keys::<Xmm, NR>(rk);
             let mut cv = Xmm(next);
             for _ in 0..n {
-                ctr_group::<Xmm, NR, MODE, 1>(&k, &mut cv, p);
+                ctr_group::<Xmm, NR, 1>(&k, &mut cv, p);
                 p = p.add(16);
             }
             next = cv.0;
             wipe(&mut k);
         }
         next
-    }
-}
-
-/// CTR keystream XOR over the whole blocks of `buf` from the counter block
-/// `ctr`, which is advanced past them.
-#[inline(always)]
-unsafe fn ctr_kernel<V: Lanes, const NR: usize, const MODE: u8>(
-    rk: &[u8],
-    ctr: &mut [u8; 16],
-    buf: &mut [u8],
-) {
-    debug_assert!(rk.len() >= 16 * (NR + 1) && buf.len().is_multiple_of(16));
-    unsafe {
-        let c = ctr_to_reg::<MODE>(_mm_loadu_si128(ctr.as_ptr() as *const __m128i));
-        let next = ctr_run::<V, NR, MODE>(rk.as_ptr(), c, buf.as_mut_ptr(), buf.len() / 16);
-        _mm_storeu_si128(ctr.as_mut_ptr() as *mut __m128i, ctr_to_reg::<MODE>(next));
     }
 }
 
@@ -1097,20 +930,19 @@ unsafe fn load_powers<V: Lanes>(
     }
 }
 
-/// A data vector in the reflected form: byte-reversed for big-endian GHASH
-/// blocks (`REV`), as is for POLYVAL's little-endian blocks.
+/// Byte-reverse each GHASH block for the reflected representation.
 #[inline(always)]
-unsafe fn load_data<V: Lanes, const REV: bool>(p: *const u8) -> V {
+unsafe fn load_data<V: Lanes>(p: *const u8) -> V {
     unsafe {
         let v = V::load(p);
-        if REV { v.bswap() } else { v }
+        v.bswap()
     }
 }
 
 /// Folds the `n · L` blocks at `p` into `a` with one reduction, using the
 /// powers in `hp`/`hk` (from [`load_powers`] for exactly `n · L` blocks).
 #[inline(always)]
-unsafe fn ghash_chunk<V: Lanes, const REV: bool>(
+unsafe fn ghash_chunk<V: Lanes>(
     a: __m128i,
     hp: &[V; G],
     hk: &[V; G],
@@ -1120,7 +952,7 @@ unsafe fn ghash_chunk<V: Lanes, const REV: bool>(
     unsafe {
         let mut acc = Acc::<V>::new();
         for j in 0..n {
-            let mut d = load_data::<V, REV>(p.add(16 * V::L * j));
+            let mut d = load_data::<V>(p.add(16 * V::L * j));
             if j == 0 {
                 d = d.xor(V::lane0(a));
             }
@@ -1130,11 +962,11 @@ unsafe fn ghash_chunk<V: Lanes, const REV: bool>(
     }
 }
 
-/// GHASH/POLYVAL over the `n` blocks at `p`: full chunks of `G · L` blocks,
+/// GHASH over the `n` blocks at `p`: full chunks of `G · L` blocks,
 /// then one chunk of the whole vectors left, then (narrower `V` only) the
 /// last `< L` blocks in 128-bit form.
 #[inline(always)]
-unsafe fn ghash_run<V: Lanes, const REV: bool>(
+unsafe fn ghash_run<V: Lanes>(
     htab: &HTable,
     mut a: __m128i,
     mut p: *const u8,
@@ -1147,7 +979,7 @@ unsafe fn ghash_run<V: Lanes, const REV: bool>(
         if n >= G * l {
             load_powers(htab, G * l, G, &mut hp, &mut hk);
             while n >= G * l {
-                a = ghash_chunk::<V, REV>(a, &hp, &hk, p, G);
+                a = ghash_chunk::<V>(a, &hp, &hk, p, G);
                 p = p.add(16 * G * l);
                 n -= G * l;
             }
@@ -1155,7 +987,7 @@ unsafe fn ghash_run<V: Lanes, const REV: bool>(
         let v = n / l;
         if v > 0 {
             load_powers(htab, v * l, v, &mut hp, &mut hk);
-            a = ghash_chunk::<V, REV>(a, &hp, &hk, p, v);
+            a = ghash_chunk::<V>(a, &hp, &hk, p, v);
             p = p.add(16 * v * l);
             n -= v * l;
         }
@@ -1165,7 +997,7 @@ unsafe fn ghash_run<V: Lanes, const REV: bool>(
             let mut hp = [Xmm::zero(); G];
             let mut hk = [Xmm::zero(); G];
             load_powers(htab, n, n, &mut hp, &mut hk);
-            a = ghash_chunk::<Xmm, REV>(a, &hp, &hk, p, n);
+            a = ghash_chunk::<Xmm>(a, &hp, &hk, p, n);
             wipe(&mut hp);
             wipe(&mut hk);
         }
@@ -1174,11 +1006,11 @@ unsafe fn ghash_run<V: Lanes, const REV: bool>(
 }
 
 #[inline(always)]
-unsafe fn ghash_kernel<V: Lanes, const REV: bool>(htab: &HTable, x: u128, data: &[u8]) -> u128 {
+unsafe fn ghash_kernel<V: Lanes>(htab: &HTable, x: u128, data: &[u8]) -> u128 {
     debug_assert!(data.len().is_multiple_of(16));
     unsafe {
         let a = _mm_loadu_si128(x.to_le_bytes().as_ptr() as *const __m128i);
-        let a = ghash_run::<V, REV>(htab, a, data.as_ptr(), data.len() / 16);
+        let a = ghash_run::<V>(htab, a, data.as_ptr(), data.len() / 16);
         let mut out = [0u8; 16];
         _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, a);
         u128::from_le_bytes(out)
@@ -1200,10 +1032,7 @@ unsafe fn dot(a: u128, b: u128) -> u128 {
 }
 
 /// Builds the key table from the POLYVAL-form key `k1` (powers in the
-/// POLYVAL sense: `k_{i+1} = dot(k_i, k1)`). (The kernels also hash
-/// little-endian POLYVAL blocks with `REV = false` over such a table;
-/// AES-GCM-SIV does not use them, as its key changes with every nonce and
-/// a full table per message would cost more than it saves on short ones.)
+/// POLYVAL sense: `k_{i+1} = dot(k_i, k1)`).
 #[inline(always)]
 unsafe fn table_from(k1: u128) -> HTable {
     unsafe {
@@ -1261,10 +1090,10 @@ unsafe fn gcm_group<V: Lanes, const NR: usize>(
             *x = if j == 0 {
                 *c
             } else {
-                ctr_add::<V, CTR32_BE>(*c, inc(j * l))
+                ctr_add::<V>(*c, inc(j * l))
             };
         }
-        *c = ctr_add::<V, CTR32_BE>(*c, inc(G * l));
+        *c = ctr_add::<V>(*c, inc(G * l));
         for x in b.iter_mut() {
             *x = x.bswap().xor(k[0]);
         }
@@ -1277,7 +1106,7 @@ unsafe fn gcm_group<V: Lanes, const NR: usize>(
             }
             if r <= G {
                 let j = r - 1;
-                let mut d = load_data::<V, true>(hsrc.add(16 * l * j));
+                let mut d = load_data::<V>(hsrc.add(16 * l * j));
                 if j == 0 {
                     d = d.xor(V::lane0(*a));
                 }
@@ -1326,7 +1155,7 @@ unsafe fn gcm_kernel<V: Lanes, const NR: usize, const ENC: bool>(
             let mut hp = [V::zero(); G];
             let mut hk = [V::zero(); G];
             load_powers(htab, G * l, G, &mut hp, &mut hk);
-            let mut cv = ctr_add::<V, CTR32_BE>(V::splat(c), lane_index());
+            let mut cv = ctr_add::<V>(V::splat(c), lane_index());
             if ENC {
                 // Encryption hashes the ciphertext of the group `LAG` groups
                 // back, so the GHASH loads never wait on the stores that end
@@ -1335,7 +1164,7 @@ unsafe fn gcm_kernel<V: Lanes, const NR: usize, const ENC: bool>(
                 // have nothing to hash yet.
                 let gb = 16 * G * l;
                 for _ in 0..LAG {
-                    ctr_group::<V, NR, CTR32_BE, G>(&k, &mut cv, p);
+                    ctr_group::<V, NR, G>(&k, &mut cv, p);
                     p = p.add(gb);
                     n -= G * l;
                 }
@@ -1345,7 +1174,7 @@ unsafe fn gcm_kernel<V: Lanes, const NR: usize, const ENC: bool>(
                     n -= G * l;
                 }
                 for i in (1..=LAG).rev() {
-                    a = ghash_chunk::<V, true>(a, &hp, &hk, p.sub(i * gb), G);
+                    a = ghash_chunk::<V>(a, &hp, &hk, p.sub(i * gb), G);
                 }
             } else {
                 // Decryption hashes the ciphertext of the group it is
@@ -1367,15 +1196,19 @@ unsafe fn gcm_kernel<V: Lanes, const NR: usize, const ENC: bool>(
         // hashing the ciphertext (after encrypting, before decrypting).
         if n > 0 {
             if !ENC {
-                a = ghash_run::<V, true>(htab, a, p, n);
+                a = ghash_run::<V>(htab, a, p, n);
             }
-            ctr_run::<V, NR, CTR32_BE>(rkp, c, p, n);
+            ctr_run::<V, NR>(rkp, c, p, n);
             if ENC {
-                a = ghash_run::<V, true>(htab, a, p, n);
+                a = ghash_run::<V>(htab, a, p, n);
             }
         }
         let mut out = [0u8; 16];
         _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, a);
+        #[cfg(test)]
+        if !buf.is_empty() {
+            COMPLETED.set(Some((V::L, buf.len() / 16)));
+        }
         u128::from_le_bytes(out)
     }
 }
@@ -1396,15 +1229,6 @@ macro_rules! tier_entries {
             }
 
             #[target_feature(enable = $feat)]
-            pub(super) unsafe fn ctr<const NR: usize, const MODE: u8>(
-                rk: &[u8],
-                c: &mut [u8; 16],
-                buf: &mut [u8],
-            ) {
-                unsafe { super::ctr_kernel::<$V, NR, MODE>(rk, c, buf) }
-            }
-
-            #[target_feature(enable = $feat)]
             pub(super) unsafe fn cbc_decrypt<const NR: usize>(
                 rk: &[u8],
                 iv: &mut [u8; 16],
@@ -1414,12 +1238,8 @@ macro_rules! tier_entries {
             }
 
             #[target_feature(enable = $feat)]
-            pub(super) unsafe fn ghash<const REV: bool>(
-                htab: &HTable,
-                x: u128,
-                data: &[u8],
-            ) -> u128 {
-                unsafe { super::ghash_kernel::<$V, REV>(htab, x, data) }
+            pub(super) unsafe fn ghash(htab: &HTable, x: u128, data: &[u8]) -> u128 {
+                unsafe { super::ghash_kernel::<$V>(htab, x, data) }
             }
 
             #[target_feature(enable = $feat)]
@@ -1464,7 +1284,7 @@ unsafe fn cbc_encrypt_xmm<const NR: usize>(rk: &[u8], iv: &mut [u8; 16], buf: &m
 #[inline]
 fn check<const NR: usize>(rk: &[u8], buf: &[u8]) {
     assert!(
-        matches!(NR, 10 | 12 | 14) && rk.len() >= 16 * (NR + 1),
+        matches!(NR, 10 | 14) && rk.len() >= 16 * (NR + 1),
         "AES round-key schedule too short for the round count"
     );
     assert!(buf.len().is_multiple_of(16), "whole blocks only");
@@ -1485,29 +1305,6 @@ pub(crate) fn ecb<const NR: usize, const DEC: bool>(t: Tier, rk: &[u8], buf: &mu
             Tier::Xmm => xmm::ecb::<NR, DEC>(rk, buf),
             Tier::Ymm => ymm::ecb::<NR, DEC>(rk, buf),
             Tier::Zmm => zmm::ecb::<NR, DEC>(rk, buf),
-        }
-    }
-}
-
-/// CTR keystream XOR over whole blocks, advancing `c` (flavour `MODE`).
-#[inline]
-pub(crate) fn ctr<const NR: usize, const MODE: u8>(
-    t: Tier,
-    rk: &[u8],
-    c: &mut [u8; 16],
-    buf: &mut [u8],
-) {
-    assert!(
-        detect().is_some_and(|max| t as u8 <= max as u8),
-        "unsupported AES tier"
-    );
-    check::<NR>(rk, buf);
-    // SAFETY: as in `ecb`.
-    unsafe {
-        match t {
-            Tier::Xmm => xmm::ctr::<NR, MODE>(rk, c, buf),
-            Tier::Ymm => ymm::ctr::<NR, MODE>(rk, c, buf),
-            Tier::Zmm => zmm::ctr::<NR, MODE>(rk, c, buf),
         }
     }
 }
@@ -1542,11 +1339,8 @@ pub(crate) fn cbc_decrypt<const NR: usize>(t: Tier, rk: &[u8], iv: &mut [u8; 16]
     }
 }
 
-/// Folds the whole blocks of `data` into the GHASH (`REV`, big-endian
-/// blocks, table from [`ghash_table`]) or POLYVAL (little-endian blocks,
-/// table of POLYVAL powers) accumulator `x`.
 #[inline]
-pub(crate) fn hash_blocks<const REV: bool>(t: Tier, htab: &HTable, x: u128, data: &[u8]) -> u128 {
+pub(crate) fn hash_blocks(t: Tier, htab: &HTable, x: u128, data: &[u8]) -> u128 {
     assert!(
         detect().is_some_and(|max| t as u8 <= max as u8),
         "unsupported AES tier"
@@ -1555,16 +1349,16 @@ pub(crate) fn hash_blocks<const REV: bool>(t: Tier, htab: &HTable, x: u128, data
     // SAFETY: `t` came from `tier()`; the length was checked.
     unsafe {
         match t {
-            Tier::Xmm => xmm::ghash::<REV>(htab, x, data),
-            Tier::Ymm => ymm::ghash::<REV>(htab, x, data),
-            Tier::Zmm => zmm::ghash::<REV>(htab, x, data),
+            Tier::Xmm => xmm::ghash(htab, x, data),
+            Tier::Ymm => ymm::ghash(htab, x, data),
+            Tier::Zmm => zmm::ghash(htab, x, data),
         }
     }
 }
 
 /// GCM bulk over the whole blocks of `buf` (see [`gcm`]): CTR from counter
 /// block `ctr` and GHASH of the ciphertext into `x`, with an AES schedule of
-/// `nr ∈ {10, 12, 14}` rounds. Returns the accumulator.
+/// `nr ∈ {10, 14}` rounds. Returns the accumulator.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gcm_crypt(
@@ -1599,9 +1393,8 @@ pub(crate) fn gcm_crypt(
     }
     match nr {
         10 => go!(10),
-        12 => go!(12),
         14 => go!(14),
-        _ => panic!("AES round count must be 10, 12 or 14"),
+        _ => panic!("AES round count must be 10 or 14"),
     }
 }
 
@@ -1614,7 +1407,7 @@ pub(crate) fn gcm_crypt(
 #[cfg(test)]
 mod tests {
     use super::test_cap;
-    use crate::cipher::{Aes128, Aes192, Aes256, BlockCipher, Cbc, Ctr};
+    use crate::cipher::{Aes128, Aes256, BlockCipher, Cbc};
     use std::vec::Vec;
 
     fn fill(seed: u64, out: &mut [u8]) {
@@ -1650,13 +1443,10 @@ mod tests {
     macro_rules! per_key {
         ($body:ident) => {{
             let mut k16 = [0u8; 16];
-            let mut k24 = [0u8; 24];
             let mut k32 = [0u8; 32];
             fill(16, &mut k16);
-            fill(24, &mut k24);
             fill(32, &mut k32);
             $body(&Aes128::new(&k16), &Aes128::new_software(&k16), "AES-128");
-            $body(&Aes192::new(&k24), &Aes192::new_software(&k24), "AES-192");
             $body(&Aes256::new(&k32), &Aes256::new_software(&k32), "AES-256");
         }};
     }
@@ -1678,54 +1468,6 @@ mod tests {
             }
         }
         for cap in test_cap::caps("aes ecb") {
-            test_cap::with(cap, || per_key!(run));
-        }
-    }
-
-    #[test]
-    fn ctr_tiers_match_portable() {
-        fn run<C: BlockCipher + Clone>(hw: &C, sw: &C, name: &str) {
-            // Counter starts: plain, about to carry out of the low 64 bits,
-            // and about to wrap the whole 128-bit block.
-            let mut ivs = [[0u8; 16]; 3];
-            fill(7, &mut ivs[0]);
-            ivs[1] = (u128::from(u64::MAX - 5) | 0xabcd << 64).to_be_bytes();
-            ivs[2] = (u128::MAX - 9).to_be_bytes();
-            let mut lens: Vec<usize> = (0..=600).collect();
-            lens.extend([16 * 1024 + 5, 65536 + 31]);
-            for iv in &ivs {
-                for &len in &lens {
-                    let mut buf = std::vec![0u8; len + 1];
-                    fill(len as u64 ^ 0x55, &mut buf);
-                    let mut want = buf[1..].to_vec();
-                    Ctr::new(sw.clone(), iv).apply_keystream(&mut want);
-                    Ctr::new(hw.clone(), iv).apply_keystream(&mut buf[1..]);
-                    assert_eq!(&buf[1..], &want[..], "{name} len={len} iv={iv:02x?}");
-                }
-                // Streaming in uneven pieces continues the counter exactly.
-                let mut data = std::vec![0u8; 3000];
-                fill(99, &mut data);
-                let mut want = data.clone();
-                Ctr::new(sw.clone(), iv).apply_keystream(&mut want);
-                let mut c = Ctr::new(hw.clone(), iv);
-                let mut off = 0;
-                for (i, step) in [5usize, 16, 600, 1, 513, 31, 1024]
-                    .iter()
-                    .cycle()
-                    .enumerate()
-                {
-                    if off >= data.len() || i > 100 {
-                        break;
-                    }
-                    let end = (off + step).min(data.len());
-                    c.apply_keystream(&mut data[off..end]);
-                    off = end;
-                }
-                c.apply_keystream(&mut data[off..]);
-                assert_eq!(data, want, "{name} streamed iv={iv:02x?}");
-            }
-        }
-        for cap in test_cap::caps("aes ctr") {
             test_cap::with(cap, || per_key!(run));
         }
     }
@@ -1788,4 +1530,58 @@ fn cpu_profile_tier() {
         }
         _ => {}
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static COMPLETED: core::cell::Cell<Option<(usize,usize)>> = const {core::cell::Cell::new(None)};
+}
+
+#[test]
+fn tls_gcm_dispatch() {
+    use crate::tls::{
+        ContentType,
+        crypto::{AeadAlg, HashAlg, RecordCrypter, Secret, aead12::RecordCrypter12},
+    };
+    let data = [42; 16384];
+    let alg = AeadAlg::Aes128Gcm;
+    let mut wire = alloc::vec::Vec::new();
+    let expected = tier().map(|t| (1usize << (t as usize - 1), data.len() / 16));
+    if std::env::var_os("STRAUMR_EXPECT_XMM").is_some() {
+        assert!(!core::hint::black_box(cfg!(any(
+            target_feature = "avx",
+            target_feature = "aes",
+            target_feature = "pclmulqdq",
+            target_feature = "ssse3"
+        ))));
+        assert_eq!(tier(), Some(Tier::Xmm));
+    }
+    macro_rules! exchange {
+        ($ctor:expr $(,$version:expr)?) => {{
+            let mut enc = $ctor;
+            let mut dec = $ctor;
+            wire.clear();
+            COMPLETED.set(None);
+            enc.encrypt_into(ContentType::ApplicationData, $($version,)? &data, &mut wire).unwrap();
+            assert_eq!(COMPLETED.take(), expected);
+            let (_, plain) = dec.decrypt(wire[..5].try_into().unwrap(), &wire[5..]).unwrap();
+            assert_eq!(plain, data);
+            assert_eq!(COMPLETED.take(), expected);
+        }};
+    }
+    exchange!(
+        RecordCrypter12::new(alg, &[1; 16], &[2; 4]),
+        crate::tls::ProtocolVersion::TLSv1_2
+    );
+    exchange!(RecordCrypter::new(
+        HashAlg::Sha256,
+        alg,
+        16,
+        &Secret::new(&[3; 32])
+    ));
+    std::eprintln!(
+        "TLS 1.2 and 1.3 seal/open completed {:?}, lanes and full blocks {:?}",
+        tier(),
+        expected
+    );
 }

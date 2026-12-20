@@ -11,7 +11,7 @@
 //! `vld1q` per round key per group of blocks - never copied into a stack
 //! array, so there is no schedule spill to wipe and no memcpy prologue.
 //!
-//! The round count is a const generic (`NR` ∈ {10, 12, 14}): each `Aes*`
+//! The round count is a const generic (`NR` ∈ {10, 14}): each `Aes*`
 //! variant monomorphises its own kernels, so the round loops unroll fully and
 //! the key offsets are immediates. The batch kernels are *round-major* over
 //! eight independent blocks (all eight through round `r`, then round `r+1`):

@@ -18,11 +18,11 @@
 /// Whether a hardware SHA-256 backend is available.
 #[cfg(target_arch = "x86_64")]
 pub(super) fn sha256_supported() -> bool {
-    !crate::ct::force_portable() && crate::cpu::sha_ni()
+    crate::cpu::sha()
 }
 #[cfg(target_arch = "aarch64")]
 pub(super) fn sha256_supported() -> bool {
-    !crate::ct::force_portable() && crate::cpu::sha2()
+    crate::cpu::sha2()
 }
 
 /// SHA-256 compression of one 64-byte block, dispatched to the active backend.
@@ -45,7 +45,7 @@ pub(super) unsafe fn compress256(h: &mut [u32; 8], block: &[u8; 64]) {
 /// # Safety
 /// The caller must have checked [`sha256_supported`] (see [`compress256`]).
 pub(super) unsafe fn compress256_blocks(h: &mut [u32; 8], data: &[u8]) {
-    debug_assert!(data.len().is_multiple_of(64));
+    assert!(data.len().is_multiple_of(64));
     assert!(sha256_supported(), "hardware SHA-256 backend not available");
     if data.is_empty() {
         return;
@@ -67,7 +67,7 @@ pub(super) unsafe fn compress256_blocks(h: &mut [u32; 8], data: &[u8]) {
 #[cfg(target_arch = "aarch64")]
 pub(super) fn sha512_supported() -> bool {
     // The SHA512 instructions are reported under the FEAT_SHA512 / "sha3" gate.
-    !crate::ct::force_portable() && crate::cpu::sha3()
+    crate::cpu::sha3()
 }
 
 /// SHA-512 compression of one 128-byte block (aarch64 hardware only; never
@@ -92,11 +92,11 @@ pub(super) unsafe fn compress512(h: &mut [u64; 8], block: &[u8; 128]) {
 /// SHA-1 dispatch is a different call site.
 #[cfg(target_arch = "x86_64")]
 pub(super) fn sha1_supported() -> bool {
-    !crate::ct::force_portable() && crate::cpu::sha_ni()
+    crate::cpu::sha()
 }
 #[cfg(target_arch = "aarch64")]
 pub(super) fn sha1_supported() -> bool {
-    !crate::ct::force_portable() && crate::cpu::sha2()
+    crate::cpu::sha2()
 }
 
 /// SHA-1 compression of one 64-byte block, dispatched to the active backend.
@@ -118,7 +118,7 @@ pub(super) unsafe fn compress_sha1(h: &mut [u32; 5], block: &[u8; 64]) {
 /// # Safety
 /// The caller must have checked [`sha1_supported`] (see [`compress_sha1`]).
 pub(super) unsafe fn compress_sha1_blocks(h: &mut [u32; 5], data: &[u8]) {
-    debug_assert!(data.len().is_multiple_of(64));
+    assert!(data.len().is_multiple_of(64));
     assert!(sha1_supported(), "hardware SHA-1 backend not available");
     if data.is_empty() {
         return;

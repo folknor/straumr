@@ -55,7 +55,7 @@ const TWO_P: i64 = 0xffffffffffffe;
 
 /// Whether the IFMA ladder may run.
 pub(crate) fn supported() -> bool {
-    !crate::ct::force_portable() && cpu_has_ifma()
+    cpu_has_ifma()
 }
 
 /// The CPU features the `target_feature` kernels below need - the safety

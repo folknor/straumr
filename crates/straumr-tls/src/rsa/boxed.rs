@@ -15,7 +15,9 @@ use super::{Error, Pkcs1Digest, PssShake};
 use crate::bignum::{BoxedMontModulus, BoxedUint};
 use crate::ct::ConstantTimeEq;
 use crate::hash::{Digest, HmacSha256, Sha256};
-use crate::rng::{CryptoRng, RngCore};
+#[cfg(test)]
+use crate::rng::CryptoRng;
+use crate::rng::RngCore;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 /// A runtime-sized RSA public key.
@@ -889,6 +891,7 @@ fn validate_crt_consistency(
     Ok(())
 }
 
+#[cfg(test)]
 /// Whether `e` is a public exponent key generation can use for a `bits`-bit
 /// modulus: odd, `≥ 3`, below `2^256` (FIPS 186-5 §A.1.1), and below
 /// `2^(bits − 1)` - the generated `n` is at least that, so `e < n` holds and
@@ -909,6 +912,7 @@ fn keygen_exponent_ok(bits: usize, e: &BoxedUint) -> bool {
 /// parse build an unbounded number of Montgomery contexts.
 pub(crate) const MAX_RSA_PRIMES: usize = 8;
 
+#[cfg(test)]
 /// Left-pads a raw-primitive `input` to the modulus width `k` and checks it
 /// is a representative `< n` (RFC 8017 §5.1.1 / §5.1.2 step 1). The input
 /// may be secret (the message of a raw private-key "encryption"), so the
@@ -947,6 +951,7 @@ impl BoxedRsaPublicKey {
         BoxedRsaPublicKey { n, e, mont, k }
     }
 
+    #[cfg(test)]
     /// Builds a public key from modulus `n` and exponent `e`, rejecting
     /// modulus sizes outside `[MIN_RSA_BITS, MAX_RSA_BITS]` and exponents
     /// that fail the public-exponent shape check (i.e. `e < 3`, `e` even,
@@ -956,6 +961,7 @@ impl BoxedRsaPublicKey {
         Self::try_new_with_floor(n, e, MIN_RSA_BITS)
     }
 
+    #[cfg(test)]
     /// **Insecure.** [`try_new`](Self::try_new) with the modulus floor
     /// lowered from 1024 to [`MIN_RSA_INSECURE_BITS`] (256) bits, for
     /// interop with legacy / test keys such as 512-bit ones. Every other
@@ -967,6 +973,7 @@ impl BoxedRsaPublicKey {
         Self::try_new_with_floor(n, e, MIN_RSA_INSECURE_BITS)
     }
 
+    #[cfg(test)]
     fn try_new_with_floor(n: BoxedUint, e: BoxedUint, min_bits: usize) -> Result<Self, Error> {
         let bits = n.bit_len();
         if !(min_bits..=MAX_RSA_BITS).contains(&bits) {
@@ -988,6 +995,7 @@ impl BoxedRsaPublicKey {
         &self.e
     }
 
+    #[cfg(test)]
     /// The raw RSA public operation `m^e mod n` (RFC 8017 §5.1.1 RSAEP /
     /// §5.2.2 RSAVP1) with no padding: the primitive behind OpenSSL's
     /// `RSA_public_encrypt` / `RSA_public_decrypt` with `RSA_NO_PADDING`.
@@ -1062,6 +1070,7 @@ impl BoxedRsaPublicKey {
         emsa::verify_pss_with_salt_len::<D, M, _>(self, msg, sig, salt_len, &mut em, &mut db)
     }
 
+    #[cfg(test)]
     /// Verifies an RSA-PSS signature over `msg`, recovering the salt length
     /// from the encoded message (accepts any valid salt length). Use this for
     /// interop with signers that do not use the salt-length == digest-length
@@ -1070,6 +1079,7 @@ impl BoxedRsaPublicKey {
         self.verify_pss_any_salt_mgf::<D, D>(msg, sig)
     }
 
+    #[cfg(test)]
     /// [`verify_pss_any_salt`](Self::verify_pss_any_salt) with a distinct
     /// MGF1 hash `M` (RFC 8017 §8.1 allows it to differ from the message
     /// hash `D`). The common case is `M == D`, which is
@@ -1103,6 +1113,7 @@ impl BoxedRsaPublicKey {
         emsa::verify_pss_shake::<X, _>(self, msg, sig, Some(salt_len), &mut em, &mut db)
     }
 
+    #[cfg(test)]
     /// [`verify_pss_shake`](Self::verify_pss_shake) recovering the salt
     /// length from the encoded message (accepts any valid salt length).
     pub fn verify_pss_shake_any_salt<X: PssShake>(
@@ -1112,52 +1123,6 @@ impl BoxedRsaPublicKey {
     ) -> Result<(), Error> {
         let (mut em, mut db) = (vec![0u8; self.k], vec![0u8; self.k]);
         emsa::verify_pss_shake::<X, _>(self, msg, sig, None, &mut em, &mut db)
-    }
-
-    /// Encrypts `msg` with PKCS#1 v1.5.
-    ///
-    /// `rng` must be a cryptographically secure CSPRNG (see [`CryptoRng`]) -
-    /// the random padding bytes are part of the security argument.
-    pub fn encrypt_pkcs1v15<R: RngCore + CryptoRng>(
-        &self,
-        msg: &[u8],
-        rng: &mut R,
-    ) -> Result<Vec<u8>, Error> {
-        let mut out = vec![0u8; self.k];
-        emsa::encrypt_pkcs1v15(self, msg, rng, &mut out)?;
-        Ok(out)
-    }
-
-    /// Encrypts `msg` with RSAES-OAEP (RFC 8017 §7.1.1), hashing with `D` and
-    /// binding the optional `label`.
-    ///
-    /// `rng` must be a cryptographically secure CSPRNG (see [`CryptoRng`]) -
-    /// OAEP's security reduction depends on the seed being unpredictable.
-    pub fn encrypt_oaep<D: Digest, R: RngCore + CryptoRng>(
-        &self,
-        msg: &[u8],
-        label: &[u8],
-        rng: &mut R,
-    ) -> Result<Vec<u8>, Error> {
-        self.encrypt_oaep_mgf::<D, D, R>(msg, label, rng)
-    }
-
-    /// [`encrypt_oaep`](Self::encrypt_oaep) with a distinct MGF1 hash: `D`
-    /// hashes the label (and sets the seed length and message capacity), `M`
-    /// is the digest MGF1 masks the seed and data block with. RFC 8017 §7.1
-    /// allows `M` to differ from `D` (`RSAES-OAEP-params` names
-    /// `maskGenAlgorithm` separately); the common case is `M == D`, which is
-    /// [`encrypt_oaep`](Self::encrypt_oaep). The decryptor must use the same
-    /// pair ([`decrypt_oaep_mgf`](BoxedRsaPrivateKey::decrypt_oaep_mgf)).
-    pub fn encrypt_oaep_mgf<D: Digest, M: Digest, R: RngCore + CryptoRng>(
-        &self,
-        msg: &[u8],
-        label: &[u8],
-        rng: &mut R,
-    ) -> Result<Vec<u8>, Error> {
-        let mut out = vec![0u8; self.k];
-        emsa::encrypt_oaep::<D, M, _, _>(self, msg, label, rng, &mut out)?;
-        Ok(out)
     }
 }
 
@@ -1280,6 +1245,7 @@ impl BoxedRsaPrivateKey {
         }
     }
 
+    #[cfg(test)]
     /// Builds a two-prime private key from all eight RFC 8017 §3.2
     /// `RSAPrivateKey` components - `n`, `e`, `d`, `p`, `q`,
     /// `dP = d mod (p − 1)`, `dQ = d mod (q − 1)` and `qInv = q⁻¹ mod p`
@@ -1345,6 +1311,7 @@ impl BoxedRsaPrivateKey {
         Ok(key)
     }
 
+    #[cfg(test)]
     /// The number of prime factors the key carries: `2` for a two-prime key
     /// (including one imported without its primes), `u ≥ 3` for a
     /// multi-prime key (RFC 8017 §3.2).
@@ -1352,6 +1319,7 @@ impl BoxedRsaPrivateKey {
         2 + self.other_primes.len()
     }
 
+    #[cfg(test)]
     /// Generates a runtime-sized RSA key pair with a `bits`-bit modulus and
     /// public exponent `e` (commonly 65537). The primes are `⌈bits/2⌉` and
     /// `⌊bits/2⌋` bits (equal for an even `bits`), each with its top two bits
@@ -1404,6 +1372,7 @@ impl BoxedRsaPrivateKey {
         Self::generate_unchecked(bits, e, rng, rounds)
     }
 
+    #[cfg(test)]
     /// Fallible [`generate`](Self::generate): any `bits` in
     /// `256..=16384` (odd sizes included), returning an error instead of
     /// panicking on out-of-range parameters.
@@ -1428,6 +1397,7 @@ impl BoxedRsaPrivateKey {
         Ok(Self::generate_unchecked(bits, e, rng, rounds))
     }
 
+    #[cfg(test)]
     /// The key-generation loop proper, for parameters [`generate`] /
     /// [`try_generate`] have already checked.
     ///
@@ -1515,6 +1485,7 @@ impl BoxedRsaPrivateKey {
         }
     }
 
+    #[cfg(test)]
     /// The CRT parameters `(dP, dQ, qInv)` of RFC 8017 §3.2 -
     /// `d mod (p − 1)`, `d mod (q − 1)` and `q⁻¹ mod p` (OpenSSL's `dmp1`,
     /// `dmq1`, `iqmp`) - as the private operation uses them. `None` for a
@@ -1528,6 +1499,7 @@ impl BoxedRsaPrivateKey {
         self.crt.as_deref().map(|c| (&c.dp, &c.dq, &c.qinv))
     }
 
+    #[cfg(test)]
     /// The raw RSA private operation `c^d mod n` (RFC 8017 §5.1.2 RSADP /
     /// §5.2.1 RSASP1) with no padding: the primitive behind OpenSSL's
     /// `RSA_private_decrypt` / `RSA_private_encrypt` with `RSA_NO_PADDING`.
@@ -1598,6 +1570,7 @@ impl BoxedRsaPrivateKey {
         Ok(out)
     }
 
+    #[cfg(test)]
     /// Signs `msg` with RSA-PSS using an explicit salt length (in octets).
     /// `salt_len == 0` is permitted; the maximum is bounded by the modulus
     /// size (`Error::MessageTooLong` otherwise).
@@ -1610,6 +1583,7 @@ impl BoxedRsaPrivateKey {
         self.sign_pss_with_salt_len_mgf::<D, D, R>(msg, salt_len, rng)
     }
 
+    #[cfg(test)]
     /// [`sign_pss_with_salt_len`](Self::sign_pss_with_salt_len) with a
     /// distinct MGF1 hash `M` (RFC 8017 §8.1 allows it to differ from the
     /// message hash `D`). The common case is `M == D`, which is
@@ -1625,6 +1599,7 @@ impl BoxedRsaPrivateKey {
         Ok(out)
     }
 
+    #[cfg(test)]
     /// Signs `msg` with RSASSA-PSS-SHAKE (RFC 8702): `X` (SHAKE128 or
     /// SHAKE256) is the hash and the mask generation function, the salt is
     /// `X::OUTPUT_LEN` octets (the RFC 8702 §3.1 profile).
@@ -1636,6 +1611,7 @@ impl BoxedRsaPrivateKey {
         self.sign_pss_shake_with_salt_len::<X, R>(msg, X::OUTPUT_LEN, rng)
     }
 
+    #[cfg(test)]
     /// [`sign_pss_shake`](Self::sign_pss_shake) with an explicit salt length
     /// (in octets; `0` is permitted, the maximum is bounded by the modulus
     /// size - `Error::MessageTooLong` otherwise).
@@ -1647,130 +1623,6 @@ impl BoxedRsaPrivateKey {
     ) -> Result<Vec<u8>, Error> {
         let mut out = vec![0u8; self.k];
         emsa::sign_pss_shake::<X, _, R>(self, msg, salt_len, rng, &mut out)?;
-        Ok(out)
-    }
-
-    /// Decrypts a PKCS#1 v1.5 ciphertext.
-    ///
-    /// # Security
-    ///
-    /// The padding check itself is constant-time, but the returned `Vec`'s
-    /// **length** (and the success / [`Error::Decryption`] distinction)
-    /// reveals the position of the PKCS#1 v1.5 separator byte. An adaptive
-    /// chosen-ciphertext attacker who observes the protocol response can
-    /// mount a Bleichenbacher / Marvin / ROBOT-class oracle.
-    ///
-    /// For TLS 1.0-1.2 RSA key transport, CMS / PKCS#7, JOSE RSA1_5, and
-    /// other contexts where the plaintext length is known at the protocol
-    /// layer, use [`decrypt_pkcs1v15_session`](Self::decrypt_pkcs1v15_session)
-    /// instead. For new code, prefer OAEP via
-    /// [`decrypt_oaep`](Self::decrypt_oaep).
-    pub fn decrypt_pkcs1v15(&self, ct: &[u8]) -> Result<Vec<u8>, Error> {
-        let mut scratch = vec![0u8; self.k];
-        let mut out = vec![0u8; self.k];
-        // `scratch` holds the decrypted EM (padding + plaintext); wipe it on
-        // every exit path before the Vec is freed.
-        let res = emsa::decrypt_pkcs1v15(self, ct, &mut scratch, &mut out);
-        super::wipe(&mut scratch);
-        let n = res?;
-        out.truncate(n);
-        Ok(out)
-    }
-
-    /// Decrypts a PKCS#1 v1.5 ciphertext with implicit rejection (RFC 8017
-    /// §7.2.2 Note, the "Marvin" / TLS 1.2-style mitigation against
-    /// Bleichenbacher's attack).
-    ///
-    /// On padding failure, returns a deterministic pseudorandom buffer of
-    /// length `expected_len` derived from the ciphertext bytes and a
-    /// per-key secret. The caller (and any external observer) cannot
-    /// distinguish a real decryption from a synthetic one in timing, error
-    /// path, or output length - the only way to defeat a Bleichenbacher
-    /// oracle when the caller's downstream behavior would otherwise leak
-    /// the padding outcome.
-    ///
-    /// The returned `Vec` is always exactly `expected_len` bytes: PKCS#1
-    /// v1.5 padding alone cannot recover the intended plaintext length, so
-    /// the protocol must agree on it (e.g. TLS RSA key transport:
-    /// `expected_len = 48` for the 48-byte pre-master secret). A ciphertext
-    /// that decrypts to valid padding but a plaintext of a *different*
-    /// length is treated exactly like malformed padding and yields the
-    /// synthetic output (RFC 5246 §7.4.7.1).
-    ///
-    /// # Errors
-    /// Only [`Error::InvalidLength`] when `ct.len()` does not equal the
-    /// modulus octet length. All other failure modes are folded into the
-    /// synthetic plaintext.
-    pub fn decrypt_pkcs1v15_session(
-        &self,
-        ct: &[u8],
-        expected_len: usize,
-    ) -> Result<Vec<u8>, Error> {
-        let mut scratch = vec![0u8; self.k];
-        let mut out = vec![0u8; expected_len];
-        let res = emsa::decrypt_pkcs1v15_session(self, ct, &mut scratch, &mut out);
-        super::wipe(&mut scratch);
-        res?;
-        Ok(out)
-    }
-
-    /// Decrypts a PKCS#1 v1.5 ciphertext with **implicit rejection** and a
-    /// pseudo-random output length - the mitigation for callers that cannot
-    /// pin an expected plaintext length the way
-    /// [`decrypt_pkcs1v15_session`](Self::decrypt_pkcs1v15_session) requires.
-    ///
-    /// On malformed padding (or an out-of-range ciphertext) this returns a
-    /// pseudo-random message of pseudo-random length, both derived from the
-    /// ciphertext and a secret bound to this key, instead of an error. An
-    /// adaptive chosen-ciphertext attacker therefore learns nothing from the
-    /// success/failure distinction *or* from the returned length, closing the
-    /// Bleichenbacher / Marvin / ROBOT oracle that
-    /// [`decrypt_pkcs1v15`](Self::decrypt_pkcs1v15) leaves open. The
-    /// application must authenticate the recovered plaintext by other means
-    /// (as every sound PKCS#1 v1.5 protocol already does).
-    ///
-    /// # Errors
-    /// Only [`Error::InvalidLength`] when `ct.len()` does not equal the
-    /// modulus octet length.
-    pub fn decrypt_pkcs1v15_implicit(&self, ct: &[u8]) -> Result<Vec<u8>, Error> {
-        let mut scratch = vec![0u8; self.k];
-        let mut out = vec![0u8; self.k];
-        let res = emsa::decrypt_pkcs1v15_implicit(self, ct, &mut scratch, &mut out);
-        super::wipe(&mut scratch);
-        let n = match res {
-            Ok(n) => n,
-            Err(e) => {
-                super::wipe(&mut out);
-                return Err(e);
-            }
-        };
-        out.truncate(n);
-        Ok(out)
-    }
-
-    /// Decrypts an RSAES-OAEP ciphertext (RFC 8017 §7.1.2). Hash `D` and
-    /// `label` must match those used at encryption.
-    pub fn decrypt_oaep<D: Digest>(&self, ct: &[u8], label: &[u8]) -> Result<Vec<u8>, Error> {
-        self.decrypt_oaep_mgf::<D, D>(ct, label)
-    }
-
-    /// [`decrypt_oaep`](Self::decrypt_oaep) with a distinct MGF1 hash: `D`
-    /// is the label hash, `M` the digest MGF1 unmasks with. RFC 8017 §7.1
-    /// allows `M` to differ from `D`; the common case is `M == D`, which is
-    /// [`decrypt_oaep`](Self::decrypt_oaep). Both must match the encryptor's
-    /// ([`encrypt_oaep_mgf`](BoxedRsaPublicKey::encrypt_oaep_mgf)) - a wrong
-    /// `M` is reported as [`Error::Decryption`] exactly like a wrong label.
-    pub fn decrypt_oaep_mgf<D: Digest, M: Digest>(
-        &self,
-        ct: &[u8],
-        label: &[u8],
-    ) -> Result<Vec<u8>, Error> {
-        let mut scratch = vec![0u8; self.k];
-        let mut out = vec![0u8; self.k];
-        let res = emsa::decrypt_oaep::<D, M, _>(self, ct, label, &mut scratch, &mut out);
-        super::wipe(&mut scratch);
-        let n = res?;
-        out.truncate(n);
         Ok(out)
     }
 }
@@ -1819,12 +1671,6 @@ impl RawPrivate for BoxedRsaPrivateKey {
         // `out` is the raw private-op result (decrypted EM / signature
         // representative): wipe the temporary before its Vec is freed.
         super::wipe(&mut out);
-    }
-    fn secret_seed(&self) -> [u8; 32] {
-        self.blinding_seed
-    }
-    fn modulus_be_into(&self, out: &mut [u8]) {
-        out.copy_from_slice(&self.n.to_be_bytes(self.k));
     }
 }
 
@@ -1882,6 +1728,7 @@ impl BoxedRsaPublicKey {
         encode_sequence(&[algid, encode_bit_string(&self.to_pkcs1_der())].concat())
     }
 
+    #[cfg(test)]
     /// Encodes the key as a PEM `-----BEGIN PUBLIC KEY-----` document
     /// (RFC 7468). The body is [`to_spki_der`](Self::to_spki_der). Note the
     /// label has no `RSA ` prefix - the OID inside the SPKI disambiguates
@@ -1900,6 +1747,7 @@ impl BoxedRsaPublicKey {
         Self::from_spki_der_with_floor(der, MIN_RSA_BITS)
     }
 
+    #[cfg(test)]
     /// **Insecure.** [`from_spki_der`](Self::from_spki_der) accepting
     /// moduli down to [`MIN_RSA_INSECURE_BITS`] (256) bits instead of 1024
     /// - see [`try_new_insecure`](Self::try_new_insecure).
@@ -1923,6 +1771,7 @@ impl BoxedRsaPublicKey {
         Self::from_pkcs1_der_with_floor(key_bits, min_bits)
     }
 
+    #[cfg(test)]
     /// Parses an SPKI PEM document (`-----BEGIN PUBLIC KEY-----`, RFC 7468).
     /// The legacy `RSA PUBLIC KEY` label (PKCS#1) is **not** accepted here -
     /// use [`from_pkcs1_der`](Self::from_pkcs1_der) after a PEM strip for
@@ -1931,6 +1780,7 @@ impl BoxedRsaPublicKey {
         Self::from_spki_der(&crate::der::pem_decode(pem, "PUBLIC KEY")?)
     }
 
+    #[cfg(test)]
     /// **Insecure.** [`from_spki_pem`](Self::from_spki_pem) accepting
     /// moduli down to [`MIN_RSA_INSECURE_BITS`] (256) bits instead of 1024.
     pub fn from_spki_pem_insecure(pem: &str) -> Result<Self, crate::der::Error> {
@@ -1975,6 +1825,7 @@ impl BoxedRsaPrivateKey {
     /// moduli down to [`MIN_RSA_INSECURE_BITS`] (256) bits instead of 1024,
     /// for legacy / test keys (e.g. 512-bit). Every consistency check still
     /// runs. A key this small offers no security.
+    #[cfg(test)]
     pub fn from_pkcs1_der_insecure(der: &[u8]) -> Result<Self, crate::der::Error> {
         Self::from_pkcs1_der_with_floor(der, MIN_RSA_INSECURE_BITS)
     }
@@ -2066,6 +1917,7 @@ impl BoxedRsaPrivateKey {
         )?))
     }
 
+    #[cfg(test)]
     /// **Insecure.** [`from_pkcs1_pem`](Self::from_pkcs1_pem) accepting
     /// moduli down to [`MIN_RSA_INSECURE_BITS`] (256) bits instead of 1024.
     pub fn from_pkcs1_pem_insecure(pem: &str) -> Result<Self, crate::der::Error> {
@@ -2211,6 +2063,7 @@ impl BoxedRsaPrivateKey {
         Self::from_pkcs8_der_with_floor(der, MIN_RSA_BITS)
     }
 
+    #[cfg(test)]
     /// **Insecure.** [`from_pkcs8_der`](Self::from_pkcs8_der) accepting
     /// moduli down to [`MIN_RSA_INSECURE_BITS`] (256) bits instead of 1024
     /// - see [`from_pkcs1_der_insecure`](Self::from_pkcs1_der_insecure).
@@ -2254,6 +2107,7 @@ impl BoxedRsaPrivateKey {
         )?))
     }
 
+    #[cfg(test)]
     /// **Insecure.** [`from_pkcs8_pem`](Self::from_pkcs8_pem) accepting
     /// moduli down to [`MIN_RSA_INSECURE_BITS`] (256) bits instead of 1024.
     pub fn from_pkcs8_pem_insecure(pem: &str) -> Result<Self, crate::der::Error> {
@@ -2308,6 +2162,7 @@ impl BoxedRsaPrivateKey {
         Self::from_pkcs8_der(&inner)
     }
 
+    #[cfg(test)]
     /// PEM-wrapped variant of [`Self::from_pkcs8_der_encrypted`].
     pub fn from_pkcs8_pem_encrypted(pem: &str, password: &[u8]) -> Result<Self, crate::der::Error> {
         let inner = crate::zeroize::Zeroizing::new(
@@ -2315,31 +2170,6 @@ impl BoxedRsaPrivateKey {
                 .map_err(|_| crate::der::Error::Malformed)?,
         );
         Self::from_pkcs8_der(&inner)
-    }
-
-    /// **Insecure.** [`from_pkcs8_der_encrypted`](Self::from_pkcs8_der_encrypted)
-    /// accepting moduli down to [`MIN_RSA_INSECURE_BITS`] (256) bits.
-    pub fn from_pkcs8_der_encrypted_insecure(
-        der: &[u8],
-        password: &[u8],
-    ) -> Result<Self, crate::der::Error> {
-        let inner = crate::zeroize::Zeroizing::new(
-            crate::kdf::pbes2::decrypt(der, password).map_err(|_| crate::der::Error::Malformed)?,
-        );
-        Self::from_pkcs8_der_insecure(&inner)
-    }
-
-    /// **Insecure.** [`from_pkcs8_pem_encrypted`](Self::from_pkcs8_pem_encrypted)
-    /// accepting moduli down to [`MIN_RSA_INSECURE_BITS`] (256) bits.
-    pub fn from_pkcs8_pem_encrypted_insecure(
-        pem: &str,
-        password: &[u8],
-    ) -> Result<Self, crate::der::Error> {
-        let inner = crate::zeroize::Zeroizing::new(
-            crate::kdf::pbes2::decrypt_pem(pem, password)
-                .map_err(|_| crate::der::Error::Malformed)?,
-        );
-        Self::from_pkcs8_der_insecure(&inner)
     }
 }
 
@@ -2368,9 +2198,8 @@ mod tests {
     }
 
     /// The boxed `_mgf` twins: `<D, D>` is byte-identical to the
-    /// single-digest form (PSS and OAEP, identically seeded DRBGs), a
+    /// single-digest form (PSS, identically seeded DRBGs), a
     /// `<SHA-256, MGF1-SHA-1>` PSS signature verifies only under that pair,
-    /// and a `<SHA-256, MGF1-SHA-1>` OAEP ciphertext decrypts only under it.
     #[test]
     fn boxed_mgf_twins() {
         let (_, pk) = boxed_pub();
@@ -2415,38 +2244,6 @@ mod tests {
             pk.verify_pss_mgf::<Sha256, Sha1>(b"other", &sig),
             Err(Error::Verification)
         );
-
-        let a = pk
-            .encrypt_oaep::<Sha256, _>(b"secret", b"label", &mut drbg())
-            .unwrap();
-        let b = pk
-            .encrypt_oaep_mgf::<Sha256, Sha256, _>(b"secret", b"label", &mut drbg())
-            .unwrap();
-        assert_eq!(a, b);
-        assert_eq!(
-            sk.decrypt_oaep_mgf::<Sha256, Sha256>(&a, b"label").unwrap(),
-            b"secret"
-        );
-
-        let ct = pk
-            .encrypt_oaep_mgf::<Sha256, Sha1, _>(b"secret", b"label", &mut drbg())
-            .unwrap();
-        assert_eq!(
-            sk.decrypt_oaep_mgf::<Sha256, Sha1>(&ct, b"label").unwrap(),
-            b"secret"
-        );
-        assert_eq!(
-            sk.decrypt_oaep::<Sha256>(&ct, b"label"),
-            Err(Error::Decryption)
-        );
-        assert_eq!(
-            sk.decrypt_oaep_mgf::<Sha1, Sha256>(&ct, b"label"),
-            Err(Error::Decryption)
-        );
-        assert_eq!(
-            sk.decrypt_oaep_mgf::<Sha256, Sha1>(&ct, b"other"),
-            Err(Error::Decryption)
-        );
     }
 
     /// Builds a boxed public key from the const-generic test key.
@@ -2460,18 +2257,6 @@ mod tests {
         let boxed =
             BoxedRsaPublicKey::new(BoxedUint::from_be_bytes(&n), BoxedUint::from_be_bytes(&e));
         (key, boxed)
-    }
-
-    #[test]
-    fn boxed_oaep_encrypts_const_generic_decrypts() {
-        let (key, boxed) = boxed_pub();
-        let mut r = HmacDrbg::<Sha256>::new(b"boxed-oaep", b"nonce", &[]);
-        let msg = b"OAEP from a runtime-sized public key";
-        let ct = boxed
-            .encrypt_oaep::<Sha256, _>(msg, b"label", &mut r)
-            .unwrap();
-        // The const-generic private key decrypts.
-        assert_eq!(&key.decrypt_oaep::<Sha256>(&ct, b"label").unwrap()[..], msg);
     }
 
     #[test]
@@ -2516,19 +2301,6 @@ mod tests {
         let parsed = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
         let sig2 = parsed.sign_pkcs1v15::<Sha256>(b"via der").unwrap();
         pk.verify_pkcs1v15::<Sha256>(b"via der", &sig2).unwrap();
-    }
-
-    /// I-1: a tiny SPKI/PKCS#1 modulus must be rejected at parse time so the
-    /// downstream `decrypt_pkcs1v15` indexing path (which assumes `k >= 11`)
-    /// is never reached on attacker input.
-    #[test]
-    fn rsa_decrypt_pkcs1v15_rejects_tiny_modulus() {
-        use crate::der::{encode_integer, encode_sequence};
-        // Synthesize a PKCS#1 RSAPublicKey with an 8-bit modulus (n=255, e=3).
-        let n = [0xff];
-        let e = [0x03];
-        let der = encode_sequence(&[encode_integer(&n), encode_integer(&e)].concat());
-        assert!(BoxedRsaPublicKey::from_pkcs1_der(&der).is_err());
     }
 
     /// I-2: a 32768-bit SPKI/PKCS#1 modulus must be rejected at parse time so
@@ -3279,98 +3051,6 @@ mod tests {
         ));
     }
 
-    // ---- RSA-2: implicit-rejection (decrypt_pkcs1v15_session) ----
-
-    /// Round-trips a real PKCS#1 v1.5 ciphertext through the boxed
-    /// session-decrypt path. The implementation must recover the original
-    /// plaintext when `expected_len` matches.
-    #[test]
-    fn boxed_session_decrypt_recovers_message_on_valid_ct() {
-        let key = rsa_test_key_a();
-        // Build a runtime-sized clone of `key` so we exercise the boxed
-        // `decrypt_pkcs1v15_session` path end-to-end.
-        let mut nb = [0u8; 256];
-        key.modulus().write_be_bytes(&mut nb);
-        let mut eb = [0u8; 256];
-        key.exponent().write_be_bytes(&mut eb);
-        let mut db = [0u8; 256];
-        key.private_exponent().write_be_bytes(&mut db);
-        let boxed_sk = BoxedRsaPrivateKey::from_components(
-            BoxedUint::from_be_bytes(&nb),
-            BoxedUint::from_be_bytes(&eb),
-            BoxedUint::from_be_bytes(&db),
-        );
-
-        let pk = key.public_key();
-        let mut r = HmacDrbg::<Sha256>::new(b"boxed-session-ok", b"nonce", &[]);
-        let msg = [0x5au8; 48];
-        let ct = pk.encrypt_pkcs1v15(&msg, &mut r).unwrap();
-        let out = boxed_sk.decrypt_pkcs1v15_session(&ct, msg.len()).unwrap();
-        assert_eq!(out, msg);
-    }
-
-    /// A ciphertext whose RSA decryption yields malformed padding must
-    /// surface a `Ok`-shaped synthetic plaintext of length `expected_len`,
-    /// not an error. This is the core Bleichenbacher / Marvin / ROBOT
-    /// defense.
-    #[test]
-    fn boxed_session_decrypt_returns_synthetic_on_bad_padding() {
-        let mut r = HmacDrbg::<Sha256>::new(b"boxed-session-syn", b"nonce", &[]);
-        let key = BoxedRsaPrivateKey::generate(1024, BoxedUint::from_u64(65537), &mut r, 12);
-        let bogus_ct = [0x42u8; 128];
-        let out = key.decrypt_pkcs1v15_session(&bogus_ct, 48).unwrap();
-        assert_eq!(out.len(), 48);
-    }
-
-    /// The synthetic plaintext is deterministic: repeated calls on the
-    /// same key with the same ciphertext yield the same bytes.
-    #[test]
-    fn boxed_session_decrypt_is_deterministic_under_same_key() {
-        let mut r = HmacDrbg::<Sha256>::new(b"boxed-session-det", b"nonce", &[]);
-        let key = BoxedRsaPrivateKey::generate(1024, BoxedUint::from_u64(65537), &mut r, 12);
-        let bogus_ct = [0xa9u8; 128];
-        let a = key.decrypt_pkcs1v15_session(&bogus_ct, 48).unwrap();
-        let b = key.decrypt_pkcs1v15_session(&bogus_ct, 48).unwrap();
-        assert_eq!(a, b);
-    }
-
-    /// `InvalidLength` is the only externally observable error: ciphertext
-    /// length is public.
-    #[test]
-    fn boxed_session_decrypt_rejects_wrong_length_ct() {
-        let mut r = HmacDrbg::<Sha256>::new(b"boxed-session-len", b"nonce", &[]);
-        let key = BoxedRsaPrivateKey::generate(1024, BoxedUint::from_u64(65537), &mut r, 12);
-        let short = [0u8; 127];
-        assert_eq!(
-            key.decrypt_pkcs1v15_session(&short, 48),
-            Err(Error::InvalidLength)
-        );
-    }
-
-    /// RFC 8017 §7.2.2 step 1 on the runtime-sized key: a ciphertext
-    /// representative `>= n` is rejected before the private operation, and
-    /// the session variant keeps its implicit-rejection contract.
-    #[test]
-    fn out_of_range_ciphertext_is_rejected_boxed() {
-        let sk = gen_small_key(b"rsa-oor");
-        let ct = vec![0xffu8; 128]; // 2^1024 − 1 > n for any 1024-bit n
-
-        assert!(sk.decrypt_pkcs1v15(&ct).is_err());
-        assert!(sk.decrypt_oaep::<Sha256>(&ct, b"label").is_err());
-
-        let synthetic = sk.decrypt_pkcs1v15_session(&ct, 48).unwrap();
-        assert_eq!(synthetic.len(), 48);
-        assert_eq!(sk.decrypt_pkcs1v15_session(&ct, 48).unwrap(), synthetic);
-
-        // A well-formed ciphertext still round-trips.
-        let mut rng = HmacDrbg::<Sha256>::new(b"rsa-oor-ok", b"n", &[]);
-        let good = sk
-            .public_key()
-            .encrypt_pkcs1v15(b"secret", &mut rng)
-            .unwrap();
-        assert_eq!(sk.decrypt_pkcs1v15(&good).unwrap().as_slice(), b"secret");
-    }
-
     /// A modulus length that is not a multiple of the HMAC output (2056
     /// bits = 257 bytes → 9 tags = 288 bytes) must still derive a blinder
     /// without the byte buffer reallocating mid-loop (the `debug_assert`
@@ -3420,15 +3100,9 @@ mod tests {
         let r0b = derive_blinder_boxed(&sk.mont, &sk.blinding_seed, sk.k, 0, &other_salt, &c);
         assert_ne!(r0, r0b, "blinder must depend on the random salt");
 
-        // ...and the operation itself still produces the same plaintext twice.
-        let mut rng = HmacDrbg::<Sha256>::new(b"rsa-blind-nonce-ct", b"n", &[]);
-        let ct = sk
-            .public_key()
-            .encrypt_pkcs1v15(b"stable", &mut rng)
-            .unwrap();
         assert_eq!(
-            sk.decrypt_pkcs1v15(&ct).unwrap(),
-            sk.decrypt_pkcs1v15(&ct).unwrap()
+            sk.sign_pkcs1v15::<Sha256>(b"stable").unwrap(),
+            sk.sign_pkcs1v15::<Sha256>(b"stable").unwrap()
         );
         // The counter advanced across those operations.
         assert!(sk.blind_counter.load(Ordering::Relaxed) >= 2);
@@ -3528,7 +3202,7 @@ mod tests {
     /// A three-prime key takes the multi-prime CRT path and its result is
     /// bit-identical to the plain `c^d mod n` - on the raw operation, on
     /// deterministic PKCS#1 v1.5 signatures against a primes-less
-    /// `from_components` key, and through OAEP / PKCS#1 v1.5 / PSS round
+    /// `from_components` key, and through PKCS#1 v1.5 / PSS round
     /// trips with the public key.
     #[test]
     fn three_prime_crt_matches_full_width_and_roundtrips() {
@@ -3573,15 +3247,6 @@ mod tests {
 
         let pk = key.public_key();
         let mut rng = HmacDrbg::<Sha256>::new(b"rsa-three-prime-ops", b"n", &[]);
-        let ct = pk
-            .encrypt_oaep::<Sha256, _>(b"oaep over three primes", b"label", &mut rng)
-            .unwrap();
-        assert_eq!(
-            key.decrypt_oaep::<Sha256>(&ct, b"label").unwrap(),
-            b"oaep over three primes"
-        );
-        let ct = pk.encrypt_pkcs1v15(b"v1.5", &mut rng).unwrap();
-        assert_eq!(key.decrypt_pkcs1v15(&ct).unwrap(), b"v1.5");
         let sig = key.sign_pss::<Sha256, _>(b"pss", &mut rng).unwrap();
         pk.verify_pss::<Sha256>(b"pss", &sig).unwrap();
         let sig = key

@@ -57,7 +57,7 @@ pub(super) fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
     allow(unsafe_code)
 )]
 fn compress_blocks(state: &mut [u32; 5], data: &[u8]) {
-    debug_assert!(data.len().is_multiple_of(64));
+    assert!(data.len().is_multiple_of(64));
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if super::sha_hw::sha1_supported() {
         // SAFETY: guarded by the `sha1_supported()` feature check.
@@ -204,14 +204,6 @@ impl Digest for Sha1 {
 pub fn sha1(data: &[u8]) -> [u8; 20] {
     Sha1::digest(data)
 }
-
-super::state::impl_exportable_state!(
-    Sha1,
-    super::state::tag::SHA1,
-    super::state::md32_state_len(5),
-    |s| s.state,
-    Sha1::new()
-);
 
 #[cfg(test)]
 mod tests {

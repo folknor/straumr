@@ -4,16 +4,8 @@
 //! # Choose a constant-time digest
 //!
 //! `Hmac::new` seeds the hash state with `K' ^ ipad` / `K' ^ opad`, so the
-//! whole first compression is driven by the key. Under a table-driven digest -
-//! [`Md2`](super::Md2), [`Whirlpool`](super::Whirlpool),
-//! [`Streebog256`](super::Streebog256)/[`Streebog512`](super::Streebog512) -
-//! that turns the S-box lookups into *secret*-indexed table accesses, and the
-//! cache-timing channel those modules document as harmless for public message
-//! bytes then leaks key material instead. Nothing here gates it. Use a
-//! constant-time digest (SHA-2, SHA-3, BLAKE2) for HMAC; those three are for
-//! unkeyed interop hashing only.
-
-use super::{Digest, Mac};
+//! whole first compression is driven by the key. Use a digest without secret-indexed loads.
+use super::Digest;
 use crate::ct::{Choice, ConstantTimeEq};
 
 const IPAD: u8 = 0x36;
@@ -284,47 +276,8 @@ impl<D: Digest> Drop for Hmac<D> {
     }
 }
 
-impl<D: Digest> Mac for Hmac<D> {
-    // HMAC is a fixed-output MAC: its tag is exactly the digest length. This
-    // makes the default `Mac::verify` length-strict (rejecting truncated tags)
-    // for code that reaches the MAC through the trait.
-    const OUTPUT_LEN: Option<usize> = Some(D::OUTPUT_LEN);
-
-    #[inline]
-    fn update(&mut self, data: &[u8]) {
-        Hmac::update(self, data);
-    }
-    /// Writes the full HMAC tag, truncated to `out.len()` if it is shorter than
-    /// the digest length.
-    #[inline]
-    fn finalize_into(self, out: &mut [u8]) {
-        let mut tag = self.finalize();
-        let t = tag.as_ref();
-        let n = out.len().min(t.len());
-        out[..n].copy_from_slice(&t[..n]);
-        // Wipe the untruncated tag: the bytes a shorter `out` did not receive
-        // must not linger on the stack.
-        super::zeroize::zero_bytes(tag.as_mut());
-    }
-    #[inline]
-    fn verify(self, expected: &[u8]) -> Choice {
-        Hmac::verify(self, expected)
-    }
-}
-
-/// HMAC-SHA-224.
-pub type HmacSha224 = Hmac<super::Sha224>;
 /// HMAC-SHA-256.
 pub type HmacSha256 = Hmac<super::Sha256>;
-/// HMAC-SHA-384.
-pub type HmacSha384 = Hmac<super::Sha384>;
-/// HMAC-SHA-512.
-pub type HmacSha512 = Hmac<super::Sha512>;
-/// HMAC-SHA-512/224.
-pub type HmacSha512_224 = Hmac<super::Sha512_224>;
-/// HMAC-SHA-512/256.
-pub type HmacSha512_256 = Hmac<super::Sha512_256>;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,12 +322,9 @@ mod tests {
             ));
         }
         check::<crate::hash::Sha1>();
-        check::<crate::hash::Sha224>();
         check::<crate::hash::Sha256>();
         check::<crate::hash::Sha384>();
         check::<crate::hash::Sha512>();
-        check::<crate::hash::Sha512_224>();
-        check::<crate::hash::Sha512_256>();
     }
 
     /// The raw-compression `hmac_short` fast path (behind `finalize` and
@@ -453,12 +403,9 @@ mod tests {
             }
         }
         check::<crate::hash::Sha1>(true);
-        check::<crate::hash::Sha224>(true);
         check::<crate::hash::Sha256>(true);
         check::<crate::hash::Sha384>(true);
         check::<crate::hash::Sha512>(true);
-        check::<crate::hash::Sha512_224>(true);
-        check::<crate::hash::Sha512_256>(true);
         check::<crate::hash::Sha3_256>(false);
     }
 
@@ -474,18 +421,14 @@ mod tests {
             from_hex::<32>("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
         );
         assert_eq!(
-            HmacSha224::mac(&key, data),
-            from_hex::<28>("896fb1128abbdf196832107cd49df33f47b4b1169912ba4f53684b22")
-        );
-        assert_eq!(
-            HmacSha384::mac(&key, data),
+            Hmac::<crate::hash::Sha384>::mac(&key, data),
             from_hex::<48>(
                 "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59c\
                  faea9ea9076ede7f4af152e8b2fa9cb6"
             )
         );
         assert_eq!(
-            HmacSha512::mac(&key, data),
+            Hmac::<crate::hash::Sha512>::mac(&key, data),
             from_hex::<64>(
                 "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cde\
                  daa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854"
@@ -503,7 +446,7 @@ mod tests {
             from_hex::<32>("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
         );
         assert_eq!(
-            HmacSha512::mac(key, data),
+            Hmac::<crate::hash::Sha512>::mac(key, data),
             from_hex::<64>(
                 "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea250554\
                  9758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"
@@ -552,24 +495,22 @@ mod tests {
     }
 
     #[test]
-    fn trait_verify_rejects_truncated_tag() {
-        use crate::hash::Mac;
-
+    fn verify_rejects_short_and_long_tags() {
         let key = b"k";
         let msg = b"data";
         let tag = HmacSha256::mac(key, msg);
 
         // The full-length tag verifies through the trait path.
         let m = HmacSha256::new(key).chain(msg);
-        assert!(bool::from(Mac::verify(m, &tag)));
+        assert!(bool::from(m.verify(&tag)));
 
         // A truncated tag must be rejected via the trait path: the default
-        // `Mac::verify` is length-strict for fixed-output MACs, so checking
+        // `Hmac::verify` is length-strict for fixed-output MACs, so checking
         // only a prefix of the tag cannot forge a match.
         for trunc in [16usize, 24, 31] {
             let m = HmacSha256::new(key).chain(msg);
             assert!(
-                !bool::from(Mac::verify(m, &tag[..trunc])),
+                !bool::from(m.verify(&tag[..trunc])),
                 "truncated tag of len {trunc} was accepted"
             );
         }
@@ -578,6 +519,6 @@ mod tests {
         let mut over = [0u8; 40];
         over[..tag.len()].copy_from_slice(&tag);
         let m = HmacSha256::new(key).chain(msg);
-        assert!(!bool::from(Mac::verify(m, &over)));
+        assert!(!bool::from(m.verify(&over)));
     }
 }

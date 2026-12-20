@@ -27,11 +27,7 @@
 //! still observable, and that single bit per query is all a
 //! Vaudenay-style attack needs. Wrapping your own private keys, where the
 //! only envelopes you ever open are ones you produced, is unaffected. A
-//! service that decrypts envelopes it did not create should require the
-//! AEAD form - [`CipherChoice::Aes256Gcm`] - via [`decrypt_authenticated`]
-//! / [`decrypt_pem_authenticated`], which reject CBC envelopes before any
-//! key derivation.
-
+//! service must not expose this loader to untrusted envelopes.
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -106,8 +102,7 @@ pub enum Error {
     /// label / Base64 body was malformed.
     BadEncoding,
     /// Algorithm OID we don't recognize (e.g. PBES1, scrypt, AES-128-CBC,
-    /// HMAC-SHA-1). Also returned by [`decrypt_authenticated`] for an
-    /// (otherwise supported) `aes256-CBC-PAD` envelope.
+    /// HMAC-SHA-1).
     UnsupportedAlgorithm,
     /// AEAD authentication failed OR CBC padding was invalid OR the
     /// derived key was somehow wrong. Returned as one variant to avoid a
@@ -275,32 +270,6 @@ pub fn try_encrypt(
 /// also be present: an empty one is rejected as
 /// [`Error::WeakKdfParameters`].
 pub fn decrypt(encrypted_pkcs8_der: &[u8], password: &[u8]) -> Result<Vec<u8>, Error> {
-    decrypt_inner(encrypted_pkcs8_der, password, false)
-}
-
-/// [`decrypt`], restricted to the authenticated AES-256-GCM envelope.
-///
-/// An `aes256-CBC-PAD` envelope is rejected as
-/// [`Error::UnsupportedAlgorithm`] before the password is run through the
-/// KDF, so no CBC padding check ever happens. Use this wherever the envelope
-/// comes from an untrusted party: as the
-/// [module docs](self#cbc-envelopes-and-padding-oracles) explain, the
-/// unauthenticated CBC form is a padding-oracle surface. All other checks and
-/// errors are as for [`decrypt`].
-pub fn decrypt_authenticated(
-    encrypted_pkcs8_der: &[u8],
-    password: &[u8],
-) -> Result<Vec<u8>, Error> {
-    decrypt_inner(encrypted_pkcs8_der, password, true)
-}
-
-/// Shared body of [`decrypt`] and [`decrypt_authenticated`]: `require_aead`
-/// turns a CBC envelope into [`Error::UnsupportedAlgorithm`].
-fn decrypt_inner(
-    encrypted_pkcs8_der: &[u8],
-    password: &[u8],
-    require_aead: bool,
-) -> Result<Vec<u8>, Error> {
     // ---- Outer SEQUENCE ----
     let mut reader = Reader::new(encrypted_pkcs8_der);
     let mut outer = reader.read_sequence().map_err(|_| Error::BadEncoding)?;
@@ -325,10 +294,6 @@ fn decrypt_inner(
     let ciphertext = outer.read_octet_string().map_err(|_| Error::BadEncoding)?;
     outer.finish().map_err(|_| Error::BadEncoding)?;
     reader.finish().map_err(|_| Error::BadEncoding)?;
-
-    if require_aead && cipher_kind != CipherChoice::Aes256Gcm {
-        return Err(Error::UnsupportedAlgorithm);
-    }
 
     // ---- Cipher: decrypt ----
     // The 32-byte AES key is derived inside each arm only after the cheap
@@ -392,7 +357,6 @@ fn wipe(buf: &mut [u8]) {
 ///
 /// # Panics
 /// As [`encrypt`]: on a salt shorter than 8 bytes or a zero iteration count.
-/// See [`try_encrypt_pem`] for the fallible form.
 pub fn encrypt_pem(
     pkcs8_der: &[u8],
     password: &[u8],
@@ -402,26 +366,10 @@ pub fn encrypt_pem(
     pem_encode(PEM_LABEL, &encrypt(pkcs8_der, password, params, rng))
 }
 
-/// PEM-wrapped variant of [`try_encrypt`].
-pub fn try_encrypt_pem(
-    pkcs8_der: &[u8],
-    password: &[u8],
-    params: &Pbes2Params,
-    rng: &mut impl RngCore,
-) -> Result<String, Error> {
-    try_encrypt(pkcs8_der, password, params, rng).map(|der| pem_encode(PEM_LABEL, &der))
-}
-
 /// PEM-wrapped variant of [`decrypt`].
 pub fn decrypt_pem(pem: &str, password: &[u8]) -> Result<Vec<u8>, Error> {
     let der = pem_decode(pem, PEM_LABEL).map_err(|_| Error::BadEncoding)?;
     decrypt(&der, password)
-}
-
-/// PEM-wrapped variant of [`decrypt_authenticated`].
-pub fn decrypt_pem_authenticated(pem: &str, password: &[u8]) -> Result<Vec<u8>, Error> {
-    let der = pem_decode(pem, PEM_LABEL).map_err(|_| Error::BadEncoding)?;
-    decrypt_authenticated(&der, password)
 }
 
 // ---- Internals ----------------------------------------------------------
@@ -790,10 +738,6 @@ mod tests {
             try_encrypt(&inner, b"pass", &zero_iter, &mut rng),
             Err(Error::WeakKdfParameters)
         );
-        assert_eq!(
-            try_encrypt_pem(&inner, b"pass", &zero_iter, &mut rng),
-            Err(Error::WeakKdfParameters)
-        );
         // Both rejected calls left the RNG stream untouched: the same seed
         // now yields the same blob through either entry point.
         let params = Pbes2Params {
@@ -842,45 +786,6 @@ mod tests {
         let blob = encrypt(&inner, b"swordfish", &params, &mut rng);
         let out = decrypt(&blob, b"swordfish").unwrap();
         assert_eq!(out, inner);
-    }
-
-    /// `decrypt_authenticated` opens a GCM envelope exactly as `decrypt`
-    /// does, but refuses the unauthenticated CBC form outright (with
-    /// `UnsupportedAlgorithm`, not `Decryption`: the rejection is structural
-    /// and happens before the password is touched).
-    #[test]
-    fn decrypt_authenticated_requires_gcm() {
-        let inner = synthetic_pkcs8();
-        let gcm = Pbes2Params {
-            kdf: KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
-            cipher: CipherChoice::Aes256Gcm,
-            salt_len: 16,
-        };
-        let blob = encrypt(&inner, b"pw", &gcm, &mut test_rng(b"auth-gcm"));
-        assert_eq!(decrypt_authenticated(&blob, b"pw"), Ok(inner.clone()));
-        assert_eq!(
-            decrypt_authenticated(&blob, b"wrong"),
-            Err(Error::Decryption)
-        );
-        let pem = encrypt_pem(&inner, b"pw", &gcm, &mut test_rng(b"auth-gcm-pem"));
-        assert_eq!(decrypt_pem_authenticated(&pem, b"pw"), Ok(inner.clone()));
-
-        let cbc = Pbes2Params {
-            kdf: KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
-            cipher: CipherChoice::Aes256Cbc,
-            salt_len: 16,
-        };
-        let blob = encrypt(&inner, b"pw", &cbc, &mut test_rng(b"auth-cbc"));
-        assert_eq!(decrypt(&blob, b"pw"), Ok(inner.clone()));
-        assert_eq!(
-            decrypt_authenticated(&blob, b"pw"),
-            Err(Error::UnsupportedAlgorithm)
-        );
-        let pem = encrypt_pem(&inner, b"pw", &cbc, &mut test_rng(b"auth-cbc-pem"));
-        assert_eq!(
-            decrypt_pem_authenticated(&pem, b"pw"),
-            Err(Error::UnsupportedAlgorithm)
-        );
     }
 
     #[test]

@@ -10,13 +10,12 @@
 //! instantiated per curve with the modulus as immediates and reached
 //! through a function pointer. No point operation allocates. The
 //! object-safe [`Curve`] trait is the `BoxedUint`-at-the-boundary view the
-//! [`boxed`](super::boxed) and [`sm2`](super::sm2) layers use;
+//! runtime curve layer uses.
 //! [`CurveId::curve`](super::curves::CurveId::curve) hands out the
 //! `&'static dyn Curve` for a curve.
 //!
 //! Point addition uses the Renes-Costello-Batina **complete** formulas
-//! (Algorithms 1 / 3 for general `a`, 4 / 6 for `a = −3`, 7 / 9 for
-//! `a = 0`), correct for all inputs including the identity and equal points,
+//! (Algorithms 4 and 6), correct for all inputs including the identity and equal points,
 //! so the constant-time ladder has one fixed operation sequence.
 
 use crate::bignum::BoxedUint;
@@ -26,18 +25,6 @@ use crate::zeroize::Zeroize;
 
 /// Limbs of the widest field (P-521: 521 bits → 9 × 64).
 pub(crate) const MAX_LIMBS: usize = 9;
-
-/// Which specialised Renes-Costello-Batina formulas the coefficient `a`
-/// admits. Public curve data: the choice is fixed per curve.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum ACoeff {
-    /// `a = 0` (secp256k1, the Koblitz curves): Algorithms 7 / 9.
-    Zero,
-    /// `a = −3` (NIST, SM2, the SEC 2 `r` curves): Algorithms 4 / 6.
-    MinusThree,
-    /// Anything else (Brainpool): the general Algorithms 1 / 3.
-    General,
-}
 
 /// The parameters of one prime-order short-Weierstrass curve
 /// `y² = x³ + a·x + b (mod p)` over `L` limbs, as compile-time constants
@@ -62,8 +49,6 @@ pub(crate) trait CurveParams<const L: usize>: 'static + Sync {
     /// The (prime) group order `n`.
     const N: Uint<L>;
 
-    /// Which RCB formulas `a` admits.
-    const A_KIND: ACoeff = a_kind(&Self::P, &Self::A);
     /// Montgomery context for `p` - used at compile time only, to derive the
     /// constants below; the field kernel takes `P` and `P_INV` as
     /// immediates.
@@ -87,6 +72,7 @@ pub(crate) trait CurveParams<const L: usize>: 'static + Sync {
     /// `b` in Montgomery form.
     const B_MONT: Uint<L> = Self::FP.to_mont(&Self::B);
     /// `3b` in Montgomery form.
+    #[cfg(test)]
     const B3_MONT: Uint<L> =
         Self::FP.to_mont(&Self::FP.add_mod(&Self::FP.add_mod(&Self::B, &Self::B), &Self::B));
     /// `p − 2`, the Fermat inversion exponent.
@@ -124,27 +110,6 @@ const fn bit_len<const L: usize>(v: &Uint<L>) -> usize {
         }
     }
     0
-}
-
-/// Classifies the coefficient `a` (compile time; public curve data).
-const fn a_kind<const L: usize>(p: &Uint<L>, a: &Uint<L>) -> ACoeff {
-    let (p_minus_3, _) = p.sbb(&Uint::from_u64(3), 0);
-    let (a, p3) = (a.as_limbs(), p_minus_3.as_limbs());
-    let mut zero = true;
-    let mut minus_three = true;
-    let mut i = 0;
-    while i < L {
-        zero &= a[i] == 0;
-        minus_three &= a[i] == p3[i];
-        i += 1;
-    }
-    if zero {
-        ACoeff::Zero
-    } else if minus_three {
-        ACoeff::MinusThree
-    } else {
-        ACoeff::General
-    }
 }
 
 // --- limb helpers -----------------------------------------------------------
@@ -371,11 +336,6 @@ fn field_mul<C: CurveParams<L>, const L: usize>(
 /// A field multiplication of an [`Engine`].
 type MulFn<const L: usize> = fn(&Engine<L>, &Uint<L>, &Uint<L>) -> Uint<L>;
 
-/// A complete point addition formula of an [`Engine`].
-type AddFn<const L: usize> = fn(&Engine<L>, &Point<L>, &Point<L>) -> Point<L>;
-/// A complete point doubling formula of an [`Engine`].
-type DblFn<const L: usize> = fn(&Engine<L>, &Point<L>) -> Point<L>;
-
 /// The arithmetic engine of one curve over `L` limbs: its parameters as
 /// plain data (built at compile time from a [`CurveParams`] by
 /// [`Engine::new`]) plus the curve's const-modulus multiply. The methods
@@ -384,10 +344,6 @@ type DblFn<const L: usize> = fn(&Engine<L>, &Point<L>) -> Point<L>;
 /// megabyte of text across the seventeen curves.
 pub(crate) struct Engine<const L: usize> {
     p: Uint<L>,
-    /// `−p⁻¹ mod 2⁶⁴` (read only by a runtime curve's multiply; a static
-    /// curve's kernel has it as an immediate).
-    #[cfg_attr(not(any()), allow(dead_code))]
-    p_inv: Limb,
     n: Uint<L>,
     /// `−n⁻¹ mod 2⁶⁴`.
     n_inv: Limb,
@@ -402,9 +358,8 @@ pub(crate) struct Engine<const L: usize> {
     gy: Uint<L>,
     a_mont: Uint<L>,
     b_mont: Uint<L>,
-    b3_mont: Uint<L>,
     #[cfg(test)]
-    a_kind: ACoeff,
+    b3_mont: Uint<L>,
     p_minus_2: Uint<L>,
     n_minus_2: Uint<L>,
     sqrt_exp: Uint<L>,
@@ -412,24 +367,22 @@ pub(crate) struct Engine<const L: usize> {
     n_bits: usize,
     /// [`field_mul`] for this curve.
     mul: MulFn<L>,
-    /// The complete addition and doubling formulas the curve's `a` admits
-    /// (RCB Algorithms 4/6, 7/9 or 1/3), chosen at compile time; a variant
-    /// no curve of this width uses is never instantiated.
-    add_fn: AddFn<L>,
-    dbl_fn: DblFn<L>,
 }
 
 impl<const L: usize> Engine<L> {
     /// The engine of curve `C`.
     pub(crate) const fn new<C: CurveParams<L>>() -> Self {
-        let (add_fn, dbl_fn): (AddFn<L>, DblFn<L>) = match C::A_KIND {
-            ACoeff::MinusThree => (Self::add_a_minus_3, Self::double_a_minus_3),
-            ACoeff::Zero => (Self::add_a_zero, Self::double_a_zero),
-            ACoeff::General => (Self::add_general, Self::double_general),
-        };
+        // The three TLS prime curves all use a = -3 and p = 3 mod 4.
+        // Fail at compile time if new parameters need different formulas.
+        assert!(C::P.as_limbs()[0] & 3 == 3);
+        let a = C::P.wrapping_sub(&Uint::from_u64(3));
+        let mut i = 0;
+        while i < L {
+            assert!(C::A.as_limbs()[i] == a.as_limbs()[i]);
+            i += 1;
+        }
         Engine {
             p: C::P,
-            p_inv: C::P_INV,
             n: C::N,
             n_inv: C::N_INV,
             one_mont: C::ONE_MONT,
@@ -442,17 +395,14 @@ impl<const L: usize> Engine<L> {
             gy: C::GY,
             a_mont: C::A_MONT,
             b_mont: C::B_MONT,
-            b3_mont: C::B3_MONT,
             #[cfg(test)]
-            a_kind: C::A_KIND,
+            b3_mont: C::B3_MONT,
             p_minus_2: C::P_MINUS_2,
             n_minus_2: C::N_MINUS_2,
             sqrt_exp: C::SQRT_EXP,
             p_bits: C::P_BITS,
             n_bits: C::N_BITS,
             mul: field_mul::<C, L>,
-            add_fn,
-            dbl_fn,
         }
     }
 
@@ -616,26 +566,8 @@ impl<const L: usize> Engine<L> {
         }
     }
 
-    /// Complete projective addition `p + q`, correct for all inputs
-    /// (including `p == q` and the identity), through the cheapest RCB
-    /// formula the curve's `a` admits. Which one runs is a public property
-    /// of the curve.
-    #[inline]
-    pub(crate) fn point_add(&self, p: &Point<L>, q: &Point<L>) -> Point<L> {
-        (self.add_fn)(self, p, q)
-    }
-
-    /// Complete doubling `2·p`, correct for all inputs including the
-    /// identity: RCB Algorithm 6 (`a = −3`, 8M + 3S + 2·m_b), 9 (`a = 0`,
-    /// 6M + 2S + m_3b) or 3 (any `a`), against the 12M + 5·m_a,b of
-    /// `point_add(p, p)`.
-    #[inline]
-    pub(crate) fn double(&self, p: &Point<L>) -> Point<L> {
-        (self.dbl_fn)(self, p)
-    }
-
     /// RCB Algorithm 4: complete addition for `a = −3`.
-    fn add_a_minus_3(&self, p: &Point<L>, q: &Point<L>) -> Point<L> {
+    pub(crate) fn point_add(&self, p: &Point<L>, q: &Point<L>) -> Point<L> {
         let b = &self.b_mont;
         let m = |x: &Uint<L>, y: &Uint<L>| self.mul(x, y);
         let add = |x: &Uint<L>, y: &Uint<L>| self.add(x, y);
@@ -691,55 +623,8 @@ impl<const L: usize> Engine<L> {
         }
     }
 
-    /// RCB Algorithm 7: complete addition for `a = 0`.
-    fn add_a_zero(&self, p: &Point<L>, q: &Point<L>) -> Point<L> {
-        let b3 = &self.b3_mont;
-        let m = |x: &Uint<L>, y: &Uint<L>| self.mul(x, y);
-        let add = |x: &Uint<L>, y: &Uint<L>| self.add(x, y);
-        let sub = |x: &Uint<L>, y: &Uint<L>| self.sub(x, y);
-
-        let t0 = m(&p.x, &q.x);
-        let t1 = m(&p.y, &q.y);
-        let t2 = m(&p.z, &q.z);
-        let t3 = add(&p.x, &p.y);
-        let t4 = add(&q.x, &q.y);
-        let t3 = m(&t3, &t4);
-        let t4 = add(&t0, &t1);
-        let t3 = sub(&t3, &t4);
-        let t4 = add(&p.y, &p.z);
-        let x3 = add(&q.y, &q.z);
-        let t4 = m(&t4, &x3);
-        let x3 = add(&t1, &t2);
-        let t4 = sub(&t4, &x3);
-        let x3 = add(&p.x, &p.z);
-        let y3 = add(&q.x, &q.z);
-        let x3 = m(&x3, &y3);
-        let y3 = add(&t0, &t2);
-        let y3 = sub(&x3, &y3);
-        let x3 = add(&t0, &t0);
-        let t0 = add(&x3, &t0);
-        let t2 = m(b3, &t2);
-        let z3 = add(&t1, &t2);
-        let t1 = sub(&t1, &t2);
-        let y3 = m(b3, &y3);
-        let x3 = m(&t4, &y3);
-        let t2 = m(&t3, &t1);
-        let x3 = sub(&t2, &x3);
-        let y3 = m(&y3, &t0);
-        let t1 = m(&t1, &z3);
-        let y3 = add(&t1, &y3);
-        let t0 = m(&t0, &t3);
-        let z3 = m(&z3, &t4);
-        let z3 = add(&z3, &t0);
-        Point {
-            x: x3,
-            y: y3,
-            z: z3,
-        }
-    }
-
     /// RCB Algorithm 6: complete doubling for `a = −3`.
-    fn double_a_minus_3(&self, p: &Point<L>) -> Point<L> {
+    pub(crate) fn double(&self, p: &Point<L>) -> Point<L> {
         let b = &self.b_mont;
         let m = |x: &Uint<L>, y: &Uint<L>| self.mul(x, y);
         let add = |x: &Uint<L>, y: &Uint<L>| self.add(x, y);
@@ -786,87 +671,10 @@ impl<const L: usize> Engine<L> {
         }
     }
 
-    /// RCB Algorithm 9: complete doubling for `a = 0`.
-    fn double_a_zero(&self, p: &Point<L>) -> Point<L> {
-        let b3 = &self.b3_mont;
-        let m = |x: &Uint<L>, y: &Uint<L>| self.mul(x, y);
-        let add = |x: &Uint<L>, y: &Uint<L>| self.add(x, y);
-        let sub = |x: &Uint<L>, y: &Uint<L>| self.sub(x, y);
-
-        let t0 = m(&p.y, &p.y);
-        let z3 = add(&t0, &t0);
-        let z3 = add(&z3, &z3);
-        let z3 = add(&z3, &z3);
-        let t1 = m(&p.y, &p.z);
-        let t2 = m(&p.z, &p.z);
-        let t2 = m(b3, &t2);
-        let x3 = m(&t2, &z3);
-        let y3 = add(&t0, &t2);
-        let z3 = m(&t1, &z3);
-        let t1 = add(&t2, &t2);
-        let t2 = add(&t1, &t2);
-        let t0 = sub(&t0, &t2);
-        let y3 = m(&t0, &y3);
-        let y3 = add(&x3, &y3);
-        let t1 = m(&p.x, &p.y);
-        let x3 = m(&t0, &t1);
-        let x3 = add(&x3, &x3);
-        Point {
-            x: x3,
-            y: y3,
-            z: z3,
-        }
-    }
-
-    /// RCB Algorithm 3: complete doubling for any `a`.
-    fn double_general(&self, p: &Point<L>) -> Point<L> {
-        let a = &self.a_mont;
-        let b3 = &self.b3_mont;
-        let m = |x: &Uint<L>, y: &Uint<L>| self.mul(x, y);
-        let add = |x: &Uint<L>, y: &Uint<L>| self.add(x, y);
-        let sub = |x: &Uint<L>, y: &Uint<L>| self.sub(x, y);
-
-        let t0 = m(&p.x, &p.x);
-        let t1 = m(&p.y, &p.y);
-        let t2 = m(&p.z, &p.z);
-        let t3 = m(&p.x, &p.y);
-        let t3 = add(&t3, &t3);
-        let z3 = m(&p.x, &p.z);
-        let z3 = add(&z3, &z3);
-        let x3 = m(a, &z3);
-        let y3 = m(b3, &t2);
-        let y3 = add(&x3, &y3);
-        let x3 = sub(&t1, &y3);
-        let y3 = add(&t1, &y3);
-        let y3 = m(&x3, &y3);
-        let x3 = m(&t3, &x3);
-        let z3 = m(b3, &z3);
-        let t2 = m(a, &t2);
-        let t3 = sub(&t0, &t2);
-        let t3 = m(a, &t3);
-        let t3 = add(&t3, &z3);
-        let z3 = add(&t0, &t0);
-        let t0 = add(&z3, &t0);
-        let t0 = add(&t0, &t2);
-        let t0 = m(&t0, &t3);
-        let y3 = add(&y3, &t0);
-        let t2 = m(&p.y, &p.z);
-        let t2 = add(&t2, &t2);
-        let t0 = m(&t2, &t3);
-        let x3 = sub(&x3, &t0);
-        let z3 = m(&t2, &t1);
-        let z3 = add(&z3, &z3);
-        let z3 = add(&z3, &z3);
-        Point {
-            x: x3,
-            y: y3,
-            z: z3,
-        }
-    }
-
     /// Complete projective addition (RCB Algorithm 1), correct for all
     /// inputs and any `a`; also the tests' oracle for the specialised
     /// formulas.
+    #[cfg(test)]
     pub(crate) fn add_general(&self, p: &Point<L>, q: &Point<L>) -> Point<L> {
         let a = &self.a_mont;
         let b3 = &self.b3_mont;
@@ -1086,8 +894,7 @@ impl<const L: usize> Engine<L> {
     /// Recovers the affine point `(x, y)` with the requested Y parity from a
     /// compressed x-coordinate (`x < p`), or `None` if `x` is not on the
     /// curve. The root of `rhs = x³ + a·x + b` is `rhs^((p+1)/4)` when
-    /// `p ≡ 3 (mod 4)` (every curve but P-224 and secp224k1) and a
-    /// Tonelli-Shanks root otherwise; either way the result is verified
+    /// the modulus is 3 mod 4. Verify the root before selecting its parity.
     /// (`y² == rhs`, which also rejects an `x` that is not a valid abscissa)
     /// and the root of the requested parity is returned (`p − y` flips it).
     /// The x-coordinate of a public key is not secret, so the variable-time
@@ -1095,17 +902,13 @@ impl<const L: usize> Engine<L> {
     pub(crate) fn decompress(&self, x: &Uint<L>, y_odd: bool) -> Option<(Uint<L>, Uint<L>)> {
         let xm = self.to_mont(x);
         let rhs = self.rhs_mont(&xm);
-        let ym = if self.p.as_limbs()[0] & 3 == 3 {
-            Self::pow_mont(
-                &rhs,
-                &self.sqrt_exp,
-                self.p_bits,
-                |a, b| self.mul(a, b),
-                &self.one_mont,
-            )
-        } else {
-            self.sqrt_tonelli_shanks(&rhs)?
-        };
+        let ym = Self::pow_mont(
+            &rhs,
+            &self.sqrt_exp,
+            self.p_bits,
+            |a, b| self.mul(a, b),
+            &self.one_mont,
+        );
         if !bool::from(self.mul(&ym, &ym).ct_eq(&rhs)) {
             return None;
         }
@@ -1117,66 +920,6 @@ impl<const L: usize> Engine<L> {
         // it cannot occur on a curve of odd prime order (no 2-torsion).
         let neg = self.p.wrapping_sub(&y);
         (!bool::from(y.is_zero())).then_some((*x, neg))
-    }
-
-    /// Tonelli-Shanks square root of `a` (Montgomery form) modulo `p`, for
-    /// any odd `p` (needed for `p ≡ 1 (mod 4)`: P-224 has `p − 1 = 2⁹⁶·q`,
-    /// secp224k1 `p ≡ 5 (mod 8)`). Returns `None` when `a` is a
-    /// non-residue. Variable-time: the input is a public abscissa and the
-    /// loop structure depends only on `p`.
-    fn sqrt_tonelli_shanks(&self, a: &Uint<L>) -> Option<Uint<L>> {
-        let one = self.one_mont;
-        let pow = |b: &Uint<L>, e: &Uint<L>| {
-            Self::pow_mont(b, e, self.p_bits, |x, y| self.mul(x, y), &one)
-        };
-        if bool::from(a.is_zero()) {
-            return Some(Uint::ZERO);
-        }
-        // p − 1 = q · 2^s with q odd.
-        let p_minus_1 = self.p.wrapping_sub(&Uint::ONE);
-        let mut q = p_minus_1;
-        let mut s = 0usize;
-        while !bool::from(q.is_odd()) {
-            q = q.shr1();
-            s += 1;
-        }
-        // Euler's criterion on `a` first: a^((p−1)/2) must be 1.
-        let half = p_minus_1.shr1();
-        if pow(a, &half) != one {
-            return None;
-        }
-        // A quadratic non-residue z (the smallest integer works; there is
-        // one below 2·ln²p, so the scan is short and depends only on p).
-        let mut z = self.to_mont(&Uint::from_u64(2));
-        while pow(&z, &half) == one {
-            z = self.add(&z, &one);
-        }
-        let mut c = pow(&z, &q);
-        let mut t = pow(a, &q);
-        let mut r = pow(a, &q.adc(&Uint::ONE, 0).0.shr1());
-        let mut m = s;
-        while t != one {
-            // Least i in (0, m) with t^(2^i) == 1.
-            let mut i = 0usize;
-            let mut t2 = t;
-            while t2 != one {
-                t2 = self.mul(&t2, &t2);
-                i += 1;
-                if i >= m {
-                    return None;
-                }
-            }
-            // b = c^(2^(m − i − 1)).
-            let mut b = c;
-            for _ in 0..(m - i - 1) {
-                b = self.mul(&b, &b);
-            }
-            m = i;
-            c = self.mul(&b, &b);
-            t = self.mul(&t, &c);
-            r = self.mul(&r, &b);
-        }
-        Some(r)
     }
 
     // --- runtime boundary ----------------------------------------------------
@@ -1290,6 +1033,7 @@ pub(crate) trait Curve: Sync {
     /// `a + b mod n` for `a, b < n`, constant time.
     fn add_mod_n(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint;
     /// `a − b mod n` for `a, b < n`, constant time.
+    #[cfg(test)]
     fn sub_mod_n(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint;
     /// The identity point.
     #[cfg(test)]
@@ -1308,6 +1052,7 @@ pub(crate) trait Curve: Sync {
     /// Public inputs only.
     fn decompress(&self, x: &BoxedUint, y_odd: bool) -> Option<(BoxedUint, BoxedUint)>;
     /// Complete projective addition `p + q` (any inputs).
+    #[cfg(test)]
     fn point_add(&self, p: &AnyPoint, q: &AnyPoint) -> AnyPoint;
     /// Constant-time `scalar · point`; `scalar` must fit the curve's limb
     /// width (every scalar `< n` does; a wider allocation is reduced first).
@@ -1337,9 +1082,6 @@ pub(crate) trait Curve: Sync {
     /// `−p`.
     #[cfg(test)]
     fn negate(&self, p: &AnyPoint) -> AnyPoint;
-    /// Which RCB formulas the curve's `a` selects.
-    #[cfg(test)]
-    fn a_kind(&self) -> ACoeff;
 }
 
 impl<const L: usize> Curve for Engine<L> {
@@ -1388,6 +1130,7 @@ impl<const L: usize> Curve for Engine<L> {
         out
     }
 
+    #[cfg(test)]
     fn sub_mod_n(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
         let (mut a, mut b) = (narrow::<L>(a), narrow::<L>(b));
         let mut r = sub_mod(&a, &b, &self.n);
@@ -1432,6 +1175,7 @@ impl<const L: usize> Curve for Engine<L> {
         Engine::decompress(self, &x, y_odd).map(|(x, y)| (widen(&x), widen(&y)))
     }
 
+    #[cfg(test)]
     fn point_add(&self, p: &AnyPoint, q: &AnyPoint) -> AnyPoint {
         Self::to_any(&Engine::point_add(
             self,
@@ -1515,11 +1259,6 @@ impl<const L: usize> Curve for Engine<L> {
     #[cfg(test)]
     fn negate(&self, p: &AnyPoint) -> AnyPoint {
         Self::to_any(&Engine::negate(self, &Self::from_any(p)))
-    }
-
-    #[cfg(test)]
-    fn a_kind(&self) -> ACoeff {
-        self.a_kind
     }
 }
 
@@ -1712,18 +1451,7 @@ mod tests {
         assert_eq!(wnaf5(&Uint::<4>::ZERO).1, 0);
     }
 
-    #[test]
-    fn coefficient_classes() {
-        for (id, kind) in [
-            (CurveId::P256, ACoeff::MinusThree),
-            (CurveId::P384, ACoeff::MinusThree),
-            (CurveId::P521, ACoeff::MinusThree),
-        ] {
-            assert_eq!(id.curve().a_kind(), kind, "{id:?}");
-        }
-    }
-
-    /// The specialised RCB formulas (Algorithms 3/4/6/7/9) against the
+    /// The specialised RCB formulas (Algorithms 4/6) against the
     /// general complete addition (Algorithm 1), on every curve: identity,
     /// equal, opposite and unrelated points, each under random projective
     /// representatives.

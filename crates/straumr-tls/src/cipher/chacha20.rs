@@ -152,14 +152,6 @@ impl ChaCha20 {
         out
     }
 
-    /// Generates the 64-byte keystream block for the original (DJB) layout:
-    /// a 64-bit block `counter` in state words 12-13 and a 64-bit `nonce` in
-    /// words 14-15 (libsodium `crypto_stream_chacha20`).
-    pub fn block_djb(&self, nonce: &[u8; 8], counter: u64) -> [u8; 64] {
-        let n12 = djb_nonce12((counter >> 32) as u32, nonce);
-        self.block(&n12, counter as u32)
-    }
-
     /// XORs the keystream into `buf` in place, starting at block `counter`
     /// (RFC 8439 §2.4). The counter increments per 64-byte block.
     ///
@@ -175,11 +167,8 @@ impl ChaCha20 {
     /// OpenSSL's carry-into-the-nonce behaviour (see the
     /// [type-level docs](ChaCha20#variants-and-counter-overflow)).
     pub fn apply_keystream(&self, nonce: &[u8; 12], counter: u32, buf: &mut [u8]) {
-        assert!(
-            ietf_fits(counter, buf.len()),
-            "ChaCha20 counter would overflow 2^32 (buf too large for a single invocation)"
-        );
-        self.xor_ctr32(nonce, counter, buf);
+        self.try_apply_keystream(nonce, counter, buf)
+            .expect("ChaCha20 counter overflow");
     }
 
     /// Fallible [`apply_keystream`](Self::apply_keystream): XORs the RFC 8439
@@ -198,86 +187,6 @@ impl ChaCha20 {
             return Err(CounterOverflow);
         }
         self.xor_ctr32(nonce, counter, buf);
-        Ok(())
-    }
-
-    /// XORs the keystream of the original (DJB) ChaCha20 into `buf` in place:
-    /// 64-bit `nonce`, 64-bit block `counter` starting at the given value
-    /// (libsodium `crypto_stream_chacha20_xor_ic`; `counter = 0` gives
-    /// `crypto_stream_chacha20_xor`).
-    ///
-    /// The counter carries from its low word into its high word as the
-    /// original design specifies, so for `counter < 2³²` the output also
-    /// matches [`apply_keystream_carry`](Self::apply_keystream_carry) with a
-    /// nonce of `[0; 4] ‖ nonce`. Returns [`CounterOverflow`], with `buf`
-    /// untouched, only if the counter would pass `2⁶⁴ − 1` - where libsodium
-    /// silently wraps.
-    pub fn apply_keystream_djb(
-        &self,
-        nonce: &[u8; 8],
-        counter: u64,
-        buf: &mut [u8],
-    ) -> Result<(), CounterOverflow> {
-        self.xor_ctr64(counter, nonce, buf)
-    }
-
-    /// XORs the keystream into `buf` in place with OpenSSL's counter
-    /// semantics: the state is laid out as in RFC 8439 (`counter ‖ nonce`,
-    /// i.e. OpenSSL `EVP_chacha20`'s 16-byte IV is `counter` little-endian
-    /// followed by `nonce`), but when the 32-bit block counter wraps it
-    /// carries into the first nonce word instead of stopping.
-    ///
-    /// Byte-identical to [`apply_keystream`](Self::apply_keystream) whenever
-    /// that does not panic. Past the `2³²`-block boundary it reproduces
-    /// OpenSSL's output; note that those blocks are the keystream of a
-    /// different RFC 8439 nonce (first nonce word + 1), so do not mix this
-    /// with nonces chosen as consecutive integers in that word. Returns
-    /// [`CounterOverflow`], with `buf` untouched, if the 64-bit combined
-    /// counter would pass `2⁶⁴ − 1` (where OpenSSL silently wraps).
-    pub fn apply_keystream_carry(
-        &self,
-        nonce: &[u8; 12],
-        counter: u32,
-        buf: &mut [u8],
-    ) -> Result<(), CounterOverflow> {
-        let hi = u32::from_le_bytes([nonce[0], nonce[1], nonce[2], nonce[3]]);
-        let tail: [u8; 8] = nonce[4..].try_into().expect("8 bytes");
-        self.xor_ctr64((u64::from(hi) << 32) | u64::from(counter), &tail, buf)
-    }
-
-    /// The 64-bit-counter driver shared by the DJB, carry and XChaCha20
-    /// forms: words 12-13 are `counter`, words 14-15 `tail`. Splits `buf` at
-    /// each point where the low counter word wraps, so the 32-bit-counter
-    /// kernels below never see a wrap inside the bytes they emit.
-    fn xor_ctr64(
-        &self,
-        counter: u64,
-        tail: &[u8; 8],
-        buf: &mut [u8],
-    ) -> Result<(), CounterOverflow> {
-        let blocks = buf.len().div_ceil(64) as u128;
-        if u128::from(counter) + blocks > 1u128 << 64 {
-            return Err(CounterOverflow);
-        }
-        let mut ctr = counter;
-        let mut rest = buf;
-        while !rest.is_empty() {
-            let lo = ctr as u32;
-            // Blocks left before the low word wraps: 1..=2^32.
-            let seg_blocks = (1u64 << 32) - u64::from(lo);
-            let seg_bytes = usize::try_from(seg_blocks.saturating_mul(64))
-                .unwrap_or(usize::MAX)
-                .min(rest.len());
-            let (seg, tail_buf) = rest.split_at_mut(seg_bytes);
-            self.xor_ctr32(&djb_nonce12((ctr >> 32) as u32, tail), lo, seg);
-            rest = tail_buf;
-            // Only reached with bytes left when the segment ran to the wrap,
-            // so `ctr + seg_blocks` is the next counter and (by the check
-            // above) still in range.
-            if !rest.is_empty() {
-                ctr += seg_blocks;
-            }
-        }
         Ok(())
     }
 
@@ -369,16 +278,6 @@ fn ietf_fits(counter: u32, len: usize) -> bool {
     u64::from(counter) + len.div_ceil(64) as u64 <= 1u64 << 32
 }
 
-/// The RFC 8439-shaped 12-byte "nonce" (state words 13-15) for the 64-bit
-/// counter layout: the counter's high word followed by the 8-byte nonce.
-#[inline]
-fn djb_nonce12(counter_hi: u32, nonce: &[u8; 8]) -> [u8; 12] {
-    let mut n = [0u8; 12];
-    n[..4].copy_from_slice(&counter_hi.to_le_bytes());
-    n[4..].copy_from_slice(nonce);
-    n
-}
-
 /// AVX-512 16-way ChaCha20 keystream (x86_64). Same shape as the AVX2 kernel
 /// below, with each of the 16 state words held in a `__m512i` lane-per-block
 /// across sixteen consecutive counters, so one pass emits 1 KiB of keystream.
@@ -400,7 +299,7 @@ mod simd512 {
     use core::arch::x86_64::*;
 
     pub(super) fn supported() -> bool {
-        !crate::ct::force_portable() && crate::cpu::avx512f()
+        crate::cpu::avx512f()
     }
 
     /// Best-effort wipe of vectors that live in memory: volatile stores plus
@@ -565,6 +464,7 @@ mod simd512 {
         buf: &mut [u8],
     ) -> (usize, u32) {
         // SAFETY: `supported()` (checked by the caller) confirmed AVX-512F.
+        assert!(supported());
         unsafe { apply_keystream_avx512(key, nonce, counter, buf) }
     }
 
@@ -641,7 +541,7 @@ mod simd {
     use core::arch::x86_64::*;
 
     pub(super) fn supported() -> bool {
-        !crate::ct::force_portable() && crate::cpu::avx2()
+        crate::cpu::avx2()
     }
 
     /// Best-effort wipe of vectors that live in memory (volatile stores plus
@@ -774,6 +674,7 @@ mod simd {
         buf: &mut [u8],
     ) -> (usize, u32) {
         // SAFETY: `supported()` (checked by the caller) confirmed AVX2.
+        assert!(supported());
         unsafe { apply_keystream_avx2(key, &super::nonce_words(nonce), counter, buf) }
     }
 
@@ -867,7 +768,7 @@ mod neon {
     use core::arch::aarch64::*;
 
     pub(super) fn supported() -> bool {
-        !crate::ct::force_portable() && crate::cpu::neon()
+        crate::cpu::neon()
     }
 
     #[inline(always)]
@@ -1014,6 +915,7 @@ mod neon {
         // SAFETY: the only caller checks `supported()`, which established
         // NEON via `crate::cpu::neon()`, and the kernel's pointer arithmetic
         // stays inside `buf` and its own scratch.
+        assert!(supported());
         unsafe { apply_keystream_neon(key, nonce, counter, buf) }
     }
 
@@ -1209,92 +1111,6 @@ only one tip for the future, sunscreen would be it.";
         )
     }
 
-    /// The original ChaCha20 with an all-zero key and nonce
-    /// (draft-agl-tls-chacha20poly1305-04 §7, first vector).
-    #[test]
-    fn djb_zero_vector() {
-        let c = ChaCha20::new(&[0u8; 32]);
-        let expected = from_hex::<64>(
-            "76b8e0ada0f13d90405d6ae55386bd28bdd219b8a08ded1aa836efcc8b770dc7\
-             da41597c5157488d7724e03fb8d84a376a43b8f41518a11cc387b669b2ee6586",
-        );
-        assert_eq!(c.block_djb(&[0u8; 8], 0), expected);
-        let mut buf = [0u8; 64];
-        c.apply_keystream_djb(&[0u8; 8], 0, &mut buf).unwrap();
-        assert_eq!(buf, expected);
-    }
-
-    /// `crypto_stream_chacha20_xor_ic` from libsodium, at counter 0 and at
-    /// `2³² − 2`, where the 200 bytes carry the counter into its high word
-    /// (which also exercises the wrap-splitting in front of the wide
-    /// kernels).
-    #[test]
-    fn djb_matches_libsodium() {
-        let (key, nonce, msg) = xcheck_inputs();
-        let n8: [u8; 8] = nonce[..8].try_into().unwrap();
-        let c = ChaCha20::new(&key);
-        let mut buf = msg;
-        c.apply_keystream_djb(&n8, 0, &mut buf).unwrap();
-        assert_eq!(
-            buf,
-            from_hex::<200>(
-                "db6544e75e520e6f3457a0722e1d7ee83149d8bb24cec13dba33bc8fd2a2ed47\
-                 dfef89dee3d446e36517df97cc4077db520c09644e2a6ae8cd3557b6f52ec349\
-                 2451a7dbece1425048bbc702e9f70724a075842990f5f77338f0f55b5a568f82\
-                 a744fe6770593fbdd90b8b7383d33bb6cd3ffa7371f01f2dff5ecac803617050\
-                 fdb09f84aaf7a9cf68d32e5eed55dd331d58cceba210b54087e16274df4f3dfe\
-                 33f44fe4d69b7b81761c9216e0086d48ba23cc8be51e9ac37f727e5c6bef3355\
-                 615b8d4c06eb7187"
-            )
-        );
-        let mut buf = msg;
-        c.apply_keystream_djb(&n8, 0xffff_fffe, &mut buf).unwrap();
-        let expected = from_hex::<200>(
-            "3056f1c5f59d5378b7f247dddff565ff1a61ced11cf1e4f869a200fe18f8622a\
-             7c5e1a0652ccd16202ceba34789c38847df0a14362566892417aaf0839d99d32\
-             f1770ff01a8b4561d561db54633f9da6e1c1ff35dd1019b395307cdae03896b1\
-             66f218ab92328ee936cd13c003b2e5290ef9bef166b4a82686b8b0e313a55104\
-             3c2db9ca28bd75616b77789ae77d47d30d597d46de3c01c2b69f67fc0d1a827d\
-             3bad835cb5bd4b5bf74d60df219dd45889729977f5f163a2c10fecf5509e5bfd\
-             357ae2eb31613156",
-        );
-        assert_eq!(buf, expected);
-        // Block by block through `block_djb` agrees.
-        let mut ks = msg;
-        for (i, chunk) in ks.chunks_mut(64).enumerate() {
-            let b = c.block_djb(&n8, 0xffff_fffe + i as u64);
-            for (x, k) in chunk.iter_mut().zip(b.iter()) {
-                *x ^= *k;
-            }
-        }
-        assert_eq!(ks, expected);
-        // ...as does the carry form with a zero first nonce word.
-        let mut n12 = [0u8; 12];
-        n12[4..].copy_from_slice(&n8);
-        let mut buf = msg;
-        c.apply_keystream_carry(&n12, 0xffff_fffe, &mut buf)
-            .unwrap();
-        assert_eq!(buf, expected);
-    }
-
-    /// The 64-bit counter may run up to and including `2⁶⁴ − 1`, never past.
-    #[test]
-    fn djb_counter_overflow_is_an_error() {
-        let c = ChaCha20::new(&[3u8; 32]);
-        let mut buf = [0x55u8; 129];
-        assert_eq!(
-            c.apply_keystream_djb(&[0u8; 8], u64::MAX - 1, &mut buf),
-            Err(CounterOverflow)
-        );
-        assert_eq!(buf, [0x55u8; 129], "untouched on error");
-        let mut buf = [0u8; 128];
-        c.apply_keystream_djb(&[0u8; 8], u64::MAX - 1, &mut buf)
-            .unwrap();
-        assert_eq!(buf[64..], c.block_djb(&[0u8; 8], u64::MAX)[..]);
-        // An empty buffer never overflows.
-        c.apply_keystream_djb(&[0u8; 8], u64::MAX, &mut []).unwrap();
-    }
-
     /// `crypto_stream_chacha20_ietf_xor_ic` from libsodium.
     #[test]
     fn ietf_matches_libsodium() {
@@ -1318,10 +1134,8 @@ only one tip for the future, sunscreen would be it.";
         );
     }
 
-    /// The IETF form refuses (libsodium: aborts) to run past `2³²` blocks,
-    /// while the carry form continues exactly as OpenSSL's `EVP_chacha20`.
     #[test]
-    fn ietf_overflow_and_openssl_carry() {
+    fn ietf_overflow() {
         let (key, nonce, msg) = xcheck_inputs();
         let n12: [u8; 12] = nonce[..12].try_into().unwrap();
         let c = ChaCha20::new(&key);
@@ -1342,47 +1156,6 @@ only one tip for the future, sunscreen would be it.";
             c.try_apply_keystream(&n12, u32::MAX, &mut short),
             Err(CounterOverflow)
         );
-
-        // OpenSSL 3.5: EVP_chacha20 with IV = fe ff ff ff ‖ n12.
-        let openssl = from_hex::<200>(
-            "673c490d4ca6ddc5f9e0c641aa5b085f2b0069fced2c08647216f1352bf580bd\
-             8d65baad3ab34dcf4049ac1c13c5f7ae600db950678165cc73bba6bff673f818\
-             6ca2517ce61031e33432ed51fbbbe66afd5a51a011e70bd3e7f66194303955b7\
-             b59cf2c9ec89e7fa16a1103834fc4f63c9d81205c36f990921a569d4ddc5dc98\
-             f89f2ece238af4fc2c507c5746a72b602688636d1638013e97d67419bd1005d0\
-             a4c929b8d423c1bfdb6f99a330774aa3554d80b4439da65c8c234b116a40c802\
-             b8bee7719f21b175",
-        );
-        let mut buf = msg;
-        c.apply_keystream_carry(&n12, 0xffff_fffe, &mut buf)
-            .unwrap();
-        assert_eq!(buf, openssl);
-        // Up to the boundary the carry form is the IETF form.
-        let mut a = [7u8; 128];
-        let mut b = a;
-        c.apply_keystream_carry(&n12, 0xffff_fffe, &mut a).unwrap();
-        c.apply_keystream(&n12, 0xffff_fffe, &mut b);
-        assert_eq!(a, b);
-
-        // OpenSSL with IV = fe ff ‖ ff×14: its first two blocks (counter
-        // words up to 2⁶⁴ − 1); OpenSSL then silently wraps to keystream it
-        // already produced for counter 0, which the carry form refuses.
-        let openssl_top = from_hex::<128>(
-            "995808b89abacb7e9be40490c51aa3a176a02c2b7e84a3851fbfe0aecdf511c2\
-             36696cf3272fee51648265d408c821d33d553cf7109daa073c60e4c7b4b807a4\
-             7a352185f6ef57ad52b15b0dd0c1daf6774b1244ae29a700183aab71e888e8da\
-             6e891a901f9f537280b680149904d0681af7b7636d320d2542f202dddfade699",
-        );
-        let ff = [0xffu8; 12];
-        let mut buf: [u8; 128] = msg[..128].try_into().unwrap();
-        c.apply_keystream_carry(&ff, 0xffff_fffe, &mut buf).unwrap();
-        assert_eq!(buf, openssl_top);
-        let mut buf = msg;
-        assert_eq!(
-            c.apply_keystream_carry(&ff, 0xffff_fffe, &mut buf),
-            Err(CounterOverflow)
-        );
-        assert_eq!(buf, msg);
     }
 
     /// The AVX2 8-way and AVX-512 16-way keystreams must each equal the

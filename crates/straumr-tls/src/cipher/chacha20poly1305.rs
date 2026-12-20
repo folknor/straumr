@@ -114,11 +114,8 @@ impl ChaCha20Poly1305 {
     /// whose input sizes come from untrusted input should use
     /// [`try_encrypt`](Self::try_encrypt).
     pub fn encrypt(&self, nonce: &[u8; 12], aad: &[u8], buffer: &mut [u8]) -> [u8; 16] {
-        assert!(
-            Self::check_len(buffer.len() as u64).is_ok(),
-            "ChaCha20-Poly1305 plaintext exceeds 2^32 − 1 blocks (RFC 8439 §2.8)"
-        );
-        self.encrypt_inner(nonce, aad, buffer)
+        self.try_encrypt(nonce, aad, buffer)
+            .expect("ChaCha20 input too long")
     }
 
     /// Fallible [`encrypt`](Self::encrypt): returns
@@ -170,11 +167,11 @@ impl ChaCha20Poly1305 {
         buffer: &mut [u8],
         tag: &[u8; 16],
     ) -> Result<(), TagMismatch> {
-        assert!(
-            Self::check_len(buffer.len() as u64).is_ok(),
-            "ChaCha20-Poly1305 ciphertext exceeds 2^32 − 1 blocks (RFC 8439 §2.8)"
-        );
-        self.decrypt_inner(nonce, aad, buffer, tag)
+        match self.try_decrypt(nonce, aad, buffer, tag) {
+            Ok(()) => Ok(()),
+            Err(AeadError::TagMismatch) => Err(TagMismatch),
+            Err(e) => panic!("{e}"),
+        }
     }
 
     /// Fallible [`decrypt`](Self::decrypt): returns
@@ -253,6 +250,7 @@ unsafe fn stitched_avx512(
     open: bool,
 ) -> usize {
     unsafe {
+        assert!(buf.len() >= 1024);
         let n = buf.len() & !1023;
         let mut s = mac.stitch();
         // All accesses go through this one pointer: chunk `i` is written

@@ -9,7 +9,7 @@ mod oid;
 mod pem;
 mod writer;
 
-pub use oid::{encode_oid_arcs, oid_tlv, oid_to_string, parse_oid};
+pub use oid::{encode_oid_arcs, oid_tlv, parse_oid};
 pub use pem::{base64_decode, base64_encode, pem_decode, pem_encode};
 pub use writer::{
     encode_bit_string, encode_boolean, encode_context, encode_integer, encode_null,

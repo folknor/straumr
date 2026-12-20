@@ -474,13 +474,16 @@ mod tests {
     #[test]
     fn file_keylog_refuses_symlinks_and_tightens_existing_files() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target")
-            .join(alloc::format!(
-                "purecrypto-keylog-{}-{:?}",
-                std::process::id(),
-                std::thread::current().id()
-            ));
+        let dir = std::path::PathBuf::from(
+            std::env::var_os("STRAUMR_TEST_ROOT")
+                .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
+        )
+        .join("../../target")
+        .join(alloc::format!(
+            "purecrypto-keylog-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
 
         // A pre-existing, group/world-readable file: opened and tightened.
@@ -568,13 +571,16 @@ mod tests {
     #[test]
     fn file_creation_uid_matches_files_this_process_creates() {
         use std::os::unix::fs::MetadataExt;
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target")
-            .join(alloc::format!(
-                "purecrypto-keylog-uid-{}-{:?}",
-                std::process::id(),
-                std::thread::current().id()
-            ));
+        let dir = std::path::PathBuf::from(
+            std::env::var_os("STRAUMR_TEST_ROOT")
+                .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
+        )
+        .join("../../target")
+        .join(alloc::format!(
+            "purecrypto-keylog-uid-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let mine = dir.join("mine.log");
         std::fs::write(&mine, b"").unwrap();
@@ -608,13 +614,16 @@ mod tests {
         let Some(flag) = o_nofollow() else {
             return;
         };
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target")
-            .join(alloc::format!(
-                "purecrypto-nofollow-{}-{:?}",
-                std::process::id(),
-                std::thread::current().id()
-            ));
+        let dir = std::path::PathBuf::from(
+            std::env::var_os("STRAUMR_TEST_ROOT")
+                .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
+        )
+        .join("../../target")
+        .join(alloc::format!(
+            "purecrypto-nofollow-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("target.log");
         std::fs::write(&target, b"").unwrap();

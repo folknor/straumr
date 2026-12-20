@@ -28,7 +28,10 @@ fn bound(s: TcpStream) -> TcpStream {
 fn exchange(code: u16, suite: &str, group: &str, kind: &str, scheme: &str) {
     eprintln!("{suite} {group} {scheme}");
     let (key, cert, pem, roots) = support::identity(kind);
-    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("STRAUMR_TEST_ROOT").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
+    )
+    .join(format!(
         "../../target/peer-{}-{code}-{kind}-{scheme}",
         std::process::id()
     ));

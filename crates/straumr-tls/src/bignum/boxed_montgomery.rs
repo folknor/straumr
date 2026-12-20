@@ -26,6 +26,7 @@ fn zeroize_limbs(v: &mut [Limb]) {
     crate::zeroize::Zeroize::zeroize(v);
 }
 
+#[cfg(test)]
 /// `(a + b) mod n` for equal-length `a, b < n`.
 fn add_mod_limbs(n: &[Limb], a: &[Limb], b: &[Limb]) -> Vec<Limb> {
     let (sum, carry) = adc_limbs(a, b, 0);
@@ -165,7 +166,7 @@ impl BoxedMontModulus {
     #[cfg(target_arch = "x86_64")]
     #[inline]
     fn ifma(&self) -> Option<&IfmaModulus> {
-        self.ifma.as_ref().filter(|_| ifma::enabled())
+        self.ifma.as_ref().filter(|_| ifma::supported())
     }
 
     /// Runs one exponentiation job on the IFMA backend, if available.
@@ -310,6 +311,7 @@ impl BoxedMontModulus {
         BoxedUint::from_limbs(self.to_mont_limbs(&x.limbs_at(self.limbs)))
     }
 
+    #[cfg(test)]
     /// Converts a Montgomery-domain value back to a plain value.
     pub fn from_mont(&self, x: &BoxedUint) -> BoxedUint {
         BoxedUint::from_limbs(self.demont_limbs(&x.limbs_at(self.limbs)))
@@ -824,6 +826,7 @@ impl BoxedMontModulus {
         )
     }
 
+    #[cfg(test)]
     /// Returns `(a + b) mod n`.
     pub fn add_mod(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
         BoxedUint::from_limbs(add_mod_limbs(

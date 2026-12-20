@@ -3,16 +3,18 @@
 #![deny(unsafe_code)]
 #![allow(clippy::chunks_exact_to_as_chunks)]
 extern crate alloc;
+#[cfg_attr(test, macro_use)]
 extern crate std;
 pub mod bignum;
-pub mod cipher;
+mod cipher;
 mod cpu;
-pub mod ct;
+mod ct;
+pub use ct::Choice;
 pub mod der;
 pub mod ec;
 pub mod hash;
 pub mod kdf;
-pub mod mlkem;
+mod mlkem;
 pub mod rng;
 pub mod rsa;
 pub mod signature_registry;
@@ -20,7 +22,8 @@ pub mod signature_registry;
 #[cfg_attr(not(all(feature = "client", feature = "server")), allow(dead_code))]
 pub mod tls;
 pub mod x509;
-pub mod zeroize;
+mod zeroize;
+pub use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 mod stream;
 pub use stream::TlsStream;
@@ -30,19 +33,9 @@ mod roots;
 #[cfg(feature = "ureq")]
 pub use connector::TlsConnector;
 
-/// Shared test-only helpers.
-///
-/// The two hex decoders are used by the tests of almost every module, but
-/// *which* modules is a function of the enabled feature set - a lean
-/// `--no-default-features --features der` build compiles no caller of
-/// `from_hex` at all. Rather than mirror a `#[cfg(any(...))]` list of every
-/// feature with such a test (which would silently go stale), those two opt out
-/// of `dead_code`. The feature-specific fixtures below stay gated to exactly
-/// their callers.
 #[cfg(test)]
 pub(crate) mod test_util {
     /// Decodes a hex string into a fixed-size byte array.
-    #[allow(dead_code)]
     pub(crate) fn from_hex<const N: usize>(s: &str) -> [u8; N] {
         let bytes = s.as_bytes();
         assert_eq!(bytes.len(), 2 * N, "hex string has wrong length");
@@ -61,7 +54,6 @@ pub(crate) mod test_util {
 
     /// Decodes a hex string (ignoring ASCII whitespace) into a byte vector,
     /// for variable-length fixtures such as the RFC 8448 record traces.
-    #[allow(dead_code)]
     pub(crate) fn from_hex_vec(s: &str) -> alloc::vec::Vec<u8> {
         let digits: alloc::vec::Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
         assert_eq!(digits.len() % 2, 0, "hex string has odd length");
@@ -89,3 +81,6 @@ pub(crate) mod test_util {
             .expect("parse RSA-2048 test key B")
     }
 }
+
+#[cfg(test)]
+mod wycheproof;

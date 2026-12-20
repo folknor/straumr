@@ -178,6 +178,7 @@ fn x25519_base(scalar: &[u8; 32]) -> [u8; 32] {
 }
 
 /// The X25519 base point (`u = 9`).
+#[cfg(test)]
 pub const BASE_POINT: [u8; 32] = {
     let mut b = [0u8; 32];
     b[0] = 9;

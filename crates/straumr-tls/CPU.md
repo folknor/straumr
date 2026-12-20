@@ -1,80 +1,94 @@
-# Runtime dispatch
+# CPU dispatch and memory audit
 
-Build for the baseline target. CPU-specific code belongs inside guarded
-kernels. A global compiler setting such as `-C target-cpu=native` may emit
-instructions outside those kernels.
+The 2026-12-20 review covered 79 literal target-feature attributes and
+298 unsafe blocks in 23 source files, including tests and non-host targets.
+Counts precede macro expansion. In particular, the four wide AES entry
+attributes generate twelve entry points.
 
-## Guard inventory
+## Dispatch
 
-* `cpu.rs` probes x86-64 CPUID leaves 1 and 7 after excluding SGX and
-  non-SSE targets. XGETBV requires XSAVE, OSXSAVE and AVX. AVX2, VAES and
-  VPCLMULQDQ require XMM and YMM OS state. AVX-512 also requires opmask and
-  both ZMM state components. BW, VL and IFMA require Foundation. The probe
-  suppresses Intel BMI reports without usable AVX.
-* `cipher/aes/mod.rs` selects AES-NI with SSE2 or Arm AES with NEON.
-  `aesni.rs` and `aes_arm.rs` consume that selection. The wide x86 entry
-  points check the requested tier against detection. XMM needs AES, SSE2,
-  SSSE3 and PCLMULQDQ. YMM adds AVX2, VAES and VPCLMULQDQ. ZMM adds
-  AVX-512F and BW. `gcm.rs` retains the chosen tier and computes the
-  hardware table only with that tier present. `clmul.rs` supplies the
-  single product and Arm PMULL path. Tests compare ECB, CTR, CBC for key
-  storage, GHASH and fused GCM against portable implementations.
-* ChaCha20 selects AVX-512F, AVX2 or NEON. Poly1305 selects AVX-512IFMA
-  or AVX2. The combined ChaCha20-Poly1305 kernel requires the IFMA
-  accumulator. Length and streaming tests compare against scalar results.
-* SHA-1 and SHA-256 check SHA, SSE2, SSSE3 and SSE4.1 on x86. SHA-512
-  checks AVX2, BMI1 and BMI2, plus AVX-512F and VL for the wider kernel.
-  ARM SHA-1 and SHA-256 check NEON and SHA2. SHA-512 checks SHA3 too.
-  Parallel Keccak uses AVX2, AVX-512F or Arm SHA3. Tests include
-  `x86_kernels_match_portable` and the Keccak permutation comparisons.
-* Multiprecision IFMA entry points require Foundation and IFMA. Curve25519
-  additionally requires VL. The field and inverse barriers in
-  `ec/p256_field.rs` and `bignum/safegcd.rs` execute no instructions.
-* Other unsafe code handles volatile erasure, Linux entropy syscalls,
-  platform entropy APIs, descriptor polling and test fixtures. These
-  operations have no optional CPU extension requirement. The crate denies
-  unsafe code outside explicitly marked scopes.
+Build distributable binaries with the baseline CPU. A global native target
+can generate unsupported instructions outside any guarded function and can
+make a standard feature probe a compile-time constant.
 
-## Exercising dispatch
+`src/cpu.rs` uses Rust's OS-aware feature detection. On x86-64 this includes
+the XCR0 requirements for AVX (XMM and YMM) and AVX-512 (also opmask and
+both ZMM components). The old detector could accept AVX-512F without AVX2,
+FMA or F16C. Rust enables all three inside such a function. The cached
+feature set now checks the [Rust feature implications](https://doc.rust-lang.org/reference/attributes/codegen.html#x86-or-x86_64)
+after applying any test mask. This matters for guests with individual
+CPUID bits hidden. Unit tests remove prerequisites one at a time.
 
-Set `STRAUMR_TEST_CPU=portable` or `STRAUMR_TEST_CPU=sandybridge` before
-starting a brokkr unit test process. The mask only removes detected
-capabilities. The latter preserves the XMM AES/GHASH tier where supported.
-The mask applies to the unit-test build, not to production libraries linked
-by integration tests. The test `cpu_profile_tier` checks the selected tier.
-Actual execution of a hardware kernel still requires a suitable host.
+| Source under src | Entry requirements and memory bounds |
+|---|---|
+| cipher/aes/{mod,aesni,aes_arm} | The private backend comes from AES plus SSE2 on x86 or AES plus NEON on Arm. The dispatcher checks 10 or 14 rounds, at least 16 × (rounds + 1) schedule bytes and whole 16-byte blocks. Single blocks and round inputs have fixed array sizes. |
+| cipher/aes/wide_x86 | XMM requires AES, PCLMULQDQ, SSE2 and SSSE3. YMM adds AVX2, VAES and VPCLMULQDQ. ZMM adds AVX-512F and BW. Each safe bulk dispatcher rechecks the tier. Loads and stores are unaligned, with 1, 2 or 4 blocks per vector. Groups shrink for the tail, down to one XMM block. The power table covers eight vectors at the widest width. |
+| cipher/{clmul,gcm} | A detected tier guards reflected key-table construction and GHASH. The Arm path needs AES including PMULL and NEON. Whole blocks go to bulk kernels, tails use bounded local blocks. Fused GCM checks schedule size before raw key loads. |
+| cipher/{chacha20,poly1305,chacha20poly1305} | ChaCha uses AVX-512F, AVX2 or NEON. Poly1305 requires IFMA or AVX2 and nonempty multiples of 128 bytes for vector batches. Stitching requires IFMA, an empty MAC buffer and complete 1024-byte groups. The remainder uses the ordinary streaming path. |
+| hash/{sha1,sha256,sha512,sha_hw} | SHA-1/256 require SHA and SSE through SSE4.1, or Arm SHA2 and NEON. SHA-512 requires AVX2 and both BMI features, plus F and VL for the wider schedule, or Arm SHA3 including SHA2. Whole 64/128-byte blocks, fixed state arrays and a separate final single block bound the loads. |
+| hash/keccak_x4 | AVX2 or AVX-512F. The interleaved permutation borrows exactly 25 × 4 or 25 × 8 words. Absorption checks the rate and leaves room for padding. |
+| bignum/ifma, ec/curve25519/ifma | IFMA requires Foundation. Curve25519 also needs VL. Montgomery batches check matching digit widths. Vector transfers use unaligned intrinsics over eight or four u64 lanes respectively. |
+| bignum/safegcd, ec/p256_field | Empty assembly barriers constrain register optimization. They access no memory and issue no optional instructions. |
+| zeroize | Exclusive slices provide the extent. Volatile byte stores reach word alignment, whole words stay within the slice, then a byte tail. Spare storage uses MaybeUninit. String erasure leaves valid UTF-8. |
+| rng/{mod,linux_getrandom,wasm} | Writable slices supply the pointer and byte count to the platform RNG or host import. Linux handles short reads and EINTR and rejects zero or oversized progress. The syscall assembly declares register inputs, outputs and clobbers. The test writer uses the supplied remaining buffer. |
+| tls/signer | poll receives one live repr(C) pollfd. The token now shares an OwnedFd across clones. A raw descriptor borrowed only until the next resume could be recycled while safe code still held a token. A retained token delays close. The device test reads the original byte after dropping the operation. |
 
-## Source inventory
+## Secret-dependent work
 
-Counts are lexical, before macro expansion, with tests and all architectures
-included. The table records the CPU feature boundary for each file. It does
-not establish the memory safety of the pointer operations.
+The Sandy Bridge record path uses AES-NI and carryless multiplication,
+scalar ChaCha add/XOR/rotate rounds and fixed-width Poly1305 arithmetic.
+Software AES uses Boolean S-box circuits and software GHASH uses 128
+masked steps. Tag comparisons scan the full fixed tag. SHA-2 and Keccak
+index by round and message position. ML-KEM uses reciprocal arithmetic,
+re-encryption and masked selection on decapsulation.
 
-| File under src | Unsafe blocks | Target attributes | Dispatch or operation |
-|---|---:|---:|---|
-| `bignum/ifma.rs` | 5 | 8 | run, pow_public_u64 and normalize test check enabled() |
-| `bignum/safegcd.rs` | 1 | 0 | Compiler barrier only |
-| `cipher/aes/aes_arm.rs` | 12 | 12 | Hardware backend selected with Arm AES and NEON |
-| `cipher/aes/aesni.rs` | 7 | 8 | Hardware backend selected with AES and SSE2 |
-| `cipher/aes/mod.rs` | 12 | 0 | Private backend discriminator stored by key setup |
-| `cipher/aes/wide_x86.rs` | 115 | 7 | Tier dispatch and GHASH table setup as described above |
-| `cipher/chacha20.rs` | 24 | 3 | simd512, simd or neon supported() before keystream and tests |
-| `cipher/chacha20poly1305.rs` | 2 | 1 | stitch_ready() before entering stitched_avx512 |
-| `cipher/clmul.rs` | 24 | 23 | GCM tier or clmul::supported(), including direct tests |
-| `cipher/gcm.rs` | 9 | 0 | Stored hardware tier, test_cap::caps or clmul::supported() |
-| `cipher/poly1305.rs` | 19 | 2 | IFMA and AVX2 supported() before block dispatch |
-| `cpu.rs` | 5 | 1 | CPUID on x86-64, XSAVE and OSXSAVE before XGETBV |
-| `ec/curve25519/ifma.rs` | 27 | 4 | cpu_has_ifma() at kernel entry |
-| `ec/p256_field.rs` | 1 | 0 | Compiler barrier only |
-| `hash/keccak_x4.rs` | 16 | 3 | supported2, supported or supported8 asserted on entry |
-| `hash/sha1.rs` | 4 | 0 | sha1_supported() for dispatch and direct tests |
-| `hash/sha256.rs` | 4 | 0 | sha256_supported() for dispatch and direct tests |
-| `hash/sha512.rs` | 12 | 5 | SHA-512 backend probe and matching direct test guards |
-| `hash/sha_hw.rs` | 12 | 5 | SHA probes above for single and multi-block paths |
-| `rng/linux_getrandom.rs` | 7 | 0 | Architecture-specific syscall ABI and test writes |
-| `rng/mod.rs` | 3 | 0 | Platform entropy API and file descriptor test |
-| `rng/wasm.rs` | 1 | 0 | Host entropy import |
-| `tls/connection.rs` | 1 | 0 | Test file descriptor borrow |
-| `tls/signer.rs` | 2 | 0 | Platform polling and descriptor API |
-| `zeroize.rs` | 12 | 0 | Volatile memory accesses, slice and container handling |
-| Total | 337 | 82 | |
+Secret EC multiplications use ladders or full table scans. Scalar sampling
+uses the constant-time range check. RSA private powers use blinded inputs,
+width-bounded loops, masked window selection and a public-key result check.
+Variable-time public verification, parsing, public lengths, sampling retries
+and final success/failure are outside that claim. The release disassembly
+spot check included division in AES expansion (word index modulo key width)
+and Montgomery reduction (limb counts). This is a source review and selected
+machine-code checks, without a compiler-level constant-time proof, a timing
+or taint study, or execution on Arm, Windows or Wasm.
+
+## Hardware run
+
+From the workspace root, set `RUSTFLAGS=-Ctarget-cpu=x86-64` before running
+`brokkr test -p straumr-tls --release cpu_`, `tls_gcm_dispatch` and
+`public_versions` as separate filters. The all-feature release test
+executables were built locally. All three fingerprints had that baseline.
+The two machines used the same binaries. On kdbrain the fixture root
+`STRAUMR_TEST_ROOT` pointed to the copied crate directory containing
+`testdata/wycheproof`, with a writable `../../target` and TMPDIR inside
+the test directory.
+
+With `STRAUMR_EXPECT_XMM=1` on the Xeon, `tls_gcm_dispatch` checked the
+baseline and recorded completion inside the fused kernel for both seal
+and open of TLS 1.2 and 1.3 records. Each processed 1,024 whole blocks
+at one block per vector. The matching unit binary on both machines had
+SHA-256 `0e43f722b0be5a263b909ab8fa1aa63ef1d3d10f2bd8427defdb3984db0fb4ff`.
+`objdump -d -C` shows AESENC and PCLMUL instructions in both
+`wide_x86::xmm::gcm::<10, ...>` specializations. The Ryzen ran the ZMM
+kernel. Both hosts also negotiated each version separately with example.com
+using configured trust roots and received HTTP 200.
+
+| Processor | TLS 1.2 pairs/s | TLS 1.3 pairs/s | AES-128-GCM MiB/s | ChaCha20-Poly1305 MiB/s |
+|---|---:|---:|---:|---:|
+| Xeon E5-1650 (kdbrain) | 1750.3 | 1534.1 | 1152.0 | 314.2 |
+| Ryzen 9 9950X3D2 | 3273.4 | 3928.8 | 17672.1 | 5223.6 |
+
+Medians of three two-second runs per metric on shared, unpinned machines.
+Local results varied substantially with load. Each full handshake uses
+fresh in-memory client and server connections, X25519, a verified P-256
+identity, AES-128-GCM and no resumption. The AEAD unit benchmark seals
+16 KiB in place with five bytes of AAD and distinct nonces, reusing the
+expanded key. It includes the unit-test dispatch instrumentation.
+After measurement we checked vector counts, removed unused curve accessors
+and updated comments. The dispatch evidence above is from the final build.
+
+`STRAUMR_TEST_CPU=portable` and `STRAUMR_TEST_CPU=sandybridge` only remove
+features in unit-test processes. Run the `cipher::`, `hash::` and
+`wycheproof::` filters with each mask. Integration tests link production
+dispatch. The retained corpus has 17,893 cases in 81 files. Filtered
+headers retain the upstream count alongside the checked local count.

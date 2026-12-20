@@ -1,4 +1,4 @@
-//! SHA-384, SHA-512, SHA-512/224 and SHA-512/256 (FIPS 180-4), built on a
+//! SHA-384 and SHA-512 (FIPS 180-4), built on a
 //! shared 64-bit SHA-2 core.
 
 use super::Digest;
@@ -25,30 +25,6 @@ const H384: [u64; 8] = [
     0x8eb4_4a87_6858_1511,
     0xdb0c_2e0d_64f9_8fa7,
     0x47b5_481d_befa_4fa4,
-];
-
-/// SHA-512/224 initial hash value.
-const H512_224: [u64; 8] = [
-    0x8c3d_37c8_1954_4da2,
-    0x73e1_9966_89dc_d4d6,
-    0x1dfa_b7ae_32ff_9c82,
-    0x679d_d514_582f_9fcf,
-    0x0f6d_2b69_7bd4_4da8,
-    0x77e3_6f73_04c4_8942,
-    0x3f9d_85a8_6a1d_36c8,
-    0x1112_e6ad_91d6_92a1,
-];
-
-/// SHA-512/256 initial hash value.
-const H512_256: [u64; 8] = [
-    0x2231_2194_fc2b_f72c,
-    0x9f55_5fa3_c84c_64c2,
-    0x2393_b86b_6f53_b151,
-    0x9638_7719_5940_eabd,
-    0x9628_3ee2_a88e_ffe3,
-    0xbe5e_1e25_5386_3992,
-    0x2b01_99fc_2c85_b8aa,
-    0x0eb7_2ddc_81c5_2ca2,
 ];
 
 /// SHA-512 round constants (first 64 bits of the fractional parts of the cube
@@ -186,32 +162,6 @@ impl State512 {
         }
     }
 
-    /// Writes the chaining words, the 128-bit byte count and the partial
-    /// block (see [`super::state`]).
-    fn export_into(&self, w: &mut super::state::Writer<'_>) {
-        w.u64s(&self.h);
-        w.u128(self.msg_len);
-        w.buffer(&self.block, self.block_len);
-    }
-
-    /// Loads what [`Self::export_into`] wrote; `self` is unchanged on error.
-    fn import_from(&mut self, r: &mut super::state::Reader<'_>) -> Result<(), super::StateError> {
-        let h = r.u64s::<8>();
-        let msg_len = r.u128();
-        let mut block = [0u8; 128];
-        let block_len = r.buffer(&mut block, 127)?;
-        if msg_len % 128 != block_len as u128 {
-            return Err(super::StateError::Inconsistent);
-        }
-        *self = State512 {
-            h,
-            block,
-            block_len,
-            msg_len,
-        };
-        Ok(())
-    }
-
     /// Best-effort wipe of the state words and partial block.
     fn zeroize(&mut self) {
         super::zeroize::zero_words(&mut self.h);
@@ -245,7 +195,6 @@ impl State512 {
             rounds,
             compress512,
             |h, out| {
-                // Truncated variants keep a partial last word (SHA-512/224).
                 for (o, w) in out.chunks_mut(8).zip(h.iter()) {
                     o.copy_from_slice(&w.to_be_bytes()[..o.len()]);
                 }
@@ -271,7 +220,6 @@ impl State512 {
             111,
             compress512,
             |h, out| {
-                // Truncated variants keep a partial last word (SHA-512/224).
                 for (o, w) in out.chunks_mut(8).zip(h.iter()) {
                     o.copy_from_slice(&w.to_be_bytes()[..o.len()]);
                 }
@@ -412,7 +360,7 @@ pub(crate) fn compress512(h: &mut [u64; 8], block: &[u8; 128]) {
     allow(unsafe_code)
 )]
 pub(crate) fn compress512_blocks(h: &mut [u64; 8], data: &[u8]) {
-    debug_assert!(data.len().is_multiple_of(128));
+    assert!(data.len().is_multiple_of(128));
     #[cfg(target_arch = "aarch64")]
     if super::sha_hw::sha512_supported() {
         for block in data.chunks_exact(128) {
@@ -441,13 +389,12 @@ enum X86Backend {
     Portable,
 }
 
-/// The best x86_64 backend this CPU runs (the portable one when the
-/// constant-time harness forces it).
+/// The best backend available under the active CPU profile.
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn x86_backend() -> X86Backend {
     use crate::cpu;
-    if crate::ct::force_portable() || !(cpu::avx2() && cpu::bmi1() && cpu::bmi2()) {
+    if !(cpu::avx2() && cpu::bmi1() && cpu::bmi2()) {
         X86Backend::Portable
     } else if cpu::avx512vl() {
         X86Backend::Avx512
@@ -459,8 +406,7 @@ fn x86_backend() -> X86Backend {
 /// Portable software SHA-512 compression of one block (the constant-time
 /// fallback).
 #[inline]
-// Used by the multi-buffer kernels (SLH-DSA) and the tests.
-#[allow(dead_code)]
+#[cfg(all(test, target_arch = "aarch64"))]
 pub(crate) fn compress512_soft(h: &mut [u64; 8], block: &[u8; 128]) {
     compress512_soft_blocks(h, block);
 }
@@ -618,7 +564,7 @@ mod x86 {
             $(#[$doc])*
             #[target_feature(enable = $features)]
             pub(super) unsafe fn $name(state: &mut [u64; 8], data: &[u8]) {
-                debug_assert!(data.len().is_multiple_of(128));
+                assert!(data.len().is_multiple_of(128));
                 // Byte-reverse each 64-bit word (big-endian load).
                 let bswap = _mm256_setr_epi8(
                     7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
@@ -754,9 +700,7 @@ mod x86 {
     );
 }
 
-/// Serializes the leftmost `N` bytes of the state words (big-endian),
-/// including a partial trailing word when `N` is not a multiple of 8 (needed
-/// for SHA-512/224).
+/// Serializes the leftmost `N` bytes of the state words (big-endian).
 #[inline]
 fn truncate_words<const N: usize>(h: &[u64; 8]) -> [u8; N] {
     let mut out = [0u8; N];
@@ -764,17 +708,8 @@ fn truncate_words<const N: usize>(h: &[u64; 8]) -> [u8; N] {
     for i in 0..full {
         out[i * 8..i * 8 + 8].copy_from_slice(&h[i].to_be_bytes());
     }
-    let rem = N % 8;
-    if rem > 0 {
-        let be = h[full].to_be_bytes();
-        out[full * 8..full * 8 + rem].copy_from_slice(&be[..rem]);
-    }
     out
 }
-
-/// Serialized [`State512`]: header, eight words, `u128` count, `u8` + 128-byte
-/// buffer.
-const STATE512_LEN: usize = 2 + 64 + 16 + 1 + 128;
 
 /// Generates a SHA-512-variant type with the given IV and output length.
 macro_rules! sha512_variant {
@@ -845,13 +780,6 @@ macro_rules! sha512_variant {
             $name::digest(data)
         }
 
-        super::state::impl_exportable_state!(
-            $name,
-            super::state::tag::$tag,
-            STATE512_LEN,
-            |s| s.state,
-            $name::new()
-        );
     };
 }
 
@@ -873,25 +801,6 @@ sha512_variant!(
     "Computes the SHA-384 digest of `data`.",
     SHA384
 );
-sha512_variant!(
-    /// The SHA-512/256 hash function.
-    Sha512_256,
-    H512_256,
-    32,
-    sha512_256,
-    "Computes the SHA-512/256 digest of `data`.",
-    SHA512_256
-);
-sha512_variant!(
-    /// The SHA-512/224 hash function.
-    Sha512_224,
-    H512_224,
-    28,
-    sha512_224,
-    "Computes the SHA-512/224 digest of `data`.",
-    SHA512_224
-);
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -974,8 +883,6 @@ mod tests {
         }
         one::<Sha512>(H512, data);
         one::<Sha384>(H384, data);
-        one::<Sha512_256>(H512_256, data);
-        one::<Sha512_224>(H512_224, data);
     }
 
     #[test]
@@ -1136,30 +1043,6 @@ mod tests {
                 "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed\
                  8086072ba1e7cc2358baeca134c825a7"
             )
-        );
-    }
-
-    #[test]
-    fn sha512_256_vectors() {
-        assert_eq!(
-            sha512_256(b""),
-            from_hex::<32>("c672b8d1ef56ed28ab87c3622c5114069bdd3ad7b8f9737498d0c01ecef0967a")
-        );
-        assert_eq!(
-            sha512_256(b"abc"),
-            from_hex::<32>("53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23")
-        );
-    }
-
-    #[test]
-    fn sha512_224_vectors() {
-        assert_eq!(
-            sha512_224(b""),
-            from_hex::<28>("6ed0dd02806fa89e25de060c19d3ac86cabb87d6a0ddd05c333b84f4")
-        );
-        assert_eq!(
-            sha512_224(b"abc"),
-            from_hex::<28>("4634270f707b6a54daae7530460842e20e37ed265ceee9a43e8924aa")
         );
     }
 

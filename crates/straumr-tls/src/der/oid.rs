@@ -1,7 +1,6 @@
 //! OBJECT IDENTIFIER arc encoding/decoding.
 
 use super::{Error, encode_oid};
-use alloc::string::String;
 use alloc::vec::Vec;
 
 /// Appends `value` to `out` in base-128, high bit set on all but the final
@@ -113,38 +112,6 @@ pub fn parse_oid(body: &[u8]) -> Result<Vec<u64>, Error> {
     Ok(arcs)
 }
 
-/// Formats a DER OID body as a dotted string (e.g. `"1.2.840.113549.1.1.1"`).
-pub fn oid_to_string(body: &[u8]) -> Result<String, Error> {
-    let arcs = parse_oid(body)?;
-    let mut out = String::new();
-    for (i, arc) in arcs.iter().enumerate() {
-        if i > 0 {
-            out.push('.');
-        }
-        // Append the decimal arc without pulling in formatting machinery beyond core.
-        out.push_str(&arc_to_string(*arc));
-    }
-    Ok(out)
-}
-
-fn arc_to_string(mut v: u64) -> String {
-    if v == 0 {
-        return String::from("0");
-    }
-    let mut digits = [0u8; 20];
-    let mut n = 0;
-    while v > 0 {
-        digits[n] = b'0' + (v % 10) as u8;
-        v /= 10;
-        n += 1;
-    }
-    let mut s = String::with_capacity(n);
-    for i in (0..n).rev() {
-        s.push(digits[i] as char);
-    }
-    s
-}
-
 /// Convenience: a full DER `OBJECT IDENTIFIER` TLV from arcs.
 pub fn oid_tlv(arcs: &[u64]) -> Vec<u8> {
     encode_oid(&encode_oid_arcs(arcs))
@@ -161,7 +128,6 @@ mod tests {
         let body = encode_oid_arcs(&arcs);
         assert_eq!(body, [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]);
         assert_eq!(parse_oid(&body).unwrap(), arcs);
-        assert_eq!(oid_to_string(&body).unwrap(), "1.2.840.113549.1.1.1");
     }
 
     #[test]

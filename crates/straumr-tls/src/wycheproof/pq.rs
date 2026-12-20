@@ -1,4 +1,5 @@
-use crate::common::{Fields, Outcome, check, check_eq};
+use super::common::{Fields, Outcome, check, check_eq};
+use std::prelude::rust_2021::*;
 // ---------------------------------------------------------------- ML-KEM
 
 /// One ML-KEM parameter set, abstracted over the three concrete key types.
@@ -26,9 +27,9 @@ macro_rules! kem_set {
         struct $set;
         impl Kem for $set {
             const PS: &'static str = $ps;
-            type Dk = straumr_tls::mlkem::$dk;
-            type Ek = straumr_tls::mlkem::$ek;
-            type Ct = straumr_tls::mlkem::$ct;
+            type Dk = crate::mlkem::$dk;
+            type Ek = crate::mlkem::$ek;
+            type Ct = crate::mlkem::$ct;
             fn from_seeds(d: &[u8; 32], z: &[u8; 32]) -> (Self::Dk, Self::Ek) {
                 Self::Dk::from_seeds(d, z)
             }

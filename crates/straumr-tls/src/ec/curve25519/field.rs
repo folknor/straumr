@@ -554,6 +554,7 @@ impl ConditionallySelectable for Fe {
     }
 
     #[inline]
+    #[cfg(test)]
     fn conditional_swap(a: &mut Fe, b: &mut Fe, choice: Choice) {
         Fe::cswap(a, b, mask_from_bit(choice.unwrap_u8() as u64));
     }

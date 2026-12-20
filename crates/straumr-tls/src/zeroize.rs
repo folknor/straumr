@@ -20,51 +20,6 @@
 //! hygiene that shrinks the window in which secrets linger, not as a guarantee
 //! against an attacker who can read process memory.
 //!
-//! # Example
-//!
-//! ```
-//! use straumr_tls::zeroize::{Zeroize, Zeroizing};
-//!
-//! // Explicit wipe.
-//! let mut key = [0x42u8; 32];
-//! key.zeroize();
-//! assert_eq!(key, [0u8; 32]);
-//!
-//! // Wipe on drop: `Zeroizing<T>` derefs to `T` and zeroes it when it goes
-//! // out of scope. Its `Debug` output never shows the contents.
-//! let secret = Zeroizing::new([0x42u8; 32]);
-//! assert_eq!(secret[0], 0x42);
-//! assert_eq!(format!("{secret:?}"), "Zeroizing([REDACTED])");
-//! drop(secret); // wiped here
-//! ```
-//!
-//! A type holding secrets implements [`Zeroize`] by wiping each field, and
-//! wipes itself on drop with a two-line `Drop` impl:
-//!
-//! ```
-//! use straumr_tls::zeroize::{Zeroize, ZeroizeOnDrop};
-//!
-//! struct SigningKey {
-//!     seed: [u8; 32],
-//!     public: [u8; 32], // not secret, but cheap to clear too
-//! }
-//!
-//! impl Zeroize for SigningKey {
-//!     fn zeroize(&mut self) {
-//!         self.seed.zeroize();
-//!         self.public.zeroize();
-//!     }
-//! }
-//!
-//! impl Drop for SigningKey {
-//!     fn drop(&mut self) {
-//!         self.zeroize();
-//!     }
-//! }
-//!
-//! impl ZeroizeOnDrop for SigningKey {}
-//! ```
-
 use alloc::{boxed::Box, string::String, vec::Vec};
 
 /// Types whose contents can be overwritten with zeros.
@@ -268,34 +223,6 @@ impl Zeroize for Box<str> {
     }
 }
 
-/// Wipes a large, plain-byte buffer with ordinary (vectorizable) stores
-/// instead of the volatile ones behind [`Zeroize`].
-///
-/// [`Zeroize`] issues one volatile store per machine word, which is right for
-/// keys and hasher states but not for the working memory of a memory-hard KDF
-/// (scrypt's `V` array, Argon2's block matrix): those run to gigabytes, and
-/// volatile stores can neither be merged into wider ones nor vectorized, so
-/// the wipe would cost a noticeable fraction of the derivation itself.
-///
-/// This helper zeroes with a plain loop (which the compiler lowers to a
-/// `memset` / vector stores) and then makes that loop observable so it cannot
-/// be dropped as a dead store when the buffer is freed straight afterwards: a
-/// [`compiler_fence`](core::sync::atomic::compiler_fence) pins the stores in
-/// place, a single volatile read of the first byte forces the wiped contents
-/// to be materialized in memory, and a [`black_box`](core::hint::black_box)
-/// on the slice reference marks the whole buffer as escaped. None of this is
-/// a stronger guarantee than [`Zeroize`] gives - the same caveats about
-/// copies the compiler or OS made elsewhere apply - it is the same
-/// best-effort wipe at `memset` speed.
-///
-/// Empty buffers are a no-op.
-pub fn zero_bulk(buf: &mut [u8]) {
-    buf.iter_mut().for_each(|b| *b = 0);
-    let _ = core::hint::black_box(&*buf);
-    volatile::fence();
-    volatile::read_first(buf);
-}
-
 /// A guard that wipes the wrapped value when dropped.
 ///
 /// `Zeroizing<Z>` dereferences to `Z`, so it can be used wherever the plain
@@ -425,21 +352,6 @@ mod volatile {
         // destructor is skipped by not dropping the old value.
         unsafe { core::ptr::write_volatile(dst, value) };
         fence();
-    }
-
-    /// Volatile-reads the first byte of `buf` (if any) and discards it.
-    ///
-    /// For [`zero_bulk`](super::zero_bulk): a volatile load the compiler must
-    /// perform, of memory it just zeroed with plain stores, forces those
-    /// stores to have actually happened before the buffer is released.
-    #[inline]
-    pub(super) fn read_first(buf: &[u8]) {
-        if let Some(first) = buf.first() {
-            // SAFETY: `first` is a live `&u8`, hence non-null, aligned and
-            // pointing at an initialised byte; a volatile read through it has
-            // no side effect beyond the load itself.
-            let _ = unsafe { core::ptr::read_volatile(first) };
-        }
     }
 
     /// Volatile-stores `value` into `dst` **without** a trailing fence.
@@ -658,20 +570,6 @@ mod tests {
             assert!(buf[1..1 + len].iter().all(|&w| w == 0));
             assert!(buf[1 + len..].iter().all(|&w| w == 0xDEAD_BEEF));
         }
-    }
-
-    #[test]
-    fn bulk_wipe() {
-        let mut buf = [0xA5u8; 1000];
-        zero_bulk(&mut buf);
-        assert!(buf.iter().all(|&b| b == 0));
-
-        let mut part = [0x5Au8; 8];
-        zero_bulk(&mut part[2..5]);
-        assert_eq!(part, [0x5A, 0x5A, 0, 0, 0, 0x5A, 0x5A, 0x5A]);
-
-        let mut empty: [u8; 0] = [];
-        zero_bulk(&mut empty);
     }
 
     #[test]

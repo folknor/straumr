@@ -52,9 +52,5 @@ pub(crate) use reneg::RenegotiationLimit;
 pub(crate) use reneg::{RenegotiationLimitAction, RenegotiationPolicy};
 pub use secret::Secret32;
 pub use signer::LocalSigner;
-/// Former name of [`HandshakeSigner`], re-exported for back-compat.
-#[deprecated(since = "0.6.19", note = "renamed to HandshakeSigner")]
-#[allow(deprecated)]
-pub use signer::PrivateKey;
 pub use signer::{HandshakeSigner, Readiness, SignOp, SignProgress};
 pub use version::{ContentType, ProtocolVersion};

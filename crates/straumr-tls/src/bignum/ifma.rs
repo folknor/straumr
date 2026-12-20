@@ -38,8 +38,7 @@
 //! compiler cannot turn the scan into an indexed load or a branch.
 //!
 //! The backend is used only when the CPU reports AVX-512F + AVX-512 IFMA (and
-//! the OS saves ZMM state) and [`crate::ct::force_portable`] is off, so the
-//! Valgrind constant-time harness keeps exercising the portable kernels.
+//! the OS saves ZMM state). Test profiles can disable it.
 #![allow(unsafe_code)]
 // The kernels index parallel register arrays (`a[v]`, `n[v]`, `l[v]`) by
 // the same register number; iterator chains would obscure that.
@@ -64,25 +63,9 @@ const MAX_V: usize = 16;
 /// register file anyway.
 const MAX_PAIR_V: usize = 8;
 
-/// Whether the CPU (and OS) support the IFMA kernels: AVX-512F + AVX-512
-/// IFMA with the opmask / ZMM state saved, from the shared probe.
-#[inline]
-fn cpu_has_ifma() -> bool {
-    crate::cpu::avx512ifma()
-}
-
-/// Whether the IFMA kernels may run now: hardware support, and the
-/// portable-dispatch override (used by the constant-time harness) is off.
-#[inline]
-pub(crate) fn enabled() -> bool {
-    !crate::ct::force_portable() && cpu_has_ifma()
-}
-
-/// Whether to build the IFMA parameters at all (hardware support only; the
-/// override is consulted at each call, see [`enabled`]).
 #[inline]
 pub(crate) fn supported() -> bool {
-    cpu_has_ifma()
+    crate::cpu::avx512ifma()
 }
 
 /// One operand: `V` ZMM registers' worth of 52-bit digits, little-endian,
@@ -268,10 +251,10 @@ pub(crate) fn run<const K: usize>(
     jobs: [Job<'_>; K],
     outs: [&mut [Limb]; K],
 ) {
-    assert!(enabled(), "ifma::run without IFMA support");
+    assert!(supported(), "ifma::run without IFMA support");
     let v = ms[0].v;
-    debug_assert!(ms.iter().all(|m| m.d == ms[0].d));
-    // SAFETY: `enabled()` confirmed AVX-512F and AVX-512 IFMA (with OS ZMM
+    assert!(ms.iter().all(|m| m.d == ms[0].d));
+    // SAFETY: `supported()` confirmed AVX-512F and AVX-512 IFMA (with OS ZMM
     // state) at run time, which is every target feature the kernels use.
     unsafe {
         if K == 1 {
@@ -310,7 +293,7 @@ use dispatch;
 /// # Panics
 /// Panics if [`enabled`] is false.
 pub(crate) fn pow_public_u64(m: &IfmaModulus, base: &[Limb], exp: u64, out: &mut [Limb]) {
-    assert!(enabled(), "ifma::pow_public_u64 without IFMA support");
+    assert!(supported(), "ifma::pow_public_u64 without IFMA support");
     // SAFETY: as in `run`.
     unsafe {
         dispatch!(m.v, pow_public_impl, (m, base, exp, out), 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
@@ -683,7 +666,7 @@ mod tests {
     /// patterns built to chain long propagate runs.
     #[test]
     fn normalize_matches_ripple() {
-        if !enabled() {
+        if !supported() {
             return;
         }
         #[target_feature(enable = "avx512f")]
@@ -719,7 +702,7 @@ mod tests {
                 want[j] = (t as u64) & M52;
                 carry = t >> 52;
             }
-            // SAFETY: `enabled()` checked AVX-512F above.
+            // SAFETY: `supported()` checked AVX-512F above.
             let got = unsafe { run3(&lanes) };
             assert_eq!(got, want, "round {round}");
         }

@@ -1,14 +1,4 @@
-//! [`BoxedCurve`]: the curve a runtime-curve key lives on - one of the named
-//! [`CurveId`]s, or (with the `ec-custom` feature) a prime-field
-//! short-Weierstrass curve built from its explicit parameters.
-//!
-//! A custom curve runs on the same stack engine as the named ones
-//! (`weierstrass::Engine`), built at run time instead of compile time, so
-//! its scalar multiplications are the same constant-time fixed-window
-//! ladder over the complete Renes-Costello-Batina formulas. Those formulas
-//! are complete on any subgroup of odd order, which is all a key ever
-//! touches: on a curve with cofactor `h > 1`, every point that enters as a
-//! public key is checked to lie in the order-`n` subgroup.
+//! Only named curves are supported. Explicit parameters must match one exactly.
 
 use super::Error;
 use super::curves::CurveId;
@@ -18,14 +8,7 @@ use super::weierstrass::MAX_LIMBS;
 use crate::bignum::BoxedUint;
 use alloc::vec::Vec;
 
-/// The curve of a runtime-curve key: a named [`CurveId`], or a custom curve
-/// from [`from_params`][from_params] (`ec-custom` feature).
-///
-/// Every `Boxed*` constructor that takes a curve accepts `impl
-/// Into<BoxedCurve>`, so a [`CurveId`] can be passed directly. Cloning is
-/// cheap (a custom curve is reference-counted).
-#[cfg_attr(any(), doc = "", doc = "[from_params]: BoxedCurve::from_params")]
-#[cfg_attr(not(any()), doc = "", doc = "[from_params]: BoxedCurve")]
+/// A named curve shared by the runtime ECDSA and ECDH implementations.
 #[derive(Clone)]
 pub struct BoxedCurve(Repr);
 
@@ -47,11 +30,6 @@ impl From<&BoxedCurve> for BoxedCurve {
 }
 
 impl PartialEq for BoxedCurve {
-    /// Named curves compare by name, custom curves by their parameters.
-    /// [`from_params`][from_params] maps the parameters of a named
-    /// curve to that name, so the two never describe the same curve.
-    #[cfg_attr(any(), doc = "", doc = "[from_params]: BoxedCurve::from_params")]
-    #[cfg_attr(not(any()), doc = "", doc = "[from_params]: BoxedCurve")]
     fn eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (Repr::Named(a), Repr::Named(b)) => a == b,
@@ -76,7 +54,7 @@ impl core::fmt::Debug for BoxedCurve {
 }
 
 impl BoxedCurve {
-    /// The named curve, or `None` for a custom one.
+    /// The named curve.
     pub fn id(&self) -> Option<CurveId> {
         match &self.0 {
             Repr::Named(id) => Some(*id),
@@ -94,33 +72,6 @@ impl BoxedCurve {
     pub fn order_len(&self) -> usize {
         match &self.0 {
             Repr::Named(id) => id.order_len(),
-        }
-    }
-
-    /// The field modulus `p`.
-    pub fn p(&self) -> BoxedUint {
-        self.curve().field_modulus()
-    }
-
-    /// The coefficients `(a, b)` of `y² = x³ + a·x + b`.
-    pub fn coefficients(&self) -> (BoxedUint, BoxedUint) {
-        self.curve().coefficients()
-    }
-
-    /// The generator's affine coordinates `(x, y)`.
-    pub fn generator(&self) -> (BoxedUint, BoxedUint) {
-        self.curve().generator_affine()
-    }
-
-    /// The (prime) order `n` of the generator.
-    pub fn order(&self) -> BoxedUint {
-        self.curve().order()
-    }
-
-    /// The cofactor `h = #E(F_p) / n` (1 on every named curve).
-    pub fn cofactor(&self) -> BoxedUint {
-        match &self.0 {
-            Repr::Named(_) => BoxedUint::from_u64(1),
         }
     }
 
@@ -163,8 +114,6 @@ impl BoxedCurve {
     }
 }
 
-// Reached from `from_params` and `from_der` only.
-
 impl BoxedCurve {
     /// The named curve with exactly these parameters, if any: `Some(Ok)`
     /// for a match with `h = 1`, `Some(Err)` for a match with any other
@@ -200,10 +149,7 @@ const PRIME_FIELD_OID: &[u64] = &[1, 2, 840, 10045, 1, 1];
 /// `ECParameters` (RFC 5480 §2.1.1 / SEC 1 v2 §C.2): the curve field of an
 /// EC key's `AlgorithmIdentifier` and of a SEC1 `ECPrivateKey`.
 impl BoxedCurve {
-    /// Encodes the curve as a DER `ECParameters`: the `namedCurve` OID for
-    /// a named curve, the `specifiedCurve` (SEC 1 `SpecifiedECDomain`,
-    /// version 1, no seed, uncompressed base point, cofactor included) for
-    /// a custom one - the form OpenSSL writes with `-param_enc explicit`.
+    /// Encodes the named curve OID.
     pub fn to_der(&self) -> Vec<u8> {
         match &self.0 {
             Repr::Named(id) => crate::der::oid_tlv(id.named_curve_oid()),
@@ -213,11 +159,8 @@ impl BoxedCurve {
     /// Parses a DER `ECParameters`: a `namedCurve` OID this crate knows, or
     /// a `specifiedCurve` over a prime field (versions 1-3; the optional
     /// seed is ignored; the base point must be uncompressed). Explicit
-    /// parameters equal to a named curve's yield that [`CurveId`] in every
-    /// build; any other explicit curve needs the `ec-custom` feature and
-    /// passes the [`from_params`][from_params] validation. A missing
-    /// cofactor is recovered as `round((p + 1) / n)`, which Hasse's bound
-    /// makes exact once `n > 4√p`.
+    /// parameters must match a named curve. A missing cofactor is inferred
+    /// by rounding (p + 1) / n to the nearest integer.
     ///
     /// The widths are bounded as the parameters are read, before any
     /// arithmetic: `p` and `n` to 576 bits, `a` and `b` to the width of
@@ -226,9 +169,7 @@ impl BoxedCurve {
     ///
     /// Returns [`Error::Malformed`] for a structural error, an unknown OID
     /// or `implicitCurve`, and [`Error::InvalidInput`] for parameters that
-    /// fail validation (or need `ec-custom`).
-    #[cfg_attr(any(), doc = "", doc = "[from_params]: BoxedCurve::from_params")]
-    #[cfg_attr(not(any()), doc = "", doc = "[from_params]: BoxedCurve")]
+    /// fail validation or do not match a named curve.
     pub fn from_der(der: &[u8]) -> Result<Self, Error> {
         use crate::der::{Reader, parse_oid, tag};
         let mal = |_| Error::Malformed;
@@ -252,7 +193,7 @@ impl BoxedCurve {
             return Err(Error::Malformed);
         }
         // Every width is bounded as it is read, before any `BoxedUint` is
-        // built from it: the arithmetic below (and in `from_params`) is
+        // built from it: the arithmetic below is
         // quadratic in these widths, and the DER carries whatever length an
         // attacker likes.
         let p = bounded_uint(field.read_unsigned_integer_bytes().map_err(mal)?, MAX_BITS)?;
@@ -368,7 +309,7 @@ mod tests {
     ];
 
     /// Explicit parameters equal to a named curve's map to that curve in
-    /// every build, `ec-custom` or not.
+    /// this build.
     #[test]
     fn explicit_named_parameters_map_to_curve_id() {
         let p256 = BoxedCurve::from_der(PARAMS[23].1).unwrap();
@@ -385,7 +326,7 @@ mod tests {
             BoxedEcdsaPrivateKey::from_sec1_der(&der).unwrap().curve(),
             CurveId::P256
         );
-        // Without `ec-custom`, any other explicit curve is refused.
+        // Any other explicit curve is refused.
         assert_eq!(
             BoxedCurve::from_der(PARAMS[0].1).err(),
             Some(Error::InvalidInput)

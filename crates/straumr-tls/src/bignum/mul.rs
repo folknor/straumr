@@ -51,12 +51,14 @@ impl<const LIMBS: usize> Uint<LIMBS> {
         (Uint::from_limbs(lo), Uint::from_limbs(hi))
     }
 
+    #[cfg(test)]
     /// Multiplies modulo `2^(64*LIMBS)`, returning only the low half.
     #[inline]
     pub fn wrapping_mul(&self, rhs: &Self) -> Self {
         self.mul_wide(rhs).0
     }
 
+    #[cfg(test)]
     /// Computes the full `2 * LIMBS`-limb square, returned as `(low, high)`.
     #[inline]
     pub fn square_wide(&self) -> (Self, Self) {

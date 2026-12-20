@@ -1,12 +1,4 @@
-//! The Keccak-`p`[1600, n] permutation and a sponge, shared by SHA-3, SHAKE,
-//! Keccak-256, cSHAKE, KMAC, and (with 12 rounds) TurboSHAKE/KangarooTwelve.
-//!
-//! The sponge is parameterized by its rate (bytes), its round count (24 for the
-//! full Keccak-f, 12 for TurboSHAKE), and the domain-separation byte applied at
-//! padding (`0x06` SHA-3, `0x1F` SHAKE, `0x01` legacy Keccak, `0x04` cSHAKE,
-//! `0x07`/`0x0B`/`0x06` KangarooTwelve), and supports incremental squeezing for
-//! XOF output.
-
+//! Keccak-f[1600] sponge for SHA-3 and SHAKE.
 use super::XofReader;
 
 /// Keccak-f[1600] round constants.
@@ -53,9 +45,6 @@ const COMPLEMENTED: [usize; 6] = [1, 2, 8, 12, 17, 20];
 /// through θ (flags XOR through the column parities) and ρ/π (flags follow
 /// the lane permutation), then choosing for each χ output the single AND/OR
 /// form that yields the output lane again in the [`COMPLEMENTED`] pattern.
-/// It is pinned by the SHA-3/SHAKE KATs (24 rounds) and the
-/// TurboSHAKE/KangarooTwelve vectors (12 rounds).
-#[inline(always)]
 fn round(a: &mut [u64; 25], rc: u64) {
     // θ: column parities and the per-column mixers. Complement flags cancel
     // structurally; no extra NOTs are needed here.
@@ -125,57 +114,15 @@ fn round(a: &mut [u64; 25], rc: u64) {
     a[24] = b24 ^ (b20 & b21);
 }
 
-/// The Keccak-p[1600, `rounds`] permutation over a 5×5 array of 64-bit lanes.
-///
-/// `rounds == 24` is the full Keccak-f used by SHA-3, SHAKE, and KMAC; the
-/// reduced-round variants (the last `rounds` round constants) are 12 for
-/// TurboSHAKE / KangarooTwelve and 14 for MarsupilamiFourteen. Constant time:
-/// bitwise operations only.
-///
-/// The sponge carries its round count at runtime (the public
-/// [`KeccakReader`] wraps it, so it cannot be a type parameter), but the
-/// permutation body wants a compile-time trip count: with `rounds` opaque LLVM
-/// keeps a counted loop with a bounds-checked `RC` index, measured at ~10%
-/// over the `const` form across every SHA-3/SHAKE/KMAC/K12 block. So the three
-/// counts the crate uses are dispatched to [`keccak_p_const`] here, one
-/// predictable branch per permutation; any other count takes the generic loop.
-#[inline]
-pub(crate) fn keccak_p(a: &mut [u64; 25], rounds: usize) {
-    match rounds {
-        24 => keccak_p_const::<24>(a),
-        12 => keccak_p_const::<12>(a),
-        14 => keccak_p_const::<14>(a),
-        _ => {
-            for &i in COMPLEMENTED.iter() {
-                a[i] = !a[i];
-            }
-            for &rc in RC[24 - rounds..].iter() {
-                round(a, rc);
-            }
-            for &i in COMPLEMENTED.iter() {
-                a[i] = !a[i];
-            }
-        }
-    }
-}
-
-/// [`keccak_p`] with the round count fixed at compile time (`ROUNDS <= 24`).
-///
-/// Never inlined: each instantiation is a ~3 KB straight-line round body, and
-/// letting LLVM copy three of them into every absorb/squeeze call site
-/// measurably hurt (the opposite of the intent of [`keccak_p`]'s dispatch).
 #[inline(never)]
-pub(super) fn keccak_p_const<const ROUNDS: usize>(a: &mut [u64; 25]) {
+pub(super) fn keccak_p(a: &mut [u64; 25]) {
     // Enter the lane-complemented representation, run the (identical) rounds,
     // and leave it again. The pattern is round-invariant, so the round count
     // does not matter.
     for &i in COMPLEMENTED.iter() {
         a[i] = !a[i];
     }
-    let rc: &[u64; ROUNDS] = RC[24 - ROUNDS..]
-        .try_into()
-        .expect("ROUNDS <= 24 round constants");
-    for &rc in rc.iter() {
+    for &rc in &RC {
         round(a, rc);
     }
     for &i in COMPLEMENTED.iter() {
@@ -193,8 +140,6 @@ pub(super) struct Keccak {
     buf: [u8; MAX_RATE],
     buf_len: usize,
     rate: usize,
-    /// Permutation round count: 24 for SHA-3/SHAKE/KMAC, 12 for TurboSHAKE.
-    rounds: usize,
     /// Byte offset within the current rate block during squeezing.
     squeeze_offset: usize,
 }
@@ -210,7 +155,6 @@ impl Default for Keccak {
             buf: [0u8; MAX_RATE],
             buf_len: 0,
             rate: 0,
-            rounds: 0,
             squeeze_offset: 0,
         }
     }
@@ -218,18 +162,11 @@ impl Default for Keccak {
 
 impl Keccak {
     pub(super) fn new(rate: usize) -> Self {
-        Self::with_rounds(rate, 24)
-    }
-
-    /// A sponge using a reduced-round Keccak-p permutation (e.g. 12 for
-    /// TurboSHAKE).
-    pub(super) fn with_rounds(rate: usize, rounds: usize) -> Self {
         Keccak {
             state: [0u64; 25],
             buf: [0u8; MAX_RATE],
             buf_len: 0,
             rate,
-            rounds,
             squeeze_offset: 0,
         }
     }
@@ -237,16 +174,16 @@ impl Keccak {
     /// XORs one `rate`-byte block into the state and permutes. Every rate is
     /// a whole number of lanes.
     #[inline]
-    fn absorb_block(state: &mut [u64; 25], rounds: usize, block: &[u8]) {
+    fn absorb_block(state: &mut [u64; 25], block: &[u8]) {
         for (lane, chunk) in state.iter_mut().zip(block.chunks_exact(8)) {
             *lane ^= u64::from_le_bytes(chunk.try_into().unwrap());
         }
-        keccak_p(state, rounds);
+        keccak_p(state);
     }
 
     /// XORs the full `rate`-byte buffer into the state and permutes.
     fn absorb_buf(&mut self) {
-        Self::absorb_block(&mut self.state, self.rounds, &self.buf[..self.rate]);
+        Self::absorb_block(&mut self.state, &self.buf[..self.rate]);
     }
 
     pub(super) fn update(&mut self, mut data: &[u8]) {
@@ -263,7 +200,7 @@ impl Keccak {
         // Whole blocks are XORed into the state straight from the input.
         while data.len() >= self.rate {
             let (block, rest) = data.split_at(self.rate);
-            Self::absorb_block(&mut self.state, self.rounds, block);
+            Self::absorb_block(&mut self.state, block);
             data = rest;
         }
         if !data.is_empty() {
@@ -286,35 +223,6 @@ impl Keccak {
         self.squeeze_offset = 0;
     }
 
-    /// Writes the 25 lanes and the not-yet-absorbed input (`rate` bytes of
-    /// buffer). Only meaningful while absorbing.
-    pub(super) fn export_into(&self, w: &mut super::state::Writer<'_>) {
-        w.u64s(&self.state);
-        w.buffer(&self.buf[..self.rate], self.buf_len);
-    }
-
-    /// Loads what [`Self::export_into`] wrote into this (absorbing) sponge,
-    /// keeping its rate and round count; `self` is unchanged on error.
-    pub(super) fn import_from(
-        &mut self,
-        r: &mut super::state::Reader<'_>,
-    ) -> Result<(), super::StateError> {
-        let lanes = r.u64s::<25>();
-        let mut buf = [0u8; MAX_RATE];
-        let buf_len = r.buffer(&mut buf[..self.rate], self.rate - 1)?;
-        self.state = lanes;
-        self.buf = buf;
-        self.buf_len = buf_len;
-        self.squeeze_offset = 0;
-        Ok(())
-    }
-
-    /// Serialized length for a sponge of this `rate`: header, lanes, `u8`
-    /// count and the buffer.
-    pub(super) const fn state_len(rate: usize) -> usize {
-        2 + 200 + 1 + rate
-    }
-
     /// Best-effort wipe of the sponge state and absorb buffer.
     pub(super) fn zeroize(&mut self) {
         super::zeroize::zero_words(&mut self.state);
@@ -331,7 +239,7 @@ impl Keccak {
             // byte loop, without the alignment test below.
             for b in out.iter_mut() {
                 if p == self.rate {
-                    keccak_p(&mut self.state, self.rounds);
+                    keccak_p(&mut self.state);
                     p = 0;
                 }
                 *b = (self.state[p / 8] >> (8 * (p % 8))) as u8;
@@ -343,7 +251,7 @@ impl Keccak {
         let mut i = 0;
         while i < out.len() {
             if p == self.rate {
-                keccak_p(&mut self.state, self.rounds);
+                keccak_p(&mut self.state);
                 p = 0;
             }
             let lane = self.state[p / 8];

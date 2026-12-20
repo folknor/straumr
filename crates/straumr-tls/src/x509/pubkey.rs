@@ -77,15 +77,6 @@ impl PssHash {
         }
     }
 
-    /// The same digest as a [`HashAlgorithm`](crate::hash::HashAlgorithm).
-    pub fn hash_algorithm(self) -> crate::hash::HashAlgorithm {
-        match self {
-            PssHash::Sha256 => crate::hash::HashAlgorithm::Sha256,
-            PssHash::Sha384 => crate::hash::HashAlgorithm::Sha384,
-            PssHash::Sha512 => crate::hash::HashAlgorithm::Sha512,
-        }
-    }
-
     fn from_oid(arcs: &[u64]) -> Option<Self> {
         if arcs == oid::ID_SHA256 {
             Some(PssHash::Sha256)

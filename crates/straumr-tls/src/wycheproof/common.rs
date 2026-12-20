@@ -7,10 +7,10 @@
 //! every mismatching `tcId` (rather than the first one) so a regression shows
 //! its whole shape at once.
 
-#![allow(dead_code)]
-
+use core::panic;
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::prelude::rust_2021::*;
 
 /// Expected outcome of a Wycheproof test case.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,10 +140,12 @@ pub struct TestFile {
 
 /// Where the converted vectors live.
 pub fn vector_path(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata")
-        .join("wycheproof")
-        .join(format!("{name}.txt"))
+    PathBuf::from(
+        std::env::var_os("STRAUMR_TEST_ROOT").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
+    )
+    .join("testdata")
+    .join("wycheproof")
+    .join(format!("{name}.txt"))
 }
 
 /// Loads `testdata/wycheproof/<name>.txt`.
@@ -176,6 +178,18 @@ pub fn load(name: &str) -> TestFile {
         }
     }
     assert!(!file.groups.is_empty(), "{name}: no test groups");
+    let expected = file
+        .header
+        .split_ascii_whitespace()
+        .find_map(|v| v.strip_prefix("numberOfTests="))
+        .expect("missing Wycheproof case count")
+        .parse::<usize>()
+        .unwrap();
+    assert_eq!(
+        file.groups.iter().map(|g| g.tests.len()).sum::<usize>(),
+        expected,
+        "{name}: incomplete vector file"
+    );
     file
 }
 
@@ -190,9 +204,6 @@ pub enum Outcome {
     /// The implementation accepted the input but produced the wrong output.
     /// Always a failure, regardless of the expected result.
     Wrong(&'static str),
-    /// The group / case uses a parameter this library does not implement
-    /// (e.g. a truncated GCM tag). Counted, never a failure.
-    Skipped,
 }
 
 /// Aggregate counts for one file, printed on success so the test log shows
@@ -202,7 +213,6 @@ pub struct Tally {
     pub valid: usize,
     pub invalid: usize,
     pub acceptable: usize,
-    pub skipped: usize,
 }
 
 /// Runs every case of `file` through `f` and asserts the outcome matches
@@ -227,10 +237,6 @@ where
                 expected = e;
             }
             let ok = match (outcome, expected) {
-                (Outcome::Skipped, _) => {
-                    tally.skipped += 1;
-                    continue;
-                }
                 (Outcome::Wrong(_), _) => false,
                 (Outcome::Accepted, Expected::Valid) => true,
                 (Outcome::Rejected, Expected::Invalid) => true,
@@ -262,10 +268,9 @@ where
     let total = tally.valid + tally.invalid + tally.acceptable;
     assert!(
         nfail == 0,
-        "{}: {nfail} mismatching case(s) out of {} (+{} skipped):\n{failures}",
+        "{}: {nfail} mismatching case(s) out of {}:\n{failures}",
         file.name,
         total + nfail,
-        tally.skipped
     );
     assert!(
         total > 0,
@@ -273,8 +278,8 @@ where
         file.name
     );
     println!(
-        "{}: {} valid, {} invalid, {} acceptable, {} skipped",
-        file.name, tally.valid, tally.invalid, tally.acceptable, tally.skipped
+        "{}: {} valid, {} invalid, {} acceptable",
+        file.name, tally.valid, tally.invalid, tally.acceptable
     );
     tally
 }

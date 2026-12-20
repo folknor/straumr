@@ -1,30 +1,14 @@
-//! RSA: PKCS#1 v1.5 signatures (verify + deterministic sign), RSASSA-PSS
-//! (MGF1 and the RFC 8702 SHAKE forms), RSAES-OAEP (two-prime and
-//! multi-prime keys) and RSAES-PKCS1-v1_5 decryption, and the primality
-//! vectors.
-//!
-//! Groups whose MGF1 hash differs from the message hash (`mgfSha != sha`:
-//! the `*_mgf1sha1` / `*_mgf1sha256` files and the mixed groups of
-//! `rsa_pss_misc*` and `rsa_oaep_misc`) go through the `*_mgf::<D, M>`
-//! forms of the API; the equal-hash groups keep using the single-digest
-//! forms, so both surfaces are exercised. The `rsa_pss_*_shake*` groups
-//! (`sha = mgf = SHAKE128/256`) go through `verify_pss_shake*::<X>`, and
-//! the `rsa_three_primes_oaep_*` groups through a key parsed from the
-//! multi-prime PKCS#8 blob and, separately, one built from the
-//! `privateKey` components including `otherPrimeInfos`.
-
-use crate::common::{Expected, Fields, Outcome, check_eq, load, outcome_of, run_with};
-use straumr_tls::hash::{
-    Sha1, Sha3_224, Sha3_256, Sha3_384, Sha3_512, Sha224, Sha256, Sha384, Sha512, Sha512_224,
-    Sha512_256,
-};
-use straumr_tls::rsa::{BoxedRsaPrivateKey, BoxedRsaPublicKey};
+//! PKCS#1 v1.5 signing and verification, and PSS verification including mixed MGF1 digests.
+use super::common::{Expected, Fields, Outcome, check_eq, load, outcome_of, run_with};
+use crate::hash::{Sha1, Sha256, Sha384, Sha512};
+use crate::rsa::{BoxedRsaPrivateKey, BoxedRsaPublicKey};
+use std::prelude::rust_2021::*;
 
 /// Runs `$body` with `$D` bound to the digest type named by a Wycheproof
-/// `sha` field; an unknown name yields [`Outcome::Skipped`].
+/// `sha` field. Unknown names fail the suite.
 ///
 /// [`with_mgf_digest`] is the same dispatch over the `mgfSha` field, kept
-/// to the digests the PSS / OAEP files actually pair with MGF1 (the SHA-1
+/// to the digests the PSS files actually pair with MGF1 (the SHA-1
 /// and SHA-2 families) so the nested `sha` x `mgfSha` dispatch stays a
 /// manageable number of monomorphisations.
 macro_rules! with_digest {
@@ -32,10 +16,6 @@ macro_rules! with_digest {
         match $name {
             "SHA-1" => {
                 type $D = Sha1;
-                $body
-            }
-            "SHA-224" => {
-                type $D = Sha224;
                 $body
             }
             "SHA-256" => {
@@ -50,31 +30,7 @@ macro_rules! with_digest {
                 type $D = Sha512;
                 $body
             }
-            "SHA-512/224" => {
-                type $D = Sha512_224;
-                $body
-            }
-            "SHA-512/256" => {
-                type $D = Sha512_256;
-                $body
-            }
-            "SHA3-224" => {
-                type $D = Sha3_224;
-                $body
-            }
-            "SHA3-256" => {
-                type $D = Sha3_256;
-                $body
-            }
-            "SHA3-384" => {
-                type $D = Sha3_384;
-                $body
-            }
-            "SHA3-512" => {
-                type $D = Sha3_512;
-                $body
-            }
-            _ => Outcome::Skipped,
+            _ => core::panic!("unexpected digest {}", $name),
         }
     };
 }
@@ -84,10 +40,6 @@ macro_rules! with_mgf_digest {
         match $name {
             "SHA-1" => {
                 type $M = Sha1;
-                $body
-            }
-            "SHA-224" => {
-                type $M = Sha224;
                 $body
             }
             "SHA-256" => {
@@ -102,15 +54,7 @@ macro_rules! with_mgf_digest {
                 type $M = Sha512;
                 $body
             }
-            "SHA-512/224" => {
-                type $M = Sha512_224;
-                $body
-            }
-            "SHA-512/256" => {
-                type $M = Sha512_256;
-                $body
-            }
-            _ => Outcome::Skipped,
+            _ => core::panic!("unexpected digest {}", $name),
         }
     };
 }
@@ -175,27 +119,15 @@ fn private_key(group: &Fields) -> BoxedRsaPrivateKey {
 #[test]
 fn pkcs1v15_verify() {
     for name in [
-        "rsa_signature_2048_sha224",
         "rsa_signature_2048_sha256",
         "rsa_signature_2048_sha384",
         "rsa_signature_2048_sha512",
-        "rsa_signature_2048_sha512_224",
-        "rsa_signature_2048_sha512_256",
-        "rsa_signature_2048_sha3_224",
-        "rsa_signature_2048_sha3_256",
-        "rsa_signature_2048_sha3_384",
-        "rsa_signature_2048_sha3_512",
         "rsa_signature_3072_sha256",
         "rsa_signature_3072_sha384",
         "rsa_signature_3072_sha512",
-        "rsa_signature_3072_sha512_256",
-        "rsa_signature_3072_sha3_256",
-        "rsa_signature_3072_sha3_384",
-        "rsa_signature_3072_sha3_512",
         "rsa_signature_4096_sha256",
         "rsa_signature_4096_sha384",
         "rsa_signature_4096_sha512",
-        "rsa_signature_4096_sha512_256",
         "rsa_signature_8192_sha256",
         "rsa_signature_8192_sha384",
         "rsa_signature_8192_sha512",
@@ -246,8 +178,6 @@ fn pss_verify() {
         ("rsa_pss_2048_sha256_mgf1_32_params", true),
         ("rsa_pss_2048_sha256_mgf1sha1_20", false),
         ("rsa_pss_2048_sha384_mgf1_48", false),
-        ("rsa_pss_2048_sha512_224_mgf1_28", false),
-        ("rsa_pss_2048_sha512_256_mgf1_32", false),
         ("rsa_pss_2048_sha512_mgf1sha256_32_params", true),
         ("rsa_pss_3072_sha256_mgf1_32", false),
         ("rsa_pss_3072_sha256_mgf1_32_params", true),
@@ -262,9 +192,7 @@ fn pss_verify() {
     ] {
         let mut keys = Cached::new();
         run_with(&load(name), policy, |group, case| {
-            if group.str("mgf") != "MGF1" {
-                return Outcome::Skipped; // SHAKE-PSS (RFC 8702): unsupported
-            }
+            assert_eq!(group.str("mgf"), "MGF1");
             let pk = keys.get(group.str("publicKeyDer"), || public_key(group, pss_spki));
             let (msg, sig) = (case.hex("msg"), case.hex("sig"));
             let slen = group.int("sLen") as usize;

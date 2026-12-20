@@ -210,7 +210,7 @@ impl<const LIMBS: usize> RsaPublicKey<LIMBS> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hash::{Sha1, Sha224, Sha256, Shake128, Shake256};
+    use crate::hash::{Sha1, Sha256, Sha384, Shake128, Shake256};
     use crate::rng::HmacDrbg;
     use crate::test_util::rsa_test_key_a;
 
@@ -358,7 +358,7 @@ mod tests {
         );
         assert_eq!(pk.verify_pss::<Sha1>(b"m", &sig), Err(Error::Verification));
         assert_eq!(
-            pk.verify_pss_mgf::<Sha256, Sha224>(b"m", &sig),
+            pk.verify_pss_mgf::<Sha256, Sha384>(b"m", &sig),
             Err(Error::Verification)
         );
         assert_eq!(

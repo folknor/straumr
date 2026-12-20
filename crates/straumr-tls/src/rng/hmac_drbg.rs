@@ -143,6 +143,7 @@ impl<D: Digest> HmacDrbg<D> {
         }
     }
 
+    #[cfg(test)]
     /// Reseeds with fresh `entropy` and optional `additional` input.
     ///
     /// # Panics

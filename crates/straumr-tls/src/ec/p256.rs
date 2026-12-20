@@ -10,42 +10,13 @@ use super::p256_field as field;
 use super::p256_gtable::{P256_GEN_TABLE, P256_GEN_TOP};
 use crate::bignum::safegcd::SafegcdModulus;
 use crate::bignum::{MontModulus, Uint};
-use crate::ct::{Choice, ConditionallySelectable, ConstantTimeEq, ConstantTimeLess};
-use crate::rng::RngCore;
+#[cfg(test)]
+use crate::ct::ConstantTimeEq;
+use crate::ct::{Choice, ConditionallySelectable};
 use crate::zeroize::Zeroize;
 
 /// Field elements and scalars are four 64-bit limbs (256 bits).
 pub(crate) type Fe = Uint<4>;
-
-/// Generates a uniformly random scalar in `[1, n-1]`.
-///
-/// Rejection sampling: draw 256 uniform bits and accept only if the value
-/// lies in `[1, n)`. Reducing a 256-bit draw mod `n` would introduce a
-/// modulo-bias of magnitude `2^256 - n ≈ 2^128` extra preimages on a small
-/// residue band - vanishingly small for P-256 but a nonzero asymmetry with
-/// the boxed path (`src/ec/boxed.rs`), which already rejects. Mirroring the
-/// rejection collapses the bias to zero. P-256's `n` is so close to `2^256`
-/// that the per-iteration acceptance probability is effectively 1.
-///
-/// Unbounded: every caller is an infallible `generate` constructor with no
-/// error channel, so an RNG that never yields an in-range value (e.g. one
-/// stuck at all zeros) makes it loop forever.
-pub(crate) fn random_scalar<R: RngCore>(rng: &mut R) -> Fe {
-    let n = P256::order();
-    loop {
-        let mut limbs = [0u64; 4];
-        for limb in &mut limbs {
-            *limb = rng.next_u64();
-        }
-        let d = Uint::from_limbs(limbs);
-        // Accept iff 1 ≤ d < n: one non-short-circuiting verdict, public
-        // (FIPS 186-5 A.4.2 rejection sampling; only the retry count, which
-        // is independent of the accepted scalar, is observable).
-        if (!d.is_zero() & d.ct_lt(&n)).declassify() {
-            return d;
-        }
-    }
-}
 
 // Curve parameters (hex, big-endian).
 const B_HEX: &str = "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b";
@@ -154,11 +125,6 @@ impl P256 {
     #[inline]
     pub(crate) fn invert_scalar(a: &Fe) -> Fe {
         ORDER_SAFEGCD.invert(a)
-    }
-
-    /// The field prime `p`.
-    pub(crate) const fn field_modulus() -> Fe {
-        field::P
     }
 
     /// The identity point `(0 : 1 : 0)`. The ladders no longer start from
@@ -552,30 +518,6 @@ impl P256 {
         }
     }
 
-    /// **VARIABLE-TIME** ECDSA verification core: whether the affine
-    /// x-coordinate of `u1·G + u2·Q`, reduced mod `n`, equals `r` (with
-    /// `r < n`), without the final inversion: for the Jacobian result
-    /// `(X : Y : Z)`, `x = X/Z²`, so `x ≡ r (mod n)` iff `X = r·Z²` or
-    /// `X = (r + n)·Z²` (the only candidates below `p`). The identity never
-    /// verifies. Public inputs only - see [`Self::mul_double_vartime`].
-    pub(crate) fn verify_x_vartime(&self, u1: &Fe, u2: &Fe, q: &Point, r: &Fe) -> bool {
-        let acc = self.straus_vartime(u1, u2, q);
-        if bool::from(acc.z.is_zero()) {
-            return false;
-        }
-        let zz = self.sqr(&acc.z);
-        if bool::from(self.mul(&field::to_mont(r), &zz).ct_eq(&acc.x)) {
-            return true;
-        }
-        // r + n is a candidate only when it neither overflows 2²⁵⁶ (r is
-        // range-checked below n, but n > 2²⁵⁵, so r + n can carry - the
-        // Wycheproof "r = 2²⁵⁶ − n + 5, x = 5" vectors) nor reaches p.
-        let (r_n, carry) = r.adc(&ORDER, 0);
-        carry == 0
-            && bool::from(r_n.ct_lt(&field::P))
-            && bool::from(self.mul(&field::to_mont(&r_n), &zz).ct_eq(&acc.x))
-    }
-
     /// The Straus-Shamir ladder behind [`Self::mul_double_vartime`], in
     /// Jacobian coordinates. **Variable-time.**
     fn straus_vartime(&self, u1: &Fe, u2: &Fe, q: &Point) -> Jacobian {
@@ -778,6 +720,7 @@ impl P256 {
         }
     }
 
+    #[cfg(test)]
     /// Tests whether affine `(x, y)` (plain residues `< p`) satisfies the
     /// curve equation `y^2 = x^3 - 3x + b (mod p)`.
     pub(crate) fn is_on_curve(&self, x: &Fe, y: &Fe) -> bool {
@@ -987,6 +930,7 @@ fn wnaf(k: &Fe, w: u32) -> [i8; 257] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rng::RngCore;
 
     #[test]
     fn generator_on_curve() {
@@ -1618,76 +1562,13 @@ mod tests {
         ));
     }
 
-    /// The inversion-free x-check agrees with the affine computation,
-    /// including on the `x ≡ r (mod n)` wrap-around candidate `r + n`.
-    #[test]
-    fn verify_x_vartime_matches_affine_check() {
-        use crate::hash::Sha256;
-        use crate::rng::HmacDrbg;
-        let curve = P256::new();
-        let n = P256::order();
-        let mut rng = HmacDrbg::<Sha256>::new(b"p256-verify-x", b"nonce", &[]);
-        let mut rand_fe = || {
-            let mut limbs = [0u64; 4];
-            for l in &mut limbs {
-                *l = rng.next_u64();
-            }
-            Fe::from_limbs(limbs).reduce(&n)
-        };
-        let (qx, qy) = curve.to_affine(&curve.mul_generator(&rand_fe())).unwrap();
-        let q = curve.lift_affine(&qx, &qy);
-        for _ in 0..16 {
-            let (u1, u2) = (rand_fe(), rand_fe());
-            let (x, _) = curve
-                .to_affine(&curve.mul_double_vartime(&u1, &u2, &q))
-                .unwrap();
-            let r = super::super::reduce_256(&x, &n);
-            assert!(curve.verify_x_vartime(&u1, &u2, &q, &r));
-            assert!(!curve.verify_x_vartime(&u1, &u2, &q, &r.wrapping_add(&Fe::ONE)));
-            assert!(!curve.verify_x_vartime(&u1, &u2, &q, &Fe::ZERO));
-            // The second candidate r + n (only when x >= n, never observed
-            // for a random point; the branch itself is exercised with a
-            // small r where r + n < p and cannot match).
-            assert!(!curve.verify_x_vartime(&u1, &u2, &q, &Fe::from_u64(1)));
-        }
-        // The identity never verifies: u1 = u2 = 0.
-        assert!(!curve.verify_x_vartime(&Fe::ZERO, &Fe::ZERO, &q, &Fe::ONE));
-        // A wrapped candidate must not match: with r = 2²⁵⁶ − n + x (in
-        // range, since 2²⁵⁶ − n < n), r + n wraps to x in 256-bit
-        // arithmetic, which must not count as `x ≡ r (mod n)`.
-        let (x, _) = curve
-            .to_affine(&curve.mul_double_vartime(&Fe::ONE, &Fe::ONE, &q))
-            .unwrap();
-        let wrapped = Fe::ZERO.wrapping_sub(&n).wrapping_add(&x);
-        assert!(bool::from(wrapped.ct_lt(&n)));
-        assert!(!curve.verify_x_vartime(&Fe::ONE, &Fe::ONE, &q, &wrapped));
-    }
-
-    #[test]
-    fn random_scalar_in_range() {
-        // Every sampled scalar must be in `[1, n)`. The new rejection
-        // sampler returns only values that satisfy `d != 0 && d < n`;
-        // a draw of 256 random bits has acceptance probability extremely
-        // close to 1 for P-256, so a few hundred iterations exercise the
-        // happy path without flake risk.
-        use crate::hash::Sha256;
-        use crate::rng::HmacDrbg;
-        let mut rng = HmacDrbg::<Sha256>::new(b"p256-random-scalar", b"nonce", &[]);
-        let n = P256::order();
-        for _ in 0..256 {
-            let d = random_scalar(&mut rng);
-            assert!(!bool::from(d.is_zero()), "scalar must be nonzero");
-            assert!(bool::from(d.ct_lt(&n)), "scalar must be < n");
-        }
-    }
-
     /// Manual microbenchmark of the group operations and the P-256 users
     /// (`cargo test --release --all-features microbench_group_ops -- --ignored --nocapture`).
     #[test]
     #[ignore = "manual microbenchmark"]
     fn microbench_group_ops() {
-        use crate::ec::ecdh::EcdhPrivateKey;
-        use crate::ec::ecdsa::EcdsaPrivateKey;
+        use crate::ec::BoxedEcdhPrivateKey;
+        use crate::ec::BoxedEcdsaPrivateKey;
         use crate::hash::Sha256;
         use crate::rng::HmacDrbg;
         use core::hint::black_box;
@@ -1746,7 +1627,7 @@ mod tests {
         });
 
         let mut rng = HmacDrbg::<Sha256>::new(b"p256-microbench-keys", b"nonce", &[]);
-        let sk = EcdsaPrivateKey::generate(&mut rng);
+        let sk = BoxedEcdsaPrivateKey::generate(crate::ec::CurveId::P256, &mut rng);
         let pk = sk.public_key();
         let msg = b"hello world, this is a benchmark message of modest length";
         let sig = sk.sign::<Sha256>(msg).unwrap();
@@ -1757,8 +1638,8 @@ mod tests {
             pk.verify::<Sha256>(black_box(msg), black_box(&sig))
                 .unwrap();
         });
-        let e1 = EcdhPrivateKey::generate(&mut rng);
-        let p2 = EcdhPrivateKey::generate(&mut rng).public_key();
+        let e1 = BoxedEcdhPrivateKey::generate(crate::ec::CurveId::P256, &mut rng);
+        let p2 = BoxedEcdhPrivateKey::generate(crate::ec::CurveId::P256, &mut rng).public_key();
         time("ECDH public_key", 5_000, || {
             black_box(e1.public_key());
         });

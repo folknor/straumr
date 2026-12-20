@@ -12,13 +12,12 @@
 //!
 //! On x86_64 the bulk GHASH and the stitched AES-CTR + GHASH loop of GCM live
 //! with the other width-generic kernels in `aes::wide_x86` (128-, 256- and
-//! 512-bit tiers); what remains here is the single multiply and the
-//! eight-block POLYVAL kernel of AES-GCM-SIV.
+//! 512-bit tiers); this module supplies the single multiply.
 #![allow(unsafe_code)]
 #![allow(unused_unsafe)]
 
 #[cfg(target_arch = "aarch64")]
-pub(super) use arm::{ctr_ghash_fused, gf_mul, ghash_blocks, polyval_blocks};
+pub(super) use arm::{ctr_ghash_fused, gf_mul, ghash_blocks};
 #[cfg(target_arch = "x86_64")]
 pub(super) use x86::gf_mul;
 
@@ -26,16 +25,13 @@ pub(super) use x86::gf_mul;
 /// Whether a hardware GHASH backend is available on this CPU.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn supported() -> bool {
-    !crate::ct::force_portable()
-        && crate::cpu::pclmulqdq()
-        && crate::cpu::sse2()
-        && crate::cpu::ssse3()
+    crate::cpu::pclmulqdq() && crate::cpu::sse2() && crate::cpu::ssse3()
 }
 
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn supported() -> bool {
     // FEAT_PMULL (the 64→128 polynomial multiply) is reported under "aes".
-    !crate::ct::force_portable() && crate::cpu::aes() && crate::cpu::neon()
+    crate::cpu::aes() && crate::cpu::neon()
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -291,29 +287,13 @@ mod arm {
         }
     }
 
-    /// [`load_rev`] for a big-endian GCM block (`REV`), or a plain load for
-    /// a little-endian POLYVAL block, whose bytes already are the reflected
-    /// representation.
-    #[inline]
-    #[target_feature(enable = "neon")]
-    unsafe fn load_block<const REV: bool>(p: *const u8) -> uint8x16_t {
-        unsafe { if REV { load_rev(p) } else { vld1q_u8(p) } }
-    }
-
-    /// Folds the eight 16-byte blocks at `p` into `acc` with one reduction:
-    /// `acc ← (acc ⊕ b₀)·H⁸ ⊕ b₁·H⁷ ⊕ ... ⊕ b₇·H` (aggregated reduction).
-    #[inline]
     #[target_feature(enable = "aes,neon")]
-    unsafe fn ghash_group8<const REV: bool>(
-        acc: uint8x16_t,
-        h: &[uint8x16_t; 8],
-        p: *const u8,
-    ) -> uint8x16_t {
+    unsafe fn ghash_group8(acc: uint8x16_t, h: &[uint8x16_t; 8], p: *const u8) -> uint8x16_t {
         unsafe {
-            let d0 = veorq_u8(acc, load_block::<REV>(p));
+            let d0 = veorq_u8(acc, load_rev(p));
             let (mut lo, mut hi) = clmul_halves(d0, h[7]);
             for j in 1..8 {
-                let (l, hh) = clmul_halves(load_block::<REV>(p.add(j * 16)), h[7 - j]);
+                let (l, hh) = clmul_halves(load_rev(p.add(j * 16)), h[7 - j]);
                 lo = veorq_u8(lo, l);
                 hi = veorq_u8(hi, hh);
             }
@@ -329,27 +309,6 @@ mod arm {
     /// `gf_mul(x ⊕ bᵢ, h)`.
     #[target_feature(enable = "aes,neon")]
     pub(in super::super) unsafe fn ghash_blocks(x: u128, hpow: &[u128; 8], blocks: &[u8]) -> u128 {
-        unsafe { hash_blocks::<true>(x, hpow, blocks) }
-    }
-
-    /// [`ghash_blocks`] over little-endian POLYVAL blocks (RFC 8452 Appendix
-    /// A): with `hpow` the powers of `mulX_GHASH(ByteReverse(H))` this is
-    /// POLYVAL, the blocks being consumed in place instead of byte-reversed
-    /// into a scratch window first. The accumulator is read and returned in
-    /// the same `u128` form as `ghash_blocks` (`to_le_bytes` of it is the
-    /// POLYVAL output block).
-    #[target_feature(enable = "aes,neon")]
-    pub(in super::super) unsafe fn polyval_blocks(
-        x: u128,
-        hpow: &[u128; 8],
-        blocks: &[u8],
-    ) -> u128 {
-        unsafe { hash_blocks::<false>(x, hpow, blocks) }
-    }
-
-    #[inline]
-    #[target_feature(enable = "aes,neon")]
-    unsafe fn hash_blocks<const REV: bool>(x: u128, hpow: &[u128; 8], blocks: &[u8]) -> u128 {
         unsafe {
             // `x` and the powers are `u128`, so their little-endian bytes
             // already are the reflected representation; the message blocks are
@@ -364,15 +323,15 @@ mod arm {
             let mut acc = vld1q_u8(xb.as_ptr());
             let mut chunks = blocks.chunks_exact(128);
             for c in &mut chunks {
-                acc = ghash_group8::<REV>(acc, &h, c.as_ptr());
+                acc = ghash_group8(acc, &h, c.as_ptr());
             }
             let mut rest = chunks.remainder();
             if rest.len() >= 64 {
                 let p = rest.as_ptr();
-                let d0 = veorq_u8(acc, load_block::<REV>(p));
+                let d0 = veorq_u8(acc, load_rev(p));
                 let (mut lo, mut hi) = clmul_halves(d0, h[3]);
                 for j in 1..4 {
-                    let (l, hh) = clmul_halves(load_block::<REV>(p.add(j * 16)), h[3 - j]);
+                    let (l, hh) = clmul_halves(load_rev(p.add(j * 16)), h[3 - j]);
                     lo = veorq_u8(lo, l);
                     hi = veorq_u8(hi, hh);
                 }
@@ -380,7 +339,7 @@ mod arm {
                 rest = &rest[64..];
             }
             for c in rest.chunks_exact(16) {
-                acc = gfmul(veorq_u8(acc, load_block::<REV>(c.as_ptr())), h[0]);
+                acc = gfmul(veorq_u8(acc, load_rev(c.as_ptr())), h[0]);
             }
 
             let mut out = [0u8; 16];
@@ -414,7 +373,7 @@ mod arm {
     /// x86 [`super::x86::ctr_ghash_fused`], with the same contract.
     ///
     /// CTR-encrypts (⇔ decrypts) `buf` in place with AES under `round_keys`
-    /// (`nr` ∈ {10, 12, 14} rounds), starting from counter block `ctr` (GCM
+    /// (`nr` ∈ {10, 14} rounds), starting from counter block `ctr` (GCM
     /// `inc32` semantics), while folding the *ciphertext* blocks into the
     /// GHASH accumulator `acc` using the precomputed powers `hpow[i] =
     /// H^{i+1}`. Encryption hashes each group's output with a one-group lag
@@ -448,13 +407,12 @@ mod arm {
             "ctr_ghash_fused: buffer length must be a multiple of 128 bytes"
         );
         assert!(
-            matches!(nr, 10 | 12 | 14) && round_keys.len() >= 16 * (nr + 1),
+            matches!(nr, 10 | 14) && round_keys.len() >= 16 * (nr + 1),
             "AES round-key schedule too short for the round count"
         );
         unsafe {
             match nr {
                 10 => fused::<10>(round_keys, ctr, hpow, acc, buf, encrypt),
-                12 => fused::<12>(round_keys, ctr, hpow, acc, buf, encrypt),
                 _ => fused::<14>(round_keys, ctr, hpow, acc, buf, encrypt),
             }
         }

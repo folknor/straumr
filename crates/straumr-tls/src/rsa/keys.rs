@@ -6,11 +6,17 @@
 //! width, and all key values (`n`, `e`, `d`, `p`, `q`) are stored as
 //! `Uint<LIMBS>`.
 
+#[cfg(test)]
 use super::random_prime;
-use crate::bignum::{MontModulus, Uint, inv_mod_ct};
+#[cfg(test)]
+use crate::bignum::inv_mod_ct;
+use crate::bignum::{MontModulus, Uint};
 use crate::ct::{ConstantTimeEq, ConstantTimeLess};
 use crate::hash::{Digest, Sha256};
-use crate::rng::{CryptoRng, RngCore};
+#[cfg(test)]
+use crate::rng::CryptoRng;
+#[cfg(test)]
+use crate::rng::RngCore;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 /// An RSA public key `(n, e)`.
@@ -546,12 +552,6 @@ impl<const LIMBS: usize> super::emsa::RawPrivate for RsaPrivateKey<LIMBS> {
         // representative) on the stack: wipe it before the frame is reused.
         crate::zeroize::Zeroize::zeroize(&mut out);
     }
-    fn secret_seed(&self) -> [u8; 32] {
-        self.blinding_seed
-    }
-    fn modulus_be_into(&self, out: &mut [u8]) {
-        self.n.write_be_bytes(out);
-    }
 }
 
 impl<const LIMBS: usize> super::emsa::PublicModulus for RsaPublicKey<LIMBS> {
@@ -561,21 +561,6 @@ impl<const LIMBS: usize> super::emsa::PublicModulus for RsaPublicKey<LIMBS> {
         // `emsa::verify_*` is over equal lengths.
         self.n.write_be_bytes(out);
     }
-}
-
-/// A `k`-octet stack scratch buffer for a `LIMBS`-limb key.
-///
-/// `[u8; LIMBS * 8]` is not expressible on stable (it needs const-expression
-/// arithmetic), but `[[u8; 8]; LIMBS]` is exactly the same size and
-/// `as_flattened_mut` (stable since 1.80) reinterprets it as `&mut [u8]` safely
-/// - so the padded schemes get exact-size scratch with no allocator and no
-///   `unsafe`, rather than an oversized fixed maximum.
-pub(crate) struct KeyScratch<const LIMBS: usize>;
-
-impl<const LIMBS: usize> KeyScratch<LIMBS> {
-    /// A zeroed `k`-octet buffer. (`Default` is not implemented for arrays of
-    /// generic length, so this is a plain associated const.)
-    pub(crate) const ZEROED: [[u8; 8]; LIMBS] = [[0u8; 8]; LIMBS];
 }
 
 // Best-effort zeroize on drop: the private exponent `d`, primes `p`/`q`,
@@ -602,6 +587,7 @@ impl<const LIMBS: usize> Drop for RsaPrivateKey<LIMBS> {
 impl<const LIMBS: usize> crate::zeroize::ZeroizeOnDrop for RsaPrivateKey<LIMBS> {}
 
 impl<const LIMBS: usize> RsaPrivateKey<LIMBS> {
+    #[cfg(test)]
     /// Generates an RSA key pair with an `LIMBS * 64`-bit modulus and the given
     /// public exponent `e` (commonly 65537).
     ///
@@ -782,6 +768,7 @@ impl<const LIMBS: usize> RsaPrivateKey<LIMBS> {
         }
     }
 
+    #[cfg(test)]
     /// Converts this fixed-size key into a runtime-sized
     /// [`BoxedRsaPrivateKey`](super::BoxedRsaPrivateKey) - e.g. to wrap in an
     /// `x509::AnyPrivateKey` for certificate issuance -

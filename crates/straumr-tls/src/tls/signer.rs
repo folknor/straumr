@@ -78,10 +78,6 @@ pub trait HandshakeSigner: Send + Sync {
     }
 }
 
-/// Former name of [`HandshakeSigner`].
-#[deprecated(since = "0.6.19", note = "renamed to HandshakeSigner")]
-pub use HandshakeSigner as PrivateKey;
-
 /// One in-flight signing operation: a non-blocking state machine that owns its
 /// device transport.
 ///
@@ -128,45 +124,23 @@ pub enum SignProgress {
 ///   reactor then signals readability and the caller re-enters
 ///   [`Connection::drive`](super::Connection::drive).
 ///
-/// The descriptor is owned by the [`SignOp`] and remains valid until the next
-/// [`resume`](SignOp::resume); a [`BorrowedFd`][std::os::fd::BorrowedFd]
-/// obtained from [`AsFd`][std::os::fd::AsFd] must not outlive that.
-#[cfg_attr(
-    not(all()),
-    doc = "",
-    doc = "[Self::wait]: crate#no_std",
-    doc = "[std::os::fd::AsFd]: crate#no_std",
-    doc = "[std::os::fd::AsRawFd]: crate#no_std",
-    doc = "[std::os::fd::BorrowedFd]: crate#no_std"
-)]
-#[derive(Clone, Copy)]
+/// Clones share ownership of the descriptor. A reactor can retain a token
+/// across resume calls, even after the operation ends. The peer may see EOF
+/// only once the last token and any other descriptors have been dropped.
+#[derive(Clone)]
 pub struct Readiness {
     #[cfg(unix)]
-    fd: core::ffi::c_int,
+    fd: alloc::sync::Arc<std::os::fd::OwnedFd>,
 }
 
 impl Readiness {
-    /// Wrap a raw, borrowed file descriptor. Only available on `std` + unix;
-    /// on other targets a [`SignOp`] cannot construct a `Readiness` and must
-    /// report no readiness (the caller busy-polls via `resume`).
-    ///
-    /// # Safety
-    ///
-    /// `fd` must be a valid, open file descriptor, and it must remain open and
-    /// refer to the same underlying file description for as long as the
-    /// returned `Readiness` (or any copy of it) is in use - that is, until the
-    /// handshake step that received it from [`SignOp::readiness`] has
-    /// completed and the next [`resume`](SignOp::resume) has been called. The
-    /// connection and the async adapters hand the descriptor to `poll(2)`,
-    /// `tokio::io::unix::AsyncFd` or `mio::unix::SourceFd`, which rely on
-    /// that guarantee for I/O safety (a closed or recycled descriptor would be
-    /// polled, or registered with a reactor, as if it were the device). The
-    /// [`SignOp`] therefore must not close the descriptor before that point.
-    /// `Readiness` never closes it.
+    /// Takes ownership of a device descriptor. A signer that needs its own
+    /// handle can duplicate it once when starting the operation.
     #[cfg(unix)]
-    #[allow(unsafe_code)]
-    pub unsafe fn from_raw_fd(fd: core::ffi::c_int) -> Self {
-        Readiness { fd }
+    pub fn new(fd: std::os::fd::OwnedFd) -> Self {
+        Self {
+            fd: alloc::sync::Arc::new(fd),
+        }
     }
 
     /// Block until the descriptor is readable (synchronous callers). Retries on
@@ -184,7 +158,7 @@ impl Readiness {
             let want = sys::POLLIN | sys::POLLPRI | sys::POLLERR | sys::POLLHUP;
             loop {
                 let mut pfd = sys::Pollfd {
-                    fd: self.fd,
+                    fd: std::os::fd::AsRawFd::as_raw_fd(&*self.fd),
                     events: want,
                     revents: 0,
                 };
@@ -216,20 +190,14 @@ impl Readiness {
 #[cfg(unix)]
 impl std::os::fd::AsRawFd for Readiness {
     fn as_raw_fd(&self) -> std::os::fd::RawFd {
-        self.fd
+        self.fd.as_raw_fd()
     }
 }
 
 #[cfg(unix)]
 impl std::os::fd::AsFd for Readiness {
     fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-        // SAFETY: the fd is owned by the SignOp and valid until its next
-        // `resume`; the returned borrow is tied to `&self`, and callers are
-        // documented not to hold it past that point.
-        #[allow(unsafe_code)]
-        unsafe {
-            std::os::fd::BorrowedFd::borrow_raw(self.fd)
-        }
+        self.fd.as_fd()
     }
 }
 
@@ -245,9 +213,25 @@ mod sys {
 
     // `nfds_t` is `unsigned long` on Linux/glibc but `unsigned int` on the
     // BSDs and Apple; match each so the C ABI is correct.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "illumos",
+        target_os = "solaris",
+        target_os = "haiku",
+        target_os = "hurd",
+        target_os = "redox",
+        target_os = "l4re"
+    ))]
     pub(super) type NfdsT = core::ffi::c_ulong;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "illumos",
+        target_os = "solaris",
+        target_os = "haiku",
+        target_os = "hurd",
+        target_os = "redox",
+        target_os = "l4re"
+    )))]
     pub(super) type NfdsT = core::ffi::c_uint;
 
     pub(super) const POLLIN: core::ffi::c_short = 0x0001;

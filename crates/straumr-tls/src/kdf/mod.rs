@@ -4,10 +4,7 @@ mod hkdf;
 pub mod pbes2;
 mod pbkdf2;
 
-pub use hkdf::{
-    Error as HkdfError, hkdf, hkdf_expand, hkdf_extract, hkdf_extract_parts, try_hkdf,
-    try_hkdf_expand, try_hkdf_expand_parts,
-};
+pub use hkdf::{Error as HkdfError, hkdf_expand, hkdf_extract, try_hkdf_expand};
 pub use pbkdf2::{Error as Pbkdf2Error, pbkdf2, try_pbkdf2};
 
 /// Best-effort wipe of a secret buffer via [`crate::zeroize::Zeroize`]

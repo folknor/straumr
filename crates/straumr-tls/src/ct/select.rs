@@ -33,6 +33,7 @@ pub trait ConditionallySelectable: Copy {
     /// for `subtle`-compatible semantics.
     fn conditional_select(a: &Self, b: &Self, choice: Choice) -> Self;
 
+    #[cfg(test)]
     /// Returns `b` if `choice` is true, otherwise `a` - the `subtle` crate's
     /// `conditional_select` convention, for code ported from it.
     ///
@@ -52,6 +53,7 @@ pub trait ConditionallySelectable: Copy {
         *self = Self::conditional_select(other, self, choice);
     }
 
+    #[cfg(test)]
     /// Swaps `a` and `b` if `choice` is true, otherwise leaves them unchanged.
     #[inline]
     fn conditional_swap(a: &mut Self, b: &mut Self, choice: Choice) {

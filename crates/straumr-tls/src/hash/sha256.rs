@@ -1,4 +1,4 @@
-//! SHA-224 and SHA-256 (FIPS 180-4), built on a shared 32-bit SHA-2 core.
+//! SHA-256 (FIPS 180-4), built on a shared 32-bit SHA-2 core.
 
 use super::Digest;
 
@@ -12,18 +12,6 @@ pub(crate) const H256: [u32; 8] = [
     0x9b05_688c,
     0x1f83_d9ab,
     0x5be0_cd19,
-];
-
-/// SHA-224 initial hash value.
-const H224: [u32; 8] = [
-    0xc105_9ed8,
-    0x367c_d507,
-    0x3070_dd17,
-    0xf70e_5939,
-    0xffc0_0b31,
-    0x6858_1511,
-    0x64f9_8fa7,
-    0xbefa_4fa4,
 ];
 
 /// SHA-256 round constants (first 32 bits of the fractional parts of the cube
@@ -95,7 +83,7 @@ pub(crate) const K256: [u32; 64] = [
     0xc671_78f2,
 ];
 
-/// Streaming state shared by SHA-224 and SHA-256 (they differ only in the
+/// Streaming state shared by SHA-256 (they differ only in the
 /// initial value and the amount of output retained).
 #[derive(Clone)]
 struct State256 {
@@ -146,32 +134,6 @@ impl State256 {
             self.block[..data.len()].copy_from_slice(data);
             self.block_len = data.len();
         }
-    }
-
-    /// Writes the chaining words, byte count and partial block (the
-    /// [`super::state`] layout shared with the other 64-byte-block hashes).
-    fn export_into(&self, w: &mut super::state::Writer<'_>) {
-        w.u32s(&self.h);
-        w.u64(self.msg_len);
-        w.buffer(&self.block, self.block_len);
-    }
-
-    /// Loads what [`Self::export_into`] wrote; `self` is unchanged on error.
-    fn import_from(&mut self, r: &mut super::state::Reader<'_>) -> Result<(), super::StateError> {
-        let h = r.u32s::<8>();
-        let msg_len = r.u64();
-        let mut block = [0u8; 64];
-        let block_len = r.buffer(&mut block, 63)?;
-        if msg_len % 64 != block_len as u64 {
-            return Err(super::StateError::Inconsistent);
-        }
-        *self = State256 {
-            h,
-            block,
-            block_len,
-            msg_len,
-        };
-        Ok(())
     }
 
     /// Best-effort wipe of the state words and partial block.
@@ -320,7 +282,7 @@ pub(crate) fn compress256(h: &mut [u32; 8], block: &[u8; 64]) {
     allow(unsafe_code)
 )]
 fn compress256_blocks(h: &mut [u32; 8], data: &[u8]) {
-    debug_assert!(data.len().is_multiple_of(64));
+    assert!(data.len().is_multiple_of(64));
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if super::sha_hw::sha256_supported() {
         // SAFETY: guarded by the `sha256_supported()` feature check.
@@ -451,93 +413,11 @@ impl Digest for Sha256 {
     }
 }
 
-/// The SHA-224 hash function (SHA-256 with a different IV, truncated to 224
-/// bits).
-#[derive(Clone)]
-pub struct Sha224 {
-    state: State256,
-}
-
-impl Digest for Sha224 {
-    type Output = [u8; 28];
-    type Block = [u8; 64];
-    const OUTPUT_LEN: usize = 28;
-    const BLOCK_LEN: usize = 64;
-
-    #[inline]
-    fn new() -> Self {
-        Sha224 {
-            state: State256::new(H224),
-        }
-    }
-
-    #[inline]
-    fn zeroed_block() -> [u8; 64] {
-        [0u8; 64]
-    }
-
-    #[inline]
-    fn zeroed_output() -> [u8; 28] {
-        [0u8; 28]
-    }
-
-    #[inline]
-    fn update(&mut self, data: &[u8]) {
-        self.state.update(data);
-    }
-
-    #[inline]
-    fn hmac_iterate(
-        inner: &Self,
-        outer: &Self,
-        u: &mut [u8; 28],
-        acc: &mut [u8; 28],
-        rounds: u32,
-    ) -> bool {
-        inner.state.hmac_iterate(&outer.state, u, acc, rounds)
-    }
-    #[inline]
-    fn hmac_short(inner: &Self, outer: &Self, parts: &[&[u8]]) -> Option<[u8; 28]> {
-        inner.state.hmac_short(&outer.state, parts)
-    }
-
-    #[inline]
-    fn finalize(self) -> [u8; 28] {
-        // First 7 of the 8 state words.
-        words_to_bytes(&self.state.finalize())
-    }
-    #[inline]
-    fn zeroize(&mut self) {
-        self.state.zeroize();
-    }
-}
-
 /// Computes the SHA-256 digest of `data`.
 #[inline]
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data)
 }
-
-/// Computes the SHA-224 digest of `data`.
-#[inline]
-pub fn sha224(data: &[u8]) -> [u8; 28] {
-    Sha224::digest(data)
-}
-
-super::state::impl_exportable_state!(
-    Sha256,
-    super::state::tag::SHA256,
-    super::state::md32_state_len(8),
-    |s| s.state,
-    Sha256::new()
-);
-super::state::impl_exportable_state!(
-    Sha224,
-    super::state::tag::SHA224,
-    super::state::md32_state_len(8),
-    |s| s.state,
-    Sha224::new()
-);
 
 #[cfg(test)]
 mod tests {
@@ -645,22 +525,6 @@ mod tests {
         assert_eq!(
             sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             from_hex::<32>("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
-        );
-    }
-
-    #[test]
-    fn sha224_vectors() {
-        assert_eq!(
-            sha224(b""),
-            from_hex::<28>("d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f")
-        );
-        assert_eq!(
-            sha224(b"abc"),
-            from_hex::<28>("23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7")
-        );
-        assert_eq!(
-            sha224(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
-            from_hex::<28>("75388b16512776cc5dba5da1fd890150b0c6455cb4f58b1952522525")
         );
     }
 
