@@ -2,3 +2,4 @@ project = "straumr"
 
 [test]
 debug = true
+default_package = "straumr-server"
