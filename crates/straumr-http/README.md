@@ -10,6 +10,8 @@ Default features enable `client` and bundled Mozilla roots. The Linux
 across the dependency graph. For a fixed trust policy, build a
 `straumr_tls::tls::RootCertStore`, add extra roots with `add_der` or `add_pem`
 and set `Config::connector` to `Arc::new(Direct(TlsPolicy::with_roots(roots)))`.
+With the `system-trust` feature, `TlsPolicy::with_system_trust` lets Windows
+decide on Windows and uses the installed root bundle elsewhere.
 `TlsPolicy::custom` supplies the complete config for a name and ALPN offer.
 `Tcp` remains available for plain HTTP only.
 

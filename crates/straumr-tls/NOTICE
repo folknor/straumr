@@ -22,6 +22,14 @@ Further changes to the purecrypto and ureq adaptations include stricter DER
 and certificate validation, bounded issuer search, identity and revocation
 checks, trust configuration and session revalidation.
 
+CryptoAPI calls in src/system/windows.rs adapted from
+https://github.com/rustls/rustls-platform-verifier 0.7.1, commit
+252e25161a91af476cbea620e29d277592d27ec7, src/verification/windows.rs.
+Copyright (c) 2022 1Password. MIT OR Apache-2.0, used under MIT, see
+LICENSES/rustls-platform-verifier-MIT. Removed rustls, the second chain engine
+for extra roots and long-lived handles. Extra roots are judged on the path
+Windows chose. Revocation is checked below the root, not for the leaf alone.
+
 Case identifiers in tests/limbo-policy.txt from https://github.com/C2SP/x509-limbo
 commit 5a527272010712a5f27ba70eaacb3cc3e72f30cd, Apache-2.0
 (see LICENSES/x509-limbo-Apache-2.0). Copyright the x509-limbo contributors.

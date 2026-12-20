@@ -104,6 +104,32 @@ The TLS layer checks leaf syntax, usage, SAN and proof of possession. This
 mode excludes separate roots, CRLs, custom time or signature policy, raw
 keys, external PSKs and a second verifier.
 
+With the `system-trust` feature, `SystemTrust` asks the machine. One line
+serves every platform:
+
+```rust,ignore
+let trust = straumr_tls::SystemTrust::new()?; // or with_extra_roots(ders)
+let connector = straumr_tls::TlsConnector::with_system_trust(&trust);
+let builder = straumr_tls::tls::Config::builder().system_trust(&trust);
+```
+
+On Windows CryptoAPI decides in every full handshake, with the trusted and
+disallowed stores of the account the process runs as. It checks every
+certificate below the root for revocation, and is told to spend at most five
+seconds in total on fetching revocation data. A status that stays unknown,
+as without a network, does not fail the handshake. Missing intermediates and
+roots are fetched under the limits Windows has for that. The whole check
+blocks the thread that feeds the connection and no timeout interrupts it.
+A stapled OCSP response is not passed to Windows yet. Elsewhere `SystemTrust`
+is the built-in verifier over the installed root bundle, read once.
+
+Extra roots must be self-issued. On Windows they count only if the root being
+unknown is the sole thing wrong with the path Windows chose.
+`Error::certificate_rejection` gives the reason for a refusal as an alert.
+Unknown issuer, expired and revoked read the same on every platform.
+`internal_error` from a verifier means it could not check and is not a
+certificate error.
+
 Before offering a verified session, the client rechecks the original chain,
 name and staple with the current policy. Renewal retains the original age
 limit of one day for TLS 1.2 or seven days for TLS 1.3. Client credentials,

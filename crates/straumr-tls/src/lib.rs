@@ -32,6 +32,10 @@ mod connector;
 mod roots;
 #[cfg(feature = "ureq")]
 pub use connector::TlsConnector;
+#[cfg(feature = "system-trust")]
+mod system;
+#[cfg(feature = "system-trust")]
+pub use system::SystemTrust;
 
 #[cfg(test)]
 pub(crate) mod test_util {

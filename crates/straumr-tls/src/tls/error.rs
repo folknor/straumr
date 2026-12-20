@@ -377,7 +377,9 @@ impl Error {
     /// [`OcspResponseInvalid`](Self::OcspResponseInvalid) and
     /// [`CertificateRejected`](Self::CertificateRejected). Handy for code
     /// that matched `BadCertificate` alone before the specific chain
-    /// failures got variants of their own.
+    /// failures got variants of their own. A verifier that answered
+    /// `internal_error` could not check, which says nothing about the
+    /// certificate and is not counted.
     pub fn is_certificate_error(&self) -> bool {
         matches!(
             self,
@@ -388,7 +390,7 @@ impl Error {
                 | Error::CertificateRevoked
                 | Error::OcspResponseInvalid
                 | Error::CertificateRejected(_)
-        )
+        ) && *self != Error::CertificateRejected(AlertDescription::InternalError)
     }
 
     /// The alert a certificate-verification failure is answered with, for

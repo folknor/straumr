@@ -20,7 +20,7 @@ impl RootCertStore {
     }
 
     /// The installed Linux system store alone, without bundled roots.
-    #[cfg(feature = "native-roots")]
+    #[cfg(any(feature = "native-roots", feature = "system-trust"))]
     pub fn native() -> std::io::Result<Self> {
         let mut roots = Self::new();
         roots.add_native_roots()?;
@@ -49,7 +49,7 @@ impl RootCertStore {
             .count()
     }
     /// Load the first installed Linux CA bundle, skipping unsupported certificates.
-    #[cfg(feature = "native-roots")]
+    #[cfg(any(feature = "native-roots", feature = "system-trust"))]
     pub fn add_native_roots(&mut self) -> std::io::Result<usize> {
         use std::io::{Error, ErrorKind};
         for path in [

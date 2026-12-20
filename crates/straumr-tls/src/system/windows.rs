@@ -1,0 +1,317 @@
+//! The CryptoAPI calls. Adapted from rustls-platform-verifier, see NOTICE.
+//!
+//! Every handle is opened and released within one verification. Locals are
+//! dropped in reverse order: the chain, then the leaf, then the store.
+#![allow(unsafe_code)]
+
+use super::{
+    Extra,
+    decide::{self, Report, code, trust},
+};
+use crate::tls::{AlertDescription, CertificateVerifier, PeerCertificates};
+use alloc::vec::Vec;
+use core::{
+    ffi::c_void,
+    mem::size_of,
+    ptr::{self, NonNull},
+    slice,
+};
+use windows_sys::Win32::{Foundation as error, Security::Cryptography::*};
+
+/// A call that should not fail did. Not a statement about the certificate.
+const FAILED: AlertDescription = AlertDescription::InternalError;
+/// For revocation data, all certificates together.
+const REVOCATION_MILLIS: u32 = 5_000;
+
+const _: () = {
+    assert!(code::EXPIRED == error::CERT_E_EXPIRED as u32);
+    assert!(code::VALIDITY_NESTING == error::CERT_E_VALIDITYPERIODNESTING as u32);
+    assert!(code::WRONG_PURPOSE == error::CERT_E_PURPOSE as u32);
+    assert!(code::UNTRUSTED_ROOT == error::CERT_E_UNTRUSTEDROOT as u32);
+    assert!(code::CHAINING == error::CERT_E_CHAINING as u32);
+    assert!(code::REVOKED_BY_ISSUER == error::CERT_E_REVOKED as u32);
+    assert!(code::UNTRUSTED_TEST_ROOT == error::CERT_E_UNTRUSTEDTESTROOT as u32);
+    assert!(code::NAME_MISMATCH == error::CERT_E_CN_NO_MATCH as u32);
+    assert!(code::WRONG_USAGE == error::CERT_E_WRONG_USAGE as u32);
+    assert!(code::EXPLICIT_DISTRUST == error::TRUST_E_EXPLICIT_DISTRUST as u32);
+    assert!(code::UNTRUSTED_CA == error::CERT_E_UNTRUSTEDCA as u32);
+    assert!(code::INVALID_NAME == error::CERT_E_INVALID_NAME as u32);
+    assert!(code::REVOKED == error::CRYPT_E_REVOKED as u32);
+    assert!(code::BAD_SIGNATURE == error::TRUST_E_CERT_SIGNATURE as u32);
+    assert!(code::BASIC_CONSTRAINTS == error::TRUST_E_BASIC_CONSTRAINTS as u32);
+    assert!(code::ASN1 == error::CRYPT_E_ASN1_ERROR as u32);
+    assert!(code::ASN1_INTERNAL == error::CRYPT_E_ASN1_INTERNAL as u32);
+    assert!(code::ASN1_MEMORY == error::CRYPT_E_ASN1_MEMORY as u32);
+    assert!(trust::UNTRUSTED_ROOT == CERT_TRUST_IS_UNTRUSTED_ROOT);
+    assert!(trust::REVOCATION_UNKNOWN == CERT_TRUST_REVOCATION_STATUS_UNKNOWN);
+    assert!(trust::REVOCATION_OFFLINE == CERT_TRUST_IS_OFFLINE_REVOCATION);
+};
+
+pub(super) struct Verifier(Vec<Extra>);
+
+impl Verifier {
+    pub fn new(extras: Vec<Extra>) -> Self {
+        Self(extras)
+    }
+}
+
+impl CertificateVerifier for Verifier {
+    fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
+        let name = peer
+            .server_name
+            .filter(|_| peer.peer_is_server)
+            .ok_or(FAILED)?;
+        // The hook has no stapled OCSP response to pass on yet.
+        check(peer.chain, name, None, &self.0)
+    }
+}
+
+/// Ask Windows about a chain, leaf first, for a server of this name.
+pub(super) fn check(
+    chain: &[Vec<u8>],
+    name: &str,
+    staple: Option<&[u8]>,
+    extras: &[Extra],
+) -> Result<(), AlertDescription> {
+    decide::check_size(chain)?;
+    let mut name = decide::wide(name)?;
+    let store = Store::new()?;
+    let leaf = store
+        .add(&chain[0])?
+        .ok_or(AlertDescription::BadCertificate)?;
+    for der in &chain[1..] {
+        // Servers send all sorts. What Windows cannot read cannot help.
+        store.add(der)?;
+    }
+    for extra in extras {
+        // Lets the path reach this root. It does not make it trusted.
+        store.add(&extra.der)?.ok_or(FAILED)?;
+    }
+    if let Some(staple) = staple {
+        leaf.staple(staple)?;
+    }
+    let path = Path::build(&store, &leaf)?;
+    let report = path.report(path.policy(&mut name, 0)?)?;
+    decide::verdict(&report, extras, || {
+        path.policy(&mut name, CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG)
+    })
+}
+
+fn size_u32<T>() -> u32 {
+    size_of::<T>() as u32
+}
+
+fn length(data: &[u8]) -> Result<u32, AlertDescription> {
+    data.len().try_into().map_err(|_| FAILED)
+}
+
+/// A certificate store in memory.
+struct Store(NonNull<c_void>);
+
+impl Store {
+    fn new() -> Result<Self, AlertDescription> {
+        // SAFETY: constant arguments that a memory store allows. The flag lets
+        // certificates outlive the handle.
+        let store = unsafe {
+            CertOpenStore(
+                CERT_STORE_PROV_MEMORY,
+                0,
+                0,
+                CERT_STORE_DEFER_CLOSE_UNTIL_LAST_FREE_FLAG,
+                ptr::null(),
+            )
+        };
+        NonNull::new(store).map(Self).ok_or(FAILED)
+    }
+
+    /// `None` if the encoding is malformed.
+    fn add(&self, der: &[u8]) -> Result<Option<Cert>, AlertDescription> {
+        let len = length(der)?;
+        let mut cert = ptr::null_mut();
+        // SAFETY: the store is open, `der` is valid for `len` bytes and `cert`
+        // can be written to. Windows copies the certificate.
+        let ok = unsafe {
+            CertAddEncodedCertificateToStore(
+                self.0.as_ptr(),
+                X509_ASN_ENCODING,
+                der.as_ptr(),
+                len,
+                CERT_STORE_ADD_ALWAYS,
+                &mut cert,
+            )
+        };
+        if ok == 0 {
+            // SAFETY: reads a thread-local value.
+            let code = unsafe { error::GetLastError() };
+            return if decide::malformed(code) {
+                Ok(None)
+            } else {
+                Err(FAILED)
+            };
+        }
+        NonNull::new(cert).map(Cert).ok_or(FAILED).map(Some)
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        // SAFETY: the handle is open and owned by `self`.
+        unsafe { CertCloseStore(self.0.as_ptr(), 0) };
+    }
+}
+
+/// An owned reference to a certificate.
+struct Cert(NonNull<CERT_CONTEXT>);
+
+impl Cert {
+    /// Attach the OCSP response the server sent with this certificate.
+    fn staple(&self, response: &[u8]) -> Result<(), AlertDescription> {
+        let blob = CRYPT_INTEGER_BLOB {
+            cbData: length(response)?,
+            pbData: response.as_ptr().cast_mut(),
+        };
+        // SAFETY: this property takes a pointer to a blob, which Windows only
+        // reads and copies. Both live until the call returns.
+        let ok = unsafe {
+            CertSetCertificateContextProperty(
+                self.0.as_ptr(),
+                CERT_OCSP_RESPONSE_PROP_ID,
+                CERT_SET_PROPERTY_IGNORE_PERSIST_ERROR_FLAG,
+                ptr::from_ref(&blob).cast(),
+            )
+        };
+        if ok == 0 { Err(FAILED) } else { Ok(()) }
+    }
+}
+
+impl Drop for Cert {
+    fn drop(&mut self) {
+        // SAFETY: `self` owns one reference.
+        unsafe { CertFreeCertificateContext(self.0.as_ptr()) };
+    }
+}
+
+/// The path Windows chose for a certificate.
+struct Path(NonNull<CERT_CHAIN_CONTEXT>);
+
+impl Path {
+    fn build(store: &Store, leaf: &Cert) -> Result<Self, AlertDescription> {
+        let mut usages = [szOID_PKIX_KP_SERVER_AUTH.cast_mut()];
+        let para = CERT_CHAIN_PARA {
+            cbSize: size_u32::<CERT_CHAIN_PARA>(),
+            RequestedUsage: CERT_USAGE_MATCH {
+                dwType: USAGE_MATCH_TYPE_AND,
+                Usage: CTL_USAGE {
+                    cUsageIdentifier: 1,
+                    rgpszUsageIdentifier: usages.as_mut_ptr(),
+                },
+            },
+            dwUrlRetrievalTimeout: REVOCATION_MILLIS,
+            ..Default::default()
+        };
+        let mut path = ptr::null_mut();
+        // SAFETY: the certificate and the store are open. `para` and the array
+        // it points to are initialised and outlive the call. Null stands for
+        // the default engine, the current time and the reserved argument.
+        let ok = unsafe {
+            CertGetCertificateChain(
+                ptr::null_mut(),
+                leaf.0.as_ptr(),
+                ptr::null(),
+                store.0.as_ptr(),
+                &para,
+                CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT
+                    | CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT
+                    | CERT_CHAIN_CACHE_END_CERT,
+                ptr::null(),
+                &mut path,
+            )
+        };
+        if ok == 0 {
+            return Err(FAILED);
+        }
+        NonNull::new(path).map(Self).ok_or(FAILED)
+    }
+
+    /// `dwError` of the SSL policy for a NUL-terminated name. Zero accepts.
+    fn policy(&self, name: &mut [u16], flags: u32) -> Result<u32, AlertDescription> {
+        if name.last() != Some(&0) {
+            return Err(FAILED);
+        }
+        let mut server = HTTPSPolicyCallbackData {
+            Anonymous: HTTPSPolicyCallbackData_0 {
+                cbSize: size_u32::<HTTPSPolicyCallbackData>(),
+            },
+            dwAuthType: AUTHTYPE_SERVER,
+            fdwChecks: 0,
+            pwszServerName: name.as_mut_ptr(),
+        };
+        let para = CERT_CHAIN_POLICY_PARA {
+            cbSize: size_u32::<CERT_CHAIN_POLICY_PARA>(),
+            dwFlags: CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS | flags,
+            pvExtraPolicyPara: ptr::from_mut(&mut server).cast(),
+        };
+        let mut status = CERT_CHAIN_POLICY_STATUS {
+            cbSize: size_u32::<CERT_CHAIN_POLICY_STATUS>(),
+            ..Default::default()
+        };
+        // SAFETY: the chain is open. `para`, `server` and the terminated name
+        // are initialised and outlive the call, and `status` can be written to.
+        let ok = unsafe {
+            CertVerifyCertificateChainPolicy(
+                CERT_CHAIN_POLICY_SSL,
+                self.0.as_ptr(),
+                &para,
+                &mut status,
+            )
+        };
+        if ok == 0 {
+            Err(FAILED)
+        } else {
+            Ok(status.dwError)
+        }
+    }
+
+    fn report(&self, policy: u32) -> Result<Report, AlertDescription> {
+        // SAFETY: Windows filled in the context, which lives as long as `self`
+        // and is not written to. The counts belong to the arrays beside them.
+        // Everything is null-checked, and the certificate is copied out.
+        unsafe {
+            let context = self.0.as_ref();
+            let simple = last(context.rgpChain, context.cChain)?;
+            let element = last(simple.rgpElement, simple.cElement)?;
+            let cert = element.pCertContext.as_ref().ok_or(FAILED)?;
+            if cert.pbCertEncoded.is_null() {
+                return Err(FAILED);
+            }
+            Ok(Report {
+                policy,
+                status: context.TrustStatus.dwErrorStatus,
+                chains: context.cChain as usize,
+                length: simple.cElement as usize,
+                last: slice::from_raw_parts(cert.pbCertEncoded, cert.cbCertEncoded as usize)
+                    .to_vec(),
+            })
+        }
+    }
+}
+
+impl Drop for Path {
+    fn drop(&mut self) {
+        // SAFETY: the chain is open and owned by `self`.
+        unsafe { CertFreeCertificateChain(self.0.as_ptr()) };
+    }
+}
+
+/// The last of `count` objects an array points to.
+///
+/// # Safety
+/// `array` is null or valid for `count` pointers, each null or valid for `'a`.
+unsafe fn last<'a, T>(array: *mut *mut T, count: u32) -> Result<&'a T, AlertDescription> {
+    let index = count.checked_sub(1).ok_or(FAILED)? as usize;
+    if array.is_null() {
+        return Err(FAILED);
+    }
+    // SAFETY: `index` is below `count`.
+    unsafe { (*array.add(index)).as_ref() }.ok_or(FAILED)
+}

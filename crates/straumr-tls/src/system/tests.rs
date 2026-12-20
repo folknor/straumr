@@ -1,0 +1,429 @@
+use super::{
+    Extra, SystemTrust,
+    decide::{self, Report, code, trust, verdict},
+};
+use crate::{
+    ec::{BoxedEcdsaPrivateKey, CurveId},
+    rng::OsRng,
+    tls::{AlertDescription as Alert, Error},
+    x509::{
+        CertSigner, Certificate, DistinguishedName as Name, GeneralName as San, KeyUsageBits as Ku,
+        Time, Validity, extension::*, oid,
+    },
+};
+use alloc::{vec, vec::Vec};
+
+fn key() -> BoxedEcdsaPrivateKey {
+    BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut OsRng)
+}
+fn years(from: u64, to: u64) -> Validity {
+    Validity::new(Time::utc(from, 1, 1, 0, 0, 0), Time::utc(to, 1, 1, 0, 0, 0))
+}
+/// A root that calls itself `name`.
+fn root(name: &str, key: &BoxedEcdsaPrivateKey, ca: bool, usage: Ku) -> Certificate {
+    Certificate::self_signed_with_extensions(
+        &CertSigner::Ecdsa(key),
+        &Name::common_name(name),
+        &years(2024, 2044),
+        1,
+        &[basic_constraints(ca, None), key_usage(usage)],
+    )
+    .unwrap()
+}
+
+#[test]
+fn system_extra_roots_are_checked() {
+    let k = key();
+    let parse = |c: &Certificate| Extra::parse(c.to_der().to_vec());
+    assert!(
+        parse(&root("ca", &k, true, Ku::KEY_CERT_SIGN))
+            .unwrap()
+            .issues
+    );
+    assert!(
+        !parse(&root("ca", &k, true, Ku::DIGITAL_SIGNATURE))
+            .unwrap()
+            .issues
+    );
+    assert!(
+        !parse(&root("leaf", &k, false, Ku::DIGITAL_SIGNATURE))
+            .unwrap()
+            .issues
+    );
+    let issued = Certificate::issue_with_extensions(
+        &CertSigner::Ecdsa(&k),
+        &Name::common_name("ca"),
+        &Name::common_name("sub"),
+        &CertSigner::Ecdsa(&key()).public_key(),
+        &years(2024, 2044),
+        2,
+        &[basic_constraints(true, None)],
+    )
+    .unwrap();
+    assert!(parse(&issued).is_err());
+    for bad in [issued.to_der().to_vec(), vec![0x30, 0], vec![]] {
+        let e = SystemTrust::with_extra_roots([bad]).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+    }
+}
+
+fn report(policy: u32, status: u32, length: usize, last: &[u8]) -> Report {
+    Report {
+        policy,
+        status,
+        chains: 1,
+        length,
+        last: last.to_vec(),
+    }
+}
+
+#[test]
+fn system_verdict_forgives_only_a_supplied_root() {
+    let extras = [
+        Extra {
+            der: vec![1],
+            issues: true,
+        },
+        Extra {
+            der: vec![2],
+            issues: false,
+        },
+    ];
+    let never = || -> Result<u32, Alert> { panic!("asked again") };
+    let unknown = trust::UNTRUSTED_ROOT;
+    let ur = code::UNTRUSTED_ROOT;
+
+    // Windows is content.
+    assert_eq!(verdict(&report(0, 0, 3, &[9]), &extras, never), Ok(()));
+    // A supplied root, with or without revocation data, and exact pins.
+    for (status, length, last) in [
+        (unknown, 3, 1),
+        (unknown, 1, 1),
+        (unknown | trust::REVOCATION_UNKNOWN, 2, 1),
+        (
+            unknown | trust::REVOCATION_UNKNOWN | trust::REVOCATION_OFFLINE,
+            2,
+            1,
+        ),
+        (unknown, 1, 2),
+    ] {
+        let r = report(ur, status, length, &[last]);
+        assert_eq!(verdict(&r, &extras, || Ok(0)), Ok(()));
+        // The second answer is final, and so is a failure to give one.
+        assert_eq!(
+            verdict(&r, &extras, || Ok(code::NAME_MISMATCH)),
+            Err(Alert::BadCertificate)
+        );
+        assert_eq!(
+            verdict(&r, &extras, || Err(Alert::InternalError)),
+            Err(Alert::InternalError)
+        );
+        assert_eq!(verdict(&r, &[], never), Err(Alert::UNKNOWN_CA));
+    }
+    // Another root, or one that may not issue.
+    for (length, last) in [(3, 9), (2, 2)] {
+        assert_eq!(
+            verdict(&report(ur, unknown, length, &[last]), &extras, never),
+            Err(Alert::UNKNOWN_CA)
+        );
+    }
+    // Any other fault of the path, whatever its bit.
+    for bit in (0..32).map(|b| 1u32 << b) {
+        if [
+            trust::UNTRUSTED_ROOT,
+            trust::REVOCATION_UNKNOWN,
+            trust::REVOCATION_OFFLINE,
+        ]
+        .contains(&bit)
+        {
+            continue;
+        }
+        let r = report(ur, unknown | bit, 2, &[1]);
+        assert_eq!(verdict(&r, &extras, never), Err(Alert::UNKNOWN_CA));
+    }
+    // A status that does not match the policy, and a policy error of its own.
+    assert!(verdict(&report(ur, 0, 2, &[1]), &extras, never).is_err());
+    assert!(verdict(&report(ur, 0x40, 2, &[1]), &extras, never).is_err());
+    assert_eq!(
+        verdict(&report(code::REVOKED, unknown, 2, &[1]), &extras, never),
+        Err(Alert::CERTIFICATE_REVOKED)
+    );
+    let mut lists = report(ur, unknown, 2, &[1]);
+    lists.chains = 2;
+    assert!(verdict(&lists, &extras, never).is_err());
+}
+
+#[test]
+fn system_codes_names_and_sizes() {
+    for (code, alert) in [
+        (code::EXPIRED, Alert::CertificateExpired),
+        (code::REVOKED, Alert::CERTIFICATE_REVOKED),
+        (code::CHAINING, Alert::UNKNOWN_CA),
+        (code::WRONG_USAGE, Alert::UnsupportedCertificate),
+        (code::WRONG_PURPOSE, Alert::UnsupportedCertificate),
+        (code::EXPLICIT_DISTRUST, Alert::BadCertificate),
+        (0x8000_4005, Alert::CertificateUnknown),
+    ] {
+        assert_eq!(decide::alert(code), alert);
+    }
+    assert!(decide::malformed(0x8009_310B) && decide::malformed(0x8009_3202));
+    // Out of memory, twice, and access denied.
+    for code in [0x8009_3106, 14, 5] {
+        assert!(!decide::malformed(code));
+    }
+    assert_eq!(decide::wide("a.b"), Ok(vec![97, 46, 98, 0]));
+    assert_eq!(decide::wide("::1").unwrap().len(), 4);
+    for name in ["", "a.b.", "a\0b"] {
+        assert!(decide::wide(name).is_err());
+    }
+    assert!(decide::check_size(&vec![vec![0]; 64]).is_ok());
+    for chain in [
+        vec![],
+        vec![vec![0]; 65],
+        vec![vec![0; 128 * 1024 + 1]],
+        vec![vec![0; 120 * 1024]; 5],
+    ] {
+        assert!(decide::check_size(&chain).is_err());
+    }
+}
+
+#[test]
+fn system_rejections_read_the_same_everywhere() {
+    for (here, there) in [
+        (Error::UnknownIssuer, Alert::UNKNOWN_CA),
+        (Error::CertificateExpired, Alert::CertificateExpired),
+        (Error::CertificateRevoked, Alert::CERTIFICATE_REVOKED),
+        (Error::BadCertificate, Alert::BadCertificate),
+    ] {
+        assert_eq!(here.certificate_rejection(), Some(there));
+        let windows = Error::CertificateRejected(there);
+        assert_eq!(windows.certificate_rejection(), Some(there));
+    }
+    let failed = Error::CertificateRejected(Alert::InternalError);
+    assert!(!failed.is_certificate_error());
+    for e in [failed, Error::HandshakeFailure] {
+        assert_eq!(e.certificate_rejection(), None);
+    }
+}
+
+/// Names for a CA and its intermediate. Windows may remember what it has seen,
+/// so no two tests share one.
+fn names() -> (alloc::string::String, alloc::string::String) {
+    use crate::rng::RngCore;
+    let mut id = [0; 8];
+    OsRng.fill_bytes(&mut id);
+    let id = u64::from_le_bytes(id);
+    (
+        std::format!("straumr test CA {id:x}"),
+        std::format!("straumr test issuer {id:x}"),
+    )
+}
+
+/// Setting the system trust replaces earlier roots, on every platform.
+#[test]
+fn system_trust_replaces_roots() {
+    let mut roots = crate::tls::RootCertStore::new();
+    let other = root("other", &key(), true, Ku::KEY_CERT_SIGN);
+    roots.add_der(other.to_der().to_vec()).unwrap();
+    let config = crate::tls::Config::builder()
+        .os_rng()
+        .server_name("server.example")
+        .roots(roots)
+        .system_trust(&SystemTrust::new().unwrap())
+        .build();
+    assert!(crate::tls::Connection::client(&config).is_ok());
+    let chain = [other.to_der().to_vec()];
+    assert!(config.verify_server_path(&chain).is_err());
+}
+
+/// A CA, an intermediate and the key that signs leaves.
+struct Pki {
+    root: Certificate,
+    middle: Certificate,
+    issuer: BoxedEcdsaPrivateKey,
+}
+
+impl Pki {
+    fn new() -> Self {
+        let (ca, issuer) = (key(), key());
+        let (ca_name, issuer_name) = names();
+        let root = root(&ca_name, &ca, true, Ku::KEY_CERT_SIGN | Ku::CRL_SIGN);
+        let middle = Certificate::issue_with_extensions(
+            &CertSigner::Ecdsa(&ca),
+            &Name::common_name(&ca_name),
+            &Name::common_name(&issuer_name),
+            &CertSigner::Ecdsa(&issuer).public_key(),
+            &years(2024, 2044),
+            2,
+            &[
+                basic_constraints(true, None),
+                key_usage(Ku::KEY_CERT_SIGN | Ku::CRL_SIGN),
+            ],
+        )
+        .unwrap();
+        Self {
+            root,
+            middle,
+            issuer,
+        }
+    }
+    fn leaf(&self, valid: &Validity, purpose: &[u64]) -> Certificate {
+        self.numbered_leaf(3, valid, purpose)
+    }
+    fn numbered_leaf(&self, serial: u64, valid: &Validity, purpose: &[u64]) -> Certificate {
+        Certificate::issue_with_extensions(
+            &CertSigner::Ecdsa(&self.issuer),
+            &self.middle.subject().unwrap(),
+            &Name::common_name("leaf"),
+            &CertSigner::Ecdsa(&key()).public_key(),
+            valid,
+            serial,
+            &[
+                basic_constraints(false, None),
+                key_usage(Ku::DIGITAL_SIGNATURE),
+                extended_key_usage(&[purpose]),
+                subject_alt_name(&[San::Dns("server.example".into()), San::IpV4([127, 0, 0, 1])]),
+            ],
+        )
+        .unwrap()
+    }
+    fn chain(&self, leaf: &Certificate) -> Vec<Vec<u8>> {
+        vec![leaf.to_der().to_vec(), self.middle.to_der().to_vec()]
+    }
+}
+
+/// What the machine says about a chain below a private root, through the same
+/// `check` a handshake uses on Windows and the built-in verifier elsewhere.
+fn ask(chain: &[Vec<u8>], name: &str, extras: &[&Certificate]) -> Result<(), Option<Alert>> {
+    let ders = extras.iter().map(|c| c.to_der().to_vec());
+    #[cfg(windows)]
+    {
+        let extras: Vec<_> = ders.map(|d| Extra::parse(d).unwrap()).collect();
+        super::windows::check(chain, name, None, &extras).map_err(Some)
+    }
+    #[cfg(not(windows))]
+    {
+        let trust = SystemTrust::with_extra_roots(ders).unwrap();
+        crate::tls::Config::builder()
+            .system_trust(&trust)
+            .build()
+            .verify_server_chain(chain, name)
+            .map_err(|e| e.certificate_rejection())
+    }
+}
+
+#[test]
+fn system_private_root() {
+    let pki = Pki::new();
+    let now = years(2024, 2044);
+    let server = oid::ID_KP_SERVER_AUTH;
+    let good = pki.chain(&pki.leaf(&now, server));
+    for name in ["server.example", "127.0.0.1"] {
+        assert_eq!(ask(&good, name, &[&pki.root]), Ok(()));
+    }
+    assert_eq!(
+        ask(&good, "server.example", &[]),
+        Err(Some(Alert::UNKNOWN_CA))
+    );
+    assert!(ask(&good, "other.example", &[&pki.root]).is_err());
+    // Without the intermediate there is no path.
+    assert!(ask(&good[..1], "server.example", &[&pki.root]).is_err());
+    let old = pki.chain(&pki.leaf(&years(2020, 2021), server));
+    let refused = ask(&old, "server.example", &[&pki.root]);
+    // Windows picks which of the two faults to name.
+    #[cfg(windows)]
+    assert!(refused.is_err());
+    #[cfg(not(windows))]
+    assert_eq!(refused, Err(Some(Alert::CertificateExpired)));
+    let client = pki.chain(&pki.leaf(&now, oid::ID_KP_CLIENT_AUTH));
+    assert!(ask(&client, "server.example", &[&pki.root]).is_err());
+    let mut forged = good.clone();
+    *forged[0].last_mut().unwrap() ^= 1;
+    assert!(ask(&forged, "server.example", &[&pki.root]).is_err());
+    // A root of the same name with another key.
+    let name = pki.root.subject().unwrap();
+    let imposter = Certificate::self_signed_with_extensions(
+        &CertSigner::Ecdsa(&key()),
+        &name,
+        &now,
+        1,
+        &[basic_constraints(true, None), key_usage(Ku::KEY_CERT_SIGN)],
+    )
+    .unwrap();
+    assert!(ask(&good, "server.example", &[&imposter]).is_err());
+    // Junk behind the leaf does not matter.
+    let mut junk = good;
+    junk.push(vec![0x30, 0]);
+    assert_eq!(ask(&junk, "server.example", &[&pki.root]), Ok(()));
+}
+
+#[test]
+fn system_self_signed_server() {
+    let (cert, _) = Certificate::loopback_server(&years(2024, 2044), &["localhost"]).unwrap();
+    let chain = [cert.to_der().to_vec()];
+    for name in ["localhost", "127.0.0.1"] {
+        assert_eq!(ask(&chain, name, &[&cert]), Ok(()));
+    }
+    assert_eq!(ask(&chain, "localhost", &[]), Err(Some(Alert::UNKNOWN_CA)));
+    assert!(ask(&chain, "elsewhere", &[&cert]).is_err());
+}
+
+#[cfg(windows)]
+mod on_windows {
+    use super::*;
+    use crate::x509::OcspResponseBuilder;
+
+    /// The response reaches CryptoAPI, which refuses on the strength of it.
+    #[test]
+    fn system_stapled_response() {
+        let pki = Pki::new();
+        let leaf = pki.leaf(&years(2024, 2044), oid::ID_KP_SERVER_AUTH);
+        let chain = pki.chain(&leaf);
+        let extras = [Extra::parse(pki.root.to_der().to_vec()).unwrap()];
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        // A minute ago, for clocks read in whole seconds.
+        let now = Time::from_unix(now.as_secs() - 60);
+        let until = Some(Time::utc(2044, 1, 1, 0, 0, 0));
+        let sign = |b: OcspResponseBuilder| {
+            b.sign(&CertSigner::Ecdsa(&pki.issuer))
+                .unwrap()
+                .to_der()
+                .to_vec()
+        };
+        let revoked = sign(
+            OcspResponseBuilder::revoked(
+                &leaf,
+                &pki.middle,
+                now.clone(),
+                until.clone(),
+                now.clone(),
+                None,
+            )
+            .unwrap(),
+        );
+        let check =
+            |staple| super::super::windows::check(&chain, "server.example", staple, &extras);
+        assert_eq!(check(Some(&revoked)), Err(Alert::CERTIFICATE_REVOKED));
+        // Windows may remember the answer for a serial number. This half only
+        // shows that a good response does no harm: none would do as well.
+        let leaf = pki.numbered_leaf(4, &years(2024, 2044), oid::ID_KP_SERVER_AUTH);
+        let good = sign(OcspResponseBuilder::good(&leaf, &pki.middle, now, until).unwrap());
+        let chain = pki.chain(&leaf);
+        assert_eq!(
+            super::super::windows::check(&chain, "server.example", Some(&good), &extras),
+            Ok(())
+        );
+    }
+
+    /// A handle freed twice or too early tends to show with repetition.
+    #[test]
+    fn system_many_checks() {
+        let pki = Pki::new();
+        let chain = pki.chain(&pki.leaf(&years(2024, 2044), oid::ID_KP_SERVER_AUTH));
+        for _ in 0..500 {
+            assert_eq!(ask(&chain, "server.example", &[&pki.root]), Ok(()));
+        }
+    }
+}

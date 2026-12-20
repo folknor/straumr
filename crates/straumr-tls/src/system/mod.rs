@@ -1,0 +1,171 @@
+//! Trust decided by the machine: the operating system on Windows, the
+//! installed root bundle elsewhere.
+use crate::tls::{AlertDescription, ConfigBuilder, Error};
+use crate::x509::Certificate;
+use alloc::vec::Vec;
+use std::io;
+
+#[cfg(any(windows, test))]
+mod decide;
+#[cfg(windows)]
+mod windows;
+
+/// Server trust as this machine is set up, for one line on every platform:
+///
+/// ```no_run
+/// # fn main() -> std::io::Result<()> {
+/// use straumr_tls::{SystemTrust, tls::Config};
+/// let trust = SystemTrust::new()?;
+/// let config = Config::builder().os_rng().server_name("example.com")
+///     .system_trust(&trust).build();
+/// # Ok(()) }
+/// ```
+///
+/// On Windows every full handshake asks CryptoAPI, so enterprise roots, roots
+/// Windows downloads on demand and the Disallowed store of the machine apply. The stores are those of the account the
+/// process runs as, which include the machine's and the enterprise's. A
+/// certificate below the root that is known to be revoked is refused. If
+/// nobody can be asked, for instance because outgoing connections are blocked,
+/// revocation stays unknown and does not fail the handshake. Windows is told to
+/// spend at most five seconds in total on fetching revocation data. Fetching a missing intermediate or root runs
+/// under the limits Windows itself has. The call blocks the thread that feeds
+/// the connection and no timeout interrupts it, see [`blocks`](Self::blocks).
+///
+/// Elsewhere the roots are read from the installed bundle once, here, and the
+/// built-in verifier does the rest, as with `RootCertStore::native`.
+///
+/// Use the result as the only source of trust: on Windows, other roots, CRLs,
+/// raw keys, a fixed time or a changed signature policy in the same
+/// configuration make `Connection::client` fail.
+#[derive(Clone)]
+pub struct SystemTrust {
+    #[cfg(windows)]
+    verifier: alloc::sync::Arc<windows::Verifier>,
+    #[cfg(not(windows))]
+    roots: crate::tls::RootCertStore,
+}
+
+impl core::fmt::Debug for SystemTrust {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SystemTrust(..)")
+    }
+}
+
+impl SystemTrust {
+    /// Trust what the machine trusts. Fails if no root bundle is installed,
+    /// which cannot happen on Windows.
+    pub fn new() -> io::Result<Self> {
+        Self::with_extra_roots([])
+    }
+
+    /// Also trust these DER certificates, for a private CA or a self-signed
+    /// server. Each must name itself as its issuer. One that may not issue
+    /// certificates only vouches for itself. Anything else is `InvalidInput`.
+    ///
+    /// What the machine distrusts or knows to be revoked stays refused on
+    /// Windows, below an extra root too.
+    pub fn with_extra_roots(roots: impl IntoIterator<Item = Vec<u8>>) -> io::Result<Self> {
+        let extras = roots
+            .into_iter()
+            .map(Extra::parse)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        #[cfg(windows)]
+        return Ok(Self {
+            verifier: alloc::sync::Arc::new(windows::Verifier::new(extras)),
+        });
+        #[cfg(not(windows))]
+        {
+            let mut roots = crate::tls::RootCertStore::new();
+            for extra in extras {
+                roots
+                    .add_der(extra.der)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            }
+            roots.add_native_roots()?;
+            Ok(Self { roots })
+        }
+    }
+
+    /// Whether feeding a connection during its handshake can block on disk or
+    /// network. An async driver then has to do that on another thread.
+    pub fn blocks(&self) -> bool {
+        cfg!(windows)
+    }
+}
+
+impl ConfigBuilder {
+    /// Authenticate the server as this machine would. Replaces roots, verifier
+    /// or exemption set before.
+    pub fn system_trust(self, trust: &SystemTrust) -> Self {
+        #[cfg(windows)]
+        return self
+            .roots(crate::tls::RootCertStore::new())
+            .platform_verifier(trust.verifier.clone());
+        #[cfg(not(windows))]
+        self.verify_certificates(true).roots(trust.roots.clone())
+    }
+}
+
+#[cfg(feature = "ureq")]
+impl crate::TlsConnector {
+    /// Authenticate servers as this machine would. On Windows a ureq timeout
+    /// cannot interrupt the check itself, see [`SystemTrust`].
+    pub fn with_system_trust(trust: &SystemTrust) -> Self {
+        #[cfg(windows)]
+        return Self::with_platform_verifier(trust.verifier.clone());
+        #[cfg(not(windows))]
+        Self::with_roots(trust.roots.clone())
+    }
+}
+
+impl Error {
+    /// Why the server's certificate was refused, as the TLS alert for it. An
+    /// unknown issuer, an expired or a revoked certificate read the same whether
+    /// the built-in verifier or Windows refused:
+    /// `UnknownIssuer` and `CertificateRejected(UNKNOWN_CA)` both give
+    /// `UNKNOWN_CA`. `None` if this is not about a certificate.
+    pub fn certificate_rejection(&self) -> Option<AlertDescription> {
+        if !self.is_certificate_error() {
+            return None;
+        }
+        Some(
+            self.certificate_alert()
+                .unwrap_or(AlertDescription::BadCertificate),
+        )
+    }
+}
+
+/// A root the caller supplied.
+struct Extra {
+    der: Vec<u8>,
+    /// May sign other certificates. The same rule as in `RootCertStore`.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    issues: bool,
+}
+
+impl Extra {
+    fn parse(der: Vec<u8>) -> Result<Self, Error> {
+        const KEY_CERT_SIGN: u16 = crate::x509::KeyUsageBits::KEY_CERT_SIGN.0;
+        let bad = |_| Error::BadCertificate;
+        let cert = Certificate::parse_der(&der).map_err(bad)?;
+        if cert.subject_der().map_err(bad)? != cert.issuer_der().map_err(bad)? {
+            return Err(Error::BadCertificate);
+        }
+        let ca = match cert.basic_constraints().map_err(bad)? {
+            Some((ca, _)) => ca,
+            None => cert.version().map_err(bad)? < 3,
+        };
+        let signs = cert
+            .key_usage()
+            .map_err(bad)?
+            .is_none_or(|usage| usage & KEY_CERT_SIGN != 0);
+        Ok(Self {
+            der,
+            issues: ca && signs,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

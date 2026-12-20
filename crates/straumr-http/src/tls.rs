@@ -1,7 +1,9 @@
 //! TLS over any futures-io stream, for the proxy and for the origin.
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{
-    fmt, io,
+    fmt,
+    future::poll_fn,
+    io,
     pin::Pin,
     sync::{
         Arc,
@@ -18,10 +20,12 @@ type Make = dyn Fn(&str, &[&[u8]]) -> io::Result<Config> + Send + Sync;
 /// How a TLS peer is authenticated. The default trusts the root sets that
 /// are compiled in, see the `webpki-roots` and `native-roots` features.
 #[derive(Clone, Default)]
-pub struct TlsPolicy(
-    Option<Arc<Make>>,
-    Arc<async_lock::Mutex<Option<RootCertStore>>>,
-);
+pub struct TlsPolicy {
+    make: Option<Arc<Make>>,
+    configured: Arc<async_lock::Mutex<Option<RootCertStore>>>,
+    /// The verifier can wait for disk or network.
+    blocks: bool,
+}
 impl fmt::Debug for TlsPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("TlsPolicy(..)")
@@ -42,6 +46,23 @@ impl TlsPolicy {
                 .build())
         })
     }
+    /// Trust what this machine trusts: Windows itself decides on Windows, the
+    /// installed root bundle counts elsewhere. Windows may look for revocation
+    /// data, so there the handshake runs on the blocking pool. A timeout ends
+    /// the wait for it, not the lookup.
+    #[cfg(feature = "system-trust")]
+    pub fn with_system_trust(trust: straumr_tls::SystemTrust) -> Self {
+        let blocks = trust.blocks();
+        let policy = Self::custom(move |name, offer| {
+            Ok(Config::builder()
+                .os_rng()
+                .system_trust(&trust)
+                .server_name(name)
+                .alpn(alpn(offer))
+                .build())
+        });
+        Self { blocks, ..policy }
+    }
     /// Accept any certificate, which lets anyone on the path read and change
     /// the traffic.
     pub fn dangerously_accept_invalid_certificates() -> Self {
@@ -60,7 +81,10 @@ impl TlsPolicy {
     pub fn custom(
         make: impl Fn(&str, &[&[u8]]) -> io::Result<Config> + Send + Sync + 'static,
     ) -> Self {
-        Self(Some(Arc::new(make)), Arc::default())
+        Self {
+            make: Some(Arc::new(make)),
+            ..Self::default()
+        }
     }
     pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
@@ -70,10 +94,10 @@ impl TlsPolicy {
         heard: &AtomicBool,
     ) -> io::Result<TlsStream<S>> {
         let name = name.strip_suffix('.').unwrap_or(name);
-        let config = if let Some(make) = &self.0 {
+        let config = if let Some(make) = &self.make {
             make(name, offer)?
         } else {
-            let mut cache = self.1.lock().await;
+            let mut cache = self.configured.lock().await;
             if cache.is_none() {
                 *cache = Some(blocking::unblock(RootCertStore::configured).await?);
             }
@@ -85,7 +109,7 @@ impl TlsPolicy {
                 .build()
         };
         let conn = Connection::client(&config).map_err(invalid)?;
-        let stream = TlsStream::handshake(io, conn, heard).await?;
+        let stream = TlsStream::handshake(io, conn, heard, self.blocks).await?;
         if stream.protocol().is_some_and(|p| !offer.contains(&p)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -155,8 +179,14 @@ impl<S> TlsStream<S> {
     }
 }
 impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
-    /// `heard` is set once the peer has sent anything.
-    async fn handshake(io: S, conn: Connection, heard: &AtomicBool) -> io::Result<Self> {
+    /// `heard` is set once the peer has sent anything. With `blocks`, what the
+    /// peer sends is processed on the blocking pool.
+    async fn handshake(
+        io: S,
+        conn: Connection,
+        heard: &AtomicBool,
+        blocks: bool,
+    ) -> io::Result<Self> {
         let mut s = Self {
             io,
             conn,
@@ -168,26 +198,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
             failed: false,
             quiet: 0,
         };
-        std::future::poll_fn(|cx| {
-            loop {
-                match s.conn.drive().map_err(invalid)? {
-                    Step::WantWrite => ready!(s.poll_wire(cx))?,
-                    Step::WantRead => {
-                        ready!(s.poll_wire(cx))?;
-                        ready!(s.poll_feed(cx, heard))?;
-                    }
-                    Step::Complete => return s.poll_wire(cx),
-                    _ => {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::Unsupported,
-                            "external TLS signer",
-                        )));
-                    }
+        loop {
+            let step = s.conn.drive().map_err(invalid)?;
+            poll_fn(|cx| s.poll_wire(cx)).await?;
+            match step {
+                Step::WantWrite => {}
+                Step::WantRead if blocks => {
+                    let mut buf = vec![0; 16384];
+                    let n = poll_fn(|cx| s.poll_receive(cx, heard, &mut buf)).await?;
+                    let mut conn = s.conn;
+                    let (conn, result) = blocking::unblock(move || {
+                        let result = conn.feed(&buf[..n]).map(|_| ());
+                        (conn, result)
+                    })
+                    .await;
+                    s.conn = conn;
+                    poll_fn(|cx| Poll::Ready(s.settle(cx, result.clone()))).await?;
+                }
+                Step::WantRead => poll_fn(|cx| s.poll_feed(cx, heard)).await?,
+                Step::Complete => return Ok(s),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "external TLS signer",
+                    ));
                 }
             }
-        })
-        .await?;
-        Ok(s)
+        }
     }
     /// Write all queued ciphertext, then flush. A failure is permanent since
     /// part of a record may be gone.
@@ -210,9 +247,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
         }
         Pin::new(&mut self.io).poll_flush(cx)
     }
-    fn poll_feed(&mut self, cx: &mut Context<'_>, heard: &AtomicBool) -> Poll<io::Result<()>> {
-        let mut buf = [0; 16384];
-        let n = ready!(Pin::new(&mut self.io).poll_read(cx, &mut buf))?;
+    fn poll_receive(
+        &mut self,
+        cx: &mut Context<'_>,
+        heard: &AtomicBool,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        let n = ready!(Pin::new(&mut self.io).poll_read(cx, buf))?;
         if n == 0 {
             self.failed = true;
             return Poll::Ready(Err(io::Error::new(
@@ -231,15 +272,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
                 "too much TLS traffic without data",
             )));
         }
-        if let Err(e) = self.conn.feed(&buf[..n]) {
+        Poll::Ready(Ok(n))
+    }
+    /// Act on what the session made of received bytes.
+    fn settle(
+        &mut self,
+        cx: &mut Context<'_>,
+        result: Result<(), straumr_tls::tls::Error>,
+    ) -> io::Result<()> {
+        result.map_err(|e| {
             // Tell the peer why if the stream takes it at once.
             if self.pull().is_ok() {
                 let _ = self.poll_wire(cx);
             }
             self.failed = true;
-            return Poll::Ready(Err(invalid(e)));
-        }
-        Poll::Ready(Ok(()))
+            invalid(e)
+        })
+    }
+    fn poll_feed(&mut self, cx: &mut Context<'_>, heard: &AtomicBool) -> Poll<io::Result<()>> {
+        let mut buf = [0; 16384];
+        let n = ready!(self.poll_receive(cx, heard, &mut buf))?;
+        let result = self.conn.feed(&buf[..n]).map(|_| ());
+        Poll::Ready(self.settle(cx, result))
     }
 }
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
@@ -320,5 +374,128 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
             ready!(s.poll_wire(cx))?;
         }
         Pin::new(&mut s.io).poll_close(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        net::{TcpListener, TcpStream},
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
+    use straumr_tls::{
+        tls::{AlertDescription, CertificateVerifier, Error, PeerCertificates, SigningKey},
+        x509::{Certificate, Time, Validity},
+    };
+
+    /// Takes as long as it takes the executor to notice.
+    struct Slow {
+        asked: async_channel::Sender<mpsc::Sender<()>>,
+        verdict: Result<(), AlertDescription>,
+    }
+    impl CertificateVerifier for Slow {
+        fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
+            let (reply, noticed) = mpsc::channel();
+            self.asked.try_send(reply).unwrap();
+            noticed
+                .recv_timeout(Duration::from_secs(20))
+                .map_err(|_| AlertDescription::InternalError)?;
+            self.verdict
+        }
+    }
+
+    fn connect(
+        policy: TlsPolicy,
+        also: impl Future<Output = ()>,
+    ) -> (
+        io::Result<TlsStream<async_io::Async<TcpStream>>>,
+        io::Result<()>,
+    ) {
+        let valid = Validity::new(
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2044, 1, 1, 0, 0, 0),
+        );
+        let (cert, key) = Certificate::loopback_server(&valid, &[]).unwrap();
+        let server = Config::builder()
+            .os_rng()
+            .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key))
+            .build();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = thread::spawn(move || {
+            let socket = listener.accept().unwrap().0;
+            socket
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            straumr_tls::TlsStream::new(socket, Connection::server(&server).unwrap()).map(|_| ())
+        });
+        let client = futures_lite::future::block_on(futures_lite::future::or(
+            async {
+                let io = async_io::Async::<TcpStream>::connect(address)
+                    .await
+                    .unwrap();
+                policy
+                    .connect(io, "127.0.0.1", &[], &AtomicBool::default())
+                    .await
+            },
+            async {
+                also.await;
+                futures_lite::future::pending().await
+            },
+        ));
+        (client, peer.join().unwrap())
+    }
+
+    #[test]
+    fn blocking_verifier_leaves_the_executor_alone() {
+        for verdict in [Ok(()), Err(AlertDescription::UNKNOWN_CA)] {
+            let (asked, questions) = async_channel::unbounded();
+            let slow = Arc::new(Slow { asked, verdict });
+            let policy = TlsPolicy {
+                blocks: true,
+                ..TlsPolicy::custom(move |name, _| {
+                    Ok(Config::builder()
+                        .os_rng()
+                        .server_name(name)
+                        .platform_verifier(slow.clone())
+                        .build())
+                })
+            };
+            let (client, server) = connect(policy, async move {
+                // Only runs while the handshake is waiting.
+                while let Ok(reply) = questions.recv().await {
+                    reply.send(()).unwrap();
+                }
+            });
+            match verdict {
+                Ok(()) => {
+                    client.unwrap();
+                    server.unwrap();
+                }
+                Err(alert) => {
+                    let e = client.unwrap_err();
+                    assert!(is_certificate_error(&e), "{e:?}");
+                    let told = server.unwrap_err();
+                    let told = told.get_ref().unwrap().downcast_ref::<Error>();
+                    assert_eq!(told, Some(&Error::AlertReceived(alert)));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "system-trust")]
+    #[test]
+    fn system_trust_refuses_a_stranger() {
+        let trust = straumr_tls::SystemTrust::new().unwrap();
+        let (client, _) = connect(TlsPolicy::with_system_trust(trust), async {});
+        let e = client.unwrap_err();
+        let e = e.get_ref().unwrap().downcast_ref::<Error>().unwrap();
+        assert_eq!(
+            e.certificate_rejection(),
+            Some(AlertDescription::UNKNOWN_CA)
+        );
     }
 }

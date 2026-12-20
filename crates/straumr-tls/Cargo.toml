@@ -13,6 +13,8 @@ server = []
 ureq = ["client", "dep:ureq"]
 webpki-roots = ["dep:webpki-root-certs"]
 native-roots = []
+# SystemTrust: CryptoAPI on Windows, the installed root bundle elsewhere.
+system-trust = ["client", "dep:windows-sys"]
 tokio = ["dep:tokio"]
 
 [dependencies]
@@ -20,6 +22,9 @@ tokio = {version = "1", optional = true, default-features = false, features = ["
 idna = "1.1"
 ureq = {version = "3.6", optional = true, default-features = false}
 webpki-root-certs = {version = "1", optional = true}
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = {version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_Security_Cryptography"]}
 
 [dev-dependencies]
 serde_json = "1"

@@ -12,6 +12,7 @@ client = ["dep:async-channel", "dep:futures-util", "dep:bytes", "dep:async-compr
 default = ["client", "webpki-roots"]
 webpki-roots = ["straumr-tls/webpki-roots"]
 native-roots = ["straumr-tls/native-roots"]
+system-trust = ["straumr-tls/system-trust"]
 tokio = ["dep:tokio", "dep:tokio-util"]
 
 [dependencies]
@@ -40,6 +41,7 @@ base64 = { optional = true, version = "0.23" }
 getrandom = { optional = true, version = "0.4" }
 
 [dev-dependencies]
+straumr-tls = { path = "../straumr-tls", features = ["server"] }
 httparse = "1.10"
 proptest = { version = "1", default-features = false, features = ["std"] }
 
