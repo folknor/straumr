@@ -1,0 +1,216 @@
+use super::*;
+use futures_lite::{AsyncRead, AsyncReadExt, io::Cursor};
+use std::{
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
+
+pub(crate) type Reader = Box<dyn AsyncRead + Unpin + Send>;
+
+/// A replayable byte string or a one-shot reader. A declared length is checked
+/// against EOF including a final read for excess bytes.
+pub struct Body {
+    pub(crate) length: Option<u64>,
+    source: Source,
+}
+enum Source {
+    Bytes(Arc<[u8]>),
+    Stream(Reader),
+}
+impl Body {
+    pub fn empty() -> Self {
+        Self::bytes(Vec::new())
+    }
+    pub fn bytes(data: impl Into<Vec<u8>>) -> Self {
+        let bytes = data.into();
+        Self {
+            length: Some(bytes.len() as u64),
+            source: Source::Bytes(bytes.into()),
+        }
+    }
+    pub fn stream(reader: impl AsyncRead + Unpin + Send + 'static, length: Option<u64>) -> Self {
+        Self {
+            source: Source::Stream(Box::new(reader)),
+            length,
+        }
+    }
+    /// Isolate potentially blocking reads from every socket pump.
+    pub fn reader(reader: impl io::Read + Send + 'static, length: Option<u64>) -> Self {
+        Self::stream(blocking::Unblock::with_capacity(32768, reader), length)
+    }
+    #[cfg(feature = "tokio")]
+    pub fn tokio(
+        reader: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+        length: Option<u64>,
+    ) -> Self {
+        use tokio_util::compat::TokioAsyncReadCompatExt;
+        Self::stream(reader.compat(), length)
+    }
+    pub(crate) fn replay(&self) -> Option<Self> {
+        match &self.source {
+            Source::Bytes(bytes) => Some(Self {
+                length: self.length,
+                source: Source::Bytes(bytes.clone()),
+            }),
+            Source::Stream(_) => None,
+        }
+    }
+    pub(crate) fn open(self) -> Reader {
+        match self.source {
+            Source::Bytes(b) => Box::new(Cursor::new(b)),
+            Source::Stream(source) => Box::new(Checked {
+                source,
+                left: self.length,
+                last: None,
+            }),
+        }
+    }
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(&self.source,Source::Bytes(b) if b.is_empty())
+    }
+}
+struct Checked {
+    source: Reader,
+    left: Option<u64>,
+    last: Option<u8>,
+}
+impl AsyncRead for Checked {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        // Do not put the last promised byte on the wire until EOF has
+        // confirmed the length. Otherwise a fast final could mask an
+        // overlong file, including a file embedded in a multipart body.
+        let Some(left) = self.left else {
+            return Pin::new(&mut self.source).poll_read(cx, buf);
+        };
+        if left == 0 && self.last.is_none() {
+            let n = std::task::ready!(Pin::new(&mut self.source).poll_read(cx, &mut [0]))?;
+            return Poll::Ready(if n == 0 {
+                Ok(0)
+            } else {
+                Err(io::Error::other(Error::Upload))
+            });
+        }
+        if self.last.is_none() {
+            let n = std::task::ready!(Pin::new(&mut self.source).poll_read(cx, buf))?;
+            if n == 0 || n as u64 > left {
+                return Poll::Ready(Err(io::Error::other(Error::Upload)));
+            }
+            self.left = Some(left - n as u64);
+            if (n as u64) < left {
+                return Poll::Ready(Ok(n));
+            }
+            self.last = Some(buf[n - 1]);
+            if n > 1 {
+                return Poll::Ready(Ok(n - 1));
+            }
+        }
+        let n = std::task::ready!(Pin::new(&mut self.source).poll_read(cx, &mut [0]))?;
+        if n != 0 {
+            return Poll::Ready(Err(io::Error::other(Error::Upload)));
+        }
+        buf[0] = self.last.take().unwrap();
+        self.source = Box::new(futures_lite::io::empty());
+        Poll::Ready(Ok(1))
+    }
+}
+
+/// Streaming multipart/form-data with per-part length enforcement.
+#[derive(Default)]
+pub struct Multipart {
+    parts: Vec<(String, Body)>,
+}
+impl Multipart {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn text(self, name: &str, value: impl Into<Vec<u8>>) -> Result<Self> {
+        self.part(name, None, "text/plain; charset=utf-8", Body::bytes(value))
+    }
+    pub fn part(
+        mut self,
+        name: &str,
+        filename: Option<&str>,
+        mime: &str,
+        body: Body,
+    ) -> Result<Self> {
+        fn quote(s: &str) -> Result<String> {
+            if s.chars().any(char::is_control) {
+                return Err(Error::Invalid);
+            }
+            Ok(s.replace('\\', "\\\\").replace('"', "\\\""))
+        }
+        HeaderValue::from_str(mime).map_err(|_| Error::Invalid)?;
+        let mut head = format!("Content-Disposition: form-data; name=\"{}\"", quote(name)?);
+        if let Some(file) = filename {
+            head.push_str(&format!("; filename=\"{}\"", quote(file)?))
+        }
+        head.push_str(&format!("\r\nContent-Type: {mime}\r\n\r\n"));
+        self.parts.push((head, body));
+        Ok(self)
+    }
+    pub(crate) fn finish(self) -> Result<(Body, String)> {
+        let mut salt = [0; 16];
+        getrandom::fill(&mut salt).map_err(|_| Error::Invalid)?;
+        let boundary = format!("straumr-{:032x}", u128::from_le_bytes(salt));
+        let mut len = Some(0u64);
+        let mut parts = std::collections::VecDeque::new();
+        for (head, body) in self.parts {
+            let prefix = format!("--{boundary}\r\n{head}").into_bytes();
+            len = len
+                .zip(body.length)
+                .and_then(|(n, m)| n.checked_add(m)?.checked_add(prefix.len() as u64 + 2));
+            parts.push_back(Box::new(
+                Cursor::new(prefix)
+                    .chain(body.open())
+                    .chain(Cursor::new(b"\r\n")),
+            ) as Reader);
+        }
+        let end = format!("--{boundary}--\r\n").into_bytes();
+        len = len.and_then(|n| n.checked_add(end.len() as u64));
+        parts.push_back(Box::new(Cursor::new(end)));
+        Ok((
+            Body::stream(Parts(parts), len),
+            format!("multipart/form-data; boundary={boundary}"),
+        ))
+    }
+}
+struct Parts(std::collections::VecDeque<Reader>);
+impl AsyncRead for Parts {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        while let Some(r) = self.0.front_mut() {
+            let n = std::task::ready!(Pin::new(r).poll_read(cx, buf))?;
+            if n != 0 {
+                return Poll::Ready(Ok(n));
+            }
+            self.0.pop_front();
+        }
+        Poll::Ready(Ok(0))
+    }
+}
+
+impl Body {
+    /// Upload a fallible byte stream with backpressure. An error from the
+    /// stream aborts this exchange, including when a length was supplied.
+    pub fn chunks<S>(stream: S, length: Option<u64>) -> Self
+    where
+        S: futures_lite::Stream<Item = io::Result<Bytes>> + Send + 'static,
+    {
+        use futures_util::TryStreamExt;
+        Self::stream(Box::pin(stream).into_async_read(), length)
+    }
+}

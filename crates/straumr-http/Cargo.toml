@@ -1,0 +1,40 @@
+[package]
+name = "straumr-http"
+description = "HTTP/1.1 and HTTP/2 client with sans-IO engines, blocking and Tokio drivers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+tokio = ["dep:tokio", "dep:tokio-util"]
+
+[dependencies]
+parse-net = "=0.7.0"
+async-io = "2"
+async-lock = "3"
+async-net = "2"
+async-channel = "2"
+blocking = "1"
+futures-lite = "2"
+futures-util = { version = "0.3", default-features = false, features = ["std", "io"] }
+bytes = "1"
+async-compression = { version = "0.4", default-features = false, features = ["futures-io", "gzip", "brotli"] }
+mzstd = { version = "0.2.17", default-features = false, features = ["std", "decompression"] }
+socket2 = "0.6"
+tokio = { version = "1", optional = true, features = ["rt", "time", "net", "io-util"] }
+tokio-util = { version = "0.7", optional = true, features = ["compat"] }
+http = "1"
+url = "2"
+httpdate = "1"
+serde = "1"
+serde_json = "1"
+serde_urlencoded = "0.7"
+base64 = "0.23"
+getrandom = "0.4"
+
+[dev-dependencies]
+httparse = "1.10"
+proptest = { version = "1", default-features = false, features = ["std"] }

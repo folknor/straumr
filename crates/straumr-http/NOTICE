@@ -1,0 +1,16 @@
+http-net | https://github.com/jamesgober/http-net
+Commit 63f04e036aa95181cbb883a6850a6fa28b356f05
+MIT: Copyright (c) 2026 James Gober
+Apache-2.0: Copyright 2025 James Gober.
+src/h1 and protocol integration tests. Retained the sans-IO engines including
+the shared parser and peer used by the tests. The server crate also has a
+copy with its own local grammar. Removed the old blocking adapter and its
+tests, changed module paths, formatting, punctuation and crate references.
+
+h2-net | https://github.com/jamesgober/h2-net
+Commit b23658c7145153e3888a28f87c7a57141a3e96f8
+MIT: Copyright (c) 2026 James Gober
+Apache-2.0: Copyright (C) 2025 James Gober. [https://jamesgober.com]
+src/h2 including the frame, HPACK and connection tests. Adapted imports,
+formatting and punctuation, added client keepalive probes and ACK matching, and
+separated outbound HPACK storage from incoming continuation assembly.

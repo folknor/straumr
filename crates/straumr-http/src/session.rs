@@ -1,0 +1,838 @@
+//! One owner of the wire. Body consumers only take bytes and return credit.
+use super::*;
+use crate::{
+    body::Reader,
+    h2::{
+        ErrorCode,
+        conn::{self, Event},
+        frame::StreamId,
+    },
+};
+use async_channel::{Receiver, Sender};
+use futures_lite::{AsyncRead, AsyncWrite, Stream};
+use futures_util::task::AtomicWaker;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    },
+    task::{Context, Poll},
+};
+
+const STREAMS: usize = 32;
+const BLOCK: usize = 16384;
+const H1: StreamId = StreamId::ZERO;
+
+#[derive(Default)]
+struct Capacity {
+    used: AtomicUsize,
+    max: AtomicUsize,
+    retired: AtomicBool,
+}
+struct Permit(Arc<Capacity>);
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.used.fetch_sub(1, SeqCst);
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Entry {
+    tx: Sender<Job>,
+    cap: Arc<Capacity>,
+    protocol: Protocol,
+}
+impl Entry {
+    pub fn available(&self) -> bool {
+        !self.tx.is_closed() && !self.cap.retired.load(SeqCst)
+    }
+    pub fn idle(&self) -> bool {
+        self.cap.used.load(SeqCst) == 0
+    }
+    pub fn reserve(&self) -> Option<Reservation> {
+        if !self.available() {
+            return None;
+        }
+        let mut n = self.cap.used.load(SeqCst);
+        loop {
+            if n >= self.cap.max.load(SeqCst) {
+                return None;
+            }
+            match self
+                .cap
+                .used
+                .compare_exchange_weak(n, n + 1, SeqCst, SeqCst)
+            {
+                Ok(_) => break,
+                Err(current) => n = current,
+            }
+        }
+        Some(Reservation(
+            self.clone(),
+            Arc::new(Permit(self.cap.clone())),
+        ))
+    }
+}
+pub(super) struct Reservation(Entry, Arc<Permit>);
+pub(super) struct Head {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub protocol: Protocol,
+}
+impl Reservation {
+    pub async fn start(self, req: Request, end: Instant) -> Result<(Head, Reader)> {
+        let (tx, rx) = async_channel::bounded(1);
+        let pipe = Arc::new(Pipe::default());
+        let body = Incoming {
+            pipe: pipe.clone(),
+            _permit: self.1.clone(),
+        };
+        self.0
+            .tx
+            .try_send(Job {
+                req,
+                end,
+                tx,
+                pipe,
+                _permit: self.1,
+                protocol: self.0.protocol,
+            })
+            .map_err(|_| Error::NotSent)?;
+        let head = rx.recv().await.map_err(|_| Error::NotSent)??;
+        Ok((head, Box::new(body)))
+    }
+}
+struct Job {
+    req: Request,
+    end: Instant,
+    tx: Sender<Result<Head>>,
+    pipe: Arc<Pipe>,
+    _permit: Arc<Permit>,
+    protocol: Protocol,
+}
+#[derive(Default)]
+struct Buffer {
+    bytes: VecDeque<u8>,
+    released: usize,
+    done: Option<Result<()>>,
+}
+#[derive(Default)]
+struct Pipe {
+    data: Mutex<Buffer>,
+    cancel: AtomicBool,
+    reader: AtomicWaker,
+    pump: AtomicWaker,
+}
+struct Incoming {
+    pipe: Arc<Pipe>,
+    _permit: Arc<Permit>,
+}
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        self.pipe.cancel.store(true, SeqCst);
+        self.pipe.pump.wake();
+    }
+}
+impl AsyncRead for Incoming {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        if out.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let p = &self.pipe;
+        p.reader.register(cx.waker());
+        let mut b = p.data.lock().unwrap();
+        if b.bytes.is_empty() {
+            return match b.done {
+                Some(r) => Poll::Ready(r.map(|_| 0).map_err(io::Error::other)),
+                None => Poll::Pending,
+            };
+        }
+        let n = io::Read::read(&mut b.bytes, out)?;
+        b.released += n;
+        drop(b);
+        p.pump.wake();
+        Poll::Ready(Ok(n))
+    }
+}
+
+struct Exchange {
+    job: Job,
+    upload: Option<Reader>,
+    chunk: Vec<u8>,
+    pos: usize,
+    waiting: Option<Instant>,
+    head_end: Instant,
+    idle_end: Instant,
+    interim: u8,
+    answered: bool,
+    stopped: bool,
+}
+impl Exchange {
+    fn finish(self, result: Result<()>) {
+        let pipe = self.job.pipe.clone();
+        if !self.answered {
+            let _ = self
+                .job
+                .tx
+                .try_send(Err(result.err().unwrap_or(Error::Protocol)));
+        }
+        pipe.data.lock().unwrap().done = Some(result);
+        drop(self);
+        pipe.reader.wake();
+    }
+    fn head(&mut self, status: u16, headers: HeaderMap) -> Result<()> {
+        let status = StatusCode::from_u16(status).map_err(|_| Error::Protocol)?;
+        if status.as_u16() < 200
+            || status.as_u16() > 599
+            || self.answered
+            || headers.contains_key(TRANSFER_ENCODING) && headers.contains_key(CONTENT_LENGTH)
+            || status == StatusCode::NO_CONTENT
+                && (headers.contains_key(TRANSFER_ENCODING) || headers.contains_key(CONTENT_LENGTH))
+        {
+            return Err(Error::Protocol);
+        }
+        self.answered = true;
+        if self.upload.is_some() && (self.waiting.is_some() || !status.is_success()) {
+            self.upload = None;
+            self.stopped = true;
+            self.waiting = None;
+        }
+        let _ = self.job.tx.try_send(Ok(Head {
+            status,
+            headers,
+            protocol: self.job.protocol,
+        }));
+        Ok(())
+    }
+    fn data(&mut self, bytes: &[u8]) {
+        self.job.pipe.data.lock().unwrap().bytes.extend(bytes);
+        self.job.pipe.reader.wake();
+    }
+    fn deadline(&self) -> (Instant, Error) {
+        let mut t = (self.job.end, Error::TotalTimeout);
+        if !self.answered && self.head_end < t.0 {
+            t = (self.head_end, Error::HeadTimeout)
+        }
+        if self.idle_end < t.0 && self.job.pipe.data.lock().unwrap().bytes.is_empty() {
+            t = (self.idle_end, Error::IdleTimeout)
+        }
+        t
+    }
+}
+
+enum Wire {
+    One(Box<h1::ClientConn>, Vec<u8>),
+    Two(Box<conn::ClientConn>),
+}
+impl Wire {
+    fn output(&self) -> &[u8] {
+        match self {
+            Self::One(_, out) => out,
+            Self::Two(c) => c.output(),
+        }
+    }
+    fn consume(&mut self, n: usize) {
+        match self {
+            Self::One(_, out) => {
+                out.drain(..n);
+            }
+            Self::Two(c) => c.consume_output(n),
+        }
+    }
+    fn reset(&mut self, key: StreamId) {
+        if let Self::Two(c) = self {
+            c.reset(key, ErrorCode::CANCEL)
+        }
+    }
+    fn begin(&mut self, r: &Request) -> Result<StreamId> {
+        let host = &r.url[url::Position::BeforeHost..url::Position::AfterPort];
+        let path = &r.url[url::Position::BeforePath..url::Position::AfterQuery];
+        let empty = r.body.is_empty();
+        match self {
+            Self::One(c, out) => {
+                let mut head = h1::Request::new(r.method.as_str(), path).header("host", host);
+                for (k, v) in &r.headers {
+                    head = head.header(k.as_str(), v.as_bytes())
+                }
+                if !empty {
+                    head = match r.body.length {
+                        Some(n) => head.content_length(n),
+                        None => head.chunked(),
+                    };
+                    if r.expect_continue {
+                        head = head.expect_continue()
+                    }
+                }
+                c.send_request(&head, out).map_err(|_| Error::Invalid)?;
+                Ok(H1)
+            }
+            Self::Two(c) => {
+                let mut fields: Vec<_> = r
+                    .headers
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_bytes()))
+                    .collect();
+                let len;
+                if let Some(n) = r.body.length
+                    && (!empty || matches!(r.method, Method::POST | Method::PUT | Method::PATCH))
+                {
+                    len = n.to_string();
+                    fields.push(("content-length", len.as_bytes()));
+                }
+                if !empty && r.expect_continue {
+                    fields.push(("expect", b"100-continue"))
+                }
+                c.send_request(
+                    &conn::RequestParts {
+                        method: r.method.as_str(),
+                        scheme: if r.url.scheme() == "https" {
+                            conn::Scheme::Https
+                        } else {
+                            conn::Scheme::Http
+                        },
+                        authority: host,
+                        path,
+                        fields: &fields,
+                    },
+                    empty,
+                )
+                .map_err(|e| match e {
+                    conn::SendError::Busy
+                    | conn::SendError::GoingAway
+                    | conn::SendError::Closed => Error::NotSent,
+                    _ => Error::Invalid,
+                })
+            }
+        }
+    }
+    fn send(&mut self, key: StreamId, bytes: &[u8]) -> Result<usize> {
+        match self {
+            Self::One(c, out) => {
+                if bytes.is_empty() {
+                    c.end_body(out)
+                } else {
+                    c.send_body(bytes, out)
+                }
+                .map_err(|_| Error::Upload)?;
+                Ok(bytes.len())
+            }
+            Self::Two(c) => c
+                .send_data(key, bytes, bytes.is_empty())
+                .map_err(|_| Error::Upload),
+        }
+    }
+}
+
+struct Session {
+    wire: Wire,
+    active: BTreeMap<StreamId, Exchange>,
+    cfg: Arc<Config>,
+    cap: Arc<Capacity>,
+    quiet: Instant,
+    empty_since: Option<Instant>,
+    ping_end: Option<Instant>,
+    sequence: u64,
+    probe_bytes: usize,
+    turn: StreamId,
+}
+fn headers<'a>(items: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> Result<HeaderMap> {
+    let mut h = HeaderMap::new();
+    for (k, v) in items {
+        h.try_append(
+            HeaderName::from_bytes(k).map_err(|_| Error::Protocol)?,
+            HeaderValue::from_bytes(v).map_err(|_| Error::Protocol)?,
+        )
+        .map_err(|_| Error::Limit)?;
+    }
+    Ok(h)
+}
+impl Session {
+    fn admit(&mut self, mut job: Job, now: Instant) {
+        if job.tx.is_closed() {
+            return;
+        }
+        if now >= job.end || self.cap.retired.load(SeqCst) {
+            let _ = job.tx.try_send(Err(Error::NotSent));
+            return;
+        }
+        let key = match self.wire.begin(&job.req) {
+            Ok(k) => k,
+            Err(e) => {
+                let _ = job.tx.try_send(Err(e));
+                return;
+            }
+        };
+        let upload = (!job.req.body.is_empty())
+            .then(|| std::mem::replace(&mut job.req.body, Body::empty()).open());
+        let waiting = (upload.is_some() && job.req.expect_continue)
+            .then(|| after(now, self.cfg.continue_timeout));
+        self.active.insert(
+            key,
+            Exchange {
+                job,
+                upload,
+                chunk: Vec::new(),
+                pos: 0,
+                waiting,
+                head_end: after(now, self.cfg.head_timeout),
+                idle_end: after(now, self.cfg.idle_timeout),
+                interim: 0,
+                answered: false,
+                stopped: false,
+            },
+        );
+    }
+    fn end(&mut self, key: StreamId, result: Result<()>, now: Instant) {
+        if let Some(x) = self.active.remove(&key) {
+            if result.is_err() || x.stopped || x.upload.is_some() {
+                self.wire.reset(key);
+                if key == H1 {
+                    self.cap.retired.store(true, SeqCst)
+                }
+            }
+            if self.active.is_empty() {
+                self.empty_since = Some(now);
+                if self.cfg.max_idle_per_host == 0 || self.cfg.pool_idle.is_zero() {
+                    self.cap.retired.store(true, SeqCst);
+                }
+            }
+            x.finish(result);
+        }
+    }
+    fn received(&mut self, mut bytes: &[u8], now: Instant) -> Result<()> {
+        self.quiet = now;
+        loop {
+            let n = match &mut self.wire {
+                Wire::One(c, _) => {
+                    if self.active.is_empty() {
+                        return Err(Error::Protocol);
+                    }
+                    if bytes.is_empty() {
+                        c.feed_eof();
+                        0
+                    } else {
+                        c.feed(bytes)
+                    }
+                }
+                Wire::Two(c) => {
+                    if bytes.is_empty() {
+                        return Err(Error::Truncated);
+                    }
+                    c.feed(bytes)
+                }
+            };
+            self.drain(now)?;
+            if n == bytes.len() {
+                return Ok(());
+            }
+            if n == 0 {
+                return Err(Error::Protocol);
+            }
+            bytes = &bytes[n..];
+        }
+    }
+    fn drain(&mut self, now: Instant) -> Result<()> {
+        loop {
+            let mut done = None;
+            let mut failure = None;
+            match &mut self.wire {
+                Wire::One(c, out) => {
+                    let Some(x) = self.active.get_mut(&H1) else {
+                        return Ok(());
+                    };
+                    x.idle_end = after(now, self.cfg.idle_timeout);
+                    match c.poll().map_err(|e| {
+                        if matches!(e, h1::HttpError::UnexpectedEof) {
+                            Error::Truncated
+                        } else {
+                            Error::Protocol
+                        }
+                    })? {
+                        h1::ClientEvent::NeedInput => break,
+                        h1::ClientEvent::Continue => x.waiting = None,
+                        h1::ClientEvent::Response(r) => {
+                            x.head(
+                                r.status(),
+                                headers(r.headers().map(|(k, v)| (k.as_bytes(), v)))?,
+                            )?;
+                            if x.stopped {
+                                out.clear()
+                            }
+                        }
+                        h1::ClientEvent::Body(b) => x.data(b),
+                        h1::ClientEvent::ResponseEnd => {
+                            if !c.remaining_input().is_empty() {
+                                return Err(Error::Protocol);
+                            }
+                            if !c.is_reusable() || !out.is_empty() {
+                                self.cap.retired.store(true, SeqCst)
+                            }
+                            done = Some(H1)
+                        }
+                        _ => return Err(Error::Protocol),
+                    }
+                }
+                Wire::Two(c) => {
+                    let Some(event) = c.poll().map_err(|_| Error::Protocol)? else {
+                        break;
+                    };
+                    let key = match event {
+                        Event::Response { stream, .. }
+                        | Event::Data { stream, .. }
+                        | Event::Trailers { stream, .. }
+                        | Event::Informational { stream, .. }
+                        | Event::Rejected { stream, .. }
+                        | Event::Reset { stream, .. } => stream,
+                        Event::GoAway { .. } => {
+                            self.cap.retired.store(true, SeqCst);
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    let Some(x) = self.active.get_mut(&key) else {
+                        continue;
+                    };
+                    x.idle_end = after(now, self.cfg.idle_timeout);
+                    match event {
+                        Event::Response {
+                            status,
+                            fields,
+                            end_stream,
+                            ..
+                        } => {
+                            x.head(
+                                status,
+                                headers(fields.iter().skip(1).map(|f| (f.name, f.value)))?,
+                            )?;
+                            if end_stream {
+                                done = Some(key)
+                            }
+                        }
+                        Event::Informational { status, .. } => {
+                            x.interim += 1;
+                            if x.interim > 16 {
+                                failure = Some((key, Error::Limit))
+                            }
+                            if status == 100 {
+                                x.waiting = None
+                            }
+                        }
+                        Event::Data {
+                            data, end_stream, ..
+                        } => {
+                            x.data(data);
+                            if end_stream {
+                                done = Some(key)
+                            }
+                        }
+                        Event::Trailers { .. } => done = Some(key),
+                        Event::Rejected { .. } => failure = Some((key, Error::Protocol)),
+                        Event::Reset { code, remote, .. } => {
+                            failure = Some((
+                                key,
+                                if remote
+                                    && !x.answered
+                                    && x.interim == 0
+                                    && code == ErrorCode::REFUSED_STREAM
+                                {
+                                    Error::Refused
+                                } else {
+                                    Error::Reset(code.value())
+                                },
+                            ))
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some((key, e)) = failure {
+                self.end(key, Err(e), now)
+            }
+            if let Some(key) = done {
+                self.end(key, Ok(()), now)
+            }
+        }
+        if let Wire::Two(c) = &self.wire {
+            if !c.awaiting_ping() {
+                self.ping_end = None
+            }
+            self.cap
+                .max
+                .store(STREAMS.min(c.stream_limit() as usize), SeqCst);
+        }
+        Ok(())
+    }
+    fn tick(&mut self, now: Instant) -> Result<Instant> {
+        let mut next = after(now, self.cfg.total_timeout.max(Duration::from_secs(1)));
+        if let Wire::Two(c) = &mut self.wire
+            && let Some(interval) = self.cfg.ping_interval.filter(|d| !d.is_zero())
+        {
+            if self.ping_end.is_none() && now >= after(self.quiet, interval) {
+                self.sequence = self.sequence.wrapping_add(1);
+                if c.ping(self.sequence.to_be_bytes()) {
+                    self.probe_bytes = c.output().len();
+                    self.ping_end = Some(after(now, self.cfg.ping_timeout))
+                }
+            }
+            if self.ping_end.is_some_and(|t| now >= t) {
+                return Err(Error::PingTimeout);
+            }
+            next = next.min(self.ping_end.unwrap_or_else(|| after(self.quiet, interval)));
+        }
+        let mut failed = Vec::new();
+        for (&key, x) in &mut self.active {
+            let pipe = &x.job.pipe;
+            let n = std::mem::take(&mut pipe.data.lock().unwrap().released);
+            if n > 0 {
+                if let Wire::Two(c) = &mut self.wire {
+                    c.release(key, n)
+                }
+                x.idle_end = after(now, self.cfg.idle_timeout);
+            }
+            let (deadline, error) = x.deadline();
+            if pipe.cancel.load(SeqCst) || now >= deadline {
+                failed.push((key, error));
+                continue;
+            }
+            next = next.min(deadline);
+            if let Some(wait) = x.waiting {
+                if now >= wait {
+                    x.waiting = None
+                } else {
+                    next = next.min(wait)
+                }
+            }
+        }
+        for (k, e) in failed {
+            self.end(k, Err(e), now)
+        }
+        if self.active.is_empty() {
+            if self.cap.retired.load(SeqCst) {
+                return Err(Error::NotSent);
+            }
+            if let Some(start) = self.empty_since {
+                let expiry = after(start, self.cfg.pool_idle);
+                if now >= expiry {
+                    return Err(Error::NotSent);
+                }
+                next = next.min(expiry);
+            }
+        }
+        Ok(next)
+    }
+}
+
+impl Session {
+    fn uploads(&mut self, cx: &mut Context<'_>, now: Instant) -> bool {
+        let mut changed = false;
+        let mut failed = Vec::new();
+        // Start after the last writer. A continuously ready first stream
+        // must not monopolize the connection window or output budget.
+        let mut order = [H1; STREAMS];
+        let mut count = 0;
+        for &key in self.active.keys() {
+            order[count] = key;
+            count += 1;
+        }
+        let keys = &mut order[..count];
+        let first = keys.partition_point(|k| *k <= self.turn);
+        keys.rotate_left(first);
+        for &key in keys.iter() {
+            let x = self.active.get_mut(&key).unwrap();
+            x.job.pipe.pump.register(cx.waker());
+            if x.job.pipe.cancel.load(SeqCst) {
+                changed = true;
+                continue;
+            }
+            let Some(r) = &mut x.upload else { continue };
+            if x.waiting.is_some() || self.wire.output().len() >= BLOCK {
+                continue;
+            }
+            if x.pos == x.chunk.len() {
+                x.chunk.resize(BLOCK, 0);
+                match Pin::new(r).poll_read(cx, &mut x.chunk) {
+                    Poll::Ready(Ok(n)) => {
+                        x.chunk.truncate(n);
+                        x.pos = 0;
+                    }
+                    Poll::Pending => {
+                        x.chunk.clear();
+                        x.pos = 0;
+                        continue;
+                    }
+                    Poll::Ready(Err(_)) => {
+                        failed.push(key);
+                        continue;
+                    }
+                }
+            }
+            match self.wire.send(key, &x.chunk[x.pos..]) {
+                Ok(n) => {
+                    if x.chunk.is_empty() {
+                        x.upload = None;
+                        changed = true
+                    }
+                    if n > 0 {
+                        self.turn = key;
+                        x.pos += n;
+                        changed = true;
+                        x.idle_end = after(now, self.cfg.idle_timeout);
+                    }
+                }
+                Err(_) => failed.push(key),
+            }
+        }
+        for key in failed {
+            self.end(key, Err(Error::Upload), now);
+            changed = true
+        }
+        changed
+    }
+    fn readable(&self) -> bool {
+        self.active
+            .get(&H1)
+            .is_none_or(|x| x.job.pipe.data.lock().unwrap().bytes.len() < 65535)
+    }
+}
+
+pub(super) fn spawn(transport: Transport, cfg: Arc<Config>, driver: Driver) -> Result<Entry> {
+    let protocol = transport.protocol;
+    let (tx, rx) = async_channel::bounded(STREAMS);
+    let cap = Arc::new(Capacity::default());
+    cap.max.store(
+        if protocol == Protocol::Http1 {
+            1
+        } else {
+            STREAMS
+        },
+        SeqCst,
+    );
+    let wire = match protocol {
+        Protocol::Http1 => Wire::One(
+            Box::new(h1::ClientConn::with_limits(
+                h1::Limits::new()
+                    .with_max_body(u64::MAX)
+                    .with_max_header_bytes(65536),
+            )),
+            Vec::new(),
+        ),
+        Protocol::Http2 => Wire::Two(Box::new(conn::ClientConn::new(
+            conn::Config::new()
+                .stream_window(65535)
+                .connection_window(1 << 23)
+                .max_header_list_size(65536),
+        ))),
+    };
+    let now = Instant::now();
+    let session = Session {
+        wire,
+        active: BTreeMap::new(),
+        cfg,
+        cap: cap.clone(),
+        quiet: now,
+        empty_since: None,
+        ping_end: None,
+        sequence: 0,
+        probe_bytes: 0,
+        turn: H1,
+    };
+    let task = pump(session, transport.io, rx);
+    match driver {
+        Driver::Blocking => {
+            std::thread::Builder::new()
+                .name("straumr-http".into())
+                .spawn(move || futures_lite::future::block_on(task))
+                .map_err(|_| Error::Connect)?;
+        }
+        #[cfg(feature = "tokio")]
+        Driver::Tokio => {
+            tokio::spawn(task);
+        }
+    }
+    Ok(Entry { tx, cap, protocol })
+}
+
+async fn pump(mut s: Session, mut io: Box<dyn Duplex>, rx: Receiver<Job>) {
+    let mut rx = Box::pin(rx);
+    let mut timer = async_io::Timer::never();
+    let mut buf = vec![0; BLOCK];
+    let mut flush = false;
+    let result: Result<()> = std::future::poll_fn(|cx| {
+        // Limit work per wake even when both ends are continuously ready.
+        for _ in 0..32 {
+            let now = Instant::now();
+            let mut progress = false;
+            let next = s.tick(now)?;
+            if s.readable() {
+                match Pin::new(&mut io).poll_read(cx, &mut buf) {
+                    Poll::Ready(Ok(n)) => {
+                        s.received(&buf[..n], now)?;
+                        if n == 0 {
+                            return Poll::Ready(Err(Error::Truncated));
+                        }
+                        progress = true;
+                    }
+                    Poll::Ready(Err(_)) => return Poll::Ready(Err(Error::Transport)),
+                    Poll::Pending => {}
+                }
+            }
+            if s.wire.output().len() < BLOCK {
+                match rx.as_mut().poll_next(cx) {
+                    Poll::Ready(Some(job)) => {
+                        s.admit(job, now);
+                        progress = true;
+                    }
+                    Poll::Ready(None) if s.active.is_empty() => return Poll::Ready(Ok(())),
+                    _ => {}
+                }
+            }
+            progress |= s.uploads(cx, now);
+            if !s.wire.output().is_empty() {
+                match Pin::new(&mut io).poll_write(cx, s.wire.output()) {
+                    Poll::Ready(Ok(0) | Err(_)) => return Poll::Ready(Err(Error::Transport)),
+                    Poll::Ready(Ok(n)) => {
+                        // Time queued behind a blocked upload counts, but a
+                        // partial write toward the probe is still progress.
+                        if s.probe_bytes != 0 && s.ping_end.is_some() {
+                            s.probe_bytes = s.probe_bytes.saturating_sub(n);
+                            s.ping_end = Some(after(now, s.cfg.ping_timeout));
+                        }
+                        s.wire.consume(n);
+                        flush = true;
+                        progress = true;
+                        if let Some(x) = s.active.get_mut(&H1) {
+                            x.idle_end = after(now, s.cfg.idle_timeout)
+                        }
+                    }
+                    Poll::Pending => {}
+                }
+            }
+            if flush && s.wire.output().is_empty() {
+                match Pin::new(&mut io).poll_flush(cx) {
+                    Poll::Ready(Ok(())) => flush = false,
+                    Poll::Ready(Err(_)) => return Poll::Ready(Err(Error::Transport)),
+                    Poll::Pending => {}
+                }
+            }
+            if !progress {
+                timer.set_at(next);
+                if Pin::new(&mut timer).poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
+    s.cap.retired.store(true, SeqCst);
+    for (_, x) in s.active {
+        x.finish(result)
+    }
+}

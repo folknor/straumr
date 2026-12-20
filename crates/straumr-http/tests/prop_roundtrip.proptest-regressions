@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 095550f88a0ff9a4cd176f17a6d1107b8c9a085af318338acd337eead7eb92f3 # shrinks to head = [72, 84, 84, 80, 47, 49, 46, 49, 32, 50, 48, 48, 32, 79, 75, 13, 10, 13, 10], noise = [13, 10, 13, 10, 13, 10, 13, 10, 120, 58, 32, 121, 13, 10, 13, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 13, 10, 13, 10, 13, 10, 13, 10, 71, 69, 84, 32, 47, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10, 72, 111, 115, 116, 58, 32, 97, 13, 10, 13, 10], cuts = [5456518938507759974], limits = Limits { start_line: 17, header_bytes: 2, headers: 0, body: 1 }, upgrade = false
+cc e2a4304ae9a09d4396e613492d4c30146a70fb8ceee61713e9ad1129098034b8 # shrinks to head = [72, 84, 84, 80, 47, 49, 46, 49, 32, 49, 48, 49, 32, 83, 119, 105, 116, 99, 104, 105, 110, 103, 32, 80, 114, 111, 116, 111, 99, 111, 108, 115, 13, 10, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 117, 112, 103, 114, 97, 100, 101, 13, 10, 85, 112, 103, 114, 97, 100, 101, 58, 32, 120, 13, 10, 13, 10], noise = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], cuts = [16339196351469435889], limits = Limits { start_line: 8192, header_bytes: 16384, headers: 100, body: 1048576 }, upgrade = true
+cc b6aa39489340fa6a03e254bbdb516136b653fe8f408f361ae2b06a22cbc1c529 # shrinks to head = [71, 69, 84, 32, 47, 119, 115, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10, 72, 111, 115, 116, 58, 32, 97, 13, 10, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 117, 112, 103, 114, 97, 100, 101, 13, 10, 85, 112, 103, 114, 97, 100, 101, 58, 32, 120, 13, 10, 13, 10], noise = [], cuts = [], limits = Limits { start_line: 8192, header_bytes: 16384, headers: 100, body: 1048576 }
+cc 139eb9b293892be91cbc7f1f230158513b10b0a39ac6af4fe2897e50ecbfd551 # shrinks to status = 200, headers = [("Te", [])], body = [], mode = Full, cuts = []

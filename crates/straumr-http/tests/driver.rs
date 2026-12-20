@@ -1,0 +1,565 @@
+use std::{
+    io::{self, Read, Write},
+    net::{TcpListener, TcpStream},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, SystemTime},
+};
+use straumr_http::*;
+
+const T: Duration = Duration::from_millis(70);
+fn setup() -> Config {
+    Config {
+        total_timeout: Duration::from_secs(3),
+        ..Config::default()
+    }
+}
+fn accept(listener: &TcpListener) -> TcpStream {
+    let (s, _) = listener.accept().unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    s
+}
+fn head(s: &mut TcpStream) -> String {
+    let mut buf = Vec::new();
+    while !buf.ends_with(b"\r\n\r\n") {
+        let mut b = [0];
+        s.read_exact(&mut b).unwrap();
+        buf.push(b[0]);
+    }
+    String::from_utf8(buf).unwrap().to_ascii_lowercase()
+}
+fn server(f: impl FnOnce(TcpStream) + Send + 'static) -> (String, thread::JoinHandle<()>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", l.local_addr().unwrap());
+    (url, thread::spawn(move || f(accept(&l))))
+}
+fn exchange(cfg: Config, serve: impl FnOnce(&mut TcpStream) + Send + 'static) -> Result<Vec<u8>> {
+    let (url, t) = server(move |mut s| {
+        head(&mut s);
+        serve(&mut s)
+    });
+    let result = BlockingClient::new(cfg)
+        .send(Request::get(&url).unwrap())
+        .and_then(BlockingResponse::bytes);
+    t.join().unwrap();
+    result
+}
+
+#[test]
+fn driver_hostile_framing() {
+    for response in [
+        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nhi".into(),
+        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na".into(),
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            .into(),
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n".into(),
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nG\r\n".into(),
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+            .into(),
+        format!("HTTP/1.1 200 OK\r\nx: {}\r\n\r\n", "A".repeat(66000)),
+        "HTTP/1.1 103 Early Hints\r\n\r\n".repeat(20),
+    ] {
+        assert!(
+            exchange(setup(), move |s| {
+                let _ = s.write_all(response.as_bytes());
+            })
+            .is_err()
+        );
+    }
+    assert_eq!(
+        exchange(setup(), |s| s
+            .write_all(b"HTTP/1.0 200 OK\r\n\r\nhello")
+            .unwrap())
+        .unwrap(),
+        b"hello"
+    );
+}
+#[test]
+fn driver_expect() {
+    for mode in 0..3 {
+        let (url, t) = server(move |mut s| {
+            let h = head(&mut s);
+            assert!(h.contains("expect: 100-continue"));
+            assert!(h.contains("content-length: 4"));
+            if mode == 0 {
+                s.write_all(b"HTTP/1.1 103 Hints\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n")
+                    .unwrap();
+            }
+            if mode == 1 {
+                s.write_all(b"HTTP/1.1 417 No\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+                assert_eq!(s.read(&mut [0]).unwrap(), 0);
+                return;
+            }
+            let mut body = [0; 4];
+            s.read_exact(&mut body).unwrap();
+            assert_eq!(&body, b"test");
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap()
+        });
+        let mut req = Request::new(Method::POST, &url)
+            .unwrap()
+            .body(Body::bytes(b"test"));
+        req.expect_continue = true;
+        let c = BlockingClient::new(Config {
+            continue_timeout: T,
+            ..setup()
+        });
+        let r = c.send(req).unwrap();
+        assert_eq!(r.status, if mode == 1 { 417 } else { 200 });
+        r.bytes().unwrap();
+        t.join().unwrap()
+    }
+}
+struct Never(AtomicUsize);
+impl Connector for Never {
+    fn connect(&self, _: Target) -> Connect {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    }
+}
+#[test]
+fn driver_deadlines() {
+    let never = Arc::new(Never(AtomicUsize::new(0)));
+    let c = BlockingClient::new(Config {
+        protocol: Protocol::Http2,
+        connector: never.clone(),
+        connect_timeout: T,
+        ..setup()
+    });
+    let gate = std::sync::Barrier::new(4);
+    thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                gate.wait();
+                assert!(matches!(
+                    c.send(Request::get("http://dummy/").unwrap()),
+                    Err(Error::ConnectTimeout)
+                ));
+            });
+        }
+    });
+    assert_eq!(never.0.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        exchange(
+            Config {
+                idle_timeout: T,
+                ..setup()
+            },
+            |s| {
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na")
+                    .unwrap();
+                thread::sleep(T * 3)
+            }
+        ),
+        Err(Error::IdleTimeout)
+    );
+    assert_eq!(
+        exchange(
+            Config {
+                head_timeout: T,
+                ..setup()
+            },
+            |_| thread::sleep(T * 3)
+        ),
+        Err(Error::HeadTimeout)
+    );
+    assert_eq!(
+        exchange(
+            Config {
+                total_timeout: T * 2,
+                idle_timeout: T,
+                ..setup()
+            },
+            |s| {
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n")
+                    .unwrap();
+                for _ in 0..12 {
+                    thread::sleep(T / 3);
+                    if s.write_all(b".").is_err() {
+                        break;
+                    }
+                }
+            }
+        ),
+        Err(Error::TotalTimeout)
+    );
+}
+#[test]
+fn driver_bad_upload() {
+    for length in [3, 5] {
+        let (url, t) = server(|mut s| {
+            let _ = io::copy(&mut s, &mut io::sink());
+        });
+        let r = Request::new(Method::PUT, &url)
+            .unwrap()
+            .body(Body::reader(io::Cursor::new(*b"abcd"), Some(length)));
+        assert!(matches!(
+            BlockingClient::new(setup()).send(r),
+            Err(Error::Upload)
+        ));
+        t.join().unwrap()
+    }
+}
+#[test]
+fn driver_override_redirect() {
+    let (url, peer) = server(|mut s| {
+        let received = head(&mut s);
+        assert!(!received.contains("secret"));
+        assert!(!received.contains("cookie"));
+        assert!(received.starts_with("get / "));
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap()
+    });
+    let (from, t) = server(move |mut s| {
+        assert!(head(&mut s).contains("host: site.invalid\r\n"));
+        write!(
+            s,
+            "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\n\r\n"
+        )
+        .unwrap()
+    });
+    let mut cfg = Config {
+        redirects: Redirect::Follow(1),
+        ..setup()
+    };
+    cfg.addresses.insert(
+        "site.invalid".into(),
+        from[7..from.len() - 1].parse().unwrap(),
+    );
+    let r = Request::get("http://site.invalid/")
+        .unwrap()
+        .bearer("secret")
+        .unwrap()
+        .header("X-Tenant", "secret")
+        .unwrap()
+        .header("cookie", "session=x")
+        .unwrap();
+    assert_eq!(
+        BlockingClient::new(cfg).send(r).unwrap().text().unwrap(),
+        "ok"
+    );
+    t.join().unwrap();
+    peer.join().unwrap()
+}
+#[test]
+fn driver_policy() {
+    let mut h = HeaderMap::new();
+    h.insert("retry-after", "123".parse().unwrap());
+    assert_eq!(
+        retry_after(&h, SystemTime::UNIX_EPOCH),
+        Some(Duration::from_secs(123))
+    );
+    h.insert(
+        "retry-after",
+        "Thu, 01 Jan 1970 00:02:03 GMT".parse().unwrap(),
+    );
+    assert_eq!(
+        retry_after(&h, SystemTime::UNIX_EPOCH),
+        Some(Duration::from_secs(123))
+    );
+    assert_eq!(
+        resume::next_expected(&serde_json::json!({"nextExpectedRanges":["10-","2-5"]}), 15),
+        Ok(2)
+    );
+    assert!(resume::download("http://localhost", 3, "W/\"x\"").is_err());
+    assert!(resume::upload("http://localhost", u64::MAX, 10, Body::bytes(b"a")).is_err());
+    assert!(
+        Multipart::new()
+            .part("file", Some("bad\r\nInjected"), "text/plain", Body::empty())
+            .is_err()
+    );
+    assert!(matches!(
+        BlockingClient::default().send(Request::get("https://localhost").unwrap()),
+        Err(Error::Connect)
+    ));
+    for name in [
+        "content-length",
+        "transfer-encoding",
+        "host",
+        "proxy-authorization",
+    ] {
+        assert!(matches!(
+            BlockingClient::default().send(
+                Request::get("http://localhost")
+                    .unwrap()
+                    .header(name, "a")
+                    .unwrap()
+            ),
+            Err(Error::Invalid)
+        ));
+    }
+}
+
+fn frame(kind: u8, flags: u8, id: u32, bytes: &[u8]) -> Vec<u8> {
+    let mut data = (bytes.len() as u32).to_be_bytes()[1..].to_vec();
+    data.extend_from_slice(&[kind, flags]);
+    data.extend_from_slice(&id.to_be_bytes());
+    data.extend_from_slice(bytes);
+    data
+}
+fn read_frame(s: &mut TcpStream) -> (u8, Vec<u8>) {
+    let mut h = [0; 9];
+    s.read_exact(&mut h).unwrap();
+    let mut b = vec![0; u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize];
+    s.read_exact(&mut b).unwrap();
+    (h[3], b)
+}
+fn h2_peer(f: impl FnOnce(&mut TcpStream) + Send + 'static) -> (String, thread::JoinHandle<()>) {
+    server(move |mut s| {
+        let mut preface = [0; 24];
+        s.read_exact(&mut preface).unwrap();
+        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        while read_frame(&mut s).0 != 1 {}
+        s.write_all(&frame(4, 0, 0, &[])).unwrap();
+        f(&mut s);
+    })
+}
+fn h2_result(data: Vec<u8>) -> Result<Vec<u8>> {
+    let (url, t) = h2_peer(move |s| {
+        let _ = s.write_all(&data);
+    });
+    let result = BlockingClient::new(Config {
+        protocol: Protocol::Http2,
+        ..setup()
+    })
+    .send(Request::get(&url).unwrap())
+    .and_then(BlockingResponse::bytes);
+    t.join().unwrap();
+    result
+}
+#[test]
+fn driver_h2_framing_floods_and_refusal() {
+    assert_eq!(
+        h2_result(frame(3, 0, 1, &7u32.to_be_bytes())),
+        Err(Error::Refused)
+    );
+    assert_eq!(h2_result(frame(7, 0, 0, &[0; 8])), Err(Error::Refused));
+    assert_eq!(
+        h2_result(frame(3, 0, 1, &8u32.to_be_bytes())),
+        Err(Error::Reset(8))
+    );
+    let mut oversized = vec![0x88];
+    oversized.extend_from_slice(&[0x90; 3000]);
+    for bytes in [
+        frame(1, 5, 1, &oversized),
+        frame(1, 5, 1, b"\x88\x0f\x0d\x01\x33"),
+        frame(1, 4, 1, b"\x88"),
+        frame(1, 4, 1, b"\x48\x03\x31\x30\x33").repeat(20),
+        frame(0, 1, 1, b"no head"),
+        frame(6, 0, 0, &[0; 8]).repeat(1100),
+        [frame(1, 1, 1, &[0x88]), frame(9, 0, 1, &[]).repeat(40)].concat(),
+    ] {
+        assert!(h2_result(bytes).is_err())
+    }
+}
+#[test]
+fn driver_h2_ping_timeout() {
+    let (url, t) = h2_peer(|s| {
+        loop {
+            let (ty, mut bytes) = read_frame(s);
+            if ty == 6 {
+                bytes[0] ^= 1;
+                s.write_all(&frame(6, 1, 0, &bytes)).unwrap();
+                break;
+            }
+        }
+        thread::sleep(T * 3)
+    });
+    let c = BlockingClient::new(Config {
+        protocol: Protocol::Http2,
+        ping_timeout: T,
+        ping_interval: Some(T),
+        ..setup()
+    });
+    assert!(matches!(
+        c.send(Request::get(&url).unwrap()),
+        Err(Error::PingTimeout)
+    ));
+    t.join().unwrap()
+}
+#[test]
+fn driver_h2_expect_rejected_and_cancel() {
+    let (url, t) = h2_peer(|s| {
+        s.write_all(&frame(1, 5, 1, b"\x08\x03\x34\x31\x37"))
+            .unwrap();
+        loop {
+            let (ty, _) = read_frame(s);
+            assert_ne!(ty, 0);
+            if ty == 3 {
+                break;
+            }
+        }
+    });
+    let c = BlockingClient::new(Config {
+        protocol: Protocol::Http2,
+        ..setup()
+    });
+    let mut r = Request::new(Method::PUT, &url)
+        .unwrap()
+        .body(Body::bytes(b"secret"));
+    r.expect_continue = true;
+    let response = c.send(r).unwrap();
+    assert_eq!(response.status, 417);
+    response.bytes().unwrap();
+    t.join().unwrap()
+}
+
+#[test]
+fn driver_pool_expiry_and_unread_drop() {
+    for unread in [false, true] {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        let t = thread::spawn(move || {
+            let mut s = accept(&l);
+            head(&mut s);
+            let n = if unread { 10 } else { 1 };
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {n}\r\n\r\na").unwrap();
+            assert_eq!(s.read(&mut [0]).unwrap(), 0);
+            let mut s = accept(&l);
+            head(&mut s);
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nb")
+                .unwrap()
+        });
+        let c = BlockingClient::new(Config {
+            pool_idle: T,
+            ..setup()
+        });
+        let r = c.send(Request::get(&url).unwrap()).unwrap();
+        if unread {
+            drop(r)
+        } else {
+            assert_eq!(r.text().unwrap(), "a");
+            thread::sleep(T * 3)
+        }
+        assert_eq!(
+            c.send(Request::get(&url).unwrap()).unwrap().text().unwrap(),
+            "b"
+        );
+        t.join().unwrap()
+    }
+}
+
+#[test]
+fn driver_resume_rejects_unverified_responses() {
+    for (status, tag, range, body) in [
+        (200, "\"one\"", "3-5/6", "abc"),
+        (206, "\"two\"", "3-5/6", "abc"),
+        (206, "\"one\"", "2-4/5", "abc"),
+        (206, "\"one\"", "3-4/6", "ab"),
+        (206, "\"one\"", "3-5/6", "ab"),
+        (206, "\"one\"", "3-5/6", "abcd"),
+    ] {
+        let (url, t) = server(move |mut s| {
+            let h = head(&mut s);
+            assert!(h.contains("range: bytes=3-\r\n") && h.contains("accept-encoding: identity"));
+            assert!(h.contains("if-range: \"one\""));
+            write!(s,"HTTP/1.1 {status} Status\r\nETag: {tag}\r\nContent-Range: bytes {range}\r\nConnection: close\r\n\r\n{body}").unwrap();
+        });
+        let result = BlockingClient::new(setup())
+            .send(resume::download(&url, 3, "\"one\"").unwrap())
+            .and_then(BlockingResponse::bytes);
+        assert_eq!(result, Err(Error::Resume));
+        t.join().unwrap()
+    }
+}
+
+#[test]
+fn driver_manual_redirect_and_cross_origin_secrets() {
+    for policy in [Redirect::Manual, Redirect::Follow(5)] {
+        let (url, t) = server(|mut s| {
+            head(&mut s);
+            let mut buf = [0; 6];
+            s.read_exact(&mut buf).unwrap();
+            s.write_all(b"HTTP/1.1 307 Redirect\r\nLocation: http://other.invalid/\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+        let c = BlockingClient::new(Config {
+            redirects: policy,
+            ..setup()
+        });
+        let r = c
+            .send(
+                Request::new(Method::POST, &url)
+                    .unwrap()
+                    .body(Body::bytes(b"secret")),
+            )
+            .unwrap();
+        assert_eq!(r.status, 307);
+        t.join().unwrap()
+    }
+}
+
+#[test]
+fn driver_continue_exact_length_and_late_excess() {
+    // The extra byte arrives in a separate poll after the promised prefix.
+    let reader = futures_lite::io::AsyncReadExt::chain(
+        futures_lite::io::Cursor::new(b"abcd"),
+        futures_lite::io::Cursor::new(b"e"),
+    );
+    let (url, t) = server(|mut s| {
+        let mut request = Vec::new();
+        s.read_to_end(&mut request).unwrap();
+        assert!(!request.ends_with(b"abcd"))
+    });
+    let result = BlockingClient::new(setup()).send(
+        Request::new(Method::PUT, &url)
+            .unwrap()
+            .body(Body::stream(reader, Some(4))),
+    );
+    assert!(matches!(result, Err(Error::Upload)));
+    t.join().unwrap()
+}
+
+#[test]
+fn driver_trust_boundary_and_deadline_after_headers() {
+    let (url, t) = server(|mut s| {
+        head(&mut s);
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+            .unwrap();
+    });
+    let mut request = Request::get(&url).unwrap();
+    request.timeout = Some(T * 2);
+    let response = BlockingClient::new(setup()).send(request).unwrap();
+    t.join().unwrap();
+    thread::sleep(T * 3);
+    assert_eq!(response.bytes(), Err(Error::TotalTimeout));
+    let secure = BlockingClient::new(Config {
+        https_only: true,
+        ..setup()
+    });
+    assert!(matches!(
+        secure.send(Request::get(&url).unwrap()),
+        Err(Error::Invalid)
+    ));
+}
+
+#[test]
+fn driver_auth_and_form() {
+    let (url, t) = server(|mut s| {
+        let h = head(&mut s);
+        assert!(h.contains("authorization: basic dtpw"));
+        assert!(h.contains("content-type: application/x-www-form-urlencoded"));
+        let mut form = [0; 9];
+        s.read_exact(&mut form).unwrap();
+        assert_eq!(&form, b"field=a+b");
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntrue")
+            .unwrap();
+    });
+    let request = Request::new(Method::POST, &url)
+        .unwrap()
+        .basic("u", "p")
+        .unwrap()
+        .form(&[("field", "a b")])
+        .unwrap();
+    assert!(
+        BlockingClient::new(setup())
+            .send(request)
+            .unwrap()
+            .json::<bool>()
+            .unwrap()
+    );
+    t.join().unwrap()
+}
