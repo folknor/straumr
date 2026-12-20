@@ -1,0 +1,15 @@
+http-net | https://github.com/jamesgober/http-net
+Commit 63f04e036aa95181cbb883a6850a6fa28b356f05
+MIT: Copyright (c) 2026 James Gober
+Apache-2.0: Copyright 2025 James Gober.
+Server engine, response writer, shared HTTP types, and server tests.
+Renamed crate references, removed client code and client-only test cases,
+localized shared grammar, and normalized punctuation for the workspace.
+
+parse-net | https://github.com/jamesgober/parse-net
+Commit 611f4182c624537bb958d5cc060bcdb5f4c9deaf
+MIT: Copyright (c) 2026 James Gober
+Apache-2.0: Copyright (C) 2025 James Gober. [https://jamesgober.com]
+Byte classification, token and OWS helpers, decimal and field validation,
+and civil calendar helpers. Extracted the HTTP subset and adapted it to
+local error types.
