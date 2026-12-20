@@ -1,0 +1,27 @@
+# Project config for `hrafnar`. Everything here is optional except [_audit].
+# Settings resolve command line, then this file, then the operator's global
+# config (~/.config/hrafnar/config.toml, same format). Run `hrafnar list` to see
+# the effective result and where each value came from.
+#
+# Archetypes are priming prompts: a name mapped to text prepended to stdin.
+# A run without an archetype sends stdin unchanged.
+#
+# [archetypes]
+# security = "You are a security expert for this project. Read the codebase."
+#
+# Named profiles, selected with -p: a tier of work with one entry per harness
+# that can serve it. This file may add profiles but not redefine one the
+# global config already defines; pick a name of the project's own.
+# [profiles.deep]
+# comment = "Deep review of this project."
+# codex = { model = "gpt-6-luna", effort = "high", sandbox = "read-only" }
+# claude = { model = "opus" }
+#
+# The profile a run uses when -p is omitted, and which harness to run a
+# profile on when several are installed (--harness overrides it):
+# [_defaults]
+# profile = "deep"
+# prefer = ["codex", "claude"]
+
+[_audit]
+id = "99e1a0775b1660fe7a11a136a22a9e41"
