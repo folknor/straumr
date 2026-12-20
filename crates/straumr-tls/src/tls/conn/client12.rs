@@ -51,7 +51,6 @@ use crate::ct::ConstantTimeEq;
 use crate::ec::x25519::X25519PrivateKey;
 use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPublicKey, CurveId};
 
-use crate::hash::{Sha256, Sha384, Sha512};
 use crate::rng::RngCore;
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::codec::extension as ext;
@@ -77,8 +76,7 @@ use crate::tls::crypto::sign::{is_tls12_signature_scheme, key_fits_ecdhe_ecdsa};
 
 use crate::tls::crypto::{AeadAlg, Transcript, verify_signature_tls12};
 use crate::tls::keylog::KeyLog;
-use crate::tls::pki::{CrlStore, RootCertStore, verify_chain_with_crls, verify_hostname};
-use crate::tls::reneg::RenegState;
+use crate::tls::pki::{CrlStore, RootCertStore, verify_chain_with_crls_verified, verify_hostname};
 use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
 use crate::x509::{AnyPublicKey, Certificate, Time};
 use alloc::string::String;
@@ -115,6 +113,7 @@ pub(crate) struct ClientConfig12 {
     /// IDs, in preference order). `None` offers the full supported set. See
     /// [`crate::tls::Config::cipher_suites`].
     pub cipher_suites: Option<Vec<u16>>,
+    pub(crate) groups: Vec<NamedGroup>,
     /// `record_size_limit` (RFC 8449) we advertise - the largest plaintext
     /// fragment the server may send us.
     pub record_size_limit: Option<u16>,
@@ -194,9 +193,6 @@ pub(crate) struct ClientConfig12 {
     /// 1.2 offer differs from ours (Mbed TLS lists no RSA-PSS scheme).
     #[cfg(test)]
     pub(crate) test_signature_algorithms: Option<Vec<SignatureScheme>>,
-    /// RFC 5746 secure renegotiation. See
-    /// [`crate::tls::Config::renegotiation`].
-    pub(crate) renegotiation: crate::tls::RenegotiationPolicy,
 }
 
 impl ClientConfig12 {
@@ -210,6 +206,7 @@ impl ClientConfig12 {
             verification_time: None,
             alpn_protocols: Vec::new(),
             cipher_suites: None,
+            groups: GROUPS_12.to_vec(),
             record_size_limit: None,
             signature_policy: SignaturePolicy::modern(),
             client_cert: None,
@@ -226,7 +223,6 @@ impl ClientConfig12 {
             raw_public_key_spki: None,
             #[cfg(test)]
             test_signature_algorithms: None,
-            renegotiation: crate::tls::RenegotiationPolicy::default(),
         }
     }
 
@@ -237,7 +233,7 @@ impl ClientConfig12 {
         if let Some(list) = &self.test_signature_algorithms {
             return list.clone();
         }
-        ext::offered_signature_schemes_tls12()
+        ext::handshake_schemes(&self.signature_policy, true)
     }
 
     /// Sets the RFC 7250 `server_certificate_type` preference list offered
@@ -417,16 +413,6 @@ pub struct StoredSession12 {
     /// `0` means the server gave no hint and the ticket has no client-side
     /// expiry.
     pub lifetime_seconds: u32,
-    /// SHA-256 of the server's leaf certificate (the bare SPKI for a raw
-    /// public key) as authenticated by the full handshake this session
-    /// descends from. An abbreviated handshake carries no certificate, so
-    /// this is what a renegotiation of the *resumed* connection is held to
-    /// (the same-certificate check of
-    /// [`RenegotiationPolicy`](crate::tls::RenegotiationPolicy)). `None`
-    /// when unknown - a session that came from a DTLS connection, which
-    /// does not renegotiate - in which case the resumed connection is not
-    /// renegotiated unless the policy allows the certificate to change.
-    pub server_leaf_sha256: Option<[u8; 32]>,
 }
 
 impl StoredSession12 {
@@ -442,17 +428,18 @@ impl StoredSession12 {
         verify_certificates: bool,
         now: Option<Time>,
     ) -> bool {
-        let expired = self.lifetime_seconds != 0
-            && match (now, self.received_at.as_ref()) {
-                (Some(now), Some(at)) => {
-                    now.to_unix().saturating_sub(at.to_unix()) > u64::from(self.lifetime_seconds)
-                }
-                _ => false,
-            };
-        !self.ticket.is_empty()
+        let expired = match (now, self.received_at.as_ref()) {
+            (Some(now), Some(at)) => now.to_unix().checked_sub(at.to_unix()).is_none_or(|age| {
+                age >= 86400
+                    || (self.lifetime_seconds != 0 && age >= u64::from(self.lifetime_seconds))
+            }),
+            _ => true,
+        };
+        self.ems_used
+            && !self.ticket.is_empty()
             && self.ticket.len() <= super::client::MAX_SESSION_TICKET_LEN
             && self.server_name.eq_ignore_ascii_case(server_name)
-            && (self.verify_certificates || !verify_certificates)
+            && self.verify_certificates == verify_certificates
             && !expired
     }
 }
@@ -472,7 +459,6 @@ impl core::fmt::Debug for StoredSession12 {
             .field("server_name", &self.server_name)
             .field("verify_certificates", &self.verify_certificates)
             .field("lifetime_seconds", &self.lifetime_seconds)
-            .field("server_leaf_sha256", &self.server_leaf_sha256.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -491,7 +477,7 @@ impl Drop for StoredSession12 {
 /// offering it to `server_name` under this config - the check the TLS 1.3
 /// client applies to its own sessions.
 fn drop_unusable_session(config: &mut ClientConfig12, server_name: &str) {
-    let now = config.verification_time.clone().or_else(system_now);
+    let now = system_now();
     if config
         .session
         .as_ref()
@@ -641,21 +627,22 @@ fn key_matches_sig_kind(key: &AnyPublicKey, kind: SigKind) -> bool {
     }
 }
 
-/// Seeds the renegotiation CSPRNG from the construction RNG, only when the
-/// policy enables renegotiation (so a default client draws exactly what it
-/// always drew).
-fn seed_reneg_rng<R: RngCore>(
-    config: &ClientConfig12,
-    rng: &mut R,
-) -> Option<crate::rng::HmacDrbg<Sha256>> {
-    if !config.renegotiation.enabled {
-        return None;
+/// RFC 8422 §5.3 constrains the signing curve independently of ECDHE.
+pub(super) fn check_signing_curve(
+    curve: crate::ec::CurveId,
+    groups: &[NamedGroup],
+) -> Result<(), Error> {
+    use crate::ec::CurveId;
+    let named = match curve {
+        CurveId::P256 => NamedGroup::SECP256R1,
+        CurveId::P384 => NamedGroup::SECP384R1,
+        CurveId::P521 => NamedGroup(25),
+    };
+    if groups.contains(&named) {
+        Ok(())
+    } else {
+        Err(Error::HandshakeFailure)
     }
-    let mut seed = [0u8; 32];
-    rng.fill_bytes(&mut seed);
-    let drbg = crate::rng::HmacDrbg::<Sha256>::new(&seed, b"tls12-renegotiation-client", &[]);
-    super::wipe(&mut seed);
-    Some(drbg)
 }
 
 /// The client handshake progress.
@@ -688,56 +675,12 @@ fn system_now() -> Option<Time> {
         .map(|d| Time::from_unix(d.as_secs()))
 }
 
-/// The session-visible state of the handshake a renegotiation is replacing.
-///
-/// While a renegotiation is in flight the connection is still the *old*
-/// session as far as the application can tell: application data keeps
-/// arriving under the old keys until the server's ChangeCipherSpec, so
-/// everything an accessor or the exporter reports must keep describing the
-/// handshake that authenticated those keys. The new handshake's values are
-/// unproven until the server's `Finished` verifies.
-///
-/// So the old values are parked here when the renegotiation starts; the
-/// engine's own fields then hold the in-flight handshake's working state
-/// (which the handshake needs for its key derivation and `Finished`), and
-/// every accessor reads from this snapshot for as long as it exists. It is
-/// dropped - committing the new session - only once the server's `Finished`
-/// has verified, and moved back if the renegotiation fails or the server
-/// declines it.
-struct ReplacedSession {
-    suite: Option<SuiteParams12>,
-    master: Option<[u8; 48]>,
-    client_random: Random,
-    server_random: Option<Random>,
-    cert_chain: Vec<Vec<u8>>,
-    peer_signature_scheme: Option<SignatureScheme>,
-    peer_share: Option<(NamedGroup, Vec<u8>)>,
-    alpn_negotiated: Option<Vec<u8>>,
-    resumed: bool,
-    ems_negotiated: bool,
-    peer_ocsp_response: Option<Vec<u8>>,
-    /// The ticket the replaced handshake was issued (and its lifetime
-    /// hint), if the caller has not taken it yet. A ticket seals the
-    /// master secret of the handshake that issued it, so it leaves with
-    /// that handshake: it comes back only if the renegotiation does not
-    /// complete.
-    received_ticket: Option<Vec<u8>>,
-    received_ticket_lifetime: u32,
-}
-
-impl Drop for ReplacedSession {
-    fn drop(&mut self) {
-        if let Some(m) = self.master.as_mut() {
-            super::wipe(m);
-        }
-    }
-}
-
 /// A TLS 1.2 client connection.
 ///
 /// Created by [`ClientConnection12::new`]; drive it with `read_tls` /
 /// `write_tls` / `process_new_packets` exactly like the TLS 1.3 client.
 pub struct ClientConnection12 {
+    pub(crate) signing_seed: Option<crate::tls::crypto::sign::SigningSeed>,
     config: ClientConfig12,
     server_name: String,
     state: State,
@@ -755,16 +698,6 @@ pub struct ClientConnection12 {
     /// silently ignore any further prompts, so a server streaming them
     /// cannot make us queue an unbounded number of alerts.
     hello_request_warned: bool,
-    /// RFC 5746 renegotiation bookkeeping (see [`crate::tls::reneg`]).
-    reneg: RenegState,
-    /// CSPRNG for the randoms and ephemeral keys of a renegotiation, seeded
-    /// once at construction when [`ClientConfig12::renegotiation`] is
-    /// enabled (the client otherwise keeps no RNG past its first flight).
-    reneg_rng: Option<crate::rng::HmacDrbg<Sha256>>,
-    /// The session a renegotiation in flight is replacing - what the
-    /// accessors and the exporter report until the server's `Finished`
-    /// verifies (see [`ReplacedSession`]). `None` outside a renegotiation.
-    replaced: Option<ReplacedSession>,
     /// True once the handshake has actually completed (the server's Finished
     /// verified and the engine entered [`State::Connected`]). Sticky: it stays
     /// set after a later transition to [`State::Closed`], and - unlike
@@ -784,6 +717,7 @@ pub struct ClientConnection12 {
     hs_pending: Vec<u8>,
     /// Decrypted application data awaiting the application.
     app_in: Vec<u8>,
+    budget: super::common::ReceiveBudget,
     /// Buffered handshake transcript hash (RFC 5246 §7.4.9).
     transcript: Transcript,
     /// `true` while ChangeCipherSpec is allowed (between CH and the server's
@@ -820,10 +754,7 @@ pub struct ClientConnection12 {
     cert_chain: Vec<Vec<u8>>,
     /// Peer leaf public key, extracted from the leaf cert (verified or raw).
     leaf_key: Option<AnyPublicKey>,
-    /// On a resumed handshake, the stored session's
-    /// [`server_leaf_sha256`](StoredSession12::server_leaf_sha256): the
-    /// identity pin of a connection that saw no `Certificate` message.
-    resumed_leaf_pin: Option<[u8; 32]>,
+    leaf_issuer: Option<crate::tls::pki::LeafIssuer>,
     /// The `SignatureScheme` the peer's handshake signature carried and
     /// verified under, for the negotiated-parameter report. `None` until
     /// then.
@@ -872,7 +803,7 @@ pub struct ClientConnection12 {
     client_cert_scheme: Option<SignatureScheme>,
     /// RFC 5077 resumption: the most recent ticket we received from the
     /// server (set when a `NewSessionTicket` arrives during the handshake).
-    received_ticket: Option<Vec<u8>>,
+    received_ticket: Option<(Vec<u8>, Time)>,
     /// Lifetime hint from the received NST, in seconds. Held for caller
     /// consumption (currently unused by the state machine).
     #[allow(dead_code)]
@@ -963,7 +894,8 @@ impl ClientConnection12 {
         let suites: Vec<CipherSuite> = SUITES_12.iter().map(|p| p.suite).collect();
         // Apply the optional caller cipher-suite restriction (curl --ciphers).
         let suites = super::select_offered_suites(&config.cipher_suites, &suites)?;
-        Self::try_new_with_offer(config, server_name, rng, &suites, &GROUPS_12)
+        let groups = config.groups.clone();
+        Self::try_new_with_offer(config, server_name, rng, &suites, &groups)
     }
 
     /// Test shorthand for [`Self::try_new_with_offer`] that panics on error.
@@ -1018,8 +950,6 @@ impl ClientConnection12 {
                 sid
             });
 
-        let reneg_rng = seed_reneg_rng(&config, rng);
-
         // RFC 7627 applies to every TLS version from 1.0 up, so the
         // ClientHello always carries `extended_master_secret` - on the
         // opt-in legacy path too. (An SSL 3.0 peer ignores it: the extension
@@ -1027,21 +957,23 @@ impl ClientConnection12 {
         let offers_ems = true;
         let offered_sig_schemes = config.tls12_signature_schemes();
         let mut conn = ClientConnection12 {
+            signing_seed: crate::tls::crypto::sign::SigningSeed::reserve(
+                config.client_cert.as_ref(),
+                rng,
+            ),
             config,
             server_name: String::from(server_name),
             state: State::WaitServerHello,
             received_close_notify: false,
             sent_close_notify: false,
             hello_request_warned: false,
-            reneg: RenegState::default(),
-            reneg_rng,
-            replaced: None,
             handshake_completed: false,
             inbuf: Vec::new(),
             in_off: 0,
             outbuf: Vec::new(),
             hs_pending: Vec::new(),
             app_in: Vec::new(),
+            budget: super::common::ReceiveBudget::default(),
             transcript: Transcript::new(),
             ccs_window_open: true,
             ccs_received: false,
@@ -1057,7 +989,7 @@ impl ClientConnection12 {
 
             cert_chain: Vec::new(),
             leaf_key: None,
-            resumed_leaf_pin: None,
+            leaf_issuer: None,
             peer_signature_scheme: None,
             offered_sig_schemes,
             peer_share: None,
@@ -1114,6 +1046,7 @@ impl ClientConnection12 {
         config: ClientConfig12,
         server_name: &str,
         sent_ch: &[u8],
+        signing_seed: Option<crate::tls::crypto::sign::SigningSeed>,
         rng: &mut R,
     ) -> Result<Self, Error> {
         // Strip the 4-byte handshake header and decode the ClientHello body.
@@ -1170,24 +1103,21 @@ impl ClientConnection12 {
         let p256 = BoxedEcdhPrivateKey::generate(CurveId::P256, rng);
         let p384 = BoxedEcdhPrivateKey::generate(CurveId::P384, rng);
 
-        let reneg_rng = seed_reneg_rng(&config, rng);
-
         let mut conn = ClientConnection12 {
+            signing_seed,
             config,
             server_name: String::from(server_name),
             state: State::WaitServerHello,
             received_close_notify: false,
             sent_close_notify: false,
             hello_request_warned: false,
-            reneg: RenegState::default(),
-            reneg_rng,
-            replaced: None,
             handshake_completed: false,
             inbuf: Vec::new(),
             in_off: 0,
             outbuf: Vec::new(), // ClientHello already sent by the 1.3 engine.
             hs_pending: Vec::new(),
             app_in: Vec::new(),
+            budget: super::common::ReceiveBudget::default(),
             transcript: Transcript::new(),
             ccs_window_open: true,
             ccs_received: false,
@@ -1203,7 +1133,7 @@ impl ClientConnection12 {
 
             cert_chain: Vec::new(),
             leaf_key: None,
-            resumed_leaf_pin: None,
+            leaf_issuer: None,
             peer_signature_scheme: None,
             offered_sig_schemes,
             peer_share: None,
@@ -1259,18 +1189,11 @@ impl ClientConnection12 {
             extensions.push(ext::signature_algorithms_list(
                 &self.config.tls12_signature_schemes(),
             ));
+            extensions.push(ext::certificate_schemes(&self.config.signature_policy));
         }
         // RFC 4492 §5.1.2: TLS 1.0+ ECDHE peers REQUIRE ec_point_formats.
         extensions.push(ext::ec_point_formats());
-        // RFC 5746 §3.5: present `renegotiation_info` - empty on an initial
-        // handshake (a strict server rejects a hello without it), the
-        // previous handshake's `client_verify_data` on a renegotiation
-        // (§3.5).
-        if self.reneg.active {
-            extensions.push(ext::renegotiation_info(&self.reneg.client_verify_data));
-        } else {
-            extensions.push(ext::renegotiation_info_empty());
-        }
+        extensions.push(ext::renegotiation_info_empty());
         // RFC 7627 §5.1: offer `extended_master_secret` - on every version,
         // the extension is defined for TLS 1.0 through 1.2.
         extensions.push(ext::extended_master_secret_empty());
@@ -1296,16 +1219,10 @@ impl ClientConnection12 {
         // `status_request` in ServerHello and then sends a
         // `CertificateStatus` handshake message right after `Certificate`.
         extensions.push(ext::status_request_ocsp());
-        // RFC 5077 §3.1: present a `session_ticket` extension. Empty body =
-        // "I support tickets but have none to resume"; non-empty body =
-        // "please resume this ticket". We always advertise support so the
-        // server can issue tickets even on fresh handshakes.
-        // A renegotiation never resumes: it is there to run a full handshake.
         let ticket_bytes: &[u8] = self
             .config
             .session
             .as_ref()
-            .filter(|_| !self.reneg.active)
             .map(|s| s.ticket.as_slice())
             .unwrap_or(&[]);
         extensions.push(ext::session_ticket(ticket_bytes));
@@ -1332,7 +1249,7 @@ impl ClientConnection12 {
         // server-echo whitelist), so a server that mis-echoes 0x5600 in its
         // SH still gets rejected.
         let mut cipher_suites_wire: Vec<CipherSuite> = Vec::with_capacity(suites.len() + 1);
-        if self.config.send_fallback_scsv && !self.reneg.active {
+        if self.config.send_fallback_scsv {
             cipher_suites_wire.push(CipherSuite(TLS_FALLBACK_SCSV));
         }
         cipher_suites_wire.extend_from_slice(suites);
@@ -1360,23 +1277,14 @@ impl ClientConnection12 {
         self.visible_suite().map(|s| s.suite.0)
     }
 
-    /// The suite of the session in force: the handshake being replaced
-    /// while a renegotiation is in flight (see [`ReplacedSession`]).
     fn visible_suite(&self) -> Option<SuiteParams12> {
-        match &self.replaced {
-            Some(prev) => prev.suite,
-            None => self.suite,
-        }
+        self.suite
     }
 
     /// The ECDHE group of the key exchange, once `ServerKeyExchange` fixed
     /// it (`None` for a resumed session, which performs no key exchange).
     pub fn negotiated_group(&self) -> Option<NamedGroup> {
-        match &self.replaced {
-            Some(prev) => prev.peer_share.as_ref(),
-            None => self.peer_share.as_ref(),
-        }
-        .map(|(g, _)| *g)
+        self.peer_share.as_ref().map(|(g, _)| *g)
     }
 
     /// Protocol version string (`"TLSv1.2"`, or `"TLSv1.1"`/`"TLSv1.0"` on the
@@ -1392,44 +1300,23 @@ impl ClientConnection12 {
         self.visible_suite().map(|_| self.negotiated_version)
     }
 
-    /// The peer's certificate chain in wire order (DER), leaf first.
-    ///
-    /// During a renegotiation this - like every other accessor describing
-    /// the session - keeps reporting the handshake being replaced until the
-    /// new one's `Finished` has verified.
     pub fn peer_certificates(&self) -> &[Vec<u8>] {
-        match &self.replaced {
-            Some(prev) => &prev.cert_chain,
-            None => &self.cert_chain,
-        }
+        &self.cert_chain
     }
 
     /// The IANA `SignatureScheme` code point of the peer's verified
     /// handshake signature - its `ServerKeyExchange` - once verified.
     pub fn peer_signature_scheme(&self) -> Option<u16> {
-        match &self.replaced {
-            Some(prev) => prev.peer_signature_scheme,
-            None => self.peer_signature_scheme,
-        }
-        .map(|s| s.0)
+        self.peer_signature_scheme.map(|s| s.0)
     }
 
     /// The ALPN protocol the server selected, if any.
     pub fn alpn_protocol(&self) -> Option<&[u8]> {
-        match &self.replaced {
-            Some(prev) => prev.alpn_negotiated.as_deref(),
-            None => self.alpn_negotiated.as_deref(),
-        }
+        self.alpn_negotiated.as_deref()
     }
 
-    /// The client random sent in the ClientHello (matches the wire bytes).
-    /// While a renegotiation is in flight, that of the session being
-    /// replaced - the one [`Self::master_secret`] pairs with.
     pub fn client_random(&self) -> [u8; 32] {
-        match &self.replaced {
-            Some(prev) => prev.client_random,
-            None => self.client_random,
-        }
+        self.client_random
     }
 
     /// The TLS 1.2 master secret derived during the handshake. Returns `None`
@@ -1440,73 +1327,32 @@ impl ClientConnection12 {
     /// The connection's own copy is scrubbed on drop; the returned copy
     /// is the caller's to wipe.
     pub fn master_secret(&self) -> Option<[u8; 48]> {
-        match &self.replaced {
-            Some(prev) => prev.master,
-            None => self.master,
-        }
+        self.master
     }
 
-    /// Returns the latest stored session suitable for RFC 5077 resumption
-    /// on the next connection. `None` if the server never sent a NST, or
-    /// until the handshake has completed. Combine with
-    /// [`ClientConfig12::with_session`].
-    ///
-    /// RFC 5077 §3.3: the `NewSessionTicket` is a plaintext handshake message
-    /// that arrives *before* the server's Finished, and only that Finished
-    /// (covering the transcript the ticket is part of) authenticates it.
-    /// Handing the ticket out as soon as it was parsed let an on-path
-    /// attacker plant a ticket of its choosing in the caller's session cache
-    /// by injecting a NST into a handshake it then let fail. Like the TLS 1.3
-    /// engine, which only stores a session after the handshake, nothing is
-    /// returned before `handshake_completed`.
-    ///
-    /// The same goes for a renegotiation: `None` while one is in flight
-    /// (its master secret and any ticket it brought are unconfirmed until
-    /// the server's Finished verifies). A ticket is only ever paired with
-    /// the master secret of the handshake that issued it - once a
-    /// renegotiation completes, the session returned is the renegotiated
-    /// one if that handshake issued a ticket, and there is none to return
-    /// if it did not (the previous handshake's ticket seals a master
-    /// secret this connection no longer has). A renegotiation the server
-    /// declines, or that fails, leaves the previous session's ticket in
-    /// place.
     pub fn take_session(&mut self) -> Option<StoredSession12> {
-        if !self.handshake_completed || self.reneg.active {
+        if !self.handshake_completed || !self.ems_negotiated {
             return None;
         }
         let suite = self.suite?;
         let master = self.master?;
-        let ticket = self.received_ticket.take()?;
+        let (ticket, received_at) = self.received_ticket.take()?;
         Some(StoredSession12 {
             ticket,
             master_secret: master,
             cipher_suite: suite.suite.0,
             alpn: self.alpn_negotiated.clone(),
-            received_at: self.config.verification_time.clone().or_else(system_now),
+            received_at: Some(received_at),
             ems_used: self.ems_negotiated,
             server_name: self.server_name.clone(),
             verify_certificates: self.config.verify_certificates,
             lifetime_seconds: self.received_ticket_lifetime,
-            server_leaf_sha256: self.server_leaf_pin(),
         })
-    }
-
-    /// The identity pin of the current session's server: SHA-256 of the
-    /// leaf its `Certificate` message carried, or - on a resumed session,
-    /// which has none - the pin the stored session brought along.
-    fn server_leaf_pin(&self) -> Option<[u8; 32]> {
-        match self.cert_chain.first() {
-            Some(leaf) => Some(crate::tls::reneg::leaf_pin(leaf)),
-            None => self.resumed_leaf_pin,
-        }
     }
 
     /// `true` if this handshake resumed a prior session via RFC 5077.
     pub fn did_resume(&self) -> bool {
-        match &self.replaced {
-            Some(prev) => prev.resumed,
-            None => self.resumed,
-        }
+        self.resumed
     }
 
     /// DER bytes of the OCSP response stapled by the peer (RFC 6066 §8),
@@ -1515,18 +1361,12 @@ impl ClientConnection12 {
     /// when `verify_certificates` was enabled - `None` here means the server
     /// did not staple.
     pub fn peer_ocsp_response(&self) -> Option<&[u8]> {
-        match &self.replaced {
-            Some(prev) => prev.peer_ocsp_response.as_deref(),
-            None => self.peer_ocsp_response.as_deref(),
-        }
+        self.peer_ocsp_response.as_deref()
     }
 
     /// Whether the handshake negotiated RFC 7627 Extended Master Secret.
     pub fn ems_negotiated(&self) -> bool {
-        match &self.replaced {
-            Some(prev) => prev.ems_negotiated,
-            None => self.ems_negotiated,
-        }
+        self.ems_negotiated
     }
 
     /// RFC 5705 §4 - TLS 1.2 application-layer Exporter. Derives `out.len()`
@@ -1555,22 +1395,15 @@ impl ClientConnection12 {
         if context.is_some_and(|c| c.len() > u16::MAX as usize) {
             return Err(Error::IllegalParameter);
         }
-        // Mid-renegotiation the exporter stays bound to the session whose
-        // keys still protect the application data (see `ReplacedSession`).
-        let (master, suite, cr, sr) = match &self.replaced {
-            Some(prev) => (
-                prev.master.as_ref(),
-                prev.suite,
-                prev.client_random,
-                prev.server_random,
-            ),
-            None => (
-                self.master.as_ref(),
-                self.suite,
-                self.client_random,
-                self.server_random,
-            ),
-        };
+        if !self.handshake_completed || !self.ems_negotiated {
+            return Err(Error::InappropriateState);
+        }
+        let (master, suite, cr, sr) = (
+            self.master.as_ref(),
+            self.suite,
+            self.client_random,
+            self.server_random,
+        );
         let master = master.ok_or(Error::InappropriateState)?;
         let suite = suite.ok_or(Error::InappropriateState)?;
         let sr = sr.ok_or(Error::InappropriateState)?;
@@ -1615,23 +1448,9 @@ impl ClientConnection12 {
         self.received_close_notify
     }
 
-    /// Sends application data (only valid once the handshake completes, and
-    /// only until [`Self::send_close_notify`] - RFC 5246 §7.2.1 forbids
-    /// sending anything after our own `close_notify`; both misuses are
-    /// reported as `InappropriateState`).
-    ///
-    /// While a renegotiation is in flight the data is queued and sent under
-    /// the new keys once it completes. That queue is bounded (1 MiB): a
-    /// call that would overflow it queues nothing and fails with
-    /// [`Error::RenegotiationBufferFull`], a transient condition - keep
-    /// feeding the peer's records in until [`Self::is_renegotiating`]
-    /// turns `false`, then retry.
     pub fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
         if self.sent_close_notify {
             return Err(Error::InappropriateState);
-        }
-        if self.reneg.active && self.state != State::Closed {
-            return self.reneg.queue_app_out(data);
         }
         if self.state != State::Connected {
             return Err(Error::InappropriateState);
@@ -1640,18 +1459,13 @@ impl ClientConnection12 {
         // to the server's `record_size_limit` when it sent one (RFC 8449 §4:
         // in TLS 1.2 the limit is the plaintext fragment length itself).
         let cap = record_fragment_cap(self.peer_record_size_limit);
-        // BEAST (TLS 1.0 CBC) mitigation: split the leading byte into its own
-        // record so the predictable IV an attacker could exploit only ever
-        // covers one chosen byte (the 1/n-1 record split). Applies to every
-        // chained-IV version - SSL 3.0 chains exactly like TLS 1.0 - on the
-        // opt-in legacy path; TLS 1.1+ uses a fresh explicit IV per record.
-
-        if data.len() <= cap {
-            self.emit_encrypted(ContentType::ApplicationData, data)?;
-        } else {
-            for chunk in data.chunks(cap) {
-                self.emit_encrypted(ContentType::ApplicationData, chunk)?;
-            }
+        let count = data.len().div_ceil(cap).max(1);
+        self.client_crypter
+            .as_ref()
+            .ok_or(Error::InappropriateState)?
+            .check_application_capacity(count)?;
+        for chunk in fragments(data, cap) {
+            self.emit_encrypted(ContentType::ApplicationData, chunk)?;
         }
         Ok(())
     }
@@ -1692,11 +1506,6 @@ impl ClientConnection12 {
             return;
         }
         self.sent_close_notify = true;
-        // Behind any application data queued during a renegotiation.
-        if self.reneg.active {
-            self.reneg.close_pending = true;
-            return;
-        }
         let body = [1u8, AlertDescription::CloseNotify.as_u8()]; // level = warning
         let _ = self.emit_alert(&body);
     }
@@ -1708,50 +1517,8 @@ impl ClientConnection12 {
         self.close();
     }
 
-    /// Parks the engine in [`State::Closed`]. A renegotiation still in
-    /// flight dies with the connection: its unproven session state is
-    /// discarded (the new master secret wiped) and the session it was
-    /// replacing - the last one the peer actually authenticated - is what
-    /// the accessors keep describing. The renegotiation bookkeeping is
-    /// cleared with it, so a closed engine never looks like one that is
-    /// still renegotiating (and still reading application data): what the
-    /// caller queued for after the renegotiation is dropped unsent.
     fn close(&mut self) {
         self.state = State::Closed;
-        self.reneg.active = false;
-        self.reneg.solicited = false;
-        self.reneg.prev_peer_leaf = None;
-        self.reneg.pending_app_out = Vec::new();
-        self.reneg.close_pending = false;
-        self.restore_replaced_session();
-    }
-
-    /// Drops the in-flight renegotiation's session state (wiping its master
-    /// secret) and puts the session it was replacing back in the engine's
-    /// own fields. A no-op outside a renegotiation.
-    fn restore_replaced_session(&mut self) {
-        let Some(mut prev) = self.replaced.take() else {
-            return;
-        };
-        if let Some(m) = self.master.as_mut() {
-            super::wipe(m);
-        }
-        self.suite = prev.suite;
-        self.master = prev.master.take();
-        self.client_random = prev.client_random;
-        self.server_random = prev.server_random;
-        self.cert_chain = core::mem::take(&mut prev.cert_chain);
-        self.peer_signature_scheme = prev.peer_signature_scheme;
-        self.peer_share = prev.peer_share.take();
-        self.alpn_negotiated = prev.alpn_negotiated.take();
-        self.resumed = prev.resumed;
-        self.ems_negotiated = prev.ems_negotiated;
-        self.peer_ocsp_response = prev.peer_ocsp_response.take();
-        // A ticket the abandoned handshake delivered is as unconfirmed as
-        // the rest of it; the replaced session gets its own back.
-        self.received_ticket = prev.received_ticket.take();
-        self.received_ticket_lifetime = prev.received_ticket_lifetime;
-        self.pending_server_crypter = None;
     }
 
     /// Processes all buffered records, advancing the handshake. On a protocol
@@ -1808,6 +1575,10 @@ impl ClientConnection12 {
                     }
                 }
                 Ok(Some(Incoming::Alert(alert))) => {
+                    if let Err(e) = self.budget.control() {
+                        self.fail(&e);
+                        return Err(e);
+                    }
                     // RFC 5246 §7.2.1: in TLS 1.2 only a subset of alerts are
                     // fatal. `close_notify` ends the connection cleanly;
                     // `user_canceled` and `no_renegotiation` are warning-level
@@ -1828,17 +1599,6 @@ impl ClientConnection12 {
                             self.received_close_notify = true;
                             self.close();
                             return Ok(());
-                        }
-                        // RFC 5746 §4.4 / RFC 5246 §7.2.2: the server declined
-                        // the renegotiation we asked for. Nothing has changed
-                        // yet (no ServerHello), so the session carries on.
-                        AlertDescription::NoRenegotiation
-                            if !alert.fatal
-                                && self.reneg.active
-                                && self.state == State::WaitServerHello =>
-                        {
-                            self.abandon_renegotiation()?;
-                            continue;
                         }
                         // Only at warning level: RFC 5246 §7.2.2 makes every
                         // fatal-level alert fatal, whatever its description.
@@ -1875,30 +1635,7 @@ impl ClientConnection12 {
         self.close();
     }
 
-    /// Writes a plaintext record straight to the outbound buffer. A
-    /// handshake message longer than 2^14 bytes (a certificate chain of a
-    /// few post-quantum certificates) spans several records, as RFC 5246
-    /// §6.2.1 requires; unprotected records are not subject to the peer's
-    /// `record_size_limit` (RFC 8449 §4). Each fragment is within the bound
-    /// `write_record` enforces, so it cannot fail.
-    ///
-    /// During a renegotiation (RFC 5746) the handshake runs under the
-    /// current write keys: once a `client_crypter` is installed, every
-    /// record written here - the new handshake's messages and our
-    /// ChangeCipherSpec - is protected under it instead, fragmented to the
-    /// server's `record_size_limit`. A protection failure (the record
-    /// sequence cap) closes the connection.
     fn write_plain_record(&mut self, ct: ContentType, payload: &[u8]) {
-        if self.client_crypter.is_some() {
-            let cap = record_fragment_cap(self.peer_record_size_limit);
-            for chunk in fragments(payload, cap) {
-                if self.emit_encrypted(ct, chunk).is_err() {
-                    self.close();
-                    return;
-                }
-            }
-            return;
-        }
         for chunk in fragments(payload, MAX_PLAINTEXT_FRAGMENT) {
             let _ = write_record(&mut self.outbuf, ct, self.negotiated_version, chunk);
         }
@@ -1918,6 +1655,10 @@ impl ClientConnection12 {
     /// Queues an alert (plaintext if keys aren't installed yet, encrypted
     /// otherwise).
     fn emit_alert(&mut self, body: &[u8; 2]) -> Result<(), Error> {
+        // RFC 5246 §7.2.1: nothing follows our own close_notify.
+        if self.sent_close_notify && *body != [1, AlertDescription::CloseNotify.as_u8()] {
+            return Ok(());
+        }
         if self.client_crypter.is_some() {
             self.emit_encrypted(ContentType::Alert, body)
         } else {
@@ -1955,10 +1696,17 @@ impl ClientConnection12 {
             else {
                 return Ok(None);
             };
-            // RFC 5246 §6.2.1 / RFC 8446 §5.1: the record `legacy_version`
-            // field is `0x0301..=0x0303`. SSL 3.0 (`0x0300`) and unknown
-            // versions are downgrade attempts - reject with `protocol_version`.
-            if !is_legal_record_version(version) {
+            // A peer may send a legacy alert before selecting a version.
+            let valid = if self.state == State::WaitServerHello {
+                if content_type == ContentType::Alert {
+                    version >> 8 == 3
+                } else {
+                    is_legal_record_version(version)
+                }
+            } else {
+                version == 0x0303
+            };
+            if !valid {
                 return Err(Error::UnsupportedVersion);
             }
             // Snapshot the 5-byte header for the decrypt AAD before we drain.
@@ -1972,25 +1720,10 @@ impl ClientConnection12 {
 
             match content_type {
                 ContentType::ChangeCipherSpec => {
-                    // RFC 5246 §7.1: the only legal body is `[0x01]`, and we
-                    // only accept it in the middlebox-compat window. The
-                    // server's CCS installs the read crypter; subsequent
-                    // records on the wire are encrypted.
-                    //
-                    // During a renegotiation the CCS itself is protected
-                    // under the current read keys (RFC 5246 §6.1: it is an
-                    // ordinary record of the connection state in force).
                     if !self.ccs_window_open {
                         return Err(Error::UnexpectedMessage);
                     }
-                    let body = if let Some(c) = self.server_crypter.as_mut() {
-                        let (_ct, r) =
-                            c.decrypt_in_place(&header, &mut self.inbuf[frag.clone()])?;
-                        frag.start + r.start..frag.start + r.end
-                    } else {
-                        frag.clone()
-                    };
-                    if self.inbuf[body] != [0x01] {
+                    if self.inbuf[frag] != [0x01] {
                         return Err(Error::UnexpectedMessage);
                     }
                     // RFC 5246 §7.1: exactly one CCS per direction. A second
@@ -2046,6 +1779,7 @@ impl ClientConnection12 {
                     if plain.is_empty() {
                         return Err(Error::UnexpectedMessage);
                     }
+                    self.budget.handshake_fragment();
                     self.append_handshake_range(plain)?;
                 }
                 ContentType::ApplicationData => {
@@ -2055,18 +1789,10 @@ impl ClientConnection12 {
                         .ok_or(Error::UnexpectedMessage)?;
                     let (_ct, r) = c.decrypt_in_place(&header, &mut self.inbuf[frag.clone()])?;
                     self.check_inbound_record_size_limit(r.len())?;
-                    // Application data is only acceptable once the
-                    // handshake has completed: before the server's
-                    // Finished the peer is not authenticated, so the
-                    // plaintext must never reach `take_received_plaintext`
-                    // - not even transiently on the error path. Mirrors
-                    // `ConnectionCore::app_data_allowed` on the 1.3 path.
-                    // A renegotiation keeps accepting it under the
-                    // authenticated keys still in force (RFC 5246 §7.4.1.1
-                    // lets data interleave with the new handshake).
                     if !self.app_data_readable() {
                         return Err(Error::UnexpectedMessage);
                     }
+                    self.budget.account(self.app_in.len(), r.len())?;
                     self.app_in
                         .extend_from_slice(&self.inbuf[frag.start + r.start..frag.start + r.end]);
                     return Ok(Some(Incoming::ApplicationData));
@@ -2122,43 +1848,19 @@ impl ClientConnection12 {
     fn handle_handshake(&mut self, msg: Vec<u8>) -> Result<(), Error> {
         let mut c = ReadCursor::new(&msg);
         let (msg_type, body) = read_handshake(&mut c)?;
+        self.budget.control()?;
 
-        // RFC 5246 §7.4.1.1: `HelloRequest` is a renegotiation prompt (it is
-        // not part of any transcript). With renegotiation enabled and the
-        // session eligible (see `renegotiation_eligible`) we answer it with a
-        // new ClientHello. Otherwise the client "MAY ignore" it, and RFC 5746
-        // §4.2 recommends answering with a warning-level `no_renegotiation`
-        // alert so the server learns the request was declined without the
-        // connection being torn down. A server that emits it during the
-        // initial handshake is misbehaving, and that stays a fatal
-        // `unexpected_message`; during a renegotiation it is ignored
-        // (§7.4.1.1: "ignored by the client if the client is currently
-        // negotiating a session").
+        // RFC 5246 §7.4.1.1 excludes HelloRequest from the transcript.
+        if self.state == State::Closed {
+            return Err(Error::UnexpectedMessage);
+        }
         if msg_type == hs_type::HELLO_REQUEST {
-            if self.reneg.active {
-                if !body.is_empty() {
-                    return Err(Error::Decode);
-                }
-                return Ok(());
-            }
-            if self.state != State::Connected {
-                return Err(Error::UnexpectedMessage);
-            }
             // `struct { } HelloRequest`: a non-empty body is malformed.
             if !body.is_empty() {
                 return Err(Error::Decode);
             }
-            // A server that asks for renegotiations and then declines them
-            // gets a bounded number of ClientHellos (and of the ephemeral
-            // key generations behind each) out of us; after that its
-            // prompts are treated like those of a session we do not
-            // renegotiate.
-            if self.config.renegotiation.enabled
-                && self.renegotiation_eligible()
-                && self.reneg.solicited_declines < crate::tls::reneg::MAX_SOLICITED_DECLINES
-            {
-                self.reneg.solicited = true;
-                return self.start_renegotiation();
+            if self.state != State::Connected {
+                return Ok(());
             }
             // One warning per connection; further prompts are ignored so a
             // stream of them cannot make us queue an unbounded backlog.
@@ -2184,181 +1886,8 @@ impl ClientConnection12 {
         }
     }
 
-    /// Whether application data may be delivered now: once connected, and
-    /// during a renegotiation until the server's ChangeCipherSpec switches
-    /// the read side to keys whose handshake is not yet authenticated.
-    /// Never on a closed engine - a renegotiation that failed (or was cut
-    /// short by an alert or [`Self::abort`]) does not leave the read side
-    /// open.
     fn app_data_readable(&self) -> bool {
-        match self.state {
-            State::Connected => true,
-            State::Closed => false,
-            _ => self.reneg.active && !self.ccs_received,
-        }
-    }
-
-    /// Whether the current session can be renegotiated: an established
-    /// TLS 1.2 AEAD session (never the `tls-legacy` versions) that ran
-    /// Extended Master Secret (RFC 7627 §6.2 - the triple-handshake defence
-    /// this engine requires of every renegotiation), with no renegotiation
-    /// already in flight and our side still open.
-    ///
-    /// And one whose server identity is on record, unless the policy
-    /// allows the certificate to change: a session resumed from a ticket
-    /// ran no `Certificate` message, so the same-certificate check a
-    /// renegotiation owes the application (RFC 7627 §6.2) rests on the pin
-    /// its [`StoredSession12`] carried. Without one there is nothing to
-    /// compare the new leaf against, and the session is not renegotiated
-    /// rather than renegotiated unchecked.
-    fn renegotiation_eligible(&self) -> bool {
         self.state == State::Connected
-            && self.handshake_completed
-            && !self.reneg.active
-            && !self.sent_close_notify
-            && self.suite.is_some()
-            && self.ems_negotiated
-            && self.reneg.client_verify_data.len() == 12
-            && self.reneg_rng.is_some()
-            && (self.config.renegotiation.allow_peer_certificate_change
-                || self.server_leaf_pin().is_some())
-    }
-
-    /// Starts a client-initiated TLS 1.2 renegotiation (RFC 5746): queues a
-    /// new ClientHello, protected under the current keys and bound to this
-    /// session by `renegotiation_info`. Application data keeps flowing in
-    /// from the server meanwhile; data sent through
-    /// [`Self::send_application_data`] is queued until the new handshake
-    /// completes.
-    ///
-    /// Errors with [`Error::InappropriateState`] unless
-    /// [`ClientConfig12::renegotiation`] is enabled and the session is
-    /// eligible: connected, TLS 1.2 with an AEAD suite (not a `tls-legacy`
-    /// version), Extended Master Secret negotiated, no renegotiation
-    /// already in flight, and no `close_notify` sent. A session resumed
-    /// from a ticket is held to the certificate of the handshake that
-    /// issued the ticket; one whose stored form carries no such pin is
-    /// eligible only when the policy sets
-    /// [`allow_peer_certificate_change`](crate::tls::RenegotiationPolicy::allow_peer_certificate_change).
-    #[cfg(test)]
-    pub fn renegotiate(&mut self) -> Result<(), Error> {
-        if !self.config.renegotiation.enabled || !self.renegotiation_eligible() {
-            return Err(Error::InappropriateState);
-        }
-        self.reneg.solicited = false;
-        self.start_renegotiation()
-    }
-
-    /// Completed renegotiations on this connection.
-    #[cfg(test)]
-    pub fn renegotiation_count(&self) -> u32 {
-        self.reneg.completed
-    }
-
-    /// Whether a renegotiation handshake is in flight.
-    #[cfg(test)]
-    pub fn is_renegotiating(&self) -> bool {
-        self.reneg.active
-    }
-
-    /// Resets the per-handshake state and sends the renegotiating
-    /// ClientHello. The session-visible state (suite, master secret,
-    /// randoms, certificates, ALPN) is parked in `replaced`, which the
-    /// accessors and the exporter keep reporting until the new handshake's
-    /// server Finished verifies (see [`ReplacedSession`]); the record keys
-    /// change only at the ChangeCipherSpecs.
-    fn start_renegotiation(&mut self) -> Result<(), Error> {
-        let rng = self.reneg_rng.as_mut().ok_or(Error::InappropriateState)?;
-        self.x25519 = X25519PrivateKey::generate(rng);
-        self.p256 = BoxedEcdhPrivateKey::generate(CurveId::P256, rng);
-        self.p384 = BoxedEcdhPrivateKey::generate(CurveId::P384, rng);
-        let mut random: Random = [0u8; 32];
-        rng.fill_bytes(&mut random);
-        // What the new handshake's certificate is held to.
-        let pin = self.server_leaf_pin();
-        let prev = ReplacedSession {
-            suite: self.suite,
-            master: self.master.take(),
-            client_random: self.client_random,
-            server_random: self.server_random.take(),
-            cert_chain: core::mem::take(&mut self.cert_chain),
-            peer_signature_scheme: self.peer_signature_scheme.take(),
-            peer_share: self.peer_share.take(),
-            alpn_negotiated: self.alpn_negotiated.take(),
-            resumed: self.resumed,
-            ems_negotiated: self.ems_negotiated,
-            peer_ocsp_response: self.peer_ocsp_response.take(),
-            // Leaves with the handshake that issued it: if the new one
-            // completes without a NewSessionTicket there is no session to
-            // store, rather than the old ticket with the new master secret.
-            received_ticket: self.received_ticket.take(),
-            received_ticket_lifetime: core::mem::take(&mut self.received_ticket_lifetime),
-        };
-        self.client_random = random;
-
-        self.reneg.active = true;
-        self.reneg.prev_peer_leaf = pin;
-        self.replaced = Some(prev);
-        self.state = State::WaitServerHello;
-        self.transcript = Transcript::new();
-        self.ccs_window_open = true;
-        self.ccs_received = false;
-        self.pending_server_crypter = None;
-        self.cert_request_received = false;
-        self.client_cert_scheme = None;
-        self.nst_received = false;
-        self.resumed = false;
-        self.resume_session_id = None;
-        self.ems_session_hash = None;
-        // The renegotiating hello is this engine's own TLS 1.2 one (an
-        // adopted version-spanning hello may have carried the 1.3 list).
-        self.offered_sig_schemes = self.config.tls12_signature_schemes();
-
-        let suites: Vec<CipherSuite> = self
-            .offered_suites
-            .iter()
-            .copied()
-            .filter(|s| lookup_suite_12(*s).is_some())
-            .collect();
-        let groups = self.offered_groups.clone();
-        let hello = self.build_client_hello(&suites, &groups)?;
-        self.transcript.update(&hello);
-        self.write_plain_record(ContentType::Handshake, &hello);
-        Ok(())
-    }
-
-    /// The server declined our renegotiation (`no_renegotiation` before any
-    /// ServerHello): keep the current session, flushing what was queued.
-    fn abandon_renegotiation(&mut self) -> Result<(), Error> {
-        if self.reneg.solicited {
-            self.reneg.solicited_declines = self.reneg.solicited_declines.saturating_add(1);
-        }
-        self.restore_replaced_session();
-        self.state = State::Connected;
-        self.ccs_window_open = false;
-        self.end_renegotiation()
-    }
-
-    /// Leaves renegotiation mode: sends the application data (and any
-    /// `close_notify`) the caller queued meanwhile.
-    fn end_renegotiation(&mut self) -> Result<(), Error> {
-        self.reneg.active = false;
-        self.reneg.solicited = false;
-        self.reneg.prev_peer_leaf = None;
-        let queued = core::mem::take(&mut self.reneg.pending_app_out);
-        if !queued.is_empty() {
-            // `send_application_data` refuses after our close_notify; the
-            // data was queued before it.
-            let closing = core::mem::replace(&mut self.sent_close_notify, false);
-            let r = self.send_application_data(&queued);
-            self.sent_close_notify = closing;
-            r?;
-        }
-        if core::mem::take(&mut self.reneg.close_pending) {
-            let body = [1u8, AlertDescription::CloseNotify.as_u8()]; // level = warning
-            self.emit_alert(&body)?;
-        }
-        Ok(())
     }
 
     /// Whether the ClientHello carries `server_certificate_type` (RFC 7250
@@ -2450,16 +1979,39 @@ impl ClientConnection12 {
             return Err(Error::UnsupportedVersion);
         }
 
-        // A renegotiation keeps TLS 1.2 (we only renegotiate 1.2 sessions,
-        // and RFC 5246 §7.4.1.2 gives no way to change version there).
-
-        // Opt-in TLS 1.0/1.1: the server signalled a pre-1.2 version in
-        // `server_version`. Take the legacy path (separate from the 1.2 flow).
-
-        // A client pinned below TLS 1.2 (opt-in legacy) must not be pulled
-        // UP to 1.2 by the server either: it never offered 1.2 suites or
-        // `signature_algorithms`, so a 1.2 ServerHello is a protocol
-        // violation, not a negotiation.
+        // Only extensions legal in a TLS 1.2 ServerHello. ALPN,
+        // certificate types, EMS and record limits are checked against
+        // the actual offer below, including after a version handoff.
+        for (ty, data) in &sh.extensions {
+            match *ty {
+                ExtensionType::EC_POINT_FORMATS => {
+                    if !ext::parse_ec_point_formats(data)?.contains(&0) {
+                        return Err(Error::IllegalParameter);
+                    }
+                }
+                ExtensionType::SERVER_NAME => {
+                    if super::common::sni_host_name(&self.server_name).is_none() {
+                        return Err(Error::UnsupportedExtension);
+                    }
+                    if !data.is_empty() {
+                        return Err(Error::Decode);
+                    }
+                }
+                ExtensionType::SESSION_TICKET => {
+                    if !data.is_empty() {
+                        return Err(Error::Decode);
+                    }
+                }
+                ExtensionType::ALPN
+                | ExtensionType::EXTENDED_MASTER_SECRET
+                | ExtensionType::RENEGOTIATION_INFO
+                | ExtensionType::RECORD_SIZE_LIMIT
+                | ExtensionType::STATUS_REQUEST
+                | ExtensionType::CLIENT_CERTIFICATE_TYPE
+                | ExtensionType::SERVER_CERTIFICATE_TYPE => (),
+                _ => return Err(Error::UnsupportedExtension),
+            }
+        }
 
         // RFC 8446 §4.1.3: a TLS-1.3-aware server that downgraded to TLS 1.2
         // (or 1.1) sets the last 8 bytes of `server_random` to a sentinel.
@@ -2484,31 +2036,11 @@ impl ClientConnection12 {
 
         // RFC 5746 §3.4: if the client included `renegotiation_info` (which
         // we always do), the server MUST echo it with an empty body in SH.
-        // Anything else is a protocol violation. On a renegotiation (§3.5)
-        // the echo MUST be `client_verify_data || server_verify_data` of the
-        // handshake being replaced - the binding that defeats the RFC 5746
-        // prefix-injection attack.
         let reneg = ext::find(&sh.extensions, ExtensionType::RENEGOTIATION_INFO)
             .ok_or(Error::HandshakeFailure)?;
         let inner = ext::parse_renegotiation_info(reneg)?;
-        let expected = if self.reneg.active {
-            self.reneg.server_binding()
-        } else {
-            Vec::new()
-        };
-        if !RenegState::binding_matches(&expected, &inner) {
+        if !inner.is_empty() {
             return Err(Error::HandshakeFailure);
-        }
-        if self.reneg.active {
-            // The session's negotiated extensions are re-decided by this
-            // ServerHello; reset those an absent echo leaves untouched
-            // (the record-size limits included: without an echo the new
-            // session has none, RFC 8449 §4).
-            self.alpn_negotiated = None;
-            self.peer_record_size_limit = None;
-            self.inbound_record_size_limit = None;
-            self.server_echoed_ocsp_staple = false;
-            self.peer_ocsp_response = None;
         }
 
         // ALPN echo: at most one protocol, drawn from our offer.
@@ -2581,10 +2113,8 @@ impl ClientConnection12 {
             // default). Without EMS the master secret is not bound to
             // the handshake transcript, opening the triple-handshake
             // family of cross-protocol attacks (TLS-3 audit finding).
-            // A renegotiation requires it whatever the setting (RFC 7627
-            // §6.2 / `renegotiation_eligible`).
-            if (self.config.require_ems || self.reneg.active) && self.ems_offered {
-                return Err(Error::HandshakeFailure);
+            if self.config.require_ems && self.ems_offered {
+                return Err(Error::ExtendedMasterSecretRequired);
             }
         }
 
@@ -2624,9 +2154,6 @@ impl ClientConnection12 {
             let sr = sh.random;
             self.master = Some(stored.master_secret);
             self.resumed = true;
-            // No Certificate on this path: the identity a renegotiation
-            // will be held to is the one the stored session remembers.
-            self.resumed_leaf_pin = stored.server_leaf_sha256;
 
             if let Some(kl) = self.config.key_log.as_ref() {
                 kl.log("CLIENT_RANDOM", &cr, &stored.master_secret);
@@ -2693,7 +2220,7 @@ impl ClientConnection12 {
                 // with no reference time and silently skip every notBefore /
                 // notAfter check. Fail closed instead.
 
-                let key = verify_chain_with_crls(
+                let key = verify_chain_with_crls_verified(
                     &self.config.roots,
                     &self.config.crls,
                     &chain,
@@ -2701,7 +2228,8 @@ impl ClientConnection12 {
                     &self.config.signature_policy,
                 )?;
                 verify_hostname(&leaf, &self.server_name)?;
-                key
+                self.leaf_issuer = Some(key.leaf_issuer);
+                key.leaf_key
             } else {
                 crate::tls::pki::cert_key(&leaf, &self.config.signature_policy)
                     .map_err(|_| Error::BadCertificate)?
@@ -2716,27 +2244,18 @@ impl ClientConnection12 {
             (chain, key)
         };
 
-        // Legacy: every supported legacy CBC suite is RSA-authenticated. The
-        // next message is ServerKeyExchange (ECDHE) or ServerHelloDone (static
-        // RSA, no SKE).
-
         // The leaf's key family must match the suite's signature half.
         let suite = self.suite.expect("suite set in on_server_hello");
         if !key_matches_sig_kind(&leaf_key, suite.sig_kind) {
             return Err(Error::HandshakeFailure);
         }
-        // A renegotiation must not switch the server's identity (RFC 7627
-        // §6.2's application-level triple-handshake defence) unless the
-        // policy allows it.
-        // A server is never anonymous: with no leaf (or, for a resumed
-        // session, stored pin) on record for the replaced session there
-        // is nothing to compare, and the check fails closed (see
-        // `renegotiation_eligible`).
-        self.reneg.check_peer_leaf(
-            &self.config.renegotiation,
-            chain.first().map(Vec::as_slice),
-            false,
-        )?;
+
+        if let AnyPublicKey::Ecdsa(key) = &leaf_key {
+            check_signing_curve(
+                key.named_curve().ok_or(Error::UnsupportedKeyType)?,
+                &self.offered_groups,
+            )?;
+        }
 
         self.cert_chain = chain;
         self.leaf_key = Some(leaf_key);
@@ -2752,20 +2271,7 @@ impl ClientConnection12 {
         Ok(())
     }
 
-    /// Test-only: corrupts the `client_verify_data` the next renegotiation
-    /// binds to, as a man in the middle splicing two connections would see
-    /// it.
-    #[cfg(test)]
-    pub(super) fn test_corrupt_renegotiation_binding(&mut self) {
-        if let Some(b) = self.reneg.client_verify_data.first_mut() {
-            *b ^= 1;
-        }
-    }
-
-    /// Test-only: encrypt and emit an attacker-shaped record (any content
-    /// type, any payload) under the client's outbound crypter, bypassing
-    /// the state machine - a hostile client's hand-rolled handshake
-    /// messages, or application data sent mid-renegotiation.
+    /// Test-only: emits any record under the client's write keys.
     #[cfg(test)]
     pub(super) fn test_emit_encrypted(
         &mut self,
@@ -2775,11 +2281,7 @@ impl ClientConnection12 {
         self.emit_encrypted(ct, payload)
     }
 
-    /// RFC 6066 §8: a `CertificateStatus` carries the server's stapled OCSP
-    /// response. We capture the bytes for caller inspection and defer
-    /// signature/freshness validation against the chain to a higher layer
-    /// (the OCSP response is only meaningful relative to an issuer cert,
-    /// which the caller already validated as part of the chain).
+    /// Verify the staple against the issuer retained from path validation.
     fn on_certificate_status(
         &mut self,
         msg_type: u8,
@@ -2821,9 +2323,9 @@ impl ClientConnection12 {
             // Same no_std guard as the chain check: a staple checked with no
             // reference time has no thisUpdate / nextUpdate window at all.
 
-            crate::tls::pki::check_stapled_ocsp(
+            crate::tls::pki::check_stapled_ocsp_for_issuer(
                 &self.config.roots,
-                &self.cert_chain,
+                &self.leaf_issuer.take().ok_or(Error::BadCertificate)?,
                 &leaf,
                 &ocsp,
                 &self.config.signature_policy,
@@ -3011,9 +2513,6 @@ impl ClientConnection12 {
         // verify_data is over `Hash(CH..client_Finished)`.
         self.transcript.update(&finished);
         self.emit_encrypted(ContentType::Handshake, &finished)?;
-        // RFC 5746 §3.1: kept for the next renegotiation's binding (the
-        // server's half is recorded once its Finished verifies).
-        self.reneg.client_verify_data = verify_data.to_vec();
 
         self.state = State::WaitServerFinished;
         Ok(())
@@ -3116,35 +2615,13 @@ impl ClientConnection12 {
         // Settled on the CertificateRequest; a `Certificate` was only
         // presented (and this called) when it is `Some`.
         let scheme = self.client_cert_scheme.ok_or(Error::InappropriateState)?;
-        let signature: Vec<u8> = match cc.key() {
-            // No RNG in the client state machine: the PSS salt is derived
-            // from the key and the signed bytes (see
-            // `sign_rsa_pss_deterministic`).
-            // An `rsaEncryption` key may have settled on PKCS#1 v1.5 (a
-            // server listing no RSA-PSS scheme); an `id-RSASSA-PSS` one
-            // never does.
-            ClientKey::Rsa(k) => {
-                crate::tls::crypto::sign::sign_rsa_tls12_deterministic(k, scheme, &to_sign)?
-            }
-            ClientKey::RsaPss(k, _) => {
-                crate::tls::crypto::sign::sign_rsa_pss_deterministic(k, scheme, &to_sign)?
-            }
-            ClientKey::Ecdsa(k) => {
-                let sig = match k.curve() {
-                    CurveId::P384 => k.sign::<Sha384>(&to_sign),
-                    CurveId::P521 => k.sign::<Sha512>(&to_sign),
-                    _ => k.sign::<Sha256>(&to_sign),
-                }
-                .map_err(|_| Error::HandshakeFailure)?;
-                sig.to_der(k.curve())
-            }
-            // Raw R‖S (64 / 114 bytes); Ed448 under the empty context.
-            ClientKey::Ed25519(k) => k.sign(&to_sign).to_bytes().to_vec(),
-            // ML-DSA has no TLS 1.2 scheme (`suitable_client_cert_scheme`
-            // refused the identity); classic TLS 1.2 client-cert external
-            // signing is out of scope.
-            ClientKey::External { .. } => return Err(Error::HandshakeFailure),
-        };
+        let signature = crate::tls::crypto::sign::sign_client_certificate_verify(
+            cc.key(),
+            scheme,
+            &to_sign,
+            self.signing_seed.take(),
+            ProtocolVersion::TLSv1_2,
+        )?;
         let mut msg = alloc::vec![hs_type::CERTIFICATE_VERIFY];
         with_len_u24(&mut msg, |b| {
             b.extend_from_slice(&scheme.0.to_be_bytes());
@@ -3178,7 +2655,7 @@ impl ClientConnection12 {
             // could not encode. Like the TLS 1.3 client, keep only tickets up
             // to `MAX_SESSION_TICKET_LEN`; the handshake itself is unaffected.
             if !nst.ticket.is_empty() && nst.ticket.len() <= super::client::MAX_SESSION_TICKET_LEN {
-                self.received_ticket = Some(nst.ticket);
+                self.received_ticket = system_now().map(|time| (nst.ticket, time));
                 self.received_ticket_lifetime = nst.lifetime;
             }
             self.transcript.update(raw);
@@ -3190,10 +2667,6 @@ impl ClientConnection12 {
         if body.len() != 12 {
             return Err(Error::Decode);
         }
-        // RFC 5246 §7.4.9: the server's Finished must arrive under the new
-        // cipher spec - i.e. after its ChangeCipherSpec installed our read
-        // crypter. A plaintext Finished is not a handshake we can complete,
-        // nor (on a renegotiation) one protected under the old keys.
         if self.server_crypter.is_none() || !self.ccs_received {
             return Err(Error::UnexpectedMessage);
         }
@@ -3236,9 +2709,7 @@ impl ClientConnection12 {
             let finished = build_finished(&verify_data);
             self.transcript.update(&finished);
             self.emit_encrypted(ContentType::Handshake, &finished)?;
-            self.reneg.client_verify_data = verify_data.to_vec();
         }
-        self.reneg.server_verify_data = body.to_vec();
 
         // The local copy of the master secret derived above is no longer
         // needed; the canonical copy in `self.master` is scrubbed on drop.
@@ -3249,13 +2720,6 @@ impl ClientConnection12 {
         self.ccs_window_open = false;
         self.state = State::Connected;
         self.handshake_completed = true;
-        if self.reneg.active {
-            // The server's Finished verified: commit the new session (the
-            // replaced one is dropped, its master secret wiped).
-            self.replaced = None;
-            self.reneg.completed = self.reneg.completed.saturating_add(1);
-            self.end_renegotiation()?;
-        }
         Ok(())
     }
 
@@ -3310,7 +2774,7 @@ enum Incoming {
 }
 
 fn parse_alert(body: &[u8]) -> Result<Incoming, Error> {
-    if body.len() != 2 {
+    if body.len() != 2 || !matches!(body[0], 1 | 2) {
         return Err(Error::Decode);
     }
     Ok(Incoming::Alert(Alert {
@@ -3329,6 +2793,9 @@ pub(crate) fn parse_certificate_list_12(body: &[u8]) -> Result<Vec<Vec<u8>>, Err
     let mut entries = ReadCursor::new(list);
     let mut certs = Vec::new();
     while !entries.is_empty() {
+        if certs.len() >= crate::tls::pki::MAX_CERTIFICATE_ENTRIES {
+            return Err(Error::PathLimit);
+        }
         let cert = entries.vec_u24()?.to_vec();
         if cert.is_empty() {
             return Err(Error::BadCertificate);
@@ -3361,7 +2828,8 @@ fn alert_for(error: &Error) -> AlertDescription {
             AlertDescription::IllegalParameter
         }
         Error::RecordOverflow => AlertDescription::RecordOverflow,
-        Error::TooManyRecords => AlertDescription::InternalError,
+        Error::UnsupportedExtension => AlertDescription::UnsupportedExtension,
+        Error::TooManyRecords | Error::PlaintextBufferFull => AlertDescription::InternalError,
         Error::NoApplicationProtocol => AlertDescription::NoApplicationProtocol,
         Error::DecryptError => AlertDescription::DecryptError,
         Error::CertificateRequired => AlertDescription::CertificateRequired,
@@ -3632,7 +3100,7 @@ mod tests {
         c.read_tls(&sh);
         assert!(matches!(
             c.process_new_packets(),
-            Err(Error::HandshakeFailure)
+            Err(Error::ExtendedMasterSecretRequired)
         ));
     }
 
@@ -3659,7 +3127,10 @@ mod tests {
         // non-EMS error - but NOT HandshakeFailure on the EMS path.
         let r = c.process_new_packets();
         assert!(
-            !matches!(r, Err(Error::HandshakeFailure)),
+            !matches!(
+                r,
+                Err(Error::ExtendedMasterSecretRequired | Error::HandshakeFailure)
+            ),
             "EMS opt-out should not trigger HandshakeFailure, got {:?}",
             r
         );
@@ -3915,6 +3386,7 @@ mod tests {
         let _ = c.write_tls();
         // Move the engine to where the server's Finished is expected.
         c.state = State::WaitServerFinished;
+        c.ems_negotiated = true;
         c.suite = lookup_suite_12(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
         c.master = Some([0u8; 48]);
         c.transcript.set_alg(c.suite.expect("suite set").hash);
@@ -3955,6 +3427,7 @@ mod tests {
         .unwrap();
         let _ = c.write_tls();
         c.state = State::WaitServerFinished;
+        c.ems_negotiated = true;
         c.suite = lookup_suite_12(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
         c.master = Some([0u8; 48]);
         c.transcript.set_alg(c.suite.expect("suite set").hash);
@@ -4047,12 +3520,11 @@ mod tests {
             master_secret: [0x42; 48],
             cipher_suite: suite.0,
             alpn: None,
-            received_at: None,
+            received_at: super::system_now(),
             ems_used: true,
             server_name: String::from("example.com"),
             verify_certificates: true,
             lifetime_seconds: 0,
-            server_leaf_sha256: None,
         }
     }
 
@@ -4107,9 +3579,9 @@ mod tests {
         // At the bound it is still usable.
         let mut s = stored_session(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
         s.ticket = alloc::vec![0x41; super::super::client::MAX_SESSION_TICKET_LEN];
-        assert!(s.usable_for("example.com", true, None));
+        assert!(s.usable_for("example.com", true, super::system_now()));
         s.ticket.push(0x41);
-        assert!(!s.usable_for("example.com", true, None));
+        assert!(!s.usable_for("example.com", true, super::system_now()));
     }
 
     /// A NewSessionTicket larger than the client will ever re-present is
@@ -4127,6 +3599,7 @@ mod tests {
         .unwrap();
         let _ = c.write_tls();
         c.state = State::WaitServerFinished;
+        c.ems_negotiated = true;
         c.suite = lookup_suite_12(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
         c.master = Some([0u8; 48]);
         c.transcript.set_alg(c.suite.expect("suite set").hash);
@@ -4189,7 +3662,7 @@ mod tests {
     #[test]
     fn client12_session_scoping() {
         let suite = CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256;
-        let issued = Time::utc(2030, 1, 1, 0, 0, 0);
+        let issued = Time::from_unix(super::system_now().unwrap().to_unix() - 3600);
         let offered = |session: StoredSession12, name: &str, now: Time| {
             let mut rng = HmacDrbg::<Sha256>::new(b"c12-scope", b"nonce", &[]);
             let cfg = ClientConfig12::new(RootCertStore::new())
@@ -4217,7 +3690,12 @@ mod tests {
             "EXAMPLE.com",
             hour_later.clone()
         ));
-        // No lifetime hint: no client-side expiry.
+        // A zero hint still has the local one-day ceiling.
+        let no_hint = session(true, 0);
+        for time in [issued.to_unix() - 1, issued.to_unix() + 86400] {
+            assert!(!no_hint.usable_for("example.com", true, Some(Time::from_unix(time))));
+        }
+        assert!(!no_hint.usable_for("example.com", true, None));
         assert!(offered(session(true, 0), "example.com", hour_later.clone()));
         assert!(!offered(
             session(true, 7200),

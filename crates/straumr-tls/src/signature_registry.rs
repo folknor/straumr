@@ -490,6 +490,17 @@ mod policy {
     }
 
     impl SignaturePolicy {
+        pub(crate) fn advertises(&self, scheme: u16, certificate: bool) -> bool {
+            super::ALGORITHMS.iter().any(|a| {
+                // The X.509-only PKCS#1 SHA-512 entry has no handshake
+                // dispatch code. RFC 8446 §4.2.3 assigns 0x0601 for chains.
+                if certificate && scheme == 0x0601 && a.id() == "rsa-pkcs1-sha512" {
+                    return self.chain_sha512_rsa || self.permits(*a, &[]);
+                }
+                a.tls_schemes().contains(&scheme) && self.permits(*a, &[])
+            })
+        }
+
         pub(crate) fn permits_certificate(
             &self,
             algo: &dyn SignatureAlgorithm,

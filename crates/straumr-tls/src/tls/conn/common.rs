@@ -9,8 +9,7 @@
 //! messages and emitting handshake messages.
 
 use super::super::codec::{
-    MAX_PLAINTEXT_FRAGMENT, ParsedRecord, fragments, is_legal_record_version, read_record,
-    write_record,
+    MAX_PLAINTEXT_FRAGMENT, ParsedRecord, fragments, read_record, write_record,
 };
 use super::super::crypto::{AEAD_TAG_LEN, RecordCrypter, Transcript};
 use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
@@ -28,6 +27,45 @@ use alloc::vec::Vec;
 /// keyshare blob) with margin to spare, and is far below what an oversized
 /// handshake message could justify.
 pub(crate) const MAX_HANDSHAKE_REASSEMBLY: usize = 128 * 1024;
+
+/// Bound consecutive empty records separately from the bytes awaiting
+/// collection by the application. Reading must not reset the empty count.
+#[derive(Default)]
+pub(super) struct ReceiveBudget {
+    empty: u8,
+    quiet: u16,
+}
+
+impl ReceiveBudget {
+    // Count messages, not fragments, so a fragmented certificate counts once.
+    pub(super) fn control(&mut self) -> Result<(), Error> {
+        if self.quiet >= 1024 {
+            return Err(Error::PeerMisbehaved);
+        }
+        self.quiet += 1;
+        Ok(())
+    }
+    pub(super) fn handshake_fragment(&mut self) {
+        self.empty = 0;
+    }
+
+    pub(super) fn account(&mut self, pending: usize, incoming: usize) -> Result<(), Error> {
+        if incoming == 0 {
+            self.control()?;
+            if self.empty >= 32 {
+                return Err(Error::PeerMisbehaved);
+            }
+            self.empty += 1;
+        } else {
+            self.empty = 0;
+            self.quiet = 0;
+        }
+        if pending.saturating_add(incoming) > 4 * 1024 * 1024 {
+            return Err(Error::PlaintextBufferFull);
+        }
+        Ok(())
+    }
+}
 
 /// The `server_name` extension's host name for a connection to
 /// `server_name`, or `None` when the ClientHello must omit the extension.
@@ -66,6 +104,7 @@ pub(crate) struct ConnectionCore {
     hs_pending: Vec<u8>,
     /// Decrypted application data awaiting the application.
     app_in: Vec<u8>,
+    pub(super) budget: ReceiveBudget,
     /// Decrypted 0-RTT early data awaiting the application, kept strictly
     /// separate from `app_in`: early data is replayable by an active
     /// attacker (RFC 8446 §8 / appendix E.5), so applications must be able
@@ -139,6 +178,7 @@ impl ConnectionCore {
             outbuf: Vec::new(),
             hs_pending: Vec::new(),
             app_in: Vec::new(),
+            budget: ReceiveBudget::default(),
             early_in: Vec::new(),
             early_data_routing: false,
             read: None,
@@ -228,7 +268,9 @@ impl ConnectionCore {
     /// `key_update_reply_pending`). Idempotent: any number of requests
     /// before the reply goes out are answered by that one reply.
     pub(crate) fn defer_key_update_reply(&mut self) {
-        self.key_update_reply_pending = true;
+        // A half-closed sender has no next application record. Accept
+        // the peer's new read epoch without reopening the write side.
+        self.key_update_reply_pending = !self.sent_close_notify;
     }
 
     /// Takes the pending `KeyUpdate` reply obligation, if any. The engine
@@ -332,14 +374,20 @@ impl ConnectionCore {
     /// handshake key). Letting them through would process them as if they
     /// had been protected under the new key. Refuse instead.
     pub(crate) fn set_read(&mut self, crypter: RecordCrypter) -> Result<(), Error> {
-        if !self.hs_pending.is_empty() {
-            return Err(Error::UnexpectedMessage);
-        }
+        self.require_handshake_boundary()?;
         self.read = Some(crypter);
         Ok(())
     }
 
-    /// Installs the outbound (write) record-protection keys.
+    /// A message immediately preceding a key change ends its record.
+    pub(super) fn require_handshake_boundary(&self) -> Result<(), Error> {
+        if self.hs_pending.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::UnexpectedMessage)
+        }
+    }
+
     pub(crate) fn set_write(&mut self, crypter: RecordCrypter) {
         self.write = Some(crypter);
     }
@@ -388,38 +436,6 @@ impl ConnectionCore {
     pub(crate) fn emit_handshake(&mut self, message: Vec<u8>) {
         self.transcript.update(&message);
         self.emit_record(ContentType::Handshake, &message);
-    }
-
-    /// QUIC mode (RFC 9001): updates the transcript with the bytes that would
-    /// otherwise be passed to [`Self::emit_handshake`], but does NOT emit a
-    /// record. The QUIC layer carries the message in CRYPTO frames instead;
-    /// the engine only needs the transcript fed for `Finished` MAC agreement.
-    // Used by the QUIC engine path (engines call this in `EngineMode::Quic`);
-    // unreferenced in TLS / DTLS builds today.
-    #[allow(dead_code)]
-    pub(crate) fn transcript_only(&mut self, message: &[u8]) {
-        self.transcript.update(message);
-    }
-
-    /// QUIC mode: feed reassembled CRYPTO-frame handshake bytes into the
-    /// engine's inbound handshake-message reassembly buffer.
-    ///
-    /// In QUIC mode the record path is bypassed entirely - the QUIC layer
-    /// hands the engine raw handshake bytes (already decrypted and
-    /// reassembled across packets) and the engine pops complete handshake
-    /// messages from `hs_pending` exactly the same way it would after a
-    /// record-layer decrypt in TLS mode.
-    // Used by the QUIC engine path (engines call this in `EngineMode::Quic`);
-    // unreferenced in TLS / DTLS builds today.
-    #[allow(dead_code)]
-    pub(crate) fn quic_feed_handshake(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        self.append_handshake_bytes(bytes)
-    }
-
-    /// Whether handshake bytes are buffered that do not yet form a complete
-    /// message (after a drain, everything left in `hs_pending` is partial).
-    pub(crate) fn has_pending_handshake_bytes(&self) -> bool {
-        !self.hs_pending.is_empty()
     }
 
     /// Appends handshake-message bytes to the reassembly buffer, enforcing
@@ -479,6 +495,9 @@ impl ConnectionCore {
 
     /// Sends a fatal alert.
     pub(crate) fn send_alert(&mut self, description: AlertDescription) {
+        if self.sent_close_notify {
+            return;
+        }
         let body = [2, description.as_u8()]; // level = fatal
         self.emit_record(ContentType::Alert, &body);
     }
@@ -576,20 +595,15 @@ impl ConnectionCore {
 
             let Some(ParsedRecord {
                 content_type,
-                version,
+                version: _,
                 fragment,
                 len,
             }) = read_record(&self.inbuf[self.in_off..])?
             else {
                 return Ok(None);
             };
-            // RFC 8446 §5.1: every record header carries `legacy_version`
-            // 0x0303, but for compatibility with peers that emit 0x0301 on the
-            // initial ClientHello we accept 0x0301..=0x0303. Anything else is
-            // an SSL 3.0 / unknown downgrade attempt.
-            if !is_legal_record_version(version) {
-                return Err(Error::UnsupportedVersion);
-            }
+            // RFC 8446 §§5.1-5.2: ignore legacy_record_version for
+            // negotiation but authenticate the exact received header.
             // RFC 8446 §5.1: a TLSPlaintext fragment is capped at 2^14 bytes
             // (only protected TLSCiphertext records get the extra 256 bytes
             // of AEAD expansion, checked after decryption). Anything longer
@@ -623,7 +637,9 @@ impl ConnectionCore {
             // place. `inbuf` is moved out for the call so the record can be
             // borrowed mutably alongside `self`; nothing below reads it.
             let mut inbuf = core::mem::take(&mut self.inbuf);
-            let r = self.process_record(content_type, &mut inbuf[frag_start..frag_end]);
+            let mut header = [0; 5];
+            header.copy_from_slice(&inbuf[frag_start - 5..frag_start]);
+            let r = self.process_record(content_type, &header, &mut inbuf[frag_start..frag_end]);
             self.inbuf = inbuf;
             if self.in_off == self.inbuf.len() {
                 self.inbuf.clear();
@@ -640,6 +656,7 @@ impl ConnectionCore {
     fn process_record(
         &mut self,
         content_type: ContentType,
+        header: &[u8; 5],
         fragment: &mut [u8],
     ) -> Result<Option<Incoming>, Error> {
         match content_type {
@@ -647,13 +664,19 @@ impl ConnectionCore {
                 // RFC 8446 §5: must be exactly `[0x01]`, and only inside
                 // the middlebox-compat window. Reject anything else as
                 // `unexpected_message`.
+                self.budget.control()?;
                 if !self.ccs_window_open || *fragment != [0x01] {
                     return Err(Error::UnexpectedMessage);
                 }
                 return Ok(None);
             }
             ContentType::ApplicationData if self.read.is_some() => {
-                match self.decrypt(fragment) {
+                match self
+                    .read
+                    .as_mut()
+                    .ok_or(Error::InappropriateState)?
+                    .decrypt_in_place(header, fragment)
+                {
                     Ok((inner_ct, end)) => {
                         // A record that deprotects ends the RFC 8446
                         // §4.2.10 skip window: we have reached the
@@ -739,19 +762,6 @@ impl ConnectionCore {
         Ok(None)
     }
 
-    /// Decrypts a protected record in place into `(inner content type,
-    /// content length)`; the content is `fragment[..len]`.
-    fn decrypt(&mut self, fragment: &mut [u8]) -> Result<(ContentType, usize), Error> {
-        // The AAD is the wire header of the ciphertext record.
-        let mut header = [0u8; 5];
-        header[0] = ContentType::ApplicationData.as_u8();
-        header[1] = 0x03;
-        header[2] = 0x03;
-        header[3..5].copy_from_slice(&(fragment.len() as u16).to_be_bytes());
-        let crypter = self.read.as_mut().expect("read keys present");
-        crypter.decrypt_in_place(&header, fragment)
-    }
-
     /// Routes the plaintext recovered from a protected record. RFC 8446 §5.4
     /// forbids zero-length inner `Handshake` and `Alert` records (only empty
     /// `ApplicationData` is permitted, as a traffic-analysis countermeasure).
@@ -773,11 +783,14 @@ impl ConnectionCore {
                 if content.is_empty() {
                     return Err(Error::UnexpectedMessage);
                 }
+                self.budget.handshake_fragment();
                 self.append_handshake_bytes(content)?;
                 Ok(None)
             }
             ContentType::ApplicationData => {
                 let plaintext_len = content.len();
+                self.budget
+                    .account(self.app_in.len() + self.early_in.len(), plaintext_len)?;
                 if self.early_data_routing {
                     // Replayable 0-RTT bytes: quarantine away from `app_in`
                     // so `take_received` never mixes them with 1-RTT data.
@@ -843,28 +856,19 @@ pub(crate) struct CertificateRequest13 {
 /// `compress_certificate` is [`Error::IllegalParameter`]. Other extensions
 /// (`certificate_authorities`, `oid_filters`, ...) are advisory and skipped.
 pub(crate) fn parse_certificate_request_13(body: &[u8]) -> Result<CertificateRequest13, Error> {
-    use super::super::codec::{ExtensionType, MAX_EXTENSIONS, ReadCursor, extension as ext};
+    use super::super::codec::{ExtensionType, ReadCursor, extension as ext};
     let mut c = ReadCursor::new(body);
     if !c.vec_u8()?.is_empty() {
         return Err(Error::IllegalParameter);
     }
     let exts = c.vec_u16()?;
     c.expect_empty()?;
-    let mut ec = ReadCursor::new(exts);
     let mut sig_algs = None;
-    let mut count = 0usize;
-    while !ec.is_empty() {
-        let ty = ec.u16()?;
-        let ext_body = ec.vec_u16()?;
-        count += 1;
-        if count > MAX_EXTENSIONS {
-            return Err(Error::Decode);
-        }
-        if ty == ExtensionType::SIGNATURE_ALGORITHMS.0 {
-            if sig_algs.is_some() {
-                return Err(Error::IllegalParameter);
-            }
-            sig_algs = Some(ext::parse_signature_algorithms(ext_body)?);
+    for (ty, body) in crate::tls::codec::parse_extensions(exts)? {
+        if ty == ExtensionType::SIGNATURE_ALGORITHMS {
+            sig_algs = Some(ext::parse_signature_algorithms(&body)?);
+        } else if ty == ExtensionType::SIGNATURE_ALGORITHMS_CERT {
+            ext::parse_signature_algorithms(&body)?;
         }
     }
     Ok(CertificateRequest13 {
@@ -955,7 +959,29 @@ pub(crate) fn run_certificate_verifier(
 mod tests {
     use super::*;
 
-    /// `quic_feed_handshake` (and the record path it shares with) caps the
+    /// RFC 8446 sections 5.1 and 5.2: the legacy record version does not affect
+    /// negotiation, but the received header is the additional data.
+    #[test]
+    fn legacy_record_version_is_ignored_but_authenticated() {
+        use crate::tls::crypto::{AeadAlg, HashAlg, Secret};
+        let mut core = ConnectionCore::new();
+        core.read_tls(&[22, 3, 0, 0, 4, 1, 0, 0, 0]);
+        assert!(matches!(
+            core.next_message(),
+            Ok(Some(Incoming::Handshake(_)))
+        ));
+        let secret = Secret::new(&[7; 32]);
+        let crypter = || RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, 16, &secret);
+        core.set_read(crypter()).unwrap();
+        let mut wire = crypter()
+            .encrypt(ContentType::ApplicationData, b"test")
+            .unwrap();
+        wire[2] = 1;
+        core.read_tls(&wire);
+        assert!(matches!(core.next_message(), Err(Error::BadRecordMac)));
+    }
+
+    /// `append_handshake_bytes` (and the record path it shares with) caps the
     /// reassembly buffer at `MAX_HANDSHAKE_REASSEMBLY`. A peer dripping
     /// fragments without ever completing a message can't grow it past that
     /// ceiling - the bounded extend returns `RecordOverflow`.
@@ -966,11 +992,11 @@ mod tests {
         let chunk = alloc::vec![0u8; 16 * 1024];
         let chunks_to_fill = MAX_HANDSHAKE_REASSEMBLY / chunk.len();
         for _ in 0..chunks_to_fill {
-            core.quic_feed_handshake(&chunk).unwrap();
+            core.append_handshake_bytes(&chunk).unwrap();
         }
         // One more chunk pushes us past the cap → RecordOverflow.
         assert!(matches!(
-            core.quic_feed_handshake(&chunk),
+            core.append_handshake_bytes(&chunk),
             Err(Error::RecordOverflow)
         ));
     }
@@ -1345,7 +1371,7 @@ mod tests {
         let mut core = ConnectionCore::new();
         let too_big = alloc::vec![0u8; MAX_HANDSHAKE_REASSEMBLY + 1];
         assert!(matches!(
-            core.quic_feed_handshake(&too_big),
+            core.append_handshake_bytes(&too_big),
             Err(Error::RecordOverflow)
         ));
     }

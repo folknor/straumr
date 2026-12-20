@@ -35,6 +35,11 @@ does this automatically and returns `UnexpectedEof`. Call `close()` explicitly
 before dropping the stream to send the alert. A failed write invalidates
 the stream.
 
+With the `tokio` feature, `TlsStream::new_async(transport, connection).await?`
+does the same for either role over a Tokio transport, and the stream
+implements `AsyncRead` and `AsyncWrite`. See [HANDSHAKE.md](HANDSHAKE.md) for
+STARTTLS, receive limits and TLS 1.2 peers without Extended Master Secret.
+
 Enable `ureq` and chain `TlsConnector::default()` after your underlying
 transport. Use `TlsConnector::with_roots(store)` to supply the entire trust
 store. Both connectors and core builders offer

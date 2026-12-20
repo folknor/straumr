@@ -11,6 +11,12 @@ pub(crate) enum RecordProtection {
 }
 
 impl RecordProtection {
+    pub(crate) fn check_application_capacity(&self, count: usize) -> Result<(), Error> {
+        match self {
+            Self::Aead(c) => c.check_application_capacity(count),
+        }
+    }
+
     /// Encrypts `payload` (already at most one plaintext fragment) as a
     /// complete record appended to `out`. `version` is the negotiated
     /// protocol version for the record header.

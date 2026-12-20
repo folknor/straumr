@@ -1,0 +1,77 @@
+# Handshake and record layer
+
+## Connecting
+
+Use `Connection::client` or `Connection::server` with the same configuration
+for either driver. With the optional `tokio` feature, upgrade an existing
+`AsyncRead + AsyncWrite + Unpin` transport with
+`TlsStream::new_async(transport, connection).await?`. For STARTTLS, finish
+the cleartext exchange first. Pass through any buffered TLS bytes in order.
+Apply the application deadline to the entire upgrade. If the upgrade fails
+or is cancelled, discard the transport. An external signer that needs a
+readiness descriptor requires a caller-driven `Connection::drive` loop.
+
+Use `AsyncWriteExt::flush` before waiting for a response and
+`AsyncWriteExt::shutdown` for orderly closure. The blocking equivalents
+are `Write::flush` and `TlsStream::close`. The drivers treat transport EOF
+without close_notify as truncation. TLS 1.3 allows the two write sides to
+close independently. The blocking reader replies automatically on EOF.
+
+## Extended Master Secret
+
+Both roles require EMS by default in TLS 1.2. A missing extension gives
+`Error::ExtendedMasterSecretRequired`. For a known legacy peer only, set
+`require_extended_master_secret(false)` on its `ConfigBuilder` or ureq
+`TlsConnector`. The client still sends the extension. There is no automatic
+retry. Certificate checks and the version range remain independent.
+
+Use `Connection::extended_master_secret()` after the handshake. A result
+of `Some(false)` means the master secret lacks the transcript binding
+provided by [RFC 7627](https://www.rfc-editor.org/rfc/rfc7627.html#section-5).
+Only full handshakes are allowed in that mode. Neither endpoint can use
+tickets or export keying material. Protocols relying on channel binding
+should keep the default. TLS 1.3 and incomplete handshakes return `None`.
+
+The engines support initial secure renegotiation signalling for TLS 1.2.
+They decline renegotiation. Established server handover requires format
+v2 on both processes. Drain v1 connections before a rolling upgrade.
+
+## Limits
+
+* Drain `Connection::pop` and `recv` regularly. A failed `feed` is terminal.
+  A prefix may already have been accepted. Never retry the same bytes.
+* The version selector retains up to 64 KiB while undecided. Handshake
+  reassembly is bounded at 128 KiB and a chain at 64 certificates within
+  that byte budget. At most 4 MiB of plaintext may await collection.
+* The receiver permits 32 consecutive empty application records. A separate
+  1,024-event budget covers empty records and selected control traffic
+  between nonempty application records. These are local resource limits.
+* Ticket age uses the live clock even with an explicit certificate validation
+  time. Original authentication expires after one day for TLS 1.2 and seven
+  days for TLS 1.3 at the latest. Renewal preserves that time and the
+  original chain and OCSP staple. The client rechecks the evidence before
+  offering a verified session. Client credentials disable client tickets.
+  A server requesting client authentication disables its ticket key.
+
+## Conformance evidence
+
+All source paths below are relative to `src/tls`. The checks cover the
+implemented ECDHE and TLS 1.3 profile. The table identifies executable
+examples and the code responsible for each rule.
+
+| Requirement | Implementation | Regression examples |
+| --- | --- | --- |
+| [TLS 1.3 negotiation](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.1), retry, PSK identity order and transcript | `conn/client.rs`, `conn/server.rs`, `codec/extension.rs` | `retry_keeps_unknown_extensions_and_psk_order`, `empty_retry_cookie_is_not_a_valid_change`, `psk_resumption_survives_hello_retry_request` |
+| TLS 1.3 key transitions, Finished, authentication and alerts | `conn/common.rs`, both role engines, `crypto/sign.rs` | `client_rejects_handshake_bytes_trailing_finished_across_key_change`, `finished_mismatch_is_decrypt_error`, `signature_lists_have_distinct_scopes` |
+| [Record layer](https://www.rfc-editor.org/rfc/rfc8446.html#section-5), fragmentation, nonce limits and closure | `crypto/aead.rs`, `crypto/aead12.rs`, `conn/common.rs`, `connection.rs` | `inner_plaintext_limit_includes_padding`, `per_aead_record_caps_and_the_closing_alert_exception`, `capacity_and_terminal_alert_slot`, `legacy_record_version_is_ignored_but_authenticated`, `receive_limits_and_progress`, `no_alert_follows_our_close_notify` |
+| [TLS 1.2 state transitions](https://www.rfc-editor.org/rfc/rfc5246.html#section-7.4), downgrade protection and EMS | `conn/client12.rs`, `conn/server12.rs`, `crypto/prf.rs` | `tls12_client_rejects_handshake_fragment_spanning_ccs`, `tls12_server_writes_downgrade_sentinel`, `tls12_no_ems_is_full_handshake_only` |
+| [ECC groups, signing keys and point formats](https://www.rfc-editor.org/rfc/rfc8422.html#section-5) | Both TLS 1.2 roles, `crypto/kex.rs` and `crypto/sign.rs` | `tls12_optional_ec_extensions_and_explicit_versions`, `tls12_group_policy_covers_exchange_and_signing_curve`, `shares_are_an_ordered_subset_of_supported_groups` |
+| Resumption and issuer continuity | `connection.rs`, `conn/ticket12.rs`, both client engines and `pki/ocsp.rs` | `pki_ticket_revalidates_original_chain`, `client12_session_scoping`, `tls12_ticket_expiry_uses_live_time_with_pinned_cert_time`, `stapled_ocsp_good` |
+
+Run `brokkr test -p straumr-tls openssl_` with an installed OpenSSL that
+supports X25519MLKEM768 and the EMS switch. The local peers exchange data
+in both directions. The suite tests cross compatible group and signing
+choices, check client certificates and resumption per suite, and force a
+retry on each TLS 1.3 suite. The TLS 1.2 PKCS#1 SHA-512 case expects refusal
+by the default client signature policy and successful server signing.
+Run `brokkr test -p straumr-tls tokio_starttls` for the one-byte duplex test.

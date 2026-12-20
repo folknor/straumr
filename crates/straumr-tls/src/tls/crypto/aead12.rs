@@ -229,6 +229,39 @@ impl RecordCrypter12 {
         nonce
     }
 
+    /// Reserve space for an entire application write before the first
+    /// fragment is emitted. A failed write cannot queue a partial prefix.
+    pub(crate) fn check_application_capacity(&self, count: usize) -> Result<(), Error> {
+        if count as u64 > self.max_records.saturating_sub(self.seq) {
+            return Err(Error::TooManyRecords);
+        }
+        Ok(())
+    }
+
+    fn check_write(&self, ct: ContentType, payload: &[u8]) -> Result<(), Error> {
+        // Reserve one slot at the GCM cap for a terminal alert. Sequence
+        // exhaustion overrides that exception for every cipher.
+        if self.seq == self.max_records
+            && self.seq != u64::MAX
+            && ct == ContentType::Alert
+            && matches!(payload, [1, 0] | [2, _])
+        {
+            return Ok(());
+        }
+        self.check_application_capacity(1)
+    }
+
+    fn check_read(&self, header: &[u8; 5]) -> Result<(), Error> {
+        // The local write policy does not specify the peer's send limit.
+        if self.seq == u64::MAX {
+            return Err(Error::TooManyRecords);
+        }
+        if header[1..3] != [3, 3] {
+            return Err(Error::UnsupportedVersion);
+        }
+        Ok(())
+    }
+
     /// Builds the 13-byte AAD: `seq_num(8) || content_type(1) || version(2)
     /// || plaintext_length(2)` per RFC 5246 §6.2.3.3.
     fn aad(seq: u64, content_type: ContentType, plaintext_len: u16) -> [u8; 13] {
@@ -355,16 +388,7 @@ impl RecordCrypter12 {
         if payload.len() > (1usize << 14) {
             return Err(Error::RecordOverflow);
         }
-        // The cap never blocks a closing alert: TLS 1.2 cannot rekey, so the
-        // only thing left to do at the limit is shut the connection down -
-        // and `close_notify` is exactly how that is signalled (a peer that
-        // never sees it must treat the stream as truncated). Two bytes of
-        // alert cost nothing against the AEAD's safety margin.
-        let closing_alert = content_type == ContentType::Alert && payload.len() == 2;
-        if self.seq >= self.max_records && !closing_alert {
-            return Err(Error::TooManyRecords);
-        }
-
+        self.check_write(content_type, payload)?;
         let aad = Self::aad(self.seq, content_type, payload.len() as u16);
         let out = self.seal(self.seq, &aad, payload);
         self.seq += 1;
@@ -386,11 +410,7 @@ impl RecordCrypter12 {
         if payload.len() > (1usize << 14) {
             return Err(Error::RecordOverflow);
         }
-        // See `encrypt`: the closing alert is let through at the cap.
-        let closing_alert = content_type == ContentType::Alert && payload.len() == 2;
-        if self.seq >= self.max_records && !closing_alert {
-            return Err(Error::TooManyRecords);
-        }
+        self.check_write(content_type, payload)?;
         let aad = Self::aad(self.seq, content_type, payload.len() as u16);
         let fragment_len = self.explicit_len() + payload.len() + TAG_LEN;
         out.reserve(5 + fragment_len);
@@ -419,14 +439,7 @@ impl RecordCrypter12 {
         fragment: &[u8],
     ) -> Result<(ContentType, Vec<u8>), Error> {
         let content_type = ContentType::from_u8(record_header[0]);
-        // Same exception as on the write side: the peer's closing alert must
-        // still be readable at the cap.
-        let closing_alert = content_type == ContentType::Alert
-            && fragment.len() == self.explicit_len() + 2 + TAG_LEN;
-        if self.seq >= self.max_records && !closing_alert {
-            return Err(Error::TooManyRecords);
-        }
-
+        self.check_read(record_header)?;
         let seq = self.seq;
         let buf = self.open(seq, fragment, |len| Self::aad(seq, content_type, len))?;
         self.seq += 1;
@@ -441,11 +454,7 @@ impl RecordCrypter12 {
         fragment: &mut [u8],
     ) -> Result<(ContentType, core::ops::Range<usize>), Error> {
         let content_type = ContentType::from_u8(record_header[0]);
-        let closing_alert = content_type == ContentType::Alert
-            && fragment.len() == self.explicit_len() + 2 + TAG_LEN;
-        if self.seq >= self.max_records && !closing_alert {
-            return Err(Error::TooManyRecords);
-        }
+        self.check_read(record_header)?;
         let seq = self.seq;
         let r = self.open_in_place(seq, fragment, |len| Self::aad(seq, content_type, len))?;
         self.seq += 1;
@@ -752,7 +761,7 @@ mod tests {
 
     /// The per-key record cap is the AEAD's own bound: 2^24.5 for AES-GCM,
     /// effectively unbounded for ChaCha20-Poly1305 (RFC 8446 §5.5). A closing
-    /// alert is always allowed past the cap so the connection can be shut
+    /// alert has a single reserved slot at the GCM cap so the connection can be shut
     /// down cleanly - TLS 1.2 cannot rekey.
     #[test]
     fn per_aead_record_caps_and_the_closing_alert_exception() {
@@ -792,6 +801,62 @@ mod tests {
                 .encrypt(ContentType::ApplicationData, &[0u8; 8])
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn capacity_and_terminal_alert_slot() {
+        let ct = ContentType::ApplicationData;
+        let alert = ContentType::Alert;
+        let (mut writer, mut reader) = pair(AeadAlg::Aes128Gcm, &[1; 16], &[0; 4]);
+        writer.set_seq(MAX_RECORDS_GCM - 1);
+        assert_eq!(
+            writer.check_application_capacity(2),
+            Err(Error::TooManyRecords)
+        );
+        writer.check_application_capacity(1).unwrap();
+        writer.encrypt(ct, b"last").unwrap();
+        assert_eq!(writer.encrypt(alert, &[1, 100]), Err(Error::TooManyRecords));
+        writer.encrypt(alert, &[2, 40]).unwrap();
+        assert_eq!(writer.encrypt(alert, &[1, 0]), Err(Error::TooManyRecords));
+
+        // A peer can use a different send policy. Its record still has to
+        // authenticate at exactly the expected sequence and record version.
+        let seq = MAX_RECORDS_GCM + 1;
+        let data = writer.seal(seq, &RecordCrypter12::aad(seq, ct, 1), b"x");
+        reader.set_seq(seq);
+        let mut wrong = header(ct, &data);
+        wrong[2] = 1;
+        assert_eq!(
+            reader.decrypt(&wrong, &data),
+            Err(Error::UnsupportedVersion)
+        );
+        assert_eq!(reader.decrypt(&header(ct, &data), &data).unwrap().1, b"x");
+
+        for ty in [
+            alert,
+            ct,
+            ContentType::Handshake,
+            ContentType::ChangeCipherSpec,
+        ] {
+            let (mut w, mut r) = pair(AeadAlg::ChaCha20Poly1305, &[7; 32], &[0; 12]);
+            w.set_seq(u64::MAX - 1);
+            r.set_seq(u64::MAX - 1);
+            let mut wire = Vec::new();
+            w.encrypt_into(ty, ProtocolVersion::TLSv1_2, &[1, 0], &mut wire)
+                .unwrap();
+            let h = header(ty, &wire[5..]);
+            r.decrypt_in_place(&h, &mut wire[5..]).unwrap();
+            let n = wire.len();
+            assert_eq!(
+                w.encrypt_into(ty, ProtocolVersion::TLSv1_2, &[1, 0], &mut wire),
+                Err(Error::TooManyRecords)
+            );
+            assert_eq!(wire.len(), n);
+            assert_eq!(
+                r.decrypt_in_place(&h, &mut wire[5..]),
+                Err(Error::TooManyRecords)
+            );
+        }
     }
 
     /// Decrypting a fragment shorter than `explicit_nonce + tag` returns

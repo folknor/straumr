@@ -8,7 +8,7 @@
 //! to the underlying primitive.
 
 use crate::ec::CurveId;
-use crate::hash::{Digest, Sha256, Sha384, Sha512};
+use crate::hash::{Sha256, Sha384, Sha512};
 use crate::rng::RngCore;
 use crate::rsa::BoxedRsaPrivateKey;
 use crate::signature_registry::{
@@ -18,6 +18,7 @@ use crate::tls::Error;
 use crate::tls::codec::SignatureScheme;
 use crate::tls::conn::{ClientKey, ServerKey};
 use crate::x509::{AnyPublicKey, Certificate, Error as X509Error, PssHash};
+use crate::zeroize::Zeroizing;
 use alloc::vec::Vec;
 
 /// The 64 `0x20` (space) octets that prefix the signed content (RFC 8446
@@ -191,44 +192,23 @@ pub(crate) fn sign_rsa_tls12<R: RngCore>(
     .map_err(|_| Error::HandshakeFailure)
 }
 
-/// [`sign_rsa_pss`] with a salt derived deterministically (HMAC-DRBG) from
-/// the key's public modulus and `content`, for the client engines, which
-/// thread no RNG through the handshake state machine. The salt is public -
-/// a verifier recovers it from the signature - so PSS's security does not
-/// rest on it being unpredictable; a message-bound derivation only makes two
-/// signatures of the same content identical, exactly as
-/// `x509::CertSigner::RsaPss` issues certificates.
-pub(crate) fn sign_rsa_pss_deterministic(
-    key: &BoxedRsaPrivateKey,
-    scheme: SignatureScheme,
-    content: &[u8],
-) -> Result<Vec<u8>, Error> {
-    let modulus = key.public_key().to_pkcs1_der();
-    let seed = Sha256::digest(&modulus);
-    let nonce = Sha256::digest(content);
-    let mut drbg = crate::rng::HmacDrbg::<Sha256>::new(
-        seed.as_ref(),
-        nonce.as_ref(),
-        b"purecrypto tls RSASSA-PSS salt",
-    );
-    sign_rsa_pss(key, scheme, content, &mut drbg)
-}
+/// The client borrows the configured entropy source only while creating
+/// the connection. Reserve signing entropy only for a local RSA identity.
+/// A version handoff transfers ownership and signing consumes it once.
+pub(crate) struct SigningSeed(Zeroizing<[u8; 32]>);
 
-/// [`sign_rsa_tls12`] for the (D)TLS 1.2 client engines, which thread no
-/// RNG through the handshake state machine: an RSA-PSS scheme takes the
-/// message-bound salt of [`sign_rsa_pss_deterministic`], a PKCS#1 v1.5 one
-/// needs none.
-pub(crate) fn sign_rsa_tls12_deterministic(
-    key: &BoxedRsaPrivateKey,
-    scheme: SignatureScheme,
-    content: &[u8],
-) -> Result<Vec<u8>, Error> {
-    if scheme.is_rsa_pkcs1() {
-        // Deterministic: the RNG argument is never drawn from.
-        let mut unused = crate::rng::HmacDrbg::<Sha256>::new(&[0; 32], &[], &[]);
-        return sign_rsa_tls12(key, scheme, content, &mut unused);
+impl SigningSeed {
+    pub(crate) fn reserve(
+        cert: Option<&crate::tls::conn::ClientCertConfig>,
+        rng: &mut impl RngCore,
+    ) -> Option<Self> {
+        if !matches!(cert?.key, ClientKey::Rsa(_) | ClientKey::RsaPss(..)) {
+            return None;
+        }
+        let mut seed = Zeroizing::new([0; 32]);
+        rng.fill_bytes(&mut seed[..]);
+        Some(Self(seed))
     }
-    sign_rsa_pss_deterministic(key, scheme, content)
 }
 
 /// What a leaf certificate's SPKI says about the RSA-PSS scheme family an
@@ -373,28 +353,28 @@ pub(crate) fn tls12_certificate_request_schemes(policy: &SignaturePolicy) -> Vec
 /// messages of (D)TLS 1.2 (RFC 5246 §7.4.8) - each primitive hashes its
 /// input itself.
 ///
-/// The client engines thread no RNG through the handshake, so RSA-PSS takes
-/// a salt derived from the key and the content
-/// ([`sign_rsa_pss_deterministic`]) and ML-DSA signs in its deterministic
-/// mode (FIPS 204 §5.2); both verify like their hedged counterparts. ECDSA
-/// hashes with the digest the curve's scheme names - SHA-384 / SHA-512 for
-/// the 384- and 512/521-bit curves, Brainpool (RFC 8734) included.
-///
-/// An [`ClientKey::External`] key never reaches this path - the engine
-/// suspends and the caller supplies the signature - and is
-/// [`Error::HandshakeFailure`] here.
+/// The caller selects a scheme allowed by the CertificateRequest and
+/// protocol version. External signing suspends before reaching this path.
 pub(crate) fn sign_client_certificate_verify(
     key: &ClientKey,
     scheme: SignatureScheme,
     content: &[u8],
+    seed: Option<SigningSeed>,
+    version: crate::tls::ProtocolVersion,
 ) -> Result<Vec<u8>, Error> {
     Ok(match key {
-        // An `rsaEncryption` key may be asked for PKCS#1 v1.5 by a (D)TLS 1.2
-        // server that lists no RSA-PSS scheme (`tls12_rsa_scheme`); TLS 1.3
-        // never selects one, so there it is RSA-PSS as before. An
-        // `id-RSASSA-PSS` key is PSS-only (RFC 4055 §1.2).
-        ClientKey::Rsa(k) => sign_rsa_tls12_deterministic(k, scheme, content)?,
-        ClientKey::RsaPss(k, _) => sign_rsa_pss_deterministic(k, scheme, content)?,
+        ClientKey::Rsa(k) | ClientKey::RsaPss(k, _) => {
+            let seed = seed.ok_or(Error::InappropriateState)?;
+            let mut context = b"TLS client CertificateVerify".to_vec();
+            context.extend_from_slice(&version.as_u16().to_be_bytes());
+            context.extend_from_slice(&scheme.0.to_be_bytes());
+            let mut rng = crate::rng::HmacDrbg::<Sha256>::new(&seed.0[..], &[], &context);
+            if version == crate::tls::ProtocolVersion::TLSv1_2 && matches!(key, ClientKey::Rsa(_)) {
+                sign_rsa_tls12(k, scheme, content, &mut rng)?
+            } else {
+                sign_rsa_pss(k, scheme, content, &mut rng)?
+            }
+        }
         ClientKey::Ecdsa(k) => {
             let curve = k.curve();
             let sig = match curve {
@@ -406,7 +386,6 @@ pub(crate) fn sign_client_certificate_verify(
             sig.to_der(curve)
         }
         ClientKey::Ed25519(k) => k.sign(content).to_bytes().to_vec(),
-        // Ed448: raw 114-byte R‖S over the empty context (pure Ed448).
         ClientKey::External { .. } => return Err(Error::HandshakeFailure),
     })
 }
@@ -832,12 +811,31 @@ mod tests {
                 verify_signature(pss, &pss_for(other), &content, &sig, &policy),
                 Err(Error::PeerMisbehaved)
             ));
-            // The deterministic (client-side) signer produces a valid,
-            // repeatable signature under the same scheme.
-            let d1 = sign_rsa_pss_deterministic(&rsa, pss, &content).unwrap();
-            let d2 = sign_rsa_pss_deterministic(&rsa, pss, &content).unwrap();
-            assert_eq!(d1, d2);
-            assert_ne!(d1, sign_rsa_pss_deterministic(&rsa, pss, b"other").unwrap());
+            let key = ClientKey::RsaPss(rsa.clone(), hash);
+            let sign = |byte, msg: &[u8]| {
+                sign_client_certificate_verify(
+                    &key,
+                    pss,
+                    msg,
+                    Some(SigningSeed(Zeroizing::new([byte; 32]))),
+                    crate::tls::ProtocolVersion::TLSv1_3,
+                )
+                .unwrap()
+            };
+            let d1 = sign(1, &content);
+            assert_eq!(d1, sign(1, &content));
+            assert_ne!(d1, sign(2, &content));
+            assert_ne!(d1, sign(1, b"other"));
+            assert_eq!(
+                sign_client_certificate_verify(
+                    &key,
+                    pss,
+                    &content,
+                    None,
+                    crate::tls::ProtocolVersion::TLSv1_3
+                ),
+                Err(Error::InappropriateState)
+            );
             verify_signature(pss, &pss_any, &content, &d1, &policy).unwrap();
             verify_signature(rsae, &rsae_key, &content, &d1, &policy).unwrap();
         }
@@ -1228,9 +1226,14 @@ mod tests {
         ] {
             let sig = sign_rsa_tls12(&rsa, scheme, msg, &mut rng).unwrap();
             verify_signature_tls12(scheme, &key, msg, &sig, &policy).unwrap();
-            // The deterministic client variant produces a signature that
-            // verifies too (and, for PKCS#1 v1.5, the very same one).
-            let det = sign_rsa_tls12_deterministic(&rsa, scheme, msg).unwrap();
+            let det = sign_client_certificate_verify(
+                &ClientKey::Rsa(rsa.clone()),
+                scheme,
+                msg,
+                Some(SigningSeed(Zeroizing::new([1; 32]))),
+                crate::tls::ProtocolVersion::TLSv1_2,
+            )
+            .unwrap();
             verify_signature_tls12(scheme, &key, msg, &det, &policy).unwrap();
             if scheme.is_rsa_pkcs1() {
                 assert_eq!(det, sig);

@@ -21,6 +21,7 @@ use super::verify::leaf_issuer;
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::Error;
 use crate::x509::{Certificate, OcspCertStatus, OcspCheckOptions, OcspResponse, Time};
+#[cfg(test)]
 use alloc::vec::Vec;
 
 /// Validates the stapled OCSP response `ocsp_der` for `leaf` (= `chain[0]`,
@@ -41,7 +42,8 @@ use alloc::vec::Vec;
 /// [`RootCertStore::distrust_cert_sha256`]), all return
 /// [`Error::OcspResponseInvalid`]. A chain whose leaf cannot be linked to an
 /// issuer returns [`Error::BadCertificate`].
-pub(crate) fn check_stapled_ocsp(
+#[cfg(test)]
+fn check_stapled_ocsp(
     store: &RootCertStore,
     chain: &[Vec<u8>],
     leaf: &Certificate,
@@ -57,6 +59,18 @@ pub(crate) fn check_stapled_ocsp(
         policy,
     )?
     .leaf_issuer;
+    check_stapled_ocsp_for_issuer(store, &issuer, leaf, ocsp_der, policy, now)
+}
+
+/// Bind the staple to the path selected with the caller's CRLs.
+pub(crate) fn check_stapled_ocsp_for_issuer(
+    store: &RootCertStore,
+    issuer: &super::verify::LeafIssuer,
+    leaf: &Certificate,
+    ocsp_der: &[u8],
+    policy: &SignaturePolicy,
+    now: Option<&Time>,
+) -> Result<(), Error> {
     let resp = OcspResponse::from_der(ocsp_der.to_vec()).map_err(|_| Error::OcspResponseInvalid)?;
     let status = resp
         .check_for_cert_with_issuer_info(

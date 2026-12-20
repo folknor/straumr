@@ -324,13 +324,13 @@ impl NewSessionTicket12 {
     }
 }
 
-/// `HelloRequest` (RFC 5246 §7.4.1.1). Empty body. The server uses this to
-/// prompt the client to renegotiate (`ServerConnection12::renegotiate`); the
-/// client recognises it by type before any decoding, so only an encoder
-/// exists.
+/// `HelloRequest` (RFC 5246 §7.4.1.1). Empty body. Our server never sends it.
+/// The encoder lets tests play a server that does.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) struct HelloRequest;
 
+#[cfg(test)]
 impl HelloRequest {
     /// Encodes the 4-byte handshake header (type = 0, length = 0).
     pub(crate) fn encode(&self) -> Vec<u8> {

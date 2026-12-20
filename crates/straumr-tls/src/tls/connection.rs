@@ -139,7 +139,7 @@ struct Capture {
     offered: Option<Arc<Evidence>>,
 }
 
-fn clock() -> Option<u64> {
+pub(super) fn clock() -> Option<u64> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -178,13 +178,20 @@ impl ResumptionSession {
         else {
             return false;
         };
-        super::pki::verify_chain_with_crls(&config.roots, &config.crls, chain, Some(&time), policy)
-            .is_ok()
-            && super::pki::verify_hostname(&leaf, name).is_ok()
+        let Ok(path) = super::pki::verify_chain_with_crls_verified(
+            &config.roots,
+            &config.crls,
+            chain,
+            Some(&time),
+            policy,
+        ) else {
+            return false;
+        };
+        super::pki::verify_hostname(&leaf, name).is_ok()
             && evidence.staple.as_deref().is_none_or(|staple| {
-                super::pki::check_stapled_ocsp(
+                super::pki::check_stapled_ocsp_for_issuer(
                     &config.roots,
-                    chain,
+                    &path.leaf_issuer,
                     &leaf,
                     staple,
                     policy,
@@ -274,8 +281,7 @@ pub struct Connection {
     /// The in-flight external signing operation, while [`Connection::drive`] is
     /// waiting on the signer's device.
     active_sign: Option<Box<dyn super::signer::SignOp>>,
-    /// Set by [`Connection::abort_with_alert`]: the connection is dead and
-    /// only drains its queued output.
+    /// An explicit abort or failed feed allows only draining queued data.
     aborted: bool,
     capture: Option<Capture>,
 }
@@ -620,7 +626,11 @@ impl ClientConnectionAuto {
         if c.downgrade_requested() {
             // Server selected TLS 1.2: build a 1.2 engine adopting our sent
             // ClientHello, then replay the full buffered server flight into it.
-            let mut t12 = Box::new(build_tls12_client_adopt(&self.config, &self.sent_ch)?);
+            let mut t12 = Box::new(build_tls12_client_adopt(
+                &self.config,
+                &self.sent_ch,
+                c.signing_seed.take(),
+            )?);
             let mut buffered = core::mem::take(&mut self.recv_buffer);
             buffered.extend_from_slice(wire_in);
             t12.read_tls(&buffered);
@@ -1085,11 +1095,29 @@ impl Connection {
     }
 
     /// Wire bytes from the peer into the engine. Returns the number of
-    /// bytes consumed.
+    /// bytes consumed. An error is terminal even if a prefix was processed.
+    /// Do not retry the slice. Drain any pending alert with `pop`.
     pub fn feed(&mut self, wire_in: &[u8]) -> Result<usize, Error> {
         if self.aborted {
             return Err(Error::InappropriateState);
         }
+        // Keep a large caller-owned slice out of the record and version
+        // selection buffers. Preserve empty feeds used to drive pending work.
+        // Latch failure before processing. On a protocol error the caller
+        // must still be able to drain any queued alert.
+        self.aborted = true;
+        let mut rest = wire_in;
+        while rest.len() > 32768 {
+            let (chunk, tail) = rest.split_at(32768);
+            self.feed_chunk(chunk)?;
+            rest = tail;
+        }
+        self.feed_chunk(rest)?;
+        self.aborted = false;
+        Ok(wire_in.len())
+    }
+
+    fn feed_chunk(&mut self, wire_in: &[u8]) -> Result<(), Error> {
         match &mut self.inner {
             Engine::ClientTls13(c) => {
                 c.read_tls(wire_in);
@@ -1110,7 +1138,7 @@ impl Connection {
             Engine::ServerTlsAuto(c) => c.feed(wire_in)?,
             Engine::ClientTlsAuto(c) => c.feed(wire_in)?,
         }
-        Ok(wire_in.len())
+        Ok(())
     }
 
     /// Wire bytes the engine wants to send to the peer. This is a
@@ -1273,14 +1301,12 @@ impl Connection {
     ///   record or handshake message buffered);
     /// * everything queued has been taken with [`pop`](Self::pop), and all
     ///   received plaintext with [`recv`](Self::recv);
-    /// * no `KeyUpdate` reply, NewSessionTicket, renegotiation, or external
+    /// * no `KeyUpdate` reply, NewSessionTicket, or external
     ///   signature is pending;
     /// * `close_notify` has been neither sent nor received.
     ///
     /// Otherwise [`Error::InappropriateState`]; flush, drain and retry. A
-    /// client, DTLS, QUIC, or aborted connection, likewise. The TLS 1.0 /
-    /// 1.1 CBC suites of the `tls-legacy` feature fail with
-    /// [`Error::UnsupportedVersion`].
+    /// client or aborted connection is also ineligible.
     ///
     /// Exporting does not alter this connection. Once the importer has taken
     /// over, stop using it - and never let both sides write: two writers
@@ -1302,32 +1328,24 @@ impl Connection {
         Ok(st.encode())
     }
 
-    /// Rebuild an established TLS server connection from a state produced by
-    /// [`export_established`](Self::export_established), possibly by another
-    /// process running another (older) purecrypto version. The connection
-    /// resumes exactly where the exporter stopped: [`feed`](Self::feed) the
-    /// peer's next records, [`send`](Self::send) / [`recv`](Self::recv) /
-    /// [`close`](Self::close) as usual; `KeyUpdate`s (TLS 1.3) and - per
-    /// `config`'s policy - renegotiation (TLS 1.2) keep working.
+    /// Rebuild an established server connection from the state another
+    /// process produced with [`export_established`](Self::export_established).
+    /// It resumes at the exporter's next record in each direction.
     ///
-    /// `config` must be a server configuration equivalent to the exporter's:
-    /// it supplies the entropy source, the key log, the renegotiation policy
-    /// and the identity a TLS 1.2 renegotiation would present. Its version
-    /// range and cipher-suite list are not re-checked against the imported
-    /// session, which was negotiated already.
+    /// `config` must be a server configuration equivalent to the exporter's.
+    /// It supplies the entropy source and the key log. The versions and
+    /// suites it allows are not checked against the imported session.
     ///
-    /// Errors: [`Error::UnsupportedExportFormat`] when the blob's format
-    /// version is unknown to this build (e.g. a newer exporter);
-    /// [`Error::Decode`] when the blob is truncated, corrupted, or
-    /// inconsistent. Either way nothing was imported - close the
-    /// connection.
+    /// Returns [`Error::UnsupportedExportFormat`] for an unknown format
+    /// version and [`Error::Decode`] for a truncated or inconsistent blob.
+    /// Nothing is imported on error. Close the connection.
     #[cfg(any(test, feature = "server"))]
     pub fn import_established(state: &[u8], config: &Config) -> Result<Self, Error> {
         config.check_versions()?;
         let st = super::handover::Established::decode(state)?;
         let inner = match st.version {
             ProtocolVersion::TLSv1_3 => {
-                let sc = tls13_server_config(config, Tls13Transport::Tls)?;
+                let sc = tls13_server_config(config)?;
                 Engine::ServerTls13(Box::new(super::conn::ServerConnection::import_established(
                     sc,
                     config_rng(config)?,
@@ -1557,6 +1575,9 @@ impl Connection {
 
     /// The peer's certificate chain (leaf first, DER).
     pub fn peer_certificates(&self) -> &[Vec<u8>] {
+        if let Some(e) = self.resumed_evidence() {
+            return &e.chain;
+        }
         match &self.inner {
             Engine::ClientTls13(c) => c.peer_certificates(),
             Engine::ClientTls12(c) => c.peer_certificates(),
@@ -1767,10 +1788,7 @@ impl Connection {
     /// at once, and asks the peer to do the same; the peer's answering
     /// `KeyUpdate` rolls the read key. Errors with
     /// [`Error::InappropriateState`] before the handshake completes, on a
-    /// TLS 1.2 connection (no such mechanism) and on QUIC (which rekeys
-    /// through its Key Phase bit, RFC 9001 §6). On DTLS 1.3 (RFC 9147 §8)
-    /// the write keys advance only once the peer has acknowledged the
-    /// `KeyUpdate`, and a second request while one is in flight is refused.
+    /// TLS 1.2 connection or after closure.
     pub fn request_key_update(&mut self) -> Result<(), Error> {
         if let Some(c) = self.tls13_client_mut() {
             c.request_key_update()
@@ -1807,15 +1825,14 @@ impl Connection {
         }
     }
 
-    #[cfg(test)]
-    pub fn renegotiation_count(&self) -> u32 {
+    /// Whether the completed TLS 1.2 handshake negotiated RFC 7627.
+    /// Returns None before completion and for TLS 1.3.
+    pub fn extended_master_secret(&self) -> Option<bool> {
         if let Some(c) = self.tls12_client() {
-            c.renegotiation_count()
-        } else if let Some(c) = self.tls12_server() {
-            c.renegotiation_count()
-        } else {
-            0
+            return c.is_handshake_complete().then(|| c.ems_negotiated());
         }
+        let s = self.tls12_server()?;
+        s.is_handshake_complete().then(|| s.ems_negotiated())
     }
     /// RFC 7250: `true` when the peer authenticated with a raw public key
     /// (a bare `SubjectPublicKeyInfo`) rather than an X.509 chain - the
@@ -1851,6 +1868,9 @@ impl Connection {
     /// Client: the DER `OCSPResponse` the server stapled (RFC 6066 §8 /
     /// RFC 6960), when it did. Unverified in platform and dangerous modes.
     pub fn peer_ocsp_response(&self) -> Option<&[u8]> {
+        if let Some(e) = self.resumed_evidence() {
+            return e.staple.as_deref();
+        }
         self.tls13_client()
             .and_then(|c| c.peer_ocsp_response())
             .or_else(|| self.tls12_client().and_then(|c| c.peer_ocsp_response()))
@@ -1868,6 +1888,13 @@ impl Connection {
         }
     }
 
+    fn resumed_evidence(&self) -> Option<&Evidence> {
+        if self.is_handshake_complete() && self.resumed() {
+            self.capture.as_ref()?.offered.as_deref()
+        } else {
+            None
+        }
+    }
     fn wants_write(&self) -> bool {
         match &self.inner {
             Engine::ClientTls13(c) => c.wants_write(),
@@ -1910,17 +1937,6 @@ fn cipher_suite_name(id: u16) -> &'static str {
     }
 }
 
-// ---- Engine builders --------------------------------------------------------
-//
-// Each builder translates the shared `Config` into one engine's own config
-// type. To keep them from drifting apart, every builder consumes the option
-// groups of `Config::parts` (see `super::opts`) by destructuring them WITHOUT
-// `..`: a field added to `Config` is a compile error in each builder until it
-// is forwarded, refused (fail closed), or explicitly marked inert with a
-// `let _ = field;` and a reason. The TLS 1.3 translation is shared with the
-// QUIC adapters in `crate::quic::connection` through `tls13_client_config` /
-// `tls13_server_config`, so the two cannot diverge.
-
 /// The client's intended server name, used for SNI and (when enabled) hostname
 /// verification. A name is **required only when `verify_certificates` is on** -
 /// without it there is nothing to check the peer certificate against, so a
@@ -1946,30 +1962,7 @@ fn resolve_server_name(
         None => Err(Error::MissingServerName),
     }
 }
-
-/// Which transport a TLS 1.3 engine config is being built for.
-///
-/// QUIC (RFC 9001) carries the TLS 1.3 handshake without TLS records and
-/// pins the version, so the record-layer options and the version range do
-/// not apply there; the QUIC adapter also owns 0-RTT sizing and resumption.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Tls13Transport {
-    /// A stream transport (TCP): the TLS record layer is in use.
-    Tls,
-    /// QUIC: no record layer, TLS 1.3 only.
-    Quic,
-}
-
-/// Translates `cfg` into the TLS 1.3 client engine's config. Shared by
-/// [`build_tls13_client`] and the QUIC client adapter; `quic_session` is the
-/// QUIC caller's stored session (QUIC resumes from
-/// `QuicConfig::resumption`, which carries the transport parameters the
-/// ticket was issued under, not from `Config::resumption`).
-pub(crate) fn tls13_client_config(
-    cfg: &Config,
-    transport: Tls13Transport,
-    quic_session: Option<super::conn::StoredSession>,
-) -> Result<super::conn::ClientConfig, Error> {
+pub(crate) fn tls13_client_config(cfg: &Config) -> Result<super::conn::ClientConfig, Error> {
     let parts = cfg.parts();
     let CommonOpts {
         min_version,
@@ -1984,7 +1977,6 @@ pub(crate) fn tls13_client_config(
         cipher_suites,
         key_exchange_groups,
         require_extended_master_secret,
-        renegotiation,
         server_cert_type_preference,
         client_cert_type_preference,
         raw_public_key_spki,
@@ -2002,15 +1994,9 @@ pub(crate) fn tls13_client_config(
         expected_raw_public_keys,
         resumption,
     } = parts.client;
-    // Inert here: `max_version` chose this engine; EMS (RFC 7627) is a TLS
-    // 1.2 mechanism; `rng` is drawn through `config_rng` and `signer` through
-    // `Connection::drive`; the caller resolves `server_name` (see
-    // `client_server_name` / `QuicConnection::client`).
-    // Renegotiation is a TLS 1.2 mechanism (TLS 1.3 has KeyUpdate).
     let _ = (
         max_version,
         require_extended_master_secret,
-        renegotiation,
         rng,
         signer,
         server_name,
@@ -2019,9 +2005,6 @@ pub(crate) fn tls13_client_config(
     let mut cc = super::conn::ClientConfig::new(roots.clone_store());
     cc.verify_certificates = verify_certificates;
     cc.certificate_verifier = certificate_verifier.clone();
-    // RFC 8446 §4.2.9 / §4.2.11: the PSK key-exchange modes and the
-    // external PSKs belong to the TLS 1.3 handshake, so they apply to QUIC
-    // unchanged (RFC 9001 §4 places no restriction on either).
     cc.psk_modes = psk_modes.to_vec();
     cc.external_psks = external_psks.to_vec();
     if let Some(groups) = key_shares {
@@ -2034,38 +2017,24 @@ pub(crate) fn tls13_client_config(
         }
         cc.groups = groups.iter().map(|g| g.to_wire()).collect();
     }
-    match transport {
-        Tls13Transport::Tls => {
-            cc.cipher_suites = cipher_suites.map(<[u16]>::to_vec);
-            // Offer TLS 1.2 alongside 1.3 when the configured range spans down
-            // to 1.2 - so a 1.2-only server can negotiate and the engine can
-            // downgrade, whatever session is stored. Pinned `min == 1.3` keeps
-            // a pure 1.3 ClientHello. A stored 1.3 session rides as a PSK
-            // offer next to the 1.2 suites; a stored 1.2 session presents its
-            // ticket, and the downgraded engine picks the rest of it up
-            // through `tls12_client_config`.
-            cc.offer_tls12 = min_version != ProtocolVersion::TLSv1_3;
-            // A floor below TLS 1.2 also offers the legacy CBC suites, so a
-            // server capped at TLS 1.1/1.0 can still answer this hello.
-            if cc.offer_tls12
-                && let Some(ResumptionSession(ResumptionSessionKind::Tls12(s), _)) = resumption
-            {
-                cc.tls12_session = Some(s.clone());
-            }
-            if let Some(rsl) = record_size_limit {
-                cc = cc.with_record_size_limit(rsl);
-            }
-        }
-        Tls13Transport::Quic => {
-            // QUIC v1 is TLS 1.3 only (`offer_tls12` stays off and
-            // `min_version` is moot) and has no record layer, so RFC 8449
-            // does not apply. The suite restriction is forwarded: the QUIC
-            // client narrows its GCM / ChaCha20 offer by it (RFC 9001 §5.3
-            // rules the CCM suites out, so those entries are dropped) - see
-            // `crate::quic::client::offered_cipher_suites`.
-            cc.cipher_suites = cipher_suites.map(<[u16]>::to_vec);
-            let _ = (min_version, record_size_limit);
-        }
+    cc.cipher_suites = cipher_suites.map(<[u16]>::to_vec);
+    // Offer TLS 1.2 alongside 1.3 when the configured range spans down
+    // to 1.2 - so a 1.2-only server can negotiate and the engine can
+    // downgrade, whatever session is stored. Pinned `min == 1.3` keeps
+    // a pure 1.3 ClientHello. A stored 1.3 session rides as a PSK
+    // offer next to the 1.2 suites; a stored 1.2 session presents its
+    // ticket, and the downgraded engine picks the rest of it up
+    // through `tls12_client_config`.
+    cc.offer_tls12 = min_version != ProtocolVersion::TLSv1_3;
+    // A floor below TLS 1.2 also offers the legacy CBC suites, so a
+    // server capped at TLS 1.1/1.0 can still answer this hello.
+    if cc.offer_tls12
+        && let Some(ResumptionSession(ResumptionSessionKind::Tls12(s), _)) = resumption
+    {
+        cc.tls12_session = Some(s.clone());
+    }
+    if let Some(rsl) = record_size_limit {
+        cc = cc.with_record_size_limit(rsl);
     }
     if !alpn_protocols.is_empty() {
         cc = cc.with_alpn(alpn_protocols.to_vec());
@@ -2091,30 +2060,31 @@ pub(crate) fn tls13_client_config(
         cc = cc.with_client_raw_public_key_spki(spki.to_vec());
     }
     cc.key_log = key_log.clone();
-    // ECH and certificate compression are TLS 1.3 handshake features that
-    // apply to QUIC unchanged (ECH is how HTTP/3 hides its SNI).
-    match transport {
-        // Prime PSK resumption from a stored TLS 1.3 session, if one was
-        // supplied (a 1.2 session here is simply ignored - version mismatch).
-        Tls13Transport::Tls => {
-            if let Some(ResumptionSession(ResumptionSessionKind::Tls13(s), _)) = resumption {
-                cc = cc.with_session(s.clone());
-            }
-        }
-        Tls13Transport::Quic => {
-            let _ = resumption;
-            if let Some(s) = quic_session {
-                cc = cc.with_session(s);
-            }
-        }
+    if let Some(ResumptionSession(ResumptionSessionKind::Tls13(s), _)) = resumption {
+        cc = cc.with_session(s.clone());
     }
     Ok(cc)
 }
 
 fn build_tls13_client(cfg: &Config) -> Result<super::conn::ClientConnection, Error> {
-    let cc = tls13_client_config(cfg, Tls13Transport::Tls, None)?;
+    let cc = tls13_client_config(cfg)?;
     let server_name = client_server_name(cfg)?;
     super::conn::ClientConnection::new(cc, server_name, &mut config_rng(cfg)?)
+}
+
+fn groups12(groups: Option<&[super::NamedGroup]>) -> Result<Vec<super::codec::NamedGroup>, Error> {
+    let Some(groups) = groups else {
+        return Ok(super::conn::GROUPS_12.to_vec());
+    };
+    let wire: Vec<_> = groups
+        .iter()
+        .map(|g| g.to_wire())
+        .filter(|g| super::conn::GROUPS_12.contains(g))
+        .collect();
+    if wire.is_empty() {
+        return Err(Error::HandshakeFailure);
+    }
+    Ok(wire)
 }
 
 /// Assembles the per-engine TLS 1.2 client config from the public `Config`.
@@ -2135,7 +2105,6 @@ fn tls12_client_config(cfg: &Config) -> Result<super::conn::ClientConfig12, Erro
         cipher_suites,
         key_exchange_groups,
         require_extended_master_secret,
-        renegotiation,
         server_cert_type_preference,
         client_cert_type_preference,
         raw_public_key_spki,
@@ -2174,6 +2143,7 @@ fn tls12_client_config(cfg: &Config) -> Result<super::conn::ClientConfig12, Erro
     let _ = (min_version, max_version);
 
     let mut cc = super::conn::ClientConfig12::new(roots.clone_store());
+    cc.groups = groups12(key_exchange_groups)?;
     cc.verify_certificates = verify_certificates;
     cc.certificate_verifier = certificate_verifier.clone();
     cc.cipher_suites = cipher_suites.map(<[u16]>::to_vec);
@@ -2191,7 +2161,6 @@ fn tls12_client_config(cfg: &Config) -> Result<super::conn::ClientConfig12, Erro
     }
     cc = cc.with_signature_policy(signature_policy.clone());
     cc = cc.with_require_ems(require_extended_master_secret);
-    cc.renegotiation = renegotiation.clone();
     if let Some(id) = identity
         && let Some(c) = client_cert_from_signing(id)
     {
@@ -2224,6 +2193,7 @@ fn tls12_client_config(cfg: &Config) -> Result<super::conn::ClientConfig12, Erro
 fn build_tls12_client_adopt(
     cfg: &Config,
     sent_ch: &[u8],
+    signing_seed: Option<super::crypto::sign::SigningSeed>,
 ) -> Result<super::conn::ClientConnection12, Error> {
     let cc = tls12_client_config(cfg)?;
     let server_name = client_server_name(cfg)?;
@@ -2231,6 +2201,7 @@ fn build_tls12_client_adopt(
         cc,
         server_name,
         sent_ch,
+        signing_seed,
         &mut config_rng(cfg)?,
     )
 }
@@ -2258,12 +2229,7 @@ fn tls13_server_config_from_identity(id: &super::config::Identity) -> super::con
     }
 }
 
-/// Translates `cfg` into the TLS 1.3 server engine's config. Shared by
-/// [`build_tls13_server`] and the QUIC server adapter.
-pub(crate) fn tls13_server_config(
-    cfg: &Config,
-    transport: Tls13Transport,
-) -> Result<super::conn::ServerConfig, Error> {
+pub(crate) fn tls13_server_config(cfg: &Config) -> Result<super::conn::ServerConfig, Error> {
     let parts = cfg.parts();
     let CommonOpts {
         min_version,
@@ -2278,7 +2244,6 @@ pub(crate) fn tls13_server_config(
         cipher_suites,
         key_exchange_groups,
         require_extended_master_secret,
-        renegotiation,
         server_cert_type_preference,
         client_cert_type_preference,
         raw_public_key_spki,
@@ -2300,34 +2265,17 @@ pub(crate) fn tls13_server_config(
         expected_client_raw_public_keys,
         preferred_key_exchange_group,
     } = parts.server;
-    // Inert here: the version pair chose this engine; EMS is TLS 1.2 only;
-    // a server's trust anchors for mTLS come from `client_auth`, not `roots`;
-    // `rng` is drawn through `config_rng` and `signer` through
-    // `Connection::drive`.
-    // Renegotiation is a TLS 1.2 mechanism (TLS 1.3 has KeyUpdate).
     let _ = (
         min_version,
         max_version,
         require_extended_master_secret,
-        renegotiation,
         roots,
         rng,
         signer,
     );
 
     let mut sc = match identity {
-        Some(id) => {
-            if transport == Tls13Transport::Quic
-                && matches!(id.key, super::config::SigningKey::External { .. })
-            {
-                // External (suspend/resume) signing is not wired through the
-                // QUIC driver - the QUIC connection has no
-                // `provide_signature` resume path - so reject it at
-                // construction rather than stalling the handshake.
-                return Err(Error::InappropriateState);
-            }
-            tls13_server_config_from_identity(id)
-        }
+        Some(id) => tls13_server_config_from_identity(id),
         // RFC 8446 §2.2: a PSK handshake sends no certificate, so a server
         // that only ever serves external PSKs needs none. Without PSKs to
         // serve it could not authenticate itself to anyone.
@@ -2351,26 +2299,14 @@ pub(crate) fn tls13_server_config(
     {
         sc = sc.with_ticket_key(*tk.as_bytes());
     }
-    match transport {
-        Tls13Transport::Tls => {
-            if let Some(rsl) = record_size_limit {
-                sc = sc.with_record_size_limit(rsl);
-            }
-            if max_early_data_size > 0 {
-                sc = sc.with_max_early_data(max_early_data_size);
-            }
-            if let Some(rw) = replay_window {
-                sc = sc.with_replay_window(rw.clone());
-            }
-        }
-        Tls13Transport::Quic => {
-            // No record layer, so RFC 8449 does not apply. RFC 9001 §4.6.1
-            // fixes the advertised early-data size at 0xffffffff, and the
-            // QUIC adapter sets it - together with the replay window - only
-            // when `QuicConfig::enable_early_data` opts in.
-            let _ = (record_size_limit, max_early_data_size);
-            let _ = replay_window;
-        }
+    if let Some(rsl) = record_size_limit {
+        sc = sc.with_record_size_limit(rsl);
+    }
+    if max_early_data_size > 0 {
+        sc = sc.with_max_early_data(max_early_data_size);
+    }
+    if let Some(rw) = replay_window {
+        sc = sc.with_replay_window(rw.clone());
     }
     if let Some(crl) = stapled_crl {
         sc = sc.with_stapled_crl(crl.to_vec());
@@ -2447,7 +2383,7 @@ fn restriction_allows_tls12(list: Option<&[u16]>) -> bool {
 }
 
 fn build_tls13_server(cfg: &Config) -> Result<super::conn::ServerConnection<ConfigRng>, Error> {
-    let sc = tls13_server_config(cfg, Tls13Transport::Tls)?;
+    let sc = tls13_server_config(cfg)?;
     Ok(super::conn::ServerConnection::new(sc, config_rng(cfg)?))
 }
 
@@ -2472,7 +2408,6 @@ fn tls12_server_config(cfg: &Config) -> Result<super::conn::ServerConfig12, Erro
         cipher_suites,
         key_exchange_groups,
         require_extended_master_secret,
-        renegotiation,
         server_cert_type_preference,
         client_cert_type_preference,
         raw_public_key_spki,
@@ -2527,6 +2462,7 @@ fn tls12_server_config(cfg: &Config) -> Result<super::conn::ServerConfig12, Erro
     // actually TLS-1.3-capable (a version-spanning server). A pinned `max=1.2`
     // server must not, or 1.3-capable clients would abort - and neither must
     // a server whose `cipher_suites` leave it no TLS 1.3 suite.
+    sc.groups = groups12(key_exchange_groups)?;
     sc = sc.with_supports_tls13(
         max_version == ProtocolVersion::TLSv1_3 && restriction_allows_tls13(cipher_suites),
     );
@@ -2562,7 +2498,6 @@ fn tls12_server_config(cfg: &Config) -> Result<super::conn::ServerConfig12, Erro
     }
     sc = sc.with_signature_policy(signature_policy.clone());
     sc = sc.with_require_ems(require_extended_master_secret);
-    sc.renegotiation = renegotiation.clone();
     if let Some(t) = verification_time {
         sc = sc.with_verification_time(t.clone());
     }
@@ -2579,8 +2514,6 @@ fn tls12_server_config(cfg: &Config) -> Result<super::conn::ServerConfig12, Erro
     Ok(sc)
 }
 
-/// The TLS 1.3 / TLS 1.2 client-certificate config for `id`'s chain and
-/// signing key (mTLS). Shared with the QUIC client adapter.
 pub(crate) fn client_cert_from_signing(
     id: &super::config::Identity,
 ) -> Option<super::conn::ClientCertConfig> {
@@ -3017,6 +2950,68 @@ mod tests {
             .server_name("tls.example")
             .verify_certificates(false)
             .build()
+    }
+
+    #[test]
+    fn tls12_group_policy_covers_exchange_and_signing_curve() {
+        use crate::tls::NamedGroup::{Secp256r1, Secp384r1, X25519};
+        let mut c = tls12_client_cfg();
+        let mut s = tls12_server_cfg();
+        for (offer, accept) in [
+            (alloc::vec![X25519], X25519),
+            (alloc::vec![X25519, Secp256r1], Secp384r1),
+        ] {
+            c.key_exchange_groups = Some(offer);
+            s.key_exchange_groups = Some(alloc::vec![accept]);
+            let mut client = Connection::client(&c).unwrap();
+            let mut server = Connection::server(&s).unwrap();
+            assert_eq!(
+                drive_until_error(&mut client, &mut server),
+                Error::HandshakeFailure
+            );
+        }
+        s.key_exchange_groups = Some(alloc::vec![X25519]);
+        let mut client = Connection::client(&c).unwrap();
+        let mut server = Connection::server(&s).unwrap();
+        drive_pair(&mut client, &mut server);
+        assert_eq!(client.negotiated_group(), Some(X25519));
+    }
+
+    #[test]
+    fn tls12_initial_record_uses_compatibility_version_only_for_client_hello() {
+        for minor in [0, 1, 3, 255] {
+            let mut client = Connection::client(&tls12_client_cfg()).unwrap();
+            let mut server = Connection::server(&tls12_server_cfg()).unwrap();
+            let mut ch = client.pop().unwrap();
+            ch[2] = minor;
+            server.feed(&ch).unwrap();
+            drive_pair(&mut client, &mut server);
+            client.send(b"x").unwrap();
+            let mut record = client.pop().unwrap();
+            record[2] = 1;
+            assert_eq!(server.feed(&record), Err(Error::UnsupportedVersion));
+        }
+    }
+
+    #[test]
+    fn large_feed_is_terminal_on_error_and_preserves_authenticated_prefix() {
+        for (c, s) in [
+            (tls12_client_cfg(), tls12_server_cfg()),
+            (tls13_client_cfg(None), tls13_server_cfg(false)),
+        ] {
+            let mut client = Connection::client(&c).unwrap();
+            let mut server = Connection::server(&s).unwrap();
+            drive_pair(&mut client, &mut server);
+            let payload = alloc::vec![0x41;65537];
+            client.send(&payload).unwrap();
+            let mut wire = client.pop().unwrap();
+            wire.extend_from_slice(&[23, 3, 3, 0xff, 0xff]);
+            assert_eq!(server.feed(&wire), Err(Error::RecordOverflow));
+            assert_eq!(server.feed(&wire), Err(Error::InappropriateState));
+            assert_eq!(server.recv().unwrap(), payload);
+            assert!(server.recv().unwrap().is_empty());
+            assert!(!server.pop().unwrap().is_empty());
+        }
     }
 
     /// `ConfigBuilder::key_shares` narrows the first ClientHello's

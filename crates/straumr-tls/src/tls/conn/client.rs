@@ -32,7 +32,7 @@ use crate::tls::crypto::{
     tls_exporter, verify_signature,
 };
 use crate::tls::keylog::KeyLog;
-use crate::tls::pki::{CrlStore, RootCertStore, verify_chain_with_crls, verify_hostname};
+use crate::tls::pki::{CrlStore, RootCertStore, verify_chain_with_crls_verified, verify_hostname};
 use crate::tls::psk::{ExternalPsk, PskKeyExchangeMode, modes_wire};
 use crate::tls::{AlertDescription, Error};
 use crate::x509::{AnyPublicKey, Certificate, Time};
@@ -90,7 +90,7 @@ pub(super) const MAX_SESSION_TICKET_LEN: usize = 16 * 1024;
 /// handshake-reassembly cap, which leaves room for ~26,000 zero-length
 /// entries to be collected and handed to path validation. Shared with the
 /// server, which applies the same ceiling to a client's `Certificate`.
-pub(super) const MAX_CERTIFICATE_ENTRIES: usize = 16;
+pub(super) use crate::tls::pki::MAX_CERTIFICATE_ENTRIES;
 
 /// A client certificate + signing key, set on [`ClientConfig`] to satisfy a
 /// server's `CertificateRequest` (mTLS, RFC 8446 §4.3.2).
@@ -108,10 +108,7 @@ pub struct ClientCertConfig {
 /// shape, so boxing would add indirection without savings.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum ClientKey {
-    /// An RSA key certified as `rsaEncryption`; signs `rsa_pss_rsae_sha256`
-    /// with a salt derived from the key and the signed content (the client
-    /// engine threads no RNG through the handshake - see
-    /// `tls::crypto::sign::sign_rsa_pss_deterministic`).
+    /// An RSA key certified as `rsaEncryption`.
     Rsa(BoxedRsaPrivateKey),
     /// An RSA key certified as `id-RSASSA-PSS` (RFC 4055); signs the
     /// `rsa_pss_pss_*` scheme for the digest (RFC 8446 §4.2.3). Produced
@@ -119,7 +116,6 @@ pub(crate) enum ClientKey {
     RsaPss(BoxedRsaPrivateKey, crate::x509::PssHash),
     Ecdsa(BoxedEcdsaPrivateKey),
     Ed25519(Ed25519PrivateKey),
-    /// An Ed448 client key (TLS 1.3 only).
 
     /// An external client key: `CertificateVerify` is signed out-of-band by
     /// the caller via the suspend/resume API. `schemes` are the IANA
@@ -692,6 +688,7 @@ struct EcEphemerals {
 
 /// A TLS 1.3 client connection.
 pub struct ClientConnection {
+    pub(crate) signing_seed: Option<crate::tls::crypto::sign::SigningSeed>,
     core: ConnectionCore,
     config: ClientConfig,
     server_name: String,
@@ -890,26 +887,6 @@ pub struct ClientConnection {
     /// included), retained so a 1.2 downgrade can seed the TLS 1.2 engine's
     /// transcript with them without re-encoding.
     sent_client_hello: Vec<u8>,
-
-    /// Which framing mode this engine runs in (TLS / DTLS / QUIC).
-    ///
-    /// In `Tls` mode (the default) the engine emits TLS records and behaves
-    /// identically to pre-Phase-3 builds. In `Quic` mode the engine bypasses
-    /// the record layer entirely: every handshake message is surfaced to
-    /// the QUIC layer through `hooks`, no `ChangeCipherSpec` is emitted,
-    /// and the record crypter is never installed (RFC 9001 §4-§5, §8.4).
-    engine_mode: super::super::quic_hooks::EngineMode,
-    /// QUIC-layer callback set (Phase 4+). `Some` only in `EngineMode::Quic`.
-    hooks: Option<super::super::quic_hooks::BoxedHooks>,
-    /// Whether we have already seen the server's `quic_transport_parameters`
-    /// extension and dispatched it via [`QuicHooks::on_peer_transport_params`].
-    /// Used to enforce the RFC 9001 §8.2 "at most once" rule on top of the
-    /// existing TLS extension-uniqueness check.
-    peer_quic_params_seen: bool,
-    /// QUIC mode: the encryption level the handshake bytes being processed
-    /// arrived at (RFC 9001 §4.1.3), checked against the level each
-    /// message is allowed at. `None` before the first QUIC feed.
-    quic_rx_level: Option<super::super::quic_hooks::Level>,
 }
 
 /// One PSK offered in the ClientHello, retained so the client can verify
@@ -1195,107 +1172,6 @@ impl ClientConnection {
 }
 
 impl ClientConnection {
-    /// Emits a handshake message at the right encryption level for the
-    /// current [`EngineMode`].
-    ///
-    /// In TLS / DTLS mode this is the legacy
-    /// `self.core.emit_handshake(msg)` - the transcript is updated and the
-    /// bytes are framed into a record.
-    ///
-    /// In QUIC mode the bytes are surfaced to the QUIC layer via
-    /// [`QuicHooks::on_handshake_data`] tagged with `level`, and the
-    /// transcript is fed with the same bytes - but no record is produced
-    /// (RFC 9001 §4.1.1). The transcript update MUST happen on both paths
-    /// or the `Finished` MAC will not agree between peers.
-    #[inline]
-    fn emit_handshake_at(
-        &mut self,
-        level: super::super::quic_hooks::Level,
-        msg: alloc::vec::Vec<u8>,
-    ) {
-        use super::super::quic_hooks::EngineMode;
-        if self.engine_mode == EngineMode::Quic {
-            if let Some(h) = self.hooks.as_mut() {
-                h.on_handshake_data(level, &msg);
-            }
-            // QUIC carries the bytes in CRYPTO frames; we only need to feed
-            // the transcript here.
-            self.core.transcript_only(&msg);
-        } else {
-            self.core.emit_handshake(msg);
-        }
-    }
-
-    /// Surfaces a freshly derived TLS 1.3 traffic secret to the QUIC layer.
-    /// No-op in TLS / DTLS mode.
-    #[inline]
-    fn notify_traffic_secret(
-        &mut self,
-        level: super::super::quic_hooks::Level,
-        dir: super::super::quic_hooks::Direction,
-        secret: &[u8],
-    ) {
-        use super::super::quic_hooks::EngineMode;
-        if self.engine_mode == EngineMode::Quic
-            && let Some(h) = self.hooks.as_mut()
-        {
-            h.on_traffic_secret(level, dir, secret);
-        }
-    }
-
-    /// Whether record-layer key installation should be skipped (QUIC mode).
-    #[inline]
-    fn skip_record_keys(&self) -> bool {
-        self.engine_mode == super::super::quic_hooks::EngineMode::Quic
-    }
-
-    /// QUIC mode (RFC 9001): hand the engine reassembled CRYPTO-frame
-    /// handshake bytes at the given encryption level, then drive the
-    /// state machine. Mirrors `read_tls` + `process_new_packets` on the
-    /// TLS side.
-    ///
-    /// Every message is checked against the encryption level its state
-    /// expects (RFC 9001 §4.1.3: ServerHello at Initial, EncryptedExtensions
-    /// through Finished at Handshake, post-handshake messages at 1-RTT); a
-    /// message at the wrong level, or a level change in the middle of a
-    /// message, is `unexpected_message`.
-    // Used by the QUIC engine path (lands in Phase 4); silent otherwise.
-    #[allow(dead_code)]
-    pub(crate) fn process_quic_handshake_bytes(
-        &mut self,
-        level: super::super::quic_hooks::Level,
-        bytes: &[u8],
-    ) -> Result<(), Error> {
-        debug_assert_eq!(
-            self.engine_mode,
-            super::super::quic_hooks::EngineMode::Quic,
-            "process_quic_handshake_bytes called outside QUIC mode"
-        );
-        if self.core.has_pending_handshake_bytes() && self.quic_rx_level != Some(level) {
-            let e = Error::UnexpectedMessage;
-            self.fail(&e);
-            return Err(e);
-        }
-        self.quic_rx_level = Some(level);
-        self.core.quic_feed_handshake(bytes)?;
-        self.process_new_packets()
-    }
-
-    /// QUIC mode: the encryption level a handshake message is allowed at in
-    /// the current state (RFC 9001 §4.1.3).
-    fn expected_quic_level(&self) -> super::super::quic_hooks::Level {
-        use super::super::quic_hooks::Level;
-        match self.state {
-            State::WaitServerHello => Level::Initial,
-            State::WaitEncryptedExtensions
-            | State::WaitCertificate
-            | State::WaitCertificateVerify
-            | State::WaitFinished
-            | State::AwaitingCertVerifySignature => Level::Handshake,
-            State::Connected | State::Closed => Level::OneRtt,
-        }
-    }
-
     /// Starts a client handshake to `server_name`, emitting the `ClientHello`.
     /// `rng` supplies the ephemeral key shares and the client random. Offers all
     /// supported cipher suites and both key-exchange groups.
@@ -1328,26 +1204,9 @@ impl ClientConnection {
             super::select_offered_suites(&config.cipher_suites, &DEFAULT_SUITES)?
         };
         let groups = select_offered_groups(&config.groups)?;
-        Self::new_with_offer_inner(
-            config,
-            server_name,
-            rng,
-            &suites,
-            &groups,
-            &[],
-            super::super::quic_hooks::EngineMode::Tls,
-            None,
-        )
+        Self::new_with_offer_inner(config, server_name, rng, &suites, &groups, &[])
     }
 
-    /// Like [`new`](Self::new) but with an explicit cipher-suite and
-    /// key-exchange-group offer, letting callers (and tests) drive a specific
-    /// negotiation outcome.
-    ///
-    /// Test / fuzz driver only: it panics where [`new`](Self::new) errors -
-    /// a real-ECH config the client cannot seal against
-    /// ([`Error::EchConfigUnusable`]). Production paths construct through
-    /// `new` / [`new_for_quic`](Self::new_for_quic), which surface it.
     pub(crate) fn new_with_offer<R: RngCore>(
         config: ClientConfig,
         server_name: &str,
@@ -1355,17 +1214,8 @@ impl ClientConnection {
         suites: &[CipherSuite],
         groups: &[NamedGroup],
     ) -> Self {
-        Self::new_with_offer_inner(
-            config,
-            server_name,
-            rng,
-            suites,
-            groups,
-            &[],
-            super::super::quic_hooks::EngineMode::Tls,
-            None,
-        )
-        .expect("ClientConnection::new_with_offer: real ECH configured but unusable")
+        Self::new_with_offer_inner(config, server_name, rng, suites, groups, &[])
+            .expect("ClientConnection::new_with_offer: real ECH configured but unusable")
     }
 
     /// Like [`new_with_offer`] but only includes `key_share` entries for the
@@ -1384,72 +1234,11 @@ impl ClientConnection {
         groups: &[NamedGroup],
         share_groups: &[NamedGroup],
     ) -> Self {
-        Self::new_with_offer_inner(
-            config,
-            server_name,
-            rng,
-            suites,
-            groups,
-            share_groups,
-            super::super::quic_hooks::EngineMode::Tls,
-            None,
-        )
-        .expect("ClientConnection::new_with_offer_partial_shares: real ECH configured but unusable")
-    }
-
-    /// QUIC-mode constructor (RFC 9001). The engine runs the same TLS 1.3
-    /// state machine but:
-    ///
-    /// * surfaces every handshake message to `hooks` tagged by encryption
-    ///   level (`Initial` for `ClientHello`, `Handshake` for `Finished` /
-    ///   mTLS `Certificate` / `CertificateVerify`);
-    /// * surfaces every traffic-secret derivation to `hooks`;
-    /// * never emits a `ChangeCipherSpec` record (RFC 9001 §8.4);
-    /// * never installs a record-layer crypter - the QUIC layer holds the
-    ///   AEAD state per encryption level instead;
-    /// * emits a `quic_transport_parameters` (0x0039, RFC 9001 §8.2)
-    ///   extension in the outgoing ClientHello carrying
-    ///   `hooks.our_transport_params()`.
-    ///
-    /// Phase 4+ wires this into [`crate::quic::QuicConnection`]; the engine
-    /// itself never holds onto network state.
-    ///
-    /// Errors like [`new`](Self::new) does: a real-ECH config the client
-    /// cannot seal against is [`Error::EchConfigUnusable`], raised before
-    /// any Initial-level bytes exist.
-    // Used by the QUIC engine path (lands in Phase 4); silent otherwise.
-    #[allow(dead_code)]
-    pub(crate) fn new_for_quic<R: RngCore>(
-        config: ClientConfig,
-        server_name: &str,
-        rng: &mut R,
-        suites: &[CipherSuite],
-        groups: &[NamedGroup],
-        hooks: super::super::quic_hooks::BoxedHooks,
-    ) -> Result<Self, Error> {
-        Self::new_with_offer_inner(
-            config,
-            server_name,
-            rng,
-            suites,
-            groups,
-            &[],
-            super::super::quic_hooks::EngineMode::Quic,
-            Some(hooks),
+        Self::new_with_offer_inner(config, server_name, rng, suites, groups, share_groups).expect(
+            "ClientConnection::new_with_offer_partial_shares: real ECH configured but unusable",
         )
     }
 
-    /// Inner constructor shared by [`new_with_offer`] (TLS / DTLS mode) and
-    /// [`new_for_quic`] (QUIC mode). The only differences observable from
-    /// the body below are:
-    ///
-    /// * the seeded `engine_mode` and `hooks` fields, and
-    /// * a `quic_transport_parameters` extension is appended to the
-    ///   outgoing ClientHello whenever `engine_mode == Quic`.
-    ///
-    /// Fails closed (nothing is emitted) when the config asks for real ECH
-    /// that cannot be sealed - see [`seal_real_ech_on_ch1`].
-    #[allow(clippy::too_many_arguments)] // 8 small args, splitting the seam adds no clarity
     fn new_with_offer_inner<R: RngCore>(
         config: ClientConfig,
         server_name: &str,
@@ -1457,8 +1246,6 @@ impl ClientConnection {
         suites: &[CipherSuite],
         groups: &[NamedGroup],
         share_groups: &[NamedGroup],
-        engine_mode: super::super::quic_hooks::EngineMode,
-        hooks: Option<super::super::quic_hooks::BoxedHooks>,
     ) -> Result<Self, Error> {
         // An explicit `share_groups` (test drivers) wins; otherwise the
         // configured `key_share_groups`, then the default shares.
@@ -1506,23 +1293,13 @@ impl ClientConnection {
         //    (see `MAX_SESSION_TICKET_LEN`).
         let mut config = config;
         if let Some(session) = config.session.as_ref() {
-            let now = config
-                .verification_time
-                .clone()
-                .or_else(system_now)
-                .map(|t| t.to_unix());
-            let expired = now.is_some_and(|now| {
-                now.saturating_sub(session.received_at.to_unix())
-                    > u64::from(session.lifetime_seconds)
-            });
-            // A session minted without certificate verification proves
-            // nothing about who the peer is; resuming it under a config that
-            // *does* verify would silently inherit that weaker context (the
-            // resumed handshake sends no certificate to check).
-            let weaker_verification = config.verify_certificates && !session.verify_certificates;
+            let expired = system_now()
+                .and_then(|now| now.to_unix().checked_sub(session.received_at.to_unix()))
+                .is_none_or(|age| age >= u64::from(session.lifetime_seconds.min(604800)));
+            let wrong_mode = config.verify_certificates != session.verify_certificates;
             if !session.server_name.eq_ignore_ascii_case(server_name)
                 || expired
-                || weaker_verification
+                || wrong_mode
                 || session.ticket.len() > MAX_SESSION_TICKET_LEN
             {
                 config.session = None;
@@ -1563,7 +1340,7 @@ impl ClientConnection {
         // downgraded engine the server resumed. Real ECH keeps the offer off
         // (above) for the same reason as the 1.3 session: the sealed hello
         // must not be traded for a ticket.
-        let now = config.verification_time.clone().or_else(system_now);
+        let now = system_now();
         if !offer_tls12
             || config.tls12_session.as_ref().is_some_and(|s| {
                 s.ticket.len() > MAX_SESSION_TICKET_LEN
@@ -1596,6 +1373,10 @@ impl ClientConnection {
 
         let mut conn = ClientConnection {
             core: ConnectionCore::new(),
+            signing_seed: crate::tls::crypto::sign::SigningSeed::reserve(
+                config.client_cert.as_ref(),
+                rng,
+            ),
             config,
             server_name: String::from(server_name),
             state: State::WaitServerHello,
@@ -1659,10 +1440,6 @@ impl ClientConnection {
             downgrade_to_tls12: false,
             consecutive_key_updates: 0,
             sent_client_hello: Vec::new(),
-            engine_mode,
-            hooks,
-            peer_quic_params_seen: false,
-            quic_rx_level: None,
         };
         // Remember the offered PSKs so we can seed the schedule when the
         // server selects one in SH: the session first (identity 0, the one
@@ -1745,9 +1522,7 @@ impl ClientConnection {
         // seed the 1.2 engine's transcript with them (the 1.2 server hashed
         // these same bytes).
         conn.sent_client_hello = hello.clone();
-        // RFC 9001 §4.1.4: ClientHello rides at the Initial encryption level
-        // in QUIC; in TLS / DTLS mode this just goes into the record stream.
-        conn.emit_handshake_at(super::super::quic_hooks::Level::Initial, hello);
+        conn.core.emit_handshake(hello);
 
         // 0-RTT: install the client-early-traffic write key so the caller
         // can stream early data right after this constructor returns. The
@@ -1776,14 +1551,7 @@ impl ClientConnection {
                     cets.as_slice(),
                 );
             }
-            // RFC 9001 §4.1.1: the client-early-traffic secret keys 0-RTT
-            // packets in QUIC's Application PN space at the EarlyData level.
-            conn.notify_traffic_secret(
-                super::super::quic_hooks::Level::EarlyData,
-                super::super::quic_hooks::Direction::Tx,
-                cets.as_slice(),
-            );
-            if !conn.skip_record_keys() {
+            {
                 conn.core.set_write(suite.crypter(&cets));
             }
             conn.cets = Some(cets);
@@ -1855,7 +1623,11 @@ impl ClientConnection {
         }
         let mut extensions = alloc::vec![
             ext::supported_groups_list(groups),
-            ext::signature_algorithms(),
+            ext::signature_algorithms_list(&ext::handshake_schemes(
+                &self.config.signature_policy,
+                offer_tls12
+            )),
+            ext::certificate_schemes(&self.config.signature_policy),
             if offer_tls12 {
                 // Offer both 1.3 and 1.2 so a 1.2-only server can negotiate.
                 ext::client_supported_versions_with_tls12()
@@ -1951,21 +1723,6 @@ impl ClientConnection {
         // config asks for one (a Real-ECH config without a usable
         // seal - e.g. no supported config in the list - also gets a
         // GREASE-shape extension so it doesn't downgrade to no ECH).
-
-        // RFC 9001 §8.2: in QUIC mode the ClientHello carries
-        // `quic_transport_parameters` (0x0039) holding the QUIC layer's
-        // opaque transport-parameter blob. We add it before the PSK
-        // extension (PSK must remain last per RFC 8446 §4.2.11). An empty
-        // blob suppresses the extension; the QUIC layer enforces that
-        // QUIC handshakes actually carry one.
-        if self.engine_mode == super::super::quic_hooks::EngineMode::Quic
-            && let Some(h) = self.hooks.as_ref()
-        {
-            let body = h.our_transport_params();
-            if !body.is_empty() {
-                extensions.push(ext::quic_transport_parameters(&body));
-            }
-        }
 
         // RFC 8446 §4.2.9: `psk_key_exchange_modes` names the modes this
         // client can use PSKs in - for the tickets it is about to be issued,
@@ -2168,14 +1925,8 @@ impl ClientConnection {
         self.core.transcript.buffered_len()
     }
 
-    /// RFC 8446 §5.5: initiate a `KeyUpdate` once the write side approaches
-    /// the per-key record-sequence cap, so `emit_record` never has to drop a
-    /// record. Silent no-op in QUIC mode (RFC 9001 §6 forbids TLS
-    /// `KeyUpdate`) and before the application keys are installed.
     fn maybe_auto_key_update(&mut self) -> Result<(), Error> {
-        if self.engine_mode == super::super::quic_hooks::EngineMode::Quic
-            || self.client_app_secret.is_none()
-        {
+        if self.client_app_secret.is_none() {
             return Ok(());
         }
         // A reply owed to the peer's KeyUpdate(update_requested) precedes
@@ -2270,6 +2021,14 @@ impl ClientConnection {
                     }
                 }
                 Ok(Some(Incoming::Alert(alert))) => {
+                    if alert.description == AlertDescription::UserCanceled {
+                        if let Err(e) = self.core.budget.control() {
+                            self.core.send_alert(alert_for(&e));
+                            self.close();
+                            return Err(e);
+                        }
+                        continue;
+                    }
                     if alert.description == AlertDescription::CloseNotify {
                         // Before the handshake completes the peer is not
                         // authenticated (and an unprotected alert is trivially
@@ -2279,8 +2038,7 @@ impl ClientConnection {
                             self.close();
                             return Err(Error::AlertReceived(AlertDescription::CloseNotify));
                         }
-                        self.received_close_notify = true;
-                        self.close();
+                        self.received_close_notify = true; // The TLS 1.3 write side remains open.
                         // RFC 8446 §6.1: whatever follows the closure alert
                         // is ignored, including bytes already buffered.
                         self.core.discard_input();
@@ -2330,13 +2088,6 @@ impl ClientConnection {
     fn handle_handshake(&mut self, msg: Vec<u8>) -> Result<(), Error> {
         let mut c = ReadCursor::new(&msg);
         let (msg_type, body) = read_handshake(&mut c)?;
-        if self.engine_mode == super::super::quic_hooks::EngineMode::Quic
-            && self
-                .quic_rx_level
-                .is_some_and(|l| l != self.expected_quic_level())
-        {
-            return Err(Error::UnexpectedMessage);
-        }
 
         match self.state {
             State::WaitServerHello => self.on_server_hello(msg_type, body, &msg),
@@ -2362,6 +2113,7 @@ impl ClientConnection {
     fn on_post_handshake(&mut self, msg_type: u8, body: &[u8]) -> Result<(), Error> {
         match msg_type {
             hs_type::NEW_SESSION_TICKET => {
+                self.core.budget.control()?;
                 let nst = NstWire::decode(body)?;
                 let received = ReceivedSessionTicket::from_wire(nst.clone())?;
                 self.last_ticket = Some(received.clone());
@@ -2386,9 +2138,9 @@ impl ClientConnection {
                     let hash_len = suite.hash.output_len();
                     let mut psk = Zeroizing::new(alloc::vec![0u8; hash_len]);
                     psk_from_resumption(suite.hash, rms, &nst.ticket_nonce, &mut psk);
-                    let received_at = system_now()
-                        .or_else(|| self.handshake_start.clone())
-                        .unwrap_or_else(|| Time::from_unix(0));
+                    let Some(received_at) = system_now() else {
+                        return Ok(());
+                    };
                     self.stored_session = Some(StoredSession {
                         server_name: self.server_name.clone(),
                         ticket: received.ticket.clone(),
@@ -2415,16 +2167,10 @@ impl ClientConnection {
     /// to update too (`update_requested == 1`), emit our own `KeyUpdate`
     /// (`update_not_requested`) and step the write side as well.
     pub(crate) fn handle_key_update(&mut self, body: &[u8]) -> Result<(), Error> {
-        // RFC 9001 §6: QUIC carries no TLS `KeyUpdate` - key updates happen
-        // in the QUIC layer via the Key Phase bit. A peer sending one over a
-        // QUIC handshake stream is misbehaving; reject it with
-        // `unexpected_message` rather than re-keying a record layer that
-        // isn't there (and, when it asks for a reply, walking into
-        // `send_key_update`'s QUIC refusal).
-        if self.engine_mode == super::super::quic_hooks::EngineMode::Quic {
-            return Err(Error::UnexpectedMessage);
-        }
         let ku = KeyUpdate::decode(body)?;
+        if ku.request_update {
+            self.core.budget.control()?;
+        }
         // Flood guard (see `MAX_CONSECUTIVE_KEY_UPDATES`): a KeyUpdate that
         // was the only record under the key it retires extends the
         // back-to-back run; any other traffic under that key resets it.
@@ -2461,13 +2207,6 @@ impl ClientConnection {
     /// Emits a `KeyUpdate` and steps the write side. If `request_peer_update`
     /// is set, the peer will respond with its own `KeyUpdate(not_requested)`.
     fn send_key_update(&mut self, request_peer_update: bool) -> Result<(), Error> {
-        // RFC 9001 §6: TLS 1.3 `KeyUpdate` is not used in QUIC - QUIC has
-        // its own key-update mechanism via the Key Phase bit in the
-        // 1-RTT short-header. Refuse to emit one in QUIC mode rather than
-        // produce a malformed flight.
-        if self.engine_mode == super::super::quic_hooks::EngineMode::Quic {
-            return Err(Error::InappropriateState);
-        }
         let suite = self.suite.ok_or(Error::InappropriateState)?;
         let ku = KeyUpdate {
             request_update: request_peer_update,
@@ -2495,7 +2234,7 @@ impl ClientConnection {
     /// Returns `Err(InappropriateState)` if called before the handshake
     /// completes.
     pub fn request_key_update(&mut self) -> Result<(), Error> {
-        if self.state != State::Connected {
+        if self.state != State::Connected || self.core.sent_close_notify() {
             return Err(Error::InappropriateState);
         }
         self.send_key_update(true)
@@ -2511,6 +2250,7 @@ impl ClientConnection {
 
         let (sh, legacy_selected) = (ServerHello::decode(body)?, false);
         if is_hello_retry_request(&sh.random) {
+            self.core.require_handshake_boundary()?;
             // RFC 8446 §4.1.4: a HelloRetryRequest carries 0x0303.
             if legacy_selected {
                 return Err(Error::Decode);
@@ -2792,36 +2532,14 @@ impl ClientConnection {
             );
         }
 
-        // QUIC layer hooks (RFC 9001 §5.1): once for each direction at
-        // Handshake level. Client writes with `chts`, reads with `shts`.
-        self.notify_traffic_secret(
-            super::super::quic_hooks::Level::Handshake,
-            super::super::quic_hooks::Direction::Tx,
-            chts.as_slice(),
-        );
-        self.notify_traffic_secret(
-            super::super::quic_hooks::Level::Handshake,
-            super::super::quic_hooks::Direction::Rx,
-            shts.as_slice(),
-        );
-
-        // Server -> client uses the server handshake key. If we offered
-        // 0-RTT, keep the current write key (early-traffic) until we send
-        // EndOfEarlyData; otherwise install the client-handshake write key
-        // now. The handshake secret is always stashed so it can be installed
-        // later. In QUIC mode the record crypter is never installed (the
-        // QUIC layer holds the AEAD state per encryption level).
-        if !self.skip_record_keys() {
+        {
             self.core.set_read(suite.crypter(&shts))?;
             if self.early_data_offered {
                 self.deferred_client_hs_secret = Some(chts.clone());
             } else {
                 self.core.set_write(suite.crypter(&chts));
             }
-            // RFC 9001 §8.4: ChangeCipherSpec MUST NOT appear in QUIC.
             self.core.emit_ccs(); // middlebox compatibility
-        } else if self.early_data_offered {
-            self.deferred_client_hs_secret = Some(chts.clone());
         }
 
         self.suite = Some(suite);
@@ -2914,10 +2632,15 @@ impl ClientConnection {
         // RFC 8446 §4.2.2: the cookie is echoed verbatim in CH2. Bound it
         // (see `MAX_HRR_COOKIE_LEN`) so a pre-auth peer cannot hand us a
         // cookie no ClientHello could carry.
-        if let Some((_, body)) = cookie_ext.as_ref()
-            && body.len() > MAX_HRR_COOKIE_LEN
-        {
-            return Err(Error::IllegalParameter);
+        if let Some((_, body)) = cookie_ext.as_ref() {
+            if body.len() > MAX_HRR_COOKIE_LEN {
+                return Err(Error::IllegalParameter);
+            }
+            let mut c = ReadCursor::new(body);
+            if c.vec_u16()?.is_empty() {
+                return Err(Error::Decode);
+            }
+            c.expect_empty()?;
         }
         if selected_group.is_none() && cookie_ext.is_none() {
             return Err(Error::IllegalParameter);
@@ -2963,7 +2686,7 @@ impl ClientConnection {
         if self.early_data_offered {
             self.early_data_offered = false;
             self.cets = None;
-            if !self.skip_record_keys() {
+            {
                 self.core.clear_write();
             }
         }
@@ -3000,7 +2723,7 @@ impl ClientConnection {
             None,
             Some(self.core.transcript.buffered_bytes()),
         )?;
-        self.emit_handshake_at(super::super::quic_hooks::Level::Initial, ch2_wire);
+        self.core.emit_handshake(ch2_wire);
         self.hrr_processed = true;
         // Remember the HRR-selected group so the real ServerHello's key_share
         // can be pinned to it (RFC 8446 §4.1.4). `None` when the HRR carried
@@ -3194,7 +2917,6 @@ impl ClientConnection {
             .client_cert_type_preference
             .iter()
             .any(|t| *t != 0);
-        let quic = self.engine_mode == super::super::quic_hooks::EngineMode::Quic;
         // An extension type we never handle is reported only once the walk
         // is done: the extension-count cap below has to trip first on an
         // over-long list, whatever it is padded with.
@@ -3237,7 +2959,6 @@ impl ClientConnection {
                     ExtensionType::EARLY_DATA => true,
                     ExtensionType::SERVER_CERTIFICATE_TYPE => sct_offered,
                     ExtensionType::CLIENT_CERTIFICATE_TYPE => cct_offered,
-                    ExtensionType::QUIC_TRANSPORT_PARAMETERS => quic,
                     ExtensionType::ENCRYPTED_CLIENT_HELLO => ech_offered,
                     _ => {
                         unknown_extension = true;
@@ -3318,20 +3039,6 @@ impl ClientConnection {
                     // decision to surface as a rejection happens after
                     // the EE walk, predicated on our own ECH attempt
                     // having flagged the SH as rejected.
-                } else if ty == crate::tls::codec::ExtensionType::QUIC_TRANSPORT_PARAMETERS.0
-                    && self.engine_mode == super::super::quic_hooks::EngineMode::Quic
-                {
-                    // RFC 9001 §8.2: the server's transport parameters are
-                    // delivered to the QUIC layer verbatim. The extension
-                    // appears at most once per handshake; reject duplicates
-                    // here rather than rely on the QUIC layer to notice.
-                    if self.peer_quic_params_seen {
-                        return Err(Error::IllegalParameter);
-                    }
-                    self.peer_quic_params_seen = true;
-                    if let Some(h) = self.hooks.as_mut() {
-                        h.on_peer_transport_params(ext_body);
-                    }
                 }
             }
         }
@@ -3384,9 +3091,7 @@ impl ClientConnection {
             if early_data_in_ee {
                 self.early_data_accepted = true;
                 // Defer EOED + handshake-key install until on_finished.
-            } else if !self.skip_record_keys() {
-                // QUIC mode doesn't install record crypters; the QUIC
-                // layer keeps the per-level AEAD state itself.
+            } else {
                 let chts = self
                     .deferred_client_hs_secret
                     .take()
@@ -3532,7 +3237,7 @@ impl ClientConnection {
         // verify that the signature algorithm was one offered in
         // `signature_algorithms`." A scheme we never advertised is a
         // protocol violation - reject it before any verification work.
-        if !ext::offered_signature_schemes().contains(&scheme) {
+        if !ext::handshake_schemes(&self.config.signature_policy, false).contains(&scheme) {
             return Err(Error::IllegalParameter);
         }
 
@@ -3587,7 +3292,7 @@ impl ClientConnection {
             // (and OCSP freshness) check. Fail closed instead.
 
             let crls = self.config.crls.merged_with(&self.stapled_crls);
-            let key = verify_chain_with_crls(
+            let key = verify_chain_with_crls_verified(
                 &self.config.roots,
                 &crls,
                 &self.cert_chain,
@@ -3609,16 +3314,16 @@ impl ClientConnection {
             // unvalidated when the path closed at the leaf. Rejects
             // `revoked` or `unknown` outright.
             if let Some(ocsp) = self.peer_ocsp_response.as_deref() {
-                crate::tls::pki::check_stapled_ocsp(
+                crate::tls::pki::check_stapled_ocsp_for_issuer(
                     &self.config.roots,
-                    &self.cert_chain,
+                    &key.leaf_issuer,
                     &leaf,
                     ocsp,
                     &self.config.signature_policy,
                     now.as_ref(),
                 )?;
             }
-            key
+            key.leaf_key
         } else {
             crate::tls::pki::cert_key(&leaf, &self.config.signature_policy)
                 .map_err(|_| Error::BadCertificate)?
@@ -3706,43 +3411,17 @@ impl ClientConnection {
             );
             kl.log("EXPORTER_SECRET", &self.client_random, ems.as_slice());
         }
-        // QUIC layer hooks: 1-RTT (application) traffic secrets. Client
-        // writes with `cats`, reads with `sats`.
-        self.notify_traffic_secret(
-            super::super::quic_hooks::Level::OneRtt,
-            super::super::quic_hooks::Direction::Tx,
-            cats.as_slice(),
-        );
-        self.notify_traffic_secret(
-            super::super::quic_hooks::Level::OneRtt,
-            super::super::quic_hooks::Direction::Rx,
-            sats.as_slice(),
-        );
         self.exporter_secret = Some(ems);
 
-        // 0-RTT acceptance: emit EndOfEarlyData under the early write key
-        // (still installed), then switch to the client-handshake write key
-        // before sending our Finished. RFC 9001 §8.3 forbids
-        // EndOfEarlyData in QUIC - 0-RTT termination is signalled by the
-        // packet-number space rather than by a handshake message.
         if self.early_data_accepted {
-            if self.engine_mode == super::super::quic_hooks::EngineMode::Quic {
-                // RFC 9001 §8.3: QUIC signals the end of 0-RTT by moving to
-                // the 1-RTT packet-number space, so no EndOfEarlyData message
-                // is sent and there is no record-layer write key to swap -
-                // the QUIC layer holds the per-level AEAD state. Drop the
-                // deferred handshake secret and carry on to Finished.
-                self.deferred_client_hs_secret = None;
-            } else {
-                let mut eoed = alloc::vec![hs_type::END_OF_EARLY_DATA];
-                eoed.extend_from_slice(&[0u8, 0, 0]); // u24 length = 0
-                self.core.emit_handshake(eoed);
-                let chts = self
-                    .deferred_client_hs_secret
-                    .take()
-                    .ok_or(Error::InappropriateState)?;
-                self.core.set_write(suite.crypter(&chts));
-            }
+            let mut eoed = alloc::vec![hs_type::END_OF_EARLY_DATA];
+            eoed.extend_from_slice(&[0u8, 0, 0]); // u24 length = 0
+            self.core.emit_handshake(eoed);
+            let chts = self
+                .deferred_client_hs_secret
+                .take()
+                .ok_or(Error::InappropriateState)?;
+            self.core.set_write(suite.crypter(&chts));
         }
 
         // mTLS: if the server sent CertificateRequest, emit Certificate +
@@ -3799,8 +3478,7 @@ impl ClientConnection {
         let th_for_cfin = self.core.transcript.current_hash();
         let verify_data = finished_verify_data(suite.hash, chts, th_for_cfin.as_slice());
         let finished = build_finished(verify_data.as_slice());
-        // RFC 9001 §4.1.4: client Finished rides at Handshake level.
-        self.emit_handshake_at(super::super::quic_hooks::Level::Handshake, finished);
+        self.core.emit_handshake(finished);
 
         // Derive resumption_master_secret over Hash(CH..client Finished). The
         // PSK for a future ticket is `HKDF-Expand-Label(rms, "resumption",
@@ -3813,9 +3491,7 @@ impl ClientConnection {
         };
         self.rms = Some(rms);
 
-        // Switch to application traffic keys (TLS / DTLS only; the QUIC
-        // layer holds 1-RTT AEAD state in its own crypto module).
-        if !self.skip_record_keys() {
+        {
             self.core.set_write(suite.crypter(&cats));
             self.core.set_read(suite.crypter(&sats))?;
             // RFC 8449 §4: our advertised limit binds the server's records
@@ -3926,8 +3602,7 @@ impl ClientConnection {
         // compressed like any other Certificate body (RFC 8879 §4: "the
         // resulting altered message is compressed instead").
 
-        // RFC 9001 §4.1.4: mTLS client Certificate rides at Handshake level.
-        self.emit_handshake_at(super::super::quic_hooks::Level::Handshake, msg);
+        self.core.emit_handshake(msg);
     }
 
     /// mTLS: sign the running transcript with the configured client key and
@@ -3943,8 +3618,13 @@ impl ClientConnection {
         let content = certificate_verify_content(false, th.as_slice());
         // No RNG is threaded through the client state machine: the shared
         // signer derives the PSS salt and signs ML-DSA deterministically.
-        let signature =
-            crate::tls::crypto::sign::sign_client_certificate_verify(&cc.key, scheme, &content)?;
+        let signature = crate::tls::crypto::sign::sign_client_certificate_verify(
+            &cc.key,
+            scheme,
+            &content,
+            self.signing_seed.take(),
+            crate::tls::ProtocolVersion::TLSv1_3,
+        )?;
         self.emit_client_certificate_verify(scheme, &signature);
         Ok(())
     }
@@ -3957,8 +3637,7 @@ impl ClientConnection {
             b.extend_from_slice(&scheme.0.to_be_bytes());
             with_len_u16(b, |s| s.extend_from_slice(signature));
         });
-        // RFC 9001 §4.1.4: mTLS client CertificateVerify rides at Handshake.
-        self.emit_handshake_at(super::super::quic_hooks::Level::Handshake, msg);
+        self.core.emit_handshake(msg);
     }
 }
 
@@ -3985,7 +3664,7 @@ fn alert_for(error: &Error) -> AlertDescription {
             AlertDescription::IllegalParameter
         }
         Error::RecordOverflow => AlertDescription::RecordOverflow,
-        Error::TooManyRecords => AlertDescription::InternalError,
+        Error::TooManyRecords | Error::PlaintextBufferFull => AlertDescription::InternalError,
         Error::NoApplicationProtocol => AlertDescription::NoApplicationProtocol,
         Error::UnsupportedExtension => AlertDescription::UnsupportedExtension,
         Error::MissingExtension => AlertDescription::MissingExtension,
@@ -4090,32 +3769,17 @@ pub(crate) fn parse_certificate_list(body: &[u8]) -> Result<Vec<CertificateEntry
     while !entries.is_empty() {
         // Bound the chain length. The body is only capped by
         // `MAX_HANDSHAKE_REASSEMBLY` (128 KiB), so without this a peer can
-        // hand `verify_chain_with_crls` tens of thousands of zero-length
+        // hand `verify_chain_with_crls_verified` tens of thousands of zero-length
         // entries. No legitimate chain is anywhere near this long.
         if out.len() >= MAX_CERTIFICATE_ENTRIES {
-            return Err(Error::Decode);
+            return Err(Error::PathLimit);
         }
         let cert = entries.vec_u24()?.to_vec();
         let exts_bytes = entries.vec_u16()?;
-        // Parse the per-cert extensions into RawExtension tuples. The
-        // RFC 8446 §4.2 rule that an extension type appears at most once
-        // applies here too. The duplicate scan is quadratic, so cap the
-        // count exactly as `codec::handshake::parse_extensions` does -
-        // otherwise ~32,700 four-byte extensions inside the reassembly cap
-        // buy ~5·10⁸ comparisons for 128 KiB of input.
-        let mut ext_c = ReadCursor::new(exts_bytes);
-        let mut exts: Vec<crate::tls::codec::RawExtension> = Vec::new();
-        while !ext_c.is_empty() {
-            if exts.len() >= crate::tls::codec::MAX_EXTENSIONS {
-                return Err(Error::Decode);
-            }
-            let ty = crate::tls::codec::ExtensionType(ext_c.u16()?);
-            let data = ext_c.vec_u16()?.to_vec();
-            if exts.iter().any(|(t, _)| *t == ty) {
-                return Err(Error::IllegalParameter);
-            }
-            exts.push((ty, data));
+        if cert.is_empty() {
+            return Err(Error::Decode);
         }
+        let exts = crate::tls::codec::parse_extensions(exts_bytes)?;
         out.push((cert, exts));
     }
     Ok(out)
@@ -4754,14 +4418,8 @@ mod tests {
             Err(Error::UnsupportedExtension)
         ));
 
-        // EncryptedExtensions: `quic_transport_parameters` on a TLS
-        // connection, an extension type we never offer at all, and ALPN
-        // when the client offered none.
         for exts in [
-            alloc::vec![(
-                ExtensionType::QUIC_TRANSPORT_PARAMETERS.0,
-                alloc::vec![0u8; 4]
-            )],
+            alloc::vec![(0x0039, alloc::vec![0u8; 4])],
             alloc::vec![(0x0001u16, alloc::vec![0x01u8])], // max_fragment_length
             alloc::vec![(ExtensionType::ALPN.0, ext::alpn_protocols(&[b"h2"]).1)],
         ] {
@@ -4873,12 +4531,11 @@ mod tests {
             master_secret: [0x42; 48],
             cipher_suite: 0xC02F,
             alpn: None,
-            received_at: None,
+            received_at: crate::tls::connection::clock().map(crate::x509::Time::from_unix),
             ems_used: true,
             server_name: String::from(name),
             verify_certificates: true,
             lifetime_seconds: 0,
-            server_leaf_sha256: None,
         }
     }
 

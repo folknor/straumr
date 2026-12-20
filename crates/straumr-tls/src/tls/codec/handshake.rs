@@ -115,8 +115,8 @@ pub(crate) fn extensions_fit(extensions: &[RawExtension]) -> bool {
 }
 
 /// Upper bound on the number of extensions accepted in a single handshake
-/// message. Real hellos carry well under 30 even with GREASE + ECH + QUIC
-/// transport parameters; the cap keeps the linear duplicate scan below from
+/// message. Real hellos carry well under 30 even with GREASE + ECH
+/// extensions. The cap keeps the linear duplicate scan below from
 /// being quadratic on attacker-controlled input (~16k minimal extensions
 /// would otherwise force ~10^8 comparisons per ClientHello).
 pub(crate) const MAX_EXTENSIONS: usize = 64;
@@ -227,6 +227,9 @@ impl ClientHello {
         let random = read_random(&mut c)?;
         let session_id = read_session_id(&mut c)?;
         let cs_bytes = c.vec_u16()?;
+        if cs_bytes.is_empty() {
+            return Err(Error::Decode);
+        }
         let mut cs = ReadCursor::new(cs_bytes);
         let mut cipher_suites = Vec::new();
         while !cs.is_empty() {

@@ -284,6 +284,11 @@ impl RecordCrypter {
         }
         self.seq += 1;
 
+        // RFC 8446 §5.4 counts the type and all padding in the bound.
+        if buf.len() > (1 << 14) + 1 {
+            return Err(Error::RecordOverflow);
+        }
+
         // TLSInnerPlaintext: content || true_type || zeros*. The true
         // content type is the last non-zero byte. A naive backward
         // search leaks the padding length via timing - a CDN co-tenant
@@ -293,11 +298,6 @@ impl RecordCrypter {
         // constant time.
         let (content_type_byte, end) = ct_find_last_nonzero(buf)?;
         let content_type = ContentType::from_u8(content_type_byte);
-        // RFC 8446 §5.2: the recovered TLSPlaintext.fragment must not exceed
-        // 2^14 bytes (the type byte and padding are already stripped).
-        if end > (1usize << 14) {
-            return Err(Error::RecordOverflow);
-        }
         Ok((content_type, end))
     }
 }
@@ -582,6 +582,30 @@ mod tests {
             c.decrypt(&header, &bad[5..]),
             Err(Error::BadRecordMac)
         ));
+    }
+
+    #[test]
+    fn inner_plaintext_limit_includes_padding() {
+        let secret = Secret::new(&[0x77; 32]);
+        let (key, iv) = traffic_key_iv(HashAlg::Sha256, &secret, 16);
+        let aead = Aead::from_key(AeadAlg::Aes128Gcm, &key);
+        for size in [16385, 16386] {
+            let mut inner = alloc::vec![0;size];
+            inner[0] = 42;
+            inner[1] = ContentType::ApplicationData.as_u8();
+            let [hi, lo] = ((size + AEAD_TAG_LEN) as u16).to_be_bytes();
+            // Authenticate the received legacy version even when it differs from 0303.
+            let header = [23, 3, 1, hi, lo];
+            let tag = aead.encrypt(&iv, &header, &mut inner);
+            inner.extend_from_slice(&tag);
+            let mut reader = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, 16, &secret);
+            let result = reader.decrypt(&header, &inner);
+            if size == 16385 {
+                assert_eq!(result, Ok((ContentType::ApplicationData, alloc::vec![42])));
+            } else {
+                assert_eq!(result, Err(Error::RecordOverflow));
+            }
+        }
     }
 
     /// RFC 8446 §5.5 caps what a *sender* protects under one key; a receiver

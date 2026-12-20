@@ -18,8 +18,7 @@
 //!   (after any number of `KeyUpdate`s), the exporter master secret and the
 //!   resumption master secret, plus the `KeyUpdate` counters;
 //! * TLS 1.2: the master secret, both randoms (the key block is re-derived),
-//!   the extended-master-secret flag and the RFC 5746 `verify_data` pair, so
-//!   secure renegotiation keeps working under the importer's [`Config`];
+//!   and the extended-master-secret flag;
 //! * the read and write record sequence numbers;
 //! * the RFC 8449 record size limits in force in each direction;
 //! * the negotiated ALPN protocol, SNI host name, key-exchange group, the
@@ -27,11 +26,8 @@
 //!   types (RFC 7250), and the resumption / PSK / HelloRetryRequest /
 //!   0-RTT flags behind the introspection accessors.
 //!
-//! Not carried: ECH acceptance and certificate-compression statistics (the
-//! corresponding accessors report `false` / `None` on an imported
-//! connection), QUIC and DTLS connections (refused on export), and the TLS
-//! 1.0 / 1.1 CBC suites of the `tls-legacy` feature (refused on export: the
-//! TLS 1.0 chained IV is record-layer state beyond a sequence number).
+//! The importer has no ECH acceptance or certificate compression history.
+//! The current format (v2) rejects v1 snapshots.
 //!
 //! # Wire format
 //!
@@ -62,7 +58,7 @@ const MAGIC: &[u8; 8] = b"PCTLSEST";
 
 /// The format this build writes. Bump on any change an older importer could
 /// misread; keep accepting every older version a supported exporter writes.
-const FORMAT_VERSION: u16 = 1;
+const FORMAT_VERSION: u16 = 2;
 
 /// The role byte for a server connection (the only role exported today).
 const ROLE_SERVER: u8 = 1;
@@ -94,9 +90,6 @@ const T13_EXTERNAL_PSK_ID: u8 = 38;
 const T12_MASTER: u8 = 64;
 const T12_CLIENT_RANDOM: u8 = 65;
 const T12_SERVER_RANDOM: u8 = 66;
-const T12_CLIENT_VERIFY: u8 = 67;
-const T12_SERVER_VERIFY: u8 = 68;
-const T12_RENEG_COUNTERS: u8 = 69;
 
 // `T_FLAGS` bits.
 const F_RESUMED: u32 = 1 << 0;
@@ -105,9 +98,9 @@ const F_HRR: u32 = 1 << 2;
 const F_EARLY_DATA_OFFERED: u32 = 1 << 3;
 const F_EARLY_DATA_ACCEPTED: u32 = 1 << 4;
 const F_RECORD_LIMIT_NEGOTIATED: u32 = 1 << 5;
-const F_PEER_RENEG_INFO: u32 = 1 << 6;
 const F_PSK_USED: u32 = 1 << 7;
-const F_KNOWN: u32 = (1 << 8) - 1;
+// Bit 6 belonged to v1.
+const F_KNOWN: u32 = ((1 << 8) - 1) & !(1 << 6);
 
 /// An established connection's exported state: an opaque, versioned byte
 /// blob produced by [`Connection::export_established`] and consumed by
@@ -206,17 +199,11 @@ pub(crate) struct Tls13Detail {
     pub(crate) early_data_accepted: bool,
 }
 
-/// TLS 1.2 key material and renegotiation binding.
 pub(crate) struct Tls12Detail {
     pub(crate) master: Zeroizing<[u8; 48]>,
     pub(crate) client_random: [u8; 32],
     pub(crate) server_random: [u8; 32],
     pub(crate) ems: bool,
-    pub(crate) client_verify_data: Vec<u8>,
-    pub(crate) server_verify_data: Vec<u8>,
-    pub(crate) peer_offered_reneg_info: bool,
-    pub(crate) renegotiations: u32,
-    pub(crate) peer_renegotiation_requests: u32,
 }
 
 impl Established {
@@ -296,12 +283,6 @@ impl Established {
                 f(T12_MASTER, &d.master[..]);
                 f(T12_CLIENT_RANDOM, &d.client_random);
                 f(T12_SERVER_RANDOM, &d.server_random);
-                f(T12_CLIENT_VERIFY, &d.client_verify_data);
-                f(T12_SERVER_VERIFY, &d.server_verify_data);
-                let mut rc = [0u8; 8];
-                rc[..4].copy_from_slice(&d.renegotiations.to_be_bytes());
-                rc[4..].copy_from_slice(&d.peer_renegotiation_requests.to_be_bytes());
-                f(T12_RENEG_COUNTERS, &rc);
             }
         }
     }
@@ -324,7 +305,6 @@ impl Established {
             }
             VersionDetail::Tls12(d) => {
                 set(d.ems, F_EMS);
-                set(d.peer_offered_reneg_info, F_PEER_RENEG_INFO);
             }
         }
         fl
@@ -412,9 +392,6 @@ struct RawFields<'a> {
     t12_master: Option<&'a [u8]>,
     t12_client_random: Option<&'a [u8]>,
     t12_server_random: Option<&'a [u8]>,
-    t12_client_verify: Option<&'a [u8]>,
-    t12_server_verify: Option<&'a [u8]>,
-    t12_reneg_counters: Option<&'a [u8]>,
 }
 
 impl<'a> RawFields<'a> {
@@ -447,9 +424,6 @@ impl<'a> RawFields<'a> {
             T12_MASTER => &mut self.t12_master,
             T12_CLIENT_RANDOM => &mut self.t12_client_random,
             T12_SERVER_RANDOM => &mut self.t12_server_random,
-            T12_CLIENT_VERIFY => &mut self.t12_client_verify,
-            T12_SERVER_VERIFY => &mut self.t12_server_verify,
-            T12_RENEG_COUNTERS => &mut self.t12_reneg_counters,
             _ => return Err(Error::Decode),
         };
         *slot = Some(v);
@@ -470,9 +444,6 @@ impl<'a> RawFields<'a> {
         self.t12_master.is_some()
             || self.t12_client_random.is_some()
             || self.t12_server_random.is_some()
-            || self.t12_client_verify.is_some()
-            || self.t12_server_verify.is_some()
-            || self.t12_reneg_counters.is_some()
     }
 
     fn build(self) -> Result<Established, Error> {
@@ -502,7 +473,7 @@ impl<'a> RawFields<'a> {
 
         let detail = match version {
             ProtocolVersion::TLSv1_3 => {
-                if self.has_tls12_fields() || flag(F_EMS) || flag(F_PEER_RENEG_INFO) {
+                if self.has_tls12_fields() || flag(F_EMS) {
                     return Err(Error::Decode);
                 }
                 let params =
@@ -564,28 +535,11 @@ impl<'a> RawFields<'a> {
                         .try_into()
                         .map_err(|_| Error::Decode)
                 };
-                // RFC 5246 §7.4.9: TLS 1.2 `verify_data` is 12 bytes.
-                let verify = |v: Option<&[u8]>| -> Result<Vec<u8>, Error> {
-                    let v = v.ok_or(Error::Decode)?;
-                    if v.len() != 12 {
-                        return Err(Error::Decode);
-                    }
-                    Ok(v.to_vec())
-                };
-                let rc = req(self.t12_reneg_counters)?;
-                if rc.len() != 8 {
-                    return Err(Error::Decode);
-                }
                 VersionDetail::Tls12(Tls12Detail {
                     master: Zeroizing::new(master),
                     client_random: random(self.t12_client_random)?,
                     server_random: random(self.t12_server_random)?,
                     ems: flag(F_EMS),
-                    client_verify_data: verify(self.t12_client_verify)?,
-                    server_verify_data: verify(self.t12_server_verify)?,
-                    peer_offered_reneg_info: flag(F_PEER_RENEG_INFO),
-                    renegotiations: be_u32(&rc[..4])?,
-                    peer_renegotiation_requests: be_u32(&rc[4..])?,
                 })
             }
             _ => return Err(Error::Decode),

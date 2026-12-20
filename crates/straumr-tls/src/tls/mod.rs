@@ -19,8 +19,6 @@ pub(crate) mod opts;
 pub(crate) mod peek;
 pub(crate) mod pki;
 pub(crate) mod psk;
-pub(crate) mod quic_hooks;
-mod reneg;
 mod secret;
 mod signer;
 #[cfg(test)]
@@ -47,9 +45,6 @@ pub use keylog::{WriterKeyLog, file_keylog};
 pub use peek::{ClientHelloInfo, peek_client_hello};
 pub use pki::{CrlStore, PolicyOptions, RootCertStore};
 pub use psk::{ExternalPsk, PskKeyExchangeMode};
-#[cfg(test)]
-pub(crate) use reneg::RenegotiationLimit;
-pub(crate) use reneg::{RenegotiationLimitAction, RenegotiationPolicy};
 pub use secret::Secret32;
 pub use signer::LocalSigner;
 pub use signer::{HandshakeSigner, Readiness, SignOp, SignProgress};

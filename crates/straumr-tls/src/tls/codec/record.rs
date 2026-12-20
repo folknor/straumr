@@ -34,10 +34,7 @@ pub(crate) const MAX_FRAGMENT_BLOCK: usize = (1 << 14) + 2048;
 /// One parsed record: its content type, fragment, and total wire length.
 pub(crate) struct ParsedRecord<'a> {
     pub(crate) content_type: ContentType,
-    /// Record-layer `legacy_version`. RFC 5246 §6.2.1 / RFC 8446 §5.1 leave
-    /// this field nominally version-specific but in practice it is always
-    /// 0x0301..=0x0303 on the wire; pre-1.2 codepoints (`0x0300` SSL 3.0 and
-    /// below) are explicit downgrade attempts and are rejected upstream.
+    /// Received record version. Only TLS 1.2 uses it for version checks.
     pub(crate) version: u16,
     pub(crate) fragment: &'a [u8],
     /// Total bytes consumed (header + fragment).
@@ -50,9 +47,6 @@ pub(crate) struct ParsedRecord<'a> {
 ///
 /// The record `legacy_version` field is returned but not validated here so
 /// that this helper stays useful for both TLS 1.2 and TLS 1.3 record paths.
-/// Each protocol path applies its own version filter via
-/// [`is_legal_record_version`] - TLS 1.2 / 1.3 accept `0x0301..=0x0303` and
-/// reject anything else (notably SSL 3.0, `0x0300`).
 pub(crate) fn read_record(buf: &[u8]) -> Result<Option<ParsedRecord<'_>>, Error> {
     read_record_with_max(buf, MAX_FRAGMENT)
 }
@@ -86,13 +80,9 @@ pub(crate) fn read_record_with_max(
     }))
 }
 
-/// Returns `true` iff `version` is a record-layer `legacy_version` we accept.
-/// RFC 5246 / RFC 8446: TLS 1.2 and 1.3 mandate the record header carry
-/// `0x0301`, `0x0302`, or `0x0303`; SSL 3.0 (`0x0300`) and unknown codepoints
-/// are downgrade attempts and rejected with `protocol_version`.
+/// Compatibility range before receiving a TLS 1.2 ServerHello.
+/// ClientHello records have a separate rule in RFC 5246 Appendix E.1.
 pub(crate) fn is_legal_record_version(version: u16) -> bool {
-    // The opt-in legacy build additionally accepts SSL 3.0 (`0x0300`) record
-    // headers; without `tls-legacy` SSLv3 is treated as a downgrade attempt.
     matches!(version, 0x0301..=0x0303)
 }
 

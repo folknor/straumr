@@ -12,7 +12,6 @@ use super::groups::NamedGroup;
 use super::keylog::KeyLog;
 use super::pki::{CrlStore, RootCertStore};
 use super::psk::{ExternalPsk, PskKeyExchangeMode};
-use super::reneg::RenegotiationPolicy;
 use super::secret::Secret32;
 use super::version::ProtocolVersion;
 use crate::x509::Time;
@@ -221,9 +220,7 @@ pub struct Config {
     /// server certificate the client verifies AND to the client certificate a
     /// server verifies under mTLS. `None` = system clock under `std`.
     ///
-    /// On a server this is also the session-ticket clock, and a pinned time
-    /// never advances: see [`ConfigBuilder::verification_time`] for what
-    /// that freezes (ticket expiry) and disables (0-RTT).
+    /// Ticket lifetimes always use the live system clock.
     pub verification_time: Option<Time>,
 
     // ---- Server-side ----
@@ -268,8 +265,7 @@ pub struct Config {
     /// cannot be negotiated. TLS 1.3 and 1.2 are both covered (mix 0x13xx
     /// and classic codepoints in one list).
     ///
-    /// On a server (TLS 1.3, TLS 1.2 including the `tls-legacy` CBC suites,
-    /// DTLS 1.2 / 1.3, QUIC) it is the accept-set, in *server* preference
+    /// On a server it is the accept-set, in *server* preference
     /// order: the first listed suite the client offered wins (or the
     /// client's first that is listed, under
     /// [`prefer_server_cipher_order`](Self::prefer_server_cipher_order)
@@ -291,8 +287,7 @@ pub struct Config {
     /// order instead: the first suite of the ClientHello the server accepts
     /// wins.
     ///
-    /// Applies to TLS 1.3, TLS 1.2 (and the `tls-legacy` versions), DTLS and
-    /// QUIC servers; inert on a client. OpenSSL follows the client unless
+    /// Applies to servers only. OpenSSL follows the client unless
     /// `SSL_OP_CIPHER_SERVER_PREFERENCE` is set, so PHP's
     /// `honor_cipher_order` stream option (default `false`) maps directly to
     /// this field. Either way only suites both sides accept can be chosen;
@@ -311,19 +306,10 @@ pub struct Config {
     pub key_exchange_groups: Option<Vec<NamedGroup>>,
     /// `record_size_limit` extension (RFC 8449). `None` = library default.
     pub record_size_limit: Option<u16>,
-    /// RFC 7627 §5.3 - when `true` (the default), a TLS 1.2 handshake
-    /// MUST negotiate Extended Master Secret; if the peer doesn't echo
-    /// the extension the connection aborts with `handshake_failure`.
-    /// This blocks the triple-handshake family of cross-protocol attacks
-    /// the EMS extension exists to prevent. Set to `false` only to
-    /// interoperate with very old peers that predate RFC 7627. Honoured by
-    /// TLS 1.2 and DTLS 1.2 (client and server); inert on TLS 1.3 / DTLS
-    /// 1.3 / QUIC, which derive every secret transcript-bound. With the
-    /// `tls-legacy` feature it is enforced on TLS 1.0/1.1 as well (RFC 7627
-    /// covers every version from 1.0 up); SSL 3.0 has no extended master
-    /// secret, so an SSL 3.0 handshake is refused unless this is `false`.
+    /// Require Extended Master Secret in TLS 1.2 (default). Setting this
+    /// to false permits full handshakes with legacy peers. Connections
+    /// without EMS cannot resume or export keying material.
     pub require_extended_master_secret: bool,
-    pub(crate) renegotiation: RenegotiationPolicy,
 
     // ---- RFC 7250 raw public keys (TLS 1.3 and TLS 1.2) ----
     /// Server-cert-type preference list offered in the `server_certificate_type`
@@ -456,10 +442,7 @@ pub struct Config {
     ///   client offers none and advertises no mode, the server accepts none
     ///   and issues no tickets.
     ///
-    /// Honoured by TLS 1.3 and QUIC, and by DTLS 1.3 for its one mode,
-    /// `psk_dhe_ke` (without it the DTLS 1.3 client offers no session and
-    /// the server issues and accepts no ticket); inert on (D)TLS 1.2, whose
-    /// tickets have no such modes.
+    /// Applies to TLS 1.3. TLS 1.2 tickets have no such modes.
     pub psk_modes: Vec<PskKeyExchangeMode>,
     /// Pre-shared keys provisioned out of band (RFC 8446 §4.2.11, RFC
     /// 9257), installed with [`ConfigBuilder::external_psk`]. Empty by
@@ -488,8 +471,7 @@ pub struct Config {
     /// 9258 importer interface is not implemented: a key is used with the
     /// one hash it was provisioned with.
     ///
-    /// Honoured by TLS 1.3 and QUIC; inert when TLS 1.2 is negotiated
-    /// (certificate handshake); **refused** on DTLS.
+    /// Applies to TLS 1.3 only.
     pub external_psks: Vec<ExternalPsk>,
 
     /// A caller-supplied check of the peer's X.509 certificate chain, run
@@ -506,8 +488,7 @@ pub struct Config {
     /// resumed session (no certificate is exchanged), or when the peer sent
     /// no certificate.
     ///
-    /// Honoured by TLS 1.3, TLS 1.2 (and the `tls-legacy` versions) and
-    /// QUIC; **refused** on DTLS, whose engines cannot report the alert.
+    /// Applies to both versions.
     pub certificate_verifier: Option<Arc<dyn CertificateVerifier>>,
 }
 
@@ -603,7 +584,6 @@ impl Default for Config {
             key_exchange_groups: None,
             record_size_limit: None,
             require_extended_master_secret: true,
-            renegotiation: RenegotiationPolicy::default(),
             server_cert_type_preference: alloc::vec![0u8], // X.509 only.
             client_cert_type_preference: alloc::vec![0u8],
             raw_public_key_spki: None,
@@ -639,14 +619,13 @@ impl Config {
         ) {
             return Err(super::Error::UnsupportedVersion);
         }
-        if self.renegotiation.enabled
-            || self
-                .key_exchange_groups
-                .iter()
-                .flatten()
-                .chain(self.key_shares.iter().flatten())
-                .chain(self.preferred_key_exchange_group.iter())
-                .any(|g| !NamedGroup::ALL.contains(g))
+        if self
+            .key_exchange_groups
+            .iter()
+            .flatten()
+            .chain(self.key_shares.iter().flatten())
+            .chain(self.preferred_key_exchange_group.iter())
+            .any(|g| !NamedGroup::ALL.contains(g))
         {
             return Err(super::Error::InappropriateState);
         }
@@ -977,7 +956,8 @@ impl ConfigBuilder {
     /// RFC 7627 §5.3 - require the TLS 1.2 peer to negotiate Extended
     /// Master Secret. Default is `true`; flip to `false` only to
     /// interoperate with peers that predate RFC 7627 (most modern
-    /// stacks already mandate EMS).
+    /// stacks already mandate EMS). Without EMS, only a full handshake
+    /// is allowed. Tickets and keying material exporters are disabled.
     pub fn require_extended_master_secret(mut self, required: bool) -> Self {
         self.inner.require_extended_master_secret = required;
         self
@@ -1034,26 +1014,8 @@ impl ConfigBuilder {
         self.inner.expected_client_raw_public_keys.push(spki_der);
         self
     }
-    /// Verification clock (use this on `no_std` targets or for reproducible
-    /// verification).
-    ///
-    /// The time is a constant for as long as the `Config` is in use - it
-    /// does not advance - and a server uses it as its session-ticket clock
-    /// too. Two consequences for a server with a pinned time:
-    ///
-    /// - **Ticket expiry and ticket age are frozen.** A ticket is checked
-    ///   against this one instant, so a ticket that is within its lifetime
-    ///   then is accepted for as long as the config (and the
-    ///   [`ticket_key`](Self::ticket_key)) lives. Rebuild the `Config` with
-    ///   a current time, or rotate the ticket key, to age tickets out.
-    /// - **0-RTT is disabled on the TLS 1.3 and DTLS 1.3 servers.** The
-    ///   RFC 8446 §8.2 ticket-age freshness check cannot bound replay
-    ///   against a clock that never moves (a captured early-data flight
-    ///   would stay "fresh" forever), so the server does not advertise
-    ///   early data and refuses every 0-RTT flight, falling back to 1-RTT,
-    ///   whatever
-    ///   [`max_early_data`](Self::max_early_data) says. Resumption without
-    ///   early data is unaffected.
+    /// Pin certificate and revocation checks to this instant. This disables
+    /// server early data. Ticket age and expiry still use the system clock.
     pub fn verification_time(mut self, t: Time) -> Self {
         self.inner.verification_time = Some(t);
         self
@@ -1206,15 +1168,6 @@ mod tests {
     /// `try_identity` accepts the key the leaf certifies and rejects any
     /// other key with a distinct, config-time error (the mismatch used to be
     /// visible only as a signature failure on the peer).
-    #[test]
-    fn renegotiation_is_unavailable() {
-        let mut config = Config::builder().os_rng().server_name("localhost").build();
-        assert!(!config.renegotiation.enabled);
-        config.renegotiation.enabled = true;
-        assert!(super::super::Connection::client(&config).is_err());
-        assert!(super::super::Connection::server(&config).is_err());
-    }
-
     #[test]
     fn try_identity_rejects_key_that_does_not_match_leaf() {
         let right = Ed25519PrivateKey::from_bytes([0x11; 32]);

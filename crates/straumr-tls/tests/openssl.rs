@@ -26,13 +26,29 @@ fn bound(s: TcpStream) -> TcpStream {
 }
 
 fn exchange(code: u16, suite: &str, group: &str, kind: &str, scheme: &str) {
-    eprintln!("{suite} {group} {scheme}");
+    scenario(code, suite, group, kind, scheme, Case::Normal)
+}
+
+#[derive(Copy, Clone, PartialEq, Debug)]
+enum Case {
+    Normal,
+    Legacy,
+    Strict,
+    Mutual,
+    Retry,
+    Resume,
+    Hybrid,
+}
+
+fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case: Case) {
+    use straumr_tls::tls::{ClientAuth, Error, NamedGroup};
+    eprintln!("{suite} {group} {scheme} {case:?}");
     let (key, cert, pem, roots) = support::identity(kind);
     let dir = std::path::PathBuf::from(
         std::env::var_os("STRAUMR_TEST_ROOT").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
     )
     .join(format!(
-        "../../target/peer-{}-{code}-{kind}-{scheme}",
+        "../../target/peer-{}-{code}-{group}-{kind}-{scheme}-{case:?}",
         std::process::id()
     ));
     fs::create_dir_all(&dir).unwrap();
@@ -40,216 +56,382 @@ fn exchange(code: u16, suite: &str, group: &str, kind: &str, scheme: &str) {
     fs::write(dir.join("key.pem"), pem).unwrap();
     let v13 = code >> 8 == 0x13;
     let v = if v13 { TLSv1_3 } else { TLSv1_2 };
-    let cfg = || {
+    let target = NamedGroup::from_name(group).unwrap();
+    let mut groups = vec![target];
+    let mut openssl_groups = group.to_owned();
+    // In TLS 1.2 the offer also constrains the certificate's curve.
+    if !v13
+        && let Some(curve) = match kind {
+            "p256" => Some(NamedGroup::Secp256r1),
+            "p384" => Some(NamedGroup::Secp384r1),
+            _ => None,
+        }
+        && curve != target
+    {
+        groups.push(curve);
+        openssl_groups.push(':');
+        openssl_groups.push_str(curve.name());
+    }
+    let cfg = |server: bool| {
+        let hybrid = !server
+            && (case == Case::Hybrid || (!v13 && case == Case::Mutual && !scheme.is_empty()));
+        let suites = [code, 0x1301];
         Config::builder()
             .os_rng()
-            .versions(v, v)
-            .cipher_suites(&[code])
+            .versions(v, if hybrid { TLSv1_3 } else { v })
+            .require_extended_master_secret(case != Case::Legacy)
+            .cipher_suites(if hybrid { &suites } else { &suites[..1] })
             .alpn(vec![b"http/1.1".to_vec()])
     };
     for server in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut cmd = Command::new("openssl");
-        cmd.current_dir(&dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
-        if server {
-            cmd.args([
-                "s_client",
-                "-connect",
-                &addr.to_string(),
-                "-servername",
-                "localhost",
-                "-CAfile",
-                "cert.pem",
-                "-verify_return_error",
-                "-verify_hostname",
-                "localhost",
-                "-quiet",
-            ]);
-        } else {
-            cmd.args([
-                "s_server",
-                "-accept",
-                &addr.to_string(),
-                "-cert",
-                "cert.pem",
-                "-key",
-                "key.pem",
-                "-rev",
-                "-quiet",
-            ]);
-        }
-        cmd.args(if v13 {
-            ["-tls1_3", "-ciphersuites"]
-        } else {
-            ["-tls1_2", "-cipher"]
-        })
-        .arg(suite)
-        .args(["-groups", group, "-alpn", "http/1.1"]);
-        if !scheme.is_empty() {
-            cmd.args(["-sigalgs", scheme]);
-        }
         let mut listen = Some(listener);
         if !server {
             listen.take();
         }
-        let mut peer = Peer(cmd.spawn().unwrap());
-        let start = Instant::now();
-        let socket = loop {
-            if let Ok(s) = match &listen {
-                Some(l) => l.accept().map(|x| x.0),
-                None => TcpStream::connect(addr),
-            } {
-                break bound(s);
+        let mut stored = None;
+        let mut persistent = None;
+        for second in [false, true] {
+            if second && case != Case::Resume {
+                break;
             }
-            assert!(
-                peer.0.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(4)
+            let mut cmd = Command::new("openssl");
+            cmd.current_dir(&dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            if server {
+                cmd.args([
+                    "s_client",
+                    "-connect",
+                    &addr.to_string(),
+                    "-servername",
+                    "localhost",
+                    "-CAfile",
+                    "cert.pem",
+                    "-verify_return_error",
+                    "-verify_hostname",
+                    "localhost",
+                    "-quiet",
+                ]);
+            } else {
+                cmd.args([
+                    "s_server",
+                    "-accept",
+                    &addr.to_string(),
+                    "-cert",
+                    "cert.pem",
+                    "-key",
+                    "key.pem",
+                    "-rev",
+                    "-quiet",
+                ]);
+            }
+            cmd.args(if v13 {
+                ["-tls1_3", "-ciphersuites"]
+            } else {
+                ["-tls1_2", "-cipher"]
+            })
+            .arg(suite)
+            .args([
+                "-groups",
+                if server && case == Case::Retry {
+                    "X25519:secp384r1"
+                } else {
+                    &openssl_groups
+                },
+                "-alpn",
+                "http/1.1",
+            ]);
+            if !scheme.is_empty() {
+                cmd.args(["-sigalgs", scheme]);
+            }
+            match case {
+                Case::Legacy | Case::Strict => {
+                    cmd.arg("-no_ems");
+                }
+                Case::Mutual if server => {
+                    cmd.args(["-cert", "cert.pem", "-key", "key.pem"]);
+                }
+                Case::Mutual => {
+                    cmd.args([
+                        "-Verify",
+                        "1",
+                        "-verify_return_error",
+                        "-CAfile",
+                        "cert.pem",
+                    ]);
+                }
+                Case::Resume if server => {
+                    cmd.args([if second { "-sess_in" } else { "-sess_out" }, "session.pem"]);
+                }
+                _ => (),
+            }
+            let mut peer = persistent
+                .take()
+                .unwrap_or_else(|| Peer(cmd.spawn().unwrap()));
+            let start = Instant::now();
+            let socket = loop {
+                if let Ok(s) = match &listen {
+                    Some(l) => l.accept().map(|x| x.0),
+                    None => TcpStream::connect(addr),
+                } {
+                    break bound(s);
+                }
+                assert!(
+                    peer.0.try_wait().unwrap().is_none()
+                        && start.elapsed() < Duration::from_secs(4)
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let mut builder = cfg(server);
+            if case != Case::Retry && case != Case::Hybrid {
+                builder = builder.key_exchange_groups(&groups);
+                if v13 && !server {
+                    builder = builder.key_shares(&[target]);
+                }
+            }
+            if server || case == Case::Mutual {
+                builder = builder.identity(vec![cert.to_der().to_vec()], key.clone());
+            }
+            if case == Case::Retry {
+                builder = if server {
+                    builder.key_exchange_groups(&[NamedGroup::Secp384r1])
+                } else {
+                    builder
+                        .key_exchange_groups(&[NamedGroup::X25519, NamedGroup::Secp384r1])
+                        .key_shares(&[NamedGroup::X25519])
+                };
+            }
+            let conn = if server {
+                if case == Case::Mutual {
+                    builder = builder.client_auth(ClientAuth::new(roots.clone(), true));
+                }
+                if case == Case::Resume || case == Case::Legacy {
+                    builder = builder.ticket_key([42; 32]);
+                }
+                Connection::server(&builder.build())
+            } else {
+                if second {
+                    builder = builder.resumption_session(stored.take().unwrap());
+                }
+                Connection::client(
+                    &builder
+                        .roots(roots.clone())
+                        .server_name("localhost")
+                        .build(),
+                )
+            }
+            .unwrap();
+            assert_eq!(conn.extended_master_secret(), None);
+            let handshake = TlsStream::new(socket, conn);
+            // Modern verification policy excludes PKCS#1 SHA-512. A server
+            // restricted to it must fail to find a shared signature scheme.
+            // The reverse direction tests signing for a peer requesting it.
+            if !server && scheme == "rsa_pkcs1_sha512" {
+                use straumr_tls::tls::{AlertDescription, Error};
+                let err = handshake.err().expect("client offered a prohibited scheme");
+                assert!(matches!(
+                    err.get_ref().and_then(|e| e.downcast_ref::<Error>()),
+                    Some(Error::AlertReceived(AlertDescription::HandshakeFailure))
+                ));
+                continue;
+            }
+            if case == Case::Strict {
+                let e = handshake.err().expect("missing EMS");
+                let cause = e.get_ref().and_then(|e| e.downcast_ref::<Error>());
+                assert!(
+                    matches!(cause, Some(Error::ExtendedMasterSecretRequired)),
+                    "{e:?}"
+                );
+                break;
+            }
+            let mut tls = handshake.unwrap();
+            assert_eq!(tls.connection().resumed(), second);
+            assert_eq!(
+                tls.connection().extended_master_secret(),
+                (!v13).then_some(case != Case::Legacy)
             );
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let conn = if server {
-            Connection::server(
-                &cfg()
-                    .identity(vec![cert.to_der().to_vec()], key.clone())
-                    .build(),
-            )
-        } else {
-            Connection::client(&cfg().roots(roots.clone()).server_name("localhost").build())
-        }
-        .unwrap();
-        let handshake = TlsStream::new(socket, conn);
-        // Modern verification policy excludes PKCS#1 SHA-512. A server
-        // restricted to it must fail to find a shared signature scheme.
-        // The reverse direction tests signing for a peer requesting it.
-        if !server && scheme == "rsa_pkcs1_sha512" {
-            use straumr_tls::tls::{AlertDescription, Error};
-            let err = handshake.err().expect("client offered a prohibited scheme");
-            assert!(matches!(
-                err.get_ref().and_then(|e| e.downcast_ref::<Error>()),
-                Some(Error::AlertReceived(AlertDescription::HandshakeFailure))
-            ));
-            continue;
-        }
-        let mut tls = handshake.unwrap();
-        assert_eq!(tls.connection().negotiated_version(), Some(v));
-        assert_eq!(tls.connection().negotiated_cipher_suite(), Some(code));
-        assert_eq!(tls.connection().alpn_selected(), Some(&b"http/1.1"[..]));
-        assert!(
-            tls.connection()
-                .negotiated_group()
-                .unwrap()
-                .name()
-                .eq_ignore_ascii_case(group)
-        );
-        if server {
-            peer.0.stdin.as_mut().unwrap().write_all(b"gnip\n").unwrap();
-        }
-        tls.write_all(b"ping\n").unwrap();
-        let mut buf = [0; 5];
-        tls.read_exact(&mut buf).unwrap();
-        assert_eq!(&buf, b"gnip\n");
-        tls.close().unwrap();
-        if server {
-            let mut line = String::new();
-            BufReader::new(peer.0.stdout.take().unwrap())
-                .read_line(&mut line)
-                .unwrap();
-            assert_eq!(line, "ping\n");
+            if case == Case::Legacy {
+                assert!(
+                    tls.connection()
+                        .tls_exporter(b"test", &[], &mut [0; 16])
+                        .is_err()
+                );
+                assert!(tls.take_session().is_none());
+            }
+            if case == Case::Mutual || (!server && second) {
+                assert_eq!(tls.connection().peer_certificates()[0], cert.to_der());
+            }
+            if case == Case::Retry {
+                assert!(tls.connection().hello_retry_request_used());
+            }
+            assert_eq!(tls.connection().negotiated_version(), Some(v));
+            assert_eq!(tls.connection().negotiated_cipher_suite(), Some(code));
+            assert_eq!(tls.connection().alpn_selected(), Some(&b"http/1.1"[..]));
+            if !second || v13 {
+                assert!(
+                    tls.connection()
+                        .negotiated_group()
+                        .unwrap()
+                        .name()
+                        .eq_ignore_ascii_case(group)
+                );
+            }
+            if server {
+                peer.0.stdin.as_mut().unwrap().write_all(b"gnip\n").unwrap();
+            }
+            tls.write_all(b"ping\n").unwrap();
+            let mut buf = [0; 5];
+            tls.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"gnip\n");
+            if !server && case == Case::Resume && !second {
+                stored = Some(tls.take_session().expect("ticket"));
+            }
+            tls.close().unwrap();
+            if server {
+                let mut line = String::new();
+                BufReader::new(peer.0.stdout.take().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                assert_eq!(line, "ping\n");
+            } else if !second && case == Case::Resume {
+                persistent = Some(peer);
+            }
         }
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+const RSA: &[(&str, &str)] = &[
+    ("rsa", "rsa_pss_rsae_sha256"),
+    ("rsa", "rsa_pss_rsae_sha384"),
+    ("rsa", "rsa_pss_rsae_sha512"),
+    ("pss256", "rsa_pss_pss_sha256"),
+    ("pss384", "rsa_pss_pss_sha384"),
+    ("pss512", "rsa_pss_pss_sha512"),
+];
+const EC: &[(&str, &str)] = &[("p256", ""), ("p384", ""), ("ed", "")];
+
+macro_rules! suite {
+    ($test:ident, $id:expr, $name:expr, $keys:expr) => {
+        #[test]
+        fn $test() {
+            let v13 = $id >> 8 == 0x13;
+            for (kind, scheme) in $keys {
+                for group in ["X25519", "secp256r1", "secp384r1"] {
+                    exchange($id, $name, group, kind, scheme);
+                }
+                if v13 {
+                    exchange($id, $name, "X25519MLKEM768", kind, scheme);
+                }
+            }
+            let kind = if $name.contains("ECDHE-RSA") {
+                "rsa"
+            } else {
+                "p256"
+            };
+            for case in [Case::Mutual, Case::Resume] {
+                scenario($id, $name, "secp256r1", kind, "", case);
+            }
+            if v13 {
+                scenario($id, $name, "secp384r1", kind, "", Case::Retry);
+            }
+        }
+    };
+}
+
+fn rsa12() -> impl Iterator<Item = (&'static str, &'static str)> {
+    RSA.iter().copied().chain([
+        ("rsa", "rsa_pkcs1_sha256"),
+        ("rsa", "rsa_pkcs1_sha384"),
+        ("rsa", "rsa_pkcs1_sha512"),
+    ])
+}
+
+fn keys13() -> impl Iterator<Item = (&'static str, &'static str)> {
+    RSA.iter()
+        .chain(EC)
+        .copied()
+        .chain([("p521", ""), ("rsa", "")])
+}
+
+suite!(
+    openssl_rsa_aes128,
+    0xc02f,
+    "ECDHE-RSA-AES128-GCM-SHA256",
+    rsa12()
+);
+suite!(
+    openssl_rsa_aes256,
+    0xc030,
+    "ECDHE-RSA-AES256-GCM-SHA384",
+    rsa12()
+);
+suite!(
+    openssl_rsa_chacha,
+    0xcca8,
+    "ECDHE-RSA-CHACHA20-POLY1305",
+    rsa12()
+);
+suite!(
+    openssl_ec_aes128,
+    0xc02b,
+    "ECDHE-ECDSA-AES128-GCM-SHA256",
+    EC
+);
+suite!(
+    openssl_ec_aes256,
+    0xc02c,
+    "ECDHE-ECDSA-AES256-GCM-SHA384",
+    EC
+);
+suite!(
+    openssl_ec_chacha,
+    0xcca9,
+    "ECDHE-ECDSA-CHACHA20-POLY1305",
+    EC
+);
+suite!(
+    openssl_tls13_aes128,
+    0x1301,
+    "TLS_AES_128_GCM_SHA256",
+    keys13()
+);
+suite!(
+    openssl_tls13_aes256,
+    0x1302,
+    "TLS_AES_256_GCM_SHA384",
+    keys13()
+);
+suite!(
+    openssl_tls13_chacha,
+    0x1303,
+    "TLS_CHACHA20_POLY1305_SHA256",
+    keys13()
+);
+
 #[test]
-fn openssl_tls12() {
-    for (id, name, g, k, s) in [
-        (
+fn openssl_extended() {
+    for scheme in ["rsa_pkcs1_sha256", "rsa_pss_rsae_sha256"] {
+        scenario(
+            0xc02f,
+            "ECDHE-RSA-AES128-GCM-SHA256",
+            "X25519",
+            "rsa",
+            scheme,
+            Case::Mutual,
+        );
+    }
+    for case in [Case::Legacy, Case::Strict, Case::Hybrid] {
+        scenario(
             0xc02f,
             "ECDHE-RSA-AES128-GCM-SHA256",
             "X25519",
             "rsa",
             "rsa_pkcs1_sha256",
-        ),
-        (
-            0xc030,
-            "ECDHE-RSA-AES256-GCM-SHA384",
-            "secp256r1",
-            "rsa",
-            "rsa_pkcs1_sha384",
-        ),
-        (
-            0xcca8,
-            "ECDHE-RSA-CHACHA20-POLY1305",
-            "secp384r1",
-            "rsa",
-            "rsa_pss_rsae_sha256",
-        ),
-        (
-            0xc02b,
-            "ECDHE-ECDSA-AES128-GCM-SHA256",
-            "secp256r1",
-            "p256",
-            "",
-        ),
-        (
-            0xc02c,
-            "ECDHE-ECDSA-AES256-GCM-SHA384",
-            "secp384r1",
-            "p384",
-            "",
-        ),
-        (
-            0xcca9,
-            "ECDHE-ECDSA-CHACHA20-POLY1305",
-            "secp256r1",
-            "ed",
-            "",
-        ),
-    ] {
-        exchange(id, name, g, k, s)
+            case,
+        );
     }
-}
-#[test]
-fn openssl_tls13() {
-    for (id, name, g, k) in [
-        (0x1301, "TLS_AES_128_GCM_SHA256", "X25519MLKEM768", "rsa"),
-        (0x1302, "TLS_AES_256_GCM_SHA384", "secp384r1", "p384"),
-        (0x1303, "TLS_CHACHA20_POLY1305_SHA256", "secp256r1", "p256"),
-        (0x1301, "TLS_AES_128_GCM_SHA256", "X25519", "p521"),
-        (0x1302, "TLS_AES_256_GCM_SHA384", "X25519", "ed"),
-    ] {
-        exchange(id, name, g, k, "")
-    }
-}
-
-#[test]
-fn openssl_rsa_signatures() {
-    for (kind, scheme) in [
-        ("rsa", "rsa_pss_rsae_sha256"),
-        ("rsa", "rsa_pss_rsae_sha384"),
-        ("rsa", "rsa_pss_rsae_sha512"),
-        ("pss256", "rsa_pss_pss_sha256"),
-        ("pss384", "rsa_pss_pss_sha384"),
-        ("pss512", "rsa_pss_pss_sha512"),
-    ] {
-        exchange(0x1301, "TLS_AES_128_GCM_SHA256", "X25519", kind, scheme);
-        if scheme != "rsa_pss_rsae_sha256" {
-            exchange(
-                0xc02f,
-                "ECDHE-RSA-AES128-GCM-SHA256",
-                "X25519",
-                kind,
-                scheme,
-            );
-        }
-    }
-    exchange(
-        0xc02f,
-        "ECDHE-RSA-AES128-GCM-SHA256",
-        "X25519",
-        "rsa",
-        "rsa_pkcs1_sha512",
-    );
 }

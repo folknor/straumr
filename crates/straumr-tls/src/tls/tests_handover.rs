@@ -2,7 +2,7 @@
 //! `Connection::import_established`): a server connection is snapshotted
 //! mid-session, the original is dropped, and a connection rebuilt from the
 //! blob carries on with the unmodified peer - for every TLS 1.2 and 1.3
-//! suite, across KeyUpdates, renegotiation and mTLS - plus the refusals:
+//! suite, across KeyUpdates, and mTLS - plus the refusals:
 //! non-quiescent connections and corrupted / unknown-version blobs.
 //!
 //! The harness draws entropy from `rng::OsRng`, so the module needs `std`.
@@ -146,7 +146,6 @@ fn assert_same_session(before: &Connection, after: &Connection) {
     );
     assert_eq!(after.peer_key_updates(), before.peer_key_updates());
     assert_eq!(after.sent_key_updates(), before.sent_key_updates());
-    assert_eq!(after.renegotiation_count(), before.renegotiation_count());
     assert!(after.is_handshake_complete());
     assert!(!after.received_close_notify());
     assert_eq!(exporter(after), exporter(before));
@@ -456,7 +455,7 @@ fn exported_state_debug_is_redacted() {
     assert!(dbg.starts_with("ExportedState([REDACTED;"), "{dbg}");
     assert!(dbg.len() < 64);
     assert_eq!(&blob.as_bytes()[..8], b"PCTLSEST");
-    assert_eq!(&blob.as_bytes()[8..10], &[0, 1]);
+    assert_eq!(&blob.as_bytes()[8..10], &[0, 2]);
     assert_eq!(blob.len(), blob.as_bytes().len());
     assert!(!blob.is_empty());
 }

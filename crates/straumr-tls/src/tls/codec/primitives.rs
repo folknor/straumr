@@ -233,6 +233,7 @@ u16_id!(
         EC_POINT_FORMATS = 0x000b,
         /// signature_algorithms.
         SIGNATURE_ALGORITHMS = 0x000d,
+        SIGNATURE_ALGORITHMS_CERT = 0x0032,
         /// application_layer_protocol_negotiation (ALPN).
         ALPN = 0x0010,
         /// record_size_limit (RFC 8449).
@@ -289,14 +290,8 @@ u16_id!(
         /// Offered in the ClientHello, answered in the ServerHello.
         #[cfg_attr(not(any()), allow(dead_code))]
         CONNECTION_ID = 0x0036,
-        /// quic_transport_parameters (RFC 9001 §8.2 + §18 codepoint registry).
-        /// Body: the opaque transport-parameter list defined by RFC 9000 §18,
-        /// carried verbatim in TLS - the TLS engine treats it as a byte blob
-        /// and delegates encoding/decoding to the QUIC layer via `QuicHooks`.
-        QUIC_TRANSPORT_PARAMETERS = 0x0039,
         /// renegotiation_info (RFC 5746). In TLS 1.2 ClientHello/ServerHello,
-        /// an empty body advertises support for secure renegotiation; a
-        /// renegotiation carries the previous handshake's `verify_data`.
+        /// an empty body advertises support for secure renegotiation.
         RENEGOTIATION_INFO = 0xff01,
         /// CRL stapling, a purecrypto private/experimental extension carried
         /// as a per-certificate extension in the TLS 1.3 `Certificate` message

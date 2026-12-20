@@ -399,3 +399,135 @@ fn cpu_handshakes() {
         );
     }
 }
+
+#[cfg(feature = "tokio")]
+#[test]
+fn tokio_starttls_and_truncation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            for version in [TLSv1_2, TLSv1_3] {
+                for clean in [false, true] {
+                    let (key, cert, _, roots) = support::identity("ed");
+                    let server = Config::builder()
+                        .os_rng()
+                        .identity(vec![cert.to_der().to_vec()], key)
+                        .ticket_key([42; 32])
+                        .build();
+                    let client = Config::builder()
+                        .os_rng()
+                        .roots(roots)
+                        .versions(version, version)
+                        .server_name("localhost")
+                        .build();
+                    let (mut a, mut b) = duplex(1);
+                    let peer = tokio::spawn(async move {
+                        let mut start = [0; 10];
+                        a.read_exact(&mut start).await.unwrap();
+                        assert_eq!(&start, b"STARTTLS\r\n");
+                        a.write_all(b"OK\r\n").await.unwrap();
+                        let mut tls = TlsStream::new_async(a, Connection::server(&server).unwrap())
+                            .await
+                            .unwrap();
+                        let mut data = [0; 9];
+                        tls.read_exact(&mut data).await.unwrap();
+                        assert_eq!(&data, b"plaintext");
+                        tls.write_all(&[7; 16385]).await.unwrap();
+                        tls.flush().await.unwrap();
+                        if clean {
+                            tls.shutdown().await.unwrap();
+                            let mut reply = Vec::new();
+                            tls.read_to_end(&mut reply).await.unwrap();
+                            if version == TLSv1_3 {
+                                assert_eq!(reply, b"end");
+                            }
+                        }
+                    });
+                    b.write_all(b"STARTTLS\r\n").await.unwrap();
+                    let mut response = [0; 4];
+                    b.read_exact(&mut response).await.unwrap();
+                    assert_eq!(&response, b"OK\r\n");
+                    let mut tls = TlsStream::new_async(b, Connection::client(&client).unwrap())
+                        .await
+                        .unwrap();
+                    tls.write_all(b"plaintext").await.unwrap();
+                    let mut data = Vec::new();
+                    let read = tls.read_to_end(&mut data).await;
+                    assert_eq!(data, vec![7; 16385]);
+                    assert!(tls.take_session().is_some());
+                    if clean {
+                        assert_eq!(read.unwrap(), 16385);
+                        if version == TLSv1_3 {
+                            tls.write_all(b"end").await.unwrap();
+                            tls.shutdown().await.unwrap();
+                        }
+                    } else {
+                        assert_eq!(read.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+                    }
+                    peer.await.unwrap();
+                }
+            }
+        })
+        .await
+        .unwrap();
+    });
+}
+
+/// The async driver must deliver the fatal alert before reporting a protocol
+/// error, as the blocking one does. Without it the peer sees a bare EOF.
+#[cfg(feature = "tokio")]
+#[test]
+fn tokio_protocol_error_sends_the_alert() {
+    use straumr_tls::tls::{AlertDescription, Error};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            for version in [TLSv1_2, TLSv1_3] {
+                let (key, cert, _, roots) = support::identity("ed");
+                let server = Config::builder()
+                    .os_rng()
+                    .identity(vec![cert.to_der().to_vec()], key)
+                    .build();
+                let client = Config::builder()
+                    .os_rng()
+                    .roots(roots)
+                    .versions(version, version)
+                    .server_name("localhost")
+                    .build();
+                let (a, b) = duplex(65536);
+                let peer = tokio::spawn(async move {
+                    TlsStream::new_async(a, Connection::server(&server).unwrap())
+                        .await
+                        .unwrap()
+                });
+                let mut tls = TlsStream::new_async(b, Connection::client(&client).unwrap())
+                    .await
+                    .unwrap();
+                let mut peer = peer.await.unwrap();
+                // A record that no key can open.
+                peer.get_mut()
+                    .write_all(&[&[23, 3, 3, 0, 32][..], &[0; 32]].concat())
+                    .await
+                    .unwrap();
+                let mut byte = [0];
+                let error = tls.read(&mut byte).await.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                let error = peer.read(&mut byte).await.unwrap_err();
+                assert!(matches!(
+                    error.get_ref().and_then(|e| e.downcast_ref::<Error>()),
+                    Some(Error::AlertReceived(AlertDescription::BadRecordMac))
+                ));
+            }
+        })
+        .await
+        .unwrap();
+    });
+}

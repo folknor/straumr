@@ -782,106 +782,98 @@ enum State {
     Closed,
 }
 
-/// Snapshot of CH1 extensions that RFC 8446 §4.1.4 requires CH2 to echo
-/// unchanged after a HelloRetryRequest. `None`-valued slots in CH1 must
-/// stay `None` in CH2; present slots must compare byte-equal. The
-/// `pre_shared_key` extension is intentionally not compared: §4.1.4 lets
-/// the client recompute `obfuscated_ticket_age` and the binders and drop
-/// PSKs incompatible with the HRR-selected suite, so a byte-equality test
-/// would falsely reject every PSK retry. The CH2 offer is instead
-/// re-verified from scratch by `try_accept_psk` against the HRR-inclusive
-/// transcript (§4.2.11.2), which is what actually binds it.
-#[derive(Clone)]
+/// RFC 8446 §4.1.4. Keep every invariant extension, including unknown
+/// ones, in wire order. We never issue cookies. Binder verification uses
+/// the retry transcript separately and ages can change across the retry.
 struct Ch1Immutable {
-    random: Random,
-    cipher_suites: Vec<CipherSuite>,
-    legacy_session_id: Vec<u8>,
-    supported_versions: Vec<u8>,
-    signature_algorithms: Vec<u8>,
-    supported_groups: Vec<u8>,
-    server_name: Option<Vec<u8>>,
-    alpn: Option<Vec<u8>>,
-    psk_key_exchange_modes: Option<Vec<u8>>,
-    cert_compression: Option<Vec<u8>>,
-    /// RFC 9001 §8.2 `quic_transport_parameters`. Not in the §4.1.4 list
-    /// (it post-dates RFC 8446), but a client rebuilds CH2 from the same
-    /// inputs as CH1 and re-carries it; the QUIC layer was already handed
-    /// CH1's copy, so CH2's must be the same bytes or the two halves of
-    /// the connection disagree on the parameters in force.
-    quic_transport_parameters: Option<Vec<u8>>,
+    hello: ClientHello,
+    identities: Vec<(Vec<u8>, usize)>,
 }
 
 impl Ch1Immutable {
-    /// Snapshot the CH1 fields that RFC 8446 §4.1.4 binds across the retry.
-    fn from_ch(ch: &ClientHello) -> Self {
-        let dup_owned = |t: ExtensionType| ext::find(&ch.extensions, t).map(|b| b.to_vec());
-        Self {
-            random: ch.random,
-            cipher_suites: ch.cipher_suites.clone(),
-            legacy_session_id: ch.session_id.clone(),
-            supported_versions: dup_owned(ExtensionType::SUPPORTED_VERSIONS).unwrap_or_default(),
-            signature_algorithms: dup_owned(ExtensionType::SIGNATURE_ALGORITHMS)
-                .unwrap_or_default(),
-            supported_groups: dup_owned(ExtensionType::SUPPORTED_GROUPS).unwrap_or_default(),
-            server_name: dup_owned(ExtensionType::SERVER_NAME),
-            alpn: dup_owned(ExtensionType::ALPN),
-            psk_key_exchange_modes: dup_owned(ExtensionType::PSK_KEY_EXCHANGE_MODES),
-            cert_compression: dup_owned(ExtensionType::COMPRESS_CERTIFICATE),
-            quic_transport_parameters: dup_owned(ExtensionType::QUIC_TRANSPORT_PARAMETERS),
-        }
+    fn from_ch(ch: &ClientHello) -> Result<Self, Error> {
+        let mut hello = ch.clone();
+        hello.extensions.retain(|(ty, _)| {
+            !matches!(
+                *ty,
+                ExtensionType::KEY_SHARE
+                    | ExtensionType::EARLY_DATA
+                    | ExtensionType::PRE_SHARED_KEY
+                    | ExtensionType(21)
+            )
+        });
+        let identities = match ext::find(&ch.extensions, ExtensionType::PRE_SHARED_KEY) {
+            Some(body) => {
+                let (ids, binders) = ext::parse_client_pre_shared_key(body)?;
+                ids.into_iter()
+                    .zip(binders)
+                    .map(|((id, _), binder)| (id, binder.len()))
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        Ok(Self { hello, identities })
     }
 
-    /// Verify CH2 echoes every binding from CH1, returning
-    /// `Error::IllegalParameter` on any drift.
-    fn verify_ch2_matches(&self, ch2: &ClientHello) -> Result<(), Error> {
-        if ch2.random != self.random
-            || ch2.cipher_suites != self.cipher_suites
-            || ch2.session_id != self.legacy_session_id
+    fn verify_ch2_matches(&self, ch: &ClientHello, hash_len: usize) -> Result<(), Error> {
+        let retry = Self::from_ch(ch)?;
+        if self.hello != retry.hello
+            || ext::find(&ch.extensions, ExtensionType::EARLY_DATA).is_some()
         {
             return Err(Error::IllegalParameter);
         }
-        let ext_eq = |t: ExtensionType, want: &[u8]| -> bool {
-            match ext::find(&ch2.extensions, t) {
-                Some(b) => b == want,
-                None => want.is_empty(),
+        // RFC 8446 §4.1.4 permits dropping only incompatible PSKs.
+        // Our SHA-256 and SHA-384 suites have distinct binder lengths.
+        let mut remaining = retry.identities.iter().peekable();
+        for identity in &self.identities {
+            if remaining.peek() == Some(&identity) {
+                remaining.next();
+            } else if identity.1 == hash_len {
+                return Err(Error::IllegalParameter);
             }
-        };
-        let opt_ext_eq = |t: ExtensionType, want: &Option<Vec<u8>>| -> bool {
-            match (ext::find(&ch2.extensions, t), want) {
-                (Some(b), Some(w)) => b == w.as_slice(),
-                (None, None) => true,
-                _ => false,
-            }
-        };
-        if !ext_eq(ExtensionType::SUPPORTED_VERSIONS, &self.supported_versions)
-            || !ext_eq(
-                ExtensionType::SIGNATURE_ALGORITHMS,
-                &self.signature_algorithms,
-            )
-            || !ext_eq(ExtensionType::SUPPORTED_GROUPS, &self.supported_groups)
-            || !opt_ext_eq(ExtensionType::SERVER_NAME, &self.server_name)
-            || !opt_ext_eq(ExtensionType::ALPN, &self.alpn)
-            || !opt_ext_eq(
-                ExtensionType::PSK_KEY_EXCHANGE_MODES,
-                &self.psk_key_exchange_modes,
-            )
-            || !opt_ext_eq(ExtensionType::COMPRESS_CERTIFICATE, &self.cert_compression)
-            || !opt_ext_eq(
-                ExtensionType::QUIC_TRANSPORT_PARAMETERS,
-                &self.quic_transport_parameters,
-            )
-        {
-            return Err(Error::IllegalParameter);
         }
-        // RFC 8446 §4.2.10: 0-RTT MUST NOT appear after HRR.
-        if ext::find(&ch2.extensions, ExtensionType::EARLY_DATA).is_some() {
+        if remaining.next().is_some() {
             return Err(Error::IllegalParameter);
         }
         Ok(())
     }
 }
 
-/// A TLS 1.3 server connection.
+#[test]
+fn retry_keeps_unknown_extensions_and_psk_order() {
+    let psk = |id| {
+        ext::client_pre_shared_key_placeholder(&[(alloc::vec![id], 1, 32)])
+            .unwrap()
+            .0
+    };
+    let mut hello = ClientHello {
+        legacy_version: 0x0303,
+        random: [1; 32],
+        session_id: Vec::new(),
+        cipher_suites: alloc::vec![CipherSuite(0x1301)],
+        extensions: alloc::vec![(ExtensionType(0xff11), alloc::vec![7]), psk(3)],
+    };
+    let first = Ch1Immutable::from_ch(&hello).unwrap();
+    hello.extensions[1] = psk(4);
+    assert_eq!(
+        first.verify_ch2_matches(&hello, 32),
+        Err(Error::IllegalParameter)
+    );
+    hello.extensions[1] = (ExtensionType(21), alloc::vec![0;16]);
+    assert_eq!(
+        first.verify_ch2_matches(&hello, 32),
+        Err(Error::IllegalParameter)
+    );
+    first.verify_ch2_matches(&hello, 48).unwrap();
+    hello.extensions[1] = psk(3);
+    first.verify_ch2_matches(&hello, 32).unwrap();
+    hello.extensions[0].1[0] = 8;
+    assert_eq!(
+        first.verify_ch2_matches(&hello, 32),
+        Err(Error::IllegalParameter)
+    );
+}
+
 /// State stashed while the server flight is suspended awaiting an external
 /// `CertificateVerify` signature (see [`ServerKey::External`]). Holds the bytes
 /// the caller must sign plus everything `finish_server_flight` needs once the
@@ -904,6 +896,7 @@ struct PendingServerFlight {
     ch_random: [u8; 32],
 }
 
+/// A TLS 1.3 server connection.
 pub struct ServerConnection<R: RngCore> {
     core: ConnectionCore,
     config: ServerConfig,
@@ -954,6 +947,8 @@ pub struct ServerConnection<R: RngCore> {
     /// Set once after the handshake completes to drive one-shot
     /// NewSessionTicket emission on the next process loop.
     pending_nst: bool,
+    #[cfg(test)]
+    test_ticket_time: Option<u64>,
     /// `resumption_master_secret`, computed at the client's Finished. Seed
     /// for ticket PSKs.
     rms: Option<Secret>,
@@ -1015,25 +1010,6 @@ pub struct ServerConnection<R: RngCore> {
     #[cfg(test)]
     server_hs_secret: Option<Secret>,
 
-    /// Which framing mode this engine runs in (TLS / DTLS / QUIC).
-    ///
-    /// In `Tls` mode (the default) the engine emits TLS records and behaves
-    /// identically to pre-Phase-3 builds. In `Quic` mode the engine bypasses
-    /// the record layer entirely: every handshake message is surfaced to
-    /// the QUIC layer through `hooks`, no `ChangeCipherSpec` is emitted,
-    /// and the record crypter is never installed (RFC 9001 §4-§5, §8.4).
-    engine_mode: super::super::quic_hooks::EngineMode,
-    /// QUIC-layer callback set (Phase 4+). `Some` only in `EngineMode::Quic`.
-    hooks: Option<super::super::quic_hooks::BoxedHooks>,
-    /// Whether we have already seen the client's `quic_transport_parameters`
-    /// extension and dispatched it via [`QuicHooks::on_peer_transport_params`].
-    /// Used to enforce the RFC 9001 §8.2 "at most once" rule on top of the
-    /// existing TLS extension-uniqueness check.
-    peer_quic_params_seen: bool,
-    /// QUIC mode: the encryption level the handshake bytes being processed
-    /// arrived at (RFC 9001 §4.1.3), checked against the level each
-    /// message is allowed at. `None` before the first QUIC feed.
-    quic_rx_level: Option<super::super::quic_hooks::Level>,
     /// Whether the client advertised `status_request` (OCSP stapling, RFC
     /// 6066 §8) in its `ClientHello`. Gates emission of the per-cert
     /// `status_request` extension on the leaf `CertificateEntry`
@@ -1076,39 +1052,6 @@ impl<R: RngCore> ServerConnection<R> {
     /// Creates a server awaiting a `ClientHello`. `rng` supplies the server
     /// random, the ephemeral key share, and (for RSA) the PSS salt.
     pub fn new(config: ServerConfig, rng: R) -> Self {
-        Self::new_with_mode(config, rng, super::super::quic_hooks::EngineMode::Tls, None)
-    }
-
-    /// QUIC-mode constructor (RFC 9001). Mirrors
-    /// [`ClientConnection::new_for_quic`]: the engine runs the same TLS 1.3
-    /// state machine but surfaces handshake messages and traffic secrets
-    /// through `hooks` instead of producing record bytes. See
-    /// [`crate::tls::quic_hooks`] for the call shape.
-    // Used by the QUIC engine path (lands in Phase 4); silent otherwise.
-    #[allow(dead_code)]
-    pub(crate) fn new_for_quic(
-        config: ServerConfig,
-        rng: R,
-        hooks: super::super::quic_hooks::BoxedHooks,
-    ) -> Self {
-        Self::new_with_mode(
-            config,
-            rng,
-            super::super::quic_hooks::EngineMode::Quic,
-            Some(hooks),
-        )
-    }
-
-    /// Inner constructor shared by [`new`] (TLS / DTLS) and
-    /// [`new_for_quic`] (QUIC). The only material differences live in
-    /// `engine_mode` and `hooks`; every other field is initialized
-    /// identically across modes.
-    fn new_with_mode(
-        config: ServerConfig,
-        rng: R,
-        engine_mode: super::super::quic_hooks::EngineMode,
-        hooks: Option<super::super::quic_hooks::BoxedHooks>,
-    ) -> Self {
         // RFC 8446 §5: a change_cipher_spec record received before the first
         // ClientHello is an unexpected record type, not middlebox noise.
         let mut core = ConnectionCore::new();
@@ -1135,6 +1078,8 @@ impl<R: RngCore> ServerConnection<R> {
             external_psk_identity: None,
             client_psk_modes: Vec::new(),
             pending_nst: false,
+            #[cfg(test)]
+            test_ticket_time: None,
             rms: None,
             ks: None,
             early_data_accepted: false,
@@ -1149,10 +1094,6 @@ impl<R: RngCore> ServerConnection<R> {
             resumed_client_auth_secs: None,
             #[cfg(test)]
             server_hs_secret: None,
-            engine_mode,
-            hooks,
-            peer_quic_params_seen: false,
-            quic_rx_level: None,
             peer_offered_ocsp_staple: false,
             peer_offered_server_cert_type: false,
             peer_offered_client_cert_type: false,
@@ -1165,27 +1106,6 @@ impl<R: RngCore> ServerConnection<R> {
             early_data_offered: false,
             peer_key_updates: 0,
             sent_key_updates: 0,
-        }
-    }
-
-    /// Emits a handshake message at the right encryption level for the
-    /// current [`EngineMode`]. See
-    /// [`ClientConnection::emit_handshake_at`](super::client::ClientConnection)
-    /// for the rationale and the transcript-feed invariant.
-    #[inline]
-    fn emit_handshake_at(
-        &mut self,
-        level: super::super::quic_hooks::Level,
-        msg: alloc::vec::Vec<u8>,
-    ) {
-        use super::super::quic_hooks::EngineMode;
-        if self.engine_mode == EngineMode::Quic {
-            if let Some(h) = self.hooks.as_mut() {
-                h.on_handshake_data(level, &msg);
-            }
-            self.core.transcript_only(&msg);
-        } else {
-            self.core.emit_handshake(msg);
         }
     }
 
@@ -1254,87 +1174,15 @@ impl<R: RngCore> ServerConnection<R> {
         // `hash_with_appended` so the HRR-with-zeros doesn't pollute the
         // real transcript before we patch.
 
-        // Feed HRR to the transcript and ship it on the wire. HRR rides at
-        // the same encryption level as the initial ServerHello (Initial in
-        // QUIC, plaintext record in TLS / DTLS).
-        self.emit_handshake_at(super::super::quic_hooks::Level::Initial, hrr);
+        self.core.emit_handshake(hrr);
 
         // Stash CH1's binding so we can validate CH2 against it, the suite
         // we picked, and the group we asked for.
-        self.hrr_ch1_immutable = Some(Ch1Immutable::from_ch(ch));
+        self.hrr_ch1_immutable = Some(Ch1Immutable::from_ch(ch)?);
         self.hrr_selected_group = Some(selected_group);
         self.suite = Some(suite);
         self.state = State::WaitClientHelloRetry;
         Ok(())
-    }
-
-    /// Surfaces a freshly derived TLS 1.3 traffic secret to the QUIC layer.
-    /// No-op in TLS / DTLS mode.
-    #[inline]
-    fn notify_traffic_secret(
-        &mut self,
-        level: super::super::quic_hooks::Level,
-        dir: super::super::quic_hooks::Direction,
-        secret: &[u8],
-    ) {
-        use super::super::quic_hooks::EngineMode;
-        if self.engine_mode == EngineMode::Quic
-            && let Some(h) = self.hooks.as_mut()
-        {
-            h.on_traffic_secret(level, dir, secret);
-        }
-    }
-
-    /// Whether record-layer key installation should be skipped (QUIC mode).
-    #[inline]
-    fn skip_record_keys(&self) -> bool {
-        self.engine_mode == super::super::quic_hooks::EngineMode::Quic
-    }
-
-    /// QUIC mode (RFC 9001): hand the engine reassembled CRYPTO-frame
-    /// handshake bytes at the given encryption level, then drive the
-    /// state machine. Mirrors `read_tls` + `process_new_packets`.
-    ///
-    /// Every message is checked against the encryption level its state
-    /// expects (RFC 9001 §4.1.3: ClientHello at Initial, the client's
-    /// Certificate / CertificateVerify / Finished at Handshake,
-    /// post-handshake messages at 1-RTT); a message at the wrong level, or
-    /// a level change in the middle of a message, is `unexpected_message`.
-    // Used by the QUIC engine path (lands in Phase 4); silent otherwise.
-    #[allow(dead_code)]
-    pub(crate) fn process_quic_handshake_bytes(
-        &mut self,
-        level: super::super::quic_hooks::Level,
-        bytes: &[u8],
-    ) -> Result<(), Error> {
-        debug_assert_eq!(
-            self.engine_mode,
-            super::super::quic_hooks::EngineMode::Quic,
-            "process_quic_handshake_bytes called outside QUIC mode"
-        );
-        if self.core.has_pending_handshake_bytes() && self.quic_rx_level != Some(level) {
-            let e = Error::UnexpectedMessage;
-            self.core.send_alert(alert_for(&e));
-            self.close();
-            return Err(e);
-        }
-        self.quic_rx_level = Some(level);
-        self.core.quic_feed_handshake(bytes)?;
-        self.process_new_packets()
-    }
-
-    /// QUIC mode: the encryption level a handshake message is allowed at in
-    /// the current state (RFC 9001 §4.1.3).
-    fn expected_quic_level(&self) -> super::super::quic_hooks::Level {
-        use super::super::quic_hooks::Level;
-        match self.state {
-            State::WaitClientHello | State::WaitClientHelloRetry => Level::Initial,
-            State::WaitClientCertificate
-            | State::WaitClientCertVerify
-            | State::WaitClientFinished
-            | State::AwaitingCertVerifySignature => Level::Handshake,
-            State::Connected | State::Closed => Level::OneRtt,
-        }
     }
 
     /// The peer's certificate chain in wire order (DER), leaf first. Empty
@@ -1587,15 +1435,8 @@ impl<R: RngCore> ServerConnection<R> {
         self.handle_handshake(msg)
     }
 
-    /// RFC 8446 §5.5: initiate a `KeyUpdate` once the write side approaches
-    /// the per-key record-sequence cap, so `emit_record` never has to drop a
-    /// record. Silent no-op in QUIC mode (RFC 9001 §6 forbids TLS
-    /// `KeyUpdate`; QUIC rekeys via the Key Phase bit) and before the
-    /// application keys are installed.
     fn maybe_auto_key_update(&mut self) -> Result<(), Error> {
-        if self.engine_mode == super::super::quic_hooks::EngineMode::Quic
-            || self.server_app_secret.is_none()
-        {
+        if self.server_app_secret.is_none() {
             return Ok(());
         }
         // A reply owed to the peer's KeyUpdate(update_requested) precedes
@@ -1726,6 +1567,14 @@ impl<R: RngCore> ServerConnection<R> {
                     }
                 }
                 Ok(Some(Incoming::Alert(alert))) => {
+                    if alert.description == AlertDescription::UserCanceled {
+                        if let Err(e) = self.core.budget.control() {
+                            self.core.send_alert(alert_for(&e));
+                            self.close();
+                            return Err(e);
+                        }
+                        continue;
+                    }
                     if alert.description == AlertDescription::CloseNotify {
                         // Before the handshake completes the peer is not
                         // authenticated (and an unprotected alert is trivially
@@ -1735,8 +1584,7 @@ impl<R: RngCore> ServerConnection<R> {
                             self.close();
                             return Err(Error::AlertReceived(AlertDescription::CloseNotify));
                         }
-                        self.received_close_notify = true;
-                        self.close();
+                        self.received_close_notify = true; // The TLS 1.3 write side remains open.
                         // RFC 8446 §6.1: whatever follows the closure alert
                         // is ignored, including bytes already buffered.
                         self.core.discard_input();
@@ -1772,36 +1620,15 @@ impl<R: RngCore> ServerConnection<R> {
     fn handle_handshake(&mut self, msg: Vec<u8>) -> Result<(), Error> {
         let mut c = ReadCursor::new(&msg);
         let (msg_type, body) = read_handshake(&mut c)?;
-        if self.engine_mode == super::super::quic_hooks::EngineMode::Quic
-            && self
-                .quic_rx_level
-                .is_some_and(|l| l != self.expected_quic_level())
-        {
-            return Err(Error::UnexpectedMessage);
-        }
         match self.state {
             State::WaitClientHello => self.on_client_hello(msg_type, body, &msg),
             State::WaitClientHelloRetry => self.on_client_hello_retry(msg_type, body, &msg),
             State::WaitClientCertificate => self.on_client_certificate(msg_type, body, &msg),
             State::WaitClientCertVerify => self.on_client_cert_verify(msg_type, body, &msg),
             State::WaitClientFinished => {
-                // Under 0-RTT acceptance the client sends EndOfEarlyData
-                // (under the early key) before its Finished. Receiving it
-                // installs the client-handshake read key.
-                // RFC 8446 §4.5: when the server accepted early data the
-                // client MUST send EndOfEarlyData before its Finished. It is
-                // not optional - accepting a Finished straight off the early
-                // key would leave `early_data_routing` armed, so every byte
-                // of the client's authenticated 1-RTT stream would land in
-                // the replayable `early_in` quarantine instead of `app_in`.
-                //
-                // RFC 9001 §8.3 removes EndOfEarlyData from QUIC entirely
-                // (the 0-RTT packet number space ends the flight instead), so
-                // the requirement applies to the TLS/DTLS record path only.
                 if self.early_data_accepted
                     && self.deferred_chts.is_some()
                     && msg_type != hs_type::END_OF_EARLY_DATA
-                    && self.engine_mode != super::super::quic_hooks::EngineMode::Quic
                 {
                     return Err(Error::UnexpectedMessage);
                 }
@@ -1811,10 +1638,6 @@ impl<R: RngCore> ServerConnection<R> {
                 {
                     if !body.is_empty() {
                         return Err(Error::IllegalParameter);
-                    }
-                    // RFC 9001 §8.3 forbids EndOfEarlyData in QUIC.
-                    if self.engine_mode == super::super::quic_hooks::EngineMode::Quic {
-                        return Err(Error::UnexpectedMessage);
                     }
                     let suite = self.suite.expect("suite set");
                     let chts = self.deferred_chts.take().expect("deferred chts");
@@ -1861,16 +1684,10 @@ impl<R: RngCore> ServerConnection<R> {
     /// can stream them back to back. Past that many in a row with no other
     /// traffic the connection is failed as `PeerMisbehaved`.
     fn handle_key_update(&mut self, body: &[u8]) -> Result<(), Error> {
-        // RFC 9001 §6: QUIC carries no TLS `KeyUpdate` - key updates happen
-        // in the QUIC layer via the Key Phase bit. A peer sending one over a
-        // QUIC handshake stream is misbehaving; reject it with
-        // `unexpected_message` rather than re-keying a record layer that
-        // isn't there (and, when it asks for a reply, walking into
-        // `send_key_update`'s QUIC refusal).
-        if self.engine_mode == super::super::quic_hooks::EngineMode::Quic {
-            return Err(Error::UnexpectedMessage);
-        }
         let ku = KeyUpdate::decode(body)?;
+        if ku.request_update {
+            self.core.budget.control()?;
+        }
         // Flood guard: a KeyUpdate that was the only record under the key it
         // retires extends the back-to-back run; any other traffic under that
         // key resets it.
@@ -1901,11 +1718,6 @@ impl<R: RngCore> ServerConnection<R> {
 
     /// Emits a `KeyUpdate` and rolls the write side forward.
     fn send_key_update(&mut self, request_peer_update: bool) -> Result<(), Error> {
-        // RFC 9001 §6: TLS 1.3 `KeyUpdate` is not used in QUIC - refuse
-        // rather than produce a malformed flight.
-        if self.engine_mode == super::super::quic_hooks::EngineMode::Quic {
-            return Err(Error::InappropriateState);
-        }
         let suite = self.suite.ok_or(Error::InappropriateState)?;
         let ku = KeyUpdate {
             request_update: request_peer_update,
@@ -1922,6 +1734,11 @@ impl<R: RngCore> ServerConnection<R> {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn emit_key_update_for_test(&mut self) -> Result<(), Error> {
+        self.send_key_update(true)
+    }
+
     /// Requests a key update from the peer; symmetric to
     /// [`ClientConnection::request_key_update`](super::ClientConnection::request_key_update).
     // Not yet surfaced by the public `ServerConnection` wrapper (that type
@@ -1929,7 +1746,7 @@ impl<R: RngCore> ServerConnection<R> {
     // automatic rekey in `maybe_auto_key_update` uses the same machinery.
     #[allow(dead_code)]
     pub fn request_key_update(&mut self) -> Result<(), Error> {
-        if !matches!(self.state, State::Connected) {
+        if self.state != State::Connected || self.core.sent_close_notify() {
             return Err(Error::InappropriateState);
         }
         self.send_key_update(true)
@@ -1963,28 +1780,17 @@ impl<R: RngCore> ServerConnection<R> {
             return Err(Error::UnexpectedMessage);
         }
 
-        // ECH (draft-ietf-tls-esni-22 §6): if a keyring is configured and
-        // the outer CH carries `encrypted_client_hello` (outer form), try
-        // to HPKE-decap and substitute the recovered inner CH bytes for
-        // `raw`/`body` throughout the rest of this function. On accept,
-        // every downstream extension parse (SNI, ALPN, PSK, signature
-        // algorithms...) reflects the inner intent and the transcript
-        // naturally builds over the inner CH. On reject, we continue
-        // under the outer CH and flag the state so EE can ship
-        // `retry_configs` (Wave 3b.4).
-        //
-        // CH1 path (`is_retry = false`): the HPKE decap runs at seq=0 and
-        // we retain the live `ReceiverContext` inside
-        // `EchServerHandshakeState::Accepted` so a subsequent HRR retry
-        // can decap CH2-outer with the same context at seq=1 per
-        // draft §7.2.2.
-        //
-        // CH2 path (`is_retry = true`): we reach here on the HRR retry,
-        // re-use the retained receiver via `try_decap_inner_retry`, and
-        // hand the recovered inner CH2 bytes back through the same
-        // `body`/`raw` substitution as CH1.
-
+        self.core.require_handshake_boundary()?;
         let ch = ClientHello::decode(body)?;
+        if ext::find(&ch.extensions, ExtensionType(44)).is_some()
+            || ext::find(&ch.extensions, ExtensionType(21))
+                .is_some_and(|p| p.iter().any(|&x| x != 0))
+            || ext::find(&ch.extensions, ExtensionType::EARLY_DATA).is_some_and(|b| {
+                !b.is_empty() || ext::find(&ch.extensions, ExtensionType::PRE_SHARED_KEY).is_none()
+            })
+        {
+            return Err(Error::IllegalParameter);
+        }
         // RFC 8446 §5: from the first ClientHello on, a peer in middlebox-
         // compatibility mode may send a dummy change_cipher_spec (it does so
         // right after CH2 following an HRR); drop those until its Finished.
@@ -2000,9 +1806,11 @@ impl<R: RngCore> ServerConnection<R> {
             let snap = self
                 .hrr_ch1_immutable
                 .as_ref()
-                .ok_or(Error::HandshakeFailure)?
-                .clone();
-            snap.verify_ch2_matches(&ch)?;
+                .ok_or(Error::HandshakeFailure)?;
+            snap.verify_ch2_matches(
+                &ch,
+                self.suite.ok_or(Error::HandshakeFailure)?.hash.output_len(),
+            )?;
         }
 
         // RFC 7507 §3: TLS_FALLBACK_SCSV (0x5600) in the offered suite list
@@ -2102,10 +1910,6 @@ impl<R: RngCore> ServerConnection<R> {
         // result, but using the cached value avoids any risk of drift.
         let suite = if is_retry {
             let suite = self.suite.ok_or(Error::HandshakeFailure)?;
-            // RFC 8446 §4.1.4: the client may only keep PSKs compatible
-            // with the HRR-indicated cipher suite; a CH2 PSK whose hash
-            // disagrees with the pinned suite is a protocol violation, not
-            // a reason to renegotiate the suite.
             if psk_state.as_ref().is_some_and(|s| s.hash != suite.hash) {
                 return Err(Error::IllegalParameter);
             }
@@ -2171,7 +1975,7 @@ impl<R: RngCore> ServerConnection<R> {
         // MUST abort with `illegal_parameter` otherwise. Checked only once
         // the offer is known to be 1.3 so a 1.2-only client offering
         // DEFLATE still gets the (more useful) `protocol_version` alert.
-        if ClientHello::legacy_compression_methods(body)? != [0] {
+        if ch.legacy_version != 0x0303 || ClientHello::legacy_compression_methods(body)? != [0] {
             return Err(Error::IllegalParameter);
         }
 
@@ -2201,6 +2005,22 @@ impl<R: RngCore> ServerConnection<R> {
         }
         if has_key_share != has_supported_groups {
             return Err(Error::MissingExtension);
+        }
+        // RFC 8446 §4.2.8 requires a subsequence in preference order.
+        if let (Some(groups), Some(shares)) = (
+            ext::find(&ch.extensions, ExtensionType::SUPPORTED_GROUPS),
+            ext::find(&ch.extensions, ExtensionType::KEY_SHARE),
+        ) {
+            let mut supported = ext::parse_supported_groups(groups)?.into_iter();
+            let mut seen = alloc::collections::BTreeSet::new();
+            for (group, _) in ext::parse_client_key_shares(shares)? {
+                if !seen.insert(group.0) || !supported.any(|g| g == group) {
+                    return Err(Error::IllegalParameter);
+                }
+            }
+        }
+        if let Some(body) = ext::find(&ch.extensions, ExtensionType::SIGNATURE_ALGORITHMS_CERT) {
+            ext::parse_signature_algorithms(body)?;
         }
         let psk_ke_offered = psk_offered
             && psk_modes
@@ -2353,35 +2173,6 @@ impl<R: RngCore> ServerConnection<R> {
             }
         }
 
-        // RFC 9001 §8.2: in QUIC mode the client's transport parameters
-        // ride in the ClientHello as extension 0x0039. Hand the opaque
-        // body to the QUIC layer verbatim; reject duplicates per the
-        // "at most once" rule.
-        //
-        // The retry ClientHello after a HelloRetryRequest legitimately
-        // re-carries the extension (the client rebuilds CH2 from the same
-        // inputs as CH1). That is not a second set of parameters: CH2's
-        // copy was already checked byte-equal to CH1's by
-        // `verify_ch2_matches`, and the QUIC layer received CH1's, so it is
-        // neither re-dispatched nor rejected here. Only a *different* body
-        // - or one that appears in CH2 without having been in CH1 - fails
-        // the handshake (`illegal_parameter`, from the CH1/CH2 comparison).
-        if self.engine_mode == super::super::quic_hooks::EngineMode::Quic
-            && let Some(qtp_body) =
-                ext::find(&ch.extensions, ExtensionType::QUIC_TRANSPORT_PARAMETERS)
-        {
-            if self.peer_quic_params_seen {
-                if !is_retry {
-                    return Err(Error::IllegalParameter);
-                }
-            } else {
-                self.peer_quic_params_seen = true;
-                if let Some(h) = self.hooks.as_mut() {
-                    h.on_peer_transport_params(qtp_body);
-                }
-            }
-        }
-
         // On retry, `set_alg` was already called at CH1 time and the
         // transcript already holds `message_hash(Hash(CH1)) || HRR`; we just
         // append CH2 here. RFC 8446 §4.4.1 fixes this ordering.
@@ -2431,7 +2222,7 @@ impl<R: RngCore> ServerConnection<R> {
                 // the skip window so they are discarded - up to the same
                 // budget the post-CH2 fallback uses - instead of killing
                 // the retry with `unexpected_message`.
-                if client_offered_early && !self.skip_record_keys() {
+                if client_offered_early {
                     let budget = (self.config.max_early_data_size as usize)
                         .max(MIN_SKIP_EARLY_DATA_BUDGET)
                         .saturating_add(SKIP_EARLY_DATA_OVERHEAD);
@@ -2473,7 +2264,7 @@ impl<R: RngCore> ServerConnection<R> {
                     .copied()
                     .find(|g| usable(g) && supported.contains(g))
                     .ok_or(Error::HandshakeFailure)?;
-                if client_offered_early && !self.skip_record_keys() {
+                if client_offered_early {
                     let budget = (self.config.max_early_data_size as usize)
                         .max(MIN_SKIP_EARLY_DATA_BUDGET)
                         .saturating_add(SKIP_EARLY_DATA_OVERHEAD);
@@ -2503,13 +2294,7 @@ impl<R: RngCore> ServerConnection<R> {
             // decrement this; underflow tears the connection down with
             // `unexpected_message`.
             self.early_data_remaining = Some(self.config.max_early_data_size);
-            // QUIC layer hook: the server reads 0-RTT under `cets`.
-            self.notify_traffic_secret(
-                super::super::quic_hooks::Level::EarlyData,
-                super::super::quic_hooks::Direction::Rx,
-                cets.as_slice(),
-            );
-            if !self.skip_record_keys() {
+            {
                 self.core.set_read(suite.crypter(&cets))?;
                 // Quarantine: while the early-data read key is installed,
                 // decrypted application plaintext is replayable 0-RTT data
@@ -2519,7 +2304,7 @@ impl<R: RngCore> ServerConnection<R> {
             }
             Some(cets)
         } else {
-            if client_offered_early && !self.skip_record_keys() {
+            if client_offered_early {
                 // RFC 8446 §4.2.10: the client is already sending 0-RTT
                 // records we have no key for. A server that rejects early
                 // data MUST skip past those records - attempt to deprotect
@@ -2649,9 +2434,7 @@ impl<R: RngCore> ServerConnection<R> {
         // zero-tail SH appended so the signal hash does not pollute the
         // real transcript that emit_handshake_at will feed next.
 
-        // RFC 9001 §4.1.4: ServerHello rides at the Initial encryption level
-        // in QUIC; in TLS / DTLS mode this just goes into the record stream.
-        self.emit_handshake_at(super::super::quic_hooks::Level::Initial, server_hello);
+        self.core.emit_handshake(server_hello);
 
         let th = self.core.transcript.current_hash();
         let chts = ks.client_handshake_traffic_secret(th.as_slice());
@@ -2670,35 +2453,14 @@ impl<R: RngCore> ServerConnection<R> {
             );
         }
 
-        // QUIC layer hooks (RFC 9001 §5.1) at Handshake level. Server
-        // writes with `shts`, reads with `chts` - DO NOT FLIP.
-        self.notify_traffic_secret(
-            super::super::quic_hooks::Level::Handshake,
-            super::super::quic_hooks::Direction::Tx,
-            shts.as_slice(),
-        );
-        self.notify_traffic_secret(
-            super::super::quic_hooks::Level::Handshake,
-            super::super::quic_hooks::Direction::Rx,
-            chts.as_slice(),
-        );
-
-        // Server writes with the server handshake key. The read key was set
-        // to client_early_traffic_secret above when accepting 0-RTT; in that
-        // case we stash chts for installation at EndOfEarlyData. Otherwise
-        // install chts now. In QUIC mode the record crypter is never
-        // installed (the QUIC layer holds the per-level AEAD state).
-        if !self.skip_record_keys() {
+        {
             self.core.set_write(suite.crypter(&shts));
             if self.early_data_accepted {
                 self.deferred_chts = Some(chts.clone());
             } else {
                 self.core.set_read(suite.crypter(&chts))?;
             }
-            // RFC 9001 §8.4: ChangeCipherSpec MUST NOT appear in QUIC.
             self.core.emit_ccs();
-        } else if self.early_data_accepted {
-            self.deferred_chts = Some(chts.clone());
         }
 
         // Encrypted server flight. Under PSK resumption we omit Certificate
@@ -2770,8 +2532,7 @@ impl<R: RngCore> ServerConnection<R> {
             b.extend_from_slice(&scheme.0.to_be_bytes());
             with_len_u16(b, |s| s.extend_from_slice(signature));
         });
-        // RFC 9001 §4.1.4: CertificateVerify rides at Handshake level.
-        self.emit_handshake_at(super::super::quic_hooks::Level::Handshake, msg);
+        self.core.emit_handshake(msg);
     }
 
     /// The flight tail shared by the inline and external-signing paths: sends
@@ -2799,24 +2560,9 @@ impl<R: RngCore> ServerConnection<R> {
             kl.log("SERVER_TRAFFIC_SECRET_0", &ch_random, sats.as_slice());
             kl.log("EXPORTER_SECRET", &ch_random, ems.as_slice());
         }
-        // QUIC layer hooks at 1-RTT level. Server writes with `sats`,
-        // reads with `cats` - DO NOT FLIP.
-        self.notify_traffic_secret(
-            super::super::quic_hooks::Level::OneRtt,
-            super::super::quic_hooks::Direction::Tx,
-            sats.as_slice(),
-        );
-        self.notify_traffic_secret(
-            super::super::quic_hooks::Level::OneRtt,
-            super::super::quic_hooks::Direction::Rx,
-            cats.as_slice(),
-        );
         self.exporter_secret = Some(ems);
 
-        // The server's subsequent writes use the application key; it still
-        // reads the client Finished with the client handshake key. Skip in
-        // QUIC mode - the QUIC layer holds 1-RTT AEAD state itself.
-        if !self.skip_record_keys() {
+        {
             self.core.set_write(suite.crypter(&sats));
         }
 
@@ -2969,18 +2715,6 @@ impl<R: RngCore> ServerConnection<R> {
     }
 
     fn send_encrypted_extensions(&mut self) {
-        // Whether to add the QUIC transport parameters extension, and the
-        // body to put there. Cache outside the builder closure so we don't
-        // re-borrow `self` from inside.
-        let quic_tp: Option<alloc::vec::Vec<u8>> =
-            if self.engine_mode == super::super::quic_hooks::EngineMode::Quic {
-                self.hooks.as_ref().and_then(|h| {
-                    let body = h.our_transport_params();
-                    if body.is_empty() { None } else { Some(body) }
-                })
-            } else {
-                None
-            };
         let mut msg = alloc::vec![hs_type::ENCRYPTED_EXTENSIONS];
         with_len_u24(&mut msg, |b| {
             with_len_u16(b, |exts| {
@@ -3007,16 +2741,6 @@ impl<R: RngCore> ServerConnection<R> {
                     crate::tls::codec::put_u16(exts, ty.0);
                     crate::tls::codec::with_len_u16(exts, |_| {});
                 }
-                // RFC 9001 §8.2: in QUIC mode the server's transport
-                // parameters ride in EE as extension 0x0039 (opaque body).
-                if let Some(qtp) = quic_tp.as_ref() {
-                    crate::tls::codec::put_u16(exts, ExtensionType::QUIC_TRANSPORT_PARAMETERS.0);
-                    crate::tls::codec::with_len_u16(exts, |b| b.extend_from_slice(qtp));
-                }
-                // RFC 7250 §4.2: echo server_certificate_type /
-                // client_certificate_type selection back if-and-only-if the
-                // client offered the extension. Echoing X.509 explicitly is
-                // legal and removes ambiguity.
                 #[cfg(test)]
                 let echo_server_cert_type =
                     self.peer_offered_server_cert_type && !self.suppress_server_cert_type_echo;
@@ -3049,8 +2773,7 @@ impl<R: RngCore> ServerConnection<R> {
                 // is omitted entirely.
             });
         });
-        // RFC 9001 §4.1.4: EncryptedExtensions rides at Handshake level.
-        self.emit_handshake_at(super::super::quic_hooks::Level::Handshake, msg);
+        self.core.emit_handshake(msg);
     }
 
     fn send_certificate(&mut self) {
@@ -3074,7 +2797,7 @@ impl<R: RngCore> ServerConnection<R> {
                     with_len_u16(list, |_| {});
                 });
             });
-            self.emit_handshake_at(super::super::quic_hooks::Level::Handshake, msg);
+            self.core.emit_handshake(msg);
             return;
         }
         let mut msg = alloc::vec![hs_type::CERTIFICATE];
@@ -3116,8 +2839,7 @@ impl<R: RngCore> ServerConnection<R> {
         // || u24 len || body]`; we strip the 4-byte header and recompose
         // a `[hs_type::COMPRESSED_CERTIFICATE || u24 len || ...]` message.
 
-        // RFC 9001 §4.1.4: Certificate rides at Handshake level.
-        self.emit_handshake_at(super::super::quic_hooks::Level::Handshake, msg);
+        self.core.emit_handshake(msg);
     }
 
     /// RFC 8446 §4.3.2: emit a `CertificateRequest` with the signature
@@ -3128,17 +2850,17 @@ impl<R: RngCore> ServerConnection<R> {
         with_len_u24(&mut msg, |b| {
             b.push(0); // certificate_request_context = empty
             with_len_u16(b, |exts| {
-                let (ty, body) = ext::signature_algorithms();
-                crate::tls::codec::put_u16(exts, ty.0);
-                crate::tls::codec::with_len_u16(exts, |b| b.extend_from_slice(&body));
-                // RFC 8879 §3: `compress_certificate` in the
-                // CertificateRequest lists the algorithms we can
-                // decompress the client's Certificate under (only those
-                // this build implements - see `advertised`).
+                let policy = &self.config.signature_policy;
+                for (ty, body) in [
+                    ext::signature_algorithms_list(&ext::handshake_schemes(policy, false)),
+                    ext::certificate_schemes(policy),
+                ] {
+                    crate::tls::codec::put_u16(exts, ty.0);
+                    crate::tls::codec::with_len_u16(exts, |b| b.extend_from_slice(&body));
+                }
             });
         });
-        // RFC 9001 §4.1.4: CertificateRequest rides at Handshake level.
-        self.emit_handshake_at(super::super::quic_hooks::Level::Handshake, msg);
+        self.core.emit_handshake(msg);
     }
 
     fn send_finished(&mut self, suite: SuiteParams, shts: &Secret) {
@@ -3146,8 +2868,7 @@ impl<R: RngCore> ServerConnection<R> {
         let verify_data = finished_verify_data(suite.hash, shts, th.as_slice());
         let mut msg = alloc::vec![hs_type::FINISHED];
         with_len_u24(&mut msg, |b| b.extend_from_slice(verify_data.as_slice()));
-        // RFC 9001 §4.1.4: server Finished rides at Handshake level.
-        self.emit_handshake_at(super::super::quic_hooks::Level::Handshake, msg);
+        self.core.emit_handshake(msg);
     }
 
     /// mTLS: process the client's `Certificate` message. Empty chain is
@@ -3271,7 +2992,7 @@ impl<R: RngCore> ServerConnection<R> {
         // CertificateRequest message". Our CertificateRequest carries exactly
         // `signature_algorithms()`; a scheme outside it is a protocol
         // violation even if the signature registry could verify it.
-        if !ext::offered_signature_schemes().contains(&scheme) {
+        if !ext::handshake_schemes(&self.config.signature_policy, false).contains(&scheme) {
             return Err(Error::IllegalParameter);
         }
 
@@ -3320,9 +3041,7 @@ impl<R: RngCore> ServerConnection<R> {
             self.rms = Some(ks.resumption_master_secret(th_rms.as_slice()));
         }
 
-        // The client now talks under its application traffic key. In QUIC
-        // mode the QUIC layer holds the 1-RTT read-side AEAD state itself.
-        if !self.skip_record_keys() {
+        {
             let cats = self.client_app_secret.as_ref().expect("client app secret");
             self.core.set_read(suite.crypter(cats))?;
             // RFC 8449 §4: the limit we echoed in EncryptedExtensions binds
@@ -3471,8 +3190,7 @@ impl<R: RngCore> ServerConnection<R> {
             ticket,
             extensions,
         };
-        // RFC 9001 §4.1.4: NewSessionTicket rides at the 1-RTT level.
-        self.emit_handshake_at(super::super::quic_hooks::Level::OneRtt, nst.encode());
+        self.core.emit_handshake(nst.encode());
         self.pending_nst = false;
         Ok(())
     }
@@ -3502,7 +3220,6 @@ impl<R: RngCore> ServerConnection<R> {
         if self.state != State::Connected
             || !self.handshake_completed
             || self.received_close_notify
-            || self.engine_mode != super::super::quic_hooks::EngineMode::Tls
             || self.pending_flight.is_some()
             || self.pending_nst
             || !self.core.is_quiescent()
@@ -3644,24 +3361,18 @@ pub(crate) fn parse_certificate_list(body: &[u8]) -> Result<Vec<Vec<u8>>, Error>
         // hand chain validation tens of thousands of entries. Mirrors the
         // client-side `MAX_CERTIFICATE_ENTRIES`.
         if certs.len() >= super::client::MAX_CERTIFICATE_ENTRIES {
-            return Err(Error::Decode);
+            return Err(Error::PathLimit);
         }
         let cert = entries.vec_u24()?.to_vec();
-        let _exts = entries.vec_u16()?; // per-certificate extensions
+        if cert.is_empty() {
+            return Err(Error::Decode);
+        }
+        if !crate::tls::codec::parse_extensions(entries.vec_u16()?)?.is_empty() {
+            return Err(Error::UnsupportedExtension);
+        }
         certs.push(cert);
     }
     Ok(certs)
-}
-
-/// The system clock as an [`crate::x509::Time`] when available; `None` for
-/// `no_std`. Used as the default verification time for client-cert validity
-/// checks under mTLS.
-fn system_now() -> Option<crate::x509::Time> {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|d| crate::x509::Time::from_unix(d.as_secs()))
 }
 
 /// PSK accepted from the client's ClientHello: the recovered PSK bytes and
@@ -3769,48 +3480,20 @@ fn psk_binder(
 /// 0-RTT is refused. Covers the round-trip time of the ClientHello plus the
 /// one-second granularity of the ticket's embedded creation timestamp.
 const MAX_TICKET_AGE_DEVIATION_MS: u64 = 10_000;
-
 impl<R: RngCore> ServerConnection<R> {
-    /// The clock this engine uses for session tickets: the configured
-    /// [`ServerConfig::with_verification_time`] when set, else the system
-    /// clock. `None` when neither is available (a `no_std` build without an
-    /// explicit verification time) - tickets are then disabled outright
-    /// rather than issued with a `creation_time` of 0, which could never
-    /// expire and would turn every ticket into a permanent bearer token.
-    ///
-    /// Callers that treat the reading as *advancing* time - the 0-RTT
-    /// anti-replay logic - must use [`Self::ticket_clock`] instead, which
-    /// also says whether the clock is live.
     fn ticket_now(&self) -> Option<u64> {
-        self.ticket_clock().map(|(now, _live)| now)
+        self.ticket_clock().map(|(now, _)| now)
     }
 
-    /// [`Self::ticket_now`] plus whether that reading comes from a *live*
-    /// clock: `true` for the system clock, `false` for a configured
-    /// [`ServerConfig::with_verification_time`].
-    ///
-    /// A configured time is a constant for the lifetime of the (immutable)
-    /// config, so it bounds nothing that relies on time passing: against it
-    /// the RFC 8446 §8.2 expected ticket age never grows, and a captured
-    /// ClientHello whose reported age was in tolerance once stays in
-    /// tolerance forever. Ticket *expiry* against such a clock is merely
-    /// frozen (the embedder's documented trade-off); 0-RTT freshness would
-    /// be an anti-replay defence that does not exist, so it is not counted
-    /// (see `try_accept_psk`).
+    // A pinned certificate time disables 0-RTT, never ticket expiry.
     fn ticket_clock(&self) -> Option<(u64, bool)> {
-        let (time, live) = match self.config.verification_time.clone() {
-            Some(pinned) => (pinned, false),
-            None => (system_now()?, true),
-        };
-        time.to_unix_checked()
-            .filter(|t| *t != 0)
-            .map(|now| (now, live))
+        let now = crate::tls::connection::clock();
+        #[cfg(test)]
+        let now = self.test_ticket_time.or(now);
+        now.filter(|t| *t != 0)
+            .map(|now| (now, self.config.verification_time.is_none()))
     }
 
-    /// Whether 0-RTT can be accepted at all: a budget is configured and the
-    /// ticket clock is live (see [`Self::ticket_clock`]). Also gates the
-    /// `early_data` advertisement in NewSessionTicket, so clients are not
-    /// invited to send a flight this server will always refuse.
     fn early_data_available(&self) -> bool {
         self.config.max_early_data_size > 0 && self.ticket_clock().is_some_and(|(_, live)| live)
     }
@@ -3835,23 +3518,6 @@ impl<R: RngCore> ServerConnection<R> {
             .any(|m| self.client_psk_modes.contains(&m.wire()))
     }
 
-    /// The effective ticket-sealing key: the configured `ticket_key` bound to
-    /// this listener's client-auth trust configuration (present/absent, the
-    /// `required` flag, and every trust anchor's subject + SPKI).
-    ///
-    /// Two listeners that share a `ticket_key` but trust different client
-    /// roots therefore derive different sealing keys, so a ticket minted by
-    /// one simply fails to open at the other and the handshake falls back to
-    /// a full one. Without this binding a ticket that records "the client was
-    /// authenticated" is honoured by any listener holding the key, no matter
-    /// whose CA signed that client - a cross-listener authentication bypass.
-    /// Tickets in the pre-binding format likewise fail to open (never fail
-    /// open) and fall back to a full handshake.
-    ///
-    /// In QUIC mode the key is further bound to the QUIC layer's
-    /// [`QuicHooks::session_context`] - the QUIC version of the connection
-    /// (RFC 9369 §5) - so a ticket from a connection of one version does
-    /// not open on one of another.
     fn ticket_seal_key(&self) -> Option<[u8; 32]> {
         let key = self.config.ticket_key.as_ref()?;
         let mut mac = Hmac::<Sha256>::new(key);
@@ -3884,11 +3550,6 @@ impl<R: RngCore> ServerConnection<R> {
                 }
             }
         }
-        if let Some(hooks) = self.hooks.as_ref() {
-            let ctx = hooks.session_context();
-            mac.update(&(ctx.len() as u32).to_be_bytes());
-            mac.update(&ctx);
-        }
         let out = mac.finalize();
         let mut bound = [0u8; 32];
         bound.copy_from_slice(out.as_ref());
@@ -3914,7 +3575,12 @@ impl<R: RngCore> ServerConnection<R> {
             .ok()
             .and_then(|cert| cert.validity().ok());
         match validity {
-            Some(v) => v.accepts(&crate::x509::Time::from_unix(now)),
+            Some(v) => v.accepts(
+                self.config
+                    .verification_time
+                    .as_ref()
+                    .unwrap_or(&crate::x509::Time::from_unix(now)),
+            ),
             None => super::common::check_raw_public_key(
                 true,
                 &self.config.expected_client_raw_public_keys,
@@ -4541,7 +4207,7 @@ fn alert_for(error: &Error) -> AlertDescription {
             AlertDescription::IllegalParameter
         }
         Error::RecordOverflow => AlertDescription::RecordOverflow,
-        Error::TooManyRecords => AlertDescription::InternalError,
+        Error::TooManyRecords | Error::PlaintextBufferFull => AlertDescription::InternalError,
         Error::NoApplicationProtocol => AlertDescription::NoApplicationProtocol,
         Error::UnsupportedExtension => AlertDescription::UnsupportedExtension,
         Error::MissingExtension => AlertDescription::MissingExtension,
@@ -5089,6 +4755,23 @@ mod tests {
         assert_eq!(server.hrr_selected_group, Some(NamedGroup::SECP384R1));
     }
 
+    #[test]
+    fn shares_are_an_ordered_subset_of_supported_groups() {
+        let groups = [NamedGroup::X25519, NamedGroup::SECP256R1];
+        let share = (groups[0], alloc::vec![42;32]);
+        let p256 = (groups[1], alloc::vec![4;65]);
+        for list in [[share.clone(), share.clone()], [p256, share.clone()]] {
+            assert_eq!(
+                default_server_after_ch(&groups, &list).1,
+                Err(Error::IllegalParameter)
+            );
+        }
+        assert_eq!(
+            default_server_after_ch(&groups[1..], &[share]).1,
+            Err(Error::IllegalParameter)
+        );
+    }
+
     /// The default accept-set selects in server order (`DEFAULT_GROUPS`):
     /// X25519 beats a secp256r1 share the client listed first.
     #[test]
@@ -5188,7 +4871,7 @@ mod tests {
         let seal_key = server.ticket_seal_key().expect("ticket key configured");
         // Real ticket at index 1; PSK is the synth_ticket's fixed `[0xAB; 32]`.
         // Stamp it with the engine's own clock so it is not rejected as expired.
-        let real_ticket = synth_ticket(&seal_key, TEST_TICKET_NOW, b"");
+        let real_ticket = synth_ticket(&seal_key, crate::tls::connection::clock().unwrap(), b"");
         let psk = [0xABu8; 32];
         // Junk ticket at index 0: won't decrypt under `ticket_key`, so the
         // selection loop skips it via `continue`.
@@ -5455,13 +5138,15 @@ mod tests {
     }
 
     fn ticket_engine(cfg: ServerConfig) -> ServerConnection<ScriptedRng> {
-        ServerConnection::new(
+        let mut server = ServerConnection::new(
             cfg,
             ScriptedRng {
                 data: alloc::vec![0u8; 64],
                 pos: 0,
             },
-        )
+        );
+        server.test_ticket_time = Some(TEST_TICKET_NOW);
+        server
     }
 
     /// A ticket issued by a listener that trusts client-auth root A must NOT
@@ -5561,12 +5246,14 @@ mod tests {
         let ticket = synth_ticket(&seal, TEST_TICKET_NOW, b"");
         let (raw, ch) = psk_client_hello(&ticket, &[0xABu8; 32], 0);
         assert!(engine.try_accept_psk(&ch, &raw, &[]).unwrap().is_some());
-        let late = ticket_engine(
+        let mut late = ticket_engine(
             test_server_config()
                 .with_ticket_key(key)
                 .with_ticket_lifetime(3600)
                 .with_verification_time(Time::from_unix(TEST_TICKET_NOW + 4 * 3600)),
         );
+        assert!(late.try_accept_psk(&ch, &raw, &[]).unwrap().is_some());
+        late.test_ticket_time = Some(TEST_TICKET_NOW + 4 * 3600);
         assert!(late.try_accept_psk(&ch, &raw, &[]).unwrap().is_none());
     }
 
@@ -5588,11 +5275,12 @@ mod tests {
         assert!(clocked.try_accept_psk(&ch, &raw, &[]).unwrap().is_some());
 
         // Same key, same ticket - but this listener has no clock.
-        let clockless = ticket_engine(
+        let mut clockless = ticket_engine(
             test_server_config()
                 .with_ticket_key(key)
                 .with_verification_time(Time::from_unix(0)),
         );
+        clockless.test_ticket_time = Some(0);
         assert_eq!(clockless.ticket_now(), None);
         assert!(
             !clockless.tickets_available(),
@@ -5966,147 +5654,5 @@ mod tests {
         assert!(server.state != State::WaitClientHelloRetry);
         assert_eq!(server.hrr_selected_group, None);
         assert_eq!(server.negotiated_group, Some(NamedGroup::X25519));
-    }
-
-    /// RFC 9001 §4.1.3: a QUIC server accepts the ClientHello only at the
-    /// Initial level, and refuses a level change in the middle of a
-    /// partially received message.
-    #[test]
-    fn quic_handshake_messages_are_checked_against_the_encryption_level() {
-        use crate::rng::HmacDrbg;
-        use crate::tls::quic_hooks::Level;
-        use crate::tls::quic_hooks::tests::CapturingHooks;
-        let new_server = || {
-            ServerConnection::new_for_quic(
-                test_server_config(),
-                HmacDrbg::<Sha256>::new(b"quic-level-s", b"nonce", &[]),
-                alloc::boxed::Box::new(CapturingHooks::new(alloc::vec![0x51u8, 0x52])),
-            )
-        };
-        let mut crng = HmacDrbg::<Sha256>::new(b"quic-level-c", b"nonce", &[]);
-        let share = X25519PrivateKey::generate(&mut crng).public_key().to_vec();
-        let ch = ClientHello {
-            legacy_version: 0x0303,
-            random: [0x77; 32],
-            session_id: Vec::new(),
-            cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256],
-            extensions: alloc::vec![
-                ext::client_supported_versions(),
-                ext::supported_groups_list(&[NamedGroup::X25519]),
-                ext::signature_algorithms(),
-                ext::quic_transport_parameters(&[0xc1]),
-                ext::client_key_shares(&[(NamedGroup::X25519, share)]),
-            ],
-        }
-        .encode();
-
-        // ClientHello at the Handshake (or 1-RTT) level.
-        for level in [Level::Handshake, Level::OneRtt] {
-            let mut server = new_server();
-            assert_eq!(
-                server.process_quic_handshake_bytes(level, &ch),
-                Err(Error::UnexpectedMessage)
-            );
-        }
-        // Half a ClientHello at Initial, the rest at Handshake.
-        let mut server = new_server();
-        let (a, b) = ch.split_at(ch.len() / 2);
-        server
-            .process_quic_handshake_bytes(Level::Initial, a)
-            .unwrap();
-        assert_eq!(
-            server.process_quic_handshake_bytes(Level::Handshake, b),
-            Err(Error::UnexpectedMessage)
-        );
-        // Control: the whole ClientHello at Initial is served.
-        let mut server = new_server();
-        server
-            .process_quic_handshake_bytes(Level::Initial, &ch)
-            .unwrap();
-        assert!(server.state == State::WaitClientFinished);
-        // ...and a (whole) client Finished at Initial is refused.
-        let mut finished = alloc::vec![20u8, 0, 0, 32];
-        finished.extend_from_slice(&[0u8; 32]);
-        assert_eq!(
-            server.process_quic_handshake_bytes(Level::Initial, &finished),
-            Err(Error::UnexpectedMessage)
-        );
-    }
-
-    /// Builds a QUIC-mode server that prefers X25519 and a CH1 offering
-    /// X25519 in `supported_groups` but sharing only secp256r1, so the
-    /// server answers with a HelloRetryRequest. Returns the server (parked
-    /// in `WaitClientHelloRetry`) and a CH2 builder taking the
-    /// `quic_transport_parameters` body to carry.
-    fn quic_hrr_fixture(
-        qtp1: &[u8],
-    ) -> (
-        ServerConnection<crate::rng::HmacDrbg<Sha256>>,
-        impl Fn(&[u8]) -> Vec<u8>,
-    ) {
-        use crate::rng::HmacDrbg;
-        use crate::tls::quic_hooks::tests::CapturingHooks;
-        let cfg =
-            test_server_config().with_preferred_key_exchange_group(crate::tls::NamedGroup::X25519);
-        let hooks = alloc::boxed::Box::new(CapturingHooks::new(alloc::vec![0x51u8, 0x52]));
-        let mut server = ServerConnection::new_for_quic(
-            cfg,
-            HmacDrbg::<Sha256>::new(b"quic-hrr-s", b"nonce", &[]),
-            hooks,
-        );
-        let mut crng = HmacDrbg::<Sha256>::new(b"quic-hrr-c", b"nonce", &[]);
-        let x25519_share = X25519PrivateKey::generate(&mut crng).public_key().to_vec();
-        let hello = move |share: (NamedGroup, Vec<u8>), qtp: &[u8]| -> Vec<u8> {
-            ClientHello {
-                legacy_version: 0x0303,
-                random: [0x33; 32],
-                session_id: Vec::new(),
-                cipher_suites: alloc::vec![CipherSuite::AES_128_GCM_SHA256],
-                extensions: alloc::vec![
-                    ext::client_supported_versions(),
-                    ext::supported_groups_list(&[NamedGroup::SECP256R1, NamedGroup::X25519]),
-                    ext::signature_algorithms(),
-                    ext::quic_transport_parameters(qtp),
-                    ext::client_key_shares(&[share]),
-                ],
-            }
-            .encode()
-        };
-        let ch1 = hello((NamedGroup::SECP256R1, alloc::vec![0x04u8; 65]), qtp1);
-        server
-            .on_client_hello(hs_type::CLIENT_HELLO, &ch1[4..], &ch1)
-            .expect("CH1 should trigger a HelloRetryRequest");
-        assert!(server.state == State::WaitClientHelloRetry);
-        assert!(server.peer_quic_params_seen);
-        let ch2 = move |qtp: &[u8]| hello((NamedGroup::X25519, x25519_share.clone()), qtp);
-        (server, ch2)
-    }
-
-    /// RFC 9001 §8.2 + RFC 8446 §4.1.4: the retry ClientHello re-carries
-    /// `quic_transport_parameters` (the client rebuilds CH2 from the same
-    /// inputs as CH1). That is one set of parameters presented twice, not a
-    /// duplicate - the server must complete the handshake rather than
-    /// reject CH2 under the "at most once" rule.
-    #[test]
-    fn quic_hello_retry_accepts_re_presented_transport_parameters() {
-        let qtp = [0xc1u8, 0xc2, 0xc3];
-        let (mut server, ch2) = quic_hrr_fixture(&qtp);
-        let ch2 = ch2(&qtp);
-        server
-            .on_client_hello_retry(hs_type::CLIENT_HELLO, &ch2[4..], &ch2)
-            .expect("CH2 carrying CH1's transport parameters must be accepted");
-        assert!(server.state == State::WaitClientFinished);
-    }
-
-    /// The re-presented parameters must be CH1's bytes: the QUIC layer was
-    /// handed CH1's copy, so a CH2 that changes them is refused.
-    #[test]
-    fn quic_hello_retry_rejects_changed_transport_parameters() {
-        let (mut server, ch2) = quic_hrr_fixture(&[0xc1u8, 0xc2, 0xc3]);
-        let ch2 = ch2(&[0xc1u8, 0xc2, 0xc4]);
-        assert!(matches!(
-            server.on_client_hello_retry(hs_type::CLIENT_HELLO, &ch2[4..], &ch2),
-            Err(Error::IllegalParameter)
-        ));
     }
 }

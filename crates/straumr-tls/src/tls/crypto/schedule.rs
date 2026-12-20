@@ -43,7 +43,7 @@ const MAX_SECRET: usize = 80;
 /// Deliberately NOT `Copy`: the buffer is wiped on drop (the crate's
 /// volatile [`zeroize`](crate::zeroize) stores), so
 /// long-lived holders - `KeySchedule.secret`, the `Option<Secret>`
-/// traffic/exporter/resumption fields on the TLS 1.3 / DTLS 1.3 / QUIC
+/// traffic/exporter/resumption fields on the TLS 1.3
 /// engines - do not retain key material after teardown. (Like every
 /// drop-wipe, this scrubs the final resting place; intermediate moves can
 /// still leave transient stack copies behind.)

@@ -1,7 +1,7 @@
 //! [`Config`] taken apart into the option groups the engine builders consume.
 //!
 //! `tls::Config` is one struct for every protocol (TLS 1.2 / 1.3, DTLS 1.2 /
-//! 1.3, QUIC) and both roles, but each engine has its own config type, so a
+//! 1.3) and both roles, but each engine has its own config type, so a
 //! hand-written builder per engine translates the shared `Config` into it.
 //! Those builders used to drift: an option added to `Config` and wired into
 //! one engine was silently ignored by the others. [`Config::parts`] is the
@@ -17,7 +17,7 @@
 //! * [`CommonOpts`] - consumed by every (protocol, role) builder;
 //! * [`ClientOpts`] / [`ServerOpts`] - consumed by the builders of that role;
 //! * [`DtlsOpts`] - consumed by the DTLS builders (documented inert under
-//!   TLS and QUIC, so their builders do not look at it).
+//!   TLS, so their builders do not look at it).
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -31,7 +31,6 @@ use super::groups::NamedGroup;
 use super::keylog::KeyLog;
 use super::pki::{CrlStore, RootCertStore};
 use super::psk::{ExternalPsk, PskKeyExchangeMode};
-use super::reneg::RenegotiationPolicy;
 use super::secret::Secret32;
 use super::signer::HandshakeSigner;
 use super::version::ProtocolVersion;
@@ -62,7 +61,6 @@ pub(crate) struct CommonOpts<'a> {
     pub cipher_suites: Option<&'a [u16]>,
     pub key_exchange_groups: Option<&'a [NamedGroup]>,
     pub require_extended_master_secret: bool,
-    pub renegotiation: &'a RenegotiationPolicy,
     pub server_cert_type_preference: &'a [u8],
     pub client_cert_type_preference: &'a [u8],
     pub raw_public_key_spki: Option<&'a [u8]>,
@@ -126,7 +124,6 @@ impl Config {
             key_exchange_groups,
             record_size_limit,
             require_extended_master_secret,
-            renegotiation,
             server_cert_type_preference,
             client_cert_type_preference,
             raw_public_key_spki,
@@ -155,7 +152,6 @@ impl Config {
                 cipher_suites: cipher_suites.as_deref(),
                 key_exchange_groups: key_exchange_groups.as_deref(),
                 require_extended_master_secret: *require_extended_master_secret,
-                renegotiation,
                 server_cert_type_preference,
                 client_cert_type_preference,
                 raw_public_key_spki: raw_public_key_spki.as_deref(),

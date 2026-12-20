@@ -13,8 +13,10 @@ server = []
 ureq = ["client", "dep:ureq"]
 webpki-roots = ["dep:webpki-root-certs"]
 native-roots = []
+tokio = ["dep:tokio"]
 
 [dependencies]
+tokio = {version = "1", optional = true, default-features = false, features = ["io-util", "rt", "time"]}
 idna = "1.1"
 ureq = {version = "3.6", optional = true, default-features = false}
 webpki-root-certs = {version = "1", optional = true}

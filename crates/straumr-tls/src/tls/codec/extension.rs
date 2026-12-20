@@ -56,6 +56,9 @@ pub(crate) fn supported_groups_list(groups: &[NamedGroup]) -> RawExtension {
 pub(crate) fn parse_supported_groups(body: &[u8]) -> Result<Vec<NamedGroup>, Error> {
     let mut outer = ReadCursor::new(body);
     let list = outer.vec_u16()?;
+    if list.is_empty() {
+        return Err(Error::Decode);
+    }
     outer.expect_empty()?;
     let mut c = ReadCursor::new(list);
     let mut out = Vec::new();
@@ -65,27 +68,38 @@ pub(crate) fn parse_supported_groups(body: &[u8]) -> Result<Vec<NamedGroup>, Err
     Ok(out)
 }
 
-/// `signature_algorithms` listing the schemes we accept for
-/// `CertificateVerify`. RFC 8446 §4.4.3 forbids `rsa_pkcs1_*` from this
-/// list - those schemes are reserved for chain signatures and must be
-/// offered via `signature_algorithms_cert` (RFC 8446 §4.2.3) if needed.
-pub(crate) fn signature_algorithms() -> RawExtension {
-    let mut body = Vec::new();
-    with_len_u16(&mut body, |b| {
-        for s in offered_signature_schemes() {
-            put_u16(b, s.0);
-        }
-    });
-    (ExtensionType::SIGNATURE_ALGORITHMS, body)
+/// TLS 1.3 CertificateVerify excludes PKCS#1. A combined ClientHello
+/// also offers the TLS 1.2 handshake signatures (RFC 8446 §4.2.3).
+pub(crate) fn handshake_schemes(
+    policy: &crate::signature_registry::SignaturePolicy,
+    tls12: bool,
+) -> Vec<SignatureScheme> {
+    let mut schemes = if tls12 {
+        offered_signature_schemes_tls12()
+    } else {
+        offered_signature_schemes()
+    };
+    schemes.retain(|s| policy.advertises(s.0, false));
+    schemes
 }
 
-/// [`signature_algorithms`] for a ClientHello that offers TLS 1.2 (or DTLS
-/// 1.2) at most, listing [`offered_signature_schemes_tls12`]. A
-/// version-flexible TLS 1.3 ClientHello keeps the TLS 1.3 list (one list
-/// serves both versions; a 1.2 server ignores code points it does not use,
-/// and the 1.2 client engine refuses a signature under one). Only the
-/// DTLS 1.2 client sends it as-is; the TLS 1.2 client builds the same list
-/// through its config (which tests can override).
+pub(crate) fn certificate_schemes(
+    policy: &crate::signature_registry::SignaturePolicy,
+) -> RawExtension {
+    let mut schemes = offered_signature_schemes_tls12();
+    schemes.push(SignatureScheme::RSA_PKCS1_SHA512);
+    schemes.retain(|s| policy.advertises(s.0, true));
+    (
+        ExtensionType::SIGNATURE_ALGORITHMS_CERT,
+        signature_algorithms_list(&schemes).1,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn signature_algorithms() -> RawExtension {
+    signature_algorithms_list(&offered_signature_schemes())
+}
+
 #[cfg(test)]
 pub(crate) fn signature_algorithms_tls12() -> RawExtension {
     signature_algorithms_list(&offered_signature_schemes_tls12())
@@ -159,6 +173,9 @@ pub(crate) fn alpn_protocols(protocols: &[&[u8]]) -> RawExtension {
 pub(crate) fn parse_alpn(body: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
     let mut outer = ReadCursor::new(body);
     let list = outer.vec_u16()?;
+    if list.is_empty() {
+        return Err(Error::Decode);
+    }
     outer.expect_empty()?;
     let mut c = ReadCursor::new(list);
     let mut out = Vec::new();
@@ -197,23 +214,12 @@ pub(crate) fn parse_ec_point_formats(body: &[u8]) -> Result<Vec<u8>, Error> {
 /// an empty `renegotiated_connection` field (one u8 zero), which advertises
 /// support for secure renegotiation; the server's echo is empty too.
 pub(crate) fn renegotiation_info_empty() -> RawExtension {
-    renegotiation_info(&[])
-}
-
-/// `renegotiation_info` carrying `renegotiated_connection` (RFC 5746 §3.2):
-/// the previous handshake's `client_verify_data` in a renegotiating
-/// ClientHello, `client_verify_data || server_verify_data` in the
-/// ServerHello answering it. At most 255 bytes (`<0..255>`); the TLS 1.2
-/// values are 12 or 24.
-pub(crate) fn renegotiation_info(renegotiated_connection: &[u8]) -> RawExtension {
-    let mut body = Vec::new();
-    with_len_u8(&mut body, |b| b.extend_from_slice(renegotiated_connection));
-    (ExtensionType::RENEGOTIATION_INFO, body)
+    (ExtensionType::RENEGOTIATION_INFO, alloc::vec![0])
 }
 
 /// Parses a `renegotiation_info` body, returning the embedded
-/// `renegotiated_connection` bytes: empty on an initial handshake, the
-/// previous handshake's verify data on a renegotiation.
+/// `renegotiated_connection` bytes. Only the empty value of an initial
+/// handshake is acceptable to the engines.
 pub(crate) fn parse_renegotiation_info(body: &[u8]) -> Result<Vec<u8>, Error> {
     let mut c = ReadCursor::new(body);
     let inner = c.vec_u8()?;
@@ -511,6 +517,9 @@ pub(crate) fn parse_server_key_share(body: &[u8]) -> Result<(NamedGroup, Vec<u8>
     let mut c = ReadCursor::new(body);
     let group = NamedGroup(c.u16()?);
     let key = c.vec_u16()?.to_vec();
+    if key.is_empty() {
+        return Err(Error::Decode);
+    }
     c.expect_empty()?;
     Ok((group, key))
 }
@@ -533,6 +542,9 @@ pub(crate) fn parse_client_key_shares(body: &[u8]) -> Result<Vec<(NamedGroup, Ve
     while !c.is_empty() {
         let group = NamedGroup(c.u16()?);
         let key = c.vec_u16()?.to_vec();
+        if key.is_empty() {
+            return Err(Error::Decode);
+        }
         shares.push((group, key));
     }
     Ok(shares)
@@ -556,6 +568,9 @@ pub(crate) fn find(exts: &[RawExtension], ty: ExtensionType) -> Option<&[u8]> {
 pub(crate) fn parse_signature_algorithms(body: &[u8]) -> Result<Vec<SignatureScheme>, Error> {
     let mut outer = ReadCursor::new(body);
     let list = outer.vec_u16()?;
+    if list.is_empty() {
+        return Err(Error::Decode);
+    }
     outer.expect_empty()?;
     let mut c = ReadCursor::new(list);
     let mut out = Vec::new();
@@ -570,6 +585,9 @@ pub(crate) fn parse_signature_algorithms(body: &[u8]) -> Result<Vec<SignatureSch
 pub(crate) fn client_offers_tls13(body: &[u8]) -> Result<bool, Error> {
     let mut outer = ReadCursor::new(body);
     let list = outer.vec_u8()?;
+    if list.is_empty() {
+        return Err(Error::Decode);
+    }
     outer.expect_empty()?;
     let mut c = ReadCursor::new(list);
     let mut found = false;
@@ -714,25 +732,6 @@ pub(crate) fn parse_client_pre_shared_key(body: &[u8]) -> Result<ClientPsk, Erro
         return Err(Error::IllegalParameter);
     }
     Ok((identities, binders))
-}
-
-/// RFC 9001 §8.2 - `quic_transport_parameters` extension (codepoint 0x0039).
-///
-/// The body is opaque to the TLS engine: the QUIC layer (Phase 4+) encodes
-/// and decodes the actual RFC 9000 §18 transport-parameter list. The TLS
-/// engine merely carries the bytes through.
-// Used by the QUIC engine path (lands in Phase 4); silent otherwise.
-#[allow(dead_code)]
-pub(crate) fn quic_transport_parameters(body: &[u8]) -> RawExtension {
-    (ExtensionType::QUIC_TRANSPORT_PARAMETERS, body.to_vec())
-}
-
-/// Returns the body of a `quic_transport_parameters` extension verbatim.
-/// The TLS engine does not interpret it - the QUIC layer does.
-// Used by the QUIC engine path (lands in Phase 4); silent otherwise.
-#[allow(dead_code)]
-pub(crate) fn parse_quic_transport_parameters(body: &[u8]) -> &[u8] {
-    body
 }
 
 /// Server-side `pre_shared_key` extension: carries only the selected identity

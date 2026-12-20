@@ -21,7 +21,10 @@ use ureq::{
 
 /// Uses Mozilla roots by default. Native and custom trust are explicit.
 #[derive(Clone, Default)]
-pub struct TlsConnector(Trust);
+pub struct TlsConnector {
+    trust: Trust,
+    allow_legacy_ems: bool,
+}
 
 #[derive(Clone, Default)]
 enum Trust {
@@ -34,21 +37,36 @@ enum Trust {
 impl fmt::Debug for TlsConnector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TlsConnector")
-            .field("insecure", &matches!(self.0, Trust::Dangerous))
+            .field("insecure", &matches!(self.trust, Trust::Dangerous))
             .finish_non_exhaustive()
     }
 }
 impl TlsConnector {
+    /// Set to false only for legacy peers. Disables tickets and exporters
+    /// if the TLS 1.2 handshake completes without EMS.
+    pub fn require_extended_master_secret(mut self, required: bool) -> Self {
+        self.allow_legacy_ems = !required;
+        self
+    }
     pub fn with_roots(roots: RootCertStore) -> Self {
-        Self(Trust::Roots(roots))
+        Self {
+            trust: Trust::Roots(roots),
+            ..Self::default()
+        }
     }
     /// Delegate trust to the platform as in ConfigBuilder::platform_verifier.
     pub fn with_platform_verifier(verifier: Arc<dyn CertificateVerifier>) -> Self {
-        Self(Trust::Platform(verifier))
+        Self {
+            trust: Trust::Platform(verifier),
+            ..Self::default()
+        }
     }
     /// Disables server authentication, allowing active interception.
     pub fn dangerously_accept_invalid_certificates(self) -> Self {
-        Self(Trust::Dangerous)
+        Self {
+            trust: Trust::Dangerous,
+            ..self
+        }
     }
 }
 impl<T: Transport> Connector<T> for TlsConnector {
@@ -73,8 +91,9 @@ impl<T: Transport> Connector<T> for TlsConnector {
         let cfg = Config::builder()
             .os_rng()
             .server_name(host)
+            .require_extended_master_secret(!self.allow_legacy_ems)
             .alpn(vec![b"http/1.1".to_vec()]);
-        let cfg = match &self.0 {
+        let cfg = match &self.trust {
             Trust::Roots(r) => cfg.roots(r.clone()),
             Trust::Dangerous => cfg.dangerously_accept_invalid_certificates(),
             Trust::Platform(v) => cfg.platform_verifier(v.clone()),

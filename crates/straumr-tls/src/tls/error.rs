@@ -294,26 +294,10 @@ pub enum Error {
     /// would produce a `CertificateVerify` / `ServerKeyExchange` every
     /// conformant peer rejects.
     UnsupportedKeyType,
-    /// A client renegotiated more often than
-    /// [`RenegotiationPolicy::client_limit`](crate::tls::RenegotiationPolicy::client_limit)
-    /// allows, under
-    /// [`RenegotiationLimitAction::Close`](crate::tls::RenegotiationLimitAction::Close).
-    /// The connection is closed with a fatal `handshake_failure` alert.
-    RenegotiationLimitExceeded,
-    /// A TLS 1.2 renegotiation presented a different peer leaf certificate
-    /// than the handshake it replaces (or none, where the peer had
-    /// authenticated before) and
-    /// [`RenegotiationPolicy::allow_peer_certificate_change`](crate::tls::RenegotiationPolicy::allow_peer_certificate_change)
-    /// is off. Maps to `handshake_failure`.
-    PeerCertificateChanged,
-    /// `send_application_data` was called on a TLS 1.2 connection while a
-    /// renegotiation is in flight and the data queued for after it would
-    /// exceed the 1 MiB bound. Nothing was queued and the connection is
-    /// unaffected: this is backpressure, not a failure. Keep processing
-    /// the peer's records until the renegotiation completes, then retry.
-    /// A peer that starts a renegotiation and never finishes it can no
-    /// longer make the sender buffer without limit.
-    RenegotiationBufferFull,
+    /// TLS 1.2 peer did not negotiate RFC 7627.
+    ExtendedMasterSecretRequired,
+    /// More than 4 MiB of plaintext is waiting for the application.
+    PlaintextBufferFull,
     /// [`Connection::import_established`](crate::tls::Connection::import_established)
     /// was handed a state blob whose format version this build does not
     /// understand (an exporter newer than the importer, or not an exported
@@ -371,18 +355,13 @@ impl core::fmt::Display for Error {
                 "signing key has no TLS signature scheme for this protocol version \
                  (secp256k1 / SM2 have none; Brainpool is TLS 1.3 only)",
             ),
-            Error::RenegotiationLimitExceeded => {
-                f.write_str("peer exceeded the TLS renegotiation rate limit")
+            Error::ExtendedMasterSecretRequired => {
+                f.write_str("TLS 1.2 requires Extended Master Secret (RFC 7627)")
             }
-            Error::PeerCertificateChanged => {
-                f.write_str("peer certificate changed during TLS renegotiation")
-            }
+            Error::PlaintextBufferFull => f.write_str("TLS plaintext receive buffer full"),
             Error::UnsupportedExportFormat => {
                 f.write_str("unsupported exported connection-state format version")
             }
-            Error::RenegotiationBufferFull => f.write_str(
-                "send queue full while a TLS renegotiation is in flight (retry once it completes)",
-            ),
         }
     }
 }

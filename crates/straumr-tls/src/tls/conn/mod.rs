@@ -9,7 +9,7 @@ mod stream;
 mod ticket12;
 
 pub(crate) use client::ClientConfig;
-// `Connection::ech_accepted` (and the QUIC loopback tests) read the client
+// `Connection::ech_accepted` reads the client
 // engine's ECH outcome from outside this module.
 #[allow(unused_imports)]
 pub(crate) use client::{
@@ -3801,6 +3801,20 @@ mod loopback_tests {
             .collect()
     }
 
+    #[test]
+    fn empty_retry_cookie_is_not_a_valid_change() {
+        let mut rng = HmacDrbg::<Sha256>::new(b"empty-cookie", b"nonce", &[]);
+        let mut client = ClientConnection::new(
+            client_config(RootCertStore::new()),
+            "loopback.example",
+            &mut rng,
+        )
+        .unwrap();
+        client.write_tls();
+        client.read_tls(&synthetic_cookie_only_hrr_record(&[]));
+        assert_eq!(client.process_new_packets(), Err(crate::tls::Error::Decode));
+    }
+
     /// RFC 8446 §4.1.2: after a cookie-only HelloRetryRequest the client may
     /// only add the cookie; its `key_share` list must be the one CH1
     /// carried. The default client ships shares for a subset of its offered
@@ -4581,9 +4595,6 @@ mod loopback_tests {
 }
 
 #[cfg(test)]
-mod tests_reneg;
-
-#[cfg(test)]
 mod tls12_loopback_tests {
     //! End-to-end loopback for the TLS 1.2 client + server: drive a full
     //! handshake in-process across every AEAD-ECDHE suite × cert combination
@@ -5131,7 +5142,7 @@ mod tls12_loopback_tests {
             "loopback.example",
             &mut crng,
             &[CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256],
-            &[NamedGroup::X25519],
+            &[NamedGroup::X25519, NamedGroup::SECP256R1],
         );
         let mut server = ServerConnection12::new(server_config, srng);
         for _ in 0..16 {
@@ -5319,7 +5330,7 @@ mod tls12_loopback_tests {
         run_with(
             ecdsa_server12(),
             &[CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256],
-            &[NamedGroup::X25519],
+            &[NamedGroup::X25519, NamedGroup::SECP256R1],
         );
     }
 
@@ -6611,9 +6622,7 @@ mod tls12_loopback_tests {
         let srng = HmacDrbg::<Sha256>::new(b"dg-sentinel-s", b"nonce", &[]);
         let mut server = ServerConnection12::new(server_config, srng);
 
-        // Hand-craft a CH that also carries `supported_versions = [0x0304]`
-        // (mimicking a TLS 1.3-capable client that fell back to 1.2 on the
-        // record-version field).
+        // A version-spanning offer must actually permit TLS 1.2.
         let mut crng = HmacDrbg::<Sha256>::new(b"dg-sentinel-c", b"nonce", &[]);
         let mut random = [0u8; 32];
         crng.fill_bytes(&mut random);
@@ -6629,7 +6638,7 @@ mod tls12_loopback_tests {
                 ext::ec_point_formats(),
                 ext::extended_master_secret_empty(),
                 ext::renegotiation_info_empty(),
-                ext::client_supported_versions(),
+                ext::client_supported_versions_with_tls12(),
             ],
         }
         .encode();
@@ -6764,8 +6773,8 @@ mod tls12_loopback_tests {
     }
 
     /// A `HelloRequest` (RFC 5246 §7.4.1.1) is a renegotiation prompt. The
-    /// TLS 1.2 client refuses renegotiation entirely: mid-handshake it is a
-    /// fatal `UnexpectedMessage`; after `Connected` it is ignored and
+    /// TLS 1.2 client refuses renegotiation entirely: during the handshake it is
+    /// ignored and excluded from the transcript, after `Connected` it is ignored and
     /// answered with a warning-level `no_renegotiation` alert (RFC 5746
     /// §4.2), the connection staying open.
     #[test]
@@ -6782,8 +6791,10 @@ mod tls12_loopback_tests {
             &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
             &[NamedGroup::X25519],
         );
-        let _ = server_config1; // we don't drive the server in this phase
-        let _ = client1.write_tls(); // drain CH
+        let mut server1 = ServerConnection12::new(
+            server_config1,
+            HmacDrbg::<Sha256>::new(b"hr-mid-s", b"nonce", &[]),
+        );
         let hr = HelloRequest.encode();
         let mut rec: Vec<u8> = Vec::new();
         super::super::codec::write_record(
@@ -6794,10 +6805,9 @@ mod tls12_loopback_tests {
         )
         .unwrap();
         client1.read_tls(&rec);
-        assert!(matches!(
-            client1.process_new_packets(),
-            Err(Error::UnexpectedMessage)
-        ));
+        client1.process_new_packets().unwrap();
+        pump12_with(&mut client1, &mut server1, |_, _| {}).unwrap();
+        assert!(client1.is_handshake_complete() && server1.is_handshake_complete());
 
         // ---- Phase 2: post-Connected encrypted HR ----
         let (server_config2, server_cert_der2) = rsa_server12();
@@ -6960,16 +6970,14 @@ mod tls12_loopback_tests {
         );
     }
 
-    /// Records whose `legacy_version` field is below 0x0301 (SSL 3.0 or
-    /// earlier) MUST be rejected at the record layer by both client and
-    /// server.
+    /// A non-03xx record is outside the ClientHello compatibility range.
     #[test]
     fn tls12_rejects_pre_tls12_record_version() {
         // ---- Server side ----
         let (server_config, _cert) = rsa_server12();
         let srng = HmacDrbg::<Sha256>::new(b"badver-s", b"nonce", &[]);
         let mut server = ServerConnection12::new(server_config, srng);
-        // Feed a record with legacy_version = 0x0300 (SSL 3.0).
+        // Feed a record with legacy_version = 0x0200.
         let body = [0u8; 8];
         let mut rec: Vec<u8> = Vec::new();
         rec.push(ContentType::Handshake.as_u8());
@@ -7206,8 +7214,81 @@ mod tls12_loopback_tests {
         (client, server)
     }
 
-    /// EMS happy path: a fresh loopback handshake negotiates EMS on both
-    /// sides and the derived master_secret bytes agree.
+    /// RFC 5246 §7.2.1: nothing follows our own close_notify, not even a
+    /// refusal to renegotiate or the alert for a record we cannot accept.
+    #[test]
+    fn no_alert_follows_our_close_notify() {
+        use super::super::codec::hs_type;
+        let junk: &[u8] = &[23, 3, 3, 0, 5, 1, 2, 3, 4, 5];
+        for closed in [false, true] {
+            let (mut client, mut server) = drive_ems_handshake();
+            // Seal the prompts first so they cross the closing alerts.
+            server
+                .test_emit_encrypted(ContentType::Handshake, &[hs_type::HELLO_REQUEST, 0, 0, 0])
+                .unwrap();
+            client
+                .test_emit_encrypted(ContentType::Handshake, &[hs_type::CLIENT_HELLO, 0, 0, 0])
+                .unwrap();
+            let (to_client, to_server) = (server.write_tls(), client.write_tls());
+            if closed {
+                client.send_close_notify();
+                server.send_close_notify();
+                client.write_tls();
+                server.write_tls();
+            }
+            client.read_tls(&to_client);
+            client.process_new_packets().unwrap();
+            server.read_tls(&to_server);
+            server.process_new_packets().unwrap();
+            assert_eq!(client.write_tls().is_empty(), closed);
+            assert_eq!(server.write_tls().is_empty(), closed);
+
+            client.read_tls(junk);
+            assert!(client.process_new_packets().is_err());
+            server.read_tls(junk);
+            assert!(server.process_new_packets().is_err());
+            assert_eq!(client.write_tls().is_empty(), closed);
+            assert_eq!(server.write_tls().is_empty(), closed);
+        }
+    }
+
+    #[test]
+    fn input_after_close_notify_is_ignored() {
+        // An application_data record no key could open.
+        let junk: &[u8] = &[23, 3, 3, 0, 5, 1, 2, 3, 4, 5];
+
+        let (mut client, mut server) = drive_ems_handshake();
+        client.send_close_notify();
+        let mut wire = client.write_tls();
+        wire.extend_from_slice(junk);
+        server.read_tls(&wire);
+        server.process_new_packets().unwrap();
+        assert!(server.received_close_notify());
+        server.process_new_packets().unwrap();
+        server.read_tls(junk);
+        server.process_new_packets().unwrap();
+        assert!(
+            server.write_tls().is_empty(),
+            "no fatal alert after a clean close"
+        );
+        // Our own close_notify still goes out.
+        server.send_close_notify();
+        assert!(!server.write_tls().is_empty());
+
+        let (mut client, mut server) = drive_ems_handshake();
+        server.send_close_notify();
+        let mut wire = server.write_tls();
+        wire.extend_from_slice(junk);
+        client.read_tls(&wire);
+        client.process_new_packets().unwrap();
+        assert!(client.received_close_notify());
+        client.read_tls(junk);
+        client.process_new_packets().unwrap();
+        assert!(
+            client.write_tls().is_empty(),
+            "no fatal alert after a clean close"
+        );
+    }
     #[test]
     fn tls12_ems_handshake_negotiates_extension() {
         let (client, server) = drive_ems_handshake();
@@ -7560,12 +7641,8 @@ mod tls12_loopback_tests {
         );
     }
 
-    /// RFC 7627 §5.3: a legacy session (no EMS) resumes under legacy
-    /// derivation; the EMS bit stays `false` on both sides.
-    // Session tickets / PSK resumption need a wall clock: without `std`,
-    // `now()` is 0, no ticket is issued and the age check never runs.
     #[test]
-    fn tls12_resumption_legacy_to_legacy() {
+    fn tls12_no_ems_is_full_handshake_only() {
         let ticket_key = [0x77u8; 32];
 
         // Phase 1: both peers opt out of the EMS requirement; server
@@ -7604,144 +7681,15 @@ mod tls12_loopback_tests {
             }
         }
         assert!(!client.ems_negotiated() && !server.ems_negotiated());
-        let session = client.take_session().expect("ticket");
-        assert!(!session.ems_used, "legacy session ticket records ems=false");
-
-        // Phase 2: again forcing no EMS - legacy resume. Both peers
-        // again opt out of the EMS requirement.
-        let (server_config2, _) = rsa_server12();
-        let server_config2 = server_config2
-            .with_ticket_key(ticket_key)
-            .with_require_ems(false);
-        let mut roots2 = RootCertStore::new();
-        roots2.add_der(cert_der).unwrap();
-        let mut crng2 = HmacDrbg::<Sha256>::new(b"legacy-rt-2c", b"nonce", &[]);
-        let srng2 = HmacDrbg::<Sha256>::new(b"legacy-rt-2s", b"nonce", &[]);
-        let mut client2 = ClientConnection12::new_with_offer(
-            client_config12(roots2)
-                .with_session(session)
-                .with_require_ems(false),
-            "loopback.example",
-            &mut crng2,
-            &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
-            &[NamedGroup::X25519],
-        );
-        let mut server2 = ServerConnection12::new(server_config2, srng2);
-        server2.test_force_no_ems = true;
-        for _ in 0..16 {
-            let c = client2.write_tls();
-            if !c.is_empty() {
-                server2.read_tls(&c);
-                server2.process_new_packets().unwrap();
-            }
-            let s = server2.write_tls();
-            if !s.is_empty() {
-                client2.read_tls(&s);
-                client2.process_new_packets().unwrap();
-            }
-            if c.is_empty() && s.is_empty() {
-                break;
-            }
-        }
-        assert!(!client2.is_handshaking() && !server2.is_handshaking());
-        assert!(client2.did_resume() && server2.did_resume());
-        assert!(!client2.ems_negotiated() && !server2.ems_negotiated());
-    }
-
-    /// T12-F2 - RFC 7627 §5.3: a legacy (no-EMS) ticket presented by a
-    /// ClientHello that offers EMS "MUST NOT" be resumed, but the server
-    /// "SHOULD fall back to a full handshake" rather than abort - the client
-    /// upgraded, which is not an attack (the attack direction, an EMS ticket
-    /// with the extension stripped, still aborts: see
-    /// `tls12_resumption_cross_ems_aborts`). The server used to send
-    /// `illegal_parameter` here. Phase 1 issues a legacy ticket (server
-    /// forced not to echo EMS); phase 2 presents it to a server that does
-    /// echo EMS: a full EMS handshake completes and nothing resumed.
-    // Session tickets need a wall clock (see `tls12_resumption_legacy_to_legacy`).
-    #[test]
-    fn tls12_legacy_ticket_with_ems_hello_falls_back_to_full_handshake() {
-        let ticket_key = [0x77u8; 32];
-
-        let (server_config, cert_der) = rsa_server12();
-        let server_config = server_config
-            .with_ticket_key(ticket_key)
-            .with_require_ems(false);
-        let mut roots = RootCertStore::new();
-        roots.add_der(cert_der.clone()).unwrap();
-        let mut crng = HmacDrbg::<Sha256>::new(b"legacy-up-1c", b"nonce", &[]);
-        let srng = HmacDrbg::<Sha256>::new(b"legacy-up-1s", b"nonce", &[]);
-        let mut client = ClientConnection12::new_with_offer(
-            client_config12(roots).with_require_ems(false),
-            "loopback.example",
-            &mut crng,
-            &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
-            &[NamedGroup::X25519],
-        );
-        let mut server = ServerConnection12::new(server_config, srng);
-        server.test_force_no_ems = true;
-        for _ in 0..16 {
-            let c = client.write_tls();
-            if !c.is_empty() {
-                server.read_tls(&c);
-                server.process_new_packets().unwrap();
-            }
-            let s = server.write_tls();
-            if !s.is_empty() {
-                client.read_tls(&s);
-                client.process_new_packets().unwrap();
-            }
-            if c.is_empty() && s.is_empty() {
-                break;
-            }
-        }
-        assert!(!client.ems_negotiated() && !server.ems_negotiated());
-        let session = client.take_session().expect("ticket");
-        assert!(!session.ems_used);
-
-        // Phase 2: the server now supports EMS (no forcing) and the client
-        // offers it as always.
-        let (server_config2, _) = rsa_server12();
-        let server_config2 = server_config2
-            .with_ticket_key(ticket_key)
-            .with_require_ems(false);
-        let mut roots2 = RootCertStore::new();
-        roots2.add_der(cert_der).unwrap();
-        let mut crng2 = HmacDrbg::<Sha256>::new(b"legacy-up-2c", b"nonce", &[]);
-        let srng2 = HmacDrbg::<Sha256>::new(b"legacy-up-2s", b"nonce", &[]);
-        let mut client2 = ClientConnection12::new_with_offer(
-            client_config12(roots2)
-                .with_session(session)
-                .with_require_ems(false),
-            "loopback.example",
-            &mut crng2,
-            &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
-            &[NamedGroup::X25519],
-        );
-        let mut server2 = ServerConnection12::new(server_config2, srng2);
-        for _ in 0..16 {
-            let c = client2.write_tls();
-            if !c.is_empty() {
-                server2.read_tls(&c);
-                server2
-                    .process_new_packets()
-                    .expect("legacy ticket + EMS hello must not abort");
-            }
-            let s = server2.write_tls();
-            if !s.is_empty() {
-                client2.read_tls(&s);
-                client2.process_new_packets().unwrap();
-            }
-            if c.is_empty() && s.is_empty() {
-                break;
-            }
-        }
-        assert!(!client2.is_handshaking() && !server2.is_handshaking());
-        assert!(
-            !client2.did_resume() && !server2.did_resume(),
-            "a no-EMS session must not resume under EMS"
-        );
-        assert!(client2.ems_negotiated() && server2.ems_negotiated());
-        assert_eq!(client2.master_secret(), server2.master_secret());
+        assert!(client.take_session().is_none());
+        assert!(!client.is_handshaking() && !server.is_handshaking());
+        let mut out = [0; 32];
+        assert!(client.tls_exporter(b"test", None, &mut out).is_err());
+        assert!(server.tls_exporter(b"test", None, &mut out).is_err());
+        client.send_application_data(b"hello").unwrap();
+        server.read_tls(&client.write_tls());
+        server.process_new_packets().unwrap();
+        assert_eq!(server.take_received_plaintext(), b"hello");
     }
 
     /// An RSA-CA-signed P-256 leaf, returning the server config (chain
@@ -8420,7 +8368,8 @@ mod audit_regression_tests {
         // is forced out through the raw test hook.
         server.send_close_notify();
         server.emit_unfragmented_application_data_for_test(b"after close");
-        server.request_key_update().unwrap();
+        assert_eq!(server.request_key_update(), Err(Error::InappropriateState));
+        server.emit_key_update_for_test().unwrap();
         let flight = server.write_tls();
         client.read_tls(&flight);
         client.process_new_packets().unwrap();
@@ -8469,6 +8418,7 @@ mod audit_regression_tests {
             client.send_application_data(b"too late"),
             Err(Error::InappropriateState)
         ));
+        assert_eq!(client.request_key_update(), Err(Error::InappropriateState));
         // Only the close_notify went out.
         let flight = client.write_tls();
         let rec = super::super::codec::read_record(&flight).unwrap().unwrap();
@@ -8478,10 +8428,12 @@ mod audit_regression_tests {
             "exactly one record: the close_notify"
         );
         // Half-close: the client still reads what the server sends.
+        server.request_key_update().unwrap();
         server.send_application_data(b"last words").unwrap();
         client.read_tls(&server.write_tls());
         client.process_new_packets().unwrap();
         assert_eq!(client.take_received_plaintext(), b"last words");
+        assert!(client.write_tls().is_empty());
         server.read_tls(&flight);
         server.process_new_packets().unwrap();
         assert!(server.received_close_notify());
@@ -8490,6 +8442,7 @@ mod audit_regression_tests {
             server.send_application_data(b"too late"),
             Err(Error::InappropriateState)
         ));
+        assert_eq!(server.request_key_update(), Err(Error::InappropriateState));
         // Idempotent: a second close_notify queues nothing further.
         let _ = server.write_tls();
         server.send_close_notify();
@@ -9531,12 +9484,11 @@ mod audit_regression_tests {
             master_secret: [0xEE; 48],
             cipher_suite: 0xC02F,
             alpn: None,
-            received_at: None,
+            received_at: crate::tls::connection::clock().map(crate::x509::Time::from_unix),
             ems_used: true,
             server_name: alloc::string::String::from("example.com"),
             verify_certificates: true,
             lifetime_seconds: 0,
-            server_leaf_sha256: None,
         };
         let d = alloc::format!("{s12:?}");
         assert!(d.contains("redacted"), "{d}");
@@ -10403,5 +10355,93 @@ mod audit_regression_tests {
         server.read_tls(&c);
         server.process_new_packets().unwrap();
         assert_eq!(server.take_received_plaintext(), b"1-rtt");
+    }
+}
+
+#[cfg(test)]
+mod conformance {
+    use super::{client, client12, common, server};
+    use crate::tls::{
+        Error,
+        codec::{SignatureScheme, extension as ext},
+    };
+    use alloc::vec;
+
+    #[test]
+    fn chain_limit_matches_path_builder() {
+        for count in [17, 64, 65] {
+            let mut results = vec![];
+            for tls13 in [false, true] {
+                let mut msg = if tls13 { vec![0] } else { vec![] };
+                let entry: &[u8] = if tls13 {
+                    &[0, 0, 1, 42, 0, 0]
+                } else {
+                    &[0, 0, 1, 42]
+                };
+                let bytes = entry.repeat(count);
+                msg.extend_from_slice(&(bytes.len() as u32).to_be_bytes()[1..]);
+                msg.extend(bytes);
+                if tls13 {
+                    results.push(client::parse_certificate_list(&msg).map(|c| c.len()));
+                    results.push(server::parse_certificate_list(&msg).map(|c| c.len()));
+                } else {
+                    results.push(client12::parse_certificate_list_12(&msg).map(|c| c.len()));
+                }
+            }
+            for actual in results {
+                assert_eq!(
+                    actual,
+                    if count <= 64 {
+                        Ok(count)
+                    } else {
+                        Err(Error::PathLimit)
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn receive_limits_and_progress() {
+        let mut budget = common::ReceiveBudget::default();
+        for _ in 0..32 {
+            budget.account(0, 0).unwrap();
+        }
+        assert_eq!(budget.account(0, 0), Err(Error::PeerMisbehaved));
+        budget.account(0, 1).unwrap();
+        for _ in 0..1024 {
+            budget.control().unwrap();
+        }
+        assert_eq!(budget.control(), Err(Error::PeerMisbehaved));
+        let limit = 4 * 1024 * 1024;
+        budget.account(limit - 1, 1).unwrap();
+        budget.account(limit, 0).unwrap();
+        assert_eq!(budget.account(limit, 1), Err(Error::PlaintextBufferFull));
+    }
+
+    #[test]
+    fn signature_lists_have_distinct_scopes() {
+        let policy = crate::signature_registry::SignaturePolicy::modern();
+        let v13 = ext::handshake_schemes(&policy, false);
+        let both = ext::handshake_schemes(&policy, true);
+        let chain = ext::parse_signature_algorithms(&ext::certificate_schemes(&policy).1).unwrap();
+        for scheme in [
+            SignatureScheme::RSA_PKCS1_SHA256,
+            SignatureScheme::RSA_PKCS1_SHA384,
+        ] {
+            assert!(!v13.contains(&scheme));
+            assert!(both.contains(&scheme));
+            assert!(chain.contains(&scheme));
+        }
+        assert!(!both.contains(&SignatureScheme::RSA_PKCS1_SHA512));
+        assert!(chain.contains(&SignatureScheme::RSA_PKCS1_SHA512));
+        assert!(ext::parse_supported_groups(&[0, 0]).is_err());
+        assert!(ext::parse_signature_algorithms(&[0, 0]).is_err());
+        assert!(
+            common::parse_certificate_request_13(&[
+                0, 0, 16, 0, 13, 0, 4, 0, 2, 4, 3, 0xff, 5, 0, 0, 0xff, 5, 0, 0
+            ])
+            .is_err()
+        );
     }
 }

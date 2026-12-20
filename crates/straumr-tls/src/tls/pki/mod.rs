@@ -10,7 +10,9 @@ mod verify;
 #[allow(unused_imports)]
 pub use crls::CrlStore;
 #[allow(unused_imports)]
-pub(crate) use ocsp::check_stapled_ocsp;
+pub(crate) use ocsp::check_stapled_ocsp_for_issuer;
+pub(crate) use verify::{LeafIssuer, verify_chain_with_crls_verified};
+pub(crate) const MAX_CERTIFICATE_ENTRIES: usize = 64;
 #[allow(unused_imports)]
 pub use policy::PolicyOptions;
 #[allow(unused_imports)]

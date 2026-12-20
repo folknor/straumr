@@ -133,7 +133,7 @@ impl Search<'_> {
 
     pub fn verify(&self, chain: &[Vec<u8>]) -> Result<VerifiedChain, Error> {
         let leaf = chain.first().ok_or(Error::BadCertificate)?;
-        if chain.len() > 64
+        if chain.len() > crate::tls::pki::MAX_CERTIFICATE_ENTRIES
             || chain.iter().any(|c| c.len() > 128 * 1024)
             || chain.iter().map(Vec::len).sum::<usize>() > 512 * 1024
         {
