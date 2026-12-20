@@ -248,16 +248,6 @@ impl<const W: usize> MdState<W> {
     }
 }
 
-/// Serializes `W` state words as little-endian bytes (MD4/MD5/RIPEMD-160).
-#[inline]
-pub(super) fn words_to_bytes_le<const W: usize, const N: usize>(h: &[u32; W]) -> [u8; N] {
-    let mut out = [0u8; N];
-    for (chunk, word) in out.chunks_exact_mut(4).zip(h.iter()) {
-        chunk.copy_from_slice(&word.to_le_bytes());
-    }
-    out
-}
-
 /// Serializes `W` state words as big-endian bytes (SHA-1).
 #[inline]
 pub(super) fn words_to_bytes_be<const W: usize, const N: usize>(h: &[u32; W]) -> [u8; N] {
@@ -266,14 +256,4 @@ pub(super) fn words_to_bytes_be<const W: usize, const N: usize>(h: &[u32; W]) ->
         chunk.copy_from_slice(&word.to_be_bytes());
     }
     out
-}
-
-/// Loads the 16 little-endian message words of a block (MD4/MD5/RIPEMD-160).
-#[inline]
-pub(super) fn block_words_le(block: &[u8; 64]) -> [u32; 16] {
-    let mut m = [0u32; 16];
-    for (word, chunk) in m.iter_mut().zip(block.chunks_exact(4)) {
-        *word = u32::from_le_bytes(chunk.try_into().unwrap());
-    }
-    m
 }
