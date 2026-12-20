@@ -1,4 +1,4 @@
-use super::{Reader, Reply, coding::score};
+use super::{Reader, Reply, Source, SyncReader, coding::score};
 use crate::{RequestHead, Response, Version, message::OutBody};
 use futures_lite::{AsyncRead, io::Cursor};
 use std::{
@@ -16,14 +16,14 @@ enum Codec {
     Gzip(Box<encoder::Deflater>, crc::Crc32),
     Zstd(Box<mzstd::EncoderSessionOwned>),
 }
-struct Encoded {
-    source: Reader,
+struct Encoded<S> {
+    source: S,
     codec: Codec,
     left: Option<u64>,
     output: Cursor<Vec<u8>>,
     done: bool,
 }
-impl Encoded {
+impl<S> Encoded<S> {
     fn push(&mut self, mut data: &[u8]) -> io::Result<()> {
         let end = data.is_empty();
         if let Some(n) = &mut self.left {
@@ -83,7 +83,22 @@ impl Encoded {
         Ok(())
     }
 }
-impl AsyncRead for Encoded {
+impl io::Read for Encoded<SyncReader> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let at = self.output.position();
+            let n = io::Read::read(&mut &self.output.get_ref()[at as usize..], b)?;
+            self.output.set_position(at + n as u64);
+            if n > 0 || self.done || b.is_empty() {
+                return Ok(n);
+            }
+            let mut input = [0; 16384];
+            let n = self.source.read(&mut input)?;
+            self.push(&input[..n])?;
+        }
+    }
+}
+impl AsyncRead for Encoded<Reader> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -172,7 +187,7 @@ impl Reply {
         let original = std::mem::replace(&mut self.response.body, OutBody::Chunked);
         let left = match original {
             OutBody::Full(bytes) => {
-                self.source = Some(Box::new(Cursor::new(bytes)));
+                self.source = Some(Source::Async(Box::new(Cursor::new(bytes))));
                 None
             }
             OutBody::Length(n) => Some(n),
@@ -181,16 +196,32 @@ impl Reply {
         let Some(source) = self.source else {
             return Response::new(500).into();
         };
-        Reply::stream(
-            self.response.header("content-encoding", name),
-            None,
-            Encoded {
-                source,
-                codec,
-                left,
-                output: Cursor::new(prefix),
-                done: false,
-            },
-        )
+        let response = self.response.header("content-encoding", name);
+        let output = Cursor::new(prefix);
+        let done = false;
+        match source {
+            Source::Blocking(source) => Reply::reader(
+                response,
+                None,
+                Encoded {
+                    source,
+                    codec,
+                    left,
+                    output,
+                    done,
+                },
+            ),
+            source => Reply::stream(
+                response,
+                None,
+                Encoded {
+                    source: source.into_async(),
+                    codec,
+                    left,
+                    output,
+                    done,
+                },
+            ),
+        }
     }
 }

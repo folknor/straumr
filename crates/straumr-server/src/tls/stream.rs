@@ -1,6 +1,6 @@
 //! Blocking TLS over a socket shared with the listener's registry.
 use super::Info;
-use crate::blocking::{self, Deadline, ShutdownHandle};
+use crate::blocking::{self, Deadline, listener::Slot};
 use std::{
     cell::Cell,
     io::{self, ErrorKind, Read, Write},
@@ -19,7 +19,7 @@ const PROBES: usize = 16;
 /// They all share the deadline `end`, so a trickling peer gains nothing.
 struct Wire {
     socket: Arc<TcpStream>,
-    stop: Option<ShutdownHandle>,
+    slot: Option<Arc<Slot>>,
     end: Deadline,
     /// Reads left in a probe, during which the socket does not block.
     probe: Option<usize>,
@@ -56,9 +56,9 @@ impl Read for Wire {
             }
             None => self.bounded(TcpStream::set_read_timeout, |mut s| s.read(buf))?,
         };
-        // A stop shuts the read side to wake this thread. Reporting that as
+        // A stop or eviction shuts the read side to wake this thread. Reporting that as
         // EOF would fail the TLS stream, which still has to say goodbye.
-        if n == 0 && self.stop.as_ref().is_some_and(ShutdownHandle::stopping) {
+        if n == 0 && self.slot.as_ref().is_some_and(|s| s.woken()) {
             return Err(ErrorKind::ConnectionAborted.into());
         }
         Ok(n)
@@ -101,13 +101,13 @@ impl Stream {
     pub(crate) fn accept(
         conn: Connection,
         socket: Arc<TcpStream>,
-        stop: Option<ShutdownHandle>,
+        slot: Option<Arc<Slot>>,
         end: Deadline,
     ) -> io::Result<Self> {
         let tls = TlsStream::new(
             Wire {
                 socket: socket.clone(),
-                stop,
+                slot,
                 end,
                 probe: None,
             },

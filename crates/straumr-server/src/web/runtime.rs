@@ -29,7 +29,7 @@
 //! }
 //! ```
 use super::{
-    App, Config, ContextInfo, Peer, Reader, Upgraded,
+    App, Config, ContextInfo, Peer, Source, Upgraded,
     drive::{self, Wire},
 };
 use crate::blocking::Deadline;
@@ -120,10 +120,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<S> {
         }
         Ok(())
     }
-    async fn source(&mut self, r: &mut Reader, b: &mut [u8]) -> io::Result<usize> {
+    async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> io::Result<usize> {
         timed(
             Deadline::new(Instant::now(), self.cfg.silence),
-            futures_lite::AsyncReadExt::read(r, b),
+            futures_lite::AsyncReadExt::read(r.reader(), b),
         )
         .await
     }
@@ -133,8 +133,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<S> {
     fn idle(&mut self, idle: bool) {
         self.idle = idle
     }
-    fn head(&mut self, head: bool) {
-        self.head = head
+    fn head(&mut self, head: bool) -> bool {
+        self.head = head;
+        true
     }
 }
 async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
@@ -155,10 +156,10 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
         head: true,
     };
     let result = drive::drive(&mut wire, app, cfg, info.clone(), upgrade).await?;
-    Ok(result.map(|(leftover, state)| Upgraded {
+    Ok(result.map(|(leftover, upgrade)| Upgraded {
         stream: wire.stream,
         leftover,
-        state,
+        state: upgrade.into_state(),
         info,
     }))
 }
@@ -420,8 +421,7 @@ impl Server {
                 peer,
                 id,
                 shutdown: Some(rx.clone()),
-                #[cfg(feature = "tls")]
-                tls: None,
+                ..ContextInfo::default()
             };
             let app = self.app.clone();
             let cfg = self.config;
@@ -512,40 +512,21 @@ pub fn sse() -> (tokio::io::DuplexStream, super::Reply) {
 /// stale path at bind or unlink a replacement at shutdown.
 #[cfg(unix)]
 pub struct Local {
-    listener: Option<tokio::net::UnixListener>,
-    path: std::path::PathBuf,
-    id: (u64, u64),
+    listener: tokio::net::UnixListener,
+    _file: super::local::SocketFile,
 }
 #[cfg(unix)]
 impl Local {
-    // Adapted from net-io local.rs under MIT. See NOTICE.
-    fn identity(path: &std::path::Path) -> io::Result<(u64, u64)> {
-        use std::os::unix::fs::{FileTypeExt, MetadataExt};
-        let meta = std::fs::symlink_metadata(path)?;
-        if !meta.file_type().is_socket() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        Ok((meta.dev(), meta.ino()))
-    }
     pub fn bind(path: impl Into<std::path::PathBuf>) -> io::Result<Self> {
         let path = std::path::absolute(path.into())?;
         let listener = tokio::net::UnixListener::bind(&path)?;
-        let id = Self::identity(&path)?;
         Ok(Self {
-            listener: Some(listener),
-            path,
-            id,
+            listener,
+            _file: super::local::SocketFile::new(path)?,
         })
     }
-    pub async fn serve(mut self, server: Server, stop: impl Future<Output = ()>) -> io::Result<()> {
-        server.unix(self.listener.take().unwrap(), stop).await
-    }
-}
-#[cfg(unix)]
-impl Drop for Local {
-    fn drop(&mut self) {
-        if Self::identity(&self.path).ok() == Some(self.id) {
-            let _ = std::fs::remove_file(&self.path);
-        }
+    pub async fn serve(self, server: Server, stop: impl Future<Output = ()>) -> io::Result<()> {
+        // `_file` outlives the listener.
+        server.unix(self.listener, stop).await
     }
 }

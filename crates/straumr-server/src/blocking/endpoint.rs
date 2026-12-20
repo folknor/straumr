@@ -1,0 +1,107 @@
+//! The sockets a listener hands out, whatever their address family.
+use super::{Duration, Read, Shutdown, Stream, TcpStream, Write, io};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::{
+    net::{SocketAddr, TcpListener},
+    sync::Arc,
+};
+
+/// A connected socket. Clones share one descriptor.
+#[derive(Clone)]
+pub(crate) enum Endpoint {
+    Tcp(Arc<TcpStream>),
+    #[cfg(unix)]
+    Unix(Arc<UnixStream>),
+}
+
+macro_rules! each {
+    ($endpoint:expr, $socket:ident => $result:expr) => {
+        match $endpoint {
+            Endpoint::Tcp(socket) => {
+                let mut $socket: &TcpStream = socket;
+                let _ = &mut $socket;
+                $result
+            }
+            #[cfg(unix)]
+            Endpoint::Unix(socket) => {
+                let mut $socket: &UnixStream = socket;
+                let _ = &mut $socket;
+                $result
+            }
+        }
+    };
+}
+
+impl Endpoint {
+    pub fn set_nonblocking(&self, on: bool) -> io::Result<()> {
+        each!(self, s => s.set_nonblocking(on))
+    }
+    pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        each!(self, s => s.shutdown(how))
+    }
+    pub(super) fn setup(&self) -> io::Result<()> {
+        self.set_nonblocking(false)?;
+        match self {
+            Self::Tcp(socket) => socket.set_nodelay(true),
+            #[cfg(unix)]
+            Self::Unix(_) => Ok(()),
+        }
+    }
+}
+
+impl Read for &Endpoint {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        each!(self, s => s.read(buf))
+    }
+}
+
+impl Write for &Endpoint {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        each!(self, s => s.write(data))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Stream for &Endpoint {
+    fn read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        each!(self, s => s.set_read_timeout(Some(timeout)))
+    }
+    fn write_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        each!(self, s => s.set_write_timeout(Some(timeout)))
+    }
+    fn finish_writing(&mut self) -> io::Result<()> {
+        self.shutdown(Shutdown::Write)
+    }
+}
+
+pub(crate) enum Source {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    Unix(UnixListener),
+}
+
+impl Source {
+    pub(super) fn prepare(&self) -> io::Result<()> {
+        match self {
+            Self::Tcp(listener) => listener.set_nonblocking(true),
+            #[cfg(unix)]
+            Self::Unix(listener) => listener.set_nonblocking(true),
+        }
+    }
+    /// The address is `None` on a Unix socket.
+    pub(super) fn accept(&self) -> io::Result<(Endpoint, Option<SocketAddr>)> {
+        match self {
+            Self::Tcp(listener) => listener
+                .accept()
+                .map(|(s, peer)| (Endpoint::Tcp(Arc::new(s)), Some(peer))),
+            #[cfg(unix)]
+            Self::Unix(listener) => listener
+                .accept()
+                .map(|(s, _)| (Endpoint::Unix(Arc::new(s)), None)),
+        }
+    }
+}

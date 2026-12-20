@@ -5,7 +5,11 @@
 //!
 //! Set the route limit in bytes. For an upload, stream to temporary storage
 //! and publish only after the reader returns EOF. The same application runs
-//! over [`serve_connection`] or a Tokio listener with the `tokio` feature.
+//! on [`blocking::Server`], which needs no async runtime, on a Tokio listener
+//! with the `tokio` feature, or over a stream of your own with
+//! [`serve_connection`]. Write handlers as async closures with
+//! [`App::route`], or as plain ones with [`App::blocking_route`]. Both kinds
+//! work on every server.
 //!
 //! ```
 //! use straumr_server::{Response, web::{App, Config}};
@@ -41,8 +45,14 @@ use std::{
     },
     task::{Context, Poll, ready},
 };
+pub mod blocking;
 pub(crate) mod drive;
+#[cfg(unix)]
+mod local;
+mod sync;
+pub use crate::blocking::StopToken;
 pub use drive::{Config, Upgraded, serve_connection};
+pub use sync::{BlockingBody, SyncNext};
 #[cfg(any(feature = "compression", feature = "files"))]
 mod coding;
 #[cfg(feature = "compression")]
@@ -56,14 +66,57 @@ pub mod multipart;
 pub mod runtime;
 
 type Reader = Box<dyn AsyncRead + Unpin + Send>;
+type SyncReader = Box<dyn io::Read + Send>;
+type Producer = Box<dyn FnOnce(&mut dyn io::Write) -> io::Result<()> + Send>;
+type Takeover = Box<dyn FnOnce(Upgraded<blocking::Stream>) -> io::Result<()> + Send>;
 type Task<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type Handler = Arc<dyn Fn(Request) -> Task<Reply> + Send + Sync>;
 type Layer = Arc<dyn Fn(Request, Next) -> Task<Reply> + Send + Sync>;
 type Packet = io::Result<Vec<u8>>;
 type Receiver = Pin<Box<async_channel::Receiver<Packet>>>;
 
+/// Where a reply's body comes from. The blocking server runs the synchronous
+/// kinds on the connection's thread, the others move them off the task.
+pub(crate) enum Source {
+    Async(Reader),
+    Blocking(SyncReader),
+    Push(Producer),
+}
+impl Source {
+    fn into_async(self) -> Reader {
+        match self {
+            Self::Async(reader) => reader,
+            Self::Blocking(reader) => Box::new(::blocking::Unblock::with_capacity(32768, reader)),
+            Self::Push(producer) => sync::pipe(producer),
+        }
+    }
+    fn reader(&mut self) -> &mut Reader {
+        if !matches!(self, Self::Async(_)) {
+            let empty = Self::Async(Box::new(futures_lite::io::empty()));
+            *self = Self::Async(std::mem::replace(self, empty).into_async());
+        }
+        match self {
+            Self::Async(reader) => reader,
+            _ => unreachable!("converted above"),
+        }
+    }
+}
+pub(crate) enum Upgrade {
+    State(Box<dyn Any + Send>),
+    Takeover(Takeover),
+}
+impl Upgrade {
+    fn into_state(self) -> Box<dyn Any + Send> {
+        match self {
+            Self::State(state) => state,
+            Self::Takeover(_) => unreachable!("only the blocking server takes it"),
+        }
+    }
+}
+
 struct Incoming {
-    demand: async_channel::Sender<()>,
+    /// Absent if the sender runs ahead on its own.
+    demand: Option<async_channel::Sender<()>>,
     data: Receiver,
     pending: bool,
     ended: bool,
@@ -84,9 +137,11 @@ impl AsyncRead for Incoming {
                 return Poll::Ready(Ok(n));
             }
             if !self.pending {
-                self.demand
-                    .try_send(())
-                    .map_err(|_| io::ErrorKind::UnexpectedEof)?;
+                if let Some(demand) = &self.demand {
+                    demand
+                        .try_send(())
+                        .map_err(|_| io::ErrorKind::UnexpectedEof)?;
+                }
                 self.pending = true;
             }
             let packet =
@@ -156,10 +211,11 @@ impl Body {
             failure: Arc::default(),
         }
     }
-    /// Convert on a sync_route worker or a dedicated thread. Never block
-    /// the task driving the connection, which supplies this reader's input.
-    pub fn blocking(self) -> impl io::Read + Send {
-        futures_lite::io::BlockOn::new(self)
+    /// Read synchronously, in a synchronous handler or layer, or on a thread
+    /// of your own. Never block the task driving a Tokio connection, which
+    /// supplies this reader's input.
+    pub fn blocking(self) -> BlockingBody {
+        BlockingBody(self)
     }
     /// Collect only up to the route limit and the caller's independent cap.
     pub async fn collect(mut self, cap: usize) -> io::Result<Vec<u8>> {
@@ -199,7 +255,9 @@ pub struct ContextInfo {
     pub id: u64,
     #[cfg(feature = "tokio")]
     pub shutdown: Option<tokio::sync::watch::Receiver<bool>>,
-    /// Set by the TLS listener. With `tls::Acceptor::accept`, copy it from
+    /// Set by [`blocking::Server`].
+    pub stop: Option<StopToken>,
+    /// Set by the TLS listeners. With `tls::Acceptor::accept`, copy it from
     /// the stream.
     #[cfg(feature = "tls")]
     pub tls: Option<Arc<crate::tls::Info>>,
@@ -209,6 +267,8 @@ pub struct Request {
     pub body: Body,
     pub info: ContextInfo,
     pub params: Vec<(String, String)>,
+    /// This thread may block: it is the connection's own or a worker.
+    inline: bool,
 }
 impl Request {
     /// Construct an in-process request from a validated head and decoded bytes.
@@ -218,6 +278,7 @@ impl Request {
             body: Body::from(data),
             info: ContextInfo::default(),
             params: vec![],
+            inline: false,
         }
     }
     pub fn param(&self, key: &str) -> Option<&str> {
@@ -234,8 +295,9 @@ impl Request {
 
 pub struct Reply {
     pub response: Response,
-    source: Option<Reader>,
-    upgrade: Option<Box<dyn Any + Send>>,
+    source: Option<Source>,
+    upgrade: Option<Upgrade>,
+    error: Option<io::Error>,
 }
 impl From<Response> for Reply {
     fn from(response: Response) -> Self {
@@ -243,10 +305,38 @@ impl From<Response> for Reply {
             response,
             source: None,
             upgrade: None,
+            error: None,
         }
     }
 }
+/// A 500, or the 400, 408 or 413 of a request body that could not be read.
+/// Logging layers find the cause in [`Reply::error`].
+impl From<io::Error> for Reply {
+    fn from(error: io::Error) -> Self {
+        let mut reply = Self::from(Response::new(500));
+        reply.error = Some(error);
+        reply
+    }
+}
+impl<T: Into<Reply>> From<io::Result<T>> for Reply {
+    fn from(result: io::Result<T>) -> Self {
+        result.map_or_else(Self::from, T::into)
+    }
+}
 impl Reply {
+    /// The error a handler returned in place of a reply. The client never
+    /// sees it.
+    pub fn error(&self) -> Option<&io::Error> {
+        self.error.as_ref()
+    }
+    fn body(head: Response, len: Option<u64>, source: Source) -> Self {
+        let mut reply = Self::from(match len {
+            Some(n) => head.content_length(n),
+            None => head.chunked(),
+        });
+        reply.source = Some(source);
+        reply
+    }
     /// A known-length source must reach EOF immediately after its last byte.
     /// The driver verifies EOF before writing the final block, so a late
     /// source error leaves the download incomplete. HEAD never reads the source.
@@ -255,23 +345,70 @@ impl Reply {
         len: Option<u64>,
         reader: impl AsyncRead + Unpin + Send + 'static,
     ) -> Self {
-        let response = match len {
-            Some(n) => head.content_length(n),
-            None => head.chunked(),
-        };
-        Self {
-            response,
-            source: Some(Box::new(reader)),
-            upgrade: None,
-        }
+        Self::body(head, len, Source::Async(Box::new(reader)))
     }
+    /// Stream from a synchronous reader. [`blocking::Server`] reads it on the
+    /// connection's thread, other drivers on a thread pool.
     /// A blocking read in progress must eventually return even on cancellation.
     pub fn reader(
         head: Response,
         len: Option<u64>,
         reader: impl io::Read + Send + 'static,
     ) -> Self {
-        Self::stream(head, len, blocking::Unblock::with_capacity(32768, reader))
+        Self::body(head, len, Source::Blocking(Box::new(reader)))
+    }
+    /// Write the body from a closure, which runs once the head is sent. Bytes
+    /// leave in blocks, or earlier with `flush`. If the closure fails, panics
+    /// or writes another length than `len`, the client sees a cut-off body.
+    /// HEAD requests never run it.
+    ///
+    /// On [`blocking::Server`] it runs on the connection's thread. Other
+    /// drivers give it a thread, which learns from a failing write that the
+    /// peer has left, so write a heartbeat during quiet periods.
+    ///
+    /// ```
+    /// use std::io::Write;
+    /// use straumr_server::{Response, web::{App, Reply}};
+    ///
+    /// let mut app = App::default();
+    /// app.blocking_route("GET", "/numbers", 0, |_| {
+    ///     Reply::writer(Response::new(200), None, |out| {
+    ///         (0..3).try_for_each(|n| writeln!(out, "{n}"))
+    ///     })
+    /// });
+    /// ```
+    pub fn writer(
+        head: Response,
+        len: Option<u64>,
+        producer: impl FnOnce(&mut dyn io::Write) -> io::Result<()> + Send + 'static,
+    ) -> Self {
+        Self::body(head, len, Source::Push(Box::new(producer)))
+    }
+    /// An event stream written from a closure, as [`writer`](Self::writer).
+    /// Format events with [`headers::event`] and `flush` after each. Between
+    /// events, wait with [`ContextInfo::wait_stop`] and send
+    /// [`headers::HEARTBEAT`].
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use straumr_server::web::{App, Reply, headers};
+    ///
+    /// let mut app = App::default();
+    /// app.blocking_route("GET", "/clock", 0, |req| {
+    ///     let info = req.info;
+    ///     Reply::events(move |out| {
+    ///         while !info.wait_stop(Duration::from_secs(1)) {
+    ///             out.write_all(headers::event(None, None, "tick")?.as_bytes())?;
+    ///             out.flush()?;
+    ///         }
+    ///         Ok(())
+    ///     })
+    /// });
+    /// ```
+    pub fn events(
+        producer: impl FnOnce(&mut dyn io::Write) -> io::Result<()> + Send + 'static,
+    ) -> Self {
+        Self::writer(event_stream(), None, producer)
     }
     #[cfg(feature = "tokio")]
     pub fn tokio(
@@ -282,22 +419,58 @@ impl Reply {
         use tokio_util::compat::TokioAsyncReadCompatExt;
         Self::stream(head, len, reader.compat())
     }
+    /// For the Tokio listeners and [`serve_connection`]. On
+    /// [`blocking::Server`] use [`takeover`](Self::takeover).
+    ///
     /// The caller validates the protocol handshake and constructs the 101
     /// with Response::switching_protocols. State crosses the boundary once
     /// the driver has flushed the handshake. Downcast it in the callback.
     pub fn upgrade(response: Response, state: impl Any + Send) -> Self {
-        Self {
-            response,
-            source: None,
-            upgrade: Some(Box::new(state)),
-        }
+        let mut reply = Self::from(response);
+        reply.upgrade = Some(Upgrade::State(Box::new(state)));
+        reply
+    }
+    /// Let a closure take the connection over on [`blocking::Server`]. It runs
+    /// on the connection's thread once the handshake response is sent. The
+    /// caller validates the request and constructs the 101 with
+    /// Response::switching_protocols. Other drivers answer 500.
+    ///
+    /// ```
+    /// use straumr_server::{Response, web::{App, Reply}};
+    /// use straumr_ws::{Connection, ServerHandshake, blocking::WebSocket};
+    ///
+    /// let mut app = App::default();
+    /// app.blocking_route("GET", "/ws", 0, |req| {
+    ///     let h = req.head.view();
+    ///     let ws = match ServerHandshake::from_request(h.method_str(), h.target(), h.headers()) {
+    ///         Ok(ws) => ws,
+    ///         Err(_) => return Response::new(400).into(),
+    ///     };
+    ///     let head = Response::switching_protocols("websocket")
+    ///         .header("sec-websocket-accept", ws.accept_key().as_bytes());
+    ///     Reply::takeover(head, |up| {
+    ///         let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, Connection::server());
+    ///         ws.send_text("welcome").map_err(std::io::Error::other)
+    ///     })
+    /// });
+    /// ```
+    pub fn takeover(
+        response: Response,
+        session: impl FnOnce(Upgraded<blocking::Stream>) -> io::Result<()> + Send + 'static,
+    ) -> Self {
+        let mut reply = Self::from(response);
+        reply.upgrade = Some(Upgrade::Takeover(Box::new(session)));
+        reply
     }
     pub fn into_reader(self) -> impl AsyncRead + Unpin + Send {
-        self.source.unwrap_or_else(|| {
-            Box::new(Cursor::new(
-                self.response.body_bytes().unwrap_or_default().to_vec(),
-            ))
-        })
+        self.source.map_or_else(
+            || {
+                Box::new(Cursor::new(
+                    self.response.body_bytes().unwrap_or_default().to_vec(),
+                )) as Reader
+            },
+            Source::into_async,
+        )
     }
     #[cfg(feature = "json")]
     pub fn json(status: u16, value: &impl serde::Serialize) -> serde_json::Result<Self> {
@@ -307,15 +480,14 @@ impl Reply {
             .into())
     }
     pub fn sse(reader: impl AsyncRead + Unpin + Send + 'static) -> Self {
-        Self::stream(
-            Response::new(200)
-                .header("content-type", "text/event-stream")
-                .header("cache-control", "no-cache, no-transform")
-                .header("x-accel-buffering", "no"),
-            None,
-            reader,
-        )
+        Self::stream(event_stream(), None, reader)
     }
+}
+fn event_stream() -> Response {
+    Response::new(200)
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-cache, no-transform")
+        .header("x-accel-buffering", "no")
 }
 
 /// The remainder of the middleware chain. The first registered layer runs first.
@@ -336,6 +508,7 @@ pub struct App {
     routes: Router<(u64, Handler)>,
     layers: Vec<Layer>,
     cors: bool,
+    workers: Arc<sync::Workers>,
 }
 impl App {
     /// Allow all origins without credentials. Preflight bypasses application
@@ -366,49 +539,6 @@ impl App {
             (max_body, Arc::new(move |req| Box::pin(handler(req)))),
         );
     }
-    /// One dedicated worker per admitted call. No waiting queue. An executing
-    /// synchronous handler retains its slot until it returns, even after shutdown.
-    pub fn sync_route(
-        &mut self,
-        method: &str,
-        path: &str,
-        max_body: u64,
-        parallel: usize,
-        handler: impl Fn(Request) -> Reply + Send + Sync + 'static,
-    ) {
-        use std::sync::atomic::AtomicUsize;
-        let slots = Arc::new(AtomicUsize::new(parallel));
-        let handler = Arc::new(handler);
-        self.route(method, path, max_body, move |req| {
-            let (tx, rx) = async_channel::bounded(1);
-            if slots
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1))
-                .is_ok()
-            {
-                struct Guard(Arc<AtomicUsize>);
-                impl Drop for Guard {
-                    fn drop(&mut self) {
-                        self.0.fetch_add(1, Ordering::Release);
-                    }
-                }
-                let guard = Guard(slots.clone());
-                let handler = handler.clone();
-                let _ = std::thread::Builder::new().spawn(move || {
-                    if !tx.is_closed() {
-                        let reply = handler(req);
-                        // A keep-alive peer may issue its next request immediately.
-                        drop(guard);
-                        let _ = tx.try_send(reply);
-                    }
-                });
-            }
-            async move {
-                rx.recv()
-                    .await
-                    .unwrap_or_else(|_| Response::new(503).into())
-            }
-        });
-    }
     /// Invoke the same application stack without HTTP serialization.
     pub async fn call(&self, mut req: Request) -> Reply {
         let head = req.head.view();
@@ -436,8 +566,10 @@ impl App {
         let mut reply = next.run(req).await;
         let status = failure.load(Ordering::Acquire);
         if status != 0 {
-            if reply.response.status() < 400 || reply.source.is_some() {
-                reply = Response::new(status).into()
+            if reply.response.status() < 400 || reply.source.is_some() || reply.error.is_some() {
+                let error = reply.error.take();
+                reply = Response::new(status).into();
+                reply.error = error;
             }
             reply.response = reply.response.close();
         }

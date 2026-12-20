@@ -124,13 +124,13 @@ impl Driver<'_> {
             let budget = self.remaining()?.min(self.config.write_timeout);
             return session.probe(budget, &self.discarded);
         }
-        probe(self.slot.expect("TCP monitor").socket(), &self.discarded)
+        probe(self.slot.expect("socket monitor").socket(), &self.discarded)
     }
 }
 
 // Only the driving thread performs I/O. Restore the mode even on EOF/error.
 // Peeking would hide FIN behind unconsumed data indefinitely.
-fn probe(mut socket: &TcpStream, discarded: &Cell<bool>) -> io::Result<()> {
+fn probe(mut socket: &endpoint::Endpoint, discarded: &Cell<bool>) -> io::Result<()> {
     socket.set_nonblocking(true)?;
     let mut buf = [0; 4096];
     let mut result = Ok(());

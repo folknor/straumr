@@ -1,23 +1,24 @@
 # straumr-server
 
 An HTTP/1.1 server in pure Rust. The protocol engine does no I/O of its own.
-On top of it sit a blocking listener with one thread per connection and a
-Tokio listener, plus a router with streaming bodies, middleware and upgrades.
+On top of it sit a small blocking server, and an application layer with a
+router, streaming bodies, middleware and upgrades that runs on plain threads or
+on Tokio.
 
 The default build has no dependencies and gives you the engine, the router
-and the blocking listener. Everything else is a feature:
+and the small blocking server. Everything else is a feature:
 
 | Feature | Adds |
 |---|---|
-| `web` | `web::App`: async and sync handlers, streaming bodies, layers, event streams, upgrades |
-| `tokio` | `web::runtime::Server`: TCP and Unix listeners, graceful shutdown. Implies `web` |
-| `tls` | HTTPS on both listeners, over straumr-tls |
+| `web` | `web::App` with blocking and async handlers, and `web::blocking::Server` to run it on threads |
+| `tokio` | `web::runtime::Server`, to run the same `App` on Tokio. Implies `web` |
+| `tls` | HTTPS on every listener, over straumr-tls |
 | `json`, `form`, `multipart` | Request and response formats for `web` |
 | `files` | Static files with ranges and precompressed variants |
 | `compression` | gzip and zstd responses |
 | `stub` | A loopback server with expectations, for tests |
 
-## Blocking
+## A small blocking server
 
 The handler sees the head first and decides whether to read the body.
 
@@ -43,31 +44,154 @@ fn main() -> std::io::Result<()> {
 `Config` holds the limits and one time budget per phase. Take a
 `shutdown_handle()` before serving to stop the server from another thread.
 
+## An application on threads
+
+With `web`. Every connection has a thread, and handlers run on it.
+
+```rust,no_run
+use std::{io, net::TcpListener};
+use straumr_server::{Response, web::{App, Request, blocking::Server, headers}};
+
+fn upload(req: Request) -> io::Result<Response> {
+    let mut file = std::fs::File::create("upload")?;
+    let size = io::copy(&mut req.body.blocking(), &mut file)?;
+    Ok(Response::text(200, &format!("{size} bytes\n")))
+}
+
+fn main() -> io::Result<()> {
+    let mut app = App::default();
+    app.permissive_cors();
+    app.sync_layer(|req, next| {
+        if req.head.view().method_str() == "PUT"
+            && headers::bearer(&req.head.view()) != Some("secret")
+        {
+            return Response::new(401).into();
+        }
+        next.run(req)
+    });
+    app.blocking_route("GET", "/hello/:name", 0, |req| {
+        Response::text(200, req.param("name").unwrap())
+    });
+    app.blocking_route("PUT", "/upload", 1 << 30, upload);
+
+    let mut server = Server::new(app).tcp(TcpListener::bind("127.0.0.1:8080")?);
+    server.max_connections = 128;
+    let stop = server.shutdown_handle();
+    std::thread::spawn(move || {
+        let _ = io::stdin().read_line(&mut String::new());
+        stop.shutdown();
+    });
+    server.serve()?;
+    Ok(())
+}
+```
+
+A handler returns a `Response`, a `Reply`, or an `io::Result` of either. An
+error becomes a 500, or the right 4xx if the request body was at fault, and a
+logging layer finds it in `Reply::error()`.
+
+`tcp`, `tls`, `unix` and `bind_unix` each add a listener, as many as you want.
+They share the connection limit and the shutdown. When the limit is reached,
+idle keep-alive connections make room for new peers. `shutdown()` lets requests
+in progress finish within `drain_timeout`, `abort()` does not wait.
+
+`Reply::reader` streams from any `Read`, `Reply::writer` from a closure, and
+`Reply::events` does the same for server-sent events:
+
+```rust
+use std::time::Duration;
+use straumr_server::web::{App, Reply, headers};
+
+let mut app = App::default();
+app.blocking_route("GET", "/events", 0, |req| {
+    let info = req.info;
+    Reply::events(move |out| {
+        // True when the server stops.
+        while !info.wait_stop(Duration::from_secs(15)) {
+            out.write_all(headers::HEARTBEAT)?;
+            out.flush()?;
+        }
+        Ok(())
+    })
+});
+```
+
 ## Async
 
-With `tokio`. The second argument stops the server when it completes, and
-active requests then get `drain_timeout` to finish.
+With `tokio`, the same `App` runs on tasks. `route` takes async handlers.
+Blocking handlers work here too, on worker threads, and `route` works on the
+blocking server for futures that need no Tokio. The second argument stops the
+server when it completes, and active requests then get `drain_timeout` to
+finish.
 
-```rust,ignore
+```rust,no_run
 use straumr_server::{Response, web::{App, runtime::Server}};
 
+# async fn run(stop: tokio::sync::oneshot::Receiver<()>) -> std::io::Result<()> {
 let mut app = App::default();
 app.route("GET", "/hello/:name", 0, |req| async move {
     Response::text(200, req.param("name").unwrap()).into()
 });
 let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
 Server::new(app).tcp(listener, async { stop.await.unwrap() }).await?;
+# Ok(())
+# }
 ```
 
 ## WebSocket
 
-A route validates the handshake and replies with an upgrade. The listener's
-callback then owns the connection. This uses straumr-ws.
+A route validates the handshake, then hands the connection over. This uses
+straumr-ws. On the blocking server the session is a closure on the
+connection's thread. Plain, TLS and Unix connections look the same to it.
 
-```rust,ignore
-use straumr_server::{Response, web::Reply};
+```rust
+use std::io;
+use straumr_server::{Response, web::{App, Reply, Upgraded, blocking::Stream}};
+use straumr_ws::{CloseCode, Connection, ServerHandshake, blocking::WebSocket};
+
+fn echo(up: Upgraded<Stream>) -> io::Result<()> {
+    let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, Connection::server());
+    loop {
+        match ws.read() {
+            Ok(message) if message.is_data() => ws.send(&message).map_err(io::Error::other)?,
+            Ok(_) => {}
+            // Also how a read ends when the server stops.
+            Err(e) if e.is_timeout() => {
+                if up.info.stopping() {
+                    ws.close(CloseCode::GOING_AWAY, "").map_err(io::Error::other)?;
+                    ws.finish().map_err(io::Error::other)?;
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    ws.get_mut().close()
+}
+
+let mut app = App::default();
+app.blocking_route("GET", "/ws", 0, |req| {
+    let h = req.head.view();
+    match ServerHandshake::from_request(h.method_str(), h.target(), h.headers()) {
+        Ok(ws) => Reply::takeover(
+            Response::switching_protocols("websocket")
+                .header("sec-websocket-accept", ws.accept_key().as_bytes()),
+            echo,
+        ),
+        Err(_) => Response::new(400).into(),
+    }
+});
+```
+
+On Tokio the route replies with `Reply::upgrade` and the listener's callback
+owns the connection:
+
+```rust,no_run
+use straumr_server::{Response, web::{App, Reply, runtime::Server}};
 use straumr_ws::{Connection, ServerHandshake, tokio::WebSocket};
 
+# async fn run(listener: tokio::net::TcpListener, stop: impl Future<Output = ()>) -> std::io::Result<()> {
+let mut app = App::default();
 app.route("GET", "/ws", 0, |req| async move {
     let h = req.head.view();
     match ServerHandshake::from_request(h.method_str(), h.target(), h.headers()) {
@@ -90,6 +214,8 @@ Server::new(app)
         Ok(())
     })
     .await?;
+# Ok(())
+# }
 ```
 
 The callback should also watch `up.info.shutdown`. What is still running when
@@ -97,33 +223,47 @@ The callback should also watch `up.info.shutdown`. What is still running when
 
 ## TLS
 
-With `tls`, make an identity and hand an acceptor to either listener.
+With `tls`, make an identity and hand an acceptor to any of the servers.
 
-```rust,ignore
-use straumr_server::tls::{Acceptor, Identity};
+```rust,no_run
+use std::net::TcpListener;
+use straumr_server::{Response, tls::{Acceptor, Identity}};
+use straumr_server::web::{App, blocking::Server, runtime};
 
+# async fn run(listener: tokio::net::TcpListener, stop: impl Future<Output = ()>) -> std::io::Result<()> {
 let identity = Identity::self_signed(&["localhost"])?;
 std::fs::write("localhost.pem", identity.certificate_pem())?;
 let acceptor = Acceptor::new(identity)?;
 
-// Blocking
-blocking::Server::bind("127.0.0.1:8443", config)?.with_tls(acceptor.clone()).serve(handler)?;
-// Tokio
-Server::new(app).tls(listener, acceptor.clone(), stop).await?;
-// Tokio with WebSockets. The callback is the same as for tcp_with.
-Server::new(app).tls_with(listener, acceptor.clone(), stop, callback).await?;
+let mut app = App::default();
+app.blocking_route("GET", "/", 0, |_| Response::text(200, "hello\n"));
+
+// Threads. Plain HTTP and HTTPS side by side.
+let server = Server::new(app)
+    .tcp(TcpListener::bind("127.0.0.1:8080")?)
+    .tls(TcpListener::bind("127.0.0.1:8443")?, acceptor.clone());
+let app = server.app.clone();
+std::thread::spawn(move || server.serve());
+
+// Tokio. `tls_with` also takes the upgrade callback of `tcp_with`.
+let mut server = runtime::Server::new(App::default());
+server.app = app;
+server.tls(listener, acceptor, stop).await?;
+# Ok(())
+# }
 ```
+
+The small blocking server takes it with `with_tls(acceptor)`.
 
 `Identity::from_pem(chain, key)` loads a real certificate, and
 `acceptor.set_identity(identity)` replaces it while the server runs. Use
 `Acceptor::with_config` for client certificates or to limit the versions.
 Handlers read the server name, ALPN answer and client certificates from
-`Context::tls()` or `request.info.tls`.
+`request.info.tls` or `Context::tls()`.
 
 Handshakes count against `max_connections` and have their own
-`handshake_timeout`. The blocking listener does not do upgrades. For those,
-call `Acceptor::accept` on each connection's thread and pass the stream to
-`web::serve_connection`.
+`handshake_timeout`. For an accept loop of your own, call `Acceptor::accept` on
+each connection's thread and pass the stream to `web::serve_connection`.
 
 ## Borrowed code
 

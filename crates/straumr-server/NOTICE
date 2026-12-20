@@ -30,7 +30,7 @@ src/assets.rs segment and device checks, always refuse hidden names.
 net-io | https://github.com/jamesgober/net-io
 Commit 577bc8d416921f028c84f0782ca0e3ca533c3dcb
 MIT: Copyright (c) 2026 James Gober
-src/local.rs socket identity check adapted for Unix listener cleanup.
+src/local.rs socket identity check adapted in src/web/local.rs for Unix listener cleanup.
 
 compress-lib | https://github.com/jamesgober/compress-lib
 Commit 3e0460b62ac313be6ee8b910ca7cc45f1b4e5267

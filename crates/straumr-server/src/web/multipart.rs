@@ -180,6 +180,10 @@ impl Multipart {
         }
         result
     }
+    /// [`next`](Self::next) for a synchronous handler.
+    pub fn next_blocking(&mut self) -> io::Result<Option<Event>> {
+        futures_lite::future::block_on(self.next())
+    }
     fn take(&mut self, n: usize) -> io::Result<Option<Event>> {
         self.left = self.left.checked_sub(n as u64).ok_or_else(invalid)?;
         Ok(Some(Event::Data(self.buf.drain(..n).collect())))

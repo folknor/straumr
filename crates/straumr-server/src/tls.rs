@@ -1,4 +1,4 @@
-//! HTTPS for both listeners, over straumr-tls.
+//! HTTPS for every listener, over straumr-tls.
 //!
 //! An [`Identity`] is a certificate chain and its key, loaded from PEM or DER
 //! or generated on the spot. An [`Acceptor`] serves it, and every clone of it
@@ -202,9 +202,9 @@ impl Acceptor {
     }
 
     /// Perform the handshake on a blocking socket within `budget`. This is
-    /// for accept loops of your own, for instance to run an application with
-    /// WebSockets through `web::serve_connection`. Call it on the
-    /// connection's thread, not in the accept loop.
+    /// for accept loops of your own, together with `web::serve_connection`.
+    /// `web::blocking::Server` does it for you. Call it on the connection's
+    /// thread, not in the accept loop.
     pub fn accept(&self, socket: TcpStream, budget: Duration) -> io::Result<Stream> {
         socket.set_nonblocking(false)?;
         let end = crate::blocking::Deadline::new(Instant::now(), budget);

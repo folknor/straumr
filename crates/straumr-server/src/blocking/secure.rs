@@ -1,12 +1,12 @@
 //! Running the HTTP driver over TLS.
 use super::*;
 use crate::tls::{Acceptor, Info, Stream as TlsStream};
-use std::cell::RefCell;
+use std::{cell::RefCell, sync::Arc};
 
 /// The driver reads and writes between callbacks, and a callback's context
 /// probes for a departed peer in between. Both run on the connection thread,
 /// so the borrows never overlap.
-pub(super) struct Session(RefCell<TlsStream>, std::sync::Arc<Info>);
+pub(super) struct Session(RefCell<TlsStream>, Arc<Info>);
 
 impl Session {
     pub fn info(&self) -> &Info {
@@ -42,13 +42,12 @@ impl Stream for &Session {
 }
 
 impl Driver<'_> {
-    pub(super) fn secure<H, F>(&self, acceptor: &Acceptor, handler: &H)
+    pub(super) fn secure<H, F>(&self, slot: &Arc<Slot>, acceptor: &Acceptor, handler: &H)
     where
         H: Fn(&RequestHead<'_>, &Context<'_>) -> Decision<F>,
         F: FnOnce(Collected, &Context<'_>) -> Reply,
     {
         self.phase(Phase::Handshake);
-        let slot = self.slot.expect("listener connection");
         let session = match self.handshake(slot, acceptor) {
             Ok(stream) => {
                 let info = stream.info().clone();
@@ -84,16 +83,16 @@ impl Driver<'_> {
                         .and_then(|()| stream.finish_writing());
                 }
             }
-            Err(error) => driver.failure(slot.phase.get(), error),
+            Err(error) => driver.failure(slot.current(), error),
         }
     }
 
-    fn handshake(&self, slot: &Slot, acceptor: &Acceptor) -> io::Result<TlsStream> {
+    pub(super) fn handshake(&self, slot: &Arc<Slot>, acceptor: &Acceptor) -> io::Result<TlsStream> {
         let budget = self.left(Deadline::new(self.start, self.config.handshake_timeout))?;
         TlsStream::accept(
             acceptor.connection()?,
-            slot.shared_socket(),
-            Some(slot.stop().clone()),
+            slot.tcp().ok_or(io::ErrorKind::Unsupported)?,
+            Some(slot.clone()),
             Deadline::new((self.clock)(), budget),
         )
     }

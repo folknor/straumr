@@ -1,8 +1,9 @@
 //! Registration and request admission share the shutdown lock. No application
 //! code executes under it, including on failed spawn and worker unwind.
 
+use super::endpoint::{Endpoint, Source};
 use super::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::{
     Arc, Condvar, Mutex, MutexGuard, PoisonError,
@@ -23,6 +24,8 @@ pub enum Phase {
     Response,
     Linger,
     Connection,
+    /// A callback that took the connection over.
+    Upgrade,
 }
 
 /// Best-effort diagnostics. IDs start at one and include rejected accepts.
@@ -33,7 +36,12 @@ pub enum ListenerEvent {
         peer: SocketAddr,
         total: u64,
     },
-    /// Once per streak until a successful accept.
+    /// The same for a Unix socket, whose peers have no address.
+    RejectedUnix {
+        id: u64,
+        total: u64,
+    },
+    /// Once per listener and streak until a successful accept.
     AcceptRetry(io::Error),
     Failure {
         id: u64,
@@ -57,9 +65,25 @@ struct Registry {
 }
 
 struct Entry {
-    socket: Arc<TcpStream>,
+    socket: Endpoint,
     reading_head: bool,
     tls: bool,
+    /// Between two requests since then, so it may make room for another peer.
+    idle: Option<Instant>,
+    evicted: bool,
+}
+
+impl Entry {
+    fn wake(&self, force: bool) {
+        // Wake a TLS reader but let it send close_notify. Windows does not
+        // promise to wake a read on a half shutdown.
+        let how = if self.tls && !force && !cfg!(windows) {
+            Shutdown::Read
+        } else {
+            Shutdown::Both
+        };
+        let _ = self.socket.shutdown(how);
+    }
 }
 
 #[derive(Default)]
@@ -99,22 +123,27 @@ impl ShutdownHandle {
         state.forced = force;
         for entry in state.active.values() {
             if force || entry.reading_head {
-                // Wake a TLS reader but let it send close_notify. Windows does
-                // not promise to wake a read on a half shutdown.
-                let how = if entry.tls && !force && !cfg!(windows) {
-                    Shutdown::Read
-                } else {
-                    Shutdown::Both
-                };
-                let _ = entry.socket.shutdown(how);
+                entry.wake(force);
             }
         }
         self.0.changed.notify_all();
     }
 
-    #[cfg(feature = "tls")]
-    pub(crate) fn stopping(&self) -> bool {
-        self.lock().stopped.is_some()
+    /// Make sure that `wanted` connections between requests are closing.
+    fn evict(&self, wanted: usize) {
+        let mut state = self.lock();
+        let leaving = state.active.values().filter(|e| e.evicted).count();
+        for _ in leaving..wanted {
+            let idle = state.active.values_mut().filter(|e| !e.evicted);
+            let Some(entry) = idle
+                .filter(|e| e.idle.is_some())
+                .min_by_key(|entry| entry.idle)
+            else {
+                return;
+            };
+            entry.evicted = true;
+            entry.wake(false);
+        }
     }
 
     pub fn active(&self) -> usize {
@@ -159,10 +188,35 @@ impl ShutdownHandle {
     }
 }
 
+/// Lets application code watch for a stop, without the means to cause one.
 #[derive(Clone)]
-struct Events {
-    stop: ShutdownHandle,
-    tx: Option<mpsc::SyncSender<ListenerEvent>>,
+pub struct StopToken(ShutdownHandle);
+
+impl StopToken {
+    #[cfg(feature = "web")]
+    pub(crate) fn new(stop: ShutdownHandle) -> Self {
+        Self(stop)
+    }
+    pub fn stopping(&self) -> bool {
+        self.0.lock().stopped.is_some()
+    }
+    /// Sleep for `timeout`, or less when the server stops. True once it does.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let end = Deadline::new(Instant::now(), timeout);
+        while let Ok(left) = end.left(Instant::now()) {
+            if self.stopping() {
+                return true;
+            }
+            self.0.pause(left.min(Duration::from_secs(3600)));
+        }
+        self.stopping()
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Events {
+    pub stop: ShutdownHandle,
+    pub tx: Option<mpsc::SyncSender<ListenerEvent>>,
 }
 
 impl Events {
@@ -175,27 +229,35 @@ impl Events {
     }
 }
 
-pub(super) struct Slot {
+/// One registered connection, until the last holder drops it.
+pub(crate) struct Slot {
     pub id: u64,
     events: Events,
-    socket: Option<Arc<TcpStream>>,
-    pub phase: Cell<Phase>,
+    socket: Option<Endpoint>,
+    phase: Mutex<Phase>,
 }
 
 impl Slot {
-    pub(super) fn stop(&self) -> &ShutdownHandle {
+    fn stop(&self) -> &ShutdownHandle {
         &self.events.stop
     }
 
-    pub fn socket(&self) -> &TcpStream {
-        self.socket.as_deref().expect("registered socket")
+    pub fn socket(&self) -> &Endpoint {
+        self.socket.as_ref().expect("registered socket")
     }
     #[cfg(feature = "tls")]
-    pub fn shared_socket(&self) -> Arc<TcpStream> {
-        self.socket.clone().expect("registered socket")
+    pub fn tcp(&self) -> Option<Arc<TcpStream>> {
+        match self.socket() {
+            Endpoint::Tcp(socket) => Some(socket.clone()),
+            #[cfg(unix)]
+            Endpoint::Unix(_) => None,
+        }
     }
     pub fn phase(&self, phase: Phase) {
-        self.phase.set(phase);
+        *self.phase.lock().unwrap_or_else(PoisonError::into_inner) = phase;
+    }
+    pub fn current(&self) -> Phase {
+        *self.phase.lock().unwrap_or_else(PoisonError::into_inner)
     }
     pub fn emit(&self, event: ListenerEvent) {
         self.events.emit(event);
@@ -208,12 +270,28 @@ impl Slot {
         if state.stopped.is_some() {
             return false;
         }
-        state
-            .active
-            .get_mut(&self.id)
-            .expect("registered")
-            .reading_head = reading_head;
+        let entry = state.active.get_mut(&self.id).expect("registered");
+        if entry.evicted {
+            return false;
+        }
+        entry.reading_head = reading_head;
+        entry.idle = None;
         true
+    }
+
+    /// Between requests a connection can be evicted.
+    #[cfg(feature = "web")]
+    pub fn idle(&self, idle: bool) {
+        let mut state = self.stop().lock();
+        let entry = state.active.get_mut(&self.id).expect("registered");
+        entry.idle = idle.then(Instant::now);
+    }
+
+    /// Whether a stop or an eviction shut the read side of a socket.
+    #[cfg(any(feature = "web", feature = "tls"))]
+    pub fn woken(&self) -> bool {
+        let state = self.stop().lock();
+        state.stopped.is_some() || state.active.get(&self.id).is_some_and(|e| e.evicted)
     }
 
     pub fn stopping(&self) -> bool {
@@ -239,7 +317,7 @@ impl Drop for Slot {
         if thread::panicking() {
             self.emit(ListenerEvent::Panicked {
                 id: self.id,
-                phase: self.phase.get(),
+                phase: self.current(),
             });
         }
         drop(self.socket.take());
@@ -274,10 +352,7 @@ impl Server {
         Ok(Self {
             listener,
             config,
-            events: Events {
-                stop: ShutdownHandle::default(),
-                tx: None,
-            },
+            events: Events::default(),
             #[cfg(feature = "tls")]
             tls: None,
         })
@@ -328,124 +403,226 @@ impl Server {
         H: Fn(&RequestHead<'_>, &Context<'_>) -> Decision<F> + Send + Sync + 'static,
         F: FnOnce(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Response, Cancelled>,
     {
-        let stop = self.shutdown_handle();
-        let _guard = Guard(stop.clone());
         let config = self.config;
         #[cfg(feature = "tls")]
-        let tls = self.tls.clone();
-        let result = self.accept(move |slot, start| {
-            let driver = Driver::new(config, start, Some(slot), &Instant::now);
+        let tls = self.tls;
+        let listen = Listen {
+            sources: vec![Bound {
+                source: Source::Tcp(self.listener),
+                #[cfg(feature = "tls")]
+                tls: tls.is_some(),
+                #[cfg(not(feature = "tls"))]
+                tls: false,
+            }],
+            events: self.events,
+            max_connections: config.max_connections,
+            max_pending: 0,
+            admission_timeout: Duration::ZERO,
+            accept_retry: config.accept_retry,
+            drain_timeout: config.drain_timeout,
+        };
+        listen.serve(move |slot, origin| {
+            let driver = Driver::new(config, origin.start, Some(slot), &Instant::now);
             #[cfg(feature = "tls")]
             if let Some(acceptor) = &tls {
-                return driver.secure(acceptor, &handler);
+                return driver.secure(slot, acceptor, &handler);
             }
             let result = driver.drive(&mut slot.socket(), &handler);
             if let Err(error) = result {
-                driver.failure(slot.phase.get(), error);
+                driver.failure(slot.current(), error);
             }
-        });
+        })
+    }
+}
+
+/// Where a connection came from.
+#[cfg_attr(not(feature = "web"), allow(dead_code))]
+pub(crate) struct Origin {
+    /// Index of the listener.
+    pub source: usize,
+    pub peer: Option<SocketAddr>,
+    pub start: Instant,
+}
+
+pub(crate) struct Bound {
+    pub source: Source,
+    pub tls: bool,
+}
+
+struct Waiting {
+    id: u64,
+    socket: Endpoint,
+    origin: Origin,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Backoff {
+    until: Option<Instant>,
+    reported: bool,
+}
+
+/// The accept loop of both blocking servers. One registry covers all sources,
+/// so they share the admission limit, the IDs and the drain.
+pub(crate) struct Listen {
+    pub sources: Vec<Bound>,
+    pub events: Events,
+    pub max_connections: usize,
+    /// Accepted peers that may wait for a slot. The others are closed at once.
+    pub max_pending: usize,
+    pub admission_timeout: Duration,
+    pub accept_retry: Duration,
+    pub drain_timeout: Duration,
+}
+
+impl Listen {
+    /// Run until stopped, then drain. Returns the connections left over.
+    pub fn serve(
+        self,
+        run: impl Fn(&Arc<Slot>, Origin) + Send + Sync + 'static,
+    ) -> io::Result<usize> {
+        let stop = self.events.stop.clone();
+        let _guard = Guard(stop.clone());
+        let drain = self.drain_timeout;
+        let result = self.accept(run);
         stop.shutdown();
         drop(self);
         let start = stop.lock().stopped.expect("stopped");
-        let survivors = stop.wait_until(Deadline::new(start, config.drain_timeout), true);
+        let survivors = stop.wait_until(Deadline::new(start, drain), true);
         stop.abort();
         result.map(|()| survivors)
     }
 
-    fn encrypted(&self) -> bool {
-        #[cfg(feature = "tls")]
-        return self.tls.is_some();
-        #[cfg(not(feature = "tls"))]
-        false
-    }
-
-    fn accept(&self, run: impl Fn(&Slot, Instant) + Send + Sync + 'static) -> io::Result<()> {
+    fn accept(&self, run: impl Fn(&Arc<Slot>, Origin) + Send + Sync + 'static) -> io::Result<()> {
+        for bound in &self.sources {
+            bound.source.prepare()?;
+        }
         let run = Arc::new(run);
         let stop = &self.events.stop;
         let mut id = 0u64;
-        let tls = self.encrypted();
-        let mut retrying = false;
+        let mut retries = vec![Backoff::default(); self.sources.len()];
+        let mut waiting = VecDeque::<Waiting>::new();
         while stop.lock().stopped.is_none() {
-            let (stream, peer) = match self.listener.accept() {
-                Ok(pair) => pair,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    stop.pause(Duration::from_millis(5));
-                    continue;
-                }
-                Err(error) if retryable_accept(&error) => {
-                    if !retrying {
-                        self.events.emit(ListenerEvent::AcceptRetry(error));
-                    }
-                    retrying = true;
-                    stop.pause(self.config.accept_retry);
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            let start = Instant::now();
-            retrying = false;
-            id = id.wrapping_add(1);
-            let socket = Arc::new(stream);
-            {
-                let mut state = stop.lock();
-                if state.stopped.is_some() {
+            // Arrival order is also expiry order.
+            while let Some(peer) = waiting.pop_front() {
+                if peer.origin.start.elapsed() >= self.admission_timeout {
+                    self.reject(peer.id, peer.origin.peer);
+                } else if let Some(peer) = self.admit(peer, &run) {
+                    waiting.push_front(peer);
                     break;
                 }
-                if state.active.len() >= self.config.max_connections {
-                    let total = stop
-                        .0
-                        .rejected
-                        .fetch_add(1, Ordering::Relaxed)
-                        .wrapping_add(1);
-                    self.events
-                        .emit(ListenerEvent::Rejected { id, peer, total });
+            }
+            stop.evict(waiting.len());
+            let mut quiet = true;
+            // One peer from each listener in turn, so none starves another.
+            for (source, (bound, retry)) in self.sources.iter().zip(&mut retries).enumerate() {
+                if retry.until.is_some_and(|at| Instant::now() < at) {
                     continue;
                 }
-                state.active.insert(
-                    id,
-                    Entry {
-                        socket: socket.clone(),
-                        reading_head: true,
-                        tls,
-                    },
-                );
+                let (socket, peer) = match bound.source.accept() {
+                    Ok(pair) => pair,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(error) if retryable_accept(&error) => {
+                        if !retry.reported {
+                            self.events.emit(ListenerEvent::AcceptRetry(error));
+                        }
+                        retry.reported = true;
+                        retry.until = Instant::now().checked_add(self.accept_retry);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                quiet = false;
+                *retry = Backoff::default();
+                id = id.wrapping_add(1);
+                let origin = Origin {
+                    source,
+                    peer,
+                    start: Instant::now(),
+                };
+                let mut next = Some(Waiting { id, socket, origin });
+                if waiting.is_empty() {
+                    next = next.and_then(|peer| self.admit(peer, &run));
+                }
+                if let Some(next) = next {
+                    if waiting.len() < self.max_pending && !self.admission_timeout.is_zero() {
+                        waiting.push_back(next);
+                    } else {
+                        self.reject(id, peer);
+                    }
+                }
             }
-            let slot = Slot {
-                id,
-                socket: Some(socket),
-                events: self.events.clone(),
-                phase: Cell::new(Phase::Setup),
-            };
-            if let Err(error) = slot
-                .socket()
-                .set_nonblocking(false)
-                .and_then(|()| slot.socket().set_nodelay(true))
-            {
-                drop(slot);
-                self.backoff(id, Phase::Setup, error);
-                continue;
-            }
-            let worker = run.clone();
-            if let Err(error) =
-                thread::Builder::new()
-                    .name("straumr-http".into())
-                    .spawn(move || {
-                        // Drop application state before releasing registration on unwind too.
-                        let slot = slot;
-                        let worker = worker;
-                        worker(&slot, start);
-                    })
-            {
-                self.backoff(id, Phase::Spawn, error);
+            if quiet {
+                stop.pause(Duration::from_millis(5));
             }
         }
         Ok(())
     }
 
+    fn reject(&self, id: u64, peer: Option<SocketAddr>) {
+        let rejected = &self.events.stop.0.rejected;
+        let total = rejected.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        self.events.emit(match peer {
+            Some(peer) => ListenerEvent::Rejected { id, peer, total },
+            None => ListenerEvent::RejectedUnix { id, total },
+        });
+    }
+
+    /// Start a connection. Hands the peer back while there is no slot.
+    fn admit(
+        &self,
+        peer: Waiting,
+        run: &Arc<impl Fn(&Arc<Slot>, Origin) + Send + Sync + 'static>,
+    ) -> Option<Waiting> {
+        {
+            let mut state = self.events.stop.lock();
+            if state.stopped.is_some() {
+                return None;
+            }
+            if state.active.len() >= self.max_connections {
+                return Some(peer);
+            }
+            state.active.insert(
+                peer.id,
+                Entry {
+                    socket: peer.socket.clone(),
+                    reading_head: true,
+                    tls: self.sources[peer.origin.source].tls,
+                    idle: None,
+                    evicted: false,
+                },
+            );
+        }
+        let Waiting { id, socket, origin } = peer;
+        let slot = Slot {
+            id,
+            socket: Some(socket),
+            events: self.events.clone(),
+            phase: Mutex::new(Phase::Setup),
+        };
+        if let Err(error) = slot.socket().setup() {
+            drop(slot);
+            self.backoff(id, Phase::Setup, error);
+            return None;
+        }
+        let worker = run.clone();
+        let spawned = thread::Builder::new()
+            .name("straumr-http".into())
+            .spawn(move || {
+                // Drop application state before releasing registration on unwind too.
+                let slot = Arc::new(slot);
+                let worker = worker;
+                worker(&slot, origin);
+            });
+        if let Err(error) = spawned {
+            self.backoff(id, Phase::Spawn, error);
+        }
+        None
+    }
+
     fn backoff(&self, id: u64, phase: Phase, error: io::Error) {
         self.events
             .emit(ListenerEvent::Failure { id, phase, error });
-        self.events.stop.pause(self.config.accept_retry);
+        self.events.stop.pause(self.accept_retry);
     }
 }
 

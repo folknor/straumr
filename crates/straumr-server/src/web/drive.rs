@@ -48,16 +48,47 @@ pub(crate) trait Wire {
     async fn read(&mut self, b: &mut [u8], deadline: Deadline) -> io::Result<usize>;
     async fn write(&mut self, b: &[u8], deadline: Deadline) -> io::Result<()>;
     async fn close(&mut self, unread: bool) -> io::Result<()>;
-    async fn source(&mut self, r: &mut Reader, b: &mut [u8]) -> io::Result<usize> {
-        r.read(b).await
+    async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> io::Result<usize> {
+        r.reader().read(b).await
+    }
+    /// Run the handler, feeding it the body.
+    async fn exchange(
+        &mut self,
+        c: &mut ServerConn,
+        app: &App,
+        cfg: Config,
+        mut req: Request,
+    ) -> io::Result<Reply>
+    where
+        Self: Sized,
+    {
+        let (upload, body) = Upload::new(
+            cfg,
+            req.head.view().expects_continue(),
+            req.body.failure.clone(),
+        );
+        req.body = body;
+        Box::pin(upload.run(self, c, cfg, Box::pin(app.call(req)))).await
+    }
+    /// Whether the driver may block, so that producers can write through it.
+    fn inline(&self) -> bool {
+        false
+    }
+    fn takes(&self, upgrade: &Upgrade) -> bool {
+        matches!(upgrade, Upgrade::State(_))
     }
     fn stopping(&self) -> bool {
         false
     }
-    fn head(&mut self, _head: bool) {}
+    /// False if the request just read must not be served.
+    fn head(&mut self, _head: bool) -> bool {
+        true
+    }
     fn idle(&mut self, _idle: bool) {}
 }
-/// Drive a blocking stream (including TLS adapters). An early answer during
+/// Drive one blocking stream of your own, such as a TLS adapter. For listeners
+/// use [`super::blocking::Server`]. Synchronous handlers run on a thread of
+/// their own here. An early answer during
 /// a blocking read can wait until the read budget expires. Keep an external
 /// socket handle if the entire exchange must be interruptible.
 pub fn serve_connection<S: Stream>(
@@ -68,11 +99,11 @@ pub fn serve_connection<S: Stream>(
 ) -> io::Result<Option<Upgraded<S>>> {
     let mut wire = Socket(stream, cfg);
     Ok(
-        block_on(drive(&mut wire, app, cfg, info.clone(), true))?.map(|(leftover, state)| {
+        block_on(drive(&mut wire, app, cfg, info.clone(), true))?.map(|(leftover, upgrade)| {
             Upgraded {
                 stream: wire.0,
                 leftover,
-                state,
+                state: upgrade.into_state(),
                 info,
             }
         }),
@@ -99,8 +130,8 @@ impl App {
         Ok(wire.1)
     }
 }
-const BLOCK: usize = 16384;
-fn budget(d: Duration) -> Deadline {
+pub(super) const BLOCK: usize = 16384;
+pub(super) fn budget(d: Duration) -> Deadline {
     Deadline::new(Instant::now(), d)
 }
 async fn receive(w: &mut impl Wire, c: &mut ServerConn, d: Deadline) -> io::Result<()> {
@@ -121,31 +152,66 @@ struct Upload {
     demand: async_channel::Receiver<()>,
     send: async_channel::Sender<Packet>,
     failure: Arc<AtomicU16>,
+    meter: Meter,
+}
+/// The time budget of one upload, and whether the peer awaits a Continue.
+pub(super) struct Meter {
     progress: usize,
     window: Duration,
+    full: Duration,
     total: Deadline,
     expect: bool,
 }
+impl Meter {
+    pub fn new(cfg: &Config, expect: bool) -> Self {
+        Self {
+            progress: 0,
+            window: cfg.upload_timeout,
+            full: cfg.upload_timeout,
+            total: budget(cfg.upload_total.unwrap_or(Duration::MAX)),
+            expect,
+        }
+    }
+    pub fn received(&mut self, n: usize) {
+        self.expect = false;
+        self.progress += n;
+        if self.progress >= BLOCK {
+            self.progress %= BLOCK;
+            self.window = self.full
+        }
+    }
+    /// True once, if a Continue is due before the next read.
+    pub fn interim(&mut self) -> bool {
+        std::mem::take(&mut self.expect)
+    }
+    pub fn deadline(&self, start: Instant) -> Deadline {
+        Deadline::new(
+            start,
+            self.window.min(self.total.left(start).unwrap_or_default()),
+        )
+    }
+    pub fn waited(&mut self, start: Instant) {
+        self.window = self.window.saturating_sub(start.elapsed());
+    }
+}
 impl Upload {
-    fn new(cfg: Config, expect: bool) -> (Self, Body) {
+    fn new(cfg: Config, expect: bool, failure: Arc<AtomicU16>) -> (Self, Body) {
         let (tx, demand) = async_channel::bounded(1);
         let (send, rx) = async_channel::bounded(1);
-        let body = Body::new(Box::new(Incoming {
-            demand: tx,
+        let mut body = Body::new(Box::new(Incoming {
+            demand: Some(tx),
             data: Box::pin(rx),
             pending: false,
             ended: false,
             current: Cursor::new(vec![]),
         }));
+        body.failure = failure.clone();
         (
             Self {
                 demand,
                 send,
-                failure: body.failure.clone(),
-                progress: 0,
-                window: cfg.upload_timeout,
-                total: budget(cfg.upload_total.unwrap_or(Duration::MAX)),
-                expect,
+                failure,
+                meter: Meter::new(&cfg, expect),
             },
             body,
         )
@@ -192,12 +258,7 @@ impl Upload {
                         return Ok(task.await);
                     }
                     Ok(ServerEvent::Body(bytes)) => {
-                        self.expect = false;
-                        self.progress += bytes.len();
-                        if self.progress >= BLOCK {
-                            self.progress %= BLOCK;
-                            self.window = cfg.upload_timeout
-                        }
+                        self.meter.received(bytes.len());
                         if self.send.try_send(Ok(bytes.to_vec())).is_err() {
                             return Ok(task.await);
                         }
@@ -208,17 +269,13 @@ impl Upload {
                         return Ok(task.await);
                     }
                     Ok(ServerEvent::NeedInput) => {
-                        if self.expect {
+                        if self.meter.interim() {
                             let mut out = vec![];
                             c.send_continue(&mut out).map_err(io::Error::other)?;
                             w.write(&out, budget(cfg.write_timeout)).await?;
-                            self.expect = false;
                         }
                         let start = Instant::now();
-                        let d = Deadline::new(
-                            start,
-                            self.window.min(self.total.left(start).unwrap_or_default()),
-                        );
+                        let d = self.meter.deadline(start);
                         let result = or(async { Ok(Some(task.as_mut().await)) }, async {
                             // A cancelled read retains its outstanding demand, but
                             // dropping the reader withdraws it permanently.
@@ -232,7 +289,7 @@ impl Upload {
                             .await
                         })
                         .await;
-                        self.window = self.window.saturating_sub(start.elapsed());
+                        self.meter.waited(start);
                         if self.send.is_closed() {
                             if let Ok(Some(reply)) = result {
                                 return Ok(reply);
@@ -256,7 +313,95 @@ impl Upload {
     }
 }
 type TaskOrBorrow<'a> = Pin<Box<dyn Future<Output = Reply> + Send + 'a>>;
-async fn expect_eof(w: &mut impl Wire, source: &mut Reader) -> io::Result<()> {
+/// Writes a producer's bytes as body blocks. The last block of a known length
+/// waits until the producer has succeeded, like for a reader.
+struct Sink<'a, W> {
+    w: &'a mut W,
+    c: &'a mut ServerConn,
+    timeout: Duration,
+    buf: Vec<u8>,
+    out: Vec<u8>,
+    left: Option<u64>,
+    failed: Option<io::ErrorKind>,
+}
+fn mismatch() -> io::Error {
+    io::Error::other(crate::HttpError::BodyLengthMismatch)
+}
+impl<W: Wire> Sink<'_, W> {
+    fn send(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        self.out.clear();
+        self.c
+            .send_body(&self.buf, &mut self.out)
+            .map_err(io::Error::other)?;
+        block_on(self.w.write(&self.out, budget(self.timeout)))
+            .inspect_err(|e| self.failed = Some(e.kind()))?;
+        if let Some(left) = &mut self.left {
+            *left -= self.buf.len() as u64;
+        }
+        self.buf.clear();
+        Ok(())
+    }
+    fn check(&mut self, more: usize) -> io::Result<()> {
+        if let Some(kind) = self.failed {
+            return Err(kind.into());
+        }
+        let total = (self.buf.len() + more) as u64;
+        if self.left.is_some_and(|left| total > left) {
+            self.failed = Some(io::ErrorKind::Other);
+            return Err(mismatch());
+        }
+        Ok(())
+    }
+    fn finish(mut self) -> io::Result<()> {
+        self.check(0)?;
+        if self.left.is_some_and(|n| n != self.buf.len() as u64) {
+            return Err(mismatch());
+        }
+        self.send()
+    }
+}
+impl<W: Wire> io::Write for Sink<'_, W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.check(data.len())?;
+        if self.buf.len() == BLOCK {
+            self.send()?;
+        }
+        let n = data.len().min(BLOCK - self.buf.len());
+        self.buf.extend_from_slice(&data[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.check(0)?;
+        if self.left == Some(self.buf.len() as u64) {
+            return Ok(());
+        }
+        self.send()
+    }
+}
+/// For a producer that announced an empty body.
+struct Nothing;
+impl io::Write for Nothing {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.is_empty() {
+            Ok(0)
+        } else {
+            Err(mismatch())
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+async fn expect_eof(w: &mut impl Wire, source: &mut Source) -> io::Result<()> {
+    if w.inline()
+        && let Source::Push(producer) = source
+    {
+        let producer = std::mem::replace(producer, Box::new(|_| Ok(())));
+        return producer(&mut Nothing);
+    }
     if w.source(source, &mut [0]).await? != 0 {
         return Err(io::Error::other(crate::HttpError::BodyLengthMismatch));
     }
@@ -271,7 +416,7 @@ async fn answer(
     head: bool,
     old: bool,
     upgrade: bool,
-) -> io::Result<Option<Box<dyn Any + Send>>> {
+) -> io::Result<Option<Upgrade>> {
     if old && matches!(reply.response.body, crate::message::OutBody::Chunked) {
         reply = Response::new(505).close().into()
     }
@@ -279,7 +424,7 @@ async fn answer(
         .request()
         .is_some_and(|h| crate::server::is_tunnel(h.method(), reply.response.status()));
     if tunnel != reply.upgrade.is_some()
-        || (tunnel && !upgrade)
+        || (tunnel && !(upgrade && reply.upgrade.as_ref().is_some_and(|u| w.takes(u))))
         || (reply.response.body_bytes().is_none() != reply.source.is_some())
     {
         reply = Response::new(500).close().into()
@@ -316,7 +461,30 @@ async fn answer(
             }
         }
         BodyPlan::Stream => {
-            if !head && !c.length_reached() {
+            if !head
+                && !c.length_reached()
+                && w.inline()
+                && matches!(reply.source, Some(Source::Push(_)))
+            {
+                let Some(Source::Push(producer)) = reply.source.take() else {
+                    unreachable!()
+                };
+                let left = match reply.response.body {
+                    crate::message::OutBody::Length(n) => Some(n),
+                    _ => None,
+                };
+                let mut sink = Sink {
+                    w: &mut *w,
+                    c: &mut *c,
+                    timeout: cfg.write_timeout,
+                    buf: Vec::new(),
+                    out: Vec::new(),
+                    left,
+                    failed: None,
+                };
+                producer(&mut sink)?;
+                sink.finish()?;
+            } else if !head && !c.length_reached() {
                 let mut buf = vec![0; BLOCK];
                 let source = reply.source.as_mut().unwrap();
                 loop {
@@ -354,7 +522,7 @@ pub(crate) async fn drive(
     cfg: Config,
     info: ContextInfo,
     upgrade: bool,
-) -> io::Result<Option<(Vec<u8>, Box<dyn Any + Send>)>> {
+) -> io::Result<Option<(Vec<u8>, Upgrade)>> {
     let mut c = ServerConn::with_limits(cfg.limits);
     c.set_keep_alive(cfg.keep_alive);
     loop {
@@ -439,19 +607,17 @@ pub(crate) async fn drive(
                 _ => return Err(io::Error::other("unexpected request state")),
             }
         };
-        w.head(false);
+        if !w.head(false) {
+            w.close(false).await?;
+            return Ok(None);
+        }
         let h = head.view();
         let old = h.version() == Version::Http10;
         let is_head = h.method_str() == "HEAD";
-        let (upload, body) = Upload::new(cfg, h.expects_continue());
-        let req = Request {
-            head,
-            info: info.clone(),
-            body,
-            params: vec![],
-        };
+        let mut req = Request::new(head, vec![]);
+        req.info = info.clone();
         let failure = req.body.failure.clone();
-        let reply = Box::pin(upload.run(w, &mut c, cfg, Box::pin(app.call(req)))).await?;
+        let reply = w.exchange(&mut c, app, cfg, req).await?;
         let unread = c.progress() == Progress::Body || failure.load(Ordering::Acquire) != 0;
         if w.stopping() {
             c.set_keep_alive(false)

@@ -2,6 +2,11 @@
 #[cfg(any(feature = "compression", all(feature = "files", unix)))]
 use futures_lite::AsyncReadExt;
 use futures_lite::{future::block_on, io::Cursor};
+use std::{
+    io::{Read as _, Write as _},
+    net::{TcpListener, TcpStream},
+    sync::Arc,
+};
 use straumr_server::{
     OwnedRequestHead, Response, ServerConn, ServerEvent,
     web::{headers::*, *},
@@ -15,8 +20,30 @@ fn head(fields: &str) -> OwnedRequestHead {
     };
     h.to_owned()
 }
-fn wire(app: &App, msg: &str) -> String {
-    String::from_utf8(block_on(app.exchange(msg.as_bytes(), Config::default())).unwrap()).unwrap()
+/// The same answer in memory and from the blocking server.
+fn wire(app: &Arc<App>, msg: &str) -> String {
+    let out = block_on(app.exchange(msg.as_bytes(), Config::default())).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let mut server = blocking::Server::new(App::default()).tcp(listener);
+    server.app = app.clone();
+    let stop = server.shutdown_handle();
+    let task = std::thread::spawn(move || server.serve().unwrap());
+    peer.write_all(msg.as_bytes()).unwrap();
+    peer.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut live = String::new();
+    peer.read_to_string(&mut live).unwrap();
+    stop.shutdown();
+    assert_eq!(task.join().unwrap(), 0);
+    let undated = |s: &str| {
+        let lines = s.split_inclusive("\r\n");
+        lines
+            .filter(|l| !l.starts_with("date:"))
+            .collect::<String>()
+    };
+    assert_eq!(undated(&out), undated(&live));
+    out
 }
 #[test]
 fn streaming_and_admission() {
@@ -40,6 +67,7 @@ fn streaming_and_admission() {
         assert_eq!(r.param("rest"), Some("a/b"));
         Response::text(200, "hello").into()
     });
+    let app = Arc::new(app);
     let ok = wire(
         &app,
         "POST /ok HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n1\r\nc\r\n0\r\n\r\nHEAD /static/a/b HTTP/1.1\r\nHost: a\r\n\r\n",
@@ -106,6 +134,7 @@ fn escaped_body_cannot_read_another_request() {
         tx.send(req.body).unwrap();
         async { Response::new(403).into() }
     });
+    let app = Arc::new(app);
     let out = wire(
         &app,
         "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\n1234GET / HTTP/1.1\r\nHost: a\r\n\r\n",
@@ -506,6 +535,7 @@ fn handoff_needs_both_state_and_driver_support() {
                 r.into()
             }
         });
+        let app = Arc::new(app);
         let response = wire(
             &app,
             "CONNECT example:443 HTTP/1.1\r\nHost: example:443\r\n\r\n",
@@ -527,6 +557,7 @@ fn synchronous_tile_requests_reuse_the_only_worker_slot() {
             .body(&b"tile"[..])
             .into()
     });
+    let app = Arc::new(app);
     let out = wire(
         &app,
         &"GET /tiles/3/2/1 HTTP/1.1\r\nHost: example\r\nAccept-Encoding: br\r\n\r\n".repeat(16),

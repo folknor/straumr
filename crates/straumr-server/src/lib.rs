@@ -27,10 +27,11 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 //!
-//! Enable `web` for streaming routes, middleware and in-process dispatch.
-//! Add `tokio` for async listeners and graceful shutdown. The `files`,
+//! Enable `web` for streaming routes, middleware, uploads, event streams and
+//! upgrades on `web::blocking::Server`, which runs on plain threads.
+//! Add `tokio` for async listeners. The `files`,
 //! `compression`, `multipart`, `json` and `form` features extend the application
-//! layer independently. With `tls`, both listeners serve HTTPS. The loopback test server requires only `stub`.
+//! layer independently. With `tls`, every listener serves HTTPS. The loopback test server requires only `stub`.
 #![forbid(unsafe_code)]
 extern crate alloc;
 
@@ -73,6 +74,11 @@ pub use write::{BodyPlan, OutgoingBody, Output, ResponseHeadRef};
 pub mod blocking;
 pub mod router;
 
+/// Compiles the examples of the README.
+#[cfg(all(doctest, feature = "tokio", feature = "tls"))]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 /// Drivers move these between threads.
 #[cfg(test)]
 const _: () = {
@@ -96,6 +102,7 @@ const _: () = {
     assert::<blocking::Server>();
     assert::<blocking::Config>();
     assert::<blocking::ShutdownHandle>();
+    assert::<blocking::StopToken>();
 };
 
 #[cfg(feature = "stub")]

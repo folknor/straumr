@@ -68,12 +68,13 @@
 
 use crate::{BodyFraming, HttpDate, RequestHead, Response, ServerConn, ServerEvent};
 mod context;
+pub(crate) mod endpoint;
 pub(crate) mod listener;
 pub use context::{Cancelled, Context, Wait};
 use listener::Slot;
 #[cfg(feature = "tls")]
 mod secure;
-pub use listener::{ListenerEvent, Phase, Server, ShutdownHandle};
+pub use listener::{ListenerEvent, Phase, Server, ShutdownHandle, StopToken};
 use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -165,7 +166,7 @@ pub struct Config {
     /// Maximum additional transport bytes to discard during lingering close.
     pub linger_bytes: usize,
     pub connection: ConnectionPolicy,
-    /// Simultaneous admitted TCP connections. Zero rejects new connections.
+    /// Simultaneous admitted connections. Zero rejects new connections.
     pub max_connections: usize,
     /// Backoff after transient accept, setup or thread-spawn failure.
     pub accept_retry: Duration,

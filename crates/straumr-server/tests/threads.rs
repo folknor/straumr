@@ -1,0 +1,618 @@
+//! An application on the blocking server: plain threads, no runtime.
+#![cfg(feature = "web")]
+use std::{
+    io::{self, ErrorKind, Read, Write},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    sync::mpsc::{self, Receiver},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use straumr_server::{
+    Response,
+    blocking::{ListenerEvent, Phase, ShutdownHandle},
+    web::{App, Peer, Reply, Request, Upgraded, blocking::Server, blocking::Stream, headers},
+};
+use straumr_ws::{CloseCode, Connection, Message, ServerHandshake, blocking::WebSocket};
+
+const TIME: Duration = Duration::from_secs(5);
+const SHORT: Duration = Duration::from_millis(200);
+
+fn get(path: &str) -> Vec<u8> {
+    format!("GET {path} HTTP/1.1\r\nHost: a\r\n\r\n").into_bytes()
+}
+
+struct Running {
+    addr: SocketAddr,
+    stop: ShutdownHandle,
+    join: JoinHandle<io::Result<usize>>,
+}
+impl Running {
+    fn start(server: Server) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = server.tcp(listener);
+        let stop = server.shutdown_handle();
+        let join = thread::spawn(move || server.serve());
+        Self { addr, stop, join }
+    }
+    fn connect(&self) -> TcpStream {
+        let peer = TcpStream::connect(self.addr).unwrap();
+        peer.set_read_timeout(Some(TIME)).unwrap();
+        peer
+    }
+    /// Everything the server sends for one request before it closes.
+    fn ask(&self, request: &[u8]) -> String {
+        let mut peer = self.connect();
+        peer.write_all(request).unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+        let mut out = String::new();
+        peer.read_to_string(&mut out).unwrap();
+        out
+    }
+    fn ended(self) -> usize {
+        let start = Instant::now();
+        while !self.join.is_finished() {
+            assert!(start.elapsed() < Duration::from_secs(2), "slow shutdown");
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.join.join().unwrap().unwrap()
+    }
+    fn finish(self) {
+        self.stop.shutdown();
+        assert_eq!(self.ended(), 0);
+    }
+}
+
+/// One response head, and whatever body came with it.
+fn head(peer: &mut impl Read) -> String {
+    let mut out = Vec::new();
+    while !out.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        peer.read_exact(&mut byte).unwrap();
+        out.push(byte[0]);
+    }
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn plain_handlers_layers_and_errors() {
+    fn echo(req: Request) -> io::Result<Response> {
+        let data = req.body.blocking().collect(1 << 20)?;
+        Ok(Response::new(200).body(data))
+    }
+    let mut app = App::default();
+    let (tx, errors) = mpsc::channel();
+    app.sync_layer(move |req, next| {
+        let main = thread::current().id();
+        let mut reply = next.run(req);
+        assert_eq!(thread::current().id(), main);
+        if let Some(error) = reply.error() {
+            tx.send(error.kind()).unwrap();
+        }
+        reply.response = reply.response.header("seen", "yes");
+        reply
+    });
+    app.blocking_route("POST", "/echo", 100_000, echo);
+    app.blocking_route("GET", "/fail", 0, |_| -> io::Result<Reply> {
+        Err(ErrorKind::NotFound.into())
+    });
+    app.sync_route("GET", "/none", 0, 0, |_| unreachable!());
+    app.route("GET", "/async", 0, |_| async {
+        futures_lite::future::yield_now().await;
+        Response::text(200, "async").into()
+    });
+    let server = Running::start(Server::new(app));
+
+    // An upload larger than any buffer, after a Continue, on one connection.
+    let mut peer = server.connect();
+    let data: Vec<u8> = (0..90_000u32).map(|n| n as u8).collect();
+    for _ in 0..2 {
+        peer.write_all(b"POST /echo HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 90000\r\n\r\n")
+            .unwrap();
+        assert!(head(&mut peer).starts_with("HTTP/1.1 100"));
+        peer.write_all(&data).unwrap();
+        let reply = head(&mut peer);
+        assert!(reply.starts_with("HTTP/1.1 200") && reply.contains("seen: yes"));
+        let mut back = vec![0; data.len()];
+        peer.read_exact(&mut back).unwrap();
+        assert!(back == data);
+    }
+    peer.write_all(&get("/async")).unwrap();
+    assert!(head(&mut peer).starts_with("HTTP/1.1 200"));
+    drop(peer);
+
+    let chunked = "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let ok = server.ask(format!("{chunked}2\r\nab\r\n1\r\nc\r\n0\r\n\r\n").as_bytes());
+    assert!(ok.ends_with("\r\n\r\nabc"), "{ok}");
+    // The failed read decides the status, whatever `?` made of it.
+    let large = format!(
+        "{chunked}{:x}\r\n{}\r\n0\r\n\r\n",
+        100_001,
+        "x".repeat(100_001)
+    );
+    assert!(server.ask(large.as_bytes()).starts_with("HTTP/1.1 413"));
+    let bad = server.ask(format!("{chunked}nothex\r\n").as_bytes());
+    assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+    assert!(server.ask(&get("/fail")).starts_with("HTTP/1.1 500"));
+    let kinds: Vec<_> = errors.try_iter().collect();
+    let invalid = ErrorKind::InvalidData;
+    assert_eq!(kinds, [invalid, invalid, ErrorKind::NotFound]);
+    assert!(server.ask(&get("/none")).starts_with("HTTP/1.1 503"));
+    server.finish();
+}
+
+#[test]
+fn several_listeners_share_one_server() {
+    let mut app = App::default();
+    app.blocking_route("GET", "/", 0, |req| {
+        let peer = match req.info.peer {
+            Peer::Tcp(addr) => addr.ip().to_string(),
+            Peer::Unix => "unix".into(),
+            Peer::InProcess => unreachable!(),
+        };
+        Response::text(200, &format!("{peer} {}", req.info.id))
+    });
+    let second = TcpListener::bind("127.0.0.1:0").unwrap();
+    let other = second.local_addr().unwrap();
+    let server = Server::new(app).tcp(second);
+    #[cfg(unix)]
+    let path = format!("threads-{}.sock", std::process::id());
+    #[cfg(unix)]
+    let server = server.bind_unix(&path).unwrap();
+    let mut server = Running::start(server);
+    assert!(server.ask(&get("/")).ends_with("127.0.0.1 1"));
+    let first = std::mem::replace(&mut server.addr, other);
+    assert!(server.ask(&get("/")).ends_with("127.0.0.1 2"));
+    #[cfg(unix)]
+    {
+        let mut peer = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        peer.write_all(&get("/")).unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+        let mut out = String::new();
+        peer.read_to_string(&mut out).unwrap();
+        assert!(out.ends_with("unix 3"), "{out}");
+    }
+    server.finish();
+    assert!(TcpStream::connect(first).is_err());
+    #[cfg(unix)]
+    assert!(!std::path::Path::new(&path).exists());
+    assert!(Server::new(App::default()).serve().is_err());
+}
+
+#[test]
+fn shutdown_with_requests_in_flight() {
+    let mut app = App::default();
+    let (entered, seen) = mpsc::channel();
+    app.blocking_route("GET", "/slow", 0, move |req| {
+        entered.send(()).unwrap();
+        assert!(req.info.wait_stop(TIME));
+        thread::sleep(Duration::from_millis(50));
+        Response::text(200, "finished")
+    });
+    app.blocking_route("POST", "/upload", 10, |req| -> io::Result<Response> {
+        let data = req.body.blocking().collect(10)?;
+        Ok(Response::new(200).body(data))
+    });
+    app.blocking_route("GET", "/", 0, |_| Response::new(204));
+    let server = Running::start(Server::new(app));
+    let mut idle = server.connect();
+    idle.write_all(&get("/")).unwrap();
+    head(&mut idle);
+    let mut partial = server.connect();
+    partial.write_all(b"GET / HT").unwrap();
+    let mut slow = server.connect();
+    slow.write_all(&get("/slow")).unwrap();
+    seen.recv_timeout(TIME).unwrap();
+    let mut upload = server.connect();
+    upload
+        .write_all(b"POST /upload HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n")
+        .unwrap();
+    assert!(head(&mut upload).starts_with("HTTP/1.1 100"));
+    let addr = server.addr;
+    server.stop.shutdown();
+    for peer in [&mut idle, &mut partial] {
+        assert_eq!(peer.read(&mut [0; 8]).unwrap_or(0), 0);
+    }
+    upload.write_all(b"abc").unwrap();
+    for (peer, body) in [(&mut slow, "finished"), (&mut upload, "abc")] {
+        let mut out = String::new();
+        peer.read_to_string(&mut out).unwrap();
+        assert!(
+            out.contains("connection: close") && out.ends_with(body),
+            "{out}"
+        );
+    }
+    assert_eq!(server.ended(), 0);
+    assert!(TcpStream::connect(addr).is_err());
+}
+
+#[test]
+fn drain_ends_on_time() {
+    let mut app = App::default();
+    let (entered, seen) = mpsc::channel();
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(gate);
+    app.blocking_route("GET", "/stuck", 0, move |_| {
+        entered.send(()).unwrap();
+        let _ = gate.lock().unwrap().recv();
+        Response::new(204)
+    });
+    app.blocking_route("POST", "/", 10, |req| {
+        // A cancelled read must end `read_to_end`, not spin in it.
+        let error = req.body.blocking().read_to_end(&mut Vec::new());
+        assert_eq!(error.unwrap_err().kind(), ErrorKind::ConnectionAborted);
+        Response::new(204)
+    });
+    let mut server = Server::new(app);
+    server.drain_timeout = SHORT;
+    let server = Running::start(server);
+    let mut stuck = server.connect();
+    stuck.write_all(&get("/stuck")).unwrap();
+    seen.recv_timeout(TIME).unwrap();
+    let mut upload = server.connect();
+    upload
+        .write_all(
+            b"POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n",
+        )
+        .unwrap();
+    head(&mut upload);
+    let stop = server.stop.clone();
+    let start = Instant::now();
+    stop.shutdown();
+    let left = server.ended();
+    assert!((1..=2).contains(&left), "{left}");
+    assert!(start.elapsed() >= SHORT);
+    for peer in [&mut stuck, &mut upload] {
+        assert_eq!(peer.read(&mut [0; 8]).unwrap_or(0), 0);
+    }
+    release.send(()).unwrap();
+    assert_eq!(stop.wait(TIME), 0);
+}
+
+#[test]
+fn slow_clients() {
+    let mut app = App::default();
+    let (tx, reads) = mpsc::channel();
+    app.blocking_route("POST", "/", 100, move |req| -> io::Result<Response> {
+        let result = req.body.blocking().collect(100);
+        tx.send(result.as_ref().err().map(io::Error::kind)).unwrap();
+        result.map(|data| Response::new(200).body(data))
+    });
+    app.blocking_route("GET", "/large", 0, |_| {
+        Reply::reader(Response::new(200), None, io::repeat(7))
+    });
+    let (events, failures) = mpsc::sync_channel(16);
+    let mut server = Server::new(app).with_events(events);
+    server.config.head_timeout = SHORT;
+    server.config.upload_timeout = SHORT;
+    server.config.write_timeout = SHORT;
+    server.config.linger_timeout = SHORT;
+    let server = Running::start(server);
+
+    // Drips do not extend the budget of a head or a body.
+    for (first, rest) in [
+        (&b"GET / HTTP/1.1\r\nX: "[..], b'x'),
+        (
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 90\r\n\r\n",
+            b'y',
+        ),
+    ] {
+        let start = Instant::now();
+        let mut peer = server.connect();
+        peer.write_all(first).unwrap();
+        let mut drip = peer.try_clone().unwrap();
+        let drip = thread::spawn(move || {
+            while drip.write_all(&[rest]).is_ok() && start.elapsed() < TIME {
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        assert!(head(&mut peer).starts_with("HTTP/1.1 408"));
+        assert!(start.elapsed() >= SHORT && start.elapsed() < SHORT * 5);
+        drop(peer);
+        let _ = drip.join();
+    }
+    assert_eq!(reads.recv().unwrap(), Some(ErrorKind::TimedOut));
+
+    let mut peer = server.connect();
+    peer.write_all(&get("/large")).unwrap();
+    let deadline = Instant::now() + TIME;
+    loop {
+        let event = failures
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        if let ListenerEvent::Failure { phase, error, .. } = event
+            && phase == Phase::Response
+        {
+            assert_eq!(error.kind(), ErrorKind::TimedOut);
+            break;
+        }
+    }
+    drop(peer);
+    server.finish();
+}
+
+#[test]
+fn idle_peers_make_room_and_busy_ones_do_not() {
+    let mut app = App::default();
+    let (entered, seen) = mpsc::channel();
+    app.blocking_route("GET", "/", 0, |_| Response::new(204));
+    app.blocking_route("GET", "/hold", 0, move |req| {
+        entered.send(()).unwrap();
+        req.info.wait_stop(TIME);
+        Response::new(204)
+    });
+    let (tx, events) = mpsc::sync_channel(8);
+    let mut server = Server::new(app).with_events(tx);
+    server.max_connections = 1;
+    server.max_pending = 1;
+    server.admission_timeout = SHORT;
+    let server = Running::start(server);
+    let mut idle = server.connect();
+    idle.write_all(&get("/")).unwrap();
+    head(&mut idle);
+    thread::sleep(Duration::from_millis(30));
+    let mut busy = server.connect();
+    busy.write_all(&get("/hold")).unwrap();
+    seen.recv_timeout(TIME).unwrap();
+    assert_eq!(idle.read(&mut [0; 8]).unwrap_or(0), 0);
+
+    // One may wait in vain, the next is turned away at once.
+    let start = Instant::now();
+    let mut waiting = server.connect();
+    thread::sleep(Duration::from_millis(30));
+    let mut refused = server.connect();
+    assert_eq!(refused.read(&mut [0; 8]).unwrap_or(0), 0);
+    assert!(start.elapsed() < SHORT);
+    assert_eq!(waiting.read(&mut [0; 8]).unwrap_or(0), 0);
+    assert!(start.elapsed() >= SHORT - Duration::from_millis(50));
+    for (rejected, expected) in [(4, 1), (3, 2)] {
+        match events.recv_timeout(TIME).unwrap() {
+            ListenerEvent::Rejected { id, total, .. } => {
+                assert_eq!((id, total), (rejected, expected));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    server.finish();
+    assert!(head(&mut busy).starts_with("HTTP/1.1 204"));
+}
+
+fn producers() -> App {
+    let mut app = App::default();
+    app.blocking_route("GET", "/lines", 0, |_| {
+        Reply::writer(Response::new(200), None, |out| {
+            writeln!(out, "one")?;
+            out.flush()?;
+            out.flush()?;
+            writeln!(out, "two")
+        })
+    });
+    for (path, len) in [("/exact", 40_000), ("/short", 40_001), ("/long", 39_999)] {
+        app.blocking_route("GET", path, 0, move |_| {
+            Reply::writer(Response::new(200), Some(len), |out| {
+                out.write_all(&[b'x'; 40_000])
+            })
+        });
+    }
+    app.blocking_route("GET", "/late", 0, |_| {
+        Reply::writer(Response::new(200), Some(3), |out| {
+            out.write_all(b"abc")?;
+            out.flush()?;
+            Err(ErrorKind::Other.into())
+        })
+    });
+    app.blocking_route("GET", "/failed", 0, |_| {
+        Reply::writer(Response::new(200), None, |out| {
+            out.write_all(b"abc")?;
+            out.flush()?;
+            Err(ErrorKind::Other.into())
+        })
+    });
+    app.blocking_route("GET", "/zero", 0, |_| {
+        Reply::writer(Response::new(200), Some(0), |out| out.write_all(b"x"))
+    });
+    app
+}
+
+#[test]
+fn written_bodies_end_only_on_success() {
+    let memory = producers();
+    let server = Running::start(Server::new(producers()));
+    let both = |request: &[u8], check: &dyn Fn(&str, bool)| {
+        check(&server.ask(request), true);
+        let out = futures_lite::future::block_on(memory.exchange(request, Default::default()));
+        match out {
+            Ok(out) => check(&String::from_utf8(out).unwrap(), true),
+            Err(_) => check("", false),
+        }
+    };
+    both(&get("/lines"), &|out, _| {
+        assert!(
+            out.ends_with("\r\n\r\n4\r\none\n\r\n4\r\ntwo\n\r\n0\r\n\r\n"),
+            "{out}"
+        );
+    });
+    both(&get("/exact"), &|out, _| {
+        assert_eq!(out.split_once("\r\n\r\n").unwrap().1.len(), 40_000);
+    });
+    // The client has to notice, so the announced length never arrives.
+    for (path, len) in [("/short", 40_001), ("/long", 39_999), ("/late", 3)] {
+        both(&get(path), &|out, complete| {
+            if complete {
+                assert!(out.split_once("\r\n\r\n").unwrap().1.len() < len, "{path}");
+            }
+        });
+    }
+    both(&get("/failed"), &|out, complete| {
+        if complete {
+            assert!(out.ends_with("\r\n\r\n3\r\nabc\r\n"), "{out}");
+        }
+    });
+    both(&get("/zero"), &|out, _| {
+        assert!(out.starts_with("HTTP/1.1 500"), "{out}");
+    });
+    both(b"HEAD /failed HTTP/1.1\r\nHost: a\r\n\r\n", &|out, _| {
+        assert!(out.starts_with("HTTP/1.1 200") && out.ends_with("\r\n\r\n"));
+    });
+    server.finish();
+}
+
+#[test]
+fn event_stream_ends_with_the_server() {
+    let mut app = App::default();
+    app.blocking_route("GET", "/events", 0, |req| {
+        let info = req.info;
+        Reply::events(move |out| {
+            loop {
+                out.write_all(headers::HEARTBEAT)?;
+                out.flush()?;
+                if info.wait_stop(TIME) {
+                    break;
+                }
+            }
+            out.write_all(headers::event(None, None, "bye")?.as_bytes())
+        })
+    });
+    let server = Running::start(Server::new(app));
+    let mut peer = server.connect();
+    peer.write_all(&get("/events")).unwrap();
+    assert!(head(&mut peer).contains("content-type: text/event-stream"));
+    let mut beat = [0; 19];
+    peer.read_exact(&mut beat).unwrap();
+    assert_eq!(&beat, b"e\r\n: keep-alive\n\n\r\n");
+    server.finish();
+    let mut rest = String::new();
+    peer.read_to_string(&mut rest).unwrap();
+    assert!(rest.ends_with("data: bye\n\n\r\n0\r\n\r\n"), "{rest}");
+}
+
+#[test]
+fn a_body_does_not_outlive_its_handler() {
+    let mut app = App::default();
+    let (tx, reads): (_, Receiver<JoinHandle<io::Result<usize>>>) = mpsc::channel();
+    app.blocking_route("POST", "/", 100, move |req| {
+        let mut body = req.body.blocking();
+        tx.send(thread::spawn(move || body.read(&mut [0; 8])))
+            .unwrap();
+        thread::sleep(Duration::from_millis(50));
+        Response::new(403)
+    });
+    let mut server = Server::new(app);
+    server.config.linger_timeout = SHORT;
+    let server = Running::start(server);
+    let mut peer = server.connect();
+    let start = Instant::now();
+    peer.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\n")
+        .unwrap();
+    let reply = head(&mut peer);
+    assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("connection: close"));
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(reads.recv().unwrap().join().unwrap().is_err());
+    drop(peer);
+    server.finish();
+}
+
+#[test]
+fn one_worker_serves_nested_synchronous_calls() {
+    let mut app = App::default();
+    app.max_workers(1);
+    for _ in 0..2 {
+        app.sync_layer(|req, next| next.run(req));
+    }
+    app.blocking_route("POST", "/", 10, |req| -> io::Result<Response> {
+        Ok(Response::new(200).body(req.body.blocking().collect(10)?))
+    });
+    let request = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc";
+    let ask = |app: &App| {
+        let out = futures_lite::future::block_on(app.exchange(request, Default::default()));
+        String::from_utf8(out.unwrap()).unwrap()
+    };
+    assert!(ask(&app).ends_with("\r\n\r\nabc"));
+    app.max_workers(0);
+    assert!(ask(&app).starts_with("HTTP/1.1 503"));
+    // The blocking server has no use for workers.
+    let server = Running::start(Server::new(app));
+    assert!(server.ask(request).ends_with("\r\n\r\nabc"));
+    server.finish();
+}
+
+fn session(up: Upgraded<Stream>) -> io::Result<()> {
+    let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, Connection::server());
+    loop {
+        match ws.read() {
+            Ok(message) if message.is_data() => ws.send(&message).map_err(io::Error::other)?,
+            Ok(_) => {}
+            Err(e) if e.is_timeout() && up.info.stopping() => {
+                ws.close(CloseCode::GOING_AWAY, "")
+                    .map_err(io::Error::other)?;
+                ws.finish().map_err(io::Error::other)?;
+                return ws.get_mut().close();
+            }
+            Err(straumr_ws::Error::Closed) => return ws.get_mut().close(),
+            Err(e) => return Err(io::Error::other(e)),
+        }
+    }
+}
+fn sockets() -> App {
+    let mut app = App::default();
+    app.blocking_route("GET", "/ws", 0, |req| {
+        let h = req.head.view();
+        let Ok(ws) = ServerHandshake::from_request(h.method_str(), h.target(), h.headers()) else {
+            return Response::new(400).into();
+        };
+        Reply::takeover(
+            Response::switching_protocols("websocket")
+                .header("sec-websocket-accept", ws.accept_key().as_bytes()),
+            session,
+        )
+    });
+    app.blocking_route("GET", "/tokio", 0, |_| {
+        Reply::upgrade(Response::switching_protocols("websocket"), ())
+    });
+    app
+}
+
+#[test]
+fn websocket_sessions_drain() {
+    let server = Running::start(Server::new(sockets()));
+    // A frame in the same packet as the handshake.
+    let mut peer = server.connect();
+    peer.write_all(b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n\x81\x81\x01\x02\x03\x04Y").unwrap();
+    assert!(head(&mut peer).starts_with("HTTP/1.1 101"));
+    let mut frame = [0; 3];
+    peer.read_exact(&mut frame).unwrap();
+    assert_eq!(&frame, b"\x81\x01X");
+    drop(peer);
+
+    let mut ws = straumr_ws::blocking::connect(server.connect(), "a", "/ws").unwrap();
+    ws.send_text("hello").unwrap();
+    assert_eq!(ws.read().unwrap().as_text(), Some("hello"));
+    server.stop.shutdown();
+    let Message::Close(Some((code, _))) = ws.read().unwrap() else {
+        panic!("no goodbye");
+    };
+    assert_eq!(code, CloseCode::GOING_AWAY);
+    assert_eq!(server.ended(), 0);
+}
+
+#[test]
+fn foreign_upgrades_and_abort() {
+    let request = |path: &str| {
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        )
+    };
+    let memory = futures_lite::future::block_on(
+        sockets().exchange(request("/ws").as_bytes(), Default::default()),
+    );
+    assert!(memory.unwrap().starts_with(b"HTTP/1.1 500"));
+    let server = Running::start(Server::new(sockets()));
+    let refused = server.ask(request("/tokio").as_bytes());
+    assert!(refused.starts_with("HTTP/1.1 500"), "{refused}");
+    let mut ws = straumr_ws::blocking::connect(server.connect(), "a", "/ws").unwrap();
+    server.stop.abort();
+    assert!(ws.read().is_err());
+    let stop = server.stop.clone();
+    server.ended();
+    assert_eq!(stop.wait(TIME), 0);
+}
