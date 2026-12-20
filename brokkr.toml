@@ -1,5 +1,59 @@
 project = "straumr"
 
+# The one sweep: every crate with every feature on, the shape the gate ran
+# before this entry existed (brokkr's no-`[[check]]` fallback is one
+# `--all-features` sweep). Every feature stays covered: the tokio drivers,
+# the server's `tls` and `web` family, WebSocket dial, `system-trust`, and
+# ureq. brokkr has no `all_features` key, so the features are listed, and
+# this is a virtual workspace, so `packages` names every member to make
+# `--features` legal. A feature added to a crate is added here too.
+#
+# `parallel` runs the prebuilt test binaries concurrently under one budget of
+# tests in flight, instead of cargo running them one after another; without
+# it the test phase is the sum over binaries of each binary's slowest tail.
+# The budget follows the host's physical cores rather than naming one
+# machine's number. See docs/check-time.md for the measurement and the rules
+# that keep the check short.
+[[check]]
+name = "all"
+packages = [
+    "straumr",
+    "straumr-http",
+    "straumr-proxy",
+    "straumr-server",
+    "straumr-sftp",
+    "straumr-tls",
+    "straumr-ws",
+]
+features = [
+    "straumr/tls", "straumr/server", "straumr/http", "straumr/ws",
+    "straumr/proxy", "straumr/sftp", "straumr/tokio", "straumr/ureq",
+    "straumr/pac", "straumr/ws-dial", "straumr/native-roots",
+    "straumr/webpki-roots", "straumr/server-tls", "straumr/system-trust",
+    "straumr/web", "straumr/json", "straumr/form", "straumr/multipart",
+    "straumr/files", "straumr/compression", "straumr/stub",
+    "straumr-http/client", "straumr-http/webpki-roots",
+    "straumr-http/native-roots", "straumr-http/system-trust",
+    "straumr-http/tokio",
+    "straumr-proxy/http", "straumr-proxy/tokio", "straumr-proxy/pac",
+    "straumr-proxy/webpki-roots", "straumr-proxy/native-roots",
+    "straumr-proxy/system-trust",
+    "straumr-server/web", "straumr-server/tokio", "straumr-server/tls",
+    "straumr-server/json", "straumr-server/form", "straumr-server/multipart",
+    "straumr-server/files", "straumr-server/compression",
+    "straumr-server/stub",
+    "straumr-sftp/tokio",
+    "straumr-tls/client", "straumr-tls/server", "straumr-tls/ureq",
+    "straumr-tls/webpki-roots", "straumr-tls/native-roots",
+    "straumr-tls/system-trust", "straumr-tls/tokio",
+    "straumr-ws/tokio", "straumr-ws/dial", "straumr-ws/webpki-roots",
+    "straumr-ws/native-roots", "straumr-ws/system-trust",
+]
+parallel = { budget = "cores" }
+
 [test]
 debug = true
 default_package = "straumr-server"
+
+[bin]
+debug = true

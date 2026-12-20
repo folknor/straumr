@@ -1,0 +1,67 @@
+# brokkr check wall time
+
+What keeps a warm `brokkr check` short here, what enforces each rule, and how
+to measure a slow one. Read it before adding a `[[check]]` entry, a feature,
+or a slow test in a library's unit tests.
+
+## Rules, and what holds each
+
+- **Every feature is checked, in one sweep.** The `all` entry in `brokkr.toml`
+  lists every feature of every crate, package-qualified, with `packages`
+  naming every member, because this is a virtual workspace. It is the shape
+  brokkr's no-`[[check]]` fallback ran (`--all-features`), and it stays:
+  a build break behind a feature is invisible at default features. A feature
+  added to a crate goes into that list too. Nothing checks this but review.
+  Every extra `[[check]]` entry is another lane, and lanes run one after
+  another, so a cheaper shape (say no-default-features) belongs in a
+  `[[lint_sweep]]`, which runs clippy and no tests.
+- **The test binaries run concurrently.** `parallel = { budget = "cores" }`
+  on the sweep. Without it cargo runs the binaries one after another, and the
+  test phase is the sum of every binary's slowest tail. The budget follows the
+  host's physical cores rather than naming one machine's number.
+- **A lane ends on its pole.** brokkr fixes each binary's slot claim when it
+  starts, in proportion to its recorded serial cost (`brokkr man sweeps`, the
+  parallel section). A library's unit tests cannot be split into targets: the
+  lever is making a slow test cheaper, or moving one that needs only the
+  public API into an integration target. Raising the budget past the cores
+  does not move a pole.
+- **Instruments are `#[ignore]`d at the source.** Benchmarks, CPU
+  measurements, table generators, soaks and million-iteration vectors carry
+  `#[ignore = "..."]` with the reason and stay runnable by name, e.g.
+  `brokkr test -p straumr-tls rfc7748_iterated_million`. Plain `brokkr check`
+  runs no ignored test. There is no `include_ignored` gate profile, so no
+  skip list is needed; one that adds it must skip these by full name.
+- **The gate needs no internet.** Every test against a public host
+  (`example.com`, `www.rust-lang.org`, the public TLS interop) is
+  `#[ignore]`d with "requires public internet", so it is never in the gate.
+  Interop tests run against local peers on `127.0.0.1:0`.
+- **Wall regressions warn, they do not fail.** brokkr compares every full
+  check with a per-host baseline of clean passing runs and warns at 20
+  percent or 2 s over it (`brokkr man check runtime-budget`). No
+  `[test.check_runtime]` limit is set: the baseline forms only from
+  clean-tree runs, and none had formed when the sweep was added.
+  `brokkr check-history --details` names each lane's last binary and the
+  slots it claimed.
+
+## Measuring a slow check
+
+Run `brokkr check --timings`, then `brokkr check-history --details -n 1`: the
+last line names the lane's last binary, how long it ran alone, and how many
+slots it claimed out of the budget. The timings list is slowest first. Read a
+total against the lock line: the lock is shared by every project on the host,
+and a wait behind another project is not part of the check.
+
+## Measurements
+
+Host `bygg` (16 cores, 32 threads), 2026-12-20, dirty tree.
+
+| shape | test phase | check | tests |
+|---|---|---|---|
+| fallback, one `--all-features` sweep, serial binaries | 4m13s | about 4m20s | 2801 passed |
+| `all` sweep, `parallel = { budget = "cores" }` | 27.2s | 34.6s | 2801 passed |
+
+After the change the lane's last binary was the `straumr-tls` library, 27.1 s,
+alone for 5.8 s on 7 of 16 slots. Its slowest unit tests were
+`bignum::safegcd::tests::matches_fermat_on_edges_and_random` (13.9 s) and
+`bignum::boxed_montgomery::tests::dispatched_pow_matches_portable` (6.9 s);
+those two set the floor of the whole test phase.
