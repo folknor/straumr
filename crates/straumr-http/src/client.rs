@@ -216,6 +216,7 @@ impl Client {
             protocol: cfg.protocol,
             keepalive: cfg.tcp_keepalive,
             driver: self.driver,
+            tunnel: false,
         };
         let transport = until(deadline, Error::ConnectTimeout, async {
             if local.is_some() {

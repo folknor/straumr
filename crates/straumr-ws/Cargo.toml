@@ -11,9 +11,17 @@ repository.workspace = true
 default = []
 # The async driver. It needs tokio for its traits, its timer, and to ask
 # whether a task has used its share of a turn.
-tokio = ["dep:tokio", "dep:futures-core", "dep:futures-sink"]
+tokio = ["dep:tokio", "dep:futures-core", "dep:futures-sink", "straumr-http?/tokio"]
+# Open connections from a URL, with the sockets and TLS of straumr-http.
+dial = ["dep:straumr-http", "dep:async-io", "dep:futures-lite"]
+# Whom `dial` trusts by default.
+webpki-roots = ["dial", "straumr-http?/webpki-roots"]
+native-roots = ["dial", "straumr-http?/native-roots"]
 
 [dependencies]
+straumr-http = { path = "../straumr-http", version = "0.1.0", optional = true, default-features = false, features = ["client"] }
+async-io = { version = "2", optional = true }
+futures-lite = { version = "2", optional = true }
 getrandom = "0.4"
 tokio = { version = "1", optional = true, default-features = false, features = ["rt", "time"] }
 futures-core = { version = "0.3", optional = true, default-features = false }
@@ -27,7 +35,13 @@ required-features = ["tokio"]
 name = "connections"
 required-features = ["tokio"]
 
+[[test]]
+name = "dial"
+required-features = ["dial", "tokio"]
+
 [dev-dependencies]
+straumr-proxy = { path = "../straumr-proxy", default-features = false, features = ["http"] }
+straumr-tls = { path = "../straumr-tls", default-features = false, features = ["client", "server"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }

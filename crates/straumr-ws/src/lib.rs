@@ -8,6 +8,10 @@
 //! - `tokio` (feature `tokio`, off by default), over any
 //!   `AsyncRead + AsyncWrite`, with halves two tasks can hold.
 //!
+//! With the feature `dial`, off by default too, both also have a `dial` that
+//! takes a `ws://` or `wss://` URL and opens the stream itself, with TLS,
+//! through proxies, and within a deadline: see `Dialer`.
+//!
 //! ## A blocking client
 //!
 //! ```no_run
@@ -87,6 +91,8 @@ mod base64;
 pub mod blocking;
 mod close;
 mod conn;
+#[cfg(feature = "dial")]
+mod dial;
 mod ending;
 mod error;
 pub mod frame;
@@ -106,6 +112,8 @@ mod url;
 
 pub use close::{CloseCode, CloseFrame};
 pub use conn::{Connection, Event, Role, Sender, State};
+#[cfg(feature = "dial")]
+pub use dial::{DialError, Dialer, Refusal, Stage};
 pub use error::{Error, HandshakeError, WsError};
 pub use handshake::{
     AcceptKey, ClientHandshake, HeadReader, ResponseFields, ServerHandshake, Verified, accept_key,
@@ -115,6 +123,8 @@ pub use limits::Limits;
 pub use message::{Message, MessageKind, Stats};
 pub use policy::{AcceptPolicy, Accepted, Acceptor, Decision, OriginPolicy, accept, write_refusal};
 pub use prepared::PreparedMessage;
+#[cfg(feature = "dial")]
+pub use straumr_http;
 pub use url::WsUrl;
 
 #[cfg(test)]

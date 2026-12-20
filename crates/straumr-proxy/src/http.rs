@@ -19,7 +19,8 @@ impl HttpConnector {
         }
     }
     /// Forward plain HTTP/1.1 through HTTP(S) proxies. Keep tunnels for
-    /// address overrides, custom CONNECT headers and connection-bound logins.
+    /// address overrides, custom CONNECT headers, connection-bound logins and
+    /// targets that ask for one.
     pub fn forward_http(mut self) -> Self {
         self.forward = true;
         self
@@ -41,6 +42,7 @@ impl HttpConnector {
             end,
             full_budget: end == limit,
             forward: self.forward
+                && !request.tunnel
                 && target.scheme() == "http"
                 && request.address.is_none()
                 && request.protocol == Protocol::Http1,

@@ -19,6 +19,9 @@ pub struct Target {
     pub driver: Driver,
     /// Absolute budget shared by resolution, every route and both TLS layers.
     pub deadline: Instant,
+    /// The stream will carry more than HTTP, such as a WebSocket after its
+    /// upgrade. A proxy has to tunnel it, so `Transport::forward` stays empty.
+    pub tunnel: bool,
 }
 impl Target {
     pub fn authority(&self) -> &str {

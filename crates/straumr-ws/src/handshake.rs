@@ -851,6 +851,25 @@ impl ClientHandshake {
         }
     }
 
+    /// The same request with a fresh nonce.
+    #[cfg(feature = "dial")]
+    pub(crate) fn renewed(&self) -> Result<Self, HandshakeError> {
+        let fresh = Self::try_new()?;
+        Ok(Self {
+            key: fresh.key,
+            expected: fresh.expected,
+            unusable: false,
+            ..self.clone()
+        })
+    }
+
+    #[cfg(feature = "dial")]
+    pub(crate) fn has_header(&self, name: &str) -> bool {
+        self.headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case(name))
+    }
+
     /// Sets the limits of the resulting connection, in force from the first
     /// byte after the server's response head.
     ///

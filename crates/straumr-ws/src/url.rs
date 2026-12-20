@@ -9,7 +9,8 @@ use crate::{
 /// A parsed WebSocket URL: where to connect, whether to use TLS, and what
 /// the opening request says.
 ///
-/// This crate does not dial. Open a stream to [`host`](Self::host) and
+/// The `dial` feature opens the connection from the URL itself. To bring a
+/// stream of your own, open it to [`host`](Self::host) and
 /// [`port`](Self::port), wrap it in TLS when [`is_secure`](Self::is_secure)
 /// says so, and pass [`authority`](Self::authority) and
 /// [`target`](Self::target) to `connect`.

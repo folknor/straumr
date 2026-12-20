@@ -115,6 +115,9 @@ use crate::{
     prepared::PreparedMessage,
 };
 
+#[cfg(feature = "dial")]
+pub use crate::dial::tokio::{Stream, dial};
+
 /// Queued output a message may join; past it, a message waits for the queue
 /// to drain.
 const QUEUE: usize = 64 * 1024;

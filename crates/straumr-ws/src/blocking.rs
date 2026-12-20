@@ -81,6 +81,9 @@ use crate::{
     policy::{AcceptPolicy, Acceptor},
 };
 
+#[cfg(feature = "dial")]
+pub use crate::dial::blocking::{Stream, dial};
+
 /// Reads at most 4 KiB per call while the head is incomplete.
 const HEAD_CHUNK: usize = 4096;
 

@@ -1,0 +1,506 @@
+//! Opening connections from a URL, in both drivers, against local servers.
+
+use std::{
+    collections::HashMap,
+    io::{self, Read, Write},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+
+use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
+use straumr_tls::{
+    TlsStream,
+    ec::{BoxedEcdsaPrivateKey, CurveId},
+    rng::OsRng,
+    tls::{Config, Connection, RootCertStore, SigningKey},
+    x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
+};
+use straumr_ws::{
+    AcceptPolicy, ClientHandshake, DialError, Dialer, HandshakeError, Message, Stage, blocking,
+    straumr_http::{self, Connect, Connector, Protocol, Target, TlsPolicy, Transport},
+    tokio as ws,
+};
+
+const LIMIT: Duration = Duration::from_secs(20);
+const SHORT: Duration = Duration::from_millis(200);
+
+/// Serves every connection on its own thread.
+fn serve(f: impl Fn(TcpStream) + Send + Sync + 'static) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let f = Arc::new(f);
+    thread::spawn(move || {
+        for socket in listener.incoming().flatten() {
+            socket.set_read_timeout(Some(LIMIT)).unwrap();
+            let f = f.clone();
+            thread::spawn(move || f(socket));
+        }
+    });
+    addr
+}
+
+/// A server that takes the connection and says nothing.
+fn silent() -> SocketAddr {
+    serve(|mut s| {
+        let _ = io::copy(&mut s, &mut io::sink());
+    })
+}
+
+/// A server that reads the request and gives a fixed answer.
+fn answers(reply: &'static [u8]) -> SocketAddr {
+    serve(move |mut s| {
+        read_head(&mut s);
+        let _ = s.write_all(reply);
+        let _ = io::copy(&mut s, &mut io::sink());
+    })
+}
+
+fn read_head(s: &mut impl Read) -> Vec<u8> {
+    let mut head = Vec::new();
+    let mut byte = [0];
+    while !head.ends_with(b"\r\n\r\n") && matches!(s.read(&mut byte), Ok(1)) {
+        head.push(byte[0]);
+    }
+    head
+}
+
+/// Says which target was asked for, then echoes.
+fn echo<S: Read + Write>(stream: S) {
+    let policy = AcceptPolicy::new().with_protocols(&["jmap"]).unwrap();
+    let Ok((mut ws, request)) = blocking::accept_with(stream, &policy) else {
+        return;
+    };
+    let _ = ws.send_text(request.target());
+    while let Ok(message) = ws.read() {
+        if message.is_data() && ws.send(&message).is_err() {
+            return;
+        }
+    }
+}
+
+/// A server certificate for localhost and the policy that trusts only it.
+fn identity(alpn: &[&[u8]]) -> (Config, TlsPolicy) {
+    let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut OsRng);
+    let cert = Certificate::self_signed_general(
+        &CertSigner::Ecdsa(&key),
+        &DistinguishedName::common_name("localhost"),
+        &Validity::new(
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2045, 1, 1, 0, 0, 0),
+        ),
+        1,
+        false,
+        &["localhost"],
+    )
+    .unwrap();
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert.to_der().to_vec()).unwrap();
+    let config = Config::builder()
+        .os_rng()
+        .alpn(alpn.iter().map(|p| p.to_vec()).collect())
+        .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key))
+        .build();
+    (config, TlsPolicy::with_roots(roots))
+}
+
+fn secure_echo() -> (SocketAddr, TlsPolicy) {
+    // Prefers HTTP/2, which a client must not have offered.
+    let (config, policy) = identity(&[b"h2", b"http/1.1"]);
+    let addr = serve(move |s| {
+        if let Ok(s) = TlsStream::new(s, Connection::server(&config).unwrap()) {
+            assert_eq!(s.connection().alpn_selected(), Some(&b"http/1.1"[..]));
+            echo(s);
+        }
+    });
+    (addr, policy)
+}
+
+/// A CONNECT proxy that keeps the request heads.
+fn proxy() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let seen = log.clone();
+    let addr = serve(move |mut client| {
+        let head = String::from_utf8(read_head(&mut client)).unwrap();
+        let place = head.split(' ').nth(1).unwrap_or_default().to_owned();
+        let connect = head.starts_with("CONNECT ");
+        seen.lock().unwrap().push(head);
+        let up = match TcpStream::connect(place.replace("localhost", "127.0.0.1")) {
+            Ok(up) if connect => up,
+            _ => {
+                let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+                return;
+            }
+        };
+        client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+        let copy = |mut from: TcpStream, mut to: TcpStream| {
+            let _ = io::copy(&mut from, &mut to);
+            let _ = to.shutdown(Shutdown::Write);
+        };
+        let pair = (client.try_clone().unwrap(), up.try_clone().unwrap());
+        thread::spawn(move || copy(pair.0, pair.1));
+        copy(up, client);
+    });
+    (addr, log)
+}
+
+fn through(proxy: SocketAddr, origin: TlsPolicy) -> Dialer {
+    let resolver = Resolver::explicit(&ProxyConfig {
+        all: format!("http://{proxy}"),
+        ..Default::default()
+    })
+    .unwrap();
+    let routes = ProxyConnector::new(resolver).with_origin_tls(origin);
+    // Forwarding is on: an upgrade has to get a tunnel all the same.
+    Dialer::new().with_connector(Arc::new(HttpConnector::new(routes).forward_http()))
+}
+
+fn request() -> ClientHandshake {
+    ClientHandshake::new()
+        .with_protocols(&["jmap"])
+        .with_header("authorization", b"Bearer t0k3n")
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// Dials in both drivers and wants the same kind of failure from each.
+fn fails(url: &str, request: &ClientHandshake, dialer: &Dialer, check: impl Fn(&DialError)) {
+    let start = Instant::now();
+    check(&blocking::dial(url, request, dialer).unwrap_err());
+    let e = runtime().block_on(async { ws::dial(url, request, dialer).await.unwrap_err() });
+    check(&e);
+    assert!(start.elapsed() < LIMIT / 2, "{url}");
+}
+
+/// Dials in both drivers and exchanges messages.
+fn works(url: &str, dialer: &Dialer) {
+    let large = "x".repeat(200_000);
+    let request = request();
+    // Twice: the request and the dialer can be used again.
+    for _ in 0..2 {
+        let (mut ws, protocol) = blocking::dial(url, &request, dialer).unwrap();
+        assert_eq!(protocol.as_deref(), Some("jmap"));
+        assert_eq!(ws.read().unwrap(), Message::text("/ws?v=1"));
+        ws.get_mut()
+            .set_read_timeout(Some(Duration::from_millis(20)));
+        assert!(ws.read().unwrap_err().is_timeout());
+        ws.get_mut().set_read_timeout(Some(LIMIT));
+        ws.send_text(&large).unwrap();
+        assert_eq!(ws.read().unwrap(), Message::text(large.as_str()));
+        ws.finish().unwrap();
+        ws.into_inner().shutdown().unwrap();
+    }
+    runtime().block_on(async {
+        let (ws, protocol) = ws::dial(url, &request, dialer).await.unwrap();
+        assert_eq!(protocol.as_deref(), Some("jmap"));
+        let (mut recv, mut send) = ws.split();
+        assert_eq!(
+            recv.recv().await.unwrap().unwrap(),
+            Message::text("/ws?v=1")
+        );
+        let (sent, got) = tokio::join!(send.send(large.as_str()), recv.recv());
+        sent.unwrap();
+        assert_eq!(got.unwrap().unwrap(), Message::text(large.as_str()));
+        recv.finish().await.unwrap();
+    });
+}
+
+#[test]
+fn test_ws_and_wss_direct() {
+    let plain = serve(echo);
+    works(&format!("ws://{plain}/ws?v=1"), &Dialer::new());
+    let (secure, policy) = secure_echo();
+    let url = format!("wss://localhost:{}/ws?v=1", secure.port());
+    works(&url, &Dialer::new().with_tls(policy.clone()));
+    // The address is pinned and the certificate is still checked by name.
+    works(
+        &format!("wss://localhost:{}/ws?v=1", 1),
+        &Dialer::new().with_tls(policy).with_address(secure),
+    );
+}
+
+#[test]
+fn test_ws_and_wss_through_a_connect_proxy() {
+    let (addr, log) = proxy();
+    let plain = serve(echo);
+    let (secure, policy) = secure_echo();
+    let dialer = through(addr, policy);
+    for (scheme, port) in [("ws", plain.port()), ("wss", secure.port())] {
+        log.lock().unwrap().clear();
+        works(&format!("{scheme}://localhost:{port}/ws?v=1"), &dialer);
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 3);
+        for head in log.iter() {
+            assert!(head.starts_with(&format!("CONNECT localhost:{port} ")));
+            assert!(!head.contains("t0k3n") && !head.contains("/ws"));
+        }
+    }
+    // A proxy that will not.
+    let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+    let url = format!("ws://{}/", gone.unwrap());
+    fails(&url, &request(), &dialer, |e| {
+        let refused = straumr_http::Error::ProxyRefused(502);
+        assert!(
+            matches!(e, DialError::Connector(e) if *e == refused),
+            "{e:?}"
+        );
+    });
+}
+
+#[test]
+fn test_refusal_keeps_status_and_headers() {
+    let addr = answers(
+        b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nSet-Cookie: a=s3same\r\n\
+          Set-Cookie: b=2\r\nContent-Length: 4\r\n\r\nbody",
+    );
+    fails(&format!("ws://{addr}/"), &request(), &Dialer::new(), |e| {
+        let DialError::Refused(r) = e else {
+            panic!("{e:?}");
+        };
+        assert_eq!(r.status(), 401);
+        assert_eq!(r.header("www-authenticate"), Some(&b"Bearer"[..]));
+        assert_eq!(r.header("x-none"), None);
+        let all: Vec<_> = r.headers().collect();
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[2], ("Set-Cookie", &b"b=2"[..]));
+        assert!(!format!("{e:?} {e}").contains("s3same"));
+    });
+}
+
+#[test]
+fn test_interim_responses_precede_the_answer() {
+    let addr = serve(|mut s| {
+        let head = read_head(&mut s);
+        s.write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n")
+            .unwrap();
+        let (request, _) = straumr_ws::ServerHandshake::from_head(&head)
+            .unwrap()
+            .unwrap();
+        let mut reply = Vec::new();
+        request.write_response(Some("jmap"), &mut reply).unwrap();
+        // The first frame comes along with the head.
+        reply.extend_from_slice(&[0x81, 2, b'h', b'i']);
+        s.write_all(&reply).unwrap();
+        let _ = io::copy(&mut s, &mut io::sink());
+    });
+    let url = format!("ws://{addr}/");
+    let (mut ws, _) = blocking::dial(&url, &request(), &Dialer::new()).unwrap();
+    assert_eq!(ws.read().unwrap(), Message::text("hi"));
+    // Without end, they hit the budget of a head.
+    let addr = serve(|mut s| {
+        read_head(&mut s);
+        while s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_ok() {}
+    });
+    fails(&format!("ws://{addr}/"), &request(), &Dialer::new(), |e| {
+        let large = HandshakeError::HeadTooLarge;
+        assert!(matches!(e, DialError::Handshake(e) if *e == large), "{e:?}");
+    });
+}
+
+#[test]
+fn test_bad_switch_and_broken_streams() {
+    let wrong = answers(
+        b"HTTP/1.1 101 OK\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\
+          Sec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n",
+    );
+    fails(&format!("ws://{wrong}/"), &request(), &Dialer::new(), |e| {
+        let mismatch = HandshakeError::AcceptMismatch;
+        assert!(
+            matches!(e, DialError::Handshake(e) if *e == mismatch),
+            "{e:?}"
+        );
+    });
+    let hangs_up = serve(|mut s| {
+        read_head(&mut s);
+    });
+    fails(
+        &format!("ws://{hangs_up}/"),
+        &request(),
+        &Dialer::new(),
+        |e| {
+            assert!(matches!(e, DialError::Io(_)), "{e:?}");
+        },
+    );
+    let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+    let url = format!("ws://{}/", gone.unwrap());
+    fails(&url, &request(), &Dialer::new(), |e| {
+        assert!(matches!(e, DialError::Connect(_)), "{e:?}");
+    });
+}
+
+#[test]
+fn test_untrusted_certificates_are_refused() {
+    let (addr, trusted) = secure_echo();
+    let (_, other) = identity(&[]);
+    let named = format!("wss://localhost:{}/", addr.port());
+    let nobody = TlsPolicy::with_roots(RootCertStore::new());
+    for (url, policy) in [
+        (&named, other.clone()),
+        (&named, nobody),
+        // The right root, for another name.
+        (&format!("wss://{addr}/"), trusted),
+    ] {
+        let dialer = Dialer::new().with_tls(policy);
+        fails(url, &request(), &dialer, |e| {
+            let untrusted = matches!(
+                e,
+                DialError::Tls {
+                    certificate: true,
+                    ..
+                }
+            );
+            assert!(untrusted, "{url} {e:?}");
+        });
+    }
+    let (proxy, _) = proxy();
+    fails(&named, &request(), &through(proxy, other), |e| {
+        let tls = straumr_http::Error::OriginTls;
+        assert!(matches!(e, DialError::Connector(e) if *e == tls), "{e:?}");
+    });
+    let anyone = TlsPolicy::dangerously_accept_invalid_certificates();
+    let dialer = Dialer::new().with_tls(anyone);
+    assert!(blocking::dial(&named, &request(), &dialer).is_ok());
+}
+
+/// Never finishes, like a lookup that hangs.
+struct Stuck;
+impl Connector for Stuck {
+    fn connect(&self, _: Target) -> Connect {
+        Box::pin(std::future::pending())
+    }
+}
+
+#[test]
+fn test_deadline_at_each_stage() {
+    let silent = silent();
+    let (proxy, _) = proxy();
+    let (_, policy) = identity(&[]);
+    let short = |d: Dialer| d.with_timeout(SHORT);
+    let local = format!("ws://{silent}/");
+    let secure = format!("wss://{silent}/");
+    for (url, dialer, stage) in [
+        (&local, Dialer::new(), Stage::Upgrade),
+        (&secure, Dialer::new(), Stage::Tls),
+        (
+            &local,
+            Dialer::new().with_connector(Arc::new(Stuck)),
+            Stage::Connector,
+        ),
+        // The proxy never answers the CONNECT.
+        (&local, through(silent, policy.clone()), Stage::Connector),
+        // The tunnel is there and the server behind it says nothing.
+        (&secure, through(proxy, policy.clone()), Stage::Connector),
+        (&local, through(proxy, policy), Stage::Upgrade),
+    ] {
+        fails(url, &request(), &short(dialer), |e| {
+            let timeout = matches!(e, DialError::Timeout(s) if *s == stage);
+            assert!(timeout, "{url} {stage:?} {e:?}");
+        });
+    }
+    // No time at all: the first thing that has to wait is what ran out.
+    let none = Dialer::new().with_timeout(Duration::ZERO);
+    fails("ws://localhost:9/", &request(), &none, |e| {
+        assert!(matches!(e, DialError::Timeout(Stage::Resolve)), "{e:?}");
+    });
+}
+
+/// A listener whose queue is full leaves the next SYN unanswered.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_deadline_while_connecting() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (full, filled) = mpsc::channel();
+    let filler = thread::spawn(move || {
+        let mut held = Vec::new();
+        while let Ok(s) = TcpStream::connect_timeout(&addr, SHORT) {
+            held.push(s);
+        }
+        full.send(held).unwrap();
+    });
+    let held = filled.recv().unwrap();
+    filler.join().unwrap();
+    let dialer = Dialer::new().with_timeout(SHORT);
+    fails(&format!("ws://{addr}/"), &request(), &dialer, |e| {
+        assert!(matches!(e, DialError::Timeout(Stage::Connect)), "{e:?}");
+    });
+    drop((held, listener));
+}
+
+/// Keeps what it was asked for and hands out an HTTP/2 stream.
+#[derive(Default)]
+struct Wrong(Arc<Mutex<HashMap<String, bool>>>);
+impl Connector for Wrong {
+    fn connect(&self, target: Target) -> Connect {
+        let asked = target.url.to_string();
+        self.0.lock().unwrap().insert(asked, target.tunnel);
+        Box::pin(async move {
+            let mut transport = straumr_http::Tcp.connect(target).await?;
+            transport.protocol = Protocol::Http2;
+            Ok::<Transport, _>(transport)
+        })
+    }
+}
+
+#[test]
+fn test_connector_contract() {
+    let addr = silent();
+    let wrong = Wrong::default();
+    let asked = wrong.0.clone();
+    let dialer = Dialer::new().with_connector(Arc::new(wrong));
+    fails(&format!("ws://{addr}/a?b"), &request(), &dialer, |e| {
+        let protocol = straumr_http::Error::Protocol;
+        assert!(
+            matches!(e, DialError::Connector(e) if *e == protocol),
+            "{e:?}"
+        );
+    });
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.get(&format!("http://{addr}/a?b")), Some(&true));
+}
+
+#[test]
+fn test_invalid_requests_dial_nothing() {
+    let wrong = Wrong::default();
+    let asked = wrong.0.clone();
+    let dialer = Dialer::new().with_connector(Arc::new(wrong));
+    let good = "ws://a.example/";
+    let plain = ClientHandshake::new();
+    for (url, request) in [
+        ("http://a.example/", plain.clone()),
+        ("ws://u:p@a.example/", plain.clone()),
+        ("ws://xn--a/", plain.clone()),
+        (good, plain.clone().with_header("host", b"b.example")),
+        (good, plain.clone().with_header("x", b"a\r\nb: c")),
+        (good, plain.clone().with_header("Proxy-Authorization", b"x")),
+        (good, plain.with_protocols(&["a b"])),
+    ] {
+        fails(url, &request, &dialer, |e| {
+            assert!(matches!(e, DialError::Invalid(_)), "{url} {e:?}");
+        });
+    }
+    assert!(asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn test_every_dial_sends_a_fresh_nonce() {
+    let (keys, sent) = mpsc::channel();
+    let addr = serve(move |mut s| {
+        let head = String::from_utf8(read_head(&mut s)).unwrap();
+        let key = head.lines().find(|l| l.starts_with("sec-websocket-key"));
+        keys.send(key.unwrap().to_owned()).unwrap();
+    });
+    let request = ClientHandshake::with_nonce([7; 16]);
+    let own = format!("sec-websocket-key: {}", request.key());
+    fails(&format!("ws://{addr}/"), &request, &Dialer::new(), |e| {
+        assert!(matches!(e, DialError::Io(_)), "{e:?}");
+    });
+    let (a, b) = (sent.recv().unwrap(), sent.recv().unwrap());
+    assert!(a != b && a != own && b != own);
+}
