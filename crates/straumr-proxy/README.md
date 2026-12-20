@@ -99,9 +99,16 @@ always an error.
 
 ## Logins
 
-Credentials in a proxy URL are sent as Basic or with the SOCKS login. On an
-`http` or SOCKS proxy they cross the network in the clear. They go to the
-proxy only, never into the tunnel, and no Debug output or error holds them.
+Credentials in a proxy URL are sent as Basic, Digest or with the SOCKS login.
+Basic goes with the first request; once a proxy asks for Digest (RFC 7616,
+SHA-256 preferred over MD5, `qop=auth` only) its nonce is kept with the login
+and answers later tunnels and forwarded requests directly, counting `nc` up.
+A stale nonce is renewed once. A forwarded request that meets the first
+Digest challenge fails with `ProxyAuthenticationRequired`, and the next one
+answers it, since retries are the application's. On an `http` or SOCKS proxy
+Basic and the SOCKS login cross the network in the clear. Credentials go to
+the proxy only, never into the tunnel or to the origin, and no Debug output or
+error holds them.
 
 A refused password is remembered and not sent again until `clear_refusals`,
 so that retries do not lock the account. Until a password is known to work,
@@ -111,10 +118,13 @@ looking at the password, which then counts as working.
 `ResolverBuilder::login` adds a login to a discovered proxy with that exact
 scheme, host and port.
 
-Negotiate and NTLM take a `LoginProvider`. `Sspi` is the one for Windows. It
-logs in only to the proxies its policy names, and over plain HTTP only if
-told to. These prove the user to the proxy, while only TLS proves the proxy.
-Digest is not supported.
+Negotiate and NTLM take a `LoginProvider`. `Sspi` is the one for Windows.
+`Ntlm` computes NTLMv2 in Rust on every platform, from the proxy's
+credentials written `DOMAIN\user`; it never sends NTLMv1 or LM. Both log in
+only to the proxies their policy names, and over plain HTTP only if told to.
+These prove the user to the proxy, while only TLS proves the proxy.
+Negotiate (Kerberos) is Windows only: there is no Kerberos client here, and
+`Ntlm` answers a proxy that offers both with NTLM.
 
 ## Failover
 

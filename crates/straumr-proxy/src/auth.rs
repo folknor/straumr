@@ -28,11 +28,16 @@ pub trait Exchange: Send {
     fn step(&mut self, token: Option<&[u8]>) -> Result<Option<Vec<u8>>>;
 }
 /// Where Negotiate and NTLM tokens come from. On Windows `Sspi` asks the
-/// operating system. Elsewhere an application can plug in its own.
+/// operating system. `Ntlm` computes NTLMv2 everywhere. An application can
+/// plug in its own.
 pub trait LoginProvider: Send + Sync {
-    /// Whether to log in to this proxy at all. Basic is then sent only when
-    /// the proxy offers neither Negotiate nor NTLM.
+    /// Whether to log in to this proxy at all. Digest or Basic is then sent
+    /// only when the proxy offers none of `schemes`.
     fn wants(&self, proxy: &Proxy) -> bool;
+    /// What `start` can do, best first.
+    fn schemes(&self) -> &[LoginScheme] {
+        &[LoginScheme::Negotiate, LoginScheme::Ntlm]
+    }
     fn start(&self, scheme: LoginScheme, proxy: &Proxy) -> Result<Box<dyn Exchange>>;
 }
 

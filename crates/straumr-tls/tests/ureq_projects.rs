@@ -419,9 +419,7 @@ fn tls_error(error: &ureq::Error) -> Option<&TlsError> {
 }
 
 fn reject_peer(listener: TcpListener, cfg: Config) {
-    let error = secure(accept(&listener), &cfg)
-        .err()
-        .expect("client must reject");
+    let error = secure(accept(&listener), &cfg).expect_err("client must reject");
     assert!(
         matches!(
             error.get_ref().and_then(|e| e.downcast_ref::<TlsError>()),

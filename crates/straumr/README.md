@@ -14,7 +14,8 @@ select individual parts.
 | `proxy` | Proxy discovery, HTTP CONNECT and SOCKS tunnels, and HTTP client integration | `straumr::proxy::ProxyConnector::new(straumr::proxy::Resolver::default())` |
 | `sftp` | SFTP operations over an OpenSSH subprocess | `straumr::sftp::Sftp::connect(&config)?.upload("/incoming/report", file)?` |
 
-`tokio` forwards runtime support to enabled members. `webpki-roots` and
+`tokio` forwards runtime support to enabled members; `futures-io` gives the
+TLS stream the futures-io traits for other runtimes. `webpki-roots` and
 `native-roots` forward trust source selection to enabled TLS consumers.
 `ureq` enables the TLS connector and `pac` enables proxy auto-configuration.
 `ws-dial` enables URL-based WebSocket dialing. Selecting either trust source

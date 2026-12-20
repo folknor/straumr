@@ -1,0 +1,300 @@
+//! Digest and NTLM against local proxies that check what they are sent.
+mod support;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use std::{
+    io::{Read, Write},
+    net::{SocketAddr, TcpStream},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    time::Duration,
+};
+use straumr_proxy::{
+    Error, LoginPolicy, Ntlm, Proxy, ProxyConnector, Resolver, Route, Target,
+    straumr_tls::hash::{Digest, Sha256},
+};
+use support::*;
+
+fn through(url: &str) -> ProxyConnector {
+    let route = Route::Proxy(Proxy::parse(url).unwrap());
+    ProxyConnector::new(Resolver::routes(vec![route])).with_timeout(Duration::from_secs(10))
+}
+fn at(port: u16) -> Target {
+    Target::new("smtp", "localhost", port).unwrap()
+}
+fn greet(s: &mut (impl Read + Write)) {
+    let mut hello = [0; 6];
+    s.read_exact(&mut hello).unwrap();
+    assert_eq!(&hello, b"hello\n");
+    s.write_all(b"ping").unwrap();
+    let mut back = [0; 4];
+    s.read_exact(&mut back).unwrap();
+    assert_eq!(&back, b"ping");
+}
+/// After a 200 the proxy is the target: it greets, then echoes.
+fn be_target(s: &mut TcpStream) {
+    let _ = s.write_all(b"hello\n");
+    let mut buf = [0; 64];
+    while let Ok(n @ 1..) = s.read(&mut buf) {
+        let _ = s.write_all(&buf[..n]);
+    }
+}
+fn hex(parts: &[&str]) -> String {
+    let mut d = Sha256::new();
+    for p in parts {
+        d.update(p.as_bytes());
+    }
+    d.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+fn field<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.split("\r\n").find_map(|l| {
+        let (n, v) = l.split_once(':')?;
+        n.eq_ignore_ascii_case(name).then(|| v.trim())
+    })
+}
+
+/// A proxy with one password that takes Digest with SHA-256 only, checked
+/// the way RFC 7616 section 3.4.1 computes it.
+struct DigestProxy {
+    password: &'static str,
+    nonce: Mutex<u32>,
+    /// Hand out a new nonce after every success.
+    rotate: bool,
+    log: Mutex<Vec<String>>,
+}
+impl DigestProxy {
+    fn start(password: &'static str, rotate: bool) -> (SocketAddr, Arc<Self>) {
+        let this = Arc::new(Self {
+            password,
+            nonce: Mutex::new(1),
+            rotate,
+            log: Mutex::default(),
+        });
+        let server = this.clone();
+        (serve(move |mut s| server.connection(&mut s)), this)
+    }
+    fn heads(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
+    }
+    fn connection(&self, s: &mut TcpStream) {
+        loop {
+            let head = String::from_utf8(head(s)).unwrap();
+            if head.is_empty() {
+                return;
+            }
+            self.log.lock().unwrap().push(head.clone());
+            let (method, target) = {
+                let mut words = head.split(' ');
+                (words.next().unwrap(), words.next().unwrap())
+            };
+            let current = format!("n{}", self.nonce.lock().unwrap());
+            let stale = match field(&head, "proxy-authorization")
+                .and_then(|v| v.strip_prefix("Digest "))
+            {
+                None => false,
+                Some(params) => {
+                    let get = |k: &str| {
+                        params.split(", ").find_map(|p| {
+                            let (n, v) = p.split_once('=')?;
+                            (n == k).then(|| v.trim_matches('"').to_owned())
+                        })
+                    };
+                    let p = |k| get(k).unwrap_or_default();
+                    assert_eq!(
+                        p("algorithm"),
+                        "SHA-256",
+                        "SHA-256 is offered and preferred"
+                    );
+                    assert_eq!(p("uri"), target);
+                    assert_eq!(p("opaque"), "op");
+                    let ha1 = hex(&[&p("username"), ":", "proxy", ":", self.password]);
+                    let ha2 = hex(&[method, ":", &p("uri")]);
+                    let want = hex(&[
+                        &ha1,
+                        ":",
+                        &p("nonce"),
+                        ":",
+                        &p("nc"),
+                        ":",
+                        &p("cnonce"),
+                        ":auth:",
+                        &ha2,
+                    ]);
+                    let right = p("response") == want && p("qop") == "auth";
+                    if right && p("nonce") == current {
+                        if self.rotate {
+                            *self.nonce.lock().unwrap() += 1;
+                        }
+                        if method == "CONNECT" {
+                            let _ = s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n");
+                            be_target(s);
+                        } else {
+                            let _ =
+                                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\norigin");
+                        }
+                        return;
+                    }
+                    right
+                }
+            };
+            let reply = format!(
+                "HTTP/1.1 407 Login\r\n\
+                 Proxy-Authenticate: Digest realm=\"proxy\", qop=\"auth\", algorithm=MD5, nonce=\"{current}\", opaque=\"op\"\r\n\
+                 Proxy-Authenticate: Digest realm=\"proxy\", qop=\"auth,auth-int\", algorithm=SHA-256, \
+                 nonce=\"{current}\", opaque=\"op\"{}\r\n\
+                 Content-Length: 4\r\n\r\nnope",
+                if stale { ", stale=true" } else { "" }
+            );
+            if s.write_all(reply.as_bytes()).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+#[test]
+fn digest_tunnels_resume_and_renew_stale_nonces() {
+    let (addr, proxy) = DigestProxy::start("Circle of Life", true);
+    let c = through(&format!("http://Mufasa:Circle%20of%20Life@{addr}"));
+    greet(&mut c.connect_blocking(&at(25)).unwrap());
+    let heads = proxy.heads();
+    assert_eq!(heads.len(), 2);
+    // Basic goes first, unasked, and a proxy that does not take it is not
+    // refusing the password.
+    assert!(heads[0].contains("Proxy-Authorization: Basic "));
+    assert!(heads[1].contains("nc=00000001"));
+    assert!(heads.iter().all(|h| !h.contains("Circle")));
+
+    // The next tunnel answers with the nonce it has, which went stale, and
+    // the new one is answered at once.
+    greet(&mut c.connect_blocking(&at(25)).unwrap());
+    let heads = proxy.heads();
+    assert_eq!(heads.len(), 4);
+    assert!(heads[2].contains("nonce=\"n1\", nc=00000002"));
+    assert!(heads[3].contains("nonce=\"n2\", nc=00000001"));
+    assert!(
+        !heads[2..].iter().any(|h| h.contains("Basic")),
+        "Digest is known now"
+    );
+}
+
+#[test]
+fn a_refused_digest_password_is_not_sent_again() {
+    let (addr, proxy) = DigestProxy::start("right", false);
+    let c = through(&format!("http://u:wrong@{addr}"));
+    for _ in 0..3 {
+        assert!(matches!(
+            c.connect_blocking(&at(25)),
+            Err(Error::AuthenticationRejected)
+        ));
+    }
+    let heads = proxy.heads();
+    assert_eq!(heads.len(), 2, "{heads:?}");
+    assert!(heads[1].starts_with("CONNECT localhost:25 ") && heads[1].contains("Digest "));
+}
+
+#[cfg(feature = "http")]
+#[test]
+fn digest_on_forwarded_requests() {
+    use straumr_http::{BlockingClient, Config, Error as HttpError, Request};
+    use straumr_proxy::HttpConnector;
+    let client = |c: ProxyConnector| {
+        BlockingClient::new(Config {
+            connector: Arc::new(HttpConnector::new(c).forward_http()),
+            ..Config::default()
+        })
+    };
+    let (addr, proxy) = DigestProxy::start("pw", false);
+    let c = client(through(&format!("http://u:pw@{addr}")));
+    let get = || c.send(Request::get("http://example.invalid/x?y").unwrap());
+    // The first request learns the nonce. Retries are the caller's.
+    assert_eq!(get().err(), Some(HttpError::ProxyAuthenticationRequired));
+    assert_eq!(get().unwrap().text().unwrap(), "origin");
+    assert_eq!(get().unwrap().text().unwrap(), "origin");
+    let heads = proxy.heads();
+    assert_eq!(heads.len(), 3);
+    assert!(heads[0].contains("Basic "));
+    assert!(heads[1].starts_with("GET http://example.invalid/x?y "));
+    assert!(
+        heads[1].contains("uri=\"http://example.invalid/x?y\"") && heads[1].contains("nc=00000001")
+    );
+    assert!(heads[2].contains("nc=00000002"));
+
+    let (addr, proxy) = DigestProxy::start("pw", false);
+    let c = client(through(&format!("http://u:bad@{addr}")));
+    let get = || {
+        c.send(Request::get("http://example.invalid/").unwrap())
+            .err()
+    };
+    assert_eq!(get(), Some(HttpError::ProxyAuthenticationRequired));
+    assert_eq!(get(), Some(HttpError::ProxyAuthenticationRejected));
+    assert_eq!(get(), Some(HttpError::ProxyAuthenticationRejected));
+    assert_eq!(proxy.heads().len(), 2);
+}
+
+/// MS-NLMP section 4.2.4's CHALLENGE_MESSAGE.
+fn challenge() -> String {
+    let hex = "4e544c4d53535000020000000c000c003800000033828ae20123456789abcdef\
+               00000000000000002400240044000000060070170000000f53006500720076\
+               006500720002000c0044006f006d00610069006e0001000c00530065007200\
+               76006500720000000000";
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    STANDARD.encode(bytes)
+}
+
+#[test]
+fn ntlm_on_one_connection() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let seen = connections.clone();
+    let addr = serve(move |mut s| {
+        seen.fetch_add(1, SeqCst);
+        let reply = |s: &mut TcpStream, challenge: &str| {
+            let text = format!(
+                "HTTP/1.1 407 Login\r\nProxy-Authenticate: {challenge}\r\nContent-Length: 0\r\n\r\n"
+            );
+            s.write_all(text.as_bytes()).unwrap();
+        };
+        let first = String::from_utf8(head(&mut s)).unwrap();
+        assert!(
+            field(&first, "proxy-authorization").is_none(),
+            "no Basic for NTLM"
+        );
+        reply(&mut s, "Negotiate, NTLM");
+        let second = String::from_utf8(head(&mut s)).unwrap();
+        let token = field(&second, "proxy-authorization").unwrap();
+        let negotiate = STANDARD
+            .decode(token.strip_prefix("NTLM ").unwrap())
+            .unwrap();
+        assert_eq!(&negotiate[..12], b"NTLMSSP\0\x01\0\0\0");
+        reply(&mut s, &format!("NTLM {}", challenge()));
+        let third = String::from_utf8(head(&mut s)).unwrap();
+        let token = field(&third, "proxy-authorization").unwrap();
+        let m = STANDARD
+            .decode(token.strip_prefix("NTLM ").unwrap())
+            .unwrap();
+        assert_eq!(&m[..12], b"NTLMSSP\0\x03\0\0\0");
+        let at = |i: usize| {
+            let len = usize::from(u16::from_le_bytes([m[i], m[i + 1]]));
+            let off = u32::from_le_bytes(m[i + 4..i + 8].try_into().unwrap()) as usize;
+            m[off..off + len].to_vec()
+        };
+        let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        assert_eq!(at(28), utf16("Domain"));
+        assert_eq!(at(36), utf16("User"));
+        assert_eq!(at(12).len(), 24);
+        // NTLMv2: proof, then the blob that starts 0x0101.
+        assert!(at(20).len() > 48 && at(20)[16..18] == [1, 1]);
+        assert!(!third.contains("Password"));
+        s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .unwrap();
+        be_target(&mut s);
+    });
+    let ntlm = Arc::new(Ntlm::new(LoginPolicy::new(["127.0.0.1"])));
+    let c = through(&format!("http://Domain%5CUser:Password@{addr}")).with_login(ntlm);
+    greet(&mut c.connect_blocking(&at(25)).unwrap());
+    assert_eq!(connections.load(SeqCst), 1);
+}

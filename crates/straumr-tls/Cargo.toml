@@ -4,7 +4,9 @@ description = "Pure-Rust TLS 1.2 and 1.3 with X.509 path validation and a sans-I
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+# The code is MIT OR Apache-2.0. The embedded Public Suffix List data
+# (src/tls/pki/public_suffix_list.rs) is MPL-2.0.
+license = "(MIT OR Apache-2.0) AND MPL-2.0"
 repository.workspace = true
 
 [features]
@@ -17,9 +19,12 @@ native-roots = []
 # SystemTrust: CryptoAPI on Windows, the installed root bundle elsewhere.
 system-trust = ["client", "dep:windows-sys"]
 tokio = ["dep:tokio"]
+# The same async stream over futures-io (async-io, smol), for other runtimes.
+futures-io = ["dep:futures-io"]
 
 [dependencies]
 tokio = {version = "1", optional = true, default-features = false, features = ["io-util"]}
+futures-io = {version = "0.3", optional = true}
 idna = "1.1"
 ureq = {version = "3.6", optional = true, default-features = false}
 webpki-root-certs = {version = "1", optional = true}

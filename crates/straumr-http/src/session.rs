@@ -296,7 +296,7 @@ impl Wire {
                 let mut head = h1::Request::new(r.method.as_str(), target).header("host", host);
                 if let Some(proxy) = forward {
                     head = head.close();
-                    if let Some(value) = proxy.authorization() {
+                    if let Some(value) = proxy.authorization(r.method.as_str(), target) {
                         head = head.header("proxy-authorization", value.as_bytes());
                     }
                 }
@@ -535,9 +535,15 @@ impl Session {
                         h1::ClientEvent::Response(r) => {
                             if let Some(mut proxy) = self.forward.take() {
                                 self.cap.retired.store(true, SeqCst);
+                                let challenges: Vec<&[u8]> = r
+                                    .headers()
+                                    .filter(|(k, _)| k.eq_ignore_ascii_case("proxy-authenticate"))
+                                    .map(|(_, v)| v)
+                                    .collect();
                                 proxy.response(
                                     StatusCode::from_u16(r.status())
                                         .map_err(|_| Error::Protocol)?,
+                                    &challenges,
                                 )?;
                             }
                             x.head(

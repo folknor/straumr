@@ -2,7 +2,9 @@
 use crate::{
     Error, ProxyConnector, Target,
     connector::{Forward, Plan, until},
+    digest::Session,
 };
+use std::sync::Arc;
 use straumr_http::{Connect, Connector, Error as HttpError, ForwardProxy, Protocol, Transport};
 
 /// CONNECT by default. Opt into absolute form with [Self::forward_http].
@@ -83,8 +85,13 @@ struct Exchange {
     target: Target,
 }
 impl ForwardProxy for Exchange {
-    fn authorization(&self) -> Option<&http::HeaderValue> {
-        self.login.auth.as_ref()
+    fn authorization(&self, method: &str, uri: &str) -> Option<http::HeaderValue> {
+        match &self.login.digest {
+            // A request that cannot be answered goes without, and the 407
+            // brings a nonce that can.
+            Some((session, login)) => session.authorization(login, method, uri).ok(),
+            None => self.login.auth.clone(),
+        }
     }
     fn before_write(&mut self) -> straumr_http::Result<()> {
         if let Some(permit) = &mut self.login.permit {
@@ -92,18 +99,48 @@ impl ForwardProxy for Exchange {
         }
         Ok(())
     }
-    fn response(&mut self, status: http::StatusCode) -> straumr_http::Result<()> {
-        let refused = status == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED;
+    fn response(
+        &mut self,
+        status: http::StatusCode,
+        challenges: &[&[u8]],
+    ) -> straumr_http::Result<()> {
+        let challenged = status == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED;
+        let sent = self.login.auth.is_some() || self.login.digest.is_some();
+        let mut refused = challenged && sent;
         if let Some(mut permit) = self.login.permit.take() {
             permit.pending = false;
-            if refused {
-                permit.refused();
-            } else {
+            if !challenged {
+                if let Some((session, _)) = &self.login.digest {
+                    session.prove();
+                }
                 permit.accepted();
+            } else {
+                let offered = Session::pick(challenges.iter().copied());
+                let basic = challenges.iter().any(|c| {
+                    crate::digest::parse(c)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|c| c.scheme == "basic")
+                });
+                refused = match (&self.login.digest, &offered) {
+                    // Only a nonce that never let anything through says the
+                    // password is wrong. A stale or replaced one says nothing.
+                    (Some((last, _)), Some((_, stale))) => !stale && !last.proven(),
+                    (Some(_), None) => true,
+                    // Basic that a Digest-only proxy did not read.
+                    (None, Some(_)) => self.login.auth.is_some() && basic,
+                    (None, None) => sent,
+                };
+                if refused {
+                    permit.refused();
+                } else if let Some((session, _)) = offered {
+                    // The next request answers it. Retries are the caller's.
+                    permit.keep(Arc::new(session));
+                }
             }
         }
-        if refused {
-            let reason = if self.login.auth.is_some() {
+        if challenged {
+            let reason = if refused {
                 Error::AuthenticationRejected
             } else {
                 Error::AuthenticationRequired

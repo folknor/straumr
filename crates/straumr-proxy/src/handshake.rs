@@ -3,6 +3,7 @@
 use crate::{
     Error, Result, Scheme,
     auth::{Exchange, LoginProvider, LoginScheme},
+    digest::Session,
     proxy::{Proxy, Target, bare, ip},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -88,6 +89,10 @@ pub struct Handshake {
     disclosed: bool,
     accepted: bool,
     answered: bool,
+    /// The Digest nonce the last request answered.
+    digest: Option<Arc<Session>>,
+    /// A new nonce replaced one that went stale, which happens once.
+    renewed: bool,
 }
 
 impl Handshake {
@@ -120,6 +125,8 @@ impl Handshake {
             disclosed: false,
             accepted: false,
             answered: false,
+            digest: None,
+            renewed: false,
         };
         match proxy.scheme {
             Scheme::Http | Scheme::Https => {
@@ -284,7 +291,7 @@ impl Handshake {
             .any(|(name, _)| *name == http::header::PROXY_AUTHORIZATION)
     }
     fn request(&self, authorization: Option<&[u8]>) -> Vec<u8> {
-        let authority = format!("{}:{}", self.host, self.port);
+        let authority = self.authority();
         let mut out = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n").into_bytes();
         let mut field = |name: &[u8], value: &[u8]| {
             for part in [name, b": ", value, b"\r\n"] {
@@ -350,6 +357,9 @@ impl Handshake {
                 {
                     exchange.step(Some(&token?))?;
                 }
+                if let Some(session) = &self.digest {
+                    session.prove();
+                }
                 self.accepted = true;
                 self.state = State::Open;
                 Ok(())
@@ -374,12 +384,16 @@ impl Handshake {
                 .step(Some(&token?))?
                 .ok_or(Error::AuthenticationRejected)?;
             scheme.header(&token)
-        } else if self.disclosed {
-            return Err(Error::AuthenticationRejected);
-        } else if let Some((scheme, mut exchange)) = self.start(fields)? {
+        } else if let Some(start) = (!self.disclosed).then(|| self.start(fields)).transpose()?
+            && let Some((scheme, mut exchange)) = start
+        {
             let token = exchange.step(None)?.ok_or(Error::AuthenticationRequired)?;
             self.exchange = Some((scheme, exchange));
             scheme.header(&token)
+        } else if let Some(digest) = self.digest(fields)? {
+            digest
+        } else if self.disclosed {
+            return Err(Error::AuthenticationRejected);
         } else if let Some(basic) = self.proxy.basic_authorization()?
             && fields.offers("basic").is_some()
         {
@@ -403,12 +417,66 @@ impl Handshake {
         let Some(provider) = &self.provider else {
             return Ok(None);
         };
-        for scheme in [LoginScheme::Negotiate, LoginScheme::Ntlm] {
+        for &scheme in provider.schemes() {
             if fields.offers(scheme.name()).is_some() {
                 return Ok(Some((scheme, provider.start(scheme, &self.proxy)?)));
             }
         }
         Ok(None)
+    }
+    /// A Digest answer to this 407, or None to go on to Basic.
+    fn digest(&mut self, fields: &Fields<'_>) -> Result<Option<Vec<u8>>> {
+        if self.proxy.credentials.is_none() || self.own_authorization() {
+            return Ok(None);
+        }
+        let Some((session, stale)) = Session::pick(fields.all("proxy-authenticate")) else {
+            return Ok(None);
+        };
+        match &self.digest {
+            // A nonce that never let anything through refused the password.
+            Some(last) if !stale && !last.proven() => return Err(Error::AuthenticationRejected),
+            Some(_) if self.renewed => return Err(Error::AuthenticationRejected),
+            Some(_) => self.renewed = true,
+            // Basic went first, to a proxy that takes Basic.
+            None if self.disclosed && fields.offers("basic").is_some() => {
+                return Err(Error::AuthenticationRejected);
+            }
+            None => {}
+        }
+        let login = self
+            .proxy
+            .credentials
+            .as_ref()
+            .ok_or(Error::AuthenticationRequired)?;
+        let value = session.authorization(login, "CONNECT", &self.authority())?;
+        self.digest = Some(Arc::new(session));
+        Ok(Some(value.as_bytes().to_vec()))
+    }
+    /// Answer the first request with a nonce from an earlier login.
+    pub(crate) fn resume(&mut self, session: Arc<Session>) -> Result<()> {
+        let Some(login) = &self.proxy.credentials else {
+            return Ok(());
+        };
+        if self.proxy.scheme.is_socks()
+            || self.own_authorization()
+            || self.provider.is_some()
+            || self.sent > 0
+            || self.state != State::Head
+        {
+            return Ok(());
+        }
+        let value = session.authorization(login, "CONNECT", &self.authority())?;
+        self.out = self.request(Some(value.as_bytes()));
+        self.secret = true;
+        self.digest = Some(session);
+        Ok(())
+    }
+    /// The Digest nonce in use, to keep for later logins.
+    pub(crate) fn session(&self) -> Option<Arc<Session>> {
+        self.digest.clone()
+    }
+    fn authority(&self) -> String {
+        format!("{}:{}", self.host, self.port)
     }
     /// Move through the body of a 407. At its end the next request goes out.
     fn body(&mut self, state: State) {

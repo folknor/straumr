@@ -1,20 +1,9 @@
-//! TLS over any futures-io stream, for the proxy and for the origin.
+//! How TLS peers are authenticated, for the proxy and for the origin. The
+//! stream itself is straumr-tls's, which speaks tokio and futures-io alike.
 use futures_lite::{AsyncRead, AsyncWrite};
-use std::{
-    fmt,
-    future::poll_fn,
-    io,
-    pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering::Relaxed},
-    },
-    task::{Context, Poll, ready},
-};
-use straumr_tls::tls::{Config, Connection, RootCertStore, Step};
-
-/// Well above what any handshake takes.
-const MAX_QUIET: usize = 1 << 20;
+use std::{fmt, io, sync::Arc};
+pub use straumr_tls::TlsStream;
+use straumr_tls::tls::{Config, Connection, RootCertStore};
 
 type Make = dyn Fn(&str, &[&[u8]]) -> io::Result<Config> + Send + Sync;
 /// How a TLS peer is authenticated. The default trusts the root sets that
@@ -97,18 +86,26 @@ impl TlsPolicy {
             ..self
         }
     }
-    pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
+    /// Build the client session for a server name, offering these ALPN
+    /// protocols. Hand it to [`TlsStream::new_async`] for a tokio stream or
+    /// [`TlsStream::new_futures`] for a futures-io one, or use [`connect`].
+    ///
+    /// [`connect`]: Self::connect
+    pub async fn client(&self, name: &str, offer: &[&[u8]]) -> io::Result<Connection> {
+        let name = name.strip_suffix('.').unwrap_or(name);
+        let config = self.config(name, offer).await?;
+        Connection::client(&config).map_err(invalid)
+    }
+    /// Run the client handshake over a futures-io stream. A verifier that
+    /// blocks runs off the executor. Apply the deadline to the whole future.
+    pub async fn connect<S: AsyncRead + AsyncWrite + Unpin + Send>(
         &self,
         io: S,
         name: &str,
         offer: &[&[u8]],
-        heard: &AtomicBool,
     ) -> io::Result<TlsStream<S>> {
-        let name = name.strip_suffix('.').unwrap_or(name);
-        let config = self.config(name, offer).await?;
-        let conn = Connection::client(&config).map_err(invalid)?;
-        let blocks = conn.verifier_blocks();
-        let stream = TlsStream::handshake(io, conn, heard, blocks).await?;
+        let conn = self.client(name, offer).await?;
+        let stream = TlsStream::new_futures(io, conn).await?;
         if stream.protocol().is_some_and(|p| !offer.contains(&p)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -145,255 +142,6 @@ pub fn is_certificate_error(e: &io::Error) -> bool {
     e.get_ref()
         .and_then(|e| e.downcast_ref::<straumr_tls::tls::Error>())
         .is_some_and(straumr_tls::tls::Error::is_certificate_error)
-}
-
-/// A TLS session over an async stream.
-pub struct TlsStream<S> {
-    io: S,
-    conn: Connection,
-    plain: Vec<u8>,
-    read: usize,
-    wire: Vec<u8>,
-    written: usize,
-    closed: bool,
-    failed: bool,
-    /// Bytes taken in since the last data came out.
-    quiet: usize,
-}
-impl<S> fmt::Debug for TlsStream<S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("TlsStream(..)")
-    }
-}
-impl<S> TlsStream<S> {
-    /// The ALPN protocol the server chose.
-    pub fn protocol(&self) -> Option<&[u8]> {
-        self.conn.alpn_selected()
-    }
-    /// The stream, the session and the decrypted bytes nobody has read.
-    /// Only for a session with no ciphertext left to write.
-    pub fn into_parts(mut self) -> io::Result<(S, Connection, Vec<u8>)> {
-        self.check()?;
-        self.pull()?;
-        if self.written < self.wire.len() {
-            return Err(io::Error::other("TLS output is still queued"));
-        }
-        self.plain.drain(..self.read);
-        Ok((self.io, self.conn, self.plain))
-    }
-    fn check(&self) -> io::Result<()> {
-        if self.failed {
-            return Err(io::ErrorKind::BrokenPipe.into());
-        }
-        Ok(())
-    }
-    /// Collect what the session has to send.
-    fn pull(&mut self) -> io::Result<()> {
-        if self.written == self.wire.len() {
-            self.wire.clear();
-            self.written = 0;
-        }
-        self.conn.pop_into(&mut self.wire).map_err(invalid)?;
-        Ok(())
-    }
-}
-impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
-    /// `heard` is set once the peer has sent anything. With `blocks`, what the
-    /// peer sends is processed on the blocking pool.
-    async fn handshake(
-        io: S,
-        conn: Connection,
-        heard: &AtomicBool,
-        blocks: bool,
-    ) -> io::Result<Self> {
-        let mut s = Self {
-            io,
-            conn,
-            plain: Vec::new(),
-            read: 0,
-            wire: Vec::new(),
-            written: 0,
-            closed: false,
-            failed: false,
-            quiet: 0,
-        };
-        loop {
-            let step = s.conn.drive().map_err(invalid)?;
-            poll_fn(|cx| s.poll_wire(cx)).await?;
-            match step {
-                Step::WantWrite => {}
-                Step::WantRead if blocks => {
-                    let mut buf = vec![0; 16384];
-                    let n = poll_fn(|cx| s.poll_receive(cx, heard, &mut buf)).await?;
-                    let mut conn = s.conn;
-                    let (conn, result) = blocking::unblock(move || {
-                        let result = conn.feed(&buf[..n]).map(|_| ());
-                        (conn, result)
-                    })
-                    .await;
-                    s.conn = conn;
-                    poll_fn(|cx| Poll::Ready(s.settle(cx, result.clone()))).await?;
-                }
-                Step::WantRead => poll_fn(|cx| s.poll_feed(cx, heard)).await?,
-                Step::Complete => return Ok(s),
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "external TLS signer",
-                    ));
-                }
-            }
-        }
-    }
-    /// Write all queued ciphertext, then flush. A failure is permanent since
-    /// part of a record may be gone.
-    fn poll_wire(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.pull()?;
-        while self.written < self.wire.len() {
-            let left = &self.wire[self.written..];
-            match ready!(Pin::new(&mut self.io).poll_write(cx, left)) {
-                Ok(0) => {
-                    self.failed = true;
-                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-                }
-                Ok(n) => self.written += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => {
-                    self.failed = true;
-                    return Poll::Ready(Err(e));
-                }
-            }
-        }
-        Pin::new(&mut self.io).poll_flush(cx)
-    }
-    fn poll_receive(
-        &mut self,
-        cx: &mut Context<'_>,
-        heard: &AtomicBool,
-        buf: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
-        let n = ready!(Pin::new(&mut self.io).poll_read(cx, buf))?;
-        if n == 0 {
-            self.failed = true;
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "TLS EOF without close_notify",
-            )));
-        }
-        heard.store(true, Relaxed);
-        // Tickets and key updates cost the peer little and give the reader
-        // nothing, so there is an end to them.
-        self.quiet += n;
-        if self.quiet > MAX_QUIET {
-            self.failed = true;
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "too much TLS traffic without data",
-            )));
-        }
-        Poll::Ready(Ok(n))
-    }
-    /// Act on what the session made of received bytes.
-    fn settle(
-        &mut self,
-        cx: &mut Context<'_>,
-        result: Result<(), straumr_tls::tls::Error>,
-    ) -> io::Result<()> {
-        result.map_err(|e| {
-            // Tell the peer why if the stream takes it at once.
-            if self.pull().is_ok() {
-                let _ = self.poll_wire(cx);
-            }
-            self.failed = true;
-            invalid(e)
-        })
-    }
-    fn poll_feed(&mut self, cx: &mut Context<'_>, heard: &AtomicBool) -> Poll<io::Result<()>> {
-        let mut buf = [0; 16384];
-        let n = ready!(self.poll_receive(cx, heard, &mut buf))?;
-        let result = self.conn.feed(&buf[..n]).map(|_| ());
-        Poll::Ready(self.settle(cx, result))
-    }
-}
-impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        out: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
-        let s = self.get_mut();
-        if out.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let mut turns = 0;
-        while s.read == s.plain.len() {
-            s.check()?;
-            s.plain = s.conn.recv().map_err(invalid)?;
-            s.read = 0;
-            if !s.plain.is_empty() {
-                s.quiet = 0;
-                break;
-            }
-            if s.conn.received_close_notify() {
-                return Poll::Ready(Ok(0));
-            }
-            // A peer that is always ready must not keep timers from running.
-            turns += 1;
-            if turns > 16 {
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
-            }
-            ready!(s.poll_feed(cx, &AtomicBool::new(true)))?;
-            // Replies to the peer, such as a key update. A full socket must
-            // not hold up reading, and the next write sends the rest.
-            if let Poll::Ready(result) = s.poll_wire(cx) {
-                result?;
-            }
-        }
-        let n = out.len().min(s.plain.len() - s.read);
-        out[..n].copy_from_slice(&s.plain[s.read..s.read + n]);
-        s.read += n;
-        Poll::Ready(Ok(n))
-    }
-}
-impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let s = self.get_mut();
-        s.check()?;
-        if s.closed || s.conn.received_close_notify() {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        // At most one record is queued, so a slow peer holds the writer back.
-        ready!(s.poll_wire(cx))?;
-        let n = buf.len().min(16384);
-        if n > 0 {
-            s.conn.send(&buf[..n]).map_err(invalid)?;
-            if let Poll::Ready(result) = s.poll_wire(cx) {
-                result?;
-            }
-        }
-        Poll::Ready(Ok(n))
-    }
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let s = self.get_mut();
-        s.check()?;
-        s.poll_wire(cx)
-    }
-    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let s = self.get_mut();
-        if !s.closed && !s.failed {
-            s.conn.close().map_err(invalid)?;
-            s.closed = true;
-        }
-        if !s.failed {
-            ready!(s.poll_wire(cx))?;
-        }
-        Pin::new(&mut s.io).poll_close(cx)
-    }
 }
 
 #[cfg(test)]
@@ -459,9 +207,7 @@ mod tests {
                 let io = async_io::Async::<TcpStream>::connect(address)
                     .await
                     .unwrap();
-                policy
-                    .connect(io, "127.0.0.1", &[], &AtomicBool::default())
-                    .await
+                policy.connect(io, "127.0.0.1", &[]).await
             },
             async {
                 also.await;

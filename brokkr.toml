@@ -28,7 +28,7 @@ packages = [
 features = [
     "straumr/tls", "straumr/server", "straumr/http", "straumr/ws",
     "straumr/proxy", "straumr/sftp", "straumr/tokio", "straumr/ureq",
-    "straumr/pac", "straumr/ws-dial", "straumr/native-roots",
+    "straumr/pac", "straumr/futures-io", "straumr/ws-dial", "straumr/native-roots",
     "straumr/webpki-roots", "straumr/server-tls", "straumr/system-trust",
     "straumr/web", "straumr/json", "straumr/form", "straumr/multipart",
     "straumr/files", "straumr/compression", "straumr/stub",
@@ -46,6 +46,7 @@ features = [
     "straumr-tls/client", "straumr-tls/server", "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
+    "straumr-tls/futures-io",
     "straumr-ws/tokio", "straumr-ws/dial", "straumr-ws/webpki-roots",
     "straumr-ws/native-roots", "straumr-ws/system-trust",
 ]

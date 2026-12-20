@@ -1,0 +1,399 @@
+//! NTLMv2 in Rust, for every platform, from the proxy's credentials. Never
+//! NTLMv1 or LM: a challenge that cannot be answered with v2 is refused.
+use crate::{
+    Credentials, Error, Proxy, Result,
+    auth::{Exchange, LoginPolicy, LoginProvider, LoginScheme},
+    md::{Md4, hmac_md5},
+};
+use straumr_tls::{
+    Zeroizing,
+    hash::Digest,
+    rng::{OsRng, RngCore},
+};
+
+/// Logs in with NTLMv2 to the proxies its policy names, as the user in the
+/// proxy's credentials: `DOMAIN\user` or `user@domain`. Negotiate is left to
+/// `Sspi` on Windows.
+#[derive(Debug, Clone)]
+pub struct Ntlm {
+    policy: LoginPolicy,
+}
+impl Ntlm {
+    pub fn new(policy: LoginPolicy) -> Self {
+        Self { policy }
+    }
+}
+impl LoginProvider for Ntlm {
+    fn wants(&self, proxy: &Proxy) -> bool {
+        proxy.credentials.is_some() && self.policy.allows(proxy)
+    }
+    fn schemes(&self) -> &[LoginScheme] {
+        &[LoginScheme::Ntlm]
+    }
+    fn start(&self, scheme: LoginScheme, proxy: &Proxy) -> Result<Box<dyn Exchange>> {
+        match (scheme, &proxy.credentials) {
+            (LoginScheme::Ntlm, Some(login)) => Ok(Box::new(Client::new(login)?)),
+            (LoginScheme::Ntlm, None) => Err(Error::AuthenticationRequired),
+            _ => Err(Error::Unsupported("Negotiate outside Windows")),
+        }
+    }
+}
+
+const UNICODE: u32 = 0x0000_0001;
+const REQUEST_TARGET: u32 = 0x0000_0004;
+const NTLM: u32 = 0x0000_0200;
+const ALWAYS_SIGN: u32 = 0x0000_8000;
+const EXTENDED_SESSION_SECURITY: u32 = 0x0008_0000;
+const TARGET_INFO: u32 = 0x0080_0000;
+const VERSION: u32 = 0x0200_0000;
+const KEY_128: u32 = 0x2000_0000;
+const KEY_56: u32 = 0x8000_0000;
+const FLAGS: u32 = UNICODE
+    | REQUEST_TARGET
+    | NTLM
+    | ALWAYS_SIGN
+    | EXTENDED_SESSION_SECURITY
+    | TARGET_INFO
+    | VERSION
+    | KEY_128
+    | KEY_56;
+const SIGNATURE: &[u8; 8] = b"NTLMSSP\0";
+/// Windows 10, NTLM revision 15.
+const OS_VERSION: [u8; 8] = [10, 0, 0, 0, 0, 0, 0, 15];
+const AV_EOL: u16 = 0;
+const AV_FLAGS: u16 = 6;
+const AV_TIMESTAMP: u16 = 7;
+
+fn utf16(text: &str) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(text.encode_utf16().flat_map(u16::to_le_bytes).collect())
+}
+
+/// What the client keeps between its two messages.
+struct Client {
+    user: Zeroizing<Vec<u8>>,
+    domain: Zeroizing<Vec<u8>>,
+    /// NTOWFv2, the only thing kept that is derived from the password.
+    key: Zeroizing<[u8; 16]>,
+    negotiate: Vec<u8>,
+    done: bool,
+}
+impl Client {
+    fn new(login: &Credentials) -> Result<Self> {
+        fn text(b: &[u8]) -> Result<&str> {
+            std::str::from_utf8(b).map_err(|_| Error::Invalid("NTLM credentials"))
+        }
+        let user = text(&login.user)?;
+        let (domain, user) = user.split_once('\\').unwrap_or(("", user));
+        let password = Zeroizing::new(text(&login.password)?.to_owned());
+        Ok(Self {
+            key: Zeroizing::new(ntowf_v2(user, domain, &password)),
+            user: utf16(user),
+            domain: utf16(domain),
+            negotiate: negotiate(),
+            done: false,
+        })
+    }
+}
+impl Exchange for Client {
+    fn step(&mut self, token: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
+        if self.done {
+            return Ok(None);
+        }
+        let Some(challenge) = token else {
+            return Ok(Some(self.negotiate.clone()));
+        };
+        let mut client = [0u8; 8];
+        OsRng.fill_bytes(&mut client);
+        self.done = true;
+        authenticate(self, challenge, client, filetime()).map(Some)
+    }
+}
+
+/// NTOWFv2, MS-NLMP section 3.3.2.
+fn ntowf_v2(user: &str, domain: &str, password: &str) -> [u8; 16] {
+    let nt = Zeroizing::new(Md4::digest(&utf16(password)));
+    let who = utf16(&format!("{}{domain}", user.to_uppercase()));
+    hmac_md5(&*nt, &[&who])
+}
+
+fn negotiate() -> Vec<u8> {
+    let mut m = SIGNATURE.to_vec();
+    m.extend_from_slice(&1u32.to_le_bytes());
+    m.extend_from_slice(&FLAGS.to_le_bytes());
+    // No domain or workstation is announced.
+    m.extend_from_slice(&[0; 16]);
+    m.extend_from_slice(&OS_VERSION);
+    m
+}
+
+fn filetime() -> u64 {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    // 100 ns ticks since 1601.
+    (since.as_secs() + 11_644_473_600) * 10_000_000 + u64::from(since.subsec_nanos() / 100)
+}
+
+struct Parsed<'a> {
+    flags: u32,
+    server: [u8; 8],
+    info: &'a [u8],
+}
+fn parse_challenge(m: &[u8]) -> Result<Parsed<'_>> {
+    let bad = Error::Protocol("NTLM challenge");
+    if m.len() < 48 || &m[..8] != SIGNATURE || m[8..12] != 2u32.to_le_bytes() {
+        return Err(bad);
+    }
+    let u16_at = |i: usize| u16::from_le_bytes([m[i], m[i + 1]]);
+    let u32_at = |i: usize| u32::from_le_bytes([m[i], m[i + 1], m[i + 2], m[i + 3]]);
+    let flags = u32_at(20);
+    // OEM strings would need the client's code page.
+    if flags & UNICODE == 0 {
+        return Err(Error::Unsupported("an NTLM proxy without Unicode"));
+    }
+    let server = m[24..32]
+        .try_into()
+        .map_err(|_| Error::Protocol("NTLM challenge"))?;
+    let (len, offset) = (usize::from(u16_at(40)), u32_at(44) as usize);
+    let info = if flags & TARGET_INFO == 0 || len == 0 {
+        &[][..]
+    } else {
+        m.get(
+            offset
+                ..offset
+                    .checked_add(len)
+                    .ok_or(Error::Protocol("NTLM challenge"))?,
+        )
+        .ok_or(bad)?
+    };
+    Ok(Parsed {
+        flags,
+        server,
+        info,
+    })
+}
+
+/// The AV pairs, checked to end in MsvAvEOL.
+fn pairs(info: &[u8]) -> Result<Vec<(u16, &[u8])>> {
+    let mut out = Vec::new();
+    let mut rest = info;
+    loop {
+        let [a, b, c, d, tail @ ..] = rest else {
+            return Err(Error::Protocol("NTLM target info"));
+        };
+        let id = u16::from_le_bytes([*a, *b]);
+        let len = usize::from(u16::from_le_bytes([*c, *d]));
+        if id == AV_EOL {
+            return Ok(out);
+        }
+        let value = tail.get(..len).ok_or(Error::Protocol("NTLM target info"))?;
+        out.push((id, value));
+        rest = &tail[len..];
+    }
+}
+
+/// The AUTHENTICATE message, MS-NLMP sections 2.2.1.3 and 3.1.5.1.2.
+fn authenticate(c: &Client, challenge: &[u8], client: [u8; 8], now: u64) -> Result<Vec<u8>> {
+    let p = parse_challenge(challenge)?;
+    let mut pairs = pairs(p.info)?;
+    let stamp = pairs
+        .iter()
+        .find(|(id, _)| *id == AV_TIMESTAMP)
+        .map(|(_, v)| *v);
+    let time = match stamp {
+        Some(v) => v
+            .try_into()
+            .map_err(|_| Error::Protocol("NTLM timestamp"))?,
+        None => now.to_le_bytes(),
+    };
+    // With the server's time the client proves the whole exchange with a MIC.
+    let mic = stamp.is_some();
+    let flag_value;
+    if mic {
+        let old = pairs
+            .iter()
+            .position(|(id, _)| *id == AV_FLAGS)
+            .map(|i| pairs.remove(i).1);
+        let old = old
+            .and_then(|v| v.try_into().ok())
+            .map_or(0, u32::from_le_bytes);
+        flag_value = (old | 2).to_le_bytes();
+        pairs.push((AV_FLAGS, &flag_value[..]));
+    }
+    let mut info = Vec::new();
+    for (id, value) in &pairs {
+        info.extend_from_slice(&id.to_le_bytes());
+        info.extend_from_slice(&(value.len() as u16).to_le_bytes());
+        info.extend_from_slice(value);
+    }
+    info.extend_from_slice(&[0; 4]);
+
+    let mut blob = vec![1, 1, 0, 0, 0, 0, 0, 0];
+    blob.extend_from_slice(&time);
+    blob.extend_from_slice(&client);
+    blob.extend_from_slice(&[0; 4]);
+    blob.extend_from_slice(&info);
+    blob.extend_from_slice(&[0; 4]);
+    let proof = hmac_md5(&*c.key, &[&p.server, &blob]);
+    let mut nt = proof.to_vec();
+    nt.extend_from_slice(&blob);
+    let lm = if mic {
+        vec![0; 24]
+    } else {
+        // LMv2, which is NTLMv2's own. Never the LM hash.
+        let mut lm = hmac_md5(&*c.key, &[&p.server, &client]).to_vec();
+        lm.extend_from_slice(&client);
+        lm
+    };
+    let session = Zeroizing::new(hmac_md5(&*c.key, &[&proof]));
+
+    let flags = p.flags & FLAGS;
+    let payload: [&[u8]; 5] = [&c.domain, &c.user, &[], &lm, &nt];
+    let header = 88;
+    let total = header + payload.iter().map(|p| p.len()).sum::<usize>();
+    if total > usize::from(u16::MAX) {
+        return Err(Error::Protocol("NTLM challenge"));
+    }
+    let mut m = SIGNATURE.to_vec();
+    m.extend_from_slice(&3u32.to_le_bytes());
+    let mut offsets = [0usize; 5];
+    let mut at = header;
+    for (o, p) in offsets.iter_mut().zip(payload) {
+        *o = at;
+        at += p.len();
+    }
+    let field = |m: &mut Vec<u8>, i: usize| {
+        let len = payload[i].len() as u16;
+        m.extend_from_slice(&len.to_le_bytes());
+        m.extend_from_slice(&len.to_le_bytes());
+        m.extend_from_slice(&(offsets[i] as u32).to_le_bytes());
+    };
+    // LM, NT, domain, user, workstation, then no encrypted session key.
+    for i in [3, 4, 0, 1, 2] {
+        field(&mut m, i);
+    }
+    m.extend_from_slice(&[0, 0, 0, 0]);
+    m.extend_from_slice(&(total as u32).to_le_bytes());
+    m.extend_from_slice(&flags.to_le_bytes());
+    m.extend_from_slice(&OS_VERSION);
+    m.extend_from_slice(&[0; 16]);
+    for p in payload {
+        m.extend_from_slice(p);
+    }
+    if mic {
+        let code = hmac_md5(&*session, &[&c.negotiate, challenge, &m]);
+        m[72..88].copy_from_slice(&code);
+    }
+    Ok(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::md::hex;
+
+    fn unhex(s: &str) -> Vec<u8> {
+        let s: String = s.split_whitespace().collect();
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+    /// MS-NLMP section 4.2.4's CHALLENGE_MESSAGE.
+    fn spec_challenge() -> Vec<u8> {
+        unhex(
+            "4e544c4d53535000 02000000 0c000c00 38000000 33828ae2 0123456789abcdef
+             0000000000000000 24002400 44000000 06007017 0000000f
+             530065007200760065007200
+             02000c0044006f006d00610069006e00 01000c0053006500720076006500720000000000",
+        )
+    }
+    fn spec_client() -> Client {
+        Client::new(&Credentials::new("Domain\\User", "Password")).unwrap()
+    }
+
+    #[test]
+    fn ms_nlmp_4_2_4_ntlmv2() {
+        let c = spec_client();
+        assert_eq!(hex(&*c.key), "0c868a403bfd7a93a3001ef22ef02e3f");
+        let m = authenticate(&c, &spec_challenge(), [0xaa; 8], 0).unwrap();
+        let field = |at: usize| {
+            let len = usize::from(u16::from_le_bytes([m[at], m[at + 1]]));
+            let off = u32::from_le_bytes(m[at + 4..at + 8].try_into().unwrap()) as usize;
+            &m[off..off + len]
+        };
+        // LMv2 and NTProofStr, as section 4.2.4.2 gives them.
+        assert_eq!(
+            hex(field(12)),
+            "86c35097ac9cec102554764a57cccc19aaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(hex(&field(20)[..16]), "68cd0ab851e51c96aabc927bebef6a1c");
+        assert_eq!(field(28), &utf16("Domain")[..]);
+        assert_eq!(field(36), &utf16("User")[..]);
+        let proof = &field(20)[..16];
+        assert_eq!(
+            hex(&hmac_md5(&*c.key, &[proof])),
+            "8de40ccadbc14a82f15cb0ad0de95ca3",
+            "session base key"
+        );
+        assert_eq!(&m[72..88], &[0; 16], "no MIC without the server's time");
+        assert!(
+            !m.windows(16)
+                .any(|w| w == &Md4::digest(&utf16("Password"))[..])
+        );
+    }
+    #[test]
+    fn server_time_brings_a_mic_and_no_lm() {
+        let c = spec_client();
+        // The spec's challenge with MsvAvTimestamp added.
+        let mut ch = spec_challenge();
+        ch.truncate(ch.len() - 4);
+        ch.extend_from_slice(&unhex("0700 0800 0102030405060708 00000000"));
+        ch[40] += 12;
+        ch[42] += 12;
+        let m = authenticate(&c, &ch, [0xaa; 8], 0).unwrap();
+        let lm_off = u32::from_le_bytes(m[16..20].try_into().unwrap()) as usize;
+        assert_eq!(&m[lm_off..lm_off + 24], &[0; 24]);
+        assert_ne!(&m[72..88], &[0; 16]);
+        // The MIC covers all three messages with its own place zeroed.
+        let mut zeroed = m.clone();
+        zeroed[72..88].fill(0);
+        let nt_off = u32::from_le_bytes(m[24..28].try_into().unwrap()) as usize;
+        let proof = &m[nt_off..nt_off + 16];
+        let key = hmac_md5(&*c.key, &[proof]);
+        assert_eq!(hmac_md5(&key, &[&c.negotiate, &ch, &zeroed]), m[72..88]);
+        // The blob carries the server's time and MsvAvFlags with the MIC bit.
+        let blob = &m[nt_off + 16..];
+        assert_eq!(&blob[8..16], &unhex("0102030405060708")[..]);
+        assert!(blob.windows(8).any(|w| w == unhex("0600 0400 02000000")));
+    }
+    #[test]
+    fn broken_challenges_are_refused() {
+        let c = spec_client();
+        let ch = spec_challenge();
+        assert!(authenticate(&c, &ch[..47], [0; 8], 0).is_err());
+        let mut oem = ch.clone();
+        oem[20] &= !1;
+        assert!(matches!(
+            authenticate(&c, &oem, [0; 8], 0),
+            Err(Error::Unsupported(_))
+        ));
+        let mut long = ch.clone();
+        long[40] = 0xff;
+        assert!(authenticate(&c, &long, [0; 8], 0).is_err());
+        let mut no_eol = ch.clone();
+        no_eol.truncate(no_eol.len() - 4);
+        no_eol[40] -= 4;
+        no_eol[42] -= 4;
+        assert!(authenticate(&c, &no_eol, [0; 8], 0).is_err());
+    }
+    #[test]
+    fn negotiate_then_authenticate_once() {
+        let mut c = spec_client();
+        let first = c.step(None).unwrap().unwrap();
+        assert_eq!(&first[..12], b"NTLMSSP\0\x01\0\0\0");
+        assert_eq!(u32::from_le_bytes(first[12..16].try_into().unwrap()), FLAGS);
+        assert!(c.step(Some(&spec_challenge())).unwrap().is_some());
+        assert!(c.step(Some(&spec_challenge())).unwrap().is_none());
+    }
+}

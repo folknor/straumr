@@ -32,9 +32,12 @@ pub trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
 /// A single forward exchange. Credentials stay outside the origin request.
 pub trait ForwardProxy: Send {
-    fn authorization(&self) -> Option<&HeaderValue>;
+    /// The `Proxy-Authorization` value for a request with this method and
+    /// absolute-form target. Digest answers each request on its own.
+    fn authorization(&self, method: &str, uri: &str) -> Option<HeaderValue>;
     fn before_write(&mut self) -> Result<()>;
-    fn response(&mut self, status: StatusCode) -> Result<()>;
+    /// `challenges` are the response's `Proxy-Authenticate` values.
+    fn response(&mut self, status: StatusCode, challenges: &[&[u8]]) -> Result<()>;
 }
 pub struct Transport {
     pub forward: Option<Box<dyn ForwardProxy>>,
@@ -171,14 +174,7 @@ impl Target {
             Protocol::Http1 => &[b"http/1.1"],
             Protocol::Http2 => &[b"h2", b"http/1.1"],
         };
-        let tls = policy
-            .connect(
-                io,
-                self.host(),
-                offer,
-                &std::sync::atomic::AtomicBool::default(),
-            )
-            .await?;
+        let tls = policy.connect(io, self.host(), offer).await?;
         let protocol = match tls.protocol() {
             Some(b"h2") => Protocol::Http2,
             Some(b"http/1.1") | None => Protocol::Http1,

@@ -834,7 +834,7 @@ fn zero_length_and_mutated_resume_are_checked_before_dial() {
 fn forwarding_checks_credentials_only_while_writing_the_head() {
     struct Route(Arc<std::sync::atomic::AtomicBool>);
     impl ForwardProxy for Route {
-        fn authorization(&self) -> Option<&http::HeaderValue> {
+        fn authorization(&self, _: &str, _: &str) -> Option<http::HeaderValue> {
             None
         }
         fn before_write(&mut self) -> Result<()> {
@@ -844,7 +844,7 @@ fn forwarding_checks_credentials_only_while_writing_the_head() {
                 Ok(())
             }
         }
-        fn response(&mut self, _: StatusCode) -> Result<()> {
+        fn response(&mut self, _: StatusCode, _: &[&[u8]]) -> Result<()> {
             Ok(())
         }
     }

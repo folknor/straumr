@@ -13,10 +13,10 @@ default = ["client", "webpki-roots"]
 webpki-roots = ["straumr-tls/webpki-roots"]
 native-roots = ["straumr-tls/native-roots"]
 system-trust = ["straumr-tls/system-trust"]
-tokio = ["dep:tokio", "dep:tokio-util"]
+tokio = ["dep:tokio", "dep:tokio-util", "straumr-tls/tokio"]
 
 [dependencies]
-straumr-tls = { path = "../straumr-tls", version = "0.1.0", default-features = false, features = ["client"] }
+straumr-tls = { path = "../straumr-tls", version = "0.1.0", default-features = false, features = ["client", "futures-io"] }
 parse-net = "=0.7.0"
 async-io = "2"
 async-lock = "3"

@@ -1585,6 +1585,7 @@ dependencies = [
 name = "straumr-tls"
 version = "0.1.0"
 dependencies = [
+ "futures-io",
  "idna",
  "serde_json",
  "tokio",

@@ -115,8 +115,7 @@ fn drivers_untrusted_peer_gets_fatal_alert() {
         let peer = thread::spawn(move || {
             let io = limited(listener.accept().unwrap().0);
             let err = TlsStream::new(io, Connection::server(&cfg).unwrap())
-                .err()
-                .expect("untrusted handshake");
+                .expect_err("untrusted handshake");
             assert!(
                 matches!(
                     err.get_ref().and_then(|e| e.downcast_ref::<Error>()),
@@ -132,8 +131,7 @@ fn drivers_untrusted_peer_gets_fatal_alert() {
             .build();
         let io = limited(TcpStream::connect(addr).unwrap());
         let err = TlsStream::new(io, Connection::client(&client).unwrap())
-            .err()
-            .expect("empty trust store");
+            .expect_err("empty trust store");
         assert!(
             err.get_ref()
                 .and_then(|e| e.downcast_ref::<Error>())
@@ -329,8 +327,7 @@ fn drivers_refuse_plain_text() {
         limited(listener.accept().unwrap().0),
         Connection::server(&cfg).unwrap(),
     )
-    .err()
-    .unwrap();
+    .unwrap_err();
     assert_eq!(
         error.get_ref().and_then(|e| e.downcast_ref::<Error>()),
         Some(&Error::NotTls)

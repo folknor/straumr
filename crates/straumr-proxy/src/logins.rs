@@ -1,5 +1,5 @@
 //! Keeps a rejected password from being sent again until the account locks.
-use crate::{Credentials, Error, Proxy, Result, Scheme};
+use crate::{Credentials, Error, Proxy, Result, Scheme, digest::Session};
 use async_lock::{Mutex as Gate, MutexGuardArc};
 use std::{
     sync::{Arc, Mutex, MutexGuard},
@@ -25,6 +25,8 @@ struct Login {
     /// Attempts in a row that sent the password and learned nothing.
     doubts: u32,
     not_before: Option<Instant>,
+    /// The last Digest nonce the proxy handed out for this login.
+    digest: Option<Arc<Session>>,
 }
 struct Entry {
     login: Mutex<Login>,
@@ -66,6 +68,7 @@ impl Logins {
                 state: State::Unknown,
                 doubts: 0,
                 not_before: None,
+                digest: None,
             }),
             gate: Arc::default(),
         });
@@ -150,7 +153,19 @@ impl Permit {
         login.not_before = None;
     }
     pub fn refused(&self) {
-        self.entry.lock().state = State::Refused;
+        let mut login = self.entry.lock();
+        login.state = State::Refused;
+        login.digest = None;
+    }
+    /// The Digest nonce to answer with before the proxy asks.
+    pub fn session(&self) -> Option<Arc<Session>> {
+        self.entry.lock().digest.clone()
+    }
+    pub fn keep(&self, session: Arc<Session>) {
+        let mut login = self.entry.lock();
+        if login.state != State::Refused {
+            login.digest = Some(session);
+        }
     }
 }
 impl Drop for Permit {

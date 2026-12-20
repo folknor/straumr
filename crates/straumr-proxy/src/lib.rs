@@ -4,11 +4,14 @@
 mod auth;
 mod bypass;
 mod connector;
+mod digest;
 mod error;
 mod handshake;
 #[cfg(feature = "http")]
 mod http;
 mod logins;
+mod md;
+mod ntlm;
 mod pac;
 mod proxy;
 mod resolver;
@@ -25,6 +28,7 @@ pub use crate::error::{Error, Result};
 pub use crate::handshake::{Handshake, Limits, Progress, Step, drive};
 #[cfg(feature = "http")]
 pub use crate::http::HttpConnector;
+pub use crate::ntlm::Ntlm;
 #[cfg(feature = "pac")]
 pub use crate::pac::PacScript;
 pub use crate::pac::parse_pac_result;

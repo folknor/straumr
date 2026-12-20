@@ -75,8 +75,10 @@ impl Plan {
 }
 #[cfg_attr(not(feature = "http"), allow(dead_code))]
 pub(crate) struct Forward {
+    /// Sent with the request, unless a Digest nonce answers it instead.
     pub auth: Option<http::HeaderValue>,
     pub permit: Option<Permit>,
+    pub digest: Option<(Arc<crate::digest::Session>, crate::Credentials)>,
 }
 type Opened = (Tunnel, Option<Forward>);
 
@@ -86,7 +88,7 @@ struct Progress {
     contacted: AtomicBool,
     connected: AtomicBool,
     /// The proxy sent a byte, in TLS or after it.
-    answered: AtomicBool,
+    answered: Arc<AtomicBool>,
     /// The first refusal, while other addresses of the origin are tried.
     refusal: Mutex<Option<Error>>,
 }
@@ -290,16 +292,34 @@ impl ProxyConnector {
                             if proxy.headers.len() > 1 {
                                 return Err(Error::Invalid("duplicate proxy authorization"));
                             }
+                            let mut digest = None;
                             let (auth, permit) = match proxy.headers.first() {
                                 Some((_, header)) => (Some(header.clone()), None),
-                                None => (
-                                    proxy.basic_authorization()?,
-                                    self.shared.logins.admit(proxy).await?,
-                                ),
+                                None => {
+                                    let permit = self.shared.logins.admit(proxy).await?;
+                                    // Once the proxy has asked for Digest,
+                                    // the password is not sent as Basic.
+                                    digest = permit
+                                        .as_ref()
+                                        .and_then(Permit::session)
+                                        .zip(proxy.credentials.clone());
+                                    let basic = match digest {
+                                        Some(_) => None,
+                                        None => proxy.basic_authorization()?,
+                                    };
+                                    (basic, permit)
+                                }
                             };
                             seen.contacted.store(true, Relaxed);
                             let io = self.reach(proxy, reactor, keepalive, &seen).await?;
-                            Ok((io, Some(Forward { auth, permit })))
+                            Ok((
+                                io,
+                                Some(Forward {
+                                    auth,
+                                    permit,
+                                    digest,
+                                }),
+                            ))
                         } else {
                             self.attempt(proxy, &asked, reactor, keepalive, &seen)
                                 .await
@@ -390,6 +410,9 @@ impl ProxyConnector {
             left -= 1;
             let mut handshake =
                 Handshake::with(proxy, target, self.limits.clone(), self.provider.clone())?;
+            if let Some(session) = permit.as_ref().and_then(Permit::session) {
+                handshake.resume(session)?;
+            }
             let result = loop {
                 seen.contacted.store(true, Relaxed);
                 let mut tunnel = self.reach(proxy, reactor, keepalive, seen).await?;
@@ -401,6 +424,9 @@ impl ProxyConnector {
                 }
             };
             if let Some(permit) = &permit {
+                if let Some(session) = handshake.session() {
+                    permit.keep(session);
+                }
                 if handshake.accepted() {
                     permit.accepted();
                 }
@@ -435,7 +461,11 @@ impl ProxyConnector {
             return Ok(Tunnel(Inner::Tcp(socket)));
         }
         let offer: &[&[u8]] = &[b"http/1.1"];
-        let tls = self.proxy_tls.connect(socket, &host, offer, &seen.answered);
+        let socket = Heard {
+            socket,
+            heard: seen.answered.clone(),
+        };
+        let tls = self.proxy_tls.connect(socket, &host, offer);
         match tls.await {
             Ok(tls) => Ok(Tunnel(Inner::Tls(Box::new(tls)))),
             Err(source) => Err(Error::ProxyTls {
@@ -507,9 +537,46 @@ async fn negotiate(
     }
 }
 
+/// The socket to a proxy under TLS. It notes the first byte the proxy
+/// sends, handshake included, since only a proxy that never answered lets
+/// the next route be tried.
+struct Heard {
+    socket: Socket,
+    heard: Arc<AtomicBool>,
+}
+impl AsyncRead for Heard {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let n = std::task::ready!(Pin::new(&mut this.socket).poll_read(cx, buf))?;
+        if n > 0 {
+            this.heard.store(true, Relaxed);
+        }
+        Poll::Ready(Ok(n))
+    }
+}
+impl AsyncWrite for Heard {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().socket).poll_write(cx, buf)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().socket).poll_flush(cx)
+    }
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().socket).poll_close(cx)
+    }
+}
+
 enum Inner {
     Tcp(Socket),
-    Tls(Box<TlsStream<Socket>>),
+    Tls(Box<TlsStream<Heard>>),
 }
 /// An open stream to a target, direct or through a proxy. It implements the
 /// futures-io traits, and those of tokio with the `tokio` feature.
@@ -527,7 +594,10 @@ impl Tunnel {
             Inner::Tls(tls) => {
                 let (socket, conn, rest) = tls.into_parts()?;
                 Blocking::Tls {
-                    stream: Box::new(straumr_tls::TlsStream::new(socket.into_std()?, conn)?),
+                    stream: Box::new(straumr_tls::TlsStream::new(
+                        socket.socket.into_std()?,
+                        conn,
+                    )?),
                     rest: io::Cursor::new(rest),
                 }
             }

@@ -231,7 +231,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
             // The reverse direction tests signing for a peer requesting it.
             if !server && scheme == "rsa_pkcs1_sha512" {
                 use straumr_tls::tls::{AlertDescription, Error};
-                let err = handshake.err().expect("client offered a prohibited scheme");
+                let err = handshake.expect_err("client offered a prohibited scheme");
                 assert!(matches!(
                     err.get_ref().and_then(|e| e.downcast_ref::<Error>()),
                     Some(Error::AlertReceived(AlertDescription::HandshakeFailure))
@@ -239,7 +239,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
                 continue;
             }
             if case == Case::Strict {
-                let e = handshake.err().expect("missing EMS");
+                let e = handshake.expect_err("missing EMS");
                 let cause = e.get_ref().and_then(|e| e.downcast_ref::<Error>());
                 assert!(
                     matches!(cause, Some(Error::ExtendedMasterSecretRequired)),
