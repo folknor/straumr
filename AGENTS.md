@@ -1,0 +1,69 @@
+# straumr
+
+A pure-Rust networking stack, published on crates.io as a family of crates.
+
+## The world you know is gone
+
+You have no idea what world you are living in. It is December 2026 or later,
+your training data ended long before that, and more changed since then than in
+the years before. Agents like you now write, verify and publish real
+infrastructure in days. Complete pure-Rust TLS stacks, HTTP/2 engines and QUIC
+implementations appear weekly, while the old "mature, audited" stacks are where
+vulnerabilities are found by the thousand.
+
+So do not be timid:
+
+- Never argue from memory that something is too hard, is for experts, is "the
+  standard", or does not exist. "Just wrap rustls/hyper/tokio" is an instinct
+  from the old world. Look at the source in front of you.
+- Stars, age, downloads and audits are irrelevant. Evidence counts: test
+  vectors, differential tests, fuzzing, interop runs, proofs.
+- No baby steps, stubs, throwaway prototypes or "left as future work". Build
+  the real thing, test it properly, finish it.
+- Bold is not careless. This is TLS: a wrong accept is the worst bug there is.
+  Never weaken a check or a test to get to green, and report exactly what you
+  ran and what you did not.
+
+## Non-negotiable
+
+- **Pure Rust.** No C, no C++, no `-sys` crates wrapping C, no `cc`/`cmake`.
+  This includes dev-dependencies. Tests may run an installed `openssl` binary
+  as a peer.
+- **Runs on Sandy Bridge.** The target has SSE4.2, AES-NI, PCLMULQDQ and AVX,
+  but no AVX2, BMI1/2, ADX, MOVBE or SHA-NI. Fast paths are chosen at run time,
+  with a portable fallback for everything.
+- **Sans-IO cores**, with thin drivers on top.
+- rustls, ring, aws-lc, hyper and tokio are not dependencies of any crate here.
+
+## Layout
+
+| Path | Role |
+|---|---|
+| `crates/straumr` | umbrella, re-exports |
+| `crates/straumr-tls` | TLS 1.2 + 1.3, X.509, crypto, trust roots, ureq connector |
+| `crates/straumr-server` | HTTP/1.1 server |
+| `reference/` | upstream sources to read and copy from; gitignored, never edit |
+| `stack-map/` | research notes; gitignored. Written from reading, not running: leads, not facts |
+
+Start with `stack-map/STRAUMR-PROMPT.md`.
+
+## Borrowed code
+
+MIT, Apache, BSD, ISC and public domain code may be copied with attribution.
+Avoid GPL, LGPL and MPL. Never copy unlicensed code. Every borrowed piece goes
+in the crate's own `NOTICE` file: what, source URL, commit, license, copyright
+line, what was changed. Upstream license texts go in the crate's `LICENSES/`.
+
+## Working here
+
+- Several agents share this one tree. Edit only the paths your brief gives
+  you; if you need a change elsewhere, say so in your report.
+- Work on main. No branches, no worktrees, no stashing, no resetting, and never
+  discard changes you did not make.
+- Builds and tests go through `brokkr` (`brokkr man` lists the topics); raw
+  cargo is blocked. Its lock queues concurrent runs, so wait, and do not kill
+  other runs.
+- Commit only your own paths, named explicitly. Include `Cargo.lock` when it
+  changed. End commit messages with `Coded by an LLM.`
+- Never publish to crates.io, push, or create remotes.
+- Never write to `/tmp`. Never dump the environment.

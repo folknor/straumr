@@ -1,0 +1,16 @@
+[package]
+name = "straumr"
+description = "A pure-Rust networking stack: TLS and HTTP with sans-IO cores."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["tls", "server"]
+tls = ["dep:straumr-tls"]
+server = ["dep:straumr-server"]
+
+[dependencies]
+straumr-tls = { version = "0.1.0", path = "../straumr-tls", optional = true }
+straumr-server = { version = "0.1.0", path = "../straumr-server", optional = true }
