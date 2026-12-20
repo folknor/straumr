@@ -1,0 +1,415 @@
+//! Proxies, routes and the targets they are chosen for.
+use crate::{Error, Result};
+use std::{fmt, net::IpAddr, str::FromStr};
+use url::{Host, Url};
+
+/// The protocol a proxy speaks, and who resolves the name of the origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Scheme {
+    Http,
+    /// HTTP over TLS to the proxy.
+    Https,
+    /// The origin is resolved here and only its IPv4 address is sent.
+    Socks4,
+    /// The proxy resolves the origin.
+    Socks4a,
+    /// The origin is resolved here.
+    Socks5,
+    /// The proxy resolves the origin.
+    Socks5h,
+}
+impl Scheme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+            Self::Socks4 => "socks4",
+            Self::Socks4a => "socks4a",
+            Self::Socks5 => "socks5",
+            Self::Socks5h => "socks5h",
+        }
+    }
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Http => 80,
+            Self::Https => 443,
+            _ => 1080,
+        }
+    }
+    pub fn is_socks(self) -> bool {
+        !matches!(self, Self::Http | Self::Https)
+    }
+    /// Whether the origin is resolved on this machine, as curl reads the URL.
+    pub fn resolves_locally(self) -> bool {
+        matches!(self, Self::Socks4 | Self::Socks5)
+    }
+    fn parse(text: &str) -> Option<Self> {
+        [
+            Self::Http,
+            Self::Https,
+            Self::Socks4,
+            Self::Socks4a,
+            Self::Socks5,
+            Self::Socks5h,
+        ]
+        .into_iter()
+        .find(|s| s.as_str().eq_ignore_ascii_case(text))
+    }
+}
+
+/// A user name and password as raw bytes. Debug shows neither.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Credentials {
+    pub(crate) user: Vec<u8>,
+    pub(crate) password: Vec<u8>,
+}
+impl Credentials {
+    /// A Windows account is written `DOMAIN\user` or `user@REALM`.
+    pub fn new(user: impl Into<Vec<u8>>, password: impl Into<Vec<u8>>) -> Self {
+        Self {
+            user: user.into(),
+            password: password.into(),
+        }
+    }
+}
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Credentials(***)")
+    }
+}
+
+/// Where a proxy is and how to log in to it. Display is `scheme://host:port`
+/// and never holds credentials or header values. Neither does Debug.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Proxy {
+    pub(crate) scheme: Scheme,
+    pub(crate) host: Host<String>,
+    pub(crate) port: u16,
+    pub(crate) credentials: Option<Credentials>,
+    pub(crate) headers: Vec<(http::HeaderName, http::HeaderValue)>,
+}
+impl Proxy {
+    pub fn new(scheme: Scheme, host: &str, port: u16) -> Result<Self> {
+        if port == 0 {
+            return Err(Error::Invalid("proxy port"));
+        }
+        Ok(Self {
+            scheme,
+            host: parse_host(host).ok_or(Error::Invalid("proxy host"))?,
+            port,
+            credentials: None,
+            headers: Vec::new(),
+        })
+    }
+    /// Reads `[scheme://][user[:password]@]host[:port]`. The scheme defaults
+    /// to http. Credentials are percent-decoded. A path is ignored for HTTP
+    /// proxies, as curl does, and refused for SOCKS, where it names a socket.
+    pub fn parse(text: &str) -> Result<Self> {
+        let text = text.trim();
+        let (scheme, rest) = match text.split_once("://") {
+            Some((s, rest)) => (
+                Scheme::parse(s).ok_or(Error::Invalid("proxy scheme"))?,
+                rest,
+            ),
+            None => (Scheme::Http, text),
+        };
+        let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+        if scheme.is_socks() && !matches!(path, "" | "/") {
+            return Err(Error::Unsupported("a SOCKS proxy with a path"));
+        }
+        let (login, host_port) = match authority.rsplit_once('@') {
+            Some((login, host)) => (Some(login), host),
+            None => (None, authority),
+        };
+        let (host, port) = split_port(host_port).ok_or(Error::Invalid("proxy port"))?;
+        let mut proxy = Self::new(scheme, host, port.unwrap_or(scheme.default_port()))?;
+        if let Some(login) = login.filter(|s| !s.is_empty()) {
+            let (user, password) = login.split_once(':').unwrap_or((login, ""));
+            let decode = |s: &str| -> Vec<u8> { percent_encoding::percent_decode_str(s).collect() };
+            proxy.credentials = Some(Credentials::new(decode(user), decode(password)));
+        }
+        Ok(proxy)
+    }
+    pub fn with_credentials(mut self, credentials: Credentials) -> Self {
+        self.credentials = Some(credentials);
+        self
+    }
+    /// A header for the CONNECT request. It is never sent into the tunnel.
+    /// A `Proxy-Authorization` given here replaces Basic credentials.
+    pub fn with_header(mut self, name: &str, value: impl AsRef<[u8]>) -> Result<Self> {
+        let name = http::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| Error::Invalid("proxy header"))?;
+        if [
+            http::header::HOST,
+            http::header::CONTENT_LENGTH,
+            http::header::TRANSFER_ENCODING,
+        ]
+        .contains(&name)
+        {
+            return Err(Error::Invalid("proxy header"));
+        }
+        let mut value = http::HeaderValue::from_bytes(value.as_ref())
+            .map_err(|_| Error::Invalid("proxy header"))?;
+        value.set_sensitive(true);
+        self.headers.push((name, value));
+        Ok(self)
+    }
+    pub fn scheme(&self) -> Scheme {
+        self.scheme
+    }
+    /// The host without brackets.
+    pub fn host(&self) -> String {
+        bare(&self.host)
+    }
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+    pub fn has_credentials(&self) -> bool {
+        self.credentials.is_some()
+    }
+    /// The `Proxy-Authorization: Basic` value of these credentials, for a
+    /// client that sends absolute-form requests to the proxy itself.
+    pub fn basic_authorization(&self) -> Result<Option<http::HeaderValue>> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let Some(c) = &self.credentials else {
+            return Ok(None);
+        };
+        // RFC 7617 cannot express these, so the proxy would read another login.
+        if c.user.contains(&b':') || c.user.iter().chain(&c.password).any(u8::is_ascii_control) {
+            return Err(Error::Invalid("Basic credentials"));
+        }
+        let mut pair = c.user.clone();
+        pair.push(b':');
+        pair.extend_from_slice(&c.password);
+        let mut value = http::HeaderValue::from_str(&format!("Basic {}", STANDARD.encode(pair)))
+            .map_err(|_| Error::Invalid("Basic credentials"))?;
+        value.set_sensitive(true);
+        Ok(Some(value))
+    }
+}
+impl FromStr for Proxy {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse(s)
+    }
+}
+impl fmt::Display for Proxy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}://{}:{}", self.scheme.as_str(), self.host, self.port)
+    }
+}
+impl fmt::Debug for Proxy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Proxy({self}")?;
+        if self.credentials.is_some() {
+            f.write_str(", credentials ***")?;
+        }
+        f.write_str(")")
+    }
+}
+
+/// One way to reach a target. A lookup returns them in the order to try.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    Direct,
+    Proxy(Proxy),
+}
+
+/// What a route is chosen for: a scheme, a host and a port.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Target {
+    pub(crate) scheme: String,
+    pub(crate) host: Host<String>,
+    pub(crate) port: u16,
+    pub(crate) path: String,
+}
+impl Target {
+    /// A target with no URL, such as `("imap", "mail.example", 143)`.
+    pub fn new(scheme: &str, host: &str, port: u16) -> Result<Self> {
+        if scheme.is_empty() || !scheme.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(Error::Invalid("target scheme"));
+        }
+        if port == 0 {
+            return Err(Error::Invalid("target port"));
+        }
+        Ok(Self {
+            scheme: scheme.to_ascii_lowercase(),
+            host: parse_host(host).ok_or(Error::Invalid("target host"))?,
+            port,
+            path: "/".into(),
+        })
+    }
+    pub fn from_url(url: &Url) -> Result<Self> {
+        let mut target = Self::new(
+            url.scheme(),
+            url.host_str().ok_or(Error::Invalid("target host"))?,
+            url.port_or_known_default()
+                .ok_or(Error::Invalid("target port"))?,
+        )?;
+        target.path = url.path().into();
+        Ok(target)
+    }
+    pub fn parse(url: &str) -> Result<Self> {
+        Self::from_url(&Url::parse(url).map_err(|_| Error::Invalid("target URL"))?)
+    }
+    pub fn scheme(&self) -> &str {
+        &self.scheme
+    }
+    /// The host without brackets.
+    pub fn host(&self) -> String {
+        bare(&self.host)
+    }
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+    pub(crate) fn ip(&self) -> Option<IpAddr> {
+        ip(&self.host)
+    }
+    /// What a PAC script may see. Never userinfo, a query or a fragment, and
+    /// only the origin of a secure URL.
+    #[cfg_attr(
+        not(any(windows, target_os = "macos", feature = "pac")),
+        allow(dead_code)
+    )]
+    pub(crate) fn pac_url(&self) -> String {
+        let (path, default) = match self.scheme.as_str() {
+            "http" | "ws" => (self.path.as_str(), 80),
+            "https" | "wss" => ("/", 443),
+            _ => ("/", 0),
+        };
+        if self.port == default {
+            format!("{}://{}{path}", self.scheme, self.host)
+        } else {
+            format!("{}://{}:{}{path}", self.scheme, self.host, self.port)
+        }
+    }
+}
+impl fmt::Debug for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Target({}://{}:{})", self.scheme, self.host, self.port)
+    }
+}
+
+pub(crate) fn ip(host: &Host<String>) -> Option<IpAddr> {
+    match host {
+        Host::Ipv4(v4) => Some(IpAddr::V4(*v4)),
+        // ::ffff:10.0.0.1 is the same peer as 10.0.0.1.
+        Host::Ipv6(v6) => Some(IpAddr::V6(*v6).to_canonical()),
+        Host::Domain(_) => None,
+    }
+}
+pub(crate) fn bare(host: &Host<String>) -> String {
+    match host {
+        Host::Domain(d) => d.clone(),
+        Host::Ipv4(v4) => v4.to_string(),
+        Host::Ipv6(v6) => v6.to_string(),
+    }
+}
+/// A bare or bracketed host. IDNA and IPv4 shorthand are normalized, so
+/// nothing that could split a request line or a SOCKS field gets through.
+pub(crate) fn parse_host(text: &str) -> Option<Host<String>> {
+    if let Ok(v6) = text.parse::<std::net::Ipv6Addr>() {
+        return Some(Host::Ipv6(v6));
+    }
+    match Host::parse(text).ok()? {
+        Host::Domain(d) if d.trim_end_matches('.').is_empty() || d.len() > 255 => None,
+        host => Some(host),
+    }
+}
+/// `host`, `host:port`, `[v6]`, `[v6]:port` or a bare IPv6 address.
+pub(crate) fn split_port(text: &str) -> Option<(&str, Option<u16>)> {
+    if text.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Some((text, None));
+    }
+    let after_bracket = text.rfind(']').map_or(0, |i| i + 1);
+    match text[after_bracket..].rfind(':') {
+        None => Some((text, None)),
+        Some(i) => {
+            let (host, port) = text.split_at(after_bracket + i);
+            let port = &port[1..];
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some((host, Some(port.parse().ok().filter(|p| *p != 0)?)))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_urls() {
+        for (text, shown) in [
+            ("proxy.corp", "http://proxy.corp:80"),
+            ("proxy.corp:3128/ignored", "http://proxy.corp:3128"),
+            ("HTTPS://Proxy.Corp", "https://proxy.corp:443"),
+            ("socks5h://[::1]", "socks5h://[::1]:1080"),
+            ("::1", "http://[::1]:80"),
+            ("[::1]:8080", "http://[::1]:8080"),
+            ("socks4a://u@10.1", "socks4a://10.0.0.1:1080"),
+        ] {
+            assert_eq!(Proxy::parse(text).unwrap().to_string(), shown);
+        }
+        for bad in [
+            "",
+            "http://",
+            "ftp://p",
+            "http://p:0",
+            "http://p:",
+            "http://p:65536",
+            "http://p:+80",
+            "http://p q",
+            "http://p\r\nx",
+            "socks5://host/run/socket",
+            "http://.",
+        ] {
+            assert!(Proxy::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+    #[test]
+    fn credentials_decode_and_stay_hidden() {
+        let p = Proxy::parse("http://d%5Cuser:p%40s%C3%B8%25@proxy:3128").unwrap();
+        assert_eq!(
+            p.credentials,
+            Some(Credentials::new("d\\user", "p@s\u{f8}%"))
+        );
+        let p = p.with_header("X-Token", "hunter2").unwrap();
+        for shown in [
+            format!("{p}"),
+            format!("{p:?}"),
+            format!("{:?}", p.credentials),
+        ] {
+            for secret in ["user", "p@s", "hunter2"] {
+                assert!(!shown.contains(secret));
+            }
+        }
+        assert!(p.clone().with_header("a b", "x").is_err());
+        assert!(p.clone().with_header("a", "x\r\ny").is_err());
+        assert!(p.with_header("Host", "x").is_err());
+        let p = Proxy::parse("http://Aladdin:open%20sesame@p").unwrap();
+        let basic = p.basic_authorization().unwrap().unwrap();
+        assert_eq!(basic, "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==");
+        assert!(!format!("{basic:?}").contains("QWxh"));
+        let colon = Proxy::parse("http://a%3Ab:c@p").unwrap();
+        assert!(colon.basic_authorization().is_err());
+    }
+    #[test]
+    fn scripts_see_no_secrets() {
+        let see = |u| Target::parse(u).unwrap().pac_url();
+        assert_eq!(see("https://u:p@h.x/secret?token=1"), "https://h.x/");
+        assert_eq!(
+            see("http://u:p@h.x:81/path?token=1#f"),
+            "http://h.x:81/path"
+        );
+        assert_eq!(see("wss://[::1]/x"), "wss://[::1]/");
+        assert_eq!(
+            Target::new("imap", "mail.x", 143).unwrap().pac_url(),
+            "imap://mail.x:143/"
+        );
+        assert!(Target::new("imap", "a\r\nb", 143).is_err());
+        assert!(Target::new("imap", "a\0b", 143).is_err());
+    }
+}

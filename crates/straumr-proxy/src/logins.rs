@@ -1,0 +1,235 @@
+//! Keeps a rejected password from being sent again until the account locks.
+use crate::{Credentials, Error, Proxy, Result, Scheme};
+use async_lock::{Mutex as Gate, MutexGuardArc};
+use std::{
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+
+#[derive(PartialEq, Eq)]
+struct Key {
+    scheme: Scheme,
+    host: url::Host<String>,
+    port: u16,
+    login: Credentials,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// Never seen to work. Attempts go one at a time.
+    Unknown,
+    Proven,
+    Refused,
+}
+struct Login {
+    state: State,
+    /// Attempts in a row that sent the password and learned nothing.
+    doubts: u32,
+    not_before: Option<Instant>,
+}
+struct Entry {
+    login: Mutex<Login>,
+    gate: Arc<Gate<()>>,
+}
+impl Entry {
+    fn lock(&self) -> MutexGuard<'_, Login> {
+        self.login.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+const MAX: usize = 64;
+
+#[derive(Default)]
+pub(crate) struct Logins(Mutex<Vec<(Key, Arc<Entry>)>>);
+impl Logins {
+    fn entry(&self, proxy: &Proxy) -> Option<Arc<Entry>> {
+        let key = Key {
+            scheme: proxy.scheme,
+            host: proxy.host.clone(),
+            port: proxy.port,
+            login: proxy.credentials.clone()?,
+        };
+        let mut list = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, entry)) = list.iter().find(|(k, _)| *k == key) {
+            return Some(entry.clone());
+        }
+        if list.len() >= MAX {
+            // Never a refusal, or one that an attempt is using. How many
+            // there can be of those is up to the application.
+            list.retain(|(_, e)| {
+                let login = e.lock();
+                login.state == State::Refused
+                    || login.not_before.is_some()
+                    || Arc::strong_count(e) > 1
+            });
+        }
+        let entry = Arc::new(Entry {
+            login: Mutex::new(Login {
+                state: State::Unknown,
+                doubts: 0,
+                not_before: None,
+            }),
+            gate: Arc::default(),
+        });
+        list.push((key, entry.clone()));
+        Some(entry)
+    }
+    pub fn refused(&self, proxy: &Proxy) -> bool {
+        self.entry(proxy)
+            .is_some_and(|e| e.lock().state == State::Refused)
+    }
+    /// An attempt that began before this keeps its old entry, so a refusal it
+    /// still receives cannot undo the clearing.
+    pub fn clear(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    /// Wait for permission to send the credentials of a proxy. None when it
+    /// has no credentials.
+    pub async fn admit(&self, proxy: &Proxy) -> Result<Option<Permit>> {
+        let Some(entry) = self.entry(proxy) else {
+            return Ok(None);
+        };
+        let open = |gate| {
+            let login = entry.lock();
+            match login.state {
+                State::Refused => Err(Error::AuthenticationRejected),
+                _ => Ok((
+                    login.state,
+                    login.not_before,
+                    Permit {
+                        entry: entry.clone(),
+                        _gate: gate,
+                        pending: false,
+                    },
+                )),
+            }
+        };
+        let (state, not_before, permit) = open(None)?;
+        if state == State::Proven && not_before.is_none() {
+            return Ok(Some(permit));
+        }
+        drop(permit);
+        let gate = entry.gate.lock_arc().await;
+        let (_, not_before, permit) = open(Some(gate))?;
+        if let Some(at) = not_before {
+            async_io::Timer::at(at).await;
+        }
+        Ok(Some(permit))
+    }
+}
+
+/// Held for one route attempt. Dropping it while the proxy owes an answer to
+/// the password makes the next attempt wait longer.
+pub(crate) struct Permit {
+    entry: Arc<Entry>,
+    _gate: Option<MutexGuardArc<()>>,
+    /// The password was sent and nothing has come back yet.
+    pub pending: bool,
+}
+impl Permit {
+    /// Asked right before the password goes out, as another attempt may have
+    /// been refused since this one was admitted.
+    pub fn check(&self) -> Result<()> {
+        match self.entry.lock().state {
+            State::Refused => Err(Error::AuthenticationRejected),
+            _ => Ok(()),
+        }
+    }
+    pub fn accepted(&self) {
+        let mut login = self.entry.lock();
+        if login.state == State::Unknown {
+            login.state = State::Proven;
+        }
+        login.doubts = 0;
+        login.not_before = None;
+    }
+    pub fn refused(&self) {
+        self.entry.lock().state = State::Refused;
+    }
+}
+impl Drop for Permit {
+    fn drop(&mut self) {
+        if self.pending {
+            let mut login = self.entry.lock();
+            login.doubts += 1;
+            let wait = Duration::from_secs(1 << login.doubts.min(6));
+            login.not_before = Some(Instant::now() + wait);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_lite::future::{block_on, poll_once};
+
+    #[test]
+    fn one_unknown_password_at_a_time() {
+        let logins = Logins::default();
+        let proxy = Proxy::parse("http://u:p@p:1").unwrap();
+        let other = Proxy::parse("http://u:q@p:1").unwrap();
+        block_on(async {
+            assert!(
+                logins
+                    .admit(&Proxy::parse("p").unwrap())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let first = logins.admit(&proxy).await.unwrap().unwrap();
+            let mut second = Box::pin(logins.admit(&proxy));
+            assert!(poll_once(&mut second).await.is_none());
+            // Another password is another matter.
+            assert!(logins.admit(&other).await.unwrap().is_some());
+            first.refused();
+            drop(first);
+            assert!(matches!(second.await, Err(Error::AuthenticationRejected)));
+            assert!(logins.refused(&proxy) && !logins.refused(&other));
+
+            logins.clear();
+            let before = logins.admit(&proxy).await.unwrap().unwrap();
+            logins.clear();
+            before.refused();
+            assert!(!logins.refused(&proxy), "the refusal came too late");
+
+            let a = logins.admit(&proxy).await.unwrap().unwrap();
+            a.accepted();
+            let b = logins.admit(&proxy).await.unwrap().unwrap();
+            let c = logins.admit(&proxy).await.unwrap().unwrap();
+            b.refused();
+            assert!(c.check().is_err(), "refused between admission and sending");
+            drop((b, c));
+            assert!(logins.refused(&proxy));
+        });
+    }
+    #[test]
+    fn silence_after_a_password_slows_the_next() {
+        let logins = Logins::default();
+        let proxy = Proxy::parse("http://u:p@p:1").unwrap();
+        block_on(async {
+            let mut permit = logins.admit(&proxy).await.unwrap().unwrap();
+            permit.pending = true;
+            drop(permit);
+            let mut next = Box::pin(logins.admit(&proxy));
+            assert!(poll_once(&mut next).await.is_none());
+        });
+    }
+    #[test]
+    fn refusals_and_attempts_survive_a_full_table() {
+        let logins = Logins::default();
+        let proxy = |i| Proxy::parse(&format!("http://u:p{i}@p:1")).unwrap();
+        block_on(async {
+            let held = logins.admit(&proxy(1000)).await.unwrap().unwrap();
+            for i in 0..2 * MAX {
+                logins.admit(&proxy(i)).await.unwrap().unwrap().refused();
+            }
+            for i in 1..2 * MAX {
+                logins.admit(&proxy(i + 2000)).await.unwrap();
+            }
+            assert!((0..2 * MAX).all(|i| logins.refused(&proxy(i))));
+            let same = proxy(1000);
+            let mut again = Box::pin(logins.admit(&same));
+            assert!(poll_once(&mut again).await.is_none());
+            drop(held);
+            assert!(again.await.is_ok());
+        });
+    }
+}

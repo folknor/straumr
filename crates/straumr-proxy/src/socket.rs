@@ -1,0 +1,218 @@
+//! Dialling, and the one socket type over both reactors.
+use crate::{Error, Result};
+use futures_lite::{AsyncRead, AsyncWrite, FutureExt};
+use std::{
+    future::Future,
+    io,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
+
+/// Which reactor sockets belong to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Reactor {
+    #[default]
+    AsyncIo,
+    #[cfg(feature = "tokio")]
+    Tokio,
+}
+#[derive(Debug)]
+pub(crate) enum Socket {
+    AsyncIo(async_net::TcpStream),
+    #[cfg(feature = "tokio")]
+    Tokio(tokio_util::compat::Compat<tokio::net::TcpStream>),
+}
+macro_rules! each {
+    ($socket:expr, $s:ident => $do:expr) => {
+        match $socket.get_mut() {
+            Socket::AsyncIo($s) => $do,
+            #[cfg(feature = "tokio")]
+            Socket::Tokio($s) => $do,
+        }
+    };
+}
+impl AsyncRead for Socket {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        each!(self, s => Pin::new(s).poll_read(cx, buf))
+    }
+}
+impl AsyncWrite for Socket {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        each!(self, s => Pin::new(s).poll_write(cx, buf))
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        each!(self, s => Pin::new(s).poll_flush(cx))
+    }
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        each!(self, s => Pin::new(s).poll_close(cx))
+    }
+}
+impl Socket {
+    /// Take the socket off its reactor.
+    pub fn into_std(self) -> io::Result<std::net::TcpStream> {
+        match self {
+            Self::AsyncIo(s) => {
+                let shared: std::sync::Arc<async_io::Async<std::net::TcpStream>> = s.into();
+                let socket = std::sync::Arc::try_unwrap(shared)
+                    .map_err(|_| io::Error::other("the socket is shared"))?
+                    .into_inner()?;
+                socket.set_nonblocking(false)?;
+                Ok(socket)
+            }
+            #[cfg(feature = "tokio")]
+            Self::Tokio(s) => {
+                let socket = s.into_inner().into_std()?;
+                socket.set_nonblocking(false)?;
+                Ok(socket)
+            }
+        }
+    }
+}
+
+async fn connect(
+    addr: SocketAddr,
+    reactor: Reactor,
+    keepalive: Option<Duration>,
+) -> io::Result<Socket> {
+    let tune = |s: socket2::SockRef<'_>| -> io::Result<()> {
+        s.set_tcp_nodelay(true)?;
+        if let Some(time) = keepalive {
+            s.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(time))?;
+        }
+        Ok(())
+    };
+    Ok(match reactor {
+        Reactor::AsyncIo => {
+            let s = async_net::TcpStream::connect(addr).await?;
+            tune((&s).into())?;
+            Socket::AsyncIo(s)
+        }
+        #[cfg(feature = "tokio")]
+        Reactor::Tokio => {
+            use tokio_util::compat::TokioAsyncReadCompatExt;
+            let s = tokio::net::TcpStream::connect(addr).await?;
+            tune((&s).into())?;
+            Socket::Tokio(s.compat())
+        }
+    })
+}
+
+pub(crate) async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    let list = match host.parse::<IpAddr>() {
+        Ok(ip) => vec![SocketAddr::new(ip, port)],
+        Err(_) => async_net::resolve((host, port))
+            .await
+            .map_err(Error::Dial)?,
+    };
+    if list.is_empty() {
+        return Err(Error::Dial(io::ErrorKind::NotFound.into()));
+    }
+    Ok(list)
+}
+/// Alternate the address families, starting with that of the first.
+fn interleave(list: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let v6 = list.first().is_some_and(SocketAddr::is_ipv6);
+    let (a, b): (Vec<_>, Vec<_>) = list.into_iter().partition(|a| a.is_ipv6() == v6);
+    let (mut a, mut b) = (a.into_iter(), b.into_iter());
+    let mut out = Vec::new();
+    loop {
+        let pair = (a.next(), b.next());
+        if pair == (None, None) {
+            return out;
+        }
+        out.extend(pair.0);
+        out.extend(pair.1);
+    }
+}
+/// The first address to accept wins. Another attempt joins whenever one fails
+/// or 250 ms pass, as in RFC 8305.
+pub(crate) async fn dial(
+    list: Vec<SocketAddr>,
+    reactor: Reactor,
+    keepalive: Option<Duration>,
+) -> Result<Socket> {
+    type Attempt = Pin<Box<dyn Future<Output = io::Result<Socket>> + Send>>;
+    let mut waiting = interleave(list).into_iter();
+    let mut running: Vec<Attempt> = Vec::new();
+    let mut timer = async_io::Timer::never();
+    let mut next = true;
+    let mut last = io::Error::from(io::ErrorKind::NotFound);
+    std::future::poll_fn(|cx| {
+        loop {
+            let mut i = 0;
+            while i < running.len() {
+                match running[i].poll(cx) {
+                    Poll::Ready(Ok(socket)) => return Poll::Ready(Ok(socket)),
+                    Poll::Ready(Err(e)) => {
+                        last = e;
+                        next = true;
+                        drop(running.swap_remove(i));
+                    }
+                    Poll::Pending => i += 1,
+                }
+            }
+            if !next && timer.poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            next = false;
+            timer = async_io::Timer::never();
+            if let Some(addr) = waiting.next() {
+                running.push(Box::pin(connect(addr, reactor, keepalive)));
+                timer = async_io::Timer::after(Duration::from_millis(250));
+            } else if running.is_empty() {
+                let e = std::mem::replace(&mut last, io::ErrorKind::NotFound.into());
+                return Poll::Ready(Err(Error::Dial(e)));
+            }
+        }
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{net::TcpListener, time::Instant};
+    #[test]
+    fn a_dead_address_gives_way() {
+        let live = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let live = live.local_addr().unwrap();
+        futures_lite::future::block_on(async {
+            let start = Instant::now();
+            let s = dial(vec![dead, live], Reactor::AsyncIo, None)
+                .await
+                .unwrap();
+            assert_eq!(s.into_std().unwrap().peer_addr().unwrap(), live);
+            assert!(start.elapsed() < Duration::from_secs(5));
+            for list in [vec![dead], vec![]] {
+                assert!(matches!(
+                    dial(list, Reactor::AsyncIo, None).await,
+                    Err(Error::Dial(_))
+                ));
+            }
+        });
+        let a = |s: &str| s.parse().unwrap();
+        assert_eq!(
+            interleave(vec![
+                a("[::1]:1"),
+                a("[::2]:1"),
+                a("1.1.1.1:1"),
+                a("[::3]:1")
+            ]),
+            [a("[::1]:1"), a("1.1.1.1:1"), a("[::2]:1"), a("[::3]:1")]
+        );
+    }
+}

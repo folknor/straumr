@@ -1,0 +1,38 @@
+#![doc = include_str!("../README.md")]
+#![deny(unsafe_code)]
+
+mod auth;
+mod bypass;
+mod connector;
+mod error;
+mod handshake;
+#[cfg(feature = "http")]
+mod http;
+mod logins;
+mod pac;
+mod proxy;
+mod resolver;
+mod socket;
+#[cfg(windows)]
+mod sspi;
+mod system;
+mod tls;
+
+pub use crate::auth::{Exchange, LoginPolicy, LoginProvider, LoginScheme};
+pub use crate::bypass::{Bypass, Dialect};
+pub use crate::connector::{BlockingTunnel, ProxyConnector, Tunnel};
+pub use crate::error::{Error, Result};
+pub use crate::handshake::{Handshake, Limits, Progress, Step, drive};
+#[cfg(feature = "http")]
+pub use crate::http::HttpConnector;
+#[cfg(feature = "pac")]
+pub use crate::pac::PacScript;
+pub use crate::pac::parse_pac_result;
+pub use crate::proxy::{Credentials, Proxy, Route, Scheme, Target};
+pub use crate::resolver::{PacFailure, ProxyConfig, Resolver, ResolverBuilder};
+#[cfg(windows)]
+pub use crate::sspi::Sspi;
+pub use crate::system::{Origin, SystemSettings};
+pub use crate::tls::{TlsPolicy, TlsStream};
+pub use straumr_tls;
+pub use url::Url;

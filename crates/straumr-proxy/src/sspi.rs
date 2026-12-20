@@ -1,0 +1,192 @@
+//! Negotiate and NTLM from the Windows security support provider.
+#![allow(unsafe_code)]
+use crate::{
+    Credentials, Error, Proxy, Result,
+    auth::{Exchange, LoginPolicy, LoginProvider, LoginScheme},
+};
+use std::ptr;
+use windows_sys::Win32::{
+    Foundation::{SEC_E_OK, SEC_I_CONTINUE_NEEDED},
+    Security::{Authentication::Identity::*, Credentials::SecHandle},
+    System::Rpc::{SEC_WINNT_AUTH_IDENTITY_UNICODE, SEC_WINNT_AUTH_IDENTITY_W},
+};
+
+/// Logs in to the proxies its policy names: with the credentials of the
+/// proxy when it has any, otherwise as the user who is logged on.
+#[derive(Debug, Clone)]
+pub struct Sspi {
+    policy: LoginPolicy,
+}
+impl Sspi {
+    pub fn new(policy: LoginPolicy) -> Self {
+        Self { policy }
+    }
+}
+impl LoginProvider for Sspi {
+    fn wants(&self, proxy: &Proxy) -> bool {
+        self.policy.allows(proxy)
+    }
+    fn start(&self, scheme: LoginScheme, proxy: &Proxy) -> Result<Box<dyn Exchange>> {
+        Ok(Box::new(Client::new(
+            scheme,
+            &proxy.host(),
+            proxy.credentials.as_ref(),
+        )?))
+    }
+}
+
+const EMPTY: SecHandle = SecHandle {
+    dwLower: 0,
+    dwUpper: 0,
+};
+struct Client {
+    credential: SecHandle,
+    context: Option<SecHandle>,
+    target: Vec<u16>,
+    done: bool,
+}
+// SAFETY: SSPI handles are not bound to a thread, and this one is used by one
+// thread at a time.
+unsafe impl Send for Client {}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+impl Client {
+    fn new(scheme: LoginScheme, host: &str, login: Option<&Credentials>) -> Result<Self> {
+        let units = |bytes: &[u8]| -> Result<Vec<u16>> {
+            let text =
+                std::str::from_utf8(bytes).map_err(|_| Error::Invalid("Windows credentials"))?;
+            Ok(text.encode_utf16().collect())
+        };
+        let mut parts = login
+            .map(|c| {
+                let (domain, user) = match c.user.iter().position(|b| *b == b'\\') {
+                    Some(i) => (&c.user[..i], &c.user[i + 1..]),
+                    None => (&b""[..], &c.user[..]),
+                };
+                Ok::<_, Error>([units(user)?, units(domain)?, units(&c.password)?])
+            })
+            .transpose()?;
+        let identity = parts
+            .as_mut()
+            .map(|[user, domain, password]| SEC_WINNT_AUTH_IDENTITY_W {
+                User: user.as_mut_ptr(),
+                UserLength: user.len() as u32,
+                Domain: domain.as_mut_ptr(),
+                DomainLength: domain.len() as u32,
+                Password: password.as_mut_ptr(),
+                PasswordLength: password.len() as u32,
+                Flags: SEC_WINNT_AUTH_IDENTITY_UNICODE,
+            });
+        let package = wide(scheme.name());
+        let mut credential = EMPTY;
+        let mut expiry = 0;
+        // SAFETY: the package name and the identity with its three buffers
+        // outlive the call, and both outputs are valid for writes.
+        let status = unsafe {
+            AcquireCredentialsHandleW(
+                ptr::null(),
+                package.as_ptr(),
+                SECPKG_CRED_OUTBOUND,
+                ptr::null(),
+                identity
+                    .as_ref()
+                    .map_or(ptr::null(), |i| ptr::from_ref(i).cast()),
+                None,
+                ptr::null(),
+                &mut credential,
+                &mut expiry,
+            )
+        };
+        if status != SEC_E_OK {
+            return Err(Error::Unsupported("no Windows identity for this login"));
+        }
+        Ok(Self {
+            credential,
+            context: None,
+            target: wide(&format!("HTTP/{host}")),
+            done: false,
+        })
+    }
+}
+impl Exchange for Client {
+    fn step(&mut self, token: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
+        if self.done {
+            return Ok(None);
+        }
+        let mut input = token.map(|t| SecBuffer {
+            cbBuffer: t.len() as u32,
+            BufferType: SECBUFFER_TOKEN,
+            pvBuffer: t.as_ptr().cast_mut().cast(),
+        });
+        let input = input.as_mut().map(|b| SecBufferDesc {
+            ulVersion: SECBUFFER_VERSION,
+            cBuffers: 1,
+            pBuffers: b,
+        });
+        let mut output = SecBuffer {
+            cbBuffer: 0,
+            BufferType: SECBUFFER_TOKEN,
+            pvBuffer: ptr::null_mut(),
+        };
+        let mut output_list = SecBufferDesc {
+            ulVersion: SECBUFFER_VERSION,
+            cBuffers: 1,
+            pBuffers: &mut output,
+        };
+        let mut created = EMPTY;
+        let (mut attributes, mut expiry) = (0, 0);
+        // SAFETY: the credential and any earlier context are live handles.
+        // The target and all buffers outlive the call, and SSPI only reads
+        // the input token.
+        let status = unsafe {
+            InitializeSecurityContextW(
+                &self.credential,
+                self.context.as_ref().map_or(ptr::null(), ptr::from_ref),
+                self.target.as_ptr(),
+                ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_CONNECTION,
+                0,
+                SECURITY_NATIVE_DREP,
+                input.as_ref().map_or(ptr::null(), ptr::from_ref),
+                0,
+                &mut created,
+                &mut output_list,
+                &mut attributes,
+                &mut expiry,
+            )
+        };
+        let mut reply = None;
+        if !output.pvBuffer.is_null() {
+            // SAFETY: SSPI allocated this many bytes, which are freed once.
+            unsafe {
+                let bytes = std::slice::from_raw_parts(
+                    output.pvBuffer.cast::<u8>(),
+                    output.cbBuffer as usize,
+                );
+                reply = (!bytes.is_empty()).then(|| bytes.to_vec());
+                FreeContextBuffer(output.pvBuffer);
+            }
+        }
+        if self.context.is_none() && (created.dwLower != 0 || created.dwUpper != 0) {
+            self.context = Some(created);
+        }
+        match status {
+            SEC_E_OK => self.done = true,
+            SEC_I_CONTINUE_NEEDED => {}
+            _ => return Err(Error::AuthenticationRejected),
+        }
+        Ok(reply)
+    }
+}
+impl Drop for Client {
+    fn drop(&mut self) {
+        // SAFETY: both handles are live and released only here.
+        unsafe {
+            if let Some(context) = &self.context {
+                DeleteSecurityContext(context);
+            }
+            FreeCredentialsHandle(&self.credential);
+        }
+    }
+}

@@ -1,0 +1,496 @@
+//! The state machine alone: exact reads, hostile replies and logins.
+use proptest::prelude::*;
+use std::{
+    io::{self, Cursor, Read, Write},
+    sync::{Arc, Mutex},
+};
+use straumr_proxy::{
+    Error, Exchange, Handshake, Limits, LoginProvider, LoginScheme, Progress, Proxy, Result, Step,
+    Target, drive,
+};
+
+/// Hands out canned bytes in pieces of at most `piece`.
+struct Script {
+    reply: Cursor<Vec<u8>>,
+    written: Vec<u8>,
+    piece: usize,
+}
+impl Script {
+    fn new(reply: impl Into<Vec<u8>>) -> Self {
+        Self {
+            reply: Cursor::new(reply.into()),
+            written: Vec::new(),
+            piece: usize::MAX,
+        }
+    }
+    fn rest(&self) -> &[u8] {
+        &self.reply.get_ref()[self.reply.position() as usize..]
+    }
+    fn sent(&self) -> String {
+        String::from_utf8_lossy(&self.written).into()
+    }
+}
+impl Read for Script {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = buf.len().min(self.piece);
+        self.reply.read(&mut buf[..n])
+    }
+}
+impl Write for Script {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = buf.len().min(self.piece);
+        self.written.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+fn shake(proxy: &str, url: &str) -> Handshake {
+    let (proxy, target) = (Proxy::parse(proxy).unwrap(), Target::parse(url).unwrap());
+    Handshake::new(&proxy, &target).unwrap()
+}
+fn run(proxy: &str, reply: impl Into<Vec<u8>>) -> (Result<Progress>, Script) {
+    let mut io = Script::new(reply);
+    let result = drive(&mut io, &mut shake(proxy, "https://o.x/"));
+    (result, io)
+}
+
+const SOCKS5_LOGIN: &[u8] = &[5, 2, 1, 0, 5, 0, 0, 4];
+fn openings() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("http://p", b"HTTP/1.1 200 OK\r\n\r\n".to_vec()),
+        ("http://p", b"HTTP/1.0 299 \r\nA: b\r\n\r\n".to_vec()),
+        ("http://p", b"HTTP/1.1 200\r\n\r\n".to_vec()),
+        // Framing of a success is void: the tunnel starts after the head.
+        (
+            "http://p",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(),
+        ),
+        (
+            "http://p",
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 X\r\nL: x\r\n\r\nHTTP/1.1 204 No\r\n\r\n"
+                .to_vec(),
+        ),
+        ("socks4a://p", vec![0, 90, 1, 2, 3, 4, 5, 6]),
+        ("socks5h://p", vec![5, 0, 5, 0, 0, 1, 1, 2, 3, 4, 0, 1]),
+        (
+            "socks5h://p",
+            vec![5, 0, 5, 0, 0, 3, 3, b'a', b'b', b'c', 0, 1],
+        ),
+        ("socks5h://p", vec![5, 0, 5, 0, 0, 3, 0, 0, 1]),
+        (
+            "socks5h://u:p@p",
+            [SOCKS5_LOGIN, &[7; 16], &[0, 1]].concat(),
+        ),
+    ]
+}
+#[test]
+fn nothing_of_the_tunnel_is_read() {
+    for (proxy, reply) in openings() {
+        for piece in 1..=5 {
+            for injected in [&b""[..], b"\r\n\r\nHTTP/1.1 407 X\r\n\r\n", &[5; 400]] {
+                let mut io = Script::new([&reply, injected].concat());
+                io.piece = piece;
+                let mut handshake = shake(proxy, "https://o.x/");
+                assert_eq!(drive(&mut io, &mut handshake).unwrap(), Progress::Open);
+                assert_eq!(io.rest(), injected, "{proxy} {reply:?}");
+                assert_eq!(handshake.step(), Step::Open);
+            }
+        }
+    }
+}
+#[test]
+fn every_truncation_is_a_closed_connection() {
+    for (proxy, reply) in openings() {
+        for n in 0..reply.len() {
+            assert!(
+                matches!(run(proxy, &reply[..n]).0, Err(Error::Closed)),
+                "{proxy} {n} of {reply:?}"
+            );
+        }
+    }
+}
+#[test]
+fn requests() {
+    let sent = |proxy: &str, url: &str| {
+        let mut io = Script::new("HTTP/1.1 200 OK\r\n\r\n");
+        drive(&mut io, &mut shake(proxy, url)).unwrap();
+        io.sent()
+    };
+    assert_eq!(
+        sent("http://u:p@p", "https://user:secret@O.x/path?q"),
+        "CONNECT o.x:443 HTTP/1.1\r\nHost: o.x:443\r\nProxy-Authorization: Basic dTpw\r\n\r\n"
+    );
+    assert_eq!(
+        sent("http://p", "http://[::1]:81/"),
+        "CONNECT [::1]:81 HTTP/1.1\r\nHost: [::1]:81\r\n\r\n"
+    );
+    // A token of the application takes the place of Basic.
+    let proxy = Proxy::parse("http://u:p@p")
+        .unwrap()
+        .with_header("Proxy-Authorization", "Bearer t")
+        .unwrap();
+    let target = Target::parse("https://o.x/").unwrap();
+    let mut io = Script::new("HTTP/1.1 407 No\r\nContent-Length: 0\r\n\r\n");
+    let result = drive(&mut io, &mut Handshake::new(&proxy, &target).unwrap());
+    assert!(matches!(result, Err(Error::AuthenticationRejected)));
+    assert!(
+        io.sent()
+            .to_lowercase()
+            .contains("proxy-authorization: bearer t\r\n")
+    );
+    assert!(!io.sent().contains("Basic"));
+
+    let bytes = |proxy: &str, url: &str, reply: &[u8]| {
+        let mut io = Script::new(reply);
+        drive(&mut io, &mut shake(proxy, url)).unwrap();
+        io.written
+    };
+    let v4 = [0, 90, 0, 0, 0, 0, 0, 0];
+    assert_eq!(
+        bytes("socks4://u:ignored@p", "http://10.1.2.3/", &v4),
+        [&[4, 1, 0, 80, 10, 1, 2, 3][..], b"u\0"].concat()
+    );
+    assert_eq!(
+        bytes("socks4a://p", "http://o.x/", &v4),
+        [&[4, 1, 0, 80, 0, 0, 0, 1, 0][..], b"o.x\0"].concat()
+    );
+    let v5 = [5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    assert_eq!(
+        bytes("socks5h://p", "https://o.x/", &v5),
+        [&[5, 1, 0, 5, 1, 0, 3, 3][..], b"o.x", &[1, 187]].concat()
+    );
+    assert_eq!(
+        bytes("socks5://p", "http://10.1.2.3/", &v5),
+        [5, 1, 0, 5, 1, 0, 1, 10, 1, 2, 3, 0, 80]
+    );
+    let login = [SOCKS5_LOGIN, &[0; 18]].concat();
+    assert_eq!(
+        bytes("socks5h://us:pw@p", "http://[::2]/", &login),
+        [
+            &[5, 2, 0, 2, 1, 2][..],
+            b"us",
+            &[2],
+            b"pw",
+            &[
+                5, 1, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 80
+            ]
+        ]
+        .concat()
+    );
+}
+#[test]
+fn unusable_combinations_fail_before_any_byte() {
+    for (proxy, url) in [
+        ("socks5://p", "http://name.x/"),
+        ("socks4://p", "http://name.x/"),
+        ("socks4a://p", "http://[2001:db8::1]/"),
+        ("socks4a://a%00b@p", "http://o.x/"),
+        ("http://a%3Ab:c@p", "http://o.x/"),
+        ("http://a%0Ab:c@p", "http://o.x/"),
+    ] {
+        let (p, t) = (Proxy::parse(proxy).unwrap(), Target::parse(url).unwrap());
+        assert!(Handshake::new(&p, &t).is_err(), "{proxy} {url}");
+    }
+    let long = format!("socks5h://{}:x@p", "u".repeat(256));
+    let target = Target::parse("http://o.x/").unwrap();
+    assert!(Handshake::new(&Proxy::parse(&long).unwrap(), &target).is_err());
+}
+#[test]
+fn refusals() {
+    for (status, reason) in [(403, "Forbidden"), (502, "x"), (301, "y")] {
+        let reply = format!("HTTP/1.1 {status} {reason}\r\nLocation: http://evil/\r\n\r\n");
+        let result = run("http://p", reply).0;
+        assert!(matches!(result, Err(Error::Refused { status: s }) if s == status));
+    }
+    let no = "HTTP/1.1 407 No\r\nProxy-Authenticate: Basic realm=\"x\"\r\n\r\n";
+    assert!(matches!(
+        run("http://p", no).0,
+        Err(Error::AuthenticationRequired)
+    ));
+    assert!(matches!(
+        run("http://u:p@p", no).0,
+        Err(Error::AuthenticationRejected)
+    ));
+    for code in [1, 2, 5, 8, 99] {
+        // The rest of a refusal is often missing.
+        let result = run("socks5h://p", [5, 0, 5, code]).0;
+        assert!(matches!(result, Err(Error::Socks(c)) if c == code));
+    }
+    assert!(matches!(
+        run("socks5h://u:p@p", [5, 2, 1, 1]).0,
+        Err(Error::AuthenticationRejected)
+    ));
+    assert!(matches!(
+        run("socks5h://u:p@p", [5, 0xff]).0,
+        Err(Error::AuthenticationRequired)
+    ));
+    assert!(matches!(
+        run("socks4a://p", [0, 91, 0, 0, 0, 0, 0, 0]).0,
+        Err(Error::Socks(91))
+    ));
+}
+#[test]
+fn broken_replies() {
+    for (proxy, reply) in [
+        ("http://p", &b"HTTP/2 200 OK\r\n\r\n"[..]),
+        ("http://p", b"HTTP/1.1 20 OK\r\n\r\n"),
+        ("http://p", b"HTTP/1.1 2000 OK\r\n\r\n"),
+        ("http://p", b"HTTP/1.1  200 OK\r\n\r\n"),
+        ("http://p", b" HTTP/1.1 200 OK\r\n\r\n"),
+        ("http://p", b"ICY 200 OK\r\n\r\n"),
+        ("http://p", b"HTTP/1.1 200 OK\n\n"),
+        ("http://p", b"HTTP/1.1 200 OK\r\r\n\r\n"),
+        ("http://p", b"HTTP/1.1 200 O\0K\r\n\r\n"),
+        ("http://p", b"HTTP/1.1 101 Switching\r\n\r\n"),
+        ("http://p", b"\x05\x00\r\n\r\n"),
+        ("socks5h://p", &[4, 0]),
+        ("socks5h://p", b"HTTP/1.1 400 Bad\r\n"),
+        // A login that was never offered would give the password away.
+        ("socks5h://p", &[5, 2]),
+        ("socks5h://u:p@p", &[5, 1]),
+        ("socks5h://p", &[5, 0, 5, 0, 0, 9, 0, 0, 0, 0, 0, 0]),
+        ("socks4a://p", &[5, 90, 0, 0, 0, 0, 0, 0]),
+    ] {
+        let result = run(proxy, reply).0;
+        assert!(
+            matches!(result, Err(Error::Protocol(_))),
+            "{proxy} {reply:?} {result:?}"
+        );
+    }
+}
+
+/// Repeats a cycle of bytes for ever and counts them.
+struct Endless(&'static [u8], &'static [u8], usize);
+impl Read for Endless {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        for b in buf.iter_mut() {
+            *b = match self.0.get(self.2) {
+                Some(b) => *b,
+                None => self.1[(self.2 - self.0.len()) % self.1.len()],
+            };
+            self.2 += 1;
+        }
+        Ok(buf.len())
+    }
+}
+impl Write for Endless {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+/// Answers every request with a token and no progress.
+struct Tokens;
+impl LoginProvider for Tokens {
+    fn wants(&self, _: &Proxy) -> bool {
+        true
+    }
+    fn start(&self, _: LoginScheme, _: &Proxy) -> Result<Box<dyn Exchange>> {
+        Ok(Box::new(Tokens))
+    }
+}
+impl Exchange for Tokens {
+    fn step(&mut self, _: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
+        Ok(Some(b"t".to_vec()))
+    }
+}
+#[test]
+fn endless_replies_end_without_a_clock() {
+    let challenge =
+        b"HTTP/1.1 407 No\r\nProxy-Authenticate: NTLM dA==\r\nContent-Length: 0\r\n\r\n";
+    let chunked =
+        b"HTTP/1.1 407 No\r\nProxy-Authenticate: NTLM\r\nTransfer-Encoding: chunked\r\n\r\n";
+    for (start, cycle) in [
+        (&b""[..], &b"x"[..]),
+        (b"HTTP/1.1 200 OK\r\n", b"A: b\r\n"),
+        (b"", b"HTTP/1.1 100 Continue\r\n\r\n"),
+        (b"", challenge),
+        (chunked, b"1\r\nx\r\n"),
+        (chunked, b"1"),
+        (chunked, b"1;x"),
+        (
+            b"HTTP/1.1 407 No\r\nProxy-Authenticate: NTLM\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n",
+            b"T: t\r\n",
+        ),
+        (
+            b"HTTP/1.1 407 No\r\nProxy-Authenticate: NTLM\r\nContent-Length: 99999999\r\n\r\n",
+            b"x",
+        ),
+    ] {
+        let (proxy, target) = (
+            Proxy::parse("http://p").unwrap(),
+            Target::parse("https://o.x/").unwrap(),
+        );
+        let limits = Limits::default();
+        let total = limits.total;
+        let mut handshake =
+            Handshake::with(&proxy, &target, limits, Some(Arc::new(Tokens))).unwrap();
+        let mut io = Endless(start, cycle, 0);
+        let result = drive(&mut io, &mut handshake);
+        assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+        assert!(io.2 <= total, "{} bytes", io.2);
+    }
+}
+
+#[derive(Default)]
+struct Ntlm(Mutex<Vec<Option<Vec<u8>>>>);
+struct NtlmClient(Arc<Ntlm>, u8);
+struct Provider(Arc<Ntlm>);
+impl LoginProvider for Provider {
+    fn wants(&self, proxy: &Proxy) -> bool {
+        proxy.host() == "p"
+    }
+    fn start(&self, scheme: LoginScheme, _: &Proxy) -> Result<Box<dyn Exchange>> {
+        assert_eq!(scheme, LoginScheme::Ntlm);
+        Ok(Box::new(NtlmClient(self.0.clone(), 0)))
+    }
+}
+impl Exchange for NtlmClient {
+    fn step(&mut self, token: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
+        self.0.0.lock().unwrap().push(token.map(Into::into));
+        self.1 += 1;
+        Ok((self.1 < 3).then(|| format!("type{}", self.1 * 2 - 1).into_bytes()))
+    }
+}
+fn ntlm(proxy: &str) -> (Handshake, Arc<Ntlm>) {
+    let seen = Arc::new(Ntlm::default());
+    let handshake = Handshake::with(
+        &Proxy::parse(proxy).unwrap(),
+        &Target::parse("https://o.x/").unwrap(),
+        Limits::default(),
+        Some(Arc::new(Provider(seen.clone()))),
+    );
+    (handshake.unwrap(), seen)
+}
+const CHALLENGE: &str = "HTTP/1.1 407 No\r\nProxy-Authenticate: Basic realm=\"a, \\\" NTLM zzzz\", \
+    NTLM dHlwZTI=\r\nTransfer-Encoding: chunked\r\n\r\n3;a=b\r\nabc\r\n0\r\nTrailer: x\r\n\r\n";
+#[test]
+fn a_login_over_one_connection() {
+    let first = "HTTP/1.1 407 No\r\nProxy-Authenticate: NTLM\r\nContent-Length: 5\r\n\r\nHTTP/";
+    let reply = format!("{first}{CHALLENGE}HTTP/1.1 200 OK\r\n\r\ntunnel");
+    let (mut handshake, seen) = ntlm("http://u:p@p");
+    let mut io = Script::new(reply);
+    assert_eq!(drive(&mut io, &mut handshake).unwrap(), Progress::Open);
+    assert_eq!(io.rest(), b"tunnel");
+    assert_eq!(*seen.0.lock().unwrap(), [None, Some(b"type2".to_vec())]);
+    let sent = io.sent();
+    assert_eq!(sent.matches("CONNECT ").count(), 3);
+    assert!(sent.contains("NTLM dHlwZTE=") && sent.contains("NTLM dHlwZTM="));
+    assert!(!sent.contains("Basic"), "the password was sent for nothing");
+}
+#[test]
+fn a_first_challenge_may_close_the_connection() {
+    for head in [
+        "HTTP/1.1 407 No\r\nProxy-Authenticate: NTLM\r\nConnection: close\r\nContent-Length: 9\r\n\r\n",
+        "HTTP/1.1 407 No\r\nProxy-Authenticate: NTLM\r\n\r\n",
+        "HTTP/1.0 407 No\r\nProxy-Authenticate: NTLM\r\nContent-Length: 0\r\n\r\n",
+    ] {
+        let (mut handshake, _) = ntlm("http://p");
+        let result = drive(&mut Script::new(head), &mut handshake).unwrap();
+        assert_eq!(result, Progress::Reconnect);
+        handshake.reconnected();
+        let mut io = Script::new(format!("{CHALLENGE}HTTP/1.1 200 OK\r\n\r\n"));
+        assert_eq!(drive(&mut io, &mut handshake).unwrap(), Progress::Open);
+
+        // The same in the middle of a login breaks it.
+        let (mut handshake, _) = ntlm("http://p");
+        let reply = format!(
+            "HTTP/1.1 407 No\r\nProxy-Authenticate: NTLM\r\nContent-Length: 0\r\n\r\n{}",
+            head.replace("NTLM", "NTLM dHlwZTI=")
+        );
+        assert!(matches!(
+            drive(&mut Script::new(reply), &mut handshake),
+            Err(Error::Protocol(_))
+        ));
+    }
+}
+#[test]
+fn logins_that_fail() {
+    let first = "HTTP/1.1 407 No\r\nProxy-Authenticate: NTLM\r\nContent-Length: 0\r\n\r\n";
+    let go = |proxy, reply: String| {
+        let (mut handshake, _) = ntlm(proxy);
+        let mut io = Script::new(reply);
+        (drive(&mut io, &mut handshake), io)
+    };
+    // The same bare challenge again means no.
+    let (result, _) = go("http://p", format!("{first}{first}"));
+    assert!(matches!(result, Err(Error::AuthenticationRejected)));
+    let (result, _) = go(
+        "http://p",
+        format!("{first}{}", first.replace("NTLM", "NTLM !")),
+    );
+    assert!(matches!(result, Err(Error::Protocol(_))));
+    // Basic goes out once the proxy offers nothing else.
+    let basic = first.replace("NTLM", "Basic realm=x");
+    let (result, io) = go("http://u:p@p", format!("{basic}HTTP/1.1 200 OK\r\n\r\n"));
+    assert_eq!(result.unwrap(), Progress::Open);
+    assert_eq!(io.sent().matches("Basic dTpw").count(), 1);
+    let (result, _) = go("http://u:p@p", format!("{basic}{basic}"));
+    assert!(matches!(result, Err(Error::AuthenticationRejected)));
+    // Ambiguous framing would put the next reply in the wrong place.
+    for framing in [
+        "Content-Length: x",
+        "Content-Length: +1",
+        "Content-Length: 1\r\nContent-Length: 2",
+        "Content-Length: 1\r\nTransfer-Encoding: chunked",
+        "Transfer-Encoding: gzip, chunked",
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
+        "Transfer-Encoding: chunked\r\n\r\nzz\r\n",
+        "Transfer-Encoding: chunked\r\n\r\n-1\r\n",
+        "Transfer-Encoding: chunked\r\n\r\n1\r\nabcd",
+        "Transfer-Encoding: chunked\r\n\r\nffffffffffffffffff\r\n",
+    ] {
+        let (result, _) = go("http://p", first.replace("Content-Length: 0", framing));
+        assert!(
+            matches!(result, Err(Error::Protocol(_))),
+            "{framing} {result:?}"
+        );
+    }
+}
+#[test]
+fn misuse_is_an_error() {
+    let mut handshake = shake("http://p", "https://o.x/");
+    assert!(handshake.received(b"H").is_err());
+    let mut handshake = shake("http://p", "https://o.x/");
+    while let Step::Send(bytes) = handshake.step() {
+        let n = bytes.len();
+        handshake.sent(n);
+    }
+    assert_eq!(handshake.step(), Step::Receive(4));
+    assert!(handshake.received(b"HTTP/").is_err());
+    assert!(handshake.received(b"H").is_err(), "an error is final");
+    assert!(!format!("{:?}", shake("http://u:hunter2@p", "http://o.x/")).contains("hunter2"));
+}
+proptest! {
+    #[test]
+    fn any_reply_is_survived(
+        reply in proptest::collection::vec(any::<u8>(), 0..400),
+        start in 0usize..6,
+        socks in any::<bool>(),
+    ) {
+        let starts = [
+            &b""[..],
+            b"HTTP/1.1 200 ",
+            b"HTTP/1.1 407 N\r\nProxy-Authenticate: NTLM\r\n",
+            b"HTTP/1.1 407 N\r\nProxy-Authenticate: NTLM\r\nTransfer-Encoding: chunked\r\n\r\n",
+            &[5, 2, 1, 0],
+            &[5, 0, 5, 0, 0, 3],
+        ];
+        let bytes = [starts[start], &reply].concat();
+        let (proxy, target) = (
+            if socks { "socks5h://u:p@p" } else { "http://u:p@p" },
+            Target::parse("https://o.x/").unwrap(),
+        );
+        let mut handshake = Handshake::with(
+            &Proxy::parse(proxy).unwrap(),
+            &target,
+            Limits::default(),
+            Some(Arc::new(Tokens)),
+        ).unwrap();
+        let _ = drive(&mut Script::new(bytes), &mut handshake);
+    }
+}

@@ -1,0 +1,315 @@
+//! Real proxies and origins on loopback sockets, on threads.
+#![allow(dead_code)]
+use std::{
+    io::{self, Read, Write},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
+use straumr_proxy::{
+    TlsPolicy,
+    straumr_tls::{
+        TlsStream,
+        ec::{BoxedEcdsaPrivateKey, CurveId},
+        rng::OsRng,
+        tls::{Config, Connection, RootCertStore, SigningKey},
+        x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
+    },
+};
+
+pub const LIMIT: Duration = Duration::from_secs(20);
+
+/// A server certificate for localhost and the policy that trusts only it.
+pub fn identity(alpn: &[&[u8]]) -> (Config, TlsPolicy) {
+    let key = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut OsRng);
+    let cert = Certificate::self_signed_general(
+        &CertSigner::Ecdsa(&key),
+        &DistinguishedName::common_name("localhost"),
+        &Validity::new(
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2045, 1, 1, 0, 0, 0),
+        ),
+        1,
+        false,
+        &["localhost"],
+    )
+    .unwrap();
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert.to_der().to_vec()).unwrap();
+    let config = Config::builder()
+        .os_rng()
+        .alpn(alpn.iter().map(|p| p.to_vec()).collect())
+        .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key))
+        .build();
+    (config, TlsPolicy::with_roots(roots))
+}
+
+pub type Log = Arc<Mutex<Vec<Vec<u8>>>>;
+
+/// Serve every connection on its own thread.
+pub fn serve(f: impl Fn(TcpStream) + Send + Sync + 'static) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let f = Arc::new(f);
+    thread::spawn(move || {
+        for socket in listener.incoming().flatten() {
+            let f = f.clone();
+            socket.set_read_timeout(Some(LIMIT)).unwrap();
+            thread::spawn(move || f(socket));
+        }
+    });
+    addr
+}
+/// An address nothing listens on.
+pub fn dead() -> SocketAddr {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+pub fn head(io: &mut impl Read) -> Vec<u8> {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        if io.read(&mut byte).unwrap_or(0) == 0 {
+            return head;
+        }
+        head.push(byte[0]);
+    }
+    head
+}
+
+/// Says hello first, then echoes, as mail servers speak before the client.
+pub fn greeter() -> SocketAddr {
+    serve(|mut s| {
+        let _ = s.write_all(b"hello\n");
+        let mut buf = [0; 4096];
+        while let Ok(n @ 1..) = s.read(&mut buf) {
+            let _ = s.write_all(&buf[..n]);
+        }
+    })
+}
+fn http(io: &mut (impl Read + Write), log: &Log) {
+    loop {
+        let request = head(io);
+        if request.is_empty() {
+            return;
+        }
+        log.lock().unwrap().push(request);
+        if io
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\norigin")
+            .and_then(|()| io.flush())
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+pub fn http_origin() -> (SocketAddr, Log) {
+    let log = Log::default();
+    let seen = log.clone();
+    (serve(move |mut s| http(&mut s, &seen)), log)
+}
+pub fn https_origin() -> (SocketAddr, Log, TlsPolicy) {
+    let (config, policy) = identity(&[b"http/1.1"]);
+    let log = Log::default();
+    let seen = log.clone();
+    let addr = serve(move |s| {
+        if let Ok(mut s) = TlsStream::new(s, Connection::server(&config).unwrap()) {
+            http(&mut s, &seen);
+        }
+    });
+    (addr, log, policy)
+}
+
+/// What a proxy does with a login.
+#[derive(Clone, Default)]
+pub struct Rules {
+    /// The exact `Proxy-Authorization` value, or `user\0password` for SOCKS.
+    pub login: Option<String>,
+    pub tls: Option<Config>,
+}
+
+/// A proxy that speaks HTTP and SOCKS 4, 4a and 5, by the first byte. The log
+/// holds what clients sent to open tunnels.
+pub fn proxy(rules: Rules) -> (SocketAddr, Log) {
+    let log = Log::default();
+    let seen = log.clone();
+    let addr = serve(move |s| {
+        let _ = match &rules.tls {
+            None => {
+                let mut client = s.try_clone().unwrap();
+                tunnel(&mut client, &rules, &seen).map(|up| splice(s, up))
+            }
+            Some(config) => TlsStream::new(s, Connection::server(config).unwrap())
+                .and_then(|mut tls| tunnel(&mut tls, &rules, &seen).map(|up| relay(tls, up))),
+        };
+    });
+    (addr, log)
+}
+fn dial(host: &str, port: u16) -> io::Result<TcpStream> {
+    let mut last = io::ErrorKind::NotFound.into();
+    for addr in (host, port).to_socket_addrs()? {
+        match TcpStream::connect(addr) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+fn take<const N: usize>(io: &mut impl Read, log: &mut Vec<u8>) -> io::Result<[u8; N]> {
+    let mut buf = [0; N];
+    io.read_exact(&mut buf)?;
+    log.extend_from_slice(&buf);
+    Ok(buf)
+}
+fn until_nul(io: &mut impl Read, log: &mut Vec<u8>) -> io::Result<String> {
+    let mut out = Vec::new();
+    loop {
+        match take::<1>(io, log)? {
+            [0] => return Ok(String::from_utf8(out).unwrap()),
+            [b] => out.push(b),
+        }
+    }
+}
+fn counted(io: &mut impl Read, log: &mut Vec<u8>) -> io::Result<String> {
+    let [n] = take(io, log)?;
+    let mut out = Vec::new();
+    for _ in 0..n {
+        out.push(take::<1>(io, log)?[0]);
+    }
+    Ok(String::from_utf8(out).unwrap())
+}
+fn tunnel(io: &mut (impl Read + Write), rules: &Rules, log: &Log) -> io::Result<TcpStream> {
+    let mut sent = Vec::new();
+    let result = negotiate(io, rules, &mut sent);
+    log.lock().unwrap().push(sent);
+    result
+}
+fn negotiate(
+    io: &mut (impl Read + Write),
+    rules: &Rules,
+    log: &mut Vec<u8>,
+) -> io::Result<TcpStream> {
+    let refuse = || Err(io::Error::other("refused"));
+    match take(io, log)? {
+        [4] => {
+            let [_, p0, p1, a, b, c, d] = take(io, log)?;
+            until_nul(io, log)?;
+            let host = if [a, b, c] == [0; 3] && d != 0 {
+                until_nul(io, log)?
+            } else {
+                format!("{a}.{b}.{c}.{d}")
+            };
+            let Ok(up) = dial(&host, u16::from_be_bytes([p0, p1])) else {
+                io.write_all(&[0, 91, 0, 0, 0, 0, 0, 0])?;
+                return refuse();
+            };
+            io.write_all(&[0, 90, 1, 2, 3, 4, 5, 6])?;
+            Ok(up)
+        }
+        [5] => {
+            let [n] = take(io, log)?;
+            let mut offered = Vec::new();
+            for _ in 0..n {
+                offered.push(take::<1>(io, log)?[0]);
+            }
+            if let Some(login) = &rules.login {
+                if !offered.contains(&2) {
+                    io.write_all(&[5, 0xff])?;
+                    return refuse();
+                }
+                io.write_all(&[5, 2])?;
+                take::<1>(io, log)?;
+                let given = format!("{}\0{}", counted(io, log)?, counted(io, log)?);
+                if given != *login {
+                    io.write_all(&[1, 1])?;
+                    return refuse();
+                }
+                io.write_all(&[1, 0])?;
+            } else {
+                io.write_all(&[5, 0])?;
+            }
+            let [_, _, _, kind] = take(io, log)?;
+            let host = match kind {
+                1 => std::net::Ipv4Addr::from(take::<4>(io, log)?).to_string(),
+                4 => std::net::Ipv6Addr::from(take::<16>(io, log)?).to_string(),
+                _ => counted(io, log)?,
+            };
+            let port = u16::from_be_bytes(take(io, log)?);
+            let Ok(up) = dial(&host, port) else {
+                io.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0])?;
+                return refuse();
+            };
+            io.write_all(&[5, 0, 0, 3, 4, b'n', b'a', b'm', b'e', 0, 1])?;
+            Ok(up)
+        }
+        _ => {
+            log.extend(head(io));
+            let text = String::from_utf8(log.clone()).unwrap();
+            if let Some(login) = &rules.login
+                && !text.contains(&format!("\r\nProxy-Authorization: {login}\r\n"))
+            {
+                io.write_all(
+                    b"HTTP/1.1 407 No\r\nProxy-Authenticate: Basic realm=\"x\"\r\n\
+                    Content-Length: 2\r\n\r\nno",
+                )?;
+                return refuse();
+            }
+            let place = text.split(' ').nth(1).unwrap_or_default();
+            let (host, port) = place.rsplit_once(':').unwrap_or((place, "0"));
+            let host = host.trim_matches(['[', ']']);
+            let Ok(up) = dial(host, port.parse().unwrap_or(0)) else {
+                io.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")?;
+                return refuse();
+            };
+            io.write_all(b"HTTP/1.1 200 Connection established\r\nX-Proxy: yes\r\n\r\n")?;
+            io.flush()?;
+            Ok(up)
+        }
+    }
+}
+fn splice(client: TcpStream, up: TcpStream) {
+    let copy = |mut from: TcpStream, mut to: TcpStream| {
+        let _ = io::copy(&mut from, &mut to);
+        let _ = to.shutdown(Shutdown::Write);
+    };
+    let pair = (client.try_clone().unwrap(), up.try_clone().unwrap());
+    thread::spawn(move || copy(pair.0, pair.1));
+    copy(up, client);
+}
+/// One thread for both ways, since a TLS session cannot be split.
+fn relay(mut tls: TlsStream<TcpStream>, mut up: TcpStream) {
+    let tick = Some(Duration::from_millis(5));
+    tls.get_mut().set_read_timeout(tick).unwrap();
+    up.set_read_timeout(tick).unwrap();
+    let mut buf = [0; 16384];
+    let idle = |e: &io::Error| {
+        matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        )
+    };
+    loop {
+        match tls.read(&mut buf) {
+            Ok(0) => return,
+            Ok(n) => up.write_all(&buf[..n]).unwrap(),
+            Err(e) if idle(&e) => {}
+            Err(_) => return,
+        }
+        match up.read(&mut buf) {
+            Ok(0) => {
+                let _ = tls.close();
+                return;
+            }
+            Ok(n) => {
+                if tls.write_all(&buf[..n]).is_err() {
+                    return;
+                }
+            }
+            Err(e) if idle(&e) => {}
+            Err(_) => return,
+        }
+    }
+}

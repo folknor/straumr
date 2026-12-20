@@ -1,0 +1,280 @@
+//! WinHTTP reads the Internet Options of the user, finds and fetches PAC
+//! scripts and runs them, so no engine is needed here.
+#![allow(unsafe_code)]
+use super::{
+    SystemSettings,
+    wininet::{self, InternetOptions},
+};
+use crate::{Error, Proxy, Result, Route, Scheme, Target, pac::Pac};
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    ptr,
+    sync::{
+        Mutex, MutexGuard,
+        mpsc::{self, SyncSender},
+    },
+    time::Duration,
+};
+use windows_sys::Win32::{
+    Foundation::{GetLastError, GlobalFree},
+    Networking::WinHttp::*,
+};
+
+/// Copy a string that stays with its owner.
+///
+/// # Safety
+/// `p` is null or points at a NUL-terminated string.
+unsafe fn copy(p: *const u16) -> Option<String> {
+    if p.is_null() {
+        return None;
+    }
+    let mut n = 0;
+    // SAFETY: the string is readable up to its NUL.
+    while unsafe { *p.add(n) } != 0 {
+        n += 1;
+    }
+    // SAFETY: these units were just read.
+    Some(String::from_utf16_lossy(unsafe {
+        std::slice::from_raw_parts(p, n)
+    }))
+}
+/// Copy and free a string that WinHTTP allocated.
+///
+/// # Safety
+/// As for `copy`, and a non-null `p` is a `GlobalAlloc` block the caller owns.
+unsafe fn take(p: *mut u16) -> Option<String> {
+    // SAFETY: as the caller promises.
+    let text = unsafe { copy(p) };
+    if !p.is_null() {
+        // SAFETY: the caller owns the block and gives it up here.
+        unsafe { GlobalFree(p.cast()) };
+    }
+    text
+}
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+pub(super) fn read() -> Result<Option<SystemSettings>> {
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    let mut config = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG {
+        fAutoDetect: 0,
+        lpszAutoConfigUrl: ptr::null_mut(),
+        lpszProxy: ptr::null_mut(),
+        lpszProxyBypass: ptr::null_mut(),
+    };
+    // SAFETY: `config` is valid for writes during the call.
+    if unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut config) } == 0 {
+        // SAFETY: reads the error the call above left on this thread.
+        return match unsafe { GetLastError() } {
+            ERROR_FILE_NOT_FOUND => Ok(None),
+            _ => Err(Error::Invalid("system proxy settings")),
+        };
+    }
+    // SAFETY: success hands over three strings, each possibly null.
+    let (pac_url, proxy, bypass) = unsafe {
+        (
+            take(config.lpszAutoConfigUrl),
+            take(config.lpszProxy),
+            take(config.lpszProxyBypass),
+        )
+    };
+    Ok(Some(wininet::settings(InternetOptions {
+        auto_detect: config.fAutoDetect != 0,
+        pac_url,
+        proxy,
+        bypass,
+    })))
+}
+
+/// Closed when dropped.
+struct Handle(*mut c_void);
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: the handle is open and closed only here.
+        unsafe { WinHttpCloseHandle(self.0) };
+    }
+}
+
+/// Lookups that wait for their callback. WinHTTP gets a number and not a
+/// pointer, so a callback that comes late finds nothing and touches nothing.
+#[derive(Default)]
+struct Waiting {
+    last: usize,
+    senders: Option<HashMap<usize, SyncSender<u32>>>,
+}
+static WAITING: Mutex<Waiting> = Mutex::new(Waiting {
+    last: 0,
+    senders: None,
+});
+fn waiting() -> MutexGuard<'static, Waiting> {
+    WAITING.lock().unwrap_or_else(|e| e.into_inner())
+}
+/// WinHTTP calls this on a thread of its own with 0 or an error code.
+///
+/// # Safety
+/// For a failed request `info` points at a `WINHTTP_ASYNC_RESULT`.
+unsafe extern "system" fn completed(
+    _: *mut c_void,
+    id: usize,
+    status: u32,
+    info: *mut c_void,
+    _: u32,
+) {
+    let code = match status {
+        WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE => 0,
+        WINHTTP_CALLBACK_STATUS_REQUEST_ERROR if !info.is_null() => {
+            // SAFETY: this is what the status says it is, for this call.
+            unsafe { (*info.cast::<WINHTTP_ASYNC_RESULT>()).dwError }
+        }
+        _ => return,
+    };
+    let sender = waiting().senders.as_mut().and_then(|s| s.remove(&id));
+    if let Some(sender) = sender {
+        let _ = sender.try_send(code);
+    }
+}
+
+/// An asynchronous session. WinHTTP keeps its PAC cache there.
+pub(crate) struct Session {
+    handle: Handle,
+    timeout: Duration,
+}
+// SAFETY: WinHTTP allows a session handle to be used from any thread, and by
+// several at once.
+unsafe impl Send for Session {}
+// SAFETY: as above.
+unsafe impl Sync for Session {}
+impl Session {
+    pub fn new(timeout: Duration) -> Option<Self> {
+        let agent = wide("straumr-proxy");
+        // SAFETY: `agent` outlives the call and the null pointers are what
+        // this access type asks for.
+        let handle = unsafe {
+            WinHttpOpen(
+                agent.as_ptr(),
+                WINHTTP_ACCESS_TYPE_NO_PROXY,
+                ptr::null(),
+                ptr::null(),
+                WINHTTP_FLAG_ASYNC,
+            )
+        };
+        if handle.is_null() {
+            return None;
+        }
+        let handle = Handle(handle);
+        let ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: the handle is open.
+        if unsafe { WinHttpSetTimeouts(handle.0, ms, ms, ms, ms) } == 0 {
+            return None;
+        }
+        Some(Self { handle, timeout })
+    }
+    /// With `auto_logon` the script may be fetched with the identity of the
+    /// user, and WinHTTP stops caching it.
+    pub fn evaluate(&self, url: Option<&str>, target: &Target, auto_logon: bool) -> Result<Pac> {
+        let url = url.map(wide);
+        let mut options = WINHTTP_AUTOPROXY_OPTIONS {
+            dwFlags: WINHTTP_AUTOPROXY_AUTO_DETECT,
+            dwAutoDetectFlags: WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A,
+            lpszAutoConfigUrl: ptr::null(),
+            lpvReserved: ptr::null_mut(),
+            dwReserved: 0,
+            fAutoLogonIfChallenged: auto_logon.into(),
+        };
+        if let Some(url) = &url {
+            options.dwFlags = WINHTTP_AUTOPROXY_CONFIG_URL;
+            options.dwAutoDetectFlags = 0;
+            options.lpszAutoConfigUrl = url.as_ptr();
+        }
+        let failed = |code| match code {
+            // Not found, not downloaded, or no network to do either on.
+            // 12167 covers a server that answers with 404 as well.
+            12180 | 12167 | 12002 | 12007 | 12029 | 12030 => Ok(Pac::Unreachable),
+            12015 => Err(Error::Pac("the script needs a login")),
+            _ => Err(Error::Pac("WinHTTP could not run the script")),
+        };
+        let mut resolver = ptr::null_mut();
+        // SAFETY: the session is open and `resolver` is valid for writes.
+        let code = unsafe { WinHttpCreateProxyResolver(self.handle.0, &mut resolver) };
+        if code != 0 || resolver.is_null() {
+            return failed(code);
+        }
+        let resolver = Handle(resolver);
+        let flags =
+            WINHTTP_CALLBACK_FLAG_GETPROXYFORURL_COMPLETE | WINHTTP_CALLBACK_FLAG_REQUEST_ERROR;
+        // SAFETY: the resolver is open and the callback is a static function.
+        let old = unsafe { WinHttpSetStatusCallback(resolver.0, Some(completed), flags, 0) };
+        // WINHTTP_INVALID_STATUS_CALLBACK is -1. Without the callback the
+        // lookup would look like a server that cannot be reached.
+        if old.is_some_and(|f| f as usize == usize::MAX) {
+            return Err(Error::Pac("WinHTTP did not start"));
+        }
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        let id = {
+            let mut waiting = waiting();
+            waiting.last = waiting.last.wrapping_add(1);
+            let id = waiting.last;
+            waiting.senders.get_or_insert_default().insert(id, tx);
+            id
+        };
+        let asked = wide(&target.pac_url());
+        // SAFETY: the resolver is open. WinHTTP copies the URL and options,
+        // and both outlive this function's wait in any case.
+        let code = unsafe { WinHttpGetProxyForUrlEx(resolver.0, asked.as_ptr(), &options, id) };
+        const ERROR_IO_PENDING: u32 = 997;
+        let answer = match code {
+            0 | ERROR_IO_PENDING => rx.recv_timeout(self.timeout * 2).ok(),
+            code => Some(code),
+        };
+        if let Some(senders) = waiting().senders.as_mut() {
+            senders.remove(&id);
+        }
+        match answer {
+            None => return Ok(Pac::Unreachable),
+            Some(0) => {}
+            Some(code) => return failed(code),
+        }
+
+        let mut result = WINHTTP_PROXY_RESULT {
+            cEntries: 0,
+            pEntries: ptr::null_mut(),
+        };
+        // SAFETY: the lookup on this resolver is complete.
+        let code = unsafe { WinHttpGetProxyResult(resolver.0, &mut result) };
+        if code != 0 {
+            return failed(code);
+        }
+        let routes: Vec<_> = (0..result.cEntries as usize)
+            // SAFETY: the array holds that many entries until it is freed.
+            .map(|i| unsafe { route(&*result.pEntries.add(i)) })
+            .collect();
+        // SAFETY: the result came from WinHttpGetProxyResult and is freed once.
+        unsafe { WinHttpFreeProxyResult(&mut result) };
+        crate::pac::collect(routes).map(Pac::Routes)
+    }
+}
+/// # Safety
+/// The entry belongs to a result that has not been freed.
+unsafe fn route(entry: &WINHTTP_PROXY_RESULT_ENTRY) -> Option<Route> {
+    if entry.fProxy == 0 {
+        return Some(Route::Direct);
+    }
+    let scheme = match entry.ProxyScheme {
+        1 => Scheme::Http,
+        2 => Scheme::Https,
+        // INTERNET_SCHEME_SOCKS does not say which version. Windows means 4
+        // wherever it says no more than that.
+        4 => Scheme::Socks4,
+        _ => return None,
+    };
+    // SAFETY: the string belongs to the result.
+    let host = unsafe { copy(entry.pwszProxy) }?;
+    let port = match entry.ProxyPort {
+        0 => scheme.default_port(),
+        port => port,
+    };
+    Proxy::new(scheme, &host, port).ok().map(Route::Proxy)
+}

@@ -1,0 +1,107 @@
+# straumr-proxy
+
+Finds the proxy for a connection and opens a tunnel through it: CONNECT,
+SOCKS 4, 4a, 5 and 5h, and TLS to the proxy.
+
+```rust,no_run
+use straumr_http::{BlockingClient, Config, Request};
+use straumr_proxy::{HttpConnector, ProxyConnector, Resolver};
+use std::sync::Arc;
+
+# fn main() -> straumr_http::Result<()> {
+let proxies = ProxyConnector::new(Resolver::default())
+    .on_failure(|target, error| eprintln!("{target:?}: {error}"));
+let client = BlockingClient::new(Config {
+    connector: Arc::new(HttpConnector::new(proxies)),
+    ..Config::default()
+});
+let page = client.send(Request::get("https://example.com/")?)?.text()?;
+# drop(page);
+# Ok(())
+# }
+```
+
+Anything that is not HTTP takes the stream itself:
+
+```rust,no_run
+use straumr_proxy::{ProxyConnector, Target};
+
+# fn main() -> straumr_proxy::Result<()> {
+let target = Target::new("imap", "mail.example.com", 143)?;
+let stream = ProxyConnector::default().connect_blocking(&target)?;
+# drop(stream);
+# Ok(())
+# }
+```
+
+`connect` gives the same as an async stream for any executor. With the
+`tokio` feature `connect_tokio` uses the sockets of the runtime.
+
+## Where a proxy comes from
+
+`Resolver::default()` follows the machine:
+
+1. `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`, uppercase first.
+   When any proxy variable is set they decide alone.
+2. The system: Internet Options on Windows, System Configuration on macOS,
+   and GNOME, MATE, KDE or NetworkManager elsewhere. Their PAC script or
+   discovery comes before their manual proxies. `NO_PROXY` still counts.
+3. Direct.
+
+`Resolver::explicit` takes the same four values from the application and looks
+at nothing else. `Resolver::pac_url`, `pac_script` and `routes` are fixed too.
+
+A value that cannot be read fails the targets it covers. It never turns into
+a direct connection.
+
+`NO_PROXY` takes names, which cover their subdomains, addresses, CIDR ranges,
+each with an optional port, `*`, and globs. Address rules match addresses as
+written in the URL and never resolve a name. Discovered settings leave
+loopback targets alone unless the list holds `<-loopback>`. An explicit
+configuration has no such exception.
+
+`socks5://` and `socks4://` resolve the origin on this machine. `socks5h://`
+and `socks4a://` leave that to the proxy, so the name is not seen by the local
+DNS. A PAC script's `SOCKS5` means `socks5h`, as in browsers.
+
+## PAC scripts
+
+WinHTTP and CFNetwork run them on Windows and macOS. Elsewhere enable `pac`,
+which uses the Boa engine. Without it a script named by the system is an
+error, and discovery counts as having found nothing. Loops and time are
+bounded but Boa has no limit on memory, so treat the script's source as
+trusted.
+
+A script sees the origin of a secure URL only, and never a query. When the
+system's script cannot be reached the manual proxies and then a direct route
+are used, as in browsers. `PacFailure::Error` forbids that. A script that
+fails, answers with nothing usable, or comes from a server that fails TLS is
+always an error.
+
+## Logins
+
+Credentials in a proxy URL are sent as Basic or with the SOCKS login. On an
+`http` or SOCKS proxy they cross the network in the clear. They go to the
+proxy only, never into the tunnel, and no Debug output or error holds them.
+
+A refused password is remembered and not sent again until `clear_refusals`,
+so that retries do not lock the account. Until a password is known to work,
+one connection at a time tries it. An HTTP proxy can open a tunnel without
+looking at the password, which then counts as working.
+
+`ResolverBuilder::login` adds a login to a discovered proxy with that exact
+scheme, host and port.
+
+Negotiate and NTLM take a `LoginProvider`. `Sspi` is the one for Windows. It
+logs in only to the proxies its policy names, and over plain HTTP only if
+told to. These prove the user to the proxy, while only TLS proves the proxy.
+Digest is not supported.
+
+## Failover
+
+The next route is tried when a proxy never sends a byte. A refusal, a broken
+reply and a failed TLS handshake with a proxy that answered are final. A direct route is used only
+where the list of routes has one.
+
+The handshake itself is `Handshake`, which does no IO. `drive` runs it on a
+stream of your own.

@@ -1,0 +1,84 @@
+//! Windows Internet Options, as text.
+use super::{Origin, SystemSettings};
+use crate::{Bypass, Dialect, Scheme};
+
+#[derive(Debug, Default)]
+pub(crate) struct InternetOptions {
+    pub auto_detect: bool,
+    pub pac_url: Option<String>,
+    pub proxy: Option<String>,
+    pub bypass: Option<String>,
+}
+
+fn entries(list: &str) -> impl Iterator<Item = (String, &str)> {
+    list.split([';', ' ', '\t'])
+        .filter(|e| !e.is_empty())
+        .map(|e| match e.split_once('=') {
+            Some((scheme, server)) => (scheme.to_ascii_lowercase(), server),
+            None => (String::new(), e),
+        })
+}
+
+/// The proxy is `host:port` for every scheme, or entries such as
+/// `http=a:80;socks=b:1080`, where socks means version 4.
+pub(crate) fn settings(options: InternetOptions) -> SystemSettings {
+    let mut s = SystemSettings::new(Origin::Windows);
+    s.auto_detect = options.auto_detect;
+    s.pac_url = options.pac_url.filter(|u| !u.trim().is_empty());
+    s.bypass = Bypass::parse(
+        options.bypass.as_deref().unwrap_or_default(),
+        Dialect::WinInet,
+    );
+    for (key, server) in entries(options.proxy.as_deref().unwrap_or_default()) {
+        match key.as_str() {
+            "" => {
+                s.set("http", server, Scheme::Http);
+                s.set("https", server, Scheme::Http);
+            }
+            "socks" => s.set("socks", server, Scheme::Socks4),
+            key => s.set(key, server, Scheme::Http),
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Route, Target};
+
+    fn read(proxy: &str, bypass: &str) -> SystemSettings {
+        settings(InternetOptions {
+            proxy: Some(proxy.into()),
+            bypass: Some(bypass.into()),
+            ..Default::default()
+        })
+    }
+    fn via(s: &SystemSettings, url: &str) -> String {
+        match &s.manual(&Target::parse(url).unwrap()).unwrap()[0] {
+            Route::Direct => "direct".into(),
+            Route::Proxy(p) => p.to_string(),
+        }
+    }
+    #[test]
+    fn internet_options() {
+        let s = read("proxy.corp:8080", "*.corp;<local>;192.168.*");
+        assert_eq!(via(&s, "https://a.x/"), "http://proxy.corp:8080");
+        assert_eq!(via(&s, "http://a.x/"), "http://proxy.corp:8080");
+        for direct in ["http://a.corp/", "https://intranet/", "http://192.168.3.4/"] {
+            assert_eq!(via(&s, direct), "direct");
+        }
+        let s = read("http=a:80;https=b:443;ftp=c:21;socks=d:1080", "");
+        assert_eq!(via(&s, "wss://a.x/"), "http://b:443");
+        assert_eq!(s.socks.as_ref().unwrap().to_string(), "socks4://d:1080");
+        assert_eq!(via(&read("http=a:80", ""), "https://a.x/"), "direct");
+        assert!(!settings(InternetOptions::default()).configured());
+        let s = settings(InternetOptions {
+            auto_detect: true,
+            pac_url: Some("http://pac.corp/p.pac".into()),
+            ..Default::default()
+        });
+        assert!(s.uses_pac() && s.auto_detect);
+        assert_eq!(s.pac_url.as_deref(), Some("http://pac.corp/p.pac"));
+    }
+}

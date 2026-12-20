@@ -1,0 +1,409 @@
+//! Tunnels through real proxies, and proxies that misbehave.
+mod support;
+use futures_lite::{AsyncReadExt, AsyncWriteExt, future::block_on};
+use std::{
+    io::{Read, Write},
+    net::{SocketAddr, TcpListener},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use straumr_proxy::{Error, Proxy, ProxyConnector, Resolver, Route, Target, TlsPolicy};
+use support::*;
+
+fn through(routes: &[&str]) -> ProxyConnector {
+    let routes = routes
+        .iter()
+        .map(|r| match *r {
+            "direct" => Route::Direct,
+            url => Route::Proxy(Proxy::parse(url).unwrap()),
+        })
+        .collect();
+    ProxyConnector::new(Resolver::routes(routes)).with_timeout(Duration::from_secs(10))
+}
+fn at(addr: SocketAddr) -> Target {
+    Target::new("smtp", "localhost", addr.port()).unwrap()
+}
+fn talk(s: &mut (impl Read + Write)) {
+    let mut hello = [0; 6];
+    s.read_exact(&mut hello).unwrap();
+    assert_eq!(&hello, b"hello\n");
+    let data: Vec<u8> = (0..100_000u32).map(|i| i as u8).collect();
+    for part in data.chunks(10_000) {
+        s.write_all(part).unwrap();
+        s.flush().unwrap();
+        let mut back = vec![0; part.len()];
+        s.read_exact(&mut back).unwrap();
+        assert!(back == part);
+    }
+}
+async fn talk_async(s: &mut straumr_proxy::Tunnel) {
+    let mut hello = [0; 6];
+    AsyncReadExt::read_exact(s, &mut hello).await.unwrap();
+    assert_eq!(&hello, b"hello\n");
+    AsyncWriteExt::write_all(s, b"ping").await.unwrap();
+    AsyncWriteExt::flush(s).await.unwrap();
+    let mut back = [0; 4];
+    AsyncReadExt::read_exact(s, &mut back).await.unwrap();
+    assert_eq!(&back, b"ping");
+}
+
+#[test]
+fn every_scheme() {
+    let origin = greeter();
+    let (server, policy) = identity(&[]);
+    let (plain, log) = proxy(Rules::default());
+    let (secure, _) = proxy(Rules {
+        tls: Some(server),
+        ..Rules::default()
+    });
+    for (route, sent) in [
+        ("direct".to_string(), None),
+        (format!("http://{plain}"), Some(&b"localhost"[..])),
+        (format!("socks4a://{plain}"), Some(b"localhost")),
+        (format!("socks5h://{plain}"), Some(b"localhost")),
+        // Resolved here, so the proxy never hears the name.
+        (format!("socks4://{plain}"), Some(&[127, 0, 0, 1])),
+        (format!("socks5://{plain}"), Some(&[0, 0, 1])),
+        (format!("https://localhost:{}", secure.port()), None),
+    ] {
+        log.lock().unwrap().clear();
+        let c = through(&[&route]).with_proxy_tls(policy.clone());
+        talk(&mut c.connect_blocking(&at(origin)).unwrap());
+        block_on(async { talk_async(&mut c.connect(&at(origin)).await.unwrap()).await });
+        let log = log.lock().unwrap();
+        if let Some(sent) = sent {
+            assert!(log.iter().all(|l| l.windows(sent.len()).any(|w| w == sent)));
+            if sent != b"localhost" {
+                let name = b"localhost";
+                assert!(!log.iter().any(|l| l.windows(name.len()).any(|w| w == name)));
+            }
+        }
+    }
+    let tunnel = through(&[&format!("http://{plain}")])
+        .connect_blocking(&at(origin))
+        .unwrap();
+    talk(&mut tunnel.into_tcp().expect("a plain socket"));
+}
+#[cfg(feature = "tokio")]
+#[tokio::test(flavor = "multi_thread")]
+async fn tokio_sockets() {
+    let origin = greeter();
+    let (server, policy) = identity(&[]);
+    let (secure, _) = proxy(Rules {
+        tls: Some(server),
+        ..Rules::default()
+    });
+    let route = format!("https://localhost:{}", secure.port());
+    let c = through(&[&route]).with_proxy_tls(policy);
+    let mut s = c.connect_tokio(&at(origin)).await.unwrap();
+    talk_async(&mut s).await;
+    tokio::io::AsyncWriteExt::shutdown(&mut s).await.unwrap();
+}
+#[test]
+fn logins() {
+    let origin = greeter();
+    for (scheme, login) in [("http", "Basic dTpw"), ("socks5h", "u\0p")] {
+        let (addr, log) = proxy(Rules {
+            login: Some(login.into()),
+            ..Rules::default()
+        });
+        let with = |user: &str| through(&[&format!("{scheme}://{user}{addr}"), "direct"]);
+        talk(&mut with("u:p@").connect_blocking(&at(origin)).unwrap());
+        assert!(matches!(
+            with("").connect_blocking(&at(origin)),
+            Err(Error::AuthenticationRequired)
+        ));
+        let wrong = with("u:wrong@");
+        block_on(wrong.check(&at(origin))).unwrap();
+        log.lock().unwrap().clear();
+        // Together or in turn, a wrong password is sent once.
+        thread::scope(|s| {
+            for _ in 0..6 {
+                s.spawn(|| {
+                    assert!(matches!(
+                        wrong.connect_blocking(&at(origin)),
+                        Err(Error::AuthenticationRejected)
+                    ));
+                });
+            }
+        });
+        assert_eq!(log.lock().unwrap().len(), 1);
+        assert!(matches!(
+            block_on(wrong.check(&at(origin))),
+            Err(Error::AuthenticationRejected)
+        ));
+        wrong.clone().clear_refusals();
+        block_on(wrong.check(&at(origin))).unwrap();
+        assert!(wrong.connect_blocking(&at(origin)).is_err());
+        assert_eq!(log.lock().unwrap().len(), 2);
+    }
+}
+#[test]
+fn proxy_certificates() {
+    let origin = greeter();
+    let (server, policy) = identity(&[]);
+    let (_, other) = identity(&[]);
+    let (addr, log) = proxy(Rules {
+        tls: Some(server),
+        ..Rules::default()
+    });
+    let name = format!("https://u:p@localhost:{}", addr.port());
+    let address = format!("https://u:p@{addr}");
+    // Not trusted, and trusted under another name. Neither goes on to the
+    // direct route, and neither sends a request.
+    for (route, trust) in [(&name, &other), (&address, &policy)] {
+        let c = through(&[route, "direct"]).with_proxy_tls(trust.clone());
+        let e = c.connect_blocking(&at(origin)).unwrap_err();
+        assert!(
+            matches!(
+                e,
+                Error::ProxyTls {
+                    certificate: true,
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
+    }
+    assert!(log.lock().unwrap().is_empty());
+    let any = TlsPolicy::dangerously_accept_invalid_certificates();
+    let c = through(&[&address]).with_proxy_tls(any);
+    talk(&mut c.connect_blocking(&at(origin)).unwrap());
+}
+#[test]
+fn failover() {
+    let origin = greeter();
+    let (live, _) = proxy(Rules::default());
+    let (live, down) = (format!("http://{live}"), format!("http://{}", dead()));
+    let counted = |reply: &'static [u8]| {
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        let addr = serve(move |mut s| {
+            seen.fetch_add(1, SeqCst);
+            head(&mut s);
+            let _ = s.write_all(reply);
+        });
+        (format!("http://{addr}"), count)
+    };
+    // Nobody there, and somebody who hangs up without a word.
+    let (mute, count) = counted(b"");
+    let c = through(&[&down, &mute, &live]);
+    talk(&mut c.connect_blocking(&at(origin)).unwrap());
+    assert_eq!(count.load(SeqCst), 1);
+    assert!(matches!(
+        through(&[&down]).connect_blocking(&at(origin)),
+        Err(Error::Dial(_))
+    ));
+    // Any answer ends the search, even where a direct route is next.
+    for reply in [
+        &b"HTTP/1.1 502 Bad\r\n\r\n"[..],
+        b"HTTP/1.1 403 No\r\n\r\n",
+        b"H",
+        b"garbage\r\n\r\n",
+    ] {
+        let (addr, _) = counted(reply);
+        let c = through(&[&addr, "direct"]);
+        assert!(c.connect_blocking(&at(origin)).is_err(), "{reply:?}");
+    }
+}
+#[test]
+fn a_proxy_that_is_down_goes_last_but_not_behind_direct() {
+    let origin = greeter();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let first = format!("http://{addr}");
+    let (second, seen) = proxy(Rules::default());
+    let c = through(&[&first, &format!("http://{second}"), "direct"]);
+    c.connect_blocking(&at(origin)).unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    // Back up, and it has to wait behind the proxy that works.
+    let Ok(listener) = TcpListener::bind(addr) else {
+        return;
+    };
+    listener.set_nonblocking(true).unwrap();
+    c.connect_blocking(&at(origin)).unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert!(listener.accept().is_err());
+}
+#[test]
+fn socks_tries_the_other_addresses() {
+    // localhost has one address on some machines, so ask for a name that
+    // always has several only through the first refusal.
+    let origin = greeter();
+    let tries = Arc::new(AtomicUsize::new(0));
+    let seen = tries.clone();
+    let addr = serve(move |mut s| {
+        let mut buf = [0; 64];
+        let _ = s.read(&mut buf);
+        let _ = s.write_all(&[5, 2]);
+        let _ = s.read(&mut buf);
+        let _ = s.write_all(&[1, 0]);
+        let _ = s.read(&mut buf);
+        if seen.fetch_add(1, SeqCst) == 0 {
+            let _ = s.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]);
+        }
+        // The second connection goes silent.
+        thread::sleep(Duration::from_secs(3));
+    });
+    let c = through(&[&format!("socks5://u:p@{addr}"), "direct"])
+        .with_timeout(Duration::from_millis(1500));
+    let e = c.connect_blocking(&at(origin)).unwrap_err();
+    // The refusal survives the silence, and direct is never tried.
+    assert!(matches!(e, Error::Socks(4)), "{e:?}");
+}
+#[test]
+fn timeouts() {
+    let origin = greeter();
+    let slow = serve(|mut s| {
+        head(&mut s);
+        // Never silent for long, so a limit on each read would not end it.
+        for b in b"HTTP/1.1 200 OK\r\nX: ".iter().chain(&[b'x'; 500]) {
+            if s.write_all(&[*b]).is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let silent = serve(|_s| thread::sleep(LIMIT));
+    for route in [
+        format!("http://{slow}"),
+        format!("http://{silent}"),
+        format!("socks5h://{silent}"),
+        format!("https://{silent}"),
+    ] {
+        let start = Instant::now();
+        let c = through(&[&route]).with_timeout(Duration::from_millis(400));
+        let e = c.connect_blocking(&at(origin)).unwrap_err();
+        assert!(matches!(e, Error::Timeout), "{route} {e:?}");
+        assert!(start.elapsed() < Duration::from_secs(4));
+    }
+    // A silent proxy leaves time for the next route.
+    let c = through(&[&format!("http://{silent}"), "direct"]).with_timeout(Duration::from_secs(2));
+    talk(&mut c.connect_blocking(&at(origin)).unwrap());
+}
+#[test]
+fn bytes_after_the_reply_belong_to_the_tunnel() {
+    const REPLY: &[u8] = b"HTTP/1.1 200 OK\r\n\r\nhello\nHTTP/1.1 407 No\r\n\r\n";
+    let plain = serve(|mut s| {
+        head(&mut s);
+        let _ = s.write_all(REPLY);
+        thread::sleep(Duration::from_millis(200));
+    });
+    let (server, policy) = identity(&[]);
+    let secure = serve(move |s| {
+        use straumr_proxy::straumr_tls::{TlsStream, tls::Connection};
+        let mut s = TlsStream::new(s, Connection::server(&server).unwrap()).unwrap();
+        head(&mut s);
+        // One record, so the session decrypts all of it at once.
+        s.write_all(REPLY).unwrap();
+        s.close().unwrap();
+    });
+    for route in [
+        format!("http://{plain}"),
+        format!("https://localhost:{}", secure.port()),
+    ] {
+        let c = through(&[&route]).with_proxy_tls(policy.clone());
+        let expected = &REPLY[19..];
+        let mut got = Vec::new();
+        let target = Target::new("x", "o.x", 1).unwrap();
+        c.connect_blocking(&target)
+            .unwrap()
+            .read_to_end(&mut got)
+            .unwrap();
+        assert_eq!(got, expected);
+        let got = block_on(async {
+            let mut got = Vec::new();
+            let mut s = c.connect(&target).await.unwrap();
+            AsyncReadExt::read_to_end(&mut s, &mut got).await.unwrap();
+            got
+        });
+        assert_eq!(got, expected);
+    }
+}
+#[test]
+fn a_proxy_that_fails_tls_after_answering_is_final() {
+    let origin = greeter();
+    for reply in [
+        &[21, 3, 3, 0, 2, 2, 40][..],
+        &[22, 3],
+        b"HTTP/1.1 400 Bad\r\n\r\n",
+    ] {
+        let addr = serve(move |mut s| {
+            let mut hello = [0; 1024];
+            let _ = s.read(&mut hello);
+            let _ = s.write_all(reply);
+        });
+        let c = through(&[&format!("https://{addr}"), "direct"]);
+        let e = c.connect_blocking(&at(origin)).unwrap_err();
+        let expected = matches!(
+            e,
+            Error::ProxyTls {
+                certificate: false,
+                ..
+            }
+        );
+        assert!(expected, "{reply:?} {e:?}");
+    }
+}
+#[test]
+fn half_a_reply_to_a_password_slows_the_next_attempt() {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let count = seen.clone();
+    let addr = serve(move |mut s| {
+        head(&mut s);
+        count.fetch_add(1, SeqCst);
+        let _ = s.write_all(b"H");
+    });
+    let c = through(&[&format!("http://u:p@{addr}")]).with_timeout(Duration::from_millis(500));
+    let target = Target::new("x", "o.x", 1).unwrap();
+    assert!(matches!(c.connect_blocking(&target), Err(Error::Closed)));
+    assert!(matches!(c.connect_blocking(&target), Err(Error::Timeout)));
+    assert_eq!(seen.load(SeqCst), 1);
+}
+#[test]
+fn tls_traffic_without_data_comes_to_an_end() {
+    use straumr_proxy::straumr_tls::tls::{Connection, Step};
+    let (server, policy) = identity(&[]);
+    let addr = serve(move |mut s| {
+        let mut conn = Connection::server(&server).unwrap();
+        let mut buf = [0; 16384];
+        while !conn.is_handshake_complete() {
+            match conn.drive().unwrap() {
+                Step::WantWrite => s.write_all(&conn.pop().unwrap()).unwrap(),
+                _ => {
+                    let n = s.read(&mut buf).unwrap();
+                    conn.feed(&buf[..n]).unwrap();
+                }
+            }
+        }
+        // Valid key updates for ever, and never an answer to CONNECT.
+        loop {
+            let mut out = Vec::new();
+            for _ in 0..500 {
+                if conn.request_key_update().is_err() {
+                    return;
+                }
+                out.extend(conn.pop().unwrap());
+            }
+            if s.write_all(&out).is_err() {
+                return;
+            }
+        }
+    });
+    let start = Instant::now();
+    let c = through(&[&format!("https://localhost:{}", addr.port())]).with_proxy_tls(policy);
+    assert!(
+        c.connect_blocking(&Target::new("x", "o.x", 1).unwrap())
+            .is_err()
+    );
+    assert!(start.elapsed() < Duration::from_secs(12));
+}
+#[test]
+fn this_machine_can_be_read() {
+    straumr_proxy::SystemSettings::read(Duration::from_secs(5)).unwrap();
+}

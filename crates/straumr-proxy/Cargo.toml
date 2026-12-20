@@ -1,0 +1,54 @@
+[package]
+name = "straumr-proxy"
+description = "Proxy discovery, NO_PROXY rules and tunnels: CONNECT, SOCKS, TLS to the proxy, with a sans-IO handshake"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["http", "webpki-roots"]
+# The straumr-http Connector.
+http = ["dep:straumr-http"]
+# Dial on tokio sockets. The caller's runtime needs IO enabled.
+tokio = ["dep:tokio", "dep:tokio-util", "straumr-http?/tokio"]
+# Run PAC scripts with the Boa engine. Windows and macOS run them natively.
+pac = ["http", "dep:boa_engine"]
+webpki-roots = ["straumr-tls/webpki-roots"]
+native-roots = ["straumr-tls/native-roots"]
+
+[dependencies]
+straumr-tls = { path = "../straumr-tls", version = "0.1.0", default-features = false, features = ["client"] }
+straumr-http = { path = "../straumr-http", version = "0.1.0", optional = true }
+async-io = "2"
+async-lock = "3"
+async-net = "2"
+blocking = "1"
+futures-lite = "2"
+socket2 = "0.6"
+url = "2"
+http = "1"
+percent-encoding = "2"
+base64 = "0.23"
+tokio = { version = "1", optional = true, features = ["net"] }
+tokio-util = { version = "0.7", optional = true, features = ["compat"] }
+boa_engine = { version = "0.22", optional = true, default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Credentials",
+    "Win32_System_Rpc",
+] }
+
+[dev-dependencies]
+straumr-tls = { path = "../straumr-tls", features = ["server"] }
+proptest = { version = "1", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[lints.rust]
+# Set by hand to type-check the macOS module on another host.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(straumr_check_macos)"] }

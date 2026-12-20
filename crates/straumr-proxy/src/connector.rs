@@ -1,0 +1,587 @@
+//! Takes a target through its routes to an open stream.
+use crate::{
+    Error, Handshake, Limits, LoginProvider, Proxy, Resolver, Result, Route, Step, Target,
+    TlsPolicy,
+    logins::{Logins, Permit},
+    proxy::bare,
+    socket::{Reactor, Socket, dial, resolve},
+    tls::{TlsStream, is_certificate_error},
+};
+use futures_lite::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, future};
+use std::{
+    collections::HashMap,
+    fmt, io,
+    net::{SocketAddr, TcpStream},
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    task::{Context, Poll},
+    time::{Duration, Instant},
+};
+
+type Observer = dyn Fn(&Target, &Error) + Send + Sync;
+#[derive(Default)]
+struct Shared {
+    logins: Logins,
+    /// Proxies that could not be reached, and when.
+    down: Mutex<HashMap<String, Instant>>,
+}
+
+/// Opens connections along the routes a `Resolver` chooses. Clones share what
+/// is known about proxies: refused logins and proxies that are down.
+///
+/// The next route is tried only when a proxy never answered: no connection or
+/// not a byte, TLS included. A refusal, a broken reply and a proxy that fails
+/// to authenticate itself are final.
+#[derive(Clone)]
+pub struct ProxyConnector {
+    resolver: Resolver,
+    timeout: Duration,
+    keepalive: Option<Duration>,
+    limits: Limits,
+    proxy_tls: TlsPolicy,
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    pub(crate) origin_tls: TlsPolicy,
+    provider: Option<Arc<dyn LoginProvider>>,
+    observer: Option<Arc<Observer>>,
+    shared: Arc<Shared>,
+}
+impl fmt::Debug for ProxyConnector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProxyConnector(..)")
+    }
+}
+impl Default for ProxyConnector {
+    fn default() -> Self {
+        Self::new(Resolver::default())
+    }
+}
+
+/// How far an attempt came. It outlives the attempt when time runs out.
+#[derive(Default)]
+struct Progress {
+    contacted: AtomicBool,
+    connected: AtomicBool,
+    /// The proxy sent a byte, in TLS or after it.
+    answered: AtomicBool,
+    /// The first refusal, while other addresses of the origin are tried.
+    refusal: Mutex<Option<Error>>,
+}
+
+pub(crate) async fn until<T>(end: Instant, f: impl Future<Output = Result<T>>) -> Result<T> {
+    let result = future::or(f, async {
+        async_io::Timer::at(end).await;
+        Err(Error::Timeout)
+    })
+    .await;
+    // An executor that was held up can find both ready.
+    if result.is_ok() && Instant::now() >= end {
+        return Err(Error::Timeout);
+    }
+    result
+}
+
+impl ProxyConnector {
+    pub fn new(resolver: Resolver) -> Self {
+        Self {
+            resolver,
+            timeout: Duration::from_secs(9),
+            keepalive: Some(Duration::from_secs(60)),
+            limits: Limits::default(),
+            proxy_tls: TlsPolicy::default(),
+            origin_tls: TlsPolicy::default(),
+            provider: None,
+            observer: None,
+            shared: Arc::default(),
+        }
+    }
+    /// For everything from the lookup to the open stream, 9 seconds by
+    /// default. Routes that remain share what is left of it. Keep it below
+    /// the connect timeout of an HTTP client on top, or that client gives up
+    /// before the second route has its turn.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+    /// TCP keepalive, 60 seconds by default. An HTTP client's own setting
+    /// takes precedence.
+    pub fn with_keepalive(mut self, keepalive: Option<Duration>) -> Self {
+        self.keepalive = keepalive;
+        self
+    }
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+    /// How an `https://` proxy is authenticated.
+    pub fn with_proxy_tls(mut self, policy: TlsPolicy) -> Self {
+        self.proxy_tls = policy;
+        self
+    }
+    /// How the origin of an HTTPS request is authenticated.
+    pub fn with_origin_tls(mut self, policy: TlsPolicy) -> Self {
+        self.origin_tls = policy;
+        self
+    }
+    /// Negotiate and NTLM logins.
+    pub fn with_login(mut self, provider: Arc<dyn LoginProvider>) -> Self {
+        self.provider = Some(provider);
+        self
+    }
+    /// Called with every error returned from here. Under an HTTP client that
+    /// reduces errors to a kind, this is where the reason is.
+    pub fn on_failure(
+        mut self,
+        observer: impl Fn(&Target, &Error) + Send + Sync + 'static,
+    ) -> Self {
+        self.observer = Some(Arc::new(observer));
+        self
+    }
+    pub fn resolver(&self) -> &Resolver {
+        &self.resolver
+    }
+    /// Allow refused credentials to be sent again, after the user has dealt
+    /// with the problem. Attempts that began earlier cannot undo this.
+    pub fn clear_refusals(&self) {
+        self.shared.logins.clear();
+    }
+    /// Fail if the first route for this target needs credentials that its
+    /// proxy has refused. Nothing is sent. A later connection looks its route
+    /// up again and checks for itself.
+    pub async fn check(&self, target: &Target) -> Result<()> {
+        match self.lookup(target).await?.first() {
+            Some(Route::Proxy(p)) if self.shared.logins.refused(p) => {
+                Err(Error::AuthenticationRejected)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Open a stream to the target on async-io sockets. It works under any
+    /// executor. TLS to the origin is up to the caller.
+    pub async fn connect(&self, target: &Target) -> Result<Tunnel> {
+        let end = Instant::now() + self.timeout;
+        self.report(
+            target,
+            self.open(target, None, Reactor::AsyncIo, self.keepalive, end)
+                .await,
+        )
+    }
+    /// The same on sockets of the tokio runtime this is called in.
+    #[cfg(feature = "tokio")]
+    pub async fn connect_tokio(&self, target: &Target) -> Result<Tunnel> {
+        let end = Instant::now() + self.timeout;
+        self.report(
+            target,
+            self.open(target, None, Reactor::Tokio, self.keepalive, end)
+                .await,
+        )
+    }
+    /// The same for blocking code. The socket has no timeouts set.
+    pub fn connect_blocking(&self, target: &Target) -> Result<BlockingTunnel> {
+        let tunnel = future::block_on(self.connect(target))?;
+        self.report(target, tunnel.into_blocking().map_err(Error::Io))
+    }
+
+    pub(crate) fn report<T>(&self, target: &Target, result: Result<T>) -> Result<T> {
+        if let (Err(e), Some(observer)) = (&result, &self.observer) {
+            observer(target, e);
+        }
+        result
+    }
+    #[cfg(feature = "http")]
+    pub(crate) fn deadline(&self) -> Instant {
+        Instant::now() + self.timeout
+    }
+    async fn lookup(&self, target: &Target) -> Result<Vec<Route>> {
+        let (resolver, target) = (self.resolver.clone(), target.clone());
+        blocking::unblock(move || resolver.lookup(&target)).await
+    }
+    /// `address` replaces the resolved address of the origin. A proxy is
+    /// asked for that address then.
+    pub(crate) async fn open(
+        &self,
+        target: &Target,
+        address: Option<SocketAddr>,
+        reactor: Reactor,
+        keepalive: Option<Duration>,
+        end: Instant,
+    ) -> Result<Tunnel> {
+        let routes = until(end, self.lookup(target)).await?;
+        let routes = self.order(routes);
+        let asked = match address {
+            Some(a) => {
+                let mut asked = Target::new(target.scheme(), &a.ip().to_string(), a.port())?;
+                asked.path.clone_from(&target.path);
+                asked
+            }
+            None => target.clone(),
+        };
+        let mut left = routes.len();
+        let mut last = Error::Timeout;
+        for route in routes {
+            let now = Instant::now();
+            let share = now + end.saturating_duration_since(now) / left.max(1) as u32;
+            left -= 1;
+            let error = match &route {
+                Route::Direct => {
+                    let attempt = async {
+                        let list = resolve(&bare(&asked.host), asked.port).await?;
+                        let socket = dial(list, reactor, keepalive).await?;
+                        Ok(Tunnel(Inner::Tcp(socket)))
+                    };
+                    match until(share, attempt).await {
+                        Ok(tunnel) => return Ok(tunnel),
+                        Err(e) => e,
+                    }
+                }
+                Route::Proxy(proxy) => {
+                    let seen = Progress::default();
+                    let attempt = self.attempt(proxy, &asked, reactor, keepalive, &seen);
+                    let e = match until(share, attempt).await {
+                        Ok(tunnel) => {
+                            self.down().remove(&proxy.to_string());
+                            return Ok(tunnel);
+                        }
+                        Err(e) => e,
+                    };
+                    let silent = match &e {
+                        Error::Dial(_) | Error::Timeout | Error::Closed | Error::Io(_) => true,
+                        Error::ProxyTls { certificate, .. } => !certificate,
+                        _ => false,
+                    };
+                    if silent && seen.contacted.load(Relaxed) && !seen.connected.load(Relaxed) {
+                        self.down().insert(proxy.to_string(), Instant::now());
+                    }
+                    if !silent || seen.answered.load(Relaxed) {
+                        // A refusal is worth more than the silence after it.
+                        let refusal = seen.refusal.into_inner();
+                        return Err(match refusal.unwrap_or_else(|e| e.into_inner()) {
+                            Some(refusal) if silent => refusal,
+                            _ => e,
+                        });
+                    }
+                    e
+                }
+            };
+            last = error;
+        }
+        Err(last)
+    }
+    fn down(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
+        let mut down = self.shared.down.lock().unwrap_or_else(|e| e.into_inner());
+        down.retain(|_, at| at.elapsed() < Duration::from_secs(300));
+        down
+    }
+    /// Proxies that are down go last, but never behind a direct route: a
+    /// failure must not send later traffic around the proxies.
+    fn order(&self, mut routes: Vec<Route>) -> Vec<Route> {
+        let down = self.down();
+        if !down.is_empty() {
+            for proxies in routes.split_mut(|r| *r == Route::Direct) {
+                proxies.sort_by_key(
+                    |r| matches!(r, Route::Proxy(p) if down.contains_key(&p.to_string())),
+                );
+            }
+        }
+        routes
+    }
+
+    async fn attempt(
+        &self,
+        proxy: &Proxy,
+        target: &Target,
+        reactor: Reactor,
+        keepalive: Option<Duration>,
+        seen: &Progress,
+    ) -> Result<Tunnel> {
+        let targets = if proxy.scheme.resolves_locally() && target.ip().is_none() {
+            let v4 = proxy.scheme == crate::Scheme::Socks4;
+            let list: Vec<_> = resolve(&bare(&target.host), target.port)
+                .await?
+                .into_iter()
+                .filter(|a| a.is_ipv4() || !v4)
+                .take(4)
+                .map(|a| Target::new(target.scheme(), &a.ip().to_string(), a.port()))
+                .collect::<Result<_>>()?;
+            if list.is_empty() {
+                return Err(Error::Unsupported("an IPv6 target through SOCKS 4"));
+            }
+            list
+        } else {
+            vec![target.clone()]
+        };
+        let mut permit = self.shared.logins.admit(proxy).await?;
+        let mut left = targets.len();
+        for target in &targets {
+            left -= 1;
+            let mut handshake =
+                Handshake::with(proxy, target, self.limits.clone(), self.provider.clone())?;
+            let result = loop {
+                seen.contacted.store(true, Relaxed);
+                let mut tunnel = self.reach(proxy, reactor, keepalive, seen).await?;
+                seen.connected.store(true, Relaxed);
+                match negotiate(&mut tunnel, &mut handshake, seen, &mut permit).await {
+                    Ok(true) => break Ok(tunnel),
+                    Ok(false) => handshake.reconnected(),
+                    Err(e) => break Err(e),
+                }
+            };
+            if let Some(permit) = &permit {
+                if handshake.accepted() {
+                    permit.accepted();
+                }
+                if matches!(result, Err(Error::AuthenticationRejected)) {
+                    permit.refused();
+                }
+            }
+            match result {
+                // Network or host unreachable, refused, or expired. Version 4
+                // has one code for everything, which says too little.
+                Err(Error::Socks(code @ 3..=6)) if left > 0 => {
+                    let mut refusal = seen.refusal.lock().unwrap_or_else(|e| e.into_inner());
+                    refusal.get_or_insert(Error::Socks(code));
+                }
+                result => return result,
+            }
+        }
+        Err(Error::Invalid("target host"))
+    }
+    /// A stream to the proxy itself.
+    async fn reach(
+        &self,
+        proxy: &Proxy,
+        reactor: Reactor,
+        keepalive: Option<Duration>,
+        seen: &Progress,
+    ) -> Result<Tunnel> {
+        let host = bare(&proxy.host);
+        let list = resolve(&host, proxy.port).await?;
+        let socket = dial(list, reactor, keepalive).await?;
+        if proxy.scheme != crate::Scheme::Https {
+            return Ok(Tunnel(Inner::Tcp(socket)));
+        }
+        let offer: &[&[u8]] = &[b"http/1.1"];
+        let tls = self.proxy_tls.connect(socket, &host, offer, &seen.answered);
+        match tls.await {
+            Ok(tls) => Ok(Tunnel(Inner::Tls(Box::new(tls)))),
+            Err(source) => Err(Error::ProxyTls {
+                certificate: is_certificate_error(&source),
+                source,
+            }),
+        }
+    }
+}
+
+/// Run a handshake. False asks for a new connection.
+async fn negotiate(
+    io: &mut Tunnel,
+    handshake: &mut Handshake,
+    seen: &Progress,
+    permit: &mut Option<Permit>,
+) -> Result<bool> {
+    let mut buf = [0; 4096];
+    let mut flushed = true;
+    loop {
+        // Copied out, since a login in progress cannot be shared across an
+        // await in a future that moves between threads.
+        let (bytes, max) = match handshake.step() {
+            Step::Open => return Ok(true),
+            Step::Reconnect => return Ok(false),
+            Step::Send(bytes) => (bytes.to_vec(), 0),
+            Step::Receive(max) => (Vec::new(), max.min(buf.len())),
+        };
+        if max == 0 {
+            let mut secret = permit.as_mut().filter(|_| handshake.holds_secret());
+            let write = std::future::poll_fn(|cx| {
+                // Asked each time, since the socket can take a while to have
+                // room and the password can be refused elsewhere meanwhile.
+                if let Some(permit) = &mut secret {
+                    if let Err(e) = permit.check() {
+                        return Poll::Ready(Err(e));
+                    }
+                    permit.pending = true;
+                }
+                Pin::new(&mut *io).poll_write(cx, &bytes).map_err(Error::Io)
+            });
+            match write.await? {
+                0 => return Err(handshake.eof()),
+                n => handshake.sent(n),
+            }
+            flushed = false;
+            continue;
+        }
+        if !std::mem::replace(&mut flushed, true) {
+            io.flush().await.map_err(Error::Io)?;
+        }
+        let n = io.read(&mut buf[..max]).await.map_err(Error::Io)?;
+        if n == 0 {
+            return Err(handshake.eof());
+        }
+        seen.answered.store(true, Relaxed);
+        let result = handshake.received(&buf[..n]);
+        // Only a whole reply says anything about the password.
+        let settled = match &result {
+            Ok(()) => !matches!(handshake.step(), Step::Receive(_)),
+            Err(e) => !matches!(e, Error::Protocol(_)),
+        };
+        if let Some(permit) = permit
+            && settled
+        {
+            permit.pending = false;
+        }
+        result?;
+    }
+}
+
+enum Inner {
+    Tcp(Socket),
+    Tls(Box<TlsStream<Socket>>),
+}
+/// An open stream to a target, direct or through a proxy. It implements the
+/// futures-io traits, and those of tokio with the `tokio` feature.
+pub struct Tunnel(Inner);
+impl fmt::Debug for Tunnel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Tunnel(..)")
+    }
+}
+impl Tunnel {
+    /// Hand an idle stream to blocking code.
+    pub fn into_blocking(self) -> io::Result<BlockingTunnel> {
+        Ok(BlockingTunnel(match self.0 {
+            Inner::Tcp(socket) => Blocking::Tcp(socket.into_std()?),
+            Inner::Tls(tls) => {
+                let (socket, conn, rest) = tls.into_parts()?;
+                Blocking::Tls {
+                    stream: Box::new(straumr_tls::TlsStream::new(socket.into_std()?, conn)?),
+                    rest: io::Cursor::new(rest),
+                }
+            }
+        }))
+    }
+}
+impl AsyncRead for Tunnel {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut self.get_mut().0 {
+            Inner::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            Inner::Tls(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+impl AsyncWrite for Tunnel {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut self.get_mut().0 {
+            Inner::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            Inner::Tls(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.get_mut().0 {
+            Inner::Tcp(s) => Pin::new(s).poll_flush(cx),
+            Inner::Tls(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.get_mut().0 {
+            Inner::Tcp(s) => Pin::new(s).poll_close(cx),
+            Inner::Tls(s) => Pin::new(s).poll_close(cx),
+        }
+    }
+}
+#[cfg(feature = "tokio")]
+impl tokio::io::AsyncRead for Tunnel {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let n = std::task::ready!(AsyncRead::poll_read(self, cx, buf.initialize_unfilled()))?;
+        buf.advance(n);
+        Poll::Ready(Ok(()))
+    }
+}
+#[cfg(feature = "tokio")]
+impl tokio::io::AsyncWrite for Tunnel {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        AsyncWrite::poll_write(self, cx, buf)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        AsyncWrite::poll_flush(self, cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        AsyncWrite::poll_close(self, cx)
+    }
+}
+
+enum Blocking {
+    Tcp(TcpStream),
+    Tls {
+        stream: Box<straumr_tls::TlsStream<TcpStream>>,
+        /// Tunnel bytes that were decrypted along with the proxy's reply.
+        rest: io::Cursor<Vec<u8>>,
+    },
+}
+/// A `Tunnel` for blocking code.
+pub struct BlockingTunnel(Blocking);
+impl fmt::Debug for BlockingTunnel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BlockingTunnel(..)")
+    }
+}
+impl BlockingTunnel {
+    /// The TCP socket below any TLS, for setting timeouts. Reading from or
+    /// writing to it would corrupt a TLS session.
+    pub fn socket(&mut self) -> &TcpStream {
+        match &mut self.0 {
+            Blocking::Tcp(s) => s,
+            Blocking::Tls { stream, .. } => stream.get_mut(),
+        }
+    }
+    /// The plain socket, unless TLS to the proxy wraps it.
+    pub fn into_tcp(self) -> std::result::Result<TcpStream, Self> {
+        match self.0 {
+            Blocking::Tcp(s) => Ok(s),
+            tls => Err(Self(tls)),
+        }
+    }
+}
+impl io::Read for BlockingTunnel {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match &mut self.0 {
+            Blocking::Tcp(s) => s.read(buf),
+            Blocking::Tls { stream, rest } => match rest.read(buf)? {
+                0 => stream.read(buf),
+                n => Ok(n),
+            },
+        }
+    }
+}
+impl io::Write for BlockingTunnel {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match &mut self.0 {
+            Blocking::Tcp(s) => s.write(buf),
+            Blocking::Tls { stream, .. } => stream.write(buf),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match &mut self.0 {
+            Blocking::Tcp(s) => s.flush(),
+            Blocking::Tls { stream, .. } => stream.flush(),
+        }
+    }
+}
