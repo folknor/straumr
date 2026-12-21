@@ -1,7 +1,7 @@
 //! Trust from the platform verifier or an installed root bundle.
-use crate::tls::{AlertDescription, ConfigBuilder, Error};
+use crate::tls::{AlertDescription, CertificateVerifier, ConfigBuilder, Error, RootCertStore};
 use crate::x509::Certificate;
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 use std::io;
 
 #[cfg(any(windows, test))]
@@ -9,7 +9,7 @@ mod decide;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(any(target_os = "macos", test))]
-mod macos_alert;
+mod macos_decide;
 #[cfg(windows)]
 mod windows;
 
@@ -50,15 +50,23 @@ mod windows;
 /// raw keys, a fixed time or a changed signature policy in the same
 /// configuration make `Connection::client` fail.
 #[derive(Clone)]
-pub struct SystemTrust {
-    #[cfg(target_os = "macos")]
-    macos_verifier: Option<alloc::sync::Arc<macos::Verifier>>,
-    #[cfg(windows)]
-    verifier: alloc::sync::Arc<windows::Verifier>,
-    #[cfg(not(windows))]
-    roots: crate::tls::RootCertStore,
-    #[cfg(not(windows))]
-    skipped: Vec<crate::Skipped>,
+pub struct SystemTrust(Backend);
+
+#[derive(Clone)]
+enum Backend {
+    #[cfg_attr(
+        not(any(windows, target_os = "macos", test)),
+        expect(
+            dead_code,
+            reason = "Only native verifier targets construct this backend"
+        )
+    )]
+    Platform(Arc<dyn CertificateVerifier>),
+    #[cfg_attr(windows, expect(dead_code, reason = "Windows always uses CryptoAPI"))]
+    BuiltIn {
+        roots: RootCertStore,
+        skipped: Vec<crate::Skipped>,
+    },
 }
 
 impl core::fmt::Debug for SystemTrust {
@@ -104,34 +112,28 @@ impl SystemTrust {
         roots: impl IntoIterator<Item = Vec<u8>>,
         sources: Option<(Option<&std::path::Path>, Option<&[std::path::PathBuf]>)>,
     ) -> io::Result<Self> {
-        let extras = roots
-            .into_iter()
-            .enumerate()
-            .map(|(index, der)| {
-                Extra::parse(der).map_err(|error| ExtraRootError::input(index, error))
-            })
-            .collect::<io::Result<Vec<_>>>()?;
         #[cfg(windows)]
         {
             let _ = sources;
-            Ok(Self {
-                verifier: alloc::sync::Arc::new(windows::Verifier::new(extras)),
-            })
+            Ok(Self(Backend::Platform(Arc::new(windows::Verifier::new(
+                platform_extras(roots)?,
+            )))))
         }
         #[cfg(not(windows))]
         {
             #[cfg(target_os = "macos")]
             if sources.is_none() {
-                return Ok(Self {
-                    macos_verifier: Some(alloc::sync::Arc::new(macos::Verifier(extras))),
-                    roots: crate::tls::RootCertStore::new(),
-                    skipped: Vec::new(),
-                });
+                return Ok(Self(Backend::Platform(Arc::new(macos::Verifier(
+                    platform_extras(roots)?,
+                )))));
             }
-            let mut roots = crate::tls::RootCertStore::new();
-            for (index, extra) in extras.into_iter().enumerate() {
+            let extras = roots;
+            let mut roots = RootCertStore::new();
+            for (index, der) in extras.into_iter().enumerate() {
+                let parsed =
+                    parse_extra(&der).map_err(|error| ExtraRootError::input(index, error))?;
                 roots
-                    .add_der(extra.der)
+                    .add_parsed(parsed)
                     .map_err(|error| ExtraRootError::input(index, ExtraError::Store(error)))?;
             }
             let report = match sources {
@@ -140,35 +142,23 @@ impl SystemTrust {
             };
             let skipped = report.skipped.clone();
             report.into_result()?;
-            Ok(Self {
-                #[cfg(target_os = "macos")]
-                macos_verifier: None,
-                roots,
-                skipped,
-            })
+            Ok(Self(Backend::BuiltIn { roots, skipped }))
         }
     }
 
     /// Whether feeding a connection during its handshake can block on disk or
     /// network. An async driver then has to do that on another thread.
     pub fn blocks(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            self.macos_verifier.is_some()
-        }
-        #[cfg(not(target_os = "macos"))]
-        cfg!(windows)
+        matches!(&self.0, Backend::Platform(_))
     }
 
     /// Installed root files and certificates that were left out because
     /// they could not be read or used. Empty when using a platform verifier.
     pub fn skipped(&self) -> &[crate::Skipped] {
-        #[cfg(windows)]
-        {
-            &[]
+        match &self.0 {
+            Backend::Platform(_) => &[],
+            Backend::BuiltIn { skipped, .. } => skipped,
         }
-        #[cfg(not(windows))]
-        &self.skipped
     }
 }
 
@@ -176,21 +166,12 @@ impl ConfigBuilder {
     /// Authenticate the server as this machine would. Replaces roots, verifier
     /// or exemption set before.
     pub fn system_trust(self, trust: &SystemTrust) -> Self {
-        #[cfg(windows)]
-        {
-            let verifier = alloc::sync::Arc::clone(&trust.verifier);
-            self.roots(crate::tls::RootCertStore::new())
-                .platform_verifier(verifier)
+        match &trust.0 {
+            Backend::Platform(verifier) => self
+                .roots(RootCertStore::new())
+                .platform_verifier(Arc::clone(verifier)),
+            Backend::BuiltIn { roots, .. } => self.verify_certificates(true).roots(roots.clone()),
         }
-        #[cfg(target_os = "macos")]
-        if let Some(verifier) = &trust.macos_verifier {
-            let verifier = alloc::sync::Arc::clone(verifier);
-            return self
-                .roots(crate::tls::RootCertStore::new())
-                .platform_verifier(verifier);
-        }
-        #[cfg(not(windows))]
-        self.verify_certificates(true).roots(trust.roots.clone())
     }
 }
 
@@ -199,18 +180,10 @@ impl crate::TlsConnector {
     /// Authenticate servers as this machine would. A ureq timeout cannot
     /// interrupt a native trust evaluation, see [`SystemTrust`].
     pub fn with_system_trust(trust: &SystemTrust) -> Self {
-        #[cfg(windows)]
-        {
-            let verifier = alloc::sync::Arc::clone(&trust.verifier);
-            Self::with_platform_verifier(verifier)
+        match &trust.0 {
+            Backend::Platform(verifier) => Self::with_platform_verifier(Arc::clone(verifier)),
+            Backend::BuiltIn { roots, .. } => Self::with_roots(roots.clone()),
         }
-        #[cfg(target_os = "macos")]
-        if let Some(verifier) = &trust.macos_verifier {
-            let verifier = alloc::sync::Arc::clone(verifier);
-            return Self::with_platform_verifier(verifier);
-        }
-        #[cfg(not(windows))]
-        Self::with_roots(trust.roots.clone())
     }
 }
 
@@ -232,11 +205,13 @@ impl Error {
 }
 
 /// A root the caller supplied.
+#[cfg(any(windows, target_os = "macos", test))]
 struct Extra {
     der: Vec<u8>,
     /// May sign other certificates. The same rule as in `RootCertStore`.
-    #[cfg(any(windows, target_os = "macos", test))]
     issues: bool,
+    #[cfg(any(target_os = "macos", test))]
+    validity: crate::x509::Validity,
 }
 
 #[derive(Debug)]
@@ -288,21 +263,35 @@ impl core::fmt::Display for ExtraError {
     }
 }
 
+fn parse_extra(der: &[u8]) -> Result<crate::x509::cert::ParsedCert<'_>, ExtraError> {
+    let parsed = Certificate::decode_checked(der).map_err(ExtraError::X509)?;
+    if !parsed.fields.self_issued {
+        return Err(ExtraError::IssuerMismatch);
+    }
+    Ok(parsed)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn platform_extras(roots: impl IntoIterator<Item = Vec<u8>>) -> io::Result<Vec<Extra>> {
+    roots
+        .into_iter()
+        .enumerate()
+        .map(|(index, der)| Extra::parse(der).map_err(|error| ExtraRootError::input(index, error)))
+        .collect()
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
 impl Extra {
     fn parse(der: Vec<u8>) -> Result<Self, ExtraError> {
-        let bad = ExtraError::X509;
-        let cert = Certificate::parse_der(&der).map_err(bad)?;
-        if cert.subject_der().map_err(bad)? != cert.issuer_der().map_err(bad)? {
-            return Err(ExtraError::IssuerMismatch);
-        }
-        #[cfg(any(windows, target_os = "macos", test))]
-        let issues = cert.ca_status().map_err(bad)?.permits(
-            cert.key_usage().map_err(bad)?,
-            crate::x509::cert::CaRole::Anchor,
-        );
+        let cert = parse_extra(&der)?.fields;
+        let issues = cert
+            .constraints
+            .status
+            .permits(cert.usage, crate::x509::cert::CaRole::Anchor);
         Ok(Self {
+            #[cfg(any(target_os = "macos", test))]
+            validity: cert.validity,
             der,
-            #[cfg(any(windows, target_os = "macos", test))]
             issues,
         })
     }

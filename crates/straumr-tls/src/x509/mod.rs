@@ -33,7 +33,6 @@ pub use extension::{
 };
 pub use name::DistinguishedName;
 pub(crate) use name::decode_directory_string;
-pub(crate) use name::email_addresses_in_name;
 pub use name_constraints::{
     DnsSubtree, EmailSubtree, GeneralNameForm, GeneralNameForms, HostSubtree, IpSubtree,
     NameConstraints, NameSubtrees,
@@ -331,17 +330,6 @@ impl core::fmt::Debug for UnsupportedExtension {
     }
 }
 
-pub(crate) enum CriticalError {
-    Invalid(Error),
-    Unsupported(UnsupportedExtension),
-}
-
-impl From<Error> for CriticalError {
-    fn from(e: Error) -> Self {
-        Self::Invalid(e)
-    }
-}
-
 impl cert::CaRole {
     fn recognizes_critical(self, arcs: &[u64]) -> bool {
         match arcs {
@@ -360,13 +348,13 @@ impl cert::CaRole {
         }
     }
 
-    pub(crate) fn check_critical_extensions(self, cert: &Certificate) -> Result<(), CriticalError> {
-        for arcs in cert.critical_extension_oids()? {
-            if !self.recognizes_critical(&arcs) {
-                return Err(CriticalError::Unsupported(UnsupportedExtension(arcs)));
-            }
-            if arcs == oid::NAME_CONSTRAINTS {
-                cert.name_constraints()?.ok_or(Error::Verification)?;
+    pub(crate) fn check_critical_extensions(
+        self,
+        cert: &cert::CertFields<'_>,
+    ) -> Result<(), UnsupportedExtension> {
+        for arcs in &cert.critical {
+            if !self.recognizes_critical(arcs) {
+                return Err(UnsupportedExtension(arcs.clone()));
             }
         }
         Ok(())

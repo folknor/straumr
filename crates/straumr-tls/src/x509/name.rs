@@ -85,6 +85,15 @@ impl DistinguishedName {
 
     /// Reads one `Name` (`RDNSequence`) from `reader`.
     pub(crate) fn decode(reader: &mut Reader) -> Result<Self, Error> {
+        Self::decode_with_emails(reader, |_| {})
+    }
+
+    /// A constrained subject needs every emailAddress, including ones
+    /// overwritten in the single display field.
+    pub(crate) fn decode_with_emails(
+        reader: &mut Reader,
+        mut email: impl FnMut(&str),
+    ) -> Result<Self, Error> {
         let mut dn = DistinguishedName::default();
         let mut seq = reader.read_sequence()?;
         while !seq.is_empty() {
@@ -132,6 +141,7 @@ impl DistinguishedName {
                 } else if arcs == oid::COUNTRY {
                     dn.country = Some(s);
                 } else if arcs == oid::EMAIL_ADDRESS {
+                    email(&s);
                     dn.email_address = Some(s);
                 }
                 // Unknown attributes are ignored.
@@ -181,37 +191,12 @@ impl DistinguishedName {
     }
 }
 
-/// Every PKCS#9 `emailAddress` attribute value in a DER `Name` TLV, in
-/// order. RFC 5280 §4.2.1.10 uses these as the rfc822Name-form names of a
-/// certificate that has no rfc822Name subjectAltName entry; a name may
-/// carry several, so this walks the raw RDNSequence instead of relying on
-/// the single [`DistinguishedName::email_address`] slot.
-// Consumed only by the `tls`-gated path validator (`tls::pki`).
-pub(crate) fn email_addresses_in_name(name_der: &[u8]) -> Result<Vec<String>, Error> {
+#[cfg(test)]
+fn email_addresses_in_name(name_der: &[u8]) -> Result<Vec<String>, Error> {
     let mut out = Vec::new();
     let mut reader = Reader::new(name_der);
-    let mut seq = reader.read_sequence()?;
+    DistinguishedName::decode_with_emails(&mut reader, |s| out.push(String::from(s)))?;
     reader.finish()?;
-    while !seq.is_empty() {
-        let mut set_reader = seq.read_set_of()?;
-        if set_reader.is_empty() {
-            return Err(Error::Malformed);
-        }
-        while !set_reader.is_empty() {
-            let mut atv = set_reader.read_sequence()?;
-            let oid_body = atv.read_oid()?;
-            let (value_tag, value) = atv.read_any()?;
-            atv.finish()?;
-            if parse_oid(oid_body)?.as_slice() == oid::EMAIL_ADDRESS {
-                let s = decode_directory_string(value_tag, value)?;
-                if s.chars().any(char::is_control) {
-                    return Err(Error::Malformed);
-                }
-                out.push(s);
-            }
-        }
-        set_reader.finish()?;
-    }
     Ok(out)
 }
 

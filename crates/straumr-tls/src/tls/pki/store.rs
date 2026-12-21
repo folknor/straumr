@@ -1,10 +1,8 @@
 //! A store of trusted root certificates (trust anchors).
 
 use super::error::{PathError, StoreError};
-use super::policy::PolicyLimits;
-use crate::x509::{
-    AnyPublicKey, CaStatus, Certificate, ExtendedKeyUsage, KeyUsage, NameConstraints, cert::CaRole,
-};
+use crate::x509::cert::{CaConstraints, ParsedCert, PolicyLimits};
+use crate::x509::{AnyPublicKey, Certificate, KeyUsage, cert::CaRole};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -38,23 +36,6 @@ pub(crate) struct TrustAnchor {
     pub(crate) key_usage: KeyUsage,
     pub(super) constraints: CaConstraints,
     pub(super) policy_limits: PolicyLimits,
-}
-
-#[derive(Clone)]
-pub(super) struct CaConstraints {
-    pub status: CaStatus,
-    pub names: Option<NameConstraints>,
-    pub eku: ExtendedKeyUsage,
-}
-
-impl CaConstraints {
-    pub fn parse(cert: &Certificate) -> Result<Self, crate::x509::Error> {
-        Ok(Self {
-            status: cert.ca_status()?,
-            names: cert.name_constraints()?,
-            eku: cert.extended_key_usages()?,
-        })
-    }
 }
 
 impl TrustAnchor {
@@ -158,26 +139,35 @@ impl RootCertStore {
     ///
     /// [`StoreError`] distinguishes invalid certificates from unsupported critical extensions.
     pub fn add_der(&mut self, der: Vec<u8>) -> Result<(), StoreError> {
-        let (cert, key) = Certificate::decode_checked(der).map_err(StoreError::Certificate)?;
-        let subject_der = cert
-            .subject_der()
-            .map_err(StoreError::Certificate)?
-            .to_vec();
+        let cert = Certificate::from_der(der).map_err(StoreError::Certificate)?;
+        self.add_certificate(&cert)
+    }
+
+    /// Adds a trust anchor from a PEM-encoded root certificate.
+    pub fn add_pem(&mut self, pem: &str) -> Result<(), StoreError> {
+        let cert = Certificate::from_pem(pem).map_err(StoreError::Certificate)?;
+        self.add_certificate(&cert)
+    }
+
+    fn add_certificate(&mut self, cert: &Certificate) -> Result<(), StoreError> {
+        self.add_parsed(
+            Certificate::decode_checked(cert.to_der()).map_err(StoreError::Certificate)?,
+        )
+    }
+
+    pub(crate) fn add_parsed(&mut self, parsed: ParsedCert<'_>) -> Result<(), StoreError> {
+        let ParsedCert { fields: cert, key } = parsed;
         // An anchor may carry a smaller key than the default policy permits.
         // Verification applies the active signature policy before using it.
         CaRole::Anchor
             .check_critical_extensions(&cert)
-            .map_err(|err| match err {
-                crate::x509::CriticalError::Invalid(e) => StoreError::Certificate(e),
-                crate::x509::CriticalError::Unsupported(oid) => {
-                    StoreError::UnsupportedCritical(oid)
-                }
-            })?;
-        let spki_der = cert.spki_der().map_err(StoreError::Certificate)?.to_vec();
-        let cert_sha256 = cert.sha256_thumbprint();
-        let constraints = CaConstraints::parse(&cert).map_err(StoreError::Certificate)?;
-        let key_usage = cert.key_usage().map_err(StoreError::Certificate)?;
-        let policy_limits = PolicyLimits::parse(&cert).map_err(StoreError::Certificate)?;
+            .map_err(StoreError::UnsupportedCritical)?;
+        let subject_der = cert.subject.to_vec();
+        let spki_der = cert.spki.to_vec();
+        let cert_sha256 = crate::hash::sha256(cert.der);
+        let constraints = cert.constraints;
+        let key_usage = cert.usage;
+        let policy_limits = cert.policies.limits;
         Arc::make_mut(&mut self.by_subject)
             .entry(subject_der.clone())
             .or_default()
@@ -192,12 +182,6 @@ impl RootCertStore {
             policy_limits,
         });
         Ok(())
-    }
-
-    /// Adds a trust anchor from a PEM-encoded root certificate.
-    pub fn add_pem(&mut self, pem: &str) -> Result<(), StoreError> {
-        let cert = Certificate::from_pem(pem).map_err(StoreError::Certificate)?;
-        self.add_der(cert.to_der().to_vec())
     }
 
     /// The number of trust anchors held.
@@ -245,17 +229,19 @@ impl RootCertStore {
             return false;
         }
         match Certificate::from_der(cert_der.to_vec()) {
-            Ok(cert) => self.check_distrust(&cert).is_err(),
+            Ok(cert) => match cert.spki_der() {
+                Ok(spki) => self.check_distrust(cert_der, spki).is_err(),
+                Err(_) => true,
+            },
             Err(_) => false,
         }
     }
 
     /// Refuses `cert` when its fingerprint or its public key is distrusted.
     /// Return the checked fingerprint for exact-anchor matching.
-    pub(super) fn check_distrust(&self, cert: &Certificate) -> Result<[u8; 32], PathError> {
-        let spki = cert.spki_der()?;
+    pub(super) fn check_distrust(&self, der: &[u8], spki: &[u8]) -> Result<[u8; 32], PathError> {
         self.check_distrust_spki(spki)?;
-        let fp = cert.sha256_thumbprint();
+        let fp = crate::hash::sha256(der);
         if self.distrusted.cert_sha256.contains(&fp) {
             return Err(PathError::Distrusted);
         }

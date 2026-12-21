@@ -32,6 +32,22 @@ fn root(name: &str, key: &BoxedEcdsaPrivateKey, ca: bool, usage: Ku) -> Certific
 }
 
 #[test]
+fn platform_backend_reports_blocking_without_skipped_files() {
+    struct Platform;
+    impl crate::tls::CertificateVerifier for Platform {
+        fn verify(&self, _: &crate::tls::PeerCertificates<'_>) -> Result<(), Alert> {
+            Err(Alert::UnknownCa)
+        }
+        fn blocks(&self) -> bool {
+            true
+        }
+    }
+    let trust = SystemTrust(super::Backend::Platform(alloc::sync::Arc::new(Platform)));
+    assert!(trust.blocks());
+    assert!(trust.skipped().is_empty());
+}
+
+#[test]
 fn system_extra_roots_are_checked() {
     let k = key();
     let parse = |c: &Certificate| Extra::parse(c.to_der().to_vec());
@@ -82,10 +98,12 @@ fn system_verdict_forgives_only_a_supplied_root() {
     let extras = [
         Extra {
             der: vec![1],
+            validity: years(2024, 2044),
             issues: true,
         },
         Extra {
             der: vec![2],
+            validity: years(2024, 2044),
             issues: false,
         },
     ];
@@ -191,16 +209,22 @@ fn system_codes_names_and_sizes() {
 #[test]
 fn system_filetime() {
     // 116444736000000000 ticks from 1601 to 1970.
+    let epoch = Time::from_unix(0);
     assert_eq!(
-        decide::filetime(Some(&Time::from_unix(0))),
-        Ok((0xD53E_8000, 0x019D_B1DE))
+        decide::filetime(Some(&epoch)),
+        Ok((&epoch, 0xD53E_8000, 0x019D_B1DE))
     );
     // 2026-01-01T00:00:00Z, 134116992000000000 ticks.
+    let now = Time::utc(2026, 1, 1, 0, 0, 0);
     assert_eq!(
-        decide::filetime(Some(&Time::utc(2026, 1, 1, 0, 0, 0))),
-        Ok((0x9281_0000, 0x01DC_7AB1))
+        decide::filetime(Some(&now)),
+        Ok((&now, 0x9281_0000, 0x01DC_7AB1))
     );
     assert_eq!(decide::filetime(None), Err(Alert::InternalError));
+    assert_eq!(
+        decide::filetime(Some(&Time::utc(1969, 1, 1, 0, 0, 0))),
+        Err(Alert::InternalError)
+    );
 }
 
 #[test]

@@ -1,0 +1,199 @@
+//! Strict decoding for path validation. Borrow signed bytes and identities
+//! from the input so signature checks and name linking never re-encode them.
+use super::*;
+use crate::x509::{AnyPublicKey, SerialNumber, SignatureAlgorithmIdentifier};
+
+#[derive(Debug)]
+pub(crate) struct ParsedCert<'a> {
+    pub key: AnyPublicKey,
+    pub fields: CertFields<'a>,
+}
+
+/// The key moves to the handshake independently of the authenticated fields.
+#[derive(Debug)]
+pub(crate) struct CertFields<'a> {
+    pub der: &'a [u8],
+    pub tbs: &'a [u8],
+    pub algorithm: SignatureAlgorithmIdentifier,
+    pub signature: &'a [u8],
+    pub serial: SerialNumber,
+    pub issuer: &'a [u8],
+    pub validity: Validity,
+    pub subject: &'a [u8],
+    pub self_issued: bool,
+    pub common_name: Option<String>,
+    pub subject_emails: Vec<String>,
+    pub spki: &'a [u8],
+    pub usage: KeyUsage,
+    pub constraints: CaConstraints,
+    pub policies: Policies,
+    pub san: SubjectAltNames<'a>,
+    pub critical: Vec<Vec<u64>>,
+    pub ocsp_nocheck: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CaConstraints {
+    pub status: CaStatus,
+    pub names: Option<NameConstraints>,
+    pub eku: ExtendedKeyUsage,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PolicyLimits {
+    pub explicit: Option<u32>,
+    pub mapping: Option<u32>,
+    pub any: Option<u32>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Policies {
+    pub oids: Vec<PolicyOid>,
+    pub mappings: Vec<(PolicyOid, PolicyOid)>,
+    pub limits: PolicyLimits,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SubjectAltNames<'a> {
+    pub count: usize,
+    pub forms: GeneralNameForms,
+    pub dns: Vec<&'a str>,
+    pub ips: Vec<SanIp>,
+    pub emails: Vec<&'a str>,
+    pub uris: Vec<&'a str>,
+    pub directory: Vec<&'a [u8]>,
+}
+
+impl<'a> SubjectAltNames<'a> {
+    fn decode(&mut self, der: &'a [u8], critical: bool) -> Result<(), Error> {
+        walk_general_names(der, |form, value| {
+            self.count += 1;
+            self.forms.insert(form);
+            match form {
+                Form::Dns => self.dns.push(dns_san_name(value)?),
+                Form::Ip => self.ips.push(ip_san_name(value)?),
+                Form::Email => self.emails.push(ia5_san_name(value)?),
+                Form::Uri => self.uris.push(ia5_san_name(value)?),
+                Form::Directory => self.directory.push(directory_name_tlv(value)?),
+                Form::RegisteredId if !critical => {
+                    parse_oid(value)?;
+                }
+                Form::Other | Form::X400 | Form::EdiParty if !critical && !value.is_empty() => {}
+                _ => return Err(Error::Malformed),
+            }
+            Ok(())
+        })
+    }
+}
+
+impl<'a> CertFields<'a> {
+    pub(crate) fn into_certificate(self) -> Certificate {
+        Certificate {
+            der: self.der.to_vec(),
+        }
+    }
+
+    fn extension(&mut self, id: &[u64], critical: bool, value: &'a [u8]) -> Result<(), Error> {
+        if critical {
+            self.critical.push(id.to_vec());
+        }
+        match id {
+            oid::BASIC_CONSTRAINTS => self.constraints.status = parse_ca_status(value)?,
+            oid::KEY_USAGE => self.usage = parse_key_usage(value)?,
+            oid::EXT_KEY_USAGE => self.constraints.eku = parse_extended_key_usages(value)?,
+            oid::NAME_CONSTRAINTS => self.constraints.names = Some(parse_name_constraints(value)?),
+            oid::CERTIFICATE_POLICIES => self.policies.oids = parse_certificate_policies(value)?,
+            oid::POLICY_MAPPINGS => self.policies.mappings = parse_policy_mappings(value)?,
+            oid::POLICY_CONSTRAINTS => {
+                (self.policies.limits.explicit, self.policies.limits.mapping) =
+                    parse_policy_constraints(value)?;
+            }
+            oid::INHIBIT_ANY_POLICY => {
+                self.policies.limits.any = Some(parse_inhibit_any_policy(value)?);
+            }
+            oid::SUBJECT_ALT_NAME => self.san.decode(value, critical)?,
+            // Only a DER NULL exempts a responder from CRL checks.
+            oid::ID_PKIX_OCSP_NOCHECK => self.ocsp_nocheck = value == [5, 0],
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl Certificate {
+    pub(crate) fn sans(&self) -> Result<SubjectAltNames<'_>, Error> {
+        let mut san = SubjectAltNames::default();
+        self.walk_extensions(|id, critical, value| {
+            if id == oid::SUBJECT_ALT_NAME {
+                san.decode(value, critical)?;
+            }
+            Ok(())
+        })?;
+        Ok(san)
+    }
+
+    pub(crate) fn decode_checked(der: &[u8]) -> Result<ParsedCert<'_>, Error> {
+        let Parts {
+            tbs,
+            sig_algid,
+            signature,
+        } = Self::read_parts(der)?;
+        let mut seq = Reader::new(tbs).read_sequence()?;
+        let version = Self::read_version(&mut seq)?;
+        let serial = Self::read_serial(&mut seq)?;
+        if seq.read_element()? != sig_algid || signature.is_empty() {
+            return Err(Error::Malformed);
+        }
+        let algorithm = SignatureAlgorithmIdentifier::from_der(sig_algid)?;
+        let issuer = seq.read_element()?;
+        DistinguishedName::skip(&mut Reader::new(issuer))?;
+        let validity = Validity::decode(&mut seq)?;
+        if issuer == [0x30, 0] || !validity.is_ordered() {
+            return Err(Error::Malformed);
+        }
+        let subject = seq.read_element()?;
+        let mut subject_emails = Vec::new();
+        let name = DistinguishedName::decode_with_emails(&mut Reader::new(subject), |s| {
+            subject_emails.push(String::from(s));
+        })?;
+        let spki = seq.read_element()?;
+        let mut fields = CertFields {
+            der,
+            tbs,
+            algorithm,
+            signature,
+            serial,
+            issuer,
+            validity,
+            subject,
+            self_issued: subject == issuer,
+            common_name: name.common_name,
+            subject_emails,
+            spki,
+            usage: KeyUsage::Absent,
+            constraints: CaConstraints {
+                status: if version < 3 {
+                    CaStatus::LegacyUnstated
+                } else {
+                    CaStatus::EndEntity
+                },
+                names: None,
+                eku: ExtendedKeyUsage::Absent,
+            },
+            policies: Policies::default(),
+            san: SubjectAltNames::default(),
+            critical: Vec::new(),
+            ocsp_nocheck: false,
+        };
+        Self::read_extensions(seq, version, |id, critical, value| {
+            fields.extension(id, critical, value)
+        })?;
+        if subject == [0x30, 0] && !fields.critical.iter().any(|o| o == oid::SUBJECT_ALT_NAME) {
+            return Err(Error::Malformed);
+        }
+        // The caller applies its active key policy after structural decoding.
+        let key =
+            AnyPublicKey::from_spki_der_with_rsa_policy(spki, &crate::rsa::RsaPolicy::LEGACY)?;
+        Ok(ParsedCert { key, fields })
+    }
+}

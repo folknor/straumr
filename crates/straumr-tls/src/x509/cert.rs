@@ -12,19 +12,19 @@ pub use build::PreparedCertificate;
 pub(crate) use build::{build_tbs_raw, legacy_extensions};
 pub use parse::SanIp;
 pub(super) use parse::parse_dns_names;
+pub(crate) use parse::{
+    CaConstraints, CertFields, ParsedCert, Policies, PolicyLimits, SubjectAltNames,
+};
 
 /// Upper bound on the number of entries accepted in a certificate's
 /// `extensions` field.
 ///
 /// Duplicate-extension detection in [`Certificate::walk_extensions`] is a
 /// linear scan over the OIDs seen so far, so one walk is quadratic in the
-/// entry count - and every extension accessor (`key_usage`,
-/// `ca_status`, `subject_alt_names`, ...) walks the field afresh, more
-/// than a dozen times per certificate during path validation, for every
-/// certificate in a peer-supplied chain, before anything about the chain is
-/// trusted. A 128 KiB TLS `Certificate` message can carry a single cert with
+/// entry count. Checked decoding walks the extensions once. Even then,
+/// a 128 KiB TLS `Certificate` message could carry one certificate with
 /// ~10 000 minimal, distinct extensions, which would cost on the order of
-/// 10^9 slice comparisons per handshake. Real certificates carry well under
+/// 50 million slice comparisons per handshake. Real certificates carry well under
 /// twenty extensions (the CA/Browser Forum profile lists about a dozen), so
 /// 64 leaves room for issuer-specific extensions. CSRs use the same
 /// limit for the extensions they request. CRLs carry a smaller set.

@@ -22,14 +22,12 @@ pub use identity::is_public_suffix;
 pub(crate) use identity::{is_ip_literal, reference_name, verify_hostname};
 #[allow(unused_imports)]
 pub(crate) use revocation::check_stapled_ocsp_for_issuer;
-pub(crate) use verify::{LeafIssuer, verify_chain_with_crls_verified};
+pub(crate) use verify::LeafIssuer;
 pub(crate) const MAX_CERTIFICATE_ENTRIES: usize = VERIFY_LIMITS.certificates;
 #[allow(unused_imports)]
 pub use store::RootCertStore;
 #[allow(unused_imports)]
-pub(crate) use verify::{
-    cert_key, is_self_signed, platform_leaf, spki_key, verification_time, verify_client_chain,
-};
+pub(crate) use verify::{is_self_signed, platform_leaf, verification_time};
 
 /// Bounds on the unordered peer pool, shared by both verifiers.
 pub(crate) fn check_chain_size(chain: &[alloc::vec::Vec<u8>]) -> Result<(), PathError> {

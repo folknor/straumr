@@ -1,6 +1,6 @@
 //! Evaluate each server chain with the current keychain trust settings.
 #![allow(unsafe_code)]
-use super::Extra;
+use super::{Extra, macos_decide};
 use crate::tls::{AlertDescription, CertificateVerifier, PeerCertificates};
 use alloc::vec::Vec;
 use core::{ffi::c_void, ptr};
@@ -91,20 +91,12 @@ fn certificate(der: &[u8]) -> Result<Owned, AlertDescription> {
     Owned::created(unsafe { SecCertificateCreateWithData(NULL, data.0) })
 }
 
-// Security.framework gives application anchors precedence over keychain
-// settings. Leave certificates with settings in any domain to the native
-// policy so an application anchor cannot override an administrator's deny.
-fn may_supply_anchor(cert: &Owned) -> bool {
-    const ITEM_NOT_FOUND: i32 = -25300;
-    const NO_TRUST_SETTINGS: i32 = -25263;
-    [0, 1, 2].into_iter().all(|domain| {
-        let mut settings = NULL;
-        // SAFETY: cert is a live SecCertificate and settings is writable.
-        let status =
-            unsafe { SecTrustSettingsCopyTrustSettings(cert.0, domain, &raw mut settings) };
-        drop(Owned::created(settings));
-        matches!(status, ITEM_NOT_FOUND | NO_TRUST_SETTINGS)
-    })
+fn settings_status(cert: &Owned, domain: u32) -> i32 {
+    let mut settings = NULL;
+    // SAFETY: cert is a live SecCertificate and settings is writable.
+    let status = unsafe { SecTrustSettingsCopyTrustSettings(cert.0, domain, &raw mut settings) };
+    drop(Owned::created(settings));
+    status
 }
 
 impl Drop for Owned {
@@ -139,6 +131,7 @@ impl CertificateVerifier for Verifier {
         certs.push(certificate(leaf)?);
         certs.extend(intermediates.iter().filter_map(|der| certificate(der).ok()));
         let certs = Owned::certificate_array(&certs)?;
+        let anchors = macos_decide::anchors(&self.0, leaf, time, certificate, settings_status)?;
         // SAFETY: CoreFoundation copies the live hostname bytes. All
         // subsequent calls receive live objects of the indicated types.
         unsafe {
@@ -166,27 +159,6 @@ impl CertificateVerifier for Verifier {
                     return Err(FAILED);
                 }
             }
-            let mut anchors = Vec::new();
-            for extra in &self.0 {
-                let leaf_anchor = leaf == &extra.der;
-                if !crate::x509::cert::anchor_allows_path(extra.issues, leaf_anchor) {
-                    continue;
-                }
-                let anchor = certificate(&extra.der)?;
-                if !may_supply_anchor(&anchor) {
-                    continue;
-                }
-                if leaf_anchor {
-                    // The leaf's validity still matters when it is an anchor.
-                    let validity = crate::x509::Certificate::parse_der(leaf)
-                        .and_then(|cert| cert.validity())
-                        .map_err(|_| FAILED)?;
-                    if !validity.accepts(time) {
-                        return Err(AlertDescription::CertificateExpired);
-                    }
-                }
-                anchors.push(anchor);
-            }
             if !anchors.is_empty() {
                 let anchors = Owned::certificate_array(&anchors)?;
                 if SecTrustSetAnchorCertificates(trust.0, anchors.0) != 0
@@ -202,7 +174,7 @@ impl CertificateVerifier for Verifier {
                 return Ok(());
             }
             // Security.framework reports the primary failure as an OSStatus.
-            Err(super::macos_alert::alert(
+            Err(macos_decide::alert(
                 error.ok().map(|error| CFErrorGetCode(error.0)),
             ))
         }

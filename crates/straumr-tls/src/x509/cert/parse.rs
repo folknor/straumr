@@ -13,10 +13,15 @@ use crate::x509::{
 };
 use crate::x509::{GeneralNameForm as Form, GeneralNameForms};
 
+mod checked;
+pub(crate) use checked::{
+    CaConstraints, CertFields, ParsedCert, Policies, PolicyLimits, SubjectAltNames,
+};
+
 const PEM_LABEL: &str = "CERTIFICATE";
 
 /// The three top-level fields of a `Certificate`.
-struct ParsedCert<'a> {
+struct Parts<'a> {
     /// Raw `TBSCertificate` element (tag-length-value), used for signing.
     tbs: &'a [u8],
     /// Raw `signatureAlgorithm` `AlgorithmIdentifier` (tag-length-value).
@@ -41,52 +46,8 @@ impl Certificate {
     /// Decode certificate fields and supported algorithms before returning.
     /// This does not establish trust, check dates against a clock or verify a signature.
     pub fn parse_der(der: &[u8]) -> Result<Self, Error> {
-        Self::decode_checked(der.to_vec()).map(|(cert, _)| cert)
-    }
-
-    pub(crate) fn decode_checked(der: Vec<u8>) -> Result<(Self, crate::x509::AnyPublicKey), Error> {
-        let cert = Self::from_der(der)?;
-        cert.check_well_formed()?;
-        cert.serial_number()?;
-        cert.check_signature_algid_consistent()?;
-        cert.signature_algorithm()?;
-        if cert.parts()?.signature.is_empty() || cert.issuer_der()? == [0x30, 0] {
-            return Err(Error::Malformed);
-        }
-        let valid = cert.validity()?;
-        if !valid.is_ordered() {
-            return Err(Error::Malformed);
-        }
-        cert.ca_status()?;
-        cert.key_usage()?;
-        cert.extended_key_usages()?;
-        cert.name_constraints()?;
-        cert.certificate_policies()?;
-        cert.policy_mappings()?;
-        cert.policy_constraints()?;
-        cert.inhibit_any_policy()?;
-        cert.subject_alt_ips()?;
-        cert.subject_alt_emails()?;
-        cert.subject_alt_uris()?;
-        cert.subject_alt_directory_names()?;
-        let critical = cert.critical_extension_oids()?;
-        let san_critical = critical.iter().any(|o| o == oid::SUBJECT_ALT_NAME);
-        if cert.subject_der()? == [0x30, 0] && !san_critical {
-            return Err(Error::Malformed);
-        }
-        for (tag, value) in cert.subject_alt_name_entries()? {
-            match tag {
-                Form::Email | Form::Dns | Form::Uri | Form::Ip | Form::Directory => (),
-                Form::RegisteredId if !san_critical => {
-                    parse_oid(&value)?;
-                }
-                Form::Other | Form::X400 | Form::EdiParty if !san_critical && !value.is_empty() => {
-                }
-                _ => return Err(Error::Malformed),
-            }
-        }
-        let key = cert.subject_public_key_with_rsa_policy(&crate::rsa::RsaPolicy::LEGACY)?;
-        Ok((cert, key))
+        Self::decode_checked(der)?;
+        Ok(Self { der: der.to_vec() })
     }
 
     /// SHA-256 fingerprint over the original DER.
@@ -117,9 +78,14 @@ impl Certificate {
     }
 
     /// Splits the outer certificate into its three top-level parts.
-    fn parts(&self) -> Result<ParsedCert<'_>, Error> {
-        let mut outer = Reader::new(&self.der);
+    fn parts(&self) -> Result<Parts<'_>, Error> {
+        Self::read_parts(&self.der)
+    }
+
+    fn read_parts(der: &[u8]) -> Result<Parts<'_>, Error> {
+        let mut outer = Reader::new(der);
         let mut cert = outer.read_sequence()?;
+        outer.finish()?;
         let tbs = cert.read_element()?;
         let sig_algid = cert.read_element()?;
         let signature = cert.read_bit_string()?;
@@ -128,7 +94,7 @@ impl Certificate {
         // junk inside the wrapper is both a covert channel and a
         // fingerprint-collision risk.
         cert.finish()?;
-        Ok(ParsedCert {
+        Ok(Parts {
             tbs,
             sig_algid,
             signature,
@@ -158,7 +124,11 @@ impl Certificate {
         if seq.peek_tag() == Some(tag::context(0)) {
             seq.read_tlv(tag::context(0))?; // version
         }
-        let serial = crate::x509::SerialNumber::read(&mut seq)?;
+        Self::read_serial(&mut seq)
+    }
+
+    fn read_serial(seq: &mut Reader<'_>) -> Result<crate::x509::SerialNumber, Error> {
+        let serial = crate::x509::SerialNumber::read(seq)?;
         if serial.magnitude().len() > 20 {
             return Err(Error::Malformed);
         }
@@ -537,6 +507,7 @@ impl Certificate {
         Ok(out)
     }
 
+    #[cfg(test)]
     /// Forms present in the subjectAltName extension.
     pub(crate) fn subject_alt_name_forms(&self) -> Result<GeneralNameForms, Error> {
         let mut forms = GeneralNameForms::default();
@@ -552,71 +523,12 @@ impl Certificate {
         Ok(forms)
     }
 
-    /// All GeneralNames in wire order, retaining raw content octets.
-    pub(crate) fn subject_alt_name_entries(&self) -> Result<Vec<(Form, Vec<u8>)>, Error> {
-        let mut out = Vec::new();
-        self.walk_extensions(|id, _, value| {
-            if id == oid::SUBJECT_ALT_NAME {
-                walk_general_names(value, |form, v| {
-                    out.push((form, v.to_vec()));
-                    Ok(())
-                })?;
-            }
-            Ok(())
-        })?;
-        Ok(out)
-    }
-
     /// Classifies the certificate using its version and basicConstraints.
     pub fn ca_status(&self) -> Result<CaStatus, Error> {
         let mut out = None;
         self.walk_extensions(|id, _critical, value| {
             if id == oid::BASIC_CONSTRAINTS {
-                let mut r = Reader::new(value);
-                let mut seq = r.read_sequence()?;
-                // `cA BOOLEAN DEFAULT FALSE`: an explicit FALSE is not DER.
-                let is_ca = crate::x509::read_default_false_boolean(&mut seq)?;
-                let path_len = if !seq.is_empty() {
-                    // Strict-DER unsigned INTEGER: no leading sign byte
-                    // unnecessarily, no negative encodings, no empty body.
-                    // `pathLenConstraint` must fit in u32 - reject ≥ 5 bytes
-                    // (after the at-most-one permitted leading 0x00) before
-                    // accumulation rather than relying on `checked_shl`,
-                    // which doesn't detect value overflow (RFC 5280 §4.2.1.9).
-                    let bytes = seq.read_unsigned_integer_bytes()?;
-                    // Strip the at-most-one permitted leading 0x00.
-                    let mag = if bytes.len() > 1 && bytes[0] == 0x00 {
-                        &bytes[1..]
-                    } else {
-                        bytes
-                    };
-                    if mag.len() > 4 {
-                        return Err(Error::Malformed);
-                    }
-                    let mut v: u32 = 0;
-                    for &b in mag {
-                        v = (v << 8) | b as u32;
-                    }
-                    Some(v)
-                } else {
-                    None
-                };
-                // RFC 5280 §4.2.1.9: pathLenConstraint is only meaningful
-                // when cA=TRUE (and keyCertSign is asserted). A cA=FALSE
-                // cert carrying one is malformed - reject it rather than
-                // let two parsers disagree on what it means.
-                if !is_ca && path_len.is_some() {
-                    return Err(Error::Malformed);
-                }
-                // No trailing bytes inside the BasicConstraints SEQUENCE,
-                // and nothing after it inside the extnValue.
-                seq.finish()?;
-                r.finish()?;
-                out = Some(if is_ca {
-                    CaStatus::Ca { path_len }
-                } else {
-                    CaStatus::EndEntity
-                });
+                out = Some(parse_ca_status(value)?);
             }
             Ok(())
         })?;
@@ -660,48 +572,7 @@ impl Certificate {
         let mut out: Option<Vec<PolicyOid>> = None;
         self.walk_extensions(|id, _, value| {
             if id == oid::CERTIFICATE_POLICIES {
-                let mut oids = Vec::new();
-                let mut r = Reader::new(value);
-                let mut seq = r.read_sequence()?;
-                // RFC 5280 §4.2.1.4: `certificatePolicies ::= SEQUENCE SIZE
-                // (1..MAX) OF PolicyInformation` - an empty list is malformed.
-                if seq.is_empty() {
-                    return Err(Error::Malformed);
-                }
-                // PolicyInformation ::= SEQUENCE { policyIdentifier OID,
-                //   policyQualifiers SEQUENCE OF .. OPTIONAL }
-                while !seq.is_empty() {
-                    let mut pi = seq.read_sequence()?;
-                    let pid = PolicyOid::from(parse_oid(pi.read_oid()?)?);
-                    // RFC 5280 §4.2.1.4: at most one PolicyInformation per
-                    // policyIdentifier. A duplicate is a parser-confusion
-                    // vector (two validators disagreeing on which entry wins),
-                    // so reject it.
-                    if oids.contains(&pid) {
-                        return Err(Error::Malformed);
-                    }
-                    if oids.len() >= crate::x509::limits::VERIFY_LIMITS.policy_entries {
-                        return Err(Error::Malformed);
-                    }
-                    oids.push(pid);
-                    // Validate each PolicyQualifierInfo envelope even when
-                    // the application does not consume the qualifier value.
-                    if !pi.is_empty() {
-                        let mut qualifiers = pi.read_sequence()?;
-                        if qualifiers.is_empty() {
-                            return Err(Error::Malformed);
-                        }
-                        while !qualifiers.is_empty() {
-                            let mut qualifier = qualifiers.read_sequence()?;
-                            parse_oid(qualifier.read_oid()?)?;
-                            qualifier.read_element()?;
-                            qualifier.finish()?;
-                        }
-                    }
-                    pi.finish()?;
-                }
-                r.finish()?;
-                out = Some(oids);
+                out = Some(parse_certificate_policies(value)?);
             }
             Ok(())
         })?;
@@ -722,30 +593,7 @@ impl Certificate {
         let mut out: Option<Vec<(PolicyOid, PolicyOid)>> = None;
         self.walk_extensions(|id, _, value| {
             if id == oid::POLICY_MAPPINGS {
-                let mut pairs = Vec::new();
-                let mut r = Reader::new(value);
-                let mut seq = r.read_sequence()?;
-                if seq.is_empty() {
-                    // SEQUENCE SIZE (1..MAX): an empty mapping list is malformed.
-                    return Err(Error::Malformed);
-                }
-                while !seq.is_empty() {
-                    let mut m = seq.read_sequence()?;
-                    let issuer = parse_oid(m.read_oid()?)?;
-                    let subject = parse_oid(m.read_oid()?)?;
-                    m.finish()?;
-                    // RFC 5280 §4.2.1.5: neither domain policy may be anyPolicy.
-                    if issuer.as_slice() == oid::ANY_POLICY || subject.as_slice() == oid::ANY_POLICY
-                    {
-                        return Err(Error::Malformed);
-                    }
-                    if pairs.len() >= crate::x509::limits::VERIFY_LIMITS.policy_entries {
-                        return Err(Error::Malformed);
-                    }
-                    pairs.push((issuer.into(), subject.into()));
-                }
-                r.finish()?;
-                out = Some(pairs);
+                out = Some(parse_policy_mappings(value)?);
             }
             Ok(())
         })?;
@@ -761,35 +609,7 @@ impl Certificate {
         let mut out: Option<(Option<u32>, Option<u32>)> = None;
         self.walk_extensions(|id, _, value| {
             if id == oid::POLICY_CONSTRAINTS {
-                let mut r = Reader::new(value);
-                let mut seq = r.read_sequence()?;
-                // PolicyConstraints ::= SEQUENCE {
-                //   requireExplicitPolicy [0] SkipCerts OPTIONAL,
-                //   inhibitPolicyMapping  [1] SkipCerts OPTIONAL }
-                // SkipCerts ::= INTEGER (0..MAX). The fields are IMPLICIT-
-                // tagged on a primitive INTEGER, so they carry the PRIMITIVE
-                // context tags 0x80 ([0]) / 0x81 ([1]) - not the constructed
-                // 0xA0 / 0xA1.
-                const CTX0: u8 = 0x80;
-                const CTX1: u8 = 0x81;
-                let require = if seq.peek_tag() == Some(CTX0) {
-                    Some(read_skipcerts(seq.read_tlv(CTX0)?)?)
-                } else {
-                    None
-                };
-                let inhibit = if seq.peek_tag() == Some(CTX1) {
-                    Some(read_skipcerts(seq.read_tlv(CTX1)?)?)
-                } else {
-                    None
-                };
-                seq.finish()?;
-                r.finish()?;
-                // RFC 5280 §4.2.1.11: the extension MUST carry at least one
-                // of the two fields - an empty SEQUENCE is malformed.
-                if require.is_none() && inhibit.is_none() {
-                    return Err(Error::Malformed);
-                }
-                out = Some((require, inhibit));
+                out = Some(parse_policy_constraints(value)?);
             }
             Ok(())
         })?;
@@ -802,11 +622,7 @@ impl Certificate {
         let mut out: Option<u32> = None;
         self.walk_extensions(|id, _, value| {
             if id == oid::INHIBIT_ANY_POLICY {
-                // InhibitAnyPolicy ::= SkipCerts ::= INTEGER (0..MAX).
-                let mut r = Reader::new(value);
-                let n = read_skipcerts(r.read_tlv(tag::INTEGER)?)?;
-                r.finish()?;
-                out = Some(n);
+                out = Some(parse_inhibit_any_policy(value)?);
             }
             Ok(())
         })?;
@@ -841,60 +657,7 @@ impl Certificate {
         let mut out = KeyUsage::Absent;
         self.walk_extensions(|id, _critical, value| {
             if id == oid::KEY_USAGE {
-                // Parse the BIT STRING manually so we accept non-zero unused-
-                // bits prefixes (the `Reader::read_bit_string` helper only
-                // handles `unused_bits == 0`, which is fine for SPKI keys but
-                // not for `keyUsage`).
-                let mut r = Reader::new(value);
-                let raw = r.read_tlv(tag::BIT_STRING)?;
-                if raw.is_empty() {
-                    return Err(Error::Malformed);
-                }
-                // X.690 §8.6.2.2: `unused_bits` is in the range 0..=7.
-                if raw[0] > 7 {
-                    return Err(Error::Malformed);
-                }
-                let unused = raw[0];
-                let bytes = &raw[1..];
-                // DER §11.2.1: the `unused` trailing bits of the final content
-                // octet MUST be zero. A BIT STRING that declares N unused bits
-                // but leaves any of them set is non-canonical - reject it,
-                // matching the codebase's strict-DER stance (it rejects
-                // non-canonical INTEGERs and trailing data elsewhere). With no
-                // content octets there are no trailing bits, so `unused` must
-                // also be 0 (an empty BIT STRING cannot have unused bits).
-                if let Some(&last) = bytes.last() {
-                    if unused > 0 && (last & ((1u8 << unused) - 1)) != 0 {
-                        return Err(Error::Malformed);
-                    }
-                } else if unused != 0 {
-                    return Err(Error::Malformed);
-                }
-                // DER §11.2.2 (named bit list): trailing zero bits are
-                // removed, so the final content octet is never 0x00 and
-                // `KeyUsage` (nine named bits) never needs more than two
-                // octets. Anything longer either carries bits RFC 5280 does
-                // not define or pads with zero octets a strict decoder
-                // would not emit - reject both rather than silently ignore
-                // the extra octets.
-                if bytes.len() > 2
-                    || bytes
-                        .last()
-                        .is_none_or(|b| b.trailing_zeros() != u32::from(unused))
-                    || bytes.get(1).is_some_and(|b| *b != 0x80)
-                {
-                    return Err(Error::Malformed);
-                }
-                let mut mask: u16 = 0;
-                if !bytes.is_empty() {
-                    mask |= bytes[0] as u16;
-                }
-                if bytes.len() > 1 {
-                    mask |= (bytes[1] as u16) << 8;
-                }
-                // No trailing bytes after the BIT STRING inside extnValue.
-                r.finish()?;
-                out = KeyUsage::Present(KeyUsageBits(mask));
+                out = parse_key_usage(value)?;
             }
             Ok(())
         })?;
@@ -903,31 +666,14 @@ impl Certificate {
 
     /// Returns the presence and purpose OIDs of the `extKeyUsage` extension.
     pub fn extended_key_usages(&self) -> Result<ExtendedKeyUsage, Error> {
-        let mut out = Vec::new();
+        let mut out = ExtendedKeyUsage::Absent;
         self.walk_extensions(|id, _critical, value| {
             if id == oid::EXT_KEY_USAGE {
-                let mut r = Reader::new(value);
-                let mut seq = r.read_sequence()?;
-                // RFC 5280 §4.2.1.12: `ExtKeyUsageSyntax ::= SEQUENCE SIZE
-                // (1..MAX) OF KeyPurposeId`. An empty list is malformed -
-                // absence of the extension is represented separately.
-                if seq.is_empty() {
-                    return Err(Error::Malformed);
-                }
-                while !seq.is_empty() {
-                    let raw = seq.read_oid()?;
-                    out.push(KeyPurpose::from(parse_oid(raw)?));
-                }
-                // No trailing bytes after the SEQUENCE inside extnValue.
-                r.finish()?;
+                out = parse_extended_key_usages(value)?;
             }
             Ok(())
         })?;
-        if out.is_empty() {
-            Ok(ExtendedKeyUsage::Absent)
-        } else {
-            Ok(ExtendedKeyUsage::Present(out))
-        }
+        Ok(out)
     }
 
     /// Returns every v3 extension carried by this certificate, in order.
@@ -946,6 +692,7 @@ impl Certificate {
         Ok(out)
     }
 
+    #[cfg(test)]
     /// Walks the certificate's extensions and returns the OIDs of every entry
     /// marked `critical = true`. Used by chain validation to enforce RFC 5280
     /// §4.2: any critical extension the verifier doesn't understand must
@@ -967,6 +714,10 @@ impl Certificate {
         let tbs_bytes = self.parts()?.tbs;
         let mut outer = Reader::new(tbs_bytes);
         let mut seq = outer.read_sequence()?;
+        Self::read_version(&mut seq)
+    }
+
+    fn read_version(seq: &mut Reader<'_>) -> Result<u8, Error> {
         if seq.peek_tag() == Some(tag::context(0)) {
             let body = seq.read_tlv(tag::context(0))?;
             let mut vr = Reader::new(body);
@@ -988,9 +739,9 @@ impl Certificate {
     /// Walks the certificate's `extensions` field, calling `f(oid, critical,
     /// value)` for each entry. Returns `Ok(())` if the certificate has no
     /// extensions block at all.
-    fn walk_extensions(
-        &self,
-        mut f: impl FnMut(&[u64], bool, &[u8]) -> Result<(), Error>,
+    fn walk_extensions<'a>(
+        &'a self,
+        f: impl FnMut(&[u64], bool, &'a [u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
         // RFC 5280 §4.1.2.1: the extensions field MUST only be present when
         // version is v3 (`INTEGER 2`). Re-parse the version field from the
@@ -1007,6 +758,14 @@ impl Certificate {
         DistinguishedName::skip(&mut seq)?; // subject
         seq.read_element()?; // subjectPublicKeyInfo
 
+        Self::read_extensions(seq, version, f)
+    }
+
+    fn read_extensions<'a>(
+        mut seq: Reader<'a>,
+        version: u8,
+        mut f: impl FnMut(&[u64], bool, &'a [u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         // Skip the optional issuerUniqueID [1] and subjectUniqueID [2]
         // (IMPLICIT primitive context tags 0x81 / 0x82), each at most once
         // and in that order. RFC 5280 §4.1.2.8 permits these in v2 / v3 only
@@ -1104,6 +863,247 @@ impl Certificate {
     }
 }
 
+fn parse_ca_status(value: &[u8]) -> Result<CaStatus, Error> {
+    let mut r = Reader::new(value);
+    let mut seq = r.read_sequence()?;
+    // `cA BOOLEAN DEFAULT FALSE`: an explicit FALSE is not DER.
+    let is_ca = crate::x509::read_default_false_boolean(&mut seq)?;
+    let path_len = if !seq.is_empty() {
+        // Strict-DER unsigned INTEGER: no leading sign byte
+        // unnecessarily, no negative encodings, no empty body.
+        // `pathLenConstraint` must fit in u32 - reject ≥ 5 bytes
+        // (after the at-most-one permitted leading 0x00) before
+        // accumulation rather than relying on `checked_shl`,
+        // which doesn't detect value overflow (RFC 5280 §4.2.1.9).
+        let bytes = seq.read_unsigned_integer_bytes()?;
+        // Strip the at-most-one permitted leading 0x00.
+        let mag = if bytes.len() > 1 && bytes[0] == 0x00 {
+            &bytes[1..]
+        } else {
+            bytes
+        };
+        if mag.len() > 4 {
+            return Err(Error::Malformed);
+        }
+        let mut v: u32 = 0;
+        for &b in mag {
+            v = (v << 8) | b as u32;
+        }
+        Some(v)
+    } else {
+        None
+    };
+    // RFC 5280 §4.2.1.9: pathLenConstraint is only meaningful
+    // when cA=TRUE (and keyCertSign is asserted). A cA=FALSE
+    // cert carrying one is malformed - reject it rather than
+    // let two parsers disagree on what it means.
+    if !is_ca && path_len.is_some() {
+        return Err(Error::Malformed);
+    }
+    // No trailing bytes inside the BasicConstraints SEQUENCE,
+    // and nothing after it inside the extnValue.
+    seq.finish()?;
+    r.finish()?;
+
+    Ok(if is_ca {
+        CaStatus::Ca { path_len }
+    } else {
+        CaStatus::EndEntity
+    })
+}
+
+fn parse_certificate_policies(value: &[u8]) -> Result<Vec<PolicyOid>, Error> {
+    let mut oids = Vec::new();
+    let mut r = Reader::new(value);
+    let mut seq = r.read_sequence()?;
+    // RFC 5280 §4.2.1.4: `certificatePolicies ::= SEQUENCE SIZE
+    // (1..MAX) OF PolicyInformation` - an empty list is malformed.
+    if seq.is_empty() {
+        return Err(Error::Malformed);
+    }
+    // PolicyInformation ::= SEQUENCE { policyIdentifier OID,
+    //   policyQualifiers SEQUENCE OF .. OPTIONAL }
+    while !seq.is_empty() {
+        let mut pi = seq.read_sequence()?;
+        let pid = PolicyOid::from(parse_oid(pi.read_oid()?)?);
+        // RFC 5280 §4.2.1.4: at most one PolicyInformation per
+        // policyIdentifier. A duplicate is a parser-confusion
+        // vector (two validators disagreeing on which entry wins),
+        // so reject it.
+        if oids.contains(&pid) {
+            return Err(Error::Malformed);
+        }
+        if oids.len() >= crate::x509::limits::VERIFY_LIMITS.policy_entries {
+            return Err(Error::Malformed);
+        }
+        oids.push(pid);
+        // Validate each PolicyQualifierInfo envelope even when
+        // the application does not consume the qualifier value.
+        if !pi.is_empty() {
+            let mut qualifiers = pi.read_sequence()?;
+            if qualifiers.is_empty() {
+                return Err(Error::Malformed);
+            }
+            while !qualifiers.is_empty() {
+                let mut qualifier = qualifiers.read_sequence()?;
+                parse_oid(qualifier.read_oid()?)?;
+                qualifier.read_element()?;
+                qualifier.finish()?;
+            }
+        }
+        pi.finish()?;
+    }
+    r.finish()?;
+
+    Ok(oids)
+}
+
+fn parse_policy_mappings(value: &[u8]) -> Result<Vec<(PolicyOid, PolicyOid)>, Error> {
+    let mut pairs = Vec::new();
+    let mut r = Reader::new(value);
+    let mut seq = r.read_sequence()?;
+    if seq.is_empty() {
+        // SEQUENCE SIZE (1..MAX): an empty mapping list is malformed.
+        return Err(Error::Malformed);
+    }
+    while !seq.is_empty() {
+        let mut m = seq.read_sequence()?;
+        let issuer = parse_oid(m.read_oid()?)?;
+        let subject = parse_oid(m.read_oid()?)?;
+        m.finish()?;
+        // RFC 5280 §4.2.1.5: neither domain policy may be anyPolicy.
+        if issuer.as_slice() == oid::ANY_POLICY || subject.as_slice() == oid::ANY_POLICY {
+            return Err(Error::Malformed);
+        }
+        if pairs.len() >= crate::x509::limits::VERIFY_LIMITS.policy_entries {
+            return Err(Error::Malformed);
+        }
+        pairs.push((issuer.into(), subject.into()));
+    }
+    r.finish()?;
+
+    Ok(pairs)
+}
+
+fn parse_policy_constraints(value: &[u8]) -> Result<(Option<u32>, Option<u32>), Error> {
+    let mut r = Reader::new(value);
+    let mut seq = r.read_sequence()?;
+    // PolicyConstraints ::= SEQUENCE {
+    //   requireExplicitPolicy [0] SkipCerts OPTIONAL,
+    //   inhibitPolicyMapping  [1] SkipCerts OPTIONAL }
+    // SkipCerts ::= INTEGER (0..MAX). The fields are IMPLICIT-
+    // tagged on a primitive INTEGER, so they carry the PRIMITIVE
+    // context tags 0x80 ([0]) / 0x81 ([1]) - not the constructed
+    // 0xA0 / 0xA1.
+    const CTX0: u8 = 0x80;
+    const CTX1: u8 = 0x81;
+    let require = if seq.peek_tag() == Some(CTX0) {
+        Some(read_skipcerts(seq.read_tlv(CTX0)?)?)
+    } else {
+        None
+    };
+    let inhibit = if seq.peek_tag() == Some(CTX1) {
+        Some(read_skipcerts(seq.read_tlv(CTX1)?)?)
+    } else {
+        None
+    };
+    seq.finish()?;
+    r.finish()?;
+    // RFC 5280 §4.2.1.11: the extension MUST carry at least one
+    // of the two fields - an empty SEQUENCE is malformed.
+    if require.is_none() && inhibit.is_none() {
+        return Err(Error::Malformed);
+    }
+
+    Ok((require, inhibit))
+}
+
+fn parse_inhibit_any_policy(value: &[u8]) -> Result<u32, Error> {
+    // InhibitAnyPolicy ::= SkipCerts ::= INTEGER (0..MAX).
+    let mut r = Reader::new(value);
+    let n = read_skipcerts(r.read_tlv(tag::INTEGER)?)?;
+    r.finish()?;
+
+    Ok(n)
+}
+
+fn parse_key_usage(value: &[u8]) -> Result<KeyUsage, Error> {
+    // Parse the BIT STRING manually so we accept non-zero unused-
+    // bits prefixes (the `Reader::read_bit_string` helper only
+    // handles `unused_bits == 0`, which is fine for SPKI keys but
+    // not for `keyUsage`).
+    let mut r = Reader::new(value);
+    let raw = r.read_tlv(tag::BIT_STRING)?;
+    if raw.is_empty() {
+        return Err(Error::Malformed);
+    }
+    // X.690 §8.6.2.2: `unused_bits` is in the range 0..=7.
+    if raw[0] > 7 {
+        return Err(Error::Malformed);
+    }
+    let unused = raw[0];
+    let bytes = &raw[1..];
+    // DER §11.2.1: the `unused` trailing bits of the final content
+    // octet MUST be zero. A BIT STRING that declares N unused bits
+    // but leaves any of them set is non-canonical - reject it,
+    // matching the codebase's strict-DER stance (it rejects
+    // non-canonical INTEGERs and trailing data elsewhere). With no
+    // content octets there are no trailing bits, so `unused` must
+    // also be 0 (an empty BIT STRING cannot have unused bits).
+    if let Some(&last) = bytes.last() {
+        if unused > 0 && (last & ((1u8 << unused) - 1)) != 0 {
+            return Err(Error::Malformed);
+        }
+    } else if unused != 0 {
+        return Err(Error::Malformed);
+    }
+    // DER §11.2.2 (named bit list): trailing zero bits are
+    // removed, so the final content octet is never 0x00 and
+    // `KeyUsage` (nine named bits) never needs more than two
+    // octets. Anything longer either carries bits RFC 5280 does
+    // not define or pads with zero octets a strict decoder
+    // would not emit - reject both rather than silently ignore
+    // the extra octets.
+    if bytes.len() > 2
+        || bytes
+            .last()
+            .is_none_or(|b| b.trailing_zeros() != u32::from(unused))
+        || bytes.get(1).is_some_and(|b| *b != 0x80)
+    {
+        return Err(Error::Malformed);
+    }
+    let mut mask: u16 = 0;
+    if !bytes.is_empty() {
+        mask |= bytes[0] as u16;
+    }
+    if bytes.len() > 1 {
+        mask |= (bytes[1] as u16) << 8;
+    }
+    // No trailing bytes after the BIT STRING inside extnValue.
+    r.finish()?;
+
+    Ok(KeyUsage::Present(KeyUsageBits(mask)))
+}
+
+fn parse_extended_key_usages(value: &[u8]) -> Result<ExtendedKeyUsage, Error> {
+    let mut out = Vec::new();
+    let mut r = Reader::new(value);
+    let mut seq = r.read_sequence()?;
+    // RFC 5280 §4.2.1.12: `ExtKeyUsageSyntax ::= SEQUENCE SIZE
+    // (1..MAX) OF KeyPurposeId`. An empty list is malformed -
+    // absence of the extension is represented separately.
+    if seq.is_empty() {
+        return Err(Error::Malformed);
+    }
+    while !seq.is_empty() {
+        let raw = seq.read_oid()?;
+        out.push(KeyPurpose::from(parse_oid(raw)?));
+    }
+    // No trailing bytes after the SEQUENCE inside extnValue.
+    r.finish()?;
+    Ok(ExtendedKeyUsage::Present(out))
+}
+
 /// Parses a `SubjectAltName` value (`SEQUENCE OF GeneralName`), collecting
 /// the dNSName (`[2] IA5String`, tag 0x82) entries.
 ///
@@ -1128,23 +1128,27 @@ impl Certificate {
 pub(in crate::x509) fn parse_dns_names(der: &[u8], out: &mut Vec<String>) -> Result<(), Error> {
     walk_general_names(der, |t, value| {
         if t == Form::Dns {
-            let s = ia5_san_name(value)?;
-            if looks_like_ip_literal(s) || has_empty_dns_label(s) {
-                return Err(Error::Malformed);
-            }
-            out.push(String::from(s));
+            out.push(String::from(dns_san_name(value)?));
         }
         Ok(())
     })
+}
+
+fn dns_san_name(value: &[u8]) -> Result<&str, Error> {
+    let s = ia5_san_name(value)?;
+    if looks_like_ip_literal(s) || has_empty_dns_label(s) {
+        return Err(Error::Malformed);
+    }
+    Ok(s)
 }
 
 /// Walks a `GeneralNames ::= SEQUENCE SIZE (1..MAX) OF GeneralName` body
 /// (the value of a `subjectAltName` extension), handing each entry's
 /// form and content octets to `f`. An empty list, or trailing bytes after
 /// the SEQUENCE, is `Malformed`.
-fn walk_general_names(
-    der: &[u8],
-    mut f: impl FnMut(Form, &[u8]) -> Result<(), Error>,
+fn walk_general_names<'a>(
+    der: &'a [u8],
+    mut f: impl FnMut(Form, &'a [u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut reader = Reader::new(der);
     let mut seq = reader.read_sequence()?;
@@ -1190,31 +1194,34 @@ pub enum SanIp {
 fn parse_ip_addresses(der: &[u8], out: &mut Vec<SanIp>) -> Result<(), Error> {
     walk_general_names(der, |t, value| {
         if t == Form::Ip {
-            match value.len() {
-                4 => {
-                    let mut v = [0u8; 4];
-                    v.copy_from_slice(value);
-                    out.push(SanIp::V4(v));
-                }
-                16 => {
-                    // RFC 4291 §2.5.5.2 IPv4-mapped-IPv6 form
-                    // `::ffff:0.0.0.0/96`: first 10 bytes zero, bytes
-                    // 10..12 = 0xff 0xff. The host stack treats it as
-                    // the IPv4 in bytes 12..16, but a 16-byte
-                    // comparator does not - so we refuse to surface it.
-                    if value[..10].iter().all(|&b| b == 0) && value[10] == 0xff && value[11] == 0xff
-                    {
-                        return Err(Error::Malformed);
-                    }
-                    let mut v = [0u8; 16];
-                    v.copy_from_slice(value);
-                    out.push(SanIp::V6(v));
-                }
-                _ => return Err(Error::Malformed),
-            }
+            out.push(ip_san_name(value)?);
         }
         Ok(())
     })
+}
+
+fn ip_san_name(value: &[u8]) -> Result<SanIp, Error> {
+    match value.len() {
+        4 => {
+            let mut v = [0u8; 4];
+            v.copy_from_slice(value);
+            Ok(SanIp::V4(v))
+        }
+        16 => {
+            // RFC 4291 §2.5.5.2 IPv4-mapped-IPv6 form
+            // `::ffff:0.0.0.0/96`: first 10 bytes zero, bytes
+            // 10..12 = 0xff 0xff. The host stack treats it as
+            // the IPv4 in bytes 12..16, but a 16-byte
+            // comparator does not - so we refuse to surface it.
+            if value[..10].iter().all(|&b| b == 0) && value[10] == 0xff && value[11] == 0xff {
+                return Err(Error::Malformed);
+            }
+            let mut v = [0u8; 16];
+            v.copy_from_slice(value);
+            Ok(SanIp::V6(v))
+        }
+        _ => Err(Error::Malformed),
+    }
 }
 
 /// Decodes a `SkipCerts ::= INTEGER (0..MAX)` value body (the raw INTEGER
@@ -2050,6 +2057,24 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         assert_eq!(all[0].oid, oid::BASIC_CONSTRAINTS);
         assert_eq!(all[1].oid, oid::KEY_USAGE);
         assert_eq!(all[2].oid, oid::EXT_KEY_USAGE);
+        // Strict path decoding agrees with independent lazy reads and keeps
+        // the exact signed slices, including the SPKI encoding.
+        let parsed = Certificate::decode_checked(cert.to_der()).unwrap();
+        let fields = parsed.fields;
+        assert!(core::ptr::eq(fields.tbs, cert.tbs_der().unwrap()));
+        assert!(core::ptr::eq(fields.spki, cert.spki_der().unwrap()));
+        assert!(core::ptr::eq(fields.subject, cert.subject_der().unwrap()));
+        assert!(core::ptr::eq(fields.issuer, cert.issuer_der().unwrap()));
+        assert_eq!(fields.serial, cert.serial_number().unwrap());
+        assert_eq!(fields.usage, ku);
+        assert_eq!(fields.constraints.status, bc);
+        assert_eq!(fields.constraints.eku, eku);
+        assert_eq!(fields.critical, cert.critical_extension_oids().unwrap());
+        assert!(fields.self_issued);
+        parsed
+            .key
+            .verify(&fields.algorithm, fields.tbs, fields.signature)
+            .unwrap();
         // Self-signature still verifies under the embedded key.
         let pk = cert.subject_public_key().unwrap();
         cert.verify_signature_with(&pk).unwrap();
@@ -2678,6 +2703,10 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
             )
         }
         let assert_malformed = |cert: &Certificate, what: &str| {
+            assert!(
+                structural(&Certificate::decode_checked(cert.to_der())),
+                "{what}"
+            );
             assert!(structural(&cert.ca_status()), "{what}");
             assert!(structural(&cert.subject_alt_names()), "{what}");
             assert!(structural(&cert.critical_extension_oids()), "{what}");
@@ -3182,6 +3211,17 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
                 .into_iter()
                 .collect()
         );
+        let san = Certificate::decode_checked(cert.to_der())
+            .unwrap()
+            .fields
+            .san;
+        assert_eq!(san.count, 5);
+        assert_eq!(san.forms, cert.subject_alt_name_forms().unwrap());
+        assert_eq!(san.dns, cert.subject_alt_names().unwrap());
+        assert_eq!(san.ips, cert.subject_alt_ips().unwrap());
+        assert_eq!(san.emails, cert.subject_alt_emails().unwrap());
+        assert_eq!(san.uris, cert.subject_alt_uris().unwrap());
+        assert_eq!(san.directory, cert.subject_alt_directory_names().unwrap());
         // No SAN at all: empty everything, zero mask.
         let bare =
             forge_cert_with_version_and_exts(2, &[extension::basic_constraints(false, None)]);
@@ -3200,6 +3240,10 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         };
         let cert = forge_cert_with_version_and_exts(2, &[raw_san(&[encode_tlv(0x81, b"")])]);
         assert!(matches!(cert.subject_alt_emails(), Err(Error::Malformed)));
+        assert!(matches!(
+            Certificate::decode_checked(cert.to_der()),
+            Err(Error::Malformed)
+        ));
         let cert = forge_cert_with_version_and_exts(2, &[raw_san(&[encode_tlv(0x86, b"a\x00")])]);
         assert!(matches!(cert.subject_alt_uris(), Err(Error::Malformed)));
         let cert = forge_cert_with_version_and_exts(

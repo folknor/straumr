@@ -21,18 +21,18 @@
 //!   * if the leaf carries an `extKeyUsage` extension it must include
 //!     `id-kp-serverAuth`.
 //!
-//! [`verify_hostname`] separately matches the end-entity certificate against
+//! Hostname verification separately matches the end-entity certificate against
 //! the expected DNS or IP subject alternative name.
 
 use super::error::PathError;
 use super::store::{RootCertStore, TrustAnchor};
 use super::{
     CrlStore,
-    identity::verify_hostname,
     search::{ChainPurpose, CheckTime, Verifier},
 };
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::Error;
+use crate::x509::cert::CertFields;
 use crate::x509::{AnyPublicKey, CaStatus, Certificate, KeyUsage, KeyUsageBit, Time, cert::CaRole};
 use alloc::vec::Vec;
 
@@ -77,41 +77,32 @@ impl IssuerIdentity {
         }
     }
 
-    pub(super) fn from_cert(cert: &Certificate) -> Result<Self, PathError> {
-        Ok(IssuerIdentity {
-            name_der: cert.subject_der()?.to_vec(),
-            spki_der: cert.spki_der()?.to_vec(),
-            key_usage: cert.key_usage()?,
-        })
+    pub(super) fn from_cert(cert: &CertFields<'_>) -> Self {
+        IssuerIdentity {
+            name_der: cert.subject.to_vec(),
+            spki_der: cert.spki.to_vec(),
+            key_usage: cert.usage,
+        }
     }
-}
-
-/// The subject key of `cert`, read and admitted by `policy`
-/// ([`SignaturePolicy::key_from_spki`]).
-pub(crate) fn cert_key(
-    cert: &Certificate,
-    policy: &SignaturePolicy,
-) -> Result<AnyPublicKey, crate::x509::Error> {
-    policy.key_from_spki(cert.spki_der()?)
-}
-
-/// [`cert_key`] for a bare `SubjectPublicKeyInfo` (RFC 7250 raw keys).
-pub(crate) fn spki_key(
-    spki: &[u8],
-    policy: &SignaturePolicy,
-) -> Result<AnyPublicKey, crate::x509::Error> {
-    policy.key_from_spki(spki)
 }
 
 /// The result of a successful chain verification.
 #[derive(Debug)]
-pub(crate) struct VerifiedChain {
+pub(crate) struct VerifiedChain<'a> {
+    pub(super) leaf: CertFields<'a>,
     /// The end-entity (leaf) public key - the key whose possession the peer
     /// proves in its `CertificateVerify`.
     pub(crate) leaf_key: AnyPublicKey,
     /// The leaf's actual issuer within the validated path (see
     /// [`LeafIssuer`]).
     pub(crate) leaf_issuer: LeafIssuer,
+}
+
+impl VerifiedChain<'_> {
+    /// Authenticate the service against the SANs of the selected leaf.
+    pub(crate) fn verify_hostname(&self, name: &str) -> Result<(), Error> {
+        self.leaf.san.verify_hostname(name)
+    }
 }
 
 #[cfg(test)]
@@ -129,52 +120,6 @@ pub(super) fn leaf_issuer(
     )
     .verify(chain)
     .map(|v| v.leaf_issuer)
-}
-
-/// TLS clients need both the authenticated key and the issuer for stapling.
-pub(crate) fn verify_chain_with_crls_verified(
-    store: &RootCertStore,
-    crls: &CrlStore,
-    chain: &[Vec<u8>],
-    now: Option<&Time>,
-    policy: &SignaturePolicy,
-) -> Result<VerifiedChain, Error> {
-    let now = now.ok_or(Error::NoVerificationTime)?;
-    Verifier::new(
-        store,
-        crls,
-        CheckTime::At(now),
-        policy,
-        ChainPurpose::Server,
-    )
-    .verify(chain)
-}
-
-/// Verifies the certificate chain a client presented to a server that
-/// requested one (RFC 8446 §4.4.2.4 / RFC 5246 §7.4.6) and returns the leaf
-/// key its `CertificateVerify` is then checked under. Shared by the TLS 1.2
-/// and TLS 1.3 servers.
-///
-/// The chain is validated against `roots` for [`ChainPurpose::Client`] (a
-/// leaf carrying `extKeyUsage` must list `id-kp-clientAuth`), every chain
-/// signature is held to `policy`, and `crls` is consulted. The validity
-/// period is checked at `now`, from [`verification_time`].
-pub(crate) fn verify_client_chain(
-    roots: &RootCertStore,
-    crls: &CrlStore,
-    chain: &[Vec<u8>],
-    now: &Time,
-    policy: &SignaturePolicy,
-) -> Result<AnyPublicKey, Error> {
-    Verifier::new(
-        roots,
-        crls,
-        CheckTime::At(now),
-        policy,
-        ChainPurpose::Client,
-    )
-    .verify(chain)
-    .map(|path| path.leaf_key)
 }
 
 /// The one rule for the time a live verification checks validity at, in
@@ -199,15 +144,15 @@ pub(crate) fn verification_time(
 /// entry a PSS-restricted key routes to depends on its restriction, not the
 /// OID alone). Policy refusal and a failed signature have distinct verdicts.
 pub(super) fn verify_cert_against_issuer(
-    cert: &Certificate,
+    cert: &CertFields<'_>,
     issuer_key: &AnyPublicKey,
     policy: &SignaturePolicy,
 ) -> Result<(), PathError> {
-    let sig_alg = cert.signature_algorithm()?;
     policy
-        .check_chain_signature(issuer_key, &sig_alg)
+        .check_chain_signature(issuer_key, &cert.algorithm)
         .map_err(PathError::Signature)?;
-    cert.verify_signature_with(issuer_key)
+    issuer_key
+        .verify(&cert.algorithm, cert.tbs, cert.signature)
         .map_err(|_| PathError::InvalidSignature)
 }
 
@@ -217,7 +162,7 @@ pub(crate) fn is_self_signed(cert: &Certificate, policy: &SignaturePolicy) -> bo
         && cert
             .spki_der()
             .and_then(|spki| policy.key_from_spki(spki))
-            .is_ok_and(|key| verify_cert_against_issuer(cert, &key, policy).is_ok())
+            .is_ok_and(|key| cert.verify_signature_with_policy(&key, policy).is_ok())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -228,14 +173,14 @@ pub(super) enum LeafKind {
 }
 
 pub(super) fn check_leaf_profile(
-    cert: &Certificate,
+    cert: &CertFields<'_>,
     purpose: ChainPurpose,
 ) -> Result<LeafKind, PathError> {
-    let ca = cert.ca_status()?;
-    let usage = cert.key_usage()?;
-    if cert.name_constraints()?.is_some()
-        || cert.policy_mappings()?.is_some()
-        || cert.inhibit_any_policy()?.is_some()
+    let ca = cert.constraints.status;
+    let usage = cert.usage;
+    if cert.constraints.names.is_some()
+        || !cert.policies.mappings.is_empty()
+        || cert.policies.limits.any.is_some()
     {
         return Err(PathError::CaExtensionOnLeaf);
     }
@@ -246,7 +191,7 @@ pub(super) fn check_leaf_profile(
     if !role.permits_usage(usage) {
         return Err(PathError::KeyUsage(KeyUsageBit::DigitalSignature));
     }
-    if !role.permits_eku(&cert.extended_key_usages()?, &purpose.required_eku()) {
+    if !role.permits_eku(&cert.constraints.eku, &purpose.required_eku()) {
         return Err(PathError::Purpose);
     }
     Ok(match ca {
@@ -256,7 +201,9 @@ pub(super) fn check_leaf_profile(
 }
 
 pub(crate) fn platform_leaf(der: &[u8], name: &str) -> Result<(), Error> {
-    let cert = Certificate::parse_der(der).map_err(|_| Error::BadCertificate)?;
+    let cert = Certificate::decode_checked(der)
+        .map_err(|_| Error::BadCertificate)?
+        .fields;
     CaRole::Leaf
         .check_critical_extensions(&cert)
         .map_err(|_| Error::BadCertificate)?;
@@ -264,13 +211,17 @@ pub(crate) fn platform_leaf(der: &[u8], name: &str) -> Result<(), Error> {
     if check_leaf_profile(&cert, ChainPurpose::Server)? == LeafKind::ExactAnchor {
         return Err(Error::BadCertificate);
     }
-    verify_hostname(&cert, name)
+    cert.san.verify_hostname(name)
 }
 
 impl crate::tls::Config {
     /// Validate a server path without a service identity. This alone does
     /// not authenticate any hostname. Use verify_server_chain for TLS.
     pub fn verify_server_path(&self, chain: &[Vec<u8>]) -> Result<(), Error> {
+        self.server_path(chain).map(|_| ())
+    }
+
+    fn server_path<'d>(&self, chain: &'d [Vec<u8>]) -> Result<VerifiedChain<'d>, Error> {
         let now = verification_time(self.verification_time.as_ref(), &*self.clock)?;
         Verifier::new(
             &self.roots,
@@ -280,16 +231,11 @@ impl crate::tls::Config {
             ChainPurpose::Server,
         )
         .verify(chain)
-        .map(|_| ())
     }
     /// Check a server chain using this configuration's built-in roots, CRLs,
     /// clock and algorithm policy. No application callbacks or network I/O.
     pub fn verify_server_chain(&self, chain: &[Vec<u8>], name: &str) -> Result<(), Error> {
-        self.verify_server_path(chain)?;
-        verify_hostname(
-            &Certificate::from_der(chain[0].clone()).map_err(|_| Error::BadCertificate)?,
-            name,
-        )
+        self.server_path(chain)?.verify_hostname(name)
     }
     /// Check the TLS client purpose against the client-auth roots, or the
     /// configured roots when there is no separate client-auth store.
@@ -319,11 +265,8 @@ impl RootCertStore {
             &SignaturePolicy::modern(),
             ChainPurpose::Server,
         )
-        .verify(chain)?;
-        verify_hostname(
-            &Certificate::from_der(chain[0].clone()).map_err(|_| Error::BadCertificate)?,
-            name,
-        )
+        .verify(chain)?
+        .verify_hostname(name)
     }
 }
 
@@ -332,6 +275,7 @@ mod tests {
     use super::*;
     use crate::test_util::{from_hex_vec, rsa_test_key_a, rsa_test_key_b};
     use crate::tls::pki::test_support::*;
+    use crate::tls::pki::verify_hostname;
     use crate::x509::{Certificate, DistinguishedName, Time};
     use crate::x509::{Validity, oid};
     #[test]

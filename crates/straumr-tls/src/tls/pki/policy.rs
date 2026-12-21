@@ -20,7 +20,10 @@
 use super::error::PathError;
 #[cfg(test)]
 use crate::tls::Error;
-use crate::x509::{Certificate, PolicyOid};
+use crate::x509::{
+    PolicyOid,
+    cert::{Policies, PolicyLimits},
+};
 use alloc::vec::Vec;
 
 static ANY: PolicyOid = PolicyOid::ANY;
@@ -154,41 +157,6 @@ impl PolicyTree<'_> {
             }
         }
         self.nodes = new_nodes;
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-pub(super) struct PolicyLimits {
-    explicit: Option<u32>,
-    mapping: Option<u32>,
-    any: Option<u32>,
-}
-
-impl PolicyLimits {
-    pub fn parse(cert: &Certificate) -> Result<Self, crate::x509::Error> {
-        let (explicit, mapping) = cert.policy_constraints()?.unwrap_or_default();
-        let any = cert.inhibit_any_policy()?;
-        Ok(Self {
-            explicit,
-            mapping,
-            any,
-        })
-    }
-}
-
-pub(super) struct Policies {
-    oids: Vec<PolicyOid>,
-    mappings: Vec<(PolicyOid, PolicyOid)>,
-    limits: PolicyLimits,
-}
-
-impl Policies {
-    pub fn parse(cert: &Certificate) -> Result<Self, crate::x509::Error> {
-        Ok(Self {
-            oids: cert.certificate_policies()?.unwrap_or_default(),
-            mappings: cert.policy_mappings()?.unwrap_or_default(),
-            limits: PolicyLimits::parse(cert)?,
-        })
     }
 }
 
@@ -1219,7 +1187,7 @@ mod tests {
         verify(&store, &chain, &PolicyOptions::require(&[refs[0]])).unwrap();
         let path: Vec<_> = chain
             .iter()
-            .map(|der| Policies::parse(&Certificate::parse_der(der).unwrap()).unwrap())
+            .map(|der| Certificate::decode_checked(der).unwrap().fields.policies)
             .collect();
         let options = PolicyOptions::require(&[refs[0]]);
         let check = |limit| {

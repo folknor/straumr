@@ -200,7 +200,6 @@ pub enum OcspSigner {
 pub struct VerifiedStaple {
     pub status: OcspCertStatus,
     pub signer: OcspSigner,
-    pub(crate) issuer_key: AnyPublicKey,
 }
 
 /// The split of a `BasicOCSPResponse` into the bits we hash, the algorithm
@@ -286,19 +285,18 @@ impl core::error::Error for OcspCheckError {
 /// Options for [`OcspResponse::check_for_cert_with_options`].
 ///
 /// Provide a verification time for both response freshness and delegated
-/// responder validity. A missing instant fails with [OcspCheckError::InvalidTime].
+/// responder validity.
 /// The nonce and maximum age are optional.
 ///
 /// ```ignore
-/// let opts = OcspCheckOptions::new(&policy)
-///     .with_time(Some(&now))
+/// let opts = OcspCheckOptions::new(&policy, &now)
 ///     .with_nonce(&request_nonce);
 /// let status = resp.check_for_cert_with_options(&leaf, &issuer, &opts)?;
 /// ```
 #[derive(Clone)]
 pub struct OcspCheckOptions<'a> {
     pub(crate) policy: &'a SignaturePolicy,
-    pub(crate) now: Option<&'a Time>,
+    pub(crate) now: &'a Time,
     nonce: Option<&'a [u8]>,
     max_age: Option<u64>,
 }
@@ -306,22 +304,20 @@ pub struct OcspCheckOptions<'a> {
 impl<'a> OcspCheckOptions<'a> {
     /// New options gating every verified signature - the BasicOCSPResponse
     /// signature and any delegated-responder cert signature - by `policy`.
-    /// Supply the verification instant with [Self::with_time]. Checking
-    /// without a clock returns [OcspCheckError::InvalidTime].
-    pub fn new(policy: &'a SignaturePolicy) -> Self {
+    /// The same instant governs response freshness and responder validity.
+    ///
+    /// ```compile_fail
+    /// use straumr_tls::{signature_registry::SignaturePolicy, x509::OcspCheckOptions};
+    /// let policy = SignaturePolicy::modern();
+    /// let options = OcspCheckOptions::new(&policy);
+    /// ```
+    pub fn new(policy: &'a SignaturePolicy, now: &'a Time) -> Self {
         Self {
             policy,
-            now: None,
+            now,
             nonce: None,
             max_age: None,
         }
-    }
-
-    /// Sets the clock used for staple freshness (`thisUpdate`/`nextUpdate`) and
-    /// delegated-responder certificate validity. A missing time fails closed.
-    pub fn with_time(mut self, now: Option<&'a Time>) -> Self {
-        self.now = now;
-        self
     }
 
     /// Requires the response to echo `nonce` byte-for-byte (RFC 6960 §4.4.1).
@@ -628,7 +624,6 @@ impl OcspResponse {
         issuer_name_der: &[u8],
         issuer_spki_der: &[u8],
         opts: &OcspCheckOptions<'_>,
-        now: &Time,
     ) -> Result<OcspCertStatus, OcspCheckError> {
         let issuer_key_bits = spki_key_bits(issuer_spki_der)?;
         // Locate the SingleResponse for this leaf.
@@ -641,7 +636,10 @@ impl OcspResponse {
         // response omits nextUpdate. Dates are validated during decoding.
         // Reject pre-epoch dates here since the age policy uses unsigned seconds.
         {
-            let now = now.to_unix_checked().ok_or(OcspCheckError::InvalidTime)?;
+            let now = opts
+                .now
+                .to_unix_checked()
+                .ok_or(OcspCheckError::InvalidTime)?;
             let start = single
                 .this_update
                 .to_unix_checked()
@@ -1782,7 +1780,7 @@ mod tests {
                 &leaf,
                 issuer.subject_der().unwrap(),
                 issuer.spki_der().unwrap(),
-                &OcspCheckOptions::new(&policy).with_time(Some(&now)),
+                &OcspCheckOptions::new(&policy, &now),
             )
         };
         assert!(direct.check_for_cert(&leaf, &issuer, &now).is_ok());
@@ -2018,15 +2016,15 @@ mod tests {
         );
 
         let policy = SignaturePolicy::modern();
-        for options in [
-            OcspCheckOptions::new(&policy),
-            OcspCheckOptions::new(&policy).with_time(None),
-        ] {
-            assert_eq!(
-                resp.check_for_cert_with_options(&leaf, &issuer, &options),
-                Err(OcspCheckError::InvalidTime)
-            );
-        }
+        let later = Time::utc(2035, 1, 1, 0, 0, 0);
+        assert_eq!(
+            resp.check_for_cert_with_options(
+                &leaf,
+                &issuer,
+                &OcspCheckOptions::new(&policy, &later)
+            ),
+            Err(OcspCheckError::ResponderValidity)
+        );
     }
 
     #[test]
@@ -2224,7 +2222,7 @@ mod tests {
 
         // No ceiling configured: accepted (unchanged, conformant-responder
         // behavior).
-        let lenient = OcspCheckOptions::new(&policy).with_time(Some(&later));
+        let lenient = OcspCheckOptions::new(&policy, &later);
         assert_eq!(
             resp.check_for_cert_with_options(&leaf, &issuer, &lenient)
                 .unwrap(),
@@ -2232,18 +2230,14 @@ mod tests {
         );
 
         // 1-day ceiling: the two-day-old staple is stale.
-        let strict = OcspCheckOptions::new(&policy)
-            .with_time(Some(&later))
-            .with_max_age(86_400);
+        let strict = OcspCheckOptions::new(&policy, &later).with_max_age(86_400);
         assert!(matches!(
             resp.check_for_cert_with_options(&leaf, &issuer, &strict),
             Err(OcspCheckError::MaxAgeExceeded)
         ));
 
         // 7-day ceiling: still fresh.
-        let generous = OcspCheckOptions::new(&policy)
-            .with_time(Some(&later))
-            .with_max_age(7 * 86_400);
+        let generous = OcspCheckOptions::new(&policy, &later).with_max_age(7 * 86_400);
         assert_eq!(
             resp.check_for_cert_with_options(&leaf, &issuer, &generous)
                 .unwrap(),
@@ -2608,11 +2602,7 @@ mod tests {
         // A valid RSA-SHA256 signature, but the policy whitelists nothing.
         let none = SignaturePolicy::empty();
         assert!(matches!(
-            resp.check_for_cert_with_options(
-                &leaf,
-                &issuer,
-                &OcspCheckOptions::new(&none).with_time(Some(&now))
-            ),
+            resp.check_for_cert_with_options(&leaf, &issuer, &OcspCheckOptions::new(&none, &now)),
             Err(OcspCheckError::SignaturePolicy)
         ));
         // The direct policy-aware verifier rejects it for the same reason...

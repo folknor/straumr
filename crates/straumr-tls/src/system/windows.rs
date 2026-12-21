@@ -86,7 +86,7 @@ pub(super) fn check(
     extras: &[Extra],
 ) -> Result<(), AlertDescription> {
     decide::check_size(chain)?;
-    let (low, high) = decide::filetime(time)?;
+    let (time, low, high) = decide::filetime(time)?;
     let at = windows_sys::Win32::Foundation::FILETIME {
         dwLowDateTime: low,
         dwHighDateTime: high,
@@ -133,7 +133,7 @@ pub(super) fn check(
 }
 
 /// Whether `staple`, signed for `issuer`, says `leaf` is revoked.
-fn stapled_revoked(leaf: &[u8], issuer: &[u8], staple: &[u8], time: Option<&Time>) -> bool {
+fn stapled_revoked(leaf: &[u8], issuer: &[u8], staple: &[u8], time: &Time) -> bool {
     let (Ok(leaf), Ok(issuer), Ok(response)) = (
         Certificate::from_der(leaf.to_vec()),
         Certificate::from_der(issuer.to_vec()),
@@ -142,7 +142,7 @@ fn stapled_revoked(leaf: &[u8], issuer: &[u8], staple: &[u8], time: Option<&Time
         return false;
     };
     let policy = SignaturePolicy::default();
-    let options = OcspCheckOptions::new(&policy).with_time(time);
+    let options = OcspCheckOptions::new(&policy, time);
     matches!(
         response.check_for_cert_with_options(&leaf, &issuer, &options),
         Ok(OcspCertStatus::Revoked { .. })

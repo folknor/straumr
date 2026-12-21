@@ -3,7 +3,7 @@
 use crate::ident::looks_like_ip_literal;
 use crate::ident::{ReferenceName, strip_trailing_dot};
 use crate::tls::Error;
-use crate::x509::Certificate;
+use crate::x509::{Certificate, cert::SubjectAltNames};
 use alloc::string::String;
 use core::net::IpAddr;
 
@@ -23,26 +23,29 @@ pub(crate) fn reference_name(host: &str) -> Result<String, Error> {
 
 /// RFC 9525 uses only SAN identities. A CN cannot substitute for a SAN.
 pub(crate) fn verify_hostname(cert: &Certificate, host: &str) -> Result<(), Error> {
-    let matched = match ReferenceName::parse(host).ok_or(Error::BadCertificate)? {
-        ReferenceName::Ip(ip) => cert
-            .subject_alt_ips()
-            .map_err(|_| Error::BadCertificate)?
-            .iter()
-            .any(|san| match (san, ip) {
+    cert.sans()
+        .map_err(|_| Error::BadCertificate)?
+        .verify_hostname(host)
+}
+
+impl SubjectAltNames<'_> {
+    pub(crate) fn verify_hostname(&self, host: &str) -> Result<(), Error> {
+        let matched = match ReferenceName::parse(host).ok_or(Error::BadCertificate)? {
+            ReferenceName::Ip(ip) => self.ips.iter().any(|san| match (san, ip) {
                 (crate::x509::SanIp::V4(a), IpAddr::V4(b)) => *a == b.octets(),
                 (crate::x509::SanIp::V6(a), IpAddr::V6(b)) => *a == b.octets(),
                 _ => false,
             }),
-        ReferenceName::Dns(name) => cert
-            .subject_alt_names()
-            .map_err(|_| Error::BadCertificate)?
-            .iter()
-            .any(|pattern| dns_name_matches(pattern, &name)),
-    };
-    if matched {
-        Ok(())
-    } else {
-        Err(Error::CertificateNameMismatch)
+            ReferenceName::Dns(name) => self
+                .dns
+                .iter()
+                .any(|pattern| dns_name_matches(pattern, &name)),
+        };
+        if matched {
+            Ok(())
+        } else {
+            Err(Error::CertificateNameMismatch)
+        }
     }
 }
 

@@ -4,14 +4,12 @@ use crate::ident::looks_like_ip_literal;
 use crate::ident::{ReferenceName, strip_trailing_dot};
 #[cfg(test)]
 use crate::tls::Error;
-use crate::x509::{
-    Certificate, DnsSubtree, EmailSubtree, GeneralNameForm, HostSubtree, IpSubtree, SanIp,
-};
-use alloc::vec::Vec;
+use crate::x509::{DnsSubtree, EmailSubtree, HostSubtree, IpSubtree, SanIp, cert::CertFields};
+use alloc::{string::String, vec::Vec};
 
 /// Charge all comparisons on this edge to the shared search budget.
 pub(super) fn check_names(
-    cert: &Certificate,
+    cert: &CertFields<'_>,
     in_scope: &[&crate::x509::NameConstraints],
     server_leaf: bool,
     work: &mut super::search::Work,
@@ -19,10 +17,9 @@ pub(super) fn check_names(
     if in_scope.is_empty() {
         return Ok(());
     }
-    let sans = cert.subject_alt_name_entries()?;
-    let mut names = sans.len() + 1;
-    if !sans.iter().any(|(tag, _)| *tag == GeneralNameForm::Email) {
-        names += crate::x509::email_addresses_in_name(cert.subject_der()?)?.len();
+    let mut names = cert.san.count + 1;
+    if cert.san.emails.is_empty() {
+        names += cert.subject_emails.len();
     }
     for nc in in_scope {
         for set in [&nc.excluded, &nc.permitted] {
@@ -84,46 +81,45 @@ pub(super) fn check_names(
 /// to exist. Intermediates are exempt: their names are never authenticated,
 /// and a CA certificate carries no SAN as a rule.
 fn enforce_constraints_on_cert(
-    cert: &Certificate,
+    cert: &CertFields<'_>,
     active: &[&crate::x509::NameConstraints],
     is_leaf: bool,
 ) -> Result<(), PathError> {
-    let has_san = cert.has_subject_alt_name()?;
-    let mut dns = cert.subject_alt_names()?;
-    let ips = cert.subject_alt_ips()?;
-    let mut emails = cert.subject_alt_emails()?;
-    let uris = cert.subject_alt_uris()?;
-    let mut dir_names = cert.subject_alt_directory_names()?;
-    let forms = cert.subject_alt_name_forms()?;
-    let subject_der = cert.subject_der()?;
+    let san = &cert.san;
+    let has_san = san.count != 0;
+    let ips = &san.ips;
+    let uris = &san.uris;
+    let forms = san.forms;
 
     // Conservatively constrain legacy CN assertions without authenticating them.
-    if is_leaf
-        && !has_san
-        && let Some(cn) = cert.subject()?.common_name
-        && cn_is_plausible_dns_name(&cn)
-    {
-        dns.push(cn);
-    }
-    // RFC 5280 §4.2.1.10: "When rfc822Name constraints are in place and the
-    // certificate does not include a subject alternative name [rfc822Name],
-    // the rfc822Name constraint MUST be applied to the attribute of type
-    // emailAddress in the subject distinguished name."
-    if emails.is_empty() {
-        emails = crate::x509::email_addresses_in_name(subject_der)?;
-    }
-    // RFC 5280 §6.1.4 (g): the subject DN itself is a directoryName-form
-    // name, unless it is empty (permitted for an end entity whose SAN is
-    // critical, §4.1.2.6).
-    if dn_rdns(subject_der).is_some_and(|rdns| !rdns.is_empty()) {
-        dir_names.insert(0, subject_der.to_vec());
-    }
+    let cn = cert
+        .common_name
+        .as_deref()
+        .filter(|cn| is_leaf && !has_san && cn_is_plausible_dns_name(cn));
+    let dns = san.dns.iter().copied().chain(cn);
+    // RFC 5280 §4.2.1.10 falls back to all subject emailAddress attributes
+    // only in the absence of an rfc822Name.
+    let fallback = if san.emails.is_empty() {
+        cert.subject_emails.as_slice()
+    } else {
+        &[]
+    };
+    let emails = san
+        .emails
+        .iter()
+        .copied()
+        .chain(fallback.iter().map(String::as_str));
+    // The subject DN itself is a directoryName unless empty (§6.1.4 g).
+    let dir_names = (cert.subject != [0x30, 0])
+        .then_some(cert.subject)
+        .into_iter()
+        .chain(san.directory.iter().copied());
 
     // Nameless-leaf rule (see above): no SAN extension and no DNS-plausible
     // CN. A SAN holding only names of other forms is not nameless - those
     // names are simply of forms a dNSName / iPAddress subtree does not
     // restrict.
-    if is_leaf && !has_san && dns.is_empty() {
+    if is_leaf && !has_san && cn.is_none() {
         let any_permitted_host = active
             .iter()
             .any(|nc| !nc.permitted.dns.is_empty() || !nc.permitted.ip.is_empty());
@@ -162,7 +158,7 @@ fn enforce_constraints_on_cert(
         }
 
         if (!nc.permitted.email.is_empty() || !nc.excluded.email.is_empty())
-            && emails.iter().any(|e| {
+            && emails.clone().any(|e| {
                 e.split_once('@').is_none_or(|(user, host)| {
                     user.is_empty() || host.contains('@') || ReferenceName::parse(host).is_none()
                 })
@@ -174,7 +170,7 @@ fn enforce_constraints_on_cert(
         // Excluded subtrees: any match in any in-scope CA is fatal.
         let ex = &nc.excluded;
         if dns
-            .iter()
+            .clone()
             .any(|n| ex.dns.iter().any(|b| excluded_dns_hit(n, b)))
         {
             return Err(PathError::NameConstraint(NameForm::Dns));
@@ -186,7 +182,7 @@ fn enforce_constraints_on_cert(
             return Err(PathError::NameConstraint(NameForm::Ip));
         }
         if emails
-            .iter()
+            .clone()
             .any(|n| ex.email.iter().any(|b| email_in_subtree(n, b)))
         {
             return Err(PathError::NameConstraint(NameForm::Email));
@@ -198,7 +194,7 @@ fn enforce_constraints_on_cert(
             return Err(PathError::NameConstraint(NameForm::Uri));
         }
         if dir_names
-            .iter()
+            .clone()
             .any(|n| ex.directory.iter().any(|b| dn_in_subtree(n, b, true)))
         {
             return Err(PathError::NameConstraint(NameForm::Directory));
@@ -210,7 +206,7 @@ fn enforce_constraints_on_cert(
         let pm = &nc.permitted;
         if !pm.dns.is_empty()
             && !dns
-                .iter()
+                .clone()
                 .all(|n| pm.dns.iter().any(|b| dns_in_subtree(n, b)))
         {
             return Err(PathError::NameConstraint(NameForm::Dns));
@@ -224,7 +220,7 @@ fn enforce_constraints_on_cert(
         }
         if !pm.email.is_empty()
             && !emails
-                .iter()
+                .clone()
                 .all(|n| pm.email.iter().any(|b| email_in_subtree(n, b)))
         {
             return Err(PathError::NameConstraint(NameForm::Email));
@@ -238,7 +234,7 @@ fn enforce_constraints_on_cert(
         }
         if !pm.directory.is_empty()
             && !dir_names
-                .iter()
+                .clone()
                 .all(|n| pm.directory.iter().any(|b| dn_in_subtree(n, b, false)))
         {
             return Err(PathError::NameConstraint(NameForm::Directory));
