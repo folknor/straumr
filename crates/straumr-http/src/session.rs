@@ -756,11 +756,12 @@ impl<E: Engine> Session<E> {
         self.update_capacity();
         Ok(())
     }
-    fn tick(&mut self, now: Instant) -> Result<Option<Instant>> {
-        let mut next = after(now, self.cfg.total_timeout.max(Duration::from_secs(1)));
-        if let Some(deadline) = self.wire.tick(now)? {
-            next = next.min(deadline);
-        }
+    /// None once the session is done; otherwise the next deadline, if any.
+    /// With none, nothing wakes the pump but its wakers: every input read
+    /// here that changes from outside (cancel, release, capacity, jobs)
+    /// wakes it, and every time-driven one is a deadline below.
+    fn tick(&mut self, now: Instant) -> Result<Option<Option<Instant>>> {
+        let mut next = self.wire.tick(now)?;
         let mut failed = Vec::new();
         for (&key, x) in &mut self.active {
             let pipe = &x.job.pipe;
@@ -774,12 +775,12 @@ impl<E: Engine> Session<E> {
                 failed.push((key, Error::new(error)));
                 continue;
             }
-            next = next.min(deadline);
+            next = earliest(next, deadline);
             if let Some(wait) = x.waiting {
                 if now >= wait {
                     x.waiting = None;
                 } else {
-                    next = next.min(wait);
+                    next = earliest(next, wait);
                 }
             }
         }
@@ -796,7 +797,7 @@ impl<E: Engine> Session<E> {
                     self.cap.drain(Retirement::IdleTimeout);
                     return Ok(None);
                 }
-                next = next.min(expiry);
+                next = earliest(next, expiry);
             }
         }
         Ok(Some(next))
@@ -922,6 +923,10 @@ fn launch<E: Engine>(
     Ok((entry, reservation))
 }
 
+fn earliest(next: Option<Instant>, deadline: Instant) -> Option<Instant> {
+    Some(next.map_or(deadline, |next| next.min(deadline)))
+}
+
 async fn pump<E: Engine>(
     mut s: Session<E>,
     mut io: Box<dyn Duplex>,
@@ -1031,6 +1036,12 @@ async fn pump<E: Engine>(
                 }
             }
             if !progress {
+                // No deadline, no timer: the wakers registered above are all
+                // that can change anything.
+                let Some(next) = next else {
+                    timer = None;
+                    return Poll::Pending;
+                };
                 let (deadline, sleep) =
                     timer.get_or_insert_with(|| (next, s.cfg.clock.sleep_on(next, driver)));
                 if *deadline != next {

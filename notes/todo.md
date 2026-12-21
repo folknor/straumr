@@ -10,6 +10,19 @@ policy factory, the handshake driver, local timeouts) is final now; the
 generic dialer was left alone because changing it touches every dial, not
 only proxied ones.
 
+## Two HTTP session timer edges, found while removing the idle fallback wake
+
+Both exist with or without the old once-a-second fallback, which never
+covered them. Traced by reading `straumr-http/src/session.rs`, not tested.
+
+- A fresh pooled connection whose first reservation is dropped before a job
+  is sent never sets `empty_since`, so `tick` never derives its pool expiry
+  and the connection idles until the pool drops its entry.
+- If an HTTP/2 ping is due and `conn.ping()` refuses to queue it,
+  `H2Engine::tick` (`session/http2.rs`) returns the already-passed
+  `quiet + interval`, and the pump re-arms a timer that is ready at once:
+  a busy loop until the ping can be queued.
+
 ## Windows CI failures still open after `2a861a1`
 
 Run https://github.com/folknor/straumr/actions/runs/50748627772: 4 of the 11
