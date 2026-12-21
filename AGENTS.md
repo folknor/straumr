@@ -54,11 +54,29 @@ So do not be timid:
 | `crates/straumr-http-core` | Shared HTTP/1.1 grammar and sans-IO engines |
 | `crates/straumr-proxy` | proxy discovery and tunnels |
 | `crates/straumr-sftp` | SFTP client over the system `ssh` |
-| `docs/` | standing rules for working here, `check-time.md` first |
-| `reference/` | upstream sources to read and copy from; gitignored, never edit |
-| `research/` | research notes; gitignored. Written from reading, not running: leads, not facts |
+| `docs/`, `reference/`, `notes/` | see Document folders below |
+| `research/` | upstream sources to read and copy from, and research notes; gitignored, never edit the sources. Written from reading, not running: leads, not facts |
 
 In a checkout with local research notes, start with `research/STRAUMR-PROMPT.md`.
+
+## Document folders
+
+The standing layout, across every project.
+
+| Folder | Contents | Rule |
+|---|---|---|
+| `reference/` | Durable in-repo reference for anyone working on or with the code - how the thing is built and why: architecture, invariants, protocol contracts. | Citable from source as a source of truth. What it says must be true. |
+| `docs/` | Durable in-repo documentation of how the thing is used - guides, CLI reference, the consumer-facing API surface | Same must-be-true rule. In natle the deployment procedures are the exception: they live in `reference/`, under the developer's approval (`reference/README.md`), never in `docs/`. |
+| `notes/` | Transient - future plans, hypotheticals, research, analysis. Things that will die | No truth guarantee. Nothing durable cites it. |
+
+The dependency direction is one-way. `notes/` may cite `docs/` and
+`reference/`; nothing durable may cite `notes/` - not a code comment, not
+`docs/`, not `reference/`. A code comment must carry its full context, because
+it outlives the note.
+
+Root-level convention files (`AGENTS.md`, `CLAUDE.md`, `README.md`, ...) stay
+at the root. In `notes/`, `docs/` and `reference/`, avoid citing source line
+numbers - they drift fast.
 
 ## Borrowed code
 

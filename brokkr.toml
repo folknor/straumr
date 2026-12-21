@@ -134,10 +134,12 @@ paths = ["README.md", "AGENTS.md", "docs/**/*.md", "crates/*/README.md"]
 message = "source line numbers drift; cite the file and the symbol instead"
 
 # notes/ carries no truth guarantee, so nothing durable may cite it: not a
-# doc, not a code comment, which outlives the note it would point at.
+# doc, not a code comment, which outlives the note it would point at. A path
+# into notes/ is a citation; naming the folder itself (as the folder layout in
+# AGENTS.md does) is not.
 [[textlint]]
 name = "durable-text-never-cites-notes"
-pattern = '\bnotes/'
+pattern = '\bnotes/[\w.*-]'
 paths = ["README.md", "AGENTS.md", "docs/**/*.md", "crates/**/*.rs", "crates/**/*.md", "crates/**/Cargo.toml", "Cargo.toml", "deny.toml", "scripts/**/*.py"]
 message = "notes/ is transient; carry the context inline or cite docs/"
 

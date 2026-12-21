@@ -30,6 +30,14 @@ Paths are relative to the crate's `src/` unless they name the crate.
 Reported by both the tls-crypto-asym and tls-crypto-sym hunters. The sym
 hunter tags it a hazard.
 
+Since the hunt, probing is centralised: `cpu.rs` computes one cached
+`Features` and exports accessors (`cpu::avx2()`, ...), and the kernels no
+longer call `is_x86_feature_detected!`. What remains open is the rest: each
+module still composes its own bool conjunction, and there are no tokens. The
+site list below is from the hunt; paths have moved (`cipher/aes/wide_x86.rs`
+is `cipher/wide_x86.rs`, `gcm.rs` is `cipher/gcm/mod.rs`, the digests are
+under `hash/`) and line numbers are stale.
+
 Sites:
 - `cipher/clmul.rs:27` (`pclmulqdq && sse2 && ssse3`, test-only on x86) and
   `:32` (aarch64 `aes && neon`).
@@ -103,13 +111,15 @@ take its preference from the same owner (see `performance.md`).
 
 Reported by the http-core hunter.
 
-`forward.rs` has `is_hop_by_hop` (a linear scan of the `Connection` options)
-and `HopByHop::contains` (a sorted binary search). Their agreement is pinned by
-`test_hop_by_hop_set_agrees_with_is_hop_by_hop`. Owner proposed: keep
-`HopByHop` only, with the public `is_hop_by_hop(name, options)` building the set
-once or taking a `&HopByHop`.
+`straumr-http-core/src/forward.rs` has `is_hop_by_hop` (a linear scan of the
+`Connection` options) and `ForwardPolicy::contains` (a sorted binary search).
+Their agreement is pinned by `test_hop_by_hop_set_agrees_with_is_hop_by_hop`.
+Owner proposed: keep `ForwardPolicy` only, with the public
+`is_hop_by_hop(name, options)` building the set once or taking a
+`&ForwardPolicy`.
 
-The same pattern applies to `fast_field` and `parse_field` (`head.rs:1844`).
+The same pattern applies to `fast_field` and `parse_field`
+(`parse/scanner.rs`).
 That duplication is deliberate for speed, and the hunter considers the agreement
 test a reasonable price there. It is still two parsers of the field-line
 grammar, so it should be fuzzed differentially, not only property-tested.

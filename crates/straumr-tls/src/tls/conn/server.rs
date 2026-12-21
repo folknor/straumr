@@ -1131,8 +1131,8 @@ impl<R: RngCore + crate::rng::CryptoRng> ServerConnection<R> {
     }
 
     /// Handles post-handshake messages (RFC 8446 §4.6) on the server side.
-    /// Currently only `KeyUpdate` is expected from the client; future commits
-    /// may handle post-handshake `Certificate` / `CertificateVerify` for mTLS.
+    /// Only `KeyUpdate` is accepted from the client; anything else, including
+    /// post-handshake `Certificate` / `CertificateVerify`, is unexpected.
     fn on_post_handshake(&mut self, msg_type: u8, body: &[u8]) -> Result<(), Error> {
         match msg_type {
             hs_type::KEY_UPDATE => self.core.receive_key_update(body),

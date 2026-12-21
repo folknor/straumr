@@ -1279,8 +1279,6 @@ impl ClientConnection {
         self.core.emit_unfragmented_application_data_for_test(data);
     }
 
-    /// Test hook: bytes still buffered in the handshake transcript. Zero once
-    /// the transcript has been sealed at the `Connected` transition.
     /// Test hook: feed one complete handshake message straight into the
     /// state machine, bypassing the record layer. Used to exercise
     /// post-handshake rules a well-behaved peer's record stream cannot reach.
@@ -1289,6 +1287,8 @@ impl ClientConnection {
         self.dispatch_handshake(msg)
     }
 
+    /// Test hook: bytes still buffered in the handshake transcript. Zero once
+    /// the transcript has been sealed at the `Connected` transition.
     #[cfg(test)]
     pub(crate) fn transcript_len_for_test(&self) -> usize {
         self.core.transcript.buffered_len()

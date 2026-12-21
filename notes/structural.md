@@ -30,13 +30,13 @@ Paths are relative to the crate's `src/` unless they name the crate.
 Reported by the tls-crypto-sym hunter.
 
 Every accelerated kernel has its own ad hoc "differential versus scalar" test,
-with its own xorshift generator (`gcm.rs:603`, `sha512.rs:925`,
-`hmac_drbg.rs:515`, ...) and its own `report_kernel` gate. With capability
+with its own xorshift generator (`poly1305.rs`, `keccak_x4.rs`, ...), sharing
+only the `cpu::report_kernel` reporter. With capability
 tokens (CON-024), a single `for caps in cpu::test_levels()` harness could run
 every primitive's KAT suite at every level. That is what `wide_x86::test_cap`
-does for AES and GHASH only, and its own comment (`wide_x86.rs:86-90`) says the
-other kernels are tested by calling them directly instead. `HmacDrbg`'s two
-reference oracles (CON-025) test the same property.
+does for AES and GHASH only (`cipher/wide_x86.rs`), while the other kernels are
+tested by calling them directly instead. `cpu::TestProfile` (selected by
+`STRAUMR_TEST_CPU`) is a global mask, not a per-level loop.
 
 ---
 
@@ -52,11 +52,12 @@ The integration tests are named after drivers (`blocking.rs`, `web.rs`,
 server entries are per-exchange and should hold for every driver. Move: one
 conformance table (a wire input, then the expected bytes or outcome) run against
 `blocking::Server`, `web::blocking::Server`, `runtime::Server`,
-`web::serve_connection`, `App::exchange` and `Stub`. BUG-021, CON-050, CON-051
-and CON-054 are exactly the kinds of drift such a table catches and per-driver
-files do not.
+`web::serve_connection`, `App::exchange` and `Stub`. Per-exchange drift
+between drivers is exactly what such a table catches and per-driver files do
+not.
 
-A smaller note: `web::Config::idle_buffer_bytes` is 0 by default, and with
+A smaller note: `web::Config::idle_buffer_bytes` (`web/drive.rs`) is 0 by
+default, and with
 `shrink_idle_above(0)` every keep-alive wait longer than 1 s frees the buffers,
 which is probably intended. `Memory`'s `idle_read` never calls `shrink`, so
 `App::exchange` cannot test that path.
@@ -72,6 +73,7 @@ Reported by the sftp hunter.
 The `tests/common` fake server hand-encodes replies separately from `wire.rs`,
 which the hunter calls good: an independent oracle. But nothing in-tree encodes
 the server side from the typed model, so there is no round-trip property test
+(`tests/wire.rs` uses proptest only for damaged input)
 (`Request` encode → server decode, and the reverse). Move: a small `#[cfg(test)]`
 or `test-support` server codec, which allows proptest round-trips without
 weakening the hand-written oracle.

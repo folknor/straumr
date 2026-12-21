@@ -29,8 +29,8 @@ Reported by the tls-crypto-sym hunter, as one of its top findings.
 
 Every non-AES kernel is gated on a feature Sandy Bridge lacks. ChaCha20 needs
 AVX2 or AVX-512. Poly1305 needs AVX2 or IFMA. SHA-512 needs AVX2+BMI1+BMI2.
-SHA-256 and SHA-1 need SHA-NI. Keccak needs AVX2. `cpu.rs` probes `avx` and
-`sse41` but does not export them.
+SHA-256 and SHA-1 need SHA-NI. Keccak needs AVX2. `cpu.rs` now exports
+`sse2`, `sse3`, `ssse3` and `sse41`, but only AES and GHASH use them.
 
 The hunter proposes three kernels on top of the capability-token harness
 (`consolidations.md`, the CPU-capability entry):
@@ -43,9 +43,9 @@ Together these would make ChaCha20-Poly1305 and SHA-2 competitive on the
 machine the project promises to run on. The `cpu_seals` measurement
 (`cipher/mod.rs:190`) under `STRAUMR_TEST_CPU=sandybridge` would show the gap.
 
-Related: the TLS 1.2 suite-order rationale (`tls/conn/client12.rs:516-519`)
-calls ChaCha20 "the no-AES-NI fallback", but the order is static and never
-consults `cpu::aes()`. With ChaCha scalar-only on Sandy Bridge, putting AES-GCM
+Related: at the hunt, the TLS 1.2 suite order was static and never consulted
+`cpu::aes()`; the rationale comment calling ChaCha20 "the no-AES-NI fallback"
+is gone, and where the order is decided now has not been rechecked. With ChaCha scalar-only on Sandy Bridge, putting AES-GCM
 first is correct there. On a CPU without AES-NI, though, the stack still prefers
 software AES-GCM, which is far slower than scalar ChaCha. The preference could
 come from the same capability owner.
@@ -65,10 +65,11 @@ less constant-time.
 Reported by the tls-pki hunter.
 
 `CertificateRevocationList::is_revoked` re-parses `entries()` on every call
-(`x509/crl.rs:786`). That is O(entries) parsing per certificate per handshake.
-With a 100k-entry CRL configured on a busy listener, every entry is re-decoded
-on every path edge. Fix proposed: pre-index the serials as a sorted
-`Vec<SerialNumber>` at `CrlStore::add_der`, which already calls `entries()` once
+(`x509/crl.rs`), and so does `contains_serial`. That is O(entries) parsing per
+certificate per handshake. With a 100k-entry CRL configured on a busy listener,
+every entry is re-decoded on every path edge. Fix proposed: pre-index the
+serials as a sorted `Vec<SerialNumber>` at `CrlStore::add_der`
+(`tls/pki/crls.rs`), which already calls `entries()` once as a validation check
 and throws the result away.
 
 ## PERF-004 - The chain search re-encodes the key for every signature memo
@@ -77,31 +78,34 @@ Reported by the tls-pki hunter.
 
 `Work::signature` (`tls/pki/search.rs`) hashes `key.to_spki_der()` on every
 call, re-encoding a key whose SPKI bytes the certificate already holds. The
-`ParsedCert` move in `structural.md` would carry them.
+same re-encoding happens elsewhere in `search.rs` and in
+`tls/pki/revocation.rs`.
 
 ## PERF-005 - `BoxedRsaPrivateKey::public_key()` rebuilds a Montgomery context on every call
 
 Reported by the tls-crypto-asym hunter.
 
-`rsa/boxed.rs:1423-1425` goes through `BoxedRsaPublicKey::new`, which rebuilds
-a `BoxedMontModulus` (R² mod n, quoted at 16-34 µs for a 2048-bit key) on every
-call. The private key already holds `n`'s context, or could.
+At the hunt it went through `BoxedRsaPublicKey::new`, which rebuilt a
+`BoxedMontModulus` (R² mod n, quoted at 16-34 µs for a 2048-bit key) on every
+call. It now lives in `rsa/key.rs` and calls
+`BoxedRsaPublicKey::from_checked_components`; whether that still builds the
+context per call is unverified. Read it before acting. The private key already
+holds `n`'s context, or could.
 
 ## PERF-006 - Per-request allocations on the HTTP client's h2 send path
 
 Reported by the http-client hunter, as minor.
 
-`Wire::begin` builds a `Vec` of fields plus a `Vec<bool>` per HTTP/2 request,
-and the `HeaderMap` to `h1::Request` conversion rebuilds the request through a
-builder chain, one call per field. The hunter does not think these are hot
-enough to matter. Carrying sensitivity in the field (see `types.md`) removes the
-second `Vec`.
+`Engine::begin` for HTTP/2 (`session/http2.rs`) builds a `Vec<HeaderField>`
+per request, and the `HeaderMap` to `h1::Request` conversion rebuilds the
+request through a builder chain, one call per field (not rechecked since the
+hunt). The hunter does not think these are hot enough to matter.
 
 ## PERF-007 - A periodic wake per HTTP client connection that no deadline needs
 
 Reported by the http-client hunter, as a smell.
 
-`tick` defaults the next wake to `total_timeout.max(1s)` (`session.rs:726`),
+`tick` defaults the next wake to `total_timeout.max(1s)` (`session.rs`),
 which schedules a periodic wake for every connection even when no deadline is
 pending.
 
@@ -109,8 +113,8 @@ pending.
 
 Reported by the sftp hunter.
 
-`Decoder::feed` drains the consumed prefix on every feed (`wire.rs:733-736`),
-which is a memmove of all unconsumed bytes for each 64 KiB read. With 256 KiB
+`Decoder::feed` (`proto/codec.rs`) drains the consumed prefix on every feed
+that has one, which is a memmove of all unconsumed bytes for each 64 KiB read. With 256 KiB
 packets this is bounded. The hunter proposes a ring buffer, or compacting only
 once past half capacity.
 
@@ -118,7 +122,7 @@ once past half capacity.
 
 Reported by the sftp hunter, who notes it may be intended.
 
-The blocking stderr thread (`blocking.rs:591-620`) polls a non-blocking fd with
+The blocking stderr thread (`driver/blocking.rs`) polls a non-blocking fd with
 a backoff capped at 50 ms for the whole life of the session: 20 wake-ups a
 second per idle connection. On Unix a blocking read would do, as long as `stop`
 can interrupt it. The catch is that a `ProxyCommand` grandchild can keep stderr

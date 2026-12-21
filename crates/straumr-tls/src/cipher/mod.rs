@@ -150,8 +150,7 @@ pub enum AeadError {
     #[cfg(test)]
     InvalidNonceLength,
     /// The plaintext / ciphertext or associated data exceeds the mode's
-    /// standardised maximum (e.g. the per-nonce CCM payload cap, or GCM's
-    /// `2^39 − 256` bits).
+    /// standardised maximum (e.g. GCM's `2^39 − 256` bits).
     InputTooLong,
     /// The authentication tag did not verify; the ciphertext is inauthentic.
     TagMismatch,
@@ -177,8 +176,8 @@ impl From<TagMismatch> for AeadError {
 }
 
 /// Error returned by the fallible stream-cipher entry points
-/// ([`ChaCha20::try_apply_keystream`], [`ChaCha20::apply_keystream_djb`],
-/// [`Salsa20::apply_keystream`], ...) when the request would run the block
+/// ([`ChaCha20::try_apply_keystream`], [`ChaCha20::apply_keystream_djb`])
+/// when the request would run the block
 /// counter past the end of its range.
 ///
 /// Wrapping the counter would repeat keystream already used under the same

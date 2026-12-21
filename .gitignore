@@ -1,5 +1,9 @@
-/target
-/reference
-/research
-/briefs
-/.brokkr
+target
+research
+briefs
+.brokkr
+.codex
+.agents
+.claude
+.maki
+.plans

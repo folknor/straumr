@@ -398,6 +398,7 @@ impl From<super::config::ConfigError> for Error {
 impl Error {
     /// `true` for every error that says the peer's certificate was not
     /// accepted: [`BadCertificate`](Self::BadCertificate),
+    /// [`PathLimit`](Self::PathLimit),
     /// [`CertificateNameMismatch`](Self::CertificateNameMismatch),
     /// [`UnknownIssuer`](Self::UnknownIssuer),
     /// [`SelfSignedCertificate`](Self::SelfSignedCertificate),

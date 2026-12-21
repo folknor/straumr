@@ -305,8 +305,8 @@ macro_rules! shared_methods {
         }
 
         /// Wait until the server has answered everything, then close the
-        /// connection and let the process end. If it does not within the idle
-        /// timeout it is killed.
+        /// connection and let the process end. If it does not within
+        /// `SessionOptions::shutdown_timeout` it is killed.
         pub $($async)? fn close(mut self) -> Result<()> {
             $run!(self.client.close())
         }

@@ -114,8 +114,8 @@ impl Compress<64> for Sha256Compression {
 /// `u32` right-rotation as an explicit shift-or rather than
 /// [`u32::rotate_right`]. In debug builds `rotate_right` lowers to a real
 /// (non-inlined) `core::intrinsics::rotate_right` call, and SHA-256 issues ~440
-/// of them per 64-byte block - profiling showed that intrinsic alone at ~11% of
-/// XMSS keygen time. The shift-or inlines in debug; release codegen is identical.
+/// of them per 64-byte block, so in hash-heavy debug runs the intrinsic call
+/// dominates. The shift-or inlines in debug; release codegen is identical.
 // Intentionally NOT `x.rotate_right(n)`: that lowers to a non-inlined
 // `core::intrinsics::rotate_right` call in debug builds (the whole point here).
 #[inline(always)]

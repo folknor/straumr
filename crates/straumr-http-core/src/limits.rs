@@ -1,7 +1,12 @@
 //! Budgets that bound what a peer can make a connection buffer or accept.
 
-/// Upper bound for the start-line and header-section budgets. Keeps every
-/// buffer offset inside `u32` and every buffer allocation sane.
+/// Upper bound for each separate budget (start line, header section, trailer
+/// section, chunk line, ...). The buffer is sized from those separate budgets
+/// (see [`Limits::buffer_capacity`]), so this cap is what keeps every buffer
+/// offset inside `u32` and every buffer allocation sane. The combined
+/// [`max_head_bytes`](Limits::max_head_bytes) budget may go to twice this,
+/// the most the start line and header section can add up to, but it only
+/// ever lowers that sum and never sizes a buffer.
 pub(crate) const HARD_CAP: usize = 16 * 1024 * 1024;
 
 /// Bytes of buffer space, beyond the head budget, used to stream body data.

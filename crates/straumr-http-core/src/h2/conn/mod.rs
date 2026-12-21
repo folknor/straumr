@@ -1,7 +1,7 @@
-//! The server side of an HTTP/2 connection (RFC 9113 sections 3 to 8),
-//! without I/O.
+//! Both sides of an HTTP/2 connection (RFC 9113 sections 3 to 8), without
+//! I/O: [`ServerConn`] and [`ClientConn`].
 //!
-//! [`ServerConn::feed`] takes bytes from the socket and [`ServerConn::poll`]
+//! On the server, [`ServerConn::feed`] takes bytes from the socket and [`ServerConn::poll`]
 //! turns them into [`Event`]s; answers go in through
 //! [`send_headers`](ServerConn::send_headers),
 //! [`send_data`](ServerConn::send_data), and
