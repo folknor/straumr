@@ -1,28 +1,5 @@
 # Open code items
 
-## A failing TCP option on the proxy dial still falls through
-
-`straumr-http/src/socket.rs` `connect` applies TCP options, including the
-configured keepalive, and a failure there reaches the proxy connector as
-`ProxyDial`, which is retryable: a local setting that cannot be applied can
-move the lookup on to a direct route. The TLS side of this (roots, the
-policy factory, the handshake driver, local timeouts) is final now; the
-generic dialer was left alone because changing it touches every dial, not
-only proxied ones.
-
-## Two HTTP session timer edges, found while removing the idle fallback wake
-
-Both exist with or without the old once-a-second fallback, which never
-covered them. Traced by reading `straumr-http/src/session.rs`, not tested.
-
-- A fresh pooled connection whose first reservation is dropped before a job
-  is sent never sets `empty_since`, so `tick` never derives its pool expiry
-  and the connection idles until the pool drops its entry.
-- If an HTTP/2 ping is due and `conn.ping()` refuses to queue it,
-  `H2Engine::tick` (`session/http2.rs`) returns the already-passed
-  `quiet + interval`, and the pump re-arms a timer that is ready at once:
-  a busy loop until the ping can be queued.
-
 ## Windows CI failures still open after `2a861a1`
 
 Run https://github.com/folknor/straumr/actions/runs/50748627772: 4 of the 11
@@ -44,6 +21,11 @@ run passes. The other two, below, are open.
   `driver/blocking.rs` was restructured (cfg-gated beside the new Unix poll
   path). It type-checks (`brokkr clippy --sweep windows-all`); no Windows run
   has exercised it.
+- Not a failure yet, but never run: straumr-http's own connect sequence
+  (`socket/connect.rs`) sets the options before connecting and confirms the
+  connect by the peer address. It type-checks for Windows; neither a Windows
+  nor a macOS run has exercised it. Look at the keepalive on Windows, which
+  socket2 sets with `SIO_KEEPALIVE_VALS`, here on an unconnected socket.
 - straumr-server `tests/blocking.rs`,
   `test_tcp_backpressure_ends_the_response_write`: `unwrap()` on
   `Err(Timeout)`. The CI-FIX change (fixed 64 KiB client receive buffer) did

@@ -306,7 +306,8 @@ impl Target {
         if let Some(resolver) = resolver {
             resolver.resolve(host, port).await
         } else {
-            dns.resolve(host, port).await
+            let waits = socket::Waits::default();
+            Ok(dns.resolve(host, port, &waits).await?)
         }
     }
 
@@ -327,17 +328,17 @@ impl Target {
                 .await?
             }
         };
-        self.phase(
-            clock,
-            ConnectStage::Tcp,
-            socket::dial_with_delay(
+        self.phase(clock, ConnectStage::Tcp, async {
+            Ok(socket::dial_with_delay(
                 list,
                 self.driver,
                 self.keepalive,
                 limits.attempt_delay,
                 clock,
-            ),
-        )
+                &socket::Waits::default(),
+            )
+            .await?)
+        })
         .await
     }
 

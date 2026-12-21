@@ -69,7 +69,7 @@
 mod bdp;
 mod client;
 mod server;
-pub use client::RequestParts;
+pub use client::{Probe, RequestParts};
 use sealed::Step;
 mod error;
 mod fields;
@@ -680,6 +680,8 @@ pub struct Connection<R: Role> {
     credit: u32,
     peer_goaway: bool,
     probe: Option<[u8; 8]>,
+    /// Probes sent so far, each one's payload.
+    probes: u64,
     events: VecDeque<Queued>,
     error: Option<ConnError>,
     /// `PRIORITY_UPDATE`s for streams not yet opened (at most the stream
@@ -778,6 +780,7 @@ impl<R: Role> Connection<R> {
             credit: config.control_floor.max(config.control_ratio).max(1000),
             peer_goaway: false,
             probe: None,
+            probes: 0,
             events: VecDeque::new(),
             error: None,
             pending_priority: BTreeMap::new(),

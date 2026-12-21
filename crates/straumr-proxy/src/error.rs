@@ -1,4 +1,5 @@
 use std::{fmt, io};
+use straumr_http::socket::DialError;
 use straumr_http_core::{InvalidLimit, PeerError, UsageError};
 
 /// Why a lookup or a connection failed. A message never quotes a URL, a
@@ -8,7 +9,8 @@ use straumr_http_core::{InvalidLimit, PeerError, UsageError};
 /// Every reason is a closed type, so callers branch on it and `Display` is a
 /// function of it. The variant names whose fault it was: the origin, the
 /// proxy (`ProxyDial`, `ProxyTls`, `Io`, `Closed`, `Protocol`, refusals),
-/// local settings, the caller (`Misuse`) or a PAC script.
+/// this host (`LocalSocket`, `ProxyNoRoute`), local settings, the caller
+/// (`Misuse`) or a PAC script.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
@@ -22,6 +24,14 @@ pub enum Error {
     OriginDial(io::Error),
     /// Resolving or reaching the configured proxy failed.
     ProxyDial(io::Error),
+    /// This host can use none of the proxy's addresses, such as an IPv6 proxy
+    /// on a host without IPv6. Another route can be tried, but it says
+    /// nothing about the proxy, which is not marked down.
+    ProxyNoRoute(io::Error),
+    /// A socket or a name lookup failed on this side, for the proxy or the
+    /// origin: an option that cannot be set, a local policy, a resource that
+    /// ran out. No other route is tried.
+    LocalSocket(io::Error),
     /// A named environment setting could not be read as a proxy.
     InvalidEnvironment(crate::ProxyVariable),
     /// A system settings source supplied an unusable proxy setting.
@@ -89,16 +99,32 @@ pub enum Error {
     MissingEngine,
 }
 impl Error {
+    pub(crate) fn origin_dial(e: DialError) -> Self {
+        match e {
+            DialError::Local(e) => Self::LocalSocket(e),
+            e => Self::OriginDial(e.into()),
+        }
+    }
+    pub(crate) fn proxy_dial(e: DialError) -> Self {
+        match e {
+            DialError::Local(e) => Self::LocalSocket(e),
+            DialError::NoRoute(e) => Self::ProxyNoRoute(e),
+            e => Self::ProxyDial(e.into()),
+        }
+    }
+
     /// Whether the connection failed without a definitive peer or local error.
     pub(crate) fn unreachable(&self) -> bool {
         match self {
             Self::OriginDial(_)
             | Self::ProxyDial(_)
+            | Self::ProxyNoRoute(_)
             | Self::Timeout
             | Self::Closed
             | Self::Io(_) => true,
             Self::ProxyTls { fault, .. } => *fault == ProxyTlsFault::Transport,
             Self::ProxyTlsSetup(_)
+            | Self::LocalSocket(_)
             | Self::Invalid(_)
             | Self::InvalidConnect(_)
             | Self::InvalidLimit(_)
@@ -430,6 +456,10 @@ impl fmt::Display for Error {
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
             Self::OriginDial(_) => f.write_str("connection to the origin failed"),
             Self::ProxyDial(_) => f.write_str("connection to the proxy failed"),
+            Self::ProxyNoRoute(_) => {
+                f.write_str("no address of the proxy can be used from this host")
+            }
+            Self::LocalSocket(_) => f.write_str("a socket could not be set up on this host"),
             Self::InvalidEnvironment(variable) => {
                 write!(f, "invalid proxy environment variable {variable}")
             }
@@ -477,6 +507,8 @@ impl std::error::Error for Error {
             | Self::KdeSettings(error) => Some(error),
             Self::OriginDial(e)
             | Self::ProxyDial(e)
+            | Self::ProxyNoRoute(e)
+            | Self::LocalSocket(e)
             | Self::Io(e)
             | Self::OriginTls(e)
             | Self::ProxyTlsSetup(e)
@@ -506,7 +538,11 @@ impl std::error::Error for Error {
 impl From<Error> for io::Error {
     fn from(e: Error) -> Self {
         let kind = match &e {
-            Error::OriginDial(e) | Error::ProxyDial(e) | Error::Io(e) => e.kind(),
+            Error::OriginDial(e)
+            | Error::ProxyDial(e)
+            | Error::ProxyNoRoute(e)
+            | Error::LocalSocket(e)
+            | Error::Io(e) => e.kind(),
             Error::Timeout => io::ErrorKind::TimedOut,
             Error::Closed => io::ErrorKind::UnexpectedEof,
             Error::Invalid(_)
@@ -550,6 +586,8 @@ mod tests {
         for (error, unreachable) in [
             (Error::OriginDial(broken()), true),
             (Error::ProxyDial(broken()), true),
+            (Error::ProxyNoRoute(broken()), true),
+            (Error::LocalSocket(broken()), false),
             (Error::Io(broken()), true),
             (Error::Timeout, true),
             (Error::Closed, true),

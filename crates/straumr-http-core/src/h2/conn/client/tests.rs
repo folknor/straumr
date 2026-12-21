@@ -1083,9 +1083,9 @@ fn interleaved_outbound_headers_preserve_inbound_continuations() {
 #[test]
 fn matching_acks_are_exempt_once() {
     let (mut c, _) = pair(Config::new());
-    for n in 0..1100u64 {
-        assert!(c.ping(n.to_be_bytes()));
-        assert!(!c.ping(n.to_be_bytes()));
+    for n in 1..=1100u64 {
+        assert_eq!(c.ping(), Probe::Queued);
+        assert_eq!(c.ping(), Probe::Outstanding);
         let mut ack = Vec::new();
         frame::encode(
             &Frame::Ping {
@@ -1104,7 +1104,7 @@ fn matching_acks_are_exempt_once() {
     let mut ack = Vec::new();
     frame::encode(
         &Frame::Ping {
-            payload: 1099u64.to_be_bytes(),
+            payload: 1100u64.to_be_bytes(),
             ack: true,
         },
         16384,
@@ -1113,6 +1113,20 @@ fn matching_acks_are_exempt_once() {
     .unwrap();
     c.feed(&ack.repeat(1001));
     assert!(c.poll().is_err());
+    assert_eq!(c.ping(), Probe::Finished);
+}
+
+/// A probe never carries the payload of another ping this connection sends,
+/// even once the count wraps: its ACK would be taken for the other's.
+#[test]
+fn probe_payloads_stay_clear_of_the_reserved_ones() {
+    for reserved in [SHUTDOWN_PING, BDP_PING] {
+        assert_ne!(reserved[0], 0);
+    }
+    let (mut c, _) = pair(Config::new());
+    c.probes = u64::MAX >> 8;
+    assert_eq!(c.ping(), Probe::Queued);
+    assert_eq!(c.probe, Some([0; 8]));
 }
 
 #[test]

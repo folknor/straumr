@@ -21,7 +21,7 @@ use straumr_http_core::h2::frame::StreamId;
 mod http1;
 mod http2;
 
-use pipe::{Capacity, Job};
+use pipe::{Capacity, Expiry, IdleSince, Job};
 pub(crate) use pipe::{Entry, Head, Pipe, Progress, Reservation};
 
 mod pipe {
@@ -44,21 +44,56 @@ mod pipe {
         Closed(Retirement),
     }
 
+    /// One lock over everything a reservation, a retirement and an expiry
+    /// decide from, so that each of them is a single step to the others.
+    #[derive(Default)]
+    struct Shared {
+        state: ConnState,
+        /// Reservations, exchanges and unread bodies: what admission counts,
+        /// which also bounds the bodies callers hold on to.
+        used: usize,
+        max: usize,
+        /// Reservations and exchanges only: what needs the wire. A complete
+        /// body still waiting for its reader does not.
+        leases: usize,
+        /// Reservations ever made, wrapping. An idle period is known by the
+        /// count it began at, so one that ended and began again between two
+        /// looks is not taken for the first.
+        made: u64,
+    }
+
+    /// When the pump saw the wire fall idle, and at which reservation count.
+    pub(super) struct IdleSince {
+        at: Instant,
+        made: u64,
+    }
+
+    /// The answer to whether an idle connection's time is up.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum Expiry {
+        /// Somebody holds the wire, or is about to use it.
+        Leased,
+        At(Instant),
+        /// The connection now drains: no reservation can be made any more.
+        Expired,
+    }
+
     #[derive(Default)]
     pub(super) struct Capacity {
-        used: AtomicUsize,
-        pub(super) max: AtomicUsize,
-        state: Mutex<ConnState>,
+        shared: Mutex<Shared>,
         pub(super) wake: AtomicWaker,
     }
     impl Capacity {
-        fn state(&self) -> std::sync::MutexGuard<'_, ConnState> {
-            self.state
+        fn lock(&self) -> std::sync::MutexGuard<'_, Shared> {
+            self.shared
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         }
+        pub(super) fn set_max(&self, max: usize) {
+            self.lock().max = max;
+        }
         pub(super) fn admit(&self) -> bool {
-            let mut state = self.state();
+            let state = &mut self.lock().state;
             match *state {
                 ConnState::Open => true,
                 ConnState::SingleUse(reason) => {
@@ -69,22 +104,45 @@ mod pipe {
             }
         }
         pub(super) fn drain(&self, reason: Retirement) {
-            let mut state = self.state();
-            match *state {
-                ConnState::Open => *state = ConnState::Draining(reason),
-                ConnState::SingleUse(first) => *state = ConnState::Draining(first),
-                ConnState::Draining(_) | ConnState::Closed(_) => {}
-            }
+            self.lock().state.drain(reason);
         }
         pub(super) fn drained(&self) -> bool {
-            match *self.state() {
+            let shared = self.lock();
+            match shared.state {
                 ConnState::Open => false,
-                ConnState::SingleUse(_) => self.used.load(SeqCst) == 0,
+                ConnState::SingleUse(_) => shared.leases == 0,
                 ConnState::Draining(_) | ConnState::Closed(_) => true,
             }
         }
+        /// Retire the connection if nobody has leased it for `timeout`. The
+        /// time runs from when the pump first saw it idle, which the wake of
+        /// the last lease asks it to do at once.
+        pub(super) fn expire(
+            &self,
+            since: &mut Option<IdleSince>,
+            now: Instant,
+            timeout: Duration,
+        ) -> Expiry {
+            let mut shared = self.lock();
+            if shared.leases != 0 {
+                *since = None;
+                return Expiry::Leased;
+            }
+            let made = shared.made;
+            let idle = match since.take() {
+                Some(idle) if idle.made == made => idle,
+                _ => IdleSince { at: now, made },
+            };
+            let end = after(idle.at, timeout);
+            *since = Some(idle);
+            if now < end {
+                return Expiry::At(end);
+            }
+            shared.state.drain(Retirement::IdleTimeout);
+            Expiry::Expired
+        }
         pub(super) fn close(&self, fallback: Retirement) -> Retirement {
-            let mut state = self.state();
+            let state = &mut self.lock().state;
             let reason = match *state {
                 ConnState::Open => fallback,
                 ConnState::SingleUse(reason)
@@ -95,10 +153,32 @@ mod pipe {
             reason
         }
     }
+    impl ConnState {
+        fn drain(&mut self, reason: Retirement) {
+            match *self {
+                Self::Open => *self = Self::Draining(reason),
+                Self::SingleUse(first) => *self = Self::Draining(first),
+                Self::Draining(_) | Self::Closed(_) => {}
+            }
+        }
+    }
+    /// A place in the connection's capacity, until the body has been read.
     struct Permit(Arc<Capacity>);
     impl Drop for Permit {
         fn drop(&mut self) {
-            if self.0.used.fetch_sub(1, SeqCst) == 1 {
+            self.0.lock().used -= 1;
+        }
+    }
+    /// A claim on the wire, from the reservation to the end of its exchange.
+    struct Lease(Arc<Capacity>);
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            let last = {
+                let mut shared = self.0.lock();
+                shared.leases -= 1;
+                shared.leases == 0
+            };
+            if last {
                 self.0.wake.wake();
             }
         }
@@ -118,11 +198,11 @@ mod pipe {
             // configured stream ceiling up front for each new connection.
             let (tx, rx) = async_channel::unbounded();
             let cap = Arc::new(Capacity::default());
-            cap.max.store(limit, SeqCst);
+            cap.set_max(limit);
             let entry = Entry { tx, cap };
             let reservation = entry.reserve().ok_or(Error::new(ErrorKind::NotSent))?;
             if let Some(reason) = single {
-                *entry.cap.state() = ConnState::SingleUse(reason);
+                entry.cap.lock().state = ConnState::SingleUse(reason);
             }
             Ok((entry, reservation, rx))
         }
@@ -134,34 +214,29 @@ mod pipe {
             self.tx.is_closed()
         }
         pub fn idle(&self) -> bool {
-            self.cap.used.load(SeqCst) == 0
+            self.cap.lock().used == 0
         }
         pub fn reserve(&self) -> Option<Reservation> {
-            let state = self.cap.state();
-            if self.tx.is_closed() || *state != ConnState::Open {
+            let mut shared = self.cap.lock();
+            if self.tx.is_closed() || shared.state != ConnState::Open || shared.used >= shared.max {
                 return None;
             }
-            let mut n = self.cap.used.load(SeqCst);
-            loop {
-                if n >= self.cap.max.load(SeqCst) {
-                    return None;
-                }
-                match self
-                    .cap
-                    .used
-                    .compare_exchange_weak(n, n + 1, SeqCst, SeqCst)
-                {
-                    Ok(_) => break,
-                    Err(current) => n = current,
-                }
-            }
-            Some(Reservation(
-                self.clone(),
-                Arc::new(Permit(Arc::clone(&self.cap))),
-            ))
+            shared.used += 1;
+            shared.leases += 1;
+            shared.made = shared.made.wrapping_add(1);
+            drop(shared);
+            Some(Reservation {
+                entry: self.clone(),
+                permit: Arc::new(Permit(Arc::clone(&self.cap))),
+                lease: Lease(Arc::clone(&self.cap)),
+            })
         }
     }
-    pub(crate) struct Reservation(Entry, Arc<Permit>);
+    pub(crate) struct Reservation {
+        entry: Entry,
+        permit: Arc<Permit>,
+        lease: Lease,
+    }
     pub(crate) struct Head {
         pub progress: Arc<Progress>,
         pub status: straumr_http_core::Status,
@@ -180,9 +255,9 @@ mod pipe {
             let (tx, rx) = async_channel::bounded(1);
             let body = Incoming {
                 pipe: Arc::clone(&pipe),
-                _permit: Arc::clone(&self.1),
+                _permit: Arc::clone(&self.permit),
             };
-            self.0
+            self.entry
                 .tx
                 .try_send(Job {
                     req,
@@ -190,7 +265,8 @@ mod pipe {
                     end,
                     tx,
                     pipe,
-                    _permit: self.1,
+                    _permit: self.permit,
+                    _lease: self.lease,
                 })
                 .map_err(|_| Error::new(ErrorKind::NotSent))?;
             let head = rx
@@ -227,6 +303,7 @@ mod pipe {
         pub(super) tx: Sender<Result<Head>>,
         pub(super) pipe: Arc<Pipe>,
         _permit: Arc<Permit>,
+        _lease: Lease,
     }
     #[derive(Default)]
     struct Buffer {
@@ -608,26 +685,20 @@ struct Session<E: Engine> {
     active: BTreeMap<E::Key, Exchange<E::Upload>>,
     cfg: Arc<Config>,
     cap: Arc<Capacity>,
-    empty_since: Option<Instant>,
+    idle_since: Option<IdleSince>,
     turn: Option<E::Key>,
 }
 
 impl<E: Engine> Session<E> {
     fn update_capacity(&self) {
-        self.cap.max.store(self.wire.limit(), SeqCst);
+        self.cap.set_max(self.wire.limit());
     }
     fn admit(&mut self, job: Job, now: Instant) {
         let admitted = self.cap.admit();
         if job.tx.is_closed() || !job.pipe.dispatch.claim() {
-            if self.active.is_empty() {
-                self.empty_since = Some(now);
-            }
             return;
         }
         if now >= job.end || !admitted {
-            if self.active.is_empty() {
-                self.empty_since = Some(now);
-            }
             let error = if now >= job.end {
                 Error::new(ErrorKind::TotalTimeout)
             } else {
@@ -640,9 +711,6 @@ impl<E: Engine> Session<E> {
         let (key, upload) = match self.wire.begin(&job.req, job.host.authority()) {
             Ok(k) => k,
             Err(e) => {
-                if self.active.is_empty() {
-                    self.empty_since = Some(now);
-                }
                 self.update_capacity();
                 job.reject(e);
                 return;
@@ -659,7 +727,7 @@ impl<E: Engine> Session<E> {
         self.active
             .insert(key, Exchange::new(job, upload, now, &self.cfg, span));
     }
-    fn end(&mut self, key: E::Key, result: Result<()>, now: Instant) {
+    fn end(&mut self, key: E::Key, result: Result<()>) {
         if let Some(x) = self.active.remove(&key) {
             let result =
                 if result.is_ok() && x.success && !x.job.pipe.dispatch.upload_complete.load(SeqCst)
@@ -672,9 +740,6 @@ impl<E: Engine> Session<E> {
                 && let Some(reason) = self.wire.reset(key)
             {
                 self.cap.drain(reason);
-            }
-            if self.active.is_empty() {
-                self.empty_since = Some(now);
             }
             self.update_capacity();
             // A local HTTP/2 reset appends to the queue. Its HEADERS can
@@ -742,7 +807,7 @@ impl<E: Engine> Session<E> {
                 }
                 ExchangeEvent::End => true,
                 ExchangeEvent::Failed(error) => {
-                    self.end(key, Err(error), now);
+                    self.end(key, Err(error));
                     continue;
                 }
             };
@@ -750,7 +815,7 @@ impl<E: Engine> Session<E> {
                 if let Some(reason) = self.wire.response_end()? {
                     self.cap.drain(reason);
                 }
-                self.end(key, Ok(()), now);
+                self.end(key, Ok(()));
             }
         }
         self.update_capacity();
@@ -785,19 +850,22 @@ impl<E: Engine> Session<E> {
             }
         }
         for (k, e) in failed {
-            self.end(k, Err(e), now);
+            self.end(k, Err(e));
         }
         if self.active.is_empty() {
             if self.cap.drained() {
                 return Ok(None);
             }
-            if let (Some(start), Some(pool)) = (self.empty_since, self.cfg.idle_pool) {
-                let expiry = after(start, pool.timeout.get());
-                if now >= expiry {
-                    self.cap.drain(Retirement::IdleTimeout);
-                    return Ok(None);
+            if let Some(pool) = self.cfg.idle_pool {
+                match self
+                    .cap
+                    .expire(&mut self.idle_since, now, pool.timeout.get())
+                {
+                    // Its job is on the way, or its drop wakes the pump.
+                    Expiry::Leased => {}
+                    Expiry::At(end) => next = earliest(next, end),
+                    Expiry::Expired => return Ok(None),
                 }
-                next = earliest(next, expiry);
             }
         }
         Ok(Some(next))
@@ -837,7 +905,7 @@ impl<E: Engine> Session<E> {
             self.active.iter_mut().for_each(visit);
         }
         for (key, error) in failed {
-            self.end(key, Err(error), now);
+            self.end(key, Err(error));
             changed = true;
         }
         changed
@@ -900,7 +968,7 @@ fn launch<E: Engine>(
         active: BTreeMap::new(),
         cfg,
         cap: entry.capacity(),
-        empty_since: None,
+        idle_since: None,
         turn: None,
     };
     let task = async move {
@@ -1116,6 +1184,81 @@ mod tests {
     }
 
     #[test]
+    fn idle_expiry_never_retires_a_reserved_connection() {
+        let cfg = Arc::new(Config::default());
+        let timeout = cfg.idle_pool.unwrap().timeout.get();
+        let start = Instant::now();
+        let step = Duration::from_secs(1);
+        let wire = Box::new(http1::H1Engine::new(&cfg, None).unwrap());
+        let (entry, first, rx) = Entry::open(wire.limit(), None).unwrap();
+        let mut s = Session {
+            wire,
+            cfg,
+            cap: entry.capacity(),
+            active: BTreeMap::new(),
+            turn: None,
+            idle_since: None,
+        };
+        // Nothing to expire while the first caller holds the connection. Its
+        // reservation is dropped unused, and only then does the time run.
+        assert_eq!(s.tick(start + timeout * 2).unwrap(), Some(None));
+        // The pump now sleeps without a timer. Only the last lease's drop can
+        // wake it to start one.
+        #[derive(Default)]
+        struct Woken(AtomicBool);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, SeqCst);
+            }
+        }
+        let woken = Arc::new(Woken::default());
+        s.cap.wake.register(&Arc::clone(&woken).into());
+        drop(first);
+        assert!(woken.0.load(SeqCst));
+        let idle = start + timeout * 2;
+        assert_eq!(s.tick(idle).unwrap(), Some(Some(idle + timeout)));
+
+        // Reserved and dropped between two looks: a new idle period.
+        drop(entry.reserve().unwrap());
+        let idle = idle + step;
+        assert_eq!(s.tick(idle).unwrap(), Some(Some(idle + timeout)));
+        assert_eq!(s.tick(idle + step).unwrap(), Some(Some(idle + timeout)));
+
+        // The time is up just as a caller has the connection, and still when
+        // its request is queued. The request is served.
+        let late = idle + timeout;
+        let reservation = entry.reserve().unwrap();
+        assert_eq!(s.tick(late).unwrap(), Some(None));
+        let mut send = std::pin::pin!(reservation.start(
+            Request::get("http://example.test/").unwrap(),
+            OriginHost::from_url(Url::parse("http://example.test/").unwrap()).unwrap(),
+            late + timeout,
+            Arc::default(),
+        ));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(send.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(s.tick(late).unwrap(), Some(None));
+        s.admit(rx.try_recv().unwrap(), late);
+        assert_eq!(s.active.len(), 1);
+
+        // The response is complete and unread. Its body still counts against
+        // the capacity, but the wire is idle and expires without its reader.
+        s.wire.consume(s.wire.output().len(), late);
+        s.received(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na", late)
+            .unwrap();
+        assert!(s.active.is_empty());
+        let Poll::Ready(Ok((_, body))) = send.as_mut().poll(&mut cx) else {
+            panic!("no response head")
+        };
+        assert!(!entry.idle());
+        assert!(entry.reserve().is_none());
+        assert_eq!(s.tick(late).unwrap(), Some(Some(late + timeout)));
+        assert_eq!(s.tick(late + timeout).unwrap(), None);
+        drop(body);
+        assert!(entry.reserve().is_none());
+    }
+
+    #[test]
     fn multiplexed_uploads_track_each_request_past_the_preface() {
         let now = Instant::now();
         let mut cfg = Config::default();
@@ -1130,7 +1273,7 @@ mod tests {
             cap: entry.capacity(),
             active: BTreeMap::new(),
             turn: None,
-            empty_since: None,
+            idle_since: None,
         };
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let mut readers = Vec::new();

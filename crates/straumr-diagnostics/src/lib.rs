@@ -245,6 +245,8 @@ pub enum ProxySettingsOrigin {
 pub enum ProxyRouteFailure {
     OriginUnreachable(std::io::ErrorKind),
     ProxyUnreachable(std::io::ErrorKind),
+    /// This side could not make, set up or look up for a socket.
+    LocalSocket(std::io::ErrorKind),
     Io(std::io::ErrorKind),
     Timeout,
     OriginTls,

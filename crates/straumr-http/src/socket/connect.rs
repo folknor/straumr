@@ -1,0 +1,278 @@
+//! One TCP connect for both reactors, with every failure classified by the
+//! step it came from.
+use super::{Driver, Socket};
+use std::{fmt, io, net::SocketAddr, sync::Arc, time::Duration};
+
+/// Why a lookup or a dial gave no connection, by whose failure it was. A
+/// caller that chooses between routes needs the difference: only a peer or a
+/// path that cannot be reached is a reason to try another one.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum DialError {
+    /// This side failed: a socket could not be made or set up, a local policy
+    /// forbade the connection, or a resource ran out.
+    Local(io::Error),
+    /// No address can be used from this host, such as an IPv6 address on a
+    /// host without IPv6, or the network is down. It says nothing about the
+    /// peer. An exhausted range
+    /// of local ports is reported by the OS in the same way.
+    NoRoute(io::Error),
+    /// The name did not resolve, or the peer or the path to it failed. The
+    /// standard library reports a resolver that ran out of memory as any
+    /// other failed lookup, so that is here too.
+    Unreachable(io::Error),
+}
+
+impl DialError {
+    /// Classify what `connect` or `SO_ERROR` reported.
+    fn connecting(e: io::Error) -> Self {
+        match e.kind() {
+            _ if exhausted(&e) => Self::Local(e),
+            // A firewall or a security policy on this host.
+            io::ErrorKind::PermissionDenied => Self::Local(e),
+            io::ErrorKind::AddrNotAvailable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::NetworkDown => Self::NoRoute(e),
+            _ => Self::Unreachable(e),
+        }
+    }
+
+    /// Classify what the OS resolver reported.
+    pub(super) fn lookup(e: io::Error) -> Self {
+        if exhausted(&e) {
+            Self::Local(e)
+        } else {
+            Self::Unreachable(e)
+        }
+    }
+
+    /// How much this says when no address worked. A local failure leaves its
+    /// address untried, so another address that was refused does not outweigh
+    /// it. An address without a route is outweighed by anything.
+    fn weight(&self) -> u8 {
+        match self {
+            Self::NoRoute(_) => 0,
+            Self::Unreachable(_) => 1,
+            Self::Local(_) => 2,
+        }
+    }
+
+    /// The weightier of two failures, and the first of equals.
+    pub(super) fn or(self, later: Self) -> Self {
+        if later.weight() > self.weight() {
+            later
+        } else {
+            self
+        }
+    }
+
+    fn io(&self) -> &io::Error {
+        match self {
+            Self::Local(e) | Self::NoRoute(e) | Self::Unreachable(e) => e,
+        }
+    }
+}
+
+impl fmt::Display for DialError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.io().fmt(f)
+    }
+}
+impl std::error::Error for DialError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.io().source()
+    }
+}
+impl From<DialError> for io::Error {
+    fn from(e: DialError) -> Self {
+        match e {
+            DialError::Local(e) | DialError::NoRoute(e) | DialError::Unreachable(e) => e,
+        }
+    }
+}
+
+/// What a lookup or a dial is waiting on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    /// This side: a place in the lookup queue, or a dial that already had a
+    /// local failure and is only waiting for its other addresses.
+    Local,
+    /// The resolver or the peer.
+    Network,
+}
+
+/// Hears what a lookup or a dial is waiting on as that changes, so that a
+/// caller whose own deadline cuts it short knows what it interrupted. The
+/// default ignores it.
+#[derive(Clone, Default)]
+pub struct Waits(Option<Arc<dyn Fn(Wait) + Send + Sync>>);
+
+impl Waits {
+    /// `hear` can be called from the lookup worker's thread.
+    pub fn new(hear: impl Fn(Wait) + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(hear)))
+    }
+    pub(super) fn on(&self, wait: Wait) {
+        if let Some(hear) = &self.0 {
+            hear(wait);
+        }
+    }
+}
+impl fmt::Debug for Waits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Waits(..)")
+    }
+}
+
+/// The raw codes `io::ErrorKind` has no stable name for.
+#[cfg(unix)]
+mod os {
+    use rustix::io::Errno;
+    pub(super) const EXHAUSTED: [i32; 3] = [
+        Errno::MFILE.raw_os_error(),
+        Errno::NFILE.raw_os_error(),
+        Errno::NOBUFS.raw_os_error(),
+    ];
+    pub(super) const NO_FAMILY: i32 = Errno::AFNOSUPPORT.raw_os_error();
+    /// An interrupted connect goes on by itself, as one in progress does.
+    pub(super) const PENDING: [i32; 2] =
+        [Errno::INPROGRESS.raw_os_error(), Errno::INTR.raw_os_error()];
+}
+#[cfg(windows)]
+mod os {
+    /// `WSAEMFILE` and `WSAENOBUFS`.
+    pub(super) const EXHAUSTED: [i32; 2] = [10024, 10055];
+    /// `WSAEAFNOSUPPORT`.
+    pub(super) const NO_FAMILY: i32 = 10047;
+    /// `WSAEWOULDBLOCK`.
+    pub(super) const PENDING: [i32; 1] = [10035];
+}
+
+fn exhausted(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::OutOfMemory
+        || e.raw_os_error().is_some_and(|n| os::EXHAUSTED.contains(&n))
+}
+
+fn pending(e: &io::Error) -> bool {
+    e.raw_os_error().is_some_and(|n| os::PENDING.contains(&n))
+}
+
+/// Whether a connect in progress has ended. `WouldBlock` asks the reactor to
+/// wait for the socket again, and nothing else is an outer error: a socket
+/// can be reported writable with no error before it is connected, so only a
+/// peer address confirms it.
+fn settled(socket: &socket2::SockRef<'_>) -> io::Result<Result<(), DialError>> {
+    match socket.take_error() {
+        Err(e) => return Ok(Err(DialError::Local(e))),
+        Ok(Some(e)) => return Ok(Err(DialError::connecting(e))),
+        Ok(None) => {}
+    }
+    match socket.peer_addr() {
+        Ok(_) => Ok(Ok(())),
+        Err(e) if e.kind() == io::ErrorKind::NotConnected || pending(&e) => {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+        Err(e) => Ok(Err(DialError::connecting(e))),
+    }
+}
+
+/// The options are set before the connect: with no peer yet, a failure to set
+/// one can only be this side's.
+fn prepare(addr: SocketAddr, keepalive: Option<Duration>) -> Result<socket2::Socket, DialError> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )
+    .map_err(|e| {
+        if e.raw_os_error() == Some(os::NO_FAMILY) {
+            DialError::NoRoute(e)
+        } else {
+            DialError::Local(e)
+        }
+    })?;
+    let tune = || {
+        socket.set_nonblocking(true)?;
+        socket.set_tcp_nodelay(true)?;
+        if let Some(time) = keepalive {
+            socket.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(time))?;
+        }
+        Ok(())
+    };
+    tune().map_err(DialError::Local)?;
+    Ok(socket)
+}
+
+pub(super) async fn connect(
+    addr: SocketAddr,
+    reactor: Driver,
+    keepalive: Option<Duration>,
+) -> Result<Socket, DialError> {
+    let socket = prepare(addr, keepalive)?;
+    match socket.connect(&addr.into()) {
+        Ok(()) => {}
+        Err(e) if pending(&e) => {}
+        Err(e) => return Err(DialError::connecting(e)),
+    }
+    let stream = std::net::TcpStream::from(socket);
+    // The reactor's own failures (registering, waiting) are this side's.
+    Ok(match reactor {
+        #[cfg(feature = "blocking")]
+        Driver::Blocking => {
+            let s = async_io::Async::new_nonblocking(stream).map_err(DialError::Local)?;
+            s.write_with(|s| settled(&s.into()))
+                .await
+                .map_err(DialError::Local)??;
+            Socket::AsyncIo(s.into())
+        }
+        #[cfg(feature = "tokio")]
+        Driver::Tokio => {
+            use tokio_util::compat::TokioAsyncReadCompatExt;
+            let s = tokio::net::TcpStream::from_std(stream).map_err(DialError::Local)?;
+            s.async_io(tokio::io::Interest::WRITABLE, || settled(&(&s).into()))
+                .await
+                .map_err(DialError::Local)??;
+            Socket::Tokio(s.compat())
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failures_are_classified_by_whose_they_are() {
+        use io::ErrorKind::*;
+        let class = |e: DialError| match e {
+            DialError::Local(_) => "local",
+            DialError::NoRoute(_) => "no route",
+            DialError::Unreachable(_) => "unreachable",
+        };
+        for (kind, expected) in [
+            (ConnectionRefused, "unreachable"),
+            (HostUnreachable, "unreachable"),
+            (TimedOut, "unreachable"),
+            (AddrNotAvailable, "no route"),
+            (NetworkUnreachable, "no route"),
+            (NetworkDown, "no route"),
+            (PermissionDenied, "local"),
+            (OutOfMemory, "local"),
+        ] {
+            assert_eq!(
+                class(DialError::connecting(kind.into())),
+                expected,
+                "{kind}"
+            );
+        }
+        for code in os::EXHAUSTED {
+            let e = || io::Error::from_raw_os_error(code);
+            assert_eq!(class(DialError::connecting(e())), "local", "{}", e());
+            assert_eq!(class(DialError::lookup(e())), "local", "{}", e());
+        }
+        assert_eq!(
+            class(DialError::lookup(io::Error::other("no such name"))),
+            "unreachable"
+        );
+    }
+}

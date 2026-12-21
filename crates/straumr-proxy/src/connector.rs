@@ -6,7 +6,7 @@ use crate::{
     forward::{Forward, Mode},
     host::bare,
     logins::{Logins, Permit},
-    socket::{Driver, Socket, dial, resolve},
+    socket::{Driver, Socket, Wait, Waits, dial, resolve},
     tls::{TlsStream, certificate_rejection},
 };
 use futures_lite::{AsyncRead, AsyncWrite, future};
@@ -164,6 +164,16 @@ impl PhaseMark {
             Phase::Local
         }
     }
+    /// Has a lookup or a dial keep this mark while it runs.
+    fn waits(self: &Arc<Self>) -> Waits {
+        let mark = Arc::clone(self);
+        Waits::new(move |wait| {
+            mark.set(match wait {
+                Wait::Local => Phase::Local,
+                Wait::Network => Phase::Network,
+            });
+        })
+    }
 }
 
 #[derive(Default)]
@@ -183,6 +193,7 @@ impl Error {
 
     fn marks_down(&self, reach: Reach, budget: Budget, phase: Phase) -> bool {
         self.unreachable()
+            && !matches!(self, Error::ProxyNoRoute(_))
             && !self.local_timeout(phase)
             && matches!(reach, Reach::Dialing | Reach::TlsAnswered)
             && (budget != Budget::Shared || !matches!(self, Error::Timeout))
@@ -438,53 +449,64 @@ impl ProxyConnector {
         keepalive: Option<Duration>,
         plan: Plan,
     ) -> std::result::Result<Opened, Failure> {
-        let Route::Proxy(proxy) = route else {
-            return until(self.clock.as_ref(), plan.end, async {
-                let list = resolve(&target.host(), target.port)
-                    .await
-                    .map_err(Error::OriginDial)?;
-                let socket = dial(list, reactor, keepalive)
-                    .await
-                    .map_err(Error::OriginDial)?;
-                Ok((Tunnel(Inner::Tcp(socket)), None))
-            })
-            .await
-            .map_err(Failure::Retry);
-        };
-
         let mut seen = AttemptProgress::default();
         let current = Arc::clone(&seen.phase);
-        let attempt = self.via_proxy(proxy, target, reactor, keepalive, plan.mode, &mut seen);
-        // The timer notes what it interrupted as it fires: by the time the
-        // race returns, the phase may have moved on.
-        let result = future::or(
-            async { attempt.await.map_err(|error| (error, None)) },
-            async {
-                self.clock.sleep_until(plan.end).await;
-                Err((Error::Timeout, Some(current.get())))
-            },
-        )
-        .await;
-        let result = match result {
-            // An executor that was held up can find both ready. The work
-            // was done, so the timeout is no evidence about the proxy.
-            Ok(_) if self.clock.now() >= plan.end => Err((Error::Timeout, Some(Phase::Local))),
-            result => result,
+        let Route::Proxy(proxy) = route else {
+            let work = async {
+                let waits = current.waits();
+                let list = resolve(&target.host(), target.port, &waits)
+                    .await
+                    .map_err(Error::origin_dial)?;
+                let socket = dial(list, reactor, keepalive, &waits)
+                    .await
+                    .map_err(Error::origin_dial)?;
+                Ok((Tunnel(Inner::Tcp(socket)), None))
+            };
+            return self
+                .timed(plan.end, &current, work)
+                .await
+                .map_err(|(error, phase)| error.fallback(Reach::Dialing, None, phase));
         };
-        match result {
+
+        let work = self.via_proxy(proxy, target, reactor, keepalive, plan.mode, &mut seen);
+        match self.timed(plan.end, &current, work).await {
             Ok(opened) => {
                 self.shared.down.recovered(proxy);
                 Ok(opened)
             }
-            Err((error, interrupted)) => {
+            Err((error, phase)) => {
                 let reach = seen.reach.get();
-                let phase = interrupted.unwrap_or_else(|| seen.phase.get());
                 if error.marks_down(reach, plan.budget, phase) {
                     self.shared.down.mark(proxy, self.clock.now());
                     straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyMarkedDown);
                 }
                 Err(error.fallback(reach, seen.refusal, phase))
             }
+        }
+    }
+
+    /// Run one route's attempt until `end`. A failure comes with what the
+    /// attempt was waiting on, noted as it happens: by the time the race
+    /// returns, the mark may have moved on.
+    async fn timed<T>(
+        &self,
+        end: Instant,
+        mark: &PhaseMark,
+        work: impl Future<Output = Result<T>>,
+    ) -> std::result::Result<T, (Error, Phase)> {
+        let result = future::or(
+            async { work.await.map_err(|error| (error, mark.get())) },
+            async {
+                self.clock.sleep_until(end).await;
+                Err((Error::Timeout, mark.get()))
+            },
+        )
+        .await;
+        match result {
+            // An executor that was held up can find both ready. The work was
+            // done, so the timeout is no evidence about the peer.
+            Ok(_) if self.clock.now() >= end => Err((Error::Timeout, Phase::Local)),
+            result => result,
         }
     }
 
@@ -511,11 +533,10 @@ impl ProxyConnector {
         }
         let targets = if proxy.scheme.resolves_locally() && target.ip().is_none() {
             let v4 = proxy.scheme == crate::Scheme::Socks4;
-            seen.phase.set(Phase::Network);
-            let list = resolve(&bare(&target.host), target.port).await;
+            let list = resolve(&bare(&target.host), target.port, &seen.phase.waits()).await;
             seen.phase.set(Phase::Local);
             let list: Vec<_> = list
-                .map_err(Error::OriginDial)?
+                .map_err(Error::origin_dial)?
                 .into_iter()
                 .filter(|a| a.is_ipv4() || !v4)
                 .take(self.socks_addresses)
@@ -589,11 +610,15 @@ impl ProxyConnector {
             None
         };
         seen.reach.advance(Reach::Dialing);
-        seen.phase.set(Phase::Network);
-        let list = resolve(&host, proxy.port).await.map_err(Error::ProxyDial)?;
-        let socket = dial(list, reactor, keepalive)
+        let waits = seen.phase.waits();
+        let list = resolve(&host, proxy.port, &waits)
             .await
-            .map_err(Error::ProxyDial)?;
+            .map_err(Error::proxy_dial)?;
+        let socket = dial(list, reactor, keepalive, &waits)
+            .await
+            .map_err(Error::proxy_dial)?;
+        // A dial that won after a local failure left the mark at `Local`.
+        seen.phase.set(Phase::Network);
         let Some(session) = session else {
             seen.reach.advance(Reach::ProxyReady);
             return Ok(Tunnel(Inner::Tcp(socket)));
@@ -936,7 +961,10 @@ fn route_failure(proxied: bool, error: &Error) -> straumr_diagnostics::Event {
     use straumr_diagnostics::{Event, ProxyRouteFailure as Cause};
     let cause = match error {
         Error::OriginDial(error) => Cause::OriginUnreachable(error.kind()),
-        Error::ProxyDial(error) => Cause::ProxyUnreachable(error.kind()),
+        Error::ProxyDial(error) | Error::ProxyNoRoute(error) => {
+            Cause::ProxyUnreachable(error.kind())
+        }
+        Error::LocalSocket(error) => Cause::LocalSocket(error.kind()),
         Error::Io(error) => Cause::Io(error.kind()),
         Error::Timeout => Cause::Timeout,
         Error::OriginTls(_) => Cause::OriginTls,
@@ -1026,6 +1054,36 @@ mod tests {
         assert!(matches!(
             Error::Closed.fallback(Dialing, None, local),
             Failure::Retry(Error::Closed)
+        ));
+    }
+
+    /// A failure to dial on this side is final, on a direct route too. A
+    /// proxy this host has no route to is passed over, not marked down, and
+    /// what an earlier connection to it heard still counts.
+    #[test]
+    fn dial_failures_route_by_whose_they_are() {
+        use straumr_http::socket::DialError;
+        let net = Phase::Network;
+        let io = || io::Error::from(io::ErrorKind::Other);
+        for (dialled, retry, down) in [
+            (DialError::Local as fn(_) -> _, false, false),
+            (DialError::NoRoute, true, false),
+            (DialError::Unreachable, true, true),
+        ] {
+            let error = || Error::proxy_dial(dialled(io()));
+            assert_eq!(error().marks_down(Reach::Dialing, Budget::Full, net), down);
+            for (error, reach, expected) in [
+                (error(), Reach::Dialing, retry),
+                (error(), Reach::Answered, false),
+                (Error::origin_dial(dialled(io())), Reach::Dialing, retry),
+            ] {
+                let routed = error.fallback(reach, None, net);
+                assert_eq!(matches!(routed, Failure::Retry(_)), expected);
+            }
+        }
+        assert!(matches!(
+            Error::ProxyNoRoute(io()).fallback(Reach::Dialing, Some(Error::Socks(3)), net),
+            Failure::Final(Error::Socks(3))
         ));
     }
 

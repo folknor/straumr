@@ -153,7 +153,10 @@ fn http_kind(error: &Error) -> ErrorKind {
         Error::AuthenticationRejected => ErrorKind::ProxyAuthenticationRejected,
         Error::Refused { status } => ErrorKind::ProxyRefused((*status).into()),
         Error::Socks(code) => ErrorKind::Socks((*code).into()),
-        Error::OriginDial(_) | Error::ProxyDial(_) => ErrorKind::Connect,
+        Error::OriginDial(_)
+        | Error::ProxyDial(_)
+        | Error::ProxyNoRoute(_)
+        | Error::LocalSocket(_) => ErrorKind::Connect,
         // The proxy broke, went over a limit, or its settings or script
         // failed: all before the request, all the proxy's business.
         Error::Io(_)

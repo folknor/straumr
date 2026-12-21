@@ -146,9 +146,8 @@ impl Config {
             .all(|n| (65_535..=h2::frame::MAX_WINDOW).contains(&n))
             || self.limits.h1_read_ahead == 0
             || self.max_connections_per_host == 0
-            || (self.protocol == Protocol::Http2
-                && self.ping_interval.is_some()
-                && self.ping_timeout.is_zero())
+            // Whatever `protocol` asks for: a connector can return HTTP/2.
+            || (self.ping_interval.is_some() && self.ping_timeout.is_zero())
         {
             return Err(Error::new(ErrorKind::Invalid));
         }

@@ -13,7 +13,6 @@ pub(super) struct H2Engine {
     ping_timeout: Duration,
     ping_interval: Option<NonZeroDuration>,
     ping_end: Option<Instant>,
-    sequence: u64,
     probe_bytes: usize,
 }
 
@@ -33,7 +32,6 @@ impl H2Engine {
             ping_timeout: cfg.ping_timeout,
             ping_interval: cfg.ping_interval,
             ping_end: None,
-            sequence: 0,
             probe_bytes: 0,
         }
     }
@@ -206,25 +204,32 @@ impl Engine for H2Engine {
         if !self.conn.awaiting_ping() {
             self.ping_end = None;
         }
-        if let Some(interval) = self.ping_interval {
-            if self.ping_end.is_none() && now >= after(self.quiet, interval.get()) {
-                self.sequence = self.sequence.wrapping_add(1);
-                if self.conn.ping(self.sequence.to_be_bytes()) {
-                    self.probe_bytes = self.conn.output().len();
-                    self.ping_end = Some(after(now, self.ping_timeout));
-                }
-            }
-            if self.ping_end.is_some_and(|t| now >= t) {
+        let Some(interval) = self.ping_interval else {
+            return Ok(None);
+        };
+        if let Some(end) = self.ping_end {
+            if now >= end {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::HttpPingTimeout);
                 return Err(Error::new(ErrorKind::PingTimeout));
             }
-            return Ok(Some(
-                self.ping_end
-                    .unwrap_or_else(|| after(self.quiet, interval.get())),
-            ));
+            return Ok(Some(end));
         }
-
-        Ok(None)
+        let due = after(self.quiet, interval.get());
+        if now < due {
+            return Ok(Some(due));
+        }
+        // `due` has passed, so no arm may return it: the pump would find its
+        // timer ready every time it armed it.
+        match self.conn.ping() {
+            conn::Probe::Queued => {
+                self.probe_bytes = self.conn.output().len();
+                self.ping_end = Some(after(now, self.ping_timeout));
+                Ok(self.ping_end)
+            }
+            conn::Probe::Finished => Ok(None),
+            // A probe is only ever sent above, with its deadline.
+            conn::Probe::Outstanding => Err(Error::new(ErrorKind::Protocol)),
+        }
     }
 }
 
@@ -263,6 +268,38 @@ mod tests {
         assert!(matches!(frame::decode(&output[len..], 16384).unwrap(),
             Decoded::Frame {frame: Frame::WindowUpdate { stream: StreamId::ZERO, increment }, ..}
                 if increment == 654_321 - 65_535));
+    }
+
+    /// A deadline already past would make the pump spin on a ready timer.
+    #[test]
+    fn a_ping_deadline_is_never_in_the_past() {
+        let cfg = Config::default();
+        let interval = cfg.ping_interval.unwrap().get();
+        let start = Instant::now();
+        let mut engine = H2Engine::new(&cfg, start);
+        let due = start + interval;
+        assert_eq!(engine.tick(start).unwrap(), Some(due));
+        let end = due + cfg.ping_timeout;
+        assert_eq!(engine.tick(due).unwrap(), Some(end));
+        assert_eq!(engine.tick(due).unwrap(), Some(end));
+        assert_eq!(engine.tick(end).unwrap_err().kind(), ErrorKind::PingTimeout);
+
+        let mut engine = H2Engine::new(&cfg, start);
+        engine.conn.close(ErrorCode::NO_ERROR);
+        assert_eq!(engine.tick(due).unwrap(), None);
+
+        // No time to answer in is refused for either protocol: a connector
+        // can return HTTP/2 where HTTP/1 was asked for.
+        for protocol in [Protocol::Http1, Protocol::Http2] {
+            let mut cfg = Config {
+                protocol,
+                ping_timeout: Duration::ZERO,
+                ..Config::default()
+            };
+            assert!(cfg.validate().is_err());
+            cfg.ping_interval = None;
+            cfg.validate().unwrap();
+        }
     }
 
     #[test]
