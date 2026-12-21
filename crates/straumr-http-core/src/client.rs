@@ -171,11 +171,12 @@ impl core::fmt::Debug for ClientEvent<'_> {
 ///   borrowed, and nothing is allocated. Whitespace before the first field
 ///   is still refused.
 ///
-/// Bare LF, bare CR, `Content-Length` with `Transfer-Encoding` on a
-/// response that has a body, and whitespace before a colon are never
-/// tolerated: they are how messages get framed differently by different
-/// hops. A response with no body (`HEAD`, 1xx, 204, 304, 2xx to `CONNECT`)
-/// ends at its blank line whatever its framing fields say.
+/// Bare LF, bare CR and whitespace before a colon are never tolerated.
+/// Only successful CONNECT ignores framing fields. Otherwise a response
+/// with both `Content-Length` and `Transfer-Encoding` is refused, even on
+/// HEAD and 304. A 204 may arrive with a single valid `Content-Length`
+/// and still ends at the blank line. `Transfer-Encoding` is refused on
+/// 1xx and 204.
 ///
 /// # Examples
 ///

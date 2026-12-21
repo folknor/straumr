@@ -934,7 +934,8 @@ fn test_head_and_bodiless_statuses_end_with_the_head() {
     let _ = run(&mut conn, &c.take());
     conn.send_headers(sid(1), 200, &[("content-length", b"10")], false)
         .unwrap();
-    conn.send_headers(sid(3), 304, &[], false).unwrap();
+    conn.send_headers(sid(3), 304, &[("content-length", b"25")], false)
+        .unwrap();
     let out = reader.read(&mut conn);
     assert!(
         out.iter()
@@ -1626,6 +1627,11 @@ fn test_extended_connect_opens_a_tunnel() {
     assert_eq!(evs.len(), 1, "{evs:?}");
     assert_eq!(conn.protocol(sid(1)), Some(&b"websocket"[..]));
 
+    // The synthesized GET must not hide CONNECT response semantics.
+    assert_eq!(
+        conn.send_headers(sid(1), 200, &[("content-length", b"0")], false),
+        Err(SendError::Field(Malformed::ContentLength))
+    );
     // The 2xx head, then DATA both ways until each side ends.
     conn.send_headers(sid(1), 200, &[], false).unwrap();
     assert_eq!(conn.send_data(sid(1), b"from server", false), Ok(11));

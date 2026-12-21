@@ -75,8 +75,9 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
-use crate::h1::{FieldSpan, Limits, OwnedRequestHead};
+use crate::h1::{FieldSpan, Limits, Method, OwnedRequestHead, status::response_kind};
 pub use error::{ConnError, ConnErrorKind, Malformed, Rejection, Violation};
+use fields::ResponseFraming;
 pub use fields::Scheme;
 pub use priority::PriorityParams;
 
@@ -505,14 +506,12 @@ struct Stream {
     local_ended: bool,
     /// The final response head was sent.
     responded: bool,
-    /// The response has no body (a `HEAD` request, `204`, `304`).
-    bodiless: bool,
-    /// The request was `HEAD`.
-    is_head: bool,
-    /// The request's `content-length` and the body bytes received.
+    /// The request method on the wire.
+    method: Method,
+    /// Expected incoming DATA length and bytes received.
     content_length: Option<u64>,
     received: u64,
-    /// The response's `content-length` and the body bytes sent.
+    /// Expected outgoing DATA length and bytes sent.
     send_length: Option<u64>,
     sent: u64,
     /// Body bytes the peer may still send, and bytes handed out not yet
@@ -1281,9 +1280,8 @@ impl<R: Role> Connection<R> {
                     self.reset_for_peer(stream, ErrorCode::STREAM_CLOSED, true)?;
                     return Ok(Step::Nothing);
                 }
-                // A response body before its head, or on a response that has
-                // none (to HEAD, or 204 or 304), is malformed.
-                if R::CLIENT && (s.response_status.is_none() || (s.bodiless && !data.is_empty())) {
+                // DATA before the final response head is malformed.
+                if R::CLIENT && s.response_status.is_none() {
                     self.release_connection(u32::try_from(flow).unwrap_or(0));
                     self.reset_for_peer(stream, ErrorCode::PROTOCOL_ERROR, true)?;
                     return Ok(Step::Nothing);
@@ -1667,8 +1665,7 @@ impl<R: Role> Connection<R> {
             peer_ended: end_stream,
             local_ended: false,
             responded: false,
-            bodiless: false,
-            is_head: false,
+            method: Method::Other,
             content_length: None,
             received: 0,
             send_length: None,
@@ -1719,7 +1716,7 @@ impl<R: Role> Connection<R> {
             }
         };
         s.content_length = mapped.content_length;
-        s.is_head = mapped.is_head;
+        s.method = mapped.method;
         s.protocol = mapped.protocol;
         s.priority = pending.unwrap_or_else(|| self.field_priority());
         let priority = s.priority;
@@ -1780,12 +1777,12 @@ impl<R: Role> Connection<R> {
             self.close_if_done(stream);
             return Ok(Step::Trailers(stream));
         }
-        let (status, content_length) = match fields::check_response(&self.list) {
+        let (status, framing) = match fields::check_response(&self.list, s.method) {
             Ok(v) => v,
             Err(m) => return reject(self, Rejection::Malformed(m)),
         };
         if status < 200 {
-            if end_stream || status == 101 || content_length.is_some() {
+            if end_stream {
                 return reject(self, Rejection::Malformed(Malformed::Status));
             }
             if s.interim == self.config.max_interim {
@@ -1799,18 +1796,18 @@ impl<R: Role> Connection<R> {
             s.interim += 1;
             return Ok(Step::Informational { stream, status });
         }
-        let is_head = s.is_head;
-        let bodiless = is_head || status == 204 || status == 304;
-        if end_stream && !bodiless && content_length.is_some_and(|n| n > 0) {
+        let content_length = framing.data_length();
+        if end_stream && content_length.is_some_and(|n| n > 0) {
             return reject(self, Rejection::Malformed(Malformed::ContentLength));
         }
         self.record_work();
         if let Some(s) = self.streams.get_mut(&id) {
             s.response_status = Some(status);
-            s.bodiless = bodiless;
-            // A HEAD response's content-length describes a body it does not
-            // carry.
-            s.content_length = if bodiless { Some(0) } else { content_length };
+            s.content_length = content_length;
+            if framing == ResponseFraming::Tunnel {
+                // Both directions now carry tunnel bytes.
+                s.send_length = None;
+            }
             s.peer_ended = end_stream;
         }
         self.close_if_done(stream);
@@ -1947,8 +1944,7 @@ impl<R: Role> Connection<R> {
         if informational && end_stream {
             return Err(SendError::Status);
         }
-        let bodiless = s.is_head || status == 204 || status == 304;
-        let end_stream = end_stream || (!informational && bodiless);
+        let kind = response_kind(s.method, status);
 
         // Lowercase names into scratch space and check every field before
         // anything is written.
@@ -1973,7 +1969,7 @@ impl<R: Role> Connection<R> {
             }
             if lower == b"content-length" {
                 let length = straumr_http_core::grammar::parse_decimal(value);
-                if send_length.is_some() || length.is_none() {
+                if !kind.allows_framing_fields() || send_length.is_some() || length.is_none() {
                     self.scratch_fields = names;
                     self.scratch_spans = spans;
                     return Err(SendError::Field(Malformed::ContentLength));
@@ -1981,6 +1977,13 @@ impl<R: Role> Connection<R> {
                 send_length = length;
             }
             spans.push((start, names.len(), i));
+        }
+        let framing = ResponseFraming::new(kind, send_length);
+        let end_stream = end_stream || (!informational && framing == ResponseFraming::Empty);
+        if end_stream && framing.data_length().is_some_and(|n| n > 0) {
+            self.scratch_fields = names;
+            self.scratch_spans = spans;
+            return Err(SendError::Body);
         }
         let mut status_text = [0u8; 3];
         status_text[0] = b'0' + u8::try_from(status / 100).map_err(|_| SendError::Status)?;
@@ -2007,8 +2010,10 @@ impl<R: Role> Connection<R> {
         if let Some(s) = self.streams.get_mut(&stream.value()) {
             if !informational {
                 s.responded = true;
-                s.bodiless = bodiless;
-                s.send_length = if bodiless { None } else { send_length };
+                s.send_length = framing.data_length();
+                if framing == ResponseFraming::Tunnel {
+                    s.content_length = None;
+                }
             }
             if end_stream {
                 s.local_ended = true;
@@ -2074,9 +2079,6 @@ impl<R: Role> Connection<R> {
         }
         if s.local_ended {
             return Err(SendError::Ended);
-        }
-        if s.bodiless && !data.is_empty() {
-            return Err(SendError::Body);
         }
         if let Some(len) = s.send_length {
             let total = s.sent + data.len() as u64;
@@ -2236,7 +2238,10 @@ impl Connection<Server> {
     /// (`connection`, `keep-alive`, `proxy-connection`,
     /// `transfer-encoding`, `upgrade`) are dropped, so an HTTP/1.1
     /// response maps across as it is. `end_stream` means no body follows;
-    /// it is forced for a `HEAD` request and for `204` and `304`.
+    /// it is forced for final responses to `HEAD` and for `204` and `304`,
+    /// except that every successful `CONNECT` opens a tunnel. A tunnel
+    /// carries DATA without a content length. Supplying `content-length`
+    /// on a tunnel, `1xx` or `204` is an error.
     ///
     /// # Errors
     ///
@@ -2352,7 +2357,8 @@ impl Connection<Client> {
         if method.is_empty() || !method.iter().all(token) {
             return Err(SendError::Field(Malformed::MissingPseudo));
         }
-        let connect = method == b"CONNECT";
+        let request_method = Method::from_bytes(method);
+        let connect = request_method == Method::Connect;
         let authority = request.authority.as_bytes();
         if authority.is_empty() || authority.contains(&b'@') {
             return Err(SendError::Field(Malformed::Authority));
@@ -2433,8 +2439,7 @@ impl Connection<Client> {
             local_ended: end_stream,
             // The head left: a body may follow.
             responded: true,
-            bodiless: false,
-            is_head: method == b"HEAD",
+            method: request_method,
             content_length: None,
             received: 0,
             send_length,

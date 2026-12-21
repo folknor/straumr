@@ -1050,14 +1050,32 @@ fn driver_wire_limit_and_no_content_framing() {
         .kind(),
         ErrorKind::Limit
     );
-    assert_eq!(
-        exchange(setup(), |s| s
-            .write_all(b"HTTP/1.1 204 Empty\r\nContent-Length: 0\r\n\r\n")
-            .unwrap())
-        .unwrap_err()
-        .kind(),
-        ErrorKind::Protocol
-    );
+    for &length in b"09" {
+        let body = exchange(setup(), move |s| {
+            write!(
+                s,
+                "HTTP/1.1 204 Empty\r\nContent-Length: {}\r\n\r\n",
+                char::from(length)
+            )
+            .unwrap();
+        })
+        .unwrap();
+        assert!(body.is_empty());
+        // HPACK static index 9 is :status 204, index 28 is content-length.
+        let block = [0x89, 0x0f, 0x0d, 1, length];
+        assert!(h2_result(frame(1, 5, 1, &block)).unwrap().is_empty());
+    }
+    for fields in [
+        "Transfer-Encoding: chunked",
+        "Content-Length: 0\r\nTransfer-Encoding: chunked",
+        "Content-Length: 0\r\nContent-Length: 0",
+        "Content-Length: +0",
+    ] {
+        let result = exchange(setup(), move |s| {
+            write!(s, "HTTP/1.1 204 Empty\r\n{fields}\r\n\r\n").unwrap();
+        });
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::Protocol, "{fields}");
+    }
     assert!(
         Request::get("http://a/")
             .unwrap()

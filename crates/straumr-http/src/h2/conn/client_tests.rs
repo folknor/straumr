@@ -368,6 +368,92 @@ fn test_head_response_carries_no_body() {
 }
 
 #[test]
+fn test_connect_success_keeps_data_open_in_both_directions() {
+    let (mut c, mut s) = pair(Config::new());
+    let request = RequestParts {
+        method: "CONNECT",
+        authority: "example.com:443",
+        fields: &[("content-length", b"0")],
+        ..get("")
+    };
+    let stream = c.send_request(&request, false).unwrap();
+    pump(&mut c, &mut s);
+    assert_eq!(
+        s.send_headers(stream, 200, &[("Content-Length", b"0")], false),
+        Err(SendError::Field(Malformed::ContentLength))
+    );
+    s.send_headers(stream, 204, &[], false).unwrap();
+    assert_eq!(
+        pump(&mut c, &mut s).0,
+        [C::Response {
+            stream: 1,
+            status: 204,
+            end: false
+        }]
+    );
+    assert_eq!(c.send_data(stream, b"in", true), Ok(2));
+    assert_eq!(s.send_data(stream, b"out", true), Ok(3));
+    let (ce, se) = pump(&mut c, &mut s);
+    assert_eq!(
+        ce,
+        [C::Data {
+            stream: 1,
+            data: b"out".to_vec(),
+            end: true
+        }]
+    );
+    assert_eq!(
+        se,
+        [S::Data {
+            stream: 1,
+            data: b"in".to_vec(),
+            end: true
+        }]
+    );
+}
+
+#[test]
+fn test_early_no_content_does_not_end_the_request_upload() {
+    let (mut c, mut s) = pair(Config::new());
+    let request = RequestParts {
+        method: "POST",
+        fields: &[("content-length", b"1")],
+        ..get("/")
+    };
+    let stream = c.send_request(&request, false).unwrap();
+    pump(&mut c, &mut s);
+    for status in [103, 204] {
+        assert_eq!(
+            s.send_headers(stream, status, &[("content-length", b"0")], false),
+            Err(SendError::Field(Malformed::ContentLength))
+        );
+    }
+    assert_eq!(
+        s.send_headers(stream, 200, &[("content-length", b"1")], true),
+        Err(SendError::Body)
+    );
+    assert!(s.output().is_empty());
+    s.send_headers(stream, 204, &[], false).unwrap();
+    assert_eq!(
+        pump(&mut c, &mut s).0,
+        [C::Response {
+            stream: 1,
+            status: 204,
+            end: true
+        }]
+    );
+    assert_eq!(c.send_data(stream, b"x", true), Ok(1));
+    assert_eq!(
+        pump(&mut c, &mut s).1,
+        [S::Data {
+            stream: 1,
+            data: b"x".to_vec(),
+            end: true
+        }]
+    );
+}
+
+#[test]
 fn test_the_peer_stream_limit_makes_the_client_wait() {
     let (mut c, mut s) = pair(Config::new().max_concurrent_streams(1));
     let first = c.send_request(&get("/a"), true).unwrap();
@@ -602,7 +688,7 @@ fn rejected(reason: Malformed) -> Vec<C> {
 #[test]
 fn test_malformed_responses_are_reset() {
     type Fields = &'static [(&'static [u8], &'static [u8])];
-    let cases: [(Fields, bool, Malformed); 8] = [
+    let cases: [(Fields, bool, Malformed); 10] = [
         (&[(b"content-type", b"x")], false, Malformed::Status),
         (&[(b":status", b"20")], false, Malformed::Status),
         (&[(b":status", b"600")], false, Malformed::Status),
@@ -617,6 +703,16 @@ fn test_malformed_responses_are_reset() {
             &[(b":status", b"200"), (b"Content-Type", b"x")],
             false,
             Malformed::FieldName,
+        ),
+        (
+            &[(b":status", b"204"), (b"transfer-encoding", b"chunked")],
+            true,
+            Malformed::ConnectionSpecific,
+        ),
+        (
+            &[(b":status", b"204"), (b"content-length", b"+0")],
+            true,
+            Malformed::ContentLength,
         ),
         (
             &[(b":status", b"200"), (b"content-length", b"4")],
@@ -658,11 +754,56 @@ fn test_response_body_rules() {
     // DATA before the response head.
     let mut c = client_with_stream("GET");
     assert_eq!(data(&mut c, b"x", true), [reset(ErrorCode::PROTOCOL_ERROR)]);
-    // A body on 204.
+    // A 204 cannot carry content, with or without a declared length.
     let mut c = client_with_stream("GET");
-    let mut enc = Encoder::new(4096);
-    headers(&mut c, &mut enc, 1, &[(b":status", b"204")], false);
+    headers(
+        &mut c,
+        &mut Encoder::new(4096),
+        1,
+        &[(b":status", b"204")],
+        false,
+    );
     assert_eq!(data(&mut c, b"x", true), [reset(ErrorCode::PROTOCOL_ERROR)]);
+    for (method, status) in [("GET", b"204"), ("GET", b"304"), ("HEAD", b"200")] {
+        let mut c = client_with_stream(method);
+        let got = headers(
+            &mut c,
+            &mut Encoder::new(4096),
+            1,
+            &[(b":status", status), (b"content-length", b"1")],
+            false,
+        );
+        assert!(matches!(got.as_slice(), [C::Response { end: false, .. }]));
+        assert_eq!(data(&mut c, b"x", true), [reset(ErrorCode::PROTOCOL_ERROR)]);
+    }
+    // Tunnel DATA is independent of any Content-Length on a 2xx.
+    let mut c = client_with_stream("CONNECT");
+    headers(
+        &mut c,
+        &mut Encoder::new(4096),
+        1,
+        &[(b":status", b"200"), (b"content-length", b"0")],
+        false,
+    );
+    assert_eq!(
+        data(&mut c, b"x", true),
+        [C::Data {
+            stream: 1,
+            data: b"x".to_vec(),
+            end: true
+        }]
+    );
+    let mut c = client_with_stream("CONNECT");
+    assert_eq!(
+        headers(
+            &mut c,
+            &mut Encoder::new(4096),
+            1,
+            &[(b":status", b"407"), (b"content-length", b"1")],
+            true
+        ),
+        rejected(Malformed::ContentLength)
+    );
     // More than the content-length.
     let mut c = client_with_stream("GET");
     let mut enc = Encoder::new(4096);

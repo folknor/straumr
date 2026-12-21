@@ -11,7 +11,10 @@
 
 use alloc::vec::Vec;
 
-use crate::h1::{FieldSpan, Limits, OwnedRequestHead, Parsed, parse_request_head};
+use crate::h1::{
+    FieldSpan, Limits, Method, OwnedRequestHead, Parsed, parse_request_head,
+    status::{ResponseKind, response_kind},
+};
 
 use super::error::Malformed;
 use crate::h2::hpack::{HeaderField, HeaderList};
@@ -44,7 +47,8 @@ pub(crate) struct Mapped {
     pub(crate) head: OwnedRequestHead,
     pub(crate) scheme: Option<Scheme>,
     pub(crate) content_length: Option<u64>,
-    pub(crate) is_head: bool,
+    /// Original wire method, before mapping extended CONNECT to GET.
+    pub(crate) method: Method,
     /// An extended `CONNECT`'s `:protocol` (RFC 8441).
     pub(crate) protocol: Option<alloc::boxed::Box<[u8]>>,
 }
@@ -269,15 +273,47 @@ pub(crate) fn map_request(
         head,
         scheme,
         content_length,
-        is_head: method == b"HEAD",
+        method: if extended_connect {
+            Method::Connect
+        } else {
+            view.method()
+        },
         protocol: p.protocol.map(alloc::boxed::Box::from),
     })
 }
 
-/// Checks a response head: one `:status` of three digits first, no other
-/// pseudo-header, the regular field rules; returns the status and the
-/// `content-length`, when there is one.
-pub(crate) fn check_response(list: &HeaderList) -> Result<(u16, Option<u64>), Malformed> {
+/// What DATA can carry after a final response head (RFC 9113 sections
+/// 8.1.1 and 8.5). Both sides use the same length for stream accounting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResponseFraming {
+    Body(Option<u64>),
+    Empty,
+    Tunnel,
+}
+
+impl ResponseFraming {
+    pub(super) fn new(kind: ResponseKind, length: Option<u64>) -> Self {
+        match kind {
+            ResponseKind::Body => Self::Body(length),
+            ResponseKind::HandOff(_) => Self::Tunnel,
+            ResponseKind::Head | ResponseKind::NotModified | ResponseKind::NoBody => Self::Empty,
+        }
+    }
+
+    pub(super) fn data_length(self) -> Option<u64> {
+        match self {
+            Self::Body(length) => length,
+            Self::Empty => Some(0),
+            Self::Tunnel => None,
+        }
+    }
+}
+
+/// Checks the leading `:status`, regular fields and response framing.
+pub(super) fn check_response(
+    list: &HeaderList,
+    method: Method,
+) -> Result<(u16, ResponseFraming), Malformed> {
     let mut status = None;
     let mut regular = false;
     let mut content_length = None;
@@ -296,13 +332,15 @@ pub(crate) fn check_response(list: &HeaderList) -> Result<(u16, Option<u64>), Ma
             let value = core::str::from_utf8(f.value)
                 .ok()
                 .and_then(|v| v.parse::<u16>().ok())
-                .filter(|v| digits && (100..=599).contains(v));
-            status = Some(value.ok_or(Malformed::Status)?);
+                .filter(|v| digits && (100..=599).contains(v) && *v != 101);
+            let code = value.ok_or(Malformed::Status)?;
+            status = Some((code, response_kind(method, code)));
             continue;
         }
         regular = true;
         check_regular(&f)?;
-        if f.name == b"content-length" {
+        // RFC 9110 section 9.3.6 ignores Content-Length on a tunnel.
+        if f.name == b"content-length" && !matches!(status, Some((_, ResponseKind::HandOff(_)))) {
             let n = straumr_http_core::grammar::parse_decimal(f.value)
                 .ok_or(Malformed::ContentLength)?;
             if content_length.replace(n).is_some() {
@@ -310,7 +348,11 @@ pub(crate) fn check_response(list: &HeaderList) -> Result<(u16, Option<u64>), Ma
             }
         }
     }
-    Ok((status.ok_or(Malformed::Status)?, content_length))
+    let (code, kind) = status.ok_or(Malformed::Status)?;
+    if code < 200 && content_length.is_some() {
+        return Err(Malformed::Status);
+    }
+    Ok((code, ResponseFraming::new(kind, content_length)))
 }
 
 #[cfg(test)]
@@ -366,7 +408,7 @@ mod tests {
         assert_eq!(h.header_str("accept"), Some("*/*"));
         assert_eq!(h.framing(), crate::h1::BodyFraming::None);
         assert_eq!(m.scheme, Some(Scheme::Https));
-        assert!(!m.is_head);
+        assert_eq!(m.method, Method::Get);
     }
 
     #[test]
@@ -580,7 +622,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.head.view().host(), Some("h"));
-        assert!(m.is_head);
+        assert_eq!(m.method, Method::Head);
         // te: trailers is allowed.
         assert!(map(&with(&[(b"te", b"trailers")]), true).is_ok());
         // A matching host is allowed, and appears once.

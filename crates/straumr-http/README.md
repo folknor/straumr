@@ -102,7 +102,9 @@ A server can finish its response before the upload. Check
 `Response::upload_complete()` to see whether the transport accepted the body.
 An early success with missing upload bytes preserves the response status and
 reports `Upload` at body end. Only the server can confirm persistence.
-A 204 with framing fields, including a zero Content-Length, is rejected.
+Both clients treat a 204 as empty even when the peer sends a single valid
+Content-Length, including a nonzero value. Transfer-Encoding on 204 and
+conflicting framing fields are rejected by the protocol engines.
 
 ## Policy
 

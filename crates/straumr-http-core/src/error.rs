@@ -120,11 +120,9 @@ pub enum HttpError {
     /// Both `Content-Length` and `Transfer-Encoding` are present: the classic
     /// request smuggling vector, refused outright.
     ConflictingFraming,
-    /// `Transfer-Encoding` is malformed, repeats `chunked`, gives it a
-    /// parameter, or does not end in it. An empty field or list element
-    /// (`, chunked`) is malformed too. RFC 9110 section 5.6.1.2 tells
-    /// recipients to ignore empty elements; they are refused because an
-    /// intermediary may have framed such a message differently.
+    /// `Transfer-Encoding` is forbidden on this response, malformed, or
+    /// cannot frame the body with one final `chunked` coding. Requests
+    /// refuse empty list elements and responses tolerate at most 16.
     InvalidTransferEncoding,
     /// A transfer coding before the final `chunked` (for example
     /// `gzip, chunked`). Answer 501. A `Transfer-Encoding` that does not end

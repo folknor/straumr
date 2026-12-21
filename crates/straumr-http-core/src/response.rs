@@ -9,8 +9,8 @@ use crate::{
     forward::{HopByHop, end_to_end},
     head::{
         BodyFraming, Field, FieldScanPolicy, FieldSpan, HeadKind, HeaderValues, Headers, LineScan,
-        ListElements, Scan, SliceSink, Span, Version, find_header, header_values, list_values,
-        parse_version, scan_fields, transfer_framing,
+        ListElements, Scan, SliceSink, Span, Version, body_framing, find_header, header_values,
+        list_values, parse_version, scan_fields,
     },
     limits::Limits,
     method::Method,
@@ -89,19 +89,7 @@ pub(crate) fn interpret_response(
             proxy_connection,
         },
     )?;
-    let framing = if kind != ResponseKind::Body {
-        BodyFraming::None
-    } else {
-        match transfer_framing(&facts, version)? {
-            Some(f) => f,
-            None => match facts.content_length {
-                Some(n) if n > limits.max_body() => return Err(HttpError::BodyTooLarge),
-                Some(0) => BodyFraming::None,
-                Some(n) => BodyFraming::Length(n),
-                None => BodyFraming::UntilClose,
-            },
-        }
-    };
+    let framing = body_framing(&facts, version, limits, Some(kind))?;
     let persistence = match kind {
         ResponseKind::HandOff(kind) => Persistence::HandOff(kind),
         _ => facts.persistence(version, framing),
@@ -580,6 +568,40 @@ mod tests {
         assert_eq!(head.view().framing(), BodyFraming::Chunked);
         let excessive = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: ,,,,,,,,,,,,,,,,,chunked\r\n\r\n";
         assert!(parse_response_head(excessive, &limits, Method::Get, &mut fields).is_err());
+    }
+
+    #[test]
+    fn test_content_free_responses_check_framing_fields() {
+        let mut fields = [FieldSpan::default(); 3];
+        let limits = Limits::new();
+        for (method, status) in [
+            (Method::Get, 204),
+            (Method::Head, 200),
+            (Method::Get, 304),
+            (Method::Get, 103),
+        ] {
+            let msg = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n"
+            );
+            assert_eq!(
+                parse_response_head(msg.as_bytes(), &limits, method, &mut fields).err(),
+                Some(HttpError::ConflictingFraming)
+            );
+        }
+        let msg = b"HTTP/1.1 204 Empty\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert_eq!(
+            parse_response_head(msg, &limits, Method::Get, &mut fields).err(),
+            Some(HttpError::InvalidTransferEncoding)
+        );
+        let msg = b"HTTP/1.1 204 Empty\r\nContent-Length: 9\r\n\r\nnext";
+        let Parsed::Complete { head, len } =
+            parse_response_head(msg, &limits, Method::Get, &mut fields).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(head.view().framing(), BodyFraming::None);
+        assert_eq!(head.view().content_length(), Some(9));
+        assert_eq!(&msg[len..], b"next");
     }
 
     #[test]

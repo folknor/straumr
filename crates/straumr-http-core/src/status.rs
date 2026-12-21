@@ -196,7 +196,7 @@ pub const fn has_complete_representation(status: u16) -> bool {
     status_allows_body(status, crate::Method::Get) && status != 206
 }
 
-/// How a response transfers the connection out of HTTP/1.
+/// How a response transfers an HTTP/1 connection or HTTP/2 stream to another protocol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HandOff {
     /// A successful CONNECT.
@@ -205,21 +205,40 @@ pub enum HandOff {
     Upgrade,
 }
 
-/// HEAD can describe the representation that GET would send. A status
-/// that itself excludes content suppresses even that framing on output.
+/// Response semantics shared by HTTP/1 and HTTP/2. Only `Body` can
+/// carry HTTP content. A tunnel can still carry bytes of another protocol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ResponseKind {
+pub enum ResponseKind {
+    /// Framing determines how much content follows.
     Body,
+    /// HEAD can describe the representation a GET would send.
     Head,
+    /// A 304 can describe the length of the selected representation.
+    NotModified,
+    /// A 1xx other than 101, or a 204.
     NoBody,
+    /// A protocol change on the connection (HTTP/1) or stream (HTTP/2).
     HandOff(HandOff),
 }
 
-pub(crate) const fn response_kind(method: crate::Method, status: u16) -> ResponseKind {
+impl ResponseKind {
+    /// Whether the sender may supply Content-Length (RFC 9110 section 8.6)
+    /// or, on HTTP/1.1, Transfer-Encoding (RFC 9112 section 6.1).
+    #[must_use]
+    pub const fn allows_framing_fields(self) -> bool {
+        matches!(self, Self::Body | Self::Head | Self::NotModified)
+    }
+}
+
+/// Classify a response after validating the status for the protocol.
+/// A successful CONNECT establishes a tunnel even for status 204.
+#[must_use]
+pub const fn response_kind(method: crate::Method, status: u16) -> ResponseKind {
     match (method, status) {
         (_, SWITCHING_PROTOCOLS) => ResponseKind::HandOff(HandOff::Upgrade),
         (crate::Method::Connect, 200..=299) => ResponseKind::HandOff(HandOff::Tunnel),
-        (_, 100..=199 | NO_CONTENT | NOT_MODIFIED) => ResponseKind::NoBody,
+        (_, 100..=199 | NO_CONTENT) => ResponseKind::NoBody,
+        (_, NOT_MODIFIED) => ResponseKind::NotModified,
         (crate::Method::Head, _) => ResponseKind::Head,
         _ => ResponseKind::Body,
     }

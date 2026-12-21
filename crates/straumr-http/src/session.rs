@@ -248,9 +248,6 @@ impl Exchange {
             h1::status_class(status.as_u16()),
             None | Some(h1::StatusClass::Informational)
         ) || self.answered
-            || headers.contains_key(TRANSFER_ENCODING) && headers.contains_key(CONTENT_LENGTH)
-            || status == StatusCode::NO_CONTENT
-                && (headers.contains_key(TRANSFER_ENCODING) || headers.contains_key(CONTENT_LENGTH))
         {
             return Err(Error::new(ErrorKind::Protocol));
         }

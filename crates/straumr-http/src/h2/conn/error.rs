@@ -263,7 +263,7 @@ pub enum Malformed {
     PseudoInTrailers,
     /// A second field section without `END_STREAM`.
     TrailersWithoutEnd,
-    /// The body's length differs from `content-length`.
+    /// `content-length` is forbidden, invalid, repeated or inconsistent with the body.
     ContentLength,
     /// The head, written as HTTP/1.1, was refused by http-net.
     Http(crate::h1::HttpError),

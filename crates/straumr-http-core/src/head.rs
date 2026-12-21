@@ -20,7 +20,7 @@ use crate::{
         ListSplit, check_field_value, find_byte, is_host_value, is_ows, is_target_chars, is_tchar,
         is_token, list_elements, parse_decimal, printable_run, transfer_codings, trim_ows,
     },
-    status::HandOff,
+    status::{HandOff, ResponseKind},
 };
 
 /// A byte range of a message head: `start..end`, as offsets into
@@ -953,29 +953,46 @@ pub(crate) fn scan_fields(
     Ok(facts)
 }
 
-/// Applies RFC 9112 section 6 to the transfer-coding facts.
-///
-/// The only supported coding sequence is a single `chunked` coding.
-pub(crate) fn transfer_framing(
+/// RFC 9112 section 6.3. Check conflicting fields even when no body
+/// follows. A successful CONNECT already skipped both fields in the scan.
+pub(crate) fn body_framing(
     facts: &FieldFacts,
     version: Version,
-) -> Result<Option<BodyFraming>, HttpError> {
-    if !facts.te_seen {
-        return Ok(None);
+    limits: &Limits,
+    response: Option<ResponseKind>,
+) -> Result<BodyFraming, HttpError> {
+    if facts.te_seen {
+        if version == Version::Http10 {
+            return Err(HttpError::TransferEncodingInHttp10);
+        }
+        if facts.content_length.is_some() {
+            return Err(HttpError::ConflictingFraming);
+        }
+        if response.is_some_and(|kind| !kind.allows_framing_fields()) {
+            return Err(HttpError::InvalidTransferEncoding);
+        }
     }
-    if version == Version::Http10 {
-        return Err(HttpError::TransferEncodingInHttp10);
+    // A length on a 204 is tolerated on receipt. HEAD and 304 can
+    // describe codings and sizes that we never need to decode or buffer.
+    if response.is_some_and(|kind| kind != ResponseKind::Body) {
+        return Ok(BodyFraming::None);
     }
-    if facts.content_length.is_some() {
-        return Err(HttpError::ConflictingFraming);
+    if facts.te_seen {
+        if facts.te_chunked != 1 || !facts.te_last_chunked {
+            return Err(HttpError::InvalidTransferEncoding);
+        }
+        if facts.te_other {
+            return Err(HttpError::UnsupportedTransferEncoding);
+        }
+        return Ok(BodyFraming::Chunked);
     }
-    if facts.te_chunked != 1 || !facts.te_last_chunked {
-        return Err(HttpError::InvalidTransferEncoding);
+    match facts.content_length {
+        Some(n) if n > limits.max_body() => Err(HttpError::BodyTooLarge),
+        Some(0) => Ok(BodyFraming::None),
+        Some(n) => Ok(BodyFraming::Length(n)),
+        None if response.is_some() => Ok(BodyFraming::UntilClose),
+        None => Ok(BodyFraming::None),
     }
-    if facts.te_other {
-        return Err(HttpError::UnsupportedTransferEncoding);
-    }
-    Ok(Some(BodyFraming::Chunked))
 }
 
 /// Everything learned from a request head. Spans are offsets into the head
@@ -1127,14 +1144,7 @@ pub(crate) fn interpret_request(
             proxy_connection: false,
         },
     )?;
-    let framing = match transfer_framing(&facts, version)? {
-        Some(f) => f,
-        None => match facts.content_length {
-            Some(n) if n > limits.max_body() => return Err(HttpError::BodyTooLarge),
-            Some(0) | None => BodyFraming::None,
-            Some(n) => BodyFraming::Length(n),
-        },
-    };
+    let framing = body_framing(&facts, version, limits, None)?;
     if facts.hosts > 1 {
         return Err(HttpError::InvalidHost);
     }
