@@ -86,6 +86,7 @@ pub(crate) struct ServerOpts<'a> {
     pub prefer_server_cipher_order: bool,
     pub stapled_crl: Option<&'a [u8]>,
     pub stapled_ocsp_response: Option<&'a [u8]>,
+    /// Effective server key. Client authentication disables session tickets.
     pub ticket_key: Option<&'a Secret32>,
     pub ticket_lifetime: u32,
     pub max_early_data_size: u32,
@@ -180,7 +181,7 @@ impl Config {
                 prefer_server_cipher_order: *prefer_server_cipher_order,
                 stapled_crl: stapled_crl.as_deref(),
                 stapled_ocsp_response: stapled_ocsp_response.as_deref(),
-                ticket_key: ticket_key.as_ref(),
+                ticket_key: ticket_key.as_ref().filter(|_| client_auth.is_none()),
                 ticket_lifetime: *ticket_lifetime,
                 max_early_data_size: *max_early_data_size,
                 replay_window: replay_window.as_ref(),

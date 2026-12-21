@@ -726,6 +726,9 @@ impl Config {
     }
 
     /// Whether a session-ticket key is installed.
+    ///
+    /// This includes keys retained for rotation when client authentication
+    /// disables session tickets.
     pub fn has_ticket_key(&self) -> bool {
         self.ticket_key.is_some()
     }

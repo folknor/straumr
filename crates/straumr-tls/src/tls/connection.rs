@@ -2468,9 +2468,7 @@ pub(crate) fn tls13_server_config(cfg: &Config) -> Result<super::conn::ServerCon
     if let Some(ca) = client_auth {
         sc = sc.with_client_auth(ca.roots.clone(), ca.required);
     }
-    if client_auth.is_none()
-        && let Some(tk) = ticket_key
-    {
+    if let Some(tk) = ticket_key {
         sc = sc.with_ticket_key(*tk.as_bytes());
     }
     if let Some(rsl) = record_size_limit {
@@ -2683,9 +2681,7 @@ fn tls12_server_config(cfg: &Config) -> Result<super::conn::ServerConfig12, Erro
     if let Some(ca) = client_auth {
         sc = sc.with_client_auth(ca.roots.clone(), ca.required);
     }
-    if client_auth.is_none()
-        && let Some(tk) = ticket_key
-    {
+    if let Some(tk) = ticket_key {
         sc = sc.with_ticket_key(*tk.as_bytes());
     }
     if let Some(ocsp) = stapled_ocsp_response {
