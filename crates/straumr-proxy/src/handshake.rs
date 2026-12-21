@@ -11,6 +11,7 @@ use std::{
     fmt,
     io::{self, Read, Write},
     net::IpAddr,
+    num::NonZeroUsize,
     sync::Arc,
 };
 use straumr_http::h1::{
@@ -36,23 +37,55 @@ pub enum Step<'a> {
 
 /// Bounds on what a proxy may send, apart from any time limit.
 #[derive(Debug, Clone)]
-#[non_exhaustive]
 pub struct Limits {
-    /// One response head.
-    pub head: usize,
-    /// Everything read over the whole handshake, interim responses, bodies
-    /// and reconnections included.
-    pub total: usize,
-    /// Requests sent to finish one login.
-    pub legs: usize,
+    response: HttpLimits,
+    total: NonZeroUsize,
+    legs: NonZeroUsize,
 }
+
+impl Limits {
+    /// Configures the byte budget for one response head, the total bytes read
+    /// across the handshake (including reconnections), and the request budget
+    /// for a login (including the initial CONNECT).
+    ///
+    /// The head budget must be between 16 bytes and 16 MiB, inclusive.
+    /// The total and request budgets must both be nonzero.
+    pub fn new(head_bytes: usize, total_bytes: usize, login_requests: usize) -> Result<Self> {
+        let total = NonZeroUsize::new(total_bytes).ok_or(Error::Invalid("proxy total limit"))?;
+        let legs = NonZeroUsize::new(login_requests).ok_or(Error::Invalid("proxy login limit"))?;
+        let response = HttpLimits::new()
+            .try_with_max_start_line(head_bytes)
+            .and_then(|limits| limits.try_with_max_header_bytes(head_bytes))
+            .and_then(|limits| limits.try_with_max_field_line(head_bytes))
+            .and_then(|limits| limits.try_with_max_headers(head_bytes.min(65_536)))
+            .map_err(|_| Error::Invalid("proxy head limit"))?
+            .with_max_body(total.get() as u64);
+        Ok(Self {
+            response,
+            total,
+            legs,
+        })
+    }
+
+    /// Maximum bytes in one response head.
+    pub fn head_bytes(&self) -> usize {
+        self.response.max_start_line()
+    }
+
+    /// Maximum bytes read across the handshake.
+    pub fn total_bytes(&self) -> usize {
+        self.total.get()
+    }
+
+    /// Maximum requests for one login, including the initial CONNECT.
+    pub fn login_requests(&self) -> usize {
+        self.legs.get()
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
-        Self {
-            head: 16 << 10,
-            total: 128 << 10,
-            legs: 6,
-        }
+        Self::new(16 << 10, 128 << 10, 6).expect("valid default proxy limits")
     }
 }
 
@@ -120,7 +153,7 @@ impl Handshake {
             proxy: proxy.clone(),
             host: target.host.clone(),
             port: target.port,
-            left: limits.total,
+            left: limits.total_bytes(),
             limits,
             provider: provider.filter(|p| !proxy.scheme.is_socks() && p.wants(proxy)),
             exchange: None,
@@ -269,7 +302,7 @@ impl Handshake {
                 if self.buf.ends_with(b"\r\n\r\n") {
                     let head = std::mem::take(&mut self.buf);
                     self.head(&head)?;
-                } else if self.buf.len() >= self.limits.head {
+                } else if self.buf.len() >= self.limits.head_bytes() {
                     return Err(Error::Protocol("response head too long"));
                 }
             }
@@ -335,19 +368,9 @@ impl Handshake {
     }
 
     fn head(&mut self, head: &[u8]) -> Result<()> {
-        let limits = HttpLimits::new()
-            .try_with_max_start_line(self.limits.head)
-            .map_err(|_| Error::Invalid("proxy head limit"))?
-            .try_with_max_header_bytes(self.limits.head)
-            .map_err(|_| Error::Invalid("proxy head limit"))?
-            .try_with_max_field_line(self.limits.head)
-            .map_err(|_| Error::Invalid("proxy head limit"))?
-            .try_with_max_headers(self.limits.head.min(65_536))
-            .map_err(|_| Error::Invalid("proxy head limit"))?
-            .with_max_body(self.limits.total as u64);
         let mut slots = vec![FieldSpan::default(); head.iter().filter(|&&b| b == b'\n').count()];
         let Parsed::Complete { head, .. } =
-            parse_response_head(head, &limits, Method::Connect, &mut slots)
+            parse_response_head(head, &self.limits.response, Method::Connect, &mut slots)
                 .map_err(|_| Error::Protocol("malformed proxy response"))?
         else {
             return Err(Error::Protocol("incomplete proxy response"));
@@ -378,7 +401,7 @@ impl Handshake {
     }
 
     fn challenged(&mut self, fields: &Fields<'_>) -> Result<()> {
-        if self.legs >= self.limits.legs {
+        if self.legs >= self.limits.login_requests() {
             return Err(Error::Protocol("login took too many requests"));
         }
         self.legs += 1;

@@ -326,7 +326,7 @@ fn endless_replies_end_without_a_clock() {
             Target::parse("https://o.x/").unwrap(),
         );
         let limits = Limits::default();
-        let total = limits.total;
+        let total = limits.total_bytes();
         let mut handshake =
             Handshake::with(&proxy, &target, limits, Some(Arc::new(Tokens))).unwrap();
         let mut io = Endless(start, cycle, 0);
@@ -537,4 +537,26 @@ proptest! {
             let _ = Bypass::parse(&text,dialect).matches(&Target::parse("https://a.x/").unwrap());
         }
     }
+}
+
+#[test]
+fn proxy_limits_validate_at_construction() {
+    for head in [0, 15, (16 << 20) + 1] {
+        assert!(matches!(
+            Limits::new(head, 32, 1),
+            Err(Error::Invalid("proxy head limit"))
+        ));
+    }
+    assert!(matches!(
+        Limits::new(16, 0, 1),
+        Err(Error::Invalid("proxy total limit"))
+    ));
+    assert!(matches!(
+        Limits::new(16, 32, 0),
+        Err(Error::Invalid("proxy login limit"))
+    ));
+    let limits = Limits::new(16 << 20, 32, 1).unwrap();
+    assert_eq!(limits.head_bytes(), 16 << 20);
+    assert_eq!(limits.total_bytes(), 32);
+    assert_eq!(limits.login_requests(), 1);
 }
