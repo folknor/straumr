@@ -79,7 +79,11 @@ fn leaked_blocks(marker: &'static [u8], exchange: impl FnOnce()) -> usize {
 /// A head of about 6 KiB: past the first 4 KiB allocation, so the buffer
 /// grows while it is read.
 fn big_head(start: &[u8], marker: &[u8]) -> Vec<u8> {
-    let mut head = start.to_vec();
+    // Never free a copy of the marker while constructing the fixture.
+    // Its old allocation could otherwise be reused as spare capacity in
+    // the field index, which the allocator also inspects during the test.
+    let mut head = Vec::with_capacity(8 * 1024);
+    head.extend_from_slice(start);
     head.extend_from_slice(marker);
     head.extend_from_slice(b"\r\n");
     for i in 0..60 {

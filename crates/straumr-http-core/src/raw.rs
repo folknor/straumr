@@ -265,8 +265,10 @@ impl<'a> RequestHead<'a> {
     pub fn to_owned(&self) -> OwnedRequestHead {
         let raw = self.raw();
         OwnedRequestHead {
-            bytes: raw.bytes.to_vec(),
-            fields: raw.fields.to_vec(),
+            block: crate::headers::FieldBlock {
+                bytes: raw.bytes.to_vec(),
+                fields: raw.fields.to_vec(),
+            },
             facts: HeadFacts {
                 info: *self.parts().2,
             },
@@ -284,8 +286,7 @@ impl<'a> RequestHead<'a> {
 /// See [`RequestHead::to_owned`] and [`HeadFacts`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct OwnedRequestHead {
-    bytes: Vec<u8>,
-    fields: Vec<FieldSpan>,
+    block: crate::headers::FieldBlock,
     facts: HeadFacts,
 }
 
@@ -297,7 +298,7 @@ impl OwnedRequestHead {
     /// See [`RequestHead::to_owned`].
     #[must_use]
     pub fn view(&self) -> RequestHead<'_> {
-        RequestHead::new(&self.bytes, &self.fields, &self.facts.info)
+        RequestHead::new(&self.block.bytes, &self.block.fields, &self.facts.info)
     }
 
     /// Rebuilds an owned head from copied parts ([`RequestHead::copy_into`]),
@@ -345,8 +346,7 @@ impl OwnedRequestHead {
     ) -> Result<Self, HttpError> {
         validate(&bytes, &fields, &facts.info).map_err(HttpError::InvalidState)?;
         Ok(Self {
-            bytes,
-            fields,
+            block: crate::headers::FieldBlock { bytes, fields },
             facts,
         })
     }
@@ -370,7 +370,7 @@ impl OwnedRequestHead {
     /// ```
     #[must_use]
     pub fn into_parts(self) -> (Vec<u8>, Vec<FieldSpan>, HeadFacts) {
-        (self.bytes, self.fields, self.facts)
+        (self.block.bytes, self.block.fields, self.facts)
     }
 
     /// Drops the head, zeroing its bytes first, including any spare
@@ -395,7 +395,7 @@ impl OwnedRequestHead {
     /// head.wipe();
     /// ```
     pub fn wipe(self) {
-        let mut bytes = self.bytes;
+        let mut bytes = self.block.bytes;
         let capacity = bytes.capacity();
         bytes.resize(capacity, 0);
         crate::buffer::zero(&mut bytes);

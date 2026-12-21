@@ -10,11 +10,9 @@ use super::{OutBody, body_debug};
 use crate::{
     HeaderValues, HttpError, ListElements, OutgoingBody,
     fields::{check_response_field, check_upgrade_protocol},
-    headers::serialized_fields,
-    redact::SerializedFields,
-    wire::write_field,
+    headers::FieldBlock,
 };
-use alloc::{borrow::Cow, format, vec::Vec};
+use alloc::{borrow::Cow, format};
 use core::fmt;
 
 /// A response for a [`ServerConn`](crate::ServerConn) to send.
@@ -42,7 +40,7 @@ use core::fmt;
 #[derive(Clone, PartialEq, Eq)]
 pub struct Response {
     status: u16,
-    fields: Vec<u8>,
+    fields: FieldBlock,
     pub(crate) body: OutBody,
     pub(crate) close: bool,
     pub(crate) upgrade: bool,
@@ -66,7 +64,7 @@ impl Response {
     pub fn new(status: u16) -> Self {
         Self {
             status,
-            fields: Vec::new(),
+            fields: FieldBlock::default(),
             body: OutBody::Full(Cow::Borrowed(&[])),
             close: false,
             upgrade: false,
@@ -156,10 +154,7 @@ impl Response {
             r.error = Some(e);
             return r;
         }
-        r.fields
-            .extend_from_slice(b"connection: upgrade\r\nupgrade: ");
-        r.fields.extend_from_slice(protocol.as_bytes());
-        r.fields.extend_from_slice(b"\r\n");
+        r.error = r.fields.push_upgrade(protocol).err();
         r
     }
 
@@ -189,7 +184,7 @@ impl Response {
             match check_response_field(name, value) {
                 Err(e) => self.error = Some(e),
                 Ok(date) => {
-                    write_field(&mut self.fields, name, value);
+                    self.error = self.fields.push(name, value, usize::MAX).err();
                     self.has_date |= date;
                 }
             }
@@ -342,14 +337,20 @@ impl Response {
     /// ```
     #[must_use]
     pub fn header_value(&self, name: &str) -> Option<&[u8]> {
-        HeaderValues::outgoing(&self.fields, name).next()
+        self.fields.get(name)
+    }
+
+    /// All values of this field, in insertion order, without comma joining.
+    #[must_use]
+    pub fn header_all<'a, 'n>(&'a self, name: &'n str) -> HeaderValues<'a, 'n> {
+        self.fields.all(name)
     }
 
     /// Elements of a list field across all lines added to the builder.
     /// See [`crate::grammar::list_elements`] for quoting and whitespace.
     #[must_use]
     pub fn header_list<'a, 'n>(&'a self, name: &'n str) -> ListElements<'a, 'n> {
-        HeaderValues::outgoing(&self.fields, name).elements()
+        self.fields.list(name)
     }
 
     /// Every header field added to this response, as `(name, value)` in
@@ -364,7 +365,9 @@ impl Response {
     /// assert_eq!(all, [(&b"a"[..], &b"1"[..]), (&b"B"[..], &b"2"[..])]);
     /// ```
     pub fn header_fields(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
-        serialized_fields(&self.fields)
+        self.fields
+            .iter()
+            .map(|(name, value)| (name.as_bytes(), value))
     }
 
     /// Removes every header field named `name` (ASCII case-insensitive), for
@@ -384,17 +387,12 @@ impl Response {
     /// ```
     #[must_use]
     pub fn without_header(mut self, name: &str) -> Self {
-        if self.header_value(name).is_some() {
-            let mut kept = Vec::with_capacity(self.fields.len());
-            for (n, v) in serialized_fields(&self.fields) {
-                if !n.eq_ignore_ascii_case(name.as_bytes()) {
-                    kept.extend_from_slice(n);
-                    kept.extend_from_slice(b": ");
-                    kept.extend_from_slice(v);
-                    kept.extend_from_slice(b"\r\n");
-                }
-            }
-            self.fields = kept;
+        self.fields.remove(name);
+        if name.eq_ignore_ascii_case("date") {
+            self.has_date = false;
+        }
+        if name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("upgrade") {
+            self.upgrade = false;
         }
         self
     }
@@ -445,7 +443,7 @@ impl Response {
     }
 
     pub(crate) fn fields(&self) -> &[u8] {
-        &self.fields
+        &self.fields.bytes
     }
 
     /// The protocol a `101` built with
@@ -465,7 +463,7 @@ impl fmt::Debug for Response {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Response")
             .field("status", &self.status)
-            .field("fields", &SerializedFields(&self.fields))
+            .field("fields", &self.fields)
             .field("body", &body_debug(&self.body))
             .field("close", &self.close)
             .field("error", &self.error)

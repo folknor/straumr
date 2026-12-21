@@ -1,35 +1,98 @@
-//! Field iteration over parsed spans and serialized outgoing lines.
+//! Field storage and iteration over indexed HTTP heads.
 use crate::{
+    HttpError, Span,
     grammar::{ListSplit, is_h2c, list_elements},
     parse::scanner::Field,
     redact::{FieldName, FieldValue},
+    wire::write_field,
 };
+use alloc::vec::Vec;
 use core::{fmt, slice};
 
-#[derive(Clone)]
-pub(crate) struct Serialized<'a>(&'a [u8]);
-
-pub(crate) fn serialized_fields(fields: &[u8]) -> Serialized<'_> {
-    Serialized(fields)
+/// The bytes may include a start line and final CRLF on parsed heads.
+/// Only builders append or compact fields, always in canonical wire form.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct FieldBlock {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) fields: Vec<Field>,
 }
 
-impl<'a> Iterator for Serialized<'a> {
-    type Item = (&'a [u8], &'a [u8]);
+impl FieldBlock {
+    pub(crate) fn clear(&mut self) {
+        self.bytes.clear();
+        self.fields.clear();
+    }
 
-    fn next(&mut self) -> Option<Self::Item> {
-        // Builders write validated fields in exactly "name: value\r\n" form.
-        let end = crate::memchr::find_byte(b'\n', self.0)?;
-        let line = self.0[..end].strip_suffix(b"\r")?;
-        self.0 = &self.0[end + 1..];
-        let colon = crate::memchr::find_byte(b':', line)?;
-        Some((&line[..colon], line.get(colon + 2..)?))
+    /// The caller validates the field and any message-specific rules.
+    pub(crate) fn push(&mut self, name: &str, value: &[u8], limit: usize) -> Result<(), HttpError> {
+        let start = self.bytes.len();
+        let length = name
+            .len()
+            .checked_add(value.len())
+            .and_then(|n| n.checked_add(4))
+            .ok_or(HttpError::HeadersTooLarge)?;
+        // Outgoing messages have no parser budget but still need u32 offsets.
+        if length > limit.min(u32::MAX as usize).saturating_sub(start) {
+            return Err(HttpError::HeadersTooLarge);
+        }
+        write_field(&mut self.bytes, name, value);
+        self.fields.push(Field {
+            name: Span::new(start, start + name.len()),
+            value: Span::new(start + name.len() + 2, self.bytes.len() - 2),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn push_upgrade(&mut self, protocol: &str) -> Result<(), HttpError> {
+        self.push("connection", b"upgrade", usize::MAX)?;
+        self.push("upgrade", protocol.as_bytes(), usize::MAX)
+    }
+
+    pub(crate) fn remove(&mut self, name: &str) {
+        let mut dest = 0;
+        self.fields.retain_mut(|field| {
+            if field
+                .name
+                .get(&self.bytes)
+                .eq_ignore_ascii_case(name.as_bytes())
+            {
+                return false;
+            }
+            let start = field.name.start as usize;
+            let end = field.value.end as usize + 2;
+            if dest != start {
+                self.bytes.copy_within(start..end, dest);
+                let name_end = dest + field.name.len() as usize;
+                field.name = Span::new(dest, name_end);
+                field.value = Span::new(name_end + 2, name_end + 2 + field.value.len() as usize);
+            }
+            dest += end - start;
+            true
+        });
+        self.bytes.truncate(dest);
+    }
+
+    pub(crate) fn iter(&self) -> Headers<'_> {
+        Headers::new(&self.bytes, &self.fields)
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<&[u8]> {
+        find_header(&self.bytes, &self.fields, name)
+    }
+
+    pub(crate) fn all<'a, 'n>(&'a self, name: &'n str) -> HeaderValues<'a, 'n> {
+        header_values(&self.bytes, &self.fields, name)
+    }
+
+    pub(crate) fn list<'a, 'n>(&'a self, name: &'n str) -> ListElements<'a, 'n> {
+        self.all(name).elements()
     }
 }
 
-#[derive(Clone)]
-enum Lines<'a> {
-    Parsed(Headers<'a>),
-    Outgoing(Serialized<'a>),
+impl fmt::Debug for FieldBlock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.iter().fmt(f)
+    }
 }
 
 /// Iterator over a head's fields as `(name, value)` pairs, in arrival order.
@@ -127,18 +190,11 @@ impl fmt::Debug for Headers<'_> {
 /// a temporary name used for the lookup.
 #[derive(Clone)]
 pub struct HeaderValues<'a, 'n> {
-    lines: Lines<'a>,
+    lines: Headers<'a>,
     name: &'n [u8],
 }
 
 impl<'a, 'n> HeaderValues<'a, 'n> {
-    pub(crate) fn outgoing(fields: &'a [u8], name: &'n str) -> Self {
-        Self {
-            lines: Lines::Outgoing(serialized_fields(fields)),
-            name: name.as_bytes(),
-        }
-    }
-
     pub(crate) fn elements(self) -> ListElements<'a, 'n> {
         ListElements {
             values: self,
@@ -160,22 +216,14 @@ impl<'a> Iterator for HeaderValues<'a, '_> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        match &mut self.lines {
-            Lines::Parsed(headers) => headers
-                .fields
-                .find(|f| f.name.get(headers.head).eq_ignore_ascii_case(self.name))
-                .map(|f| f.value.get(headers.head)),
-            Lines::Outgoing(fields) => fields
-                .find(|(n, _)| n.eq_ignore_ascii_case(self.name))
-                .map(|(_, v)| v),
-        }
+        self.lines
+            .fields
+            .find(|f| f.name.get(self.lines.head).eq_ignore_ascii_case(self.name))
+            .map(|f| f.value.get(self.lines.head))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        match &self.lines {
-            Lines::Parsed(headers) => (0, Some(headers.len())),
-            Lines::Outgoing(_) => (0, None),
-        }
+        (0, Some(self.lines.len()))
     }
 }
 
@@ -250,7 +298,7 @@ pub(crate) fn header_values<'a, 'n>(
     name: &'n str,
 ) -> HeaderValues<'a, 'n> {
     HeaderValues {
-        lines: Lines::Parsed(Headers::new(head, fields)),
+        lines: Headers::new(head, fields),
         name: name.as_bytes(),
     }
 }
@@ -259,6 +307,35 @@ pub(crate) fn header_values<'a, 'n>(
 mod tests {
     use super::*;
     use crate::{Response, ServerConn, ServerEvent};
+
+    #[test]
+    fn compact_fields_in_place_without_changing_the_remaining_lines() {
+        let mut block = FieldBlock::default();
+        for (name, value) in [("a", "1"), ("B", ""), ("A", "2"), ("b", "a:b"), ("a", "3")] {
+            block.push(name, value.as_bytes(), usize::MAX).unwrap();
+        }
+        let storage = (block.bytes.as_ptr(), block.fields.as_ptr());
+        block.remove("A");
+        assert_eq!(storage, (block.bytes.as_ptr(), block.fields.as_ptr()));
+        assert_eq!(block.bytes, b"B: \r\nb: a:b\r\n");
+        assert_eq!(block.all("B").collect::<Vec<_>>(), [b"".as_slice(), b"a:b"]);
+        block.push("X", b"\xff", usize::MAX).unwrap();
+        assert_eq!(block.get("x"), Some(b"\xff".as_slice()));
+        block.remove("absent");
+        block.remove("b");
+        assert_eq!(block.bytes, b"X: \xff\r\n");
+        block.remove("x");
+        assert!(block.bytes.is_empty() && block.fields.is_empty());
+    }
+
+    #[test]
+    fn field_limit_covers_the_whole_line_before_writing() {
+        let mut block = FieldBlock::default();
+        block.push("x", b"1", 6).unwrap();
+        assert_eq!(block.push("y", b"", 10), Err(HttpError::HeadersTooLarge));
+        assert_eq!(block.bytes, b"x: 1\r\n");
+        assert_eq!(block.iter().len(), 1);
+    }
 
     fn check(list: ListElements<'_, '_>) {
         assert!(!format!("{list:?}").contains("secret"));
@@ -272,12 +349,15 @@ mod tests {
         let response = Response::new(200)
             .header("X-Key", first)
             .header("x-key", ", d");
+        let expected = [first.as_bytes(), b", d"];
+        assert_eq!(response.header_all("x-key").collect::<Vec<_>>(), expected);
         check(response.header_list("X-KEY"));
         #[cfg(feature = "client")]
         {
             let request = crate::Request::get("/")
                 .header("x-Key", first)
                 .header("X-Key", ", d");
+            assert_eq!(request.header_all("x-key").collect::<Vec<_>>(), expected);
             check(request.header_list("x-key"));
         }
         let wire = format!("GET / HTTP/1.1\r\nHost: a\r\nX-Key: {first}\r\nx-key: , d\r\n\r\n");
@@ -287,5 +367,11 @@ mod tests {
             panic!("request")
         };
         check(head.header_list("x-KEY"));
+        let owned = head.to_owned();
+        assert_eq!(
+            owned.view().header_all("x-key").collect::<Vec<_>>(),
+            expected
+        );
+        check(owned.view().header_list("x-KEY"));
     }
 }

@@ -108,20 +108,63 @@ impl core::fmt::Debug for ServerEvent<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReqState {
+enum RequestPhase {
+    Preface,
     Head,
-    Body,
+    Active(Exchange),
+    Failed { request_line_is_head: bool },
+    Upgraded(RequestInfo, HandOff),
+    Closed(Persistence),
+}
+
+struct Exchange {
+    info: RequestInfo,
+    persistence: Persistence,
+    body: BodyRead,
+}
+
+enum BodyRead {
+    Reading {
+        decoder: Decoder,
+        interim: ContinueState,
+    },
     Complete,
-    Upgraded,
-    Failed,
-    Closed,
+}
+
+#[derive(PartialEq, Eq)]
+enum ContinueState {
+    Available,
+    Sent,
+    BodyStarted,
+}
+
+impl Exchange {
+    fn new(info: RequestInfo) -> Self {
+        let mut decoder = Decoder::new();
+        decoder.start(info.framing);
+        Self {
+            info,
+            persistence: info.persistence,
+            body: BodyRead::Reading {
+                decoder,
+                interim: ContinueState::Available,
+            },
+        }
+    }
+
+    // A body can be fully received before RequestEnd has been delivered.
+    fn read(&self) -> bool {
+        match &self.body {
+            BodyRead::Reading { decoder, .. } => decoder.is_read(),
+            BodyRead::Complete => true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RespState {
+enum ResponsePhase {
     Idle,
-    Streaming(BodyToken, Encoder),
+    Streaming { token: BodyToken, encoder: Encoder },
     Sent,
 }
 
@@ -211,21 +254,12 @@ pub struct ServerConn {
     limits: Limits,
     scanner: HeadScanner,
     trailers: HeadScanner,
-    decoder: Decoder,
-    info: RequestInfo,
-    state: ReqState,
-    resp: RespState,
-    persistence: Persistence,
+    state: RequestPhase,
+    resp: ResponsePhase,
     /// Cleared by `set_keep_alive(false)`: every later response closes.
     allow_keep_alive: bool,
-    continue_sent: bool,
-    /// A body byte of the current request was delivered.
-    body_seen: bool,
     report_trailers: bool,
     requests_served: u64,
-    /// The connection has not yet shown whether it starts with the HTTP/2
-    /// preface (checked once, before the first request only).
-    preface_undecided: bool,
 }
 
 impl Default for ServerConn {
@@ -237,7 +271,7 @@ impl Default for ServerConn {
 impl core::fmt::Debug for ServerConn {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ServerConn")
-            .field("state", &self.state)
+            .field("progress", &self.progress())
             .field("response", &self.resp)
             .field("buffered", &self.buf.unread().len())
             .field("limits", &self.limits)
@@ -262,7 +296,10 @@ impl ServerConn {
     #[must_use]
     pub fn response_body_length(&self) -> Option<BodyLength> {
         match self.resp {
-            RespState::Streaming(_, Encoder::Length(length)) => Some(length),
+            ResponsePhase::Streaming {
+                encoder: Encoder::Length(length),
+                ..
+            } => Some(length),
             _ => None,
         }
     }
@@ -328,17 +365,11 @@ impl ServerConn {
             limits,
             scanner: HeadScanner::new(),
             trailers: HeadScanner::new(),
-            decoder: Decoder::new(),
-            info: RequestInfo::EMPTY,
-            state: ReqState::Head,
-            resp: RespState::Idle,
-            persistence: Persistence::KeepAlive,
+            state: RequestPhase::Preface,
+            resp: ResponsePhase::Idle,
             allow_keep_alive: true,
-            continue_sent: false,
-            body_seen: false,
             report_trailers: false,
             requests_served: 0,
-            preface_undecided: true,
         }
     }
 
@@ -450,35 +481,33 @@ impl ServerConn {
     /// ```
     pub fn poll(&mut self) -> Result<ServerEvent<'_>, HttpError> {
         loop {
-            match self.state {
-                ReqState::Head => return self.poll_head(),
-                // Answered before the body was read: the client may have
-                // stopped sending it, and the rest of it cannot be trusted
-                // to frame the next request.
-                ReqState::Body if !self.decoder.is_read() => match self.resp {
-                    RespState::Idle => return self.poll_body(),
-                    RespState::Streaming(..) => return Ok(ServerEvent::AwaitingResponse),
-                    RespState::Sent => {
-                        self.state = ReqState::Closed;
-                        return Ok(ServerEvent::Closed);
+            match (&self.state, self.resp) {
+                (RequestPhase::Preface | RequestPhase::Head, _) => return self.poll_head(),
+                (RequestPhase::Active(exchange), response) => {
+                    // A final response can stop the sender mid-body. Never
+                    // frame the next request from the abandoned bytes.
+                    if matches!(exchange.body, BodyRead::Reading { .. })
+                        && (response == ResponsePhase::Idle || exchange.read())
+                    {
+                        return self.poll_body();
                     }
-                },
-                ReqState::Body => return self.poll_body(),
-                ReqState::Complete => {
-                    if self.resp != RespState::Sent {
+                    if response != ResponsePhase::Sent {
                         return Ok(ServerEvent::AwaitingResponse);
                     }
-                    if !self.persistence().is_keep_alive() {
-                        self.state = ReqState::Closed;
+                    let persistence = self.persistence();
+                    if !persistence.is_keep_alive() {
+                        self.state = RequestPhase::Closed(persistence);
                         return Ok(ServerEvent::Closed);
                     }
                     self.next_exchange();
                 }
-                ReqState::Upgraded => return Ok(ServerEvent::Upgraded),
-                ReqState::Closed if matches!(self.resp, RespState::Streaming(..)) => {
+                (RequestPhase::Upgraded(..), _) => return Ok(ServerEvent::Upgraded),
+                (RequestPhase::Closed(_), ResponsePhase::Streaming { .. }) => {
                     return Ok(ServerEvent::AwaitingResponse);
                 }
-                ReqState::Failed | ReqState::Closed => return Ok(ServerEvent::Closed),
+                (RequestPhase::Failed { .. } | RequestPhase::Closed(_), _) => {
+                    return Ok(ServerEvent::Closed);
+                }
             }
         }
     }
@@ -491,7 +520,7 @@ impl ServerConn {
 
     fn poll_head(&mut self) -> Result<ServerEvent<'_>, HttpError> {
         let start = self.buf.pin();
-        if self.preface_undecided {
+        if matches!(self.state, RequestPhase::Preface) {
             // RFC 9113 section 3.4: prior-knowledge HTTP/2 starts the
             // connection with a fixed preface. Decide before the head is
             // scanned (its first 18 bytes are a complete HTTP/1.1-shaped
@@ -499,8 +528,8 @@ impl ServerConn {
             // the answer does not depend on how the bytes arrived.
             match is_h2_preface(self.buf.from(start)) {
                 Some(true) => return Err(self.fail(HttpError::Http2Preface)),
-                Some(false) => self.preface_undecided = false,
-                None if self.buf.is_eof() => self.preface_undecided = false,
+                Some(false) => self.state = RequestPhase::Head,
+                None if self.buf.is_eof() => self.state = RequestPhase::Head,
                 None => return Ok(self.need_input()),
             }
         }
@@ -512,8 +541,7 @@ impl ServerConn {
         let len = match progress {
             Scan::Partial if self.buf.is_eof() => {
                 if self.buf.from(start).is_empty() {
-                    self.state = ReqState::Closed;
-                    self.persistence = Persistence::CloseAfter(CloseReason::Eof);
+                    self.state = RequestPhase::Closed(Persistence::CloseAfter(CloseReason::Eof));
                     return Ok(ServerEvent::Closed);
                 }
                 return Err(self.fail(HttpError::UnexpectedEof));
@@ -530,18 +558,23 @@ impl ServerConn {
         .map_err(|e| self.fail(e))?;
         self.buf.consume(len);
         self.buf.extend_pin_to_pos();
-        self.info = info;
-        self.persistence = info.persistence;
-        self.decoder.start(info.framing);
-        self.state = ReqState::Body;
-        Ok(ServerEvent::Request(self.view()))
+        self.state = RequestPhase::Active(Exchange::new(info));
+        Ok(ServerEvent::Request(
+            self.request().expect("just entered active exchange"),
+        ))
     }
 
     fn poll_body(&mut self) -> Result<ServerEvent<'_>, HttpError> {
         // A loop, not a recursive call, so the body path stays inlinable.
         loop {
             let mut framing_bytes = 0;
-            let step = self.decoder.step(
+            let RequestPhase::Active(exchange) = &mut self.state else {
+                unreachable!()
+            };
+            let BodyRead::Reading { decoder, interim } = &mut exchange.body else {
+                unreachable!()
+            };
+            let step = decoder.step(
                 self.buf.unread(),
                 self.buf.is_eof(),
                 &self.limits,
@@ -550,11 +583,15 @@ impl ServerConn {
                 &mut framing_bytes,
             );
             self.buf.consume(framing_bytes);
-            return match step.map_err(|e| self.fail(e))? {
+            let step = match step {
+                Ok(step) => step,
+                Err(e) => return Err(self.fail(e)),
+            };
+            return match step {
                 Step::Data(n) => {
                     let start = self.buf.pos();
                     self.buf.consume(n);
-                    self.body_seen = true;
+                    *interim = ContinueState::BodyStarted;
                     Ok(ServerEvent::Body(self.buf.range(start, start + n)))
                 }
                 Step::Trailers => {
@@ -569,7 +606,7 @@ impl ServerConn {
                     )))
                 }
                 Step::Done => {
-                    self.state = ReqState::Complete;
+                    exchange.body = BodyRead::Complete;
                     Ok(ServerEvent::RequestEnd)
                 }
                 Step::NeedMore => Ok(self.need_input()),
@@ -578,8 +615,18 @@ impl ServerConn {
     }
 
     fn fail(&mut self, e: HttpError) -> HttpError {
-        self.state = ReqState::Failed;
-        self.persistence = Persistence::CloseAfter(CloseReason::Failed);
+        // Save the request-line decision while the failed head is pinned.
+        let request_line_is_head = match &self.state {
+            RequestPhase::Active(exchange) => exchange.info.method == Method::Head,
+            _ => self
+                .scanner
+                .start_line()
+                .get(self.buf.from(self.buf.pin()))
+                .starts_with(b"HEAD "),
+        };
+        self.state = RequestPhase::Failed {
+            request_line_is_head,
+        };
         e
     }
 
@@ -588,26 +635,8 @@ impl ServerConn {
         self.buf.unpin();
         self.buf.pin_at_pos();
         self.scanner.reset();
-        self.resp = RespState::Idle;
-        self.info = RequestInfo::EMPTY;
-        self.continue_sent = false;
-        self.body_seen = false;
-        self.state = ReqState::Head;
-    }
-
-    /// Whether the current request's body has been read to its end: the
-    /// exchange is complete, or the request has no body at all (a response
-    /// given at [`ServerEvent::Request`] then leaves nothing unread).
-    fn body_read(&self) -> bool {
-        self.state == ReqState::Complete || (self.state == ReqState::Body && self.decoder.is_read())
-    }
-
-    fn view(&self) -> RequestHead<'_> {
-        RequestHead::new(
-            self.buf.from(self.buf.pin()),
-            &self.scanner.fields,
-            &self.info,
-        )
+        self.resp = ResponsePhase::Idle;
+        self.state = RequestPhase::Head;
     }
 
     /// The current request's head, from its arrival until the `poll` after
@@ -625,10 +654,16 @@ impl ServerConn {
     /// ```
     #[must_use]
     pub fn request(&self) -> Option<RequestHead<'_>> {
-        match self.state {
-            ReqState::Body | ReqState::Complete | ReqState::Upgraded => Some(self.view()),
-            _ => None,
-        }
+        let info = match &self.state {
+            RequestPhase::Active(exchange) => &exchange.info,
+            RequestPhase::Upgraded(info, _) => info,
+            _ => return None,
+        };
+        Some(RequestHead::new(
+            self.buf.from(self.buf.pin()),
+            &self.scanner.fields,
+            info,
+        ))
     }
 
     /// Whether a `101 Switching Protocols` (or a 2xx to `CONNECT`) was sent
@@ -641,7 +676,7 @@ impl ServerConn {
     /// ```
     #[must_use]
     pub fn is_upgraded(&self) -> bool {
-        self.state == ReqState::Upgraded
+        matches!(self.state, RequestPhase::Upgraded(..))
     }
 
     /// Input that arrived after the last message this connection parsed:
@@ -855,12 +890,12 @@ impl ServerConn {
         if !matches!(&interim.body, OutBody::Full(b) if b.is_empty()) {
             return Err(HttpError::BodyNotAllowed);
         }
-        if !matches!(self.state, ReqState::Body | ReqState::Complete) {
+        let RequestPhase::Active(exchange) = &mut self.state else {
             return Err(HttpError::InvalidState(
                 "an interim response needs a request to answer",
             ));
-        }
-        if self.info.version != Version::Http11 || self.resp != RespState::Idle {
+        };
+        if exchange.info.version != Version::Http11 || self.resp != ResponsePhase::Idle {
             return Err(HttpError::InterimNotAllowed);
         }
         write_status_line(out, status);
@@ -894,8 +929,11 @@ impl ServerConn {
     /// ```
     pub fn set_keep_alive(&mut self, keep: bool) {
         self.allow_keep_alive = keep;
-        if !keep && self.resp != RespState::Idle {
-            self.persistence = self.persistence.restrict(CloseReason::Disabled);
+        if !keep
+            && self.resp != ResponsePhase::Idle
+            && let RequestPhase::Active(exchange) = &mut self.state
+        {
+            exchange.persistence = exchange.persistence.restrict(CloseReason::Disabled);
         }
     }
 
@@ -916,10 +954,17 @@ impl ServerConn {
     /// ```
     #[must_use]
     pub fn persistence(&self) -> Persistence {
+        let persistence = match &self.state {
+            RequestPhase::Preface | RequestPhase::Head => Persistence::KeepAlive,
+            RequestPhase::Active(exchange) => exchange.persistence,
+            RequestPhase::Failed { .. } => Persistence::CloseAfter(CloseReason::Failed),
+            RequestPhase::Closed(persistence) => *persistence,
+            RequestPhase::Upgraded(_, transition) => Persistence::HandOff(*transition),
+        };
         if self.allow_keep_alive {
-            self.persistence
+            persistence
         } else {
-            self.persistence.restrict(CloseReason::Disabled)
+            persistence.restrict(CloseReason::Disabled)
         }
     }
 
@@ -971,31 +1016,28 @@ impl ServerConn {
     /// ```
     #[must_use]
     pub fn progress(&self) -> Progress {
-        if matches!(self.resp, RespState::Streaming(..)) {
-            return Progress::WritingBody;
-        }
-        match self.state {
-            ReqState::Head if self.buf.from(self.buf.pin()).is_empty() => Progress::Idle,
-            ReqState::Head => Progress::Head,
-            // Answered before `RequestEnd` was polled. An unread body closes
-            // the connection (`poll`); a read one (or none) is the same as
-            // `Complete`.
-            ReqState::Body if self.resp == RespState::Sent => {
-                if self.decoder.is_read() && self.persistence().is_keep_alive() {
+        match (&self.state, self.resp) {
+            (_, ResponsePhase::Streaming { .. }) => Progress::WritingBody,
+            (RequestPhase::Preface | RequestPhase::Head, _) => {
+                if self.buf.from(self.buf.pin()).is_empty() {
+                    Progress::Idle
+                } else {
+                    Progress::Head
+                }
+            }
+            (RequestPhase::Active(_), ResponsePhase::Sent) => {
+                if self.persistence().is_keep_alive() {
                     Progress::Idle
                 } else {
                     Progress::Closed
                 }
             }
-            ReqState::Body if !self.decoder.is_read() => Progress::Body,
-            ReqState::Body => Progress::AwaitingResponse,
-            ReqState::Complete if self.resp != RespState::Sent => Progress::AwaitingResponse,
-            ReqState::Complete if self.persistence().is_keep_alive() => Progress::Idle,
-            ReqState::Complete => Progress::Closed,
-            // One error response is still expected.
-            ReqState::Failed if self.resp == RespState::Idle => Progress::AwaitingResponse,
-            ReqState::Upgraded => Progress::Upgraded,
-            ReqState::Failed | ReqState::Closed => Progress::Closed,
+            (RequestPhase::Active(exchange), _) if !exchange.read() => Progress::Body,
+            (RequestPhase::Active(_) | RequestPhase::Failed { .. }, _) => {
+                Progress::AwaitingResponse
+            }
+            (RequestPhase::Upgraded(..), _) => Progress::Upgraded,
+            (RequestPhase::Closed(_), _) => Progress::Closed,
         }
     }
 
@@ -1053,16 +1095,10 @@ impl ServerConn {
         self.buf.pin_at_pos();
         self.scanner.reset();
         self.trailers.reset();
-        self.decoder = Decoder::new();
-        self.info = RequestInfo::EMPTY;
-        self.state = ReqState::Head;
-        self.resp = RespState::Idle;
-        self.persistence = Persistence::KeepAlive;
+        self.state = RequestPhase::Preface;
+        self.resp = ResponsePhase::Idle;
         self.allow_keep_alive = true;
-        self.continue_sent = false;
-        self.body_seen = false;
         self.requests_served = 0;
-        self.preface_undecided = true;
     }
 
     /// Gives the input buffer's storage back (for a pool), wiped first when
@@ -1105,7 +1141,9 @@ impl ServerConn {
     /// Release idle storage if the input allocation exceeds `retained_bytes`.
     /// Buffered requests are kept regardless of their size.
     pub fn shrink_idle_above(&mut self, retained_bytes: usize) -> bool {
-        if self.progress() != Progress::Idle || self.state != ReqState::Head {
+        if self.progress() != Progress::Idle
+            || !matches!(self.state, RequestPhase::Head | RequestPhase::Preface)
+        {
             return false;
         }
         if self.buf.storage_capacity() <= retained_bytes {
@@ -1184,12 +1222,56 @@ impl ServerConn {
     /// The method a response answers: the request's, or for a failed head
     /// `HEAD` when its request line says so and `GET` otherwise.
     fn answer_method(&self) -> Method {
-        if self.state != ReqState::Failed {
-            self.info.method
-        } else if self.request_line_is_head() {
-            Method::Head
+        match &self.state {
+            RequestPhase::Active(exchange) => exchange.info.method,
+            RequestPhase::Upgraded(info, _) => info.method,
+            RequestPhase::Failed {
+                request_line_is_head: true,
+            } => Method::Head,
+            _ => Method::Get,
+        }
+    }
+
+    fn response_version(&self) -> Result<Version, HttpError> {
+        match (&self.state, self.resp) {
+            (RequestPhase::Active(exchange), ResponsePhase::Idle) => Ok(exchange.info.version),
+            (RequestPhase::Failed { .. }, ResponsePhase::Idle) => Ok(Version::Http11),
+            (RequestPhase::Head | RequestPhase::Preface, _) => {
+                Err(HttpError::InvalidState("no request to respond to"))
+            }
+            (RequestPhase::Upgraded(..) | RequestPhase::Closed(_), _) => Err(
+                HttpError::InvalidState("the connection is closed or upgraded"),
+            ),
+            _ => Err(HttpError::InvalidState("a response was already started")),
+        }
+    }
+
+    fn response_persistence(
+        &self,
+        kind: ResponseKind,
+        upgrade: Option<&[u8]>,
+        close: bool,
+    ) -> Result<Persistence, HttpError> {
+        if let ResponseKind::HandOff(transition) = kind {
+            let complete = matches!(&self.state, RequestPhase::Active(exchange)
+                if exchange.read() && (exchange.info.upgrade || exchange.info.method == Method::Connect));
+            if !complete || (transition == HandOff::Upgrade && upgrade.is_none()) {
+                return Err(HttpError::InvalidState(
+                    "101 (or 2xx to CONNECT) must answer a complete upgrade request; build it with Response::switching_protocols",
+                ));
+            }
+            if transition == HandOff::Upgrade
+                && !upgrade.is_some_and(|p| self.request().is_some_and(|r| r.offers(p)))
+            {
+                return Err(HttpError::UpgradeNotOffered);
+            }
+            Ok(Persistence::HandOff(transition))
+        } else if close {
+            Ok(self.persistence().restrict(CloseReason::Connection))
+        } else if matches!(&self.state, RequestPhase::Active(exchange) if !exchange.read()) {
+            Ok(self.persistence().restrict(CloseReason::UnreadBody))
         } else {
-            Method::Get
+            Ok(self.persistence())
         }
     }
 
@@ -1208,19 +1290,7 @@ impl ServerConn {
         // Builder errors (a Response) or field errors (a borrowed head)
         // come first, as when a Response is written.
         let has_date = spec.check()?;
-        let failed = self.state == ReqState::Failed;
-        match self.state {
-            ReqState::Body | ReqState::Complete | ReqState::Failed => {}
-            ReqState::Head => return Err(HttpError::InvalidState("no request to respond to")),
-            ReqState::Upgraded | ReqState::Closed => {
-                return Err(HttpError::InvalidState(
-                    "the connection is closed or upgraded",
-                ));
-            }
-        }
-        if self.resp != RespState::Idle {
-            return Err(HttpError::InvalidState("a response was already started"));
-        }
+        let version = self.response_version()?;
         let (status, body, upgrade) = (spec.status(), spec.body(), spec.upgrade());
         if !(100..=599).contains(&status) || ((100..200).contains(&status) && status != 101) {
             return Err(HttpError::InvalidStatus);
@@ -1230,43 +1300,12 @@ impl ServerConn {
                 "an upgrade protocol needs status 101",
             ));
         }
-        // An answer to `HEAD` carries no content (RFC 9110 section 9.3.2);
-        // after a failed head, anything else, or no request line yet, is a
-        // `GET`.
-        let method = self.answer_method();
-        let version = if failed {
-            Version::Http11
-        } else {
-            self.info.version
-        };
-        let kind = response_kind(method, status);
+        let kind = response_kind(self.answer_method(), status);
         let send_framing = matches!(kind, ResponseKind::Body | ResponseKind::Head);
         if !send_framing && !matches!(body, OutgoingBody::Empty | OutgoingBody::Full(0)) {
             return Err(HttpError::BodyNotAllowed);
         }
-        let mut persistence = if let ResponseKind::HandOff(transition) = kind {
-            let complete_upgrade =
-                self.body_read() && (self.info.upgrade || method == Method::Connect);
-            if !complete_upgrade || (transition == HandOff::Upgrade && upgrade.is_none()) || failed
-            {
-                return Err(HttpError::InvalidState(
-                    "101 (or 2xx to CONNECT) must answer a complete upgrade request; \
-                     build it with Response::switching_protocols",
-                ));
-            }
-            // RFC 9110 section 7.8: never switch to a protocol the client
-            // did not offer.
-            if transition == HandOff::Upgrade && !upgrade.is_some_and(|p| self.view().offers(p)) {
-                return Err(HttpError::UpgradeNotOffered);
-            }
-            Persistence::HandOff(transition)
-        } else if spec.close() {
-            self.persistence().restrict(CloseReason::Connection)
-        } else if !self.body_read() {
-            self.persistence().restrict(CloseReason::UnreadBody)
-        } else {
-            self.persistence()
-        };
+        let mut persistence = self.response_persistence(kind, upgrade, spec.close())?;
         let encoder = match body {
             OutgoingBody::Empty => Encoder::Length(BodyLength::new(0)),
             OutgoingBody::Full(n) | OutgoingBody::Length(n) => Encoder::Length(BodyLength::new(n)),
@@ -1310,36 +1349,32 @@ impl ServerConn {
         spec.write_fields(out);
         out.put(b"\r\n");
 
-        self.persistence = persistence;
-        if let BodyPlan::Stream(token) = plan {
-            self.resp = RespState::Streaming(token, encoder);
-        } else {
-            self.resp = RespState::Sent;
-            self.requests_served += 1;
+        match &mut self.state {
+            RequestPhase::Active(exchange) => {
+                if let Some(transition) = persistence.hand_off() {
+                    self.state = RequestPhase::Upgraded(exchange.info, transition);
+                } else {
+                    exchange.persistence = persistence;
+                }
+            }
+            RequestPhase::Failed { .. } => self.state = RequestPhase::Closed(persistence),
+            _ => unreachable!("response_version checked the phase"),
         }
-        if persistence.hand_off().is_some() {
-            self.state = ReqState::Upgraded;
-        } else if failed {
-            self.state = ReqState::Closed;
+        if let BodyPlan::Stream(token) = plan {
+            self.resp = ResponsePhase::Streaming { token, encoder };
+        } else {
+            self.resp = ResponsePhase::Sent;
+            self.requests_served += 1;
         }
         Ok(plan)
     }
 
-    /// Whether the request being read or answered has a `HEAD` request
-    /// line, including one whose head was not accepted (a failed head leaves
-    /// `RequestInfo::EMPTY`, but the scanner still has its start line).
-    pub(crate) fn request_line_is_head(&self) -> bool {
-        self.info.method == Method::Head
-            || self
-                .scanner
-                .start_line()
-                .get(self.buf.from(self.buf.pin()))
-                .starts_with(b"HEAD ")
-    }
-
     fn encoder(&mut self, token: BodyToken) -> Result<&mut Encoder, HttpError> {
         match &mut self.resp {
-            RespState::Streaming(active, encoder) if *active == token => Ok(encoder),
+            ResponsePhase::Streaming {
+                token: active,
+                encoder,
+            } if *active == token => Ok(encoder),
             _ => Err(HttpError::InvalidState(
                 "no matching streamed response in progress",
             )),
@@ -1380,21 +1415,22 @@ impl ServerConn {
     /// # Ok::<(), straumr_http_core::HttpError>(())
     /// ```
     pub fn send_continue(&mut self, out: &mut Vec<u8>) -> Result<(), HttpError> {
-        if !matches!(self.state, ReqState::Body | ReqState::Complete) {
+        let RequestPhase::Active(exchange) = &mut self.state else {
             return Err(HttpError::InvalidState(
                 "100 Continue needs a request whose body is still to come",
             ));
-        }
-        if self.state == ReqState::Complete
-            || self.decoder.is_read()
-            || self.body_seen
-            || self.resp != RespState::Idle
-            || self.info.version != Version::Http11
-            || self.continue_sent
+        };
+        let BodyRead::Reading { decoder, interim } = &mut exchange.body else {
+            return Err(HttpError::InterimNotAllowed);
+        };
+        if decoder.is_read()
+            || *interim != ContinueState::Available
+            || self.resp != ResponsePhase::Idle
+            || exchange.info.version != Version::Http11
         {
             return Err(HttpError::InterimNotAllowed);
         }
-        self.continue_sent = true;
+        *interim = ContinueState::Sent;
         out.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
         Ok(())
     }
@@ -1520,7 +1556,7 @@ impl ServerConn {
                 encoder.finish(out)?;
             }
         }
-        self.resp = RespState::Sent;
+        self.resp = ResponsePhase::Sent;
         self.requests_served += 1;
         Ok(())
     }
@@ -1746,7 +1782,7 @@ mod tests {
             let mut conn = ServerConn::new();
             conn.set_report_trailers(true);
             let _taken = conn.feed(wire);
-            while !conn.body_read() {
+            while !matches!(&conn.state, RequestPhase::Active(exchange) if exchange.read()) {
                 let _ = conn.poll().unwrap();
             }
             let mut out = Vec::new();
@@ -2036,6 +2072,28 @@ mod tests {
         );
         let _taken = conn.feed(msg.as_bytes());
         assert_eq!(events(conn), vec!["req /", "end"]);
+    }
+
+    #[test]
+    fn test_rewritten_upgrade_requires_both_fields_and_can_be_retried() {
+        let mut conn = ServerConn::new();
+        upgrade_request(&mut conn, "x");
+        let mut out = Vec::new();
+        for name in ["connection", "upgrade"] {
+            let response = Response::switching_protocols("x").without_header(name);
+            assert!(matches!(
+                conn.respond(&response, &mut out),
+                Err(HttpError::InvalidState(_))
+            ));
+            assert!(!conn.is_upgraded());
+            assert!(out.is_empty());
+        }
+        let response = Response::new(204)
+            .header("Date", "old")
+            .without_header("date");
+        conn.respond_dated(&response, Some(b"replacement"), &mut out)
+            .unwrap();
+        assert_eq!(out, b"HTTP/1.1 204 No Content\r\ndate: replacement\r\n\r\n");
     }
 
     #[test]

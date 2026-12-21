@@ -1,11 +1,11 @@
 //! Adapter for HTTP layers that expose individual fields instead of a raw
 //! buffer. Build the validated spans directly as we copy the components.
 
-use super::scanner::{Field, Span};
+use super::scanner::Span;
+use crate::headers::FieldBlock;
 use crate::{HttpError, Limits, ParsedRequest, fields::validate_field, grammar::is_token};
 #[cfg(feature = "client")]
 use crate::{Method, ParsedResponse};
-use alloc::vec::Vec;
 
 /// Scratch storage for interpreting HTTP/1.1 heads supplied as parts.
 /// Field values must already have surrounding HTTP whitespace removed.
@@ -13,8 +13,7 @@ use alloc::vec::Vec;
 /// Use a parsed head directly when one is available.
 #[derive(Default)]
 pub struct HeadBuffer {
-    bytes: Vec<u8>,
-    fields: Vec<Field>,
+    block: FieldBlock,
 }
 
 impl HeadBuffer {
@@ -40,9 +39,9 @@ impl HeadBuffer {
             max_bytes,
         )?;
         ParsedRequest::interpret(
-            &self.bytes,
+            &self.block.bytes,
             start,
-            &self.fields,
+            &self.block.fields,
             &Limits::new().with_max_body(u64::MAX),
         )
     }
@@ -64,9 +63,9 @@ impl HeadBuffer {
         let line = format!("HTTP/1.1 {status} ");
         let start = self.build(&[line.as_bytes()], headers, max_bytes)?;
         ParsedResponse::interpret(
-            &self.bytes,
+            &self.block.bytes,
             start,
-            &self.fields,
+            &self.block.fields,
             &Limits::new().with_max_body(u64::MAX),
             method,
         )
@@ -78,34 +77,25 @@ impl HeadBuffer {
         headers: impl IntoIterator<Item = (&'h str, &'h [u8])>,
         max_bytes: usize,
     ) -> Result<Span, HttpError> {
-        self.bytes.clear();
-        self.fields.clear();
+        self.block.clear();
         // Keep all offsets representable, including the terminating CRLF.
         let limit = max_bytes.min(2 * crate::limits::HARD_CAP);
-        let mut append = |part: &[u8]| {
-            let start = self.bytes.len();
-            if part.len() > limit - start {
+        for part in line {
+            if part.len() > limit - self.block.bytes.len() {
                 return Err(HttpError::HeadersTooLarge);
             }
-            self.bytes.extend_from_slice(part);
-            Ok(Span::new(start, self.bytes.len()))
-        };
-        for part in line {
-            append(part)?;
+            self.block.bytes.extend_from_slice(part);
         }
-        let end = append(b"\r\n")?;
+        let end = self.block.bytes.len();
+        if limit - end < 4 {
+            return Err(HttpError::HeadersTooLarge);
+        }
+        self.block.bytes.extend_from_slice(b"\r\n");
         for (name, value) in headers {
             validate_field(name, value)?;
-            let name = append(name.as_bytes())?;
-            append(b": ")?;
-            let value = append(value)?;
-            append(b"\r\n")?;
-            self.fields.push(Field { name, value });
+            self.block.push(name, value, limit - 2)?;
         }
-        append(b"\r\n")?;
-        Ok(Span {
-            start: 0,
-            end: end.start,
-        })
+        self.block.bytes.extend_from_slice(b"\r\n");
+        Ok(Span::new(0, end))
     }
 }

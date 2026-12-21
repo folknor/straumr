@@ -9,7 +9,7 @@
 
 use core::fmt;
 
-use crate::{fields::is_credential, headers::serialized_fields};
+use crate::fields::is_credential;
 
 /// A request target as `Debug` shows it: the path, and the query as its
 /// length only, since a query often carries a token or a signature.
@@ -55,21 +55,6 @@ impl fmt::Debug for FieldName<'_> {
             Ok(s) => fmt::Debug::fmt(s, f),
             Err(_) => fmt::Debug::fmt(self.0, f),
         }
-    }
-}
-
-/// Serialized `name: value\r\n` lines (an outgoing message's fields) shown
-/// as a list of `(name, value)` pairs with credential values redacted.
-pub(crate) struct SerializedFields<'a>(pub(crate) &'a [u8]);
-
-impl fmt::Debug for SerializedFields<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list()
-            .entries(
-                serialized_fields(self.0)
-                    .map(|(name, value)| (FieldName(name), FieldValue { name, value })),
-            )
-            .finish()
     }
 }
 
@@ -138,11 +123,16 @@ mod tests {
     }
 
     #[test]
-    fn test_serialized_fields_debug_redacts_and_keeps_order() {
-        let shown = format!(
-            "{:?}",
-            SerializedFields(b"set-cookie: a=1\r\nx-id: 7\r\nauthorization: Basic eDp5\r\n")
-        );
+    fn test_field_block_debug_redacts_and_keeps_order() {
+        let mut block = crate::headers::FieldBlock::default();
+        for (name, value) in [
+            ("set-cookie", "a=1"),
+            ("x-id", "7"),
+            ("authorization", "Basic eDp5"),
+        ] {
+            block.push(name, value.as_bytes(), usize::MAX).unwrap();
+        }
+        let shown = format!("{block:?}");
         assert_eq!(
             shown,
             "[(\"set-cookie\", <redacted 3 bytes>), (\"x-id\", \"7\"), (\"authorization\", <redacted 10 bytes>)]"

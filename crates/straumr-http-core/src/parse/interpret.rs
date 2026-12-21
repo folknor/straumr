@@ -211,26 +211,6 @@ pub(crate) struct RequestInfo {
     pub(crate) origin: Span,
 }
 
-impl RequestInfo {
-    pub(crate) const EMPTY: Self = Self {
-        method: Method::Get,
-        start_line: Span { start: 0, end: 0 },
-        method_span: Span { start: 0, end: 0 },
-        target: Span { start: 0, end: 0 },
-        target_form: TargetForm::Origin,
-        version: Version::Http11,
-        framing: BodyFraming::None,
-        content_length: None,
-        persistence: Persistence::KeepAlive,
-        upgrade: false,
-        expect_continue: false,
-        unknown_expectation: false,
-        host: None,
-        authority: None,
-        origin: Span { start: 0, end: 0 },
-    };
-}
-
 /// Validates a request target against the forms its method allows.
 pub(crate) fn check_target(method: Method, target: &[u8]) -> Result<(), HttpError> {
     let ok = match target.first() {
@@ -382,19 +362,6 @@ pub(crate) struct ResponseInfo {
     pub(crate) framing: BodyFraming,
     pub(super) content_length: Option<u64>,
     pub(crate) persistence: Persistence,
-}
-
-#[cfg(feature = "client")]
-impl ResponseInfo {
-    pub(crate) const EMPTY: Self = Self {
-        status: 0,
-        start_line: Span { start: 0, end: 0 },
-        reason: Span { start: 0, end: 0 },
-        version: Version::Http11,
-        framing: BodyFraming::None,
-        content_length: None,
-        persistence: Persistence::KeepAlive,
-    };
 }
 
 #[cfg(feature = "client")]

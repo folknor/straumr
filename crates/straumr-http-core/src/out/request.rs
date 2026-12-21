@@ -5,7 +5,7 @@
 //! request can be built in one chained expression; the problem surfaces as
 //! an error when the connection writes it.
 
-use alloc::{borrow::Cow, string::String, vec::Vec};
+use alloc::{borrow::Cow, string::String};
 use core::fmt;
 
 use super::{OutBody, body_debug};
@@ -14,9 +14,9 @@ use crate::{
     fields::{check_request_field, check_upgrade_protocol},
     forward::ForwardPolicy,
     grammar::is_token,
+    headers::FieldBlock,
     parse::interpret::check_target,
-    redact::{SerializedFields, Target},
-    wire::write_field,
+    redact::Target,
 };
 
 /// A request for a [`ClientConn`](crate::ClientConn) to send.
@@ -42,7 +42,7 @@ pub struct Request {
     method: Cow<'static, str>,
     pub(crate) method_kind: Method,
     target: String,
-    fields: Vec<u8>,
+    fields: FieldBlock,
     pub(crate) body: OutBody,
     pub(crate) close: bool,
     pub(crate) upgrade: bool,
@@ -79,7 +79,7 @@ impl Request {
             },
             method_kind,
             target: target.into(),
-            fields: Vec::new(),
+            fields: FieldBlock::default(),
             body: OutBody::Full(Cow::Borrowed(&[])),
             close: false,
             upgrade: false,
@@ -270,7 +270,7 @@ impl Request {
             match check_request_field(name, value, self.has_host) {
                 Err(e) => self.error = Some(e),
                 Ok(host) => {
-                    write_field(&mut self.fields, name, value);
+                    self.error = self.fields.push(name, value, usize::MAX).err();
                     self.has_host |= host;
                 }
             }
@@ -365,7 +365,10 @@ impl Request {
     pub fn expect_continue(mut self) -> Self {
         if self.error.is_none() && !self.expect_continue {
             self.expect_continue = true;
-            self.fields.extend_from_slice(b"expect: 100-continue\r\n");
+            self.error = self
+                .fields
+                .push("expect", b"100-continue", usize::MAX)
+                .err();
         }
         self
     }
@@ -401,10 +404,7 @@ impl Request {
                 self.error = Some(e);
             } else {
                 self.upgrade = true;
-                self.fields
-                    .extend_from_slice(b"connection: upgrade\r\nupgrade: ");
-                self.fields.extend_from_slice(protocol.as_bytes());
-                self.fields.extend_from_slice(b"\r\n");
+                self.error = self.fields.push_upgrade(protocol).err();
             }
         }
         self
@@ -459,14 +459,20 @@ impl Request {
     /// ```
     #[must_use]
     pub fn header_value(&self, name: &str) -> Option<&[u8]> {
-        HeaderValues::outgoing(&self.fields, name).next()
+        self.fields.get(name)
+    }
+
+    /// All values of this field, in insertion order, without comma joining.
+    #[must_use]
+    pub fn header_all<'a, 'n>(&'a self, name: &'n str) -> HeaderValues<'a, 'n> {
+        self.fields.all(name)
     }
 
     /// Elements of a list field across all lines added to the builder.
     /// See [`crate::grammar::list_elements`] for quoting and whitespace.
     #[must_use]
     pub fn header_list<'a, 'n>(&'a self, name: &'n str) -> ListElements<'a, 'n> {
-        HeaderValues::outgoing(&self.fields, name).elements()
+        self.fields.list(name)
     }
 
     pub(crate) fn error(&self) -> Option<HttpError> {
@@ -474,7 +480,7 @@ impl Request {
     }
 
     pub(crate) fn fields(&self) -> &[u8] {
-        &self.fields
+        &self.fields.bytes
     }
 }
 
@@ -485,7 +491,7 @@ impl fmt::Debug for Request {
         f.debug_struct("Request")
             .field("method", &self.method)
             .field("target", &Target(&self.target))
-            .field("fields", &SerializedFields(&self.fields))
+            .field("fields", &self.fields)
             .field("body", &body_debug(&self.body))
             .field("error", &self.error)
             .finish()

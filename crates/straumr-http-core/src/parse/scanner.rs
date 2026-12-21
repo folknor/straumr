@@ -51,11 +51,11 @@ impl Span {
     #[inline]
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "offsets are bounded by the buffer capacity"
+        reason = "parser and builder check the offset bounds"
     )]
     pub(crate) fn new(start: usize, end: usize) -> Self {
-        // Offsets are bounded by the buffer capacity, which `Limits` keeps
-        // far below `u32::MAX`.
+        // Parser limits bound incoming heads. FieldBlock checks outgoing offsets
+        // against u32::MAX before appending each field.
         Self {
             start: start as u32,
             end: end as u32,
