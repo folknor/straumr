@@ -122,7 +122,12 @@ SHA-256 preferred over MD5, `qop=auth` only) its nonce is kept with the login
 and answers later tunnels and forwarded requests directly, counting `nc` up.
 A stale nonce is renewed once. A forwarded request that meets the first
 Digest challenge fails with `ProxyAuthenticationRequired`, and the next one
-answers it, since retries are the application's. On an `http` or SOCKS proxy
+answers it, since retries are the application's. A login Basic cannot carry
+(a `:` in the user, a control byte) is not sent first; it waits for the
+challenge, and fails there only if Basic is what the proxy asks for. A SOCKS
+login is checked when the proxy is named: SOCKS 4 takes a user with no NUL
+and no password, SOCKS 5 a user and password of at most 255 bytes, the user
+not empty. On an `http` or SOCKS proxy
 Basic and the SOCKS login cross the network in the clear. Credentials go to
 the proxy only, never into the tunnel or to the origin, and no Debug output or
 error holds them.

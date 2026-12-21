@@ -149,7 +149,7 @@ fn requests() {
     };
     let v4 = [0, 90, 0, 0, 0, 0, 0, 0];
     assert_eq!(
-        bytes("socks4://u:ignored@p", "http://10.1.2.3/", &v4),
+        bytes("socks4://u@p", "http://10.1.2.3/", &v4),
         [&[4, 1, 0, 80, 10, 1, 2, 3][..], b"u\0"].concat()
     );
     assert_eq!(
@@ -186,16 +186,42 @@ fn unusable_combinations_fail_before_any_byte() {
         ("socks5://p", "http://name.x/"),
         ("socks4://p", "http://name.x/"),
         ("socks4a://p", "http://[2001:db8::1]/"),
-        ("socks4a://a%00b@p", "http://o.x/"),
-        ("http://a%3Ab:c@p", "http://o.x/"),
-        ("http://a%0Ab:c@p", "http://o.x/"),
     ] {
         let (p, t) = (Proxy::parse(proxy).unwrap(), Target::parse(url).unwrap());
         assert!(Handshake::new(&p, &t).is_err(), "{proxy} {url}");
     }
-    let long = format!("socks5h://{}:x@p", "u".repeat(256));
-    let target = Target::parse("http://o.x/").unwrap();
-    assert!(Handshake::new(&Proxy::parse(&long).unwrap(), &target).is_err());
+    // A login SOCKS cannot carry is refused when the proxy is named.
+    for proxy in [
+        "socks4a://a%00b@p",
+        "socks4://u:secret@p",
+        format!("socks5h://{}:x@p", "u".repeat(256)).as_str(),
+    ] {
+        assert!(Proxy::parse(proxy).is_err(), "{proxy}");
+    }
+}
+#[test]
+fn a_login_basic_cannot_carry_waits_for_the_challenge() {
+    let digest = "HTTP/1.1 407 No\r\nContent-Length: 0\r\n\
+        Proxy-Authenticate: Digest realm=\"r\", nonce=\"n\", qop=\"auth\"\r\n\
+        Proxy-Authenticate: Basic realm=\"r\"\r\n\r\n";
+    let basic =
+        "HTTP/1.1 407 No\r\nContent-Length: 0\r\nProxy-Authenticate: Basic realm=\"r\"\r\n\r\n";
+    for proxy in ["http://a%3Ab:c@p", "http://a%0Ab:c@p"] {
+        let (result, io) = run(proxy, digest);
+        let sent = io.sent();
+        let first = sent.split("\r\n\r\n").next().unwrap();
+        assert!(!first.contains("Proxy-Authorization"), "{proxy}");
+        // The proxy offered Digest, which can carry it.
+        assert!(
+            sent.contains("Proxy-Authorization: Digest "),
+            "{proxy} {result:?}"
+        );
+        // Basic alone cannot.
+        assert!(
+            matches!(run(proxy, basic).0, Err(Error::Invalid(_))),
+            "{proxy}"
+        );
+    }
 }
 #[test]
 fn refusals() {

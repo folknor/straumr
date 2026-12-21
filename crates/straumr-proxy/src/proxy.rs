@@ -79,6 +79,37 @@ impl Credentials {
         }
     }
 }
+impl Credentials {
+    /// Whether the wire format `scheme` fixes can carry this login. SOCKS
+    /// fixes it when the proxy is named, so a bad login is refused before any
+    /// dial. HTTP does not: the proxy's challenge picks Basic, Digest or a
+    /// Windows scheme, each with its own limits, so an HTTP login is checked
+    /// by the scheme that is chosen, when it is chosen.
+    fn check(&self, scheme: Scheme) -> Result<()> {
+        match scheme {
+            Scheme::Http | Scheme::Https => Ok(()),
+            // SOCKS 4 carries a NUL-terminated user and no password, so a
+            // configured password would never be sent.
+            Scheme::Socks4 | Scheme::Socks4a if self.user.contains(&0) => {
+                Err(Error::Invalid("SOCKS credentials"))
+            }
+            Scheme::Socks4 | Scheme::Socks4a if !self.password.is_empty() => {
+                Err(Error::Unsupported("a password for a SOCKS 4 proxy"))
+            }
+            Scheme::Socks4 | Scheme::Socks4a => Ok(()),
+            // RFC 1929 gives each field one length octet. It asks for a
+            // password of at least one byte, but curl sends an empty one for
+            // `socks5h://user@host` and servers take it, so that is allowed.
+            Scheme::Socks5 | Scheme::Socks5h => {
+                if (1..=255).contains(&self.user.len()) && self.password.len() <= 255 {
+                    Ok(())
+                } else {
+                    Err(Error::Invalid("SOCKS credentials"))
+                }
+            }
+        }
+    }
+}
 impl fmt::Debug for Credentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Credentials(***)")
@@ -146,13 +177,16 @@ impl Proxy {
         if let Some(login) = login.filter(|s| !s.is_empty()) {
             let (user, password) = login.split_once(':').unwrap_or((login, ""));
             let decode = |s: &str| -> Vec<u8> { percent_encoding::percent_decode_str(s).collect() };
-            proxy.credentials = Some(Credentials::new(decode(user), decode(password)));
+            proxy = proxy.with_credentials(Credentials::new(decode(user), decode(password)))?;
         }
         Ok(proxy)
     }
-    pub fn with_credentials(mut self, credentials: Credentials) -> Self {
+    /// Refuses a login the proxy's SOCKS version cannot carry. An HTTP login
+    /// is checked when the proxy's challenge picks how it is sent.
+    pub fn with_credentials(mut self, credentials: Credentials) -> Result<Self> {
+        credentials.check(self.scheme)?;
         self.credentials = Some(credentials);
-        self
+        Ok(self)
     }
     /// A header for the CONNECT request. It is never sent into the tunnel.
     /// A `Proxy-Authorization` given here replaces Basic credentials.
@@ -213,6 +247,11 @@ impl Proxy {
                 .map_err(|_| Error::Invalid("Basic credentials"))?;
         value.set_sensitive(true);
         Ok(Some(value))
+    }
+    /// Basic to send before any challenge. A login Basic cannot express is
+    /// held back, since the challenge may still offer Digest or NTLM.
+    pub(crate) fn preemptive_basic(&self) -> Option<http::HeaderValue> {
+        self.basic_authorization().ok().flatten()
     }
 }
 impl FromStr for Proxy {
@@ -433,6 +472,37 @@ mod tests {
         assert!(!format!("{basic:?}").contains("QWxh"));
         let colon = Proxy::parse("http://a%3Ab:c@p").unwrap();
         assert!(colon.basic_authorization().is_err());
+        assert!(colon.preemptive_basic().is_none());
+    }
+    #[test]
+    fn socks_logins_are_checked_when_named() {
+        for bad in [
+            "socks4://u:p@h",
+            "socks4a://u%00x@h",
+            "socks5://:p@h",
+            format!("socks5h://{}@h", "u".repeat(256)).as_str(),
+            format!("socks5://u:{}@h", "p".repeat(256)).as_str(),
+        ] {
+            assert!(Proxy::parse(bad).is_err(), "{bad:?}");
+        }
+        for good in [
+            "socks4://u@h",
+            "socks4a://u:@h",
+            "socks5h://u@h",
+            format!("socks5://{}:{}@h", "u".repeat(255), "p".repeat(255)).as_str(),
+            // Basic cannot carry it, but Digest or NTLM may be offered.
+            "http://a%3Ab%01:c@h",
+        ] {
+            assert!(Proxy::parse(good).is_ok(), "{good:?}");
+        }
+        let socks4 = Proxy::new(Scheme::Socks4, "h", 1080).unwrap();
+        assert!(
+            socks4
+                .clone()
+                .with_credentials(Credentials::new("u", "p"))
+                .is_err()
+        );
+        assert!(socks4.with_credentials(Credentials::new("u", "")).is_ok());
     }
     #[test]
     fn scripts_see_no_secrets() {

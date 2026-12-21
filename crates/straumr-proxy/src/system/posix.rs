@@ -83,10 +83,15 @@ fn gsettings(values: &Values, schema: &str, origin: Origin) -> Option<SystemSett
             {
                 let user = text(&http, "authentication-user");
                 let password = text(&http, "authentication-password");
-                s.http = Some(proxy.with_credentials(crate::Credentials::new(
+                // A login the endpoint cannot carry makes the entry unusable,
+                // as an endpoint Proxy::parse refuses is.
+                match proxy.with_credentials(crate::Credentials::new(
                     user.as_bytes(),
                     password.as_bytes(),
-                )));
+                )) {
+                    Ok(proxy) => s.http = Some(proxy),
+                    Err(_) => s.unreadable = true,
+                }
             }
             let ignored = strings(raw(schema, "ignore-hosts"));
             s.bypass = Bypass::from_entries(
@@ -328,6 +333,21 @@ org.gnome.system.proxy.socks port 0
         assert!(s.socks.is_none());
         assert!(direct(&s, "http://a.internal/") && direct(&s, "http://10.9.9.9/"));
         assert!(!direct(&s, "http://a.x/"));
+
+        // A password the endpoint cannot carry is not dropped: the entry
+        // is unusable, and an HTTP target is refused rather than sent direct.
+        let s = gnome(
+            "org.gnome.system.proxy mode 'manual'
+org.gnome.system.proxy.http host 'socks4://proxy.corp'
+org.gnome.system.proxy.http port 1080
+org.gnome.system.proxy.http use-authentication true
+org.gnome.system.proxy.http authentication-user 'alice'
+org.gnome.system.proxy.http authentication-password 's3cret'
+",
+        )
+        .unwrap();
+        assert!(s.http.is_none() && s.unreadable);
+        assert!(s.manual(&Target::parse("http://a.x/").unwrap()).is_err());
 
         let s = gnome("org.gnome.system.proxy mode 'auto'").unwrap();
         assert!(s.auto_detect);

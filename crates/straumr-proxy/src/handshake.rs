@@ -53,11 +53,13 @@ impl Limits {
     pub fn new(head_bytes: usize, total_bytes: usize, login_requests: usize) -> Result<Self> {
         let total = NonZeroUsize::new(total_bytes).ok_or(Error::Invalid("proxy total limit"))?;
         let legs = NonZeroUsize::new(login_requests).ok_or(Error::Invalid("proxy login limit"))?;
+        // The wire-byte cap already bounds how many fields fit in a head.
+        // Keep the parser’s independent field-count ceiling.
         let response = HttpLimits::new()
             .try_with_max_start_line(head_bytes)
             .and_then(|limits| limits.try_with_max_header_bytes(head_bytes))
             .and_then(|limits| limits.try_with_max_field_line(head_bytes))
-            .and_then(|limits| limits.try_with_max_headers(head_bytes.min(65_536)))
+            .and_then(|limits| limits.try_with_max_headers(65_536))
             .map_err(|_| Error::Invalid("proxy head limit"))?
             .with_max_body(total.get() as u64);
         Ok(Self {
@@ -174,8 +176,9 @@ impl Handshake {
             Scheme::Http | Scheme::Https => {
                 // With a login provider Basic waits until the proxy offers
                 // nothing better, so the password is not sent for nothing.
-                let basic = if this.provider.is_none() {
-                    proxy.basic_authorization()?
+                // A login Basic cannot carry waits for the challenge too.
+                let basic = if this.provider.is_none() && !this.own_authorization() {
+                    proxy.preemptive_basic()
                 } else {
                     None
                 };
@@ -189,11 +192,6 @@ impl Handshake {
             Scheme::Socks5 | Scheme::Socks5h => {
                 if proxy.scheme == Scheme::Socks5 && ip(&this.host).is_none() {
                     return Err(Error::Invalid("unresolved target for a socks5 proxy"));
-                }
-                if let Some(c) = &proxy.credentials
-                    && (!(1..=255).contains(&c.user.len()) || c.password.len() > 255)
-                {
-                    return Err(Error::Invalid("SOCKS credentials"));
                 }
                 this.out = match proxy.credentials {
                     Some(_) => vec![5, 2, 0, 2],
@@ -425,10 +423,10 @@ impl Handshake {
             digest
         } else if self.disclosed {
             return Err(Error::AuthenticationRejected);
-        } else if let Some(basic) = self.proxy.basic_authorization()?
-            && fields
-                .all("proxy-authenticate")
-                .any(crate::digest::offers_basic)
+        } else if fields
+            .all("proxy-authenticate")
+            .any(crate::digest::offers_basic)
+            && let Some(basic) = self.proxy.basic_authorization()?
         {
             basic.as_bytes().to_vec()
         } else {
@@ -549,10 +547,8 @@ impl Handshake {
             (None, _) => return Err(Error::Invalid("unresolved target for a socks4 proxy")),
             _ => return Err(Error::Unsupported("an IPv6 target through SOCKS 4")),
         };
+        // Proxy::with_credentials refused a NUL in the user and a password.
         if let Some(c) = &self.proxy.credentials {
-            if c.user.contains(&0) {
-                return Err(Error::Invalid("SOCKS credentials"));
-            }
             out.extend_from_slice(&c.user);
         }
         out.push(0);
@@ -613,15 +609,15 @@ impl Handshake {
             State::Method => match (code, &self.proxy.credentials) {
                 (0, _) => self.socks5_request(),
                 (2, Some(c)) => {
+                    // Proxy::with_credentials bounds both to 255 bytes.
+                    let len = |field: &[u8]| {
+                        u8::try_from(field.len())
+                            .expect("SOCKS 5 login fields are at most 255 bytes")
+                    };
                     self.out = [
-                        &[
-                            1,
-                            u8::try_from(c.user.len())
-                                .map_err(|_| Error::Protocol("SOCKS usernames exceed 255 bytes"))?,
-                        ],
+                        &[1, len(&c.user)],
                         c.user.as_slice(),
-                        &[u8::try_from(c.password.len())
-                            .map_err(|_| Error::Protocol("SOCKS passwords exceed 255 bytes"))?],
+                        &[len(&c.password)],
                         &c.password,
                     ]
                     .concat();

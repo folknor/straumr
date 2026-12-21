@@ -373,7 +373,7 @@ impl ProxyConnector {
                                         .zip(proxy.credentials.clone());
                                     let basic = match digest {
                                         Some(_) => None,
-                                        None => proxy.basic_authorization()?,
+                                        None => proxy.preemptive_basic(),
                                     };
                                     (basic, permit)
                                 }
