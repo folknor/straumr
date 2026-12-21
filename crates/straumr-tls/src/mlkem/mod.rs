@@ -183,7 +183,8 @@ impl MlKem768DecapsKey {
         // size mistake fails loudly rather than silently passing.
         assert!(h_end <= DECAPS_KEY_BYTES);
         let mut hasher = crate::hash::Sha3_256::new();
-        hasher.update(&bytes[ek_start..ek_end]);
+        let ek = &bytes[ek_start..ek_end];
+        hasher.update(ek);
         let h = hasher.finalize();
         if h.as_ref() != &bytes[h_start..h_end] {
             return Err(crate::mlkem::EncapsKeyCheckError);
@@ -192,12 +193,7 @@ impl MlKem768DecapsKey {
         // (the first `384 * k` bytes of the ek; the trailing `rho`
         // seed is opaque). A consistent H(ek) only proves the two
         // fields match, not that the ek is well-formed.
-        for i in 0..3 {
-            let chunk = &bytes[ek_start + 384 * i..ek_start + 384 * (i + 1)];
-            if !crate::mlkem::poly::is_canonical(chunk) {
-                return Err(crate::mlkem::EncapsKeyCheckError);
-            }
-        }
+        MlKem768EncapsKey::check_modulus(ek)?;
         Ok(MlKem768DecapsKey(bytes))
     }
 
@@ -287,15 +283,18 @@ impl MlKem768EncapsKey {
     pub fn from_bytes_validated(
         bytes: [u8; ENCAPS_KEY_BYTES],
     ) -> Result<Self, crate::mlkem::EncapsKeyCheckError> {
-        const POLYBYTES_LOCAL: usize = 384;
-        let polyvec = &bytes[..POLYBYTES_LOCAL * 3];
-        for i in 0..3 {
-            let chunk = &polyvec[i * POLYBYTES_LOCAL..(i + 1) * POLYBYTES_LOCAL];
+        Self::check_modulus(&bytes)?;
+        Ok(MlKem768EncapsKey::from_array(bytes))
+    }
+
+    fn check_modulus(bytes: &[u8]) -> Result<(), EncapsKeyCheckError> {
+        const POLY_BYTES: usize = 384;
+        for chunk in bytes[..POLY_BYTES * 3].chunks_exact(POLY_BYTES) {
             if !crate::mlkem::poly::is_canonical(chunk) {
                 return Err(crate::mlkem::EncapsKeyCheckError);
             }
         }
-        Ok(MlKem768EncapsKey::from_array(bytes))
+        Ok(())
     }
 
     /// The byte encoding.
