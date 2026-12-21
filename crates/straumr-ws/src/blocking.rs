@@ -611,7 +611,9 @@ impl<S: Read + Write> WebSocket<S> {
             }
             self.watch();
             let late = self.expired();
-            match self.connection.poll_owned(into.as_deref_mut()) {
+            // The close search discards data, so it must leave the caller's buffer alone.
+            let destination = if late { None } else { into.as_deref_mut() };
+            match self.connection.poll_owned(destination) {
                 Ok(Polled::Message(message)) if message.is_close() => {
                     self.held = Some(message);
                     continue;

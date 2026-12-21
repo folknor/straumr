@@ -640,7 +640,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                 Phase::Ended(failure) => return Poll::Ready(failure.take().map(Err)),
             }
             let late = self.expired();
-            match self.conn.poll_owned(into.as_deref_mut()) {
+            // The close search discards data, so it must leave the caller's buffer alone.
+            let destination = if late { None } else { into.as_deref_mut() };
+            match self.conn.poll_owned(destination) {
                 Ok(Polled::Message(message)) if message.is_close() => {
                     self.end(Ok(message), turn);
                     continue;

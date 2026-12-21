@@ -1035,11 +1035,16 @@ async fn test_async_nothing_is_written_after_the_close_deadline() {
             .is_pending()
     );
     sleep(Duration::from_secs(6)).await;
-    stream.set(|s| s.stuck_write = false);
+    stream.set(|s| {
+        s.stuck_write = false;
+        s.input = client_frame(0x1, true, b"late");
+    });
+    let mut buffer = b"keep this".to_vec();
     assert!(matches!(
-        ws.recv().await,
+        ws.recv_into(&mut buffer).await,
         Some(Err(Error::Protocol(WsError::CloseTimeout)))
     ));
+    assert_eq!(buffer, b"keep this");
     assert!(stream.output().is_empty());
 }
 

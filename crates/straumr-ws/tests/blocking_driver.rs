@@ -435,12 +435,21 @@ fn test_blocking_nothing_is_written_after_the_close_deadline() {
         thread::sleep(Duration::from_millis(80));
         ws.get_mut().then = None;
         ws.get_mut().reads.push_back(if answered {
-            Ok(client_frame(0x8, true, &close_payload(1000, "")))
+            Ok([
+                client_frame(0x1, true, b"late"),
+                client_frame(0x8, true, &close_payload(1000, "")),
+            ]
+            .concat())
         } else {
             Err(io::ErrorKind::WouldBlock.into())
         });
         if answered {
-            assert!(ws.read().unwrap().is_close());
+            let mut buffer = b"keep this".to_vec();
+            assert!(matches!(
+                ws.read_into(&mut buffer),
+                Ok(straumr_ws::Received::Control(message)) if message.is_close()
+            ));
+            assert_eq!(buffer, b"keep this");
         }
         assert!(matches!(
             ws.read(),
