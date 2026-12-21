@@ -25,34 +25,6 @@ Paths are relative to the crate's `src/` unless they name the crate.
 
 ## TLS engine and session
 
-## STR-001 - Give TLS 1.3 the drive loop TLS 1.2 already has
-
-Reported by the tls-handshake hunter, as its headline.
-
-The TLS 1.2 side has been pulled into one shape (`Records12` + `Engine12` +
-`drive`). The TLS 1.3 client and server each carry their own copy of the
-processing loop, the close and failure policy, and the KeyUpdate machinery:
-- `client.rs:1982 process_new_packets` and `server.rs:1548`;
-- `client.rs:2166/2206 handle_key_update`/`send_key_update` and
-  `server.rs:1721/1755`, identical apart from which secret is read and which is
-  written;
-- `maybe_auto_key_update` at `client.rs:1916` and `server.rs:1464`;
-- `request_key_update` in both files.
-
-They already drift slightly. On the `Ok(None)` KeyUpdate-reply failure, the
-server sets `self.state = State::Closed` directly (`server.rs:1643`), while
-every other path goes through `close()`, which also drops `pending_flight`. That
-is harmless while Connected implies no pending flight, but it is the kind of
-drift the 1.2 `drive` removed.
-
-Move: a `drive13<E: Engine13>` in `common.rs`, whose trait has
-`handle_handshake`, `on_app_data(len)`, `handshake_completed` and `close`. A
-`TrafficSecrets { read, write, suite, consecutive_updates, sent, received }`
-owns the KeyUpdate step, the flood guard and auto-rekey for both roles.
-`client.rs` and `server.rs` are left with only handshake message handlers. The
-hunter expects each file to lose several hundred lines, and this class of bug to
-disappear. It is the `ed029df` move applied to 1.3.
-
 ## STR-003 - Per-version engine configs: a second config layer, translated four times
 
 Reported by both the tls-handshake and tls-session hunters.
@@ -140,21 +112,6 @@ pki glue. The record-layer half (`RecordBuffers`, `HandshakeReassembly`,
 
 Move: a `conn/records.rs`, with `record12.rs` and a `record13.rs` (the current
 record parts of `ConnectionCore`) as siblings.
-
-## STR-007 - `ConnectionCore` exposes setter pairs instead of transitions
-
-Reported by the tls-handshake hunter.
-
-`set_app_data_allowed`, `close_ccs_window`, `set_ccs_window_open`,
-`set_early_data_routing`, `set_inbound_record_size_limit` and
-`begin_skip_early_data` are each called from the engines in the right order.
-`is_quiescent` checks eleven fields.
-
-Move: one `enum Epoch { Initial, EarlyData, Handshake, Application }`,
-transitioned by `install_read(epoch, crypter)`, from which the CCS window,
-app-data permission, early routing and when the inbound limit is armed all
-derive. `is_quiescent` shrinks to about three checks. The hunter calls this the
-typestate move `ed029df` made for 1.2.
 
 ## STR-008 - `conn/stream.rs` is neither a real driver nor a test harness
 
@@ -281,29 +238,6 @@ Move:
   production threads a parameter that can never be anything but the default.
 - The roughly 4,800 lines of tests in one module split along the same seams,
   with the name-constraint tests next to the name-constraint engine.
-
-## STR-015 - Carry RFC 5280 path state down the search instead of rebuilding it at closure
-
-Reported by the tls-pki hunter.
-
-`Search::close` runs `enforce_constraints`, `enforce_anchor_constraints`,
-`enforce_name_constraints` and `check_policies` over a freshly cloned
-`Vec<Certificate>` (`search.rs:326`: one clone of every certificate per closure
-attempt, up to 32 closures). The constraint state (pathLen remaining, name
-constraints in scope, the policy tree, EKU scope) is rebuilt from scratch at
-every closure rather than carried down the DFS. `Work` holds budgets and
-signature memos, while constraint state is implicit and recomputed: state split
-from the behaviour that acts on it.
-
-Move: an RFC 5280 §6.1-shaped `PathState` that `walk` pushes and pops per edge.
-It (a) merges BUG-009's self-issued answers and BUG-010's two pathLen loops into
-one state machine seeded by the anchor, (b) prunes dead branches early rather
-than at closure, and (c) drops the certificate clones.
-
-`Work::check_crl` identifies a CRL by `core::ptr::from_ref(crl).addr()`. It is
-sound because the store outlives `Work`, and `merged_with` builds a new store per
-handshake (configured plus stapled CRLs), so the identity is per verification.
-An index into the store would say the same thing without pointer arithmetic.
 
 ## STR-016 - PKI dependency edges that point the wrong way
 
@@ -464,78 +398,12 @@ for safegcd, they belong in a `bignum/oracle/` test tree, named as oracles.
 Otherwise, delete them. As it stands, the module list reads as three inversion
 algorithms of equal standing.
 
-## STR-026 - Replace the generic `BlockCipher` and its hidden hooks with concrete AES modes
+## STR-028 - Migrate proxy authentication to the shared legacy digests
 
-Reported by the tls-crypto-sym hunter, as a big structural item.
-
-`cipher/mod.rs:16-104` defines a public generic `BlockCipher` with
-`encrypt_blocks`/`decrypt_blocks` (whose defaults AES overrides), a
-`#[doc(hidden)] hw_aes_schedule` that returns raw round keys, and `#[doc(hidden)]
-cbc_encrypt_hook`/`cbc_decrypt_hook`. Only `Aes128` and `Aes256` implement it,
-plus the `Liar` in the `gcm.rs` tests (`gcm.rs:783`). The hooks exist so `Gcm<C>`
-and `Cbc<C>` can reach AES-specific kernels through a generic. Because a hook is
-"public and overridable", GCM treats its answer as untrusted
-(`gcm.rs:56-80,314-323`) and re-checks the CPU and the schedule, spending code
-and `unsafe` reasoning on a third-party implementer that does not exist. The
-trait also publicly exports an AES key-schedule accessor.
-
-Target shape: `enum AesKey { K128(Schedule128), K256(Schedule256) }` (TYP-034)
-plus a `Backend` captured once that holds the capability token (CON-024), in
-place of `AesBackend` plus per-call `tier()`. `Gcm` and `Cbc` concrete over
-`AesKey`, monomorphised internally on NR. The fused path takes `(&Schedule<NR>,
-WideAes)` directly. `fused_schedule_ok`, `hw_aes_available`, the three hooks and
-the `Liar` test all disappear. If a generic block-cipher trait is wanted for
-third parties, keep it minimal (`encrypt_block` only) with a separate, slow,
-generic `GcmGeneric<C>`. Today nothing needs one. The hunter likens it to
-`ed029df`: state carried by type instead of by flags.
-
-## STR-027 - GHASH is split across three files by architecture
-
-Reported by the tls-crypto-sym hunter.
-
-`aes/wide_x86.rs` (1,595 lines) holds the x86 GHASH table (`HTable`,
-`ghash_table`, `hash_blocks`), the stitched GCM kernel and its test cap. So GCM's
-x86 GHASH lives under AES, while its aarch64 GHASH and stitched loop live in
-`cipher/clmul.rs`, and on x86 `clmul.rs` supplies only `gf_mul`.
-
-Target layout:
-
-```
-cipher/aes/{soft, x86, arm}
-cipher/ghash/{soft, clmul_x86, pmull_arm}   (one GHASH trait/enum, one HTable type per arch)
-cipher/gcm/{mod, fused_x86, fused_arm}
-```
-
-Dispatch is by the token from CON-024. The `Lanes` abstraction is good and
-stays, just not inside `aes/`.
-
-## STR-028 - Three Merkle-Damgård buffers in straumr-tls, and a fourth in straumr-proxy
-
-Reported by both the tls-crypto-sym and proxy hunters.
-
-- `hash/block.rs MdState<W>`, whose doc says it is for "MD4 / MD5 / SHA-1 /
-  RIPEMD-160", but only SHA-1 uses it. Its function-pointer fields (`compress:
-  fn`, `compress_blocks: Option<fn>`, `len_be: bool`) are run-time state for
-  compile-time facts, with an indirect call per block on SHA-1.
-- `hash/sha256.rs:93-236 State256`, a field-for-field re-implementation of
-  `MdState<8>` with a big-endian length.
-- `hash/sha512.rs`, the same with 128-byte blocks and a 128-bit length.
-- `straumr-proxy/src/md.rs:7 Engine`, which carries MD4 and MD5 itself
-  because `MdState` is private.
-
-The HMAC fast-path guards ("is the state right after its pad block?":
-`msg_len == 64 && block_len == 0`, and for the short path `msg_len == 64 +
-block_len`) are written three times: `hash/block.rs:115,153`,
-`hash/sha256.rs:160,185`, and the SHA-512 equivalent with 128 at
-`sha512.rs:179-220`. A wrong answer there is a wrong MAC.
-
-Target: one `MdBuffer<const B: usize, S: Compress>`, with block size, length
-width and endianness as associated consts of the compression type. It owns
-update, finalize, the HMAC fast-path guards, `zeroize` and the bulk-compress
-entry. Then either MD4 and MD5 move into `straumr_tls::hash` (`hash/legacy/`,
-behind a `legacy-digests` feature) built on it, sharing its test vectors and
-Wycheproof harness, or `MdBuffer` is exported. Either way the proxy crate keeps
-no hash code.
+Enable `straumr-tls/legacy-digests` for proxy authentication and switch
+`ntlm.rs` and `digest.rs` to `straumr_tls::hash::legacy::{Md4, Md5}` and
+the shared `Hmac<Md5>`. Remove `straumr-proxy/src/md.rs` and its module
+declaration. The TLS crate carries the RFC digest and HMAC vectors.
 
 ## STR-029 - `kdf/pbes2.rs` is a key-container format, not a KDF
 
@@ -575,7 +443,7 @@ that.
 Target: key material is born inside `Zeroizing<[u8; N]>` (or a `SecretKey<N>`),
 and `Aes*::new`, `ChaCha20::new` and `Hmac::new` take it, so the hand wipes go.
 The TLS 1.2 master secret (TYP-013), the ECDH shared secret (TYP-028) and the
-WebSocket buffer discipline (STR-058) are instances of the same need.
+WebSocket buffer discipline are instances of the same need.
 
 ## STR-032 - One capability-level test harness for every crypto kernel
 
@@ -593,6 +461,14 @@ reference oracles (CON-025) test the same property.
 ---
 
 ## HTTP
+
+## STR-360 - The sans-IO HTTP build pulls in two driver dependencies
+
+`straumr-http/Cargo.toml` unconditionally enables `async-lock` and
+`futures-lite`. Their uses in `src/` all require `blocking` or `tokio`.
+The minimal sweep of `brokkr check -p straumr-http` reports both as unused.
+Make both optional and activate them from each driver feature. Check the
+driverless build as well as the two drivers independently.
 
 ## STR-033 - Move the HTTP/2 engine out of the client crate
 
@@ -641,16 +517,16 @@ Reported by the http-client hunter.
 (`Capacity`, `Permit`, `Pipe`, `Incoming`, `Reservation`); (2) protocol
 adaptation (`Wire::{One, Two}`, with `match self { One(..) => .., Two(..) => ..
 }` in `output`, `consume`, `reset`, `begin`, `send`, `received` and `drain`); and
-(3) per-exchange policy (timeouts, expect-continue, interim, upload completion,
-framing re-checks). `Wire::One(Box<ClientConn>, Vec<u8>, usize)` is a bare tuple
+(3) per-exchange policy (timeouts, expect-continue, interim, upload completion).
+`Wire::One(Box<ClientConn>, Vec<u8>, usize)` is a bare tuple
 that re-implements an output buffer the h2 engine owns internally.
 
 Move: a `trait Engine { begin, send, poll -> ExchangeEvent, output, consume }`
 with `H1Engine` and `H2Engine` adapters that emit one normalised event enum
 (`Head { status, headers, framing }`, `Data`, `End`, `Interim`,
-`Failed(Dispatch, kind)`). The session pump becomes protocol-agnostic. BUG-012,
-CON-043 and CON-045 collapse into the adapters, and the `H1 = StreamId::ZERO`
-trick (TYP-048) goes away.
+`Failed(Dispatch, kind)`). The session pump becomes protocol-agnostic. The
+adapters report dispatch state and the `H1 = StreamId::ZERO` trick (TYP-048)
+goes away.
 
 ## STR-036 - Extract the admission and redirect policy from `Client::follow`
 
@@ -834,8 +710,7 @@ Reported by the http-core hunter.
 core uses its own `Method`, `u16` and `(&str, &[u8])`. The session layer
 converts at every response (`session.rs:236`, `:598`, `:605`), and
 `fields::is_credential` is applied to `http::HeaderName` strings
-(`request.rs:251`, `:293`). The hunter traces BUG-012 and BUG-015 to this ad hoc
-conversion.
+(`request.rs:251`, `:293`).
 
 Move, pre-1.0: choose one. Either core grows a `Status`/`Method`/`FieldName`
 vocabulary that `straumr-http` re-exports, or core types implement `From` into
@@ -864,9 +739,8 @@ Reported by the http-core hunter.
   `BodyFraming`, `TargetForm`, `FieldFacts`, target validation,
   `interpret_request`, the `Headers` iterators and `RequestHead`, while
   `response.rs` holds `interpret_response`. The two interpreters should sit in
-  one `interpret.rs`, sharing `scan_fields`, `transfer_framing`, `persistence`
-  and the bodiless rule. That makes BUG-012, BUG-014 and CON-035 single
-  functions with two callers.
+  one `interpret.rs` with their shared `scan_fields`, `body_framing` and
+  `FieldFacts::persistence`.
 - `request.rs` and `response.rs` are behind the `client` feature, but
   `response.rs` is the response parser and `message.rs` is the response
   builder, so the names are swapped relative to their contents. Rename to
@@ -1033,39 +907,6 @@ which is probably intended. `Memory`'s `idle_read` never calls `shrink`, so
 
 ## WebSocket
 
-## STR-058 - Split `ws/conn.rs` along its real seams
-
-Reported by the ws hunter.
-
-`conn.rs` (2,762 lines) holds the receive state machine, the output queue with
-automatic-frame accounting, the buffer-memory discipline
-(`wipe_vec`/`move_to`/`room`/`grow`), streaming UTF-8 validation, the keepalive
-clock application, `Sender`, the owned-poll adapter and the stats.
-
-Move:
-- `conn/recv.rs`: `Reader` and `poll_inner`, with streaming UTF-8 as its own
-  `Utf8Stream { carry, len }` type (today three loose fields threaded through
-  `push_text`).
-- `conn/send.rs`: `Writer`, the output budget and automatic headroom. The
-  `AUTOMATIC`/`CONTROL_HEADROOM`/`pong_at`/`data_end` bookkeeping is a
-  self-contained `OutputQueue` type.
-- `conn/memory.rs`: `wipe_vec`, `move_to`, `free_vec`, `room`, `grow`. This is
-  a secret-hygiene buffer discipline that wants a `WipedVec` newtype whose
-  `Drop` and grow paths enforce it. Today every call site has to remember, and
-  the `budget:` comments are the evidence.
-- `conn/lifecycle.rs`: the connection phase and closing machine.
-- `conn/timers.rs`: today's `keepalive::Clock`, which is state cut off from the
-  behaviour that acts on it. `Clock` lives in `keepalive.rs`, while `on_time`,
-  `next_deadline` and `progress_overdue` live in `conn.rs` and reach into it
-  field by field.
-
-## STR-059 - Exercise the shared WebSocket lifecycle once
-
-Move remaining lifecycle cases from `blocking_driver.rs`, `async_driver.rs`
-and `closing.rs` into direct `ending::Driver` tests. Keep pump checks for
-I/O interleaving, blocking timeouts, split wakeups, injected timers and
-Sink close versus finish. Follow link L5 in `notes/ws-driver-core.md`.
-
 ## STR-060 - A sans-IO client opening, symmetric with the server's `Acceptor`
 
 Reported by the ws hunter.
@@ -1098,10 +939,7 @@ Reported by the ws hunter.
 
 `tests/fixes_0_10.rs` ("bugs fixed in 0.10.0"), `regressions.rs` and
 `budget_audit.rs` group tests by when they were written. They belong next to the
-rule they protect (frame budget, reassembly memory, message timeout). Once the
-driver core (STR-059) exists, `blocking_driver.rs` and `async_driver.rs` should
-shrink to I/O-pump tests, and lifecycle tests should run once against the
-sans-IO core.
+rule they protect (frame budget, reassembly memory, message timeout).
 
 ---
 

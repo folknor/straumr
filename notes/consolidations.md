@@ -197,20 +197,6 @@ there gives a silent false.
 Owner proposed: a `Use::{Handshake, Chain}` parameter on a single `permits`,
 and `#[derive(PartialEq)]` over a canonical (sorted) permitted set.
 
-## CON-020 - The CA-leaf exact-anchor rule is split between the leaf profile and closure
-
-Reported by the tls-pki hunter.
-
-`check_leaf_profile` runs in `Search::candidate` for the leaf and again via
-`platform_leaf` for platform verifiers. That part is fine, since it is one
-function. But `close()` re-decides the CA-leaf rule (`search.rs:300-309`: "pinned
-or leaf is CA, so it must be the exact anchor"), which `check_leaf_profile(..,
-allow_exact_ca_anchor = true)` defers to it. The bool parameter is the seam
-where one decision was split in two.
-
-Owner proposed: make the decision once, at closure, with a typed `LeafKind::{
-EndEntity, ExactAnchor}`.
-
 ## CON-021 - Where the revocation-applicability rule lives
 
 Reported by the tls-pki hunter.
@@ -220,15 +206,6 @@ CRL parser separately refuses delta and IDP CRLs at add time, and the store
 doc restates the opt-in rule. The hunter finds this acceptable, but proposes
 that `CrlStore` expose `coverage(issuer) -> Coverage::{NotRequested,
 Lists(..)}`, so the rule lives with the store rather than in `verify.rs` prose.
-
-## CON-022 - "Is this exactly the anchor certificate?" has two identity notions
-
-Reported by the tls-pki hunter.
-
-`TrustAnchor` stores `pinned: Option<Vec<u8>>` (the whole certificate DER)
-next to `cert_sha256`. Pin matching compares DER, while `close()` compares
-`cert_sha256` with `top.cert.sha256_thumbprint()`, which hashes again. Owner
-proposed: pick the fingerprint and drop the DER copy.
 
 ## CON-023 - Curve facts and the curve backend are restated outside `CurveId`
 
@@ -334,33 +311,13 @@ this test at every capability level" harness for all kernels (see the test
 entry in `structural.md`). The sym hunter also suggests the TLS 1.2 suite order
 take its preference from the same owner (see `performance.md`).
 
-## CON-025 - RFC 6979, `bits2int` and the ECDSA equations exist twice; HMAC-DRBG three times
+## CON-025 - ECDSA signing and verification equations are duplicated
 
-Reported by both the tls-crypto-asym and tls-crypto-sym hunters.
-
-Sites:
-- Generic: `ec/boxed.rs:112-223` (`bits2int`, `generate_k`; the HMAC-DRBG
-  K/V update at `:177-213`), with the sign and verify equations at `:617-658`
-  and `:490-515`.
-- P-256: `ec/ecdsa.rs:16-90` (`bits2int`, `in_range`, `generate_k` over
-  `Uint<4>`; the K/V update at `:43-81`), with the sign and verify equations
-  again in `ec/boxed.rs::fixed` (`:306-369`).
-- The real `rng/hmac_drbg.rs:112-149` (cached-key `rekey`/`update`), plus two
-  test oracles in `hmac_drbg.rs:312-361` and `:479-511` that test the same
-  property.
-
-Each copy is separately responsible for its `r == 0` / `s == 0` handling, its
-nonce retry loop, and how K and V are initialised, updated and wiped. They are
-held together by the RFC 6979 KAT vectors only. The EC copies re-key `Hmac::new`
-on every HMAC, the slow path that `hmac_drbg.rs` was rewritten to avoid.
-
-Owner proposed: RFC 6979 §3.2 is HMAC_DRBG instantiate, generate, and update on
-retry. So use `HmacDrbg::new(int2octets(x), bits2octets(h), &[])` and then
-`generate`, whose trailing `update(&[])` is exactly the retry step. Expose it
-as `rng::rfc6979::<D>(x_oct, h_oct) -> impl Iterator<candidate T>`, and have
-the EC callers do only `bits2int` and the range test. The asym hunter wants one
-ECDSA generic over the arithmetic trait (see the `CurveArith` entry in
-`structural.md`).
+The fixed P-256 and generic paths in `ec/boxed.rs` still implement the
+signing and verification equations independently, including the signing
+checks for zero signature components. Consolidate those operations over the
+arithmetic interface proposed by the `CurveArith` entry in `structural.md`,
+preserving the fixed-width P-256 path and the differential tests.
 
 ## CON-028 - "Is this verdict public?" has three exits from `Choice`
 
@@ -628,26 +585,6 @@ Owner proposed: `Protocol::alpn()` and `Protocol::from_alpn()`, plus a
 TLS-layer guarantee that the result is in the offer (which straumr-tls should
 enforce itself, if it does not already).
 
-## CON-050 - How a head error and a head timeout are presented
-
-Reported by the server hunter.
-
-Sites:
-- `blocking.rs:769 HeadErrors::response`: `Detailed` or `Empty`, chosen by
-  config. A timeout gives 408 or silence.
-- `web/drive.rs:714-733`: on a timeout during `Progress::Head`, the web driver
-  always sends `408 + close`, run through `app.decorate` (CORS headers).
-- `web/drive.rs:736`: a parse error always uses `HeadErrors::Detailed`, so the
-  web layer has no `Empty` mode.
-- `stub.rs:560-566`: `Response::from_error`, which is `Detailed`, ignoring the
-  `head_errors` setting the stub's `Config` carries.
-- The "feed EOF and poll once before answering a partial head" sequence
-  appears at both `blocking.rs:589-592` and `web/drive.rs:715-716`.
-
-Owner proposed: one `HeadFailure` policy object, preferably in http-core next to
-`Response::from_error`, that both drivers call. `head_errors` becomes a field of
-the shared connection config (CON-053).
-
 ## CON-051 - Unknown `Expect` → 417, three times, configurable once
 
 Reported by the server hunter.
@@ -659,25 +596,6 @@ sent with `conn.respond` and without the Date header the other replies get).
 Owner proposed: the engine. `ServerConn` emits the 417 as a policy outcome
 (`ServerEvent::Refuse(status)`), or exposes `head.expectation() -> Expectation
 { None, Continue, Unknown }` and a single `refusal()` helper.
-
-## CON-052 - "Is this request's body too large to collect?"
-
-Reported by the server hunter.
-
-Sites:
-- `blocking.rs:613` (`Length(n) if n > collection_limit` → `TooLarge`) and
-  the streaming check at `:474`.
-- `stub.rs:483,496`: the same two checks, copied, giving `BodyTooLarge`.
-- `web.rs:731` (`content_length > limit || known > limit` → 413) and the
-  streaming check in `Body::poll_read` (`web.rs:225`).
-
-`blocking.rs:474`'s `self.config.collection_limit - body.len()` is safe only
-because the check before each extend keeps `body.len() <= limit`, and the stub
-copies the same subtraction (`stub.rs:496`).
-
-Owner proposed: a `BodyBudget` type with `admit(framing) -> Result<(),
-TooLarge>` and `take(n)` (see the `BodyLimit` entry in `types.md`), which also
-removes the reliance on ordering.
 
 ## CON-053 - Connection-level config and defaults, chosen per driver
 
@@ -747,19 +665,6 @@ Owner proposed: one `probe(read_now: impl FnMut(&mut [u8]) ->
 io::Result<Option<usize>>)` that takes the transport's try-read.
 `Endpoint::try_read` and `tls::Stream::try_read` already have that shape.
 
-## CON-058 - The "invalid response → 500" fallback, three times
-
-Reported by the server hunter.
-
-`blocking.rs:508-523`, `web/drive.rs:552-582` (three sub-cases) and
-`stub.rs:180-191` each run `respond_head_dated` and, on error, clear the output
-and retry with `crate::invalid_response()`. Their diagnostics have drifted: the
-blocking driver reports `Failure(Response)`, the web driver
-`ServerFailed{Response, kind}`, and the stub `ServerStubFailed{Other}`.
-
-Owner proposed: a `ServerConn::respond_head_or_fallback` in the engine, or a
-crate-level `head_out(conn, response, date) -> (Plan, Response)`.
-
 ## CON-059 - "Bytes left in the declared body" is checked four times
 
 Reported by the server hunter.
@@ -773,22 +678,6 @@ in the declared body" and exposes it.
 ---
 
 ## WebSocket
-
-## CON-061 - The encoded size and fragmentation of a frame or message
-
-Reported by the ws hunter.
-
-Sites: `FrameHeader::encoded_len` and `encode_to_slice` (`frame.rs:320, 381`);
-`Writer::frame_size` and `message_size` (`conn.rs:476-500`); `Writer::raw_frame`
-(`678-717`), which writes the header itself as "the hot path" and repeats the
-length-encoding thresholds of `encode_to_slice`; and the tokio `Item::size`
-(`tokio.rs:933`), an upper bound built on `MAX_HEADER_LEN` per frame.
-Fragmentation by `send_frame` is decided in `Writer::write_fragments` (`531`)
-and again in `PreparedMessage::encode` (`prepared.rs:107`). They agree today.
-
-Owner proposed: `frame.rs` holds a `const fn header_len(len, masked)`, one
-`encode_header_into(&mut [u8;14], ..)` that `raw_frame` calls, and a `Fragments`
-iterator used by the writer, `PreparedMessage` and `Item::size`.
 
 ## CON-062 - The default port of a scheme
 

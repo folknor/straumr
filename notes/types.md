@@ -287,46 +287,24 @@ and `ChainStatus` enums for the verifier.
 
 Reported by the tls-handshake hunter.
 
+The server's 0-RTT receive side is now one read epoch in the TLS 1.3 core
+(`ReadEpoch` in `tls/conn/common.rs`), as is the peer-close fact. What is
+left is in the engines:
+
 - Client 0-RTT: `early_data_offered`, `early_data_was_offered`,
-  `early_data_accepted`, `cets` and `early_data_suite`.
-- Server 0-RTT: the question "is this ApplicationData record early data?" is
-  spread over four flags in two structs, set at different sites.
-  `ConnectionCore::early_data_routing` (`common.rs:189`) decides where the
-  bytes land. `ServerConnection::early_data_remaining` (`server.rs:996`)
-  together with `state` decides whether the record is allowed and debits the
-  budget (`server.rs:1574-1604`). `early_data_accepted` and
-  `deferred_chts.is_some()` decide whether EndOfEarlyData is due
-  (`server.rs:1666`). `skip_early_data` in the core decides the reject path. No
-  disagreement was found.
+  `early_data_accepted`, `cets`, `early_data_suite` and
+  `deferred_client_hs_secret` (`tls/conn/client.rs`) describe one write-side
+  machine: offered, withdrawn by HelloRetryRequest, accepted or rejected in
+  EncryptedExtensions, ended by EndOfEarlyData. An `EarlyData` enum.
 - PSK: `psk_accepted`, `psk_mode`, `external_psk_identity` and the server's
-  `psk_used` form one outcome.
-- HRR: `hrr_processed`, `hrr_selected_group` and `hrr_selected_suite`.
-- Close: `received_close_notify`, `handshake_completed` and `State::Closed`.
-  The 1.2 side already notes "state alone cannot tell a graceful shutdown from a
-  failure" (`record12.rs:80`), and both 1.3 engines say the same.
-
-Shapes proposed: an `EarlyData` enum on the client. On the server, an
-`EarlyDataPhase` enum owned by the core (`None`, `Accepted { remaining, chts }`,
-`Skipping { budget }`, `Ended`), from which routing, budget and the
-EndOfEarlyData expectation all follow. `enum PskOutcome { None, Resumed { mode
-}, External { identity, mode } }`. `Option<HrrSelection>`. `Closed` carrying
-`CloseReason { Graceful, Failed, PeerAlert(d) }` plus `was_connected: bool`.
-
-## TYP-010 - The `Connection` lifecycle as three latches
-
-Reported by the tls-session hunter.
-
-Three latches answer "is the connection dead?". `Connection::aborted` doubles
-as the feed-in-progress failure latch (set to `true` before feeding and reset
-after). Each engine has its closed state, read through `handshake_failed`. And
-`TlsStream::failed`. `export_established` checks `aborted` and `active_sign`,
-while the engines check their own state. `abort_with_alert` returns early on
-`aborted` even when the abort came from a failed feed. That is right, but only
-because the two meanings share one bool.
-
-Shape proposed: a `Lifecycle` enum on `Connection` (`Handshaking | Established
-| Closing | Failed(Error) | Aborted`), with the driver reading it rather than
-keeping its own `failed`.
+  `psk_used` form one outcome: `enum PskOutcome { None, Resumed { mode },
+  External { identity, mode } }`.
+- HRR: `hrr_processed`, `hrr_selected_group` and `hrr_selected_suite` on the
+  client, and the server's `hrr_selected_group`, which handover import fills
+  with a placeholder group just to report that a retry happened.
+  `Option<HrrSelection>`.
+- Close: `handshake_completed` and `State::Closed` still cannot say why the
+  engine closed (graceful, failed, peer alert); a `CloseReason` on `Closed`.
 
 ## TYP-011 - Two certificate alerts still use Unknown codes
 
@@ -632,26 +610,6 @@ class by which method it calls. The hunter found no misuse. Shape proposed: a
 `Public<T>` / `Secret<T>` wrapper on the exponent argument, so a wrong choice
 is a compile error.
 
-## TYP-034 - The AES key schedule as `(&[u8], usize)`
-
-Reported by the tls-crypto-sym hunter.
-
-`BlockCipher::hw_aes_schedule(&self) -> Option<(&[u8], usize)>`
-(`cipher/mod.rs:84`) passes round keys and the round count as a bare tuple, so
-"is this a valid AES schedule" is re-answered at every consumer:
-`aes/mod.rs:62,75,88,104` (`assert!(matches!(NR, 10|14) && rk.len() >=
-16*(NR+1))` in each of four dispatch helpers), `gcm.rs:62 fused_schedule_ok`,
-`wide_x86.rs:1293 check::<NR>`, the `debug_assert!`s at
-`wide_x86.rs:647,752,859,1150`, `wide_x86.rs:1402-1406` (`match nr { 10 | 14 |
-_ => panic }`), and `aes_arm.rs:40`.
-
-Shape proposed: since stable const generics cannot express `16*(NR+1)`
-directly, two concrete types, `Schedule128([u8;176])` and
-`Schedule256([u8;240])`, behind a sealed `trait AesSchedule { const NR: usize;
-fn bytes(&self) -> &[u8; ...] }`. Every assert above becomes unconstructible,
-and the run-time `nr: usize` in `gcm_crypt` goes away. This is part of the
-concrete-AES-modes rewrite in `structural.md`.
-
 ## TYP-040 - The PBES2 cipher choice and IV as a tuple
 
 Reported by the tls-crypto-sym hunter.
@@ -770,17 +728,13 @@ milliseconds as `NonZeroU64`, while every sibling field is a `Duration`, and
 `read_slice` at run time (`web/blocking.rs:199`). Shape proposed: a
 `NonZeroDuration` (or `Slice`) newtype wherever a positive wait is required.
 
-## TYP-054 - Body limits as bare positional integers of two types
+## TYP-054 - The parser body limit still takes a bare integer
 
-Reported by the server hunter.
-
-`App::route(method, path, max_body: u64, handler)` (`web.rs:658`), stored as
-`Router<(u64, Handler)>`. `Body::collect(cap: usize)` adds a second cap of a
-different integer type. `blocking::Config::collection_limit: usize` sits next to
-`Limits::max_body: u64`, and `Default` has to `expect` that one fits the other
-(`blocking.rs:197`). Shape proposed: one `BodyLimit(u64)` (or `ByteBudget`) for
-the route limit, the collection limit and `Limits::max_body`, and a named
-`RouteEntry { limit, handler }` in place of the tuple. See CON-052.
+`straumr-http-core/src/limits.rs` takes and returns `u64` in
+`Limits::with_max_body` and `Limits::max_body`. Move the server's
+`BodyLimit(u64)` into http-core so the parser, route and collection APIs can
+share the type. Migrate the parser callers across crates, keeping the parser
+ceiling independent of the application budgets.
 
 ## TYP-055 - Route params as `Vec<(String, String)>` of raw text
 
@@ -793,18 +747,6 @@ proposed: `Params` holding `RawSegment` values, distinct from decoded ones.
 `files::Directory::serve(raw: &str)` takes a `RawSegment`/`RawTail`, so "pass the
 raw tail" is a type rather than a doc sentence.
 
-## TYP-056 - A reply's body as paired `Option`s checked at run time
-
-Reported by the server hunter.
-
-`Reply { response, source: Option<Source>, upgrade: Option<Upgrade>, error,
-offload }` (`web.rs:362`). `answer()` checks at run time that
-`response.body_bytes().is_none() == source.is_some()` and that `tunnel ==
-upgrade.is_some()` (`web/drive.rs:552-561`), and substitutes a 500 if not.
-Shape proposed: `enum ReplyBody { Buffered, Stream { len, source },
-Upgrade(Upgrade) }`, so the invalid combinations cannot be constructed and the
-500 fallback is not needed for them.
-
 ## TYP-057 - The peer as `Option<SocketAddr>` with `None` meaning Unix
 
 Reported by the server hunter.
@@ -815,15 +757,6 @@ and `RejectedUnix` for that reason (`listener.rs:18-27`). The web layer has a re
 `Peer { Tcp, Unix, InProcess }` (`web.rs:285`) and converts with
 `map_or(Peer::Unix, Peer::Tcp)` (`web/blocking.rs:290`). Shape proposed: use
 `Peer` from the listener up, and fold the two `Rejected` variants into one.
-
-## TYP-058 - The in-memory exchange still passes a handoff flag to `drive`
-
-`App::exchange` returns bytes and cannot deliver a switched stream. It
-passes `false` for `return_upgrade` to `drive` in `web/drive.rs`, which
-rejects handoffs separately before calling `answer`. Have `Memory::takes`
-refuse every handoff and drop the flag and separate check. Remove the
-argument at all call sites, including the blocking listener in
-`web/blocking.rs` and the Tokio socket in `web/runtime.rs`.
 
 ## TYP-059 - Server outcomes a caller cannot branch on
 
@@ -935,27 +868,14 @@ Option<Range>`, `protocols: SmallVec<Range>`) over the one buffer, which keeps
 the single allocation and removes the index arithmetic. `host` is stored as the
 parsed `HostPort`, because policy parses it again.
 
-## TYP-069 - `Decision` is not a proof that policy ran
+## TYP-070 - Give WebSocket Close messages an owned frame
 
 Reported by the ws hunter.
 
-`AcceptPolicy::check` returns `Decision { protocol: Option<&str> }`. Then
-`response_fields(protocol)` and `write_response(protocol)` each check again that
-the protocol was offered (`handshake.rs:653, 693`). Any `Option<&str>` will do,
-and `ResponseFields` can be built without a policy check at all, which is what
-the straumr-server docs do (BUG-025). Shape proposed: `Decision` (or an
-`Accepted<'h>` token) with a non-public constructor is the only way to get
-`ResponseFields` or `write_response`.
-
-## TYP-070 - WebSocket message shapes
-
-Reported by the ws hunter.
-
-`Message::Close(Option<(CloseCode, String)>)` is a bare tuple next to the
-borrowed `CloseFrame`. `Message::Ping(Vec<u8>)` and `Pong` do not limit the
-payload to 125 bytes, so `send(&Message::Ping(vec![0;200]))` is a run-time
-refusal. Shape proposed: an owned `CloseFrame` and a `ControlPayload` (at most
-125 bytes, checked at construction).
+`Message::Close(Option<(CloseCode, String)>)` still uses a bare tuple next to
+the borrowed `CloseFrame`. Give the owned frame named code and reason fields,
+preserve the no-status case, and migrate the tuple patterns in
+`straumr-server/tests/threads.rs` together with the WebSocket callers.
 
 ## TYP-072 - `Refusal` keeps raw head bytes and re-parses them on every access
 
@@ -969,13 +889,6 @@ Range)>)`.
 ---
 
 ## Proxy
-
-## TYP-074 - Use the typed target scheme in the HTTP adapter
-
-`Target` classifies its scheme for routing and PAC URL construction. The
-HTTP adapter still compares the string scheme in its forward-proxy and
-`path_dependent` predicates. Expose the typed classification to those
-predicates and migrate the scheme accessor and callers together.
 
 ## TYP-075 - The proxy handshake state as loose bools and a mixed enum
 
@@ -1006,103 +919,3 @@ In `connector.rs`, `mark_down` reads `contacted && !proxy_ready && (full_budget
 single monotonic `Reach { NotStarted, Dialing, ProxyReady, Answered }` (one
 `AtomicU8`) and `Budget { Full, Shared }`, which make the ladder readable and its
 order explicit.
-
----
-
-## SFTP
-
-## TYP-079 - Remote paths as `&[u8]`, with swappable pairs
-
-Reported by the sftp hunter.
-
-A remote path is `&[u8]` everywhere: `client.rs` methods, `Request` fields, the
-checkpoints, `InterruptedUpload` and `Error::CommitUnknown`. `check_path`
-(`wire.rs:841`) runs in `put_path` and again at the start of nearly every
-`Client` method (`client.rs:428, 485, 491, 496, 501, 511, 561-562, 568-569,
-576-577, 584-585, 591, 617, 688, 901, 1043, 1193`). The comment at
-`client.rs:424` explains the second check: an invalid call must not settle
-requests left by another operation. That is a legitimate re-check, but a type
-would make it unnecessary.
-
-Swappable pairs: `rename(from, to)`, `posix_rename(from, to)`, `hard_link(from,
-to)` and `symlink(target, link)`. `Request::Symlink` puts the fields on the wire
-in OpenSSH order, the reverse of the draft (`wire.rs:331`, `api.rs:135`), so a
-swap there is a real hazard.
-
-Path grammar is decided in three places: `create_dir_all` splits on `/` and
-skips repeated slashes (`client.rs:513`); `temporary_name` finds the last
-component and refuses `""`, `.` and `..` (`client.rs:1343`); and
-`RemoteName::in_dir` joins (`types.rs:268`). `show(path)`, which calls
-`sanitize_line`, runs again for each error and each `RemoteFile`.
-
-Shape proposed: a `RemotePath` validated when built (non-empty, no NUL), which
-cannot fail during encoding and leaves no entry point that could forget the
-check. It owns `parent()`, `file_name()`, `ancestors()`, `join(&RemoteName)` and
-`Display`. `SymlinkTarget` (opaque bytes, which may be relative or dangling) for
-the symlink target, so the compiler catches a swap.
-
-## TYP-081 - SFTP handles as `Vec<u8>`
-
-Reported by the sftp hunter.
-
-`Reply::Handle`, `RemoteFile.handle`, `Client.transient` and `Client.closing`.
-The `MAX_HANDLE` bound is checked at decode (`wire.rs:606`) and again in
-`close_abandoned` (`session.rs:148`). Handles and paths are both `&[u8]` in
-`Request`. Shape proposed: a `Handle` that only the decoder can make, which
-makes the second check unnecessary and stops a path being passed where a handle
-goes.
-
-## TYP-082 - SFTP errors that say *what* only in prose
-
-Reported by the sftp hunter.
-
-- `LimitExceeded(&'static str)` mixes the caller's own limit ("the file is
-  larger than the caller allows", `client.rs:922`; `max_entries`), a fixed limit
-  of the crate (`MAX_LISTING`, `MAX_OUTSTANDING`, "a file offset beyond 64
-  bits") and an encoder overflow. Shape: `LimitExceeded(Limit)` with `MaxSize {
-  limit }`, `MaxEntries`, `ListingBytes`, `Outstanding`, `RequestTooLong` and
-  `Offset`.
-- `TimedOut(&'static str)` covers connect, the session deadline, no progress
-  and (through `last_words` and shutdown) cleanup. `client.rs:204-205` already
-  makes the distinction and then flattens it to text. Shape:
-  `TimedOut(Timeout)` with `Connect`, `Deadline` or `Idle`.
-- `Changed(String)` has four causes (size or time differs from the checkpoint,
-  shorter than the checkpoint, ended before its size, changed during the
-  transfer; `client.rs:939-1027, 1100`). A resuming caller wants to tell "start
-  over" from "retry later". Shape: a `Change` enum.
-- `Unsupported(&'static str)` mixes extension names (`client.rs:610`) with
-  "stating the size of an open file" (`client.rs:1098`). Shape:
-  `Unsupported(Capability)` (see CON-072).
-- `Failure.exit: Option<String>` (`error.rs:12`) is an `ExitStatus` rendered to
-  text in both drivers (`blocking.rs:202`, `tokio.rs:268`). Shape: typed
-  `Option<i32>` code and signal fields, rendered in `Display`.
-- `PipeFailure.operation: &'static str` and `Error::Status.operation:
-  &'static str` are closed sets. Shape: `PipeOp::{ReadOutput, WriteInput,
-  FlushInput, ReadStderr, Wait, Kill, Reap}`, and an `Op::{Stat, Open, Rename,
-  ...}` derived from the `Request` variant instead of passed beside it, which
-  removes the risk of passing `"rename"` for a `PosixRename`.
-
-## TYP-083 - SFTP open flags and modes
-
-Reported by the sftp hunter.
-
-`Sftp::open(path, flags: u32, attrs)` is public, and `wire::open` documents
-"TRUNCATE needs CREATE" and "EXCLUSIVE needs CREATE" (`wire.rs:57-59`) without
-enforcing either. The client builds flags in three places (`client.rs:926,
-1071-1077, 1235`). `permissions: Option<u32>` serves both as `st_mode`, which
-includes the type bits (`is_dir`/`is_file` read `S_IFMT` from it), and as the
-chmod argument (`with_permissions`, `set_permissions(mode: u32)`,
-`UploadOptions.mode`, `create_dir(mode)`), so a caller can pass `S_IFDIR | 0o755`
-to chmod.
-
-Shape proposed: an `OpenOptions` builder, as in std, that cannot express an
-invalid combination and that the client's three sites use. A `Mode` type
-(permission bits only, masked to `0o7777`) and a `FileType` derived on read.
-
-## TYP-085 - Validate SFTP session timeouts before connecting
-
-SessionOptions validates its timeout durations only when a driver starts.
-Provide a builder or validated options type so callers can check the timeout
-configuration before connecting. The drivers still need checked deadline
-arithmetic against the clock at the start of each connection.
-

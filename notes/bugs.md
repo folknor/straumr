@@ -20,6 +20,20 @@ lives here rather than in `consolidations.md`.
 
 ---
 
+## BUG-300 - TLS 1.3 enforces our record size limit only from the application keys
+
+Both TLS 1.3 engines hand the core our negotiated RFC 8449 limit only when
+the read side reaches the application epoch (`install_application` in
+`tls/conn/common.rs`, called from the client's `finish_client_flight` and the
+server's `on_client_finished`). RFC 8449 §4 binds protected records, so the
+client's handshake-protected flight (Certificate, CertificateVerify,
+Finished) can exceed the limit the server echoed and still be accepted; the
+client, which learns the outcome in EncryptedExtensions, has the same gap
+for the rest of the server's flight. Accepted 0-RTT records fall under the
+limit of the handshake that issued the ticket, not this one. Arm the limit
+on the handshake epoch once it is known and test both roles with an
+oversized protected handshake record.
+
 ## BUG-263 - TLS 1.2 accepts tickets arbitrarily far ahead of the server clock
 
 `straumr-tls/src/tls/conn/server12.rs` in `try_resume` computes ticket age
@@ -65,51 +79,6 @@ alg_oid, alg_params, private_key, public_key: Option }` that wipes as it goes.
 Each key type supplies only the inner decoder and the "public key matches"
 check.
 
-## BUG-009 - Policy processing ignores self-issued certificates; three self-issued answers
-
-Reported by the tls-pki hunter.
-
-The question: is this certificate self-issued, and does it count?
-1. The `is_self_issued` closure in `enforce_constraints` (`verify.rs:542`)
-   counts a parse error as not self-issued, so the certificate consumes a
-   pathLen slot.
-2. `enforce_anchor_constraints` (`verify.rs:635`) has its own closure where a
-   parse error counts as non-self-issued (`_ => true`). It agrees with (1) by
-   inversion.
-3. `enforce_name_constraints` (`verify.rs:723`) treats a parse error as a hard
-   `BadCertificate`.
-4. `policy.rs::prepare_for_next` (see the comment at `verify.rs:456-462`)
-   ignores self-issued entirely and decrements the counters for every
-   certificate. The comment calls this "strict-but-safe".
-5. `is_self_signed` (`verify.rs:1311`) and `search.rs`'s
-   `pinned = child.subject != child.issuer` use the same name equality for
-   different questions.
-
-The defect is (4). A CA that re-keys under its own name trips
-`requireExplicitPolicy` one level early, which RFC 5280 §6.1.4(h) and (l) and
-OpenSSL do not do. That makes it an interop rejection. Sites (1) to (3)
-disagree only in their error handling.
-
-Owner proposed: `ParsedCert::is_self_issued() -> bool`, computed once at
-decode, since `decode_checked` already validates both names. Policy processing
-uses it too. See the `ParsedCert` and `PathState` entries in `structural.md`.
-
-## BUG-010 - Anchor policyConstraints and inhibitAnyPolicy are not honoured
-
-Reported by the tls-pki hunter.
-
-The anchor honours pathLen, EKU, name constraints and keyUsage, but not policy
-constraints or inhibitAnyPolicy, and nothing documents why. pathLen itself is
-counted by two separately written loops, `enforce_constraints`
-(`verify.rs:587`, in-path CAs) and `enforce_anchor_constraints`
-(`verify.rs:632`, the anchor), for one rule (RFC 5280 §6.1.4(m)).
-
-Owner proposed: seed the anchor's constraints into the same state machine the
-in-path CAs feed, which is already how name constraints work
-(`in_scope.push(anchor nc)`). RFC 5937 handling is then uniform, and the two
-pathLen loops become one function over the path with a "constraint source"
-parameter. See the `PathState` entry in `structural.md`.
-
 ## BUG-011 - `LocalSigner` offers too few RSA schemes and ignores the requested scheme
 
 Reported by the tls-session hunter.
@@ -141,39 +110,6 @@ Owner proposed: `SigningKey::schemes(version, leaf_form) -> SchemeSet` in
 `crypto/sign.rs`. `LocalSigner`, `validate` (non-empty means usable) and both
 engines use it, and `start_sign` refuses a scheme the key cannot sign, with a
 typed error.
-
-## BUG-012 - "May this response carry a body?" has six answers; the client refuses a valid 204
-
-Reported by both the http-core and http-client hunters.
-
-Sites:
-- `straumr-http-core/src/status.rs:217` `status_allows_body(status, method)`,
-  public: HEAD, 1xx, 204, 304 and CONNECT 2xx.
-- `straumr-http-core/src/response.rs:126-127`, its own expression
-  `asked.head || 1xx || 204 || 304 || tunnel`.
-- `straumr-http-core/src/server.rs:1210` `bodiless = 1xx || 204 || 304`, plus
-  `is_tunnel` and `method == Head` at `:1236`.
-- `straumr-http/src/h2/conn/mod.rs:1782` (client receive) and `:1929` (server
-  send): `is_head || 204 || 304`, with no CONNECT rule. A 204 or 304 with
-  `content-length` is accepted and normalised to `Some(0)`.
-- `straumr-http/src/session.rs:237-246` `Exchange::head`, for both protocols:
-  rejects TE plus CL, and rejects a 204 with TE or CL.
-
-The defect: the core's client parse accepts a 204 carrying `Content-Length` and
-frames it as bodiless, which is correct per RFC 9112 §6.3. The h2 engine does
-the same. `session.rs:241-245` then refuses any 204 with `Content-Length`, even
-`Content-Length: 0`, plus any response with both TE and CL, which the core
-already refused. Over HTTP/1 the h1 engine has already framed the body before
-the session's verdict arrives. So the policy ends up living in the session, not
-the core. `status_allows_body` has a test of its own, but nothing ties
-`response.rs` or `server.rs` to it.
-
-Owner proposed: `Status::allows_body(method)` in http-core (see the `Status`
-entry in `types.md`), called by `interpret_response`, `start_response` and h2.
-Each engine returns one `ResponseFraming` verdict, and the session consumes it
-without ever inspecting `TRANSFER_ENCODING` or `CONTENT_LENGTH`. If 204 plus CL
-is to be fatal, the engine says so, for both protocols, as a stated rule (an
-option on `ClientLeniency` if wanted).
 
 ## BUG-013 - Outgoing reserved-field policy has six owners; a proxy credential can reach the origin
 
@@ -264,30 +200,6 @@ LocalhostName }>` on a typed host, in http-core or a shared host module. Each
 policy then picks the kinds it accepts, explicitly. See the host-identity entry
 in `types.md`.
 
-## BUG-021 - An HTTP/1.0 client gets 505 from the web layer and a close-delimited body from the stub
-
-Reported by the server hunter.
-
-The question: what happens when a reply has an unknown length and the client
-is HTTP/1.0?
-- `straumr-http-core/src/server.rs:1243`: the engine frames `Chunked` on
-  HTTP/1.0 as close-delimited and forces `connection: close`.
-- `straumr-server/src/web/drive.rs:549`: `answer()` replaces any chunked reply
-  to an HTTP/1.0 request with 505, before the engine sees it.
-- `straumr-server/src/web/compress.rs:249`: `compress_with` refuses to compress
-  unless the request is HTTP/1.1. It does this because compression always
-  switches to chunked, which would then get the 505.
-- `straumr-server/src/stub.rs:116-118`: the stub uses the engine directly, and
-  its doc says `None` gives "chunked HTTP/1.1 (close-delimited on HTTP/1.0)".
-
-So the stub and the web layer answer the same reply differently, and a client
-test that passes against the stub can fail against `web::Server`. `compress`
-carries a workaround for the web layer's choice.
-
-Owner proposed: the engine, which already implements the close-delimited rule.
-Delete the 505 override, or, if 505 is the policy, make it an engine option
-that every driver gets. Then `compress` can drop its version check.
-
 ## BUG-023 - The server ignores `x-gzip`; three content-coding negotiations break ties differently
 
 Reported by the server hunter, with the client side from the http-client
@@ -365,51 +277,27 @@ Pair it with a typed hand-off (a generic `Upgraded<S, St>` or a ws-side
 a `websocket_upgrade(policy)` helper, and never assembles the fields itself.
 The family test then calls the crate API, not an example file.
 
-## BUG-028 - The forward proxy path proves a password on any non-407
+## BUG-332 - CONNECT can settle a stored password on a caller's authorization header
 
-Reported by the proxy hunter.
+A proxy can have both credentials and a caller-supplied `Proxy-Authorization`
+header. In `straumr-proxy/src/connector.rs`, the tunnel path admits the
+password even though `Handshake::own_authorization` suppresses Basic and
+Digest. A 407 to the replacement header can then block the unsent password
+on a later request to the same proxy, and a 2xx can mark it proven. The
+forward path skips admission for a replacement header. Separate the
+replacement header's outcome from the stored password throughout admission,
+`ProxyConnector::check`, and the handshake. Cover both status classes and
+a later request without the replacement header.
 
-The question: did this response accept the password, refuse it, or say
-nothing? Two state machines answer it:
-- Tunnel: `Handshake::head`, `challenged` and `digest`
-  (`handshake.rs:337-473`). Only 2xx counts as accepted and proves the Digest
-  session, a second stale nonce is refused (`renewed`), and any other status is
-  `Refused` with no password verdict.
-- Forward: `http.rs:112` `Exchange::response`. Any status other than 407 counts
-  as accepted and calls `session.prove()` and `permit.accepted()`. There is no
-  `renewed` limit.
+## BUG-333 - Forwarding hides a login that Basic cannot carry
 
-`auth::password_refused` is shared, but it covers only the 407 branch.
-
-The defect: a forwarding proxy that answers 403 or 502 (before checking auth,
-or regardless of it) marks an unknown password Proven. A Proven login skips the
-one-at-a-time gate in `Logins::admit_with_clock`. A proven Digest session also
-makes later 407s look like a stale nonce rather than a refusal
-(`password_refused`: `!stale && !last.proven()`). So the guarantee "do not send
-a rejected password again until the account locks" is weakened on the forward
-path only.
-
-`permit.pending` is set by hand in `connector.rs:601`, `connector.rs:619`,
-`http.rs:121` and `logins.rs:168`.
-
-Owner proposed: a sans-IO `LoginVerdict` in `logins.rs` or `auth.rs`:
-`fn judge(status_class, &Challenges, &AttemptState) -> Verdict { Accepted,
-Refused, Retry(Session), Unknown }`. Both paths feed it, and the `Permit`
-updates move behind it. Nothing in the tests feeds the same 403/407/502
-sequence to the tunnel and forward paths.
-
-## BUG-029 - Give manual settings one slot representation and named PAC one source
-
-Environment, explicit, and system lookup share slot selection, but environment
-storage is still keyed by `ProxyVariable` and `SystemSettings` stores its
-manual proxies separately from the unreadable-slot markers. Replace both
-representations with a table of unset, set, or unreadable slots. Keep
-environment variable names at the environment and error boundary.
-
-Represent the named PAC as one source rather than two public options with
-URL precedence. Keep discovery ahead of the named source. Update the
-`SystemSettings` construction in `straumr-proxy/tests/http.rs` for both
-changes.
+For a proxy username containing a colon, `Proxy::preemptive_basic` correctly
+holds back the login. Given only a Basic challenge, CONNECT surfaces
+`InvalidInput::BasicCredentials`. In `straumr-proxy/src/http.rs`,
+`Exchange::response` reports `AuthenticationRequired` instead. Repeating
+the request can only get the same challenge. Report the invalid login
+when the challenge selects Basic, while keeping Digest available where
+offered and leaving an unsent password out of the refusal cache.
 
 ## BUG-033 - Two `Proxy-Authenticate` parsers disagree, so a malformed field can still offer NTLM
 
@@ -464,3 +352,28 @@ response. The same write succeeds after EOF on an idle connection.
 Check EOF consistently when advertising reuse and admitting new requests.
 Keep processing buffered responses to already pipelined requests and keep
 reporting truncation for incomplete ones.
+
+## BUG-304 - A policy mapping through anyPolicy can lose its issuer policy
+
+In `crates/straumr-tls/src/tls/pki/policy.rs`, `apply_policy_mappings` updates
+existing nodes only. With mappings allowed, an intermediate asserting only
+`anyPolicy` and mapping A to B, followed by a leaf asserting B, leaves only
+B in the user domain. The internal policy verifier rejects a requirement
+for A. RFC 5280 §6.1.4(b)(1) also creates a sibling for A under the
+anyPolicy parent when the current row has anyPolicy but lacks A. Give it
+the full mapped subject set and count it against the same node cap.
+Cover both allowed and inhibited mapping with explicit policy inputs.
+
+## BUG-336 - SFTP sends a write before checking for offset overflow
+
+In `crates/straumr-sftp/src/client.rs`, `Client::write_at` waits for a
+successful WRITE before calling `advance`. A one-byte write at `u64::MAX`
+can therefore change the file even though the caller gets
+`LimitExceeded(Limit::Offset)`. This also matters with append access, where
+the server may ignore the offset. `send_file` queues a chunk before checking
+its end offset, so settling pending requests can deliver that chunk after
+the local limit check fails.
+
+Check the whole range before the first write for a known buffer and check
+each streamed chunk before queueing it. Use a scripted peer to verify the
+last fitting range succeeds and the overflowing write never arrives.
