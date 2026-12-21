@@ -111,11 +111,12 @@ mod url;
 pub use close::{CloseCode, CloseFrame};
 pub use conn::{Connection, Event, Role, Sender, State};
 #[cfg(feature = "dial")]
-pub use dial::{DialError, Dialer, Refusal, Stage};
+pub use dial::{DialError, Dialer, Stage};
 pub use error::{Error, HandshakeError, WsError};
 pub use handshake::{
     AcceptKey, ClientHandshake, HeadReader, ResponseFields, ServerHandshake, Verified, accept_key,
 };
+pub use head::Refusal;
 pub use keepalive::{Keepalive, Millis, Tick};
 pub use limits::Limits;
 pub use message::{Message, MessageKind, Received, Stats};

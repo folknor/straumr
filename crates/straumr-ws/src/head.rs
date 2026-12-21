@@ -18,6 +18,8 @@ use crate::{
 
 /// The largest head accepted, request line and fields together.
 pub(crate) const MAX_HEAD: usize = 16 * 1024;
+/// Bytes read at a time during the opening handshake.
+pub(crate) const HEAD_CHUNK: usize = 4096;
 
 /// A complete head: the first line and the field lines, both without their
 /// line endings, and the length of the head in bytes.
@@ -61,10 +63,21 @@ pub(crate) fn split_resume<'a>(
     state: &mut Scan,
     bytes: &'a [u8],
 ) -> Result<Option<Head<'a>>, HandshakeError> {
+    split_with_limit(state, bytes, MAX_HEAD)
+}
+
+pub(crate) fn split_with_limit<'a>(
+    state: &mut Scan,
+    bytes: &'a [u8],
+    limit: usize,
+) -> Result<Option<Head<'a>>, HandshakeError> {
+    if limit == 0 {
+        return Err(HandshakeError::HeadTooLarge);
+    }
     if bytes.len() < state.last_len {
         return Err(HandshakeError::BufferShrank);
     }
-    let parsed = state.scanner.scan(bytes, MAX_HEAD).map_err(|error| {
+    let parsed = state.scanner.scan(bytes, limit).map_err(|error| {
         use straumr_http_core::HttpError;
         match error {
             HttpError::HeadersTooLarge
@@ -74,9 +87,15 @@ pub(crate) fn split_resume<'a>(
         }
     })?;
     let Some((first, len)) = parsed else {
+        if bytes.len() >= limit {
+            return Err(HandshakeError::HeadTooLarge);
+        }
         state.last_len = bytes.len();
         return Ok(None);
     };
+    if len > limit {
+        return Err(HandshakeError::HeadTooLarge);
+    }
     state.last_len = len;
     let fields = &bytes[first.len() + 2..len - 2];
     Ok(Some(Head { first, fields, len }))
@@ -123,9 +142,111 @@ pub(crate) fn status_line(line: &[u8]) -> Option<u16> {
     Some(code.iter().fold(0u16, |n, d| n * 10 + u16::from(d - b'0')))
 }
 
+#[cfg(any(feature = "dial", feature = "tokio"))]
+pub(crate) async fn send<S>(
+    stream: &mut S,
+    mut bytes: &[u8],
+    mut write: impl FnMut(
+        &mut S,
+        &mut core::task::Context<'_>,
+        &[u8],
+    ) -> core::task::Poll<std::io::Result<usize>>,
+    mut flush: impl FnMut(&mut S, &mut core::task::Context<'_>) -> core::task::Poll<std::io::Result<()>>,
+) -> std::io::Result<()> {
+    use core::{
+        future::poll_fn,
+        task::{Poll, ready},
+    };
+    use std::io::ErrorKind;
+
+    poll_fn(|cx| {
+        while !bytes.is_empty() {
+            match ready!(write(stream, cx, bytes)) {
+                Ok(0) => return Poll::Ready(Err(ErrorKind::WriteZero.into())),
+                Ok(n) => bytes = bytes.get(n..).unwrap_or_default(),
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Poll::Ready(Err(error)),
+            }
+        }
+        flush(stream, cx)
+    })
+    .await
+}
+
 /// One or more visible ASCII characters (no space, no control).
 pub(crate) fn is_visible(s: &[u8]) -> bool {
     !s.is_empty() && s.iter().all(u8::is_ascii_graphic)
+}
+
+/// The server's answer when it did not switch protocols: its status and
+/// header fields. The body is not read.
+///
+/// # Examples
+///
+/// ```no_run
+/// fn status(refusal: &straumr_ws::Refusal) -> u16 {
+///     refusal.status()
+/// }
+/// ```
+#[derive(Clone, PartialEq, Eq)]
+pub struct Refusal {
+    status: u16,
+    /// A head that was read without error.
+    head: Vec<u8>,
+}
+
+impl Refusal {
+    pub(crate) fn new(status: u16, bytes: &[u8], start: usize, end: usize) -> Self {
+        // budget: max_head: the final head passed the cumulative head limit.
+        Self {
+            status,
+            head: bytes.get(start..end).unwrap_or_default().to_vec(),
+        }
+    }
+
+    /// The HTTP status.
+    ///
+    /// # Examples
+    ///
+    /// See [`Refusal`].
+    #[must_use]
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    /// The header fields in order, names as the server wrote them.
+    ///
+    /// # Examples
+    ///
+    /// See [`Refusal`].
+    pub fn headers(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        let head = split(&self.head).ok().flatten();
+        head.into_iter().flat_map(|h| h.fields())
+    }
+
+    /// The first field called `name`, in any case.
+    ///
+    /// # Examples
+    ///
+    /// See [`Refusal`].
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&[u8]> {
+        self.headers()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
+    }
+}
+
+/// Header names only: a value can be a cookie.
+impl core::fmt::Debug for Refusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // budget: max_head: the names in one head
+        let names: Vec<&str> = self.headers().map(|(name, _)| name).collect();
+        f.debug_struct("Refusal")
+            .field("status", &self.status)
+            .field("headers", &names)
+            .finish()
+    }
 }
 
 #[cfg(test)]

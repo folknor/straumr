@@ -75,7 +75,7 @@ fn test_blocking_foreign_origin_refused_403() {
         .with_origin("https://evil.example");
     let e = blocking::connect_with(stream, &addr, "/", &hs).unwrap_err();
     assert!(
-        matches!(e, Error::Handshake(HandshakeError::NotSwitching(403))),
+        matches!(e, Error::Refused(ref reply) if reply.status() == 403),
         "{e}"
     );
     assert!(matches!(

@@ -5,8 +5,6 @@ use core::time::Duration;
 
 use crate::keepalive::{Millis, UNSET};
 
-/// What may still be read after the deadline, in bytes.
-const SEARCH: usize = 1024 * 1024;
 /// What one read counts for at least, whatever it brought, so that a stream
 /// that gives a byte at a time, or none, ends the search as well.
 const SEARCH_READ: usize = 1024;
@@ -30,11 +28,11 @@ pub(crate) struct Ending {
 impl Ending {
     /// `timeout` in milliseconds, as
     /// [`Connection::take_close_timeout`](crate::Connection) gives it.
-    pub(crate) const fn new(timeout: u64) -> Self {
+    pub(crate) const fn new(timeout: u64, allowance: usize) -> Self {
         Self {
             timeout,
             at: UNSET,
-            left: SEARCH,
+            left: allowance,
         }
     }
 
@@ -65,6 +63,11 @@ impl Ending {
         self.left = self.left.saturating_sub(n.max(SEARCH_READ));
     }
 
+    /// The maximum size of the next read.
+    pub(crate) const fn remaining(&self) -> usize {
+        self.left
+    }
+
     /// Whether the search is over.
     pub(crate) const fn exhausted(&self) -> bool {
         self.left == 0
@@ -77,7 +80,7 @@ mod tests {
 
     #[test]
     fn test_ending_starts_once_and_rounds_up() {
-        let mut e = Ending::new(100);
+        let mut e = Ending::new(100, 1024 * 1024);
         assert_eq!(e.at(), None);
         assert!(!e.expired(Duration::MAX));
         e.start(Duration::from_micros(1_500));
@@ -89,7 +92,7 @@ mod tests {
 
     #[test]
     fn test_ending_without_a_timeout_never_expires() {
-        let mut e = Ending::new(UNSET);
+        let mut e = Ending::new(UNSET, 1024 * 1024);
         e.start(Duration::ZERO);
         assert_eq!(e.at(), None);
         assert!(!e.expired(Duration::MAX));
@@ -98,7 +101,7 @@ mod tests {
     #[test]
     fn test_ending_search_is_bounded_in_bytes_and_reads() {
         for (n, reads) in [(0, 1024), (1, 1024), (64 * 1024, 16)] {
-            let mut e = Ending::new(0);
+            let mut e = Ending::new(0, 1024 * 1024);
             for _ in 0..reads {
                 assert!(!e.exhausted());
                 e.searched(n);

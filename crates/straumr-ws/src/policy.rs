@@ -652,26 +652,9 @@ pub fn write_refusal(
     if !(400..=599).contains(&status) {
         return Err(HandshakeError::InvalidStatus);
     }
-    let reason = match status {
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        408 => "Request Timeout",
-        426 => "Upgrade Required",
-        429 => "Too Many Requests",
-        431 => "Request Header Fields Too Large",
-        500 => "Internal Server Error",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        504 => "Gateway Timeout",
-        s if s < 500 => "Client Error",
-        _ => "Server Error",
-    };
-    // budget: fixed
-    out.extend_from_slice(b"HTTP/1.1 ");
-    out.extend_from_slice(std::format!("{status} {reason}").as_bytes());
-    out.extend_from_slice(b"\r\ncontent-length: 0\r\nconnection: close\r\n");
+    // budget: fixed: the status line and optional retry delay.
+    write_refusal_head(status, out);
+    out.extend_from_slice(REFUSAL_FIELDS);
     if let Some(secs) = retry_after_seconds {
         out.extend_from_slice(std::format!("retry-after: {secs}\r\n").as_bytes());
     }
@@ -798,6 +781,17 @@ impl Acceptor {
         }
     }
 
+    pub(crate) fn reply(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<Option<Accepted>, (HandshakeError, Vec<u8>)> {
+        self.accept(bytes).map_err(|error| {
+            let mut response = Vec::new();
+            error.write_response(&mut response);
+            (error, response)
+        })
+    }
+
     /// As [`accept`], over the buffer seen so far.
     ///
     /// # Errors
@@ -823,6 +817,20 @@ impl Acceptor {
             handshake,
         }))
     }
+}
+
+pub(crate) const REFUSAL_FIELDS: &[u8] = b"content-length: 0\r\nconnection: close\r\n";
+
+pub(crate) fn write_refusal_head(status: u16, out: &mut Vec<u8>) {
+    let reason = match straumr_http_core::reason_phrase(status) {
+        "" if status < 500 => "Client Error",
+        "" => "Server Error",
+        known => known,
+    };
+    // budget: fixed
+    out.extend_from_slice(b"HTTP/1.1 ");
+    out.extend_from_slice(std::format!("{status} {reason}").as_bytes());
+    out.extend_from_slice(b"\r\n");
 }
 
 #[cfg(test)]
@@ -980,6 +988,19 @@ mod tests {
         out.clear();
         write_refusal(499, None, &mut out).unwrap();
         assert!(out.starts_with(b"HTTP/1.1 499 Client Error\r\n"));
+        for error in [
+            HandshakeError::MissingUpgrade,
+            HandshakeError::OriginRefused,
+            HandshakeError::UnsupportedVersion,
+            HandshakeError::HeadTooLarge,
+            HandshakeError::RandomUnavailable,
+        ] {
+            let mut out = Vec::new();
+            error.write_response(&mut out);
+            let status = error.status();
+            let reason = straumr_http_core::reason_phrase(status);
+            assert!(out.starts_with(format!("HTTP/1.1 {status} {reason}\r\n").as_bytes()));
+        }
         for bad in [0, 101, 399, 600] {
             let mut out = Vec::new();
             assert_eq!(

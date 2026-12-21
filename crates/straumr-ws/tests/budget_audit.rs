@@ -32,6 +32,10 @@ const GUARDS: &[&str] = &[
 ];
 
 const GROWTH: &[&str] = &[
+    ".join(",
+    ".concat(",
+    ".repeat(",
+    "write!(",
     ".push(",
     ".push_str(",
     ".extend_from_slice(",
@@ -101,7 +105,14 @@ fn test_budget_audit_every_growth_site_names_its_guard() {
                 break;
             }
             if starts_fn(line) {
-                guard = None;
+                // A formatter writes to a destination supplied by its caller.
+                guard = if line.trim_start().starts_with("fn fmt(")
+                    && line.contains("fmt::Formatter")
+                {
+                    Some("caller")
+                } else {
+                    None
+                };
             }
             if let Some(g) = note(line) {
                 if GUARDS.contains(&g) {

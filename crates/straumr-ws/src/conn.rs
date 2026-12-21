@@ -6,7 +6,7 @@ use core::{fmt, hint::black_box};
 use crate::{
     close::{CloseCode, CloseFrame},
     error::WsError,
-    frame::{FrameHeader, Opcode, apply_mask},
+    frame::{FrameHeader, MAX_CONTROL_PAYLOAD, MAX_HEADER_LEN, Opcode, apply_mask},
     keepalive::{Clock, Keepalive, Millis, Tick, UNSET, due},
     keys::MaskGen,
     limits::Limits,
@@ -16,9 +16,6 @@ use crate::{
 
 /// Smallest input allocation.
 const INPUT_MIN: usize = 4096;
-/// The most unread input that can still be waiting for more: a control
-/// frame (131 bytes with its mask) or a data frame's header (14 bytes).
-const WAITING_MAX: usize = 131;
 /// Data messages at least this long are moved out of the reader by
 /// `poll_owned`; shorter ones are copied, and their buffer reused.
 const MOVE_MIN: usize = 4096;
@@ -26,15 +23,15 @@ const MOVE_MIN: usize = 4096;
 const OUT_COMPACT: usize = 64 * 1024;
 /// The largest control frame: 2 header bytes, a 4-byte mask for a client, 125
 /// bytes of payload.
-const CONTROL_MAX: usize = 131;
+pub(crate) const CONTROL_MAX: usize = 2 + 4 + MAX_CONTROL_PAYLOAD;
 /// The most bytes of automatic frames that may follow the last frame the
 /// caller queued: a Pong partly written, a keepalive Ping, and the latest
 /// Pong. They are not counted against the caller's budget, so an item that
 /// fits an empty queue fits whatever the connection queued by itself since.
-const AUTOMATIC: usize = CONTROL_MAX + 14 + CONTROL_MAX;
+const AUTOMATIC: usize = CONTROL_MAX + MAX_HEADER_LEN + CONTROL_MAX;
 /// Output allowed above `max_output`: the automatic frames, then a Close, so
 /// a full queue can still answer and close.
-const CONTROL_HEADROOM: u64 = (AUTOMATIC + CONTROL_MAX) as u64;
+pub(crate) const CONTROL_HEADROOM: u64 = (AUTOMATIC + CONTROL_MAX) as u64;
 
 /// Which end of the connection this is. Clients mask every frame they send
 /// and refuse masked frames; servers do the opposite.
@@ -251,7 +248,10 @@ impl Reader {
             // to parse: then input is needed and must fit. A full buffer
             // with more unread is parsed first, never copied per event.
             let unread = self.filled - self.pos;
-            if self.pos > 0 && (self.pos >= len / 2 || (len >= cap && unread <= WAITING_MAX)) {
+            if self.pos > 0
+                && (self.pos >= len / 2
+                    || (len >= cap && unread <= CONTROL_MAX.max(MAX_HEADER_LEN)))
+            {
                 self.input.copy_within(self.pos..self.filled, 0);
                 self.filled -= self.pos;
                 self.pos = 0;
@@ -587,7 +587,7 @@ impl Writer {
 
     fn send_control(&mut self, opcode: Opcode, payload: &[u8]) -> Result<(), WsError> {
         self.check_can_send()?;
-        if payload.len() > 125 {
+        if payload.len() > MAX_CONTROL_PAYLOAD {
             return Err(WsError::InvalidArgument(
                 "control frame payload over 125 bytes",
             ));
@@ -768,7 +768,7 @@ impl Writer {
     }
 
     fn queue_close(&mut self, code: Option<CloseCode>, reason: &str) -> Result<(), WsError> {
-        let mut payload = [0u8; 125];
+        let mut payload = [0u8; MAX_CONTROL_PAYLOAD];
         let len = match code {
             Some(c) => {
                 payload[..2].copy_from_slice(&c.as_u16().to_be_bytes());

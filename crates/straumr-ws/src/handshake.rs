@@ -1305,6 +1305,7 @@ pub struct Verified<'a> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct HeadReader {
     scan: head::Scan,
+    interim: usize,
     /// The error the last read ended with: repeated until `reset`.
     failed: Option<HandshakeError>,
 }
@@ -1363,7 +1364,7 @@ impl HeadReader {
     /// Reads a server's response head from `bytes` (the same buffer as on
     /// the previous call, grown at the end) and verifies it against
     /// `handshake`: `Ok(None)` until the head is complete, then what was
-    /// verified and the head's length, as [`ClientHandshake::verify_head`].
+    /// verified and the total length including informational responses.
     ///
     /// # Errors
     ///
@@ -1394,17 +1395,57 @@ impl HeadReader {
             return Err(e);
         }
         let r = (|| {
-            let Some(head) = head::split_resume(&mut self.scan, bytes)? else {
+            let Some((status, head)) = self.response(bytes)? else {
                 return Ok(None);
             };
-            let status = head::status_line(head.first).ok_or(HandshakeError::MalformedHead)?;
             let verified = handshake.verify(status, head.fields())?;
-            Ok(Some((verified, head.len)))
+            Ok(Some((verified, self.interim + head.len)))
         })();
         if let Err(e) = r {
             self.failed = Some(e);
         }
         r
+    }
+
+    pub(crate) fn response<'a>(
+        &mut self,
+        bytes: &'a [u8],
+    ) -> Result<Option<(u16, head::Head<'a>)>, HandshakeError> {
+        loop {
+            let remaining = bytes
+                .get(self.interim..)
+                .ok_or(HandshakeError::BufferShrank)?;
+            let budget = head::MAX_HEAD - self.interim;
+            let Some(head) = head::split_with_limit(&mut self.scan, remaining, budget)? else {
+                return Ok(None);
+            };
+            let status = head::status_line(head.first).ok_or(HandshakeError::MalformedHead)?;
+            if status == 101 || !(100..=199).contains(&status) {
+                return Ok(Some((status, head)));
+            }
+            self.interim += head.len;
+            self.scan = head::Scan::default();
+        }
+    }
+
+    pub(crate) fn upgrade<'c>(
+        &mut self,
+        handshake: &'c ClientHandshake,
+        bytes: &[u8],
+    ) -> Result<Option<(Verified<'c>, usize)>, crate::Error> {
+        let Some((status, head)) = self.response(bytes)? else {
+            return Ok(None);
+        };
+        let end = self.interim + head.len;
+        if status != 101 {
+            return Err(crate::Error::Refused(head::Refusal::new(
+                status,
+                bytes,
+                self.interim,
+                end,
+            )));
+        }
+        Ok(Some((handshake.verify(status, head.fields())?, end)))
     }
 
     /// Starts over, for the next head.

@@ -334,15 +334,15 @@ impl HandshakeError {
     /// assert_eq!(out, b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
     /// ```
     pub fn write_response(&self, out: &mut Vec<u8>) {
+        let status = self.status();
+        crate::policy::write_refusal_head(status, out);
+        if status == 426 {
+            // budget: fixed
+            out.extend_from_slice(b"sec-websocket-version: 13\r\n");
+        }
         // budget: fixed
-        out.extend_from_slice(match self.status() {
-            426 => &b"HTTP/1.1 426 Upgrade Required\r\nsec-websocket-version: 13\r\n"[..],
-            431 => b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
-            403 => b"HTTP/1.1 403 Forbidden\r\n",
-            500 => b"HTTP/1.1 500 Internal Server Error\r\n",
-            _ => b"HTTP/1.1 400 Bad Request\r\n",
-        });
-        out.extend_from_slice(b"content-length: 0\r\nconnection: close\r\n\r\n");
+        out.extend_from_slice(crate::policy::REFUSAL_FIELDS);
+        out.extend_from_slice(b"\r\n");
     }
 }
 
@@ -351,7 +351,11 @@ impl fmt::Display for HandshakeError {
         match self {
             Self::NotGet => f.write_str("the opening handshake must be a GET request"),
             Self::MalformedHead => f.write_str("the HTTP head is not well-formed HTTP/1.1"),
-            Self::HeadTooLarge => f.write_str("the HTTP head exceeds 16 KiB"),
+            Self::HeadTooLarge => write!(
+                f,
+                "the HTTP head exceeds {} KiB",
+                crate::head::MAX_HEAD / 1024
+            ),
             Self::InvalidHost => f.write_str("missing, repeated, or invalid Host"),
             Self::InvalidOrigin => f.write_str("repeated or invalid Origin"),
             Self::MissingUpgrade => f.write_str("missing `Upgrade: websocket`"),
@@ -420,9 +424,10 @@ pub enum Error {
     /// a call was refused.
     Protocol(WsError),
     /// The opening handshake was refused. On the server side the refusal was
-    /// written first. A client finds the server's status in
-    /// [`HandshakeError::NotSwitching`].
+    /// written first.
     Handshake(HandshakeError),
+    /// The server sent a final HTTP response declining the upgrade.
+    Refused(crate::Refusal),
     /// The connection is closed, or closing after this end's Close: nothing
     /// more can be sent, or, from a receive, nothing more will arrive.
     Closed,
@@ -473,6 +478,7 @@ impl fmt::Display for Error {
             Self::Io(e) => write!(f, "i/o: {e}"),
             Self::Protocol(e) => write!(f, "protocol: {e}"),
             Self::Handshake(e) => write!(f, "handshake: {e}"),
+            Self::Refused(r) => write!(f, "the server answered {} instead of 101", r.status()),
             Self::Closed => f.write_str("the connection is closed"),
         }
     }
@@ -484,7 +490,7 @@ impl std::error::Error for Error {
             Self::Io(e) => Some(e),
             Self::Protocol(e) => Some(e),
             Self::Handshake(e) => Some(e),
-            Self::Closed => None,
+            Self::Closed | Self::Refused(_) => None,
         }
     }
 }

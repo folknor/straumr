@@ -332,13 +332,18 @@ fn test_server_target_origin_form_only() {
 
 #[test]
 fn test_debug_omits_query_and_header_values() {
-    let (h, _) = ServerHandshake::from_head(&request("/chat?token=s3cret", ""))
-        .unwrap()
-        .unwrap();
+    let (h, _) = ServerHandshake::from_head(&request(
+        "/chat?token=s3cret",
+        "Cookie: id=s3cret\r\nAuthorization: Bearer s3cret",
+    ))
+    .unwrap()
+    .unwrap();
     let text = format!("{h:?}");
     assert!(text.contains("/chat") && !text.contains("s3cret"), "{text}");
 
-    let c = ClientHandshake::with_nonce([7; 16]).with_header("Authorization", b"Bearer s3cret");
+    let c = ClientHandshake::with_nonce([7; 16])
+        .with_header("Authorization", b"Bearer s3cret")
+        .with_header("Cookie", b"id=s3cret");
     let text = format!("{c:?}");
     assert!(
         text.contains("Authorization") && !text.contains("s3cret"),

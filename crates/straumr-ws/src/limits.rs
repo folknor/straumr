@@ -1,5 +1,7 @@
 //! [`Limits`]: every size budget of a connection.
 
+use crate::frame::MAX_CONTROL_PAYLOAD;
+
 /// The size budgets of a connection.
 ///
 /// | Budget | Default | Bounds |
@@ -7,9 +9,15 @@
 /// | incoming frame payload ([`max_frame`](Self::max_frame)) | 16 MiB | at least 125 |
 /// | incoming message, all fragments ([`max_message`](Self::max_message)) | 16 MiB | any |
 /// | outgoing frame payload ([`send_frame`](Self::send_frame)) | 1 MiB, or `max_frame` when less | at least 125 |
-/// | pending output ([`max_output`](Self::max_output)) | 32 MiB | any; 407 bytes more for automatic frames and the Close |
+/// | pending output ([`max_output`](Self::max_output)) | 32 MiB | any; [`CONTROL_HEADROOM`](Self::CONTROL_HEADROOM) extra bytes for automatic frames and the Close |
 /// | input buffer ([`input_buffer`](Self::input_buffer)) | 64 KiB | 256 B to 1 MiB |
+/// | Tokio send-ahead ([`send_ahead`](Self::send_ahead)) | 64 KiB | any |
+/// | post-deadline Close search ([`close_search`](Self::close_search)) | 1 MiB | any |
 /// | capacity kept per buffer after use ([`retain`](Self::retain)) | 64 KiB | any |
+///
+/// Frame and input-buffer setters clamp when called, so every constructed
+/// limit already satisfies the frame and buffer invariants. A message cap
+/// can be smaller than one control-frame payload.
 ///
 /// The incoming budgets are checked from frame headers, before the payload
 /// is read: a frame over the frame budget, or one that would take its
@@ -36,6 +44,8 @@ pub struct Limits {
     output: u64,
     input: usize,
     retain: usize,
+    send_ahead: usize,
+    close_search: usize,
 }
 
 impl Default for Limits {
@@ -45,6 +55,13 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// Extra output bytes reserved for automatic frames and the Close.
+    ///
+    /// # Examples
+    ///
+    /// See [`Self::with_max_output`].
+    pub const CONTROL_HEADROOM: u64 = crate::conn::CONTROL_HEADROOM;
+
     /// The default incoming frame budget: 16 MiB, a full default message.
     pub const DEFAULT_MAX_FRAME: u64 = 16 * 1024 * 1024;
     /// The default outgoing frame payload: 1 MiB.
@@ -58,8 +75,7 @@ impl Limits {
     pub const DEFAULT_INPUT_BUFFER: usize = 64 * 1024;
     /// The default capacity kept in each buffer after use: 64 KiB.
     pub const DEFAULT_RETAIN: usize = 64 * 1024;
-    /// The smallest input buffer: room for a whole control frame (131
-    /// bytes) and a whole header (14 bytes) with space to spare.
+    /// The smallest input buffer: room for a whole masked control frame and a whole header (14 bytes) with space to spare.
     pub const MIN_INPUT_BUFFER: usize = 256;
     /// The largest input buffer: 1 MiB.
     pub const MAX_INPUT_BUFFER: usize = 1024 * 1024;
@@ -82,12 +98,14 @@ impl Limits {
             send_frame: None,
             output: Self::DEFAULT_MAX_OUTPUT,
             input: Self::DEFAULT_INPUT_BUFFER,
+            send_ahead: 64 * 1024,
+            close_search: 1024 * 1024,
             retain: Self::DEFAULT_RETAIN,
         }
     }
 
-    /// Sets the largest accepted frame payload, at least 125 bytes (the
-    /// largest control frame).
+    /// Sets the largest accepted frame payload. Values below
+    /// [`MAX_CONTROL_PAYLOAD`] are raised to that minimum.
     ///
     /// # Examples
     ///
@@ -96,7 +114,11 @@ impl Limits {
     /// ```
     #[must_use]
     pub const fn with_max_frame(mut self, bytes: u64) -> Self {
-        self.frame = if bytes < 125 { 125 } else { bytes };
+        self.frame = if bytes < MAX_CONTROL_PAYLOAD as u64 {
+            MAX_CONTROL_PAYLOAD as u64
+        } else {
+            bytes
+        };
         self
     }
 
@@ -137,7 +159,8 @@ impl Limits {
         self.message
     }
 
-    /// Sets the largest outgoing frame payload, at least 125 bytes. Larger
+    /// Sets the largest outgoing frame payload, clamped to at least
+    /// [`MAX_CONTROL_PAYLOAD`]. Larger
     /// messages are split into frames of this size. Until it is set it is 1
     /// MiB, or [`max_frame`](Self::max_frame) when that is less: what this
     /// end sends is what a peer with the same limits accepts.
@@ -154,7 +177,11 @@ impl Limits {
     /// ```
     #[must_use]
     pub const fn with_send_frame(mut self, bytes: u64) -> Self {
-        self.send_frame = Some(if bytes < 125 { 125 } else { bytes });
+        self.send_frame = Some(if bytes < MAX_CONTROL_PAYLOAD as u64 {
+            MAX_CONTROL_PAYLOAD as u64
+        } else {
+            bytes
+        });
         self
     }
 
@@ -180,7 +207,7 @@ impl Limits {
     /// waiting for the transport over it is refused with
     /// [`WsError::OutputFull`](crate::WsError::OutputFull). Frames
     /// the connection queues by itself (Pongs, keepalive Pings) and the Close
-    /// may use 407 bytes more, so a connection whose peer stopped reading can
+    /// may use [`CONTROL_HEADROOM`](Self::CONTROL_HEADROOM) extra bytes, so a connection whose peer stopped reading can
     /// still answer and close. `u64::MAX`
     /// lifts the budget.
     ///
@@ -250,6 +277,53 @@ impl Limits {
     #[must_use]
     pub const fn input_buffer(&self) -> usize {
         self.input
+    }
+
+    /// Sets the Tokio send-ahead budget. An empty queue may accept one message
+    /// up to the connection output limit.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert_eq!(straumr_ws::Limits::new().with_send_ahead(0).send_ahead(), 0);
+    /// ```
+    #[must_use]
+    pub const fn with_send_ahead(mut self, bytes: usize) -> Self {
+        self.send_ahead = bytes;
+        self
+    }
+
+    /// The Tokio send-ahead budget.
+    ///
+    /// # Examples
+    ///
+    /// See [`Self::with_send_ahead`].
+    #[must_use]
+    pub const fn send_ahead(&self) -> usize {
+        self.send_ahead
+    }
+
+    /// Sets the read allowance for finding a peer Close after the close deadline.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert_eq!(straumr_ws::Limits::new().with_close_search(0).close_search(), 0);
+    /// ```
+    #[must_use]
+    pub const fn with_close_search(mut self, bytes: usize) -> Self {
+        self.close_search = bytes;
+        self
+    }
+
+    /// The post-deadline read allowance.
+    ///
+    /// # Examples
+    ///
+    /// See [`Self::with_close_search`].
+    #[must_use]
+    pub const fn close_search(&self) -> usize {
+        self.close_search
     }
 
     /// Sets the capacity each buffer keeps after use. A buffer that grew

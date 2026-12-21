@@ -118,9 +118,6 @@ use crate::{
 #[cfg(feature = "dial")]
 pub use crate::dial::tokio::{Stream, dial};
 
-/// Queued output a message may join; past it, a message waits for the queue
-/// to drain.
-const QUEUE: usize = 64 * 1024;
 /// One read into a connection that holds no buffer.
 const STACK_READ: usize = 4096;
 /// Transport calls one poll may make before it lets other tasks run.
@@ -279,6 +276,7 @@ where
 }
 
 /// What one poll may use, and what it must tell.
+// A turn is valid only inside the driver while it holds the connection lock.
 struct Turn<'a, 'b> {
     cx: &'a mut Context<'b>,
     wakers: &'a Wakers,
@@ -380,7 +378,7 @@ impl<S> Core<S> {
         // Starts the idle clock; nothing can be due yet.
         let _initial_event = conn.on_time(Millis(0));
         conn.feed_all(leftover);
-        let ending = Ending::new(conn.take_close_timeout());
+        let ending = Ending::new(conn.take_close_timeout(), conn.limits().close_search());
         Self {
             stream,
             conn,
@@ -570,13 +568,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
     }
 
     /// One read into the engine.
-    fn poll_fill(&mut self, turn: &mut Turn<'_, '_>) -> Filled {
+    fn poll_fill(&mut self, turn: &mut Turn<'_, '_>, read_limit: usize) -> Filled {
         if turn.spend().is_pending() {
             return Filled::Skipped;
         }
         let stream = Pin::new(&mut self.stream);
         let (result, again, n) = if self.conn.holds_input() {
-            let mut buf = ReadBuf::new(self.conn.read_buf());
+            let bytes = self.conn.read_buf();
+            let size = read_limit.min(bytes.len());
+            let mut buf = ReadBuf::new(&mut bytes[..size]);
             let (result, again) = turn.watch_read(|cx| stream.poll_read(cx, &mut buf));
             let n = buf.filled().len();
             if matches!(result, Poll::Ready(Ok(()))) {
@@ -586,7 +586,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
         } else {
             // Most polls of an idle connection find nothing: they must not
             // allocate a buffer to learn that.
-            let size = STACK_READ.min(self.conn.limits().input_buffer());
+            let size = STACK_READ
+                .min(self.conn.limits().input_buffer())
+                .min(read_limit);
             let mut stack = [const { MaybeUninit::<u8>::uninit() }; STACK_READ];
             let mut buf = ReadBuf::uninit(stack.get_mut(..size).unwrap_or(&mut []));
             let (result, again) = turn.watch_read(|cx| stream.poll_read(cx, &mut buf));
@@ -694,7 +696,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
             let filled = if put_off {
                 Filled::Yielded
             } else {
-                self.poll_fill(turn)
+                let limit = if late {
+                    self.ending.remaining()
+                } else {
+                    usize::MAX
+                };
+                self.poll_fill(turn, limit)
             };
             match filled {
                 Filled::Bytes(0) => {
@@ -815,7 +822,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
             // that bounds the wait for what is in front of it.
             if item.is_close()
                 || queued == 0
-                || queued.saturating_add(item.size(&self.conn)) <= QUEUE
+                || queued.saturating_add(item.size(&self.conn)) <= self.conn.limits().send_ahead()
             {
                 match item.queue(&mut self.conn) {
                     Ok(()) => {
@@ -953,7 +960,7 @@ impl Item<'_> {
 
 async fn read_some<S: AsyncRead + Unpin>(stream: &mut S, into: &mut Vec<u8>) -> io::Result<()> {
     poll_fn(|cx| {
-        let mut chunk = [const { MaybeUninit::<u8>::uninit() }; STACK_READ];
+        let mut chunk = [const { MaybeUninit::<u8>::uninit() }; crate::head::HEAD_CHUNK];
         let mut buf = ReadBuf::uninit(&mut chunk);
         ready!(Pin::new(&mut *stream).poll_read(cx, &mut buf))?;
         if buf.filled().is_empty() {
@@ -967,17 +974,13 @@ async fn read_some<S: AsyncRead + Unpin>(stream: &mut S, into: &mut Vec<u8>) -> 
     .await
 }
 
-async fn write_all<S: AsyncWrite + Unpin>(stream: &mut S, mut bytes: &[u8]) -> io::Result<()> {
-    poll_fn(|cx| {
-        while !bytes.is_empty() {
-            let n = ready!(Pin::new(&mut *stream).poll_write(cx, bytes))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            bytes = bytes.get(n..).unwrap_or(&[]);
-        }
-        Pin::new(&mut *stream).poll_flush(cx)
-    })
+async fn write_all<S: AsyncWrite + Unpin>(stream: &mut S, bytes: &[u8]) -> io::Result<()> {
+    crate::head::send(
+        stream,
+        bytes,
+        |stream, cx, bytes| Pin::new(stream).poll_write(cx, bytes),
+        |stream, cx| Pin::new(stream).poll_flush(cx),
+    )
     .await
 }
 
@@ -1041,16 +1044,14 @@ where
     let mut buf = Vec::new();
     loop {
         read_some(&mut stream, &mut buf).await?;
-        match acceptor.accept(&buf) {
+        match acceptor.reply(&buf) {
             Ok(None) => {}
             Ok(Some(accepted)) => {
                 write_all(&mut stream, &accepted.response).await?;
                 let ws = WebSocket::from_upgraded(stream, &[], accepted.connection);
                 return Ok((ws, accepted.handshake));
             }
-            Err(refused) => {
-                let mut response = Vec::new();
-                refused.write_response(&mut response);
+            Err((refused, response)) => {
                 // Best effort: the refusal is the error that matters.
                 if let Err(error) = write_all(&mut stream, &response).await {
                     straumr_diagnostics::report!(
@@ -1109,7 +1110,7 @@ where
     let mut reader = HeadReader::new();
     loop {
         read_some(&mut stream, &mut buf).await?;
-        if let Some((verified, len)) = reader.client(handshake, &buf)? {
+        if let Some((verified, len)) = reader.upgrade(handshake, &buf)? {
             // budget: max_head: a protocol this client offered
             let protocol = verified.protocol.map(String::from);
             let connection = handshake.connection()?;
@@ -1120,6 +1121,60 @@ where
             ));
         }
     }
+}
+
+/// Accepts an upgrade within one absolute deadline, including the reply.
+///
+/// # Errors
+///
+/// Returns an I/O timeout if the deadline elapses, or an error from [`accept_with`].
+///
+/// # Examples
+///
+/// See [`accept_with`].
+pub async fn accept_until<S>(
+    stream: S,
+    policy: &AcceptPolicy,
+    deadline: Instant,
+) -> Result<(WebSocket<S>, ServerHandshake), Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    opening_until(deadline, accept_with(stream, policy)).await
+}
+
+/// Opens a client handshake within one absolute deadline.
+///
+/// # Errors
+///
+/// Returns an I/O timeout if the deadline elapses, or an error from [`connect_with`].
+///
+/// # Examples
+///
+/// See [`connect_with`].
+pub async fn connect_until<S>(
+    stream: S,
+    host: &str,
+    path: &str,
+    handshake: &ClientHandshake,
+    deadline: Instant,
+) -> Result<(WebSocket<S>, Option<String>), Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    opening_until(deadline, connect_with(stream, host, path, handshake)).await
+}
+
+async fn opening_until<T>(
+    deadline: Instant,
+    opening: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    if Instant::now() >= deadline {
+        return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+    }
+    ::tokio::time::timeout_at(deadline, opening)
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
 
 // ---------------------------------------------------------------------------
@@ -1157,7 +1212,12 @@ struct Shared<S> {
 
 impl<S> Shared<S> {
     fn lock(&self) -> MutexGuard<'_, Core<S>> {
-        self.core.lock().unwrap_or_else(PoisonError::into_inner)
+        self.core.lock().unwrap_or_else(|poisoned| {
+            let mut core = poisoned.into_inner();
+            core.phase = Phase::Ended(Some(Error::Closed));
+            self.core.clear_poison();
+            core
+        })
     }
 }
 

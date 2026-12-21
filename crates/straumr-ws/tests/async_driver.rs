@@ -120,7 +120,7 @@ async fn test_async_refusals_reach_both_ends() {
     ));
     assert!(matches!(
         c.unwrap_err(),
-        Error::Handshake(HandshakeError::NotSwitching(403))
+        Error::Refused(ref reply) if reply.status() == 403
     ));
     // A client that refreshes its token needs the status.
     let (mut a, b) = duplex(4096);
@@ -134,7 +134,7 @@ async fn test_async_refusals_reach_both_ends() {
     let ((), c) = tokio::join!(refuse, ws::connect(b, "a.example", "/"));
     assert!(matches!(
         c.unwrap_err(),
-        Error::Handshake(HandshakeError::NotSwitching(401))
+        Error::Refused(ref reply) if reply.status() == 401
     ));
     let (a, b) = duplex(4096);
     drop(a);

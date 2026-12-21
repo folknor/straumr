@@ -28,6 +28,8 @@ use crate::{
 /// }
 /// # Ok::<(), straumr_ws::WsError>(())
 /// ```
+/// The connection output limit applies when a message is queued on that
+/// connection. The caller bounds any subscriber queues it owns.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct PreparedMessage {
     frames: Arc<[u8]>,

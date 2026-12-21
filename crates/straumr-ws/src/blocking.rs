@@ -67,7 +67,7 @@
 use std::{
     fmt, io,
     io::{Read, Write},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -84,11 +84,9 @@ use crate::{
 #[cfg(feature = "dial")]
 pub use crate::dial::blocking::{Stream, dial};
 
-/// Reads at most 4 KiB per call while the head is incomplete.
-const HEAD_CHUNK: usize = 4096;
-
+/// Reads up to one handshake chunk while the head is incomplete.
 fn read_some<S: Read>(stream: &mut S, buf: &mut Vec<u8>) -> Result<(), Error> {
-    let mut chunk = [0u8; HEAD_CHUNK];
+    let mut chunk = [0u8; crate::head::HEAD_CHUNK];
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => return Err(Error::Io(io::ErrorKind::UnexpectedEof.into())),
@@ -148,25 +146,97 @@ pub fn accept<S: Read + Write>(stream: S) -> Result<WebSocket<S>, Error> {
 /// # client.join().unwrap();
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+/// The transport must bound blocking reads and writes during the opening
+/// handshake. For sockets, set timeouts before handing the stream over.
 pub fn accept_with<S: Read + Write>(
     mut stream: S,
     policy: &AcceptPolicy,
 ) -> Result<(WebSocket<S>, ServerHandshake), Error> {
+    let accepted = accept_handshake(&mut stream, policy)?;
+    let ws = WebSocket::from_upgraded(stream, &[], accepted.connection);
+    Ok((ws, accepted.handshake))
+}
+
+/// Accepts a TCP upgrade with one absolute deadline for reads and writes.
+/// On success, the socket's original timeouts are restored.
+///
+/// # Errors
+///
+/// Returns an I/O timeout if the deadline elapses, or an error from
+/// [`accept_with`].
+///
+/// # Examples
+///
+/// See [`accept_with`].
+pub fn accept_tcp_until(
+    mut stream: std::net::TcpStream,
+    policy: &AcceptPolicy,
+    deadline: Instant,
+) -> Result<(WebSocket<std::net::TcpStream>, ServerHandshake), Error> {
+    let read_timeout = stream.read_timeout()?;
+    let write_timeout = stream.write_timeout()?;
+    let accepted = accept_handshake(
+        &mut TcpOpening {
+            stream: &mut stream,
+            deadline,
+        },
+        policy,
+    )?;
+    stream.set_read_timeout(read_timeout)?;
+    stream.set_write_timeout(write_timeout)?;
+    let ws = WebSocket::from_upgraded(stream, &[], accepted.connection);
+    Ok((ws, accepted.handshake))
+}
+
+struct TcpOpening<'a> {
+    stream: &'a mut std::net::TcpStream,
+    deadline: Instant,
+}
+
+impl TcpOpening<'_> {
+    fn remaining(&self) -> io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| io::ErrorKind::TimedOut.into())
+    }
+}
+
+impl Read for TcpOpening<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(bytes)
+    }
+}
+
+impl Write for TcpOpening<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.remaining()?;
+        self.stream.flush()
+    }
+}
+
+fn accept_handshake<S: Read + Write>(
+    stream: &mut S,
+    policy: &AcceptPolicy,
+) -> Result<crate::Accepted, Error> {
     let mut acceptor = Acceptor::with_policy(policy.clone());
     let mut buf = Vec::new();
     loop {
-        read_some(&mut stream, &mut buf)?;
-        match acceptor.accept(&buf) {
+        read_some(stream, &mut buf)?;
+        match acceptor.reply(&buf) {
             Ok(None) => {}
             Ok(Some(accepted)) => {
                 stream.write_all(&accepted.response)?;
                 stream.flush()?;
-                let ws = WebSocket::from_upgraded(stream, &[], accepted.connection);
-                return Ok((ws, accepted.handshake));
+                return Ok(accepted);
             }
-            Err(refused) => {
-                let mut response = Vec::new();
-                refused.write_response(&mut response);
+            Err((refused, response)) => {
                 // Best effort: the refusal is the error that matters.
                 if let Err(error) = stream.write_all(&response).and_then(|()| stream.flush()) {
                     straumr_diagnostics::report!(
@@ -247,12 +317,84 @@ pub fn connect<S: Read + Write>(stream: S, host: &str, path: &str) -> Result<Web
 /// # server.join().unwrap();
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+/// The transport must bound blocking reads and writes during the opening
+/// handshake. For sockets, set timeouts before handing the stream over.
 pub fn connect_with<S: Read + Write>(
     mut stream: S,
     host: &str,
     path: &str,
     handshake: &ClientHandshake,
 ) -> Result<(WebSocket<S>, Option<String>), Error> {
+    let ClientOpening {
+        connection,
+        bytes,
+        head_len,
+        protocol,
+    } = connect_handshake(&mut stream, host, path, handshake)?;
+    let ws = WebSocket::from_upgraded(
+        stream,
+        bytes.get(head_len..).unwrap_or_default(),
+        connection,
+    );
+    Ok((ws, protocol))
+}
+
+/// Opens a client upgrade over TCP with one absolute deadline.
+/// The socket's previous timeouts are restored on success.
+///
+/// # Errors
+///
+/// Returns an I/O timeout on expiry, or an error from [`connect_with`].
+///
+/// # Examples
+///
+/// See [`connect_with`].
+pub fn connect_tcp_until(
+    mut stream: std::net::TcpStream,
+    host: &str,
+    path: &str,
+    handshake: &ClientHandshake,
+    deadline: Instant,
+) -> Result<(WebSocket<std::net::TcpStream>, Option<String>), Error> {
+    let read_timeout = stream.read_timeout()?;
+    let write_timeout = stream.write_timeout()?;
+    let ClientOpening {
+        connection,
+        bytes,
+        head_len,
+        protocol,
+    } = connect_handshake(
+        &mut TcpOpening {
+            stream: &mut stream,
+            deadline,
+        },
+        host,
+        path,
+        handshake,
+    )?;
+    stream.set_read_timeout(read_timeout)?;
+    stream.set_write_timeout(write_timeout)?;
+    let ws = WebSocket::from_upgraded(
+        stream,
+        bytes.get(head_len..).unwrap_or_default(),
+        connection,
+    );
+    Ok((ws, protocol))
+}
+
+struct ClientOpening {
+    connection: Connection,
+    bytes: Vec<u8>,
+    head_len: usize,
+    protocol: Option<String>,
+}
+
+fn connect_handshake<S: Read + Write>(
+    stream: &mut S,
+    host: &str,
+    path: &str,
+    handshake: &ClientHandshake,
+) -> Result<ClientOpening, Error> {
     let mut request = Vec::new();
     handshake.write_request(host, path, &mut request)?;
     stream.write_all(&request)?;
@@ -260,16 +402,16 @@ pub fn connect_with<S: Read + Write>(
     let mut reader = HeadReader::new();
     let mut buf = Vec::new();
     loop {
-        read_some(&mut stream, &mut buf)?;
-        if let Some((verified, len)) = reader.client(handshake, &buf)? {
+        read_some(stream, &mut buf)?;
+        if let Some((verified, len)) = reader.upgrade(handshake, &buf)? {
             // budget: max_head: a protocol this client offered
             let protocol = verified.protocol.map(String::from);
-            let connection = handshake.connection()?;
-            let leftover = buf.get(len..).unwrap_or(&[]);
-            return Ok((
-                WebSocket::from_upgraded(stream, leftover, connection),
+            return Ok(ClientOpening {
+                connection: handshake.connection()?,
+                bytes: buf,
+                head_len: len,
                 protocol,
-            ));
+            });
         }
     }
 }
@@ -342,7 +484,10 @@ impl<S: Read + Write> WebSocket<S> {
         // Starts the idle clock; nothing can be due yet.
         let _idle_tick = connection.on_time(Millis(0));
         connection.feed_all(leftover);
-        let ending = Ending::new(connection.take_close_timeout());
+        let ending = Ending::new(
+            connection.take_close_timeout(),
+            connection.limits().close_search(),
+        );
         Self {
             stream,
             connection,
@@ -542,7 +687,13 @@ impl<S: Read + Write> WebSocket<S> {
                     Ok(()) => {}
                 }
             }
-            match self.stream.read(self.connection.read_buf()) {
+            let buf = self.connection.read_buf();
+            let read_len = if late {
+                buf.len().min(self.ending.remaining())
+            } else {
+                buf.len()
+            };
+            match self.stream.read(&mut buf[..read_len]) {
                 Ok(0) => self.connection.feed_eof(),
                 Ok(n) => {
                     self.connection.commit(n);

@@ -14,8 +14,7 @@ use std::{
 
 use common::{client_frame, close_payload, raw, server_frame};
 use straumr_ws::{
-    ClientHandshake, CloseCode, Connection, Error, HandshakeError, Keepalive, Limits, Message,
-    WsError, WsUrl,
+    ClientHandshake, CloseCode, Connection, Error, Keepalive, Limits, Message, WsError, WsUrl,
     blocking::{self, WebSocket},
 };
 
@@ -718,6 +717,6 @@ fn test_blocking_client_head_cut_anywhere() {
     let script = Script::reads([b"HTTP/1.1 503 Busy\r\nRetry-After: 5\r\n\r\n".to_vec()]);
     assert!(matches!(
         blocking::connect(script, "a", "/"),
-        Err(Error::Handshake(HandshakeError::NotSwitching(503)))
+        Err(Error::Refused(ref reply)) if reply.status() == 503
     ));
 }

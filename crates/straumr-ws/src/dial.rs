@@ -22,12 +22,9 @@ use crate::{
     conn::Connection,
     error::HandshakeError,
     handshake::ClientHandshake,
-    head::{self, MAX_HEAD},
+    head::{self, Refusal},
     url::WsUrl,
 };
-
-/// One read while the response head is incomplete.
-const HEAD_CHUNK: usize = 4096;
 
 #[derive(Clone)]
 enum Route {
@@ -209,6 +206,10 @@ impl Dialer {
     }
 
     /// A stream that is ready for the upgrade request.
+    ///
+    /// Both drivers use the HTTP connector's poll-based transport, including
+    /// custom proxy and TLS connectors. The blocking driver supplies its
+    /// reactor and clock for the same transport contract.
     async fn connect(
         &self,
         url: &WsUrl,
@@ -287,7 +288,7 @@ impl Dialer {
         let now = now(self.clock.as_deref(), driver);
         let end = now
             .checked_add(self.timeout)
-            .unwrap_or_else(|| now + Duration::from_secs(10 * 365 * 86400));
+            .ok_or(DialError::DeadlineOverflow)?;
         // All that can be wrong with the request, before anything is dialled.
         let url = WsUrl::parse(url).map_err(DialError::Invalid)?;
         let handshake = if let Some(fill) = &self.entropy {
@@ -388,28 +389,21 @@ async fn until<T>(
 /// Returns the subprotocol and the bytes that followed the head.
 async fn upgrade(
     io: &mut Box<dyn Duplex>,
-    mut request: &[u8],
+    request: &[u8],
     handshake: &ClientHandshake,
 ) -> Result<(Option<String>, Vec<u8>), DialError> {
-    poll_fn(|cx| {
-        while !request.is_empty() {
-            match ready!(Pin::new(&mut *io).poll_write(cx, request)) {
-                Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                Ok(n) => request = request.get(n..).unwrap_or(&[]),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Poll::Ready(Err(e)),
-            }
-        }
-        Pin::new(&mut *io).poll_flush(cx)
-    })
+    head::send(
+        io,
+        request,
+        |io, cx, bytes| Pin::new(io).poll_write(cx, bytes),
+        |io, cx| Pin::new(io).poll_flush(cx),
+    )
     .await
     .map_err(DialError::Io)?;
 
     let mut buf = Vec::new();
-    let mut scan = head::Scan::default();
-    // Interim responses share the budget of one head.
-    let mut interim = 0;
-    let mut chunk = [0; HEAD_CHUNK];
+    let mut reader = crate::HeadReader::new();
+    let mut chunk = [0; head::HEAD_CHUNK];
     loop {
         let read = poll_fn(|cx| Pin::new(&mut *io).poll_read(cx, &mut chunk)).await;
         match read {
@@ -420,32 +414,14 @@ async fn upgrade(
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(DialError::Io(e)),
         }
-        while let Some(head) = head::split_resume(&mut scan, &buf).map_err(DialError::Handshake)? {
-            let len = head.len;
-            let status = head::status_line(head.first)
-                .ok_or(DialError::Handshake(HandshakeError::MalformedHead))?;
-            if interim + len > MAX_HEAD {
-                return Err(DialError::Handshake(HandshakeError::HeadTooLarge));
+        match reader.upgrade(handshake, &buf) {
+            Ok(Some((verified, len))) => {
+                return Ok((verified.protocol.map(str::to_owned), buf.split_off(len)));
             }
-            match status {
-                101 => {
-                    let verified = handshake
-                        .verify(status, head.fields())
-                        .map_err(DialError::Handshake)?;
-                    let protocol = verified.protocol.map(str::to_owned);
-                    return Ok((protocol, buf.split_off(len)));
-                }
-                // RFC 9110 section 15.2: any number may precede the answer.
-                100..=199 => {
-                    interim += len;
-                    buf.drain(..len);
-                    scan = head::Scan::default();
-                }
-                _ => {
-                    buf.truncate(len);
-                    return Err(DialError::Refused(Refusal { status, head: buf }));
-                }
-            }
+            Ok(None) => {}
+            Err(crate::Error::Refused(refusal)) => return Err(DialError::Refused(refusal)),
+            Err(crate::Error::Handshake(error)) => return Err(DialError::Handshake(error)),
+            Err(error) => return Err(DialError::Io(io::Error::other(error))),
         }
     }
 }
@@ -521,6 +497,8 @@ pub enum DialError {
     Io(io::Error),
     /// [`Dialer::with_timeout`] passed.
     Timeout(Stage),
+    /// The configured timeout exceeds the range of the clock.
+    DeadlineOverflow,
 }
 
 impl fmt::Display for DialError {
@@ -535,9 +513,10 @@ impl fmt::Display for DialError {
             } => write!(f, "the server is not trusted: {source}"),
             Self::Tls { source, .. } => write!(f, "TLS failed: {source}"),
             Self::Connector(e) => write!(f, "connector: {e}"),
-            Self::Refused(r) => write!(f, "the server answered {} instead of 101", r.status),
+            Self::Refused(r) => write!(f, "the server answered {} instead of 101", r.status()),
             Self::Handshake(e) => write!(f, "handshake: {e}"),
             Self::Io(e) => write!(f, "the stream broke during the upgrade: {e}"),
+            Self::DeadlineOverflow => f.write_str("the dial timeout exceeds the clock range"),
             Self::Timeout(stage) => f.write_str(match stage {
                 Stage::Resolve => "timed out looking up the host",
                 Stage::Connect => "timed out connecting",
@@ -556,73 +535,8 @@ impl std::error::Error for DialError {
             Self::Connect(e) | Self::Io(e) | Self::Tls { source: e, .. } => Some(e),
             Self::Connector(e) => Some(e),
             Self::ConnectionSetup(e) => Some(e),
-            Self::Refused(_) | Self::Timeout(_) => None,
+            Self::Refused(_) | Self::Timeout(_) | Self::DeadlineOverflow => None,
         }
-    }
-}
-
-/// The server's answer when it did not switch protocols: its status and
-/// header fields. The body is not read.
-///
-/// # Examples
-///
-/// ```no_run
-/// # use straumr_ws::{ClientHandshake, DialError, Dialer, blocking};
-/// # let result = blocking::dial("ws://a.example/", &ClientHandshake::new(), &Dialer::new());
-/// if let Err(DialError::Refused(refusal)) = result {
-///     println!("{} {:?}", refusal.status(), refusal.header("retry-after"));
-/// }
-/// ```
-#[derive(Clone, PartialEq, Eq)]
-pub struct Refusal {
-    status: u16,
-    /// A head that was read without error.
-    head: Vec<u8>,
-}
-
-impl Refusal {
-    /// The HTTP status.
-    ///
-    /// # Examples
-    ///
-    /// See [`Refusal`].
-    #[must_use]
-    pub fn status(&self) -> u16 {
-        self.status
-    }
-
-    /// The header fields in order, names as the server wrote them.
-    ///
-    /// # Examples
-    ///
-    /// See [`Refusal`].
-    pub fn headers(&self) -> impl Iterator<Item = (&str, &[u8])> {
-        let head = head::split(&self.head).ok().flatten();
-        head.into_iter().flat_map(|h| h.fields())
-    }
-
-    /// The first field called `name`, in any case.
-    ///
-    /// # Examples
-    ///
-    /// See [`Refusal`].
-    #[must_use]
-    pub fn header(&self, name: &str) -> Option<&[u8]> {
-        self.headers()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value)
-    }
-}
-
-/// Header names only: a value can be a cookie.
-impl fmt::Debug for Refusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // budget: max_head: the names in one head
-        let names: Vec<&str> = self.headers().map(|(name, _)| name).collect();
-        f.debug_struct("Refusal")
-            .field("status", &self.status)
-            .field("headers", &names)
-            .finish()
     }
 }
 
@@ -918,6 +832,42 @@ mod tests {
             let mapped = http_url(&WsUrl::parse(ws).unwrap());
             assert_eq!(mapped.unwrap().as_str(), http);
         }
+    }
+
+    #[test]
+    fn test_connector_mapping_preserves_routing_and_wire_target() {
+        for (input, wire) in [
+            ("WS://Example.COM:80?x=%2f", "/?x=%2f"),
+            ("wss://example.com:443/a/%2e%2e/b", "/a/%2e%2e/b"),
+            ("ws://example.com./a/../b", "/a/../b"),
+            ("ws://[2001:db8::1]:9123/%FF?q=+%20", "/%FF?q=+%20"),
+            ("ws://127.0.0.1:8888//x", "//x"),
+        ] {
+            let ws = WsUrl::parse(input).unwrap();
+            let mapped = http_url(&ws).unwrap();
+            assert_eq!(mapped.port_or_known_default(), Some(ws.port()));
+            assert!(
+                mapped
+                    .host_str()
+                    .unwrap()
+                    .trim_matches(['[', ']'])
+                    .eq_ignore_ascii_case(ws.host())
+            );
+            let mut request = Vec::new();
+            ClientHandshake::with_nonce([0; 16])
+                .write_request(ws.authority(), ws.target(), &mut request)
+                .unwrap();
+            assert!(request.starts_with(format!("GET {wire} HTTP/1.1\r\n").as_bytes()));
+        }
+    }
+
+    #[test]
+    fn test_dial_deadline_overflow_is_reported() {
+        let dialer = Dialer::new().with_timeout(Duration::MAX);
+        let handshake = ClientHandshake::with_nonce([0; 16]);
+        let outcome =
+            future::block_on(dialer.open("ws://example.test/", &handshake, Driver::Blocking));
+        assert!(matches!(outcome, Err(DialError::DeadlineOverflow)));
     }
 
     #[test]
