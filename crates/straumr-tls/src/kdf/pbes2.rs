@@ -343,8 +343,8 @@ pub fn decrypt_with_limits(
     algid.finish().map_err(|_| Error::BadEncoding)?;
 
     let (kdf, salt) = parse_kdf_algid(&mut pbes2_params, limits)?;
-    let (cipher_kind, iv_bytes) = parse_cipher_algid(&mut pbes2_params)?;
-    if cipher_kind == CipherChoice::Aes256Cbc && !limits.allow_cbc {
+    let cipher = parse_cipher_algid(&mut pbes2_params)?;
+    if matches!(cipher, CipherParams::Aes256Cbc { .. }) && !limits.allow_cbc {
         return Err(Error::UnsupportedAlgorithm);
     }
     pbes2_params.finish().map_err(|_| Error::BadEncoding)?;
@@ -358,14 +358,8 @@ pub fn decrypt_with_limits(
     // The 32-byte AES key is derived inside each arm only after the cheap
     // structural checks, so no early return sits between derivation and
     // the wipe of our key copy.
-    match cipher_kind {
-        CipherChoice::Aes256Gcm => {
-            let nonce = Nonce96(
-                iv_bytes
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| Error::BadEncoding)?,
-            );
+    match cipher {
+        CipherParams::Aes256Gcm { nonce } => {
             if ciphertext.len() < AeadTag::LEN {
                 return Err(Error::Decryption);
             }
@@ -381,19 +375,14 @@ pub fn decrypt_with_limits(
                 .map_err(|_| Error::Decryption)?;
             Ok(buf)
         }
-        CipherChoice::Aes256Cbc => {
-            if iv_bytes.len() != 16 {
-                return Err(Error::BadEncoding);
-            }
+        CipherParams::Aes256Cbc { iv } => {
             if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
                 return Err(Error::Decryption);
             }
-            let mut iv_arr = [0u8; 16];
-            iv_arr.copy_from_slice(&iv_bytes);
             let mut buf = ciphertext.to_vec();
             let mut key = [0u8; 32];
             derive_key(password, &salt, &kdf, &mut key)?;
-            let mut cbc = Cbc::new(Aes256::new(&key), &iv_arr);
+            let mut cbc = Cbc::new(Aes256::new(&key), &iv);
             crate::zeroize::Zeroize::zeroize(&mut key[..]);
             cbc.decrypt(&mut buf).map_err(|_| Error::Decryption)?;
             // Constant-time PKCS#7 padding validation, then strip the padding.
@@ -490,9 +479,13 @@ fn parse_kdf_algid(
     Ok((prf_kdf, salt.to_vec()))
 }
 
-/// Decodes the cipher `AlgorithmIdentifier`, returning the cipher choice
-/// and the wire IV bytes.
-fn parse_cipher_algid(r: &mut Reader<'_>) -> Result<(CipherChoice, Vec<u8>), Error> {
+enum CipherParams {
+    Aes256Gcm { nonce: Nonce96 },
+    Aes256Cbc { iv: [u8; 16] },
+}
+
+/// Decodes the cipher `AlgorithmIdentifier` and validates its parameters.
+fn parse_cipher_algid(r: &mut Reader<'_>) -> Result<CipherParams, Error> {
     let mut cipher_seq = r.read_sequence().map_err(|_| Error::BadEncoding)?;
     let oid = parse_oid(cipher_seq.read_oid().map_err(|_| Error::BadEncoding)?)
         .map_err(|_| Error::BadEncoding)?;
@@ -500,19 +493,16 @@ fn parse_cipher_algid(r: &mut Reader<'_>) -> Result<(CipherChoice, Vec<u8>), Err
     if oid.as_slice() == OID_AES256_CBC_PAD {
         let iv = cipher_seq
             .read_octet_string()
-            .map_err(|_| Error::BadEncoding)?
-            .to_vec();
+            .map_err(|_| Error::BadEncoding)?;
         cipher_seq.finish().map_err(|_| Error::BadEncoding)?;
-        Ok((CipherChoice::Aes256Cbc, iv))
+        let iv = iv.try_into().map_err(|_| Error::BadEncoding)?;
+        Ok(CipherParams::Aes256Cbc { iv })
     } else if oid.as_slice() == OID_AES256_GCM {
         // GCMParameters ::= SEQUENCE { aes-nonce OCTET STRING,
         //                              aes-ICVlen INTEGER DEFAULT 12 }
         let mut gcm = cipher_seq.read_sequence().map_err(|_| Error::BadEncoding)?;
         cipher_seq.finish().map_err(|_| Error::BadEncoding)?;
-        let nonce = gcm
-            .read_octet_string()
-            .map_err(|_| Error::BadEncoding)?
-            .to_vec();
+        let nonce = gcm.read_octet_string().map_err(|_| Error::BadEncoding)?;
         // RFC 5084 §3.2: an absent aes-ICVlen means the DEFAULT of 12, not
         // the 16 we require. Treating absence as "fine" would split a
         // 12-byte-tag envelope at the wrong offset and misreport a mere
@@ -530,7 +520,8 @@ fn parse_cipher_algid(r: &mut Reader<'_>) -> Result<(CipherChoice, Vec<u8>), Err
             return Err(Error::UnsupportedAlgorithm);
         }
         gcm.finish().map_err(|_| Error::BadEncoding)?;
-        Ok((CipherChoice::Aes256Gcm, nonce))
+        let nonce = Nonce96(nonce.try_into().map_err(|_| Error::BadEncoding)?);
+        Ok(CipherParams::Aes256Gcm { nonce })
     } else {
         Err(Error::UnsupportedAlgorithm)
     }
