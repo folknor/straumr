@@ -72,16 +72,20 @@ impl CrlStore {
     /// Adds a CRL from its DER encoding. The CRL's signature is **not**
     /// verified at this point - verification happens during chain
     /// validation, where the issuer key is known. Only the wire-format
-    /// well-formedness is checked here (single SEQUENCE, parsable issuer,
-    /// internal algid consistency). [`StoreError`] identifies the failed check.
+    /// well-formedness is checked here (single SEQUENCE, readable entries
+    /// listing each serial once, parsable issuer, internal algid
+    /// consistency). [`StoreError`] identifies the failed check.
     pub fn add_der(&mut self, der: Vec<u8>) -> Result<(), StoreError> {
-        let crl = CertificateRevocationList::from_der(der).map_err(StoreError::Crl)?;
+        self.add(CertificateRevocationList::from_der(der).map_err(StoreError::Crl)?)
+    }
+
+    /// Adds a CRL already parsed; the checks of [`add_der`](Self::add_der)
+    /// that the type does not guarantee run here.
+    pub fn add(&mut self, crl: CertificateRevocationList) -> Result<(), StoreError> {
         crl.check_signature_algid_consistent()
             .map_err(StoreError::CrlAlgorithm)?;
-        // Cheap sanity: issuer must parse and entries must decode.
         crl.issuer().map_err(StoreError::CrlIssuer)?;
         let issuer_der = crl.issuer_der().map_err(StoreError::CrlIssuer)?.to_vec();
-        crl.entries().map_err(StoreError::CrlEntries)?;
         let d: [u8; 32] = <crate::hash::Sha256 as crate::hash::Digest>::digest(crl.to_der());
         self.push(StoredCrl { crl, issuer_der }, d);
         Ok(())
@@ -98,8 +102,7 @@ impl CrlStore {
 
     /// Adds a CRL from its PEM encoding (RFC 7468 `X509 CRL` label).
     pub fn add_pem(&mut self, pem: &str) -> Result<(), StoreError> {
-        let crl = CertificateRevocationList::from_pem(pem).map_err(StoreError::Crl)?;
-        self.add_der(crl.to_der().to_vec())
+        self.add(CertificateRevocationList::from_pem(pem).map_err(StoreError::Crl)?)
     }
 
     /// The number of CRLs held.

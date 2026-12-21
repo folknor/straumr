@@ -110,7 +110,7 @@ fn crl_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     let listed = CertificateRevocationList::from_der(crl.clone())
         .and_then(|list| {
             let serial = Certificate::from_der(leaf.clone())?.serial_number()?;
-            list.contains_serial(&serial)
+            Ok(list.contains_serial(&serial))
         })
         .map_err(|e| format!("{}: {e:?}", leaf_path.display()))?;
     if listed != (case == Case::Revoked) {

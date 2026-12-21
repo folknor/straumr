@@ -33,7 +33,9 @@
 //! See [`CertificateRevocationList`] and [`CrlBuilder`] for the read/write APIs.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use super::SerialNumber;
 
@@ -143,10 +145,18 @@ pub struct RevokedCertificate {
     pub reason: Option<CrlReason>,
 }
 
-/// A signed, DER-encoded X.509 v2 CRL.
+/// A signed, DER-encoded X.509 v2 CRL. Its entry list is parsed and checked
+/// once, when the value is made: a CRL whose entries cannot be read, or that
+/// lists a serial twice, never exists. Cloning shares the DER.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CertificateRevocationList {
+pub struct CertificateRevocationList(Arc<Listed>);
+
+#[derive(Debug, PartialEq, Eq)]
+struct Listed {
     der: Vec<u8>,
+    /// Where each listed serial's magnitude lies in `der`, sorted by the
+    /// magnitude's bytes, so a lookup is a binary search.
+    serials: Vec<Range<usize>>,
 }
 
 /// Builder for a [`CertificateRevocationList`].
@@ -220,7 +230,7 @@ impl CrlBuilder {
             &algid,
         )?;
         let sig = signer.sign(&tbs)?;
-        Ok(PreparedCrl { tbs, algid }.finish(&sig))
+        PreparedCrl { tbs, algid }.finish(&sig)
     }
 
     /// Begins two-phase signing for a CA key held outside the process
@@ -267,9 +277,11 @@ impl PreparedCrl {
     /// Assembles the final `CertificateList` from the externally produced
     /// `signature` (the raw `signatureValue` bytes, encoding as documented on
     /// the [`SignatureAlgId`] variant).
-    pub fn finish(self, signature: &[u8]) -> CertificateRevocationList {
+    /// The assembled DER goes through [`CertificateRevocationList::from_der`],
+    /// so a signed CRL meets every check a received one does.
+    pub fn finish(self, signature: &[u8]) -> Result<CertificateRevocationList, Error> {
         let der = encode_sequence(&[self.tbs, self.algid, encode_bit_string(signature)].concat());
-        CertificateRevocationList { der }
+        CertificateRevocationList::from_der(der)
     }
 }
 
@@ -319,6 +331,13 @@ fn encode_tbs_cert_list(
     crl_number: Option<&[u8]>,
     algid: &[u8],
 ) -> Result<Vec<u8>, Error> {
+    // A serial listed twice makes a CRL no parser here accepts: refused
+    // before anything is signed.
+    let mut serials: Vec<&[u8]> = entries.iter().map(|e| e.serial.magnitude()).collect();
+    serials.sort_unstable();
+    if serials.windows(2).any(|w| w[0] == w[1]) {
+        return Err(Error::Malformed);
+    }
     let mut body = Vec::new();
     // version = v2 (1) - required when extensions or v2 fields are present.
     body.extend_from_slice(&encode_integer(&[1]));
@@ -359,37 +378,53 @@ impl CertificateRevocationList {
     /// `crlExtensions` it carries are acceptable - in particular, any
     /// **unrecognized critical** top-level extension causes rejection
     /// (RFC 5280 §5.2), and a delta CRL (which we do not implement) is
-    /// refused. This fails closed, mirroring the certificate parser.
+    /// refused. Every `revokedCertificates` entry is parsed with the checks
+    /// of [`entries`](Self::entries), and a serial listed twice is refused.
+    /// This fails closed, mirroring the certificate parser.
     pub fn from_der(der: Vec<u8>) -> Result<Self, Error> {
         let mut r = Reader::new(&der);
         r.read_sequence()?;
         r.finish()?;
-        let crl = CertificateRevocationList { der };
-        crl.validate_extensions()?;
-        Ok(crl)
+        let unindexed = CertificateRevocationList(Arc::new(Listed {
+            der,
+            serials: Vec::new(),
+        }));
+        unindexed.validate_extensions()?;
+        let mut serials = Vec::new();
+        unindexed.each_entry(|magnitude, _, _| serials.push(magnitude))?;
+        // Never published without its index: an unindexed list would
+        // answer that nothing is revoked.
+        let Listed { der, .. } = Arc::try_unwrap(unindexed.0).map_err(|_| Error::Malformed)?;
+        // Compared by magnitude, as the lookups are. A serial listed twice
+        // is malformed: the two entries can disagree on date and reason, a
+        // differential on a signed object (CA/Browser Forum servercert issue
+        // 589; rustls-webpki and x509-limbo reject it too).
+        serials.sort_unstable_by(|a, b| der[a.clone()].cmp(&der[b.clone()]));
+        if serials.windows(2).any(|w| der[w[0].clone()] == der[w[1].clone()]) {
+            return Err(Error::Malformed);
+        }
+        Ok(CertificateRevocationList(Arc::new(Listed { der, serials })))
     }
 
     /// Parses a PEM `X509 CRL` document (RFC 7468 label). The decoded body
-    /// goes through exactly the checks of [`from_der`](Self::from_der): a
-    /// single SEQUENCE with no trailing bytes, plus the `crlExtensions`
-    /// validation.
+    /// goes through exactly the checks of [`from_der`](Self::from_der).
     pub fn from_pem(pem: &str) -> Result<Self, Error> {
         Self::from_der(pem_decode(pem, PEM_LABEL)?)
     }
 
     /// The DER encoding.
     pub fn to_der(&self) -> &[u8] {
-        &self.der
+        &self.0.der
     }
 
     /// The PEM encoding.
     pub fn to_pem(&self) -> String {
-        pem_encode(PEM_LABEL, &self.der)
+        pem_encode(PEM_LABEL, &self.0.der)
     }
 
     /// Splits the outer CRL into its three top-level parts.
     fn parts(&self) -> Result<CrlParts<'_>, Error> {
-        let mut outer = Reader::new(&self.der);
+        let mut outer = Reader::new(&self.0.der);
         let mut crl = outer.read_sequence()?;
         let tbs = crl.read_element()?;
         let sig_algid = crl.read_element()?;
@@ -441,7 +476,7 @@ impl CertificateRevocationList {
     /// Returns the DER bytes of the outer `signatureAlgorithm`
     /// AlgorithmIdentifier (RFC 5280 §5.1.1.2).
     pub(crate) fn outer_signature_algid_der(&self) -> Result<&[u8], Error> {
-        let mut outer = Reader::new(&self.der);
+        let mut outer = Reader::new(&self.0.der);
         let mut crl = outer.read_sequence()?;
         crl.read_element()?; // skip TBSCertList
         Ok(crl.read_element()?)
@@ -678,10 +713,29 @@ impl CertificateRevocationList {
         Ok(None)
     }
 
-    /// Iterates the `revokedCertificates` entries. Returns an empty list if
-    /// the field is absent.
+    /// The `revokedCertificates` entries, in the order the CRL lists them;
+    /// empty if the field is absent. Parsed again from the DER, which
+    /// [`from_der`](Self::from_der) already checked: lookups do not need this.
     pub fn entries(&self) -> Result<Vec<RevokedCertificate>, Error> {
         let mut out = Vec::new();
+        self.each_entry(|magnitude, revocation_date, reason| {
+            out.push(RevokedCertificate {
+                serial: SerialNumber::from_magnitude(&self.0.der[magnitude]),
+                revocation_date,
+                reason,
+            });
+        })?;
+        Ok(out)
+    }
+
+    /// Parses every `revokedCertificates` entry with all its checks, and
+    /// hands `f` where its serial's magnitude lies in the DER, its date and
+    /// its reason.
+    fn each_entry(
+        &self,
+        mut f: impl FnMut(Range<usize>, Time, Option<CrlReason>),
+    ) -> Result<(), Error> {
+        let der = &self.0.der;
         let mut seq = self.tbs_after_algid()?;
         seq.read_element()?; // issuer
         read_time(&mut seq)?; // thisUpdate
@@ -700,7 +754,18 @@ impl CertificateRevocationList {
             let mut list = r.read_sequence()?;
             while !list.is_empty() {
                 let mut entry = list.read_sequence()?;
-                let serial = SerialNumber::read(&mut entry)?;
+                // Minimal DER, so one sign pad at most, as SerialNumber::read.
+                let body = entry.read_unsigned_integer_bytes()?;
+                let magnitude = SerialNumber::without_sign_pad(body);
+                // A slice of `der`, so its place in it is its offset.
+                let start = (magnitude.as_ptr() as usize)
+                    .checked_sub(der.as_ptr() as usize)
+                    .ok_or(Error::Malformed)?;
+                let end = start
+                    .checked_add(magnitude.len())
+                    .filter(|&end| end <= der.len())
+                    .ok_or(Error::Malformed)?;
+                let serial = start..end;
                 let revocation_date = read_time(&mut entry)?;
                 let mut reason = None;
                 // Optional crlEntryExtensions (Extensions ::= SEQUENCE OF
@@ -757,37 +822,28 @@ impl CertificateRevocationList {
                 // No trailing bytes after crlEntryExtensions (the last field
                 // of the entry SEQUENCE).
                 entry.finish()?;
-                out.push(RevokedCertificate {
-                    serial,
-                    revocation_date,
-                    reason,
-                });
+                f(serial, revocation_date, reason);
             }
         }
-        // A serial listed twice is malformed: the two entries can disagree on
-        // date and reason, a differential on a signed object (CA/Browser Forum
-        // servercert issue 589; rustls-webpki and x509-limbo reject it too).
-        // Compared by magnitude, as `is_revoked` matches.
-        let mut serials: Vec<_> = out.iter().map(|entry| &entry.serial).collect();
-        serials.sort_unstable_by(|a, b| a.magnitude().cmp(b.magnitude()));
-        if serials.windows(2).any(|w| w[0] == w[1]) {
-            return Err(Error::Malformed);
-        }
-        Ok(out)
+        Ok(())
+    }
+
+    /// Whether the CRL lists this magnitude: a binary search of the index.
+    fn lists(&self, magnitude: &[u8]) -> bool {
+        let Listed { der, serials } = &*self.0;
+        serials
+            .binary_search_by(|range| der[range.clone()].cmp(magnitude))
+            .is_ok()
     }
 
     /// Checks a big-endian serial, allowing one leading zero sign pad.
-    pub fn is_revoked(&self, serial_be: &[u8]) -> Result<bool, Error> {
-        let magnitude = SerialNumber::without_sign_pad(serial_be);
-        Ok(self
-            .entries()?
-            .iter()
-            .any(|entry| entry.serial.magnitude() == magnitude))
+    pub fn is_revoked(&self, serial_be: &[u8]) -> bool {
+        self.lists(SerialNumber::without_sign_pad(serial_be))
     }
 
     /// Checks whether the CRL lists this serial number.
-    pub fn contains_serial(&self, serial: &SerialNumber) -> Result<bool, Error> {
-        Ok(self.entries()?.iter().any(|entry| &entry.serial == serial))
+    pub fn contains_serial(&self, serial: &SerialNumber) -> bool {
+        self.lists(serial.magnitude())
     }
 }
 
@@ -888,13 +944,18 @@ mod tests {
         crl.verify_signature_with(&issuer_pub).unwrap();
 
         // is_revoked matches on the magnitude.
-        assert!(crl.is_revoked(&[0x01]).unwrap());
-        assert!(crl.is_revoked(&[0x02, 0x03]).unwrap());
+        assert!(crl.is_revoked(&[0x01]));
+        assert!(crl.is_revoked(&[0x02, 0x03]));
         // Strict-DER canonical comparison: a sign-protection 0x00 is
-        // transparently stripped.
-        assert!(crl.is_revoked(&[0x00, 0x01]).unwrap());
+        // transparently stripped, once.
+        assert!(crl.is_revoked(&[0x00, 0x01]));
+        assert!(!crl.is_revoked(&[0x00, 0x00, 0x01]));
         // A different serial: not revoked.
-        assert!(!crl.is_revoked(&[0x07]).unwrap());
+        assert!(!crl.is_revoked(&[0x07]));
+        assert!(!crl.is_revoked(&[0x02]));
+        assert!(!crl.is_revoked(&[0x02, 0x03, 0x00]));
+        assert!(crl.contains_serial(&SerialNumber::from_magnitude(&[0, 0, 2, 3])));
+        assert!(!crl.contains_serial(&SerialNumber::from_magnitude(&[3])));
     }
 
     /// An `id-RSASSA-PSS` CRL signature carries its `RSASSA-PSS-params`
@@ -951,11 +1012,11 @@ mod tests {
                 .err(),
                 Some(Error::UnsupportedAlgorithm)
             );
-            assert!(crl.is_revoked(&[0x01]).unwrap());
+            assert!(crl.is_revoked(&[0x01]));
             // Two-phase: the same identifier, an external PSS signature.
             let prepared = build().prepare(alg_id).unwrap();
             let sig = signer.sign(prepared.tbs()).unwrap();
-            let two_phase = prepared.finish(&sig);
+            let two_phase = prepared.finish(&sig).unwrap();
             assert_eq!(two_phase.to_der(), crl.to_der());
             two_phase.verify_signature_with(&rsa_form).unwrap();
             let mut der = crl.to_der().to_vec();
@@ -993,7 +1054,7 @@ mod tests {
         // the prepared TBS bytes - no key was handed to the builder.
         let prepared = build().prepare(SignatureAlgId::RsaPkcs1Sha256).unwrap();
         let sig = signer.sign(prepared.tbs()).unwrap();
-        let two_phase = prepared.finish(&sig);
+        let two_phase = prepared.finish(&sig).unwrap();
 
         // RSA PKCS#1 v1.5 is deterministic, so the two paths are byte-identical.
         assert_eq!(one_shot.to_der(), two_phase.to_der());
@@ -1090,6 +1151,106 @@ mod tests {
         ));
     }
 
+    /// The builder cannot make the CRL the parser refuses: a serial listed
+    /// twice, also when only its magnitude repeats, fails before signing.
+    #[test]
+    fn builder_refuses_a_serial_listed_twice() {
+        let key = rsa_a();
+        let at = Time::utc(2026, 1, 2, 0, 0, 0);
+        for second in [&[0x05][..], &[0x00, 0x05]] {
+            let mut b = CrlBuilder::new(&issuer_dn(), Time::utc(2026, 1, 1, 0, 0, 0), None);
+            b.revoke(&[0x05], at.clone(), None)
+                .revoke(second, at.clone(), None);
+            assert!(matches!(
+                b.sign(&CertSigner::Rsa(&key)),
+                Err(Error::Malformed)
+            ));
+        }
+        let mut b = CrlBuilder::new(&issuer_dn(), Time::utc(2026, 1, 1, 0, 0, 0), None);
+        b.revoke(&[0x05], at.clone(), None)
+            .revoke(&[0x00, 0x05], at, None);
+        assert!(matches!(
+            b.prepare(SignatureAlgId::RsaPkcs1Sha256).map(drop),
+            Err(Error::Malformed)
+        ));
+    }
+
+    /// A CRL as a peer may send it, unsigned (nothing here verifies), with
+    /// these INTEGER bodies as its serials, in this order.
+    fn wire_crl(serials: &[&[u8]]) -> Vec<u8> {
+        let algid = algorithm_identifier(oid::SHA256_WITH_RSA, true);
+        let rdate = Time::utc(2026, 1, 2, 0, 0, 0).to_der_choice().unwrap();
+        let mut list = Vec::new();
+        for body in serials {
+            let entry = [encode_tlv(0x02, body), rdate.clone()].concat();
+            list.extend_from_slice(&encode_sequence(&entry));
+        }
+        let mut tbs = Vec::new();
+        tbs.extend_from_slice(&encode_integer(&[1]));
+        tbs.extend_from_slice(&algid);
+        tbs.extend_from_slice(&issuer_dn().to_der());
+        tbs.extend_from_slice(&Time::utc(2026, 1, 1, 0, 0, 0).to_der_choice().unwrap());
+        tbs.extend_from_slice(&encode_sequence(&list));
+        let tbs = encode_sequence(&tbs);
+        encode_sequence(&[tbs, algid, encode_bit_string(&[0])].concat())
+    }
+
+    /// Lookups against a list of mixed widths in no particular order, zero
+    /// and a sign-padded serial among them: both entry points, the one pad
+    /// `is_revoked` strips, and the wire order `entries` keeps.
+    #[test]
+    fn lookups_over_an_unsorted_list() {
+        let wire: [&[u8]; 6] = [&[0x00, 0x80], &[0x05], &[0x00], &[0x01, 0x00], &[0x7f], &[0x04, 0xff]];
+        let crl = CertificateRevocationList::from_der(wire_crl(&wire)).unwrap();
+        let order: Vec<_> = crl
+            .entries()
+            .unwrap()
+            .iter()
+            .map(|e| e.serial.magnitude().to_vec())
+            .collect();
+        let magnitudes: [&[u8]; 6] = [&[0x80], &[0x05], &[0x00], &[0x01, 0x00], &[0x7f], &[0x04, 0xff]];
+        assert_eq!(order, magnitudes.map(<[u8]>::to_vec));
+        for (query, listed) in [
+            (&[][..], false),
+            (&[0x00], true),
+            (&[0x00, 0x00], true),
+            (&[0x00, 0x00, 0x00], false),
+            (&[0x80], true),
+            (&[0x00, 0x80], true),
+            (&[0x00, 0x00, 0x80], false),
+            (&[0x7f], true),
+            (&[0x00, 0x7f], true),
+            (&[0x01], false),
+            (&[0x01, 0x00], true),
+            (&[0x01, 0x00, 0x00], false),
+            (&[0x04], false),
+            (&[0x04, 0xff], true),
+            (&[0x06], false),
+            (&[0xff], false),
+        ] {
+            assert_eq!(crl.is_revoked(query), listed, "{query:02x?}");
+        }
+        for magnitude in magnitudes {
+            assert!(crl.contains_serial(&SerialNumber::from_magnitude(magnitude)));
+        }
+        for absent in [&[0x01][..], &[0x81], &[0x01, 0x01], &[0x04, 0xfe]] {
+            assert!(!crl.contains_serial(&SerialNumber::from_magnitude(absent)));
+        }
+        assert!(crl.contains_serial(&SerialNumber::from_magnitude(&[])));
+    }
+
+    /// The same serial in two rows apart, as received: refused when made.
+    #[test]
+    fn a_received_serial_listed_twice_is_refused() {
+        let wire: [&[u8]; 4] = [&[0x05], &[0x01], &[0x00, 0x90], &[0x05]];
+        assert!(matches!(
+            CertificateRevocationList::from_der(wire_crl(&wire)),
+            Err(Error::Malformed)
+        ));
+        let unique: [&[u8]; 3] = [&[0x05], &[0x01], &[0x00, 0x90]];
+        assert!(CertificateRevocationList::from_der(wire_crl(&unique)).is_ok());
+    }
+
     #[test]
     fn rejects_unknown_version() {
         // Forge a TBSCertList carrying version=99. RFC 5280 §5.1 only
@@ -1151,8 +1312,11 @@ mod tests {
         let sig = signer.sign(&tbs).unwrap();
         let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
 
-        let crl = CertificateRevocationList::from_der(der).unwrap();
-        assert!(matches!(crl.entries(), Err(Error::Malformed)));
+        // Refused when the CRL is made: the entries are checked there.
+        assert!(matches!(
+            CertificateRevocationList::from_der(der),
+            Err(Error::Malformed)
+        ));
     }
 
     /// LOW: `entries()` used to be last-write-wins on a repeated `cRLReason`
@@ -1189,8 +1353,11 @@ mod tests {
         let sig = signer.sign(&tbs).unwrap();
         let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
 
-        let crl = CertificateRevocationList::from_der(der).unwrap();
-        assert!(matches!(crl.entries(), Err(Error::Malformed)));
+        // Refused when the CRL is made: the entries are checked there.
+        assert!(matches!(
+            CertificateRevocationList::from_der(der),
+            Err(Error::Malformed)
+        ));
     }
 
     /// Encodes one `Extension ::= SEQUENCE { OID, critical?, OCTET STRING }`.
@@ -1385,7 +1552,7 @@ mod tests {
             let parsed = CertificateRevocationList::from_der(crl.to_der().to_vec()).unwrap();
             parsed.verify_signature_with(&signer.public_key()).unwrap();
             assert_eq!(parsed.crl_number().unwrap(), Some(magnitude));
-            assert!(parsed.is_revoked(&[0x07]).unwrap());
+            assert!(parsed.is_revoked(&[0x07]));
             assert_eq!(parsed.entries().unwrap().len(), 1);
         }
 
@@ -1395,7 +1562,7 @@ mod tests {
         b.crl_number(1).crl_number(5);
         let prepared = b.prepare(SignatureAlgId::RsaPkcs1Sha256).unwrap();
         let sig = signer.sign(prepared.tbs()).unwrap();
-        let crl = prepared.finish(&sig);
+        let crl = prepared.finish(&sig).unwrap();
         let parsed = CertificateRevocationList::from_der(crl.to_der().to_vec()).unwrap();
         assert_eq!(parsed.crl_number().unwrap(), Some(alloc::vec![0x05]));
 
@@ -1425,7 +1592,7 @@ mod tests {
         let b = CrlBuilder::new(&dn, Time::utc(2026, 1, 1, 0, 0, 0), None);
         let crl = b.sign(&signer).unwrap();
         assert!(crl.entries().unwrap().is_empty());
-        assert!(!crl.is_revoked(&[0x42]).unwrap());
+        assert!(!crl.is_revoked(&[0x42]));
         assert!(crl.next_update().unwrap().is_none());
     }
 }

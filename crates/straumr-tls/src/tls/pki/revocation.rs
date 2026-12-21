@@ -377,10 +377,9 @@ pub(super) fn check_revocation(
             continue;
         }
         usable = true;
-        if crl
-            .contains_serial(&cert.serial)
-            .map_err(|_| PathError::RevocationUndetermined)?
-        {
+        // A list whose entries cannot be read is never constructed, so the
+        // lookup has no failure to fold into RevocationUndetermined.
+        if crl.contains_serial(&cert.serial) {
             return Err(PathError::Revoked);
         }
     }

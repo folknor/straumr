@@ -174,7 +174,6 @@ pub enum StoreError {
     Crl(crate::x509::Error),
     CrlAlgorithm(crate::x509::Error),
     CrlIssuer(crate::x509::Error),
-    CrlEntries(crate::x509::Error),
 }
 
 impl core::fmt::Display for StoreError {
@@ -187,7 +186,6 @@ impl core::fmt::Display for StoreError {
             Self::Crl(e) => write!(f, "invalid CRL ({e})"),
             Self::CrlAlgorithm(e) => write!(f, "invalid CRL signature algorithm ({e})"),
             Self::CrlIssuer(e) => write!(f, "invalid CRL issuer ({e})"),
-            Self::CrlEntries(e) => write!(f, "invalid CRL entries ({e})"),
         }
     }
 }
@@ -198,8 +196,7 @@ impl core::error::Error for StoreError {
             Self::Certificate(e)
             | Self::Crl(e)
             | Self::CrlAlgorithm(e)
-            | Self::CrlIssuer(e)
-            | Self::CrlEntries(e) => Some(e),
+            | Self::CrlIssuer(e) => Some(e),
             Self::UnsupportedCritical(_) => None,
         }
     }
