@@ -1,5 +1,8 @@
-use super::{Reader, Reply, ReplyBody, Source, SyncReader, coding::score};
-use crate::{OutgoingBody, RequestHead, Response};
+use super::{
+    Reader, Reply, ReplyBody, Source, SyncReader,
+    coding::{ContentCoding, unavailable},
+};
+use crate::{OutgoingBody, RequestHead};
 use futures_lite::{AsyncRead, io::Cursor};
 use std::{
     io,
@@ -280,17 +283,13 @@ impl Reply {
         {
             self.response = self.response.header("vary", "Accept-Encoding");
         }
-        let identity = score(h, "identity");
-        let gzip = score(h, "gzip");
-        let zstd = score(h, "zstd");
-        if gzip.max(zstd) < identity || gzip.max(zstd) == 0 {
-            return if identity == 0 {
-                Response::new(406).header("vary", "Accept-Encoding").into()
-            } else {
-                self
-            };
+        let Some(coding) = ContentCoding::ranked(h).find(|c| *c != ContentCoding::Br) else {
+            return unavailable();
+        };
+        if coding == ContentCoding::Identity {
+            return self;
         }
-        let (name, codec, prefix) = if zstd >= gzip {
+        let (codec, prefix) = if coding == ContentCoding::Zstd {
             let codec = mzstd::Level::try_from(options.zstd_level)
                 .map_err(|_| {
                     io::Error::new(
@@ -313,13 +312,13 @@ impl Reply {
                     return error.into();
                 }
             };
-            ("zstd", codec, vec![])
+            (codec, vec![])
         } else {
             let mut header = vec![31, 139, 8, 0];
             header.extend_from_slice(&options.gzip_mtime.to_le_bytes());
             // XFL=4 describes the fixed fast deflate encoder.
             header.extend_from_slice(&[4, options.gzip_os]);
-            ("gzip", Codec::gzip(), header)
+            (Codec::gzip(), header)
         };
         let codec = Pooled(Some(codec));
         let (source, left) = match self.body {
@@ -336,7 +335,7 @@ impl Reply {
             }
             ReplyBody::Upgrade(_) => unreachable!("excluded before negotiation"),
         };
-        let response = self.response.header("content-encoding", name);
+        let response = self.response.header("content-encoding", coding.token());
         let output = Cursor::new(prefix);
         let done = false;
         match source {
@@ -393,7 +392,8 @@ mod tests {
         let ServerEvent::Request(head) = conn.poll().unwrap() else {
             panic!("request")
         };
-        let response = Response::new(200).header("Cache-Control", r#"example="x,no-transform,y""#);
+        let response =
+            crate::Response::new(200).header("Cache-Control", r#"example="x,no-transform,y""#);
         let denied = Reply::from(
             response
                 .clone()
@@ -424,6 +424,6 @@ mod tests {
         let ServerEvent::Request(head) = conn.poll().unwrap() else {
             panic!("request")
         };
-        assert_eq!(score(&head, "gzip"), 0);
+        assert!(ContentCoding::ranked(&head).next().is_none());
     }
 }

@@ -10,7 +10,7 @@ use std::{
 };
 use straumr_server::{
     BodyLimit, Response,
-    blocking::{self, BodyError, ConnectionPolicy, Decision, ListenerEvent, Phase},
+    blocking::{self, BodyError, Decision, ListenerEvent, Phase},
     tls::{Acceptor, Identity, Info},
     web::{self, App, ContextInfo, Reply, runtime},
 };
@@ -140,7 +140,10 @@ fn start(kind: Kind, acceptor: Acceptor, handshake: Duration, connections: usize
     match kind {
         Kind::Blocking => {
             let config = blocking::Config {
-                connection: ConnectionPolicy::KeepAlive,
+                exchange: straumr_server::ExchangeConfig {
+                    keep_alive: true,
+                    ..Default::default()
+                },
                 admission: straumr_server::Admission {
                     handshake_timeout: handshake,
                     max_connections: connections,
@@ -480,7 +483,7 @@ fn websocket_over_the_threaded_listener() {
 fn truncated_upload_and_disconnects() {
     let id = identity();
     let config = blocking::Config {
-        connection: ConnectionPolicy::CancelOnDisconnect,
+        cancel_on_disconnect: true,
         ..blocking::Config::default()
     };
     let server = blocking::Server::bind("127.0.0.1:0", config)

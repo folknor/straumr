@@ -14,7 +14,10 @@ fn socket() -> (TcpListener, std::net::SocketAddr) {
 }
 fn config() -> Config {
     Config {
-        keep_alive: false,
+        exchange: straumr_server::ExchangeConfig {
+            keep_alive: false,
+            ..straumr_server::ExchangeConfig::streaming()
+        },
         ..Config::default()
     }
 }

@@ -14,7 +14,7 @@ async fn main() -> io::Result<()> {
     let mut app = App::default();
     app.route("GET", "/ws", BodyLimit(0), |req| async move {
         match ws::AcceptPolicy::new()
-            .with_secure(false)
+            .with_endpoint(ws::Endpoint::Known(ws::Transport::Plain))
             .upgrade(&req.head.view())
         {
             Ok(upgrade) => {

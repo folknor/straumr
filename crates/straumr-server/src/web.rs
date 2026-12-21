@@ -45,10 +45,10 @@ pub use app::{App, Next};
 pub use body::{BlockingBody, Body};
 use body::{Incoming, Packet};
 pub use params::{Params, RawPath};
-pub use reply::Reply;
 #[cfg(feature = "compression")]
 use reply::SyncReader;
 use reply::{Producer, Reader, ReplyBody, Source, Upgrade};
+pub use reply::{Reply, RequestFailure};
 pub mod blocking;
 pub(crate) mod drive;
 #[cfg(unix)]
@@ -59,7 +59,7 @@ pub use crate::blocking::StopToken;
 pub use drive::{Config, Upgraded, serve_connection};
 pub use sync::{SyncNext, Threads};
 #[cfg(any(feature = "compression", feature = "files"))]
-mod coding;
+pub mod coding;
 #[cfg(feature = "compression")]
 mod compress;
 #[cfg(feature = "compression")]
@@ -72,6 +72,7 @@ pub mod headers;
 pub mod multipart;
 #[cfg(feature = "tokio")]
 pub mod runtime;
+pub mod sse;
 
 #[derive(Clone, Default)]
 pub struct ContextInfo {
@@ -100,6 +101,7 @@ pub struct Request {
     pub params: Params,
     /// This thread may block: it is the connection's own or a worker.
     inline: bool,
+    route_unknown_expectations: bool,
     /// Where offloaded work runs: the serving driver's, or one set by the
     /// caller. None means the process-wide default.
     threads: Option<Threads>,
@@ -124,6 +126,7 @@ impl Request {
             info: ContextInfo::default(),
             params: Params::default(),
             inline: false,
+            route_unknown_expectations: false,
             threads: None,
             #[cfg(feature = "tokio")]
             runtime: None,

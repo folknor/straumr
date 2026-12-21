@@ -38,7 +38,10 @@ async fn slow_reader_silence_and_truncation() {
         });
         peer.write_all(GET).await.unwrap();
         let cfg = Config {
-            write_timeout: SHORT,
+            transport: straumr_server::TransportConfig {
+                write_timeout: SHORT,
+                ..Default::default()
+            },
             silence: SHORT,
             ..Config::default()
         };
@@ -160,7 +163,7 @@ async fn idle_and_handshake_do_not_block_drain() {
         let (mut tx, reply) = runtime::sse();
         tokio::spawn(async move {
             rx.wait_for(|v| *v).await.unwrap();
-            tx.write_all(headers::event(None, None, "bye").unwrap().as_bytes())
+            tx.write_all(sse::event(None, None, "bye").unwrap().as_bytes())
                 .await
                 .unwrap();
         });
@@ -237,6 +240,22 @@ async fn cancelled_demand_and_error_latch() {
         let (mut peer, s) = tokio::io::duplex(2048);
         let mut app = App::default();
         app.permissive_cors();
+        app.layer(move |r, next| async move {
+            use straumr_server::blocking::FailureCause;
+            let reply = next.run(r).await;
+            match test {
+                0 => assert_eq!(reply.request_failure(), None),
+                1 => assert_eq!(
+                    reply.request_failure(),
+                    Some(RequestFailure::Upload(FailureCause::Timeout))
+                ),
+                _ => assert!(matches!(
+                    reply.request_failure(),
+                    Some(RequestFailure::Upload(FailureCause::Malformed(_)))
+                )),
+            }
+            reply
+        });
         app.route("POST", "/", BodyLimit(4096), move |mut r| async move {
             use futures_lite::AsyncReadExt;
             if test == 0 {
@@ -263,8 +282,11 @@ async fn cancelled_demand_and_error_latch() {
             peer.write_all(b"nothex\r\n").await.unwrap();
         }
         let cfg = Config {
+            transport: straumr_server::TransportConfig {
+                linger_timeout: SHORT,
+                ..Default::default()
+            },
             upload_timeout: SHORT,
-            linger_timeout: SHORT,
             ..Config::default()
         };
         timeout(
@@ -294,9 +316,12 @@ async fn separate_idle_timer() {
         Response::new(204).into()
     });
     let cfg = Config {
-        head_timeouts: straumr_server::HeadTimeouts {
-            head: SHORT,
-            idle: Some(Duration::from_millis(500)),
+        exchange: straumr_server::ExchangeConfig {
+            head_timeouts: straumr_server::HeadTimeouts {
+                head: SHORT,
+                idle: Some(Duration::from_millis(500)),
+            },
+            ..straumr_server::ExchangeConfig::streaming()
         },
         ..Config::default()
     };
@@ -381,6 +406,12 @@ async fn request_budget_covers_upload_and_handler_but_not_subscription() {
     let mut app = App::default();
     app.layer(|r, next| async move {
         let reply = next.run(r).await;
+        if reply.response().status() == 503 {
+            assert_eq!(
+                reply.request_failure(),
+                Some(RequestFailure::RequestTimeout)
+            );
+        }
         reply.header("x-observed", "yes")
     });
     app.request_timeout(SHORT);
@@ -408,7 +439,10 @@ async fn request_budget_covers_upload_and_handler_but_not_subscription() {
         let (mut peer, s) = tokio::io::duplex(1024);
         peer.write_all(request.as_bytes()).await.unwrap();
         let cfg = Config {
-            linger_timeout: Duration::ZERO,
+            transport: straumr_server::TransportConfig {
+                linger_timeout: Duration::ZERO,
+                ..Default::default()
+            },
             ..Config::default()
         };
         timeout(
@@ -553,7 +587,10 @@ async fn zero_linger_still_finishes_the_response() {
         Response::new(403).into()
     });
     let config = Config {
-        linger_timeout: Duration::ZERO,
+        transport: straumr_server::TransportConfig {
+            linger_timeout: Duration::ZERO,
+            ..Default::default()
+        },
         ..Config::default()
     };
     timeout(
@@ -616,10 +653,13 @@ async fn partial_head_timeout_uses_configured_presentation() {
     app.permissive_cors();
     for head_errors in [HeadErrors::Detailed, HeadErrors::Empty] {
         let cfg = Config {
-            head_errors,
-            head_timeouts: HeadTimeouts {
-                head: SHORT,
-                idle: None,
+            exchange: straumr_server::ExchangeConfig {
+                head_errors,
+                head_timeouts: HeadTimeouts {
+                    head: SHORT,
+                    idle: None,
+                },
+                ..straumr_server::ExchangeConfig::streaming()
             },
             ..Config::default()
         };
@@ -752,4 +792,18 @@ async fn invalid_listener_ranges_fail_before_serving() {
         .await
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn total_deadline_preempts_the_first_read() {
+    let (s, _peer) = tokio::io::duplex(256);
+    let mut cfg = Config::default();
+    cfg.transport.connection_timeout = Some(Duration::ZERO);
+    let result = timeout(
+        SHORT,
+        runtime::serve_connection(s, &App::default(), cfg, ContextInfo::default()),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result,Err(e) if e.kind()==io::ErrorKind::TimedOut));
 }

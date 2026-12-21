@@ -1,4 +1,5 @@
 use super::*;
+use crate::HeadErrors;
 
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
 const EXPECT: &[u8] =
@@ -108,8 +109,11 @@ fn partial_output_and_flush_share_one_deadline() {
         stream.write_size = size;
         stream.delay = delay;
         let config = Config {
-            write_timeout: ms(10),
-            clocks: clocks(),
+            transport: crate::TransportConfig {
+                write_timeout: ms(10),
+                clocks: clocks(),
+                ..Default::default()
+            },
             ..Config::default()
         };
         let result = Driver::new(config, clock(), None).drive(&mut stream, &reject);
@@ -132,12 +136,18 @@ fn absolute_head_budget_includes_drips_and_accept_to_dispatch() {
         stream.delay[0] = ms(3);
         stream.read_size = 1;
         let config = Config {
-            head_timeouts: crate::HeadTimeouts {
-                head: ms(10),
-                idle: None,
+            exchange: crate::ExchangeConfig {
+                head_timeouts: crate::HeadTimeouts {
+                    head: ms(10),
+                    idle: None,
+                },
+                ..Default::default()
             },
-            linger_timeout: ms(0),
-            clocks: clocks(),
+            transport: crate::TransportConfig {
+                linger_timeout: ms(0),
+                clocks: clocks(),
+                ..Default::default()
+            },
             ..Config::default()
         };
         Driver::new(config, start, None)
@@ -163,9 +173,12 @@ fn interim_uses_body_budget_and_failed_interim_never_starts_final() {
             stream.write_size = 1;
         }
         let config = Config {
+            transport: crate::TransportConfig {
+                linger_timeout: ms(0),
+                clocks: clocks(),
+                ..Default::default()
+            },
             body_timeout: ms(10),
-            linger_timeout: ms(0),
-            clocks: clocks(),
             ..Config::default()
         };
         let result = Driver::new(config, clock(), None).drive(&mut stream, &|_, _| -> Answer {
@@ -196,8 +209,11 @@ fn outer_expiry_suppresses_completion_or_output() {
         let mut stream = Script::new(EXPECT);
         stream.delay[0] = ms(6);
         let config = Config {
-            connection_timeout: Some(ms(10)),
-            clocks: clocks(),
+            transport: crate::TransportConfig {
+                connection_timeout: Some(ms(10)),
+                clocks: clocks(),
+                ..Default::default()
+            },
             ..Config::default()
         };
         let result = Driver::new(config, clock(), None).drive(&mut stream, &|_, _| -> Answer {
@@ -226,16 +242,19 @@ fn only_unread_input_lingers_within_both_caps_even_at_zero() {
         stream.read_size = head.len();
         stream.delay[0] = ms(1);
         let config = Config {
-            linger_timeout: ms(time),
-            linger_bytes: bytes,
-            clocks: clocks(),
+            transport: crate::TransportConfig {
+                linger_timeout: ms(time),
+                linger_bytes: bytes,
+                clocks: clocks(),
+                ..Default::default()
+            },
             ..Config::default()
         };
         // Restrict each discard to a byte for the time-cap case.
         let mut config = config;
         if time == 3 {
             stream.read_size = 1;
-            config.head_timeouts.head = Duration::from_secs(1);
+            config.exchange.head_timeouts.head = Duration::from_secs(1);
         }
         Driver::new(config, clock(), None)
             .drive(&mut stream, &reject)
@@ -252,22 +271,37 @@ fn independent_collection_cap_and_bare_errors() {
         b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n1\r\nc\r\n0\r\n\r\n",
     ] {
         CLOCK.set(Instant::now());
-        let mut stream=Script::new(input);
-        let config=Config {collection_limit:BodyLimit(2),clocks: clocks(), ..Config::default()};
-        Driver::new(config,clock(),None).drive(&mut stream,&|_,_|->Answer {
-            Decision::ReadBody(|body,_|{
-                assert!(matches!(body,Err(BodyError::TooLarge)));
-                Ok(Response::new(413))
+        let mut stream = Script::new(input);
+        let config = Config {
+            transport: crate::TransportConfig {
+                clocks: clocks(),
+                ..Default::default()
+            },
+            collection_limit: BodyLimit(2),
+            ..Config::default()
+        };
+        Driver::new(config, clock(), None)
+            .drive(&mut stream, &|_, _| -> Answer {
+                Decision::ReadBody(|body, _| {
+                    assert!(matches!(body, Err(BodyError::TooLarge)));
+                    Ok(Response::new(413))
+                })
             })
-        }).unwrap();
+            .unwrap();
         assert!(stream.output.starts_with(b"HTTP/1.1 413 "));
     }
     for input in [&b"GET / HTTP/1.1\r\n\r\n"[..], b"GET /"] {
         CLOCK.set(Instant::now());
         let mut stream = Script::new(input);
         let config = Config {
-            head_errors: HeadErrors::Empty,
-            clocks: clocks(),
+            exchange: crate::ExchangeConfig {
+                head_errors: HeadErrors::Empty,
+                ..Default::default()
+            },
+            transport: crate::TransportConfig {
+                clocks: clocks(),
+                ..Default::default()
+            },
             ..Config::default()
         };
         Driver::new(config, clock(), None)
@@ -293,17 +327,23 @@ fn empty_policy_closes_on_partial_timeout_and_tiny_heads_still_detect_h2() {
         stream.read_size = 1;
         stream.delay[0] = ms(1);
         let config = Config {
-            head_timeouts: crate::HeadTimeouts {
-                head: if input.len() == 5 { ms(3) } else { ms(100) },
-                idle: None,
+            exchange: crate::ExchangeConfig {
+                head_timeouts: crate::HeadTimeouts {
+                    head: if input.len() == 5 { ms(3) } else { ms(100) },
+                    idle: None,
+                },
+                limits: crate::Limits::new()
+                    .try_with_max_start_line(16)
+                    .unwrap()
+                    .try_with_max_header_bytes(2)
+                    .unwrap(),
+                head_errors: HeadErrors::Empty,
+                ..Default::default()
             },
-            limits: crate::Limits::new()
-                .try_with_max_start_line(16)
-                .unwrap()
-                .try_with_max_header_bytes(2)
-                .unwrap(),
-            head_errors: HeadErrors::Empty,
-            clocks: clocks(),
+            transport: crate::TransportConfig {
+                clocks: clocks(),
+                ..Default::default()
+            },
             ..Config::default()
         };
         Driver::new(config, clock(), None)
@@ -316,18 +356,21 @@ fn empty_policy_closes_on_partial_timeout_and_tiny_heads_still_detect_h2() {
 
 #[cfg(feature = "web")]
 #[test]
-fn standalone_web_adapter_uses_one_connection_deadline() {
+fn standalone_web_socket_uses_one_connection_deadline() {
     use crate::web::drive::{Config, Wire};
     use futures_lite::future::block_on;
 
     let cfg = Config {
-        connection_timeout: Some(ms(10)),
-        clocks: clocks(),
+        transport: crate::TransportConfig {
+            connection_timeout: Some(ms(10)),
+            clocks: clocks(),
+            ..Default::default()
+        },
         ..Config::default()
     };
     let mut stream = Script::new(GET);
     stream.delay[0] = ms(6);
-    let mut wire = adapter::Socket::new(stream, &cfg);
+    let mut wire = transport::Socket::new(stream, &cfg);
     let request_budget = Deadline::new(clock(), ms(100));
     assert_eq!(block_on(wire.read(&mut [0], request_budget)).unwrap(), 1);
     let error = block_on(wire.read(&mut [0], request_budget)).unwrap_err();

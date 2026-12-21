@@ -17,7 +17,7 @@ fn server() -> Server {
     Server::bind(
         "127.0.0.1:0",
         Config {
-            connection: ConnectionPolicy::CancelOnDisconnect,
+            cancel_on_disconnect: true,
             ..Config::default()
         },
     )
@@ -60,7 +60,14 @@ enum End {
 }
 
 #[test]
-fn waiting_drop_withdraws_only_unclaimed_jobs() {
+fn waiting_drop_withdraws_unclaimed_jobs() {
+    for end in [End::Fin, End::BufferedFin, End::Abort, End::Deadline] {
+        exercise(end, false);
+    }
+}
+
+#[test]
+fn waiting_drop_preserves_claimed_jobs() {
     for end in [
         End::Fin,
         End::BufferedFin,
@@ -68,12 +75,7 @@ fn waiting_drop_withdraws_only_unclaimed_jobs() {
         End::Deadline,
         End::Reply,
     ] {
-        for claim in [false, true] {
-            if end == End::Reply && !claim {
-                continue;
-            }
-            exercise(end, claim);
-        }
+        exercise(end, true);
     }
 }
 
@@ -87,8 +89,11 @@ fn exercise(end: End, claim: bool) {
     let s = Server::bind(
         "127.0.0.1:0",
         Config {
-            connection: ConnectionPolicy::CancelOnDisconnect,
-            connection_timeout: (end == End::Deadline).then_some(Duration::from_secs(1)),
+            transport: straumr_server::TransportConfig {
+                connection_timeout: (end == End::Deadline).then_some(Duration::from_secs(1)),
+                ..Default::default()
+            },
+            cancel_on_disconnect: true,
             ..Config::default()
         },
     )
@@ -165,13 +170,24 @@ fn exercise(end: End, claim: bool) {
         End::Fin | End::BufferedFin => Some((Phase::Completion, ErrorKind::ConnectionAborted)),
         End::Reset => Some((Phase::Completion, ErrorKind::ConnectionReset)),
         End::Deadline => Some((Phase::Connection, ErrorKind::TimedOut)),
-        End::Abort => Some((Phase::Completion, ErrorKind::Interrupted)),
+        End::Abort => Some((Phase::Completion, ErrorKind::ConnectionAborted)),
         End::Reply => None,
     };
     if let Some(expected) = expected {
         let event = events.recv_timeout(TIME).unwrap();
         match event {
-            ListenerEvent::Failure { phase, error, .. } => {
+            ListenerEvent::Failure {
+                phase,
+                error,
+                cause,
+                ..
+            } => {
+                let reason = match end {
+                    End::Abort => Cancelled::Forced,
+                    End::Deadline => Cancelled::ConnectionDeadline,
+                    _ => Cancelled::PeerDisconnected(expected.1),
+                };
+                assert_eq!(cause, FailureCause::Cancelled(reason));
                 assert_eq!((phase, error.kind()), expected);
             }
             other => panic!("{other:?}"),

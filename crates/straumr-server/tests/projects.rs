@@ -80,14 +80,14 @@ async fn portal_over_unix() {
             "text/html",
             &[files::Asset {
                 data: b"<p>hello</p>",
-                encoding: "identity",
+                encoding: coding::ContentCoding::Identity,
                 etag: "\"page\"",
             }],
         )
     });
     app.route("GET", "/api/events", BodyLimit(0), |_| async {
         let (mut tx, reply) = runtime::sse();
-        tx.write_all(headers::event(Some("1"), None, "ready").unwrap().as_bytes())
+        tx.write_all(sse::event(Some("1"), None, "ready").unwrap().as_bytes())
             .await
             .unwrap();
         reply

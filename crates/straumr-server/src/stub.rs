@@ -155,11 +155,11 @@ impl Reply {
         stream: &mut &TcpStream,
         conn: &mut ServerConn,
     ) -> io::Result<ControlFlow<()>> {
-        let deadline = driver.write_deadline();
+        let deadline = driver.io.write_deadline();
         let pause = |delay: Duration| -> io::Result<()> {
             if !delay.is_zero() {
-                thread::sleep(delay.min(driver.left(deadline)?));
-                driver.left(deadline)?;
+                thread::sleep(delay.min(driver.io.left(deadline)?));
+                driver.io.left(deadline)?;
             }
             Ok(())
         };
@@ -167,7 +167,7 @@ impl Reply {
         let Some(response) = self.response else {
             return Ok(ControlFlow::Break(()));
         };
-        let date = driver.date();
+        let date = driver.io.date();
         let mut out = Vec::new();
         let (plan, response) =
             crate::exchange::head_out(conn, Ok(response), &date, &mut out, |error| {
@@ -175,7 +175,7 @@ impl Reply {
                     kind: error.kind(),
                 });
             })?;
-        driver.output(stream, deadline, &[&out])?;
+        driver.io.output(stream, deadline, &[&out])?;
         // The plan alone says whether a body follows (none for HEAD).
         let chunks = match plan {
             BodyPlan::Raw => vec![response.body_bytes().unwrap_or_default()],
@@ -191,9 +191,9 @@ impl Reply {
                     out.clear();
                     conn.send_body(token, data, &mut out)
                         .map_err(io::Error::other)?;
-                    driver.output(stream, deadline, &[&out])?;
+                    driver.io.output(stream, deadline, &[&out])?;
                 } else {
-                    driver.output(stream, deadline, &[data])?;
+                    driver.io.output(stream, deadline, &[data])?;
                 }
             }
             if let Some(left) = &mut remaining {
@@ -208,7 +208,7 @@ impl Reply {
         {
             out.clear();
             conn.end_body(token, &mut out).map_err(io::Error::other)?;
-            driver.output(stream, deadline, &[&out])?;
+            driver.io.output(stream, deadline, &[&out])?;
         }
         Ok(if remaining == Some(0) {
             ControlFlow::Break(())
@@ -296,6 +296,7 @@ impl Stub {
         config: Config,
         limit: usize,
     ) -> io::Result<Self> {
+        config.validate_simple()?;
         let server = Server::bind("127.0.0.1:0", config)?;
         let addr = server.local_addr()?;
         let stop = server.shutdown_handle();
@@ -435,16 +436,11 @@ impl<'a> Incomplete<'a> {
         let body = match body {
             Ok(body) => body,
             Err(error) => {
-                self.cause = match &error {
-                    BodyError::Timeout => io::ErrorKind::TimedOut,
-                    BodyError::Io(e) => e.kind(),
-                    _ => io::ErrorKind::InvalidData,
-                };
+                self.cause = error.io_kind();
                 return Reply::new(match error {
-                    BodyError::Timeout => Response::new(408),
                     BodyError::TooLarge => Response::from_error(&HttpError::BodyTooLarge),
                     BodyError::Malformed(error) => Response::from_error(&error),
-                    BodyError::Io(_) => Response::new(400),
+                    other => Response::new(other.status()),
                 });
             }
         };

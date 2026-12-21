@@ -48,7 +48,15 @@ stub both use `Config::collection_limit`. Set this, each web route limit, and
 the cap passed to `Body::collect` in decoded bytes with `BodyLimit(n)`. Collecting
 after a partial read still respects the route's remaining budget.
 
-All three drivers use `HeadErrors::Detailed` by default. Set `head_errors` to
+Both server configurations group clocks, TCP options and connection, write
+and linger budgets under `transport`. A zero linger timeout skips discarding
+unread input while retaining the write budget for shutdown. Under `exchange`,
+the callback server defaults to a single request with parser body limits.
+Web servers use `ExchangeConfig::streaming()` for persistent connections with
+per-route limits. Set `exchange.route_unknown_expectations` to pass unknown
+expectations to the handler. Otherwise the server answers 417.
+
+All three drivers use `HeadErrors::Detailed` by default. Set `exchange.head_errors` to
 `HeadErrors::Empty` for empty error bodies and silent close on partial head
 timeout, incomplete EOF or HTTP/2 preface.
 
@@ -122,6 +130,11 @@ so that each listener can trust its own forwarding header. When the limit is rea
 idle keep-alive connections make room for new peers. `shutdown()` lets requests
 in progress finish within `drain_timeout`, `abort()` does not wait.
 
+Middleware can distinguish a request deadline (503) from an upload timeout
+(408) with `reply.request_failure()`. An upload failure forces close. A
+buffered application error keeps its status and content. For other replies,
+including streams and handler I/O errors, the upload failure sets the status.
+
 Middleware inspects a reply with `reply.response()` and adds fields with
 `reply.header(name, value)`. Unknown-length streams use chunked framing on
 HTTP/1.1 and end at connection close on HTTP/1.0.
@@ -133,7 +146,7 @@ limit with synchronous handlers and middleware.
 
 ```rust
 use std::time::Duration;
-use straumr_server::{BodyLimit, web::{App, Reply, headers}};
+use straumr_server::{BodyLimit, web::{App, Reply, sse}};
 
 let mut app = App::default();
 app.blocking_route("GET", "/events", BodyLimit(0), |req| {
@@ -141,7 +154,7 @@ app.blocking_route("GET", "/events", BodyLimit(0), |req| {
     Reply::events(move |out| {
         // True when the server stops.
         while !info.wait_stop(Duration::from_secs(15)) {
-            out.write_all(headers::HEARTBEAT)?;
+            out.write_all(sse::HEARTBEAT)?;
             out.flush()?;
         }
         Ok(())
@@ -155,8 +168,10 @@ With `tokio`, the same `App` runs on tasks. `route` takes async handlers.
 Blocking handlers work here too, on worker threads, and `route` works on the
 blocking server for futures that need no Tokio. The second argument stops the
 server when it completes, and active requests then get `drain_timeout` to
-finish. A Tokio `Server` serves one listener; give each its own
-`Server::listener` number to tell them apart in `info.listener`.
+finish. Pass an array or vector of TCP listeners to `Server::tcp` to share
+admission and shutdown. For mixed transports, pass `runtime::Listener`
+values to `Server::serve`. In both cases `info.listener` counts up from
+`Server::listener` in registration order.
 
 ```rust,no_run
 use straumr_server::{BodyLimit, Response, web::{App, runtime::Server}};
@@ -177,8 +192,8 @@ Server::new(app).tcp(listener, async { stop.await.unwrap() }).await?;
 Use `straumr_ws::AcceptPolicy::upgrade` to check the handshake, apply the
 Origin, Host and subprotocol policy, and build the response. The default
 allows a missing Origin and checks a supplied Origin against Host. These
-plain HTTP examples pin the scheme with `with_secure(false)`. Use
-`with_secure(true)` on a TLS endpoint and `with_hosts` to restrict the
+plain HTTP examples use `with_endpoint(Endpoint::Known(Transport::Plain))`.
+Use `Transport::Tls` on a TLS endpoint and `with_hosts` to restrict the
 server names. A refusal supplies its own response, including the supported
 version for a 426.
 
@@ -192,7 +207,7 @@ same to either.
 ```rust
 use std::io;
 use straumr_server::{BodyLimit, web::{App, Reply, Upgraded, blocking::Stream}};
-use straumr_ws::{AcceptPolicy, CloseCode, Connection, blocking::WebSocket};
+use straumr_ws::{AcceptPolicy, Endpoint, Transport, CloseCode, Connection, blocking::WebSocket};
 
 fn echo(up: Upgraded<Stream>, connection: Connection) -> io::Result<()> {
     let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, connection);
@@ -216,7 +231,8 @@ fn echo(up: Upgraded<Stream>, connection: Connection) -> io::Result<()> {
 
 let mut app = App::default();
 app.blocking_route("GET", "/ws", BodyLimit(0), |req| {
-    match AcceptPolicy::new().with_secure(false).upgrade(&req.head.view()) {
+    let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
+    match policy.upgrade(&req.head.view()) {
         Ok(upgrade) => {
             let (head, connection) = upgrade.into_parts();
             Reply::takeover(head, move |up| echo(up, connection))
@@ -231,12 +247,13 @@ owns the connection:
 
 ```rust,no_run
 use straumr_server::{BodyLimit, web::{App, Reply, runtime::Server}};
-use straumr_ws::{AcceptPolicy, Upgrade, tokio::WebSocket};
+use straumr_ws::{AcceptPolicy, Endpoint, Transport, Upgrade, tokio::WebSocket};
 
 # async fn run(listener: tokio::net::TcpListener, stop: impl Future<Output = ()>) -> std::io::Result<()> {
 let mut app = App::default();
 app.route("GET", "/ws", BodyLimit(0), |req| async move {
-    match AcceptPolicy::new().with_secure(false).upgrade(&req.head.view()) {
+    let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
+    match policy.upgrade(&req.head.view()) {
         Ok(upgrade) => {
             let (head, connection) = upgrade.into_parts();
             Reply::upgrade(head, connection)

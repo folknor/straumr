@@ -50,19 +50,18 @@
 //! has its socket shut. Running code cannot be interrupted otherwise.
 use super::{
     App, Body, Config, ContextInfo, Reply, Request, Source, Upgrade, Upgraded,
-    drive::{Meter, Wire, drive},
+    drive::{Wire, drive},
     park::{Poller, Reason},
 };
-#[cfg(feature = "tls")]
-use crate::blocking::adapter::Transport;
 use crate::{
-    BodyFraming, ServerConn, ServerEvent,
+    BodyFraming, ServerConn,
     blocking::{
-        ListenerEvent, Phase, ShutdownHandle, StopToken, Stream as _,
-        adapter::Link,
+        BodyError, ListenerEvent, Phase, ShutdownHandle, StopToken, Stream as _,
         endpoint::{self, Endpoint, Security},
         listener::{Events, Listen, Origin, Slot},
+        transport::{Socket, Transport},
     },
+    exchange::{UploadFailure, UploadPump, UploadStep},
     time::Deadline,
 };
 use futures_lite::AsyncRead;
@@ -75,7 +74,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, PoisonError, Weak,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc::SyncSender,
     },
     task::{Context, Poll, Wake, Waker},
@@ -88,7 +87,6 @@ use std::{
 pub struct Server {
     pub app: Arc<App>,
     pub config: Config,
-    pub tcp: crate::TcpOptions,
     pub admission: crate::Admission,
     /// How long an idle thread of this server remains available for reuse.
     /// One setting for every thread the server runs work on: connections the
@@ -107,7 +105,6 @@ impl Server {
         Self {
             app: Arc::new(app),
             config: Config::default(),
-            tcp: crate::TcpOptions::default(),
             admission: crate::Admission::default(),
             worker_idle_timeout: Duration::from_secs(10),
             poll_retry: crate::NonZeroDuration::new(crate::ACCEPT_RETRY).unwrap(),
@@ -184,10 +181,10 @@ impl Server {
         let _files = self.files;
         self.events
             .stop
-            .initialize_clock(self.config.clocks.monotonic);
+            .initialize_clock(self.config.transport.clocks.monotonic);
         let threads = super::Threads::new(self.worker_idle_timeout);
         let (poller, watcher) = Poller::start(
-            self.config.clocks.monotonic,
+            self.config.transport.clocks.monotonic,
             super::Threads::clone(&threads),
             self.poll_retry.get(),
         )?;
@@ -210,16 +207,14 @@ impl Server {
             threads,
             app: self.app,
             config: self.config,
-            #[cfg(feature = "tls")]
-            handshake: self.admission.handshake_timeout,
-            drain: self.admission.drain_timeout,
+            admission: self.admission,
             stop: StopToken::new(self.events.stop.clone()),
         });
         let result = Listen {
             sources: self.places,
             events: self.events,
-            tcp: self.tcp,
-            write_timeout: self.config.write_timeout,
+            tcp: self.config.transport.tcp,
+            write_timeout: self.config.transport.write_timeout,
             admission: self.admission,
         }
         .serve(move |slot, origin| worker.start(slot, origin));
@@ -235,9 +230,7 @@ struct Worker {
     threads: super::Threads,
     app: Arc<App>,
     config: Config,
-    #[cfg(feature = "tls")]
-    handshake: Duration,
-    drain: Duration,
+    admission: crate::Admission,
     stop: StopToken,
 }
 
@@ -269,12 +262,7 @@ impl Worker {
     }
 
     async fn run(&self, slot: &Arc<Slot>, origin: Origin, cell: &ParkCell) -> io::Result<()> {
-        let link = Link::plain(slot, &self.config, self.drain, origin.start);
-        #[cfg(feature = "tls")]
-        let link = match slot.socket().security() {
-            Security::Tls(acceptor) => link.secure(acceptor, self.handshake)?,
-            Security::Plain => link,
-        };
+        let link = Socket::open(slot, self.config.transport, self.admission, origin.start)?;
         let mut info = ContextInfo {
             peer: origin.peer,
             id: slot.id,
@@ -283,14 +271,12 @@ impl Worker {
             shutdown: None,
             stop: Some(self.stop.clone()),
             #[cfg(feature = "tls")]
-            tls: match &link.stream {
-                Transport::Tls(stream) => Some(std::sync::Arc::<_>::clone(stream.info())),
-                Transport::Plain(_) => None,
-            },
+            tls: link.stream.info().cloned(),
             ..ContextInfo::default()
         };
         let read_slice = self
             .config
+            .transport
             .read_slice
             .get()
             .min(crate::time::MAX_OS_TIMEOUT);
@@ -310,7 +296,7 @@ impl Worker {
         let mut stream = Stream {
             link: wire.link.take().expect("returned by the exchange"),
             read: crate::time::MAX_OS_TIMEOUT,
-            write: self.config.write_timeout,
+            write: self.config.transport.write_timeout,
             told: false,
             read_slice,
             waits: true,
@@ -552,7 +538,7 @@ impl Exec {
 /// The wire of a connection whose thread may block. During an exchange the
 /// request body holds the link, so whoever reads the body reads the socket.
 struct Direct<'a> {
-    link: Option<Link>,
+    link: Option<Socket<Transport>>,
     head: bool,
     cell: &'a ParkCell,
     idle_buffer_timeout: Duration,
@@ -560,11 +546,11 @@ struct Direct<'a> {
     read_slice: Duration,
 }
 impl Direct<'_> {
-    fn link(&mut self) -> &mut Link {
+    fn link(&mut self) -> &mut Socket<Transport> {
         self.link.as_mut().expect("returned by the exchange")
     }
     fn slot(&self) -> &Slot {
-        &self.link.as_ref().expect("returned by the exchange").slot
+        self.link.as_ref().expect("returned by the exchange").slot()
     }
 }
 impl Wire for Direct<'_> {
@@ -666,8 +652,7 @@ impl Wire for Direct<'_> {
         let upload = Upload {
             link: self.link.take().expect("returned by the exchange"),
             conn: std::mem::take(c),
-            meter: Meter::new(&cfg, head.expects_continue()),
-            write: cfg.write_timeout,
+            pump: cfg.pump(head.expects_continue()),
             read_slice: self.read_slice,
             failure: std::sync::Arc::<_>::clone(&req.body.failure),
             rest: Vec::new(),
@@ -698,6 +683,12 @@ impl Wire for Direct<'_> {
     }
     fn takes(&self, upgrade: &Upgrade) -> bool {
         matches!(upgrade, Upgrade::Takeover(_) | Upgrade::Session(_))
+    }
+    fn upload_failure(&self, error: &BodyError) {
+        self.slot().upload_failure(error);
+    }
+    fn failure(&self, phase: Phase, error: io::Error) {
+        self.slot().failure(phase, error);
     }
     fn stopping(&self) -> bool {
         self.slot().woken()
@@ -737,12 +728,11 @@ fn prepare_reply(_: &ServerConn, _: &App, reply: Reply) -> Reply {
 
 /// A connection in the middle of a request body.
 struct Upload {
-    link: Link,
+    link: Socket<Transport>,
     conn: ServerConn,
-    meter: Meter,
-    write: Duration,
+    pump: UploadPump,
     read_slice: Duration,
-    failure: Arc<AtomicU16>,
+    failure: UploadFailure,
     /// What the last read had no room for.
     rest: Vec<u8>,
     at: usize,
@@ -751,9 +741,8 @@ struct Upload {
     broken: Option<io::Error>,
 }
 impl Upload {
-    fn fail(&mut self, status: u16, error: io::Error) -> io::Error {
-        self.failure.store(status, Ordering::Release);
-        error
+    fn fail(&self, failure: BodyError) -> io::Error {
+        self.failure.get_or_init(|| failure).error()
     }
     fn lost(&mut self, error: io::Error) -> io::Error {
         let kind = error.kind();
@@ -767,10 +756,8 @@ impl Upload {
         if let Some(error) = &self.broken {
             return Err(error.kind().into());
         }
-        match self.failure.load(Ordering::Acquire) {
-            0 => {}
-            408 => return Err(ErrorKind::TimedOut.into()),
-            _ => return Err(ErrorKind::InvalidData.into()),
+        if let Some(e) = self.failure.get() {
+            return Err(e.error());
         }
         if self.at < self.rest.len() {
             let n = out.len().min(self.rest.len() - self.at);
@@ -779,14 +766,11 @@ impl Upload {
             return Ok(n);
         }
         loop {
-            match self.conn.poll() {
-                Err(e) => {
-                    let status = e.status().unwrap_or(400);
-                    return Err(self.fail(status, io::Error::new(ErrorKind::InvalidData, e)));
-                }
-                Ok(ServerEvent::Body([])) => {}
-                Ok(ServerEvent::Body(bytes)) => {
-                    self.meter.received(bytes.len());
+            let start = self.link.now();
+            match self.pump.poll(&mut self.conn, start) {
+                Err(e) => return Err(self.fail(e)),
+                Ok(UploadStep::Data([])) => {}
+                Ok(UploadStep::Data(bytes)) => {
                     let n = out.len().min(bytes.len());
                     out[..n].copy_from_slice(&bytes[..n]);
                     self.rest.clear();
@@ -794,28 +778,20 @@ impl Upload {
                     self.at = 0;
                     return Ok(n);
                 }
-                Ok(ServerEvent::RequestEnd) => {
+                Ok(UploadStep::End) => {
                     self.ended = true;
                     return Ok(0);
                 }
-                Ok(ServerEvent::NeedInput) => self.receive(recalled)?,
-                _ => return Err(self.lost(io::Error::other("unexpected upload state"))),
+                Ok(UploadStep::Read(d)) => self.receive(recalled, start, d)?,
+                Ok(UploadStep::Continue(d)) => {
+                    UploadPump::interim(&mut self.conn)
+                        .and_then(|out| self.link.write(&out, d))
+                        .map_err(|e| self.lost(e))?;
+                }
             }
         }
     }
-    fn receive(&mut self, recalled: &AtomicBool) -> io::Result<()> {
-        if self.meter.interim() {
-            let mut out = Vec::new();
-            let sent = match self.conn.send_continue(&mut out) {
-                Ok(()) => self
-                    .link
-                    .write(&out, Deadline::new(self.link.now(), self.write)),
-                Err(e) => Err(io::Error::other(e)),
-            };
-            sent.map_err(|e| self.lost(e))?;
-        }
-        let start = self.link.now();
-        let end = self.meter.deadline(start);
+    fn receive(&mut self, recalled: &AtomicBool, start: Instant, end: Deadline) -> io::Result<()> {
         let result = loop {
             if recalled.load(Ordering::Acquire) {
                 return Err(ErrorKind::UnexpectedEof.into());
@@ -832,18 +808,20 @@ impl Upload {
                 buf,
                 Deadline::new(self.link.now(), left.min(self.read_slice)),
             ) {
-                Err(e) if e.kind() == ErrorKind::TimedOut => {}
+                Err(e) if crate::exchange::phase_timeout(&e) => {}
                 result => break result,
             }
         };
-        self.meter
+        self.pump
             .waited(self.link.now().saturating_duration_since(start));
         match result {
             Ok(0) => self.conn.feed_eof(),
             Ok(n) => {
                 self.conn.commit(n);
             }
-            Err(e) if e.kind() == ErrorKind::TimedOut => return Err(self.fail(408, e)),
+            Err(e) if crate::exchange::phase_timeout(&e) => {
+                return Err(self.fail(BodyError::read(e)));
+            }
             Err(e) => return Err(self.lost(e)),
         }
         Ok(())
@@ -897,7 +875,7 @@ impl AsyncRead for Borrowed {
 /// Dropping it closes the socket without a TLS close_notify. Call
 /// [`close`](Self::close) first.
 pub struct Stream {
-    link: Link,
+    link: Socket<Transport>,
     read: Duration,
     write: Duration,
     told: bool,
@@ -911,23 +889,21 @@ impl Stream {
         self.read = timeout;
     }
     /// Bound every later write and the close. The default is the server's
-    /// [`Config::write_timeout`].
+    /// `transport.write_timeout`.
     pub fn set_write_timeout(&mut self, timeout: Duration) {
         self.write = timeout;
     }
     /// End the write side, with close_notify on TLS. Reading remains possible.
     pub fn close(&mut self) -> io::Result<()> {
         self.writing()?;
-        self.link.stream.finish_writing()
+        (&self.link.stream).finish_writing()
     }
     fn writing(&mut self) -> io::Result<()> {
         let budget = self.link.remaining()?.min(self.write);
         if budget.is_zero() {
             return Err(ErrorKind::TimedOut.into());
         }
-        self.link
-            .stream
-            .write_timeout(budget.min(crate::time::MAX_OS_TIMEOUT))
+        (&self.link.stream).write_timeout(budget.min(crate::time::MAX_OS_TIMEOUT))
     }
 }
 fn expired(error: io::Error) -> io::Error {
@@ -945,13 +921,13 @@ impl Read for Stream {
         let end = Deadline::new(self.link.now(), self.read);
         loop {
             let drain = self.link.remaining()?;
-            if !self.told && self.link.slot.stopping() {
+            if !self.told && self.link.slot().stopping() {
                 self.told = true;
                 return Err(ErrorKind::TimedOut.into());
             }
             let slice = end.left(self.link.now())?.min(drain).min(self.read_slice);
-            self.link.stream.read_timeout(slice)?;
-            match self.link.stream.read(buf) {
+            (&self.link.stream).read_timeout(slice)?;
+            match (&self.link.stream).read(buf) {
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -965,10 +941,10 @@ impl Read for Stream {
 impl Write for Stream {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         self.writing()?;
-        self.link.stream.write(data).map_err(expired)
+        (&self.link.stream).write(data).map_err(expired)
     }
     fn flush(&mut self) -> io::Result<()> {
         self.writing()?;
-        self.link.stream.flush().map_err(expired)
+        (&self.link.stream).flush().map_err(expired)
     }
 }

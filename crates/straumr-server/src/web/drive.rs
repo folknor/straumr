@@ -1,49 +1,32 @@
 use super::*;
 use crate::{
-    BodyPlan, BodyToken, HeadErrors, Limits, Progress, ServerConn, ServerEvent,
-    blocking::{Stream, adapter::Socket},
-    exchange::{HeadFailure, head_out},
+    BodyPlan, BodyToken, Progress, ServerConn,
+    blocking::{
+        BodyError, Stream,
+        transport::{Conn, Socket},
+    },
+    exchange::{Exchange, Head, HeadFailure, UploadFailure, UploadPump, UploadStep, head_out},
     time::Deadline,
 };
 use futures_lite::future::{block_on, or};
 use futures_lite::{AsyncReadExt, io::Cursor};
-use std::{
-    any::Any,
-    future::Future,
-    io,
-    pin::Pin,
-    sync::atomic::{AtomicU16, Ordering},
-};
-use std::{
-    num::NonZeroUsize,
-    time::{Duration, Instant},
-};
+use std::{any::Any, future::Future, io, pin::Pin};
+use std::{num::NonZeroUsize, time::Duration};
 use straumr_http_core::BodyLength;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
-    pub clocks: crate::Clocks,
-    pub limits: Limits,
-    pub head_errors: HeadErrors,
-    pub head_timeouts: crate::HeadTimeouts,
+    pub transport: crate::TransportConfig,
+    pub exchange: crate::ExchangeConfig,
     /// Time to retain connection buffers while waiting for a new request.
     pub idle_buffer_timeout: Duration,
     /// Capacity above which each idle connection buffer is released.
     pub idle_buffer_bytes: usize,
-    /// Total transport budget across requests on blocking drivers.
-    pub connection_timeout: Option<Duration>,
-    /// Maximum time a blocking web read waits before rechecking cancellation.
-    pub read_slice: crate::NonZeroDuration,
     /// Time waiting for each 16 KiB of decoded upload progress.
     pub upload_timeout: Duration,
     pub upload_total: Option<Duration>,
     /// Parser events between cooperative yields on the async upload path.
     pub upload_yield_every: NonZeroUsize,
-    /// Absolute budget per bounded output block, including flush.
-    pub write_timeout: Duration,
-    pub linger_timeout: Duration,
-    pub linger_bytes: usize,
-    pub keep_alive: bool,
     /// Per-read silence budget for Tokio response sources and asynchronous
     /// sources on the blocking server. Send heartbeats more often than this.
     pub silence: Duration,
@@ -51,24 +34,13 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            clocks: crate::Clocks::default(),
-            limits: Limits::new().with_max_body(u64::MAX),
-            head_errors: HeadErrors::Detailed,
-            head_timeouts: crate::HeadTimeouts {
-                head: Duration::from_secs(30),
-                idle: Some(Duration::from_secs(60)),
-            },
+            transport: crate::TransportConfig::default(),
+            exchange: crate::ExchangeConfig::streaming(),
             idle_buffer_timeout: Duration::from_secs(1),
             idle_buffer_bytes: 0,
-            connection_timeout: None,
-            read_slice: crate::NonZeroDuration::new(Duration::from_millis(100)).unwrap(),
             upload_timeout: crate::DEFAULT_UPLOAD_TIMEOUT,
             upload_total: None,
             upload_yield_every: NonZeroUsize::new(128).unwrap(),
-            write_timeout: crate::DEFAULT_WRITE_TIMEOUT,
-            linger_timeout: crate::DEFAULT_LINGER_TIMEOUT,
-            linger_bytes: crate::DEFAULT_LINGER_BYTES,
-            keep_alive: true,
             silence: Duration::from_secs(60),
         }
     }
@@ -129,7 +101,7 @@ pub(crate) trait Wire {
             std::sync::Arc::<_>::clone(&req.body.failure),
         );
         req.body = body;
-        Box::pin(upload.run(self, c, cfg, Box::pin(app.call(req)))).await
+        Box::pin(upload.run(self, c, &cfg, Box::pin(app.call(req)))).await
     }
     /// Whether the driver may block, so that producers can write through it.
     fn inline(&self) -> bool {
@@ -141,6 +113,10 @@ pub(crate) trait Wire {
     fn takes(&self, upgrade: &Upgrade) -> bool {
         matches!(upgrade, Upgrade::State(_))
     }
+    fn upload_failure(&self, error: &BodyError) {
+        self.failure(crate::blocking::Phase::Body, error.error());
+    }
+    fn failure(&self, _phase: crate::blocking::Phase, _error: io::Error) {}
     fn stopping(&self) -> bool {
         false
     }
@@ -173,6 +149,30 @@ pub fn serve_connection<S: Stream>(
             }
         }),
     )
+}
+impl<S: Stream> Socket<S> {
+    pub(crate) fn new(stream: S, cfg: &Config) -> Self {
+        Self {
+            stream,
+            io: Conn::new(
+                cfg.transport,
+                Duration::MAX,
+                (cfg.transport.clocks.monotonic)(),
+                None,
+            ),
+        }
+    }
+}
+impl<S: Stream> Wire for Socket<S> {
+    async fn read(&mut self, b: &mut [u8], d: Deadline) -> io::Result<usize> {
+        self.io.attempt(&mut self.stream, d, true, |s| s.read(b))
+    }
+    async fn write(&mut self, b: &[u8], d: Deadline) -> io::Result<()> {
+        self.io.output(&mut self.stream, d, &[b])
+    }
+    async fn close(&mut self, unread: bool) -> io::Result<()> {
+        self.io.close(&mut self.stream, unread)
+    }
 }
 struct Memory<'a>(&'a [u8], Vec<u8>);
 impl Wire for Memory<'_> {
@@ -216,14 +216,16 @@ impl App {
         Ok(wire.1)
     }
 }
-pub(super) const BLOCK: usize = 16384;
+pub(super) use crate::exchange::BLOCK;
 impl Config {
     pub(super) fn budget(&self, duration: Duration) -> Deadline {
-        Deadline::new((self.clocks.monotonic)(), duration)
+        Deadline::new((self.transport.clocks.monotonic)(), duration)
     }
 }
-async fn receive(w: &mut impl Wire, c: &mut ServerConn, d: Deadline) -> io::Result<()> {
+async fn receive(w: &mut impl Wire, c: &mut ServerConn, d: Deadline, cap: usize) -> io::Result<()> {
     let dest = c.read_buf();
+    let n = dest.len().min(cap);
+    let dest = &mut dest[..n];
     if dest.is_empty() {
         return Err(io::Error::other("parser input full"));
     }
@@ -242,51 +244,22 @@ struct Upload {
     /// The next packet's buffer, filled from the parser.
     spare: Vec<u8>,
     send: async_channel::Sender<Packet>,
-    failure: Arc<AtomicU16>,
-    meter: Meter,
+    failure: UploadFailure,
+    pump: UploadPump,
 }
-/// The time budget of one upload, and whether the peer awaits a Continue.
-pub(super) struct Meter {
-    progress: usize,
-    window: Duration,
-    full: Duration,
-    total: Deadline,
-    expect: bool,
-}
-impl Meter {
-    pub fn new(cfg: &Config, expect: bool) -> Self {
-        Self {
-            progress: 0,
-            window: cfg.upload_timeout,
-            full: cfg.upload_timeout,
-            total: cfg.budget(cfg.upload_total.unwrap_or(Duration::MAX)),
+impl Config {
+    pub(super) fn pump(self, expect: bool) -> UploadPump {
+        UploadPump::new(
+            self.budget(self.upload_total.unwrap_or(Duration::MAX)),
+            self.upload_timeout,
+            self.transport.write_timeout,
             expect,
-        }
-    }
-    pub fn received(&mut self, n: usize) {
-        self.expect = false;
-        self.progress += n;
-        if self.progress >= BLOCK {
-            self.progress %= BLOCK;
-            self.window = self.full;
-        }
-    }
-    /// True once, if a Continue is due before the next read.
-    pub fn interim(&mut self) -> bool {
-        std::mem::take(&mut self.expect)
-    }
-    pub fn deadline(&self, start: Instant) -> Deadline {
-        Deadline::new(
-            start,
-            self.window.min(self.total.left(start).unwrap_or_default()),
+            false,
         )
-    }
-    pub fn waited(&mut self, elapsed: Duration) {
-        self.window = self.window.saturating_sub(elapsed);
     }
 }
 impl Upload {
-    fn new(cfg: Config, expect: bool, failure: Arc<AtomicU16>) -> (Self, Body) {
+    fn new(cfg: Config, expect: bool, failure: UploadFailure) -> (Self, Body) {
         let (tx, demand) = async_channel::bounded(1);
         let (send, rx) = async_channel::bounded(1);
         let body = Body::new(
@@ -306,15 +279,13 @@ impl Upload {
                 spare: Vec::new(),
                 send,
                 failure,
-                meter: Meter::new(&cfg, expect),
+                pump: cfg.pump(expect),
             },
             body,
         )
     }
-    // Preserve application errors and middleware even after a parser failure.
-    // Only a buffered error may replace the latched status.
-    fn fail(&self, status: u16, error: io::Error) {
-        self.failure.store(status, Ordering::Release);
+    fn fail(&self, failure: BodyError) {
+        let error = self.failure.get_or_init(|| failure).error();
         drop(self.send.try_send(Err(error)));
         self.send.close();
     }
@@ -322,7 +293,7 @@ impl Upload {
         mut self,
         w: &mut impl Wire,
         c: &mut ServerConn,
-        cfg: Config,
+        cfg: &Config,
         mut task: TaskOrBorrow<'_>,
     ) -> io::Result<Reply> {
         let mut events = 0;
@@ -345,7 +316,7 @@ impl Upload {
                 if let Some(result) = terminal.take() {
                     match result {
                         Ok(()) => drop(self.send.try_send(Ok(Vec::new()))),
-                        Err((status, error)) => self.fail(status, error),
+                        Err(error) => self.fail(error),
                     }
                     return Ok(task.await);
                 }
@@ -354,18 +325,15 @@ impl Upload {
                     futures_lite::future::yield_now().await;
                     events = 0;
                 }
-                match c.poll() {
-                    Err(e) => {
-                        terminal = Some(Err((
-                            e.status().unwrap_or(400),
-                            io::Error::new(io::ErrorKind::InvalidData, e),
-                        )));
+                let start = (cfg.transport.clocks.monotonic)();
+                match self.pump.poll(c, start) {
+                    Err(error) => {
+                        terminal = Some(Err(error));
                         if !self.spare.is_empty() {
                             break;
                         }
                     }
-                    Ok(ServerEvent::Body(bytes)) => {
-                        self.meter.received(bytes.len());
+                    Ok(UploadStep::Data(bytes)) => {
                         // Join decoded fragments already in the parser buffer.
                         // This amortizes the task wakeup over a block of data.
                         self.spare.extend_from_slice(bytes);
@@ -373,24 +341,19 @@ impl Upload {
                             break;
                         }
                     }
-                    Ok(ServerEvent::RequestEnd) => {
+                    Ok(UploadStep::End) => {
                         terminal = Some(Ok(()));
                         if !self.spare.is_empty() {
                             break;
                         }
                     }
-                    Ok(ServerEvent::NeedInput) => {
-                        // Deliver available bytes before waiting for more input.
+                    Ok(UploadStep::Continue(d)) => {
+                        w.write(&UploadPump::interim(c)?, d).await?;
+                    }
+                    Ok(UploadStep::Read(d)) => {
                         if !self.spare.is_empty() {
                             break;
                         }
-                        if self.meter.interim() {
-                            let mut out = vec![];
-                            c.send_continue(&mut out).map_err(io::Error::other)?;
-                            w.write(&out, cfg.budget(cfg.write_timeout)).await?;
-                        }
-                        let start = (cfg.clocks.monotonic)();
-                        let d = self.meter.deadline(start);
                         let result = or(async { Ok(Some(task.as_mut().await)) }, async {
                             // A cancelled read retains its outstanding demand, but
                             // dropping the reader withdraws it permanently.
@@ -399,13 +362,14 @@ impl Upload {
                                     self.send.closed().await;
                                     Ok(None)
                                 },
-                                async { receive(w, c, d).await.map(|_| None) },
+                                async { receive(w, c, d, usize::MAX).await.map(|_| None) },
                             )
                             .await
                         })
                         .await;
-                        self.meter
-                            .waited((cfg.clocks.monotonic)().saturating_duration_since(start));
+                        self.pump.waited(
+                            (cfg.transport.clocks.monotonic)().saturating_duration_since(start),
+                        );
                         if self.send.is_closed() {
                             if let Ok(Some(reply)) = result {
                                 return Ok(reply);
@@ -414,15 +378,14 @@ impl Upload {
                         }
                         match result {
                             Ok(Some(reply)) => return Ok(reply),
-                            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-                                self.fail(408, e);
+                            Err(e) if crate::exchange::phase_timeout(&e) => {
+                                self.fail(BodyError::read(e));
                                 return Ok(task.await);
                             }
                             Err(e) => return Err(e),
                             _ => {}
                         }
                     }
-                    _ => return Err(io::Error::other("unexpected upload state")),
                 }
             }
             let packet = std::mem::take(&mut self.spare);
@@ -455,7 +418,7 @@ impl<W: Wire> Sink<'_, W> {
             .map_err(io::Error::other)?;
         block_on(
             self.w
-                .write(&self.out, self.cfg.budget(self.cfg.write_timeout)),
+                .write(&self.out, self.cfg.budget(self.cfg.transport.write_timeout)),
         )
         .inspect_err(|e| self.failed = Some(e.kind()))?;
         self.buf.clear();
@@ -565,7 +528,7 @@ fn response_failed(info: &ContextInfo, kind: io::ErrorKind) {
 async fn answer(
     w: &mut impl Wire,
     c: &mut ServerConn,
-    cfg: Config,
+    cfg: &Config,
     mut reply: Reply,
     bufs: &mut Out,
     run: &Run<'_>,
@@ -590,12 +553,13 @@ async fn answer(
         }
         _ => Ok(()),
     };
-    let date = cfg.clocks.date();
+    let date = cfg.transport.clocks.date();
     let out = &mut bufs.wire;
     let (plan, response) = head_out(c, ready.map(|()| reply.response), &date, out, |error| {
         response_failed(info, error.kind());
     })?;
-    w.write(out, cfg.budget(cfg.write_timeout)).await?;
+    w.write(out, cfg.budget(cfg.transport.write_timeout))
+        .await?;
     match plan {
         BodyPlan::None => {
             if let ReplyBody::Upgrade(upgrade) = reply.body
@@ -606,7 +570,8 @@ async fn answer(
         }
         BodyPlan::Raw => {
             for part in response.body_bytes().unwrap().chunks(BLOCK) {
-                w.write(part, cfg.budget(cfg.write_timeout)).await?;
+                w.write(part, cfg.budget(cfg.transport.write_timeout))
+                    .await?;
             }
         }
         BodyPlan::Stream(token) => {
@@ -621,7 +586,7 @@ async fn answer(
                     w: &mut *w,
                     c: &mut *c,
                     token,
-                    cfg,
+                    cfg: *cfg,
                     buf: Vec::new(),
                     out: Vec::new(),
                     failed: None,
@@ -648,7 +613,8 @@ async fn answer(
                     if last {
                         expect_eof(w, source, run).await?;
                     }
-                    w.write(out, cfg.budget(cfg.write_timeout)).await?;
+                    w.write(out, cfg.budget(cfg.transport.write_timeout))
+                        .await?;
                     if last {
                         break;
                     }
@@ -657,7 +623,8 @@ async fn answer(
             out.clear();
             c.end_body(token, out).map_err(io::Error::other)?;
             if !out.is_empty() {
-                w.write(out, cfg.budget(cfg.write_timeout)).await?;
+                w.write(out, cfg.budget(cfg.transport.write_timeout))
+                    .await?;
             }
         }
     }
@@ -671,36 +638,35 @@ pub(crate) async fn drive(
     info: &mut ContextInfo,
     threads: &Threads,
 ) -> io::Result<Option<(Vec<u8>, Upgrade)>> {
-    info.clocks = cfg.clocks;
+    info.clocks = cfg.transport.clocks;
     let run = Run {
         workers: &app.workers,
         threads,
         info,
     };
-    let mut c = ServerConn::with_limits(cfg.limits);
-    c.set_keep_alive(cfg.keep_alive);
+    let now = cfg.transport.clocks.monotonic;
+    let (mut exchange, mut c) = Exchange::new(cfg.exchange, now());
     let mut bufs = Out::default();
+    w.head(true);
     loop {
-        w.head(true);
-        let mut d = cfg.budget(cfg.head_timeouts.head);
         let head = loop {
             if w.stopping() {
                 // TLS peers are owed a close_notify.
                 w.close(false).await?;
                 return Ok(None);
             }
-            match c.poll() {
-                Ok(ServerEvent::Request(h)) => break Ok(h.to_owned()),
-                Ok(ServerEvent::RequestEnd) => continue,
-                Ok(ServerEvent::Closed) => {
+            match exchange.poll(&mut c, now)? {
+                Head::Call(h) => break Ok(h.to_owned()),
+                Head::Again => continue,
+                Head::Close => {
                     w.close(false).await?;
                     return Ok(None);
                 }
-                Ok(ServerEvent::NeedInput) => {
+                Head::Read(d) => {
+                    let cap = exchange.capacity(&c);
                     let result = if c.progress() == Progress::Idle {
                         w.idle(c.requests_served() > 0);
                         let mut first = [0; 512];
-                        let idle = cfg.head_timeouts.idle.filter(|_| c.requests_served() > 0);
                         let mut shrink = || {
                             c.shrink_idle_above(cfg.idle_buffer_bytes);
                             for buffer in [&mut bufs.wire, &mut bufs.block] {
@@ -710,15 +676,8 @@ pub(crate) async fn drive(
                             }
                         };
                         let n = w
-                            .idle_read(
-                                &mut first,
-                                idle.map_or(d, |idle| cfg.budget(idle)),
-                                &mut shrink,
-                            )
+                            .idle_read(&mut first[..cap.min(512)], d, &mut shrink)
                             .await;
-                        if idle.is_some() {
-                            d = cfg.budget(cfg.head_timeouts.head);
-                        }
                         w.idle(false);
                         n.and_then(|n| {
                             if n == 0 {
@@ -729,28 +688,34 @@ pub(crate) async fn drive(
                             Ok(())
                         })
                     } else {
-                        receive(w, &mut c, d).await
+                        receive(w, &mut c, d, cap).await
                     };
                     if let Err(e) = result {
-                        if e.kind() != io::ErrorKind::TimedOut {
+                        if !crate::exchange::phase_timeout(&e) {
                             return Err(e);
                         }
                         break Err(HeadFailure::Timeout);
                     }
+                    exchange.received(now());
                 }
-                Err(e) => break Err(HeadFailure::Parse(e)),
-                _ => return Err(io::Error::other("unexpected request state")),
+                Head::Failed(error) => break Err(error),
             }
         };
+        if !w.head(false) {
+            w.close(false).await?;
+            return Ok(None);
+        }
         let head = match head {
             Ok(head) => head,
             Err(failure) => {
-                let unread = matches!(failure, HeadFailure::Parse(_));
-                if let Some(response) = cfg.head_errors.response(&mut c, failure) {
+                w.failure(crate::blocking::Phase::Head, failure.error());
+                let mut unread = false;
+                if let Some(response) = cfg.exchange.head_errors.response(&mut c, failure) {
+                    unread = true;
                     answer(
                         w,
                         &mut c,
-                        cfg,
+                        &cfg,
                         app.decorate(response.into()),
                         &mut bufs,
                         &run,
@@ -761,11 +726,8 @@ pub(crate) async fn drive(
                 return Ok(None);
             }
         };
-        if !w.head(false) {
-            w.close(false).await?;
-            return Ok(None);
-        }
         let mut req = Request::new(head, vec![]);
+        req.route_unknown_expectations = cfg.exchange.route_unknown_expectations;
         req.info = info.clone();
         req.threads = Some(threads.clone());
         #[cfg(feature = "tokio")]
@@ -782,19 +744,20 @@ pub(crate) async fn drive(
                 kind: error.kind(),
             });
         }
-        let unread = c.progress() == Progress::Body || failure.load(Ordering::Acquire) != 0;
-        if w.stopping() {
-            c.set_keep_alive(false);
+        if let Some(e) = failure.get() {
+            w.upload_failure(e);
         }
-        let state = Box::pin(answer(w, &mut c, cfg, reply, &mut bufs, &run)).await?;
+        let unread = Exchange::before_reply(&mut c, failure.get().is_some(), w.stopping());
+        let state = Box::pin(answer(w, &mut c, &cfg, reply, &mut bufs, &run)).await?;
         // answer retains a handoff only when the wire supports it and the
         // HTTP engine accepted the switching response.
         debug_assert_eq!(c.is_upgraded(), state.is_some());
         if let Some(state) = state {
             return Ok(Some((c.remaining_input().to_vec(), state)));
         }
-        if !c.persistence().is_keep_alive() || w.stopping() {
-            w.close(unread).await?;
+        if let Some(discard) = exchange.finish(&c, unread, now(), || !w.stopping() && w.head(true))
+        {
+            w.close(discard).await?;
             return Ok(None);
         }
     }

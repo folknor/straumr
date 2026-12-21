@@ -232,10 +232,10 @@ fn session_auth_events() {
             .contains("Secure; Max-Age=0")
     );
     assert_eq!(
-        event(Some("7"), Some("change"), "a\r\nb\rc").unwrap(),
+        sse::event(Some("7"), Some("change"), "a\r\nb\rc").unwrap(),
         "id: 7\nevent: change\ndata: a\ndata: b\ndata: c\n\n"
     );
-    assert!(event(None, Some("x\ny"), "").is_err());
+    assert!(sse::event(None, Some("x\ny"), "").is_err());
 }
 #[cfg(all(feature = "json", feature = "form"))]
 #[test]
@@ -324,7 +324,7 @@ fn validators_before_ranges() {
             "text/plain",
             &[Asset {
                 data: b"abcdef",
-                encoding: "identity",
+                encoding: coding::ContentCoding::Identity,
                 etag: "\"v1\"",
             }],
         )
@@ -732,7 +732,10 @@ fn head_policy_precedes_cors_and_silent_failures_stay_silent() {
     app.permissive_cors();
     for head_errors in [HeadErrors::Detailed, HeadErrors::Empty] {
         let config = Config {
-            head_errors,
+            exchange: straumr_server::ExchangeConfig {
+                head_errors,
+                ..straumr_server::ExchangeConfig::streaming()
+            },
             ..Config::default()
         };
         let call = |input: &[u8]| {
@@ -825,4 +828,71 @@ fn http10_compression_ends_at_close() {
     let body = &out[end + 4..];
     assert!(body.starts_with(&[31, 139, 8]));
     assert!(body.ends_with(&7u32.to_le_bytes()));
+}
+
+#[test]
+fn expectation_policy_applies_before_preflight_and_can_route() {
+    let mut app = App::default();
+    app.permissive_cors();
+    app.route("POST", "/", BodyLimit(0), |req| async move {
+        assert!(req.head.view().has_unknown_expectation());
+        Response::new(204).into()
+    });
+    let app = Arc::new(app);
+    let post = "POST / HTTP/1.1\r\nHost: a\r\nExpect: custom\r\n\r\n";
+    let options = "OPTIONS / HTTP/1.1\r\nHost: a\r\nOrigin: http://a\r\nAccess-Control-Request-Method: POST\r\nExpect: custom\r\n\r\n";
+    for input in [post, options] {
+        assert!(wire(&app, input).starts_with("HTTP/1.1 417 "));
+    }
+    let mut cfg = Config::default();
+    cfg.exchange.route_unknown_expectations = true;
+    let reply = block_on(app.exchange(post.as_bytes(), cfg)).unwrap();
+    assert!(reply.starts_with(b"HTTP/1.1 204 "));
+}
+
+#[cfg(all(feature = "files", feature = "compression"))]
+#[test]
+fn coding_aliases_exclusions_and_ties_agree() {
+    use coding::ContentCoding::*;
+    use files::{Asset, embedded};
+    let mut variants = [
+        Asset {
+            encoding: Zstd,
+            data: b"z",
+            etag: "\"z\"",
+        },
+        Asset {
+            encoding: Gzip,
+            data: b"g",
+            etag: "\"g\"",
+        },
+        Asset {
+            encoding: Identity,
+            data: b"i",
+            etag: "\"i\"",
+        },
+    ];
+    for (offers, status, selected) in [
+        ("X-GZIP", 200, Some("gzip")),
+        ("identity, x-gzip, zstd", 200, Some("zstd")),
+        ("gzip, x-gzip;q=0, identity;q=0", 406, None),
+        ("x-gzip, gzip;q=0", 200, None),
+        ("*;q=1, zstd;q=0, x-gzip;q=0, identity;q=0", 406, None),
+    ] {
+        let h = head(&format!("Accept-Encoding: {offers}\r\n"));
+        let check = |r: Reply| {
+            let r = r.response();
+            assert_eq!(r.status(), status);
+            assert_eq!(
+                r.header_value("content-encoding"),
+                selected.map(str::as_bytes)
+            );
+            assert_eq!(r.header_value("vary"), Some(&b"Accept-Encoding"[..]));
+        };
+        check(Reply::from(Response::text(200, "x")).compress(&h.view()));
+        for _ in 0..2 {
+            check(embedded(&h.view(), "text/plain", &variants));
+            variants.reverse();
+        }
+    }
 }

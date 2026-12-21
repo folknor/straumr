@@ -5,7 +5,6 @@ use crate::{
     time::Deadline,
 };
 use std::{
-    cell::Cell,
     io::{self, ErrorKind, Read, Write},
     net::{Shutdown, TcpStream},
     sync::Arc,
@@ -187,49 +186,26 @@ impl Stream {
         wire.end = Deadline::new((wire.clock)(), budget);
     }
 
-    /// Look for a departed peer without waiting for one. Requests cannot
-    /// follow in the monitoring mode, so whatever arrives is discarded.
-    /// close_notify counts like a FIN does on plain TCP.
-    pub(crate) fn probe(&mut self, budget: Duration, discarded: &Cell<bool>) -> io::Result<()> {
-        self.start(budget);
-        #[cfg(not(any(unix, windows)))]
-        self.socket.set_nonblocking(true)?;
-        self.tls.get_mut().probe = Some(crate::PROBE_READS);
-        let mut buf = [0; crate::DISCARD_BLOCK];
-        let result = loop {
-            match self.tls.read(&mut buf) {
-                Ok(0) => break Err(ErrorKind::ConnectionAborted.into()),
-                Ok(_) => discarded.set(true),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break Ok(()),
-                Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
-                    break Err(ErrorKind::ConnectionAborted.into());
-                }
-                Err(e) => break Err(e),
-            }
-        };
-        self.tls.get_mut().probe = None;
-        #[cfg(not(any(unix, windows)))]
-        self.socket.set_nonblocking(false)?;
-        result
-    }
-}
-
-impl Stream {
     /// Read decrypted bytes that are there without waiting. `None` when the
     /// records that have arrived hold none. A record cut short stays where
     /// it is until the rest comes.
-    #[cfg(feature = "web")]
     pub(crate) fn try_read(
         &mut self,
         buf: &mut [u8],
         write_budget: Duration,
+        reads: &mut usize,
     ) -> io::Result<Option<usize>> {
         self.start(write_budget);
         #[cfg(not(any(unix, windows)))]
         self.socket.set_nonblocking(true)?;
-        self.tls.get_mut().probe = Some(crate::PROBE_READS);
+        self.tls.get_mut().probe = Some(*reads);
         let result = self.tls.read(buf);
-        self.tls.get_mut().probe = None;
+        *reads = self
+            .tls
+            .get_mut()
+            .probe
+            .take()
+            .expect("probe budget installed");
         #[cfg(not(any(unix, windows)))]
         self.socket.set_nonblocking(false)?;
         match result {

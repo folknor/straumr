@@ -179,6 +179,19 @@ async fn timed<T>(
     d.left(clock())?;
     Ok(result)
 }
+// One outer timer includes queueing, handshake, exchanges and any upgrade.
+// A connection timeout aborts the operation even while a handler is pending.
+async fn bounded<T>(
+    cfg: crate::TransportConfig,
+    start: Instant,
+    task: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    match cfg.connection_timeout {
+        Some(total) => timed(cfg.clocks.monotonic, Deadline::new(start, total), task).await,
+        None => task.await,
+    }
+}
+
 async fn stopped(stop: &mut watch::Receiver<bool>) {
     drop(stop.wait_for(|v| *v).await);
 }
@@ -188,7 +201,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
             biased;
             _ = stopped(&mut self.stop), if self.head => Ok(0),
             _ = self.idle_registration.wake.notified(), if self.idle => Ok(0),
-            r = timed(self.cfg.clocks.monotonic, d, self.stream.read(b)) => r,
+            r = timed(self.cfg.transport.clocks.monotonic, d, self.stream.read(b)) => r,
         };
         self.finish_read(result)
     }
@@ -203,7 +216,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
             biased;
             _ = stopped(&mut self.stop), if self.head => Ok(0),
             _ = self.idle_registration.wake.notified(), if self.idle => Ok(0),
-            r = timed(self.cfg.clocks.monotonic, d, self.stream.read(b)) => r,
+            r = timed(self.cfg.transport.clocks.monotonic, d, self.stream.read(b)) => r,
             () = tokio::time::sleep(self.cfg.idle_buffer_timeout) => {
                 shrink();
                 return self.read(b, d).await;
@@ -212,7 +225,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         self.finish_read(result)
     }
     async fn write(&mut self, b: &[u8], d: Deadline) -> io::Result<()> {
-        timed(self.cfg.clocks.monotonic, d, async {
+        timed(self.cfg.transport.clocks.monotonic, d, async {
             self.stream.write_all(b).await?;
             self.stream.flush().await
         })
@@ -220,29 +233,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
     }
     async fn close(&mut self, unread: bool) -> io::Result<()> {
         use straumr_diagnostics::{Event, ServerPhase, report};
-        let start = (self.cfg.clocks.monotonic)();
-        let linger = self.cfg.linger_timeout;
-        let write = if linger.is_zero() {
-            self.cfg.write_timeout
-        } else {
-            self.cfg.write_timeout.min(linger)
-        };
+        let start = (self.cfg.transport.clocks.monotonic)();
+        let policy = crate::blocking::transport::Closing::new(
+            self.cfg.transport,
+            start,
+            Duration::MAX,
+            unread,
+        );
         timed(
-            self.cfg.clocks.monotonic,
-            Deadline::new(start, write),
+            self.cfg.transport.clocks.monotonic,
+            Deadline::new(start, policy.write),
             self.stream.shutdown(),
         )
         .await?;
-        if !unread || linger.is_zero() {
+        let Some((deadline, mut left)) = policy.discard else {
             return Ok(());
-        }
-        let deadline = Deadline::new(start, linger);
-        let mut left = self.cfg.linger_bytes;
+        };
         let mut buf = [0; crate::DISCARD_BLOCK];
         while left > 0 {
             let n = left.min(buf.len());
             match timed(
-                self.cfg.clocks.monotonic,
+                self.cfg.transport.clocks.monotonic,
                 deadline,
                 self.stream.read(&mut buf[..n]),
             )
@@ -274,8 +285,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         info: &ContextInfo,
     ) -> io::Result<usize> {
         timed(
-            self.cfg.clocks.monotonic,
-            Deadline::new((self.cfg.clocks.monotonic)(), self.cfg.silence),
+            self.cfg.transport.clocks.monotonic,
+            Deadline::new((self.cfg.transport.clocks.monotonic)(), self.cfg.silence),
             futures_lite::AsyncReadExt::read(r.reader(workers, threads, info), b),
         )
         .await
@@ -286,12 +297,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
     fn runtime(&self) -> Option<tokio::runtime::Handle> {
         Some(tokio::runtime::Handle::current())
     }
+    fn failure(&self, phase: crate::blocking::Phase, error: io::Error) {
+        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerFailed {
+            id: self.id,
+            listener: self.listener,
+            phase,
+            kind: error.kind()
+        });
+    }
     fn stopping(&self) -> bool {
         *self.stop.borrow()
     }
     fn idle(&mut self, idle: bool) {
         if idle {
-            self.idle_registration.enter((self.cfg.clocks.monotonic)());
+            self.idle_registration
+                .enter((self.cfg.transport.clocks.monotonic)());
         }
         self.idle = idle;
     }
@@ -336,7 +356,12 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     info: ContextInfo,
 ) -> io::Result<Option<Upgraded<S>>> {
     let idle = IdleRegistration::new(Arc::default(), info.id);
-    connection(stream, app, cfg, info, &idle, true, &Threads::shared()).await
+    bounded(
+        cfg.transport,
+        (cfg.transport.clocks.monotonic)(),
+        connection(stream, app, cfg, info, &idle, true, &Threads::shared()),
+    )
+    .await
 }
 
 impl App {
@@ -359,7 +384,9 @@ impl App {
                 return reply;
             }
             straumr_diagnostics::report!(straumr_diagnostics::Event::ServerRequestTimeout);
-            crate::Response::new(503).close().into()
+            let mut reply = super::Reply::from(crate::Response::new(503).close());
+            reply.failure = Some(super::RequestFailure::RequestTimeout);
+            reply
         });
     }
 }
@@ -388,7 +415,6 @@ pub struct Server {
     pub app: Arc<App>,
     pub config: Config,
     pub admission: crate::Admission,
-    pub tcp: crate::TcpOptions,
     /// First [`ContextInfo::listener`] number. Listeners are numbered in order.
     pub listener: usize,
     /// How long an idle thread of this server remains available for reuse.
@@ -402,12 +428,17 @@ impl Server {
     pub fn new(app: App) -> Self {
         Self {
             app: Arc::new(app),
-            config: Config::default(),
-            admission: crate::Admission::default(),
-            tcp: crate::TcpOptions {
-                keepalive: Some(straumr_http_core::DEFAULT_TCP_KEEPALIVE),
-                user_timeout_floor: Some(Duration::from_secs(90)),
+            config: Config {
+                transport: crate::TransportConfig {
+                    tcp: crate::TcpOptions {
+                        keepalive: Some(straumr_http_core::DEFAULT_TCP_KEEPALIVE),
+                        user_timeout_floor: Some(Duration::from_secs(90)),
+                    },
+                    ..Default::default()
+                },
+                ..Config::default()
             },
+            admission: crate::Admission::default(),
             listener: 0,
             worker_idle_timeout: Duration::from_secs(10),
             admission_stats: AdmissionStats::default(),
@@ -584,14 +615,14 @@ impl Server {
         let mut retries = vec![AcceptBackoff::default(); listeners.len()];
         let mut cursor = 0;
         let result = loop {
-            let now = (self.config.clocks.monotonic)();
-            for (_, _, _, id) in pending.expire(now) {
+            let now = (self.config.transport.clocks.monotonic)();
+            for (_, _, _, id, _) in pending.expire(now) {
                 self.admission_stats.reject(id);
             }
             let wait = pending.next_deadline(now);
             evict.evict(pending.evict_wanted(slots.available_permits()));
             let backoff = retries.iter().filter_map(|r| r.remaining(now)).min();
-            let (stream, peer, listener, id, permit) = tokio::select! {
+            let (stream, peer, listener, id, start, permit) = tokio::select! {
                 biased;
                 _ = &mut shutdown => break Ok(()),
                 joined = tasks.join_next(), if !tasks.is_empty() => {
@@ -602,13 +633,13 @@ impl Server {
                 },
                 _ = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => continue,
                 _ = std::future::ready(()), if !pending.is_empty() && slots.available_permits() != 0 => {
-                    for (_, _, _, id) in pending.expire((self.config.clocks.monotonic)()) {
+                    for (_, _, _, id, _) in pending.expire((self.config.transport.clocks.monotonic)()) {
                         self.admission_stats.reject(id);
                     }
-                    let Some((stream, peer, listener, id)) = pending.admit(slots.available_permits()) else {
+                    let Some((stream, peer, listener, id, start)) = pending.admit(slots.available_permits()) else {
                         continue;
                     };
-                    (stream, peer, listener, id, Arc::clone(&slots).try_acquire_owned().expect("sole admission loop"))
+                    (stream, peer, listener, id, start, Arc::clone(&slots).try_acquire_owned().expect("sole admission loop"))
                 }
                 _ = evict.changed.notified() => continue,
                 _ = tokio::time::sleep(backoff.unwrap_or_default()), if backoff.is_some() => continue,
@@ -616,18 +647,19 @@ impl Server {
                     Ok((stream, peer)) => {
                         retries[index] = AcceptBackoff::default();
                         let listener = self.listener + index;
+                        let start = (self.config.transport.clocks.monotonic)();
                         id = id.wrapping_add(1);
                         if pending.is_empty() && let Ok(permit) = Arc::clone(&slots).try_acquire_owned() {
-                            (stream, peer, listener, id, permit)
+                            (stream, peer, listener, id, start, permit)
                         } else {
-                            if pending.push((self.config.clocks.monotonic)(), (stream, peer, listener, id)).is_err() {
+                            if pending.push(start, (stream, peer, listener, id, start)).is_err() {
                                 self.admission_stats.reject(id);
                             }
                             continue;
                         }
                     }
                     Err(e) if crate::blocking::listener::retryable_accept(&e) => {
-                        if retries[index].fail((self.config.clocks.monotonic)(), self.admission.accept_retry) {
+                        if retries[index].fail((self.config.transport.clocks.monotonic)(), self.admission.accept_retry) {
                             report!(Diagnostic::ServerAcceptRetry { kind: e.kind() });
                         }
                         continue;
@@ -650,17 +682,17 @@ impl Server {
             let evict = std::sync::Arc::<_>::clone(&evict);
             let hooks = std::sync::Arc::<_>::clone(&hooks);
             let threads = Threads::clone(&threads);
-            let tcp = self.tcp;
+            let tcp = self.config.transport.tcp;
             tasks.spawn(async move {
                 let idle = IdleRegistration::new(evict, id);
                 let _permit = permit;
                 let mut phase = ServerPhase::Setup;
-                let result = std::panic::AssertUnwindSafe(async {
-                    stream.setup(tcp, cfg.write_timeout)?;
+                let result = std::panic::AssertUnwindSafe(bounded(cfg.transport, start, async {
+                    stream.setup(tcp, cfg.transport.write_timeout)?;
                     phase = ServerPhase::Handshake;
                     let ready = tokio::select! {
                         _ = stopped(&mut rx) => return Ok(()),
-                        r = timed(cfg.clocks.monotonic, Deadline::new((cfg.clocks.monotonic)(), handshake), (hooks.0)(stream)) => r?,
+                        r = timed(cfg.transport.clocks.monotonic, Deadline::new(start, handshake), (hooks.0)(stream)) => r?,
                     };
                     #[cfg(feature = "tls")]
                     let info = ContextInfo {
@@ -677,7 +709,7 @@ impl Server {
                         callback(up).await?;
                     }
                     Ok::<(), io::Error>(())
-                })
+                }))
                 .catch_unwind()
                 .await;
                 match result {
@@ -696,7 +728,7 @@ impl Server {
                 }
             });
         };
-        for (_, _, _, id) in pending.drain() {
+        for (_, _, _, id, _) in pending.drain() {
             self.admission_stats.reject(id);
         }
         stop.send_replace(true);
@@ -740,7 +772,7 @@ impl<S> From<S> for Ready<S> {
 #[cfg(feature = "tls")]
 type Never = fn(Upgraded<crate::tls::AsyncStream>) -> std::future::Ready<io::Result<()>>;
 /// A bounded SSE pipe. The producer can select on shutdown and send
-/// HEARTBEAT during quiet periods. Writes wait for downstream capacity.
+/// [`super::sse::HEARTBEAT`] during quiet periods. Writes wait for downstream capacity.
 pub fn sse() -> (tokio::io::DuplexStream, super::Reply) {
     use tokio_util::compat::TokioAsyncReadCompatExt;
     let (tx, rx) = tokio::io::duplex(super::drive::BLOCK);

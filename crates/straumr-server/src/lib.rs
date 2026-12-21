@@ -83,6 +83,69 @@ const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_LINGER_TIMEOUT: Duration = Duration::from_secs(1);
 const DEFAULT_LINGER_BYTES: usize = 1024 * 1024;
 
+/// Connection budgets shared by all transports. A zero linger time
+/// disables discarding, while finishing writes retains its write budget.
+#[derive(Clone, Copy, Debug)]
+pub struct TransportConfig {
+    pub clocks: Clocks,
+    pub connection_timeout: Option<Duration>,
+    pub read_slice: NonZeroDuration,
+    pub write_timeout: Duration,
+    pub linger_timeout: Duration,
+    pub linger_bytes: usize,
+    pub tcp: TcpOptions,
+}
+
+impl Default for TransportConfig {
+    fn default() -> Self {
+        Self {
+            clocks: Clocks::default(),
+            connection_timeout: None,
+            read_slice: NonZeroDuration::new(Duration::from_millis(100)).unwrap(),
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
+            linger_timeout: DEFAULT_LINGER_TIMEOUT,
+            linger_bytes: DEFAULT_LINGER_BYTES,
+            tcp: TcpOptions::default(),
+        }
+    }
+}
+
+/// HTTP policy. The default serves a single bounded request.
+#[derive(Clone, Copy, Debug)]
+pub struct ExchangeConfig {
+    pub limits: Limits,
+    pub head_errors: HeadErrors,
+    pub head_timeouts: HeadTimeouts,
+    pub keep_alive: bool,
+    /// Let the handler see unknown expectations instead of sending 417.
+    pub route_unknown_expectations: bool,
+}
+impl Default for ExchangeConfig {
+    fn default() -> Self {
+        Self {
+            limits: Limits::new(),
+            head_errors: HeadErrors::Detailed,
+            head_timeouts: HeadTimeouts::default(),
+            keep_alive: false,
+            route_unknown_expectations: false,
+        }
+    }
+}
+impl ExchangeConfig {
+    /// Persistent connections with route-specific upload limits.
+    pub fn streaming() -> Self {
+        Self {
+            limits: Limits::new().with_max_body(u64::MAX),
+            head_timeouts: HeadTimeouts {
+                head: Duration::from_secs(30),
+                idle: Some(Duration::from_secs(60)),
+            },
+            keep_alive: true,
+            ..Self::default()
+        }
+    }
+}
+
 /// Admission and shutdown policy shared by the blocking and Tokio listeners.
 #[derive(Clone, Copy, Debug)]
 pub struct Admission {

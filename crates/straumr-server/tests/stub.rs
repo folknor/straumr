@@ -216,10 +216,13 @@ fn configured_head_errors_apply_before_fixture_matching() {
     for head_errors in [HeadErrors::Detailed, HeadErrors::Empty] {
         let ask = |input: &[u8]| {
             let config = Config {
-                head_errors,
-                head_timeouts: straumr_server::HeadTimeouts {
-                    head: Duration::from_millis(100),
-                    idle: None,
+                exchange: straumr_server::ExchangeConfig {
+                    head_errors,
+                    head_timeouts: straumr_server::HeadTimeouts {
+                        head: Duration::from_millis(100),
+                        idle: None,
+                    },
+                    ..Default::default()
                 },
                 ..Config::default()
             };
@@ -296,11 +299,17 @@ fn stub_uses_driver_expectation_policy_and_date() {
         let stub = Stub::start_with_config(
             rules,
             Config {
-                clocks: Clocks {
-                    wall: || std::time::SystemTime::UNIX_EPOCH,
-                    ..Clocks::default()
+                exchange: straumr_server::ExchangeConfig {
+                    route_unknown_expectations: route,
+                    ..Default::default()
                 },
-                route_unknown_expectations: route,
+                transport: straumr_server::TransportConfig {
+                    clocks: Clocks {
+                        wall: || std::time::SystemTime::UNIX_EPOCH,
+                        ..Clocks::default()
+                    },
+                    ..Default::default()
+                },
                 ..Config::default()
             },
         )
@@ -320,11 +329,14 @@ fn stub_uses_driver_expectation_policy_and_date() {
 
 #[test]
 fn stub_keeps_alive_and_sends_continue_before_collection() {
-    use straumr_server::blocking::{Config, ConnectionPolicy};
+    use straumr_server::blocking::Config;
     let stub = Stub::start_with_config(
         vec![Rule::new(2, |_| true, |_| Response::new(204))],
         Config {
-            connection: ConnectionPolicy::KeepAlive,
+            exchange: straumr_server::ExchangeConfig {
+                keep_alive: true,
+                ..Default::default()
+            },
             ..Config::default()
         },
     )
@@ -363,7 +375,10 @@ fn connection_deadline_bounds_scripted_delay() {
             |_| Reply::new(Response::new(204)).head_delay(Duration::from_millis(300)),
         )],
         Config {
-            connection_timeout: Some(Duration::from_millis(100)),
+            transport: straumr_server::TransportConfig {
+                connection_timeout: Some(Duration::from_millis(100)),
+                ..Default::default()
+            },
             ..Config::default()
         },
     )

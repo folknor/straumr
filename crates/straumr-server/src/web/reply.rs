@@ -98,12 +98,20 @@ pub(super) enum ReplyBody {
     Upgrade(Upgrade),
 }
 
+/// Outcome observed by middleware even if the response status is overridden.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RequestFailure {
+    RequestTimeout,
+    Upload(crate::blocking::FailureCause),
+}
+
 /// A buffered response, a response with a producer, or a protocol handoff.
 /// Use [Self::header] to add fields without replacing the body or its framing.
 pub struct Reply {
     pub(super) response: Response,
     pub(super) body: ReplyBody,
     pub(super) error: Option<io::Error>,
+    pub(super) failure: Option<RequestFailure>,
     pub(super) offload: Option<(Arc<sync::Workers>, Threads, ContextInfo)>,
 }
 impl From<Response> for Reply {
@@ -134,6 +142,7 @@ impl Reply {
             response,
             body,
             error: None,
+            failure: None,
             offload: None,
         }
     }
@@ -159,6 +168,11 @@ impl Reply {
     pub fn header(mut self, name: &str, value: impl AsRef<[u8]>) -> Self {
         self.response = self.response.header(name, value);
         self
+    }
+    /// Upload failures and request deadlines remain distinguishable to
+    /// middleware even when a handler supplies its own buffered error.
+    pub fn request_failure(&self) -> Option<RequestFailure> {
+        self.failure
     }
     /// The error a handler returned in place of a reply. The client never
     /// sees it.
@@ -222,32 +236,6 @@ impl Reply {
     ) -> Self {
         Self::body(head, len, Source::Push(Box::new(producer)))
     }
-    /// An event stream written from a closure, as [`writer`](Self::writer).
-    /// Format events with [`headers::event`] and `flush` after each. Between
-    /// events, wait with [`ContextInfo::wait_stop`] and send
-    /// [`headers::HEARTBEAT`].
-    ///
-    /// ```
-    /// use std::time::Duration;
-    /// use straumr_server::{BodyLimit, web::{App, Reply, headers}};
-    ///
-    /// let mut app = App::default();
-    /// app.blocking_route("GET", "/clock", BodyLimit(0), |req| {
-    ///     let info = req.info;
-    ///     Reply::events(move |out| {
-    ///         while !info.wait_stop(Duration::from_secs(1)) {
-    ///             out.write_all(headers::event(None, None, "tick")?.as_bytes())?;
-    ///             out.flush()?;
-    ///         }
-    ///         Ok(())
-    ///     })
-    /// });
-    /// ```
-    pub fn events(
-        producer: impl FnOnce(&mut dyn io::Write) -> io::Result<()> + Send + 'static,
-    ) -> Self {
-        Self::writer(event_stream(), None, producer)
-    }
     #[cfg(feature = "tokio")]
     pub fn tokio(
         head: Response,
@@ -272,20 +260,18 @@ impl Reply {
     /// Response::switching_protocols. Other drivers answer 500.
     ///
     /// ```
-    /// use straumr_server::{BodyLimit, Response, web::{App, Reply}};
-    /// use straumr_ws::{Connection, ServerHandshake, blocking::WebSocket};
+    /// use straumr_server::{BodyLimit, web::{App, Reply}};
+    /// use straumr_ws::{AcceptPolicy, Endpoint, Transport, blocking::WebSocket};
     ///
     /// let mut app = App::default();
     /// app.blocking_route("GET", "/ws", BodyLimit(0), |req| {
-    ///     let h = req.head.view();
-    ///     let ws = match ServerHandshake::from_request(h.method_str(), h.target(), h.headers()) {
-    ///         Ok(ws) => ws,
-    ///         Err(_) => return Response::new(400).into(),
+    ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
+    ///     let (head, connection) = match policy.upgrade(&req.head.view()) {
+    ///         Ok(upgrade) => upgrade.into_parts(),
+    ///         Err(refused) => return refused.response().into(),
     ///     };
-    ///     let head = Response::switching_protocols("websocket")
-    ///         .header("sec-websocket-accept", ws.accept_key().as_bytes());
-    ///     Reply::takeover(head, |up| {
-    ///         let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, Connection::server());
+    ///     Reply::takeover(head, move |up| {
+    ///         let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, connection);
     ///         ws.send_text("welcome").map_err(std::io::Error::other)
     ///     })
     /// });
@@ -306,22 +292,21 @@ impl Reply {
     ///
     /// ```
     /// use std::{io, sync::{Arc, Mutex}};
-    /// use straumr_server::{BodyLimit, Response, web::{App, Reply, blocking::{Event, Next, Notify}}};
-    /// use straumr_ws::{Connection, Message, blocking::WebSocket};
+    /// use straumr_server::{BodyLimit, web::{App, Reply, blocking::{Event, Next, Notify}}};
+    /// use straumr_ws::{AcceptPolicy, Endpoint, Transport, Message, blocking::WebSocket};
     ///
     /// let mut app = App::default();
     /// let subscribers = Arc::new(Mutex::new(Vec::<Notify>::new()));
     /// app.blocking_route("GET", "/ws", BodyLimit(0), move |req| {
     ///     let subscribers = subscribers.clone();
-    ///     let h = req.head.view();
-    ///     let Ok(ws) = straumr_ws::ServerHandshake::from_request(h.method_str(), h.target(), h.headers()) else {
-    ///         return Response::new(400).into();
+    ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
+    ///     let (head, connection) = match policy.upgrade(&req.head.view()) {
+    ///         Ok(upgrade) => upgrade.into_parts(),
+    ///         Err(refused) => return refused.response().into(),
     ///     };
-    ///     let head = Response::switching_protocols("websocket")
-    ///         .header("sec-websocket-accept", ws.accept_key().as_bytes());
     ///     Reply::session(head, move |up, notify| {
     ///         subscribers.lock().unwrap().push(notify);
-    ///         let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, Connection::server());
+    ///         let mut ws = WebSocket::from_upgraded(up.stream, &up.leftover, connection);
     ///         Ok(move |event: Event| {
     ///             if event == Event::Notified {
     ///                 ws.send_text("news").map_err(io::Error::other)?;
@@ -370,13 +355,4 @@ impl Reply {
             .body(serde_json::to_vec(value)?)
             .into())
     }
-    pub fn sse(reader: impl AsyncRead + Unpin + Send + 'static) -> Self {
-        Self::stream(event_stream(), None, reader)
-    }
-}
-fn event_stream() -> Response {
-    Response::new(200)
-        .header("content-type", "text/event-stream")
-        .header("cache-control", "no-cache, no-transform")
-        .header("x-accel-buffering", "no")
 }

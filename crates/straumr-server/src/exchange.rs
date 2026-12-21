@@ -1,6 +1,25 @@
 //! Per-request decisions shared by the server drivers.
 use crate::{BodyFraming, BodyPlan, HttpDate, HttpError, Progress, Response, ServerConn};
-use std::io;
+use crate::{
+    ExchangeConfig, RequestHead, ServerEvent,
+    blocking::{BodyError, FailureCause},
+    time::Deadline,
+};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
+
+/// A connection cancellation must escape the exchange. Only local
+/// timeouts are eligible for a retry slice or a 408 response.
+pub(crate) fn phase_timeout(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::TimedOut
+        && !matches!(error.get_ref(), Some(cause) if cause.is::<crate::blocking::Cancelled>())
+}
+
+fn refusal_status(e: &HttpError) -> u16 {
+    e.status().unwrap_or(400)
+}
 
 /// Maximum decoded request bytes a route may read or a collector may buffer.
 /// Zero permits only an empty body. The parser's independent [crate::Limits]
@@ -85,7 +104,7 @@ impl HeadErrors {
             (Self::Empty, Parse(UnsupportedVersion | UnsupportedTransferEncoding)) => {
                 Response::new(400)
             }
-            (Self::Empty, Parse(e)) => Response::new(e.status().unwrap_or(400)),
+            (Self::Empty, Parse(e)) => Response::new(refusal_status(&e)),
         };
         // A partial head must become a failed request before it can be answered.
         if conn.progress() == Progress::Head {
@@ -115,4 +134,231 @@ pub(crate) fn head_out(
         report(error);
         write(crate::invalid_response())
     })
+}
+
+/// Sans-IO policy over ServerConn. The application can borrow a head for
+/// synchronous dispatch or own it while streaming through an async handler.
+pub(crate) struct Exchange {
+    cfg: ExchangeConfig,
+    deadline: Deadline,
+    idle: bool,
+}
+
+pub(crate) enum Head<'a> {
+    Read(Deadline),
+    Call(RequestHead<'a>),
+    Again,
+    Close,
+    Failed(HeadFailure),
+}
+
+impl Exchange {
+    pub fn new(cfg: ExchangeConfig, start: Instant) -> (Self, ServerConn) {
+        let mut conn = ServerConn::with_limits(cfg.limits);
+        conn.set_keep_alive(cfg.keep_alive);
+        (
+            Self {
+                cfg,
+                deadline: Deadline::new(start, cfg.head_timeouts.head),
+                idle: false,
+            },
+            conn,
+        )
+    }
+
+    pub fn poll<'a>(&self, conn: &'a mut ServerConn, now: fn() -> Instant) -> io::Result<Head<'a>> {
+        let event = conn.poll();
+        if self.deadline.left(now()).is_err() {
+            return Ok(Head::Failed(HeadFailure::Timeout));
+        }
+        Ok(match event {
+            Ok(ServerEvent::Request(head)) => Head::Call(head),
+            Ok(ServerEvent::NeedInput) => Head::Read(self.deadline),
+            Ok(ServerEvent::RequestEnd) => Head::Again,
+            Ok(ServerEvent::Closed) => Head::Close,
+            Err(e) => Head::Failed(HeadFailure::Parse(e)),
+            _ => return Err(io::Error::other("unexpected HTTP head state")),
+        })
+    }
+
+    pub fn capacity(&self, conn: &ServerConn) -> usize {
+        self.cfg
+            .limits
+            .max_head_bytes()
+            .max(straumr_http_core::H2_PREFACE.len())
+            .saturating_sub(conn.remaining_input().len())
+    }
+
+    pub fn received(&mut self, now: Instant) {
+        if std::mem::take(&mut self.idle) {
+            self.deadline = Deadline::new(now, self.cfg.head_timeouts.head);
+        }
+    }
+
+    pub fn before_reply(conn: &mut ServerConn, failed: bool, stopping: bool) -> bool {
+        let unread = failed || conn.progress() == Progress::Body;
+        if unread || stopping {
+            conn.set_keep_alive(false);
+        }
+        unread
+    }
+
+    /// Return the discard decision on close. The transition callback
+    /// arbitrates reuse against listener shutdown under its admission lock.
+    pub fn finish(
+        &mut self,
+        conn: &ServerConn,
+        unread: bool,
+        now: Instant,
+        transition: impl FnOnce() -> bool,
+    ) -> Option<bool> {
+        let buffered = !conn.remaining_input().is_empty();
+        if !conn.persistence().is_keep_alive() || conn.is_upgraded() || !transition() {
+            return Some(unread || buffered);
+        }
+        let timeouts = self.cfg.head_timeouts;
+        let idle = timeouts.idle.filter(|_| !buffered);
+        self.idle = idle.is_some();
+        self.deadline = Deadline::new(now, idle.unwrap_or(timeouts.head));
+        None
+    }
+}
+
+pub(crate) fn expectation_refusal(head: &RequestHead<'_>, route_unknown: bool) -> Option<Response> {
+    (!route_unknown && head.has_unknown_expectation()).then(|| Response::new(417))
+}
+
+impl HeadFailure {
+    pub fn error(&self) -> io::Error {
+        match self {
+            Self::Parse(e) => io::Error::new(io::ErrorKind::InvalidData, *e),
+            Self::Timeout => io::ErrorKind::TimedOut.into(),
+        }
+    }
+}
+
+impl BodyError {
+    pub fn status(&self) -> u16 {
+        match self {
+            Self::Timeout => 408,
+            Self::TooLarge => 413,
+            Self::Malformed(e) => refusal_status(e),
+            Self::Io(_) => 400,
+            Self::Invariant => 500,
+        }
+    }
+
+    pub fn io_kind(&self) -> io::ErrorKind {
+        match self {
+            Self::Timeout => io::ErrorKind::TimedOut,
+            Self::TooLarge | Self::Malformed(_) => io::ErrorKind::InvalidData,
+            Self::Io(e) => e.kind(),
+            Self::Invariant => io::ErrorKind::Other,
+        }
+    }
+
+    pub(crate) fn cause(&self) -> FailureCause {
+        match self {
+            Self::Timeout => FailureCause::Timeout,
+            Self::TooLarge => FailureCause::Limit,
+            Self::Malformed(e) => FailureCause::Malformed(*e),
+            Self::Io(_) => FailureCause::Transport,
+            Self::Invariant => FailureCause::Internal,
+        }
+    }
+
+    pub(crate) fn error(&self) -> io::Error {
+        match self {
+            Self::Malformed(e) => io::Error::new(self.io_kind(), *e),
+            _ => io::Error::new(self.io_kind(), self.to_string()),
+        }
+    }
+
+    pub(crate) fn read(e: io::Error) -> Self {
+        if phase_timeout(&e) {
+            Self::Timeout
+        } else {
+            Self::Io(e)
+        }
+    }
+}
+
+#[cfg(feature = "web")]
+pub(crate) type UploadFailure = std::sync::Arc<std::sync::OnceLock<BodyError>>;
+
+pub(crate) const BLOCK: usize = 16384;
+
+/// The parser and the upload timer advance together. Streaming consumers
+/// request Continue only when they need input. Collectors commit at admission.
+pub(crate) struct UploadPump {
+    progress: usize,
+    window: Duration,
+    full: Duration,
+    total: Deadline,
+    write: Duration,
+    expect: bool,
+    eager: bool,
+}
+pub(crate) enum UploadStep<'a> {
+    Continue(Deadline),
+    Read(Deadline),
+    Data(&'a [u8]),
+    End,
+}
+
+impl UploadPump {
+    pub fn new(
+        total: Deadline,
+        window: Duration,
+        write: Duration,
+        expect: bool,
+        eager: bool,
+    ) -> Self {
+        Self {
+            progress: 0,
+            window,
+            full: window,
+            total,
+            write,
+            expect,
+            eager,
+        }
+    }
+    pub fn poll<'a>(
+        &mut self,
+        conn: &'a mut ServerConn,
+        now: Instant,
+    ) -> Result<UploadStep<'a>, BodyError> {
+        let left = self.total.left(now).map_err(|_| BodyError::Timeout)?;
+        let interim = UploadStep::Continue(Deadline::new(now, self.write.min(left)));
+        if self.eager && std::mem::take(&mut self.expect) {
+            return Ok(interim);
+        }
+        match conn.poll().map_err(BodyError::Malformed)? {
+            ServerEvent::Body(bytes) => {
+                self.expect = false;
+                self.progress += bytes.len();
+                if self.progress >= BLOCK {
+                    self.progress %= BLOCK;
+                    self.window = self.full;
+                }
+                Ok(UploadStep::Data(bytes))
+            }
+            ServerEvent::NeedInput if std::mem::take(&mut self.expect) => Ok(interim),
+            ServerEvent::NeedInput => {
+                Ok(UploadStep::Read(Deadline::new(now, self.window.min(left))))
+            }
+            ServerEvent::RequestEnd => Ok(UploadStep::End),
+            _ => Err(BodyError::Invariant),
+        }
+    }
+    pub fn interim(conn: &mut ServerConn) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        conn.send_continue(&mut out).map_err(io::Error::other)?;
+        Ok(out)
+    }
+    #[cfg(feature = "web")]
+    pub fn waited(&mut self, elapsed: Duration) {
+        self.window = self.window.saturating_sub(elapsed);
+    }
 }

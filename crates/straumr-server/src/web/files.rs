@@ -3,7 +3,7 @@
 //! siblings together. Disk access is blocking, use a sync route or offload.
 use super::{
     Reply,
-    coding::score,
+    coding::{ContentCoding, unavailable},
     conditional::{self, ByteRange, EntityTag, Plan},
 };
 use crate::{Method, MethodSet, RequestHead, Response};
@@ -15,7 +15,7 @@ struct Meta<'a> {
     len: u64,
     tag: &'a str,
     modified: Option<SystemTime>,
-    encoding: &'a str,
+    encoding: ContentCoding,
     mime: &'a str,
 }
 impl Meta<'_> {
@@ -71,8 +71,8 @@ impl Meta<'_> {
                 span,
             ),
         };
-        if self.encoding != "identity" {
-            r = r.header("content-encoding", self.encoding);
+        if self.encoding != ContentCoding::Identity {
+            r = r.header("content-encoding", self.encoding.token());
         }
         (
             r.header("accept-ranges", "bytes")
@@ -85,17 +85,12 @@ impl Meta<'_> {
 /// Supported codings include identity, gzip, br and zstd.
 pub struct Asset {
     pub data: &'static [u8],
-    pub encoding: &'static str,
+    pub encoding: ContentCoding,
     pub etag: &'static str,
 }
-fn unavailable() -> Reply {
-    Response::new(406).header("vary", "Accept-Encoding").into()
-}
 pub fn embedded(h: &RequestHead<'_>, mime: &str, variants: &[Asset]) -> Reply {
-    let Some(asset) = variants
-        .iter()
-        .filter(|a| score(h, a.encoding) > 0)
-        .max_by_key(|a| score(h, a.encoding))
+    let Some(asset) =
+        ContentCoding::ranked(h).find_map(|coding| variants.iter().find(|a| a.encoding == coding))
     else {
         return unavailable();
     };
@@ -290,13 +285,13 @@ mod disk {
             // modification time at least as recent. Filesystems with coarse
             // timestamps require publishing the representations together.
             let original = meta.modified().ok();
-            let mut coding = "identity";
-            let mut best = score(h, coding);
-            for (enc, ext) in [("gzip", ".gz"), ("br", ".br"), ("zstd", ".zst")] {
-                let q = score(h, enc);
-                if q == 0 || q < best {
-                    continue;
+            let mut chosen = None;
+            for enc in ContentCoding::ranked(h) {
+                if enc == ContentCoding::Identity {
+                    chosen = Some(enc);
+                    break;
                 }
+                let ext = enc.suffix();
                 let (candidate, m) = match open(ext) {
                     Ok(file) => file,
                     Err(error) if missing(&error) => continue,
@@ -307,13 +302,14 @@ mod disk {
                 {
                     file = candidate;
                     meta = m;
-                    coding = enc;
-                    best = q;
+                    chosen = Some(enc);
+                    break;
                 }
             }
-            if best == 0 {
+            let Some(encoding) = chosen else {
                 return Ok(unavailable());
-            }
+            };
+            let coding = encoding.token();
             let (modified, tag) = match self.revision {
                 Some(revision) => (None, format!("W/\"{coding}-{revision:016x}\"")),
                 None => {
@@ -330,7 +326,7 @@ mod disk {
                 len: meta.len(),
                 tag: &tag,
                 modified,
-                encoding: coding,
+                encoding,
                 mime,
             }
             .plan(h);

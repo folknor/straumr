@@ -110,7 +110,10 @@ fn accept_until(listener: &TcpListener, deadline: Instant) -> io::Result<TcpStre
 
 fn server_config() -> web::Config {
     web::Config {
-        keep_alive: false,
+        exchange: straumr_server::ExchangeConfig {
+            keep_alive: false,
+            ..straumr_server::ExchangeConfig::streaming()
+        },
         ..web::Config::default()
     }
 }

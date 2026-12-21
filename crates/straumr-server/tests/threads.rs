@@ -13,10 +13,12 @@ use straumr_server::{
     web::{
         App, Peer, Reply, Request, Upgraded,
         blocking::{Event, Next, Notify, Server, Stream},
-        headers,
+        sse,
     },
 };
-use straumr_ws::{AcceptPolicy, CloseCode, Connection, Message, blocking::WebSocket};
+use straumr_ws::{
+    AcceptPolicy, CloseCode, Connection, Endpoint, Message, Transport, blocking::WebSocket,
+};
 
 const TIME: Duration = Duration::from_secs(5);
 const SHORT: Duration = Duration::from_millis(200);
@@ -308,10 +310,10 @@ fn slow_clients() {
     });
     let (events, failures) = mpsc::sync_channel(16);
     let mut server = Server::new(app).with_events(events);
-    server.config.head_timeouts.head = SHORT;
+    server.config.exchange.head_timeouts.head = SHORT;
     server.config.upload_timeout = SHORT;
-    server.config.write_timeout = SHORT;
-    server.config.linger_timeout = SHORT;
+    server.config.transport.write_timeout = SHORT;
+    server.config.transport.linger_timeout = SHORT;
     let server = Running::start(server);
 
     // Drips do not extend the budget of a head or a body.
@@ -489,13 +491,13 @@ fn event_stream_ends_with_the_server() {
         let info = req.info;
         Reply::events(move |out| {
             loop {
-                out.write_all(headers::HEARTBEAT)?;
+                out.write_all(sse::HEARTBEAT)?;
                 out.flush()?;
                 if info.wait_stop(TIME) {
                     break;
                 }
             }
-            out.write_all(headers::event(None, None, "bye")?.as_bytes())
+            out.write_all(sse::event(None, None, "bye")?.as_bytes())
         })
     });
     let server = Running::start(Server::new(app));
@@ -523,7 +525,7 @@ fn a_body_does_not_outlive_its_handler() {
         Response::new(403)
     });
     let mut server = Server::new(app);
-    server.config.linger_timeout = SHORT;
+    server.config.transport.linger_timeout = SHORT;
     let server = Running::start(server);
     let mut peer = server.connect();
     let start = Instant::now();
@@ -582,7 +584,7 @@ fn sockets() -> App {
     let mut app = App::default();
     app.blocking_route("GET", "/ws", BodyLimit(0), |req| {
         let (head, connection) = match AcceptPolicy::new()
-            .with_secure(false)
+            .with_endpoint(Endpoint::Known(Transport::Plain))
             .upgrade(&req.head.view())
         {
             Ok(upgrade) => upgrade.into_parts(),
@@ -669,7 +671,7 @@ fn parked(subscribers: std::sync::Arc<std::sync::Mutex<Vec<Notify>>>) -> App {
     app.blocking_route("GET", "/ws", BodyLimit(0), move |req| {
         let subscribers = std::sync::Arc::<_>::clone(&subscribers);
         let (head, connection) = match AcceptPolicy::new()
-            .with_secure(false)
+            .with_endpoint(Endpoint::Known(Transport::Plain))
             .upgrade(&req.head.view())
         {
             Ok(upgrade) => upgrade.into_parts(),
@@ -843,5 +845,33 @@ fn fixed_writer_cannot_flush_the_last_block_on_an_empty_write() {
     let wire = server.ask(&get("/full"));
     assert!(wire.starts_with("HTTP/1.1 200") && wire.ends_with("\r\n\r\n"));
     assert!(server.ask(&get("/ignored")).starts_with("HTTP/1.1 500"));
+    server.finish();
+}
+
+#[test]
+fn connection_deadline_ends_upload_without_retrying_the_read_slice() {
+    use straumr_server::blocking::{Cancelled, FailureCause};
+    let mut app = App::default();
+    app.blocking_route("POST", "/", BodyLimit(1), |req| {
+        let error = req.body.blocking().collect(BodyLimit(1)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        Response::new(400)
+    });
+    let (tx, events) = mpsc::sync_channel(4);
+    let mut server = Server::new(app).with_events(tx);
+    server.config.transport.connection_timeout = Some(SHORT);
+    let server = Running::start(server);
+    let mut peer = server.connect();
+    peer.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n")
+        .unwrap();
+    assert!(matches!(
+        events.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ListenerEvent::Failure {
+            phase: Phase::Connection,
+            cause: FailureCause::Cancelled(Cancelled::ConnectionDeadline),
+            ..
+        }
+    ));
+    assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
     server.finish();
 }

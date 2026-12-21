@@ -1,13 +1,14 @@
 use super::{Reader, drive};
-use crate::{BodyLimit, exchange::BodyBudget};
+use crate::{
+    BodyLimit,
+    blocking::BodyError,
+    exchange::{BodyBudget, UploadFailure},
+};
 use futures_lite::{AsyncRead, AsyncReadExt, Stream, future::block_on, io::Cursor};
 use std::{
     io::{self, Read},
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicU16, Ordering},
-    },
+    sync::Arc,
     task::{Context, Poll, ready},
 };
 
@@ -73,7 +74,7 @@ pub struct Body {
     pub(super) source: Option<Reader>,
     pub(super) budget: BodyBudget,
     pub(super) known: Option<u64>,
-    pub(super) failure: Arc<AtomicU16>,
+    pub(super) failure: UploadFailure,
 }
 impl AsyncRead for Body {
     fn poll_read(
@@ -81,8 +82,8 @@ impl AsyncRead for Body {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        if self.failure.load(Ordering::Acquire) == 413 {
-            return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
+        if let Some(failure) = self.failure.get() {
+            return Poll::Ready(Err(failure.error()));
         }
         let cap = self.budget.read_size(buf.len());
         let n = ready!(
@@ -94,11 +95,10 @@ impl AsyncRead for Body {
             .poll_read(cx, &mut buf[..cap])
         )?;
         if self.budget.take(n).is_err() {
-            self.failure.store(413, Ordering::Release);
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "route limit",
-            )));
+            return Poll::Ready(Err(self
+                .failure
+                .get_or_init(|| BodyError::TooLarge)
+                .error()));
         }
         Poll::Ready(Ok(n))
     }
@@ -112,7 +112,7 @@ impl From<Vec<u8>> for Body {
     }
 }
 impl Body {
-    pub(super) fn new(source: Reader, failure: Arc<AtomicU16>) -> Self {
+    pub(super) fn new(source: Reader, failure: UploadFailure) -> Self {
         Self {
             source: Some(source),
             budget: BodyLimit(u64::MAX).streaming(),

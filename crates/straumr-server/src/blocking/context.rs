@@ -2,8 +2,20 @@ use super::*;
 
 /// The connection expired, was aborted, or lost its peer. Returning this
 /// abandons the exchange without claiming to have answered the request.
-#[derive(Debug, Clone, Copy)]
-pub struct Cancelled(io::ErrorKind);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cancelled {
+    DrainExpired,
+    Forced,
+    ConnectionDeadline,
+    PeerDisconnected(io::ErrorKind),
+}
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for Cancelled {}
 
 /// A reply channel closing does not establish whether a job ran. The
 /// application must arbitrate withdrawal against claim on both failure paths.
@@ -15,7 +27,7 @@ pub enum Wait<T> {
 }
 
 /// Borrowed for one callback. Cancellation is cooperative. After a successful
-/// body with [ConnectionPolicy::CancelOnDisconnect], checks also sample TCP.
+/// body with [Config::cancel_on_disconnect], checks also sample TCP.
 /// A FIN (including a write half-close) counts as disconnect. Extra bytes
 /// cannot be another request in this mode and are discarded in bounded batches.
 /// A claim can always race detection. The application owns the atomic choice
@@ -30,36 +42,35 @@ impl<'a> Context<'a> {
     pub(super) fn new(driver: &'a Driver, complete: bool) -> Self {
         Self {
             driver,
-            monitor: complete && driver.config.connection == ConnectionPolicy::CancelOnDisconnect,
+            monitor: complete && driver.config.cancel_on_disconnect,
             cancelled: Cell::new(None),
         }
     }
 
     /// Accepted connection number, shared by all its exchanges.
     pub fn id(&self) -> u64 {
-        self.driver.id()
+        self.driver.io.id()
     }
 
     /// What the TLS handshake settled, or nothing on a plain connection.
     #[cfg(feature = "tls")]
     pub fn tls(&self) -> Option<&crate::tls::Info> {
-        self.driver.tls.as_deref().map(secure::Session::info)
+        self.driver.transport.as_ref()?.info().map(AsRef::as_ref)
     }
 
     /// Remaining connection and shutdown budget, or MAX when unbounded.
     pub fn remaining(&self) -> Duration {
-        self.driver.remaining().unwrap_or_default()
+        self.driver.io.remaining().unwrap_or_default()
     }
 
     fn live(&self) -> Result<Duration, Cancelled> {
         if let Some(reason) = self.cancelled.get() {
             return Err(reason);
         }
-        self.driver.remaining().map_err(|e| self.cancel(e.kind()))
+        self.driver.io.remaining().map_err(|e| self.cancel(e))
     }
 
-    fn cancel(&self, kind: io::ErrorKind) -> Cancelled {
-        let reason = Cancelled(kind);
+    fn cancel(&self, reason: Cancelled) -> Cancelled {
         self.cancelled.set(Some(reason));
         reason
     }
@@ -69,10 +80,15 @@ impl<'a> Context<'a> {
     pub fn check(&self) -> Result<(), Cancelled> {
         self.live()?;
         if self.monitor {
-            let result = self.driver.probe();
+            let result = self.driver.io.probe(
+                self.driver
+                    .transport
+                    .as_ref()
+                    .expect("monitoring requires a listener"),
+            );
             // A shutdown waking the probe is local cancellation, not peer EOF.
             self.live()?;
-            result.map_err(|e| self.cancel(e.kind()))?;
+            result.map_err(|e| self.cancel(Cancelled::PeerDisconnected(e.kind())))?;
         }
         Ok(())
     }
@@ -92,7 +108,7 @@ impl<'a> Context<'a> {
             }
             self.check()?;
             let left = self.live()?;
-            let wait = deadline.saturating_duration_since(self.driver.now());
+            let wait = deadline.saturating_duration_since(self.driver.io.now());
             if wait.is_zero() {
                 return Ok(match rx.try_recv() {
                     Ok(reply) => Wait::Ready(reply),
@@ -114,31 +130,11 @@ impl<'a> Context<'a> {
 
 impl From<Cancelled> for io::Error {
     fn from(reason: Cancelled) -> Self {
-        reason.0.into()
+        let kind = match reason {
+            Cancelled::ConnectionDeadline => io::ErrorKind::TimedOut,
+            Cancelled::PeerDisconnected(kind) => kind,
+            Cancelled::DrainExpired | Cancelled::Forced => io::ErrorKind::ConnectionAborted,
+        };
+        io::Error::new(kind, reason)
     }
-}
-
-impl Driver {
-    fn probe(&self) -> io::Result<()> {
-        #[cfg(feature = "tls")]
-        if let Some(session) = &self.tls {
-            let budget = self.remaining()?.min(self.config.write_timeout);
-            return session.probe(budget, &self.discarded);
-        }
-        let slot = self.slot().ok_or(io::ErrorKind::Unsupported)?;
-        probe(slot.socket(), &self.discarded)
-    }
-}
-
-// Peeking would hide FIN behind unconsumed data indefinitely.
-fn probe(socket: &endpoint::Endpoint, discarded: &Cell<bool>) -> io::Result<()> {
-    let mut buf = [0; crate::DISCARD_BLOCK];
-    for _ in 0..crate::PROBE_READS {
-        match socket.try_read(&mut buf)? {
-            Some(0) => return Err(io::ErrorKind::ConnectionAborted.into()),
-            Some(_) => discarded.set(true),
-            None => break,
-        }
-    }
-    Ok(())
 }

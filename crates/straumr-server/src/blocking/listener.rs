@@ -16,6 +16,40 @@ use std::sync::{
 
 pub use straumr_diagnostics::ServerPhase as Phase;
 
+/// Why an operation failed, independently of its transport error details.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FailureCause {
+    Timeout,
+    Malformed(crate::HttpError),
+    Cancelled(Cancelled),
+    Transport,
+    Limit,
+    Internal,
+}
+
+impl FailureCause {
+    fn classify(phase: Phase, error: &io::Error) -> Self {
+        if let Some(reason) = error.get_ref().and_then(|e| e.downcast_ref::<Cancelled>()) {
+            return Self::Cancelled(*reason);
+        }
+        if let Some(e) = error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<crate::HttpError>())
+        {
+            return if matches!(phase, Phase::Head | Phase::Body) && e.is_peer_error() {
+                Self::Malformed(*e)
+            } else {
+                Self::Internal
+            };
+        }
+        if error.kind() == io::ErrorKind::TimedOut {
+            Self::Timeout
+        } else {
+            Self::Transport
+        }
+    }
+}
+
 /// Best-effort diagnostics. IDs start at one and include rejected accepts.
 #[derive(Debug)]
 pub enum ListenerEvent {
@@ -31,6 +65,7 @@ pub enum ListenerEvent {
         peer: Peer,
         listener: usize,
         phase: Phase,
+        cause: FailureCause,
         error: io::Error,
     },
     Panicked {
@@ -378,12 +413,23 @@ impl Slot {
     pub fn current(&self) -> Phase {
         *self.phase.lock().unwrap_or_else(PoisonError::into_inner)
     }
+    pub fn upload_failure(&self, failure: &BodyError) {
+        self.emit(ListenerEvent::Failure {
+            id: self.id,
+            peer: self.peer,
+            listener: self.listener,
+            phase: Phase::Body,
+            cause: failure.cause(),
+            error: failure.error(),
+        });
+    }
     pub fn failure(&self, phase: Phase, error: io::Error) {
         self.emit(ListenerEvent::Failure {
             id: self.id,
             peer: self.peer,
             listener: self.listener,
             phase,
+            cause: FailureCause::classify(phase, &error),
             error,
         });
     }
@@ -441,15 +487,15 @@ impl Slot {
         self.stop().lock().stopped.is_some()
     }
 
-    pub fn remaining(&self, drain: Duration) -> io::Result<Duration> {
+    pub fn remaining(&self, drain: Duration) -> Result<Duration, Cancelled> {
         let state = self.stop().lock();
         if state.forced {
-            return Err(io::ErrorKind::Interrupted.into());
+            return Err(Cancelled::Forced);
         }
         match state.stopped {
             Some(start) => Deadline::new(start, drain)
                 .left(self.stop().now())
-                .map_err(|_| io::ErrorKind::Interrupted.into()),
+                .map_err(|_| Cancelled::DrainExpired),
             None => Ok(Duration::MAX),
         }
     }
@@ -509,7 +555,7 @@ impl Server {
             listener,
             config,
             events: Events {
-                stop: ShutdownHandle::with_clock(config.clocks.monotonic),
+                stop: ShutdownHandle::with_clock(config.transport.clocks.monotonic),
                 ..Events::default()
             },
             security: Security::Plain,
@@ -561,16 +607,25 @@ impl Server {
         H: Fn(&RequestHead<'_>, &Context<'_>) -> Decision<F> + Send + Sync + 'static,
         F: FnOnce(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Response, Cancelled>,
     {
+        if self.config.cancel_on_disconnect && self.config.exchange.keep_alive {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "disconnect monitoring requires a single exchange",
+            ));
+        }
         let (listen, config) = self.into_listener();
         listen.serve(move |slot, origin| {
-            let driver = Driver::new(config, origin.start, Some(slot));
-            #[cfg(feature = "tls")]
-            if let Security::Tls(acceptor) = slot.socket().security() {
-                return driver.secure(slot, acceptor, &handler);
-            }
-            let result = driver.drive(&mut slot.socket(), &handler);
-            if let Err(error) = result {
-                driver.failure(slot.current(), error);
+            let mut driver = Driver::new(config, origin.start, Some(slot));
+            match Transport::open(&mut driver.io, slot, config.admission.handshake_timeout) {
+                Ok(stream) => {
+                    driver.transport = Some(stream);
+                    let mut stream = driver.transport.as_ref().expect("installed above");
+                    if let Err(error) = driver.drive(&mut stream, &handler) {
+                        slot.failure(slot.current(), error);
+                    }
+                }
+                Err(error) if !slot.stopping() => slot.failure(Phase::Handshake, error),
+                Err(_) => {}
             }
         })
     }
@@ -580,8 +635,8 @@ impl Server {
         let listen = Listen {
             sources: vec![Source::Tcp(self.listener, self.security)],
             events: self.events,
-            tcp: config.tcp,
-            write_timeout: config.write_timeout,
+            tcp: config.transport.tcp,
+            write_timeout: config.transport.write_timeout,
             admission: config.admission,
         };
         (listen, config)
@@ -858,6 +913,7 @@ impl Listen {
                 peer,
                 listener,
                 phase: Phase::Spawn,
+                cause: FailureCause::Internal,
                 error,
             });
             self.events.stop.pause(self.admission.accept_retry);

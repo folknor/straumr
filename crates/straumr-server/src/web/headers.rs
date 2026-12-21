@@ -1,4 +1,4 @@
-//! Authentication, cookies and server-sent event helpers.
+//! Authentication and cookie helpers.
 use crate::RequestHead;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::io;
@@ -92,27 +92,6 @@ pub fn session(name: &str, value: &str, secure: bool, max_age: Option<u64>) -> i
     }
     Ok(s)
 }
-
-/// Encode one event. Write a comment heartbeat during quiet periods.
-pub fn event(id: Option<&str>, name: Option<&str>, data: &str) -> io::Result<String> {
-    let mut out = String::new();
-    for (key, value) in [("id", id), ("event", name)] {
-        if let Some(v) = value {
-            if v.contains(['\r', '\n', '\0']) {
-                return Err(invalid());
-            }
-            out.push_str(&format!("{key}: {v}\n"));
-        }
-    }
-    for line in data.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
-        out.push_str("data: ");
-        out.push_str(line);
-        out.push('\n');
-    }
-    out.push('\n');
-    Ok(out)
-}
-pub const HEARTBEAT: &[u8] = b": keep-alive\n\n";
 
 #[cfg(test)]
 mod tests {

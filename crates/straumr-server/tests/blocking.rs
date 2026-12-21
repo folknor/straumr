@@ -5,7 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use straumr_server::blocking::{
-    BodyError, Config, ConnectionPolicy, Decision, ListenerEvent, Server, Stream, serve_connection,
+    BodyError, Config, Decision, ListenerEvent, Server, Stream, serve_connection,
 };
 use straumr_server::{BodyLimit, RequestHead, Response};
 
@@ -44,7 +44,10 @@ fn head(stream: &mut TcpStream) -> Vec<u8> {
 #[test]
 fn test_expect_keep_alive_and_curl() {
     let config = Config {
-        connection: ConnectionPolicy::KeepAlive,
+        exchange: straumr_server::ExchangeConfig {
+            keep_alive: true,
+            ..Default::default()
+        },
         ..Config::default()
     };
     let server = Server::bind("127.0.0.1:0", config).unwrap();
@@ -102,9 +105,12 @@ fn test_expect_keep_alive_and_curl() {
 #[test]
 fn test_slow_head_and_body_use_total_deadlines() {
     let config = Config {
-        head_timeouts: straumr_server::HeadTimeouts {
-            head: Duration::from_millis(180),
-            idle: None,
+        exchange: straumr_server::ExchangeConfig {
+            head_timeouts: straumr_server::HeadTimeouts {
+                head: Duration::from_millis(180),
+                idle: None,
+            },
+            ..Default::default()
         },
         body_timeout: Duration::from_millis(180),
         ..Config::default()
@@ -282,7 +288,10 @@ fn test_slow_response_progress_does_not_refresh_write_deadline() {
         budget: Duration::ZERO,
     };
     let config = Config {
-        write_timeout: Duration::from_millis(60),
+        transport: straumr_server::TransportConfig {
+            write_timeout: Duration::from_millis(60),
+            ..Default::default()
+        },
         ..Config::default()
     };
     let start = Instant::now();
@@ -326,7 +335,10 @@ fn test_shutdown_drains_an_admitted_request() {
 #[test]
 fn test_unaccepted_expectation_and_oversize_never_send_continue() {
     let config = Config {
-        limits: straumr_server::Limits::new().with_max_body(8),
+        exchange: straumr_server::ExchangeConfig {
+            limits: straumr_server::Limits::new().with_max_body(8),
+            ..Default::default()
+        },
         ..Config::default()
     };
     let server = Server::bind("127.0.0.1:0", config).unwrap();
@@ -349,7 +361,10 @@ fn test_unaccepted_expectation_and_oversize_never_send_continue() {
 #[test]
 fn test_tcp_backpressure_ends_the_response_write() {
     let config = Config {
-        write_timeout: Duration::from_millis(150),
+        transport: straumr_server::TransportConfig {
+            write_timeout: Duration::from_millis(150),
+            ..Default::default()
+        },
         ..Config::default()
     };
     let server = Server::bind("127.0.0.1:0", config).unwrap();
@@ -428,18 +443,21 @@ fn combined_head_budget_is_split_invariant() {
 fn large_declared_length_and_unknown_expectation_can_reach_application_policy() {
     let size = 64 * 1024;
     let config = Config {
-        limits: straumr_server::Limits::new()
-            .try_with_max_start_line(size)
-            .unwrap()
-            .try_with_max_header_bytes(size)
-            .unwrap()
-            .try_with_max_head_bytes(size)
-            .unwrap()
-            .try_with_max_field_line(size)
-            .unwrap()
-            .with_max_body(u64::MAX),
+        exchange: straumr_server::ExchangeConfig {
+            limits: straumr_server::Limits::new()
+                .try_with_max_start_line(size)
+                .unwrap()
+                .try_with_max_header_bytes(size)
+                .unwrap()
+                .try_with_max_head_bytes(size)
+                .unwrap()
+                .try_with_max_field_line(size)
+                .unwrap()
+                .with_max_body(u64::MAX),
+            route_unknown_expectations: true,
+            ..Default::default()
+        },
         collection_limit: BodyLimit(256 * 1024 * 1024),
-        route_unknown_expectations: true,
         ..Config::default()
     };
     let server = Server::bind("127.0.0.1:0", config).unwrap();
@@ -484,7 +502,10 @@ fn shutdown_during_active_response_never_dispatches_pipeline_or_waits_for_idle()
         let server = Server::bind(
             "127.0.0.1:0",
             Config {
-                connection: ConnectionPolicy::KeepAlive,
+                exchange: straumr_server::ExchangeConfig {
+                    keep_alive: true,
+                    ..Default::default()
+                },
                 ..Config::default()
             },
         )
@@ -521,7 +542,10 @@ fn idle_partial_and_keep_alive_readers_wake_without_dispatch() {
     let server = Server::bind(
         "127.0.0.1:0",
         Config {
-            connection: ConnectionPolicy::KeepAlive,
+            exchange: straumr_server::ExchangeConfig {
+                keep_alive: true,
+                ..Default::default()
+            },
             ..Config::default()
         },
     )
@@ -655,8 +679,11 @@ fn panic_and_invalid_output_are_observable_and_release_capacity() {
 #[test]
 fn early_close_signals_cap_after_half_close_and_bounds_slow_uploads() {
     let config = Config {
-        linger_bytes: 8,
-        linger_timeout: Duration::from_secs(2),
+        transport: straumr_server::TransportConfig {
+            linger_bytes: 8,
+            linger_timeout: Duration::from_secs(2),
+            ..Default::default()
+        },
         ..Config::default()
     };
     let server = Server::bind("127.0.0.1:0", config).unwrap();
@@ -691,7 +718,10 @@ fn force_ends_an_in_progress_write() {
     let server = Server::bind(
         "127.0.0.1:0",
         Config {
-            write_timeout: Duration::from_secs(30),
+            transport: straumr_server::TransportConfig {
+                write_timeout: Duration::from_secs(30),
+                ..Default::default()
+            },
             ..Config::default()
         },
     )
@@ -715,7 +745,7 @@ fn force_ends_an_in_progress_write() {
     assert_eq!(stop.wait(Duration::from_secs(2)), 0);
     join.join().unwrap();
     assert!(
-        matches!(rx.recv().unwrap(), ListenerEvent::Failure{phase:straumr_server::blocking::Phase::Response,error,..} if error.kind()==io::ErrorKind::Interrupted)
+        matches!(rx.recv().unwrap(), ListenerEvent::Failure{phase:straumr_server::blocking::Phase::Response,cause:straumr_server::blocking::FailureCause::Cancelled(straumr_server::blocking::Cancelled::Forced),error,..} if error.kind()==io::ErrorKind::ConnectionAborted)
     );
 }
 
@@ -723,8 +753,11 @@ fn force_ends_an_in_progress_write() {
 fn late_reader_after_upload_over_discard_limit() {
     use std::sync::Mutex;
     let config = Config {
-        linger_bytes: 8,
-        linger_timeout: Duration::from_secs(2),
+        transport: straumr_server::TransportConfig {
+            linger_bytes: 8,
+            linger_timeout: Duration::from_secs(2),
+            ..Default::default()
+        },
         ..Config::default()
     };
     let server = Server::bind("127.0.0.1:0", config).unwrap();
@@ -769,6 +802,48 @@ fn late_reader_after_upload_over_discard_limit() {
         Err(e) => {
             assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
             eprintln!("over-cap upload reset after {} bytes", out.len());
+        }
+    }
+    stop.shutdown();
+    join.join().unwrap();
+}
+
+#[test]
+fn listener_classifies_head_failures_even_with_empty_responses() {
+    use straumr_server::{
+        HeadErrors,
+        blocking::{FailureCause, Phase},
+    };
+    let mut cfg = Config::default();
+    cfg.exchange.head_errors = HeadErrors::Empty;
+    cfg.exchange.head_timeouts.head = Duration::from_millis(100);
+    let (tx, rx) = mpsc::sync_channel(4);
+    let server = Server::bind("127.0.0.1:0", cfg).unwrap().with_events(tx);
+    let addr = server.local_addr().unwrap();
+    let stop = server.shutdown_handle();
+    let join = thread::spawn(move || server.serve(echo).unwrap());
+    for (request, partial) in [("GET / HTTP/1.1\r\n\r\n", false), ("GET /", true)] {
+        let mut peer = connect(addr);
+        peer.write_all(request.as_bytes()).unwrap();
+        if !partial {
+            peer.shutdown(Shutdown::Write).unwrap();
+            let mut response = Vec::new();
+            peer.read_to_end(&mut response).unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 400 "));
+        }
+        let event = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let ListenerEvent::Failure {
+            phase: Phase::Head,
+            cause,
+            ..
+        } = event
+        else {
+            panic!("{event:?}")
+        };
+        if partial {
+            assert_eq!(cause, FailureCause::Timeout);
+        } else {
+            assert!(matches!(cause, FailureCause::Malformed(_)));
         }
     }
     stop.shutdown();

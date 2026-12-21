@@ -1,10 +1,6 @@
 use super::{Params, Reply, ReplyBody, Request, Source, Threads, cors, sync};
 use crate::{BodyLimit, Response, router::Router};
-use std::{
-    future::Future,
-    pin::Pin,
-    sync::{Arc, atomic::Ordering},
-};
+use std::{future::Future, pin::Pin, sync::Arc};
 
 pub(super) type Task<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type Handler = Arc<dyn Fn(Request) -> Task<Reply> + Send + Sync>;
@@ -16,9 +12,20 @@ pub struct Next {
 }
 impl Next {
     pub fn run(mut self, req: Request) -> impl Future<Output = Reply> + Send {
-        match self.layers.next() {
+        // The request moves into the boxed task now, so the returned future
+        // holds a pointer rather than a second copy of the request.
+        let failure = Arc::clone(&req.body.failure);
+        let task = match self.layers.next() {
             Some(layer) => layer(req, self),
             None => (self.handler)(req),
+        };
+        async move {
+            let mut reply = task.await;
+            // Logging middleware runs before App::call makes its final override.
+            if let Some(error) = failure.get() {
+                reply.failure = Some(super::RequestFailure::Upload(error.cause()));
+            }
+            reply
         }
     }
 }
@@ -68,13 +75,15 @@ impl App {
     /// Invoke the same application stack without HTTP serialization.
     pub async fn call(&self, mut req: Request) -> Reply {
         let head = req.head.view();
-        if self.cors
+        let refusal = crate::exchange::expectation_refusal(&head, req.route_unknown_expectations);
+        if refusal.is_none()
+            && self.cors
             && let Some(reply) = cors::preflight(&head)
         {
             return reply.into();
         }
         let failure = std::sync::Arc::<_>::clone(&req.body.failure);
-        let next = match self.dispatch(&mut req) {
+        let next = match refusal.map_or_else(|| self.dispatch(&mut req), |r| Err(Box::new(r))) {
             Ok(next) => next,
             Err(response) => {
                 // Logging and request taps also see misses. No layer may
@@ -92,16 +101,18 @@ impl App {
         let info = req.info.clone();
         let threads = req.threads.clone();
         let mut reply = next.run(req).await;
-        let status = failure.load(Ordering::Acquire);
-        if status != 0 {
-            if reply.response.status() < 400
-                || !matches!(reply.body, ReplyBody::Buffered)
-                || reply.error.is_some()
-            {
-                let error = reply.error.take();
-                reply = Response::new(status).into();
-                reply.error = error;
+        if let Some(failure) = failure.get() {
+            // Preserve only deliberate buffered error replies. An upload
+            // failure always rules out reuse, streaming and handoff.
+            match (&reply.body, reply.response.status(), &reply.error) {
+                (ReplyBody::Buffered, 400.., None) => {}
+                _ => {
+                    let error = reply.error.take();
+                    reply = Response::new(failure.status()).into();
+                    reply.error = error;
+                }
             }
+            reply.failure = Some(super::RequestFailure::Upload(failure.cause()));
             reply.response = reply.response.close();
         }
         if let ReplyBody::Stream(source) = &reply.body
@@ -123,9 +134,6 @@ impl App {
     }
     pub(super) fn dispatch(&self, req: &mut Request) -> Result<Next, Box<Response>> {
         let head = req.head.view();
-        if head.has_unknown_expectation() {
-            return Err(Box::new(Response::new(417)));
-        }
         if head.header("content-encoding").is_some() {
             return Err(Box::new(Response::new(415)));
         }
