@@ -57,10 +57,10 @@ fn bucket(count: u8) -> u8 {
 }
 
 /// xorshift64*.
-pub struct Rng(pub u64);
+struct Rng(u64);
 
 impl Rng {
-    pub fn next(&mut self) -> u64 {
+    fn next_word(&mut self) -> u64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
@@ -68,7 +68,7 @@ impl Rng {
     }
 
     pub fn below(&mut self, n: usize) -> usize {
-        ((self.next() >> 33) as usize) % n.max(1)
+        ((self.next_word() >> 33) as usize) % n.max(1)
     }
 }
 
@@ -84,7 +84,7 @@ fn mutate(input: &mut Vec<u8>, other: &[u8], words: &[&[u8]], rng: &mut Rng) {
         match (rng.below(9), here) {
             (0, Some(b)) => input[at] = b ^ (1 << rng.below(8)),
             (1, Some(_)) => input[at] = BYTES[rng.below(BYTES.len())],
-            (2, Some(_)) => input[at] = rng.next() as u8,
+            (2, Some(_)) => input[at] = rng.next_word() as u8,
             (3, Some(b)) => input[at] = b.wrapping_add(rng.below(9) as u8).wrapping_sub(4),
             (4, Some(_)) => {
                 let n = 1 + rng.below((input.len() - at).min(64));
@@ -106,7 +106,7 @@ fn mutate(input: &mut Vec<u8>, other: &[u8], words: &[&[u8]], rng: &mut Rng) {
                 drop(input.splice(at..at, other[from..from + n].iter().copied()));
             }
             _ => {
-                let byte = rng.next() as u8;
+                let byte = rng.next_word() as u8;
                 input.insert(at, byte);
             }
         }
@@ -127,7 +127,8 @@ fn save(directory: &Path, input: &[u8]) -> std::io::Result<String> {
 /// Runs `target` for `time`. The corpus is read from and added to
 /// `corpus/NAME`; an input that panics goes to `artifacts/NAME`. Returns
 /// whether none did.
-pub fn fuzz(
+fn fuzz(
+    root: &Path,
     name: &str,
     target: fn(&[u8]),
     seeds: &[Vec<u8>],
@@ -138,7 +139,7 @@ pub fn fuzz(
     let modules = MODULES.lock().unwrap().clone();
     let edges: usize = modules.iter().map(|m| m.1).sum();
     assert!(edges > 0, "built without coverage: run it from fuzz/");
-    let corpus_dir = Path::new("corpus").join(name);
+    let corpus_dir = root.join("corpus").join(name);
     let mut queue: Vec<Vec<u8>> = vec![Vec::new()];
     queue.extend(seeds.iter().cloned());
     if let Ok(entries) = fs::read_dir(&corpus_dir) {
@@ -176,7 +177,7 @@ pub fn fuzz(
         let took = began.elapsed();
         runs += 1;
         if result.is_err() || took > Duration::from_secs(5) {
-            let path = save(&Path::new("artifacts").join(name), &input)?;
+            let path = save(&root.join("artifacts").join(name), &input)?;
             println!("{name}: FAILED after {runs} runs ({took:?}), input in {path}");
             return Ok(false);
         }
@@ -225,6 +226,11 @@ pub type Target = (
 
 /// `BINARY TARGET SECONDS [SEED]`, or `BINARY replay TARGET FILE`.
 pub fn main(targets: &[Target]) -> std::io::Result<()> {
+    main_in(targets, Path::new("."))
+}
+
+/// Runs the CLI with corpus and artifact paths anchored at `root`.
+pub fn main_in(targets: &[Target], root: &Path) -> std::io::Result<()> {
     use std::io;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -236,6 +242,12 @@ pub fn main(targets: &[Target]) -> std::io::Result<()> {
     };
     let number = |s: &str| s.parse::<u64>().map_err(io::Error::other);
     match args[..] {
+        ["--list"] => {
+            for target in targets {
+                println!("target:{}", target.0);
+            }
+            Ok(())
+        }
         ["replay", name, file] => {
             find(name)?.1(&fs::read(file)?);
             println!("{name}: passed");
@@ -243,9 +255,13 @@ pub fn main(targets: &[Target]) -> std::io::Result<()> {
         }
         [name, seconds] | [name, seconds, _] => {
             let &(name, target, words, seed) = find(name)?;
-            let time = Duration::from_secs(number(seconds)?);
+            let seconds = number(seconds)?;
+            if !(1..=120).contains(&seconds) {
+                return Err(io::Error::other("SECONDS must be between 1 and 120"));
+            }
+            let time = Duration::from_secs(seconds);
             let random = args.get(2).map_or(Ok(1), |s| number(s))?;
-            if !fuzz(name, target, &[seed.to_vec()], words, time, random)? {
+            if !fuzz(root, name, target, &[seed.to_vec()], words, time, random)? {
                 std::process::exit(1);
             }
             Ok(())
@@ -256,7 +272,7 @@ pub fn main(targets: &[Target]) -> std::io::Result<()> {
                 println!("  {}", t.0);
             }
             Err(io::Error::other(
-                "usage: TARGET SECONDS [SEED] | replay TARGET FILE",
+                "usage: TARGET SECONDS [SEED] | replay TARGET FILE | --list",
             ))
         }
     }

@@ -215,3 +215,6 @@ name = "sftp-temporary-name-entropy"
 pattern = '\bRandomState\b'
 paths = ["crates/straumr-sftp/src/**/*.rs"]
 message = "use the session's fallible entropy source for temporary upload names"
+
+[program.autobahn-suite]
+command = ["python3", "crates/straumr-ws/autobahn/all.py"]

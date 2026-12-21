@@ -1,3 +1,5 @@
+// Compile the examples' connector and upgrade helpers in the family tests
+// through path modules so both entry points exercise the same code.
 #[path = "../examples/support/ureq.rs"]
 mod connector;
 #[path = "../examples/support/upgrade.rs"]

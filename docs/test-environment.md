@@ -20,3 +20,15 @@ the checkout and Cargo's target directory when the default is unsuitable.
 | `STRAUMR_WS_MODEL_SEEDS` | WebSocket test environment | Number of async model seeds, default 3000. |
 | `STRAUMR_WS_SOAK_PAIRS` | WebSocket test environment | Number of pairs in the ignored soak, default 10000. |
 | `STRAUMR_WS_SOAK_SECS` | WebSocket test environment | Duration of the ignored soak in seconds, default 60. |
+
+## External WebSocket conformance suite
+
+The full gate runs the in-tree Autobahn-derived tests. For an independent
+run of the upstream case files, build the peer with
+`brokkr build autobahn --features straumr-ws/tokio`. Pass the printed binary
+path to `brokkr run autobahn-suite CASES BINARY`. This runs the
+Python 3 harness under the global lock.
+`CASES` is the `autobahntestsuite/autobahntestsuite/case` directory from the
+[upstream checkout](https://github.com/crossbario/autobahn-testsuite).
+The harness pins revision `9afe7cf359e27cc6bdadc2a3d6926439b215abc9` and
+uses ephemeral loopback ports. The Node script is a separate undici smoke test.

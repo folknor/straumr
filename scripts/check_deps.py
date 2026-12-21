@@ -12,10 +12,9 @@ What it checks, for every package in the repository lockfiles:
   plus the per-crate [licenses] exceptions.
 
 Licences and `links` are read from each package's manifest in the cargo
-registry cache. brokkr runs this after clippy has fetched the build's
-sources, so the only packages it cannot read are ones for other targets that
-the current builds have not downloaded. The report lists them as unread. The name checks need no
-manifest and cover every package.
+registry cache. Brokkr runs this after clippy has fetched the build's
+sources. Every locked registry package, including other targets, must
+have an unpacked manifest in the cache.
 """
 
 from collections import defaultdict
@@ -179,7 +178,6 @@ def main():
                 elif duplicate_policy == "warn":
                     print(f"warning: {message}")
 
-    unread = []
     for name, version, source in sorted(packages, key=lambda entry: (entry[0], entry[1], entry[2] or "")):
         label = f"{name} {version}"
         if source is not None and source not in sources:
@@ -197,7 +195,7 @@ def main():
         else:
             manifest = manifest_of(name, version)
             if manifest is None:
-                unread.append(label)
+                errors.append(f"{label}: manifest missing from the Cargo registry source cache")
                 continue
 
         links = manifest.get("links")
@@ -223,8 +221,6 @@ def main():
         if not any(package[0] == name for package in packages):
             errors.append(f"deny.toml: licence exception for {name}, which is not in Cargo.lock")
 
-    if unread:
-        print(f"unread (not in the registry cache, other targets): {', '.join(sorted(unread))}")
     if errors:
         for e in errors:
             print(e)

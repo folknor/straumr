@@ -84,8 +84,8 @@ against the workspace and standalone fuzz lockfiles:
   Mozilla roots in `webpki-root-certs`). An exception for a crate that has
   left the lockfile fails, so a stale one is removed.
 
-Licences are read from the registry cache. A package for another target that
-the gate has yet to download is reported as unread. Cargo-deny graph and
+The gate requires cached registry manifests for all locked packages, including
+other targets, so it can verify every licence and `links` field offline. Cargo-deny graph and
 organization settings apply only when running cargo-deny. A new dependency with a new licence
 is added to `allow` only after reading its licence, with the crate named in a
 comment if only one crate needs it.
@@ -114,3 +114,15 @@ stack those capitals are the specification's, not emphasis.
 
 `rustfmt` defaults, as in every other workspace; there is no `rustfmt.toml`.
 Run `brokkr fmt` before committing.
+
+## Package file inventory
+
+Release tarballs for `straumr-tls` include its `testdata/` tree and
+`tests/limbo-policy.txt`. The checked-in proptest replay inputs live in
+`straumr-http/tests/prop_reference.proptest-regressions`,
+`straumr-http/tests/prop_roundtrip.proptest-regressions`,
+`straumr-server/tests/upstream_prop_reference.proptest-regressions`,
+and `straumr-ws/tests/prop.proptest-regressions`. Keep those files alongside
+their test sources in their respective packages. The WebSocket crate's
+manifest excludes the standalone fuzz workspace, the external Autobahn
+harness, and the generated root-level proptest regression directory.

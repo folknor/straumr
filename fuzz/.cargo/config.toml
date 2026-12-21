@@ -1,3 +1,4 @@
+# This standalone fuzz workspace requires an x86_64 Linux GNU host.
 # LLVM's coverage counters, which engine/src/lib.rs reads. Naming the target keeps
 # the flags away from build scripts. They stand under `target`, because flags
 # there (in a user's own configuration) hide those under `build`.

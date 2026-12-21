@@ -5,7 +5,7 @@ The suite (https://github.com/crossbario/autobahn-testsuite, Apache-2.0) is
 Python 2 code on a Twisted fork from 2015. Its cases are small classes that
 drive a protocol object (`self.p.sendFrame(...)`, `self.p.killAfter(...)`) and
 judge what came back. This script translates those files in memory with
-lib2to3, gives them a protocol object written here on asyncio, and lets them
+a small translation for the pinned case files, gives them a protocol object written here on asyncio, and lets them
 judge. The case definitions, payloads, timings, and pass rules are the
 suite's; the peer under them is this file's, so it is the nearest equivalent
 of a run of `wstest`, not `wstest` itself.
@@ -13,11 +13,11 @@ of a run of `wstest`, not `wstest` itself.
 Sections 12 and 13 (permessage-deflate) are left out: straumr-ws has no
 compression, and `wstest` calls them UNIMPLEMENTED for such a peer.
 
-    python3.12 run.py CASES server HOST PORT      # we are the client, the peer is tested as server
-    python3.12 run.py CASES client PORT           # we are the server, the peer is tested as client
+    python3 run.py CASES server HOST PORT      # we are the client, the peer is tested as server
+    python3 run.py CASES client PORT           # we are the server, the peer is tested as client
 
 CASES is the suite's `autobahntestsuite/autobahntestsuite/case` directory.
-Needs Python 3.12 or older (lib2to3). Exit status 1 unless every case is OK
+Exit status 1 unless every case is OK
 or INFORMATIONAL in both behavior and close behavior; results that are not OK
 are printed. `examples/autobahn.rs` is the peer.
 """
@@ -33,10 +33,6 @@ import struct
 import sys
 import types
 import urllib.parse
-import warnings
-
-warnings.filterwarnings("ignore", category=DeprecationWarning)
-from lib2to3 import refactor  # noqa: E402
 
 GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -87,11 +83,6 @@ def load_cases(directory):
             "binascii_latin1": hexer,
         }
     )
-    # No `unicode` or `import` fixers: the literals are bytes, and the flat
-    # imports resolve through `Finder` below.
-    names = ["xrange", "print", "has_key", "unicode", "except", "raise", "dict"]
-    tool = refactor.RefactoringTool([f"lib2to3.fixes.fix_{n}" for n in names])
-
     def translate(name):
         file = "__init__.py" if name == "case_index" else name + ".py"
         # A non-ASCII literal is its bytes, as it is in Python 2.
@@ -100,7 +91,9 @@ def load_cases(directory):
         if name == "case_index":
             # 9.9.1 is imported but disabled by the suite itself.
             source = re.sub(r"(?m)^.*(case12|Case12|Case13|case9_9_1).*$", "", source)
-        source = str(tool.refactor_string(source + "\n", file))
+        # The pinned case files use Python 2 print statements and xrange.
+        # Leave string literals intact: the peer interprets them as Latin-1.
+        source = re.sub(r"(?m)^( +)print ([^\n]+)$", r"\1print(\2)", source)
         source = source.replace("import binascii", "import binascii_latin1 as binascii")
         # Old-style classes: `(object, Case)` has no order in Python 3.
         source = source.replace("(object, Case, )", "(Case, )")
@@ -127,6 +120,8 @@ def load_cases(directory):
 
         @staticmethod
         def exec_module(module):
+            module.xrange = range
+            module.unicode = str
             exec(compile(translate(module.__name__), module.__name__, "exec"), module.__dict__)
 
     sys.meta_path.insert(0, Finder)
@@ -471,7 +466,8 @@ async def test_client(cases, port):
             done.set()
 
     server = await asyncio.start_server(serve, "127.0.0.1", port)
-    print(f"listening on ws://127.0.0.1:{port}", flush=True)
+    [sock] = server.sockets
+    print(f"listening {sock.getsockname()[1]}", flush=True)
     await done.wait()
     server.close()
     return results

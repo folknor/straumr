@@ -50,6 +50,8 @@ fn blocking_echo(mut ws: blocking::WebSocket<TcpStream>) {
 
 fn blocking_server(port: u16) -> Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
+    println!("listening {}", listener.local_addr()?.port());
+    std::io::Write::flush(&mut std::io::stdout())?;
     let policy = AcceptPolicy::new().with_limits(limits());
     for stream in listener.incoming() {
         let stream = stream?;
@@ -75,6 +77,8 @@ async fn tokio_echo(mut ws: ws::WebSocket<tokio::net::TcpStream>) {
 
 async fn tokio_server(port: u16) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    println!("listening {}", listener.local_addr()?.port());
+    std::io::Write::flush(&mut std::io::stdout())?;
     let policy = AcceptPolicy::new().with_limits(limits());
     loop {
         let (stream, _) = listener.accept().await?;

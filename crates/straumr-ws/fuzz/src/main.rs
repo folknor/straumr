@@ -480,5 +480,5 @@ const TARGETS: &[Target] = &[
 ];
 
 fn main() -> io::Result<()> {
-    straumr_fuzz_engine::main(TARGETS)
+    straumr_fuzz_engine::main_in(TARGETS, std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
 }
