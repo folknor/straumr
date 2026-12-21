@@ -22,14 +22,10 @@ impl core::fmt::Display for Error {
 impl core::error::Error for Error {}
 
 /// HKDF-Extract: derives a pseudorandom key from input keying material `ikm`
-/// and an optional `salt`. An empty salt is treated as `HashLen` zero bytes.
+/// and an optional `salt`. HMAC's key padding makes an empty salt equivalent
+/// to the `HashLen` zero bytes specified by RFC 5869.
 pub fn hkdf_extract<D: Digest>(salt: &[u8], ikm: &[u8]) -> D::Output {
-    if salt.is_empty() {
-        let zeros = D::zeroed_output();
-        Hmac::<D>::mac(zeros.as_ref(), ikm)
-    } else {
-        Hmac::<D>::mac(salt, ikm)
-    }
+    Hmac::<D>::mac(salt, ikm)
 }
 
 /// HKDF-Expand: expands a pseudorandom key `prk` into output keying material of
