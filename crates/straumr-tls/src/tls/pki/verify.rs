@@ -29,7 +29,7 @@ use super::store::{RootCertStore, TrustAnchor};
 use crate::rsa::RsaPolicy;
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::Error;
-use crate::x509::{AnyPublicKey, Certificate, KeyUsage, KeyUsageBit, Time, Validity, oid};
+use crate::x509::{AnyPublicKey, Certificate, KeyUsage, KeyUsageBit, Time, oid};
 use alloc::vec::Vec;
 
 /// The identity of the certificate that issued the end-entity certificate of
@@ -445,12 +445,7 @@ pub(super) fn check_revocation(
         if let Some(n) = now {
             let this_update = crl.this_update().map_err(|_| Error::BadCertificate)?;
             let next_update = crl.next_update().map_err(|_| Error::BadCertificate)?;
-            let current = match next_update {
-                Some(na) => Validity::new(this_update, na).accepts(n),
-                // RFC 5280 lets nextUpdate be omitted: no stated expiry.
-                None => Validity::new(this_update, n.clone()).accepts(n),
-            };
-            if !current {
+            if !this_update.current_through(next_update.as_ref(), n) {
                 report!(Event::TlsCrlSkipped(CrlRejection::OutsideValidity));
                 continue;
             }

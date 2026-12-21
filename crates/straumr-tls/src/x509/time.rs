@@ -2,6 +2,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::Bound;
 
 use super::Error;
 use crate::der::{Reader, encode_sequence, encode_string, tag};
@@ -330,6 +331,40 @@ fn civil_from_days(days: i64) -> (i64, u8, u8) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// A time window with an inclusive start and an explicit upper bound.
+pub(crate) struct Window<T> {
+    pub(crate) start: T,
+    pub(crate) end: Bound<T>,
+}
+
+impl<T: Ord> Window<T> {
+    pub(crate) fn contains(&self, now: &T) -> bool {
+        &self.start <= now
+            && match &self.end {
+                Bound::Included(end) => now <= end,
+                Bound::Excluded(end) => now < end,
+                Bound::Unbounded => true,
+            }
+    }
+}
+
+impl Time {
+    /// Compare calendar times through an optional inclusive end.
+    pub(crate) fn current_through(&self, end: Option<&Self>, now: &Self) -> bool {
+        let (Some(start), Some(now)) = (self.components(), now.components()) else {
+            return false;
+        };
+        let end = match end {
+            Some(end) => match end.components() {
+                Some(end) => Bound::Included(end),
+                None => return false,
+            },
+            None => Bound::Unbounded,
+        };
+        Window { start, end }.contains(&now)
+    }
+}
+
 /// A certificate validity period.
 #[derive(Clone, Debug)]
 pub struct Validity {
@@ -351,14 +386,14 @@ impl Validity {
     /// Whether `now` falls within `[not_before, not_after]` (inclusive).
     /// Returns `false` if any of the three times is malformed (fail-closed).
     pub fn accepts(&self, now: &Time) -> bool {
-        match (
-            self.not_before.components(),
-            self.not_after.components(),
-            now.components(),
-        ) {
-            (Some(nb), Some(na), Some(n)) => nb <= n && n <= na,
-            _ => false,
-        }
+        self.not_before.current_through(Some(&self.not_after), now)
+    }
+
+    pub(crate) fn is_ordered(&self) -> bool {
+        matches!(
+            (self.not_before.components(), self.not_after.components()),
+            (Some(start), Some(end)) if start <= end
+        )
     }
 
     pub(crate) fn to_der(&self) -> Vec<u8> {
@@ -420,6 +455,32 @@ pub(super) fn read_time(reader: &mut Reader) -> Result<Time, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_respects_each_upper_bound() {
+        let closed = Window {
+            start: 10,
+            end: Bound::Included(20),
+        };
+        let exclusive = Window {
+            start: 10,
+            end: Bound::Excluded(20),
+        };
+        let unbounded = Window {
+            start: 10,
+            end: Bound::Unbounded,
+        };
+
+        for window in [&closed, &exclusive, &unbounded] {
+            assert!(!window.contains(&9));
+            assert!(window.contains(&10));
+            assert!(window.contains(&19));
+        }
+        assert!(closed.contains(&20));
+        assert!(!closed.contains(&21));
+        assert!(!exclusive.contains(&20));
+        assert!(unbounded.contains(&21));
+    }
 
     #[test]
     fn utc_formatting() {

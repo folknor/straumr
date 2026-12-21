@@ -463,7 +463,7 @@ impl Certificate {
             return Err(Error::Malformed);
         }
         let valid = cert.validity()?;
-        if !valid.accepts(&valid.not_before) {
+        if !valid.is_ordered() {
             return Err(Error::Malformed);
         }
         cert.basic_constraints()?;

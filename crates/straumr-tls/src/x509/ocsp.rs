@@ -74,8 +74,10 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::Bound;
 
 use super::SerialNumber;
+use super::time::Window;
 
 use super::{
     AnyPublicKey, CertSigner, Certificate, CrlReason, Error, Extension, SignatureAlgId,
@@ -713,48 +715,22 @@ impl OcspResponse {
             .find_response_for_issuer_info(leaf, issuer_name_der, issuer_key_bits)?
             .ok_or(Error::Malformed)?;
 
-        // 3. Freshness. RFC 6960 §3.2: thisUpdate <= now < nextUpdate. The
-        //    nextUpdate field is optional - when absent, the responder is
-        //    saying it has no fresher response; we accept the staple
-        //    anyway (mirroring the rustls and OpenSSL leniency rule, which
-        //    treats the response as valid as long as it isn't in the
-        //    future and isn't past its claimed expiry), unless the caller
-        //    set an explicit ceiling with `OcspCheckOptions::with_max_age`.
+        // RFC 6960 §3.2 requires a stated nextUpdate to be later than now.
+        // The caller's max_age supplies an inclusive ceiling only when the
+        // response omits nextUpdate.
         if let Some(now) = now {
-            let now_u = now.to_unix();
-            // Fail closed on an unparsable thisUpdate: `to_unix` would coerce a
-            // malformed time to 0 (the Unix epoch), making it look perpetually
-            // "in the past" and silently passing this freshness gate. A
-            // response we cannot date is not a response we can trust.
-            let this_update = single
+            let now = now.to_unix_checked().ok_or(Error::Malformed)?;
+            let start = single
                 .this_update
                 .to_unix_checked()
                 .ok_or(Error::Malformed)?;
-            if this_update > now_u {
+            let end = match (&single.next_update, opts.max_age) {
+                (Some(next), _) => Bound::Excluded(next.to_unix_checked().ok_or(Error::Malformed)?),
+                (None, Some(max_age)) => Bound::Included(start.saturating_add(max_age)),
+                (None, None) => Bound::Unbounded,
+            };
+            if !(Window { start, end }).contains(&now) {
                 return Err(Error::Malformed);
-            }
-            match &single.next_update {
-                Some(nu) => {
-                    // Likewise: a present-but-malformed nextUpdate must reject,
-                    // not be treated as "no expiry".
-                    let next_update = nu.to_unix_checked().ok_or(Error::Malformed)?;
-                    if now_u >= next_update {
-                        return Err(Error::Malformed);
-                    }
-                }
-                // No nextUpdate: the responder states no expiry, so the
-                // response would otherwise be replayable forever. Apply the
-                // caller's own ceiling when one was configured via
-                // `OcspCheckOptions::with_max_age`. (Not a hard rejection -
-                // omitting nextUpdate is conformant, and refusing outright
-                // would break those responders.)
-                None => {
-                    if let Some(max_age) = opts.max_age
-                        && now_u.saturating_sub(this_update) > max_age
-                    {
-                        return Err(Error::Malformed);
-                    }
-                }
             }
         }
 
