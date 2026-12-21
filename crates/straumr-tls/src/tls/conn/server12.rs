@@ -1822,7 +1822,7 @@ impl<R: RngCore> ServerConnection12<R> {
                     _ => k.sign::<Sha256>(&to_sign),
                 }
                 .map_err(|_| Error::HandshakeFailure)?;
-                sig.to_der(k.curve())
+                sig.to_der()
             }
             // RFC 8422 §5.4 / §5.10: PureEdDSA over the same bytes ECDSA
             // would hash - `client_random || server_random || params`, fed

@@ -636,10 +636,11 @@ mod tests {
         pk.modulus().write_be_bytes(&mut n);
         let mut e = [0u8; 256];
         pk.exponent().write_be_bytes(&mut e);
-        let boxed = crate::rsa::BoxedRsaPublicKey::new(
+        let boxed = crate::rsa::BoxedRsaPublicKey::try_new(
             crate::bignum::BoxedUint::from_be_bytes(&n),
             crate::bignum::BoxedUint::from_be_bytes(&e),
-        );
+        )
+        .unwrap();
         let spki = AnyPublicKey::Rsa(boxed).to_spki_der();
 
         let algo = find_by_id("rsa-pkcs1-sha256").unwrap();

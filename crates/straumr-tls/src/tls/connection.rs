@@ -1,7 +1,7 @@
 //! Unified [`Connection`] enum over the TLS 1.2 and TLS 1.3 engines.
 //!
 //! All eight per-(version, role) connection types live behind a single
-//! state-machine-pump API: [`Connection::handshake`], [`feed`](Connection::feed),
+//! state-machine-pump API: [`Connection::drive`], [`feed`](Connection::feed),
 //! [`pop`](Connection::pop), [`send`](Connection::send), and
 //! [`recv`](Connection::recv). The variants are `pub(crate)` so the public API
 //! is the methods only.
@@ -58,28 +58,8 @@ fn config_rng(cfg: &Config) -> Result<ConfigRng, Error> {
     }
 }
 
-/// Handshake progress, as observed from the uniform API.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum HandshakeStatus {
-    /// The handshake is complete; application data may flow.
-    Complete,
-    /// The engine has nothing to emit; the caller should
-    /// [`feed`](Connection::feed) bytes from the peer - **or**, for an
-    /// [`SigningKey::External`](super::config::SigningKey::External) identity,
-    /// supply a pending external signature. Check
-    /// [`signature_request`](Connection::signature_request) before blocking on
-    /// a read: when it returns `Some`, the handshake is suspended awaiting a
-    /// `CertificateVerify` signature, not peer bytes.
-    WantRead,
-    /// The engine has wire bytes ready; the caller should drain them with
-    /// [`pop`](Connection::pop) and forward them to the peer.
-    WantWrite,
-}
-
-/// What [`Connection::drive`] needs next - the unified, key-agnostic drive
-/// surface. Unlike [`HandshakeStatus`], this folds the signing device into the
-/// same loop, so a caller services peer I/O *and* (transparently) a TPM/HSM
-/// without ever branching on the kind of key behind [`Config::signer`].
+/// What [`Connection::drive`] needs next. The same loop services peer I/O
+/// and signing-device readiness regardless of the configured key.
 ///
 /// `#[non_exhaustive]`: future drive reasons can be added without breaking
 /// exhaustive matches.
@@ -1050,39 +1030,12 @@ impl Connection {
         Ok(Self::assemble(inner, config, None, false, false))
     }
 
-    /// Drive the handshake forward. Returns the next [`HandshakeStatus`].
-    pub fn handshake(&mut self) -> Result<HandshakeStatus, Error> {
-        if self.aborted {
-            return Err(Error::InappropriateState);
-        }
-        if self.is_handshake_complete() {
-            return Ok(HandshakeStatus::Complete);
-        }
-        // The engine closed without completing (a failed handshake, or a peer
-        // alert such as an injected `close_notify`). Never report progress -
-        // a caller that ignored the original error must not be able to loop
-        // back in here and be told the handshake is fine.
-        if self.handshake_failed() {
-            return Err(Error::InappropriateState);
-        }
-        if self.wants_write() {
-            Ok(HandshakeStatus::WantWrite)
-        } else {
-            Ok(HandshakeStatus::WantRead)
-        }
-    }
-
     /// Drive the handshake forward, transparently brokering the identity
     /// signature through the [`HandshakeSigner`](super::HandshakeSigner) installed via
     /// [`ConfigBuilder::private_key`](super::ConfigBuilder::private_key).
     ///
-    /// This is the key-agnostic alternative to [`handshake`](Self::handshake):
-    /// the same loop drives an in-process key, a local TPM, or a network HSM,
-    /// because the signing device is folded into the returned [`Step`]. The
-    /// caller services peer I/O on `WantRead`/`WantWrite` exactly as with
-    /// `handshake`, and on `WantSigner` waits on the (opaque) device readiness
-    /// before calling `drive` again - it never touches the message, the
-    /// signature, or the device transport.
+    /// Service peer I/O on `WantRead` or `WantWrite`. On `WantSigner`, wait
+    /// for device readiness when available, then call `drive` again.
     ///
     /// ```no_run
     /// # use straumr_tls::tls::{Connection, Step};
@@ -1153,20 +1106,16 @@ impl Connection {
                 }
             }
         }
-        // Drain any buffered output before reporting completion. The engine
-        // marks the handshake complete as soon as it *builds* its last flight
-        // (e.g. the TLS 1.3 client's Finished), so `handshake()` - which checks
-        // completion first - would otherwise return `Complete` with that flight
-        // still in the buffer and the driver would stop without sending it,
-        // leaving the peer waiting forever. Prioritising the write here makes
-        // `drive` fully flush the final flight first.
+        // The engine marks the handshake complete when it builds its final
+        // flight. Give the caller a chance to send that flight first.
         if self.wants_write() {
-            return Ok(Step::WantWrite);
-        }
-        match self.handshake()? {
-            HandshakeStatus::Complete => Ok(Step::Complete),
-            HandshakeStatus::WantWrite => Ok(Step::WantWrite),
-            HandshakeStatus::WantRead => Ok(Step::WantRead),
+            Ok(Step::WantWrite)
+        } else if self.is_handshake_complete() {
+            Ok(Step::Complete)
+        } else if self.handshake_failed() {
+            Err(Error::InappropriateState)
+        } else {
+            Ok(Step::WantRead)
         }
     }
 
@@ -3072,7 +3021,7 @@ mod tests {
             .unwrap();
         let mut server = Connection::server(&server_cfg).unwrap();
         let mut client = Connection::client(&client_cfg).unwrap();
-        drop(client.handshake());
+        drop(client.drive());
         let ch = client.pop().unwrap();
         assert!(matches!(server.feed(&ch), Err(Error::HandshakeFailure)));
 
@@ -3129,12 +3078,12 @@ mod tests {
     fn drive_pair(client: &mut Connection, server: &mut Connection) {
         let mut completed = false;
         for _ in 0..64 {
-            drop(client.handshake());
+            drop(client.drive());
             let c = client.pop().unwrap();
             if !c.is_empty() {
                 server.feed(&c).unwrap();
             }
-            drop(server.handshake());
+            drop(server.drive());
             let s = server.pop().unwrap();
             if !s.is_empty() {
                 client.feed(&s).unwrap();
@@ -3337,7 +3286,7 @@ mod tests {
         let mut client = Connection::client(&client_cfg).unwrap();
         let mut server = Connection::server(&server_cfg).unwrap();
 
-        drop(client.handshake());
+        drop(client.drive());
         let ch1 = client.pop().unwrap();
         // One plaintext handshake record: 5-byte record header, then the
         // 4-byte handshake header, then the ClientHello structure.
@@ -3406,7 +3355,7 @@ mod tests {
             .build()
             .unwrap();
         let mut client = Connection::client(&client_cfg).unwrap();
-        drop(client.handshake());
+        drop(client.drive());
         let ch1 = client.pop().unwrap();
         let hello = ClientHello::decode(&ch1[9..]).expect("ClientHello");
         let shares = ext::parse_client_key_shares(
@@ -3501,9 +3450,9 @@ mod tests {
             .unwrap();
         let mut client = Connection::client(&client_cfg).unwrap();
         let mut server = Connection::server(&server_cfg).unwrap();
-        drop(client.handshake());
+        drop(client.drive());
         let ch = client.pop().unwrap();
-        assert!(server.feed(&ch).is_err() || server.handshake().is_err());
+        assert!(server.feed(&ch).is_err() || server.drive().is_err());
     }
 
     /// The default ClientHello advertises every implemented group but
@@ -3518,7 +3467,7 @@ mod tests {
         use crate::tls::codec::extension as ext;
         use crate::tls::codec::{ClientHello, ExtensionType};
         let mut client = Connection::client(&tls13_client_cfg(None)).unwrap();
-        drop(client.handshake());
+        drop(client.drive());
         let ch1 = client.pop().unwrap();
         let hello = ClientHello::decode(&ch1[9..]).expect("ClientHello");
         let supported = ext::parse_supported_groups(
@@ -3638,14 +3587,14 @@ mod tests {
     /// returning that error; panics when both finish or stall instead.
     fn drive_until_error(client: &mut Connection, server: &mut Connection) -> Error {
         for _ in 0..16 {
-            drop(client.handshake());
+            drop(client.drive());
             let c = client.pop().unwrap_or_default();
             if !c.is_empty()
                 && let Err(e) = server.feed(&c)
             {
                 return e;
             }
-            drop(server.handshake());
+            drop(server.drive());
             let s = server.pop().unwrap_or_default();
             if !s.is_empty()
                 && let Err(e) = client.feed(&s)
@@ -3791,10 +3740,10 @@ mod tests {
         // the ServerHello's key exchange, and feed it to the strict one.
         let strict_cfg = client_cfg(&[PskDheKe], Some(session.clone()));
         let mut strict = Connection::client(&strict_cfg).unwrap();
-        drop(strict.handshake());
+        drop(strict.drive());
         let _ch = strict.pop().unwrap();
         let mut lax = Connection::client(&client_cfg(&[PskKe, PskDheKe], Some(session))).unwrap();
-        drop(lax.handshake());
+        drop(lax.drive());
         let ch = lax.pop().unwrap();
         let mut server = Connection::server(&server_cfg).unwrap();
         server.feed(&ch).unwrap();
@@ -3842,7 +3791,7 @@ mod tests {
         none.extensions
             .retain(|(t, _)| *t != ExtensionType::PRE_SHARED_KEY);
         let mut client = Connection::client(&client_cfg(&[PskKe, PskDheKe], None)).unwrap();
-        drop(client.handshake());
+        drop(client.drive());
         let _ = client.pop().unwrap();
         assert!(matches!(
             client.feed(&record(&none)),
@@ -4105,12 +4054,12 @@ mod tests {
     /// panicking, for handshakes that are expected to be refused.
     fn try_drive_pair(client: &mut Connection, server: &mut Connection) -> Result<(), Error> {
         for _ in 0..64 {
-            client.handshake()?;
+            client.drive()?;
             let c = client.pop()?;
             if !c.is_empty() {
                 server.feed(&c)?;
             }
-            server.handshake()?;
+            server.drive()?;
             let s = server.pop()?;
             if !s.is_empty() {
                 client.feed(&s)?;
@@ -4172,7 +4121,7 @@ mod tests {
     fn pinned_tls13_server_rejects_tls12_client() {
         let mut client = Connection::client(&tls12_client_cfg()).unwrap();
         let mut server = Connection::server(&tls13_server_cfg(false)).unwrap();
-        drop(client.handshake());
+        drop(client.drive());
         let ch = client.pop().unwrap();
         assert!(!ch.is_empty());
         // The pinned 1.3 engine cannot negotiate the 1.2-only ClientHello: it
@@ -4189,7 +4138,7 @@ mod tests {
     fn auto_server_resolves_on_fragmented_client_hello() {
         let mut client = Connection::client(&tls12_client_cfg()).unwrap();
         let mut server = Connection::server(&auto_server_cfg()).unwrap();
-        drop(client.handshake());
+        drop(client.drive());
         let ch = client.pop().unwrap();
         assert!(ch.len() > 8);
         // Feed all but the last byte one at a time: must never resolve early.
@@ -4235,7 +4184,7 @@ mod tests {
     fn auto_server_resolves_a_client_hello_in_one_byte_records_fed_bytewise() {
         let mut client = Connection::client(&tls13_client_cfg(None)).unwrap();
         let mut server = Connection::server(&auto_server_cfg()).unwrap();
-        drop(client.handshake());
+        drop(client.drive());
         let ch = client.pop().unwrap();
         let wire = refragment_handshake_record(&ch, 1);
         assert!(wire.len() > 6 * 1000, "a fragmented CH of >1,000 records");
@@ -4262,7 +4211,7 @@ mod tests {
     fn auto_server_rejects_zero_length_handshake_fragment() {
         let mut client = Connection::client(&tls13_client_cfg(None)).unwrap();
         let mut server = Connection::server(&auto_server_cfg()).unwrap();
-        drop(client.handshake());
+        drop(client.drive());
         let ch = client.pop().unwrap();
         let mut wire = alloc::vec![22u8, 0x03, 0x01, 0x00, 0x00];
         wire.extend_from_slice(&ch);
@@ -4515,9 +4464,9 @@ mod tests {
         let cfg = resuming(session_from(&server13_0rtt));
         let mut client = Connection::client(&cfg).unwrap();
         let mut server = Connection::server(&tls12_server_cfg()).unwrap();
-        drop(client.handshake());
+        drop(client.drive());
         server.feed(&client.pop().unwrap()).unwrap();
-        drop(server.handshake());
+        drop(server.drive());
         assert!(matches!(
             client.feed(&server.pop().unwrap()),
             Err(Error::UnsupportedVersion)
@@ -4547,7 +4496,7 @@ mod tests {
         // negotiate. Drive a bounded loop and require that a feed fails.
         let mut errored = false;
         for _ in 0..16 {
-            drop(client.handshake());
+            drop(client.drive());
             let c = client.pop().unwrap_or_default();
             if !c.is_empty() && server.feed(&c).is_err() {
                 errored = true;
@@ -4579,7 +4528,7 @@ mod tests {
         // it negotiates 1.2 and sets the sentinel.
         let mut server = Connection::server(&auto_server_cfg()).unwrap();
         let mut stripped = Connection::client(&tls12_client_cfg()).unwrap();
-        drop(stripped.handshake());
+        drop(stripped.drive());
         let ch12 = stripped.pop().unwrap();
         server.feed(&ch12).unwrap();
         let sh_flight = server.pop().unwrap();
@@ -4996,10 +4945,7 @@ mod tests {
             // ECDSA path would (P-256 → ECDSA-SHA256, DER-encoded).
             if let Some(req) = server.signature_request() {
                 assert_eq!(req.scheme, ECDSA_SECP256R1_SHA256);
-                let sig = key
-                    .sign::<Sha256>(&req.message)
-                    .unwrap()
-                    .to_der(CurveId::P256);
+                let sig = key.sign::<Sha256>(&req.message).unwrap().to_der();
                 server.provide_signature(sig).unwrap();
                 signed = true;
             }
@@ -5086,10 +5032,7 @@ mod tests {
             // The client suspends to sign its own CertificateVerify.
             if let Some(req) = client.signature_request() {
                 assert_eq!(req.scheme, ECDSA_SECP256R1_SHA256);
-                let sig = client_key
-                    .sign::<Sha256>(&req.message)
-                    .unwrap()
-                    .to_der(CurveId::P256);
+                let sig = client_key.sign::<Sha256>(&req.message).unwrap().to_der();
                 client.provide_signature(sig).unwrap();
                 signed = true;
             }
@@ -5394,11 +5337,7 @@ mod tests {
                     self.polled = true;
                     return Ok(SignProgress::Pending);
                 }
-                let sig = self
-                    .key
-                    .sign::<Sha256>(&self.message)
-                    .unwrap()
-                    .to_der(CurveId::P256);
+                let sig = self.key.sign::<Sha256>(&self.message).unwrap().to_der();
                 Ok(SignProgress::Done(sig))
             }
             fn readiness(&self) -> Option<Readiness> {
@@ -5506,7 +5445,6 @@ mod tests {
             assert!(!c.received_close_notify(), "{name}");
             assert!(c.peer_certificates().is_empty(), "{name}");
             // A caller that ignores the error must not be told all is well.
-            assert!(c.handshake().is_err(), "{name}");
             assert!(c.drive().is_err(), "{name}");
             assert!(c.send(b"secret").is_err(), "{name}");
         }
@@ -5526,7 +5464,6 @@ mod tests {
             );
             assert!(!s.is_handshake_complete(), "{name}");
             assert!(!s.received_close_notify(), "{name}");
-            assert!(s.handshake().is_err(), "{name}");
             assert!(s.drive().is_err(), "{name}");
             assert!(s.send(b"secret").is_err(), "{name}");
         }
@@ -5546,7 +5483,7 @@ mod tests {
         const CLOSE_NOTIFY: &[u8] = &[21, 0x03, 0x03, 0, 2, 1, 0];
         let mut client = Connection::client(&tls12_client_cfg()).unwrap();
         let mut server = Connection::server(&tls12_server_cfg()).unwrap();
-        drop(client.handshake());
+        drop(client.drive());
         let ch = client.pop().unwrap();
         server.feed(&ch).unwrap();
         let flight = server.pop().unwrap();
@@ -5557,7 +5494,15 @@ mod tests {
             Err(Error::AlertReceived(AlertDescription::CloseNotify))
         ));
         assert!(!client.is_handshake_complete());
-        assert!(client.handshake().is_err());
+        // `drive` flushes whatever output the failed connection still has
+        // buffered (reporting WantWrite, never progress); once drained it
+        // must refuse.
+        while client.wants_write() {
+            assert!(matches!(client.drive(), Ok(Step::WantWrite)));
+            drop(client.pop().unwrap());
+        }
+        assert!(client.drive().is_err());
+        assert!(!client.is_handshake_complete());
     }
 
     /// A close_notify *after* the handshake completed is still the graceful

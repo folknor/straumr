@@ -783,10 +783,11 @@ mod tests {
         key.modulus().write_be_bytes(&mut nb);
         let mut eb = [0u8; 256];
         key.exponent().write_be_bytes(&mut eb);
-        let boxed_pk = crate::rsa::BoxedRsaPublicKey::new(
+        let boxed_pk = crate::rsa::BoxedRsaPublicKey::try_new(
             BoxedUint::from_be_bytes(&nb),
             BoxedUint::from_be_bytes(&eb),
-        );
+        )
+        .unwrap();
         let n = BoxedUint::from_be_bytes(&nb);
         let k = 256;
 

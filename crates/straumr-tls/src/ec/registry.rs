@@ -168,7 +168,11 @@ fn verify_ecdsa_key<D: crate::hash::Digest>(
     message: &[u8],
     signature: &[u8],
 ) -> Result<(), Error> {
-    let sig = BoxedEcdsaSignature::from_der(signature).map_err(|_| Error::Malformed)?;
+    let sig =
+        BoxedEcdsaSignature::from_der(signature, key.curve()).map_err(|error| match error {
+            super::Error::Verification => Error::Verification,
+            _ => Error::Malformed,
+        })?;
     key.verify::<D>(message, &sig)
         .map_err(|_| Error::Verification)
 }
@@ -432,7 +436,7 @@ mod tests {
         let sk = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
         let pk = AnyPublicKey::Ecdsa(sk.public_key());
         let spki = pk.to_spki_der();
-        let sig = sk.sign::<Sha256>(b"hi").unwrap().to_der(CurveId::P256);
+        let sig = sk.sign::<Sha256>(b"hi").unwrap().to_der();
 
         let algo = find_by_id("ecdsa-secp256r1-sha256").unwrap();
         algo.verify(&spki, b"hi", &sig).unwrap();
@@ -545,7 +549,7 @@ mod tests {
         let sk = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
         let pk = AnyPublicKey::Ecdsa(sk.public_key());
         let spki = pk.to_spki_der();
-        let sig = sk.sign::<Sha256>(b"hi").unwrap().to_der(CurveId::P256);
+        let sig = sk.sign::<Sha256>(b"hi").unwrap().to_der();
         // The strict-pair P-384 entry must reject a P-256 SPKI.
         let algo = find_by_id("ecdsa-secp384r1-sha384").unwrap();
         assert!(algo.verify(&spki, b"hi", &sig).is_err());
@@ -590,7 +594,7 @@ mod tests {
 
         let sk = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
         let spki = AnyPublicKey::Ecdsa(sk.public_key()).to_spki_der();
-        let sig = sk.sign::<Sha256>(b"hi").unwrap().to_der(CurveId::P256);
+        let sig = sk.sign::<Sha256>(b"hi").unwrap().to_der();
         for id in ["ecdsa-secp256r1-sha256", "ecdsa-with-sha256"] {
             let algo = find_by_id(id).unwrap();
             algo.verify(&spki, b"hi", &sig).unwrap();
@@ -634,7 +638,7 @@ mod tests {
 
         let sk = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
         let spki = AnyPublicKey::Ecdsa(sk.public_key()).to_spki_der();
-        let sig = sk.sign::<Sha256>(b"hi").unwrap().to_der(CurveId::P256);
+        let sig = sk.sign::<Sha256>(b"hi").unwrap().to_der();
         check("ecdsa-secp256r1-sha256", &spki, &sig);
         check("ecdsa-with-sha256", &spki, &sig);
 

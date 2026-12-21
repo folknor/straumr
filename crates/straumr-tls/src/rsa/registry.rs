@@ -552,10 +552,11 @@ mod tests {
         pk.modulus().write_be_bytes(&mut n);
         let mut e = [0u8; 256];
         pk.exponent().write_be_bytes(&mut e);
-        BoxedRsaPublicKey::new(
+        BoxedRsaPublicKey::try_new(
             crate::bignum::BoxedUint::from_be_bytes(&n),
             crate::bignum::BoxedUint::from_be_bytes(&e),
         )
+        .unwrap()
     }
 
     #[test]

@@ -2286,10 +2286,11 @@ mod tests {
         key.public_key().modulus().write_be_bytes(&mut n_bytes);
         let mut e_bytes = alloc::vec![0u8; 256];
         key.public_key().exponent().write_be_bytes(&mut e_bytes);
-        let boxed_pub = crate::rsa::BoxedRsaPublicKey::new(
+        let boxed_pub = crate::rsa::BoxedRsaPublicKey::try_new(
             crate::bignum::BoxedUint::from_be_bytes(&n_bytes),
             crate::bignum::BoxedUint::from_be_bytes(&e_bytes),
-        );
+        )
+        .unwrap();
         let spki = AnyPublicKey::Rsa(boxed_pub).to_spki_der();
         let algid = algorithm_identifier(oid::SHA1_WITH_RSA, true);
         let exts = crate::x509::cert::legacy_extensions(true, &[]);
@@ -2332,10 +2333,11 @@ mod tests {
         key.public_key().modulus().write_be_bytes(&mut n_bytes);
         let mut e_bytes = alloc::vec![0u8; 256];
         key.public_key().exponent().write_be_bytes(&mut e_bytes);
-        let boxed_pub = crate::rsa::BoxedRsaPublicKey::new(
+        let boxed_pub = crate::rsa::BoxedRsaPublicKey::try_new(
             crate::bignum::BoxedUint::from_be_bytes(&n_bytes),
             crate::bignum::BoxedUint::from_be_bytes(&e_bytes),
-        );
+        )
+        .unwrap();
         let spki = AnyPublicKey::Rsa(boxed_pub).to_spki_der();
         // Inner = SHA-256, outer = SHA-1 - historically common in attempted
         // algorithm-substitution attacks.

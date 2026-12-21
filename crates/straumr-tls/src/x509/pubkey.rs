@@ -598,10 +598,11 @@ mod tests {
         pk.modulus().write_be_bytes(&mut n);
         let mut e = [0u8; 256];
         pk.exponent().write_be_bytes(&mut e);
-        let boxed = BoxedRsaPublicKey::new(
+        let boxed = BoxedRsaPublicKey::try_new(
             crate::bignum::BoxedUint::from_be_bytes(&n),
             crate::bignum::BoxedUint::from_be_bytes(&e),
-        );
+        )
+        .unwrap();
         let any = AnyPublicKey::Rsa(boxed);
 
         let pem = any.to_spki_pem();
@@ -637,14 +638,8 @@ mod tests {
                 _ => sk.sign::<Sha512>(b"hello").unwrap(),
             };
             let sig_alg = SignatureAlgorithmIdentifier::from_oid(sig_alg);
-            parsed
-                .verify(&sig_alg, b"hello", &sig.to_der(curve))
-                .unwrap();
-            assert!(
-                parsed
-                    .verify(&sig_alg, b"other", &sig.to_der(curve))
-                    .is_err()
-            );
+            parsed.verify(&sig_alg, b"hello", &sig.to_der()).unwrap();
+            assert!(parsed.verify(&sig_alg, b"other", &sig.to_der()).is_err());
         }
     }
 
@@ -681,10 +676,11 @@ mod tests {
         pk.modulus().write_be_bytes(&mut n_bytes);
         let mut e_bytes = [0u8; 256];
         pk.exponent().write_be_bytes(&mut e_bytes);
-        let boxed = BoxedRsaPublicKey::new(
+        let boxed = BoxedRsaPublicKey::try_new(
             crate::bignum::BoxedUint::from_be_bytes(&n_bytes),
             crate::bignum::BoxedUint::from_be_bytes(&e_bytes),
-        );
+        )
+        .unwrap();
         let pkcs1 = boxed.to_pkcs1_der();
         let key_bits = encode_bit_string(&pkcs1);
 
@@ -732,10 +728,11 @@ mod tests {
         pk.modulus().write_be_bytes(&mut n);
         let mut e = [0u8; 256];
         pk.exponent().write_be_bytes(&mut e);
-        BoxedRsaPublicKey::new(
+        BoxedRsaPublicKey::try_new(
             crate::bignum::BoxedUint::from_be_bytes(&n),
             crate::bignum::BoxedUint::from_be_bytes(&e),
         )
+        .unwrap()
     }
 
     /// An `id-RSASSA-PSS` SPKI (RFC 4055 §1.2) parses to `RsaPss` with the

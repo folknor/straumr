@@ -118,7 +118,7 @@ fn run(client: &mut Connection, server: &mut Connection) -> Outcome {
     };
     for _ in 0..64 {
         if out.client.is_ok()
-            && let Err(e) = client.handshake()
+            && let Err(e) = client.drive()
         {
             out.client = Err(e);
         }
@@ -130,7 +130,7 @@ fn run(client: &mut Connection, server: &mut Connection) -> Outcome {
             out.server = Err(e);
         }
         if out.server.is_ok()
-            && let Err(e) = server.handshake()
+            && let Err(e) = server.drive()
         {
             out.server = Err(e);
         }
@@ -847,7 +847,7 @@ fn abort_with_alert_after_handshake_reaches_the_peer() {
         let mut server = Connection::server(&server_cfg).unwrap();
 
         // Run until the client has the server's certificate.
-        client.handshake().unwrap();
+        client.drive().unwrap();
         server.feed(&client.pop().unwrap()).unwrap();
         client.feed(&server.pop().unwrap()).unwrap();
         assert_eq!(client.peer_certificates(), &chain[..]);
@@ -863,7 +863,6 @@ fn abort_with_alert_after_handshake_reaches_the_peer() {
         assert!(matches!(client.drive(), Ok(crate::tls::Step::WantWrite)));
         let out = client.pop().unwrap();
         assert!(matches!(client.drive(), Err(Error::InappropriateState)));
-        assert!(matches!(client.handshake(), Err(Error::InappropriateState)));
         assert!(matches!(client.feed(&[]), Err(Error::InappropriateState)));
         assert!(matches!(client.send(b"x"), Err(Error::InappropriateState)));
 
@@ -888,7 +887,7 @@ fn abort_with_alert_before_keys_is_a_plaintext_record() {
         .unwrap();
     let mut client = Connection::client(&unverifying_client(v, v).build().unwrap()).unwrap();
     let mut server = Connection::server(&server_cfg).unwrap();
-    client.handshake().unwrap();
+    client.drive().unwrap();
     server.feed(&client.pop().unwrap()).unwrap();
     let _flight = server.pop().unwrap();
     client
@@ -924,7 +923,7 @@ fn abort_with_alert_before_keys_is_a_plaintext_record() {
             .unwrap(),
     )
     .unwrap();
-    client.handshake().unwrap();
+    client.drive().unwrap();
     let _ch = client.pop().unwrap();
     assert_eq!(
         client.feed(&alert),

@@ -744,6 +744,15 @@ fn check_modulus_size(n: &BoxedUint, policy: &RsaPolicy) -> Result<(), Error> {
     }
 }
 
+pub(super) fn validate_public_params(
+    n: &BoxedUint,
+    e: &BoxedUint,
+    policy: &RsaPolicy,
+) -> Result<(), Error> {
+    check_modulus_size(n, policy)?;
+    validate_public_exponent(n, e, policy)
+}
+
 /// Validates that `(n, e)` form a well-formed RSA public exponent. RFC 8017
 /// §3.1 requires `e` coprime to `λ(n)`; without the prime factors we can only
 /// enforce the structural shape: `n` odd (hence non-zero), `e ≥ 3`, `e` odd,
@@ -759,8 +768,7 @@ fn validate_public_exponent(n: &BoxedUint, e: &BoxedUint, policy: &RsaPolicy) ->
     if !n.is_odd() {
         return Err(Error::InvalidKey);
     }
-    let three = BoxedUint::from_u64(3);
-    if e.lt(&three) || !e.is_odd() || !e.lt(n) || e.bit_len() > policy.max_exponent_bits {
+    if !public_exponent_shape(e, policy) || !e.lt(n) {
         return Err(Error::InvalidKey);
     }
     Ok(())
@@ -875,10 +883,11 @@ fn validate_crt_consistency(
 /// the key passes [`validate_public_exponent`] (only binding for sizes
 /// under 257 bits).
 fn keygen_exponent_ok(bits: usize, e: &BoxedUint) -> bool {
-    e.is_odd()
-        && !e.lt(&BoxedUint::from_u64(3))
-        && e.bit_len() <= RsaPolicy::DEFAULT.max_exponent_bits
-        && e.bit_len() < bits
+    public_exponent_shape(e, &RsaPolicy::DEFAULT) && e.bit_len() < bits
+}
+
+fn public_exponent_shape(e: &BoxedUint, policy: &RsaPolicy) -> bool {
+    e.is_odd() && (2..=policy.max_exponent_bits).contains(&e.bit_len())
 }
 
 #[cfg(test)]
@@ -901,45 +910,29 @@ fn raw_input_be(k: usize, n: &BoxedUint, input: &[u8]) -> Result<Vec<u8>, Error>
 }
 
 impl BoxedRsaPublicKey {
-    /// Builds a public key from modulus `n` and exponent `e`.
-    ///
-    /// This constructor performs **no validation** - it is intended for
-    /// components that are already trusted. Untrusted input (anything parsed
-    /// from a certificate, SPKI, key file, or the network) must go through
-    /// [`Self::try_new`] or the fallible parsers ([`Self::from_pkcs1_der`] /
-    /// [`Self::from_spki_der`]), which reject a zero/even modulus and a
-    /// degenerate exponent.
-    ///
-    /// # Panics
-    /// Panics if `n` is even or zero (the Montgomery precomputation requires
-    /// an odd modulus). There is also no size cap here - a huge `n` makes the
-    /// O(bits²) precomputation arbitrarily slow; `try_new` bounds it.
-    pub fn new(n: BoxedUint, e: BoxedUint) -> Self {
+    fn from_checked_components(n: BoxedUint, e: BoxedUint) -> Self {
         let k = n.bit_len().div_ceil(8);
         let mont = BoxedMontModulus::new(&n);
         BoxedRsaPublicKey { n, e, mont, k }
     }
 
-    #[cfg(test)]
     /// [`try_new_with_policy`](Self::try_new_with_policy) under
     /// [`RsaPolicy::DEFAULT`].
     pub fn try_new(n: BoxedUint, e: BoxedUint) -> Result<Self, Error> {
         Self::try_new_with_policy(n, e, &RsaPolicy::DEFAULT)
     }
 
-    #[cfg(test)]
     /// Builds a public key from modulus `n` and exponent `e`, rejecting a
-    /// modulus size outside `policy` ([`Error::InvalidLength`]) and an
-    /// exponent that fails the public-exponent shape check (`e < 3`, `e`
+    /// modulus size outside `policy` ([`Error::InvalidLength`]), a
+    /// zero or even modulus or an exponent that fails the shape check (`e < 3`, `e`
     /// even, `e ≥ n`, or wider than `policy` allows: [`Error::InvalidKey`]).
     pub fn try_new_with_policy(
         n: BoxedUint,
         e: BoxedUint,
         policy: &RsaPolicy,
     ) -> Result<Self, Error> {
-        check_modulus_size(&n, policy)?;
-        validate_public_exponent(&n, &e, policy)?;
-        Ok(Self::new(n, e))
+        validate_public_params(&n, &e, policy)?;
+        Ok(Self::from_checked_components(n, e))
     }
 
     /// The modulus `n`.
@@ -1249,8 +1242,7 @@ impl BoxedRsaPrivateKey {
         dq: BoxedUint,
         qinv: BoxedUint,
     ) -> Result<Self, Error> {
-        check_modulus_size(&n, &RsaPolicy::LEGACY)?;
-        validate_public_exponent(&n, &e, &RsaPolicy::LEGACY)?;
+        validate_public_params(&n, &e, &RsaPolicy::LEGACY)?;
         validate_private_exponent(&n, &d)?;
         validate_private_components(&n, &[&p, &q])?;
         validate_crt_consistency(&e, &d, &[&p, &q])?;
@@ -1421,7 +1413,7 @@ impl BoxedRsaPrivateKey {
 
     /// The corresponding public key.
     pub fn public_key(&self) -> BoxedRsaPublicKey {
-        BoxedRsaPublicKey::new(self.n.clone(), self.e.clone())
+        BoxedRsaPublicKey::from_checked_components(self.n.clone(), self.e.clone())
     }
 
     /// The modulus.
@@ -1690,8 +1682,7 @@ impl BoxedRsaPublicKey {
         }
         let n = BoxedUint::from_be_bytes(n);
         let e = BoxedUint::from_be_bytes(e);
-        validate_public_exponent(&n, &e, policy).map_err(|_| crate::der::Error::Malformed)?;
-        Ok(BoxedRsaPublicKey::new(n, e))
+        Self::try_new_with_policy(n, e, policy).map_err(|_| crate::der::Error::Malformed)
     }
 
     /// Encodes the key as a PKCS#1 `RSAPublicKey` DER structure.
@@ -1828,7 +1819,13 @@ impl BoxedRsaPrivateKey {
             [1] => true,
             _ => return Err(crate::der::Error::Malformed),
         };
-        let n_der = seq.read_unsigned_integer_bytes()?;
+        let (n_der, modulus_bits) = seq.read_unsigned_integer_bits()?;
+        let (e_der, exponent_bits) = seq.read_unsigned_integer_bits()?;
+        if !(policy.min_bits..=policy.max_bits).contains(&modulus_bits)
+            || exponent_bits > policy.max_exponent_bits
+        {
+            return Err(crate::der::Error::Malformed);
+        }
         // Every private component is at most `n` (RFC 8017 §3.2), so its
         // minimal DER body is never longer than `n`'s. Bounding the raw
         // lengths up front keeps an oversized blob from reaching any
@@ -1845,7 +1842,7 @@ impl BoxedRsaPrivateKey {
             Ok(v)
         }
         let n = BoxedUint::from_be_bytes(n_der);
-        let e = BoxedUint::from_be_bytes(seq.read_unsigned_integer_bytes()?);
+        let e = BoxedUint::from_be_bytes(e_der);
         let d = BoxedUint::from_be_bytes(bounded(&mut seq, n_len)?);
         let p = BoxedUint::from_be_bytes(bounded(&mut seq, n_len)?);
         let q = BoxedUint::from_be_bytes(bounded(&mut seq, n_len)?);
@@ -1874,8 +1871,7 @@ impl BoxedRsaPrivateKey {
         }
         seq.finish()?;
         reader.finish()?;
-        check_modulus_size(&n, policy).map_err(|_| crate::der::Error::Malformed)?;
-        validate_public_exponent(&n, &e, policy).map_err(|_| crate::der::Error::Malformed)?;
+        validate_public_params(&n, &e, policy).map_err(|_| crate::der::Error::Malformed)?;
         validate_private_exponent(&n, &d).map_err(|_| crate::der::Error::Malformed)?;
         {
             let mut all: Vec<&BoxedUint> = alloc::vec![&p, &q];
@@ -2237,7 +2233,8 @@ mod tests {
         let mut e = [0u8; 256];
         pk.exponent().write_be_bytes(&mut e);
         let boxed =
-            BoxedRsaPublicKey::new(BoxedUint::from_be_bytes(&n), BoxedUint::from_be_bytes(&e));
+            BoxedRsaPublicKey::try_new(BoxedUint::from_be_bytes(&n), BoxedUint::from_be_bytes(&e))
+                .unwrap();
         (key, boxed)
     }
 
@@ -2328,7 +2325,7 @@ mod tests {
         ));
         // Through the unchecked constructor + encoder, then back through
         // the SPKI and PKCS#1 parsers.
-        let unchecked = BoxedRsaPublicKey::new(n.clone(), big_e);
+        let unchecked = BoxedRsaPublicKey::from_checked_components(n.clone(), big_e);
         assert!(BoxedRsaPublicKey::from_spki_der(&unchecked.to_spki_der()).is_err());
         assert!(BoxedRsaPublicKey::from_pkcs1_der(&unchecked.to_pkcs1_der()).is_err());
         // A 256-bit odd e is the boundary and still accepted.
@@ -2602,9 +2599,7 @@ mod tests {
         // for the same key bytes must be byte-identical, so SPKI bytes
         // produced by either route are interchangeable.
         {
-            let any_spki =
-                crate::x509::AnyPublicKey::Rsa(BoxedRsaPublicKey::new(pk.n.clone(), pk.e.clone()))
-                    .to_spki_der();
+            let any_spki = crate::x509::AnyPublicKey::Rsa(parsed).to_spki_der();
             assert_eq!(der, any_spki);
         }
     }
@@ -3845,6 +3840,10 @@ stHJrkevmapsUcI1zWxYKH/5C4VKRT7+Tk4P1cVTH8GmOuJQdXAMP6sCAwEAAQ==
         assert!(
             BoxedRsaPublicKey::from_pkcs1_der_with_policy(&pk.to_pkcs1_der(), &narrow).is_err()
         );
+        assert!(matches!(
+            BoxedRsaPrivateKey::from_pkcs1_der_with_policy(&der, &narrow),
+            Err(crate::der::Error::Malformed)
+        ));
         BoxedRsaPublicKey::from_pkcs1_der(&pk.to_pkcs1_der()).unwrap();
     }
 

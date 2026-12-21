@@ -100,7 +100,7 @@ fn pump(c: &mut Connection, s: &mut Connection) {
 fn connect(client_cfg: &Config, server_cfg: &Config) -> (Connection, Connection) {
     let mut c = Connection::client(client_cfg).unwrap();
     let mut s = Connection::server(server_cfg).unwrap();
-    drop(c.handshake());
+    drop(c.drive());
     pump(&mut c, &mut s);
     assert!(c.is_handshake_complete() && s.is_handshake_complete());
     (c, s)
@@ -347,7 +347,7 @@ fn export_requires_quiescence() {
         let mut c = Connection::client(&client_cfg).unwrap();
         let mut s = Connection::server(&server_cfg).unwrap();
         refused(&s);
-        drop(c.handshake());
+        drop(c.drive());
         s.feed(&c.pop().unwrap()).unwrap();
         refused(&s);
         refused(&c);

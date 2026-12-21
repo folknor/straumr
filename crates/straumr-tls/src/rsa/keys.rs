@@ -96,19 +96,27 @@ pub struct RsaPrivateKey<const LIMBS: usize> {
 }
 
 impl<const LIMBS: usize> RsaPublicKey<LIMBS> {
-    /// Creates a public key from a modulus and exponent, or `None` when the
-    /// modulus is even or zero (Montgomery arithmetic needs an odd modulus,
-    /// so such a key could only panic later).
-    ///
-    /// Beyond that the exponent and the modulus size are **not validated** -
-    /// it is intended for components that are already trusted (e.g.
-    /// produced by [`RsaPrivateKey::generate`]). Untrusted input (anything
-    /// parsed from a certificate, SPKI, key file, or the network) must go
-    /// through the fallible parsers instead - [`Self::from_pkcs1_der`] /
-    /// [`Self::from_spki_der`] - which also reject a degenerate exponent.
+    /// Creates a fixed-width public key under the default RSA policy.
+    /// The modulus must occupy the top octet of the fixed-width type.
     pub fn new(n: Uint<LIMBS>, e: Uint<LIMBS>) -> Option<Self> {
+        super::encoding::validate_modulus_width(&n).ok()?;
+        super::boxed::validate_public_params(
+            &to_boxed_uint(&n, LIMBS * 8),
+            &to_boxed_uint(&e, LIMBS * 8),
+            &super::RsaPolicy::DEFAULT,
+        )
+        .ok()?;
         let mont = mont_for(&n)?;
-        Some(RsaPublicKey { n, e, mont })
+        Some(Self { n, e, mont })
+    }
+
+    pub(super) fn from_boxed(key: &super::BoxedRsaPublicKey) -> Result<Self, crate::der::Error> {
+        use crate::der::Error::Malformed;
+        let n = from_boxed_uint(key.modulus()).ok_or(Malformed)?;
+        super::encoding::validate_modulus_width(&n)?;
+        let e = from_boxed_uint(key.exponent()).ok_or(Malformed)?;
+        let mont = mont_for(&n).ok_or(Malformed)?;
+        Ok(Self { n, e, mont })
     }
 
     /// The modulus `n`.

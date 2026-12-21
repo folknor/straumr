@@ -627,7 +627,7 @@ mod tests {
             extensions: Vec::new(),
             sig_hash: 4, // sha256
             sig_alg: 3,  // ecdsa
-            signature: sig.to_der(CurveId::P256),
+            signature: sig.to_der(),
         }
     }
 

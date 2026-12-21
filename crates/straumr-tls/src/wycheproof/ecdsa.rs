@@ -44,7 +44,7 @@ fn verify(pk: &BoxedEcdsaPublicKey, sha: &str, msg: &[u8], sig: &BoxedEcdsaSigna
 fn ecdsa_file(file: &str) {
     check(file, |group, case| {
         let pk = public_key(group);
-        match BoxedEcdsaSignature::from_der_for_curve(&case.hex("sig"), pk.curve()) {
+        match BoxedEcdsaSignature::from_der(&case.hex("sig"), pk.curve()) {
             Err(_) => Outcome::Rejected,
             Ok(sig) => verify(&pk, group.str("sha"), &case.hex("msg"), &sig),
         }

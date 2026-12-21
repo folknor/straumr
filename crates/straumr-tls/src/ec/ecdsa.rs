@@ -104,12 +104,12 @@ mod tests {
             x.write_be_bytes(&mut bytes);
             BoxedUint::from_be_bytes(&bytes)
         };
-        Signature::from_components(boxed(r), boxed(s))
+        Signature::from_components(CURVE, boxed(r), boxed(s)).unwrap()
     }
     fn components(sig: &Signature) -> (Fe, Fe) {
         (
-            Fe::from_be_bytes(&sig.r_bytes(CURVE)),
-            Fe::from_be_bytes(&sig.s_bytes(CURVE)),
+            Fe::from_be_bytes(&sig.r_bytes()),
+            Fe::from_be_bytes(&sig.s_bytes()),
         )
     }
     use super::*;
@@ -229,7 +229,7 @@ mod tests {
         // Wrong message.
         assert!(pk.verify::<Sha256>(b"Sample", &sig).is_err());
         // Tampered signature.
-        let mut raw = sig.to_bytes(CURVE);
+        let mut raw = sig.to_bytes();
         raw[0] ^= 1;
         assert!(
             pk.verify::<Sha256>(
@@ -243,15 +243,15 @@ mod tests {
     #[test]
     fn der_signature_roundtrip() {
         let sig = priv_key().sign::<Sha256>(b"sample").unwrap();
-        let der = sig.to_der(CURVE);
+        let der = sig.to_der();
         assert_eq!(der[0], 0x30); // SEQUENCE
-        assert_eq!(Signature::from_der(&der).unwrap(), sig);
+        assert_eq!(Signature::from_der(&der, CURVE).unwrap(), sig);
         // A DER-decoded signature still verifies.
         let pk = priv_key().public_key();
-        pk.verify::<Sha256>(b"sample", &Signature::from_der(&der).unwrap())
+        pk.verify::<Sha256>(b"sample", &Signature::from_der(&der, CURVE).unwrap())
             .unwrap();
         // Garbage DER is rejected.
-        assert!(Signature::from_der(&[0x30, 0x00]).is_err());
+        assert!(Signature::from_der(&[0x30, 0x00], CURVE).is_err());
     }
 
     #[test]
@@ -359,16 +359,20 @@ mod tests {
         let sk = BoxedEcdsaPrivateKey::generate(CURVE, &mut rng);
         let sig = sk.sign::<Sha256>(b"hello").unwrap();
 
-        let r = sig.r_bytes(CURVE);
-        let s = sig.s_bytes(CURVE);
-        let rebuilt =
-            Signature::from_components(BoxedUint::from_be_bytes(&r), BoxedUint::from_be_bytes(&s));
+        let r = sig.r_bytes();
+        let s = sig.s_bytes();
+        let rebuilt = Signature::from_components(
+            CURVE,
+            BoxedUint::from_be_bytes(&r),
+            BoxedUint::from_be_bytes(&s),
+        )
+        .unwrap();
         assert_eq!(rebuilt, sig);
 
         // r_bytes ‖ s_bytes equals to_bytes().
         let mut concat = [0u8; 64];
         concat[..32].copy_from_slice(&r);
         concat[32..].copy_from_slice(&s);
-        assert_eq!(concat.as_slice(), sig.to_bytes(CURVE));
+        assert_eq!(concat.as_slice(), sig.to_bytes());
     }
 }

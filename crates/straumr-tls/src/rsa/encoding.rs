@@ -4,8 +4,9 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{RsaPrivateKey, RsaPublicKey};
+use super::{BoxedRsaPublicKey, RsaPrivateKey, RsaPublicKey};
 use crate::bignum::Uint;
+#[cfg(test)]
 use crate::ct::ConstantTimeLess;
 use crate::der::{
     Error, Reader, encode_bit_string, encode_integer, encode_null, encode_sequence, oid_tlv,
@@ -71,6 +72,7 @@ fn uint_be<const LIMBS: usize>(u: &Uint<LIMBS>) -> Vec<u8> {
 
 /// Parses a DER `INTEGER`'s content bytes into a `Uint`, rejecting values that
 /// don't fit.
+#[cfg(test)]
 fn int_to_uint<const LIMBS: usize>(content: &[u8]) -> Result<Uint<LIMBS>, Error> {
     // DER's minimal encoding allows at most one leading 0x00 (the sign
     // octet). Strip that one by length alone instead of scanning for the
@@ -84,34 +86,6 @@ fn int_to_uint<const LIMBS: usize>(content: &[u8]) -> Result<Uint<LIMBS>, Error>
         return Err(Error::Malformed);
     }
     Ok(Uint::from_be_bytes(trimmed))
-}
-
-/// Validates that `(n, e)` form a well-formed RSA public exponent. RFC 8017
-/// §3.1 requires `e` coprime to `λ(n)`; without the prime factors we can only
-/// enforce the structural shape: `n` odd (hence non-zero), `e ≥ 3`, `e` odd,
-/// `e < n`, and `e < 2^256` (FIPS 186-5 §A.1.1 - an `e ≈ n` would make every
-/// verification as expensive as a private operation). These rule out the
-/// degenerate values (`0`, `1`, even, oversized) that a malicious PKCS#1 /
-/// SPKI / certificate could otherwise smuggle through and break downstream
-/// sign / verify / encrypt math. The `n` odd check is load-bearing: an even
-/// (or zero) modulus reaches `MontModulus::new`, which asserts an odd modulus
-/// and would otherwise panic on attacker-controlled input. Mirrors the
-/// boxed-key validator in [`super::boxed`].
-fn validate_public_exponent<const LIMBS: usize>(
-    n: &Uint<LIMBS>,
-    e: &Uint<LIMBS>,
-) -> Result<(), Error> {
-    // A zero modulus is even, so the odd check also rejects `n = 0`.
-    let n_odd = bool::from(n.is_odd());
-    let three = Uint::<LIMBS>::from_u64(3);
-    let e_ge_3 = !bool::from(e.ct_lt(&three));
-    let e_odd = bool::from(e.is_odd());
-    let e_lt_n = bool::from(e.ct_lt(n));
-    let e_bounded = e.bit_len() <= super::RsaPolicy::DEFAULT.max_exponent_bits;
-    if !(n_odd && e_ge_3 && e_odd && e_lt_n && e_bounded) {
-        return Err(Error::Malformed);
-    }
-    Ok(())
 }
 
 /// Validates the modulus width against the key type's fixed size. The
@@ -145,23 +119,10 @@ impl<const LIMBS: usize> RsaPublicKey<LIMBS> {
         encode_sequence(&body)
     }
 
-    /// Decodes a PKCS#1 `RSAPublicKey` DER structure. Rejects moduli below
-    /// the [`RsaPolicy::DEFAULT`](super::RsaPolicy::DEFAULT) floor or narrower than the `LIMBS * 64`-bit key type by more
-    /// than 7 bits (the const-generic keys assume `n` fills their top octet),
-    /// and degenerate public exponents (even/zero `n`; `e < 3`, `e` even,
-    /// `e ≥ n`, `e ≥ 2^256`) per the structural shape check derived from RFC
-    /// 8017 §3.1. The size floor mirrors the boxed parser so the two import
-    /// paths refuse the same attacker-injected moduli.
+    /// Decodes a PKCS#1 public key under the default RSA policy.
+    /// The modulus must occupy the top octet of the fixed-width type.
     pub fn from_pkcs1_der(der: &[u8]) -> Result<Self, Error> {
-        let mut reader = Reader::new(der);
-        let mut seq = reader.read_sequence()?;
-        let n = int_to_uint(seq.read_unsigned_integer_bytes()?)?;
-        let e = int_to_uint(seq.read_unsigned_integer_bytes()?)?;
-        seq.finish()?;
-        reader.finish()?;
-        validate_modulus_width(&n)?;
-        validate_public_exponent(&n, &e)?;
-        RsaPublicKey::new(n, e).ok_or(Error::Malformed)
+        Self::from_boxed(&BoxedRsaPublicKey::from_pkcs1_der(der)?)
     }
 
     /// Encodes the key as a PKCS#1 PEM document (`-----BEGIN RSA PUBLIC KEY-----`).
@@ -482,15 +443,17 @@ mod tests {
     #[test]
     fn const_generic_spki_matches_boxed() {
         use crate::bignum::BoxedUint;
-        use crate::rsa::BoxedRsaPublicKey;
         let pk = rsa_test_key_a().public_key();
         let cg_spki = pk.to_spki_der();
         let mut nb = [0u8; 256];
         pk.modulus().write_be_bytes(&mut nb);
         let mut eb = [0u8; 256];
         pk.exponent().write_be_bytes(&mut eb);
-        let boxed =
-            BoxedRsaPublicKey::new(BoxedUint::from_be_bytes(&nb), BoxedUint::from_be_bytes(&eb));
+        let boxed = BoxedRsaPublicKey::try_new(
+            BoxedUint::from_be_bytes(&nb),
+            BoxedUint::from_be_bytes(&eb),
+        )
+        .unwrap();
         assert_eq!(cg_spki, boxed.to_spki_der());
         // And the boxed parser eats the const-generic output.
         BoxedRsaPublicKey::from_spki_der(&cg_spki).unwrap();
@@ -914,13 +877,20 @@ mod tests {
         let big_e = Uint::<32>::from_be_bytes(&e_raw);
         assert_eq!(big_e.bit_len(), 2000);
         assert!(bool::from(big_e.ct_lt(pk.modulus())));
-        let bad = RsaPublicKey::<32>::new(*pk.modulus(), big_e).unwrap();
+        let pkcs1 = encode_sequence(
+            &[
+                encode_integer(&uint_be(pk.modulus())),
+                encode_integer(&e_raw),
+            ]
+            .concat(),
+        );
+        let spki = encode_sequence(&[rsa_encryption_algid(), encode_bit_string(&pkcs1)].concat());
         assert!(matches!(
-            RsaPublicKey::<32>::from_spki_der(&bad.to_spki_der()),
+            RsaPublicKey::<32>::from_spki_der(&spki),
             Err(Error::Malformed)
         ));
         assert!(matches!(
-            RsaPublicKey::<32>::from_pkcs1_der(&bad.to_pkcs1_der()),
+            RsaPublicKey::<32>::from_pkcs1_der(&pkcs1),
             Err(Error::Malformed)
         ));
     }

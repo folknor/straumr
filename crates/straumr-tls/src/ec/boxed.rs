@@ -25,16 +25,6 @@ use crate::zeroize::{Zeroize, Zeroizing};
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// Width to encode `v` at when the caller asked for `len` bytes: `len`, unless
-/// `v` genuinely needs more. `BoxedUint::to_be_bytes` panics rather than
-/// truncating, and a signature component can be wider than the curve's order
-/// when the two were never paired (a signature parsed for one curve and
-/// re-encoded for a narrower one). Widening keeps those re-encoders total; the
-/// verifier's range check is what rejects the value.
-pub(crate) fn enc_len(v: &BoxedUint, len: usize) -> usize {
-    len.max(v.bit_len().div_ceil(8))
-}
-
 /// Magnitude width of a strict-DER unsigned INTEGER body: the body minus the
 /// optional `0x00` sign octet (`[0x00]`, the canonical zero, has width 0).
 pub(super) fn der_magnitude_len(body: &[u8]) -> usize {
@@ -62,6 +52,7 @@ pub struct BoxedEcdsaPrivateKey {
 /// A runtime-curve ECDSA signature `(r, s)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoxedEcdsaSignature {
+    curve: BoxedCurve,
     r: BoxedUint,
     s: BoxedUint,
 }
@@ -449,8 +440,7 @@ impl BoxedEcdsaPublicKey {
             Some(CurveId::P256) => fixed::p256_verify,
             _ => return self.verify_prehash_generic(prehash, sig),
         };
-        let c = self.curve.curve();
-        if !in_range(&sig.r, &c.order()) || !in_range(&sig.s, &c.order()) {
+        if self.curve != sig.curve {
             return Err(Error::Verification);
         }
         if fast(&self.x, &self.y, prehash, &sig.r, &sig.s) {
@@ -467,11 +457,11 @@ impl BoxedEcdsaPublicKey {
         prehash: &[u8],
         sig: &BoxedEcdsaSignature,
     ) -> Result<(), Error> {
-        let c = self.curve.curve();
-        let n = c.order();
-        if !in_range(&sig.r, &n) || !in_range(&sig.s, &n) {
+        if self.curve != sig.curve {
             return Err(Error::Verification);
         }
+        let c = self.curve.curve();
+        let n = c.order();
         let z = bits2int(prehash, n.bit_len()).reduce_once(&n);
         let w = c.invert_scalar(&sig.s);
         let u1 = c.mul_mod_n(&z, &w);
@@ -575,7 +565,11 @@ impl BoxedEcdsaPrivateKey {
     /// message is available.
     pub fn sign_prehash<D: Digest>(&self, prehash: &[u8]) -> Result<BoxedEcdsaSignature, Error> {
         let (r, s) = self.sign_prehash_inner::<D>(prehash)?;
-        Ok(BoxedEcdsaSignature { r, s })
+        Ok(BoxedEcdsaSignature {
+            curve: self.curve.clone(),
+            r,
+            s,
+        })
     }
 
     fn sign_prehash_inner<D: Digest>(
@@ -635,26 +629,22 @@ impl BoxedEcdsaPrivateKey {
 }
 
 impl BoxedEcdsaSignature {
-    /// P-521 has the widest supported order. A literal, not a scan of
-    /// [`CurveId::ALL`], because curve parameters are not `const`; the test
-    /// below holds the two together.
-    const MAX_ORDER_LEN: usize = 66;
-}
-
-#[cfg(test)]
-#[test]
-fn max_order_len_is_the_widest_curve_order() {
-    let widest = CurveId::ALL.iter().map(|c| c.order_len()).max();
-    assert_eq!(widest, Some(BoxedEcdsaSignature::MAX_ORDER_LEN));
+    pub(super) fn from_components(
+        curve: impl Into<BoxedCurve>,
+        r: BoxedUint,
+        s: BoxedUint,
+    ) -> Result<Self, Error> {
+        let curve = curve.into();
+        let n = curve.curve().order();
+        if !in_range(&r, &n) || !in_range(&s, &n) {
+            return Err(Error::Verification);
+        }
+        Ok(Self { curve, r, s })
+    }
 }
 
 #[cfg(test)]
 impl BoxedEcdsaSignature {
-    /// Builds a signature from its `(r, s)` components.
-    pub fn from_components(r: BoxedUint, s: BoxedUint) -> Self {
-        BoxedEcdsaSignature { r, s }
-    }
-
     /// The `r` component as a `BoxedUint`. Use [`Self::r_bytes`] for the
     /// fixed-width big-endian byte encoding.
     pub fn r(&self) -> &BoxedUint {
@@ -666,30 +656,20 @@ impl BoxedEcdsaSignature {
         &self.s
     }
 
-    /// The `r` component encoded big-endian, left-padded to
-    /// `curve.order_len()` bytes (the SEC1 fixed-width encoding).
-    ///
-    /// A component too wide for `curve` (only reachable by pairing a
-    /// signature with a curve other than the one it was parsed/created for)
-    /// widens the output rather than panicking.
-    pub fn r_bytes(&self, curve: impl Into<BoxedCurve>) -> Vec<u8> {
-        self.r
-            .to_be_bytes(enc_len(&self.r, curve.into().order_len()))
+    /// The fixed-width big-endian encoding of the first component.
+    pub fn r_bytes(&self) -> Vec<u8> {
+        self.r.to_be_bytes(self.curve.order_len())
     }
 
-    /// The `s` component encoded big-endian, left-padded to
-    /// `curve.order_len()` bytes. See [`Self::r_bytes`].
-    pub fn s_bytes(&self, curve: impl Into<BoxedCurve>) -> Vec<u8> {
-        self.s
-            .to_be_bytes(enc_len(&self.s, curve.into().order_len()))
+    /// The fixed-width big-endian encoding of the second component.
+    pub fn s_bytes(&self) -> Vec<u8> {
+        self.s.to_be_bytes(self.curve.order_len())
     }
 
-    /// The fixed `r ‖ s` encoding, each half `curve.order_len()` bytes.
-    /// See [`Self::r_bytes`] for the over-wide-component behaviour.
-    pub fn to_bytes(&self, curve: impl Into<BoxedCurve>) -> Vec<u8> {
-        let len = curve.into().order_len();
-        let mut out = self.r.to_be_bytes(enc_len(&self.r, len));
-        out.extend_from_slice(&self.s.to_be_bytes(enc_len(&self.s, len)));
+    /// The fixed `r ‖ s` encoding, with each half as wide as the curve order.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = self.r_bytes();
+        out.extend_from_slice(&self.s_bytes());
         out
     }
 }
@@ -714,45 +694,23 @@ impl Drop for BoxedEcdhPrivateKey {
 /// by TLS and X.509.
 impl BoxedEcdsaSignature {
     /// Encodes the signature as a DER `Ecdsa-Sig-Value`.
-    pub fn to_der(&self, curve: impl Into<BoxedCurve>) -> Vec<u8> {
+    pub fn to_der(&self) -> Vec<u8> {
         use crate::der::{encode_integer, encode_sequence};
-        let len = curve.into().order_len();
+        let len = self.curve.order_len();
         encode_sequence(
             &[
-                encode_integer(&self.r.to_be_bytes(enc_len(&self.r, len))),
-                encode_integer(&self.s.to_be_bytes(enc_len(&self.s, len))),
+                encode_integer(&self.r.to_be_bytes(len)),
+                encode_integer(&self.s.to_be_bytes(len)),
             ]
             .concat(),
         )
     }
 
-    /// Decodes a DER `Ecdsa-Sig-Value` with strict-DER enforcement (no
-    /// unnecessary leading `0x00`/`0xff`, no empty INTEGER body, no trailing
-    /// data). Closes the ECDSA signature-malleability gap at the bytes
-    /// layer - many byte-distinct encodings of the same `(r, s)` are
-    /// otherwise accepted.
-    ///
-    /// `r` and `s` are additionally bounded to
-    /// [`MAX_ORDER_LEN`](Self::MAX_ORDER_LEN) bytes of magnitude - the widest
-    /// group order this build supports (P-521, or a 576-bit custom curve
-    /// with `ec-custom`). The curve is not known at this
-    /// point, so the final range check is the verifier's `in_range`; the width
-    /// bound is what keeps a hostile signature from reaching the fixed-width
-    /// re-encoders. See [`Self::from_der_for_curve`] for the exact check.
-    pub fn from_der(der: &[u8]) -> Result<Self, Error> {
-        Self::from_der_bounded(der, Self::MAX_ORDER_LEN)
-    }
-
-    #[cfg(test)]
-    /// Like [`from_der`](Self::from_der), but bounds the magnitude of `r` and
-    /// `s` by `curve`'s group-order width, so every fixed-width re-encoding
-    /// (`r_bytes`, `s_bytes`, `to_bytes`, `to_der`) for that curve is exact.
-    /// Prefer this when the curve is known at parse time.
-    pub fn from_der_for_curve(der: &[u8], curve: impl Into<BoxedCurve>) -> Result<Self, Error> {
-        Self::from_der_bounded(der, curve.into().order_len())
-    }
-
-    fn from_der_bounded(der: &[u8], max_len: usize) -> Result<Self, Error> {
+    /// Decodes a strict DER signature with both components in `[1, n-1]`,
+    /// where `n` is the order of the given curve.
+    pub fn from_der(der: &[u8], curve: impl Into<BoxedCurve>) -> Result<Self, Error> {
+        let curve = curve.into();
+        let max_len = curve.order_len();
         use crate::der::Reader;
         let mut reader = Reader::new(der);
         let mut seq = reader.read_sequence().map_err(|_| Error::Malformed)?;
@@ -764,17 +722,15 @@ impl BoxedEcdsaSignature {
             .map_err(|_| Error::Malformed)?;
         seq.finish().map_err(|_| Error::Malformed)?;
         reader.finish().map_err(|_| Error::Malformed)?;
-        // Reject components wider than the target order. Without this,
-        // `to_bytes`/`to_der`/`r_bytes` would panic in
-        // `BoxedUint::to_be_bytes` on an attacker-supplied
-        // `SEQUENCE { INTEGER(40 random bytes), INTEGER(1) }`.
+        // Bound allocation using the DER magnitude before decoding either integer.
         if der_magnitude_len(r) > max_len || der_magnitude_len(s) > max_len {
             return Err(Error::Malformed);
         }
-        Ok(BoxedEcdsaSignature {
-            r: BoxedUint::from_be_bytes(r),
-            s: BoxedUint::from_be_bytes(s),
-        })
+        Self::from_components(
+            curve,
+            BoxedUint::from_be_bytes(r),
+            BoxedUint::from_be_bytes(s),
+        )
     }
 }
 
@@ -1220,8 +1176,8 @@ mod tests {
             let from_hash = sk
                 .sign_prehash::<Sha256>(Sha256::digest(msg).as_ref())
                 .unwrap();
-            assert_eq!(from_msg.r_bytes(curve), from_hash.r_bytes(curve));
-            assert_eq!(from_msg.s_bytes(curve), from_hash.s_bytes(curve));
+            assert_eq!(from_msg.r_bytes(), from_hash.r_bytes());
+            assert_eq!(from_msg.s_bytes(), from_hash.s_bytes());
             // verify_prehash accepts a signature made over the message, and the
             // message-hashing verify accepts a signature made over the prehash.
             let pk = sk.public_key();
@@ -1515,62 +1471,51 @@ x2dqVh/sT12MnE=\n\
             let sig = sk.sign::<Sha256>(b"hello").unwrap();
 
             // r/s as integers round-trip via from_components.
-            let rebuilt = BoxedEcdsaSignature::from_components(sig.r().clone(), sig.s().clone());
+            let rebuilt =
+                BoxedEcdsaSignature::from_components(curve, sig.r().clone(), sig.s().clone())
+                    .unwrap();
             assert_eq!(rebuilt, sig);
 
             // r_bytes/s_bytes concatenate to to_bytes(curve).
-            let mut concat = sig.r_bytes(curve);
-            concat.extend_from_slice(&sig.s_bytes(curve));
-            assert_eq!(concat, sig.to_bytes(curve));
+            let mut concat = sig.r_bytes();
+            concat.extend_from_slice(&sig.s_bytes());
+            assert_eq!(concat, sig.to_bytes());
         }
     }
 
-    /// A DER signature whose INTEGERs are wider than any supported group order
-    /// must be rejected at parse time, not panic later in
-    /// `BoxedUint::to_be_bytes` when the application re-encodes it (logging,
-    /// canonicalisation, DER↔raw conversion) before verifying.
     #[test]
-    fn oversize_der_signature_rejected_at_parse() {
+    fn signature_curve_controls_encoding_and_verification() {
         use crate::der::{encode_integer, encode_sequence};
 
-        // SEQUENCE { INTEGER(67 or 73 bytes), INTEGER(1) } - one byte wider
-        // than the widest order (P-521's, or a 576-bit custom curve's).
-        let wide = [0x7fu8; BoxedEcdsaSignature::MAX_ORDER_LEN + 1];
-        let der = encode_sequence(&[encode_integer(&wide), encode_integer(&[1])].concat());
-        assert!(matches!(
-            BoxedEcdsaSignature::from_der(&der),
-            Err(Error::Malformed)
-        ));
-
-        // A 40-byte component is inside the generic bound but outside P-256's
-        // 32-byte order: `from_der_for_curve` rejects it, and the generic
-        // parse must still survive re-encoding without panicking.
-        let wide40 = [0x7fu8; 40];
-        let der40 = encode_sequence(&[encode_integer(&wide40), encode_integer(&[1])].concat());
-        assert!(matches!(
-            BoxedEcdsaSignature::from_der_for_curve(&der40, CurveId::P256),
-            Err(Error::Malformed)
-        ));
-        let sig = BoxedEcdsaSignature::from_der(&der40).expect("within the generic bound");
-        // These used to panic ("value does not fit in 32 bytes").
-        assert_eq!(sig.r_bytes(CurveId::P256).len(), 40);
-        assert_eq!(sig.s_bytes(CurveId::P256).len(), 32);
-        assert_eq!(sig.to_bytes(CurveId::P256).len(), 72);
-        let _ = sig.to_der(CurveId::P256);
-
-        // ...and it must not verify against any key on that curve.
-        let mut rng = crate::rng::HmacDrbg::<Sha256>::new(b"boxed-oversize", b"n", &[]);
-        let sk = BoxedEcdsaPrivateKey::generate(CurveId::P256, &mut rng);
-        assert!(sk.public_key().verify::<Sha256>(b"hello", &sig).is_err());
-
-        // A well-formed signature still round-trips through both parsers.
-        let good = sk.sign::<Sha256>(b"hello").unwrap();
-        let good_der = good.to_der(CurveId::P256);
+        let der = encode_sequence(&[encode_integer(&[0x7f; 40]), encode_integer(&[1])].concat());
         assert_eq!(
-            BoxedEcdsaSignature::from_der_for_curve(&good_der, CurveId::P256)
-                .unwrap()
-                .to_bytes(CurveId::P256),
-            good.to_bytes(CurveId::P256)
+            BoxedEcdsaSignature::from_der(&der, CurveId::P256),
+            Err(Error::Malformed)
+        );
+        let sig = BoxedEcdsaSignature::from_der(&der, CurveId::P384).unwrap();
+        assert_eq!(sig.r_bytes().len(), 48);
+        assert_eq!(sig.s_bytes().len(), 48);
+        assert_eq!(sig.to_bytes().len(), 96);
+        assert_eq!(sig.to_der(), der);
+
+        // Rebind small, canonical integers to another curve. Both orders
+        // admit them, so only the curve identity distinguishes the signatures.
+        let sk = BoxedEcdsaPrivateKey::from_bytes(CurveId::P256, &[1]).unwrap();
+        let sig = sk.sign::<Sha256>(b"hello").unwrap();
+        let der = sig.to_der();
+        assert_eq!(
+            BoxedEcdsaSignature::from_der(&der, CurveId::P256).unwrap(),
+            sig
+        );
+        let other = BoxedEcdsaSignature::from_der(&der, CurveId::P384).unwrap();
+        let pk = sk.public_key();
+        assert_eq!(
+            pk.verify::<Sha256>(b"hello", &other),
+            Err(Error::Verification)
+        );
+        assert_eq!(
+            pk.verify_prehash_generic(Sha256::digest(b"hello").as_ref(), &other),
+            Err(Error::Verification)
         );
     }
 
@@ -1648,7 +1593,9 @@ x2dqVh/sT12MnE=\n\
                     assert_eq!(sig512, raw512, "{curve:?} sign/SHA-512 len {len}");
                     // Verification verdicts.
                     let sig = sig.unwrap();
-                    let neg_s = BoxedEcdsaSignature::from_components(sig.r.clone(), n.sub(&sig.s));
+                    let neg_s =
+                        BoxedEcdsaSignature::from_components(curve, sig.r.clone(), n.sub(&sig.s))
+                            .unwrap();
                     let other_h = Sha256::digest(&h);
                     let mut cases = vec![
                         (sig.clone(), h.clone()),
@@ -1665,7 +1612,17 @@ x2dqVh/sT12MnE=\n\
                         (n.sub(&one), sig.s.clone()),
                         (sig.r.add(&n), sig.s.clone()),
                     ] {
-                        cases.push((BoxedEcdsaSignature::from_components(r, s), h.clone()));
+                        let out_of_range = !in_range(&r, &n) || !in_range(&s, &n);
+                        match BoxedEcdsaSignature::from_components(curve, r, s) {
+                            Ok(candidate) => {
+                                assert!(!out_of_range);
+                                cases.push((candidate, h.clone()));
+                            }
+                            Err(error) => {
+                                assert!(out_of_range);
+                                assert_eq!(error, Error::Verification);
+                            }
+                        }
                     }
                     for (i, (cand, msg)) in cases.iter().enumerate() {
                         assert_eq!(
@@ -1823,29 +1780,36 @@ x2dqVh/sT12MnE=\n\
         );
     }
 
-    /// `from_der` bounds `r` and `s` by the widest order the build
-    /// supports: P-521's 66 bytes, or 72 (576 bits) once `ec-custom` can
-    /// build a curve that wide - whose own signatures must parse back.
     #[test]
-    fn der_signature_width_cap_matches_the_widest_order() {
-        let max = BoxedEcdsaSignature::MAX_ORDER_LEN;
-        assert_eq!(max, 66);
-        let sig = |len: usize| {
-            use crate::der::{encode_integer, encode_sequence};
-            encode_sequence(&[encode_integer(&vec![0xff; len]), encode_integer(&[1])].concat())
-        };
-        let parsed = BoxedEcdsaSignature::from_der(&sig(max)).unwrap();
-        assert_eq!(parsed.r().bit_len(), 8 * max);
-        assert_eq!(
-            BoxedEcdsaSignature::from_der(&sig(max + 1)).err(),
-            Some(Error::Malformed)
-        );
-        // With the curve known, the bound is that curve's order width.
-        assert!(BoxedEcdsaSignature::from_der_for_curve(&sig(32), CurveId::P256).is_ok());
-        assert_eq!(
-            BoxedEcdsaSignature::from_der_for_curve(&sig(33), CurveId::P256).err(),
-            Some(Error::Malformed)
-        );
+    fn der_signature_components_must_be_nonzero_and_below_the_order() {
+        use crate::der::{encode_integer, encode_sequence};
+
+        for &curve in CurveId::ALL {
+            let n = BoxedCurve::from(curve).curve().order();
+            let max = n
+                .sub(&BoxedUint::from_be_bytes(&[1]))
+                .to_be_bytes(curve.order_len());
+            let der = |r: &[u8], s: &[u8]| {
+                encode_sequence(&[encode_integer(r), encode_integer(s)].concat())
+            };
+            assert!(BoxedEcdsaSignature::from_der(&der(&max, &max), curve).is_ok());
+
+            for invalid in [&[0][..], &n.to_be_bytes(curve.order_len())] {
+                for encoded in [der(invalid, &[1]), der(&[1], invalid)] {
+                    assert_eq!(
+                        BoxedEcdsaSignature::from_der(&encoded, curve),
+                        Err(Error::Verification)
+                    );
+                }
+            }
+            let wide = vec![0xff; curve.order_len() + 1];
+            for encoded in [der(&wide, &[1]), der(&[1], &wide)] {
+                assert_eq!(
+                    BoxedEcdsaSignature::from_der(&encoded, curve),
+                    Err(Error::Malformed)
+                );
+            }
+        }
     }
 
     /// The private-key encoders' output is pinned byte for byte (captured

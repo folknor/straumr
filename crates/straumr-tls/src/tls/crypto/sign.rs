@@ -303,7 +303,7 @@ pub(crate) fn sign_certificate_verify<R: RngCore>(
                 _ => k.sign::<Sha256>(content),
             }
             .map_err(|_| Error::HandshakeFailure)?;
-            sig.to_der(curve)
+            sig.to_der()
         }
         ServerKey::Ed25519(k) => k.sign(content).to_bytes().to_vec(),
         // External keys never reach the in-process sign path: the engine
@@ -379,7 +379,7 @@ pub(crate) fn sign_client_certificate_verify(
                 _ => k.sign::<Sha256>(content),
             }
             .map_err(|_| Error::HandshakeFailure)?;
-            sig.to_der(curve)
+            sig.to_der()
         }
         ClientKey::Ed25519(k) => k.sign(content).to_bytes().to_vec(),
         ClientKey::External { .. } => return Err(Error::HandshakeFailure),
@@ -591,7 +591,7 @@ mod tests {
         // under any curve the policy admits; TLS 1.3 pins the curve.
         {
             let msg = b"ServerKeyExchange params";
-            let sig = p384.sign::<Sha256>(msg).unwrap().to_der(CurveId::P384);
+            let sig = p384.sign::<Sha256>(msg).unwrap().to_der();
             let key = AnyPublicKey::Ecdsa(p384.public_key());
             let policy = SignaturePolicy::modern();
             assert!(
@@ -616,7 +616,7 @@ mod tests {
             ));
             // The hash is still the scheme's: SHA-384 over the same bytes
             // does not verify as (sha256, ecdsa).
-            let sig384 = p384.sign::<Sha384>(msg).unwrap().to_der(CurveId::P384);
+            let sig384 = p384.sign::<Sha384>(msg).unwrap().to_der();
             assert!(
                 verify_signature_tls12(
                     SignatureScheme::ECDSA_SECP256R1_SHA256,
@@ -1280,7 +1280,7 @@ mod tests {
         let k25519 = AnyPublicKey::Ed25519(ed25519.public_key());
         let kp256 = AnyPublicKey::Ecdsa(p256.public_key());
         let s25519 = ed25519.sign(msg).to_bytes().to_vec();
-        let sp256 = p256.sign::<Sha256>(msg).unwrap().to_der(CurveId::P256);
+        let sp256 = p256.sign::<Sha256>(msg).unwrap().to_der();
 
         // The happy paths, identical in both versions.
         {

@@ -217,7 +217,7 @@ impl CertSigner<'_> {
                     CurveId::P521 => k.sign::<Sha512>(tbs),
                 }
                 .map_err(|_| Error::Verification)?;
-                Ok(sig.to_der(curve))
+                Ok(sig.to_der())
             }
             // Must agree with `sig_alg_oid` above.
 
