@@ -179,17 +179,6 @@ struct Stream`, with test-only impls scattered at the bottom of each engine file
 driver and should be compiled, or it is a test harness and belongs in the test
 tree.
 
-## STR-009 - TLS dead and stale surface: ECH branches and an unused ticket nonce
-
-Reported by the tls-handshake hunter.
-
-- `client.rs:3643 config_wants_real_ech` always returns `false` (wrapped in a
-  redundant block). Every ECH branch it guards (`client.rs:1307`, and the TLS
-  1.2-offer logic after it) is dead code. Either ECH is wired or the branches
-  go, because they read as though they were live.
-- `ReceivedSessionTicket::nonce` is `pub` with `expect(dead_code, ...)` outside
-  tests.
-
 ## STR-010 - TLS test layout follows file growth and audit history
 
 Reported by both the tls-handshake and tls-session hunters.
@@ -473,22 +462,6 @@ and tests in `rsa/tests/`. One `verify_pss(&self, msg, sig, &PssSpec { hash:
 HashId, mgf: Mgf, salt: SaltLen })` with `SaltLen = Exact(n) | DigestLen | Any`,
 which is the typed form of the `Option<u32>` / `u32::MAX` sentinel that
 `check_pss_restriction` uses (`rsa/registry.rs:115`).
-
-## STR-023 - Crypto helpers in the wrong module
-
-Reported by the tls-crypto-asym hunter.
-
-- `ec/mod.rs:39-71 uint_from_be_hex` and `:80-92 reduce_256` are bignum
-  operations (`Uint::<L>::from_be_hex_const`, `Uint::<4>::reduce_once`). The
-  curve25519 and P-256 code reach into `ec::` for them.
-- `ec/boxed.rs:90-109 ct_lt` and `reduce_once` on `BoxedUint` are general
-  bignum operations.
-- `rsa/registry.rs:159-166` recomputes a DER INTEGER's bit length by hand, and
-  `boxed_curve.rs:259-270 bounded_uint` does the same scan. They belong in
-  `der` (`Reader::read_unsigned_integer_bits`), which is also the place to bound
-  widths before `BoxedUint::from_be_bytes` allocates. Today
-  `BoxedRsaPublicKey::from_pkcs1_der_with_policy` (`rsa/boxed.rs:1682-1686`)
-  allocates the full attacker-length modulus and only then checks its size.
 
 ## STR-024 - Public API that exists only under `cfg(test)`
 
@@ -1019,7 +992,7 @@ thread-local Date cache, accept backoff, and the Windows wake socket pair.
 
 Move: `time.rs` (Deadline, `socket_attempt`, `MAX_OS_TIMEOUT`, the caps);
 defaults next to the shared configs (CON-053); `AcceptBackoff` with the
-`AdmissionQueue` (CON-055); and `wake_pair` with the listener's platform code.
+`AdmissionQueue`; and `wake_pair` with the listener's platform code.
 
 ## STR-051 - The listener carries the TLS fact twice
 
@@ -1051,17 +1024,6 @@ dispatch), and `cors.rs` (`preflight` from `headers.rs` plus
 `forwarded.rs`, or in http-core's `forward.rs`, which already holds
 `is_hop_by_hop`.
 
-## STR-053 - Conditional-request semantics live inside `files.rs`
-
-Reported by the server hunter.
-
-`Meta::plan` implements RFC 9110 preconditions, ranges and validators, while
-`disk::*` implements safe path traversal (openat with NOFOLLOW, device names).
-The precondition and range logic does not depend on files: proxies and any
-handler with an ETag need it. Move: `plan` into a `conditional.rs`, with a typed
-`EntityTag { weak, opaque }` (today a `String` with `starts_with("W/")` checks in
-three places) and `ByteRange`. `files` becomes one consumer.
-
 ## STR-054 - Two thread pools and a hand-rolled executor
 
 Reported by the server hunter.
@@ -1074,17 +1036,13 @@ one process share idle threads but not limits. Move: a single per-server
 `Threads` service that the poller hands work to and that synchronous handlers
 borrow from.
 
-## STR-055 - Two admission loops; the stub is a fourth driver
+## STR-055 - Tokio multi-listener admission and the separate stub driver
 
 Reported by the server hunter.
 
-`listener::Listen::accept_loop` (poll and a wake socket) and
-`runtime::Server::run` (tokio select) implement the same admission state machine
-in two styles. With CON-055's sans-IO `AdmissionQueue`, they become two short
-loops. Today `runtime` also cannot serve several listeners under one admission
-budget, as `web::blocking::Server` can: it has a `listener: usize` field
-instead, and its doc says to build one server per listener. A shared queue would
-make multi-listener tokio serving a small addition.
+The blocking and Tokio drivers share `AdmissionQueue`. Tokio still serves one
+listener per server. Extend it to serve several listeners under one admission
+budget, as `web::blocking::Server` does.
 
 `stub.rs` re-implements head reading, the 417, the 100-continue, the collection
 limit, the error response and the fallback with its own blocking reads, and it
@@ -1199,20 +1157,6 @@ validation, client request writing and response verification, and the resumable
 Move: split by side, into `server/{request.rs, policy.rs, acceptor.rs}` and
 `client/{request.rs, verify.rs, opening.rs}`, with `accept_key` in `keys.rs`,
 which already claims the nonce.
-
-## STR-062 - Four WebSocket message enums and an impossible arm
-
-Reported by the ws hunter.
-
-`Event<'a>` (borrowed), `Message` (owned), `Received` (data in a buffer, or
-control) and `Polled` (crate-private, includes `Data`), plus the private `Kind`
-mirroring `MessageKind`. `blocking::read` and `tokio::poll_recv` both carry an
-unreachable arm that invents `Message::Text(String::new())` for `Received::Data`
-(`blocking.rs:571`, `tokio.rs:614`), because the type does not say that
-`receive(None)` cannot return `Data`. Move: make `poll_owned` two functions
-(`poll_message() -> Option<Message>` and `poll_into(&mut Vec) ->
-Option<Received>`) so the impossible arm disappears, and delete `Kind` in favour
-of `MessageKind`.
 
 ## STR-063 - WebSocket dependency edges
 

@@ -454,26 +454,6 @@ accessor and no empty chain, owned by pki.
 
 ## PKI
 
-## TYP-019 - keyUsage as `Option<u16>`
-
-Reported by the tls-pki hunter, rated high.
-
-`Certificate::key_usage() -> Result<Option<u16>>` (`x509/cert.rs:1311`),
-`TrustAnchor::key_usage: Option<u16>` (`tls/pki/store.rs`),
-`LeafIssuer::key_usage: Option<u16>` (`verify.rs:56`), and the
-`check_revocation(.., issuer_key_usage: Option<u16>, ..)` parameter.
-`KeyUsageBits(pub u16)` exists (`x509/extension.rs:94`), but no parser returns
-it, so consumers write `mask & KeyUsageBits::X.0 == 0` by hand at about ten
-sites in `verify.rs`, `search.rs`, `store.rs`, `x509/ocsp.rs` and
-`system/mod.rs`. The bit layout is confusing: the store doc says "wire order,
-bit 0 = MSB", yet `DECIPHER_ONLY = 0x8000` sits in the high byte while bits 0-7
-sit in the low byte. A bare `u16` makes a caller-built mask easy to get wrong.
-
-Shape proposed: a tri-state `KeyUsage::{Absent, Present(bits)}` with
-`permits(KeyUsageBit) -> bool`. It keeps absent and present-but-empty distinct,
-and encodes the RFC rule "absent means everything" once, instead of at every
-`is_some_and` / `is_none_or` site.
-
 ## TYP-020 - basicConstraints as `Option<(bool, Option<u32>)>`
 
 Reported by the tls-pki hunter, rated high.
@@ -528,17 +508,6 @@ Shape proposed: `enum CheckTime { At(Time), Unchecked(Reason) }`, or require
 `&Time` on the live path and give tests their own constructor. A `Time` that
 cannot be dated should not be constructible past the parser, which removes the
 `to_unix_checked().ok_or(Malformed)` dance in `x509/ocsp.rs:726-737`.
-
-## TYP-023 - Serial numbers as `&[u8]`
-
-Reported by the tls-pki hunter.
-
-`serial_bytes()`, `CrlEntry::serial` and the OCSP `r.serial` are raw slices.
-Equality is "magnitude after stripping one sign-pad zero", implemented twice
-(`strip_leading_sign_zero` in `x509/crl.rs:799` and `x509/ocsp.rs:1042`). The
-"serial must be positive" rule is a third, separate byte test in `search.rs:105`
-(`== [0]`). Shape proposed: a `SerialNumber` with `Eq` and `is_positive()` that
-owns all three.
 
 ## TYP-024 - Name-constraint subtrees, GeneralName tags and attribute tuples
 
@@ -797,29 +766,6 @@ Reported by the tls-crypto-sym hunter.
 harder to write. The public `Poly1305` is otherwise unused outside
 `chacha20poly1305.rs`, the tests and the wycheproof harness.
 
-## TYP-038 - The HKDF PRK as `D::Output`
-
-Reported by the tls-crypto-sym hunter.
-
-`hkdf_expand::<D>(prk: &D::Output, ...)` (`kdf/hkdf.rs:42`) takes any digest
-output as a PRK: a transcript hash, a Finished value, a raw digest. Shape
-proposed: a `Prk<D>` newtype returned by `hkdf_extract`, plus an explicit
-`Prk::from_secret` for TLS's derived secrets. `tls/crypto/schedule.rs` already
-has a `Secret` type, so `Prk<D>` could be the schedule's `Secret` input.
-
-## TYP-039 - `RngError::Unavailable` conflates four outcomes
-
-Reported by the tls-crypto-sym hunter.
-
-`RngError { Os(i32), Unavailable }` (`rng/mod.rs:42`). `Unavailable` means:
-HMAC-DRBG reseed interval exhausted (`hmac_drbg.rs:191`); Windows
-`ProcessPrng` returned 0 (`rng/mod.rs:320`); the wasm host reported success but
-did not write the buffer, after the precise `FillError::Unwritten(&'static
-str)` was thrown away (`rng/wasm.rs:86`); and Linux `getrandom` returned a bad
-count (`rng/mod.rs:214`). A caller cannot tell "reseed me" (recoverable) from
-"the OS source is broken" (fatal). Shape proposed: `ReseedRequired`,
-`HostUnwritten(kind)` and `ShortRead`, with `Os(i32)` kept. See also BUG-007.
-
 ## TYP-040 - The PBES2 cipher choice and IV as a tuple
 
 Reported by the tls-crypto-sym hunter.
@@ -888,15 +834,6 @@ as the header-field count (`try_with_max_headers(self.limits.head.min(65_536))`)
 Shape proposed: each budget gets its own named field. Defaults may still derive
 from the others, as `trailer_bytes: None` already does.
 
-## TYP-044 - Upgrade offers as a comma-joined byte string
-
-Reported by the http-core hunter.
-
-`ClientConn.upgrade_offer` is rebuilt as a comma-joined byte string
-(`client.rs:660-666`) and parsed back by `switches_to_offered`. Shape proposed:
-a small `UpgradeOffer` list of validated protocol tokens, owned by the
-per-request record (see the `RequestPlan` entry in `structural.md`).
-
 ## TYP-045 - HTTP client body limits: four interchangeable `u64`s and two countdowns
 
 Reported by the http-client hunter.
@@ -930,7 +867,7 @@ Reported by the http-client hunter.
 means off in `tick` (`session.rs:728`), and so does `None`. `validate` checks
 `ping_timeout` only when the interval is `Some`, so `Some(0)` with a zero
 timeout passes. `Redirect::Follow(0)` and `SameOrigin(0)` are invalid and are
-rejected at run time. Shape proposed: `Option<NonZero…>` and nonzero-only
+rejected at run time. Shape proposed: `Option<NonZero...>` and nonzero-only
 `Option<Duration>`, and `Redirect::Follow(NonZeroUsize)`.
 
 ## TYP-048 - The HTTP/1 exchange is keyed by a fake HTTP/2 stream id
@@ -1251,21 +1188,6 @@ payload to 125 bytes, so `send(&Message::Ping(vec![0;200]))` is a run-time
 refusal. Shape proposed: an owned `CloseFrame` and a `ControlPayload` (at most
 125 bytes, checked at construction).
 
-## TYP-071 - Two entropy callback types, and a nonce flag doing double duty
-
-Reported by the ws hunter.
-
-`keys::MaskEntropy` returns `Result<(), WsError>`, and `dial::Entropy` returns
-`Result<(), HandshakeError>` and is adapted at `dial.rs:236`. The `keys.rs`
-module doc claims to own the nonce, but `handshake.rs` calls `fill_entropy`
-directly. `ClientHandshake::new()` draws a nonce from the OS even when it is used
-with a `Dialer` that has its own entropy and replaces it at once
-(`dial.rs:219`). Under a sandbox that filters the call, it builds an `unusable`
-handshake that `with_fresh_nonce` then quietly marks usable again. That is
-correct, but the flag does double duty. Shape proposed: one `Entropy` type in
-`keys.rs`, used for nonce and masks alike, and a handshake constructor that
-takes its entropy rather than drawing it eagerly.
-
 ## TYP-072 - `Refusal` keeps raw head bytes and re-parses them on every access
 
 Reported by the ws hunter.
@@ -1315,11 +1237,11 @@ Reported by the proxy hunter.
 `Target.scheme: String` (`proxy.rs`). Several places branch on string
 compares: `slot()` (`"http" | "ws"`, `"https" | "wss"`), `http.rs:50`
 (`target.scheme() == "http"`), `HttpConnector::path_dependent` (`url.scheme() ==
-"http"`), and `pac_url()`. `Target::new("imap", …)` and `"http"` share one
+"http"`), and `pac_url()`. `Target::new("imap", ...)` and `"http"` share one
 representation. The security rule "only the origin of a secure URL is shown to
 PAC" depends on `slot()` returning `Https`. `straumr-ws::http_url` maps ws to
 http before the connector sees it, so the `"ws"` arms in `slot()` are reachable
-only through `Target::new("ws", …)`.
+only through `Target::new("ws", ...)`.
 
 Shape proposed: `TargetScheme { Http, Https, Ws, Wss, Other(Lowercase) }` with
 `is_secure()`, `default_port()` and the proxy slot as methods (see CON-062).
@@ -1329,7 +1251,7 @@ Shape proposed: `TargetScheme { Http, Https, Ws, Wss, Other(Lowercase) }` with
 Reported by the proxy hunter.
 
 `handshake.rs` keeps `disclosed`, `accepted`, `renewed` and `secret` (bools),
-`legs` and `left` (counters), `exchange: Option<…>`, `digest:
+`legs` and `left` (counters), `exchange: Option<...>`, `digest:
 Option<Arc<Session>>` and `next: Vec<u8>` side by side. `State` mixes the HTTP
 states (`Head`, `Body`, `Chunked`, `Reconnect`) with the SOCKS states
 (`Method`, `Login`, `Socks5`, `Socks4`), and each SOCKS state reads fields that
@@ -1353,16 +1275,6 @@ In `connector.rs`, `mark_down` reads `contacted && !proxy_ready && (full_budget
 single monotonic `Reach { NotStarted, Dialing, ProxyReady, Answered }` (one
 `AtomicU8`) and `Budget { Full, Shared }`, which make the ladder readable and its
 order explicit.
-
-## TYP-077 - Proxy `Limits` are public and unvalidated
-
-Reported by the proxy hunter.
-
-`Limits { head, total, legs: usize }`. `head: 0` makes `HttpLimits::try_with_*`
-fail on every reply as `Error::Invalid("proxy head limit")`, during the
-handshake rather than at configuration time. `legs` counts requests and `head`
-counts bytes, and both are bare `usize`. Shape proposed: `NonZero` fields and a
-validating constructor.
 
 ## TYP-078 - Host patterns: the same `*.` syntax with different apex meanings
 

@@ -198,41 +198,34 @@ Fix proposed: make the checked constructor the public one and the unchecked one
 the checked constructor can mint. The wider pattern of public API that exists
 only under `cfg(test)` is filed in `structural.md`.
 
-## BUG-007 - `HmacDrbg::reseed` exists only under `cfg(test)`
+## BUG-055 - TLS 1.3 send_key_update rotates the write key even when the KeyUpdate was not emitted
 
-Reported by the tls-crypto-sym hunter.
+Reported by the BUG-008 spar.
 
-`rng/hmac_drbg.rs:151-169`. The public type's docs, its
-`RngError::Unavailable` contract and its panic message all tell callers to
-"call reseed()". A production build has no such method, so a DRBG that reaches
-its reseed interval is dead for good.
+The question: is the new write key installed only after the peer has been told?
+`send_key_update` in `tls/conn/client.rs` (around `:2206`) and
+`tls/conn/server.rs` (around `:1755`) emits the `KeyUpdate` through the
+error-latching path and then installs the next secret and crypter
+unconditionally. If the emit fails (the old key at its per-key ceiling), the
+engine switches keys that the peer never heard about. An application send can
+then queue data under the new key and still return `TooManyRecords`. The
+regression `write_past_the_cap_reports_instead_of_dropping` in
+`tls/conn/mod.rs` checks only the returned error, so it misses that state. Fix:
+propagate the emit failure before rotating, and test that no record follows a
+failed update.
 
-A related surprise: `HmacDrbg::rekey` (`hmac_drbg.rs:117-135`) has a
-"`provided.len() > 3`" slow branch guarded by `debug_assert!(provided.len() <=
-3)`. With `reseed` test-only, every caller passes at most three parts, so the
-slow branch is dead in release builds and asserted against in debug builds.
-Pick one.
+## BUG-056 - TLS 1.3 rekey cadence is checked once per write, not per fragment
 
-## BUG-008 - Per-key record limits disagree between TLS 1.2 and TLS 1.3
+Reported by the BUG-008 spar.
 
-Reported by the tls-crypto-sym hunter.
-
-The question: how many records may one key protect?
-- TLS 1.3: `tls/crypto/aead.rs:88-92` uses `MAX_RECORDS_PER_KEY = 1 << 23` for
-  every AEAD, with a read-side ceiling at `:94`. The comment justifies 2^23 by
-  "AES-CCM_8 ≈ 2²³", a suite this crate does not implement.
-- TLS 1.2: `tls/crypto/aead12.rs:50-66` uses 2^24.5 (`23_726_566`) for GCM and
-  `u64::MAX` for ChaCha20-Poly1305.
-
-So ChaCha20-Poly1305 is capped at 2^23 under 1.3 and effectively uncapped under
-1.2, and GCM is 2^23 under 1.3 and 2^24.5 under 1.2. The per-message caps live
-elsewhere again (`Gcm::MAX_PLAINTEXT_LEN`,
-`ChaCha20Poly1305::MAX_PLAINTEXT_LEN`).
-
-Owner proposed: an `AeadAlg` descriptor in `cipher/` that holds the
-confidentiality and integrity limit and the per-message cap, which both
-crypters apply. Whether TLS 1.2, which has no KeyUpdate, uses the same number
-is a policy choice. Today the difference is an accident.
+The question: does `KEY_UPDATE_SOFT_LIMIT` bound the records sent per key
+generation? The client and server check the threshold once, before an
+application write (`tls/conn/client.rs` around `:1885`, and the server's
+counterpart). The common path in `tls/conn/common.rs` (around `:530`) can then
+emit many fragments from that one write. So a single large write can overshoot
+the cadence, run into the hard per-key ceiling, and queue a prefix before it
+reports failure. Fix: check the cadence per fragment and rotate before the
+fragment that reaches it.
 
 ## BUG-009 - Policy processing ignores self-issued certificates; three self-issued answers
 
@@ -442,26 +435,6 @@ Upgrade(proto)) }` that requests and responses share.
 an opt-in to honour `Proxy-Connection`. The hand-off half is the tunnel
 question filed in `consolidations.md`.
 
-## BUG-015 - A non-redirect 3xx with two `Location` fields is refused
-
-Reported by the http-core hunter.
-
-Sites:
-- `straumr-http-core/src/status.rs:189` `is_redirect`: 301, 302, 303, 307 and
-  308.
-- `straumr-http/src/client.rs:523` uses `http::StatusCode::is_redirection()`
-  (all of 3xx) for the "multiple Location" refusal.
-- `straumr-http/src/client.rs:538-539`: the method-rewrite rule (303 unless
-  HEAD; 301 and 302 for POST) lives only in the client.
-
-The defect: a 300 or 304 with two `Location` fields is refused as
-`Error::Redirect`, although the core says it is not a redirect and none would
-be followed.
-
-Owner proposed: `Status::redirect() -> Option<Redirect {
-rewrites_method_for(method) }>` in core. Alternatively, all of it stays in
-`straumr-http`. Either way, use one predicate.
-
 ## BUG-016 - "Is this host loopback?" has four answers that disagree
 
 Reported by both the http-client and proxy hunters.
@@ -489,28 +462,6 @@ LocalhostName }>` on a typed host, in http-core or a shared host module. Each
 policy then picks the kinds it accepts, explicitly. See the host-identity entry
 in `types.md`.
 
-## BUG-017 - The h2 engine puts `content-length: +5` on the wire; four content-length parsers
-
-Reported by the http-client hunter.
-
-Sites:
-- h2 `fields::check_response` (`h2/conn/fields.rs:309-318`): digits only,
-  non-empty, a single field.
-- h2 `send_request_sensitive` (`h2/conn/mod.rs:2366-2374`):
-  `str::parse::<u64>()`, which accepts a leading `+`. `check_regular` lets
-  `+5` through, so the public `ClientConn::send_request` API puts
-  `content-length: +5` on the wire. The high-level client never produces this,
-  because the session writes `n.to_string()`, but the engine's own rule is
-  wrong.
-- h2 `map_request`: delegated to http-core's parser (comma lists and repeats
-  under http-core's rules).
-- `resume.rs` `decimal(single(h, CONTENT_LENGTH))`: a fourth parse, applied to
-  response headers the engine already validated.
-
-Owner proposed: one `ContentLength::parse(&[u8])` in http-core's grammar, used
-by both h2 directions and by resume. Better still, the engines expose a typed
-`content_length()` that resume reads.
-
 ## BUG-018 - `straumr-http` errors drop their stream and origin context
 
 Reported by the http-client hunter.
@@ -536,26 +487,6 @@ Shape proposed: `struct Error { kind: ErrorKind, source: Option<Arc<dyn
 Error>>, origin: Option<Origin>, stream: Option<StreamId> }`, with one
 `ErrorKind` enum that carries typed payloads. `before_dispatch` becomes a fact
 set where the error is minted (see the dispatch entry in `consolidations.md`).
-
-## BUG-019 - A proxy connector timeout is never reported as a timeout
-
-Reported by the http-client hunter.
-
-`straumr-http/src/route.rs:94-96` treats a connector error as a stage timeout
-only if `kind == ConnectTimeout && source().is_none()`. `straumr-proxy` maps
-its own `Error::Timeout` through `HttpError::with_source(ConnectTimeout,
-error)` (`proxy/src/http.rs:173,187`), which always has a source. So a proxy
-connector timeout under `ConnectRoute::Custom` reports
-`RouteError::Connector(..)`, never `Timeout(Connector)`. The heuristic stands
-in for a typed "this was a deadline" flag.
-
-Relatedly, the `Direct` connector (`transport.rs:122-125`) wraps every
-`Target::origin` failure as `OriginTls`, including the plain `InvalidInput`
-for an unknown scheme.
-
-Fix proposed: make the connect stage a field of the one `Error`
-(`ConnectStage` on the connect kinds). The two connect stacks are filed in
-`structural.md`.
 
 ## BUG-020 - An idle pooled HTTP/1 connection closed by the server is classified as a protocol error
 
@@ -590,22 +521,13 @@ Owner proposed: the engine, which already implements the close-delimited rule.
 Delete the 505 override, or, if 505 is the policy, make it an engine option
 that every driver gets. Then `compress` can drop its version check.
 
-## BUG-022 - The public `Router` answers 405 for HEAD on a GET route
+## BUG-022 - HEAD response body suppression is decided in three layers
 
-Reported by the server hunter.
-
-`router.rs:160-165` maps HEAD to a GET route only when `fallback` is set, which
-`App` does. The public `Router::resolve` does not, so a bare-router user gets
-405 for HEAD with `Allow: GET`, advertising a method set that RFC 9110 says
-implies HEAD.
-
-The HEAD rule is also answered elsewhere: `files.rs:104-105` builds its own
-`405 Allow: GET, HEAD`, and `web/drive.rs:762`, `stub.rs:176` and the engine's
-`head_only` each decide again that HEAD means no body.
-
-Owner proposed: `MethodSet` in http-core (`allows(method)`, including the
-HEAD-implies-GET rule, and the `Allow` rendering), used by the router and by
-`files`. Route methods as strings are filed in `types.md`.
+The web driver and stub each check the request method before producing a
+response body. The HTTP core engine separately uses the method to select
+`Encoder::Discard`, but still returns `BodyPlan::Stream` for streaming
+responses. Decide how the engine can tell drivers to skip a body producer
+while preserving response framing and completing the stream state.
 
 ## BUG-023 - The server ignores `x-gzip`; three content-coding negotiations break ties differently
 
@@ -648,19 +570,6 @@ Result<ContentCoding, NotAcceptable>` with one documented tie-break order. On
 the client, one `DecodePlan` computed once per request, with both the header
 string and the matcher derived from `ContentCoding::ALL`.
 
-## BUG-024 - The two public cookie parsers give different answers for the same header
-
-Reported by the server hunter.
-
-`headers::cookies` (`headers.rs:51`) splits each pair with
-`trim_ascii().split_once('=')`. It accepts a space before `=` and keeps it in
-the key, does not validate values, and yields duplicates. `headers::cookie`
-(`:58`) requires `i == key.len()` (no space before `=`), validates the value,
-and fails closed on duplicates.
-
-Owner proposed: one `CookiePairs` iterator yielding validated `(name, value)`,
-with `cookie()` as "unique by name" over it.
-
 ## BUG-025 - The documented server-side WebSocket recipe has no Origin check and wrong refusals
 
 Reported by the ws hunter, with the family-test side from the sftp and
@@ -696,16 +605,6 @@ Pair it with a typed hand-off (a generic `Upgraded<S, St>` or a ws-side
 `downcast` helper). The server consumes it through `Response::from(upgrade)` or
 a `websocket_upgrade(policy)` helper, and never assembles the fields itself.
 The family test then calls the crate API, not an example file.
-
-## BUG-026 - Tokio `poll_recv_into` past the deadline overwrites the caller's buffer with a dropped message
-
-Reported by the ws hunter.
-
-`tokio.rs:649`: when `into` is given, `poll_owned` has already moved a data
-message into the caller's buffer (`detach_message` clears and swaps), and then
-the `late` arm drops it with `continue`. The caller's buffer is overwritten
-with a message that is never reported, which contradicts "Cancelled, it has
-taken nothing". The blocking driver has the same shape (`blocking.rs:619`).
 
 ## BUG-027 - WebSocket send refusals are misreported as "closed"
 
@@ -778,7 +677,7 @@ Defects:
 The slot axis is spelled three ways. `ProxyVariable { Http, Https, All }`
 lives in `error.rs`, is named after environment variables, and keys
 `Table.proxies`. `SystemSettings` has `http`, `https` and `socks` fields, with
-`socks` acting as `All`. `SystemSettings::set(key: &str, …)` and `set_at` take
+`socks` acting as `All`. `SystemSettings::set(key: &str, ...)` and `set_at` take
 `"http"`, `"https"` or `"socks"` and silently ignore any other key (`wininet.rs`
 feeds `ftp=` through it). Also, `auto_detect`, `pac_url` and `pac_script` can
 all be set together, and `Inner::system` quietly prefers the URL over the
@@ -900,16 +799,6 @@ and Digest all query it. The RFC 9110 challenge grammar is general HTTP, so
 `straumr-http-core` next to `fields.rs` is the better home: the HTTP client
 will need it for `WWW-Authenticate`.
 
-## BUG-034 - A Latin-1 PAC file just under the size limit is refused as too long
-
-Reported by the proxy hunter.
-
-`decode` maps each byte to a `char`, so every non-ASCII byte becomes two UTF-8
-bytes. A Latin-1 file just under `SCRIPT_BYTES` therefore exceeds the limit in
-`PacScript::load` and is refused as "too long", after `fetch` already capped
-the read at `SCRIPT_BYTES + 1`. The limit is applied in two units: bytes read,
-and UTF-8 bytes after decoding.
-
 ## BUG-035 - SFTP `is_fatal()` and the session's real liveness disagree
 
 Reported by the sftp hunter.
@@ -941,25 +830,6 @@ the error reports, not predicts. Either errors carry `session_ended: bool` set
 by `die()`, or `is_fatal` is deleted in favour of `is_usable()`. A hostile name
 becomes a non-fatal variant of its own (`UnsafeName`). See the SFTP error entry
 in `types.md`.
-
-## BUG-036 - SFTP upload with a checkpoint beyond the local file's length "succeeds" without sending anything
-
-Reported by the sftp hunter.
-
-The local-resume rule (create only when the offset is 0, refuse a local file
-shorter than the checkpoint, truncate to the offset, then seek) is written per
-driver: `LocalFile::file` (`blocking.rs:463-481`) and `open_download`
-(`tokio.rs:73-89`). The two agree.
-
-`upload_file` is also duplicated (`blocking.rs:681-696`, `tokio.rs:548-565`),
-and neither copy checks that the local source is at least `checkpoint.offset`
-long. A seek past the end succeeds and the upload then sends nothing. The size
-check at the end compares only against `next`, so this passes silently, even
-though the remote file was cut back to the checkpoint. It should refuse, as the
-download side does.
-
-Owner proposed: a sans-IO `LocalResume { offset }` that returns the open plan
-and the check, which each driver runs with its own file API.
 
 ## BUG-037 - The Tokio SFTP driver never fills `Failure::cleanup`; process supervision is written twice
 
@@ -1027,29 +897,21 @@ Reported by the tls-handshake hunter.
   close_notify that failed to encrypt (at the sequence cap) vanishes silently.
   In 1.3 the same failure is latched and surfaced.
 
-## BUG-040 - The family-test CONNECT tunnel can panic, and the blocking origin can wait forever
+## BUG-064 - Saturating byte range endpoints can hide reversed bounds
 
-Reported by the sftp and family-tests hunter.
+The single-range parser in `straumr-server/src/web/conditional.rs` saturates
+each decimal endpoint at `u64::MAX` before comparing the bounds. For
+`bytes=18446744073709551617-18446744073709551616` both endpoints become equal,
+so a reversed range is treated as unsatisfiable (416) instead of ignored
+like an ordinary reversed range. Compare the decimal bounds at their original
+precision before clamping to the representation length.
 
-In `crates/straumr-family-tests`, `tunnel()` asserts inside a spawned thread,
-and its `io::copy(...).unwrap()` can panic after the client hangs up, which
-makes the test flaky. The blocking origin's `join().unwrap()` waits without a
-limit if the client never connects. Socket timeouts bound most paths, but not
-`listener.accept()`.
+## BUG-118 - PKCS#1 public exponent allocates before its width check
 
-## BUG-041 - `ct::select_limbs_into` and `assign_limbs` silently select over the common length
-
-Reported by the tls-crypto-sym hunter, tagged as a hazard.
-
-`ct/select.rs:75,85` operate on "the common length" of their slices, so a
-length mismatch becomes a partial select instead of a panic. Lengths are
-public, so the hunter proposes `debug_assert_eq!` or `assert!`.
-
-## BUG-042 - The WebSocket TCP helpers leave socket timeouts overwritten on the error path
-
-Reported by the ws hunter.
-
-`accept_tcp_until` and `connect_tcp_until` (`blocking.rs:178, 366`) leave the
-socket's timeouts overwritten on the error path. That is harmless when the
-stream is dropped along with the error, but surprising for a caller who reuses
-it.
+`BoxedRsaPublicKey::from_pkcs1_der_with_policy` in
+`crates/straumr-tls/src/rsa/boxed.rs` constructs a `BoxedUint` from the
+full public exponent INTEGER before `validate_public_exponent` checks
+`RsaPolicy::max_exponent_bits`. An otherwise valid modulus can therefore
+be followed by a large canonical exponent that allocates a limb vector
+before rejection. Check the exponent's DER bit length against the policy
+before constructing it.

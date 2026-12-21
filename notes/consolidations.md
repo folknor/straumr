@@ -254,27 +254,6 @@ Owner proposed: `Config` methods `trust_inputs() -> TrustInputs` and
 `is_anonymous_client()`, or `CertTypePreference::is_x509_only()`, computed once
 and stored in `VersionPlan` (which is already cached per config).
 
-## CON-011 - Whether a server issues tickets
-
-Reported by the tls-session hunter.
-
-Sites: `tls13_server_config` (`client_auth.is_none() && ticket_key`,
-`connection.rs:2474`), `tls12_server_config` (the same expression, `:2689`),
-and `Config::has_ticket_key` (`config.rs:729`). The last ignores `client_auth`,
-so it already answers differently from both engine builders. The client side
-has its own mirror (`anonymous_client`).
-
-Owner proposed: a `ServerOpts::ticket_key()` that folds in the client-auth
-rule, or a `TicketPolicy` computed in `validate`.
-
-## CON-012 - "Could this byte start a TLS record?"
-
-Reported by the tls-session hunter.
-
-`Connection::feed` (`connection.rs:1217-1228`) and `peek_client_hello`
-(`peek.rs:52`) each test `ContentType::from_u8(first)` for `Unknown`. They
-agree today. Owner proposed: one `codec::could_start_tls(u8)`.
-
 ## CON-013 - What server-certificate verification consists of: resumption re-implements it
 
 Reported by the tls-session hunter.
@@ -608,15 +587,6 @@ fixed-width parser goes through the boxed parser and then narrows, as the
 private key already does (`encoding.rs:249-251`). See the RSA-family entry in
 `structural.md`.
 
-## CON-027 - The ML-KEM encapsulation-key modulus check exists twice
-
-Reported by the tls-crypto-asym hunter.
-
-`MlKem768EncapsKey::from_bytes_validated` (`mlkem/mod.rs:287-299`) and the
-embedded-key check in `MlKem768DecapsKey::from_bytes_validated` (`:191-200`)
-each loop `for i in 0..3` over 384-byte chunks. The decaps version should call
-the encaps check on the slice.
-
 ## CON-028 - "Is this verdict public?" has three exits from `Choice`
 
 Reported by the tls-crypto-sym hunter, tagged a hazard.
@@ -633,19 +603,6 @@ Owner proposed: `ct`. Make `declassify` the only exit in non-test code: drop
 `From<Choice> for bool` or gate it to `cfg(test)`, and make `unwrap_u8`
 `pub(crate)` for the limb-mask helpers only. A `brokkr.toml` text rule, like the
 one already guarding `asm!` (`barrier.rs:11`), would hold the line.
-
-## CON-029 - Constant-time masks from byte comparisons have three owners
-
-Reported by the tls-crypto-sym hunter.
-
-`ct::ord` and `ct::eq` exist, but `kdf/pbes2.rs:718-747` (`ct_le_u8`,
-`ct_nonzero_u8`, `ct_in_range_1_to_16`) and `rsa/emsa.rs:90` (`ct_lt_u8`)
-rebuild their own masks and call `ct::barrier::mask_from_bit` directly.
-`ct/barrier.rs` claims to be the one barrier, and it is, but mask construction
-has three owners.
-
-Owner proposed: `ct` exports byte-mask helpers (`Choice::to_mask_u8`,
-`u8::ct_le`), and PKCS#7 unpadding becomes one `ct::pkcs7_unpad`.
 
 ## CON-030 - The GCM counter after n blocks is computed four ways
 
@@ -698,15 +655,6 @@ Owner proposed: in the hash layer, `enum DynHash { Sha256, Sha384, ... }` with
 `hmac`, `hkdf_extract` and `hkdf_expand` methods. In the schedule, one
 `verify_finished(key, transcript, presented) -> Result<(), BadFinished>`. See
 the `HashId` entry in `types.md`.
-
-## CON-034 - The HKDF empty-salt key is a second answer to an HMAC rule
-
-Reported by the tls-crypto-sym hunter, as a surprise.
-
-`hkdf_extract` special-cases an empty salt as `HashLen` zeros
-(`hkdf.rs:27-31`). HMAC already zero-pads a short key, so the branch gives the
-same result as `Hmac::mac(&[], ikm)`. It is harmless, but it is a second answer
-to "what is the empty-salt key".
 
 ---
 
@@ -836,16 +784,6 @@ The same pattern applies to `fast_field` and `parse_field` (`head.rs:1844`).
 That duplication is deliberate for speed, and the hunter considers the agreement
 test a reasonable price there. It is still two parsers of the field-line
 grammar, so it should be fuzzed differentially, not only property-tested.
-
-## CON-040 - Empty transfer-coding leniency is a positional magic number
-
-Reported by the http-core hunter.
-
-`interpret_request` calls `scan_fields(..., 0, false)` (no empty TE elements),
-and `interpret_response` calls `scan_fields(..., 16, tunnel)` (up to 16). The
-asymmetry may be deliberate, but nothing names it. Owner proposed: put it in
-`ClientLeniency`, or in a `FieldScanPolicy` that requests and responses each
-build explicitly.
 
 ## CON-041 - What status answers a refused request or a failed upload
 
@@ -1105,25 +1043,6 @@ Owner proposed: a `Closing` policy computed once (`budget(remaining, cfg)`,
 `finish_writing` and `discard(limit, deadline)`. Both the blocking and the
 tokio wire call it.
 
-## CON-055 - Admission: queue or reject, when a waiter expires, and whom to evict
-
-Reported by the server hunter.
-
-- `listener.rs:714-721` and `runtime.rs:505-511` contain the same predicate,
-  `max_connections != 0 && pending.len() < max_pending &&
-  !admission_timeout.is_zero()`.
-- The expiry check `now - start >= admission_timeout` appears at
-  `listener.rs:669` and twice in `runtime.rs` (`:460`, `:487`).
-- Idle eviction under pressure differs. `listener.rs:197 evict(wanted)` evicts
-  the oldest idle connections, one per waiter. Tokio's `Pressure`
-  (`runtime.rs:56`) wakes one arbitrary idle reader per `notify_one`, and only
-  while `full`.
-
-Owner proposed: a sans-IO `AdmissionQueue` (`push`, `next_deadline`,
-`expire(now)`, `admit(slots_free)`, `evict_wanted`) used by both accept loops,
-which then differ only in how they wait. See the admission-loop entry in
-`structural.md`.
-
 ## CON-056 - What counts as the peer having gone, per transport
 
 Reported by the server hunter.
@@ -1345,62 +1264,9 @@ Owner proposed: `fn forward_plan(&Proxy, &RequestShape, Option<&dyn
 LoginProvider>) -> Option<ForwardPlan>` in a new `forward.rs`, which also takes
 the `Forward` struct and the forward branch of `open()`.
 
-## CON-070 - Two clocks inside the proxy crate
-
-Reported by the proxy hunter.
-
-`tuning::Budget` always uses `SystemClock` (`monotonic_now`). `Resolver`,
-`ProxyConnector`, `PacScript::runtime.clock` and the PAC `Cache` use the
-injected `straumr_http::Clock`. So inside one `PacScript`, quarantine expiry
-uses the injected clock while call deadlines use the system clock, and
-`Resolver::lookup` budgets with the system clock while caching settings by the
-injected one. With a test clock or a paused clock the two disagree.
-
-Owner proposed: `Budget::new(&dyn Clock, Duration)`, with `Budget` holding the
-clock.
-
 ---
 
 ## SFTP
-
-## CON-071 - Which SFTP errors invalidate a checkpoint
-
-Reported by the sftp hunter.
-
-`download` resets on `Changed` (`client.rs:909`). `upload` resets on `Changed |
-SizeMismatch` (`client.rs:1055`). The doc of `Error::Changed` says "the
-checkpoint has been reset", and the doc of `SizeMismatch` says nothing about the
-checkpoint. The difference may be intended, since a download has no
-`SizeMismatch`, but nothing records that. The rule "a checkpoint belongs to one
-path" is also written twice, copied exactly (`client.rs:902-906` and
-`1044-1048`).
-
-Owner proposed: a `Checkpoint` trait or a shared `CheckpointState { path,
-offset }` with `bind(path) -> Result<()>` and `invalidate_on(&Error)`. Better,
-`Error::invalidates_checkpoint()`, so callers and the client read one answer.
-
-## CON-072 - Which extension an SFTP request needs
-
-Reported by the sftp hunter.
-
-Sites, all in `client.rs`: `need(Extension::POSIX_RENAME)` in `posix_rename`
-and in `upload_atomic` when not exclusive; `need(HARDLINK)`; `need(STATVFS)`;
-`need(FSYNC)` in `sync_file`, in `upload` when `options.fsync`, and in
-`upload_atomic` when `options.fsync`; and `supports(LIMITS)` in the handshake.
-The encoder separately decides which extension name to write for each `Request`
-variant (`wire.rs:476-501`). `send_file` sends `Request::Fsync` and relies on its
-callers having called `need` first, so a new caller of `send_file` could skip
-it.
-
-`wire::extension` (byte constants) and `wire::Extension` (name and version)
-also name the same five things twice. `extension::*` exists only so the encoder
-and public users get `&[u8]`.
-
-Owner proposed: `Request::extension(&self) -> Option<Extension>` next to the
-encoder, with `Session::request` refusing an unsupported request as
-`Error::Unsupported(Capability::Extension(..))`. The early checks in `upload`
-and `upload_atomic` stay as re-checks that read from the same function. Make
-`Extension` public and drop the byte-constant module.
 
 ## CON-073 - Which SFTP reply fits which request, checked twice and decoded twice
 
@@ -1421,24 +1287,3 @@ session decodes once into the typed answer (`StatVfs`, `Limits`,
 `Name(mut names) if !names.is_empty()` guard (`client.rs:453`) and the second
 decodes all go away. The hunter likens this to the typestate move in `ed029df`.
 
-## CON-074 - When an SFTP phase must end, with two overflow policies
-
-Reported by the sftp hunter.
-
-"The lesser of the hard deadline and a phase timeout" is written three times:
-`step` (`client.rs:186-187`), `last_words` (`231-232`) and `close`
-(`1291-1292`). There are also two "start + duration" functions with different
-overflow policies: `client::after` falls back to `start`, which makes it due at
-once, and `limits::deadline` returns an `InvalidConfig` error.
-
-Owner proposed: one `Client::bounded(timeout) -> Instant`, and one overflow
-policy.
-
-## CON-075 - "Is this path an existing directory?" twice inside `create_dir_all`
-
-Reported by the sftp hunter.
-
-The same three-way rule (`is_dir()`, or permissions unknown followed by an
-opendir probe) appears twice in one function (`client.rs:520-539` and
-`545-551`). Owner proposed: `async fn is_directory(path) ->
-Result<Option<bool>>`.
