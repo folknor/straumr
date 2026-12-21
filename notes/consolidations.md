@@ -25,47 +25,6 @@ Paths are relative to the crate's `src/` unless they name the crate.
 
 ## TLS
 
-## CON-007 - Use registry group preferences throughout TLS negotiation
-
-Replace the TLS 1.3 client default/support lists, the server's
-`implements_group`, and the TLS 1.2 `GROUPS_12` with the codec
-`NamedGroup::TLS13` and `NamedGroup::TLS12` lists. Derive the public group's
-default ordering from the same registry. Have `version_plan` remove TLS 1.2
-from usable versions when the group restriction admits no TLS 1.2 group.
-Preserve validation's empty-list error and eliminate the late group failure
-for versions accepted by the plan.
-
-## CON-008 - Remove engine-owned suite tables and name lookups
-
-Switch TLS 1.2 client, server, record protection and version planning to
-`crypto::lookup_any_suite` and `supported_suites_for`. Remove the TLS 1.2
-suite table, authentication-family enum, and per-suite key length from the
-client engine. Derive TLS 1.2 key-block lengths from the typed AEAD key.
-Replace the connection and client suite-name tables with the implemented
-suite registry lookup. Preserve diagnostic names for legacy CBC offers and
-leave signalling values outside the implemented suite enum. Keep the raw
-wire codec able to round-trip unknown values.
-
-
-
-## CON-019 - Expose one use-aware signature-policy query
-
-In `signature_registry/mod.rs`, consolidate `permits_algorithm`, `permits`
-and `permits_certificate` into a single `permits` taking the use
-(`Handshake` or `Chain`) and key availability. Migrate TLS negotiation,
-signing, the registry's `check_chain_signature` and remaining test callers.
-Keep explicit TLS 1.2 PKCS#1 SHA-512 verification opt-in separate from
-handshake advertisement.
-
-## CON-023 - Centralize curve mappings for signing and negotiation
-
-`x509/signer.rs` chooses the natural ECDSA hash separately for the OID
-and signing. `tls/crypto/sign.rs` and `signature_registry/ec.rs` repeat
-the curve-to-scheme mapping. `tls/conn/client12.rs` still uses
-`NamedGroup(25)` for P-521. Give these mappings a single owner and
-share natural-hash signing across the callers, retaining the registry's
-separate permissions for other hash/curve pairs.
-
 ## CON-024 - "May this kernel run on this CPU?" is answered per module, as a bool
 
 Reported by both the tls-crypto-asym and tls-crypto-sym hunters. The sym
@@ -136,38 +95,9 @@ this test at every capability level" harness for all kernels (see the test
 entry in `structural.md`). The sym hunter also suggests the TLS 1.2 suite order
 take its preference from the same owner (see `performance.md`).
 
-## CON-025 - ECDSA signing and verification equations are duplicated
-
-The fixed P-256 and generic paths in `ec/boxed.rs` still implement the
-signing and verification equations independently, including the signing
-checks for zero signature components. Consolidate those operations over the
-arithmetic interface proposed by the `CurveArith` entry in `structural.md`,
-preserving the fixed-width P-256 path and the differential tests.
-
-## CON-028 - Make Choice::declassify the only production boolean conversion
-
-Migrate the remaining `bool::from(Choice)` verdicts in `tls/conn/` and
-`tls/crypto/`, plus the HMAC example. Then remove the production
-`From<Choice> for bool` impl in `ct/mod.rs`. Keep raw bit extraction
-internal and restricted to branchless masks and bit packing.
-
-## CON-033 - Use shared Finished and binder MAC handling in the engines
-
-For TLS 1.3, route Finished checks through `crypto::verify_finished` and
-binder MACs through `HashAlg::hmac`, preserving binder-specific error and
-length checks. Consolidate the TLS 1.2 Finished checks around the TLS 1.2
-PRF output and preserve constant-time comparison and the existing errors.
-
 ---
 
 ## HTTP
-
-## CON-038 - Share HTTP list splitting in the CORS reader
-
-`straumr-server/src/web/cors.rs` splits `Access-Control-Request-Headers`
-by comma and rejects empty members. Preserve that rejection and the
-single-field check when sharing the HTTP list walker. The ordinary HTTP
-iterator skips empty members.
 
 ## CON-039 - Hop-by-hop membership is kept twice and held together by a test
 
@@ -183,38 +113,6 @@ The same pattern applies to `fast_field` and `parse_field` (`head.rs:1844`).
 That duplication is deliberate for speed, and the hunter considers the agreement
 test a reasonable price there. It is still two parsers of the field-line
 grammar, so it should be fuzzed differentially, not only property-tested.
-
-## CON-041 - Share refusal status and serialization across HTTP and WebSocket
-
-`HttpError::status()` is optional. Both `straumr-http-core/src/out/response.rs`
-and `straumr-server/src/exchange.rs` choose 400 when it is absent. Give peer
-errors a total status mapping in core and migrate those callers together.
-
-`straumr-ws/src/server/acceptor.rs::write_refusal_head` substitutes "Client
-Error" or "Server Error" for an unknown reason phrase where core emits an
-empty phrase. Use a common refusal writer in core.
-
-## CON-048 - Centralize HTTP client ALPN offers and protocol selection
-
-In `straumr-http/src/transport.rs`, derive the offer and negotiated protocol
-from one `Protocol` mapping. Preserve HTTP/1.1 fallback when ALPN is absent.
-Both TLS clients check the selection against the configured TLS offer.
-`straumr-http/src/tls.rs` also checks the HTTP caller's offer, which a
-custom config factory can change. Retain that guarantee when consolidating
-the checks and test a factory returning a different offer.
-
----
-
-## WebSocket
-
-## CON-062 - Share web scheme defaults between WebSocket and proxy routing
-
-`straumr-ws/src/url.rs` uses `Transport::default_port` for WebSocket URLs,
-Origin and Host checks. `straumr-proxy/src/target.rs` independently picks
-80 or 443 in `Target::pac_url` and groups the same schemes for routing in
-`TargetScheme::slot`. Share the HTTP, HTTPS, WS and WSS transport and port
-mapping in `straumr-http-core`. Preserve the proxy's fallback for other
-schemes and its suppression of secure paths in PAC URLs.
 
 ---
 
