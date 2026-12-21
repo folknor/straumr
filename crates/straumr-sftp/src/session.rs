@@ -10,7 +10,7 @@ use crate::limits::CLOSE_RESERVE;
 
 use std::collections::HashMap;
 
-use crate::error::{Error, Result};
+use crate::error::{Capability, Error, Result};
 use crate::wire::{self, Decoder, Limits, Message, Reply, Request, StatVfs, protocol, status};
 
 pub use crate::limits::MAX_OUTSTANDING;
@@ -131,12 +131,22 @@ impl Session {
         self.completed
     }
 
+    pub(crate) fn check_extension(&self, request: &Request<'_>) -> Result<()> {
+        if let Some(extension) = request.extension()
+            && !self.supports(extension.name.as_bytes(), extension.version)
+        {
+            return Err(Error::Unsupported(Capability::Extension(extension)));
+        }
+        Ok(())
+    }
+
     /// Queue a request. Replies that nobody has taken count against the limit
     /// of [`MAX_OUTSTANDING`] too.
     pub fn request(&mut self, request: &Request<'_>) -> Result<RequestId> {
         if !self.is_ready() {
             return Err(protocol("a request before the server's version"));
         }
+        self.check_extension(request)?;
         if self.pending.len() + self.replies.len() >= MAX_OUTSTANDING {
             return Err(Error::LimitExceeded("too many outstanding requests"));
         }

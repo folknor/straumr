@@ -6,7 +6,8 @@ use common::{attrs, data, fields, handle, names, status, version};
 use proptest::prelude::*;
 use straumr_sftp::session::Session;
 use straumr_sftp::wire::{
-    Decoder, Limits, MAX_PACKET, Message, Reply, Request, StatVfs, init, open,
+    Capability, Decoder, Extension, Limits, MAX_PACKET, Message, Reply, Request, StatVfs, init,
+    open,
 };
 use straumr_sftp::{Attrs, Error};
 
@@ -552,10 +553,32 @@ fn a_request_cannot_be_answered_before_it_is_sent() {
 }
 
 #[test]
+fn extension_requests_require_the_advertised_version() {
+    let extension = Extension::LIMITS;
+    for advertised in [&[][..], &[(extension.name, "2")][..]] {
+        let mut session = Session::new();
+        session.take_output();
+        session.receive(&version(advertised)).unwrap();
+        assert!(matches!(
+            session.request(&Request::Limits),
+            Err(Error::Unsupported(Capability::Extension(required))) if required == extension
+        ));
+        assert!(session.output().is_empty());
+        assert_eq!(session.outstanding(), 0);
+    }
+}
+
+#[test]
 fn abandoned_replies_are_checked_like_any_other() {
     let short = fields().u32(0).u64(1).message(201);
     for request in [Request::StatVfs { path: b"p" }, Request::Limits] {
-        let mut session = ready();
+        let extension = request.extension().unwrap();
+        let version_data = std::str::from_utf8(extension.version).unwrap();
+        let mut session = Session::new();
+        session.take_output();
+        session
+            .receive(&version(&[(extension.name, version_data)]))
+            .unwrap();
         session.request(&request).unwrap();
         session.take_output();
         session.abandon_all().unwrap();

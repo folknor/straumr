@@ -2,6 +2,17 @@
 
 use std::{fmt, io};
 
+use crate::wire::Extension;
+
+/// A server capability required by an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Capability {
+    /// Support for the required extension version.
+    Extension(Extension),
+    /// Reporting the size of an open file.
+    OpenFileSize,
+}
+
 /// The result of an SFTP operation.
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -126,14 +137,15 @@ pub enum Error {
         /// The path it named, if it named one.
         path: String,
     },
-    /// The server lacks an extension the operation needs.
-    Unsupported(&'static str),
+    /// The server lacks a capability the operation needs.
+    Unsupported(Capability),
     /// A limit the caller set, or a fixed limit of this crate, was reached.
     LimitExceeded(&'static str),
     /// The remote file is not the one the transfer began with. Bytes already
-    /// delivered must be discarded; the checkpoint has been reset.
+    /// delivered must be discarded. Resumable transfers reset the checkpoint.
     Changed(String),
     /// After an upload the remote file does not have the expected size.
+    /// Resumable uploads reset the checkpoint.
     SizeMismatch {
         /// Bytes sent.
         expected: u64,
@@ -160,6 +172,11 @@ pub enum Error {
 }
 
 impl Error {
+    /// Whether a resumable transfer must discard its checkpoint.
+    pub fn invalidates_checkpoint(&self) -> bool {
+        matches!(self, Self::Changed(_) | Self::SizeMismatch { .. })
+    }
+
     pub(crate) fn with_local_path(self, path: &std::path::Path) -> Self {
         match self {
             Self::Local(source) => Self::LocalFile {
@@ -240,7 +257,13 @@ impl fmt::Display for Error {
                     write!(f, "{message} (SFTP status {code})")
                 }
             }
-            Error::Unsupported(what) => write!(f, "the server does not support {what}"),
+            Error::Unsupported(capability) => {
+                let what = match capability {
+                    Capability::Extension(extension) => extension.name,
+                    Capability::OpenFileSize => "stating the size of an open file",
+                };
+                write!(f, "the server does not support {what}")
+            }
             Error::LimitExceeded(what) => write!(f, "limit exceeded: {what}"),
             Error::Changed(text) => write!(f, "the remote file changed: {text}"),
             Error::SizeMismatch { expected, actual } => {

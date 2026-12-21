@@ -15,16 +15,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use crate::error::{Error, Failure, Result, sanitize_line};
+use crate::error::{Capability, Error, Failure, Result, sanitize_line};
 use crate::session::{MAX_OUTSTANDING, RequestId, Session};
 use crate::transport::{Sink, Source, StepError, Transport};
 use crate::types::{
     DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Leftover, Length,
     Publication, RemoteFile, RemoteName, SessionOptions, UploadCheckpoint, UploadOptions,
 };
-use crate::wire::{
-    Attrs, Extension, Limits, MAX_PACKET, Reply, Request, StatVfs, check_path, open, status,
-};
+use crate::wire::{Attrs, Limits, MAX_PACKET, Reply, Request, StatVfs, check_path, open, status};
 
 const DEADLINE: &str = "the deadline for the session has passed";
 
@@ -143,7 +141,7 @@ impl<T: Transport> Client<T> {
         while !self.session.is_ready() {
             self.step().await?;
         }
-        if self.supports(Extension::LIMITS) {
+        if self.session.check_extension(&Request::Limits).is_ok() {
             // A server may list the extension and still refuse the request.
             if let Reply::Extended(payload) = self.call(&Request::Limits).await? {
                 self.limits = Limits::decode(&payload)?;
@@ -528,16 +526,10 @@ impl<T: Transport> Client<T> {
         // server may hide the upper levels or refuse to make them.
         let mut missing = Vec::new();
         for end in ends.collect::<Vec<_>>().into_iter().rev() {
-            match self.stat(&path[..end]).await {
-                Ok(attrs) if attrs.is_dir() => break,
-                Ok(attrs) if attrs.permissions.is_none() => {
-                    match self.probe_directory(&path[..end]).await {
-                        Ok(()) => break,
-                        Err(error) if error.is_not_found() => missing.push(end),
-                        Err(error) => return Err(error),
-                    }
-                }
-                Ok(_) => {
+            match self.is_directory(&path[..end]).await? {
+                Some(true) => break,
+                None => missing.push(end),
+                Some(false) => {
                     return Err(Error::Status {
                         code: status::FAILURE,
                         message: "exists and is not a directory".to_owned(),
@@ -545,21 +537,13 @@ impl<T: Transport> Client<T> {
                         path: show(&path[..end]),
                     });
                 }
-                Err(error) if error.is_not_found() => missing.push(end),
-                Err(error) => return Err(error),
             }
         }
         for end in missing.into_iter().rev() {
             if let Err(error) = self.create_dir(&path[..end], None).await {
                 // Somebody else may have made it in the meantime.
                 let made = error.status().is_some()
-                    && match self.stat(&path[..end]).await {
-                        Ok(attrs) if attrs.is_dir() => true,
-                        Ok(attrs) if attrs.permissions.is_none() => {
-                            self.probe_directory(&path[..end]).await.is_ok()
-                        }
-                        _ => false,
-                    };
+                    && matches!(self.is_directory(&path[..end]).await, Ok(Some(true)));
                 if !made {
                     return Err(error);
                 }
@@ -578,7 +562,6 @@ impl<T: Transport> Client<T> {
     pub(crate) async fn posix_rename(&mut self, from: &[u8], to: &[u8]) -> Result<()> {
         check_path(from)?;
         check_path(to)?;
-        self.need(Extension::POSIX_RENAME)?;
         self.simple("posix-rename", from, Request::PosixRename { from, to })
             .await
     }
@@ -586,7 +569,6 @@ impl<T: Transport> Client<T> {
     pub(crate) async fn hard_link(&mut self, from: &[u8], to: &[u8]) -> Result<()> {
         check_path(from)?;
         check_path(to)?;
-        self.need(Extension::HARDLINK)?;
         self.simple("hardlink", from, Request::HardLink { from, to })
             .await
     }
@@ -600,25 +582,10 @@ impl<T: Transport> Client<T> {
 
     pub(crate) async fn stat_vfs(&mut self, path: &[u8]) -> Result<StatVfs> {
         check_path(path)?;
-        self.need(Extension::STATVFS)?;
         self.settle().await?;
         match self.call(&Request::StatVfs { path }).await? {
             Reply::Extended(payload) => StatVfs::decode(&payload),
             other => Err(refused(other, "statvfs", &show(path))),
-        }
-    }
-
-    fn supports(&self, extension: Extension) -> bool {
-        self.session
-            .supports(extension.name.as_bytes(), extension.version)
-    }
-
-    fn need(&self, extension: Extension) -> Result<()> {
-        let name = extension.name;
-        if self.supports(extension) {
-            Ok(())
-        } else {
-            Err(Error::Unsupported(name))
         }
     }
 
@@ -629,6 +596,19 @@ impl<T: Transport> Client<T> {
         self.settle().await?;
         let result = self.read_dir_inner(path).await;
         self.finish(result).await
+    }
+
+    async fn is_directory(&mut self, path: &[u8]) -> Result<Option<bool>> {
+        let result = match self.stat(path).await {
+            Ok(attrs) if attrs.permissions.is_some() => return Ok(Some(attrs.is_dir())),
+            Ok(_) => self.probe_directory(path).await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(()) => Ok(Some(true)),
+            Err(error) if error.is_not_found() => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     async fn probe_directory(&mut self, path: &[u8]) -> Result<()> {
@@ -745,7 +725,6 @@ impl<T: Transport> Client<T> {
     }
 
     pub(crate) async fn sync_file(&mut self, file: &RemoteFile) -> Result<()> {
-        self.need(Extension::FSYNC)?;
         let handle = &file.handle;
         self.simple_file("fsync", file, Request::Fsync { handle })
             .await
@@ -910,14 +889,10 @@ impl<T: Transport> Client<T> {
         checkpoint: &mut DownloadCheckpoint,
     ) -> Result<u64> {
         check_path(path)?;
-        if checkpoint.path.is_empty() && checkpoint.offset == 0 {
-            checkpoint.path = path.to_vec();
-        } else if checkpoint.path != path {
-            return Err(Error::CheckpointMismatch);
-        }
+        bind_checkpoint(&mut checkpoint.path, checkpoint.offset, path)?;
         self.settle().await?;
         let result = self.download_inner(path, sink, options, checkpoint).await;
-        if let Err(Error::Changed(_)) = result {
+        if result.as_ref().is_err_and(Error::invalidates_checkpoint) {
             *checkpoint = DownloadCheckpoint::default();
         }
         self.finish(result).await
@@ -1052,18 +1027,15 @@ impl<T: Transport> Client<T> {
         checkpoint: &mut UploadCheckpoint,
     ) -> Result<u64> {
         check_path(path)?;
-        if checkpoint.path.is_empty() && checkpoint.offset == 0 {
-            checkpoint.path = path.to_vec();
-        } else if checkpoint.path != path {
-            return Err(Error::CheckpointMismatch);
-        }
+        bind_checkpoint(&mut checkpoint.path, checkpoint.offset, path)?;
         if options.fsync {
-            self.need(Extension::FSYNC)?;
+            // The handle is assigned by the open, after this preflight.
+            self.session
+                .check_extension(&Request::Fsync { handle: b"" })?;
         }
         self.settle().await?;
         let result = self.upload_inner(path, source, options, checkpoint).await;
-        // After a wrong size, what was acknowledged cannot be relied on.
-        if let Err(Error::Changed(_) | Error::SizeMismatch { .. }) = result {
+        if result.as_ref().is_err_and(Error::invalidates_checkpoint) {
             *checkpoint = UploadCheckpoint::default();
         }
         self.finish(result).await
@@ -1106,7 +1078,7 @@ impl<T: Transport> Client<T> {
                 .fstat_if_possible(&handle, path)
                 .await?
                 .size
-                .ok_or(Error::Unsupported("stating the size of an open file"))?;
+                .ok_or(Error::Unsupported(Capability::OpenFileSize))?;
             if size < checkpoint.offset {
                 return Err(Error::Changed(
                     "it is shorter than the checkpoint".to_owned(),
@@ -1203,10 +1175,15 @@ impl<T: Transport> Client<T> {
     ) -> Result<u64> {
         check_path(path)?;
         if !options.exclusive {
-            self.need(Extension::POSIX_RENAME)?;
+            self.session.check_extension(&Request::PosixRename {
+                from: b"",
+                to: path,
+            })?;
         }
         if options.fsync {
-            self.need(Extension::FSYNC)?;
+            // The handle is assigned by the open, after this preflight.
+            self.session
+                .check_extension(&Request::Fsync { handle: b"" })?;
         }
         let temporary = temporary_name(path, self.entropy.as_ref())?;
         self.settle().await?;
@@ -1318,6 +1295,15 @@ fn advance(offset: u64, by: u64) -> Result<u64> {
     offset
         .checked_add(by)
         .ok_or(Error::LimitExceeded("a file offset beyond 64 bits"))
+}
+
+fn bind_checkpoint(bound: &mut Vec<u8>, offset: u64, path: &[u8]) -> Result<()> {
+    if bound.is_empty() && offset == 0 {
+        *bound = path.to_vec();
+    } else if bound != path {
+        return Err(Error::CheckpointMismatch);
+    }
+    Ok(())
 }
 
 fn show(path: &[u8]) -> String {

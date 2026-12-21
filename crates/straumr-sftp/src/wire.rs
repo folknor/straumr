@@ -5,6 +5,7 @@
 //! see `NOTICE`. Validation here is strict: a message must be exactly as long
 //! as its fields, because bytes left over mean the two sides disagree.
 
+pub use crate::error::Capability;
 use crate::error::{Error, Result, sanitize_line};
 
 /// The protocol version this crate speaks.
@@ -82,44 +83,38 @@ pub mod status {
     pub const OP_UNSUPPORTED: u32 = 8;
 }
 
-/// The names of the extensions this crate uses.
-pub mod extension {
-    /// Rename that replaces the target.
-    pub const POSIX_RENAME: &[u8] = super::Extension::POSIX_RENAME.name.as_bytes();
-    /// Flush an open file to storage.
-    pub const FSYNC: &[u8] = super::Extension::FSYNC.name.as_bytes();
-    /// Space and inode counts of a file system.
-    pub const STATVFS: &[u8] = super::Extension::STATVFS.name.as_bytes();
-    /// Create a hard link.
-    pub const HARDLINK: &[u8] = super::Extension::HARDLINK.name.as_bytes();
-    /// The server's size limits.
-    pub const LIMITS: &[u8] = super::Extension::LIMITS.name.as_bytes();
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Extension {
-    pub(crate) name: &'static str,
-    pub(crate) version: &'static [u8],
+/// An SFTP extension and the advertisement version this crate supports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Extension {
+    /// Name sent on the wire.
+    pub name: &'static str,
+    /// Version expected in the server's advertisement.
+    pub version: &'static [u8],
 }
 
 impl Extension {
-    pub(crate) const POSIX_RENAME: Self = Self {
+    /// Rename that replaces the target.
+    pub const POSIX_RENAME: Self = Self {
         name: "posix-rename@openssh.com",
         version: b"1",
     };
-    pub(crate) const FSYNC: Self = Self {
+    /// Flush an open file to storage.
+    pub const FSYNC: Self = Self {
         name: "fsync@openssh.com",
         version: b"1",
     };
-    pub(crate) const STATVFS: Self = Self {
+    /// Space and inode counts of a file system.
+    pub const STATVFS: Self = Self {
         name: "statvfs@openssh.com",
         version: b"2",
     };
-    pub(crate) const HARDLINK: Self = Self {
+    /// Create a hard link.
+    pub const HARDLINK: Self = Self {
         name: "hardlink@openssh.com",
         version: b"1",
     };
-    pub(crate) const LIMITS: Self = Self {
+    /// The server's size limits.
+    pub const LIMITS: Self = Self {
         name: "limits@openssh.com",
         version: b"1",
     };
@@ -333,29 +328,41 @@ pub enum Request<'a> {
         target: &'a [u8],
         link: &'a [u8],
     },
-    /// [`extension::POSIX_RENAME`].
+    /// [`Extension::POSIX_RENAME`].
     PosixRename {
         from: &'a [u8],
         to: &'a [u8],
     },
-    /// [`extension::FSYNC`].
+    /// [`Extension::FSYNC`].
     Fsync {
         handle: &'a [u8],
     },
-    /// [`extension::STATVFS`].
+    /// [`Extension::STATVFS`].
     StatVfs {
         path: &'a [u8],
     },
-    /// [`extension::HARDLINK`].
+    /// [`Extension::HARDLINK`].
     HardLink {
         from: &'a [u8],
         to: &'a [u8],
     },
-    /// [`extension::LIMITS`].
+    /// [`Extension::LIMITS`].
     Limits,
 }
 
 impl Request<'_> {
+    /// The extension the server must advertise before this request is queued.
+    pub fn extension(&self) -> Option<Extension> {
+        match self {
+            Self::PosixRename { .. } => Some(Extension::POSIX_RENAME),
+            Self::HardLink { .. } => Some(Extension::HARDLINK),
+            Self::Fsync { .. } => Some(Extension::FSYNC),
+            Self::StatVfs { .. } => Some(Extension::STATVFS),
+            Self::Limits => Some(Extension::LIMITS),
+            _ => None,
+        }
+    }
+
     /// Append this request, tagged with `id` and with its length prefix.
     ///
     /// On an error `out` is as it was before.
@@ -376,6 +383,11 @@ impl Request<'_> {
 
     fn encode_body(&self, id: u32, out: &mut Vec<u8>) -> Result<()> {
         use Request as R;
+        if let Some(extension) = self.extension() {
+            out.push(kind::EXTENDED);
+            put_u32(out, id);
+            put_bytes(out, extension.name.as_bytes())?;
+        }
         let mut head = |kind: u8| {
             out.push(kind);
             put_u32(out, id);
@@ -474,31 +486,16 @@ impl Request<'_> {
                 put_path(out, link)
             }
             R::PosixRename { from, to } => {
-                head(kind::EXTENDED);
-                put_bytes(out, extension::POSIX_RENAME)?;
                 put_path(out, from)?;
                 put_path(out, to)
             }
             R::HardLink { from, to } => {
-                head(kind::EXTENDED);
-                put_bytes(out, extension::HARDLINK)?;
                 put_path(out, from)?;
                 put_path(out, to)
             }
-            R::Fsync { handle } => {
-                head(kind::EXTENDED);
-                put_bytes(out, extension::FSYNC)?;
-                put_bytes(out, handle)
-            }
-            R::StatVfs { path } => {
-                head(kind::EXTENDED);
-                put_bytes(out, extension::STATVFS)?;
-                put_path(out, path)
-            }
-            R::Limits => {
-                head(kind::EXTENDED);
-                put_bytes(out, extension::LIMITS)
-            }
+            R::Fsync { handle } => put_bytes(out, handle),
+            R::StatVfs { path } => put_path(out, path),
+            R::Limits => Ok(()),
         }
     }
 }
