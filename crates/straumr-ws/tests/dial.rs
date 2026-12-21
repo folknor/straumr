@@ -160,7 +160,9 @@ fn through(proxy: SocketAddr, origin: TlsPolicy) -> Dialer {
 fn request() -> ClientHandshake {
     ClientHandshake::new()
         .with_protocols(&["jmap"])
+        .unwrap()
         .with_header("authorization", b"Bearer t0k3n")
+        .unwrap()
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -367,13 +369,7 @@ fn test_untrusted_certificates_are_refused() {
     ] {
         let dialer = Dialer::new().with_tls(policy);
         fails(url, &request(), &dialer, |e| {
-            let untrusted = matches!(
-                e,
-                DialError::Tls {
-                    certificate: true,
-                    ..
-                }
-            );
+            let untrusted = matches!(e, DialError::Certificate(_));
             assert!(untrusted, "{url} {e:?}");
         });
     }
@@ -400,13 +396,7 @@ fn test_system_trust_refuses_a_private_server() {
     let dialer = Dialer::new().with_tls(TlsPolicy::with_system_trust(trust));
     let url = format!("wss://localhost:{}/", addr.port());
     fails(&url, &request(), &dialer, |e| {
-        let untrusted = matches!(
-            e,
-            DialError::Tls {
-                certificate: true,
-                ..
-            }
-        );
+        let untrusted = matches!(e, DialError::Certificate(_));
         assert!(untrusted, "{e:?}");
     });
 }
@@ -517,14 +507,20 @@ fn test_invalid_requests_dial_nothing() {
     let dialer = Dialer::new().with_connector(Arc::new(wrong));
     let good = "ws://a.example/";
     let plain = ClientHandshake::new();
+    assert!(plain.clone().with_header("host", b"b.example").is_err());
+    assert!(plain.clone().with_header("x", b"a\r\nb: c").is_err());
+    assert!(plain.clone().with_protocols(&["a b"]).is_err());
     for (url, request) in [
         ("http://a.example/", plain.clone()),
         ("ws://u:p@a.example/", plain.clone()),
         ("ws://xn--a/", plain.clone()),
-        (good, plain.clone().with_header("host", b"b.example")),
-        (good, plain.clone().with_header("x", b"a\r\nb: c")),
-        (good, plain.clone().with_header("Proxy-Authorization", b"x")),
-        (good, plain.with_protocols(&["a b"])),
+        (
+            good,
+            plain
+                .clone()
+                .with_header("Proxy-Authorization", b"x")
+                .unwrap(),
+        ),
     ] {
         fails(url, &request, &dialer, |e| {
             if url == good {

@@ -13,11 +13,119 @@
 //!
 //! The purpose of masking is that a peer cannot predict the keys of frames
 //! it has not seen; it is not encryption.
-use std::{sync::Arc, vec::Vec};
+use std::{fmt, sync::Arc, vec::Vec};
 
 use straumr_tls::hash::{Digest, Sha1};
 
 use crate::WsError;
+
+/// The GUID RFC 6455 section 1.3 appends to the client's key.
+const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// A `Sec-WebSocket-Accept` value: base64 of
+/// `SHA-1(key || "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")`, always 28 ASCII
+/// characters.
+///
+/// # Examples
+///
+/// ```
+/// let accept = straumr_ws::accept_key(b"dGhlIHNhbXBsZSBub25jZQ==");
+/// assert_eq!(accept.as_str(), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="); // RFC 6455 section 1.3
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AcceptKey([u8; 28]);
+
+impl AcceptKey {
+    /// The value as text.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert_eq!(straumr_ws::accept_key(b"x").as_str().len(), 28);
+    /// ```
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.0).unwrap_or("")
+    }
+
+    /// The value as bytes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert_eq!(straumr_ws::accept_key(b"x").as_bytes().len(), 28);
+    /// ```
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for AcceptKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("AcceptKey").field(&self.as_str()).finish()
+    }
+}
+
+impl fmt::Display for AcceptKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Computes the `Sec-WebSocket-Accept` value for a client's
+/// `Sec-WebSocket-Key`. Validation of the key is
+/// [`ServerHandshake`]'s job; this is the bare computation.
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(
+///     straumr_ws::accept_key(b"dGhlIHNhbXBsZSBub25jZQ==").as_str(),
+///     "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+/// );
+/// ```
+#[must_use]
+pub fn accept_key(key: &[u8]) -> AcceptKey {
+    let mut h = Sha1::new();
+    h.update(key);
+    h.update(GUID);
+    let digest = h.finalize();
+    AcceptKey(encode_base64(&digest))
+}
+
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub(crate) fn is_opening_key(key: &[u8]) -> bool {
+    // A 16-byte nonce uses 21 full sextets and two bits in the last
+    // sextet. Its four unused bits must be zero before the two pads.
+    let [prefix @ .., tail, b'=', b'='] = key else {
+        return false;
+    };
+    prefix.len() == 21
+        && prefix.iter().all(|byte| BASE64_ALPHABET.contains(byte))
+        && matches!(tail, b'A' | b'Q' | b'g' | b'w')
+}
+
+pub(crate) fn encode_base64<const N: usize>(input: &[u8]) -> [u8; N] {
+    assert_eq!(N, input.len().div_ceil(3) * 4);
+    let mut output = [b'='; N];
+    for (bytes, encoded) in input.chunks(3).zip(output.as_chunks_mut::<4>().0) {
+        let a = bytes[0];
+        let b = bytes.get(1).copied().unwrap_or(0);
+        let c = bytes.get(2).copied().unwrap_or(0);
+        encoded[0] = BASE64_ALPHABET[usize::from(a >> 2)];
+        encoded[1] = BASE64_ALPHABET[usize::from((a & 3) << 4 | b >> 4)];
+        if bytes.len() >= 2 {
+            encoded[2] = BASE64_ALPHABET[usize::from((b & 15) << 2 | c >> 6)];
+        }
+        if bytes.len() == 3 {
+            encoded[3] = BASE64_ALPHABET[usize::from(c & 63)];
+        }
+    }
+    output
+}
 
 pub(crate) type Entropy = dyn Fn(&mut [u8]) -> Result<(), WsError> + Send + Sync;
 

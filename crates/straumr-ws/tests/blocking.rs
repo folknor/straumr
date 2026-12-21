@@ -40,7 +40,8 @@ fn test_blocking_echo_round_trip_and_close() {
     let stream = TcpStream::connect(&addr).unwrap();
     let hs = ClientHandshake::try_new()
         .unwrap()
-        .with_origin(&format!("http://{addr}"));
+        .with_origin(&format!("http://{addr}"))
+        .unwrap();
     let (mut ws, protocol) = blocking::connect_with(stream, &addr, "/echo", &hs).unwrap();
     assert_eq!(protocol, None);
     ws.send_text("hello").unwrap();
@@ -82,7 +83,8 @@ fn test_blocking_foreign_origin_refused_403() {
     let stream = TcpStream::connect(&addr).unwrap();
     let hs = ClientHandshake::try_new()
         .unwrap()
-        .with_origin("https://evil.example");
+        .with_origin("https://evil.example")
+        .unwrap();
     let e = blocking::connect_with(stream, &addr, "/", &hs).unwrap_err();
     assert!(
         matches!(e, Error::Refused(ref reply) if reply.status() == 403),
@@ -110,7 +112,9 @@ fn test_blocking_policy_selects_protocol() {
     let hs = ClientHandshake::try_new()
         .unwrap()
         .with_protocols(&["rpc.v1", "rpc.v2"])
-        .with_header("authorization", b"Bearer t");
+        .unwrap()
+        .with_header("authorization", b"Bearer t")
+        .unwrap();
     let (_ws, protocol) = blocking::connect_with(stream, &addr, "/rpc?x=1", &hs).unwrap();
     assert_eq!(protocol.as_deref(), Some("rpc.v2"));
     assert_eq!(server.join().unwrap(), "/rpc?x=1");

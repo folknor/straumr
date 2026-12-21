@@ -6,13 +6,67 @@ use crate::{
     head::is_visible,
 };
 
+/// Transport used by a WebSocket endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Transport {
+    /// Plain HTTP.
+    Plain,
+    /// HTTP over TLS.
+    Tls,
+}
+
+impl Transport {
+    pub(crate) const fn default_port(self) -> u16 {
+        match self {
+            Self::Plain => 80,
+            Self::Tls => 443,
+        }
+    }
+}
+
+/// What the server knows about its public endpoint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Endpoint {
+    /// Pin the same-origin check to the public transport.
+    Known(Transport),
+    /// The external scheme is unknown. Compare authorities only.
+    #[default]
+    BehindProxy,
+}
+
+/// A WebSocket URL scheme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Scheme {
+    /// `ws://`
+    Ws,
+    /// `wss://`
+    Wss,
+}
+
+impl Scheme {
+    /// The transport required by the scheme.
+    #[must_use]
+    pub const fn transport(self) -> Transport {
+        match self {
+            Self::Ws => Transport::Plain,
+            Self::Wss => Transport::Tls,
+        }
+    }
+
+    /// Port to use in the absence of an explicit port.
+    #[must_use]
+    pub const fn default_port(self) -> u16 {
+        self.transport().default_port()
+    }
+}
+
 /// A parsed WebSocket URL: where to connect, whether to use TLS, and what
 /// the opening request says.
 ///
 /// The `dial` feature opens the connection from the URL itself. To bring a
 /// stream of your own, open it to [`host`](Self::host) and
-/// [`port`](Self::port), wrap it in TLS when [`is_secure`](Self::is_secure)
-/// says so, and pass [`authority`](Self::authority) and
+/// [`port`](Self::port), wrap it in TLS when [`scheme`](Self::scheme)
+/// is [`Scheme::Wss`], and pass [`authority`](Self::authority) and
 /// [`target`](Self::target) to `connect`.
 ///
 /// # Examples
@@ -21,7 +75,7 @@ use crate::{
 /// use straumr_ws::WsUrl;
 ///
 /// let url = WsUrl::parse("wss://mail.example/jmap/ws?v=1")?;
-/// assert!(url.is_secure());
+/// assert_eq!(url.scheme(), straumr_ws::Scheme::Wss);
 /// assert_eq!((url.host(), url.port()), ("mail.example", 443));
 /// assert_eq!((url.authority(), url.target()), ("mail.example", "/jmap/ws?v=1"));
 ///
@@ -32,7 +86,7 @@ use crate::{
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct WsUrl {
-    secure: bool,
+    scheme: Scheme,
     host: String,
     port: u16,
     authority: String,
@@ -69,23 +123,21 @@ impl WsUrl {
     /// assert_eq!(WsUrl::parse("http://a/"), Err(UrlError::InvalidScheme));
     /// ```
     pub fn parse(url: &str) -> Result<Self, UrlError> {
-        if let Some((scheme, _)) = url.split_once("://")
-            && crate::grammar::is_token(scheme.as_bytes())
-            && !scheme.eq_ignore_ascii_case("ws")
-            && !scheme.eq_ignore_ascii_case("wss")
-        {
+        let (name, rest) = url.split_once("://").ok_or(UrlError::InvalidUrl)?;
+        let scheme = if name.eq_ignore_ascii_case("wss") {
+            Scheme::Wss
+        } else if name.eq_ignore_ascii_case("ws") {
+            Scheme::Ws
+        } else if crate::grammar::is_token(name.as_bytes()) {
             return Err(UrlError::InvalidScheme);
-        }
-        Self::read(url).ok_or(UrlError::InvalidUrl)
+        } else {
+            return Err(UrlError::InvalidUrl);
+        };
+        Self::read(scheme, rest).ok_or(UrlError::InvalidUrl)
     }
 
-    fn read(url: &str) -> Option<Self> {
-        if !is_visible(url.as_bytes()) || url.contains('#') {
-            return None;
-        }
-        let (scheme, rest) = url.split_once("://")?;
-        let secure = scheme.eq_ignore_ascii_case("wss");
-        if !secure && !scheme.eq_ignore_ascii_case("ws") {
+    fn read(scheme: Scheme, rest: &str) -> Option<Self> {
+        if !is_visible(rest.as_bytes()) || rest.contains('#') {
             return None;
         }
         let (authority, target) =
@@ -99,7 +151,7 @@ impl WsUrl {
             return None;
         }
         let parsed = HostPort::parse(authority.as_bytes())?;
-        let default = if secure { 443 } else { 80 };
+        let default = scheme.default_port();
         // budget: caller: parts of the URL the caller passes
         let port = parsed.port.unwrap_or(default);
         let (host, name) = match parsed.host {
@@ -111,7 +163,7 @@ impl WsUrl {
             Host::V6(a) => (a.to_string(), format!("[{a}]")),
         };
         Some(Self {
-            secure,
+            scheme,
             host,
             port,
             // RFC 6455 section 4.1: the port only when it is not the default.
@@ -128,14 +180,14 @@ impl WsUrl {
         })
     }
 
-    /// Whether the scheme is `wss`.
+    /// The WebSocket scheme.
     ///
     /// # Examples
     ///
     /// See [`WsUrl`].
     #[must_use]
-    pub fn is_secure(&self) -> bool {
-        self.secure
+    pub fn scheme(&self) -> Scheme {
+        self.scheme
     }
 
     /// The host to connect to and to verify a certificate against, an IPv6
@@ -221,7 +273,13 @@ mod tests {
         ] {
             let u = WsUrl::parse(url).unwrap();
             assert_eq!(
-                (u.is_secure(), u.host(), u.port(), u.authority(), u.target()),
+                (
+                    u.scheme() == Scheme::Wss,
+                    u.host(),
+                    u.port(),
+                    u.authority(),
+                    u.target()
+                ),
                 (secure, host, port, authority, target),
                 "{url}"
             );

@@ -1,6 +1,5 @@
-//! A strict, bounded reader for the one HTTP/1.1 head each side of the
-//! opening handshake sees: the client's request head and the server's
-//! response head. It exists so the handshake works over raw bytes when no
+//! A strict, bounded reader for a WebSocket request or the sequence of
+//! HTTP/1.1 response heads. It exists so the handshake works over raw bytes when no
 //! HTTP layer is in front; with one, use the `(name, value)`
 //! entry points instead and this module is not involved.
 //!
@@ -12,14 +11,112 @@
 //! handshake request has none, and a refused response's body is not read.
 
 use crate::{
+    HeadReadError,
     error::{RequestRefusal, ResponseRejected},
     grammar::{is_field_value, is_token},
 };
 
 /// The largest head accepted, request line and fields together.
 pub(crate) const MAX_HEAD: usize = 16 * 1024;
-/// Bytes read at a time during the opening handshake.
-pub(crate) const HEAD_CHUNK: usize = 4096;
+
+/// A resumable reader for the raw handshake head, for a server or a client
+/// reading from a socket in pieces.
+///
+/// [`crate::ServerHandshake::from_head`] and [`crate::ClientHandshake::verify_head`] scan
+/// the whole buffer on every call, so a peer that sends its head one byte
+/// per read makes them do quadratic work (up to about 134 million byte
+/// visits for a 16 KiB head; the class of CVE-2023-43669). A `HeadReader`
+/// remembers how far it scanned: pass it the same buffer each time, grown
+/// at the end, and the total work is linear in the head however it is cut.
+/// The rules are those of `from_head` and `verify_head`.
+///
+/// After it returns a head or an error, call [`reset`](Self::reset) before
+/// reading another head.
+///
+/// # Examples
+///
+/// ```
+/// use straumr_ws::HeadReader;
+///
+/// let request = b"GET /chat HTTP/1.1\r\nHost: a.example\r\nUpgrade: websocket\r\n\
+///     Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+///     Sec-WebSocket-Version: 13\r\n\r\n";
+/// let mut reader = HeadReader::new();
+/// let mut buffer = Vec::new();
+/// let mut done = None;
+/// for &byte in request.iter() {
+///     buffer.push(byte); // one byte per read, the worst case
+///     if let Some(found) = reader.server(&buffer)? {
+///         done = Some(found);
+///     }
+/// }
+/// let (handshake, len) = done.expect("complete");
+/// assert_eq!((handshake.target(), len), ("/chat", request.len()));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HeadReader<E> {
+    pub(crate) scan: Scan,
+    pub(crate) interim: usize,
+    last_len: usize,
+    failed: Option<HeadReadError<E>>,
+}
+
+impl<E> Default for HeadReader<E> {
+    fn default() -> Self {
+        Self {
+            scan: Scan::default(),
+            interim: 0,
+            last_len: 0,
+            failed: None,
+        }
+    }
+}
+
+impl<E> HeadReader<E> {
+    /// A reader at the start of a head. The first call to [`HeadReader::server`]
+    /// or [`HeadReader::client`] determines the reader's error type.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn read<T>(
+        &mut self,
+        len: usize,
+        parse: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, HeadReadError<E>>
+    where
+        E: Copy,
+    {
+        if let Some(error) = self.failed {
+            return Err(error);
+        }
+        let result = if len < self.last_len {
+            Err(HeadReadError::BufferShrank)
+        } else {
+            self.last_len = len;
+            parse(self).map_err(HeadReadError::Rejected)
+        };
+        self.failed = result.as_ref().err().copied();
+        result
+    }
+
+    /// Starts over, for the next head.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut reader = straumr_ws::HeadReader::new();
+    /// assert_eq!(reader.server(b"GET / HTTP/1.1\r\n")?, None);
+    /// reader.reset();
+    /// assert_eq!(reader, straumr_ws::HeadReader::new());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
 
 /// A complete head: the first line and the field lines, both without their
 /// line endings, and the length of the head in bytes.
@@ -32,7 +129,7 @@ pub(crate) struct Head<'a> {
 
 impl<'a> Head<'a> {
     /// The fields as `(name, value)` pairs, values trimmed of surrounding
-    /// spaces and tabs. Every line was validated by [`split`].
+    /// spaces and tabs. Every line was validated by [`split_resume`].
     pub(crate) fn fields(&self) -> impl Iterator<Item = (&'a str, &'a [u8])> + use<'a> {
         lines(self.fields).filter_map(field)
     }
@@ -64,14 +161,7 @@ impl From<HeadError> for ResponseRejected {
 
 pub(crate) use straumr_http_core::UpgradeHeadScan as Scan;
 
-/// Splits the head off the front of `bytes`: `Ok(None)` until the blank
-/// line that ends it has arrived. One-shot: every call scans from the
-/// start. [`split_resume`] is the resumable form.
-pub(crate) fn split(bytes: &[u8]) -> Result<Option<Head<'_>>, HeadError> {
-    split_resume(&mut Scan::default(), bytes)
-}
-
-/// As [`split`], continuing from `state`: `bytes` must be the buffer an
+/// Continues scanning from `state`: `bytes` must be the buffer an
 /// earlier call saw, grown at the end. Only the new bytes are scanned for
 /// line endings, so the total work over all calls is linear in the head,
 /// however it was cut (the slow-head CPU amplification of CVE-2023-43669
@@ -116,7 +206,7 @@ pub(crate) fn split_with_limit<'a>(
 
 /// The lines of a CRLF-terminated block, without their endings.
 fn lines(block: &[u8]) -> impl Iterator<Item = &[u8]> {
-    // Every LF follows a CR (checked by `split`); the piece after the last
+    // Every LF follows a CR (checked by `split_resume`); the piece after the last
     // LF is empty and has no CR, so it drops out.
     block
         .split(|&b| b == b'\n')
@@ -155,37 +245,6 @@ pub(crate) fn status_line(line: &[u8]) -> Option<u16> {
     Some(code.iter().fold(0u16, |n, d| n * 10 + u16::from(d - b'0')))
 }
 
-#[cfg(any(feature = "dial", feature = "tokio"))]
-pub(crate) async fn send<S>(
-    stream: &mut S,
-    mut bytes: &[u8],
-    mut write: impl FnMut(
-        &mut S,
-        &mut core::task::Context<'_>,
-        &[u8],
-    ) -> core::task::Poll<std::io::Result<usize>>,
-    mut flush: impl FnMut(&mut S, &mut core::task::Context<'_>) -> core::task::Poll<std::io::Result<()>>,
-) -> std::io::Result<()> {
-    use core::{
-        future::poll_fn,
-        task::{Poll, ready},
-    };
-    use std::io::ErrorKind;
-
-    poll_fn(|cx| {
-        while !bytes.is_empty() {
-            match ready!(write(stream, cx, bytes)) {
-                Ok(0) => return Poll::Ready(Err(ErrorKind::WriteZero.into())),
-                Ok(n) => bytes = bytes.get(n..).unwrap_or_default(),
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => return Poll::Ready(Err(error)),
-            }
-        }
-        flush(stream, cx)
-    })
-    .await
-}
-
 /// One or more visible ASCII characters (no space, no control).
 pub(crate) fn is_visible(s: &[u8]) -> bool {
     !s.is_empty() && s.iter().all(u8::is_ascii_graphic)
@@ -204,16 +263,41 @@ pub(crate) fn is_visible(s: &[u8]) -> bool {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Refusal {
     status: u16,
-    /// A head that was read without error.
-    head: Vec<u8>,
+    // Error is also carried by established connections. Only a refusal
+    // should pay for the header index.
+    headers: Box<RefusalHeaders>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RefusalHeaders {
+    names: String,
+    values: Vec<u8>,
+    fields: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>,
 }
 
 impl Refusal {
-    pub(crate) fn new(status: u16, bytes: &[u8], start: usize, end: usize) -> Self {
-        // budget: max_head: the final head passed the cumulative head limit.
+    pub(crate) fn new<'a>(
+        status: u16,
+        headers: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+    ) -> Self {
+        let mut names = String::new();
+        let mut values = Vec::new();
+        let mut fields = Vec::new();
+        // budget: max_head: final head only, or fields supplied by the caller's HTTP layer.
+        for (name, value) in headers {
+            let start_name = names.len();
+            let start_value = values.len();
+            names.push_str(name);
+            values.extend_from_slice(value);
+            fields.push((start_name..names.len(), start_value..values.len()));
+        }
         Self {
             status,
-            head: bytes.get(start..end).unwrap_or_default().to_vec(),
+            headers: Box::new(RefusalHeaders {
+                names,
+                values,
+                fields,
+            }),
         }
     }
 
@@ -233,8 +317,11 @@ impl Refusal {
     ///
     /// See [`Refusal`].
     pub fn headers(&self) -> impl Iterator<Item = (&str, &[u8])> {
-        let head = split(&self.head).ok().flatten();
-        head.into_iter().flat_map(|h| h.fields())
+        let headers = &self.headers;
+        headers
+            .fields
+            .iter()
+            .map(|(name, value)| (&headers.names[name.clone()], &headers.values[value.clone()]))
     }
 
     /// The first field called `name`, in any case.
@@ -264,6 +351,10 @@ impl core::fmt::Debug for Refusal {
 
 #[cfg(test)]
 mod tests {
+    fn split(bytes: &[u8]) -> Result<Option<Head<'_>>, HeadError> {
+        split_resume(&mut Scan::default(), bytes)
+    }
+
     use std::vec::Vec;
 
     use super::*;

@@ -105,14 +105,14 @@ use ::tokio::{
 };
 
 use crate::{
+    AcceptPolicy, ClientHandshake, ServerHandshake,
     close::CloseCode,
     conn::{Connection, Polled},
     ending::{Attempts, Driver, ReadFeedback, Request, Step},
     error::{Error, WsError},
-    handshake::{ClientHandshake, HeadReader, ServerHandshake},
     keepalive::Millis,
     message::{Message, Received},
-    policy::{AcceptPolicy, Acceptor},
+    opening::{self, OpeningIo},
     prepared::PreparedMessage,
 };
 
@@ -638,30 +638,27 @@ impl Item<'_> {
 // ---------------------------------------------------------------------------
 // Opening
 
-async fn read_some<S: AsyncRead + Unpin>(stream: &mut S, into: &mut Vec<u8>) -> io::Result<()> {
-    poll_fn(|cx| {
-        let mut chunk = [const { MaybeUninit::<u8>::uninit() }; crate::head::HEAD_CHUNK];
-        let mut buf = ReadBuf::uninit(&mut chunk);
-        ready!(Pin::new(&mut *stream).poll_read(cx, &mut buf))?;
-        if buf.filled().is_empty() {
-            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-        }
-        // budget: max_head: the callers stop at `MAX_HEAD`
-        // (`HeadTooLarge`), so this holds at most that plus one read.
-        into.extend_from_slice(buf.filled());
-        Poll::Ready(Ok(()))
-    })
-    .await
-}
+struct TokioIo<'a, S>(&'a mut S);
 
-async fn write_all<S: AsyncWrite + Unpin>(stream: &mut S, bytes: &[u8]) -> io::Result<()> {
-    crate::head::send(
-        stream,
-        bytes,
-        |stream, cx, bytes| Pin::new(stream).poll_write(cx, bytes),
-        |stream, cx| Pin::new(stream).poll_flush(cx),
-    )
-    .await
+impl<S: AsyncRead + AsyncWrite + Unpin> OpeningIo for TokioIo<'_, S> {
+    async fn read(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
+        poll_fn(|cx| {
+            let mut buf = ReadBuf::new(chunk);
+            ready!(Pin::new(&mut *self.0).poll_read(cx, &mut buf))?;
+            Poll::Ready(Ok(buf.filled().len()))
+        })
+        .await
+    }
+
+    async fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+        opening::send(
+            self.0,
+            bytes,
+            |stream, cx, bytes| Pin::new(stream).poll_write(cx, bytes),
+            |stream, cx| Pin::new(stream).poll_flush(cx),
+        )
+        .await
+    }
 }
 
 /// Accepts a WebSocket on `stream` with the default policy
@@ -702,8 +699,8 @@ where
 /// let (client, server) = tokio::io::duplex(1024);
 /// let policy = AcceptPolicy::new().with_protocols(&["jmap"])?;
 /// let offer = ClientHandshake::try_new()?
-///     .with_protocols(&["jmap"])
-///     .with_header("authorization", b"Bearer t");
+///     .with_protocols(&["jmap"])?
+///     .with_header("authorization", b"Bearer t")?;
 /// let (accepted, connected) = tokio::join!(
 ///     ws::accept_with(server, &policy),
 ///     ws::connect_with(client, "a.example", "/ws", &offer),
@@ -720,28 +717,9 @@ pub async fn accept_with<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut acceptor = Acceptor::with_policy(policy.clone());
-    let mut buf = Vec::new();
-    loop {
-        read_some(&mut stream, &mut buf).await?;
-        match acceptor.reply(&buf) {
-            Ok(None) => {}
-            Ok(Some(accepted)) => {
-                write_all(&mut stream, &accepted.response).await?;
-                let ws = WebSocket::from_upgraded(stream, &[], accepted.connection);
-                return Ok((ws, accepted.handshake));
-            }
-            Err((refused, response)) => {
-                // Best effort: the refusal is the error that matters.
-                if let Err(error) = write_all(&mut stream, &response).await {
-                    straumr_diagnostics::report!(
-                        straumr_diagnostics::Event::WsRefusalWriteFailed { kind: error.kind() }
-                    );
-                }
-                return Err(Error::Request(refused));
-            }
-        }
-    }
+    let accepted = opening::accept(&mut TokioIo(&mut stream), policy).await?;
+    let ws = WebSocket::from_upgraded(stream, &[], accepted.connection);
+    Ok((ws, accepted.handshake))
 }
 
 /// Opens a WebSocket over `stream` as a client: writes the request for `path`
@@ -784,24 +762,10 @@ pub async fn connect_with<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut buf = Vec::new();
-    handshake.write_request(host, path, &mut buf)?;
-    write_all(&mut stream, &buf).await?;
-    buf.clear();
-    let mut reader = HeadReader::new();
-    loop {
-        read_some(&mut stream, &mut buf).await?;
-        if let Some((verified, len)) = reader.upgrade(handshake, &buf)? {
-            // budget: max_head: a protocol this client offered
-            let protocol = verified.protocol.map(String::from);
-            let connection = handshake.connection()?;
-            let leftover = buf.get(len..).unwrap_or(&[]);
-            return Ok((
-                WebSocket::from_upgraded(stream, leftover, connection),
-                protocol,
-            ));
-        }
-    }
+    let (opened, connection) =
+        opening::connect(&mut TokioIo(&mut stream), host, path, handshake).await?;
+    let ws = WebSocket::from_upgraded(stream, &opened.leftover, connection);
+    Ok((ws, opened.protocol))
 }
 
 /// Accepts an upgrade within one absolute deadline, including the reply.

@@ -119,10 +119,11 @@ impl AsyncWrite for Stream {
 
 /// What a connection ended with.
 type End = Option<WsError>;
+type Frames = Vec<(Opcode, Vec<u8>)>;
 
 /// The engine alone: every message, the end, and what it wrote but for Pongs,
 /// of which the drivers may drop all but the latest.
-fn reference(input: &[u8]) -> (Vec<Message>, End, Vec<(Opcode, Vec<u8>)>) {
+fn reference(input: &[u8]) -> (Vec<Message>, End, Frames) {
     let mut conn = Connection::server();
     conn.feed_all(input);
     conn.feed_eof();
@@ -140,7 +141,7 @@ fn reference(input: &[u8]) -> (Vec<Message>, End, Vec<(Opcode, Vec<u8>)>) {
     (messages, end, frames(&output))
 }
 
-fn frames(mut bytes: &[u8]) -> Vec<(Opcode, Vec<u8>)> {
+fn frames(mut bytes: &[u8]) -> Frames {
     let mut all = Vec::new();
     while !bytes.is_empty() {
         let (h, n) = FrameHeader::decode(bytes).unwrap().expect("whole frames");

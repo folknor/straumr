@@ -13,8 +13,8 @@ use std::{
 
 use straumr_ws::{
     AcceptPolicy, ClientHandshake, CloseCode, Connection, Event, HeadReadError, HeadReader,
-    Keepalive, Limits, Millis, OriginPolicy, PreparedMessage, RequestRefusal, ServerHandshake, State, WsError,
-    WsUrl, frame::FrameHeader,
+    Keepalive, Limits, Millis, OriginPolicy, PreparedMessage, RequestRefusal, ServerHandshake,
+    State, WsError, WsUrl, frame::FrameHeader,
 };
 
 /// Every header that decodes encodes to the same bytes, and every prefix of it
@@ -249,15 +249,18 @@ fn server_head(data: &[u8]) {
 }
 
 fn client_head(data: &[u8]) {
-    let client = ClientHandshake::with_nonce(*b"the sample nonce").with_protocols(&["chat", "v2"]);
-    let one_shot = client.verify_head(data);
-    assert_eq!(
-        one_shot.map_err(HeadReadError::Rejected),
-        HeadReader::new().client(&client, data)
-    );
-    if let Ok(Some((verified, len))) = one_shot {
-        assert!(verified.protocol.is_none_or(|p| p == "chat" || p == "v2"));
-        let text = String::from_utf8_lossy(&data[..len]);
+    let client = ClientHandshake::with_nonce(*b"the sample nonce")
+        .with_protocols(&["chat", "v2"])
+        .unwrap();
+    let one_shot = client.verify_head(data).map_err(HeadReadError::Rejected);
+    assert_eq!(one_shot, HeadReader::new().client(&client, data));
+    if let Ok(Some((straumr_ws::OpeningResponse::Opened { protocol }, len))) = one_shot {
+        assert!(protocol.is_none_or(|p| p == "chat" || p == "v2"));
+        let start = data[..len - 4]
+            .windows(4)
+            .rposition(|w| w == b"\r\n\r\n")
+            .map_or(0, |i| i + 4);
+        let text = String::from_utf8_lossy(&data[start..len]);
         assert!(text.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
         assert!(
             !text
@@ -313,7 +316,11 @@ fn url(data: &[u8]) {
     let Ok(u) = WsUrl::parse(&String::from_utf8_lossy(data)) else {
         return;
     };
-    let scheme = if u.is_secure() { "wss" } else { "ws" };
+    let scheme = if u.scheme() == straumr_ws::Scheme::Wss {
+        "wss"
+    } else {
+        "ws"
+    };
     let again = format!("{scheme}://{}{}", u.authority(), u.target());
     assert_eq!(WsUrl::parse(&again), Ok(u.clone()), "{again}");
     let mut request = Vec::new();

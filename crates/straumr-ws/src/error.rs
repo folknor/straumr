@@ -379,13 +379,13 @@ impl RequestRefusal {
     /// ```
     pub fn write_response(&self, out: &mut Vec<u8>) {
         let status = self.status();
-        crate::policy::write_refusal_head(status, out);
+        crate::server::write_refusal_head(status, out);
         if status == 426 {
             // budget: fixed
             out.extend_from_slice(b"sec-websocket-version: 13\r\n");
         }
         // budget: fixed
-        out.extend_from_slice(crate::policy::REFUSAL_FIELDS);
+        out.extend_from_slice(crate::server::REFUSAL_FIELDS);
         out.extend_from_slice(b"\r\n");
     }
 }
@@ -398,8 +398,6 @@ impl RequestRefusal {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ResponseRejected {
-    /// The response status is not 101.
-    NotSwitching(u16),
     /// Malformed HTTP/1.1 response head.
     MalformedHead,
     /// Response heads exceeded the opening byte budget.
@@ -423,12 +421,6 @@ pub enum ResponseRejected {
 impl fmt::Display for ResponseRejected {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotSwitching(status) => {
-                write!(
-                    f,
-                    "server answered {status} instead of 101 Switching Protocols"
-                )
-            }
             Self::MalformedHead => f.write_str("the HTTP head is not well-formed HTTP/1.1"),
             Self::HeadTooLarge => write!(
                 f,
@@ -739,7 +731,7 @@ mod tests {
             "close reason over 123 bytes"
         );
         assert!(
-            ResponseRejected::NotSwitching(404)
+            Error::Refused(crate::Refusal::new(404, []))
                 .to_string()
                 .contains("404")
         );

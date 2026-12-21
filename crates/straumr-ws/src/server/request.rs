@@ -1,0 +1,662 @@
+use std::{fmt, ops::Range};
+
+use crate::{
+    AcceptKey, AcceptPolicy, Connection, HeadReadError, HeadReader, RequestRefusal, accept_key,
+    grammar::{self, Authority, HostPort, Listed, is_target, is_token},
+    head::{self, is_visible},
+    keys::is_opening_key,
+};
+
+/// A validated opening request, ready to be accepted.
+///
+/// It carries what a server decides policy on: the [`target`](Self::target)
+/// to route, the [`host`](Self::host) to check against its own authority
+/// (DNS-rebinding defense), and the [`origin`](Self::origin) to check
+/// against the pages allowed to connect (cross-site WebSocket hijacking
+/// defense). [`AcceptPolicy::check`] applies those rules before a 101 can be written.
+///
+/// # Examples
+///
+/// ```
+/// use straumr_ws::ServerHandshake;
+///
+/// // The request from RFC 6455 section 1.2, as raw bytes.
+/// let request = b"GET /chat HTTP/1.1\r\nHost: server.example.com\r\nUpgrade: websocket\r\n\
+///     Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+///     Origin: http://example.com\r\nSec-WebSocket-Protocol: chat, superchat\r\n\
+///     Sec-WebSocket-Version: 13\r\n\r\n";
+/// let (handshake, head_len) = ServerHandshake::from_head(request)?.expect("complete head");
+/// assert_eq!(head_len, request.len());
+/// assert_eq!(handshake.origin(), Some("http://example.com"));
+/// assert_eq!(handshake.accept_key().as_str(), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+/// assert_eq!(handshake.protocols().collect::<Vec<_>>(), ["chat", "superchat"]);
+///
+/// let mut response = Vec::new();
+/// let policy = straumr_ws::AcceptPolicy::new()
+///     .with_origins(straumr_ws::OriginPolicy::allow(&["http://example.com"])?)
+///     .with_protocols(&["chat"])?;
+/// policy.check(&handshake)?.write_response(&mut response);
+/// assert!(response.starts_with(b"HTTP/1.1 101 Switching Protocols\r\n"));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Clone, PartialEq, Eq)]
+pub struct ServerHandshake {
+    accept: AcceptKey,
+    buf: String,
+    target: Range<usize>,
+    host: Authority<Range<usize>>,
+    origin: Option<Range<usize>>,
+    protocols: [Range<u16>; Self::MAX_PROTOCOLS],
+    protocol_count: usize,
+}
+
+impl fmt::Debug for ServerHandshake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // budget: max_head: the request's protocols, at most `MAX_PROTOCOLS`.
+        f.debug_struct("ServerHandshake")
+            // The path only: a query string can carry a token.
+            .field("path", &self.target().split('?').next().unwrap_or(""))
+            .field("host", &self.host())
+            .field("origin", &self.origin())
+            .field("protocols", &self.protocols().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServerHandshake {
+    /// The 16 KiB budget for a raw request or the entire sequence of response heads.
+    /// [`Self::from_request`] also bounds the text retained from an HTTP layer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert_eq!(straumr_ws::ServerHandshake::MAX_HEAD, 16 * 1024);
+    /// ```
+    pub const MAX_HEAD: usize = head::MAX_HEAD;
+
+    /// The most subprotocols accepted from one request, over all its
+    /// `Sec-WebSocket-Protocol` fields; one more is
+    /// [`RequestRefusal::InvalidProtocol`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// assert_eq!(straumr_ws::ServerHandshake::MAX_PROTOCOLS, 64);
+    /// ```
+    pub const MAX_PROTOCOLS: usize = 64;
+
+    /// Validates a client's opening request (RFC 6455 section 4.2.1) from
+    /// its method, request target, and header fields, as an HTTP layer
+    /// parsed them.
+    ///
+    /// Checked: the method is `GET`; the target is visible ASCII; exactly
+    /// one `Host`; `Upgrade` lists `websocket` and `Connection` lists
+    /// `upgrade` (case-insensitive, in any field of that name);
+    /// exactly one `Sec-WebSocket-Version`, equal to `13`; exactly one
+    /// `Sec-WebSocket-Key`, the canonical base64 of 16 bytes; at most one
+    /// `Origin`; every offered subprotocol a token, at most 64; no body (no
+    /// `Transfer-Encoding`, no `Content-Length` other than `0`), because the
+    /// bytes after the head are the first frames. The HTTP
+    /// layer is trusted for the rest (an HTTP/1.1 request, well-formed
+    /// fields); [`from_head`](Self::from_head) checks those too.
+    ///
+    /// # Errors
+    ///
+    /// [`RequestRefusal::HeadTooLarge`] if the retained text exceeds [`Self::MAX_HEAD`],
+    /// [`RequestRefusal::NotGet`], [`MalformedHead`](RequestRefusal::MalformedHead)
+    /// (bad target), [`InvalidHost`](RequestRefusal::InvalidHost),
+    /// [`MissingUpgrade`](RequestRefusal::MissingUpgrade),
+    /// [`MissingConnectionUpgrade`](RequestRefusal::MissingConnectionUpgrade),
+    /// [`UnsupportedVersion`](RequestRefusal::UnsupportedVersion),
+    /// [`MissingKey`](RequestRefusal::MissingKey),
+    /// [`InvalidKey`](RequestRefusal::InvalidKey),
+    /// [`InvalidOrigin`](RequestRefusal::InvalidOrigin),
+    /// [`InvalidProtocol`](RequestRefusal::InvalidProtocol),
+    /// [`UnexpectedBody`](RequestRefusal::UnexpectedBody). Answer with
+    /// [`RequestRefusal::write_response`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_ws::ServerHandshake;
+    ///
+    /// let headers = [
+    ///     ("Host", &b"127.0.0.1:8080"[..]),
+    ///     ("Upgrade", b"websocket"),
+    ///     ("Connection", b"keep-alive, Upgrade"),
+    ///     ("Sec-WebSocket-Version", b"13"),
+    ///     ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ=="),
+    ///     ("Origin", b"http://127.0.0.1:8080"),
+    /// ];
+    /// let handshake = ServerHandshake::from_request("GET", "/rpc", headers)?;
+    /// assert_eq!(handshake.target(), "/rpc");
+    /// assert_eq!(handshake.host(), "127.0.0.1:8080");
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn from_request<'h, I>(
+        method: &str,
+        target: &str,
+        headers: I,
+    ) -> Result<Self, RequestRefusal>
+    where
+        I: IntoIterator<Item = (&'h str, &'h [u8])>,
+    {
+        if method != "GET" {
+            return Err(RequestRefusal::NotGet);
+        }
+        // Origin-form only: a resource name starting with `/` (RFC 6455
+        // section 4.1). An absolute-form target would carry an authority
+        // that HTTP says to use instead of `Host`, so the Host policy would
+        // check a value the target overrides; `*` and authority-form are
+        // not WebSocket requests.
+        if target.starts_with("//") || !is_target(target) {
+            return Err(RequestRefusal::MalformedHead);
+        }
+        let mut upgrade = Listed::default();
+        let mut connection = Listed::default();
+        let (mut hosts, mut host): (usize, &[u8]) = (0, &[]);
+        let (mut origins, mut origin): (usize, &[u8]) = (0, &[]);
+        let (mut keys, mut key): (usize, &[u8]) = (0, &[]);
+        let (mut versions, mut version_ok) = (0usize, false);
+        let mut body = false;
+        // Borrowed until the record is built, so it takes one allocation.
+        let mut protocols: [&[u8]; Self::MAX_PROTOCOLS] = [&[]; Self::MAX_PROTOCOLS];
+        let mut protocol_count = 0usize;
+        for (name, value) in headers {
+            if name.eq_ignore_ascii_case("host") {
+                hosts += 1;
+                host = value;
+            } else if name.eq_ignore_ascii_case("upgrade") {
+                upgrade.read(value, b"websocket", grammar::is_protocol);
+            } else if name.eq_ignore_ascii_case("connection") {
+                connection.read(value, b"upgrade", is_token);
+            } else if name.eq_ignore_ascii_case("sec-websocket-key") {
+                keys += 1;
+                key = value;
+            } else if name.eq_ignore_ascii_case("sec-websocket-version") {
+                versions += 1;
+                version_ok = value == b"13";
+            } else if name.eq_ignore_ascii_case("origin") {
+                origins += 1;
+                origin = value;
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                body = true;
+            } else if name.eq_ignore_ascii_case("content-length") {
+                // Only a lone `0` declares no body; anything else (another
+                // number, a list, garbage) is refused, never interpreted.
+                body |= value != b"0";
+            } else if name.eq_ignore_ascii_case("sec-websocket-protocol") {
+                for p in grammar::list(value) {
+                    let Some(slot) = protocols.get_mut(protocol_count) else {
+                        return Err(RequestRefusal::InvalidProtocol);
+                    };
+                    if !is_token(p) {
+                        return Err(RequestRefusal::InvalidProtocol);
+                    }
+                    *slot = p;
+                    protocol_count += 1;
+                }
+            }
+        }
+        if body {
+            return Err(RequestRefusal::UnexpectedBody);
+        }
+        let parsed = HostPort::parse(host).ok_or(RequestRefusal::InvalidHost)?;
+        if hosts != 1 {
+            return Err(RequestRefusal::InvalidHost);
+        }
+        if !upgrade.ok() {
+            return Err(RequestRefusal::MissingUpgrade);
+        }
+        if !connection.ok() {
+            return Err(RequestRefusal::MissingConnectionUpgrade);
+        }
+        if versions != 1 || !version_ok {
+            return Err(RequestRefusal::UnsupportedVersion);
+        }
+        if keys != 1 {
+            return Err(RequestRefusal::MissingKey);
+        }
+        if !is_opening_key(key) {
+            return Err(RequestRefusal::InvalidKey);
+        }
+        // Two Origins would let a policy check read one and a later layer
+        // trust the other; refuse rather than pick.
+        if origins > 1 || (origins == 1 && !is_visible(origin)) {
+            return Err(RequestRefusal::InvalidOrigin);
+        }
+        let protocols = protocols.get(..protocol_count).unwrap_or(&[]);
+        let len = target.len()
+            + host.len()
+            + origin.len()
+            + protocols.iter().map(|p| p.len()).sum::<usize>();
+        // Keep offsets compact even when an external HTTP layer supplied the fields.
+        const { assert!(head::MAX_HEAD <= u16::MAX as usize) };
+        if len > Self::MAX_HEAD {
+            return Err(RequestRefusal::HeadTooLarge);
+        }
+        // budget: max_head: one allocation for all the retained text.
+        let mut buf = String::with_capacity(len);
+        let mut push = |bytes: &[u8]| -> Result<Range<usize>, RequestRefusal> {
+            let start = buf.len();
+            let text = core::str::from_utf8(bytes).map_err(|_| RequestRefusal::MalformedHead)?;
+            buf.push_str(text);
+            Ok(start..buf.len())
+        };
+        let target = push(target.as_bytes())?;
+        let host = Authority::new(push(host)?, parsed);
+        let origin = (origins == 1).then(|| push(origin)).transpose()?;
+        let mut ranges = [const { 0..0 }; Self::MAX_PROTOCOLS];
+        for (range, token) in ranges.iter_mut().zip(protocols) {
+            let span = push(token)?;
+            let offset = |n| u16::try_from(n).map_err(|_| RequestRefusal::HeadTooLarge);
+            *range = offset(span.start)?..offset(span.end)?;
+        }
+        Ok(Self {
+            accept: accept_key(key),
+            buf,
+            target,
+            host,
+            origin,
+            protocols: ranges,
+            protocol_count,
+        })
+    }
+
+    /// Validates a request from its raw head bytes, for use without an HTTP
+    /// layer: `Ok(None)` until the blank line ending the head has arrived,
+    /// then the handshake and the head's length in bytes. Bytes after the
+    /// head are the connection's first frames: feed them to the
+    /// [`Connection`](crate::Connection).
+    ///
+    /// The head must be strict HTTP/1.1 and at most
+    /// [`MAX_HEAD`](Self::MAX_HEAD) bytes: CRLF line endings (a bare CR or
+    /// LF is refused as soon as it arrives), `METHOD SP target SP HTTP/1.1`,
+    /// token field names with no space before the colon, no line folding,
+    /// no control bytes in values. Each call scans at most `MAX_HEAD`
+    /// bytes, so calling it again after every read costs bounded work per
+    /// read.
+    ///
+    /// # Errors
+    ///
+    /// [`RequestRefusal::MalformedHead`], [`HeadTooLarge`](RequestRefusal::HeadTooLarge),
+    /// and everything [`from_request`](Self::from_request) reports.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_ws::ServerHandshake;
+    ///
+    /// let request = b"GET /rpc HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nUpgrade: websocket\r\n\
+    ///     Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+    ///     Sec-WebSocket-Version: 13\r\n\r\n";
+    /// // Not all of it has arrived yet.
+    /// assert_eq!(ServerHandshake::from_head(&request[..40])?, None);
+    /// let (handshake, len) = ServerHandshake::from_head(request)?.expect("complete");
+    /// assert_eq!((handshake.target(), len), ("/rpc", request.len()));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn from_head(bytes: &[u8]) -> Result<Option<(Self, usize)>, RequestRefusal> {
+        HeadReader::new().read_server(bytes)
+    }
+
+    pub(super) fn authority(&self) -> HostPort<'_> {
+        self.host.view(self.host())
+    }
+
+    /// The `Sec-WebSocket-Accept` value for this request.
+    ///
+    /// # Examples
+    ///
+    /// See [`ServerHandshake`].
+    #[must_use]
+    pub fn accept_key(&self) -> &AcceptKey {
+        &self.accept
+    }
+
+    /// The request target (the path and query), for routing.
+    ///
+    /// # Examples
+    ///
+    /// See [`from_request`](Self::from_request).
+    #[must_use]
+    pub fn target(&self) -> &str {
+        &self.buf[self.target.clone()]
+    }
+
+    /// The `Host` field: compare it with this server's own authority before
+    /// accepting.
+    ///
+    /// # Examples
+    ///
+    /// See [`from_request`](Self::from_request).
+    #[must_use]
+    pub fn host(&self) -> &str {
+        &self.buf[self.host.text.clone()]
+    }
+
+    /// The `Origin` field, if the client sent one (browsers always do).
+    /// RFC 6455 section 10.2: a server that only serves its own pages should
+    /// refuse other origins, with `403`.
+    ///
+    /// # Examples
+    ///
+    /// See [`ServerHandshake`].
+    #[must_use]
+    pub fn origin(&self) -> Option<&str> {
+        self.origin.clone().map(|span| &self.buf[span])
+    }
+
+    /// The subprotocols the client offered, in its order of preference.
+    ///
+    /// # Examples
+    ///
+    /// See [`ServerHandshake`].
+    pub fn protocols(&self) -> impl Iterator<Item = &str> {
+        self.protocols[..self.protocol_count]
+            .iter()
+            .map(|span| &self.buf[usize::from(span.start)..usize::from(span.end)])
+    }
+
+    /// The first protocol of the server's `preference` list that the client
+    /// offered, or `None`. Protocols are tokens and compared exactly (case
+    /// matters), so the server's order wins over the client's.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_ws::ServerHandshake;
+    ///
+    /// let h = ServerHandshake::from_request("GET", "/", [
+    ///     ("Host", &b"a"[..]), ("Upgrade", b"websocket"), ("Connection", b"Upgrade"),
+    ///     ("Sec-WebSocket-Version", b"13"), ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ=="),
+    ///     ("Sec-WebSocket-Protocol", b"v1.rpc, v2.rpc"),
+    /// ])?;
+    /// assert_eq!(h.select_protocol(["v2.rpc", "v1.rpc"]), Some("v2.rpc"));
+    /// assert_eq!(h.select_protocol(["V2.RPC"]), None);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn select_protocol<'p>(
+        &self,
+        preference: impl IntoIterator<Item = &'p str>,
+    ) -> Option<&str> {
+        preference
+            .into_iter()
+            .find_map(|preferred| self.protocols().find(|offered| *offered == preferred))
+    }
+}
+
+impl ServerHandshake {
+    /// Applies `policy`, appends the `101` response with the selected
+    /// subprotocol to `out`, and returns the server [`Connection`] with the
+    /// policy's limits.
+    ///
+    /// # Errors
+    ///
+    /// As [`AcceptPolicy::check`]; nothing is written. Answer with
+    /// [`RequestRefusal::write_response`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_ws::{AcceptPolicy, RequestRefusal, ServerHandshake};
+    ///
+    /// let request = b"GET / HTTP/1.1\r\nHost: a.example\r\nUpgrade: websocket\r\n\
+    ///     Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+    ///     Sec-WebSocket-Version: 13\r\nOrigin: https://evil.example\r\n\r\n";
+    /// let (h, _) = ServerHandshake::from_head(request)?.expect("complete");
+    /// let mut out = Vec::new();
+    /// let refused = h.accept(&AcceptPolicy::new(), &mut out).unwrap_err();
+    /// assert_eq!(refused, RequestRefusal::OriginRefused);
+    /// refused.write_response(&mut out);
+    /// assert!(out.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn accept(
+        &self,
+        policy: &AcceptPolicy,
+        out: &mut Vec<u8>,
+    ) -> Result<Connection, RequestRefusal> {
+        let decision = policy.check(self)?;
+        decision.write_response(out);
+        Ok(policy.connection())
+    }
+}
+
+impl HeadReader<RequestRefusal> {
+    /// Reads a client's request head from `bytes` (the same buffer as on
+    /// the previous call, grown at the end): `Ok(None)` until the head is
+    /// complete, then the handshake and the head's length, as
+    /// [`ServerHandshake::from_head`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ServerHandshake::from_head`]; [`HeadReadError::BufferShrank`]
+    /// when `bytes` is shorter than what was already scanned.
+    ///
+    /// # Examples
+    ///
+    /// See [`HeadReader`].
+    pub fn server(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<Option<(ServerHandshake, usize)>, HeadReadError<RequestRefusal>> {
+        self.read(bytes.len(), |reader| reader.read_server(bytes))
+    }
+
+    // One-shot reads and driver-owned, append-only buffers need no misuse check.
+    pub(crate) fn read_server(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<Option<(ServerHandshake, usize)>, RequestRefusal> {
+        let Some(head) = head::split_resume(&mut self.scan, bytes)? else {
+            return Ok(None);
+        };
+        let (method, target) =
+            head::request_line(head.first).ok_or(RequestRefusal::MalformedHead)?;
+        let handshake = ServerHandshake::from_request(method, target, head.fields())?;
+        Ok(Some((handshake, head.len)))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rfc_headers() -> [(&'static str, &'static [u8]); 5] {
+        [
+            ("Host", b"server.example.com"),
+            ("Upgrade", b"websocket"),
+            ("Connection", b"keep-alive, Upgrade"),
+            ("Sec-WebSocket-Version", b"13"),
+            ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ=="),
+        ]
+    }
+
+    fn without(i: usize) -> Vec<(&'static str, &'static [u8])> {
+        rfc_headers()
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i)
+            .map(|(_, h)| *h)
+            .collect()
+    }
+
+    #[test]
+    fn test_accept_key_rfc_sample_matches() {
+        assert_eq!(
+            accept_key(b"dGhlIHNhbXBsZSBub25jZQ==").as_str(),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+        assert_eq!(
+            std::format!("{}", accept_key(b"dGhlIHNhbXBsZSBub25jZQ==")),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[test]
+    fn test_server_invalid_requests_refused() {
+        let ok = rfc_headers();
+        assert!(ServerHandshake::from_request("GET", "/", ok).is_ok());
+        assert_eq!(
+            ServerHandshake::from_request("POST", "/", ok),
+            Err(RequestRefusal::NotGet)
+        );
+        assert_eq!(
+            ServerHandshake::from_request("get", "/", ok),
+            Err(RequestRefusal::NotGet)
+        );
+        assert_eq!(
+            ServerHandshake::from_request("GET", "/a b", ok),
+            Err(RequestRefusal::MalformedHead)
+        );
+        let expect = [
+            RequestRefusal::InvalidHost,
+            RequestRefusal::MissingUpgrade,
+            RequestRefusal::MissingConnectionUpgrade,
+            RequestRefusal::UnsupportedVersion,
+            RequestRefusal::MissingKey,
+        ];
+        for (i, e) in expect.into_iter().enumerate() {
+            assert_eq!(
+                ServerHandshake::from_request("GET", "/", without(i)),
+                Err(e)
+            );
+        }
+        let mut twice: Vec<(&str, &[u8])> = ok.to_vec();
+        twice.push(("sec-websocket-key", b"dGhlIHNhbXBsZSBub25jZQ=="));
+        assert_eq!(
+            ServerHandshake::from_request("GET", "/", twice),
+            Err(RequestRefusal::MissingKey)
+        );
+        let mut two_versions: Vec<(&str, &[u8])> = ok.to_vec();
+        two_versions.push(("sec-websocket-version", b"13"));
+        assert_eq!(
+            ServerHandshake::from_request("GET", "/", two_versions),
+            Err(RequestRefusal::UnsupportedVersion)
+        );
+        for bad_version in [&b"8"[..], b"13, 8", b"013", b""] {
+            let mut h = without(3);
+            h.push(("Sec-WebSocket-Version", bad_version));
+            assert_eq!(
+                ServerHandshake::from_request("GET", "/", h),
+                Err(RequestRefusal::UnsupportedVersion),
+                "{bad_version:?}"
+            );
+        }
+        for bad_key in [
+            &b"dGhlIHNhbXBsZSBub25jZQ"[..],
+            b"dGhlIHNhbXBsZSBub25jZR==",
+            b"AAAA",
+            b"dGhlIHNhbXBsZSBub25jZSE=",
+            b"dGhlIHNhbXBsZSBub25jZQ==AAAA",
+            b"",
+        ] {
+            let mut h = without(4);
+            h.push(("Sec-WebSocket-Key", bad_key));
+            assert_eq!(
+                ServerHandshake::from_request("GET", "/", h),
+                Err(RequestRefusal::InvalidKey),
+                "{bad_key:?}"
+            );
+        }
+        let mut proto: Vec<(&str, &[u8])> = ok.to_vec();
+        proto.push(("Sec-WebSocket-Protocol", b"a b"));
+        assert_eq!(
+            ServerHandshake::from_request("GET", "/", proto),
+            Err(RequestRefusal::InvalidProtocol)
+        );
+        // More than 64 offered protocols are refused rather than stored.
+        let list: Vec<u8> = b"a,".repeat(65);
+        let mut proto: Vec<(&str, &[u8])> = ok.to_vec();
+        proto.push(("Sec-WebSocket-Protocol", &list));
+        assert_eq!(
+            ServerHandshake::from_request("GET", "/", proto),
+            Err(RequestRefusal::InvalidProtocol)
+        );
+        // Offers across several fields accumulate, in order.
+        let mut proto: Vec<(&str, &[u8])> = ok.to_vec();
+        proto.push(("Sec-WebSocket-Protocol", b"a, , b"));
+        proto.push(("sec-websocket-protocol", b"c"));
+        let h = ServerHandshake::from_request("GET", "/", proto).unwrap();
+        assert_eq!(h.protocols().collect::<Vec<_>>(), ["a", "b", "c"]);
+        assert_eq!(h.origin(), None);
+    }
+
+    #[test]
+    fn test_server_lists_rfc9110_quote_aware() {
+        let with = |name: &'static str, value: &'static [u8]| {
+            let mut h: Vec<(&str, &[u8])> = rfc_headers().to_vec();
+            h.push((name, value));
+            ServerHandshake::from_request("GET", "/", h)
+        };
+        // A comma inside a quoted string does not split, and a quoted
+        // string is not a token.
+        assert_eq!(
+            with("Sec-WebSocket-Protocol", b"\"a,b\""),
+            Err(RequestRefusal::InvalidProtocol)
+        );
+        // An unterminated quote or a control byte is not a list at all.
+        assert_eq!(
+            with("Sec-WebSocket-Protocol", b"chat, \"x"),
+            Err(RequestRefusal::InvalidProtocol)
+        );
+        assert_eq!(
+            with("Sec-WebSocket-Protocol", b"chat\x00"),
+            Err(RequestRefusal::InvalidProtocol)
+        );
+        // `upgrade` inside quotes or a comment is not the token.
+        let mut h = without(2);
+        h.push(("Connection", b"\"upgrade\""));
+        assert_eq!(
+            ServerHandshake::from_request("GET", "/", h),
+            Err(RequestRefusal::MissingConnectionUpgrade)
+        );
+        let mut h = without(1);
+        h.push(("Upgrade", b"(websocket) h2c"));
+        assert_eq!(
+            ServerHandshake::from_request("GET", "/", h),
+            Err(RequestRefusal::MissingUpgrade)
+        );
+        // A list that does not parse holds nothing (fail closed).
+        let mut h = without(1);
+        h.push(("Upgrade", b"websocket, \"x"));
+        assert_eq!(
+            ServerHandshake::from_request("GET", "/", h),
+            Err(RequestRefusal::MissingUpgrade)
+        );
+        // Empty elements are fine; a member that is no token spoils the
+        // field, and the whole request, whatever another field says.
+        let mut h = without(2);
+        h.push(("Connection", b"keep-alive, , Upgrade"));
+        assert!(ServerHandshake::from_request("GET", "/", h.clone()).is_ok());
+        for bad in [&b"keep-alive (legacy), Upgrade"[..], b"a b", b"\"x"] {
+            let mut h = h.clone();
+            h.push(("Connection", bad));
+            assert_eq!(
+                ServerHandshake::from_request("GET", "/", h),
+                Err(RequestRefusal::MissingConnectionUpgrade)
+            );
+        }
+        for (value, ok) in [
+            (&b"HTTP/2.0, websocket"[..], true),
+            (b"websocket, a b", false),
+        ] {
+            let mut h = without(1);
+            h.push(("Upgrade", value));
+            assert_eq!(ServerHandshake::from_request("GET", "/", h).is_ok(), ok);
+        }
+        for host in [&b"a/b"[..], b"u@a", b"a b", b"", b"a:99999"] {
+            let mut h = without(0);
+            h.push(("Host", host));
+            assert_eq!(
+                ServerHandshake::from_request("GET", "/", h),
+                Err(RequestRefusal::InvalidHost)
+            );
+        }
+        assert_eq!(
+            ServerHandshake::from_request("GET", "/a#b", rfc_headers()),
+            Err(RequestRefusal::MalformedHead)
+        );
+    }
+}

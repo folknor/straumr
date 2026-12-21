@@ -19,12 +19,11 @@ use straumr_http::{
 };
 
 use crate::{
-    WsError,
+    ClientHandshake, Refusal, WsError,
     conn::Connection,
     error::{ConfigError, ResponseRejected, UrlError},
-    handshake::ClientHandshake,
-    head::{self, Refusal},
     keys::Entropy,
+    opening::{self, ClientError, OpeningIo},
     url::WsUrl,
 };
 
@@ -45,8 +44,8 @@ use crate::{
 ///
 /// let dialer = Dialer::new().with_timeout(Duration::from_secs(10));
 /// let request = ClientHandshake::template()
-///     .with_protocols(&["jmap"])
-///     .with_header("authorization", b"Bearer t0k3n");
+///     .with_protocols(&["jmap"])?
+///     .with_header("authorization", b"Bearer t0k3n")?;
 /// let (mut ws, protocol) = blocking::dial("wss://mail.example/ws", &request, &dialer)?;
 /// assert_eq!(protocol.as_deref(), Some("jmap"));
 /// ws.send_text("{}")?;
@@ -285,20 +284,26 @@ impl Opening {
                 straumr_http::ErrorKind::Protocol,
             )));
         }
-        let mut io = transport.io;
+        let mut io = DialIo(transport.io);
         let driver = self.target.driver;
         let deadline = self.target.deadline;
         if clock.now_on(driver) >= deadline {
             return Err(DialError::Timeout(Stage::Upgrade));
         }
-        let (protocol, leftover) =
-            future::or(upgrade(&mut io, &self.request, &self.handshake), async {
+        let opening::Opened { protocol, leftover } = future::or(
+            async {
+                opening::upgrade(&mut io, &self.request, &self.handshake)
+                    .await
+                    .map_err(DialError::from)
+            },
+            async {
                 clock.sleep_on(deadline, driver).await;
                 Err(DialError::Timeout(Stage::Upgrade))
-            })
-            .await?;
+            },
+        )
+        .await?;
         Ok(Opened {
-            io,
+            io: io.0,
             leftover,
             connection: self.connection,
             protocol,
@@ -316,10 +321,10 @@ impl From<RouteError> for DialError {
                 ConnectStage::Connector => Stage::Connector,
             }),
             RouteError::Connect(source) => Self::Connect(source),
-            RouteError::Tls(source) => Self::Tls {
-                certificate: tls::is_certificate_error(&source),
-                source,
-            },
+            RouteError::Tls(source) if tls::is_certificate_error(&source) => {
+                Self::Certificate(source)
+            }
+            RouteError::Tls(source) => Self::Tls(source),
             RouteError::Connector(error)
                 if error.kind() == straumr_http::ErrorKind::ConnectTimeout =>
             {
@@ -336,7 +341,10 @@ impl From<RouteError> for DialError {
 /// takes a WHATWG URL, while the upgrade request uses the original target
 /// bytes, including dot segments and percent-encoding.
 fn http_url(url: &WsUrl) -> Option<Url> {
-    let scheme = if url.is_secure() { "https" } else { "http" };
+    let scheme = match url.scheme() {
+        crate::Scheme::Ws => "http",
+        crate::Scheme::Wss => "https",
+    };
     // budget: caller: the caller's URL
     let text = format!("{scheme}://{}{}", url.authority(), url.target());
     let mapped = Url::parse(&text).ok()?;
@@ -349,43 +357,30 @@ fn http_url(url: &WsUrl) -> Option<Url> {
     (same && mapped.port_or_known_default() == Some(url.port())).then_some(mapped)
 }
 
-/// Sends the request and reads up to the end of the final response head.
-/// Returns the subprotocol and the bytes that followed the head.
-async fn upgrade(
-    io: &mut Box<dyn Duplex>,
-    request: &[u8],
-    handshake: &ClientHandshake,
-) -> Result<(Option<String>, Vec<u8>), DialError> {
-    head::send(
-        io,
-        request,
-        |io, cx, bytes| Pin::new(io).poll_write(cx, bytes),
-        |io, cx| Pin::new(io).poll_flush(cx),
-    )
-    .await
-    .map_err(DialError::Io)?;
+struct DialIo(Box<dyn Duplex>);
 
-    let mut buf = Vec::new();
-    let mut reader = crate::HeadReader::new();
-    let mut chunk = [0; head::HEAD_CHUNK];
-    loop {
-        let read = poll_fn(|cx| Pin::new(&mut *io).poll_read(cx, &mut chunk)).await;
-        match read {
-            Ok(0) => return Err(DialError::Io(io::ErrorKind::UnexpectedEof.into())),
-            // budget: max_head: the loop ends at `MAX_HEAD` (`HeadTooLarge`),
-            // so this holds at most that plus one read.
-            Ok(n) => buf.extend_from_slice(chunk.get(..n).unwrap_or(&[])),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(DialError::Io(e)),
-        }
-        match reader.upgrade(handshake, &buf) {
-            Ok(Some((verified, len))) => {
-                return Ok((verified.protocol.map(str::to_owned), buf.split_off(len)));
-            }
-            Ok(None) => {}
-            Err(crate::Error::Refused(refusal)) => return Err(DialError::Refused(refusal)),
-            Err(crate::Error::Response(error)) => return Err(DialError::Response(error)),
-            Err(error) => return Err(DialError::Io(io::Error::other(error))),
+impl OpeningIo for DialIo {
+    async fn read(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
+        poll_fn(|cx| Pin::new(&mut self.0).poll_read(cx, chunk)).await
+    }
+
+    async fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+        opening::send(
+            &mut self.0,
+            bytes,
+            |io, cx, bytes| Pin::new(io).poll_write(cx, bytes),
+            |io, cx| Pin::new(io).poll_flush(cx),
+        )
+        .await
+    }
+}
+
+impl From<ClientError> for DialError {
+    fn from(error: ClientError) -> Self {
+        match error {
+            ClientError::Io(e) => Self::Io(e),
+            ClientError::Refused(r) => Self::Refused(r),
+            ClientError::Rejected(e) => Self::Response(e),
         }
     }
 }
@@ -428,7 +423,7 @@ pub enum Stage {
 /// match blocking::dial("http://a.example/", &ClientHandshake::template(), &Dialer::new()) {
 ///     Err(DialError::Url(e)) => assert_eq!(e, UrlError::InvalidScheme),
 ///     Err(DialError::Refused(r)) if r.status() == 401 => println!("log in again"),
-///     Err(DialError::Tls { certificate: true, .. }) => println!("not trusted"),
+///     Err(DialError::Certificate(_)) => println!("not trusted"),
 ///     Err(DialError::Timeout(stage)) => println!("too slow: {stage:?}"),
 ///     other => println!("{other:?}"),
 /// }
@@ -444,13 +439,10 @@ pub enum DialError {
     ConnectionSetup(crate::WsError),
     /// The name lookup or the TCP connection failed.
     Connect(io::Error),
-    /// TLS with the server failed.
-    Tls {
-        /// The cause.
-        source: io::Error,
-        /// The server could not be authenticated.
-        certificate: bool,
-    },
+    /// The server certificate could not be authenticated.
+    Certificate(io::Error),
+    /// TLS with the server failed for another reason.
+    Tls(io::Error),
     /// The connector failed, in its own words. `ProxyConnector::on_failure`
     /// hears more than fits here.
     Connector(straumr_http::Error),
@@ -474,11 +466,8 @@ impl fmt::Display for DialError {
             Self::Config(e) => write!(f, "invalid request: {e}"),
             Self::ConnectionSetup(e) => write!(f, "WebSocket setup failed: {e}"),
             Self::Connect(e) => write!(f, "connection failed: {e}"),
-            Self::Tls {
-                source,
-                certificate: true,
-            } => write!(f, "the server is not trusted: {source}"),
-            Self::Tls { source, .. } => write!(f, "TLS failed: {source}"),
+            Self::Certificate(source) => write!(f, "the server is not trusted: {source}"),
+            Self::Tls(source) => write!(f, "TLS failed: {source}"),
             Self::Connector(e) => write!(f, "connector: {e}"),
             Self::Refused(r) => write!(f, "the server answered {} instead of 101", r.status()),
             Self::Response(e) => write!(f, "handshake: {e}"),
@@ -501,7 +490,7 @@ impl std::error::Error for DialError {
             Self::Url(e) => Some(e),
             Self::Config(e) => Some(e),
             Self::Response(e) => Some(e),
-            Self::Connect(e) | Self::Io(e) | Self::Tls { source: e, .. } => Some(e),
+            Self::Connect(e) | Self::Io(e) | Self::Tls(e) | Self::Certificate(e) => Some(e),
             Self::Connector(e) => Some(e),
             Self::ConnectionSetup(e) => Some(e),
             Self::Refused(_) | Self::Timeout(_) | Self::DeadlineOverflow => None,
@@ -718,7 +707,7 @@ pub(crate) mod tokio {
     /// #     let mut ws = ws::accept(listener.accept().await.unwrap().0).await.unwrap();
     /// #     ws.send("hello").await.unwrap();
     /// # });
-    /// let request = ClientHandshake::template().with_header("authorization", b"Bearer t0k3n");
+    /// let request = ClientHandshake::template().with_header("authorization", b"Bearer t0k3n")?;
     /// let (mut ws, _) = ws::dial(&format!("ws://{addr}/ws"), &request, &Dialer::new()).await?;
     /// assert_eq!(ws.recv().await.transpose()?, Some(Message::text("hello")));
     /// # server.await?;

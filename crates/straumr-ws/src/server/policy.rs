@@ -1,6 +1,6 @@
 //! Server policy for the opening handshake: which pages may connect
 //! ([`OriginPolicy`]), which subprotocols are spoken ([`AcceptPolicy`]), and
-//! the one-call entry points that apply it ([`accept`], [`Acceptor`]).
+//! the one-call entry points that apply it ([`crate::accept`], [`crate::Acceptor`]).
 //!
 //! A browser attaches the user's cookies to a WebSocket request from any
 //! page, on any site. Without an Origin check, a page on another site can
@@ -9,18 +9,10 @@
 //! change it, so the check is the defense. The same-origin rule applies by
 //! default.
 
-use std::{
-    string::{String, ToString},
-    vec::Vec,
-};
-
 use crate::{
-    conn::Connection,
-    error::{ConfigError, HeadReadError, RequestRefusal},
-    grammar::{HostPort, Origin, is_token, trim_ows},
-    handshake::{AcceptKey, HeadReader, ServerHandshake, check_extra},
-    keepalive::Keepalive,
-    limits::Limits,
+    AcceptKey, ConfigError, Connection, Keepalive, Limits, RequestRefusal, ServerHandshake,
+    grammar::{Authority, Host, HostPort, Origin, Subprotocol, check_extra, trim_ows},
+    url::{Endpoint, Transport},
 };
 
 /// Which `Origin` values may open a connection.
@@ -48,31 +40,21 @@ use crate::{
 /// assert!(!same.permits(Some("https://evil.example"), "chat.example.com"));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-#[non_exhaustive]
+///
+/// ```compile_fail
+/// use straumr_ws::OriginPolicy;
+/// let policy = OriginPolicy::AllowList { origins: vec!["bad".into()], allow_missing: false };
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OriginPolicy {
-    /// The Origin's host and port must be the request's `Host`. The scheme
-    /// is not compared, so an `http` page passes for a `wss` endpoint on the
-    /// same authority; use [`AllowList`](Self::AllowList) to pin it.
-    SameOrigin {
-        /// Whether a request with no `Origin` is accepted. Browsers always
-        /// send one, so a missing Origin means a non-browser client, which
-        /// carries no ambient browser credentials.
-        allow_missing: bool,
-    },
-    /// The Origin must be one of these serialized origins
-    /// (`scheme://host[:port]`). Build it with [`OriginPolicy::allow`],
-    /// which validates each entry; an entry that does not parse never
-    /// matches.
-    AllowList {
-        /// The allowed origins.
-        origins: Vec<String>,
-        /// Whether a request with no `Origin` is accepted.
-        allow_missing: bool,
-    },
-    /// Every Origin, and none, is accepted. Only for endpoints that use no
-    /// ambient credentials (no cookies, no HTTP authentication): any page
-    /// on any site can connect.
+pub struct OriginPolicy {
+    rule: OriginRule,
+    allow_missing: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OriginRule {
+    SameOrigin,
+    AllowList(Vec<WebOrigin<Vec<u8>>>),
     Any,
 }
 
@@ -82,44 +64,43 @@ impl Default for OriginPolicy {
     }
 }
 
-/// The scheme's default port, for the two schemes a page can have.
-fn web_scheme_port(scheme: &[u8]) -> Option<u16> {
-    if scheme.eq_ignore_ascii_case(b"http") {
-        Some(80)
-    } else if scheme.eq_ignore_ascii_case(b"https") {
-        Some(443)
-    } else {
-        None
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WebOrigin<T> {
+    transport: Transport,
+    host: Host<T>,
+    port: u16,
+}
+
+impl<'a> WebOrigin<&'a [u8]> {
+    fn parse(value: &'a str) -> Option<Self> {
+        let origin = Origin::parse(value.as_bytes())?;
+        let transport = if origin.scheme.eq_ignore_ascii_case(b"http") {
+            Transport::Plain
+        } else if origin.scheme.eq_ignore_ascii_case(b"https") {
+            Transport::Tls
+        } else {
+            return None;
+        };
+        Some(Self {
+            transport,
+            host: origin.host,
+            port: origin.port.unwrap_or(transport.default_port()),
+        })
     }
-}
 
-/// A web origin (`http` or `https`) from `value`, or `None`.
-fn web_origin(value: &[u8]) -> Option<Origin<'_>> {
-    Origin::parse(value).filter(|o| web_scheme_port(o.scheme).is_some())
-}
-
-/// Whether two web origins are the same: scheme and host equal as whole
-/// values, and the ports after the scheme's default is filled in.
-fn same_origin(a: &Origin<'_>, b: &Origin<'_>) -> bool {
-    a.scheme.eq_ignore_ascii_case(b.scheme)
-        && a.host.eq_ignore_ascii_case(&b.host)
-        && a.port.or(web_scheme_port(a.scheme)) == b.port.or(web_scheme_port(b.scheme))
-}
-
-/// Whether origin `o` names the authority in the `Host` value `host`.
-fn same_authority(o: &Origin<'_>, host: &str) -> bool {
-    let Some(hp) = HostPort::parse(trim_ows(host.as_bytes())) else {
-        return false;
-    };
-    if hp.empty_port || !o.host.eq_ignore_ascii_case(&hp.host) {
-        return false;
+    fn into_owned(self) -> WebOrigin<Vec<u8>> {
+        // budget: caller: a configured origin
+        WebOrigin {
+            transport: self.transport,
+            port: self.port,
+            host: self.host.map_name(<[u8]>::to_vec),
+        }
     }
-    match hp.port {
-        // `Host` names the port: the Origin's port, explicit or default,
-        // must be it.
-        Some(port) => o.port.or(web_scheme_port(o.scheme)) == Some(port),
-        // `Host` uses the endpoint's default port: so must the page.
-        None => o.port.is_none_or(|p| Some(p) == web_scheme_port(o.scheme)),
+
+    fn matches(&self, allowed: &WebOrigin<Vec<u8>>) -> bool {
+        self.transport == allowed.transport
+            && self.port == allowed.port
+            && self.host.eq_ignore_ascii_case(&allowed.host)
     }
 }
 
@@ -139,7 +120,8 @@ impl OriginPolicy {
     /// ```
     #[must_use]
     pub const fn same_origin() -> Self {
-        Self::SameOrigin {
+        Self {
+            rule: OriginRule::SameOrigin,
             allow_missing: true,
         }
     }
@@ -168,13 +150,17 @@ impl OriginPolicy {
         // budget: caller
         let mut list = Vec::with_capacity(origins.len());
         for entry in origins {
-            if web_origin(entry.as_bytes()).is_none() || entry.trim() != *entry {
+            if entry.trim() != *entry {
                 return Err(ConfigError::InvalidOrigin);
             }
-            list.push(entry.to_string());
+            list.push(
+                WebOrigin::parse(entry)
+                    .ok_or(ConfigError::InvalidOrigin)?
+                    .into_owned(),
+            );
         }
-        Ok(Self::AllowList {
-            origins: list,
+        Ok(Self {
+            rule: OriginRule::AllowList(list),
             allow_missing: true,
         })
     }
@@ -188,11 +174,14 @@ impl OriginPolicy {
     /// ```
     #[must_use]
     pub const fn any_origin() -> Self {
-        Self::Any
+        Self {
+            rule: OriginRule::Any,
+            allow_missing: true,
+        }
     }
 
     /// Sets whether a request without `Origin` is accepted (no effect on
-    /// [`Any`](Self::Any)).
+    /// [`any_origin`](Self::any_origin)).
     ///
     /// # Examples
     ///
@@ -201,17 +190,11 @@ impl OriginPolicy {
     /// assert!(!strict.permits(None, "a.example"));
     /// ```
     #[must_use]
-    pub fn allow_missing(self, allow: bool) -> Self {
-        match self {
-            Self::SameOrigin { .. } => Self::SameOrigin {
-                allow_missing: allow,
-            },
-            Self::AllowList { origins, .. } => Self::AllowList {
-                origins,
-                allow_missing: allow,
-            },
-            Self::Any => Self::Any,
+    pub fn allow_missing(mut self, allow: bool) -> Self {
+        if !matches!(self.rule, OriginRule::Any) {
+            self.allow_missing = allow;
         }
+        self
     }
 
     /// Whether a request with this `Origin` (or none) to this `Host` may
@@ -223,30 +206,33 @@ impl OriginPolicy {
     /// See [`OriginPolicy`].
     #[must_use]
     pub fn permits(&self, origin: Option<&str>, host: &str) -> bool {
-        self.permits_on_transport(origin, host, None)
+        self.permits_on_transport(
+            origin,
+            HostPort::parse(trim_ows(host.as_bytes())),
+            Endpoint::BehindProxy,
+        )
     }
 
-    fn permits_on_transport(&self, origin: Option<&str>, host: &str, secure: Option<bool>) -> bool {
-        match (self, origin) {
-            (Self::Any, _) => true,
-            (Self::SameOrigin { allow_missing } | Self::AllowList { allow_missing, .. }, None) => {
-                *allow_missing
-            }
-            (Self::SameOrigin { .. }, Some(origin)) => {
-                web_origin(origin.as_bytes()).is_some_and(|o| {
-                    secure.is_none_or(|tls| tls == o.scheme.eq_ignore_ascii_case(b"https"))
-                        && same_authority(&o, host)
-                })
-            }
-            (Self::AllowList { origins, .. }, Some(origin)) => {
-                let Some(o) = web_origin(origin.as_bytes()) else {
-                    return false;
-                };
-                origins
-                    .iter()
-                    .filter_map(|entry| web_origin(entry.as_bytes()))
-                    .any(|allowed| same_origin(&allowed, &o))
-            }
+    fn permits_on_transport(
+        &self,
+        origin: Option<&str>,
+        host: Option<HostPort<'_>>,
+        endpoint: Endpoint,
+    ) -> bool {
+        let Some(origin) = origin else {
+            return self.allow_missing;
+        };
+        match &self.rule {
+            OriginRule::Any => true,
+            OriginRule::SameOrigin => WebOrigin::parse(origin).is_some_and(|o| {
+                let Some(host) = host else { return false };
+                !host.empty_port
+                    && !matches!(endpoint, Endpoint::Known(t) if t != o.transport)
+                    && o.host.eq_ignore_ascii_case(&host.host)
+                    && o.port == host.port.unwrap_or(o.transport.default_port())
+            }),
+            OriginRule::AllowList(origins) => WebOrigin::parse(origin)
+                .is_some_and(|o| origins.iter().any(|allowed| o.matches(allowed))),
         }
     }
 }
@@ -274,14 +260,14 @@ impl OriginPolicy {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AcceptPolicy {
     origins: OriginPolicy,
-    protocols: Vec<String>,
+    protocols: Vec<Subprotocol>,
     require_protocol: bool,
     limits: Limits,
     keepalive: Option<Keepalive>,
     /// Allowed `Host` authorities, validated; empty means any.
-    hosts: Vec<String>,
+    hosts: Vec<Authority<String>>,
     /// Whether the endpoint is reached over TLS, when known.
-    secure: Option<bool>,
+    endpoint: Endpoint,
 }
 
 /// Proof that a particular opening request passed an acceptance policy.
@@ -508,11 +494,7 @@ impl AcceptPolicy {
     /// assert_eq!(AcceptPolicy::new().with_protocols(&["a b"]), Err(ConfigError::InvalidProtocol));
     /// ```
     pub fn with_protocols(mut self, preference: &[&str]) -> Result<Self, ConfigError> {
-        if preference.iter().any(|p| !is_token(p.as_bytes())) {
-            return Err(ConfigError::InvalidProtocol);
-        }
-        // budget: caller
-        self.protocols = preference.iter().map(ToString::to_string).collect();
+        self.protocols = Subprotocol::list(preference)?;
         Ok(self)
     }
 
@@ -588,7 +570,7 @@ impl AcceptPolicy {
         let mut list = Vec::with_capacity(hosts.len());
         for entry in hosts {
             match HostPort::parse(entry.as_bytes()) {
-                Some(hp) if !hp.empty_port => list.push(entry.to_string()),
+                Some(hp) if !hp.empty_port => list.push(Authority::new(entry.to_string(), hp)),
                 _ => return Err(ConfigError::InvalidHost),
             }
         }
@@ -620,8 +602,19 @@ impl AcceptPolicy {
     /// ```
     #[must_use]
     pub fn with_secure(mut self, secure: bool) -> Self {
-        self.secure = Some(secure);
+        self.endpoint = Endpoint::Known(if secure {
+            Transport::Tls
+        } else {
+            Transport::Plain
+        });
         self
+    }
+
+    /// The public transport used for same-origin and default-port checks.
+    /// Defaults to [`Endpoint::BehindProxy`] when no transport was specified.
+    #[must_use]
+    pub fn endpoint(&self) -> Endpoint {
+        self.endpoint
     }
 
     /// The keepalive of accepted connections, if set.
@@ -640,27 +633,25 @@ impl AcceptPolicy {
     ///
     /// See [`with_hosts`](Self::with_hosts).
     pub fn hosts(&self) -> impl Iterator<Item = &str> {
-        self.hosts.iter().map(String::as_str)
+        self.hosts.iter().map(|host| host.text.as_str())
     }
 
     /// Whether `host` is allowed by the `Host` list (always, when empty).
-    fn host_allowed(&self, host: &str) -> bool {
+    fn host_allowed(&self, got: HostPort<'_>) -> bool {
         if self.hosts.is_empty() {
             return true;
         }
-        let Some(got) = HostPort::parse(trim_ows(host.as_bytes())) else {
-            return false;
-        };
         if got.empty_port {
             return false;
         }
-        let default = self.secure.map(|tls| if tls { 443 } else { 80 });
-        let effective = |port: Option<u16>| port.or(default);
+        let default = match self.endpoint {
+            Endpoint::Known(transport) => Some(transport.default_port()),
+            Endpoint::BehindProxy => None,
+        };
         self.hosts.iter().any(|entry| {
-            HostPort::parse(entry.as_bytes()).is_some_and(|want| {
-                want.host.eq_ignore_ascii_case(&got.host)
-                    && effective(want.port) == effective(got.port)
-            })
+            let want = entry.view(&entry.text);
+            want.host.eq_ignore_ascii_case(&got.host)
+                && want.port.or(default) == got.port.or(default)
         })
     }
 
@@ -736,16 +727,17 @@ impl AcceptPolicy {
         &self,
         handshake: &'h ServerHandshake,
     ) -> Result<Decision<'h>, RequestRefusal> {
-        if !self.host_allowed(handshake.host()) {
+        let authority = handshake.authority();
+        if !self.host_allowed(authority) {
             return Err(RequestRefusal::HostRefused);
         }
         if !self
             .origins
-            .permits_on_transport(handshake.origin(), handshake.host(), self.secure)
+            .permits_on_transport(handshake.origin(), Some(authority), self.endpoint)
         {
             return Err(RequestRefusal::OriginRefused);
         }
-        let protocol = handshake.select_protocol(self.protocols.iter().map(String::as_str));
+        let protocol = handshake.select_protocol(self.protocols.iter().map(Subprotocol::as_str));
         if protocol.is_none() && self.require_protocol {
             return Err(RequestRefusal::ProtocolRequired);
         }
@@ -756,273 +748,10 @@ impl AcceptPolicy {
     }
 }
 
-impl ServerHandshake {
-    /// Applies `policy`, appends the `101` response with the selected
-    /// subprotocol to `out`, and returns the server [`Connection`] with the
-    /// policy's limits.
-    ///
-    /// # Errors
-    ///
-    /// As [`AcceptPolicy::check`]; nothing is written. Answer with
-    /// [`RequestRefusal::write_response`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_ws::{AcceptPolicy, RequestRefusal, ServerHandshake};
-    ///
-    /// let request = b"GET / HTTP/1.1\r\nHost: a.example\r\nUpgrade: websocket\r\n\
-    ///     Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-    ///     Sec-WebSocket-Version: 13\r\nOrigin: https://evil.example\r\n\r\n";
-    /// let (h, _) = ServerHandshake::from_head(request)?.expect("complete");
-    /// let mut out = Vec::new();
-    /// let refused = h.accept(&AcceptPolicy::new(), &mut out).unwrap_err();
-    /// assert_eq!(refused, RequestRefusal::OriginRefused);
-    /// refused.write_response(&mut out);
-    /// assert!(out.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    pub fn accept(
-        &self,
-        policy: &AcceptPolicy,
-        out: &mut Vec<u8>,
-    ) -> Result<Connection, RequestRefusal> {
-        let decision = policy.check(self)?;
-        decision.write_response(out);
-        Ok(policy.connection())
-    }
-}
-
-/// Appends a complete refusal response: `HTTP/1.1 <status> <reason>`,
-/// `content-length: 0`, `connection: close`, and `retry-after` when given.
-/// For refusals a server decides itself: 403 by policy, 429 for a rate
-/// limit, 503 when shedding load. (A [`RequestRefusal`] writes its own
-/// with [`RequestRefusal::write_response`].)
-///
-/// # Errors
-///
-/// [`ConfigError::InvalidStatus`] for a status outside 400 to 599;
-/// nothing is written.
-///
-/// # Examples
-///
-/// ```
-/// let mut out = Vec::new();
-/// straumr_ws::write_refusal(503, Some(30), &mut out)?;
-/// assert_eq!(out, b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\
-///     connection: close\r\nretry-after: 30\r\n\r\n");
-/// assert!(straumr_ws::write_refusal(200, None, &mut out).is_err());
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
-pub fn write_refusal(
-    status: u16,
-    retry_after_seconds: Option<u32>,
-    out: &mut Vec<u8>,
-) -> Result<(), ConfigError> {
-    if !(400..=599).contains(&status) {
-        return Err(ConfigError::InvalidStatus);
-    }
-    // budget: fixed: the status line and optional retry delay.
-    write_refusal_head(status, out);
-    out.extend_from_slice(REFUSAL_FIELDS);
-    if let Some(secs) = retry_after_seconds {
-        out.extend_from_slice(std::format!("retry-after: {secs}\r\n").as_bytes());
-    }
-    out.extend_from_slice(b"\r\n");
-    Ok(())
-}
-
-/// An accepted connection: write [`response`](Self::response) to the
-/// transport, then drive [`connection`](Self::connection), which holds
-/// every byte that followed the head.
-#[non_exhaustive]
-#[derive(Debug)]
-pub struct Accepted {
-    /// The `101 Switching Protocols` response.
-    pub response: Vec<u8>,
-    /// The server end, holding the frames that followed the head.
-    pub connection: Connection,
-    /// The request, for routing on its target.
-    pub handshake: ServerHandshake,
-}
-
-/// Accepts a WebSocket from a socket's first bytes, in one call.
-///
-/// `bytes` starts with the request head. Until the head is complete the
-/// result is `Ok(None)`: read more, append, and call again. Then the request
-/// is validated, the same-origin policy applied ([`AcceptPolicy::new`]),
-/// the `101` written, and a server [`Connection`] built and fed the bytes
-/// that followed the head.
-///
-/// Each call scans `bytes` from the start; when the head arrives in many
-/// small reads, use an [`Acceptor`], which scans each byte once.
-///
-/// The default policy accepts any `Host`. A service on a private address
-/// (a development daemon on `127.0.0.1`, an agent RPC) is open to DNS
-/// rebinding: a page on the attacker's domain, resolved to that address,
-/// sends a matching `Host` and `Origin` of its own choosing. Such a
-/// service should accept through an [`AcceptPolicy`] with
-/// [`with_hosts`](AcceptPolicy::with_hosts).
-///
-/// # Errors
-///
-/// Every [`RequestRefusal`] of [`ServerHandshake::from_head`], plus
-/// [`RequestRefusal::OriginRefused`]. Answer with
-/// [`RequestRefusal::write_response`] and close the transport.
-///
-/// # Examples
-///
-/// ```
-/// use straumr_ws::Event;
-///
-/// let mut wire = b"GET /chat HTTP/1.1\r\nHost: chat.example\r\nUpgrade: websocket\r\n\
-///     Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-///     Origin: https://chat.example\r\nSec-WebSocket-Version: 13\r\n\r\n".to_vec();
-/// // A masked "Hello" right behind the head (RFC 6455 section 5.7).
-/// wire.extend_from_slice(&[0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]);
-///
-/// let mut accepted = straumr_ws::accept(&wire)?.expect("complete head");
-/// assert!(accepted.response.starts_with(b"HTTP/1.1 101 "));
-/// assert_eq!(accepted.handshake.target(), "/chat");
-/// match accepted.connection.poll()? {
-///     Event::Text(text) => assert_eq!(text, "Hello"),
-///     other => panic!("{other:?}"),
-/// }
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
-pub fn accept(bytes: &[u8]) -> Result<Option<Accepted>, RequestRefusal> {
-    Acceptor::new().read_growing(bytes)
-}
-
-/// The resumable form of [`accept`], for a head read in pieces: each byte
-/// of the head is scanned once over all calls (see [`HeadReader`]).
-///
-/// Pass the same buffer each time, grown at the end. One `Acceptor` accepts
-/// one connection.
-///
-/// # Examples
-///
-/// ```
-/// use straumr_ws::{AcceptPolicy, Acceptor, OriginPolicy};
-///
-/// let request = b"GET / HTTP/1.1\r\nHost: a.example\r\nUpgrade: websocket\r\n\
-///     Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-///     Sec-WebSocket-Version: 13\r\nOrigin: https://app.example\r\n\r\n";
-/// let policy = AcceptPolicy::new().with_origins(OriginPolicy::allow(&["https://app.example"])?);
-/// let mut acceptor = Acceptor::with_policy(policy);
-/// let mut buffer = Vec::new();
-/// let mut accepted = None;
-/// for piece in request.chunks(7) {
-///     buffer.extend_from_slice(piece);
-///     if let Some(a) = acceptor.accept(&buffer)? {
-///         accepted = Some(a);
-///     }
-/// }
-/// assert!(accepted.expect("complete").response.starts_with(b"HTTP/1.1 101 "));
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
-#[derive(Clone, Debug, Default)]
-pub struct Acceptor {
-    reader: HeadReader<RequestRefusal>,
-    policy: AcceptPolicy,
-}
-
-impl Acceptor {
-    /// An acceptor with the default policy ([`AcceptPolicy::new`]).
-    ///
-    /// # Examples
-    ///
-    /// See [`Acceptor`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// An acceptor with `policy`.
-    ///
-    /// # Examples
-    ///
-    /// See [`Acceptor`].
-    #[must_use]
-    pub fn with_policy(policy: AcceptPolicy) -> Self {
-        Self {
-            reader: HeadReader::new(),
-            policy,
-        }
-    }
-
-    pub(crate) fn reply(
-        &mut self,
-        bytes: &[u8],
-    ) -> Result<Option<Accepted>, (RequestRefusal, Vec<u8>)> {
-        self.read_growing(bytes).map_err(|error| {
-            let mut response = Vec::new();
-            error.write_response(&mut response);
-            (error, response)
-        })
-    }
-
-    /// As [`accept`], over the buffer seen so far.
-    ///
-    /// # Errors
-    ///
-    /// As [`accept`]; [`HeadReadError::BufferShrank`] when `bytes` is
-    /// shorter than on the previous call.
-    ///
-    /// # Examples
-    ///
-    /// See [`Acceptor`].
-    pub fn accept(
-        &mut self,
-        bytes: &[u8],
-    ) -> Result<Option<Accepted>, HeadReadError<RequestRefusal>> {
-        let parsed = self.reader.server(bytes)?;
-        self.finish(bytes, parsed).map_err(HeadReadError::Rejected)
-    }
-
-    fn read_growing(&mut self, bytes: &[u8]) -> Result<Option<Accepted>, RequestRefusal> {
-        let parsed = self.reader.read_server(bytes)?;
-        self.finish(bytes, parsed)
-    }
-
-    fn finish(
-        &self,
-        bytes: &[u8],
-        parsed: Option<(ServerHandshake, usize)>,
-    ) -> Result<Option<Accepted>, RequestRefusal> {
-        let Some((handshake, head_len)) = parsed else {
-            return Ok(None);
-        };
-        // budget: max_head: the 101 response (`write_response`)
-        let mut response = Vec::with_capacity(160);
-        let mut connection = handshake.accept(&self.policy, &mut response)?;
-        let rest = bytes.get(head_len..).unwrap_or(&[]);
-        connection.feed_all(rest);
-        Ok(Some(Accepted {
-            response,
-            connection,
-            handshake,
-        }))
-    }
-}
-
-pub(crate) const REFUSAL_FIELDS: &[u8] = b"content-length: 0\r\nconnection: close\r\n";
-
-pub(crate) fn write_refusal_head(status: u16, out: &mut Vec<u8>) {
-    let reason = match straumr_http_core::reason_phrase(status) {
-        "" if status < 500 => "Client Error",
-        "" => "Server Error",
-        known => known,
-    };
-    // budget: fixed
-    out.extend_from_slice(b"HTTP/1.1 ");
-    out.extend_from_slice(std::format!("{status} {reason}").as_bytes());
-    out.extend_from_slice(b"\r\n");
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::write_refusal;
 
     #[test]
     fn test_origin_allowlist_bypass_attempts_refused() {
@@ -1089,12 +818,10 @@ mod tests {
                 .allow_missing(false)
                 .permits(None, "a")
         );
-        // An entry built by hand that does not parse never matches.
-        let raw = OriginPolicy::AllowList {
-            origins: std::vec!["not an origin".to_string()],
-            allow_missing: false,
-        };
-        assert!(!raw.permits(Some("not an origin"), "a"));
+        assert_eq!(
+            OriginPolicy::allow(&["not an origin"]),
+            Err(ConfigError::InvalidOrigin)
+        );
     }
 
     fn handshake(host: &str, origin: Option<&str>) -> ServerHandshake {
@@ -1149,6 +876,15 @@ mod tests {
 
     #[test]
     fn test_secure_same_origin_pins_scheme() {
+        assert_eq!(AcceptPolicy::new().endpoint(), Endpoint::BehindProxy);
+        assert_eq!(
+            AcceptPolicy::new().with_secure(true).endpoint(),
+            Endpoint::Known(Transport::Tls)
+        );
+        assert_eq!(
+            AcceptPolicy::new().with_secure(false).endpoint(),
+            Endpoint::Known(Transport::Plain)
+        );
         let wss = AcceptPolicy::new().with_secure(true);
         assert!(
             wss.check(&handshake("a.example", Some("HTTPS://a.example")))

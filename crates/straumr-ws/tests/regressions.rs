@@ -343,7 +343,9 @@ fn test_debug_omits_query_and_header_values() {
 
     let c = ClientHandshake::with_nonce([7; 16])
         .with_header("Authorization", b"Bearer s3cret")
-        .with_header("Cookie", b"id=s3cret");
+        .unwrap()
+        .with_header("Cookie", b"id=s3cret")
+        .unwrap();
     let text = format!("{c:?}");
     assert!(
         text.contains("Authorization") && !text.contains("s3cret"),
@@ -501,8 +503,8 @@ fn test_client_upgrade_must_be_websocket_alone() {
         ]
     };
     assert_eq!(
-        client.verify(101, fields(b"WebSocket")).map(|v| v.protocol),
-        Ok(None)
+        client.verify(101, fields(b"WebSocket")),
+        Ok(Some(straumr_ws::OpeningResponse::Opened { protocol: None }))
     );
     assert_eq!(
         client.verify(101, fields(b"websocket, h2c")),

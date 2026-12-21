@@ -204,7 +204,9 @@ content-length: 0\r\nconnection: close\r\n\r\n"
 fn test_client_handshake_raw_heads_round_trip() {
     let client = ClientHandshake::with_nonce(*b"the sample nonce")
         .with_protocols(&["chat", "superchat"])
-        .with_origin("http://example.com");
+        .unwrap()
+        .with_origin("http://example.com")
+        .unwrap();
     let mut request = Vec::new();
     client
         .write_request("server.example.com", "/chat", &mut request)
@@ -223,8 +225,13 @@ fn test_client_handshake_raw_heads_round_trip() {
         .unwrap()
         .write_response(&mut response);
     response.extend_from_slice(&[0x81, 0x00]); // first frame right behind
-    let (verified, head_len) = client.verify_head(&response).unwrap().unwrap();
-    assert_eq!(verified.protocol, Some("superchat"));
+    let (answer, head_len) = client.verify_head(&response).unwrap().unwrap();
+    assert_eq!(
+        answer,
+        straumr_ws::OpeningResponse::Opened {
+            protocol: Some("superchat")
+        }
+    );
     assert_eq!(&response[head_len..], [0x81, 0x00]);
     for cut in 0..head_len {
         assert_eq!(client.verify_head(&response[..cut]), Ok(None));
@@ -234,10 +241,14 @@ fn test_client_handshake_raw_heads_round_trip() {
 #[test]
 fn test_client_verify_head_bad_responses_refused() {
     let client = ClientHandshake::with_nonce([1; 16]);
-    assert_eq!(
-        client.verify_head(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n"),
-        Err(ResponseRejected::NotSwitching(403))
-    );
+    let wire = b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n";
+    let (straumr_ws::OpeningResponse::Refused(refusal), len) =
+        client.verify_head(wire).unwrap().unwrap()
+    else {
+        panic!("unexpected upgrade")
+    };
+    assert_eq!((refusal.status(), len), (403, wire.len()));
+    assert_eq!(refusal.header("Content-Length"), Some(&b"0"[..]));
     assert_eq!(
         client.verify_head(b"HTTP/1.1 101\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\r\n"),
         Err(ResponseRejected::AcceptMismatch)
@@ -250,14 +261,19 @@ fn test_client_verify_head_bad_responses_refused() {
         client.verify_head(b"HTTP/1.1 1O1 OK\r\n\r\n"),
         Err(ResponseRejected::MalformedHead)
     );
-    let mut out = Vec::new();
-    assert_eq!(
-        ClientHandshake::with_nonce([0; 16])
-            .with_origin("http://a b")
-            .write_request("a", "/", &mut out),
-        Err(ConfigError::InvalidOrigin)
-    );
-    assert!(out.is_empty());
+    for bad in [
+        "http://a b",
+        "http://a/",
+        "https://a:",
+        "garbage",
+        " https://a",
+        "https://a\t",
+    ] {
+        assert_eq!(
+            client.clone().with_origin(bad),
+            Err(ConfigError::InvalidOrigin)
+        );
+    }
 }
 
 #[test]
@@ -322,10 +338,32 @@ proptest! {
         let mut response = Vec::new();
         AcceptPolicy::new().check(&server).unwrap().write_response(&mut response);
         prop_assert_eq!(
-            client.verify_head(&response).map(|r| r.map(|(v, len)| (v.protocol, len))),
-            Ok(Some((None, response.len())))
+            client.verify_head(&response),
+            Ok(Some((straumr_ws::OpeningResponse::Opened {protocol: None}, response.len())))
         );
     }
+}
+
+#[test]
+fn retained_request_text_and_protocol_ranges_at_the_limit() {
+    let mut fields = base_fields();
+    let tokens: Vec<_> = (0..ServerHandshake::MAX_PROTOCOLS)
+        .map(|i| format!("v{i}"))
+        .collect();
+    let offered = tokens.join(", ");
+    fields.push(("Sec-WebSocket-Protocol", offered.as_bytes()));
+    let other = b"a.example".len() + tokens.iter().map(String::len).sum::<usize>();
+    let mut target = format!("/{}", "x".repeat(ServerHandshake::MAX_HEAD - other - 1));
+    let hs = ServerHandshake::from_request("GET", &target, fields.iter().copied()).unwrap();
+    assert_eq!(hs.target(), target);
+    assert_eq!(hs.host(), "a.example");
+    assert_eq!(hs.origin(), None);
+    assert!(hs.protocols().eq(tokens.iter().map(String::as_str)));
+    target.push('x');
+    assert_eq!(
+        ServerHandshake::from_request("GET", &target, fields),
+        Err(RequestRefusal::HeadTooLarge)
+    );
 }
 
 fn base_fields() -> Vec<(&'static str, &'static [u8])> {
@@ -399,7 +437,7 @@ fn test_extra_headers_reserved_and_bad_values_refused() {
     ] {
         let h = straumr_ws::ClientHandshake::with_nonce([0; 16]).with_header(name, value);
         assert_eq!(
-            h.write_request("a", "/", &mut out),
+            h,
             Err(straumr_ws::ConfigError::InvalidExtraHeader),
             "{name}"
         );

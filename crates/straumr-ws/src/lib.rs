@@ -92,6 +92,7 @@
 #![warn(missing_docs)]
 
 pub mod blocking;
+mod client;
 mod close;
 mod conn;
 #[cfg(feature = "dial")]
@@ -100,19 +101,20 @@ mod ending;
 mod error;
 pub mod frame;
 mod grammar;
-mod handshake;
 mod head;
 mod keepalive;
 mod keys;
 mod limits;
 mod message;
-mod policy;
+mod opening;
 mod prepared;
+mod server;
 #[cfg(feature = "tokio")]
 pub mod tokio;
 mod upgrade;
 mod url;
 
+pub use client::{ClientHandshake, OpeningResponse};
 pub use close::{CloseCode, CloseFrame, OwnedCloseFrame};
 pub use conn::{Connection, Event, Role, Sender, State};
 #[cfg(feature = "dial")]
@@ -121,21 +123,20 @@ pub use error::{
     CallRefusal, ConfigError, Error, HeadReadError, RequestRefusal, ResponseRejected, UrlError,
     WsError,
 };
-pub use handshake::{
-    AcceptKey, ClientHandshake, HeadReader, ServerHandshake, Verified, accept_key,
-};
-pub use head::Refusal;
+pub use head::{HeadReader, Refusal};
 pub use keepalive::{Keepalive, Millis, Tick};
+pub use keys::{AcceptKey, accept_key};
 pub use limits::Limits;
 pub use message::{Message, MessageKind, Received, Stats};
-pub use policy::{
+pub use prepared::PreparedMessage;
+pub use server::ServerHandshake;
+pub use server::{
     AcceptPolicy, Accepted, Acceptor, Decision, OriginPolicy, ResponseFields, accept, write_refusal,
 };
-pub use prepared::PreparedMessage;
 #[cfg(feature = "dial")]
 pub use straumr_http::{Connector, Direct, TlsPolicy};
 pub use upgrade::Upgrade;
-pub use url::WsUrl;
+pub use url::{Endpoint, Scheme, Transport, WsUrl};
 
 #[cfg(test)]
 mod tests {

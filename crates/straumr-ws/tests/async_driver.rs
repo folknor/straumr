@@ -80,7 +80,9 @@ async fn test_async_tcp_echo_and_close_both_roles() {
     let offer = ClientHandshake::try_new()
         .unwrap()
         .with_protocols(&["jmap"])
-        .with_header("authorization", b"Bearer t");
+        .unwrap()
+        .with_header("authorization", b"Bearer t")
+        .unwrap();
     let stream = TcpStream::connect(&addr).await.unwrap();
     let (mut ws, protocol) = ws::connect_with(stream, &addr, "/ws?x=1", &offer)
         .await
@@ -124,7 +126,8 @@ async fn test_async_refusals_reach_both_ends() {
     let (a, b) = duplex(4096);
     let hs = ClientHandshake::try_new()
         .unwrap()
-        .with_origin("https://evil.example");
+        .with_origin("https://evil.example")
+        .unwrap();
     let (s, c) = tokio::join!(ws::accept(a), ws::connect_with(b, "a.example", "/", &hs));
     assert!(matches!(
         s.unwrap_err(),

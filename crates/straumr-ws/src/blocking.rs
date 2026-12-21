@@ -71,33 +71,41 @@ use std::{
 };
 
 use crate::{
+    AcceptPolicy, ClientHandshake, ServerHandshake,
     close::CloseCode,
     conn::{Connection, Polled},
     ending::{Attempts, Driver, ReadFeedback, Request, Step},
     error::{Error, WsError, is_timeout},
-    handshake::{ClientHandshake, HeadReader, ServerHandshake},
     message::{Message, Received},
-    policy::{AcceptPolicy, Acceptor},
+    opening::{self, OpeningIo},
 };
 
 #[cfg(feature = "dial")]
 pub use crate::dial::blocking::{Stream, dial};
 
-/// Reads up to one handshake chunk while the head is incomplete.
-fn read_some<S: Read>(stream: &mut S, buf: &mut Vec<u8>) -> Result<(), Error> {
-    let mut chunk = [0u8; crate::head::HEAD_CHUNK];
-    loop {
-        match stream.read(&mut chunk) {
-            Ok(0) => return Err(Error::Io(io::ErrorKind::UnexpectedEof.into())),
-            Ok(n) => {
-                // budget: max_head: the callers stop at `MAX_HEAD`
-                // (`HeadTooLarge`), so this holds at most that plus one read.
-                buf.extend_from_slice(chunk.get(..n).unwrap_or(&[]));
-                return Ok(());
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(Error::Io(e)),
-        }
+struct Blocking<'a, S>(&'a mut S);
+
+impl<S: Read + Write> OpeningIo for Blocking<'_, S> {
+    async fn read(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
+        self.0.read(chunk)
+    }
+
+    async fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.0.write_all(bytes)?;
+        self.0.flush()
+    }
+}
+
+// Blocking's two operations always complete on the first poll. No
+// executor or runtime is needed for this instantiation of the driver.
+fn complete<T>(work: impl Future<Output = T>) -> T {
+    use std::{
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+    match pin!(work).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(result) => result,
+        Poll::Pending => unreachable!("blocking I/O never yields"),
     }
 }
 
@@ -134,7 +142,7 @@ pub fn accept<S: Read + Write>(stream: S) -> Result<WebSocket<S>, Error> {
 /// let listener = TcpListener::bind("127.0.0.1:0")?;
 /// # let addr = listener.local_addr()?;
 /// # let client = std::thread::spawn(move || {
-/// #     let hs = ClientHandshake::try_new().unwrap().with_origin("https://app.example");
+/// #     let hs = ClientHandshake::try_new().unwrap().with_origin("https://app.example").unwrap();
 /// #     let stream = std::net::TcpStream::connect(addr).unwrap();
 /// #     blocking::connect_with(stream, &addr.to_string(), "/chat", &hs).unwrap();
 /// # });
@@ -234,28 +242,7 @@ fn accept_handshake<S: Read + Write>(
     stream: &mut S,
     policy: &AcceptPolicy,
 ) -> Result<crate::Accepted, Error> {
-    let mut acceptor = Acceptor::with_policy(policy.clone());
-    let mut buf = Vec::new();
-    loop {
-        read_some(stream, &mut buf)?;
-        match acceptor.reply(&buf) {
-            Ok(None) => {}
-            Ok(Some(accepted)) => {
-                stream.write_all(&accepted.response)?;
-                stream.flush()?;
-                return Ok(accepted);
-            }
-            Err((refused, response)) => {
-                // Best effort: the refusal is the error that matters.
-                if let Err(error) = stream.write_all(&response).and_then(|()| stream.flush()) {
-                    straumr_diagnostics::report!(
-                        straumr_diagnostics::Event::WsRefusalWriteFailed { kind: error.kind() }
-                    );
-                }
-                return Err(Error::Request(refused));
-            }
-        }
-    }
+    complete(opening::accept(&mut Blocking(stream), policy))
 }
 
 /// Opens a WebSocket over `stream` as a client: writes the request for
@@ -318,7 +305,7 @@ pub fn connect<S: Read + Write>(stream: S, host: &str, path: &str) -> Result<Web
 /// #     let policy = AcceptPolicy::new().with_protocols(&["rpc.v2"]).unwrap();
 /// #     blocking::accept_with(listener.accept().unwrap().0, &policy).unwrap();
 /// # });
-/// let hs = ClientHandshake::try_new()?.with_protocols(&["rpc.v2"]).with_header("authorization", b"Bearer t");
+/// let hs = ClientHandshake::try_new()?.with_protocols(&["rpc.v2"])?.with_header("authorization", b"Bearer t")?;
 /// let stream = TcpStream::connect(&addr)?;
 /// let (ws, protocol) = blocking::connect_with(stream, &addr, "/rpc", &hs)?;
 /// assert_eq!(protocol.as_deref(), Some("rpc.v2"));
@@ -334,17 +321,9 @@ pub fn connect_with<S: Read + Write>(
     path: &str,
     handshake: &ClientHandshake,
 ) -> Result<(WebSocket<S>, Option<String>), Error> {
-    let ClientOpening {
-        connection,
-        bytes,
-        head_len,
-        protocol,
-    } = connect_handshake(&mut stream, host, path, handshake)?;
-    let ws = WebSocket::from_upgraded(
-        stream,
-        bytes.get(head_len..).unwrap_or_default(),
-        connection,
-    );
+    let (opening::Opened { protocol, leftover }, connection) =
+        connect_handshake(&mut stream, host, path, handshake)?;
+    let ws = WebSocket::from_upgraded(stream, &leftover, connection);
     Ok((ws, protocol))
 }
 
@@ -367,27 +346,12 @@ pub fn connect_tcp_until(
     handshake: &ClientHandshake,
     deadline: Instant,
 ) -> Result<(WebSocket<std::net::TcpStream>, Option<String>), Error> {
-    let ClientOpening {
-        connection,
-        bytes,
-        head_len,
-        protocol,
-    } = tcp_opening(&mut stream, deadline, |opening| {
-        connect_handshake(opening, host, path, handshake)
-    })?;
-    let ws = WebSocket::from_upgraded(
-        stream,
-        bytes.get(head_len..).unwrap_or_default(),
-        connection,
-    );
+    let (opening::Opened { protocol, leftover }, connection) =
+        tcp_opening(&mut stream, deadline, |opening| {
+            connect_handshake(opening, host, path, handshake)
+        })?;
+    let ws = WebSocket::from_upgraded(stream, &leftover, connection);
     Ok((ws, protocol))
-}
-
-struct ClientOpening {
-    connection: Connection,
-    bytes: Vec<u8>,
-    head_len: usize,
-    protocol: Option<String>,
 }
 
 fn connect_handshake<S: Read + Write>(
@@ -395,26 +359,13 @@ fn connect_handshake<S: Read + Write>(
     host: &str,
     path: &str,
     handshake: &ClientHandshake,
-) -> Result<ClientOpening, Error> {
-    let mut request = Vec::new();
-    handshake.write_request(host, path, &mut request)?;
-    stream.write_all(&request)?;
-    stream.flush()?;
-    let mut reader = HeadReader::new();
-    let mut buf = Vec::new();
-    loop {
-        read_some(stream, &mut buf)?;
-        if let Some((verified, len)) = reader.upgrade(handshake, &buf)? {
-            // budget: max_head: a protocol this client offered
-            let protocol = verified.protocol.map(String::from);
-            return Ok(ClientOpening {
-                connection: handshake.connection()?,
-                bytes: buf,
-                head_len: len,
-                protocol,
-            });
-        }
-    }
+) -> Result<(opening::Opened, Connection), Error> {
+    complete(opening::connect(
+        &mut Blocking(stream),
+        host,
+        path,
+        handshake,
+    ))
 }
 
 /// A WebSocket over a blocking stream.

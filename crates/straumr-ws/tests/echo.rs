@@ -149,9 +149,14 @@ fn connect(
         .unwrap();
     stream.write_all(&request).unwrap();
     let (selected, rest) = read_head(&mut stream, |buf| {
-        handshake
-            .verify_head(buf)
-            .map(|result| result.map(|(v, n)| (v.protocol.map(str::to_string), n)))
+        handshake.verify_head(buf).map(|result| {
+            result.map(|(answer, n)| {
+                let straumr_ws::OpeningResponse::Opened { protocol } = answer else {
+                    panic!("refused")
+                };
+                (protocol.map(str::to_string), n)
+            })
+        })
     })
     .unwrap();
     let mut conn = Connection::client();
@@ -164,7 +169,9 @@ fn test_echo_localhost_socket_round_trip() {
     let (addr, server) = spawn_server();
     let handshake = ClientHandshake::new()
         .with_protocols(&["chat", "echo"])
-        .with_origin("http://allowed.example");
+        .unwrap()
+        .with_origin("http://allowed.example")
+        .unwrap();
     let (mut stream, mut conn, selected) = connect(addr, &handshake);
     assert_eq!(selected.as_deref(), Some("echo"));
 
@@ -237,6 +244,7 @@ fn test_echo_foreign_origin_refused_by_policy() {
     let mut request = Vec::new();
     ClientHandshake::new()
         .with_origin("http://evil.example")
+        .unwrap()
         .write_request(&addr.to_string(), "/echo", &mut request)
         .unwrap();
     stream.write_all(&request).unwrap();

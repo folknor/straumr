@@ -1,0 +1,231 @@
+use crate::{
+    AcceptPolicy, ConfigError, Connection, HeadReadError, HeadReader, RequestRefusal,
+    ServerHandshake,
+};
+
+/// Appends a complete refusal response: `HTTP/1.1 <status> <reason>`,
+/// `content-length: 0`, `connection: close`, and `retry-after` when given.
+/// For refusals a server decides itself: 403 by policy, 429 for a rate
+/// limit, 503 when shedding load. (A [`RequestRefusal`] writes its own
+/// with [`RequestRefusal::write_response`].)
+///
+/// # Errors
+///
+/// [`ConfigError::InvalidStatus`] for a status outside 400 to 599;
+/// nothing is written.
+///
+/// # Examples
+///
+/// ```
+/// let mut out = Vec::new();
+/// straumr_ws::write_refusal(503, Some(30), &mut out)?;
+/// assert_eq!(out, b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\
+///     connection: close\r\nretry-after: 30\r\n\r\n");
+/// assert!(straumr_ws::write_refusal(200, None, &mut out).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn write_refusal(
+    status: u16,
+    retry_after_seconds: Option<u32>,
+    out: &mut Vec<u8>,
+) -> Result<(), ConfigError> {
+    if !(400..=599).contains(&status) {
+        return Err(ConfigError::InvalidStatus);
+    }
+    // budget: fixed: the status line and optional retry delay.
+    write_refusal_head(status, out);
+    out.extend_from_slice(REFUSAL_FIELDS);
+    if let Some(secs) = retry_after_seconds {
+        out.extend_from_slice(std::format!("retry-after: {secs}\r\n").as_bytes());
+    }
+    out.extend_from_slice(b"\r\n");
+    Ok(())
+}
+
+/// An accepted connection: write [`response`](Self::response) to the
+/// transport, then drive [`connection`](Self::connection), which holds
+/// every byte that followed the head.
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct Accepted {
+    /// The `101 Switching Protocols` response.
+    pub response: Vec<u8>,
+    /// The server end, holding the frames that followed the head.
+    pub connection: Connection,
+    /// The request, for routing on its target.
+    pub handshake: ServerHandshake,
+}
+
+/// Accepts a WebSocket from a socket's first bytes, in one call.
+///
+/// `bytes` starts with the request head. Until the head is complete the
+/// result is `Ok(None)`: read more, append, and call again. Then the request
+/// is validated, the same-origin policy applied ([`AcceptPolicy::new`]),
+/// the `101` written, and a server [`Connection`] built and fed the bytes
+/// that followed the head.
+///
+/// Each call scans `bytes` from the start; when the head arrives in many
+/// small reads, use an [`Acceptor`], which scans each byte once.
+///
+/// The default policy accepts any `Host`. A service on a private address
+/// (a development daemon on `127.0.0.1`, an agent RPC) is open to DNS
+/// rebinding: a page on the attacker's domain, resolved to that address,
+/// sends a matching `Host` and `Origin` of its own choosing. Such a
+/// service should accept through an [`AcceptPolicy`] with
+/// [`with_hosts`](AcceptPolicy::with_hosts).
+///
+/// # Errors
+///
+/// Every [`RequestRefusal`] of [`ServerHandshake::from_head`], plus
+/// [`RequestRefusal::OriginRefused`]. Answer with
+/// [`RequestRefusal::write_response`] and close the transport.
+///
+/// # Examples
+///
+/// ```
+/// use straumr_ws::Event;
+///
+/// let mut wire = b"GET /chat HTTP/1.1\r\nHost: chat.example\r\nUpgrade: websocket\r\n\
+///     Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+///     Origin: https://chat.example\r\nSec-WebSocket-Version: 13\r\n\r\n".to_vec();
+/// // A masked "Hello" right behind the head (RFC 6455 section 5.7).
+/// wire.extend_from_slice(&[0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]);
+///
+/// let mut accepted = straumr_ws::accept(&wire)?.expect("complete head");
+/// assert!(accepted.response.starts_with(b"HTTP/1.1 101 "));
+/// assert_eq!(accepted.handshake.target(), "/chat");
+/// match accepted.connection.poll()? {
+///     Event::Text(text) => assert_eq!(text, "Hello"),
+///     other => panic!("{other:?}"),
+/// }
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn accept(bytes: &[u8]) -> Result<Option<Accepted>, RequestRefusal> {
+    Acceptor::new().read_growing(bytes)
+}
+
+/// The resumable form of [`accept`], for a head read in pieces: each byte
+/// of the head is scanned once over all calls (see [`HeadReader`]).
+///
+/// Pass the same buffer each time, grown at the end. One `Acceptor` accepts
+/// one connection.
+///
+/// # Examples
+///
+/// ```
+/// use straumr_ws::{AcceptPolicy, Acceptor, OriginPolicy};
+///
+/// let request = b"GET / HTTP/1.1\r\nHost: a.example\r\nUpgrade: websocket\r\n\
+///     Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+///     Sec-WebSocket-Version: 13\r\nOrigin: https://app.example\r\n\r\n";
+/// let policy = AcceptPolicy::new().with_origins(OriginPolicy::allow(&["https://app.example"])?);
+/// let mut acceptor = Acceptor::with_policy(policy);
+/// let mut buffer = Vec::new();
+/// let mut accepted = None;
+/// for piece in request.chunks(7) {
+///     buffer.extend_from_slice(piece);
+///     if let Some(a) = acceptor.accept(&buffer)? {
+///         accepted = Some(a);
+///     }
+/// }
+/// assert!(accepted.expect("complete").response.starts_with(b"HTTP/1.1 101 "));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct Acceptor {
+    reader: HeadReader<RequestRefusal>,
+    policy: AcceptPolicy,
+}
+
+impl Acceptor {
+    /// An acceptor with the default policy ([`AcceptPolicy::new`]).
+    ///
+    /// # Examples
+    ///
+    /// See [`Acceptor`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// An acceptor with `policy`.
+    ///
+    /// # Examples
+    ///
+    /// See [`Acceptor`].
+    #[must_use]
+    pub fn with_policy(policy: AcceptPolicy) -> Self {
+        Self {
+            reader: HeadReader::new(),
+            policy,
+        }
+    }
+
+    pub(crate) fn reply(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<Option<Accepted>, (RequestRefusal, Vec<u8>)> {
+        self.read_growing(bytes).map_err(|error| {
+            let mut response = Vec::new();
+            error.write_response(&mut response);
+            (error, response)
+        })
+    }
+
+    /// As [`accept`], over the buffer seen so far.
+    ///
+    /// # Errors
+    ///
+    /// As [`accept`]; [`HeadReadError::BufferShrank`] when `bytes` is
+    /// shorter than on the previous call.
+    ///
+    /// # Examples
+    ///
+    /// See [`Acceptor`].
+    pub fn accept(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<Option<Accepted>, HeadReadError<RequestRefusal>> {
+        let parsed = self.reader.server(bytes)?;
+        self.finish(bytes, parsed).map_err(HeadReadError::Rejected)
+    }
+
+    fn read_growing(&mut self, bytes: &[u8]) -> Result<Option<Accepted>, RequestRefusal> {
+        let parsed = self.reader.read_server(bytes)?;
+        self.finish(bytes, parsed)
+    }
+
+    fn finish(
+        &self,
+        bytes: &[u8],
+        parsed: Option<(ServerHandshake, usize)>,
+    ) -> Result<Option<Accepted>, RequestRefusal> {
+        let Some((handshake, head_len)) = parsed else {
+            return Ok(None);
+        };
+        // budget: max_head: the 101 response (`write_response`)
+        let mut response = Vec::with_capacity(160);
+        let mut connection = handshake.accept(&self.policy, &mut response)?;
+        let rest = bytes.get(head_len..).unwrap_or(&[]);
+        connection.feed_all(rest);
+        Ok(Some(Accepted {
+            response,
+            connection,
+            handshake,
+        }))
+    }
+}
+
+pub(crate) const REFUSAL_FIELDS: &[u8] = b"content-length: 0\r\nconnection: close\r\n";
+
+pub(crate) fn write_refusal_head(status: u16, out: &mut Vec<u8>) {
+    let reason = match straumr_http_core::reason_phrase(status) {
+        "" if status < 500 => "Client Error",
+        "" => "Server Error",
+        known => known,
+    };
+    // budget: fixed
+    out.extend_from_slice(b"HTTP/1.1 ");
+    out.extend_from_slice(std::format!("{status} {reason}").as_bytes());
+    out.extend_from_slice(b"\r\n");
+}

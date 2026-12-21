@@ -2,7 +2,7 @@
 
 use std::io::{Cursor, Read, Write};
 
-use straumr_ws::{ClientHandshake, Error, Message, blocking};
+use straumr_ws::{ClientHandshake, Error, HeadReader, Message, OpeningResponse, blocking};
 
 const INTERIM: &[u8] =
     b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n";
@@ -24,6 +24,7 @@ fn assert_refused(error: Error) {
     assert_eq!(reply.header("link"), None);
 }
 
+#[derive(Debug)]
 struct Scripted(Cursor<Vec<u8>>);
 
 impl Read for Scripted {
@@ -40,6 +41,78 @@ impl Write for Scripted {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+#[test]
+fn one_shot_and_incremental_agree_at_every_interim_and_final_cut() {
+    let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+    for (wire, switches) in cases() {
+        let mut reader = HeadReader::new();
+        let end = wire.len() - 4;
+        for cut in 0..end {
+            let prefix = &wire[..cut];
+            assert_eq!(handshake.verify_head(prefix), Ok(None), "cut {cut}");
+            assert_eq!(reader.client(&handshake, prefix), Ok(None), "cut {cut}");
+        }
+        let answer = handshake.verify_head(&wire).unwrap();
+        assert_eq!(reader.client(&handshake, &wire).unwrap(), answer);
+        let (answer, consumed) = answer.unwrap();
+        assert_eq!(consumed, end);
+        match answer {
+            OpeningResponse::Opened { protocol } => {
+                assert!(switches);
+                assert_eq!(protocol, None);
+                assert_eq!(&wire[consumed..], b"\x81\x02hi");
+            }
+            OpeningResponse::Refused(reply) => {
+                assert!(!switches);
+                assert_eq!(&wire[consumed..], b"body");
+                assert_refused(Error::Refused(reply));
+            }
+        }
+    }
+}
+
+#[test]
+fn refusal_keeps_order_case_and_bytes_without_disclosing_values() {
+    let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+    let wire = b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: first\r\nwww-authenticate: second\r\nSet-Cookie: secret\xff\r\nX-Empty:\r\n\r\n";
+    let fields = [
+        ("WWW-Authenticate", &b"first"[..]),
+        ("www-authenticate", b"second"),
+        ("Set-Cookie", b"secret\xff"),
+        ("X-Empty", b""),
+    ];
+    let (answer, len) = handshake.verify_head(wire).unwrap().unwrap();
+    assert_eq!(len, wire.len());
+    assert_eq!(handshake.verify(103, fields), Ok(None));
+    assert_eq!(
+        handshake.verify(401, fields).unwrap().as_ref(),
+        Some(&answer)
+    );
+    let OpeningResponse::Refused(reply) = answer else {
+        panic!("unexpected upgrade")
+    };
+    assert_eq!(reply.headers().collect::<Vec<_>>(), fields);
+    assert_eq!(reply.header("WWW-AUTHENTICATE"), Some(&b"first"[..]));
+    assert!(!format!("{reply:?}").contains("secret"));
+    assert_eq!(reply.headers().collect::<Vec<_>>(), fields);
+}
+
+#[test]
+fn incomplete_response_at_eof_and_failed_refusal_write() {
+    let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+    let stream = Scripted(Cursor::new(INTERIM.to_vec()));
+    let err = blocking::connect_with(stream, "example.com", "/", &handshake).unwrap_err();
+    assert!(matches!(err, Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof));
+
+    // A fixed-size cursor has no room for the refusal once the head was read.
+    let mut bad = *b"POST / HTTP/1.1\r\nHost: a\r\n\r\n";
+    let result = blocking::accept(Cursor::new(&mut bad[..]));
+    assert!(matches!(
+        result,
+        Err(Error::Request(straumr_ws::RequestRefusal::NotGet))
+    ));
 }
 
 #[test]
@@ -108,7 +181,7 @@ async fn test_tokio_opening_deadline() {
 
 #[test]
 fn test_opening_response_budget_is_cumulative() {
-    use straumr_ws::{HeadReadError, HeadReader, ResponseRejected, ServerHandshake};
+    use straumr_ws::{HeadReadError, ResponseRejected, ServerHandshake};
     let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
     let mut reader = HeadReader::new();
     let ordinary = [INTERIM, SWITCH].concat();
@@ -130,6 +203,10 @@ fn test_opening_response_budget_is_cumulative() {
     large.extend_from_slice(b"\r\n\r\n");
     assert!(reader.client(&handshake, &large).unwrap().is_none());
     large.extend_from_slice(SWITCH);
+    assert_eq!(
+        handshake.verify_head(&large),
+        Err(ResponseRejected::HeadTooLarge)
+    );
     assert_eq!(
         reader.client(&handshake, &large),
         Err(HeadReadError::Rejected(ResponseRejected::HeadTooLarge))
