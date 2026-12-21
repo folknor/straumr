@@ -92,7 +92,7 @@ use std::{
     io,
     mem::MaybeUninit,
     ops::DerefMut,
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     task::{Context, Poll, Wake, Waker, ready},
     time::Duration,
@@ -103,6 +103,8 @@ use ::tokio::{
     task::coop::has_budget_remaining,
     time::{Instant, sleep_until},
 };
+
+use straumr_time::Deadline;
 
 use crate::{
     AcceptPolicy, ClientHandshake, ServerHandshake,
@@ -168,6 +170,8 @@ struct Slots {
     /// A poll is running: a wake is recorded, and delivered when it ends.
     polling: bool,
     fired: bool,
+    /// A half that was dropped, by side: its timer is nobody's any more.
+    gone: [bool; 2],
 }
 
 impl Slots {
@@ -184,8 +188,13 @@ impl Wakers {
         self.slots.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Only noted here, for the other half's next poll. The connection is not
+    /// locked: a half can be dropped from inside a poll that holds it.
     fn forget(&self, side: Side) {
-        let old = self.lock().slot(side).take();
+        let mut slots = self.lock();
+        slots.gone[side.index()] = true;
+        let old = slots.slot(side).take();
+        drop(slots);
         drop(old);
     }
 
@@ -236,6 +245,9 @@ where
     let replaced = {
         let mut slots = wakers.lock();
         slots.polling = true;
+        if slots.gone[side.other().index()] {
+            core.wanted[side.other().index()] = None;
+        }
         slots.slot(side).replace(mine)
     };
     let mut turn = Turn {
@@ -341,7 +353,8 @@ pub trait Clock: Send + Sync {
     fn now(&self) -> Instant;
 
     /// Wake the polling task and complete when [`Self::now`] reaches
-    /// `deadline`. The driver may drop the timer early.
+    /// `deadline`, which is at most [`straumr_time::MAX_WAIT`] ahead. The
+    /// driver may drop the timer early.
     fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
 }
 
@@ -358,7 +371,15 @@ impl Clock for TokioClock {
     }
 }
 
+/// The instant to arm a timer for, which can come before `end`.
+fn wake(now: Instant, end: Instant) -> Instant {
+    Deadline::at(end.into_std())
+        .wake(now.into_std())
+        .map_or(end, Instant::from_std)
+}
+
 struct Timer {
+    /// What the sleep is armed for, not always what a side wants.
     at: Instant,
     sleep: Pin<Box<dyn Future<Output = ()> + Send + Sync>>,
 }
@@ -388,9 +409,12 @@ impl<S> Core<S> {
             if self.timer.as_ref().is_some_and(|timer| timer.at > first) {
                 self.timer = None;
             }
-            let timer = self.timer.get_or_insert_with(|| Timer {
-                at: first,
-                sleep: self.clock.sleep_until(first),
+            let timer = self.timer.get_or_insert_with(|| {
+                let at = wake(self.clock.now(), first);
+                Timer {
+                    at,
+                    sleep: self.clock.sleep_until(at),
+                }
             });
             ready!(timer.sleep.as_mut().poll(turn.cx));
             self.timer = None;
@@ -404,6 +428,14 @@ impl<S> Core<S> {
             if self.wanted[own].is_some_and(|at| at <= now) {
                 self.wanted[own] = None;
                 return Poll::Ready(());
+            }
+            // The timer was short of what is still wanted. Arm the next one
+            // here, since this side may never be polled again. A clock whose
+            // sleeps are always ready runs out of budget instead, and then
+            // both sides go on.
+            if turn.spend().is_pending() {
+                turn.tell_other = true;
+                return Poll::Pending;
             }
         }
         Poll::Pending
@@ -814,12 +846,17 @@ async fn opening_until<T>(
     deadline: Instant,
     opening: impl Future<Output = Result<T, Error>>,
 ) -> Result<T, Error> {
-    if Instant::now() >= deadline {
-        return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+    let mut opening = pin!(opening);
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+        }
+        let at = wake(now, deadline);
+        if let Ok(result) = ::tokio::time::timeout_at(at, opening.as_mut()).await {
+            return result;
+        }
     }
-    ::tokio::time::timeout_at(deadline, opening)
-        .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
 
 // ---------------------------------------------------------------------------

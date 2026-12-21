@@ -29,7 +29,7 @@ enum Timeout {
 impl Timeout {
     fn from_duration(duration: Option<Duration>) -> Self {
         match duration {
-            None | Some(Duration::MAX) => Self::Off,
+            None => Self::Off,
             Some(duration) => Self::After(ClockMillis::new(Millis::from_duration(duration))),
         }
     }

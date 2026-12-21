@@ -202,7 +202,7 @@ impl Pool {
         key: &'a Arc<url::Origin>,
         partition: RoutePartition,
         started: Instant,
-        deadline: &Deadline<&dyn Clock>,
+        deadline: &Cutoff<&dyn Clock>,
     ) -> Result<Checkout<'a>> {
         let Admission {
             gate,
@@ -293,9 +293,9 @@ mod tests {
         Arc::new(Url::parse(&format!("https://{host}/")).unwrap().origin())
     }
 
-    fn deadline(cfg: &Config) -> Deadline<&dyn Clock> {
-        Deadline::new(
-            Instant::now() + Duration::from_secs(1),
+    fn deadline(cfg: &Config) -> Cutoff<&dyn Clock> {
+        Cutoff::new(
+            Deadline::after(Instant::now(), Duration::from_secs(1)),
             cfg.clock.as_ref(),
             Driver::Tokio,
         )
@@ -381,7 +381,7 @@ mod tests {
         };
         let mut waiter = std::pin::pin!(pool.checkout(&a, path(), now, &end));
         assert!(poll_once(&mut waiter).await.is_none());
-        let expired = Deadline::new(now, cfg.clock.as_ref(), Driver::Tokio);
+        let expired = Cutoff::new(now.into(), cfg.clock.as_ref(), Driver::Tokio);
         assert_eq!(
             pool.checkout(&a, path(), now, &expired)
                 .await

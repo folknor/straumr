@@ -111,11 +111,6 @@ mod request;
     feature = "high-level-client",
     any(feature = "blocking", feature = "tokio")
 ))]
-use clock::after;
-#[cfg(all(
-    feature = "high-level-client",
-    any(feature = "blocking", feature = "tokio")
-))]
 pub use request::*;
 #[cfg(all(
     feature = "high-level-client",
@@ -134,6 +129,8 @@ use {
 mod clock;
 #[cfg(any(feature = "blocking", feature = "tokio"))]
 pub use clock::{Clock, Sleep, SystemClock};
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+pub use straumr_time::Deadline;
 
 #[cfg(all(
     feature = "high-level-client",

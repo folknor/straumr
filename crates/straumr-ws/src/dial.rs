@@ -14,8 +14,8 @@ use std::{
 
 use futures_lite::{AsyncRead, AsyncWrite, future};
 use straumr_http::{
-    ClientLimits, Clock, ConnectStage, Connector, Direct, Driver, Duplex, Error as HttpError,
-    ErrorKind, Protocol, SystemClock, Target, TlsPolicy,
+    ClientLimits, Clock, ConnectStage, Connector, Deadline, Direct, Driver, Duplex,
+    Error as HttpError, ErrorKind, Protocol, SystemClock, Target, TlsPolicy,
 };
 
 use crate::{
@@ -116,7 +116,7 @@ impl Dialer {
 
     /// The time for everything from the name lookup to the verified `101`,
     /// proxies and TLS included. A connector may have a shorter limit of its
-    /// own: `ProxyConnector` does.
+    /// own: `ProxyConnector` does. [`Duration::MAX`] turns it off.
     ///
     /// # Examples
     ///
@@ -209,11 +209,7 @@ impl Dialer {
         handshake: &ClientHandshake,
         driver: Driver,
     ) -> Result<Opening, DialError> {
-        let end = self
-            .clock()
-            .now_on(driver)
-            .checked_add(self.timeout)
-            .ok_or(DialError::DeadlineOverflow)?;
+        let end = Deadline::after(self.clock().now_on(driver), self.timeout);
         // All that can be wrong with the request, before anything is dialled.
         let url = WsUrl::parse(url).map_err(DialError::Url)?;
         let client = if let Some(fill) = self.entropy.clone() {
@@ -234,7 +230,7 @@ impl Dialer {
             .ok_or(DialError::Url(crate::UrlError::InvalidUrl))?,
             address: self.address,
             protocol: Protocol::Http1,
-            keepalive: self.keepalive,
+            keepalive: self.keepalive.and_then(straumr_time::limit),
             driver,
             deadline: end,
             requirement: straumr_http::RouteRequirement::Tunnel,
@@ -268,7 +264,7 @@ impl Dialer {
             )));
         }
         let mut io = DialIo(transport.io);
-        if clock.now_on(driver) >= deadline {
+        if deadline.passed(clock.now_on(driver)) {
             return Err(DialError::Timeout(Stage::Upgrade));
         }
         let (connection, protocol) = future::or(
@@ -278,7 +274,7 @@ impl Dialer {
                     .map_err(opening_error)
             },
             async {
-                clock.sleep_on(deadline, driver).await;
+                clock.wait_on(deadline, driver).await;
                 Err(DialError::Timeout(Stage::Upgrade))
             },
         )
@@ -418,8 +414,6 @@ pub enum DialError {
     Io(io::Error),
     /// [`Dialer::with_timeout`] passed.
     Timeout(Stage),
-    /// The configured timeout exceeds the range of the clock.
-    DeadlineOverflow,
 }
 
 impl fmt::Display for DialError {
@@ -435,7 +429,6 @@ impl fmt::Display for DialError {
             Self::Refused(r) => write!(f, "the server answered {} instead of 101", r.status()),
             Self::Response(e) => write!(f, "handshake: {e}"),
             Self::Io(e) => write!(f, "the stream broke during the upgrade: {e}"),
-            Self::DeadlineOverflow => f.write_str("the dial timeout exceeds the clock range"),
             Self::Timeout(stage) => f.write_str(match stage {
                 Stage::Resolve => "timed out looking up the host",
                 Stage::Connect => "timed out connecting",
@@ -456,7 +449,7 @@ impl std::error::Error for DialError {
             Self::Io(e) => Some(e),
             Self::Connect(e) | Self::Tls(e) | Self::Certificate(e) | Self::Connector(e) => Some(e),
             Self::ConnectionSetup(e) => Some(e),
-            Self::Refused(_) | Self::Timeout(_) | Self::DeadlineOverflow => None,
+            Self::Refused(_) | Self::Timeout(_) => None,
         }
     }
 }
@@ -550,6 +543,7 @@ pub(crate) mod blocking {
     impl Stream {
         /// The longest one read waits, after which it is
         /// [`TimedOut`](io::ErrorKind::TimedOut) and can be made again.
+        /// `None` and [`Duration::MAX`] both wait without a limit.
         ///
         /// # Examples
         ///
@@ -602,10 +596,14 @@ pub(crate) mod blocking {
         let work = poll_fn(poll);
         match timeout {
             None => future::block_on(work),
-            Some(timeout) => future::block_on(future::or(work, async {
-                async_io::Timer::after(timeout).await;
-                Err(io::ErrorKind::TimedOut.into())
-            })),
+            Some(timeout) => {
+                let clock: &dyn Clock = &SystemClock;
+                let end = Deadline::after(clock.now_on(Driver::Blocking), timeout);
+                future::block_on(future::or(work, async {
+                    clock.wait_on(end, Driver::Blocking).await;
+                    Err(io::ErrorKind::TimedOut.into())
+                }))
+            }
         }
     }
 
@@ -784,14 +782,6 @@ mod tests {
                 .unwrap();
             assert!(request.starts_with(format!("GET {wire} HTTP/1.1\r\n").as_bytes()));
         }
-    }
-
-    #[test]
-    fn test_dial_deadline_overflow_is_reported() {
-        let dialer = Dialer::new().with_timeout(Duration::MAX);
-        let handshake = ClientHandshake::with_nonce([0; 16]);
-        let outcome = dialer.open_blocking("ws://example.test/", &handshake);
-        assert!(matches!(outcome, Err(DialError::DeadlineOverflow)));
     }
 
     #[test]

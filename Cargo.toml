@@ -44,6 +44,7 @@ straumr-proxy = { version = "0.1.0", path = "crates/straumr-proxy", default-feat
 straumr-server = { version = "0.1.0", path = "crates/straumr-server", default-features = false }
 straumr-sftp = { version = "0.1.0", path = "crates/straumr-sftp", default-features = false }
 straumr-test-support = { path = "crates/straumr-test-support", version = "0.1.0" }
+straumr-time = { version = "0.1.0", path = "crates/straumr-time" }
 straumr-tls = { version = "0.1.0", path = "crates/straumr-tls", default-features = false }
 straumr-ws = { version = "0.1.0", path = "crates/straumr-ws", default-features = false }
 tokio = { version = "1", default-features = false }

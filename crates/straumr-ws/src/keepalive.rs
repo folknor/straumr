@@ -65,7 +65,7 @@ impl Add<Duration> for Millis {
 /// | [`close_timeout`](Self::with_close_timeout) | 5 s | this end sent Close and the peer did not answer: fail with [`CloseTimeout`](crate::WsError::CloseTimeout), nothing more sent |
 /// | [`message_timeout`](Self::with_message_timeout) | 60 s | a data message, or a frame header or control frame, stayed incomplete this long: fail with [`MessageTimeout`](crate::WsError::MessageTimeout), Close 1008 queued |
 ///
-/// Pass [`Duration::MAX`] to turn a timer off.
+/// Pass [`Duration::MAX`] to turn a timer off; its getter then returns `None`.
 ///
 /// Times are measured between calls to
 /// [`on_time`](crate::Connection::on_time), so precision is the spacing of
@@ -84,6 +84,7 @@ impl Add<Duration> for Millis {
 ///     .with_idle_timeout(Duration::from_secs(75));
 /// assert_eq!(k.close_timeout(), Some(Duration::from_secs(5)));
 /// assert_eq!(k.message_timeout(), Some(Duration::from_secs(60)));
+/// assert_eq!(k.with_message_timeout(Duration::MAX).message_timeout(), None);
 /// ```
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -135,7 +136,7 @@ impl Keepalive {
     /// See [`Keepalive`].
     #[must_use]
     pub const fn with_ping_interval(mut self, interval: Duration) -> Self {
-        self.ping = Some(interval);
+        self.ping = straumr_time::limit(interval);
         self
     }
 
@@ -152,7 +153,7 @@ impl Keepalive {
     /// See [`Keepalive`].
     #[must_use]
     pub const fn with_idle_timeout(mut self, timeout: Duration) -> Self {
-        self.idle = Some(timeout);
+        self.idle = straumr_time::limit(timeout);
         self
     }
 
@@ -167,7 +168,7 @@ impl Keepalive {
     /// ```
     #[must_use]
     pub const fn with_close_timeout(mut self, timeout: Duration) -> Self {
-        self.close = Some(timeout);
+        self.close = straumr_time::limit(timeout);
         self
     }
 
@@ -189,7 +190,7 @@ impl Keepalive {
     /// ```
     #[must_use]
     pub const fn with_message_timeout(mut self, timeout: Duration) -> Self {
-        self.message = Some(timeout);
+        self.message = straumr_time::limit(timeout);
         self
     }
 

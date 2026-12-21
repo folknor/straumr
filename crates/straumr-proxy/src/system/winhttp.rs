@@ -160,7 +160,12 @@ impl Session {
             return None;
         }
         let handle = Handle(handle);
-        let ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+        // Zero is no limit to WinHTTP, so it stands for one that is off and
+        // never for one that is short.
+        let ms = straumr_time::limit(timeout).map_or(0, |timeout| {
+            let ms = timeout.as_nanos().div_ceil(1_000_000).max(1);
+            i32::try_from(ms).unwrap_or(i32::MAX)
+        });
         // SAFETY: the handle is open.
         if unsafe { WinHttpSetTimeouts(handle.0, ms, ms, ms, ms) } == 0 {
             return None;
@@ -232,7 +237,7 @@ impl Session {
         let code = unsafe { WinHttpGetProxyForUrlEx(resolver.0, asked.as_ptr(), &options, id) };
         const ERROR_IO_PENDING: u32 = 997;
         let answer = match code {
-            0 | ERROR_IO_PENDING => rx.recv_timeout(budget.remaining()),
+            0 | ERROR_IO_PENDING => budget.recv(&rx),
             code => Ok(code),
         };
         if let Some(senders) = waiting().senders.as_mut() {

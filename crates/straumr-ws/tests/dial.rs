@@ -458,6 +458,27 @@ fn test_deadline_at_each_stage() {
     });
 }
 
+#[test]
+fn test_timeouts_can_be_off_or_huge() {
+    let slow = serve(|s| {
+        thread::sleep(SHORT);
+        echo(s);
+    });
+    let url = format!("ws://{slow}/ws?v=1");
+    for timeout in [Duration::MAX, Duration::MAX - Duration::from_nanos(1)] {
+        let dialer = Dialer::new().with_timeout(timeout);
+        works_tokio(&url, &dialer);
+        let (mut ws, _) = blocking::dial(&url, &request(), &dialer).unwrap();
+        ws.get_mut().set_read_timeout(Some(timeout));
+        ws.get_mut().set_write_timeout(Some(timeout));
+        assert_eq!(ws.read().unwrap(), Message::text("/ws?v=1"));
+        ws.send_text("hi").unwrap();
+        assert_eq!(ws.read().unwrap(), Message::text("hi"));
+        ws.finish().unwrap();
+        ws.into_inner().shutdown().unwrap();
+    }
+}
+
 /// A listener whose queue is full leaves the next SYN unanswered.
 #[cfg(target_os = "linux")]
 #[test]

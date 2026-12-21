@@ -3,7 +3,7 @@ use straumr_http_core::h2;
 mod pool;
 
 use super::*;
-use crate::clock::Deadline;
+use crate::clock::{Alarm, Cutoff};
 use crate::limits::{BODY_BLOCK, BodyBudget, BodyFailure, DEFAULT_REPRESENTATION_LIMIT};
 use crate::{
     body::Reader,
@@ -79,6 +79,10 @@ pub struct IdlePool {
 
 /// Pool, connector and timeout policy shared by clones. The total deadline
 /// spans queueing, DNS, redirects, headers and the last read of the body.
+///
+/// [`Duration::MAX`] turns off any of the times here, in [`IdlePool`], in
+/// [`ClientLimits::attempt_delay`](crate::ClientLimits::attempt_delay) and in
+/// a [`Request`]. Any other value is a limit, however large.
 #[derive(Clone)]
 pub struct Config {
     pub limits: crate::ClientLimits,
@@ -89,6 +93,9 @@ pub struct Config {
     pub idle_timeout: Duration,
     pub total_timeout: Duration,
     pub continue_timeout: Duration,
+    /// Idle time before TCP probes the peer. A time the system does not take
+    /// fails the dial: Linux takes 1 to 32767 seconds. Unix ignores a fraction
+    /// of a second.
     pub tcp_keepalive: Option<Duration>,
     pub ping_interval: Option<NonZeroDuration>,
     pub ping_timeout: Duration,
@@ -147,7 +154,10 @@ impl Config {
             || self.limits.h1_read_ahead == 0
             || self.max_connections_per_host == 0
             // Whatever `protocol` asks for: a connector can return HTTP/2.
-            || (self.ping_interval.is_some() && self.ping_timeout.is_zero())
+            || (self
+                .ping_interval
+                .is_some_and(|interval| straumr_time::limit(interval.get()).is_some())
+                && self.ping_timeout.is_zero())
         {
             return Err(Error::new(ErrorKind::Invalid));
         }
@@ -245,14 +255,14 @@ impl Client {
     async fn acquire(
         &self,
         host: &OriginHost,
-        total: Instant,
+        total: Deadline,
         route: Route,
         origin: &Arc<url::Origin>,
     ) -> Result<Reservation> {
         let cfg = &self.cfg;
         let started = cfg.clock.now_on(self.driver);
-        let end = after(started, cfg.connect_timeout).min(total);
-        let deadline = Deadline::new(end, cfg.clock.as_ref(), self.driver);
+        let end = Deadline::after(started, cfg.connect_timeout).min(total);
+        let deadline = Cutoff::new(end, cfg.clock.as_ref(), self.driver);
         let url = host.url();
         let partition =
             if matches!(route, Route::Configured(_)) && cfg.connector.path_dependent(url) {
@@ -275,7 +285,7 @@ impl Client {
                 Route::Configured(addr) | Route::Loopback(addr) => addr,
             },
             protocol: cfg.protocol,
-            keepalive: cfg.tcp_keepalive,
+            keepalive: cfg.tcp_keepalive.and_then(straumr_time::limit),
             driver: self.driver,
             requirement: RouteRequirement::Any,
         };
@@ -286,7 +296,7 @@ impl Client {
         let transport = connector
             .connect_until(target, cfg.clock.as_ref(), resolver, &cfg.limits)
             .await;
-        if Deadline::new(total, cfg.clock.as_ref(), self.driver).expired() {
+        if Cutoff::new(total, cfg.clock.as_ref(), self.driver).expired() {
             return Err(Error::new(ErrorKind::TotalTimeout));
         }
         let stream = match transport {
@@ -304,26 +314,26 @@ impl Client {
     }
 
     pub async fn send(&self, req: Request) -> Result<Response> {
-        let end = after(
+        let end = Deadline::after(
             self.cfg.clock.now_on(self.driver),
             req.timeout.unwrap_or(self.cfg.total_timeout),
         );
-        let deadline = Deadline::new(end, self.cfg.clock.as_ref(), self.driver);
+        let deadline = Cutoff::new(end, self.cfg.clock.as_ref(), self.driver);
         let mut hop = Hop {
             origin: Arc::new(req.url.origin()),
             pipe: None,
             redirects: RedirectPolicy::new(req.redirects.unwrap_or(self.cfg.redirects)),
         };
         let result = or(self.follow(req, end, &mut hop), async {
-            deadline.timer().await;
+            deadline.wait().await;
             Err(Error::new(ErrorKind::TotalTimeout))
         })
         .await;
         result.map_err(|error| hop.failure(error))
     }
-    async fn follow(&self, mut req: Request, end: Instant, hop: &mut Hop) -> Result<Response> {
+    async fn follow(&self, mut req: Request, end: Deadline, hop: &mut Hop) -> Result<Response> {
         let cfg = &self.cfg;
-        let deadline = Deadline::new(end, cfg.clock.as_ref(), self.driver);
+        let deadline = Cutoff::new(end, cfg.clock.as_ref(), self.driver);
         loop {
             let mut admitted = RequestPolicy::admit(req, cfg, hop.redirects.left_origin)?;
             let request = &mut admitted.request;
@@ -385,8 +395,8 @@ impl Client {
                 redirect_refused,
                 progress: head.progress,
                 reader: Some(reader),
-                timer: deadline.timer(),
-                deadline: Deadline::new(end, Arc::clone(&cfg.clock), self.driver),
+                alarm: Alarm::default(),
+                deadline: Cutoff::new(end, Arc::clone(&cfg.clock), self.driver),
                 budget: BodyBudget::new(sent.decoded_limit, expected, cfg.limits.buffered_body),
             });
         }
@@ -405,8 +415,8 @@ pub struct Response {
     pub redirect_refused: Option<RedirectRefusal>,
     progress: Arc<session::Progress>,
     reader: Option<Reader>,
-    deadline: Deadline<Arc<dyn Clock>>,
-    timer: crate::clock::Sleep,
+    deadline: Cutoff<Arc<dyn Clock>>,
+    alarm: Alarm,
     budget: BodyBudget,
 }
 impl std::fmt::Debug for Response {
@@ -496,7 +506,7 @@ impl Response {
         let max = self.budget.probe().min(out.len());
         let n = match Pin::new(reader).poll_read(cx, &mut out[..max]) {
             Poll::Ready(Ok(n)) => n,
-            Poll::Pending if self.timer.as_mut().poll(cx).is_ready() => {
+            Poll::Pending if self.deadline.poll(&mut self.alarm, cx).is_ready() => {
                 self.reader = None;
                 return Poll::Ready(Err(Error::new(ErrorKind::TotalTimeout)));
             }

@@ -628,6 +628,129 @@ fn test_async_split_uses_one_injected_clock() {
     assert!(stream.output().is_empty());
 }
 
+/// The clock is never asked for more than one wait ahead. The wakes in
+/// between are nobody's deadline: the connection ends when the close timeout
+/// does, and a cancelled close does not take the other half's timer with it.
+#[test]
+fn test_async_distant_deadline_is_waited_for_in_steps() {
+    const DAY: Duration = straumr_time::MAX_WAIT;
+    let origin = Instant::now();
+    let clock = ManualClock(Arc::new(Mutex::new(Time {
+        now: origin,
+        alarm: None,
+    })));
+    let armed = || clock.0.lock().unwrap().alarm.as_ref().map(|(at, _)| *at);
+    let stream = Eager::default();
+    stream.set(|s| s.stuck_write = true);
+    let conn = Connection::server().with_keepalive(
+        Keepalive::new()
+            .with_ping_interval(DAY * 2 + Duration::from_secs(60))
+            .with_close_timeout(DAY * 3),
+    );
+    let (mut recv, mut send) =
+        WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, clock.clone()).split();
+    let count = Arc::new(Count(AtomicUsize::new(0)));
+    let wake = Waker::from(Arc::clone(&count));
+    let mut cx = Context::from_waker(&wake);
+    let sender = Waker::from(Arc::new(Count(AtomicUsize::new(0))));
+    let mut receive = pin!(recv.recv());
+    assert!(receive.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(armed(), Some(origin + DAY));
+
+    clock.advance_to(origin + DAY);
+    assert_eq!(count.0.load(Ordering::SeqCst), 1);
+    assert!(receive.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(armed(), Some(origin + DAY * 2));
+    clock.advance_to(origin + DAY * 2);
+    assert!(receive.as_mut().poll(&mut cx).is_pending());
+    let ping = origin + DAY * 2 + Duration::from_secs(60);
+    assert_eq!(armed(), Some(ping));
+    {
+        // The step of a half that then gives up is still the other's timer.
+        let mut close = pin!(send.close(CloseCode::NORMAL, ""));
+        let mut tx = Context::from_waker(&sender);
+        assert!(close.as_mut().poll(&mut tx).is_pending());
+    }
+    // The Close woke the receiver, which now waits for its end: begun at two
+    // days, three days long. Only the receiver's own waker counts from here.
+    assert!(receive.as_mut().poll(&mut cx).is_pending());
+    let mut woken = count.0.load(Ordering::SeqCst);
+    for at in [ping, ping + DAY, ping + DAY * 2] {
+        assert_eq!(armed(), Some(at));
+        clock.advance_to(at);
+        woken += 1;
+        assert_eq!(count.0.load(Ordering::SeqCst), woken);
+        assert!(receive.as_mut().poll(&mut cx).is_pending());
+    }
+    let end = armed().unwrap();
+    assert!(end >= origin + DAY * 5 && end <= origin + DAY * 5 + Duration::from_millis(1));
+    clock.advance_to(end);
+    assert_eq!(count.0.load(Ordering::SeqCst), woken + 1);
+    assert!(matches!(
+        receive.as_mut().poll(&mut cx),
+        Poll::Ready(Some(Err(Error::Protocol(WsError::CloseTimeout))))
+    ));
+}
+
+/// A half that is gone wants no more wakes: the next poll of the other one
+/// lets its timer go.
+#[test]
+fn test_async_dropped_half_takes_its_timer_along() {
+    /// Sleeps are ready at once and move the time.
+    #[derive(Clone)]
+    struct Leaping(Arc<Mutex<(Instant, usize)>>);
+    impl ws::Clock for Leaping {
+        fn now(&self) -> Instant {
+            self.0.lock().unwrap().0
+        }
+        fn sleep_until(&self, at: Instant) -> Pin<Box<dyn Future<Output = ()> + Send + Sync>> {
+            let mut state = self.0.lock().unwrap();
+            state.0 = at;
+            state.1 += 1;
+            Box::pin(std::future::ready(()))
+        }
+    }
+    let clock = Leaping(Arc::new(Mutex::new((Instant::now(), 0))));
+    let armed = || clock.0.lock().unwrap().1;
+    let stream = Eager::default();
+    stream.set(|s| s.stuck_write = true);
+    let huge = Duration::MAX - Duration::from_nanos(1);
+    let conn = Connection::server().with_keepalive(Keepalive::new().with_ping_interval(huge));
+    let (mut recv, mut send) =
+        WebSocket::from_upgraded_with_clock(stream.clone(), &[], conn, clock.clone()).split();
+    let count = Arc::new(Count(AtomicUsize::new(0)));
+    let wake = Waker::from(Arc::clone(&count));
+    let mut cx = Context::from_waker(&wake);
+    // One poll takes only so many steps on such a clock, and asks for more.
+    assert!(pin!(recv.recv()).poll(&mut cx).is_pending());
+    let steps = armed();
+    assert!((2..1000).contains(&steps), "{steps}");
+    assert_eq!(count.0.load(Ordering::SeqCst), 1);
+    drop(recv);
+    let mut flush = pin!(send.send("held"));
+    assert!(flush.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(armed(), steps);
+    assert_eq!(count.0.load(Ordering::SeqCst), 1);
+}
+
+/// The largest finite timers on Tokio's own clock.
+#[tokio::test]
+async fn test_async_huge_timers_neither_panic_nor_fire() {
+    let huge = Duration::MAX - Duration::from_nanos(1);
+    let conn = Connection::server().with_keepalive(
+        Keepalive::new()
+            .with_ping_interval(huge)
+            .with_idle_timeout(huge)
+            .with_close_timeout(huge)
+            .with_message_timeout(huge),
+    );
+    let stream = Eager::default();
+    stream.set(|s| s.quiet = true);
+    let mut ws = WebSocket::from_upgraded(stream, &[], conn);
+    assert!(once(pin!(ws.recv())).await.is_pending());
+    assert!(ws.connection().next_deadline().is_some());
+}
+
 /// A sender that drains a held echo must wake the receiver to shut
 /// down and deliver the Close, even on a transport with no write wake.
 #[tokio::test(start_paused = true)]

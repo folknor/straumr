@@ -108,6 +108,14 @@ long uploads. Idle time counts during upload and response body transfer,
 pausing while the application has buffered bytes. The total deadline covers
 the redirect chain and reads. The continue timer permits upload when a peer
 ignores the expectation.
+
+Every one of these can be `Duration::MAX`, which turns it off and arms no
+timer. What the timer would have done then never happens: with
+`continue_timeout` off an upload waits for the peer's answer until one of the
+other limits ends the request, with `attempt_delay` off the next address is tried only when one fails,
+and with `ping_timeout` off an unanswered HTTP/2 ping is never followed by
+another. Any other value is a limit, however large.
+
 The HTTP/2 control budget counts window updates and limits accumulated credit.
 Very long quiet sessions with frequent peer pings can reach the limit.
 The default HTTP/2 stream cap is 32. Set `ClientLimits::h2_streams` to raise

@@ -1,6 +1,6 @@
 //! Route and negotiation boundary. A connector is fixed for a pool's lifetime.
 use super::*;
-use crate::clock::Deadline;
+use crate::clock::Cutoff;
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{net::SocketAddr, pin::Pin, sync::Arc};
 
@@ -48,10 +48,12 @@ pub struct Target {
     pub origin: OriginHost,
     pub address: Option<SocketAddr>,
     pub protocol: Protocol,
+    /// As [`Config::tcp_keepalive`].
     pub keepalive: Option<Duration>,
     pub driver: Driver,
     /// Absolute budget shared by resolution, every route and both TLS layers.
-    pub deadline: Instant,
+    /// A `&dyn Clock` waits for it with `wait_on`.
+    pub deadline: Deadline,
     /// The stream will carry more than HTTP, such as a WebSocket after its
     /// upgrade. A proxy has to tunnel it, so `Transport::forward` stays empty.
     pub requirement: RouteRequirement,
@@ -156,7 +158,7 @@ pub trait Connector: Send + Sync {
         _limits: &'a ClientLimits,
     ) -> ConnectUntil<'a> {
         Box::pin(async move {
-            Deadline::new(target.deadline, clock, target.driver)
+            Cutoff::new(target.deadline, clock, target.driver)
                 .race(
                     async { self.connect(target).await },
                     Error::timeout(ConnectStage::Connector),
@@ -348,7 +350,7 @@ impl Target {
         stage: ConnectStage,
         work: impl Future<Output = io::Result<T>>,
     ) -> Result<T> {
-        Deadline::new(self.deadline, clock, self.driver)
+        Cutoff::new(self.deadline, clock, self.driver)
             .race(
                 async {
                     work.await.map_err(|e| {
@@ -459,7 +461,7 @@ mod tests {
             protocol: Protocol::Http1,
             keepalive: None,
             driver: Driver::Blocking,
-            deadline: Instant::now() + Duration::from_secs(1),
+            deadline: Deadline::after(Instant::now(), Duration::from_secs(1)),
             requirement: RouteRequirement::Any,
         }
     }

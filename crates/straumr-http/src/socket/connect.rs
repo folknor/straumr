@@ -177,7 +177,8 @@ fn settled(socket: &socket2::SockRef<'_>) -> io::Result<Result<(), DialError>> {
 }
 
 /// The options are set before the connect: with no peer yet, a failure to set
-/// one can only be this side's.
+/// one can only be this side's. A keepalive the system does not take is such a
+/// failure and not adjusted, except that `Duration::MAX` is off as everywhere.
 fn prepare(addr: SocketAddr, keepalive: Option<Duration>) -> Result<socket2::Socket, DialError> {
     let socket = socket2::Socket::new(
         socket2::Domain::for_address(addr),
@@ -194,7 +195,7 @@ fn prepare(addr: SocketAddr, keepalive: Option<Duration>) -> Result<socket2::Soc
     let tune = || {
         socket.set_nonblocking(true)?;
         socket.set_tcp_nodelay(true)?;
-        if let Some(time) = keepalive {
+        if let Some(time) = keepalive.and_then(straumr_time::limit) {
             socket.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(time))?;
         }
         Ok(())
@@ -240,6 +241,19 @@ pub(super) async fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_keepalive_of_the_maximum_is_off() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+        for (keepalive, on) in [
+            (None, false),
+            (Some(Duration::MAX), false),
+            (Some(Duration::from_secs(60)), true),
+        ] {
+            let socket = prepare(addr, keepalive).unwrap();
+            assert_eq!(socket.keepalive().unwrap(), on, "{keepalive:?}");
+        }
+    }
 
     #[test]
     fn failures_are_classified_by_whose_they_are() {

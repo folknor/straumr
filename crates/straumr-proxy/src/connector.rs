@@ -21,6 +21,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
+use straumr_http::Deadline;
 
 // The blocking pool is shared with the rest of the application. Hold the
 // permit until lookup actually returns, even if the caller has timed out.
@@ -77,13 +78,13 @@ pub(crate) enum Budget {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Plan {
-    pub end: Instant,
+    pub end: Deadline,
     pub budget: Budget,
     pub mode: Mode,
 }
 
 impl Plan {
-    fn tunnel(end: Instant) -> Self {
+    fn tunnel(end: Deadline) -> Self {
         Self {
             end,
             budget: Budget::Full,
@@ -94,7 +95,7 @@ impl Plan {
     fn share(self, now: Instant, remaining: usize) -> Self {
         let count = u32::try_from(remaining).unwrap_or(u32::MAX);
         Self {
-            end: now + self.end.saturating_duration_since(now) / count,
+            end: self.end.share(now, count),
             ..self
         }
     }
@@ -216,16 +217,16 @@ impl Error {
 
 pub(crate) async fn until<T>(
     clock: &dyn straumr_http::Clock,
-    end: Instant,
+    end: Deadline,
     f: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     let result = future::or(f, async {
-        clock.sleep_until(end).await;
+        clock.wait_until(end).await;
         Err(Error::Timeout)
     })
     .await;
     // An executor that was held up can find both ready.
-    if result.is_ok() && clock.now() >= end {
+    if result.is_ok() && end.passed(clock.now()) {
         return Err(Error::Timeout);
     }
     result
@@ -266,6 +267,9 @@ impl ProxyConnector {
 
     /// For everything from the lookup to the open stream, 9 seconds by
     /// default. Routes share the time remaining under this and the HTTP deadline.
+    /// `Duration::MAX` turns it off. If nothing else limits the attempt either,
+    /// a route that never answers and never fails is waited for without end,
+    /// and the routes after it are not tried.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -345,7 +349,7 @@ impl ProxyConnector {
     /// Open a stream to the target on async-io sockets. It works under any
     /// executor. TLS to the origin is up to the caller.
     pub async fn connect(&self, target: &Target) -> Result<Tunnel> {
-        let end = self.clock.now() + self.timeout;
+        let end = self.deadline();
         self.report(
             target,
             self.open(
@@ -362,7 +366,7 @@ impl ProxyConnector {
     /// The same on sockets of the tokio runtime this is called in.
     #[cfg(feature = "tokio")]
     pub async fn connect_tokio(&self, target: &Target) -> Result<Tunnel> {
-        let end = self.clock.now() + self.timeout;
+        let end = self.deadline();
         self.report(
             target,
             self.open(
@@ -388,9 +392,8 @@ impl ProxyConnector {
         }
         result
     }
-    #[cfg(feature = "http-connector")]
-    pub(crate) fn deadline(&self) -> Instant {
-        self.clock.now() + self.timeout
+    pub(crate) fn deadline(&self) -> Deadline {
+        Deadline::after(self.clock.now(), self.timeout)
     }
     async fn lookup(&self, target: &Target) -> Result<Vec<Route>> {
         if !self.resolver.needs_worker() {
@@ -490,14 +493,14 @@ impl ProxyConnector {
     /// returns, the mark may have moved on.
     async fn timed<T>(
         &self,
-        end: Instant,
+        end: Deadline,
         mark: &PhaseMark,
         work: impl Future<Output = Result<T>>,
     ) -> std::result::Result<T, (Error, Phase)> {
         let result = future::or(
             async { work.await.map_err(|error| (error, mark.get())) },
             async {
-                self.clock.sleep_until(end).await;
+                self.clock.wait_until(end).await;
                 Err((Error::Timeout, mark.get()))
             },
         )
@@ -505,7 +508,7 @@ impl ProxyConnector {
         match result {
             // An executor that was held up can find both ready. The work was
             // done, so the timeout is no evidence about the peer.
-            Ok(_) if self.clock.now() >= end => Err((Error::Timeout, Phase::Local)),
+            Ok(_) if end.passed(self.clock.now()) => Err((Error::Timeout, Phase::Local)),
             result => result,
         }
     }

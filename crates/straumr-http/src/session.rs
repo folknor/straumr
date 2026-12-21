@@ -2,6 +2,7 @@
 use super::*;
 use crate::{
     body::Reader,
+    clock::Alarm,
     limits::{BODY_BLOCK, PUMP_STEPS_PER_POLL},
 };
 use async_channel::Receiver;
@@ -73,7 +74,7 @@ mod pipe {
     pub(super) enum Expiry {
         /// Somebody holds the wire, or is about to use it.
         Leased,
-        At(Instant),
+        At(Deadline),
         /// The connection now drains: no reservation can be made any more.
         Expired,
     }
@@ -133,9 +134,9 @@ mod pipe {
                 Some(idle) if idle.made == made => idle,
                 _ => IdleSince { at: now, made },
             };
-            let end = after(idle.at, timeout);
+            let end = Deadline::after(idle.at, timeout);
             *since = Some(idle);
-            if now < end {
+            if !end.passed(now) {
                 return Expiry::At(end);
             }
             shared.state.drain(Retirement::IdleTimeout);
@@ -249,7 +250,7 @@ mod pipe {
             self,
             req: Request,
             host: OriginHost,
-            end: Instant,
+            end: Deadline,
             pipe: Arc<Pipe>,
         ) -> Result<(Head, Reader)> {
             let (tx, rx) = async_channel::bounded(1);
@@ -299,7 +300,7 @@ mod pipe {
     pub(super) struct Job {
         pub(super) req: Request,
         pub(super) host: OriginHost,
-        pub(super) end: Instant,
+        pub(super) end: Deadline,
         pub(super) tx: Sender<Result<Head>>,
         pub(super) pipe: Arc<Pipe>,
         _permit: Arc<Permit>,
@@ -453,9 +454,10 @@ struct Exchange<Upload> {
     success: bool,
     chunk: Vec<u8>,
     pos: usize,
-    waiting: Option<Instant>,
-    head_end: Instant,
-    idle_end: Instant,
+    /// The upload is held back until this passes or the peer says to go on.
+    waiting: Option<Deadline>,
+    head_end: Deadline,
+    idle_end: Deadline,
     answered: bool,
     stopped: bool,
 }
@@ -478,9 +480,9 @@ impl<Upload: Copy> Exchange<Upload> {
                 std::mem::replace(&mut job.req.body, Body::empty()).open(),
             )
         });
-        let waiting =
-            (upload.is_some() && job.req.expect_continue).then(|| after(now, cfg.continue_timeout));
-        let head_end = after(now, job.req.head_timeout.unwrap_or(cfg.head_timeout));
+        let waiting = (upload.is_some() && job.req.expect_continue)
+            .then(|| Deadline::after(now, cfg.continue_timeout));
+        let head_end = Deadline::after(now, job.req.head_timeout.unwrap_or(cfg.head_timeout));
         Self {
             job,
             span,
@@ -492,7 +494,7 @@ impl<Upload: Copy> Exchange<Upload> {
             pos: 0,
             waiting,
             head_end,
-            idle_end: after(now, cfg.idle_timeout),
+            idle_end: Deadline::after(now, cfg.idle_timeout),
             answered: false,
             stopped: false,
         }
@@ -591,7 +593,7 @@ impl<Upload: Copy> Exchange<Upload> {
         }
         Ok(())
     }
-    fn deadline(&self) -> (Instant, ErrorKind) {
+    fn deadline(&self) -> (Deadline, ErrorKind) {
         let mut t = (self.job.end, ErrorKind::TotalTimeout);
         if !self.answered && self.head_end < t.0 {
             t = (self.head_end, ErrorKind::HeadTimeout);
@@ -657,8 +659,8 @@ trait Engine: Send + 'static {
     fn response_end(&mut self) -> Result<Option<Retirement>> {
         Ok(None)
     }
-    fn tick(&mut self, _now: Instant) -> Result<Option<Instant>> {
-        Ok(None)
+    fn tick(&mut self, _now: Instant) -> Result<Deadline> {
+        Ok(Deadline::NEVER)
     }
     fn output(&self) -> &[u8];
     fn before_write(&mut self) -> Result<()> {
@@ -698,8 +700,9 @@ impl<E: Engine> Session<E> {
         if job.tx.is_closed() || !job.pipe.dispatch.claim() {
             return;
         }
-        if now >= job.end || !admitted {
-            let error = if now >= job.end {
+        let expired = job.end.passed(now);
+        if expired || !admitted {
+            let error = if expired {
                 Error::new(ErrorKind::TotalTimeout)
             } else {
                 Error::new(ErrorKind::NotSent)
@@ -782,7 +785,7 @@ impl<E: Engine> Session<E> {
             let Some(x) = self.active.get_mut(&key) else {
                 continue;
             };
-            x.idle_end = after(now, self.cfg.idle_timeout);
+            x.idle_end = Deadline::after(now, self.cfg.idle_timeout);
             let end = match event {
                 ExchangeEvent::Interim(status) => {
                     if status == 100 {
@@ -821,11 +824,11 @@ impl<E: Engine> Session<E> {
         self.update_capacity();
         Ok(())
     }
-    /// None once the session is done; otherwise the next deadline, if any.
-    /// With none, nothing wakes the pump but its wakers: every input read
+    /// None once the session is done; otherwise the next deadline. When that
+    /// is never, nothing wakes the pump but its wakers: every input read
     /// here that changes from outside (cancel, release, capacity, jobs)
     /// wakes it, and every time-driven one is a deadline below.
-    fn tick(&mut self, now: Instant) -> Result<Option<Option<Instant>>> {
+    fn tick(&mut self, now: Instant) -> Result<Option<Deadline>> {
         let mut next = self.wire.tick(now)?;
         let mut failed = Vec::new();
         for (&key, x) in &mut self.active {
@@ -833,19 +836,19 @@ impl<E: Engine> Session<E> {
             let n = pipe.released.swap(0, SeqCst);
             if n > 0 {
                 self.wire.release(key, n);
-                x.idle_end = after(now, self.cfg.idle_timeout);
+                x.idle_end = Deadline::after(now, self.cfg.idle_timeout);
             }
             let (deadline, error) = x.deadline();
-            if pipe.cancel.load(SeqCst) || now >= deadline {
+            if pipe.cancel.load(SeqCst) || deadline.passed(now) {
                 failed.push((key, Error::new(error)));
                 continue;
             }
-            next = earliest(next, deadline);
+            next = next.min(deadline);
             if let Some(wait) = x.waiting {
-                if now >= wait {
+                if wait.passed(now) {
                     x.waiting = None;
                 } else {
-                    next = earliest(next, wait);
+                    next = next.min(wait);
                 }
             }
         }
@@ -863,7 +866,7 @@ impl<E: Engine> Session<E> {
                 {
                     // Its job is on the way, or its drop wakes the pump.
                     Expiry::Leased => {}
-                    Expiry::At(end) => next = earliest(next, end),
+                    Expiry::At(end) => next = next.min(end),
                     Expiry::Expired => return Ok(None),
                 }
             }
@@ -889,7 +892,7 @@ impl<E: Engine> Session<E> {
                     changed = true;
                     if n > 0 {
                         self.turn = Some(key);
-                        x.idle_end = after(now, self.cfg.idle_timeout);
+                        x.idle_end = Deadline::after(now, self.cfg.idle_timeout);
                     }
                 }
                 Poll::Ready(Err(e)) => failed.push((key, e)),
@@ -923,7 +926,7 @@ impl<E: Engine> Session<E> {
         if let Some((key, _)) = self.wire.exclusive()
             && let Some(x) = self.active.get_mut(&key)
         {
-            x.idle_end = after(now, self.cfg.idle_timeout);
+            x.idle_end = Deadline::after(now, self.cfg.idle_timeout);
         }
     }
 }
@@ -991,10 +994,6 @@ fn launch<E: Engine>(
     Ok((entry, reservation))
 }
 
-fn earliest(next: Option<Instant>, deadline: Instant) -> Option<Instant> {
-    Some(next.map_or(deadline, |next| next.min(deadline)))
-}
-
 async fn pump<E: Engine>(
     mut s: Session<E>,
     mut io: Box<dyn Duplex>,
@@ -1002,7 +1001,9 @@ async fn pump<E: Engine>(
     driver: Driver,
 ) {
     let mut rx = Box::pin(rx);
-    let mut timer = None;
+    // The timer, and the deadline it is for.
+    let mut alarm = Alarm::default();
+    let mut awaited = Deadline::NEVER;
     let mut buf = vec![0; BODY_BLOCK];
     let mut flush = false;
     let result: Result<()> = std::future::poll_fn(|cx| {
@@ -1104,22 +1105,16 @@ async fn pump<E: Engine>(
                 }
             }
             if !progress {
-                // No deadline, no timer: the wakers registered above are all
+                // Never arms no timer: the wakers registered above are all
                 // that can change anything.
-                let Some(next) = next else {
-                    timer = None;
-                    return Poll::Pending;
-                };
-                let (deadline, sleep) =
-                    timer.get_or_insert_with(|| (next, s.cfg.clock.sleep_on(next, driver)));
-                if *deadline != next {
-                    *deadline = next;
-                    *sleep = s.cfg.clock.sleep_on(next, driver);
+                if awaited != next {
+                    awaited = next;
+                    alarm = Alarm::default();
                 }
-                if sleep.as_mut().poll(cx).is_pending() {
-                    return Poll::Pending;
-                }
-                timer = None;
+                // The time of this step will do: the next one reads the clock
+                // and judges every deadline again.
+                let clock = &s.cfg.clock;
+                std::task::ready!(alarm.poll(cx, next, || now, |at| clock.sleep_on(at, driver)));
             }
         }
         cx.waker().wake_by_ref();
@@ -1201,7 +1196,9 @@ mod tests {
         };
         // Nothing to expire while the first caller holds the connection. Its
         // reservation is dropped unused, and only then does the time run.
-        assert_eq!(s.tick(start + timeout * 2).unwrap(), Some(None));
+        let until = |at: Instant| Some(Deadline::at(at));
+        let never = Some(Deadline::NEVER);
+        assert_eq!(s.tick(start + timeout * 2).unwrap(), never);
         // The pump now sleeps without a timer. Only the last lease's drop can
         // wake it to start one.
         #[derive(Default)]
@@ -1216,28 +1213,28 @@ mod tests {
         drop(first);
         assert!(woken.0.load(SeqCst));
         let idle = start + timeout * 2;
-        assert_eq!(s.tick(idle).unwrap(), Some(Some(idle + timeout)));
+        assert_eq!(s.tick(idle).unwrap(), until(idle + timeout));
 
         // Reserved and dropped between two looks: a new idle period.
         drop(entry.reserve().unwrap());
         let idle = idle + step;
-        assert_eq!(s.tick(idle).unwrap(), Some(Some(idle + timeout)));
-        assert_eq!(s.tick(idle + step).unwrap(), Some(Some(idle + timeout)));
+        assert_eq!(s.tick(idle).unwrap(), until(idle + timeout));
+        assert_eq!(s.tick(idle + step).unwrap(), until(idle + timeout));
 
         // The time is up just as a caller has the connection, and still when
         // its request is queued. The request is served.
         let late = idle + timeout;
         let reservation = entry.reserve().unwrap();
-        assert_eq!(s.tick(late).unwrap(), Some(None));
+        assert_eq!(s.tick(late).unwrap(), never);
         let mut send = std::pin::pin!(reservation.start(
             Request::get("http://example.test/").unwrap(),
             OriginHost::from_url(Url::parse("http://example.test/").unwrap()).unwrap(),
-            late + timeout,
+            Deadline::at(late + timeout),
             Arc::default(),
         ));
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert!(send.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(s.tick(late).unwrap(), Some(None));
+        assert_eq!(s.tick(late).unwrap(), never);
         s.admit(rx.try_recv().unwrap(), late);
         assert_eq!(s.active.len(), 1);
 
@@ -1252,7 +1249,7 @@ mod tests {
         };
         assert!(!entry.idle());
         assert!(entry.reserve().is_none());
-        assert_eq!(s.tick(late).unwrap(), Some(Some(late + timeout)));
+        assert_eq!(s.tick(late).unwrap(), until(late + timeout));
         assert_eq!(s.tick(late + timeout).unwrap(), None);
         drop(body);
         assert!(entry.reserve().is_none());
@@ -1285,7 +1282,7 @@ mod tests {
             let mut receive = Box::pin(r.start(
                 request,
                 OriginHost::from_url(Url::parse("http://example.test/").unwrap()).unwrap(),
-                now + Duration::from_secs(1),
+                Deadline::after(now, Duration::from_secs(1)),
                 Arc::default(),
             ));
             assert!(receive.as_mut().poll(&mut cx).is_pending());

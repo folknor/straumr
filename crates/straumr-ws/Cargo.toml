@@ -15,7 +15,7 @@ public-suffix = ["straumr-http?/public-suffix"]
 # whether a task has used its share of a turn.
 tokio = ["dep:tokio", "dep:futures-core", "dep:futures-sink", "straumr-http?/tokio"]
 # Open connections from a URL, with the sockets and TLS of straumr-http.
-dial = ["dep:straumr-http", "dep:async-io", "dep:futures-lite"]
+dial = ["dep:straumr-http", "dep:futures-lite"]
 # Whom `dial` trusts by default.
 webpki-roots = ["straumr-http?/webpki-roots"]
 native-roots = ["straumr-http?/native-roots"]
@@ -25,9 +25,9 @@ system-trust = ["straumr-http?/system-trust"]
 [dependencies]
 straumr-tls.workspace = true
 straumr-diagnostics.workspace = true
+straumr-time.workspace = true
 straumr-http-core = { workspace = true, features = ["client"] }
 straumr-http = { workspace = true, optional = true, features = ["blocking", "high-level-client"] }
-async-io = { workspace = true, optional = true }
 futures-lite = { workspace = true, optional = true }
 getrandom.workspace = true
 tokio = { workspace = true, optional = true, features = ["rt", "time"] }

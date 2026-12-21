@@ -24,6 +24,7 @@ use std::{
 };
 
 use crate::tuning::{Budget, pac as limits};
+use straumr_http::Deadline;
 
 /// The date and time functions, which follow Chromium.
 const PRELUDE: &str = include_str!("prelude.js");
@@ -55,7 +56,7 @@ struct Question {
 enum Worker {
     Running(Sender<Question>),
     /// Refused until then, so that a looping script costs one thread.
-    Stuck(Instant),
+    Stuck(Deadline),
 }
 
 /// A loaded script. Calls run one at a time.
@@ -130,7 +131,7 @@ impl PacScript {
             return Err(Error::Script(crate::ScriptFailure::BudgetSpent));
         }
         if let Worker::Stuck(until) = *worker {
-            if self.runtime.clock.now() < until {
+            if !until.passed(self.runtime.clock.now()) {
                 return Err(Error::Script(crate::ScriptFailure::Quarantined));
             }
             *worker = Worker::Running(start(
@@ -150,18 +151,12 @@ impl PacScript {
             reply,
             budget,
         };
-        let answer = tx
-            .send(question)
-            .ok()
-            .map(|()| rx.recv_timeout(wait_budget.remaining()));
+        let answer = tx.send(question).ok().map(|()| wait_budget.recv(&rx));
         match answer {
             Some(Ok(answer)) => answer,
             _ => {
                 let now = self.runtime.clock.now();
-                *worker = Worker::Stuck(
-                    now.checked_add(self.runtime.tuning.quarantine)
-                        .unwrap_or(now),
-                );
+                *worker = Worker::Stuck(Deadline::after(now, self.runtime.tuning.quarantine));
                 drop(worker);
                 straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPacWorkerQuarantined);
                 Err(Error::Script(crate::ScriptFailure::NoAnswer))
@@ -189,8 +184,8 @@ fn start(text: Arc<str>, budget: &Budget, runtime: Runtime) -> Result<Sender<Que
             work(&text, worker_budget, &ready_tx, &rx);
         })
         .map_err(Error::Io)?;
-    ready
-        .recv_timeout(budget.remaining())
+    budget
+        .recv(&ready)
         .map_err(|_| Error::Script(crate::ScriptFailure::LoadTimeout))??;
     Ok(tx)
 }
@@ -516,9 +511,9 @@ fn resolve(host: &str) -> JsResult<Vec<IpAddr>> {
     if let Some(list) = cached {
         return Ok(list);
     }
-    let remaining = spend(|b| {
+    let wait = spend(|b| {
         b.lookups = b.lookups.checked_sub(1)?;
-        Some(b.deadline.remaining())
+        Some(b.deadline.within(timeout))
     })?;
     NAMES.with_borrow_mut(|names| {
         if names.len() >= limits::CACHED_NAMES {
@@ -538,7 +533,7 @@ fn resolve(host: &str) -> JsResult<Vec<IpAddr>> {
         });
         let list = spawned
             .ok()
-            .and_then(|_| rx.recv_timeout(timeout.min(remaining)).ok())
+            .and_then(|_| wait.recv(&rx).ok())
             .unwrap_or_default();
         // An exhausted evaluation deadline must never produce a false DNS predicate.
         spend(|_| Some(()))?;
@@ -724,7 +719,10 @@ fn fetch(location: &str, budget: &Budget) -> std::result::Result<Vec<u8>, FetchF
     let client = BlockingClient::new(Config {
         connector: Arc::new(HttpConnector::new(connector)),
         clock: budget.clock(),
+        // The budget is the only limit, also when it is long or off.
         connect_timeout: timeout,
+        head_timeout: timeout,
+        idle_timeout: timeout,
         total_timeout: budget.remaining(),
         redirects: Redirect::Follow(std::num::NonZeroUsize::new(limits::REDIRECTS).unwrap()),
         decode: false,
@@ -946,6 +944,33 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(3));
         let deep = "function f() { return f(); } return f();";
         assert!(run(deep, "http://a.x/").is_err());
+    }
+    #[test]
+    fn script_limits_can_be_off_or_huge() {
+        let target = Target::parse("http://a.x/").unwrap();
+        for long in [Duration::MAX, Duration::MAX - Duration::from_nanos(1)] {
+            let text = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
+            let script = PacScript::new(text, long).unwrap();
+            assert_eq!(script.find_proxy(&target).unwrap(), "DIRECT");
+
+            let tuning = crate::PacTuning {
+                quarantine: long,
+                ..Default::default()
+            };
+            let clock = Arc::new(straumr_http::SystemClock);
+            let timeout = Duration::from_secs(1);
+            let script = PacScript::with_runtime(text, timeout, clock, tuning).unwrap();
+            // A worker that hangs. A script that loops can reach its iteration
+            // limit first, and that is an answer.
+            let (hung, _questions) = mpsc::channel();
+            *script.worker.lock().unwrap() = Worker::Running(hung);
+            for expected in ["NoAnswer", "Quarantined"] {
+                let Err(Error::Script(why)) = script.find_proxy(&target) else {
+                    panic!("a slow script answered");
+                };
+                assert_eq!(format!("{why:?}"), expected);
+            }
+        }
     }
     #[test]
     fn host_function_budget() {

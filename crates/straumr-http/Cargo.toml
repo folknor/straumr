@@ -19,6 +19,7 @@ tokio = ["dep:straumr-http-core", "dep:async-lock", "dep:futures-lite", "dep:soc
 
 [dependencies]
 straumr-diagnostics.workspace = true
+straumr-time.workspace = true
 straumr-tls = { workspace = true, features = ["futures-io"] }
 straumr-http-core = { workspace = true, optional = true, features = ["client"] }
 async-io = { workspace = true, optional = true }

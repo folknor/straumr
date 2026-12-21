@@ -68,7 +68,7 @@ pub(crate) fn run(
         }
         drop(tx.send((out, len)));
     });
-    let out = match rx.recv_timeout(budget.remaining()) {
+    let out = match budget.recv(&rx) {
         Ok(out) => Ok(out),
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(Failure::ReadOutput),
         Err(mpsc::RecvTimeoutError::Timeout) => Err(Failure::Deadline),
@@ -115,6 +115,10 @@ mod tests {
                 .map(|s| s.as_str()),
             Some("C\n")
         );
+        for unbounded in [Duration::MAX, Duration::MAX - Duration::from_nanos(1)] {
+            let out = run("sh", &["-c", "echo x"], unbounded).unwrap();
+            assert_eq!(out.as_ref().map(|s| s.as_str()), Some("x\n"));
+        }
         assert!(
             run("sh", &["-c", "echo x; exit 1"], long)
                 .unwrap()

@@ -429,8 +429,8 @@ impl ResolverBuilder {
         self
     }
     /// Read system settings using an application-supplied reader.
-    /// The argument is the time available for the whole read. The reader
-    /// must honor it. Concurrent callers share the result of the in-flight read.
+    /// The argument is the time available for the whole read, `Duration::MAX`
+    /// if there is no limit. The reader must honor it. Concurrent callers share the result of the in-flight read.
     pub fn settings_reader(
         mut self,
         reader: impl Fn(Duration) -> Result<Option<SystemSettings>> + Send + Sync + 'static,
@@ -457,6 +457,9 @@ impl ResolverBuilder {
         self
     }
     /// For reading settings or getting a script, 3 seconds by default.
+    /// `Duration::MAX` turns it off. Such work goes on after the connection
+    /// that asked for it was given up, and only a few lookups run at once, so
+    /// without a limit a settings program that hangs can stop all of them.
     pub fn pac_timeout(mut self, timeout: Duration) -> Self {
         self.options.pac_timeout = timeout;
         self

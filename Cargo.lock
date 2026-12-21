@@ -1546,6 +1546,7 @@ dependencies = [
  "straumr-diagnostics",
  "straumr-http-core",
  "straumr-test-support",
+ "straumr-time",
  "straumr-tls",
  "tokio",
  "tokio-util",
@@ -1579,6 +1580,7 @@ dependencies = [
  "straumr-http",
  "straumr-http-core",
  "straumr-test-support",
+ "straumr-time",
  "straumr-tls",
  "tokio",
  "url",
@@ -1625,6 +1627,10 @@ name = "straumr-test-support"
 version = "0.1.0"
 
 [[package]]
+name = "straumr-time"
+version = "0.1.0"
+
+[[package]]
 name = "straumr-tls"
 version = "0.1.0"
 dependencies = [
@@ -1643,7 +1649,6 @@ dependencies = [
 name = "straumr-ws"
 version = "0.1.0"
 dependencies = [
- "async-io",
  "futures-core",
  "futures-lite",
  "futures-sink",
@@ -1654,6 +1659,7 @@ dependencies = [
  "straumr-http",
  "straumr-http-core",
  "straumr-proxy",
+ "straumr-time",
  "straumr-tls",
  "tokio",
 ]

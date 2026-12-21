@@ -9,6 +9,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
+use straumr_http::Deadline;
 
 #[derive(PartialEq, Eq)]
 struct Key {
@@ -26,7 +27,7 @@ struct Login {
     state: State,
     /// Attempts in a row that sent the password and learned nothing.
     doubts: u32,
-    not_before: Option<Instant>,
+    not_before: Option<Deadline>,
     /// The last Digest nonce the proxy handed out for this login.
     digest: Option<Arc<Session>>,
 }
@@ -64,7 +65,7 @@ impl Logins {
             list.retain(|(_, e)| {
                 let login = e.lock();
                 login.state == State::Refused
-                    || login.not_before.is_some_and(|end| end > now)
+                    || login.not_before.is_some_and(|end| !end.passed(now))
                     || Arc::strong_count(e) > 1
             });
         }
@@ -144,8 +145,8 @@ impl Logins {
         // including its backoff. The state mutex is released before waiting.
         let gate = entry.gate.lock_arc().await;
         let (_, not_before, permit) = open(Some(gate))?;
-        if let Some(at) = not_before {
-            clock.sleep_until(at).await;
+        if let Some(end) = not_before {
+            clock.wait_until(end).await;
         }
         Ok(Some(permit))
     }
@@ -225,10 +226,12 @@ impl Drop for Permit {
         if self.pending {
             let mut login = self.entry.lock();
             login.doubts = login.doubts.saturating_add(1);
+            // Always finite, whatever the maximum: a login is slowed, never
+            // shut out for good.
             let wait = self
                 .max_backoff
                 .min(Duration::from_secs(1 << login.doubts.min(63)));
-            login.not_before = self.clock.now().checked_add(wait);
+            login.not_before = Some(Deadline::after(self.clock.now(), wait));
             drop(login);
             if !wait.is_zero() {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPasswordBackoff);
@@ -347,6 +350,37 @@ mod tests {
             drop(permit);
             let mut next = Box::pin(logins.admit(&proxy));
             assert!(poll_once(&mut next).await.is_none());
+        });
+    }
+    /// Without a maximum the wait only doubles, and it still slows the next
+    /// attempt once doubling has taken it past the end of the clock.
+    #[test]
+    fn a_backoff_without_a_maximum_stays_finite() {
+        let logins = Logins::default();
+        let proxy = Proxy::parse("http://u:p@p:1").unwrap();
+        let clock: Arc<dyn straumr_http::Clock> = Arc::new(straumr_http::SystemClock);
+        block_on(async {
+            for doubts in [0, 200] {
+                logins.clear();
+                let mut permit = logins
+                    .admit_with_clock(&proxy, &clock, Duration::MAX)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let entry = Arc::clone(&permit.entry);
+                entry.lock().doubts = doubts;
+                permit.sending().unwrap();
+                drop(permit);
+                let end = entry.lock().not_before.unwrap();
+                assert!(end < Deadline::NEVER);
+                let left = end.left(clock.now());
+                if doubts == 0 {
+                    assert!(left <= Duration::from_secs(2));
+                } else {
+                    assert!(left > Duration::from_secs(1 << 40));
+                }
+                assert!(poll_once(logins.admit(&proxy)).await.is_none());
+            }
         });
     }
     #[test]

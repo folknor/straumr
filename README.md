@@ -14,6 +14,10 @@ needs.
 | [straumr-proxy](crates/straumr-proxy) | Proxy discovery, HTTP CONNECT, and SOCKS tunnels |
 | [straumr-sftp](crates/straumr-sftp) | SFTP over an OpenSSH subprocess |
 
+A timeout of `Duration::MAX` is off, in every configuration that takes one.
+`straumr-sftp` is the exception: its sessions always have a limit, and it
+refuses one longer than a day.
+
 ## Platforms
 
 For now, straumr is tested and verified on Linux only. Some parts are also

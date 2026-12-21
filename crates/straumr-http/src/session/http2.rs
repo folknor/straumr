@@ -12,7 +12,8 @@ pub(super) struct H2Engine {
     quiet: Instant,
     ping_timeout: Duration,
     ping_interval: Option<NonZeroDuration>,
-    ping_end: Option<Instant>,
+    /// Set while a probe is unanswered, even one that is given forever.
+    ping_end: Option<Deadline>,
     probe_bytes: usize,
 }
 
@@ -61,7 +62,7 @@ impl Engine for H2Engine {
         // A partial write toward a queued probe is still progress.
         if self.probe_bytes != 0 && self.ping_end.is_some() {
             self.probe_bytes = self.probe_bytes.saturating_sub(n);
-            self.ping_end = Some(after(now, self.ping_timeout));
+            self.ping_end = Some(Deadline::after(now, self.ping_timeout));
         }
         self.conn.consume_output(n);
     }
@@ -200,33 +201,34 @@ impl Engine for H2Engine {
         })
     }
 
-    fn tick(&mut self, now: Instant) -> Result<Option<Instant>> {
+    fn tick(&mut self, now: Instant) -> Result<Deadline> {
         if !self.conn.awaiting_ping() {
             self.ping_end = None;
         }
         let Some(interval) = self.ping_interval else {
-            return Ok(None);
+            return Ok(Deadline::NEVER);
         };
         if let Some(end) = self.ping_end {
-            if now >= end {
+            if end.passed(now) {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::HttpPingTimeout);
                 return Err(Error::new(ErrorKind::PingTimeout));
             }
-            return Ok(Some(end));
+            return Ok(end);
         }
-        let due = after(self.quiet, interval.get());
-        if now < due {
-            return Ok(Some(due));
+        let due = Deadline::after(self.quiet, interval.get());
+        if !due.passed(now) {
+            return Ok(due);
         }
         // `due` has passed, so no arm may return it: the pump would find its
         // timer ready every time it armed it.
         match self.conn.ping() {
             conn::Probe::Queued => {
                 self.probe_bytes = self.conn.output().len();
-                self.ping_end = Some(after(now, self.ping_timeout));
-                Ok(self.ping_end)
+                let end = Deadline::after(now, self.ping_timeout);
+                self.ping_end = Some(end);
+                Ok(end)
             }
-            conn::Probe::Finished => Ok(None),
+            conn::Probe::Finished => Ok(Deadline::NEVER),
             // A probe is only ever sent above, with its deadline.
             conn::Probe::Outstanding => Err(Error::new(ErrorKind::Protocol)),
         }
@@ -278,15 +280,52 @@ mod tests {
         let start = Instant::now();
         let mut engine = H2Engine::new(&cfg, start);
         let due = start + interval;
-        assert_eq!(engine.tick(start).unwrap(), Some(due));
+        assert_eq!(engine.tick(start).unwrap(), due.into());
         let end = due + cfg.ping_timeout;
-        assert_eq!(engine.tick(due).unwrap(), Some(end));
-        assert_eq!(engine.tick(due).unwrap(), Some(end));
+        assert_eq!(engine.tick(due).unwrap(), end.into());
+        assert_eq!(engine.tick(due).unwrap(), end.into());
         assert_eq!(engine.tick(end).unwrap_err().kind(), ErrorKind::PingTimeout);
 
         let mut engine = H2Engine::new(&cfg, start);
         engine.conn.close(ErrorCode::NO_ERROR);
-        assert_eq!(engine.tick(due).unwrap(), None);
+        assert_eq!(engine.tick(due).unwrap(), Deadline::NEVER);
+
+        // With forever to answer in, one probe is sent and none after it.
+        let patient = Config {
+            ping_timeout: Duration::MAX,
+            ..Config::default()
+        };
+        let mut engine = H2Engine::new(&patient, start);
+        let quiet = engine.output().len();
+        assert_eq!(engine.tick(due).unwrap(), Deadline::NEVER);
+        let probe = engine.output()[quiet..].to_vec();
+        assert_eq!((probe.len(), probe[3]), (17, 6), "one PING");
+        assert_eq!(engine.tick(due + interval).unwrap(), Deadline::NEVER);
+        assert_eq!(engine.output().len(), quiet + probe.len());
+        // Its answer, after the peer's SETTINGS, lets the next one go.
+        let mut answer = vec![0, 0, 0, 4, 0, 0, 0, 0, 0];
+        answer.extend_from_slice(&probe);
+        answer[9 + 4] = 1;
+        let answered = due + interval;
+        assert_eq!(engine.feed(&answer, false, answered).unwrap(), answer.len());
+        while !matches!(engine.poll(false).unwrap(), Step::NeedInput) {}
+        let next = answered + interval;
+        assert_eq!(engine.tick(answered).unwrap(), next.into());
+        let quiet = engine.output().len();
+        assert_eq!(engine.tick(next).unwrap(), Deadline::NEVER);
+        assert_eq!(engine.output()[quiet + 3], 6);
+
+        // An interval that is off sends no probe, so its timeout is not used.
+        let off = Config {
+            ping_interval: NonZeroDuration::new(Duration::MAX),
+            ping_timeout: Duration::ZERO,
+            ..Config::default()
+        };
+        off.validate().unwrap();
+        let mut engine = H2Engine::new(&off, start);
+        let quiet = engine.output().len();
+        assert_eq!(engine.tick(end).unwrap(), Deadline::NEVER);
+        assert_eq!(engine.output().len(), quiet);
 
         // No time to answer in is refused for either protocol: a connector
         // can return HTTP/2 where HTTP/1 was asked for.

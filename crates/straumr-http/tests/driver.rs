@@ -125,6 +125,162 @@ fn driver_expect() {
         t.join().unwrap();
     }
 }
+/// The system clock, and how far ahead each timer was armed.
+#[derive(Default)]
+struct Recorder(std::sync::Mutex<Vec<Duration>>);
+impl Recorder {
+    fn arm(&self, at: std::time::Instant, now: std::time::Instant) {
+        self.0.lock().unwrap().push(at.duration_since(now));
+    }
+    /// None for a timeout that is off. A finite one is armed, in steps.
+    fn check(&self, timeout: Duration) {
+        let armed = self.0.lock().unwrap();
+        assert_eq!(armed.is_empty(), timeout == Duration::MAX, "{armed:?}");
+        let day = Duration::from_secs(24 * 60 * 60);
+        assert!(armed.iter().all(|ahead| *ahead <= day), "{armed:?}");
+    }
+}
+impl Clock for Recorder {
+    fn now(&self) -> std::time::Instant {
+        SystemClock.now()
+    }
+    fn sleep_until(&self, at: std::time::Instant) -> Sleep {
+        self.arm(at, self.now());
+        SystemClock.sleep_until(at)
+    }
+    fn now_on(&self, driver: Driver) -> std::time::Instant {
+        SystemClock.now_on(driver)
+    }
+    fn sleep_on(&self, at: std::time::Instant, driver: Driver) -> Sleep {
+        self.arm(at, self.now_on(driver));
+        SystemClock.sleep_on(at, driver)
+    }
+}
+/// Every timeout off, or as long as a finite one can be.
+fn patient(protocol: Protocol, timeout: Duration, clock: &Arc<Recorder>) -> Config {
+    let mut cfg = Config {
+        clock: Arc::<Recorder>::clone(clock),
+        protocol,
+        connect_timeout: timeout,
+        head_timeout: timeout,
+        idle_timeout: timeout,
+        total_timeout: timeout,
+        continue_timeout: timeout,
+        tcp_keepalive: Some(Duration::MAX),
+        ping_interval: NonZeroDuration::new(timeout),
+        ping_timeout: timeout,
+        idle_pool: Some(IdlePool {
+            timeout: NonZeroDuration::new(timeout).unwrap(),
+            ..Config::default().idle_pool.unwrap()
+        }),
+        ..Config::default()
+    };
+    cfg.limits.attempt_delay = timeout;
+    cfg
+}
+const PATIENT: [Duration; 2] = [
+    Duration::MAX,
+    Duration::MAX.saturating_sub(Duration::from_nanos(1)),
+];
+/// Each part of the reply is late enough for the timers to be armed. The
+/// second request on the connection finds its idle wait still running.
+fn late_h1_peer() -> (String, thread::JoinHandle<()>) {
+    server(|mut s| {
+        assert!(head(&mut s).contains("expect: 100-continue"));
+        // Nothing but the peer's word releases the upload.
+        thread::sleep(T);
+        s.set_nonblocking(true).unwrap();
+        let early = s.read(&mut [0]).map_err(|e| e.kind());
+        assert_eq!(early, Err(io::ErrorKind::WouldBlock));
+        s.set_nonblocking(false).unwrap();
+        s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+        let mut body = [0; 4];
+        s.read_exact(&mut body).unwrap();
+        thread::sleep(T);
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\no")
+            .unwrap();
+        thread::sleep(T);
+        s.write_all(b"k").unwrap();
+        head(&mut s);
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nagain")
+            .unwrap();
+        assert_eq!(s.read(&mut [0]).unwrap(), 0);
+    })
+}
+fn late_h2_peer() -> (String, thread::JoinHandle<()>) {
+    h2_peer(|s| {
+        thread::sleep(T);
+        s.write_all(&frame(1, 4, 1, b"\x88")).unwrap();
+        thread::sleep(T);
+        s.write_all(&frame(0, 1, 1, b"ok")).unwrap();
+        while read_frame(s).0 != 1 {}
+        s.write_all(&frame(1, 4, 3, b"\x88")).unwrap();
+        s.write_all(&frame(0, 1, 3, b"again")).unwrap();
+        drop(io::copy(s, &mut io::sink()));
+    })
+}
+fn first_request(protocol: Protocol, url: &str) -> Request {
+    if protocol == Protocol::Http2 {
+        return Request::get(url).unwrap();
+    }
+    let mut request = Request::new(Method::POST, url)
+        .unwrap()
+        .body(Body::bytes(b"test"));
+    request.expect_continue = true;
+    request
+}
+#[test]
+fn driver_timeouts_can_be_off_or_huge() {
+    for timeout in PATIENT {
+        for (protocol, (url, peer)) in [
+            (Protocol::Http1, late_h1_peer()),
+            (Protocol::Http2, late_h2_peer()),
+        ] {
+            let clock = Arc::default();
+            let client = BlockingClient::new(patient(protocol, timeout, &clock));
+            let mut request = first_request(protocol, &url);
+            request.timeout = Some(timeout);
+            request.head_timeout = Some(timeout);
+            let response = client.send(request).unwrap();
+            assert_eq!(response.bytes().unwrap(), b"ok");
+            thread::sleep(T);
+            let response = client.send(Request::get(&url).unwrap()).unwrap();
+            assert_eq!(response.bytes().unwrap(), b"again");
+            drop(client);
+            peer.join().unwrap();
+            clock.check(timeout);
+        }
+    }
+}
+#[cfg(feature = "tokio")]
+#[test]
+fn tokio_timeouts_can_be_off_or_huge() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for timeout in PATIENT {
+        for (protocol, (url, peer)) in [
+            (Protocol::Http1, late_h1_peer()),
+            (Protocol::Http2, late_h2_peer()),
+        ] {
+            let clock = Arc::default();
+            runtime.block_on(async {
+                let client = Client::tokio(patient(protocol, timeout, &clock));
+                let response = client.send(first_request(protocol, &url)).await.unwrap();
+                assert_eq!(response.bytes().await.unwrap(), b"ok");
+                tokio::time::sleep(T).await;
+                let again = Request::get(&url).unwrap();
+                let response = client.send(again).await.unwrap();
+                assert_eq!(response.bytes().await.unwrap(), b"again");
+                drop(client);
+                tokio::time::sleep(T).await;
+            });
+            peer.join().unwrap();
+            clock.check(timeout);
+        }
+    }
+}
 struct Never(AtomicUsize);
 impl Connector for Never {
     fn connect(&self, _: Target) -> Connect {
@@ -1166,12 +1322,7 @@ fn driver_deadline_reaches_connector_and_late_success_is_dropped() {
     struct Slow;
     impl Connector for Slow {
         fn connect(&self, target: Target) -> Connect {
-            assert!(
-                target
-                    .deadline
-                    .saturating_duration_since(std::time::Instant::now())
-                    <= T
-            );
+            assert!(target.deadline.left(std::time::Instant::now()) <= T);
             Box::pin(async move {
                 thread::sleep(T * 2);
                 Ok(Transport::origin(

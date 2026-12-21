@@ -1,5 +1,5 @@
 //! Dialling, and the one socket type over both reactors.
-use crate::Clock;
+use crate::{Clock, Deadline, clock::Alarm};
 use futures_lite::{AsyncRead, AsyncWrite, FutureExt};
 mod connect;
 mod tuning;
@@ -210,7 +210,8 @@ async fn race<T>(
     waits.on(Wait::Network);
     let mut waiting = interleave(list).into_iter();
     let mut running: Vec<Attempt<T>> = Vec::new();
-    let mut timer: Option<crate::Sleep> = None;
+    let mut stagger = Deadline::NEVER;
+    let mut alarm = Alarm::default();
     let mut next = true;
     let mut started = false;
     let mut failed: Option<DialError> = None;
@@ -235,21 +236,29 @@ async fn race<T>(
                 }
             }
             if !next
-                && timer
-                    .as_mut()
-                    .is_none_or(|timer| timer.poll(cx).is_pending())
+                && alarm
+                    .poll(
+                        cx,
+                        stagger,
+                        || clock.now_on(reactor),
+                        |at| clock.sleep_on(at, reactor),
+                    )
+                    .is_pending()
             {
                 return Poll::Pending;
             }
             next = false;
-            timer = None;
+            stagger = Deadline::NEVER;
+            alarm = Alarm::default();
             if let Some(addr) = waiting.next() {
                 if std::mem::replace(&mut started, true) {
                     straumr_diagnostics::report!(straumr_diagnostics::Event::HttpAlternateAddress);
                 }
                 running.push(connect(addr));
-                let deadline = crate::clock::after(clock.now_on(reactor), delay);
-                timer = Some(clock.sleep_on(deadline, reactor));
+                // Nothing to start after the last one, so nothing to wake for.
+                if waiting.len() > 0 {
+                    stagger = Deadline::after(clock.now_on(reactor), delay);
+                }
             } else if running.is_empty() {
                 return Poll::Ready(Err(failed
                     .take()
@@ -360,6 +369,56 @@ mod tests {
         assert!(matches!(run(&[Local, Stall]), (None, Wait::Local)));
         assert!(matches!(run(&[Refuse, Stall]), (None, Wait::Network)));
         assert!(matches!(run(&[Local, Win]), (Some(Ok(())), _)));
+    }
+
+    /// Attempts that only ever wait, on a clock whose sleeps are ready at once
+    /// and move the time. What was armed says when each next one started.
+    #[test]
+    fn the_stagger_is_armed_only_for_an_address_that_is_left() {
+        use futures_lite::future::{block_on, pending};
+        use std::sync::Mutex;
+        use straumr_time::MAX_WAIT;
+        struct Leaping(Mutex<(Instant, Vec<Duration>)>);
+        impl Clock for Leaping {
+            fn now(&self) -> Instant {
+                self.0.lock().unwrap().0
+            }
+            fn sleep_until(&self, at: Instant) -> crate::Sleep {
+                let mut state = self.0.lock().unwrap();
+                let ahead = at - state.0;
+                state.0 = at;
+                state.1.push(ahead);
+                Box::pin(std::future::ready(()))
+            }
+        }
+        let hour = Duration::from_secs(3600);
+        for (addresses, delay, expected) in [
+            (1, hour, vec![]),
+            (3, hour, vec![hour, hour]),
+            (3, Duration::MAX, vec![]),
+            (2, MAX_WAIT + hour, vec![MAX_WAIT, hour]),
+        ] {
+            let clock = Leaping(Mutex::new((Instant::now(), Vec::new())));
+            let started = Mutex::new(0);
+            let list = (0..addresses)
+                .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+                .collect();
+            let connect = |_| -> Attempt<()> {
+                *started.lock().unwrap() += 1;
+                Box::pin(pending())
+            };
+            let waits = Waits::default();
+            let mut dial = Box::pin(race(list, Driver::Blocking, delay, &clock, &waits, connect));
+            // More polls than there are steps to take.
+            block_on(async {
+                for _ in 0..8 {
+                    assert!(futures_lite::future::poll_once(&mut dial).await.is_none());
+                }
+            });
+            assert_eq!(clock.0.lock().unwrap().1, expected);
+            let all = if delay == Duration::MAX { 1 } else { addresses };
+            assert_eq!(*started.lock().unwrap(), all);
+        }
     }
 
     #[test]

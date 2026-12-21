@@ -167,7 +167,8 @@ pub fn accept_with<S: Read + Write>(
 /// Accepts a TCP upgrade with one absolute deadline for reads and writes.
 /// The socket's original timeouts are restored after the handshake, even if
 /// it fails. If the handshake fails, its error takes precedence over a
-/// timeout restoration error.
+/// timeout restoration error. A single read or write that waits 24 days ends
+/// the handshake too, however distant the deadline.
 ///
 /// # Errors
 ///
@@ -205,6 +206,11 @@ fn tcp_opening<T>(
     Ok(value)
 }
 
+/// 24 days and some hours. Some systems refuse a longer socket timeout. One that runs out ends the
+/// opening: Windows leaves a socket unusable once a read or write timed out,
+/// so waiting on in shorter steps would not be sound there.
+const MAX_SOCKET_WAIT: Duration = Duration::from_millis(i32::MAX as u64);
+
 struct TcpOpening<'a> {
     stream: &'a mut std::net::TcpStream,
     deadline: Instant,
@@ -215,6 +221,7 @@ impl TcpOpening<'_> {
         self.deadline
             .checked_duration_since(Instant::now())
             .filter(|left| !left.is_zero())
+            .map(|left| left.min(MAX_SOCKET_WAIT))
             .ok_or_else(|| io::ErrorKind::TimedOut.into())
     }
 }
@@ -329,7 +336,8 @@ pub fn connect_with<S: Read + Write>(
 /// Opens a client upgrade over TCP with one absolute deadline.
 /// The socket's original timeouts are restored after the handshake, even if
 /// it fails. If the handshake fails, its error takes precedence over a
-/// timeout restoration error.
+/// timeout restoration error. A single read or write that waits 24 days ends
+/// the handshake too, however distant the deadline.
 ///
 /// # Errors
 ///

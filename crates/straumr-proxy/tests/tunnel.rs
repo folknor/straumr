@@ -218,7 +218,12 @@ fn a_socket_option_that_fails_never_falls_through() {
         let addr = listener.local_addr().unwrap();
         (listener, addr)
     };
-    for idle in [Duration::from_millis(500), Duration::from_secs(32_768)] {
+    for idle in [
+        Duration::from_millis(500),
+        Duration::from_secs(32_768),
+        // Only the maximum itself is off.
+        Duration::MAX - Duration::from_nanos(1),
+    ] {
         for scheme in ["http", "socks5"] {
             let ((proxy, proxy_addr), (origin, origin_addr)) = (quiet(), quiet());
             let c = through(&[&format!("{scheme}://{proxy_addr}"), "direct"])
@@ -455,6 +460,62 @@ fn timeouts() {
     // A silent proxy leaves time for the next route.
     let c = through(&[&format!("http://{silent}"), "direct"]).with_timeout(Duration::from_secs(2));
     talk(&mut c.connect_blocking(&at(origin)).unwrap());
+}
+/// With no limit, or the longest finite one, the peers are still waited for,
+/// and a route that fails still gives way to the next.
+#[test]
+fn a_timeout_can_be_off_or_huge() {
+    let origin = greeter();
+    let slow = serve(|mut s| {
+        head(&mut s);
+        thread::sleep(Duration::from_millis(100));
+        drop(s.write_all(b"HTTP/1.1 200 OK\r\n\r\nhello\n"));
+        drop(s.read(&mut [0]));
+    });
+    for timeout in [Duration::MAX, Duration::MAX - Duration::from_nanos(1)] {
+        let routes = [format!("http://{}", dead()), format!("http://{slow}")];
+        let c = through(&[&routes[0], &routes[1]]).with_timeout(timeout);
+        let hello = |s: &mut dyn Read| {
+            let mut hello = [0; 6];
+            s.read_exact(&mut hello).unwrap();
+            assert_eq!(&hello, b"hello\n");
+        };
+        hello(&mut c.connect_blocking(&at(origin)).unwrap());
+        #[cfg(feature = "tokio")]
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                // A connector that has not learned that the first is down.
+                let c = through(&[&routes[0], &routes[1]]).with_timeout(timeout);
+                let mut s = c.connect_tokio(&at(origin)).await.unwrap();
+                let mut hello = [0; 6];
+                AsyncReadExt::read_exact(&mut s, &mut hello).await.unwrap();
+                assert_eq!(&hello, b"hello\n");
+            });
+        #[cfg(feature = "http-connector")]
+        {
+            use straumr_http::{BlockingClient, Config, Request};
+            let proxy = serve(|mut s| {
+                head(&mut s);
+                thread::sleep(Duration::from_millis(100));
+                s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                head(&mut s);
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .unwrap();
+            });
+            let c = through(&[&routes[0], &format!("http://{proxy}")]).with_timeout(timeout);
+            let client = BlockingClient::new(Config {
+                connector: Arc::new(straumr_proxy::HttpConnector::new(c)),
+                connect_timeout: timeout,
+                total_timeout: timeout,
+                ..Config::default()
+            });
+            let request = Request::get("http://example.invalid/").unwrap();
+            assert_eq!(client.send(request).unwrap().text().unwrap(), "ok");
+        }
+    }
 }
 #[test]
 fn bytes_after_the_reply_belong_to_the_tunnel() {

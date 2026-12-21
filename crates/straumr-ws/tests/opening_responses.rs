@@ -185,6 +185,73 @@ async fn test_tokio_opening_deadline() {
     assert!(Instant::now() >= deadline);
 }
 
+/// The last instants of the clock, in both drivers. The opening is late, so
+/// its wait is armed.
+#[test]
+fn test_opening_deadline_can_be_the_last_instant() {
+    use std::{
+        net::{TcpListener, TcpStream},
+        thread,
+        time::{Duration, Instant},
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let huge = Duration::MAX - Duration::from_nanos(1);
+    let last = straumr_time::Deadline::after(Instant::now(), huge)
+        .instant()
+        .unwrap();
+    let peer = thread::spawn(move || {
+        for _ in 0..2 {
+            let stream = TcpStream::connect(addr).unwrap();
+            thread::sleep(Duration::from_millis(50));
+            blocking::connect(stream, "localhost", "/").unwrap();
+        }
+    });
+    let policy = straumr_ws::AcceptPolicy::new();
+    let stream = listener.accept().unwrap().0;
+    blocking::accept_tcp_until(stream, &policy, last).unwrap();
+    let stream = listener.accept().unwrap().0;
+    #[cfg(not(feature = "tokio"))]
+    blocking::accept_tcp_until(stream, &policy, last).unwrap();
+    #[cfg(feature = "tokio")]
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            stream.set_nonblocking(true).unwrap();
+            let stream = tokio::net::TcpStream::from_std(stream).unwrap();
+            straumr_ws::tokio::accept_until(stream, &policy, last.into())
+                .await
+                .unwrap();
+        });
+    peer.join().unwrap();
+}
+
+/// A deadline days away is waited for in steps, without starting over.
+#[cfg(feature = "tokio")]
+#[tokio::test(start_paused = true)]
+async fn test_tokio_opening_survives_the_steps_of_its_wait() {
+    use tokio::time::Instant;
+
+    let (server, mut client) = tokio::io::duplex(4096);
+    let start = Instant::now();
+    let deadline = start + straumr_time::MAX_WAIT * 3;
+    let request = b"GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    let policy = straumr_ws::AcceptPolicy::new();
+    let accept = straumr_ws::tokio::accept_until(server, &policy, deadline);
+    let send = async {
+        use tokio::io::AsyncWriteExt;
+        client.write_all(&request[..40]).await.unwrap();
+        tokio::time::sleep(straumr_time::MAX_WAIT * 2).await;
+        client.write_all(&request[40..]).await.unwrap();
+        client
+    };
+    let (accepted, _client) = tokio::join!(accept, send);
+    accepted.unwrap();
+    assert!(Instant::now() < deadline);
+}
+
 #[test]
 fn test_opening_response_budget_is_cumulative() {
     use straumr_ws::{HeadReadError, ResponseRejected, ServerHandshake};
