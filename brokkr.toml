@@ -30,7 +30,7 @@ packages = [
 ]
 features = [
     "straumr-diagnostics/observer", "straumr-diagnostics/log",
-    "straumr-http/high-level-client", "straumr-http/webpki-roots",
+    "straumr-http/blocking", "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
     "straumr-http/tokio", "straumr-http/public-suffix",
     "straumr-http-core/client",
@@ -40,9 +40,9 @@ features = [
     "straumr-server/web", "straumr-server/tokio", "straumr-server/tls",
     "straumr-server/json", "straumr-server/form", "straumr-server/multipart",
     "straumr-server/files", "straumr-server/compression",
-    "straumr-server/stub", "straumr-server/public-suffix",
+    "straumr-server/stub",
     "straumr-sftp/tokio",
-    "straumr-tls/client", "straumr-tls/server", "straumr-tls/ureq",
+    "straumr-tls/ureq",
     "straumr-tls/webpki-roots", "straumr-tls/native-roots",
     "straumr-tls/system-trust", "straumr-tls/tokio",
     "straumr-tls/futures-io", "straumr-tls/public-suffix",
@@ -51,12 +51,15 @@ features = [
     "straumr-ws/public-suffix",
 ]
 parallel = { budget = "cores" }
+# The owner's cargo config builds with `-Ctarget-cpu=native`, so this run is
+# declared native; the CI workflows build for the baseline CPU, where
+# straumr-tls's `build_stays_within_sandy_bridge` holds them to it.
+env = { STRAUMR_NATIVE_BUILD = "1" }
 
 # Exercise dispatch and record round trips under both runtime masks on the host.
 [[check]]
 name = "tls-portable-cpu"
 packages = ["straumr-tls"]
-features = ["client", "server"]
 lib_tests = true
 only = ["cpu_profile_tier", "tls_gcm_dispatch"]
 env = { STRAUMR_TEST_CPU = "portable" }
@@ -64,7 +67,6 @@ env = { STRAUMR_TEST_CPU = "portable" }
 [[check]]
 name = "tls-sandybridge-cpu"
 packages = ["straumr-tls"]
-features = ["client", "server"]
 lib_tests = true
 only = ["cpu_profile_tier", "tls_gcm_dispatch"]
 env = { STRAUMR_TEST_CPU = "sandybridge" }
@@ -121,6 +123,15 @@ pattern = '\b(?:all|any)\(\s*\)'
 paths = ["crates/straumr-tls/src/**/*.rs"]
 message = "simplify empty cfg predicates and their enclosing conditions"
 
+# Differential tests report the kernels they ran through one helper, so a
+# test log reads the same for every backend.
+[[textlint]]
+name = "tls-kernel-report-owner"
+pattern = 'eprintln!\(\s*"[^"]*\b(?:RUNNING|SKIPPED)\b'
+paths = ["crates/straumr-tls/src/**/*.rs"]
+exclude = ["crates/straumr-tls/src/cpu.rs"]
+message = "report kernel coverage with crate::cpu::report_kernel"
+
 # One optimisation barrier for secret-derived masks, so its strength and its
 # fallback cannot diverge between backends again.
 [[textlint]]
@@ -135,8 +146,37 @@ message = "use crate::ct::barrier::{opaque, mask_from_bit}"
 [[textlint]]
 name = "tls-limits-owner"
 pattern = '^(?:pub(?:\([a-z]+\))? )?const (?:MAX|MIN)_'
-paths = ["crates/straumr-tls/src/tls/conn/**/*.rs", "crates/straumr-tls/src/tls/connection.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
+paths = ["crates/straumr-tls/src/tls/conn/**/*.rs", "crates/straumr-tls/src/tls/connection.rs", "crates/straumr-tls/src/tls/psk.rs", "crates/straumr-tls/src/tls/peek.rs", "crates/straumr-tls/src/tls/codec/handshake.rs", "crates/straumr-tls/src/tls/codec/handshake12.rs", "crates/straumr-tls/src/tls/codec/extension.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
 message = "declare peer-facing bounds in crates/straumr-tls/src/tls/limits.rs"
+
+# The record-size limits are derived from the 2^14 plaintext fragment cap in
+# one place; elsewhere name `MAX_PLAINTEXT_FRAGMENT` and its relatives.
+[[textlint]]
+name = "tls-record-size-owner"
+pattern = '\b1 << 14\b|\b0x4000\b'
+paths = ["crates/straumr-tls/src/tls/**/*.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
+exclude = ["crates/straumr-tls/src/tls/codec/record.rs", "crates/straumr-tls/src/tls/codec/extension.rs", "crates/straumr-tls/src/tls/pki/**/*.rs", "crates/straumr-tls/src/tls/crypto/**/*.rs"]
+message = "name the record-size constant from crates/straumr-tls/src/tls/codec/record.rs"
+
+# A TLS stream fails for good through `TlsStream::poisoning` alone, so no call
+# order can clear or skip the flag.
+[[textlint]]
+name = "tls-stream-poison-site"
+pattern = '\bfailed\s*=[^=]'
+paths = ["crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
+region = "code"
+allow_marker = "// stream-poison-site"
+message = "fail the stream through TlsStream::poisoning"
+
+# Wire codepoints are named once, in the codec's `u16_id!` tables; the engines
+# use the names. Tests may build unnamed or bogus codepoints on purpose.
+[[textlint]]
+name = "tls-codepoint-owner"
+pattern = '\b(?:ExtensionType|CipherSuite|SignatureScheme|NamedGroup)\(0x[0-9A-Fa-f]+\)'
+paths = ["crates/straumr-tls/src/tls/conn/**/*.rs", "crates/straumr-tls/src/tls/connection.rs", "crates/straumr-tls/src/tls/peek.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
+region = "code"
+test_code = "skip"
+message = "add the codepoint to the codec's u16_id! table and use its name"
 
 [manifest]
 lints_workspace_required = true
@@ -146,6 +186,12 @@ name = "default"
 
 [[lint_sweep]]
 name = "minimal"
+no_default_features = true
+
+[[lint_sweep]]
+name = "http-tokio"
+packages = ["straumr-http"]
+features = ["high-level-client", "tokio"]
 no_default_features = true
 
 [[lint_sweep]]
@@ -176,6 +222,11 @@ command = "python3 -I scripts/check_workspace.py"
 expect = "workspace ok"
 match = "last-line"
 stage = "pre-test"
+
+[[script_check]]
+name = "package-files"
+command = "python3 -I scripts/check_package_files.py"
+expect = "package files ok"
 
 [[textlint]]
 name = "test-scratch-outside-build-dir"

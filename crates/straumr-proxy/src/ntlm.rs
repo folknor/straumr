@@ -32,7 +32,7 @@ impl Ntlm {
         Self {
             policy,
             entropy: std::sync::Arc::new(OsRng),
-            time: std::time::SystemTime::now,
+            time: crate::tuning::wall_now,
         }
     }
 }
@@ -107,11 +107,7 @@ struct Client {
 impl Client {
     #[cfg(test)]
     fn new(login: &Credentials) -> Result<Self> {
-        Self::with_sources(
-            login,
-            std::sync::Arc::new(OsRng),
-            std::time::SystemTime::now,
-        )
+        Self::with_sources(login, std::sync::Arc::new(OsRng), crate::tuning::wall_now)
     }
 
     fn with_sources(
@@ -123,7 +119,7 @@ impl Client {
             std::str::from_utf8(b).map_err(|_| Error::Invalid("NTLM credentials"))
         }
         let user = text(&login.user)?;
-        let (domain, user) = user.split_once('\\').unwrap_or(("", user));
+        let (domain, user) = crate::auth::windows_account(user);
         let password = Zeroizing::new(text(&login.password)?.to_owned());
         Ok(Self {
             entropy,
@@ -145,7 +141,12 @@ impl Exchange for Client {
             return Ok(Some(self.negotiate.clone()));
         };
         let mut client = [0u8; 8];
-        self.entropy.try_fill(&mut client).map_err(Error::Entropy)?;
+        self.entropy
+            .try_fill(&mut client)
+            .inspect_err(|_| {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
+            })
+            .map_err(Error::Entropy)?;
         self.done = true;
         authenticate(self, challenge, client, filetime((self.time)())).map(Some)
     }
@@ -348,7 +349,7 @@ fn authenticate(c: &Client, challenge: &[u8], client: [u8; 8], now: u64) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::md::hex;
+    use crate::util::hex;
 
     fn unhex(s: &str) -> Vec<u8> {
         let s: String = s.split_whitespace().collect();

@@ -5,13 +5,13 @@ On top of it sit a small blocking server, and an application layer with a
 router, streaming bodies, middleware and upgrades that runs on plain threads or
 on Tokio.
 
-The default build has no dependencies and gives you the engine, the router
-and the small blocking server. Everything else is a feature:
+The default build gives you the engine, the router and the small blocking
+server. Everything else is a feature.
 
 | Feature | Adds |
 |---|---|
 | `web` | `web::App` with blocking and async handlers, and `web::blocking::Server` to run it on threads |
-| `tokio` | `web::runtime::Server`, to run the same `App` on Tokio. Implies `web` |
+| `tokio` | Tokio driver support. Enable `web` as well for `web::runtime::Server` |
 | `tls` | HTTPS on every listener, over straumr-tls |
 | `json`, `form`, `multipart` | Request and response formats for `web` |
 | `files` | Static files with ranges and precompressed variants |
@@ -41,8 +41,24 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-`Config` holds the limits and one time budget per phase. Take a
-`shutdown_handle()` before serving to stop the server from another thread.
+`Config` holds the parser limits, a collection limit for admitted bodies,
+and a time budget per phase. Use the `Limits::try_with_*` setters for
+configuration values that need range validation. The blocking server and
+stub both use `Config::collection_limit`.
+
+The listener drivers share `Admission`, with a default of 256 active
+connections. The small blocking server disables queuing by default.
+`HeadTimeouts` supports either one budget for the entire head or a
+separate keep-alive wait for the first byte. Take a `shutdown_handle()`
+before serving to stop a blocking listener from another thread.
+
+The configurable monotonic clock measures elapsed time and deadlines.
+Readiness polling, condition-variable waits and Tokio wakeups use their
+driver timers. An injected clock does not wake an operating-system wait.
+
+The listeners support `TcpOptions` for keepalive and, on Linux,
+`TCP_USER_TIMEOUT`. The latter bounds the time TCP may keep data
+unacknowledged using at least the HTTP write budget.
 
 ## An application on threads
 
@@ -78,7 +94,7 @@ fn main() -> io::Result<()> {
     app.blocking_route("PUT", "/upload", 1 << 30, upload);
 
     let mut server = Server::new(app).tcp(TcpListener::bind("127.0.0.1:8080")?);
-    server.max_connections = 128;
+    server.admission.max_connections = 128;
     let stop = server.shutdown_handle();
     std::thread::spawn(move || {
         let _ = io::stdin().read_line(&mut String::new());
@@ -101,7 +117,9 @@ idle keep-alive connections make room for new peers. `shutdown()` lets requests
 in progress finish within `drain_timeout`, `abort()` does not wait.
 
 `Reply::reader` streams from any `Read`, `Reply::writer` from a closure, and
-`Reply::events` does the same for server-sent events:
+`Reply::events` does the same for server-sent events. When the driver must
+offload these sources, they share the application's `App::max_workers`
+limit with synchronous handlers and middleware.
 
 ```rust
 use std::time::Duration;

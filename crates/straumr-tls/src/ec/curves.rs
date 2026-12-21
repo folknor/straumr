@@ -116,12 +116,14 @@ impl CurveId {
     /// secp224k1) are present only with the `legacy-ec` feature.
     pub const ALL: &'static [CurveId] = &[CurveId::P256, CurveId::P384, CurveId::P521];
 
-    /// The X.509 / SEC1 named-curve OID arcs.
+    /// The X.509 / SEC1 named-curve OID arcs, from the one OID table in
+    /// [`crate::x509::oid`].
     pub(crate) fn named_curve_oid(self) -> &'static [u64] {
+        use crate::x509::oid;
         match self {
-            CurveId::P256 => &[1, 2, 840, 10045, 3, 1, 7],
-            CurveId::P384 => &[1, 3, 132, 0, 34],
-            CurveId::P521 => &[1, 3, 132, 0, 35],
+            CurveId::P256 => oid::PRIME256V1,
+            CurveId::P384 => oid::SECP384R1,
+            CurveId::P521 => oid::SECP521R1,
         }
     }
 

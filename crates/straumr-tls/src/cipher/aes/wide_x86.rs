@@ -82,6 +82,12 @@ pub(crate) fn tier() -> Option<Tier> {
 /// Test hook: runs a closure with the kernel tier capped, so the differential
 /// tests reach every tier the host supports (and the portable fallback) in a
 /// single run. Thread-local, so parallel tests do not interfere.
+///
+/// This is the crate's one dispatch cap: AES-ECB/CBC, GHASH and GCM all
+/// dispatch through [`tier`], so they share it. The other accelerated
+/// backends (SHA, Keccak, ChaCha20, Poly1305, the curve ladders) are tested
+/// by calling each kernel directly against its reference, which needs no
+/// cap; every one reports its coverage through `crate::cpu::report_kernel`.
 #[cfg(test)]
 pub(crate) mod test_cap {
     use super::Tier;
@@ -121,11 +127,9 @@ pub(crate) mod test_cap {
         let top = super::detect();
         let mut v = std::vec![None];
         for t in [Tier::Xmm, Tier::Ymm, Tier::Zmm] {
-            if top.is_some_and(|top| t <= top) {
-                std::eprintln!("{what}: RUNNING {t:?} tier vs portable");
+            let ran = top.is_some_and(|top| t <= top);
+            if crate::cpu::report_kernel(what, &format_args!("{t:?} tier vs portable"), ran) {
                 v.push(Some(t));
-            } else {
-                std::eprintln!("{what}: SKIPPED {t:?} tier (not supported by this CPU)");
             }
         }
         v

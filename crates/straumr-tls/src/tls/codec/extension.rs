@@ -206,7 +206,6 @@ pub(crate) fn parse_alpn(body: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
 /// `ec_point_formats` (RFC 4492 §5.1.2). Offers/answers `[uncompressed (0)]`,
 /// which is required by some TLS 1.2 peers when ECDHE is in use.
 // Used by the TLS 1.2 client/server in a follow-up commit.
-#[allow(dead_code)]
 pub(crate) fn ec_point_formats() -> RawExtension {
     let mut body = Vec::new();
     with_len_u8(&mut body, |b| b.push(0)); // uncompressed
@@ -216,7 +215,6 @@ pub(crate) fn ec_point_formats() -> RawExtension {
 /// Parses an `ec_point_formats` extension body into the list of point-format
 /// bytes the peer supports.
 // Used by the TLS 1.2 client/server in a follow-up commit.
-#[allow(dead_code)]
 pub(crate) fn parse_ec_point_formats(body: &[u8]) -> Result<Vec<u8>, Error> {
     let mut c = ReadCursor::new(body);
     let list = c.vec_u8()?;
@@ -267,7 +265,6 @@ pub(crate) fn parse_extended_master_secret(body: &[u8]) -> Result<(), Error> {
 /// empty body signals the server will issue a fresh NewSessionTicket (RFC 5077
 /// §3.2).
 // Used by the TLS 1.2 session-ticket plumbing (commit 5).
-#[allow(dead_code)]
 pub(crate) fn session_ticket(ticket: &[u8]) -> RawExtension {
     (ExtensionType::SESSION_TICKET, ticket.to_vec())
 }
@@ -283,6 +280,7 @@ pub(crate) fn record_size_limit(limit: u16) -> RawExtension {
 /// The largest `record_size_limit` a TLS 1.3 endpoint may send: the 2^14
 /// plaintext ceiling plus the inner content-type byte (RFC 8449 §4).
 pub(crate) const RECORD_SIZE_LIMIT_MAX: u16 = (1 << 14) + 1;
+const _: () = assert!(RECORD_SIZE_LIMIT_MAX as usize == super::record::MAX_PLAINTEXT_FRAGMENT + 1);
 
 /// Parses a `record_size_limit` extension body as received by a **client**.
 ///
@@ -643,14 +641,12 @@ pub(crate) fn parse_psk_key_exchange_modes(body: &[u8]) -> Result<Vec<u8>, Error
 /// `early_data` extension body. In ClientHello / EncryptedExtensions, the body
 /// is empty; in NewSessionTicket it carries a `uint32 max_early_data_size`.
 // Used by 0-RTT plumbing in a follow-up commit.
-#[allow(dead_code)]
 pub(crate) fn early_data_empty() -> RawExtension {
     (ExtensionType::EARLY_DATA, Vec::new())
 }
 
 /// `early_data` carrying `max_early_data_size` (for NewSessionTicket).
 // Used by 0-RTT plumbing in a follow-up commit.
-#[allow(dead_code)]
 pub(crate) fn early_data_with_size(max: u32) -> RawExtension {
     (ExtensionType::EARLY_DATA, max.to_be_bytes().to_vec())
 }

@@ -89,6 +89,7 @@ pub(crate) struct ServerOpts<'a> {
     pub stapled_crl: Option<&'a [u8]>,
     pub stapled_ocsp_response: Option<&'a [u8]>,
     pub ticket_key: Option<&'a Secret32>,
+    pub ticket_lifetime: u32,
     pub max_early_data_size: u32,
     pub replay_window: Option<&'a ReplayWindow>,
     pub expected_client_raw_public_keys: &'a [Vec<u8>],
@@ -117,6 +118,7 @@ impl Config {
             stapled_crl,
             stapled_ocsp_response,
             ticket_key,
+            ticket_lifetime,
             max_early_data_size,
             replay_window,
             alpn_protocols,
@@ -139,6 +141,8 @@ impl Config {
             psk_modes,
             external_psks,
             certificate_verifier,
+            // Worked out from the options above, not one of them.
+            engines: _,
         } = self;
         ConfigParts {
             common: CommonOpts {
@@ -179,6 +183,7 @@ impl Config {
                 stapled_crl: stapled_crl.as_deref(),
                 stapled_ocsp_response: stapled_ocsp_response.as_deref(),
                 ticket_key: ticket_key.as_ref(),
+                ticket_lifetime: *ticket_lifetime,
                 max_early_data_size: *max_early_data_size,
                 replay_window: replay_window.as_ref(),
                 expected_client_raw_public_keys,

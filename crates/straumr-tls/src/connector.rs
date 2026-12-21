@@ -96,7 +96,10 @@ impl TlsConnector {
                 ));
             }
         };
-        Ok(self.base.get_or_init(|| cfg.build()))
+        let built = cfg
+            .build()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        Ok(self.base.get_or_init(|| built))
     }
 }
 
@@ -119,8 +122,7 @@ impl<T: Transport> Connector<T> for TlsConnector {
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
             .unwrap_or(host);
-        let mut cfg = self.base()?.clone();
-        cfg.server_name = Some(host.into());
+        let cfg = self.base()?.with_server_name(host);
         // Errors stay as ureq and callers recognise them (a timeout, a
         // certificate error to downcast); wrapping them to add the host
         // would hide both, so the host is the caller's to add.

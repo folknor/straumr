@@ -179,11 +179,7 @@ impl Hash {
             for p in parts {
                 d.update(p);
             }
-            d.finalize()
-                .as_ref()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect()
+            crate::util::hex(d.finalize().as_ref())
         }
         match self {
             Self::Md5 => run::<Md5>(parts),
@@ -280,7 +276,12 @@ impl Session {
         entropy: &dyn EntropySource,
     ) -> Result<http::HeaderValue> {
         let mut cnonce = [0u8; 16];
-        entropy.try_fill(&mut cnonce).map_err(Error::Entropy)?;
+        entropy
+            .try_fill(&mut cnonce)
+            .inspect_err(|_| {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
+            })
+            .map_err(Error::Entropy)?;
         let cnonce: String = cnonce.iter().map(|b| format!("{b:02x}")).collect();
         // A shared session assigns unique counts, but concurrent requests can
         // arrive out of order. Squid with nonce_strictness enabled rejects them.

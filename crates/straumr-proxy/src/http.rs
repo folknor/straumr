@@ -5,7 +5,9 @@ use crate::{
     digest::Session,
 };
 use std::sync::Arc;
-use straumr_http::{Connect, Connector, Error as HttpError, ForwardProxy, Protocol, Transport};
+use straumr_http::{
+    Connect, Connector, Error as HttpError, ErrorKind, ForwardProxy, Protocol, Transport,
+};
 
 /// CONNECT by default. Opt into absolute form with [Self::forward_http].
 #[derive(Debug, Clone, Default)]
@@ -28,10 +30,10 @@ impl HttpConnector {
         self
     }
     async fn open(&self, request: straumr_http::Target) -> straumr_http::Result<Transport> {
-        let target = Target::from_url(&request.url).map_err(|e| reduce(&e))?;
+        let target = Target::from_url(&request.url).map_err(http_error)?;
         self.routes
             .report(&target, self.transport(&request, &target).await)
-            .map_err(|e| reduce(&e))
+            .map_err(http_error)
     }
     async fn transport(
         &self,
@@ -94,19 +96,16 @@ impl ForwardProxy for Exchange {
         uri: &str,
     ) -> straumr_http::Result<Option<http::HeaderValue>> {
         match &self.login.digest {
-            Some((session, login)) => {
-                match session.authorization(login, method, uri, self.routes.entropy.as_ref()) {
-                    Ok(value) => Ok(Some(value)),
-                    Err(Error::Entropy(_)) => Err(HttpError::RandomUnavailable),
-                    Err(_) => Ok(None),
-                }
-            }
+            Some((session, login)) => session
+                .authorization(login, method, uri, self.routes.entropy.as_ref())
+                .map(Some)
+                .map_err(http_error),
             None => Ok(self.login.auth.clone()),
         }
     }
     fn before_write(&mut self) -> straumr_http::Result<()> {
         if let Some(permit) = &mut self.login.permit {
-            permit.forwarding().map_err(|e| reduce(&e))?;
+            permit.forwarding().map_err(http_error)?;
         }
         Ok(())
     }
@@ -128,15 +127,15 @@ impl ForwardProxy for Exchange {
             } else {
                 let offered = Session::pick(challenges.iter().copied());
                 let basic = challenges.iter().copied().any(crate::digest::offers_basic);
-                refused = match (&self.login.digest, &offered) {
-                    // Only a nonce that never let anything through says the
-                    // password is wrong. A stale or replaced one says nothing.
-                    (Some((last, _)), Some((_, stale))) => !stale && !last.proven(),
-                    (Some(_), None) => true,
-                    // Basic that a Digest-only proxy did not read.
-                    (None, Some(_)) => self.login.auth.is_some() && basic,
-                    (None, None) => sent,
-                };
+                refused = crate::auth::password_refused(
+                    sent,
+                    self.login
+                        .digest
+                        .as_ref()
+                        .map(|(session, _)| session.as_ref()),
+                    offered.as_ref().map(|(_, stale)| *stale),
+                    basic,
+                );
                 if refused {
                     permit.refused();
                 } else if let Some((session, _)) = offered {
@@ -154,7 +153,7 @@ impl ForwardProxy for Exchange {
             return self
                 .routes
                 .report(&self.target, Err(reason))
-                .map_err(|e| reduce(&e));
+                .map_err(http_error);
         }
         Ok(())
     }
@@ -168,21 +167,22 @@ impl Connector for HttpConnector {
         Box::pin(async move { this.open(target).await })
     }
 }
-fn reduce(e: &Error) -> HttpError {
-    match e {
-        Error::Entropy(_) => HttpError::RandomUnavailable,
-        Error::Timeout => HttpError::ConnectTimeout,
+fn http_error(error: Error) -> HttpError {
+    let kind = match &error {
+        Error::Entropy(_) => ErrorKind::RandomUnavailable,
+        Error::Timeout => ErrorKind::ConnectTimeout,
         Error::Invalid(_)
         | Error::InvalidEnvironment(_)
         | Error::InvalidSystemSettings(_)
-        | Error::Unsupported(_) => HttpError::Invalid,
-        Error::OriginTls(_) => HttpError::OriginTls,
-        Error::ProxyTls { .. } => HttpError::ProxyTls,
-        Error::AuthenticationRequired => HttpError::ProxyAuthenticationRequired,
-        Error::AuthenticationRejected => HttpError::ProxyAuthenticationRejected,
-        Error::Refused { status } => HttpError::ProxyRefused(*status),
-        Error::Socks(code) => HttpError::Socks(*code),
-        Error::Dial(_) | Error::OriginDial(_) | Error::ProxyDial(_) => HttpError::Connect,
-        _ => HttpError::Proxy,
-    }
+        | Error::Unsupported(_) => ErrorKind::Invalid,
+        Error::OriginTls(_) => ErrorKind::OriginTls,
+        Error::ProxyTls { .. } => ErrorKind::ProxyTls,
+        Error::AuthenticationRequired => ErrorKind::ProxyAuthenticationRequired,
+        Error::AuthenticationRejected => ErrorKind::ProxyAuthenticationRejected,
+        Error::Refused { status } => ErrorKind::ProxyRefused(*status),
+        Error::Socks(code) => ErrorKind::Socks(*code),
+        Error::Dial(_) | Error::OriginDial(_) | Error::ProxyDial(_) => ErrorKind::Connect,
+        _ => ErrorKind::Proxy,
+    };
+    HttpError::with_source(kind, error)
 }

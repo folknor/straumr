@@ -13,11 +13,11 @@ mod windows;
 /// Server trust as this machine is set up, for one line on every platform:
 ///
 /// ```no_run
-/// # fn main() -> std::io::Result<()> {
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// use straumr_tls::{SystemTrust, tls::Config};
 /// let trust = SystemTrust::new()?;
 /// let config = Config::builder().os_rng().server_name("example.com")
-///     .system_trust(&trust).build();
+///     .system_trust(&trust).build()?;
 /// # Ok(()) }
 /// ```
 ///
@@ -27,13 +27,17 @@ mod windows;
 /// certificate below the root that is known to be revoked is refused. If
 /// nobody can be asked, for instance because outgoing connections are blocked,
 /// revocation stays unknown and does not fail the handshake. Windows is told to
-/// apply an accumulated timeout when fetching revocation data. Fetching a missing intermediate or root runs
+/// apply an accumulated timeout when fetching revocation data. Validity is
+/// checked at the time the configuration's clock reads, the same as the
+/// built-in verifier, not at Windows' own clock. Fetching a missing intermediate or root runs
 /// under the limits Windows itself has. The call blocks the thread that feeds
 /// the connection and no timeout interrupts it, see [`blocks`](Self::blocks).
 ///
 /// Elsewhere the roots are read once, here, as
 /// [`RootCertStore::add_native_roots_reporting`](crate::tls::RootCertStore::add_native_roots_reporting)
-/// finds them, and the built-in verifier does the rest. On macOS that is the
+/// finds them (which reads `SSL_CERT_FILE` and `SSL_CERT_DIR`; see
+/// [`from_sources`](Self::from_sources) to name the sources instead), and
+/// the built-in verifier does the rest. On macOS that is the
 /// bundle file the system ships, not the keychain trust settings: doing those
 /// means Security.framework, which this crate does not call yet.
 ///
@@ -70,6 +74,29 @@ impl SystemTrust {
     /// What the machine distrusts or knows to be revoked stays refused on
     /// Windows, below an extra root too.
     pub fn with_extra_roots(roots: impl IntoIterator<Item = Vec<u8>>) -> io::Result<Self> {
+        Self::build(roots, None)
+    }
+
+    /// [`with_extra_roots`](Self::with_extra_roots), with the installed
+    /// roots read from these sources instead of those `SSL_CERT_FILE` and
+    /// `SSL_CERT_DIR` name: nothing reads the environment. `None` takes the
+    /// platform's usual paths, an empty directory slice reads no directory,
+    /// as in
+    /// [`RootCertStore::add_native_roots_from`](crate::tls::RootCertStore::add_native_roots_from).
+    /// On Windows there are no files to read and both are ignored.
+    pub fn from_sources(
+        file: Option<&std::path::Path>,
+        dirs: Option<&[std::path::PathBuf]>,
+        roots: impl IntoIterator<Item = Vec<u8>>,
+    ) -> io::Result<Self> {
+        Self::build(roots, Some((file, dirs)))
+    }
+
+    /// `sources` is `None` for the environment's choice.
+    fn build(
+        roots: impl IntoIterator<Item = Vec<u8>>,
+        sources: Option<(Option<&std::path::Path>, Option<&[std::path::PathBuf]>)>,
+    ) -> io::Result<Self> {
         let extras = roots
             .into_iter()
             .enumerate()
@@ -78,18 +105,24 @@ impl SystemTrust {
             })
             .collect::<io::Result<Vec<_>>>()?;
         #[cfg(windows)]
-        return Ok(Self {
-            verifier: alloc::sync::Arc::new(windows::Verifier::new(extras)),
-        });
+        {
+            let _ = sources;
+            return Ok(Self {
+                verifier: alloc::sync::Arc::new(windows::Verifier::new(extras)),
+            });
+        }
         #[cfg(not(windows))]
         {
             let mut roots = crate::tls::RootCertStore::new();
             for (index, extra) in extras.into_iter().enumerate() {
                 roots
-                    .add_der_checked(extra.der)
+                    .add_der(extra.der)
                     .map_err(|error| ExtraRootError::input(index, ExtraError::X509(error)))?;
             }
-            let report = roots.add_native_roots_reporting();
+            let report = match sources {
+                None => roots.add_native_roots_reporting(),
+                Some((file, dirs)) => roots.add_native_roots_from(file, dirs),
+            };
             let skipped = report.skipped.clone();
             report.into_result()?;
             Ok(Self { roots, skipped })

@@ -1,5 +1,5 @@
 //! HTTPS over every listener, against our own client, OpenSSL and Node.
-#![cfg(all(feature = "tls", feature = "tokio"))]
+#![cfg(all(feature = "web", feature = "tls", feature = "tokio"))]
 use std::{
     io::{self, ErrorKind, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -141,8 +141,13 @@ fn start(kind: Kind, acceptor: Acceptor, handshake: Duration, connections: usize
         Kind::Blocking => {
             let config = blocking::Config {
                 connection: ConnectionPolicy::KeepAlive,
-                handshake_timeout: handshake,
-                max_connections: connections,
+                admission: straumr_server::Admission {
+                    handshake_timeout: handshake,
+                    max_connections: connections,
+
+                    max_pending: 0,
+                    ..straumr_server::Admission::default()
+                },
                 ..blocking::Config::default()
             };
             let server = blocking::Server::bind("127.0.0.1:0", config)
@@ -170,8 +175,8 @@ fn start(kind: Kind, acceptor: Acceptor, handshake: Duration, connections: usize
                 Reply::takeover(switch(&req), echo_blocking)
             });
             let mut server = web::blocking::Server::new(app).tls(listener, acceptor);
-            server.handshake_timeout = handshake;
-            server.max_connections = connections;
+            server.admission.handshake_timeout = handshake;
+            server.admission.max_connections = connections;
             let stop = server.shutdown_handle();
             let join = thread::spawn(move || assert_eq!(server.serve().unwrap(), 0));
             Running {
@@ -186,8 +191,8 @@ fn start(kind: Kind, acceptor: Acceptor, handshake: Duration, connections: usize
             listener.set_nonblocking(true).unwrap();
             let (stop, mut stopped) = tokio::sync::watch::channel(false);
             let mut server = runtime::Server::new(app());
-            server.handshake_timeout = handshake;
-            server.max_connections = connections;
+            server.admission.handshake_timeout = handshake;
+            server.admission.max_connections = connections;
             let join = thread::spawn(move || {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -250,7 +255,10 @@ fn tcp(addr: SocketAddr) -> TcpStream {
     reason = "Invalid fixture configuration must fail independently of the transport result"
 )]
 fn connect(addr: SocketAddr, config: ConfigBuilder) -> io::Result<TlsStream<TcpStream>> {
-    TlsStream::new(tcp(addr), Connection::client(&config.build()).unwrap())
+    TlsStream::new(
+        tcp(addr),
+        Connection::client(&config.build().unwrap()).unwrap(),
+    )
 }
 
 /// One keep-alive exchange whose body ends in the negotiated version.
@@ -373,8 +381,13 @@ fn handshakes_hold_an_admission_slot() {
 
     let (tx, events) = mpsc::sync_channel(8);
     let config = blocking::Config {
-        max_connections: 1,
-        handshake_timeout: Duration::from_millis(300),
+        admission: straumr_server::Admission {
+            max_connections: 1,
+            handshake_timeout: Duration::from_millis(300),
+
+            max_pending: 0,
+            ..straumr_server::Admission::default()
+        },
         ..blocking::Config::default()
     };
     let server = blocking::Server::bind("127.0.0.1:0", config)
@@ -568,8 +581,9 @@ fn client_certificates_reach_the_handler() {
         roots.add_der(chain[0].clone()).unwrap();
         let config = Config::builder()
             .client_auth(ClientAuth::new(roots, true))
-            .build();
-        let acceptor = Acceptor::with_config(config, id.clone()).unwrap();
+            .build()
+            .unwrap();
+        let acceptor = Acceptor::with_config(&config, id.clone()).unwrap();
         let server = start(kind, acceptor, TIME, 8);
         for version in [TLSv1_2, TLSv1_3] {
             let config = trust(&id)
@@ -594,7 +608,7 @@ async fn websocket_over_the_tokio_listener() {
     let id = identity();
     let server = start(Kind::Tokio, Acceptor::new(id.clone()).unwrap(), TIME, 8);
     let socket = tokio::net::TcpStream::connect(server.addr).await.unwrap();
-    let client = Connection::client(&trust(&id).build()).unwrap();
+    let client = Connection::client(&trust(&id).build().unwrap()).unwrap();
     let stream = TlsStream::new_async(socket, client).await.unwrap();
     let mut ws = straumr_ws::tokio::connect(stream, "localhost", "/ws")
         .await
@@ -780,7 +794,10 @@ fn identities_and_configuration() {
         }
         assert!(Identity::from_pem(&cert, &cert).is_err());
     }
-    let h2 = Config::builder().alpn(vec![b"h2".to_vec()]).build();
-    assert!(Acceptor::with_config(h2, identity()).is_err());
+    let h2 = Config::builder()
+        .alpn(vec![b"h2".to_vec()])
+        .build()
+        .unwrap();
+    assert!(Acceptor::with_config(&h2, identity()).is_err());
     assert!(Identity::self_signed(&["not a name"]).is_err());
 }

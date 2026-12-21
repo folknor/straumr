@@ -9,7 +9,7 @@ use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
     io,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -26,11 +26,6 @@ pub(crate) enum Reason {
 pub(crate) type Task = Box<dyn FnOnce(Reason) + Send>;
 /// Threads waiting for work, each with the way to hand it some.
 type Spare = Vec<(u64, mpsc::Sender<(Task, Reason)>)>;
-
-/// How long a thread with nothing to do waits for another connection.
-const SPARE: Duration = Duration::from_secs(10);
-/// How soon a connection that found no thread tries again.
-const RETRY: Duration = Duration::from_millis(25);
 
 struct Parked {
     socket: Endpoint,
@@ -51,8 +46,11 @@ struct Table {
 
 pub(crate) struct Poller {
     clock: fn() -> Instant,
+    worker_idle_timeout: Duration,
+    retry: Duration,
     sys: sys::Sys,
     table: Mutex<Table>,
+    finished: Condvar,
     /// Threads waiting for work, newest last.
     spare: Mutex<Spare>,
     ids: std::sync::atomic::AtomicU64,
@@ -60,16 +58,28 @@ pub(crate) struct Poller {
 
 impl Poller {
     /// Start the poller's thread, which ends after [`finish`](Self::finish).
-    pub fn start(clock: fn() -> Instant) -> io::Result<(Arc<Self>, thread::JoinHandle<()>)> {
+    pub fn start(
+        clock: fn() -> Instant,
+        worker_idle_timeout: Duration,
+        retry: Duration,
+    ) -> io::Result<(Arc<Self>, thread::JoinHandle<()>)> {
         let poller = Arc::new(Self {
             clock,
+            worker_idle_timeout,
+            retry: retry.min(crate::clock::MAX_OS_TIMEOUT),
             sys: sys::Sys::new()?,
             table: Mutex::default(),
+            finished: Condvar::new(),
             spare: Mutex::default(),
             ids: Default::default(),
         });
         let watcher = std::sync::Arc::<_>::clone(&poller);
-        let thread = crate::spawn_named("straumr-poll", move || watcher.watch())?;
+        let thread =
+            crate::spawn_named("straumr-poll", move || watcher.watch()).inspect_err(|error| {
+                straumr_diagnostics::report!(
+                    straumr_diagnostics::Event::ServerPollWorkerSpawnFailed { kind: error.kind() }
+                );
+            })?;
         Ok((poller, thread))
     }
 
@@ -92,9 +102,15 @@ impl Poller {
             drop(task);
             return;
         }
-        if self.sys.add(&socket, key).is_err() {
+        if let Err(error) = self.sys.add(&socket, key) {
             // Without a registration it has to wait on a thread.
             drop(table);
+            straumr_diagnostics::report!(
+                straumr_diagnostics::Event::ServerPollRegistrationFailed {
+                    id: key,
+                    kind: error.kind(),
+                }
+            );
             return self.dispatch(task, Reason::Ready);
         }
         if let Some(at) = deadline {
@@ -115,7 +131,10 @@ impl Poller {
         debug_assert!(old.is_none(), "parked twice");
     }
 
-    /// Take a parked connection back.
+    /// Claim the only task for this registration while holding the table lock.
+    /// Delete after unlocking, before returning the task. Only that task can
+    /// park the socket again, and it cannot run until the old registration is
+    /// deleted. A concurrent notification cannot claim the removed entry.
     pub fn take(&self, key: u64) -> Option<Task> {
         let parked = self.table().parked.remove(&key)?;
         self.sys.delete(&parked.socket, key);
@@ -147,6 +166,7 @@ impl Poller {
     pub fn finish(&self) {
         let mut table = self.table();
         table.done = true;
+        self.finished.notify_all();
         let parked = std::mem::take(&mut table.parked);
         let backlog = std::mem::take(&mut table.backlog);
         drop(table);
@@ -182,7 +202,10 @@ impl Poller {
                 poller.work(job);
             }
         });
-        if spawned.is_err() {
+        if let Err(error) = spawned {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::ServerPollWorkerSpawnFailed {
+                kind: error.kind(),
+            });
             let job = first.lock().unwrap_or_else(PoisonError::into_inner).take();
             if let Some(job) = job {
                 let mut table = self.table();
@@ -211,7 +234,8 @@ impl Poller {
             let (task, reason) = job;
             task(reason);
             self.spare().push((id, tx.clone()));
-            job = match rx.recv_timeout(SPARE) {
+            job = match rx.recv_timeout(self.worker_idle_timeout.min(crate::clock::MAX_OS_TIMEOUT))
+            {
                 Ok(job) => job,
                 Err(_) => {
                     let mut spare = self.spare();
@@ -254,16 +278,25 @@ impl Poller {
                     }
                 }
                 if !table.backlog.is_empty() {
-                    let retry = now + RETRY;
+                    let retry = now + self.retry;
                     next = Some(next.map_or(retry, |at: Instant| at.min(retry)));
                 }
                 table.next = Some(next.unwrap_or(now + crate::clock::MAX_IDLE_WAIT));
                 next.map(|at| at.saturating_duration_since(now))
             };
             keys.clear();
-            if self.sys.wait(&mut keys, timeout).is_err() {
+            if let Err(error) = self.sys.wait(&mut keys, timeout) {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::ServerPollWaitFailed {
+                    kind: error.kind(),
+                });
                 // Nothing a retry would not see again; do not spin.
-                thread::sleep(RETRY);
+                let state = self
+                    .finished
+                    .wait_timeout_while(self.table(), self.retry, |table| !table.done)
+                    .unwrap_or_else(PoisonError::into_inner);
+                if state.0.done {
+                    return;
+                }
             }
             for &key in &keys {
                 if let Some(task) = self.take(key) {
@@ -306,13 +339,15 @@ impl Poller {
 const BELL: u64 = u64::MAX;
 
 /// A local datagram queue wakes the poller without depending on a loopback
-/// interface on Unix. Winsock uses a UDP socket connected to itself.
+/// interface on Unix. Winsock uses a private TCP socket pair.
 #[cfg(unix)]
 struct Bell(
     std::os::unix::net::UnixDatagram,
     std::os::unix::net::UnixDatagram,
 );
-#[cfg(not(unix))]
+#[cfg(windows)]
+struct Bell(std::net::TcpStream, std::net::TcpStream);
+#[cfg(not(any(unix, windows)))]
 struct Bell(std::net::UdpSocket);
 impl Bell {
     #[cfg(unix)]
@@ -323,7 +358,13 @@ impl Bell {
         Ok(Self(read, write))
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn new() -> io::Result<Self> {
+        let (read, write) = crate::clock::wake_pair()?;
+        Ok(Self(read, write))
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn new() -> io::Result<Self> {
         use std::net::UdpSocket;
         let socket = UdpSocket::bind("127.0.0.1:0").or_else(|_| UdpSocket::bind("[::1]:0"))?;
@@ -335,14 +376,26 @@ impl Bell {
     fn ring(&self) {
         // A full queue rings already.
         #[cfg(unix)]
-        let socket = &self.1;
-        #[cfg(not(unix))]
-        let socket = &self.0;
-        drop(socket.send(&[0]));
+        drop(self.1.send(&[0]));
+        #[cfg(windows)]
+        {
+            use std::io::Write as _;
+            drop((&self.1).write(&[0]));
+        }
+        #[cfg(not(any(unix, windows)))]
+        drop(self.0.send(&[0]));
     }
     fn drain(&self) {
         let mut buf = [0; 64];
-        while self.0.recv(&mut buf).is_ok() {}
+        for _ in 0..64 {
+            #[cfg(not(windows))]
+            let event = self.0.recv(&mut buf);
+            #[cfg(windows)]
+            let event = std::io::Read::read(&mut &self.0, &mut buf);
+            if !matches!(event, Ok(n) if n > 0) {
+                break;
+            }
+        }
     }
 }
 
@@ -487,6 +540,8 @@ mod sys {
 
 /// `poll` over a set rebuilt for every wait. It scales with the number of
 /// parked connections, which epoll and kqueue do not.
+/// The `sys` module and the alias below must select exactly one backend on
+/// every target. An overlap or a gap fails when compiling that target.
 #[cfg(any(
     test,
     not(any(
@@ -625,8 +680,56 @@ mod tests {
     backend!(poll_backend, fallback::Sys);
 
     #[test]
+    fn readiness_and_notification_claim_a_parked_task_once() {
+        let (poller, watcher) = Poller::start(
+            Instant::now,
+            Duration::from_secs(10),
+            crate::clock::ACCEPT_RETRY,
+        )
+        .unwrap();
+        let (mut client, socket) = pair();
+        let (sent, received) = mpsc::channel();
+        poller.park(
+            1,
+            socket.clone(),
+            None,
+            Box::new(move |reason| sent.send(reason).unwrap()),
+        );
+        let ready = std::sync::Barrier::new(2);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                ready.wait();
+                poller.notify(1);
+            });
+            ready.wait();
+            client.write_all(b"x").unwrap();
+        });
+        let reason = received.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(reason, Reason::Ready | Reason::Notified));
+        assert!(!poller.notify(1));
+        let (sent, received) = mpsc::channel();
+        poller.park(
+            2,
+            socket,
+            None,
+            Box::new(move |reason| sent.send(reason).unwrap()),
+        );
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Reason::Ready
+        );
+        poller.finish();
+        watcher.join().unwrap();
+    }
+
+    #[test]
     fn parks_expires_notifies_and_stops() {
-        let (poller, watcher) = Poller::start(Instant::now).unwrap();
+        let (poller, watcher) = Poller::start(
+            Instant::now,
+            Duration::from_secs(10),
+            crate::clock::ACCEPT_RETRY,
+        )
+        .unwrap();
         let (tx, rx) = mpsc::channel();
         let task = |tx: mpsc::Sender<(u64, Reason)>, key| -> Task {
             Box::new(move |why| tx.send((key, why)).unwrap())

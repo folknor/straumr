@@ -5,7 +5,11 @@ Select `Protocol::Http2` to offer h2 with HTTP/1.1 fallback over TLS or to
 use HTTP/2 prior knowledge over plain TCP. Both drivers use `Direct` and
 straumr-tls. Neither consults proxy settings or retries requests automatically.
 
-Default features enable `high-level-client` and bundled Mozilla roots. The Linux
+Default features enable the `blocking` driver, `high-level-client`, and bundled
+Mozilla roots. For a Tokio-only client, disable default features and enable
+`high-level-client` and `tokio`, plus the roots you need. The blocking client
+and the synchronous upload reader adapter require `blocking`. The HTTP engines
+are available with neither driver. The Linux
 `native-roots` feature adds the system bundle. Enabled root sources combine
 across the dependency graph. For a fixed trust policy, build a
 `straumr_tls::tls::RootCertStore`, add extra roots with `add_der` or `add_pem`
@@ -23,9 +27,9 @@ every connection to one Unix socket, such as a local daemon's HTTP API: the
 URL's host still goes in `Host`, and the timeouts apply as over TCP.
 
 ```rust,no_run
-use straumr_http::{BlockingClient, Request, Result};
-
-fn download() -> Result<()> {
+#[cfg(feature = "blocking")]
+fn download() -> straumr_http::Result<()> {
+    use straumr_http::{BlockingClient, Request};
     let client = BlockingClient::default();
     let mut response = client.send(Request::get("https://example.com/archive")?)?;
     if response.status.is_success() {
@@ -69,9 +73,17 @@ A response implements streaming reads. Keep reading through EOF to observe
 framing and decoder errors. Drop it to abandon the exchange. An unfinished
 HTTP/1.1 response retires its connection. HTTP/2 cancels the stream.
 Holding an unread response also holds a reservation. The pool opens another
-connection on saturation until the origin cap, then fails admission. Set
+connection on saturation until the per-origin or client-wide cap. Set
 `max_idle_per_host` to zero to disable reuse. The body limit counts bytes
-delivered after decoding. Use a smaller per-request limit for untrusted JSON.
+delivered after decoding. The `bytes`, `text` and `json` helpers also enforce
+`ClientLimits::buffered_body`, which defaults to 32 MiB. Streaming callers can
+reuse a buffer with `chunk_into`.
+
+`Config::limits` sets request, response and connection limits.
+`BlockingClient::try_new` and `Client::try_tokio` report invalid settings at
+construction. The convenience constructors panic on invalid settings.
+`Config::resolver` supplies DNS for built-in direct connections with no
+pinned address. Routed connectors can supply their own DNS policy.
 
 The connect timeout includes pool admission, DNS, route setup and TLS.
 The absolute head timer starts at dispatch. Set `Request::head_timeout` for

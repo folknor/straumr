@@ -40,6 +40,7 @@ fn be_target(s: &mut TcpStream) {
         drop(s.write_all(&buf[..n]));
     }
 }
+// Compute the peer's expected digest independently of production formatting.
 fn hex(parts: &[&str]) -> String {
     let mut d = Sha256::new();
     for p in parts {

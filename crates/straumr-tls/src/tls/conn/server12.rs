@@ -3,7 +3,7 @@
 // `unreachable_pub` module-wide rather than demoting dozens of items. `dead_code`
 // is deliberately NOT allowed here so unused handshake code is caught; the few
 // introspection accessors not yet surfaced through the public connection wrapper
-// carry their own targeted `#[allow(dead_code)]`.
+// carry their own targeted `#[expect(dead_code)]`.
 #![allow(unreachable_pub)]
 
 //! TLS 1.2 server state machine (RFC 5246 + RFC 5077) - ECDHE-AEAD.
@@ -38,6 +38,7 @@ use super::super::codec::{
 use super::client12::{
     GROUPS_12, SUITES_12, SigKind, SuiteParams12, lookup_suite_12, parse_certificate_list_12,
 };
+#[cfg(test)]
 use super::common::MAX_HANDSHAKE_REASSEMBLY;
 use super::server::ServerKey;
 use super::ticket12::{Ticket12Plaintext, open_ticket, seal_ticket};
@@ -226,7 +227,7 @@ impl ServerConfig12 {
             signature_policy: SignaturePolicy::modern(),
             client_auth: None,
             ticket_key: None,
-            ticket_lifetime: 7200,
+            ticket_lifetime: crate::tls::limits::TICKET_LIFETIME_DEFAULT,
             crls: crate::tls::pki::CrlStore::new(),
             verification_time: None,
             clock: alloc::sync::Arc::new(crate::tls::SystemClock),
@@ -439,8 +440,8 @@ impl ServerConfig12 {
 
     /// Sets the lifetime advertised in `NewSessionTicket` (seconds), also used
     /// as the server-side expiry cap on decrypted tickets. Capped at 7 days;
-    /// defaults to two hours.
-    #[allow(dead_code)] // builder not yet surfaced by the public config wrapper
+    /// defaults to
+    /// [`TICKET_LIFETIME_DEFAULT`](crate::tls::limits::TICKET_LIFETIME_DEFAULT).
     pub fn with_ticket_lifetime(mut self, seconds: u32) -> Self {
         self.ticket_lifetime = seconds.min(crate::tls::limits::TICKET_LIFETIME_MAX);
         self
@@ -530,7 +531,7 @@ enum State {
 
 /// A TLS 1.2 server connection.
 pub struct ServerConnection12<R: RngCore> {
-    config: ServerConfig12,
+    config: alloc::sync::Arc<ServerConfig12>,
     rng: R,
     state: State,
     /// True once the peer's close_notify alert has been processed. Lets
@@ -559,7 +560,7 @@ pub struct ServerConnection12<R: RngCore> {
     /// Outbound TLS bytes ready to send.
     outbuf: Vec<u8>,
     /// Reassembly buffer for handshake messages spanning records.
-    hs_pending: Vec<u8>,
+    hs_pending: super::common::HandshakeReassembly,
     /// Decrypted application data awaiting the application.
     app_in: Vec<u8>,
     budget: super::common::ReceiveBudget,
@@ -709,9 +710,11 @@ impl<R: RngCore> Drop for ServerConnection12<R> {
 impl<R: RngCore> ServerConnection12<R> {
     /// Creates a server awaiting a `ClientHello`. `rng` supplies the server
     /// random, the ephemeral key share, and (for RSA-PSS) the salt.
-    pub fn new(config: ServerConfig12, rng: R) -> Self {
+    /// The configuration is shared, unchanged, by every connection built
+    /// from the same `Arc`.
+    pub fn new(config: impl Into<alloc::sync::Arc<ServerConfig12>>, rng: R) -> Self {
         ServerConnection12 {
-            config,
+            config: config.into(),
             rng,
             state: State::WaitClientHello,
             received_close_notify: false,
@@ -721,7 +724,7 @@ impl<R: RngCore> ServerConnection12<R> {
             inbuf: Vec::new(),
             in_off: 0,
             outbuf: Vec::new(),
-            hs_pending: Vec::new(),
+            hs_pending: Default::default(),
             app_in: Vec::new(),
             budget: super::common::ReceiveBudget::default(),
             transcript: Transcript::new(),
@@ -780,7 +783,6 @@ impl<R: RngCore> ServerConnection12<R> {
 
     /// `true` if this handshake resumed a prior session via RFC 5077
     /// session ticket.
-    #[allow(dead_code)] // introspection not yet surfaced by the public connection wrapper
     pub fn did_resume(&self) -> bool {
         self.resumed
     }
@@ -803,7 +805,7 @@ impl<R: RngCore> ServerConnection12<R> {
 
     /// Protocol version string (`"TLSv1.2"`, or `"TLSv1.1"`/`"TLSv1.0"` on the
     /// opt-in legacy path) once a CH has been processed.
-    #[allow(dead_code)] // introspection not yet surfaced by the public connection wrapper
+    #[expect(dead_code)] // introspection not yet surfaced by the public connection wrapper
     pub fn protocol_version(&self) -> Option<&'static str> {
         self.visible_suite().map(|_| "TLSv1.2")
     }
@@ -832,13 +834,12 @@ impl<R: RngCore> ServerConnection12<R> {
     /// and for writing the NSS `SSLKEYLOGFILE` `CLIENT_RANDOM` line from
     /// the server side. The connection's own copy is scrubbed on drop; the
     /// returned copy is the caller's to wipe.
-    #[allow(dead_code)] // introspection not yet surfaced by the public connection wrapper
+    #[cfg_attr(not(test), expect(dead_code))] // introspection for tests only
     pub fn master_secret(&self) -> Option<[u8; 48]> {
         self.master
     }
 
     /// Whether the handshake negotiated RFC 7627 Extended Master Secret.
-    #[allow(dead_code)] // introspection not yet surfaced by the public connection wrapper
     pub fn ems_negotiated(&self) -> bool {
         self.ems_negotiated
     }
@@ -850,7 +851,6 @@ impl<R: RngCore> ServerConnection12<R> {
     /// distinction and the context length bound.
     ///
     /// [`ClientConnection12::tls_exporter`]: super::client12::ClientConnection12::tls_exporter
-    #[allow(dead_code)] // introspection not yet surfaced by the public connection wrapper
     pub fn tls_exporter(
         &self,
         label: &[u8],
@@ -899,6 +899,11 @@ impl<R: RngCore> ServerConnection12<R> {
     /// Whether there are bytes queued for transmission.
     pub fn wants_write(&self) -> bool {
         !self.outbuf.is_empty()
+    }
+
+    /// Bytes queued for transmission and not yet drained.
+    pub(crate) fn pending_output(&self) -> usize {
+        self.outbuf.len()
     }
 
     /// Whether the handshake is still in progress.
@@ -1289,35 +1294,15 @@ impl<R: RngCore> ServerConnection12<R> {
         }
     }
 
-    /// Appends handshake-message bytes to the reassembly buffer, enforcing
-    /// [`MAX_HANDSHAKE_REASSEMBLY`]. `pop_handshake` only drains once a
-    /// complete `4 + u24_len` message is present, so without this ceiling a
-    /// peer could send a giant length-claim and slow-drip fragments that
-    /// never complete, pinning up to ~16 MiB per connection pre-authentication.
-    /// Mirrors `ConnectionCore::append_handshake_bytes` on the TLS 1.3 path.
-    /// The bytes come from `inbuf` at `r` (a record decrypted in place),
-    /// so the copy into the reassembly buffer is the only one.
+    /// Appends the handshake bytes at `r` in `inbuf` (a record decrypted in
+    /// place, so the copy into the reassembly buffer is the only one).
     fn append_handshake_range(&mut self, r: core::ops::Range<usize>) -> Result<(), Error> {
-        if self.hs_pending.len().saturating_add(r.len()) > MAX_HANDSHAKE_REASSEMBLY {
-            return Err(Error::RecordOverflow);
-        }
-        self.hs_pending.extend_from_slice(&self.inbuf[r]);
-        Ok(())
+        self.hs_pending.push(&self.inbuf[r])
     }
 
     /// Removes one complete handshake message from the reassembly buffer.
     fn pop_handshake(&mut self) -> Option<Vec<u8>> {
-        if self.hs_pending.len() < 4 {
-            return None;
-        }
-        let len = ((self.hs_pending[1] as usize) << 16)
-            | ((self.hs_pending[2] as usize) << 8)
-            | self.hs_pending[3] as usize;
-        let total = 4 + len;
-        if self.hs_pending.len() < total {
-            return None;
-        }
-        Some(self.hs_pending.drain(..total).collect())
+        self.hs_pending.pop()
     }
 
     fn handle_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
@@ -1469,7 +1454,7 @@ impl<R: RngCore> ServerConnection12<R> {
         }
         if ch
             .cipher_suites
-            .contains(&crate::tls::codec::CipherSuite(0x00ff))
+            .contains(&crate::tls::codec::CipherSuite::EMPTY_RENEGOTIATION_INFO_SCSV)
         {
             self.peer_offered_reneg_info = true;
         }
@@ -2109,27 +2094,18 @@ impl<R: RngCore> ServerConnection12<R> {
             self.state = State::WaitClientKeyExchange;
             return Ok(());
         }
-        // Validate the chain, enforcing the client cert's notBefore/notAfter
-        // validity period: use the configured verification time, falling back
-        // to the system clock under `std` (F1) and failing closed when there
-        // is no clock at all. mTLS: the leaf is a client cert, so require
-        // `id-kp-clientAuth` EKU.
-        let now = self
-            .config
-            .verification_time
-            .clone()
-            .or_else(|| {
-                self.config
-                    .clock
-                    .unix_seconds()
-                    .map(crate::x509::Time::from_unix)
-            })
-            .ok_or(Error::CertificateExpired)?;
+        // Validate the chain, enforcing the client cert's validity period at
+        // the one verification time. mTLS: the leaf is a client cert, so
+        // require `id-kp-clientAuth` EKU.
+        let now = crate::tls::pki::verification_time(
+            self.config.verification_time.as_ref(),
+            &*self.config.clock,
+        )?;
         let leaf_key = crate::tls::pki::verify_client_chain(
             &policy.roots,
             &self.config.crls,
             &chain,
-            Some(&now),
+            &now,
             &self.config.signature_policy,
         )?;
         super::common::run_certificate_verifier(
@@ -2139,6 +2115,7 @@ impl<R: RngCore> ServerConnection12<R> {
             true,
             false,
             None,
+            Some(&now),
         )?;
         self.transcript.update(raw);
         self.client_cert_chain = chain;
@@ -2715,7 +2692,7 @@ impl<R: RngCore> ServerConnection12<R> {
     }
 
     pub(crate) fn import_established(
-        config: ServerConfig12,
+        config: impl Into<alloc::sync::Arc<ServerConfig12>>,
         rng: R,
         st: &crate::tls::handover::Established,
     ) -> Result<Self, Error> {

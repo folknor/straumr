@@ -6,7 +6,6 @@ use crate::{Error, Proxy, Result, Route, Scheme, Target, pac::Pac};
 use std::{
     ffi::{CStr, c_char, c_void},
     ptr, thread,
-    time::{Duration, Instant},
 };
 
 type Ref = *const c_void;
@@ -37,6 +36,8 @@ unsafe extern "C" {
     ) -> Ref;
     fn CFStringGetCString(string: Ref, buf: *mut c_char, size: isize, encoding: u32) -> u8;
     fn CFGetTypeID(value: Ref) -> usize;
+    fn CFStringGetLength(string: Ref) -> isize;
+    fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
     fn CFStringGetTypeID() -> usize;
     fn CFURLGetTypeID() -> usize;
     fn CFURLGetString(url: Ref) -> Ref;
@@ -115,10 +116,19 @@ unsafe fn text(value: Ref) -> Option<String> {
             _ => return None,
         }
     };
-    let mut buf = [0 as c_char; 2048];
-    // SAFETY: the string is live and the size passed is that of the buffer.
-    if string.is_null() || unsafe { CFStringGetCString(string, buf.as_mut_ptr(), 2048, UTF8) } == 0
-    {
+    if string.is_null() {
+        return None;
+    }
+    // SAFETY: the string is live. Core Foundation reports an upper bound
+    // in bytes, excluding the C string terminator.
+    let size = unsafe { CFStringGetMaximumSizeForEncoding(CFStringGetLength(string), UTF8) };
+    let size = usize::try_from(size).ok()?.checked_add(1)?;
+    let size_in_cf = isize::try_from(size).ok()?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(size).ok()?;
+    buf.resize(size, 0 as c_char);
+    // SAFETY: the string is live and the buffer has size_in_cf bytes.
+    if unsafe { CFStringGetCString(string, buf.as_mut_ptr(), size_in_cf, UTF8) } == 0 {
         return None;
     }
     // SAFETY: success leaves a NUL-terminated string in the buffer.
@@ -188,7 +198,7 @@ extern "C" fn answered(info: *mut c_void, list: Ref, error: Ref) {
     }));
 }
 /// Run a script on this thread, which must have no other run loop sources.
-fn run(script: &str, target: &str, timeout: Duration) -> Option<Vec<Entry>> {
+fn run(script: &str, target: &str, budget: crate::tuning::Budget) -> Option<Vec<Entry>> {
     let (script, target) = (url(script)?, url(target)?);
     let mut answer: Answer = None;
     let info = ptr::from_mut(&mut answer);
@@ -203,13 +213,22 @@ fn run(script: &str, target: &str, timeout: Duration) -> Option<Vec<Entry>> {
     let source = Owned::new(unsafe {
         CFNetworkExecuteProxyAutoConfigurationURL(script.0, target.0, answered, &mut context)
     })?;
-    let end = Instant::now() + timeout;
     // SAFETY: the run loop is that of this thread. `info` stays valid until
     // the source is invalidated, after which the callback cannot run.
     unsafe {
         CFRunLoopAddSource(CFRunLoopGetCurrent(), source.0, kCFRunLoopDefaultMode);
-        while (*info).is_none() && Instant::now() < end {
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 1);
+        while (*info).is_none() {
+            let remaining = budget.remaining();
+            if remaining.is_zero() {
+                break;
+            }
+            CFRunLoopRunInMode(
+                kCFRunLoopDefaultMode,
+                remaining
+                    .min(crate::tuning::CF_RUN_LOOP_SLICE)
+                    .as_secs_f64(),
+                1,
+            );
         }
         CFRunLoopSourceInvalidate(source.0);
     }
@@ -222,7 +241,11 @@ fn run(script: &str, target: &str, timeout: Duration) -> Option<Vec<Entry>> {
     not(target_os = "macos"),
     expect(dead_code, reason = "entry point type-checked without a macOS caller")
 )]
-pub(crate) fn evaluate(script: Option<&str>, target: &Target, timeout: Duration) -> Result<Pac> {
+pub(crate) fn evaluate(
+    script: Option<&str>,
+    target: &Target,
+    budget: crate::tuning::Budget,
+) -> Result<Pac> {
     let asked = target.pac_url();
     let found = match script {
         Some(script) => vec![Entry::Script(Some(script.into()))],
@@ -248,7 +271,7 @@ pub(crate) fn evaluate(script: Option<&str>, target: &Target, timeout: Duration)
             Entry::Script(None) => return Err(Error::Pac("script location")),
             Entry::Script(Some(script)) => {
                 let asked = asked.clone();
-                let answer = thread::spawn(move || run(&script, &asked, timeout))
+                let answer = thread::spawn(move || run(&script, &asked, budget))
                     .join()
                     .map_err(|_| Error::Pac("CFNetwork evaluation thread panicked"))?;
                 let Some(answer) = answer else {

@@ -380,8 +380,8 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
     /// fixed by the key size, a Miller-Rabin candidate's by the generator -
     /// the same "widths are public" rule `BoxedUint::significant_limbs`
     /// follows. This `const fn` cannot declassify its scan for the taint
-    /// harness; a modulus whose *limbs* are classified secret goes through
-    /// `new_secret`, which does.
+    /// harness, so it is for public moduli; the RSA primes' contexts are
+    /// built by the runtime-sized key.
     pub const fn new(modulus: Uint<LIMBS>) -> Self {
         let n = modulus.as_limbs();
         assert!(n[0] & 1 == 1, "Montgomery modulus must be odd");
@@ -390,25 +390,6 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
             s -= 1;
         }
         let bits = 64 * s - n[s - 1].leading_zeros() as usize;
-        Self::with_shape(modulus, s, bits)
-    }
-
-    /// [`new`](Self::new) for a modulus held in classified (taint-tracked)
-    /// limbs: the width scan's verdicts - public by convention - are
-    /// declassified so the constant-time harness does not see the loop
-    /// bounds as secret-derived. Same result as `new`.
-    pub(crate) fn new_secret(modulus: Uint<LIMBS>) -> Self {
-        let n = modulus.as_limbs();
-        // A prime's parity is public; declassify the bit the assert reads.
-        assert!(
-            crate::ct::declassify_value(n[0] & 1) == 1,
-            "Montgomery modulus must be odd"
-        );
-        let mut s = LIMBS;
-        while s > 1 && crate::ct::declassify_value(n[s - 1] == 0) {
-            s -= 1;
-        }
-        let bits = 64 * s - crate::ct::declassify_value(n[s - 1].leading_zeros()) as usize;
         Self::with_shape(modulus, s, bits)
     }
 
@@ -745,9 +726,9 @@ mod tests {
         r2
     }
 
-    /// `new_secret` is `new` with the width scan declassified: same result.
+    /// `new` sizes the context to the modulus's significant limbs.
     #[test]
-    fn new_secret_matches_new() {
+    fn new_tracks_significant_width() {
         let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
         for top in [1usize, 2, 5, 8] {
             let mut v = [0 as Limb; 8];
@@ -757,9 +738,6 @@ mod tests {
             v[0] |= 1;
             let n = Uint::<8>::from_limbs(v);
             let a = MontModulus::new(n);
-            let b = MontModulus::new_secret(n);
-            assert_eq!(a.r2, b.r2);
-            assert_eq!(a.limbs, b.limbs);
             assert_eq!(a.limbs, top);
         }
     }

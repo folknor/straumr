@@ -19,19 +19,7 @@ mod wininet;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) use posix::{DesktopEnvironment, read as read_posix};
 
-/// Where settings were read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Origin {
-    Windows,
-    MacOs,
-    Gnome,
-    Mate,
-    Kde,
-    NetworkManager,
-    /// Built by the application.
-    Application,
-}
+pub use straumr_diagnostics::ProxySettingsOrigin as Origin;
 
 /// Proxy settings as a system stores them. With no field set they say to
 /// connect directly.
@@ -87,10 +75,11 @@ impl SystemSettings {
     /// Windows gives the Internet Options of the user and macOS the output of
     /// `scutil --proxy`. Other Unix systems give those of the running desktop
     /// where `XDG_CURRENT_DESKTOP` names one, then NetworkManager. This may
-    /// run helper programs, each ended after `timeout`.
+    /// run helper programs, which share the given timeout.
     pub fn read(timeout: Duration) -> Result<Option<Self>> {
         #[cfg(windows)]
         {
+            // WinHTTP exposes a synchronous current-user query without a timeout.
             let _ = timeout;
             winhttp::read()
         }
@@ -163,11 +152,17 @@ impl SystemSettings {
             Err(_) => self.unreadable = true,
         }
     }
-    /// The same for a host and a port kept apart. A port of 0 is not set.
+    /// Validate an enabled slot with its host and port kept apart.
+    /// Readers pass None when their settings leave a slot disabled.
+    /// A port of zero selects the scheme's default.
     #[cfg(any(unix, test))]
-    pub(crate) fn set_at(&mut self, key: &str, host: &str, port: &str, default: Scheme) {
+    pub(crate) fn set_at(&mut self, key: &str, endpoint: Option<(&str, &str)>, default: Scheme) {
+        let Some((host, port)) = endpoint else {
+            return;
+        };
         let host = host.trim().trim_end_matches('/');
         if host.is_empty() {
+            self.unreadable = true;
             return;
         }
         let (prefix, address) = host
@@ -187,6 +182,11 @@ impl SystemSettings {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,7 +200,7 @@ mod tests {
             s.manual(&target("https://localhost/")).unwrap(),
             [Route::Direct]
         );
-        s.set_at("socks", "2001:db8::1", "0", Scheme::Socks5h);
+        s.set_at("socks", Some(("2001:db8::1", "0")), Scheme::Socks5h);
         assert_eq!(
             s.socks.as_ref().unwrap().to_string(),
             "socks5h://[2001:db8::1]:1080"

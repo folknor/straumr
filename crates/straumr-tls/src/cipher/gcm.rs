@@ -593,8 +593,11 @@ mod tests {
     #[test]
     #[allow(unsafe_code)]
     fn ghash_hardware_matches_software() {
-        if !crate::cipher::clmul::supported() {
-            std::eprintln!("ghash: SKIPPED hardware/software differential (no carryless multiply)");
+        if !crate::cpu::report_kernel(
+            "ghash",
+            &"carryless-multiply kernel vs software",
+            crate::cipher::clmul::supported(),
+        ) {
             return;
         }
         let mut s = 0x1234_5678_9abc_def0u64;
@@ -651,8 +654,11 @@ mod tests {
     #[test]
     fn aggregated_ghash_matches_serial_reference() {
         use std::vec::Vec;
-        if !crate::cipher::clmul::supported() {
-            std::eprintln!("ghash: SKIPPED aggregated/serial differential (no carryless multiply)");
+        if !crate::cpu::report_kernel(
+            "ghash",
+            &"aggregated carryless-multiply GHASH vs serial reference",
+            crate::cipher::clmul::supported(),
+        ) {
             return;
         }
         let key = from_hex::<16>("feffe9928665731c6d6a8f9467308308");

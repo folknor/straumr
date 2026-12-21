@@ -1,9 +1,12 @@
 //! Dialling, and the one socket type over both reactors.
+use crate::Clock;
 use futures_lite::{AsyncRead, AsyncWrite, FutureExt};
 /// Default budget for establishing an HTTP connection.
 pub const DEFAULT_CONNECT_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(10);
 
 pub use straumr_http_core::DEFAULT_TCP_KEEPALIVE;
+
+const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 
 use std::io::Result;
 use std::{
@@ -18,13 +21,16 @@ use std::{
 /// Which reactor sockets belong to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Driver {
+    #[cfg(feature = "blocking")]
     #[default]
     Blocking,
     #[cfg(feature = "tokio")]
+    #[cfg_attr(not(feature = "blocking"), default)]
     Tokio,
 }
 #[derive(Debug)]
 pub enum Socket {
+    #[cfg(feature = "blocking")]
     AsyncIo(async_net::TcpStream),
     #[cfg(feature = "tokio")]
     Tokio(tokio_util::compat::Compat<tokio::net::TcpStream>),
@@ -32,6 +38,7 @@ pub enum Socket {
 macro_rules! each {
     ($socket:expr, $s:ident => $do:expr) => {
         match $socket.get_mut() {
+            #[cfg(feature = "blocking")]
             Socket::AsyncIo($s) => $do,
             #[cfg(feature = "tokio")]
             Socket::Tokio($s) => $do,
@@ -66,6 +73,7 @@ impl Socket {
     /// Take the socket off its reactor.
     pub fn into_std(self) -> io::Result<std::net::TcpStream> {
         match self {
+            #[cfg(feature = "blocking")]
             Self::AsyncIo(s) => {
                 let shared: std::sync::Arc<async_io::Async<std::net::TcpStream>> = s.into();
                 let socket = std::sync::Arc::try_unwrap(shared)
@@ -97,9 +105,11 @@ async fn connect(
         Ok(())
     };
     Ok(match reactor {
+        #[cfg(feature = "blocking")]
         Driver::Blocking => {
             let s = async_net::TcpStream::connect(addr).await?;
             tune((&s).into())?;
+            #[cfg(feature = "blocking")]
             Socket::AsyncIo(s)
         }
         #[cfg(feature = "tokio")]
@@ -128,7 +138,22 @@ pub async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
             SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port),
             SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), port),
         ],
-        Err(_) => async_net::resolve((host, port)).await?,
+        Err(_) => {
+            // The OS resolver is synchronous. Keep the permit in the work
+            // item so cancelling its waiter cannot admit another lookup
+            // until the OS call has actually returned.
+            static DNS: async_lock::Semaphore = async_lock::Semaphore::new(16);
+            let permit = DNS.acquire().await;
+            let host = host.to_owned();
+            crate::offload::run(move || {
+                use std::net::ToSocketAddrs;
+                let _permit = permit;
+                (host.as_str(), port)
+                    .to_socket_addrs()
+                    .map(Iterator::collect)
+            })
+            .await?
+        }
     };
     if list.is_empty() {
         return Err(io::ErrorKind::NotFound.into());
@@ -160,7 +185,7 @@ pub async fn dial(
     type Attempt = Pin<Box<dyn Future<Output = io::Result<Socket>> + Send>>;
     let mut waiting = interleave(list).into_iter();
     let mut running: Vec<Attempt> = Vec::new();
-    let mut timer = async_io::Timer::never();
+    let mut timer: Option<crate::Sleep> = None;
     let mut next = true;
     let mut started = false;
     let mut last = io::Error::from(io::ErrorKind::NotFound);
@@ -178,17 +203,22 @@ pub async fn dial(
                     Poll::Pending => i += 1,
                 }
             }
-            if !next && timer.poll(cx).is_pending() {
+            if !next
+                && timer
+                    .as_mut()
+                    .is_none_or(|timer| timer.poll(cx).is_pending())
+            {
                 return Poll::Pending;
             }
             next = false;
-            timer = async_io::Timer::never();
+            timer = None;
             if let Some(addr) = waiting.next() {
                 if std::mem::replace(&mut started, true) {
                     straumr_diagnostics::report!(straumr_diagnostics::Event::HttpAlternateAddress);
                 }
                 running.push(Box::pin(connect(addr, reactor, keepalive)));
-                timer = async_io::Timer::after(Duration::from_millis(250));
+                let deadline = crate::SystemClock.now_on(reactor) + CONNECTION_ATTEMPT_DELAY;
+                timer = Some(crate::SystemClock::timer(deadline, reactor));
             } else if running.is_empty() {
                 let e = std::mem::replace(&mut last, io::ErrorKind::NotFound.into());
                 return Poll::Ready(Err(e));
@@ -198,7 +228,7 @@ pub async fn dial(
     .await
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "blocking"))]
 mod tests {
     use super::*;
     use std::{net::TcpListener, time::Instant};

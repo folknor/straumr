@@ -40,19 +40,12 @@ impl Endpoint {
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         each!(self, s => s.shutdown(how))
     }
-    /// The descriptor, for a readiness poller.
-    #[cfg(any(unix, feature = "web"))]
+    /// The descriptor, for Unix readiness and nonblocking reads.
+    #[cfg(unix)]
     pub(crate) fn fd(&self) -> rustix::fd::BorrowedFd<'_> {
-        #[cfg(unix)]
         use std::os::fd::AsFd as _;
-        #[cfg(windows)]
-        use std::os::windows::io::AsSocket as _;
         match self {
-            #[cfg(unix)]
             Self::Tcp(socket) => socket.as_fd(),
-            #[cfg(windows)]
-            Self::Tcp(socket) => socket.as_socket(),
-            #[cfg(unix)]
             Self::Unix(socket) => socket.as_fd(),
         }
     }
@@ -71,19 +64,23 @@ impl Endpoint {
     }
     /// Read what is there without waiting. `None` if nothing is.
     pub(crate) fn try_read(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         self.set_nonblocking(true)?;
         let result = loop {
             #[cfg(unix)]
             let received = recv_now(self.fd(), buf);
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            let received = match self {
+                Self::Tcp(socket) => recv_now(socket, buf),
+            };
+            #[cfg(not(any(unix, windows)))]
             let received = (&mut &*self).read(buf);
             match received {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 result => break result,
             }
         };
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         self.set_nonblocking(false)?;
         match result {
             Ok(n) => Ok(Some(n)),
@@ -91,10 +88,10 @@ impl Endpoint {
             Err(e) => Err(e),
         }
     }
-    pub(super) fn setup(&self) -> io::Result<()> {
+    pub(super) fn setup(&self, tcp: crate::TcpOptions, write_timeout: Duration) -> io::Result<()> {
         self.set_nonblocking(false)?;
         match self {
-            Self::Tcp(socket) => socket.set_nodelay(true),
+            Self::Tcp(socket) => tcp.apply(&socket2::SockRef::from(&**socket), write_timeout),
             #[cfg(unix)]
             Self::Unix(_) => Ok(()),
         }
@@ -136,11 +133,12 @@ pub(crate) enum Source {
 }
 
 impl Source {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(super) fn poll_fd(&self) -> rustix::event::PollFd<'_> {
         use rustix::event::{PollFd, PollFlags};
         match self {
             Self::Tcp(listener) => PollFd::new(listener, PollFlags::IN),
+            #[cfg(unix)]
             Self::Unix(listener) => PollFd::new(listener, PollFlags::IN),
         }
     }
@@ -171,4 +169,20 @@ pub(crate) fn recv_now(socket: impl std::os::fd::AsFd, buf: &mut [u8]) -> io::Re
     rustix::net::recv(socket, buf, rustix::net::RecvFlags::DONTWAIT)
         .map(|(n, _)| n)
         .map_err(Into::into)
+}
+
+#[cfg(windows)]
+pub(crate) fn recv_now(mut socket: &TcpStream, buf: &mut [u8]) -> io::Result<usize> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    let mut fds = [PollFd::new(socket, PollFlags::IN)];
+    // The driver is the sole reader. Readability cannot be consumed by
+    // another operation, and concurrent shutdown turns the read into EOF
+    // or a socket error. The descriptor remains in blocking mode.
+    if poll(&mut fds, Some(&Timespec::default()))? == 0 {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    socket.read(buf)
 }

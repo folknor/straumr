@@ -1,4 +1,4 @@
-#![cfg(feature = "tokio")]
+#![cfg(all(feature = "web", feature = "tokio"))]
 use std::{io, time::Duration};
 use straumr_server::{
     Response,
@@ -72,7 +72,7 @@ async fn shutdown_during_upload_and_upgrade() {
             Response::new(200).into()
         });
         let mut server = Server::new(app);
-        server.drain_timeout = SHORT;
+        server.admission.drain_timeout = SHORT;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, rx) = oneshot::channel();
@@ -177,13 +177,9 @@ async fn unix_listener() {
         Response::new(204).close().into()
     });
     let (tx, rx) = oneshot::channel();
-    let task = tokio::spawn(local.serve(
-        Server {
-            listener: 7,
-            ..Server::new(app)
-        },
-        async { rx.await.unwrap() },
-    ));
+    let mut server = Server::new(app);
+    server.listener = 7;
+    let task = tokio::spawn(local.serve(server, async { rx.await.unwrap() }));
     let mut s = tokio::net::UnixStream::connect(&path).await.unwrap();
     s.write_all(GET).await.unwrap();
     let mut out = String::new();
@@ -255,8 +251,10 @@ async fn separate_idle_timer() {
     let mut app = App::default();
     app.route("GET", "/", 0, |_| async { Response::new(204).into() });
     let cfg = Config {
-        head_timeout: SHORT,
-        idle_timeout: Duration::from_millis(500),
+        head_timeouts: straumr_server::HeadTimeouts {
+            head: SHORT,
+            idle: Some(Duration::from_millis(500)),
+        },
         ..Config::default()
     };
     let task = tokio::spawn(async move {
@@ -407,9 +405,10 @@ async fn admission_waiters_expire_together_and_idle_slots_are_reused() {
         }
     });
     let mut server = Server::new(app);
-    server.max_connections = 1;
-    server.max_pending = 4;
-    server.admission_timeout = Duration::from_millis(200);
+    let stats = server.admission_stats();
+    server.admission.max_connections = 1;
+    server.admission.max_pending = 4;
+    server.admission.admission_timeout = Duration::from_millis(200);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = oneshot::channel();
@@ -438,6 +437,7 @@ async fn admission_waiters_expire_together_and_idle_slots_are_reused() {
     })
     .await
     .unwrap();
+    assert_eq!(stats.rejected(), 5);
     let mut next = TcpStream::connect(addr).await.unwrap();
     next.write_all(GET).await.unwrap();
     release.notify_one();

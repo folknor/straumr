@@ -10,7 +10,7 @@ use crate::der::{
     pem_decode, pem_encode, tag,
 };
 use crate::ec::{BoxedEcdsaPublicKey, CurveId, Ed25519PublicKey, X25519PublicKey};
-use crate::rsa::BoxedRsaPublicKey;
+use crate::rsa::{BoxedRsaPublicKey, RsaPolicy};
 
 const SPKI_LABEL: &str = "PUBLIC KEY";
 
@@ -391,32 +391,23 @@ impl AnyPublicKey {
     /// * `id-X25519` / `id-X448` - no parameters.
     /// * `id-ml-dsa-*` / SLH-DSA - bare OID, no parameters.
     pub fn from_spki_der(der: &[u8]) -> Result<Self, Error> {
-        Self::from_spki_der_rsa_floor(der, false)
+        Self::from_spki_der_with_rsa_policy(der, &RsaPolicy::DEFAULT)
     }
 
-    /// **Insecure.** [`from_spki_der`](Self::from_spki_der), except that an
-    /// RSA key (`rsaEncryption` or `id-RSASSA-PSS`) may be as small as
-    /// [`MIN_RSA_INSECURE_BITS`](crate::rsa::MIN_RSA_INSECURE_BITS) (256)
-    /// bits rather than 1024 - for legacy / test material such as 512-bit
-    /// certificates. Every other check is unchanged.
+    /// [`from_spki_der`](Self::from_spki_der) with an RSA key
+    /// (`rsaEncryption` or `id-RSASSA-PSS`) held to `rsa` instead of
+    /// [`RsaPolicy::DEFAULT`]. [`RsaPolicy::LEGACY`] reads keys down to 256
+    /// bits, for legacy / test material such as 512-bit certificates. Every
+    /// other check is unchanged.
     ///
     /// The key-size decision then belongs to the caller: verify with a
     /// [`SignaturePolicy`](crate::signature_registry::SignaturePolicy) gate
     /// (e.g. [`Certificate::verify_signature_with_policy`](crate::x509::Certificate::verify_signature_with_policy)),
     /// whose default RSA floor (2048 bits) still refuses such a key unless
     /// lowered explicitly.
-    pub fn from_spki_der_insecure(der: &[u8]) -> Result<Self, Error> {
-        Self::from_spki_der_rsa_floor(der, true)
-    }
-
-    fn from_spki_der_rsa_floor(der: &[u8], insecure: bool) -> Result<Self, Error> {
-        let rsa = |bits: &[u8]| {
-            if insecure {
-                BoxedRsaPublicKey::from_pkcs1_der_insecure(bits)
-            } else {
-                BoxedRsaPublicKey::from_pkcs1_der(bits)
-            }
-        };
+    pub fn from_spki_der_with_rsa_policy(der: &[u8], rsa: &RsaPolicy) -> Result<Self, Error> {
+        let policy = rsa;
+        let rsa = |bits: &[u8]| BoxedRsaPublicKey::from_pkcs1_der_with_policy(bits, policy);
         let mut reader = Reader::new(der);
         let mut spki = reader.read_sequence()?;
         // Nothing may follow the outer SEQUENCE: a trailing byte after a
@@ -477,10 +468,10 @@ impl AnyPublicKey {
         Self::from_spki_der(&pem_decode(pem, SPKI_LABEL)?)
     }
 
-    /// **Insecure.** [`from_spki_pem`](Self::from_spki_pem) with the RSA
-    /// floor of [`from_spki_der_insecure`](Self::from_spki_der_insecure).
-    pub fn from_spki_pem_insecure(pem: &str) -> Result<Self, Error> {
-        Self::from_spki_der_insecure(&pem_decode(pem, SPKI_LABEL)?)
+    /// [`from_spki_pem`](Self::from_spki_pem) under an RSA policy, as
+    /// [`from_spki_der_with_rsa_policy`](Self::from_spki_der_with_rsa_policy).
+    pub fn from_spki_pem_with_rsa_policy(pem: &str, rsa: &RsaPolicy) -> Result<Self, Error> {
+        Self::from_spki_der_with_rsa_policy(&pem_decode(pem, SPKI_LABEL)?, rsa)
     }
 
     /// Verifies `sig` over `msg` under the signature `AlgorithmIdentifier`

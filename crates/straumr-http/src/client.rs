@@ -1,16 +1,12 @@
 use super::*;
-use crate::limits::{
-    BODY_BLOCK, DEFAULT_REPRESENTATION_LIMIT, MAX_ORIGINS, MAX_REQUEST_FIELD_BYTES,
-    MAX_REQUEST_FIELDS, MAX_URL_BYTES,
-};
+use crate::limits::{BODY_BLOCK, DEFAULT_REPRESENTATION_LIMIT, STREAMS};
 use crate::{
     body::Reader,
     session::{self, Entry, Reservation},
 };
-use futures_lite::{
-    AsyncRead, AsyncReadExt,
-    future::{block_on, or},
-};
+#[cfg(feature = "blocking")]
+use futures_lite::future::block_on;
+use futures_lite::{AsyncRead, AsyncReadExt, future::or};
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -30,6 +26,7 @@ pub enum Redirect {
 /// spans queueing, DNS, redirects, headers and the last read of the body.
 #[derive(Clone)]
 pub struct Config {
+    pub limits: crate::ClientLimits,
     pub clock: Arc<dyn Clock>,
     pub protocol: Protocol,
     pub connect_timeout: Duration,
@@ -41,10 +38,13 @@ pub struct Config {
     pub ping_interval: Option<Duration>,
     pub ping_timeout: Duration,
     pub pool_idle: Duration,
+    /// Maximum retained idle connections per origin. Zero disables reuse.
     pub max_idle_per_host: usize,
     pub max_connections_per_host: usize,
     pub addresses: HashMap<String, SocketAddr>,
     pub connector: Arc<dyn Connector>,
+    /// Override address lookup for direct connections. Address pins take precedence.
+    pub resolver: Option<Arc<dyn Resolver>>,
     pub redirects: Redirect,
     pub https_only: bool,
     /// Require HTTPS except for direct, pinned loopback HTTP.
@@ -58,6 +58,7 @@ pub struct Config {
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
+            .field("limits", &self.limits)
             .field("protocol", &self.protocol)
             .field("connect_timeout", &self.connect_timeout)
             .field("head_timeout", &self.head_timeout)
@@ -89,7 +90,11 @@ impl Config {
 
     /// Check client settings before constructing a client.
     pub fn validate(&self) -> Result<()> {
-        if self.max_connections_per_host == 0
+        if self.limits.origins == 0
+            || self.limits.connections == 0
+            || !(1..=STREAMS).contains(&self.limits.h2_streams)
+            || self.limits.h1_read_ahead == 0
+            || self.max_connections_per_host == 0
             || (self.protocol == Protocol::Http2
                 && self.ping_interval.is_some()
                 && self.ping_timeout.is_zero())
@@ -109,6 +114,7 @@ impl Default for Config {
     fn default() -> Self {
         let secs = Duration::from_secs;
         Self {
+            limits: crate::ClientLimits::default(),
             clock: Arc::new(SystemClock),
             protocol: Protocol::Http1,
             connect_timeout: crate::socket::DEFAULT_CONNECT_TIMEOUT,
@@ -124,6 +130,7 @@ impl Default for Config {
             max_connections_per_host: 64,
             addresses: HashMap::new(),
             connector: Arc::new(Direct::default()),
+            resolver: None,
             redirects: Redirect::Manual,
             https_only: false,
             https_or_loopback: false,
@@ -142,6 +149,8 @@ struct Origin {
     gate: Arc<async_lock::Mutex<()>>,
     failure: Option<(Instant, Option<String>, Error)>,
 }
+// A poisoned pool rejects future admissions. Its topology and admission
+// counts must remain consistent with the independently running pumps.
 type Pool = Arc<Mutex<HashMap<String, Origin>>>;
 struct Dial(Pool, String);
 impl Drop for Dial {
@@ -162,19 +171,22 @@ pub struct Client {
     cfg: Arc<Config>,
     pool: Pool,
     driver: Driver,
+    admission: Arc<async_lock::Semaphore>,
 }
+#[cfg(feature = "blocking")]
 #[derive(Clone)]
 pub struct BlockingClient(Client);
 
 async fn until<T>(
     clock: &dyn Clock,
     end: Instant,
+    driver: Driver,
     error: Error,
     f: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     or(
         async {
-            clock.sleep_until(end).await;
+            clock.sleep_on(end, driver).await;
             Err(error)
         },
         f,
@@ -183,21 +195,27 @@ async fn until<T>(
 }
 impl Client {
     #[cfg(feature = "tokio")]
+    /// Construct a client. Panics if the configuration is invalid.
     pub fn tokio(cfg: Config) -> Self {
-        Self::new(cfg, Driver::Tokio)
+        Self::try_tokio(cfg).expect("invalid HTTP client configuration")
     }
     /// Construct a Tokio client after validating the configuration.
     #[cfg(feature = "tokio")]
     pub fn try_tokio(cfg: Config) -> Result<Self> {
-        cfg.validate()?;
-        Ok(Self::tokio(cfg))
+        Self::new(cfg, Driver::Tokio)
     }
-    fn new(cfg: Config, driver: Driver) -> Self {
-        Self {
+    fn new(mut cfg: Config, driver: Driver) -> Result<Self> {
+        cfg.validate()?;
+        // Fold the legacy zero-duration setting into the idle-count policy.
+        if cfg.pool_idle.is_zero() {
+            cfg.max_idle_per_host = 0;
+        }
+        Ok(Self {
+            admission: Arc::new(async_lock::Semaphore::new(cfg.limits.connections)),
             cfg: Arc::new(cfg),
             pool: Pool::default(),
             driver,
-        }
+        })
     }
 
     async fn acquire(
@@ -208,13 +226,14 @@ impl Client {
     ) -> Result<Reservation> {
         let cfg = &self.cfg;
         let key = url.origin().ascii_serialization();
-        let started = self.cfg.clock.now();
+        let started = self.cfg.clock.now_on(self.driver);
         let deadline = after(started, cfg.connect_timeout).min(total);
         let partition =
             (local.is_none() && cfg.connector.path_dependent(url)).then(|| url.path().to_owned());
-        let (gate, serialize) = {
-            let mut pool = self.pool.lock().unwrap();
-            if pool.len() >= MAX_ORIGINS && !pool.contains_key(&key) {
+        let (gate, serialize, evicted) = {
+            let mut pool = self.pool.lock().map_err(|_| Error::Transport)?;
+            let before = pool.len();
+            if pool.len() >= cfg.limits.origins && !pool.contains_key(&key) {
                 // Each in-flight acquisition holds a gate clone until it
                 // leaves acquire, keeping its origin alive across awaits.
                 pool.retain(|_, p| {
@@ -222,25 +241,39 @@ impl Client {
                         || Arc::strong_count(&p.gate) > 1
                         || p.connections.iter().any(|(_, c)| !c.closed() && !c.idle())
                 });
-                if pool.len() >= MAX_ORIGINS {
-                    return Err(Error::Limit);
+                if pool.len() >= cfg.limits.origins {
+                    return Err(Error::OriginLimit);
                 }
             }
+            let evicted = before - pool.len();
             let p = pool.entry(key.clone()).or_default();
-            (std::sync::Arc::<_>::clone(&p.gate), !p.negotiated_h1)
+            (
+                std::sync::Arc::<_>::clone(&p.gate),
+                !p.negotiated_h1,
+                evicted,
+            )
         };
+        if evicted > 0 {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::HttpOriginsEvicted {
+                count: evicted
+            });
+        }
         let _lock = if cfg.protocol == Protocol::Http2 && serialize {
             Some(
-                until(cfg.clock.as_ref(), deadline, Error::ConnectTimeout, async {
-                    Ok(gate.lock().await)
-                })
+                until(
+                    cfg.clock.as_ref(),
+                    deadline,
+                    self.driver,
+                    Error::ConnectTimeout,
+                    async { Ok(gate.lock().await) },
+                )
                 .await?,
             )
         } else {
             None
         };
         {
-            let mut pool = self.pool.lock().unwrap();
+            let mut pool = self.pool.lock().map_err(|_| Error::Transport)?;
             let p = pool.get_mut(&key).ok_or(Error::NotSent)?;
             // Reusing pooled entries and removing idle entries both require this
             // lock. A newly dialed entry takes its first permit before insertion.
@@ -258,7 +291,6 @@ impl Client {
                 }
             });
             if cfg.max_idle_per_host > 0
-                && !cfg.pool_idle.is_zero()
                 && let Some(r) = p
                     .connections
                     .iter()
@@ -267,10 +299,17 @@ impl Client {
             {
                 return Ok(r);
             }
-            if let Some((when, ref k, e)) = p.failure
-                && when >= started
+            if p.failure
+                .as_ref()
+                .is_some_and(|(when, _, _)| *when < started)
+            {
+                p.failure = None;
+            }
+            if let Some((when, k, e)) = &p.failure
+                && *when >= started
                 && *k == partition
             {
+                let e = e.clone();
                 drop(pool);
                 straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDialFailureReused);
                 return Err(e);
@@ -286,6 +325,29 @@ impl Client {
             p.dialing += 1;
         }
         let _dial = Dial(std::sync::Arc::<_>::clone(&self.pool), key.clone());
+        let admission = if let Some(permit) = self.admission.try_acquire_arc() {
+            permit
+        } else {
+            {
+                let mut pool = self.pool.lock().map_err(|_| Error::Transport)?;
+                let victim = pool.values_mut().find_map(|origin| {
+                    let index = origin
+                        .connections
+                        .iter()
+                        .position(|(_, entry)| entry.idle())?;
+                    Some(origin.connections.swap_remove(index))
+                });
+                victim.ok_or(Error::NotSent)?;
+            }
+            until(
+                cfg.clock.as_ref(),
+                deadline,
+                self.driver,
+                Error::ConnectTimeout,
+                async { Ok(self.admission.acquire_arc().await) },
+            )
+            .await?
+        };
         let target = Target {
             url: url.clone(),
             deadline,
@@ -295,31 +357,46 @@ impl Client {
             driver: self.driver,
             tunnel: false,
         };
-        let transport = until(cfg.clock.as_ref(), deadline, Error::ConnectTimeout, async {
-            if local.is_some() {
-                Tcp.connect(target).await
-            } else {
-                cfg.connector.connect(target).await
-            }
-        })
+        let transport = until(
+            cfg.clock.as_ref(),
+            deadline,
+            self.driver,
+            Error::ConnectTimeout,
+            async {
+                if local.is_some() {
+                    Tcp.connect(target).await
+                } else {
+                    cfg.connector
+                        .connect_with_resolver(target, cfg.resolver.clone())
+                        .await
+                }
+            },
+        )
         .await;
-        if self.cfg.clock.now() >= total {
+        if self.cfg.clock.now_on(self.driver) >= total {
             return Err(Error::TotalTimeout);
         }
         let stream = match transport {
-            Ok(t) if self.cfg.clock.now() < deadline => t,
+            Ok(t) if self.cfg.clock.now_on(self.driver) < deadline => t,
             Ok(_) => return Err(Error::ConnectTimeout),
             Err(e) => {
+                let e = e.at_origin(url);
                 straumr_diagnostics::report!(straumr_diagnostics::Event::HttpDialFailed);
-                if let Some(p) = self.pool.lock().unwrap().get_mut(&key) {
-                    p.failure = Some((self.cfg.clock.now(), partition, e));
+                if let Some(p) = self
+                    .pool
+                    .lock()
+                    .map_err(|_| Error::Transport)?
+                    .get_mut(&key)
+                {
+                    p.failure = Some((self.cfg.clock.now_on(self.driver), partition, e.clone()));
                 }
                 return Err(e);
             }
         };
         let is_h1 = stream.protocol == Protocol::Http1;
-        let (entry, r) = session::spawn(stream, std::sync::Arc::<_>::clone(cfg), self.driver)?;
-        let mut pool = self.pool.lock().unwrap();
+        let (entry, r) = session::spawn(stream, Arc::clone(cfg), self.driver, admission)
+            .map_err(|e| e.at_origin(url))?;
+        let mut pool = self.pool.lock().map_err(|_| Error::Transport)?;
         let p = pool.get_mut(&key).ok_or(Error::NotSent)?;
         p.negotiated_h1 = is_h1;
         p.connections.push((partition, entry));
@@ -328,18 +405,18 @@ impl Client {
 
     pub async fn send(&self, req: Request) -> Result<Response> {
         let end = after(
-            self.cfg.clock.now(),
+            self.cfg.clock.now_on(self.driver),
             req.timeout.unwrap_or(self.cfg.total_timeout),
         );
         let mut redirected = false;
         let result = or(self.follow(req, end, &mut redirected), async {
-            self.cfg.clock.sleep_until(end).await;
+            self.cfg.clock.sleep_on(end, self.driver).await;
             Err(Error::TotalTimeout)
         })
         .await;
         match result {
             Err(error) if redirected && error.before_dispatch() => {
-                Err(Error::RedirectAfterDispatch)
+                Err(Error::with_source(ErrorKind::RedirectAfterDispatch, error))
             }
             result => result,
         }
@@ -389,9 +466,6 @@ impl Client {
             } else {
                 None
             };
-            if req.headers.len() > MAX_REQUEST_FIELDS {
-                return Err(Error::Limit);
-            }
             if let Some(agent) = &cfg.user_agent
                 && (!left_origin || !agent.is_sensitive())
             {
@@ -403,13 +477,14 @@ impl Client {
                     .entry(ACCEPT_ENCODING)
                     .or_insert(HeaderValue::from_static(decode::ACCEPTED_CODINGS));
             }
-            if req.url.as_str().len() > MAX_URL_BYTES
+            if req.headers.len() > cfg.limits.request_fields
+                || req.url.as_str().len() > cfg.limits.url_bytes
                 || req
                     .headers
                     .iter()
                     .map(|(k, v)| k.as_str().len() + v.len() + 32)
                     .sum::<usize>()
-                    > MAX_REQUEST_FIELD_BYTES
+                    > cfg.limits.request_field_bytes
             {
                 return Err(Error::Limit);
             }
@@ -428,15 +503,19 @@ impl Client {
             let url = req.url.clone();
             let retry = req.body.replay();
             let empty = req.body.is_empty();
-            let mut headers = req.headers.clone();
+
             let expect_continue = req.expect_continue;
             let pin = req.resume.clone();
             let head_timeout = req.head_timeout;
-            if self.cfg.clock.now() >= end {
+            if self.cfg.clock.now_on(self.driver) >= end {
                 return Err(Error::TotalTimeout);
             }
             let reserve = self.acquire(&url, end, local).await?;
-            let (mut head, reader) = reserve.start(req, end).await?;
+            let (mut head, reader) = reserve
+                .start(req, end)
+                .await
+                .map_err(|e| e.at_origin(&url))?;
+            let mut headers = std::mem::take(&mut head.request_headers);
             let expected =
                 resume::check(pin.as_ref(), &headers, head.status.as_u16(), &head.headers)?;
             let status = head.status.as_u16();
@@ -530,10 +609,10 @@ impl Client {
                 head,
                 url,
                 reader,
-                end,
+                crate::clock::Deadline::new(end, &cfg.clock, self.driver),
                 limit,
                 expected,
-                &self.cfg.clock,
+                cfg.limits.buffered_body,
             ));
         }
     }
@@ -546,11 +625,10 @@ pub struct Response {
     pub headers: HeaderMap,
     upload_complete: Arc<std::sync::atomic::AtomicBool>,
     reader: Option<Reader>,
-    timer: Pin<Box<dyn Future<Output = ()> + Send>>,
-    clock: Arc<dyn Clock>,
-    end: Instant,
+    deadline: crate::clock::Deadline,
     left: u64,
     expected: Option<u64>,
+    buffered_body: u64,
 }
 impl std::fmt::Debug for Response {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -566,10 +644,10 @@ impl Response {
         head: session::Head,
         url: Url,
         reader: Reader,
-        end: Instant,
+        deadline: crate::clock::Deadline,
         left: u64,
         expected: Option<u64>,
-        clock: &Arc<dyn Clock>,
+        buffered_body: u64,
     ) -> Self {
         Self {
             status: head.status,
@@ -578,9 +656,8 @@ impl Response {
             headers: head.headers,
             upload_complete: head.upload_complete,
             reader: Some(reader),
-            timer: clock.sleep_until(end),
-            clock: Arc::clone(clock),
-            end,
+            deadline,
+            buffered_body,
             left,
             expected,
         }
@@ -591,13 +668,28 @@ impl Response {
         self.upload_complete
             .load(std::sync::atomic::Ordering::SeqCst)
     }
+    /// Read the next portion into a caller-owned buffer, resizing it as needed.
+    pub async fn chunk_into(&mut self, data: &mut Vec<u8>) -> Result<usize> {
+        data.resize(BODY_BLOCK, 0);
+        match self.read(data).await {
+            Ok(n) => {
+                data.truncate(n);
+                Ok(n)
+            }
+            Err(e) => {
+                data.clear();
+                Err(e.into())
+            }
+        }
+    }
+
     pub async fn chunk(&mut self) -> Result<Option<Vec<u8>>> {
-        let mut data = vec![0; BODY_BLOCK];
-        let n = self.read(&mut data).await?;
-        data.truncate(n);
+        let mut data = Vec::new();
+        let n = self.chunk_into(&mut data).await?;
         Ok((n != 0).then_some(data))
     }
     pub async fn bytes(mut self) -> Result<Vec<u8>> {
+        self.left = self.left.min(self.buffered_body);
         let mut data = Vec::new();
         self.read_to_end(&mut data).await?;
         Ok(data)
@@ -619,7 +711,7 @@ impl AsyncRead for Response {
         if out.is_empty() || s.reader.is_none() {
             return Poll::Ready(Ok(0));
         }
-        if s.clock.now() >= s.end || s.timer.as_mut().poll(cx).is_ready() {
+        if s.deadline.elapsed(cx) {
             s.reader = None;
             return Poll::Ready(Err(io::Error::other(Error::TotalTimeout)));
         }
@@ -655,37 +747,46 @@ impl AsyncRead for Response {
     }
 }
 
+#[cfg(feature = "blocking")]
 impl BlockingClient {
+    /// Construct a client. Panics if the configuration is invalid.
     pub fn new(config: Config) -> Self {
-        Self(Client::new(config, Driver::Blocking))
+        Self::try_new(config).expect("invalid HTTP client configuration")
     }
     /// Construct a blocking client after validating the configuration.
     pub fn try_new(config: Config) -> Result<Self> {
-        config.validate()?;
-        Ok(Self::new(config))
+        Client::new(config, Driver::Blocking).map(Self)
     }
     pub fn send(&self, r: Request) -> Result<BlockingResponse> {
         block_on(self.0.send(r)).map(BlockingResponse)
     }
 }
+#[cfg(feature = "blocking")]
 impl Default for BlockingClient {
     fn default() -> Self {
         Self::new(Config::default())
     }
 }
+#[cfg(feature = "blocking")]
 pub struct BlockingResponse(Response);
+#[cfg(feature = "blocking")]
 impl std::ops::Deref for BlockingResponse {
     type Target = Response;
     fn deref(&self) -> &Response {
         &self.0
     }
 }
+#[cfg(feature = "blocking")]
 impl io::Read for BlockingResponse {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         block_on(self.0.read(out))
     }
 }
+#[cfg(feature = "blocking")]
 impl BlockingResponse {
+    pub fn chunk_into(&mut self, data: &mut Vec<u8>) -> Result<usize> {
+        block_on(self.0.chunk_into(data))
+    }
     pub fn chunk(&mut self) -> Result<Option<Vec<u8>>> {
         block_on(self.0.chunk())
     }
@@ -724,7 +825,7 @@ impl tokio::io::AsyncRead for Response {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "blocking"))]
 mod clock_tests {
     use super::*;
 
@@ -758,7 +859,7 @@ mod clock_tests {
             total_timeout: Duration::from_secs(2),
             ..Config::default()
         };
-        let client = Client::new(cfg, Driver::Blocking);
+        let client = Client::new(cfg, Driver::Blocking).unwrap();
         let request = Request::new(Method::GET, "http://127.0.0.1/").unwrap();
         assert!(matches!(
             block_on(client.send(request)),

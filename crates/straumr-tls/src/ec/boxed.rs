@@ -660,8 +660,17 @@ impl BoxedEcdsaPrivateKey {
 }
 
 impl BoxedEcdsaSignature {
-    /// P-521 has the widest supported order.
+    /// P-521 has the widest supported order. A literal, not a scan of
+    /// [`CurveId::ALL`], because curve parameters are not `const`; the test
+    /// below holds the two together.
     const MAX_ORDER_LEN: usize = 66;
+}
+
+#[cfg(test)]
+#[test]
+fn max_order_len_is_the_widest_curve_order() {
+    let widest = CurveId::ALL.iter().map(|c| c.order_len()).max();
+    assert_eq!(widest, Some(BoxedEcdsaSignature::MAX_ORDER_LEN));
 }
 
 #[cfg(test)]

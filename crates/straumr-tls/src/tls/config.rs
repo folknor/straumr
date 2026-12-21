@@ -213,23 +213,23 @@ impl Clock for SystemClock {
 pub struct Config {
     /// Clock for built-in certificate verification, tickets and replay expiry.
     /// Platform verifiers may apply the platform's own time policy.
-    pub clock: Arc<dyn Clock>,
+    pub(crate) clock: Arc<dyn Clock>,
     // ---- Protocol versions ----
     /// Lowest version this endpoint is willing to negotiate.
-    pub min_version: ProtocolVersion,
+    pub(crate) min_version: ProtocolVersion,
     /// Highest supported version.
-    pub max_version: ProtocolVersion,
+    pub(crate) max_version: ProtocolVersion,
 
     // ---- Identity ----
     /// Cert chain + signing key. Required for server role; optional for
     /// client (mTLS).
-    pub identity: Option<Identity>,
+    pub(crate) identity: Option<Identity>,
 
     // ---- Trust ----
     /// Trust anchors for verifying the peer's chain.
-    pub roots: RootCertStore,
+    pub(crate) roots: RootCertStore,
     /// CRLs consulted during chain validation. Empty by default.
-    pub crls: CrlStore,
+    pub(crate) crls: CrlStore,
     /// Signature-algorithm policy (chain + CertificateVerify / SKE sig),
     /// applied to the peer's certificates and handshake signature. The
     /// default ([`SignaturePolicy::modern`]) refuses RSA keys under 2048 bits;
@@ -238,55 +238,63 @@ pub struct Config {
     /// key of a TLS 1.2 static-RSA key exchange (`tls-legacy`) signs
     /// nothing and is held to `min(floor, 1024)` bits instead - see
     /// [`ConfigBuilder::min_rsa_key_bits`].
-    pub signature_policy: SignaturePolicy,
+    pub(crate) signature_policy: SignaturePolicy,
 
     // ---- Client-side ----
     /// SNI hostname offered AND verified in the peer leaf certificate.
     /// Required for client role.
-    pub server_name: Option<String>,
+    pub(crate) server_name: Option<String>,
     pub(crate) server_auth: ServerAuth,
     /// Optional fixed time for built-in certificate validity checks
     /// (`notBefore`/`notAfter`), including mTLS. Otherwise use [`Self::clock`].
     ///
     /// Ticket lifetimes always use [`Self::clock`].
-    pub verification_time: Option<Time>,
+    pub(crate) verification_time: Option<Time>,
 
     // ---- Server-side ----
     /// Client-authentication policy. `None` = no client auth.
-    pub client_auth: Option<ClientAuth>,
+    pub(crate) client_auth: Option<ClientAuth>,
     /// DER bytes of a CRL to staple in the TLS 1.3 `Certificate` message
     /// (TLS 1.2 has no per-cert extension slot).
-    pub stapled_crl: Option<Vec<u8>>,
+    pub(crate) stapled_crl: Option<Vec<u8>>,
     /// DER bytes of an OCSP `OCSPResponse` to staple (RFC 6066 §8 + RFC
     /// 6960). On TLS 1.2 the server emits it as the body of a
     /// `CertificateStatus` handshake message; on TLS 1.3 it is carried in
     /// the leaf `CertificateEntry`'s per-cert `status_request` extension.
     /// Honoured only when the client advertised `status_request` in its
     /// `ClientHello`.
-    pub stapled_ocsp_response: Option<Vec<u8>>,
+    pub(crate) stapled_ocsp_response: Option<Vec<u8>>,
     /// TLS 1.2 / TLS 1.3 session-ticket key. `None` = no tickets
     /// issued.
     /// Wiped when the `Config` is dropped (see [`Secret32`]).
     /// Ignored when client authentication is configured.
-    pub ticket_key: Option<Secret32>,
+    pub(crate) ticket_key: Option<Secret32>,
+    /// Server: seconds a session ticket stays good, on both versions. It is
+    /// the lifetime the TLS 1.3 `NewSessionTicket` advertises (and the TLS
+    /// 1.2 lifetime hint), and the age past which the server refuses a
+    /// ticket it issued. Two hours by default; 1 to 604800 (seven days, RFC
+    /// 8446 §4.6.1), anything else is refused by [`ConfigBuilder::build`].
+    /// Clients here keep a TLS 1.2 session for at most a day whatever the
+    /// server says.
+    pub(crate) ticket_lifetime: u32,
     /// Cap on bytes the server accepts as 0-RTT early data. `0` = no 0-RTT.
-    pub max_early_data_size: u32,
+    pub(crate) max_early_data_size: u32,
     /// 0-RTT replay window (TLS 1.3 server). `None` = the process-wide
     /// [`ReplayWindow::shared`]; there is no way to skip the check.
-    pub replay_window: Option<ReplayWindow>,
+    pub(crate) replay_window: Option<ReplayWindow>,
 
     // ---- Both ----
     /// ALPN protocols. Client: preferences offered. Server: accepted set in
     /// preference order.
-    pub alpn_protocols: Vec<Vec<u8>>,
+    pub(crate) alpn_protocols: Vec<Vec<u8>>,
     /// Client cipher-suite restriction (IANA wire IDs, in preference order).
     /// `None` (the default) offers the library's full curated set. When set,
     /// only suites that appear in BOTH this list and the engine's supported set
     /// are offered, ordered by this list - the seam for curl-style `--ciphers`
     /// / `--tls13-ciphers`. Fail-closed: a list that excludes every suite the
     /// configured protocol version(s) support makes
-    /// [`Connection::client`](crate::tls::Connection::client) error with
-    /// [`Error::NoUsableCipherSuites`](crate::tls::Error::NoUsableCipherSuites)
+    /// [`ConfigBuilder::build`] fail with
+    /// [`ConfigError::NoUsableCipherSuites`]
     /// instead of silently falling back to the full set (which would let a
     /// typo'd suite ID re-enable everything). A list matching only some of
     /// the enabled versions is fine - versions with no matching suite simply
@@ -300,14 +308,12 @@ pub struct Config {
     /// `= false`), and a client offering none of them is refused
     /// (`handshake_failure`). The default is the engine's full set in its
     /// built-in order. The server fails closed like the client: a list
-    /// naming no suite of any configured version makes
-    /// [`Connection::server`](crate::tls::Connection::server) error with
-    /// [`Error::NoUsableCipherSuites`](crate::tls::Error::NoUsableCipherSuites).
+    /// naming no suite of any configured version is refused the same way.
     /// A version-spanning TLS server whose list names suites of only one of
     /// TLS 1.2 / TLS 1.3 negotiates that version only - like OpenSSL, which
     /// disables TLS 1.3 when no 1.3 cipher suite is configured - rather than
     /// failing every handshake of the other.
-    pub cipher_suites: Option<Vec<u16>>,
+    pub(crate) cipher_suites: Option<Vec<u16>>,
     /// Server: `true` (the default) picks the negotiated cipher suite in the
     /// server's preference order - the order of
     /// [`cipher_suites`](Self::cipher_suites), or the engine's built-in
@@ -321,23 +327,23 @@ pub struct Config {
     /// this field. Either way only suites both sides accept can be chosen;
     /// a resumption still prefers the suite its ticket was issued under, so
     /// that 0-RTT stays possible.
-    pub prefer_server_cipher_order: bool,
+    pub(crate) prefer_server_cipher_order: bool,
     /// TLS 1.3 initial key shares. By default, X25519MLKEM768, X25519 and
     /// P-256 are sent. A server may request P-384 with HelloRetryRequest.
-    pub key_shares: Option<Vec<NamedGroup>>,
+    pub(crate) key_shares: Option<Vec<NamedGroup>>,
     /// The (EC)DHE / hybrid key-exchange groups this endpoint uses, in
     /// preference order. `None` (the default) is the groups of
     /// [`NamedGroup::ALL`], in that order.
     ///
     /// TLS 1.3 clients advertise these groups in order. Servers select a shared
     /// group or request a retry. TLS 1.2 uses X25519, P-256 and P-384.
-    pub key_exchange_groups: Option<Vec<NamedGroup>>,
+    pub(crate) key_exchange_groups: Option<Vec<NamedGroup>>,
     /// `record_size_limit` extension (RFC 8449). `None` = library default.
-    pub record_size_limit: Option<u16>,
+    pub(crate) record_size_limit: Option<u16>,
     /// Require Extended Master Secret in TLS 1.2 (default). Setting this
     /// to false permits full handshakes with legacy peers. Connections
     /// without EMS cannot resume or export keying material.
-    pub require_extended_master_secret: bool,
+    pub(crate) require_extended_master_secret: bool,
 
     // ---- RFC 7250 raw public keys (TLS 1.3 and TLS 1.2) ----
     /// Server-cert-type preference list offered in the `server_certificate_type`
@@ -349,10 +355,10 @@ pub struct Config {
     /// server side: this is the server's accept-set; selection picks the
     /// highest-priority client offer that the server also accepts. Empty
     /// is rejected at `build()` time.
-    pub server_cert_type_preference: Vec<u8>,
+    pub(crate) server_cert_type_preference: Vec<u8>,
     /// Client-cert-type preference list for `client_certificate_type` (mTLS).
     /// Wire encoding and defaults mirror `server_cert_type_preference`.
-    pub client_cert_type_preference: Vec<u8>,
+    pub(crate) client_cert_type_preference: Vec<u8>,
     /// Bare `SubjectPublicKeyInfo` DER for THIS endpoint to send as the single
     /// `CertificateEntry` body (TLS 1.3) or as the whole `Certificate` body
     /// (TLS 1.2, RFC 7250 §3) when `RawPublicKey` is the negotiated cert type
@@ -362,7 +368,7 @@ pub struct Config {
     ///   key (the server identity / the client `identity`). When `RawPublicKey`
     ///   is advertised but this is unset, the endpoint falls back to its X.509
     ///   chain.
-    pub raw_public_key_spki: Option<Vec<u8>>,
+    pub(crate) raw_public_key_spki: Option<Vec<u8>>,
     /// Client: allowlist of bare `SubjectPublicKeyInfo` DER bytes accepted
     /// as the server's raw public key. When `RawPublicKey` is negotiated,
     /// the server's CertificateEntry body must constant-time match one of
@@ -375,14 +381,14 @@ pub struct Config {
     /// authenticates the server exactly as on TLS 1.3, and a
     /// `server_cert_type_preference` without `X509` fails closed against a
     /// server that does not negotiate raw public keys.
-    pub expected_raw_public_keys: Vec<Vec<u8>>,
+    pub(crate) expected_raw_public_keys: Vec<Vec<u8>>,
     /// Server: allowlist of bare `SubjectPublicKeyInfo` DER bytes accepted
     /// as a *client's* identity when `RawPublicKey` is the negotiated
     /// `client_certificate_type` (mTLS, RFC 7250 §4.4). A raw key has no
     /// chain to validate, so this list is the entire trust root for that
     /// path; while it is empty the server never negotiates `RawPublicKey`
     /// for the client direction.
-    pub expected_client_raw_public_keys: Vec<Vec<u8>>,
+    pub(crate) expected_client_raw_public_keys: Vec<Vec<u8>>,
 
     // ---- TLS 1.3 key exchange (RFC 8446 §4.1.4) ----
     /// Server preference for the (EC)DHE group used in key exchange.
@@ -399,14 +405,14 @@ pub struct Config {
     /// offer one.
     ///
     /// Inert on the client side and outside TLS 1.3.
-    pub preferred_key_exchange_group: Option<NamedGroup>,
+    pub(crate) preferred_key_exchange_group: Option<NamedGroup>,
 
     // ---- Observability ----
     /// Optional sink receiving every traffic / master secret as it is
     /// derived (NSS `SSLKEYLOGFILE` format). When `None`, secrets stay
     /// internal to the engine. Used to feed Wireshark / NSS-format key
     /// logs.
-    pub key_log: Option<Arc<dyn KeyLog>>,
+    pub(crate) key_log: Option<Arc<dyn KeyLog>>,
 
     /// Optional entropy source for all randomness this endpoint draws (server
     /// random, ephemeral (EC)DHE / ML-KEM key shares, RSA-PSS salts, ML-DSA
@@ -415,21 +421,22 @@ pub struct Config {
     ///
     /// Defaults to the platform entropy source where available. Install a
     /// caller-owned source with [`ConfigBuilder::rng`]. A missing source
-    /// causes [`super::Error::MissingEntropySource`] at construction.
-    pub rng: Option<Arc<dyn EntropySource>>,
+    /// makes [`ConfigBuilder::build`] fail with
+    /// [`ConfigError::MissingEntropySource`].
+    pub(crate) rng: Option<Arc<dyn EntropySource>>,
 
     /// Transparent pluggable private key (TPM/HSM or in-process), installed via
     /// [`ConfigBuilder::private_key`]. When set, the identity signature is
     /// brokered through this key during [`super::Connection::drive`] and the
     /// caller never hand-manages the signature. See [`super::HandshakeSigner`].
-    pub signer: Option<Arc<dyn super::signer::HandshakeSigner>>,
+    pub(crate) signer: Option<Arc<dyn super::signer::HandshakeSigner>>,
 
     /// Client: a session captured from a previous handshake
     /// ([`super::Connection::take_session`]) to attempt resumption on the next
     /// connection. Installed via [`ConfigBuilder::resumption_session`]; a
     /// session whose TLS version doesn't match the negotiated engine is
     /// ignored. `None` (default) starts a full handshake.
-    pub resumption: Option<super::connection::ResumptionSession>,
+    pub(crate) resumption: Option<super::connection::ResumptionSession>,
 
     // ---- TLS 1.3 pre-shared keys (RFC 8446 §4.2.9, §4.2.11) ----
     /// The key-exchange modes a TLS 1.3 PSK - a resumption ticket or an
@@ -458,7 +465,7 @@ pub struct Config {
     ///   and issues no tickets.
     ///
     /// Applies to TLS 1.3. TLS 1.2 tickets have no such modes.
-    pub psk_modes: Vec<PskKeyExchangeMode>,
+    pub(crate) psk_modes: Vec<PskKeyExchangeMode>,
     /// Pre-shared keys provisioned out of band (RFC 8446 §4.2.11, RFC
     /// 9257), installed with [`ConfigBuilder::external_psk`]. Empty by
     /// default.
@@ -487,7 +494,7 @@ pub struct Config {
     /// one hash it was provisioned with.
     ///
     /// Applies to TLS 1.3 only.
-    pub external_psks: Vec<ExternalPsk>,
+    pub(crate) external_psks: Vec<ExternalPsk>,
 
     /// A caller-supplied check of the peer's X.509 certificate chain, run
     /// during the handshake after the built-in checks, which can reject the
@@ -504,7 +511,27 @@ pub struct Config {
     /// no certificate.
     ///
     /// Applies to both versions.
-    pub certificate_verifier: Option<Arc<dyn CertificateVerifier>>,
+    pub(crate) certificate_verifier: Option<Arc<dyn CertificateVerifier>>,
+    /// What every connection built from this configuration shares, worked
+    /// out on first use: the validation verdict and the engine
+    /// configurations. Clones share it; [`Config::edit`] drops it.
+    pub(crate) engines: Arc<Engines>,
+}
+
+/// The per-configuration work a connection constructor would otherwise
+/// repeat: validation, and translation into each engine's configuration.
+/// The fields of a [`Config`] cannot change after [`ConfigBuilder::build`]
+/// (outside the crate's own tests, through [`Config::edit`]), so each is
+/// computed once and shared behind an `Arc`.
+#[derive(Default)]
+pub(crate) struct Engines {
+    pub(crate) plan: std::sync::OnceLock<Result<VersionPlan, ConfigError>>,
+    pub(crate) server13: std::sync::OnceLock<Result<Arc<super::conn::ServerConfig>, super::Error>>,
+    pub(crate) server12:
+        std::sync::OnceLock<Result<Arc<super::conn::ServerConfig12>, super::Error>>,
+    /// Without the resumption session, which each connection adds itself.
+    pub(crate) client13: std::sync::OnceLock<Result<super::conn::ClientConfig, super::Error>>,
+    pub(crate) client12: std::sync::OnceLock<Result<super::conn::ClientConfig12, super::Error>>,
 }
 
 /// A caller-supplied peer-certificate check, installed via
@@ -561,6 +588,13 @@ pub struct PeerCertificates<'a> {
     /// when [`verified`](Self::verified) is `false`. `None` when the server
     /// stapled nothing and on the server role.
     pub ocsp_response: Option<&'a [u8]>,
+    /// The time the chain is to be valid at, the same one the built-in
+    /// verification uses: [`Config::verification_time`] when pinned, else a
+    /// reading of [`Config::clock`]. `None` when neither gives a time, which
+    /// the built-in verification refuses with
+    /// [`Error::NoVerificationTime`](super::Error::NoVerificationTime). A
+    /// platform verifier checks validity at this time, not its own clock.
+    pub verification_time: Option<&'a Time>,
 }
 
 /// A caller-supplied entropy source (e.g. a TPM/HSM RNG), installed via
@@ -615,6 +649,7 @@ impl Default for Config {
             stapled_crl: None,
             stapled_ocsp_response: None,
             ticket_key: None,
+            ticket_lifetime: super::limits::TICKET_LIFETIME_DEFAULT,
             max_early_data_size: 0,
             replay_window: None,
             alpn_protocols: Vec::new(),
@@ -640,6 +675,7 @@ impl Default for Config {
             psk_modes: alloc::vec![PskKeyExchangeMode::PskDheKe],
             external_psks: Vec::new(),
             certificate_verifier: None,
+            engines: Arc::default(),
         }
     }
 }
@@ -652,20 +688,106 @@ impl Config {
         }
     }
 
-    pub(crate) fn spans_tls12_and_tls13(&self) -> bool {
-        self.min_version == ProtocolVersion::TLSv1_2 && self.max_version == ProtocolVersion::TLSv1_3
+    /// A builder starting from this configuration, to change some settings
+    /// and [`build`](ConfigBuilder::build) a new one; this one is unchanged.
+    pub fn to_builder(&self) -> ConfigBuilder {
+        let mut inner = self.clone();
+        inner.engines = Arc::default();
+        ConfigBuilder { inner }
     }
 
-    pub(crate) fn check_versions(&self) -> Result<(), super::Error> {
-        if !matches!(
-            self.min_version,
-            ProtocolVersion::TLSv1_2 | ProtocolVersion::TLSv1_3
-        ) || !matches!(
-            self.max_version,
-            ProtocolVersion::TLSv1_2 | ProtocolVersion::TLSv1_3
-        ) {
-            return Err(super::Error::UnsupportedVersion);
+    /// This configuration for a client connecting to `name`: the SNI host
+    /// name and the name the server's certificate is checked against. The
+    /// result shares this configuration's validation and engine
+    /// configurations, which the name is not part of, so naming a
+    /// connection costs a clone of the settings and nothing else.
+    pub fn with_server_name(&self, name: impl Into<String>) -> Config {
+        let mut named = self.clone();
+        named.server_name = Some(name.into());
+        named
+    }
+
+    /// The ALPN protocols: a client's offer, or a server's accepted set, in
+    /// preference order.
+    pub fn alpn_protocols(&self) -> &[Vec<u8>] {
+        &self.alpn_protocols
+    }
+
+    /// The entropy source, if one is installed.
+    pub fn entropy_source(&self) -> Option<&Arc<dyn EntropySource>> {
+        self.rng.as_ref()
+    }
+
+    /// Whether the identity signs through a [`HandshakeSigner`](super::HandshakeSigner)
+    /// installed with [`ConfigBuilder::private_key`].
+    pub fn has_handshake_signer(&self) -> bool {
+        self.signer.is_some()
+    }
+
+    /// Whether a TLS 1.2 peer must negotiate Extended Master Secret; see
+    /// [`ConfigBuilder::require_extended_master_secret`].
+    pub fn requires_extended_master_secret(&self) -> bool {
+        self.require_extended_master_secret
+    }
+
+    /// Whether a session-ticket key is installed.
+    pub fn has_ticket_key(&self) -> bool {
+        self.ticket_key.is_some()
+    }
+
+    /// Changes fields of a built configuration and drops everything worked
+    /// out from the old values, so the next connection validates and
+    /// translates afresh. Only the crate's own tests edit a built
+    /// configuration; everyone else goes through [`Config::to_builder`].
+    #[cfg(test)]
+    pub(crate) fn edit(&mut self, change: impl FnOnce(&mut Config)) {
+        change(self);
+        self.engines = Arc::default();
+    }
+
+    /// The verdict of [`validate`](Self::validate), worked out once per
+    /// configuration and shared by its clones.
+    pub(crate) fn plan(&self) -> Result<VersionPlan, ConfigError> {
+        *self.engines.plan.get_or_init(|| self.validate())
+    }
+
+    pub(crate) fn spans_tls12_and_tls13(&self) -> bool {
+        self.version_plan()
+            .is_ok_and(|plan| plan.admitted == Versions::Both)
+    }
+
+    /// Which versions this configuration speaks: the one rule behind
+    /// [`validate`](Self::validate) and both roles' engine picks.
+    pub(crate) fn version_plan(&self) -> Result<VersionPlan, ConfigError> {
+        let supported = |v| matches!(v, ProtocolVersion::TLSv1_2 | ProtocolVersion::TLSv1_3);
+        if !supported(self.min_version) || !supported(self.max_version) {
+            return Err(ConfigError::UnsupportedVersion);
         }
+        if version_rank(self.min_version) > version_rank(self.max_version) {
+            return Err(ConfigError::InvertedVersions);
+        }
+        let tls12 = self.min_version == ProtocolVersion::TLSv1_2;
+        let tls13 = self.max_version == ProtocolVersion::TLSv1_3;
+        // A restriction must leave a suite of at least one admitted
+        // version; one that names only suites of a version outside the
+        // range, or nothing implemented at all, fails closed.
+        let suites = self.cipher_suites.as_deref();
+        let usable = Versions::from_flags(
+            tls12 && super::connection::restriction_allows_tls12(suites),
+            tls13 && super::connection::restriction_allows_tls13(suites),
+        )
+        .ok_or(ConfigError::NoUsableCipherSuites)?;
+        Ok(VersionPlan {
+            admitted: Versions::from_flags(tls12, tls13).ok_or(ConfigError::UnsupportedVersion)?,
+            usable,
+        })
+    }
+
+    /// Checks every rule that holds for this configuration whatever role it
+    /// is later used in. [`ConfigBuilder::build`] runs it, and records the
+    /// verdict for the connection constructors through [`plan`](Self::plan).
+    pub(crate) fn validate(&self) -> Result<VersionPlan, ConfigError> {
+        let plan = self.version_plan()?;
         if self
             .key_exchange_groups
             .iter()
@@ -674,28 +796,149 @@ impl Config {
             .chain(self.preferred_key_exchange_group.iter())
             .any(|g| !NamedGroup::ALL.contains(g))
         {
-            return Err(super::Error::InappropriateState);
+            return Err(ConfigError::UnsupportedGroup);
+        }
+        if self.key_exchange_groups.as_ref().is_some_and(Vec::is_empty) {
+            return Err(ConfigError::NoGroups);
         }
         if let Some(id) = &self.identity {
             use crate::ec::CurveId;
-            match &id.key {
-                SigningKey::Ecdsa(k)
-                    if !matches!(
-                        k.named_curve(),
-                        Some(CurveId::P256 | CurveId::P384 | CurveId::P521)
-                    ) =>
-                {
-                    return Err(super::Error::InappropriateState);
-                }
-                _ => {}
+            if let SigningKey::Ecdsa(k) = &id.key
+                && !matches!(
+                    k.named_curve(),
+                    Some(CurveId::P256 | CurveId::P384 | CurveId::P521)
+                )
+            {
+                return Err(ConfigError::UnsupportedKeyCurve);
             }
         }
-        if version_rank(self.min_version) > version_rank(self.max_version) {
-            return Err(super::Error::InappropriateState);
+        if self.rng.is_none() {
+            return Err(ConfigError::MissingEntropySource);
         }
-        Ok(())
+        if !(1..=super::limits::TICKET_LIFETIME_MAX).contains(&self.ticket_lifetime) {
+            return Err(ConfigError::TicketLifetime);
+        }
+        if matches!(self.server_auth, ServerAuth::Platform(_))
+            && (self.server_cert_type_preference != [0]
+                || !self.expected_raw_public_keys.is_empty()
+                || !self.external_psks.is_empty()
+                || self.certificate_verifier.is_some()
+                || !self.roots.is_empty()
+                || self.roots.distrust_identities().next().is_some()
+                || !self.crls.is_empty()
+                || self.verification_time.is_some()
+                || !self.signature_policy.is_modern())
+        {
+            return Err(ConfigError::PlatformVerifierConflict);
+        }
+        Ok(plan)
     }
 }
+
+/// A set of protocol versions, never empty.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Versions {
+    Tls12,
+    Tls13,
+    Both,
+}
+
+impl Versions {
+    fn from_flags(tls12: bool, tls13: bool) -> Option<Self> {
+        match (tls12, tls13) {
+            (true, true) => Some(Versions::Both),
+            (true, false) => Some(Versions::Tls12),
+            (false, true) => Some(Versions::Tls13),
+            (false, false) => None,
+        }
+    }
+}
+
+/// The versions a [`Config`] speaks, from [`Config::version_plan`].
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) struct VersionPlan {
+    /// What `min_version..=max_version` admits. A client offers all of it:
+    /// it speaks first, and a restriction lacking one version's suites only
+    /// means that version is never negotiated.
+    pub(crate) admitted: Versions,
+    /// Of those, the versions the cipher-suite restriction leaves a suite
+    /// for. A server, which picks the version, serves only these (OpenSSL
+    /// likewise disables TLS 1.3 when no 1.3 suite is configured).
+    pub(crate) usable: Versions,
+}
+
+/// A [`Config`] that cannot be used, refused by [`ConfigBuilder::build`]
+/// and by the connection constructors (as
+/// [`Error::Config`](super::Error::Config)).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub enum ConfigError {
+    /// [`Config::min_version`] or [`Config::max_version`] is not TLS 1.2 or
+    /// TLS 1.3.
+    UnsupportedVersion,
+    /// [`Config::min_version`] is above [`Config::max_version`].
+    InvertedVersions,
+    /// A key-exchange group, key share or preferred group is not one of
+    /// [`NamedGroup::ALL`].
+    UnsupportedGroup,
+    /// [`Config::key_exchange_groups`] is an empty list, which leaves no
+    /// group to agree a key with.
+    NoGroups,
+    /// The identity is an ECDSA key on a curve TLS has no signature scheme
+    /// for.
+    UnsupportedKeyCurve,
+    /// The [`Config::cipher_suites`] restriction excludes every cipher suite
+    /// the configured protocol version(s) support. It fails closed rather
+    /// than widening the offer back to the full default set: a typo'd suite
+    /// ID must not re-enable suites the caller deliberately disabled.
+    NoUsableCipherSuites,
+    /// No entropy source: the sans-I/O engine takes randomness as an input
+    /// and never falls back to a default, so install one with
+    /// [`ConfigBuilder::rng`] (or [`ConfigBuilder::os_rng`]).
+    MissingEntropySource,
+    /// [`Config::ticket_lifetime`] is zero or longer than seven days.
+    TicketLifetime,
+    /// [`ConfigBuilder::platform_verifier`] delegates trust to the platform,
+    /// and something else that decides trust is also configured: roots,
+    /// distrust entries, CRLs, a pinned verification time, a non-default
+    /// signature policy, a certificate verifier, raw public keys or external
+    /// PSKs.
+    PlatformVerifierConflict,
+    /// A server role was asked for without an identity, and the
+    /// configuration is not a TLS 1.3 server serving external PSKs only.
+    MissingIdentity,
+}
+
+impl core::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            ConfigError::UnsupportedVersion => {
+                "TLS versions other than 1.2 and 1.3 are not supported"
+            }
+            ConfigError::InvertedVersions => "min_version is above max_version",
+            ConfigError::UnsupportedGroup => "unsupported key-exchange group",
+            ConfigError::NoGroups => "key_exchange_groups is empty",
+            ConfigError::UnsupportedKeyCurve => {
+                "the ECDSA identity key's curve has no TLS signature scheme"
+            }
+            ConfigError::NoUsableCipherSuites => {
+                "cipher_suites restriction matches no supported cipher suite"
+            }
+            ConfigError::MissingEntropySource => {
+                "Config has no entropy source (set ConfigBuilder::rng)"
+            }
+            ConfigError::TicketLifetime => "ticket_lifetime must be 1 s to 7 days",
+            ConfigError::PlatformVerifierConflict => {
+                "a platform verifier cannot be combined with other trust settings"
+            }
+            ConfigError::MissingIdentity => {
+                "a server needs an identity (or external PSKs on TLS 1.3)"
+            }
+        })
+    }
+}
+
+impl core::error::Error for ConfigError {}
 
 /// Rank of a [`ProtocolVersion`] for the min/max ordering. Higher is more
 /// recent.
@@ -775,6 +1018,17 @@ impl ConfigBuilder {
         });
         self
     }
+    /// Swap in `identity` and drop what was bound to the one it replaces:
+    /// the stapled OCSP response, the stapled CRL, the raw public key and
+    /// any [`private_key`](Self::private_key) signer.
+    pub fn replace_identity(mut self, identity: Identity) -> Self {
+        self.inner.identity = Some(identity);
+        self.inner.signer = None;
+        self.inner.stapled_ocsp_response = None;
+        self.inner.stapled_crl = None;
+        self.inner.raw_public_key_spki = None;
+        self
+    }
     /// Install a cert chain + signing key, first verifying that `key` is the
     /// key `chain[0]` certifies.
     ///
@@ -839,8 +1093,11 @@ impl ConfigBuilder {
         if let Some(spki) = key.public_key_spki() {
             // The endpoint's own key: parsed without the small-RSA floor
             // (it is never verified against, only compared with the leaf).
-            let declared = crate::x509::AnyPublicKey::from_spki_der_insecure(&spki)
-                .map_err(|_| super::Error::Decode)?;
+            let declared = crate::x509::AnyPublicKey::from_spki_der_with_rsa_policy(
+                &spki,
+                &crate::rsa::RsaPolicy::LEGACY,
+            )
+            .map_err(|_| super::Error::Decode)?;
             leaf_certifies(&chain, &declared)?;
         }
         Ok(self.private_key(chain, key))
@@ -865,8 +1122,8 @@ impl ConfigBuilder {
     /// Restrict (and order) the client's offered cipher suites to the given
     /// IANA wire IDs - the seam for curl `--ciphers` / `--tls13-ciphers`. Only
     /// suites the engine also supports are offered, in this order; an empty
-    /// intersection fails closed at construction with
-    /// [`Error::NoUsableCipherSuites`](crate::tls::Error::NoUsableCipherSuites).
+    /// intersection fails closed at [`build`](Self::build) with
+    /// [`ConfigError::NoUsableCipherSuites`].
     /// See [`Config::cipher_suites`].
     pub fn cipher_suites(mut self, suites: &[u16]) -> Self {
         self.inner.cipher_suites = Some(suites.to_vec());
@@ -929,7 +1186,7 @@ impl ConfigBuilder {
     /// value below 2048 exists only to talk to old devices and test
     /// fixtures (PHP/OpenSSL test suites still ship 1024-bit certificates).
     /// A value below 1024 also makes the peer-certificate parser accept RSA
-    /// keys that small (down to 256 bits, `rsa::MIN_RSA_INSECURE_BITS`),
+    /// keys that small (down to `rsa::RsaPolicy::LEGACY`'s 256-bit floor),
     /// which it otherwise refuses outright; the floor given here is then
     /// what decides. Raising the floor (e.g. to 3072) is always safe.
     ///
@@ -965,6 +1222,12 @@ impl ConfigBuilder {
     /// `[u8; 32]` or a [`Secret32`]).
     pub fn ticket_key(mut self, key: impl Into<Secret32>) -> Self {
         self.inner.ticket_key = Some(key.into());
+        self
+    }
+    /// TLS 1.2 / 1.3 server: seconds an issued ticket stays good. See
+    /// [`Config::ticket_lifetime`].
+    pub fn ticket_lifetime(mut self, seconds: u32) -> Self {
+        self.inner.ticket_lifetime = seconds;
         self
     }
     /// TLS 1.3 server: 0-RTT max early data size (early data comes only on
@@ -1136,9 +1399,14 @@ impl ConfigBuilder {
         self
     }
 
-    /// Finalise the configuration.
-    pub fn build(self) -> Config {
-        self.inner
+    /// Finalise the configuration, refusing one no connection could be built
+    /// from. Rules that depend on the role (a server needs an identity) are
+    /// checked when the connection is built.
+    pub fn build(self) -> Result<Config, ConfigError> {
+        let mut config = self.inner;
+        config.engines = Arc::default();
+        config.plan()?;
+        Ok(config)
     }
 }
 
@@ -1298,6 +1566,83 @@ mod tests {
         }
     }
 
+    /// `build` refuses a configuration no connection could use, with the
+    /// reason, and the connection constructors refuse the same
+    /// configuration written after `build`.
+    #[test]
+    fn build_refuses_unusable_configurations() {
+        use super::super::{Connection, Error};
+        let base = || Config::builder().os_rng().server_name("id.example");
+        let mut roots = RootCertStore::new();
+        roots
+            .add_der(chain_for(&Ed25519PrivateKey::from_bytes([0x55; 32])).remove(0))
+            .unwrap();
+        let refused = [
+            (
+                base().versions(ProtocolVersion::TLSv1_1, ProtocolVersion::TLSv1_3),
+                ConfigError::UnsupportedVersion,
+            ),
+            (
+                base().versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2),
+                ConfigError::InvertedVersions,
+            ),
+            (base().key_exchange_groups(&[]), ConfigError::NoGroups),
+            (base().ticket_lifetime(0), ConfigError::TicketLifetime),
+            (
+                base().ticket_lifetime(super::super::limits::TICKET_LIFETIME_MAX + 1),
+                ConfigError::TicketLifetime,
+            ),
+            (base().cipher_suites(&[]), ConfigError::NoUsableCipherSuites),
+            (
+                base()
+                    .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
+                    .cipher_suites(&[0xC02F]),
+                ConfigError::NoUsableCipherSuites,
+            ),
+            (
+                base().platform_verifier(Arc::new(Refuse)).roots(roots),
+                ConfigError::PlatformVerifierConflict,
+            ),
+            (
+                base()
+                    .platform_verifier(Arc::new(Refuse))
+                    .min_rsa_key_bits(1024),
+                ConfigError::PlatformVerifierConflict,
+            ),
+        ];
+        for (builder, expected) in refused {
+            assert_eq!(builder.build().err(), Some(expected));
+        }
+
+        let mut missing_rng = base().build().unwrap();
+        missing_rng.edit(|c| c.rng = None);
+        assert_eq!(
+            Connection::client(&missing_rng).err(),
+            Some(Error::Config(ConfigError::MissingEntropySource))
+        );
+        let mut inverted = base().build().unwrap();
+        inverted.edit(|c| c.min_version = ProtocolVersion::TLSv1_3);
+        inverted.edit(|c| c.max_version = ProtocolVersion::TLSv1_2);
+        assert_eq!(
+            Connection::client(&inverted).err(),
+            Some(Error::Config(ConfigError::InvertedVersions))
+        );
+        assert_eq!(
+            Connection::server(&base().build().unwrap()).err(),
+            Some(Error::Config(ConfigError::MissingIdentity))
+        );
+
+        struct Refuse;
+        impl CertificateVerifier for Refuse {
+            fn verify(
+                &self,
+                _: &PeerCertificates<'_>,
+            ) -> Result<(), super::super::AlertDescription> {
+                Err(super::super::AlertDescription::BadCertificate)
+            }
+        }
+    }
+
     /// `try_private_key` checks the SPKI a `HandshakeSigner` declares
     /// (`LocalSigner` always does) and skips the check for a signer that
     /// declares none.
@@ -1334,7 +1679,8 @@ mod tests {
         let cfg = Config::builder()
             .try_private_key(chain, Arc::new(Opaque))
             .expect("a signer with no declared SPKI is installed unchecked")
-            .build();
+            .build()
+            .unwrap();
         assert!(cfg.signer.is_some());
     }
 }

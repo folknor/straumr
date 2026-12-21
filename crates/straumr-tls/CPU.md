@@ -9,7 +9,10 @@ attributes generate twelve entry points.
 
 Build distributable binaries with the baseline CPU. A global native target
 can generate unsupported instructions outside any guarded function and can
-make a standard feature probe a compile-time constant.
+make a standard feature probe a compile-time constant. The unit test
+`build_stays_within_sandy_bridge` fails a test build compiled with any
+feature beyond Sandy Bridge unless `STRAUMR_NATIVE_BUILD` declares it native
+(see `docs/test-environment.md`).
 
 `src/cpu.rs` uses Rust's OS-aware feature detection. On x86-64 this includes
 the XCR0 requirements for AVX (XMM and YMM) and AVX-512 (also opmask and

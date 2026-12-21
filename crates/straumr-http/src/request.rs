@@ -6,10 +6,11 @@ use std::{
 };
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum Error {
+pub enum ErrorKind {
     Invalid,
     RandomUnavailable,
     Connect,
+    Spawn,
     OriginTls,
     Proxy,
     ProxyTls,
@@ -34,57 +35,195 @@ pub enum Error {
     Upload,
     Redirect,
     Limit,
+    OriginLimit,
     Decode,
     Resume,
     Json,
     Reset(u32),
 }
+#[derive(Debug, Clone)]
+pub enum Error {
+    Invalid,
+    RandomUnavailable,
+    Connect,
+    Spawn,
+    OriginTls,
+    Proxy,
+    ProxyTls,
+    ProxyAuthenticationRequired,
+    ProxyAuthenticationRejected,
+    ProxyRefused(u16),
+    Socks(u8),
+    /// A previous request ran. A later redirect hop failed before its response.
+    RedirectAfterDispatch,
+    ConnectTimeout,
+    IdleTimeout,
+    TotalTimeout,
+    HeadTimeout,
+    PingTimeout,
+    /// Admission failed before request encoding.
+    NotSent,
+    /// Peer REFUSED_STREAM or GOAWAY before any response on this stream.
+    Refused,
+    Transport,
+    Protocol,
+    Truncated,
+    Upload,
+    Redirect,
+    Limit,
+    OriginLimit,
+    Decode,
+    Resume,
+    Json,
+    Reset(u32),
+    WithSource {
+        kind: ErrorKind,
+        source: std::sync::Arc<dyn std::error::Error + Send + Sync>,
+        origin: Option<String>,
+        stream: Option<u32>,
+    },
+}
+impl PartialEq for Error {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind() == other.kind()
+    }
+}
+impl Eq for Error {}
 impl Error {
-    pub(crate) fn before_dispatch(self) -> bool {
+    pub fn with_source(
+        kind: ErrorKind,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::WithSource {
+            kind,
+            source: std::sync::Arc::new(source),
+            origin: None,
+            stream: None,
+        }
+    }
+
+    /// Origin associated with a causal error. Excludes credentials, path and query.
+    pub fn origin(&self) -> Option<&str> {
         match self {
-            Self::Invalid
-            | Self::Connect
-            | Self::OriginTls
-            | Self::Proxy
-            | Self::ProxyTls
-            | Self::ProxyRefused(_)
-            | Self::Socks(_)
-            | Self::ConnectTimeout
-            | Self::NotSent
-            | Self::Refused
-            | Self::Limit => true,
-            Self::RandomUnavailable
-            | Self::ProxyAuthenticationRequired
-            | Self::ProxyAuthenticationRejected
-            | Self::RedirectAfterDispatch
-            | Self::IdleTimeout
-            | Self::TotalTimeout
-            | Self::HeadTimeout
-            | Self::PingTimeout
-            | Self::Transport
-            | Self::Protocol
-            | Self::Truncated
-            | Self::Upload
-            | Self::Redirect
-            | Self::Decode
-            | Self::Resume
-            | Self::Json
-            | Self::Reset(_) => false,
+            Self::WithSource { origin, .. } => origin.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn at_origin(mut self, url: &Url) -> Self {
+        if let Self::WithSource { origin, .. } = &mut self
+            && origin.is_none()
+        {
+            *origin = Some(url.origin().ascii_serialization());
+        }
+        self
+    }
+
+    /// HTTP/2 stream associated with a causal error.
+    pub fn stream(&self) -> Option<u32> {
+        match self {
+            Self::WithSource { stream, .. } => *stream,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn on_stream(mut self, id: u32) -> Self {
+        if let Self::WithSource { stream, .. } = &mut self {
+            *stream = Some(id);
+        }
+        self
+    }
+
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Invalid => ErrorKind::Invalid,
+            Self::RandomUnavailable => ErrorKind::RandomUnavailable,
+            Self::Connect => ErrorKind::Connect,
+            Self::Spawn => ErrorKind::Spawn,
+            Self::OriginTls => ErrorKind::OriginTls,
+            Self::Proxy => ErrorKind::Proxy,
+            Self::ProxyTls => ErrorKind::ProxyTls,
+            Self::ProxyAuthenticationRequired => ErrorKind::ProxyAuthenticationRequired,
+            Self::ProxyAuthenticationRejected => ErrorKind::ProxyAuthenticationRejected,
+            Self::ProxyRefused(n) => ErrorKind::ProxyRefused(*n),
+            Self::Socks(n) => ErrorKind::Socks(*n),
+            Self::RedirectAfterDispatch => ErrorKind::RedirectAfterDispatch,
+            Self::ConnectTimeout => ErrorKind::ConnectTimeout,
+            Self::IdleTimeout => ErrorKind::IdleTimeout,
+            Self::TotalTimeout => ErrorKind::TotalTimeout,
+            Self::HeadTimeout => ErrorKind::HeadTimeout,
+            Self::PingTimeout => ErrorKind::PingTimeout,
+            Self::NotSent => ErrorKind::NotSent,
+            Self::Refused => ErrorKind::Refused,
+            Self::Transport => ErrorKind::Transport,
+            Self::Protocol => ErrorKind::Protocol,
+            Self::Truncated => ErrorKind::Truncated,
+            Self::Upload => ErrorKind::Upload,
+            Self::Redirect => ErrorKind::Redirect,
+            Self::Limit => ErrorKind::Limit,
+            Self::OriginLimit => ErrorKind::OriginLimit,
+            Self::Decode => ErrorKind::Decode,
+            Self::Resume => ErrorKind::Resume,
+            Self::Json => ErrorKind::Json,
+            Self::Reset(n) => ErrorKind::Reset(*n),
+            Self::WithSource { kind, .. } => *kind,
+        }
+    }
+
+    pub(crate) fn before_dispatch(&self) -> bool {
+        match self.kind() {
+            ErrorKind::Invalid
+            | ErrorKind::Connect
+            | ErrorKind::Spawn
+            | ErrorKind::OriginTls
+            | ErrorKind::Proxy
+            | ErrorKind::ProxyTls
+            | ErrorKind::ProxyRefused(_)
+            | ErrorKind::Socks(_)
+            | ErrorKind::ConnectTimeout
+            | ErrorKind::NotSent
+            | ErrorKind::Refused
+            | ErrorKind::Limit
+            | ErrorKind::OriginLimit => true,
+            ErrorKind::RandomUnavailable
+            | ErrorKind::ProxyAuthenticationRequired
+            | ErrorKind::ProxyAuthenticationRejected
+            | ErrorKind::RedirectAfterDispatch
+            | ErrorKind::IdleTimeout
+            | ErrorKind::TotalTimeout
+            | ErrorKind::HeadTimeout
+            | ErrorKind::PingTimeout
+            | ErrorKind::Transport
+            | ErrorKind::Protocol
+            | ErrorKind::Truncated
+            | ErrorKind::Upload
+            | ErrorKind::Redirect
+            | ErrorKind::Decode
+            | ErrorKind::Resume
+            | ErrorKind::Json
+            | ErrorKind::Reset(_) => false,
         }
     }
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "HTTP {self:?}")
+        write!(f, "HTTP {:?}", self.kind())
     }
 }
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::WithSource { source, .. } => Some(source.as_ref()),
+            _ => None,
+        }
+    }
+}
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
         e.get_ref()
             .and_then(|e| e.downcast_ref::<Self>())
-            .copied()
-            .unwrap_or(Self::Transport)
+            .cloned()
+            .unwrap_or_else(|| Self::with_source(ErrorKind::Transport, e))
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;
@@ -240,6 +379,22 @@ pub fn retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
 }
 
 pub(crate) fn after(now: Instant, duration: Duration) -> Instant {
-    now.checked_add(duration)
-        .unwrap_or_else(|| now + Duration::from_secs(315360000))
+    // Very large caller budgets saturate to the last instant this clock can
+    // represent. Ordinary budgets take only the first checked addition.
+    if let Some(end) = now.checked_add(duration) {
+        return end;
+    }
+    let mut lo = Duration::ZERO;
+    let mut hi = duration;
+    let mut end = now;
+    while hi - lo > Duration::from_nanos(1) {
+        let mid = lo + (hi - lo) / 2;
+        if let Some(time) = now.checked_add(mid) {
+            end = time;
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    end
 }

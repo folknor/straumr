@@ -530,8 +530,11 @@ mod tests {
     /// extensions exist (the kernel is `#[target_feature]`-gated).
     #[test]
     fn ctr_ghash_fused_rejects_ragged_buffer() {
-        if !super::supported() {
-            std::eprintln!("ctr_ghash_fused: SKIPPED precondition test (no carryless multiply)");
+        if !crate::cpu::report_kernel(
+            "ctr_ghash_fused",
+            &"carryless-multiply kernel precondition",
+            super::supported(),
+        ) {
             return;
         }
         // A zero AES-128 schedule: never read, the length check fires first.

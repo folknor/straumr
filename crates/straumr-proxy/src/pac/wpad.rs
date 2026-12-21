@@ -1,27 +1,29 @@
 //! Where WPAD looks: the URL in the DHCP lease, then `wpad` in the domains
 //! this machine is in.
 use crate::system::process::run;
-use std::time::Duration;
 
-/// Labels that country registries sell names under. Anyone could register
-/// `wpad.co.uk`, so the search stops below them.
-const REGISTRY: &[&str] = &[
-    "ac", "ad", "asn", "biz", "co", "com", "ed", "edu", "firm", "gen", "go", "gob", "gov", "govt",
-    "gr", "id", "idv", "ind", "info", "lg", "ltd", "me", "mil", "muni", "ne", "net", "nhs", "nom",
-    "or", "org", "pe", "per", "plc", "police", "re", "res", "sch", "school", "web",
-];
-/// Parent domains, nearest first, without any that is a public suffix.
+/// Whether the search must stop at `domain`. Anyone could register
+/// `wpad.co.uk` and serve every machine under it a PAC script, so the search
+/// never reaches a public suffix. With the `public-suffix` feature that is
+/// straumr-tls's ICANN Public Suffix List; without it no multi-label suffix
+/// is known, so only names of three labels or more are searched.
+fn stops_at(domain: &str) -> bool {
+    if cfg!(feature = "public-suffix") {
+        straumr_tls::tls::is_public_suffix(domain)
+    } else {
+        domain.split('.').count() < 3
+    }
+}
+/// Parent domains, nearest first, up to the first public suffix.
 fn domains(fqdn: &str) -> Vec<String> {
     let fqdn = fqdn.trim_matches('.').to_ascii_lowercase();
     let labels: Vec<&str> = fqdn.split('.').collect();
+    if labels.iter().any(|label| label.is_empty()) {
+        return Vec::new();
+    }
     (1..labels.len())
-        .map(|i| &labels[i..])
-        .take_while(|rest| match rest {
-            [_] => false,
-            [second, top] => top.len() != 2 || !REGISTRY.contains(second),
-            _ => true,
-        })
-        .map(|rest| rest.join("."))
+        .map(|i| labels[i..].join("."))
+        .take_while(|domain| !stops_at(domain))
         .collect()
 }
 /// DHCP option 252 in `nmcli -t -f DHCP4,DHCP6 device show`.
@@ -38,6 +40,8 @@ fn leased(output: &str) -> Vec<String> {
         })
         .collect()
 }
+// These files are the portable backend's hostname sources. If the local
+// hostname lacks a domain, the first configured search domain supplies it.
 fn fqdn() -> Option<String> {
     let name = std::fs::read_to_string("/proc/sys/kernel/hostname")
         .or_else(|_| std::fs::read_to_string("/etc/hostname"))
@@ -54,14 +58,19 @@ fn fqdn() -> Option<String> {
     Some(format!("{name}.{domain}"))
 }
 
-pub(super) fn candidates(timeout: Duration) -> Vec<String> {
+pub(super) fn discover(budget: crate::tuning::Budget) -> Vec<String> {
     let args = ["-t", "-f", "DHCP4,DHCP6", "device", "show"];
-    let mut urls = match run("nmcli", &args, timeout) {
-        Ok(Some(out)) => leased(&out),
-        _ => Vec::new(),
-    };
+    let dhcp = run("nmcli", &args, budget.remaining()).ok().flatten();
+    candidates(
+        fqdn().as_deref(),
+        dhcp.as_ref().map_or("", |out| out.as_str()),
+    )
+}
+
+fn candidates(name: Option<&str>, dhcp: &str) -> Vec<String> {
+    let mut urls = leased(dhcp);
     urls.extend(
-        domains(&fqdn().unwrap_or_default())
+        domains(name.unwrap_or_default())
             .into_iter()
             .map(|d| format!("http://wpad.{d}/wpad.dat")),
     );
@@ -72,13 +81,52 @@ pub(super) fn candidates(timeout: Duration) -> Vec<String> {
 mod tests {
     use super::*;
     #[test]
+    fn dhcp_precedes_candidates_from_the_host_domain() {
+        let dhcp = "DHCP4.OPTION[1]:wpad = http://lease.example/wpad.dat";
+        let leased = "http://lease.example/wpad.dat";
+        assert_eq!(candidates(None, dhcp), [leased]);
+        let all = candidates(Some("machine.office.corp.example.com"), dhcp);
+        assert_eq!(all[0], leased);
+        assert_eq!(all[1], "http://wpad.office.corp.example.com/wpad.dat");
+    }
+
+    #[cfg(feature = "public-suffix")]
+    #[test]
     fn the_search_stays_inside_the_organisation() {
         assert_eq!(
             domains("pc.eng.corp.example.com."),
             ["eng.corp.example.com", "corp.example.com", "example.com"]
         );
         assert_eq!(domains("pc.example.CO.uk"), ["example.co.uk"]);
-        for none in ["pc.com", "pc", "", "pc.co.uk"] {
+        // `ca.us` and `k12.ca.us` are suffixes a second-level label list
+        // misses; `*.kawasaki.jp` is a wildcard rule, `city.kawasaki.jp`
+        // its exception.
+        assert_eq!(domains("pc.foo.k12.ca.us"), ["foo.k12.ca.us"]);
+        assert_eq!(
+            domains("pc.city.kawasaki.jp"),
+            ["city.kawasaki.jp", "kawasaki.jp"]
+        );
+        for none in [
+            "pc.com",
+            "pc",
+            "",
+            "pc.co.uk",
+            "pc.k12.ca.us",
+            "pc.ca.us",
+            "pc.foo.kawasaki.jp",
+            "pc..example.com",
+        ] {
+            assert!(domains(none).is_empty(), "{none}");
+        }
+    }
+    #[cfg(not(feature = "public-suffix"))]
+    #[test]
+    fn without_the_list_only_three_labels_or_more() {
+        assert_eq!(
+            domains("pc.eng.corp.example.com"),
+            ["eng.corp.example.com", "corp.example.com"]
+        );
+        for none in ["pc.example.com", "pc.co.uk", "pc.ca.us", "pc"] {
             assert!(domains(none).is_empty(), "{none}");
         }
     }

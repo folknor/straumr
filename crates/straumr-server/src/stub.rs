@@ -180,6 +180,10 @@ impl Reply {
         let plan = match conn.respond_head_dated(&response, Some(&date), &mut out) {
             Ok(plan) => plan,
             Err(_) => {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStubFailed {
+                    kind: io::ErrorKind::Other,
+                });
+                out.clear();
                 response = crate::invalid_response();
                 conn.respond_head_dated(&response, Some(&date), &mut out)
                     .map_err(io::Error::other)?
@@ -233,11 +237,29 @@ struct Counts {
     first_unmatched_method: Option<crate::Method>,
 }
 
+/// The number of complete calls retained by the stub by default.
+pub const DEFAULT_RETAINED_CALLS: usize = 64;
+
+struct RetainedCalls<'a>(std::sync::MutexGuard<'a, Vec<Call>>);
+
+impl std::ops::Deref for RetainedCalls<'_> {
+    type Target = [Call];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+struct CallLog {
+    limit: usize,
+    calls: Mutex<Vec<Call>>,
+}
+
 pub struct Stub {
     pub addr: SocketAddr,
     stop: mpsc::Sender<()>,
     worker: Option<thread::JoinHandle<io::Result<()>>>,
-    calls: Arc<Mutex<Vec<Call>>>,
+    calls: Arc<CallLog>,
     counts: Arc<Mutex<Counts>>,
 }
 impl Stub {
@@ -247,11 +269,24 @@ impl Stub {
 
     /// Starts a stub with caller-supplied clocks and request limits.
     pub fn start_with_config(rules: Vec<Rule>, config: Config) -> io::Result<Self> {
+        Self::start_with_retention(rules, config, DEFAULT_RETAINED_CALLS)
+    }
+
+    /// Retain up to `limit` complete calls in the order they finish for inspection.
+    /// Rule matching and verification continue after the retention limit.
+    pub fn start_with_retention(
+        rules: Vec<Rule>,
+        config: Config,
+        limit: usize,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
         let (stop, stopped) = mpsc::channel();
-        let calls = Arc::new(Mutex::new(vec![]));
+        let calls = Arc::new(CallLog {
+            limit,
+            calls: Mutex::new(Vec::new()),
+        });
         let log = std::sync::Arc::<_>::clone(&calls);
         let counts = Arc::new(Mutex::new(Counts {
             remaining: rules.iter().map(|r| r.times).collect(),
@@ -273,7 +308,7 @@ impl Stub {
                             i += 1;
                         }
                     }
-                    if workers.len() < config.max_connections {
+                    if workers.len() < config.admission.max_connections {
                         match listener.accept() {
                             Ok((stream, _)) => {
                                 let (rules, log, tracker) = (&rules, &log, &tracker);
@@ -300,7 +335,10 @@ impl Stub {
                         }
                     }
                     if !matches!(
-                        stopped.recv_timeout(Duration::from_millis(5)),
+                        stopped.recv_timeout(
+                            Duration::from_millis(config.admission.accept_poll_interval.get(),)
+                                .min(crate::clock::MAX_OS_TIMEOUT)
+                        ),
                         Err(mpsc::RecvTimeoutError::Timeout)
                     ) {
                         break;
@@ -323,9 +361,9 @@ impl Stub {
     pub fn url(&self) -> String {
         format!("http://{}", self.addr)
     }
-    /// Inspect complete requests in the order they were recorded.
-    pub fn calls(&self) -> std::sync::MutexGuard<'_, Vec<Call>> {
-        self.calls.lock().unwrap()
+    /// Inspect the first complete requests, up to the configured retention limit.
+    pub fn calls(&self) -> impl std::ops::Deref<Target = [Call]> + '_ {
+        RetainedCalls(self.calls.calls.lock().unwrap())
     }
     pub fn verified(&self) -> bool {
         let counts = self.counts.lock().unwrap();
@@ -369,11 +407,13 @@ fn serve_call(
     mut stream: TcpStream,
     config: Config,
     rules: &[Rule],
-    log: &Mutex<Vec<Call>>,
+    log: &CallLog,
     counts: &Mutex<Counts>,
 ) -> io::Result<()> {
     stream.set_nonblocking(false)?;
-    stream.set_nodelay(true)?;
+    config
+        .tcp
+        .apply(&socket2::SockRef::from(&stream), config.write_timeout)?;
     stream.set_write_timeout(Some(config.write_timeout))?;
     let mut conn = ServerConn::with_limits(config.limits);
     conn.set_keep_alive(false);
@@ -418,13 +458,13 @@ fn collect_call(
     conn: &mut ServerConn,
     config: Config,
     rules: &[Rule],
-    log: &Mutex<Vec<Call>>,
+    log: &CallLog,
     pending: &mut Incomplete<'_>,
 ) -> io::Result<()> {
     let counts = pending.counts;
     let mut head = None;
     let mut body = Vec::new();
-    let mut deadline = Deadline::new((config.clock)(), config.head_timeout);
+    let mut deadline = Deadline::new((config.clock)(), config.head_timeouts.head);
     loop {
         match conn.poll() {
             Ok(ServerEvent::Request(request)) => {
@@ -463,9 +503,15 @@ fn collect_call(
                     head: head.ok_or_else(|| io::Error::other("request ended before its head"))?,
                     body,
                 };
-                log.lock()
-                    .map_err(|_| io::Error::other("stub log lock poisoned"))?
-                    .push(call.clone());
+                {
+                    let mut calls = log
+                        .calls
+                        .lock()
+                        .map_err(|_| io::Error::other("stub log lock poisoned"))?;
+                    if calls.len() < log.limit {
+                        calls.push(call.clone());
+                    }
+                }
                 let chosen = rules.iter().enumerate().find(|(i, rule)| {
                     if counts.lock().unwrap().remaining[*i] == 0 || !(rule.matches)(&call) {
                         return false;

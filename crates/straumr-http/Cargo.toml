@@ -9,28 +9,29 @@ repository.workspace = true
 
 [features]
 high-level-client = ["dep:async-channel", "dep:futures-util", "dep:bytes", "dep:async-compression", "dep:mzstd", "dep:http", "dep:url", "dep:serde", "dep:serde_json", "dep:serde_urlencoded", "dep:base64", "dep:getrandom"]
-default = ["high-level-client", "webpki-roots", "public-suffix"]
+default = ["blocking", "high-level-client", "webpki-roots", "public-suffix"]
 public-suffix = ["straumr-tls/public-suffix"]
 webpki-roots = ["straumr-tls/webpki-roots"]
 native-roots = ["straumr-tls/native-roots"]
 system-trust = ["straumr-tls/system-trust"]
-tokio = ["dep:tokio", "dep:tokio-util", "straumr-tls/tokio"]
+blocking = ["dep:async-io", "dep:async-net", "dep:blocking", "dep:socket2"]
+tokio = ["dep:socket2", "dep:tokio", "dep:tokio-util", "straumr-tls/tokio"]
 
 [dependencies]
 straumr-diagnostics.workspace = true
-straumr-tls = { workspace = true, features = ["client", "futures-io"] }
+straumr-tls = { workspace = true, features = ["futures-io"] }
 straumr-http-core = { workspace = true, features = ["client"] }
-async-io.workspace = true
+async-io = { workspace = true, optional = true }
 async-lock.workspace = true
-async-net.workspace = true
+async-net = { workspace = true, optional = true }
 async-channel = { workspace = true, optional = true }
-blocking.workspace = true
+blocking = { workspace = true, optional = true }
 futures-lite.workspace = true
 futures-util = { workspace = true, optional = true, features = ["std", "io"] }
 bytes = { workspace = true, optional = true }
 async-compression = { workspace = true, optional = true, features = ["futures-io", "gzip", "brotli"] }
 mzstd = { workspace = true, optional = true, features = ["std", "decompression"] }
-socket2.workspace = true
+socket2 = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["rt", "time", "net", "io-util"] }
 tokio-util = { workspace = true, optional = true, features = ["compat"] }
 http = { workspace = true, optional = true }
@@ -45,13 +46,12 @@ getrandom = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["macros"] }
 async-channel.workspace = true
 straumr-test-support.workspace = true
-straumr-tls = { workspace = true, features = ["client", "server", "webpki-roots", "public-suffix"] }
-httparse.workspace = true
+straumr-tls = { workspace = true, features = ["webpki-roots", "public-suffix"] }
 proptest = { workspace = true, features = ["std"] }
 
 [[example]]
 name = "straumr-fetch"
-required-features = ["high-level-client"]
+required-features = ["blocking", "high-level-client"]
 
 [[example]]
 name = "pooled_client"

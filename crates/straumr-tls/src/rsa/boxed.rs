@@ -95,10 +95,6 @@ pub struct BoxedRsaPrivateKey {
     /// `u64`) because 64-bit atomics do not exist on the 32-bit bare-metal
     /// targets this crate builds for.
     blind_counter: AtomicU32,
-    /// Per-instance blinding salt (see the struct docs): random on any target
-    /// with an OS CSPRNG, all-zero on bare-metal `no_std`. Re-drawn on
-    /// `Clone`.
-    blind_salt: [u8; 16],
     /// The cached blinding pair of the two-prime CRT path (see
     /// [`super::blinding`]); empty on construction and on `Clone`.
     blind_cache: BlindingCache,
@@ -121,9 +117,8 @@ impl Clone for BoxedRsaPrivateKey {
             crt: self.crt.clone(),
             blinding_seed: self.blinding_seed,
             blind_counter: AtomicU32::new(self.blind_counter.load(Ordering::Relaxed)),
-            // Fresh salt: a clone must not replay the original's blinders.
-            blind_salt: crate::rsa::blinding::instance_salt(),
-            // Likewise an empty blinding cache.
+            // An empty blinding cache: the clone's blinders diverge from
+            // the original's through each operation's salt.
             blind_cache: BlindingCache::new(self.mont.limbs()),
         }
     }
@@ -162,7 +157,6 @@ impl Drop for BoxedRsaPrivateKey {
             phi.zeroize();
         }
         crate::zeroize::Zeroize::zeroize(&mut self.blinding_seed);
-        crate::zeroize::Zeroize::zeroize(&mut self.blind_salt);
     }
 }
 
@@ -664,8 +658,12 @@ fn raw_private_full_width(
 /// op returns zero: a value that cannot be a valid signature or a
 /// well-padded plaintext, so every caller fails closed instead of emitting
 /// something an attacker could use to factor `n`.
-fn raw_private_blinded_boxed(key: &BoxedRsaPrivateKey, c: &BoxedUint) -> BoxedUint {
-    raw_private_checked_boxed(key, c).unwrap_or_else(|| BoxedUint::zero(1))
+pub(super) fn raw_private_blinded_boxed(
+    key: &BoxedRsaPrivateKey,
+    c: &BoxedUint,
+    salt: &[u8; 16],
+) -> BoxedUint {
+    raw_private_checked_boxed(key, c, salt).unwrap_or_else(|| BoxedUint::zero(1))
 }
 
 /// [`raw_private_blinded_boxed`] with the double fault-check failure
@@ -674,26 +672,29 @@ fn raw_private_blinded_boxed(key: &BoxedRsaPrivateKey, c: &BoxedUint) -> BoxedUi
 /// own); the public [`BoxedRsaPrivateKey::raw_private`] has no padding to
 /// fail, and `0` is the legitimate image of `c = 0`, so it needs the
 /// distinction.
-fn raw_private_checked_boxed(key: &BoxedRsaPrivateKey, c: &BoxedUint) -> Option<BoxedUint> {
+fn raw_private_checked_boxed(
+    key: &BoxedRsaPrivateKey,
+    c: &BoxedUint,
+    salt: &[u8; 16],
+) -> Option<BoxedUint> {
     let mont = &key.mont;
     // One counter bump per private operation. `Relaxed` is enough: the value
     // only has to differ between operations, it orders nothing else.
     let nonce = key.blind_counter.fetch_add(1, Ordering::Relaxed);
-    let salt = crate::rsa::blinding::per_op_salt(&key.blind_salt);
     let Some(crt) = key.crt.as_deref() else {
-        return Some(raw_private_full_width(key, nonce, &salt, c));
+        return Some(raw_private_full_width(key, nonce, salt, c));
     };
 
     // Two-prime keys take the cached-blinding path unless another thread
     // holds the cache; multi-prime keys always the stateless one.
     let cached = if crt.others.is_empty() {
-        raw_private_crt_cached(key, crt, nonce, &salt, c)
+        raw_private_crt_cached(key, crt, nonce, salt, c)
     } else {
         None
     };
     let m = match cached {
         Some(m) => m,
-        None => raw_private_crt_blinded(key, crt, nonce, &salt, c),
+        None => raw_private_crt_blinded(key, crt, nonce, salt, c),
     };
     // `c` is public in every caller (a ciphertext or an EMSA-encoded
     // digest), so the variable-time `lt` shortcut leaks nothing.
@@ -705,7 +706,7 @@ fn raw_private_checked_boxed(key: &BoxedRsaPrivateKey, c: &BoxedUint) -> Option<
     if mont.pow_public(&m, &key.e).ct_eq(&c_mod_n).declassify() {
         return Some(m);
     }
-    let mut m2 = raw_private_full_width(key, nonce, &salt, c);
+    let mut m2 = raw_private_full_width(key, nonce, salt, c);
     if mont.pow_public(&m2, &key.e).ct_eq(&c_mod_n).declassify() {
         return Some(m2);
     }
@@ -713,20 +714,13 @@ fn raw_private_checked_boxed(key: &BoxedRsaPrivateKey, c: &BoxedUint) -> Option<
     None
 }
 
-/// Lower bound for `BoxedRsaPublicKey` parsing entry points. Anything smaller
-/// is rejected as an unsigned-floor sanity check; per-protocol policy (e.g.
-/// 2048-bit minimum for TLS signatures) is enforced separately by callers.
-/// Set to 1024 to (a) keep `decrypt_pkcs1v15` safe from the
-/// `k < 11` indexing-panic class, and (b) refuse the obviously-broken
-/// modulus sizes an attacker might inject via a malicious SPKI.
-pub(crate) const MIN_RSA_BITS: usize = 1024;
-
 /// Smallest modulus [`BoxedRsaPrivateKey::generate`] /
 /// [`try_generate`](BoxedRsaPrivateKey::try_generate) produce and
-/// [`from_crt_components`](BoxedRsaPrivateKey::from_crt_components) accepts.
+/// [`from_crt_components`](BoxedRsaPrivateKey::from_crt_components) accepts:
+/// [`RsaPolicy::LEGACY`]'s floor, so every generated key reads back under it.
 ///
 /// Far below anything secure - a 256-bit modulus factors in minutes - and
-/// below the parse floor [`MIN_RSA_BITS`]; it exists for interop with
+/// below the default parse floor; it exists for interop with
 /// stacks that still create toy keys (PHP's `openssl_pkey_new` allows 384
 /// bits, OpenSSL's `genrsa` historically 512). 256 is the smallest size at
 /// which everything the key is built from still holds with margin: both
@@ -736,46 +730,37 @@ pub(crate) const MIN_RSA_BITS: usize = 1024;
 /// `k ≥ 32` octets leaves room for PKCS#1 v1.5 encryption padding
 /// (`k ≥ 11`), and the "`e` below `n`" invariant the public-exponent check
 /// enforces is still satisfiable (keygen requires `e < 2^(bits − 1) ≤ n`).
-pub(crate) const MIN_RSA_KEYGEN_BITS: usize = 256;
+#[cfg(test)]
+const MIN_RSA_KEYGEN_BITS: usize = RsaPolicy::LEGACY.min_bits;
 
-/// Smallest modulus the `*_insecure` constructors and parsers
-/// ([`BoxedRsaPublicKey::try_new_insecure`],
-/// `BoxedRsaPublicKey::from_spki_der_insecure`,
-/// `BoxedRsaPrivateKey::from_pkcs1_der_insecure`, ...) accept, in bits.
-///
-/// The same 256-bit floor as [`BoxedRsaPrivateKey::generate`], so every key
-/// this crate can generate can also be re-imported. Keys this small are
-/// breakable - a 512-bit modulus factors in hours on commodity hardware -
-/// and exist only for interop with legacy stacks and test suites (PHP's
-/// ext/openssl tests use 512-bit keys). The default constructors and parsers
-/// keep their 1024-bit floor.
-pub const MIN_RSA_INSECURE_BITS: usize = MIN_RSA_KEYGEN_BITS;
+use super::RsaPolicy;
 
-/// Upper bound to prevent CPU-exhaustion on parsing huge SPKI moduli.
-/// `BoxedMontModulus::new` costs O(log(limbs)) Montgomery squarings for the
-/// R² precomp, and every subsequent `mont_mul` is O(limbs²). 16384 bits is
-/// well above any legitimate use.
-pub(crate) const MAX_RSA_BITS: usize = 16384;
-
-use super::MAX_RSA_EXPONENT_BITS;
+/// Checks the modulus size against `policy`.
+fn check_modulus_size(n: &BoxedUint, policy: &RsaPolicy) -> Result<(), Error> {
+    if (policy.min_bits..=policy.max_bits).contains(&n.bit_len()) {
+        Ok(())
+    } else {
+        Err(Error::InvalidLength)
+    }
+}
 
 /// Validates that `(n, e)` form a well-formed RSA public exponent. RFC 8017
 /// §3.1 requires `e` coprime to `λ(n)`; without the prime factors we can only
 /// enforce the structural shape: `n` odd (hence non-zero), `e ≥ 3`, `e` odd,
-/// `e < n`, and `e < 2^MAX_RSA_EXPONENT_BITS`. These rule out the degenerate
-/// values (`0`, `1`, even, oversized) that a malicious SPKI / certificate
-/// could otherwise smuggle through and break downstream sign / verify /
-/// encrypt math or turn verification into a DoS lever. The `n` odd check is
-/// load-bearing: an even (or zero) modulus reaches `BoxedMontModulus::new`,
-/// which asserts an odd modulus and would otherwise panic on
-/// attacker-controlled input.
-fn validate_public_exponent(n: &BoxedUint, e: &BoxedUint) -> Result<(), Error> {
+/// `e < n`, and `e` within `policy.max_exponent_bits`. These rule out the
+/// degenerate values (`0`, `1`, even, oversized) that a malicious SPKI /
+/// certificate could otherwise smuggle through and break downstream sign /
+/// verify / encrypt math or turn verification into a DoS lever. The `n` odd
+/// check is load-bearing: an even (or zero) modulus reaches
+/// `BoxedMontModulus::new`, which asserts an odd modulus and would otherwise
+/// panic on attacker-controlled input.
+fn validate_public_exponent(n: &BoxedUint, e: &BoxedUint, policy: &RsaPolicy) -> Result<(), Error> {
     // A zero modulus is even, so the odd check also rejects `n = 0`.
     if !n.is_odd() {
         return Err(Error::InvalidKey);
     }
     let three = BoxedUint::from_u64(3);
-    if e.lt(&three) || !e.is_odd() || !e.lt(n) || e.bit_len() > MAX_RSA_EXPONENT_BITS {
+    if e.lt(&three) || !e.is_odd() || !e.lt(n) || e.bit_len() > policy.max_exponent_bits {
         return Err(Error::InvalidKey);
     }
     Ok(())
@@ -892,17 +877,9 @@ fn validate_crt_consistency(
 fn keygen_exponent_ok(bits: usize, e: &BoxedUint) -> bool {
     e.is_odd()
         && !e.lt(&BoxedUint::from_u64(3))
-        && e.bit_len() <= MAX_RSA_EXPONENT_BITS
+        && e.bit_len() <= RsaPolicy::DEFAULT.max_exponent_bits
         && e.bit_len() < bits
 }
-
-/// Upper bound on the number of primes of a multi-prime key accepted by the
-/// parsers (`u` in RFC 8017 §3.2, counting `p` and `q`). The RFC sets no
-/// limit; in practice multi-prime keys have three or four primes (each
-/// must stay large enough that ECM cannot find it), and OpenSSL refuses to
-/// generate more than five. The cap keeps a hostile blob from making a
-/// parse build an unbounded number of Montgomery contexts.
-pub(crate) const MAX_RSA_PRIMES: usize = 8;
 
 #[cfg(test)]
 /// Left-pads a raw-primitive `input` to the modulus width `k` and checks it
@@ -944,34 +921,24 @@ impl BoxedRsaPublicKey {
     }
 
     #[cfg(test)]
-    /// Builds a public key from modulus `n` and exponent `e`, rejecting
-    /// modulus sizes outside `[MIN_RSA_BITS, MAX_RSA_BITS]` and exponents
-    /// that fail the public-exponent shape check (i.e. `e < 3`, `e` even,
-    /// or `e ≥ n`). Used by the attacker-controlled parse paths
-    /// (SPKI / certificates).
+    /// [`try_new_with_policy`](Self::try_new_with_policy) under
+    /// [`RsaPolicy::DEFAULT`].
     pub fn try_new(n: BoxedUint, e: BoxedUint) -> Result<Self, Error> {
-        Self::try_new_with_floor(n, e, MIN_RSA_BITS)
+        Self::try_new_with_policy(n, e, &RsaPolicy::DEFAULT)
     }
 
     #[cfg(test)]
-    /// **Insecure.** [`try_new`](Self::try_new) with the modulus floor
-    /// lowered from 1024 to [`MIN_RSA_INSECURE_BITS`] (256) bits, for
-    /// interop with legacy / test keys such as 512-bit ones. Every other
-    /// check (exponent shape, the 16384-bit cap) still applies.
-    ///
-    /// A modulus this small can be factored by anyone who cares to; never
-    /// use such a key to protect anything.
-    pub fn try_new_insecure(n: BoxedUint, e: BoxedUint) -> Result<Self, Error> {
-        Self::try_new_with_floor(n, e, MIN_RSA_INSECURE_BITS)
-    }
-
-    #[cfg(test)]
-    fn try_new_with_floor(n: BoxedUint, e: BoxedUint, min_bits: usize) -> Result<Self, Error> {
-        let bits = n.bit_len();
-        if !(min_bits..=MAX_RSA_BITS).contains(&bits) {
-            return Err(Error::InvalidLength);
-        }
-        validate_public_exponent(&n, &e)?;
+    /// Builds a public key from modulus `n` and exponent `e`, rejecting a
+    /// modulus size outside `policy` ([`Error::InvalidLength`]) and an
+    /// exponent that fails the public-exponent shape check (`e < 3`, `e`
+    /// even, `e ≥ n`, or wider than `policy` allows: [`Error::InvalidKey`]).
+    pub fn try_new_with_policy(
+        n: BoxedUint,
+        e: BoxedUint,
+        policy: &RsaPolicy,
+    ) -> Result<Self, Error> {
+        check_modulus_size(&n, policy)?;
+        validate_public_exponent(&n, &e, policy)?;
         Ok(Self::new(n, e))
     }
 
@@ -1151,7 +1118,6 @@ impl BoxedRsaPrivateKey {
             crt: None,
             blinding_seed,
             blind_counter: AtomicU32::new(0),
-            blind_salt: crate::rsa::blinding::instance_salt(),
             blind_cache: BlindingCache::new(k.div_ceil(8)),
         }
     }
@@ -1232,7 +1198,6 @@ impl BoxedRsaPrivateKey {
             crt,
             blinding_seed,
             blind_counter: AtomicU32::new(0),
-            blind_salt: crate::rsa::blinding::instance_salt(),
             blind_cache: BlindingCache::new(k.div_ceil(8)),
         }
     }
@@ -1284,10 +1249,8 @@ impl BoxedRsaPrivateKey {
         dq: BoxedUint,
         qinv: BoxedUint,
     ) -> Result<Self, Error> {
-        if !(MIN_RSA_KEYGEN_BITS..=MAX_RSA_BITS).contains(&n.bit_len()) {
-            return Err(Error::InvalidLength);
-        }
-        validate_public_exponent(&n, &e)?;
+        check_modulus_size(&n, &RsaPolicy::LEGACY)?;
+        validate_public_exponent(&n, &e, &RsaPolicy::LEGACY)?;
         validate_private_exponent(&n, &d)?;
         validate_private_components(&n, &[&p, &q])?;
         validate_crt_consistency(&e, &d, &[&p, &q])?;
@@ -1384,7 +1347,7 @@ impl BoxedRsaPrivateKey {
         rng: &mut R,
         rounds: usize,
     ) -> Result<Self, Error> {
-        if !(MIN_RSA_KEYGEN_BITS..=MAX_RSA_BITS).contains(&bits) {
+        if !(MIN_RSA_KEYGEN_BITS..=RsaPolicy::LEGACY.max_bits).contains(&bits) {
             return Err(Error::InvalidLength);
         }
         if !keygen_exponent_ok(bits, &e) {
@@ -1471,6 +1434,15 @@ impl BoxedRsaPrivateKey {
         &self.d
     }
 
+    /// `[n, e, d, p, q]` of a two-prime key (`p`, `q` zero when the key has
+    /// none), or `None` for a multi-prime key: what the fixed-width
+    /// [`RsaPrivateKey`](super::RsaPrivateKey) view over this key exposes.
+    pub(super) fn two_prime_parts(&self) -> Option<[&BoxedUint; 5]> {
+        self.other_primes
+            .is_empty()
+            .then_some([&self.n, &self.e, &self.d, &self.p, &self.q])
+    }
+
     /// The prime factors `(p, q)`, or `None` for a key built with
     /// [`from_components`](Self::from_components) (which carries none).
     pub fn primes(&self) -> Option<(&BoxedUint, &BoxedUint)> {
@@ -1531,14 +1503,35 @@ impl BoxedRsaPrivateKey {
         // `buf` held the input, which can be secret (a raw "private
         // encryption" of a message); `c` wipes itself on drop.
         crate::zeroize::Zeroize::zeroize(&mut buf[..]);
-        let m = raw_private_checked_boxed(self, &c).ok_or(Error::InvalidKey)?;
+        let salt = crate::rsa::blinding::ambient_salt();
+        let m = raw_private_checked_boxed(self, &c, &salt).ok_or(Error::InvalidKey)?;
         Ok(m.to_be_bytes(self.k))
     }
 
-    /// Signs `msg` with PKCS#1 v1.5, hashing with `D`.
+    /// Signs `msg` with PKCS#1 v1.5, hashing with `D`. The private
+    /// operation's blinding salt comes from the OS, or is zero where there
+    /// is none; [`sign_pkcs1v15_with_rng`](Self::sign_pkcs1v15_with_rng)
+    /// takes it from the caller's source instead.
     pub fn sign_pkcs1v15<D: Pkcs1Digest>(&self, msg: &[u8]) -> Result<Vec<u8>, Error> {
         let mut out = vec![0u8; self.k];
-        emsa::sign_pkcs1v15::<D, _>(self, msg, &mut out)?;
+        let salt = crate::rsa::blinding::ambient_salt();
+        emsa::sign_pkcs1v15::<D, _>(self, msg, &salt, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`sign_pkcs1v15`](Self::sign_pkcs1v15) with the blinding salt drawn
+    /// from `rng`. The signature is the same; a failing source is
+    /// [`Error::Entropy`].
+    pub fn sign_pkcs1v15_with_rng<D: Pkcs1Digest, R: RngCore>(
+        &self,
+        msg: &[u8],
+        rng: &mut R,
+    ) -> Result<Vec<u8>, Error> {
+        let mut out = vec![0u8; self.k];
+        let mut salt = crate::rsa::blinding::salt_from(rng).map_err(Error::Entropy)?;
+        let signed = emsa::sign_pkcs1v15::<D, _>(self, msg, &salt, &mut out);
+        crate::zeroize::Zeroize::zeroize(&mut salt);
+        signed?;
         Ok(out)
     }
 
@@ -1660,9 +1653,9 @@ impl RawPrivate for BoxedRsaPrivateKey {
     fn modulus_bits(&self) -> usize {
         self.n.bit_len()
     }
-    fn raw_private_in_place(&self, buf: &mut [u8]) {
+    fn raw_private_in_place(&self, buf: &mut [u8], salt: &[u8; 16]) {
         let c_uint = BoxedUint::from_be_bytes(buf);
-        let mut out = raw_private_blinded_boxed(self, &c_uint).to_be_bytes(self.k);
+        let mut out = raw_private_blinded_boxed(self, &c_uint, salt).to_be_bytes(self.k);
         buf.copy_from_slice(&out);
         // `out` is the raw private-op result (decrypted EM / signature
         // representative): wipe the temporary before its Vec is freed.
@@ -1672,30 +1665,26 @@ impl RawPrivate for BoxedRsaPrivateKey {
 
 /// PKCS#1 DER for runtime-sized keys.
 impl BoxedRsaPublicKey {
-    /// Parses a PKCS#1 `RSAPublicKey` DER structure (`SEQUENCE { n, e }`).
+    /// Parses a PKCS#1 `RSAPublicKey` DER structure (`SEQUENCE { n, e }`)
+    /// under [`RsaPolicy::DEFAULT`].
     pub fn from_pkcs1_der(der: &[u8]) -> Result<Self, crate::der::Error> {
-        Self::from_pkcs1_der_with_floor(der, MIN_RSA_BITS)
+        Self::from_pkcs1_der_with_policy(der, &RsaPolicy::DEFAULT)
     }
 
-    /// **Insecure.** [`from_pkcs1_der`](Self::from_pkcs1_der) accepting
-    /// moduli down to [`MIN_RSA_INSECURE_BITS`] (256) bits instead of 1024
-    /// - see [`try_new_insecure`](Self::try_new_insecure).
-    pub fn from_pkcs1_der_insecure(der: &[u8]) -> Result<Self, crate::der::Error> {
-        Self::from_pkcs1_der_with_floor(der, MIN_RSA_INSECURE_BITS)
-    }
-
-    fn from_pkcs1_der_with_floor(der: &[u8], min_bits: usize) -> Result<Self, crate::der::Error> {
+    /// [`from_pkcs1_der`](Self::from_pkcs1_der) under `policy`
+    /// ([`RsaPolicy::LEGACY`] reads keys down to 256 bits).
+    pub fn from_pkcs1_der_with_policy(
+        der: &[u8],
+        policy: &RsaPolicy,
+    ) -> Result<Self, crate::der::Error> {
         let mut reader = crate::der::Reader::new(der);
         let mut seq = reader.read_sequence()?;
         let n = BoxedUint::from_be_bytes(seq.read_unsigned_integer_bytes()?);
         let e = BoxedUint::from_be_bytes(seq.read_unsigned_integer_bytes()?);
         seq.finish()?;
         reader.finish()?;
-        let bits = n.bit_len();
-        if !(min_bits..=MAX_RSA_BITS).contains(&bits) {
-            return Err(crate::der::Error::Malformed);
-        }
-        validate_public_exponent(&n, &e).map_err(|_| crate::der::Error::Malformed)?;
+        check_modulus_size(&n, policy).map_err(|_| crate::der::Error::Malformed)?;
+        validate_public_exponent(&n, &e, policy).map_err(|_| crate::der::Error::Malformed)?;
         Ok(BoxedRsaPublicKey::new(n, e))
     }
 
@@ -1720,7 +1709,7 @@ impl BoxedRsaPublicKey {
     /// OpenSSL-style PEM files.
     pub fn to_spki_der(&self) -> Vec<u8> {
         use crate::der::{encode_bit_string, encode_null, encode_sequence, oid_tlv};
-        let algid = encode_sequence(&[oid_tlv(&RSA_ENCRYPTION_OID), encode_null()].concat());
+        let algid = encode_sequence(&[oid_tlv(RSA_ENCRYPTION_OID), encode_null()].concat());
         encode_sequence(&[algid, encode_bit_string(&self.to_pkcs1_der())].concat())
     }
 
@@ -1740,18 +1729,14 @@ impl BoxedRsaPublicKey {
     /// applied to the X.509 SPKI parser), and the inner BIT STRING decodes
     /// as a valid PKCS#1 `RSAPublicKey`.
     pub fn from_spki_der(der: &[u8]) -> Result<Self, crate::der::Error> {
-        Self::from_spki_der_with_floor(der, MIN_RSA_BITS)
+        Self::from_spki_der_with_policy(der, &RsaPolicy::DEFAULT)
     }
 
-    #[cfg(test)]
-    /// **Insecure.** [`from_spki_der`](Self::from_spki_der) accepting
-    /// moduli down to [`MIN_RSA_INSECURE_BITS`] (256) bits instead of 1024
-    /// - see [`try_new_insecure`](Self::try_new_insecure).
-    pub fn from_spki_der_insecure(der: &[u8]) -> Result<Self, crate::der::Error> {
-        Self::from_spki_der_with_floor(der, MIN_RSA_INSECURE_BITS)
-    }
-
-    fn from_spki_der_with_floor(der: &[u8], min_bits: usize) -> Result<Self, crate::der::Error> {
+    /// [`from_spki_der`](Self::from_spki_der) under `policy`.
+    pub fn from_spki_der_with_policy(
+        der: &[u8],
+        policy: &RsaPolicy,
+    ) -> Result<Self, crate::der::Error> {
         let mut reader = crate::der::Reader::new(der);
         let mut outer = reader.read_sequence()?;
         let mut algid = outer.read_sequence()?;
@@ -1764,7 +1749,7 @@ impl BoxedRsaPublicKey {
         let key_bits = outer.read_bit_string()?;
         outer.finish()?;
         reader.finish()?;
-        Self::from_pkcs1_der_with_floor(key_bits, min_bits)
+        Self::from_pkcs1_der_with_policy(key_bits, policy)
     }
 
     #[cfg(test)]
@@ -1777,10 +1762,12 @@ impl BoxedRsaPublicKey {
     }
 
     #[cfg(test)]
-    /// **Insecure.** [`from_spki_pem`](Self::from_spki_pem) accepting
-    /// moduli down to [`MIN_RSA_INSECURE_BITS`] (256) bits instead of 1024.
-    pub fn from_spki_pem_insecure(pem: &str) -> Result<Self, crate::der::Error> {
-        Self::from_spki_der_insecure(&crate::der::pem_decode(pem, "PUBLIC KEY")?)
+    /// [`from_spki_pem`](Self::from_spki_pem) under `policy`.
+    pub fn from_spki_pem_with_policy(
+        pem: &str,
+        policy: &RsaPolicy,
+    ) -> Result<Self, crate::der::Error> {
+        Self::from_spki_der_with_policy(&crate::der::pem_decode(pem, "PUBLIC KEY")?, policy)
     }
 }
 
@@ -1800,12 +1787,13 @@ impl BoxedRsaPrivateKey {
     /// Both RFC 8017 A.1.2 forms are accepted: `version = 0` (two-prime, no
     /// `otherPrimeInfos`) and `version = 1` (multi-prime, with a non-empty
     /// `otherPrimeInfos SEQUENCE OF { prime, exponent, coefficient }`, at
-    /// most eight primes in total). A version that does not
-    /// match the presence of `otherPrimeInfos`, or any other version, is
+    /// most [`RsaPolicy::max_primes`] primes in total). A version that does
+    /// not match the presence of `otherPrimeInfos`, or any other version, is
     /// rejected.
     ///
-    /// Rejects moduli outside `[MIN_RSA_BITS, MAX_RSA_BITS]`, degenerate
-    /// public exponents (`e < 3`, even, `≥ n`, or `≥ 2^256`), a private
+    /// Under [`RsaPolicy::DEFAULT`], rejects moduli outside 1024..=16384
+    /// bits, degenerate public exponents (`e < 3`, even, `≥ n`, or
+    /// `≥ 2^256`), a private
     /// exponent outside `[1, n)`, primes `≤ 1` or even, repeated primes,
     /// a product of primes `≠ n`, and a `d` that does not invert `e` in
     /// every prime field (`e·dP ≢ 1 mod p−1`, `e·dQ ≢ 1 mod q−1`, and
@@ -1814,19 +1802,16 @@ impl BoxedRsaPrivateKey {
     /// or primes whose bit lengths cannot multiply out to `n`'s are rejected
     /// up front, before any bignum arithmetic runs on them.
     pub fn from_pkcs1_der(der: &[u8]) -> Result<Self, crate::der::Error> {
-        Self::from_pkcs1_der_with_floor(der, MIN_RSA_BITS)
+        Self::from_pkcs1_der_with_policy(der, &RsaPolicy::DEFAULT)
     }
 
-    /// **Insecure.** [`from_pkcs1_der`](Self::from_pkcs1_der) accepting
-    /// moduli down to [`MIN_RSA_INSECURE_BITS`] (256) bits instead of 1024,
-    /// for legacy / test keys (e.g. 512-bit). Every consistency check still
-    /// runs. A key this small offers no security.
-    #[cfg(test)]
-    pub fn from_pkcs1_der_insecure(der: &[u8]) -> Result<Self, crate::der::Error> {
-        Self::from_pkcs1_der_with_floor(der, MIN_RSA_INSECURE_BITS)
-    }
-
-    fn from_pkcs1_der_with_floor(der: &[u8], min_bits: usize) -> Result<Self, crate::der::Error> {
+    /// [`from_pkcs1_der`](Self::from_pkcs1_der) under `policy`. Every
+    /// consistency check runs whatever the policy; only the size, exponent
+    /// and prime-count bounds move.
+    pub fn from_pkcs1_der_with_policy(
+        der: &[u8],
+        policy: &RsaPolicy,
+    ) -> Result<Self, crate::der::Error> {
         let mut reader = crate::der::Reader::new(der);
         let mut seq = reader.read_sequence()?;
         // RFC 8017 A.1.2: `version` is 0 for the two-prime structure, 1 for
@@ -1867,7 +1852,7 @@ impl BoxedRsaPrivateKey {
         if multi {
             let mut infos = seq.read_sequence()?;
             while !infos.is_empty() {
-                if other_primes.len() + 2 >= MAX_RSA_PRIMES {
+                if other_primes.len() + 2 >= policy.max_primes {
                     return Err(crate::der::Error::Malformed);
                 }
                 let mut info = infos.read_sequence()?;
@@ -1883,11 +1868,8 @@ impl BoxedRsaPrivateKey {
         }
         seq.finish()?;
         reader.finish()?;
-        let bits = n.bit_len();
-        if !(min_bits..=MAX_RSA_BITS).contains(&bits) {
-            return Err(crate::der::Error::Malformed);
-        }
-        validate_public_exponent(&n, &e).map_err(|_| crate::der::Error::Malformed)?;
+        check_modulus_size(&n, policy).map_err(|_| crate::der::Error::Malformed)?;
+        validate_public_exponent(&n, &e, policy).map_err(|_| crate::der::Error::Malformed)?;
         validate_private_exponent(&n, &d).map_err(|_| crate::der::Error::Malformed)?;
         {
             let mut all: Vec<&BoxedUint> = alloc::vec![&p, &q];
@@ -1913,14 +1895,15 @@ impl BoxedRsaPrivateKey {
         )?))
     }
 
-    #[cfg(test)]
-    /// **Insecure.** [`from_pkcs1_pem`](Self::from_pkcs1_pem) accepting
-    /// moduli down to [`MIN_RSA_INSECURE_BITS`] (256) bits instead of 1024.
-    pub fn from_pkcs1_pem_insecure(pem: &str) -> Result<Self, crate::der::Error> {
-        Self::from_pkcs1_der_insecure(&crate::zeroize::Zeroizing::new(crate::der::pem_decode(
-            pem,
-            "RSA PRIVATE KEY",
-        )?))
+    /// [`from_pkcs1_pem`](Self::from_pkcs1_pem) under `policy`.
+    pub fn from_pkcs1_pem_with_policy(
+        pem: &str,
+        policy: &RsaPolicy,
+    ) -> Result<Self, crate::der::Error> {
+        Self::from_pkcs1_der_with_policy(
+            &crate::zeroize::Zeroizing::new(crate::der::pem_decode(pem, "RSA PRIVATE KEY")?),
+            policy,
+        )
     }
 
     /// Encodes the key as a PKCS#1 `RSAPrivateKey` DER structure with the CRT
@@ -2029,7 +2012,7 @@ impl BoxedRsaPrivateKey {
     pub fn to_pkcs8_der(&self) -> Vec<u8> {
         use super::encoding::{into_plain, secret_concat, secret_tlv};
         use crate::der::{encode_integer, encode_null, encode_sequence, oid_tlv, tag};
-        let algid = encode_sequence(&[oid_tlv(&RSA_ENCRYPTION_OID), encode_null()].concat());
+        let algid = encode_sequence(&[oid_tlv(RSA_ENCRYPTION_OID), encode_null()].concat());
         let pkcs1 = crate::zeroize::Zeroizing::new(self.to_pkcs1_der());
         let key = secret_tlv(tag::OCTET_STRING, &pkcs1);
         let body = secret_concat(&[&encode_integer(&[0]), &algid, &key]);
@@ -2056,18 +2039,14 @@ impl BoxedRsaPrivateKey {
     /// at the outer SEQUENCE - its first field is an `AlgorithmIdentifier`,
     /// not the version INTEGER.
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, crate::der::Error> {
-        Self::from_pkcs8_der_with_floor(der, MIN_RSA_BITS)
+        Self::from_pkcs8_der_with_policy(der, &RsaPolicy::DEFAULT)
     }
 
-    #[cfg(test)]
-    /// **Insecure.** [`from_pkcs8_der`](Self::from_pkcs8_der) accepting
-    /// moduli down to [`MIN_RSA_INSECURE_BITS`] (256) bits instead of 1024
-    /// - see [`from_pkcs1_der_insecure`](Self::from_pkcs1_der_insecure).
-    pub fn from_pkcs8_der_insecure(der: &[u8]) -> Result<Self, crate::der::Error> {
-        Self::from_pkcs8_der_with_floor(der, MIN_RSA_INSECURE_BITS)
-    }
-
-    fn from_pkcs8_der_with_floor(der: &[u8], min_bits: usize) -> Result<Self, crate::der::Error> {
+    /// [`from_pkcs8_der`](Self::from_pkcs8_der) under `policy`.
+    pub fn from_pkcs8_der_with_policy(
+        der: &[u8],
+        policy: &RsaPolicy,
+    ) -> Result<Self, crate::der::Error> {
         let mut reader = crate::der::Reader::new(der);
         let mut outer = reader.read_sequence()?;
         let version = outer.read_integer_bytes()?;
@@ -2089,7 +2068,7 @@ impl BoxedRsaPrivateKey {
         // by anything mainstream for RSA). Reject trailing junk strictly.
         outer.finish()?;
         reader.finish()?;
-        Self::from_pkcs1_der_with_floor(inner, min_bits)
+        Self::from_pkcs1_der_with_policy(inner, policy)
     }
 
     /// Parses a PKCS#8 PEM document (`-----BEGIN PRIVATE KEY-----`,
@@ -2103,14 +2082,15 @@ impl BoxedRsaPrivateKey {
         )?))
     }
 
-    #[cfg(test)]
-    /// **Insecure.** [`from_pkcs8_pem`](Self::from_pkcs8_pem) accepting
-    /// moduli down to [`MIN_RSA_INSECURE_BITS`] (256) bits instead of 1024.
-    pub fn from_pkcs8_pem_insecure(pem: &str) -> Result<Self, crate::der::Error> {
-        Self::from_pkcs8_der_insecure(&crate::zeroize::Zeroizing::new(crate::der::pem_decode(
-            pem,
-            "PRIVATE KEY",
-        )?))
+    /// [`from_pkcs8_pem`](Self::from_pkcs8_pem) under `policy`.
+    pub fn from_pkcs8_pem_with_policy(
+        pem: &str,
+        policy: &RsaPolicy,
+    ) -> Result<Self, crate::der::Error> {
+        Self::from_pkcs8_der_with_policy(
+            &crate::zeroize::Zeroizing::new(crate::der::pem_decode(pem, "PRIVATE KEY")?),
+            policy,
+        )
     }
 
     /// Encrypts the PKCS#8 encoding under PBES2 (RFC 5958 §3 + RFC 8018
@@ -2509,7 +2489,7 @@ mod tests {
         assert!(key.crt.is_some());
         let c = BoxedUint::from_u64(0x1234_5678);
         assert!(
-            raw_private_blinded_boxed(&key, &c).is_zero(),
+            raw_private_blinded_boxed(&key, &c, &[0; 16]).is_zero(),
             "an unverifiable private-op result must not be released"
         );
         // A signature from such a key is the all-zero representative, which
@@ -2729,7 +2709,7 @@ mod tests {
     fn rsa_public_key_from_spki_rejects_missing_null_params() {
         use crate::der::{encode_bit_string, encode_sequence, oid_tlv};
         // AlgorithmIdentifier with the OID but no NULL after it.
-        let algid = encode_sequence(&oid_tlv(&RSA_ENCRYPTION_OID));
+        let algid = encode_sequence(&oid_tlv(RSA_ENCRYPTION_OID));
         // The BIT STRING content must still be valid PKCS#1 to ensure we're
         // failing on the algid check, not on a later parse step - but the
         // algid check happens first, so even garbage here is fine.
@@ -2759,7 +2739,7 @@ mod tests {
             encode_integer, encode_null, encode_octet_string, encode_sequence, oid_tlv,
         };
         let sk = gen_small_key(b"rsa-pkcs8-v1");
-        let algid = encode_sequence(&[oid_tlv(&RSA_ENCRYPTION_OID), encode_null()].concat());
+        let algid = encode_sequence(&[oid_tlv(RSA_ENCRYPTION_OID), encode_null()].concat());
         let der = encode_sequence(
             &[
                 encode_integer(&[1]), // version = 1, not 0
@@ -2818,7 +2798,7 @@ mod tests {
         use crate::der::{encode_integer, encode_octet_string, encode_sequence, oid_tlv};
         let sk = gen_small_key(b"rsa-pkcs8-no-null");
         // AlgorithmIdentifier with no parameters at all.
-        let algid = encode_sequence(&oid_tlv(&RSA_ENCRYPTION_OID));
+        let algid = encode_sequence(&oid_tlv(RSA_ENCRYPTION_OID));
         let der = encode_sequence(
             &[
                 encode_integer(&[0]),
@@ -2965,7 +2945,7 @@ mod tests {
             build(&be(&sk.p), &be(&sk.q), &huge),
         ] {
             assert!(matches!(
-                BoxedRsaPrivateKey::from_pkcs1_der_insecure(&der),
+                BoxedRsaPrivateKey::from_pkcs1_der_with_policy(&der, &RsaPolicy::LEGACY),
                 Err(crate::der::Error::Malformed)
             ));
         }
@@ -3122,7 +3102,8 @@ mod tests {
     }
 
     /// Draws three 384-bit primes from a seeded DRBG (a 1152-bit modulus,
-    /// above `MIN_RSA_BITS` so the DER parsers accept it) and derives `d`.
+    /// above the default parse floor so the DER parsers accept it) and
+    /// derives `d`.
     fn three_prime_components(seed: &[u8]) -> ThreePrime {
         let mut rng = HmacDrbg::<Sha256>::new(seed, b"three-prime", &[]);
         let e = BoxedUint::from_u64(65537);
@@ -3224,14 +3205,14 @@ mod tests {
         for &v in &[2u64, 0x1234_5678_9abc_def0, u64::MAX] {
             let x = BoxedUint::from_u64(v);
             assert_eq!(
-                raw_private_blinded_boxed(&key, &x),
+                raw_private_blinded_boxed(&key, &x, &[0; 16]),
                 key.mont.pow(&x, &c.d),
                 "c = {v:#x}"
             );
         }
         let big = c.n.sub(&BoxedUint::from_u64(12345));
         assert_eq!(
-            raw_private_blinded_boxed(&key, &big),
+            raw_private_blinded_boxed(&key, &big, &[0; 16]),
             key.mont.pow(&big, &c.d)
         );
 
@@ -3406,7 +3387,10 @@ mod tests {
         let salt = [0u8; 16];
         let faulty = raw_private_crt_blinded(&key, key.crt.as_deref().unwrap(), 0, &salt, &x);
         assert_ne!(faulty, key.mont.pow(&x, &c.d));
-        assert_eq!(raw_private_blinded_boxed(&key, &x), key.mont.pow(&x, &c.d));
+        assert_eq!(
+            raw_private_blinded_boxed(&key, &x, &[0; 16]),
+            key.mont.pow(&x, &c.d)
+        );
     }
 
     // ---- raw private / public primitive, any-size keygen, from_crt_components ----
@@ -3481,7 +3465,7 @@ mod tests {
         assert_eq!(a.private_exponent(), b.private_exponent());
 
         let mut r = HmacDrbg::<Sha256>::new(b"rsa-try-keygen-bad", b"nonce", &[]);
-        for bits in [0usize, 2, 255, MAX_RSA_BITS + 1] {
+        for bits in [0usize, 2, 255, RsaPolicy::DEFAULT.max_bits + 1] {
             assert_eq!(
                 BoxedRsaPrivateKey::try_generate(bits, e.clone(), &mut r, 0).err(),
                 Some(Error::InvalidLength),
@@ -3742,8 +3726,9 @@ stHJrkevmapsUcI1zWxYKH/5C4VKRT7+Tk4P1cVTH8GmOuJQdXAMP6sCAwEAAQ==
 -----END PUBLIC KEY-----
 ";
 
-    /// The default parsers keep the 1024-bit floor; the `*_insecure` ones
-    /// load the 512-bit OpenSSL key, and it interoperates: OpenSSL's
+    /// The default parsers keep the 1024-bit floor; under
+    /// [`RsaPolicy::LEGACY`] they load the 512-bit OpenSSL key, and it
+    /// interoperates: OpenSSL's
     /// `dgst -sha256 -sign` signature over `"hello"` verifies, and our
     /// (deterministic) PKCS#1 v1.5 signature is byte-identical to it.
     #[test]
@@ -3768,9 +3753,10 @@ stHJrkevmapsUcI1zWxYKH/5C4VKRT7+Tk4P1cVTH8GmOuJQdXAMP6sCAwEAAQ==
             Some(DerError::Malformed)
         );
 
-        let sk8 = BoxedRsaPrivateKey::from_pkcs8_pem_insecure(RSA512_PKCS8).unwrap();
-        let sk1 = BoxedRsaPrivateKey::from_pkcs1_pem_insecure(RSA512_PKCS1).unwrap();
-        let pk = BoxedRsaPublicKey::from_spki_pem_insecure(RSA512_SPKI).unwrap();
+        let legacy = &RsaPolicy::LEGACY;
+        let sk8 = BoxedRsaPrivateKey::from_pkcs8_pem_with_policy(RSA512_PKCS8, legacy).unwrap();
+        let sk1 = BoxedRsaPrivateKey::from_pkcs1_pem_with_policy(RSA512_PKCS1, legacy).unwrap();
+        let pk = BoxedRsaPublicKey::from_spki_pem_with_policy(RSA512_SPKI, legacy).unwrap();
         assert_eq!(pk.modulus().bit_len(), 512);
         assert!(bool::from(sk8.modulus().ct_eq(pk.modulus())));
         assert!(bool::from(sk1.modulus().ct_eq(pk.modulus())));
@@ -3785,31 +3771,71 @@ stHJrkevmapsUcI1zWxYKH/5C4VKRT7+Tk4P1cVTH8GmOuJQdXAMP6sCAwEAAQ==
         // The DER entry points and the raw-component constructor agree.
         let spki_der = pk.to_spki_der();
         assert!(BoxedRsaPublicKey::from_spki_der(&spki_der).is_err());
-        let pk2 = BoxedRsaPublicKey::from_spki_der_insecure(&spki_der).unwrap();
+        let pk2 = BoxedRsaPublicKey::from_spki_der_with_policy(&spki_der, legacy).unwrap();
         assert!(BoxedRsaPublicKey::from_pkcs1_der(&pk.to_pkcs1_der()).is_err());
-        BoxedRsaPublicKey::from_pkcs1_der_insecure(&pk.to_pkcs1_der()).unwrap();
+        BoxedRsaPublicKey::from_pkcs1_der_with_policy(&pk.to_pkcs1_der(), legacy).unwrap();
         assert!(BoxedRsaPrivateKey::from_pkcs8_der(&sk8.to_pkcs8_der()).is_err());
-        BoxedRsaPrivateKey::from_pkcs8_der_insecure(&sk8.to_pkcs8_der()).unwrap();
+        BoxedRsaPrivateKey::from_pkcs8_der_with_policy(&sk8.to_pkcs8_der(), legacy).unwrap();
         assert!(BoxedRsaPrivateKey::from_pkcs1_der(&sk8.to_pkcs1_der()).is_err());
-        BoxedRsaPrivateKey::from_pkcs1_der_insecure(&sk8.to_pkcs1_der()).unwrap();
+        BoxedRsaPrivateKey::from_pkcs1_der_with_policy(&sk8.to_pkcs1_der(), legacy).unwrap();
         assert_eq!(
             BoxedRsaPublicKey::try_new(pk2.modulus().clone(), pk2.exponent().clone()).err(),
             Some(Error::InvalidLength)
         );
-        BoxedRsaPublicKey::try_new_insecure(pk2.modulus().clone(), pk2.exponent().clone()).unwrap();
+        BoxedRsaPublicKey::try_new_with_policy(
+            pk2.modulus().clone(),
+            pk2.exponent().clone(),
+            legacy,
+        )
+        .unwrap();
     }
 
-    /// The insecure floor is 256 bits (the keygen floor): a generated
-    /// 256-bit key round-trips through the insecure parsers, anything
+    /// The policy bounds move together and nothing else: a 3-prime key
+    /// parses under the default but not under `max_primes = 2`, and an
+    /// exponent cap below 17 bits refuses `e = 65537`.
+    #[test]
+    fn policy_bounds_primes_and_exponent() {
+        let tp = three_prime_components(b"policy-bounds");
+        let der = BoxedRsaPrivateKey::from_components_with_other_primes(
+            tp.n.clone(),
+            tp.e.clone(),
+            tp.d.clone(),
+            tp.p.clone(),
+            tp.q.clone(),
+            alloc::vec![tp.r.clone()],
+        )
+        .to_pkcs1_der();
+        BoxedRsaPrivateKey::from_pkcs1_der(&der).unwrap();
+        let two = RsaPolicy {
+            max_primes: 2,
+            ..RsaPolicy::DEFAULT
+        };
+        assert!(BoxedRsaPrivateKey::from_pkcs1_der_with_policy(&der, &two).is_err());
+        let pk = rsa_test_key_a().to_boxed().public_key();
+        let narrow = RsaPolicy {
+            max_exponent_bits: 16,
+            ..RsaPolicy::DEFAULT
+        };
+        assert!(
+            BoxedRsaPublicKey::from_pkcs1_der_with_policy(&pk.to_pkcs1_der(), &narrow).is_err()
+        );
+        BoxedRsaPublicKey::from_pkcs1_der(&pk.to_pkcs1_der()).unwrap();
+    }
+
+    /// The legacy floor is 256 bits (the keygen floor): a generated
+    /// 256-bit key round-trips under [`RsaPolicy::LEGACY`], anything
     /// shorter is refused, and the other public-key checks still apply.
     #[test]
-    fn insecure_floor_is_256_bits() {
+    fn legacy_floor_is_256_bits() {
+        let legacy = &RsaPolicy::LEGACY;
         let mut rng = HmacDrbg::<Sha256>::new(b"insecure-floor", b"nonce", &[]);
         let sk = BoxedRsaPrivateKey::generate(256, BoxedUint::from_u64(65537), &mut rng, 12);
-        let back = BoxedRsaPrivateKey::from_pkcs1_der_insecure(&sk.to_pkcs1_der()).unwrap();
+        let back =
+            BoxedRsaPrivateKey::from_pkcs1_der_with_policy(&sk.to_pkcs1_der(), legacy).unwrap();
         assert!(bool::from(back.modulus().ct_eq(sk.modulus())));
-        BoxedRsaPublicKey::from_spki_der_insecure(&sk.public_key().to_spki_der()).unwrap();
-        assert_eq!(MIN_RSA_INSECURE_BITS, 256);
+        BoxedRsaPublicKey::from_spki_der_with_policy(&sk.public_key().to_spki_der(), legacy)
+            .unwrap();
+        assert_eq!(RsaPolicy::LEGACY.min_bits, MIN_RSA_KEYGEN_BITS);
 
         // A 255-bit odd modulus is below the floor.
         let mut nb = [0u8; 32];
@@ -3818,13 +3844,18 @@ stHJrkevmapsUcI1zWxYKH/5C4VKRT7+Tk4P1cVTH8GmOuJQdXAMP6sCAwEAAQ==
         let n = BoxedUint::from_be_bytes(&nb);
         assert_eq!(n.bit_len(), 255);
         assert_eq!(
-            BoxedRsaPublicKey::try_new_insecure(n, BoxedUint::from_u64(65537)).err(),
+            BoxedRsaPublicKey::try_new_with_policy(n, BoxedUint::from_u64(65537), legacy).err(),
             Some(Error::InvalidLength)
         );
         // An even exponent is still refused.
         let pk = sk.public_key();
         assert_eq!(
-            BoxedRsaPublicKey::try_new_insecure(pk.modulus().clone(), BoxedUint::from_u64(4)).err(),
+            BoxedRsaPublicKey::try_new_with_policy(
+                pk.modulus().clone(),
+                BoxedUint::from_u64(4),
+                legacy
+            )
+            .err(),
             Some(Error::InvalidKey)
         );
     }

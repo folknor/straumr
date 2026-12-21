@@ -6,7 +6,6 @@ use std::{
     io::{self, ErrorKind, Read, Write},
     net::{Shutdown, TcpStream},
     sync::Arc,
-    thread,
     time::{Duration, Instant},
 };
 use straumr_tls::{TlsStream, tls::Connection};
@@ -30,18 +29,13 @@ impl Wire {
         timeout: fn(&TcpStream, Option<Duration>) -> io::Result<()>,
         mut op: impl FnMut(&TcpStream) -> io::Result<T>,
     ) -> io::Result<T> {
-        loop {
-            let left = self.end.left((self.clock)())?;
-            timeout(&self.socket, Some(left.min(LONG)))?;
-            match op(&self.socket) {
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                // Socket timers may fire early. Only the deadline decides.
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    thread::sleep(left.min(Duration::from_millis(1)));
-                }
-                result => return result,
-            }
-        }
+        crate::clock::socket_attempt(
+            || self.end.left((self.clock)()),
+            |budget| {
+                timeout(&self.socket, Some(budget))?;
+                Ok(op(&self.socket))
+            },
+        )
     }
 }
 
@@ -53,7 +47,9 @@ impl Read for Wire {
                 *left -= 1;
                 #[cfg(unix)]
                 let received = blocking::endpoint::recv_now(&*self.socket, buf);
-                #[cfg(not(unix))]
+                #[cfg(windows)]
+                let received = blocking::endpoint::recv_now(&self.socket, buf);
+                #[cfg(not(any(unix, windows)))]
                 let received = (&*self.socket).read(buf);
                 received?
             }
@@ -71,12 +67,12 @@ impl Read for Wire {
 impl Write for Wire {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         // The TLS stream cannot resume half a record, so even a probe waits.
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         if self.probe.is_some() {
             self.socket.set_nonblocking(false)?;
         }
         let result = self.bounded(TcpStream::set_write_timeout, |mut s| s.write(buf));
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         if self.probe.is_some() {
             self.socket.set_nonblocking(true)?;
         }
@@ -172,7 +168,7 @@ impl Stream {
     /// close_notify counts like a FIN does on plain TCP.
     pub(crate) fn probe(&mut self, budget: Duration, discarded: &Cell<bool>) -> io::Result<()> {
         self.start(budget);
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         self.socket.set_nonblocking(true)?;
         self.tls.get_mut().probe = Some(crate::PROBE_READS);
         let mut buf = [0; crate::DISCARD_BLOCK];
@@ -188,7 +184,7 @@ impl Stream {
             }
         };
         self.tls.get_mut().probe = None;
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         self.socket.set_nonblocking(false)?;
         result
     }
@@ -199,14 +195,18 @@ impl Stream {
     /// records that have arrived hold none. A record cut short stays where
     /// it is until the rest comes.
     #[cfg(feature = "web")]
-    pub(crate) fn try_read(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
-        self.start(self.read);
-        #[cfg(not(unix))]
+    pub(crate) fn try_read(
+        &mut self,
+        buf: &mut [u8],
+        write_budget: Duration,
+    ) -> io::Result<Option<usize>> {
+        self.start(write_budget);
+        #[cfg(not(any(unix, windows)))]
         self.socket.set_nonblocking(true)?;
         self.tls.get_mut().probe = Some(crate::PROBE_READS);
         let result = self.tls.read(buf);
         self.tls.get_mut().probe = None;
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         self.socket.set_nonblocking(false)?;
         match result {
             Ok(n) => Ok(Some(n)),

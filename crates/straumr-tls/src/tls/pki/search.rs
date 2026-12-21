@@ -11,6 +11,8 @@ use alloc::vec::Vec;
 use straumr_diagnostics::{CertificateRejection, Event, report};
 
 struct Candidate {
+    /// Position in the peer's chain, for diagnostics.
+    index: usize,
     cert: Certificate,
     key: AnyPublicKey,
     subject: Vec<u8>,
@@ -94,7 +96,8 @@ impl Work {
 }
 
 impl Search<'_> {
-    fn candidate(&self, der: &[u8], leaf: bool) -> Result<Candidate, Error> {
+    fn candidate(&self, der: &[u8], index: usize) -> Result<Candidate, Error> {
+        let leaf = index == 0;
         let bad = |_| Error::BadCertificate;
         let (cert, key) = Certificate::decode_checked(der.to_vec()).map_err(bad)?;
         // Some installed trust anchors have serial zero. Peer certificates
@@ -126,6 +129,7 @@ impl Search<'_> {
             }
         }
         Ok(Candidate {
+            index,
             subject: cert.subject_der().map_err(bad)?.to_vec(),
             issuer: cert.issuer_der().map_err(bad)?.to_vec(),
             cert,
@@ -136,7 +140,7 @@ impl Search<'_> {
     pub fn verify(&self, chain: &[Vec<u8>]) -> Result<VerifiedChain, Error> {
         super::check_chain_size(chain)?;
         let leaf = &chain[0];
-        let mut candidates = alloc::vec![self.candidate(leaf, true).inspect_err(|error| {
+        let mut candidates = alloc::vec![self.candidate(leaf, 0).inspect_err(|error| {
             report!(Event::TlsCertificateRejected {
                 index: 0,
                 cause: rejection(error)
@@ -147,7 +151,7 @@ impl Search<'_> {
             if candidates.iter().any(|c| c.cert.to_der() == der) {
                 continue;
             }
-            match self.candidate(der, false) {
+            match self.candidate(der, index) {
                 Ok(c) => candidates.push(c),
                 Err(e) => {
                     report!(Event::TlsCertificateRejected {
@@ -217,7 +221,14 @@ impl Search<'_> {
             }
             match self.close(pool, path, anchor, work) {
                 Err(Error::PathLimit) => return Err(Error::PathLimit),
-                Err(e) => remember(&mut failure, e),
+                Err(e) => {
+                    report!(Event::TlsPathRejected {
+                        index: child.index,
+                        anchor: true,
+                        cause: rejection(&e),
+                    });
+                    remember(&mut failure, e);
+                }
                 ok => return ok,
             }
         }
@@ -232,7 +243,7 @@ impl Search<'_> {
             if work.expansions > work.budget.expansions {
                 return Err(Error::PathLimit);
             }
-            let result = (|| {
+            let step = (|| {
                 work.signature(idx, &child.cert, &issuer.key, self.policy)?;
                 check_revocation(
                     &child.cert,
@@ -242,12 +253,27 @@ impl Search<'_> {
                     self.time,
                     self.policy,
                     work,
-                )?;
-                path.push(i);
-                let r = self.walk(pool, rejected, path, work);
-                path.pop();
-                r
+                )
             })();
+            let result = match step {
+                // Failures further up were reported where they happened.
+                Ok(()) => {
+                    path.push(i);
+                    let r = self.walk(pool, rejected, path, work);
+                    path.pop();
+                    r
+                }
+                Err(e) => {
+                    if e != Error::PathLimit {
+                        report!(Event::TlsPathRejected {
+                            index: child.index,
+                            anchor: false,
+                            cause: rejection(&e),
+                        });
+                    }
+                    Err(e)
+                }
+            };
             match result {
                 Err(Error::PathLimit) => return Err(Error::PathLimit),
                 Err(e) => remember(&mut failure, e),

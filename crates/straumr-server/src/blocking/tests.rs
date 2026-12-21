@@ -8,8 +8,24 @@ fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
+struct TestClock(std::sync::Mutex<Instant>);
+
+impl TestClock {
+    fn new(now: Instant) -> Self {
+        Self(std::sync::Mutex::new(now))
+    }
+
+    fn get(&self) -> Instant {
+        *self.0.lock().unwrap()
+    }
+
+    fn set(&self, now: Instant) {
+        *self.0.lock().unwrap() = now;
+    }
+}
+
 struct Script<'a> {
-    now: &'a Cell<Instant>,
+    now: &'a TestClock,
     input: &'a [u8],
     output: Vec<u8>,
     delay: [Duration; 3],
@@ -21,7 +37,7 @@ struct Script<'a> {
 }
 
 impl<'a> Script<'a> {
-    fn new(now: &'a Cell<Instant>, input: &'a [u8]) -> Self {
+    fn new(now: &'a TestClock, input: &'a [u8]) -> Self {
         Self {
             now,
             input,
@@ -90,7 +106,7 @@ fn reject(_: &RequestHead<'_>, _: &Context<'_>) -> Answer {
 #[test]
 fn partial_output_and_flush_share_one_deadline() {
     for (size, delay) in [(1, [ms(0), ms(3), ms(0)]), (999, [ms(0), ms(6), ms(5)])] {
-        let now = Cell::new(Instant::now());
+        let now = TestClock::new(Instant::now());
         let mut stream = Script::new(&now, GET);
         stream.write_size = size;
         stream.delay = delay;
@@ -99,7 +115,7 @@ fn partial_output_and_flush_share_one_deadline() {
             ..Config::default()
         };
         let result =
-            Driver::new(config, now.get(), None, &|| now.get()).drive(&mut stream, &reject);
+            Driver::new(config, now.get(), None, Some(&|| now.get())).drive(&mut stream, &reject);
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(!stream.output.is_empty());
         if size == 1 {
@@ -114,16 +130,19 @@ fn partial_output_and_flush_share_one_deadline() {
 fn absolute_head_budget_includes_drips_and_accept_to_dispatch() {
     for elapsed in [0, 10] {
         let start = Instant::now();
-        let now = Cell::new(start + ms(elapsed));
+        let now = TestClock::new(start + ms(elapsed));
         let mut stream = Script::new(&now, GET);
         stream.delay[0] = ms(3);
         stream.read_size = 1;
         let config = Config {
-            head_timeout: ms(10),
+            head_timeouts: crate::HeadTimeouts {
+                head: ms(10),
+                idle: None,
+            },
             linger_timeout: ms(0),
             ..Config::default()
         };
-        Driver::new(config, start, None, &|| now.get())
+        Driver::new(config, start, None, Some(&|| now.get()))
             .drive(&mut stream, &|_, _| -> Answer { panic!() })
             .unwrap();
         if elapsed == 0 {
@@ -139,7 +158,7 @@ fn absolute_head_budget_includes_drips_and_accept_to_dispatch() {
 #[test]
 fn interim_uses_body_budget_and_failed_interim_never_starts_final() {
     for slow in [false, true] {
-        let now = Cell::new(Instant::now());
+        let now = TestClock::new(Instant::now());
         let mut stream = Script::new(&now, EXPECT);
         stream.delay = [ms(5), ms(4), ms(3)];
         if slow {
@@ -150,7 +169,7 @@ fn interim_uses_body_budget_and_failed_interim_never_starts_final() {
             linger_timeout: ms(0),
             ..Config::default()
         };
-        let result = Driver::new(config, now.get(), None, &|| now.get()).drive(
+        let result = Driver::new(config, now.get(), None, Some(&|| now.get())).drive(
             &mut stream,
             &|_, _| -> Answer {
                 Decision::ReadBody(|body, _| {
@@ -177,14 +196,14 @@ fn interim_uses_body_budget_and_failed_interim_never_starts_final() {
 #[test]
 fn outer_expiry_suppresses_completion_or_output() {
     for during_body in [false, true] {
-        let now = Cell::new(Instant::now());
+        let now = TestClock::new(Instant::now());
         let mut stream = Script::new(&now, EXPECT);
         stream.delay[0] = ms(6);
         let config = Config {
             connection_timeout: Some(ms(10)),
             ..Config::default()
         };
-        let result = Driver::new(config, now.get(), None, &|| now.get()).drive(
+        let result = Driver::new(config, now.get(), None, Some(&|| now.get())).drive(
             &mut stream,
             &|_, _| -> Answer {
                 if !during_body {
@@ -208,7 +227,7 @@ fn only_unread_input_lingers_within_both_caps_even_at_zero() {
         (EXPECT, 10, 3, 3),
     ] {
         let input = [head, b"abcdefghijkl"].concat();
-        let now = Cell::new(Instant::now());
+        let now = TestClock::new(Instant::now());
         let mut stream = Script::new(&now, &input);
         stream.read_size = head.len();
         stream.delay[0] = ms(1);
@@ -221,9 +240,9 @@ fn only_unread_input_lingers_within_both_caps_even_at_zero() {
         let mut config = config;
         if time == 3 {
             stream.read_size = 1;
-            config.head_timeout = Duration::from_secs(1);
+            config.head_timeouts.head = Duration::from_secs(1);
         }
-        Driver::new(config, now.get(), None, &|| now.get())
+        Driver::new(config, now.get(), None, Some(&|| now.get()))
             .drive(&mut stream, &reject)
             .unwrap();
         assert!(stream.finished);
@@ -234,10 +253,10 @@ fn only_unread_input_lingers_within_both_caps_even_at_zero() {
 #[test]
 fn independent_collection_cap_and_bare_errors() {
     for input in [EXPECT, b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n1\r\nc\r\n0\r\n\r\n"] {
-        let now=Cell::new(Instant::now());
+        let now=TestClock::new(Instant::now());
         let mut stream=Script::new(&now,input);
         let config=Config {collection_limit:2,..Config::default()};
-        Driver::new(config,now.get(),None,&||now.get()).drive(&mut stream,&|_,_|->Answer {
+        Driver::new(config,now.get(),None,Some(&||now.get())).drive(&mut stream,&|_,_|->Answer {
             Decision::ReadBody(|body,_|{
                 assert!(matches!(body,Err(BodyError::TooLarge)));
                 Ok(Response::new(413))
@@ -246,13 +265,13 @@ fn independent_collection_cap_and_bare_errors() {
         assert!(stream.output.starts_with(b"HTTP/1.1 413 "));
     }
     for input in [&b"GET / HTTP/1.1\r\n\r\n"[..], b"GET /"] {
-        let now = Cell::new(Instant::now());
+        let now = TestClock::new(Instant::now());
         let mut stream = Script::new(&now, input);
         let config = Config {
             head_errors: HeadErrors::Empty,
             ..Config::default()
         };
-        Driver::new(config, now.get(), None, &|| now.get())
+        Driver::new(config, now.get(), None, Some(&|| now.get()))
             .drive(&mut stream, &reject)
             .unwrap();
         if input.ends_with(b"\n") {
@@ -270,22 +289,55 @@ fn empty_policy_closes_on_partial_timeout_and_tiny_heads_still_detect_h2() {
         b"GET /".as_slice(),
         straumr_http_core::H2_PREFACE.as_slice(),
     ] {
-        let now = Cell::new(Instant::now());
+        let now = TestClock::new(Instant::now());
         let mut stream = Script::new(&now, input);
         stream.read_size = 1;
         stream.delay[0] = ms(1);
         let config = Config {
-            head_timeout: if input.len() == 5 { ms(3) } else { ms(100) },
+            head_timeouts: crate::HeadTimeouts {
+                head: if input.len() == 5 { ms(3) } else { ms(100) },
+                idle: None,
+            },
             limits: crate::Limits::new()
-                .with_max_start_line(16)
-                .with_max_header_bytes(2),
+                .try_with_max_start_line(16)
+                .unwrap()
+                .try_with_max_header_bytes(2)
+                .unwrap(),
             head_errors: HeadErrors::Empty,
             ..Config::default()
         };
-        Driver::new(config, now.get(), None, &|| now.get())
+        Driver::new(config, now.get(), None, Some(&|| now.get()))
             .drive(&mut stream, &reject)
             .unwrap();
         assert!(stream.output.is_empty());
         assert_eq!(stream.input.len(), if input.len() == 5 { 2 } else { 0 });
     }
+}
+
+#[cfg(feature = "web")]
+#[test]
+fn standalone_web_adapter_uses_one_connection_deadline() {
+    use crate::web::drive::{Config, Wire};
+    use futures_lite::future::block_on;
+
+    thread_local! {
+        static CLOCK: TestClock = TestClock::new(Instant::now());
+    }
+    fn clock() -> Instant {
+        CLOCK.with(TestClock::get)
+    }
+    CLOCK.with(|clock_state| {
+        let cfg = Config {
+            clock,
+            connection_timeout: Some(ms(10)),
+            ..Config::default()
+        };
+        let mut stream = Script::new(clock_state, GET);
+        stream.delay[0] = ms(6);
+        let mut wire = adapter::Socket::new(stream, &cfg);
+        let request_budget = Deadline::new(clock(), ms(100));
+        assert_eq!(block_on(wire.read(&mut [0], request_budget)).unwrap(), 1);
+        let error = block_on(wire.read(&mut [0], request_budget)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    });
 }

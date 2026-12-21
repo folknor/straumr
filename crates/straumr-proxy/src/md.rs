@@ -218,13 +218,9 @@ pub(crate) fn hmac_md5(key: &[u8], parts: &[&[u8]]) -> [u8; 16] {
 }
 
 #[cfg(test)]
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::hex;
 
     #[test]
     fn rfc_1320_and_1321_vectors() {

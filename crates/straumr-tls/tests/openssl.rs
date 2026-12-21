@@ -1,4 +1,3 @@
-#![cfg(all(feature = "client", feature = "server"))]
 mod support;
 use std::{
     fs,
@@ -229,7 +228,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
                 if case == Case::Resume || case == Case::Legacy {
                     builder = builder.ticket_key([42; 32]);
                 }
-                Connection::server(&builder.build())
+                Connection::server(&builder.build().unwrap())
             } else {
                 if second {
                     builder = builder.resumption_session(stored.take().unwrap());
@@ -238,7 +237,8 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
                     &builder
                         .roots(roots.clone())
                         .server_name("localhost")
-                        .build(),
+                        .build()
+                        .unwrap(),
                 )
             }
             .unwrap();

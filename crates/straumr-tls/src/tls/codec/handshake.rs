@@ -24,7 +24,6 @@ pub(crate) mod hs_type {
     pub(crate) const ENCRYPTED_EXTENSIONS: u8 = 8;
     pub(crate) const CERTIFICATE: u8 = 11;
     /// `server_key_exchange` (RFC 5246 §7.4.3). TLS 1.2 only.
-    #[allow(dead_code)]
     pub(crate) const SERVER_KEY_EXCHANGE: u8 = 12;
     /// `certificate_status` (RFC 6066 §8). TLS 1.2 / DTLS 1.2 only - emitted
     /// by the server immediately after `Certificate` when the client offered
@@ -39,11 +38,9 @@ pub(crate) mod hs_type {
     /// (possibly empty) and `CertificateVerify`.
     pub(crate) const CERTIFICATE_REQUEST: u8 = 13;
     /// `server_hello_done` (RFC 5246 §7.4.5). TLS 1.2 only; body is empty.
-    #[allow(dead_code)]
     pub(crate) const SERVER_HELLO_DONE: u8 = 14;
     pub(crate) const CERTIFICATE_VERIFY: u8 = 15;
     /// `client_key_exchange` (RFC 5246 §7.4.7). TLS 1.2 only.
-    #[allow(dead_code)]
     pub(crate) const CLIENT_KEY_EXCHANGE: u8 = 16;
     pub(crate) const FINISHED: u8 = 20;
     pub(crate) const KEY_UPDATE: u8 = 24;
@@ -57,7 +54,7 @@ pub(crate) mod hs_type {
     /// bytes (matching the BoringSSL / rustls convention; RFC 8879 leaves it
     /// unstated but the wire-bytes interpretation is what peers can both
     /// reproduce).
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     pub(crate) const COMPRESSED_CERTIFICATE: u8 = 25;
 }
 
@@ -105,12 +102,7 @@ pub(crate) fn extensions_fit(extensions: &[RawExtension]) -> bool {
     total <= 0xFFFF
 }
 
-/// Upper bound on the number of extensions accepted in a single handshake
-/// message. Real hellos carry well under 30 even with GREASE + ECH
-/// extensions. The cap keeps the linear duplicate scan below from
-/// being quadratic on attacker-controlled input (~16k minimal extensions
-/// would otherwise force ~10^8 comparisons per ClientHello).
-pub(crate) const MAX_EXTENSIONS: usize = 64;
+use crate::tls::limits::MAX_EXTENSIONS;
 
 pub(crate) fn parse_extensions(bytes: &[u8]) -> Result<Vec<RawExtension>, Error> {
     let mut c = ReadCursor::new(bytes);
@@ -364,7 +356,6 @@ impl NewSessionTicket {
     /// Encodes the full handshake message (type + length + body).
     // Used by the server-side NST emission (lands in a follow-up commit) and
     // by codec tests; keep available.
-    #[allow(dead_code)]
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         put_u8(&mut out, hs_type::NEW_SESSION_TICKET);

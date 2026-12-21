@@ -40,3 +40,6 @@ the Public Suffix List, https://publicsuffix.org/, Mozilla Public License 2.0
 (see LICENSES/PublicSuffixList-MPL-2.0). Copyright the Public Suffix List
 contributors. Rules are converted to lowercase A-labels and sorted. The
 generator, src/tls/pki/public_suffix_list.py, and the matcher are ours.
+Source: https://github.com/publicsuffix/list, file public_suffix_list.dat,
+commit 12c041cdee5e0c1f58bbb79e9b5bb8866d556023, input SHA-256
+4354ae7182c0999108c563b45831db34692a7deb5c1721cff458be0be115eb0e.

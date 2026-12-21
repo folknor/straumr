@@ -15,5 +15,9 @@ client = []
 [dependencies]
 straumr-diagnostics.workspace = true
 
+[dev-dependencies]
+httparse.workspace = true
+proptest = { workspace = true, features = ["std"] }
+
 [lints]
 workspace = true

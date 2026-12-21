@@ -12,7 +12,7 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 straumr-fuzz-engine = { path = "engine" }
-straumr-tls = { path = "../crates/straumr-tls", default-features = false, features = ["client", "server"] }
+straumr-tls = { path = "../crates/straumr-tls", default-features = false }
 straumr-http = { path = "../crates/straumr-http", default-features = false }
 straumr-proxy = { path = "../crates/straumr-proxy", default-features = false }
 

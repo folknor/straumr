@@ -2,7 +2,7 @@
 //! scripts and runs them, so no engine is needed here.
 #![allow(unsafe_code)]
 use super::{
-    SystemSettings,
+    SystemSettings, wide,
     wininet::{self, InternetOptions},
 };
 use crate::{Error, Proxy, Result, Route, Scheme, Target, pac::Pac};
@@ -51,9 +51,6 @@ unsafe fn take(p: *mut u16) -> Option<String> {
         unsafe { GlobalFree(p.cast()) };
     }
     text
-}
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
 }
 
 pub(super) fn read() -> Result<Option<SystemSettings>> {
@@ -109,7 +106,7 @@ static WAITING: Mutex<Waiting> = Mutex::new(Waiting {
     senders: None,
 });
 fn waiting() -> MutexGuard<'static, Waiting> {
-    WAITING.lock().unwrap_or_else(|e| e.into_inner())
+    crate::util::lock(&WAITING)
 }
 /// WinHTTP calls this on a thread of its own with 0 or an error code.
 ///
@@ -132,14 +129,13 @@ unsafe extern "system" fn completed(
     };
     let sender = waiting().senders.as_mut().and_then(|s| s.remove(&id));
     if let Some(sender) = sender {
-        let _ = sender.try_send(code);
+        let _delivered = sender.try_send(code);
     }
 }
 
 /// An asynchronous session. WinHTTP keeps its PAC cache there.
 pub(crate) struct Session {
     handle: Handle,
-    timeout: Duration,
 }
 // SAFETY: WinHTTP allows a session handle to be used from any thread, and by
 // several at once.
@@ -169,11 +165,17 @@ impl Session {
         if unsafe { WinHttpSetTimeouts(handle.0, ms, ms, ms, ms) } == 0 {
             return None;
         }
-        Some(Self { handle, timeout })
+        Some(Self { handle })
     }
     /// With `auto_logon` the script may be fetched with the identity of the
     /// user, and WinHTTP stops caching it.
-    pub fn evaluate(&self, url: Option<&str>, target: &Target, auto_logon: bool) -> Result<Pac> {
+    pub fn evaluate(
+        &self,
+        url: Option<&str>,
+        target: &Target,
+        auto_logon: bool,
+        budget: crate::tuning::Budget,
+    ) -> Result<Pac> {
         let url = url.map(wide);
         let mut options = WINHTTP_AUTOPROXY_OPTIONS {
             dwFlags: WINHTTP_AUTOPROXY_AUTO_DETECT,
@@ -191,9 +193,13 @@ impl Session {
         let failed = |code| match code {
             // Not found, not downloaded, or no network to do either on.
             // 12167 covers a server that answers with 404 as well.
-            12180 | 12167 | 12007 | 12029 | 12030 => Ok(Pac::Unreachable),
+            ERROR_WINHTTP_AUTODETECTION_FAILED
+            | ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT
+            | ERROR_WINHTTP_NAME_NOT_RESOLVED
+            | ERROR_WINHTTP_CANNOT_CONNECT
+            | ERROR_WINHTTP_CONNECTION_ERROR => Ok(Pac::Unreachable),
             ERROR_WINHTTP_TIMEOUT => Err(Error::Pac("WinHTTP evaluation timed out")),
-            12015 => Err(Error::Pac("the script needs a login")),
+            ERROR_WINHTTP_LOGIN_FAILURE => Err(Error::Pac("the script needs a login")),
             _ => Err(Error::Pac("WinHTTP could not run the script")),
         };
         let mut resolver = ptr::null_mut();
@@ -227,7 +233,7 @@ impl Session {
         let code = unsafe { WinHttpGetProxyForUrlEx(resolver.0, asked.as_ptr(), &options, id) };
         const ERROR_IO_PENDING: u32 = 997;
         let answer = match code {
-            0 | ERROR_IO_PENDING => rx.recv_timeout(self.timeout * 2),
+            0 | ERROR_IO_PENDING => rx.recv_timeout(budget.remaining()),
             code => Ok(code),
         };
         if let Some(senders) = waiting().senders.as_mut() {

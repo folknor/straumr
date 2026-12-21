@@ -58,6 +58,8 @@ pub use sync::{BlockingBody, SyncNext};
 mod coding;
 #[cfg(feature = "compression")]
 mod compress;
+#[cfg(feature = "compression")]
+pub use compress::Compression;
 #[cfg(feature = "files")]
 pub mod files;
 pub mod headers;
@@ -69,6 +71,8 @@ pub mod runtime;
 type Reader = Box<dyn AsyncRead + Unpin + Send>;
 type SyncReader = Box<dyn io::Read + Send>;
 type Producer = Box<dyn FnOnce(&mut dyn io::Write) -> io::Result<()> + Send>;
+#[cfg(feature = "compression")]
+type SourceTransform = Box<dyn FnOnce(&Arc<sync::Workers>, &ContextInfo) -> Reader + Send>;
 type Takeover = Box<dyn FnOnce(Upgraded<blocking::Stream>) -> io::Result<()> + Send>;
 type Opening = Box<
     dyn FnOnce(
@@ -89,23 +93,27 @@ pub(crate) enum Source {
     Async(Reader),
     Blocking(SyncReader),
     Push(Producer),
+    #[cfg(feature = "compression")]
+    Transform(SourceTransform),
 }
 impl Source {
-    // Blocking readers on an async driver use the blocking crate's process-wide
-    // pool (BLOCKING_MAX_THREADS, 500 by default). It has its own limit.
-    fn into_async(self) -> Reader {
-        match self {
-            Self::Async(reader) => reader,
-            Self::Blocking(reader) => {
-                Box::new(::blocking::Unblock::with_capacity(2 * drive::BLOCK, reader))
+    fn into_async(self, workers: &Arc<sync::Workers>, info: &ContextInfo) -> Reader {
+        let producer = match self {
+            Self::Async(reader) => return reader,
+            Self::Blocking(mut reader) => {
+                Box::new(move |out: &mut dyn io::Write| io::copy(&mut reader, out).map(|_| ()))
+                    as Producer
             }
-            Self::Push(producer) => sync::pipe(producer),
-        }
+            Self::Push(producer) => producer,
+            #[cfg(feature = "compression")]
+            Self::Transform(transform) => return transform(workers, info),
+        };
+        sync::pipe(producer, workers, info)
     }
-    fn reader(&mut self) -> &mut Reader {
+    fn reader(&mut self, workers: &Arc<sync::Workers>, info: &ContextInfo) -> &mut Reader {
         if !matches!(self, Self::Async(_)) {
             let empty = Self::Async(Box::new(futures_lite::io::empty()));
-            *self = Self::Async(std::mem::replace(self, empty).into_async());
+            *self = Self::Async(std::mem::replace(self, empty).into_async(workers, info));
         }
         match self {
             Self::Async(reader) => reader,
@@ -303,6 +311,8 @@ pub struct Request {
     pub params: Vec<(String, String)>,
     /// This thread may block: it is the connection's own or a worker.
     inline: bool,
+    #[cfg(feature = "tokio")]
+    runtime: Option<tokio::runtime::Handle>,
 }
 impl std::fmt::Debug for Request {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -322,8 +332,17 @@ impl Request {
             info: ContextInfo::default(),
             params: vec![],
             inline: false,
+            #[cfg(feature = "tokio")]
+            runtime: None,
         }
     }
+    /// Supply the executor for async work reached through a synchronous layer.
+    /// The Tokio server sets this for its requests.
+    #[cfg(feature = "tokio")]
+    pub fn set_runtime(&mut self, runtime: tokio::runtime::Handle) {
+        self.runtime = Some(runtime);
+    }
+
     pub fn param(&self, key: &str) -> Option<&str> {
         self.params
             .iter()
@@ -341,6 +360,7 @@ pub struct Reply {
     source: Option<Source>,
     upgrade: Option<Upgrade>,
     error: Option<io::Error>,
+    offload: Option<(Arc<sync::Workers>, ContextInfo)>,
 }
 impl From<Response> for Reply {
     fn from(response: Response) -> Self {
@@ -349,6 +369,7 @@ impl From<Response> for Reply {
             source: None,
             upgrade: None,
             error: None,
+            offload: None,
         }
     }
 }
@@ -562,13 +583,18 @@ impl Reply {
         reply
     }
     pub fn into_reader(self) -> impl AsyncRead + Unpin + Send {
+        static WORKERS: std::sync::LazyLock<Arc<sync::Workers>> =
+            std::sync::LazyLock::new(Arc::default);
         self.source.map_or_else(
             || {
                 Box::new(Cursor::new(
                     self.response.body_bytes().unwrap_or_default().to_vec(),
                 )) as Reader
             },
-            Source::into_async,
+            |source| match self.offload {
+                Some((workers, info)) => source.into_async(&workers, &info),
+                None => source.into_async(&WORKERS, &ContextInfo::default()),
+            },
         )
     }
     #[cfg(feature = "json")]
@@ -662,6 +688,7 @@ impl App {
                 }
             }
         };
+        let info = req.info.clone();
         let mut reply = next.run(req).await;
         let status = failure.load(Ordering::Acquire);
         if status != 0 {
@@ -671,6 +698,13 @@ impl App {
                 reply.error = error;
             }
             reply.response = reply.response.close();
+        }
+        if reply
+            .source
+            .as_ref()
+            .is_some_and(|source| !matches!(source, Source::Async(_)))
+        {
+            reply.offload = Some((std::sync::Arc::<_>::clone(&self.workers), info));
         }
         self.decorate(reply)
     }

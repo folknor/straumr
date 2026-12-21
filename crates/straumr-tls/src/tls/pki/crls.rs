@@ -18,19 +18,25 @@
 //! The checks run at chain-validation time, where the issuer key is known
 //! (`tls::pki::verify::check_revocation`).
 
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::tls::Error;
-use crate::x509::CertificateRevocationList;
+use crate::x509::{CertificateRevocationList, Error};
 
 /// A set of CRLs against which peer certificate chains may be checked.
 ///
 /// Cloning a store is cheap: the CRLs are shared behind a reference count
-/// and copied only when a shared store is added to.
+/// and copied only when a shared store is added to. Lookups by issuer are
+/// indexed. The store is not capped: the configured CRLs come from the
+/// application, and a peer can add at most one stapled CRL to a connection
+/// (one extension of each type per certificate entry, within the 64 KiB an
+/// extension and the 128 KiB a handshake message may hold).
 #[derive(Clone, Default)]
 pub struct CrlStore {
     crls: Arc<Vec<StoredCrl>>,
+    /// Indices into `crls` by issuer `Name` DER, in insertion order.
+    by_issuer: Arc<BTreeMap<Vec<u8>, Vec<usize>>>,
     /// SHA-256 of each CRL's DER, in the same order as `crls`: computed
     /// once at insertion so session-ticket sealing keys can be bound to the
     /// store's contents without rehashing every CRL per handshake.
@@ -46,37 +52,39 @@ struct StoredCrl {
 impl CrlStore {
     /// An empty store.
     pub fn new() -> Self {
-        CrlStore {
-            crls: Arc::new(Vec::new()),
-            digests: Arc::new(Vec::new()),
-        }
+        CrlStore::default()
     }
 
     /// Adds a CRL from its DER encoding. The CRL's signature is **not**
     /// verified at this point - verification happens during chain
     /// validation, where the issuer key is known. Only the wire-format
     /// well-formedness is checked here (single SEQUENCE, parsable issuer,
-    /// internal algid consistency).
+    /// internal algid consistency). A refused CRL reports why, as the
+    /// [`crate::x509::Error`] that refused it.
     pub fn add_der(&mut self, der: Vec<u8>) -> Result<(), Error> {
-        let crl = CertificateRevocationList::from_der(der).map_err(|_| Error::BadCertificate)?;
-        crl.check_signature_algid_consistent()
-            .map_err(|_| Error::BadCertificate)?;
+        let crl = CertificateRevocationList::from_der(der)?;
+        crl.check_signature_algid_consistent()?;
         // Cheap sanity: issuer must parse and entries must decode.
-        crl.issuer().map_err(|_| Error::BadCertificate)?;
-        let issuer_der = crl
-            .issuer_der()
-            .map_err(|_| Error::BadCertificate)?
-            .to_vec();
-        crl.entries().map_err(|_| Error::BadCertificate)?;
+        crl.issuer()?;
+        let issuer_der = crl.issuer_der()?.to_vec();
+        crl.entries()?;
         let d: [u8; 32] = <crate::hash::Sha256 as crate::hash::Digest>::digest(crl.to_der());
-        Arc::make_mut(&mut self.crls).push(StoredCrl { crl, issuer_der });
-        Arc::make_mut(&mut self.digests).push(d);
+        self.push(StoredCrl { crl, issuer_der }, d);
         Ok(())
+    }
+
+    fn push(&mut self, stored: StoredCrl, digest: [u8; 32]) {
+        Arc::make_mut(&mut self.by_issuer)
+            .entry(stored.issuer_der.clone())
+            .or_default()
+            .push(self.crls.len());
+        Arc::make_mut(&mut self.crls).push(stored);
+        Arc::make_mut(&mut self.digests).push(digest);
     }
 
     /// Adds a CRL from its PEM encoding (RFC 7468 `X509 CRL` label).
     pub fn add_pem(&mut self, pem: &str) -> Result<(), Error> {
-        let crl = CertificateRevocationList::from_pem(pem).map_err(|_| Error::BadCertificate)?;
+        let crl = CertificateRevocationList::from_pem(pem)?;
         self.add_der(crl.to_der().to_vec())
     }
 
@@ -95,9 +103,11 @@ impl CrlStore {
         &'a self,
         name_der: &'a [u8],
     ) -> impl Iterator<Item = &'a CertificateRevocationList> + 'a {
-        self.crls
-            .iter()
-            .filter(move |stored| stored.issuer_der.as_slice() == name_der)
+        self.by_issuer
+            .get(name_der)
+            .into_iter()
+            .flatten()
+            .filter_map(|&index| self.crls.get(index))
             .map(|stored| &stored.crl)
     }
 
@@ -123,16 +133,11 @@ impl CrlStore {
         if self.crls.is_empty() {
             return other.clone();
         }
-        let mut crls = Vec::with_capacity(self.crls.len() + other.crls.len());
-        crls.extend(self.crls.iter().cloned());
-        crls.extend(other.crls.iter().cloned());
-        let mut digests = Vec::with_capacity(crls.len());
-        digests.extend(self.digests.iter().copied());
-        digests.extend(other.digests.iter().copied());
-        CrlStore {
-            crls: Arc::new(crls),
-            digests: Arc::new(digests),
+        let mut merged = self.clone();
+        for (stored, digest) in other.crls.iter().zip(other.digests.iter()) {
+            merged.push(stored.clone(), *digest);
         }
+        merged
     }
 }
 

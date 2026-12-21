@@ -4,7 +4,10 @@ use crate::{
     blocking::{Deadline, HeadErrors, Stream, adapter::Socket},
 };
 use futures_lite::future::{block_on, or};
-use std::time::{Duration, Instant, SystemTime};
+use std::{
+    num::NonZeroUsize,
+    time::{Duration, Instant, SystemTime},
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -13,11 +16,20 @@ pub struct Config {
     /// Wall time for the HTTP Date header.
     pub wall_time: fn() -> SystemTime,
     pub limits: Limits,
-    pub idle_timeout: Duration,
-    pub head_timeout: Duration,
+    pub head_timeouts: crate::HeadTimeouts,
+    /// Time to retain connection buffers while waiting for a new request.
+    pub idle_buffer_timeout: Duration,
+    /// Capacity above which each idle connection buffer is released.
+    pub idle_buffer_bytes: usize,
+    /// Total transport budget across requests on blocking drivers.
+    pub connection_timeout: Option<Duration>,
+    /// Maximum time a blocking web read waits before rechecking cancellation.
+    pub read_slice: Duration,
     /// Time waiting for each 16 KiB of decoded upload progress.
     pub upload_timeout: Duration,
     pub upload_total: Option<Duration>,
+    /// Parser events between cooperative yields on the async upload path.
+    pub upload_yield_every: NonZeroUsize,
     /// Absolute budget per bounded output block, including flush.
     pub write_timeout: Duration,
     pub linger_timeout: Duration,
@@ -32,10 +44,17 @@ impl Default for Config {
             clock: Instant::now,
             wall_time: crate::clock::now,
             limits: Limits::new().with_max_body(u64::MAX),
-            idle_timeout: Duration::from_secs(60),
-            head_timeout: Duration::from_secs(30),
+            head_timeouts: crate::HeadTimeouts {
+                head: Duration::from_secs(30),
+                idle: Some(Duration::from_secs(60)),
+            },
+            idle_buffer_timeout: Duration::from_secs(1),
+            idle_buffer_bytes: 0,
+            connection_timeout: None,
+            read_slice: Duration::from_millis(100),
             upload_timeout: crate::clock::DEFAULT_UPLOAD_TIMEOUT,
             upload_total: None,
+            upload_yield_every: NonZeroUsize::new(128).unwrap(),
             write_timeout: crate::clock::DEFAULT_WRITE_TIMEOUT,
             linger_timeout: crate::clock::DEFAULT_LINGER_TIMEOUT,
             linger_bytes: crate::clock::DEFAULT_LINGER_BYTES,
@@ -55,7 +74,7 @@ pub(crate) trait Wire {
     /// Read the first bytes of a head, between requests or before the first.
     /// The wait may be long, so a driver can let go of its thread meanwhile.
     /// `shrink` frees the connection's idle memory. A driver that can wait on
-    /// a timer calls it once the wait passes [`IDLE_SHRINK`], so a keep-alive
+    /// a timer calls it once the wait passes the configured idle buffer timeout, so a keep-alive
     /// peer quick with its next request finds its buffers still there;
     /// otherwise it calls it first.
     async fn idle_read(
@@ -69,8 +88,18 @@ pub(crate) trait Wire {
     }
     async fn write(&mut self, b: &[u8], deadline: Deadline) -> io::Result<()>;
     async fn close(&mut self, unread: bool) -> io::Result<()>;
-    async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> io::Result<usize> {
-        r.reader().read(b).await
+    async fn source(
+        &mut self,
+        r: &mut Source,
+        b: &mut [u8],
+        workers: &Arc<sync::Workers>,
+        info: &ContextInfo,
+    ) -> io::Result<usize> {
+        r.reader(workers, info).read(b).await
+    }
+    #[cfg(feature = "tokio")]
+    fn runtime(&self) -> Option<tokio::runtime::Handle> {
+        None
     }
     /// Run the handler, feeding it the body.
     async fn exchange(
@@ -95,6 +124,8 @@ pub(crate) trait Wire {
     fn inline(&self) -> bool {
         false
     }
+    /// Check the handoff kind before committing a switching response.
+    /// The HTTP engine separately checks the request and response headers.
     fn takes(&self, upgrade: &Upgrade) -> bool {
         matches!(upgrade, Upgrade::State(_))
     }
@@ -119,11 +150,11 @@ pub fn serve_connection<S: Stream>(
     mut info: ContextInfo,
 ) -> io::Result<Option<Upgraded<S>>> {
     info.clock = Some(cfg.clock);
-    let mut wire = Socket(stream, cfg);
+    let mut wire = Socket::new(stream, &cfg);
     Ok(
         block_on(drive(&mut wire, app, cfg, info.clone(), true))?.map(|(leftover, upgrade)| {
             Upgraded {
-                stream: wire.0,
+                stream: wire.stream,
                 leftover,
                 state: upgrade.into_state(),
                 info,
@@ -162,11 +193,6 @@ impl App {
     }
 }
 pub(super) const BLOCK: usize = 16384;
-/// How long a connection waits between requests before it frees its
-/// buffers. Freeing them after every request would allocate them again for
-/// the next one, often on another thread; keeping them for ever would cost
-/// every idle keep-alive connection its buffers.
-pub(super) const IDLE_SHRINK: Duration = Duration::from_secs(1);
 impl Config {
     pub(super) fn budget(&self, duration: Duration) -> Deadline {
         Deadline::new((self.clock)(), duration)
@@ -302,7 +328,7 @@ impl Upload {
                     return Ok(task.await);
                 }
                 events += 1;
-                if events == 128 {
+                if events == cfg.upload_yield_every.get() {
                     futures_lite::future::yield_now().await;
                     events = 0;
                 }
@@ -470,14 +496,19 @@ impl io::Write for Nothing {
         Ok(())
     }
 }
-async fn expect_eof(w: &mut impl Wire, source: &mut Source) -> io::Result<()> {
+async fn expect_eof(
+    w: &mut impl Wire,
+    source: &mut Source,
+    workers: &Arc<sync::Workers>,
+    info: &ContextInfo,
+) -> io::Result<()> {
     if w.inline()
         && let Source::Push(producer) = source
     {
         let producer = std::mem::replace(producer, Box::new(|_| Ok(())));
         return producer(&mut Nothing);
     }
-    if w.source(source, &mut [0]).await? != 0 {
+    if w.source(source, &mut [0], workers, info).await? != 0 {
         return Err(io::Error::other(crate::HttpError::BodyLengthMismatch));
     }
     Ok(())
@@ -493,6 +524,15 @@ struct Out {
     block: Vec<u8>,
 }
 
+fn response_failed(info: &ContextInfo, kind: io::ErrorKind) {
+    straumr_diagnostics::report!(straumr_diagnostics::Event::ServerFailed {
+        id: info.id,
+        listener: info.listener,
+        phase: straumr_diagnostics::ServerPhase::Response,
+        kind,
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn answer(
     w: &mut impl Wire,
@@ -503,6 +543,8 @@ async fn answer(
     old: bool,
     upgrade: bool,
     bufs: &mut Out,
+    info: &ContextInfo,
+    workers: &Arc<sync::Workers>,
 ) -> io::Result<Option<Upgrade>> {
     if old && reply.response.outgoing_body() == crate::OutgoingBody::Chunked {
         reply = Response::new(505).close().into();
@@ -514,13 +556,15 @@ async fn answer(
         || (tunnel && !(upgrade && reply.upgrade.as_ref().is_some_and(|u| w.takes(u))))
         || (reply.response.body_bytes().is_none() != reply.source.is_some())
     {
+        response_failed(info, io::ErrorKind::InvalidInput);
         reply = crate::invalid_response().into();
     }
     // For length zero the head itself completes the download.
     if !head
         && reply.response.outgoing_body() == crate::OutgoingBody::Length(0)
-        && expect_eof(w, reply.source.as_mut().unwrap()).await.is_err()
+        && let Err(error) = expect_eof(w, reply.source.as_mut().unwrap(), workers, info).await
     {
+        response_failed(info, error.kind());
         reply = crate::invalid_response().into();
     }
     let date = crate::clock::date((cfg.wall_time)());
@@ -529,6 +573,7 @@ async fn answer(
     let plan = match c.respond_head_dated(&reply.response, Some(&date), out) {
         Ok(plan) => plan,
         Err(_) => {
+            response_failed(info, io::ErrorKind::Other);
             out.clear();
             reply = crate::invalid_response().into();
             c.respond_head_dated(&reply.response, Some(&date), out)
@@ -572,7 +617,7 @@ async fn answer(
                 buf.resize(BLOCK, 0);
                 let source = reply.source.as_mut().unwrap();
                 loop {
-                    let n = w.source(source, buf).await?;
+                    let n = w.source(source, buf, workers, info).await?;
                     if n == 0 {
                         break;
                     }
@@ -582,7 +627,7 @@ async fn answer(
                     // way to signal a late source error. Hold the final block.
                     let last = c.length_reached();
                     if last {
-                        expect_eof(w, source).await?;
+                        expect_eof(w, source, workers, info).await?;
                     }
                     w.write(out, cfg.budget(cfg.write_timeout)).await?;
                     if last {
@@ -613,7 +658,7 @@ pub(crate) async fn drive(
     let mut bufs = Out::default();
     loop {
         w.head(true);
-        let mut d = cfg.budget(cfg.head_timeout);
+        let mut d = cfg.budget(cfg.head_timeouts.head);
         let head = loop {
             if w.stopping() {
                 // TLS peers are owed a close_notify.
@@ -631,24 +676,24 @@ pub(crate) async fn drive(
                     let result = if c.progress() == Progress::Idle {
                         w.idle(c.requests_served() > 0);
                         let mut first = [0; 512];
-                        let waiting = c.requests_served() > 0;
+                        let idle = cfg.head_timeouts.idle.filter(|_| c.requests_served() > 0);
                         let mut shrink = || {
-                            c.shrink_idle();
-                            bufs = Out::default();
+                            c.shrink_idle_above(cfg.idle_buffer_bytes);
+                            for buffer in [&mut bufs.wire, &mut bufs.block] {
+                                if buffer.capacity() > cfg.idle_buffer_bytes {
+                                    drop(std::mem::take(buffer));
+                                }
+                            }
                         };
                         let n = w
                             .idle_read(
                                 &mut first,
-                                if waiting {
-                                    cfg.budget(cfg.idle_timeout)
-                                } else {
-                                    d
-                                },
+                                idle.map_or(d, |idle| cfg.budget(idle)),
                                 &mut shrink,
                             )
                             .await;
-                        if waiting {
-                            d = cfg.budget(cfg.head_timeout);
+                        if idle.is_some() {
+                            d = cfg.budget(cfg.head_timeouts.head);
                         }
                         w.idle(false);
                         n.and_then(|n| {
@@ -678,6 +723,8 @@ pub(crate) async fn drive(
                                 false,
                                 false,
                                 &mut bufs,
+                                &info,
+                                &app.workers,
                             )
                             .await?;
                         }
@@ -696,6 +743,8 @@ pub(crate) async fn drive(
                         false,
                         false,
                         &mut bufs,
+                        &info,
+                        &app.workers,
                     )
                     .await?;
                     w.close(true).await?;
@@ -713,21 +762,42 @@ pub(crate) async fn drive(
         let is_head = h.method() == crate::Method::Head;
         let mut req = Request::new(head, vec![]);
         req.info = info.clone();
+        #[cfg(feature = "tokio")]
+        {
+            req.runtime = w.runtime();
+        }
         let failure = std::sync::Arc::<_>::clone(&req.body.failure);
         let reply = w.exchange(&mut c, app, cfg, req).await?;
+        if let Some(error) = reply.error() {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::ServerFailed {
+                id: info.id,
+                listener: info.listener,
+                phase: straumr_diagnostics::ServerPhase::Handler,
+                kind: error.kind(),
+            });
+        }
         let unread = c.progress() == Progress::Body || failure.load(Ordering::Acquire) != 0;
         if w.stopping() {
             c.set_keep_alive(false);
         }
         let state = Box::pin(answer(
-            w, &mut c, cfg, reply, is_head, old, upgrade, &mut bufs,
+            w,
+            &mut c,
+            cfg,
+            reply,
+            is_head,
+            old,
+            upgrade,
+            &mut bufs,
+            &info,
+            &app.workers,
         ))
         .await?;
-        if c.is_upgraded() {
-            return Ok(Some((
-                c.remaining_input().to_vec(),
-                state.expect("validated upgrade state"),
-            )));
+        // answer retains a handoff only when the wire supports it and the
+        // HTTP engine accepted the switching response.
+        debug_assert_eq!(c.is_upgraded(), state.is_some());
+        if let Some(state) = state {
+            return Ok(Some((c.remaining_input().to_vec(), state)));
         }
         if !c.keep_alive() || w.stopping() {
             w.close(unread).await?;

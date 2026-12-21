@@ -210,9 +210,13 @@ impl Response {
     /// ```
     #[must_use]
     pub fn from_error(error: &HttpError) -> Self {
+        let body = match error {
+            HttpError::InvalidState(_) => b"invalid call order".to_vec(),
+            _ => format!("{error}").into_bytes(),
+        };
         Self::new(error.status().unwrap_or(400))
             .header("content-type", "text/plain; charset=utf-8")
-            .body(format!("{error}").into_bytes())
+            .body(body)
             .close()
     }
 

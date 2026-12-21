@@ -65,6 +65,7 @@ impl Bypass {
             reversed: dialect == Dialect::KdeReversed,
             // Discovered settings keep loopback traffic on this machine, as
             // browsers and Go do. An explicit configuration clears this.
+            // Localhost names are included for routing without consulting DNS.
             loopback: true,
             ..Self::default()
         };
@@ -75,6 +76,7 @@ impl Bypass {
                 list.rules.push(rule);
             } else {
                 list.skipped.push(entry.into());
+                straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyBypassEntrySkipped);
             }
         }
         list
@@ -104,6 +106,7 @@ impl Bypass {
                         ip.is_none()
                             && host
                                 .strip_suffix(name.as_str())
+                                // A bypass covers both the apex and its subdomains.
                                 .is_some_and(|front| front.is_empty() || front.ends_with('.'))
                     }
                     Rule::Glob(pattern) => glob(pattern, host),

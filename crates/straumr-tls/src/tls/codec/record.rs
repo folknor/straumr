@@ -19,7 +19,7 @@ pub(crate) const MAX_PLAINTEXT_FRAGMENT: usize = 1 << 14;
 /// ciphertext cap, RFC 8446 §5.2). Also the bound applied to TLS 1.2 AEAD
 /// records: their expansion is at most 24 bytes (RFC 5288 §3), so the
 /// tighter cap costs nothing and rejects garbage sooner.
-pub(crate) const MAX_FRAGMENT: usize = (1 << 14) + 256;
+pub(crate) const MAX_FRAGMENT: usize = MAX_PLAINTEXT_FRAGMENT + 256;
 
 /// Maximum ciphertext fragment length for a TLS 1.2 block-cipher (CBC)
 /// record: `2^14 + 2048` (RFC 5246 §6.2.3). A CBC record carries the IV,
@@ -29,7 +29,7 @@ pub(crate) const MAX_FRAGMENT: usize = (1 << 14) + 256;
 ///
 /// This is also the largest fragment any TLS record may legally carry, so
 /// it doubles as the ceiling [`write_record`] enforces on the send side.
-pub(crate) const MAX_FRAGMENT_BLOCK: usize = (1 << 14) + 2048;
+pub(crate) const MAX_FRAGMENT_BLOCK: usize = MAX_PLAINTEXT_FRAGMENT + 2048;
 
 /// One parsed record: its content type, fragment, and total wire length.
 pub(crate) struct ParsedRecord<'a> {

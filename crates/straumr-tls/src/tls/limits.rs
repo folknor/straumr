@@ -30,6 +30,12 @@ use crate::tls::codec::MAX_PLAINTEXT_FRAGMENT;
 /// the same ceiling for its advertised lifetime.
 pub(crate) const TICKET_LIFETIME_MAX: u32 = 7 * 24 * 60 * 60;
 
+/// The lifetime both servers give the tickets they issue, and the age past
+/// which they refuse one, unless [`Config::ticket_lifetime`] says otherwise.
+///
+/// [`Config::ticket_lifetime`]: crate::tls::Config::ticket_lifetime
+pub(crate) const TICKET_LIFETIME_DEFAULT: u32 = 2 * 60 * 60;
+
 /// The TLS 1.2 client retains sessions for at most one day, independent
 /// of the lifetime advertised by the server.
 pub(crate) const SESSION_LIFETIME_MAX_12: u32 = 24 * 60 * 60;
@@ -53,6 +59,10 @@ pub(crate) const MAX_EMPTY_RECORDS: u8 = 32;
 /// does not collect them; past this, receiving fails with
 /// `PlaintextBufferFull` until the reader catches up.
 pub(crate) const MAX_PENDING_PLAINTEXT: usize = 4 * 1024 * 1024;
+
+/// Sealed output `Connection::send` lets wait for a caller that never pops;
+/// past this, sending fails with `OutputBufferFull` until the caller drains.
+pub(crate) const MAX_PENDING_OUTPUT: usize = 4 * 1024 * 1024;
 
 /// Flood guard on post-handshake `KeyUpdate` messages (RFC 8446 §4.6.3),
 /// shared by both TLS 1.3 engines.
@@ -121,6 +131,31 @@ pub(crate) const MAX_HRR_COOKIE_LEN: usize = 8 * 1024;
 /// would exceed this (a large client-certificate leaf recorded in it)
 /// issues none: a ticket no client can present is wasted work for both.
 pub(crate) const MAX_SESSION_TICKET_LEN: usize = 16 * 1024;
+
+/// Upper bound on the number of extensions accepted in a single handshake
+/// message. Real hellos carry well under 30 even with GREASE + ECH
+/// extensions. The cap keeps the codec's linear duplicate scan from being
+/// quadratic on attacker-controlled input (~16k minimal extensions would
+/// otherwise force ~10^8 comparisons per ClientHello).
+pub(crate) const MAX_EXTENSIONS: usize = 64;
+
+/// Shortest external PSK secret [`ExternalPsk::new`] accepts, in bytes: RFC
+/// 9257 §6 asks for at least 128 bits of entropy, which fewer than 16 bytes
+/// cannot hold.
+///
+/// [`ExternalPsk::new`]: crate::tls::ExternalPsk::new
+pub(crate) const MIN_EXTERNAL_PSK_LEN: usize = 16;
+
+/// Longest external PSK secret [`ExternalPsk::new`] accepts, in bytes.
+///
+/// [`ExternalPsk::new`]: crate::tls::ExternalPsk::new
+pub(crate) const MAX_EXTERNAL_PSK_LEN: usize = 512;
+
+/// Longest external PSK identity (and importer context) accepted, in bytes.
+/// The wire field is `opaque identity<1..2^16-1>` (RFC 8446 §4.2.11); an
+/// identity is a label, not a payload, and every offered identity rides in
+/// the ClientHello.
+pub(crate) const MAX_EXTERNAL_PSK_IDENTITY_LEN: usize = 1024;
 
 /// Cap on the external PSKs one ClientHello offers. Each identity rides in
 /// the hello with a binder, and a server tries them in order.
@@ -198,6 +233,14 @@ const _: () = assert!(MAX_HS_PEEK <= MAX_HANDSHAKE_REASSEMBLY);
 const _: () = assert!(MAX_SESSION_TICKET_LEN + MAX_HRR_COOKIE_LEN < u16::MAX as usize);
 // The TLS 1.2 client keeps sessions no longer than the TLS 1.3 ceiling.
 const _: () = assert!(SESSION_LIFETIME_MAX_12 <= TICKET_LIFETIME_MAX);
+// A default ticket outlives neither ceiling, so our own clients keep it.
+const _: () =
+    assert!(0 < TICKET_LIFETIME_DEFAULT && TICKET_LIFETIME_DEFAULT <= SESSION_LIFETIME_MAX_12);
 // The replay window outlives the freshness check it backs up.
 const _: () = assert!(REPLAY_WINDOW_RETENTION_MS > 2 * MAX_TICKET_AGE_DEVIATION_MS);
 const _: () = assert!(SKIP_EARLY_DATA_OVERHEAD < MIN_SKIP_EARLY_DATA_BUDGET);
+// Every offered external PSK identity fits in one ClientHello beside the
+// others.
+const _: () =
+    assert!(MAX_OFFERED_EXTERNAL_PSKS * (MAX_EXTERNAL_PSK_IDENTITY_LEN + 6) < u16::MAX as usize);
+const _: () = assert!(MIN_EXTERNAL_PSK_LEN <= MAX_EXTERNAL_PSK_LEN);

@@ -68,7 +68,7 @@ pub use head::{
     BodyFraming, FieldSpan, HeaderValues, Headers, ListElements, RequestHead, Span, TargetForm,
     UpgradeHeadScan, Version, parse_field_line,
 };
-pub use limits::Limits;
+pub use limits::{InvalidLimit, Limits};
 pub use message::Response;
 pub use method::{Method, MethodSet};
 pub use preface::{H2_PREFACE, is_h2_preface};

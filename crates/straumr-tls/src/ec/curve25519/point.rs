@@ -1242,11 +1242,13 @@ mod tests {
     fn ifma_scalar_mult_matches_portable() {
         use crate::hash::Sha256;
         use crate::rng::{HmacDrbg, RngCore};
-        if !super::super::ifma::supported() {
-            std::eprintln!("edwards25519: SKIPPED avx512-ifma ladder (not supported here)");
+        if !crate::cpu::report_kernel(
+            "edwards25519",
+            &"avx512-ifma ladder vs portable",
+            super::super::ifma::supported(),
+        ) {
             return;
         }
-        std::eprintln!("edwards25519: RUNNING avx512-ifma ladder vs portable");
         let f = Field::new();
         let b = f.base();
         let mut minus_one = [0xffu8; 32];

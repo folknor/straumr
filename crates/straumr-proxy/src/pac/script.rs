@@ -21,18 +21,34 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::tuning::{Budget, pac as limits};
+
 /// The date and time functions, which follow Chromium.
 const PRELUDE: &str = include_str!("prelude.js");
-const MAX_SCRIPT: usize = 1 << 20;
-const DNS_TIMEOUT: Duration = Duration::from_secs(2);
 // A timed-out lookup retains its permit until the system resolver returns.
-static DNS_LOOKUPS: async_lock::Semaphore = async_lock::Semaphore::new(16);
-static SCRIPT_WORKERS: async_lock::Semaphore = async_lock::Semaphore::new(64);
+static DNS_LOOKUPS: async_lock::Semaphore = async_lock::Semaphore::new(limits::DNS_WORKERS);
+static SCRIPT_WORKERS: async_lock::Semaphore = async_lock::Semaphore::new(limits::SCRIPT_WORKERS);
+
+#[derive(Clone)]
+struct Runtime {
+    clock: Arc<dyn straumr_http::Clock>,
+    tuning: crate::PacTuning,
+}
+
+impl Default for Runtime {
+    fn default() -> Self {
+        Self {
+            clock: Arc::new(straumr_http::SystemClock),
+            tuning: crate::PacTuning::default(),
+        }
+    }
+}
 
 struct Question {
     url: String,
     host: String,
     reply: Sender<Result<String>>,
+    budget: Budget,
 }
 enum Worker {
     Running(Sender<Question>),
@@ -48,6 +64,7 @@ pub struct PacScript {
     text: Arc<str>,
     timeout: Duration,
     worker: Mutex<Worker>,
+    runtime: Runtime,
 }
 impl std::fmt::Debug for PacScript {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -58,32 +75,63 @@ impl PacScript {
     /// Load a script that defines `FindProxyForURL`. The timeout holds for
     /// loading and for each call.
     pub fn new(text: &str, timeout: Duration) -> Result<Self> {
-        if text.len() > MAX_SCRIPT {
+        Self::load(text, timeout, Budget::new(timeout), Runtime::default())
+    }
+
+    /// Supplies a clock and cache lifetimes for a standalone PAC script.
+    pub fn with_runtime(
+        text: &str,
+        timeout: Duration,
+        clock: Arc<dyn straumr_http::Clock>,
+        tuning: crate::PacTuning,
+    ) -> Result<Self> {
+        Self::load(
+            text,
+            timeout,
+            Budget::new(timeout),
+            Runtime { clock, tuning },
+        )
+    }
+
+    fn load(text: &str, timeout: Duration, budget: Budget, runtime: Runtime) -> Result<Self> {
+        if text.len() > limits::SCRIPT_BYTES {
             return Err(Error::Pac("the script is too long"));
         }
         let text: Arc<str> = text.into();
         let worker = Mutex::new(Worker::Running(start(
-            std::sync::Arc::<_>::clone(&text),
-            timeout,
+            Arc::clone(&text),
+            budget,
+            runtime.clone(),
         )?));
         Ok(Self {
             text,
             timeout,
             worker,
+            runtime,
         })
     }
     /// What the script answers, such as `PROXY a:1; DIRECT`. It sees no
     /// query or login, and only the origin of a secure URL.
     pub fn find_proxy(&self, target: &Target) -> Result<String> {
-        let mut worker = self
-            .worker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.find_with_budget(target, Budget::new(self.timeout))
+    }
+
+    fn find_with_budget(&self, target: &Target, budget: Budget) -> Result<String> {
+        // One mutable JavaScript context lives on the worker. Serialize
+        // sending and receiving so a timeout quarantines that exact context.
+        let mut worker = crate::util::lock(&self.worker);
+        if budget.remaining().is_zero() {
+            return Err(Error::Pac("the script takes too long"));
+        }
         if let Worker::Stuck(until) = *worker {
-            if Instant::now() < until {
+            if self.runtime.clock.now() < until {
                 return Err(Error::Pac("the script takes too long"));
             }
-            *worker = Worker::Running(start(std::sync::Arc::<_>::clone(&self.text), self.timeout)?);
+            *worker = Worker::Running(start(
+                std::sync::Arc::<_>::clone(&self.text),
+                budget,
+                self.runtime.clone(),
+            )?);
         }
         let Worker::Running(tx) = &*worker else {
             return Err(Error::Pac("the script stopped"));
@@ -93,22 +141,32 @@ impl PacScript {
             url: target.pac_url(),
             host: target.host(),
             reply,
+            budget,
         };
         let answer = tx
             .send(question)
             .ok()
-            .map(|()| rx.recv_timeout(self.timeout));
+            .map(|()| rx.recv_timeout(budget.remaining()));
         match answer {
             Some(Ok(answer)) => answer,
             _ => {
-                *worker = Worker::Stuck(Instant::now() + Duration::from_secs(30));
+                let now = self.runtime.clock.now();
+                *worker = Worker::Stuck(
+                    now.checked_add(self.runtime.tuning.quarantine)
+                        .unwrap_or(now),
+                );
+                drop(worker);
+                straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPacWorkerQuarantined);
                 Err(Error::Pac("the script takes too long"))
             }
         }
     }
 }
 
-fn start(text: Arc<str>, timeout: Duration) -> Result<Sender<Question>> {
+fn start(text: Arc<str>, budget: Budget, runtime: Runtime) -> Result<Sender<Question>> {
+    if budget.remaining().is_zero() {
+        return Err(Error::Pac("the script takes too long to load"));
+    }
     let slot = SCRIPT_WORKERS
         .try_acquire()
         .ok_or(Error::Pac("script worker capacity exhausted"))?;
@@ -116,20 +174,21 @@ fn start(text: Arc<str>, timeout: Duration) -> Result<Sender<Question>> {
     let (ready_tx, ready) = mpsc::channel();
     thread::Builder::new()
         .name("straumr-pac".into())
-        .stack_size(16 << 20)
+        .stack_size(limits::SCRIPT_STACK)
         .spawn(move || {
             let _slot = slot;
-            work(&text, timeout, &ready_tx, &rx);
+            RUNTIME.set(runtime);
+            work(&text, budget, &ready_tx, &rx);
         })
         .map_err(Error::Io)?;
     ready
-        .recv_timeout(timeout)
+        .recv_timeout(budget.remaining())
         .map_err(|_| Error::Pac("the script takes too long to load"))??;
     Ok(tx)
 }
-fn work(text: &str, timeout: Duration, ready: &Sender<Result<()>>, questions: &Receiver<Question>) {
+fn work(text: &str, budget: Budget, ready: &Sender<Result<()>>, questions: &Receiver<Question>) {
     // Top-level code may call the host functions too.
-    arm(timeout);
+    arm(budget);
     let mut context = match load(text) {
         Ok(context) => context,
         Err(_) => {
@@ -139,7 +198,7 @@ fn work(text: &str, timeout: Duration, ready: &Sender<Result<()>>, questions: &R
     };
     drop(ready.send(Ok(())));
     while let Ok(q) = questions.recv() {
-        arm(timeout);
+        arm(q.budget);
         // What a script throws can quote the URL, so it is not passed on.
         let answer = ask(&mut context, &q.url, &q.host)
             .map_err(|_| Error::Pac("the script failed"))
@@ -157,9 +216,9 @@ fn entry(context: &mut Context) -> JsResult<JsFunction> {
 }
 fn load(text: &str) -> JsResult<Context> {
     let mut context = Context::default();
-    let limits = context.runtime_limits_mut();
-    limits.set_loop_iteration_limit(20_000_000);
-    limits.set_recursion_limit(400);
+    let vm_limits = context.runtime_limits_mut();
+    vm_limits.set_loop_iteration_limit(limits::LOOP_ITERATIONS);
+    vm_limits.set_recursion_limit(limits::RECURSION);
     for (name, args, function) in FUNCTIONS {
         context.register_global_builtin_callable(
             JsString::from(*name),
@@ -282,6 +341,7 @@ const FUNCTIONS: &[(&str, usize, Function)] = &[
         let host = arg(a, 0, c)?;
         Ok((!host.contains('.') && host.parse::<IpAddr>().is_err()).into())
     }),
+    // The argument is a literal suffix, including any dot supplied by the script.
     ("dnsDomainIs", 2, |_, a, c| {
         let (host, domain) = (arg(a, 0, c)?, arg(a, 1, c)?);
         Ok(host
@@ -317,40 +377,38 @@ const FUNCTIONS: &[(&str, usize, Function)] = &[
 /// false would let a client pad its own URL until a rule stops matching.
 /// Adapted from rama-pac's per-evaluation budget under MIT. See NOTICE.
 #[derive(Clone, Copy)]
-struct Budget {
+struct WorkBudget {
     /// Glob comparisons, across every `shExpMatch` of the call. Far above
     /// what a real rule set spends, which is thousands.
     steps: u64,
     /// Names sent to the resolver. Repeats are answered from `NAMES`.
     lookups: u32,
     /// After this no host function does any more work.
-    until: Instant,
+    deadline: Budget,
 }
-const MAX_GLOB_STEPS: u64 = 50_000_000;
-const MAX_LOOKUPS: u32 = 32;
 thread_local! {
     /// Of the one script that runs on this thread.
     static NAMES: RefCell<HashMap<String, (Instant, Vec<IpAddr>)>> = RefCell::default();
-    static BUDGET: std::cell::Cell<Option<Budget>> = const { std::cell::Cell::new(None) };
+    static RUNTIME: RefCell<Runtime> = RefCell::default();
+    static BUDGET: std::cell::Cell<Option<WorkBudget>> = const { std::cell::Cell::new(None) };
 }
 /// A fresh budget for the call about to run.
-fn arm(timeout: Duration) {
-    let now = Instant::now();
-    BUDGET.set(Some(Budget {
-        steps: MAX_GLOB_STEPS,
-        lookups: MAX_LOOKUPS,
-        until: now.checked_add(timeout).unwrap_or(now),
+fn arm(deadline: Budget) {
+    BUDGET.set(Some(WorkBudget {
+        steps: limits::GLOB_STEPS,
+        lookups: limits::LOOKUPS_PER_CALL,
+        deadline,
     }));
 }
 /// Run `work` against this call's budget; None from it means spent.
-fn spend<T>(work: impl FnOnce(&mut Budget) -> Option<T>) -> JsResult<T> {
+fn spend<T>(work: impl FnOnce(&mut WorkBudget) -> Option<T>) -> JsResult<T> {
     let exhausted = || -> JsError {
         boa_engine::JsNativeError::range()
             .with_message("the host function budget of this call is spent")
             .into()
     };
     let mut budget = BUDGET.get().ok_or_else(exhausted)?;
-    if Instant::now() >= budget.until {
+    if budget.deadline.remaining().is_zero() {
         return Err(exhausted());
     }
     let out = work(&mut budget);
@@ -426,19 +484,26 @@ fn resolve(host: &str) -> JsResult<Vec<IpAddr>> {
     if let Ok(ip) = host.parse() {
         return Ok(vec![ip]);
     }
+    let (now, ttl, timeout) = RUNTIME.with_borrow(|runtime| {
+        (
+            runtime.clock.now(),
+            runtime.tuning.dns_ttl,
+            runtime.tuning.dns_timeout,
+        )
+    });
     let cached = NAMES.with_borrow_mut(|names| {
-        names.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(30));
+        names.retain(|_, (at, _)| now.saturating_duration_since(*at) < ttl);
         names.get(host).map(|(_, list)| list.clone())
     });
     if let Some(list) = cached {
         return Ok(list);
     }
-    spend(|b| {
+    let remaining = spend(|b| {
         b.lookups = b.lookups.checked_sub(1)?;
-        Some(())
+        Some(b.deadline.remaining())
     })?;
     NAMES.with_borrow_mut(|names| {
-        if names.len() >= 256 {
+        if names.len() >= limits::CACHED_NAMES {
             return Ok(Vec::new());
         }
         let slot = DNS_LOOKUPS
@@ -455,9 +520,12 @@ fn resolve(host: &str) -> JsResult<Vec<IpAddr>> {
         });
         let list = spawned
             .ok()
-            .and_then(|_| rx.recv_timeout(DNS_TIMEOUT).ok())
+            .and_then(|_| rx.recv_timeout(timeout.min(remaining)).ok())
             .unwrap_or_default();
-        names.insert(host.into(), (Instant::now(), list.clone()));
+        // An exhausted evaluation deadline must never produce a false DNS predicate.
+        spend(|_| Some(()))?;
+        let at = RUNTIME.with_borrow(|runtime| runtime.clock.now());
+        names.insert(host.into(), (at, list.clone()));
         Ok(list)
     })
 }
@@ -477,43 +545,52 @@ fn own_address(v6: bool) -> Option<IpAddr> {
 enum Loaded {
     Script(Arc<PacScript>),
     Unreachable,
-    Failed(&'static str),
+    Failed(crate::PacFailureCause),
 }
 type CachedScript = Arc<OnceLock<(Instant, Loaded)>>;
-const MAX_CACHED_SCRIPTS: usize = 8;
-
-#[derive(Default)]
-pub(super) struct Cache(Mutex<HashMap<Source, CachedScript>>);
+pub(super) struct Cache {
+    entries: Mutex<HashMap<Source, CachedScript>>,
+    runtime: Runtime,
+}
 impl Cache {
-    pub fn evaluate(&self, source: &Source, target: &Target, timeout: Duration) -> Result<Pac> {
-        if matches!(source, Source::Text(text) if text.len() > MAX_SCRIPT) {
-            return Err(Error::Pac("the script is too long"));
+    pub fn new(clock: Arc<dyn straumr_http::Clock>, tuning: crate::PacTuning) -> Self {
+        Self {
+            entries: Mutex::default(),
+            runtime: Runtime { clock, tuning },
+        }
+    }
+
+    pub fn evaluate(&self, source: &Source, target: &Target, budget: Budget) -> Result<Pac> {
+        if matches!(source, Source::Text(text) if text.len() > limits::SCRIPT_BYTES) {
+            return Err(source.failure(crate::PacFailureCause::Evaluate("the script is too long")));
         }
         let entry = {
-            let mut cache = self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut cache = crate::util::lock(&self.entries);
+            let now = self.runtime.clock.now();
             cache.retain(|_, entry| {
                 entry.get().is_none_or(|(at, loaded)| {
-                    at.elapsed().as_secs()
+                    now.saturating_duration_since(*at)
                         < match loaded {
-                            Loaded::Script(_) => 300,
-                            _ => 30,
+                            Loaded::Script(_) => self.runtime.tuning.script_ttl,
+                            _ => self.runtime.tuning.failure_ttl,
                         }
                 })
             });
             if let Some(entry) = cache.get(source) {
                 Arc::clone(entry)
             } else {
-                if cache.len() >= MAX_CACHED_SCRIPTS {
+                if cache.len() >= limits::CACHED_SCRIPTS {
                     let oldest = cache
                         .iter()
                         .filter(|(_, entry)| Arc::strong_count(entry) == 1)
                         .filter_map(|(key, entry)| entry.get().map(|(at, _)| (at, key)))
                         .min_by_key(|(at, _)| *at)
                         .map(|(_, key)| key.clone())
-                        .ok_or(Error::Pac("script cache capacity exhausted"))?;
+                        .ok_or_else(|| {
+                            source.failure(crate::PacFailureCause::Evaluate(
+                                "script cache capacity exhausted",
+                            ))
+                        })?;
                     cache.remove(&oldest);
                 }
                 let entry = CachedScript::default();
@@ -522,38 +599,51 @@ impl Cache {
             }
         };
         let (_, loaded) = entry.get_or_init(|| {
-            let loaded = load_source(source, timeout);
-            (Instant::now(), loaded)
+            let loaded = load_source(source, budget, &self.runtime);
+            (self.runtime.clock.now(), loaded)
         });
         match loaded {
-            Loaded::Script(script) => {
-                parse_pac_result(&script.find_proxy(target)?).map(Pac::Routes)
-            }
+            Loaded::Script(script) => script
+                .find_with_budget(target, budget)
+                .and_then(|answer| parse_pac_result(&answer))
+                .map(Pac::Routes)
+                .map_err(|error| match error {
+                    Error::Pac(message) => {
+                        source.failure(crate::PacFailureCause::Evaluate(message))
+                    }
+                    other => other,
+                }),
             Loaded::Unreachable => Ok(Pac::Unreachable),
-            Loaded::Failed(why) => Err(Error::Pac(why)),
+            Loaded::Failed(why) => Err(source.failure(*why)),
         }
     }
 }
-fn load_source(source: &Source, timeout: Duration) -> Loaded {
-    let loaded = |text: &str| match PacScript::new(text, timeout) {
-        Ok(script) => Loaded::Script(Arc::new(script)),
-        Err(Error::Pac(why)) => Loaded::Failed(why),
-        Err(_) => Loaded::Failed("the script does not load"),
-    };
+fn load_source(source: &Source, budget: Budget, runtime: &Runtime) -> Loaded {
+    let loaded =
+        |text: &str| match PacScript::load(text, budget.remaining(), budget, runtime.clone()) {
+            Ok(script) => Loaded::Script(Arc::new(script)),
+            Err(Error::Pac(why)) => Loaded::Failed(crate::PacFailureCause::Evaluate(why)),
+            Err(_) => Loaded::Failed(crate::PacFailureCause::Evaluate("the script does not load")),
+        };
     match source {
         Source::Text(text) => loaded(text),
-        Source::Location(url) => match fetch(url, timeout) {
+        Source::Location(url) => match fetch(url, budget) {
             Ok(Some(bytes)) => loaded(&decode(bytes)),
             Ok(None) => Loaded::Unreachable,
-            Err(why) => Loaded::Failed(why),
+            Err(why) => Loaded::Failed(crate::PacFailureCause::Fetch(why)),
         },
         // Nobody named this script, so whatever answers without one on a
         // guessed address is no failure.
-        Source::Detect => wpad::candidates(timeout)
+        Source::Detect => wpad::discover(budget)
             .iter()
-            .find_map(|url| match loaded(&decode(fetch(url, timeout).ok()??)) {
-                script @ Loaded::Script(_) => Some(script),
-                _ => None,
+            .find_map(|url| {
+                if let Ok(Some(bytes)) = fetch(url, budget)
+                    && let script @ Loaded::Script(_) = loaded(&decode(bytes))
+                {
+                    return Some(script);
+                }
+                straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyWpadCandidateFailed);
+                None
             })
             .unwrap_or(Loaded::Unreachable),
     }
@@ -567,16 +657,21 @@ fn decode(bytes: Vec<u8>) -> String {
 }
 /// None when there is no way to the server. Never through a proxy, and with
 /// no login.
-fn fetch(location: &str, timeout: Duration) -> std::result::Result<Option<Vec<u8>>, &'static str> {
+fn fetch(location: &str, budget: Budget) -> std::result::Result<Option<Vec<u8>>, &'static str> {
     use crate::http::HttpConnector;
     use straumr_http::{BlockingClient, Config, Redirect, Request};
+    let timeout = budget.remaining();
+    if timeout.is_zero() {
+        return Err("the fetch deadline expired");
+    }
     let url = url::Url::parse(location).map_err(|_| "script location")?;
     if url.scheme() == "file" {
         use std::io::Read;
         let path = url.to_file_path().map_err(|()| "script location")?;
+        // A file PAC uses blocking filesystem IO, which has no cancellation hook.
         let file = std::fs::File::open(path).map_err(|_| "the script file cannot be read")?;
         let mut bytes = Vec::new();
-        file.take(MAX_SCRIPT as u64 + 1)
+        file.take(limits::SCRIPT_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| "the script file cannot be read")?;
         return Ok(Some(bytes));
@@ -586,20 +681,18 @@ fn fetch(location: &str, timeout: Duration) -> std::result::Result<Option<Vec<u8
     let connector = crate::ProxyConnector::new(Resolver::direct())
         .with_timeout(timeout)
         .on_failure(move |_, e| {
-            *seen
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = matches!(
+            *crate::util::lock(&seen) = matches!(
                 e,
                 Error::Dial(_) | Error::OriginDial(_) | Error::ProxyDial(_) | Error::Timeout
             );
         });
     let client = BlockingClient::new(Config {
         connector: Arc::new(HttpConnector::new(connector)),
-        connect_timeout: timeout + Duration::from_millis(500),
-        total_timeout: timeout * 2,
-        redirects: Redirect::Follow(3),
+        connect_timeout: timeout,
+        total_timeout: budget.remaining(),
+        redirects: Redirect::Follow(limits::REDIRECTS),
         decode: false,
-        body_limit: MAX_SCRIPT as u64,
+        body_limit: limits::SCRIPT_BYTES as u64,
         max_idle_per_host: 0,
         ..Config::default()
     });
@@ -609,11 +702,7 @@ fn fetch(location: &str, timeout: Duration) -> std::result::Result<Option<Vec<u8
         Err(straumr_http::Error::RedirectAfterDispatch) => {
             return Err("the script redirect could not be followed");
         }
-        Err(_)
-            if *unreachable
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =>
-        {
+        Err(_) if *crate::util::lock(&unreachable) => {
             return Ok(None);
         }
         Err(_) => return Err("the script cannot be fetched"),
@@ -637,21 +726,30 @@ mod tests {
     }
     #[test]
     fn script_cache_distinguishes_sources_and_bounds_entries() {
-        let cache = Cache::default();
+        let cache = Cache::new(
+            Arc::new(straumr_http::SystemClock),
+            crate::PacTuning::default(),
+        );
         let target = Target::parse("https://example.test/").unwrap();
         let timeout = Duration::from_secs(1);
-        for i in 0..2 * MAX_CACHED_SCRIPTS {
+        for i in 0..2 * limits::CACHED_SCRIPTS {
             let location = Source::Location(format!("invalid URL {i}"));
             assert!(matches!(
-                cache.evaluate(&location, &target, timeout),
-                Err(Error::Pac("script location"))
+                cache.evaluate(&location, &target, Budget::new(timeout)),
+                Err(Error::PacLookup {
+                    cause: crate::PacFailureCause::Fetch("script location"),
+                    ..
+                })
             ));
         }
-        assert_eq!(cache.0.lock().unwrap().len(), MAX_CACHED_SCRIPTS);
-        let text = Source::Text(format!("invalid URL {}", 2 * MAX_CACHED_SCRIPTS - 1));
+        assert_eq!(cache.entries.lock().unwrap().len(), limits::CACHED_SCRIPTS);
+        let text = Source::Text(format!("invalid URL {}", 2 * limits::CACHED_SCRIPTS - 1));
         assert!(matches!(
-            cache.evaluate(&text, &target, timeout),
-            Err(Error::Pac("the script does not load"))
+            cache.evaluate(&text, &target, Budget::new(timeout)),
+            Err(Error::PacLookup {
+                cause: crate::PacFailureCause::Evaluate("the script does not load"),
+                ..
+            })
         ));
     }
 
@@ -726,14 +824,20 @@ mod tests {
             assert!(run(bad, "http://a.x/").is_err(), "{bad}");
         }
         assert!(PacScript::new("var x = 1;", Duration::from_secs(5)).is_err());
-        assert!(PacScript::new(&" ".repeat(MAX_SCRIPT + 1), Duration::from_secs(5)).is_err());
+        assert!(
+            PacScript::new(
+                &" ".repeat(limits::SCRIPT_BYTES + 1),
+                Duration::from_secs(5)
+            )
+            .is_err()
+        );
     }
     #[test]
     fn runaway_scripts_are_left_behind() {
         let target = Target::parse("http://a.x/").unwrap();
         let text = "function FindProxyForURL(u, h) { while (true) {} }";
         let script = PacScript::new(text, Duration::from_millis(200)).unwrap();
-        let start = Instant::now();
+        let start = crate::tuning::monotonic_now();
         assert!(script.find_proxy(&target).is_err());
         // The second call does not start another thread.
         assert!(script.find_proxy(&target).is_err());
@@ -743,24 +847,29 @@ mod tests {
     }
     #[test]
     fn host_function_budget() {
-        arm(Duration::from_secs(5));
+        arm(Budget::new(Duration::from_secs(5)));
         // Address literals and cached names cost no lookup.
-        BUDGET.set(BUDGET.get().map(|b| Budget { lookups: 0, ..b }));
+        BUDGET.set(BUDGET.get().map(|b| WorkBudget { lookups: 0, ..b }));
         assert_eq!(
             resolve("192.0.2.1").unwrap(),
             [IpAddr::from([192, 0, 2, 1])]
         );
-        NAMES.with_borrow_mut(|n| n.insert("cached.x".into(), (Instant::now(), Vec::new())));
+        NAMES.with_borrow_mut(|n| {
+            n.insert(
+                "cached.x".into(),
+                (crate::tuning::monotonic_now(), Vec::new()),
+            )
+        });
         assert!(resolve("cached.x").unwrap().is_empty());
         // A spent budget throws before asking the resolver.
         assert!(resolve("never.asked.invalid").is_err());
-        arm(Duration::from_secs(5));
+        arm(Budget::new(Duration::from_secs(5)));
         let ok = spend(|b| glob_within("*", &"a".repeat(1000), &mut b.steps)).unwrap();
         assert!(ok);
         // One step for the star and one per character it swallows.
-        assert_eq!(BUDGET.get().unwrap().steps, MAX_GLOB_STEPS - 1001);
+        assert_eq!(BUDGET.get().unwrap().steps, limits::GLOB_STEPS - 1001);
         // Past the deadline no host function works.
-        arm(Duration::ZERO);
+        arm(Budget::new(Duration::ZERO));
         assert!(spend(|_| Some(())).is_err());
     }
     #[test]
@@ -769,7 +878,7 @@ mod tests {
         // false, so padding a URL cannot turn a rule off.
         let body = "var t = 'a'.repeat(7000000), p = '*' + 'a'.repeat(900000) + 'b';
             return shExpMatch(t, p) ? 'PROXY a:1' : 'DIRECT';";
-        let start = Instant::now();
+        let start = crate::tuning::monotonic_now();
         assert!(run(body, "http://a.x/").is_err());
         assert!(start.elapsed() < Duration::from_secs(4));
     }

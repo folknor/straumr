@@ -37,13 +37,20 @@ def main():
         if package.get("publish") is not False and not (path.parent / "README.md").is_file():
             errors.append(f"{name}: missing README.md")
         notice = path.parent / "NOTICE"
-        referenced = set(re.findall(r"LICENSES/([\w-]+(?:\.[\w-]+)*)",
-                                   notice.read_text(encoding="utf-8"))) if notice.is_file() else set()
-        stored = {file.name for file in (path.parent / "LICENSES").glob("*") if file.is_file()}
+        notice_text = notice.read_text(encoding="utf-8") if notice.is_file() else ""
+        referenced = set(re.findall(r"LICENSES/([\w-]+(?:\.[\w-]+)*)", notice_text))
+        license_files = {file.name: file for file in (path.parent / "LICENSES").glob("*")
+                         if file.is_file()}
+        stored = set(license_files)
         for filename in sorted(stored - referenced):
             errors.append(f"{name}: unreferenced licence {filename}")
         for filename in sorted(referenced - stored):
             errors.append(f"{name}: missing licence {filename}")
+        for filename in sorted(referenced & stored):
+            for line in license_files[filename].read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if re.match(r"Copyright (?:\([cC]\) )?\d", line) and line not in notice_text:
+                    errors.append(f"{name}: NOTICE omits copyright from {filename}: {line}")
         packages.add(name)
         features.update(f"{name}/{feature}" for feature in manifest.get("features", {})
                         if feature != "default")

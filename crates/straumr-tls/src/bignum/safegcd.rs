@@ -61,14 +61,15 @@ const M62: u64 = u64::MAX >> 2;
 /// fit `2⁶²`-scaled `i64`s).
 const DIVSTEPS_PER_ROUND: usize = 59;
 
-/// The widest modulus supported, in 64-bit limbs (P-521 in nine limbs).
-const MAX_LIMBS: usize = 9;
+/// The widest modulus supported, in 64-bit limbs: the widest curve field
+/// (P-521 in nine limbs).
+const MAX_LIMBS: usize = crate::ec::MAX_FIELD_LIMBS;
 
-/// Signed-62 limbs covering `MAX_LIMBS` 64-bit limbs: `⌊64·9/62⌋ + 1`. The
-/// arrays are sized for the maximum; every loop runs to the width in use
+/// Signed-62 limbs covering `MAX_LIMBS` 64-bit limbs: `⌊64·MAX_LIMBS/62⌋ + 1`.
+/// The arrays are sized for the maximum; every loop runs to the width in use
 /// (`N62`, a constant per `LIMBS`), so the 256-bit path only pays the
 /// larger stack frame.
-const S: usize = 10;
+const S: usize = 64 * MAX_LIMBS / 62 + 1;
 
 /// The divstep bound for inputs below `2^bits` (see the module docs): the
 /// exact, computer-verified 590 up to 256 bits (the closed form gives 591

@@ -472,12 +472,20 @@ impl UpgradeHeadScan {
         bytes: &'a [u8],
         max_bytes: usize,
     ) -> Result<Option<(&'a [u8], usize)>, HttpError> {
+        // The request parser has room for the HTTP/2 preface. An upgrade
+        // caller can specify a smaller budget, enforced by the input slice.
+        let parser_budget = max_bytes.clamp(24, 16 * 1024 * 1024);
         let limits = Limits::new()
-            .with_max_start_line(max_bytes)
-            .with_max_header_bytes(max_bytes)
-            .with_max_field_line(max_bytes)
-            .with_max_headers(max_bytes)
-            .with_max_head_bytes(max_bytes);
+            .try_with_max_start_line(parser_budget)
+            .and_then(|limits| limits.try_with_max_header_bytes(parser_budget))
+            .and_then(|limits| limits.try_with_max_field_line(parser_budget))
+            .and_then(|limits| limits.try_with_max_headers(max_bytes.min(65_536)))
+            .and_then(|limits| {
+                limits.try_with_max_head_bytes(max_bytes.clamp(24, 32 * 1024 * 1024))
+            })
+            .map_err(|_| HttpError::HeadersTooLarge)?;
+        let at_budget = bytes.len() >= max_bytes;
+        let bytes = &bytes[..bytes.len().min(max_bytes)];
         let from = self.0.scan.saturating_sub(1);
         match self
             .0
@@ -493,6 +501,9 @@ impl UpgradeHeadScan {
                     .any(|w| w[0] == b'\r' && w[1] != b'\n')
                 {
                     return Err(HttpError::BareCr);
+                }
+                if at_budget {
+                    return Err(HttpError::HeadersTooLarge);
                 }
                 Ok(None)
             }
@@ -515,6 +526,23 @@ fn test_shared_upgrade_scanner_advances_once_per_byte() {
         assert_eq!(head.map(|(_, len)| len), (end == wire.len()).then_some(end));
         assert_eq!(state.0.scan, end);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn test_upgrade_scanner_respects_a_budget_below_the_h2_preface_size() {
+    let wire = b"HTTP/1.1 101 X\r\n\r\nextra";
+    let boundary = wire.len() - b"extra".len();
+    let mut scan = UpgradeHeadScan::default();
+    assert_eq!(
+        scan.scan(wire, boundary).unwrap(),
+        Some((&b"HTTP/1.1 101 X"[..], boundary))
+    );
+    let mut scan = UpgradeHeadScan::default();
+    assert_eq!(
+        scan.scan(wire, boundary - 1),
+        Err(HttpError::HeadersTooLarge)
+    );
 }
 
 /// Parses a header field line without the terminating CRLF.
@@ -1943,7 +1971,7 @@ mod tests {
 
     #[test]
     fn test_scanner_enforces_limits_at_boundaries() {
-        let limits = Limits::new().with_max_start_line(16);
+        let limits = Limits::new().try_with_max_start_line(16).unwrap();
         // "GET / HTTP/1.1\r\n" is exactly 16 bytes.
         let mut s = HeadScanner::new();
         assert!(
@@ -1964,7 +1992,7 @@ mod tests {
             Some(HttpError::StartLineTooLong)
         );
 
-        let limits = Limits::new().with_max_headers(1);
+        let limits = Limits::new().try_with_max_headers(1).unwrap();
         let mut s = HeadScanner::new();
         assert_eq!(
             s.advance(
@@ -1978,7 +2006,7 @@ mod tests {
         );
 
         // "A: 1\r\n" is 6 bytes; with 8 the final CRLF still fits.
-        let limits = Limits::new().with_max_header_bytes(8);
+        let limits = Limits::new().try_with_max_header_bytes(8).unwrap();
         let mut s = HeadScanner::new();
         assert!(
             s.advance(

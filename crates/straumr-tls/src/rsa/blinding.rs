@@ -11,17 +11,17 @@
 //! The update is not a bare squaring (OpenSSL's `r ← r²`): every operation
 //! also multiplies in a power `xᵗ` of the refresh-time base `x`, with
 //! `t ∈ 0..16` taken from the per-operation blinder (keyed by the
-//! operation's salt from [`per_op_salt`]), so the blinder walks
+//! operation's salt from [`salt_from`] or [`ambient_salt`]), so the blinder walks
 //! `rₖ₊₁ = rₖ² · x^tₖ`. The table `xᵗ`, `x^(−t)` (both kept with the
 //! `e`-th power where needed) is built once per refresh, the multiplier is
 //! picked by a constant-time scan, so the update is a fixed sequence of two
 //! squarings, two multiplications and two table scans. The fresh `t` is what
 //! keeps two copies of the same state - a key inherited across `fork(2)` -
 //! from replaying each other's blinders: they diverge with probability
-//! 15/16 at every operation. That holds only where the salt is fresh OS
-//! entropy; on a target without an OS source (or when the OS source fails)
-//! the salt is the per-instance one and two forked copies replay each
-//! other. A clone starts with an empty cache.
+//! 15/16 at every operation. That holds only where the salt is fresh
+//! entropy (the caller's source, or the OS); on a target without either the
+//! salt is zero and two forked copies replay each other. A clone starts
+//! with an empty cache.
 //!
 //! Every [`REFRESH_INTERVAL`] operations the pair is re-derived from scratch
 //! (a fresh HMAC-derived `x` and its Fermat inverse through the CRT).
@@ -66,31 +66,42 @@ pub(super) fn derive_seed(limbs: &[u64]) -> [u8; 32] {
     seed
 }
 
-/// A per-key-instance blinding salt: 16 bytes of OS entropy, all-zero when
-/// the target has no OS source or it fails (the blinder then rests on the
-/// key-derived seed and the operation counter alone). Never panics: key
-/// construction and cloning are infallible.
-pub(super) fn instance_salt() -> [u8; 16] {
+/// The salt mixed into one private operation's blinder, drawn from the
+/// caller's entropy source. Every private operation that is handed a source
+/// (PSS signing, `sign_pkcs1v15_with_rng`, the TLS handshake signer) takes
+/// its salt here, so an injected source governs the blinding as well as the
+/// PSS salt, and its failure is reported instead of degrading.
+pub(super) fn salt_from<R: crate::rng::RngCore + ?Sized>(
+    rng: &mut R,
+) -> Result<[u8; 16], crate::rng::RngError> {
+    let mut salt = [0u8; 16];
+    if let Err(error) = rng.try_fill_bytes(&mut salt) {
+        crate::zeroize::Zeroize::zeroize(&mut salt);
+        return Err(error);
+    }
+    Ok(salt)
+}
+
+/// The salt of a private operation whose caller supplied no entropy source
+/// (`sign_pkcs1v15`, raw private operations): fresh OS entropy, or all-zero
+/// when the target has no OS source or it fails. The blinder then rests on
+/// the key-derived seed and the per-key operation counter alone, which still
+/// changes on every operation but is shared by clones and forked copies.
+/// Never panics. Keys hold no salt of their own, so constructing and
+/// cloning a key never touches ambient entropy.
+pub(super) fn ambient_salt() -> [u8; 16] {
     let mut salt = [0u8; 16];
     if !crate::rng::try_os_entropy(&mut salt) {
+        straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
         salt = [0u8; 16];
     }
     salt
 }
 
-/// The salt mixed into one private operation's blinder: fresh OS entropy
-/// when available, else the key's per-instance salt. Never panics.
-pub(super) fn per_op_salt(instance: &[u8; 16]) -> [u8; 16] {
-    let mut salt = [0u8; 16];
-    if crate::rng::try_os_entropy(&mut salt) {
-        salt
-    } else {
-        *instance
-    }
-}
-
-/// Operations between two full re-derivations of the blinding pair.
-pub(super) const REFRESH_INTERVAL: u32 = 64;
+/// Private operations between two full re-derivations of a key's cached
+/// blinding pair (a fresh base and its inverse). Between refreshes the pair
+/// is updated by squaring and a per-operation multiplier.
+pub const REFRESH_INTERVAL: u32 = 64;
 
 /// Size of the per-operation multiplier table (`t ∈ 0..TABLE`).
 const TABLE: usize = 16;
@@ -200,6 +211,9 @@ impl BlindingCache {
     pub(super) fn try_lock(&self) -> Option<BlindingLock<'_>> {
         self.lock
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .inspect_err(|_| {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::TlsBlindingCacheBusy);
+            })
             .ok()?;
         Some(BlindingLock { cache: self })
     }

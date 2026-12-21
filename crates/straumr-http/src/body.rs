@@ -35,9 +35,13 @@ impl Body {
             length,
         }
     }
+    #[cfg(feature = "blocking")]
     /// Isolate potentially blocking reads from every socket pump.
     pub fn reader(reader: impl io::Read + Send + 'static, length: Option<u64>) -> Self {
-        Self::stream(blocking::Unblock::with_capacity(32768, reader), length)
+        Self::stream(
+            blocking::Unblock::with_capacity(crate::limits::BLOCKING_READER_BUFFER, reader),
+            length,
+        )
     }
     #[cfg(feature = "tokio")]
     pub fn tokio(
@@ -168,7 +172,13 @@ impl Multipart {
             Some(salt) => salt,
             None => {
                 let mut salt = [0; 16];
-                getrandom::fill(&mut salt).map_err(|_| Error::RandomUnavailable)?;
+                getrandom::fill(&mut salt)
+                    .inspect_err(|_| {
+                        straumr_diagnostics::report!(
+                            straumr_diagnostics::Event::EntropyUnavailable
+                        );
+                    })
+                    .map_err(|_| Error::RandomUnavailable)?;
                 salt
             }
         };

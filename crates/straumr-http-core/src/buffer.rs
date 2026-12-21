@@ -123,6 +123,10 @@ impl Buffer {
         self.awaiting = false;
     }
 
+    pub(crate) fn storage_capacity(&self) -> usize {
+        self.data.capacity()
+    }
+
     /// Frees the allocation when nothing is buffered or pinned; returns
     /// whether memory was released.
     pub(crate) fn shrink(&mut self) -> bool {

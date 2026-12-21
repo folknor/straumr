@@ -1,17 +1,20 @@
 //! The programs that Unix systems keep their settings behind.
-use crate::{Error, Result, SettingsProgramFailure as Failure};
+use crate::{
+    Error, Result, SettingsProgramFailure as Failure,
+    tuning::{Budget, HELPER_OUTPUT, HELPER_POLL},
+};
 use std::{
     io::{self, Read},
     process::{Command, Stdio},
     sync::mpsc,
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-/// More than any settings dump holds.
-const MAX: u64 = 1 << 20;
+use straumr_tls::Zeroizing;
+
 // A reader whose pipe is still held by a descendant keeps its permit.
-static READERS: async_lock::Semaphore = async_lock::Semaphore::new(16);
+static READERS: async_lock::Semaphore = async_lock::Semaphore::new(crate::tuning::HELPER_READERS);
 
 /// Standard output in the C locale. None when the program is missing or says
 /// it failed, which is how they report that there is nothing to read. An
@@ -20,8 +23,12 @@ pub(crate) fn run(
     program: &'static str,
     args: &[&str],
     timeout: Duration,
-) -> Result<Option<String>> {
+) -> Result<Option<Zeroizing<String>>> {
     let fail = |cause| Error::SettingsProgram { program, cause };
+    let budget = Budget::new(timeout);
+    if timeout.is_zero() {
+        return Err(fail(Failure::Deadline));
+    }
     let slot = READERS
         .try_acquire()
         .ok_or_else(|| fail(Failure::ReaderCapacity))?;
@@ -40,21 +47,30 @@ pub(crate) fn run(
         }
         Err(error) => return Err(fail(Failure::Spawn(error))),
     };
-    let Some(stdout) = child.stdout.take() else {
+    let Some(mut stdout) = child.stdout.take() else {
         return Err(fail(Failure::MissingOutput));
     };
     let (tx, rx) = mpsc::channel();
     // Not joined: a grandchild can hold the pipe open past the kill.
     thread::spawn(move || {
         let _slot = slot;
-        let mut out = Vec::new();
-        let read = stdout.take(MAX).read_to_end(&mut out);
-        drop(tx.send(read.is_ok().then_some(out)));
+        // Read directly into one wiped allocation, including on a read error
+        // or when the caller drops its receiver before the child exits.
+        let mut out = Zeroizing::new(vec![0; HELPER_OUTPUT]);
+        let mut len = 0;
+        while len < out.len() {
+            match stdout.read(&mut out[len..]) {
+                Ok(0) => break,
+                Ok(n) => len += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return,
+            }
+        }
+        drop(tx.send((out, len)));
     });
-    let end = Instant::now() + timeout;
-    let out = match rx.recv_timeout(timeout) {
-        Ok(Some(out)) => Ok(out),
-        Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => Err(Failure::ReadOutput),
+    let out = match rx.recv_timeout(budget.remaining()) {
+        Ok(out) => Ok(out),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(Failure::ReadOutput),
         Err(mpsc::RecvTimeoutError::Timeout) => Err(Failure::Deadline),
     };
     let result = out.and_then(|out| {
@@ -62,25 +78,27 @@ pub(crate) fn run(
             match child.try_wait() {
                 Ok(Some(status)) => break Ok((out, status)),
                 // It can close its output and stay.
-                Ok(None) if Instant::now() < end => thread::sleep(Duration::from_millis(1)),
+                Ok(None) if !budget.remaining().is_zero() => {
+                    thread::sleep(HELPER_POLL.min(budget.remaining()));
+                }
                 Ok(None) => break Err(Failure::Deadline),
                 Err(_) => break Err(Failure::Wait),
             }
         }
     });
-    let (out, status) = result.map_err(|cause| {
+    let ((out, len), status) = result.map_err(|cause| {
         drop(child.kill());
         drop(child.wait());
         fail(cause)
     })?;
-    if out.len() as u64 == MAX {
+    if len == HELPER_OUTPUT {
         return Err(fail(Failure::OutputLimit));
     }
     if !status.success() {
         return Ok(None);
     }
-    String::from_utf8(out)
-        .map(Some)
+    std::str::from_utf8(&out[..len])
+        .map(|text| Some(Zeroizing::new(text.to_owned())))
         .map_err(|_| fail(Failure::InvalidUtf8))
 }
 
@@ -91,12 +109,26 @@ mod tests {
     fn programs_are_bounded() {
         let long = Duration::from_secs(10);
         assert_eq!(
-            run("sh", &["-c", "echo $LC_ALL"], long).unwrap().as_deref(),
+            run("sh", &["-c", "echo $LC_ALL"], long)
+                .unwrap()
+                .as_ref()
+                .map(|s| s.as_str()),
             Some("C\n")
         );
-        assert_eq!(run("sh", &["-c", "echo x; exit 1"], long).unwrap(), None);
-        assert_eq!(run("straumr-no-such-program", &[], long).unwrap(), None);
-        let start = Instant::now();
+        assert!(
+            run("sh", &["-c", "echo x; exit 1"], long)
+                .unwrap()
+                .is_none()
+        );
+        assert!(run("straumr-no-such-program", &[], long).unwrap().is_none());
+        assert!(matches!(
+            run("sh", &["-c", "printf '\\377'"], long),
+            Err(Error::SettingsProgram {
+                cause: Failure::InvalidUtf8,
+                ..
+            })
+        ));
+        let start = crate::tuning::monotonic_now();
         let is_deadline = |result| {
             matches!(
                 result,

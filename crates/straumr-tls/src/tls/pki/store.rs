@@ -2,6 +2,7 @@
 
 use crate::tls::Error;
 use crate::x509::{AnyPublicKey, Certificate, NameConstraints};
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -74,9 +75,16 @@ pub(crate) struct TrustAnchor {
 /// count (every connection built from a [`crate::tls::Config`] takes its own
 /// copy of the store, and a full embedded root bundle is hundreds of parsed
 /// keys and names), and are copied only when a shared store is added to.
+///
+/// Lookups are indexed (anchors by subject, distrust entries by hash), so a
+/// large store costs a handshake nothing per entry. The store is not capped:
+/// everything in it comes from the application, never from a peer, and how
+/// much it trusts is its own choice.
 #[derive(Clone, Default)]
 pub struct RootCertStore {
     anchors: Arc<Vec<TrustAnchor>>,
+    /// Indices into `anchors` by subject `Name` DER, in insertion order.
+    by_subject: Arc<BTreeMap<Vec<u8>, Vec<usize>>>,
     distrusted: Arc<Distrust>,
 }
 
@@ -84,8 +92,8 @@ pub struct RootCertStore {
 /// `SubjectPublicKeyInfo`s and of refused whole certificates (DER).
 #[derive(Clone, Default)]
 struct Distrust {
-    spki_sha256: Vec<[u8; 32]>,
-    cert_sha256: Vec<[u8; 32]>,
+    spki_sha256: BTreeSet<[u8; 32]>,
+    cert_sha256: BTreeSet<[u8; 32]>,
 }
 
 impl Distrust {
@@ -97,10 +105,7 @@ impl Distrust {
 impl RootCertStore {
     /// An empty store.
     pub fn new() -> Self {
-        RootCertStore {
-            anchors: Arc::new(Vec::new()),
-            distrusted: Arc::new(Distrust::default()),
-        }
+        RootCertStore::default()
     }
 
     /// Adds a trust anchor from a DER-encoded root certificate, recording its
@@ -117,11 +122,10 @@ impl RootCertStore {
     /// so deliberately, a root whose `nameConstraints` extension does not
     /// parse is rejected rather than added with its constraints silently
     /// ignored.
-    pub fn add_der(&mut self, der: Vec<u8>) -> Result<(), Error> {
-        self.add_der_checked(der).map_err(|_| Error::BadCertificate)
-    }
-
-    pub(crate) fn add_der_checked(&mut self, der: Vec<u8>) -> Result<(), crate::x509::Error> {
+    ///
+    /// A refused certificate reports why, as the [`crate::x509::Error`] that
+    /// refused it.
+    pub fn add_der(&mut self, der: Vec<u8>) -> Result<(), crate::x509::Error> {
         let (cert, key) = Certificate::decode_checked(der)?;
         let subject_der = cert.subject_der()?.to_vec();
         // An anchor may carry a smaller key than the default policy permits.
@@ -146,6 +150,10 @@ impl RootCertStore {
         let extended_key_usages = cert.extended_key_usages()?;
         let may_issue = anchor_may_issue(is_ca, key_usage);
         let pinned = (!may_issue).then(|| cert.to_der().to_vec());
+        Arc::make_mut(&mut self.by_subject)
+            .entry(subject_der.clone())
+            .or_default()
+            .push(self.anchors.len());
         Arc::make_mut(&mut self.anchors).push(TrustAnchor {
             subject_der,
             key,
@@ -162,8 +170,8 @@ impl RootCertStore {
     }
 
     /// Adds a trust anchor from a PEM-encoded root certificate.
-    pub fn add_pem(&mut self, pem: &str) -> Result<(), Error> {
-        let cert = Certificate::from_pem(pem).map_err(|_| Error::BadCertificate)?;
+    pub fn add_pem(&mut self, pem: &str) -> Result<(), crate::x509::Error> {
+        let cert = Certificate::from_pem(pem)?;
         self.add_der(cert.to_der().to_vec())
     }
 
@@ -183,10 +191,9 @@ impl RootCertStore {
     /// verification refuses such a certificate anywhere in the validated
     /// path, and refuses a trust anchor carrying that key.
     pub fn distrust_spki_sha256(&mut self, spki_sha256: [u8; 32]) {
-        let d = Arc::make_mut(&mut self.distrusted);
-        if !d.spki_sha256.contains(&spki_sha256) {
-            d.spki_sha256.push(spki_sha256);
-        }
+        Arc::make_mut(&mut self.distrusted)
+            .spki_sha256
+            .insert(spki_sha256);
     }
 
     /// Distrusts the one certificate whose DER encoding has this SHA-256
@@ -199,10 +206,9 @@ impl RootCertStore {
     /// [`distrust_spki_sha256`](Self::distrust_spki_sha256) when the key
     /// itself is compromised: it also catches re-issued certificates.
     pub fn distrust_cert_sha256(&mut self, cert_sha256: [u8; 32]) {
-        let d = Arc::make_mut(&mut self.distrusted);
-        if !d.cert_sha256.contains(&cert_sha256) {
-            d.cert_sha256.push(cert_sha256);
-        }
+        Arc::make_mut(&mut self.distrusted)
+            .cert_sha256
+            .insert(cert_sha256);
     }
 
     /// Whether the DER certificate `cert_der` is on this store's distrust
@@ -256,7 +262,8 @@ impl RootCertStore {
     }
 
     /// The distrust list as `(tag, hash)` pairs (`0` = public key, `1` =
-    /// certificate), in insertion order. Folded into session-ticket bindings
+    /// certificate), keys first, each sorted by hash, so the same list
+    /// added in any order gives the same pairs. Folded into session-ticket bindings
     /// next to [`anchor_identities`](Self::anchor_identities).
     pub(crate) fn distrust_identities(&self) -> impl Iterator<Item = (u8, &[u8; 32])> {
         self.distrusted
@@ -274,9 +281,11 @@ impl RootCertStore {
         &'a self,
         name_der: &'n [u8],
     ) -> impl Iterator<Item = &'a TrustAnchor> + use<'a, 'n> {
-        self.anchors
-            .iter()
-            .filter(move |a| a.subject_der.as_slice() == name_der)
+        self.by_subject
+            .get(name_der)
+            .into_iter()
+            .flatten()
+            .filter_map(|&index| self.anchors.get(index))
     }
 
     /// Identity material for each trust anchor, in insertion order: the

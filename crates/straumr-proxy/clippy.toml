@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "use the injected clock or a blocking IO budget" },
+    { path = "std::time::SystemTime::now", reason = "inject the wall-clock source" },
+]

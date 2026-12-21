@@ -177,9 +177,9 @@ pub(crate) fn tls12_rsa_scheme_for(
 /// Signs `content` with an `rsaEncryption` RSA key for a (D)TLS 1.2
 /// handshake signature under `scheme` - one of the RSA-PSS schemes (see
 /// [`sign_rsa_pss`]) or `rsa_pkcs1_sha{256,384,512}` (RSASSA-PKCS1-v1_5
-/// with a DigestInfo over that hash, RFC 5246 §4.7). PKCS#1 v1.5 signing is
-/// deterministic; `rng` only salts PSS. [`Error::UnsupportedKeyType`] for a
-/// non-RSA scheme.
+/// with a DigestInfo over that hash, RFC 5246 §4.7). PKCS#1 v1.5 signatures
+/// are deterministic; `rng` salts PSS and blinds the private operation of
+/// both. [`Error::UnsupportedKeyType`] for a non-RSA scheme.
 pub(crate) fn sign_rsa_tls12<R: RngCore>(
     key: &BoxedRsaPrivateKey,
     scheme: SignatureScheme,
@@ -187,12 +187,15 @@ pub(crate) fn sign_rsa_tls12<R: RngCore>(
     rng: &mut R,
 ) -> Result<Vec<u8>, Error> {
     match scheme {
-        SignatureScheme::RSA_PKCS1_SHA256 => key.sign_pkcs1v15::<Sha256>(content),
-        SignatureScheme::RSA_PKCS1_SHA384 => key.sign_pkcs1v15::<Sha384>(content),
-        SignatureScheme::RSA_PKCS1_SHA512 => key.sign_pkcs1v15::<Sha512>(content),
+        SignatureScheme::RSA_PKCS1_SHA256 => key.sign_pkcs1v15_with_rng::<Sha256, _>(content, rng),
+        SignatureScheme::RSA_PKCS1_SHA384 => key.sign_pkcs1v15_with_rng::<Sha384, _>(content, rng),
+        SignatureScheme::RSA_PKCS1_SHA512 => key.sign_pkcs1v15_with_rng::<Sha512, _>(content, rng),
         _ => return sign_rsa_pss(key, scheme, content, rng),
     }
-    .map_err(|_| Error::HandshakeFailure)
+    .map_err(|error| match error {
+        crate::rsa::Error::Entropy(error) => Error::Entropy(error),
+        _ => Error::HandshakeFailure,
+    })
 }
 
 /// The client borrows the configured entropy source only while creating
@@ -240,7 +243,7 @@ pub(crate) fn leaf_rsa_form(chain: &[Vec<u8>]) -> LeafRsaForm {
     };
     // Only the key's form is read, so a small (legacy) RSA key is classified
     // too; whether it may sign is the signature policy's call.
-    match cert.subject_public_key_insecure() {
+    match cert.subject_public_key_with_rsa_policy(&crate::rsa::RsaPolicy::LEGACY) {
         Ok(AnyPublicKey::Rsa(_)) => LeafRsaForm::RsaEncryption,
         Ok(AnyPublicKey::RsaPss(_, restriction)) => LeafRsaForm::RsaPss(restriction.hash()),
         _ => LeafRsaForm::Other,
@@ -1172,9 +1175,10 @@ mod tests {
         );
         // 512 bits: too small for any PSS digest-length salt and for the
         // SHA-384/512 DigestInfo, but `rsa_pkcs1_sha256` fits (64 ≥ 62).
-        let small = BoxedRsaPrivateKey::from_pkcs8_pem_insecure(include_str!(
-            "../../../testdata/rsa512_selfsigned_key.pem"
-        ))
+        let small = BoxedRsaPrivateKey::from_pkcs8_pem_with_policy(
+            include_str!("../../../testdata/rsa512_selfsigned_key.pem"),
+            &crate::rsa::RsaPolicy::LEGACY,
+        )
         .unwrap();
         assert_eq!(
             tls12_rsa_scheme_for(&small, &offered),

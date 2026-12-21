@@ -187,6 +187,22 @@ fn system_codes_names_and_sizes() {
     }
 }
 
+/// The time Windows is asked at, as a `FILETIME`.
+#[test]
+fn system_filetime() {
+    // 116444736000000000 ticks from 1601 to 1970.
+    assert_eq!(
+        decide::filetime(Some(&Time::from_unix(0))),
+        Ok((0xD53E_8000, 0x019D_B1DE))
+    );
+    // 2026-01-01T00:00:00Z, 134116992000000000 ticks.
+    assert_eq!(
+        decide::filetime(Some(&Time::utc(2026, 1, 1, 0, 0, 0))),
+        Ok((0x9281_0000, 0x01DC_7AB1))
+    );
+    assert_eq!(decide::filetime(None), Err(Alert::InternalError));
+}
+
 #[test]
 fn system_rejections_read_the_same_everywhere() {
     for (here, there) in [
@@ -230,7 +246,8 @@ fn system_trust_replaces_roots() {
         .server_name("server.example")
         .roots(roots)
         .system_trust(&SystemTrust::new().unwrap())
-        .build();
+        .build()
+        .unwrap();
     assert!(crate::tls::Connection::client(&config).is_ok());
     let chain = [other.to_der().to_vec()];
     assert!(config.verify_server_path(&chain).is_err());
@@ -303,7 +320,7 @@ fn ask(chain: &[Vec<u8>], name: &str, extras: &[&Certificate]) -> Result<(), Opt
     #[cfg(windows)]
     {
         let extras: Vec<_> = ders.map(|d| Extra::parse(d).unwrap()).collect();
-        super::windows::check(chain, name, None, &extras).map_err(Some)
+        super::windows::check(chain, name, None, Some(&on_windows::wall()), &extras).map_err(Some)
     }
     #[cfg(not(windows))]
     {
@@ -311,6 +328,7 @@ fn ask(chain: &[Vec<u8>], name: &str, extras: &[&Certificate]) -> Result<(), Opt
         crate::tls::Config::builder()
             .system_trust(&trust)
             .build()
+            .unwrap()
             .verify_server_chain(chain, name)
             .map_err(|e| e.certificate_rejection())
     }
@@ -372,6 +390,31 @@ fn system_self_signed_server() {
     assert!(ask(&chain, "elsewhere", &[&cert]).is_err());
 }
 
+/// Explicit sources replace the environment's: the named file is read, and
+/// one that is missing is an error rather than a fall back to other paths.
+#[cfg(not(windows))]
+#[test]
+fn system_from_sources() {
+    let (cert, _) = Certificate::loopback_server(&years(2024, 2044), &["localhost"]).unwrap();
+    let dir = straumr_test_support::Scratch::new("system-sources");
+    let file = dir.path().join("roots.pem");
+    std::fs::write(&file, crate::der::pem_encode("CERTIFICATE", cert.to_der())).unwrap();
+    let none = Vec::<Vec<u8>>::new;
+    let trust = SystemTrust::from_sources(Some(&file), Some(&[]), none()).unwrap();
+    crate::tls::Config::builder()
+        .system_trust(&trust)
+        .build()
+        .unwrap()
+        .verify_server_chain(&[cert.to_der().to_vec()], "localhost")
+        .unwrap();
+    let absent = dir.path().join("absent.pem");
+    let missing = SystemTrust::from_sources(Some(&absent), Some(&[]), none());
+    assert_eq!(
+        missing.err().map(|e| e.kind()),
+        Some(std::io::ErrorKind::NotFound)
+    );
+}
+
 #[cfg(windows)]
 mod on_windows {
     use super::*;
@@ -384,11 +427,7 @@ mod on_windows {
         let leaf = pki.leaf(&years(2024, 2044), oid::ID_KP_SERVER_AUTH);
         let chain = pki.chain(&leaf);
         let extras = [Extra::parse(pki.root.to_der().to_vec()).unwrap()];
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap();
-        // A minute ago, for clocks read in whole seconds.
-        let now = Time::from_unix(now.as_secs() - 60);
+        let now = wall();
         let until = Some(Time::utc(2044, 1, 1, 0, 0, 0));
         let sign = |b: OcspResponseBuilder| {
             b.sign(&CertSigner::Ecdsa(&pki.issuer))
@@ -407,8 +446,10 @@ mod on_windows {
             )
             .unwrap(),
         );
-        let check =
-            |staple| super::super::windows::check(&chain, "server.example", staple, &extras);
+        let at = wall();
+        let check = |staple| {
+            super::super::windows::check(&chain, "server.example", staple, Some(&at), &extras)
+        };
         assert_eq!(check(Some(&revoked)), Err(Alert::CERTIFICATE_REVOKED));
         // Windows may remember the answer for a serial number. This half only
         // shows that a good response does no harm: none would do as well.
@@ -416,9 +457,35 @@ mod on_windows {
         let good = sign(OcspResponseBuilder::good(&leaf, &pki.middle, now, until).unwrap());
         let chain = pki.chain(&leaf);
         assert_eq!(
-            super::super::windows::check(&chain, "server.example", Some(&good), &extras),
+            super::super::windows::check(&chain, "server.example", Some(&good), Some(&at), &extras),
             Ok(())
         );
+    }
+
+    /// A minute ago, for clocks read in whole seconds.
+    pub(super) fn wall() -> Time {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        Time::from_unix(now.as_secs() - 60)
+    }
+
+    /// Windows checks validity at the time it is given, not its own clock:
+    /// a chain good today is refused at a time past its notAfter, and with
+    /// no time at all nothing is asked.
+    #[test]
+    fn system_verification_time() {
+        let pki = Pki::new();
+        let chain = pki.chain(&pki.leaf(&years(2024, 2044), oid::ID_KP_SERVER_AUTH));
+        let extras = [Extra::parse(pki.root.to_der().to_vec()).unwrap()];
+        let at = |time: Option<&Time>| {
+            super::super::windows::check(&chain, "server.example", None, time, &extras)
+        };
+        assert_eq!(at(Some(&wall())), Ok(()));
+        let later = Time::utc(2050, 1, 1, 0, 0, 0);
+        // Windows picks which fault to name, as in `system_private_root`.
+        assert!(at(Some(&later)).is_err());
+        assert_eq!(at(None), Err(Alert::InternalError));
     }
 
     /// A handle freed twice or too early tends to show with repetition.

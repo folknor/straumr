@@ -22,8 +22,9 @@ conn.respond(&Response::text(200, "ok"), &mut out)?;
 # Ok::<(), straumr_http_core::HttpError>(())
 ```
 
-The smuggling, conformance, and property suites that hold the engine to its
-contract run in straumr-server and straumr-http, which drive it.
+The protocol conformance and property suites run directly against the core
+with its `client` feature enabled. Driver integration suites run in the crates
+that use these engines.
 
 ## Borrowed code
 

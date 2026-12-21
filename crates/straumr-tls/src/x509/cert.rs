@@ -494,7 +494,7 @@ impl Certificate {
                 _ => return Err(Error::Malformed),
             }
         }
-        let key = cert.subject_public_key_insecure()?;
+        let key = cert.subject_public_key_with_rsa_policy(&crate::rsa::RsaPolicy::LEGACY)?;
         Ok((cert, key))
     }
 
@@ -711,16 +711,19 @@ impl Certificate {
         super::AnyPublicKey::from_spki_der(self.spki_der()?)
     }
 
-    /// **Insecure.** [`subject_public_key`](Self::subject_public_key) that
-    /// also accepts RSA keys below 1024 bits (down to
-    /// [`MIN_RSA_INSECURE_BITS`](crate::rsa::MIN_RSA_INSECURE_BITS), 256),
-    /// via [`AnyPublicKey::from_spki_der_insecure`]. Pair it with a policy
-    /// gate such as [`verify_signature_with_policy`](Self::verify_signature_with_policy)
+    /// [`subject_public_key`](Self::subject_public_key) with an RSA key held
+    /// to `rsa`, via [`AnyPublicKey::from_spki_der_with_rsa_policy`].
+    /// [`RsaPolicy::LEGACY`](crate::rsa::RsaPolicy::LEGACY) accepts keys
+    /// down to 256 bits: pair it with a policy gate such as
+    /// [`verify_signature_with_policy`](Self::verify_signature_with_policy)
     /// so the key size is still decided explicitly.
     ///
-    /// [`AnyPublicKey::from_spki_der_insecure`]: super::AnyPublicKey::from_spki_der_insecure
-    pub fn subject_public_key_insecure(&self) -> Result<super::AnyPublicKey, Error> {
-        super::AnyPublicKey::from_spki_der_insecure(self.spki_der()?)
+    /// [`AnyPublicKey::from_spki_der_with_rsa_policy`]: super::AnyPublicKey::from_spki_der_with_rsa_policy
+    pub fn subject_public_key_with_rsa_policy(
+        &self,
+        rsa: &crate::rsa::RsaPolicy,
+    ) -> Result<super::AnyPublicKey, Error> {
+        super::AnyPublicKey::from_spki_der_with_rsa_policy(self.spki_der()?, rsa)
     }
 
     /// `true` when `key` is the subject public key this certificate certifies.
@@ -751,7 +754,7 @@ impl Certificate {
         use super::AnyPublicKey;
         // A pure comparison against a key the caller already holds, so the
         // small-RSA floor of the default parser protects nothing here.
-        let certified = self.subject_public_key_insecure()?;
+        let certified = self.subject_public_key_with_rsa_policy(&crate::rsa::RsaPolicy::LEGACY)?;
         Ok(match (&certified, key) {
             (AnyPublicKey::Rsa(a) | AnyPublicKey::RsaPss(a, _), AnyPublicKey::Rsa(b))
             | (AnyPublicKey::Rsa(a), AnyPublicKey::RsaPss(b, _)) => {
@@ -835,7 +838,8 @@ impl Certificate {
     ///
     /// This is how a non-TLS caller (e.g. an `openssl_x509_verify`
     /// equivalent) opts in to legacy keys: parse the issuer with
-    /// [`subject_public_key_insecure`](Self::subject_public_key_insecure) and
+    /// [`subject_public_key_with_rsa_policy`](Self::subject_public_key_with_rsa_policy)
+    /// under [`RsaPolicy::LEGACY`](crate::rsa::RsaPolicy::LEGACY) and
     /// verify under `SignaturePolicy::modern().with_min_rsa_bits(512)`.
     pub fn verify_signature_with_policy(
         &self,
@@ -4064,14 +4068,15 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let cert = Certificate::from_pem(include_str!("../../testdata/rsa512_selfsigned_cert.pem"))
             .unwrap();
         assert!(cert.subject_public_key().is_err());
-        let key = cert.subject_public_key_insecure().unwrap();
+        let legacy = &crate::rsa::RsaPolicy::LEGACY;
+        let key = cert.subject_public_key_with_rsa_policy(legacy).unwrap();
         match &key {
             AnyPublicKey::Rsa(k) => assert_eq!(k.modulus().bit_len(), 512),
             _ => panic!("expected an RSA key"),
         }
         let spki = cert.spki_der().unwrap();
         assert!(AnyPublicKey::from_spki_der(spki).is_err());
-        assert!(AnyPublicKey::from_spki_der_insecure(spki).is_ok());
+        assert!(AnyPublicKey::from_spki_der_with_rsa_policy(spki, legacy).is_ok());
         assert!(cert.subject_public_key_matches(&key).unwrap());
 
         for policy in [

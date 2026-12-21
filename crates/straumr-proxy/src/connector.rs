@@ -1,14 +1,13 @@
 //! Takes a target through its routes to an open stream.
 use crate::{
-    Error, Handshake, Limits, LoginProvider, Proxy, Resolver, Result, Route, Step, Target,
-    TlsPolicy,
-    handshake::{HANDSHAKE_READ_SIZE, handshake_io_error},
+    Error, Handshake, Limits, LoginProvider, Proxy, Resolver, Result, Route, Target, TlsPolicy,
+    handshake::{Progress, handshake_io_error, poll_drive},
     logins::{Logins, Permit},
     proxy::bare,
     socket::{Driver, Socket, dial, resolve},
     tls::{TlsStream, is_certificate_error},
 };
-use futures_lite::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, future};
+use futures_lite::{AsyncRead, AsyncWrite, future};
 use std::{
     collections::HashMap,
     fmt, io,
@@ -22,14 +21,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_DOWN_PROXIES: usize = 1024;
+// The blocking pool is shared with the rest of the application. Hold the
+// permit until lookup actually returns, even if the caller has timed out.
+static LOOKUPS: async_lock::Semaphore = async_lock::Semaphore::new(crate::tuning::LOOKUP_CAPACITY);
 
 type Observer = dyn Fn(&Target, &Error) + Send + Sync;
 #[derive(Default)]
 struct Shared {
     logins: Logins,
     /// Proxies that could not be reached, and when.
-    down: Mutex<HashMap<String, Instant>>,
+    down: Mutex<HashMap<crate::proxy::ProxyAddr, Instant>>,
 }
 
 /// Opens connections along the routes a `Resolver` chooses. Clones share what
@@ -46,6 +47,9 @@ pub struct ProxyConnector {
     timeout: Duration,
     keepalive: Option<Duration>,
     limits: Limits,
+    down_ttl: Duration,
+    socks_addresses: usize,
+    login_backoff: Duration,
     proxy_tls: TlsPolicy,
     pub(crate) origin_tls: TlsPolicy,
     provider: Option<Arc<dyn LoginProvider>>,
@@ -125,9 +129,12 @@ impl ProxyConnector {
             entropy: Arc::new(straumr_tls::rng::OsRng),
             // Let the proxy report its own timeout before the HTTP client does.
             timeout: straumr_http::socket::DEFAULT_CONNECT_TIMEOUT
-                .saturating_sub(Duration::from_secs(1)),
+                .saturating_sub(crate::tuning::CONNECT_MARGIN),
             keepalive: Some(straumr_http::socket::DEFAULT_TCP_KEEPALIVE),
             limits: Limits::default(),
+            down_ttl: crate::tuning::DOWN_TTL,
+            socks_addresses: crate::tuning::SOCKS_ADDRESSES,
+            login_backoff: crate::tuning::LOGIN_BACKOFF,
             proxy_tls: TlsPolicy::default(),
             origin_tls: TlsPolicy::default(),
             provider: None,
@@ -164,6 +171,24 @@ impl ProxyConnector {
         self
     }
     /// How an `https://` proxy is authenticated.
+    /// How long an unreachable proxy is moved behind other proxies.
+    pub fn with_down_ttl(mut self, ttl: Duration) -> Self {
+        self.down_ttl = ttl;
+        self
+    }
+
+    /// Maximum local addresses tried for an origin through SOCKS.
+    pub fn with_socks_addresses(mut self, addresses: std::num::NonZeroUsize) -> Self {
+        self.socks_addresses = addresses.get();
+        self
+    }
+
+    /// Maximum wait after password attempts that received no verdict.
+    pub fn with_login_backoff(mut self, maximum: Duration) -> Self {
+        self.login_backoff = maximum;
+        self
+    }
+
     pub fn with_proxy_tls(mut self, policy: TlsPolicy) -> Self {
         self.proxy_tls = policy;
         self
@@ -258,8 +283,16 @@ impl ProxyConnector {
         self.clock.now() + self.timeout
     }
     async fn lookup(&self, target: &Target) -> Result<Vec<Route>> {
+        if !self.resolver.needs_worker() {
+            return self.resolver.lookup(target);
+        }
         let (resolver, target) = (self.resolver.clone(), target.clone());
-        blocking::unblock(move || resolver.lookup(&target)).await
+        let permit = LOOKUPS.acquire().await;
+        blocking::unblock(move || {
+            let _permit = permit;
+            resolver.lookup(&target)
+        })
+        .await
     }
     /// `address` replaces the resolved address of the origin. A proxy is
     /// asked for that address then.
@@ -330,7 +363,7 @@ impl ProxyConnector {
                                     let permit = self
                                         .shared
                                         .logins
-                                        .admit_with_clock(proxy, &self.clock)
+                                        .admit_with_clock(proxy, &self.clock, self.login_backoff)
                                         .await?;
                                     // Once the proxy has asked for Digest,
                                     // the password is not sent as Basic.
@@ -364,7 +397,7 @@ impl ProxyConnector {
                     };
                     let e = match until(self.clock.as_ref(), share, attempt).await {
                         Ok(tunnel) => {
-                            self.down().remove(&proxy.to_string());
+                            self.down().remove(&proxy.address());
                             return Ok(tunnel);
                         }
                         Err(e) => e,
@@ -406,20 +439,16 @@ impl ProxyConnector {
         }
         Err(last)
     }
-    fn down(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
-        let mut down = self
-            .shared
-            .down
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn down(&self) -> std::sync::MutexGuard<'_, HashMap<crate::proxy::ProxyAddr, Instant>> {
+        let mut down = crate::util::lock(&self.shared.down);
         let now = self.clock.now();
-        down.retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(300));
+        down.retain(|_, at| now.saturating_duration_since(*at) < self.down_ttl);
         down
     }
     fn mark_down(&self, proxy: &Proxy) {
-        let key = proxy.to_string();
+        let key = proxy.address();
         let mut down = self.down();
-        if down.len() >= MAX_DOWN_PROXIES
+        if down.len() >= crate::tuning::DOWN_CAPACITY
             && !down.contains_key(&key)
             && let Some(oldest) = down
                 .iter()
@@ -437,8 +466,8 @@ impl ProxyConnector {
         let down = self.down();
         if !down.is_empty() {
             for proxies in routes.split_mut(|r| *r == Route::Direct) {
-                proxies.sort_by_key(
-                    |r| matches!(r, Route::Proxy(p) if down.contains_key(&p.to_string())),
+                proxies.sort_by_cached_key(
+                    |r| matches!(r, Route::Proxy(p) if down.contains_key(&p.address())),
                 );
             }
         }
@@ -460,7 +489,7 @@ impl ProxyConnector {
                 .map_err(Error::OriginDial)?
                 .into_iter()
                 .filter(|a| a.is_ipv4() || !v4)
-                .take(4)
+                .take(self.socks_addresses)
                 .map(|a| Target::new(target.scheme(), &a.ip().to_string(), a.port()))
                 .collect::<Result<_>>()?;
             if list.is_empty() {
@@ -473,7 +502,7 @@ impl ProxyConnector {
         let mut permit = self
             .shared
             .logins
-            .admit_with_clock(proxy, &self.clock)
+            .admit_with_clock(proxy, &self.clock, self.login_backoff)
             .await?;
         let mut left = targets.len();
         for target in &targets {
@@ -559,59 +588,41 @@ async fn negotiate(
     seen: &AttemptProgress,
     permit: &mut Option<Permit>,
 ) -> Result<bool> {
-    let mut buf = [0; HANDSHAKE_READ_SIZE];
     let mut flushed = true;
-    loop {
-        let max = match handshake.step() {
-            Step::Open => return Ok(true),
-            Step::Reconnect => return Ok(false),
-            Step::Send(bytes) => {
-                // Release the borrow before using the handshake across IO.
-                let bytes = bytes.to_vec();
-                let mut secret = permit.as_mut().filter(|_| handshake.holds_secret());
-                let write = std::future::poll_fn(|cx| {
-                    // Asked each time, since the socket can take a while to have
-                    // room and the password can be refused elsewhere meanwhile.
-                    if let Some(permit) = &mut secret {
-                        if let Err(e) = permit.check() {
-                            return Poll::Ready(Err(e));
-                        }
-                        permit.pending = true;
-                    }
-                    Pin::new(&mut *io)
-                        .poll_write(cx, &bytes)
-                        .map_err(handshake_io_error)
-                });
-                match write.await? {
-                    0 => return Err(handshake.eof()),
-                    n => handshake.sent(n),
+    let progress = std::future::poll_fn(|cx| {
+        let io = std::cell::RefCell::new((&mut *io, cx));
+        let permit = std::cell::RefCell::new(&mut *permit);
+        poll_drive(
+            handshake,
+            &mut flushed,
+            |bytes, secret| {
+                if secret && let Some(permit) = permit.borrow_mut().as_mut() {
+                    permit.check()?;
+                    permit.pending = true;
                 }
-                flushed = false;
-                continue;
-            }
-            Step::Receive(max) => max.min(buf.len()),
-        };
-        if !std::mem::replace(&mut flushed, true) {
-            io.flush().await.map_err(handshake_io_error)?;
-        }
-        let n = io.read(&mut buf[..max]).await.map_err(handshake_io_error)?;
-        if n == 0 {
-            return Err(handshake.eof());
-        }
-        seen.answered.store(true, Relaxed);
-        let result = handshake.received(&buf[..n]);
-        // Only a whole reply says anything about the password.
-        let settled = match &result {
-            Ok(()) => !matches!(handshake.step(), Step::Receive(_)),
-            Err(e) => !matches!(e, Error::Protocol(_)),
-        };
-        if let Some(permit) = permit
-            && settled
-        {
-            permit.pending = false;
-        }
-        result?;
-    }
+                let (io, cx) = &mut *io.borrow_mut();
+                Pin::new(&mut **io)
+                    .poll_write(cx, bytes)
+                    .map_err(handshake_io_error)
+            },
+            || {
+                let (io, cx) = &mut *io.borrow_mut();
+                Pin::new(&mut **io).poll_flush(cx)
+            },
+            |buf| {
+                let (io, cx) = &mut *io.borrow_mut();
+                Pin::new(&mut **io).poll_read(cx, buf)
+            },
+            |settled| {
+                seen.answered.store(true, Relaxed);
+                if settled && let Some(permit) = permit.borrow_mut().as_mut() {
+                    permit.pending = false;
+                }
+            },
+        )
+    })
+    .await?;
+    Ok(matches!(progress, Progress::Open))
 }
 
 /// The socket to a proxy under TLS. It notes the first byte the proxy

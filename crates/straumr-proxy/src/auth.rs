@@ -68,6 +68,7 @@ impl LoginPolicy {
     pub fn allows(&self, proxy: &Proxy) -> bool {
         let host = proxy.host();
         let host = host.trim_end_matches('.');
+        // A wildcard grants access to subdomains only. List the apex separately.
         let listed = self.hosts.iter().any(|h| match h.strip_prefix("*.") {
             Some(below) => host
                 .strip_suffix(below)
@@ -77,8 +78,30 @@ impl LoginPolicy {
         listed
             && (self.plain
                 || proxy.scheme == crate::Scheme::Https
+                // Password disclosure requires a literal loopback address.
                 || crate::proxy::ip(&proxy.host).is_some_and(|a| a.is_loopback()))
     }
+}
+
+/// Whether a 407 rejects the password, allowing for a changed Digest nonce
+/// and for Basic sent to a Digest-only proxy.
+pub(crate) fn password_refused(
+    sent: bool,
+    previous_digest: Option<&crate::digest::Session>,
+    offered_digest_stale: Option<bool>,
+    offers_basic: bool,
+) -> bool {
+    match (previous_digest, offered_digest_stale) {
+        (Some(last), Some(stale)) => !stale && !last.proven(),
+        (Some(_), None) => true,
+        (None, Some(_)) => sent && offers_basic,
+        (None, None) => sent,
+    }
+}
+
+pub(crate) fn windows_account(user: &str) -> (&str, &str) {
+    // A UPN is passed intact with an empty domain.
+    user.split_once('\\').unwrap_or(("", user))
 }
 
 #[cfg(test)]

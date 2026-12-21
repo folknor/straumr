@@ -104,6 +104,28 @@ pub(super) fn check_size(chain: &[Vec<u8>]) -> Result<(), AlertDescription> {
     crate::tls::pki::check_chain_size(chain).map_err(|_| AlertDescription::BadCertificate)
 }
 
+/// The verification time as a Windows `FILETIME`, low word first: 100 ns
+/// ticks since 1601-01-01 UTC. Windows checks validity at this time, the one
+/// the configuration's clock gave, not at its own. No time, or one past what
+/// a `FILETIME` holds, is a failure to check, not a statement about the
+/// certificate.
+pub(super) fn filetime(time: Option<&crate::x509::Time>) -> Result<(u32, u32), AlertDescription> {
+    const FROM_1601: u64 = 11_644_473_600;
+    const TICKS: u64 = 10_000_000;
+    let failed = AlertDescription::InternalError;
+    let unix = time
+        .and_then(crate::x509::Time::to_unix_checked)
+        .ok_or(failed)?;
+    let ticks = unix
+        .checked_add(FROM_1601)
+        .and_then(|secs| secs.checked_mul(TICKS))
+        .filter(|ticks| i64::try_from(*ticks).is_ok())
+        .ok_or(failed)?;
+    let low = u32::try_from(ticks & 0xFFFF_FFFF).map_err(|_| failed)?;
+    let high = u32::try_from(ticks >> 32).map_err(|_| failed)?;
+    Ok((low, high))
+}
+
 /// The name as a NUL-terminated wide string. It arrives normalised, so a
 /// final dot or a NUL in it is a mistake.
 pub(super) fn wide(name: &str) -> Result<Vec<u16>, AlertDescription> {

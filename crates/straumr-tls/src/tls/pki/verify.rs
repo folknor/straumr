@@ -26,6 +26,7 @@
 
 use super::crls::CrlStore;
 use super::store::{RootCertStore, TrustAnchor};
+use crate::rsa::RsaPolicy;
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::Error;
 use crate::x509::{AnyPublicKey, Certificate, KeyUsageBits, Time, Validity, oid};
@@ -76,17 +77,19 @@ impl LeafIssuer {
     }
 }
 
-/// RSA keys below this many bits are only parsed when the policy in force
-/// admits them ([`policy_parses_small_rsa`]).
-const RSA_PARSE_FLOOR_BITS: u32 = 1024;
-
-/// Whether `policy` has been lowered below the RSA parse floor (via
-/// `SignaturePolicy::with_min_rsa_bits` / `ConfigBuilder::min_rsa_key_bits`),
-/// so a peer key under 1024 bits must be parsed for the policy to judge it.
-/// Under the default 2048-bit floor this is `false` and keys are parsed
-/// exactly as before.
-fn policy_parses_small_rsa(policy: &SignaturePolicy) -> bool {
-    policy.min_rsa_bits < RSA_PARSE_FLOOR_BITS
+/// The RSA parse bounds `policy` calls for: [`RsaPolicy::DEFAULT`], or
+/// [`RsaPolicy::LEGACY`] when the policy has been lowered below the default
+/// parse floor (via `SignaturePolicy::with_min_rsa_bits` /
+/// `ConfigBuilder::min_rsa_key_bits`), so a peer key that small must be
+/// parsed for the policy to judge it. Under the default 2048-bit signature
+/// floor this is the default.
+fn rsa_parse_policy(policy: &SignaturePolicy) -> RsaPolicy {
+    let floor = u32::try_from(RsaPolicy::DEFAULT.min_bits).unwrap_or(u32::MAX);
+    if policy.min_rsa_bits < floor {
+        RsaPolicy::LEGACY
+    } else {
+        RsaPolicy::DEFAULT
+    }
 }
 
 // The generic X.509 parser recognises more key types than this TLS profile.
@@ -131,19 +134,13 @@ pub(super) fn check_key(
 }
 
 /// The subject key of `cert`, parsed with the RSA floor `policy` calls for:
-/// the default 1024-bit parse floor, or - when the policy has been lowered
-/// below it - down to `rsa::MIN_RSA_INSECURE_BITS`. Every use of the key in
-/// the TLS engines still passes `policy.permits`, which applies the
-/// policy's own `min_rsa_bits`.
+/// [`rsa_parse_policy`]. Every use of the key in the TLS engines still
+/// passes `policy.permits`, which applies the policy's own `min_rsa_bits`.
 pub(crate) fn cert_key(
     cert: &Certificate,
     policy: &SignaturePolicy,
 ) -> Result<AnyPublicKey, crate::x509::Error> {
-    let key = if policy_parses_small_rsa(policy) {
-        cert.subject_public_key_insecure()
-    } else {
-        cert.subject_public_key()
-    }?;
+    let key = cert.subject_public_key_with_rsa_policy(&rsa_parse_policy(policy))?;
     check_key(&key, policy)?;
     Ok(key)
 }
@@ -153,11 +150,7 @@ pub(crate) fn spki_key(
     spki: &[u8],
     policy: &SignaturePolicy,
 ) -> Result<AnyPublicKey, crate::x509::Error> {
-    let key = if policy_parses_small_rsa(policy) {
-        AnyPublicKey::from_spki_der_insecure(spki)
-    } else {
-        AnyPublicKey::from_spki_der(spki)
-    }?;
+    let key = AnyPublicKey::from_spki_der_with_rsa_policy(spki, &rsa_parse_policy(policy))?;
     check_key(&key, policy)?;
     Ok(key)
 }
@@ -228,7 +221,7 @@ pub(crate) fn verify_chain_with_crls(
     now: Option<&Time>,
     policy: &SignaturePolicy,
 ) -> Result<AnyPublicKey, Error> {
-    let now = now.ok_or(Error::CertificateExpired)?;
+    let now = now.ok_or(Error::NoVerificationTime)?;
     verify_chain_with_crls_for_purpose(store, crls, chain, Some(now), policy, ChainPurpose::Server)
 }
 
@@ -339,27 +332,30 @@ pub(crate) fn verify_chain_with_crls_for_purpose(
 /// The chain is validated against `roots` for [`ChainPurpose::Client`] (a
 /// leaf carrying `extKeyUsage` must list `id-kp-clientAuth`), every chain
 /// signature is held to `policy`, and `crls` is consulted. The validity
-/// period is checked at `verification_time` when the caller pinned one, at
-/// the system clock otherwise.
-///
-/// Fail with [`Error::CertificateExpired`] if neither clock is available.
+/// period is checked at `now`, from [`verification_time`].
 pub(crate) fn verify_client_chain(
     roots: &RootCertStore,
     crls: &CrlStore,
     chain: &[Vec<u8>],
-    verification_time: Option<&Time>,
+    now: &Time,
     policy: &SignaturePolicy,
 ) -> Result<AnyPublicKey, Error> {
-    let now = verification_time
-        .cloned()
-        .or_else(system_now)
-        .ok_or(Error::CertificateExpired)?;
-    verify_chain_with_crls_for_purpose(roots, crls, chain, Some(&now), policy, ChainPurpose::Client)
+    verify_chain_with_crls_for_purpose(roots, crls, chain, Some(now), policy, ChainPurpose::Client)
 }
 
-/// Read UTC from the system clock, if available.
-fn system_now() -> Option<Time> {
-    crate::tls::Clock::unix_seconds(&crate::tls::SystemClock).map(Time::from_unix)
+/// The one rule for the time a live verification checks validity at, in
+/// every engine and every `Config` entry point: the pinned
+/// `verification_time` if there is one, else the configured clock. Neither
+/// is [`Error::NoVerificationTime`]: checking with no time would skip every
+/// notBefore, notAfter and OCSP freshness check, so it fails closed.
+pub(crate) fn verification_time(
+    pinned: Option<&Time>,
+    clock: &dyn crate::tls::Clock,
+) -> Result<Time, Error> {
+    pinned
+        .cloned()
+        .or_else(|| clock.unix_seconds().map(Time::from_unix))
+        .ok_or(Error::NoVerificationTime)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1369,12 +1365,12 @@ impl crate::tls::Config {
     /// Validate a server path without a service identity. This alone does
     /// not authenticate any hostname. Use verify_server_chain for TLS.
     pub fn verify_server_path(&self, chain: &[Vec<u8>]) -> Result<(), Error> {
-        let now = self.verification_time.clone().or_else(system_now);
+        let now = verification_time(self.verification_time.as_ref(), &*self.clock)?;
         verify_chain_with_crls(
             &self.roots,
             &self.crls,
             chain,
-            now.as_ref(),
+            Some(&now),
             &self.signature_policy,
         )
         .map(|_| ())
@@ -1392,11 +1388,12 @@ impl crate::tls::Config {
     /// configured roots when there is no separate client-auth store.
     /// Applications still need to authorize the certified client identity.
     pub fn verify_client_chain(&self, chain: &[Vec<u8>]) -> Result<(), Error> {
+        let now = verification_time(self.verification_time.as_ref(), &*self.clock)?;
         verify_client_chain(
             self.client_auth.as_ref().map_or(&self.roots, |a| &a.roots),
             &self.crls,
             chain,
-            self.verification_time.as_ref(),
+            &now,
             &self.signature_policy,
         )
         .map(|_| ())
@@ -2357,10 +2354,7 @@ mod tests {
         let mismatched = Certificate::from_der(der).unwrap();
 
         let mut store = RootCertStore::new();
-        assert_eq!(
-            store.add_der(mismatched.to_der().to_vec()),
-            Err(Error::BadCertificate)
-        );
+        assert!(store.add_der(mismatched.to_der().to_vec()).is_err());
 
         let with_sha1 = SignaturePolicy::modern().permit("rsa-pkcs1-sha1");
         assert!(matches!(
@@ -4499,10 +4493,7 @@ mod tests {
         let (root, _int, _leaf) =
             build_anchor_nc_chain(Some(garbage_nc), "int.good.example", "host.good.example");
         let mut store = RootCertStore::new();
-        assert!(matches!(
-            store.add_der(root.to_der().to_vec()),
-            Err(Error::BadCertificate)
-        ));
+        assert!(store.add_der(root.to_der().to_vec()).is_err());
         assert!(store.is_empty());
     }
 
@@ -5136,7 +5127,9 @@ mod tests {
         leaf: &Certificate,
     ) -> Result<(), Error> {
         let mut store = RootCertStore::new();
-        store.add_der(root.to_der().to_vec())?;
+        store
+            .add_der(root.to_der().to_vec())
+            .map_err(|_| Error::BadCertificate)?;
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
         verify_chain(
             &store,

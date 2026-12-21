@@ -931,8 +931,11 @@ mod tests {
         };
         let mut data = [0u8; 7 * 128];
         for (name, supported, kernel) in kernels {
-            if !supported {
-                std::eprintln!("sha512 {name}: SKIPPED (CPU lacks the features)");
+            if !crate::cpu::report_kernel(
+                "sha512",
+                &format_args!("{name} kernel vs software"),
+                supported,
+            ) {
                 continue;
             }
             for round in 0..200 {
@@ -959,11 +962,13 @@ mod tests {
         // See the note in `sha1.rs`: report skip-vs-run so a green suite is not
         // mistaken for evidence that the hardware kernel ran. On x86 this is the
         // SHA512-extension path, which no CPU here can reach yet.
-        if !super::super::sha_hw::sha512_supported() {
-            std::eprintln!("hw-sha512: SKIPPED (no hardware SHA-512 on this CPU)");
+        if !crate::cpu::report_kernel(
+            "sha512",
+            &"hardware kernel vs software",
+            super::super::sha_hw::sha512_supported(),
+        ) {
             return;
         }
-        std::eprintln!("hw-sha512: RUNNING against hardware backend");
         let mut s = 0x0123_4567_89ab_cdefu64;
         let mut next = || {
             s ^= s << 13;

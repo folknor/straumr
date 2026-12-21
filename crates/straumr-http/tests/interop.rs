@@ -1,4 +1,4 @@
-#![cfg(feature = "high-level-client")]
+#![cfg(all(feature = "high-level-client", feature = "blocking"))]
 use serde_json::Value;
 use std::{
     io::{BufRead, BufReader, Cursor},

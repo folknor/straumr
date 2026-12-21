@@ -19,7 +19,6 @@ pub mod rng;
 pub mod rsa;
 pub mod signature_registry;
 // The two roles share the connection state machine and handover helpers.
-#[cfg_attr(not(all(feature = "client", feature = "server")), allow(dead_code))]
 pub mod tls;
 
 /// ALPN protocol identifier for HTTP/1.1.

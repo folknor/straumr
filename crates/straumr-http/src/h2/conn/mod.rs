@@ -693,6 +693,10 @@ impl<R: Role> Connection<R> {
     /// or behind a trusted proxy for cleartext). Its `SETTINGS` are already
     /// in [`output`](Self::output): the server preface needs no wait.
     fn with_config(config: Config) -> Self {
+        // The synthetic HTTP/1 head also has its own parser ceilings.
+        let header_list_bytes = config.max_header_list_size as usize;
+        let synthetic_bytes = header_list_bytes.saturating_add(64).min(16 * 1024 * 1024);
+        let synthetic_fields = (header_list_bytes / 32 + 2).min(65_536);
         let mut conn = Self {
             config,
             state: if R::CLIENT {
@@ -717,10 +721,14 @@ impl<R: Role> Connection<R> {
             synth: Vec::new(),
             slots: Vec::new(),
             limits: Limits::new()
-                .with_max_start_line(config.max_header_list_size as usize + 64)
-                .with_max_header_bytes(config.max_header_list_size as usize + 64)
-                .with_max_field_line(config.max_header_list_size as usize + 64)
-                .with_max_headers(config.max_header_list_size as usize / 32 + 2)
+                .try_with_max_start_line(synthetic_bytes)
+                .unwrap()
+                .try_with_max_header_bytes(synthetic_bytes)
+                .unwrap()
+                .try_with_max_field_line(synthetic_bytes)
+                .unwrap()
+                .try_with_max_headers(synthetic_fields)
+                .unwrap()
                 .with_max_body(u64::MAX),
             scratch_fields: Vec::new(),
             scratch_spans: Vec::new(),

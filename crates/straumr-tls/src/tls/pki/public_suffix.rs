@@ -24,8 +24,15 @@ mod list;
 /// suffix under the PSL algorithm: an exception rule says it is not, an
 /// exact rule or a wildcard over its parent says it is, and any single
 /// label is one by the implicit `*` rule, known TLD or not.
+///
+/// Only the ICANN section is consulted: private-section names such as
+/// `github.io` are not public suffixes here. Without the `public-suffix`
+/// feature only the implicit rule is left and every multi-label name is
+/// reported as not a public suffix, so a caller that must not reach one
+/// (`co.uk`, `ca.us`) needs its own refusal when the feature is off.
 #[cfg(feature = "public-suffix")]
-pub(crate) fn is_public_suffix(name: &str) -> bool {
+#[must_use]
+pub fn is_public_suffix(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     let found = |table: &[&str], key: &str| table.binary_search(&key).is_ok();
     if found(list::EXCEPTION, &name) {
@@ -43,7 +50,8 @@ pub(crate) fn is_public_suffix(name: &str) -> bool {
 /// Without the list, only the implicit `*` rule: a single label is a public
 /// suffix, any longer name is not. See the module docs for what this loses.
 #[cfg(not(feature = "public-suffix"))]
-pub(crate) fn is_public_suffix(name: &str) -> bool {
+#[must_use]
+pub fn is_public_suffix(name: &str) -> bool {
     !name.contains('.')
 }
 
@@ -57,6 +65,37 @@ mod tests {
         for table in [list::EXACT, list::WILDCARD, list::EXCEPTION] {
             assert!(table.windows(2).all(|w| w[0] < w[1]));
         }
+    }
+
+    /// The table's provenance is stated three times: in its generated
+    /// header, in the generator's pin and in the crate's NOTICE. They must
+    /// agree. Regenerating the table itself is not part of the build: the
+    /// upstream input is not vendored, since the table is already that data
+    /// in matchable form, and only the generator's `--check` with the
+    /// recorded input compares the two.
+    #[test]
+    fn provenance_agrees_with_notice_and_generator() {
+        let table = include_str!("public_suffix_list.rs");
+        let header = |key: &str| {
+            table
+                .lines()
+                .find_map(|line| line.strip_prefix(key))
+                .unwrap_or_else(|| panic!("no {key:?} in the table header"))
+                .trim()
+        };
+        let revision = header("// publicsuffix/list revision:");
+        let digest = header("// Input SHA-256:");
+        assert_eq!(revision.len(), 40);
+        assert_eq!(digest.len(), 64);
+        let notice = include_str!("../../../NOTICE");
+        assert!(
+            notice.contains(&format!("commit {revision}")),
+            "NOTICE revision"
+        );
+        assert!(notice.contains(digest), "NOTICE digest");
+        let generator = include_str!("public_suffix_list.py");
+        let pin = format!("\"{digest}\":\n        \"{revision}\"");
+        assert!(generator.contains(&pin), "generator pin");
     }
 
     #[cfg(not(feature = "public-suffix"))]

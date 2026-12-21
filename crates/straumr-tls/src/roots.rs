@@ -346,7 +346,7 @@ mod native {
         let mut loaded = 0;
         let mut add = |der: Vec<u8>| -> Result<(), crate::x509::Error> {
             if seen.insert(crate::hash::sha256(&der)) {
-                store.add_der_checked(der)?;
+                store.add_der(der)?;
                 loaded += 1;
             }
             Ok(())

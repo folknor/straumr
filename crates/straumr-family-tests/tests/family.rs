@@ -64,6 +64,7 @@ fn client_tls(roots: RootCertStore) -> tls::Config {
         .roots(roots)
         .server_name("localhost")
         .build()
+        .unwrap()
 }
 
 fn socket_timeouts(socket: &TcpStream) {

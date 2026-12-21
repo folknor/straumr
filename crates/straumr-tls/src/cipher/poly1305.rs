@@ -1484,11 +1484,7 @@ mod tests {
         let ifma = super::ifma::supported();
         let avx2 = super::simd::supported();
         for (name, on) in [("avx512-ifma 4x8-way", ifma), ("avx2 2x4-way", avx2)] {
-            if on {
-                std::eprintln!("poly1305: RUNNING {name} kernel vs scalar");
-            } else {
-                std::eprintln!("poly1305: SKIPPED {name} kernel (not supported here)");
-            }
+            crate::cpu::report_kernel("poly1305", &format_args!("{name} kernel vs scalar"), on);
         }
 
         let mut state = 0x243f_6a88_85a3_08d3u64;

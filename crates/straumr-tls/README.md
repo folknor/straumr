@@ -1,7 +1,7 @@
 # straumr-tls
 
-A Rust TLS client and server with a sans-I/O core. The default features are
-`client`, `server` and `webpki-roots`. Each role enables its constructor.
+A Rust TLS client and server with a sans-I/O core. Both roles are always
+available. The defaults enable `webpki-roots` and `public-suffix`.
 With `native-roots`, the configured trust store also loads the Linux system
 bundle. An explicit `RootCertStore::new()` starts empty.
 
@@ -12,7 +12,7 @@ use std::{io::Write, net::TcpStream};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let roots = RootCertStore::configured()?;
     let config = Config::builder().os_rng().roots(roots)
-        .server_name("example.com").alpn(vec![b"http/1.1".to_vec()]).build();
+        .server_name("example.com").alpn(vec![b"http/1.1".to_vec()]).build()?;
     let tcp = TcpStream::connect("example.com:443")?;
     let mut tls = TlsStream::new(tcp, Connection::client(&config)?)?;
     tls.write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")?;

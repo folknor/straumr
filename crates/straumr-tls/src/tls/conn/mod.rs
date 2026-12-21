@@ -70,7 +70,7 @@ use alloc::vec::Vec;
 /// protocol version the engine is configured to negotiate (the TLS 1.2
 /// engine merges its AEAD and `tls-legacy` CBC tables per min/max version),
 /// so an empty intersection means no enabled version has anything left.
-/// That surfaces as [`Error::NoUsableCipherSuites`] instead of silently
+/// That surfaces as [`ConfigError::NoUsableCipherSuites`](crate::tls::ConfigError::NoUsableCipherSuites) instead of silently
 /// widening the offer back to the full set: a typo'd suite ID must not
 /// re-enable suites the caller deliberately disabled. A restriction that
 /// matches only SOME of the engine's versions is fine - the unmatched
@@ -89,7 +89,9 @@ pub(crate) fn select_offered_suites(
                 .filter(|s| supported.contains(s))
                 .collect();
             if picked.is_empty() {
-                Err(crate::tls::Error::NoUsableCipherSuites)
+                Err(crate::tls::Error::Config(
+                    crate::tls::ConfigError::NoUsableCipherSuites,
+                ))
             } else {
                 Ok(picked)
             }
@@ -163,7 +165,9 @@ mod select_suites_tests {
         let tls12 = [CipherSuite(0xC02F), CipherSuite(0xC030)];
         assert_eq!(
             select_offered_suites(&r, &tls12),
-            Err(crate::tls::Error::NoUsableCipherSuites)
+            Err(crate::tls::Error::Config(
+                crate::tls::ConfigError::NoUsableCipherSuites,
+            ))
         );
     }
 
@@ -174,7 +178,9 @@ mod select_suites_tests {
         let r = Some(alloc::vec![]);
         assert_eq!(
             select_offered_suites(&r, &[A, B, C]),
-            Err(crate::tls::Error::NoUsableCipherSuites)
+            Err(crate::tls::Error::Config(
+                crate::tls::ConfigError::NoUsableCipherSuites,
+            ))
         );
     }
 }
@@ -183,7 +189,7 @@ mod select_suites_tests {
 ///
 /// The test certificates are valid 2024-01-01 .. 2034-01-01. Without the
 /// `std` feature there is no clock, and a verifying client with no
-/// `verification_time` fails closed (`BadCertificate`), so the fixtures pin
+/// `verification_time` fails closed (`NoVerificationTime`), so the fixtures pin
 /// a time inside that window. Under `std` this matches what the system
 /// clock would give, and keeps the runs reproducible. Tests exercising a
 /// different time (expired chains, CRL windows) still override the field.
@@ -1737,7 +1743,7 @@ mod loopback_tests {
         let mut records = 0;
         let mut off = 0;
         while let Some(rec) = crate::tls::codec::read_record(&s[off..]).unwrap() {
-            assert!(rec.fragment.len() <= (1 << 14) + 256);
+            assert!(rec.fragment.len() <= crate::tls::codec::MAX_FRAGMENT);
             records += 1;
             off += rec.len;
         }
@@ -4705,7 +4711,7 @@ mod tls12_loopback_tests {
         .unwrap();
         let der = cert.to_der().to_vec();
         assert!(
-            der.len() > (1 << 14),
+            der.len() > crate::tls::codec::MAX_PLAINTEXT_FRAGMENT,
             "the certificate must exceed one record"
         );
         (

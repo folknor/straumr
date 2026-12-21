@@ -1,16 +1,3 @@
-http-net | https://github.com/jamesgober/http-net
-Commit 63f04e036aa95181cbb883a6850a6fa28b356f05
-License: MIT OR Apache-2.0 (LICENSES/http-net-APACHE, LICENSES/http-net-MIT)
-MIT: Copyright (c) 2026 James Gober
-Apache-2.0: Copyright 2025 James Gober.
-Server tests (tests/upstream_*.rs). Renamed crate references, removed
-client-only test cases, and normalized punctuation for the workspace.
-Changed the tests that cover buffer compaction, polling during an early
-streamed response, the IP-literal and Transfer-Encoding grammars, and
-combined request head limits. The server engine, response writer, and
-shared HTTP types came from http-net too and now live in straumr-http-core,
-whose NOTICE covers them.
-
 serve-net | https://github.com/jamesgober/serve-net
 Commit 295bc9b32eb8894eed7e3e82dbf3bb3b3c4396fb
 License: MIT (LICENSES/serve-net-MIT)

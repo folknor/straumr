@@ -247,7 +247,7 @@ mod pac {
         let manual = system(&gone, PacFailure::NextSource).lookup(&target);
         assert!(matches!(&manual.unwrap()[..], [Route::Proxy(p)] if p.host() == "manual"));
         let strict = system(&gone, PacFailure::Error).lookup(&target);
-        assert!(matches!(strict, Err(Error::Pac(_))));
+        assert!(matches!(strict, Err(Error::PacLookup { .. })));
         assert!(Resolver::pac_url(&gone).lookup(&target).is_err());
         // A server that answers and a script that is broken are never passed
         // over, whatever the policy.
@@ -260,13 +260,31 @@ mod pac {
         ] {
             let url = script_server(reply);
             let result = system(&url, PacFailure::NextSource).lookup(&target);
-            assert!(matches!(result, Err(Error::Pac(_))), "{result:?}");
+            assert!(matches!(result, Err(Error::PacLookup { .. })), "{result:?}");
         }
+        let url = script_server(format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{}/private-pac-token\r\nContent-Length: 0\r\n\r\n",
+            dead(),
+        ));
+        let error = system(&url, PacFailure::NextSource)
+            .lookup(&target)
+            .unwrap_err();
+        assert!(matches!(
+            &error,
+            Error::PacLookup {
+                discovery: straumr_proxy::PacDiscovery::Named,
+                cause: straumr_proxy::PacFailureCause::Fetch(
+                    "the script redirect could not be followed"
+                ),
+            }
+        ));
+        assert!(std::error::Error::source(&error).is_some());
+        assert!(!format!("{error:?} {error}").contains("private-pac-token"));
         // Nor is one whose server cannot prove who it is.
         let (https, _, _) = https_origin();
         let url = format!("https://localhost:{}/p", https.port());
         let result = system(&url, PacFailure::NextSource).lookup(&target);
-        assert!(matches!(result, Err(Error::Pac(_))));
+        assert!(matches!(result, Err(Error::PacLookup { .. })));
     }
     #[test]
     fn scripts_from_files_and_text() {
@@ -337,6 +355,34 @@ fn forward_absolute_form_and_redirect_isolation() {
 }
 
 #[test]
+fn forward_health_tracks_establishing_the_proxy_connection() {
+    use std::{io::Write, net::TcpListener};
+    use straumr_proxy::{Proxy, Route};
+    let first = dead();
+    let second = serve(|mut socket| {
+        head(&mut socket);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+    });
+    let client = forward(ProxyConnector::new(Resolver::routes(
+        [first, second]
+            .into_iter()
+            .map(|addr| Route::Proxy(Proxy::parse(&format!("http://{addr}")).unwrap()))
+            .collect(),
+    )));
+    let request = || Request::get("http://origin.invalid/").unwrap();
+    assert_eq!(client.send(request()).unwrap().text().unwrap(), "ok");
+    let reappeared = TcpListener::bind(first).unwrap();
+    reappeared.set_nonblocking(true).unwrap();
+    assert_eq!(client.send(request()).unwrap().text().unwrap(), "ok");
+    assert_eq!(
+        reappeared.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn forward_407_is_terminal_and_remembered() {
     use std::io::Write;
     use straumr_http::Error;
@@ -357,12 +403,19 @@ fn forward_407_is_terminal_and_remembered() {
             c.send(Request::new(straumr_http::Method::POST, "http://example.invalid/").unwrap())
                 .err()
         };
-        assert_eq!(send(), Some(error));
+        let challenged = send().unwrap();
+        assert_eq!(challenged, error);
+        let cause = std::error::Error::source(&challenged)
+            .and_then(|e| e.downcast_ref::<straumr_proxy::Error>());
+        assert!(match login {
+            "" => matches!(cause, Some(straumr_proxy::Error::AuthenticationRequired)),
+            _ => matches!(cause, Some(straumr_proxy::Error::AuthenticationRejected)),
+        });
         if !login.is_empty() {
-            assert_eq!(send(), Some(error));
+            assert_eq!(send().as_ref(), Some(&error));
             assert_eq!(log.lock().unwrap().len(), 1);
             route.clear_refusals();
-            assert_eq!(send(), Some(error));
+            assert_eq!(send().as_ref(), Some(&error));
             assert_eq!(log.lock().unwrap().len(), 2);
         } else {
             assert!(!contains(&log, "proxy-authorization"));
@@ -380,11 +433,16 @@ fn direct_tls_and_tunnel_refusals_keep_their_meaning() {
         s.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").unwrap();
     });
     let c = forward(ProxyConnector::new(explicit(&format!("http://{proxy}"))));
-    assert_eq!(
-        c.send(Request::get("https://example.invalid/").unwrap())
-            .err(),
-        Some(Error::ProxyRefused(403))
-    );
+    let error = c
+        .send(Request::get("https://example.invalid/").unwrap())
+        .err()
+        .unwrap();
+    assert_eq!(error, Error::ProxyRefused(403));
+    assert_eq!(error.origin(), Some("https://example.invalid"));
+    assert!(matches!(
+        std::error::Error::source(&error).and_then(|e| e.downcast_ref::<straumr_proxy::Error>()),
+        Some(straumr_proxy::Error::Refused { status: 403 })
+    ));
 }
 
 #[cfg(all(feature = "pac", not(windows), not(target_os = "macos")))]

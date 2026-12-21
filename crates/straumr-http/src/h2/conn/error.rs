@@ -216,6 +216,14 @@ pub enum Rejection {
     TooManyStreams,
 }
 
+impl core::fmt::Display for Rejection {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "HTTP/2 field section rejected: {self:?}")
+    }
+}
+
+impl core::error::Error for Rejection {}
+
 /// What made a request or its trailers malformed. `#[non_exhaustive]`.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

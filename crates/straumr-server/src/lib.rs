@@ -41,11 +41,11 @@ extern crate alloc;
 // straumr-http-core's, shared with the client; this crate adds the drivers.
 pub use straumr_http_core::{
     BodyFraming, BodyPlan, ChunkStep, ChunkedDecoder, DateCache, FieldSpan, HeadFacts,
-    HeaderValues, Headers, HttpDate, HttpError, Limits, ListElements, Method, MethodSet,
-    OutgoingBody, Output, OwnedRequestHead, Parsed, ParsedRequest, Progress, RawHead, RequestHead,
-    Response, ResponseHeadRef, ServerConn, ServerEvent, Span, StatusClass, TargetForm, Version,
-    is_h2_preface, is_hop_by_hop, parse_request_head, reason_phrase, status, status_allows_body,
-    status_class,
+    HeaderValues, Headers, HttpDate, HttpError, InvalidLimit, Limits, ListElements, Method,
+    MethodSet, OutgoingBody, Output, OwnedRequestHead, Parsed, ParsedRequest, Progress, RawHead,
+    RequestHead, Response, ResponseHeadRef, ServerConn, ServerEvent, Span, StatusClass, TargetForm,
+    Version, is_h2_preface, is_hop_by_hop, parse_request_head, reason_phrase, status,
+    status_allows_body, status_class,
 };
 
 pub mod blocking;
@@ -88,6 +88,87 @@ pub mod stub;
 pub mod tls;
 #[cfg(feature = "web")]
 pub mod web;
+
+/// Admission and shutdown policy shared by the blocking and Tokio listeners.
+#[derive(Clone, Copy, Debug)]
+pub struct Admission {
+    /// Concurrent connections including handshakes and upgrades.
+    /// Zero rejects all new connections.
+    pub max_connections: usize,
+    /// Accepted peers that may wait for a connection slot. Zero disables queuing.
+    pub max_pending: usize,
+    /// Time an accepted peer may wait for a slot.
+    pub admission_timeout: std::time::Duration,
+    /// Time from acceptance to complete the TLS handshake.
+    pub handshake_timeout: std::time::Duration,
+    /// Backoff after a recoverable accept failure.
+    pub accept_retry: std::time::Duration,
+    /// Milliseconds between accept attempts on drivers without a readiness poller.
+    pub accept_poll_interval: std::num::NonZeroU64,
+    /// Time for admitted exchanges to finish after the listener stops.
+    pub drain_timeout: std::time::Duration,
+}
+impl Default for Admission {
+    fn default() -> Self {
+        Self {
+            max_connections: 256,
+            max_pending: 16,
+            admission_timeout: std::time::Duration::from_secs(5),
+            handshake_timeout: std::time::Duration::from_secs(10),
+            accept_retry: clock::ACCEPT_RETRY,
+            accept_poll_interval: std::num::NonZeroU64::new(5).unwrap(),
+            drain_timeout: std::time::Duration::from_secs(30),
+        }
+    }
+}
+
+/// Read budgets for the first request and for requests on a reused connection.
+#[derive(Clone, Copy, Debug)]
+pub struct HeadTimeouts {
+    /// Budget to receive the first complete head, and each later head
+    /// once reading it begins.
+    pub head: std::time::Duration,
+    /// Separate budget for the first byte between requests. With `None`,
+    /// the head budget also covers the wait for that byte.
+    pub idle: Option<std::time::Duration>,
+}
+impl Default for HeadTimeouts {
+    fn default() -> Self {
+        Self {
+            head: std::time::Duration::from_secs(10),
+            idle: None,
+        }
+    }
+}
+
+/// Kernel TCP timers for accepted connections. Unix sockets ignore these options.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TcpOptions {
+    /// Enable keepalive after this much idle time. `None` keeps the socket default.
+    pub keepalive: Option<std::time::Duration>,
+    /// On Linux, bound unacknowledged data using the larger of this floor
+    /// and the HTTP write timeout. `None` keeps the kernel default.
+    pub user_timeout_floor: Option<std::time::Duration>,
+}
+impl TcpOptions {
+    fn apply(
+        self,
+        socket: &socket2::SockRef<'_>,
+        write_timeout: std::time::Duration,
+    ) -> std::io::Result<()> {
+        socket.set_tcp_nodelay(true)?;
+        if let Some(idle) = self.keepalive {
+            socket.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(idle))?;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(floor) = self.user_timeout_floor {
+            socket.set_tcp_user_timeout(Some(floor.max(write_timeout)))?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = write_timeout;
+        Ok(())
+    }
+}
 
 mod clock;
 

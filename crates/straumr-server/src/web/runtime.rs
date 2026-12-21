@@ -23,8 +23,8 @@
 //!         }
 //!     });
 //!     let mut server = Server::new(app);
-//!     server.max_connections = 256;
-//!     server.admission_timeout = Duration::from_secs(1);
+//!     server.admission.max_connections = 256;
+//!     server.admission.admission_timeout = Duration::from_secs(1);
 //!     server.tcp(listener, stop).await
 //! }
 //! ```
@@ -40,7 +40,7 @@ use std::{
     io,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -97,7 +97,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<S> {
             biased;
             _ = stopped(&mut self.stop), if self.head => Ok(0),
             r = timed(self.cfg.clock, d,self.stream.read(b)) => r,
-            _ = self.evict.evicted(), if self.idle => Ok(0),
+            _ = self.evict.evicted(), if self.idle => {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::ServerIdleEvicted { count: 1 });
+                Ok(0)
+            },
         }
     }
     async fn idle_read(
@@ -112,8 +115,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<S> {
             biased;
             _ = stopped(&mut self.stop), if self.head => return Ok(0),
             r = timed(self.cfg.clock, d, self.stream.read(b)) => return r,
-            _ = self.evict.evicted(), if self.idle => return Ok(0),
-            () = tokio::time::sleep(super::drive::IDLE_SHRINK) => {}
+            _ = self.evict.evicted(), if self.idle => {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::ServerIdleEvicted { count: 1 });
+                return Ok(0);
+            },
+            () = tokio::time::sleep(self.cfg.idle_buffer_timeout) => {}
         }
         shrink();
         self.read(b, d).await
@@ -166,13 +172,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<S> {
         report!(Event::ServerLingerLimit { id: self.id });
         Ok(())
     }
-    async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> io::Result<usize> {
+    async fn source(
+        &mut self,
+        r: &mut Source,
+        b: &mut [u8],
+        workers: &Arc<super::sync::Workers>,
+        info: &ContextInfo,
+    ) -> io::Result<usize> {
         timed(
             self.cfg.clock,
             Deadline::new((self.cfg.clock)(), self.cfg.silence),
-            futures_lite::AsyncReadExt::read(r.reader(), b),
+            futures_lite::AsyncReadExt::read(r.reader(workers, info), b),
         )
         .await
+    }
+    fn runtime(&self) -> Option<tokio::runtime::Handle> {
+        Some(tokio::runtime::Handle::current())
     }
     fn stopping(&self) -> bool {
         *self.stop.borrow()
@@ -247,36 +262,51 @@ impl App {
     }
 }
 
+/// Counts accepted sockets refused during admission, including queued sockets
+/// discarded on shutdown. Clones can outlive the server.
+#[derive(Clone, Default)]
+pub struct AdmissionStats(Arc<AtomicU64>);
+
+impl AdmissionStats {
+    pub fn rejected(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn reject(&self, id: u64) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerRejected { id });
+    }
+}
+
 pub struct Server {
     pub app: Arc<App>,
     pub config: Config,
-    /// Concurrent connections including handshakes and upgrades. Zero rejects new connections.
-    pub max_connections: usize,
-    /// Additional accepted sockets waiting for a slot. Zero disables queueing.
-    /// Further arrivals are closed immediately.
-    pub max_pending: usize,
-    /// Maximum time in the admission queue. Under pressure, idle keep-alive
-    /// peers yield their slots. New peers retain their first head timeout.
-    pub admission_timeout: Duration,
-    pub handshake_timeout: Duration,
-    pub drain_timeout: Duration,
+    pub admission: crate::Admission,
+    pub tcp: crate::TcpOptions,
     /// Reported as [`ContextInfo::listener`], to tell apart several servers
     /// that share an `App`, one per listener.
     pub listener: usize,
+    admission_stats: AdmissionStats,
 }
 impl Server {
     pub fn new(app: App) -> Self {
         Self {
             app: Arc::new(app),
             config: Config::default(),
-            max_connections: 1024,
-            max_pending: crate::clock::DEFAULT_MAX_PENDING,
-            admission_timeout: crate::clock::DEFAULT_ADMISSION_TIMEOUT,
-            handshake_timeout: crate::clock::DEFAULT_HANDSHAKE_TIMEOUT,
-            drain_timeout: crate::clock::DEFAULT_DRAIN_TIMEOUT,
+            admission: crate::Admission::default(),
+            tcp: crate::TcpOptions {
+                keepalive: Some(straumr_http_core::DEFAULT_TCP_KEEPALIVE),
+                user_timeout_floor: Some(Duration::from_secs(90)),
+            },
             listener: 0,
+            admission_stats: AdmissionStats::default(),
         }
     }
+    /// Obtain a live counter before transferring the server to its driver.
+    pub fn admission_stats(&self) -> AdmissionStats {
+        self.admission_stats.clone()
+    }
+
     pub async fn tcp(
         self,
         listener: TcpListener,
@@ -415,7 +445,7 @@ impl Server {
         use straumr_diagnostics::{Event as Diagnostic, ServerPhase, report};
         let mut tasks = JoinSet::new();
         let slots = Arc::new(Semaphore::new(
-            self.max_connections.min(Semaphore::MAX_PERMITS),
+            self.admission.max_connections.min(Semaphore::MAX_PERMITS),
         ));
         let (stop, _) = watch::channel(false);
         let evict = Arc::new(Pressure::default());
@@ -423,27 +453,25 @@ impl Server {
         let mut id = 0u64;
         tokio::pin!(shutdown);
         let mut pending: VecDeque<(T, Peer, Instant, u64)> = VecDeque::new();
-        let mut retry = None::<Instant>;
-        let mut retry_reported = false;
+        let mut retry = crate::clock::AcceptBackoff::default();
         let result = loop {
             // Arrival order is also expiry order. Keep accepting under pressure
             // so waiters share elapsed time instead of waiting one budget each.
             while pending.front().is_some_and(|(_, _, start, _)| {
-                (self.config.clock)().saturating_duration_since(*start) >= self.admission_timeout
+                (self.config.clock)().saturating_duration_since(*start)
+                    >= self.admission.admission_timeout
             }) {
                 if let Some((_, _, _, id)) = pending.pop_front() {
-                    report!(Diagnostic::ServerRejected { id });
+                    self.admission_stats.reject(id);
                 }
             }
             evict.full.store(!pending.is_empty(), Ordering::Release);
             let wait = pending.front().map(|(_, _, start, _)| {
-                self.admission_timeout
+                self.admission
+                    .admission_timeout
                     .saturating_sub((self.config.clock)().saturating_duration_since(*start))
             });
-            let backoff = retry.map(|start| {
-                crate::clock::ACCEPT_RETRY
-                    .saturating_sub((self.config.clock)().saturating_duration_since(start))
-            });
+            let backoff = retry.remaining((self.config.clock)());
             let (stream, peer, connection_id, permit) = tokio::select! {
                 biased;
                 _ = &mut shutdown => break Ok(()),
@@ -456,8 +484,8 @@ impl Server {
                 _ = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => continue,
                 _ = std::future::ready(()), if !pending.is_empty() && slots.available_permits() != 0 => {
                     let (stream, peer, start, id) = pending.pop_front().unwrap();
-                    if (self.config.clock)().saturating_duration_since(start) >= self.admission_timeout {
-                        report!(Diagnostic::ServerRejected { id });
+                    if (self.config.clock)().saturating_duration_since(start) >= self.admission.admission_timeout {
+                        self.admission_stats.reject(id);
                         continue;
                     }
                     evict.full.store(!pending.is_empty(), Ordering::Release);
@@ -466,33 +494,28 @@ impl Server {
                     }
                     (stream, peer, id, Arc::clone(&slots).try_acquire_owned().expect("sole admission loop"))
                 }
-                _ = tokio::time::sleep(backoff.unwrap_or_default()), if retry.is_some() => {
-                    retry = None;
-                    continue;
-                }
-                next = listen(), if retry.is_none() => match next {
+                _ = tokio::time::sleep(backoff.unwrap_or_default()), if backoff.is_some() => continue,
+                next = listen(), if backoff.is_none() => match next {
                     Ok((stream, peer)) => {
-                        retry_reported = false;
+                        retry = crate::clock::AcceptBackoff::default();
                         id = id.wrapping_add(1);
                         if pending.is_empty() && let Ok(permit) = Arc::clone(&slots).try_acquire_owned() {
                             (stream, peer, id, permit)
                         } else {
-                            if self.max_connections != 0 && pending.len() < self.max_pending && !self.admission_timeout.is_zero() {
+                            if self.admission.max_connections != 0 && pending.len() < self.admission.max_pending && !self.admission.admission_timeout.is_zero() {
                                 pending.push_back((stream, peer, (self.config.clock)(), id));
                                 evict.full.store(true, Ordering::Release);
                                 evict.idle.notify_one();
                             } else {
-                                report!(Diagnostic::ServerRejected { id });
+                                self.admission_stats.reject(id);
                             }
                             continue;
                         }
                     }
                     Err(e) if crate::blocking::listener::retryable_accept(&e) => {
-                        if !retry_reported {
+                        if retry.fail((self.config.clock)(), self.admission.accept_retry) {
                             report!(Diagnostic::ServerAcceptRetry { kind: e.kind() });
-                            retry_reported = true;
                         }
-                        retry = Some((self.config.clock)());
                         continue;
                     }
                     Err(e) => break Err(e),
@@ -513,15 +536,16 @@ impl Server {
             };
             let app = std::sync::Arc::<_>::clone(&self.app);
             let cfg = self.config;
-            let handshake = self.handshake_timeout;
+            let handshake = self.admission.handshake_timeout;
             let evict = std::sync::Arc::<_>::clone(&evict);
             let hooks = std::sync::Arc::<_>::clone(&hooks);
             let listener = self.listener;
+            let tcp = self.tcp;
             tasks.spawn(async move {
                 let _permit = permit;
                 let mut phase = ServerPhase::Setup;
                 let result = std::panic::AssertUnwindSafe(async {
-                    stream.setup(cfg.write_timeout)?;
+                    stream.setup(tcp, cfg.write_timeout)?;
                     phase = ServerPhase::Handshake;
                     let ready = tokio::select! {
                         _ = stopped(&mut rx) => return Ok(()),
@@ -561,12 +585,12 @@ impl Server {
             });
         };
         for (_, _, _, id) in pending {
-            report!(Diagnostic::ServerRejected { id });
+            self.admission_stats.reject(id);
         }
         evict.full.store(false, Ordering::Release);
         stop.send_replace(true);
         report!(Diagnostic::ServerStopping { forced: false });
-        if timeout(self.drain_timeout, async {
+        if timeout(self.admission.drain_timeout, async {
             while let Some(result) = tasks.join_next().await {
                 if result.is_err() {
                     report!(Diagnostic::ServerTaskPanicked);
@@ -605,23 +629,16 @@ impl<S> From<S> for Ready<S> {
 #[cfg(feature = "tls")]
 type Never = fn(Upgraded<crate::tls::AsyncStream>) -> std::future::Ready<io::Result<()>>;
 trait Setup {
-    fn setup(&self, write: Duration) -> io::Result<()>;
+    fn setup(&self, tcp: crate::TcpOptions, write_timeout: Duration) -> io::Result<()>;
 }
 impl Setup for TcpStream {
-    fn setup(&self, _write: Duration) -> io::Result<()> {
-        self.set_nodelay(true)?;
-        let socket = socket2::SockRef::from(self);
-        socket.set_tcp_keepalive(
-            &socket2::TcpKeepalive::new().with_time(straumr_http_core::DEFAULT_TCP_KEEPALIVE),
-        )?;
-        #[cfg(target_os = "linux")]
-        socket.set_tcp_user_timeout(Some(_write.max(Duration::from_secs(90))))?;
-        Ok(())
+    fn setup(&self, tcp: crate::TcpOptions, write_timeout: Duration) -> io::Result<()> {
+        tcp.apply(&socket2::SockRef::from(self), write_timeout)
     }
 }
 #[cfg(unix)]
 impl Setup for tokio::net::UnixStream {
-    fn setup(&self, _: Duration) -> io::Result<()> {
+    fn setup(&self, _: crate::TcpOptions, _: Duration) -> io::Result<()> {
         Ok(())
     }
 }
@@ -634,7 +651,9 @@ pub fn sse() -> (tokio::io::DuplexStream, super::Reply) {
     (tx, super::Reply::sse(rx.compat()))
 }
 
-/// Bound Unix socket in an operator-controlled directory. At bind a socket
+/// Bound Unix socket in an operator-controlled path. The parent must be
+/// owned by the server user or root and permit writes only by its owner.
+/// At bind a socket
 /// file no listener serves (left by a crash) is replaced; a live listener's
 /// path is `AddrInUse` and any other file `AlreadyExists`. A replacement is
 /// never unlinked at shutdown.

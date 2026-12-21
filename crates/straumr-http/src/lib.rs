@@ -1,50 +1,121 @@
 #![cfg_attr(feature = "high-level-client", doc = include_str!("../README.md"))]
 #![forbid(unsafe_code)]
 extern crate alloc;
+pub use straumr_tls;
 pub mod h1;
 pub mod h2;
 
+#[cfg(any(feature = "blocking", feature = "tokio"))]
 pub mod socket;
+#[cfg(any(feature = "blocking", feature = "tokio"))]
 pub mod tls;
+#[cfg(any(feature = "blocking", feature = "tokio"))]
 pub use socket::Driver;
-pub use straumr_tls;
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+mod offload;
+#[cfg(any(feature = "blocking", feature = "tokio"))]
 pub use tls::{TlsPolicy, TlsStream};
 
-#[cfg(feature = "high-level-client")]
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
 mod body;
-#[cfg(feature = "high-level-client")]
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
 mod client;
-#[cfg(feature = "high-level-client")]
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
 mod decode;
-#[cfg(feature = "high-level-client")]
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
 mod limits;
-#[cfg(feature = "high-level-client")]
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
 pub mod resume;
-#[cfg(feature = "high-level-client")]
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
+mod route;
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
 mod session;
-#[cfg(feature = "high-level-client")]
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
 mod transport;
-#[cfg(feature = "high-level-client")]
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
 pub use body::{Body, Multipart};
-#[cfg(feature = "high-level-client")]
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
 pub use bytes::Bytes;
-#[cfg(feature = "high-level-client")]
-pub use client::{BlockingClient, BlockingResponse, Client, Config, Redirect, Response};
-#[cfg(feature = "high-level-client")]
+#[cfg(all(feature = "high-level-client", feature = "blocking"))]
+pub use client::{BlockingClient, BlockingResponse};
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
+pub use client::{Client, Config, Redirect, Response};
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
 pub use http::{self, HeaderMap, Method, StatusCode};
-#[cfg(all(feature = "high-level-client", unix))]
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
+pub use route::{ConnectRoute, ConnectStage, RouteError};
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio"),
+    unix
+))]
 pub use transport::Unix;
-#[cfg(feature = "high-level-client")]
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
 pub use transport::{
-    Connect, Connector, Direct, Duplex, ForwardProxy, Protocol, Target, Tcp, Transport,
+    Connect, Connector, Direct, Duplex, ForwardProxy, Protocol, Resolve, Resolver, Target, Tcp,
+    Transport,
 };
-#[cfg(feature = "high-level-client")]
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
 pub use url::Url;
-#[cfg(feature = "high-level-client")]
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
 mod request;
-#[cfg(feature = "high-level-client")]
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
 pub use request::*;
-#[cfg(feature = "high-level-client")]
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
 use {
     http::header::*,
     serde::Serialize,
@@ -54,5 +125,13 @@ use {
     },
 };
 
+#[cfg(any(feature = "blocking", feature = "tokio"))]
 mod clock;
-pub use clock::{Clock, SystemClock};
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+pub use clock::{Clock, Sleep, SystemClock};
+
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
+pub use limits::ClientLimits;

@@ -26,55 +26,52 @@ u16_id!(
         /// TLS_CHACHA20_POLY1305_SHA256.
         CHACHA20_POLY1305_SHA256 = 0x1303,
         /// TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 (TLS 1.2, RFC 5289).
-        #[allow(dead_code)]
         TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 = 0xC02B,
         /// TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 (TLS 1.2, RFC 5289).
-        #[allow(dead_code)]
         TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 = 0xC02C,
         /// TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 (TLS 1.2, RFC 5289).
-        #[allow(dead_code)]
         TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 = 0xC02F,
         /// TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 (TLS 1.2, RFC 5289).
-        #[allow(dead_code)]
         TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 = 0xC030,
         /// TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 (TLS 1.2, RFC 7905).
-        #[allow(dead_code)]
         TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 = 0xCCA8,
         /// TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 (TLS 1.2, RFC 7905).
-        #[allow(dead_code)]
         TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 = 0xCCA9,
+        /// TLS_EMPTY_RENEGOTIATION_INFO_SCSV (RFC 5746 §3.3): a signalling
+        /// value standing for an empty `renegotiation_info`, never a suite.
+        EMPTY_RENEGOTIATION_INFO_SCSV = 0x00FF,
 
         // --- Legacy CBC suites (SSLv3 / TLS 1.0 / 1.1; `tls-legacy` only).
         // Deprecated (RFC 8996); for interop with old devices. ---
         /// TLS_RSA_WITH_3DES_EDE_CBC_SHA (static RSA, 3DES-CBC, HMAC-SHA1).
-        #[allow(dead_code)]
+        #[expect(dead_code)]
         TLS_RSA_WITH_3DES_EDE_CBC_SHA = 0x000A,
         /// TLS_RSA_WITH_AES_128_CBC_SHA (static RSA, AES-128-CBC, HMAC-SHA1).
-        #[allow(dead_code)]
+        #[expect(dead_code)]
         TLS_RSA_WITH_AES_128_CBC_SHA = 0x002F,
         /// TLS_RSA_WITH_AES_256_CBC_SHA (static RSA, AES-256-CBC, HMAC-SHA1).
-        #[allow(dead_code)]
+        #[expect(dead_code)]
         TLS_RSA_WITH_AES_256_CBC_SHA = 0x0035,
         /// TLS_RSA_WITH_AES_128_CBC_SHA256 (static RSA, AES-128-CBC, HMAC-SHA256).
-        #[allow(dead_code)]
+        #[expect(dead_code)]
         TLS_RSA_WITH_AES_128_CBC_SHA256 = 0x003C,
         /// TLS_RSA_WITH_AES_256_CBC_SHA256 (static RSA, AES-256-CBC, HMAC-SHA256).
-        #[allow(dead_code)]
+        #[expect(dead_code)]
         TLS_RSA_WITH_AES_256_CBC_SHA256 = 0x003D,
         /// TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA (ECDHE-RSA, 3DES-CBC, HMAC-SHA1).
-        #[allow(dead_code)]
+        #[expect(dead_code)]
         TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA = 0xC012,
         /// TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA (ECDHE-RSA, AES-128-CBC, HMAC-SHA1).
-        #[allow(dead_code)]
+        #[expect(dead_code)]
         TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA = 0xC013,
         /// TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA (ECDHE-RSA, AES-256-CBC, HMAC-SHA1).
-        #[allow(dead_code)]
+        #[expect(dead_code)]
         TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA = 0xC014,
         /// TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256 (ECDHE-RSA, AES-128-CBC, HMAC-SHA256).
-        #[allow(dead_code)]
+        #[expect(dead_code)]
         TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256 = 0xC027,
         /// TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA256 (ECDHE-RSA, AES-256-CBC, HMAC-SHA256).
-        #[allow(dead_code)]
+        #[expect(dead_code)]
         TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA256 = 0xC028,
     }
 );
@@ -139,13 +136,13 @@ u16_id!(
         /// ml-dsa-44 (draft-ietf-tls-mldsa). The TLS 1.3 wire format for
         /// these schemes carries the raw ML-DSA signature bytes in the
         /// `CertificateVerify` body (no DER wrapping).
-        #[allow(dead_code)]
+        #[cfg_attr(not(test), expect(dead_code))]
         MLDSA44 = 0x0904,
         /// ml-dsa-65 (draft-ietf-tls-mldsa).
-        #[allow(dead_code)]
+        #[cfg_attr(not(test), expect(dead_code))]
         MLDSA65 = 0x0905,
         /// ml-dsa-87 (draft-ietf-tls-mldsa).
-        #[allow(dead_code)]
+        #[cfg_attr(not(test), expect(dead_code))]
         MLDSA87 = 0x0906,
     }
 );
@@ -229,7 +226,6 @@ u16_id!(
         SUPPORTED_GROUPS = 0x000a,
         /// ec_point_formats (RFC 4492 §5.1.2). TLS 1.2 ECDHE peers require
         /// this extension; we always offer/answer `uncompressed` (0).
-        #[allow(dead_code)]
         EC_POINT_FORMATS = 0x000b,
         /// signature_algorithms.
         SIGNATURE_ALGORITHMS = 0x000d,
@@ -245,7 +241,7 @@ u16_id!(
         /// covers the CLIENT's mTLS `Certificate`. When a peer chooses one of
         /// the offered algorithms, it sends a `CompressedCertificate`
         /// handshake message (type 25) in place of `Certificate`.
-        #[allow(dead_code)]
+        #[expect(dead_code)]
         COMPRESS_CERTIFICATE = 0x001b,
         /// extended_master_secret (RFC 7627). Empty-body extension that, when
         /// echoed by both peers in CH/SH, switches the TLS 1.2 master-secret
@@ -257,7 +253,6 @@ u16_id!(
         /// support; empty body in SH signals the server will issue one (and
         /// the NewSessionTicket follows in its plaintext flight); a non-empty
         /// body in CH carries the ticket the client wants to resume.
-        #[allow(dead_code)]
         SESSION_TICKET = 0x0023,
         /// pre_shared_key (RFC 8446 §4.2.11).
         PRE_SHARED_KEY = 0x0029,
@@ -266,6 +261,9 @@ u16_id!(
         EARLY_DATA = 0x002a,
         /// supported_versions.
         SUPPORTED_VERSIONS = 0x002b,
+        /// cookie (RFC 8446 §4.2.2): sent in a HelloRetryRequest and echoed
+        /// verbatim in the retried ClientHello.
+        COOKIE = 0x002c,
         /// psk_key_exchange_modes (RFC 8446 §4.2.9). Body: a `u8`-length list
         /// of mode bytes (0 = psk_ke, 1 = psk_dhe_ke).
         PSK_KEY_EXCHANGE_MODES = 0x002d,
@@ -288,7 +286,7 @@ u16_id!(
         /// the sender wants to RECEIVE in the peer's protected records; an
         /// empty one means "I will send with a CID but do not need one".
         /// Offered in the ClientHello, answered in the ServerHello.
-        #[allow(dead_code)]
+        #[expect(dead_code)]
         CONNECTION_ID = 0x0036,
         /// renegotiation_info (RFC 5746). In TLS 1.2 ClientHello/ServerHello,
         /// an empty body advertises support for secure renegotiation.
@@ -303,14 +301,13 @@ u16_id!(
         /// the empty marker that signals "this is the inner CH"
         /// (in the inner CH). On the server side, EncryptedExtensions
         /// carries the `retry_configs` form when the server rejects ECH.
-        #[allow(dead_code)]
         ENCRYPTED_CLIENT_HELLO = 0xfe0d,
         /// ech_outer_extensions (draft-ietf-tls-esni-22 §5.1). In the
         /// inner CH only, lists outer-CH extension types that the inner
         /// CH wants to inherit verbatim; the server's decompression step
         /// substitutes the named outer extensions for this entry to
         /// reconstruct the canonical inner CH.
-        #[allow(dead_code)]
+        #[expect(dead_code)]
         ECH_OUTER_EXTENSIONS = 0xfd00,
     }
 );

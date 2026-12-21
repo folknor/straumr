@@ -1178,20 +1178,17 @@ only one tip for the future, sunscreen would be it.";
         // whichever one `apply_keystream` happens to select: on an AVX-512 host
         // the dispatcher never reaches the AVX2 kernel, so going through it
         // would leave the 8-wide path untested there (and vice versa).
-        let mut ran_any = false;
-        if super::simd::supported() {
-            std::eprintln!("chacha20: RUNNING avx2 8-wide kernel vs scalar");
-            ran_any = true;
-        } else {
-            std::eprintln!("chacha20: SKIPPED avx2 (no AVX2 on this CPU)");
-        }
-        if super::simd512::supported() {
-            std::eprintln!("chacha20: RUNNING avx512 16-wide kernel vs scalar");
-            ran_any = true;
-        } else {
-            std::eprintln!("chacha20: SKIPPED avx512 (no AVX-512F on this CPU)");
-        }
-        if !ran_any {
+        let avx2 = crate::cpu::report_kernel(
+            "chacha20",
+            &"avx2 8-wide kernel vs scalar",
+            super::simd::supported(),
+        );
+        let avx512 = crate::cpu::report_kernel(
+            "chacha20",
+            &"avx512 16-wide kernel vs scalar",
+            super::simd512::supported(),
+        );
+        if !(avx2 || avx512) {
             return;
         }
         let key: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(1));

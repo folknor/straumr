@@ -1,5 +1,5 @@
 #![doc = include_str!("../README.md")]
-#![deny(unsafe_code)]
+#![deny(unsafe_code, clippy::disallowed_methods)]
 
 mod auth;
 mod bypass;
@@ -19,12 +19,16 @@ pub(crate) use straumr_http::socket;
 #[cfg(windows)]
 mod sspi;
 mod system;
+mod tuning;
+mod util;
 pub(crate) use straumr_http::tls;
 
 pub use crate::auth::{Exchange, LoginPolicy, LoginProvider, LoginScheme};
 pub use crate::bypass::{Bypass, Dialect};
 pub use crate::connector::{BlockingTunnel, ProxyConnector, Tunnel};
-pub use crate::error::{Error, ProxyVariable, Result, SettingsProgramFailure};
+pub use crate::error::{
+    Error, PacDiscovery, PacFailureCause, ProxyVariable, Result, SettingsProgramFailure,
+};
 pub use crate::handshake::{Handshake, Limits, Progress, Step, drive};
 #[cfg(feature = "http-connector")]
 pub use crate::http::HttpConnector;
@@ -40,3 +44,6 @@ pub use crate::system::{Origin, SystemSettings};
 pub use crate::tls::{TlsPolicy, TlsStream};
 pub use straumr_tls;
 pub use url::Url;
+
+#[cfg(feature = "pac")]
+pub use crate::tuning::PacTuning;

@@ -74,31 +74,41 @@ impl<S> TlsStream<S> {
         }
         Ok(self.offset < self.plain.len())
     }
+    /// Runs `step`, failing the stream for good if it errs: a step that
+    /// stopped half way (a record fed, part of a record written) leaves
+    /// nothing sound to resume. Nothing ever clears `failed`, so whatever
+    /// order the steps run in, an error is never forgotten.
+    fn poisoning<T>(&mut self, step: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<T> {
+        let result = step(self);
+        if result.is_err() {
+            self.failed = true; // stream-poison-site
+        }
+        result
+    }
     /// Count received bytes against the quiet limit.
     fn hear(&mut self, n: usize) -> io::Result<()> {
-        self.quiet += n;
-        if self.quiet > MAX_QUIET {
-            self.failed = true;
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "too much TLS traffic without data",
-            ));
-        }
-        Ok(())
+        self.poisoning(|s| {
+            s.quiet += n;
+            if s.quiet > MAX_QUIET {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "too much TLS traffic without data",
+                ));
+            }
+            Ok(())
+        })
     }
     fn feed(&mut self, input: &[u8]) -> io::Result<()> {
-        if input.is_empty() {
-            self.failed = true;
-            return Err(io::Error::new(
-                ErrorKind::UnexpectedEof,
-                "TLS EOF without close_notify",
-            ));
-        }
-        self.hear(input.len())?;
-        self.failed = true;
-        self.conn.feed(input).map_err(invalid)?;
-        self.failed = false;
-        Ok(())
+        self.poisoning(|s| {
+            if input.is_empty() {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "TLS EOF without close_notify",
+                ));
+            }
+            s.hear(input.len())?;
+            s.conn.feed(input).map(drop).map_err(invalid)
+        })
     }
     pub fn connection(&self) -> &Connection {
         &self.conn
@@ -217,14 +227,14 @@ impl<S: Read + Write> TlsStream<S> {
     fn send_queued(&mut self) -> io::Result<bool> {
         self.check()?;
         // Never resume a connection after losing part of an encrypted record.
-        self.failed = true;
-        self.wire.clear();
-        self.conn.pop_into(&mut self.wire).map_err(invalid)?;
-        let any = !self.wire.is_empty();
-        self.io.write_all(&self.wire)?;
-        self.wire.clear();
-        self.failed = false;
-        Ok(any)
+        self.poisoning(|s| {
+            s.wire.clear();
+            s.conn.pop_into(&mut s.wire).map_err(invalid)?;
+            let any = !s.wire.is_empty();
+            s.io.write_all(&s.wire)?;
+            s.wire.clear();
+            Ok(any)
+        })
     }
     fn receive(&mut self) -> io::Result<()> {
         let mut buf = [0; MAX_PLAINTEXT_FRAGMENT];
@@ -244,7 +254,6 @@ impl<S: Read + Write> TlsStream<S> {
             }
             return Err(error);
         }
-        self.failed = false;
         Ok(())
     }
     /// Shut down the write side. Reading remaining peer records is still possible.
@@ -262,10 +271,7 @@ impl<S: Read + Write> Write for TlsStream<S> {
     fn flush(&mut self) -> io::Result<()> {
         self.check()?;
         self.send_queued()?;
-        self.failed = true;
-        self.io.flush()?;
-        self.failed = false;
-        Ok(())
+        self.poisoning(|s| s.io.flush())
     }
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.writable()?;

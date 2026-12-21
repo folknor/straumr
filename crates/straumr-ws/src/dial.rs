@@ -3,19 +3,19 @@
 
 use std::{
     fmt,
-    future::{Future, poll_fn},
+    future::poll_fn,
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll, ready},
-    time::{Duration, Instant},
+    task::{Context, Poll},
+    time::Duration,
 };
 
 use futures_lite::{AsyncRead, AsyncWrite, future};
 use straumr_http::{
-    Clock, Connector, Driver, Duplex, Error as HttpError, Protocol, Target, TlsPolicy, Url, socket,
-    tls,
+    Clock, ConnectRoute, ConnectStage, Connector, Driver, Duplex, Error as HttpError, Protocol,
+    RouteError, SystemClock, Target, TlsPolicy, Transport, Url, tls,
 };
 
 use crate::{
@@ -25,12 +25,6 @@ use crate::{
     head::{self, Refusal},
     url::WsUrl,
 };
-
-#[derive(Clone)]
-enum Route {
-    Direct(TlsPolicy),
-    Connector(Arc<dyn Connector>),
-}
 
 type Entropy = dyn Fn(&mut [u8]) -> Result<(), HandshakeError> + Send + Sync;
 
@@ -60,7 +54,7 @@ type Entropy = dyn Fn(&mut [u8]) -> Result<(), HandshakeError> + Send + Sync;
 /// ```
 #[derive(Clone)]
 pub struct Dialer {
-    route: Route,
+    route: ConnectRoute,
     clock: Option<Arc<dyn Clock>>,
     entropy: Option<Arc<Entropy>>,
     timeout: Duration,
@@ -96,7 +90,7 @@ impl Dialer {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            route: Route::Direct(TlsPolicy::default()),
+            route: ConnectRoute::Direct(TlsPolicy::default()),
             clock: None,
             entropy: None,
             timeout: Self::DEFAULT_TIMEOUT,
@@ -148,7 +142,7 @@ impl Dialer {
     /// ```
     #[must_use]
     pub fn with_tls(mut self, policy: TlsPolicy) -> Self {
-        self.route = Route::Direct(policy);
+        self.route = ConnectRoute::Direct(policy);
         self
     }
 
@@ -171,7 +165,7 @@ impl Dialer {
     /// ```
     #[must_use]
     pub fn with_connector(mut self, connector: Arc<dyn Connector>) -> Self {
-        self.route = Route::Connector(connector);
+        self.route = ConnectRoute::Custom(connector);
         self
     }
 
@@ -205,88 +199,19 @@ impl Dialer {
         self
     }
 
-    /// A stream that is ready for the upgrade request.
-    ///
-    /// Both drivers use the HTTP connector's poll-based transport, including
-    /// custom proxy and TLS connectors. The blocking driver supplies its
-    /// reactor and clock for the same transport contract.
-    async fn connect(
-        &self,
-        url: &WsUrl,
-        driver: Driver,
-        end: Instant,
-    ) -> Result<Box<dyn Duplex>, DialError> {
-        let target = Target {
-            url: http_url(url).ok_or(DialError::Invalid(HandshakeError::ParserDisagreement))?,
-            address: self.address,
-            protocol: Protocol::Http1,
-            keepalive: self.keepalive,
-            driver,
-            deadline: end,
-            tunnel: true,
-        };
-        let transport = match &self.route {
-            Route::Connector(connector) => {
-                until(
-                    self.clock.as_deref(),
-                    driver,
-                    end,
-                    Stage::Connector,
-                    async {
-                        connector.connect(target).await.map_err(|e| match e {
-                            HttpError::ConnectTimeout => DialError::Timeout(Stage::Connector),
-                            e => DialError::Connector(e),
-                        })
-                    },
-                )
-                .await?
-            }
-            Route::Direct(policy) => {
-                let list = match self.address {
-                    // budget: fixed: one address
-                    Some(address) => vec![address],
-                    None => {
-                        until(self.clock.as_deref(), driver, end, Stage::Resolve, async {
-                            socket::resolve(url.host(), url.port())
-                                .await
-                                .map_err(DialError::Connect)
-                        })
-                        .await?
-                    }
-                };
-                let socket = until(self.clock.as_deref(), driver, end, Stage::Connect, async {
-                    socket::dial(list, driver, self.keepalive)
-                        .await
-                        .map_err(DialError::Connect)
-                })
-                .await?;
-                until(self.clock.as_deref(), driver, end, Stage::Tls, async {
-                    target
-                        .origin(socket, policy)
-                        .await
-                        .map_err(|source| DialError::Tls {
-                            certificate: tls::is_certificate_error(&source),
-                            source,
-                        })
-                })
-                .await?
-            }
-        };
-        // Either would put the upgrade where it cannot work.
-        if transport.forward.is_some() || transport.protocol != Protocol::Http1 {
-            return Err(DialError::Connector(HttpError::Protocol));
-        }
-        Ok(transport.io)
+    fn clock(&self) -> &dyn Clock {
+        self.clock.as_deref().unwrap_or(&SystemClock)
     }
 
-    async fn open(
+    fn prepare(
         &self,
         url: &str,
         handshake: &ClientHandshake,
         driver: Driver,
-    ) -> Result<Opened, DialError> {
-        let now = now(self.clock.as_deref(), driver);
-        let end = now
+    ) -> Result<Opening, DialError> {
+        let end = self
+            .clock()
+            .now_on(driver)
             .checked_add(self.timeout)
             .ok_or(DialError::DeadlineOverflow)?;
         // All that can be wrong with the request, before anything is dialled.
@@ -315,21 +240,91 @@ impl Dialer {
         }
         .map_err(DialError::ConnectionSetup)?;
 
-        let mut io = self.connect(&url, driver, end).await?;
-        let (protocol, leftover) = until(
-            self.clock.as_deref(),
+        let target = Target {
+            url: http_url(&url).ok_or(DialError::Invalid(HandshakeError::ParserDisagreement))?,
+            address: self.address,
+            protocol: Protocol::Http1,
+            keepalive: self.keepalive,
             driver,
-            end,
-            Stage::Upgrade,
-            upgrade(&mut io, &request, &handshake),
-        )
-        .await?;
+            deadline: end,
+            tunnel: true,
+        };
+        Ok(Opening {
+            target,
+            request,
+            handshake,
+            connection,
+        })
+    }
+
+    fn open_blocking(&self, url: &str, handshake: &ClientHandshake) -> Result<Opened, DialError> {
+        let opening = self.prepare(url, handshake, Driver::Blocking)?;
+        let transport = self
+            .route
+            .connect_blocking(opening.target.clone(), self.clock())?;
+        future::block_on(opening.upgrade(transport, self.clock()))
+    }
+
+    #[cfg(feature = "tokio")]
+    async fn open(&self, url: &str, handshake: &ClientHandshake) -> Result<Opened, DialError> {
+        let opening = self.prepare(url, handshake, Driver::Tokio)?;
+        let transport = self
+            .route
+            .connect(opening.target.clone(), self.clock())
+            .await?;
+        opening.upgrade(transport, self.clock()).await
+    }
+}
+
+struct Opening {
+    target: Target,
+    request: Vec<u8>,
+    handshake: ClientHandshake,
+    connection: Connection,
+}
+
+impl Opening {
+    async fn upgrade(self, transport: Transport, clock: &dyn Clock) -> Result<Opened, DialError> {
+        if transport.forward.is_some() || transport.protocol != Protocol::Http1 {
+            return Err(DialError::Connector(HttpError::Protocol));
+        }
+        let mut io = transport.io;
+        let driver = self.target.driver;
+        let deadline = self.target.deadline;
+        if clock.now_on(driver) >= deadline {
+            return Err(DialError::Timeout(Stage::Upgrade));
+        }
+        let (protocol, leftover) =
+            future::or(upgrade(&mut io, &self.request, &self.handshake), async {
+                clock.sleep_on(deadline, driver).await;
+                Err(DialError::Timeout(Stage::Upgrade))
+            })
+            .await?;
         Ok(Opened {
             io,
             leftover,
-            connection,
+            connection: self.connection,
             protocol,
         })
+    }
+}
+
+impl From<RouteError> for DialError {
+    fn from(error: RouteError) -> Self {
+        match error {
+            RouteError::Timeout(stage) => Self::Timeout(match stage {
+                ConnectStage::Resolve => Stage::Resolve,
+                ConnectStage::Tcp => Stage::Connect,
+                ConnectStage::Tls => Stage::Tls,
+                ConnectStage::Connector => Stage::Connector,
+            }),
+            RouteError::Connect(source) => Self::Connect(source),
+            RouteError::Tls(source) => Self::Tls {
+                certificate: tls::is_certificate_error(&source),
+                source,
+            },
+            RouteError::Connector(error) => Self::Connector(error),
+        }
     }
 }
 
@@ -350,39 +345,6 @@ fn http_url(url: &WsUrl) -> Option<Url> {
         _ => false,
     };
     (same && mapped.port_or_known_default() == Some(url.port())).then_some(mapped)
-}
-
-fn now(clock: Option<&dyn Clock>, driver: Driver) -> Instant {
-    match (clock, driver) {
-        (Some(clock), _) => clock.now(),
-        #[cfg(feature = "tokio")]
-        (None, Driver::Tokio) => ::tokio::time::Instant::now().into_std(),
-        (None, Driver::Blocking) => Instant::now(),
-    }
-}
-
-async fn until<T>(
-    clock: Option<&dyn Clock>,
-    driver: Driver,
-    end: Instant,
-    stage: Stage,
-    work: impl Future<Output = Result<T, DialError>>,
-) -> Result<T, DialError> {
-    if now(clock, driver) >= end {
-        return Err(DialError::Timeout(stage));
-    }
-    future::or(work, async {
-        match (clock, driver) {
-            (Some(clock), _) => clock.sleep_until(end).await,
-            #[cfg(feature = "tokio")]
-            (None, Driver::Tokio) => ::tokio::time::sleep_until(end.into()).await,
-            (None, Driver::Blocking) => {
-                async_io::Timer::at(end).await;
-            }
-        }
-        Err(DialError::Timeout(stage))
-    })
-    .await
 }
 
 /// Sends the request and reads up to the end of the final response head.
@@ -581,7 +543,7 @@ pub(crate) mod blocking {
         handshake: &ClientHandshake,
         dialer: &Dialer,
     ) -> Result<(WebSocket<Stream>, Option<String>), DialError> {
-        let opened = future::block_on(dialer.open(url, handshake, Driver::Blocking))?;
+        let opened = dialer.open_blocking(url, handshake)?;
         let stream = Stream {
             io: opened.io,
             read_timeout: None,
@@ -722,6 +684,7 @@ pub(crate) mod tokio {
     use super::*;
     use crate::tokio::WebSocket;
     use ::tokio::io::ReadBuf;
+    use std::task::ready;
 
     /// Opens a connection to a `ws://` or `wss://` URL and returns it ready
     /// to use, with the subprotocol the server selected. Call it in a runtime
@@ -760,7 +723,7 @@ pub(crate) mod tokio {
         handshake: &ClientHandshake,
         dialer: &Dialer,
     ) -> Result<(WebSocket<Stream>, Option<String>), DialError> {
-        let opened = dialer.open(url, handshake, Driver::Tokio).await?;
+        let opened = dialer.open(url, handshake).await?;
         let stream = Stream(opened.io);
         let ws = WebSocket::from_upgraded(stream, &opened.leftover, opened.connection);
         Ok((ws, opened.protocol))
@@ -865,17 +828,18 @@ mod tests {
     fn test_dial_deadline_overflow_is_reported() {
         let dialer = Dialer::new().with_timeout(Duration::MAX);
         let handshake = ClientHandshake::with_nonce([0; 16]);
-        let outcome =
-            future::block_on(dialer.open("ws://example.test/", &handshake, Driver::Blocking));
+        let outcome = dialer.open_blocking("ws://example.test/", &handshake);
         assert!(matches!(outcome, Err(DialError::DeadlineOverflow)));
     }
 
     #[test]
     fn test_dial_types_are_send_and_sync() {
         fn both<T: Send + Sync>() {}
+        #[cfg(feature = "tokio")]
         fn send<T: Send>(_: &T) {}
         both::<Dialer>();
         both::<DialError>();
-        send(&Dialer::new().open("", &ClientHandshake::new(), Driver::Blocking));
+        #[cfg(feature = "tokio")]
+        send(&Dialer::new().open("", &ClientHandshake::new()));
     }
 }

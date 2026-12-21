@@ -34,7 +34,8 @@ PAC scripts can choose different routes within an origin.
 
 The HTTP client's connect deadline bounds the complete route and TLS setup.
 A 407 from a forward proxy or CONNECT maps to `ProxyAuthenticationRequired`
-or `ProxyAuthenticationRejected`. No request is replayed. The first use of
+or `ProxyAuthenticationRejected`. The HTTP error exposes the original
+`straumr_proxy::Error` through `std::error::Error::source`. No request is replayed. The first use of
 a password serializes other attempts until the proxy returns a final head,
 which may wait on the origin. A 407 inside a tunnel is an origin response.
 The socket and TLS adapters come from straumr-http even when the `http-connector`
@@ -70,8 +71,17 @@ let stream = ProxyConnector::default().connect_blocking(&target)?;
 `Resolver::explicit` takes the same four values from the application and looks
 at nothing else. `Resolver::pac_url`, `pac_script` and `routes` are fixed too.
 
-A value that cannot be read fails the targets it covers. It never turns into
-a direct connection.
+A value that cannot be read fails the targets it covers. Call
+`Resolver::invalid_environment_variables` before routing to report malformed
+proxy variables at startup.
+
+Desktop helpers run in the application's environment, including its `PATH`
+and desktop session variables. `ResolverBuilder::environment` supplies routing
+and desktop-selection variables. Use `settings_reader` to replace the system
+read or `system(false)` to use environment routing alone. On Windows, system
+settings belong to the current Windows account. A service without Internet
+Options configured can get a direct route. NetworkManager supplies automatic
+proxy configuration. Its browser-only setting does not affect this client.
 
 `NO_PROXY` takes names, which cover their subdomains, addresses, CIDR ranges,
 each with an optional port, `*`, and globs. Address rules match addresses as
@@ -95,7 +105,14 @@ A script sees the origin of a secure URL only, and never a query. When the
 system's script cannot be reached the manual proxies and then a direct route
 are used, as in browsers. `PacFailure::Error` forbids that. A script that
 fails, answers with nothing usable, or comes from a server that fails TLS is
-always an error.
+always an error. A reachable PAC server that redirects to an unreachable
+destination also returns an error.
+
+The portable WPAD backend reads DHCP options through NetworkManager. For DNS
+discovery it uses `/proc/sys/kernel/hostname` or `/etc/hostname`, plus the first
+`search` or `domain` value in `/etc/resolv.conf` when needed. On systems without
+those hostname files, only DHCP discovery is available. PAC DNS helpers use
+the system resolver and `myIpAddress` uses the local routing table.
 
 ## Logins
 

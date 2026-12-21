@@ -101,7 +101,8 @@ fn identity(alpn: &[&[u8]]) -> (Config, TlsPolicy) {
         .os_rng()
         .alpn(alpn.iter().map(|p| p.to_vec()).collect())
         .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key))
-        .build();
+        .build()
+        .unwrap();
     (config, TlsPolicy::with_roots(roots))
 }
 
@@ -178,8 +179,8 @@ fn fails(url: &str, request: &ClientHandshake, dialer: &Dialer, check: impl Fn(&
     assert!(start.elapsed() < LIMIT / 2, "{url}");
 }
 
-/// Dials in both drivers and exchanges messages.
-fn works(url: &str, dialer: &Dialer) {
+/// Dials twice through the blocking route and exchanges messages.
+fn works_blocking(url: &str, dialer: &Dialer) {
     let large = "x".repeat(200_000);
     let request = request();
     // Twice: the request and the dialer can be used again.
@@ -196,6 +197,11 @@ fn works(url: &str, dialer: &Dialer) {
         ws.finish().unwrap();
         ws.into_inner().shutdown().unwrap();
     }
+}
+
+fn works_tokio(url: &str, dialer: &Dialer) {
+    let large = "x".repeat(200_000);
+    let request = request();
     runtime().block_on(async {
         let (ws, protocol) = ws::dial(url, &request, dialer).await.unwrap();
         assert_eq!(protocol.as_deref(), Some("jmap"));
@@ -209,6 +215,11 @@ fn works(url: &str, dialer: &Dialer) {
         assert_eq!(got.unwrap().unwrap(), Message::text(large.as_str()));
         recv.finish().await.unwrap();
     });
+}
+
+fn works(url: &str, dialer: &Dialer) {
+    works_blocking(url, dialer);
+    works_tokio(url, dialer);
 }
 
 #[test]
@@ -233,7 +244,10 @@ fn test_ws_and_wss_through_a_connect_proxy() {
     let dialer = through(addr, policy);
     for (scheme, port) in [("ws", plain.port()), ("wss", secure.port())] {
         log.lock().unwrap().clear();
-        works(&format!("{scheme}://localhost:{port}/ws?v=1"), &dialer);
+        let url = format!("{scheme}://localhost:{port}/ws?v=1");
+        works_blocking(&url, &dialer);
+        assert_eq!(log.lock().unwrap().len(), 2);
+        works_tokio(&url, &dialer);
         let log = log.lock().unwrap();
         assert_eq!(log.len(), 3);
         for head in log.iter() {

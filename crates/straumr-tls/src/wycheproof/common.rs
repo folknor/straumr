@@ -68,8 +68,15 @@ impl Fields {
 
     /// String value of `key`; panics when absent.
     pub fn str(&self, key: &str) -> &str {
-        self.get(key)
-            .unwrap_or_else(|| panic!("missing field {key:?} in {:?}", self.0))
+        // Names the record by its tcId and field names: the values (keys,
+        // messages) run to kilobytes and say nothing about a missing field.
+        self.get(key).unwrap_or_else(|| {
+            let names: Vec<&str> = self.0.iter().map(|(k, _)| k.as_str()).collect();
+            panic!(
+                "missing field {key:?} in record tcId={:?} with fields {names:?}",
+                self.get("tcId")
+            )
+        })
     }
 
     /// Hex-decoded value of `key`; panics when absent or not hex.
@@ -227,6 +234,12 @@ pub struct Tally {
 /// the expected result: `valid` must be [`Outcome::Accepted`], `invalid`
 /// must be [`Outcome::Rejected`], `acceptable` may be either unless
 /// `strict_acceptable(case)` says it must be rejected.
+///
+/// The tightening rules stay with their algorithm family on purpose
+/// (`rsa::policy`, `ec_agree::ecdh_strict` and `xdh_strict`): Wycheproof
+/// flags mean different things per family, and each rule cites the
+/// standard that makes the crate's choice, so a shared table would only
+/// put the same per-family rules one hop further away.
 pub fn run_with<F, S>(file: &TestFile, mut strict: S, mut f: F) -> Tally
 where
     F: FnMut(&Fields, &Fields) -> Outcome,

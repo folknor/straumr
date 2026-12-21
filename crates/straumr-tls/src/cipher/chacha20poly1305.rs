@@ -335,11 +335,11 @@ only one tip for the future, sunscreen would be it.",
     fn matches_two_pass_reference() {
         use alloc::vec::Vec;
         #[cfg(target_arch = "x86_64")]
-        if super::super::poly1305::Poly1305::new(&[0; 32]).stitch_ready() {
-            std::eprintln!("chacha20poly1305: RUNNING stitched avx512-ifma loop vs reference");
-        } else {
-            std::eprintln!("chacha20poly1305: SKIPPED stitched loop (no AVX-512 IFMA here)");
-        }
+        crate::cpu::report_kernel(
+            "chacha20poly1305",
+            &"stitched avx512-ifma loop vs reference",
+            super::super::poly1305::Poly1305::new(&[0; 32]).stitch_ready(),
+        );
         let key: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(29).wrapping_add(3));
         let nonce: [u8; 12] = core::array::from_fn(|i| (i as u8).wrapping_mul(11).wrapping_add(5));
         let aead = ChaCha20Poly1305::new(&key);

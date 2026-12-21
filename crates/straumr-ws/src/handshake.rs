@@ -24,6 +24,7 @@ use crate::{
     grammar::{self, is_token},
     head::{self, is_visible},
     keepalive::Keepalive,
+    keys::fill_entropy,
     limits::Limits,
 };
 use base64_022::{Engine, engine::general_purpose::STANDARD};
@@ -827,7 +828,7 @@ impl ClientHandshake {
     /// ```
     pub fn try_new() -> Result<Self, HandshakeError> {
         let mut nonce = [0u8; 16];
-        getrandom::fill(&mut nonce).map_err(|_| HandshakeError::RandomUnavailable)?;
+        fill_entropy(None, &mut nonce).map_err(|_| HandshakeError::RandomUnavailable)?;
         Ok(Self::with_nonce(nonce))
     }
 
@@ -859,7 +860,7 @@ impl ClientHandshake {
     #[cfg(feature = "dial")]
     pub(crate) fn renewed(&self) -> Result<Self, HandshakeError> {
         let mut nonce = [0; 16];
-        getrandom::fill(&mut nonce).map_err(|_| HandshakeError::RandomUnavailable)?;
+        fill_entropy(None, &mut nonce).map_err(|_| HandshakeError::RandomUnavailable)?;
         Ok(self.with_fresh_nonce(nonce))
     }
 

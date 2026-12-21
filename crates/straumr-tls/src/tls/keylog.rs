@@ -39,7 +39,8 @@
 //!     .create(true).append(true).open("keys.log").unwrap();
 //! let cfg = Config::builder()
 //!     .key_log(Arc::new(WriterKeyLog::new(f)))
-//!     .build();
+//!     .build()
+//!     .unwrap();
 //! ```
 
 use alloc::sync::Arc;
@@ -131,9 +132,10 @@ impl<W: std::io::Write + Send> KeyLog for WriterKeyLog<W> {
 /// the symlink and regular-file checks only.
 pub fn file_keylog(path: &std::path::Path) -> std::io::Result<Arc<WriterKeyLog<std::fs::File>>> {
     // A link at `path` is refused rather than opened through: `O_NOFOLLOW`
-    // makes the kernel do it (`ELOOP`); this pre-check covers the platforms
-    // whose flag value is not spelled out below. It is not a race-free
-    // guard on those, only a best effort on top of the mode reset.
+    // makes the kernel do it (`ELOOP`) where its value is spelled out below;
+    // everywhere on Unix the handle is checked against the name after the
+    // open (`same_entry`), which no swap of the name can pass. This early
+    // check only gives the clearer error.
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(std::io::Error::other(
             "keylog path is a symbolic link; refusing to write secrets through it",
@@ -179,6 +181,7 @@ pub fn file_keylog(path: &std::path::Path) -> std::io::Result<Arc<WriterKeyLog<s
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        same_entry(path, &meta)?;
         if !created {
             // Checked on the open handle (`fstat`), so the file examined is
             // the file written to, and before the mode reset, so a refused
@@ -190,6 +193,24 @@ pub fn file_keylog(path: &std::path::Path) -> std::io::Result<Arc<WriterKeyLog<s
     #[cfg(not(unix))]
     let _ = created;
     Ok(Arc::new(WriterKeyLog::new(f)))
+}
+
+/// Refuses the opened handle unless `path` names that same file directly:
+/// an entry that is no link, on the handle's device and inode. Checked after
+/// the open, so a link swapped in or out around it is caught on every Unix,
+/// whether or not the kernel's `O_NOFOLLOW` value is known here.
+#[cfg(unix)]
+fn same_entry(path: &std::path::Path, opened: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let named = std::fs::symlink_metadata(path)?;
+    if named.file_type().is_symlink() || named.dev() != opened.dev() || named.ino() != opened.ino()
+    {
+        return Err(std::io::Error::other(
+            "keylog path does not name the file that was opened (a symbolic link?); \
+             refusing to write secrets through it",
+        ));
+    }
+    Ok(())
 }
 
 /// Whether a pre-existing keylog file may receive secrets: it must be owned
@@ -281,7 +302,8 @@ fn probe_uid_in(dir: &std::path::Path) -> std::io::Result<u32> {
 }
 
 /// The platform's `O_NOFOLLOW` open flag, or `None` where its value is not
-/// known here (the caller then relies on the symlink pre-check alone). Kept
+/// known here (the caller's post-open `same_entry` check then refuses links
+/// alone, after the open rather than at it). Kept
 /// as literals so the crate stays free of a `libc` dependency; the values are
 /// the kernels' ABI constants, which do not change (cross-checked against
 /// the `libc` crate's per-target definitions). Getting one wrong is not
@@ -483,6 +505,32 @@ mod tests {
             .filter(|n| n.contains("keylog-probe"))
             .collect();
         assert!(leftovers.is_empty(), "probe files left: {leftovers:?}");
+    }
+
+    /// The post-open guard alone, without the pre-check or `O_NOFOLLOW`.
+    #[cfg(unix)]
+    #[test]
+    fn same_entry_refuses_a_handle_reached_through_a_link() {
+        let scratch = straumr_test_support::Scratch::new("keylog");
+        let dir = scratch.path();
+        let target = dir.join("target.log");
+        std::fs::write(&target, b"").unwrap();
+        let link = dir.join("link.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // What a plain open through the link would have returned.
+        let opened = std::fs::metadata(&link).unwrap();
+        assert!(same_entry(&target, &opened).is_ok());
+        assert!(
+            same_entry(&link, &opened).is_err(),
+            "the link must be refused"
+        );
+        // A different regular file swapped in under the name.
+        let other = dir.join("other.log");
+        std::fs::write(&other, b"").unwrap();
+        assert!(
+            same_entry(&other, &opened).is_err(),
+            "another inode must be refused"
+        );
     }
 
     /// A pre-existing keylog file owned by another user was accepted when

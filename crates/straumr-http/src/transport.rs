@@ -1,7 +1,7 @@
 //! Route and negotiation boundary. A connector is fixed for a pool's lifetime.
 use super::*;
 use futures_lite::{AsyncRead, AsyncWrite};
-use std::{net::SocketAddr, pin::Pin};
+use std::{net::SocketAddr, pin::Pin, sync::Arc};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Protocol {
@@ -53,6 +53,12 @@ pub struct Transport {
     pub io: Box<dyn Duplex>,
     pub protocol: Protocol,
 }
+/// A lookup used by the built-in direct connectors for unpinned hosts.
+pub type Resolve = Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>>;
+pub trait Resolver: Send + Sync {
+    fn resolve(&self, host: &str, port: u16) -> Resolve;
+}
+
 pub type Connect = Pin<Box<dyn Future<Output = Result<Transport>> + Send>>;
 /// Establish a ready origin stream. A TLS connector authenticates the URL
 /// host even if the physical address is overridden. Proxy setup, including
@@ -63,17 +69,35 @@ pub trait Connector: Send + Sync {
         false
     }
     fn connect(&self, target: Target) -> Connect;
+
+    /// Apply a client resolver when this connector delegates origin DNS to
+    /// the client. Routed connectors can retain their own DNS policy.
+    fn connect_with_resolver(
+        &self,
+        target: Target,
+        _resolver: Option<Arc<dyn Resolver>>,
+    ) -> Connect {
+        self.connect(target)
+    }
 }
 
 /// Plain TCP only.
 pub struct Tcp;
 impl Connector for Tcp {
     fn connect(&self, target: Target) -> Connect {
+        self.connect_with_resolver(target, None)
+    }
+
+    fn connect_with_resolver(
+        &self,
+        target: Target,
+        resolver: Option<Arc<dyn Resolver>>,
+    ) -> Connect {
         Box::pin(async move {
             if target.url.scheme() != "http" {
                 return Err(Error::Connect);
             }
-            let io = target.dial().await?;
+            let io = target.dial(resolver.as_deref()).await?;
             Ok(Transport::origin(io, target.protocol))
         })
     }
@@ -84,10 +108,21 @@ impl Connector for Tcp {
 pub struct Direct(pub TlsPolicy);
 impl Connector for Direct {
     fn connect(&self, target: Target) -> Connect {
+        self.connect_with_resolver(target, None)
+    }
+
+    fn connect_with_resolver(
+        &self,
+        target: Target,
+        resolver: Option<Arc<dyn Resolver>>,
+    ) -> Connect {
         let tls = self.0.clone();
         Box::pin(async move {
-            let io = target.dial().await?;
-            target.origin(io, &tls).await.map_err(|_| Error::OriginTls)
+            let io = target.dial(resolver.as_deref()).await?;
+            target
+                .origin(io, &tls)
+                .await
+                .map_err(|e| Error::with_source(ErrorKind::OriginTls, e))
         })
     }
 }
@@ -121,21 +156,25 @@ impl Connector for Unix {
         let (path, tls) = (self.path.clone(), self.tls.clone());
         Box::pin(async move {
             let io: Box<dyn Duplex> = match target.driver {
+                #[cfg(feature = "blocking")]
                 Driver::Blocking => Box::new(
                     async_net::unix::UnixStream::connect(&path)
                         .await
-                        .map_err(|_| Error::Connect)?,
+                        .map_err(|e| Error::with_source(ErrorKind::Connect, e))?,
                 ),
                 #[cfg(feature = "tokio")]
                 Driver::Tokio => {
                     use tokio_util::compat::TokioAsyncReadCompatExt;
                     let s = tokio::net::UnixStream::connect(&path)
                         .await
-                        .map_err(|_| Error::Connect)?;
+                        .map_err(|e| Error::with_source(ErrorKind::Connect, e))?;
                     Box::new(s.compat())
                 }
             };
-            target.origin(io, &tls).await.map_err(|_| Error::OriginTls)
+            target
+                .origin(io, &tls)
+                .await
+                .map_err(|e| Error::with_source(ErrorKind::OriginTls, e))
         })
     }
 }
@@ -155,19 +194,35 @@ impl Target {
             .unwrap_or_default()
             .trim_matches(['[', ']'])
     }
-    async fn dial(&self) -> Result<socket::Socket> {
+    pub(crate) async fn resolve(
+        &self,
+        resolver: Option<&dyn Resolver>,
+    ) -> io::Result<Vec<SocketAddr>> {
+        let host = self.host();
+        let port = self
+            .url
+            .port_or_known_default()
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        if let Some(resolver) = resolver {
+            resolver.resolve(host, port).await
+        } else {
+            socket::resolve(host, port).await
+        }
+    }
+
+    async fn dial(&self, resolver: Option<&dyn Resolver>) -> Result<socket::Socket> {
         let list = match self.address {
             Some(addr) => vec![addr],
-            None => socket::resolve(
-                self.host(),
-                self.url.port_or_known_default().ok_or(Error::Invalid)?,
-            )
-            .await
-            .map_err(|_| Error::Connect)?,
+            None => {
+                self.url.port_or_known_default().ok_or(Error::Invalid)?;
+                self.resolve(resolver)
+                    .await
+                    .map_err(|e| Error::with_source(ErrorKind::Connect, e))?
+            }
         };
         socket::dial(list, self.driver, self.keepalive)
             .await
-            .map_err(|_| Error::Connect)
+            .map_err(|e| Error::with_source(ErrorKind::Connect, e))
     }
     /// Apply the same origin authentication and ALPN to direct and tunneled IO.
     pub async fn origin(

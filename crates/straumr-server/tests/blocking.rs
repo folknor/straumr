@@ -102,7 +102,10 @@ fn test_expect_keep_alive_and_curl() {
 #[test]
 fn test_slow_head_and_body_use_total_deadlines() {
     let config = Config {
-        head_timeout: Duration::from_millis(180),
+        head_timeouts: straumr_server::HeadTimeouts {
+            head: Duration::from_millis(180),
+            idle: None,
+        },
         body_timeout: Duration::from_millis(180),
         ..Config::default()
     };
@@ -190,8 +193,13 @@ fn test_early_refusal_reaches_a_client_uploading_a_large_body() {
 #[test]
 fn test_connection_cap_and_shutdown_drain_deadline_under_load() {
     let config = Config {
-        max_connections: 1,
-        drain_timeout: Duration::from_millis(120),
+        admission: straumr_server::Admission {
+            max_connections: 1,
+            drain_timeout: Duration::from_millis(120),
+
+            max_pending: 0,
+            ..straumr_server::Admission::default()
+        },
         ..Config::default()
     };
     let server = Server::bind("127.0.0.1:0", config).unwrap();
@@ -223,7 +231,7 @@ fn test_connection_cap_and_shutdown_drain_deadline_under_load() {
     let start = Instant::now();
     stop.shutdown();
     join.join().unwrap();
-    assert!(start.elapsed() >= config.drain_timeout);
+    assert!(start.elapsed() >= config.admission.drain_timeout);
     assert!(start.elapsed() < Duration::from_secs(2));
     assert_eq!(active.read(&mut [0]).unwrap(), 0);
 }
@@ -382,7 +390,7 @@ fn combined_head_budget_is_split_invariant() {
     let wire = b"\r\nGET / HTTP/1.1\r\nHost: a\r\nX: b\r\n\r\nextra";
     let end = wire.len() - 5;
     for cap in [end - 1, end] {
-        let limits = Limits::new().with_max_head_bytes(cap);
+        let limits = Limits::new().try_with_max_head_bytes(cap).unwrap();
         let mut fields = [FieldSpan::default(); 4];
         let parsed = parse_request_head(wire, &limits, &mut fields);
         if cap == end {
@@ -412,10 +420,14 @@ fn large_declared_length_and_unknown_expectation_can_reach_application_policy() 
     let size = 64 * 1024;
     let config = Config {
         limits: straumr_server::Limits::new()
-            .with_max_start_line(size)
-            .with_max_header_bytes(size)
-            .with_max_head_bytes(size)
-            .with_max_field_line(size)
+            .try_with_max_start_line(size)
+            .unwrap()
+            .try_with_max_header_bytes(size)
+            .unwrap()
+            .try_with_max_head_bytes(size)
+            .unwrap()
+            .try_with_max_field_line(size)
+            .unwrap()
             .with_max_body(u64::MAX),
         collection_limit: 256 * 1024 * 1024,
         route_unknown_expectations: true,
@@ -581,7 +593,12 @@ fn panic_and_invalid_output_are_observable_and_release_capacity() {
     let server = Server::bind(
         "127.0.0.1:0",
         Config {
-            max_connections: 1,
+            admission: straumr_server::Admission {
+                max_connections: 1,
+
+                max_pending: 0,
+                ..straumr_server::Admission::default()
+            },
             ..Config::default()
         },
     )

@@ -3,7 +3,7 @@
 // `unreachable_pub` module-wide rather than demoting dozens of items. `dead_code`
 // is deliberately NOT allowed here so unused handshake code is caught; the few
 // introspection/control accessors not yet surfaced through the public connection
-// wrapper carry their own targeted `#[allow(dead_code)]`.
+// wrapper carry their own targeted `#[expect(dead_code)]`.
 #![allow(unreachable_pub)]
 
 //! The TLS 1.3 server handshake state machine.
@@ -72,7 +72,15 @@ use crate::tls::limits::{
 /// the spec acknowledges that 0-RTT is inherently replayable across
 /// processes and servers that do not share state.
 ///
+/// Capacity is the only knob. The retention follows from the ticket-age
+/// deviation the freshness check allows, and that deviation bounds how long
+/// a captured flight stays replayable: a knob for either would let a caller
+/// widen the replay exposure or open a gap between the window and the
+/// check it backs up. Time is read from [`Clock::monotonic`], which a
+/// caller (or a test) may supply through the configuration.
+///
 /// [`ConfigBuilder::replay_window`]: crate::tls::ConfigBuilder::replay_window
+/// [`Clock::monotonic`]: crate::tls::Clock::monotonic
 #[derive(Clone)]
 pub struct ReplayWindow {
     inner: Arc<Mutex<ReplayWindowInner>>,
@@ -385,7 +393,7 @@ impl ServerConfig {
             alpn_protocols: Vec::new(),
             record_size_limit: None,
             ticket_key: None,
-            ticket_lifetime: 7200,
+            ticket_lifetime: crate::tls::limits::TICKET_LIFETIME_DEFAULT,
             max_early_data_size: 0,
             replay_window: ReplayWindow::shared(),
             client_auth: None,
@@ -652,8 +660,8 @@ impl ServerConfig {
     }
 
     /// Sets the lifetime advertised in NewSessionTickets (seconds). Capped at
-    /// 7 days per RFC 8446 §4.6.1; defaults to two hours.
-    #[allow(dead_code)] // not yet surfaced by the public connection wrapper
+    /// 7 days per RFC 8446 §4.6.1; defaults to
+    /// [`TICKET_LIFETIME_DEFAULT`](crate::tls::limits::TICKET_LIFETIME_DEFAULT).
     pub fn with_ticket_lifetime(mut self, seconds: u32) -> Self {
         self.ticket_lifetime = seconds.min(crate::tls::limits::TICKET_LIFETIME_MAX);
         self
@@ -836,39 +844,44 @@ impl Ch1Immutable {
     }
 }
 
-#[test]
-fn retry_keeps_unknown_extensions_and_psk_order() {
-    let psk = |id| {
-        ext::client_pre_shared_key_placeholder(&[(alloc::vec![id], 1, 32)])
-            .unwrap()
-            .0
-    };
-    let mut hello = ClientHello {
-        legacy_version: 0x0303,
-        random: [1; 32],
-        session_id: Vec::new(),
-        cipher_suites: alloc::vec![CipherSuite(0x1301)],
-        extensions: alloc::vec![(ExtensionType(0xff11), alloc::vec![7]), psk(3)],
-    };
-    let first = Ch1Immutable::from_ch(&hello).unwrap();
-    hello.extensions[1] = psk(4);
-    assert_eq!(
-        first.verify_ch2_matches(&hello, 32),
-        Err(Error::IllegalParameter)
-    );
-    hello.extensions[1] = (ExtensionType(21), alloc::vec![0;16]);
-    assert_eq!(
-        first.verify_ch2_matches(&hello, 32),
-        Err(Error::IllegalParameter)
-    );
-    first.verify_ch2_matches(&hello, 48).unwrap();
-    hello.extensions[1] = psk(3);
-    first.verify_ch2_matches(&hello, 32).unwrap();
-    hello.extensions[0].1[0] = 8;
-    assert_eq!(
-        first.verify_ch2_matches(&hello, 32),
-        Err(Error::IllegalParameter)
-    );
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn retry_keeps_unknown_extensions_and_psk_order() {
+        let psk = |id| {
+            ext::client_pre_shared_key_placeholder(&[(alloc::vec![id], 1, 32)])
+                .unwrap()
+                .0
+        };
+        let mut hello = ClientHello {
+            legacy_version: 0x0303,
+            random: [1; 32],
+            session_id: Vec::new(),
+            cipher_suites: alloc::vec![CipherSuite(0x1301)],
+            extensions: alloc::vec![(ExtensionType(0xff11), alloc::vec![7]), psk(3)],
+        };
+        let first = Ch1Immutable::from_ch(&hello).unwrap();
+        hello.extensions[1] = psk(4);
+        assert_eq!(
+            first.verify_ch2_matches(&hello, 32),
+            Err(Error::IllegalParameter)
+        );
+        hello.extensions[1] = (ExtensionType(21), alloc::vec![0;16]);
+        assert_eq!(
+            first.verify_ch2_matches(&hello, 32),
+            Err(Error::IllegalParameter)
+        );
+        first.verify_ch2_matches(&hello, 48).unwrap();
+        hello.extensions[1] = psk(3);
+        first.verify_ch2_matches(&hello, 32).unwrap();
+        hello.extensions[0].1[0] = 8;
+        assert_eq!(
+            first.verify_ch2_matches(&hello, 32),
+            Err(Error::IllegalParameter)
+        );
+    }
 }
 
 /// State stashed while the server flight is suspended awaiting an external
@@ -896,7 +909,7 @@ struct PendingServerFlight {
 /// A TLS 1.3 server connection.
 pub struct ServerConnection<R: RngCore> {
     core: ConnectionCore,
-    config: ServerConfig,
+    config: alloc::sync::Arc<ServerConfig>,
     rng: R,
     state: State,
     /// True once the peer's close_notify alert has been processed. Lets
@@ -1048,14 +1061,16 @@ pub struct ServerConnection<R: RngCore> {
 impl<R: RngCore> ServerConnection<R> {
     /// Creates a server awaiting a `ClientHello`. `rng` supplies the server
     /// random, the ephemeral key share, and (for RSA) the PSS salt.
-    pub fn new(config: ServerConfig, rng: R) -> Self {
+    /// The configuration is shared, unchanged, by every connection built
+    /// from the same `Arc`.
+    pub fn new(config: impl Into<alloc::sync::Arc<ServerConfig>>, rng: R) -> Self {
         // RFC 8446 §5: a change_cipher_spec record received before the first
         // ClientHello is an unexpected record type, not middlebox noise.
         let mut core = ConnectionCore::new();
         core.set_ccs_window_open(false);
         ServerConnection {
             core,
-            config,
+            config: config.into(),
             rng,
             state: State::WaitClientHello,
             received_close_notify: false,
@@ -1286,6 +1301,11 @@ impl<R: RngCore> ServerConnection<R> {
         self.core.wants_write()
     }
 
+    /// Bytes queued for transmission and not yet drained.
+    pub(crate) fn pending_output(&self) -> usize {
+        self.core.pending_output()
+    }
+
     /// Whether the handshake is still in progress.
     pub fn is_handshaking(&self) -> bool {
         !matches!(self.state, State::Connected | State::Closed)
@@ -1336,7 +1356,7 @@ impl<R: RngCore> ServerConnection<R> {
 
     /// `client_application_traffic_secret_0`, exposed for keylogfile output
     /// in the server CLI. Available once the handshake completes.
-    #[allow(dead_code)] // not yet surfaced by the public connection wrapper
+    #[expect(dead_code)] // not yet surfaced by the public connection wrapper
     pub fn client_application_traffic_secret_0(&self) -> Option<Vec<u8>> {
         self.client_app_secret
             .as_ref()
@@ -1344,7 +1364,7 @@ impl<R: RngCore> ServerConnection<R> {
     }
 
     /// `server_application_traffic_secret_0`. See above.
-    #[allow(dead_code)] // not yet surfaced by the public connection wrapper
+    #[expect(dead_code)] // not yet surfaced by the public connection wrapper
     pub fn server_application_traffic_secret_0(&self) -> Option<Vec<u8>> {
         self.server_app_secret
             .as_ref()
@@ -1352,14 +1372,13 @@ impl<R: RngCore> ServerConnection<R> {
     }
 
     /// `exporter_master_secret`. See above.
-    #[allow(dead_code)] // not yet surfaced by the public connection wrapper
+    #[cfg_attr(not(test), expect(dead_code))] // not surfaced by the public connection wrapper
     pub fn exporter_master_secret(&self) -> Option<Vec<u8>> {
         self.exporter_secret.as_ref().map(|s| s.as_slice().to_vec())
     }
 
     /// TLS 1.3 application-layer Exporter (RFC 8446 §7.5 / RFC 5705) -
     /// symmetric to `ClientConnection::tls_exporter`.
-    #[allow(dead_code)] // not yet surfaced by the public connection wrapper
     pub fn tls_exporter(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), Error> {
         // The exporter secret is derived before the peer's Finished (and,
         // on the server, the client's Certificate/CertificateVerify) has
@@ -1758,7 +1777,6 @@ impl<R: RngCore> ServerConnection<R> {
     // Not yet surfaced by the public `ServerConnection` wrapper (that type
     // lives in `tls::connection`); the engine-side half is complete and the
     // automatic rekey in `maybe_auto_key_update` uses the same machinery.
-    #[allow(dead_code)]
     pub fn request_key_update(&mut self) -> Result<(), Error> {
         if self.state != State::Connected || self.core.sent_close_notify() {
             return Err(Error::InappropriateState);
@@ -2971,26 +2989,17 @@ impl<R: RngCore> ServerConnection<R> {
         }
         // Validate the chain against the configured roots, applying the
         // server's signature-algorithm whitelist to every chain signature and
-        // enforcing the client cert's notBefore/notAfter validity period via
-        // the configured verification time, falling back to the system clock
-        // under `std` (F1) and failing closed when there is no clock at all.
-        // mTLS: leaf is a client cert, so require `id-kp-clientAuth` EKU.
-        let now = self
-            .config
-            .verification_time
-            .clone()
-            .or_else(|| {
-                self.config
-                    .clock
-                    .unix_seconds()
-                    .map(crate::x509::Time::from_unix)
-            })
-            .ok_or(Error::CertificateExpired)?;
+        // enforcing the client cert's validity period at the one verification
+        // time. mTLS: leaf is a client cert, so require `id-kp-clientAuth` EKU.
+        let now = crate::tls::pki::verification_time(
+            self.config.verification_time.as_ref(),
+            &*self.config.clock,
+        )?;
         let leaf_key = crate::tls::pki::verify_client_chain(
             &policy.roots,
             &self.config.crls,
             &chain,
-            Some(&now),
+            &now,
             &self.config.signature_policy,
         )?;
         super::common::run_certificate_verifier(
@@ -3000,6 +3009,7 @@ impl<R: RngCore> ServerConnection<R> {
             true,
             false,
             None,
+            Some(&now),
         )?;
         self.client_cert_chain = chain;
         self.client_leaf_key = Some(leaf_key);
@@ -3321,7 +3331,7 @@ impl<R: RngCore> ServerConnection<R> {
     /// sequence numbers; `config` and `rng` serve whatever the connection
     /// does next (post-handshake messages, alerts).
     pub(crate) fn import_established(
-        config: ServerConfig,
+        config: impl Into<alloc::sync::Arc<ServerConfig>>,
         rng: R,
         st: &crate::tls::handover::Established,
     ) -> Result<Self, Error> {

@@ -1,4 +1,5 @@
 //! Tunnels through real proxies, and proxies that misbehave.
+#![allow(clippy::disallowed_methods, reason = "tests measure elapsed real time")]
 mod support;
 use futures_lite::{AsyncReadExt, AsyncWriteExt, future::block_on};
 use std::{
@@ -174,6 +175,44 @@ fn proxy_certificates() {
     let c = through(&[&address]).with_proxy_tls(any);
     talk(&mut c.connect_blocking(&at(origin)).unwrap());
 }
+#[test]
+fn connect_password_verdict_matches_the_blocking_handshake() {
+    let reply = b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=proxy\r\nContent-Length: 0\r\n\r\n";
+    let addr = serve(move |mut stream| {
+        head(&mut stream);
+        stream.write_all(reply).unwrap();
+    });
+    let target = Target::parse("https://example.invalid/").unwrap();
+    let address = format!("http://alice:secret@{addr}");
+    let proxy = Proxy::parse(&address).unwrap();
+    let connector = through(&[&address]);
+    assert!(matches!(
+        block_on(connector.connect(&target)),
+        Err(Error::AuthenticationRejected)
+    ));
+
+    struct Script<'a>(&'a [u8]);
+    impl Read for Script<'_> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            Read::read(&mut self.0, out)
+        }
+    }
+    impl Write for Script<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut handshake = straumr_proxy::Handshake::new(&proxy, &target).unwrap();
+    assert!(matches!(
+        straumr_proxy::drive(&mut Script(reply), &mut handshake),
+        Err(Error::AuthenticationRejected)
+    ));
+}
+
 #[test]
 fn failover() {
     let origin = greeter();

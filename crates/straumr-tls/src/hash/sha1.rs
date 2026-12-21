@@ -220,11 +220,13 @@ mod tests {
         // from a real run - and "the suite is green" would wrongly imply the
         // hardware kernel was exercised. Matters most for the aarch64 kernels,
         // which no x86 CI job can reach.
-        if !super::super::sha_hw::sha1_supported() {
-            std::eprintln!("hw-sha1: SKIPPED (no hardware SHA-1 on this CPU)");
+        if !crate::cpu::report_kernel(
+            "sha1",
+            &"hardware kernel vs software",
+            super::super::sha_hw::sha1_supported(),
+        ) {
             return;
         }
-        std::eprintln!("hw-sha1: RUNNING against hardware backend");
         let mut s = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = || {
             s ^= s << 13;

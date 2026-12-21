@@ -10,13 +10,17 @@ use straumr_tls::{
 fn validate(t: &Value) -> Result<(), Error> {
     let mut roots = RootCertStore::new();
     for a in t["trusted_certs"].as_array().unwrap() {
-        roots.add_pem(a.as_str().unwrap()).inspect_err(|error| {
-            std::eprintln!("{} trusted certificate refused: {error:?}", t["id"]);
-        })?;
+        roots
+            .add_pem(a.as_str().unwrap())
+            .inspect_err(|error| {
+                std::eprintln!("{} trusted certificate refused: {error:?}", t["id"]);
+            })
+            .map_err(|_| Error::BadCertificate)?;
     }
     let mut crls = CrlStore::new();
     for c in t["crls"].as_array().unwrap() {
-        crls.add_pem(c.as_str().unwrap())?;
+        crls.add_pem(c.as_str().unwrap())
+            .map_err(|_| Error::BadCertificate)?;
     }
     let der = |c: &Value| {
         pem_decode(c.as_str().unwrap(), "CERTIFICATE").map_err(|_| Error::BadCertificate)
@@ -33,8 +37,11 @@ fn validate(t: &Value) -> Result<(), Error> {
         Time::utc_checked(year, part(), part(), part(), part(), part()).unwrap()
     });
     let server = t["validation_kind"] == "SERVER";
-    let mut cfg = Config::builder().roots(roots).crls(crls).build();
-    cfg.verification_time = time;
+    let mut builder = Config::builder().roots(roots).crls(crls);
+    if let Some(time) = time {
+        builder = builder.verification_time(time);
+    }
+    let cfg = builder.build()?;
     let name = t["expected_peer_name"]["value"].as_str();
     if let Some(name) = name
         && (t["expected_peer_name"]["kind"] == "IP") != name.parse::<core::net::IpAddr>().is_ok()

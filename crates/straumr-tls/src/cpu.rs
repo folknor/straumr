@@ -19,9 +19,60 @@ pub(crate) fn test_profile() -> TestProfile {
     })
 }
 
+/// The one report of which accelerated kernels a differential test ran
+/// against its reference on this host, so a test log shows the coverage the
+/// CPU (and any `STRAUMR_TEST_CPU` mask) allowed: `what: RUNNING kernel` or
+/// `what: SKIPPED kernel (not supported here)`. Returns `ran`.
+#[cfg(test)]
+pub(crate) fn report_kernel(what: &str, kernel: &dyn core::fmt::Display, ran: bool) -> bool {
+    if ran {
+        std::eprintln!("{what}: RUNNING {kernel}");
+    } else {
+        std::eprintln!("{what}: SKIPPED {kernel} (not supported here)");
+    }
+    ran
+}
+
 #[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) fn expect_xmm() -> bool {
     std::env::var_os("STRAUMR_EXPECT_XMM").is_some()
+}
+
+/// Whether the test run declares that it was compiled for its own CPU
+/// (`-Ctarget-cpu=native` or similar), which lets the compiler use features
+/// beyond the Sandy Bridge baseline everywhere, portable fallbacks included.
+#[cfg(all(test, target_arch = "x86_64"))]
+fn native_build_declared() -> bool {
+    std::env::var_os("STRAUMR_NATIVE_BUILD").is_some()
+}
+
+/// Distributable builds target the baseline CPU (`CPU.md`): the runtime
+/// dispatch picks AVX2 and newer paths itself, but a build compiled with
+/// them enabled runs them unconditionally and faults on a Sandy Bridge.
+/// Fails such a build unless the run declares itself native.
+#[cfg(all(test, target_arch = "x86_64"))]
+#[test]
+fn build_stays_within_sandy_bridge() {
+    let beyond: &[(&str, bool)] = &[
+        ("avx2", cfg!(target_feature = "avx2")),
+        ("bmi1", cfg!(target_feature = "bmi1")),
+        ("bmi2", cfg!(target_feature = "bmi2")),
+        ("adx", cfg!(target_feature = "adx")),
+        ("movbe", cfg!(target_feature = "movbe")),
+        ("sha", cfg!(target_feature = "sha")),
+        ("fma", cfg!(target_feature = "fma")),
+        ("avx512f", cfg!(target_feature = "avx512f")),
+    ];
+    let enabled: std::vec::Vec<&str> = beyond
+        .iter()
+        .filter(|(_, on)| *on)
+        .map(|(name, _)| *name)
+        .collect();
+    assert!(
+        enabled.is_empty() || native_build_declared(),
+        "compiled with {enabled:?}, beyond the Sandy Bridge baseline; build for the baseline \
+         CPU, or set STRAUMR_NATIVE_BUILD for a build that never leaves this machine"
+    );
 }
 
 #[cfg(target_arch = "x86_64")]

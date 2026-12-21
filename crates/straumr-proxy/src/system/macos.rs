@@ -51,12 +51,12 @@ pub(crate) fn settings(output: &str) -> Option<SystemSettings> {
         ("HTTPS", "https", Scheme::Http),
         ("SOCKS", "socks", Scheme::Socks5h),
     ] {
-        if on(&format!("{name}Enable")) {
-            let host = text(&format!("{name}Proxy"));
-            // Switched on with nowhere to go.
-            s.unreadable |= host.trim().is_empty();
-            s.set_at(key, host, text(&format!("{name}Port")), scheme);
-        }
+        s.set_at(
+            key,
+            on(&format!("{name}Enable"))
+                .then(|| (text(&format!("{name}Proxy")), text(&format!("{name}Port")))),
+            scheme,
+        );
     }
     s.auto_detect = on("ProxyAutoDiscoveryEnable");
     if on("ProxyAutoConfigEnable") {

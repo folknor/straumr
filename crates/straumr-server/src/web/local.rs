@@ -19,7 +19,23 @@ impl SocketFile {
     }
 }
 pub(super) fn bind(path: PathBuf) -> io::Result<(std::os::unix::net::UnixListener, SocketFile)> {
+    use std::os::unix::fs::MetadataExt;
+
     let path = std::path::absolute(path)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "socket path has no parent"))?;
+    let directory = std::fs::metadata(parent)?;
+    let owner = directory.uid();
+    if !directory.is_dir()
+        || directory.mode() & 0o022 != 0
+        || (owner != 0 && owner != rustix::process::geteuid().as_raw())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Unix socket parent must be owned by the server user or root and have no group or world write access",
+        ));
+    }
     prepare(&path)?;
     let listener = std::os::unix::net::UnixListener::bind(&path).map_err(|error| {
         io::Error::new(
@@ -89,8 +105,23 @@ pub(super) fn prepare(path: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::prepare;
+    use super::{bind, prepare};
     use std::{io, os::unix::net::UnixListener};
+
+    #[test]
+    fn bind_checks_parent_permissions_before_touching_the_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let scratch = straumr_test_support::Scratch::new("socket-permissions");
+        let directory = scratch.path().join("group-writable");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let path = directory.join("server.sock");
+        assert!(
+            matches!(bind(path.clone()), Err(error) if error.kind() == io::ErrorKind::PermissionDenied)
+        );
+        assert!(!path.exists());
+    }
 
     #[test]
     fn a_stale_socket_is_removed() {

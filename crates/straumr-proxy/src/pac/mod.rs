@@ -86,37 +86,58 @@ pub(crate) enum Source {
     Text(String),
 }
 
+impl Source {
+    pub(crate) fn failure(&self, cause: crate::PacFailureCause) -> Error {
+        let discovery = match self {
+            Self::Location(_) => crate::PacDiscovery::Named,
+            Self::Text(_) => crate::PacDiscovery::Inline,
+            Self::Detect => crate::PacDiscovery::Wpad,
+        };
+        Error::PacLookup { discovery, cause }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn native_error(&self, error: Error) -> Error {
+        match error {
+            Error::Pac(message) => self.failure(crate::PacFailureCause::Native(message)),
+            other => other,
+        }
+    }
+}
+
 pub(crate) struct Engine {
     #[cfg(windows)]
     session: Option<crate::system::winhttp::Session>,
     #[cfg(windows)]
     auto_logon: bool,
-    #[cfg_attr(
-        not(any(target_os = "macos", feature = "pac")),
-        expect(
-            dead_code,
-            reason = "Only the macOS and script backends read this timeout"
-        )
-    )]
-    timeout: Duration,
     #[cfg(feature = "pac")]
     scripts: script::Cache,
 }
 impl Engine {
-    pub fn new(timeout: Duration, auto_logon: bool) -> Self {
-        let _ = auto_logon;
+    pub fn new(
+        timeout: Duration,
+        auto_logon: bool,
+        #[cfg(feature = "pac")] clock: std::sync::Arc<dyn straumr_http::Clock>,
+        #[cfg(feature = "pac")] tuning: crate::PacTuning,
+    ) -> Self {
+        let _ = (timeout, auto_logon);
         Self {
             #[cfg(windows)]
             session: crate::system::winhttp::Session::new(timeout),
             #[cfg(windows)]
             auto_logon,
-            timeout,
             #[cfg(feature = "pac")]
-            scripts: script::Cache::default(),
+            scripts: script::Cache::new(clock, tuning),
         }
     }
-    /// This blocks, for up to a few times the timeout.
-    pub fn evaluate(&self, source: &Source, target: &Target) -> Result<Pac> {
+    pub fn evaluate(
+        &self,
+        source: &Source,
+        target: &Target,
+        budget: crate::tuning::Budget,
+    ) -> Result<Pac> {
+        // Native auto-detection returns one result for the whole search.
+        // Only the script engine sees the individual WPAD candidates.
         #[cfg(windows)]
         if !matches!(source, Source::Text(_)) {
             let url = match source {
@@ -126,8 +147,9 @@ impl Engine {
             return self
                 .session
                 .as_ref()
-                .ok_or(Error::Pac("WinHTTP did not start"))?
-                .evaluate(url, target, self.auto_logon);
+                .ok_or(Error::Pac("WinHTTP did not start"))
+                .and_then(|session| session.evaluate(url, target, self.auto_logon, budget))
+                .map_err(|error| source.native_error(error));
         }
         #[cfg(target_os = "macos")]
         if !matches!(source, Source::Text(_)) {
@@ -135,13 +157,14 @@ impl Engine {
                 Source::Location(url) => Some(url.as_str()),
                 _ => None,
             };
-            return crate::system::cfnetwork::evaluate(url, target, self.timeout);
+            return crate::system::cfnetwork::evaluate(url, target, budget)
+                .map_err(|error| source.native_error(error));
         }
         #[cfg(feature = "pac")]
-        return self.scripts.evaluate(source, target, self.timeout);
+        return self.scripts.evaluate(source, target, budget);
         #[cfg(not(feature = "pac"))]
         {
-            let _ = (source, target);
+            let _ = (source, target, budget);
             Err(Error::MissingEngine)
         }
     }

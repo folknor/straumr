@@ -1,43 +1,47 @@
 //! Running the HTTP driver over TLS.
 use super::*;
 use crate::tls::{Acceptor, Info, Stream as TlsStream};
-use std::{cell::RefCell, sync::Arc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The driver reads and writes between callbacks, and a callback's context
 /// probes for a departed peer in between. Both run on the connection thread,
-/// so the borrows never overlap.
-pub(super) struct Session(RefCell<TlsStream>, Arc<Info>);
+/// so the lock is uncontended.
+pub(super) struct Session(Mutex<TlsStream>, Arc<Info>);
 
 impl Session {
+    fn stream(&self) -> MutexGuard<'_, TlsStream> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn info(&self) -> &Info {
         &self.1
     }
     pub fn probe(&self, budget: Duration, discarded: &Cell<bool>) -> io::Result<()> {
-        self.0.borrow_mut().probe(budget, discarded)
+        self.stream().probe(budget, discarded)
     }
 }
 impl Read for &Session {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.borrow_mut().read(buf)
+        self.stream().read(buf)
     }
 }
 impl Write for &Session {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.borrow_mut().write(buf)
+        self.stream().write(buf)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.0.borrow_mut().flush()
+        self.stream().flush()
     }
 }
 impl Stream for &Session {
     fn read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
-        self.0.borrow_mut().read_timeout(timeout)
+        self.stream().read_timeout(timeout)
     }
     fn write_timeout(&mut self, timeout: Duration) -> io::Result<()> {
-        self.0.borrow_mut().write_timeout(timeout)
+        self.stream().write_timeout(timeout)
     }
     fn finish_writing(&mut self) -> io::Result<()> {
-        self.0.borrow_mut().finish_writing()
+        self.stream().finish_writing()
     }
 }
 
@@ -51,7 +55,7 @@ impl Driver<'_> {
         let session = match self.handshake(slot, acceptor) {
             Ok(stream) => {
                 let info = std::sync::Arc::<_>::clone(stream.info());
-                Session(RefCell::new(stream), info)
+                Session(Mutex::new(stream), info)
             }
             Err(error) => {
                 if !slot.stopping() {
@@ -64,10 +68,10 @@ impl Driver<'_> {
             config: self.config,
             // The head gets its full budget after the handshake. The total
             // still counts from acceptance.
-            start: (self.clock)(),
+            start: self.now(),
             total: self.total,
-            clock: self.clock,
-            slot: self.slot,
+            clock_override: self.clock_override,
+            slot: self.slot.clone(),
             discarded: Cell::new(false),
             tls: Some(&session),
         };
@@ -90,12 +94,15 @@ impl Driver<'_> {
     }
 
     pub(super) fn handshake(&self, slot: &Arc<Slot>, acceptor: &Acceptor) -> io::Result<TlsStream> {
-        let budget = self.left(Deadline::new(self.start, self.config.handshake_timeout))?;
+        let budget = self.left(Deadline::new(
+            self.start,
+            self.config.admission.handshake_timeout,
+        ))?;
         TlsStream::accept(
             acceptor.connection()?,
             slot.tcp().ok_or(io::ErrorKind::Unsupported)?,
             Some(std::sync::Arc::<_>::clone(slot)),
-            Deadline::new((self.clock)(), budget),
+            Deadline::new(self.now(), budget),
             self.config.clock,
         )
     }

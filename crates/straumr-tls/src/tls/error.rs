@@ -237,6 +237,12 @@ pub enum Error {
     /// the verification time: expired, or not yet valid. Maps to
     /// `certificate_expired` (45), as in OpenSSL and rustls.
     CertificateExpired,
+    /// There is no time to check the peer's certificate validity at: no
+    /// [`Config::verification_time`](crate::tls::Config::verification_time)
+    /// is pinned and the [`Clock`](crate::tls::Clock) has no reading (a
+    /// `no_std` build without one). Says nothing about the certificate.
+    /// Maps to `internal_error`.
+    NoVerificationTime,
     /// The handshake was refused with this alert: a
     /// [`CertificateVerifier`](crate::tls::CertificateVerifier) rejected the
     /// peer's certificate. The alert is sent to the peer as is.
@@ -259,21 +265,12 @@ pub enum Error {
     /// default like `"localhost"` (which would misdirect hostname
     /// verification and surface as an opaque `BadCertificate` later).
     MissingServerName,
-    /// The caller's [`crate::tls::Config::cipher_suites`] restriction
-    /// excludes every cipher suite the configured protocol version(s)
-    /// support, leaving the engine nothing to offer. We fail closed at
-    /// construction rather than silently widening the offer back to the
-    /// full default set - a typo'd suite ID must not re-enable suites the
-    /// caller deliberately disabled.
-    NoUsableCipherSuites,
-    /// A [`crate::tls::Config`] was passed to
-    /// [`crate::tls::Connection::client`] / [`server`](crate::tls::Connection::server)
-    /// without an entropy source. The sans-I/O engine takes randomness as an
-    /// input and never falls back to a default RNG, so the caller MUST install
-    /// one via [`crate::tls::ConfigBuilder::rng`] (e.g.
-    /// `.rng(alloc::sync::Arc::new(crate::rng::OsRng))` under `std`, or a
-    /// hardware [`crate::tls::EntropySource`]). Fail-closed at construction.
-    MissingEntropySource,
+    /// The [`Config`](crate::tls::Config) handed to a connection constructor
+    /// cannot be used: the same refusal
+    /// [`ConfigBuilder::build`](crate::tls::ConfigBuilder::build) gives, for
+    /// a configuration edited after `build`, plus the rules that depend on
+    /// the role. Never caused by the peer.
+    Config(super::config::ConfigError),
     /// The configured entropy source could not fulfill a request.
     Entropy(crate::rng::RngError),
     /// The signing key handed to
@@ -298,6 +295,9 @@ pub enum Error {
     ExtendedMasterSecretRequired,
     /// More than 4 MiB of plaintext is waiting for the application.
     PlaintextBufferFull,
+    /// More than 4 MiB of sealed output is waiting to be popped; nothing was
+    /// queued, and the connection stays usable once the caller drains it.
+    OutputBufferFull,
     /// [`Connection::import_established`](crate::tls::Connection::import_established)
     /// was handed a state blob whose format version this build does not
     /// understand (an exporter newer than the importer, or not an exported
@@ -341,6 +341,9 @@ impl core::fmt::Display for Error {
                 f.write_str("peer certificate is not valid for the requested name")
             }
             Error::CertificateExpired => f.write_str("peer certificate expired or not yet valid"),
+            Error::NoVerificationTime => {
+                f.write_str("no clock reading or verification_time to check certificates at")
+            }
             Error::CertificateRejected(a) => {
                 write!(f, "peer certificate rejected by the verifier ({a:?})")
             }
@@ -348,13 +351,8 @@ impl core::fmt::Display for Error {
             Error::MissingServerName => {
                 f.write_str("client Config has no server_name (SNI / verify reference)")
             }
-            Error::NoUsableCipherSuites => {
-                f.write_str("cipher_suites restriction matches no supported cipher suite")
-            }
+            Error::Config(error) => write!(f, "unusable TLS configuration: {error}"),
             Error::Entropy(error) => error.fmt(f),
-            Error::MissingEntropySource => {
-                f.write_str("Config has no entropy source (set ConfigBuilder::rng)")
-            }
             Error::IdentityKeyMismatch => {
                 f.write_str("signing key does not match the leaf certificate's public key")
             }
@@ -366,6 +364,7 @@ impl core::fmt::Display for Error {
                 f.write_str("TLS 1.2 requires Extended Master Secret (RFC 7627)")
             }
             Error::PlaintextBufferFull => f.write_str("TLS plaintext receive buffer full"),
+            Error::OutputBufferFull => f.write_str("TLS output buffer full; pop before sending"),
             Error::UnsupportedExportFormat => {
                 f.write_str("unsupported exported connection-state format version")
             }
@@ -375,6 +374,12 @@ impl core::fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
+
+impl From<super::config::ConfigError> for Error {
+    fn from(error: super::config::ConfigError) -> Self {
+        Error::Config(error)
+    }
+}
 
 impl Error {
     /// `true` for every error that says the peer's certificate was not
@@ -417,6 +422,7 @@ impl Error {
                 Some(AlertDescription::UNKNOWN_CA)
             }
             Error::CertificateExpired => Some(AlertDescription::CertificateExpired),
+            Error::NoVerificationTime => Some(AlertDescription::InternalError),
             Error::CertificateRevoked => Some(AlertDescription::CERTIFICATE_REVOKED),
             Error::CertificateRejected(a) => Some(*a),
             _ => None,

@@ -1,15 +1,14 @@
-//! Chunked, fail-closed filling from a host entropy import that cannot signal
-//! failure - the browser / generic-host `straumr_tls.random_get` backend in
-//! [`wasm`](super::wasm).
+//! Chunked, fail-closed filling from a host entropy import - the browser /
+//! generic-host `straumr_tls.random_get` backend in [`wasm`](super::wasm).
 //!
-//! The import has no return value, so a glue implementation that silently
-//! does nothing - a `try`/`catch` swallowing the `SecurityError`
-//! `crypto.getRandomValues` raises on a non-secure origin, an early return at
-//! the 65536-byte chunk boundary, a Node shim that forgets to write back -
-//! would hand back whatever was already in linear memory (zeros, for a fresh
-//! allocation) and `OsRng` would report success. Every sibling backend fails
-//! closed (Unix panics, WASI asserts on errno, Windows asserts, Apple's
-//! `arc4random_buf` aborts internally), so this one must too.
+//! The import returns a status, and a nonzero one is reported as such. But
+//! glue can also report success having done nothing - a `try`/`catch`
+//! swallowing the `SecurityError` `crypto.getRandomValues` raises on a
+//! non-secure origin and returning `0` anyway, an early return at the
+//! 65536-byte chunk boundary, a Node shim that forgets to write back - and
+//! would hand back whatever was already in linear memory (zeros, for a
+//! fresh allocation). Every sibling backend fails closed, so this one must
+//! too.
 //!
 //! The defence is to never ask the host for more than [`MAX_CHUNK`] bytes at
 //! once (nor fewer than `TAIL_WINDOW`, so an honest short draw cannot match
@@ -92,12 +91,22 @@ pub(super) fn check(chunk: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Fills `dest` through `host`. Each call draws at least one full
-/// sentinel window.
+/// Why a host fill failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FillError {
+    /// The host reported this nonzero status.
+    Host(i32),
+    /// The host reported success but did not write the bytes (see [`check`]).
+    Unwritten(&'static str),
+}
+
+/// Fills `dest` through `host`, which returns the import's status (`0` for
+/// success). Each call draws at least one full sentinel window; the first
+/// failure stops the fill.
 pub(super) fn try_fill_chunked(
     dest: &mut [u8],
-    mut host: impl FnMut(&mut [u8]),
-) -> Result<(), &'static str> {
+    mut host: impl FnMut(&mut [u8]) -> i32,
+) -> Result<(), FillError> {
     for chunk in dest.chunks_mut(MAX_CHUNK) {
         if chunk.len() < TAIL_WINDOW {
             let mut scratch = crate::zeroize::Zeroizing::new([0u8; TAIL_WINDOW]);
@@ -110,18 +119,24 @@ pub(super) fn try_fill_chunked(
     Ok(())
 }
 
+/// A host that always reports success, for the write checks.
 #[cfg(test)]
-fn fill_chunked(dest: &mut [u8], host: impl FnMut(&mut [u8])) {
-    if let Err(what) = try_fill_chunked(dest, host) {
-        panic!("straumr_tls.random_get host import {what}");
+fn fill_chunked(dest: &mut [u8], mut host: impl FnMut(&mut [u8])) {
+    if let Err(what) = try_fill_chunked(dest, |chunk| {
+        host(chunk);
+        0
+    }) {
+        panic!("straumr_tls.random_get host import {what:?}");
     }
 }
 
-fn fill_one(chunk: &mut [u8], host: &mut impl FnMut(&mut [u8])) -> Result<(), &'static str> {
+fn fill_one(chunk: &mut [u8], host: &mut impl FnMut(&mut [u8]) -> i32) -> Result<(), FillError> {
     debug_assert!((TAIL_WINDOW..=MAX_CHUNK).contains(&chunk.len()));
     poison(chunk);
-    host(chunk);
-    check(chunk)
+    match host(chunk) {
+        0 => check(chunk).map_err(FillError::Unwritten),
+        status => Err(FillError::Host(status)),
+    }
 }
 
 // The mock host records every request length in a `Vec`, and two of the cases
@@ -301,6 +316,31 @@ mod tests {
     fn short_all_zero_draw_is_rejected() {
         let mut dest = [0u8; 8];
         fill_chunked(&mut dest, |chunk| chunk.fill(0));
+    }
+
+    /// A nonzero status is reported as the host's error, at the first
+    /// chunk that returns it, without the write checks running.
+    #[test]
+    fn host_status_is_reported() {
+        let mut dest = vec![0u8; MAX_CHUNK + 100];
+        let mut calls = 0;
+        let mut host = MockHost::new();
+        let result = try_fill_chunked(&mut dest, |chunk| {
+            calls += 1;
+            if calls == 1 {
+                let n = chunk.len();
+                host.write_prefix(chunk, n);
+                0
+            } else {
+                -7
+            }
+        });
+        assert_eq!(result, Err(FillError::Host(-7)));
+        assert_eq!(calls, 2);
+        assert_eq!(
+            try_fill_chunked(&mut [0u8; 4], |_| 3),
+            Err(FillError::Host(3))
+        );
     }
 
     #[test]

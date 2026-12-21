@@ -1,4 +1,4 @@
-#![cfg(feature = "high-level-client")]
+#![cfg(all(feature = "high-level-client", feature = "blocking"))]
 use std::{
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
@@ -603,7 +603,7 @@ fn driver_redirect_proxy_setup_failure_reports_prior_dispatch() {
     struct Route(Error);
     impl Connector for Route {
         fn connect(&self, target: Target) -> Connect {
-            let error = self.0;
+            let error = self.0.clone();
             Box::pin(async move {
                 if target.url.host_str() == Some("other.invalid") {
                     return Err(error);
@@ -628,14 +628,21 @@ fn driver_redirect_proxy_setup_failure_reports_prior_dispatch() {
             stream.write_all(b"HTTP/1.1 303 See Other\r\nLocation: http://other.invalid/\r\nContent-Length: 0\r\n\r\n").unwrap();
         });
         let client = BlockingClient::new(Config {
-            connector: Arc::new(Route(failure)),
+            connector: Arc::new(Route(failure.clone())),
             redirects: Redirect::Follow(1),
             ..setup()
         });
-        assert_eq!(
-            client.send(Request::new(Method::GET, &url).unwrap()).err(),
-            Some(expected)
-        );
+        let error = client
+            .send(Request::new(Method::GET, &url).unwrap())
+            .err()
+            .unwrap();
+        assert_eq!(error, expected);
+        if expected == Error::RedirectAfterDispatch {
+            assert_eq!(
+                std::error::Error::source(&error).and_then(|e| e.downcast_ref::<Error>()),
+                Some(&failure)
+            );
+        }
         peer.join().unwrap();
     }
 }
@@ -1036,4 +1043,65 @@ fn unix_socket_on_tokio() {
     });
     assert_eq!(body.unwrap(), b"hello");
     assert!(serve.join().unwrap().contains("\r\nhost: daemon\r\n"));
+}
+
+#[test]
+fn buffered_helpers_have_a_separate_limit() {
+    let cfg = Config {
+        limits: ClientLimits {
+            buffered_body: 2,
+            ..ClientLimits::default()
+        },
+        ..setup()
+    };
+    let reply = |s: &mut TcpStream| {
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc")
+            .unwrap();
+    };
+    assert_eq!(exchange(cfg.clone(), reply), Err(Error::Limit));
+
+    let (url, peer) = server(move |mut s| {
+        head(&mut s);
+        reply(&mut s);
+    });
+    let mut response = BlockingClient::new(cfg)
+        .send(Request::get(&url).unwrap())
+        .unwrap();
+    let mut data = Vec::new();
+    let mut total = 0;
+    loop {
+        let n = response.chunk_into(&mut data).unwrap();
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    assert_eq!(total, 3);
+    peer.join().unwrap();
+}
+
+#[test]
+fn resolver_failure_keeps_its_cause_and_origin() {
+    struct Missing;
+    impl Resolver for Missing {
+        fn resolve(&self, host: &str, port: u16) -> Resolve {
+            assert_eq!((host, port), ("example.invalid", 80));
+            Box::pin(async { Err(io::Error::new(io::ErrorKind::NotFound, "test resolver")) })
+        }
+    }
+
+    let client = BlockingClient::new(Config {
+        resolver: Some(Arc::new(Missing)),
+        ..setup()
+    });
+    let error = client
+        .send(Request::get("http://example.invalid/test?secret=value").unwrap())
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), ErrorKind::Connect);
+    assert_eq!(error.origin(), Some("http://example.invalid"));
+    let cause = std::error::Error::source(&error)
+        .and_then(|source| source.downcast_ref::<io::Error>())
+        .unwrap();
+    assert_eq!(cause.kind(), io::ErrorKind::NotFound);
 }

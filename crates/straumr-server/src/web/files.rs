@@ -3,12 +3,9 @@
 //! siblings together. Disk access is blocking, use a sync route or offload.
 use super::{Reply, coding::score, headers::unique};
 use crate::{RequestHead, Response};
-use std::time::SystemTime;
 #[cfg(unix)]
-use std::{
-    io::{self, Read, Seek},
-    time::UNIX_EPOCH,
-};
+use std::io::{self, Read, Seek};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 struct Meta<'a> {
     len: u64,
@@ -255,7 +252,10 @@ mod disk {
     }
     use rustix::io::Errno;
 
-    pub struct Directory(File);
+    pub struct Directory {
+        root: File,
+        revision: Option<u64>,
+    }
     impl Directory {
         pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
             let root = root.as_ref();
@@ -266,8 +266,22 @@ mod disk {
                     format!("document root {}", root.display()),
                 ));
             }
-            Ok(Self(dir))
+            Ok(Self {
+                root: dir,
+                revision: None,
+            })
         }
+
+        /// Open an immutable publication whose identity and compressed
+        /// representations were deployed together. Use the same revision
+        /// for the same files on every replica and a new revision for
+        /// every changed publication.
+        pub fn open_release(root: impl AsRef<Path>, revision: u64) -> io::Result<Self> {
+            let mut directory = Self::open(root)?;
+            directory.revision = Some(revision);
+            Ok(directory)
+        }
+
         /// Pass the raw, percent-encoded tail under the mount, without a leading slash.
         pub fn serve(&self, h: &RequestHead<'_>, raw: &str, mime: &str) -> Reply {
             match self.find(h, raw, mime) {
@@ -278,7 +292,7 @@ mod disk {
         }
         fn find(&self, h: &RequestHead<'_>, raw: &str, mime: &str) -> Result<Reply, Errno> {
             let mut parent = self
-                .0
+                .root
                 .try_clone()
                 .map_err(|e| Errno::from_io_error(&e).unwrap_or(Errno::IO))?;
             let mut parts = raw.split('/');
@@ -309,6 +323,9 @@ mod disk {
                 }
             };
             let (mut file, mut meta) = open("")?;
+            // Publish a compressed sibling after its identity file, with a
+            // modification time at least as recent. Filesystems with coarse
+            // timestamps require publishing the representations together.
             let original = meta.modified().ok();
             let mut coding = "identity";
             let mut best = score(h, coding);
@@ -322,7 +339,9 @@ mod disk {
                     Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => continue,
                     Err(error) => return Err(error),
                 };
-                if m.modified().ok().zip(original).is_some_and(|(a, b)| a >= b) {
+                if self.revision.is_some()
+                    || m.modified().ok().zip(original).is_some_and(|(a, b)| a >= b)
+                {
                     file = candidate;
                     meta = m;
                     coding = enc;
@@ -332,18 +351,26 @@ mod disk {
             if best == 0 {
                 return Ok(unavailable());
             }
-            let modified = meta.modified().ok().filter(|t| {
-                t.duration_since(UNIX_EPOCH)
-                    .is_ok_and(|d| d.as_secs() <= straumr_http_core::HttpDate::MAX_SECONDS)
-            });
-            let tag = format!(
-                "W/\"{coding}-{}-{}-{}-{}-{}\"",
-                meta.dev(),
-                meta.ino(),
-                meta.len(),
-                meta.mtime(),
-                meta.mtime_nsec()
-            );
+            let (modified, tag) = match self.revision {
+                Some(revision) => (None, format!("W/\"{coding}-{revision:016x}\"")),
+                None => {
+                    let modified = meta.modified().ok().filter(|t| {
+                        t.duration_since(UNIX_EPOCH)
+                            .is_ok_and(|d| d.as_secs() <= straumr_http_core::HttpDate::MAX_SECONDS)
+                    });
+                    // These validators describe a local filesystem. The
+                    // release policy uses the publication revision instead.
+                    let tag = format!(
+                        "W/\"{coding}-{}-{}-{}-{}-{}\"",
+                        meta.dev(),
+                        meta.ino(),
+                        meta.len(),
+                        meta.mtime(),
+                        meta.mtime_nsec()
+                    );
+                    (modified, tag)
+                }
+            };
             let (r, span) = Meta {
                 len: meta.len(),
                 tag,

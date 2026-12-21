@@ -9,8 +9,8 @@ mod record;
 
 #[allow(unused_imports)]
 pub(crate) use handshake::{
-    ClientHello, HRR_RANDOM, KeyUpdate, MAX_EXTENSIONS, NewSessionTicket, RawExtension,
-    ServerHello, hs_type, parse_extensions, read_handshake,
+    ClientHello, HRR_RANDOM, KeyUpdate, NewSessionTicket, RawExtension, ServerHello, hs_type,
+    parse_extensions, read_handshake,
 };
 #[allow(unused_imports)]
 pub(crate) use handshake12::{
@@ -120,9 +120,6 @@ pub(crate) fn put_u16(out: &mut Vec<u8>, v: u16) {
     out.extend_from_slice(&v.to_be_bytes());
 }
 
-// Used by NewSessionTicket emission (server side, lands in a follow-up commit)
-// and currently only exercised by the codec tests; keep around.
-#[allow(dead_code)]
 #[inline]
 pub(crate) fn put_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_be_bytes());

@@ -12,6 +12,7 @@ mod verify;
 pub use crls::CrlStore;
 #[allow(unused_imports)]
 pub(crate) use ocsp::check_stapled_ocsp_for_issuer;
+pub use public_suffix::is_public_suffix;
 pub(crate) use verify::{LeafIssuer, check_signature_policy, verify_chain_with_crls_verified};
 pub(crate) const MAX_CERTIFICATE_ENTRIES: usize = 64;
 #[allow(unused_imports)]
@@ -21,8 +22,8 @@ pub use store::RootCertStore;
 #[allow(unused_imports)]
 pub(crate) use verify::{
     ChainPurpose, cert_key, is_ip_literal, is_self_signed, platform_leaf, reference_name, spki_key,
-    verify_chain_with_crls, verify_chain_with_crls_for_purpose, verify_client_chain,
-    verify_hostname,
+    verification_time, verify_chain_with_crls, verify_chain_with_crls_for_purpose,
+    verify_client_chain, verify_hostname,
 };
 
 /// Work limits for one verification. Search branches share the signature,

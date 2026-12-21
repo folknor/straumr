@@ -18,7 +18,7 @@ use std::{
 };
 
 /// Counts running synchronous calls against a limit, without a queue.
-pub(super) struct Workers {
+pub(crate) struct Workers {
     used: AtomicUsize,
     limit: AtomicUsize,
 }
@@ -132,8 +132,10 @@ fn launch(
         req.inline = true;
         // Async handlers inside a synchronous layer still need their runtime.
         #[cfg(feature = "tokio")]
-        let runtime = tokio::runtime::Handle::try_current().ok();
-        let _new_result = spawn(Box::new(move || {
+        let runtime = req.runtime.clone();
+        let id = req.info.id;
+        let listener = req.info.listener;
+        if let Err(error) = spawn(Box::new(move || {
             #[cfg(feature = "tokio")]
             let _entered = runtime.as_ref().map(|r| r.enter());
             if !tx.is_closed() {
@@ -142,7 +144,14 @@ fn launch(
                 drop(permit);
                 drop(tx.try_send(reply));
             }
-        }));
+        })) {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::ServerFailed {
+                id,
+                listener,
+                phase: straumr_diagnostics::ServerPhase::Spawn,
+                kind: error.kind(),
+            });
+        }
     }
     Box::pin(async move {
         rx.recv()
@@ -248,9 +257,9 @@ impl App {
             workers.run(req, move |req| layer(req, SyncNext(next)).into())
         }));
     }
-    /// Worker threads for [`blocking_route`](Self::blocking_route) and
-    /// [`sync_layer`](Self::sync_layer) outside
-    /// [`blocking::Server`](super::blocking::Server). The default is 256.
+    /// Maximum concurrent offloaded synchronous handlers, layers and body
+    /// sources for this app. The blocking server runs these inline. The
+    /// default is 256.
     pub fn max_workers(&mut self, limit: usize) {
         self.workers.limit.store(limit, Ordering::Relaxed);
     }
@@ -345,11 +354,15 @@ impl Write for PipeWriter {
     }
 }
 /// Run a producer on a pooled thread, one block ahead of the reader.
-pub(super) fn pipe(producer: Producer) -> Reader {
+pub(super) fn pipe(producer: Producer, workers: &Arc<Workers>, info: &ContextInfo) -> Reader {
+    let Some(permit) = workers.permit() else {
+        return Box::new(FailedReader(io::ErrorKind::WouldBlock));
+    };
     let (tx, rx) = async_channel::bounded(1);
     // Room for every block in flight, so a spent one is never dropped.
     let (back_tx, back) = async_channel::bounded(3);
     let spawned = spawn(Box::new(move || {
+        let _permit = permit;
         let mut out = PipeWriter {
             tx,
             back,
@@ -359,8 +372,15 @@ pub(super) fn pipe(producer: Producer) -> Reader {
         let end = producer(&mut out).and_then(|()| out.flush());
         drop(out.tx.send_blocking(end.map(|()| Vec::new())));
     }));
-    // Without a thread the sender is gone, and the reader fails.
-    drop(spawned);
+    if let Err(error) = spawned {
+        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerFailed {
+            id: info.id,
+            listener: info.listener,
+            phase: straumr_diagnostics::ServerPhase::Spawn,
+            kind: error.kind(),
+        });
+        return Box::new(FailedReader(error.kind()));
+    }
     Box::new(Incoming {
         back: Some(back_tx),
         pull: false,
@@ -369,4 +389,16 @@ pub(super) fn pipe(producer: Producer) -> Reader {
         ended: false,
         current: Cursor::new(Vec::new()),
     })
+}
+
+struct FailedReader(io::ErrorKind);
+
+impl futures_lite::io::AsyncRead for FailedReader {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut [u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::task::Poll::Ready(Err(self.0.into()))
+    }
 }

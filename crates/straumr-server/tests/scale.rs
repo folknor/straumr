@@ -1,4 +1,4 @@
-#![cfg(all(feature = "tokio", target_os = "linux"))]
+#![cfg(all(feature = "web", feature = "tokio", target_os = "linux"))]
 use std::time::Duration;
 use straumr_server::{
     Response,
@@ -38,8 +38,8 @@ async fn scale_idle() {
     let mut app = App::default();
     app.route("GET", "/", 0, |_| async { Response::new(204).into() });
     let mut server = Server::new(app);
-    server.max_connections = 10000;
-    server.config.idle_timeout = Duration::from_secs(180);
+    server.admission.max_connections = 10000;
+    server.config.head_timeouts.idle = Some(Duration::from_secs(180));
     let (tx, rx) = oneshot::channel();
     let running = tokio::spawn(server.tcp(listener, async { rx.await.unwrap() }));
     let mut clients = Vec::new();

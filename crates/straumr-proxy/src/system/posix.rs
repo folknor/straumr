@@ -18,14 +18,25 @@ fn parse_gsettings(output: &str) -> Values {
         .collect()
 }
 /// The strings of a GVariant value: one, or an array such as `['a', 'b']`.
-fn strings(value: &str) -> Vec<String> {
+fn strings(value: &str) -> Vec<Zeroizing<String>> {
     let mut out = Vec::new();
     let mut chars = value.chars();
     while let Some(c) = chars.next() {
         if c != '\'' && c != '"' {
             continue;
         }
-        let mut text = String::new();
+        // Escaping only shortens the output. Count the raw bytes up to the
+        // closing quote so decoding never reallocates a password.
+        let mut end = chars.clone();
+        while let Some(d) = end.next() {
+            if d == c {
+                break;
+            }
+            if d == '\\' {
+                end.next();
+            }
+        }
+        let mut text = String::with_capacity(chars.as_str().len() - end.as_str().len());
         while let Some(d) = chars.next() {
             match d {
                 '\\' => text.extend(chars.next()),
@@ -33,7 +44,7 @@ fn strings(value: &str) -> Vec<String> {
                 d => text.push(d),
             }
         }
-        out.push(text);
+        out.push(Zeroizing::new(text));
     }
     out
 }
@@ -60,19 +71,28 @@ fn gsettings(values: &Values, schema: &str, origin: Origin) -> Option<SystemSett
                 ("socks", Scheme::Socks5h),
             ] {
                 let child = format!("{schema}.{key}");
-                s.set_at(key, &text(&child, "host"), raw(&child, "port"), scheme);
+                let host = text(&child, "host");
+                // GNOME can supply a default port for an unset host.
+                let endpoint =
+                    (!host.trim().is_empty()).then(|| (host.as_str(), raw(&child, "port")));
+                s.set_at(key, endpoint, scheme);
             }
             let http = format!("{schema}.http");
             if raw(&http, "use-authentication") == "true"
                 && let Some(proxy) = s.http.take()
             {
+                let user = text(&http, "authentication-user");
+                let password = text(&http, "authentication-password");
                 s.http = Some(proxy.with_credentials(crate::Credentials::new(
-                    text(&http, "authentication-user"),
-                    text(&http, "authentication-password"),
+                    user.as_bytes(),
+                    password.as_bytes(),
                 )));
             }
             let ignored = strings(raw(schema, "ignore-hosts"));
-            s.bypass = Bypass::from_entries(ignored.iter().map(String::as_str), Dialect::GSettings);
+            s.bypass = Bypass::from_entries(
+                ignored.iter().map(|value| value.as_str()),
+                Dialect::GSettings,
+            );
         }
         _ => return None,
     }
@@ -109,9 +129,10 @@ fn kde(text: &str) -> Option<SystemSettings> {
             ] {
                 // `http://host 3128`, with the port after a space.
                 let mut parts = get(name).split_whitespace();
-                let host = parts.next().unwrap_or_default();
-                let port = parts.next().unwrap_or_default();
-                s.set_at(key, host, port, scheme);
+                let endpoint = parts
+                    .next()
+                    .map(|host| (host, parts.next().unwrap_or_default()));
+                s.set_at(key, endpoint, scheme);
             }
             let dialect = if get("reversedexception").eq_ignore_ascii_case("true") {
                 Dialect::KdeReversed
@@ -189,12 +210,14 @@ pub(crate) fn read(
     env: &DesktopEnvironment,
 ) -> Result<Option<SystemSettings>> {
     use super::process::run;
+    let budget = crate::tuning::Budget::new(timeout);
     let gnome = |schema: &str, origin| {
-        let output = run("gsettings", &["list-recursively", schema], timeout)?;
-        Ok(output.and_then(|out| {
-            let out = Zeroizing::new(out);
-            gsettings(&parse_gsettings(&out), schema, origin)
-        }))
+        let output = run(
+            "gsettings",
+            &["list-recursively", schema],
+            budget.remaining(),
+        )?;
+        Ok(output.and_then(|out| gsettings(&parse_gsettings(&out), schema, origin)))
     };
     let kioslaverc = || {
         let Some(dir) = &env.config_dir else {
@@ -208,12 +231,14 @@ pub(crate) fn read(
     };
     let network = || {
         let active = ["-g", "UUID", "connection", "show", "--active"];
-        let uuids = run("nmcli", &active, timeout)?.unwrap_or_default();
+        let Some(uuids) = run("nmcli", &active, budget.remaining())? else {
+            return Ok(None);
+        };
         // A VPN often carries the proxy, so every connection is asked.
         for uuid in uuids.lines().map(str::trim).filter(|u| !u.is_empty()) {
             let fields = "proxy.method,proxy.pac-url,proxy.pac-script";
             let args = ["-g", fields, "connection", "show", uuid];
-            let found = run("nmcli", &args, timeout)?;
+            let found = run("nmcli", &args, budget.remaining())?;
             if let Some(settings) = found.and_then(|out| network_manager(&out)) {
                 return Ok(Some(settings));
             }
@@ -348,6 +373,29 @@ org.gnome.system.proxy.socks port 0
         let target = Target::parse("https://a.x/").unwrap();
         assert!(broken.manual(&target).is_err());
     }
+    #[test]
+    fn manual_endpoint_validation_agrees_across_readers() {
+        let target = Target::parse("http://website.example/").unwrap();
+        for (host, port, invalid) in [
+            ("proxy.example", "80", false),
+            ("proxy.example", "99999", true),
+            ("/", "80", true),
+        ] {
+            let linux = gnome(&format!(
+                "{SCHEMA} mode 'manual'\n{SCHEMA}.http host '{host}'\n{SCHEMA}.http port {port}"
+            ));
+            let kde = kde(&format!(
+                "[Proxy Settings]\nProxyType=1\nhttpProxy={host} {port}"
+            ));
+            let mac = super::super::macos::settings(&format!(
+                "<dictionary> {{\n HTTPEnable : 1\n HTTPProxy : {host}\n HTTPPort : {port}\n}}"
+            ));
+            for settings in [linux, kde, mac] {
+                assert_eq!(settings.unwrap().manual(&target).is_err(), invalid);
+            }
+        }
+    }
+
     #[test]
     fn network_manager_settings() {
         assert!(network_manager("none\n\n\n").is_none());

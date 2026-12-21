@@ -14,7 +14,7 @@ use progress::{Progress, Status};
 
 enum Codec {
     Gzip(Box<encoder::Deflater>, crc::Crc32),
-    Zstd(Box<mzstd::EncoderSessionOwned>),
+    Zstd(mzstd::Level, Box<mzstd::EncoderSessionOwned>),
 }
 
 /// Encoders kept per codec on each thread. A gzip encoder holds a few
@@ -32,11 +32,7 @@ struct Spare {
         reason = "The cache retains the same boxed encoder that the active codec owns"
     )]
     gzip: Vec<Box<encoder::Deflater>>,
-    #[expect(
-        clippy::vec_box,
-        reason = "The cache retains the same boxed session that the active codec owns"
-    )]
-    zstd: Vec<Box<mzstd::EncoderSessionOwned>>,
+    zstd: Vec<(mzstd::Level, Box<mzstd::EncoderSessionOwned>)>,
 }
 thread_local! {
     static SPARE: std::cell::RefCell<Spare> = std::cell::RefCell::default();
@@ -54,15 +50,25 @@ impl Codec {
         };
         Self::Gzip(enc, crc::Crc32::new())
     }
-    fn zstd() -> Option<Self> {
-        let spare = SPARE.try_with(|s| s.borrow_mut().zstd.pop()).ok().flatten();
+    fn zstd(level: mzstd::Level) -> Option<Self> {
+        let spare = SPARE
+            .try_with(|s| {
+                let mut spare = s.borrow_mut();
+                let index = spare.zstd.iter().position(|(cached, _)| *cached == level)?;
+                Some(spare.zstd.swap_remove(index).1)
+            })
+            .ok()
+            .flatten();
         if let Some(mut enc) = spare {
             enc.reinit(Default::default());
-            return Some(Self::Zstd(enc));
+            return Some(Self::Zstd(level, enc));
         }
-        let cfg = mzstd::EncoderConfig::default().with_level(mzstd::Level::try_from(1).ok()?);
+        let cfg = mzstd::EncoderConfig::default().with_level(level);
         let enc = mzstd::Compressor::new(cfg).ok()?;
-        Some(Self::Zstd(Box::new(enc.into_session(Default::default()))))
+        Some(Self::Zstd(
+            level,
+            Box::new(enc.into_session(Default::default())),
+        ))
     }
 }
 
@@ -78,7 +84,7 @@ impl Drop for Pooled {
             };
             match codec {
                 Codec::Gzip(enc, _) if s.gzip.len() < KEEP => s.gzip.push(enc),
-                Codec::Zstd(enc) if s.zstd.len() < KEEP => s.zstd.push(enc),
+                Codec::Zstd(level, enc) if s.zstd.len() < KEEP => s.zstd.push((level, enc)),
                 _ => {}
             }
         });
@@ -122,7 +128,7 @@ impl<S> Encoded<S> {
                     crc.update(&data[..p.consumed]);
                     (p.consumed, p.produced, p.status == Status::NeedsOutput)
                 }
-                Codec::Zstd(enc) => {
+                Codec::Zstd(_, enc) => {
                     let op = if end {
                         mzstd::Operation::End
                     } else {
@@ -192,12 +198,50 @@ impl AsyncRead for Encoded<Reader> {
         }
     }
 }
+/// Optional metadata for the gzip member and the zstd compression level.
+#[derive(Clone, Copy, Debug)]
+pub struct Compression {
+    /// Compression level used when the client selects zstd.
+    pub zstd_level: i32,
+    /// Modification time stored in the gzip header, in Unix seconds.
+    /// Zero omits the timestamp.
+    pub gzip_mtime: u32,
+    /// Gzip operating system byte. The default, 255, indicates an unknown OS.
+    pub gzip_os: u8,
+}
+impl Default for Compression {
+    fn default() -> Self {
+        Self {
+            zstd_level: 1,
+            gzip_mtime: 0,
+            gzip_os: 255,
+        }
+    }
+}
+
 impl Reply {
     /// Negotiate compression for a finite public representation. Encoders buffer
     /// input, so leave live subscriptions uncompressed. Do not enable for
     /// replies mixing secrets with reflected input. Caller-provided validators
     /// and integrity fields describe the original bytes, so skip those replies.
-    pub fn compress(mut self, h: &RequestHead<'_>) -> Self {
+    pub fn compress(self, h: &RequestHead<'_>) -> Self {
+        self.compress_with(h, Compression::default())
+    }
+
+    /// Negotiate compression with a caller-selected zstd level. An invalid
+    /// level is exposed through the reply error when zstd is selected.
+    pub fn compress_with_zstd_level(self, h: &RequestHead<'_>, zstd_level: i32) -> Self {
+        self.compress_with(
+            h,
+            Compression {
+                zstd_level,
+                ..Compression::default()
+            },
+        )
+    }
+
+    /// Negotiate compression with caller-selected gzip metadata and zstd level.
+    pub fn compress_with(mut self, h: &RequestHead<'_>, options: Compression) -> Self {
         let r = &self.response;
         if r.status() != 200 || r.header_value("content-encoding").is_some() {
             return self;
@@ -248,16 +292,35 @@ impl Reply {
             };
         }
         let (name, codec, prefix) = if zstd >= gzip {
-            let Some(codec) = Codec::zstd() else {
-                return std::io::Error::other("compression encoder setup failed").into();
+            let codec = mzstd::Level::try_from(options.zstd_level)
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid zstd compression level",
+                    )
+                })
+                .and_then(|level| {
+                    Codec::zstd(level)
+                        .ok_or_else(|| io::Error::other("compression encoder setup failed"))
+                });
+            let codec = match codec {
+                Ok(codec) => codec,
+                Err(error) => {
+                    straumr_diagnostics::report!(
+                        straumr_diagnostics::Event::ServerCompressionSetupFailed {
+                            kind: error.kind(),
+                        }
+                    );
+                    return error.into();
+                }
             };
             ("zstd", codec, vec![])
         } else {
-            (
-                "gzip",
-                Codec::gzip(),
-                vec![31, 139, 8, 0, 0, 0, 0, 0, 4, 255],
-            )
+            let mut header = vec![31, 139, 8, 0];
+            header.extend_from_slice(&options.gzip_mtime.to_le_bytes());
+            // XFL=4 describes the fixed fast deflate encoder.
+            header.extend_from_slice(&[4, options.gzip_os]);
+            ("gzip", Codec::gzip(), header)
         };
         let codec = Pooled(Some(codec));
         let left = match self.response.outgoing_body() {
@@ -288,16 +351,29 @@ impl Reply {
                     done,
                 },
             ),
-            source => Reply::stream(
+            Source::Async(source) => Reply::stream(
                 response,
                 None,
                 Encoded {
-                    source: source.into_async(),
+                    source,
                     codec,
                     left,
                     output,
                     done,
                 },
+            ),
+            source => Reply::body(
+                response,
+                None,
+                Source::Transform(Box::new(move |workers, info| {
+                    Box::new(Encoded {
+                        source: source.into_async(workers, info),
+                        codec,
+                        left,
+                        output,
+                        done,
+                    })
+                })),
             ),
         }
     }

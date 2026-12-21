@@ -26,6 +26,8 @@ pub enum Error {
     },
     /// Reading KDE's proxy configuration failed.
     KdeSettings(io::Error),
+    /// A cached system settings read failure.
+    SystemRead(std::sync::Arc<Error>),
     /// WinHTTP could not return the current user's proxy configuration.
     WinHttpSettings(u32),
     /// The connection broke after it was made.
@@ -60,9 +62,46 @@ pub enum Error {
     Closed,
     /// A PAC script could not be loaded, failed, or named nothing usable.
     Pac(&'static str),
+    /// A PAC lookup failed, with its discovery source and redacted cause.
+    PacLookup {
+        discovery: PacDiscovery,
+        cause: PacFailureCause,
+    },
     /// The settings name a PAC script and this build cannot run one.
     MissingEngine,
 }
+/// How the PAC script was selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PacDiscovery {
+    Named,
+    Inline,
+    Wpad,
+}
+
+/// The stage and redacted reason for a PAC failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PacFailureCause {
+    Unreachable,
+    Fetch(&'static str),
+    Evaluate(&'static str),
+    Native(&'static str),
+}
+
+impl fmt::Display for PacFailureCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unreachable => f.write_str("the script cannot be reached"),
+            Self::Fetch(message) => write!(f, "fetch: {message}"),
+            Self::Evaluate(message) => write!(f, "evaluation: {message}"),
+            Self::Native(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for PacFailureCause {}
+
 /// Why a system proxy helper did not provide settings.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -119,6 +158,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SettingsProgram { program, cause } => write!(f, "{program}: {cause}"),
+            Self::SystemRead(error) => error.fmt(f),
             Self::KdeSettings(_) => f.write_str("could not read kioslaverc"),
             Self::WinHttpSettings(code) => write!(
                 f,
@@ -149,6 +189,9 @@ impl fmt::Display for Error {
             Self::Socks(code) => write!(f, "the SOCKS proxy refused the tunnel with code {code}"),
             Self::Protocol(what) => write!(f, "proxy protocol error: {what}"),
             Self::Closed => f.write_str("the proxy closed the connection during setup"),
+            Self::PacLookup { discovery, cause } => {
+                write!(f, "proxy auto-configuration ({discovery:?}): {cause}")
+            }
             Self::Pac(what) => write!(f, "proxy auto-configuration failed: {what}"),
             Self::MissingEngine => {
                 f.write_str("the settings name a PAC script and the pac feature is off")
@@ -159,6 +202,9 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::SystemRead(error) => Some(error.as_ref()),
+            Self::Entropy(error) => Some(error),
+            Self::PacLookup { cause, .. } => Some(cause),
             Self::SettingsProgram {
                 cause: SettingsProgramFailure::Spawn(error),
                 ..

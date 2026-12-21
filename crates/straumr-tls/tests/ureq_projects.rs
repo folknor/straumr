@@ -1,4 +1,4 @@
-#![cfg(all(feature = "ureq", feature = "server"))]
+#![cfg(feature = "ureq")]
 
 mod support;
 
@@ -87,7 +87,8 @@ fn peer(
     let config = Config::builder()
         .os_rng()
         .identity(vec![der.clone()], key)
-        .build();
+        .build()
+        .unwrap();
     let task = thread::spawn(move || serve(&listener, &config));
     (url, roots, der, task)
 }

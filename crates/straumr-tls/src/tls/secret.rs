@@ -19,10 +19,10 @@ use crate::zeroize::{Zeroize, ZeroizeOnDrop};
 /// use straumr_tls::tls::{Config, Secret32};
 ///
 /// let key: Secret32 = [0x42u8; 32].into();
-/// let cfg = Config::builder().ticket_key(key.clone()).build();
+/// let cfg = Config::builder().ticket_key(key.clone()).build().unwrap();
 /// assert_eq!(cfg.ticket_key, Some(key));
 /// // Or straight from the array:
-/// let cfg = Config::builder().ticket_key([0x42u8; 32]).build();
+/// let cfg = Config::builder().ticket_key([0x42u8; 32]).build().unwrap();
 /// assert_eq!(format!("{:?}", cfg.ticket_key), "Some(Secret32([REDACTED]))");
 /// ```
 ///
@@ -165,7 +165,7 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(cfg.ticket_key, Some(Secret32::from([0x5a; 32])));
-        let via_builder = Config::builder().ticket_key([0x5a; 32]).build();
+        let via_builder = Config::builder().ticket_key([0x5a; 32]).build().unwrap();
         assert_eq!(via_builder.ticket_key, cfg.ticket_key);
         assert!(!core::mem::needs_drop::<u8>());
     }

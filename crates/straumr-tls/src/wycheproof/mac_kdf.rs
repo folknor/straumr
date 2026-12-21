@@ -220,6 +220,10 @@ fn pbes2_case<D: Digest, C: BlockCipher, const N: usize>(
 /// Wraps a case in an `EncryptedPrivateKeyInfo` with the given PBKDF2 PRF
 /// OID and `aes256-CBC-PAD`, and checks `kdf::pbes2::decrypt` applies its
 /// iteration-count floor (or, should a vector ever clear it, decrypts).
+///
+/// The OIDs here (PBKDF2, aes256-CBC-PAD, PBES2 and the PRFs passed in) are
+/// spelled out on purpose rather than taken from `kdf::pbes2`: an oracle
+/// that read the decoder's own constants would agree with a wrong one.
 fn pbes2_pkcs8_check(prf_oid: &[u64], case: &Fields) {
     use crate::der::{encode_integer, encode_null, encode_octet_string, encode_sequence, oid_tlv};
     use crate::kdf::pbes2::{self, Error};

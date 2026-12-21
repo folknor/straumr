@@ -29,6 +29,27 @@ fn retry_fixtures() {
 }
 
 #[test]
+fn retention_limit_preserves_rule_matching() {
+    let stub = Stub::start_with_retention(
+        vec![Rule::new(2, |_| true, |_| Response::new(204))],
+        Default::default(),
+        1,
+    )
+    .unwrap();
+    for path in ["/first", "/second"] {
+        let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
+        write!(client, "GET {path} HTTP/1.1\r\nHost: stub\r\n\r\n").unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 204"));
+    }
+    let calls = stub.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].head.view().path(), "/first");
+    assert!(stub.verified());
+}
+
+#[test]
 fn failed_fixture_is_not_a_completed_expectation() {
     for matcher in [false, true] {
         let stub = Stub::start(vec![Rule::new(

@@ -333,7 +333,7 @@ mod tests {
             run(b"5\r\nhello\r\n0\r\n\r\n", 64, &limits).err(),
             Some(HttpError::BodyTooLarge)
         );
-        let limits = Limits::new().with_max_trailer_fields(1);
+        let limits = Limits::new().try_with_max_trailer_fields(1).unwrap();
         assert_eq!(
             run(b"0\r\nA: 1\r\nB: 2\r\n\r\n", 64, &limits).err(),
             Some(HttpError::TooManyHeaders)

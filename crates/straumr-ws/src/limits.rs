@@ -19,7 +19,10 @@ use crate::frame::MAX_CONTROL_PAYLOAD;
 ///
 /// Frame and input-buffer setters clamp when called, so every constructed
 /// limit already satisfies the frame and buffer invariants. A message cap
-/// can be smaller than one control-frame payload.
+/// can be smaller than one control-frame payload. To reject invalid inputs,
+/// use [`Self::try_with_max_frame`], [`Self::try_with_send_frame`], and
+/// [`Self::try_with_input_buffer`]. The other setters accept their entire
+/// input range.
 ///
 /// The incoming budgets are checked from frame headers, before the payload
 /// is read: a frame over the frame budget, or one that would take its
@@ -124,6 +127,15 @@ impl Limits {
         self
     }
 
+    /// Sets the incoming frame budget, returning `None` below 125 bytes.
+    #[must_use]
+    pub const fn try_with_max_frame(self, bytes: u64) -> Option<Self> {
+        if bytes < MAX_CONTROL_PAYLOAD as u64 {
+            return None;
+        }
+        Some(self.with_max_frame(bytes))
+    }
+
     /// Sets the largest accepted message, summed over its fragments.
     ///
     /// # Examples
@@ -185,6 +197,15 @@ impl Limits {
             bytes
         });
         self
+    }
+
+    /// Sets the outgoing frame size, returning `None` below 125 bytes.
+    #[must_use]
+    pub const fn try_with_send_frame(self, bytes: u64) -> Option<Self> {
+        if bytes < MAX_CONTROL_PAYLOAD as u64 {
+            return None;
+        }
+        Some(self.with_send_frame(bytes))
     }
 
     /// The largest outgoing frame payload.
@@ -267,6 +288,16 @@ impl Limits {
             bytes
         };
         self
+    }
+
+    /// Sets the input buffer size, returning `None` outside the inclusive
+    /// range [`Self::MIN_INPUT_BUFFER`] to [`Self::MAX_INPUT_BUFFER`].
+    #[must_use]
+    pub const fn try_with_input_buffer(self, bytes: usize) -> Option<Self> {
+        if bytes < Self::MIN_INPUT_BUFFER || bytes > Self::MAX_INPUT_BUFFER {
+            return None;
+        }
+        Some(self.with_input_buffer(bytes))
     }
 
     /// The input buffer capacity.
@@ -354,5 +385,40 @@ impl Limits {
     #[must_use]
     pub const fn retain(&self) -> usize {
         self.retain
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Limits;
+
+    #[test]
+    fn checked_setters_reject_values_that_would_clamp() {
+        let limits = Limits::new();
+        assert_eq!(limits.try_with_max_frame(124), None);
+        assert_eq!(limits.try_with_send_frame(124), None);
+        assert_eq!(
+            limits.try_with_input_buffer(Limits::MIN_INPUT_BUFFER - 1),
+            None
+        );
+        assert_eq!(
+            limits.try_with_input_buffer(Limits::MAX_INPUT_BUFFER + 1),
+            None
+        );
+
+        assert_eq!(
+            limits.try_with_max_frame(125),
+            Some(limits.with_max_frame(125))
+        );
+        assert_eq!(
+            limits.try_with_send_frame(125),
+            Some(limits.with_send_frame(125))
+        );
+        for bytes in [Limits::MIN_INPUT_BUFFER, Limits::MAX_INPUT_BUFFER] {
+            assert_eq!(
+                limits.try_with_input_buffer(bytes),
+                Some(limits.with_input_buffer(bytes))
+            );
+        }
     }
 }

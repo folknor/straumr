@@ -169,9 +169,11 @@ fn small_factor_in(n: &BoxedUint, td: &TrialDivision) -> Option<u64> {
 ///
 /// The verdict is public, but the work done on a candidate that *passes* is
 /// shaped independently of its value (no division instruction, branch-free
-/// `n − 1 = d·2^s` split, a fixed number of squarings per round); see
-/// `rsa::prime::is_prime` for the reasoning. The early exits fire only on
-/// composites, which are discarded.
+/// `n − 1 = d·2^s` split, a fixed number of squarings per round): a
+/// candidate that becomes a key must not have revealed bits of itself
+/// through the test's timing, while a rejected candidate is a fresh random
+/// draw that reveals nothing about the prime eventually chosen. The early
+/// exits fire only on composites, which are discarded.
 ///
 /// Every branch below is on such a verdict (declassified for the Valgrind
 /// harness, `tests/ct_valgrind.rs`): the candidate is rejected, or is

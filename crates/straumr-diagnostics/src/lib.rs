@@ -11,6 +11,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Event {
+    EntropyUnavailable,
     HttpAlternateAddress,
     HttpConnectionRetired,
     HttpDecodeRejected,
@@ -18,6 +19,9 @@ pub enum Event {
     HttpDialFailureReused,
     HttpGoAway,
     HttpHeadRejected,
+    HttpOriginsEvicted {
+        count: usize,
+    },
     HttpPingTimeout,
     HttpTlsFailed {
         certificate: bool,
@@ -26,14 +30,23 @@ pub enum Event {
     HttpRedirect {
         cross_origin: bool,
     },
+    ProxyBypassEntrySkipped,
     ProxyDiscoveryUnavailable,
     ProxyMarkedDown,
     ProxyPacFallback,
+    ProxyPacWorkerQuarantined,
+    ProxyPasswordBackoff,
+    ProxyPasswordRefused,
     ProxyRouteFailed {
         proxied: bool,
         cause: ProxyRouteFailure,
     },
     ProxySettingsHelperMissing,
+    ProxySettingsRefreshed {
+        succeeded: bool,
+    },
+    ProxySystemSettingsSelected(ProxySettingsOrigin),
+    ProxyWpadCandidateFailed,
     ServerAcceptRetry {
         kind: std::io::ErrorKind,
     },
@@ -48,6 +61,25 @@ pub enum Event {
         id: u64,
         listener: usize,
         phase: ServerPhase,
+        kind: std::io::ErrorKind,
+    },
+    ServerIdleEvicted {
+        count: usize,
+    },
+    ServerPollRegistrationFailed {
+        id: u64,
+        kind: std::io::ErrorKind,
+    },
+    ServerPollWaitFailed {
+        kind: std::io::ErrorKind,
+    },
+    ServerPollWorkerSpawnFailed {
+        kind: std::io::ErrorKind,
+    },
+    ServerExecutorFallback {
+        id: u64,
+    },
+    ServerCompressionSetupFailed {
         kind: std::io::ErrorKind,
     },
     ServerLingerLimit {
@@ -70,6 +102,8 @@ pub enum Event {
     },
     ServerStubUnmatched,
     ServerTaskPanicked,
+    SftpCloseRefused,
+    SftpHostKeyAccepted,
     SftpProcessStopFailed {
         kind: std::io::ErrorKind,
     },
@@ -78,9 +112,15 @@ pub enum Event {
         stderr: bool,
         kind: std::io::ErrorKind,
     },
+    /// An interrupted upload may have left its temporary file on the server.
+    SftpUploadTemporaryRetained {
+        /// The client knows the temporary file remains.
+        confirmed: bool,
+    },
     SftpWorkerStartFailed {
         kind: std::io::ErrorKind,
     },
+    TlsBlindingCacheBusy,
     TlsCertificateRejected {
         index: usize,
         cause: CertificateRejection,
@@ -95,6 +135,17 @@ pub enum Event {
     },
     TlsKeyLogUnavailable,
     TlsOversizedTicket,
+    /// One step of a candidate path failed: the certificate at `index` in
+    /// the peer's chain did not chain to the anchor (`anchor`) or to the
+    /// in-chain issuer it was tried with. Other paths may still succeed.
+    TlsPathRejected {
+        index: usize,
+        anchor: bool,
+        cause: CertificateRejection,
+    },
+    /// The platform verifier was handed no server name to check, so it
+    /// refused without asking the platform.
+    TlsPlatformNameMissing,
     TlsReplayWindowFull,
     TlsResumptionDiscarded {
         eligible: bool,
@@ -155,6 +206,19 @@ impl Event {
             _ => Level::Debug,
         }
     }
+}
+
+/// Where the selected proxy settings came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProxySettingsOrigin {
+    Windows,
+    MacOs,
+    Gnome,
+    Mate,
+    Kde,
+    NetworkManager,
+    Application,
 }
 
 /// Failure reported for one proxy route attempt.
@@ -227,6 +291,21 @@ static OBSERVER: std::sync::OnceLock<fn(Event)> = std::sync::OnceLock::new();
 #[cfg(feature = "observer")]
 pub fn set_observer(observer: fn(Event)) -> Result<(), fn(Event)> {
     OBSERVER.set(observer)
+}
+
+/// Whether an observer or the configured logger can receive diagnostics.
+pub fn enabled() -> bool {
+    #[cfg(feature = "observer")]
+    let observer = OBSERVER.get().is_some();
+    #[cfg(not(feature = "observer"))]
+    let observer = false;
+
+    #[cfg(feature = "log")]
+    let logging = log::log_enabled!(target: "straumr", log::Level::Debug);
+    #[cfg(not(feature = "log"))]
+    let logging = false;
+
+    observer || logging
 }
 
 /// Reports an event from a straumr component.

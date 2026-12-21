@@ -163,7 +163,8 @@ fn tls_callback() {
     let cfg = TlsConfig::builder()
         .os_rng()
         .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key))
-        .build();
+        .build()
+        .unwrap();
     let (l, a) = socket();
     let task = thread::spawn(move || {
         let socket = l.accept().unwrap().0;
@@ -177,7 +178,8 @@ fn tls_callback() {
         .os_rng()
         .roots(roots)
         .server_name("localhost")
-        .build();
+        .build()
+        .unwrap();
     let mut s = TlsStream::new(
         TcpStream::connect(a).unwrap(),
         Connection::client(&cfg).unwrap(),

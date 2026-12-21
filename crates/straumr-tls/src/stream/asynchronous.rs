@@ -3,6 +3,7 @@
 //! thin shells over it, so a stream built over a tokio transport implements
 //! tokio's traits and one over a futures-io transport implements those.
 use super::*;
+use alloc::boxed::Box;
 use core::{
     future::poll_fn,
     pin::Pin,
@@ -69,45 +70,128 @@ fn read_some<S, W: Wire<S>>(
     }
 }
 
-/// Wait out a signer pause without a runtime timer: a short-lived thread
-/// sleeps and wakes the task, so the executor runs other work meanwhile.
-async fn pause(signer: &mut SignerWait) -> io::Result<()> {
-    let pause = signer.pause();
-    off_thread(move || std::thread::sleep(pause)).await
+/// Deadlines of tasks waiting out a signer pause, served by one thread for
+/// the whole process: a pause costs an entry here, not a thread of its own.
+struct Timers {
+    due: std::sync::Mutex<Vec<(std::time::Instant, core::task::Waker)>>,
+    changed: std::sync::Condvar,
 }
 
-/// Run `f` on a new thread and wait for it without blocking the executor.
-/// Needs no runtime, so it serves every executor alike.
-async fn off_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
-    use std::sync::{Arc, Mutex};
-    type Slot<T> = Mutex<(Option<T>, Option<core::task::Waker>)>;
-    let slot: Arc<Slot<T>> = Arc::new(Mutex::new((None, None)));
-    let done = std::sync::Arc::<_>::clone(&slot);
-    std::thread::Builder::new()
-        .name("straumr-tls-verify".into())
-        .spawn(move || {
-            let value = f();
-            let mut slot = done
+static TIMERS: Timers = Timers {
+    due: std::sync::Mutex::new(Vec::new()),
+    changed: std::sync::Condvar::new(),
+};
+
+/// The timer thread: wakes every task whose deadline has passed, then sleeps
+/// until the next deadline or a new entry.
+fn run_timers() {
+    use std::sync::PoisonError;
+    let mut due = TIMERS.due.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        let now = std::time::Instant::now();
+        let (expired, waiting): (Vec<_>, Vec<_>) = due.drain(..).partition(|(at, _)| *at <= now);
+        *due = waiting;
+        if !expired.is_empty() {
+            // Wake outside the lock: a waker may poll the task right away.
+            drop(due);
+            expired.into_iter().for_each(|(_, waker)| waker.wake());
+            due = TIMERS.due.lock().unwrap_or_else(PoisonError::into_inner);
+            continue;
+        }
+        due = match due.iter().map(|(at, _)| *at).min() {
+            Some(next) => {
+                TIMERS
+                    .changed
+                    .wait_timeout(due, next - now)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            }
+            None => TIMERS
+                .changed
+                .wait(due)
+                .unwrap_or_else(PoisonError::into_inner),
+        };
+    }
+}
+
+/// Wait out a signer pause without a runtime timer, so the executor runs
+/// other work meanwhile.
+async fn pause(signer: &mut SignerWait) -> io::Result<()> {
+    static STARTED: std::sync::OnceLock<Result<(), ErrorKind>> = std::sync::OnceLock::new();
+    STARTED
+        .get_or_init(|| {
+            std::thread::Builder::new()
+                .name("straumr-tls-timer".into())
+                .spawn(run_timers)
+                .map(drop)
+                .map_err(|e| e.kind())
+        })
+        .map_err(io::Error::from)?;
+    let at = std::time::Instant::now() + signer.pause();
+    poll_fn(|cx| {
+        if std::time::Instant::now() >= at {
+            return Poll::Ready(Ok(()));
+        }
+        TIMERS
+            .due
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((at, cx.waker().clone()));
+        TIMERS.changed.notify_one();
+        Poll::Pending
+    })
+    .await
+}
+
+/// A thread for the blocking work of one handshake, fed one job at a time.
+/// It ends when the handshake does and its sender is dropped. Needs no
+/// runtime, so it serves every executor alike.
+struct Worker(std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>);
+
+impl Worker {
+    fn new() -> io::Result<Self> {
+        let (jobs, queue) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::Builder::new()
+            .name("straumr-tls-verify".into())
+            .spawn(move || queue.into_iter().for_each(|job| job()))?;
+        Ok(Worker(jobs))
+    }
+
+    /// Run `f` on the worker and wait for it without blocking the executor.
+    async fn run<T: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> io::Result<T> {
+        use std::sync::{Arc, Mutex};
+        type Slot<T> = Mutex<(Option<T>, Option<core::task::Waker>)>;
+        let slot: Arc<Slot<T>> = Arc::new(Mutex::new((None, None)));
+        let done = std::sync::Arc::<_>::clone(&slot);
+        self.0
+            .send(Box::new(move || {
+                let value = f();
+                let mut slot = done
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                slot.0 = Some(value);
+                if let Some(waker) = slot.1.take() {
+                    waker.wake();
+                }
+            }))
+            .map_err(|_| io::Error::other("TLS verifier thread ended"))?;
+        Ok(poll_fn(|cx| {
+            let mut slot = slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            slot.0 = Some(value);
-            if let Some(waker) = slot.1.take() {
-                waker.wake();
+            match slot.0.take() {
+                Some(value) => Poll::Ready(value),
+                None => {
+                    slot.1 = Some(cx.waker().clone());
+                    Poll::Pending
+                }
             }
-        })?;
-    Ok(poll_fn(|cx| {
-        let mut slot = slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match slot.0.take() {
-            Some(value) => Poll::Ready(value),
-            None => {
-                slot.1 = Some(cx.waker().clone());
-                Poll::Pending
-            }
-        }
-    })
-    .await)
+        })
+        .await)
+    }
 }
 
 fn external_signer() -> io::Error {
@@ -165,6 +249,7 @@ impl<S> TlsStream<S> {
 
     async fn handshake_off_thread<W: Wire<S>>(mut self) -> io::Result<Self> {
         let mut signer = SignerWait::default();
+        let worker = Worker::new()?;
         loop {
             let step = self.conn.drive().map_err(invalid)?;
             match step {
@@ -197,21 +282,21 @@ impl<S> TlsStream<S> {
             // The session goes to the thread and comes back. Cancelling the
             // future drops the stream and, once the check ends, the session.
             let conn = self.conn;
-            let (conn, result) = off_thread(move || {
-                let mut conn = conn;
-                let result = conn.feed(&input).map(|_| ());
-                (conn, result)
-            })
-            .await?;
+            let (conn, result) = worker
+                .run(move || {
+                    let mut conn = conn;
+                    let result = conn.feed(&input).map(|_| ());
+                    (conn, result)
+                })
+                .await?;
             self.conn = conn;
-            if let Err(e) = result {
-                self.failed = true;
+            if let Err(e) = self.poisoning(|_| result.map_err(invalid)) {
                 poll_fn(|cx| {
                     self.send_last_alert::<W>(cx);
                     Poll::Ready(())
                 })
                 .await;
-                return Err(invalid(e));
+                return Err(e);
             }
         }
     }
@@ -234,20 +319,15 @@ impl<S> TlsStream<S> {
             }
             match ready!(W::write(&mut self.io, cx, &self.wire[self.written..])) {
                 Ok(0) => {
-                    self.failed = true;
-                    return Poll::Ready(Err(ErrorKind::WriteZero.into()));
+                    return Poll::Ready(self.poisoning(|_| Err(ErrorKind::WriteZero.into())));
                 }
                 Ok(n) => self.written += n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => {
-                    self.failed = true;
-                    return Poll::Ready(Err(e));
-                }
+                Err(e) => return Poll::Ready(self.poisoning(|_| Err(e))),
             }
         }
         let result = ready!(W::flush(&mut self.io, cx));
-        self.failed = result.is_err();
-        Poll::Ready(result)
+        Poll::Ready(self.poisoning(|_| result))
     }
 
     // The caller sees the protocol error, so there is no later poll to

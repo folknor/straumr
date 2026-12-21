@@ -7,11 +7,13 @@
 //! is the methods only.
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::rng::{CryptoRng, RngCore};
 
-use super::config::{Config, ServerAuth};
+use super::config::Versions;
+use super::config::{Config, ConfigError, ServerAuth};
 use super::error::{AlertDescription, Error};
 use super::groups::NamedGroup;
 use super::opts::{ClientOpts, CommonOpts, ServerOpts};
@@ -43,14 +45,15 @@ impl RngCore for ConfigRng {
 // engines require `CryptoRng`.
 impl CryptoRng for ConfigRng {}
 
-/// The engine RNG for `cfg`. Errors with [`Error::MissingEntropySource`] when
-/// the caller did not install one: the engine never falls back to a default.
+/// The engine RNG for `cfg`. Errors with
+/// [`ConfigError::MissingEntropySource`] when the caller did not install one:
+/// the engine never falls back to a default.
 fn config_rng(cfg: &Config) -> Result<ConfigRng, Error> {
     match &cfg.rng {
         Some(src) => Ok(ConfigRng(std::sync::Arc::<_>::clone(src))),
         None => {
             straumr_diagnostics::report!(straumr_diagnostics::Event::TlsEntropyUnavailable);
-            Err(Error::MissingEntropySource)
+            Err(ConfigError::MissingEntropySource.into())
         }
     }
 }
@@ -146,7 +149,7 @@ pub(super) fn clock() -> Option<u64> {
 }
 
 impl ResumptionSession {
-    fn valid(&self, config: &Config, now: u64, verified: bool) -> bool {
+    fn valid(&self, config: &Config, name: Option<&str>, now: u64, verified: bool) -> bool {
         let evidence = &self.1;
         let cap = match self.0 {
             ResumptionSessionKind::Tls12(_) => u64::from(super::limits::SESSION_LIFETIME_MAX_12),
@@ -162,7 +165,7 @@ impl ResumptionSession {
         if !verified {
             return true;
         }
-        let Some(name) = config.server_name.as_deref() else {
+        let Some(name) = name else {
             return false;
         };
         let time = config
@@ -202,7 +205,12 @@ impl ResumptionSession {
     }
 }
 
-struct Platform(Arc<dyn super::CertificateVerifier>);
+/// A platform verifier, with the configuration's signature policy for
+/// classifying a refusal.
+struct Platform(
+    Arc<dyn super::CertificateVerifier>,
+    crate::signature_registry::SignaturePolicy,
+);
 impl super::CertificateVerifier for Platform {
     fn blocks(&self) -> bool {
         self.0.blocks()
@@ -215,7 +223,11 @@ impl super::CertificateVerifier for Platform {
     }
     fn check(&self, peer: &super::PeerCertificates<'_>) -> Result<(), Error> {
         let bad = Error::CertificateRejected(AlertDescription::BadCertificate);
-        let (Some(leaf), Some(name)) = (peer.chain.first(), peer.server_name) else {
+        let Some(leaf) = peer.chain.first() else {
+            return Err(bad);
+        };
+        let Some(name) = peer.server_name else {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::TlsPlatformNameMissing);
             return Err(bad);
         };
         super::pki::platform_leaf(leaf, name).map_err(|e| match e {
@@ -224,10 +236,9 @@ impl super::CertificateVerifier for Platform {
         })?;
         self.0.verify(peer).map_err(|alert| {
             // The alert cannot say it, so look at the certificate.
-            let policy = crate::signature_registry::SignaturePolicy::modern();
             if alert == AlertDescription::UNKNOWN_CA
                 && crate::x509::Certificate::from_der(leaf.clone())
-                    .is_ok_and(|c| super::pki::is_self_signed(&c, &policy))
+                    .is_ok_and(|c| super::pki::is_self_signed(&c, &self.1))
             {
                 Error::SelfSignedCertificate
             } else {
@@ -237,65 +248,88 @@ impl super::CertificateVerifier for Platform {
     }
 }
 
-fn prepare_client(cfg: &mut Config) -> Result<Option<Capture>, Error> {
-    if let Some(name) = cfg.server_name.as_mut()
-        && !name.is_empty()
-    {
-        *name = super::pki::reference_name(name)?;
+/// The verifier a client engine runs: a platform verifier wrapped with the
+/// configuration's signature policy, or the configured one.
+/// `Config::validate` already refused a platform verifier beside any other
+/// trust input.
+fn client_verifier(
+    cfg: &Config,
+    configured: &Option<Arc<dyn super::CertificateVerifier>>,
+) -> Option<Arc<dyn super::CertificateVerifier>> {
+    match &cfg.server_auth {
+        ServerAuth::Platform(verifier) => Some(Arc::new(Platform(
+            std::sync::Arc::<_>::clone(verifier),
+            cfg.signature_policy.clone(),
+        ))),
+        _ => configured.clone(),
     }
+}
+
+/// What one client connection takes from its configuration beyond the
+/// shared engine configurations: the normalised server name, the session
+/// it offers (if still usable) and how to capture the next one.
+struct PreparedClient {
+    name: Option<String>,
+    resumption: Option<ResumptionSession>,
+    capture: Option<Capture>,
+}
+
+fn prepare_client(cfg: &Config) -> Result<PreparedClient, Error> {
+    let name = match cfg.server_name.as_deref() {
+        Some(name) if !name.is_empty() => Some(super::pki::reference_name(name)?),
+        other => other.map(String::from),
+    };
     let x509 = cfg.server_cert_type_preference == [0]
         && cfg.expected_raw_public_keys.is_empty()
         && cfg.external_psks.is_empty();
-    if let ServerAuth::Platform(verifier) = &cfg.server_auth {
-        if !x509
-            || cfg.certificate_verifier.is_some()
-            || !cfg.roots.is_empty()
-            || cfg.roots.distrust_identities().next().is_some()
-            || !cfg.crls.is_empty()
-            || cfg.verification_time.is_some()
-            || !cfg.signature_policy.is_modern()
-        {
-            return Err(Error::InappropriateState);
-        }
-        cfg.certificate_verifier = Some(Arc::new(Platform(std::sync::Arc::<_>::clone(verifier))));
-    }
     // A remote server may restore a client identity from a ticket. Never
     // export one from a credentialed configuration or import one into it.
     let anonymous_client = cfg.identity.is_none()
         && cfg.signer.is_none()
         && cfg.raw_public_key_spki.is_none()
         && cfg.client_cert_type_preference == [0];
+    // A platform verifier runs as a certificate verifier too.
+    let own_verifier =
+        cfg.certificate_verifier.is_some() || matches!(cfg.server_auth, ServerAuth::Platform(_));
     let Some(issued) = cfg
         .clock
         .unix_seconds()
-        .filter(|_| x509 && anonymous_client && cfg.certificate_verifier.is_none())
+        .filter(|_| x509 && anonymous_client && !own_verifier)
     else {
-        if cfg.resumption.take().is_some() {
+        if cfg.resumption.is_some() {
             straumr_diagnostics::report!(straumr_diagnostics::Event::TlsResumptionDiscarded {
                 eligible: false,
             });
         }
-        return Ok(None);
+        return Ok(PreparedClient {
+            name,
+            resumption: None,
+            capture: None,
+        });
     };
     let verified = matches!(cfg.server_auth, ServerAuth::Builtin);
-    if cfg
-        .resumption
+    let mut resumption = cfg.resumption.clone();
+    if resumption
         .as_ref()
-        .is_some_and(|s| !s.valid(cfg, issued, verified))
+        .is_some_and(|s| !s.valid(cfg, name.as_deref(), issued, verified))
     {
-        cfg.resumption = None;
+        resumption = None;
         straumr_diagnostics::report!(straumr_diagnostics::Event::TlsResumptionDiscarded {
             eligible: true,
         });
     }
-    Ok(Some(Capture {
+    let capture = Some(Capture {
         issued,
         verified,
-        offered: cfg
-            .resumption
+        offered: resumption
             .as_ref()
             .map(|s| std::sync::Arc::<_>::clone(&s.1)),
-    }))
+    });
+    Ok(PreparedClient {
+        name,
+        resumption,
+        capture,
+    })
 }
 
 #[derive(Clone)]
@@ -362,6 +396,15 @@ enum ResolvedServer {
 /// bytes, peeks the first ClientHello's `supported_versions` (RFC 8446 §4.1.1 /
 /// Appendix D.1), then builds the ONE matching engine and replays the buffered
 /// bytes into it. Exactly one engine is ever constructed.
+/// What a version-spanning server builds its engine from once the
+/// ClientHello names the version. A configuration one engine refuses fails
+/// only a client that asks for that version.
+struct PendingServer {
+    tls13: Result<Arc<super::conn::ServerConfig>, Error>,
+    tls12: Result<Arc<super::conn::ServerConfig12>, Error>,
+    rng: ConfigRng,
+}
+
 struct ServerConnectionAuto {
     /// Raw wire bytes received before the version was resolved.
     buffered: Vec<u8>,
@@ -370,9 +413,9 @@ struct ServerConnectionAuto {
     /// them (re-scanning from offset 0 on every `feed` is quadratic in the
     /// record count).
     peeker: super::peek::ClientHelloPeeker,
-    /// Owned config the selected engine is built from; taken (dropped) on
-    /// resolution. `Config` is immutable, so this clone never diverges.
-    config: Option<Config>,
+    /// The shared engine configurations the selected engine is built from,
+    /// and its entropy; taken on resolution.
+    pending: Option<PendingServer>,
     /// The selected engine, once the version is known.
     resolved: Option<ResolvedServer>,
     /// A fatal alert queued by [`Self::abort`] before any engine existed.
@@ -416,10 +459,11 @@ impl ServerConnectionAuto {
             None => return Ok(()), // need more bytes; nothing to emit yet
             Some(ch) => super::peek::client_hello_offers_tls13(&ch)?,
         };
-        let config = self.config.take().ok_or(Error::InappropriateState)?;
+        let PendingServer { tls13, tls12, rng } =
+            self.pending.take().ok_or(Error::InappropriateState)?;
         let buffered = core::mem::take(&mut self.buffered);
         if offers13 {
-            let mut c = Box::new(build_tls13_server(&config)?);
+            let mut c = Box::new(super::conn::ServerConnection::new(tls13?, rng));
             c.read_tls(&buffered);
             let r = c.process_new_packets();
             self.resolved = Some(ResolvedServer::Tls13(c));
@@ -428,7 +472,8 @@ impl ServerConnectionAuto {
             // Client offered no TLS 1.3: build the 1.2 (or legacy) engine. A key
             // that cannot sign TLS 1.2 suites (ML-DSA) makes the build fail;
             // surface that as `handshake_failure`.
-            let mut c = Box::new(build_tls12_server(&config).map_err(|_| Error::HandshakeFailure)?);
+            let config = tls12.map_err(|_| Error::HandshakeFailure)?;
+            let mut c = Box::new(super::conn::ServerConnection12::new(config, rng));
             c.read_tls(&buffered);
             let r = c.process_new_packets();
             self.resolved = Some(ResolvedServer::Tls12(c));
@@ -460,7 +505,7 @@ impl ServerConnectionAuto {
             Some(ResolvedServer::Tls13(c)) => c.abort(description),
             Some(ResolvedServer::Tls12(c)) => c.abort(description),
             None => {
-                self.config = None;
+                self.pending = None;
                 self.buffered = Vec::new();
                 drop(super::codec::write_record(
                     &mut self.aborted_out,
@@ -600,6 +645,14 @@ impl ServerConnectionAuto {
         }
     }
 
+    fn pending_output(&self) -> usize {
+        match &self.resolved {
+            Some(ResolvedServer::Tls13(c)) => c.pending_output(),
+            Some(ResolvedServer::Tls12(c)) => c.pending_output(),
+            None => self.aborted_out.len(),
+        }
+    }
+
     fn pending_signature(&self) -> Option<(u16, Vec<u8>)> {
         // Only the TLS 1.3 server brokers an external CertificateVerify here.
         match &self.resolved {
@@ -631,9 +684,9 @@ enum ClientInner {
 /// straight to the chosen engine.
 struct ClientConnectionAuto {
     inner: ClientInner,
-    /// Owned config used to build the 1.2 engine on downgrade. `Config` is
-    /// immutable, so the clone never diverges.
-    config: Config,
+    /// The 1.2 engine's configuration (or why there is none), until a
+    /// downgrade spends it.
+    downgrade: Option<Result<Downgrade, Error>>,
     /// The exact ClientHello handshake-message bytes the 1.3 engine emitted -
     /// used to seed the 1.2 engine's transcript on downgrade.
     sent_ch: Vec<u8>,
@@ -676,11 +729,8 @@ impl ClientConnectionAuto {
             straumr_diagnostics::report!(straumr_diagnostics::Event::TlsServerSelected12);
             // Server selected TLS 1.2: build a 1.2 engine adopting our sent
             // ClientHello, then replay the full buffered server flight into it.
-            let mut t12 = Box::new(build_tls12_client_adopt(
-                &self.config,
-                &self.sent_ch,
-                c.signing_seed.take(),
-            )?);
+            let downgrade = self.downgrade.take().ok_or(Error::InappropriateState)??;
+            let mut t12 = Box::new(downgrade.adopt(&self.sent_ch, c.signing_seed.take())?);
             let mut buffered = core::mem::take(&mut self.recv_buffer);
             buffered.extend_from_slice(wire_in);
             t12.read_tls(&buffered);
@@ -847,6 +897,13 @@ impl ClientConnectionAuto {
         }
     }
 
+    fn pending_output(&self) -> usize {
+        match &self.inner {
+            ClientInner::Tls13(c) => c.pending_output(),
+            ClientInner::Tls12(c) => c.pending_output(),
+        }
+    }
+
     fn pending_signature(&self) -> Option<(u16, Vec<u8>)> {
         // Client-side external mTLS signing is a TLS 1.3 path here.
         match &self.inner {
@@ -865,62 +922,80 @@ impl ClientConnectionAuto {
 
 impl Connection {
     /// Build a client connection. Picks the engine from `config.max_version`.
-    #[cfg(any(test, feature = "client"))]
     pub fn client(config: &Config) -> Result<Self, Error> {
-        config.check_versions()?;
-        let mut prepared = config.clone();
-        let capture = prepare_client(&mut prepared)?;
-        let blocks = prepared
-            .certificate_verifier
+        let plan = config.plan()?;
+        let prepared = prepare_client(config)?;
+        let blocks = client_verifier(config, &config.certificate_verifier)
             .as_ref()
             .is_some_and(|v| v.blocks());
-        let config = &prepared;
-        // When the range spans TLS 1.2 and 1.3 (e.g. the default
-        // `min 1.2 / max 1.3`), the client speaks first and so must offer both
-        // versions in one ClientHello and pick the engine from the ServerHello.
-        // Start a 1.3 client emitting a hybrid ClientHello; it downgrades to a
-        // 1.2 engine if the server selects 1.2. Pinning `min_version = TLSv1_3`
-        // keeps a pure-1.3 client.
-        if config.spans_tls12_and_tls13() {
-            let t13 = build_tls13_client(config)?;
-            // The hybrid ClientHello was emitted at construction; capture it to
-            // seed the 1.2 engine on downgrade.
-            let sent_ch = t13.sent_client_hello().to_vec();
-            let inner = Engine::ClientTlsAuto(Box::new(ClientConnectionAuto {
-                inner: ClientInner::Tls13(Box::new(t13)),
-                config: config.clone(),
-                sent_ch,
-                recv_buffer: Vec::new(),
-                decided: false,
-            }));
-            return Ok(Connection {
-                inner,
-                signer: config.signer.clone(),
-                signer_entropy: config.rng.clone(),
-                active_sign: None,
-                aborted: false,
-                heard: false,
-                capture,
-                blocks,
-            });
-        }
-        let inner = match config.max_version {
-            ProtocolVersion::TLSv1_3 => Engine::ClientTls13(Box::new(build_tls13_client(config)?)),
-            ProtocolVersion::TLSv1_2 => Engine::ClientTls12(Box::new(build_tls12_client(config)?)),
-            // The TLS 1.2 engine also drives the opt-in legacy path; a caller
-            // that tops out at TLS 1.0/1.1 still routes through it.
-            _ => return Err(Error::UnsupportedVersion),
+        let inner = match plan.admitted {
+            // When the range spans TLS 1.2 and 1.3 (e.g. the default
+            // `min 1.2 / max 1.3`), the client speaks first and so must offer
+            // both versions in one ClientHello and pick the engine from the
+            // ServerHello. Start a 1.3 client emitting a hybrid ClientHello;
+            // it downgrades to a 1.2 engine if the server selects 1.2.
+            Versions::Both => {
+                let t13 = build_tls13_client(config, &prepared)?;
+                // A configuration the 1.2 engine refuses (a group list with
+                // no 1.2 group) fails only if the server does pick 1.2.
+                let downgrade = (|| {
+                    Ok(Downgrade {
+                        config: client12(config, prepared.resumption.as_ref())?,
+                        server_name: resolve_server_name(
+                            prepared.name.as_deref(),
+                            verifies(config),
+                        )?
+                        .into(),
+                        rng: config_rng(config)?,
+                    })
+                })();
+                // The hybrid ClientHello was emitted at construction; capture
+                // it to seed the 1.2 engine on downgrade.
+                let sent_ch = t13.sent_client_hello().to_vec();
+                Engine::ClientTlsAuto(Box::new(ClientConnectionAuto {
+                    inner: ClientInner::Tls13(Box::new(t13)),
+                    downgrade: Some(downgrade),
+                    sent_ch,
+                    recv_buffer: Vec::new(),
+                    decided: false,
+                }))
+            }
+            Versions::Tls13 => {
+                Engine::ClientTls13(Box::new(build_tls13_client(config, &prepared)?))
+            }
+            Versions::Tls12 => {
+                Engine::ClientTls12(Box::new(build_tls12_client(config, &prepared)?))
+            }
         };
-        Ok(Connection {
+        Ok(Self::assemble(
+            inner,
+            config,
+            prepared.capture,
+            blocks,
+            false,
+        ))
+    }
+
+    /// The one place a `Connection` is built: every constructor picks its
+    /// engine and hands it here, so the signer, entropy and state flags are
+    /// set by a single rule.
+    fn assemble(
+        inner: Engine,
+        config: &Config,
+        capture: Option<Capture>,
+        blocks: bool,
+        heard: bool,
+    ) -> Self {
+        Connection {
             inner,
             signer: config.signer.clone(),
             signer_entropy: config.rng.clone(),
             active_sign: None,
             aborted: false,
-            heard: false,
+            heard,
             capture,
             blocks,
-        })
+        }
     }
 
     /// Whether [`feed`](Self::feed) can wait on disk or network during the
@@ -935,98 +1010,36 @@ impl Connection {
     /// Requires `config.identity.is_some()` - except for a server pinned to
     /// TLS 1.3 that serves [external PSKs](Config::external_psks) only (RFC
     /// 8446 §2.2: a PSK handshake sends no certificate).
-    #[cfg(any(test, feature = "server"))]
     pub fn server(config: &Config) -> Result<Self, Error> {
-        config.check_versions()?;
-        if config.identity.is_none() {
-            let psk_only = !config.external_psks.is_empty()
-                && config.min_version == ProtocolVersion::TLSv1_3
-                && config.max_version == ProtocolVersion::TLSv1_3;
-            if !psk_only {
-                return Err(Error::InappropriateState);
-            }
+        let plan = config.plan()?;
+        if config.identity.is_none()
+            && (config.external_psks.is_empty() || plan.admitted != Versions::Tls13)
+        {
+            return Err(ConfigError::MissingIdentity.into());
         }
-        // When the configured range spans TLS 1.2 and 1.3 (e.g. the default
-        // `min 1.2 / max 1.3`), the engine cannot be chosen from config alone -
-        // a 1.2-only client offers no `supported_versions`, so the version is
-        // decided from the first ClientHello. Defer construction: keep an owned
-        // (immutable) `Config` clone and let `ServerConnectionAuto` build the
-        // ONE matching engine after peeking the ClientHello. Pinning
-        // `min_version = TLSv1_3` opts back into 1.3-only.
-        // A cipher-suite restriction that leaves only one of TLS 1.2 / 1.3
-        // pins the server to that version (OpenSSL disables TLS 1.3 when no
-        // 1.3 suite is configured); one that leaves neither fails closed.
-        let spans = config.spans_tls12_and_tls13();
-        if spans {
-            let suites = config.cipher_suites.as_deref();
-            match (
-                restriction_allows_tls13(suites),
-                restriction_allows_tls12(suites),
-            ) {
-                (true, true) => {}
-                (true, false) => {
-                    let inner = Engine::ServerTls13(Box::new(build_tls13_server(config)?));
-                    return Ok(Connection {
-                        inner,
-                        signer: config.signer.clone(),
-                        signer_entropy: config.rng.clone(),
-                        active_sign: None,
-                        aborted: false,
-                        heard: false,
-                        capture: None,
-                        blocks: false,
-                    });
-                }
-                (false, true) => {
-                    let inner = Engine::ServerTls12(Box::new(build_tls12_server(config)?));
-                    return Ok(Connection {
-                        inner,
-                        signer: config.signer.clone(),
-                        signer_entropy: config.rng.clone(),
-                        active_sign: None,
-                        aborted: false,
-                        heard: false,
-                        capture: None,
-                        blocks: false,
-                    });
-                }
-                (false, false) => return Err(Error::NoUsableCipherSuites),
-            }
-        }
-        if spans {
-            let inner = Engine::ServerTlsAuto(Box::new(ServerConnectionAuto {
+        // The server serves the versions its suite list leaves usable (see
+        // `VersionPlan::usable`). When that is both, the engine cannot be
+        // chosen from config alone - a 1.2-only client offers no
+        // `supported_versions`, so the version is decided from the first
+        // ClientHello. Defer construction: hold both shared engine
+        // configurations and let `ServerConnectionAuto` build the ONE
+        // matching engine after peeking the ClientHello.
+        let inner = match plan.usable {
+            Versions::Both => Engine::ServerTlsAuto(Box::new(ServerConnectionAuto {
                 buffered: Vec::new(),
                 peeker: super::peek::ClientHelloPeeker::default(),
-                config: Some(config.clone()),
+                pending: Some(PendingServer {
+                    tls13: server13(config),
+                    tls12: server12(config),
+                    rng: config_rng(config)?,
+                }),
                 resolved: None,
                 aborted_out: Vec::new(),
-            }));
-            return Ok(Connection {
-                inner,
-                signer: config.signer.clone(),
-                signer_entropy: config.rng.clone(),
-                active_sign: None,
-                aborted: false,
-                heard: false,
-                capture: None,
-                blocks: false,
-            });
-        }
-        let inner = match config.max_version {
-            ProtocolVersion::TLSv1_3 => Engine::ServerTls13(Box::new(build_tls13_server(config)?)),
-            ProtocolVersion::TLSv1_2 => Engine::ServerTls12(Box::new(build_tls12_server(config)?)),
-            _ => return Err(Error::UnsupportedVersion),
+            })),
+            Versions::Tls13 => Engine::ServerTls13(Box::new(build_tls13_server(config)?)),
+            Versions::Tls12 => Engine::ServerTls12(Box::new(build_tls12_server(config)?)),
         };
-        Ok(Connection {
-            inner,
-            signer: config.signer.clone(),
-            signer_entropy: config.rng.clone(),
-            active_sign: None,
-            aborted: false,
-            heard: false,
-            capture: None,
-            blocks: false,
-        })
+        Ok(Self::assemble(inner, config, None, false, false))
     }
 
     /// Drive the handshake forward. Returns the next [`HandshakeStatus`].
@@ -1105,7 +1118,7 @@ impl Connection {
                 let entropy = self
                     .signer_entropy
                     .as_deref()
-                    .ok_or(Error::MissingEntropySource)?;
+                    .ok_or(Error::Config(ConfigError::MissingEntropySource))?;
                 signer.start_sign_with_entropy(req.scheme, &req.message, entropy)?
             };
             self.active_sign = Some(op);
@@ -1266,9 +1279,18 @@ impl Connection {
     }
 
     /// App bytes into the engine (post-handshake).
+    ///
+    /// The sealed records wait in the engine until [`pop`](Self::pop) drains
+    /// them. When `app` would take a non-empty queue past 4 MiB, nothing is
+    /// queued and [`Error::OutputBufferFull`] is returned;
+    /// the connection stays usable, so pop and send again.
     pub fn send(&mut self, app: &[u8]) -> Result<(), Error> {
         if self.aborted {
             return Err(Error::InappropriateState);
+        }
+        let pending = self.pending_output();
+        if pending > 0 && pending.saturating_add(app.len()) > super::limits::MAX_PENDING_OUTPUT {
+            return Err(Error::OutputBufferFull);
         }
         match &mut self.inner {
             Engine::ClientTls13(c) => c.send_application_data(app),
@@ -1277,6 +1299,19 @@ impl Connection {
             Engine::ServerTls12(c) => c.send_application_data(app),
             Engine::ServerTlsAuto(c) => c.send_application_data(app),
             Engine::ClientTlsAuto(c) => c.send_application_data(app),
+        }
+    }
+
+    /// Wire bytes queued for the peer and not yet drained by
+    /// [`pop`](Self::pop).
+    pub fn pending_output(&self) -> usize {
+        match &self.inner {
+            Engine::ClientTls13(c) => c.pending_output(),
+            Engine::ClientTls12(c) => c.pending_output(),
+            Engine::ServerTls13(c) => c.pending_output(),
+            Engine::ServerTls12(c) => c.pending_output(),
+            Engine::ServerTlsAuto(c) => c.pending_output(),
+            Engine::ClientTlsAuto(c) => c.pending_output(),
         }
     }
 
@@ -1461,13 +1496,12 @@ impl Connection {
     /// Returns [`Error::UnsupportedExportFormat`] for an unknown format
     /// version and [`Error::Decode`] for a truncated or inconsistent blob.
     /// Nothing is imported on error. Close the connection.
-    #[cfg(any(test, feature = "server"))]
     pub fn import_established(state: &[u8], config: &Config) -> Result<Self, Error> {
-        config.check_versions()?;
+        config.plan()?;
         let st = super::handover::Established::decode(state)?;
         let inner = match st.version {
             ProtocolVersion::TLSv1_3 => {
-                let sc = tls13_server_config(config)?;
+                let sc = server13(config)?;
                 Engine::ServerTls13(Box::new(super::conn::ServerConnection::import_established(
                     sc,
                     config_rng(config)?,
@@ -1475,7 +1509,7 @@ impl Connection {
                 )?))
             }
             ProtocolVersion::TLSv1_2 => {
-                let sc = tls12_server_config(config)?;
+                let sc = server12(config)?;
                 Engine::ServerTls12(Box::new(
                     super::conn::ServerConnection12::import_established(
                         sc,
@@ -1486,16 +1520,7 @@ impl Connection {
             }
             _ => return Err(Error::Decode),
         };
-        Ok(Connection {
-            inner,
-            signer: config.signer.clone(),
-            signer_entropy: config.rng.clone(),
-            active_sign: None,
-            aborted: false,
-            heard: true,
-            capture: None,
-            blocks: false,
-        })
+        Ok(Self::assemble(inner, config, None, false, true))
     }
 
     /// Close the connection, emitting a close_notify alert (RFC 8446 §6.1 /
@@ -2061,20 +2086,17 @@ fn cipher_suite_name(id: u16) -> &'static str {
     }
 }
 
+/// Whether a client checks the server's certificate at all.
+fn verifies(cfg: &Config) -> bool {
+    !matches!(cfg.server_auth, ServerAuth::Dangerous)
+}
+
 /// The client's intended server name, used for SNI and (when enabled) hostname
-/// verification. A name is **required only when `verify_certificates` is on** -
+/// verification. A name is **required only when the certificate is checked** -
 /// without it there is nothing to check the peer certificate against, so a
 /// missing name is a misconfiguration. With verification off (e.g. connecting to
 /// a device by IP), the name is optional; an empty string means "no SNI, no
 /// hostname check", which the engines honour by omitting the SNI extension.
-fn client_server_name(cfg: &Config) -> Result<&str, Error> {
-    resolve_server_name(
-        cfg.server_name.as_deref(),
-        !matches!(cfg.server_auth, ServerAuth::Dangerous),
-    )
-}
-
-/// [`client_server_name`] over the already-split `ClientOpts` values.
 fn resolve_server_name(
     server_name: Option<&str>,
     verify_certificates: bool,
@@ -2130,7 +2152,7 @@ pub(crate) fn tls13_client_config(cfg: &Config) -> Result<super::conn::ClientCon
     let mut cc = super::conn::ClientConfig::new(roots.clone());
     cc.clock = Arc::clone(clock);
     cc.verify_certificates = verify_certificates;
-    cc.certificate_verifier = certificate_verifier.clone();
+    cc.certificate_verifier = client_verifier(cfg, certificate_verifier);
     cc.psk_modes = psk_modes.to_vec();
     cc.external_psks = external_psks.to_vec();
     if let Some(groups) = key_shares {
@@ -2152,13 +2174,8 @@ pub(crate) fn tls13_client_config(cfg: &Config) -> Result<super::conn::ClientCon
     // ticket, and the downgraded engine picks the rest of it up
     // through `tls12_client_config`.
     cc.offer_tls12 = cfg.spans_tls12_and_tls13();
-    // A floor below TLS 1.2 also offers the legacy CBC suites, so a
-    // server capped at TLS 1.1/1.0 can still answer this hello.
-    if cc.offer_tls12
-        && let Some(ResumptionSession(ResumptionSessionKind::Tls12(s), _)) = resumption
-    {
-        cc.tls12_session = Some(s.clone());
-    }
+    // The stored session is each connection's own: `client13` adds it.
+    let _ = resumption;
     if let Some(rsl) = record_size_limit {
         cc = cc.with_record_size_limit(rsl);
     }
@@ -2186,15 +2203,41 @@ pub(crate) fn tls13_client_config(cfg: &Config) -> Result<super::conn::ClientCon
         cc = cc.with_client_raw_public_key_spki(spki.to_vec());
     }
     cc.key_log = key_log.clone();
-    if let Some(ResumptionSession(ResumptionSessionKind::Tls13(s), _)) = resumption {
-        cc = cc.with_session(s.clone());
+    Ok(cc)
+}
+
+/// The TLS 1.3 client engine configuration for one connection: the
+/// configuration's translation, made once and shared, plus the session
+/// this connection offers.
+fn client13(
+    cfg: &Config,
+    resumption: Option<&ResumptionSession>,
+) -> Result<super::conn::ClientConfig, Error> {
+    let mut cc = cfg
+        .engines
+        .client13
+        .get_or_init(|| tls13_client_config(cfg))
+        .clone()?;
+    match resumption {
+        Some(ResumptionSession(ResumptionSessionKind::Tls13(s), _)) => {
+            cc = cc.with_session(s.clone());
+        }
+        // A stored 1.2 session presents its ticket in the hybrid hello; the
+        // downgraded engine picks the rest of it up through `client12`.
+        Some(ResumptionSession(ResumptionSessionKind::Tls12(s), _)) if cc.offer_tls12 => {
+            cc.tls12_session = Some(s.clone());
+        }
+        _ => {}
     }
     Ok(cc)
 }
 
-fn build_tls13_client(cfg: &Config) -> Result<super::conn::ClientConnection, Error> {
-    let cc = tls13_client_config(cfg)?;
-    let server_name = client_server_name(cfg)?;
+fn build_tls13_client(
+    cfg: &Config,
+    prepared: &PreparedClient,
+) -> Result<super::conn::ClientConnection, Error> {
+    let cc = client13(cfg, prepared.resumption.as_ref())?;
+    let server_name = resolve_server_name(prepared.name.as_deref(), verifies(cfg))?;
     super::conn::ClientConnection::new(cc, server_name, &mut config_rng(cfg)?)
 }
 
@@ -2273,7 +2316,7 @@ fn tls12_client_config(cfg: &Config) -> Result<super::conn::ClientConfig12, Erro
     cc.groups = groups12(key_exchange_groups)?;
     cc.clock = Arc::clone(clock);
     cc.verify_certificates = verify_certificates;
-    cc.certificate_verifier = certificate_verifier.clone();
+    cc.certificate_verifier = client_verifier(cfg, certificate_verifier);
     cc.cipher_suites = cipher_suites.map(<[u16]>::to_vec);
     if !alpn_protocols.is_empty() {
         cc = cc.with_alpn(alpn_protocols.to_vec());
@@ -2306,37 +2349,68 @@ fn tls12_client_config(cfg: &Config) -> Result<super::conn::ClientConfig12, Erro
         cc = cc.with_client_raw_public_key_spki(spki.to_vec());
     }
     cc.key_log = key_log.clone();
-    // Prime RFC 5077 ticket resumption from a stored TLS 1.2 session, if one
-    // was supplied (a 1.3 session here is simply ignored - version mismatch).
+    // The stored session is each connection's own: `client12` adds it.
+    let _ = resumption;
+    Ok(cc)
+}
+
+/// The TLS 1.2 client engine configuration for one connection: the shared
+/// translation plus the RFC 5077 ticket session this connection offers (a
+/// 1.3 session is ignored here - version mismatch).
+fn client12(
+    cfg: &Config,
+    resumption: Option<&ResumptionSession>,
+) -> Result<super::conn::ClientConfig12, Error> {
+    let mut cc = cfg
+        .engines
+        .client12
+        .get_or_init(|| tls12_client_config(cfg))
+        .clone()?;
     if let Some(ResumptionSession(ResumptionSessionKind::Tls12(s), _)) = resumption {
         cc = cc.with_session(s.clone());
     }
     Ok(cc)
 }
 
-/// Builds a TLS 1.2 client that adopts an already-sent (hybrid) ClientHello -
-/// the downgrade target of [`ClientConnectionAuto`]. No new ClientHello is
-/// emitted; the engine resumes at `WaitServerHello` with the transcript seeded
-/// by `sent_ch`.
-fn build_tls12_client_adopt(
-    cfg: &Config,
-    sent_ch: &[u8],
-    signing_seed: Option<super::crypto::sign::SigningSeed>,
-) -> Result<super::conn::ClientConnection12, Error> {
-    let cc = tls12_client_config(cfg)?;
-    let server_name = client_server_name(cfg)?;
-    super::conn::ClientConnection12::adopt_sent_client_hello(
-        cc,
-        server_name,
-        sent_ch,
-        signing_seed,
-        &mut config_rng(cfg)?,
-    )
+/// What a version-spanning client keeps to build its TLS 1.2 engine should
+/// the server pick 1.2: built when the connection is, so the downgrade needs
+/// no configuration.
+struct Downgrade {
+    config: super::conn::ClientConfig12,
+    server_name: String,
+    rng: ConfigRng,
 }
 
-fn build_tls12_client(cfg: &Config) -> Result<super::conn::ClientConnection12, Error> {
-    let cc = tls12_client_config(cfg)?;
-    let server_name = client_server_name(cfg)?;
+impl Downgrade {
+    /// A TLS 1.2 client that adopts an already-sent (hybrid) ClientHello. No
+    /// new ClientHello is emitted; the engine resumes at `WaitServerHello`
+    /// with the transcript seeded by `sent_ch`.
+    fn adopt(
+        self,
+        sent_ch: &[u8],
+        signing_seed: Option<super::crypto::sign::SigningSeed>,
+    ) -> Result<super::conn::ClientConnection12, Error> {
+        let Downgrade {
+            config,
+            server_name,
+            mut rng,
+        } = self;
+        super::conn::ClientConnection12::adopt_sent_client_hello(
+            config,
+            &server_name,
+            sent_ch,
+            signing_seed,
+            &mut rng,
+        )
+    }
+}
+
+fn build_tls12_client(
+    cfg: &Config,
+    prepared: &PreparedClient,
+) -> Result<super::conn::ClientConnection12, Error> {
+    let cc = client12(cfg, prepared.resumption.as_ref())?;
+    let server_name = resolve_server_name(prepared.name.as_deref(), verifies(cfg))?;
     super::conn::ClientConnection12::new(cc, server_name, &mut config_rng(cfg)?)
 }
 
@@ -2389,6 +2463,7 @@ pub(crate) fn tls13_server_config(cfg: &Config) -> Result<super::conn::ServerCon
         stapled_crl,
         stapled_ocsp_response,
         ticket_key,
+        ticket_lifetime,
         max_early_data_size,
         replay_window,
         expected_client_raw_public_keys,
@@ -2409,8 +2484,9 @@ pub(crate) fn tls13_server_config(cfg: &Config) -> Result<super::conn::ServerCon
         // that only ever serves external PSKs needs none. Without PSKs to
         // serve it could not authenticate itself to anyone.
         None if !external_psks.is_empty() => super::conn::ServerConfig::psk_only(),
-        None => return Err(Error::InappropriateState),
+        None => return Err(ConfigError::MissingIdentity.into()),
     };
+    sc = sc.with_ticket_lifetime(ticket_lifetime);
     sc.psk_modes = psk_modes.to_vec();
     sc.external_psks = external_psks.to_vec();
     sc.clock = Arc::clone(clock);
@@ -2498,7 +2574,7 @@ fn tls12_server_suites() -> Vec<super::codec::CipherSuite> {
 
 /// Whether a [`Config::cipher_suites`] restriction leaves the server a
 /// TLS 1.3 suite (`None` - no restriction - always does).
-fn restriction_allows_tls13(list: Option<&[u16]>) -> bool {
+pub(super) fn restriction_allows_tls13(list: Option<&[u16]>) -> bool {
     list.is_none_or(|l| {
         super::crypto::supported_suites()
             .iter()
@@ -2508,18 +2584,39 @@ fn restriction_allows_tls13(list: Option<&[u16]>) -> bool {
 
 /// Whether a [`Config::cipher_suites`] restriction leaves the server a suite
 /// the TLS 1.2 engine implements.
-fn restriction_allows_tls12(list: Option<&[u16]>) -> bool {
+pub(super) fn restriction_allows_tls12(list: Option<&[u16]>) -> bool {
     list.is_none_or(|l| tls12_server_suites().iter().any(|s| l.contains(&s.0)))
 }
 
+/// The TLS 1.3 server engine configuration, translated once per `Config`
+/// and shared by every connection built from it.
+fn server13(cfg: &Config) -> Result<Arc<super::conn::ServerConfig>, Error> {
+    cfg.engines
+        .server13
+        .get_or_init(|| tls13_server_config(cfg).map(Arc::new))
+        .clone()
+}
+
+/// [`server13`] for the TLS 1.2 engine.
+fn server12(cfg: &Config) -> Result<Arc<super::conn::ServerConfig12>, Error> {
+    cfg.engines
+        .server12
+        .get_or_init(|| tls12_server_config(cfg).map(Arc::new))
+        .clone()
+}
+
 fn build_tls13_server(cfg: &Config) -> Result<super::conn::ServerConnection<ConfigRng>, Error> {
-    let sc = tls13_server_config(cfg)?;
-    Ok(super::conn::ServerConnection::new(sc, config_rng(cfg)?))
+    Ok(super::conn::ServerConnection::new(
+        server13(cfg)?,
+        config_rng(cfg)?,
+    ))
 }
 
 fn build_tls12_server(cfg: &Config) -> Result<super::conn::ServerConnection12<ConfigRng>, Error> {
-    let sc = tls12_server_config(cfg)?;
-    Ok(super::conn::ServerConnection12::new(sc, config_rng(cfg)?))
+    Ok(super::conn::ServerConnection12::new(
+        server12(cfg)?,
+        config_rng(cfg)?,
+    ))
 }
 
 /// The TLS 1.2 engine configuration for a server built from `cfg`.
@@ -2555,6 +2652,7 @@ fn tls12_server_config(cfg: &Config) -> Result<super::conn::ServerConfig12, Erro
         stapled_crl,
         stapled_ocsp_response,
         ticket_key,
+        ticket_lifetime,
         max_early_data_size,
         replay_window,
         expected_client_raw_public_keys,
@@ -2583,7 +2681,7 @@ fn tls12_server_config(cfg: &Config) -> Result<super::conn::ServerConfig12, Erro
 
     let _ = min_version;
 
-    let id = identity.ok_or(Error::InappropriateState)?;
+    let id = identity.ok_or(Error::Config(ConfigError::MissingIdentity))?;
     let chain = id.cert_chain.clone();
     let mut sc = id
         .key
@@ -2594,6 +2692,7 @@ fn tls12_server_config(cfg: &Config) -> Result<super::conn::ServerConfig12, Erro
     // server must not, or 1.3-capable clients would abort - and neither must
     // a server whose `cipher_suites` leave it no TLS 1.3 suite.
     sc.groups = groups12(key_exchange_groups)?;
+    sc = sc.with_ticket_lifetime(ticket_lifetime);
     sc = sc.with_supports_tls13(
         max_version == ProtocolVersion::TLSv1_3 && restriction_allows_tls13(cipher_suites),
     );
@@ -2708,7 +2807,7 @@ mod tests {
         if with_tickets {
             b = b.ticket_key([0x5a; 32]);
         }
-        b.build()
+        b.build().unwrap()
     }
 
     struct TestPlatform(bool);
@@ -2728,8 +2827,8 @@ mod tests {
     fn pki_platform_requires_a_name_and_runs_before_resumption() {
         for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
             let mut server = tls13_server_cfg(true);
-            server.min_version = version;
-            server.max_version = version;
+            server.edit(|c| c.min_version = version);
+            server.edit(|c| c.max_version = version);
             let cfg = |ok| {
                 Config::builder()
                     .os_rng()
@@ -2737,7 +2836,7 @@ mod tests {
                     .platform_verifier(Arc::new(TestPlatform(ok)))
             };
             assert!(matches!(
-                Connection::client(&cfg(true).build()),
+                Connection::client(&cfg(true).build().unwrap()),
                 Err(Error::MissingServerName)
             ));
             for (name, ok) in [
@@ -2745,7 +2844,8 @@ mod tests {
                 ("other.example", true),
                 ("tls.example", false),
             ] {
-                let mut client = Connection::client(&cfg(ok).server_name(name).build()).unwrap();
+                let mut client =
+                    Connection::client(&cfg(ok).server_name(name).build().unwrap()).unwrap();
                 let mut peer = Connection::server(&server).unwrap();
                 if ok && name == "tls.example" {
                     drive_pair(&mut client, &mut peer);
@@ -2759,11 +2859,21 @@ mod tests {
                     assert_eq!(try_drive_pair(&mut client, &mut peer).err(), Some(expected));
                 }
             }
-            let mut conflict = cfg(true).server_name("tls.example").build();
-            conflict.server_cert_type_preference = vec![2, 0];
+            // A conflicting trust input is refused at `build`, and again at
+            // construction for a configuration edited after `build`.
+            assert_eq!(
+                cfg(true)
+                    .server_name("tls.example")
+                    .server_cert_type_preference(vec![2, 0])
+                    .build()
+                    .err(),
+                Some(ConfigError::PlatformVerifierConflict)
+            );
+            let mut conflict = cfg(true).server_name("tls.example").build().unwrap();
+            conflict.edit(|c| c.server_cert_type_preference = vec![2, 0]);
             assert!(matches!(
                 Connection::client(&conflict),
-                Err(Error::InappropriateState)
+                Err(Error::Config(ConfigError::PlatformVerifierConflict))
             ));
         }
     }
@@ -2772,8 +2882,8 @@ mod tests {
     fn pki_ticket_revalidates_original_chain() {
         for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
             let mut server = tls13_server_cfg(true);
-            server.min_version = version;
-            server.max_version = version;
+            server.edit(|c| c.min_version = version);
+            server.edit(|c| c.max_version = version);
             let der = server.identity.as_ref().unwrap().cert_chain[0].clone();
             let mut roots = crate::tls::RootCertStore::new();
             roots.add_der(der.clone()).unwrap();
@@ -2782,14 +2892,20 @@ mod tests {
                 .versions(version, version)
                 .server_name("tls.example")
                 .roots(roots)
-                .build();
+                .build()
+                .unwrap();
             let mut client = Connection::client(&cfg).unwrap();
             drive_pair(&mut client, &mut Connection::server(&server).unwrap());
             let ticket = client.take_session().unwrap();
-            assert!(ticket.valid(&cfg, ticket.1.issued, true), "{version:?}");
-            assert!(!ticket.valid(&cfg, ticket.1.issued + 604800, true));
-            assert!(!ticket.valid(&cfg, ticket.1.issued, false));
-            cfg.resumption = Some(ticket);
+            let name = Some("tls.example");
+            assert!(
+                ticket.valid(&cfg, name, ticket.1.issued, true),
+                "{version:?}"
+            );
+            assert!(!ticket.valid(&cfg, name, ticket.1.issued + 604800, true));
+            assert!(!ticket.valid(&cfg, name, ticket.1.issued, false));
+            assert!(!ticket.valid(&cfg, None, ticket.1.issued, true));
+            cfg.edit(|c| c.resumption = Some(ticket));
             let mut resumed = Connection::client(&cfg).unwrap();
             drive_pair(&mut resumed, &mut Connection::server(&server).unwrap());
             assert!(resumed.resumed(), "{version:?}");
@@ -2820,13 +2936,13 @@ mod tests {
             .unwrap();
             Arc::make_mut(&mut stapled.1).staple = Some(staple.to_der().to_vec());
             let mut checked = cfg.clone();
-            checked.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0));
-            assert!(stapled.valid(&checked, stapled.1.issued, true));
-            checked.verification_time = Some(Time::utc(2028, 1, 1, 0, 0, 0));
-            assert!(!stapled.valid(&checked, stapled.1.issued, true));
+            checked.edit(|c| c.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
+            assert!(stapled.valid(&checked, name, stapled.1.issued, true));
+            checked.edit(|c| c.verification_time = Some(Time::utc(2028, 1, 1, 0, 0, 0)));
+            assert!(!stapled.valid(&checked, name, stapled.1.issued, true));
             for change in 0..6 {
                 let mut changed = cfg.clone();
-                match change {
+                changed.edit(|changed| match change {
                     0 => changed.verification_time = Some(Time::utc(2035, 1, 1, 0, 0, 0)),
                     1 => changed.roots = crate::tls::RootCertStore::new(),
                     2 => changed
@@ -2835,7 +2951,7 @@ mod tests {
                     3 => changed.server_name = Some("elsewhere.example".into()),
                     4 => changed.crls.add_der(crl.to_der().to_vec()).unwrap(),
                     _ => changed.certificate_verifier = Some(Arc::new(TestReject)),
-                }
+                });
                 let mut client = Connection::client(&changed).unwrap();
                 let mut peer = Connection::server(&server).unwrap();
                 assert!(try_drive_pair(&mut client, &mut peer).is_err(), "{change}");
@@ -2848,8 +2964,8 @@ mod tests {
         use crate::tls::{ClientAuth, LocalSigner, RootCertStore, SigningKey};
         for version in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
             let mut server = tls13_server_cfg(true);
-            server.min_version = version;
-            server.max_version = version;
+            server.edit(|c| c.min_version = version);
+            server.edit(|c| c.max_version = version);
             let mut roots = RootCertStore::new();
             roots
                 .add_der(server.identity.as_ref().unwrap().cert_chain[0].clone())
@@ -2868,7 +2984,7 @@ mod tests {
                 assert!(!client.resumed() && !server.resumed());
                 client.take_session()
             };
-            let ticket = connect(&base().build(), &server).unwrap();
+            let ticket = connect(&base().build().unwrap(), &server).unwrap();
             let mut trust = RootCertStore::new();
             for seed in [b"first", b"other"] {
                 let (key, leaf) = ecdsa_identity(seed, "client.example");
@@ -2876,7 +2992,8 @@ mod tests {
                 let client = base()
                     .identity(vec![leaf.clone()], SigningKey::Ecdsa(key.clone()))
                     .resumption_session(ticket.clone())
-                    .build();
+                    .build()
+                    .unwrap();
                 assert!(connect(&client, &server).is_none());
                 if version == ProtocolVersion::TLSv1_3 {
                     let external = base()
@@ -2885,20 +3002,22 @@ mod tests {
                             Arc::new(LocalSigner::new(SigningKey::Ecdsa(key))),
                         )
                         .resumption_session(ticket.clone())
-                        .build();
+                        .build()
+                        .unwrap();
                     assert!(connect(&external, &server).is_none());
                 }
                 for required in [false, true] {
                     let mut mtls = server.clone();
-                    mtls.client_auth = Some(ClientAuth::new(trust.clone(), required));
+                    mtls.edit(|c| c.client_auth = Some(ClientAuth::new(trust.clone(), required)));
                     assert!(connect(&client, &mtls).is_none());
                     if !required {
-                        let anonymous = base().resumption_session(ticket.clone()).build();
+                        let anonymous = base().resumption_session(ticket.clone()).build().unwrap();
                         assert!(connect(&anonymous, &mtls).is_none());
                     } else {
-                        let mut anonymous =
-                            Connection::client(&base().resumption_session(ticket.clone()).build())
-                                .unwrap();
+                        let mut anonymous = Connection::client(
+                            &base().resumption_session(ticket.clone()).build().unwrap(),
+                        )
+                        .unwrap();
                         let mut peer = Connection::server(&mtls).unwrap();
                         assert!(try_drive_pair(&mut anonymous, &mut peer).is_err());
                         assert!(!anonymous.resumed() && !peer.resumed());
@@ -2926,7 +3045,7 @@ mod tests {
         if let Some(s) = session {
             b = b.resumption_session(s);
         }
-        b.build()
+        b.build().unwrap()
     }
 
     /// `Config::cipher_suites` used to be inert on the server, which then
@@ -2948,8 +3067,14 @@ mod tests {
             // A suite the engine lacks is skipped, not a fallback to all.
             (&[0x1304, AES_256][..], &[AES_128, AES_256][..], AES_256),
         ] {
-            let server_cfg = tls13_server_builder().cipher_suites(server_list).build();
-            let client_cfg = tls13_client_builder().cipher_suites(client_list).build();
+            let server_cfg = tls13_server_builder()
+                .cipher_suites(server_list)
+                .build()
+                .unwrap();
+            let client_cfg = tls13_client_builder()
+                .cipher_suites(client_list)
+                .build()
+                .unwrap();
             let mut server = Connection::server(&server_cfg).unwrap();
             let mut client = Connection::client(&client_cfg).unwrap();
             drive_pair(&mut client, &mut server);
@@ -2963,22 +3088,28 @@ mod tests {
 
         // No overlap between the server's accept-set and the client's offer:
         // the handshake is refused, not widened.
-        let server_cfg = tls13_server_builder().cipher_suites(&[AES_256]).build();
-        let client_cfg = tls13_client_builder().cipher_suites(&[AES_128]).build();
+        let server_cfg = tls13_server_builder()
+            .cipher_suites(&[AES_256])
+            .build()
+            .unwrap();
+        let client_cfg = tls13_client_builder()
+            .cipher_suites(&[AES_128])
+            .build()
+            .unwrap();
         let mut server = Connection::server(&server_cfg).unwrap();
         let mut client = Connection::client(&client_cfg).unwrap();
         drop(client.handshake());
         let ch = client.pop().unwrap();
         assert!(matches!(server.feed(&ch), Err(Error::HandshakeFailure)));
 
-        // A list naming nothing the engine implements fails at construction.
-        let server_cfg = tls13_server_builder()
-            .cipher_suites(&[0x1304, 0x0000])
-            .build();
-        assert!(matches!(
-            Connection::server(&server_cfg),
-            Err(Error::NoUsableCipherSuites)
-        ));
+        // A list naming nothing the engine implements fails at `build`.
+        assert_eq!(
+            tls13_server_builder()
+                .cipher_suites(&[0x1304, 0x0000])
+                .build()
+                .err(),
+            Some(ConfigError::NoUsableCipherSuites)
+        );
     }
 
     /// The builder behind [`tls13_server_cfg`] (no ticket key), for tests
@@ -3046,6 +3177,43 @@ mod tests {
         }
     }
 
+    /// A caller that sends without ever popping is refused once the sealed
+    /// output reaches the cap, without queueing anything or poisoning the
+    /// connection; after a pop it sends again, and the peer reads every
+    /// accepted byte.
+    #[test]
+    fn send_without_pop_is_bounded() {
+        let mut server = Connection::server(&tls13_server_cfg(false)).unwrap();
+        let mut client = Connection::client(&tls13_client_cfg(None)).unwrap();
+        drive_pair(&mut client, &mut server);
+        let chunk = alloc::vec![0x61u8; 64 * 1024];
+        let mut accepted = 0usize;
+        loop {
+            match client.send(&chunk) {
+                Ok(()) => accepted += chunk.len(),
+                Err(Error::OutputBufferFull) => break,
+                Err(e) => panic!("{e:?}"),
+            }
+            assert!(accepted <= 2 * super::super::limits::MAX_PENDING_OUTPUT);
+        }
+        let queued = client.pending_output();
+        assert!(queued <= super::super::limits::MAX_PENDING_OUTPUT + 4096);
+        assert_eq!(client.send(&chunk), Err(Error::OutputBufferFull));
+        assert_eq!(client.pending_output(), queued);
+        let wire = client.pop().unwrap();
+        assert_eq!(client.pending_output(), 0);
+        client.send(&chunk).unwrap();
+        accepted += chunk.len();
+        let mut wire = wire;
+        wire.extend_from_slice(&client.pop().unwrap());
+        let mut read = 0;
+        for piece in wire.chunks(64 * 1024) {
+            server.feed(piece).unwrap();
+            read += server.recv().unwrap().len();
+        }
+        assert_eq!(read, accepted);
+    }
+
     /// Server `Config` whose version range spans TLS 1.2 and 1.3 (the
     /// `Config::default` shape): `Connection::server` builds the deferred
     /// `ServerTlsAuto` engine. P-256 ECDSA self-signed leaf for `tls.example`.
@@ -3074,6 +3242,7 @@ mod tests {
                 super::super::config::SigningKey::Ecdsa(key),
             )
             .build()
+            .unwrap()
     }
 
     /// TLS 1.2-only client `Config` (verification off, SNI `tls.example`).
@@ -3084,6 +3253,7 @@ mod tests {
             .server_name("tls.example")
             .verify_certificates(false)
             .build()
+            .unwrap()
     }
 
     #[test]
@@ -3100,7 +3270,8 @@ mod tests {
                 let config = tls13_client_builder()
                     .versions(min, max)
                     .alpn(protocols)
-                    .build();
+                    .build()
+                    .unwrap();
                 assert!(matches!(
                     Connection::client(&config),
                     Err(Error::HandshakeFailure)
@@ -3118,8 +3289,8 @@ mod tests {
             (alloc::vec![X25519], X25519),
             (alloc::vec![X25519, Secp256r1], Secp384r1),
         ] {
-            c.key_exchange_groups = Some(offer);
-            s.key_exchange_groups = Some(alloc::vec![accept]);
+            c.edit(|c| c.key_exchange_groups = Some(offer));
+            s.edit(|c| c.key_exchange_groups = Some(alloc::vec![accept]));
             let mut client = Connection::client(&c).unwrap();
             let mut server = Connection::server(&s).unwrap();
             assert_eq!(
@@ -3127,7 +3298,7 @@ mod tests {
                 Error::HandshakeFailure
             );
         }
-        s.key_exchange_groups = Some(alloc::vec![X25519]);
+        s.edit(|c| c.key_exchange_groups = Some(alloc::vec![X25519]));
         let mut client = Connection::client(&c).unwrap();
         let mut server = Connection::server(&s).unwrap();
         drive_pair(&mut client, &mut server);
@@ -3185,9 +3356,10 @@ mod tests {
             .server_name("tls.example")
             .verify_certificates(false)
             .key_shares(&[NamedGroup::X25519])
-            .build();
+            .build()
+            .unwrap();
         let mut server_cfg = tls13_server_cfg(false);
-        server_cfg.preferred_key_exchange_group = Some(NamedGroup::Secp256r1);
+        server_cfg.edit(|c| c.preferred_key_exchange_group = Some(NamedGroup::Secp256r1));
         let mut client = Connection::client(&client_cfg).unwrap();
         let mut server = Connection::server(&server_cfg).unwrap();
 
@@ -3257,7 +3429,8 @@ mod tests {
             .server_name("tls.example")
             .verify_certificates(false)
             .key_exchange_groups(&[NamedGroup::Secp384r1, NamedGroup::X25519])
-            .build();
+            .build()
+            .unwrap();
         let mut client = Connection::client(&client_cfg).unwrap();
         drop(client.handshake());
         let ch1 = client.pop().unwrap();
@@ -3300,7 +3473,7 @@ mod tests {
             .server_name("tls.example")
             .key_exchange_groups(&[])
             .build();
-        assert!(Connection::client(&empty).is_err());
+        assert_eq!(empty.err(), Some(ConfigError::NoGroups));
     }
 
     /// `ConfigBuilder::key_exchange_groups` on the server selects in the
@@ -3313,8 +3486,9 @@ mod tests {
         // server preferring P-256 takes it although the client listed it
         // last among its shares.
         let mut server_cfg = tls13_server_cfg(false);
-        server_cfg.key_exchange_groups =
-            Some(alloc::vec![NamedGroup::Secp256r1, NamedGroup::X25519]);
+        server_cfg.edit(|c| {
+            c.key_exchange_groups = Some(alloc::vec![NamedGroup::Secp256r1, NamedGroup::X25519]);
+        });
         let mut client = Connection::client(&tls13_client_cfg(None)).unwrap();
         let mut server = Connection::server(&server_cfg).unwrap();
         drive_pair(&mut client, &mut server);
@@ -3329,9 +3503,10 @@ mod tests {
             .server_name("tls.example")
             .verify_certificates(false)
             .key_shares(&[NamedGroup::X25519])
-            .build();
+            .build()
+            .unwrap();
         let mut server_cfg = tls13_server_cfg(false);
-        server_cfg.key_exchange_groups = Some(alloc::vec![NamedGroup::Secp256r1]);
+        server_cfg.edit(|c| c.key_exchange_groups = Some(alloc::vec![NamedGroup::Secp256r1]));
         let mut client = Connection::client(&client_cfg).unwrap();
         let mut server = Connection::server(&server_cfg).unwrap();
         drive_pair(&mut client, &mut server);
@@ -3348,7 +3523,8 @@ mod tests {
             .server_name("tls.example")
             .verify_certificates(false)
             .key_exchange_groups(&[NamedGroup::X25519])
-            .build();
+            .build()
+            .unwrap();
         let mut client = Connection::client(&client_cfg).unwrap();
         let mut server = Connection::server(&server_cfg).unwrap();
         drop(client.handshake());
@@ -3389,7 +3565,7 @@ mod tests {
         {
             let g = NamedGroup::Secp384r1;
             let mut server_cfg = tls13_server_cfg(false);
-            server_cfg.key_exchange_groups = Some(alloc::vec![g]);
+            server_cfg.edit(|c| c.key_exchange_groups = Some(alloc::vec![g]));
             let mut client = Connection::client(&tls13_client_cfg(None)).unwrap();
             let mut server = Connection::server(&server_cfg).unwrap();
             drive_pair(&mut client, &mut server);
@@ -3398,7 +3574,7 @@ mod tests {
             assert_eq!(server.negotiated_group(), Some(g));
 
             let mut server_cfg = tls13_server_cfg(false);
-            server_cfg.preferred_key_exchange_group = Some(g);
+            server_cfg.edit(|c| c.preferred_key_exchange_group = Some(g));
             let mut client = Connection::client(&tls13_client_cfg(None)).unwrap();
             let mut server = Connection::server(&server_cfg).unwrap();
             drive_pair(&mut client, &mut server);
@@ -3416,7 +3592,8 @@ mod tests {
                 .server_name("tls.example")
                 .verify_certificates(false)
                 .key_exchange_groups(&[g])
-                .build();
+                .build()
+                .unwrap();
             let mut client = Connection::client(&client_cfg).unwrap();
             let mut server = Connection::server(&tls13_server_cfg(false)).unwrap();
             drive_pair(&mut client, &mut server);
@@ -3463,7 +3640,7 @@ mod tests {
     fn resumption_and_early_data_are_reported() {
         let server_cfg = {
             let mut c = tls13_server_cfg(true);
-            c.max_early_data_size = 4096;
+            c.edit(|c| c.max_early_data_size = 4096);
             c
         };
         let mut client = Connection::client(&tls13_client_cfg(None)).unwrap();
@@ -3538,8 +3715,9 @@ mod tests {
             let mut c = tls13_server_builder()
                 .ticket_key([0x5a; 32])
                 .psk_modes(modes)
-                .build();
-            c.max_early_data_size = 4096;
+                .build()
+                .unwrap();
+            c.edit(|c| c.max_early_data_size = 4096);
             c
         };
         let client_cfg = |modes: &[PskKeyExchangeMode], session: Option<ResumptionSession>| {
@@ -3547,7 +3725,7 @@ mod tests {
             if let Some(s) = session {
                 b = b.resumption_session(s);
             }
-            b.build()
+            b.build().unwrap()
         };
         for (server_modes, client_modes, expect) in [
             // The server prefers psk_ke; the client allows it.
@@ -3619,13 +3797,14 @@ mod tests {
         let server_cfg = tls13_server_builder()
             .ticket_key([0x5a; 32])
             .psk_modes(&[PskKe])
-            .build();
+            .build()
+            .unwrap();
         let client_cfg = |modes: &[PskKeyExchangeMode], s: Option<ResumptionSession>| {
             let mut b = tls13_client_builder().psk_modes(modes);
             if let Some(s) = s {
                 b = b.resumption_session(s);
             }
-            b.build()
+            b.build().unwrap()
         };
         let mut client = Connection::client(&client_cfg(&[PskKe, PskDheKe], None)).unwrap();
         let mut server = Connection::server(&server_cfg).unwrap();
@@ -3732,14 +3911,16 @@ mod tests {
                 .psk_modes(server_modes)
                 .external_psk(psk_a.clone())
                 .external_psk(psk_b.clone())
-                .build();
+                .build()
+                .unwrap();
             let psk_only = Config::builder()
                 .rng(alloc::sync::Arc::new(crate::rng::OsRng))
                 .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
                 .psk_modes(server_modes)
                 .external_psk(psk_a.clone())
                 .external_psk(psk_b.clone())
-                .build();
+                .build()
+                .unwrap();
             for server_cfg in [&with_identity, &psk_only] {
                 for (offer, identity) in [
                     (alloc::vec![psk_a.clone()], &b"client-a"[..]),
@@ -3754,7 +3935,7 @@ mod tests {
                     for p in offer {
                         b = b.external_psk(p);
                     }
-                    let mut client = Connection::client(&b.build()).unwrap();
+                    let mut client = Connection::client(&b.build().unwrap()).unwrap();
                     let mut server = Connection::server(server_cfg).unwrap();
                     drive_and_exchange(&mut client, &mut server);
                     for c in [&client, &server] {
@@ -3776,7 +3957,8 @@ mod tests {
                 &tls13_client_builder()
                     .psk_modes(&[PskKe, PskDheKe])
                     .external_psk(wrong_b.clone())
-                    .build(),
+                    .build()
+                    .unwrap(),
             )
             .unwrap();
             let mut server = Connection::server(&with_identity).unwrap();
@@ -3789,28 +3971,39 @@ mod tests {
         // An unknown identity: the server ignores it and the handshake is
         // an ordinary certificate one (here with verification off).
         let unknown = ExternalPsk::new(b"nobody".to_vec(), alloc::vec![0x11; 32]).unwrap();
-        let mut client =
-            Connection::client(&tls13_client_builder().external_psk(unknown.clone()).build())
-                .unwrap();
+        let mut client = Connection::client(
+            &tls13_client_builder()
+                .external_psk(unknown.clone())
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
         let mut server = Connection::server(
             &tls13_server_builder()
                 .external_psk(psk_a.clone())
                 .ticket_key([0x5a; 32])
-                .build(),
+                .build()
+                .unwrap(),
         )
         .unwrap();
         drive_and_exchange(&mut client, &mut server);
         assert!(client.external_psk_identity().is_none());
         assert!(!client.peer_certificates().is_empty());
         // ... but a PSK-only server has nothing else to offer it.
-        let mut client =
-            Connection::client(&tls13_client_builder().external_psk(unknown).build()).unwrap();
+        let mut client = Connection::client(
+            &tls13_client_builder()
+                .external_psk(unknown)
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
         let mut server = Connection::server(
             &Config::builder()
                 .rng(alloc::sync::Arc::new(crate::rng::OsRng))
                 .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
                 .external_psk(psk_a.clone())
-                .build(),
+                .build()
+                .unwrap(),
         )
         .unwrap();
         assert!(matches!(
@@ -3820,8 +4013,13 @@ mod tests {
         // A PSK-only server needs TLS 1.3 pinned: a version-spanning one
         // could be asked for a TLS 1.2 certificate handshake.
         assert!(matches!(
-            Connection::server(&Config::builder().external_psk(psk_a.clone()).build()),
-            Err(Error::InappropriateState)
+            Connection::server(
+                &Config::builder()
+                    .external_psk(psk_a.clone())
+                    .build()
+                    .unwrap()
+            ),
+            Err(Error::Config(ConfigError::MissingIdentity))
         ));
         // A server that REQUIRES a client certificate accepts no external
         // PSK (a PSK handshake carries none).
@@ -3829,14 +4027,19 @@ mod tests {
         roots
             .add_der(tls13_server_cfg(false).identity.unwrap().cert_chain[0].clone())
             .unwrap();
-        let mut client =
-            Connection::client(&tls13_client_builder().external_psk(psk_a.clone()).build())
-                .unwrap();
+        let mut client = Connection::client(
+            &tls13_client_builder()
+                .external_psk(psk_a.clone())
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
         let mut server = Connection::server(
             &tls13_server_builder()
                 .external_psk(psk_a.clone())
                 .client_auth(crate::tls::ClientAuth::new(roots, true))
-                .build(),
+                .build()
+                .unwrap(),
         )
         .unwrap();
         assert!(matches!(
@@ -3904,7 +4107,8 @@ mod tests {
             )
             .raw_public_key_spki(spki.clone())
             .server_cert_type_preference(alloc::vec![2, 0])
-            .build();
+            .build()
+            .unwrap();
         (cfg, spki)
     }
 
@@ -3920,6 +4124,7 @@ mod tests {
             .server_cert_type_preference(alloc::vec![2])
             .add_expected_raw_public_key(pin)
             .build()
+            .unwrap()
     }
 
     /// Like [`drive_pair`] but surfaces the first failure instead of
@@ -4110,6 +4315,7 @@ mod tests {
             .versions(ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3)
             .identity(alloc::vec![cert.to_der().to_vec()], key)
             .build()
+            .unwrap()
     }
 
     /// Auto server with an **Ed25519** leaf serves a TLS 1.3 client and a
@@ -4156,6 +4362,7 @@ mod tests {
             .server_name("tls.example")
             .verify_certificates(false)
             .build()
+            .unwrap()
     }
 
     /// A pinned TLS 1.2-only server `Config` (ECDSA P-256 leaf for `tls.example`).
@@ -4184,6 +4391,7 @@ mod tests {
                 super::super::config::SigningKey::Ecdsa(key),
             )
             .build()
+            .unwrap()
     }
 
     /// A version-spanning (auto) client negotiates TLS 1.3 with a 1.3 server.
@@ -4219,7 +4427,7 @@ mod tests {
     #[test]
     fn auto_client_receives_a_tls12_session_ticket() {
         let mut server_cfg = tls12_server_cfg();
-        server_cfg.ticket_key = Some([0x5a; 32].into());
+        server_cfg.edit(|c| c.ticket_key = Some([0x5a; 32].into()));
         let mut client = Connection::client(&auto_client_cfg()).unwrap();
         let mut server = Connection::server(&server_cfg).unwrap();
         drive_pair(&mut client, &mut server);
@@ -4247,7 +4455,7 @@ mod tests {
             }
         }
         let mut server_cfg = tls12_server_cfg();
-        server_cfg.ticket_key = Some([0x5a; 32].into());
+        server_cfg.edit(|c| c.ticket_key = Some([0x5a; 32].into()));
         let mut client = Connection::client(&auto_client_cfg()).unwrap();
         let mut server = Connection::server(&server_cfg).unwrap();
         drive_pair(&mut client, &mut server);
@@ -4260,7 +4468,8 @@ mod tests {
             .server_name("tls.example")
             .verify_certificates(false)
             .resumption_session(session)
-            .build();
+            .build()
+            .unwrap();
         let mut client2 = Connection::client(&resumed_cfg).unwrap();
         let mut server2 = Connection::server(&server_cfg).unwrap();
         drive_pair(&mut client2, &mut server2);
@@ -4309,6 +4518,7 @@ mod tests {
                 .verify_certificates(false)
                 .resumption_session(session)
                 .build()
+                .unwrap()
         };
 
         let server13 = tls13_server_cfg(true);
@@ -4327,7 +4537,7 @@ mod tests {
         // 0-RTT-capable session: the hello offers early data, so a 1.2
         // ServerHello must fail the connection.
         let mut server13_0rtt = tls13_server_cfg(true);
-        server13_0rtt.max_early_data_size = 1024;
+        server13_0rtt.edit(|c| c.max_early_data_size = 1024);
         let cfg = resuming(session_from(&server13_0rtt));
         let mut client = Connection::client(&cfg).unwrap();
         let mut server = Connection::server(&tls12_server_cfg()).unwrap();
@@ -4515,12 +4725,29 @@ mod tests {
             // Explicitly empty is a vacuous restriction, not "defaults".
             (ProtocolVersion::TLSv1_2, &[][..]),
         ] {
-            match Connection::client(&client_cfg(v, suites)) {
-                Err(Error::NoUsableCipherSuites) => {}
-                Err(e) => panic!("{v:?}/{suites:?}: expected NoUsableCipherSuites, got {e:?}"),
-                Ok(_) => panic!("{v:?}/{suites:?}: empty intersection must fail closed"),
-            }
+            assert_eq!(
+                client_cfg(v, suites).err(),
+                Some(ConfigError::NoUsableCipherSuites),
+                "{v:?}/{suites:?}: empty intersection must fail closed"
+            );
+            // The same list written into a built configuration is refused
+            // by the constructor.
+            let usable: &[u16] = if v == ProtocolVersion::TLSv1_3 {
+                &[0x1301]
+            } else {
+                &[0xC02F]
+            };
+            let mut edited = client_cfg(v, usable).unwrap();
+            edited.edit(|c| c.cipher_suites = Some(suites.to_vec()));
+            assert!(
+                matches!(
+                    Connection::client(&edited),
+                    Err(Error::Config(ConfigError::NoUsableCipherSuites))
+                ),
+                "{v:?}/{suites:?}"
+            );
         }
+        let client_cfg = |max, suites| client_cfg(max, suites).unwrap();
 
         // A list that matches at least one suite of the engine's version
         // range still constructs - extra IDs from the other version are
@@ -4536,7 +4763,8 @@ mod tests {
             .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
             .verify_certificates(false)
             .server_name("example.test")
-            .build();
+            .build()
+            .unwrap();
         assert!(cfg.cipher_suites.is_none());
         assert!(Connection::client(&cfg).is_ok());
     }
@@ -4603,7 +4831,8 @@ mod tests {
             .rng(alloc::sync::Arc::new(crate::rng::OsRng))
             .tls_only()
             .server_name("suite.example")
-            .build();
+            .build()
+            .unwrap();
         let client = Connection::client(&cfg).unwrap();
         assert!(client.negotiated_cipher_suite().is_none());
         assert!(client.negotiated_cipher_suite_name().is_none());
@@ -4616,7 +4845,8 @@ mod tests {
                 alloc::vec![cert.to_der().to_vec()],
                 super::super::config::SigningKey::Ecdsa(key),
             )
-            .build();
+            .build()
+            .unwrap();
         let server = Connection::server(&cfg).unwrap();
         assert!(server.negotiated_cipher_suite().is_none());
     }
@@ -4637,7 +4867,7 @@ mod tests {
         }
 
         for mut config in [tls13_client_cfg(None), tls12_client_cfg()] {
-            config.rng = Some(Arc::new(Unavailable));
+            config.edit(|c| c.rng = Some(Arc::new(Unavailable)));
             assert!(matches!(
                 Connection::client(&config),
                 Err(Error::Entropy(RngError::Unavailable))
@@ -4686,13 +4916,15 @@ mod tests {
                 super::super::config::SigningKey::Ecdsa(key),
             )
             .rng(source)
-            .build();
+            .build()
+            .unwrap();
         let client_cfg = Config::builder()
             .rng(alloc::sync::Arc::new(crate::rng::OsRng))
             .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
             .verify_certificates(false)
             .server_name("rng.example")
-            .build();
+            .build()
+            .unwrap();
 
         let mut server = Connection::server(&server_cfg).unwrap();
         let mut client = Connection::client(&client_cfg).unwrap();
@@ -4772,13 +5004,15 @@ mod tests {
                     schemes: alloc::vec![ECDSA_SECP256R1_SHA256],
                 },
             )
-            .build();
+            .build()
+            .unwrap();
         let client_cfg = Config::builder()
             .rng(alloc::sync::Arc::new(crate::rng::OsRng))
             .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
             .verify_certificates(false)
             .server_name("ext.example")
-            .build();
+            .build()
+            .unwrap();
 
         let mut server = Connection::server(&server_cfg).unwrap();
         let mut client = Connection::client(&client_cfg).unwrap();
@@ -4846,7 +5080,8 @@ mod tests {
                 super::super::config::SigningKey::Ecdsa(server_key),
             )
             .client_auth(crate::tls::ClientAuth::new(roots, true))
-            .build();
+            .build()
+            .unwrap();
 
         // Client: external identity; does not verify the server here.
         let client_cfg = Config::builder()
@@ -4860,7 +5095,8 @@ mod tests {
                     schemes: alloc::vec![ECDSA_SECP256R1_SHA256],
                 },
             )
-            .build();
+            .build()
+            .unwrap();
 
         let mut server = Connection::server(&server_cfg).unwrap();
         let mut client = Connection::client(&client_cfg).unwrap();
@@ -4922,13 +5158,15 @@ mod tests {
                     schemes: alloc::vec![UNOFFERED],
                 },
             )
-            .build();
+            .build()
+            .unwrap();
         let client_cfg = Config::builder()
             .rng(alloc::sync::Arc::new(crate::rng::OsRng))
             .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
             .verify_certificates(false)
             .server_name("ext.example")
-            .build();
+            .build()
+            .unwrap();
         let mut server = Connection::server(&server_cfg).unwrap();
         let mut client = Connection::client(&client_cfg).unwrap();
 
@@ -4961,13 +5199,15 @@ mod tests {
                     key,
                 ))),
             )
-            .build();
+            .build()
+            .unwrap();
         let client_cfg = Config::builder()
             .rng(alloc::sync::Arc::new(crate::rng::OsRng))
             .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
             .verify_certificates(false)
             .server_name("ext.example")
-            .build();
+            .build()
+            .unwrap();
 
         let mut server = Connection::server(&server_cfg).unwrap();
         let mut client = Connection::client(&client_cfg).unwrap();
@@ -5076,13 +5316,15 @@ mod tests {
                 .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
                 .try_private_key(alloc::vec![leaf], Arc::clone(&signer))
                 .unwrap()
-                .build();
+                .build()
+                .unwrap();
             let client_cfg = Config::builder()
                 .rng(Arc::new(crate::rng::OsRng))
                 .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
                 .verify_certificates(false)
                 .server_name("ext.example")
-                .build();
+                .build()
+                .unwrap();
             let mut server = Connection::server(&server_cfg).unwrap();
             let mut client = Connection::client(&client_cfg).unwrap();
             // The server side goes through `drive()`, which brokers the
@@ -5212,13 +5454,15 @@ mod tests {
             .rng(alloc::sync::Arc::new(crate::rng::OsRng))
             .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
             .private_key(alloc::vec![leaf], Arc::new(DeviceKey { key }))
-            .build();
+            .build()
+            .unwrap();
         let client_cfg = Config::builder()
             .rng(alloc::sync::Arc::new(crate::rng::OsRng))
             .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
             .verify_certificates(false)
             .server_name("ext.example")
-            .build();
+            .build()
+            .unwrap();
 
         let mut server = Connection::server(&server_cfg).unwrap();
         let mut client = Connection::client(&client_cfg).unwrap();

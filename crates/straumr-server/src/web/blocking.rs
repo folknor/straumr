@@ -30,8 +30,8 @@
 //!     let mut server = Server::new(app)
 //!         .tcp(TcpListener::bind("127.0.0.1:8080")?)
 //!         .tcp(TcpListener::bind("[::1]:8080")?);
-//!     server.max_connections = 128;
-//!     server.drain_timeout = Duration::from_secs(5);
+//!     server.admission.max_connections = 128;
+//!     server.admission.drain_timeout = Duration::from_secs(5);
 //!     let stop = server.shutdown_handle();
 //!     std::thread::spawn(move || {
 //!         let _ = io::stdin().read_line(&mut String::new());
@@ -80,9 +80,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How long a blocked read may go without looking at its cancellation.
-const SLICE: Duration = Duration::from_millis(100);
-
 struct Place {
     source: endpoint::Source,
     #[cfg(feature = "tls")]
@@ -103,17 +100,12 @@ impl Place {
 pub struct Server {
     pub app: Arc<App>,
     pub config: Config,
-    /// Concurrent connections including handshakes and upgrades, whether
-    /// they have a thread or wait on the poller. The default is 256. Zero rejects new connections.
-    pub max_connections: usize,
-    /// Additional accepted sockets waiting for a slot. Further arrivals are
-    /// closed immediately.
-    pub max_pending: usize,
-    /// Maximum time waiting for a slot. While anyone waits, idle keep-alive
-    /// peers yield theirs, the longest idle first.
-    pub admission_timeout: Duration,
-    pub handshake_timeout: Duration,
-    pub drain_timeout: Duration,
+    pub tcp: crate::TcpOptions,
+    pub admission: crate::Admission,
+    /// How long an idle worker remains available for reuse.
+    pub worker_idle_timeout: Duration,
+    /// Delay before retrying poll failures or deferred worker dispatch.
+    pub poll_retry: Duration,
     places: Vec<Place>,
     #[cfg(unix)]
     files: Vec<super::local::SocketFile>,
@@ -125,11 +117,10 @@ impl Server {
         Self {
             app: Arc::new(app),
             config: Config::default(),
-            max_connections: 256,
-            max_pending: crate::clock::DEFAULT_MAX_PENDING,
-            admission_timeout: crate::clock::DEFAULT_ADMISSION_TIMEOUT,
-            handshake_timeout: crate::clock::DEFAULT_HANDSHAKE_TIMEOUT,
-            drain_timeout: crate::clock::DEFAULT_DRAIN_TIMEOUT,
+            tcp: crate::TcpOptions::default(),
+            admission: crate::Admission::default(),
+            worker_idle_timeout: Duration::from_secs(10),
+            poll_retry: crate::clock::ACCEPT_RETRY,
             places: Vec::new(),
             #[cfg(unix)]
             files: Vec::new(),
@@ -167,8 +158,9 @@ impl Server {
         self
     }
 
-    /// Bind a Unix socket in a directory that only the operator can write to,
-    /// and remove it when the server ends. A socket file no listener serves
+    /// Bind a Unix socket in an operator-controlled path and remove it on
+    /// shutdown. The parent must be owned by the server user or root and
+    /// permit writes only by its owner. A socket file no listener serves
     /// (left by a crash) is replaced; a live listener's path is `AddrInUse`,
     /// and any other file is `AlreadyExists` and left alone. A path that
     /// somebody has replaced since binding is not removed at the end.
@@ -204,7 +196,11 @@ impl Server {
         #[cfg(unix)]
         let _files = self.files;
         self.events.stop.initialize_clock(self.config.clock);
-        let (poller, watcher) = Poller::start(self.config.clock)?;
+        if self.config.read_slice.is_zero() || self.poll_retry.is_zero() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let (poller, watcher) =
+            Poller::start(self.config.clock, self.worker_idle_timeout, self.poll_retry)?;
         let told = Arc::downgrade(&poller);
         self.events.stop.on_stop(move || {
             if let Some(poller) = told.upgrade() {
@@ -216,8 +212,8 @@ impl Server {
             app: self.app,
             config: self.config,
             #[cfg(feature = "tls")]
-            handshake: self.handshake_timeout,
-            drain: self.drain_timeout,
+            handshake: self.admission.handshake_timeout,
+            drain: self.admission.drain_timeout,
             stop: StopToken::new(self.events.stop.clone()),
             #[cfg(feature = "tls")]
             acceptors: self.places.iter().map(|p| p.tls.clone()).collect(),
@@ -232,11 +228,9 @@ impl Server {
         let result = Listen {
             sources: bound.collect(),
             events: self.events,
-            max_connections: self.max_connections,
-            max_pending: self.max_pending,
-            admission_timeout: self.admission_timeout,
-            accept_retry: crate::clock::ACCEPT_RETRY,
-            drain_timeout: self.drain_timeout,
+            tcp: self.tcp,
+            write_timeout: self.config.write_timeout,
+            admission: self.admission,
         }
         .serve(move |slot, origin| worker.start(slot, origin));
         poller.finish();
@@ -285,10 +279,10 @@ impl Worker {
     }
 
     async fn run(&self, slot: &Arc<Slot>, origin: Origin, cell: &ParkCell) -> io::Result<()> {
-        let link = Link::plain(slot, &self.config, self.drain);
+        let link = Link::plain(slot, &self.config, self.drain, origin.start);
         #[cfg(feature = "tls")]
         let link = match &self.acceptors[origin.source] {
-            Some(acceptor) => link.secure(acceptor, origin.start, self.handshake)?,
+            Some(acceptor) => link.secure(acceptor, self.handshake)?,
             None => link,
         };
         let info = ContextInfo {
@@ -309,6 +303,7 @@ impl Worker {
             link: Some(link),
             head: true,
             cell,
+            idle_buffer_timeout: self.config.idle_buffer_timeout,
         };
         let done = drive(&mut wire, &self.app, self.config, info.clone(), true).await?;
         let Some((leftover, upgrade)) = done else {
@@ -320,6 +315,7 @@ impl Worker {
             read: crate::clock::MAX_OS_TIMEOUT,
             write: self.config.write_timeout,
             told: false,
+            read_slice: self.config.read_slice.min(crate::clock::MAX_OS_TIMEOUT),
             waits: true,
         };
         let up = |stream: Stream| Upgraded {
@@ -541,8 +537,16 @@ impl Exec {
                 }
                 return;
             }
-            while !signal.woken.swap(false, Ordering::AcqRel) {
-                thread::park();
+            if !signal.woken.swap(false, Ordering::AcqRel) {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::ServerExecutorFallback {
+                    id: self.key,
+                });
+                loop {
+                    thread::park();
+                    if signal.woken.swap(false, Ordering::AcqRel) {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -554,6 +558,7 @@ struct Direct<'a> {
     link: Option<Link>,
     head: bool,
     cell: &'a ParkCell,
+    idle_buffer_timeout: Duration,
 }
 impl Direct<'_> {
     fn link(&mut self) -> &mut Link {
@@ -577,25 +582,25 @@ impl Wire for Direct<'_> {
         d: Deadline,
         shrink: &mut (dyn FnMut() + Send),
     ) -> io::Result<usize> {
-        let mut shrink_at = Some(self.link().now() + super::drive::IDLE_SHRINK);
+        let mut shrink_at = self.link().now().checked_add(self.idle_buffer_timeout);
         loop {
             let result = self.link().try_read(b);
             if self.head && self.slot().woken() {
                 return Ok(0);
             }
+            let now = self.link().now();
+            d.left(now)?;
             if let Some(n) = result? {
                 return Ok(n);
             }
-            let now = self.link().now();
             if shrink_at.is_some_and(|at| now >= at) {
                 shrink();
                 shrink_at = None;
             }
-            d.left(now)?;
-            let deadline = match (d.end(), shrink_at) {
-                (Some(end), Some(at)) => Some(end.min(at)),
-                (end, at) => end.or(at),
-            };
+            let deadline = [d.end(), shrink_at, self.link().connection_end()]
+                .into_iter()
+                .flatten()
+                .min();
             let ask = Ask {
                 socket: self.slot().socket().clone(),
                 deadline,
@@ -611,7 +616,13 @@ impl Wire for Direct<'_> {
     async fn close(&mut self, unread: bool) -> io::Result<()> {
         self.link().close(unread)
     }
-    async fn source(&mut self, r: &mut Source, b: &mut [u8]) -> io::Result<usize> {
+    async fn source(
+        &mut self,
+        r: &mut Source,
+        b: &mut [u8],
+        workers: &Arc<super::sync::Workers>,
+        info: &ContextInfo,
+    ) -> io::Result<usize> {
         if let Source::Blocking(reader) = r {
             loop {
                 match reader.read(b) {
@@ -620,7 +631,7 @@ impl Wire for Direct<'_> {
                 }
             }
         }
-        futures_lite::AsyncReadExt::read(r.reader(), b).await
+        futures_lite::AsyncReadExt::read(r.reader(workers, info), b).await
     }
     async fn exchange(
         &mut self,
@@ -640,6 +651,7 @@ impl Wire for Direct<'_> {
             conn: std::mem::take(c),
             meter: Meter::new(&cfg, head.expects_continue()),
             write: cfg.write_timeout,
+            read_slice: cfg.read_slice,
             failure: std::sync::Arc::<_>::clone(&req.body.failure),
             rest: Vec::new(),
             at: 0,
@@ -689,6 +701,7 @@ struct Upload {
     conn: ServerConn,
     meter: Meter,
     write: Duration,
+    read_slice: Duration,
     failure: Arc<AtomicU16>,
     /// What the last read had no room for.
     rest: Vec<u8>,
@@ -775,10 +788,10 @@ impl Upload {
             if buf.is_empty() {
                 break Err(io::Error::other("parser input full"));
             }
-            match self
-                .link
-                .read(buf, Deadline::new(self.link.now(), left.min(SLICE)))
-            {
+            match self.link.read(
+                buf,
+                Deadline::new(self.link.now(), left.min(self.read_slice)),
+            ) {
                 Err(e) if e.kind() == ErrorKind::TimedOut => {}
                 result => break result,
             }
@@ -848,6 +861,7 @@ pub struct Stream {
     read: Duration,
     write: Duration,
     told: bool,
+    read_slice: Duration,
     /// False in a parked session, whose reads never wait.
     waits: bool,
 }
@@ -895,7 +909,7 @@ impl Read for Stream {
                 self.told = true;
                 return Err(ErrorKind::TimedOut.into());
             }
-            let slice = end.left(self.link.now())?.min(drain).min(SLICE);
+            let slice = end.left(self.link.now())?.min(drain).min(self.read_slice);
             self.link.stream.read_timeout(slice)?;
             match self.link.stream.read(buf) {
                 Err(e)

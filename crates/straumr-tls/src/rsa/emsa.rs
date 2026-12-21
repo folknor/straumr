@@ -98,25 +98,28 @@ pub(crate) trait RawPrivate {
     /// Modulus bit length.
     fn modulus_bits(&self) -> usize;
     /// `c^d mod n` computed in place, with the same buffer contract as
-    /// [`RawPublic::raw_public_in_place`].
-    fn raw_private_in_place(&self, buf: &mut [u8]);
+    /// [`RawPublic::raw_public_in_place`]. `salt` is this operation's
+    /// blinding salt (see `rsa::blinding`).
+    fn raw_private_in_place(&self, buf: &mut [u8], salt: &[u8; 16]);
 }
 
 // --------------------------------------------------------------------------
 // PKCS#1 v1.5
 // --------------------------------------------------------------------------
 
-/// Signs into `out`, which must be exactly `key_size()` octets.
+/// Signs into `out`, which must be exactly `key_size()` octets, blinding
+/// the private operation with `salt`.
 pub(crate) fn sign_pkcs1v15<D: Pkcs1Digest, K: RawPrivate>(
     key: &K,
     msg: &[u8],
+    salt: &[u8; 16],
     out: &mut [u8],
 ) -> Result<(), Error> {
     if out.len() != key.key_size() {
         return Err(Error::InvalidLength);
     }
     encode_pkcs1v15::<D>(msg, out)?;
-    key.raw_private_in_place(out);
+    key.raw_private_in_place(out, salt);
     Ok(())
 }
 
@@ -355,7 +358,11 @@ fn sign_pss_scheme<S: PssHasher, K: RawPrivate, R: RngCore>(
     // < 0x80, em_len == k - 1 and the leading octet stays zero.
     out.fill(0);
     emsa_pss_encode::<S, R>(msg, em_bits, salt_len, rng, &mut out[k - em_len..])?;
-    key.raw_private_in_place(out);
+    // The blinding salt comes from the same source, after the PSS salt, so
+    // a seeded source still yields the same signature as before.
+    let mut blind = super::blinding::salt_from(rng).map_err(Error::Entropy)?;
+    key.raw_private_in_place(out, &blind);
+    crate::zeroize::Zeroize::zeroize(&mut blind);
     Ok(())
 }
 
@@ -668,6 +675,7 @@ mod tests {
             widen(key.exponent()),
             widen(key.private_exponent()),
         )
+        .expect("the test modulus is odd")
     }
 
     /// Re-serializes `s + n` to exactly `k` big-endian octets. Asserts the sum

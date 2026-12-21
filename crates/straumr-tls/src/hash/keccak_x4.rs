@@ -417,12 +417,7 @@ mod tests {
     /// for both supported round counts, over random states.
     #[test]
     fn keccak_p_x4_matches_scalar() {
-        std::eprintln!(
-            "keccak_mb: avx2={} avx512={}",
-            if supported() { "RUNNING" } else { "SKIPPED" },
-            if supported8() { "RUNNING" } else { "SKIPPED" },
-        );
-        if !supported() {
+        if !crate::cpu::report_kernel("keccak", &"avx2 4-way kernel vs scalar", supported()) {
             return;
         }
         let mut seed = 0x1234_5678_9abc_def0u64;
@@ -529,11 +524,7 @@ mod tests_x8 {
     /// both supported round counts, over random states.
     #[test]
     fn keccak_p_x8_matches_scalar() {
-        std::eprintln!(
-            "keccak_p_x8: avx512={}",
-            if supported8() { "RUNNING" } else { "SKIPPED" },
-        );
-        if !supported8() {
+        if !crate::cpu::report_kernel("keccak", &"avx512 8-way kernel vs scalar", supported8()) {
             return;
         }
         let mut seed = 0x0f1e_2d3c_4b5a_6978u64;

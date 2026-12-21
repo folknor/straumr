@@ -38,11 +38,12 @@ impl TlsPolicy {
     /// Trust exactly these roots.
     pub fn with_roots(roots: RootCertStore) -> Self {
         Self::custom(move |name, offer| {
-            Ok(Config::builder()
+            Config::builder()
                 .roots(roots.clone())
                 .server_name(name)
                 .alpn(alpn(offer))
-                .build())
+                .build()
+                .map_err(unusable)
         })
     }
     /// Trust what this machine trusts: Windows itself decides on Windows, the
@@ -52,22 +53,24 @@ impl TlsPolicy {
     #[cfg(feature = "system-trust")]
     pub fn with_system_trust(trust: straumr_tls::SystemTrust) -> Self {
         Self::custom(move |name, offer| {
-            Ok(Config::builder()
+            Config::builder()
                 .system_trust(&trust)
                 .server_name(name)
                 .alpn(alpn(offer))
-                .build())
+                .build()
+                .map_err(unusable)
         })
     }
     /// Accept any certificate, which lets anyone on the path read and change
     /// the traffic.
     pub fn dangerously_accept_invalid_certificates() -> Self {
         Self::custom(|name, offer| {
-            Ok(Config::builder()
+            Config::builder()
                 .server_name(name)
                 .alpn(alpn(offer))
                 .dangerously_accept_invalid_certificates()
-                .build())
+                .build()
+                .map_err(unusable)
         })
     }
     /// Build the configuration for a server name and the ALPN protocols to
@@ -112,6 +115,8 @@ impl TlsPolicy {
     ///
     /// [`connect`]: Self::connect
     pub async fn client(&self, name: &str, offer: &[&[u8]]) -> io::Result<Connection> {
+        // Only certificate matching strips the DNS root label. URL origins
+        // and explicit address pins keep their original host identities.
         let name = name.strip_suffix('.').unwrap_or(name);
         let config = self.config(name, offer).await?;
         Connection::client(&config).map_err(invalid)
@@ -137,14 +142,14 @@ impl TlsPolicy {
         Ok(stream)
     }
     async fn config(&self, name: &str, offer: &[&[u8]]) -> io::Result<Config> {
-        let mut config = if let Some(make) = &self.make {
+        let config = if let Some(make) = &self.make {
             make(name, offer)?
         } else {
             let mut cache = self.configured.lock().await;
             let roots = if let Some(roots) = cache.as_ref() {
                 roots
             } else {
-                let roots = blocking::unblock(RootCertStore::configured)
+                let roots = crate::offload::run(RootCertStore::configured)
                     .await
                     .map_err(Arc::new);
                 cache.insert(roots)
@@ -157,17 +162,22 @@ impl TlsPolicy {
                 .server_name(name)
                 .alpn(alpn(offer))
                 .build()
+                .map_err(unusable)?
         };
+        if self.ems.is_none() && self.entropy.is_none() && self.clock.is_none() {
+            return Ok(config);
+        }
+        let mut builder = config.to_builder();
         if let Some(required) = self.ems {
-            config.require_extended_master_secret = required;
+            builder = builder.require_extended_master_secret(required);
         }
         if let Some(entropy) = &self.entropy {
-            config.rng = Some(Arc::clone(entropy));
+            builder = builder.rng(Arc::clone(entropy));
         }
         if let Some(clock) = &self.clock {
-            config.clock = Arc::clone(clock);
+            builder = builder.clock(Arc::clone(clock));
         }
-        Ok(config)
+        builder.build().map_err(unusable)
     }
 }
 fn report_failure(error: &io::Error) {
@@ -175,6 +185,10 @@ fn report_failure(error: &io::Error) {
         certificate: is_certificate_error(error),
         kind: error.kind(),
     });
+}
+
+fn unusable(e: straumr_tls::tls::ConfigError) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, e)
 }
 
 fn invalid(e: straumr_tls::tls::Error) -> io::Error {
@@ -186,7 +200,7 @@ pub fn is_certificate_error(e: &io::Error) -> bool {
         .is_some_and(straumr_tls::tls::Error::is_certificate_error)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "blocking"))]
 mod tests {
     use super::*;
     use std::{
@@ -236,7 +250,8 @@ mod tests {
         let server = Config::builder()
             .os_rng()
             .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key))
-            .build();
+            .build()
+            .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let peer = thread::spawn(move || {
@@ -268,11 +283,12 @@ mod tests {
             let slow = Arc::new(Slow { asked, verdict });
             // Built with `custom`: the verifier alone says it blocks.
             let policy = TlsPolicy::custom(move |name, _| {
-                Ok(Config::builder()
+                Config::builder()
                     .os_rng()
                     .server_name(name)
                     .platform_verifier(std::sync::Arc::<Slow>::clone(&slow))
-                    .build())
+                    .build()
+                    .map_err(unusable)
             });
             let (client, server) = connect(&policy, async move {
                 // Only runs while the handshake is waiting.
@@ -302,15 +318,16 @@ mod tests {
     #[test]
     fn extended_master_secret_switch_reaches_every_config() {
         let lax = |b: bool| {
-            Ok(Config::builder()
+            Config::builder()
                 .os_rng()
                 .require_extended_master_secret(b)
-                .build())
+                .build()
+                .map_err(unusable)
         };
         let ems = |policy: &TlsPolicy| {
             futures_lite::future::block_on(policy.config("example.com", &[]))
                 .unwrap()
-                .require_extended_master_secret
+                .requires_extended_master_secret()
         };
         let roots = || TlsPolicy::with_roots(RootCertStore::new());
         assert!(ems(&roots()));

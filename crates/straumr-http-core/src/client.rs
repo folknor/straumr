@@ -759,7 +759,7 @@ impl ClientConn {
     /// ```
     /// use straumr_http_core::{ClientConn, Limits, Request};
     ///
-    /// let mut conn = ClientConn::with_limits(Limits::new().with_pipeline_depth(4));
+    /// let mut conn = ClientConn::with_limits(Limits::new().try_with_pipeline_depth(4).unwrap());
     /// let get = |p: &str| Request::get(p).header("host", "a");
     /// let mut out = Vec::new();
     /// conn.send_request(&get("/1"), &mut out)?;

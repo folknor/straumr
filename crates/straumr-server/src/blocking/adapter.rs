@@ -20,6 +20,7 @@ fn transport(web: &WebConfig) -> Config {
     Config {
         clock: web.clock,
         wall_time: web.wall_time,
+        connection_timeout: web.connection_timeout,
         write_timeout: web.write_timeout,
         linger_timeout: web.linger_timeout,
         linger_bytes: web.linger_bytes,
@@ -27,21 +28,28 @@ fn transport(web: &WebConfig) -> Config {
     }
 }
 
-pub(crate) struct Socket<S>(pub S, pub WebConfig);
+pub(crate) struct Socket<S> {
+    pub stream: S,
+    driver: Driver<'static>,
+}
 impl<S> Socket<S> {
-    fn driver(cfg: &WebConfig) -> Driver<'_> {
-        Driver::new(transport(cfg), (cfg.clock)(), None, &cfg.clock)
+    pub fn new(stream: S, cfg: &WebConfig) -> Self {
+        Self {
+            stream,
+            driver: Driver::new(transport(cfg), (cfg.clock)(), None, None),
+        }
     }
 }
 impl<S: Stream> Wire for Socket<S> {
     async fn read(&mut self, b: &mut [u8], d: Deadline) -> io::Result<usize> {
-        Self::driver(&self.1).attempt(&mut self.0, d, true, |s| s.read(b))
+        self.driver
+            .attempt(&mut self.stream, d, true, |s| s.read(b))
     }
     async fn write(&mut self, b: &[u8], d: Deadline) -> io::Result<()> {
-        Self::driver(&self.1).output(&mut self.0, d, &[b])
+        self.driver.output(&mut self.stream, d, &[b])
     }
     async fn close(&mut self, unread: bool) -> io::Result<()> {
-        Self::driver(&self.1).close(&mut self.0, unread)
+        self.driver.close(&mut self.stream, unread)
     }
 }
 
@@ -96,7 +104,7 @@ impl Stream for Transport {
 pub(crate) struct Link {
     pub stream: Transport,
     pub slot: Arc<Slot>,
-    config: Config,
+    driver: Driver<'static>,
 }
 /// The driver's cancellation is `Interrupted`, which `std` retries for ever.
 fn cancelled(error: io::Error) -> io::Error {
@@ -107,71 +115,78 @@ fn cancelled(error: io::Error) -> io::Error {
 }
 impl Link {
     pub(crate) fn now(&self) -> Instant {
-        (self.config.clock)()
+        self.driver.now()
     }
 
-    pub fn plain(slot: &Arc<Slot>, web: &WebConfig, drain_timeout: Duration) -> Self {
+    pub fn plain(
+        slot: &Arc<Slot>,
+        web: &WebConfig,
+        drain_timeout: Duration,
+        start: Instant,
+    ) -> Self {
+        let config = Config {
+            admission: crate::Admission {
+                drain_timeout,
+                ..crate::Admission::default()
+            },
+            ..transport(web)
+        };
         Self {
             stream: Transport::Plain(slot.socket().clone()),
             slot: std::sync::Arc::<_>::clone(slot),
-            config: Config {
-                drain_timeout,
-                ..transport(web)
-            },
+            driver: Driver::new(config, start, Some(slot), None),
         }
     }
-    /// Perform the handshake within `budget` from `start`.
+    /// Perform the handshake within `budget` from acceptance.
     #[cfg(feature = "tls")]
-    pub fn secure(
-        mut self,
-        acceptor: &crate::tls::Acceptor,
-        start: Instant,
-        budget: Duration,
-    ) -> io::Result<Self> {
+    pub fn secure(mut self, acceptor: &crate::tls::Acceptor, budget: Duration) -> io::Result<Self> {
         self.slot.phase(Phase::Handshake);
-        self.config.handshake_timeout = budget;
-        let driver = Driver::new(self.config, start, Some(&self.slot), &self.config.clock);
-        let stream = driver.handshake(&self.slot, acceptor)?;
+        self.driver.config.admission.handshake_timeout = budget;
+        let stream = self.driver.handshake(&self.slot, acceptor)?;
         self.stream = Transport::Tls(Box::new(stream));
         Ok(self)
     }
-    fn with<T>(
-        &mut self,
-        op: impl FnOnce(&Driver<'_>, &mut Transport) -> io::Result<T>,
-    ) -> io::Result<T> {
-        let driver = Driver::new(
-            self.config,
-            self.now(),
-            Some(&self.slot),
-            &self.config.clock,
-        );
-        op(&driver, &mut self.stream).map_err(cancelled)
-    }
     pub fn read(&mut self, buf: &mut [u8], d: Deadline) -> io::Result<usize> {
-        self.with(|driver, stream| driver.attempt(stream, d, true, |s| s.read(buf)))
+        self.driver
+            .attempt(&mut self.stream, d, true, |s| s.read(buf))
+            .map_err(cancelled)
     }
     /// Read what has arrived without waiting. `None` if nothing has.
     pub fn try_read(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        let remaining = self.remaining()?;
         let result = match &mut self.stream {
             Transport::Plain(socket) => socket.try_read(buf),
             #[cfg(feature = "tls")]
-            Transport::Tls(stream) => stream.try_read(buf),
+            Transport::Tls(stream) => {
+                stream.try_read(buf, remaining.min(self.driver.config.write_timeout))
+            }
         };
+        #[cfg(not(feature = "tls"))]
+        let _ = remaining;
+        self.remaining()?;
         result.map_err(cancelled)
     }
     pub fn write(&mut self, data: &[u8], d: Deadline) -> io::Result<()> {
-        self.with(|driver, stream| driver.output(stream, d, &[data]))
+        self.driver
+            .output(&mut self.stream, d, &[data])
+            .map_err(cancelled)
     }
     pub fn close(&mut self, unread: bool) -> io::Result<()> {
-        let result = self.with(|driver, stream| driver.close(stream, unread));
+        let result = self
+            .driver
+            .close(&mut self.stream, unread)
+            .map_err(cancelled);
         // A stop or an eviction may have shut the socket already.
         if self.slot.woken() {
             return Ok(());
         }
         result
     }
+    pub fn connection_end(&self) -> Option<Instant> {
+        self.driver.total.end()
+    }
     /// Budget left to an upgraded session while the server drains.
-    pub fn remaining(&mut self) -> io::Result<Duration> {
-        self.with(|driver, _| driver.remaining())
+    pub fn remaining(&self) -> io::Result<Duration> {
+        self.driver.remaining().map_err(cancelled)
     }
 }

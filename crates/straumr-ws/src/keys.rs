@@ -21,10 +21,14 @@ use crate::WsError;
 
 pub(crate) type MaskEntropy = dyn Fn(&mut [u8]) -> Result<(), WsError> + Send + Sync;
 
-fn fill(source: Option<&MaskEntropy>, dest: &mut [u8]) -> Result<(), WsError> {
+pub(crate) fn fill_entropy(source: Option<&MaskEntropy>, dest: &mut [u8]) -> Result<(), WsError> {
     match source {
         Some(fill) => fill(dest),
-        None => getrandom::fill(dest).map_err(|_| WsError::RandomUnavailable),
+        None => getrandom::fill(dest)
+            .inspect_err(|_| {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
+            })
+            .map_err(|_| WsError::RandomUnavailable),
     }
 }
 
@@ -66,7 +70,7 @@ impl MaskGen {
     pub(crate) fn from_source(source: Option<Arc<MaskEntropy>>) -> Result<Self, WsError> {
         // budget: fixed: `OS_BATCH`
         let mut pool = std::vec![0u8; OS_BATCH];
-        if let Err(error) = fill(source.as_deref(), &mut pool) {
+        if let Err(error) = fill_entropy(source.as_deref(), &mut pool) {
             pool.fill(0);
             let _wiped = core::hint::black_box(&mut pool);
             return Err(error);
@@ -143,7 +147,7 @@ impl MaskGen {
                         pool.resize(OS_BATCH, 0);
                     }
                     *used = pool.len();
-                    if fill(source.as_deref(), pool).is_err() {
+                    if fill_entropy(source.as_deref(), pool).is_err() {
                         pool.fill(0);
                         return None;
                     }
@@ -174,7 +178,7 @@ fn take4(pool: &[u8], at: usize) -> [u8; 4] {
 #[cfg(test)]
 pub(crate) fn os_seed() -> Option<[u8; 32]> {
     let mut seed = [0u8; 32];
-    getrandom::fill(&mut seed).ok()?;
+    fill_entropy(None, &mut seed).ok()?;
     Some(seed)
 }
 

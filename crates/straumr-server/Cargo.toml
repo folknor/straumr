@@ -10,16 +10,15 @@ repository.workspace = true
 [dev-dependencies]
 straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-test-support.workspace = true
-httparse.workspace = true
-proptest = { workspace = true, features = ["std"] }
 straumr-ws = { workspace = true, features = ["tokio"] }
-straumr-tls = { workspace = true, features = ["client", "server"] }
+straumr-tls = { workspace = true }
 
 [features]
-default = ["public-suffix"]
-public-suffix = ["straumr-tls?/public-suffix"]
-web = ["dep:futures-lite", "dep:async-channel", "dep:blocking", "dep:base64"]
-tokio = ["web", "dep:tokio", "dep:socket2", "dep:tokio-util", "straumr-tls?/tokio"]
+default = []
+# Client authentication checks the certificate path and client purpose.
+# The DNS wildcard policy applies when a TLS client verifies a server name.
+web = ["dep:futures-lite", "dep:async-channel", "dep:base64"]
+tokio = ["dep:tokio", "dep:tokio-util", "straumr-tls?/tokio"]
 tls = ["dep:straumr-tls"]
 json = ["web", "dep:serde", "dep:serde_json"]
 form = ["web", "dep:serde", "dep:serde_urlencoded"]
@@ -31,10 +30,9 @@ stub = []
 [dependencies]
 straumr-diagnostics.workspace = true
 straumr-http-core.workspace = true
-straumr-tls = { workspace = true, features = ["server"], optional = true }
+straumr-tls = { workspace = true, optional = true }
 futures-lite = { workspace = true, optional = true }
 async-channel = { workspace = true, optional = true }
-blocking = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
@@ -42,11 +40,11 @@ serde_urlencoded = { workspace = true, optional = true }
 mzstd = { workspace = true, features = ["std", "compression"], optional = true }
 tokio = { workspace = true, features = ["net", "rt", "time", "sync", "macros", "io-util"], optional = true }
 tokio-util = { workspace = true, features = ["compat"], optional = true }
-socket2 = { workspace = true, features = ["all"], optional = true }
+socket2 = { workspace = true, features = ["all"] }
 rustix = { workspace = true, features = ["event", "net"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["fs"] }
+rustix = { workspace = true, features = ["fs", "process"] }
 
 [[example]]
 name = "blocking_server"

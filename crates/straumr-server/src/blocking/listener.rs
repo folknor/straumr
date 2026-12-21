@@ -63,8 +63,9 @@ struct Entry {
 
 impl Entry {
     fn wake(&self, force: bool) {
-        // Wake a TLS reader but let it send close_notify. Windows does not
-        // promise to wake a read on a half shutdown.
+        // Wake a TLS reader but let it send close_notify. Blocking head
+        // reads also recheck the registry between timed slices. Winsock
+        // uses a full shutdown because half shutdown can fail there.
         let how = if self.tls && !force && !cfg!(windows) {
             Shutdown::Read
         } else {
@@ -74,6 +75,11 @@ impl Entry {
     }
 }
 
+#[cfg(unix)]
+type AcceptWake = std::os::unix::net::UnixDatagram;
+#[cfg(windows)]
+type AcceptWake = TcpStream;
+
 #[derive(Default)]
 struct Shared {
     state: Mutex<Registry>,
@@ -81,8 +87,8 @@ struct Shared {
     changed: Condvar,
     rejected: AtomicU64,
     dropped: AtomicU64,
-    #[cfg(unix)]
-    accept_wake: Mutex<Option<std::os::unix::net::UnixDatagram>>,
+    #[cfg(any(unix, windows))]
+    accept_wake: Mutex<Option<AcceptWake>>,
     /// Told of every stop, outside the registry lock.
     #[cfg(feature = "web")]
     on_stop: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -109,7 +115,7 @@ impl ShutdownHandle {
         let _configured = self.0.clock.get_or_init(|| clock);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn wake_accept(&self) {
         if let Some(socket) = self
             .0
@@ -119,7 +125,13 @@ impl ShutdownHandle {
             .as_ref()
         {
             // A full queue already has a readable wakeup.
+            #[cfg(unix)]
             drop(socket.send(&[0]));
+            #[cfg(windows)]
+            {
+                let mut writer = socket;
+                drop(writer.write(&[0]));
+            }
         }
     }
 
@@ -138,12 +150,14 @@ impl ShutdownHandle {
         self.stop(true);
     }
 
-    fn stop(&self, force: bool) {
+    fn stop(&self, force: bool) -> Instant {
         let mut state = self.lock();
-        if state.forced || (state.stopped.is_some() && !force) {
-            return;
+        if let Some(start) = state.stopped
+            && (state.forced || !force)
+        {
+            return start;
         }
-        state.stopped.get_or_insert_with(|| self.now());
+        let start = *state.stopped.get_or_insert_with(|| self.now());
         state.forced = force;
         for entry in state.active.values() {
             if force || entry.reading_head {
@@ -152,7 +166,7 @@ impl ShutdownHandle {
         }
         self.0.changed.notify_all();
         drop(state);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         self.wake_accept();
         straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStopping { forced: force });
         #[cfg(feature = "web")]
@@ -167,6 +181,7 @@ impl ShutdownHandle {
                 hook();
             }
         }
+        start
     }
 
     /// Run `hook` on every stop, after the sockets have been woken.
@@ -180,7 +195,8 @@ impl ShutdownHandle {
     }
 
     /// Make sure that `wanted` connections between requests are closing.
-    fn evict(&self, wanted: usize) {
+    fn evict(&self, wanted: usize) -> usize {
+        let mut count = 0;
         let mut state = self.lock();
         let leaving = state.active.values().filter(|e| e.evicted).count();
         for _ in leaving..wanted {
@@ -189,11 +205,13 @@ impl ShutdownHandle {
                 .filter(|e| e.idle.is_some())
                 .min_by_key(|entry| entry.idle)
             else {
-                return;
+                break;
             };
             entry.evicted = true;
             entry.wake(false);
+            count += 1;
         }
+        count
     }
 
     pub fn active(&self) -> usize {
@@ -315,7 +333,10 @@ pub(crate) struct Slot {
     peer: Option<SocketAddr>,
     listener: usize,
     events: Events,
-    socket: Option<Endpoint>,
+    socket: Endpoint,
+    // Fields drop in declaration order. Release admission after dropping the
+    // worker's socket reference.
+    _registration: Registration,
     phase: Mutex<Phase>,
 }
 
@@ -325,7 +346,7 @@ impl Slot {
     }
 
     pub fn socket(&self) -> &Endpoint {
-        self.socket.as_ref().expect("registered socket")
+        &self.socket
     }
     #[cfg(feature = "tls")]
     pub fn tcp(&self) -> Option<Arc<TcpStream>> {
@@ -362,7 +383,9 @@ impl Slot {
         if state.stopped.is_some() {
             return false;
         }
-        let entry = state.active.get_mut(&self.id).expect("registered");
+        let Some(entry) = state.active.get_mut(&self.id) else {
+            return false;
+        };
         if entry.evicted {
             return false;
         }
@@ -372,15 +395,22 @@ impl Slot {
     }
 
     /// Between requests a connection can be evicted.
-    #[cfg(feature = "web")]
     pub fn idle(&self, idle: bool) {
         let mut state = self.stop().lock();
-        let entry = state.active.get_mut(&self.id).expect("registered");
-        entry.idle = idle.then(|| self.stop().now());
+        if let Some(entry) = state.active.get_mut(&self.id) {
+            entry.idle = idle.then(|| self.stop().now());
+        }
+    }
+
+    pub fn reading_head(&self) -> bool {
+        self.stop()
+            .lock()
+            .active
+            .get(&self.id)
+            .is_some_and(|entry| entry.reading_head)
     }
 
     /// Whether a stop or an eviction shut the read side of a socket.
-    #[cfg(any(feature = "web", feature = "tls"))]
     pub fn woken(&self) -> bool {
         let state = self.stop().lock();
         state.stopped.is_some() || state.active.get(&self.id).is_some_and(|e| e.evicted)
@@ -406,7 +436,7 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        if thread::panicking() {
+        if std::thread::panicking() {
             self.emit(ListenerEvent::Panicked {
                 id: self.id,
                 peer: self.peer,
@@ -414,11 +444,21 @@ impl Drop for Slot {
                 phase: self.current(),
             });
         }
-        drop(self.socket.take());
-        self.stop().lock().active.remove(&self.id);
-        self.stop().0.changed.notify_all();
-        #[cfg(unix)]
-        self.stop().wake_accept();
+    }
+}
+
+/// A live slot owns its registry entry until all workers drop their references.
+struct Registration {
+    id: u64,
+    stop: ShutdownHandle,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.stop.lock().active.remove(&self.id);
+        self.stop.0.changed.notify_all();
+        #[cfg(any(unix, windows))]
+        self.stop.wake_accept();
     }
 }
 
@@ -474,7 +514,7 @@ impl Server {
     }
 
     /// Serve HTTPS. The handshake takes an admission slot and runs on the
-    /// connection's thread within [`Config::handshake_timeout`]. Keep a clone
+    /// connection's thread within [`crate::Admission::handshake_timeout`]. Keep a clone
     /// of the acceptor to swap its certificate later.
     #[cfg(feature = "tls")]
     #[must_use]
@@ -514,14 +554,12 @@ impl Server {
                 tls: false,
             }],
             events: self.events,
-            max_connections: config.max_connections,
-            max_pending: 0,
-            admission_timeout: Duration::ZERO,
-            accept_retry: config.accept_retry,
-            drain_timeout: config.drain_timeout,
+            tcp: config.tcp,
+            write_timeout: config.write_timeout,
+            admission: config.admission,
         };
         listen.serve(move |slot, origin| {
-            let driver = Driver::new(config, origin.start, Some(slot), &config.clock);
+            let driver = Driver::new(config, origin.start, Some(slot), None);
             #[cfg(feature = "tls")]
             if let Some(acceptor) = &tls {
                 return driver.secure(slot, acceptor, &handler);
@@ -554,23 +592,14 @@ struct Waiting {
     origin: Origin,
 }
 
-#[derive(Clone, Copy, Default)]
-struct Backoff {
-    until: Option<Instant>,
-    reported: bool,
-}
-
 /// The accept loop of both blocking servers. One registry covers all sources,
 /// so they share the admission limit, the IDs and the drain.
 pub(crate) struct Listen {
     pub sources: Vec<Bound>,
     pub events: Events,
-    pub max_connections: usize,
-    /// Accepted peers that may wait for a slot. The others are closed at once.
-    pub max_pending: usize,
-    pub admission_timeout: Duration,
-    pub accept_retry: Duration,
-    pub drain_timeout: Duration,
+    pub tcp: crate::TcpOptions,
+    pub write_timeout: Duration,
+    pub admission: crate::Admission,
 }
 
 impl Listen {
@@ -581,9 +610,9 @@ impl Listen {
     ) -> io::Result<usize> {
         let stop = self.events.stop.clone();
         let _guard = Guard(stop.clone());
-        let drain = self.drain_timeout;
+        let drain = self.admission.drain_timeout;
         let result = self.accept(run);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         drop(
             stop.0
                 .accept_wake
@@ -591,9 +620,8 @@ impl Listen {
                 .unwrap_or_else(PoisonError::into_inner)
                 .take(),
         );
-        stop.shutdown();
+        let start = stop.stop(false);
         drop(self);
-        let start = stop.lock().stopped.expect("stopped");
         let survivors = stop.wait_until(Deadline::new(start, drain), true);
         straumr_diagnostics::report!(straumr_diagnostics::Event::ServerDrained { survivors });
         stop.abort();
@@ -601,17 +629,31 @@ impl Listen {
     }
 
     fn accept(&self, run: impl Fn(&Arc<Slot>, Origin) + Send + Sync + 'static) -> io::Result<()> {
+        let mut waiting = VecDeque::new();
+        let result = self.accept_loop(&Arc::new(run), &mut waiting);
+        for peer in waiting {
+            self.reject(peer.id, peer.origin.peer);
+        }
+        result
+    }
+
+    fn accept_loop(
+        &self,
+        run: &Arc<impl Fn(&Arc<Slot>, Origin) + Send + Sync + 'static>,
+        waiting: &mut VecDeque<Waiting>,
+    ) -> io::Result<()> {
         for bound in &self.sources {
             bound.source.prepare()?;
         }
-        let run = Arc::new(run);
         let stop = &self.events.stop;
         let mut id = 0u64;
-        let mut retries = vec![Backoff::default(); self.sources.len()];
-        let mut waiting = VecDeque::<Waiting>::new();
-        #[cfg(unix)]
+        let mut retries = vec![crate::clock::AcceptBackoff::default(); self.sources.len()];
+        #[cfg(any(unix, windows))]
         let (wake, mut fds) = {
-            let (wake, notify) = std::os::unix::net::UnixDatagram::pair()?;
+            #[cfg(unix)]
+            let (wake, notify) = AcceptWake::pair()?;
+            #[cfg(windows)]
+            let (wake, notify) = crate::clock::wake_pair()?;
             wake.set_nonblocking(true)?;
             notify.set_nonblocking(true)?;
             *stop
@@ -624,36 +666,40 @@ impl Listen {
         while stop.lock().stopped.is_none() {
             // Arrival order is also expiry order.
             while let Some(peer) = waiting.pop_front() {
-                if stop.now().saturating_duration_since(peer.origin.start) >= self.admission_timeout
+                if stop.now().saturating_duration_since(peer.origin.start)
+                    >= self.admission.admission_timeout
                 {
                     self.reject(peer.id, peer.origin.peer);
-                } else if let Some(peer) = self.admit(peer, &run) {
+                } else if let Some(peer) = self.admit(peer, run) {
                     waiting.push_front(peer);
                     break;
                 }
             }
-            stop.evict(waiting.len());
+            let count = stop.evict(waiting.len());
+            if count != 0 {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::ServerIdleEvicted {
+                    count
+                });
+            }
             let mut quiet = true;
             // One peer from each listener in turn, so none starves another.
             for (source, (bound, retry)) in self.sources.iter().zip(&mut retries).enumerate() {
-                if retry.until.is_some_and(|at| stop.now() < at) {
+                if retry.remaining(stop.now()).is_some() {
                     continue;
                 }
                 let (socket, peer) = match bound.source.accept() {
                     Ok(pair) => pair,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                     Err(error) if retryable_accept(&error) => {
-                        if !retry.reported {
+                        if retry.fail(stop.now(), self.admission.accept_retry) {
                             self.events.emit(ListenerEvent::AcceptRetry(error));
                         }
-                        retry.reported = true;
-                        retry.until = stop.now().checked_add(self.accept_retry);
                         continue;
                     }
                     Err(error) => return Err(error),
                 };
                 quiet = false;
-                *retry = Backoff::default();
+                *retry = crate::clock::AcceptBackoff::default();
                 id = id.wrapping_add(1);
                 let origin = Origin {
                     source,
@@ -662,12 +708,12 @@ impl Listen {
                 };
                 let mut next = Some(Waiting { id, socket, origin });
                 if waiting.is_empty() {
-                    next = next.and_then(|peer| self.admit(peer, &run));
+                    next = next.and_then(|peer| self.admit(peer, run));
                 }
                 if let Some(next) = next {
-                    if self.max_connections != 0
-                        && waiting.len() < self.max_pending
-                        && !self.admission_timeout.is_zero()
+                    if self.admission.max_connections != 0
+                        && waiting.len() < self.admission.max_pending
+                        && !self.admission.admission_timeout.is_zero()
                     {
                         waiting.push_back(next);
                     } else {
@@ -676,41 +722,60 @@ impl Listen {
                 }
             }
             if quiet {
-                #[cfg(not(unix))]
-                stop.pause(Duration::from_millis(5));
-                #[cfg(unix)]
+                #[cfg(not(any(unix, windows)))]
+                stop.pause(Duration::from_millis(
+                    self.admission.accept_poll_interval.get(),
+                ));
+                #[cfg(any(unix, windows))]
                 {
-                    use rustix::event::{PollFd, PollFlags, Timespec, poll};
                     let now = stop.now();
                     let wait = waiting.front().map(|peer| {
-                        self.admission_timeout
+                        self.admission
+                            .admission_timeout
                             .saturating_sub(now.saturating_duration_since(peer.origin.start))
                     });
                     let backoff = retries
                         .iter()
-                        .filter_map(|retry| retry.until)
-                        .filter(|at| *at > now)
+                        .filter_map(|retry| retry.remaining(now))
+                        .min();
+                    let timeout = wait
+                        .into_iter()
+                        .chain(backoff)
                         .min()
-                        .map(|at| at.saturating_duration_since(now));
-                    let timeout = wait.into_iter().chain(backoff).min().map(|duration| {
-                        Timespec::try_from(duration.min(crate::clock::MAX_OS_TIMEOUT))
-                            .expect("timeout is capped at a day")
-                    });
+                        .map(|duration| duration.min(crate::clock::MAX_OS_TIMEOUT));
+                    let ready_sources = self
+                        .sources
+                        .iter()
+                        .zip(&retries)
+                        .filter(|(_, retry)| retry.remaining(now).is_none())
+                        .map(|(bound, _)| &bound.source);
                     fds.clear();
+                    use rustix::event::{PollFd, PollFlags, Timespec, poll};
                     fds.push(PollFd::new(&wake, PollFlags::IN));
-                    for (bound, retry) in self.sources.iter().zip(&retries) {
-                        if retry.until.is_none_or(|at| now >= at) {
-                            fds.push(bound.source.poll_fd());
-                        }
-                    }
+                    fds.extend(ready_sources.map(Source::poll_fd));
+                    let timeout = timeout.map(|duration| {
+                        Timespec::try_from(duration).expect("timeout is capped at a day")
+                    });
                     match poll(&mut fds, timeout.as_ref()) {
                         Ok(_) | Err(rustix::io::Errno::INTR) => {}
-                        Err(error) => return Err(error.into()),
+                        Err(error) => {
+                            let error = io::Error::from(error);
+                            straumr_diagnostics::report!(
+                                straumr_diagnostics::Event::ServerPollWaitFailed {
+                                    kind: error.kind(),
+                                }
+                            );
+                            return Err(error);
+                        }
                     }
                     let mut events = [0; 64];
                     // Consume a bounded batch so churn cannot delay accepting.
                     for _ in 0..64 {
-                        if wake.recv(&mut events).is_err() {
+                        #[cfg(unix)]
+                        let event = wake.recv(&mut events);
+                        #[cfg(windows)]
+                        let event = (&wake).read(&mut events);
+                        if !matches!(event, Ok(n) if n > 0) {
                             break;
                         }
                     }
@@ -738,9 +803,11 @@ impl Listen {
         {
             let mut state = self.events.stop.lock();
             if state.stopped.is_some() {
+                drop(state);
+                self.reject(peer.id, peer.origin.peer);
                 return None;
             }
-            if state.active.len() >= self.max_connections {
+            if state.active.len() >= self.admission.max_connections {
                 return Some(peer);
             }
             state.active.insert(
@@ -763,14 +830,18 @@ impl Listen {
             id,
             peer: origin.peer,
             listener: origin.source,
-            socket: Some(socket),
+            socket,
+            _registration: Registration {
+                id,
+                stop: self.events.stop.clone(),
+            },
             events: self.events.clone(),
             phase: Mutex::new(Phase::Setup),
         };
-        if let Err(error) = slot.socket().setup() {
+        if let Err(error) = slot.socket().setup(self.tcp, self.write_timeout) {
             slot.failure(Phase::Setup, error);
             drop(slot);
-            self.events.stop.pause(self.accept_retry);
+            self.events.stop.pause(self.admission.accept_retry);
             return None;
         }
         let peer = origin.peer;
@@ -790,7 +861,7 @@ impl Listen {
                 phase: Phase::Spawn,
                 error,
             });
-            self.events.stop.pause(self.accept_retry);
+            self.events.stop.pause(self.admission.accept_retry);
         }
         None
     }

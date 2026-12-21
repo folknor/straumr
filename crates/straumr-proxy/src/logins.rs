@@ -1,5 +1,5 @@
 //! Keeps a rejected password from being sent again until the account locks.
-use crate::{Credentials, Error, Proxy, Result, Scheme, digest::Session};
+use crate::{Credentials, Error, Proxy, Result, digest::Session, proxy::ProxyAddr};
 use async_lock::{Mutex as Gate, MutexGuardArc};
 use std::{
     sync::{Arc, Mutex, MutexGuard},
@@ -8,9 +8,7 @@ use std::{
 
 #[derive(PartialEq, Eq)]
 struct Key {
-    scheme: Scheme,
-    host: url::Host<String>,
-    port: u16,
+    address: ProxyAddr,
     login: Credentials,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -34,13 +32,9 @@ struct Entry {
 }
 impl Entry {
     fn lock(&self) -> MutexGuard<'_, Login> {
-        self.login
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::util::lock(&self.login)
     }
 }
-const SWEEP_AT: usize = 64;
-const MAX: usize = 1024;
 
 #[derive(Default)]
 pub(crate) struct Logins(Mutex<Vec<(Key, Arc<Entry>)>>);
@@ -50,19 +44,14 @@ impl Logins {
             return Ok(None);
         };
         let key = Key {
-            scheme: proxy.scheme,
-            host: proxy.host.clone(),
-            port: proxy.port,
+            address: proxy.address(),
             login: login.clone(),
         };
-        let mut list = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut list = crate::util::lock(&self.0);
         if let Some((_, entry)) = list.iter().find(|(k, _)| *k == key) {
             return Ok(Some(std::sync::Arc::<_>::clone(entry)));
         }
-        if list.len() >= SWEEP_AT {
+        if list.len() >= crate::tuning::LOGIN_SWEEP {
             // Keep refusals and in-use entries so a full table cannot let
             // another attempt send a rejected password.
             list.retain(|(_, e)| {
@@ -72,7 +61,7 @@ impl Logins {
                     || Arc::strong_count(e) > 1
             });
         }
-        if list.len() >= MAX {
+        if list.len() >= crate::tuning::LOGIN_CAPACITY {
             return Err(Error::LoginCapacity);
         }
         let entry = Arc::new(Entry {
@@ -91,38 +80,30 @@ impl Logins {
         let Some(credentials) = &proxy.credentials else {
             return false;
         };
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::util::lock(&self.0)
             .iter()
-            .find(|(key, _)| {
-                key.scheme == proxy.scheme
-                    && key.host == proxy.host
-                    && key.port == proxy.port
-                    && &key.login == credentials
-            })
+            .find(|(key, _)| key.address.matches(proxy) && &key.login == credentials)
             .is_some_and(|(_, entry)| entry.lock().state == State::Refused)
     }
     /// An attempt that began before this keeps its old entry, so a refusal it
     /// still receives cannot undo the clearing.
     pub fn clear(&self) {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        crate::util::lock(&self.0).clear();
     }
     /// Wait for permission to send the credentials of a proxy. None when it
     /// has no credentials.
     #[cfg(test)]
     async fn admit(&self, proxy: &Proxy) -> Result<Option<Permit>> {
         let clock: Arc<dyn straumr_http::Clock> = Arc::new(straumr_http::SystemClock);
-        self.admit_with_clock(proxy, &clock).await
+        self.admit_with_clock(proxy, &clock, crate::tuning::LOGIN_BACKOFF)
+            .await
     }
 
     pub async fn admit_with_clock(
         &self,
         proxy: &Proxy,
         clock: &Arc<dyn straumr_http::Clock>,
+        max_backoff: Duration,
     ) -> Result<Option<Permit>> {
         let Some(entry) = self.entry(proxy, clock.now())? else {
             return Ok(None);
@@ -137,6 +118,7 @@ impl Logins {
                     Permit {
                         entry: Arc::clone(&entry),
                         clock: Arc::clone(clock),
+                        max_backoff,
                         _gate: gate,
                         pending: false,
                     },
@@ -148,6 +130,8 @@ impl Logins {
             return Ok(Some(permit));
         }
         drop(permit);
+        // The async gate admits one unproven password attempt at a time,
+        // including its backoff. The state mutex is released before waiting.
         let gate = entry.gate.lock_arc().await;
         let (_, not_before, permit) = open(Some(gate))?;
         if let Some(at) = not_before {
@@ -161,6 +145,7 @@ impl Logins {
 /// the password makes the next attempt wait longer.
 pub(crate) struct Permit {
     clock: Arc<dyn straumr_http::Clock>,
+    max_backoff: Duration,
     entry: Arc<Entry>,
     _gate: Option<MutexGuardArc<()>>,
     /// The password was sent and nothing has come back yet.
@@ -195,6 +180,8 @@ impl Permit {
         let mut login = self.entry.lock();
         login.state = State::Refused;
         login.digest = None;
+        drop(login);
+        straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPasswordRefused);
     }
     /// The Digest nonce to answer with before the proxy asks.
     pub fn session(&self) -> Option<Arc<Session>> {
@@ -211,9 +198,15 @@ impl Drop for Permit {
     fn drop(&mut self) {
         if self.pending {
             let mut login = self.entry.lock();
-            login.doubts += 1;
-            let wait = Duration::from_secs(1 << login.doubts.min(6));
+            login.doubts = login.doubts.saturating_add(1);
+            let wait = self
+                .max_backoff
+                .min(Duration::from_secs(1 << login.doubts.min(63)));
             login.not_before = self.clock.now().checked_add(wait);
+            drop(login);
+            if !wait.is_zero() {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPasswordBackoff);
+            }
         }
     }
 }
@@ -221,6 +214,7 @@ impl Drop for Permit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tuning::{LOGIN_CAPACITY, LOGIN_SWEEP};
     use futures_lite::future::{block_on, poll_once};
 
     #[test]
@@ -279,18 +273,24 @@ mod tests {
         let logins = Logins::default();
         let proxy = |i| Proxy::parse(&format!("http://u:p{i}@p:1")).unwrap();
         block_on(async {
-            for i in 0..MAX {
+            for i in 0..LOGIN_CAPACITY {
                 logins.admit(&proxy(i)).await.unwrap().unwrap().refused();
             }
-            for i in MAX..2 * MAX {
+            for i in LOGIN_CAPACITY..2 * LOGIN_CAPACITY {
                 assert!(matches!(
                     logins.admit(&proxy(i)).await,
                     Err(Error::LoginCapacity)
                 ));
             }
-            assert!((0..MAX).all(|i| logins.refused(&proxy(i))));
+            assert!((0..LOGIN_CAPACITY).all(|i| logins.refused(&proxy(i))));
             logins.clear();
-            assert!(logins.admit(&proxy(MAX)).await.unwrap().is_some());
+            assert!(
+                logins
+                    .admit(&proxy(LOGIN_CAPACITY))
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
         });
     }
 
@@ -300,13 +300,13 @@ mod tests {
         let proxy = |i| Proxy::parse(&format!("http://u:p{i}@p:1")).unwrap();
         block_on(async {
             let held = logins.admit(&proxy(1000)).await.unwrap().unwrap();
-            for i in 0..2 * SWEEP_AT {
+            for i in 0..2 * LOGIN_SWEEP {
                 logins.admit(&proxy(i)).await.unwrap().unwrap().refused();
             }
-            for i in 1..2 * SWEEP_AT {
+            for i in 1..2 * LOGIN_SWEEP {
                 logins.admit(&proxy(i + 2000)).await.unwrap();
             }
-            assert!((0..2 * SWEEP_AT).all(|i| logins.refused(&proxy(i))));
+            assert!((0..2 * LOGIN_SWEEP).all(|i| logins.refused(&proxy(i))));
             let same = proxy(1000);
             let mut again = Box::pin(logins.admit(&same));
             assert!(poll_once(&mut again).await.is_none());

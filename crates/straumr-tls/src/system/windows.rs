@@ -57,25 +57,38 @@ impl Verifier {
 
 impl CertificateVerifier for Verifier {
     fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
-        let name = peer
-            .server_name
-            .filter(|_| peer.peer_is_server)
-            .ok_or(FAILED)?;
-        check(peer.chain, name, peer.ocsp_response, &self.0)
+        let Some(name) = peer.server_name.filter(|_| peer.peer_is_server) else {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::TlsPlatformNameMissing);
+            return Err(FAILED);
+        };
+        check(
+            peer.chain,
+            name,
+            peer.ocsp_response,
+            peer.verification_time,
+            &self.0,
+        )
     }
     fn blocks(&self) -> bool {
         true
     }
 }
 
-/// Ask Windows about a chain, leaf first, for a server of this name.
+/// Ask Windows about a chain, leaf first, for a server of this name, valid
+/// at `time`.
 pub(super) fn check(
     chain: &[Vec<u8>],
     name: &str,
     staple: Option<&[u8]>,
+    time: Option<&crate::x509::Time>,
     extras: &[Extra],
 ) -> Result<(), AlertDescription> {
     decide::check_size(chain)?;
+    let (low, high) = decide::filetime(time)?;
+    let at = windows_sys::Win32::Foundation::FILETIME {
+        dwLowDateTime: low,
+        dwHighDateTime: high,
+    };
     let mut name = decide::wide(name)?;
     let store = Store::new()?;
     let leaf = store
@@ -92,7 +105,7 @@ pub(super) fn check(
     if let Some(staple) = staple {
         leaf.staple(staple)?;
     }
-    let path = Path::build(&store, &leaf)?;
+    let path = Path::build(&store, &leaf, &at)?;
     let report = path.report(path.policy(&mut name, 0)?)?;
     let verdict = decide::verdict(&report, extras, || {
         path.policy(&mut name, CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG)
@@ -204,7 +217,11 @@ impl Drop for Cert {
 struct Path(NonNull<CERT_CHAIN_CONTEXT>);
 
 impl Path {
-    fn build(store: &Store, leaf: &Cert) -> Result<Self, AlertDescription> {
+    fn build(
+        store: &Store,
+        leaf: &Cert,
+        at: &windows_sys::Win32::Foundation::FILETIME,
+    ) -> Result<Self, AlertDescription> {
         let mut usages = [szOID_PKIX_KP_SERVER_AUTH.cast_mut()];
         let para = CERT_CHAIN_PARA {
             cbSize: size_u32::<CERT_CHAIN_PARA>(),
@@ -220,13 +237,13 @@ impl Path {
         };
         let mut path = ptr::null_mut();
         // SAFETY: the certificate and the store are open. `para` and the array
-        // it points to are initialised and outlive the call. Null stands for
-        // the default engine, the current time and the reserved argument.
+        // it points to are initialised and outlive the call, as does `at`.
+        // Null stands for the default engine and the reserved argument.
         let ok = unsafe {
             CertGetCertificateChain(
                 ptr::null_mut(),
                 leaf.0.as_ptr(),
-                ptr::null(),
+                at,
                 store.0.as_ptr(),
                 &para,
                 CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT

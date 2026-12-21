@@ -70,16 +70,7 @@ pub(crate) fn modes_wire(modes: &[PskKeyExchangeMode]) -> Vec<u8> {
     out
 }
 
-/// Shortest secret [`ExternalPsk::new`] accepts, in bytes: RFC 9257 §6 asks
-/// for at least 128 bits of entropy, which fewer than 16 bytes cannot hold.
-pub(crate) const MIN_EXTERNAL_PSK_LEN: usize = 16;
-/// Longest secret [`ExternalPsk::new`] accepts, in bytes.
-pub(crate) const MAX_EXTERNAL_PSK_LEN: usize = 512;
-/// Longest identity [`ExternalPsk::new`] accepts, in bytes. The wire field
-/// is `opaque identity<1..2^16-1>` (RFC 8446 §4.2.11); an identity is a
-/// label, not a payload, and every offered identity rides in the
-/// ClientHello.
-pub(crate) const MAX_EXTERNAL_PSK_IDENTITY_LEN: usize = 1024;
+use super::limits::{MAX_EXTERNAL_PSK_IDENTITY_LEN, MAX_EXTERNAL_PSK_LEN, MIN_EXTERNAL_PSK_LEN};
 
 /// A pre-shared key provisioned out of band (RFC 8446 §4.2.11, RFC 9257):
 /// an identity both peers know the key by, the key itself, and the hash
@@ -117,7 +108,7 @@ pub(crate) const MAX_EXTERNAL_PSK_IDENTITY_LEN: usize = 1024;
 /// let psk = ExternalPsk::new(b"device-17".to_vec(), vec![0x5au8; 32]).unwrap();
 /// assert_eq!(psk.identity(), b"device-17");
 /// assert_eq!(psk.hash(), HashAlg::Sha256);
-/// let cfg = Config::builder().external_psk(psk).build();
+/// let cfg = Config::builder().external_psk(psk).build().unwrap();
 /// assert_eq!(cfg.external_psks.len(), 1);
 /// // Too short to hold 128 bits of entropy (RFC 9257 §6):
 /// assert!(ExternalPsk::new(b"device-17".to_vec(), b"hunter2".to_vec()).is_err());

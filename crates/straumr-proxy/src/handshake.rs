@@ -336,11 +336,14 @@ impl Handshake {
 
     fn head(&mut self, head: &[u8]) -> Result<()> {
         let limits = HttpLimits::new()
-            .with_max_start_line(self.limits.head)
-            .with_max_header_bytes(self.limits.head)
-            .with_max_field_line(self.limits.head)
-            .with_max_headers(self.limits.head)
-            .with_max_head_bytes(self.limits.head)
+            .try_with_max_start_line(self.limits.head)
+            .map_err(|_| Error::Invalid("proxy head limit"))?
+            .try_with_max_header_bytes(self.limits.head)
+            .map_err(|_| Error::Invalid("proxy head limit"))?
+            .try_with_max_field_line(self.limits.head)
+            .map_err(|_| Error::Invalid("proxy head limit"))?
+            .try_with_max_headers(self.limits.head.min(65_536))
+            .map_err(|_| Error::Invalid("proxy head limit"))?
             .with_max_body(self.limits.total as u64);
         let mut slots = vec![FieldSpan::default(); head.iter().filter(|&&b| b == b'\n').count()];
         let Parsed::Complete { head, .. } =
@@ -411,6 +414,7 @@ impl Handshake {
         self.next = self.request(Some(&authorization));
         let framing = fields.framing();
         if framing == Some(State::Chunked) {
+            // Use the shared HTTP/1 grammar and its chunk-line limit.
             self.chunks = Some(ChunkedDecoder::new(
                 &HttpLimits::new().with_max_body(self.left as u64),
             ));
@@ -445,21 +449,18 @@ impl Handshake {
         let Some((session, stale)) = Session::pick(fields.all("proxy-authenticate")) else {
             return Ok(None);
         };
-        match &self.digest {
-            // A nonce that never let anything through refused the password.
-            Some(last) if !stale && !last.proven() => return Err(Error::AuthenticationRejected),
-            Some(_) if self.renewed => return Err(Error::AuthenticationRejected),
-            Some(_) => self.renewed = true,
-            // Basic went first, to a proxy that takes Basic.
-            None if self.disclosed
-                && fields
-                    .all("proxy-authenticate")
-                    .any(crate::digest::offers_basic) =>
-            {
-                return Err(Error::AuthenticationRejected);
-            }
-            None => {}
+        if crate::auth::password_refused(
+            self.disclosed,
+            self.digest.as_deref(),
+            Some(stale),
+            fields
+                .all("proxy-authenticate")
+                .any(crate::digest::offers_basic),
+        ) || self.renewed
+        {
+            return Err(Error::AuthenticationRejected);
         }
+        self.renewed = self.digest.is_some();
         let login = self
             .proxy
             .credentials
@@ -727,7 +728,7 @@ pub enum Progress {
     Reconnect,
 }
 
-pub(crate) const HANDSHAKE_READ_SIZE: usize = 4096;
+const HANDSHAKE_READ_SIZE: usize = 4096;
 
 pub(crate) fn handshake_io_error(error: io::Error) -> Error {
     match error.kind() {
@@ -736,37 +737,69 @@ pub(crate) fn handshake_io_error(error: io::Error) -> Error {
     }
 }
 
-/// Run a handshake over a stream the caller owns. On `Open` the stream is the
-/// tunnel and nothing of it has been read. Time limits are the stream's.
-pub fn drive(io: &mut (impl Read + Write), handshake: &mut Handshake) -> Result<Progress> {
-    let retry = |e: &io::Error| e.kind() == io::ErrorKind::Interrupted;
+pub(crate) fn poll_drive(
+    handshake: &mut Handshake,
+    flushed: &mut bool,
+    mut write: impl FnMut(&[u8], bool) -> std::task::Poll<Result<usize>>,
+    mut flush: impl FnMut() -> std::task::Poll<io::Result<()>>,
+    mut read: impl FnMut(&mut [u8]) -> std::task::Poll<io::Result<usize>>,
+    mut received: impl FnMut(bool),
+) -> std::task::Poll<Result<Progress>> {
+    use std::task::{Poll, ready};
     let mut buf = [0; HANDSHAKE_READ_SIZE];
-    let mut flushed = true;
     loop {
         match handshake.step() {
-            Step::Open => return Ok(Progress::Open),
-            Step::Reconnect => return Ok(Progress::Reconnect),
-            Step::Send(bytes) => match io.write(bytes) {
-                Ok(0) => return Err(handshake.eof()),
+            Step::Open => return Poll::Ready(Ok(Progress::Open)),
+            Step::Reconnect => return Poll::Ready(Ok(Progress::Reconnect)),
+            Step::Send(bytes) => match ready!(write(bytes, handshake.holds_secret())) {
+                Ok(0) => return Poll::Ready(Err(handshake.eof())),
                 Ok(n) => {
                     handshake.sent(n);
-                    flushed = false;
+                    *flushed = false;
                 }
-                Err(e) if retry(&e) => {}
-                Err(e) => return Err(handshake_io_error(e)),
+                Err(Error::Io(e)) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Poll::Ready(Err(e)),
             },
             Step::Receive(max) => {
-                if !std::mem::replace(&mut flushed, true) {
-                    io.flush().map_err(handshake_io_error)?;
+                if !*flushed {
+                    ready!(flush()).map_err(handshake_io_error)?;
+                    *flushed = true;
                 }
                 let max = max.min(buf.len());
-                match io.read(&mut buf[..max]) {
-                    Ok(0) => return Err(handshake.eof()),
-                    Ok(n) => handshake.received(&buf[..n])?,
-                    Err(e) if retry(&e) => {}
-                    Err(e) => return Err(handshake_io_error(e)),
+                match ready!(read(&mut buf[..max])) {
+                    Ok(0) => return Poll::Ready(Err(handshake.eof())),
+                    Ok(n) => {
+                        let result = handshake.received(&buf[..n]);
+                        // Only a whole reply says anything about the password.
+                        received(match &result {
+                            Ok(()) => !matches!(handshake.step(), Step::Receive(_)),
+                            Err(e) => !matches!(e, Error::Protocol(_)),
+                        });
+                        result?;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Poll::Ready(Err(handshake_io_error(e))),
                 }
             }
         }
+    }
+}
+
+/// Run a handshake over a stream the caller owns. On `Open` the stream is the
+/// tunnel and nothing of it has been read. Time limits are the stream's.
+pub fn drive(io: &mut (impl Read + Write), handshake: &mut Handshake) -> Result<Progress> {
+    use std::{cell::RefCell, task::Poll};
+    let io = RefCell::new(io);
+    let mut flushed = true;
+    match poll_drive(
+        handshake,
+        &mut flushed,
+        |bytes, _| Poll::Ready(io.borrow_mut().write(bytes).map_err(handshake_io_error)),
+        || Poll::Ready(io.borrow_mut().flush()),
+        |buf| Poll::Ready(io.borrow_mut().read(buf)),
+        |_| {},
+    ) {
+        Poll::Ready(result) => result,
+        Poll::Pending => unreachable!("blocking IO always returns Ready"),
     }
 }

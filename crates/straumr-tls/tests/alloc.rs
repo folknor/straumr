@@ -4,7 +4,6 @@
 //! caller's back and forth, so a connection that reuses one buffer each way
 //! seals and opens records without allocating. The counters are per thread,
 //! so allocations made by the harness on other threads are not counted.
-#![cfg(all(feature = "client", feature = "server"))]
 mod support;
 
 use std::{
@@ -71,13 +70,15 @@ fn pair(version: straumr_tls::tls::ProtocolVersion) -> (Connection, Connection) 
     let server = Config::builder()
         .os_rng()
         .identity(vec![cert.to_der().to_vec()], key)
-        .build();
+        .build()
+        .unwrap();
     let client = Config::builder()
         .os_rng()
         .versions(version, version)
         .roots(roots)
         .server_name("localhost")
-        .build();
+        .build()
+        .unwrap();
     let mut c = Connection::client(&client).unwrap();
     let mut s = Connection::server(&server).unwrap();
     while !(c.is_handshake_complete() && s.is_handshake_complete()) {

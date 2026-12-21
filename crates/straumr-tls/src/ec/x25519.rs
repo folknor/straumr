@@ -360,11 +360,13 @@ mod tests {
     fn ifma_ladder_matches_portable() {
         use crate::ec::curve25519::ifma;
         use crate::rng::RngCore;
-        if !ifma::supported() {
-            std::eprintln!("x25519: SKIPPED avx512-ifma ladder (not supported here)");
+        if !crate::cpu::report_kernel(
+            "x25519",
+            &"avx512-ifma ladder vs portable",
+            ifma::supported(),
+        ) {
             return;
         }
-        std::eprintln!("x25519: RUNNING avx512-ifma ladder vs portable");
         let mut us = [[0u8; 32]; 48];
         us[1][0] = 1;
         us[2] = hex32("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");

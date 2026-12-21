@@ -85,6 +85,15 @@ impl fmt::Debug for Credentials {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ProxyAddr(Scheme, Host<String>, u16);
+
+impl ProxyAddr {
+    pub(crate) fn matches(&self, proxy: &Proxy) -> bool {
+        (self.0, &self.1, self.2) == (proxy.scheme, &proxy.host, proxy.port)
+    }
+}
+
 /// Where a proxy is and how to log in to it. Display is `scheme://host:port`
 /// and never holds credentials or header values. Neither does Debug.
 #[derive(Clone, PartialEq, Eq)]
@@ -96,6 +105,10 @@ pub struct Proxy {
     pub(crate) headers: Vec<(http::HeaderName, http::HeaderValue)>,
 }
 impl Proxy {
+    pub(crate) fn address(&self) -> ProxyAddr {
+        ProxyAddr(self.scheme, self.host.clone(), self.port)
+    }
+
     pub fn new(scheme: Scheme, host: &str, port: u16) -> Result<Self> {
         if port == 0 {
             return Err(Error::Invalid("proxy port"));

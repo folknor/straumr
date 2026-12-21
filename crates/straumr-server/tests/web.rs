@@ -387,6 +387,14 @@ fn disk_variants_and_traversal() {
             404
         );
     }
+    let release = Directory::open_release(&root, 42).unwrap();
+    let published = release.serve(&head("Accept-Encoding: br\r\n").view(), "a", "text/plain");
+    assert_eq!(
+        published.response.header_value("etag"),
+        Some(&b"W/\"br-000000000000002a\""[..])
+    );
+    assert!(published.response.header_value("last-modified").is_none());
+
     let serve = |s: &str| dir.serve(&head(s).view(), "a", "text/plain");
     let reply = serve("Accept-Encoding: br, gzip;q=0\r\nRange: bytes=1-2\r\n");
     assert_eq!(reply.response.status(), 206);
@@ -616,4 +624,74 @@ fn blocking_web_handler_panic_reports_connection_identity() {
             ..
         }
     ));
+}
+
+#[test]
+fn blocking_shutdown_counts_the_accepted_peer_waiting_for_admission() {
+    use std::{sync::mpsc, time::Duration};
+    use straumr_server::blocking::ListenerEvent;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (started, ready) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let released = std::sync::Mutex::new(released);
+    let mut app = App::default();
+    app.blocking_route("GET", "/", 0, move |_| {
+        started.send(()).unwrap();
+        released.lock().unwrap().recv().unwrap();
+        Response::new(204)
+    });
+    let (events, received) = mpsc::sync_channel(16);
+    let mut server = blocking::Server::new(app).tcp(listener).with_events(events);
+    server.admission.max_connections = 1;
+    server.admission.max_pending = 1;
+    server.admission.admission_timeout = Duration::from_secs(30);
+    let stop = server.shutdown_handle();
+    let task = std::thread::spawn(move || server.serve().unwrap());
+    let mut active = TcpStream::connect(address).unwrap();
+    active
+        .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+        .unwrap();
+    ready.recv_timeout(Duration::from_secs(3)).unwrap();
+    let _queued = TcpStream::connect(address).unwrap();
+    let _extra = TcpStream::connect(address).unwrap();
+    let rejected = received.recv_timeout(Duration::from_secs(3));
+    stop.shutdown();
+    release.send(()).unwrap();
+    assert_eq!(task.join().unwrap(), 0);
+    assert!(matches!(
+        rejected.unwrap(),
+        ListenerEvent::Rejected {
+            id: 3,
+            total: 1,
+            ..
+        }
+    ));
+    assert_eq!(stop.rejected(), 2);
+    assert!(matches!(
+        received.try_recv().unwrap(),
+        ListenerEvent::Rejected {
+            id: 2,
+            total: 2,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn synchronous_response_sources_share_the_apps_worker_limit() {
+    use futures_lite::AsyncReadExt;
+    use std::io::{self, Cursor};
+
+    let mut app = App::default();
+    app.max_workers(0);
+    app.route("GET", "/path", 0, |_| async {
+        Reply::reader(Response::new(200), Some(1), Cursor::new(b"x"))
+    });
+    block_on(async {
+        let reply = app.call(Request::new(head(""), Vec::new())).await;
+        let error = reply.into_reader().read(&mut [0]).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    });
 }

@@ -156,10 +156,10 @@ fn assert_same_session(before: &Connection, after: &Connection) {
 #[test]
 fn round_trip_every_suite() {
     let (sb, der) = server();
-    let server_cfg = sb.build();
+    let server_cfg = sb.build().unwrap();
     for (version, suites) in [(V13, &TLS13_SUITES), (V12, &TLS12_SUITES)] {
         for &suite in suites {
-            let client_cfg = client(version, suite, &der).build();
+            let client_cfg = client(version, suite, &der).build().unwrap();
             let (mut c, mut s) = connect(&client_cfg, &server_cfg);
             assert_eq!(s.negotiated_cipher_suite(), Some(suite));
             // Several records each way so the sequence numbers are non-zero
@@ -212,9 +212,9 @@ fn round_trip_every_suite() {
 #[test]
 fn tls13_key_updates_before_and_after_handover() {
     let (sb, der) = server();
-    let server_cfg = sb.build();
+    let server_cfg = sb.build().unwrap();
     for &suite in &TLS13_SUITES {
-        let client_cfg = client(V13, suite, &der).build();
+        let client_cfg = client(V13, suite, &der).build().unwrap();
         let (mut c, mut s) = connect(&client_cfg, &server_cfg);
 
         // Client-initiated (requesting a reply), then server-initiated.
@@ -246,8 +246,8 @@ fn tls13_key_updates_before_and_after_handover() {
 #[test]
 fn tls13_pending_key_update_reply_blocks_export() {
     let (sb, der) = server();
-    let server_cfg = sb.build();
-    let client_cfg = client(V13, 0x1301, &der).build();
+    let server_cfg = sb.build().unwrap();
+    let client_cfg = client(V13, 0x1301, &der).build().unwrap();
     let (mut c, mut s) = connect(&client_cfg, &server_cfg);
     c.request_key_update().unwrap();
     s.feed(&c.pop().unwrap()).unwrap();
@@ -272,14 +272,16 @@ fn client_certificate_is_carried() {
     let server_cfg = sb
         .client_auth(ClientAuth::new(roots_of(&cder), true))
         .verification_time(Time::utc(2030, 6, 1, 0, 0, 0))
-        .build();
+        .build()
+        .unwrap();
     for (version, suite) in [(V13, 0x1301), (V12, 0xC02B)] {
         let client_cfg = client(version, suite, &der)
             .identity(
                 vec![cder.clone()],
                 SigningKey::Ecdsa(key(b"handover-client")),
             )
-            .build();
+            .build()
+            .unwrap();
         let (mut c, s) = connect(&client_cfg, &server_cfg);
         let scheme = s.peer_signature_scheme();
         assert!(scheme.is_some());
@@ -295,9 +297,12 @@ fn client_certificate_is_carried() {
 #[test]
 fn record_size_limit_is_carried() {
     let (sb, der) = server();
-    let server_cfg = sb.record_size_limit(1024).build();
+    let server_cfg = sb.record_size_limit(1024).build().unwrap();
     for (version, suite) in [(V13, 0x1301), (V12, 0xC02B)] {
-        let client_cfg = client(version, suite, &der).record_size_limit(512).build();
+        let client_cfg = client(version, suite, &der)
+            .record_size_limit(512)
+            .build()
+            .unwrap();
         let (mut c, s) = connect(&client_cfg, &server_cfg);
         // The accessor reports TLS 1.3 only; the limit binds both versions.
         assert_eq!(s.record_size_limit_negotiated(), version == V13);
@@ -328,9 +333,9 @@ fn record_size_limit_is_carried() {
 #[test]
 fn export_requires_quiescence() {
     let (sb, der) = server();
-    let server_cfg = sb.build();
+    let server_cfg = sb.build().unwrap();
     for (version, suite) in [(V13, 0x1301), (V12, 0xC02B)] {
-        let client_cfg = client(version, suite, &der).build();
+        let client_cfg = client(version, suite, &der).build().unwrap();
         let refused = |s: &Connection| {
             assert_eq!(
                 s.export_established().unwrap_err(),
@@ -388,9 +393,9 @@ fn export_requires_quiescence() {
 #[test]
 fn import_rejects_bad_blobs() {
     let (sb, der) = server();
-    let server_cfg = sb.build();
+    let server_cfg = sb.build().unwrap();
     for (version, suite) in [(V13, 0x1302), (V12, 0xC02C)] {
-        let client_cfg = client(version, suite, &der).build();
+        let client_cfg = client(version, suite, &der).build().unwrap();
         let (_c, s) = connect(&client_cfg, &server_cfg);
         let blob = s.export_established().unwrap();
         let good = blob.as_bytes().to_vec();
@@ -447,8 +452,8 @@ fn import_rejects_bad_blobs() {
 #[test]
 fn exported_state_debug_is_redacted() {
     let (sb, der) = server();
-    let server_cfg = sb.build();
-    let client_cfg = client(V13, 0x1301, &der).build();
+    let server_cfg = sb.build().unwrap();
+    let client_cfg = client(V13, 0x1301, &der).build().unwrap();
     let (_c, s) = connect(&client_cfg, &server_cfg);
     let blob = s.export_established().unwrap();
     let dbg = alloc::format!("{blob:?}");

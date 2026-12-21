@@ -1,5 +1,5 @@
 //! SystemTrust in real handshakes. The same tests run on every platform.
-#![cfg(all(feature = "system-trust", feature = "server"))]
+#![cfg(feature = "system-trust")]
 mod support;
 use std::{
     io::{self, Read, Write},
@@ -19,7 +19,8 @@ fn serve() -> (u16, Vec<u8>, thread::JoinHandle<()>) {
     let config = Config::builder()
         .os_rng()
         .identity(vec![der.clone()], key)
-        .build();
+        .build()
+        .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let peer = thread::spawn(move || {
@@ -73,7 +74,8 @@ fn system_handshakes() {
                 .versions(version, version)
                 .server_name(name)
                 .system_trust(&trust)
-                .build();
+                .build()
+                .unwrap();
             let socket = timed(TcpStream::connect(("127.0.0.1", port)).unwrap());
             match TlsStream::new(socket, Connection::client(&config).unwrap()) {
                 Ok(mut tls) => {

@@ -27,7 +27,7 @@ base64-022.workspace = true
 sha1.workspace = true
 straumr-diagnostics.workspace = true
 straumr-http-core.workspace = true
-straumr-http = { workspace = true, optional = true, features = ["high-level-client"] }
+straumr-http = { workspace = true, optional = true, features = ["blocking", "high-level-client"] }
 async-io = { workspace = true, optional = true }
 futures-lite = { workspace = true, optional = true }
 getrandom.workspace = true
@@ -49,7 +49,7 @@ required-features = ["dial", "tokio"]
 
 [dev-dependencies]
 straumr-proxy = { workspace = true, features = ["http-connector"] }
-straumr-tls = { workspace = true, features = ["client", "server"] }
+straumr-tls = { workspace = true }
 futures-util = { workspace = true, features = ["sink", "std"] }
 proptest = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }

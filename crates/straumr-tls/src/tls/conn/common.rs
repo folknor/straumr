@@ -107,7 +107,7 @@ pub(crate) struct ConnectionCore {
     in_off: usize,
     outbuf: Vec<u8>,
     /// Reassembly buffer for handshake-message bytes spanning records.
-    hs_pending: Vec<u8>,
+    hs_pending: HandshakeReassembly,
     /// Decrypted application data awaiting the application.
     app_in: Vec<u8>,
     pub(super) budget: ReceiveBudget,
@@ -182,7 +182,7 @@ impl ConnectionCore {
             inbuf: Vec::new(),
             in_off: 0,
             outbuf: Vec::new(),
-            hs_pending: Vec::new(),
+            hs_pending: HandshakeReassembly::default(),
             app_in: Vec::new(),
             budget: ReceiveBudget::default(),
             early_in: Vec::new(),
@@ -371,6 +371,11 @@ impl ConnectionCore {
         !self.outbuf.is_empty()
     }
 
+    /// Bytes queued for transmission and not yet drained.
+    pub(crate) fn pending_output(&self) -> usize {
+        self.outbuf.len()
+    }
+
     /// Installs the inbound (read) record-protection keys.
     ///
     /// RFC 8446 §5.1: handshake messages MUST NOT span a key change, and an
@@ -455,16 +460,8 @@ impl ConnectionCore {
         self.emit_record(ContentType::Handshake, message);
     }
 
-    /// Appends handshake-message bytes to the reassembly buffer, enforcing
-    /// [`MAX_HANDSHAKE_REASSEMBLY`]. A peer that streams a giant length-claim
-    /// or fragments without ever completing a message would otherwise grow
-    /// `hs_pending` without bound; reject with `RecordOverflow` instead.
     fn append_handshake_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        if self.hs_pending.len().saturating_add(bytes.len()) > MAX_HANDSHAKE_REASSEMBLY {
-            return Err(Error::RecordOverflow);
-        }
-        self.hs_pending.extend_from_slice(bytes);
-        Ok(())
+        self.hs_pending.push(bytes)
     }
 
     /// Sends a (plaintext) ChangeCipherSpec for middlebox compatibility.
@@ -835,23 +832,55 @@ impl ConnectionCore {
     }
 
     /// Removes one complete handshake message (header + body) from the
-    /// reassembly buffer, if present. A length-claim larger than the
-    /// reassembly cap is still observed here (the buffer's
-    /// `append_handshake_bytes` ceiling stops growth long before the
-    /// length-claim can be honored), but we return `None` so the caller
-    /// keeps draining records until the bounded extend bails for us.
+    /// reassembly buffer, if present.
     fn pop_handshake(&mut self) -> Option<Vec<u8>> {
-        if self.hs_pending.len() < 4 {
+        self.hs_pending.pop()
+    }
+}
+
+/// Handshake-message bytes waiting, across records, for the rest of their
+/// message. Every engine reassembles through this one type, TLS 1.2 and
+/// TLS 1.3 alike, so the bound and the framing rule exist once.
+#[derive(Default)]
+pub(crate) struct HandshakeReassembly(Vec<u8>);
+
+impl HandshakeReassembly {
+    /// Appends handshake-message bytes, enforcing
+    /// [`MAX_HANDSHAKE_REASSEMBLY`]. A peer that streams a giant length-claim
+    /// or fragments without ever completing a message would otherwise grow
+    /// the buffer without bound (up to ~16 MiB per connection before
+    /// authentication); refuse with `RecordOverflow` instead.
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        if self.0.len().saturating_add(bytes.len()) > MAX_HANDSHAKE_REASSEMBLY {
+            return Err(Error::RecordOverflow);
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// Removes one complete handshake message (`4 + u24` length), if one is
+    /// buffered. A length-claim beyond the cap is still read here, but it
+    /// never completes: [`push`](Self::push) refuses the bytes first.
+    pub(crate) fn pop(&mut self) -> Option<Vec<u8>> {
+        let [_, a, b, c, ..] = self.0[..] else {
+            return None;
+        };
+        let total = 4 + ((usize::from(a) << 16) | (usize::from(b) << 8) | usize::from(c));
+        if self.0.len() < total {
             return None;
         }
-        let len = ((self.hs_pending[1] as usize) << 16)
-            | ((self.hs_pending[2] as usize) << 8)
-            | self.hs_pending[3] as usize;
-        let total = 4 + len;
-        if self.hs_pending.len() < total {
-            return None;
-        }
-        Some(self.hs_pending.drain(..total).collect())
+        Some(self.0.drain(..total).collect())
+    }
+
+    /// Whether part of a message is waiting. Records of another content
+    /// type, and a key change, must not interleave with one (RFC 8446
+    /// §5.1, RFC 5246 §6.2.1).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
     }
 }
 
@@ -953,7 +982,8 @@ pub(crate) fn parse_alert(body: &[u8]) -> Result<Incoming, Error> {
 /// (when one is installed) on the peer's X.509 `chain`; a rejection becomes
 /// [`Error::CertificateRejected`], which the engines answer with the alert
 /// the verifier chose. `verified` says whether the built-in chain
-/// verification ran (and passed) before this call.
+/// verification ran (and passed) before this call. `verification_time` is
+/// the time the engine resolved with `pki::verification_time`.
 pub(crate) fn run_certificate_verifier(
     verifier: &Option<alloc::sync::Arc<dyn crate::tls::CertificateVerifier>>,
     chain: &[Vec<u8>],
@@ -961,6 +991,7 @@ pub(crate) fn run_certificate_verifier(
     verified: bool,
     peer_is_server: bool,
     ocsp_response: Option<&[u8]>,
+    verification_time: Option<&crate::x509::Time>,
 ) -> Result<(), Error> {
     let Some(verifier) = verifier else {
         return Ok(());
@@ -971,6 +1002,7 @@ pub(crate) fn run_certificate_verifier(
         verified,
         peer_is_server,
         ocsp_response,
+        verification_time,
     })
 }
 
@@ -1058,9 +1090,9 @@ mod tests {
         assert_eq!(
             recs,
             [
-                (ContentType::Handshake, 1 << 14),
-                (ContentType::Handshake, 1 << 14),
-                (ContentType::Handshake, 40_000 - 2 * (1 << 14)),
+                (ContentType::Handshake, MAX_PLAINTEXT_FRAGMENT),
+                (ContentType::Handshake, MAX_PLAINTEXT_FRAGMENT),
+                (ContentType::Handshake, 40_000 - 2 * MAX_PLAINTEXT_FRAGMENT),
             ]
         );
 
@@ -1093,11 +1125,11 @@ mod tests {
             16,
             &secret,
         ));
-        core.send_application_data(&alloc::vec![0u8; (1 << 14) + 1]);
+        core.send_application_data(&alloc::vec![0u8; MAX_PLAINTEXT_FRAGMENT + 1]);
         assert!(core.check_write_error().is_ok());
         let recs = records(&core.write_tls());
         assert_eq!(recs.len(), 2);
-        assert_eq!(recs[0].1, (1 << 14) + 1 + AEAD_TAG_LEN);
+        assert_eq!(recs[0].1, MAX_PLAINTEXT_FRAGMENT + 1 + AEAD_TAG_LEN);
         assert_eq!(recs[1].1, 1 + 1 + AEAD_TAG_LEN);
         // An empty application-data record (traffic-analysis padding) is
         // still one record, not zero.
@@ -1378,7 +1410,7 @@ mod tests {
         let mut core = ConnectionCore::new();
         let mut wire = alloc::vec![22u8, 0x03, 0x03];
         wire.extend_from_slice(&((1u16 << 14) + 1).to_be_bytes());
-        wire.extend(core::iter::repeat_n(0u8, (1 << 14) + 1));
+        wire.extend(core::iter::repeat_n(0u8, MAX_PLAINTEXT_FRAGMENT + 1));
         core.read_tls(&wire);
         assert!(matches!(core.next_message(), Err(Error::RecordOverflow)));
     }

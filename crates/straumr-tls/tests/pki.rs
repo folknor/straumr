@@ -62,7 +62,8 @@ fn pki_names_and_loopback() {
     let cfg = Config::builder()
         .roots(roots)
         .verification_time(now())
-        .build();
+        .build()
+        .unwrap();
     assert!(cfg.verify_client_chain(&chain).is_err());
 }
 
@@ -334,7 +335,7 @@ fn pki_alternate_paths_and_mutations() {
     }
 }
 
-#[cfg(all(feature = "client", feature = "webpki-roots"))]
+#[cfg(feature = "webpki-roots")]
 #[test]
 #[ignore = "public TLS interop"]
 fn pki_public_hosts() {
@@ -366,7 +367,8 @@ fn pki_public_hosts() {
             .os_rng()
             .server_name(host)
             .roots(RootCertStore::mozilla())
-            .build();
+            .build()
+            .unwrap();
         match TlsStream::new(tcp, Connection::client(&cfg).unwrap()) {
             Ok(s) => {
                 assert!(expected.is_none(), "{host}");

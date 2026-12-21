@@ -5,8 +5,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::{RsaPrivateKey, RsaPublicKey};
-use crate::bignum::{MontModulus, Uint};
-use crate::ct::{ConstantTimeEq, ConstantTimeLess};
+use crate::bignum::Uint;
+use crate::ct::ConstantTimeLess;
 use crate::der::{
     Error, Reader, encode_bit_string, encode_integer, encode_null, encode_sequence, oid_tlv,
     parse_oid, pem_decode, pem_encode,
@@ -19,15 +19,16 @@ const PRIVATE_LABEL: &str = "RSA PRIVATE KEY";
 const SPKI_LABEL: &str = "PUBLIC KEY";
 const PKCS8_LABEL: &str = "PRIVATE KEY";
 
-/// DER OID arcs for `rsaEncryption` (RFC 3279 §2.3.1). Shared with the
-/// boxed-key encoder in [`super::boxed`].
-pub(crate) const RSA_ENCRYPTION_OID: [u64; 7] = [1, 2, 840, 113549, 1, 1, 1];
+/// DER OID arcs for `rsaEncryption` (RFC 3279 §2.3.1), from the one OID
+/// table in [`crate::x509::oid`]. Shared with the boxed-key encoder in
+/// [`super::boxed`].
+pub(crate) const RSA_ENCRYPTION_OID: &[u64] = crate::x509::oid::RSA_ENCRYPTION;
 
 /// Encodes the `AlgorithmIdentifier` for rsaEncryption with explicit NULL
 /// parameters (the form mandated by RFC 3279 §2.3.1 / enforced on import by
 /// fix H-7).
 fn rsa_encryption_algid() -> Vec<u8> {
-    encode_sequence(&[oid_tlv(&RSA_ENCRYPTION_OID), encode_null()].concat())
+    encode_sequence(&[oid_tlv(RSA_ENCRYPTION_OID), encode_null()].concat())
 }
 
 // The wipe-on-drop DER encoders live in `crate::der` (shared with `dsa`);
@@ -58,13 +59,6 @@ pub(super) fn secret_concat(parts: &[&[u8]]) -> Zeroizing<Vec<u8>> {
 /// of it (the wrapper is left holding an empty vector).
 pub(super) fn into_plain(z: Zeroizing<Vec<u8>>) -> Vec<u8> {
     z.into_plain()
-}
-
-/// [`uint_be`] for a secret value, wiped on drop.
-fn secret_uint_be<const LIMBS: usize>(u: &Uint<LIMBS>) -> Zeroizing<Vec<u8>> {
-    let mut buf = Zeroizing::new(alloc::vec![0u8; LIMBS * 8]);
-    u.write_be_bytes(&mut buf);
-    buf
 }
 
 /// Big-endian bytes of a `Uint` (with leading zeros, which `encode_integer`
@@ -113,7 +107,7 @@ fn validate_public_exponent<const LIMBS: usize>(
     let e_ge_3 = !bool::from(e.ct_lt(&three));
     let e_odd = bool::from(e.is_odd());
     let e_lt_n = bool::from(e.ct_lt(n));
-    let e_bounded = e.bit_len() <= super::MAX_RSA_EXPONENT_BITS;
+    let e_bounded = e.bit_len() <= super::RsaPolicy::DEFAULT.max_exponent_bits;
     if !(n_odd && e_ge_3 && e_odd && e_lt_n && e_bounded) {
         return Err(Error::Malformed);
     }
@@ -129,97 +123,13 @@ fn validate_public_exponent<const LIMBS: usize>(
 /// zero octet than the modulus can represent, the public/private ops are
 /// handed representatives `≥ n` (tripping the `to_mont` debug assertion),
 /// and the signatures/ciphertexts are simply wrong. So `n` must occupy the
-/// top octet: `n.bit_len() > LIMBS * 64 − 8`. The `MIN_RSA_BITS` floor is
-/// the same one the boxed parser enforces.
-fn validate_modulus_width<const LIMBS: usize>(n: &Uint<LIMBS>) -> Result<(), Error> {
+/// top octet: `n.bit_len() > LIMBS * 64 − 8`, on top of the
+/// [`RsaPolicy::DEFAULT`](super::RsaPolicy::DEFAULT) floor the boxed parser
+/// enforces.
+pub(super) fn validate_modulus_width<const LIMBS: usize>(n: &Uint<LIMBS>) -> Result<(), Error> {
     let bits = n.bit_len();
-    if bits < super::boxed::MIN_RSA_BITS || bits <= (LIMBS * 64).saturating_sub(8) {
+    if bits < super::RsaPolicy::DEFAULT.min_bits || bits <= (LIMBS * 64).saturating_sub(8) {
         return Err(Error::Malformed);
-    }
-    Ok(())
-}
-
-/// Validates the private exponent's range, `1 ≤ d < n`: `d = 0` makes every
-/// private operation return `1`, and RFC 8017 §3.2 defines `d` as a positive
-/// integer below `n`. Mirrors the boxed-key validator in [`super::boxed`].
-fn validate_private_exponent<const LIMBS: usize>(
-    n: &Uint<LIMBS>,
-    d: &Uint<LIMBS>,
-) -> Result<(), Error> {
-    let d_nonzero = !bool::from(d.ct_eq(&Uint::<LIMBS>::ZERO));
-    let d_lt_n = bool::from(d.ct_lt(n));
-    if !(d_nonzero && d_lt_n) {
-        return Err(Error::Malformed);
-    }
-    Ok(())
-}
-
-/// Validates that the parsed PKCS#1 / PKCS#8 private-key components are
-/// internally consistent: each prime is `≥ 5` (odd follows from `n` odd),
-/// `p ≠ q`, and `p · q = n`
-/// (RFC 8017 §3.2). Without this check a corrupted (or maliciously crafted)
-/// key file with mismatched primes silently slips through and produces wrong
-/// signatures, leaks information through the CRT recombination path, and
-/// in the worst case enables a Bleichenbacher-style fault on the secret
-/// exponent. We reject before the key is constructed. Mirrors the boxed-key
-/// validator in [`super::boxed`].
-fn validate_private_components<const LIMBS: usize>(
-    n: &Uint<LIMBS>,
-    p: &Uint<LIMBS>,
-    q: &Uint<LIMBS>,
-) -> Result<(), Error> {
-    // `≥ 4`, i.e. `≥ 5` for the odd factors of an odd `n`: rejects 0, 1 and
-    // `3`, the prime the boxed CRT precomputation cannot use (a key carrying
-    // it converted via `to_boxed` would re-export `qInv = 0`).
-    let four = Uint::<LIMBS>::from_u64(4);
-    if bool::from(p.ct_lt(&four)) || bool::from(q.ct_lt(&four)) {
-        return Err(Error::Malformed);
-    }
-    if bool::from(p.ct_eq(q)) {
-        return Err(Error::Malformed);
-    }
-    // `p · q == n` requires the full 2·LIMBS-wide product: the low half must
-    // equal `n` and the high half must be zero. Using `mul_wide` keeps the
-    // check sound even when `p`/`q` straddle the `LIMBS` boundary, which
-    // would otherwise silently wrap.
-    let (lo, hi) = p.mul_wide(q);
-    if !bool::from(hi.ct_eq(&Uint::<LIMBS>::ZERO)) || !bool::from(lo.ct_eq(n)) {
-        return Err(Error::Malformed);
-    }
-    Ok(())
-}
-
-/// Validates that `d` really inverts `e` in both prime fields:
-/// `e·(d mod (p−1)) ≡ 1 (mod p−1)` and likewise for `q` (RFC 8017 §3.2) -
-/// the relation the CRT recombination depends on. A `d` that violates it
-/// (corrupted key file, fault-injected blob) otherwise produces wrong
-/// signatures whose halves can reveal a factor of `n`.
-///
-/// The products are computed with `mul_wide`; if the high half is non-zero
-/// the operands are too wide for the fixed-width reduction to check. Since
-/// `e < 2^256`, that needs a factor within ~256 bits of the full `LIMBS`
-/// width - i.e. a cofactor of at most ~256 bits, a pathological key no
-/// generator emits - and such a key is **rejected**: a consistency check
-/// that cannot be evaluated must not pass silently. (Earlier versions
-/// skipped the check and accepted the key.)
-fn validate_crt_consistency<const LIMBS: usize>(
-    e: &Uint<LIMBS>,
-    d: &Uint<LIMBS>,
-    p: &Uint<LIMBS>,
-    q: &Uint<LIMBS>,
-) -> Result<(), Error> {
-    let one = Uint::<LIMBS>::ONE;
-    for prime in [p, q] {
-        let pm1 = prime.wrapping_sub(&one);
-        let dx = d.reduce(&pm1);
-        let (lo, hi) = e.reduce(&pm1).mul_wide(&dx);
-        if !bool::from(hi.ct_eq(&Uint::<LIMBS>::ZERO)) {
-            // Not checkable at this width; see the doc comment.
-            return Err(Error::Malformed);
-        }
-        if !bool::from(lo.reduce(&pm1).ct_eq(&one)) {
-            return Err(Error::Malformed);
-        }
     }
     Ok(())
 }
@@ -236,7 +146,7 @@ impl<const LIMBS: usize> RsaPublicKey<LIMBS> {
     }
 
     /// Decodes a PKCS#1 `RSAPublicKey` DER structure. Rejects moduli below
-    /// `MIN_RSA_BITS` or narrower than the `LIMBS * 64`-bit key type by more
+    /// the [`RsaPolicy::DEFAULT`](super::RsaPolicy::DEFAULT) floor or narrower than the `LIMBS * 64`-bit key type by more
     /// than 7 bits (the const-generic keys assume `n` fills their top octet),
     /// and degenerate public exponents (even/zero `n`; `e < 3`, `e` even,
     /// `e ≥ n`, `e ≥ 2^256`) per the structural shape check derived from RFC
@@ -319,92 +229,25 @@ impl<const LIMBS: usize> RsaPublicKey<LIMBS> {
 
 impl<const LIMBS: usize> RsaPrivateKey<LIMBS> {
     /// Encodes the key as a PKCS#1 `RSAPrivateKey` DER structure, including the
-    /// CRT parameters (`dP`, `dQ`, `qInv`). Requires a key that carries its
-    /// prime factors (i.e. from [`generate`](RsaPrivateKey::generate)).
+    /// CRT parameters (`dP`, `dQ`, `qInv`), through
+    /// [`BoxedRsaPrivateKey::to_pkcs1_der`](super::BoxedRsaPrivateKey::to_pkcs1_der).
     ///
     /// # Panics
-    /// Panics if `gcd(q, p) ≠ 1` - `q⁻¹ mod p` (`qInv`) cannot exist for a
-    /// well-formed two-prime RSA key, so reaching this branch means the key is
-    /// structurally broken and re-exporting would otherwise emit a `qInv`
-    /// parameter silently set to zero (a structurally invalid PKCS#1 blob). We
-    /// refuse to round-trip a corrupted key.
+    /// Panics if the key carries no prime factors (one built with
+    /// [`from_components`](RsaPrivateKey::from_components)).
     pub fn to_pkcs1_der(&self) -> Vec<u8> {
-        let (p, q) = self.primes();
-        let d = self.private_exponent();
-        let one = Uint::ONE;
-        let dp = Zeroizing::new(d.reduce(&p.wrapping_sub(&one)));
-        let dq = Zeroizing::new(d.reduce(&q.wrapping_sub(&one)));
-        // `qInv = q^-1 mod p` over the *secret* primes, so use the constant-time
-        // Fermat inversion (`p` is prime) rather than the variable-time
-        // extended-Euclid `inv_mod`, whose iteration count depends on the
-        // operands. `q` is reduced first because Fermat needs a residue.
-        let mp = MontModulus::new(*p);
-        let qinv = Zeroizing::new(mp.inv_prime(&q.reduce(p)));
-        // Fermat yields a garbage value instead of failing when `q ≡ 0 (mod p)`
-        // (i.e. the primes are not coprime), so keep the old contract - refuse
-        // to re-export a structurally broken key - by checking the result.
-        assert!(
-            bool::from(mp.mul_mod(&qinv, &q.reduce(p)).ct_eq(&Uint::ONE)),
-            "to_pkcs1_der: gcd(q, p) ≠ 1 - RSA primes are not coprime"
-        );
-
-        // Every intermediate holding secret bytes is built at its final size
-        // and wiped on drop; only the returned encoding outlives this call.
-        let int = |u: &Uint<LIMBS>| secret_integer(&secret_uint_be(u));
-        let parts = [
-            encode_integer(&[0]).into(), // version = 0 (two-prime)
-            int(self.modulus()),
-            int(self.exponent()),
-            int(d),
-            int(p),
-            int(q),
-            int(&dp),
-            int(&dq),
-            int(&qinv),
-        ];
-        let refs: [&[u8]; 9] = core::array::from_fn(|i| parts[i].as_slice());
-        into_plain(secret_tlv(crate::der::tag::SEQUENCE, &secret_concat(&refs)))
+        self.as_boxed().to_pkcs1_der()
     }
 
-    /// Decodes a PKCS#1 `RSAPrivateKey` DER structure. The CRT parameters are
-    /// read but not retained. Rejects:
-    /// - moduli below `MIN_RSA_BITS` or not filling the key type's top octet
-    ///   (`n.bit_len() ≤ LIMBS * 64 − 8`), which would make every buffer the
-    ///   fixed-size key sizes to `LIMBS * 8` octets one octet too wide,
-    /// - degenerate public exponents (`e < 3`, `e` even, `e ≥ n`, `e ≥ 2^256`),
-    /// - a private exponent outside `[1, n)`,
-    /// - primes `≤ 1`,
-    /// - `p = q` (resulting in a non-coprime `qInv`),
-    /// - `p · q ≠ n` (corruption / fault injection - without this check, the
-    ///   CRT recombination path silently produces wrong signatures and can
-    ///   leak `d` mod one factor),
-    /// - a `d` that does not invert `e` in either prime field
-    ///   (`e·dP ≢ 1 mod p−1`, `e·dQ ≢ 1 mod q−1`).
+    /// Decodes a PKCS#1 `RSAPrivateKey` DER structure with the
+    /// [`BoxedRsaPrivateKey::from_pkcs1_der`](super::BoxedRsaPrivateKey::from_pkcs1_der)
+    /// checks - size, exponents, primes and their consistency with `n`, `e`
+    /// and `d` - and then refuses what the fixed width cannot hold: a
+    /// multi-prime key, and a modulus not filling the key type's top octet
+    /// (`n.bit_len() ≤ LIMBS * 64 − 8`), which would make every buffer the
+    /// fixed-size key sizes to `LIMBS * 8` octets one octet too wide.
     pub fn from_pkcs1_der(der: &[u8]) -> Result<Self, Error> {
-        let mut reader = Reader::new(der);
-        let mut seq = reader.read_sequence()?;
-        // RFC 8017 A.1.2: `version` is 0 for the two-prime structure parsed
-        // here; 1 denotes the multi-prime form (`otherPrimeInfos`), which is
-        // not supported. Mirrors the boxed parser.
-        if seq.read_integer_bytes()? != [0] {
-            return Err(Error::Malformed);
-        }
-        let n = int_to_uint(seq.read_unsigned_integer_bytes()?)?;
-        let e = int_to_uint(seq.read_unsigned_integer_bytes()?)?;
-        let d = int_to_uint(seq.read_unsigned_integer_bytes()?)?;
-        let p = int_to_uint(seq.read_unsigned_integer_bytes()?)?;
-        let q = int_to_uint(seq.read_unsigned_integer_bytes()?)?;
-        let _dp = seq.read_unsigned_integer_bytes()?;
-        let _dq = seq.read_unsigned_integer_bytes()?;
-        let _qinv = seq.read_unsigned_integer_bytes()?;
-        seq.finish()?;
-        reader.finish()?;
-        validate_modulus_width(&n)?;
-        validate_public_exponent(&n, &e)?;
-        validate_private_exponent(&n, &d)?;
-        validate_private_components(&n, &p, &q)?;
-        validate_crt_consistency(&e, &d, &p, &q)?;
-        Ok(RsaPrivateKey::from_raw_parts(n, e, d, p, q))
+        Self::from_boxed(super::BoxedRsaPrivateKey::from_pkcs1_der(der)?)
     }
 
     /// Encodes the key as a PKCS#1 PEM document (`-----BEGIN RSA PRIVATE KEY-----`).
@@ -524,23 +367,6 @@ mod tests {
     use crate::der::encode_octet_string;
     use crate::hash::Sha256;
     use crate::test_util::rsa_test_key_a;
-
-    /// A CRT relation too wide to evaluate at the fixed width (a factor
-    /// within ~256 bits of the full `LIMBS` width) is rejected, not skipped.
-    #[test]
-    fn crt_consistency_rejects_unevaluable_width() {
-        // p ≈ 2^120 in a 128-bit Uint: e·(d mod (p−1)) overflows 128 bits.
-        let mut pb = [0u8; 16];
-        pb[1] = 0x80;
-        pb[15] = 0x01;
-        let p = Uint::<2>::from_be_bytes(&pb);
-        let q = Uint::<2>::from_u64(3);
-        let e = Uint::<2>::from_u64(65537);
-        // d = p − 2: odd, so the `q = 3` relation (mod 2) holds and only the
-        // unevaluable `p` relation decides.
-        let d = p.wrapping_sub(&Uint::from_u64(2));
-        assert!(validate_crt_consistency(&e, &d, &p, &q).is_err());
-    }
 
     /// The wipe-on-drop encoders used for private-key export must produce
     /// exactly the bytes of the generic `crate::der` writers.
@@ -680,7 +506,7 @@ mod tests {
 
     #[test]
     fn const_generic_spki_rejects_missing_null_params() {
-        let algid = encode_sequence(&oid_tlv(&RSA_ENCRYPTION_OID));
+        let algid = encode_sequence(&oid_tlv(RSA_ENCRYPTION_OID));
         let spki = encode_sequence(&[algid, encode_bit_string(&[0u8; 16])].concat());
         assert!(RsaPublicKey::<32>::from_spki_der(&spki).is_err());
     }
@@ -751,7 +577,7 @@ mod tests {
     fn const_generic_from_pkcs1_der_rejects_even_modulus() {
         let pk = rsa_test_key_a().public_key();
         // Clear bit 0 of the real 2048-bit modulus to make it even while keeping
-        // its bit length above MIN_RSA_BITS, so the odd-modulus gate is what
+        // its bit length above the size floor, so the odd-modulus gate is what
         // fires (not the size floor).
         let even_n = pk.modulus().wrapping_sub(&Uint::<32>::ONE);
         assert!(!bool::from(even_n.is_odd()), "test modulus must be even");
@@ -761,33 +587,17 @@ mod tests {
         assert!(RsaPublicKey::<32>::from_pkcs1_der(&der).is_err());
     }
 
-    /// RSADH-3: the const-generic validator refuses the CRT-unusable prime
-    /// `3` (and `1`), mirroring the boxed validator; `5` passes.
-    #[test]
-    fn const_generic_validate_private_components_rejects_tiny_primes() {
-        let big = Uint::<4>::from_u64(0xffff_ffff_ffff_ffc5);
-        for tiny in [1u64, 3] {
-            let t = Uint::<4>::from_u64(tiny);
-            let (n, _) = t.mul_wide(&big);
-            assert!(validate_private_components(&n, &t, &big).is_err());
-            assert!(validate_private_components(&n, &big, &t).is_err());
-        }
-        let five = Uint::<4>::from_u64(5);
-        let (n, _) = five.mul_wide(&big);
-        assert!(validate_private_components(&n, &five, &big).is_ok());
-    }
-
-    /// A modulus below `MIN_RSA_BITS` must be rejected by the const-generic
+    /// A modulus below the default floor must be rejected by the const-generic
     /// parser's size floor, matching the boxed parser (RSA-2, LOW).
     #[test]
     fn const_generic_from_pkcs1_der_rejects_undersized_modulus() {
         // A 512-bit odd modulus (top bit set, low bit set): well-formed shape,
-        // but far below the 1024-bit MIN_RSA_BITS floor.
+        // but far below the 1024-bit default floor.
         let mut raw = [0u8; 64];
         raw[0] = 0x80;
         raw[63] = 0x01;
         let small_n = Uint::<32>::from_be_bytes(&raw);
-        assert!(small_n.bit_len() < crate::rsa::boxed::MIN_RSA_BITS);
+        assert!(small_n.bit_len() < crate::rsa::RsaPolicy::DEFAULT.min_bits);
         let n_bytes = uint_be(&small_n);
         let e_bytes = uint_be(&Uint::<32>::from_u64(65537));
         let der = encode_sequence(&[encode_integer(&n_bytes), encode_integer(&e_bytes)].concat());
@@ -1020,7 +830,7 @@ mod tests {
         assert!(key.modulus().bit_len() > 2040);
     }
 
-    /// BN-9: the const-generic private parser applies the `MIN_RSA_BITS`
+    /// BN-9: the const-generic private parser applies the default size
     /// floor the public parser already had - a 512-bit key into
     /// `RsaPrivateKey<8>` fills its limbs exactly but is still refused.
     #[test]

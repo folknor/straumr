@@ -53,6 +53,7 @@ pub(super) use crate::tls::pki::MAX_CERTIFICATE_ENTRIES;
 
 /// A client certificate + signing key, set on [`ClientConfig`] to satisfy a
 /// server's `CertificateRequest` (mTLS, RFC 8446 §4.3.2).
+#[derive(Clone)]
 pub struct ClientCertConfig {
     /// Certificate chain (leaf first), DER-encoded.
     pub(crate) chain: Vec<Vec<u8>>,
@@ -66,6 +67,7 @@ pub struct ClientCertConfig {
 /// suppressing `clippy::large_enum_variant` - same one-instance-per-config
 /// shape, so boxing would add indirection without savings.
 #[allow(clippy::large_enum_variant)]
+#[derive(Clone)]
 pub(crate) enum ClientKey {
     /// An RSA key certified as `rsaEncryption`.
     Rsa(BoxedRsaPrivateKey),
@@ -231,6 +233,7 @@ impl ClientCertConfig {
 ///
 /// `pub(crate)`: external users build a [`crate::tls::Config`] and call
 /// [`crate::tls::Connection::client`], which derives this internal config.
+#[derive(Clone)]
 pub(crate) struct ClientConfig {
     /// Trust anchors used to authenticate the server certificate chain.
     pub roots: RootCertStore,
@@ -1140,7 +1143,7 @@ impl ClientConnection {
     /// `rng` supplies the ephemeral key shares and the client random. Offers all
     /// supported cipher suites and both key-exchange groups.
     ///
-    /// Errors with [`Error::NoUsableCipherSuites`] when a non-empty
+    /// Errors with [`ConfigError::NoUsableCipherSuites`](crate::tls::ConfigError::NoUsableCipherSuites) when a non-empty
     /// [`ClientConfig::cipher_suites`] restriction excludes every TLS 1.3
     /// suite - failing closed at construction instead of silently widening
     /// the offer back to the defaults.
@@ -1816,6 +1819,11 @@ impl ClientConnection {
     /// Whether there are bytes queued for transmission.
     pub fn wants_write(&self) -> bool {
         self.core.wants_write()
+    }
+
+    /// Bytes queued for transmission and not yet drained.
+    pub(crate) fn pending_output(&self) -> usize {
+        self.core.pending_output()
     }
 
     /// Whether the handshake is still in progress.
@@ -2549,7 +2557,7 @@ impl ClientConnection {
                 *ty,
                 ExtensionType::KEY_SHARE
                     | ExtensionType::SUPPORTED_VERSIONS
-                    | ExtensionType(0x002c)
+                    | ExtensionType::COOKIE
             );
 
             !allowed
@@ -2606,7 +2614,7 @@ impl ClientConnection {
         let cookie_ext = hrr
             .extensions
             .iter()
-            .find(|(t, _)| t.0 == 0x002c) // cookie
+            .find(|(t, _)| *t == ExtensionType::COOKIE)
             .cloned();
         // RFC 8446 §4.2.2: the cookie is echoed verbatim in CH2. Bound it
         // (see `MAX_HRR_COOKIE_LEN`) so a pre-auth peer cannot hand us a
@@ -2921,7 +2929,7 @@ impl ClientConnection {
                 // (the EE body is bounded only by the 128 KiB reassembly cap,
                 // which permits ~32k minimal extensions → ~5e8 comparisons).
                 // Mirrors the shared `parse_extensions` ceiling.
-                if seen.len() >= crate::tls::codec::MAX_EXTENSIONS {
+                if seen.len() >= crate::tls::limits::MAX_EXTENSIONS {
                     return Err(Error::Decode);
                 }
                 if seen.contains(&ty) {
@@ -3161,7 +3169,9 @@ impl ClientConnection {
                     // Best-effort: `add_der` enforces wire-format
                     // well-formedness; a malformed staple is dropped silently
                     // since stapling is purely advisory.
-                    drop(stapled.add_der(data.clone()));
+                    if stapled.add_der(data.clone()).is_err() {
+                        // Dropped: see above.
+                    }
                 } else if *ty == crate::tls::codec::ExtensionType::STATUS_REQUEST {
                     // RFC 8446 §4.4.2.1: the leaf's `status_request`
                     // extension body is the RFC 6066 `CertificateStatus`
@@ -3263,23 +3273,18 @@ impl ClientConnection {
         // Recover the leaf key, verifying the chain, validity, and host name
         // unless the configuration disables certificate verification. The
         // signature policy applies to every chain signature.
+        let now = crate::tls::pki::verification_time(
+            self.config.verification_time.as_ref(),
+            &*self.config.clock,
+        );
         let leaf_key = if self.config.verify_certificates {
-            let now = self
-                .config
-                .verification_time
-                .clone()
-                .or_else(|| self.config.clock.unix_seconds().map(Time::from_unix));
-            // no_std has no clock (`system_now` is `None`): without a
-            // configured `verification_time`, chain validation would run with
-            // no reference time and silently skip every notBefore / notAfter
-            // (and OCSP freshness) check. Fail closed instead.
-
+            let now = Some(now.as_ref().map_err(Clone::clone)?);
             let crls = self.config.crls.merged_with(&self.stapled_crls);
             let key = verify_chain_with_crls_verified(
                 &self.config.roots,
                 &crls,
                 &self.cert_chain,
-                now.as_ref(),
+                now,
                 &self.config.signature_policy,
             )?;
             // draft-ietf-tls-esni-22 §6.1.6: when the server rejected ECH
@@ -3304,7 +3309,7 @@ impl ClientConnection {
                     &leaf,
                     ocsp,
                     &self.config.signature_policy,
-                    now.as_ref(),
+                    now,
                 )?;
             }
             key.leaf_key
@@ -3319,6 +3324,7 @@ impl ClientConnection {
             self.config.verify_certificates,
             true,
             self.peer_ocsp_response.as_deref(),
+            now.as_ref().ok(),
         )?;
 
         let th = self.core.transcript.current_hash();
@@ -4140,12 +4146,12 @@ mod tests {
         }
     }
 
-    /// Without `std` there is no clock, and a client with no configured
+    /// A client whose clock has no reading and with no configured
     /// `verification_time` used to validate the server chain with no
-    /// reference time at all - every notBefore / notAfter check skipped.
-    /// Under no_std that must now be `bad_certificate`; with a configured
-    /// time (or a std clock) the chain passes and the handshake fails only
-    /// later, on the mismatched CertificateVerify scheme.
+    /// reference time at all - every notBefore / notAfter check skipped. It
+    /// is now `NoVerificationTime`; with a configured time (or a clock
+    /// reading) the chain passes and the handshake fails only later, on the
+    /// mismatched CertificateVerify scheme.
     #[test]
     fn chain_verification_without_a_clock_fails_closed() {
         let key = crate::test_util::rsa_test_key_a();
@@ -4166,9 +4172,21 @@ mod tests {
             r.add_der(der.clone()).unwrap();
             r
         };
-        let verify = |time: Option<crate::x509::Time>| {
+        struct Stopped;
+        impl crate::tls::Clock for Stopped {
+            fn unix_seconds(&self) -> Option<u64> {
+                None
+            }
+            fn monotonic(&self) -> std::time::Instant {
+                std::time::Instant::now()
+            }
+        }
+        let verify_with = |time: Option<crate::x509::Time>, clock: bool| {
             let mut config = ClientConfig::new(roots());
             config.verification_time = time;
+            if !clock {
+                config.clock = alloc::sync::Arc::new(Stopped);
+            }
             let mut rng = HmacDrbg::<Sha256>::new(b"no-clock-13", b"nonce", &[]);
             let mut client = ClientConnection::new(config, "loopback.example", &mut rng).unwrap();
             client.core.transcript.set_alg(HashAlg::Sha256);
@@ -4186,12 +4204,25 @@ mod tests {
             raw.extend_from_slice(&body);
             client.on_certificate_verify(hs_type::CERTIFICATE_VERIFY, &body, &raw)
         };
-        let with_time = verify(Some(crate::x509::Time::utc(2025, 6, 1, 0, 0, 0)));
+        let verify = |time| verify_with(time, true);
+        let pinned = Some(crate::x509::Time::utc(2025, 6, 1, 0, 0, 0));
+        let with_time = verify(pinned.clone());
         assert!(matches!(with_time, Err(Error::PeerMisbehaved)));
 
         let no_time = verify(None);
 
         assert!(matches!(no_time, Err(Error::PeerMisbehaved)));
+
+        // No pinned time and a clock with no reading: refused before any
+        // certificate check, with an error that does not blame the peer.
+        assert_eq!(
+            verify_with(None, false).err(),
+            Some(Error::NoVerificationTime)
+        );
+        assert!(matches!(
+            verify_with(pinned, false),
+            Err(Error::PeerMisbehaved)
+        ));
     }
 
     /// The manual EncryptedExtensions walk caps the extension count at
@@ -4201,7 +4232,7 @@ mod tests {
     /// is rejected with `Decode`; exactly `MAX_EXTENSIONS` is fine.
     #[test]
     fn client_caps_ee_extension_count() {
-        use crate::tls::codec::MAX_EXTENSIONS;
+        use crate::tls::limits::MAX_EXTENSIONS;
 
         // Build an EE body with `n` distinct empty extensions of unknown
         // (GREASE-ish) types, which the EE walk counts but otherwise ignores.

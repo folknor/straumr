@@ -23,8 +23,8 @@ system-trust = ["straumr-http/system-trust"]
 
 [dependencies]
 straumr-diagnostics.workspace = true
-straumr-tls = { workspace = true, features = ["client"] }
-straumr-http.workspace = true
+straumr-tls = { workspace = true }
+straumr-http = { workspace = true, features = ["blocking"] }
 async-io.workspace = true
 async-lock.workspace = true
 blocking.workspace = true
@@ -47,7 +47,7 @@ windows-sys = { workspace = true, features = [
 
 [dev-dependencies]
 straumr-test-support.workspace = true
-straumr-tls = { workspace = true, features = ["client", "server", "webpki-roots", "public-suffix"] }
+straumr-tls = { workspace = true, features = ["webpki-roots", "public-suffix"] }
 proptest = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 

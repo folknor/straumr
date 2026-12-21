@@ -25,6 +25,9 @@ pub use boxed::{
 pub use boxed_curve::BoxedCurve;
 pub use curves::CurveId;
 pub use ed25519::{Ed25519PrivateKey, Ed25519PublicKey, Ed25519Signature};
+/// Limbs of the widest prime field any curve here uses (P-521), the bound
+/// every fixed-size curve buffer and the field inversion are sized by.
+pub(crate) use weierstrass::MAX_LIMBS as MAX_FIELD_LIMBS;
 pub use x25519::{X25519PrivateKey, X25519PublicKey};
 
 /// Decodes a big-endian hex string of fixed-width curve constants into a
@@ -49,9 +52,9 @@ pub(crate) const fn uint_from_be_hex<const LIMBS: usize>(hex: &str) -> crate::bi
     assert!(h.len().is_multiple_of(2), "curve constant: odd hex length");
     let n = h.len() / 2;
     assert!(n <= LIMBS * 8, "curve constant: wider than the Uint");
-    // Decode into a stack buffer wide enough for every curve here (P-521 is the
-    // widest at 66 bytes); `from_be_bytes` left-pads into the `Uint<LIMBS>`.
-    let mut bytes = [0u8; 72];
+    // Decode into a stack buffer as wide as the widest field (P-521's nine
+    // limbs); `from_be_bytes` left-pads into the `Uint<LIMBS>`.
+    let mut bytes = [0u8; MAX_FIELD_LIMBS * 8];
     assert!(
         n <= bytes.len(),
         "curve constant: wider than the decode buffer"

@@ -3,10 +3,9 @@ Commit 63f04e036aa95181cbb883a6850a6fa28b356f05
 License: MIT OR Apache-2.0 (LICENSES/http-net-APACHE, LICENSES/http-net-MIT)
 MIT: Copyright (c) 2026 James Gober
 Apache-2.0: Copyright 2025 James Gober.
-Protocol integration tests and the peer they use. The sans-IO src/h1
-engines came from http-net too and now live in straumr-http-core, whose
-NOTICE covers them. Removed the old blocking adapter and its tests, changed
-module paths, formatting, punctuation and crate references.
+The retained integration peer under tests/. The HTTP/1 engines and their
+protocol integration tests live in straumr-http-core, whose NOTICE covers
+them.
 
 h2-net | https://github.com/jamesgober/h2-net
 Commit b23658c7145153e3888a28f87c7a57141a3e96f8

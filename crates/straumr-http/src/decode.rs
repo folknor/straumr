@@ -42,7 +42,7 @@ pub fn reader(headers: &mut HeaderMap, source: Reader) -> Result<Reader> {
     let Some(coding) = coding(headers) else {
         return Ok(source);
     };
-    let input = BufReader::new(source);
+    let input = BufReader::with_capacity(crate::limits::DECODE_BUFFER, source);
     let decoded: Reader = match coding {
         "gzip" => {
             let mut gzip = GzipDecoder::new(input);

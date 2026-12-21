@@ -44,6 +44,7 @@ use super::super::codec::{
 };
 use super::client::ClientCertConfig;
 use super::client::ClientKey;
+#[cfg(test)]
 use super::common::MAX_HANDSHAKE_REASSEMBLY;
 use crate::ct::ConstantTimeEq;
 use crate::ec::x25519::X25519PrivateKey;
@@ -86,6 +87,7 @@ use alloc::vec::Vec;
 /// Parallels [`super::client::ClientConfig`], including mTLS
 /// ([`ClientCertConfig`], shared with the TLS 1.3 path) and RFC 5077
 /// session-ticket resumption ([`StoredSession12`]).
+#[derive(Clone)]
 pub(crate) struct ClientConfig12 {
     /// Trust anchors used to authenticate the server certificate chain.
     pub roots: RootCertStore,
@@ -726,7 +728,7 @@ pub struct ClientConnection12 {
     /// Outbound TLS bytes ready to send.
     outbuf: Vec<u8>,
     /// Reassembly buffer for handshake messages spanning records.
-    hs_pending: Vec<u8>,
+    hs_pending: super::common::HandshakeReassembly,
     /// Decrypted application data awaiting the application.
     app_in: Vec<u8>,
     budget: super::common::ReceiveBudget,
@@ -818,7 +820,6 @@ pub struct ClientConnection12 {
     received_ticket: Option<(Vec<u8>, Time)>,
     /// Lifetime hint from the received NST, in seconds. Held for caller
     /// consumption (currently unused by the state machine).
-    #[allow(dead_code)]
     received_ticket_lifetime: u32,
     /// RFC 5077 §3.3 permits exactly one `NewSessionTicket` per handshake.
     /// Set when the first one is consumed; a repeat is `unexpected_message`.
@@ -887,7 +888,7 @@ impl ClientConnection12 {
     /// `rng` supplies the ephemeral key shares and the client random. Offers
     /// all six AEAD-ECDHE suites and both supported groups.
     ///
-    /// Errors with [`Error::NoUsableCipherSuites`] when a non-empty
+    /// Errors with [`ConfigError::NoUsableCipherSuites`](crate::tls::ConfigError::NoUsableCipherSuites) when a non-empty
     /// [`ClientConfig12::cipher_suites`] restriction excludes every suite the
     /// configured version range supports (AEAD table for ≥ 1.2 plus the
     /// `tls-legacy` CBC table below 1.2) - failing closed at construction
@@ -984,7 +985,7 @@ impl ClientConnection12 {
             inbuf: Vec::new(),
             in_off: 0,
             outbuf: Vec::new(),
-            hs_pending: Vec::new(),
+            hs_pending: Default::default(),
             app_in: Vec::new(),
             budget: super::common::ReceiveBudget::default(),
             transcript: Transcript::new(),
@@ -1128,7 +1129,7 @@ impl ClientConnection12 {
             inbuf: Vec::new(),
             in_off: 0,
             outbuf: Vec::new(), // ClientHello already sent by the 1.3 engine.
-            hs_pending: Vec::new(),
+            hs_pending: Default::default(),
             app_in: Vec::new(),
             budget: super::common::ReceiveBudget::default(),
             transcript: Transcript::new(),
@@ -1458,6 +1459,11 @@ impl ClientConnection12 {
     /// Whether there are bytes queued for transmission.
     pub fn wants_write(&self) -> bool {
         !self.outbuf.is_empty()
+    }
+
+    /// Bytes queued for transmission and not yet drained.
+    pub(crate) fn pending_output(&self) -> usize {
+        self.outbuf.len()
     }
 
     /// Whether the handshake is still in progress.
@@ -1860,36 +1866,16 @@ impl ClientConnection12 {
         }
     }
 
-    /// Appends handshake-message bytes to the reassembly buffer, enforcing
-    /// [`MAX_HANDSHAKE_REASSEMBLY`]. `pop_handshake` only drains once a
-    /// complete `4 + u24_len` message is present, so without this ceiling a
-    /// peer could send a giant length-claim and slow-drip fragments that
-    /// never complete, pinning up to ~16 MiB per connection pre-authentication.
-    /// Mirrors `ConnectionCore::append_handshake_bytes` on the TLS 1.3 path.
-    /// The bytes come from `inbuf` at `r` (a record decrypted in place),
-    /// so the copy into the reassembly buffer is the only one.
+    /// Appends the handshake bytes at `r` in `inbuf` (a record decrypted in
+    /// place, so the copy into the reassembly buffer is the only one).
     fn append_handshake_range(&mut self, r: core::ops::Range<usize>) -> Result<(), Error> {
-        if self.hs_pending.len().saturating_add(r.len()) > MAX_HANDSHAKE_REASSEMBLY {
-            return Err(Error::RecordOverflow);
-        }
-        self.hs_pending.extend_from_slice(&self.inbuf[r]);
-        Ok(())
+        self.hs_pending.push(&self.inbuf[r])
     }
 
     /// Removes one complete handshake message (header + body) from the
     /// reassembly buffer, if present.
     fn pop_handshake(&mut self) -> Option<Vec<u8>> {
-        if self.hs_pending.len() < 4 {
-            return None;
-        }
-        let len = ((self.hs_pending[1] as usize) << 16)
-            | ((self.hs_pending[2] as usize) << 8)
-            | self.hs_pending[3] as usize;
-        let total = 4 + len;
-        if self.hs_pending.len() < total {
-            return None;
-        }
-        Some(self.hs_pending.drain(..total).collect())
+        self.hs_pending.pop()
     }
 
     fn handle_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
@@ -2261,21 +2247,15 @@ impl ClientConnection12 {
                 .map_err(|_| Error::BadCertificate)?;
 
             let key = if self.config.verify_certificates {
-                let now = self
-                    .config
-                    .verification_time
-                    .clone()
-                    .or_else(|| self.config.clock.unix_seconds().map(Time::from_unix));
-                // no_std has no clock (`system_now` is `None`): without a
-                // configured `verification_time`, chain validation would run
-                // with no reference time and silently skip every notBefore /
-                // notAfter check. Fail closed instead.
-
+                let now = crate::tls::pki::verification_time(
+                    self.config.verification_time.as_ref(),
+                    &*self.config.clock,
+                )?;
                 let key = verify_chain_with_crls_verified(
                     &self.config.roots,
                     &self.config.crls,
                     &chain,
-                    now.as_ref(),
+                    Some(&now),
                     &self.config.signature_policy,
                 )?;
                 verify_hostname(&leaf, &self.server_name)?;
@@ -2319,6 +2299,10 @@ impl ClientConnection12 {
     /// The caller's verifier, once the optional `CertificateStatus` is in,
     /// so that it sees the staple.
     fn run_verifier(&self) -> Result<(), Error> {
+        let now = crate::tls::pki::verification_time(
+            self.config.verification_time.as_ref(),
+            &*self.config.clock,
+        );
         super::common::run_certificate_verifier(
             &self.config.certificate_verifier,
             &self.cert_chain,
@@ -2326,6 +2310,7 @@ impl ClientConnection12 {
             self.config.verify_certificates,
             true,
             self.peer_ocsp_response.as_deref(),
+            now.as_ref().ok(),
         )
     }
 
@@ -2379,14 +2364,10 @@ impl ClientConnection12 {
             let leaf_der = self.cert_chain.first().ok_or(Error::BadCertificate)?;
             let leaf = crate::x509::Certificate::from_der(leaf_der.clone())
                 .map_err(|_| Error::BadCertificate)?;
-            let now = self
-                .config
-                .verification_time
-                .clone()
-                .or_else(|| self.config.clock.unix_seconds().map(Time::from_unix));
-            // Same no_std guard as the chain check: a staple checked with no
-            // reference time has no thisUpdate / nextUpdate window at all.
-
+            let now = crate::tls::pki::verification_time(
+                self.config.verification_time.as_ref(),
+                &*self.config.clock,
+            )?;
             crate::tls::pki::check_stapled_ocsp_for_issuer(
                 &self.config.roots,
                 &self.config.crls,
@@ -2394,7 +2375,7 @@ impl ClientConnection12 {
                 &leaf,
                 &ocsp,
                 &self.config.signature_policy,
-                now.as_ref(),
+                Some(&now),
             )?;
         }
         self.peer_ocsp_response = Some(ocsp);
@@ -3549,12 +3530,22 @@ mod tests {
         assert_eq!(s.lifetime_seconds, 3600);
     }
 
-    /// no_std counterpart of the TLS 1.3 check: with no clock and no
-    /// configured `verification_time`, the server chain used to be validated
-    /// with no reference time (validity never checked). It must be refused
-    /// as `bad_certificate`; a configured time (or a std clock) admits it.
+    /// The TLS 1.2 counterpart of the TLS 1.3 check: with a clock that has no
+    /// reading and no configured `verification_time`, the server chain used
+    /// to be validated with no reference time (validity never checked). It
+    /// is refused with `NoVerificationTime`; a configured time or a clock
+    /// reading admits it.
     #[test]
     fn client12_chain_verification_without_a_clock_fails_closed() {
+        struct Stopped;
+        impl crate::tls::Clock for Stopped {
+            fn unix_seconds(&self) -> Option<u64> {
+                None
+            }
+            fn monotonic(&self) -> std::time::Instant {
+                std::time::Instant::now()
+            }
+        }
         let key = crate::test_util::rsa_test_key_a();
         let validity = crate::x509::Validity::new(
             crate::x509::Time::utc(2024, 1, 1, 0, 0, 0),
@@ -3573,9 +3564,12 @@ mod tests {
             r.add_der(der.clone()).unwrap();
             r
         };
-        let verify = |time: Option<crate::x509::Time>| {
+        let verify_with = |time: Option<crate::x509::Time>, clock: bool| {
             let mut config = ClientConfig12::new(roots());
             config.verification_time = time;
+            if !clock {
+                config.clock = alloc::sync::Arc::new(Stopped);
+            }
             let mut rng = HmacDrbg::<Sha256>::new(b"no-clock-12", b"nonce", &[]);
             let mut c = ClientConnection12::new(config, "loopback.example", &mut rng).unwrap();
             let _ = c.write_tls();
@@ -3592,11 +3586,11 @@ mod tests {
             raw.extend_from_slice(&body);
             c.on_certificate(hs_type::CERTIFICATE, &body, &raw)
         };
-        verify(Some(crate::x509::Time::utc(2025, 6, 1, 0, 0, 0))).unwrap();
-
-        let no_time = verify(None);
-
-        no_time.unwrap();
+        let pinned = Some(crate::x509::Time::utc(2025, 6, 1, 0, 0, 0));
+        verify_with(pinned.clone(), true).unwrap();
+        verify_with(None, true).unwrap();
+        verify_with(pinned, false).unwrap();
+        assert_eq!(verify_with(None, false), Err(Error::NoVerificationTime));
     }
 
     // ---- opt-in legacy (TLS 1.0/1.1) ServerHello hardening ---------------
@@ -3705,7 +3699,7 @@ mod tests {
         ];
         msg.extend_from_slice(&body);
         let mut rec = Vec::new();
-        for frag in msg.chunks(1 << 14) {
+        for frag in msg.chunks(crate::tls::codec::MAX_PLAINTEXT_FRAGMENT) {
             write_record(
                 &mut rec,
                 ContentType::Handshake,

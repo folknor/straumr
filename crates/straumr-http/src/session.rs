@@ -21,10 +21,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use crate::limits::{
-    BODY_BLOCK, H1_READ_AHEAD, MAX_H1_RESPONSE_HEAD_BYTES, MAX_H2_INTERIM,
-    MAX_H2_RESPONSE_HEADER_LIST_SIZE, STREAMS,
-};
+use crate::limits::{BODY_BLOCK, PUMP_STEPS_PER_POLL, STREAMS};
 const H1: StreamId = StreamId::ZERO;
 
 #[derive(Default)]
@@ -92,6 +89,7 @@ pub(super) struct Head {
     pub upload_complete: Arc<AtomicBool>,
     pub status: StatusCode,
     pub headers: HeaderMap,
+    pub request_headers: HeaderMap,
     pub protocol: Protocol,
 }
 impl Reservation {
@@ -120,7 +118,10 @@ impl Reservation {
 impl Drop for Job {
     fn drop(&mut self) {
         // The task can disappear during runtime shutdown or an unwinding reader.
-        let mut data = self.pipe.data.lock().unwrap();
+        let Ok(mut data) = self.pipe.data.lock() else {
+            self.pipe.reader.wake();
+            return;
+        };
         if data.done.is_none() {
             data.done = Some(Err(Error::Transport));
             drop(data);
@@ -139,11 +140,14 @@ struct Job {
 #[derive(Default)]
 struct Buffer {
     bytes: VecDeque<u8>,
-    released: usize,
     done: Option<Result<()>>,
 }
 #[derive(Default)]
 struct Pipe {
+    // Updated under data's lock. The pump only reads this as a snapshot.
+    buffered: std::sync::atomic::AtomicUsize,
+    released: std::sync::atomic::AtomicUsize,
+    // A poisoned buffer fails the exchange instead of returning partial data.
     data: Mutex<Buffer>,
     cancel: AtomicBool,
     reader: AtomicWaker,
@@ -170,15 +174,19 @@ impl AsyncRead for Incoming {
         }
         let p = &self.pipe;
         p.reader.register(cx.waker());
-        let mut b = p.data.lock().unwrap();
+        let mut b = p
+            .data
+            .lock()
+            .map_err(|_| io::Error::other(Error::Transport))?;
         if b.bytes.is_empty() {
-            return match b.done {
+            return match b.done.clone() {
                 Some(r) => Poll::Ready(r.map(|_| 0).map_err(io::Error::other)),
                 None => Poll::Pending,
             };
         }
         let n = io::Read::read(&mut b.bytes, out)?;
-        b.released += n;
+        p.released.fetch_add(n, SeqCst);
+        p.buffered.store(b.bytes.len(), SeqCst);
         drop(b);
         p.pump.wake();
         Poll::Ready(Ok(n))
@@ -198,21 +206,29 @@ struct Exchange {
     waiting: Option<Instant>,
     head_end: Instant,
     idle_end: Instant,
-    interim: u8,
+    interim: u16,
     answered: bool,
     stopped: bool,
 }
 impl Exchange {
-    fn finish(self, result: Result<()>) {
+    fn finish(self, key: StreamId, result: Result<()>) {
+        let result = result.map_err(|error| {
+            let error = error.at_origin(&self.job.req.url);
+            if self.job.protocol == Protocol::Http2 {
+                error.on_stream(key.value())
+            } else {
+                error
+            }
+        });
         let pipe = std::sync::Arc::<_>::clone(&self.job.pipe);
         if !self.answered {
-            drop(
-                self.job
-                    .tx
-                    .try_send(Err(result.err().unwrap_or(Error::Protocol))),
-            );
+            drop(self.job.tx.try_send(Err(
+                result.as_ref().err().cloned().unwrap_or(Error::Protocol),
+            )));
         }
-        pipe.data.lock().unwrap().done = Some(result);
+        if let Ok(mut data) = pipe.data.lock() {
+            data.done = Some(result);
+        }
         drop(self);
         pipe.reader.wake();
     }
@@ -235,17 +251,26 @@ impl Exchange {
             self.stopped = true;
             self.waiting = None;
         }
-        let _try_send_result = self.job.tx.try_send(Ok(Head {
+        let sent = self.job.tx.try_send(Ok(Head {
             upload_complete: std::sync::Arc::<_>::clone(&self.complete),
             status,
             headers,
             protocol: self.job.protocol,
+            request_headers: std::mem::take(&mut self.job.req.headers),
         }));
+        if matches!(sent, Err(async_channel::TrySendError::Full(_))) {
+            return Err(Error::Protocol);
+        }
         Ok(())
     }
-    fn data(&mut self, bytes: &[u8]) {
-        self.job.pipe.data.lock().unwrap().bytes.extend(bytes);
-        self.job.pipe.reader.wake();
+    fn data(&mut self, bytes: &[u8]) -> Result<()> {
+        let pipe = &self.job.pipe;
+        let mut data = pipe.data.lock().map_err(|_| Error::Transport)?;
+        data.bytes.extend(bytes);
+        pipe.buffered.store(data.bytes.len(), SeqCst);
+        drop(data);
+        pipe.reader.wake();
+        Ok(())
     }
     fn deadline(&self) -> (Instant, Error) {
         let mut t = (self.job.end, Error::TotalTimeout);
@@ -254,7 +279,7 @@ impl Exchange {
         }
         if (self.answered || self.upload.is_some())
             && self.idle_end < t.0
-            && self.job.pipe.data.lock().unwrap().bytes.is_empty()
+            && self.job.pipe.buffered.load(SeqCst) == 0
         {
             t = (self.idle_end, Error::IdleTimeout);
         }
@@ -297,6 +322,10 @@ impl Wire {
         let host = crate::transport::authority(&r.url);
         let path = &r.url[url::Position::BeforePath..url::Position::AfterQuery];
         let empty = r.body.is_empty();
+        let length = r
+            .body
+            .length
+            .filter(|_| !empty || matches!(r.method, Method::POST | Method::PUT | Method::PATCH));
         match self {
             Self::One(c, out, _) => {
                 let target = if forward.is_some() {
@@ -315,7 +344,8 @@ impl Wire {
                     head = head.header(k.as_str(), v.as_bytes());
                 }
                 if !empty {
-                    head = match r.body.length {
+                    // HTTP/1 can omit framing for an empty request body.
+                    head = match length {
                         Some(n) => head.content_length(n),
                         None => head.chunked(),
                     };
@@ -323,7 +353,8 @@ impl Wire {
                         head = head.expect_continue();
                     }
                 }
-                c.send_request(&head, out).map_err(|_| Error::Invalid)?;
+                c.send_request(&head, out)
+                    .map_err(|e| Error::with_source(crate::ErrorKind::Invalid, e))?;
                 Ok(H1)
             }
             Self::Two(c) => {
@@ -333,9 +364,7 @@ impl Wire {
                     .map(|(k, v)| (k.as_str(), v.as_bytes()))
                     .collect();
                 let len;
-                if let Some(n) = r.body.length
-                    && (!empty || matches!(r.method, Method::POST | Method::PUT | Method::PATCH))
-                {
+                if let Some(n) = length {
                     len = n.to_string();
                     fields.push(("content-length", len.as_bytes()));
                 }
@@ -358,11 +387,14 @@ impl Wire {
                     empty,
                     &sensitive,
                 )
-                .map_err(|e| match e {
-                    conn::SendError::Busy
-                    | conn::SendError::GoingAway
-                    | conn::SendError::Closed => Error::NotSent,
-                    _ => Error::Invalid,
+                .map_err(|e| {
+                    let kind = match e {
+                        conn::SendError::Busy
+                        | conn::SendError::GoingAway
+                        | conn::SendError::Closed => crate::ErrorKind::NotSent,
+                        _ => crate::ErrorKind::Invalid,
+                    };
+                    Error::with_source(kind, e)
                 })
             }
         }
@@ -400,12 +432,17 @@ struct Session {
     probe_bytes: usize,
     turn: StreamId,
 }
+// HTTP/1 and HeaderValue accept the same field-value bytes. HTTP/2's
+// field-section validation is separate from conversion into the public
+// HeaderMap, which also enforces representational limits.
 fn headers<'a>(items: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> Result<HeaderMap> {
     let mut h = HeaderMap::new();
     for (k, v) in items {
         h.try_append(
-            HeaderName::from_bytes(k).map_err(|_| Error::Protocol)?,
-            HeaderValue::from_bytes(v).map_err(|_| Error::Protocol)?,
+            HeaderName::from_bytes(k)
+                .map_err(|e| Error::with_source(crate::ErrorKind::Protocol, e))?,
+            HeaderValue::from_bytes(v)
+                .map_err(|e| Error::with_source(crate::ErrorKind::Protocol, e))?,
         )
         .map_err(|_| Error::Limit)?;
     }
@@ -423,7 +460,12 @@ impl Session {
             if self.active.is_empty() {
                 self.empty_since = Some(now);
             }
-            drop(job.tx.try_send(Err(Error::NotSent)));
+            let error = if now >= job.end {
+                Error::TotalTimeout
+            } else {
+                Error::NotSent
+            };
+            drop(job.tx.try_send(Err(error)));
             return;
         }
         if self.forward.is_some() && job.req.url.scheme() != "http" {
@@ -485,11 +527,11 @@ impl Session {
             }
             if self.active.is_empty() {
                 self.empty_since = Some(now);
-                if self.cfg.max_idle_per_host == 0 || self.cfg.pool_idle.is_zero() {
+                if self.cfg.max_idle_per_host == 0 {
                     self.cap.retired.store(true, SeqCst);
                 }
             }
-            x.finish(result);
+            x.finish(key, result);
         }
     }
     fn received(&mut self, mut bytes: &[u8], now: Instant) -> Result<()> {
@@ -537,9 +579,9 @@ impl Session {
                     x.idle_end = after(now, self.cfg.idle_timeout);
                     match c.poll().map_err(|e| {
                         if matches!(e, h1::HttpError::UnexpectedEof) {
-                            Error::Truncated
+                            Error::with_source(crate::ErrorKind::Truncated, e)
                         } else {
-                            Error::Protocol
+                            Error::with_source(crate::ErrorKind::Protocol, e)
                         }
                     })? {
                         h1::ClientEvent::NeedInput => break,
@@ -567,7 +609,7 @@ impl Session {
                                 *sent = 0;
                             }
                         }
-                        h1::ClientEvent::Body(b) => x.data(b),
+                        h1::ClientEvent::Body(b) => x.data(b)?,
                         h1::ClientEvent::ResponseEnd => {
                             if !c.remaining_input().is_empty() {
                                 return Err(Error::Protocol);
@@ -581,7 +623,10 @@ impl Session {
                     }
                 }
                 Wire::Two(c) => {
-                    let Some(event) = c.poll().map_err(|_| Error::Protocol)? else {
+                    let Some(event) = c
+                        .poll()
+                        .map_err(|e| Error::with_source(crate::ErrorKind::Protocol, e))?
+                    else {
                         break;
                     };
                     let key = match event {
@@ -621,7 +666,7 @@ impl Session {
                         }
                         Event::Informational { status, .. } => {
                             x.interim += 1;
-                            if x.interim > MAX_H2_INTERIM {
+                            if x.interim > u16::from(self.cfg.limits.h2_interim) {
                                 failure = Some((key, Error::Limit));
                             }
                             if status == 100 {
@@ -631,13 +676,16 @@ impl Session {
                         Event::Data {
                             data, end_stream, ..
                         } => {
-                            x.data(data);
+                            x.data(data)?;
                             if end_stream {
                                 done = Some(key);
                             }
                         }
                         Event::Trailers { .. } => done = Some(key),
-                        Event::Rejected { .. } => failure = Some((key, Error::Protocol)),
+                        Event::Rejected { reason, .. } => {
+                            failure =
+                                Some((key, Error::with_source(crate::ErrorKind::Protocol, reason)));
+                        }
                         Event::Reset { code, remote, .. } => {
                             failure = Some((
                                 key,
@@ -667,13 +715,14 @@ impl Session {
             if !c.awaiting_ping() {
                 self.ping_end = None;
             }
-            self.cap
-                .max
-                .store(STREAMS.min(c.stream_limit() as usize), SeqCst);
+            self.cap.max.store(
+                self.cfg.limits.h2_streams.min(c.stream_limit() as usize),
+                SeqCst,
+            );
         }
         Ok(())
     }
-    fn tick(&mut self, now: Instant) -> Result<Instant> {
+    fn tick(&mut self, now: Instant) -> Result<Option<Instant>> {
         let mut next = after(now, self.cfg.total_timeout.max(Duration::from_secs(1)));
         if let Wire::Two(c) = &mut self.wire
             && let Some(interval) = self.cfg.ping_interval.filter(|d| !d.is_zero())
@@ -694,7 +743,7 @@ impl Session {
         let mut failed = Vec::new();
         for (&key, x) in &mut self.active {
             let pipe = &x.job.pipe;
-            let n = std::mem::take(&mut pipe.data.lock().map_err(|_| Error::Transport)?.released);
+            let n = pipe.released.swap(0, SeqCst);
             if n > 0 {
                 if let Wire::Two(c) = &mut self.wire {
                     c.release(key, n);
@@ -722,17 +771,17 @@ impl Session {
             if self.cap.retired.load(SeqCst)
                 || self.forward.is_some() && self.cap.used.load(SeqCst) == 0
             {
-                return Err(Error::NotSent);
+                return Ok(None);
             }
             if let Some(start) = self.empty_since {
                 let expiry = after(start, self.cfg.pool_idle);
                 if now >= expiry {
-                    return Err(Error::NotSent);
+                    return Ok(None);
                 }
                 next = next.min(expiry);
             }
         }
-        Ok(next)
+        Ok(Some(next))
     }
 }
 
@@ -816,7 +865,7 @@ impl Session {
     fn readable(&self) -> bool {
         self.active
             .get(&H1)
-            .is_none_or(|x| x.job.pipe.data.lock().unwrap().bytes.len() < H1_READ_AHEAD)
+            .is_none_or(|x| x.job.pipe.buffered.load(SeqCst) < self.cfg.limits.h1_read_ahead)
     }
 }
 
@@ -824,18 +873,19 @@ pub(super) fn spawn(
     transport: Transport,
     cfg: Arc<Config>,
     driver: Driver,
+    admission: async_lock::SemaphoreGuardArc,
 ) -> Result<(Entry, Reservation)> {
     if transport.forward.is_some() && transport.protocol != Protocol::Http1 {
         return Err(Error::Invalid);
     }
     let protocol = transport.protocol;
-    let (tx, rx) = async_channel::bounded(STREAMS);
+    let (tx, rx) = async_channel::bounded(cfg.limits.h2_streams);
     let cap = Arc::new(Capacity::default());
     cap.max.store(
         if protocol == Protocol::Http1 {
             1
         } else {
-            STREAMS
+            cfg.limits.h2_streams
         },
         SeqCst,
     );
@@ -844,7 +894,11 @@ pub(super) fn spawn(
             Box::new(h1::ClientConn::with_limits(
                 h1::Limits::new()
                     .with_max_body(u64::MAX)
-                    .with_max_header_bytes(MAX_H1_RESPONSE_HEAD_BYTES),
+                    .try_with_max_header_bytes(cfg.limits.h1_response_head_bytes)
+                    .map_err(|_| Error::Invalid)?
+                    .try_with_max_headers(cfg.limits.h1_response_fields)
+                    .map_err(|_| Error::Invalid)?
+                    .with_max_interim(cfg.limits.h1_interim),
             )),
             Vec::new(),
             0,
@@ -854,10 +908,10 @@ pub(super) fn spawn(
                 .stream_window(65535)
                 .connection_window(1 << 23)
                 .adaptive_window(true)
-                .max_header_list_size(MAX_H2_RESPONSE_HEADER_LIST_SIZE),
+                .max_header_list_size(cfg.limits.h2_response_header_list_size),
         ))),
     };
-    let now = cfg.clock.now();
+    let now = cfg.clock.now_on(driver);
     let entry = Entry {
         tx,
         cap: std::sync::Arc::<_>::clone(&cap),
@@ -880,13 +934,17 @@ pub(super) fn spawn(
         probe_bytes: 0,
         turn: H1,
     };
-    let task = pump(session, transport.io, rx);
+    let task = async move {
+        let _admission = admission;
+        pump(session, transport.io, rx, driver).await;
+    };
     match driver {
+        #[cfg(feature = "blocking")]
         Driver::Blocking => {
             std::thread::Builder::new()
                 .name("straumr-http".into())
                 .spawn(move || futures_lite::future::block_on(task))
-                .map_err(|_| Error::Connect)?;
+                .map_err(|e| Error::with_source(crate::ErrorKind::Spawn, e))?;
         }
         #[cfg(feature = "tokio")]
         Driver::Tokio => {
@@ -896,17 +954,19 @@ pub(super) fn spawn(
     Ok((entry, reservation))
 }
 
-async fn pump(mut s: Session, mut io: Box<dyn Duplex>, rx: Receiver<Job>) {
+async fn pump(mut s: Session, mut io: Box<dyn Duplex>, rx: Receiver<Job>, driver: Driver) {
     let mut rx = Box::pin(rx);
     let mut timer = None;
     let mut buf = vec![0; BODY_BLOCK];
     let mut flush = false;
     let result: Result<()> = std::future::poll_fn(|cx| {
         // Limit work per wake even when both ends are continuously ready.
-        for _ in 0..32 {
-            let now = s.cfg.clock.now();
+        for _ in 0..PUMP_STEPS_PER_POLL {
+            let now = s.cfg.clock.now_on(driver);
             let mut progress = false;
-            let next = s.tick(now)?;
+            let Some(next) = s.tick(now)? else {
+                return Poll::Ready(Ok(()));
+            };
             if s.readable() {
                 match Pin::new(&mut io).poll_read(cx, &mut buf) {
                     Poll::Ready(Ok(n)) => {
@@ -916,7 +976,12 @@ async fn pump(mut s: Session, mut io: Box<dyn Duplex>, rx: Receiver<Job>) {
                         }
                         progress = true;
                     }
-                    Poll::Ready(Err(_)) => return Poll::Ready(Err(Error::Transport)),
+                    Poll::Ready(Err(e)) => {
+                        return Poll::Ready(Err(Error::with_source(
+                            crate::ErrorKind::Transport,
+                            e,
+                        )));
+                    }
                     Poll::Pending => {}
                 }
             }
@@ -935,12 +1000,24 @@ async fn pump(mut s: Session, mut io: Box<dyn Duplex>, rx: Receiver<Job>) {
                 if s.forward_head > 0
                     && let Some(proxy) = &mut s.forward
                 {
-                    proxy
-                        .before_write()
-                        .map_err(|e| if s.wrote_head { Error::Transport } else { e })?;
+                    proxy.before_write().map_err(|e| {
+                        if s.wrote_head {
+                            Error::with_source(ErrorKind::Transport, e)
+                        } else {
+                            e
+                        }
+                    })?;
                 }
                 match Pin::new(&mut io).poll_write(cx, s.wire.output()) {
-                    Poll::Ready(Ok(0) | Err(_)) => return Poll::Ready(Err(Error::Transport)),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero).into()));
+                    }
+                    Poll::Ready(Err(e)) => {
+                        return Poll::Ready(Err(Error::with_source(
+                            crate::ErrorKind::Transport,
+                            e,
+                        )));
+                    }
                     Poll::Ready(Ok(n)) => {
                         // Time queued behind a blocked upload counts, but a
                         // partial write toward the probe is still progress.
@@ -972,16 +1049,21 @@ async fn pump(mut s: Session, mut io: Box<dyn Duplex>, rx: Receiver<Job>) {
             if flush && s.wire.output().is_empty() {
                 match Pin::new(&mut io).poll_flush(cx) {
                     Poll::Ready(Ok(())) => flush = false,
-                    Poll::Ready(Err(_)) => return Poll::Ready(Err(Error::Transport)),
+                    Poll::Ready(Err(e)) => {
+                        return Poll::Ready(Err(Error::with_source(
+                            crate::ErrorKind::Transport,
+                            e,
+                        )));
+                    }
                     Poll::Pending => {}
                 }
             }
             if !progress {
                 let (deadline, sleep) =
-                    timer.get_or_insert_with(|| (next, s.cfg.clock.sleep_until(next)));
+                    timer.get_or_insert_with(|| (next, s.cfg.clock.sleep_on(next, driver)));
                 if *deadline != next {
                     *deadline = next;
-                    *sleep = s.cfg.clock.sleep_until(next);
+                    *sleep = s.cfg.clock.sleep_on(next, driver);
                 }
                 if sleep.as_mut().poll(cx).is_pending() {
                     return Poll::Pending;
@@ -999,7 +1081,7 @@ async fn pump(mut s: Session, mut io: Box<dyn Duplex>, rx: Receiver<Job>) {
     while let Ok(job) = rx.try_recv() {
         drop(job.tx.try_send(Err(Error::NotSent)));
     }
-    for (_, x) in s.active {
-        x.finish(result);
+    for (key, x) in s.active {
+        x.finish(key, result.clone());
     }
 }

@@ -15,7 +15,10 @@
 //!     let config = Config {
 //!         connection: ConnectionPolicy::CancelOnDisconnect,
 //!         connection_timeout: Some(Duration::from_secs(300)),
-//!         head_timeout: Duration::from_secs(10),
+//!         head_timeouts: straumr_server::HeadTimeouts {
+//!             head: Duration::from_secs(10),
+//!             idle: None,
+//!         },
 //!         body_timeout: Duration::from_secs(120),
 //!         write_timeout: Duration::from_secs(300),
 //!         limits: Limits::new().with_max_body(u64::MAX),
@@ -79,7 +82,6 @@ use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::mpsc;
-use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 /// A stream whose next blocking operation can be bounded by a timeout.
@@ -157,10 +159,12 @@ pub struct Config {
     pub route_unknown_expectations: bool,
     /// Optional total budget from acceptance across requests and phases.
     pub connection_timeout: Option<Duration>,
-    /// Time from acceptance to complete a TLS handshake. Unused without TLS.
-    pub handshake_timeout: Duration,
-    /// Time to receive the next complete head.
-    pub head_timeout: Duration,
+    pub head_timeouts: crate::HeadTimeouts,
+    /// Maximum wait, in milliseconds, between disconnect probes in a blocking handler.
+    pub disconnect_poll_interval: std::num::NonZeroU64,
+    /// Upper bound, in milliseconds, on a blocking head read before
+    /// rechecking listener shutdown or eviction.
+    pub head_read_slice: std::num::NonZeroU64,
     /// Time to collect an admitted body, including interim output.
     pub body_timeout: Duration,
     /// Time to write and flush each interim or final response.
@@ -170,12 +174,8 @@ pub struct Config {
     /// Maximum additional transport bytes to discard during lingering close.
     pub linger_bytes: usize,
     pub connection: ConnectionPolicy,
-    /// Simultaneous admitted connections. Zero rejects new connections.
-    pub max_connections: usize,
-    /// Backoff after transient accept, setup or thread-spawn failure.
-    pub accept_retry: Duration,
-    /// Time to finish active exchanges after the listener stops accepting.
-    pub drain_timeout: Duration,
+    pub tcp: crate::TcpOptions,
+    pub admission: crate::Admission,
 }
 
 impl Default for Config {
@@ -185,20 +185,23 @@ impl Default for Config {
             wall_time: crate::clock::now,
             limits: crate::Limits::new(),
             connection_timeout: None,
-            handshake_timeout: crate::clock::DEFAULT_HANDSHAKE_TIMEOUT,
-            head_timeout: Duration::from_secs(10),
+            head_timeouts: crate::HeadTimeouts::default(),
+            disconnect_poll_interval: std::num::NonZeroU64::new(5).unwrap(),
+            head_read_slice: std::num::NonZeroU64::new(100).unwrap(),
             body_timeout: crate::clock::DEFAULT_UPLOAD_TIMEOUT,
             write_timeout: crate::clock::DEFAULT_WRITE_TIMEOUT,
             linger_timeout: crate::clock::DEFAULT_LINGER_TIMEOUT,
             linger_bytes: crate::clock::DEFAULT_LINGER_BYTES,
             connection: ConnectionPolicy::Close,
+            tcp: crate::TcpOptions::default(),
             collection_limit: usize::try_from(crate::Limits::new().max_body())
                 .expect("default body limit fits usize"),
             head_errors: HeadErrors::Detailed,
             route_unknown_expectations: false,
-            max_connections: 64,
-            accept_retry: crate::clock::ACCEPT_RETRY,
-            drain_timeout: crate::clock::DEFAULT_DRAIN_TIMEOUT,
+            admission: crate::Admission {
+                max_pending: 0,
+                ..crate::Admission::default()
+            },
         }
     }
 }
@@ -303,7 +306,7 @@ where
     F: FnOnce(Result<Vec<u8>, BodyError>) -> Response,
 {
     config.validate_simple()?;
-    Driver::new(config, (config.clock)(), None, &config.clock)
+    Driver::new(config, (config.clock)(), None, None)
         .drive(&mut stream, &|head, _| simple(handler(head)))
 }
 
@@ -311,8 +314,8 @@ struct Driver<'a> {
     config: Config,
     start: Instant,
     total: Deadline,
-    clock: &'a dyn Fn() -> Instant,
-    slot: Option<&'a Slot>,
+    clock_override: Option<&'a (dyn Fn() -> Instant + Sync)>,
+    slot: Option<std::sync::Arc<Slot>>,
     discarded: Cell<bool>,
     #[cfg(feature = "tls")]
     tls: Option<&'a secure::Session>,
@@ -322,50 +325,59 @@ impl<'a> Driver<'a> {
     fn new(
         config: Config,
         start: Instant,
-        slot: Option<&'a Slot>,
-        clock: &'a dyn Fn() -> Instant,
+        slot: Option<&std::sync::Arc<Slot>>,
+        clock_override: Option<&'a (dyn Fn() -> Instant + Sync)>,
     ) -> Self {
         let total = Deadline(config.connection_timeout.and_then(|d| start.checked_add(d)));
         Self {
             config,
             start,
             total,
-            clock,
-            slot,
+            clock_override,
+            slot: slot.cloned(),
             discarded: Cell::new(false),
             #[cfg(feature = "tls")]
             tls: None,
         }
     }
 
+    fn now(&self) -> Instant {
+        self.clock_override
+            .map_or_else(self.config.clock, |clock| clock())
+    }
+
+    fn slot(&self) -> Option<&Slot> {
+        self.slot.as_deref()
+    }
+
     fn id(&self) -> u64 {
-        self.slot.map_or(0, |s| s.id)
+        self.slot().map_or(0, |s| s.id)
     }
     fn phase(&self, phase: Phase) {
-        if let Some(slot) = self.slot {
+        if let Some(slot) = self.slot() {
             slot.phase(phase);
         }
     }
     fn failure(&self, phase: Phase, error: io::Error) {
-        if let Some(slot) = self.slot {
+        if let Some(slot) = self.slot() {
             slot.failure(phase, error);
         }
     }
 
     fn remaining(&self) -> io::Result<Duration> {
-        let drain = match self.slot {
-            Some(slot) => slot.remaining(self.config.drain_timeout)?,
+        let drain = match self.slot() {
+            Some(slot) => slot.remaining(self.config.admission.drain_timeout)?,
             None => Duration::MAX,
         };
         self.total
-            .left((self.clock)())
+            .left(self.now())
             .inspect_err(|_| self.phase(Phase::Connection))
             .map(|d| d.min(drain))
     }
 
     fn left(&self, deadline: Deadline) -> io::Result<Duration> {
         let outer = self.remaining()?;
-        Ok(outer.min(deadline.left((self.clock)())?))
+        Ok(outer.min(deadline.left(self.now())?))
     }
 
     // Budget every attempt including flush and retries, and recheck after
@@ -377,28 +389,31 @@ impl<'a> Driver<'a> {
         reading: bool,
         mut op: impl FnMut(&mut S) -> io::Result<T>,
     ) -> io::Result<T> {
-        loop {
-            let budget = self.left(deadline)?.min(crate::clock::MAX_OS_TIMEOUT);
-            if reading {
-                stream.read_timeout(budget)?;
-            } else {
-                stream.write_timeout(budget)?;
-            }
-            let result = op(stream);
-            let left = self.left(deadline)?;
-            match result {
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    thread::sleep(left.min(Duration::from_millis(1)));
+        let head_reader = self.slot().filter(|slot| reading && slot.reading_head());
+        crate::clock::socket_attempt(
+            || {
+                if head_reader.is_some_and(Slot::woken) {
+                    return Err(io::ErrorKind::Interrupted.into());
                 }
-                other => return other,
-            }
-        }
+                self.left(deadline)
+            },
+            |budget| {
+                if reading {
+                    let slice = Duration::from_millis(self.config.head_read_slice.get());
+                    let budget = if head_reader.is_some() {
+                        budget.min(slice)
+                    } else {
+                        budget
+                    };
+                    stream.read_timeout(budget)?;
+                } else {
+                    stream.write_timeout(budget)?;
+                }
+                let result = op(stream);
+                self.left(deadline)?;
+                Ok(result)
+            },
+        )
     }
 
     // Only after NeedInput. A zero-length destination never indicates EOF.
@@ -487,7 +502,7 @@ impl<'a> Driver<'a> {
         mut response: Response,
     ) -> io::Result<()> {
         self.phase(Phase::Response);
-        let deadline = Deadline::new((self.clock)(), self.config.write_timeout);
+        let deadline = Deadline::new(self.now(), self.config.write_timeout);
         let mut out = Vec::new();
         let date = crate::clock::date((self.config.wall_time)());
         let result = if response.body_bytes().is_none() || response.status() < 200 {
@@ -519,7 +534,7 @@ impl<'a> Driver<'a> {
     // cap may still see a reset. Successful flush never proves delivery.
     fn close(&self, stream: &mut impl Stream, unread: bool) -> io::Result<()> {
         self.phase(Phase::Linger);
-        let deadline = Deadline::new((self.clock)(), self.config.linger_timeout);
+        let deadline = Deadline::new(self.now(), self.config.linger_timeout);
         let budget = self
             .remaining()?
             .min(self.config.write_timeout)
@@ -552,7 +567,7 @@ impl<'a> Driver<'a> {
                 }
             }
         }
-        if let Some(slot) = self.slot {
+        if let Some(slot) = self.slot() {
             slot.emit(ListenerEvent::LingerLimit { id: self.id() });
         }
         Ok(())
@@ -565,7 +580,7 @@ impl<'a> Driver<'a> {
         error: Option<crate::HttpError>,
     ) -> io::Result<()> {
         self.remaining()?;
-        if self.slot.is_some_and(|s| !s.transition(false)) {
+        if self.slot().is_some_and(|s| !s.transition(false)) {
             return Ok(());
         }
         let Some(response) = self.config.head_errors.response(error) else {
@@ -592,7 +607,7 @@ impl<'a> Driver<'a> {
         F: FnOnce(Collected, &Context<'_>) -> Reply,
     {
         let config = self.config;
-        let start = (self.clock)();
+        let start = self.now();
         let deadline = Deadline::new(start, config.body_timeout);
         self.phase(Phase::Body);
         let over_limit =
@@ -643,15 +658,20 @@ impl<'a> Driver<'a> {
         let mut start = self.start;
         loop {
             self.phase(Phase::Head);
-            let head_deadline = Deadline::new(start, config.head_timeout);
+            let idle = config
+                .head_timeouts
+                .idle
+                .filter(|_| conn.requests_served() != 0 && conn.remaining_input().is_empty());
+            let mut head_deadline = Deadline::new(start, idle.unwrap_or(config.head_timeouts.head));
+            let mut waiting_for_head = idle.is_some();
             let (decision, expect, framing) = loop {
-                if self.slot.is_some_and(Slot::stopping) {
+                if self.slot().is_some_and(Slot::stopping) {
                     return Ok(());
                 }
                 self.remaining()?;
                 let event = conn.poll();
                 self.remaining()?;
-                if head_deadline.left((self.clock)()).is_err() {
+                if head_deadline.left(self.now()).is_err() {
                     self.failure(Phase::Head, io::ErrorKind::TimedOut.into());
                     if matches!(
                         conn.progress(),
@@ -663,7 +683,7 @@ impl<'a> Driver<'a> {
                 }
                 match event {
                     Ok(ServerEvent::Request(head)) => {
-                        if self.slot.is_some_and(|s| !s.transition(false)) {
+                        if self.slot().is_some_and(|s| !s.transition(false)) {
                             return Ok(());
                         }
                         self.left(head_deadline)?;
@@ -687,8 +707,17 @@ impl<'a> Driver<'a> {
                             // disambiguate the HTTP/2 preface.
                             .max(straumr_http_core::H2_PREFACE.len())
                             .saturating_sub(conn.remaining_input().len());
-                        if let Err(e) = self.receive(stream, &mut conn, head_deadline, cap) {
-                            if self.slot.is_some_and(Slot::stopping) {
+                        let idle =
+                            conn.requests_served() != 0 && conn.progress() == crate::Progress::Idle;
+                        if idle && let Some(slot) = self.slot() {
+                            slot.idle(true);
+                        }
+                        let received = self.receive(stream, &mut conn, head_deadline, cap);
+                        if idle && let Some(slot) = self.slot() {
+                            slot.idle(false);
+                        }
+                        if let Err(e) = received {
+                            if self.slot().is_some_and(Slot::stopping) {
                                 return Ok(());
                             }
                             self.remaining()?;
@@ -700,6 +729,10 @@ impl<'a> Driver<'a> {
                                 return Ok(());
                             }
                             return self.head_error(stream, &mut conn, None);
+                        }
+                        if waiting_for_head {
+                            waiting_for_head = false;
+                            head_deadline = Deadline::new(self.now(), config.head_timeouts.head);
                         }
                     }
                     Ok(ServerEvent::RequestEnd) => continue,
@@ -714,18 +747,18 @@ impl<'a> Driver<'a> {
                     self.admitted(stream, &mut conn, framing, expect, complete)?
                 }
             };
-            if early || self.slot.is_some_and(Slot::stopping) {
+            if early || self.slot().is_some_and(Slot::stopping) {
                 conn.set_keep_alive(false);
             }
             self.remaining()?;
             self.send(stream, &mut conn, response)?;
             if !conn.keep_alive()
                 || conn.is_upgraded()
-                || self.slot.is_some_and(|s| !s.transition(true))
+                || self.slot().is_some_and(|s| !s.transition(true))
             {
                 return self.close(stream, early || !conn.remaining_input().is_empty());
             }
-            start = (self.clock)();
+            start = self.now();
         }
     }
 }

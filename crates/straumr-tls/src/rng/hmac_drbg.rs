@@ -16,10 +16,10 @@ use crate::hash::{Digest, Hmac};
 /// NIST known-answer vectors.
 ///
 /// SP 800-90A §10.1.2.4 mandates reseeding before the counter exceeds `2^48`
-/// (the "reseed_interval"). This implementation enforces the limit: once
-/// reached, [`generate`](Self::generate) panics until [`reseed`](Self::reseed)
-/// is called. Per SP 800-90A the panic-vs-error choice is implementation
-/// defined; panic is the conservative behaviour for a CSPRNG.
+/// ([`RESEED_INTERVAL`](Self::RESEED_INTERVAL)). This implementation
+/// enforces the limit: once reached, [`generate`](Self::generate) and
+/// `try_fill_bytes` report [`RngError::Unavailable`] until
+/// [`reseed`](Self::reseed) is called.
 ///
 /// # Production use - fork safety and reseeding
 ///
@@ -42,7 +42,7 @@ use crate::hash::{Digest, Hmac};
 ///   the operating system CSPRNG, typically [`OsRng`][super::OsRng].
 /// * **Long-running processes.** Per SP 800-90A §10.1.2.4 the DRBG must
 ///   be reseeded before the counter exceeds `2^48` draws; this type
-///   panics on overflow but the caller is responsible for *invoking*
+///   refuses to draw past it, but the caller is responsible for *invoking*
 ///   [`reseed`](Self::reseed) with fresh entropy before that point.
 ///
 /// For one-shot key generation, signatures, and other transient secrets
@@ -60,9 +60,6 @@ pub struct HmacDrbg<D: Digest> {
     reseed_counter: u64,
 }
 
-/// SP 800-90A §10.1.2.4 reseed interval for HMAC-DRBG: `2^48` requests.
-const RESEED_INTERVAL: u64 = 1u64 << 48;
-
 /// SP 800-90A Table 2 `max_number_of_bits_per_request` for HMAC-DRBG:
 /// `2^19` bits = 65_536 bytes. [`HmacDrbg::generate`] satisfies larger
 /// fills by internally splitting them into multiple requests (ratcheting
@@ -70,6 +67,11 @@ const RESEED_INTERVAL: u64 = 1u64 << 48;
 const MAX_BYTES_PER_REQUEST: usize = 1 << 16;
 
 impl<D: Digest> HmacDrbg<D> {
+    /// SP 800-90A §10.1.2.4 reseed interval for HMAC-DRBG: the requests one
+    /// instantiation or reseed may serve, `2^48`. A fill larger than 64 KiB
+    /// counts as one request per 64 KiB.
+    pub const RESEED_INTERVAL: u64 = 1u64 << 48;
+
     /// Instantiates the DRBG from `entropy`, a `nonce`, and an optional
     /// `personalization` string (`nonce` / `personalization` may be empty;
     /// `entropy` must not be).
@@ -178,31 +180,34 @@ impl<D: Digest> HmacDrbg<D> {
     /// at most 65_536 bytes produce byte-identical output to previous
     /// releases.
     ///
-    /// # Panics
-    /// Panics if the per-instance request count would exceed SP 800-90A's
-    /// reseed interval (`2^48`). Call [`reseed`](Self::reseed) before that
-    /// happens.
-    pub fn generate(&mut self, out: &mut [u8], additional: &[u8]) {
+    /// # Errors
+    /// [`RngError::Unavailable`], with `out` untouched, when the requests
+    /// would take the per-instance count past SP 800-90A's reseed interval
+    /// ([`Self::RESEED_INTERVAL`]). Call [`reseed`](Self::reseed) before
+    /// that happens.
+    pub fn generate(&mut self, out: &mut [u8], additional: &[u8]) -> Result<(), RngError> {
+        let requests = out.len().div_ceil(MAX_BYTES_PER_REQUEST).max(1) as u64;
+        if self.reseed_counter.saturating_add(requests) > Self::RESEED_INTERVAL {
+            return Err(RngError::Unavailable);
+        }
         if out.len() <= MAX_BYTES_PER_REQUEST {
             self.generate_request(out, additional);
-            return;
+            return Ok(());
         }
         let mut first = true;
         for chunk in out.chunks_mut(MAX_BYTES_PER_REQUEST) {
             self.generate_request(chunk, if first { additional } else { &[] });
             first = false;
         }
+        Ok(())
     }
 
     /// One SP 800-90A `HMAC_DRBG_Generate` request (`out` must satisfy
-    /// `max_number_of_bits_per_request`; [`generate`](Self::generate)
-    /// enforces that by splitting).
+    /// `max_number_of_bits_per_request`, and the reseed interval must have
+    /// room; [`generate`](Self::generate) checks both).
     fn generate_request(&mut self, out: &mut [u8], additional: &[u8]) {
         debug_assert!(out.len() <= MAX_BYTES_PER_REQUEST);
-        assert!(
-            self.reseed_counter < RESEED_INTERVAL,
-            "HMAC-DRBG reseed interval exceeded (SP 800-90A §10.1.2.4); call reseed() first"
-        );
+        debug_assert!(self.reseed_counter < Self::RESEED_INTERVAL);
         if !additional.is_empty() {
             self.update(&[additional]);
         }
@@ -235,20 +240,20 @@ impl<D: Digest> Drop for HmacDrbg<D> {
 impl<D: Digest> crate::zeroize::ZeroizeOnDrop for HmacDrbg<D> {}
 
 impl<D: Digest> RngCore for HmacDrbg<D> {
+    /// The trait's infallible draw, which like every [`RngCore`] source
+    /// panics when it cannot deliver: here, past the reseed interval.
+    /// [`try_fill_bytes`](RngCore::try_fill_bytes) reports it instead.
     #[inline]
     fn fill_bytes(&mut self, dest: &mut [u8]) {
-        self.generate(dest, &[]);
+        self.generate(dest, &[]).expect(
+            "HMAC-DRBG reseed interval exceeded (SP 800-90A §10.1.2.4); call reseed() first",
+        );
     }
 
     /// The fallible draw: an exhausted reseed interval is
-    /// [`RngError::Unavailable`] rather than the panic of [`generate`](Self::generate).
+    /// [`RngError::Unavailable`].
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
-        let requests = dest.len().div_ceil(MAX_BYTES_PER_REQUEST).max(1) as u64;
-        if self.reseed_counter.saturating_add(requests) > RESEED_INTERVAL {
-            return Err(RngError::Unavailable);
-        }
-        self.generate(dest, &[]);
-        Ok(())
+        self.generate(dest, &[])
     }
 }
 
@@ -262,10 +267,17 @@ mod tests {
     #[test]
     fn try_fill_reports_exhausted_reseed_interval() {
         let mut d = HmacDrbg::<Sha256>::new(b"entropy-entropy-entropy", b"nonce", &[]);
-        d.reseed_counter = RESEED_INTERVAL - 1;
+        d.reseed_counter = HmacDrbg::<Sha256>::RESEED_INTERVAL - 1;
         let mut out = [0u8; 16];
         assert_eq!(d.try_fill_bytes(&mut out), Ok(()));
         assert_eq!(d.try_fill_bytes(&mut out), Err(RngError::Unavailable));
+        // `generate` reports it too, and leaves the buffer alone.
+        let mut untouched = [0x5au8; 16];
+        assert_eq!(d.generate(&mut untouched, b"x"), Err(RngError::Unavailable));
+        assert_eq!(untouched, [0x5a; 16]);
+        // A reseed restores it.
+        d.reseed(b"fresh-entropy", &[]);
+        assert_eq!(d.generate(&mut untouched, &[]), Ok(()));
     }
     use crate::test_util::from_hex;
 
@@ -286,8 +298,8 @@ mod tests {
 
         let mut drbg = HmacDrbg::<Sha256>::new(&entropy, &nonce, &[]);
         let mut buf = [0u8; 128];
-        drbg.generate(&mut buf, &[]); // discarded
-        drbg.generate(&mut buf, &[]);
+        drbg.generate(&mut buf, &[]).unwrap(); // discarded
+        drbg.generate(&mut buf, &[]).unwrap();
         assert_eq!(buf, expected);
     }
 
@@ -357,13 +369,13 @@ mod tests {
                 (100, b""),
                 (1, b"x"),
             ] {
-                a.generate(&mut x[..len], add);
+                a.generate(&mut x[..len], add).unwrap();
                 r.generate(&mut y[..len], add);
                 assert_eq!(x[..len], y[..len], "{} len {len}", D::OUTPUT_LEN);
             }
             a.reseed(b"fresh-entropy", b"more");
             r.update(&[b"fresh-entropy", b"more"]);
-            a.generate(&mut x[..48], &[]);
+            a.generate(&mut x[..48], &[]).unwrap();
             r.generate(&mut y[..48], &[]);
             assert_eq!(x[..48], y[..48], "{} after reseed", D::OUTPUT_LEN);
         }
@@ -438,12 +450,12 @@ mod tests {
 
         const TOTAL: usize = MAX_BYTES_PER_REQUEST + 1000;
         let mut whole = [0u8; TOTAL];
-        a.generate(&mut whole, b"addl");
+        a.generate(&mut whole, b"addl").unwrap();
 
         let mut parts = [0u8; TOTAL];
         let (first, rest) = parts.split_at_mut(MAX_BYTES_PER_REQUEST);
-        b.generate(first, b"addl");
-        b.generate(rest, &[]);
+        b.generate(first, b"addl").unwrap();
+        b.generate(rest, &[]).unwrap();
 
         assert_eq!(whole, parts);
         // Two internal requests each: counters must agree and have advanced.
@@ -457,7 +469,7 @@ mod tests {
     fn at_cap_fill_is_single_request() {
         let mut a = HmacDrbg::<Sha256>::new(b"entropy", b"nonce", &[]);
         let mut buf = [0u8; MAX_BYTES_PER_REQUEST];
-        a.generate(&mut buf, &[]);
+        a.generate(&mut buf, &[]).unwrap();
         assert_eq!(a.reseed_counter, 2);
     }
 
@@ -528,7 +540,7 @@ mod tests {
                 let len = next() as usize % 130;
                 let add = &bytes[next() as usize % 100..][..next() as usize % 3 * 17];
                 let (mut a, mut b) = ([0u8; 130], [0u8; 130]);
-                d.generate(&mut a[..len], add);
+                d.generate(&mut a[..len], add).unwrap();
                 r.generate(&mut b[..len], add);
                 assert_eq!(a[..len], b[..len]);
                 if next() % 3 == 0 {

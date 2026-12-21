@@ -260,7 +260,7 @@ fn drain_ends_on_time() {
         Response::new(204)
     });
     let mut server = Server::new(app);
-    server.drain_timeout = SHORT;
+    server.admission.drain_timeout = SHORT;
     let server = Running::start(server);
     let mut stuck = server.connect();
     stuck.write_all(&get("/stuck")).unwrap();
@@ -299,7 +299,7 @@ fn slow_clients() {
     });
     let (events, failures) = mpsc::sync_channel(16);
     let mut server = Server::new(app).with_events(events);
-    server.config.head_timeout = SHORT;
+    server.config.head_timeouts.head = SHORT;
     server.config.upload_timeout = SHORT;
     server.config.write_timeout = SHORT;
     server.config.linger_timeout = SHORT;
@@ -359,9 +359,9 @@ fn idle_peers_make_room_and_busy_ones_do_not() {
     });
     let (tx, events) = mpsc::sync_channel(8);
     let mut server = Server::new(app).with_events(tx);
-    server.max_connections = 1;
-    server.max_pending = 1;
-    server.admission_timeout = SHORT;
+    server.admission.max_connections = 1;
+    server.admission.max_pending = 1;
+    server.admission.admission_timeout = SHORT;
     let server = Running::start(server);
     let mut idle = server.connect();
     idle.write_all(&get("/")).unwrap();

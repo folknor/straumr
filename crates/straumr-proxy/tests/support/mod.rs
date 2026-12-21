@@ -41,7 +41,8 @@ pub fn identity(alpn: &[&[u8]]) -> (Config, TlsPolicy) {
         .os_rng()
         .alpn(alpn.iter().map(|p| p.to_vec()).collect())
         .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key))
-        .build();
+        .build()
+        .unwrap();
     (config, TlsPolicy::with_roots(roots))
 }
 

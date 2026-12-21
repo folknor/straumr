@@ -43,8 +43,8 @@ fn scale_idle_blocking() {
     let mut app = App::default();
     app.blocking_route("GET", "/", 0, |_| Response::new(204));
     let mut server = Server::new(app).tcp(listener);
-    server.max_connections = N + 1;
-    server.config.idle_timeout = Duration::from_secs(180);
+    server.admission.max_connections = N + 1;
+    server.config.head_timeouts.idle = Some(Duration::from_secs(180));
     let stop = server.shutdown_handle();
     let running = std::thread::spawn(move || server.serve());
     let (rss, threads) = (status("VmRSS:"), status("Threads:"));

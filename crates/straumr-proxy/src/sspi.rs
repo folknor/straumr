@@ -1,5 +1,6 @@
 //! Negotiate and NTLM from the Windows security support provider.
 #![allow(unsafe_code)]
+use crate::system::wide;
 use crate::{
     Credentials, Error, Proxy, Result,
     auth::{Exchange, LoginPolicy, LoginProvider, LoginScheme},
@@ -49,9 +50,6 @@ struct Client {
 // thread at a time.
 unsafe impl Send for Client {}
 
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
-}
 impl Client {
     fn new(scheme: LoginScheme, host: &str, login: Option<&Credentials>) -> Result<Self> {
         let units = |bytes: &[u8]| -> Result<Vec<u16>> {
@@ -61,28 +59,31 @@ impl Client {
         };
         let mut parts = login
             .map(|c| {
-                let (domain, user) = match c.user.iter().position(|b| *b == b'\\') {
-                    Some(i) => (&c.user[..i], &c.user[i + 1..]),
-                    None => (&b""[..], &c.user[..]),
-                };
+                let user = std::str::from_utf8(&c.user)
+                    .map_err(|_| Error::Invalid("Windows credentials"))?;
+                let (domain, user) = crate::auth::windows_account(user);
                 Ok::<_, Error>((
-                    units(user)?,
-                    units(domain)?,
+                    user.encode_utf16().collect::<Vec<_>>(),
+                    domain.encode_utf16().collect::<Vec<_>>(),
                     straumr_tls::Zeroizing::new(units(&c.password)?),
                 ))
             })
             .transpose()?;
+        let length = |len| u32::try_from(len).map_err(|_| Error::Invalid("Windows credentials"));
         let identity = parts
             .as_mut()
-            .map(|(user, domain, password)| SEC_WINNT_AUTH_IDENTITY_W {
-                User: user.as_mut_ptr(),
-                UserLength: user.len() as u32,
-                Domain: domain.as_mut_ptr(),
-                DomainLength: domain.len() as u32,
-                Password: password.as_mut_ptr(),
-                PasswordLength: password.len() as u32,
-                Flags: SEC_WINNT_AUTH_IDENTITY_UNICODE,
-            });
+            .map(|(user, domain, password)| {
+                Ok::<_, Error>(SEC_WINNT_AUTH_IDENTITY_W {
+                    User: user.as_mut_ptr(),
+                    UserLength: length(user.len())?,
+                    Domain: domain.as_mut_ptr(),
+                    DomainLength: length(domain.len())?,
+                    Password: password.as_mut_ptr(),
+                    PasswordLength: length(password.len())?,
+                    Flags: SEC_WINNT_AUTH_IDENTITY_UNICODE,
+                })
+            })
+            .transpose()?;
         let package = wide(scheme.name());
         let mut credential = EMPTY;
         let mut expiry = 0;
@@ -119,11 +120,16 @@ impl Exchange for Client {
         if self.done {
             return Ok(None);
         }
-        let mut input = token.map(|t| SecBuffer {
-            cbBuffer: t.len() as u32,
-            BufferType: SECBUFFER_TOKEN,
-            pvBuffer: t.as_ptr().cast_mut().cast(),
-        });
+        let mut input = token
+            .map(|t| {
+                Ok::<_, Error>(SecBuffer {
+                    cbBuffer: u32::try_from(t.len())
+                        .map_err(|_| Error::Invalid("SSPI token length"))?,
+                    BufferType: SECBUFFER_TOKEN,
+                    pvBuffer: t.as_ptr().cast_mut().cast(),
+                })
+            })
+            .transpose()?;
         let input = input.as_mut().map(|b| SecBufferDesc {
             ulVersion: SECBUFFER_VERSION,
             cBuffers: 1,

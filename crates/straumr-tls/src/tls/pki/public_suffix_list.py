@@ -14,6 +14,9 @@ Pipe the current list in and redirect stdout to the chosen output file:
 
 Use `--check public_suffix_list.dat` with the recorded input to verify
 the checked-in table. Nothing is fetched when the crate builds or runs.
+The input is not vendored, so the gate cannot regenerate the table; a test
+in public_suffix.rs holds the header, the pin below and the crate's NOTICE
+to the same revision and digest. A new list updates all three.
 """
 
 import argparse

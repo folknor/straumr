@@ -1101,7 +1101,16 @@ impl ServerConn {
     /// assert!(conn.shrink_idle());
     /// ```
     pub fn shrink_idle(&mut self) -> bool {
+        self.shrink_idle_above(0)
+    }
+
+    /// Release idle storage if the input allocation exceeds `retained_bytes`.
+    /// Buffered requests are kept regardless of their size.
+    pub fn shrink_idle_above(&mut self, retained_bytes: usize) -> bool {
         if self.progress() != Progress::Idle || self.state != ReqState::Head {
+            return false;
+        }
+        if self.buf.storage_capacity() <= retained_bytes {
             return false;
         }
         self.buf.unpin();
@@ -1850,29 +1859,37 @@ mod tests {
             long_trailers.extend_from_slice(b"\r\n");
         }
         let tiny = Limits::new()
-            .with_max_start_line(16)
-            .with_max_header_bytes(26);
+            .try_with_max_start_line(16)
+            .unwrap()
+            .try_with_max_header_bytes(26)
+            .unwrap();
         let cases = [
             (&minimal[..], tiny, (2_000, 0)),
             (
                 &minimal[..],
-                Limits::new().with_max_head_bytes(42),
+                Limits::new().try_with_max_head_bytes(42).unwrap(),
                 (2_000, 0),
             ),
             (
                 long_target.as_bytes(),
                 Limits::new()
-                    .with_max_start_line(1 << 20)
-                    .with_max_header_bytes(26)
-                    .with_max_trailer_bytes(2),
+                    .try_with_max_start_line(1 << 20)
+                    .unwrap()
+                    .try_with_max_header_bytes(26)
+                    .unwrap()
+                    .try_with_max_trailer_bytes(2)
+                    .unwrap(),
                 (5, 0),
             ),
             (
                 &long_trailers[..],
                 Limits::new()
-                    .with_max_start_line(32)
-                    .with_max_header_bytes(64)
-                    .with_max_trailer_bytes(32 * 1024),
+                    .try_with_max_start_line(32)
+                    .unwrap()
+                    .try_with_max_header_bytes(64)
+                    .unwrap()
+                    .try_with_max_trailer_bytes(32 * 1024)
+                    .unwrap(),
                 (20, 60),
             ),
         ];
