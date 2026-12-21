@@ -2,7 +2,7 @@
 //! and 5. A driver moves bytes, owns the clock and makes the connections.
 use crate::{
     Error, Result, Scheme,
-    auth::{Exchange, LoginProvider, LoginScheme},
+    auth::{Exchange, LoginProvider, LoginScheme, LoginVerdict},
     digest::Session,
     proxy::{Proxy, Target, bare, ip},
 };
@@ -127,11 +127,9 @@ pub struct Handshake {
     /// The next request, queued once the body of a 407 has been read.
     next: Vec<u8>,
     disclosed: bool,
-    accepted: bool,
+    verdict: LoginVerdict,
     /// The Digest nonce the last request answered.
     digest: Option<Arc<Session>>,
-    /// A new nonce replaced one that went stale, which happens once.
-    renewed: bool,
 }
 
 impl Handshake {
@@ -170,9 +168,8 @@ impl Handshake {
             legs: 1,
             next: Vec::new(),
             disclosed: false,
-            accepted: false,
+            verdict: LoginVerdict::Unknown,
             digest: None,
-            renewed: false,
         };
         match proxy.scheme {
             Scheme::Http | Scheme::Https => {
@@ -253,6 +250,9 @@ impl Handshake {
     /// An error is final.
     pub fn received(&mut self, bytes: &[u8]) -> Result<()> {
         let result = self.accept(bytes);
+        if matches!(result, Err(Error::AuthenticationRejected)) {
+            self.verdict = LoginVerdict::Refused;
+        }
         if result.is_err() {
             self.state = State::Failed;
         }
@@ -275,7 +275,11 @@ impl Handshake {
     /// The login succeeded. An HTTP proxy may open a tunnel without having
     /// looked at the credentials, which this cannot tell apart.
     pub fn accepted(&self) -> bool {
-        self.accepted
+        matches!(self.verdict, LoginVerdict::Accepted)
+    }
+
+    pub(crate) fn verdict(&self) -> &LoginVerdict {
+        &self.verdict
     }
 
     fn accept(&mut self, bytes: &[u8]) -> Result<()> {
@@ -404,16 +408,19 @@ impl Handshake {
                 {
                     exchange.step(Some(&token?))?;
                 }
-                if let Some(session) = &self.digest {
-                    session.prove();
-                }
-                self.accepted = true;
+                self.verdict = self.judge(status, &fields);
                 self.state = State::Open;
                 Ok(())
             }
             (None, 407) => self.challenged(&fields),
             (None, status) => Err(Error::Refused { status }),
         }
+    }
+
+    fn judge(&self, status: u16, fields: &Fields<'_>) -> LoginVerdict {
+        LoginVerdict::judge(status, self.disclosed, self.digest.as_deref(), || {
+            fields.all("proxy-authenticate")
+        })
     }
 
     fn challenged(&mut self, fields: &Fields<'_>) -> Result<()> {
@@ -491,21 +498,11 @@ impl Handshake {
         if self.proxy.credentials.is_none() || self.own_authorization() {
             return Ok(None);
         }
-        let Some((session, stale)) = Session::pick(fields.all("proxy-authenticate")) else {
-            return Ok(None);
+        let session = match self.judge(407, fields) {
+            LoginVerdict::Retry(session) => session,
+            LoginVerdict::Refused => return Err(Error::AuthenticationRejected),
+            LoginVerdict::Unknown | LoginVerdict::Accepted => return Ok(None),
         };
-        if crate::auth::password_refused(
-            self.disclosed,
-            self.digest.as_deref(),
-            Some(stale),
-            fields
-                .all("proxy-authenticate")
-                .any(crate::digest::offers_basic),
-        ) || self.renewed
-        {
-            return Err(Error::AuthenticationRejected);
-        }
-        self.renewed = self.digest.is_some();
         let login = self
             .proxy
             .credentials
@@ -513,7 +510,7 @@ impl Handshake {
             .ok_or(Error::AuthenticationRequired)?;
         let value =
             session.authorization(login, "CONNECT", &self.authority(), self.entropy.as_ref())?;
-        self.digest = Some(Arc::new(session));
+        self.digest = Some(session);
         Ok(Some(value.as_bytes().to_vec()))
     }
     /// Answer the first request with a nonce from an earlier login.
@@ -665,7 +662,7 @@ impl Handshake {
                 if code != 0 {
                     return Err(Error::AuthenticationRejected);
                 }
-                self.accepted = true;
+                self.verdict = LoginVerdict::Accepted;
                 self.socks5_request();
             }
             State::Socks5 => {

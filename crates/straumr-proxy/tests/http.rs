@@ -214,8 +214,9 @@ mod pac {
     }
     fn system(url: &str, failure: PacFailure) -> Resolver {
         let mut s = SystemSettings::new(Origin::Application);
-        s.pac_url = Some(url.into());
-        s.https = Some(straumr_proxy::Proxy::parse("manual:1").unwrap());
+        s.pac = Some(straumr_proxy::PacSource::Location(url.into()));
+        s.proxies.https =
+            straumr_proxy::ProxySlot::Set(straumr_proxy::Proxy::parse("manual:1").unwrap());
         Resolver::builder()
             .environment([("", ""); 0])
             .settings(s)
@@ -458,6 +459,130 @@ fn redirect_distinguishes_connect_and_forward_challenges() {
             Some(straumr_proxy::Error::AuthenticationRequired)
         ));
     }
+}
+
+/// Both paths see the same sequence of heads. CONNECT answers 407s on
+/// the same socket, while forwarding leaves every retry to the caller.
+fn scripted_login(user: &str, replies: &'static [(u16, bool)]) -> (ProxyConnector, Log) {
+    use std::io::Write;
+    let log = Log::default();
+    let requests = Arc::clone(&log);
+    let address = serve(move |mut socket| {
+        loop {
+            let request = head(&mut socket);
+            if request.is_empty() {
+                return;
+            }
+            let index = {
+                let mut requests = requests.lock().unwrap();
+                requests.push(request);
+                requests.len() - 1
+            };
+            let Some(&(status, stale)) = replies.get(index) else {
+                return;
+            };
+            let challenge = if status == 407 {
+                let flag = if stale { ", stale=true" } else { "" };
+                format!("Proxy-Authenticate: Digest realm=r, nonce=n{index}, qop=auth{flag}\r\n")
+            } else {
+                String::new()
+            };
+            write!(
+                socket,
+                "HTTP/1.1 {status} Reply\r\n{challenge}Content-Length: 0\r\n\r\n"
+            )
+            .unwrap();
+            if status != 407 {
+                return;
+            }
+        }
+    });
+    (
+        ProxyConnector::new(explicit(&format!("http://{user}:p@{address}"))),
+        log,
+    )
+}
+
+#[test]
+fn only_success_proves_digest_and_only_one_stale_retry_is_allowed() {
+    use straumr_http::{ErrorKind, StatusCode};
+    const ERRORS: &[(u16, bool)] = &[(407, false), (403, false), (502, false), (407, false)];
+    const STALE: &[(u16, bool)] = &[(407, false), (407, true), (407, true)];
+    for replies in [ERRORS, STALE] {
+        for forwarded in [false, true] {
+            let (routes, log) = scripted_login("u", replies);
+            let c = if forwarded {
+                forward(routes)
+            } else {
+                client(routes)
+            };
+            let send = || {
+                c.send(Request::get("http://example.invalid/").unwrap())
+                    .map(|r| r.status)
+                    .map_err(|e| e.kind())
+            };
+            for &(status, _) in &replies[..replies.len() - 1] {
+                let status = StatusCode::from_u16(status).unwrap();
+                if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+                    if forwarded {
+                        assert_eq!(send(), Err(ErrorKind::ProxyAuthenticationRequired));
+                    }
+                } else if forwarded {
+                    assert_eq!(send(), Ok(status));
+                } else {
+                    assert_eq!(send(), Err(ErrorKind::ProxyRefused(status)));
+                }
+            }
+            for _ in 0..2 {
+                assert_eq!(send(), Err(ErrorKind::ProxyAuthenticationRejected));
+            }
+            assert_eq!(log.lock().unwrap().len(), replies.len());
+            assert!(contains(&log, "proxy-authorization: Digest "));
+        }
+    }
+}
+
+#[test]
+fn forward_waits_for_digest_if_basic_cannot_carry_the_user() {
+    use straumr_http::ErrorKind;
+    let (routes, log) = scripted_login("a%3Ab", &[(407, false), (200, false)]);
+    let c = forward(routes);
+    let send = || c.send(Request::get("http://example.invalid/").unwrap());
+    assert_eq!(
+        send().err().map(|e| e.kind()),
+        Some(ErrorKind::ProxyAuthenticationRequired)
+    );
+    assert!(!contains(&log, "proxy-authorization:"));
+    assert_eq!(send().unwrap().status, 200);
+    assert!(contains(&log, "proxy-authorization: Digest "));
+}
+
+#[test]
+fn success_restores_the_digest_renewal_allowance() {
+    use straumr_http::{ErrorKind, StatusCode};
+    let (routes, log) = scripted_login(
+        "u",
+        &[
+            (407, false),
+            (407, true),
+            (200, false),
+            (407, true),
+            (200, false),
+        ],
+    );
+    let c = forward(routes);
+    let send = || {
+        c.send(Request::get("http://example.invalid/").unwrap())
+            .map(|r| r.status)
+            .map_err(|e| e.kind())
+    };
+    let required = Err(ErrorKind::ProxyAuthenticationRequired);
+    assert_eq!(send(), required);
+    assert_eq!(send(), required);
+    assert_eq!(send(), Ok(StatusCode::OK));
+    assert_eq!(send(), required);
+    assert_eq!(send(), Ok(StatusCode::OK));
+    assert_eq!(log.lock().unwrap().len(), 5);
 }
 
 #[test]

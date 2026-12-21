@@ -1,5 +1,7 @@
 //! Keeps a rejected password from being sent again until the account locks.
-use crate::{Credentials, Error, Proxy, Result, digest::Session, proxy::ProxyAddr};
+use crate::{
+    Credentials, Error, Proxy, Result, auth::LoginVerdict, digest::Session, proxy::ProxyAddr,
+};
 use async_lock::{Mutex as Gate, MutexGuardArc};
 use std::{
     sync::{Arc, Mutex, MutexGuard},
@@ -149,26 +151,42 @@ pub(crate) struct Permit {
     entry: Arc<Entry>,
     _gate: Option<MutexGuardArc<()>>,
     /// The password was sent and nothing has come back yet.
-    pub pending: bool,
+    pending: bool,
 }
 impl Permit {
     /// Asked right before the password goes out, as another attempt may have
     /// been refused since this one was admitted.
-    pub fn check(&self) -> Result<()> {
+    fn check(&self) -> Result<State> {
         match self.entry.lock().state {
             State::Refused => Err(Error::AuthenticationRejected),
-            _ => Ok(()),
+            state => Ok(state),
         }
     }
-    #[cfg(feature = "http-connector")]
-    pub fn forwarding(&mut self) -> Result<()> {
+    pub fn sending(&mut self) -> Result<()> {
         self.check()?;
-        // Silence after a proven login may just mean a slow origin.
-        let unknown = self.entry.lock().state == State::Unknown;
-        self.pending = unknown;
+        self.pending = true;
         Ok(())
     }
-    pub fn accepted(&self) {
+    #[cfg(feature = "http-connector")]
+    pub fn forwarding(&mut self, sends_credentials: bool) -> Result<()> {
+        // Silence after a proven login may just mean a slow origin.
+        self.pending = self.check()? == State::Unknown && sends_credentials;
+        Ok(())
+    }
+    /// The proxy returned a complete reply. Even a reply which leaves the
+    /// password unknown ends the wait for that particular request.
+    pub fn answered(&mut self) {
+        self.pending = false;
+    }
+    pub fn record(&self, verdict: &LoginVerdict) {
+        match verdict {
+            LoginVerdict::Accepted => self.accepted(),
+            LoginVerdict::Refused => self.refused(),
+            LoginVerdict::Retry(session) => self.keep(Arc::clone(session)),
+            LoginVerdict::Unknown => {}
+        }
+    }
+    fn accepted(&self) {
         let mut login = self.entry.lock();
         if login.state == State::Unknown {
             login.state = State::Proven;
@@ -176,7 +194,7 @@ impl Permit {
         login.doubts = 0;
         login.not_before = None;
     }
-    pub fn refused(&self) {
+    fn refused(&self) {
         let mut login = self.entry.lock();
         login.state = State::Refused;
         login.digest = None;
@@ -257,12 +275,37 @@ mod tests {
         });
     }
     #[test]
+    fn inconclusive_heads_leave_the_login_serialized_without_backoff() {
+        let logins = Logins::default();
+        let proxy = Proxy::parse("http://u:p@p:1").unwrap();
+        block_on(async {
+            for (status, sent) in [(403, true), (502, true), (302, true), (200, false)] {
+                let mut permit = logins.admit(&proxy).await.unwrap().unwrap();
+                if sent {
+                    permit.sending().unwrap();
+                }
+                permit.answered();
+                permit.record(&LoginVerdict::judge(status, sent, None, std::iter::empty));
+                assert!(permit.entry.lock().not_before.is_none());
+                drop(permit);
+                let held = poll_once(logins.admit(&proxy))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert!(poll_once(logins.admit(&proxy)).await.is_none());
+                drop(held);
+            }
+        });
+    }
+
+    #[test]
     fn silence_after_a_password_slows_the_next() {
         let logins = Logins::default();
         let proxy = Proxy::parse("http://u:p@p:1").unwrap();
         block_on(async {
             let mut permit = logins.admit(&proxy).await.unwrap().unwrap();
-            permit.pending = true;
+            permit.sending().unwrap();
             drop(permit);
             let mut next = Box::pin(logins.admit(&proxy));
             assert!(poll_once(&mut next).await.is_none());

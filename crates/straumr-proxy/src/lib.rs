@@ -39,11 +39,13 @@ pub use crate::ntlm::Ntlm;
 #[cfg(feature = "pac")]
 pub use crate::pac::PacScript;
 pub use crate::pac::parse_pac_result;
-pub use crate::proxy::{Credentials, Proxy, Route, Scheme, Target};
+pub use crate::proxy::{
+    Credentials, ManualProxies, Proxy, ProxySlot, Route, Scheme, Target, TargetScheme,
+};
 pub use crate::resolver::{PacFailure, ProxyConfig, Resolver, ResolverBuilder};
 #[cfg(windows)]
 pub use crate::sspi::Sspi;
-pub use crate::system::{Origin, SystemSettings};
+pub use crate::system::{Origin, PacSource, SystemSettings};
 pub use crate::tls::{TlsPolicy, TlsStream};
 pub use straumr_tls;
 pub use url::Url;

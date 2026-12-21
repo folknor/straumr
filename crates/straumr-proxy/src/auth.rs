@@ -1,6 +1,7 @@
-//! Logins that take several requests on one connection.
-use crate::{Proxy, Result, host::HostPattern};
+//! Proxy login decisions and connection-bound login providers.
+use crate::{Proxy, Result, digest::Session, host::HostPattern};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use std::sync::Arc;
 
 /// A scheme whose token exchange is bound to the connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,19 +88,49 @@ impl LoginPolicy {
     }
 }
 
-/// Whether a 407 rejects the password, allowing for a changed Digest nonce
-/// and for Basic sent to a Digest-only proxy.
-pub(crate) fn password_refused(
-    sent: bool,
-    previous_digest: Option<&crate::digest::Session>,
-    offered_digest_stale: Option<bool>,
-    offers_basic: bool,
-) -> bool {
-    match (previous_digest, offered_digest_stale) {
-        (Some(last), Some(stale)) => !stale && !last.proven(),
-        (Some(_), None) => true,
-        (None, Some(_)) => sent && offers_basic,
-        (None, None) => sent,
+/// What one complete HTTP reply says about the credentials on the request.
+pub(crate) enum LoginVerdict {
+    Accepted,
+    Refused,
+    Retry(Arc<Session>),
+    Unknown,
+}
+
+impl LoginVerdict {
+    pub fn judge<'a, I: Iterator<Item = &'a [u8]>>(
+        status: u16,
+        sent: bool,
+        previous: Option<&Session>,
+        fields: impl Fn() -> I,
+    ) -> Self {
+        match status {
+            200..=299 if sent => {
+                if let Some(session) = previous {
+                    session.prove();
+                }
+                Self::Accepted
+            }
+            407 => {
+                if let Some((mut next, stale)) = Session::pick(fields()) {
+                    if let Some(last) = previous {
+                        if !last.proven() && (!stale || last.renewed) {
+                            return Self::Refused;
+                        }
+                        next.renewed = true;
+                    } else if sent && fields().any(crate::digest::offers_basic) {
+                        // Basic failed at a proxy that accepts Basic. Switching
+                        // schemes would send a rejected password again.
+                        return Self::Refused;
+                    }
+                    Self::Retry(Arc::new(next))
+                } else if sent {
+                    Self::Refused
+                } else {
+                    Self::Unknown
+                }
+            }
+            _ => Self::Unknown,
+        }
     }
 }
 

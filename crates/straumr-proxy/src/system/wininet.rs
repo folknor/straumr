@@ -1,5 +1,5 @@
 //! Windows Internet Options, as text.
-use super::{Origin, SystemSettings};
+use super::{Origin, PacSource, SystemSettings};
 use crate::proxy::RouteSlot;
 use crate::{Bypass, Dialect, proxy::Vocabulary};
 
@@ -25,7 +25,10 @@ fn entries(list: &str) -> impl Iterator<Item = (String, &str)> {
 pub(crate) fn settings(options: InternetOptions) -> SystemSettings {
     let mut s = SystemSettings::new(Origin::Windows);
     s.auto_detect = options.auto_detect;
-    s.pac_url = options.pac_url.filter(|u| !u.trim().is_empty());
+    s.pac = options
+        .pac_url
+        .filter(|u| !u.trim().is_empty())
+        .map(PacSource::Location);
     s.bypass = Bypass::parse(
         options.bypass.as_deref().unwrap_or_default(),
         Dialect::WinInet,
@@ -87,7 +90,10 @@ mod tests {
         }
         let s = read("http=a:80;https=b:443;ftp=c:21;socks=d:1080", "");
         assert_eq!(via(&s, "wss://a.x/"), "http://b:443");
-        assert_eq!(s.socks.as_ref().unwrap().to_string(), "socks4://d:1080");
+        assert_eq!(
+            s.proxies.fallback.expect_proxy().to_string(),
+            "socks4://d:1080"
+        );
         assert_eq!(
             via(&read("https=https://b", ""), "https://a.x/"),
             "https://b:443"
@@ -100,6 +106,9 @@ mod tests {
             ..Default::default()
         });
         assert!(s.uses_pac() && s.auto_detect);
-        assert_eq!(s.pac_url.as_deref(), Some("http://pac.corp/p.pac"));
+        assert_eq!(
+            s.pac,
+            Some(PacSource::Location("http://pac.corp/p.pac".into()))
+        );
     }
 }

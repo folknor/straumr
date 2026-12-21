@@ -1,5 +1,5 @@
 //! GNOME, MATE, KDE and NetworkManager settings.
-use super::{Origin, SystemSettings};
+use super::{Origin, PacSource, SystemSettings};
 use crate::proxy::RouteSlot;
 use crate::{Bypass, Dialect, Result, proxy::Vocabulary};
 use std::collections::BTreeMap;
@@ -61,9 +61,9 @@ fn gsettings(values: &Values, schema: &str, origin: Origin) -> Option<SystemSett
     match text(schema, "mode").as_str() {
         "none" => {}
         "auto" => {
-            s.pac_url =
-                Some(text(schema, "autoconfig-url").trim().to_owned()).filter(|u| !u.is_empty());
-            s.auto_detect = s.pac_url.is_none();
+            let url = text(schema, "autoconfig-url");
+            s.pac = (!url.trim().is_empty()).then(|| PacSource::Location(url.trim().into()));
+            s.auto_detect = s.pac.is_none();
         }
         "manual" => {
             for (key, slot) in [
@@ -80,7 +80,7 @@ fn gsettings(values: &Values, schema: &str, origin: Origin) -> Option<SystemSett
             }
             let http = format!("{schema}.http");
             if raw(&http, "use-authentication") == "true"
-                && let Some(proxy) = s.http.take()
+                && let crate::ProxySlot::Set(proxy) = &s.proxies.http
             {
                 let user = text(&http, "authentication-user");
                 let password = text(&http, "authentication-password");
@@ -88,7 +88,7 @@ fn gsettings(values: &Values, schema: &str, origin: Origin) -> Option<SystemSett
                 // as an endpoint Proxy::parse refuses is.
                 s.store(
                     RouteSlot::Http,
-                    proxy.with_credentials(crate::Credentials::new(
+                    proxy.clone().with_credentials(crate::Credentials::new(
                         user.as_bytes(),
                         password.as_bytes(),
                     )),
@@ -148,8 +148,12 @@ fn kde(text: &str) -> Option<SystemSettings> {
             s.bypass = Bypass::parse(get("noproxyfor"), dialect);
         }
         "2" => {
-            s.pac_url = Some(get("proxy config script").to_string()).filter(|u| !u.is_empty());
-            s.invalid_pac = s.pac_url.is_none();
+            let url = get("proxy config script");
+            s.pac = Some(if url.is_empty() {
+                PacSource::Unreadable
+            } else {
+                PacSource::Location(url.into())
+            });
         }
         "3" => s.auto_detect = true,
         // 4 is the environment, which was read before this.
@@ -175,9 +179,13 @@ fn network_manager(output: &str) -> Option<SystemSettings> {
         (!text.is_empty() && text != "--").then_some(text)
     };
     let mut s = SystemSettings::new(Origin::NetworkManager);
-    s.pac_url = unescape();
-    s.pac_script = unescape().filter(|t| t.contains("FindProxyForURL"));
-    s.auto_detect = s.pac_url.is_none() && s.pac_script.is_none();
+    // NetworkManager can report both. Its URL takes precedence.
+    s.pac = unescape().map(PacSource::Location).or_else(|| {
+        unescape()
+            .filter(|t| t.contains("FindProxyForURL"))
+            .map(PacSource::Text)
+    });
+    s.auto_detect = s.pac.is_none();
     Some(s)
 }
 
@@ -323,15 +331,15 @@ org.gnome.system.proxy.socks port 0
         )
         .unwrap();
         assert!(!s.uses_pac());
-        let http = s.http.clone().unwrap();
+        let http = s.proxies.http.expect_proxy().clone();
         assert_eq!(http.to_string(), "http://proxy.corp:3128");
         assert_eq!(
             http.credentials,
             Some(crate::Credentials::new("al'ice", "s3cret"))
         );
         assert!(!format!("{s:?}").contains("s3cret"));
-        assert_eq!(s.https.as_ref().unwrap().port(), 3129);
-        assert!(s.socks.is_none());
+        assert_eq!(s.proxies.https.expect_proxy().port(), 3129);
+        assert_eq!(s.proxies.fallback, crate::ProxySlot::Unset);
         assert!(direct(&s, "http://a.internal/") && direct(&s, "http://10.9.9.9/"));
         assert!(!direct(&s, "http://a.x/"));
 
@@ -347,7 +355,7 @@ org.gnome.system.proxy.http authentication-password 's3cret'
 ",
         )
         .unwrap();
-        assert!(s.http.is_none() && s.unreadable.contains(&RouteSlot::Http));
+        assert_eq!(s.proxies.http, crate::ProxySlot::Unreadable);
         assert!(s.manual(&Target::parse("http://a.x/").unwrap()).is_err());
 
         let s = gnome("org.gnome.system.proxy mode 'auto'").unwrap();
@@ -356,7 +364,8 @@ org.gnome.system.proxy.http authentication-password 's3cret'
             "org.gnome.system.proxy mode 'auto'\norg.gnome.system.proxy autoconfig-url 'http://p/x'",
         )
         .unwrap();
-        assert!(!s.auto_detect && s.pac_url.as_deref() == Some("http://p/x"));
+        assert!(!s.auto_detect);
+        assert_eq!(s.pac, Some(PacSource::Location("http://p/x".into())));
         let s = gnome("org.gnome.system.proxy mode 'none'").unwrap();
         assert!(!s.configured());
         assert!(gnome("").is_none());
@@ -369,11 +378,11 @@ org.gnome.system.proxy.http authentication-password 's3cret'
             NoProxyFor=corp.example,10.0.0.0/8\nReversedException=false\n";
         let s = kde(text).unwrap();
         assert_eq!(
-            s.http.as_ref().unwrap().to_string(),
+            s.proxies.http.expect_proxy().to_string(),
             "http://proxy.corp:3128"
         );
         assert_eq!(
-            s.socks.as_ref().unwrap().to_string(),
+            s.proxies.fallback.expect_proxy().to_string(),
             "socks5h://s.corp:1081"
         );
         assert!(direct(&s, "http://a.corp.example/") && !direct(&s, "https://a.x/"));
@@ -384,12 +393,18 @@ org.gnome.system.proxy.http authentication-password 's3cret'
         assert!(mode("ProxyType=3").unwrap().auto_detect);
         assert!(!mode("ProxyType=0").unwrap().configured());
         let pac = mode("ProxyType=2\nProxy Config Script=http://p/x.pac").unwrap();
-        assert_eq!(pac.pac_url.as_deref(), Some("http://p/x.pac"));
-        assert!(mode("ProxyType=2").unwrap().invalid_pac);
+        assert_eq!(pac.pac, Some(PacSource::Location("http://p/x.pac".into())));
+        assert_eq!(
+            mode("ProxyType=2").unwrap().pac,
+            Some(PacSource::Unreadable)
+        );
         assert!(kde("[Other]\nProxyType=1").is_none());
         for host in ["::1", "http://::1", "http://[::1]"] {
             let ipv6 = mode(&format!("ProxyType=1\nhttpProxy={host} 3128")).unwrap();
-            assert_eq!(ipv6.http.unwrap().to_string(), "http://[::1]:3128");
+            assert_eq!(
+                ipv6.proxies.http.expect_proxy().to_string(),
+                "http://[::1]:3128"
+            );
         }
         let broken = mode("ProxyType=1\nhttpsProxy=http://p notaport").unwrap();
         let target = Target::parse("https://a.x/").unwrap();
@@ -423,9 +438,12 @@ org.gnome.system.proxy.http authentication-password 's3cret'
         assert!(network_manager("none\n\n\n").is_none());
         assert!(network_manager("auto\n\n\n").unwrap().auto_detect);
         let s = network_manager("auto\nhttp\\://p/x.pac\n\n").unwrap();
-        assert_eq!(s.pac_url.as_deref(), Some("http://p/x.pac"));
+        assert_eq!(s.pac, Some(PacSource::Location("http://p/x.pac".into())));
         let s = network_manager("auto\n\nfunction FindProxyForURL(u, h) {}\n").unwrap();
-        assert!(s.pac_script.is_some() && !s.auto_detect);
+        assert!(matches!(s.pac, Some(PacSource::Text(_))) && !s.auto_detect);
+        let both =
+            network_manager("auto\nhttp\\://p/x.pac\nfunction FindProxyForURL(u, h) {}\n").unwrap();
+        assert_eq!(both.pac, Some(PacSource::Location("http://p/x.pac".into())));
     }
     #[test]
     fn the_running_desktop_decides() {

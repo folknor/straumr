@@ -1,12 +1,12 @@
 //! Which routes a target takes.
 use crate::{
-    Bypass, Dialect, Error, Proxy, ProxyVariable, Result, Route, SystemSettings, Target,
+    Bypass, Dialect, Error, ManualProxies, PacSource, Proxy, ProxySlot, ProxyVariable, Result,
+    Route, SystemSettings, Target,
     pac::{Engine, Pac, Source},
     proxy::RouteSlot,
     tuning::Budget,
 };
 use std::{
-    collections::HashMap,
     ffi::OsString,
     fmt,
     sync::{Arc, Mutex, OnceLock},
@@ -46,31 +46,25 @@ pub enum PacFailure {
     Error,
 }
 
-/// Proxies by scheme. A value that cannot be read is kept as None so that
-/// its targets fail instead of going direct.
 #[derive(Default)]
 struct Table {
-    proxies: HashMap<ProxyVariable, Option<Proxy>>,
+    proxies: ManualProxies,
     bypass: Bypass,
 }
-impl Table {
-    fn routes(&self, target: &Target) -> Result<Vec<Route>> {
-        target.slot().routes(&self.bypass, target, |slot| {
-            let variable = match slot {
-                RouteSlot::Http => ProxyVariable::Http,
-                RouteSlot::Https => ProxyVariable::Https,
-                RouteSlot::Fallback => ProxyVariable::All,
-            };
-            self.proxies
-                .get(&variable)
-                .map(|proxy| proxy.as_ref().ok_or(Error::InvalidEnvironment(variable)))
-        })
+
+const SLOTS: [RouteSlot; 3] = [RouteSlot::Http, RouteSlot::Https, RouteSlot::Fallback];
+
+fn variable(slot: RouteSlot) -> ProxyVariable {
+    match slot {
+        RouteSlot::Http => ProxyVariable::Http,
+        RouteSlot::Https => ProxyVariable::Https,
+        RouteSlot::Fallback => ProxyVariable::All,
     }
 }
 
 enum Kind {
     Fixed(Vec<Route>),
-    Table(Table),
+    Table(Box<Table>),
     /// Given by the application, so a failure is never papered over.
     Pac(Source),
     System(Box<System>),
@@ -154,17 +148,15 @@ impl Resolver {
     pub fn explicit(config: &ProxyConfig) -> Result<Self> {
         let mut table = Table::default();
         for (key, value) in [
-            (ProxyVariable::Http, &config.http),
-            (ProxyVariable::Https, &config.https),
-            (ProxyVariable::All, &config.all),
+            (RouteSlot::Http, &config.http),
+            (RouteSlot::Https, &config.https),
+            (RouteSlot::Fallback, &config.all),
         ] {
-            if let Some(proxy) = parse_proxy_setting(Some(value)) {
-                table.proxies.insert(key, Some(proxy?));
-            }
+            table.proxies.set(key, parse_proxy_setting(value)?);
         }
         table.bypass = Bypass::parse(&config.no_proxy, Dialect::NoProxy);
         table.bypass.loopback = false;
-        Ok(Self::plain(Kind::Table(table)))
+        Ok(Self::plain(Kind::Table(Box::new(table))))
     }
     /// Ask the PAC script at an `http`, `https` or `file` URL.
     pub fn pac_url(url: &str) -> Self {
@@ -184,7 +176,9 @@ impl Resolver {
         let budget = Budget::new(Arc::clone(&inner.clock), inner.timeout);
         let mut routes = match &inner.kind {
             Kind::Fixed(routes) => routes.clone(),
-            Kind::Table(table) => table.routes(target)?,
+            Kind::Table(table) => table.proxies.routes(&table.bypass, target, |slot| {
+                Error::InvalidEnvironment(variable(slot))
+            })?,
             Kind::Pac(source) => match inner.engine.evaluate(source, target, budget)? {
                 Pac::Routes(routes) => routes,
                 Pac::Unreachable => return Err(source.failure(crate::PacFailureCause::Unreachable)),
@@ -195,7 +189,7 @@ impl Resolver {
                     straumr_diagnostics::report!(
                         straumr_diagnostics::Event::ProxySystemSettingsSelected(s.origin)
                     );
-                    inner.system(&s, target, system.failure, budget)?
+                    inner.system(s, target, system.failure, budget)?
                 }
                 None => vec![Route::Direct],
             },
@@ -218,16 +212,13 @@ impl Resolver {
     /// Reports only the selected variable for each slot, according to
     /// the same precedence as lookup. Values are never returned.
     pub fn invalid_environment_variables(&self) -> impl Iterator<Item = ProxyVariable> + '_ {
-        [
-            ProxyVariable::Http,
-            ProxyVariable::Https,
-            ProxyVariable::All,
-        ]
-        .into_iter()
-        .filter(|key| {
-            matches!(&self.0.kind, Kind::Table(table)
-                if table.proxies.get(key).is_some_and(Option::is_none))
-        })
+        SLOTS
+            .into_iter()
+            .filter(|&slot| {
+                matches!(&self.0.kind, Kind::Table(table)
+                if matches!(table.proxies.get(slot), ProxySlot::Unreadable))
+            })
+            .map(variable)
     }
 
     /// Entries ignored while parsing the explicit or environment bypass list.
@@ -291,7 +282,7 @@ impl Resolver {
 impl Inner {
     fn system(
         &self,
-        s: &SystemSettings,
+        mut s: SystemSettings,
         target: &Target,
         failure: PacFailure,
         budget: Budget,
@@ -312,12 +303,12 @@ impl Inner {
                 Err(e) => return Err(e),
             }
         }
-        let named = s
-            .pac_url
-            .clone()
-            .map(Source::Location)
-            .or(s.pac_script.clone().map(Source::Text));
-        if let Some(source) = named {
+        if let Some(named) = s.pac.take() {
+            let source = match named {
+                PacSource::Location(url) => Source::Location(url),
+                PacSource::Text(script) => Source::Text(script),
+                PacSource::Unreadable => return Err(Error::InvalidSystemSettings(s.origin)),
+            };
             match self.engine.evaluate(&source, target, budget)? {
                 Pac::Routes(routes) => return Ok(routes),
                 Pac::Unreachable if failure == PacFailure::Error => {
@@ -327,9 +318,6 @@ impl Inner {
                     straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPacFallback);
                 }
             }
-        }
-        if s.invalid_pac {
-            return Err(Error::InvalidSystemSettings(s.origin));
         }
         s.manual(target)
     }
@@ -478,7 +466,7 @@ impl ResolverBuilder {
             .unwrap_or_else(|| std::env::vars_os().collect());
         let table = environment(&vars, cfg!(windows));
         let kind = if !table.proxies.is_empty() || !self.system && self.settings.is_none() {
-            Kind::Table(table)
+            Kind::Table(Box::new(table))
         } else {
             Kind::System(Box::new(System {
                 bypass: table.bypass,
@@ -502,10 +490,12 @@ impl ResolverBuilder {
     }
 }
 
-fn parse_proxy_setting(value: Option<&str>) -> Option<Result<Proxy>> {
-    value
-        .filter(|value| !value.trim().is_empty())
-        .map(Proxy::parse)
+fn parse_proxy_setting(value: &str) -> Result<ProxySlot> {
+    if value.trim().is_empty() {
+        Ok(ProxySlot::Unset)
+    } else {
+        Proxy::parse(value).map(ProxySlot::Set)
+    }
 }
 
 fn environment(vars: &[(OsString, OsString)], ignore_case: bool) -> Table {
@@ -532,21 +522,13 @@ fn environment(vars: &[(OsString, OsString)], ignore_case: bool) -> Table {
         find(name).or_else(|| find(&name.to_ascii_lowercase()))
     };
     let mut table = Table::default();
-    for (key, name) in [
-        (ProxyVariable::Http, "HTTP_PROXY"),
-        (ProxyVariable::Https, "HTTPS_PROXY"),
-        (ProxyVariable::All, "ALL_PROXY"),
-    ] {
-        if let Some(value) = get(name) {
-            match parse_proxy_setting(value.to_str()) {
-                Some(proxy) => {
-                    table.proxies.insert(key, proxy.ok());
-                }
-                None if value.to_str().is_none() => {
-                    table.proxies.insert(key, None);
-                }
-                None => {}
-            }
+    for slot in SLOTS {
+        if let Some(value) = get(variable(slot).name()) {
+            let proxy = value
+                .to_str()
+                .and_then(|value| parse_proxy_setting(value).ok())
+                .unwrap_or(ProxySlot::Unreadable);
+            table.proxies.set(slot, proxy);
         }
     }
     let list = get("NO_PROXY").map(|v| v.to_string_lossy());
@@ -672,7 +654,10 @@ mod tests {
             assert_eq!(env(vars, url), expected, "{vars:?} {url}");
         }
         let windows = [("Http_Proxy".into(), "p:1".into())];
-        assert!(environment(&windows, true).proxies[&ProxyVariable::Http].is_some());
+        assert!(matches!(
+            environment(&windows, true).proxies.http,
+            ProxySlot::Set(_)
+        ));
         assert!(environment(&windows, false).proxies.is_empty());
     }
     #[test]
@@ -794,9 +779,40 @@ mod tests {
         assert!(Resolver::explicit(&bad).is_err());
     }
     #[test]
+    fn manual_slots_select_by_target_and_only_unset_slots_fall_back() {
+        let env = Resolver::builder()
+            .environment([("HTTP_PROXY", "bad:port"), ("ALL_PROXY", "fallback:81")])
+            .build();
+        let mut settings = SystemSettings::new(Origin::Application);
+        settings.proxies.http = ProxySlot::Unreadable;
+        settings.proxies.fallback = ProxySlot::Set(Proxy::parse("fallback:81").unwrap());
+        let system = Resolver::builder()
+            .environment([("", ""); 0])
+            .settings(settings)
+            .build();
+        for scheme in ["http", "ws", "https", "wss", "imap"] {
+            let target = Target::new(scheme, "a.x", 81).unwrap();
+            if matches!(scheme, "http" | "ws") {
+                assert!(matches!(
+                    env.lookup(&target),
+                    Err(Error::InvalidEnvironment(ProxyVariable::Http))
+                ));
+                assert!(matches!(
+                    system.lookup(&target),
+                    Err(Error::InvalidSystemSettings(Origin::Application))
+                ));
+            } else {
+                for resolver in [&env, &system] {
+                    assert_eq!(show(resolver.lookup(&target)), "http://fallback:81");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn system_settings_come_after_the_environment() {
         let mut s = SystemSettings::new(Origin::Application);
-        s.https = Some(Proxy::parse("http://sys:1").unwrap());
+        s.proxies.https = ProxySlot::Set(Proxy::parse("http://sys:1").unwrap());
         let build = |vars: &[(&str, &str)]| {
             Resolver::builder()
                 .environment(vars.iter().copied())
@@ -833,7 +849,7 @@ mod tests {
                 .lookup(&target)
         };
         assert_eq!(show(ask(&s)), "direct");
-        s.pac_url = Some("http://pac.x/p".into());
+        s.pac = Some(PacSource::Location("http://pac.x/p".into()));
         assert!(matches!(ask(&s), Err(Error::MissingEngine)));
     }
 }

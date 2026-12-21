@@ -399,13 +399,19 @@ pub enum ProxyVariable {
     All,
 }
 
-impl fmt::Display for ProxyVariable {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+impl ProxyVariable {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
             Self::Http => "HTTP_PROXY",
             Self::Https => "HTTPS_PROXY",
             Self::All => "ALL_PROXY",
-        })
+        }
+    }
+}
+
+impl fmt::Display for ProxyVariable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
     }
 }
 

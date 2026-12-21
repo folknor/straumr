@@ -1,7 +1,7 @@
 //! The proxy settings of the operating system or desktop. Reading and parsing
 //! are apart, so every format is tested on every host.
 use crate::proxy::{RouteSlot, Vocabulary};
-use crate::{Bypass, Proxy, Result, Route, Scheme, Target};
+use crate::{Bypass, ManualProxies, Proxy, ProxySlot, Result, Route, Scheme, Target};
 use std::time::Duration;
 
 #[cfg(any(target_os = "macos", straumr_check_macos))]
@@ -23,6 +23,25 @@ pub(crate) use posix::{DesktopEnvironment, read as read_posix};
 
 pub use straumr_diagnostics::ProxySettingsOrigin as Origin;
 
+/// A PAC script named by the settings, tried after automatic discovery.
+#[derive(Clone, PartialEq, Eq)]
+pub enum PacSource {
+    Location(String),
+    Text(String),
+    /// A script was required but its location could not be read.
+    Unreadable,
+}
+
+impl std::fmt::Debug for PacSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Location(_) => "Location(..)",
+            Self::Text(_) => "Text(..)",
+            Self::Unreadable => "Unreadable",
+        })
+    }
+}
+
 /// Proxy settings as a system stores them. With no field set they say to
 /// connect directly.
 #[derive(Clone, PartialEq, Eq)]
@@ -31,16 +50,10 @@ pub struct SystemSettings {
     pub origin: Origin,
     /// Look for a PAC script with WPAD.
     pub auto_detect: bool,
-    pub pac_url: Option<String>,
-    pub pac_script: Option<String>,
-    pub http: Option<Proxy>,
-    pub https: Option<Proxy>,
-    /// For every scheme without its own proxy.
-    pub socks: Option<Proxy>,
+    pub pac: Option<PacSource>,
+    pub proxies: ManualProxies,
     /// Applies to the proxies above, never to the answer of a PAC script.
     pub bypass: Bypass,
-    unreadable: std::collections::HashSet<RouteSlot>,
-    pub(crate) invalid_pac: bool,
 }
 /// Without the script or its location, which can hold a token.
 impl std::fmt::Debug for SystemSettings {
@@ -48,9 +61,7 @@ impl std::fmt::Debug for SystemSettings {
         f.debug_struct("SystemSettings")
             .field("origin", &self.origin)
             .field("pac", &self.uses_pac())
-            .field("http", &self.http)
-            .field("https", &self.https)
-            .field("socks", &self.socks)
+            .field("proxies", &self.proxies)
             .finish_non_exhaustive()
     }
 }
@@ -59,14 +70,9 @@ impl SystemSettings {
         Self {
             origin,
             auto_detect: false,
-            pac_url: None,
-            pac_script: None,
-            http: None,
-            https: None,
-            socks: None,
+            pac: None,
+            proxies: ManualProxies::default(),
             bypass: Bypass::parse("", crate::Dialect::NoProxy),
-            unreadable: Default::default(),
-            invalid_pac: false,
         }
     }
     /// Read this machine's settings. None when there are none, and an error
@@ -102,49 +108,22 @@ impl SystemSettings {
         }
     }
     pub fn uses_pac(&self) -> bool {
-        self.auto_detect || self.pac_url.is_some() || self.pac_script.is_some()
+        self.auto_detect || self.pac.is_some()
     }
     #[cfg(any(unix, test))]
     pub(crate) fn configured(&self) -> bool {
-        self.uses_pac()
-            || self.invalid_pac
-            || !self.unreadable.is_empty()
-            || self.http.is_some()
-            || self.https.is_some()
-            || self.socks.is_some()
+        self.uses_pac() || !self.proxies.is_empty()
     }
     /// The answer of the manual proxies.
     pub fn manual(&self, target: &Target) -> Result<Vec<Route>> {
-        target.slot().routes(&self.bypass, target, |slot| {
-            let proxy = match slot {
-                RouteSlot::Http => &self.http,
-                RouteSlot::Https => &self.https,
-                RouteSlot::Fallback => &self.socks,
-            };
-            proxy.as_ref().map(Ok).or_else(|| {
-                self.unreadable
-                    .contains(&slot)
-                    .then_some(Err(crate::Error::InvalidSystemSettings(self.origin)))
-            })
+        self.proxies.routes(&self.bypass, target, |_| {
+            crate::Error::InvalidSystemSettings(self.origin)
         })
     }
 
     fn store(&mut self, slot: RouteSlot, proxy: Result<Proxy>) {
-        let destination = match slot {
-            RouteSlot::Http => &mut self.http,
-            RouteSlot::Https => &mut self.https,
-            RouteSlot::Fallback => &mut self.socks,
-        };
-        match proxy {
-            Ok(proxy) => {
-                self.unreadable.remove(&slot);
-                *destination = Some(proxy);
-            }
-            Err(_) => {
-                self.unreadable.insert(slot);
-                *destination = None;
-            }
-        }
+        self.proxies
+            .set(slot, proxy.map_or(ProxySlot::Unreadable, ProxySlot::Set));
     }
 
     /// Store a proxy setting under its scheme. An empty one is not set.
@@ -226,7 +205,7 @@ mod tests {
             Vocabulary::GSettings,
         );
         assert_eq!(
-            s.socks.as_ref().unwrap().to_string(),
+            s.proxies.fallback.expect_proxy().to_string(),
             "socks5h://[2001:db8::1]:1080"
         );
         assert!(s.manual(&target("wss://a.x/")).is_err());

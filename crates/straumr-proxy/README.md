@@ -120,7 +120,8 @@ Credentials in a proxy URL are sent as Basic, Digest or with the SOCKS login.
 Basic goes with the first request; once a proxy asks for Digest (RFC 7616,
 SHA-256 preferred over MD5, `qop=auth` only) its nonce is kept with the login
 and answers later tunnels and forwarded requests directly, counting `nc` up.
-A stale nonce is renewed once. A forwarded request that meets the first
+A nonce can be renewed once before the login must succeed, even across
+requests. A forwarded request that meets the first
 Digest challenge fails with `ProxyAuthenticationRequired`, and the next one
 answers it, since retries are the application's. A login Basic cannot carry
 (a `:` in the user, a control byte) is not sent first; it waits for the
@@ -134,8 +135,10 @@ error holds them.
 
 A refused password is remembered and not sent again until `clear_refusals`,
 so that retries do not lock the account. Until a password is known to work,
-one connection at a time tries it. An HTTP proxy can open a tunnel without
-looking at the password, which then counts as working.
+one connection at a time tries it. A 2xx reply after credentials were sent
+counts as success on both CONNECT and forwarded requests, even if the proxy
+never checked them. Other final replies apart from 407 leave the password
+verdict unchanged.
 
 `ResolverBuilder::login` adds a login to each returned proxy route with that exact
 scheme, host and port.

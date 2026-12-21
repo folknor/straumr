@@ -314,11 +314,7 @@ impl ProxyConnector {
         let routes = until(self.clock.as_ref(), end, self.lookup(target)).await?;
         let routes = self.order(routes);
         let asked = match address {
-            Some(a) => {
-                let mut asked = Target::new(target.scheme(), &a.ip().to_string(), a.port())?;
-                asked.path.clone_from(&target.path);
-                asked
-            }
+            Some(a) => target.at_address(a)?,
             None => target.clone(),
         };
         let mut left = routes.len();
@@ -489,7 +485,7 @@ impl ProxyConnector {
                 .into_iter()
                 .filter(|a| a.is_ipv4() || !v4)
                 .take(self.socks_addresses)
-                .map(|a| Target::new(target.scheme(), &a.ip().to_string(), a.port()))
+                .map(|a| target.at_address(a))
                 .collect::<Result<_>>()?;
             if list.is_empty() {
                 return Err(Error::Unsupported(
@@ -528,12 +524,7 @@ impl ProxyConnector {
                 if let Some(session) = handshake.session() {
                     permit.keep(session);
                 }
-                if handshake.accepted() {
-                    permit.accepted();
-                }
-                if matches!(result, Err(Error::AuthenticationRejected)) {
-                    permit.refused();
-                }
+                permit.record(handshake.verdict());
             }
             match result {
                 // Network or host unreachable, refused, or expired. Version 4
@@ -598,8 +589,7 @@ async fn negotiate(
             &mut flushed,
             |bytes, secret| {
                 if secret && let Some(permit) = permit.borrow_mut().as_mut() {
-                    permit.check()?;
-                    permit.pending = true;
+                    permit.sending()?;
                 }
                 let (io, cx) = &mut *io.borrow_mut();
                 Pin::new(&mut **io)
@@ -617,7 +607,7 @@ async fn negotiate(
             |settled| {
                 seen.answered.store(true, Relaxed);
                 if settled && let Some(permit) = permit.borrow_mut().as_mut() {
-                    permit.pending = false;
+                    permit.answered();
                 }
             },
         )

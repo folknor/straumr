@@ -200,6 +200,9 @@ pub(crate) struct Session {
     /// A request answered with it was let through, so the password is right
     /// and a later 407 only means the nonce has gone.
     proven: AtomicBool,
+    /// This nonce was already the one allowed renewal. Only success
+    /// starts a new allowance, even across separate forwarded requests.
+    pub renewed: bool,
 }
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -253,6 +256,7 @@ impl Session {
                         .is_some_and(|v| v.eq_ignore_ascii_case("true")),
                     nc: AtomicU32::new(0),
                     proven: AtomicBool::new(false),
+                    renewed: false,
                 };
                 let stale = c
                     .param("stale")

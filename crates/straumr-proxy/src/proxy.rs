@@ -353,28 +353,81 @@ pub(crate) enum RouteSlot {
     Fallback,
 }
 
-impl RouteSlot {
-    pub(crate) fn routes<'a>(
-        self,
+/// A configured but unreadable proxy must prevent fallback.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ProxySlot {
+    #[default]
+    Unset,
+    Set(Proxy),
+    Unreadable,
+}
+
+#[cfg(test)]
+impl ProxySlot {
+    pub(crate) fn expect_proxy(&self) -> &Proxy {
+        let Self::Set(proxy) = self else {
+            panic!("expected a proxy, got {self:?}")
+        };
+        proxy
+    }
+}
+
+/// Manual proxies by destination scheme.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManualProxies {
+    /// HTTP and WebSocket destinations.
+    pub http: ProxySlot,
+    /// HTTPS and secure WebSocket destinations.
+    pub https: ProxySlot,
+    /// All other destinations and any unset scheme above.
+    pub fallback: ProxySlot,
+}
+
+impl ManualProxies {
+    pub(crate) fn get(&self, slot: RouteSlot) -> &ProxySlot {
+        match slot {
+            RouteSlot::Http => &self.http,
+            RouteSlot::Https => &self.https,
+            RouteSlot::Fallback => &self.fallback,
+        }
+    }
+
+    pub(crate) fn set(&mut self, slot: RouteSlot, value: ProxySlot) {
+        match slot {
+            RouteSlot::Http => self.http = value,
+            RouteSlot::Https => self.https = value,
+            RouteSlot::Fallback => self.fallback = value,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub(crate) fn routes(
+        &self,
         bypass: &crate::Bypass,
         target: &Target,
-        get: impl Fn(Self) -> Option<Result<&'a Proxy>>,
+        unreadable: impl FnOnce(RouteSlot) -> Error,
     ) -> Result<Vec<Route>> {
         if bypass.matches(target) {
             return Ok(vec![Route::Direct]);
         }
-        match get(self).or_else(|| match self {
-            Self::Http | Self::Https => get(Self::Fallback),
-            Self::Fallback => None,
-        }) {
-            Some(proxy) => Ok(vec![Route::Proxy(proxy?.clone())]),
-            None => Ok(vec![Route::Direct]),
+        let mut slot = target.scheme().slot();
+        if matches!(self.get(slot), ProxySlot::Unset) {
+            slot = RouteSlot::Fallback;
+        }
+        match self.get(slot) {
+            ProxySlot::Set(proxy) => Ok(vec![Route::Proxy(proxy.clone())]),
+            ProxySlot::Unreadable => Err(unreadable(slot)),
+            ProxySlot::Unset => Ok(vec![Route::Direct]),
         }
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-enum TargetScheme {
+/// The destination scheme, independent of the protocol spoken by the proxy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetScheme {
     Http,
     Https,
     Ws,
@@ -382,7 +435,7 @@ enum TargetScheme {
     Other(String),
 }
 impl TargetScheme {
-    fn parse(scheme: &str) -> Result<Self> {
+    pub(crate) fn parse(scheme: &str) -> Result<Self> {
         if scheme.is_empty() || !scheme.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return Err(Error::Invalid(crate::InvalidInput::TargetScheme));
         }
@@ -396,7 +449,7 @@ impl TargetScheme {
         })
     }
 
-    fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Http => "http",
             Self::Https => "https",
@@ -453,8 +506,8 @@ impl Target {
             &Url::parse(url).map_err(|_| Error::Invalid(crate::InvalidInput::TargetUrl))?,
         )
     }
-    pub fn scheme(&self) -> &str {
-        self.scheme.as_str()
+    pub fn scheme(&self) -> &TargetScheme {
+        &self.scheme
     }
     /// The host without brackets.
     pub fn host(&self) -> String {
@@ -466,8 +519,19 @@ impl Target {
     pub(crate) fn ip(&self) -> Option<IpAddr> {
         ip(&self.host)
     }
-    pub(crate) fn slot(&self) -> RouteSlot {
-        self.scheme.slot()
+    pub(crate) fn at_address(&self, address: std::net::SocketAddr) -> Result<Self> {
+        if address.port() == 0 {
+            return Err(Error::Invalid(crate::InvalidInput::TargetPort));
+        }
+        let host = match address.ip() {
+            IpAddr::V4(ip) => Host::Ipv4(ip),
+            IpAddr::V6(ip) => Host::Ipv6(ip),
+        };
+        Ok(Self {
+            host,
+            port: address.port(),
+            ..self.clone()
+        })
     }
 
     /// What a PAC script may see. Never userinfo, a query or a fragment, and
@@ -486,15 +550,26 @@ impl Target {
             TargetScheme::Other(_) => ("/", 0),
         };
         if self.port == default {
-            format!("{}://{}{path}", self.scheme(), self.host)
+            format!("{}://{}{path}", self.scheme().as_str(), self.host)
         } else {
-            format!("{}://{}:{}{path}", self.scheme(), self.host, self.port)
+            format!(
+                "{}://{}:{}{path}",
+                self.scheme().as_str(),
+                self.host,
+                self.port
+            )
         }
     }
 }
 impl fmt::Debug for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Target({}://{}:{})", self.scheme(), self.host, self.port)
+        write!(
+            f,
+            "Target({}://{}:{})",
+            self.scheme().as_str(),
+            self.host,
+            self.port
+        )
     }
 }
 

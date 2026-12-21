@@ -1,10 +1,9 @@
 //! Routing and authentication for the HTTP client.
 use crate::{
-    Error, ProxyConnector, Target,
+    Error, ProxyConnector, Target, TargetScheme,
+    auth::LoginVerdict,
     connector::{Forward, Plan, until},
-    digest::Session,
 };
-use std::sync::Arc;
 use straumr_http::{
     Connect, ConnectStage, Connector, Error as HttpError, ErrorKind, ForwardProxy, Protocol,
     Transport,
@@ -48,7 +47,7 @@ impl HttpConnector {
             full_budget: end == limit,
             forward: self.forward
                 && !request.tunnel
-                && target.scheme() == "http"
+                && matches!(target.scheme(), TargetScheme::Http)
                 && request.address.is_none()
                 && request.protocol == Protocol::Http1,
         };
@@ -87,6 +86,11 @@ struct Exchange {
     routes: ProxyConnector,
     target: Target,
 }
+impl Exchange {
+    fn sends_credentials(&self) -> bool {
+        self.login.auth.is_some() || self.login.digest.is_some()
+    }
+}
 impl ForwardProxy for Exchange {
     fn authorization(&self, method: &str, uri: &str) -> Option<http::HeaderValue> {
         self.try_authorization(method, uri).ok().flatten()
@@ -105,11 +109,12 @@ impl ForwardProxy for Exchange {
         }
     }
     fn before_write(&mut self) -> straumr_http::Result<()> {
+        let sends_credentials = self.sends_credentials();
         if let Some(permit) = &mut self.login.permit {
             // A refusal seen since admission: the same kind as a refusal
             // remembered at admission. The client turns it into a transport
             // error if part of the head already went out.
-            permit.forwarding().map_err(http_error)?;
+            permit.forwarding(sends_credentials).map_err(http_error)?;
         }
         Ok(())
     }
@@ -118,37 +123,25 @@ impl ForwardProxy for Exchange {
         status: http::StatusCode,
         challenges: &[&[u8]],
     ) -> straumr_http::Result<()> {
-        let challenged = status == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED;
-        let sent = self.login.auth.is_some() || self.login.digest.is_some();
-        let mut refused = challenged && sent;
-        if let Some(mut permit) = self.login.permit.take() {
-            permit.pending = false;
-            if !challenged {
-                if let Some((session, _)) = &self.login.digest {
-                    session.prove();
-                }
-                permit.accepted();
-            } else {
-                let offered = Session::pick(challenges.iter().copied());
-                let basic = challenges.iter().copied().any(crate::digest::offers_basic);
-                refused = crate::auth::password_refused(
-                    sent,
-                    self.login
-                        .digest
-                        .as_ref()
-                        .map(|(session, _)| session.as_ref()),
-                    offered.as_ref().map(|(_, stale)| *stale),
-                    basic,
-                );
-                if refused {
-                    permit.refused();
-                } else if let Some((session, _)) = offered {
-                    // The next request answers it. Retries are the caller's.
-                    permit.keep(Arc::new(session));
-                }
-            }
-        }
-        if challenged {
+        let sent = self.sends_credentials();
+        let refused = if let Some(mut permit) = self.login.permit.take() {
+            permit.answered();
+            let verdict = LoginVerdict::judge(
+                status.as_u16(),
+                sent,
+                self.login
+                    .digest
+                    .as_ref()
+                    .map(|(session, _)| session.as_ref()),
+                || challenges.iter().copied(),
+            );
+            permit.record(&verdict);
+            matches!(verdict, LoginVerdict::Refused)
+        } else {
+            // Application-supplied authorization has no cached login.
+            sent
+        };
+        if status == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
             let reason = if refused {
                 Error::AuthenticationRejected
             } else {
@@ -164,7 +157,7 @@ impl ForwardProxy for Exchange {
 }
 impl Connector for HttpConnector {
     fn path_dependent(&self, url: &url::Url) -> bool {
-        url.scheme() == "http"
+        matches!(TargetScheme::parse(url.scheme()), Ok(TargetScheme::Http))
     }
     fn connect(&self, target: straumr_http::Target) -> Connect {
         let this = self.clone();
@@ -222,6 +215,22 @@ fn http_kind(error: &Error) -> ErrorKind {
 mod tests {
     use super::*;
     use straumr_http::SocksReply;
+
+    #[test]
+    fn only_plain_http_uses_path_dependent_pooling() {
+        let connector = HttpConnector::default();
+        for (url, scheme) in [
+            ("HTTP://host/path", TargetScheme::Http),
+            ("https://host/path", TargetScheme::Https),
+            ("ws://host/path", TargetScheme::Ws),
+            ("wss://host/path", TargetScheme::Wss),
+            ("imap://host:143/path", TargetScheme::Other("imap".into())),
+        ] {
+            let url = url::Url::parse(url).unwrap();
+            assert_eq!(Target::from_url(&url).unwrap().scheme(), &scheme);
+            assert_eq!(connector.path_dependent(&url), scheme == TargetScheme::Http);
+        }
+    }
 
     #[test]
     fn socks_refusals_keep_the_reply_and_proxy_cause() {

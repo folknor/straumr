@@ -1,5 +1,5 @@
 //! macOS System Configuration, as `scutil --proxy` prints it.
-use super::{Origin, SystemSettings};
+use super::{Origin, PacSource, SystemSettings};
 use crate::proxy::RouteSlot;
 use crate::{Bypass, Dialect, proxy::Vocabulary};
 use std::collections::BTreeMap;
@@ -61,8 +61,12 @@ pub(crate) fn settings(output: &str) -> Option<SystemSettings> {
     }
     s.auto_detect = on("ProxyAutoDiscoveryEnable");
     if on("ProxyAutoConfigEnable") {
-        s.invalid_pac = text("ProxyAutoConfigURLString").trim().is_empty();
-        s.pac_url = Some(text("ProxyAutoConfigURLString").to_string()).filter(|u| !u.is_empty());
+        let url = text("ProxyAutoConfigURLString").trim();
+        s.pac = Some(if url.is_empty() {
+            PacSource::Unreadable
+        } else {
+            PacSource::Location(url.into())
+        });
     }
     let exceptions = dump.arrays.get("ExceptionsList").into_iter().flatten();
     s.bypass = Bypass::from_entries(
@@ -122,15 +126,18 @@ mod tests {
     fn scutil_dump() {
         let s = settings(DUMP).unwrap();
         assert_eq!(
-            s.http.as_ref().unwrap().to_string(),
+            s.proxies.http.expect_proxy().to_string(),
             "http://proxy.corp:3128"
         );
         assert_eq!(
-            s.https.as_ref().unwrap().to_string(),
+            s.proxies.https.expect_proxy().to_string(),
             "http://proxy.corp:3129"
         );
-        assert!(s.socks.is_none());
-        assert_eq!(s.pac_url.as_deref(), Some("http://pac.corp/proxy.pac"));
+        assert_eq!(s.proxies.fallback, crate::ProxySlot::Unset);
+        assert_eq!(
+            s.pac,
+            Some(PacSource::Location("http://pac.corp/proxy.pac".into()))
+        );
         for (url, direct) in [
             ("http://printer.local/", true),
             ("http://169.254.1.1/", true),
@@ -154,10 +161,9 @@ mod tests {
             lost.manual(&Target::parse("http://a.x/").unwrap()).unwrap(),
             [Route::Direct]
         );
-        // A PAC with no URL is not a manual slot: the resolver rejects it
-        // through `invalid_pac`, and `manual` is not the layer that does.
+        // The resolver handles an enabled script with a missing URL.
         let lost = settings("<dictionary> {\n  ProxyAutoConfigEnable : 1\n}\n").unwrap();
-        assert!(lost.invalid_pac);
+        assert_eq!(lost.pac, Some(PacSource::Unreadable));
         assert!(lost.configured());
         // Unbalanced output is read without a panic.
         let _ = settings("}\n}\na : <array> {\n x : y");
