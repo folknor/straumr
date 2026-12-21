@@ -8,6 +8,7 @@ mod client;
 mod error;
 mod limits;
 mod local_resume;
+mod process;
 pub mod session;
 mod ssh;
 #[cfg(feature = "tokio")]

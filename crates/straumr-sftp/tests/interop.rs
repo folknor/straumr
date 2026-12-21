@@ -5,6 +5,7 @@ mod common;
 
 use std::fs;
 use std::io::{self, Read};
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -72,14 +73,14 @@ fn files_of_every_awkward_size_survive_the_round_trip() {
 fn any_chunk_and_window_will_do() {
     let dir = Scratch::new();
     let content = pattern(300_001);
-    for (chunk_size, window) in [(0, 0), (997, 3), (1 << 18, 2), (u32::MAX, usize::MAX)] {
+    for (chunk_size, window) in [(1, 1), (997, 3), (1 << 18, 2), (u32::MAX, usize::MAX)] {
         let options = SessionOptions {
-            chunk_size,
-            window,
+            chunk_size: NonZeroU32::new(chunk_size).unwrap(),
+            window: NonZeroUsize::new(window).unwrap(),
             ..quick()
         };
         let mut sftp = Sftp::from_command(sftp_server(), options).unwrap();
-        let content = if chunk_size == 0 {
+        let content = if chunk_size == 1 {
             &content[..500]
         } else {
             &content

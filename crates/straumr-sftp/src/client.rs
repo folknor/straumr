@@ -96,7 +96,7 @@ impl<T: Transport> Client<T> {
         transport: T,
         options: SessionOptions,
         deadline: Instant,
-        is_ssh: bool,
+        startup: Option<&crate::ssh::Startup>,
     ) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut client = Self {
@@ -121,7 +121,9 @@ impl<T: Transport> Client<T> {
             idle_left: options.connect_timeout,
             options,
         };
-        match client.handshake().await {
+        let result = client.handshake().await;
+        let log = startup.and_then(crate::ssh::Startup::finish);
+        match result {
             Ok(()) => {
                 client.deadline = None;
                 client.idle_left = client.options.idle_timeout;
@@ -133,7 +135,11 @@ impl<T: Transport> Client<T> {
             Err(Error::Closed(failure)) if client.session.is_ready() => {
                 Err(Error::Connect(failure))
             }
-            Err(Error::Closed(failure)) => Err(crate::ssh::startup_error(is_ssh, failure)),
+            Err(Error::Closed(failure)) => Err(if startup.is_some() {
+                crate::ssh::Startup::classify(failure, log)
+            } else {
+                Error::Connect(failure)
+            }),
             Err(error) => Err(error),
         }
     }
@@ -798,7 +804,7 @@ impl<T: Transport> Client<T> {
     // Transfers.
 
     fn window(&self) -> usize {
-        self.options.window.clamp(1, MAX_OUTSTANDING / 2)
+        self.options.window.get().min(MAX_OUTSTANDING / 2)
     }
 
     fn read_chunk(&self) -> u32 {
@@ -809,7 +815,7 @@ impl<T: Transport> Client<T> {
             .unwrap_or(u64::from(crate::limits::DEFAULT_CHUNK))
             .min(most);
         // At most MAX_PACKET, so it fits.
-        u32::try_from(u64::from(self.options.chunk_size).clamp(1, limit)).unwrap_or(u32::MAX)
+        u32::try_from(u64::from(self.options.chunk_size.get()).min(limit)).unwrap_or(u32::MAX)
     }
 
     fn write_chunk(&self) -> usize {
@@ -820,7 +826,7 @@ impl<T: Transport> Client<T> {
             .write
             .unwrap_or(u64::from(crate::limits::DEFAULT_CHUNK))
             .min(packet);
-        usize::try_from(u64::from(self.options.chunk_size).clamp(1, limit.max(1)))
+        usize::try_from(u64::from(self.options.chunk_size.get()).min(limit.max(1)))
             .unwrap_or(usize::MAX)
     }
 

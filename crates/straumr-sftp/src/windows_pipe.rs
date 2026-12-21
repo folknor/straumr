@@ -54,12 +54,11 @@ impl Read for ProcessStderr {
 #[cfg(feature = "tokio")]
 impl ProcessStderr {
     pub(crate) async fn read_async(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let mut pause = crate::limits::REAP_BACKOFF_INITIAL;
+        let mut backoff = crate::process::Backoff::default();
         loop {
             match crate::transport::retry(|| self.read(buffer)) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    ::tokio::time::sleep(pause).await;
-                    pause = (pause * 2).min(crate::limits::REAP_BACKOFF_MAX);
+                    ::tokio::time::sleep(backoff.next()).await;
                 }
                 result => return result,
             }

@@ -25,8 +25,9 @@ use crate::api::shared_methods;
 use crate::client::Client;
 use crate::error::{Error, Failure, PipeFailure, Result};
 use crate::local_resume::LocalResume;
+use crate::process::ProcessFailure;
 use crate::session::Session;
-use crate::ssh::{SshConfig, Tail, ValidatedSshConfig};
+use crate::ssh::{SshConfig, Startup, ValidatedSshConfig};
 use crate::transport::{Sink, Source, StepError, Transport};
 use crate::types::{
     DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions,
@@ -87,9 +88,10 @@ async fn open_download(path: PathBuf, offset: u64) -> io::Result<::tokio::fs::Fi
 
 struct Process {
     child: Child,
-    host_key_log: Option<Arc<crate::ssh::HostKeyLog>>,
-    stderr: Arc<Mutex<Tail>>,
+    _host_key_log: Option<Arc<crate::ssh::HostKeyLog>>,
+    stderr: Arc<Mutex<ProcessFailure>>,
     stderr_task: ::tokio::task::JoinHandle<()>,
+    runtime: ::tokio::runtime::Handle,
 }
 
 impl Drop for Process {
@@ -261,26 +263,22 @@ impl Transport for Pipes {
                 ..Failure::default()
             });
         };
-        let exit = match std::pin::pin!(process.child.wait()).poll(cx) {
-            Poll::Ready(Ok(exit)) => Some(exit.to_string().into()),
-            Poll::Ready(Err(error)) => {
-                self.failure
-                    .get_or_insert(PipeFailure::new("waiting for the SFTP process", &error));
-                None
-            }
-            Poll::Pending if late => None,
-            Poll::Pending => return Poll::Pending,
-        };
-        let mut tail = process
+        let exit = std::pin::pin!(process.child.wait()).poll(cx);
+        let mut state = process
             .stderr
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if tail.ended || late {
-            let mut failure = tail.failure(exit);
+        if let Poll::Ready(result) = exit {
+            state.observe_wait(result.map(Some));
+        }
+        if state.is_complete() || late {
+            let mut failure = state.failure();
+            drop(state);
             failure.io = self.failure.or(failure.io);
+            failure.cleanup = self.stop();
             return Poll::Ready(failure);
         }
-        tail.waker = Some(cx.waker().clone());
+        state.waker = Some(cx.waker().clone());
         Poll::Pending
     }
 
@@ -305,24 +303,33 @@ impl Transport for Pipes {
     }
 
     fn abort(&mut self) {
+        self.stop();
+    }
+}
+
+impl Pipes {
+    fn stop(&mut self) -> Option<PipeFailure> {
         self.read = None;
         self.write = None;
-        if let Some(mut process) = self.process.take() {
-            // Dropping the process also cancels the stderr task. Tokio reaps
-            // the child even when the caller retains a disconnected session.
-            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopRequested);
-            if let Err(error) = process.child.start_kill() {
-                straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopFailed {
-                    kind: error.kind()
-                });
-            }
-            if process.host_key_log.is_some() {
-                drop(::tokio::spawn(async move {
-                    drop(process.child.wait().await);
-                    drop(process);
-                }));
-            }
+        let mut process = self.process.take()?;
+        process.stderr_task.abort();
+        let (reap, failure) =
+            crate::process::stop(&mut process.child, Child::try_wait, Child::start_kill);
+        if reap {
+            drop(process.runtime.clone().spawn(async move {
+                if let Err(error) = process.child.wait().await {
+                    crate::process::report_stop_failure(&error);
+                }
+                drop(process);
+            }));
         }
+        failure
+    }
+}
+
+impl Drop for Pipes {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -382,12 +389,8 @@ impl Sftp {
     /// Connect with `ssh`.
     pub async fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
         let deadline = options.validate((options.clock)())?;
-        let (command, log) = config.command(options.connect_timeout)?.for_driver();
-        let result = Self::from_process(command, options, true, deadline, log.clone()).await;
-        match log {
-            Some(log) => log.finish(result),
-            None => result,
-        }
+        let (command, startup) = config.command(options.connect_timeout)?.for_driver();
+        Self::from_process(command, options, deadline, Some(&startup)).await
     }
 
     /// Connect using settings resolved by [`SshConfig::validate`].
@@ -396,27 +399,22 @@ impl Sftp {
         options: SessionOptions,
     ) -> Result<Self> {
         let deadline = options.validate((options.clock)())?;
-        let (command, log) = config.command(options.connect_timeout)?.for_driver();
-        let result = Self::from_process(command, options, true, deadline, log.clone()).await;
-        match log {
-            Some(log) => log.finish(result),
-            None => result,
-        }
+        let (command, startup) = config.command(options.connect_timeout)?.for_driver();
+        Self::from_process(command, options, deadline, Some(&startup)).await
     }
 
     /// Run `command` and speak SFTP over its standard input and output, as
     /// with a local `sftp-server`.
     pub async fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
         let deadline = options.validate((options.clock)())?;
-        Self::from_process(command, options, false, deadline, None).await
+        Self::from_process(command, options, deadline, None).await
     }
 
     async fn from_process(
         mut command: Command,
         options: SessionOptions,
-        is_ssh: bool,
         deadline: Instant,
-        host_key_log: Option<Arc<crate::ssh::HostKeyLog>>,
+        startup: Option<&Startup>,
     ) -> Result<Self> {
         let spawn_error = crate::ssh::prepare_process(&mut command);
         #[cfg(windows)]
@@ -440,7 +438,7 @@ impl Sftp {
         let Some(mut stderr) = child.stderr.take() else {
             return Err(spawn_error(io::Error::other("the stderr pipe is missing")));
         };
-        let tail = Arc::new(Mutex::new(Tail::default()));
+        let tail = Arc::new(Mutex::new(ProcessFailure::default()));
         let reader_tail = Arc::clone(&tail);
         let stderr_task = ::tokio::spawn(async move {
             let mut buf = [0; crate::limits::STDERR_BUFFER];
@@ -463,13 +461,14 @@ impl Sftp {
             Box::pin(stdin),
             Some(Process {
                 child,
-                host_key_log,
+                _host_key_log: startup.and_then(|startup| startup.log.clone()),
                 stderr: tail,
                 stderr_task,
+                runtime: ::tokio::runtime::Handle::current(),
             }),
             options,
             deadline,
-            is_ssh,
+            startup,
         )
         .await
     }
@@ -488,7 +487,7 @@ impl Sftp {
             None,
             options,
             deadline,
-            false,
+            None,
         )
         .await
     }
@@ -499,7 +498,7 @@ impl Sftp {
         process: Option<Process>,
         options: SessionOptions,
         deadline: Instant,
-        is_ssh: bool,
+        startup: Option<&Startup>,
     ) -> Result<Self> {
         let pipes = Pipes {
             clock: options.clock,
@@ -514,7 +513,7 @@ impl Sftp {
             write_failed: false,
             failure: None,
         };
-        let client = Client::start(pipes, options, deadline, is_ssh).await?;
+        let client = Client::start(pipes, options, deadline, startup).await?;
         Ok(Self { client })
     }
 

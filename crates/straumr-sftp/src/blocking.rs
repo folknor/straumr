@@ -23,8 +23,9 @@ use crate::api::shared_methods;
 use crate::client::Client;
 use crate::error::{Error, Failure, PipeFailure, Result};
 use crate::local_resume::LocalResume;
+use crate::process::ProcessFailure;
 use crate::session::Session;
-use crate::ssh::{SshConfig, Tail, ValidatedSshConfig};
+use crate::ssh::{SshConfig, Startup, ValidatedSshConfig};
 use crate::transport::{Blocking, StepError, Transport, retry};
 use crate::types::{
     DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions,
@@ -185,24 +186,16 @@ type Interrupt = Box<dyn FnOnce() + Send>;
 struct Process {
     child: Child,
     host_key_log: Option<Arc<crate::ssh::HostKeyLog>>,
-    stderr: Arc<Mutex<Tail>>,
+    stderr: Arc<Mutex<ProcessFailure>>,
 }
 
 impl Process {
     /// What is known now, and whether more could come.
     fn failure(&mut self) -> (Failure, bool) {
-        let (exit, wait_error) = match self.child.try_wait() {
-            Ok(exit) => (exit, None),
-            Err(error) => (
-                None,
-                Some(PipeFailure::new("waiting for the SFTP process", &error)),
-            ),
-        };
-        let tail = self.stderr.lock().unwrap_or_else(PoisonError::into_inner);
-        let complete = (exit.is_some() || wait_error.is_some()) && tail.ended;
-        let mut failure = tail.failure(exit.map(|exit| exit.to_string().into()));
-        failure.io = failure.io.or(wait_error);
-        (failure, complete)
+        let result = self.child.try_wait();
+        let mut state = self.stderr.lock().unwrap_or_else(PoisonError::into_inner);
+        state.observe_wait(result);
+        (state.failure(), state.is_complete())
     }
 }
 
@@ -304,32 +297,19 @@ impl Pipes {
             drop(spawn("sftp-interrupt", interrupt));
         }
         if let Some(mut process) = self.process.take() {
-            match process.child.try_wait() {
-                Ok(Some(_)) => return None,
-                Ok(None) => {}
-                Err(error) => {
-                    failure = Some(PipeFailure::new("reaping the SFTP process", &error));
-                }
-            }
-            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopRequested);
-            if let Err(error) = process.child.kill() {
-                failure.get_or_insert(PipeFailure::new("killing the SFTP process", &error));
-                straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopFailed {
-                    kind: error.kind()
-                });
-            }
-            // It is gone at once as a rule. If not, do not wait here.
-            match process.child.try_wait() {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    drop(spawn("sftp-reap", move || {
-                        drop(process.child.wait());
+            let (reap, error) =
+                crate::process::stop(&mut process.child, Child::try_wait, Child::kill);
+            failure = error;
+            if reap
+                && let Err(Error::WorkerSpawn { source: error, .. }) =
+                    spawn("sftp-reap", move || {
+                        if let Err(error) = process.child.wait() {
+                            crate::process::report_stop_failure(&error);
+                        }
                         drop(process.host_key_log.take());
-                    }));
-                }
-                Err(error) => {
-                    failure.get_or_insert(PipeFailure::new("reaping the SFTP process", &error));
-                }
+                    })
+            {
+                failure.get_or_insert(PipeFailure::new("starting the SFTP reaper", &error));
             }
         }
         failure
@@ -413,14 +393,13 @@ impl Transport for Pipes {
 
 /// The standard library cannot wait for a process with a time limit.
 fn poll_until(clock: fn() -> Instant, deadline: Instant, mut done: impl FnMut() -> bool) {
-    let mut pause = crate::limits::REAP_BACKOFF_INITIAL;
+    let mut backoff = crate::process::Backoff::default();
     while !done() {
         let left = deadline.saturating_duration_since(clock());
         if left.is_zero() {
             return;
         }
-        thread::sleep(pause.min(left));
-        pause = (pause * 2).min(crate::limits::REAP_BACKOFF_MAX);
+        thread::sleep(backoff.next().min(left));
     }
 }
 
@@ -526,38 +505,29 @@ impl Sftp {
     /// Connect with `ssh`.
     pub fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
         let deadline = options.validate((options.clock)())?;
-        let (command, log) = config.command(options.connect_timeout)?.for_driver();
-        let result = Self::from_process(command, options, true, deadline, log.clone());
-        match log {
-            Some(log) => log.finish(result),
-            None => result,
-        }
+        let (command, startup) = config.command(options.connect_timeout)?.for_driver();
+        Self::from_process(command, options, deadline, Some(&startup))
     }
 
     /// Connect using settings resolved by [`SshConfig::validate`].
     pub fn connect_validated(config: &ValidatedSshConfig, options: SessionOptions) -> Result<Self> {
         let deadline = options.validate((options.clock)())?;
-        let (command, log) = config.command(options.connect_timeout)?.for_driver();
-        let result = Self::from_process(command, options, true, deadline, log.clone());
-        match log {
-            Some(log) => log.finish(result),
-            None => result,
-        }
+        let (command, startup) = config.command(options.connect_timeout)?.for_driver();
+        Self::from_process(command, options, deadline, Some(&startup))
     }
 
     /// Run `command` and speak SFTP over its standard input and output, as
     /// with a local `sftp-server`.
     pub fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
         let deadline = options.validate((options.clock)())?;
-        Self::from_process(command, options, false, deadline, None)
+        Self::from_process(command, options, deadline, None)
     }
 
     fn from_process(
         mut command: Command,
         options: SessionOptions,
-        is_ssh: bool,
         deadline: Instant,
-        host_key_log: Option<Arc<crate::ssh::HostKeyLog>>,
+        startup: Option<&Startup>,
     ) -> Result<Self> {
         let spawn_error = crate::ssh::prepare_process(&mut command);
         let mut child = command.spawn().map_err(&spawn_error)?;
@@ -566,10 +536,10 @@ impl Sftp {
         else {
             return Err(spawn_error(io::Error::other("the pipes are missing")));
         };
-        let tail = Arc::new(Mutex::new(Tail::default()));
+        let tail = Arc::new(Mutex::new(ProcessFailure::default()));
         let process = Process {
             child,
-            host_key_log,
+            host_key_log: startup.and_then(|startup| startup.log.clone()),
             stderr: Arc::clone(&tail),
         };
         let pipes = Pipes::new(stdout, stdin, Some(process), None)?;
@@ -589,7 +559,7 @@ impl Sftp {
         let shared = Arc::clone(&pipes.shared);
         spawn("sftp-stderr", move || {
             let mut buf = [0; crate::limits::STDERR_BUFFER];
-            let mut pause = crate::limits::REAP_BACKOFF_INITIAL;
+            let mut backoff = crate::process::Backoff::default();
             loop {
                 if shared.lock().stop {
                     return;
@@ -603,11 +573,10 @@ impl Sftp {
                     if state.stop {
                         return;
                     }
-                    drop(shared.wait_until(state, pause));
-                    pause = (pause * 2).min(crate::limits::REAP_BACKOFF_MAX);
+                    drop(shared.wait_until(state, backoff.next()));
                     continue;
                 }
-                pause = crate::limits::REAP_BACKOFF_INITIAL;
+                backoff = crate::process::Backoff::default();
                 if tail
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -617,7 +586,7 @@ impl Sftp {
                 }
             }
         })?;
-        Self::start(pipes, options, deadline, is_ssh)
+        Self::start(pipes, options, deadline, startup)
     }
 
     /// Speak SFTP over a reader and a writer that are already connected to a
@@ -638,7 +607,7 @@ impl Sftp {
             Pipes::new(read, write, None, interrupt)?,
             options,
             deadline,
-            false,
+            None,
         )
     }
 
@@ -646,10 +615,10 @@ impl Sftp {
         mut pipes: Pipes,
         options: SessionOptions,
         deadline: Instant,
-        is_ssh: bool,
+        startup: Option<&Startup>,
     ) -> Result<Self> {
         pipes.clock = options.clock;
-        run(Client::start(pipes, options, deadline, is_ssh)).map(|client| Self { client })
+        run(Client::start(pipes, options, deadline, startup)).map(|client| Self { client })
     }
 
     shared_methods!(block, Blocking, [Read], [Write]);

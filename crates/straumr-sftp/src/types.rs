@@ -1,6 +1,7 @@
 //! Options and results of the operations.
 
 use std::fmt;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result, sanitize_line};
@@ -24,11 +25,11 @@ pub struct SessionOptions {
     pub shutdown_timeout: Duration,
     /// Time allowed to collect process status and stderr after a pipe closes.
     pub last_words_timeout: Duration,
-    /// Bytes per read and write request. Zero requests the minimum of one byte.
+    /// Bytes per read and write request.
     /// The server's own limits can lower it.
-    pub chunk_size: u32,
-    /// Limit on in-flight reads or writes per transfer. Zero requests one slot.
-    pub window: usize,
+    pub chunk_size: NonZeroU32,
+    /// Limit on in-flight reads or writes per transfer.
+    pub window: NonZeroUsize,
     /// How many entries one directory listing may have. A fixed limit on its
     /// memory holds as well.
     pub max_entries: usize,
@@ -66,8 +67,8 @@ impl Default for SessionOptions {
             idle_timeout: Duration::from_secs(60),
             shutdown_timeout: Duration::from_secs(60),
             last_words_timeout: Duration::from_secs(2),
-            chunk_size: crate::limits::DEFAULT_CHUNK,
-            window: crate::limits::DEFAULT_WINDOW,
+            chunk_size: NonZeroU32::new(crate::limits::DEFAULT_CHUNK).unwrap(),
+            window: NonZeroUsize::new(crate::limits::DEFAULT_WINDOW).unwrap(),
             max_entries: crate::limits::DEFAULT_MAX_ENTRIES,
         }
     }
