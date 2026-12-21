@@ -40,11 +40,16 @@ pub enum Error {
     /// The connection broke after it was made.
     Io(io::Error),
     Timeout,
-    /// TLS to an `https://` proxy failed. `certificate` means the proxy could
-    /// not be authenticated, which never falls through to another route.
+    /// The TLS policy for an `https://` proxy could not build a session: its
+    /// roots failed to load, or its factory or the session setup failed. A
+    /// setting that cannot be used, so the proxy is never dialled and no
+    /// other route is tried.
+    ProxyTlsSetup(io::Error),
+    /// TLS to an `https://` proxy failed, for the reason in `fault`. Only a
+    /// [`ProxyTlsFault::Transport`] failure can fall through to another route.
     ProxyTls {
         source: io::Error,
-        certificate: bool,
+        fault: ProxyTlsFault,
     },
     /// TLS to the origin failed, over a tunnel or a direct connection.
     OriginTls(io::Error),
@@ -92,8 +97,9 @@ impl Error {
             | Self::Timeout
             | Self::Closed
             | Self::Io(_) => true,
-            Self::ProxyTls { certificate, .. } => !certificate,
-            Self::Invalid(_)
+            Self::ProxyTls { fault, .. } => *fault == ProxyTlsFault::Transport,
+            Self::ProxyTlsSetup(_)
+            | Self::Invalid(_)
             | Self::InvalidConnect(_)
             | Self::InvalidLimit(_)
             | Self::Unsupported(_)
@@ -119,6 +125,20 @@ impl Error {
             | Self::MissingEngine => false,
         }
     }
+}
+
+/// Why TLS to a proxy failed, by where the failure came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProxyTlsFault {
+    /// The proxy could not be authenticated. Never falls through.
+    Certificate,
+    /// The socket under TLS failed or closed: the path to the proxy does
+    /// not work, as when dialling it fails.
+    Transport,
+    /// Anything else: what the proxy sent, or the handshake machinery on
+    /// this side. Never falls through.
+    Handshake,
 }
 
 /// How the PAC script was selected.
@@ -415,6 +435,7 @@ impl fmt::Display for Error {
             }
             Self::Io(_) => f.write_str("connection to the proxy broke"),
             Self::Timeout => f.write_str("connection setup timed out"),
+            Self::ProxyTlsSetup(_) => f.write_str("the TLS settings for the proxy cannot be used"),
             Self::ProxyTls { .. } => f.write_str("TLS to the proxy failed"),
             Self::OriginTls(_) => f.write_str("TLS to the origin failed"),
             Self::Entropy(error) => error.fmt(f),
@@ -458,6 +479,7 @@ impl std::error::Error for Error {
             | Self::ProxyDial(e)
             | Self::Io(e)
             | Self::OriginTls(e)
+            | Self::ProxyTlsSetup(e)
             | Self::ProxyTls { source: e, .. } => Some(e),
             Self::SettingsProgram { .. }
             | Self::Invalid(_)
@@ -506,6 +528,7 @@ impl From<Error> for io::Error {
             | Error::SystemRead(_)
             | Error::WinHttpSettings(_)
             | Error::ProxyTls { .. }
+            | Error::ProxyTlsSetup(_)
             | Error::OriginTls(_)
             | Error::Entropy(_)
             | Error::Internal(_)
@@ -533,17 +556,25 @@ mod tests {
             (
                 Error::ProxyTls {
                     source: broken(),
-                    certificate: false,
+                    fault: ProxyTlsFault::Transport,
                 },
                 true,
             ),
             (
                 Error::ProxyTls {
                     source: broken(),
-                    certificate: true,
+                    fault: ProxyTlsFault::Certificate,
                 },
                 false,
             ),
+            (
+                Error::ProxyTls {
+                    source: broken(),
+                    fault: ProxyTlsFault::Handshake,
+                },
+                false,
+            ),
+            (Error::ProxyTlsSetup(broken()), false),
             (Error::OriginTls(broken()), false),
             (Error::AuthenticationRequired, false),
             (Error::AuthenticationRejected, false),

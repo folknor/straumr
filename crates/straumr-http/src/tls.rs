@@ -120,8 +120,10 @@ impl TlsPolicy {
     ///
     /// [`connect`]: Self::connect
     pub async fn client(&self, name: &str, offer: &[&[u8]]) -> io::Result<Connection> {
-        let config = self.config(name, offer).await?;
-        Connection::client(&config).map_err(invalid)
+        let config = self.config(name, offer).await.inspect_err(report_failure)?;
+        Connection::client(&config)
+            .map_err(invalid)
+            .inspect_err(report_failure)
     }
     /// Run the client handshake over a futures-io stream. A verifier that
     /// blocks runs off the executor. Apply the deadline to the whole future.
@@ -131,7 +133,21 @@ impl TlsPolicy {
         name: &str,
         offer: &[&[u8]],
     ) -> io::Result<TlsStream<S>> {
-        let conn = self.client(name, offer).await.inspect_err(report_failure)?;
+        let conn = self.client(name, offer).await?;
+        Self::handshake(io, conn, offer).await
+    }
+    /// The second half of [`connect`]: run the handshake of a session that
+    /// [`client`] built for these ALPN protocols. A caller that has to tell
+    /// a setting that cannot be used from a peer that failed builds the
+    /// session first, before it opens the stream.
+    ///
+    /// [`connect`]: Self::connect
+    /// [`client`]: Self::client
+    pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin + Send>(
+        io: S,
+        conn: Connection,
+        offer: &[&[u8]],
+    ) -> io::Result<TlsStream<S>> {
         let stream = TlsStream::new_futures(io, conn)
             .await
             .inspect_err(report_failure)?;

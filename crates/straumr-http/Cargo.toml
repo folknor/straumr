@@ -14,13 +14,13 @@ public-suffix = ["straumr-tls/public-suffix"]
 webpki-roots = ["straumr-tls/webpki-roots"]
 native-roots = ["straumr-tls/native-roots"]
 system-trust = ["straumr-tls/system-trust"]
-blocking = ["dep:async-lock", "dep:futures-lite", "dep:async-io", "dep:async-net", "dep:blocking", "dep:socket2"]
-tokio = ["dep:async-lock", "dep:futures-lite", "dep:socket2", "dep:tokio", "dep:tokio-util", "straumr-tls/tokio"]
+blocking = ["dep:straumr-http-core", "dep:async-lock", "dep:futures-lite", "dep:async-io", "dep:async-net", "dep:blocking", "dep:socket2"]
+tokio = ["dep:straumr-http-core", "dep:async-lock", "dep:futures-lite", "dep:socket2", "dep:tokio", "dep:tokio-util", "straumr-tls/tokio"]
 
 [dependencies]
 straumr-diagnostics.workspace = true
 straumr-tls = { workspace = true, features = ["futures-io"] }
-straumr-http-core = { workspace = true, features = ["client"] }
+straumr-http-core = { workspace = true, optional = true, features = ["client"] }
 async-io = { workspace = true, optional = true }
 async-lock = { workspace = true, optional = true }
 async-net = { workspace = true, optional = true }
@@ -46,6 +46,7 @@ getrandom = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["macros"] }
 async-channel.workspace = true
 straumr-test-support.workspace = true
+straumr-http-core = { workspace = true, features = ["client"] }
 straumr-tls = { workspace = true, features = ["webpki-roots", "public-suffix"] }
 proptest = { workspace = true, features = ["std"] }
 

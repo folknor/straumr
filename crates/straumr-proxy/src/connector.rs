@@ -139,27 +139,63 @@ impl ProgressMark {
     }
 }
 
+/// What an attempt is waiting on right now. Unlike `Reach`, this goes back
+/// and forth: a reconnect prepares its TLS session again after an answer.
+/// A deadline that ends a wait on this side (a login permit, a login
+/// provider, loading the TLS roots) says nothing about whether the proxy
+/// can be reached, so it never lets the next route be tried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Local,
+    Network,
+}
+
+#[derive(Default)]
+struct PhaseMark(std::sync::atomic::AtomicBool);
+
+impl PhaseMark {
+    fn set(&self, phase: Phase) {
+        self.0.store(phase == Phase::Network, Relaxed);
+    }
+    fn get(&self) -> Phase {
+        if self.0.load(Relaxed) {
+            Phase::Network
+        } else {
+            Phase::Local
+        }
+    }
+}
+
 #[derive(Default)]
 struct AttemptProgress {
     reach: Arc<ProgressMark>,
+    phase: Arc<PhaseMark>,
     /// The first refusal, while other addresses of the origin are tried.
     refusal: Option<Error>,
 }
 
 impl Error {
-    fn marks_down(&self, reach: Reach, budget: Budget) -> bool {
+    /// `phase` is what the attempt was waiting on when it failed. It counts
+    /// only for a timeout: every other error names its own cause.
+    fn local_timeout(&self, phase: Phase) -> bool {
+        matches!(self, Error::Timeout) && phase == Phase::Local
+    }
+
+    fn marks_down(&self, reach: Reach, budget: Budget, phase: Phase) -> bool {
         self.unreachable()
+            && !self.local_timeout(phase)
             && matches!(reach, Reach::Dialing | Reach::TlsAnswered)
             && (budget != Budget::Shared || !matches!(self, Error::Timeout))
     }
 
-    fn fallback(self, reach: Reach, refusal: Option<Error>) -> Failure {
+    fn fallback(self, reach: Reach, refusal: Option<Error>, phase: Phase) -> Failure {
         if !self.unreachable() {
             Failure::Final(self)
         } else if let Some(refusal) = refusal {
             // A refusal is worth more than the silence after it.
             Failure::Final(refusal)
-        } else if matches!(reach, Reach::TlsAnswered | Reach::Answered) {
+        } else if self.local_timeout(phase) || matches!(reach, Reach::TlsAnswered | Reach::Answered)
+        {
             Failure::Final(self)
         } else {
             Failure::Retry(self)
@@ -417,19 +453,37 @@ impl ProxyConnector {
         };
 
         let mut seen = AttemptProgress::default();
+        let current = Arc::clone(&seen.phase);
         let attempt = self.via_proxy(proxy, target, reactor, keepalive, plan.mode, &mut seen);
-        match until(self.clock.as_ref(), plan.end, attempt).await {
+        // The timer notes what it interrupted as it fires: by the time the
+        // race returns, the phase may have moved on.
+        let result = future::or(
+            async { attempt.await.map_err(|error| (error, None)) },
+            async {
+                self.clock.sleep_until(plan.end).await;
+                Err((Error::Timeout, Some(current.get())))
+            },
+        )
+        .await;
+        let result = match result {
+            // An executor that was held up can find both ready. The work
+            // was done, so the timeout is no evidence about the proxy.
+            Ok(_) if self.clock.now() >= plan.end => Err((Error::Timeout, Some(Phase::Local))),
+            result => result,
+        };
+        match result {
             Ok(opened) => {
                 self.shared.down.recovered(proxy);
                 Ok(opened)
             }
-            Err(error) => {
+            Err((error, interrupted)) => {
                 let reach = seen.reach.get();
-                if error.marks_down(reach, plan.budget) {
+                let phase = interrupted.unwrap_or_else(|| seen.phase.get());
+                if error.marks_down(reach, plan.budget, phase) {
                     self.shared.down.mark(proxy, self.clock.now());
                     straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyMarkedDown);
                 }
-                Err(error.fallback(reach, seen.refusal))
+                Err(error.fallback(reach, seen.refusal, phase))
             }
         }
     }
@@ -457,8 +511,10 @@ impl ProxyConnector {
         }
         let targets = if proxy.scheme.resolves_locally() && target.ip().is_none() {
             let v4 = proxy.scheme == crate::Scheme::Socks4;
-            let list: Vec<_> = resolve(&bare(&target.host), target.port)
-                .await
+            seen.phase.set(Phase::Network);
+            let list = resolve(&bare(&target.host), target.port).await;
+            seen.phase.set(Phase::Local);
+            let list: Vec<_> = list
                 .map_err(Error::OriginDial)?
                 .into_iter()
                 .filter(|a| a.is_ipv4() || !v4)
@@ -511,7 +567,8 @@ impl ProxyConnector {
         }
         Err(Error::Invalid(crate::InvalidInput::TargetHost))
     }
-    /// A stream to the proxy itself.
+    /// A stream to the proxy itself. The phase is left at `Network`: what
+    /// follows is waiting on the proxy.
     async fn reach(
         &self,
         proxy: &Proxy,
@@ -519,29 +576,42 @@ impl ProxyConnector {
         keepalive: Option<Duration>,
         seen: &AttemptProgress,
     ) -> Result<Tunnel> {
-        seen.reach.advance(Reach::Dialing);
         let host = bare(&proxy.host);
+        let offer: &[&[u8]] = &[straumr_tls::ALPN_HTTP_11];
+        // Built before the proxy is dialled, so a TLS setting that cannot be
+        // used (roots that fail to load, a failing factory) reaches nobody
+        // and is final.
+        seen.phase.set(Phase::Local);
+        let session = if proxy.scheme == crate::Scheme::Https {
+            let session = self.proxy_tls.client(&host, offer).await;
+            Some(session.map_err(Error::ProxyTlsSetup)?)
+        } else {
+            None
+        };
+        seen.reach.advance(Reach::Dialing);
+        seen.phase.set(Phase::Network);
         let list = resolve(&host, proxy.port).await.map_err(Error::ProxyDial)?;
         let socket = dial(list, reactor, keepalive)
             .await
             .map_err(Error::ProxyDial)?;
-        if proxy.scheme != crate::Scheme::Https {
+        let Some(session) = session else {
             seen.reach.advance(Reach::ProxyReady);
             return Ok(Tunnel(Inner::Tcp(socket)));
-        }
-        let offer: &[&[u8]] = &[straumr_tls::ALPN_HTTP_11];
+        };
         let socket = Heard {
             socket,
             first_byte: Some(Arc::clone(&seen.reach)),
+            handshake: Some(Arc::clone(&seen.phase)),
         };
-        let tls = self.proxy_tls.connect(socket, &host, offer);
-        match tls.await {
-            Ok(tls) => {
+        match TlsPolicy::handshake(socket, session, offer).await {
+            Ok(mut tls) => {
+                tls.get_mut().handshake = None;
+                seen.phase.set(Phase::Network);
                 seen.reach.advance(Reach::Answered);
                 Ok(Tunnel(Inner::Tls(Box::new(tls))))
             }
             Err(source) => Err(Error::ProxyTls {
-                certificate: certificate_rejection(&source).is_some(),
+                fault: fault(&source),
                 source,
             }),
         }
@@ -590,12 +660,78 @@ async fn negotiate(
     .await
 }
 
+/// An error the proxy socket returned during the TLS handshake. Display and
+/// source are the socket's own.
+#[derive(Debug)]
+struct Wire(io::Error);
+impl fmt::Display for Wire {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for Wire {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Where a failed proxy handshake failed. The transport is named only on
+/// evidence: an error `Heard` marked as the socket's, or the TLS driver's
+/// `Truncated`, which it makes from nothing but a socket read of zero bytes.
+fn fault(e: &io::Error) -> crate::ProxyTlsFault {
+    use crate::ProxyTlsFault;
+    if certificate_rejection(e).is_some() {
+        return ProxyTlsFault::Certificate;
+    }
+    let payload = e.get_ref();
+    let truncated = payload
+        .and_then(|p| p.downcast_ref::<straumr_tls::tls::Error>())
+        .is_some_and(|tls| *tls == straumr_tls::tls::Error::Truncated);
+    if truncated || payload.is_some_and(<dyn std::error::Error + Send + Sync>::is::<Wire>) {
+        ProxyTlsFault::Transport
+    } else {
+        ProxyTlsFault::Handshake
+    }
+}
+
 /// The socket to a proxy under TLS. It notes the first byte the proxy
 /// sends, handshake included, since only a proxy that never answered lets
 /// the next route be tried.
+///
+/// During the handshake it also tells the connector what the handshake is
+/// waiting on, and marks every failure the socket itself returns as
+/// [`Wire`], so that a TLS error can be traced to the transport rather than
+/// guessed from its kind. The driver does work of its own that can fail
+/// before any byte arrives (a worker thread, the engine), and only the
+/// transport's failures may fall through to the next route.
 struct Heard {
     socket: Socket,
     first_byte: Option<Arc<ProgressMark>>,
+    /// Set until the handshake ends.
+    handshake: Option<Arc<PhaseMark>>,
+}
+impl Heard {
+    fn observe<T>(&self, poll: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        let Some(phase) = &self.handshake else {
+            return poll;
+        };
+        match poll {
+            Poll::Pending => {
+                phase.set(Phase::Network);
+                Poll::Pending
+            }
+            Poll::Ready(result) => {
+                phase.set(Phase::Local);
+                Poll::Ready(result.map_err(|e| {
+                    if e.kind() == io::ErrorKind::Interrupted {
+                        e
+                    } else {
+                        io::Error::new(e.kind(), Wire(e))
+                    }
+                }))
+            }
+        }
+    }
 }
 impl AsyncRead for Heard {
     fn poll_read(
@@ -604,7 +740,8 @@ impl AsyncRead for Heard {
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let n = std::task::ready!(Pin::new(&mut this.socket).poll_read(cx, buf))?;
+        let read = Pin::new(&mut this.socket).poll_read(cx, buf);
+        let n = std::task::ready!(this.observe(read))?;
         if n > 0
             && let Some(progress) = this.first_byte.take()
         {
@@ -619,13 +756,26 @@ impl AsyncWrite for Heard {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().socket).poll_write(cx, buf)
+        let this = self.get_mut();
+        let written = match Pin::new(&mut this.socket).poll_write(cx, buf) {
+            // A transport that takes nothing has failed. Said here, the
+            // error carries the mark the driver's own WriteZero would not.
+            Poll::Ready(Ok(0)) if !buf.is_empty() && this.handshake.is_some() => {
+                Poll::Ready(Err(io::ErrorKind::WriteZero.into()))
+            }
+            written => written,
+        };
+        this.observe(written)
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().socket).poll_flush(cx)
+        let this = self.get_mut();
+        let flushed = Pin::new(&mut this.socket).poll_flush(cx);
+        this.observe(flushed)
     }
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().socket).poll_close(cx)
+        let this = self.get_mut();
+        let closed = Pin::new(&mut this.socket).poll_close(cx);
+        this.observe(closed)
     }
 }
 
@@ -790,9 +940,10 @@ fn route_failure(proxied: bool, error: &Error) -> straumr_diagnostics::Event {
         Error::Io(error) => Cause::Io(error.kind()),
         Error::Timeout => Cause::Timeout,
         Error::OriginTls(_) => Cause::OriginTls,
-        Error::ProxyTls { certificate, .. } => Cause::ProxyTls {
-            certificate: *certificate,
+        Error::ProxyTls { fault, .. } => Cause::ProxyTls {
+            certificate: *fault == crate::ProxyTlsFault::Certificate,
         },
+        Error::ProxyTlsSetup(_) => Cause::Invalid,
         Error::AuthenticationRequired | Error::AuthenticationRejected => Cause::Authentication,
         Error::Refused { status } => Cause::HttpRefusal(status.as_u16()),
         Error::Socks(code) => Cause::SocksRefusal(*code),
@@ -824,6 +975,7 @@ mod tests {
     #[test]
     fn fallback_and_down_marking_have_distinct_thresholds() {
         use Reach::*;
+        let net = Phase::Network;
         for (reach, retry, down) in [
             (NotStarted, true, false),
             (Dialing, true, true),
@@ -832,17 +984,94 @@ mod tests {
             (Answered, false, false),
         ] {
             assert_eq!(
-                matches!(Error::Timeout.fallback(reach, None), Failure::Retry(_)),
+                matches!(Error::Timeout.fallback(reach, None, net), Failure::Retry(_)),
                 retry
             );
-            assert_eq!(Error::Timeout.marks_down(reach, Budget::Full), down);
-            assert!(!Error::Timeout.marks_down(reach, Budget::Shared));
-            assert_eq!(Error::Closed.marks_down(reach, Budget::Shared), down);
-            assert!(!Error::AuthenticationRejected.marks_down(reach, Budget::Full));
+            assert_eq!(Error::Timeout.marks_down(reach, Budget::Full, net), down);
+            assert!(!Error::Timeout.marks_down(reach, Budget::Shared, net));
+            assert_eq!(Error::Closed.marks_down(reach, Budget::Shared, net), down);
+            assert!(!Error::AuthenticationRejected.marks_down(reach, Budget::Full, net));
             assert!(matches!(
-                Error::AuthenticationRejected.fallback(reach, None),
+                Error::AuthenticationRejected.fallback(reach, None, net),
                 Failure::Final(Error::AuthenticationRejected)
             ));
+        }
+    }
+
+    /// A deadline that ended a wait on this side is final and leaves the
+    /// proxy's health alone, at every stage, while a refusal heard earlier
+    /// still wins. The phase is the timeout's only: an error that names its
+    /// own cause is judged by it.
+    #[test]
+    fn a_local_wait_that_times_out_is_final() {
+        use Reach::*;
+        let local = Phase::Local;
+        for reach in [NotStarted, Dialing, TlsAnswered, ProxyReady, Answered] {
+            assert!(matches!(
+                Error::Timeout.fallback(reach, None, local),
+                Failure::Final(Error::Timeout)
+            ));
+            assert!(matches!(
+                Error::Timeout.fallback(reach, Some(Error::Socks(3)), local),
+                Failure::Final(Error::Socks(3))
+            ));
+            for budget in [Budget::Full, Budget::Shared] {
+                assert!(!Error::Timeout.marks_down(reach, budget, local));
+            }
+            assert_eq!(
+                Error::Closed.marks_down(reach, Budget::Full, local),
+                Error::Closed.marks_down(reach, Budget::Full, Phase::Network)
+            );
+        }
+        assert!(matches!(
+            Error::Closed.fallback(Dialing, None, local),
+            Failure::Retry(Error::Closed)
+        ));
+    }
+
+    /// Only the transport's failures lets the next route be tried: a setting
+    /// that cannot be used, a certificate, and a handshake that went wrong on
+    /// either side are final, and only the transport marks the proxy down.
+    #[test]
+    fn proxy_tls_faults_route_by_where_they_came_from() {
+        use crate::ProxyTlsFault::*;
+        let net = Phase::Network;
+        let broken = || io::Error::from(io::ErrorKind::ConnectionReset);
+        let tls = |fault| Error::ProxyTls {
+            source: broken(),
+            fault,
+        };
+        for (error, retry) in [
+            (tls(Transport), true),
+            (tls(Certificate), false),
+            (tls(Handshake), false),
+            (Error::ProxyTlsSetup(broken()), false),
+        ] {
+            assert_eq!(error.marks_down(Reach::Dialing, Budget::Full, net), retry);
+            let routed = error.fallback(Reach::Dialing, None, net);
+            assert_eq!(matches!(routed, Failure::Retry(_)), retry);
+        }
+    }
+
+    /// The evidence `fault` reads: the socket's own errors under `Heard`'s
+    /// mark, and the driver's `Truncated`; a TLS error without either, even
+    /// of a transport kind, is the handshake's.
+    #[test]
+    fn transport_faults_need_evidence() {
+        use crate::ProxyTlsFault::*;
+        use io::ErrorKind::*;
+        let wire = |kind: io::ErrorKind| io::Error::new(kind, Wire(kind.into()));
+        let truncated = io::Error::new(UnexpectedEof, straumr_tls::tls::Error::Truncated);
+        let bad = io::Error::new(InvalidData, straumr_tls::tls::Error::QuietLimit);
+        for (error, expected) in [
+            (wire(ConnectionReset), Transport),
+            (wire(WriteZero), Transport),
+            (truncated, Transport),
+            (io::Error::from(ConnectionReset), Handshake),
+            (io::Error::other("failed to spawn a thread"), Handshake),
+            (bad, Handshake),
+        ] {
+            assert_eq!(fault(&error), expected, "{error:?}");
         }
     }
 
@@ -858,11 +1087,11 @@ mod tests {
         progress.advance(Reach::ProxyReady);
         assert_eq!(progress.get(), Reach::Answered);
         assert!(matches!(
-            Error::Timeout.fallback(progress.get(), Some(Error::Socks(3))),
+            Error::Timeout.fallback(progress.get(), Some(Error::Socks(3)), Phase::Network),
             Failure::Final(Error::Socks(3))
         ));
         assert!(matches!(
-            Error::Socks(5).fallback(progress.get(), Some(Error::Socks(3))),
+            Error::Socks(5).fallback(progress.get(), Some(Error::Socks(3)), Phase::Network),
             Failure::Final(Error::Socks(5))
         ));
     }

@@ -156,9 +156,15 @@ Negotiate (Kerberos) is Windows only: there is no Kerberos client here, and
 
 ## Failover
 
-The next route is tried when a proxy never sends a byte. A refusal, a broken
-reply and a failed TLS handshake with a proxy that answered are final. A
-direct route is used only where the list of routes has one.
+The next route is tried when a proxy never sends a byte: it could not be
+reached, or the connection failed or went silent before it answered. A
+refusal, a broken reply and a failed TLS handshake with a proxy that answered
+are final. So is every failure on this side: a TLS policy that cannot build a
+session (`Error::ProxyTlsSetup`, before the proxy is dialled, as when the
+roots fail to load), a TLS handshake that fails here before the proxy sends
+anything, and a deadline that runs out while this side is still working, such
+as waiting for a login slot or verifying a certificate. A direct route is used
+only where the list of routes has one.
 
 The handshake itself is `Handshake`, which does no IO. `drive` runs it on a
 stream of your own. A caller driving it directly must send the current

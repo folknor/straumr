@@ -12,7 +12,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use straumr_proxy::{Error, Proxy, ProxyConnector, Resolver, Route, Target, TlsPolicy};
+use straumr_proxy::{
+    Error, Proxy, ProxyConnector, ProxyTlsFault, Resolver, Route, Target, TlsPolicy,
+};
 use support::*;
 
 fn through(routes: &[&str]) -> ProxyConnector {
@@ -163,7 +165,7 @@ fn proxy_certificates() {
             matches!(
                 e,
                 Error::ProxyTls {
-                    certificate: true,
+                    fault: ProxyTlsFault::Certificate,
                     ..
                 }
             ),
@@ -173,6 +175,93 @@ fn proxy_certificates() {
     assert!(log.lock().unwrap().is_empty());
     let any = TlsPolicy::dangerously_accept_invalid_certificates();
     let c = through(&[&address]).with_proxy_tls(any);
+    talk(&mut c.connect_blocking(&at(origin)).unwrap());
+}
+/// A TLS policy that cannot build a session (roots that fail to load, a
+/// factory that fails) is a setting that cannot be used. It ends the lookup
+/// without dialling the proxy, and never falls through to the direct route,
+/// however often it is asked: it does not mark the proxy down either.
+#[test]
+fn an_unusable_proxy_tls_policy_never_falls_through() {
+    let origin = greeter();
+    // Never accepted from while the connector runs: the kernel completes a
+    // dial into the backlog anyway, so an empty queue after it means none.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let broken = TlsPolicy::custom(|_, _| Err(std::io::Error::other("no roots")));
+    let c = through(&[&format!("https://{addr}"), "direct"]).with_proxy_tls(broken);
+    for _ in 0..2 {
+        let e = c.connect_blocking(&at(origin)).unwrap_err();
+        assert!(matches!(e, Error::ProxyTlsSetup(_)), "{e:?}");
+        let e = block_on(c.connect(&at(origin))).unwrap_err();
+        assert!(matches!(e, Error::ProxyTlsSetup(_)), "{e:?}");
+    }
+    listener.set_nonblocking(true).unwrap();
+    let dialled = listener.accept().map(|(_, from)| from);
+    assert_eq!(
+        dialled.as_ref().map_err(std::io::Error::kind).unwrap_err(),
+        std::io::ErrorKind::WouldBlock,
+        "{dialled:?}"
+    );
+}
+
+/// The deadline is judged by what it interrupted. A verifier still checking
+/// the proxy's certificate is work on this side, after the proxy answered:
+/// final. A proxy that accepted and then said nothing never answered: the
+/// direct route is still tried, in the time left.
+#[test]
+fn a_deadline_is_judged_by_what_it_interrupted() {
+    use straumr_proxy::straumr_tls::tls::{
+        AlertDescription, CertificateVerifier, Config, PeerCertificates,
+    };
+    struct Slow;
+    impl CertificateVerifier for Slow {
+        fn verify(&self, _: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
+            thread::sleep(Duration::from_secs(3));
+            Ok(())
+        }
+        fn blocks(&self) -> bool {
+            true
+        }
+    }
+    let origin = greeter();
+    let (server, _) = identity(&[]);
+    let (secure, _) = proxy(Rules {
+        tls: Some(server),
+        ..Rules::default()
+    });
+    let slow = TlsPolicy::custom(|name, offer| {
+        Config::builder()
+            .os_rng()
+            .server_name(name)
+            .alpn(offer.iter().map(|p| p.to_vec()).collect())
+            .platform_verifier(Arc::new(Slow))
+            .build()
+            .map_err(std::io::Error::other)
+    });
+    let route = format!("https://localhost:{}", secure.port());
+    let c = through(&[&route, "direct"])
+        .with_proxy_tls(slow)
+        .with_timeout(Duration::from_millis(600));
+    let e = c.connect_blocking(&at(origin)).unwrap_err();
+    assert!(matches!(e, Error::Timeout), "{e:?}");
+
+    let silent = serve(|_s| thread::sleep(LIMIT));
+    let (_, policy) = identity(&[]);
+    let c = through(&[&format!("https://{silent}"), "direct"])
+        .with_proxy_tls(policy)
+        .with_timeout(Duration::from_secs(2));
+    talk(&mut c.connect_blocking(&at(origin)).unwrap());
+}
+
+/// A proxy that accepts and closes before a byte of TLS never answered, so
+/// the direct route is still tried: the transport's failure, not ours.
+#[test]
+fn a_proxy_that_closes_before_answering_falls_through() {
+    let origin = greeter();
+    let (_, policy) = identity(&[]);
+    let addr = serve(drop);
+    let c = through(&[&format!("https://{addr}"), "direct"]).with_proxy_tls(policy);
     talk(&mut c.connect_blocking(&at(origin)).unwrap());
 }
 #[test]
@@ -380,18 +469,22 @@ fn a_proxy_that_fails_tls_after_answering_is_final() {
         b"HTTP/1.1 400 Bad\r\n\r\n",
     ] {
         let addr = serve(move |mut s| {
-            let mut hello = [0; 1024];
-            drop(s.read(&mut hello));
+            // The whole ClientHello record, which a post-quantum key share
+            // makes larger than one small read. Closing with part of it
+            // unread resets the connection on Windows, and the reset can
+            // beat the reply to the client: the proxy then never answered,
+            // and falling through would be right.
+            let mut header = [0; 5];
+            s.read_exact(&mut header).unwrap();
+            let mut hello = vec![0; usize::from(u16::from_be_bytes([header[3], header[4]]))];
+            s.read_exact(&mut hello).unwrap();
             drop(s.write_all(reply));
         });
         let c = through(&[&format!("https://{addr}"), "direct"]).with_proxy_tls(policy.clone());
         let e = c.connect_blocking(&at(origin)).unwrap_err();
         let expected = matches!(
             e,
-            Error::ProxyTls {
-                certificate: false,
-                ..
-            }
+            Error::ProxyTls { fault, .. } if fault != ProxyTlsFault::Certificate
         );
         assert!(expected, "{reply:?} {e:?}");
     }
