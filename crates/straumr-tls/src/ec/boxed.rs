@@ -103,9 +103,8 @@ pub(super) fn bits2int(data: &[u8], qlen: usize) -> BoxedUint {
 /// roughly `2^-7` on a band of residues. We instead reject any sample `≥ n`
 /// (and zero) and resample - bias collapses to zero.
 ///
-/// An RNG that never yields an in-range value (e.g. one stuck at all
-/// zeros) makes this loop forever. With a working RNG a draw is
-/// accepted with probability above 1/2.
+/// Stop after 128 rejected draws. For supported curves, independent uniform
+/// draws are each accepted with probability above 1/2.
 fn random_scalar<R: RngCore>(
     curve: &BoxedCurve,
     n: &BoxedUint,
@@ -122,7 +121,7 @@ fn random_scalar<R: RngCore>(
     } else {
         (1u8 << high_keep_bits) - 1
     };
-    loop {
+    for _ in 0..128 {
         let mut buf = Zeroizing::new(vec![0u8; bytes]);
         rng.try_fill_bytes(&mut buf)?;
         buf[0] &= high_mask;
@@ -136,6 +135,7 @@ fn random_scalar<R: RngCore>(
             return Ok(candidate);
         }
     }
+    Err(RngError::RetryLimitExceeded)
 }
 
 /// RFC 6979 deterministic nonce `k` for order `n` (bit length `qlen`), using
@@ -507,14 +507,15 @@ impl BoxedEcdsaPrivateKey {
     /// Generates a new private key on `curve` from `rng`. The RNG must be a
     /// cryptographically secure CSPRNG (see [`CryptoRng`]).
     ///
-    /// Infallible, so it keeps drawing until a scalar in `[1, n-1]` is
-    /// accepted: an RNG that never yields one (e.g. stuck at all zeros) makes
-    /// it loop forever.
+    /// # Panics
+    ///
+    /// Panics if the entropy source fails or all 128 draws are rejected.
     pub fn generate<R: RngCore + CryptoRng>(curve: impl Into<BoxedCurve>, rng: &mut R) -> Self {
         Self::try_generate(curve, rng).expect("key generation entropy failed")
     }
 
     /// Generates a private key or returns the entropy source's error.
+    /// Returns [`RngError::RetryLimitExceeded`] if all 128 draws are rejected.
     pub fn try_generate<R: RngCore + CryptoRng>(
         curve: impl Into<BoxedCurve>,
         rng: &mut R,
@@ -1053,14 +1054,15 @@ impl BoxedEcdhPrivateKey {
     /// key-share generation; production callers should pass `OsRng` or an
     /// HMAC-DRBG seeded from one.
     ///
-    /// Infallible, so it keeps drawing until a scalar in `[1, n-1]` is
-    /// accepted: an RNG that never yields one (e.g. stuck at all zeros) makes
-    /// it loop forever.
+    /// # Panics
+    ///
+    /// Panics if the entropy source fails or all 128 draws are rejected.
     pub fn generate<R: RngCore>(curve: impl Into<BoxedCurve>, rng: &mut R) -> Self {
         Self::try_generate(curve, rng).expect("key generation entropy failed")
     }
 
     /// Generates a private key or returns the entropy source's error.
+    /// Returns [`RngError::RetryLimitExceeded`] if all 128 draws are rejected.
     pub fn try_generate<R: RngCore>(
         curve: impl Into<BoxedCurve>,
         rng: &mut R,
@@ -1154,6 +1156,36 @@ mod tests {
 
     fn from_hex(s: &str) -> Vec<u8> {
         crate::test_util::from_hex_vec(s)
+    }
+
+    #[test]
+    fn key_generation_rejects_a_stuck_rng_after_128_draws() {
+        #[derive(Default)]
+        struct StuckRng(usize);
+
+        impl RngCore for StuckRng {
+            fn fill_bytes(&mut self, dest: &mut [u8]) {
+                self.0 += 1;
+                assert!(self.0 <= 128);
+                dest.fill(0);
+            }
+        }
+
+        impl CryptoRng for StuckRng {}
+
+        let mut rng = StuckRng::default();
+        assert_eq!(
+            BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).err(),
+            Some(RngError::RetryLimitExceeded)
+        );
+        assert_eq!(rng.0, 128);
+
+        let mut rng = StuckRng::default();
+        assert_eq!(
+            BoxedEcdhPrivateKey::try_generate(CurveId::P521, &mut rng).err(),
+            Some(RngError::RetryLimitExceeded)
+        );
+        assert_eq!(rng.0, 128);
     }
 
     // RFC 6979 A.2.5 - P-256, SHA-256, message "sample".

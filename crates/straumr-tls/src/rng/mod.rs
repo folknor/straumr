@@ -37,7 +37,7 @@ pub use wasm::OsRng;
 
 pub use hmac_drbg::HmacDrbg;
 
-/// The requested entropy could not be obtained.
+/// The requested random output could not be produced.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RngError {
     /// A system call or device operation returned an OS error.
@@ -46,6 +46,8 @@ pub enum RngError {
     Unavailable,
     /// The deterministic generator must be reseeded before it can generate more bytes.
     ReseedRequired,
+    /// Rejection sampling exhausted its retry limit.
+    RetryLimitExceeded,
     /// The WebAssembly host reported success but left bytes unwritten.
     HostUnwritten(&'static str),
     /// The OS returned zero bytes or a count larger than the requested buffer.
@@ -60,6 +62,7 @@ impl core::fmt::Display for RngError {
             Self::Os(code) => write!(f, "OS entropy failed (error {code})"),
             Self::Unavailable => f.write_str("entropy source unavailable"),
             Self::ReseedRequired => f.write_str("random generator requires reseeding"),
+            Self::RetryLimitExceeded => f.write_str("random sampling retry limit exceeded"),
             Self::HostUnwritten(kind) => write!(f, "host entropy buffer left unwritten ({kind})"),
             Self::InvalidReadCount => f.write_str("OS entropy returned an invalid byte count"),
             Self::ProcessPrngFailed => f.write_str("Windows ProcessPrng failed"),
