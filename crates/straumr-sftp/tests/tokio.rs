@@ -63,11 +63,11 @@ fn futures_can_move_between_threads() {
     drop(check(Sftp::connect(&config)));
     run(async {
         let mut sftp = check(connect().await);
-        drop(check(sftp.read("/a", 1)));
-        drop(check(sftp.read_dir("/a")));
+        drop(check(sftp.read(common::remote("/a"), 1)));
+        drop(check(sftp.read_dir(common::remote("/a"))));
         let options = UploadOptions::default();
         drop(check(sftp.upload_atomic(
-            "/a",
+            common::remote("/a"),
             tokio::io::empty(),
             &options,
         )));
@@ -132,7 +132,8 @@ fn a_dropped_upload_resumes_exactly() {
         let options = UploadOptions::default();
         let mut sftp = connect().await;
         for times in 0..40 {
-            let path = dir.remote(&format!("f{times}"));
+            let name = format!("f{times}");
+            let path = dir.remote(&name);
             let mut checkpoint = UploadCheckpoint::default();
             let upload = sftp.upload_with(&path, &content[..], &options, &mut checkpoint);
             if drop_after(times, upload).await.is_none() {
@@ -142,7 +143,10 @@ fn a_dropped_upload_resumes_exactly() {
                     .await
                     .unwrap();
             }
-            assert!(fs::read(&path).unwrap() == content, "dropped after {times}");
+            assert!(
+                fs::read(dir.path(&name)).unwrap() == content,
+                "dropped after {times}"
+            );
         }
         sftp.close().await.unwrap();
     });
@@ -163,7 +167,7 @@ fn a_dropped_atomic_upload_is_cleaned_up_and_accounted_for() {
             // The next operation cleans up, and here it is dropped a few times
             // itself.
             for times in 0..3 {
-                drop_after(times, sftp.stat("/")).await;
+                drop_after(times, sftp.stat(common::remote("/"))).await;
             }
             let entries = sftp.read_dir(dir.remote("")).await.unwrap();
             assert_eq!(entries.len(), 1, "dropped after {times}: {entries:?}");
@@ -196,7 +200,7 @@ fn a_dropped_atomic_upload_is_cleaned_up_and_accounted_for() {
 fn time_limits_hold() {
     run(async {
         let options = SessionOptions {
-            connect_timeout: Duration::from_millis(200),
+            connect_timeout: straumr_sftp::SessionTimeout::new(Duration::from_millis(200)).unwrap(),
             ..quick()
         };
         let started = Instant::now();
@@ -209,7 +213,7 @@ fn time_limits_hold() {
         sftp.set_deadline(Some(Instant::now() + Duration::from_millis(200)));
         let error = sftp
             .download_with(
-                "/dev/zero",
+                common::remote("/dev/zero"),
                 tokio::io::sink(),
                 &DownloadOptions {
                     length: straumr_sftp::Length::UntilEof,
@@ -220,7 +224,10 @@ fn time_limits_hold() {
             .await
             .unwrap_err();
         assert!(matches!(error, Error::TimedOut(_)), "{error}");
-        assert!(matches!(sftp.stat("/").await, Err(Error::Disconnected)));
+        assert!(matches!(
+            sftp.stat(common::remote("/")).await,
+            Err(Error::Disconnected)
+        ));
         assert!(started.elapsed() < Duration::from_secs(3));
     });
 }
@@ -233,7 +240,7 @@ fn a_process_that_fails_says_why() {
         match Sftp::from_command(command, quick()).await.unwrap_err() {
             Error::Connect(failure) => {
                 assert_eq!(failure.message, "went wrong");
-                assert!(failure.exit.unwrap().contains('7'));
+                assert!(failure.exit_code == Some(7));
             }
             error => panic!("{error}"),
         }
@@ -329,13 +336,16 @@ fn a_rename_outlives_the_future_that_asked_for_it() {
             .await;
             let options = UploadOptions::default();
             tokio::select! {
-                result = sftp.upload_atomic("/a", &b"x"[..], &options) => panic!("{result:?}"),
+                result = sftp.upload_atomic(common::remote("/a"), &b"x"[..], &options) => panic!("{result:?}"),
                 () = at_rename.notified() => {}
             }
             let before = sftp.interrupted_upload().unwrap();
             assert_eq!(before.publication, Publication::Unknown);
             go.notify_one();
-            assert_eq!(sftp.stat("/a").await.is_ok(), reply.is_some());
+            assert_eq!(
+                sftp.stat(common::remote("/a")).await.is_ok(),
+                reply.is_some()
+            );
             let record = sftp.interrupted_upload().unwrap();
             assert_eq!(record.publication, expected);
             assert_eq!(record.temporary, before.temporary);
@@ -365,10 +375,21 @@ fn a_file_whose_close_is_dropped_is_closed_by_the_next_operation() {
                 }
             })
             .await;
-            let file = sftp.open("/a", 1, &Attrs::default()).await.unwrap();
-            assert!(drop_after(1, sftp.stat("/b")).await.is_none());
+            let file = sftp
+                .open(
+                    common::remote("/a"),
+                    straumr_sftp::OpenOptions::read(),
+                    &Attrs::default(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                drop_after(1, sftp.stat(common::remote("/b")))
+                    .await
+                    .is_none()
+            );
             drop_after(times, sftp.close_file(file)).await;
-            sftp.stat("/c").await.unwrap();
+            sftp.stat(common::remote("/c")).await.unwrap();
             assert_eq!(closes.load(Ordering::Relaxed), 1, "dropped after {times}");
         });
     }
@@ -421,7 +442,7 @@ fn chunks_are_sent_while_the_source_waits() {
             }
         })
         .await;
-        let upload = sftp.upload("/a", InStep(arrived, 5));
+        let upload = sftp.upload(common::remote("/a"), InStep(arrived, 5));
         let sent = tokio::time::timeout(Duration::from_secs(5), upload).await;
         assert_eq!(sent.unwrap().unwrap(), 5 * 32 * 1024);
     });
@@ -444,7 +465,7 @@ fn the_process_is_killed_even_if_its_last_words_are_not_awaited() {
         let pid = fs::read_to_string(dir.path("pid")).unwrap();
         let alive = || fs::exists(format!("/proc/{}", pid.trim())).unwrap();
         assert!(alive());
-        let stat = tokio::time::timeout(Duration::from_millis(200), sftp.stat("/"));
+        let stat = tokio::time::timeout(Duration::from_millis(200), sftp.stat(common::remote("/")));
         assert!(stat.await.is_err(), "still waiting for the process to end");
         for _ in 0..100 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -454,7 +475,10 @@ fn the_process_is_killed_even_if_its_last_words_are_not_awaited() {
         }
         let state = fs::read_to_string(format!("/proc/{}/stat", pid.trim())).unwrap_or_default();
         assert!(!alive() || state.contains(" Z "), "{state}");
-        assert!(matches!(sftp.stat("/").await, Err(Error::Disconnected)));
+        assert!(matches!(
+            sftp.stat(common::remote("/")).await,
+            Err(Error::Disconnected)
+        ));
     });
 }
 
@@ -471,7 +495,7 @@ fn a_later_waker_replaces_an_earlier_one() {
             }
         })
         .await;
-        let mut stat = Box::pin(sftp.stat("/"));
+        let mut stat = Box::pin(sftp.stat(common::remote("/")));
         // Polled with a waker that does nothing, until everything is sent.
         for _ in 0..10 {
             let mut idle = Context::from_waker(Waker::noop());
@@ -513,7 +537,7 @@ fn a_lost_connection_ends_an_upload_that_waits_for_its_source() {
         let (source, mut writer) = tokio::io::duplex(100_000);
         // One chunk and a bit, then silence. The server hangs up on the chunk.
         writer.write_all(&pattern(40_000)).await.unwrap();
-        let upload = sftp.upload("/a", source);
+        let upload = sftp.upload(common::remote("/a"), source);
         let result = tokio::time::timeout(Duration::from_secs(5), upload).await;
         assert!(matches!(result.unwrap(), Err(Error::Closed(_))));
     });
@@ -530,7 +554,7 @@ fn local_files_resume_and_preserve_unopened_destination() {
         fs::write(&source, b"abcdef").unwrap();
         sftp.upload(&remote, &b"abc"[..]).await.unwrap();
         let mut upload = UploadCheckpoint {
-            path: remote.as_bytes().to_vec(),
+            path: Some(remote.clone()),
             offset: 3,
             ..UploadCheckpoint::default()
         };
@@ -584,7 +608,8 @@ fn inherited_stderr_does_not_delay_process_failure() {
         let error = Sftp::from_command(
             command,
             SessionOptions {
-                last_words_timeout: Duration::from_millis(100),
+                last_words_timeout: straumr_sftp::SessionTimeout::new(Duration::from_millis(100))
+                    .unwrap(),
                 ..quick()
             },
         )

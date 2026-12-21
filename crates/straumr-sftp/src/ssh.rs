@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use crate::SessionTimeout;
 use crate::error::{Error, Failure, Result};
 use crate::process::ProcessFailure;
 
@@ -177,11 +178,10 @@ impl fmt::Debug for ValidatedSshConfig {
 impl ValidatedSshConfig {
     /// Build a fresh command without re-reading the caller's working directory,
     /// environment, or configuration settings.
-    pub fn command(&self, connect_timeout: Duration) -> Result<SshCommand> {
-        crate::limits::validate_timeout(connect_timeout)?;
+    pub fn command(&self, connect_timeout: SessionTimeout) -> SshCommand {
         let mut command = self.0.clone();
         command.connect_timeout = connect_timeout;
-        Ok(command)
+        command
     }
 }
 
@@ -205,7 +205,7 @@ pub struct SshCommand {
     environment: Environment,
     overrides: Vec<(OsString, OsString)>,
     host_key_policy: HostKeyPolicy,
-    connect_timeout: Duration,
+    connect_timeout: SessionTimeout,
 }
 
 #[derive(Clone)]
@@ -236,7 +236,7 @@ impl SshCommand {
                 .arg(log.0.join("ssh.log"))
                 .args(["-o", "LogVerbose=*sshconnect.c:check_host_key():*"]);
         }
-        connect_timeout_arg(&mut command, self.connect_timeout);
+        connect_timeout_arg(&mut command, self.connect_timeout.get());
         command.args(self.args);
         match self.environment {
             Environment::Isolated(vars) | Environment::Snapshot(vars) => {
@@ -393,7 +393,7 @@ impl SshConfig {
             self::config(format!("cannot resolve SSH program {}", program.display()))
         })?;
         config.program = Some(resolved);
-        let mut command = config.build_command(Duration::from_secs(1))?;
+        let mut command = config.command(SessionTimeout::new(Duration::from_secs(1))?)?;
         if matches!(command.environment, Environment::Inherit) {
             command.environment = Environment::Snapshot(std::env::vars_os().collect());
         }
@@ -402,12 +402,7 @@ impl SshConfig {
 
     /// Check the settings and build the command. Its standard streams are
     /// pipes.
-    pub fn command(&self, connect_timeout: Duration) -> Result<SshCommand> {
-        self.build_command(connect_timeout)
-    }
-
-    fn build_command(&self, connect_timeout: Duration) -> Result<SshCommand> {
-        crate::limits::validate_timeout(connect_timeout)?;
+    pub fn command(&self, connect_timeout: SessionTimeout) -> Result<SshCommand> {
         check_host(&self.host)?;
         let isolated = matches!(self.config, SshConfigFile::Isolated);
         let mut args = Vec::new();
@@ -999,14 +994,17 @@ mod tests {
     fn connect_timeout_rounds_up_for_openssh() {
         let cfg = SshConfig::new("example.invalid");
         let timeout = Duration::from_millis(1900);
-        let command = cfg.command(timeout).unwrap().into_command();
+        let command = cfg
+            .command(SessionTimeout::new(timeout).unwrap())
+            .unwrap()
+            .into_command();
         assert!(command.get_args().any(|arg| arg == "ConnectTimeout=2"));
         let start = std::time::Instant::now();
         assert_eq!(
-            crate::limits::deadline(start, timeout).unwrap() - start,
+            crate::limits::deadline(start, SessionTimeout::new(timeout).unwrap()).unwrap() - start,
             timeout
         );
-        assert!(cfg.command(Duration::ZERO).is_err());
-        assert!(cfg.command(crate::limits::MAX_TIMEOUT + timeout).is_err());
+        assert!(SessionTimeout::new(Duration::ZERO).is_err());
+        assert!(SessionTimeout::new(crate::limits::MAX_TIMEOUT + timeout).is_err());
     }
 }

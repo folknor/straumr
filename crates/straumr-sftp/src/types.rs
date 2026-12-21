@@ -4,8 +4,27 @@ use std::fmt;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::{Duration, Instant};
 
+use crate::RemotePath;
 use crate::error::{Error, Result, sanitize_line};
-use crate::wire::Attrs;
+use crate::wire::{Attrs, Handle, Mode};
+
+/// A session timeout, positive and at most one day. Construction does not
+/// sample the clock. Drivers check deadline arithmetic at connection time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionTimeout(Duration);
+
+impl SessionTimeout {
+    /// Validate a configured duration.
+    pub fn new(duration: Duration) -> Result<Self> {
+        crate::limits::validate_timeout(duration)?;
+        Ok(Self(duration))
+    }
+
+    /// The duration to apply to this phase.
+    pub fn get(self) -> Duration {
+        self.0
+    }
+}
 
 /// Limits that hold for a whole session.
 #[derive(Debug, Clone)]
@@ -16,15 +35,15 @@ pub struct SessionOptions {
     /// the network connection, the key exchange and the login. Starting the
     /// process counts too but cannot be interrupted. Must be positive and at
     /// most one day.
-    pub connect_timeout: Duration,
+    pub connect_timeout: SessionTimeout,
     /// How long to wait without progress. Progress is a complete reply, or
     /// output accepted by the transport; a server that sends a reply one byte
     /// at a time makes none. Time spent in a local source or sink is free.
-    pub idle_timeout: Duration,
+    pub idle_timeout: SessionTimeout,
     /// Time allowed to flush output and wait for the peer during close.
-    pub shutdown_timeout: Duration,
+    pub shutdown_timeout: SessionTimeout,
     /// Time allowed to collect process status and stderr after a pipe closes.
-    pub last_words_timeout: Duration,
+    pub last_words_timeout: SessionTimeout,
     /// Bytes per read and write request.
     /// The server's own limits can lower it.
     pub chunk_size: NonZeroU32,
@@ -36,7 +55,7 @@ pub struct SessionOptions {
 }
 
 impl SessionOptions {
-    pub(crate) fn validate(&self, started: Instant) -> Result<Instant> {
+    pub(crate) fn startup_deadline(&self, started: Instant) -> Result<Instant> {
         crate::limits::deadline(started, self.idle_timeout)?;
         crate::limits::deadline(started, self.shutdown_timeout)?;
         crate::limits::deadline(started, self.last_words_timeout)?;
@@ -63,10 +82,10 @@ impl Default for SessionOptions {
     fn default() -> Self {
         Self {
             clock: Instant::now,
-            connect_timeout: Duration::from_secs(30),
-            idle_timeout: Duration::from_secs(60),
-            shutdown_timeout: Duration::from_secs(60),
-            last_words_timeout: Duration::from_secs(2),
+            connect_timeout: SessionTimeout(Duration::from_secs(30)),
+            idle_timeout: SessionTimeout(Duration::from_secs(60)),
+            shutdown_timeout: SessionTimeout(Duration::from_secs(60)),
+            last_words_timeout: SessionTimeout(Duration::from_secs(2)),
             chunk_size: NonZeroU32::new(crate::limits::DEFAULT_CHUNK).unwrap(),
             window: NonZeroUsize::new(crate::limits::DEFAULT_WINDOW).unwrap(),
             max_entries: crate::limits::DEFAULT_MAX_ENTRIES,
@@ -104,7 +123,7 @@ pub struct DownloadOptions {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UploadOptions {
     /// Permission bits for the file. Without this the server decides.
-    pub mode: Option<u32>,
+    pub mode: Option<Mode>,
     /// Fail if the file exists.
     pub exclusive: bool,
     /// Ask the server to flush the file to storage before it is closed. Fails
@@ -125,8 +144,8 @@ pub struct UploadOptions {
 /// same server and account, is the same version.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DownloadCheckpoint {
-    /// The remote path. Empty until the first attempt.
-    pub path: Vec<u8>,
+    /// The remote path. Unset until the first attempt.
+    pub path: Option<RemotePath>,
     /// Bytes delivered to the sink.
     pub offset: u64,
     /// The size of the remote file when it was opened.
@@ -146,8 +165,8 @@ pub struct DownloadCheckpoint {
 /// and, after a lost connection, that the server is done with the old one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UploadCheckpoint {
-    /// The remote path. Empty until the first attempt.
-    pub path: Vec<u8>,
+    /// The remote path. Unset until the first attempt.
+    pub path: Option<RemotePath>,
     /// Bytes the server has acknowledged.
     pub offset: u64,
     /// Whether the server has opened the file for this upload. An exclusive
@@ -183,9 +202,9 @@ pub enum Leftover {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterruptedUpload {
     /// The path that was to be replaced.
-    pub path: Vec<u8>,
+    pub path: RemotePath,
     /// The temporary name next to it.
-    pub temporary: Vec<u8>,
+    pub temporary: RemotePath,
     /// The state of `path`.
     pub publication: Publication,
     /// The state of `temporary`.
@@ -261,16 +280,6 @@ impl RemoteName {
         );
         (!numbered && !device).then_some(name)
     }
-
-    /// This name inside the remote directory `dir`.
-    pub fn in_dir(&self, dir: impl AsRef<[u8]>) -> Vec<u8> {
-        let mut path = dir.as_ref().to_vec();
-        if !path.is_empty() && !path.ends_with(b"/") {
-            path.push(b'/');
-        }
-        path.extend_from_slice(&self.0);
-        path
-    }
 }
 
 impl AsRef<[u8]> for RemoteName {
@@ -307,7 +316,82 @@ pub struct DirEntry {
 #[derive(Debug)]
 #[must_use = "close the file, or it stays open on the server"]
 pub struct RemoteFile {
-    pub(crate) handle: Vec<u8>,
+    pub(crate) handle: Handle,
     pub(crate) session: u64,
-    pub(crate) path: String,
+    pub(crate) path: RemotePath,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_limits_are_checked_independently_of_connection_start() {
+        let tick = Duration::from_nanos(1);
+        let day = Duration::from_secs(86_400);
+        for valid in [tick, day] {
+            assert_eq!(SessionTimeout::new(valid).unwrap().get(), valid);
+        }
+        for invalid in [Duration::ZERO, day + tick, Duration::MAX] {
+            assert!(matches!(
+                SessionTimeout::new(invalid),
+                Err(Error::InvalidConfig(_))
+            ));
+        }
+        let options = SessionOptions {
+            connect_timeout: SessionTimeout::new(day).unwrap(),
+            ..SessionOptions::default()
+        };
+        let start = Instant::now();
+        for now in [start, start + tick] {
+            assert_eq!(options.startup_deadline(now).unwrap(), now + day);
+        }
+    }
+
+    #[test]
+    fn every_deadline_must_fit_at_connection_start() {
+        // Find a clock value within one second of the platform limit.
+        let now = Instant::now();
+        let mut last = now;
+        for bit in (0..64).rev() {
+            if let Some(later) = last.checked_add(Duration::from_secs(1 << bit)) {
+                last = later;
+            }
+        }
+        let start = last - Duration::from_secs(2);
+        let short = SessionTimeout::new(Duration::from_secs(1)).unwrap();
+        let long = SessionTimeout::new(Duration::from_secs(3)).unwrap();
+        let options = SessionOptions {
+            idle_timeout: short,
+            shutdown_timeout: short,
+            last_words_timeout: short,
+            connect_timeout: short,
+            ..SessionOptions::default()
+        };
+        assert!(options.startup_deadline(start).is_ok());
+        for late in [
+            SessionOptions {
+                idle_timeout: long,
+                ..options
+            },
+            SessionOptions {
+                shutdown_timeout: long,
+                ..options
+            },
+            SessionOptions {
+                last_words_timeout: long,
+                ..options
+            },
+            SessionOptions {
+                connect_timeout: long,
+                ..options
+            },
+        ] {
+            assert!(late.startup_deadline(now).is_ok());
+            assert!(matches!(
+                late.startup_deadline(start),
+                Err(Error::InvalidConfig(_))
+            ));
+        }
+    }
 }

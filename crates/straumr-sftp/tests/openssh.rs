@@ -108,7 +108,7 @@ fn connect(config: &SshConfig) -> straumr_sftp::Result<Sftp> {
     Sftp::connect_with(
         config,
         SessionOptions {
-            connect_timeout: Duration::from_secs(10),
+            connect_timeout: straumr_sftp::SessionTimeout::new(Duration::from_secs(10))?,
             ..quick()
         },
     )
@@ -201,7 +201,7 @@ fn unknown_and_changed_host_keys_are_refused() {
             match connect(&config).unwrap_err() {
                 Error::HostKey(failure) => {
                     assert!(failure.message.contains(text), "{failure}");
-                    assert!(failure.exit.unwrap().contains("255"));
+                    assert!(failure.exit_code == Some(255));
                 }
                 error => panic!("{known}: {error}"),
             }
@@ -266,7 +266,9 @@ fn the_password_is_given_for_the_question_ssh_asks() {
         let question = fs::read_to_string(&asked).unwrap();
 
         // Run the askpass program as ssh would, in the environment of ssh.
-        let command = config.command(Duration::from_secs(1)).unwrap();
+        let command = config
+            .command(straumr_sftp::SessionTimeout::new(Duration::from_secs(1)).unwrap())
+            .unwrap();
         assert!(!format!("{command:?}").contains("sesame"));
         let with_option = config.clone().option("ProxyCommand", "token-sentinel");
         assert!(!format!("{with_option:?}").contains("token-sentinel"));
@@ -309,7 +311,7 @@ fn a_hanging_connection_is_given_up_on_time() {
             .option("ProxyCommand", "sleep 30"),
     ] {
         let options = SessionOptions {
-            connect_timeout: Duration::from_millis(500),
+            connect_timeout: straumr_sftp::SessionTimeout::new(Duration::from_millis(500)).unwrap(),
             ..quick()
         };
         let started = Instant::now();

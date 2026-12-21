@@ -23,7 +23,7 @@ use ::tokio::time::{Sleep, sleep_until};
 
 use crate::api::shared_methods;
 use crate::client::Client;
-use crate::error::{Error, Failure, PipeFailure, Result};
+use crate::error::{Error, Failure, PipeFailure, PipeOp, Result};
 use crate::local_resume::LocalResume;
 use crate::process::ProcessFailure;
 use crate::session::Session;
@@ -136,7 +136,7 @@ impl Pipes {
                 // of the other pipe.
                 Err(error) => {
                     self.failure
-                        .get_or_insert(PipeFailure::new("writing SFTP input", &error));
+                        .get_or_insert(PipeFailure::new(PipeOp::WriteInput, &error));
                     self.write_failed = true;
                 }
                 Ok(_) => self.write_failed = true,
@@ -145,7 +145,7 @@ impl Pipes {
         if self.unflushed && !self.write_failed {
             if let Err(error) = ready!(write.as_mut().poll_flush(cx)) {
                 self.failure
-                    .get_or_insert(PipeFailure::new("flushing SFTP input", &error));
+                    .get_or_insert(PipeFailure::new(PipeOp::FlushInput, &error));
                 self.write_failed = true;
             }
             self.unflushed = false;
@@ -180,7 +180,7 @@ impl Transport for Pipes {
             }
             Poll::Ready(Err(error)) => {
                 self.failure
-                    .get_or_insert(PipeFailure::new("reading SFTP output", &error));
+                    .get_or_insert(PipeFailure::new(PipeOp::ReadOutput, &error));
                 return Poll::Ready(Err(Error::Closed(Failure::default()).into()));
             }
             Poll::Ready(Ok(())) => {
@@ -209,7 +209,7 @@ impl Transport for Pipes {
                 Poll::Ready(Ok(())) if !buf.filled().is_empty() => session.receive(buf.filled())?,
                 Poll::Ready(Err(error)) => {
                     self.failure
-                        .get_or_insert(PipeFailure::new("reading SFTP output", &error));
+                        .get_or_insert(PipeFailure::new(PipeOp::ReadOutput, &error));
                     return Err(Error::Closed(Failure {
                         io: self.failure,
                         ..Failure::default()
@@ -388,7 +388,7 @@ impl Sftp {
 
     /// Connect with `ssh`.
     pub async fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
-        let deadline = options.validate((options.clock)())?;
+        let deadline = options.startup_deadline((options.clock)())?;
         let (command, startup) = config.command(options.connect_timeout)?.for_driver();
         Self::from_process(command, options, deadline, Some(&startup)).await
     }
@@ -398,15 +398,15 @@ impl Sftp {
         config: &ValidatedSshConfig,
         options: SessionOptions,
     ) -> Result<Self> {
-        let deadline = options.validate((options.clock)())?;
-        let (command, startup) = config.command(options.connect_timeout)?.for_driver();
+        let deadline = options.startup_deadline((options.clock)())?;
+        let (command, startup) = config.command(options.connect_timeout).for_driver();
         Self::from_process(command, options, deadline, Some(&startup)).await
     }
 
     /// Run `command` and speak SFTP over its standard input and output, as
     /// with a local `sftp-server`.
     pub async fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
-        let deadline = options.validate((options.clock)())?;
+        let deadline = options.startup_deadline((options.clock)())?;
         Self::from_process(command, options, deadline, None).await
     }
 
@@ -480,7 +480,7 @@ impl Sftp {
         write: impl AsyncWrite + Send + 'static,
         options: SessionOptions,
     ) -> Result<Self> {
-        let deadline = options.validate((options.clock)())?;
+        let deadline = options.startup_deadline((options.clock)())?;
         Self::start(
             Box::pin(read),
             Box::pin(write),
@@ -523,7 +523,7 @@ impl Sftp {
     /// A resumed file is truncated to the checkpoint before writing.
     pub async fn download_file(
         &mut self,
-        path: impl AsRef<[u8]>,
+        path: impl std::borrow::Borrow<crate::RemotePath>,
         local: impl AsRef<Path>,
         options: &DownloadOptions,
         checkpoint: &mut DownloadCheckpoint,
@@ -535,7 +535,7 @@ impl Sftp {
             pending_write: None,
         };
         self.client
-            .download(path.as_ref(), &mut sink, options, checkpoint)
+            .download(path.borrow(), &mut sink, options, checkpoint)
             .await
             .map_err(|error| error.with_local_path(local))
     }
@@ -544,7 +544,7 @@ impl Sftp {
     pub async fn upload_file(
         &mut self,
         local: impl AsRef<Path>,
-        path: impl AsRef<[u8]>,
+        path: impl std::borrow::Borrow<crate::RemotePath>,
         options: &UploadOptions,
         checkpoint: &mut UploadCheckpoint,
     ) -> Result<u64> {

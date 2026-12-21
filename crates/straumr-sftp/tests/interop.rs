@@ -11,11 +11,11 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use common::{Scratch, pattern, quick, sftp_server};
-use straumr_sftp::wire::open;
 use straumr_sftp::{
     Attrs, DownloadCheckpoint, DownloadOptions, Error, Length, SessionOptions, Sftp, Times,
     UploadCheckpoint, UploadOptions,
 };
+use straumr_sftp::{Mode, OpenOptions, PathPair, SymlinkTarget};
 
 fn connect() -> Sftp {
     Sftp::from_command(sftp_server(), quick()).unwrap()
@@ -94,7 +94,8 @@ fn any_chunk_and_window_will_do() {
 fn files_without_a_meaningful_size_can_be_read() {
     let mut sftp = connect();
     assert_eq!(
-        sftp.read("/proc/self/status", 1 << 20).unwrap(),
+        sftp.read(common::remote("/proc/self/status"), 1 << 20)
+            .unwrap(),
         b"",
         "its size is zero"
     );
@@ -104,7 +105,7 @@ fn files_without_a_meaningful_size_can_be_read() {
     };
     let mut got = Vec::new();
     sftp.download_with(
-        "/proc/self/status",
+        common::remote("/proc/self/status"),
         &mut got,
         &options,
         &mut DownloadCheckpoint::default(),
@@ -120,7 +121,7 @@ fn metadata_and_names() {
     let file = dir.remote("file");
     sftp.upload(&file, &b"12345"[..]).unwrap();
 
-    sftp.set_permissions(&file, 0o640).unwrap();
+    sftp.set_permissions(&file, Mode::new(0o640)).unwrap();
     let times = Attrs {
         times: Some(Times {
             accessed: 1_000_000_000,
@@ -131,7 +132,7 @@ fn metadata_and_names() {
     sftp.set_attrs(&file, &times).unwrap();
     let attrs = sftp.stat(&file).unwrap();
     assert_eq!(attrs.size, Some(5));
-    assert_eq!(attrs.permissions, Some(0o100_640));
+    assert_eq!(attrs.permissions, Some(Mode::new(0o640)));
     assert_eq!(attrs.mtime(), Some(1_100_000_000));
     assert_eq!(
         attrs.times.unwrap().modified_at(),
@@ -139,21 +140,26 @@ fn metadata_and_names() {
     );
     assert!(attrs.is_file());
 
-    sftp.symlink("file", dir.remote("link")).unwrap();
+    sftp.symlink(&SymlinkTarget::new("file").unwrap(), &dir.remote("link"))
+        .unwrap();
     assert_eq!(
         fs::read_link(dir.path("link")).unwrap().to_str(),
         Some("file")
     );
-    assert_eq!(sftp.read_link(dir.remote("link")).unwrap(), b"file");
+    assert_eq!(
+        sftp.read_link(dir.remote("link")).unwrap().as_bytes(),
+        b"file"
+    );
     assert!(sftp.lstat(dir.remote("link")).unwrap().is_symlink());
     assert!(sftp.stat(dir.remote("link")).unwrap().is_file());
-    sftp.hard_link(&file, dir.remote("hard")).unwrap();
+    sftp.hard_link(PathPair {
+        from: &file,
+        to: &dir.remote("hard"),
+    })
+    .unwrap();
     assert_eq!(fs::read(dir.path("hard")).unwrap(), b"12345");
 
-    assert_eq!(
-        sftp.real_path(dir.remote(".//file")).unwrap(),
-        file.as_bytes()
-    );
+    assert_eq!(sftp.real_path(dir.remote(".//file")).unwrap(), file);
     assert!(sftp.exists(&file).unwrap());
     assert!(!sftp.exists(dir.remote("none")).unwrap());
     assert!(sftp.stat_vfs(&file).unwrap().block_size > 0);
@@ -169,7 +175,8 @@ fn directories_and_listings() {
     sftp.create_dir_all(&deep).unwrap();
     sftp.create_dir_all(&deep).unwrap();
     assert!(dir.path("a/b/c").is_dir());
-    sftp.create_dir(dir.remote("private"), Some(0o700)).unwrap();
+    sftp.create_dir(dir.remote("private"), Some(Mode::new(0o700)))
+        .unwrap();
     let mode = fs::metadata(dir.path("private"))
         .unwrap()
         .permissions()
@@ -206,7 +213,7 @@ fn directories_and_listings() {
 
     assert!(sftp.remove_dir(dir.remote("many")).is_err(), "not empty");
     for entry in entries {
-        sftp.remove_file(entry.name.in_dir(dir.remote("many")))
+        sftp.remove_file(dir.remote("many").join(&entry.name))
             .unwrap();
     }
     sftp.remove_dir(dir.remote("many")).unwrap();
@@ -230,11 +237,11 @@ fn the_two_renames_differ_on_an_existing_target() {
     let (a, b) = (dir.remote("a"), dir.remote("b"));
     sftp.upload(&a, &b"a"[..]).unwrap();
     sftp.upload(&b, &b"b"[..]).unwrap();
-    assert!(sftp.rename(&a, &b).is_err());
+    assert!(sftp.rename(PathPair { from: &a, to: &b }).is_err());
     assert_eq!(sftp.read(&b, 1).unwrap(), b"b");
-    sftp.posix_rename(&a, &b).unwrap();
+    sftp.posix_rename(PathPair { from: &a, to: &b }).unwrap();
     assert_eq!(sftp.read(&b, 1).unwrap(), b"a");
-    sftp.rename(&b, &a).unwrap();
+    sftp.rename(PathPair { from: &b, to: &a }).unwrap();
     assert!(!dir.path("b").exists());
 }
 
@@ -242,8 +249,8 @@ fn the_two_renames_differ_on_an_existing_target() {
 fn open_files_are_read_and_written_in_place() {
     let dir = Scratch::new();
     let mut sftp = connect();
-    let flags = open::READ | open::WRITE | open::CREATE | open::EXCLUSIVE;
-    let mode = Attrs::with_permissions(0o600);
+    let flags = OpenOptions::read_write().create_new();
+    let mode = Attrs::with_permissions(Mode::new(0o600));
     let file = sftp.open(dir.remote("f"), flags, &mode).unwrap();
     assert!(sftp.open(dir.remote("f"), flags, &mode).is_err());
     let content = pattern(100_000);
@@ -264,15 +271,18 @@ fn an_atomic_upload_leaves_the_target_or_the_new_file() {
     let mut sftp = connect();
     let target = dir.remote("target");
     let options = UploadOptions {
-        mode: Some(0o604),
+        mode: Some(Mode::new(0o604)),
         fsync: true,
         ..UploadOptions::default()
     };
     sftp.upload(&target, &b"old"[..]).unwrap();
     sftp.upload_atomic(&target, pattern(100_000).as_slice(), &options)
         .unwrap();
-    assert!(fs::read(&target).unwrap() == pattern(100_000));
-    let mode = fs::metadata(&target).unwrap().permissions().mode();
+    assert!(fs::read(dir.path("target")).unwrap() == pattern(100_000));
+    let mode = fs::metadata(dir.path("target"))
+        .unwrap()
+        .permissions()
+        .mode();
     assert_eq!(mode & 0o777, 0o604);
     assert_eq!(sftp.interrupted_upload(), None);
 
@@ -297,7 +307,7 @@ fn an_atomic_upload_leaves_the_target_or_the_new_file() {
     let source = io::repeat(1).take(200_000).chain(Broken);
     let error = sftp.upload_atomic(&target, source, &options).unwrap_err();
     assert!(matches!(error, Error::Local(_)), "{error}");
-    assert!(fs::read(&target).unwrap() == pattern(100_000));
+    assert!(fs::read(dir.path("target")).unwrap() == pattern(100_000));
     assert_eq!(
         sftp.read_dir(dir.remote("")).unwrap().len(),
         2,
@@ -370,7 +380,7 @@ fn transfers_resume_after_the_server_is_killed() {
         )
         .unwrap_err();
     assert!(
-        matches!(&error, Error::Closed(f) if f.exit.as_deref().is_some_and(|e| e.contains('9'))),
+        matches!(&error, Error::Closed(f) if f.signal == Some(9)),
         "{error}"
     );
     assert!(!sftp.is_usable());
@@ -412,7 +422,7 @@ fn a_resume_drops_what_lies_beyond_the_checkpoint() {
     // The end is wrong and too long, as after writes that overtook a lost one.
     fs::write(dir.path("up"), [&content[..30_000], &[0; 90_000]].concat()).unwrap();
     let mut checkpoint = UploadCheckpoint {
-        path: dir.remote("up").into_bytes(),
+        path: Some(dir.remote("up")),
         offset: 30_000,
         created: true,
     };
@@ -445,10 +455,10 @@ fn a_resume_drops_what_lies_beyond_the_checkpoint() {
 fn a_download_does_not_resume_onto_another_version() {
     let dir = Scratch::new();
     let path = dir.remote("f");
-    fs::write(&path, pattern(1000)).unwrap();
+    fs::write(dir.path("f"), pattern(1000)).unwrap();
     let mut sftp = connect();
     let mut checkpoint = DownloadCheckpoint {
-        path: path.clone().into_bytes(),
+        path: Some(path.clone()),
         offset: 500,
         size: Some(999),
         mtime: sftp.stat(&path).unwrap().mtime(),
@@ -457,7 +467,13 @@ fn a_download_does_not_resume_onto_another_version() {
     let error = sftp
         .download_with(&path, io::sink(), &options, &mut checkpoint)
         .unwrap_err();
-    assert!(matches!(error, Error::Changed(_)), "{error}");
+    assert!(
+        matches!(
+            error,
+            Error::Changed(straumr_sftp::Change::CheckpointMismatch)
+        ),
+        "{error}"
+    );
     assert_eq!(checkpoint.offset, 0);
 }
 
@@ -473,7 +489,7 @@ fn a_refused_download_leaves_the_local_file_alone() {
     sftp.download_file(dir.remote("none"), &local, &options, &mut fresh)
         .unwrap_err();
     let mut other = DownloadCheckpoint {
-        path: b"/other".to_vec(),
+        path: Some(common::remote("/other")),
         offset: 2,
         ..DownloadCheckpoint::default()
     };
@@ -496,7 +512,8 @@ fn processes_that_hang_fail_or_talk_are_handled() {
         let mut command = straumr_test_support::require_peer("sh");
         command.args(["-c", script]);
         let options = SessionOptions {
-            connect_timeout: Duration::from_millis(connect),
+            connect_timeout: straumr_sftp::SessionTimeout::new(Duration::from_millis(connect))
+                .unwrap(),
             ..quick()
         };
         let started = Instant::now();
@@ -510,7 +527,7 @@ fn processes_that_hang_fail_or_talk_are_handled() {
     match start("echo went wrong >&2; exit 7", 5000) {
         Error::Connect(failure) => {
             assert_eq!(failure.message, "went wrong");
-            assert!(failure.exit.unwrap().contains('7'));
+            assert!(failure.exit_code == Some(7));
         }
         error => panic!("{error}"),
     }
@@ -535,7 +552,8 @@ fn inherited_stderr_does_not_delay_process_failure() {
     let error = Sftp::from_command(
         command,
         SessionOptions {
-            last_words_timeout: Duration::from_millis(100),
+            last_words_timeout: straumr_sftp::SessionTimeout::new(Duration::from_millis(100))
+                .unwrap(),
             ..quick()
         },
     )

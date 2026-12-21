@@ -8,6 +8,7 @@ mod client;
 mod error;
 mod limits;
 mod local_resume;
+mod path;
 mod process;
 pub mod session;
 mod ssh;
@@ -22,12 +23,17 @@ mod windows_pipe;
 pub mod wire;
 
 pub use blocking::Sftp;
-pub use error::{Error, Failure, PipeFailure, Result};
+pub use error::{Change, Error, Failure, Limit, Op, PipeFailure, PipeOp, Result, Timeout};
+pub use path::{PathPair, RemotePath, SymlinkTarget};
 pub use ssh::{
     Auth, HostKeyPolicy, Secret, SshCommand, SshConfig, SshConfigFile, ValidatedSshConfig,
 };
 pub use types::{
     DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Leftover, Length,
-    Publication, RemoteFile, RemoteName, SessionOptions, UploadCheckpoint, UploadOptions,
+    Publication, RemoteFile, RemoteName, SessionOptions, SessionTimeout, UploadCheckpoint,
+    UploadOptions,
 };
-pub use wire::{Attrs, Extension, ExtensionRecord, Extensions, Limits, Owner, StatVfs, Times};
+pub use wire::{
+    Attrs, Extension, ExtensionRecord, Extensions, FileType, Limits, Mode, OpenOptions, Owner,
+    StatVfs, Times,
+};

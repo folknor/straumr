@@ -15,6 +15,7 @@ pub const VERSION: u32 = 3;
 
 use crate::limits::SPARE_DATA;
 pub use crate::limits::{MAX_HANDLE, MAX_PACKET};
+use crate::{Limit, Op, PathPair, RemotePath, SymlinkTarget};
 
 #[doc(hidden)]
 pub mod kind {
@@ -47,20 +48,66 @@ pub mod kind {
     pub const EXTENDED_REPLY: u8 = 201;
 }
 
-/// Flags for [`Request::Open`].
-pub mod open {
-    /// Open for reading.
-    pub const READ: u32 = 0x01;
-    /// Open for writing.
-    pub const WRITE: u32 = 0x02;
-    /// Write at the end of the file, whatever the offset.
-    pub const APPEND: u32 = 0x04;
-    /// Create the file if it does not exist.
-    pub const CREATE: u32 = 0x08;
-    /// Empty an existing file. Needs [`CREATE`].
-    pub const TRUNCATE: u32 = 0x10;
-    /// Fail if the file exists. Needs [`CREATE`].
-    pub const EXCLUSIVE: u32 = 0x20;
+/// Access and creation flags for [`Request::Open`]. Every option starts
+/// with read or write access. Creation and append enable writing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub struct OpenOptions(u32);
+
+impl OpenOptions {
+    const TRUNCATE: u32 = 0x10;
+    const EXCLUSIVE: u32 = 0x20;
+
+    /// Read an existing file.
+    pub const fn read() -> Self {
+        Self(0x01)
+    }
+
+    /// Write an existing file without truncation.
+    pub const fn write() -> Self {
+        Self(0x02)
+    }
+
+    /// Read and write an existing file.
+    pub const fn read_write() -> Self {
+        Self(Self::read().0 | Self::write().0)
+    }
+
+    /// Write at the end regardless of offset.
+    pub const fn append(self) -> Self {
+        Self(self.0 | Self::write().0 | 0x04)
+    }
+
+    /// Create the file if missing.
+    pub const fn create(self) -> Self {
+        Self(self.0 | Self::write().0 | 0x08)
+    }
+
+    /// Create the file or empty it if it exists.
+    pub const fn truncate(self) -> Self {
+        if self.0 & Self::EXCLUSIVE != 0 {
+            self
+        } else {
+            Self(self.create().0 | Self::TRUNCATE)
+        }
+    }
+
+    /// Create a new file exclusively. This takes precedence over truncation
+    /// regardless of builder order.
+    pub const fn create_new(self) -> Self {
+        Self((self.create().0 & !Self::TRUNCATE) | Self::EXCLUSIVE)
+    }
+}
+
+/// An opaque, bounded server handle obtained from a decoded [`Reply::Handle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Handle(Vec<u8>);
+
+impl Handle {
+    /// The server's exact handle bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 /// The outcome code in an SFTP status reply.
@@ -264,6 +311,46 @@ const S_IFLNK: u32 = 0o120_000;
 const S_IFREG: u32 = 0o100_000;
 const S_IFDIR: u32 = 0o040_000;
 
+/// Permission and special bits, independent of file type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mode(u32);
+
+impl Mode {
+    /// Retain only the low twelve bits of a Unix mode.
+    pub const fn new(bits: u32) -> Self {
+        Self(bits & 0o7777)
+    }
+
+    /// Permission bits as sent on the wire.
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+}
+
+/// File type reported in a server's mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileType {
+    /// Regular file.
+    Regular,
+    /// Directory.
+    Directory,
+    /// Symbolic link.
+    Symlink,
+    /// Other type bits, including zero.
+    Other(u32),
+}
+
+impl FileType {
+    fn from_mode(mode: u32) -> Self {
+        match mode & S_IFMT {
+            S_IFREG => Self::Regular,
+            S_IFDIR => Self::Directory,
+            S_IFLNK => Self::Symlink,
+            other => Self::Other(other),
+        }
+    }
+}
+
 /// A file's attributes. The server may leave out any of them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Attrs {
@@ -271,8 +358,10 @@ pub struct Attrs {
     pub size: Option<u64>,
     /// Numeric owner and group.
     pub owner: Option<Owner>,
-    /// The file type and permission bits, as in `st_mode`.
-    pub permissions: Option<u32>,
+    /// Permission and special bits.
+    pub permissions: Option<Mode>,
+    /// File type returned by the server. Ignored when encoding requests.
+    pub file_type: Option<FileType>,
     /// Access and modification time in seconds since the Unix epoch.
     pub times: Option<Times>,
     /// Attributes named by extensions.
@@ -281,7 +370,7 @@ pub struct Attrs {
 
 impl Attrs {
     /// Attributes holding only these permission bits.
-    pub fn with_permissions(mode: u32) -> Self {
+    pub fn with_permissions(mode: Mode) -> Self {
         Self {
             permissions: Some(mode),
             ..Self::default()
@@ -303,21 +392,17 @@ impl Attrs {
 
     /// Whether this is a directory. False if the server did not say.
     pub fn is_dir(&self) -> bool {
-        self.file_type() == Some(S_IFDIR)
+        self.file_type == Some(FileType::Directory)
     }
 
     /// Whether this is a regular file. False if the server did not say.
     pub fn is_file(&self) -> bool {
-        self.file_type() == Some(S_IFREG)
+        self.file_type == Some(FileType::Regular)
     }
 
     /// Whether this is a symbolic link. False if the server did not say.
     pub fn is_symlink(&self) -> bool {
-        self.file_type() == Some(S_IFLNK)
-    }
-
-    fn file_type(&self) -> Option<u32> {
-        self.permissions.map(|mode| mode & S_IFMT)
+        self.file_type == Some(FileType::Symlink)
     }
 
     fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
@@ -342,7 +427,7 @@ impl Attrs {
             put_u32(out, gid);
         }
         if let Some(mode) = self.permissions {
-            put_u32(out, mode);
+            put_u32(out, mode.bits());
         }
         if let Some(Times { accessed, modified }) = self.times {
             put_u32(out, accessed);
@@ -374,7 +459,9 @@ impl Attrs {
             });
         }
         if flags & ATTR_PERMISSIONS != 0 {
-            attrs.permissions = Some(r.u32()?);
+            let mode = r.u32()?;
+            attrs.permissions = Some(Mode::new(mode));
+            attrs.file_type = Some(FileType::from_mode(mode));
         }
         if flags & ATTR_ACMODTIME != 0 {
             attrs.times = Some(Times {
@@ -393,105 +480,125 @@ impl Attrs {
     }
 }
 
-/// A request from the client. Paths and handles are byte strings.
+/// A request from the client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(missing_docs, reason = "the fields are those of the protocol")]
 #[non_exhaustive]
 pub enum Request<'a> {
     Open {
-        path: &'a [u8],
-        flags: u32,
+        path: &'a RemotePath,
+        options: OpenOptions,
         attrs: &'a Attrs,
     },
     Close {
-        handle: &'a [u8],
+        handle: &'a Handle,
     },
     Read {
-        handle: &'a [u8],
+        handle: &'a Handle,
         offset: u64,
         len: u32,
     },
     Write {
-        handle: &'a [u8],
+        handle: &'a Handle,
         offset: u64,
         data: &'a [u8],
     },
     Lstat {
-        path: &'a [u8],
+        path: &'a RemotePath,
     },
     Fstat {
-        handle: &'a [u8],
+        handle: &'a Handle,
     },
     SetStat {
-        path: &'a [u8],
+        path: &'a RemotePath,
         attrs: &'a Attrs,
     },
     FsetStat {
-        handle: &'a [u8],
+        handle: &'a Handle,
         attrs: &'a Attrs,
     },
     OpenDir {
-        path: &'a [u8],
+        path: &'a RemotePath,
     },
     ReadDir {
-        handle: &'a [u8],
+        handle: &'a Handle,
     },
     Remove {
-        path: &'a [u8],
+        path: &'a RemotePath,
     },
     Mkdir {
-        path: &'a [u8],
+        path: &'a RemotePath,
         attrs: &'a Attrs,
     },
     Rmdir {
-        path: &'a [u8],
+        path: &'a RemotePath,
     },
     RealPath {
-        path: &'a [u8],
+        path: &'a RemotePath,
     },
     Stat {
-        path: &'a [u8],
+        path: &'a RemotePath,
     },
-    Rename {
-        from: &'a [u8],
-        to: &'a [u8],
-    },
+    Rename(PathPair<'a>),
     ReadLink {
-        path: &'a [u8],
+        path: &'a RemotePath,
     },
     /// Sent in the order OpenSSH expects, which is the reverse of the draft.
     Symlink {
-        target: &'a [u8],
-        link: &'a [u8],
+        target: &'a SymlinkTarget,
+        link: &'a RemotePath,
     },
     /// [`Extension::POSIX_RENAME`].
-    PosixRename {
-        from: &'a [u8],
-        to: &'a [u8],
-    },
+    PosixRename(PathPair<'a>),
     /// [`Extension::FSYNC`].
     Fsync {
-        handle: &'a [u8],
+        handle: &'a Handle,
     },
     /// [`Extension::STATVFS`].
     StatVfs {
-        path: &'a [u8],
+        path: &'a RemotePath,
     },
     /// [`Extension::HARDLINK`].
-    HardLink {
-        from: &'a [u8],
-        to: &'a [u8],
-    },
+    HardLink(PathPair<'a>),
     /// [`Extension::LIMITS`].
     Limits,
 }
 
 impl Request<'_> {
+    /// The operation reported when the server refuses this request.
+    pub fn operation(&self) -> Op {
+        match self {
+            Self::Open { .. } => Op::Open,
+            Self::Close { .. } => Op::Close,
+            Self::Read { .. } => Op::Read,
+            Self::Write { .. } => Op::Write,
+            Self::Lstat { .. } => Op::Lstat,
+            Self::Fstat { .. } => Op::Fstat,
+            Self::SetStat { .. } => Op::SetStat,
+            Self::FsetStat { .. } => Op::FsetStat,
+            Self::OpenDir { .. } => Op::OpenDir,
+            Self::ReadDir { .. } => Op::ReadDir,
+            Self::Remove { .. } => Op::Remove,
+            Self::Mkdir { .. } => Op::Mkdir,
+            Self::Rmdir { .. } => Op::Rmdir,
+            Self::RealPath { .. } => Op::RealPath,
+            Self::Stat { .. } => Op::Stat,
+            Self::Rename(_) => Op::Rename,
+            Self::ReadLink { .. } => Op::ReadLink,
+            Self::Symlink { .. } => Op::Symlink,
+            Self::PosixRename(_) => Op::PosixRename,
+            Self::Fsync { .. } => Op::Fsync,
+            Self::StatVfs { .. } => Op::StatVfs,
+            Self::HardLink(_) => Op::HardLink,
+            Self::Limits => Op::Limits,
+        }
+    }
+
     /// The extension the server must advertise before this request is queued.
     pub fn extension(&self) -> Option<Extension> {
         match self {
-            Self::PosixRename { .. } => Some(Extension::POSIX_RENAME),
-            Self::HardLink { .. } => Some(Extension::HARDLINK),
+            Self::PosixRename(_) => Some(Extension::POSIX_RENAME),
+            Self::HardLink(_) => Some(Extension::HARDLINK),
             Self::Fsync { .. } => Some(Extension::FSYNC),
             Self::StatVfs { .. } => Some(Extension::STATVFS),
             Self::Limits => Some(Extension::LIMITS),
@@ -509,7 +616,7 @@ impl Request<'_> {
         let length = out.len() - start - 4;
         if written.is_err() || length > MAX_PACKET {
             out.truncate(start);
-            return written.and(Err(Error::LimitExceeded("the request is too long")));
+            return written.and(Err(Error::LimitExceeded(Limit::RequestTooLong)));
         }
         // MAX_PACKET is far below u32::MAX.
         out[start..start + 4]
@@ -529,10 +636,14 @@ impl Request<'_> {
             put_u32(out, id);
         };
         match *self {
-            R::Open { path, flags, attrs } => {
+            R::Open {
+                path,
+                options,
+                attrs,
+            } => {
                 head(kind::OPEN);
-                put_path(out, path)?;
-                put_u32(out, flags);
+                put_bytes(out, path.as_bytes())?;
+                put_u32(out, options.0);
                 attrs.encode(out)
             }
             R::Read {
@@ -541,7 +652,7 @@ impl Request<'_> {
                 len,
             } => {
                 head(kind::READ);
-                put_bytes(out, handle)?;
+                put_bytes(out, handle.as_bytes())?;
                 put_u64(out, offset);
                 put_u32(out, len);
                 Ok(())
@@ -552,85 +663,85 @@ impl Request<'_> {
                 data,
             } => {
                 head(kind::WRITE);
-                put_bytes(out, handle)?;
+                put_bytes(out, handle.as_bytes())?;
                 put_u64(out, offset);
                 put_bytes(out, data)
             }
             R::SetStat { path, attrs } => {
                 head(kind::SETSTAT);
-                put_path(out, path)?;
+                put_bytes(out, path.as_bytes())?;
                 attrs.encode(out)
             }
             R::FsetStat { handle, attrs } => {
                 head(kind::FSETSTAT);
-                put_bytes(out, handle)?;
+                put_bytes(out, handle.as_bytes())?;
                 attrs.encode(out)
             }
             R::Mkdir { path, attrs } => {
                 head(kind::MKDIR);
-                put_path(out, path)?;
+                put_bytes(out, path.as_bytes())?;
                 attrs.encode(out)
             }
             R::Close { handle } => {
                 head(kind::CLOSE);
-                put_bytes(out, handle)
+                put_bytes(out, handle.as_bytes())
             }
             R::Lstat { path } => {
                 head(kind::LSTAT);
-                put_path(out, path)
+                put_bytes(out, path.as_bytes())
             }
             R::Fstat { handle } => {
                 head(kind::FSTAT);
-                put_bytes(out, handle)
+                put_bytes(out, handle.as_bytes())
             }
             R::OpenDir { path } => {
                 head(kind::OPENDIR);
-                put_path(out, path)
+                put_bytes(out, path.as_bytes())
             }
             R::ReadDir { handle } => {
                 head(kind::READDIR);
-                put_bytes(out, handle)
+                put_bytes(out, handle.as_bytes())
             }
             R::Remove { path } => {
                 head(kind::REMOVE);
-                put_path(out, path)
+                put_bytes(out, path.as_bytes())
             }
             R::Rmdir { path } => {
                 head(kind::RMDIR);
-                put_path(out, path)
+                put_bytes(out, path.as_bytes())
             }
             R::RealPath { path } => {
                 head(kind::REALPATH);
-                put_path(out, path)
+                put_bytes(out, path.as_bytes())
             }
             R::Stat { path } => {
                 head(kind::STAT);
-                put_path(out, path)
+                put_bytes(out, path.as_bytes())
             }
             R::ReadLink { path } => {
                 head(kind::READLINK);
-                put_path(out, path)
+                put_bytes(out, path.as_bytes())
             }
-            R::Rename { from, to } => {
+            R::Rename(PathPair { from, to }) => {
                 head(kind::RENAME);
-                put_path(out, from)?;
-                put_path(out, to)
+                put_bytes(out, from.as_bytes())?;
+                put_bytes(out, to.as_bytes())
             }
             R::Symlink { target, link } => {
                 head(kind::SYMLINK);
-                put_path(out, target)?;
-                put_path(out, link)
+                put_bytes(out, target.as_bytes())?;
+                put_bytes(out, link.as_bytes())
             }
-            R::PosixRename { from, to } => {
-                put_path(out, from)?;
-                put_path(out, to)
+            R::PosixRename(PathPair { from, to }) => {
+                put_bytes(out, from.as_bytes())?;
+                put_bytes(out, to.as_bytes())
             }
-            R::HardLink { from, to } => {
-                put_path(out, from)?;
-                put_path(out, to)
+            R::HardLink(PathPair { from, to }) => {
+                put_bytes(out, from.as_bytes())?;
+                put_bytes(out, to.as_bytes())
             }
-            R::Fsync { handle } => put_bytes(out, handle),
-            R::StatVfs { path } => put_path(out, path),
+            R::Fsync { handle } => put_bytes(out, handle.as_bytes()),
+            R::StatVfs { path } => put_bytes(out, path.as_bytes()),
             R::Limits => Ok(()),
         }
     }
@@ -667,7 +778,7 @@ pub struct Name {
 #[non_exhaustive]
 pub enum Reply {
     Status(Status),
-    Handle(Vec<u8>),
+    Handle(Handle),
     Data(Vec<u8>),
     Name(Vec<Name>),
     Attrs(Attrs),
@@ -739,7 +850,7 @@ impl Message {
                 if handle.len() > MAX_HANDLE {
                     return Err(protocol("a handle is too long"));
                 }
-                Reply::Handle(handle.to_vec())
+                Reply::Handle(Handle(handle.to_vec()))
             }
             kind::DATA => {
                 let bytes = r.bytes()?;
@@ -959,8 +1070,7 @@ fn put_u64(out: &mut Vec<u8>, value: u64) {
 }
 
 fn put_len(out: &mut Vec<u8>, length: usize) -> Result<()> {
-    let length = u32::try_from(length)
-        .map_err(|_| Error::LimitExceeded("a field of the request is too long"))?;
+    let length = u32::try_from(length).map_err(|_| Error::LimitExceeded(Limit::RequestTooLong))?;
     put_u32(out, length);
     Ok(())
 }
@@ -969,19 +1079,4 @@ fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
     put_len(out, bytes.len())?;
     out.extend_from_slice(bytes);
     Ok(())
-}
-
-pub(crate) fn check_path(path: &[u8]) -> Result<()> {
-    if path.is_empty() {
-        Err(Error::InvalidPath("it is empty"))
-    } else if path.contains(&0) {
-        Err(Error::InvalidPath("it holds a NUL byte"))
-    } else {
-        Ok(())
-    }
-}
-
-fn put_path(out: &mut Vec<u8>, path: &[u8]) -> Result<()> {
-    check_path(path)?;
-    put_bytes(out, path)
 }

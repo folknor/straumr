@@ -4,7 +4,7 @@ An SFTP version 3 client that runs over the system's `ssh`. There is no SSH
 or cryptography code in the process. Needs OpenSSH 8.5 or later.
 
 ```rust,no_run
-use straumr_sftp::{Auth, Result, Sftp, SshConfig, UploadOptions};
+use straumr_sftp::{Auth, RemotePath, Result, Sftp, SshConfig, UploadOptions};
 
 fn exchange() -> Result<()> {
     let config = SshConfig::new("sftp.example.com")
@@ -12,21 +12,35 @@ fn exchange() -> Result<()> {
         .known_hosts("/etc/service/known_hosts")
         .auth(Auth::Password("secret".into()));
     let mut sftp = Sftp::connect(&config)?;
-    for entry in sftp.read_dir("/inbox")? {
+    let inbox = RemotePath::new("/inbox")?;
+    for entry in sftp.read_dir(&inbox)? {
         // A server can send any name. This refuses those unsafe as a file here.
         let (true, Some(name)) = (entry.attrs.is_file(), entry.name.as_local()) else {
             continue;
         };
-        let data = sftp.read(entry.name.in_dir("/inbox"), 10_000_000)?;
+        let data = sftp.read(inbox.join(&entry.name), 10_000_000)?;
         println!("{name}: {} bytes", data.len());
     }
-    sftp.upload_atomic("/outbox/order.edi", &b"UNA:+.? '"[..], &UploadOptions::default())?;
+    let order = RemotePath::new("/outbox/order.edi")?;
+    sftp.upload_atomic(order, &b"UNA:+.? '"[..], &UploadOptions::default())?;
     sftp.close()
 }
 ```
 
 The feature `tokio` adds `straumr_sftp::tokio::Sftp` with the same methods as
 async functions. `session::Session` is the protocol alone, for other drivers.
+
+## Remote files
+
+`RemotePath::new` accepts nonempty byte paths without NULs, including
+non-UTF-8 names. Use `as_bytes()` for their exact spelling and `Display` for
+logs. Renames and hard links take `PathPair { from, to }`. A symbolic link
+stores a `SymlinkTarget`, which may be relative or dangling.
+
+For an open file, choose `OpenOptions::read()`, `write()` or `read_write()`.
+Add `create_new()` for exclusive creation or `truncate()` to create or replace
+the contents. `Mode::new` keeps the low twelve permission bits. Server
+attributes report the file type separately in `Attrs::file_type`.
 
 ## Connecting
 
@@ -52,7 +66,9 @@ program that speaks SFTP.
 
 ## Time limits
 
-All session timeouts must be positive and at most one day.
+`SessionTimeout::new` checks each duration before connecting. It must be
+positive and at most one day. Each connection checks that all deadlines fit
+its starting clock value.
 `connect_timeout` covers everything until the session is usable, though
 checking the files in the settings and starting the process cannot be
 interrupted.

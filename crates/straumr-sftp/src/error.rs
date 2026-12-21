@@ -2,7 +2,211 @@
 
 use std::{fmt, io};
 
+use crate::RemotePath;
 use crate::wire::{Extension, StatusCode};
+
+/// The SFTP request that the server refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Op {
+    /// Open a file.
+    Open,
+    /// Close a file or directory.
+    Close,
+    /// Read file data.
+    Read,
+    /// Write file data.
+    Write,
+    /// Read attributes without following symlinks.
+    Lstat,
+    /// Read attributes of an open file.
+    Fstat,
+    /// Set attributes by path.
+    SetStat,
+    /// Set attributes of an open file.
+    FsetStat,
+    /// Open a directory.
+    OpenDir,
+    /// Read directory entries.
+    ReadDir,
+    /// Remove a file.
+    Remove,
+    /// Create a directory.
+    Mkdir,
+    /// Remove a directory.
+    Rmdir,
+    /// Resolve a path.
+    RealPath,
+    /// Read attributes following symlinks.
+    Stat,
+    /// Rename using the protocol's ordinary rename.
+    Rename,
+    /// Read a symbolic link target.
+    ReadLink,
+    /// Create a symbolic link.
+    Symlink,
+    /// Rename with replacement.
+    PosixRename,
+    /// Flush an open file to storage.
+    Fsync,
+    /// Read file system statistics.
+    StatVfs,
+    /// Create a hard link.
+    HardLink,
+    /// Query server limits.
+    Limits,
+}
+
+impl fmt::Display for Op {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Open => "open",
+            Self::Close => "close",
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Lstat => "lstat",
+            Self::Fstat => "fstat",
+            Self::SetStat => "setstat",
+            Self::FsetStat => "fsetstat",
+            Self::OpenDir => "opendir",
+            Self::ReadDir => "readdir",
+            Self::Remove => "remove",
+            Self::Mkdir => "mkdir",
+            Self::Rmdir => "rmdir",
+            Self::RealPath => "realpath",
+            Self::Stat => "stat",
+            Self::Rename => "rename",
+            Self::ReadLink => "readlink",
+            Self::Symlink => "symlink",
+            Self::PosixRename => "posix-rename",
+            Self::Fsync => "fsync",
+            Self::StatVfs => "statvfs",
+            Self::HardLink => "hardlink",
+            Self::Limits => "limits",
+        })
+    }
+}
+
+/// An operation on the local transport or subprocess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeOp {
+    /// Reading SFTP output.
+    ReadOutput,
+    /// Writing SFTP input.
+    WriteInput,
+    /// Flushing SFTP input.
+    FlushInput,
+    /// Reading process stderr.
+    ReadStderr,
+    /// Waiting for the SFTP process.
+    Wait,
+    /// Killing the SFTP process.
+    Kill,
+    /// Reaping the SFTP process.
+    Reap,
+    /// Starting the SFTP reaper.
+    StartReaper,
+}
+
+impl fmt::Display for PipeOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ReadOutput => "reading SFTP output",
+            Self::WriteInput => "writing SFTP input",
+            Self::FlushInput => "flushing SFTP input",
+            Self::ReadStderr => "reading process stderr",
+            Self::Wait => "waiting for the SFTP process",
+            Self::Kill => "killing the SFTP process",
+            Self::Reap => "reaping the SFTP process",
+            Self::StartReaper => "starting the SFTP reaper",
+        })
+    }
+}
+
+/// The deadline that expired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Timeout {
+    /// Connecting to the server.
+    Connect,
+    /// The deadline for the session has passed.
+    Deadline,
+    /// No progress from the server.
+    Idle,
+}
+
+impl fmt::Display for Timeout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Connect => "connecting to the server",
+            Self::Deadline => "the deadline for the session has passed",
+            Self::Idle => "no progress from the server",
+        })
+    }
+}
+
+/// Why the transfer no longer matches its checkpoint or opening metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// Its size or time differs from the checkpoint.
+    CheckpointMismatch,
+    /// It is shorter than the checkpoint.
+    ShorterThanCheckpoint,
+    /// It ended before its size.
+    EarlyEof,
+    /// During the transfer.
+    DuringTransfer,
+}
+
+impl fmt::Display for Change {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::CheckpointMismatch => "its size or time differs from the checkpoint",
+            Self::ShorterThanCheckpoint => "it is shorter than the checkpoint",
+            Self::EarlyEof => "it ended before its size",
+            Self::DuringTransfer => "during the transfer",
+        })
+    }
+}
+
+/// A transfer, session or encoding bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Limit {
+    /// File size allowed by the caller.
+    MaxSize {
+        /// Maximum bytes, including any resumed prefix.
+        limit: u64,
+    },
+    /// Directory entry count allowed by the caller.
+    MaxEntries {
+        /// Maximum entries, excluding dot entries.
+        limit: usize,
+    },
+    /// Fixed memory budget for directory listings.
+    ListingBytes,
+    /// Ordinary request slots.
+    Outstanding,
+    /// Abandoned handle close reserve.
+    Cleanup,
+    /// Encoded request or field size.
+    RequestTooLong,
+    /// File offset exceeds 64 bits.
+    Offset,
+}
+
+impl fmt::Display for Limit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MaxSize { limit } => write!(f, "the file exceeds {limit} bytes"),
+            Self::MaxEntries { limit } => {
+                write!(f, "too many entries in a directory (limit {limit})")
+            }
+            Self::ListingBytes => f.write_str("directory listing exceeds its byte budget"),
+            Self::Outstanding => f.write_str("too many outstanding requests"),
+            Self::Cleanup => f.write_str("too many handles to clean up"),
+            Self::RequestTooLong => f.write_str("the request is too long"),
+            Self::Offset => f.write_str("a file offset beyond 64 bits"),
+        }
+    }
+}
 
 /// A server capability required by an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,8 +223,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// What is known about a connection that failed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Failure {
-    /// How the process ended, when it had ended by the time of the report.
-    pub exit: Option<String>,
+    /// Process exit code, if observed.
+    pub exit_code: Option<i32>,
+    /// Terminating Unix signal, if observed.
+    pub signal: Option<i32>,
     /// The end of what the process wrote to standard error, with control
     /// characters escaped. Part of it can be text chosen by the server.
     pub message: String,
@@ -34,7 +240,7 @@ pub struct Failure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PipeFailure {
     /// The local pipe operation that failed.
-    pub operation: &'static str,
+    pub operation: PipeOp,
     /// The standard I/O error category.
     pub kind: io::ErrorKind,
     /// The platform error number, when the OS supplied one.
@@ -42,7 +248,7 @@ pub struct PipeFailure {
 }
 
 impl PipeFailure {
-    pub(crate) fn new(operation: &'static str, error: &io::Error) -> Self {
+    pub(crate) fn new(operation: PipeOp, error: &io::Error) -> Self {
         Self {
             operation,
             kind: error.kind(),
@@ -66,14 +272,18 @@ impl fmt::Display for Failure {
             detail = true;
         }
         if detail {
-            if self.exit.is_none() && self.message.is_empty() {
+            if self.exit_code.is_none() && self.signal.is_none() && self.message.is_empty() {
                 return Ok(());
             }
             f.write_str(": ")?;
         }
-        match (&self.exit, self.message.is_empty()) {
-            (Some(exit), true) => write!(f, "{exit}, with no message"),
-            (Some(exit), false) => write!(f, "{} ({exit})", self.message),
+        let exit = self
+            .exit_code
+            .map(|code| ("exit status", code))
+            .or_else(|| self.signal.map(|signal| ("signal", signal)));
+        match (exit, self.message.is_empty()) {
+            (Some((kind, value)), true) => write!(f, "{kind}: {value}, with no message"),
+            (Some((kind, value)), false) => write!(f, "{} ({kind}: {value})", self.message),
             (None, true) => f.write_str("no further detail"),
             (None, false) => f.write_str(&self.message),
         }
@@ -117,8 +327,8 @@ pub enum Error {
     HostKey(Failure),
     /// The server refused the credentials.
     Authentication(Failure),
-    /// A time limit expired. The text says which.
-    TimedOut(&'static str),
+    /// A time limit expired.
+    TimedOut(Timeout),
     /// The connection ended while the session was in use.
     Closed(Failure),
     /// An earlier failure ended this session. Connect again.
@@ -134,22 +344,22 @@ pub enum Error {
         /// The server's text, with control characters escaped.
         message: String,
         /// The request that was refused.
-        operation: &'static str,
-        /// The path it named, if it named one.
-        path: String,
+        operation: Op,
+        /// The remote path involved.
+        path: RemotePath,
     },
     /// A path exists but is not a directory.
     NotADirectory {
         /// The path that was expected to be a directory.
-        path: String,
+        path: RemotePath,
     },
     /// The server lacks a capability the operation needs.
     Unsupported(Capability),
     /// A limit the caller set, or a fixed limit of this crate, was reached.
-    LimitExceeded(&'static str),
+    LimitExceeded(Limit),
     /// The remote file is not the one the transfer began with. Bytes already
     /// delivered must be discarded. Resumable transfers reset the checkpoint.
-    Changed(String),
+    Changed(Change),
     /// After an upload the remote file does not have the expected size.
     /// Resumable uploads reset the checkpoint.
     SizeMismatch {
@@ -171,7 +381,7 @@ pub enum Error {
     /// Either the target was replaced or the temporary file is still there.
     CommitUnknown {
         /// The temporary remote name.
-        temporary: Vec<u8>,
+        temporary: RemotePath,
         /// What ended the connection.
         source: Box<Error>,
     },
@@ -238,11 +448,7 @@ impl fmt::Display for Error {
                 operation,
                 path,
             } => {
-                write!(f, "{operation}")?;
-                if !path.is_empty() {
-                    write!(f, " {path}")?;
-                }
-                write!(f, ": ")?;
+                write!(f, "{operation} {path}: ")?;
                 let code = code.as_raw();
                 if message.is_empty() {
                     write!(f, "SFTP status {code}")
@@ -271,8 +477,7 @@ impl fmt::Display for Error {
             Error::Local(error) => write!(f, "local I/O failed: {error}"),
             Error::CommitUnknown { temporary, source } => write!(
                 f,
-                "lost the connection while publishing {}; the outcome is unknown: {source}",
-                sanitize(temporary)
+                "lost the connection while publishing {temporary}; the outcome is unknown: {source}"
             ),
         }
     }

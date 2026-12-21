@@ -143,8 +143,8 @@ pub fn read_request(from: &mut impl Read) -> io::Result<Seen> {
 
 pub fn quick() -> SessionOptions {
     SessionOptions {
-        connect_timeout: Duration::from_secs(5),
-        idle_timeout: Duration::from_secs(5),
+        connect_timeout: straumr_sftp::SessionTimeout::new(Duration::from_secs(5)).unwrap(),
+        idle_timeout: straumr_sftp::SessionTimeout::new(Duration::from_secs(5)).unwrap(),
         ..SessionOptions::default()
     }
 }
@@ -199,8 +199,8 @@ impl Scratch {
         self.0.path().join(name)
     }
     /// The same as a remote path.
-    pub fn remote(&self, name: &str) -> String {
-        self.path(name).to_str().unwrap().to_owned()
+    pub fn remote(&self, name: &str) -> straumr_sftp::RemotePath {
+        remote(self.path(name).to_str().unwrap())
     }
 }
 
@@ -235,4 +235,8 @@ pub fn inherited_stderr_command(marker: &std::path::Path) -> Command {
         ])
         .arg(marker);
     command
+}
+
+pub fn remote(path: &str) -> straumr_sftp::RemotePath {
+    straumr_sftp::RemotePath::new(path).unwrap()
 }

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use crate::error::{Capability, Error, Failure, Result, sanitize_line};
+use crate::error::{Capability, Change, Error, Failure, Limit, Op, Result, Timeout, sanitize_line};
 use crate::session::{MAX_OUTSTANDING, RequestId, Session};
 use crate::transport::{Sink, Source, StepError, Transport};
 use crate::types::{
@@ -23,16 +23,15 @@ use crate::types::{
     Publication, RemoteFile, RemoteName, SessionOptions, UploadCheckpoint, UploadOptions,
 };
 use crate::wire::{
-    Attrs, Extension, Extensions, Limits, MAX_PACKET, Reply, Request, StatVfs, StatusCode,
-    check_path, open,
+    Attrs, Extension, Extensions, Handle, Limits, MAX_PACKET, Mode, OpenOptions, Reply, Request,
+    StatVfs, StatusCode,
 };
-
-const DEADLINE: &str = "the deadline for the session has passed";
+use crate::{PathPair, RemotePath, SymlinkTarget};
 
 #[derive(Debug)]
 struct Atomic {
-    path: Vec<u8>,
-    temporary: Vec<u8>,
+    path: RemotePath,
+    temporary: RemotePath,
     phase: Phase,
 }
 
@@ -81,9 +80,9 @@ pub(crate) struct Client<T> {
     limits: Limits,
     id: u64,
     /// Handles opened by an operation for its own use.
-    transient: Vec<Vec<u8>>,
+    transient: Vec<Handle>,
     /// The handle of a file being closed, until the close is queued.
-    closing: Option<Vec<u8>>,
+    closing: Option<Handle>,
     atomic: Option<Atomic>,
     interrupted: Option<InterruptedUpload>,
     deadline: Option<Instant>,
@@ -118,7 +117,7 @@ impl<T: Transport> Client<T> {
             atomic: None,
             interrupted: None,
             deadline: Some(deadline),
-            idle_left: options.connect_timeout,
+            idle_left: options.connect_timeout.get(),
             options,
         };
         let result = client.handshake().await;
@@ -126,10 +125,10 @@ impl<T: Transport> Client<T> {
         match result {
             Ok(()) => {
                 client.deadline = None;
-                client.idle_left = client.options.idle_timeout;
+                client.idle_left = client.options.idle_timeout.get();
                 Ok(client)
             }
-            Err(Error::TimedOut(_)) => Err(Error::TimedOut("connecting to the server")),
+            Err(Error::TimedOut(_)) => Err(Error::TimedOut(Timeout::Connect)),
             // After the server has spoken SFTP, its messages can no longer be
             // those of ssh about the login.
             Err(Error::Closed(failure)) if client.session.is_ready() => {
@@ -150,7 +149,7 @@ impl<T: Transport> Client<T> {
         }
         if self.session.require_extension(Extension::LIMITS).is_ok() {
             // A server may list the extension and still refuse the request.
-            if let Reply::Extended(payload) = self.call(&Request::Limits).await? {
+            if let (_, Reply::Extended(payload)) = self.call(&Request::Limits).await? {
                 self.limits = Limits::decode(&payload)?;
             }
         }
@@ -213,12 +212,12 @@ impl<T: Transport> Client<T> {
                     self.idle_left
                         .saturating_sub((self.options.clock)().saturating_duration_since(started))
                 } else {
-                    self.options.idle_timeout
+                    self.options.idle_timeout.get()
                 };
                 return Ok(());
             }
-            Err(StepError::Deadline) if hard_expires_first => Error::TimedOut(DEADLINE),
-            Err(StepError::Deadline) => Error::TimedOut("no progress from the server"),
+            Err(StepError::Deadline) if hard_expires_first => Error::TimedOut(Timeout::Deadline),
+            Err(StepError::Deadline) => Error::TimedOut(Timeout::Idle),
             Err(StepError::Transport(error)) => error,
         };
         Err(self.fail(error).await)
@@ -244,8 +243,10 @@ impl<T: Transport> Client<T> {
                 self.0.abort();
             }
         }
-        let (until, _) =
-            self.bounded_deadline((self.options.clock)(), self.options.last_words_timeout);
+        let (until, _) = self.bounded_deadline(
+            (self.options.clock)(),
+            self.options.last_words_timeout.get(),
+        );
         let transport = Abort(&mut self.transport);
         poll_fn(|cx| transport.0.poll_failure(cx, until)).await
     }
@@ -268,16 +269,16 @@ impl<T: Transport> Client<T> {
         error
     }
 
-    async fn wait(&mut self, id: RequestId) -> Result<Reply> {
+    async fn wait(&mut self, id: RequestId) -> Result<(Op, Reply)> {
         loop {
             if let Some(reply) = self.session.take_reply(id) {
-                return Ok(reply);
+                return Ok((id.operation, reply));
             }
             self.step().await?;
         }
     }
 
-    async fn call(&mut self, request: &Request<'_>) -> Result<Reply> {
+    async fn call(&mut self, request: &Request<'_>) -> Result<(Op, Reply)> {
         let id = self.session.request(request)?;
         self.wait(id).await
     }
@@ -294,7 +295,7 @@ impl<T: Transport> Client<T> {
         let deadline = self.deadline;
         let result = poll_fn(|cx| {
             if deadline.is_some_and(|hard| transport.poll_deadline(cx, hard).is_ready()) {
-                return Poll::Ready(Err(Error::TimedOut(DEADLINE)));
+                return Poll::Ready(Err(Error::TimedOut(Timeout::Deadline)));
             }
             if let Err(error) = transport.pump(cx, session) {
                 return Poll::Ready(Err(error));
@@ -371,7 +372,7 @@ impl<T: Transport> Client<T> {
                 Phase::Opening(id) | Phase::Committing(id) | Phase::Removing(id) => id,
             },
         };
-        let reply = self.wait(id).await?;
+        let (_, reply) = self.wait(id).await?;
         let Some(mut atomic) = self.atomic.take() else {
             return Ok(());
         };
@@ -425,61 +426,40 @@ impl<T: Transport> Client<T> {
 
     // Requests on paths.
 
-    /// A request that succeeds or fails.
-    async fn simple(
-        &mut self,
-        name: &'static str,
-        path: &[u8],
-        request: Request<'_>,
-    ) -> Result<()> {
+    async fn simple(&mut self, path: &RemotePath, request: Request<'_>) -> Result<()> {
         self.settle().await?;
-        let reply = self.call(&request).await?;
-        ok(reply, name, &show(path))
+        ok(self.call(&request).await?, path)
     }
 
-    // The public wire encoder must check paths from independent callers.
-    // Validate here too so an invalid high-level call never settles requests
-    // left behind by another operation.
-    async fn path_reply(&mut self, path: &[u8], request: Request<'_>) -> Result<Reply> {
-        check_path(path)?;
+    async fn attrs(&mut self, path: &RemotePath, request: Request<'_>) -> Result<Attrs> {
         self.settle().await?;
-        self.call(&request).await
-    }
-
-    async fn attrs(
-        &mut self,
-        name: &'static str,
-        path: &[u8],
-        request: Request<'_>,
-    ) -> Result<Attrs> {
-        match self.path_reply(path, request).await? {
-            Reply::Attrs(attrs) => Ok(attrs),
-            other => Err(refused(other, name, &show(path))),
+        match self.call(&request).await? {
+            (_, Reply::Attrs(attrs)) => Ok(attrs),
+            other => Err(refused(other, path)),
         }
     }
 
-    async fn name(
-        &mut self,
-        name: &'static str,
-        path: &[u8],
-        request: Request<'_>,
-    ) -> Result<Vec<u8>> {
-        match self.path_reply(path, request).await? {
+    async fn name(&mut self, path: &RemotePath, request: Request<'_>) -> Result<RemotePath> {
+        self.settle().await?;
+        match self.call(&request).await? {
             // The session lets only a single name through.
-            Reply::Name(mut names) if !names.is_empty() => Ok(names.remove(0).filename),
-            other => Err(refused(other, name, &show(path))),
+            (_, Reply::Name(mut names)) if !names.is_empty() => {
+                RemotePath::new(names.remove(0).filename)
+                    .map_err(|_| Error::Protocol("invalid path in server reply".into()))
+            }
+            other => Err(refused(other, path)),
         }
     }
 
-    pub(crate) async fn stat(&mut self, path: &[u8]) -> Result<Attrs> {
-        self.attrs("stat", path, Request::Stat { path }).await
+    pub(crate) async fn stat(&mut self, path: &RemotePath) -> Result<Attrs> {
+        self.attrs(path, Request::Stat { path }).await
     }
 
-    pub(crate) async fn lstat(&mut self, path: &[u8]) -> Result<Attrs> {
-        self.attrs("lstat", path, Request::Lstat { path }).await
+    pub(crate) async fn lstat(&mut self, path: &RemotePath) -> Result<Attrs> {
+        self.attrs(path, Request::Lstat { path }).await
     }
 
-    pub(crate) async fn exists(&mut self, path: &[u8]) -> Result<bool> {
+    pub(crate) async fn exists(&mut self, path: &RemotePath) -> Result<bool> {
         match self.stat(path).await {
             Ok(_) => Ok(true),
             Err(error) if error.is_not_found() => Ok(false),
@@ -487,67 +467,59 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    pub(crate) async fn real_path(&mut self, path: &[u8]) -> Result<Vec<u8>> {
-        self.name("realpath", path, Request::RealPath { path })
+    pub(crate) async fn real_path(&mut self, path: &RemotePath) -> Result<RemotePath> {
+        self.name(path, Request::RealPath { path }).await
+    }
+
+    pub(crate) async fn read_link(&mut self, path: &RemotePath) -> Result<SymlinkTarget> {
+        self.name(path, Request::ReadLink { path })
             .await
+            .map(SymlinkTarget::from_path)
     }
 
-    pub(crate) async fn read_link(&mut self, path: &[u8]) -> Result<Vec<u8>> {
-        self.name("readlink", path, Request::ReadLink { path })
-            .await
+    pub(crate) async fn set_attrs(&mut self, path: &RemotePath, attrs: &Attrs) -> Result<()> {
+        self.simple(path, Request::SetStat { path, attrs }).await
     }
 
-    pub(crate) async fn set_attrs(&mut self, path: &[u8], attrs: &Attrs) -> Result<()> {
-        check_path(path)?;
-        self.simple("setstat", path, Request::SetStat { path, attrs })
-            .await
+    pub(crate) async fn remove_file(&mut self, path: &RemotePath) -> Result<()> {
+        self.simple(path, Request::Remove { path }).await
     }
 
-    pub(crate) async fn remove_file(&mut self, path: &[u8]) -> Result<()> {
-        check_path(path)?;
-        self.simple("remove", path, Request::Remove { path }).await
+    pub(crate) async fn remove_dir(&mut self, path: &RemotePath) -> Result<()> {
+        self.simple(path, Request::Rmdir { path }).await
     }
 
-    pub(crate) async fn remove_dir(&mut self, path: &[u8]) -> Result<()> {
-        check_path(path)?;
-        self.simple("rmdir", path, Request::Rmdir { path }).await
-    }
-
-    pub(crate) async fn create_dir(&mut self, path: &[u8], mode: Option<u32>) -> Result<()> {
-        check_path(path)?;
+    pub(crate) async fn create_dir(&mut self, path: &RemotePath, mode: Option<Mode>) -> Result<()> {
         let attrs = mode.map(Attrs::with_permissions).unwrap_or_default();
         let request = Request::Mkdir {
             path,
             attrs: &attrs,
         };
-        self.simple("mkdir", path, request).await
+        self.simple(path, request).await
     }
 
-    pub(crate) async fn create_dir_all(&mut self, path: &[u8]) -> Result<()> {
-        check_path(path)?;
-        // Every prefix that ends before a slash, and the path itself.
-        let ends = (1..path.len())
-            .filter(|&at| path[at] == b'/' && path[at - 1] != b'/')
-            .chain([path.len()]);
+    pub(crate) async fn create_dir_all(&mut self, path: &RemotePath) -> Result<()> {
         // Look for the deepest directory that exists before making any: a
         // server may hide the upper levels or refuse to make them.
         let mut missing = Vec::new();
-        for end in ends.collect::<Vec<_>>().into_iter().rev() {
-            match self.is_directory(&path[..end]).await? {
+        for dir in path.ancestors() {
+            // The root itself is never a missing intermediate directory.
+            if dir.is_root() && &dir != path {
+                break;
+            }
+            match self.is_directory(&dir).await? {
                 Some(true) => break,
-                None => missing.push(end),
+                None => missing.push(dir),
                 Some(false) => {
-                    return Err(Error::NotADirectory {
-                        path: show(&path[..end]),
-                    });
+                    return Err(Error::NotADirectory { path: dir });
                 }
             }
         }
-        for end in missing.into_iter().rev() {
-            if let Err(error) = self.create_dir(&path[..end], None).await {
+        for dir in missing.into_iter().rev() {
+            if let Err(error) = self.create_dir(&dir, None).await {
                 // Somebody else may have made it in the meantime.
                 let made = error.status().is_some()
-                    && matches!(self.is_directory(&path[..end]).await, Ok(Some(true)));
+                    && matches!(self.is_directory(&dir).await, Ok(Some(true)));
                 if !made {
                     return Err(error);
                 }
@@ -556,55 +528,45 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
-    pub(crate) async fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<()> {
-        check_path(from)?;
-        check_path(to)?;
-        self.simple("rename", from, Request::Rename { from, to })
-            .await
+    pub(crate) async fn rename(&mut self, paths: PathPair<'_>) -> Result<()> {
+        self.simple(paths.from, Request::Rename(paths)).await
     }
 
-    pub(crate) async fn posix_rename(&mut self, from: &[u8], to: &[u8]) -> Result<()> {
-        check_path(from)?;
-        check_path(to)?;
-        self.simple("posix-rename", from, Request::PosixRename { from, to })
-            .await
+    pub(crate) async fn posix_rename(&mut self, paths: PathPair<'_>) -> Result<()> {
+        self.simple(paths.from, Request::PosixRename(paths)).await
     }
 
-    pub(crate) async fn hard_link(&mut self, from: &[u8], to: &[u8]) -> Result<()> {
-        check_path(from)?;
-        check_path(to)?;
-        self.simple("hardlink", from, Request::HardLink { from, to })
-            .await
+    pub(crate) async fn hard_link(&mut self, paths: PathPair<'_>) -> Result<()> {
+        self.simple(paths.from, Request::HardLink(paths)).await
     }
 
-    pub(crate) async fn symlink(&mut self, target: &[u8], link: &[u8]) -> Result<()> {
-        check_path(target)?;
-        check_path(link)?;
-        self.simple("symlink", link, Request::Symlink { target, link })
-            .await
+    pub(crate) async fn symlink(
+        &mut self,
+        target: &SymlinkTarget,
+        link: &RemotePath,
+    ) -> Result<()> {
+        self.simple(link, Request::Symlink { target, link }).await
     }
 
-    pub(crate) async fn stat_vfs(&mut self, path: &[u8]) -> Result<StatVfs> {
-        check_path(path)?;
+    pub(crate) async fn stat_vfs(&mut self, path: &RemotePath) -> Result<StatVfs> {
         self.settle().await?;
         match self.call(&Request::StatVfs { path }).await? {
-            Reply::Extended(payload) => StatVfs::decode(&payload),
-            other => Err(refused(other, "statvfs", &show(path))),
+            (_, Reply::Extended(payload)) => StatVfs::decode(&payload),
+            other => Err(refused(other, path)),
         }
     }
 
     // Directories.
 
-    pub(crate) async fn read_dir(&mut self, path: &[u8]) -> Result<Vec<DirEntry>> {
-        check_path(path)?;
+    pub(crate) async fn read_dir(&mut self, path: &RemotePath) -> Result<Vec<DirEntry>> {
         self.settle().await?;
         let result = self.read_dir_inner(path).await;
         self.finish(result).await
     }
 
-    async fn is_directory(&mut self, path: &[u8]) -> Result<Option<bool>> {
+    async fn is_directory(&mut self, path: &RemotePath) -> Result<Option<bool>> {
         let result = match self.stat(path).await {
-            Ok(attrs) if attrs.permissions.is_some() => return Ok(Some(attrs.is_dir())),
+            Ok(attrs) if attrs.file_type.is_some() => return Ok(Some(attrs.is_dir())),
             Ok(_) => self.probe_directory(path).await,
             Err(error) => Err(error),
         };
@@ -615,22 +577,22 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    async fn probe_directory(&mut self, path: &[u8]) -> Result<()> {
+    async fn probe_directory(&mut self, path: &RemotePath) -> Result<()> {
         self.settle().await?;
         self.open_directory(path).await?;
         self.finish(Ok(())).await
     }
 
-    async fn open_directory(&mut self, path: &[u8]) -> Result<Vec<u8>> {
+    async fn open_directory(&mut self, path: &RemotePath) -> Result<Handle> {
         let handle = match self.call(&Request::OpenDir { path }).await? {
-            Reply::Handle(handle) => handle,
-            other => return Err(refused(other, "opendir", &show(path))),
+            (_, Reply::Handle(handle)) => handle,
+            other => return Err(refused(other, path)),
         };
         self.transient.push(handle.clone());
         Ok(handle)
     }
 
-    async fn read_dir_inner(&mut self, path: &[u8]) -> Result<Vec<DirEntry>> {
+    async fn read_dir_inner(&mut self, path: &RemotePath) -> Result<Vec<DirEntry>> {
         let handle = self.open_directory(path).await?;
         let mut entries = Vec::new();
         // Counted with `.` and `..`, or a server could send those for ever.
@@ -639,14 +601,16 @@ impl<T: Transport> Client<T> {
         loop {
             let names = match self.call(&Request::ReadDir { handle: &handle }).await? {
                 // OpenSSH's own client takes an empty answer as the end too.
-                Reply::Name(names) if names.is_empty() => return Ok(entries),
-                Reply::Name(names) => names,
-                Reply::Status(s) if s.code == StatusCode::Eof => return Ok(entries),
-                other => return Err(refused(other, "readdir", &show(path))),
+                (_, Reply::Name(names)) if names.is_empty() => return Ok(entries),
+                (_, Reply::Name(names)) => names,
+                (_, Reply::Status(s)) if s.code == StatusCode::Eof => return Ok(entries),
+                other => return Err(refused(other, path)),
             };
             seen = seen.saturating_add(names.len());
             if seen > self.options.max_entries.saturating_add(2) {
-                return Err(Error::LimitExceeded("too many entries in a directory"));
+                return Err(Error::LimitExceeded(Limit::MaxEntries {
+                    limit: self.options.max_entries,
+                }));
             }
             for name in names {
                 if name.filename == b"." || name.filename == b".." {
@@ -657,12 +621,12 @@ impl<T: Transport> Client<T> {
                     bytes += size_of_val(record) + record.name.len() + record.data.len();
                 }
                 if bytes > MAX_LISTING {
-                    return Err(Error::LimitExceeded(
-                        "directory listing exceeds its byte budget",
-                    ));
+                    return Err(Error::LimitExceeded(Limit::ListingBytes));
                 }
                 if entries.len() >= self.options.max_entries {
-                    return Err(Error::LimitExceeded("too many entries in a directory"));
+                    return Err(Error::LimitExceeded(Limit::MaxEntries {
+                        limit: self.options.max_entries,
+                    }));
                 }
                 entries.push(DirEntry {
                     name: RemoteName::new(name.filename)?,
@@ -676,19 +640,25 @@ impl<T: Transport> Client<T> {
 
     pub(crate) async fn open(
         &mut self,
-        path: &[u8],
-        flags: u32,
+        path: &RemotePath,
+        options: OpenOptions,
         attrs: &Attrs,
     ) -> Result<RemoteFile> {
-        check_path(path)?;
         self.settle().await?;
-        match self.call(&Request::Open { path, flags, attrs }).await? {
-            Reply::Handle(handle) => Ok(RemoteFile {
+        match self
+            .call(&Request::Open {
+                path,
+                options,
+                attrs,
+            })
+            .await?
+        {
+            (_, Reply::Handle(handle)) => Ok(RemoteFile {
                 handle,
                 session: self.id,
-                path: show(path),
+                path: path.clone(),
             }),
-            other => Err(refused(other, "open", &show(path))),
+            other => Err(refused(other, path)),
         }
     }
 
@@ -705,33 +675,27 @@ impl<T: Transport> Client<T> {
         self.settle().await?;
         let handle = &file.handle;
         match self.call(&Request::Fstat { handle }).await? {
-            Reply::Attrs(attrs) => Ok(attrs),
-            other => Err(refused(other, "fstat", &file.path)),
+            (_, Reply::Attrs(attrs)) => Ok(attrs),
+            other => Err(refused(other, &file.path)),
         }
     }
 
-    async fn simple_file(
-        &mut self,
-        name: &'static str,
-        file: &RemoteFile,
-        request: Request<'_>,
-    ) -> Result<()> {
+    async fn simple_file(&mut self, file: &RemoteFile, request: Request<'_>) -> Result<()> {
         self.check_file(file)?;
         self.settle().await?;
         let reply = self.call(&request).await?;
-        ok(reply, name, &file.path)
+        ok(reply, &file.path)
     }
 
     pub(crate) async fn set_file_attrs(&mut self, file: &RemoteFile, attrs: &Attrs) -> Result<()> {
         let handle = &file.handle;
-        self.simple_file("fsetstat", file, Request::FsetStat { handle, attrs })
+        self.simple_file(file, Request::FsetStat { handle, attrs })
             .await
     }
 
     pub(crate) async fn sync_file(&mut self, file: &RemoteFile) -> Result<()> {
         let handle = &file.handle;
-        self.simple_file("fsync", file, Request::Fsync { handle })
-            .await
+        self.simple_file(file, Request::Fsync { handle }).await
     }
 
     pub(crate) async fn close_file(&mut self, file: RemoteFile) -> Result<()> {
@@ -746,7 +710,7 @@ impl<T: Transport> Client<T> {
         // If this future is dropped from here on, the handle is closed all the
         // same.
         let reply = self.call(&Request::Close { handle }).await?;
-        ok(reply, "close", &file.path)
+        ok(reply, &file.path)
     }
 
     pub(crate) async fn read_at(
@@ -767,13 +731,13 @@ impl<T: Transport> Client<T> {
                     .min(self.read_chunk()),
             };
             match self.call(&request).await? {
-                Reply::Data(data) => {
+                (_, Reply::Data(data)) => {
                     buf[filled..filled + data.len()].copy_from_slice(&data);
                     filled += data.len();
                     self.session.recycle(data);
                 }
-                Reply::Status(s) if s.code == StatusCode::Eof => break,
-                other => return Err(refused(other, "read", &file.path)),
+                (_, Reply::Status(s)) if s.code == StatusCode::Eof => break,
+                other => return Err(refused(other, &file.path)),
             }
         }
         Ok(filled)
@@ -795,7 +759,7 @@ impl<T: Transport> Client<T> {
                 data,
             };
             let reply = self.call(&request).await?;
-            ok(reply, "write", &file.path)?;
+            ok(reply, &file.path)?;
             offset = advance(offset, data.len() as u64)?;
         }
         Ok(())
@@ -831,14 +795,16 @@ impl<T: Transport> Client<T> {
     }
 
     /// Attributes of an open file, or none if the server cannot tell.
-    async fn fstat_if_possible(&mut self, handle: &[u8], path: &[u8]) -> Result<Attrs> {
+    async fn fstat_if_possible(&mut self, handle: &Handle, path: &RemotePath) -> Result<Attrs> {
         match self.call(&Request::Fstat { handle }).await? {
-            Reply::Attrs(attrs) => Ok(attrs),
+            (_, Reply::Attrs(attrs)) => Ok(attrs),
             // Servers without this request answer with either code.
-            Reply::Status(s) if s.code == StatusCode::Failure || s.code.means_unsupported() => {
+            (_, Reply::Status(s))
+                if s.code == StatusCode::Failure || s.code.means_unsupported() =>
+            {
                 Ok(Attrs::default())
             }
-            other => Err(refused(other, "fstat", &show(path))),
+            other => Err(refused(other, path)),
         }
     }
 
@@ -887,12 +853,11 @@ impl<T: Transport> Client<T> {
 
     pub(crate) async fn download<S: Sink>(
         &mut self,
-        path: &[u8],
+        path: &RemotePath,
         sink: &mut S,
         options: &DownloadOptions,
         checkpoint: &mut DownloadCheckpoint,
     ) -> Result<u64> {
-        check_path(path)?;
         bind_checkpoint(&mut checkpoint.path, checkpoint.offset, path)?;
         self.settle().await?;
         let result = self.download_inner(path, sink, options, checkpoint).await;
@@ -904,21 +869,20 @@ impl<T: Transport> Client<T> {
 
     async fn download_inner<S: Sink>(
         &mut self,
-        path: &[u8],
+        path: &RemotePath,
         sink: &mut S,
         options: &DownloadOptions,
         checkpoint: &mut DownloadCheckpoint,
     ) -> Result<u64> {
-        const TOO_LARGE: Error = Error::LimitExceeded("the file is larger than the caller allows");
         let attrs = Attrs::default();
         let request = Request::Open {
             path,
-            flags: open::READ,
+            options: OpenOptions::read(),
             attrs: &attrs,
         };
         let handle = match self.call(&request).await? {
-            Reply::Handle(handle) => handle,
-            other => return Err(refused(other, "open", &show(path))),
+            (_, Reply::Handle(handle)) => handle,
+            other => return Err(refused(other, path)),
         };
         self.transient.push(handle.clone());
 
@@ -926,9 +890,7 @@ impl<T: Transport> Client<T> {
         let now = (attrs.size, attrs.mtime());
         if checkpoint.offset > 0 {
             if (checkpoint.size, checkpoint.mtime) != now && !options.allow_changes {
-                return Err(Error::Changed(
-                    "its size or time differs from the checkpoint".to_owned(),
-                ));
+                return Err(Error::Changed(Change::CheckpointMismatch));
             }
         } else {
             (checkpoint.size, checkpoint.mtime) = now;
@@ -939,12 +901,10 @@ impl<T: Transport> Client<T> {
         };
         let limit = options.max_size.unwrap_or(u64::MAX);
         if end.unwrap_or(checkpoint.offset) > limit {
-            return Err(TOO_LARGE);
+            return Err(Error::LimitExceeded(Limit::MaxSize { limit }));
         }
         if end.is_some_and(|end| checkpoint.offset > end) {
-            return Err(Error::Changed(
-                "it is shorter than the checkpoint".to_owned(),
-            ));
+            return Err(Error::Changed(Change::ShorterThanCheckpoint));
         }
 
         // The slots cover the file from the checkpoint without a gap, in
@@ -981,14 +941,14 @@ impl<T: Transport> Client<T> {
                 break;
             };
             let data = match self.wait(slot.id).await? {
-                Reply::Data(data) => data,
-                Reply::Status(s) if s.code == StatusCode::Eof => {
+                (_, Reply::Data(data)) => data,
+                (_, Reply::Status(s)) if s.code == StatusCode::Eof => {
                     if end.is_some() && !options.allow_changes {
-                        return Err(Error::Changed("it ended before its size".to_owned()));
+                        return Err(Error::Changed(Change::EarlyEof));
                     }
                     break;
                 }
-                other => return Err(refused(other, "read", &show(path))),
+                other => return Err(refused(other, path)),
             };
             // The session has checked that this is not more than was asked.
             let got = u32::try_from(data.len()).unwrap_or(u32::MAX);
@@ -1006,7 +966,7 @@ impl<T: Transport> Client<T> {
             self.deliver(sink, &data[..deliver], &mut checkpoint.offset)
                 .await?;
             if deliver < data.len() {
-                return Err(TOO_LARGE);
+                return Err(Error::LimitExceeded(Limit::MaxSize { limit }));
             }
             self.session.recycle(data);
             window = (window * 2).min(self.window());
@@ -1014,7 +974,7 @@ impl<T: Transport> Client<T> {
         if end.is_some() && !options.allow_changes {
             let after = self.fstat_if_possible(&handle, path).await?;
             if (after.size, after.mtime()) != now {
-                return Err(Error::Changed("during the transfer".to_owned()));
+                return Err(Error::Changed(Change::DuringTransfer));
             }
         }
         // Last, because for an empty file this is what creates the local one.
@@ -1025,12 +985,11 @@ impl<T: Transport> Client<T> {
 
     pub(crate) async fn upload<S: Source>(
         &mut self,
-        path: &[u8],
+        path: &RemotePath,
         source: &mut S,
         options: &UploadOptions,
         checkpoint: &mut UploadCheckpoint,
     ) -> Result<u64> {
-        check_path(path)?;
         bind_checkpoint(&mut checkpoint.path, checkpoint.offset, path)?;
         if options.fsync {
             self.session.require_extension(Extension::FSYNC)?;
@@ -1045,7 +1004,7 @@ impl<T: Transport> Client<T> {
 
     async fn upload_inner<S: Source>(
         &mut self,
-        path: &[u8],
+        path: &RemotePath,
         source: &mut S,
         options: &UploadOptions,
         checkpoint: &mut UploadCheckpoint,
@@ -1053,25 +1012,26 @@ impl<T: Transport> Client<T> {
         // Nothing may be acknowledged yet, but an exclusive open cannot be
         // repeated.
         let resumed = checkpoint.offset > 0 || (options.exclusive && checkpoint.created);
-        let mut flags = open::WRITE;
-        if !resumed {
-            flags |= open::CREATE | open::TRUNCATE;
-            if options.exclusive {
-                flags |= open::EXCLUSIVE;
-            }
-        }
+        let access = OpenOptions::write();
+        let open = if resumed {
+            access
+        } else if options.exclusive {
+            access.create_new()
+        } else {
+            access.truncate()
+        };
         let attrs = options
             .mode
             .map(Attrs::with_permissions)
             .unwrap_or_default();
         let request = Request::Open {
             path,
-            flags,
+            options: open,
             attrs: &attrs,
         };
         let handle = match self.call(&request).await? {
-            Reply::Handle(handle) => handle,
-            other => return Err(refused(other, "open", &show(path))),
+            (_, Reply::Handle(handle)) => handle,
+            other => return Err(refused(other, path)),
         };
         self.transient.push(handle.clone());
         checkpoint.created = true;
@@ -1082,9 +1042,7 @@ impl<T: Transport> Client<T> {
                 .size
                 .ok_or(Error::Unsupported(Capability::OpenFileSize))?;
             if size < checkpoint.offset {
-                return Err(Error::Changed(
-                    "it is shorter than the checkpoint".to_owned(),
-                ));
+                return Err(Error::Changed(Change::ShorterThanCheckpoint));
             }
             // Writes past the checkpoint may have left gaps. Drop them.
             let attrs = Attrs::with_size(checkpoint.offset);
@@ -1093,7 +1051,7 @@ impl<T: Transport> Client<T> {
                 attrs: &attrs,
             };
             let reply = self.call(&request).await?;
-            ok(reply, "truncate", &show(path))?;
+            ok(reply, path)?;
         }
         self.send_file(path, &handle, source, options, &mut checkpoint.offset)
             .await?;
@@ -1103,13 +1061,12 @@ impl<T: Transport> Client<T> {
     /// Write the source to an open file and close it.
     async fn send_file<S: Source>(
         &mut self,
-        path: &[u8],
-        handle: &[u8],
+        path: &RemotePath,
+        handle: &Handle,
         source: &mut S,
         options: &UploadOptions,
         acknowledged: &mut u64,
     ) -> Result<()> {
-        let shown = show(path);
         let window = self.window();
         let mut buf = vec![0; self.write_chunk()];
         let mut writes: VecDeque<(RequestId, u64)> = VecDeque::new();
@@ -1134,7 +1091,7 @@ impl<T: Transport> Client<T> {
                 break;
             };
             let reply = self.wait(id).await?;
-            ok(reply, "write", &shown)?;
+            ok(reply, path)?;
             *acknowledged += len;
         }
 
@@ -1147,11 +1104,11 @@ impl<T: Transport> Client<T> {
                 attrs: &attrs,
             };
             let reply = self.call(&request).await?;
-            ok(reply, "chmod", &shown)?;
+            ok(reply, path)?;
         }
         if options.fsync {
             let reply = self.call(&Request::Fsync { handle }).await?;
-            ok(reply, "fsync", &shown)?;
+            ok(reply, path)?;
         }
         let after = self.fstat_if_possible(handle, path).await?;
         if let Some(actual) = after.size
@@ -1166,23 +1123,22 @@ impl<T: Transport> Client<T> {
         let close = self.session.request(&Request::Close { handle })?;
         self.transient.retain(|other| other != handle);
         let reply = self.wait(close).await?;
-        ok(reply, "close", &shown)
+        ok(reply, path)
     }
 
     pub(crate) async fn upload_atomic<S: Source>(
         &mut self,
-        path: &[u8],
+        path: &RemotePath,
         source: &mut S,
         options: &UploadOptions,
     ) -> Result<u64> {
-        check_path(path)?;
         if !options.exclusive {
             self.session.require_extension(Extension::POSIX_RENAME)?;
         }
         if options.fsync {
             self.session.require_extension(Extension::FSYNC)?;
         }
-        let temporary = temporary_name(path, self.entropy.as_ref())?;
+        let temporary = path.temporary(self.entropy.as_ref())?;
         self.settle().await?;
         self.interrupted = None;
         let result = self
@@ -1205,31 +1161,31 @@ impl<T: Transport> Client<T> {
 
     async fn upload_atomic_inner<S: Source>(
         &mut self,
-        path: &[u8],
-        temporary: Vec<u8>,
+        path: &RemotePath,
+        temporary: RemotePath,
         source: &mut S,
         options: &UploadOptions,
     ) -> Result<u64> {
         // With a mode to set at the end, nobody else may read it until then.
         let attrs = match options.mode {
-            Some(_) => Attrs::with_permissions(0o600),
+            Some(_) => Attrs::with_permissions(Mode::new(0o600)),
             None => Attrs::default(),
         };
         let id = self.session.request(&Request::Open {
             path: &temporary,
-            flags: open::WRITE | open::CREATE | open::EXCLUSIVE,
+            options: OpenOptions::write().create_new(),
             attrs: &attrs,
         })?;
         self.atomic = Some(Atomic {
-            path: path.to_vec(),
+            path: path.clone(),
             temporary: temporary.clone(),
             phase: Phase::Opening(id),
         });
         let handle = match self.wait(id).await? {
-            Reply::Handle(handle) => handle,
+            (_, Reply::Handle(handle)) => handle,
             other => {
                 self.atomic = None;
-                return Err(refused(other, "open", &show(&temporary)));
+                return Err(refused(other, &temporary));
             }
         };
         self.transient.push(handle.clone());
@@ -1240,15 +1196,18 @@ impl<T: Transport> Client<T> {
             .await?;
 
         // The protocol's own rename refuses to replace an existing target.
-        let (from, to) = (temporary.as_slice(), path);
+        let paths = PathPair {
+            from: &temporary,
+            to: path,
+        };
         let id = self.session.request(&if options.exclusive {
-            Request::Rename { from, to }
+            Request::Rename(paths)
         } else {
-            Request::PosixRename { from, to }
+            Request::PosixRename(paths)
         })?;
         self.set_phase(Phase::Committing(id));
         let reply = self.wait(id).await?;
-        match ok(reply, "rename to", &show(path)) {
+        match ok(reply, path) {
             Ok(()) => {
                 self.atomic = None;
                 Ok(sent)
@@ -1274,7 +1233,7 @@ impl<T: Transport> Client<T> {
             return result;
         }
         let (until, _) =
-            self.bounded_deadline((self.options.clock)(), self.options.shutdown_timeout);
+            self.bounded_deadline((self.options.clock)(), self.options.shutdown_timeout.get());
         let (transport, session) = (&mut self.transport, &mut self.session);
         poll_fn(|cx| transport.poll_close(cx, session, until)).await;
         self.die();
@@ -1291,52 +1250,34 @@ impl<T: Transport> Client<T> {
 fn advance(offset: u64, by: u64) -> Result<u64> {
     offset
         .checked_add(by)
-        .ok_or(Error::LimitExceeded("a file offset beyond 64 bits"))
+        .ok_or(Error::LimitExceeded(Limit::Offset))
 }
 
-fn bind_checkpoint(bound: &mut Vec<u8>, offset: u64, path: &[u8]) -> Result<()> {
-    if bound.is_empty() && offset == 0 {
-        *bound = path.to_vec();
-    } else if bound != path {
+fn bind_checkpoint(bound: &mut Option<RemotePath>, offset: u64, path: &RemotePath) -> Result<()> {
+    if bound.is_none() && offset == 0 {
+        *bound = Some(path.clone());
+    } else if bound.as_ref() != Some(path) {
         return Err(Error::CheckpointMismatch);
     }
     Ok(())
 }
 
-fn show(path: &[u8]) -> String {
-    sanitize_line(path)
-}
-
-fn ok(reply: Reply, operation: &'static str, path: &str) -> Result<()> {
-    match reply {
-        Reply::Status(s) if s.code == StatusCode::Ok => Ok(()),
-        other => Err(refused(other, operation, path)),
+fn ok(answer: (Op, Reply), path: &RemotePath) -> Result<()> {
+    match answer {
+        (_, Reply::Status(s)) if s.code == StatusCode::Ok => Ok(()),
+        other => Err(refused(other, path)),
     }
 }
 
 /// The session lets through only fitting replies, so this is a status.
-fn refused(reply: Reply, operation: &'static str, path: &str) -> Error {
+fn refused((operation, reply): (Op, Reply), path: &RemotePath) -> Error {
     match reply {
         Reply::Status(s) => Error::Status {
             code: s.code,
             message: sanitize_line(&s.message),
             operation,
-            path: path.to_owned(),
+            path: path.clone(),
         },
         _ => Error::Protocol(format!("an unfit reply to {operation}")),
     }
-}
-
-/// A name in the directory of `path` that nobody can guess.
-fn temporary_name(path: &[u8], entropy: &Entropy) -> Result<Vec<u8>> {
-    let cut = path.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
-    if matches!(&path[cut..], b"" | b"." | b"..") {
-        return Err(Error::InvalidPath("it does not name a file"));
-    }
-    let mut name = path[..cut].to_vec();
-    let mut bytes = [0; 16];
-    entropy(&mut bytes)?;
-    let tag = format!(".straumr-{:032x}.part", u128::from_be_bytes(bytes));
-    name.extend_from_slice(tag.as_bytes());
-    Ok(name)
 }

@@ -6,10 +6,25 @@ use common::{attrs, data, fields, handle, names, status, version};
 use proptest::prelude::*;
 use straumr_sftp::session::Session;
 use straumr_sftp::wire::{
-    Capability, Decoder, Extension, Limits, MAX_PACKET, Message, Reply, Request, StatVfs, init,
-    open,
+    Capability, Decoder, Extension, Handle, Limits, MAX_PACKET, Message, Reply, Request, StatVfs,
+    init,
 };
-use straumr_sftp::{Attrs, Error, ExtensionRecord, Extensions, Owner, Times};
+use straumr_sftp::{
+    Attrs, Error, ExtensionRecord, Extensions, FileType, Limit, Mode, OpenOptions, Owner, PathPair,
+    RemotePath, SymlinkTarget, Times,
+};
+
+fn decoded(bytes: &[u8]) -> Handle {
+    let Message::Reply {
+        reply: Reply::Handle(value),
+        ..
+    } = Message::decode(&handle(0, bytes)[4..]).unwrap()
+    else {
+        panic!("expected handle")
+    };
+    assert_eq!(value.as_bytes(), bytes);
+    value
+}
 
 fn extensions(entries: &[(&[u8], &[u8])]) -> Extensions {
     let mut extensions = Extensions::new();
@@ -29,7 +44,8 @@ fn full_attrs() -> Attrs {
             uid: 1000,
             gid: 1001,
         }),
-        permissions: Some(0o100_644),
+        permissions: Some(Mode::new(0o644)),
+        file_type: Some(FileType::Regular),
         times: Some(Times {
             accessed: 1,
             modified: 2,
@@ -39,13 +55,13 @@ fn full_attrs() -> Attrs {
 }
 
 /// `full_attrs` as the draft lays it out.
-fn full_attrs_bytes() -> Vec<u8> {
+fn full_attrs_bytes(mode: u32) -> Vec<u8> {
     fields()
         .u32(0x8000_000f)
         .u64(1 << 40)
         .u32(1000)
         .u32(1001)
-        .u32(0o100_644)
+        .u32(mode)
         .u32(1)
         .u32(2)
         .u32(1)
@@ -59,30 +75,39 @@ fn requests_have_the_layout_of_the_draft() {
     assert_eq!(init(), [0, 0, 0, 5, 1, 0, 0, 0, 3]);
     let attrs = full_attrs();
     let (p, h, to) = (b"/a".as_slice(), b"hh".as_slice(), b"/b".as_slice());
+    let target = SymlinkTarget::new(p).unwrap();
+    let (p, h, to) = (
+        &RemotePath::new(p).unwrap(),
+        &decoded(h),
+        &RemotePath::new(to).unwrap(),
+    );
     let id = || fields().u32(7);
     let with_attrs = |mut f: common::Fields| {
-        f.0.extend(full_attrs_bytes());
+        f.0.extend(full_attrs_bytes(0o644));
         f
     };
     let extended = |name: &str| id().bytes(name.as_bytes());
-    let flags = open::WRITE | open::CREATE | open::EXCLUSIVE;
+    let options = OpenOptions::write().create_new();
     let cases: Vec<(Request<'_>, Vec<u8>)> = vec![
         (
             Request::Open {
                 path: p,
-                flags,
+                options,
                 attrs: &attrs,
             },
-            with_attrs(id().bytes(p).u32(0x2a)).message(3),
+            with_attrs(id().bytes(p.as_bytes()).u32(0x2a)).message(3),
         ),
-        (Request::Close { handle: h }, id().bytes(h).message(4)),
+        (
+            Request::Close { handle: h },
+            id().bytes(h.as_bytes()).message(4),
+        ),
         (
             Request::Read {
                 handle: h,
                 offset: 9,
                 len: 5,
             },
-            id().bytes(h).u64(9).u32(5).message(5),
+            id().bytes(h.as_bytes()).u64(9).u32(5).message(5),
         ),
         (
             Request::Write {
@@ -90,70 +115,101 @@ fn requests_have_the_layout_of_the_draft() {
                 offset: 9,
                 data: b"xyz",
             },
-            id().bytes(h).u64(9).bytes(b"xyz").message(6),
+            id().bytes(h.as_bytes()).u64(9).bytes(b"xyz").message(6),
         ),
-        (Request::Lstat { path: p }, id().bytes(p).message(7)),
-        (Request::Fstat { handle: h }, id().bytes(h).message(8)),
+        (
+            Request::Lstat { path: p },
+            id().bytes(p.as_bytes()).message(7),
+        ),
+        (
+            Request::Fstat { handle: h },
+            id().bytes(h.as_bytes()).message(8),
+        ),
         (
             Request::SetStat {
                 path: p,
                 attrs: &attrs,
             },
-            with_attrs(id().bytes(p)).message(9),
+            with_attrs(id().bytes(p.as_bytes())).message(9),
         ),
         (
             Request::FsetStat {
                 handle: h,
                 attrs: &attrs,
             },
-            with_attrs(id().bytes(h)).message(10),
+            with_attrs(id().bytes(h.as_bytes())).message(10),
         ),
-        (Request::OpenDir { path: p }, id().bytes(p).message(11)),
-        (Request::ReadDir { handle: h }, id().bytes(h).message(12)),
-        (Request::Remove { path: p }, id().bytes(p).message(13)),
+        (
+            Request::OpenDir { path: p },
+            id().bytes(p.as_bytes()).message(11),
+        ),
+        (
+            Request::ReadDir { handle: h },
+            id().bytes(h.as_bytes()).message(12),
+        ),
+        (
+            Request::Remove { path: p },
+            id().bytes(p.as_bytes()).message(13),
+        ),
         (
             Request::Mkdir {
                 path: p,
                 attrs: &attrs,
             },
-            with_attrs(id().bytes(p)).message(14),
+            with_attrs(id().bytes(p.as_bytes())).message(14),
         ),
-        (Request::Rmdir { path: p }, id().bytes(p).message(15)),
-        (Request::RealPath { path: p }, id().bytes(p).message(16)),
-        (Request::Stat { path: p }, id().bytes(p).message(17)),
         (
-            Request::Rename { from: p, to },
-            id().bytes(p).bytes(to).message(18),
+            Request::Rmdir { path: p },
+            id().bytes(p.as_bytes()).message(15),
         ),
-        (Request::ReadLink { path: p }, id().bytes(p).message(19)),
+        (
+            Request::RealPath { path: p },
+            id().bytes(p.as_bytes()).message(16),
+        ),
+        (
+            Request::Stat { path: p },
+            id().bytes(p.as_bytes()).message(17),
+        ),
+        (
+            Request::Rename(PathPair { from: p, to }),
+            id().bytes(p.as_bytes()).bytes(to.as_bytes()).message(18),
+        ),
+        (
+            Request::ReadLink { path: p },
+            id().bytes(p.as_bytes()).message(19),
+        ),
         (
             Request::Symlink {
-                target: p,
+                target: &target,
                 link: to,
             },
-            id().bytes(p).bytes(to).message(20),
+            id().bytes(p.as_bytes()).bytes(to.as_bytes()).message(20),
         ),
         (
-            Request::PosixRename { from: p, to },
+            Request::PosixRename(PathPair { from: p, to }),
             extended("posix-rename@openssh.com")
-                .bytes(p)
-                .bytes(to)
+                .bytes(p.as_bytes())
+                .bytes(to.as_bytes())
                 .message(200),
         ),
         (
-            Request::HardLink { from: p, to },
+            Request::HardLink(PathPair { from: p, to }),
             extended("hardlink@openssh.com")
-                .bytes(p)
-                .bytes(to)
+                .bytes(p.as_bytes())
+                .bytes(to.as_bytes())
                 .message(200),
         ),
         (
             Request::Fsync { handle: h },
-            extended("fsync@openssh.com").bytes(h).message(200),
+            extended("fsync@openssh.com")
+                .bytes(h.as_bytes())
+                .message(200),
         ),
         (
             Request::StatVfs { path: p },
-            extended("statvfs@openssh.com").bytes(p).message(200),
+            extended("statvfs@openssh.com")
+                .bytes(p.as_bytes())
+                .message(200),
         ),
         (Request::Limits, extended("limits@openssh.com").message(200)),
     ];
@@ -166,15 +222,15 @@ fn requests_have_the_layout_of_the_draft() {
 
 #[test]
 fn a_request_that_is_too_long_leaves_no_trace() {
-    let path = vec![b'a'; MAX_PACKET];
+    let path = RemotePath::new(vec![b'a'; MAX_PACKET]).unwrap();
     let mut out = b"before".to_vec();
     let error = Request::Stat { path: &path }
         .encode(1, &mut out)
         .unwrap_err();
-    assert!(matches!(error, Error::LimitExceeded(_)));
+    assert!(matches!(error, Error::LimitExceeded(Limit::RequestTooLong)));
     assert_eq!(out, b"before");
     for path in [b"".as_slice(), b"a\0b"] {
-        let error = Request::Stat { path }.encode(1, &mut out).unwrap_err();
+        let error = RemotePath::new(path).unwrap_err();
         assert!(matches!(error, Error::InvalidPath(_)));
         assert_eq!(out, b"before");
     }
@@ -190,9 +246,9 @@ fn messages() -> Vec<(Vec<u8>, Message)> {
         })
     };
     let mut attrs_body = fields().u32(5);
-    attrs_body.0.extend(full_attrs_bytes());
+    attrs_body.0.extend(full_attrs_bytes(0o100_644));
     let mut name_body = fields().u32(6).u32(2).bytes(b"one").bytes(b"long");
-    name_body.0.extend(full_attrs_bytes());
+    name_body.0.extend(full_attrs_bytes(0o100_644));
     let name_body = name_body.bytes(b"two").bytes(b"").u32(0);
     let name = |filename: &[u8], attrs| straumr_sftp::wire::Name {
         filename: filename.to_vec(),
@@ -225,7 +281,7 @@ fn messages() -> Vec<(Vec<u8>, Message)> {
             fields().u32(1).u32(4).message(101),
             reply(1, status_of(b"")),
         ),
-        (handle(2, b"hh"), reply(2, Reply::Handle(b"hh".to_vec()))),
+        (handle(2, b"hh"), reply(2, Reply::Handle(decoded(b"hh")))),
         (data(3, b"bytes"), reply(3, Reply::Data(b"bytes".to_vec()))),
         (
             attrs_body.message(105),
@@ -390,14 +446,22 @@ fn ready() -> Session {
 #[test]
 fn replies_may_come_in_any_order() {
     let mut session = ready();
-    let first = session.request(&Request::Stat { path: b"a" }).unwrap();
-    let second = session.request(&Request::OpenDir { path: b"b" }).unwrap();
+    let first = session
+        .request(&Request::Stat {
+            path: &RemotePath::new(b"a").unwrap(),
+        })
+        .unwrap();
+    let second = session
+        .request(&Request::OpenDir {
+            path: &RemotePath::new(b"b").unwrap(),
+        })
+        .unwrap();
     session.take_output();
     session.receive(&handle(1, b"h")).unwrap();
     assert_eq!(session.take_reply(first), None);
     assert_eq!(
         session.take_reply(second),
-        Some(Reply::Handle(b"h".to_vec()))
+        Some(Reply::Handle(decoded(b"h")))
     );
     assert_eq!(session.take_reply(second), None);
     session.receive(&attrs(0, 1, 2)).unwrap();
@@ -408,12 +472,17 @@ fn replies_may_come_in_any_order() {
 #[test]
 fn unfit_replies_end_the_session() {
     let read = Request::Read {
-        handle: b"h",
+        handle: &decoded(b"h"),
         offset: 0,
         len: 4,
     };
-    let open = Request::OpenDir { path: b"p" };
-    let stat = Request::Stat { path: b"p" };
+    let open = Request::OpenDir {
+        path: &RemotePath::new(b"p").unwrap(),
+    };
+    let stat = Request::Stat {
+        path: &RemotePath::new(b"p").unwrap(),
+    };
+    let close_handle = decoded(b"h");
     let cases: Vec<(Request<'_>, Vec<u8>)> = vec![
         (stat, status(1, 2)),
         (stat, status(0, 0)),
@@ -422,7 +491,12 @@ fn unfit_replies_end_the_session() {
         (read, data(0, b"")),
         (read, data(0, b"12345")),
         (read, status(0, 0)),
-        (Request::Close { handle: b"h" }, attrs(0, 1, 1)),
+        (
+            Request::Close {
+                handle: &close_handle,
+            },
+            attrs(0, 1, 1),
+        ),
         (stat, version(&[])),
         (stat, [attrs(0, 1, 1), attrs(0, 1, 1)].concat()),
     ];
@@ -439,7 +513,7 @@ fn unfit_replies_end_the_session() {
             Err(Error::Disconnected)
         ));
         assert!(matches!(
-            session.close_abandoned(b"h"),
+            session.close_abandoned(&decoded(b"h")),
             Err(Error::Disconnected)
         ));
         assert!(session.output().is_empty());
@@ -473,7 +547,11 @@ fn abandoned_handles_are_closed_whenever_they_arrive() {
     };
     // One handle is decoded but not collected, one is still on its way.
     for path in [b"a", b"b"] {
-        session.request(&Request::OpenDir { path }).unwrap();
+        session
+            .request(&Request::OpenDir {
+                path: &RemotePath::new(path).unwrap(),
+            })
+            .unwrap();
     }
     session.take_output();
     session.receive(&handle(0, b"first")).unwrap();
@@ -491,9 +569,18 @@ fn abandoned_handles_are_closed_whenever_they_arrive() {
 fn outstanding_requests_are_bounded_but_cleanup_still_fits() {
     let mut session = ready();
     for _ in 0..straumr_sftp::session::MAX_OUTSTANDING {
-        session.request(&Request::OpenDir { path: b"p" }).unwrap();
+        session
+            .request(&Request::OpenDir {
+                path: &RemotePath::new(b"p").unwrap(),
+            })
+            .unwrap();
     }
-    assert!(session.request(&Request::OpenDir { path: b"p" }).is_err());
+    assert!(matches!(
+        session.request(&Request::OpenDir {
+            path: &common::remote("p")
+        }),
+        Err(Error::LimitExceeded(Limit::Outstanding))
+    ));
     session.take_output();
     session.abandon_all().unwrap();
     for id in 0..u32::try_from(straumr_sftp::session::MAX_OUTSTANDING).expect("the cap fits a u32")
@@ -509,14 +596,22 @@ fn outstanding_requests_are_bounded_but_cleanup_still_fits() {
 #[test]
 fn output_is_kept_until_it_is_consumed() {
     let mut session = ready();
-    session.request(&Request::Stat { path: b"/a" }).unwrap();
+    session
+        .request(&Request::Stat {
+            path: &RemotePath::new(b"/a").unwrap(),
+        })
+        .unwrap();
     let whole = session.output().to_vec();
     for at in 0..whole.len() {
         assert_eq!(session.output(), &whole[at..]);
         session.consume_output(1);
     }
     assert!(session.output().is_empty());
-    session.request(&Request::Stat { path: b"/a" }).unwrap();
+    session
+        .request(&Request::Stat {
+            path: &RemotePath::new(b"/a").unwrap(),
+        })
+        .unwrap();
     session.consume_output(3);
     assert_eq!(session.take_output()[..1], whole[3..4]);
 }
@@ -532,11 +627,11 @@ proptest! {
         let start = || {
             let mut session = ready();
             for _ in 0..3 {
-                session.request(&Request::OpenDir { path: b"p" }).unwrap();
+                session.request(&Request::OpenDir { path: &RemotePath::new(b"p").unwrap() }).unwrap();
             }
-            session.request(&Request::ReadDir { handle: b"h" }).unwrap();
-            session.request(&Request::Read { handle: b"h", offset: 0, len: 9 }).unwrap();
-            session.request(&Request::Stat { path: b"p" }).unwrap();
+            session.request(&Request::ReadDir { handle: &decoded(b"h") }).unwrap();
+            session.request(&Request::Read { handle: &decoded(b"h"), offset: 0, len: 9 }).unwrap();
+            session.request(&Request::Stat { path: &RemotePath::new(b"p").unwrap() }).unwrap();
             session.take_output();
             session
         };
@@ -572,8 +667,16 @@ proptest! {
 fn a_request_cannot_be_answered_before_it_is_sent() {
     let start = || {
         let mut session = ready();
-        session.request(&Request::Stat { path: b"a" }).unwrap();
-        session.request(&Request::Stat { path: b"b" }).unwrap();
+        session
+            .request(&Request::Stat {
+                path: &RemotePath::new(b"a").unwrap(),
+            })
+            .unwrap();
+        session
+            .request(&Request::Stat {
+                path: &RemotePath::new(b"b").unwrap(),
+            })
+            .unwrap();
         session
     };
     let length = start().output().len() / 2;
@@ -623,7 +726,12 @@ fn duplicate_extensions_keep_wire_order_and_match_any_advertised_version() {
 #[test]
 fn abandoned_replies_are_checked_like_any_other() {
     let short = fields().u32(0).u64(1).message(201);
-    for request in [Request::StatVfs { path: b"p" }, Request::Limits] {
+    for request in [
+        Request::StatVfs {
+            path: &RemotePath::new(b"p").unwrap(),
+        },
+        Request::Limits,
+    ] {
         let extension = request.extension().unwrap();
         let version_data = std::str::from_utf8(extension.version).unwrap();
         let mut session = Session::new();
@@ -637,7 +745,11 @@ fn abandoned_replies_are_checked_like_any_other() {
         assert!(session.receive(&short).is_err());
     }
     let mut session = ready();
-    session.request(&Request::RealPath { path: b"p" }).unwrap();
+    session
+        .request(&Request::RealPath {
+            path: &RemotePath::new(b"p").unwrap(),
+        })
+        .unwrap();
     session.take_output();
     assert!(session.receive(&names(0, &[b"a", b"b"])).is_err());
 }
@@ -647,10 +759,94 @@ fn uncollected_replies_count_as_outstanding() {
     let mut session = ready();
     for id in 0..u32::try_from(straumr_sftp::session::MAX_OUTSTANDING).expect("the cap fits a u32")
     {
-        session.request(&Request::Stat { path: b"p" }).unwrap();
+        session
+            .request(&Request::Stat {
+                path: &RemotePath::new(b"p").unwrap(),
+            })
+            .unwrap();
         session.take_output();
         session.receive(&attrs(id, 1, 1)).unwrap();
     }
     assert_eq!(session.outstanding(), 0);
-    assert!(session.request(&Request::Stat { path: b"p" }).is_err());
+    assert!(
+        session
+            .request(&Request::Stat {
+                path: &RemotePath::new(b"p").unwrap()
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn open_options_supply_the_required_access_and_creation_bits() {
+    let path = common::remote("f");
+    let attrs = Attrs::with_permissions(Mode::new(0o047755));
+    assert_eq!(attrs.permissions.unwrap().bits(), 0o7755);
+    for (options, flags) in [
+        (OpenOptions::read(), 0x01),
+        (OpenOptions::write(), 0x02),
+        (OpenOptions::read_write(), 0x03),
+        (OpenOptions::read().append(), 0x07),
+        (OpenOptions::write().create(), 0x0a),
+        (OpenOptions::write().truncate(), 0x1a),
+        (OpenOptions::read().create_new(), 0x2b),
+        (OpenOptions::write().truncate().create_new(), 0x2a),
+        (OpenOptions::write().create_new().truncate(), 0x2a),
+    ] {
+        let mut packet = Vec::new();
+        Request::Open {
+            path: &path,
+            options,
+            attrs: &attrs,
+        }
+        .encode(9, &mut packet)
+        .unwrap();
+        assert_eq!(
+            packet,
+            fields()
+                .u32(9)
+                .bytes(b"f")
+                .u32(flags)
+                .u32(4)
+                .u32(0o7755)
+                .message(3)
+        );
+    }
+}
+
+#[test]
+fn the_longest_handle_fits_an_abandoned_close() {
+    let mut session = ready();
+    let bytes = [0xff; 256];
+    let handle = decoded(&bytes);
+    session.close_abandoned(&handle).unwrap();
+    assert_eq!(
+        session.take_output(),
+        fields().u32(0).bytes(&bytes).message(4)
+    );
+}
+
+#[test]
+fn paths_keep_exact_bytes_and_share_the_same_component_rules() {
+    let path = common::remote("//root///a/./b/");
+    assert_eq!(
+        path.ancestors().collect::<Vec<_>>(),
+        [
+            "//root///a/./b/",
+            "//root///a/.",
+            "//root///a",
+            "//root",
+            "//"
+        ]
+        .map(common::remote)
+    );
+    for path in ["/", "a/", "../.", "a/.."] {
+        assert_eq!(common::remote(path).file_name(), None);
+    }
+    assert_eq!(common::remote("file").parent(), None);
+    let path = RemotePath::new(b"dir/\xff\n").unwrap();
+    assert_eq!(path.file_name(), Some(&b"\xff\n"[..]));
+    assert!(!path.to_string().contains(char::is_control));
+    let target = SymlinkTarget::new(b"../broken/\xff").unwrap();
+    assert_eq!(target.as_bytes(), b"../broken/\xff");
 }

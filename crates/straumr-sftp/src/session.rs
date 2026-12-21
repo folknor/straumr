@@ -10,17 +10,20 @@ use crate::limits::CLOSE_RESERVE;
 
 use std::collections::HashMap;
 
-use crate::error::{Capability, Error, Result};
+use crate::error::{Capability, Error, Limit, Op, Result};
 use crate::wire::{
-    self, Decoder, Extension, Extensions, Limits, Message, Reply, Request, StatVfs, StatusCode,
-    protocol,
+    self, Decoder, Extension, Extensions, Handle, Limits, Message, Reply, Request, StatVfs,
+    StatusCode, protocol,
 };
 
 pub use crate::limits::MAX_OUTSTANDING;
 
 /// Names one request of one [`Session`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RequestId(u32);
+pub struct RequestId {
+    number: u32,
+    pub(crate) operation: Op,
+}
 
 /// The reply a request may get, besides a status that reports a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,21 +160,18 @@ impl Session {
             self.require_extension(extension)?;
         }
         if self.pending.len() + self.replies.len() >= MAX_OUTSTANDING {
-            return Err(Error::LimitExceeded("too many outstanding requests"));
+            return Err(Error::LimitExceeded(Limit::Outstanding));
         }
         self.queue(request, false)
     }
 
     /// Queue the close of a handle whose owner is gone.
-    pub fn close_abandoned(&mut self, handle: &[u8]) -> Result<()> {
+    pub fn close_abandoned(&mut self, handle: &Handle) -> Result<()> {
         if self.ended {
             return Err(Error::Disconnected);
         }
-        if handle.len() > wire::MAX_HANDLE {
-            return Err(Error::LimitExceeded("the handle to close is too long"));
-        }
         if self.pending.len() >= MAX_OUTSTANDING + CLOSE_RESERVE {
-            return Err(Error::LimitExceeded("too many handles to clean up"));
+            return Err(Error::LimitExceeded(Limit::Cleanup));
         }
         self.queue(&Request::Close { handle }, true).map(drop)
     }
@@ -202,7 +202,10 @@ impl Session {
             end,
         };
         self.pending.insert(id, pending);
-        Ok(RequestId(id))
+        Ok(RequestId {
+            number: id,
+            operation: request.operation(),
+        })
     }
 
     /// Ids wrap around on a long connection, so skip any still in use.
@@ -313,7 +316,7 @@ impl Session {
 
     /// The reply to `id`, once it has arrived. It is handed out once.
     pub fn take_reply(&mut self, id: RequestId) -> Option<Reply> {
-        self.replies.remove(&id.0)
+        self.replies.remove(&id.number)
     }
 
     /// Give up on every request made so far.

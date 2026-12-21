@@ -36,100 +36,97 @@ macro_rules! shared_methods {
         }
 
         /// Attributes of a file, following symbolic links.
-        pub $($async)? fn stat(&mut self, path: impl AsRef<[u8]>) -> $crate::Result<$crate::Attrs> {
-            $run!(self.client.stat(path.as_ref()))
+        pub $($async)? fn stat(&mut self, path: impl std::borrow::Borrow<$crate::RemotePath>) -> $crate::Result<$crate::Attrs> {
+            $run!(self.client.stat(path.borrow()))
         }
 
         /// Attributes of a file, or of the symbolic link itself.
-        pub $($async)? fn lstat(&mut self, path: impl AsRef<[u8]>) -> $crate::Result<$crate::Attrs> {
-            $run!(self.client.lstat(path.as_ref()))
+        pub $($async)? fn lstat(&mut self, path: impl std::borrow::Borrow<$crate::RemotePath>) -> $crate::Result<$crate::Attrs> {
+            $run!(self.client.lstat(path.borrow()))
         }
 
         /// Whether a file exists. A link that leads nowhere does not.
-        pub $($async)? fn exists(&mut self, path: impl AsRef<[u8]>) -> $crate::Result<bool> {
-            $run!(self.client.exists(path.as_ref()))
+        pub $($async)? fn exists(&mut self, path: impl std::borrow::Borrow<$crate::RemotePath>) -> $crate::Result<bool> {
+            $run!(self.client.exists(path.borrow()))
         }
 
         /// The absolute form of a path. `.` gives the starting directory.
-        pub $($async)? fn real_path(&mut self, path: impl AsRef<[u8]>) -> $crate::Result<Vec<u8>> {
-            $run!(self.client.real_path(path.as_ref()))
+        pub $($async)? fn real_path(&mut self, path: impl std::borrow::Borrow<$crate::RemotePath>) -> $crate::Result<$crate::RemotePath> {
+            $run!(self.client.real_path(path.borrow()))
         }
 
         /// Where a symbolic link points. The server chooses the answer.
-        pub $($async)? fn read_link(&mut self, path: impl AsRef<[u8]>) -> $crate::Result<Vec<u8>> {
-            $run!(self.client.read_link(path.as_ref()))
+        pub $($async)? fn read_link(&mut self, path: impl std::borrow::Borrow<$crate::RemotePath>) -> $crate::Result<$crate::SymlinkTarget> {
+            $run!(self.client.read_link(path.borrow()))
         }
 
         /// Set the attributes that `attrs` holds: size, owner, permissions or
         /// times.
         pub $($async)? fn set_attrs(
             &mut self,
-            path: impl AsRef<[u8]>,
+            path: impl std::borrow::Borrow<$crate::RemotePath>,
             attrs: &$crate::Attrs,
         ) -> $crate::Result<()> {
-            $run!(self.client.set_attrs(path.as_ref(), attrs))
+            $run!(self.client.set_attrs(path.borrow(), attrs))
         }
 
         /// Set the permission bits.
         pub $($async)? fn set_permissions(
             &mut self,
-            path: impl AsRef<[u8]>,
-            mode: u32,
+            path: impl std::borrow::Borrow<$crate::RemotePath>,
+            mode: $crate::Mode,
         ) -> $crate::Result<()> {
             let attrs = $crate::Attrs::with_permissions(mode);
-            $run!(self.client.set_attrs(path.as_ref(), &attrs))
+            $run!(self.client.set_attrs(path.borrow(), &attrs))
         }
 
         /// Remove a file.
-        pub $($async)? fn remove_file(&mut self, path: impl AsRef<[u8]>) -> $crate::Result<()> {
-            $run!(self.client.remove_file(path.as_ref()))
+        pub $($async)? fn remove_file(&mut self, path: impl std::borrow::Borrow<$crate::RemotePath>) -> $crate::Result<()> {
+            $run!(self.client.remove_file(path.borrow()))
         }
 
         /// Remove an empty directory.
-        pub $($async)? fn remove_dir(&mut self, path: impl AsRef<[u8]>) -> $crate::Result<()> {
-            $run!(self.client.remove_dir(path.as_ref()))
+        pub $($async)? fn remove_dir(&mut self, path: impl std::borrow::Borrow<$crate::RemotePath>) -> $crate::Result<()> {
+            $run!(self.client.remove_dir(path.borrow()))
         }
 
         /// Make a directory. The server's umask applies to `mode`.
         pub $($async)? fn create_dir(
             &mut self,
-            path: impl AsRef<[u8]>,
-            mode: Option<u32>,
+            path: impl std::borrow::Borrow<$crate::RemotePath>,
+            mode: Option<$crate::Mode>,
         ) -> $crate::Result<()> {
-            $run!(self.client.create_dir(path.as_ref(), mode))
+            $run!(self.client.create_dir(path.borrow(), mode))
         }
 
         /// Make a directory and those above it, as far as they are missing.
-        pub $($async)? fn create_dir_all(&mut self, path: impl AsRef<[u8]>) -> $crate::Result<()> {
-            $run!(self.client.create_dir_all(path.as_ref()))
+        pub $($async)? fn create_dir_all(&mut self, path: impl std::borrow::Borrow<$crate::RemotePath>) -> $crate::Result<()> {
+            $run!(self.client.create_dir_all(path.borrow()))
         }
 
         /// Rename a file. The protocol says this fails if `to` exists, and
         /// OpenSSH does that. Other servers may replace it.
         pub $($async)? fn rename(
             &mut self,
-            from: impl AsRef<[u8]>,
-            to: impl AsRef<[u8]>,
+            paths: $crate::PathPair<'_>,
         ) -> $crate::Result<()> {
-            $run!(self.client.rename(from.as_ref(), to.as_ref()))
+            $run!(self.client.rename(paths))
         }
 
         /// Rename a file and replace `to` in one step, as rename(2) does.
         pub $($async)? fn posix_rename(
             &mut self,
-            from: impl AsRef<[u8]>,
-            to: impl AsRef<[u8]>,
+            paths: $crate::PathPair<'_>,
         ) -> $crate::Result<()> {
-            $run!(self.client.posix_rename(from.as_ref(), to.as_ref()))
+            $run!(self.client.posix_rename(paths))
         }
 
         /// Make `to` a second name of the file `from`.
         pub $($async)? fn hard_link(
             &mut self,
-            from: impl AsRef<[u8]>,
-            to: impl AsRef<[u8]>,
+            paths: $crate::PathPair<'_>,
         ) -> $crate::Result<()> {
-            $run!(self.client.hard_link(from.as_ref(), to.as_ref()))
+            $run!(self.client.hard_link(paths))
         }
 
         /// Make a symbolic link at `link` that points to `target`. The order
@@ -137,34 +134,34 @@ macro_rules! shared_methods {
         /// instead takes the two the other way round.
         pub $($async)? fn symlink(
             &mut self,
-            target: impl AsRef<[u8]>,
-            link: impl AsRef<[u8]>,
+            target: &$crate::SymlinkTarget,
+            link: &$crate::RemotePath,
         ) -> $crate::Result<()> {
-            $run!(self.client.symlink(target.as_ref(), link.as_ref()))
+            $run!(self.client.symlink(target, link))
         }
 
         /// The state of the file system that holds `path`.
-        pub $($async)? fn stat_vfs(&mut self, path: impl AsRef<[u8]>) -> $crate::Result<$crate::StatVfs> {
-            $run!(self.client.stat_vfs(path.as_ref()))
+        pub $($async)? fn stat_vfs(&mut self, path: impl std::borrow::Borrow<$crate::RemotePath>) -> $crate::Result<$crate::StatVfs> {
+            $run!(self.client.stat_vfs(path.borrow()))
         }
 
         /// List a directory, in the server's order and without `.` and `..`.
         pub $($async)? fn read_dir(
             &mut self,
-            path: impl AsRef<[u8]>,
+            path: impl std::borrow::Borrow<$crate::RemotePath>,
         ) -> $crate::Result<Vec<$crate::DirEntry>> {
-            $run!(self.client.read_dir(path.as_ref()))
+            $run!(self.client.read_dir(path.borrow()))
         }
 
-        /// Open a file. `flags` are those in [`wire::open`]($crate::wire::open).
+        /// Open a file with the requested access and creation policy.
         /// `attrs` apply to a file this creates.
         pub $($async)? fn open(
             &mut self,
-            path: impl AsRef<[u8]>,
-            flags: u32,
+            path: impl std::borrow::Borrow<$crate::RemotePath>,
+            options: $crate::OpenOptions,
             attrs: &$crate::Attrs,
         ) -> $crate::Result<$crate::RemoteFile> {
-            $run!(self.client.open(path.as_ref(), flags, attrs))
+            $run!(self.client.open(path.borrow(), options, attrs))
         }
 
         /// Attributes of an open file.
@@ -218,7 +215,7 @@ macro_rules! shared_methods {
         /// On an error the sink has received part of the file.
         pub $($async)? fn download(
             &mut self,
-            path: impl AsRef<[u8]>,
+            path: impl std::borrow::Borrow<$crate::RemotePath>,
             sink: impl $($write)+,
         ) -> Result<u64> {
             let mut checkpoint = DownloadCheckpoint::default();
@@ -231,18 +228,18 @@ macro_rules! shared_methods {
         /// including what came before the resume.
         pub $($async)? fn download_with(
             &mut self,
-            path: impl AsRef<[u8]>,
+            path: impl std::borrow::Borrow<$crate::RemotePath>,
             sink: impl $($write)+,
             options: &DownloadOptions,
             checkpoint: &mut DownloadCheckpoint,
         ) -> Result<u64> {
             let mut sink = $adapter(sink);
             $run!(self.client
-                .download(path.as_ref(), &mut sink, options, checkpoint))
+                .download(path.borrow(), &mut sink, options, checkpoint))
         }
 
         /// Read a whole remote file of at most `max_size` bytes.
-        pub $($async)? fn read(&mut self, path: impl AsRef<[u8]>, max_size: u64) -> Result<Vec<u8>> {
+        pub $($async)? fn read(&mut self, path: impl std::borrow::Borrow<$crate::RemotePath>, max_size: u64) -> Result<Vec<u8>> {
             let mut data = Vec::new();
             let options = DownloadOptions {
                 max_size: Some(max_size),
@@ -258,7 +255,7 @@ macro_rules! shared_methods {
         /// [`Sftp::upload_atomic`].
         pub $($async)? fn upload(
             &mut self,
-            path: impl AsRef<[u8]>,
+            path: impl std::borrow::Borrow<$crate::RemotePath>,
             source: impl $($read)+,
         ) -> Result<u64> {
             let mut checkpoint = UploadCheckpoint::default();
@@ -272,14 +269,14 @@ macro_rules! shared_methods {
         /// what came before the resume.
         pub $($async)? fn upload_with(
             &mut self,
-            path: impl AsRef<[u8]>,
+            path: impl std::borrow::Borrow<$crate::RemotePath>,
             source: impl $($read)+,
             options: &UploadOptions,
             checkpoint: &mut UploadCheckpoint,
         ) -> Result<u64> {
             let mut source = $adapter(source);
             $run!(self.client
-                .upload(path.as_ref(), &mut source, options, checkpoint))
+                .upload(path.borrow(), &mut source, options, checkpoint))
         }
 
         /// Upload to a temporary name in the same directory and then rename it to
@@ -298,13 +295,13 @@ macro_rules! shared_methods {
         /// error is [`Error::CommitUnknown`].
         pub $($async)? fn upload_atomic(
             &mut self,
-            path: impl AsRef<[u8]>,
+            path: impl std::borrow::Borrow<$crate::RemotePath>,
             source: impl $($read)+,
             options: &UploadOptions,
         ) -> Result<u64> {
             let mut source = $adapter(source);
             $run!(self.client
-                .upload_atomic(path.as_ref(), &mut source, options))
+                .upload_atomic(path.borrow(), &mut source, options))
         }
 
         /// Wait until the server has answered everything, then close the

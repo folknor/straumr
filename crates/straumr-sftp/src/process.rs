@@ -4,7 +4,7 @@ use std::io;
 use std::process::ExitStatus;
 use std::time::Duration;
 
-use crate::error::{Failure, PipeFailure, sanitize};
+use crate::error::{Failure, PipeFailure, PipeOp, sanitize};
 
 /// Process outcome and bounded stderr collected independently by the driver.
 #[derive(Debug, Default)]
@@ -28,7 +28,7 @@ impl ProcessFailure {
                 stderr: true,
                 kind: error.kind(),
             });
-            self.read_error = Some(PipeFailure::new("reading process stderr", &error));
+            self.read_error = Some(PipeFailure::new(PipeOp::ReadStderr, &error));
             0
         });
         self.push(&buf[..count]);
@@ -56,7 +56,7 @@ impl ProcessFailure {
             Ok(Some(exit)) => self.exit = Some(exit),
             Ok(None) => {}
             Err(error) => {
-                self.wait_error = Some(PipeFailure::new("waiting for the SFTP process", &error));
+                self.wait_error = Some(PipeFailure::new(PipeOp::Wait, &error));
             }
         }
     }
@@ -75,7 +75,13 @@ impl ProcessFailure {
             text = text.split_once('\n').map_or("", |(_, rest)| rest);
         }
         Failure {
-            exit: self.exit.map(|exit| exit.to_string()),
+            exit_code: self.exit.and_then(|exit| exit.code()),
+            #[cfg(unix)]
+            signal: self
+                .exit
+                .and_then(|exit| std::os::unix::process::ExitStatusExt::signal(&exit)),
+            #[cfg(not(unix))]
+            signal: None,
             message: text.to_owned(),
             io: self.read_error.or(self.wait_error),
             cleanup: None,
@@ -108,18 +114,18 @@ pub(crate) fn stop<C>(
     let mut failure = match try_wait(child) {
         Ok(Some(_)) => return (false, None),
         Ok(None) => None,
-        Err(error) => Some(PipeFailure::new("reaping the SFTP process", &error)),
+        Err(error) => Some(PipeFailure::new(PipeOp::Reap, &error)),
     };
     straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopRequested);
     if let Err(error) = kill(child) {
-        failure.get_or_insert(PipeFailure::new("killing the SFTP process", &error));
+        failure.get_or_insert(PipeFailure::new(PipeOp::Kill, &error));
         report_stop_failure(&error);
     }
     match try_wait(child) {
         Ok(Some(_)) => (false, failure),
         Ok(None) => (true, failure),
         Err(error) => {
-            failure.get_or_insert(PipeFailure::new("reaping the SFTP process", &error));
+            failure.get_or_insert(PipeFailure::new(PipeOp::Reap, &error));
             (true, failure)
         }
     }
@@ -156,6 +162,6 @@ mod tests {
             |()| Err(io::ErrorKind::PermissionDenied.into()),
         );
         assert!(reap);
-        assert_eq!(failure.unwrap().operation, "killing the SFTP process");
+        assert_eq!(failure.unwrap().operation, PipeOp::Kill);
     }
 }

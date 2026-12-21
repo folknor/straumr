@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use crate::api::shared_methods;
 use crate::client::Client;
-use crate::error::{Error, Failure, PipeFailure, Result};
+use crate::error::{Error, Failure, PipeFailure, PipeOp, Result};
 use crate::local_resume::LocalResume;
 use crate::process::ProcessFailure;
 use crate::session::Session;
@@ -95,7 +95,7 @@ impl Shared {
             let mut failure = None;
             let count = retry(|| from.read(&mut buf))
                 .unwrap_or_else(|error| {
-                    failure = Some(PipeFailure::new("reading SFTP output", &error));
+                    failure = Some(PipeFailure::new(PipeOp::ReadOutput, &error));
                     straumr_diagnostics::report!(straumr_diagnostics::Event::SftpReadFailed {
                         stderr: false,
                         kind: error.kind(),
@@ -157,7 +157,7 @@ impl Shared {
                     Err(error) => {
                         self.lock()
                             .failure
-                            .get_or_insert(PipeFailure::new("writing SFTP input", &error));
+                            .get_or_insert(PipeFailure::new(PipeOp::WriteInput, &error));
                         failed = true;
                     }
                     Ok(_) => failed = true,
@@ -166,7 +166,7 @@ impl Shared {
             if !failed && let Err(error) = retry(|| to.flush()) {
                 self.lock()
                     .failure
-                    .get_or_insert(PipeFailure::new("flushing SFTP input", &error));
+                    .get_or_insert(PipeFailure::new(PipeOp::FlushInput, &error));
                 failed = true;
             }
             if failed {
@@ -309,7 +309,7 @@ impl Pipes {
                         drop(process.host_key_log.take());
                     })
             {
-                failure.get_or_insert(PipeFailure::new("starting the SFTP reaper", &error));
+                failure.get_or_insert(PipeFailure::new(PipeOp::StartReaper, &error));
             }
         }
         failure
@@ -504,22 +504,22 @@ impl Sftp {
 
     /// Connect with `ssh`.
     pub fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
-        let deadline = options.validate((options.clock)())?;
+        let deadline = options.startup_deadline((options.clock)())?;
         let (command, startup) = config.command(options.connect_timeout)?.for_driver();
         Self::from_process(command, options, deadline, Some(&startup))
     }
 
     /// Connect using settings resolved by [`SshConfig::validate`].
     pub fn connect_validated(config: &ValidatedSshConfig, options: SessionOptions) -> Result<Self> {
-        let deadline = options.validate((options.clock)())?;
-        let (command, startup) = config.command(options.connect_timeout)?.for_driver();
+        let deadline = options.startup_deadline((options.clock)())?;
+        let (command, startup) = config.command(options.connect_timeout).for_driver();
         Self::from_process(command, options, deadline, Some(&startup))
     }
 
     /// Run `command` and speak SFTP over its standard input and output, as
     /// with a local `sftp-server`.
     pub fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
-        let deadline = options.validate((options.clock)())?;
+        let deadline = options.startup_deadline((options.clock)())?;
         Self::from_process(command, options, deadline, None)
     }
 
@@ -602,7 +602,7 @@ impl Sftp {
         interrupt: Option<Interrupt>,
         options: SessionOptions,
     ) -> Result<Self> {
-        let deadline = options.validate((options.clock)())?;
+        let deadline = options.startup_deadline((options.clock)())?;
         Self::start(
             Pipes::new(read, write, None, interrupt)?,
             options,
@@ -631,7 +631,7 @@ impl Sftp {
     /// the checks. The data is not synced to disk.
     pub fn download_file(
         &mut self,
-        path: impl AsRef<[u8]>,
+        path: impl std::borrow::Borrow<crate::RemotePath>,
         local: impl AsRef<Path>,
         options: &DownloadOptions,
         checkpoint: &mut DownloadCheckpoint,
@@ -649,7 +649,7 @@ impl Sftp {
     pub fn upload_file(
         &mut self,
         local: impl AsRef<Path>,
-        path: impl AsRef<[u8]>,
+        path: impl std::borrow::Borrow<crate::RemotePath>,
         options: &UploadOptions,
         checkpoint: &mut UploadCheckpoint,
     ) -> Result<u64> {

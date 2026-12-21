@@ -35,9 +35,8 @@ pub(crate) fn validate_timeout(timeout: Duration) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn deadline(start: Instant, timeout: Duration) -> Result<Instant> {
-    validate_timeout(timeout)?;
-    checked_deadline(start, timeout)
+pub(crate) fn deadline(start: Instant, timeout: crate::SessionTimeout) -> Result<Instant> {
+    checked_deadline(start, timeout.get())
         .ok_or_else(|| Error::InvalidConfig("the deadline cannot be represented".into()))
 }
 
