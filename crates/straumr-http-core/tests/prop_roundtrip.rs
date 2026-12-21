@@ -697,6 +697,10 @@ proptest! {
         prop_assert_eq!(finals(&reported), finals(&skipped));
         prop_assert_eq!(body_of(&skipped), b"final".to_vec());
     }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2048))]
 
     /// FR-36: `DateCache` gives what direct formatting gives, for any
     /// sequence of seconds across the whole IMF-fixdate range.

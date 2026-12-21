@@ -148,6 +148,16 @@ const ACCEPT: &[Accept] = &[
         keep_alive: true,
     },
     Accept {
+        name: "request transfer coding name is case-insensitive",
+        input: b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: Chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n",
+        method: "POST",
+        target: "/",
+        version: Version::Http11,
+        framing: BodyFraming::Chunked,
+        body: b"x",
+        keep_alive: true,
+    },
+    Accept {
         name: "request transfer coding name is case-insensitive, with surrounding OWS",
         input: b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \t Chunked \r\n\r\n1\r\nx\r\n0\r\n\r\n",
         method: "POST",
