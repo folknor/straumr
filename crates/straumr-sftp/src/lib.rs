@@ -3,37 +3,32 @@
 #![warn(missing_docs)]
 
 mod api;
-mod blocking;
 mod client;
+mod driver;
 mod error;
 mod limits;
-mod local_resume;
-mod path;
+mod local;
+pub mod model;
 mod process;
 pub mod session;
 mod ssh;
 #[cfg(feature = "tokio")]
-pub mod tokio;
+pub use driver::tokio;
+pub mod proto;
 mod transport;
 mod types;
-// The sans-IO Session accepts wire requests and yields wire replies, so
-// custom transports need these types alongside the high-level client.
 #[cfg(windows)]
 mod windows_pipe;
-pub mod wire;
 
-pub use blocking::Sftp;
+pub use driver::blocking::Sftp;
 pub use error::{Change, Error, Failure, Limit, Op, PipeFailure, PipeOp, Result, Timeout};
-pub use path::{PathPair, RemotePath, SymlinkTarget};
+pub use model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, Owner, StatVfs, Times};
+pub use model::{PathPair, RemoteName, RemotePath, SymlinkTarget};
+pub use proto::{Extension, ExtensionRecord, Extensions};
 pub use ssh::{
     Auth, HostKeyPolicy, Secret, SshCommand, SshConfig, SshConfigFile, ValidatedSshConfig,
 };
 pub use types::{
     DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Leftover, Length,
-    Publication, RemoteFile, RemoteName, SessionOptions, SessionTimeout, UploadCheckpoint,
-    UploadOptions,
-};
-pub use wire::{
-    Attrs, Extension, ExtensionRecord, Extensions, FileType, Limits, Mode, OpenOptions, Owner,
-    StatVfs, Times,
+    Publication, RemoteFile, SessionOptions, SessionTimeout, UploadCheckpoint, UploadOptions,
 };

@@ -417,7 +417,7 @@ fn unusable_settings_fail_before_anything_runs() {
 fn text_after_the_server_has_spoken_is_not_about_the_login() {
     let world = World::new();
     // Says VERSION with the limits extension, then poses as ssh.
-    let limits = straumr_sftp::wire::Extension::LIMITS.name;
+    let limits = straumr_sftp::proto::Extension::LIMITS.name;
     fs::write(world.dir.path("version"), common::version(&[(limits, "1")])).unwrap();
     let body = format!(
         "cat '{}'\necho 'Host key verification failed.' >&2\nexit 255",

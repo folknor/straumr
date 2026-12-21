@@ -28,7 +28,10 @@ fn exchange() -> Result<()> {
 ```
 
 The feature `tokio` adds `straumr_sftp::tokio::Sftp` with the same methods as
-async functions. `session::Session` is the protocol alone, for other drivers.
+async functions. Other drivers can use the sans-IO `session::Session`.
+Build a typed request with `session::calls`, queue it with
+`Session::request`, and pass its ticket to `Session::take_reply` after
+feeding the server's bytes into the session.
 
 ## Remote files
 

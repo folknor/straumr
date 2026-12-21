@@ -7,12 +7,12 @@
 macro_rules! shared_methods {
     ($run:ident, $adapter:ident, [$($read:tt)+], [$($write:tt)+] $(, $async:tt)?) => {
         /// The extensions the server listed, as name and data.
-        pub fn extensions(&self) -> &$crate::wire::Extensions {
+        pub fn extensions(&self) -> &$crate::proto::Extensions {
             self.client.extensions()
         }
 
         /// The server's limits, if it states any.
-        pub fn limits(&self) -> $crate::wire::Limits {
+        pub fn limits(&self) -> $crate::Limits {
             self.client.limits()
         }
 

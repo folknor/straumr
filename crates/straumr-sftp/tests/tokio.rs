@@ -3,7 +3,7 @@
 
 mod common;
 
-use straumr_sftp::wire::StatusCode;
+use straumr_sftp::proto::StatusCode;
 
 use std::fs;
 use std::future::Future;
@@ -18,8 +18,8 @@ use common::{
     Scratch, Seen, attrs, handle, pattern, quick, read_request, sftp_server, status, version,
 };
 use straumr_sftp::Attrs;
+use straumr_sftp::proto::kinds::{CLOSE, EXTENDED, FSTAT, OPEN, STAT, WRITE};
 use straumr_sftp::tokio::Sftp;
-use straumr_sftp::wire::kind::{CLOSE, EXTENDED, FSTAT, OPEN, STAT, WRITE};
 use straumr_sftp::{
     DownloadCheckpoint, DownloadOptions, Error, Leftover, Publication, SessionOptions, SshConfig,
     UploadCheckpoint, UploadOptions,
@@ -436,7 +436,7 @@ fn chunks_are_sent_while_the_source_waits() {
                         let body = common::fields().u32(r.id).u32(0);
                         body.bytes(&[b'.'; 10_000])
                             .bytes(b"")
-                            .message(straumr_sftp::wire::kind::STATUS)
+                            .message(straumr_sftp::proto::kinds::STATUS)
                     }
                 })
             }

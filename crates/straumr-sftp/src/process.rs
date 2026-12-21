@@ -1,6 +1,6 @@
 //! Shared process failure and stderr collection.
 
-use std::io;
+use std::io::{self, Read};
 use std::process::ExitStatus;
 use std::time::Duration;
 
@@ -139,6 +139,99 @@ pub(crate) fn report_stop_failure(error: &io::Error) {
 pub(crate) const STDERR_TAIL: usize = 16 * 1024;
 const REAP_BACKOFF_INITIAL: Duration = Duration::from_millis(1);
 const REAP_BACKOFF_MAX: Duration = Duration::from_millis(50);
+
+pub(crate) fn pipe_stdio(command: &mut std::process::Command) {
+    command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+}
+
+pub(crate) fn prepare_process(
+    command: &mut std::process::Command,
+) -> impl Fn(std::io::Error) -> crate::Error + use<> {
+    pipe_stdio(command);
+    let program = command.get_program().to_owned();
+    move |source| crate::Error::Spawn {
+        program: program.clone(),
+        source,
+    }
+}
+
+pub(crate) struct HostKeyLog(std::path::PathBuf);
+
+impl HostKeyLog {
+    pub(crate) fn path(&self) -> std::path::PathBuf {
+        self.0.join("ssh.log")
+    }
+
+    pub(crate) fn new() -> Option<Self> {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce)
+            .inspect_err(|_| {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
+            })
+            .ok()?;
+        let dir =
+            std::env::temp_dir().join(format!("straumr-ssh-{:032x}", u128::from_ne_bytes(nonce)));
+        #[cfg_attr(not(unix), expect(unused_mut, reason = "only Unix sets a mode"))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir).ok()?;
+        let log = Self(dir);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(log.0.join("ssh.log")).ok()?;
+        Some(log)
+    }
+
+    pub(crate) fn finish(&self) -> String {
+        let mut bytes = Vec::new();
+        if let Ok(file) = std::fs::File::open(self.0.join("ssh.log")) {
+            drop(file.take(STDERR_TAIL as u64).read_to_end(&mut bytes));
+        }
+        // Unix unlinks an open log immediately. On platforms where the
+        // child still holds it open, the process retains the cleanup guard.
+        self.remove();
+        let text = String::from_utf8_lossy(&bytes);
+        if text.lines().any(|line| {
+            line.split_once(":check_host_key():")
+                .is_some_and(|(file, message)| {
+                    file.ends_with("sshconnect.c")
+                        && message.contains("): Warning: Permanently added '")
+                        && message.ends_with("to the list of known hosts.")
+                })
+        }) {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::SftpHostKeyAccepted);
+        }
+        let mut tail = ProcessFailure::default();
+        tail.push(&bytes);
+        tail.failure().message
+    }
+
+    fn remove(&self) {
+        drop(std::fs::remove_file(self.0.join("ssh.log")));
+        drop(std::fs::remove_dir(&self.0));
+    }
+}
+
+impl Drop for HostKeyLog {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+// OpenSSH sshconnect.c emits host-key refusal and sshconnect2.c reports
+// exhausted authentication methods. These strings are diagnostic categories.
 
 #[cfg(test)]
 mod tests {

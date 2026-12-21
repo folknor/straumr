@@ -7,7 +7,7 @@ use std::{
     cell::Cell,
 };
 
-use straumr_sftp::wire::{Decoder, Message, Reply};
+use straumr_sftp::proto::{Decoder, Message, Reply};
 
 struct Counting;
 
@@ -64,7 +64,7 @@ fn allocations(f: impl FnOnce()) -> usize {
 
 /// A `DATA` reply to request `id`, with its length prefix.
 fn data_packet(id: u32, payload: &[u8]) -> Vec<u8> {
-    let mut body = vec![straumr_sftp::wire::kind::DATA];
+    let mut body = vec![straumr_sftp::proto::kinds::DATA];
     body.extend_from_slice(&id.to_be_bytes());
     body.extend_from_slice(&(u32::try_from(payload.len()).unwrap()).to_be_bytes());
     body.extend_from_slice(payload);

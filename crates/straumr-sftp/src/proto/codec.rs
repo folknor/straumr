@@ -5,97 +5,14 @@
 //! see `NOTICE`. Validation here is strict: a message must be exactly as long
 //! as its fields, because bytes left over mean the two sides disagree.
 
-use std::time::{Duration, SystemTime};
+use super::kinds::{self as kind, *};
+use super::{Extension, ExtensionRecord, Extensions, Status, StatusCode};
+use crate::model::{Attrs, FileType, Handle, Limits, Mode, OpenOptions, Owner, StatVfs, Times};
 
 pub use crate::error::Capability;
-use crate::error::{Error, Result, sanitize_line};
-
-/// The protocol version this crate speaks.
-pub const VERSION: u32 = 3;
+use crate::error::{Error, Result, protocol, sanitize_line};
 
 use crate::{Limit, Op, PathPair, RemotePath, SymlinkTarget};
-
-#[doc(hidden)]
-pub mod kind {
-    pub const INIT: u8 = 1;
-    pub const VERSION: u8 = 2;
-    pub const OPEN: u8 = 3;
-    pub const CLOSE: u8 = 4;
-    pub const READ: u8 = 5;
-    pub const WRITE: u8 = 6;
-    pub const LSTAT: u8 = 7;
-    pub const FSTAT: u8 = 8;
-    pub const SETSTAT: u8 = 9;
-    pub const FSETSTAT: u8 = 10;
-    pub const OPENDIR: u8 = 11;
-    pub const READDIR: u8 = 12;
-    pub const REMOVE: u8 = 13;
-    pub const MKDIR: u8 = 14;
-    pub const RMDIR: u8 = 15;
-    pub const REALPATH: u8 = 16;
-    pub const STAT: u8 = 17;
-    pub const RENAME: u8 = 18;
-    pub const READLINK: u8 = 19;
-    pub const SYMLINK: u8 = 20;
-    pub const STATUS: u8 = 101;
-    pub const HANDLE: u8 = 102;
-    pub const DATA: u8 = 103;
-    pub const NAME: u8 = 104;
-    pub const ATTRS: u8 = 105;
-    pub const EXTENDED: u8 = 200;
-    pub const EXTENDED_REPLY: u8 = 201;
-}
-
-/// Access and creation flags for [`Request::Open`]. Every option starts
-/// with read or write access. Creation and append enable writing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[must_use]
-pub struct OpenOptions(u32);
-
-impl OpenOptions {
-    const TRUNCATE: u32 = 0x10;
-    const EXCLUSIVE: u32 = 0x20;
-
-    /// Read an existing file.
-    pub const fn read() -> Self {
-        Self(0x01)
-    }
-
-    /// Write an existing file without truncation.
-    pub const fn write() -> Self {
-        Self(0x02)
-    }
-
-    /// Read and write an existing file.
-    pub const fn read_write() -> Self {
-        Self(Self::read().0 | Self::write().0)
-    }
-
-    /// Write at the end regardless of offset.
-    pub const fn append(self) -> Self {
-        Self(self.0 | Self::write().0 | 0x04)
-    }
-
-    /// Create the file if missing.
-    pub const fn create(self) -> Self {
-        Self(self.0 | Self::write().0 | 0x08)
-    }
-
-    /// Create the file or empty it if it exists.
-    pub const fn truncate(self) -> Self {
-        if self.0 & Self::EXCLUSIVE != 0 {
-            self
-        } else {
-            Self(self.create().0 | Self::TRUNCATE)
-        }
-    }
-
-    /// Create a new file exclusively. This takes precedence over truncation
-    /// regardless of builder order.
-    pub const fn create_new(self) -> Self {
-        Self((self.create().0 & !Self::TRUNCATE) | Self::EXCLUSIVE)
-    }
-}
 
 /// The largest message accepted, excluding its four-byte length prefix.
 pub const MAX_PACKET: usize = 256 * 1024;
@@ -106,312 +23,7 @@ pub const MAX_HANDLE: usize = 256;
 // Recycle a few large DATA buffers to avoid an allocation per read reply.
 const SPARE_DATA: usize = 4;
 
-/// An opaque, bounded server handle obtained from a decoded [`Reply::Handle`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Handle(Vec<u8>);
-
-impl Handle {
-    /// The server's exact handle bytes.
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-/// The outcome code in an SFTP status reply.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum StatusCode {
-    /// Success.
-    Ok,
-    /// The end of a file or of a listing.
-    Eof,
-    /// The path does not exist.
-    NoSuchFile,
-    /// Access was denied.
-    PermissionDenied,
-    /// Any failure without a code of its own.
-    Failure,
-    /// The server could not parse the request.
-    BadMessage,
-    /// A client-side code; a server should not send it.
-    NoConnection,
-    /// A client-side code; a server should not send it.
-    ConnectionLost,
-    /// The server does not implement the request.
-    OpUnsupported,
-    /// An unrecognized code, preserved as sent.
-    Other(u32),
-}
-
-impl StatusCode {
-    /// Decode a status code from its wire number.
-    pub const fn from_raw(code: u32) -> Self {
-        match code {
-            0 => Self::Ok,
-            1 => Self::Eof,
-            2 => Self::NoSuchFile,
-            3 => Self::PermissionDenied,
-            4 => Self::Failure,
-            5 => Self::BadMessage,
-            6 => Self::NoConnection,
-            7 => Self::ConnectionLost,
-            8 => Self::OpUnsupported,
-            other => Self::Other(other),
-        }
-    }
-
-    /// Return the wire number for this status code.
-    pub const fn as_raw(self) -> u32 {
-        match self {
-            Self::Ok => 0,
-            Self::Eof => 1,
-            Self::NoSuchFile => 2,
-            Self::PermissionDenied => 3,
-            Self::Failure => 4,
-            Self::BadMessage => 5,
-            Self::NoConnection => 6,
-            Self::ConnectionLost => 7,
-            Self::OpUnsupported => 8,
-            Self::Other(other) => other,
-        }
-    }
-
-    /// Whether the server reported a missing path.
-    pub const fn means_absent(self) -> bool {
-        matches!(self, Self::NoSuchFile)
-    }
-
-    /// Whether the server explicitly reported an unsupported request.
-    pub const fn means_unsupported(self) -> bool {
-        matches!(self, Self::OpUnsupported)
-    }
-}
-
-/// An SFTP extension and the advertisement version this crate supports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Extension {
-    /// Name sent on the wire.
-    pub name: &'static str,
-    /// Version expected in the server's advertisement.
-    pub version: &'static [u8],
-}
-
-impl Extension {
-    /// Rename that replaces the target.
-    pub const POSIX_RENAME: Self = Self {
-        name: "posix-rename@openssh.com",
-        version: b"1",
-    };
-    /// Flush an open file to storage.
-    pub const FSYNC: Self = Self {
-        name: "fsync@openssh.com",
-        version: b"1",
-    };
-    /// Space and inode counts of a file system.
-    pub const STATVFS: Self = Self {
-        name: "statvfs@openssh.com",
-        version: b"2",
-    };
-    /// Create a hard link.
-    pub const HARDLINK: Self = Self {
-        name: "hardlink@openssh.com",
-        version: b"1",
-    };
-    /// The server's size limits.
-    pub const LIMITS: Self = Self {
-        name: "limits@openssh.com",
-        version: b"1",
-    };
-}
-
-/// SFTP extension records in wire order. Repeated names are preserved.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Extensions(Vec<ExtensionRecord>);
-
-/// An extension name and its opaque wire data.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtensionRecord {
-    /// The wire name.
-    pub name: Vec<u8>,
-    /// The wire data.
-    pub data: Vec<u8>,
-}
-
-impl Extensions {
-    /// An empty set of extension records.
-    pub const fn new() -> Self {
-        Self(Vec::new())
-    }
-
-    /// Append a record in wire order.
-    pub fn push(&mut self, record: ExtensionRecord) {
-        self.0.push(record);
-    }
-
-    /// Data in the first record with this name.
-    pub fn get(&self, name: &[u8]) -> Option<&[u8]> {
-        self.iter()
-            .find(|record| record.name == name)
-            .map(|record| record.data.as_slice())
-    }
-
-    /// Whether any record advertises this exact extension version.
-    pub fn supports(&self, extension: Extension) -> bool {
-        self.iter().any(|record| {
-            record.name == extension.name.as_bytes() && record.data == extension.version
-        })
-    }
-
-    /// Iterate over records in wire order.
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = &ExtensionRecord> {
-        self.0.iter()
-    }
-
-    fn read_record(&mut self, r: &mut Reader<'_>) -> Result<()> {
-        self.push(ExtensionRecord {
-            name: r.bytes()?.to_vec(),
-            data: r.bytes()?.to_vec(),
-        });
-        Ok(())
-    }
-}
-
-/// Numeric ownership of a remote file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Owner {
-    /// User ID.
-    pub uid: u32,
-    /// Group ID.
-    pub gid: u32,
-}
-
-/// SFTP v3 timestamps in seconds since the Unix epoch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Times {
-    /// Last access time.
-    pub accessed: u32,
-    /// Last modification time.
-    pub modified: u32,
-}
-
-impl Times {
-    /// Last access time as a system time, if representable.
-    pub fn accessed_at(self) -> Option<SystemTime> {
-        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(u64::from(self.accessed)))
-    }
-
-    /// Last modification time as a system time, if representable.
-    pub fn modified_at(self) -> Option<SystemTime> {
-        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(u64::from(self.modified)))
-    }
-}
-
-const ATTR_SIZE: u32 = 0x0000_0001;
-const ATTR_UIDGID: u32 = 0x0000_0002;
-const ATTR_PERMISSIONS: u32 = 0x0000_0004;
-const ATTR_ACMODTIME: u32 = 0x0000_0008;
-const ATTR_EXTENDED: u32 = 0x8000_0000;
-const ATTR_KNOWN: u32 = ATTR_SIZE | ATTR_UIDGID | ATTR_PERMISSIONS | ATTR_ACMODTIME | ATTR_EXTENDED;
-
-const S_IFMT: u32 = 0o170_000;
-const S_IFLNK: u32 = 0o120_000;
-const S_IFREG: u32 = 0o100_000;
-const S_IFDIR: u32 = 0o040_000;
-
-/// Permission and special bits, independent of file type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Mode(u32);
-
-impl Mode {
-    /// Retain only the low twelve bits of a Unix mode.
-    pub const fn new(bits: u32) -> Self {
-        Self(bits & 0o7777)
-    }
-
-    /// Permission bits as sent on the wire.
-    pub const fn bits(self) -> u32 {
-        self.0
-    }
-}
-
-/// File type reported in a server's mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileType {
-    /// Regular file.
-    Regular,
-    /// Directory.
-    Directory,
-    /// Symbolic link.
-    Symlink,
-    /// Other type bits, including zero.
-    Other(u32),
-}
-
-impl FileType {
-    fn from_mode(mode: u32) -> Self {
-        match mode & S_IFMT {
-            S_IFREG => Self::Regular,
-            S_IFDIR => Self::Directory,
-            S_IFLNK => Self::Symlink,
-            other => Self::Other(other),
-        }
-    }
-}
-
-/// A file's attributes. The server may leave out any of them.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Attrs {
-    /// Size in bytes.
-    pub size: Option<u64>,
-    /// Numeric owner and group.
-    pub owner: Option<Owner>,
-    /// Permission and special bits.
-    pub permissions: Option<Mode>,
-    /// File type returned by the server. Ignored when encoding requests.
-    pub file_type: Option<FileType>,
-    /// Access and modification time in seconds since the Unix epoch.
-    pub times: Option<Times>,
-    /// Attributes named by extensions.
-    pub extended: Extensions,
-}
-
 impl Attrs {
-    /// Attributes holding only these permission bits.
-    pub fn with_permissions(mode: Mode) -> Self {
-        Self {
-            permissions: Some(mode),
-            ..Self::default()
-        }
-    }
-
-    /// Attributes holding only this size.
-    pub fn with_size(size: u64) -> Self {
-        Self {
-            size: Some(size),
-            ..Self::default()
-        }
-    }
-
-    /// Modification time in seconds since the Unix epoch.
-    pub fn mtime(&self) -> Option<u32> {
-        self.times.map(|times| times.modified)
-    }
-
-    /// Whether this is a directory. False if the server did not say.
-    pub fn is_dir(&self) -> bool {
-        self.file_type == Some(FileType::Directory)
-    }
-
-    /// Whether this is a regular file. False if the server did not say.
-    pub fn is_file(&self) -> bool {
-        self.file_type == Some(FileType::Regular)
-    }
-
-    /// Whether this is a symbolic link. False if the server did not say.
-    pub fn is_symlink(&self) -> bool {
-        self.file_type == Some(FileType::Symlink)
-    }
-
     fn encode(&self, out: &mut RequestBody<'_>) -> Result<()> {
         let mut flags = 0;
         for (present, flag) in [
@@ -419,7 +31,7 @@ impl Attrs {
             (self.owner.is_some(), ATTR_UIDGID),
             (self.permissions.is_some(), ATTR_PERMISSIONS),
             (self.times.is_some(), ATTR_ACMODTIME),
-            (!self.extended.0.is_empty(), ATTR_EXTENDED),
+            (self.extended.iter().len() != 0, ATTR_EXTENDED),
         ] {
             if present {
                 flags |= flag;
@@ -440,8 +52,8 @@ impl Attrs {
             out.u32(accessed)?;
             out.u32(modified)?;
         }
-        if !self.extended.0.is_empty() {
-            out.length(self.extended.0.len())?;
+        if self.extended.iter().len() != 0 {
+            out.length(self.extended.iter().len())?;
             for record in self.extended.iter() {
                 out.bytes(&record.name)?;
                 out.bytes(&record.data)?;
@@ -480,7 +92,10 @@ impl Attrs {
             // Each pair takes at least eight bytes, so a false count runs out
             // of message before it costs anything.
             for _ in 0..r.u32()? {
-                attrs.extended.read_record(r)?;
+                attrs.extended.push(ExtensionRecord {
+                    name: r.bytes()?.to_vec(),
+                    data: r.bytes()?.to_vec(),
+                });
             }
         }
         Ok(attrs)
@@ -755,17 +370,8 @@ impl Request<'_> {
 /// The message a client opens the connection with.
 pub fn init() -> Vec<u8> {
     let mut out = vec![0, 0, 0, 5, kind::INIT];
-    put_u32(&mut out, VERSION);
+    put_u32(&mut out, PROTOCOL_VERSION);
     out
-}
-
-/// The outcome the server gives for a request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Status {
-    /// The server's outcome code.
-    pub code: StatusCode,
-    /// The server's text, as sent.
-    pub message: Vec<u8>,
 }
 
 /// One entry in a [`Reply::Name`].
@@ -826,7 +432,10 @@ impl Message {
             let version = r.u32()?;
             let mut extensions = Extensions::new();
             while !r.0.is_empty() {
-                extensions.read_record(&mut r)?;
+                extensions.push(ExtensionRecord {
+                    name: r.bytes()?.to_vec(),
+                    data: r.bytes()?.to_vec(),
+                });
             }
             return Ok(Message::Version {
                 version,
@@ -881,81 +490,6 @@ impl Message {
         };
         r.finish()?;
         Ok(Message::Reply { id, reply })
-    }
-}
-
-/// The server's limits. Zero on the wire means "not stated".
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Limits {
-    /// The longest message it accepts.
-    pub packet: Option<u64>,
-    /// The longest read it answers in full.
-    pub read: Option<u64>,
-    /// The longest write it accepts.
-    pub write: Option<u64>,
-    /// How many handles may be open at once.
-    pub handles: Option<u64>,
-}
-
-impl Limits {
-    /// Parse the payload of the reply to [`Request::Limits`].
-    pub fn decode(payload: &[u8]) -> Result<Self> {
-        let mut r = Reader(payload);
-        let mut next = || r.u64().map(|value| (value != 0).then_some(value));
-        let limits = Self {
-            packet: next()?,
-            read: next()?,
-            write: next()?,
-            handles: next()?,
-        };
-        r.finish()?;
-        Ok(limits)
-    }
-}
-
-/// The state of a remote file system.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[expect(missing_docs, reason = "the fields are those of statvfs(3)")]
-pub struct StatVfs {
-    pub block_size: u64,
-    /// The unit of the three block counts.
-    pub fragment_size: u64,
-    pub blocks: u64,
-    pub blocks_free: u64,
-    /// Free blocks that an unprivileged user may take.
-    pub blocks_available: u64,
-    pub files: u64,
-    pub files_free: u64,
-    pub files_available: u64,
-    pub filesystem_id: u64,
-    pub flags: u64,
-    pub max_name_length: u64,
-}
-
-impl StatVfs {
-    /// Bytes an unprivileged user may still write.
-    pub fn available_bytes(&self) -> u64 {
-        self.blocks_available.saturating_mul(self.fragment_size)
-    }
-
-    /// Parse the payload of the reply to [`Request::StatVfs`].
-    pub fn decode(payload: &[u8]) -> Result<Self> {
-        let mut r = Reader(payload);
-        let vfs = Self {
-            block_size: r.u64()?,
-            fragment_size: r.u64()?,
-            blocks: r.u64()?,
-            blocks_free: r.u64()?,
-            blocks_available: r.u64()?,
-            files: r.u64()?,
-            files_free: r.u64()?,
-            files_available: r.u64()?,
-            filesystem_id: r.u64()?,
-            flags: r.u64()?,
-            max_name_length: r.u64()?,
-        };
-        r.finish()?;
-        Ok(vfs)
     }
 }
 
@@ -1017,10 +551,6 @@ impl Decoder {
         self.start += 4 + length;
         Ok(Some(message))
     }
-}
-
-pub(crate) fn protocol(text: impl Into<String>) -> Error {
-    Error::Protocol(text.into())
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -1112,5 +642,43 @@ impl RequestBody<'_> {
         self.length(bytes.len())?;
         self.out.extend_from_slice(bytes);
         Ok(())
+    }
+}
+
+impl Limits {
+    /// Parse the payload of the reply to [`Request::Limits`].
+    pub fn decode(payload: &[u8]) -> Result<Self> {
+        let mut r = Reader(payload);
+        let mut next = || r.u64().map(|value| (value != 0).then_some(value));
+        let limits = Self {
+            packet: next()?,
+            read: next()?,
+            write: next()?,
+            handles: next()?,
+        };
+        r.finish()?;
+        Ok(limits)
+    }
+}
+
+impl StatVfs {
+    /// Parse the payload of the reply to [`Request::StatVfs`].
+    pub fn decode(payload: &[u8]) -> Result<Self> {
+        let mut r = Reader(payload);
+        let vfs = Self {
+            block_size: r.u64()?,
+            fragment_size: r.u64()?,
+            blocks: r.u64()?,
+            blocks_free: r.u64()?,
+            blocks_available: r.u64()?,
+            files: r.u64()?,
+            files_free: r.u64()?,
+            files_available: r.u64()?,
+            filesystem_id: r.u64()?,
+            flags: r.u64()?,
+            max_name_length: r.u64()?,
+        };
+        r.finish()?;
+        Ok(vfs)
     }
 }

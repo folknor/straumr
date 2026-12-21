@@ -4,7 +4,7 @@ Commits c68691e7ae2bf550b45bbb591e1e9a87740a3a5b and
 License: MIT OR Apache-2.0 (LICENSES/plainwire-APACHE, LICENSES/plainwire-MIT)
 MIT: Copyright (c) 2026 Dan Habot
 Apache-2.0: the license text, without a copyright line.
-src/wire.rs began as the protocol crate: the message numbers, the attribute
+The codec and models in src/proto/ and src/model/ began as the protocol crate: the message numbers, the attribute
 encoding, the request and reply layouts and the split decoder. Requests now
 borrow their fields and are written into one buffer, the missing requests and
 the OpenSSH extensions were added, lengths are checked, and decoding is strict.

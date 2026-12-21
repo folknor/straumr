@@ -6,12 +6,14 @@
 //! half-written output, the requests that still await a reply, and replies
 //! nobody has collected.
 
+use crate::error::protocol;
+use crate::model::{Attrs, Handle, Limits, StatVfs};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Capability, Error, Limit, Op, Result};
-use crate::wire::{
-    self, Decoder, Extension, Extensions, Handle, Limits, Message, Reply, Request, StatVfs,
-    StatusCode, protocol,
+use crate::proto::{
+    self, Decoder, Extension, Extensions, Message, Name, Reply, Request, Status, StatusCode,
 };
 
 /// How many requests may await a reply.
@@ -23,15 +25,246 @@ pub(crate) const CLOSE_RESERVE: usize = 1024;
 /// Compact the consumed prefix when another maximum-size frame would cross this threshold.
 /// Outstanding request slots and the per-frame encoder bound the queued bytes.
 const OUTPUT_COMPACT_AT: usize =
-    MAX_OUTSTANDING * (wire::MAX_PACKET + 4) + CLOSE_RESERVE * (wire::MAX_HANDLE + 13);
+    MAX_OUTSTANDING * (proto::MAX_PACKET + 4) + CLOSE_RESERVE * (proto::MAX_HANDLE + 13);
 
-/// Names one request of one [`Session`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RequestId {
+/// Names one request and its response type.
+#[derive(Debug)]
+pub struct Ticket<R> {
     number: u32,
+    session: u64,
+    end: u64,
     pub(crate) operation: Op,
+    extract: fn(Answer) -> std::result::Result<R, Status>,
+}
+impl<R> Copy for Ticket<R> {}
+impl<R> Clone for Ticket<R> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
+/// A reply checked against the original request.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// A status, including success for requests with no response body.
+    Status(Status),
+    /// An opened file or directory.
+    Handle(Handle),
+    /// Bytes returned for a read.
+    Data(Vec<u8>),
+    /// A directory listing batch.
+    Name(Vec<Name>),
+    /// A single pathname returned by realpath or readlink.
+    OneName(Vec<u8>),
+    /// File metadata.
+    Attrs(Attrs),
+    /// Filesystem statistics.
+    StatVfs(StatVfs),
+    /// Server limits.
+    Limits(Limits),
+}
+
+/// A request paired with the type of its successful reply.
+#[derive(Debug)]
+pub struct Call<'a, R> {
+    request: Request<'a>,
+    expect: Expect,
+    extract: fn(Answer) -> std::result::Result<R, Status>,
+}
+
+impl<R> Copy for Call<'_, R> {}
+impl<R> Clone for Call<'_, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'a, R> Call<'a, R> {
+    /// Erase the result type for collections of different operations.
+    pub fn erase(self) -> Call<'a, Answer> {
+        Call {
+            request: self.request,
+            expect: self.expect,
+            extract: |answer| match answer {
+                Answer::Status(status) if status.code != StatusCode::Ok => Err(status),
+                answer => Ok(answer),
+            },
+        }
+    }
+
+    /// The advertised extension needed by this call, if any.
+    pub fn extension(&self) -> Option<Extension> {
+        self.request.extension()
+    }
+}
+
+pub mod calls {
+    //! Constructors for typed session requests.
+    use super::*;
+    use crate::{OpenOptions, PathPair, RemotePath, SymlinkTarget};
+    macro_rules! define_calls {
+        ($(
+            #[$doc:meta]
+            fn $name:ident $(<$lifetime:lifetime>)? ($($arg:ident: $ty:ty),* $(,)?)
+            -> $call:ty; $request:expr, $expect:expr, $extract:ident;
+        )*) => {$(
+            #[$doc]
+            pub fn $name $(<$lifetime>)? ($($arg: $ty),*) -> $call {
+                Call { request: $request, expect: $expect, extract: $extract }
+            }
+        )*};
+    }
+
+    define_calls! {
+        /// Queue the open operation.
+        fn open<'a>(path: &'a RemotePath, options: OpenOptions, attrs: &'a Attrs) -> Call<'a, Handle>;
+            Request::Open { path, options, attrs }, Expect::Handle, extract_handle;
+
+        /// Queue the close operation.
+        fn close<'a>(handle: &'a Handle) -> Call<'a, ()>;
+            Request::Close { handle }, Expect::Status, extract_status;
+
+        /// Queue the read operation.
+        fn read<'a>(handle: &'a Handle, offset: u64, len: u32) -> Call<'a, Vec<u8>>;
+            Request::Read { handle, offset, len }, Expect::Data(len), extract_data;
+
+        /// Queue the write operation.
+        fn write<'a>(handle: &'a Handle, offset: u64, data: &'a [u8]) -> Call<'a, ()>;
+            Request::Write { handle, offset, data }, Expect::Status, extract_status;
+
+        /// Queue the lstat operation.
+        fn lstat<'a>(path: &'a RemotePath) -> Call<'a, Attrs>;
+            Request::Lstat { path }, Expect::Attrs, extract_attrs;
+
+        /// Queue the fstat operation.
+        fn fstat<'a>(handle: &'a Handle) -> Call<'a, Attrs>;
+            Request::Fstat { handle }, Expect::Attrs, extract_attrs;
+
+        /// Queue the set stat operation.
+        fn set_stat<'a>(path: &'a RemotePath, attrs: &'a Attrs) -> Call<'a, ()>;
+            Request::SetStat { path, attrs }, Expect::Status, extract_status;
+
+        /// Queue the fset stat operation.
+        fn fset_stat<'a>(handle: &'a Handle, attrs: &'a Attrs) -> Call<'a, ()>;
+            Request::FsetStat { handle, attrs }, Expect::Status, extract_status;
+
+        /// Queue the open dir operation.
+        fn open_dir<'a>(path: &'a RemotePath) -> Call<'a, Handle>;
+            Request::OpenDir { path }, Expect::Handle, extract_handle;
+
+        /// Queue the read dir operation.
+        fn read_dir<'a>(handle: &'a Handle) -> Call<'a, Vec<Name>>;
+            Request::ReadDir { handle }, Expect::Name, extract_name;
+
+        /// Queue the remove operation.
+        fn remove<'a>(path: &'a RemotePath) -> Call<'a, ()>;
+            Request::Remove { path }, Expect::Status, extract_status;
+
+        /// Queue the mkdir operation.
+        fn mkdir<'a>(path: &'a RemotePath, attrs: &'a Attrs) -> Call<'a, ()>;
+            Request::Mkdir { path, attrs }, Expect::Status, extract_status;
+
+        /// Queue the rmdir operation.
+        fn rmdir<'a>(path: &'a RemotePath) -> Call<'a, ()>;
+            Request::Rmdir { path }, Expect::Status, extract_status;
+
+        /// Queue the real path operation.
+        fn real_path<'a>(path: &'a RemotePath) -> Call<'a, Vec<u8>>;
+            Request::RealPath { path }, Expect::OneName, extract_one_name;
+
+        /// Queue the stat operation.
+        fn stat<'a>(path: &'a RemotePath) -> Call<'a, Attrs>;
+            Request::Stat { path }, Expect::Attrs, extract_attrs;
+
+        /// Queue the rename operation.
+        fn rename<'a>(paths: PathPair<'a>) -> Call<'a, ()>;
+            Request::Rename(paths), Expect::Status, extract_status;
+
+        /// Queue the read link operation.
+        fn read_link<'a>(path: &'a RemotePath) -> Call<'a, Vec<u8>>;
+            Request::ReadLink { path }, Expect::OneName, extract_one_name;
+
+        /// Queue the symlink operation.
+        fn symlink<'a>(target: &'a SymlinkTarget, link: &'a RemotePath) -> Call<'a, ()>;
+            Request::Symlink { target, link }, Expect::Status, extract_status;
+
+        /// Queue the posix rename operation.
+        fn posix_rename<'a>(paths: PathPair<'a>) -> Call<'a, ()>;
+            Request::PosixRename(paths), Expect::Status, extract_status;
+
+        /// Queue the fsync operation.
+        fn fsync<'a>(handle: &'a Handle) -> Call<'a, ()>;
+            Request::Fsync { handle }, Expect::Status, extract_status;
+
+        /// Queue the stat vfs operation.
+        fn stat_vfs<'a>(path: &'a RemotePath) -> Call<'a, StatVfs>;
+            Request::StatVfs { path }, Expect::StatVfs, extract_stat_vfs;
+
+        /// Queue the hard link operation.
+        fn hard_link<'a>(paths: PathPair<'a>) -> Call<'a, ()>;
+            Request::HardLink(paths), Expect::Status, extract_status;
+
+        /// Queue the limits operation.
+        fn limits() -> Call<'static, Limits>;
+            Request::Limits, Expect::Limits, extract_limits;
+    }
+}
+fn extract_attrs(answer: Answer) -> std::result::Result<Attrs, Status> {
+    match answer {
+        Answer::Attrs(value) => Ok(value),
+        Answer::Status(status) => Err(status),
+        _ => unreachable!("validated reply and ticket disagree"),
+    }
+}
+fn extract_handle(answer: Answer) -> std::result::Result<Handle, Status> {
+    match answer {
+        Answer::Handle(value) => Ok(value),
+        Answer::Status(status) => Err(status),
+        _ => unreachable!("validated reply and ticket disagree"),
+    }
+}
+fn extract_limits(answer: Answer) -> std::result::Result<Limits, Status> {
+    match answer {
+        Answer::Limits(value) => Ok(value),
+        Answer::Status(status) => Err(status),
+        _ => unreachable!("validated reply and ticket disagree"),
+    }
+}
+fn extract_stat_vfs(answer: Answer) -> std::result::Result<StatVfs, Status> {
+    match answer {
+        Answer::StatVfs(value) => Ok(value),
+        Answer::Status(status) => Err(status),
+        _ => unreachable!("validated reply and ticket disagree"),
+    }
+}
+fn extract_name(answer: Answer) -> std::result::Result<Vec<Name>, Status> {
+    match answer {
+        Answer::Name(value) => Ok(value),
+        Answer::Status(status) => Err(status),
+        _ => unreachable!("validated reply and ticket disagree"),
+    }
+}
+fn extract_data(answer: Answer) -> std::result::Result<Vec<u8>, Status> {
+    match answer {
+        Answer::Data(value) => Ok(value),
+        Answer::Status(status) => Err(status),
+        _ => unreachable!("validated reply and ticket disagree"),
+    }
+}
+fn extract_one_name(answer: Answer) -> std::result::Result<Vec<u8>, Status> {
+    match answer {
+        Answer::OneName(value) => Ok(value),
+        Answer::Status(status) => Err(status),
+        _ => unreachable!("validated reply and ticket disagree"),
+    }
+}
+fn extract_status(answer: Answer) -> std::result::Result<(), Status> {
+    match answer {
+        Answer::Status(status) if status.code == StatusCode::Ok => Ok(()),
+        Answer::Status(status) => Err(status),
+        _ => unreachable!("validated reply and ticket disagree"),
+    }
+}
 /// The reply a request may get, besides a status that reports a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Expect {
@@ -57,6 +290,7 @@ struct Pending {
 /// The client side of one SFTP connection.
 #[derive(Debug)]
 pub struct Session {
+    identity: u64,
     decoder: Decoder,
     output: Vec<u8>,
     written: usize,
@@ -64,7 +298,7 @@ pub struct Session {
     sent: u64,
     next_id: u32,
     pending: HashMap<u32, Pending>,
-    replies: HashMap<u32, Reply>,
+    replies: HashMap<u32, (u64, Answer)>,
     extensions: Option<Extensions>,
     completed: u64,
     ended: bool,
@@ -79,9 +313,11 @@ impl Default for Session {
 impl Session {
     /// A session whose opening message waits in [`Session::output`].
     pub fn new() -> Self {
+        static NEXT_IDENTITY: AtomicU64 = AtomicU64::new(0);
         Self {
+            identity: NEXT_IDENTITY.fetch_add(1, Ordering::Relaxed),
             decoder: Decoder::default(),
-            output: wire::init(),
+            output: proto::init(),
             written: 0,
             sent: 0,
             next_id: 0,
@@ -156,20 +392,27 @@ impl Session {
 
     /// Queue a request. Replies that nobody has taken count against the limit
     /// of [`MAX_OUTSTANDING`] too.
-    pub fn request(&mut self, request: &Request<'_>) -> Result<RequestId> {
+    pub fn request<R>(&mut self, call: Call<'_, R>) -> Result<Ticket<R>> {
         if self.ended {
             return Err(Error::Disconnected);
         }
         if !self.is_ready() {
             return Err(protocol("a request before the server's version"));
         }
-        if let Some(extension) = request.extension() {
+        if let Some(extension) = call.extension() {
             self.require_extension(extension)?;
         }
         if self.pending.len() + self.replies.len() >= MAX_OUTSTANDING {
             return Err(Error::LimitExceeded(Limit::Outstanding));
         }
-        self.queue(request, false)
+        let (number, end) = self.queue(&call.request, call.expect, false)?;
+        Ok(Ticket {
+            number,
+            session: self.identity,
+            end,
+            operation: call.request.operation(),
+            extract: call.extract,
+        })
     }
 
     /// Queue the close of a handle whose owner is gone.
@@ -180,27 +423,23 @@ impl Session {
         if self.pending.len() >= MAX_OUTSTANDING + CLOSE_RESERVE {
             return Err(Error::LimitExceeded(Limit::Cleanup));
         }
-        self.queue(&Request::Close { handle }, true).map(drop)
+        self.queue(&Request::Close { handle }, Expect::Status, true)
+            .map(drop)
     }
 
-    fn queue(&mut self, request: &Request<'_>, abandoned: bool) -> Result<RequestId> {
+    fn queue(
+        &mut self,
+        request: &Request<'_>,
+        expect: Expect,
+        abandoned: bool,
+    ) -> Result<(u32, u64)> {
         // Keep consumed bytes from accumulating if writes and requests interleave.
-        if self.output.len() + wire::MAX_PACKET + 4 > OUTPUT_COMPACT_AT {
+        if self.output.len() + proto::MAX_PACKET + 4 > OUTPUT_COMPACT_AT {
             self.output.drain(..self.written);
             self.written = 0;
         }
         let id = self.free_id();
         request.encode(id, &mut self.output)?;
-        let expect = match request {
-            Request::Open { .. } | Request::OpenDir { .. } => Expect::Handle,
-            Request::Read { len, .. } => Expect::Data(*len),
-            Request::ReadDir { .. } => Expect::Name,
-            Request::RealPath { .. } | Request::ReadLink { .. } => Expect::OneName,
-            Request::Stat { .. } | Request::Lstat { .. } | Request::Fstat { .. } => Expect::Attrs,
-            Request::StatVfs { .. } => Expect::StatVfs,
-            Request::Limits => Expect::Limits,
-            _ => Expect::Status,
-        };
         let end = self.sent + self.output().len() as u64;
         let pending = Pending {
             expect,
@@ -209,10 +448,7 @@ impl Session {
             end,
         };
         self.pending.insert(id, pending);
-        Ok(RequestId {
-            number: id,
-            operation: request.operation(),
-        })
+        Ok((id, end))
     }
 
     /// Ids wrap around on a long connection, so skip any still in use.
@@ -251,7 +487,7 @@ impl Session {
                     if self.is_ready() {
                         return Err(protocol("a second version message"));
                     }
-                    if version != wire::VERSION {
+                    if version != proto::kinds::PROTOCOL_VERSION {
                         return Err(protocol(format!(
                             "the server speaks SFTP version {version}, not 3"
                         )));
@@ -274,56 +510,71 @@ impl Session {
         if pending.end > self.sent {
             return Err(protocol(format!("a reply to request {id}, not yet sent")));
         }
-        let fits = match (&reply, pending.expect) {
-            (Reply::Status(_), Expect::Status) => true,
-            // Success without the thing that was asked for is no answer.
-            (Reply::Status(s), _) => s.code != StatusCode::Ok,
-            (Reply::Handle(_), Expect::Handle)
-            | (Reply::Name(_), Expect::Name)
-            | (Reply::Attrs(_), Expect::Attrs) => true,
-            (Reply::Name(names), Expect::OneName) => names.len() == 1,
-            (Reply::Extended(payload), Expect::StatVfs) => StatVfs::decode(payload).is_ok(),
-            (Reply::Extended(payload), Expect::Limits) => Limits::decode(payload).is_ok(),
-            (Reply::Data(data), Expect::Data(asked)) => {
-                !data.is_empty() && data.len() <= asked as usize
+        let mismatch = || protocol(format!("a reply that does not fit request {id}"));
+        let answer = match (reply, pending.expect) {
+            (Reply::Status(status), expect)
+                if expect == Expect::Status || status.code != StatusCode::Ok =>
+            {
+                Answer::Status(status)
             }
-            _ => false,
+            (Reply::Handle(handle), Expect::Handle) => Answer::Handle(handle),
+            (Reply::Name(names), Expect::Name) => Answer::Name(names),
+            (Reply::Attrs(attrs), Expect::Attrs) => Answer::Attrs(attrs),
+            (Reply::Name(mut names), Expect::OneName) if names.len() == 1 => {
+                Answer::OneName(names.remove(0).filename)
+            }
+            (Reply::Extended(payload), Expect::StatVfs) => {
+                Answer::StatVfs(StatVfs::decode(&payload).map_err(|_| mismatch())?)
+            }
+            (Reply::Extended(payload), Expect::Limits) => {
+                Answer::Limits(Limits::decode(&payload).map_err(|_| mismatch())?)
+            }
+            (Reply::Data(data), Expect::Data(asked))
+                if !data.is_empty() && data.len() <= asked as usize =>
+            {
+                Answer::Data(data)
+            }
+            _ => return Err(mismatch()),
         };
-        if !fits {
-            return Err(protocol(format!("a reply that does not fit request {id}")));
-        }
         let abandoned = pending.abandoned;
+        let end = pending.end;
         if pending.close
-            && let Reply::Status(status) = &reply
+            && let Answer::Status(status) = &answer
             && status.code != StatusCode::Ok
         {
             straumr_diagnostics::report!(straumr_diagnostics::Event::SftpCloseRefused);
         }
         self.pending.remove(&id);
         if abandoned {
-            self.discard(reply)?;
+            self.discard(answer)?;
         } else {
-            self.replies.insert(id, reply);
+            self.replies.insert(id, (end, answer));
         }
         Ok(())
     }
 
-    fn discard(&mut self, reply: Reply) -> Result<()> {
+    fn discard(&mut self, reply: Answer) -> Result<()> {
         match reply {
-            Reply::Handle(handle) => self.close_abandoned(&handle),
+            Answer::Handle(handle) => self.close_abandoned(&handle),
             _ => Ok(()),
         }
     }
 
-    /// Hand back the buffer of a [`Reply::Data`] once its bytes are used, so
+    /// Hand back the buffer of a [`Answer::Data`] once its bytes are used, so
     /// a later read reply is decoded into it rather than into a new one.
     pub fn recycle(&mut self, data: Vec<u8>) {
         self.decoder.recycle(data);
     }
 
     /// The reply to `id`, once it has arrived. It is handed out once.
-    pub fn take_reply(&mut self, id: RequestId) -> Option<Reply> {
-        self.replies.remove(&id.number)
+    /// Tickets from other sessions return `None`.
+    pub fn take_reply<R>(&mut self, id: Ticket<R>) -> Option<std::result::Result<R, Status>> {
+        if id.session != self.identity || self.replies.get(&id.number)?.0 != id.end {
+            return None;
+        }
+        self.replies
+            .remove(&id.number)
+            .map(|(_, answer)| (id.extract)(answer))
     }
 
     /// Give up on every request made so far.
@@ -334,7 +585,7 @@ impl Session {
         for pending in self.pending.values_mut() {
             pending.abandoned = true;
         }
-        for (_, reply) in std::mem::take(&mut self.replies) {
+        for (_, (_, reply)) in std::mem::take(&mut self.replies) {
             self.discard(reply)?;
         }
         Ok(())

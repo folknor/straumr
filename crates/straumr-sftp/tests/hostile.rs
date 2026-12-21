@@ -2,7 +2,7 @@
 
 mod common;
 
-use straumr_sftp::wire::StatusCode;
+use straumr_sftp::proto::StatusCode;
 use straumr_sftp::{Change, Limit, PipeOp, RemotePath, Timeout};
 
 use std::io::{self, Read, Write};
@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::*;
-use straumr_sftp::wire::kind::{
-    self, CLOSE, EXTENDED, FSTAT, MKDIR, OPEN, OPENDIR, READ, READDIR, REMOVE, STAT, WRITE,
+use straumr_sftp::proto::kinds::{
+    self as kind, CLOSE, EXTENDED, FSTAT, MKDIR, OPEN, OPENDIR, READ, READDIR, REMOVE, STAT, WRITE,
 };
 use straumr_sftp::{
     Attrs, DownloadCheckpoint, DownloadOptions, Error, Leftover, Length, Publication,
@@ -75,7 +75,7 @@ fn a_protocol_error_during_startup_is_reported_as_such() {
         (vec![255, 255, 255, 255], "length"),
         (b"motd: hello\n".to_vec(), "text instead of SFTP"),
         (
-            fields().u32(2).message(straumr_sftp::wire::kind::VERSION),
+            fields().u32(2).message(straumr_sftp::proto::kinds::VERSION),
             "version 2",
         ),
         (status(0, StatusCode::Ok.as_raw()), "unknown request"),
@@ -193,7 +193,7 @@ fn both_sides_writing_at_once_do_not_deadlock() {
             .u32(0)
             .bytes(&[b'.'; 100_000])
             .bytes(b"")
-            .message(straumr_sftp::wire::kind::STATUS)
+            .message(straumr_sftp::proto::kinds::STATUS)
     };
     let mut sftp = answering(quick(), &[], move |r| {
         Some(match r.kind {
@@ -318,7 +318,7 @@ fn text_in_an_error_is_made_safe_to_print() {
             .u32(3)
             .bytes(b"no\x1b[2J\r\nroot: ok")
             .bytes(b"");
-        Some(body.message(straumr_sftp::wire::kind::STATUS))
+        Some(body.message(straumr_sftp::proto::kinds::STATUS))
     });
     let error = sftp.stat(common::remote("/a\nb")).unwrap_err();
     assert!(error.is_permission_denied());
@@ -925,7 +925,7 @@ fn attributes_without_content_count_against_a_listing() {
             READDIR => {
                 let mut body = fields().u32(r.id).u32(1).bytes(b"a").bytes(b"");
                 body.0.extend(&attrs.0);
-                body.message(straumr_sftp::wire::kind::NAME)
+                body.message(straumr_sftp::proto::kinds::NAME)
             }
             _ => status(r.id, StatusCode::Ok.as_raw()),
         })

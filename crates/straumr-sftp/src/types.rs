@@ -1,12 +1,11 @@
 //! Options and results of the operations.
 
-use std::fmt;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::{Duration, Instant};
 
 use crate::RemotePath;
-use crate::error::{Error, Result, sanitize_line};
-use crate::wire::{Attrs, Handle, Mode};
+use crate::error::{Error, Result};
+use crate::model::{Attrs, Handle, Mode, RemoteName};
 
 /// A session timeout, positive and at most one day. Construction does not
 /// sample the clock. Drivers check deadline arithmetic at connection time.
@@ -209,95 +208,6 @@ pub struct InterruptedUpload {
     pub publication: Publication,
     /// The state of `temporary`.
     pub leftover: Leftover,
-}
-
-/// A name from a directory listing: never empty, never `.` or `..`, and
-/// without a slash or a NUL byte.
-///
-/// That makes it safe to append to a remote directory. It may still hold any
-/// other byte, so use [`RemoteName::as_local`] before making a local file.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RemoteName(Vec<u8>);
-
-impl RemoteName {
-    /// Check a name sent by a server.
-    pub(crate) fn new(name: Vec<u8>) -> Result<Self> {
-        if name.is_empty()
-            || name == b"."
-            || name == b".."
-            || name.contains(&b'/')
-            || name.contains(&0)
-        {
-            return Err(Error::UnsafeName(sanitize_line(&name)));
-        }
-        Ok(Self(name))
-    }
-
-    /// The bytes of the name.
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-
-    /// The name as text, if it is UTF-8.
-    pub fn to_str(&self) -> Option<&str> {
-        std::str::from_utf8(&self.0).ok()
-    }
-
-    /// The name, if it can be one local file name on Unix and on Windows: text
-    /// without separators, drive or stream syntax, control characters or
-    /// device names. A local file of that name may still exist, and may be a
-    /// link that leads elsewhere.
-    pub fn as_local(&self) -> Option<&str> {
-        let name = self.to_str()?;
-        let forbidden = |c: char| c.is_control() || r#"<>:"/\|?*"#.contains(c);
-        if name.contains(forbidden) || name.ends_with(['.', ' ']) {
-            return None;
-        }
-        let stem = name.split('.').next().unwrap_or(name).trim_end();
-        let stem = stem.to_uppercase();
-        let numbered = ["COM", "LPT"].iter().any(|device| {
-            stem.strip_prefix(device).is_some_and(|rest| {
-                matches!(
-                    rest,
-                    "0" | "1"
-                        | "2"
-                        | "3"
-                        | "4"
-                        | "5"
-                        | "6"
-                        | "7"
-                        | "8"
-                        | "9"
-                        | "\u{b9}"
-                        | "\u{b2}"
-                        | "\u{b3}"
-                )
-            })
-        });
-        let device = matches!(
-            stem.as_str(),
-            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-        );
-        (!numbered && !device).then_some(name)
-    }
-}
-
-impl AsRef<[u8]> for RemoteName {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl fmt::Display for RemoteName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&sanitize_line(&self.0))
-    }
-}
-
-impl fmt::Debug for RemoteName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", String::from_utf8_lossy(&self.0))
-    }
 }
 
 /// One entry of a directory.

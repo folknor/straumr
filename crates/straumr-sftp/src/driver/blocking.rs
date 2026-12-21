@@ -6,9 +6,10 @@
 //! is up the caller leaves at once; killing the process then frees the
 //! threads. Nobody waits for them.
 
-use std::fs::{File, OpenOptions};
+#[cfg(windows)]
+use std::fs::File;
 use std::future::Future;
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::pin::pin;
 use std::process::{Child, Command};
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant};
 use crate::api::shared_methods;
 use crate::client::Client;
 use crate::error::{Error, Failure, PipeFailure, PipeOp, Result};
-use crate::local_resume::LocalResume;
+use crate::local::{BlockingFile, open_blocking_upload};
 use crate::process::ProcessFailure;
 use crate::session::Session;
 use crate::ssh::{SshConfig, Startup, ValidatedSshConfig};
@@ -191,7 +192,7 @@ type Interrupt = Box<dyn FnOnce() + Send>;
 
 struct Process {
     child: Child,
-    host_key_log: Option<Arc<crate::ssh::HostKeyLog>>,
+    host_key_log: Option<Arc<crate::process::HostKeyLog>>,
     stderr: Arc<Mutex<ProcessFailure>>,
 }
 
@@ -434,43 +435,6 @@ fn run<R>(operation: impl Future<Output = Result<R>>) -> Result<R> {
     }
 }
 
-/// A local file that is opened by the first write or flush.
-struct LocalFile<'a> {
-    path: &'a Path,
-    offset: u64,
-    file: Option<File>,
-}
-
-impl LocalFile<'_> {
-    fn file(&mut self) -> io::Result<&mut File> {
-        if self.file.is_none() {
-            let resume = LocalResume {
-                offset: self.offset,
-            };
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(resume.create_download())
-                .truncate(false)
-                .open(self.path)?;
-            let seek = resume.checked_seek(file.metadata()?.len())?;
-            file.set_len(resume.offset)?;
-            file.seek(seek)?;
-            self.file = Some(file);
-        }
-        self.file.as_mut().ok_or(io::ErrorKind::NotFound.into())
-    }
-}
-
-impl Write for LocalFile<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.file()?.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file()?.flush()
-    }
-}
-
 macro_rules! block {
     (method $operation:expr) => {
         $operation
@@ -506,16 +470,24 @@ impl Sftp {
 
     /// Connect with `ssh`.
     pub fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
-        let deadline = options.startup_deadline((options.clock)())?;
-        let (command, startup) = config.command(options.connect_timeout)?.for_driver();
-        Self::from_process(command, options, deadline, Some(&startup))
+        super::launch(
+            options,
+            |timeout| config.command(timeout),
+            |command, options, deadline, startup| {
+                Self::from_process(command, options, deadline, Some(&startup))
+            },
+        )?
     }
 
     /// Connect using settings resolved by [`SshConfig::validate`].
     pub fn connect_validated(config: &ValidatedSshConfig, options: SessionOptions) -> Result<Self> {
-        let deadline = options.startup_deadline((options.clock)())?;
-        let (command, startup) = config.command(options.connect_timeout).for_driver();
-        Self::from_process(command, options, deadline, Some(&startup))
+        super::launch(
+            options,
+            |timeout| Ok(config.command(timeout)),
+            |command, options, deadline, startup| {
+                Self::from_process(command, options, deadline, Some(&startup))
+            },
+        )?
     }
 
     /// Run `command` and speak SFTP over its standard input and output, as
@@ -531,7 +503,7 @@ impl Sftp {
         deadline: Instant,
         startup: Option<&Startup>,
     ) -> Result<Self> {
-        let spawn_error = crate::ssh::prepare_process(&mut command);
+        let spawn_error = crate::process::prepare_process(&mut command);
         let mut child = command.spawn().map_err(&spawn_error)?;
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -638,7 +610,7 @@ impl Sftp {
         options: &DownloadOptions,
         checkpoint: &mut DownloadCheckpoint,
     ) -> Result<u64> {
-        let sink = LocalFile {
+        let sink = BlockingFile {
             path: local.as_ref(),
             offset: checkpoint.offset,
             file: None,
@@ -657,13 +629,7 @@ impl Sftp {
     ) -> Result<u64> {
         let local = local.as_ref();
         let result = (|| {
-            let mut file = File::open(local).map_err(Error::Local)?;
-            let resume = LocalResume {
-                offset: checkpoint.offset,
-            };
-            let len = file.metadata().map_err(Error::Local)?.len();
-            let seek = resume.checked_seek(len).map_err(Error::Local)?;
-            file.seek(seek).map_err(Error::Local)?;
+            let file = open_blocking_upload(local, checkpoint.offset).map_err(Error::Local)?;
             self.upload_with(path, file, options, checkpoint)
         })();
         result.map_err(|error: Error| error.with_local_path(local))

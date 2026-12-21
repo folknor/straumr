@@ -8,23 +8,22 @@
 //! and removes its temporary file. A request that changes something may have
 //! been carried out all the same.
 
-use std::future::Future;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::Instant;
 
-use ::tokio::io::{AsyncRead, AsyncSeekExt, AsyncWrite, ReadBuf};
+use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use ::tokio::process::Child;
 use ::tokio::time::{Sleep, sleep_until};
 
 use crate::api::shared_methods;
 use crate::client::Client;
 use crate::error::{Error, Failure, PipeFailure, PipeOp, Result};
-use crate::local_resume::LocalResume;
+use crate::local::{TokioFile, open_download, open_tokio_upload};
 use crate::process::ProcessFailure;
 use crate::session::Session;
 use crate::ssh::{SshConfig, Startup, ValidatedSshConfig};
@@ -33,62 +32,9 @@ use crate::types::{
     DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions,
 };
 
-type OpenLocalFile = Pin<Box<dyn Future<Output = io::Result<::tokio::fs::File>> + Send>>;
-
-struct LocalFile {
-    opening: OpenLocalFile,
-    file: Option<::tokio::fs::File>,
-    pending_write: Option<usize>,
-}
-
-impl LocalFile {
-    fn poll_file(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<&mut ::tokio::fs::File>> {
-        if self.file.is_none() {
-            self.file = Some(ready!(self.opening.as_mut().poll(cx))?);
-        }
-        Poll::Ready(self.file.as_mut().ok_or(io::ErrorKind::NotFound.into()))
-    }
-}
-
-impl Sink for LocalFile {
-    fn poll_write(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
-        if self.pending_write.is_none() {
-            let file = ready!(self.poll_file(cx))?;
-            self.pending_write = Some(ready!(Pin::new(file).poll_write(cx, data))?);
-        }
-        // Tokio can acknowledge the in-memory copy while its file write is
-        // still pending. Advance the checkpoint only after the write completes.
-        let file = ready!(self.poll_file(cx))?;
-        ready!(Pin::new(file).poll_flush(cx))?;
-        Poll::Ready(
-            self.pending_write
-                .take()
-                .ok_or(io::ErrorKind::WriteZero.into()),
-        )
-    }
-
-    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(ready!(self.poll_file(cx))?).poll_flush(cx)
-    }
-}
-
-async fn open_download(path: PathBuf, offset: u64) -> io::Result<::tokio::fs::File> {
-    let resume = LocalResume { offset };
-    let mut file = ::tokio::fs::OpenOptions::new()
-        .write(true)
-        .create(resume.create_download())
-        .truncate(false)
-        .open(path)
-        .await?;
-    let seek = resume.checked_seek(file.metadata().await?.len())?;
-    file.set_len(resume.offset).await?;
-    file.seek(seek).await?;
-    Ok(file)
-}
-
 struct Process {
     child: Child,
-    _host_key_log: Option<Arc<crate::ssh::HostKeyLog>>,
+    _host_key_log: Option<Arc<crate::process::HostKeyLog>>,
     stderr: Arc<Mutex<ProcessFailure>>,
     stderr_task: ::tokio::task::JoinHandle<()>,
     runtime: ::tokio::runtime::Handle,
@@ -388,9 +334,14 @@ impl Sftp {
 
     /// Connect with `ssh`.
     pub async fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
-        let deadline = options.startup_deadline((options.clock)())?;
-        let (command, startup) = config.command(options.connect_timeout)?.for_driver();
-        Self::from_process(command, options, deadline, Some(&startup)).await
+        super::launch(
+            options,
+            |timeout| config.command(timeout),
+            |command, options, deadline, startup| async move {
+                Self::from_process(command, options, deadline, Some(&startup)).await
+            },
+        )?
+        .await
     }
 
     /// Connect using settings resolved by [`SshConfig::validate`].
@@ -398,9 +349,14 @@ impl Sftp {
         config: &ValidatedSshConfig,
         options: SessionOptions,
     ) -> Result<Self> {
-        let deadline = options.startup_deadline((options.clock)())?;
-        let (command, startup) = config.command(options.connect_timeout).for_driver();
-        Self::from_process(command, options, deadline, Some(&startup)).await
+        super::launch(
+            options,
+            |timeout| Ok(config.command(timeout)),
+            |command, options, deadline, startup| async move {
+                Self::from_process(command, options, deadline, Some(&startup)).await
+            },
+        )?
+        .await
     }
 
     /// Run `command` and speak SFTP over its standard input and output, as
@@ -416,7 +372,7 @@ impl Sftp {
         deadline: Instant,
         startup: Option<&Startup>,
     ) -> Result<Self> {
-        let spawn_error = crate::ssh::prepare_process(&mut command);
+        let spawn_error = crate::process::prepare_process(&mut command);
         #[cfg(windows)]
         let mut stderr = {
             // Tokio's Windows process stderr uses a blocking thread. Own
@@ -529,7 +485,7 @@ impl Sftp {
         checkpoint: &mut DownloadCheckpoint,
     ) -> Result<u64> {
         let local = local.as_ref();
-        let mut sink = LocalFile {
+        let mut sink = TokioFile {
             opening: Box::pin(open_download(local.to_owned(), checkpoint.offset)),
             file: None,
             pending_write: None,
@@ -550,13 +506,9 @@ impl Sftp {
     ) -> Result<u64> {
         let local = local.as_ref();
         let result = async {
-            let mut file = ::tokio::fs::File::open(local).await.map_err(Error::Local)?;
-            let resume = LocalResume {
-                offset: checkpoint.offset,
-            };
-            let len = file.metadata().await.map_err(Error::Local)?.len();
-            let seek = resume.checked_seek(len).map_err(Error::Local)?;
-            file.seek(seek).await.map_err(Error::Local)?;
+            let file = open_tokio_upload(local, checkpoint.offset)
+                .await
+                .map_err(Error::Local)?;
             self.upload_with(path, file, options, checkpoint).await
         }
         .await;

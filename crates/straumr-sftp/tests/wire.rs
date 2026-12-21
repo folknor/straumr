@@ -4,14 +4,13 @@ mod common;
 
 use common::{attrs, data, fields, handle, names, status, version};
 use proptest::prelude::*;
-use straumr_sftp::session::Session;
-use straumr_sftp::wire::{
-    Capability, Decoder, Extension, Handle, Limits, MAX_PACKET, Message, Reply, Request, StatVfs,
-    init,
+use straumr_sftp::proto::{
+    Capability, Decoder, Extension, MAX_PACKET, Message, Reply, Request, init,
 };
+use straumr_sftp::session::{Answer, Call, Session, calls};
 use straumr_sftp::{
-    Attrs, Error, ExtensionRecord, Extensions, FileType, Limit, Mode, OpenOptions, Owner, PathPair,
-    RemotePath, SymlinkTarget, Times,
+    Attrs, Error, ExtensionRecord, Extensions, FileType, Handle, Limit, Limits, Mode, OpenOptions,
+    Owner, PathPair, RemotePath, StatVfs, SymlinkTarget, Times,
 };
 
 fn decoded(bytes: &[u8]) -> Handle {
@@ -267,8 +266,8 @@ fn a_request_that_is_too_long_leaves_no_trace() {
 fn messages() -> Vec<(Vec<u8>, Message)> {
     let reply = |id, reply| Message::Reply { id, reply };
     let status_of = |message: &[u8]| {
-        Reply::Status(straumr_sftp::wire::Status {
-            code: straumr_sftp::wire::StatusCode::Failure,
+        Reply::Status(straumr_sftp::proto::Status {
+            code: straumr_sftp::proto::StatusCode::Failure,
             message: message.to_vec(),
         })
     };
@@ -277,7 +276,7 @@ fn messages() -> Vec<(Vec<u8>, Message)> {
     let mut name_body = fields().u32(6).u32(2).bytes(b"one").bytes(b"long");
     name_body.0.extend(full_attrs_bytes(0o100_644));
     let name_body = name_body.bytes(b"two").bytes(b"").u32(0);
-    let name = |filename: &[u8], attrs| straumr_sftp::wire::Name {
+    let name = |filename: &[u8], attrs| straumr_sftp::proto::Name {
         filename: filename.to_vec(),
         attrs,
     };
@@ -293,8 +292,8 @@ fn messages() -> Vec<(Vec<u8>, Message)> {
             status(1, u32::MAX),
             reply(
                 1,
-                Reply::Status(straumr_sftp::wire::Status {
-                    code: straumr_sftp::wire::StatusCode::Other(u32::MAX),
+                Reply::Status(straumr_sftp::proto::Status {
+                    code: straumr_sftp::proto::StatusCode::Other(u32::MAX),
                     message: b"text".to_vec(),
                 }),
             ),
@@ -474,22 +473,15 @@ fn ready() -> Session {
 fn replies_may_come_in_any_order() {
     let mut session = ready();
     let first = session
-        .request(&Request::Stat {
-            path: &RemotePath::new(b"a").unwrap(),
-        })
+        .request(calls::stat(&RemotePath::new(b"a").unwrap()))
         .unwrap();
     let second = session
-        .request(&Request::OpenDir {
-            path: &RemotePath::new(b"b").unwrap(),
-        })
+        .request(calls::open_dir(&RemotePath::new(b"b").unwrap()))
         .unwrap();
     session.take_output();
     session.receive(&handle(1, b"h")).unwrap();
     assert_eq!(session.take_reply(first), None);
-    assert_eq!(
-        session.take_reply(second),
-        Some(Reply::Handle(decoded(b"h")))
-    );
+    assert_eq!(session.take_reply(second), Some(Ok(decoded(b"h"))));
     assert_eq!(session.take_reply(second), None);
     session.receive(&attrs(0, 1, 2)).unwrap();
     assert!(session.take_reply(first).is_some());
@@ -497,20 +489,27 @@ fn replies_may_come_in_any_order() {
 }
 
 #[test]
+fn a_foreign_ticket_cannot_consume_a_reply() {
+    let path = common::remote("p");
+    let mut first = ready();
+    let foreign = first.request(calls::stat(&path)).unwrap();
+    let mut second = ready();
+    let ticket = second.request(calls::open_dir(&path)).unwrap();
+    second.take_output();
+    second.receive(&handle(0, b"h")).unwrap();
+    assert_eq!(second.take_reply(foreign), None);
+    assert_eq!(second.take_reply(ticket), Some(Ok(decoded(b"h"))));
+}
+
+#[test]
 fn unfit_replies_end_the_session() {
-    let read = Request::Read {
-        handle: &decoded(b"h"),
-        offset: 0,
-        len: 4,
-    };
-    let open = Request::OpenDir {
-        path: &RemotePath::new(b"p").unwrap(),
-    };
-    let stat = Request::Stat {
-        path: &RemotePath::new(b"p").unwrap(),
-    };
+    let read_handle = decoded(b"h");
+    let path = common::remote("p");
+    let read = calls::read(&read_handle, 0, 4).erase();
+    let open = calls::open_dir(&path).erase();
+    let stat = calls::stat(&path).erase();
     let close_handle = decoded(b"h");
-    let cases: Vec<(Request<'_>, Vec<u8>)> = vec![
+    let cases: Vec<(Call<'_, Answer>, Vec<u8>)> = vec![
         (stat, status(1, 2)),
         (stat, status(0, 0)),
         (stat, handle(0, b"h")),
@@ -518,27 +517,19 @@ fn unfit_replies_end_the_session() {
         (read, data(0, b"")),
         (read, data(0, b"12345")),
         (read, status(0, 0)),
-        (
-            Request::Close {
-                handle: &close_handle,
-            },
-            attrs(0, 1, 1),
-        ),
+        (calls::close(&close_handle).erase(), attrs(0, 1, 1)),
         (stat, version(&[])),
         (stat, [attrs(0, 1, 1), attrs(0, 1, 1)].concat()),
     ];
     for (request, reply) in cases {
         let mut session = ready();
-        session.request(&request).unwrap();
+        session.request(request).unwrap();
         session.take_output();
         let error = session.receive(&reply).unwrap_err();
         assert!(matches!(error, Error::Protocol(_)), "{request:?}: {error}");
         assert!(!error.to_string().contains("not yet sent"));
         assert!(!session.is_usable());
-        assert!(matches!(
-            session.request(&request),
-            Err(Error::Disconnected)
-        ));
+        assert!(matches!(session.request(request), Err(Error::Disconnected)));
         assert!(matches!(
             session.close_abandoned(&decoded(b"h")),
             Err(Error::Disconnected)
@@ -560,7 +551,7 @@ fn only_version_three_will_do() {
     }
     let mut session = Session::new();
     assert!(
-        session.request(&Request::Limits).is_err(),
+        session.request(calls::limits()).is_err(),
         "before the version"
     );
 }
@@ -575,9 +566,7 @@ fn abandoned_handles_are_closed_whenever_they_arrive() {
     // One handle is decoded but not collected, one is still on its way.
     for path in [b"a", b"b"] {
         session
-            .request(&Request::OpenDir {
-                path: &RemotePath::new(path).unwrap(),
-            })
+            .request(calls::open_dir(&RemotePath::new(path).unwrap()))
             .unwrap();
     }
     session.take_output();
@@ -597,15 +586,11 @@ fn outstanding_requests_are_bounded_but_cleanup_still_fits() {
     let mut session = ready();
     for _ in 0..straumr_sftp::session::MAX_OUTSTANDING {
         session
-            .request(&Request::OpenDir {
-                path: &RemotePath::new(b"p").unwrap(),
-            })
+            .request(calls::open_dir(&RemotePath::new(b"p").unwrap()))
             .unwrap();
     }
     assert!(matches!(
-        session.request(&Request::OpenDir {
-            path: &common::remote("p")
-        }),
+        session.request(calls::open_dir(&common::remote("p"))),
         Err(Error::LimitExceeded(Limit::Outstanding))
     ));
     session.take_output();
@@ -624,9 +609,7 @@ fn outstanding_requests_are_bounded_but_cleanup_still_fits() {
 fn output_is_kept_until_it_is_consumed() {
     let mut session = ready();
     session
-        .request(&Request::Stat {
-            path: &RemotePath::new(b"/a").unwrap(),
-        })
+        .request(calls::stat(&RemotePath::new(b"/a").unwrap()))
         .unwrap();
     let whole = session.output().to_vec();
     for at in 0..whole.len() {
@@ -635,9 +618,7 @@ fn output_is_kept_until_it_is_consumed() {
     }
     assert!(session.output().is_empty());
     session
-        .request(&Request::Stat {
-            path: &RemotePath::new(b"/a").unwrap(),
-        })
+        .request(calls::stat(&RemotePath::new(b"/a").unwrap()))
         .unwrap();
     session.consume_output(3);
     assert_eq!(session.take_output()[..1], whole[3..4]);
@@ -654,11 +635,11 @@ proptest! {
         let start = || {
             let mut session = ready();
             for _ in 0..3 {
-                session.request(&Request::OpenDir { path: &RemotePath::new(b"p").unwrap() }).unwrap();
+                session.request(calls::open_dir(&RemotePath::new(b"p").unwrap())).unwrap();
             }
-            session.request(&Request::ReadDir { handle: &decoded(b"h") }).unwrap();
-            session.request(&Request::Read { handle: &decoded(b"h"), offset: 0, len: 9 }).unwrap();
-            session.request(&Request::Stat { path: &RemotePath::new(b"p").unwrap() }).unwrap();
+            session.request(calls::read_dir(&decoded(b"h"))).unwrap();
+            session.request(calls::read(&decoded(b"h"), 0, 9)).unwrap();
+            session.request(calls::stat(&RemotePath::new(b"p").unwrap())).unwrap();
             session.take_output();
             session
         };
@@ -695,14 +676,10 @@ fn a_request_cannot_be_answered_before_it_is_sent() {
     let start = || {
         let mut session = ready();
         session
-            .request(&Request::Stat {
-                path: &RemotePath::new(b"a").unwrap(),
-            })
+            .request(calls::stat(&RemotePath::new(b"a").unwrap()))
             .unwrap();
         session
-            .request(&Request::Stat {
-                path: &RemotePath::new(b"b").unwrap(),
-            })
+            .request(calls::stat(&RemotePath::new(b"b").unwrap()))
             .unwrap();
         session
     };
@@ -724,7 +701,7 @@ fn extension_requests_require_the_advertised_version() {
         session.take_output();
         session.receive(&version(advertised)).unwrap();
         assert!(matches!(
-            session.request(&Request::Limits),
+            session.request(calls::limits()),
             Err(Error::Unsupported(Capability::Extension(required))) if required == extension
         ));
         assert!(session.output().is_empty());
@@ -747,17 +724,15 @@ fn duplicate_extensions_keep_wire_order_and_match_any_advertised_version() {
     );
     assert_eq!(session.extensions().iter().len(), 2);
     assert!(session.extensions().supports(extension));
-    session.request(&Request::Limits).unwrap();
+    session.request(calls::limits()).unwrap();
 }
 
 #[test]
 fn abandoned_replies_are_checked_like_any_other() {
     let short = fields().u32(0).u64(1).message(201);
     for request in [
-        Request::StatVfs {
-            path: &RemotePath::new(b"p").unwrap(),
-        },
-        Request::Limits,
+        calls::stat_vfs(&RemotePath::new(b"p").unwrap()).erase(),
+        calls::limits().erase(),
     ] {
         let extension = request.extension().unwrap();
         let version_data = std::str::from_utf8(extension.version).unwrap();
@@ -766,16 +741,14 @@ fn abandoned_replies_are_checked_like_any_other() {
         session
             .receive(&version(&[(extension.name, version_data)]))
             .unwrap();
-        session.request(&request).unwrap();
+        session.request(request).unwrap();
         session.take_output();
         session.abandon_all().unwrap();
         assert!(session.receive(&short).is_err());
     }
     let mut session = ready();
     session
-        .request(&Request::RealPath {
-            path: &RemotePath::new(b"p").unwrap(),
-        })
+        .request(calls::real_path(&RemotePath::new(b"p").unwrap()))
         .unwrap();
     session.take_output();
     assert!(session.receive(&names(0, &[b"a", b"b"])).is_err());
@@ -787,9 +760,7 @@ fn uncollected_replies_count_as_outstanding() {
     for id in 0..u32::try_from(straumr_sftp::session::MAX_OUTSTANDING).expect("the cap fits a u32")
     {
         session
-            .request(&Request::Stat {
-                path: &RemotePath::new(b"p").unwrap(),
-            })
+            .request(calls::stat(&RemotePath::new(b"p").unwrap()))
             .unwrap();
         session.take_output();
         session.receive(&attrs(id, 1, 1)).unwrap();
@@ -797,9 +768,7 @@ fn uncollected_replies_count_as_outstanding() {
     assert_eq!(session.outstanding(), 0);
     assert!(
         session
-            .request(&Request::Stat {
-                path: &RemotePath::new(b"p").unwrap()
-            })
+            .request(calls::stat(&RemotePath::new(b"p").unwrap()))
             .is_err()
     );
 }

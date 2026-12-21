@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use straumr_sftp::{Result, SessionOptions, Sftp};
 
-use straumr_sftp::wire::kind;
+use straumr_sftp::proto::kinds as kind;
 
 /// A field list being built.
 #[derive(Default, Clone)]

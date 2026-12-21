@@ -3,7 +3,7 @@
 use std::{fmt, io};
 
 use crate::RemotePath;
-use crate::wire::{Extension, StatusCode};
+use crate::proto::{Extension, StatusCode};
 
 /// The SFTP request that the server refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -546,4 +546,8 @@ pub(crate) fn sanitize(bytes: &[u8]) -> String {
 /// As [`sanitize`], on one line.
 pub(crate) fn sanitize_line(bytes: &[u8]) -> String {
     sanitize(bytes).replace('\n', "\\n")
+}
+
+pub(crate) fn protocol(text: impl Into<String>) -> Error {
+    Error::Protocol(text.into())
 }
