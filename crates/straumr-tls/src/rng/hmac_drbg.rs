@@ -18,7 +18,7 @@ use crate::hash::{Digest, Hmac};
 /// SP 800-90A §10.1.2.4 mandates reseeding before the counter exceeds `2^48`
 /// ([`RESEED_INTERVAL`](Self::RESEED_INTERVAL)). This implementation
 /// enforces the limit: once reached, [`generate`](Self::generate) and
-/// `try_fill_bytes` report [`RngError::Unavailable`] until
+/// `try_fill_bytes` report [`RngError::ReseedRequired`] until
 /// [`reseed`](Self::reseed) is called.
 ///
 /// # Production use - fork safety and reseeding
@@ -166,14 +166,14 @@ impl<D: Digest> HmacDrbg<D> {
     /// releases.
     ///
     /// # Errors
-    /// [`RngError::Unavailable`], with `out` untouched, when the requests
+    /// [`RngError::ReseedRequired`], with `out` untouched, when the requests
     /// would take the per-instance count past SP 800-90A's reseed interval
     /// ([`Self::RESEED_INTERVAL`]). Call [`reseed`](Self::reseed) before
     /// that happens.
     pub fn generate(&mut self, out: &mut [u8], additional: &[u8]) -> Result<(), RngError> {
         let requests = out.len().div_ceil(MAX_BYTES_PER_REQUEST).max(1) as u64;
         if self.reseed_counter.saturating_add(requests) > Self::RESEED_INTERVAL {
-            return Err(RngError::Unavailable);
+            return Err(RngError::ReseedRequired);
         }
         if out.len() <= MAX_BYTES_PER_REQUEST {
             self.generate_request(out, additional);
@@ -236,7 +236,7 @@ impl<D: Digest> RngCore for HmacDrbg<D> {
     }
 
     /// The fallible draw: an exhausted reseed interval is
-    /// [`RngError::Unavailable`].
+    /// [`RngError::ReseedRequired`].
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
         self.generate(dest, &[])
     }
@@ -255,10 +255,13 @@ mod tests {
         d.reseed_counter = HmacDrbg::<Sha256>::RESEED_INTERVAL - 1;
         let mut out = [0u8; 16];
         assert_eq!(d.try_fill_bytes(&mut out), Ok(()));
-        assert_eq!(d.try_fill_bytes(&mut out), Err(RngError::Unavailable));
+        assert_eq!(d.try_fill_bytes(&mut out), Err(RngError::ReseedRequired));
         // `generate` reports it too, and leaves the buffer alone.
         let mut untouched = [0x5au8; 16];
-        assert_eq!(d.generate(&mut untouched, b"x"), Err(RngError::Unavailable));
+        assert_eq!(
+            d.generate(&mut untouched, b"x"),
+            Err(RngError::ReseedRequired)
+        );
         assert_eq!(untouched, [0x5a; 16]);
         // A reseed restores it.
         d.reseed(b"fresh-entropy", &[]);

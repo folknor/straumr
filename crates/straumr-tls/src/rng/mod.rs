@@ -42,8 +42,16 @@ pub use hmac_drbg::HmacDrbg;
 pub enum RngError {
     /// A system call or device operation returned an OS error.
     Os(i32),
-    /// The entropy provider did not fulfill the request.
+    /// The entropy provider failed without a more specific diagnostic.
     Unavailable,
+    /// The deterministic generator must be reseeded before it can generate more bytes.
+    ReseedRequired,
+    /// The WebAssembly host reported success but left bytes unwritten.
+    HostUnwritten(&'static str),
+    /// The OS returned zero bytes or a count larger than the requested buffer.
+    InvalidReadCount,
+    /// Windows `ProcessPrng` reported failure.
+    ProcessPrngFailed,
 }
 
 impl core::fmt::Display for RngError {
@@ -51,6 +59,10 @@ impl core::fmt::Display for RngError {
         match self {
             Self::Os(code) => write!(f, "OS entropy failed (error {code})"),
             Self::Unavailable => f.write_str("entropy source unavailable"),
+            Self::ReseedRequired => f.write_str("random generator requires reseeding"),
+            Self::HostUnwritten(kind) => write!(f, "host entropy buffer left unwritten ({kind})"),
+            Self::InvalidReadCount => f.write_str("OS entropy returned an invalid byte count"),
+            Self::ProcessPrngFailed => f.write_str("Windows ProcessPrng failed"),
         }
     }
 }
@@ -212,7 +224,7 @@ impl RngCore for OsRng {
                     return Err(RngError::Os(e));
                 }
                 Err(linux_getrandom::Error::BadCount) => {
-                    return Err(RngError::Unavailable);
+                    return Err(RngError::InvalidReadCount);
                 }
             }
 
@@ -317,7 +329,7 @@ mod os_windows {
             }
             let ok = unsafe { ProcessPrng(dest.as_mut_ptr(), dest.len()) };
             if ok == 0 {
-                return Err(RngError::Unavailable);
+                return Err(RngError::ProcessPrngFailed);
             }
             Ok(())
         }
