@@ -26,8 +26,9 @@ use crate::tls::codec::{
     read_handshake, with_len_u16, with_len_u24,
 };
 use crate::tls::crypto::{
-    HashAlg, KeySchedule, Secret, SuiteParams, certificate_verify_content, finished_verify_data,
-    kex, lookup_suite, psk_binder, psk_from_resumption, tls_exporter, verify_signature,
+    HashAlg, KeySchedule, Secret, SuiteParams, certificate_verify_content, default_suites,
+    finished_verify_data, kex, lookup_suite, psk_binder, psk_from_resumption, tls_exporter,
+    verify_signature,
 };
 use crate::tls::psk::{ExternalPsk, PskKeyExchangeMode, modes_wire};
 use crate::tls::{AlertDescription, Error, ProtocolVersion, SigningKey};
@@ -676,11 +677,12 @@ impl ClientConnection {
         server_name: Option<ReferenceName>,
         rng: &mut R,
     ) -> Result<Self, Error> {
-        let available: Vec<_> = SupportedCipherSuite::ALL
-            .iter()
-            .filter(|s| config.offer_tls12 || s.version() == ProtocolVersion::TLSv1_3)
-            .map(|s| s.params().suite)
-            .collect();
+        // TLS 1.3 suites first; each version in this CPU's default order.
+        let mut available = default_suites(ProtocolVersion::TLSv1_3);
+        if config.offer_tls12 {
+            available.extend(default_suites(ProtocolVersion::TLSv1_2));
+        }
+        let available: Vec<_> = available.iter().map(|p| p.suite).collect();
         let suites = super::select_offered_suites(&config.common.cipher_suites, &available)?;
         let groups = select_offered_groups(&config.groups)?;
         Self::new_with_offer_inner(config, server_name, rng, &suites, &groups, &[])
@@ -2850,7 +2852,12 @@ mod tests {
         let body = c.vec_u24().unwrap();
         let ch = ClientHello::decode(body).unwrap();
 
+        let defaults: Vec<_> = default_suites(ProtocolVersion::TLSv1_3)
+            .iter()
+            .map(|p| p.suite)
+            .collect();
         assert_eq!(ch.cipher_suites.len(), 3);
+        assert_eq!(ch.cipher_suites, defaults);
         assert!(ch.session_id.is_empty());
         for ty in [
             ExtensionType::SERVER_NAME,

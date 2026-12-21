@@ -52,6 +52,36 @@ fn accepts_hello_retry_request_and_resends() {
     assert_eq!(shares[0].0, NamedGroup::SECP256R1);
 }
 
+/// RFC 8446 §4.1.2: CH2 repeats CH1's `cipher_suites` exactly, order
+/// included. The default mixed-version offer lists TLS 1.3 suites first.
+#[test]
+fn retry_repeats_the_default_suite_offer_in_order() {
+    use crate::tls::ProtocolVersion;
+    use crate::tls::crypto::default_suites;
+    fn suites(record: &[u8]) -> Vec<CipherSuite> {
+        let (_, body) = read_handshake(&mut ReadCursor::new(&record[5..])).unwrap();
+        ClientHello::decode(body).unwrap().cipher_suites
+    }
+
+    let mut config = client_config(RootCertStore::new());
+    config.offer_tls12 = true;
+    let mut crng = HmacDrbg::<Sha256>::new(b"hrr-suite-order", b"nonce", &[]);
+    let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
+    let first = suites(&client.write_tls());
+    let defaults: Vec<_> = [ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2]
+        .into_iter()
+        .flat_map(default_suites)
+        .map(|p| p.suite)
+        .collect();
+    assert_eq!(first, defaults);
+
+    // P-384 is offered by default but gets no share, so this retry is legal.
+    let hrr = synthetic_hrr_record(CipherSuite::AES_128_GCM_SHA256, NamedGroup::SECP384R1);
+    client.read_tls(&hrr);
+    client.process_new_packets().unwrap();
+    assert_eq!(suites(&client.write_tls()), first);
+}
+
 /// A second HelloRetryRequest is rejected with `unexpected_message`
 /// (RFC 8446 §4.1.4).
 #[test]

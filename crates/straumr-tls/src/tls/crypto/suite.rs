@@ -3,6 +3,7 @@
 
 use super::schedule::HashAlg;
 use crate::tls::{ProtocolVersion, codec::CipherSuite};
+use alloc::vec::Vec;
 
 /// The record-protection AEAD of a cipher suite. The key length alone does not
 /// identify it - AES-256-GCM and ChaCha20-Poly1305 both take a 32-byte key - so
@@ -81,7 +82,9 @@ macro_rules! implemented_suites {
         }
 
         impl SupportedCipherSuite {
-            /// All implemented suites, grouped by version and in preference order.
+            /// All implemented suites, grouped by version. The order is fixed
+            /// and is not a preference: without a configured list, an endpoint
+            /// ranks the suites by what this CPU runs fast.
             pub const ALL: &'static [Self] = &[$(Self::$variant,)+];
 
             /// Recognizes an implemented suite by wire code point.
@@ -197,14 +200,29 @@ pub(crate) fn lookup(suite: CipherSuite) -> Option<SuiteParams> {
     lookup_any(suite).filter(|params| params.version() == ProtocolVersion::TLSv1_3)
 }
 
-/// The supported suites for a version in descending preference order.
-pub(crate) fn supported_for(version: ProtocolVersion) -> &'static [SuiteParams] {
-    let split = SUITES.partition_point(|params| params.sig_kind.is_none());
-    match version {
-        ProtocolVersion::TLSv1_3 => &SUITES[..split],
-        ProtocolVersion::TLSv1_2 => &SUITES[split..],
-        _ => &[],
-    }
+/// Every suite of a version, in the order an endpoint prefers them when no
+/// list is configured.
+pub(crate) fn default_suites(version: ProtocolVersion) -> Vec<SuiteParams> {
+    ranked(version, crate::cipher::aes_gcm_accelerated())
+}
+
+/// Prefers AES-GCM at either key size when it runs on hardware instructions,
+/// and ChaCha20-Poly1305 when it does not. Measured on x86-64, where the
+/// constant-time software AES-GCM is many times slower than ChaCha20; the
+/// same policy is applied elsewhere. Equal ranks keep the registry order,
+/// ECDSA before RSA.
+fn ranked(version: ProtocolVersion, aes_gcm_accelerated: bool) -> Vec<SuiteParams> {
+    let mut suites: Vec<_> = SUITES
+        .into_iter()
+        .filter(|params| params.version() == version)
+        .collect();
+    suites.sort_by_key(|params| match params.aead {
+        AeadAlg::Aes128Gcm => 1,
+        AeadAlg::Aes256Gcm => 2,
+        AeadAlg::ChaCha20Poly1305 if aes_gcm_accelerated => 3,
+        AeadAlg::ChaCha20Poly1305 => 0,
+    });
+    suites
 }
 
 #[cfg(test)]
@@ -221,7 +239,7 @@ mod tests {
             let params = lookup_any(CipherSuite(suite.codepoint())).unwrap();
             assert_eq!(params.name, suite.name());
             assert!(
-                supported_for(suite.version())
+                default_suites(suite.version())
                     .iter()
                     .any(|row| row.suite == params.suite)
             );
@@ -230,8 +248,8 @@ mod tests {
                 suite.version() == ProtocolVersion::TLSv1_3
             );
         }
-        assert_eq!(supported_for(ProtocolVersion::TLSv1_2).len(), 6);
-        assert_eq!(supported_for(ProtocolVersion::TLSv1_3).len(), 3);
+        assert_eq!(default_suites(ProtocolVersion::TLSv1_2).len(), 6);
+        assert_eq!(default_suites(ProtocolVersion::TLSv1_3).len(), 3);
         assert_eq!(
             SupportedCipherSuite::offer_name(0x002f),
             "TLS_RSA_WITH_AES_128_CBC_SHA"
@@ -241,5 +259,30 @@ mod tests {
         assert_eq!(SupportedCipherSuite::from_codepoint(0x1304), None);
         assert_eq!(SupportedCipherSuite::from_codepoint(0x5600), None);
         assert_eq!(SupportedCipherSuite::from_codepoint(0x00ff), None);
+    }
+
+    #[test]
+    fn default_order_follows_the_aes_gcm_backend() {
+        use SupportedCipherSuite as S;
+        let ids = |version, accelerated| -> Vec<S> {
+            ranked(version, accelerated).iter().map(|p| p.id).collect()
+        };
+        let aes13 = [S::Aes128GcmSha256, S::Aes256GcmSha384];
+        let chacha13 = [S::ChaCha20Poly1305Sha256];
+        let aes12 = [
+            S::EcdheEcdsaAes128GcmSha256,
+            S::EcdheRsaAes128GcmSha256,
+            S::EcdheEcdsaAes256GcmSha384,
+            S::EcdheRsaAes256GcmSha384,
+        ];
+        let chacha12 = [
+            S::EcdheEcdsaChaCha20Poly1305Sha256,
+            S::EcdheRsaChaCha20Poly1305Sha256,
+        ];
+        let (v12, v13) = (ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3);
+        assert_eq!(ids(v13, true), [&aes13[..], &chacha13].concat());
+        assert_eq!(ids(v13, false), [&chacha13[..], &aes13].concat());
+        assert_eq!(ids(v12, true), [&aes12[..], &chacha12].concat());
+        assert_eq!(ids(v12, false), [&chacha12[..], &aes12].concat());
     }
 }

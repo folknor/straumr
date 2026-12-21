@@ -311,7 +311,12 @@ pub struct Config {
     /// preference order.
     pub(crate) alpn_protocols: Vec<Vec<u8>>,
     /// Cipher-suite restriction in preference order.
-    /// `None` (the default) offers the library's full curated set. When set,
+    /// `None` (the default) offers the library's full curated set, TLS 1.3
+    /// suites first and each version ranked for this CPU: AES-GCM before
+    /// ChaCha20-Poly1305 where AES-GCM runs on hardware instructions,
+    /// ChaCha20-Poly1305 first where it does not. An observer can tell the
+    /// two orders apart; set a list for an offer that is the same everywhere.
+    /// When set,
     /// only suites that appear in BOTH this list and the engine's supported set
     /// are offered, ordered by this list - the seam for curl-style `--ciphers`
     /// / `--tls13-ciphers`. Fail-closed: a list that excludes every suite the
@@ -329,8 +334,8 @@ pub struct Config {
     /// client's first that is listed, under
     /// [`prefer_server_cipher_order`](Self::prefer_server_cipher_order)
     /// `= false`), and a client offering none of them is refused
-    /// (`handshake_failure`). The default is the engine's full set in its
-    /// built-in order. The server fails closed like the client: a list
+    /// (`handshake_failure`). The default is the engine's full set in the
+    /// CPU-ranked order above. The server fails closed like the client: a list
     /// naming no suite of any configured version is refused the same way.
     /// A version-spanning TLS server whose list names suites of only one of
     /// TLS 1.2 / TLS 1.3 negotiates that version only - like OpenSSL, which
@@ -339,7 +344,7 @@ pub struct Config {
     pub(crate) cipher_suites: Option<Vec<SupportedCipherSuite>>,
     /// Server: `true` (the default) picks the negotiated cipher suite in the
     /// server's preference order - the order of
-    /// [`cipher_suites`](Self::cipher_suites), or the engine's built-in
+    /// [`cipher_suites`](Self::cipher_suites), or the engine's default
     /// order - from those the client offered. `false` follows the client's
     /// order instead: the first suite of the ClientHello the server accepts
     /// wins.

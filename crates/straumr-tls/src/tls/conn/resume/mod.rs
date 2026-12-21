@@ -23,7 +23,7 @@ pub(super) fn resumption_hash(
     suite: Option<crate::tls::SupportedCipherSuite>,
     len: usize,
 ) -> Option<crate::tls::HashAlg> {
-    use crate::tls::ProtocolVersion;
+    use crate::tls::{HashAlg, ProtocolVersion};
     match suite {
         Some(id)
             if id.version() == ProtocolVersion::TLSv1_3 && id.params().hash.output_len() == len =>
@@ -31,10 +31,11 @@ pub(super) fn resumption_hash(
             Some(id.params().hash)
         }
         Some(_) => None,
-        None => crate::tls::crypto::supported_suites_for(ProtocolVersion::TLSv1_3)
-            .iter()
-            .map(|suite| suite.hash)
-            .find(|h| h.output_len() == len),
+        None => match len {
+            32 => Some(HashAlg::Sha256),
+            48 => Some(HashAlg::Sha384),
+            _ => None,
+        },
     }
 }
 

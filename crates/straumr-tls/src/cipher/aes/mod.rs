@@ -45,6 +45,20 @@ fn detect_backend() -> Backend {
     Backend::Software
 }
 
+/// Whether a key expanded now would run AES-GCM on the CPU's AES and
+/// carry-less multiply instructions. AES instructions alone are not enough:
+/// without the rest of the x86 baseline GHASH stays in software. On Arm the
+/// hardware backend always brings PMULL.
+pub(super) fn gcm_accelerated() -> bool {
+    match detect_backend() {
+        Backend::Software => false,
+        #[cfg(target_arch = "x86_64")]
+        Backend::Hardware { wide } => wide.is_some(),
+        #[cfg(target_arch = "aarch64")]
+        Backend::Hardware { .. } => true,
+    }
+}
+
 /// The AES, GHASH and GCM kernels a key expanded now would get, as
 /// (primitive, kernel) pairs. GHASH and the fused GCM loop take their tier
 /// from the AES key's backend, so all three follow from `detect_backend`.
@@ -381,6 +395,24 @@ mod tests {
             x ^= x >> 27;
             *b = (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
         }
+    }
+
+    /// Checked against the CPU probes, not the dispatcher: the default suite
+    /// order hangs on this answer.
+    #[test]
+    fn gcm_acceleration_needs_aes_and_carryless_multiply() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use crate::cpu;
+            let expect = cpu::sse2() && cpu::ssse3() && cpu::aes() && cpu::pclmulqdq();
+            assert_eq!(gcm_accelerated(), expect);
+            // AES instructions without the wide baseline do not count.
+            wide_x86::test_cap::with(None, || assert!(!gcm_accelerated()));
+        }
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(gcm_accelerated(), crate::cpu::aes());
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        assert!(!gcm_accelerated());
     }
 
     /// On a host with a hardware AES extension, the default backend must agree

@@ -16,6 +16,12 @@ pub use cbc::Cbc;
 pub use chacha20poly1305::ChaCha20Poly1305;
 pub use gcm::Gcm;
 
+/// Whether AES-GCM runs on hardware AES and carry-less multiplies here,
+/// asked of the dispatcher that picks each key's backend.
+pub(crate) fn aes_gcm_accelerated() -> bool {
+    aes::gcm_accelerated()
+}
+
 /// The symmetric kernels this process dispatches to for long messages, as
 /// (primitive, kernel) pairs, under the active CPU profile (including any
 /// `STRAUMR_TEST_CPU` mask). Each name comes from the dispatcher's own

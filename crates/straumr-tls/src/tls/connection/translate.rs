@@ -250,7 +250,7 @@ fn tls13_server_config(cfg: &Config) -> Result<super::super::conn::ServerConfig,
 /// project to no suites at all for one of the versions.
 fn server_suites(cfg: &Config, version: ProtocolVersion) -> Vec<crate::tls::crypto::SuiteParams> {
     match &cfg.cipher_suites {
-        None => crate::tls::crypto::supported_suites_for(version).to_vec(),
+        None => crate::tls::crypto::default_suites(version),
         Some(list) => list
             .iter()
             .map(|s| s.params())

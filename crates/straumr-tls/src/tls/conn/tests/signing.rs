@@ -136,14 +136,20 @@ fn tls12_eddsa_identities_both_ends() {
 
         let mut crng = HmacDrbg::<Sha256>::new(b"eddsa12-client-rng", b"nonce", &[]);
         let srng = HmacDrbg::<Sha256>::new(b"eddsa12-server-rng", b"nonce", &[]);
-        // Every suite offered: the server must land on an ECDSA one.
+        // Every suite offered: the server must land on an ECDSA one, the
+        // first of the default order.
         let mut client = ClientConnection12::new(client_cfg, loopback(), &mut crng).unwrap();
         let mut server = ServerConnection12::new(server_config, srng);
         pump12_with(&mut client, &mut server, |_, _| {}).unwrap();
         assert!(!client.is_handshaking() && !server.is_handshaking());
+        let suite = client.negotiated_cipher_suite().unwrap();
         assert_eq!(
-            client.negotiated_cipher_suite(),
-            Some(crate::tls::SupportedCipherSuite::EcdheEcdsaAes128GcmSha256)
+            suite.params().sig_kind,
+            Some(crate::tls::crypto::SigKind::Ecdsa)
+        );
+        assert_eq!(
+            suite,
+            crate::tls::crypto::default_suites(crate::tls::ProtocolVersion::TLSv1_2)[0].id
         );
         assert_eq!(
             client.peer_signature_scheme(),

@@ -40,7 +40,7 @@ use crate::tls::SigningKey;
 use crate::tls::crypto::lookup_tls12;
 #[cfg(test)]
 use crate::tls::crypto::sign::LeafRsaForm;
-use crate::tls::crypto::{SigKind, SuiteParams, supported_suites_for};
+use crate::tls::crypto::{SigKind, SuiteParams, default_suites};
 #[cfg(test)]
 use crate::tls::limits::MAX_HANDSHAKE_REASSEMBLY;
 use crate::tls::{CertType, SupportedCipherSuite};
@@ -124,7 +124,7 @@ impl ServerConfig12 {
             identity,
             supports_tls13: false,
 
-            cipher_suites: supported_suites_for(crate::tls::ProtocolVersion::TLSv1_2).to_vec(),
+            cipher_suites: default_suites(crate::tls::ProtocolVersion::TLSv1_2),
             groups: NamedGroup::TLS12.to_vec(),
         }
     }

@@ -50,7 +50,7 @@ use crate::tls::codec::{
 use crate::tls::crypto::finished_key;
 use crate::tls::crypto::{
     HashAlg, KeySchedule, Secret, SuiteParams, certificate_verify_content, finished_verify_data,
-    kex, psk_binder, psk_from_resumption, supported_suites_for, tls_exporter,
+    default_suites, kex, psk_binder, psk_from_resumption, tls_exporter,
 };
 use crate::tls::psk::{ExternalPsk, PskKeyExchangeMode};
 use crate::tls::{AlertDescription, Error, ProtocolVersion, SigningKey};
@@ -283,7 +283,7 @@ impl ServerConfig {
 
             preferred_key_exchange_group: None,
             groups: NamedGroup::TLS13.to_vec(),
-            cipher_suites: supported_suites_for(crate::tls::ProtocolVersion::TLSv1_3).to_vec(),
+            cipher_suites: default_suites(crate::tls::ProtocolVersion::TLSv1_3),
             psk_modes: alloc::vec![PskKeyExchangeMode::PskDheKe],
             external_psks: Vec::new(),
         }
@@ -3058,7 +3058,11 @@ mod tests {
             pos: 0,
         };
 
-        let mut server = ServerConnection::new(test_server_config(), rng);
+        // The trace negotiates AES-128-GCM, whatever this CPU would prefer.
+        let mut config = test_server_config();
+        config.cipher_suites =
+            alloc::vec![crate::tls::SupportedCipherSuite::Aes128GcmSha256.params()];
+        let mut server = ServerConnection::new(config, rng);
 
         // Frame the ClientHello as a plaintext handshake record and feed it.
         let mut record = alloc::vec![0x16, 0x03, 0x01];

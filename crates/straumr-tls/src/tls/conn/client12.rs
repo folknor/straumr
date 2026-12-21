@@ -60,7 +60,7 @@ use crate::tls::codec::{
     with_len_u24,
 };
 use crate::tls::crypto::aead12::RecordCrypter12;
-use crate::tls::crypto::{SigKind, SuiteParams, lookup_tls12, supported_suites_for};
+use crate::tls::crypto::{SigKind, SuiteParams, default_suites, lookup_tls12};
 
 use crate::tls::crypto::prf::{
     extended_master_secret, finished_verify_data, master_secret, tls12_exporter,
@@ -433,7 +433,7 @@ impl ClientConnection12 {
         server_name: Option<ReferenceName>,
         rng: &mut R,
     ) -> Result<Self, Error> {
-        let suites: Vec<CipherSuite> = supported_suites_for(crate::tls::ProtocolVersion::TLSv1_2)
+        let suites: Vec<CipherSuite> = default_suites(crate::tls::ProtocolVersion::TLSv1_2)
             .iter()
             .map(|p| p.suite)
             .collect();
@@ -2066,8 +2066,13 @@ mod tests {
         let body = cur.vec_u24().unwrap();
         let ch = ClientHello::decode(body).unwrap();
 
-        // Six AEAD-ECDHE suites - in registry preference order.
+        // Six AEAD-ECDHE suites, in this CPU's default order.
+        let defaults: Vec<_> = default_suites(crate::tls::ProtocolVersion::TLSv1_2)
+            .iter()
+            .map(|p| p.suite)
+            .collect();
         assert_eq!(ch.cipher_suites.len(), 6);
+        assert_eq!(ch.cipher_suites, defaults);
         assert!(ch.session_id.is_empty());
 
         // The required extension set: SNI, supported_groups,

@@ -26,7 +26,7 @@ says how they measure), with calibration figures from this host noted:
 
 | Finding | Benches | First reading |
 |---|---|---|
-| PERF-001 | `tls-bulk`, `tls-handshake`, `digest`, `mlkem` | Poly1305 is still scalar under the sandybridge mask; measure with `--build x86-64`, see the entry |
+| PERF-001 | `tls-bulk`, `tls-handshake`, `digest`, `mlkem` | what is left needs a real Sandy Bridge; measure with `--build x86-64` elsewhere, see the entry |
 | PERF-002 | `ct-eq` | 13 ns per 48-byte compare |
 | PERF-006 | `http-send` | 15 us per h1 request, 17 us per h2 |
 | PERF-008 | `sftp-decode` | straddled 32 KiB replies: `planned_surviving_bytes_moved` / `bytes` = 0.45 |
@@ -63,22 +63,37 @@ On a real Sandy Bridge (the Xeon E5-1650) the numbers are still to be taken: `br
 --build sandybridge --mask none`, with `--algo sha256` and `sha512`, against the
 same with `--mask portable`, and again with `--chunk 64` (`128` for SHA-512).
 
-What is left, as sparred and agreed:
+- **Default suite order** follows the AES-GCM backend, for both TLS versions:
+  AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305 with hardware AES-GCM, and
+  ChaCha20-Poly1305 first without it. `tls-bulk`: AES-256-GCM 0.70 s against
+  ChaCha20 3.3 s per 2 GiB under the sandybridge mask; AES-128-GCM 2.4 s
+  against ChaCha20 0.15 s per 64 MiB under the portable one. On AArch64 the
+  order is an extrapolation, nothing was measured there.
 
-- **Poly1305.** After the ChaCha kernel, the scalar radix-2^44 MAC is about
-  37% of the AEAD's primitive time under the mask (256 MiB: Poly1305 63 ms,
-  ChaCha20 107 ms, release build, this host). A two-lane radix-2^26 SSE2/AVX
-  kernel at the gain published for this generation would make the AEAD about
-  15% faster, the bar agreed for doing it. Measure seal and open at record
-  sizes, not the raw MAC; prove the `pmuludq` input bounds and keep the final
-  reduction branch-free. The 37% was not taken with the plain build: take it
-  again before deciding, since it decides whether 15% is reachable.
-- **TLS 1.2 suite order.** Static today: AES-128-GCM, ChaCha20-Poly1305,
-  AES-256-GCM (`tls/crypto/suite.rs`). A CPU-aware default must key on the
-  AEAD tier actually available, not `cpu::aes()`: the accelerated AES-GCM
-  tier (`wide_x86::detect`) also needs PCLMULQDQ and SSSE3. It is local
-  policy: honour explicit suite lists, the configured ordering authority and
-  a resumed session's suite.
+Decided against, for now: **a two-lane radix-2^26 SSE2/AVX Poly1305 kernel.**
+The bar was 15% on the whole AEAD. With the MAC made a no-op, `tls-bulk` goes
+from 3.3 s to 2.4 s per 2 GiB (16 KiB records) and from 526 ms to 388 ms per
+256 MiB (1 KiB records), so the MAC is about 27% of that wall. 15% less wall
+needs a MAC 2.2 to 2.3 times as fast, 15% more throughput about twice as fast.
+The schoolbook kernel needs 25 `pmuludq` per two blocks, 12.5 a block, against
+nine 64-bit multiplies a block in the scalar code, which already runs four
+stripes; Sandy Bridge starts one of either per cycle. Those are floors, not
+measured speeds: the kernel could still win if the scalar loop runs far above
+its floor there.
+
+What is left all needs a real Sandy Bridge:
+
+- The digest numbers above.
+- Cycles per block of the scalar Poly1305 loop. Near nine, the vector kernel is
+  dead; far above it, look again at that kernel, a Karatsuba form with fewer
+  multiplies, and tuning the scalar loop.
+- Stitching scalar Poly1305 into the XMM ChaCha20 kernel, so that integer
+  multiplies and vector work overlap. It depends on spare issue width, which
+  this host cannot show. Measure seal and open at both record sizes.
+
+A server could also follow a client that lists ChaCha20 first, as OpenSSL's
+`SSL_OP_PRIORITIZE_CHACHA` does, which spares a phone without AES instructions.
+That is a new server mode, left out of the default-order change.
 
 Sandy Bridge figures here come from masked runs on a newer host; crossover
 and throughput claims still want a run on the real machine.

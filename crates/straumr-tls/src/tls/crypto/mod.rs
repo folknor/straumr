@@ -34,6 +34,6 @@ pub(crate) use sign::{certificate_verify_content, verify_signature, verify_signa
 pub use suite::SupportedCipherSuite;
 #[allow(unused_imports)]
 pub(crate) use suite::{
-    AeadAlg, SigKind, SuiteParams, lookup as lookup_suite, lookup_any as lookup_any_suite,
-    lookup_tls12, restriction_allows, supported_for as supported_suites_for,
+    AeadAlg, SigKind, SuiteParams, default_suites, lookup as lookup_suite,
+    lookup_any as lookup_any_suite, lookup_tls12, restriction_allows,
 };

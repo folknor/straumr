@@ -53,11 +53,16 @@ fn auto_server_eddsa_serves_tls13_and_tls12() {
         drive_pair(&mut c12, &mut s12);
         assert!(c12.is_handshake_complete() && s12.is_handshake_complete());
         assert_eq!(s12.negotiated_version(), Some(ProtocolVersion::TLSv1_2));
-        // An ECDHE_ECDSA suite (RFC 8422 §2.2), signed under the key's
-        // own scheme.
+        // An ECDHE_ECDSA suite (RFC 8422 §2.2), the first of the default
+        // order, signed under the key's own scheme.
+        let suite = c12.negotiated_cipher_suite().unwrap();
         assert_eq!(
-            c12.negotiated_cipher_suite(),
-            Some(SupportedCipherSuite::EcdheEcdsaAes128GcmSha256)
+            suite.params().sig_kind,
+            Some(crate::tls::crypto::SigKind::Ecdsa)
+        );
+        assert_eq!(
+            suite,
+            crate::tls::crypto::default_suites(ProtocolVersion::TLSv1_2)[0].id
         );
         assert_eq!(c12.peer_signature_scheme(), Some(*scheme));
     }
