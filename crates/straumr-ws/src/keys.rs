@@ -19,9 +19,9 @@ use sha1::{Digest, Sha1};
 
 use crate::WsError;
 
-pub(crate) type MaskEntropy = dyn Fn(&mut [u8]) -> Result<(), WsError> + Send + Sync;
+pub(crate) type Entropy = dyn Fn(&mut [u8]) -> Result<(), WsError> + Send + Sync;
 
-pub(crate) fn fill_entropy(source: Option<&MaskEntropy>, dest: &mut [u8]) -> Result<(), WsError> {
+pub(crate) fn fill_entropy(source: Option<&Entropy>, dest: &mut [u8]) -> Result<(), WsError> {
     match source {
         Some(fill) => fill(dest),
         None => getrandom::fill(dest)
@@ -30,6 +30,12 @@ pub(crate) fn fill_entropy(source: Option<&MaskEntropy>, dest: &mut [u8]) -> Res
             })
             .map_err(|_| WsError::RandomUnavailable),
     }
+}
+
+pub(crate) fn opening_nonce(source: Option<&Entropy>) -> Result<[u8; 16], WsError> {
+    let mut nonce = [0; 16];
+    fill_entropy(source, &mut nonce)?;
+    Ok(nonce)
 }
 
 /// Keys drawn from the OS per refill: 256 keys.
@@ -47,7 +53,7 @@ pub(crate) enum MaskGen {
     Batched {
         pool: Vec<u8>,
         used: usize,
-        source: Option<Arc<MaskEntropy>>,
+        source: Option<Arc<Entropy>>,
     },
 }
 
@@ -67,7 +73,7 @@ impl MaskGen {
         Self::from_source(None).ok()
     }
 
-    pub(crate) fn from_source(source: Option<Arc<MaskEntropy>>) -> Result<Self, WsError> {
+    pub(crate) fn from_source(source: Option<Arc<Entropy>>) -> Result<Self, WsError> {
         // budget: fixed: `OS_BATCH`
         let mut pool = std::vec![0u8; OS_BATCH];
         if let Err(error) = fill_entropy(source.as_deref(), &mut pool) {

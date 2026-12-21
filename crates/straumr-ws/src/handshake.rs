@@ -24,7 +24,7 @@ use crate::{
     grammar::{self, is_token},
     head::{self, is_visible},
     keepalive::Keepalive,
-    keys::fill_entropy,
+    keys::{Entropy, opening_nonce},
     limits::Limits,
 };
 use base64_022::{Engine, engine::general_purpose::STANDARD};
@@ -772,15 +772,11 @@ impl<'s> Iterator for ResponseFields<'s> {
 /// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct ClientHandshake {
-    key: [u8; 24],
-    expected: AcceptKey,
+    opening: Option<([u8; 24], AcceptKey)>,
     protocols: Vec<String>,
     origin: Option<String>,
     /// Extra request headers, validated at write.
     headers: Vec<(String, Vec<u8>)>,
-    /// Set when the OS random source failed: the nonce is not random, so
-    /// the request is never written.
-    unusable: bool,
     /// What the resulting connection starts with.
     limits: Limits,
     keepalive: Keepalive,
@@ -805,11 +801,7 @@ impl ClientHandshake {
     /// ```
     #[must_use]
     pub fn new() -> Self {
-        Self::try_new().unwrap_or_else(|_| {
-            let mut handshake = Self::with_nonce([0; 16]);
-            handshake.unusable = true;
-            handshake
-        })
+        Self::try_new().unwrap_or_else(|_| Self::template())
     }
 
     /// A handshake with a fresh nonce from the operating system's
@@ -827,9 +819,36 @@ impl ClientHandshake {
     /// # Ok::<(), straumr_ws::HandshakeError>(())
     /// ```
     pub fn try_new() -> Result<Self, HandshakeError> {
-        let mut nonce = [0u8; 16];
-        fill_entropy(None, &mut nonce).map_err(|_| HandshakeError::RandomUnavailable)?;
-        Ok(Self::with_nonce(nonce))
+        Ok(Self::with_nonce(Self::draw_nonce(None)?))
+    }
+
+    /// A handshake with a fresh nonce from a caller's cryptographically secure source.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HandshakeError::RandomUnavailable`] if the source fails.
+    pub fn try_with_entropy(fill: &Entropy) -> Result<Self, HandshakeError> {
+        Ok(Self::with_nonce(Self::draw_nonce(Some(fill))?))
+    }
+
+    fn draw_nonce(source: Option<&Entropy>) -> Result<[u8; 16], HandshakeError> {
+        opening_nonce(source).map_err(|_| HandshakeError::RandomUnavailable)
+    }
+
+    /// Request options for a dialer, which draws a fresh nonce on each opening.
+    ///
+    /// Calling [`Self::write_request`] or [`Self::verify`] directly on a template
+    /// returns [`HandshakeError::RandomUnavailable`].
+    #[must_use]
+    pub const fn template() -> Self {
+        Self {
+            opening: None,
+            protocols: Vec::new(),
+            origin: None,
+            headers: Vec::new(),
+            limits: Limits::new(),
+            keepalive: Keepalive::new(),
+        }
     }
 
     /// A handshake with a caller-chosen 16-byte nonce. RFC 6455 requires
@@ -845,34 +864,19 @@ impl ClientHandshake {
             .encode_slice(nonce, &mut key)
             .expect("16 bytes encode to 24 bytes");
         Self {
-            expected: accept_key(&key),
-            key,
-            protocols: Vec::new(),
-            origin: None,
-            headers: Vec::new(),
-            unusable: false,
-            limits: Limits::new(),
-            keepalive: Keepalive::new(),
+            opening: Some((key, accept_key(&key))),
+            ..Self::template()
         }
     }
 
-    /// The same request with a fresh nonce.
+    /// Resolve the request options with a fresh nonce from the dialer's source.
     #[cfg(feature = "dial")]
-    pub(crate) fn renewed(&self) -> Result<Self, HandshakeError> {
-        let mut nonce = [0; 16];
-        fill_entropy(None, &mut nonce).map_err(|_| HandshakeError::RandomUnavailable)?;
-        Ok(self.with_fresh_nonce(nonce))
-    }
-
-    #[cfg(feature = "dial")]
-    pub(crate) fn with_fresh_nonce(&self, nonce: [u8; 16]) -> Self {
-        let fresh = Self::with_nonce(nonce);
-        Self {
-            key: fresh.key,
-            expected: fresh.expected,
-            unusable: false,
+    pub(crate) fn renewed(&self, source: Option<&Entropy>) -> Result<Self, HandshakeError> {
+        let fresh = Self::with_nonce(Self::draw_nonce(source)?);
+        Ok(Self {
+            opening: fresh.opening,
             ..self.clone()
-        }
+        })
     }
 
     #[cfg(feature = "dial")]
@@ -982,14 +986,17 @@ impl ClientHandshake {
         self
     }
 
-    /// The `Sec-WebSocket-Key` value sent.
+    /// The `Sec-WebSocket-Key` value, or an empty string before a nonce is available.
     ///
     /// # Examples
     ///
     /// See [`ClientHandshake`].
     #[must_use]
     pub fn key(&self) -> &str {
-        core::str::from_utf8(&self.key).unwrap_or("")
+        self.opening
+            .as_ref()
+            .and_then(|(key, _)| core::str::from_utf8(key).ok())
+            .unwrap_or("")
     }
 
     /// Writes the opening request for `path` on `host` (the `Host` value,
@@ -1011,9 +1018,10 @@ impl ClientHandshake {
         path: &str,
         out: &mut Vec<u8>,
     ) -> Result<(), HandshakeError> {
-        if self.unusable {
-            return Err(HandshakeError::RandomUnavailable);
-        }
+        let (key, _) = self
+            .opening
+            .as_ref()
+            .ok_or(HandshakeError::RandomUnavailable)?;
         let origin_ok = self
             .origin
             .as_deref()
@@ -1035,7 +1043,7 @@ impl ClientHandshake {
         out.extend_from_slice(
             b"\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-key: ",
         );
-        out.extend_from_slice(&self.key);
+        out.extend_from_slice(key);
         out.extend_from_slice(b"\r\nsec-websocket-version: 13\r\n");
         if let Some(origin) = &self.origin {
             out.extend_from_slice(b"origin: ");
@@ -1161,6 +1169,10 @@ impl ClientHandshake {
     where
         I: IntoIterator<Item = (&'h str, &'h [u8])>,
     {
+        let (_, expected) = self
+            .opening
+            .as_ref()
+            .ok_or(HandshakeError::RandomUnavailable)?;
         if status != 101 {
             return Err(HandshakeError::NotSwitching(status));
         }
@@ -1180,7 +1192,7 @@ impl ClientHandshake {
                 connection.read(value, b"upgrade", is_token);
             } else if name.eq_ignore_ascii_case("sec-websocket-accept") {
                 accepts += 1;
-                accept_ok = value == self.expected.as_bytes();
+                accept_ok = value == expected.as_bytes();
             } else if name.eq_ignore_ascii_case("sec-websocket-extensions") {
                 // None was offered, so the field itself is a violation.
                 return Err(HandshakeError::UnexpectedExtension);

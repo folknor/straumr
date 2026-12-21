@@ -19,14 +19,14 @@ use straumr_http::{
 };
 
 use crate::{
+    WsError,
     conn::Connection,
     error::HandshakeError,
     handshake::ClientHandshake,
     head::{self, Refusal},
+    keys::Entropy,
     url::WsUrl,
 };
-
-type Entropy = dyn Fn(&mut [u8]) -> Result<(), HandshakeError> + Send + Sync;
 
 /// How connections are opened: the route, the TLS trust, and the deadline.
 /// Keep one for many connections; clones share the loaded trust roots.
@@ -44,7 +44,7 @@ type Entropy = dyn Fn(&mut [u8]) -> Result<(), HandshakeError> + Send + Sync;
 /// use straumr_ws::{ClientHandshake, Dialer, blocking};
 ///
 /// let dialer = Dialer::new().with_timeout(Duration::from_secs(10));
-/// let request = ClientHandshake::new()
+/// let request = ClientHandshake::template()
 ///     .with_protocols(&["jmap"])
 ///     .with_header("authorization", b"Bearer t0k3n");
 /// let (mut ws, protocol) = blocking::dial("wss://mail.example/ws", &request, &dialer)?;
@@ -109,7 +109,7 @@ impl Dialer {
     /// the connection's masking keys.
     pub fn with_entropy(
         mut self,
-        fill: impl Fn(&mut [u8]) -> Result<(), HandshakeError> + Send + Sync + 'static,
+        fill: impl Fn(&mut [u8]) -> Result<(), WsError> + Send + Sync + 'static,
     ) -> Self {
         self.entropy = Some(Arc::new(fill));
         self
@@ -216,13 +216,9 @@ impl Dialer {
             .ok_or(DialError::DeadlineOverflow)?;
         // All that can be wrong with the request, before anything is dialled.
         let url = WsUrl::parse(url).map_err(DialError::Invalid)?;
-        let handshake = if let Some(fill) = &self.entropy {
-            let mut nonce = [0; 16];
-            fill(&mut nonce).map_err(DialError::Invalid)?;
-            handshake.with_fresh_nonce(nonce)
-        } else {
-            handshake.renewed().map_err(DialError::Invalid)?
-        };
+        let handshake = handshake
+            .renewed(self.entropy.as_deref())
+            .map_err(DialError::Invalid)?;
         // It is for a proxy, and this request goes to the server.
         if handshake.has_header("proxy-authorization") {
             return Err(DialError::Invalid(HandshakeError::ProxyCredentialToServer));
@@ -232,9 +228,7 @@ impl Dialer {
             .write_request(url.authority(), url.target(), &mut request)
             .map_err(DialError::Invalid)?;
         let connection = if let Some(fill) = self.entropy.clone() {
-            handshake.connection_with_entropy(move |dest| {
-                fill(dest).map_err(|_| crate::WsError::RandomUnavailable)
-            })
+            handshake.connection_with_entropy(move |dest| fill(dest))
         } else {
             handshake.connection()
         }
@@ -428,7 +422,7 @@ pub enum Stage {
 /// ```
 /// use straumr_ws::{ClientHandshake, DialError, Dialer, HandshakeError, blocking};
 ///
-/// match blocking::dial("http://a.example/", &ClientHandshake::new(), &Dialer::new()) {
+/// match blocking::dial("http://a.example/", &ClientHandshake::template(), &Dialer::new()) {
 ///     Err(DialError::Invalid(e)) => assert_eq!(e, HandshakeError::InvalidScheme),
 ///     Err(DialError::Refused(r)) if r.status() == 401 => println!("log in again"),
 ///     Err(DialError::Tls { certificate: true, .. }) => println!("not trusted"),
@@ -538,7 +532,7 @@ pub(crate) mod blocking {
     /// #     ws.send_text("hello").unwrap();
     /// # });
     /// let url = format!("ws://{addr}/devtools/page/1");
-    /// let (mut ws, _) = blocking::dial(&url, &ClientHandshake::new(), &Dialer::new())?;
+    /// let (mut ws, _) = blocking::dial(&url, &ClientHandshake::template(), &Dialer::new())?;
     /// assert_eq!(ws.read()?, Message::text("hello"));
     /// # server.join().unwrap();
     /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -575,7 +569,7 @@ pub(crate) mod blocking {
     /// # use straumr_ws::{ClientHandshake, Dialer, blocking};
     /// use std::time::Duration;
     ///
-    /// let (mut ws, _) = blocking::dial("ws://a.example/", &ClientHandshake::new(), &Dialer::new())?;
+    /// let (mut ws, _) = blocking::dial("ws://a.example/", &ClientHandshake::template(), &Dialer::new())?;
     /// ws.get_mut().set_read_timeout(Some(Duration::from_secs(5)));
     /// match ws.read() {
     ///     Err(e) if e.is_timeout() => println!("nothing yet"),
@@ -630,7 +624,7 @@ pub(crate) mod blocking {
         ///
         /// ```no_run
         /// # use straumr_ws::{ClientHandshake, Dialer, blocking};
-        /// let (mut ws, _) = blocking::dial("ws://a.example/", &ClientHandshake::new(), &Dialer::new())?;
+        /// let (mut ws, _) = blocking::dial("ws://a.example/", &ClientHandshake::template(), &Dialer::new())?;
         /// ws.finish()?;
         /// ws.into_inner().shutdown()?;
         /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -716,7 +710,7 @@ pub(crate) mod tokio {
     /// #     let mut ws = ws::accept(listener.accept().await.unwrap().0).await.unwrap();
     /// #     ws.send("hello").await.unwrap();
     /// # });
-    /// let request = ClientHandshake::new().with_header("authorization", b"Bearer t0k3n");
+    /// let request = ClientHandshake::template().with_header("authorization", b"Bearer t0k3n");
     /// let (mut ws, _) = ws::dial(&format!("ws://{addr}/ws"), &request, &Dialer::new()).await?;
     /// assert_eq!(ws.recv().await.transpose()?, Some(Message::text("hello")));
     /// # server.await?;
@@ -838,6 +832,27 @@ mod tests {
     }
 
     #[test]
+    fn dial_template_draws_nonce_then_mask_batch_from_one_source() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let expected = [16, 1024, 16, 1024];
+        let draws = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&draws);
+        let dialer = Dialer::new().with_entropy(move |bytes| {
+            let index = observed.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(bytes.len(), expected[index]);
+            bytes.fill(u8::try_from(index).unwrap());
+            Ok(())
+        });
+        let template = ClientHandshake::template();
+        let prepare = || dialer.prepare("ws://example.test/", &template, Driver::Blocking);
+        let first = prepare().unwrap();
+        let second = prepare().unwrap();
+        assert_ne!(first.handshake.key(), second.handshake.key());
+        assert_eq!(draws.load(Ordering::Relaxed), expected.len());
+    }
+
+    #[test]
     fn test_dial_types_are_send_and_sync() {
         fn both<T: Send + Sync>() {}
         #[cfg(feature = "tokio")]
@@ -845,6 +860,6 @@ mod tests {
         both::<Dialer>();
         both::<DialError>();
         #[cfg(feature = "tokio")]
-        send(&Dialer::new().open("", &ClientHandshake::new()));
+        send(&Dialer::new().open("", &ClientHandshake::template()));
     }
 }

@@ -7,7 +7,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dialer = Dialer::new().with_timeout(TIMEOUT);
     let url = format!("ws://{ADDRESS}/ws");
-    let (mut ws, _) = blocking::dial(&url, &ClientHandshake::new(), &dialer)?;
+    let (mut ws, _) = blocking::dial(&url, &ClientHandshake::template(), &dialer)?;
     ws.get_mut().set_read_timeout(Some(TIMEOUT));
     ws.get_mut().set_write_timeout(Some(TIMEOUT));
     ws.send_text("hello")?;
