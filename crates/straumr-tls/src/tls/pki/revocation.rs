@@ -306,7 +306,7 @@ pub(crate) fn check_stapled_ocsp_for_issuer(
             // the selected path's remaining allowance and CRL memo.
             check_revocation(
                 &responder,
-                &verified.issuer_key,
+                &super::search::IssuerKey::new(verified.issuer_key),
                 issuer.identity.key_usage,
                 crls,
                 CheckTime::At(now),
@@ -331,7 +331,7 @@ pub(crate) fn check_stapled_ocsp_for_issuer(
 /// key and policy. Any usable list can establish revocation.
 pub(super) fn check_revocation(
     cert: &CertFields<'_>,
-    issuer_key: &AnyPublicKey,
+    issuer: &super::search::IssuerKey,
     issuer_key_usage: KeyUsage,
     crls: &CrlStore,
     now: CheckTime<'_>,
@@ -341,7 +341,7 @@ pub(super) fn check_revocation(
     let Coverage::Lists(candidates) = crls.coverage(cert.issuer, issuer_key_usage)? else {
         return Ok(());
     };
-    let issuer_digest = crate::hash::sha256(&issuer_key.to_spki_der());
+    let (issuer_key, issuer_digest) = (issuer.key(), issuer.digest());
     let mut usable = false;
     use straumr_diagnostics::{CrlRejection, Event, report};
     for (id, crl) in candidates {

@@ -27,7 +27,7 @@ struct Candidate<'a> {
     index: usize,
     cert: CertFields<'a>,
     fingerprint: Fingerprint,
-    key: AnyPublicKey,
+    key: IssuerKey,
 }
 
 /// Only isolated path tests can waive validity and CRL currency checks.
@@ -80,6 +80,33 @@ impl<'a> Verifier<'a> {
 
 type Fingerprint = [u8; 32];
 
+/// An issuer's key with the digest that names it in the signature memos:
+/// SHA-256 of the key's canonical SPKI encoding, so one key sent in two
+/// encodings (an EC point compressed and not) is one memo entry and one
+/// charge. Made together and only together, so a cached verdict can never
+/// be looked up with another key's digest.
+#[derive(Clone)]
+pub(crate) struct IssuerKey {
+    key: AnyPublicKey,
+    digest: Fingerprint,
+}
+
+impl IssuerKey {
+    pub(crate) fn new(key: AnyPublicKey) -> Self {
+        let digest = crate::hash::sha256(&key.to_spki_der());
+        Self { key, digest }
+    }
+    pub(crate) fn key(&self) -> &AnyPublicKey {
+        &self.key
+    }
+    pub(crate) fn into_key(self) -> AnyPublicKey {
+        self.key
+    }
+    pub(super) fn digest(&self) -> Fingerprint {
+        self.digest
+    }
+}
+
 pub(super) struct Work {
     pub limits: &'static VerifyLimits,
     edges: Vec<(usize, Fingerprint, Result<(), PathError>)>,
@@ -116,10 +143,10 @@ impl Work {
         &mut self,
         child: usize,
         cert: &CertFields<'_>,
-        key: &AnyPublicKey,
+        issuer: &IssuerKey,
         policy: &SignaturePolicy,
     ) -> Result<(), PathError> {
-        let digest = crate::hash::sha256(&key.to_spki_der());
+        let (key, digest) = (issuer.key(), issuer.digest());
         if let Some((_, _, verdict)) = self
             .edges
             .iter()
@@ -300,7 +327,7 @@ impl Verifier<'_> {
             fingerprint,
             index,
             cert,
-            key,
+            key: IssuerKey::new(key),
         })
     }
 
@@ -354,7 +381,7 @@ impl Verifier<'_> {
         let target = candidates.swap_remove(0);
         Ok(VerifiedChain {
             leaf: target.cert,
-            leaf_key: target.key,
+            leaf_key: target.key.into_key(),
             leaf_issuer: LeafIssuer {
                 identity,
                 signatures: work.signatures,
@@ -462,7 +489,7 @@ impl Verifier<'_> {
                     | PathError::ExactAnchorRequired
             )
         {
-            let spki = leaf.key.to_spki_der();
+            let spki = leaf.key.key().to_spki_der();
             if !self
                 .roots
                 .anchors_with_subject(leaf.cert.subject)
@@ -481,7 +508,7 @@ impl Verifier<'_> {
     fn check_edge(
         &self,
         child: &Candidate<'_>,
-        key: &AnyPublicKey,
+        key: &IssuerKey,
         usage: KeyUsage,
         work: &mut Work,
     ) -> Result<(), PathError> {
@@ -639,9 +666,11 @@ mod tests {
             false,
         )
         .unwrap();
-        let key = SignaturePolicy::modern()
-            .key_from_spki(cert.spki_der().unwrap())
-            .unwrap();
+        let key = IssuerKey::new(
+            SignaturePolicy::modern()
+                .key_from_spki(cert.spki_der().unwrap())
+                .unwrap(),
+        );
         let cert = Certificate::decode_checked(cert.to_der()).unwrap().fields;
         let policy = SignaturePolicy::empty();
         let mut work = Work::new();

@@ -1,8 +1,9 @@
 //! A store of trusted root certificates (trust anchors).
 
 use super::error::{PathError, StoreError};
+use super::search::IssuerKey;
 use crate::x509::cert::{CaConstraints, ParsedCert, PolicyLimits};
-use crate::x509::{AnyPublicKey, Certificate, KeyUsage, cert::CaRole};
+use crate::x509::{Certificate, KeyUsage, cert::CaRole};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -20,7 +21,8 @@ use alloc::vec::Vec;
 #[derive(Clone)]
 pub(crate) struct TrustAnchor {
     pub(crate) subject_der: Vec<u8>,
-    pub(crate) key: AnyPublicKey,
+    /// The key, and its memo digest, taken once here rather than per use.
+    pub(crate) key: IssuerKey,
     /// The anchor's `SubjectPublicKeyInfo` exactly as encoded in the root
     /// certificate (full TLV). Retained so a leaf that anchors *directly* on
     /// this root can be checked against an OCSP `CertID` - whose
@@ -174,7 +176,7 @@ impl RootCertStore {
             .push(self.anchors.len());
         Arc::make_mut(&mut self.anchors).push(TrustAnchor {
             subject_der,
-            key,
+            key: IssuerKey::new(key),
             spki_der,
             cert_sha256,
             constraints,
