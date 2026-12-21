@@ -71,7 +71,7 @@ pub(crate) trait PublicModulus {
 /// that would leak the magnitude of `s` relative to `n`.
 pub(crate) fn ct_lt_be(a: &[u8], b: &[u8]) -> bool {
     debug_assert_eq!(a.len(), b.len());
-    // `lt` is set (low bit 1) once a strictly-smaller higher-order byte has
+    // `lt` is all ones once a strictly-smaller higher-order byte has
     // been seen, `gt` likewise for strictly-greater. Only the first differing
     // position (scanning MSB -> LSB) may flip a flag, since each update is
     // gated on neither flag being set yet; the final `lt` is therefore the
@@ -80,15 +80,10 @@ pub(crate) fn ct_lt_be(a: &[u8], b: &[u8]) -> bool {
     let mut gt: u8 = 0;
     for (&x, &y) in a.iter().zip(b.iter()) {
         let undecided = !(lt | gt);
-        lt |= undecided & ct_lt_u8(x, y);
-        gt |= undecided & ct_lt_u8(y, x);
+        lt |= undecided & x.ct_lt(&y).to_mask_u8();
+        gt |= undecided & y.ct_lt(&x).to_mask_u8();
     }
     (lt & 1) == 1
-}
-
-#[inline]
-fn ct_lt_u8(a: u8, b: u8) -> u8 {
-    0u8.wrapping_sub(a.ct_lt(&b).unwrap_u8())
 }
 
 /// The raw RSA private operation (`c^d mod n`) plus modulus metadata.

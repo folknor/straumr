@@ -1,0 +1,51 @@
+use super::{ConstantTimeEq, ConstantTimeLess, declassify_value};
+
+/// Returns the unpadded length of PKCS#7 data with 16-byte blocks.
+///
+/// The input length is public. For aligned, nonempty inputs the entire last
+/// block is checked before releasing the verdict and, on success, the length.
+/// The caller owns the buffer and handles rejection and wiping.
+pub(crate) fn pkcs7_unpad(buf: &[u8]) -> Option<usize> {
+    const BLOCK_SIZE: u8 = 16;
+    let block_size = usize::from(BLOCK_SIZE);
+    let len = buf.len();
+    if len == 0 || !len.is_multiple_of(block_size) {
+        return None;
+    }
+
+    let pad = buf[len - 1];
+    let mut mismatch = 0;
+    for (position, &byte) in (1..=BLOCK_SIZE).zip(buf[len - block_size..].iter().rev()) {
+        mismatch |= position.ct_le(&pad).to_mask_u8() & (byte ^ pad);
+    }
+
+    let valid = 1.ct_le(&pad) & pad.ct_le(&BLOCK_SIZE) & mismatch.ct_eq(&0);
+    valid
+        .declassify()
+        .then(|| len - usize::from(declassify_value(pad)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_every_padding_length_and_position() {
+        assert_eq!(pkcs7_unpad(&[]), None);
+        assert_eq!(pkcs7_unpad(&[1]), None);
+        for pad in 0..=u8::MAX {
+            let mut buf = [pad; 32];
+            if (1..=16).contains(&pad) {
+                let end = buf.len() - usize::from(pad);
+                assert_eq!(pkcs7_unpad(&buf), Some(end));
+                for index in 16..buf.len() - 1 {
+                    buf[index] ^= 1;
+                    assert_eq!(pkcs7_unpad(&buf), (index < end).then_some(end));
+                    buf[index] ^= 1;
+                }
+            } else {
+                assert_eq!(pkcs7_unpad(&buf), None);
+            }
+        }
+    }
+}

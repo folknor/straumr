@@ -39,9 +39,11 @@ pub(crate) fn declassify_value<T: Copy>(value: T) -> T {
 pub(crate) mod barrier;
 mod eq;
 mod ord;
+mod pkcs7;
 mod select;
 pub use eq::ConstantTimeEq;
 pub use ord::{ConstantTimeGreater, ConstantTimeLess};
+pub(crate) use pkcs7::pkcs7_unpad;
 pub use select::ConditionallySelectable;
 pub(crate) use select::limb_mask;
 pub(crate) use select::{assign_limbs, select_limbs_into};
@@ -63,6 +65,12 @@ impl Choice {
     #[inline]
     pub fn unwrap_u8(self) -> u8 {
         self.0
+    }
+
+    /// Returns a barrier-protected byte mask, all ones for true and zero for false.
+    #[inline]
+    pub(crate) fn to_mask_u8(self) -> u8 {
+        barrier::mask_from_bit(u64::from(self.0)) as u8
     }
 
     /// Converts to a [`bool`] that is **public by specification** although it

@@ -23,6 +23,12 @@ pub trait ConstantTimeLess: ConstantTimeGreater {
     fn ct_lt(&self, other: &Self) -> Choice {
         other.ct_gt(self)
     }
+
+    /// Returns a [`Choice`] that is true iff `self <= other`.
+    #[inline]
+    fn ct_le(&self, other: &Self) -> Choice {
+        !self.ct_gt(other)
+    }
 }
 
 macro_rules! impl_ct_ord_uint {
@@ -74,7 +80,8 @@ mod tests {
         for a in 0u8..=u8::MAX {
             for c in 0u8..=u8::MAX {
                 assert_eq!(b(a.ct_gt(&c)), a > c);
-                assert_eq!(b(a.ct_lt(&c)), a < c);
+                assert_eq!(a.ct_lt(&c).to_mask_u8(), if a < c { u8::MAX } else { 0 });
+                assert_eq!(a.ct_le(&c).to_mask_u8(), if a <= c { u8::MAX } else { 0 });
             }
         }
     }

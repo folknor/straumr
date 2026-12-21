@@ -651,99 +651,14 @@ fn encode_aes256_gcm_algid(nonce: &[u8; 12]) -> Vec<u8> {
     encode_sequence(&[oid_tlv(OID_AES256_GCM), params].concat())
 }
 
-/// Validates PKCS#7 padding on `buf` in constant time, returning the
-/// payload with padding stripped. Any padding violation returns
-/// [`Error::Decryption`] without leaking which byte (or which check)
-/// failed.
 fn strip_pkcs7_padding(mut buf: Vec<u8>) -> Result<Vec<u8>, Error> {
-    let n = buf.len();
-    if n == 0 || !n.is_multiple_of(16) {
+    let Some(len) = crate::ct::pkcs7_unpad(&buf) else {
+        // Wipe the wrong-key or tampered plaintext before freeing it.
         crate::zeroize::Zeroize::zeroize(&mut buf[..]);
         return Err(Error::Decryption);
-    }
-    let last = buf[n - 1];
-
-    // Treat `last` as the claimed padding length. Compute a constant-time
-    // "valid" accumulator that combines:
-    //   * `last` is in 1..=16,
-    //   * the last `last` bytes all equal `last`.
-    // We always inspect the trailing 16 bytes regardless of the claimed
-    // `last`, so the memory-access pattern doesn't depend on the value.
-    let pad_len = last as usize;
-
-    // `range_ok` is 0xFF if 1 <= last <= 16, else 0x00.
-    let range_ok = ct_in_range_1_to_16(last);
-
-    // `bytes_ok` is 0xFF iff each of the last 16 bytes matches: positions
-    // (n-16) .. (n-1-pad_len) are unconstrained; positions (n-pad_len)..n
-    // must equal `pad_len`. The mask `is_pad[i]` indicates whether
-    // position `i` falls in the padding region.
-    let mut bytes_ok: u8 = 0xFF;
-    let start = n - 16;
-    for (i, b) in buf[start..].iter().enumerate() {
-        let pos_from_end = 16 - i; // 16, 15, ..., 1
-        // is_pad: 0xFF when `pos_from_end <= pad_len`, else 0x00.
-        let is_pad = ct_le_u8(pos_from_end as u8, last);
-        // diff: 0 iff *b == last
-        let diff = b ^ last;
-        // If is_pad and diff != 0, byte_bad = 0xFF; else 0x00.
-        let any_diff = ct_nonzero_u8(diff);
-        let byte_bad = is_pad & any_diff;
-        bytes_ok &= !byte_bad;
-    }
-
-    let valid = range_ok & bytes_ok;
-    // Convert mask to bool without branching on secret-dependent bits:
-    // we then branch on `valid_bool` but only to return Err vs strip - by
-    // this point the padding has already been read in fixed order, so the
-    // branch direction is the only thing the caller observes.
-    if valid != 0xFF {
-        // `buf` holds the (wrong-key or tampered) decryption result; wipe
-        // it before the rejection so the recovered bytes don't linger in
-        // freed memory.
-        crate::zeroize::Zeroize::zeroize(&mut buf[..]);
-        return Err(Error::Decryption);
-    }
-    buf.truncate(n - pad_len);
+    };
+    buf.truncate(len);
     Ok(buf)
-}
-
-/// Constant-time `(x <= y)` over `u8`, returning `0xFF` for true and
-/// `0x00` for false.
-///
-/// The mask is passed through [`crate::ct::barrier`] (as the crate's
-/// [`ct`](crate::ct) primitives do) so the optimizer cannot recognise the
-/// `0`/`0xFF` shape and rewrite the masked padding checks as branches.
-#[inline]
-fn ct_le_u8(x: u8, y: u8) -> u8 {
-    // (y - x) borrow: if x > y the high bit of (y - x) as i16 is set.
-    let diff = y as i16 - x as i16;
-    // diff >= 0  ->  high bit of diff cleared  ->  want 0xFF.
-    // diff < 0   ->  high bit set              ->  want 0x00.
-    let sign = ((diff as u16) >> 15) as u8; // 1 if negative, 0 otherwise.
-    crate::ct::barrier::mask_from_bit(u64::from(sign ^ 1)) as u8 // 0 -> 0xFF; 1 -> 0x00
-}
-
-/// Constant-time "x != 0", returning `0xFF` if nonzero else `0x00`. Barrier
-/// as in [`ct_le_u8`].
-#[inline]
-fn ct_nonzero_u8(x: u8) -> u8 {
-    // Spread the OR of all bits into bit 0, then mask-extend.
-    let mut v = x;
-    v |= v >> 4;
-    v |= v >> 2;
-    v |= v >> 1;
-    let bit = v & 1;
-    crate::ct::barrier::mask_from_bit(u64::from(bit)) as u8
-}
-
-/// Constant-time "1 <= x <= 16".
-#[inline]
-fn ct_in_range_1_to_16(x: u8) -> u8 {
-    // x >= 1: NOT (x == 0); x <= 16.
-    let nonzero = ct_nonzero_u8(x);
-    let le_16 = ct_le_u8(x, 16);
-    nonzero & le_16
 }
 
 #[cfg(test)]
@@ -1326,24 +1241,5 @@ mod tests {
         let blob = encrypt(&inner, b"swordfish", &params, &mut rng).unwrap();
         let out = decrypt(&blob, b"swordfish").unwrap();
         assert_eq!(out, inner);
-    }
-
-    /// Constant-time helpers behave as advertised.
-    #[test]
-    fn ct_helpers() {
-        assert_eq!(ct_nonzero_u8(0), 0x00);
-        for v in 1u8..=255 {
-            assert_eq!(ct_nonzero_u8(v), 0xFF, "v={v}");
-        }
-        assert_eq!(ct_le_u8(0, 0), 0xFF);
-        assert_eq!(ct_le_u8(0, 1), 0xFF);
-        assert_eq!(ct_le_u8(1, 0), 0x00);
-        assert_eq!(ct_le_u8(16, 16), 0xFF);
-        assert_eq!(ct_le_u8(17, 16), 0x00);
-        assert_eq!(ct_in_range_1_to_16(0), 0x00);
-        assert_eq!(ct_in_range_1_to_16(1), 0xFF);
-        assert_eq!(ct_in_range_1_to_16(16), 0xFF);
-        assert_eq!(ct_in_range_1_to_16(17), 0x00);
-        assert_eq!(ct_in_range_1_to_16(255), 0x00);
     }
 }
