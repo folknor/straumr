@@ -8695,8 +8695,9 @@ mod audit_regression_tests {
         let (_client, mut server) = connected_pair(server_config, cert_der, b"cap-report");
 
         // Past the cap outright: `next_nonce` refuses, so even the automatic
-        // KeyUpdate cannot be emitted.
-        server.set_write_seq_for_test(1u64 << 23);
+        // KeyUpdate cannot be emitted. `u64::MAX` is at or past every suite's
+        // per-key ceiling, whichever one this pair negotiated.
+        server.set_write_seq_for_test(u64::MAX);
         let r = server.send_application_data(b"never reaches the wire");
         assert!(
             matches!(r, Err(Error::TooManyRecords)),

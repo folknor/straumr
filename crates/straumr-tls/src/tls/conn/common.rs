@@ -1292,7 +1292,7 @@ mod tests {
         let mut crypter = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, 16, &secret);
         // Park the counter one record below the cap: the first record still
         // goes out, the second cannot be protected.
-        crypter.set_seq_for_test((1u64 << 23) - 1);
+        crypter.set_seq_for_test(AeadAlg::Aes128Gcm.max_tls_write_records_per_key() - 1);
         core.set_write(crypter);
 
         core.send_application_data(b"last one through");

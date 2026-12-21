@@ -17,6 +17,27 @@ pub(crate) enum AeadAlg {
     ChaCha20Poly1305,
 }
 
+impl AeadAlg {
+    /// The most records one key may protect on the write side, in TLS
+    /// records of at most 2^14 plaintext bytes - the hard ceiling both the
+    /// TLS 1.2 and the TLS 1.3 record crypters enforce (RFC 8446 §5.5,
+    /// RFC 9325 §4.4, which recommends the same AES-GCM limit for 1.2).
+    ///
+    /// - AES-GCM: 2^24.5 ≈ 23 726 566 full-size records.
+    /// - ChaCha20-Poly1305: none below the 64-bit sequence number, which
+    ///   wraps first (RFC 8446 §5.5).
+    ///
+    /// This is a TLS-layer fact (it is counted in TLS records), which is why
+    /// it lives here and not on the primitives in `crate::cipher`; their own
+    /// per-message caps sit orders of magnitude above a TLS record.
+    pub(crate) const fn max_tls_write_records_per_key(self) -> u64 {
+        match self {
+            AeadAlg::Aes128Gcm | AeadAlg::Aes256Gcm => 23_726_566,
+            AeadAlg::ChaCha20Poly1305 => u64::MAX,
+        }
+    }
+}
+
 /// The parameters of a supported TLS 1.3 cipher suite.
 #[derive(Copy, Clone)]
 pub(crate) struct SuiteParams {

@@ -47,24 +47,6 @@ use super::suite::AeadAlg;
 use crate::tls::{ContentType, Error, ProtocolVersion};
 use alloc::vec::Vec;
 
-/// AES-GCM's safe per-key record bound, RFC 8446 §5.5 / RFC 9001 §6.6:
-/// 2^24.5 ≈ 23 726 566 records. TLS 1.2 has no `KeyUpdate`, so a connection
-/// that reaches this must be torn down rather than rekeyed.
-const MAX_RECORDS_GCM: u64 = 23_726_566;
-
-/// ChaCha20-Poly1305 has no comparable confidentiality/integrity limit (RFC
-/// 8446 §5.5 imposes none); the only ceiling is the 64-bit sequence number
-/// itself, which is also what keeps the nonce unique per key.
-const MAX_RECORDS_CHACHA: u64 = u64::MAX;
-
-/// The per-key record cap for `alg`.
-fn max_records_for(alg: AeadAlg) -> u64 {
-    match alg {
-        AeadAlg::Aes128Gcm | AeadAlg::Aes256Gcm => MAX_RECORDS_GCM,
-        AeadAlg::ChaCha20Poly1305 => MAX_RECORDS_CHACHA,
-    }
-}
-
 /// `SecurityParameters.fixed_iv_length`: the per-direction IV bytes the
 /// `key_block` yields - 4 (the GCM salt, RFC 5288 §3) or 12 (the ChaCha20
 /// write IV, RFC 7905 §2).
@@ -106,7 +88,10 @@ enum NonceScheme {
 /// handshake's master secret and randoms.
 pub(crate) struct RecordCrypter12 {
     aead: Aead,
-    /// Per-key record cap for the negotiated AEAD (see `max_records_for`).
+    /// Per-key record cap for the negotiated AEAD
+    /// ([`AeadAlg::max_tls_write_records_per_key`], shared with TLS 1.3).
+    /// TLS 1.2 has no `KeyUpdate`, so a connection that reaches it must be
+    /// torn down rather than rekeyed.
     max_records: u64,
     /// The suite's nonce construction and the write IV it draws on.
     nonce: NonceScheme,
@@ -143,7 +128,7 @@ impl RecordCrypter12 {
         };
         RecordCrypter12 {
             aead: Aead::from_key(alg, key),
-            max_records: max_records_for(alg),
+            max_records: alg.max_tls_write_records_per_key(),
             nonce,
             seq: 0,
         }
@@ -232,17 +217,30 @@ impl RecordCrypter12 {
     /// Reserve space for an entire application write before the first
     /// fragment is emitted. A failed write cannot queue a partial prefix.
     pub(crate) fn check_application_capacity(&self, count: usize) -> Result<(), Error> {
-        if count as u64 > self.max_records.saturating_sub(self.seq) {
+        if count as u64 > self.ordinary_limit().saturating_sub(self.seq) {
             return Err(Error::TooManyRecords);
         }
         Ok(())
     }
 
+    /// The sequence numbers ordinary records may use: everything below the
+    /// cap except, for a finite AEAD limit (AES-GCM), the last slot, which
+    /// is held back for a terminal alert so the connection can be shut down
+    /// cleanly without ever protecting more than the cap. With no AEAD limit
+    /// (ChaCha20-Poly1305) the cap is the sequence wrap guard and nothing is
+    /// held back.
+    fn ordinary_limit(&self) -> u64 {
+        if self.max_records == u64::MAX {
+            u64::MAX
+        } else {
+            self.max_records - 1
+        }
+    }
+
     fn check_write(&self, ct: ContentType, payload: &[u8]) -> Result<(), Error> {
-        // Reserve one slot at the GCM cap for a terminal alert. Sequence
-        // exhaustion overrides that exception for every cipher.
-        if self.seq == self.max_records
-            && self.seq != u64::MAX
+        // The reserved last slot below the GCM cap takes a terminal alert
+        // (close_notify or a fatal alert) and nothing else.
+        if self.seq < self.max_records
             && ct == ContentType::Alert
             && matches!(payload, [1, 0] | [2, _])
         {
@@ -772,16 +770,24 @@ mod tests {
         }
     }
 
+    /// AES-GCM's per-key cap, shared with TLS 1.3.
+    const MAX_RECORDS_GCM: u64 = AeadAlg::Aes128Gcm.max_tls_write_records_per_key();
+
     /// The per-key record cap is the AEAD's own bound: 2^24.5 for AES-GCM,
-    /// effectively unbounded for ChaCha20-Poly1305 (RFC 8446 §5.5). A closing
-    /// alert has a single reserved slot at the GCM cap so the connection can be shut
-    /// down cleanly - TLS 1.2 cannot rekey.
+    /// effectively unbounded for ChaCha20-Poly1305 (RFC 8446 §5.5). The last
+    /// slot below the GCM cap is reserved for a closing alert so the
+    /// connection can be shut down cleanly - TLS 1.2 cannot rekey - without
+    /// ever protecting more than the cap.
     #[test]
     fn per_aead_record_caps_and_the_closing_alert_exception() {
+        assert_eq!(
+            AeadAlg::Aes256Gcm.max_tls_write_records_per_key(),
+            MAX_RECORDS_GCM
+        );
         let key = alloc::vec![0x11u8; 32];
 
         let mut gcm = RecordCrypter12::new(AeadAlg::Aes256Gcm, &key, &[0; 4]);
-        gcm.set_seq_for_test(MAX_RECORDS_GCM - 1);
+        gcm.set_seq_for_test(MAX_RECORDS_GCM - 2);
         assert!(gcm.encrypt(ContentType::ApplicationData, &[0u8; 8]).is_ok());
         assert!(matches!(
             gcm.encrypt(ContentType::ApplicationData, &[0u8; 8]),
@@ -790,9 +796,15 @@ mod tests {
         // close_notify (level warning, description 0) still goes out.
         let alert = gcm.encrypt(ContentType::Alert, &[1u8, 0u8]).unwrap();
         assert_eq!(alert.len(), 8 + 2 + 16);
-        // ... and is still read at the cap, under either nonce scheme.
+        assert_eq!(gcm.seq(), MAX_RECORDS_GCM);
+        // ... and nothing at all goes out at the cap itself.
+        assert!(matches!(
+            gcm.encrypt(ContentType::Alert, &[1u8, 0u8]),
+            Err(Error::TooManyRecords)
+        ));
+        // The alert is read in its slot.
         let mut gcm_reader = RecordCrypter12::new(AeadAlg::Aes256Gcm, &key, &[0; 4]);
-        gcm_reader.set_seq_for_test(MAX_RECORDS_GCM);
+        gcm_reader.set_seq_for_test(MAX_RECORDS_GCM - 1);
         assert!(
             gcm_reader
                 .decrypt(&header(ContentType::Alert, &alert), &alert)
@@ -821,7 +833,7 @@ mod tests {
         let ct = ContentType::ApplicationData;
         let alert = ContentType::Alert;
         let (mut writer, mut reader) = pair(AeadAlg::Aes128Gcm, &[1; 16], &[0; 4]);
-        writer.set_seq(MAX_RECORDS_GCM - 1);
+        writer.set_seq(MAX_RECORDS_GCM - 2);
         assert_eq!(
             writer.check_application_capacity(2),
             Err(Error::TooManyRecords)

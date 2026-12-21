@@ -85,12 +85,6 @@ impl Aead {
     }
 }
 
-/// Per-key record-sequence cap. RFC 8446 §5.5 mandates that implementations
-/// initiate a `KeyUpdate` before the AEAD's safe-record limit is reached:
-/// AES-GCM ≈ 2²⁴·⁵, AES-CCM_8 ≈ 2²³, ChaCha20-Poly1305 ≈ 2⁴⁸. We pick the
-/// most conservative bound that still leaves room for normal traffic.
-const MAX_RECORDS_PER_KEY: u64 = 1 << 23;
-
 /// Read-side ceiling on the record sequence number. RFC 8446 §5.5 bounds
 /// what a *sender* may protect under one key (it is the sender's plaintext
 /// the AES-GCM confidentiality bound protects, and the sender's job to
@@ -101,11 +95,16 @@ const MAX_RECORDS_PER_KEY: u64 = 1 << 23;
 /// transfer reaches in a few GiB of small records.
 const MAX_READ_SEQ: u64 = u64::MAX;
 
-/// Soft threshold at which the write side should initiate a `KeyUpdate`
-/// (RFC 8446 §5.5: "before reaching" the limit). Leaving a margin of 2¹⁶
-/// records below [`MAX_RECORDS_PER_KEY`] gives the peer ample time to
-/// process our `KeyUpdate` while we keep transmitting under the old key.
-pub(crate) const KEY_UPDATE_SOFT_LIMIT: u64 = MAX_RECORDS_PER_KEY - (1 << 16);
+/// Write-side record count at which the engines initiate a `KeyUpdate`.
+///
+/// This is a rekey *cadence*, the same for every suite, not a safety bound:
+/// the hard per-key ceiling is the AEAD's own
+/// [`AeadAlg::max_tls_write_records_per_key`] (2^24.5 for AES-GCM, the
+/// sequence wrap for ChaCha20-Poly1305), and a `KeyUpdate` is cheap, so
+/// rotating well before it costs nothing. It is not derived from the
+/// ceiling, which would move ChaCha20-Poly1305's rotation out to sequence
+/// exhaustion.
+pub(crate) const KEY_UPDATE_SOFT_LIMIT: u64 = (1 << 23) - (1 << 16);
 
 /// Authentication-tag length of every TLS 1.3 AEAD this crate negotiates
 /// (AES-GCM and ChaCha20-Poly1305 both use 16-byte tags).
@@ -117,6 +116,9 @@ pub(crate) struct RecordCrypter {
     aead: Aead,
     iv: [u8; 12],
     seq: u64,
+    /// The write-side per-key ceiling for this AEAD
+    /// ([`AeadAlg::max_tls_write_records_per_key`]).
+    max_write: u64,
 }
 
 impl RecordCrypter {
@@ -132,14 +134,20 @@ impl RecordCrypter {
         let (mut key, iv) = traffic_key_iv(hash, secret, key_len);
         let aead = Aead::from_key(alg, &key);
         wipe(&mut key);
-        RecordCrypter { aead, iv, seq: 0 }
+        RecordCrypter {
+            aead,
+            iv,
+            seq: 0,
+            max_write: alg.max_tls_write_records_per_key(),
+        }
     }
 
     /// The per-record nonce for the *current* sequence number - static IV XOR
     /// the 64-bit big-endian sequence number (right-aligned) - WITHOUT
     /// advancing the counter. Returns `Err(TooManyRecords)` once the sequence
     /// number reaches `cap`: the write side passes the RFC 8446 §5.5 per-key
-    /// limit ([`MAX_RECORDS_PER_KEY`], "`KeyUpdate` first"), the read side the
+    /// limit (the AEAD's [`AeadAlg::max_tls_write_records_per_key`],
+    /// "`KeyUpdate` first"), the read side the
     /// wrap-around guard ([`MAX_READ_SEQ`]).
     ///
     /// The read path deliberately peeks rather than consumes: a record that
@@ -161,14 +169,15 @@ impl RecordCrypter {
     /// [`Self::peek_nonce`] followed by the counter increment (the write-side
     /// behaviour: a record we emit always consumes its sequence number).
     fn next_nonce(&mut self) -> Result<[u8; 12], Error> {
-        let nonce = self.peek_nonce(MAX_RECORDS_PER_KEY)?;
+        let nonce = self.peek_nonce(self.max_write)?;
         self.seq += 1;
         Ok(nonce)
     }
 
     /// The number of records already protected/accepted under this key. Used
-    /// by the state machines to initiate a `KeyUpdate` before the per-key cap
-    /// ([`KEY_UPDATE_SOFT_LIMIT`]) turns every further `encrypt` into
+    /// by the state machines to initiate a `KeyUpdate` once the rekey cadence
+    /// ([`KEY_UPDATE_SOFT_LIMIT`]) is reached, well before the suite's hard
+    /// per-key ceiling turns every further `encrypt` into
     /// `Err(TooManyRecords)`.
     pub(crate) fn seq(&self) -> u64 {
         self.seq
@@ -176,7 +185,7 @@ impl RecordCrypter {
 
     /// Test hook: fast-forward the sequence counter so the per-key cap and
     /// the automatic-`KeyUpdate` threshold can be exercised without actually
-    /// protecting 2²³ records.
+    /// protecting millions of records.
     #[cfg(test)]
     pub(crate) fn set_seq_for_test(&mut self, seq: u64) {
         self.seq = seq;
@@ -631,8 +640,9 @@ mod tests {
         let (key, iv) = traffic_key_iv(HashAlg::Sha256, &secret, 16);
         let aead = Aead::from_key(AeadAlg::Aes128Gcm, &key);
 
-        // A peer that never rekeyed: its record at sequence number 2^23 + 5.
-        let seq: u64 = MAX_RECORDS_PER_KEY + 5;
+        // A peer that never rekeyed: its record five past our write cap.
+        let cap = AeadAlg::Aes128Gcm.max_tls_write_records_per_key();
+        let seq: u64 = cap + 5;
         let mut nonce = iv;
         for (i, b) in seq.to_be_bytes().iter().enumerate() {
             nonce[4 + i] ^= b;
@@ -655,7 +665,8 @@ mod tests {
 
         // The write side still stops at the per-key cap.
         let mut writer = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, 16, &secret);
-        writer.set_seq_for_test(MAX_RECORDS_PER_KEY);
+        writer.set_seq_for_test(cap - 1);
+        assert!(writer.encrypt(ContentType::ApplicationData, b"x").is_ok());
         assert!(matches!(
             writer.encrypt(ContentType::ApplicationData, b"x"),
             Err(Error::TooManyRecords)
@@ -664,6 +675,43 @@ mod tests {
         reader.set_seq_for_test(u64::MAX);
         assert!(matches!(
             reader.decrypt(&header, &fragment),
+            Err(Error::TooManyRecords)
+        ));
+    }
+
+    /// The published per-key ceilings, pinned as literals so a change to the
+    /// shared policy cannot pass through the derived boundary tests.
+    #[test]
+    fn per_key_ceilings_are_the_rfc_values() {
+        assert_eq!(
+            AeadAlg::Aes128Gcm.max_tls_write_records_per_key(),
+            23_726_566
+        );
+        assert_eq!(
+            AeadAlg::Aes256Gcm.max_tls_write_records_per_key(),
+            23_726_566
+        );
+        assert_eq!(
+            AeadAlg::ChaCha20Poly1305.max_tls_write_records_per_key(),
+            u64::MAX
+        );
+    }
+
+    // The rekey cadence sits below every suite's hard ceiling.
+    const _: () = assert!(KEY_UPDATE_SOFT_LIMIT < 23_726_566);
+
+    /// TLS 1.3 ChaCha20-Poly1305 carries no GCM ceiling: a write at
+    /// `u64::MAX - 1` goes out, the next stops at the wrap guard.
+    #[test]
+    fn chacha_write_runs_to_the_sequence_wrap() {
+        let secret = Secret::new(&[0x42u8; 32]);
+        let mut w = RecordCrypter::new(HashAlg::Sha256, AeadAlg::ChaCha20Poly1305, 32, &secret);
+        w.set_seq_for_test(23_726_566);
+        assert!(w.encrypt(ContentType::ApplicationData, b"x").is_ok());
+        w.set_seq_for_test(u64::MAX - 1);
+        assert!(w.encrypt(ContentType::ApplicationData, b"x").is_ok());
+        assert!(matches!(
+            w.encrypt(ContentType::ApplicationData, b"x"),
             Err(Error::TooManyRecords)
         ));
     }

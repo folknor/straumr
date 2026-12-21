@@ -82,9 +82,9 @@ pub(crate) const MAX_PENDING_OUTPUT: usize = 4 * 1024 * 1024;
 /// constant the connection is failed as `PeerMisbehaved`. A peer that
 /// rekeys on a timer over live traffic is therefore never limited, however
 /// long the connection lives; only a peer sending nothing but `KeyUpdate`s,
-/// sixty-five in a row, is cut off. (The per-key record cap is 2²³, so a
-/// legitimate peer that rekeys *because* the key is exhausted always has
-/// traffic under it.)
+/// sixty-five in a row, is cut off. (A legitimate peer that rekeys
+/// *because* the key is nearing its per-key record cap always has traffic
+/// under it.)
 pub(crate) const MAX_CONSECUTIVE_KEY_UPDATES: u32 = 64;
 
 /// Maximum bytes the handshake-message reassembly buffer is allowed to hold
