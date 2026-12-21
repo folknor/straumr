@@ -102,7 +102,9 @@ pub struct Server {
     pub config: Config,
     pub tcp: crate::TcpOptions,
     pub admission: crate::Admission,
-    /// How long an idle worker remains available for reuse.
+    /// How long an idle thread of this server remains available for reuse.
+    /// One setting for every thread the server runs work on: connections the
+    /// poller hands over and offloaded synchronous work alike.
     pub worker_idle_timeout: Duration,
     /// Delay before retrying poll failures or deferred worker dispatch.
     pub poll_retry: Duration,
@@ -199,8 +201,12 @@ impl Server {
         if self.config.read_slice.is_zero() || self.poll_retry.is_zero() {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let (poller, watcher) =
-            Poller::start(self.config.clock, self.worker_idle_timeout, self.poll_retry)?;
+        let threads = super::Threads::new(self.worker_idle_timeout);
+        let (poller, watcher) = Poller::start(
+            self.config.clock,
+            super::Threads::clone(&threads),
+            self.poll_retry,
+        )?;
         let told = Arc::downgrade(&poller);
         self.events.stop.on_stop(move || {
             if let Some(poller) = told.upgrade() {
@@ -217,6 +223,7 @@ impl Server {
         });
         let worker = Arc::new(Worker {
             poller: std::sync::Arc::<_>::clone(&poller),
+            threads,
             app: self.app,
             config: self.config,
             #[cfg(feature = "tls")]
@@ -249,6 +256,8 @@ impl Server {
 
 struct Worker {
     poller: Arc<Poller>,
+    /// The poller's threads, also lent to offloaded work.
+    threads: super::Threads,
     app: Arc<App>,
     config: Config,
     #[cfg(feature = "tls")]
@@ -313,7 +322,15 @@ impl Worker {
             cell,
             idle_buffer_timeout: self.config.idle_buffer_timeout,
         };
-        let done = drive(&mut wire, &self.app, self.config, info.clone(), true).await?;
+        let done = drive(
+            &mut wire,
+            &self.app,
+            self.config,
+            info.clone(),
+            true,
+            &self.threads,
+        )
+        .await?;
         let Some((leftover, upgrade)) = done else {
             return Ok(());
         };
@@ -629,6 +646,7 @@ impl Wire for Direct<'_> {
         r: &mut Source,
         b: &mut [u8],
         workers: &Arc<super::sync::Workers>,
+        threads: &super::Threads,
         info: &ContextInfo,
     ) -> io::Result<usize> {
         if let Source::Blocking(reader) = r {
@@ -639,7 +657,7 @@ impl Wire for Direct<'_> {
                 }
             }
         }
-        futures_lite::AsyncReadExt::read(r.reader(workers, info), b).await
+        futures_lite::AsyncReadExt::read(r.reader(workers, threads, info), b).await
     }
     async fn exchange(
         &mut self,

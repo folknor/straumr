@@ -17,7 +17,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Counts running synchronous calls against a limit, without a queue.
+/// Counts running synchronous calls against a limit, without a queue. The
+/// limit is the app's, not a server's: every server sharing the app shares
+/// it, so its default is deliberately not derived from any one server's
+/// `Admission::max_connections`. Connections the blocking server runs on its
+/// threads take no permit (admission bounds them), so an offload never waits
+/// on a connection for one.
 pub(crate) struct Workers {
     used: AtomicUsize,
     limit: AtomicUsize,
@@ -62,62 +67,115 @@ impl Workers {
     }
 }
 
-/// How long a pooled thread waits for its next job before it ends.
-const LINGER: Duration = Duration::from_secs(10);
-type Job = Box<dyn FnOnce() + Send>;
-/// A pooled thread waiting for a job, newest last.
-struct Idle {
-    id: u64,
-    tx: mpsc::SyncSender<Job>,
-}
-static IDLE: Mutex<Vec<Idle>> = Mutex::new(Vec::new());
-static THREADS: AtomicU64 = AtomicU64::new(0);
-fn idle() -> MutexGuard<'static, Vec<Idle>> {
-    IDLE.lock().unwrap_or_else(PoisonError::into_inner)
-}
+pub(crate) type Job = Box<dyn FnOnce() + Send>;
 
-/// Run `job` on a pooled thread, starting one only when none is idle. The
-/// limits stay with the callers' permits; the pool only keeps threads, so a
-/// call costs no thread spawn and runs where the allocator's thread cache is
-/// already warm. The newest idle thread is taken first, and one left idle for
-/// [`LINGER`] ends.
-fn spawn(job: Job) -> io::Result<()> {
-    let mut job = job;
-    loop {
-        let next = idle().pop();
-        let Some(next) = next else { break };
-        match next.tx.send(job) {
-            Ok(()) => return Ok(()),
-            Err(mpsc::SendError(back)) => job = back,
-        }
-    }
-    let (tx, rx) = mpsc::sync_channel(1);
-    tx.send(job).map_err(|_| io::Error::other("pool channel"))?;
-    let id = THREADS.fetch_add(1, Ordering::Relaxed);
-    crate::spawn_named("straumr-sync", move || work(id, &tx, &rx)).map(drop)
+/// The threads a server runs its work on: connections handed over by the
+/// blocking server's poller, offloaded synchronous handlers, layers and body
+/// producers. It keeps finished threads for reuse, so a job costs no thread
+/// spawn and runs where the allocator's thread cache is already warm. It only
+/// keeps threads: it never caps them. Connections are bounded by admission,
+/// offloads by the [`App`]'s permits, which a server shares with every other
+/// server serving the same `App`. The newest idle thread is taken first, and
+/// one left idle for the idle timeout ends.
+///
+/// Each server builds its own from its `worker_idle_timeout`. Work that no
+/// server drives, such as [`App::call`] from your own code or
+/// [`Reply::into_reader`](super::Reply::into_reader) of a reply that never
+/// went through one, uses a process-wide default unless the request was given
+/// one with [`Request::set_threads`]. Clones share the threads, and a clone
+/// stays usable after its server has stopped.
+#[derive(Clone)]
+pub struct Threads(Arc<Pool>);
+struct Pool {
+    idle_timeout: Duration,
+    /// Threads waiting for work, each with the way to hand it some, newest
+    /// last.
+    spare: Mutex<Vec<(u64, mpsc::Sender<Job>)>>,
+    ids: AtomicU64,
 }
-/// A panicking job ends its thread, which was in no idle list at the time.
-fn work(id: u64, tx: &mpsc::SyncSender<Job>, rx: &mpsc::Receiver<Job>) {
-    let Ok(mut job) = rx.recv() else { return };
-    loop {
-        job();
-        idle().push(Idle { id, tx: tx.clone() });
-        job = match rx.recv_timeout(LINGER) {
-            Ok(job) => job,
-            Err(_) => {
-                let mut list = idle();
-                if let Some(at) = list.iter().position(|i| i.id == id) {
-                    list.swap_remove(at);
-                    return;
-                }
-                drop(list);
-                // Taken from the list just now: its job is on the way.
-                match rx.recv() {
-                    Ok(job) => job,
-                    Err(_) => return,
+impl Default for Threads {
+    /// Idle threads end after ten seconds.
+    fn default() -> Self {
+        Self::new(Duration::from_secs(10))
+    }
+}
+impl Threads {
+    pub fn new(idle_timeout: Duration) -> Self {
+        Self(Arc::new(Pool {
+            idle_timeout: idle_timeout.min(crate::clock::MAX_OS_TIMEOUT),
+            spare: Mutex::default(),
+            ids: AtomicU64::new(0),
+        }))
+    }
+    /// The process-wide default, for work no server drives.
+    pub(crate) fn shared() -> Self {
+        static SHARED: std::sync::LazyLock<Threads> = std::sync::LazyLock::new(Threads::default);
+        SHARED.clone()
+    }
+    fn spare(&self) -> MutexGuard<'_, Vec<(u64, mpsc::Sender<Job>)>> {
+        self.0.spare.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Hand `job` to an idle thread, or start one. When no thread can be
+    /// started the job comes back unstarted with the error.
+    pub(crate) fn submit(&self, job: Job) -> Result<(), (Job, io::Error)> {
+        let mut job = job;
+        {
+            // Sending under the lock tells a spare thread that times out
+            // whether it was picked.
+            let mut spare = self.spare();
+            while let Some((_, tx)) = spare.pop() {
+                match tx.send(job) {
+                    Ok(()) => return Ok(()),
+                    Err(mpsc::SendError(back)) => job = back,
                 }
             }
-        };
+        }
+        // Handed over this way so that a failed spawn gives it back.
+        let first = Arc::new(Mutex::new(Some(job)));
+        let handed = Arc::clone(&first);
+        let threads = self.clone();
+        let spawned = crate::spawn_named("straumr-worker", move || {
+            let job = handed.lock().unwrap_or_else(PoisonError::into_inner).take();
+            drop(handed);
+            if let Some(job) = job {
+                threads.work(job);
+            }
+        });
+        match spawned {
+            Ok(_) => Ok(()),
+            Err(error) => match first.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                Some(job) => Err((job, error)),
+                // The thread started after all and took it.
+                None => Ok(()),
+            },
+        }
+    }
+    /// A thread of the pool: run jobs until none comes for a while. A
+    /// panicking job ends its thread, which was in no idle list at the time.
+    fn work(self, mut job: Job) {
+        let id = self.0.ids.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        loop {
+            job();
+            self.spare().push((id, tx.clone()));
+            job = match rx.recv_timeout(self.0.idle_timeout) {
+                Ok(job) => job,
+                Err(_) => {
+                    let mut spare = self.spare();
+                    match spare.iter().position(|(i, _)| *i == id) {
+                        Some(at) => {
+                            spare.remove(at);
+                            return;
+                        }
+                        // Picked just now: the job was sent under the lock.
+                        None => match rx.try_recv() {
+                            Ok(job) => job,
+                            Err(_) => return,
+                        },
+                    }
+                }
+            };
+        }
     }
 }
 
@@ -135,7 +193,8 @@ fn launch(
         let runtime = req.runtime.clone();
         let id = req.info.id;
         let listener = req.info.listener;
-        if let Err(error) = spawn(Box::new(move || {
+        let threads = req.threads.clone().unwrap_or_else(Threads::shared);
+        if let Err((_, error)) = threads.submit(Box::new(move || {
             #[cfg(feature = "tokio")]
             let _entered = runtime.as_ref().map(|r| r.enter());
             if !tx.is_closed() {
@@ -354,14 +413,19 @@ impl Write for PipeWriter {
     }
 }
 /// Run a producer on a pooled thread, one block ahead of the reader.
-pub(super) fn pipe(producer: Producer, workers: &Arc<Workers>, info: &ContextInfo) -> Reader {
+pub(super) fn pipe(
+    producer: Producer,
+    workers: &Arc<Workers>,
+    threads: &Threads,
+    info: &ContextInfo,
+) -> Reader {
     let Some(permit) = workers.permit() else {
         return Box::new(FailedReader(io::ErrorKind::WouldBlock));
     };
     let (tx, rx) = async_channel::bounded(1);
     // Room for every block in flight, so a spent one is never dropped.
     let (back_tx, back) = async_channel::bounded(3);
-    let spawned = spawn(Box::new(move || {
+    let spawned = threads.submit(Box::new(move || {
         let _permit = permit;
         let mut out = PipeWriter {
             tx,
@@ -372,7 +436,7 @@ pub(super) fn pipe(producer: Producer, workers: &Arc<Workers>, info: &ContextInf
         let end = producer(&mut out).and_then(|()| out.flush());
         drop(out.tx.send_blocking(end.map(|()| Vec::new())));
     }));
-    if let Err(error) = spawned {
+    if let Err((_, error)) = spawned {
         straumr_diagnostics::report!(straumr_diagnostics::Event::ServerFailed {
             id: info.id,
             listener: info.listener,

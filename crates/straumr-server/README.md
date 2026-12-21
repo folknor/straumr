@@ -307,12 +307,14 @@ any allocator:
 - A compressed reply takes its gzip or zstd encoder from a small per-thread
   cache and gives it back, instead of building a few hundred KiB of tables
   each time.
-- Under the Tokio driver, `blocking_route` and `sync_layer` calls run on a
-  pool of threads, at most `max_workers` at once, and a pooled thread that
-  has had nothing to do for ten seconds ends.
-- A blocking response reader on an async driver uses the `blocking` crate's
-  process-wide pool. Its `BLOCKING_MAX_THREADS` setting defaults to 500 and
-  controls reader threads independently of `max_workers`.
+- Each server keeps one pool of threads (`web::Threads`) and reuses them: the
+  blocking server's connections run on it, and so do offloaded
+  `blocking_route` and `sync_layer` calls and synchronous body sources, at
+  most the app's `max_workers` of those at once across every server sharing
+  the app. A pooled thread that has had nothing to do for the server's
+  `worker_idle_timeout` (ten seconds by default) ends. Work no server drives,
+  such as `App::call` from your own code, uses a process-wide pool unless
+  given one with `Request::set_threads`.
 
 A request handed to a worker thread is still freed there, and a reply
 crosses back. If a profile of a busy service shows glibc's `malloc` and

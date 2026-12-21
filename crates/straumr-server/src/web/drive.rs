@@ -93,9 +93,10 @@ pub(crate) trait Wire {
         r: &mut Source,
         b: &mut [u8],
         workers: &Arc<sync::Workers>,
+        threads: &Threads,
         info: &ContextInfo,
     ) -> io::Result<usize> {
-        r.reader(workers, info).read(b).await
+        r.reader(workers, threads, info).read(b).await
     }
     #[cfg(feature = "tokio")]
     fn runtime(&self) -> Option<tokio::runtime::Handle> {
@@ -151,15 +152,16 @@ pub fn serve_connection<S: Stream>(
 ) -> io::Result<Option<Upgraded<S>>> {
     info.clock = Some(cfg.clock);
     let mut wire = Socket::new(stream, &cfg);
+    let threads = Threads::shared();
     Ok(
-        block_on(drive(&mut wire, app, cfg, info.clone(), true))?.map(|(leftover, upgrade)| {
-            Upgraded {
+        block_on(drive(&mut wire, app, cfg, info.clone(), true, &threads))?.map(
+            |(leftover, upgrade)| Upgraded {
                 stream: wire.stream,
                 leftover,
                 state: upgrade.into_state(),
                 info,
-            }
-        }),
+            },
+        ),
     )
 }
 struct Memory<'a>(&'a [u8], Vec<u8>);
@@ -188,7 +190,16 @@ impl App {
     /// Exercise the entire HTTP path in memory. Use only with finite replies.
     pub async fn exchange(&self, input: &[u8], config: Config) -> io::Result<Vec<u8>> {
         let mut wire = Memory(input, vec![]);
-        drive(&mut wire, self, config, ContextInfo::default(), false).await?;
+        let threads = Threads::shared();
+        drive(
+            &mut wire,
+            self,
+            config,
+            ContextInfo::default(),
+            false,
+            &threads,
+        )
+        .await?;
         Ok(wire.1)
     }
 }
@@ -496,19 +507,25 @@ impl io::Write for Nothing {
         Ok(())
     }
 }
-async fn expect_eof(
-    w: &mut impl Wire,
-    source: &mut Source,
-    workers: &Arc<sync::Workers>,
-    info: &ContextInfo,
-) -> io::Result<()> {
+/// Where a reply's synchronous body runs when the wire cannot run it in place:
+/// under the app's permits, on the serving driver's threads.
+struct Run<'a> {
+    workers: &'a Arc<sync::Workers>,
+    threads: &'a Threads,
+    info: &'a ContextInfo,
+}
+
+async fn expect_eof(w: &mut impl Wire, source: &mut Source, run: &Run<'_>) -> io::Result<()> {
     if w.inline()
         && let Source::Push(producer) = source
     {
         let producer = std::mem::replace(producer, Box::new(|_| Ok(())));
         return producer(&mut Nothing);
     }
-    if w.source(source, &mut [0], workers, info).await? != 0 {
+    if w.source(source, &mut [0], run.workers, run.threads, run.info)
+        .await?
+        != 0
+    {
         return Err(io::Error::other(crate::HttpError::BodyLengthMismatch));
     }
     Ok(())
@@ -542,9 +559,9 @@ async fn answer(
     old: bool,
     upgrade: bool,
     bufs: &mut Out,
-    info: &ContextInfo,
-    workers: &Arc<sync::Workers>,
+    run: &Run<'_>,
 ) -> io::Result<Option<Upgrade>> {
+    let info = run.info;
     if old && reply.response.outgoing_body() == crate::OutgoingBody::Chunked {
         reply = Response::new(505).close().into();
     }
@@ -562,7 +579,7 @@ async fn answer(
     // says whether content follows (not for HEAD, 204, 304 or a tunnel).
     if c.response_carries_content(reply.response.status())
         && reply.response.outgoing_body() == crate::OutgoingBody::Length(0)
-        && let Err(error) = expect_eof(w, reply.source.as_mut().unwrap(), workers, info).await
+        && let Err(error) = expect_eof(w, reply.source.as_mut().unwrap(), run).await
     {
         response_failed(info, error.kind());
         reply = crate::invalid_response().into();
@@ -613,7 +630,9 @@ async fn answer(
                 buf.resize(BLOCK, 0);
                 let source = reply.source.as_mut().unwrap();
                 loop {
-                    let n = w.source(source, buf, workers, info).await?;
+                    let n = w
+                        .source(source, buf, run.workers, run.threads, info)
+                        .await?;
                     if n == 0 {
                         break;
                     }
@@ -623,7 +642,7 @@ async fn answer(
                     // way to signal a late source error. Hold the final block.
                     let last = c.length_reached();
                     if last {
-                        expect_eof(w, source, workers, info).await?;
+                        expect_eof(w, source, run).await?;
                     }
                     w.write(out, cfg.budget(cfg.write_timeout)).await?;
                     if last {
@@ -647,8 +666,14 @@ pub(crate) async fn drive(
     cfg: Config,
     mut info: ContextInfo,
     upgrade: bool,
+    threads: &Threads,
 ) -> io::Result<Option<(Vec<u8>, Upgrade)>> {
     info.clock = Some(cfg.clock);
+    let run = Run {
+        workers: &app.workers,
+        threads,
+        info: &info,
+    };
     let mut c = ServerConn::with_limits(cfg.limits);
     c.set_keep_alive(cfg.keep_alive);
     let mut bufs = Out::default();
@@ -718,8 +743,7 @@ pub(crate) async fn drive(
                                 false,
                                 false,
                                 &mut bufs,
-                                &info,
-                                &app.workers,
+                                &run,
                             )
                             .await?;
                         }
@@ -737,8 +761,7 @@ pub(crate) async fn drive(
                         false,
                         false,
                         &mut bufs,
-                        &info,
-                        &app.workers,
+                        &run,
                     )
                     .await?;
                     w.close(true).await?;
@@ -755,6 +778,7 @@ pub(crate) async fn drive(
         let old = h.version() == Version::Http10;
         let mut req = Request::new(head, vec![]);
         req.info = info.clone();
+        req.threads = Some(threads.clone());
         #[cfg(feature = "tokio")]
         {
             req.runtime = w.runtime();
@@ -773,18 +797,7 @@ pub(crate) async fn drive(
         if w.stopping() {
             c.set_keep_alive(false);
         }
-        let state = Box::pin(answer(
-            w,
-            &mut c,
-            cfg,
-            reply,
-            old,
-            upgrade,
-            &mut bufs,
-            &info,
-            &app.workers,
-        ))
-        .await?;
+        let state = Box::pin(answer(w, &mut c, cfg, reply, old, upgrade, &mut bufs, &run)).await?;
         // answer retains a handoff only when the wire supports it and the
         // HTTP engine accepted the switching response.
         debug_assert_eq!(c.is_upgraded(), state.is_some());

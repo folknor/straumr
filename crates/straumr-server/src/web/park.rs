@@ -2,14 +2,15 @@
 //! thread: between requests, before the first one, and between the messages
 //! of a parked session. One thread watches them all through the system's
 //! readiness poller (epoll on Linux and Android, kqueue on the BSDs and
-//! macOS, `poll` elsewhere) and hands each that has work to a thread, reusing
-//! threads that have just finished.
+//! macOS, `poll` elsewhere) and hands each that has work to the server's
+//! [`Threads`], which reuses threads that have just finished.
+use super::sync::{Job, Threads};
 use crate::blocking::endpoint::Endpoint;
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
     io,
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -24,8 +25,6 @@ pub(crate) enum Reason {
 }
 
 pub(crate) type Task = Box<dyn FnOnce(Reason) + Send>;
-/// Threads waiting for work, each with the way to hand it some.
-type Spare = Vec<(u64, mpsc::Sender<(Task, Reason)>)>;
 
 struct Parked {
     socket: Endpoint,
@@ -39,39 +38,34 @@ struct Table {
     timers: BinaryHeap<Reverse<(Instant, u64)>>,
     /// When the poller wakes up next, if it is waiting.
     next: Option<Instant>,
-    /// Connections that found no thread.
-    backlog: Vec<(Task, Reason)>,
+    /// Connections that found no thread, each bound to why it runs.
+    backlog: Vec<Job>,
     done: bool,
 }
 
 pub(crate) struct Poller {
     clock: fn() -> Instant,
-    worker_idle_timeout: Duration,
+    threads: Threads,
     retry: Duration,
     sys: sys::Sys,
     table: Mutex<Table>,
     finished: Condvar,
-    /// Threads waiting for work, newest last.
-    spare: Mutex<Spare>,
-    ids: std::sync::atomic::AtomicU64,
 }
 
 impl Poller {
     /// Start the poller's thread, which ends after [`finish`](Self::finish).
     pub fn start(
         clock: fn() -> Instant,
-        worker_idle_timeout: Duration,
+        threads: Threads,
         retry: Duration,
     ) -> io::Result<(Arc<Self>, thread::JoinHandle<()>)> {
         let poller = Arc::new(Self {
             clock,
-            worker_idle_timeout,
+            threads,
             retry: retry.min(crate::clock::MAX_OS_TIMEOUT),
             sys: sys::Sys::new()?,
             table: Mutex::default(),
             finished: Condvar::new(),
-            spare: Mutex::default(),
-            ids: Default::default(),
         });
         let watcher = std::sync::Arc::<_>::clone(&poller);
         let thread =
@@ -177,81 +171,29 @@ impl Poller {
         self.sys.ring();
     }
 
-    /// Give a connection a thread: a spare one, or a new one.
+    /// Give a connection a thread of the server's.
     pub fn dispatch(self: &Arc<Self>, task: Task, reason: Reason) {
-        let mut job = (task, reason);
-        {
-            // Sending under the lock tells a spare thread that times out
-            // whether it was picked.
-            let mut spare = self.spare();
-            while let Some((_, tx)) = spare.pop() {
-                match tx.send(job) {
-                    Ok(()) => return,
-                    Err(mpsc::SendError(back)) => job = back,
-                }
-            }
-        }
-        // Handed over this way so that a failed spawn gives it back.
-        let first = Arc::new(Mutex::new(Some(job)));
-        let handed = std::sync::Arc::<_>::clone(&first);
-        let poller = std::sync::Arc::<_>::clone(self);
-        let spawned = crate::spawn_named("straumr-worker", move || {
-            let job = handed.lock().unwrap_or_else(PoisonError::into_inner).take();
-            drop(handed);
-            if let Some(job) = job {
-                poller.work(job);
-            }
+        self.submit(Box::new(move || task(reason)));
+    }
+
+    /// Hand a job to the threads, or keep it for a retry when no thread
+    /// could be started.
+    fn submit(&self, job: Job) {
+        let Err((job, error)) = self.threads.submit(job) else {
+            return;
+        };
+        straumr_diagnostics::report!(straumr_diagnostics::Event::ServerPollWorkerSpawnFailed {
+            kind: error.kind(),
         });
-        if let Err(error) = spawned {
-            straumr_diagnostics::report!(straumr_diagnostics::Event::ServerPollWorkerSpawnFailed {
-                kind: error.kind(),
-            });
-            let job = first.lock().unwrap_or_else(PoisonError::into_inner).take();
-            if let Some(job) = job {
-                let mut table = self.table();
-                if table.done {
-                    drop(table);
-                    drop(job);
-                    return;
-                }
-                table.backlog.push(job);
-                if table.next.is_some() {
-                    self.sys.ring();
-                }
-            }
+        let mut table = self.table();
+        if table.done {
+            drop(table);
+            drop(job);
+            return;
         }
-    }
-
-    fn spare(&self) -> MutexGuard<'_, Spare> {
-        self.spare.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// A thread of the pool: run jobs until none comes for a while.
-    fn work(self: Arc<Self>, mut job: (Task, Reason)) {
-        let id = self.ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel();
-        loop {
-            let (task, reason) = job;
-            task(reason);
-            self.spare().push((id, tx.clone()));
-            job = match rx.recv_timeout(self.worker_idle_timeout.min(crate::clock::MAX_OS_TIMEOUT))
-            {
-                Ok(job) => job,
-                Err(_) => {
-                    let mut spare = self.spare();
-                    match spare.iter().position(|(i, _)| *i == id) {
-                        Some(at) => {
-                            spare.remove(at);
-                            return;
-                        }
-                        // Picked just now: the job was sent under the lock.
-                        None => match rx.try_recv() {
-                            Ok(job) => job,
-                            Err(_) => return,
-                        },
-                    }
-                }
-            };
+        table.backlog.push(job);
+        if table.next.is_some() {
+            self.sys.ring();
         }
     }
 
@@ -328,8 +270,8 @@ impl Poller {
             for task in expired {
                 self.dispatch(task, Reason::Expired);
             }
-            for (task, reason) in backlog {
-                self.dispatch(task, reason);
+            for job in backlog {
+                self.submit(job);
             }
         }
     }
@@ -629,6 +571,7 @@ mod tests {
     use std::{
         io::Write,
         net::{TcpListener, TcpStream},
+        sync::mpsc,
     };
 
     fn pair() -> (TcpStream, Endpoint) {
@@ -681,12 +624,8 @@ mod tests {
 
     #[test]
     fn readiness_and_notification_claim_a_parked_task_once() {
-        let (poller, watcher) = Poller::start(
-            Instant::now,
-            Duration::from_secs(10),
-            crate::clock::ACCEPT_RETRY,
-        )
-        .unwrap();
+        let (poller, watcher) =
+            Poller::start(Instant::now, Threads::default(), crate::clock::ACCEPT_RETRY).unwrap();
         let (mut client, socket) = pair();
         let (sent, received) = mpsc::channel();
         poller.park(
@@ -724,12 +663,8 @@ mod tests {
 
     #[test]
     fn parks_expires_notifies_and_stops() {
-        let (poller, watcher) = Poller::start(
-            Instant::now,
-            Duration::from_secs(10),
-            crate::clock::ACCEPT_RETRY,
-        )
-        .unwrap();
+        let (poller, watcher) =
+            Poller::start(Instant::now, Threads::default(), crate::clock::ACCEPT_RETRY).unwrap();
         let (tx, rx) = mpsc::channel();
         let task = |tx: mpsc::Sender<(u64, Reason)>, key| -> Task {
             Box::new(move |why| tx.send((key, why)).unwrap())

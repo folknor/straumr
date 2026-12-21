@@ -29,7 +29,7 @@
 //! }
 //! ```
 use super::{
-    App, Config, ContextInfo, Peer, Source, Upgraded,
+    App, Config, ContextInfo, Peer, Source, Threads, Upgraded,
     drive::{self, Wire},
 };
 use crate::{
@@ -260,12 +260,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         r: &mut Source,
         b: &mut [u8],
         workers: &Arc<super::sync::Workers>,
+        threads: &Threads,
         info: &ContextInfo,
     ) -> io::Result<usize> {
         timed(
             self.cfg.clock,
             Deadline::new((self.cfg.clock)(), self.cfg.silence),
-            futures_lite::AsyncReadExt::read(r.reader(workers, info), b),
+            futures_lite::AsyncReadExt::read(r.reader(workers, threads, info), b),
         )
         .await
     }
@@ -293,6 +294,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
     mut info: ContextInfo,
     idle_registration: &IdleRegistration,
     upgrade: bool,
+    threads: &Threads,
 ) -> io::Result<Option<Upgraded<S>>> {
     info.clock = Some(cfg.clock);
     let (_hold, rx) = watch::channel(false);
@@ -306,7 +308,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
         id: info.id,
         listener: info.listener,
     };
-    let result = drive::drive(&mut wire, app, cfg, info.clone(), upgrade).await?;
+    let result = drive::drive(&mut wire, app, cfg, info.clone(), upgrade, threads).await?;
     Ok(result.map(|(leftover, upgrade)| Upgraded {
         stream: wire.stream,
         leftover,
@@ -321,7 +323,7 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     info: ContextInfo,
 ) -> io::Result<Option<Upgraded<S>>> {
     let idle = IdleRegistration::new(Arc::default(), info.id);
-    connection(stream, app, cfg, info, &idle, true).await
+    connection(stream, app, cfg, info, &idle, true, &Threads::shared()).await
 }
 
 impl App {
@@ -373,6 +375,11 @@ pub struct Server {
     /// Reported as [`ContextInfo::listener`], to tell apart several servers
     /// that share an `App`, one per listener.
     pub listener: usize,
+    /// How long an idle thread of this server remains available for reuse.
+    /// It runs offloaded synchronous handlers, layers and body sources; how
+    /// many may run at once is the [`App`]'s
+    /// [`max_workers`](App::max_workers), shared with every server of the app.
+    pub worker_idle_timeout: Duration,
     admission_stats: AdmissionStats,
 }
 impl Server {
@@ -386,6 +393,7 @@ impl Server {
                 user_timeout_floor: Some(Duration::from_secs(90)),
             },
             listener: 0,
+            worker_idle_timeout: Duration::from_secs(10),
             admission_stats: AdmissionStats::default(),
         }
     }
@@ -537,6 +545,7 @@ impl Server {
         let (stop, _) = watch::channel(false);
         let evict = Arc::new(Pressure::default());
         let hooks = Arc::new((accept, upgrade));
+        let threads = Threads::new(self.worker_idle_timeout);
         let mut id = 0u64;
         tokio::pin!(shutdown);
         let mut pending = AdmissionQueue::new(self.admission);
@@ -610,6 +619,7 @@ impl Server {
             let handshake = self.admission.handshake_timeout;
             let evict = std::sync::Arc::<_>::clone(&evict);
             let hooks = std::sync::Arc::<_>::clone(&hooks);
+            let threads = Threads::clone(&threads);
             let listener = self.listener;
             let tcp = self.tcp;
             tasks.spawn(async move {
@@ -630,7 +640,8 @@ impl Server {
                     };
                     phase = ServerPhase::Connection;
                     if let Some(up) =
-                        connection(ready.stream, &app, cfg, info, &idle, hooks.1.is_some()).await?
+                        connection(ready.stream, &app, cfg, info, &idle, hooks.1.is_some(), &threads)
+                            .await?
                     {
                         phase = ServerPhase::Upgrade;
                         let callback = hooks.1.as_ref().ok_or(io::ErrorKind::Unsupported)?;

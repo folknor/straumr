@@ -53,7 +53,7 @@ mod park;
 mod sync;
 pub use crate::blocking::StopToken;
 pub use drive::{Config, Upgraded, serve_connection};
-pub use sync::{BlockingBody, SyncNext};
+pub use sync::{BlockingBody, SyncNext, Threads};
 #[cfg(any(feature = "compression", feature = "files"))]
 mod coding;
 #[cfg(feature = "compression")]
@@ -73,7 +73,8 @@ type Reader = Box<dyn AsyncRead + Unpin + Send>;
 type SyncReader = Box<dyn io::Read + Send>;
 type Producer = Box<dyn FnOnce(&mut dyn io::Write) -> io::Result<()> + Send>;
 #[cfg(feature = "compression")]
-type SourceTransform = Box<dyn FnOnce(&Arc<sync::Workers>, &ContextInfo) -> Reader + Send>;
+type SourceTransform =
+    Box<dyn FnOnce(&Arc<sync::Workers>, &Threads, &ContextInfo) -> Reader + Send>;
 type Takeover = Box<dyn FnOnce(Upgraded<blocking::Stream>) -> io::Result<()> + Send>;
 type Opening = Box<
     dyn FnOnce(
@@ -98,7 +99,12 @@ pub(crate) enum Source {
     Transform(SourceTransform),
 }
 impl Source {
-    fn into_async(self, workers: &Arc<sync::Workers>, info: &ContextInfo) -> Reader {
+    fn into_async(
+        self,
+        workers: &Arc<sync::Workers>,
+        threads: &Threads,
+        info: &ContextInfo,
+    ) -> Reader {
         let producer = match self {
             Self::Async(reader) => return reader,
             Self::Blocking(mut reader) => {
@@ -111,14 +117,19 @@ impl Source {
             }
             Self::Push(producer) => producer,
             #[cfg(feature = "compression")]
-            Self::Transform(transform) => return transform(workers, info),
+            Self::Transform(transform) => return transform(workers, threads, info),
         };
-        sync::pipe(producer, workers, info)
+        sync::pipe(producer, workers, threads, info)
     }
-    fn reader(&mut self, workers: &Arc<sync::Workers>, info: &ContextInfo) -> &mut Reader {
+    fn reader(
+        &mut self,
+        workers: &Arc<sync::Workers>,
+        threads: &Threads,
+        info: &ContextInfo,
+    ) -> &mut Reader {
         if !matches!(self, Self::Async(_)) {
             let empty = Self::Async(Box::new(futures_lite::io::empty()));
-            *self = Self::Async(std::mem::replace(self, empty).into_async(workers, info));
+            *self = Self::Async(std::mem::replace(self, empty).into_async(workers, threads, info));
         }
         match self {
             Self::Async(reader) => reader,
@@ -316,6 +327,9 @@ pub struct Request {
     pub params: Vec<(String, String)>,
     /// This thread may block: it is the connection's own or a worker.
     inline: bool,
+    /// Where offloaded work runs: the serving driver's, or one set by the
+    /// caller. None means the process-wide default.
+    threads: Option<Threads>,
     #[cfg(feature = "tokio")]
     runtime: Option<tokio::runtime::Handle>,
 }
@@ -337,9 +351,16 @@ impl Request {
             info: ContextInfo::default(),
             params: vec![],
             inline: false,
+            threads: None,
             #[cfg(feature = "tokio")]
             runtime: None,
         }
+    }
+    /// Run this request's offloaded synchronous work, and its reply's
+    /// synchronous body, on `threads` instead of the process-wide default.
+    /// The servers set their own.
+    pub fn set_threads(&mut self, threads: Threads) {
+        self.threads = Some(threads);
     }
     /// Supply the executor for async work reached through a synchronous layer.
     /// The Tokio server sets this for its requests.
@@ -365,7 +386,7 @@ pub struct Reply {
     source: Option<Source>,
     upgrade: Option<Upgrade>,
     error: Option<io::Error>,
-    offload: Option<(Arc<sync::Workers>, ContextInfo)>,
+    offload: Option<(Arc<sync::Workers>, Threads, ContextInfo)>,
 }
 impl From<Response> for Reply {
     fn from(response: Response) -> Self {
@@ -597,8 +618,8 @@ impl Reply {
                 )) as Reader
             },
             |source| match self.offload {
-                Some((workers, info)) => source.into_async(&workers, &info),
-                None => source.into_async(&WORKERS, &ContextInfo::default()),
+                Some((workers, threads, info)) => source.into_async(&workers, &threads, &info),
+                None => source.into_async(&WORKERS, &Threads::shared(), &ContextInfo::default()),
             },
         )
     }
@@ -694,6 +715,7 @@ impl App {
             }
         };
         let info = req.info.clone();
+        let threads = req.threads.clone();
         let mut reply = next.run(req).await;
         let status = failure.load(Ordering::Acquire);
         if status != 0 {
@@ -709,7 +731,11 @@ impl App {
             .as_ref()
             .is_some_and(|source| !matches!(source, Source::Async(_)))
         {
-            reply.offload = Some((std::sync::Arc::<_>::clone(&self.workers), info));
+            reply.offload = Some((
+                std::sync::Arc::<_>::clone(&self.workers),
+                threads.unwrap_or_else(Threads::shared),
+                info,
+            ));
         }
         self.decorate(reply)
     }

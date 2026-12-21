@@ -365,9 +365,9 @@ impl Reply {
             source => Reply::body(
                 response,
                 None,
-                Source::Transform(Box::new(move |workers, info| {
+                Source::Transform(Box::new(move |workers, threads, info| {
                     Box::new(Encoded {
-                        source: source.into_async(workers, info),
+                        source: source.into_async(workers, threads, info),
                         codec,
                         left,
                         output,
