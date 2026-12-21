@@ -104,7 +104,7 @@ pub struct Server {
     pub app: Arc<App>,
     pub config: Config,
     /// Concurrent connections including handshakes and upgrades, whether
-    /// they have a thread or wait on the poller. The default is 256.
+    /// they have a thread or wait on the poller. The default is 256. Zero rejects new connections.
     pub max_connections: usize,
     /// Additional accepted sockets waiting for a slot. Further arrivals are
     /// closed immediately.
@@ -126,10 +126,10 @@ impl Server {
             app: Arc::new(app),
             config: Config::default(),
             max_connections: 256,
-            max_pending: 16,
-            admission_timeout: Duration::from_secs(5),
-            handshake_timeout: Duration::from_secs(10),
-            drain_timeout: Duration::from_secs(30),
+            max_pending: crate::clock::DEFAULT_MAX_PENDING,
+            admission_timeout: crate::clock::DEFAULT_ADMISSION_TIMEOUT,
+            handshake_timeout: crate::clock::DEFAULT_HANDSHAKE_TIMEOUT,
+            drain_timeout: crate::clock::DEFAULT_DRAIN_TIMEOUT,
             places: Vec::new(),
             #[cfg(unix)]
             files: Vec::new(),
@@ -174,15 +174,8 @@ impl Server {
     /// somebody has replaced since binding is not removed at the end.
     #[cfg(unix)]
     pub fn bind_unix(mut self, path: impl Into<std::path::PathBuf>) -> io::Result<Self> {
-        let path = std::path::absolute(path.into())?;
-        super::local::prepare(&path)?;
-        let listener = UnixListener::bind(&path).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("binding Unix socket {}: {error}", path.display()),
-            )
-        })?;
-        self.files.push(super::local::SocketFile::new(path)?);
+        let (listener, file) = super::local::bind(path.into())?;
+        self.files.push(file);
         Ok(self.unix(listener))
     }
 
@@ -202,10 +195,10 @@ impl Server {
     /// Serve until stopped, then drain. Returns the number of connections
     /// whose handler was still running when the drain time ended.
     pub fn serve(self) -> io::Result<usize> {
-        if self.places.is_empty() || self.max_connections == 0 {
+        if self.places.is_empty() {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
-                "the server needs a listener and a connection limit above zero",
+                "the server needs at least one listener",
             ));
         }
         #[cfg(unix)]
@@ -242,7 +235,7 @@ impl Server {
             max_connections: self.max_connections,
             max_pending: self.max_pending,
             admission_timeout: self.admission_timeout,
-            accept_retry: Duration::from_millis(25),
+            accept_retry: crate::clock::ACCEPT_RETRY,
             drain_timeout: self.drain_timeout,
         }
         .serve(move |slot, origin| worker.start(slot, origin));
@@ -324,7 +317,7 @@ impl Worker {
         slot.phase(Phase::Upgrade);
         let mut stream = Stream {
             link: wire.link.take().expect("returned by the exchange"),
-            read: Duration::from_secs(86400),
+            read: crate::clock::MAX_OS_TIMEOUT,
             write: self.config.write_timeout,
             told: false,
             waits: true,
@@ -880,7 +873,7 @@ impl Stream {
         }
         self.link
             .stream
-            .write_timeout(budget.min(Duration::from_secs(86400)))
+            .write_timeout(budget.min(crate::clock::MAX_OS_TIMEOUT))
     }
 }
 fn expired(error: io::Error) -> io::Error {

@@ -11,9 +11,7 @@ use std::{
 };
 use straumr_tls::{TlsStream, tls::Connection};
 
-const LONG: Duration = Duration::from_secs(86400);
-/// Socket reads one disconnect probe may spend on a peer that keeps sending.
-const PROBES: usize = 16;
+const LONG: Duration = crate::clock::MAX_OS_TIMEOUT;
 
 /// One TLS operation can take many socket operations, and a read can write.
 /// They all share the deadline `end`, so a trickling peer gains nothing.
@@ -53,7 +51,11 @@ impl Read for Wire {
             Some(0) => return Err(ErrorKind::WouldBlock.into()),
             Some(left) => {
                 *left -= 1;
-                (&*self.socket).read(buf)?
+                #[cfg(unix)]
+                let received = blocking::endpoint::recv_now(&*self.socket, buf);
+                #[cfg(not(unix))]
+                let received = (&*self.socket).read(buf);
+                received?
             }
             None => self.bounded(TcpStream::set_read_timeout, |mut s| s.read(buf))?,
         };
@@ -69,10 +71,12 @@ impl Read for Wire {
 impl Write for Wire {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         // The TLS stream cannot resume half a record, so even a probe waits.
+        #[cfg(not(unix))]
         if self.probe.is_some() {
             self.socket.set_nonblocking(false)?;
         }
         let result = self.bounded(TcpStream::set_write_timeout, |mut s| s.write(buf));
+        #[cfg(not(unix))]
         if self.probe.is_some() {
             self.socket.set_nonblocking(true)?;
         }
@@ -168,9 +172,10 @@ impl Stream {
     /// close_notify counts like a FIN does on plain TCP.
     pub(crate) fn probe(&mut self, budget: Duration, discarded: &Cell<bool>) -> io::Result<()> {
         self.start(budget);
-        self.tls.get_mut().probe = Some(PROBES);
+        #[cfg(not(unix))]
         self.socket.set_nonblocking(true)?;
-        let mut buf = [0; 4096];
+        self.tls.get_mut().probe = Some(crate::PROBE_READS);
+        let mut buf = [0; crate::DISCARD_BLOCK];
         let result = loop {
             match self.tls.read(&mut buf) {
                 Ok(0) => break Err(ErrorKind::ConnectionAborted.into()),
@@ -183,6 +188,7 @@ impl Stream {
             }
         };
         self.tls.get_mut().probe = None;
+        #[cfg(not(unix))]
         self.socket.set_nonblocking(false)?;
         result
     }
@@ -195,10 +201,12 @@ impl Stream {
     #[cfg(feature = "web")]
     pub(crate) fn try_read(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
         self.start(self.read);
-        self.tls.get_mut().probe = Some(PROBES);
+        #[cfg(not(unix))]
         self.socket.set_nonblocking(true)?;
+        self.tls.get_mut().probe = Some(crate::PROBE_READS);
         let result = self.tls.read(buf);
         self.tls.get_mut().probe = None;
+        #[cfg(not(unix))]
         self.socket.set_nonblocking(false)?;
         match result {
             Ok(n) => Ok(Some(n)),

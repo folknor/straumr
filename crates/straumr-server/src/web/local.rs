@@ -12,10 +12,25 @@ pub(super) struct SocketFile {
 impl SocketFile {
     /// `path` is absolute and just bound.
     pub fn new(path: PathBuf) -> io::Result<Self> {
+        // If metadata lookup fails, ownership of the pathname cannot be
+        // established. Unlinking here could remove a replacement.
         let id = identity(&path)?;
         Ok(Self { path, id })
     }
 }
+pub(super) fn bind(path: PathBuf) -> io::Result<(std::os::unix::net::UnixListener, SocketFile)> {
+    let path = std::path::absolute(path)?;
+    prepare(&path)?;
+    let listener = std::os::unix::net::UnixListener::bind(&path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("binding Unix socket {}: {error}", path.display()),
+        )
+    })?;
+    let file = SocketFile::new(path)?;
+    Ok((listener, file))
+}
+
 fn identity(path: &Path) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let meta = std::fs::symlink_metadata(path)?;

@@ -94,10 +94,7 @@ fn spawn(job: Job) -> io::Result<()> {
     let (tx, rx) = mpsc::sync_channel(1);
     tx.send(job).map_err(|_| io::Error::other("pool channel"))?;
     let id = THREADS.fetch_add(1, Ordering::Relaxed);
-    std::thread::Builder::new()
-        .name("straumr-sync".into())
-        .spawn(move || work(id, &tx, &rx))
-        .map(drop)
+    crate::spawn_named("straumr-sync", move || work(id, &tx, &rx)).map(drop)
 }
 /// A panicking job ends its thread, which was in no idle list at the time.
 fn work(id: u64, tx: &mpsc::SyncSender<Job>, rx: &mpsc::Receiver<Job>) {

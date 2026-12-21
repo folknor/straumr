@@ -106,7 +106,7 @@ impl<S> Encoded<S> {
         self.output.set_position(0);
         let out = self.output.get_mut();
         out.clear();
-        let mut block = [0; 16384];
+        let mut block = [0; super::drive::BLOCK];
         let Some(codec) = &mut self.codec.0 else {
             return Err(io::Error::other("encoder already released"));
         };
@@ -165,7 +165,7 @@ impl io::Read for Encoded<SyncReader> {
             if n > 0 || self.done || b.is_empty() {
                 return Ok(n);
             }
-            let mut input = [0; 16384];
+            let mut input = [0; super::drive::BLOCK];
             let n = self.source.read(&mut input)?;
             self.push(&input[..n])?;
         }
@@ -182,7 +182,7 @@ impl AsyncRead for Encoded<Reader> {
             if n > 0 || self.done || b.is_empty() {
                 return Poll::Ready(Ok(n));
             }
-            let mut input = [0; 16384];
+            let mut input = [0; super::drive::BLOCK];
             let n = ready!(Pin::new(&mut self.source).poll_read(cx, &mut input))?;
             self.push(&input[..n])?;
             if self.output.get_ref().is_empty() && !self.done {
@@ -225,11 +225,22 @@ impl Reply {
                         .split(|&b| b == b',')
                         .any(|s| s.trim_ascii().eq_ignore_ascii_case(b"no-transform"))
             });
-        self.response = self.response.header("vary", "Accept-Encoding");
+        if !allowed {
+            return self;
+        }
+        if !r.header_fields().any(|(name, value)| {
+            name.eq_ignore_ascii_case(b"vary")
+                && value.split(|&b| b == b',').any(|item| {
+                    let item = item.trim_ascii();
+                    item == b"*" || item.eq_ignore_ascii_case(b"accept-encoding")
+                })
+        }) {
+            self.response = self.response.header("vary", "Accept-Encoding");
+        }
         let identity = score(h, "identity");
         let gzip = score(h, "gzip");
         let zstd = score(h, "zstd");
-        if !allowed || gzip.max(zstd) < identity || gzip.max(zstd) == 0 {
+        if gzip.max(zstd) < identity || gzip.max(zstd) == 0 {
             return if identity == 0 {
                 Response::new(406).header("vary", "Accept-Encoding").into()
             } else {
@@ -238,7 +249,7 @@ impl Reply {
         }
         let (name, codec, prefix) = if zstd >= gzip {
             let Some(codec) = Codec::zstd() else {
-                return Response::new(500).into();
+                return std::io::Error::other("compression encoder setup failed").into();
             };
             ("zstd", codec, vec![])
         } else {
@@ -260,7 +271,7 @@ impl Reply {
         };
         self.response = self.response.chunked();
         let Some(source) = self.source else {
-            return Response::new(500).into();
+            return std::io::Error::other("compression source is missing").into();
         };
         let response = self.response.header("content-encoding", name);
         let output = Cursor::new(prefix);

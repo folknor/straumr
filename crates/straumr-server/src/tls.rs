@@ -199,7 +199,7 @@ impl Identity {
 }
 
 /// What the handshake settled.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Info {
     /// The host name the client asked for. Compare it with the Host header
@@ -212,6 +212,18 @@ pub struct Info {
     /// The client's DER chain, leaf first. Only a certificate that passed the
     /// configured `ClientAuth` gets this far. Empty for an anonymous client.
     pub client_certificates: Vec<Vec<u8>>,
+}
+
+impl std::fmt::Debug for Info {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Info")
+            .field("server_name_present", &self.server_name.is_some())
+            .field("alpn", &self.alpn)
+            .field("version", &self.version)
+            .field("cipher_suite", &self.cipher_suite)
+            .field("client_certificate_count", &self.client_certificates.len())
+            .finish()
+    }
 }
 
 impl Info {

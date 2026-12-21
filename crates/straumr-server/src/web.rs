@@ -91,10 +91,14 @@ pub(crate) enum Source {
     Push(Producer),
 }
 impl Source {
+    // Blocking readers on an async driver use the blocking crate's process-wide
+    // pool (BLOCKING_MAX_THREADS, 500 by default). It has its own limit.
     fn into_async(self) -> Reader {
         match self {
             Self::Async(reader) => reader,
-            Self::Blocking(reader) => Box::new(::blocking::Unblock::with_capacity(32768, reader)),
+            Self::Blocking(reader) => {
+                Box::new(::blocking::Unblock::with_capacity(2 * drive::BLOCK, reader))
+            }
             Self::Push(producer) => sync::pipe(producer),
         }
     }
@@ -246,7 +250,7 @@ impl Body {
         let mut data = Vec::new();
         // Incoming yields between packets. Growing the read buffer to its
         // capacity on each poll would repeatedly clear the same spare bytes.
-        let mut buf = vec![0; cap.clamp(1, 16384)];
+        let mut buf = vec![0; cap.clamp(1, drive::BLOCK)];
         loop {
             let n = self.read(&mut buf).await?;
             if n == 0 {
@@ -299,6 +303,15 @@ pub struct Request {
     pub params: Vec<(String, String)>,
     /// This thread may block: it is the connection's own or a worker.
     inline: bool,
+}
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("head", &self.head)
+            .field("connection_id", &self.info.id)
+            .field("listener", &self.info.listener)
+            .finish_non_exhaustive()
+    }
 }
 impl Request {
     /// Construct an in-process request from a validated head and decoded bytes.

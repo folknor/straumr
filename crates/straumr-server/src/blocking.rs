@@ -66,7 +66,7 @@
 //! read failure, reset, failed interim write or expired connection can drop
 //! a body callback without running it.
 
-use crate::{BodyFraming, HttpDate, RequestHead, Response, ServerConn, ServerEvent};
+use crate::{BodyFraming, RequestHead, Response, ServerConn, ServerEvent};
 mod context;
 pub(crate) mod endpoint;
 pub(crate) mod listener;
@@ -182,22 +182,23 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             clock: Instant::now,
-            wall_time: SystemTime::now,
+            wall_time: crate::clock::now,
             limits: crate::Limits::new(),
             connection_timeout: None,
-            handshake_timeout: Duration::from_secs(10),
+            handshake_timeout: crate::clock::DEFAULT_HANDSHAKE_TIMEOUT,
             head_timeout: Duration::from_secs(10),
-            body_timeout: Duration::from_secs(30),
-            write_timeout: Duration::from_secs(10),
-            linger_timeout: Duration::from_secs(1),
-            linger_bytes: 1024 * 1024,
+            body_timeout: crate::clock::DEFAULT_UPLOAD_TIMEOUT,
+            write_timeout: crate::clock::DEFAULT_WRITE_TIMEOUT,
+            linger_timeout: crate::clock::DEFAULT_LINGER_TIMEOUT,
+            linger_bytes: crate::clock::DEFAULT_LINGER_BYTES,
             connection: ConnectionPolicy::Close,
-            collection_limit: 1024 * 1024,
+            collection_limit: usize::try_from(crate::Limits::new().max_body())
+                .expect("default body limit fits usize"),
             head_errors: HeadErrors::Detailed,
             route_unknown_expectations: false,
             max_connections: 64,
-            accept_retry: Duration::from_millis(25),
-            drain_timeout: Duration::from_secs(30),
+            accept_retry: crate::clock::ACCEPT_RETRY,
+            drain_timeout: crate::clock::DEFAULT_DRAIN_TIMEOUT,
         }
     }
 }
@@ -377,7 +378,7 @@ impl<'a> Driver<'a> {
         mut op: impl FnMut(&mut S) -> io::Result<T>,
     ) -> io::Result<T> {
         loop {
-            let budget = self.left(deadline)?.min(Duration::from_secs(86400));
+            let budget = self.left(deadline)?.min(crate::clock::MAX_OS_TIMEOUT);
             if reading {
                 stream.read_timeout(budget)?;
             } else {
@@ -488,11 +489,7 @@ impl<'a> Driver<'a> {
         self.phase(Phase::Response);
         let deadline = Deadline::new((self.clock)(), self.config.write_timeout);
         let mut out = Vec::new();
-        let secs = (self.config.wall_time)()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let date = HttpDate::from_unix_seconds(secs);
+        let date = crate::clock::date((self.config.wall_time)());
         let result = if response.body_bytes().is_none() || response.status() < 200 {
             Err(crate::HttpError::InvalidState(
                 "blocking driver requires a buffered final response",
@@ -505,7 +502,7 @@ impl<'a> Driver<'a> {
             Err(error) => {
                 self.failure(Phase::Response, io::Error::other(error));
                 out.clear();
-                response = Response::text(500, "Invalid response").close();
+                response = crate::invalid_response();
                 conn.respond_head_dated(&response, Some(&date), &mut out)
                     .map_err(io::Error::other)?
             }
@@ -527,7 +524,7 @@ impl<'a> Driver<'a> {
             .remaining()?
             .min(self.config.write_timeout)
             .min(self.config.linger_timeout)
-            .min(Duration::from_secs(86400));
+            .min(crate::clock::MAX_OS_TIMEOUT);
         let setup = stream.write_timeout(budget.max(Duration::from_nanos(1)));
         let finish = stream.finish_writing();
         setup?;
@@ -539,7 +536,7 @@ impl<'a> Driver<'a> {
             return Ok(());
         }
         let mut left = self.config.linger_bytes;
-        let mut buf = [0; 4096];
+        let mut buf = [0; crate::DISCARD_BLOCK];
         while left > 0 {
             let n = left.min(buf.len());
             match self.attempt(stream, deadline, true, |s| s.read(&mut buf[..n])) {

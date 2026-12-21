@@ -88,3 +88,20 @@ pub mod stub;
 pub mod tls;
 #[cfg(feature = "web")]
 pub mod web;
+
+mod clock;
+
+fn spawn_named<T: Send + 'static>(
+    name: &str,
+    run: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<T>> {
+    std::thread::Builder::new().name(name.into()).spawn(run)
+}
+
+fn invalid_response() -> Response {
+    Response::text(500, "Invalid response").close()
+}
+
+/// Socket reads one disconnect probe may spend on a peer that keeps sending.
+const PROBE_READS: usize = 16;
+const DISCARD_BLOCK: usize = 4096;

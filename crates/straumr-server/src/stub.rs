@@ -27,7 +27,7 @@
 //! [Reply::disconnect] to close the socket before the final response, and add
 //! [Reply::reset] to end the connection with a TCP reset instead of a FIN.
 use crate::{
-    BodyPlan, HttpDate, HttpError, OwnedRequestHead, Response, ServerConn, ServerEvent,
+    BodyPlan, HttpError, OwnedRequestHead, Response, ServerConn, ServerEvent,
     blocking::{Config, Deadline},
 };
 use std::{
@@ -35,7 +35,7 @@ use std::{
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{Arc, Mutex, mpsc},
     thread,
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 /// A complete request, including its decoded body.
 #[derive(Clone)]
@@ -172,11 +172,7 @@ impl Reply {
             }
             return stream.shutdown(Shutdown::Write);
         };
-        let secs = (config.wall_time)()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let date = HttpDate::from_unix_seconds(secs);
+        let date = crate::clock::date((config.wall_time)());
         let head_only = conn
             .request()
             .is_some_and(|head| head.method() == crate::Method::Head);
@@ -184,7 +180,7 @@ impl Reply {
         let plan = match conn.respond_head_dated(&response, Some(&date), &mut out) {
             Ok(plan) => plan,
             Err(_) => {
-                response = Response::text(500, "Invalid response");
+                response = crate::invalid_response();
                 conn.respond_head_dated(&response, Some(&date), &mut out)
                     .map_err(io::Error::other)?
             }
@@ -232,7 +228,9 @@ struct Counts {
     // Increment before invoking any fixture code and remove only on success.
     // This also covers callbacks that unwind on the connection thread.
     incomplete: usize,
+    incomplete_cause: Option<io::ErrorKind>,
     unmatched: usize,
+    first_unmatched_method: Option<crate::Method>,
 }
 
 pub struct Stub {
@@ -258,10 +256,12 @@ impl Stub {
         let counts = Arc::new(Mutex::new(Counts {
             remaining: rules.iter().map(|r| r.times).collect(),
             incomplete: 0,
+            incomplete_cause: None,
             unmatched: 0,
+            first_unmatched_method: None,
         }));
         let tracker = std::sync::Arc::<_>::clone(&counts);
-        let worker = thread::Builder::new().spawn(move || {
+        let worker = crate::spawn_named("straumr-stub", move || {
             thread::scope(|scope| {
                 let mut workers = Vec::<thread::ScopedJoinHandle<'_, ()>>::new();
                 while matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
@@ -277,17 +277,21 @@ impl Stub {
                         match listener.accept() {
                             Ok((stream, _)) => {
                                 let (rules, log, tracker) = (&rules, &log, &tracker);
-                                workers.push(scope.spawn(move || {
-                                    if let Err(error) =
-                                        serve_call(stream, config, rules, log, tracker)
-                                    {
-                                        straumr_diagnostics::report!(
-                                            straumr_diagnostics::Event::ServerStubFailed {
-                                                kind: error.kind()
+                                workers.push(
+                                    thread::Builder::new()
+                                        .name("straumr-fixture".into())
+                                        .spawn_scoped(scope, move || {
+                                            if let Err(error) =
+                                                serve_call(stream, config, rules, log, tracker)
+                                            {
+                                                straumr_diagnostics::report!(
+                                                    straumr_diagnostics::Event::ServerStubFailed {
+                                                        kind: error.kind()
+                                                    }
+                                                );
                                             }
-                                        );
-                                    }
-                                }));
+                                        })?,
+                                );
                                 continue;
                             }
                             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -343,10 +347,19 @@ impl Drop for Stub {
                 counts.incomplete == 0
                     && counts.unmatched == 0
                     && counts.remaining.iter().all(|n| *n == 0),
-                "HTTP stub has {} incomplete calls, {} unmatched calls, and remaining calls per rule {:?}",
+                "HTTP stub has {} incomplete calls (first cause {:?}), {} unmatched calls (first method {:?}), and remaining calls (one-based rule, count) {:?}",
                 counts.incomplete,
+                counts.incomplete_cause,
                 counts.unmatched,
-                counts.remaining,
+                counts.first_unmatched_method,
+                counts
+                    .remaining
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|&(_, left)| left != 0)
+                    .map(|(index, left)| (index + 1, left))
+                    .collect::<Vec<_>>(),
             );
         }
     }
@@ -364,6 +377,51 @@ fn serve_call(
     stream.set_write_timeout(Some(config.write_timeout))?;
     let mut conn = ServerConn::with_limits(config.limits);
     conn.set_keep_alive(false);
+    let mut pending = Incomplete {
+        counts,
+        active: false,
+        cause: io::ErrorKind::UnexpectedEof,
+    };
+    let result = collect_call(&mut stream, &mut conn, config, rules, log, &mut pending);
+    if let Err(error) = &result {
+        pending.cause = error.kind();
+    }
+    result
+}
+
+struct Incomplete<'a> {
+    counts: &'a Mutex<Counts>,
+    active: bool,
+    cause: io::ErrorKind,
+}
+
+impl Drop for Incomplete<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut counts = self
+                .counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            counts
+                .incomplete_cause
+                .get_or_insert(if thread::panicking() {
+                    io::ErrorKind::Other
+                } else {
+                    self.cause
+                });
+        }
+    }
+}
+
+fn collect_call(
+    stream: &mut TcpStream,
+    conn: &mut ServerConn,
+    config: Config,
+    rules: &[Rule],
+    log: &Mutex<Vec<Call>>,
+    pending: &mut Incomplete<'_>,
+) -> io::Result<()> {
+    let counts = pending.counts;
     let mut head = None;
     let mut body = Vec::new();
     let mut deadline = Deadline::new((config.clock)(), config.head_timeout);
@@ -379,6 +437,7 @@ fn serve_call(
                     .lock()
                     .map_err(|_| io::Error::other("stub counts lock poisoned"))?
                     .incomplete += 1;
+                pending.active = true;
                 let expects_continue = request.expects_continue();
                 head = Some(request.to_owned());
                 if matches!(request.framing(), crate::BodyFraming::Length(n)
@@ -428,14 +487,18 @@ fn serve_call(
                         .lock()
                         .map_err(|_| io::Error::other("HTTP stub expectation lock poisoned"))?;
                     counts.incomplete -= 1;
+                    pending.active = false;
                     if chosen.is_none() {
                         counts.unmatched += 1;
+                        counts
+                            .first_unmatched_method
+                            .get_or_insert(call.head.view().method());
                     }
                 }
                 if chosen.is_none() {
                     straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStubUnmatched);
                 }
-                return reply.send(&mut stream, &mut conn, config);
+                return reply.send(stream, conn, config);
             }
             Ok(ServerEvent::NeedInput) => {
                 stream.set_read_timeout(Some(deadline.left((config.clock)())?))?;
@@ -449,6 +512,7 @@ fn serve_call(
             }
             Ok(_) => return Ok(()),
             Err(error) => {
+                pending.cause = io::ErrorKind::InvalidData;
                 let mut out = Vec::new();
                 conn.respond(&Response::from_error(&error), &mut out)
                     .map_err(io::Error::other)?;
@@ -456,6 +520,7 @@ fn serve_call(
             }
         }
     }
+    pending.cause = io::ErrorKind::InvalidData;
     let mut out = Vec::new();
     conn.respond(&Response::from_error(&HttpError::BodyTooLarge), &mut out)
         .map_err(io::Error::other)?;

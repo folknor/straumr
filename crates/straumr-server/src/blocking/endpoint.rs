@@ -41,7 +41,7 @@ impl Endpoint {
         each!(self, s => s.shutdown(how))
     }
     /// The descriptor, for a readiness poller.
-    #[cfg(feature = "web")]
+    #[cfg(any(unix, feature = "web"))]
     pub(crate) fn fd(&self) -> rustix::fd::BorrowedFd<'_> {
         #[cfg(unix)]
         use std::os::fd::AsFd as _;
@@ -70,15 +70,20 @@ impl Endpoint {
         }
     }
     /// Read what is there without waiting. `None` if nothing is.
-    #[cfg(feature = "web")]
     pub(crate) fn try_read(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        #[cfg(not(unix))]
         self.set_nonblocking(true)?;
         let result = loop {
-            match (&mut &*self).read(buf) {
+            #[cfg(unix)]
+            let received = recv_now(self.fd(), buf);
+            #[cfg(not(unix))]
+            let received = (&mut &*self).read(buf);
+            match received {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 result => break result,
             }
         };
+        #[cfg(not(unix))]
         self.set_nonblocking(false)?;
         match result {
             Ok(n) => Ok(Some(n)),
@@ -131,6 +136,15 @@ pub(crate) enum Source {
 }
 
 impl Source {
+    #[cfg(unix)]
+    pub(super) fn poll_fd(&self) -> rustix::event::PollFd<'_> {
+        use rustix::event::{PollFd, PollFlags};
+        match self {
+            Self::Tcp(listener) => PollFd::new(listener, PollFlags::IN),
+            Self::Unix(listener) => PollFd::new(listener, PollFlags::IN),
+        }
+    }
+
     pub(super) fn prepare(&self) -> io::Result<()> {
         match self {
             Self::Tcp(listener) => listener.set_nonblocking(true),
@@ -150,4 +164,11 @@ impl Source {
                 .map(|(s, _)| (Endpoint::Unix(Arc::new(s)), None)),
         }
     }
+}
+
+#[cfg(unix)]
+pub(crate) fn recv_now(socket: impl std::os::fd::AsFd, buf: &mut [u8]) -> io::Result<usize> {
+    rustix::net::recv(socket, buf, rustix::net::RecvFlags::DONTWAIT)
+        .map(|(n, _)| n)
+        .map_err(Into::into)
 }

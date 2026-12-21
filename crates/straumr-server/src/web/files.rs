@@ -104,7 +104,7 @@ impl Meta<'_> {
             }
             r
         };
-        if !matches!(h.method_str(), "GET" | "HEAD") {
+        if !matches!(h.method(), crate::Method::Get | crate::Method::Head) {
             return (Response::new(405).header("allow", "GET, HEAD"), None);
         }
         let precondition_failed = if h.header("if-match").is_some() {
@@ -134,7 +134,7 @@ impl Meta<'_> {
             }
             Err(_) => false,
         };
-        let selected = if valid && h.method_str() == "GET" {
+        let selected = if valid && h.method() == crate::Method::Get {
             unique(h, "range")
                 .ok()
                 .flatten()
@@ -253,6 +253,8 @@ mod disk {
         let s = crate::web::decode_component(s)?;
         (safe_segment(&s) && !s.chars().any(char::is_control)).then_some(s)
     }
+    use rustix::io::Errno;
+
     pub struct Directory(File);
     impl Directory {
         pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
@@ -268,30 +270,43 @@ mod disk {
         }
         /// Pass the raw, percent-encoded tail under the mount, without a leading slash.
         pub fn serve(&self, h: &RequestHead<'_>, raw: &str, mime: &str) -> Reply {
-            self.find(h, raw, mime)
-                .unwrap_or_else(|| Response::new(404).into())
+            match self.find(h, raw, mime) {
+                Ok(reply) => reply,
+                Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => Response::new(404).into(),
+                Err(error) => io::Error::from(error).into(),
+            }
         }
-        fn find(&self, h: &RequestHead<'_>, raw: &str, mime: &str) -> Option<Reply> {
-            let mut parent = self.0.try_clone().ok()?;
+        fn find(&self, h: &RequestHead<'_>, raw: &str, mime: &str) -> Result<Reply, Errno> {
+            let mut parent = self
+                .0
+                .try_clone()
+                .map_err(|e| Errno::from_io_error(&e).unwrap_or(Errno::IO))?;
             let mut parts = raw.split('/');
-            let name = segment(parts.next_back()?)?;
+            let name = parts.next_back().and_then(segment).ok_or(Errno::NOENT)?;
             let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
             for part in parts {
-                parent = File::from(
-                    openat(
-                        &parent,
-                        segment(part)?,
-                        flags | OFlags::DIRECTORY,
-                        Mode::empty(),
-                    )
-                    .ok()?,
-                );
+                parent = File::from(openat(
+                    &parent,
+                    segment(part).ok_or(Errno::NOENT)?,
+                    flags | OFlags::DIRECTORY,
+                    Mode::empty(),
+                )?);
             }
             let open = |ext: &str| {
-                let file =
-                    File::from(openat(&parent, format!("{name}{ext}"), flags, Mode::empty()).ok()?);
-                let meta = file.metadata().ok()?;
-                meta.is_file().then_some((file, meta))
+                let file = File::from(openat(
+                    &parent,
+                    format!("{name}{ext}"),
+                    flags,
+                    Mode::empty(),
+                )?);
+                let meta = file
+                    .metadata()
+                    .map_err(|e| Errno::from_io_error(&e).unwrap_or(Errno::IO))?;
+                if meta.is_file() {
+                    Ok((file, meta))
+                } else {
+                    Err(Errno::NOENT)
+                }
             };
             let (mut file, mut meta) = open("")?;
             let original = meta.modified().ok();
@@ -299,11 +314,15 @@ mod disk {
             let mut best = score(h, coding);
             for (enc, ext) in [("gzip", ".gz"), ("br", ".br"), ("zstd", ".zst")] {
                 let q = score(h, enc);
-                if q > 0
-                    && q >= best
-                    && let Some((candidate, m)) = open(ext)
-                    && m.modified().ok().zip(original).is_some_and(|(a, b)| a >= b)
-                {
+                if q == 0 || q < best {
+                    continue;
+                }
+                let (candidate, m) = match open(ext) {
+                    Ok(file) => file,
+                    Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => continue,
+                    Err(error) => return Err(error),
+                };
+                if m.modified().ok().zip(original).is_some_and(|(a, b)| a >= b) {
                     file = candidate;
                     meta = m;
                     coding = enc;
@@ -311,7 +330,7 @@ mod disk {
                 }
             }
             if best == 0 {
-                return Some(unavailable());
+                return Ok(unavailable());
             }
             let modified = meta.modified().ok().filter(|t| {
                 t.duration_since(UNIX_EPOCH)
@@ -333,10 +352,11 @@ mod disk {
                 mime,
             }
             .plan(h);
-            Some(match span {
+            Ok(match span {
                 None => r.into(),
                 Some((s, n)) => {
-                    file.seek(io::SeekFrom::Start(s)).ok()?;
+                    file.seek(io::SeekFrom::Start(s))
+                        .map_err(|e| Errno::from_io_error(&e).unwrap_or(Errno::IO))?;
                     Reply::reader(r, Some(n), file.take(n))
                 }
             })

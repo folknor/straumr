@@ -9,7 +9,6 @@ use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
     io,
-    net::UdpSocket,
     sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     thread,
     time::{Duration, Instant},
@@ -70,9 +69,7 @@ impl Poller {
             ids: Default::default(),
         });
         let watcher = std::sync::Arc::<_>::clone(&poller);
-        let thread = thread::Builder::new()
-            .name("straumr-poll".into())
-            .spawn(move || watcher.watch())?;
+        let thread = crate::spawn_named("straumr-poll", move || watcher.watch())?;
         Ok((poller, thread))
     }
 
@@ -178,15 +175,13 @@ impl Poller {
         let first = Arc::new(Mutex::new(Some(job)));
         let handed = std::sync::Arc::<_>::clone(&first);
         let poller = std::sync::Arc::<_>::clone(self);
-        let spawned = thread::Builder::new()
-            .name("straumr-http".into())
-            .spawn(move || {
-                let job = handed.lock().unwrap_or_else(PoisonError::into_inner).take();
-                drop(handed);
-                if let Some(job) = job {
-                    poller.work(job);
-                }
-            });
+        let spawned = crate::spawn_named("straumr-worker", move || {
+            let job = handed.lock().unwrap_or_else(PoisonError::into_inner).take();
+            drop(handed);
+            if let Some(job) = job {
+                poller.work(job);
+            }
+        });
         if spawned.is_err() {
             let job = first.lock().unwrap_or_else(PoisonError::into_inner).take();
             if let Some(job) = job {
@@ -262,7 +257,7 @@ impl Poller {
                     let retry = now + RETRY;
                     next = Some(next.map_or(retry, |at: Instant| at.min(retry)));
                 }
-                table.next = Some(next.unwrap_or(now + Duration::from_secs(3600)));
+                table.next = Some(next.unwrap_or(now + crate::clock::MAX_IDLE_WAIT));
                 next.map(|at| at.saturating_duration_since(now))
             };
             keys.clear();
@@ -310,19 +305,40 @@ impl Poller {
 /// The key of the bell, which wakes the poller's thread.
 const BELL: u64 = u64::MAX;
 
-/// A datagram socket connected to itself. Portable, and it needs no handle
-/// of a kind the poller cannot watch.
-struct Bell(UdpSocket);
+/// A local datagram queue wakes the poller without depending on a loopback
+/// interface on Unix. Winsock uses a UDP socket connected to itself.
+#[cfg(unix)]
+struct Bell(
+    std::os::unix::net::UnixDatagram,
+    std::os::unix::net::UnixDatagram,
+);
+#[cfg(not(unix))]
+struct Bell(std::net::UdpSocket);
 impl Bell {
+    #[cfg(unix)]
     fn new() -> io::Result<Self> {
+        let (read, write) = std::os::unix::net::UnixDatagram::pair()?;
+        read.set_nonblocking(true)?;
+        write.set_nonblocking(true)?;
+        Ok(Self(read, write))
+    }
+
+    #[cfg(not(unix))]
+    fn new() -> io::Result<Self> {
+        use std::net::UdpSocket;
         let socket = UdpSocket::bind("127.0.0.1:0").or_else(|_| UdpSocket::bind("[::1]:0"))?;
         socket.connect(socket.local_addr()?)?;
         socket.set_nonblocking(true)?;
         Ok(Self(socket))
     }
+
     fn ring(&self) {
         // A full queue rings already.
-        drop(self.0.send(&[0]));
+        #[cfg(unix)]
+        let socket = &self.1;
+        #[cfg(not(unix))]
+        let socket = &self.0;
+        drop(socket.send(&[0]));
     }
     fn drain(&self) {
         let mut buf = [0; 64];
@@ -332,14 +348,8 @@ impl Bell {
 
 fn timespec(timeout: Duration) -> rustix::event::Timespec {
     // A day at most: old Linux kernels refuse timeouts past 24 days.
-    let timeout = timeout.min(Duration::from_secs(86400));
-    rustix::event::Timespec {
-        tv_sec: timeout
-            .as_secs()
-            .try_into()
-            .expect("timeout is capped at a day"),
-        tv_nsec: timeout.subsec_nanos() as _,
-    }
+    rustix::event::Timespec::try_from(timeout.min(crate::clock::MAX_OS_TIMEOUT))
+        .expect("timeout is capped at a day")
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -455,7 +465,7 @@ mod sys {
         }
         pub fn wait(&self, keys: &mut Vec<u64>, timeout: Option<Duration>) -> io::Result<()> {
             let mut events = Vec::with_capacity(1024);
-            let timeout = timeout.map(|t| t.min(Duration::from_secs(86400)));
+            let timeout = timeout.map(|t| t.min(crate::clock::MAX_OS_TIMEOUT));
             // SAFETY: as in `change`.
             #[allow(unsafe_code)]
             let result =

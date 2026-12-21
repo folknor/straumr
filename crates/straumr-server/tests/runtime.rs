@@ -496,3 +496,67 @@ async fn erroring_download_never_commits_the_final_block() {
         }
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn zero_linger_still_finishes_the_response() {
+    let (stream, mut client) = tokio::io::duplex(1024);
+    client
+        .write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n")
+        .await
+        .unwrap();
+    let mut app = App::default();
+    app.route("POST", "/", 10, |_| async { Response::new(403).into() });
+    let config = Config {
+        linger_timeout: Duration::ZERO,
+        ..Config::default()
+    };
+    timeout(
+        Duration::from_secs(1),
+        runtime::serve_connection(stream, &app, config, ContextInfo::default()),
+    )
+    .await
+    .expect("the driver must not wait for the unread body")
+    .unwrap();
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).await.unwrap();
+    assert!(response.starts_with(b"HTTP/1.1 403 "));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn handler_panic_reports_connection_identity() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use straumr_diagnostics::{Event, ServerPhase};
+
+    const LISTENER: usize = 453;
+    static PANICKED: AtomicU64 = AtomicU64::new(0);
+    straumr_diagnostics::set_observer(|event| {
+        if let Event::ServerPanicked {
+            id,
+            listener: LISTENER,
+            phase: ServerPhase::Connection,
+        } = event
+        {
+            PANICKED.store(id, Ordering::Relaxed);
+        }
+    })
+    .expect("test observer is the only observer in this binary");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut app = App::default();
+    app.route("GET", "/", 0, |_| async { panic!("test handler panic") });
+    let mut server = Server::new(app);
+    server.listener = LISTENER;
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(server.tcp(listener, async { drop(stopped.await) }));
+    let mut conn = TcpStream::connect(addr).await.unwrap();
+    conn.write_all(GET).await.unwrap();
+    let mut response = Vec::new();
+    timeout(Duration::from_secs(2), conn.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(PANICKED.load(Ordering::Relaxed), 1);
+}

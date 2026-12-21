@@ -414,6 +414,36 @@ fn disk_variants_and_traversal() {
 }
 #[cfg(feature = "compression")]
 #[test]
+fn compression_preserves_policy_and_existing_vary() {
+    let denied = head("Accept-Encoding: gzip, identity;q=0\r\n");
+    let response = Response::text(200, "original")
+        .header("cache-control", "no-transform")
+        .header("vary", "Origin");
+    let reply = Reply::from(response).compress(&denied.view());
+    assert_eq!(reply.response.status(), 200);
+    assert_eq!(reply.response.body_bytes(), Some(&b"original"[..]));
+    assert_eq!(reply.response.header_value("vary"), Some(&b"Origin"[..]));
+
+    for vary in ["Origin, aCcEpT-EnCoDiNg", "*"] {
+        let reply = Reply::from(Response::text(200, "original").header("vary", vary))
+            .compress(&denied.view());
+        assert_eq!(
+            reply.response.header_value("content-encoding"),
+            Some(&b"gzip"[..])
+        );
+        assert_eq!(
+            reply
+                .response
+                .header_fields()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(b"vary"))
+                .count(),
+            1
+        );
+    }
+}
+
+#[cfg(feature = "compression")]
+#[test]
 fn independent_codecs() {
     use std::{io::Write, process::Stdio};
     for (coding, tool) in [("gzip", "gzip"), ("zstd", "zstd")] {
@@ -557,4 +587,33 @@ fn synchronous_tile_requests_reuse_the_only_worker_slot() {
     assert_eq!(out.matches("HTTP/1.1 200").count(), 16);
     assert_eq!(out.matches("access-control-allow-origin: *").count(), 16);
     assert_eq!(out.matches("content-encoding: br").count(), 16);
+}
+
+#[test]
+fn blocking_web_handler_panic_reports_connection_identity() {
+    use std::{sync::mpsc, time::Duration};
+    use straumr_server::blocking::{ListenerEvent, Phase};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut app = App::default();
+    app.route("GET", "/", 0, |_| async { panic!("test handler panic") });
+    let (tx, rx) = mpsc::sync_channel(4);
+    let server = blocking::Server::new(app).tcp(listener).with_events(tx);
+    let stop = server.shutdown_handle();
+    let task = std::thread::spawn(move || server.serve().unwrap());
+    let mut conn = TcpStream::connect(addr).unwrap();
+    conn.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+        .unwrap();
+    let result = rx.recv_timeout(Duration::from_secs(2));
+    stop.shutdown();
+    assert_eq!(task.join().unwrap(), 0);
+    assert!(matches!(
+        result.unwrap(),
+        ListenerEvent::Panicked {
+            id: 1,
+            phase: Phase::Handler,
+            ..
+        }
+    ));
 }

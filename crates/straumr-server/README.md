@@ -292,6 +292,9 @@ any allocator:
 - Under the Tokio driver, `blocking_route` and `sync_layer` calls run on a
   pool of threads, at most `max_workers` at once, and a pooled thread that
   has had nothing to do for ten seconds ends.
+- A blocking response reader on an async driver uses the `blocking` crate's
+  process-wide pool. Its `BLOCKING_MAX_THREADS` setting defaults to 500 and
+  controls reader threads independently of `max_workers`.
 
 A request handed to a worker thread is still freed there, and a reply
 crosses back. If a profile of a busy service shows glibc's `malloc` and

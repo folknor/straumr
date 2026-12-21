@@ -128,27 +128,15 @@ impl Driver<'_> {
     }
 }
 
-// Only the driving thread performs I/O. Restore the mode even on EOF/error.
 // Peeking would hide FIN behind unconsumed data indefinitely.
-fn probe(mut socket: &endpoint::Endpoint, discarded: &Cell<bool>) -> io::Result<()> {
-    socket.set_nonblocking(true)?;
-    let mut buf = [0; 4096];
-    let mut result = Ok(());
-    for _ in 0..16 {
-        match socket.read(&mut buf) {
-            Ok(0) => {
-                result = Err(io::ErrorKind::ConnectionAborted.into());
-                break;
-            }
-            Ok(_) => discarded.set(true),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                result = Err(e);
-                break;
-            }
+fn probe(socket: &endpoint::Endpoint, discarded: &Cell<bool>) -> io::Result<()> {
+    let mut buf = [0; crate::DISCARD_BLOCK];
+    for _ in 0..crate::PROBE_READS {
+        match socket.try_read(&mut buf)? {
+            Some(0) => return Err(io::ErrorKind::ConnectionAborted.into()),
+            Some(_) => discarded.set(true),
+            None => break,
         }
     }
-    socket.set_nonblocking(false)?;
-    result
+    Ok(())
 }

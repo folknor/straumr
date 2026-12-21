@@ -81,9 +81,11 @@ struct Shared {
     changed: Condvar,
     rejected: AtomicU64,
     dropped: AtomicU64,
+    #[cfg(unix)]
+    accept_wake: Mutex<Option<std::os::unix::net::UnixDatagram>>,
     /// Told of every stop, outside the registry lock.
     #[cfg(feature = "web")]
-    on_stop: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    on_stop: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// May outlive the server, including after a fatal accept error.
@@ -105,6 +107,20 @@ impl ShutdownHandle {
     #[cfg(feature = "web")]
     pub(crate) fn initialize_clock(&self, clock: fn() -> Instant) {
         let _configured = self.0.clock.get_or_init(|| clock);
+    }
+
+    #[cfg(unix)]
+    fn wake_accept(&self) {
+        if let Some(socket) = self
+            .0
+            .accept_wake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            // A full queue already has a readable wakeup.
+            drop(socket.send(&[0]));
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Registry> {
@@ -136,15 +152,20 @@ impl ShutdownHandle {
         }
         self.0.changed.notify_all();
         drop(state);
+        #[cfg(unix)]
+        self.wake_accept();
         straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStopping { forced: force });
         #[cfg(feature = "web")]
-        if let Some(hook) = &*self
-            .0
-            .on_stop
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
         {
-            hook();
+            let hook = self
+                .0
+                .on_stop
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
     }
 
@@ -155,7 +176,7 @@ impl ShutdownHandle {
             .0
             .on_stop
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
     }
 
     /// Make sure that `wanted` connections between requests are closing.
@@ -201,7 +222,7 @@ impl ShutdownHandle {
             state = self
                 .0
                 .changed
-                .wait_timeout(state, left.min(Duration::from_secs(3600)))
+                .wait_timeout(state, left.min(crate::clock::MAX_IDLE_WAIT))
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
@@ -236,7 +257,7 @@ impl StopToken {
             if self.stopping() {
                 return true;
             }
-            self.0.pause(left.min(Duration::from_secs(3600)));
+            self.0.pause(left.min(crate::clock::MAX_IDLE_WAIT));
         }
         self.stopping()
     }
@@ -396,6 +417,8 @@ impl Drop for Slot {
         drop(self.socket.take());
         self.stop().lock().active.remove(&self.id);
         self.stop().0.changed.notify_all();
+        #[cfg(unix)]
+        self.stop().wake_accept();
     }
 }
 
@@ -560,6 +583,14 @@ impl Listen {
         let _guard = Guard(stop.clone());
         let drain = self.drain_timeout;
         let result = self.accept(run);
+        #[cfg(unix)]
+        drop(
+            stop.0
+                .accept_wake
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
         stop.shutdown();
         drop(self);
         let start = stop.lock().stopped.expect("stopped");
@@ -578,6 +609,18 @@ impl Listen {
         let mut id = 0u64;
         let mut retries = vec![Backoff::default(); self.sources.len()];
         let mut waiting = VecDeque::<Waiting>::new();
+        #[cfg(unix)]
+        let (wake, mut fds) = {
+            let (wake, notify) = std::os::unix::net::UnixDatagram::pair()?;
+            wake.set_nonblocking(true)?;
+            notify.set_nonblocking(true)?;
+            *stop
+                .0
+                .accept_wake
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(notify);
+            (wake, Vec::with_capacity(self.sources.len() + 1))
+        };
         while stop.lock().stopped.is_none() {
             // Arrival order is also expiry order.
             while let Some(peer) = waiting.pop_front() {
@@ -622,7 +665,10 @@ impl Listen {
                     next = next.and_then(|peer| self.admit(peer, &run));
                 }
                 if let Some(next) = next {
-                    if waiting.len() < self.max_pending && !self.admission_timeout.is_zero() {
+                    if self.max_connections != 0
+                        && waiting.len() < self.max_pending
+                        && !self.admission_timeout.is_zero()
+                    {
                         waiting.push_back(next);
                     } else {
                         self.reject(id, peer);
@@ -630,7 +676,45 @@ impl Listen {
                 }
             }
             if quiet {
+                #[cfg(not(unix))]
                 stop.pause(Duration::from_millis(5));
+                #[cfg(unix)]
+                {
+                    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+                    let now = stop.now();
+                    let wait = waiting.front().map(|peer| {
+                        self.admission_timeout
+                            .saturating_sub(now.saturating_duration_since(peer.origin.start))
+                    });
+                    let backoff = retries
+                        .iter()
+                        .filter_map(|retry| retry.until)
+                        .filter(|at| *at > now)
+                        .min()
+                        .map(|at| at.saturating_duration_since(now));
+                    let timeout = wait.into_iter().chain(backoff).min().map(|duration| {
+                        Timespec::try_from(duration.min(crate::clock::MAX_OS_TIMEOUT))
+                            .expect("timeout is capped at a day")
+                    });
+                    fds.clear();
+                    fds.push(PollFd::new(&wake, PollFlags::IN));
+                    for (bound, retry) in self.sources.iter().zip(&retries) {
+                        if retry.until.is_none_or(|at| now >= at) {
+                            fds.push(bound.source.poll_fd());
+                        }
+                    }
+                    match poll(&mut fds, timeout.as_ref()) {
+                        Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                    let mut events = [0; 64];
+                    // Consume a bounded batch so churn cannot delay accepting.
+                    for _ in 0..64 {
+                        if wake.recv(&mut events).is_err() {
+                            break;
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -692,14 +776,12 @@ impl Listen {
         let peer = origin.peer;
         let listener = origin.source;
         let worker = Arc::clone(run);
-        let spawned = thread::Builder::new()
-            .name("straumr-http".into())
-            .spawn(move || {
-                // Drop application state before releasing registration on unwind too.
-                let slot = Arc::new(slot);
-                let worker = worker;
-                worker(&slot, origin);
-            });
+        let spawned = crate::spawn_named("straumr-conn", move || {
+            // Drop application state before releasing registration on unwind too.
+            let slot = Arc::new(slot);
+            let worker = worker;
+            worker(&slot, origin);
+        });
         if let Err(error) = spawned {
             self.events.emit(ListenerEvent::Failure {
                 id,
@@ -728,38 +810,61 @@ pub(crate) fn retryable_accept(error: &io::Error) -> bool {
     ) {
         return true;
     }
-    let Some(code) = error.raw_os_error() else {
-        return false;
-    };
-    // Linux pending network errors include ENONET (64) and ENOPROTOOPT
-    // (92) on asm-generic targets, in addition to descriptor/buffer pressure.
-    if cfg!(any(target_os = "linux", target_os = "android")) {
-        matches!(
-            code,
-            23 | 24 | 64 | 71 | 92 | 95 | 100 | 101 | 105 | 112 | 113
-        )
-    } else if cfg!(windows) {
-        matches!(
-            code,
-            10024 | 10050 | 10051 | 10053 | 10054 | 10055 | 10064 | 10065
-        )
-    } else {
-        cfg!(unix) && matches!(code, 23 | 24 | 55)
+    #[cfg(unix)]
+    {
+        use rustix::io::Errno;
+        let errno = Errno::from_io_error(error);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if matches!(
+            errno,
+            Some(
+                Errno::NONET
+                    | Errno::PROTO
+                    | Errno::NOPROTOOPT
+                    | Errno::OPNOTSUPP
+                    | Errno::HOSTDOWN
+            )
+        ) {
+            return true;
+        }
+        matches!(errno, Some(Errno::NFILE | Errno::MFILE | Errno::NOBUFS))
     }
+    #[cfg(windows)]
+    {
+        // Winsock values are defined uniformly across Windows architectures.
+        matches!(
+            error.raw_os_error(),
+            Some(10024 | 10050 | 10051 | 10053 | 10054 | 10055 | 10064 | 10065)
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    false
 }
 
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn linux_retries_pending_errors_and_resource_pressure() {
-    for code in [
-        4, 23, 24, 103, 104, 71, 100, 92, 112, 64, 113, 95, 101, 105, 12,
+    use rustix::io::Errno;
+    for errno in [
+        Errno::INTR,
+        Errno::NFILE,
+        Errno::MFILE,
+        Errno::CONNABORTED,
+        Errno::CONNRESET,
+        Errno::PROTO,
+        Errno::NETDOWN,
+        Errno::NOPROTOOPT,
+        Errno::HOSTDOWN,
+        Errno::NONET,
+        Errno::HOSTUNREACH,
+        Errno::OPNOTSUPP,
+        Errno::NETUNREACH,
+        Errno::NOBUFS,
+        Errno::NOMEM,
     ] {
-        assert!(
-            retryable_accept(&io::Error::from_raw_os_error(code)),
-            "{code}"
-        );
+        assert!(retryable_accept(&errno.into()), "{errno}");
     }
-    for code in [9, 22, 88] {
-        assert!(!retryable_accept(&io::Error::from_raw_os_error(code)));
+    for errno in [Errno::BADF, Errno::INVAL, Errno::NOTSOCK] {
+        assert!(!retryable_accept(&errno.into()));
     }
 }

@@ -30,15 +30,15 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             clock: Instant::now,
-            wall_time: SystemTime::now,
+            wall_time: crate::clock::now,
             limits: Limits::new().with_max_body(u64::MAX),
             idle_timeout: Duration::from_secs(60),
             head_timeout: Duration::from_secs(30),
-            upload_timeout: Duration::from_secs(30),
+            upload_timeout: crate::clock::DEFAULT_UPLOAD_TIMEOUT,
             upload_total: None,
-            write_timeout: Duration::from_secs(10),
-            linger_timeout: Duration::from_secs(1),
-            linger_bytes: 1024 * 1024,
+            write_timeout: crate::clock::DEFAULT_WRITE_TIMEOUT,
+            linger_timeout: crate::clock::DEFAULT_LINGER_TIMEOUT,
+            linger_bytes: crate::clock::DEFAULT_LINGER_BYTES,
             keep_alive: true,
             silence: Duration::from_secs(60),
         }
@@ -514,29 +514,24 @@ async fn answer(
         || (tunnel && !(upgrade && reply.upgrade.as_ref().is_some_and(|u| w.takes(u))))
         || (reply.response.body_bytes().is_none() != reply.source.is_some())
     {
-        reply = Response::new(500).close().into();
+        reply = crate::invalid_response().into();
     }
     // For length zero the head itself completes the download.
     if !head
         && reply.response.outgoing_body() == crate::OutgoingBody::Length(0)
         && expect_eof(w, reply.source.as_mut().unwrap()).await.is_err()
     {
-        reply = Response::new(500).close().into();
+        reply = crate::invalid_response().into();
     }
-    let date = crate::HttpDate::from_unix_seconds(
-        (cfg.wall_time)()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
-    );
+    let date = crate::clock::date((cfg.wall_time)());
     let out = &mut bufs.wire;
     out.clear();
     let plan = match c.respond_head_dated(&reply.response, Some(&date), out) {
         Ok(plan) => plan,
         Err(_) => {
             out.clear();
-            reply = Response::new(500).close().into();
-            c.respond_head_only(&reply.response, out)
+            reply = crate::invalid_response().into();
+            c.respond_head_dated(&reply.response, Some(&date), out)
                 .map_err(io::Error::other)?
         }
     };
@@ -656,12 +651,13 @@ pub(crate) async fn drive(
                             d = cfg.budget(cfg.head_timeout);
                         }
                         w.idle(false);
-                        n.map(|n| {
+                        n.and_then(|n| {
                             if n == 0 {
                                 c.feed_eof();
-                            } else {
-                                assert_eq!(c.feed(&first[..n]), n);
+                            } else if c.feed(&first[..n]) != n {
+                                return Err(io::Error::other("HTTP head buffer is full"));
                             }
+                            Ok(())
                         })
                     } else {
                         receive(w, &mut c, d).await
@@ -714,7 +710,7 @@ pub(crate) async fn drive(
         }
         let h = head.view();
         let old = h.version() == Version::Http10;
-        let is_head = h.method_str() == "HEAD";
+        let is_head = h.method() == crate::Method::Head;
         let mut req = Request::new(head, vec![]);
         req.info = info.clone();
         let failure = std::sync::Arc::<_>::clone(&req.body.failure);

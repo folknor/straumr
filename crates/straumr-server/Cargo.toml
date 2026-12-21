@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dev-dependencies]
+straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-test-support.workspace = true
 httparse.workspace = true
 proptest = { workspace = true, features = ["std"] }
@@ -17,15 +18,15 @@ straumr-tls = { workspace = true, features = ["client", "server"] }
 [features]
 default = ["public-suffix"]
 public-suffix = ["straumr-tls?/public-suffix"]
-web = ["dep:futures-lite", "dep:async-channel", "dep:blocking", "dep:base64", "dep:rustix"]
+web = ["dep:futures-lite", "dep:async-channel", "dep:blocking", "dep:base64"]
 tokio = ["web", "dep:tokio", "dep:socket2", "dep:tokio-util", "straumr-tls?/tokio"]
 tls = ["dep:straumr-tls"]
 json = ["web", "dep:serde", "dep:serde_json"]
 form = ["web", "dep:serde", "dep:serde_urlencoded"]
 multipart = ["web"]
-files = ["web", "dep:rustix"]
+files = ["web"]
 compression = ["web", "dep:mzstd"]
-stub = ["dep:rustix"]
+stub = []
 
 [dependencies]
 straumr-diagnostics.workspace = true
@@ -42,10 +43,10 @@ mzstd = { workspace = true, features = ["std", "compression"], optional = true }
 tokio = { workspace = true, features = ["net", "rt", "time", "sync", "macros", "io-util"], optional = true }
 tokio-util = { workspace = true, features = ["compat"], optional = true }
 socket2 = { workspace = true, features = ["all"], optional = true }
-rustix = { workspace = true, features = ["event", "net"], optional = true }
+rustix = { workspace = true, features = ["event", "net"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["fs"], optional = true }
+rustix = { workspace = true, features = ["fs"] }
 
 [lints]
 workspace = true
