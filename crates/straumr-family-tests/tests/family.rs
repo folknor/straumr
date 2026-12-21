@@ -10,7 +10,7 @@ use std::{
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::Arc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use straumr_http::{self as http, Body, Method, Protocol, Request, TlsPolicy};
 use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
@@ -67,9 +67,32 @@ fn client_tls(roots: RootCertStore) -> tls::Config {
         .unwrap()
 }
 
-fn socket_timeouts(socket: &TcpStream) {
-    socket.set_read_timeout(Some(LIMIT)).unwrap();
-    socket.set_write_timeout(Some(LIMIT)).unwrap();
+fn socket_timeouts(socket: &TcpStream) -> io::Result<()> {
+    socket.set_read_timeout(Some(LIMIT))?;
+    socket.set_write_timeout(Some(LIMIT))
+}
+
+fn accept_until(listener: &TcpListener, deadline: Instant) -> io::Result<TcpStream> {
+    listener.set_nonblocking(true)?;
+    loop {
+        match listener.accept() {
+            Ok((socket, _)) => {
+                socket.set_nonblocking(false)?;
+                return Ok(socket);
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "test peer did not connect",
+                    ));
+                }
+                thread::sleep(remaining.min(Duration::from_millis(1)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn server_config() -> web::Config {
@@ -84,7 +107,7 @@ fn blocking_origin() -> (SocketAddr, RootCertStore, thread::JoinHandle<()>) {
     let address = listener.local_addr().unwrap();
     let (acceptor, roots) = identity();
     let task = thread::spawn(move || {
-        let socket = listener.accept().unwrap().0;
+        let socket = accept_until(&listener, Instant::now() + LIMIT).unwrap();
         let stream = acceptor.accept(socket, LIMIT).unwrap();
         if let Some(mut up) =
             web::serve_connection(stream, &app(), server_config(), web::ContextInfo::default())
@@ -129,42 +152,69 @@ fn url(address: SocketAddr) -> String {
     format!("https://localhost:{}", address.port())
 }
 
-fn tunnel(origin: SocketAddr) -> (SocketAddr, thread::JoinHandle<()>) {
+fn allow_disconnect(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::NotConnected
+            ) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+fn tunnel(origin: SocketAddr) -> (SocketAddr, thread::JoinHandle<io::Result<()>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let task = thread::spawn(move || {
-        let socket = listener.accept().unwrap().0;
-        socket_timeouts(&socket);
+        let socket = accept_until(&listener, Instant::now() + LIMIT)?;
+        socket_timeouts(&socket)?;
         let mut peer = BufReader::new(socket);
         let mut line = String::new();
-        peer.read_line(&mut line).unwrap();
-        assert_eq!(
-            line,
-            format!("CONNECT localhost:{} HTTP/1.1\r\n", origin.port())
-        );
+        peer.read_line(&mut line)?;
+        if line != format!("CONNECT localhost:{} HTTP/1.1\r\n", origin.port()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected CONNECT request line: {line:?}"),
+            ));
+        }
         loop {
             line.clear();
-            assert_ne!(peer.read_line(&mut line).unwrap(), 0);
+            if peer.read_line(&mut line)? == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "CONNECT headers did not end with a blank line",
+                ));
+            }
             if line == "\r\n" {
                 break;
             }
         }
-        let mut upstream = TcpStream::connect(origin).unwrap();
-        socket_timeouts(&upstream);
+        let mut upstream = TcpStream::connect_timeout(&origin, LIMIT)?;
+        socket_timeouts(&upstream)?;
         peer.get_mut()
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .unwrap();
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
+        let mut output = peer.get_ref().try_clone()?;
+        let mut input = upstream.try_clone()?;
         thread::scope(|scope| {
-            let mut output = peer.get_ref().try_clone().unwrap();
-            let mut input = upstream.try_clone().unwrap();
             let reply = scope.spawn(move || {
-                io::copy(&mut input, &mut output).unwrap();
-                output.shutdown(Shutdown::Write).unwrap();
+                let copied = io::copy(&mut input, &mut output).map(|_| ());
+                let shutdown = output.shutdown(Shutdown::Write);
+                allow_disconnect(copied).and(allow_disconnect(shutdown))
             });
-            io::copy(&mut peer, &mut upstream).unwrap();
-            upstream.shutdown(Shutdown::Write).unwrap();
-            reply.join().unwrap();
-        });
+            let copied = io::copy(&mut peer, &mut upstream).map(|_| ());
+            let shutdown = upstream.shutdown(Shutdown::Write);
+            let replied = reply.join().expect("CONNECT reply worker panicked");
+            allow_disconnect(copied)
+                .and(allow_disconnect(shutdown))
+                .and(replied)
+        })
     });
     (address, task)
 }
@@ -182,7 +232,7 @@ fn family_blocking_http1_and_connect() {
         drop(client);
         server.join().unwrap();
         if let Some((_, task)) = proxy {
-            task.join().unwrap();
+            task.join().unwrap().expect("CONNECT tunnel failed");
         }
     }
 }
@@ -210,7 +260,7 @@ fn family_blocking_streaming() {
 fn family_blocking_websocket_tls() {
     let (address, roots, server) = blocking_origin();
     let socket = TcpStream::connect(address).unwrap();
-    socket_timeouts(&socket);
+    socket_timeouts(&socket).unwrap();
     let stream = TlsStream::new(socket, Connection::client(&client_tls(roots)).unwrap()).unwrap();
     let mut ws =
         ws::blocking::connect(stream, &format!("localhost:{}", address.port()), "/ws").unwrap();
@@ -284,7 +334,7 @@ mod asynchronous {
             drop(client);
             server.await.unwrap();
             if let Some((_, task)) = proxy {
-                task.join().unwrap();
+                task.join().unwrap().unwrap();
             }
         }
     }
