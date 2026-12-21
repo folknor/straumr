@@ -1410,8 +1410,8 @@ pub(crate) fn gcm_crypt(
 /// portable AES (and the modes' generic loops), over every length class:
 /// each block count around the group and vector boundaries, large buffers,
 /// unaligned buffers and counter wrap-around. The capped tiers are
-/// selected with [`test_cap::with`]; the Intel SDE CI job runs these on an
-/// emulated AVX-512 CPU (look for the `RUNNING Zmm` lines).
+/// selected with [`test_cap::with`]. The ZMM tier runs only on a host with
+/// AVX-512 (look for the `RUNNING Zmm` lines).
 #[cfg(test)]
 mod tests {
     use super::test_cap;

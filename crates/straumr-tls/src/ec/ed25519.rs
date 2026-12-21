@@ -164,8 +164,8 @@ impl Ed25519PrivateKey {
 /// `version` must be 0 (v1) or 1 (v2, RFC 5958); the `AlgorithmIdentifier`
 /// must hold exactly the OID, since RFC 8410 §3 says the parameters MUST be
 /// absent. Returns whether the structure is v2 (only v2 may carry the
-/// `[1] publicKey`, see [`check_pkcs8_public_key`]). Shared by the Ed25519,
-/// Ed448, X25519 and X448 parsers.
+/// `[1] publicKey`, see [`check_pkcs8_public_key`]). Shared by the Ed25519
+/// and X25519 parsers.
 pub(crate) fn read_pkcs8_header(
     seq: &mut crate::der::Reader<'_>,
     oid: &[u64],
@@ -194,8 +194,8 @@ pub(crate) fn read_pkcs8_header(
 /// public half belongs to a different private key is not a key at all -
 /// whichever half an application reads, the other is wrong - so a mismatch
 /// is rejected at parse time rather than surfacing as unverifiable
-/// signatures or a failed key agreement later. Shared by the Ed448, X25519
-/// and X448 parsers.
+/// signatures or a failed key agreement later. Shared by the Ed25519 and
+/// X25519 parsers.
 ///
 /// `v2` is whether the structure declared `version = 1` (v2): the field only
 /// exists in v2, so a v1 (`version = 0`) key carrying one is rejected.
@@ -238,7 +238,7 @@ pub(crate) fn check_pkcs8_public_key(
 /// STRING, the `privateKey` OCTET STRING wrapping it, and the concatenated
 /// body - is wiped on drop, and the body is allocated at its final size so
 /// no growth leaves an unwiped copy behind; only the returned encoding
-/// outlives the call. Shared by the Ed448, X25519 and X448 encoders.
+/// outlives the call. Shared by the Ed25519 and X25519 encoders.
 pub(crate) fn encode_pkcs8_private_key(oid: &[u64], secret: &[u8]) -> alloc::vec::Vec<u8> {
     use crate::der::{encode_integer, encode_octet_string, encode_sequence, oid_tlv};
     use crate::zeroize::Zeroizing;
@@ -634,19 +634,16 @@ mod tests {
         let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"ed25519", b"nonce", &[]);
         let sk = Ed25519PrivateKey::generate(&mut rng);
         let pk = sk.public_key();
-        let sig = sk.sign(b"purecrypto ed25519");
-        pk.verify(b"purecrypto ed25519", &sig).unwrap();
+        let sig = sk.sign(b"straumr ed25519");
+        pk.verify(b"straumr ed25519", &sig).unwrap();
         assert!(pk.verify(b"different message", &sig).is_err());
 
         // A non-canonical S (≥ L) is rejected.
         let mut sig_bytes = sig.to_bytes();
         sig_bytes[63] |= 0x80;
         assert!(
-            pk.verify(
-                b"purecrypto ed25519",
-                &Ed25519Signature::from_bytes(sig_bytes)
-            )
-            .is_err()
+            pk.verify(b"straumr ed25519", &Ed25519Signature::from_bytes(sig_bytes))
+                .is_err()
         );
     }
 
@@ -757,7 +754,7 @@ mod tests {
         assert!(Ed25519PrivateKey::from_pkcs8_der(&explicit(&other)).is_err());
     }
 
-    /// The RFC 8410 PKCS#8 parsers (Ed25519, Ed448, X25519, X448) accept only
+    /// The RFC 8410 PKCS#8 parsers (Ed25519, X25519) accept only
     /// `version` 0 or 1, reject `AlgorithmIdentifier` parameters (RFC 8410 §3:
     /// MUST be absent), and accept the `[1] publicKey` only in a v2
     /// (`version = 1`) structure.

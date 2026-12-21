@@ -1,6 +1,5 @@
-//! A signing key for issuing certificates and certification requests - RSA,
-//! ECDSA, Ed25519, or (under the `mldsa` feature) one of the three ML-DSA
-//! security levels.
+//! A signing key for issuing certificates and certification requests - RSA
+//! (PKCS#1 v1.5 or PSS), ECDSA or Ed25519.
 
 use alloc::vec::Vec;
 
@@ -16,22 +15,18 @@ use crate::rsa::BoxedRsaPrivateKey;
 /// RSA signs with PKCS#1 v1.5 over SHA-256 (`sha256WithRSAEncryption`) or,
 /// as [`RsaPss`](Self::RsaPss), RSASSA-PSS over the named SHA-2 digest
 /// (`id-RSASSA-PSS` with explicit `RSASSA-PSS-params`, RFC 4055); ECDSA
-/// signs `ecdsa-with-SHAxxx` with the hash matched to the curve (P-256 and
-/// secp256k1 → SHA-256, P-384 → SHA-384, P-521 → SHA-512);
-/// Ed25519 signs `id-Ed25519` (PureEdDSA over SHA-512, RFC 8410); ML-DSA
-/// signs under the matching `id-ml-dsa-N` OID (NIST FIPS 204 /
-/// draft-ietf-lamps-dilithium-certificates) and SLH-DSA under its parameter
-/// set's OID (FIPS 205).
+/// signs `ecdsa-with-SHAxxx` with the hash matched to the curve (P-256 →
+/// SHA-256, P-384 → SHA-384, P-521 → SHA-512); Ed25519 signs `id-Ed25519`
+/// (PureEdDSA over SHA-512, RFC 8410).
 ///
 /// Every variant signs **deterministically** through the public issuance
 /// APIs (`Certificate::self_signed_general`, `issue_general`, the CSR / CRL /
-/// OCSP builders): RSA PKCS#1 v1.5 and Ed25519/Ed448 are deterministic by
-/// construction, ECDSA derives its nonce per RFC 6979, RSA-PSS derives its
-/// salt from the key's modulus and the message (the salt is public - a
-/// verifier recovers it - so it needs no fresh randomness), and ML-DSA /
-/// SLH-DSA use their FIPS deterministic variants (hedging randomness set to
-/// the zero string). No RNG is threaded through certificate issuance; a
-/// caller that wants hedged PQ signatures signs the TBS out-of-band (see
+/// OCSP builders): RSA PKCS#1 v1.5 and Ed25519 are deterministic by
+/// construction, ECDSA derives its nonce per RFC 6979, and RSA-PSS derives
+/// its salt from the key's modulus and the message (the salt is public - a
+/// verifier recovers it - so it needs no fresh randomness). No RNG is
+/// threaded through certificate issuance; a caller that wants randomised
+/// signatures signs the TBS out-of-band (see
 /// [`SignatureAlgId`] and `Certificate::prepare`) and assembles the
 /// certificate with `Certificate::from_der`.
 #[non_exhaustive]
@@ -171,7 +166,7 @@ fn sign_pss_deterministic<D: Digest>(
     let mut drbg = crate::rng::HmacDrbg::<Sha256>::new(
         seed.as_ref(),
         nonce.as_ref(),
-        b"purecrypto x509 RSASSA-PSS salt",
+        b"straumr x509 RSASSA-PSS salt",
     );
     Ok(key.sign_pss::<D, _>(tbs, &mut drbg)?)
 }
@@ -195,7 +190,7 @@ impl CertSigner<'_> {
     /// The DER `AlgorithmIdentifier` for the signature.
     ///
     /// RSA-PKCS1 carries a NULL `parameters`, RSA-PSS its
-    /// `RSASSA-PSS-params`; everything else (ECDSA, Ed25519, ML-DSA) is the
+    /// `RSASSA-PSS-params`; everything else (ECDSA, Ed25519) is the
     /// bare OID, no parameters.
     pub(crate) fn algorithm_identifier(&self) -> Vec<u8> {
         if let CertSigner::RsaPss(_, hash) = self {
@@ -205,12 +200,6 @@ impl CertSigner<'_> {
     }
 
     /// Signs `tbs`, returning the bytes for the signature BIT STRING.
-    ///
-    /// ML-DSA branches sign deterministically (the hedge randomness is set to
-    /// the zero string). The deterministic mode is part of FIPS 204 and is
-    /// fully verifiable; callers that need hedged ML-DSA issuance can sign
-    /// the TBS out-of-band and call [`crate::x509::Certificate::from_der`]
-    /// directly.
     pub(crate) fn sign(&self, tbs: &[u8]) -> Result<Vec<u8>, Error> {
         match self {
             CertSigner::Rsa(k) => Ok(k.sign_pkcs1v15::<Sha256>(tbs)?),

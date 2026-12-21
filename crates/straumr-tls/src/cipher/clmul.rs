@@ -7,8 +7,8 @@
 //! subkey is not exposed through timing. Correctness is pinned by a differential
 //! test against the software reference (see the `gcm` tests).
 //!
-//! This module is compiled only on `std` + (`x86_64` | `aarch64`), gated at the
-//! `mod` declaration in `super`.
+//! This module is compiled only on `x86_64` and `aarch64`, gated at the `mod`
+//! declaration in `super`.
 //!
 //! On x86_64 the bulk GHASH and the stitched AES-CTR + GHASH loop of GCM live
 //! with the other width-generic kernels in `aes::wide_x86` (128-, 256- and

@@ -7,11 +7,8 @@
 //! Each path produces identical state to the `*_soft` software compression, so
 //! it drops into the dispatch unchanged; pinned by differential tests. The SHA
 //! instructions are data-independent (constant-time). Compiled on `x86_64`
-//! (with or without `std`: [`crate::cpu`] reads `CPUID` itself) and on
-//! `aarch64` with `std` or with the `sha2` target feature enabled at compile
-//! time (a `no_std` aarch64 build cannot ask the OS, so it uses the hardware
-//! path exactly when the target guarantees it); gated at the `mod` declaration
-//! in `super`.
+//! and `aarch64`, gated at the `mod` declaration in `super`; [`crate::cpu`]
+//! decides at run time whether the CPU has the instructions.
 #![allow(unsafe_code)]
 #![allow(unused_unsafe)]
 #![allow(
@@ -95,7 +92,7 @@ pub(super) unsafe fn compress512(h: &mut [u64; 8], block: &[u8; 128]) {
 ///
 /// Both extensions bundle SHA-1 with SHA-256 - x86_64 SHA-NI defines the
 /// `sha1rnds4` family under the same `sha` CPUID bit as `sha256rnds2`, and Rust's
-/// aarch64 `sha2` feature covers FEAT_SHA1 as well as FEAT_SHA256 - so this is
+/// aarch64 `sha2` target feature covers FEAT_SHA1 as well as FEAT_SHA256 - so this is
 /// the same predicate as [`sha256_supported`], spelled out separately because the
 /// SHA-1 dispatch is a different call site.
 #[cfg(target_arch = "x86_64")]

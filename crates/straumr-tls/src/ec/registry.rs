@@ -7,16 +7,16 @@
 //!    the curve; the curve is inferred from the issuer SPKI. These entries
 //!    accept any supported curve at verify time. They have no TLS scheme.
 //! 2. **Strict curve/hash pair** entries (`EcdsaP{256,384,521}Sha{256,384,
-//!    512}`, `EcdsaSecp256k1Sha{256,384,512}`) - used for TLS 1.3
+//!    512}`) - used for TLS 1.3
 //!    `CertificateVerify` dispatch (one TLS scheme code point per pair) and
 //!    for fine-grained policy whitelisting. The modern default's
 //!    matched-curve / matched-hash restriction applies to THIS path only:
 //!    for TLS 1.3 `CertificateVerify` it permits exactly the matched pairs
-//!    over P-256/P-384/P-521, while the cross-hash and secp256k1 pair
-//!    entries (which carry no TLS scheme) require explicit opt-in. X.509
+//!    over P-256/P-384/P-521, while the cross-hash pair entries (which
+//!    carry no TLS scheme) require explicit opt-in. X.509
 //!    chain signatures instead go through the OID-keyed entries above -
 //!    which the modern default also permits - so a chain signature verifies
-//!    over any supported curve (including secp256k1) with the OID's hash,
+//!    over any supported curve with the OID's hash,
 //!    provided the curve meets the policy's `min_ec_bits` floor (256-bit
 //!    group order by default). Every EC entry reports its SPKI's curve size
 //!    through `SignatureAlgorithm::ec_curve_bits` for that check.
@@ -72,8 +72,8 @@ fn parse_ecdsa_spki(spki: &[u8]) -> Result<(CurveId, BoxedEcdsaPublicKey), Error
 }
 
 /// The ECDSA key inside an already-parsed `key` - on `curve` when one is
-/// named, on any curve but SM2 otherwise (an `sm2p256v1` key signs SM2,
-/// its own scheme) - under the same acceptance rules as the SPKI path.
+/// named, on any supported curve otherwise - under the same acceptance
+/// rules as the SPKI path.
 fn ecdsa_key(key: &AnyPublicKey, curve: Option<CurveId>) -> Result<&BoxedEcdsaPublicKey, Error> {
     match key {
         AnyPublicKey::Ecdsa(k) if curve.is_none_or(|c| k.curve() == c) => Ok(k),
@@ -110,21 +110,8 @@ fn ecdsa_spki_curve_bits(spki: &[u8]) -> Option<u32> {
     }
 }
 
-/// [`SignatureAlgorithm::ec_binary_curve`] for the OID-keyed ECDSA entries
-/// (the only ones that verify under a binary-curve key): whether `spki`
-/// names a binary-field curve. Its order size, which
-/// [`ecdsa_spki_curve_bits`] reports, does not say so - ten binary curves
-/// have a 256-bit-or-wider order - hence a predicate of its own for
-/// [`SignaturePolicy::allow_binary_curves`](crate::signature_registry::SignaturePolicy::allow_binary_curves).
-fn ecdsa_spki_is_binary(spki: &[u8]) -> bool {
-    {
-        let _ = spki;
-        false
-    }
-}
-
 /// The any-curve entries' `verify_key`: an ECDSA key on any supported
-/// prime curve but SM2, or (with `legacy-ec`) on a binary curve.
+/// curve.
 fn verify_ecdsa_any_key<D: crate::hash::Digest>(
     key: &AnyPublicKey,
     message: &[u8],
@@ -227,9 +214,6 @@ impl SignatureAlgorithm for EcdsaSha256AnyCurve {
     fn ec_curve_bits(&self, spki: &[u8]) -> Option<u32> {
         ecdsa_spki_curve_bits(spki)
     }
-    fn ec_binary_curve(&self, spki: &[u8]) -> bool {
-        ecdsa_spki_is_binary(spki)
-    }
 }
 
 /// X.509 `ecdsa-with-SHA384` - OID-keyed dispatch entry.
@@ -259,9 +243,6 @@ impl SignatureAlgorithm for EcdsaSha384AnyCurve {
     fn ec_curve_bits(&self, spki: &[u8]) -> Option<u32> {
         ecdsa_spki_curve_bits(spki)
     }
-    fn ec_binary_curve(&self, spki: &[u8]) -> bool {
-        ecdsa_spki_is_binary(spki)
-    }
 }
 
 /// X.509 `ecdsa-with-SHA512` - OID-keyed dispatch entry.
@@ -290,9 +271,6 @@ impl SignatureAlgorithm for EcdsaSha512AnyCurve {
     }
     fn ec_curve_bits(&self, spki: &[u8]) -> Option<u32> {
         ecdsa_spki_curve_bits(spki)
-    }
-    fn ec_binary_curve(&self, spki: &[u8]) -> bool {
-        ecdsa_spki_is_binary(spki)
     }
 }
 
@@ -480,8 +458,8 @@ mod tests {
         }
     }
 
-    /// `ec_curve_bits` reports the curve of an EC SPKI on every ECDSA entry
-    /// (and the SM2 entry), `None` on a non-EC SPKI, on an unparseable one,
+    /// `ec_curve_bits` reports the curve of an EC SPKI on every ECDSA entry,
+    /// `None` on a non-EC SPKI, on an unparseable one,
     /// and - for a strict-pair entry - on a SPKI naming another curve.
     #[test]
     fn ec_curve_bits_reports_spki_curve() {
@@ -521,10 +499,10 @@ mod tests {
     }
 
     /// Regression: `SignaturePolicy::modern()` floored RSA at 2048 bits but
-    /// had no EC floor, so a P-224 (or, under `legacy-ec`, a 160-bit) chain
-    /// signature verified through the any-curve `ecdsa-with-sha*` entries.
-    /// The default `min_ec_bits = 256` must refuse every sub-256-bit curve
-    /// and keep every 256-bit-or-wider one; lowering the floor re-admits.
+    /// had no EC floor, so a sub-256-bit chain signature would have verified
+    /// through the any-curve `ecdsa-with-sha*` entries. Every supported
+    /// curve is at least 256 bits, so the default `min_ec_bits = 256` keeps
+    /// them all; lowering the floor changes nothing and raising it refuses.
     #[test]
     fn modern_policy_floors_ec_curve_size() {
         use crate::signature_registry::SignaturePolicy;
@@ -559,38 +537,6 @@ mod tests {
                 .with_min_ec_bits(4096)
                 .permits(find_by_id("ed25519").unwrap(), &ed)
         );
-    }
-
-    /// The binary-curve gate leaves prime curves alone: with or without the
-    /// opt-in, the order-size floor is the only thing deciding them.
-    #[test]
-    fn binary_curve_gate_does_not_touch_prime_curves() {
-        use crate::signature_registry::SignaturePolicy;
-        let mut rng = HmacDrbg::<Sha256>::new(b"reg-prime-policy", b"n", &[]);
-        let modern = SignaturePolicy::modern();
-        let algo = find_by_id("ecdsa-with-sha256").unwrap();
-        for &curve in CurveId::ALL {
-            let spki =
-                AnyPublicKey::Ecdsa(BoxedEcdsaPrivateKey::generate(curve, &mut rng).public_key())
-                    .to_spki_der();
-            assert!(!algo.ec_binary_curve(&spki), "{curve:?}");
-            let expected = curve_order_bits(curve) >= 256;
-            assert_eq!(modern.permits(algo, &spki), expected, "{curve:?}");
-            assert_eq!(
-                modern.clone().with_binary_curves(true).permits(algo, &spki),
-                expected,
-                "{curve:?}"
-            );
-        }
-        for curve in [CurveId::P256, CurveId::P384, CurveId::P521] {
-            let spki =
-                AnyPublicKey::Ecdsa(BoxedEcdsaPrivateKey::generate(curve, &mut rng).public_key())
-                    .to_spki_der();
-            assert!(modern.permits(algo, &spki), "{curve:?}");
-        }
-        // Non-EC keys and unreadable SPKIs are never "binary".
-        assert!(!algo.ec_binary_curve(&[]));
-        assert!(!find_by_id("ed25519").unwrap().ec_binary_curve(&[]));
     }
 
     #[test]
@@ -636,7 +582,7 @@ mod tests {
 
     /// The registry SPKI parsers must be as strict as `x509::pubkey`: a
     /// trailing NULL inside the AlgorithmIdentifier, or junk after the key
-    /// BIT STRING, is rejected for ECDSA, SM2, Ed25519 and Ed448 alike.
+    /// BIT STRING, is rejected for ECDSA and Ed25519 alike.
     #[test]
     fn spki_trailing_junk_rejected() {
         let mut rng = HmacDrbg::<Sha256>::new(b"reg-spki-junk", b"n", &[]);
@@ -674,7 +620,7 @@ mod tests {
     }
 
     /// Bytes after the SubjectPublicKeyInfo SEQUENCE itself are rejected by
-    /// every registry SPKI parser (ECDSA, SM2, Ed25519, Ed448).
+    /// every registry SPKI parser (ECDSA, Ed25519).
     #[test]
     fn spki_trailing_bytes_after_sequence_rejected() {
         let mut rng = HmacDrbg::<Sha256>::new(b"reg-spki-trail", b"n", &[]);
@@ -697,8 +643,8 @@ mod tests {
         check("ed25519", &spki, &sk.sign(b"hi").to_bytes());
     }
 
-    /// secp256k1 entries are registered but not on the modern() whitelist;
-    /// the verify path itself works once an explicit policy permits it.
+    /// The Ed25519 entry verifies a signature under its SPKI and refuses
+    /// one over another message.
     #[test]
     fn ed25519_verify_via_registry() {
         use crate::ec::Ed25519PrivateKey;

@@ -2,7 +2,7 @@
 //!
 //! A CRL is a signed list of revoked certificate serials, scoped to one
 //! issuer. The signer is the same authority that issued the certificates
-//! being revoked. `purecrypto`'s `tls::pki` chain validator consults a
+//! being revoked. The `tls::pki` chain validator consults a
 //! [`crate::tls::pki::CrlStore`] of these objects to short-circuit any
 //! signed-by-the-anchor certificate that appears in a covering CRL.
 //!
@@ -828,7 +828,7 @@ mod tests {
     }
 
     fn issuer_dn() -> DistinguishedName {
-        DistinguishedName::common_name("purecrypto CRL test")
+        DistinguishedName::common_name("straumr CRL test")
     }
 
     /// `from_pem` must apply the same trailing-bytes check as `from_der`:

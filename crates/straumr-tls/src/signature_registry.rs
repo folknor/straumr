@@ -18,12 +18,11 @@
 //!
 //! The slice is small (≈10-20 entries) and linear scans cost a few nanoseconds
 //! - dwarfed by the actual asymmetric verification. There is no `HashMap`, no
-//!   `OnceLock`, no init order: the registry is `&'static` and works in
-//!   `no_std`.
+//!   `OnceLock`, no init order: the registry is `&'static`.
 //!
 //! # Whitelist policy
 //!
-//! `SignaturePolicy` (requires `alloc`) enforces a strict **whitelist**:
+//! `SignaturePolicy` enforces a strict **whitelist**:
 //! adding an algorithm to `ALGORITHMS` does NOT auto-permit it; the caller
 //! has to add the id explicitly. The shipped default
 //! `SignaturePolicy::modern` permits the modern IANA-blessed set -
@@ -38,7 +37,7 @@ pub(crate) const DEFAULT_MIN_RSA_BITS: u32 = 2048;
 
 /// A signature algorithm straumr-tls can verify.
 ///
-/// Implementors are zero-sized types in `src/{rsa,ec,mldsa,slhdsa}/registry.rs`
+/// Implementors are zero-sized types in `src/{rsa,ec}/registry.rs`
 /// that delegate to the primitive's existing `verify` method after parsing the
 /// `SubjectPublicKeyInfo` to recover the key.
 pub trait SignatureAlgorithm: Sync + 'static {
@@ -51,7 +50,8 @@ pub trait SignatureAlgorithm: Sync + 'static {
     fn x509_oids(&self) -> &'static [&'static [u64]];
 
     /// TLS 1.3 `SignatureScheme` code points (RFC 8446 §4.2.3) for this
-    /// entry. May be empty (e.g. SLH-DSA, only useful in chains).
+    /// entry. May be empty (e.g. the OID-keyed ECDSA entries, only used in
+    /// chains).
     fn tls_schemes(&self) -> &'static [u16];
 
     /// Verifies `signature` over `message` under `spki` (the full
@@ -128,12 +128,6 @@ pub trait SignatureAlgorithm: Sync + 'static {
     /// Returns `None` for non-EC algorithms and unsupported SPKIs.
     fn ec_curve_bits(&self, _spki: &[u8]) -> Option<u32> {
         None
-    }
-
-    /// Whether the SPKI uses a binary-field curve. The built-in entries
-    /// support prime-field curves and return `false`.
-    fn ec_binary_curve(&self, _spki: &[u8]) -> bool {
-        false
     }
 }
 
@@ -246,9 +240,6 @@ mod policy {
         pub min_rsa_bits: u32,
         /// Minimum bit length of the ECDSA curve's group order.
         pub min_ec_bits: u32,
-        /// Whether policy allows binary-field curves. The built-in
-        /// signature algorithms provide prime-field ECDSA.
-        pub allow_binary_curves: bool,
     }
 
     impl SignaturePolicy {
@@ -288,21 +279,18 @@ mod policy {
                 chain_sha512_rsa: true,
                 min_rsa_bits: DEFAULT_MIN_RSA_BITS,
                 min_ec_bits: 256,
-                allow_binary_curves: false,
             }
         }
 
         /// An empty policy - accepts nothing. Build it up by chaining
         /// [`SignaturePolicy::permit`]. The key-size floors are the
-        /// `modern()` ones (RSA ≥ 2048 bits, EC ≥ 256-bit order, no
-        /// binary-field curves).
+        /// `modern()` ones (RSA ≥ 2048 bits, EC ≥ 256-bit order).
         pub fn empty() -> Self {
             SignaturePolicy {
                 permitted: Vec::new(),
                 chain_sha512_rsa: false,
                 min_rsa_bits: DEFAULT_MIN_RSA_BITS,
                 min_ec_bits: 256,
-                allow_binary_curves: false,
             }
         }
 
@@ -347,18 +335,9 @@ mod policy {
             self
         }
 
-        /// Sets the policy flag for binary-field curves. The built-in
-        /// signature algorithms provide prime-field ECDSA.
-        pub fn with_binary_curves(mut self, allow: bool) -> Self {
-            self.allow_binary_curves = allow;
-            self
-        }
-
         /// `true` if `algo` is on the whitelist and `spki`'s parameters meet
         /// the key-size floors: `min_rsa_bits` for an RSA entry,
-        /// `min_ec_bits` for an ECDSA one, and - for an ECDSA key on a
-        /// binary-field curve - only when `allow_binary_curves` is set. An
-        /// EC entry whose SPKI it cannot read reports no curve size and is
+        /// `min_ec_bits` for an ECDSA one. An EC entry whose SPKI it cannot read reports no curve size and is
         /// not floored here - it fails at verify time instead.
         pub fn permits(&self, algo: &dyn SignatureAlgorithm, spki: &[u8]) -> bool {
             if !self.permitted.iter().any(|a| algo_eq(*a, algo)) {
@@ -369,12 +348,8 @@ mod policy {
             {
                 return false;
             }
-            if let Some(bits) = algo.ec_curve_bits(spki)
-                && bits < self.min_ec_bits
-            {
-                return false;
-            }
-            self.allow_binary_curves || !algo.ec_binary_curve(spki)
+            algo.ec_curve_bits(spki)
+                .is_none_or(|bits| bits >= self.min_ec_bits)
         }
     }
 
@@ -408,7 +383,6 @@ mod policy {
             self.chain_sha512_rsa == other.chain_sha512_rsa
                 && self.min_rsa_bits == other.min_rsa_bits
                 && self.min_ec_bits == other.min_ec_bits
-                && self.allow_binary_curves == other.allow_binary_curves
                 && self.permitted.len() == other.permitted.len()
                 && self
                     .permitted
@@ -591,9 +565,7 @@ mod tests {
 
         // (signer, registry id the signature AlgorithmIdentifier must resolve
         // to under the subject key, permitted by modern()).
-        // Only pushed to under `mldsa` / `slhdsa`.
-        #[allow(unused_mut)]
-        let mut cases: alloc::vec::Vec<(CertSigner<'_>, &str, bool)> = alloc::vec![
+        let cases: alloc::vec::Vec<(CertSigner<'_>, &str, bool)> = alloc::vec![
             (CertSigner::Rsa(&rsa), "rsa-pkcs1-sha256", true),
             (
                 CertSigner::RsaPss(&rsa, PssHash::Sha256),

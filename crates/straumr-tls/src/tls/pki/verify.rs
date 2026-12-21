@@ -326,8 +326,8 @@ pub(crate) fn verify_chain_with_crls_for_purpose(
 
 /// Verifies the certificate chain a client presented to a server that
 /// requested one (RFC 8446 §4.4.2.4 / RFC 5246 §7.4.6) and returns the leaf
-/// key its `CertificateVerify` is then checked under. Shared by the TLS and
-/// DTLS servers of both protocol versions.
+/// key its `CertificateVerify` is then checked under. Shared by the TLS 1.2
+/// and TLS 1.3 servers.
 ///
 /// The chain is validated against `roots` for [`ChainPurpose::Client`] (a
 /// leaf carrying `extKeyUsage` must list `id-kp-clientAuth`), every chain
@@ -1544,7 +1544,7 @@ mod tests {
     fn two_cert_chain_to_root() {
         let ca_key = rsa_test_key_a();
         let leaf_key = rsa_test_key_b();
-        let ca_name = DistinguishedName::common_name("purecrypto Root");
+        let ca_name = DistinguishedName::common_name("straumr Root");
         let leaf_name = DistinguishedName::common_name("leaf.example");
 
         let root = Certificate::self_signed(&ca_key, &ca_name, &validity(), 1, true).unwrap();
@@ -1651,7 +1651,7 @@ mod tests {
     fn rejects_broken_signature() {
         let ca_key = rsa_test_key_a();
         let leaf_key = rsa_test_key_b();
-        let ca_name = DistinguishedName::common_name("purecrypto Root");
+        let ca_name = DistinguishedName::common_name("straumr Root");
         let leaf_name = DistinguishedName::common_name("leaf.example");
 
         let root = Certificate::self_signed(&ca_key, &ca_name, &validity(), 1, true).unwrap();
@@ -1681,7 +1681,7 @@ mod tests {
     fn rejects_non_ca_as_intermediate() {
         let ca_key = rsa_test_key_a();
         let leaf_key = rsa_test_key_b();
-        let ca_name = DistinguishedName::common_name("purecrypto Root");
+        let ca_name = DistinguishedName::common_name("straumr Root");
         let leaf_name = DistinguishedName::common_name("leaf.example");
 
         let root = Certificate::self_signed(&ca_key, &ca_name, &validity(), 1, true).unwrap();

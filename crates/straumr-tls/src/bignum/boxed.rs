@@ -161,8 +161,8 @@ impl BoxedUint {
         //
         // The value may be secret (a private-operation result), so the bytes
         // past `len` are OR-ed together and only that verdict is tested: a
-        // per-byte `pos < len || byte == 0` was compiled into a branch on
-        // every byte (caught by tests/ct_valgrind.rs). The verdict is public
+        // per-byte `pos < len || byte == 0` can be compiled into a branch on
+        // every byte. The verdict is public
         // - it is a panic on misuse.
         let mut overflow = 0u8;
         for (i, &limb) in self.limbs.iter().enumerate() {

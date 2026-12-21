@@ -1,7 +1,6 @@
 //! Key agreement - ECDH on the Weierstrass curves (SPKI and raw SEC1 peer
-//! keys), X25519 / X448 (raw and SPKI / PKCS#8 encoded) - plus EdDSA
-//! verification (Ed25519, Ed448) and the `ec_prime_order_curves` parameter
-//! check.
+//! keys), X25519 (raw and SPKI / PKCS#8 encoded) - plus Ed25519
+//! verification and the `ec_prime_order_curves` parameter check.
 //!
 //! The Wycheproof EdDSA groups carry only the public key, so the signing
 //! path is not pinned here (the crate's own RFC 8032 unit tests do that).
@@ -17,10 +16,8 @@ use crate::ec::{
 use crate::x509::AnyPublicKey;
 use std::prelude::rust_2021::*;
 
-/// The Wycheproof curve name -> the crate's identifier (`None` = unsupported:
-/// the twisted Brainpool curves, FRP256v1, the 160/192-bit Brainpool curves,
-/// and without `legacy-ec` the secp160/192/224k1 curves and P-192). Shared
-/// with `ec_formats`.
+/// The Wycheproof curve name -> the crate's identifier (`None` = any curve
+/// but P-256, P-384 and P-521, which the crate refuses as unsupported).
 pub fn curve_id(name: &str) -> Option<CurveId> {
     Some(match name {
         "secp256r1" => CurveId::P256,
@@ -174,8 +171,8 @@ fn ec_prime_order_curves() {
             };
         };
         let n = BoxedUint::from_be_bytes(&case.hex("n"));
-        // Scalars are order-width: one byte more than a coordinate on
-        // secp160k1/r1/r2 and secp224k1, whose `n` is a bit wider than `p`.
+        // Scalars are order-width; on every supported curve that is the
+        // coordinate width, which this pins.
         let nlen = flen.max(n.bit_len().div_ceil(8));
         if nlen != curve.order_len() || flen != curve.field_len() {
             return Outcome::Wrong("field_len / order_len");
@@ -216,7 +213,7 @@ fn ec_prime_order_curves() {
 }
 
 // ---------------------------------------------------------------------------
-// X25519 / X448
+// X25519
 // ---------------------------------------------------------------------------
 
 /// XDH policy. `diffie_hellman` refuses a peer key whose product lands in

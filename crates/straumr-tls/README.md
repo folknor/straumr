@@ -233,6 +233,6 @@ offline corpus test download [limbo.json](https://raw.githubusercontent.com/C2SP
 outside the source tree. Its SHA-256 is
 `5251fb2c621b3d3e46fb2ed618ee4a93097751479eb2d234306d487d99fac540`.
 Run `LIMBO_JSON=/path/to/limbo.json brokkr test -p straumr-tls --release compare_limbo`.
-The test checks all 9,810 outcomes. Each divergence is recorded by ID,
+The test checks every outcome. Each divergence is recorded by ID,
 direction and reason in `tests/limbo-policy.txt`. Both new and disappearing
 differences fail the comparison.

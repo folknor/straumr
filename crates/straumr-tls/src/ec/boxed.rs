@@ -100,8 +100,7 @@ pub(super) fn ct_lt(a: &BoxedUint, b: &BoxedUint) -> Choice {
 /// - an affine x-coordinate is `< p`, and `p < 2n` on every named curve:
 ///   they all have cofactor 1, so Hasse gives `n ≥ p + 1 − 2√p > p / 2`
 ///   (a custom curve with a cofactor goes through
-///   [`BoxedCurve::x_mod_n`] instead);
-/// - an SM3 digest is `< 2^256 < 2n` for SM2's `n > 2^255`.
+///   [`BoxedCurve::x_mod_n`] instead).
 pub(super) fn reduce_once(v: &BoxedUint, n: &BoxedUint) -> BoxedUint {
     let below = ct_lt(v, n);
     let r = BoxedUint::conditional_select(v, &v.sub(n), below);
@@ -1074,7 +1073,7 @@ impl BoxedEcdhPrivateKey {
     /// Generates a new ECDH private key on `curve` from `rng`.
     ///
     /// `rng` SHOULD be a cryptographically secure CSPRNG (see [`CryptoRng`]).
-    /// The bound is left at [`RngCore`] only so the TLS / DTLS handshake
+    /// The bound is left at [`RngCore`] only so the TLS handshake
     /// layers can thread a single shared RNG type through ephemeral
     /// key-share generation; production callers should pass `OsRng` or an
     /// HMAC-DRBG seeded from one.
@@ -1587,8 +1586,8 @@ x2dqVh/sT12MnE=\n\
         sk.sign_prehash_inner_generic::<D>(h)
     }
 
-    /// The P-256 / secp256k1 fixed backends behind the runtime-curve API must
-    /// be indistinguishable from the generic arithmetic they replace: the same
+    /// The P-256 fixed backend behind the runtime-curve API must be
+    /// indistinguishable from the generic arithmetic they replace: the same
     /// public keys, signatures, verification verdicts and shared secrets.
     #[test]
     fn fixed_backends_match_generic() {

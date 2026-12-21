@@ -105,6 +105,13 @@ In `brokkr.toml`, all text-only and fast:
   the transient findings folder; they carry the context inline instead.
 - `build-scripts-set-no-rustc-env`: a changing build-script env recompiles
   the package graph on every check.
+- `tls-no-allow-dead-code`: `straumr-tls` code unused on some targets carries
+  a per-item, cfg-scoped `expect(dead_code, reason = ...)`, never an `allow`,
+  so the exception fails once the code is used or gone.
+- `tls-features` (a script check, `scripts/check_tls_features.py`): no
+  `straumr-tls` cfg, doc or README names a Cargo feature the crate does not
+  declare. The crate was cut from a larger one whose features its prose kept
+  describing.
 
 Not adopted: natle's and piners' no-shouting family. straumr quotes RFC 2119
 requirement keywords (MUST, SHOULD, MUST NOT) throughout, and in a protocol

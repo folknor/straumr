@@ -1,9 +1,6 @@
 //! Miller-Rabin probable-prime testing for runtime-sized integers.
 //!
-//! Shared by RSA key generation (`rsa::prime`) and finite-field DH custom
-//! group validation (`dh`). The two features are independent of each other,
-//! so the shared core lives here in `bignum` - which both depend on - rather
-//! than one feature depending on the other.
+//! Used by RSA key generation (`rsa::prime`).
 #![allow(
     clippy::cast_possible_truncation,
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
@@ -175,13 +172,11 @@ fn small_factor_in(n: &BoxedUint, td: &TrialDivision) -> Option<u64> {
 /// draw that reveals nothing about the prime eventually chosen. The early
 /// exits fire only on composites, which are discarded.
 ///
-/// Every branch below is on such a verdict (declassified for the Valgrind
-/// harness, `tests/ct_valgrind.rs`): the candidate is rejected, or is
-/// decided prime. The tests themselves are the branch-free ones, so a
+/// Every branch below is on such a verdict (marked with `declassify`): the
+/// candidate is rejected, or is decided prime. The tests themselves are the branch-free ones, so a
 /// candidate that is kept has run exactly the same code as any other.
-// Only DSA / DH / custom-curve parameter validation (and tests) need the
-// self-sieving form; RSA keygen passes a table it sieved once to
-// `is_prime_boxed_with`.
+// Only tests need the self-sieving form; RSA keygen passes a table it sieved
+// once to `is_prime_boxed_with`.
 #[cfg(test)]
 pub(crate) fn is_prime_boxed<R: RngCore>(n: &BoxedUint, rng: &mut R, rounds: usize) -> bool {
     is_prime_boxed_with(n, rng, rounds, &TrialDivision::new())

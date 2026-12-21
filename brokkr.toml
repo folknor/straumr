@@ -189,6 +189,14 @@ region = "code"
 test_code = "skip"
 message = "keep state derived together in one type and fail with an Error, not a panic on call order"
 
+# Code unused on some targets says so per item with `expect(dead_code)`, so the
+# attribute fails the build the day the code becomes used or goes away.
+[[textlint]]
+name = "tls-no-allow-dead-code"
+pattern = '\ballow\(\s*dead_code\b'
+paths = ["crates/straumr-tls/src/**/*.rs"]
+message = "use a per-item, cfg-scoped expect(dead_code, reason = ...)"
+
 [manifest]
 lints_workspace_required = true
 
@@ -231,6 +239,13 @@ no_default_features = true
 name = "workspace"
 command = "python3 -I scripts/check_workspace.py"
 expect = "workspace ok"
+match = "last-line"
+stage = "pre-test"
+
+[[script_check]]
+name = "tls-features"
+command = "python3 -I scripts/check_tls_features.py"
+expect = "tls features ok"
 match = "last-line"
 stage = "pre-test"
 

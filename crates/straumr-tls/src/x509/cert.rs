@@ -262,8 +262,7 @@ impl Certificate {
 
     /// Issues a self-signed certificate carrying a `subjectAltName` with the
     /// given dNSName entries, signed by any [`AnyPrivateKey`] capable of
-    /// signing (RSA, ECDSA, EdDSA, ML-DSA, SLH-DSA). A key-agreement key
-    /// (X25519, X448) returns [`Error::UnsupportedAlgorithm`].
+    /// signing (RSA, ECDSA, Ed25519). A key-agreement key (X25519) returns [`Error::UnsupportedAlgorithm`].
     pub fn self_signed_with_sans(
         key: &AnyPrivateKey,
         subject: &DistinguishedName,
@@ -638,8 +637,7 @@ impl Certificate {
     /// The raw DER bytes of the certificate's `issuer` field - the full
     /// `Name` TLV (`30 LL ...`). Used for byte-exact chain-building matches
     /// (RFC 5280 §7.1 requires byte equality for issuer/subject linking).
-    // Consumed only by the `tls`-gated path validator (`tls::pki`); dead under a
-    // bare `x509` build (e.g. `--features pkcs12 --no-default-features`).
+    // Consumed by the path validator (`tls::pki`).
     pub(crate) fn issuer_der(&self) -> Result<&[u8], Error> {
         let mut seq = self.tbs_after_algid()?;
         let bytes = seq.read_element()?;
@@ -802,7 +800,7 @@ impl Certificate {
     /// certificate's `signatureAlgorithm` - OID and parameters, see
     /// [`signature_algorithm`](Self::signature_algorithm) - through
     /// [`crate::signature_registry`] (RSA PKCS#1 v1.5 and PSS, ECDSA on every
-    /// supported curve, Ed25519/Ed448, SM2, ML-DSA, SLH-DSA).
+    /// supported curve, Ed25519).
     ///
     /// As mandated by RFC 5280 §4.1.1.2, this first confirms the outer
     /// `signatureAlgorithm` is byte-identical to the inner
@@ -2225,8 +2223,9 @@ tvee2FY=\n\
     #[test]
     fn self_signed_roundtrip_and_verify() {
         let key = rsa_test_key_a();
+        // A non-ASCII organization exercises UTF8String encoding.
         let name =
-            DistinguishedName::common_name("purecrypto test CA").with_organization("Karpelès Lab");
+            DistinguishedName::common_name("straumr test CA").with_organization("Þórsmörk Lab");
 
         let cert = Certificate::self_signed(&key, &name, &validity(), 1, true).unwrap();
 
@@ -2308,6 +2307,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         let cert = Certificate::from_pem(OPENSSL_EC_CERT).unwrap();
         assert_eq!(
             cert.subject().unwrap(),
+            // The fixture predates the rename; its signed subject is fixed.
             DistinguishedName::common_name("purecrypto ec test")
         );
         let key = cert.subject_public_key().unwrap();

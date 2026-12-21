@@ -104,16 +104,14 @@ impl CurveId {
 
     /// The scalar (group-order) byte length: the width of a private key, of
     /// each half of a fixed-width `r ‖ s` signature, and of an RFC 6979
-    /// octet string. Equal to [`field_len`](Self::field_len) on most curves,
-    /// but one byte larger on secp160k1/r1/r2 and secp224k1, whose order is
-    /// a bit longer than the field.
+    /// octet string. Equal to [`field_len`](Self::field_len) on every
+    /// supported curve, but kept apart because the two are different
+    /// quantities.
     pub fn order_len(self) -> usize {
         self.params().order_len
     }
 
-    /// Every curve compiled into this build, in declaration order. The
-    /// sub-112-bit SEC 2 curves (secp160k1/r1/r2, secp192k1, P-192,
-    /// secp224k1) are present only with the `legacy-ec` feature.
+    /// Every supported curve, in declaration order.
     pub const ALL: &'static [CurveId] = &[CurveId::P256, CurveId::P384, CurveId::P521];
 
     /// The X.509 / SEC1 named-curve OID arcs, from the one OID table in

@@ -27,7 +27,7 @@
 //! (a fresh HMAC-derived `x` and its Fermat inverse through the CRT).
 //!
 //! The state is guarded by a try-lock built from atomics (no `unsafe`, no
-//! `std`): an operation that finds the cache busy - another thread is using
+//! `std::sync` lock): an operation that finds the cache busy - another thread is using
 //! the same key - takes the stateless path (fresh blinder, inverse folded
 //! into the exponentiation) instead of waiting.
 #![allow(
@@ -43,7 +43,7 @@ use crate::ct::ConstantTimeEq;
 
 /// Domain label of the blinding-seed derivation. Shared by both private-key
 /// types, whose seeds must agree for the same `d` (`to_boxed` relies on it).
-const SEED_LABEL: &[u8] = b"purecrypto-rsa-blinding-seed-v1";
+const SEED_LABEL: &[u8] = b"straumr-rsa-blinding-seed-v1";
 
 /// The HMAC key for per-operation blinders: `SHA-256(label ‖ d)`, with `d`
 /// big-endian at the full width of its limb storage (`limbs` is

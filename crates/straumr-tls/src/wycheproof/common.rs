@@ -1,7 +1,8 @@
 //! Loader for the converted Wycheproof vectors in `testdata/wycheproof/`.
 //!
-//! The files are produced by `tools/wycheproof/convert.py` from the upstream
-//! `testvectors_v1/*.json`; see that script for the line format. Every test
+//! The files are produced by `tools/wycheproof/convert.py` (in the crate
+//! root) from the upstream `testvectors_v1/*.json`; see that script for the
+//! line format and for how to regenerate them. Every test
 //! module in this harness goes through [`run`], which walks one file, hands
 //! each `(group, case)` to a closure, and fails the test with a listing of
 //! every mismatching `tcId` (rather than the first one) so a regression shows

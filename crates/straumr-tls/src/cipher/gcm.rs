@@ -88,7 +88,7 @@ pub struct Gcm<C: BlockCipher> {
     /// Whether to use the hardware (PCLMULQDQ / PMULL) GHASH multiply. Probed
     /// once at construction; the software `gf_mul` is the fallback. Only
     /// present on the targets that have a hardware GHASH backend (x86_64 and
-    /// aarch64, with `std` for the runtime feature probe).
+    /// aarch64, chosen by the runtime feature probe).
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     ghash_hw: bool,
     /// Precomputed hash-subkey powers for the aggregated (multi-block,
@@ -485,8 +485,8 @@ impl<C: BlockCipher> Gcm<C> {
     /// How that is achieved depends on the code path. The portable two-pass
     /// implementation hashes first and never touches `buffer` unless the tag
     /// matched. The fused AES + carryless-multiply path (the default on
-    /// x86_64 with AES-NI/PCLMULQDQ and on aarch64 with FEAT_AES/PMULL, under
-    /// `std`) decrypts *while* it hashes, so the full buffer is decrypted in
+    /// x86_64 with AES-NI/PCLMULQDQ and on aarch64 with FEAT_AES/PMULL)
+    /// decrypts *while* it hashes, so the full buffer is decrypted in
     /// place first and a second CTR pass re-encrypts it when the tag turns out
     /// to be wrong.
     ///

@@ -126,10 +126,10 @@ pub struct Pbes2Limits {
 }
 
 impl Pbes2Limits {
-    /// The limits of [`decrypt`]: at least 10 000 iterations (rejecting
-    /// fixture-style counts and OpenSSL's historical default of 2048), at
-    /// most 10 000 000 (about 17 times [`Pbes2Params::DEFAULT_ITERATIONS`]),
-    /// CBC allowed for interoperability.
+    /// The limits of [`decrypt`]: a floor that rejects fixture-style counts
+    /// and OpenSSL's historical default of 2048, a ceiling an order of
+    /// magnitude above [`Pbes2Params::DEFAULT_ITERATIONS`], and CBC allowed
+    /// for interoperability.
     pub const DEFAULT: Self = Self {
         min_iterations: 10_000,
         max_iterations: 10_000_000,

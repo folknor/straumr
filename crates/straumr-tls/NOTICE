@@ -17,6 +17,10 @@ Copyright Google Inc. and Wycheproof contributors, Apache-2.0
 (see LICENSES/Wycheproof-Apache-2.0). Converted by purecrypto to text.
 Filtered AES and RSA groups to retained key sizes and hashes.
 Each file header identifies its upstream JSON file and commit.
+tools/wycheproof/convert.py is adapted from purecrypto's
+tools/wycheproof/convert.py at the commit above (MIT, see
+LICENSES/purecrypto-MIT): the include list is the retained files, and it
+drops AES-192 and SHA-224 groups and records the upstream test count.
 
 Further changes to the purecrypto and ureq adaptations include stricter DER
 and certificate validation, bounded issuer search, identity and revocation

@@ -306,11 +306,6 @@ fn decode_small_uint(bytes: &[u8]) -> Result<u32, Error> {
 /// from a certificate or a PKIX SPKI document.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
-// ML-DSA keys are fixed-size inline arrays (that is what makes ML-DSA usable
-// without an allocator), so the PQ variants dwarf the classical ones. Boxing
-// them would trade this for a heap indirection on every key; the enum is only
-// ever built by the `alloc`-gated X.509 parsers and moved rarely.
-#[allow(clippy::large_enum_variant)]
 pub enum AnyPublicKey {
     /// An RSA public key (runtime-sized) certified as `rsaEncryption`.
     Rsa(BoxedRsaPublicKey),
@@ -387,9 +382,7 @@ impl AnyPublicKey {
     ///   [`AnyPublicKey::RsaPss`] with the [`PssRestriction`] preserved.
     /// * `id-ecPublicKey` - named-curve OID, then no trailing junk.
     /// * `id-Ed25519` - no parameters.
-    /// * `id-Ed448` - no parameters.
-    /// * `id-X25519` / `id-X448` - no parameters.
-    /// * `id-ml-dsa-*` / SLH-DSA - bare OID, no parameters.
+    /// * `id-X25519` - no parameters.
     pub fn from_spki_der(der: &[u8]) -> Result<Self, Error> {
         Self::from_spki_der_with_rsa_policy(der, &RsaPolicy::DEFAULT)
     }

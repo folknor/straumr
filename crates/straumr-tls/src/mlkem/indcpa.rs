@@ -4,7 +4,7 @@
 //! (`K`, `ETA1`, `ETA2`, `DU`, `DV`) as const generics; the macro in
 //! [`super`] instantiates one monomorphization per ML-KEM set. All keys,
 //! ciphertexts and intermediate buffers are passed as slices sized at
-//! the call site by the per-set wrapper - `no_std`, allocation-free.
+//! the call site by the per-set wrapper - allocation-free.
 //!
 //! Operations are constant time in the secret key and message; the only
 //! data-dependent branching is the rejection sampling of the public matrix

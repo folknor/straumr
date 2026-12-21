@@ -5,9 +5,8 @@
 //! Hisil-Wong-Carter-Dawson 2008 addition formulas. Scalar multiplication is a
 //! constant-time fixed 4-bit window ladder; base-point multiplication uses a
 //! precomputed signed radix-16 table of affine Niels points
-//! (`super::base_table`, feature `ed25519-table`) with no doublings, or the
-//! same ladder over the base point without it. This is the shared point
-//! backend behind Ed25519, the edwards25519 hazmat surface, and ristretto255.
+//! (`super::base_table`) with no doublings. This is the point backend behind
+//! Ed25519.
 //!
 //! Two clearly-marked `_vartime` entry points exist for **public-input**
 //! workloads (Ed25519 signature verification): they take data-dependent
@@ -530,11 +529,9 @@ impl Field {
     /// only the doubling that feeds the addition computes `T` (4·(4S) +
     /// 3·3M + 4M per window, then 8M for the cached addition and 3M back to
     /// projective).
-    // Ed25519 verification moved to the vartime path (its inputs are public),
-    // so on the default build this constant-time generic multiplication only
-    // backs the test-side differential oracles; the hazmat/ristretto group
-    // APIs (secret scalars) and the table-free `mul_base` are its library
-    // users. Gate accordingly to keep the default build free of dead code.
+    // Ed25519 verification takes the vartime path (its inputs are public),
+    // so this constant-time generic multiplication only backs the test-side
+    // differential oracles.
     #[cfg(test)]
     pub(crate) fn scalar_mult(&self, scalar: &[u8; 32], p: &Point) -> Point {
         #[cfg(target_arch = "x86_64")]
@@ -714,9 +711,8 @@ impl Field {
     /// run of ~254 doublings. The variable point uses width 5 against its 8
     /// odd multiples computed on the fly (in [`Cached`] form); the base point
     /// uses width 8 against the static Niels table [`ED25519_BASE_ODD`]
-    /// (`[1]B, [3]B, ..., [127]B`, feature `ed25519-table`; ≈ 1 mixed addition
-    /// per 9 bits) or, without the table, width 5 against odd multiples of
-    /// `B` computed on the fly. The accumulator stays projective between
+    /// (`[1]B, [3]B, ..., [127]B`; ≈ 1 mixed addition per 9 bits). The
+    /// accumulator stays projective between
     /// doublings; `T` is only computed ahead of an addition.
     ///
     /// # Warning: public inputs only

@@ -1,8 +1,7 @@
 //! The edwards25519 base field GF(2²⁵⁵−19) and curve constants.
 //!
-//! This is the shared field backend consumed by the audited Ed25519 signing
-//! path ([`crate::ec::ed25519`]), the [`crate::ec::edwards25519::hazmat`]
-//! exposure, the [`crate::ec::ristretto255`] group, and X25519.
+//! This is the field backend of Ed25519 ([`crate::ec::ed25519`]) and
+//! X25519.
 //!
 //! Field elements use the classic unsaturated **5×51-bit limb**
 //! representation (as in curve25519-donna / dalek's `FieldElement51`): an
@@ -122,8 +121,7 @@ pub(crate) fn mask_from_bit(bit: u64) -> u64 {
 /// the XOR difference, so the inputs are never a value the compiler can
 /// compare-and-branch on; a second sits on the verdict, so the compiler
 /// cannot prove the mask is `0` or `!0` and turn a downstream
-/// [`Fe::select`] back into a branch (it did exactly that in the comb's
-/// table scan, caught by the Valgrind harness).
+/// [`Fe::select`] back into a branch (such as in the comb's table scan).
 #[inline(always)]
 pub(crate) fn eq_mask(a: u64, b: u64) -> u64 {
     let d = crate::ct::barrier::opaque(a ^ b);
@@ -665,9 +663,8 @@ impl Field {
     /// - if `v = 0` (and `u ≠ 0`), `was_square` is false and `r = 0`.
     ///
     /// The returned `r` is always non-negative (even least-significant bit).
-    /// ristretto255 (encode/decode/one-way map) relies on these exact
-    /// semantics; Ed25519 point decompression also calls it and re-imposes its
-    /// own sign bit afterwards, so the normalization here is harmless there.
+    /// Ed25519 point decompression calls it and re-imposes its own sign bit
+    /// afterwards, so the normalization is harmless there.
     pub(crate) fn sqrt_ratio_i(&self, u: Fe, v: Fe) -> (Choice, Fe) {
         // candidate r = u·v³·(u·v⁷)^((p−5)/8)
         let v3 = self.mul(self.sq(v), v);

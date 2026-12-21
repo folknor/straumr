@@ -461,8 +461,7 @@ fn verify_pss_scheme<S: PssHasher, K: RawPublic + PublicModulus>(
 /// time.
 ///
 /// Every use of MGF1 in this module immediately XORs the mask into a buffer, so
-/// generating it in place removes the mask-sized allocation entirely. (Mirrors
-/// the shape of the allocation-free MGF1 in `slhdsa::hash`.)
+/// generating it in place removes the mask-sized allocation entirely.
 fn mgf1_xor<D: Digest>(seed: &[u8], dst: &mut [u8]) {
     let mut counter: u32 = 0;
     let mut off = 0;

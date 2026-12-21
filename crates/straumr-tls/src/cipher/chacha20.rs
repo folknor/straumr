@@ -235,7 +235,7 @@ impl ChaCha20 {
         // the single-block Poly1305 OTK derivation - never enter a kernel.
         //
         // On aarch64 the 2×4-way NEON kernel is the normal path wherever
-        // the CPU (or, without `std`, the target) has Advanced SIMD; it is
+        // the CPU has Advanced SIMD; it is
         // not baseline on every aarch64 target (`*-softfloat` lacks it). It
         // hands back a tail of
         // up to two blocks, where a 4-wide pass would mostly compute
@@ -763,8 +763,7 @@ fn nonce_words(nonce: &[u8; 12]) -> [u32; 3] {
 /// Rotations: `<<< 16` is a `rev32.16` (swap halves), `<<< 8` a byte shuffle
 /// (`tbl`), and `<<< 12` / `<<< 7` a shift plus shift-right-insert (`sri`),
 /// two instructions instead of the shift/shift/or trio. NEON is gated on
-/// [`crate::cpu::neon`] - a runtime probe with `std`, the compile-time target
-/// features without it - because it is not baseline on every aarch64 target
+/// [`crate::cpu::neon`] - a runtime probe - because it is not baseline on every aarch64 target
 /// (`aarch64-unknown-none-softfloat` has no FP/SIMD unit enabled). The
 /// module is also compiled out unless the target enables `neon` at all: on a
 /// soft-float ABI, rustc rejects `#[target_feature(enable = "neon")]`. Pinned byte-for-byte to the scalar path by a

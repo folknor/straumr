@@ -391,9 +391,9 @@ impl<const L: usize> KeccakXn<L> {
     }
 }
 
-/// Sponges seeded with secret material (SLH-DSA's PRF/Hash calls, ML-KEM's CBD
-/// noise) must not leave that material in freed stack/heap; ML-KEM and ML-DSA
-/// call [`KeccakXn::zeroize`] explicitly, this makes it automatic everywhere.
+/// Sponges seeded with secret material (ML-KEM's CBD noise) must not leave
+/// that material in freed stack/heap; ML-KEM calls [`KeccakXn::zeroize`]
+/// explicitly, this makes it automatic everywhere.
 impl<const L: usize> Drop for KeccakXn<L> {
     fn drop(&mut self) {
         self.zeroize();

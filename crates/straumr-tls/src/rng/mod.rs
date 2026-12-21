@@ -134,8 +134,9 @@ pub(crate) fn try_os_entropy(dest: &mut [u8]) -> bool {
     OsRng.try_fill_bytes(dest).is_ok()
 }
 
-/// No OS CSPRNG on this target (bare-metal `no_std`): the caller keeps its
-/// deterministic fallback. See the `cfg`-enabled sibling for the contract.
+/// No OS CSPRNG on this target (neither unix, windows nor the wasm host
+/// backend, e.g. `wasm32-wasip1`): the caller keeps its deterministic
+/// fallback. See the `cfg`-enabled sibling for the contract.
 #[cfg(not(any(unix, windows, all(target_arch = "wasm32", target_os = "unknown"))))]
 pub(crate) fn try_os_entropy(dest: &mut [u8]) -> bool {
     let _ = dest;
@@ -144,7 +145,8 @@ pub(crate) fn try_os_entropy(dest: &mut [u8]) -> bool {
 
 /// Operating-system entropy source.
 ///
-/// Reads from `/dev/urandom`. Available on Unix targets with the `std` feature.
+/// `getentropy(3)` on Apple targets, `getrandom(2)` on supported Linux
+/// architectures, and `/dev/urandom` otherwise (see the module docs).
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OsRng;
@@ -283,8 +285,7 @@ impl CryptoRng for OsRng {}
 /// Operating-system entropy source for Windows, via the Win32 system CSPRNG.
 ///
 /// Unlike Unix's `/dev/urandom`, Windows has no file-based entropy, so this
-/// calls `ProcessPrng` (bcryptprimitives.dll) directly - the crate's only use
-/// of `unsafe` outside the `ffi` module, confined here behind
+/// calls `ProcessPrng` (bcryptprimitives.dll) directly, behind a module-level
 /// `#![allow(unsafe_code)]`.
 #[cfg(windows)]
 mod os_windows {

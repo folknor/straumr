@@ -14,7 +14,7 @@ fn curve_of(name: &str) -> CurveId {
 
 /// The group's public key, parsed from SEC1. The SPKI form is parsed too and
 /// must decode to the same point, so the DER key path is exercised on every
-/// group (the `x509` feature owns the public SPKI parser).
+/// group (`x509::AnyPublicKey` owns the public SPKI parser).
 fn public_key(group: &Fields) -> BoxedEcdsaPublicKey {
     let curve = curve_of(group.str("publicKey.curve"));
     let pk = BoxedEcdsaPublicKey::from_sec1(curve, &group.hex("publicKey.uncompressed"))

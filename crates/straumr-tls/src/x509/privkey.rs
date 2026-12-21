@@ -22,11 +22,10 @@ use alloc::vec::Vec;
 /// provided but deliberately redacts the secret key material.
 #[derive(Clone)]
 #[non_exhaustive]
-// ML-DSA keys are fixed-size inline arrays (that is what makes ML-DSA usable
-// without an allocator), so the PQ variants dwarf the classical ones. Boxing
-// them would trade this for a heap indirection on every key; the enum is only
-// ever built by the `alloc`-gated X.509 parsers and moved rarely.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "each key is held inline; the enum is built by the parsers and moved rarely, so boxing the largest buys nothing"
+)]
 pub enum AnyPrivateKey {
     /// An RSA private key (runtime-sized).
     Rsa(BoxedRsaPrivateKey),
@@ -78,8 +77,8 @@ impl AnyPrivateKey {
     /// OCSP responses (e.g. via [`Certificate::self_signed_with_sans`] or
     /// [`Certificate::self_signed_general`]).
     ///
-    /// The signature variants (RSA, ECDSA, EdDSA, ML-DSA, SLH-DSA) map directly;
-    /// the key-agreement variants (X25519, X448) cannot produce signatures and
+    /// The signature variants (RSA, ECDSA, Ed25519) map directly; the
+    /// key-agreement variant (X25519) cannot produce signatures and
     /// return [`Error::UnsupportedAlgorithm`].
     ///
     /// [`CertSigner`]: crate::x509::CertSigner
@@ -104,8 +103,7 @@ impl AnyPrivateKey {
     /// [`Error::PasswordRequired`]); a plaintext key ignores any supplied
     /// password.
     ///
-    /// Decryption needs the `kdf` feature; without it, an encrypted input
-    /// yields [`Error::UnsupportedAlgorithm`]. A wrong password (or otherwise
+    /// Encrypted input is PBES2 (PBKDF2 with AES-CBC). A wrong password (or otherwise
     /// undecryptable blob) yields [`Error::Malformed`]. An algorithm this crate
     /// does not support yields [`Error::UnsupportedAlgorithm`].
     #[expect(
@@ -192,8 +190,7 @@ fn is_encrypted_pkcs8(der: &[u8]) -> Result<bool, Error> {
     }
 }
 
-/// Decrypts a PBES2 `EncryptedPrivateKeyInfo` to its inner PKCS#8 DER. Requires
-/// the `kdf` feature; otherwise encrypted keys are unsupported.
+/// Decrypts a PBES2 `EncryptedPrivateKeyInfo` to its inner PKCS#8 DER.
 fn decrypt_pkcs8(der: &[u8], password: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
     crate::kdf::pbes2::decrypt(der, password)
         .map(Zeroizing::new)

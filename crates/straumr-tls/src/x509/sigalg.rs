@@ -22,8 +22,7 @@ use crate::der::{Reader, parse_oid, tag};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum SignatureParams {
-    /// No parameters that affect verification: absent (ECDSA, EdDSA, ML-DSA,
-    /// SLH-DSA, SM2) or the `NULL` the PKCS#1 v1.5 OIDs carry.
+    /// No parameters that affect verification: absent (ECDSA, Ed25519) or the `NULL` the PKCS#1 v1.5 OIDs carry.
     #[default]
     None,
     /// The `RSASSA-PSS-params` (RFC 4055 §3.1) following `id-RSASSA-PSS`:
@@ -93,8 +92,8 @@ impl SignatureAlgorithmIdentifier {
     /// The other identifiers carry nothing a verifier reads, but their
     /// grammar is still checked: a PKCS#1 v1.5 identifier (the pkcs-1 arc,
     /// `sha256WithRSAEncryption` and kin) takes `NULL` or nothing (RFC 4055
-    /// §5, RFC 3279 §2.2.1); ECDSA (RFC 5758 §3.2), EdDSA (RFC 8410 §3),
-    /// ML-DSA / SLH-DSA and SM2 MUST omit the field, so anything after the
+    /// §5, RFC 3279 §2.2.1); ECDSA (RFC 5758 §3.2), and EdDSA (RFC 8410 §3)
+    /// MUST omit the field, so anything after the
     /// OID is a DER error. Two verifiers can then never read different
     /// parameters from the same bytes.
     ///
@@ -280,7 +279,7 @@ mod tests {
         );
         assert!(with(oid::SHA256_WITH_RSA, &encode_integer(&[0])).is_err());
         assert!(with(oid::SHA256_WITH_RSA, &encode_sequence(&[])).is_err());
-        // ECDSA, EdDSA, ML-DSA: absent only.
+        // ECDSA, EdDSA and OIDs this crate does not implement: absent only.
         for o in [
             oid::ECDSA_WITH_SHA256,
             oid::ECDSA_WITH_SHA384,

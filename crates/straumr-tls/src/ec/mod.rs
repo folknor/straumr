@@ -127,7 +127,8 @@ mod tests {
             super::uint_from_be_hex(
                 "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
             ),
-            // secp256k1 n
+            // secp256k1 n: not a supported curve, just a second 256-bit
+            // modulus with its top bit set
             super::uint_from_be_hex(
                 "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
             ),

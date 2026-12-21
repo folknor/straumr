@@ -24,7 +24,9 @@
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 
-// These markers document where a value becomes public.
+// These markers document where a value computed from secrets becomes public
+// by specification (a verdict, a retry). They compile to nothing: no taint
+// checker consumes them, so they are review aids, not a checked property.
 #[inline(always)]
 pub(crate) fn declassify(_: &[u8]) {}
 #[inline(always)]

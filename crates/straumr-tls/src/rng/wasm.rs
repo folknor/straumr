@@ -45,8 +45,8 @@
 //! ```
 
 #![allow(unsafe_code)]
-// `rng/` is one of the two crate-wide `unsafe_code = "deny"` carve-outs; the
-// only `unsafe` here is the FFI declaration of the host entropy import.
+// The only `unsafe` here is the FFI declaration of the host entropy import
+// and its call.
 
 use super::{CryptoRng, RngCore};
 

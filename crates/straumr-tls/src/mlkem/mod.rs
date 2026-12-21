@@ -1,6 +1,6 @@
 //! ML-KEM-768 (FIPS 203).
 //!
-//! This is a `no_std`, allocation-free implementation: keys, ciphertexts and
+//! This is an allocation-free implementation: keys, ciphertexts and
 //! all intermediate state live on the stack as fixed-size arrays.
 //! Randomness is supplied through the [`RngCore`] trait;
 //! deterministic constructors (`from_seeds`, `encapsulate_deterministic`)
@@ -98,7 +98,7 @@ impl MlKem768DecapsKey {
     ///
     /// `rng` SHOULD be a cryptographically secure CSPRNG (see
     /// [`CryptoRng`](crate::rng::CryptoRng)). The bound is left at
-    /// [`RngCore`] only so the TLS / DTLS handshake layers can
+    /// [`RngCore`] only so the TLS handshake layers can
     /// thread a single shared RNG type through hybrid key-share
     /// generation; production callers should pass `OsRng` or an
     /// HMAC-DRBG seeded from one.
@@ -229,7 +229,7 @@ impl MlKem768EncapsKey {
     /// [`CryptoRng`](crate::rng::CryptoRng)) - the shared secret
     /// derives from `m`, so a predictable `rng` directly compromises
     /// the secret. The bound is left at [`RngCore`] only so the TLS
-    /// / DTLS handshake layers can thread a single shared RNG type;
+    /// handshake layers can thread a single shared RNG type;
     /// production callers should pass `OsRng` or an HMAC-DRBG seeded
     /// from one.
     #[cfg(test)]

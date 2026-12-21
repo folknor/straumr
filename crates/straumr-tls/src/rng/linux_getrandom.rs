@@ -45,11 +45,8 @@
     clippy::cast_sign_loss,
     reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
 )]
-// syscall asm - `rng/` is one of the two unsafe carve-outs
-// Under Miri the syscall `asm!` is never invoked (try_getrandom takes the
-// `/dev/urandom` fallback), leaving the per-arch `getrandom_syscall` helpers
-// uncalled.
-#![cfg_attr(miri, allow(dead_code))]
+// The raw syscall `asm!` below needs `unsafe`. Under Miri none of it is
+// compiled: `try_getrandom` is the stub and the caller reads `/dev/urandom`.
 
 /// Reasons [`try_getrandom`] can fail. The caller (in `super::OsRng`)
 /// distinguishes between `NotImplemented` (definitely fall back to
@@ -63,11 +60,20 @@ pub(super) enum Error {
     NotImplemented,
     /// Any other error (EFAULT, EAGAIN with GRND_NONBLOCK - we don't pass
     /// that flag - etc.). Treated as fatal by the caller.
-    // Constructed only by the real syscall path (supported arches); the
-    // unsupported-arch `try_getrandom` stub below returns `NotImplemented`
-    // exclusively, so the variant is never built on those targets - hence the
-    // allow, which keeps cross-target `-D warnings` builds green.
-    #[allow(dead_code)]
+    // Constructed only by the real syscall path (supported arches, not
+    // Miri); the stub returns `NotImplemented` alone.
+    #[cfg_attr(
+        any(
+            miri,
+            not(any(
+                all(target_arch = "x86_64", target_pointer_width = "64"),
+                all(target_arch = "aarch64", target_pointer_width = "64"),
+                target_arch = "arm",
+                target_arch = "riscv64"
+            ))
+        ),
+        expect(dead_code, reason = "built only by the real syscall path")
+    )]
     Other(i32),
     /// The syscall reported success but returned an impossible byte count:
     /// 0 for a non-empty request, or more than was asked for. `getrandom(2)`
@@ -75,7 +81,18 @@ pub(super) enum Error {
     /// is treated as a kernel-level failure rather than retried - retrying
     /// a 0 would spin forever on a broken kernel/sandbox shim. Treated as
     /// fatal by the caller.
-    #[allow(dead_code)]
+    #[cfg_attr(
+        any(
+            miri,
+            not(any(
+                all(target_arch = "x86_64", target_pointer_width = "64"),
+                all(target_arch = "aarch64", target_pointer_width = "64"),
+                target_arch = "arm",
+                target_arch = "riscv64"
+            ))
+        ),
+        expect(dead_code, reason = "built only by the real syscall path")
+    )]
     BadCount,
 }
 
@@ -178,6 +195,7 @@ pub(super) fn try_getrandom(_buf: &mut [u8]) -> Result<(), Error> {
 /// return in rax. `syscall` clobbers rcx (return address) and r11 (rflags).
 #[cfg(all(
     target_os = "linux",
+    not(miri),
     target_arch = "x86_64",
     target_pointer_width = "64"
 ))]
@@ -202,6 +220,7 @@ unsafe fn getrandom_syscall(buf: *mut u8, len: usize, flags: u32) -> isize {
 /// x0/x1/x2, syscall number in x8, return in x0.
 #[cfg(all(
     target_os = "linux",
+    not(miri),
     target_arch = "aarch64",
     target_pointer_width = "64"
 ))]
@@ -230,7 +249,7 @@ unsafe fn getrandom_syscall(buf: *mut u8, len: usize, flags: u32) -> isize {
 /// exact register) is to let the register allocator pick a scratch register,
 /// save `r7` into it, load the syscall number, trap, and restore `r7` - all
 /// within one `asm!` block so nothing observes the clobbered frame pointer.
-#[cfg(all(target_os = "linux", target_arch = "arm"))]
+#[cfg(all(target_os = "linux", not(miri), target_arch = "arm"))]
 unsafe fn getrandom_syscall(buf: *mut u8, len: usize, flags: u32) -> isize {
     let ret: isize;
     unsafe {
@@ -252,7 +271,7 @@ unsafe fn getrandom_syscall(buf: *mut u8, len: usize, flags: u32) -> isize {
 
 /// riscv64: `ecall` instruction, syscall number 278 (asm-generic), args in
 /// a0/a1/a2, syscall number in a7, return in a0.
-#[cfg(all(target_os = "linux", target_arch = "riscv64"))]
+#[cfg(all(target_os = "linux", not(miri), target_arch = "riscv64"))]
 unsafe fn getrandom_syscall(buf: *mut u8, len: usize, flags: u32) -> isize {
     let ret: isize;
     unsafe {

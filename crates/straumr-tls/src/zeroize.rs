@@ -2,7 +2,7 @@
 //! [`Zeroizing`] guard.
 //!
 //! This module mirrors the API of the `zeroize` crate (minus its derive macro)
-//! so that users of `purecrypto` need not pull in a second dependency to wipe
+//! so that users of this crate need not pull in a second dependency to wipe
 //! key material. The crate's own secret-holding types are wiped through it.
 //!
 //! # Contract
@@ -428,10 +428,8 @@ mod volatile {
     /// uninitialised (hence `MaybeUninit`, which has no validity invariant to
     /// uphold).
     ///
-    /// Only the `alloc` container impls (`Vec`, `String`, `Box<str>`) wipe
-    /// spare capacity, so without `alloc` this would be dead code and trip
-    /// `-D warnings` on a no-alloc build (`--no-default-features --features
-    /// ec`).
+    /// Used by the container impls (`Vec`, `String`, `Box<str>`) to wipe
+    /// spare capacity.
     #[inline]
     pub(super) fn zero_uninit<T>(slice: &mut [MaybeUninit<T>]) {
         let len = slice
@@ -690,8 +688,8 @@ mod tests {
         assert!(!out.as_str().contains("170"));
     }
 
-    /// A tiny fixed-capacity `fmt::Write` sink so the redaction test also runs
-    /// in `no_std` configurations without `alloc`.
+    /// A tiny fixed-capacity `fmt::Write` sink, so the redaction test checks
+    /// the formatted bytes without allocating.
     mod heapless_string {
         #[derive(Default)]
         pub(super) struct Buf {

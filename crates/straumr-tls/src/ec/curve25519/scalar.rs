@@ -1,9 +1,7 @@
 //! Arithmetic modulo the edwards25519 group order
 //! `L = 2²⁵² + 27742317777372353535851937790883648493`.
 //!
-//! These are the low-level scalar helpers shared by Ed25519 and the public
-//! `Scalar` newtype in [`crate::ec::edwards25519::hazmat`] /
-//! [`crate::ec::ristretto255`]. Every product and hash output is reduced by
+//! These are the low-level scalar helpers of Ed25519. Every product and hash output is reduced by
 //! [`reduce512`], a constant-time Barrett reduction specialised to `L`.
 #![allow(
     clippy::cast_possible_truncation,

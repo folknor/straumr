@@ -2,8 +2,8 @@
 //!
 //! Covers the subset needed for cryptographic key and certificate encoding:
 //! `INTEGER`, `BIT STRING`, `OCTET STRING`, `NULL`, `OBJECT IDENTIFIER`, and
-//! `SEQUENCE`. The [`Reader`] borrows its input and is `no_std`/allocation
-//! free; the encoding helpers require the `alloc` feature.
+//! `SEQUENCE`. The [`Reader`] borrows its input and does not
+//! allocate; the encoding helpers return `Vec`s.
 
 mod oid;
 mod pem;

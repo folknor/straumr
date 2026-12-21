@@ -24,7 +24,7 @@ use gf::sub_words;
 /// Which implementation a keyed AES instance dispatches to. Chosen once at
 /// construction from a cached runtime CPU-feature probe; the software path is
 /// the table-free constant-time fallback used everywhere a hardware AES
-/// extension is absent (including all `no_std` builds).
+/// extension is absent.
 #[derive(Clone, Copy)]
 enum AesBackend {
     Software,

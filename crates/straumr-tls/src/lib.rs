@@ -1,4 +1,7 @@
 //! Pure-Rust TLS 1.2 and 1.3 with X.509 path validation and a sans-IO core.
+// `no_std` with an explicit `extern crate std`: the crate needs std (OS
+// entropy, CPU-feature probes, files, threads) and does not build without
+// it, but every std path is spelled out rather than taken from the prelude.
 #![no_std]
 #![deny(unsafe_code)]
 #![allow(clippy::chunks_exact_to_as_chunks)]

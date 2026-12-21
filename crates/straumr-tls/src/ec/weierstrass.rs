@@ -41,8 +41,7 @@ pub(crate) const MAX_LIMBS: usize = 9;
 /// Implementors give the six SEC 1 parameters; everything else has a
 /// default computed from them at compile time (the Montgomery constants via
 /// [`MontModulus::new`], which is `const`). `L` must cover both `p` and `n`
-/// - one limb more than the field where the order is wider (secp160k1/r1/r2,
-///   secp224k1 - all of which round to the same limb count as the field).
+/// (on every supported curve they have the same limb count).
 pub(crate) trait CurveParams<const L: usize>: 'static + Sync {
     /// The field modulus `p`.
     const P: Uint<L>;
@@ -146,9 +145,8 @@ fn sbb(a: Limb, b: Limb, borrow: Limb) -> (Limb, Limb) {
 #[inline(always)]
 fn mask(bit: Limb) -> Limb {
     // Barrier: the bit is a borrow or carry out of a secret operand, and
-    // without it LLVM lowers the masked select that follows into a
-    // conditional move or branch on that bit (the Valgrind harness flags
-    // both). Measured at a few percent on the field kernels.
+    // without it LLVM may lower the masked select that follows into a
+    // branch on that bit. Measured at a few percent on the field kernels.
     crate::ct::barrier::mask_from_bit(bit)
 }
 
@@ -840,7 +838,7 @@ impl<const L: usize> Engine<L> {
     /// checked as `c·Z == X`. With cofactor 1 (every named curve) Hasse
     /// gives `n > p/2`, so there are at most two candidates; a cofactor-`h`
     /// curve has about `h + 1`. The identity never matches. Public inputs
-    /// only (the ECDSA / SM2 verification equations).
+    /// only (the ECDSA verification equation).
     ///
     /// The candidate scan is capped at [`Self::AFFINE_X_MAX_CANDIDATES`]:
     /// past that (a large-cofactor custom curve, whose `h` is attacker-chosen
@@ -1025,8 +1023,8 @@ pub(crate) trait Curve: Sync {
     fn order(&self) -> BoxedUint;
     /// The field modulus `p`.
     fn field_modulus(&self) -> BoxedUint;
-    /// The curve coefficients `(a, b)`. Used by SM2's `ZA` computation,
-    /// which hashes the 32-byte big-endian `a`/`b`.
+    /// The curve coefficients `(a, b)`. Used to match explicit curve
+    /// parameters against a named curve.
     fn coefficients(&self) -> (BoxedUint, BoxedUint);
     /// The base point's affine coordinates `(gx, gy)`.
     fn generator_affine(&self) -> (BoxedUint, BoxedUint);
@@ -1495,7 +1493,7 @@ mod tests {
 
     /// Point decompression recovers both parities of every small multiple
     /// of `G` and rejects abscissae off the curve, on every curve
-    /// (including the Tonelli-Shanks fields of P-224 and secp224k1).
+    /// (P-256, P-384 and P-521, whose fields are all `p ≡ 3 mod 4`).
     #[test]
     fn decompress_round_trips() {
         for &id in CurveId::ALL {

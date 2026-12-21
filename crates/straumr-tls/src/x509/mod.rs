@@ -74,38 +74,6 @@ pub mod oid {
     pub const SECP384R1: &[u64] = &[1, 3, 132, 0, 34];
     /// `secp521r1` (1.3.132.0.35).
     pub const SECP521R1: &[u64] = &[1, 3, 132, 0, 35];
-    /// `secp256k1` (1.3.132.0.10).
-    pub const SECP256K1: &[u64] = &[1, 3, 132, 0, 10];
-    /// `sm2p256v1` / `id-sm2` (1.2.156.10197.1.301) - the SM2 named curve
-    /// (GB/T 32918, RFC 8998).
-    pub const SM2_P256V1: &[u64] = &[1, 2, 156, 10197, 1, 301];
-    /// `brainpoolP256r1` (1.3.36.3.3.2.8.1.1.7) - RFC 5639 named curve.
-    pub const BRAINPOOL_P256R1: &[u64] = &[1, 3, 36, 3, 3, 2, 8, 1, 1, 7];
-    /// `brainpoolP384r1` (1.3.36.3.3.2.8.1.1.11) - RFC 5639 named curve.
-    pub const BRAINPOOL_P384R1: &[u64] = &[1, 3, 36, 3, 3, 2, 8, 1, 1, 11];
-    /// `brainpoolP512r1` (1.3.36.3.3.2.8.1.1.13) - RFC 5639 named curve.
-    pub const BRAINPOOL_P512R1: &[u64] = &[1, 3, 36, 3, 3, 2, 8, 1, 1, 13];
-    /// `brainpoolP224r1` (1.3.36.3.3.2.8.1.1.5) - RFC 5639 named curve.
-    pub const BRAINPOOL_P224R1: &[u64] = &[1, 3, 36, 3, 3, 2, 8, 1, 1, 5];
-    /// `brainpoolP320r1` (1.3.36.3.3.2.8.1.1.9) - RFC 5639 named curve.
-    pub const BRAINPOOL_P320R1: &[u64] = &[1, 3, 36, 3, 3, 2, 8, 1, 1, 9];
-    /// `secp160k1` (1.3.132.0.9) - SEC 2 named curve.
-    pub const SECP160K1: &[u64] = &[1, 3, 132, 0, 9];
-    /// `secp160r1` (1.3.132.0.8) - SEC 2 named curve.
-    pub const SECP160R1: &[u64] = &[1, 3, 132, 0, 8];
-    /// `secp160r2` (1.3.132.0.30) - SEC 2 named curve.
-    pub const SECP160R2: &[u64] = &[1, 3, 132, 0, 30];
-    /// `secp192k1` (1.3.132.0.31) - SEC 2 named curve.
-    pub const SECP192K1: &[u64] = &[1, 3, 132, 0, 31];
-    /// `prime192v1` / `secp192r1` / NIST P-192 (1.2.840.10045.3.1.1).
-    pub const PRIME192V1: &[u64] = &[1, 2, 840, 10045, 3, 1, 1];
-    /// `secp224k1` (1.3.132.0.32) - SEC 2 named curve.
-    pub const SECP224K1: &[u64] = &[1, 3, 132, 0, 32];
-    /// `secp224r1` / NIST P-224 (1.3.132.0.33).
-    pub const SECP224R1: &[u64] = &[1, 3, 132, 0, 33];
-    /// `SM2-with-SM3` (1.2.156.10197.1.501) - the SM2 signature algorithm
-    /// over SM3 (GB/T 32918.2, RFC 8998).
-    pub const SM2_WITH_SM3: &[u64] = &[1, 2, 156, 10197, 1, 501];
     /// `ecdsa-with-SHA256` (1.2.840.10045.4.3.2).
     pub const ECDSA_WITH_SHA256: &[u64] = &[1, 2, 840, 10045, 4, 3, 2];
     /// `ecdsa-with-SHA384` (1.2.840.10045.4.3.3).
@@ -115,21 +83,31 @@ pub mod oid {
     /// `id-Ed25519` (1.3.101.112) - both the key and signature algorithm
     /// (RFC 8410).
     pub const ID_ED25519: &[u64] = &[1, 3, 101, 112];
-    /// `id-Ed448` (1.3.101.113) - both the key and signature algorithm
-    /// (RFC 8410).
-    pub const ID_ED448: &[u64] = &[1, 3, 101, 113];
     /// `id-X25519` (1.3.101.110) - X25519 key-agreement key (RFC 8410).
     pub const ID_X25519: &[u64] = &[1, 3, 101, 110];
-    /// `id-X448` (1.3.101.111) - X448 key-agreement key (RFC 8410).
-    pub const ID_X448: &[u64] = &[1, 3, 101, 111];
 
-    /// `id-ml-dsa-44` (2.16.840.1.101.3.4.3.17) - NIST FIPS 204 ML-DSA-44.
-    /// Used for both the SPKI key OID and the certificate signatureAlgorithm.
-    pub const ID_ML_DSA_44: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 3, 17];
-    /// `id-ml-dsa-65` (2.16.840.1.101.3.4.3.18) - NIST FIPS 204 ML-DSA-65.
-    pub const ID_ML_DSA_65: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 3, 18];
-    /// `id-ml-dsa-87` (2.16.840.1.101.3.4.3.19) - NIST FIPS 204 ML-DSA-87.
-    pub const ID_ML_DSA_87: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 3, 19];
+    // Algorithms this crate does not implement, named only so tests can
+    // build keys and signatures on them and check they are refused.
+    #[cfg(test)]
+    pub(crate) const SECP256K1: &[u64] = &[1, 3, 132, 0, 10];
+    #[cfg(test)]
+    pub(crate) const SM2_P256V1: &[u64] = &[1, 2, 156, 10197, 1, 301];
+    #[cfg(test)]
+    pub(crate) const SECP224R1: &[u64] = &[1, 3, 132, 0, 33];
+    #[cfg(test)]
+    pub(crate) const BRAINPOOL_P224R1: &[u64] = &[1, 3, 36, 3, 3, 2, 8, 1, 1, 5];
+    #[cfg(test)]
+    pub(crate) const BRAINPOOL_P256R1: &[u64] = &[1, 3, 36, 3, 3, 2, 8, 1, 1, 7];
+    #[cfg(test)]
+    pub(crate) const BRAINPOOL_P320R1: &[u64] = &[1, 3, 36, 3, 3, 2, 8, 1, 1, 9];
+    #[cfg(test)]
+    pub(crate) const BRAINPOOL_P384R1: &[u64] = &[1, 3, 36, 3, 3, 2, 8, 1, 1, 11];
+    #[cfg(test)]
+    pub(crate) const BRAINPOOL_P512R1: &[u64] = &[1, 3, 36, 3, 3, 2, 8, 1, 1, 13];
+    #[cfg(test)]
+    pub(crate) const ID_ED448: &[u64] = &[1, 3, 101, 113];
+    #[cfg(test)]
+    pub(crate) const ID_ML_DSA_65: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 3, 18];
 
     /// `id-at-commonName` (2.5.4.3).
     pub const COMMON_NAME: &[u64] = &[2, 5, 4, 3];

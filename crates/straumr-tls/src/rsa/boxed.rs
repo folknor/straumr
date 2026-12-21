@@ -92,8 +92,8 @@ pub struct BoxedRsaPrivateKey {
     blinding_seed: [u8; 32],
     /// Per-key operation counter, mixed into every blinder so that repeating a
     /// ciphertext does not repeat the blinded computation. `AtomicU32` (not
-    /// `u64`) because 64-bit atomics do not exist on the 32-bit bare-metal
-    /// targets this crate builds for.
+    /// `u64`) because some 32-bit targets (e.g. 32-bit PowerPC and MIPS)
+    /// have no 64-bit atomics.
     blind_counter: AtomicU32,
     /// The cached blinding pair of the two-prime CRT path (see
     /// [`super::blinding`]); empty on construction and on `Clone`.
@@ -3061,6 +3061,16 @@ mod tests {
         assert!(r0.lt(&n) && r1.lt(&n), "blinder must be reduced mod n");
         assert!(!r0.is_zero() && r0 != BoxedUint::from_u64(1));
         assert_ne!(r0, r1);
+    }
+
+    #[test]
+    fn blinding_seed_differs_across_keys() {
+        let a = rsa_test_key_a().to_boxed();
+        let b = crate::test_util::rsa_test_key_b().to_boxed();
+        assert!(
+            a.blinding_seed != b.blinding_seed,
+            "distinct private keys must derive distinct blinding seeds"
+        );
     }
 
     /// The blinder must be fresh per operation: two calls with the same
