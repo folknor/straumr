@@ -11,9 +11,10 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 use ureq::{
-    Error,
+    Agent, Error,
+    unversioned::resolver::DefaultResolver,
     unversioned::transport::{
-        Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, Transport,
+        Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, TcpConnector, Transport,
         TransportAdapter,
         time::{Duration, Instant},
     },
@@ -45,6 +46,19 @@ impl fmt::Debug for TlsConnector {
     }
 }
 impl TlsConnector {
+    /// Builds a ureq agent with the default resolver and TCP followed by TLS.
+    ///
+    /// Set `config` with `proxy(None)` for direct requests. For proxy tunnels
+    /// or custom transports, chain this connector after the appropriate
+    /// transport and construct the agent with `Agent::with_parts`.
+    pub fn agent(self, config: ureq::config::Config) -> Agent {
+        Agent::with_parts(
+            config,
+            ().chain(TcpConnector::default()).chain(self),
+            DefaultResolver::default(),
+        )
+    }
+
     /// Set to false only for legacy peers. Disables tickets and exporters
     /// if the TLS 1.2 handshake completes without EMS.
     pub fn require_extended_master_secret(mut self, required: bool) -> Self {

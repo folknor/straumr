@@ -1,7 +1,3 @@
-// Compile the examples' connector and upgrade helpers in the family tests
-// through path modules so both entry points exercise the same code.
-#[path = "../../straumr-tls/examples/support/ureq.rs"]
-mod connector;
 #[path = "../../straumr-server/examples/support/upgrade.rs"]
 mod upgrade;
 
@@ -27,6 +23,14 @@ use straumr_ws as ws;
 
 const LIMIT: Duration = Duration::from_secs(5);
 static PAYLOAD: &[u8] = &[b'x'; 96 * 1024];
+
+fn ureq_agent(roots: RootCertStore) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build();
+    TlsConnector::with_roots(roots).agent(config)
+}
 
 fn app() -> App {
     let mut app = App::default();
@@ -272,7 +276,7 @@ fn family_blocking_websocket_tls() {
 #[test]
 fn family_ureq_tls() {
     let (address, roots, server) = blocking_origin();
-    let agent = connector::agent(TlsConnector::with_roots(roots));
+    let agent = ureq_agent(roots);
     let mut response = agent.get(url(address)).call().unwrap();
     assert_eq!(response.body_mut().read_to_string().unwrap(), "family");
     server.join().unwrap();
@@ -438,7 +442,7 @@ mod asynchronous {
     async fn family_ureq_to_tokio_server() {
         let (address, roots, server) = origin().await;
         tokio::task::spawn_blocking(move || {
-            let agent = connector::agent(TlsConnector::with_roots(roots));
+            let agent = ureq_agent(roots);
             let mut response = agent.get(url(address)).call().unwrap();
             assert_eq!(response.body_mut().read_to_string().unwrap(), "family");
         })
