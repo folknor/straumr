@@ -68,9 +68,9 @@ pub struct Choice(u8);
 impl DefaultIsZeroes for Choice {}
 
 impl Choice {
-    /// Returns the inner `0`/`1` byte.
+    /// Raw bit for branchless masks and bit packing only.
     #[inline]
-    pub fn unwrap_u8(self) -> u8 {
+    pub(crate) fn unwrap_u8(self) -> u8 {
         self.0
     }
 
@@ -84,8 +84,8 @@ impl Choice {
     /// is computed from secrets - a verification verdict, a
     /// rejection-sampling accept bit. Only branch on released results.
     #[inline(always)]
-    pub(crate) fn declassify(self) -> bool {
-        bool::from(declassify_value(self))
+    pub fn declassify(self) -> bool {
+        declassify_value(self.0) != 0
     }
 }
 
@@ -116,7 +116,7 @@ impl From<Choice> for bool {
     /// that are no longer secret.
     #[inline]
     fn from(choice: Choice) -> Self {
-        choice.0 != 0
+        choice.declassify()
     }
 }
 

@@ -16,10 +16,11 @@ use super::chacha20::ChaCha20;
 use super::poly1305::Poly1305;
 use super::{AeadError, AeadTag, Nonce96, TagMismatch};
 use crate::ct::ConstantTimeEq;
+use crate::zeroize::Zeroizing;
 
 /// Per-message Poly1305 key. In production only the AEAD key derivation
 /// constructs it.
-pub(super) struct OneTimeKey([u8; 32]);
+pub(super) struct OneTimeKey(Zeroizing<[u8; 32]>);
 
 impl OneTimeKey {
     pub(super) fn bytes(&self) -> &[u8; 32] {
@@ -28,13 +29,7 @@ impl OneTimeKey {
 
     #[cfg(test)]
     pub(super) fn from_test_vector(key: &[u8; 32]) -> Self {
-        Self(*key)
-    }
-}
-
-impl Drop for OneTimeKey {
-    fn drop(&mut self) {
-        crate::zeroize::Zeroize::zeroize(&mut self.0);
+        Self(Zeroizing::new(*key))
     }
 }
 
@@ -75,10 +70,9 @@ impl ChaCha20Poly1305 {
     /// version measured ~3% slower on a 1 KiB record, which is why this was
     /// once a plain store plus a `black_box` barrier).
     fn poly_key(&self, nonce: &[u8; 12]) -> OneTimeKey {
-        let mut block0 = self.cipher.block(nonce, 0);
-        let mut otk = [0u8; 32];
+        let block0 = Zeroizing::new(self.cipher.block(nonce, 0));
+        let mut otk = Zeroizing::new([0u8; 32]);
         otk.copy_from_slice(&block0[..32]);
-        crate::zeroize::Zeroize::zeroize(&mut block0);
         OneTimeKey(otk)
     }
 

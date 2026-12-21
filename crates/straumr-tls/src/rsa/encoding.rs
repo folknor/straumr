@@ -9,9 +9,10 @@ use super::{BoxedRsaPublicKey, RsaPrivateKey, RsaPublicKey};
 use crate::bignum::Uint;
 #[cfg(test)]
 use crate::ct::ConstantTimeLess;
+#[cfg(test)]
+use crate::der::Reader;
 use crate::der::{
-    Error, Reader, encode_integer, encode_null, encode_sequence, oid_tlv, parse_oid, pem_decode,
-    pem_encode,
+    Error, encode_integer, encode_null, encode_sequence, oid_tlv, pem_decode, pem_encode,
 };
 use crate::zeroize::Zeroizing;
 
@@ -21,7 +22,7 @@ const PKCS8_LABEL: &str = "PRIVATE KEY";
 
 /// DER OID arcs for `rsaEncryption` (RFC 3279 §2.3.1), from the one OID
 /// table in [`crate::x509::oid`]. Shared with the boxed-key encoder in
-/// [`super::boxed`].
+/// [`super::key`].
 pub(crate) const RSA_ENCRYPTION_OID: &[u64] = crate::x509::oid::RSA_ENCRYPTION;
 
 /// Encodes the `AlgorithmIdentifier` for rsaEncryption with explicit NULL
@@ -197,28 +198,9 @@ impl<const LIMBS: usize> RsaPrivateKey<LIMBS> {
     }
 
     /// Parses an unencrypted PKCS#8 `PrivateKeyInfo` DER structure for an
-    /// RSA private key. Validates `version = 0` (RFC 5958 §2 - the v2
-    /// `version = 1` form is rejected), the algorithm OID is `rsaEncryption`
-    /// with explicit `NULL` parameters, and the inner OCTET STRING decodes
-    /// as a valid PKCS#1 `RSAPrivateKey`.
+    /// two-prime RSA private key, including a matching v2 public key.
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, Error> {
-        let mut reader = Reader::new(der);
-        let mut outer = reader.read_sequence()?;
-        let version = outer.read_integer_bytes()?;
-        if version != [0] {
-            return Err(Error::Malformed);
-        }
-        let mut algid = outer.read_sequence()?;
-        let alg = parse_oid(algid.read_oid()?)?;
-        if alg.as_slice() != RSA_ENCRYPTION_OID {
-            return Err(Error::Malformed);
-        }
-        algid.read_null()?;
-        algid.finish()?;
-        let inner = outer.read_octet_string()?;
-        outer.finish()?;
-        reader.finish()?;
-        Self::from_pkcs1_der(inner)
+        Self::from_boxed(super::BoxedRsaPrivateKey::from_pkcs8_der(der)?)
     }
 
     /// Parses a PKCS#8 PEM document (`-----BEGIN PRIVATE KEY-----`,
@@ -369,7 +351,44 @@ mod tests {
     }
 
     #[test]
-    fn const_generic_pkcs8_rejects_nonzero_version() {
+    fn pkcs8_v2_checks_rsa_public_key_and_envelope() {
+        use crate::der::{encode_context, encode_tlv};
+        let key = rsa_test_key_a();
+        let mut bits = vec![0];
+        bits.extend(key.public_key().to_pkcs1_der());
+        let build = |version, bits: &[u8], tail: &[u8]| {
+            encode_sequence(
+                &[
+                    encode_integer(&[version]),
+                    rsa_encryption_algid(),
+                    encode_octet_string(&key.to_pkcs1_der()),
+                    encode_context(0, &[]),
+                    encode_tlv(0x81, bits),
+                    tail.to_vec(),
+                ]
+                .concat(),
+            )
+        };
+        let check = |der: &[u8], accepted| {
+            assert_eq!(RsaPrivateKey::<32>::from_pkcs8_der(der).is_ok(), accepted);
+            assert_eq!(
+                super::super::BoxedRsaPrivateKey::from_pkcs8_der(der).is_ok(),
+                accepted
+            );
+        };
+        check(&build(1, &bits, &[]), true);
+        check(&build(0, &bits, &[]), false);
+        check(&build(2, &bits, &[]), false);
+        check(&build(1, &bits, &encode_tlv(0x81, &bits)), false);
+        bits[0] = 1;
+        check(&build(1, &bits, &[]), false);
+        bits[0] = 0;
+        *bits.last_mut().unwrap() ^= 2;
+        check(&build(1, &bits, &[]), false);
+    }
+
+    #[test]
+    fn const_generic_pkcs8_rejects_v2_without_public_key() {
         let key = rsa_test_key_a();
         let der = encode_sequence(
             &[

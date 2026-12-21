@@ -7,6 +7,7 @@
 
 mod oid;
 mod pem;
+pub(crate) mod pkcs8;
 mod writer;
 
 pub use oid::{encode_oid_arcs, oid_tlv, parse_oid};
@@ -186,7 +187,11 @@ impl<'a> Reader<'a> {
 
     /// X.690 §11.6 orders SET OF members by complete DER encoding.
     pub(crate) fn read_set_of(&mut self) -> Result<Self, Error> {
-        let bytes = self.read_tlv(tag::SET)?;
+        self.read_tagged_set_of(tag::SET)
+    }
+
+    fn read_tagged_set_of(&mut self, tag: u8) -> Result<Self, Error> {
+        let bytes = self.read_tlv(tag)?;
         let mut elements = Self::new(bytes);
         let mut previous: &[u8] = &[];
         while !elements.is_empty() {
@@ -240,33 +245,7 @@ impl<'a> Reader<'a> {
     /// matters for signature non-malleability and cross-implementation
     /// equality.
     pub fn read_unsigned_integer_bytes(&mut self) -> Result<&'a [u8], Error> {
-        let body = self.read_tlv(tag::INTEGER)?;
-        if body.is_empty() {
-            return Err(Error::Malformed);
-        }
-        // Strict-DER canonical encoding: rejects non-minimal encodings and
-        // negative two's-complement values.
-        match body {
-            [0x00] => Ok(body), // value zero (canonical)
-            [0x00, second, ..] => {
-                // Leading 0x00 only allowed if the next byte's high bit is set
-                // (otherwise the leading 0x00 is unnecessary).
-                if second & 0x80 == 0 {
-                    return Err(Error::Malformed);
-                }
-                Ok(body)
-            }
-            [first, ..] => {
-                // No leading 0x00. The high bit must be clear (i.e., positive
-                // representation); a set high bit would mean a negative value
-                // that should have been prefixed with 0x00.
-                if first & 0x80 != 0 {
-                    return Err(Error::Malformed);
-                }
-                Ok(body)
-            }
-            [] => Err(Error::Malformed), // unreachable: caught by the is_empty check above
-        }
+        unsigned_integer(self.read_tlv(tag::INTEGER)?)
     }
 
     /// Reads an `OCTET STRING`.
@@ -360,6 +339,25 @@ pub(crate) fn unsigned_magnitude(bytes: &[u8]) -> (&[u8], usize) {
             .saturating_add(8 - top.leading_zeros() as usize)
     });
     (magnitude, bits)
+}
+
+/// Validate a nonnegative DER INTEGER body, retaining its sign octet.
+fn unsigned_integer(body: &[u8]) -> Result<&[u8], Error> {
+    match body {
+        [] | [0, 0..=127, ..] | [128..=255, ..] => Err(Error::Malformed),
+        _ => Ok(body),
+    }
+}
+
+/// A malformed INTEGER is an encoding error. A valid value beyond u32
+/// returns None so the caller can report a policy limit separately.
+pub(crate) fn unsigned_u32(body: &[u8]) -> Result<Option<u32>, Error> {
+    let bytes = unsigned_integer(body)?;
+    let bytes = bytes.strip_prefix(&[0]).unwrap_or(bytes);
+    if bytes.len() > 4 {
+        return Ok(None);
+    }
+    Ok(Some(bytes.iter().fold(0, |n, &b| (n << 8) | u32::from(b))))
 }
 
 #[cfg(test)]

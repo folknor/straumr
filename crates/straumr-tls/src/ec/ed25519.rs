@@ -158,109 +158,11 @@ impl Ed25519PrivateKey {
     }
 }
 
-/// Reads the `version` and `privateKeyAlgorithm` fields of an RFC 8410 §7
-/// PKCS#8 `OneAsymmetricKey` for the parameterless algorithm `oid`.
-///
-/// `version` must be 0 (v1) or 1 (v2, RFC 5958); the `AlgorithmIdentifier`
-/// must hold exactly the OID, since RFC 8410 §3 says the parameters MUST be
-/// absent. Returns whether the structure is v2 (only v2 may carry the
-/// `[1] publicKey`, see [`check_pkcs8_public_key`]). Shared by the Ed25519
-/// and X25519 parsers.
-pub(crate) fn read_pkcs8_header(
-    seq: &mut crate::der::Reader<'_>,
-    oid: &[u64],
-) -> Result<bool, crate::der::Error> {
-    use crate::der::{Error, parse_oid};
-    let v2 = match seq.read_integer_bytes()? {
-        [0] => false,
-        [1] => true,
-        _ => return Err(Error::Malformed),
-    };
-    let mut algid = seq.read_sequence()?;
-    if parse_oid(algid.read_oid()?)?.as_slice() != oid {
-        return Err(Error::Malformed);
-    }
-    algid.finish()?;
-    Ok(v2)
-}
-
-/// Checks the OPTIONAL `[1] publicKey` of a PKCS#8 v2 `OneAsymmetricKey`
-/// (RFC 5958 §2) against `expected`, the public key derived from the private
-/// half just read, consuming the field when present.
-///
-/// The field is an IMPLICIT BIT STRING, so OpenSSL emits the primitive tag
-/// `0x81` with the usual unused-bits prefix; the constructed `[1]` spelling
-/// (an EXPLICIT BIT STRING inside) is accepted too. A key whose embedded
-/// public half belongs to a different private key is not a key at all -
-/// whichever half an application reads, the other is wrong - so a mismatch
-/// is rejected at parse time rather than surfacing as unverifiable
-/// signatures or a failed key agreement later. Shared by the Ed25519 and
-/// X25519 parsers.
-///
-/// `v2` is whether the structure declared `version = 1` (v2): the field only
-/// exists in v2, so a v1 (`version = 0`) key carrying one is rejected.
-pub(crate) fn check_pkcs8_public_key(
-    seq: &mut crate::der::Reader<'_>,
-    expected: &[u8],
-    v2: bool,
-) -> Result<(), crate::der::Error> {
-    use crate::der::{Error, Reader, tag};
-    let present = matches!(seq.peek_tag(), Some(t) if t == 0x81 || t == tag::context(1));
-    if present && !v2 {
-        return Err(Error::Malformed);
-    }
-    let bits = match seq.peek_tag() {
-        Some(0x81) => {
-            let content = seq.read_tlv(0x81)?;
-            match content.split_first() {
-                Some((0, rest)) => rest,
-                _ => return Err(Error::Malformed),
-            }
-        }
-        Some(t) if t == tag::context(1) => {
-            let mut inner = Reader::new(seq.read_tlv(t)?);
-            let bits = inner.read_bit_string()?;
-            inner.finish()?;
-            bits
-        }
-        _ => return Ok(()),
-    };
-    if bits != expected {
-        return Err(Error::Malformed);
-    }
-    Ok(())
-}
-
-/// Encodes an RFC 8410 §7 PKCS#8 v1 `OneAsymmetricKey` for the algorithm
-/// `oid` (which takes no parameters) around the raw private key `secret`.
-///
-/// Every intermediate that holds `secret` - the `CurvePrivateKey` OCTET
-/// STRING, the `privateKey` OCTET STRING wrapping it, and the concatenated
-/// body - is wiped on drop, and the body is allocated at its final size so
-/// no growth leaves an unwiped copy behind; only the returned encoding
-/// outlives the call. Shared by the Ed25519 and X25519 encoders.
-pub(crate) fn encode_pkcs8_private_key(oid: &[u64], secret: &[u8]) -> alloc::vec::Vec<u8> {
-    use crate::der::{encode_integer, encode_octet_string, encode_sequence, oid_tlv};
-    use crate::zeroize::Zeroizing;
-    let version = encode_integer(&[0]);
-    let algid = encode_sequence(&oid_tlv(oid));
-    // privateKey is an OCTET STRING wrapping the CurvePrivateKey OCTET STRING.
-    let curve_key = Zeroizing::new(encode_octet_string(secret));
-    let privkey = Zeroizing::new(encode_octet_string(&curve_key));
-    let mut body = Zeroizing::new(alloc::vec::Vec::with_capacity(
-        version.len() + algid.len() + privkey.len(),
-    ));
-    for part in [&version[..], &algid[..], &privkey[..]] {
-        body.extend_from_slice(part);
-    }
-    encode_sequence(&body)
-}
-
 /// PKCS#8 v1 (RFC 8410) private-key serialization.
 impl Ed25519PrivateKey {
     /// Encodes the key as a PKCS#8 `OneAsymmetricKey` DER structure.
     pub fn to_pkcs8_der(&self) -> alloc::vec::Vec<u8> {
-        encode_pkcs8_private_key(ED25519_OID, &self.seed)
+        crate::der::pkcs8::encode_curve_private_key(ED25519_OID, &self.seed)
     }
 
     /// Encodes the key as a PKCS#8 PEM document (`-----BEGIN PRIVATE KEY-----`).
@@ -272,34 +174,14 @@ impl Ed25519PrivateKey {
 
     /// Parses a PKCS#8 `OneAsymmetricKey` DER structure.
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, crate::der::Error> {
-        use crate::der::{Error, Reader, tag};
-        let mut r = Reader::new(der);
-        let mut seq = r.read_sequence()?;
-        let v2 = read_pkcs8_header(&mut seq, ED25519_OID)?;
-        // privateKey OCTET STRING wraps `CurvePrivateKey ::= OCTET STRING`
-        // (RFC 8410 §7) and nothing else.
-        let inner = seq.read_octet_string()?;
-        let mut ir = Reader::new(inner);
-        let seed_bytes = ir.read_octet_string()?;
-        ir.finish()?;
-        if seed_bytes.len() != 32 {
-            return Err(Error::Malformed);
+        let info = crate::der::pkcs8::PrivateKeyInfo::parse(der)?;
+        let key = Self::from_bytes(*info.curve_private_key(ED25519_OID)?);
+        if info
+            .public_key
+            .is_some_and(|bits| bits != key.public_key().to_bytes())
+        {
+            return Err(crate::der::Error::Malformed);
         }
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(seed_bytes);
-        let key = Self::from_seed(seed);
-        // `from_seed` took a copy, which the key wipes on drop; wipe ours.
-        crate::zeroize::Zeroize::zeroize(&mut seed);
-        // RFC 5958 (PKCS#8 v2 / OneAsymmetricKey): an OPTIONAL `[0]` attributes
-        // (IMPLICIT SET, constructed) and an OPTIONAL `[1]` publicKey may
-        // follow the privateKey OCTET STRING. Attributes are skipped; the
-        // publicKey must match the one the seed derives.
-        if seq.peek_tag() == Some(tag::context(0)) {
-            seq.read_any()?;
-        }
-        check_pkcs8_public_key(&mut seq, &key.public_key().to_bytes(), v2)?;
-        seq.finish()?;
-        r.finish()?;
         Ok(key)
     }
 
@@ -410,7 +292,7 @@ impl Ed25519PublicKey {
         let mut s_bytes = [0u8; 32];
         s_bytes.copy_from_slice(&signature.0[32..]);
         let s = ScalarInt::from_le_bytes(&s_bytes);
-        if !bool::from(s.ct_lt(&f.l)) {
+        if !s.ct_lt(&f.l).declassify() {
             return Err(Error::Verification);
         }
 
@@ -424,7 +306,7 @@ impl Ed25519PublicKey {
         // `[8k]A` and turn any `(R, S)` with `[8S]B == [8R]` into a valid
         // signature over every message under such a key.
         let a8 = f.point_double(&f.point_double(&f.point_double(&a_point)));
-        if bool::from(f.point_ct_eq(&a8, &f.identity())) {
+        if f.point_ct_eq(&a8, &f.identity()).declassify() {
             return Err(Error::Verification);
         }
 
@@ -450,7 +332,7 @@ impl Ed25519PublicKey {
         let rhs8 = f.point_double(&f.point_double(&f.point_double(&r_point)));
         // Projective cross-multiply comparison (X₁Z₂ == X₂Z₁, Y₁Z₂ == Y₂Z₁):
         // no field inversions, unlike encoding both sides.
-        if bool::from(f.point_ct_eq(&lhs8, &rhs8)) {
+        if f.point_ct_eq(&lhs8, &rhs8).declassify() {
             Ok(())
         } else {
             Err(Error::Verification)

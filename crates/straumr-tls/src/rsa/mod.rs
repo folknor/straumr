@@ -3,9 +3,12 @@ mod keys;
 #[cfg(test)]
 mod prime;
 
-mod blinding;
-mod boxed;
+mod codec;
 mod digest_info;
+#[cfg(test)]
+pub(crate) mod fixtures;
+mod key;
+mod private_op;
 // Allocation-free: works entirely in caller-supplied buffers.
 mod emsa;
 mod encoding;
@@ -13,9 +16,9 @@ mod pkcs1;
 #[cfg(test)]
 mod pss;
 
-pub use blinding::REFRESH_INTERVAL as BLINDING_REFRESH_INTERVAL;
-pub use boxed::{BoxedRsaPrivateKey, BoxedRsaPublicKey};
+pub use key::{BoxedRsaPrivateKey, BoxedRsaPublicKey};
 pub use keys::{RsaPrivateKey, RsaPublicKey};
+pub use private_op::REFRESH_INTERVAL as BLINDING_REFRESH_INTERVAL;
 
 pub use digest_info::Pkcs1Digest;
 pub use emsa::PssShake;

@@ -102,25 +102,21 @@ fn derive_block<D: Digest>(
     out: &mut [u8],
 ) {
     // U_1 = PRF(password, salt || INT_32_BE(index))
-    let mut u = prf
-        .clone()
-        .chain(salt)
-        .chain(&index.to_be_bytes())
-        .finalize();
+    use crate::zeroize::Zeroizing;
+    let mut u = Zeroizing::digest(
+        prf.clone()
+            .chain(salt)
+            .chain(&index.to_be_bytes())
+            .finalize(),
+    );
 
-    let mut acc = u; // running XOR, starts at U_1
+    let mut acc = u.clone(); // running XOR, starts at U_1
     // U_j = PRF(password, U_{j-1}) for j = 2..=c, XORed into `acc` - on bare
     // compressions over a pre-padded block for SHA-1/SHA-2.
-    prf.iterate_xor(&mut u, &mut acc, iterations - 1);
+    prf.iterate_xor(&mut u.bytes, &mut acc.bytes, iterations - 1);
 
-    let n = out.len().min(acc.as_ref().len());
-    out[..n].copy_from_slice(&acc.as_ref()[..n]);
-
-    // Wipe the PRF chaining value and the block accumulator: both are
-    // password-derived key material (`acc` IS the derived block). `Zeroize`
-    // issues volatile stores, so they are not elided.
-    crate::zeroize::Zeroize::zeroize(u.as_mut());
-    crate::zeroize::Zeroize::zeroize(acc.as_mut());
+    let n = out.len().min(acc.bytes.as_ref().len());
+    out[..n].copy_from_slice(&acc.bytes.as_ref()[..n]);
 }
 
 #[cfg(test)]

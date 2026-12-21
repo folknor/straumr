@@ -49,6 +49,7 @@ use crate::der::{
 use crate::hash::{Sha256, Sha512};
 use crate::kdf::pbkdf2;
 use crate::rng::RngCore;
+use crate::zeroize::Zeroizing;
 
 /// PBKDF2 pseudorandom function and iteration count for the outer envelope.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -267,7 +268,7 @@ pub fn encrypt(
     rng.fill_bytes(&mut salt);
 
     // 2. Derive a 32-byte AES-256 key.
-    let mut key = [0u8; 32];
+    let mut key = Zeroizing::new([0u8; 32]);
     derive_key(password, &salt, &params.kdf, &mut key)?;
 
     // 3. Encrypt.
@@ -276,7 +277,7 @@ pub fn encrypt(
             let mut iv = [0u8; 12];
             rng.fill_bytes(&mut iv);
             let gcm = Gcm::new(Aes256::new(&key));
-            let mut buf = pkcs8_der.to_vec();
+            let mut buf = Zeroizing::new(pkcs8_der.to_vec());
             let tag = gcm.encrypt(Nonce96(iv), &[], &mut buf);
             buf.extend_from_slice(&tag.0);
             (encode_aes256_gcm_algid(&iv), buf)
@@ -285,7 +286,7 @@ pub fn encrypt(
             let mut iv = [0u8; 16];
             rng.fill_bytes(&mut iv);
             let pad_len = 16 - (pkcs8_der.len() % 16);
-            let mut buf = Vec::with_capacity(pkcs8_der.len() + pad_len);
+            let mut buf = Zeroizing::new(Vec::with_capacity(pkcs8_der.len() + pad_len));
             buf.extend_from_slice(pkcs8_der);
             buf.extend(core::iter::repeat_n(pad_len as u8, pad_len));
             Cbc::new(Aes256::new(&key), &iv)
@@ -294,9 +295,7 @@ pub fn encrypt(
             (encode_aes256_cbc_algid(&iv), buf)
         }
     };
-    // The expanded schedules inside the cipher objects above have gone out
-    // of scope; wipe our copy of the derived AES key too.
-    crate::zeroize::Zeroize::zeroize(&mut key[..]);
+    drop(key);
 
     // 4. PBES2-params SEQUENCE.
     let pbes2_params =
@@ -355,9 +354,7 @@ pub fn decrypt_with_limits(
     reader.finish().map_err(|_| Error::BadEncoding)?;
 
     // ---- Cipher: decrypt ----
-    // The 32-byte AES key is derived inside each arm only after the cheap
-    // structural checks, so no early return sits between derivation and
-    // the wipe of our key copy.
+    // Check the envelope before paying for PBKDF2.
     match cipher {
         CipherParams::Aes256Gcm { nonce } => {
             if ciphertext.len() < AeadTag::LEN {
@@ -365,29 +362,31 @@ pub fn decrypt_with_limits(
             }
             let split = ciphertext.len() - AeadTag::LEN;
             let (ct, tag) = ciphertext.split_at(split);
-            let mut buf = ct.to_vec();
+            let mut buf = Zeroizing::new(ct.to_vec());
             let tag = AeadTag(tag.try_into().map_err(|_| Error::Decryption)?);
-            let mut key = [0u8; 32];
+            let mut key = Zeroizing::new([0u8; 32]);
             derive_key(password, &salt, &kdf, &mut key)?;
             let gcm = Gcm::new(Aes256::new(&key));
-            crate::zeroize::Zeroize::zeroize(&mut key[..]);
+            drop(key);
             gcm.try_decrypt(nonce, &[], &mut buf, &tag)
                 .map_err(|_| Error::Decryption)?;
-            Ok(buf)
+            Ok(buf.into_plain())
         }
         CipherParams::Aes256Cbc { iv } => {
             if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
                 return Err(Error::Decryption);
             }
-            let mut buf = ciphertext.to_vec();
-            let mut key = [0u8; 32];
+            let mut buf = Zeroizing::new(ciphertext.to_vec());
+            let mut key = Zeroizing::new([0u8; 32]);
             derive_key(password, &salt, &kdf, &mut key)?;
             let mut cbc = Cbc::new(Aes256::new(&key), &iv);
-            crate::zeroize::Zeroize::zeroize(&mut key[..]);
+            drop(key);
             cbc.decrypt(&mut buf).map_err(|_| Error::Decryption)?;
             // Constant-time PKCS#7 padding validation, then strip the padding.
-            let stripped = strip_pkcs7_padding(buf)?;
-            Ok(stripped)
+            let len = crate::ct::pkcs7_unpad(&buf).ok_or(Error::Decryption)?;
+            crate::zeroize::Zeroize::zeroize(&mut buf[len..]);
+            buf.truncate(len);
+            Ok(buf.into_plain())
         }
     }
 }
@@ -546,38 +545,10 @@ fn iteration_count_to_u32(bytes: &[u8]) -> Result<u32, Error> {
     integer_to_u32_or(bytes, Error::WeakKdfParameters)
 }
 
-/// Shared body of the two converters above; `too_big` is returned for a
-/// non-negative INTEGER that does not fit in `u32`.
 fn integer_to_u32_or(bytes: &[u8], too_big: Error) -> Result<u32, Error> {
-    if bytes.is_empty() {
-        return Err(Error::BadEncoding);
-    }
-    // DER INTEGERs are two's-complement: the sign lives in the high bit of
-    // the FIRST content byte, before any leading 0x00 pad is stripped. A
-    // value like 40_000 is encoded `00 9C 40` - the 0x00 keeps it positive
-    // even though 0x9C has its high bit set.
-    if bytes[0] & 0x80 != 0 {
-        // Negative - reject.
-        return Err(Error::BadEncoding);
-    }
-    // DER minimality: a leading 0x00 is only valid when the next byte would
-    // otherwise flip the sign bit.
-    if bytes.len() > 1 && bytes[0] == 0 && bytes[1] & 0x80 == 0 {
-        return Err(Error::BadEncoding);
-    }
-    let trimmed = if bytes[0] == 0 && bytes.len() > 1 {
-        &bytes[1..]
-    } else {
-        bytes
-    };
-    if trimmed.len() > 4 {
-        return Err(too_big);
-    }
-    let mut acc: u32 = 0;
-    for &b in trimmed {
-        acc = (acc << 8) | b as u32;
-    }
-    Ok(acc)
+    crate::der::unsigned_u32(bytes)
+        .map_err(|_| Error::BadEncoding)?
+        .ok_or(too_big)
 }
 
 /// Derives the 32-byte AES-256 key from the password + salt using the
@@ -633,16 +604,6 @@ fn encode_aes256_gcm_algid(nonce: &[u8; 12]) -> Vec<u8> {
     let params =
         encode_sequence(&[encode_octet_string(nonce), encode_integer(&icvlen_be)].concat());
     encode_sequence(&[oid_tlv(OID_AES256_GCM), params].concat())
-}
-
-fn strip_pkcs7_padding(mut buf: Vec<u8>) -> Result<Vec<u8>, Error> {
-    let Some(len) = crate::ct::pkcs7_unpad(&buf) else {
-        // Wipe the wrong-key or tampered plaintext before freeing it.
-        crate::zeroize::Zeroize::zeroize(&mut buf[..]);
-        return Err(Error::Decryption);
-    };
-    buf.truncate(len);
-    Ok(buf)
 }
 
 #[cfg(test)]

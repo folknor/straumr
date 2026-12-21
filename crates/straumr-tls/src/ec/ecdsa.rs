@@ -1,54 +1,234 @@
-//! ECDSA over NIST P-256, with RFC 6979 deterministic nonces.
-#![allow(
-    clippy::cast_possible_truncation,
-    reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
-)]
+//! Stack arithmetic shared by ECDSA and ECDH. The key boundary supplies a
+//! single backend, including the scalar field, for the entire operation.
 
-use super::p256::Fe;
-use crate::ct::ConstantTimeLess;
+use super::{
+    Error,
+    curves::{P256_ENGINE, P256Params},
+    p256::{Fe, P256},
+    weierstrass::{self, CurveParams, Engine, narrow, widen},
+};
+use crate::bignum::{BoxedUint, Uint};
+use crate::ct::{ConstantTimeEq, ConstantTimeLess};
 use crate::hash::Digest;
 use crate::zeroize::{Zeroize, Zeroizing};
+use alloc::vec::Vec;
 
-/// Selects the bytes containing the leftmost `qlen` bits and returns
-/// the number of low bits to discard from the selected prefix.
-pub(super) fn bits2int_prefix(data: &[u8], qlen: usize) -> (&[u8], usize) {
-    let len = data.len().min(qlen.div_ceil(8));
-    (&data[..len], (len * 8).saturating_sub(qlen))
+/// All supported curves use the same integer width for coordinates and
+/// scalars. Projective points are local to each backend.
+pub(super) trait CurveArith<const L: usize> {
+    type Params: CurveParams<L>;
+    fn codec(&self) -> &Engine<Self::Params, L>;
+    fn inverse(&self, k: &Uint<L>) -> Uint<L>;
+    fn product(&self, a: &Uint<L>, b: &Uint<L>) -> Uint<L>;
+    fn generator_mul(&self, k: &Uint<L>) -> Option<(Uint<L>, Uint<L>)>;
+    fn point_mul(&self, k: &Uint<L>, x: &Uint<L>, y: &Uint<L>) -> Option<(Uint<L>, Uint<L>)>;
+    /// Public verification inputs only.
+    fn double_mul_x_eq_vartime(
+        &self,
+        u: &Uint<L>,
+        v: &Uint<L>,
+        x: &Uint<L>,
+        y: &Uint<L>,
+        r: &Uint<L>,
+    ) -> bool;
+    fn order(&self) -> BoxedUint {
+        widen(&Self::Params::N)
+    }
 }
 
-/// Interprets the leftmost 256 bits as an integer.
-pub(super) fn bits2int(hash: &[u8]) -> Fe {
-    Fe::from_be_bytes(bits2int_prefix(hash, 256).0)
+impl<C: CurveParams<L>, const L: usize> CurveArith<L> for Engine<C, L> {
+    type Params = C;
+    fn codec(&self) -> &Self {
+        self
+    }
+    fn inverse(&self, k: &Uint<L>) -> Uint<L> {
+        self.invert_mod_n(k)
+    }
+    fn product(&self, a: &Uint<L>, b: &Uint<L>) -> Uint<L> {
+        self.mul_mod_n(a, b)
+    }
+    fn generator_mul(&self, k: &Uint<L>) -> Option<(Uint<L>, Uint<L>)> {
+        self.to_affine(&Zeroizing::new(self.mul_generator(k)))
+    }
+    fn point_mul(&self, k: &Uint<L>, x: &Uint<L>, y: &Uint<L>) -> Option<(Uint<L>, Uint<L>)> {
+        self.to_affine(&Zeroizing::new(self.scalar_mul(k, &self.lift_affine(x, y))))
+    }
+    fn double_mul_x_eq_vartime(
+        &self,
+        u: &Uint<L>,
+        v: &Uint<L>,
+        x: &Uint<L>,
+        y: &Uint<L>,
+        r: &Uint<L>,
+    ) -> bool {
+        self.affine_x_eq_mod_n(&self.mul_double_vartime(u, v, &self.lift_affine(x, y)), r)
+    }
 }
 
-/// Returns true iff `1 <= v < n`. The two [`Choice`]s are combined with a
-/// non-short-circuiting `&` so a secret `v` (private-key import) does not
-/// shape the timing of a rejection.
-pub(super) fn in_range(v: &Fe, n: &Fe) -> bool {
-    // Public in every caller: a key-import verdict the caller sees as
-    // `Ok`/`Err`, or an RFC 6979 / FIPS 186-5 A.4.2 rejection-sampling
-    // decision whose only observable is the (public) retry count.
+impl CurveArith<4> for P256 {
+    type Params = P256Params;
+    fn codec(&self) -> &Engine<P256Params, 4> {
+        &P256_ENGINE
+    }
+    fn inverse(&self, k: &Fe) -> Fe {
+        Self::invert_scalar(k)
+    }
+    fn product(&self, a: &Fe, b: &Fe) -> Fe {
+        Self::order_modulus().mul_mod(a, b)
+    }
+    fn generator_mul(&self, k: &Fe) -> Option<(Fe, Fe)> {
+        self.to_affine(&Zeroizing::new(self.mul_generator(k)))
+    }
+    fn point_mul(&self, k: &Fe, x: &Fe, y: &Fe) -> Option<(Fe, Fe)> {
+        self.to_affine(&Zeroizing::new(self.scalar_mul(k, &self.lift_affine(x, y))))
+    }
+    fn double_mul_x_eq_vartime(&self, u: &Fe, v: &Fe, x: &Fe, y: &Fe, r: &Fe) -> bool {
+        self.to_affine(&self.mul_double_vartime(u, v, &self.lift_affine(x, y)))
+            .is_some_and(|(vx, _)| vx.reduce_once(&Self::order()).ct_eq(r).declassify())
+    }
+}
+
+pub(super) fn decode<const L: usize, C: CurveArith<L>>(
+    c: &C,
+    bytes: &[u8],
+) -> Result<(BoxedUint, BoxedUint), Error> {
+    let len = C::Params::P_BITS.div_ceil(8);
+    let engine = c.codec();
+    let (x, y) = match bytes {
+        [tag @ (2 | 3), x @ ..] if x.len() == len => engine
+            .decompress(&Uint::from_be_bytes(x), *tag == 3)
+            .ok_or(Error::InvalidInput)?,
+        [4, xy @ ..] if xy.len() == 2 * len => {
+            let x = Uint::from_be_bytes(&xy[..len]);
+            let y = Uint::from_be_bytes(&xy[len..]);
+            if !engine.is_on_curve(&x, &y) {
+                return Err(Error::InvalidInput);
+            }
+            (x, y)
+        }
+        _ => return Err(Error::Malformed),
+    };
+    Ok((widen(&x), widen(&y)))
+}
+
+// RFC 6979 bits2int. P-521 candidates drop seven low bits.
+fn bits2int<const L: usize>(data: &[u8], bits: usize) -> Uint<L> {
+    let len = data.len().min(bits.div_ceil(8));
+    Uint::from_be_bytes(&data[..len]).shr_bits((8 * len).saturating_sub(bits))
+}
+
+fn in_range<const L: usize>(v: &Uint<L>, n: &Uint<L>) -> bool {
     (!v.is_zero() & v.ct_lt(n)).declassify()
 }
 
-/// RFC 6979 deterministic nonce generation for a 256-bit group of order `n`,
-/// using HMAC-`D`.
-pub(super) fn generate_k<D: Digest>(d: &Fe, z: &Fe, n: &Fe) -> Result<Fe, super::Error> {
-    let mut d_oct = Zeroizing::new([0u8; 32]);
-    let mut h_oct = Zeroizing::new([0u8; 32]);
-    let mut scratch = Zeroizing::new([0u8; 32]);
-    d.write_be_bytes(&mut d_oct[..]);
-    z.write_be_bytes(&mut h_oct[..]);
-    crate::rng::rfc6979::<D, _>(&d_oct[..], &h_oct[..], &mut scratch[..], |bytes| {
-        let mut candidate = bits2int(bytes);
-        if in_range(&candidate, n) {
-            Some(candidate)
-        } else {
-            candidate.zeroize();
-            None
-        }
-    })
-    .map_err(|_| super::Error::InvalidInput)
+const MAX_BYTES: usize = weierstrass::MAX_LIMBS * 8;
+
+// Uint encodes whole limbs. RFC 6979 and SEC1 use just the significant
+// octets of the modulus, e.g. 66 of the 72 bytes on P-521.
+fn octets<const L: usize>(v: &Uint<L>) -> Zeroizing<[u8; MAX_BYTES]> {
+    let mut buf = Zeroizing::new([0; MAX_BYTES]);
+    v.write_be_bytes(&mut buf[MAX_BYTES - 8 * L..]);
+    buf
+}
+
+fn generate_k<D: Digest, const L: usize>(
+    d: &Uint<L>,
+    z: &Uint<L>,
+    n: &Uint<L>,
+    bits: usize,
+) -> Result<Uint<L>, Error> {
+    let start = MAX_BYTES - bits.div_ceil(8);
+    let mut scratch = Zeroizing::new([0; MAX_BYTES]);
+    crate::rng::rfc6979::<D, _>(
+        &octets(d)[start..],
+        &octets(z)[start..],
+        &mut scratch[start..],
+        |bytes| {
+            let candidate = Zeroizing::new(bits2int(bytes, bits));
+            // The accept/retry decision is public.
+            in_range(&candidate, n).then_some(*candidate)
+        },
+    )
+    .map_err(|_| Error::InvalidInput)
+}
+
+fn public_pair<const L: usize>(x: &Uint<L>, y: &Uint<L>) -> (BoxedUint, BoxedUint) {
+    crate::ct::declassify_val(x.as_limbs());
+    crate::ct::declassify_val(y.as_limbs());
+    (widen(x), widen(y))
+}
+
+pub(super) fn public_key<const L: usize, C: CurveArith<L>>(
+    c: &C,
+    d: &BoxedUint,
+) -> (BoxedUint, BoxedUint) {
+    let (x, y) = c
+        .generator_mul(&Zeroizing::new(narrow(d)))
+        .expect("validated nonzero scalar");
+    public_pair(&x, &y)
+}
+
+pub(super) fn ecdh<const L: usize, C: CurveArith<L>>(
+    c: &C,
+    d: &BoxedUint,
+    x: &BoxedUint,
+    y: &BoxedUint,
+) -> Result<Vec<u8>, Error> {
+    let (mut sx, mut sy) = c
+        .point_mul(&Zeroizing::new(narrow(d)), &narrow(x), &narrow(y))
+        .ok_or(Error::InvalidInput)?;
+    let out = octets(&sx);
+    sx.zeroize();
+    sy.zeroize();
+    Ok(out[MAX_BYTES - C::Params::P_BITS.div_ceil(8)..].to_vec())
+}
+
+pub(super) fn sign<D: Digest, const L: usize, C: CurveArith<L>>(
+    c: &C,
+    d: &BoxedUint,
+    hash: &[u8],
+) -> Result<(BoxedUint, BoxedUint), Error> {
+    let n = C::Params::N;
+    let bits = C::Params::N_BITS;
+    let d = Zeroizing::new(narrow(d));
+    let z = bits2int(hash, bits).reduce_once(&n);
+    let k = Zeroizing::new(generate_k::<D, L>(&d, &z, &n, bits)?);
+    let (x, mut y) = c.generator_mul(&k).ok_or(Error::InvalidInput)?;
+    y.zeroize();
+    // On every supported curve p < 2n, so one masked subtraction suffices.
+    let r = x.reduce_once(&n);
+    if r.is_zero().declassify() {
+        return Err(Error::InvalidInput);
+    }
+    let inverse = Zeroizing::new(c.inverse(&k));
+    let rd = Zeroizing::new(c.product(&r, &d));
+    let sum = Zeroizing::new(weierstrass::add_mod(&z, &rd, &n));
+    let s = c.product(&inverse, &sum);
+    if s.is_zero().declassify() {
+        return Err(Error::InvalidInput);
+    }
+    Ok(public_pair(&r, &s))
+}
+
+/// Inputs have been checked at import and are bound to the same curve.
+pub(super) fn verify<const L: usize, C: CurveArith<L>>(
+    c: &C,
+    x: &BoxedUint,
+    y: &BoxedUint,
+    hash: &[u8],
+    r: &BoxedUint,
+    s: &BoxedUint,
+) -> Result<(), Error> {
+    let r = narrow(r);
+    let z = bits2int(hash, C::Params::N_BITS).reduce_once(&C::Params::N);
+    let w = c.inverse(&narrow(s));
+    let u = c.product(&z, &w);
+    let v = c.product(&r, &w);
+    if c.double_mul_x_eq_vartime(&u, &v, &narrow(x), &narrow(y), &r) {
+        Ok(())
+    } else {
+        Err(Error::Verification)
+    }
 }
 
 #[cfg(test)]
@@ -257,7 +437,7 @@ mod tests {
         if !in_range(&r, &n) || !in_range(&s, &n) {
             return false;
         }
-        let z = bits2int(prehash).reduce_once(&n);
+        let z = bits2int(prehash, 256).reduce_once(&n);
         let w = fq.inv_prime(&s);
         let u1 = fq.mul_mod(&z, &w);
         let u2 = fq.mul_mod(&r, &w);

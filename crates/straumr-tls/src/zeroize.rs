@@ -218,6 +218,25 @@ impl Zeroize for Box<str> {
 /// ```
 pub struct Zeroizing<Z: Zeroize>(Z);
 
+/// Digest outputs promise mutable byte access but need not implement
+/// Zeroize. Adapt just that storage to the ordinary wipe-on-drop guard.
+#[derive(Clone)]
+pub(crate) struct DigestBuffer<T> {
+    pub(crate) bytes: T,
+}
+
+impl<T: AsMut<[u8]>> Zeroize for DigestBuffer<T> {
+    fn zeroize(&mut self) {
+        self.bytes.as_mut().zeroize();
+    }
+}
+
+impl<T: AsMut<[u8]>> Zeroizing<DigestBuffer<T>> {
+    pub(crate) fn digest(bytes: T) -> Self {
+        Self::new(DigestBuffer { bytes })
+    }
+}
+
 impl<Z: Zeroize> Zeroizing<Z> {
     /// Wraps `value` so it is wiped on drop.
     #[inline]

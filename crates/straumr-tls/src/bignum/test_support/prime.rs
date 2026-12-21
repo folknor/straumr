@@ -6,6 +6,7 @@
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 
+use crate::bignum::SecretExponent;
 use crate::bignum::{
     BoxedMontModulus, BoxedUint, Limb, mod_small_limbs, mod_u32_with_recip, recip_u32,
     trailing_zeros_step,
@@ -232,7 +233,7 @@ pub(crate) fn miller_rabin_boxed<R: RngCore>(n: &BoxedUint, rng: &mut R, rounds:
     let bits = 64 * modulus.limbs();
     for _ in 0..rounds {
         let a = random_base(&modulus, &n_minus_1, rng);
-        let x = modulus.pow_bits(&a, &d, bits);
+        let x = modulus.pow_bits(&a, SecretExponent(&d), bits);
         let mut pass = x.ct_eq(&one) | x.ct_eq(&n_minus_1);
         let mut x = modulus.to_mont(&x);
         for j in 1..MR_FIXED_SQUARINGS {
@@ -334,7 +335,7 @@ pub(crate) fn is_safe_prime_boxed<R: RngCore>(p: &BoxedUint, rng: &mut R, rounds
     let modulus = BoxedMontModulus::new(p);
     for _ in 0..rounds {
         let a = random_base(&modulus, &p_minus_1, rng);
-        let t = modulus.pow(&a, &q);
+        let t = modulus.pow(&a, SecretExponent(&q));
         if t == p_minus_1 {
             return true; // a has order 2q = p − 1: p is prime.
         }

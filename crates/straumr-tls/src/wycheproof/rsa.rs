@@ -204,7 +204,7 @@ fn pss_verify() {
                 with_digest!(sha, D => {
                     match pk.verify_pss_with_salt_len::<D>(&msg, &sig, slen) {
                         Err(_) => Outcome::Rejected,
-                        Ok(()) if pk.verify_pss_any_salt::<D>(&msg, &sig).is_err() => {
+                        Ok(()) if crate::rsa::fixtures::verify_pss_any_salt::<D, D>(pk, &msg, &sig).is_err() => {
                             Outcome::Wrong("any-salt verify disagrees")
                         }
                         Ok(()) => Outcome::Accepted,
@@ -214,7 +214,7 @@ fn pss_verify() {
                 with_digest!(sha, D => with_mgf_digest!(mgf_sha, M => {
                     match pk.verify_pss_with_salt_len_mgf::<D, M>(&msg, &sig, slen) {
                         Err(_) => Outcome::Rejected,
-                        Ok(()) if pk.verify_pss_any_salt_mgf::<D, M>(&msg, &sig).is_err() => {
+                        Ok(()) if crate::rsa::fixtures::verify_pss_any_salt::<D, M>(pk, &msg, &sig).is_err() => {
                             Outcome::Wrong("any-salt verify disagrees")
                         }
                         Ok(()) => Outcome::Accepted,

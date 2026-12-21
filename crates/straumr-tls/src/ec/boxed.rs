@@ -1,6 +1,5 @@
 //! Runtime multi-curve ECDSA and ECDH ([`BoxedUint`] keys and signatures;
-//! the arithmetic itself runs on the stack, in the crate-private
-//! `weierstrass` module).
+//! arithmetic runs on the stack through the selected curve backend).
 //!
 //! This is what the TLS and X.509 layers use, where the peer's curve is known
 //! only at parse time.
@@ -10,7 +9,8 @@
 )]
 
 use super::Error;
-use super::curves::CurveId;
+use super::curves::{CurveId, with_curve};
+use super::ecdsa::{self, CurveArith};
 
 /// `id-ecPublicKey` (`1.2.840.10045.2.1`) - the PKCS#8 algorithm OID for
 /// elliptic-curve keys, from the one OID table in [`crate::x509::oid`].
@@ -72,18 +72,6 @@ fn in_range(v: &BoxedUint, n: &BoxedUint) -> bool {
     (!v.ct_is_zero() & v.ct_lt(n)).declassify()
 }
 
-/// RFC 6979 `bits2int`: the integer of the leftmost `qlen` bits of `data`.
-/// With `qlen = n.bit_len()`, the result is below `2^qlen <= 2n`.
-pub(super) fn bits2int(data: &[u8], qlen: usize) -> BoxedUint {
-    let (prefix, shift) = super::ecdsa::bits2int_prefix(data, qlen);
-    let value = BoxedUint::from_be_bytes(prefix);
-    if shift == 0 {
-        value
-    } else {
-        value.shr_bits(shift)
-    }
-}
-
 /// A uniformly random scalar in `[1, n-1]` via rejection sampling.
 ///
 /// Drawing `order_len` bytes and reducing mod `n` is biased when the byte
@@ -127,193 +115,8 @@ fn random_scalar<R: RngCore>(
     Err(RngError::RetryLimitExceeded)
 }
 
-/// RFC 6979 deterministic nonce `k` for order `n` (bit length `qlen`), using
-/// HMAC-`D`, with `order_len`-byte octet strings.
-fn generate_k<D: Digest>(
-    d: &BoxedUint,
-    z: &BoxedUint,
-    n: &BoxedUint,
-    order_len: usize,
-    qlen: usize,
-) -> Result<BoxedUint, Error> {
-    let d_oct = Zeroizing::new(d.to_be_bytes(order_len));
-    let h_oct = Zeroizing::new(z.to_be_bytes(order_len));
-    let mut scratch = Zeroizing::new(vec![0; order_len]);
-    crate::rng::rfc6979::<D, _>(&d_oct, &h_oct, &mut scratch, |bytes| {
-        let mut candidate = bits2int(bytes, qlen);
-        if in_range(&candidate, n) {
-            Some(candidate)
-        } else {
-            candidate.zeroize();
-            None
-        }
-    })
-    .map_err(|_| Error::InvalidInput)
-}
-
-/// Stack arithmetic for P-256 behind the runtime curve API.
-/// Inputs are already validated by the caller: key scalars are in
-/// `[1, n-1]`, signature components were range-checked against `n`, and
-/// public-key coordinates are `< p` and on the curve. All of those fit in
-/// four limbs.
-mod fixed {
-    use super::{BoxedUint, Error};
-    use crate::bignum::Uint;
-    use crate::ct::ConstantTimeEq;
-    use crate::ec::ecdsa::{bits2int, generate_k};
-    use crate::ec::p256::P256;
-    use crate::hash::Digest;
-    use crate::zeroize::{Zeroize, Zeroizing};
-    use alloc::vec::Vec;
-
-    type Fe = Uint<4>;
-
-    /// The low four limbs of `v` (see the module note for why nothing above
-    /// them is set). A straight copy, so `v` may be secret.
-    fn to_fe(v: &BoxedUint) -> Fe {
-        let mut limbs = [0u64; 4];
-        for (dst, src) in limbs.iter_mut().zip(v.as_limbs()) {
-            *dst = *src;
-        }
-        let fe = Fe::from_limbs(limbs);
-        limbs.zeroize();
-        fe
-    }
-
-    /// A four-limb `BoxedUint`, the width the generic path produces for a
-    /// 256-bit curve.
-    fn from_fe(v: &Fe) -> BoxedUint {
-        BoxedUint::from_limbs(v.as_limbs().to_vec())
-    }
-
-    /// A public point, declassified as the generic path does (its encoders
-    /// scan the limbs for their width).
-    fn public_point(x: BoxedUint, y: BoxedUint) -> (BoxedUint, BoxedUint) {
-        crate::ct::declassify_val(x.as_limbs());
-        crate::ct::declassify_val(y.as_limbs());
-        (x, y)
-    }
-
-    // --- P-256 ---
-
-    pub(super) fn p256_public_key(d: &BoxedUint) -> (BoxedUint, BoxedUint) {
-        let c = P256::new();
-        let mut k = to_fe(d);
-        let (x, y) = c
-            .to_affine(&c.mul_generator(&k))
-            .expect("d in [1,n-1] so d*G is not the identity");
-        k.zeroize();
-        public_point(from_fe(&x), from_fe(&y))
-    }
-
-    pub(super) fn p256_diffie_hellman(
-        d: &BoxedUint,
-        px: &BoxedUint,
-        py: &BoxedUint,
-    ) -> Result<Vec<u8>, Error> {
-        let c = P256::new();
-        let mut k = to_fe(d);
-        let mut shared = c.scalar_mul(&k, &c.lift_affine(&to_fe(px), &to_fe(py)));
-        k.zeroize();
-        // The shared point is the secret: wipe the projective form and both
-        // affine coordinates (y is as good as x to an attacker), as the
-        // generic engine does.
-        let affine = c.to_affine(&shared);
-        shared.zeroize();
-        let (mut x, mut y) = affine.ok_or(Error::InvalidInput)?;
-        let mut out = [0u8; 32];
-        x.write_be_bytes(&mut out);
-        x.zeroize();
-        y.zeroize();
-        let v = out.to_vec();
-        out.zeroize();
-        Ok(v)
-    }
-
-    /// RFC 6979 with fixed-window generator multiplication and safegcd inversion.
-    pub(super) fn p256_sign<D: Digest>(
-        d: &BoxedUint,
-        prehash: &[u8],
-    ) -> Result<(BoxedUint, BoxedUint), Error> {
-        let c = P256::new();
-        let n = P256::order();
-        let fq = P256::order_modulus();
-        let d = Zeroizing::new(to_fe(d));
-        let z = bits2int(prehash).reduce_once(&n);
-        let mut k = generate_k::<D>(&d, &z, &n)?;
-        let out = match c.to_affine(&c.mul_generator(&k)) {
-            None => Err(Error::InvalidInput),
-            Some((x, _)) => {
-                let r = x.reduce_once(&n);
-                // Public: `r` is published, `r = 0` is a public error.
-                if r.is_zero().declassify() {
-                    Err(Error::InvalidInput)
-                } else {
-                    let mut k_inv = P256::invert_scalar(&k);
-                    let mut z_rd = fq.add_mod(&z, &fq.mul_mod(&r, &d));
-                    let s = fq.mul_mod(&k_inv, &z_rd);
-                    k_inv.zeroize();
-                    z_rd.zeroize();
-                    if s.is_zero().declassify() {
-                        Err(Error::InvalidInput)
-                    } else {
-                        Ok((r, s))
-                    }
-                }
-            }
-        };
-        k.zeroize();
-        let (r, s) = out?;
-        let (r, s) = public_point(from_fe(&r), from_fe(&s));
-        Ok((r, s))
-    }
-
-    /// `u1·G + u2·Q` and its affine form, through the variable-time
-    /// double-scalar multiplication - every input is public (verification).
-    fn p256_double_mul(u1: &Fe, u2: &Fe, qx: &Fe, qy: &Fe) -> Option<(Fe, Fe)> {
-        let c = P256::new();
-        c.to_affine(&c.mul_double_vartime(u1, u2, &c.lift_affine(qx, qy)))
-    }
-
-    /// ECDSA verification; `r, s` already range-checked against `n`.
-    pub(super) fn p256_verify(
-        x: &BoxedUint,
-        y: &BoxedUint,
-        prehash: &[u8],
-        r: &BoxedUint,
-        s: &BoxedUint,
-    ) -> bool {
-        let n = P256::order();
-        let fq = P256::order_modulus();
-        let (r, s) = (to_fe(r), to_fe(s));
-        let z = bits2int(prehash).reduce_once(&n);
-        let w = P256::invert_scalar(&s);
-        let (u1, u2) = (fq.mul_mod(&z, &w), fq.mul_mod(&r, &w));
-        match p256_double_mul(&u1, &u2, &to_fe(x), &to_fe(y)) {
-            Some((vx, _)) => bool::from(vx.reduce_once(&n).ct_eq(&r)),
-            None => false,
-        }
-    }
-}
-
-/// The public key `d·G` for a scalar `d ∈ [1, n-1]` on `curve`.
 fn derive_public_key(curve: CurveId, d: &BoxedUint) -> BoxedEcdsaPublicKey {
-    let (x, y) = match curve {
-        CurveId::P256 => fixed::p256_public_key(d),
-        _ => return derive_public_key_generic(curve, d),
-    };
-    BoxedEcdsaPublicKey { curve, x, y }
-}
-
-/// [`derive_public_key`] on the generic arithmetic.
-fn derive_public_key_generic(curve: CurveId, d: &BoxedUint) -> BoxedEcdsaPublicKey {
-    let c = curve.curve();
-    let (x, y) = c
-        .to_affine(&c.mul_generator(d))
-        .expect("d in [1,n-1] so d*G is not the identity");
-    // The public key is public (its encoders scan it for its width).
-    crate::ct::declassify_val(x.as_limbs());
-    crate::ct::declassify_val(y.as_limbs());
+    let (x, y) = with_curve!(curve, |c| ecdsa::public_key(c, d));
     BoxedEcdsaPublicKey { curve, x, y }
 }
 
@@ -328,29 +131,7 @@ impl BoxedEcdsaPublicKey {
     /// Rejects a bad length/tag, an out-of-range coordinate, an off-curve point,
     /// or an abscissa with no square root. All supported curves have cofactor one.
     pub fn from_sec1(curve: CurveId, bytes: &[u8]) -> Result<Self, Error> {
-        let flen = curve.field_len();
-        let c = curve.curve();
-        let (x, y) = match bytes.first().copied() {
-            Some(tag @ (0x02 | 0x03)) => {
-                if bytes.len() != 1 + flen {
-                    return Err(Error::Malformed);
-                }
-                let x = BoxedUint::from_be_bytes(&bytes[1..]);
-                c.decompress(&x, tag & 1 == 1).ok_or(Error::InvalidInput)?
-            }
-            Some(0x04) => {
-                if bytes.len() != 1 + 2 * flen {
-                    return Err(Error::Malformed);
-                }
-                let x = BoxedUint::from_be_bytes(&bytes[1..1 + flen]);
-                let y = BoxedUint::from_be_bytes(&bytes[1 + flen..]);
-                if !c.in_field(&x) || !c.in_field(&y) || !c.is_on_curve(&x, &y) {
-                    return Err(Error::InvalidInput);
-                }
-                (x, y)
-            }
-            _ => return Err(Error::Malformed),
-        };
+        let (x, y) = with_curve!(curve, |c| ecdsa::decode(c, bytes))?;
         Ok(BoxedEcdsaPublicKey { curve, x, y })
     }
 
@@ -379,47 +160,19 @@ impl BoxedEcdsaPublicKey {
     /// `prehash` to the curve order's bit length. See
     /// [`BoxedEcdsaPrivateKey::sign_prehash`].
     pub fn verify_prehash(&self, prehash: &[u8], sig: &BoxedEcdsaSignature) -> Result<(), Error> {
-        let fast = match self.curve {
-            CurveId::P256 => fixed::p256_verify,
-            _ => return self.verify_prehash_generic(prehash, sig),
-        };
-        if self.curve != sig.curve {
-            return Err(Error::Verification);
-        }
-        if fast(&self.x, &self.y, prehash, &sig.r, &sig.s) {
-            Ok(())
-        } else {
-            Err(Error::Verification)
-        }
+        with_curve!(self.curve, |c| self.verify_with(c, prehash, sig))
     }
 
-    /// [`verify_prehash`](Self::verify_prehash) on the generic arithmetic
-    /// (every curve without a fixed backend, and the tests' oracle).
-    fn verify_prehash_generic(
+    fn verify_with<const L: usize, C: CurveArith<L>>(
         &self,
+        c: &C,
         prehash: &[u8],
         sig: &BoxedEcdsaSignature,
     ) -> Result<(), Error> {
         if self.curve != sig.curve {
             return Err(Error::Verification);
         }
-        let c = self.curve.curve();
-        let n = c.order();
-        let z = bits2int(prehash, n.bit_len()).reduce_once(&n);
-        let w = c.invert_scalar(&sig.s);
-        let u1 = c.mul_mod_n(&z, &w);
-        let u2 = c.mul_mod_n(&sig.r, &w);
-
-        // Every input here (signature, digest, public key) is public, so the
-        // variable-time double-scalar multiplication and the inversion-free
-        // `x mod n == r` test are sound - and used only on this path.
-        let point = c.lift_affine(&self.x, &self.y);
-        let sum = c.mul_double_vartime(&u1, &u2, &point);
-        if c.affine_x_eq_mod_n(&sum, &sig.r) {
-            Ok(())
-        } else {
-            Err(Error::Verification)
-        }
+        ecdsa::verify(c, &self.x, &self.y, prehash, &sig.r, &sig.s)
     }
 }
 
@@ -428,7 +181,7 @@ impl BoxedEcdsaPrivateKey {
     /// in `[1, n-1]`.
     pub fn from_bytes(curve: CurveId, bytes: &[u8]) -> Result<Self, Error> {
         let d = BoxedUint::from_be_bytes(bytes);
-        let n = curve.curve().order();
+        let n = with_curve!(curve, |c| c.order());
         if in_range(&d, &n) {
             Ok(BoxedEcdsaPrivateKey { curve, d })
         } else {
@@ -445,7 +198,7 @@ impl BoxedEcdsaPrivateKey {
         curve: CurveId,
         rng: &mut R,
     ) -> Result<Self, RngError> {
-        let n = curve.curve().order();
+        let n = with_curve!(curve, |c| c.order());
         let d = random_scalar(curve, &n, rng)?;
         Ok(Self { curve, d })
     }
@@ -493,68 +246,12 @@ impl BoxedEcdsaPrivateKey {
     /// at the application layer. Prefer [`sign`](Self::sign) whenever the full
     /// message is available.
     pub fn sign_prehash<D: Digest>(&self, prehash: &[u8]) -> Result<BoxedEcdsaSignature, Error> {
-        let (r, s) = self.sign_prehash_inner::<D>(prehash)?;
+        let (r, s) = with_curve!(self.curve, |c| ecdsa::sign::<D, _, _>(c, &self.d, prehash))?;
         Ok(BoxedEcdsaSignature {
             curve: self.curve,
             r,
             s,
         })
-    }
-
-    fn sign_prehash_inner<D: Digest>(
-        &self,
-        prehash: &[u8],
-    ) -> Result<(BoxedUint, BoxedUint), Error> {
-        if self.curve == CurveId::P256 {
-            return fixed::p256_sign::<D>(&self.d, prehash);
-        }
-        self.sign_prehash_inner_generic::<D>(prehash)
-    }
-
-    /// [`sign_prehash_inner`](Self::sign_prehash_inner) on the generic
-    /// arithmetic.
-    fn sign_prehash_inner_generic<D: Digest>(
-        &self,
-        prehash: &[u8],
-    ) -> Result<(BoxedUint, BoxedUint), Error> {
-        let c = self.curve.curve();
-        let n = c.order();
-        let order_len = self.curve.order_len();
-
-        let z = bits2int(prehash, n.bit_len()).reduce_once(&n);
-        let mut k = generate_k::<D>(&self.d, &z, &n, order_len, n.bit_len())?;
-
-        let affine = c.to_affine(&c.mul_generator(&k));
-        let Some((full_x, _)) = affine else {
-            k.zeroize();
-            return Err(Error::InvalidInput);
-        };
-        // Every supported curve has p < 2n, so one masked subtraction suffices.
-        let r = full_x.reduce_once(&n);
-        // `r` is published in the signature; the degenerate `r = 0` is a
-        // public error return.
-        if r.ct_is_zero().declassify() {
-            k.zeroize();
-            return Err(Error::InvalidInput);
-        }
-        let mut k_inv = c.invert_scalar(&k);
-        let mut z_rd = c.add_mod_n(&z, &c.mul_mod_n(&r, &self.d));
-        let s = c.mul_mod_n(&k_inv, &z_rd);
-        // Wipe the per-signature secrets: `k` alone recovers the long-term
-        // key as `d = (s·k − z)·r⁻¹ mod n`. `BoxedUint::zeroize` uses the
-        // crate's volatile stores.
-        k.zeroize();
-        k_inv.zeroize();
-        z_rd.zeroize();
-        // Likewise `s`: published, or the public `s = 0` error.
-        if s.ct_is_zero().declassify() {
-            return Err(Error::InvalidInput);
-        }
-        // The signature is public from here (its encoders size it by
-        // `bit_len`, which scans the limbs).
-        crate::ct::declassify_val(r.as_limbs());
-        crate::ct::declassify_val(s.as_limbs());
-        Ok((r, s))
     }
 }
 
@@ -564,7 +261,7 @@ impl BoxedEcdsaSignature {
         r: BoxedUint,
         s: BoxedUint,
     ) -> Result<Self, Error> {
-        let n = curve.curve().order();
+        let n = with_curve!(curve, |c| c.order());
         if !in_range(&r, &n) || !in_range(&s, &n) {
             return Err(Error::Verification);
         }
@@ -686,6 +383,10 @@ fn check_embedded_public_key(
     let mut pr = Reader::new(field);
     let bits = pr.read_bit_string().map_err(|_| Error::Malformed)?;
     pr.finish().map_err(|_| Error::Malformed)?;
+    check_public_point(key, bits)
+}
+
+fn check_public_point(key: &BoxedEcdsaPrivateKey, bits: &[u8]) -> Result<(), Error> {
     let embedded = BoxedEcdsaPublicKey::from_sec1(key.curve, bits)?;
     // Compare the canonical uncompressed encodings, so a compressed embedded
     // key matches the derived one.
@@ -808,28 +509,15 @@ impl BoxedEcdsaPrivateKey {
     /// blindly: a `[0]` namedCurve must name the same curve as the PKCS#8
     /// algorithm parameter, and a `[1]` publicKey must be the public key of
     /// the private scalar. Trailing data after either structure is rejected;
-    /// the RFC 5958 `[0]` attributes / `[1]` publicKey of the *outer*
-    /// `OneAsymmetricKey` are still accepted and skipped.
+    /// outer public key, if present, must also match the scalar.
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, Error> {
-        use crate::der::{Reader, parse_oid, tag};
-        let mut r = Reader::new(der);
-        let mut seq = r.read_sequence().map_err(|_| Error::Malformed)?;
-        // version: v1 (0), or v2 (1) for an RFC 5958 `OneAsymmetricKey`,
-        // whose trailing `[1]` publicKey is accepted below.
-        let version = seq.read_integer_bytes().map_err(|_| Error::Malformed)?;
-        if version != [0] && version != [1] {
+        use crate::der::{Reader, tag};
+        let info = crate::der::pkcs8::PrivateKeyInfo::parse(der).map_err(|_| Error::Malformed)?;
+        if info.alg_oid != EC_PUBLIC_KEY_OID {
             return Err(Error::Malformed);
         }
-        let mut algid = seq.read_sequence().map_err(|_| Error::Malformed)?;
-        let alg = parse_oid(algid.read_oid().map_err(|_| Error::Malformed)?)
-            .map_err(|_| Error::Malformed)?;
-        if alg.as_slice() != EC_PUBLIC_KEY_OID {
-            return Err(Error::Malformed);
-        }
-        let curve =
-            CurveId::from_ec_parameters_der(algid.read_element().map_err(|_| Error::Malformed)?)?;
-        algid.finish().map_err(|_| Error::Malformed)?;
-        let inner = seq.read_octet_string().map_err(|_| Error::Malformed)?;
+        let curve = CurveId::from_ec_parameters_der(info.alg_params.ok_or(Error::Malformed)?)?;
+        let inner = info.private_key;
         // inner = SEC1 ECPrivateKey { version, privateKey OCTET STRING,
         //                             [0] parameters OPTIONAL,
         //                             [1] publicKey OPTIONAL }.
@@ -855,17 +543,9 @@ impl BoxedEcdsaPrivateKey {
         check_embedded_public_key(&mut iseq, &key)?;
         iseq.finish().map_err(|_| Error::Malformed)?;
         ir.finish().map_err(|_| Error::Malformed)?;
-        // RFC 5958: OPTIONAL `[0]` attributes (IMPLICIT SET) and `[1]`
-        // publicKey (IMPLICIT BIT STRING, so the primitive tag `0x81`; accept
-        // the constructed spelling too) may follow, as in `Ed25519PrivateKey`.
-        if seq.peek_tag() == Some(tag::context(0)) {
-            seq.read_any().map_err(|_| Error::Malformed)?;
+        if let Some(bits) = info.public_key {
+            check_public_point(&key, bits)?;
         }
-        if matches!(seq.peek_tag(), Some(t) if t == tag::context(1) || t == (0x80 | 1)) {
-            seq.read_any().map_err(|_| Error::Malformed)?;
-        }
-        seq.finish().map_err(|_| Error::Malformed)?;
-        r.finish().map_err(|_| Error::Malformed)?;
         Ok(key)
     }
 
@@ -946,7 +626,7 @@ impl BoxedEcdhPrivateKey {
     /// Returns the entropy source's error on failure.
     /// Returns [`RngError::RetryLimitExceeded`] if all 128 draws are rejected.
     pub fn try_generate<R: RngCore>(curve: CurveId, rng: &mut R) -> Result<Self, RngError> {
-        let n = curve.curve().order();
+        let n = with_curve!(curve, |c| c.order());
         let d = random_scalar(curve, &n, rng)?;
         Ok(Self { curve, d })
     }
@@ -955,7 +635,7 @@ impl BoxedEcdhPrivateKey {
     #[cfg(test)]
     pub fn from_bytes(curve: CurveId, bytes: &[u8]) -> Result<Self, Error> {
         let d = BoxedUint::from_be_bytes(bytes);
-        let n = curve.curve().order();
+        let n = with_curve!(curve, |c| c.order());
         if in_range(&d, &n) {
             Ok(BoxedEcdhPrivateKey { curve, d })
         } else {
@@ -1007,27 +687,14 @@ impl BoxedEcdhPrivateKey {
         if peer.curve != self.curve {
             return Err(Error::InvalidInput);
         }
-        match self.curve {
-            CurveId::P256 => fixed::p256_diffie_hellman(&self.d, &peer.x, &peer.y),
-            _ => self.diffie_hellman_generic(peer),
-        }
-    }
-
-    /// [`diffie_hellman`](Self::diffie_hellman) on the generic arithmetic.
-    fn diffie_hellman_generic(&self, peer: &BoxedEcdsaPublicKey) -> Result<Vec<u8>, Error> {
-        let c = self.curve.curve();
-        let point = c.lift_affine(&peer.x, &peer.y);
-        // The projective shared point is wiped on drop; the affine
-        // coordinates are `BoxedUint`s, which wipe themselves.
-        let shared = Zeroizing::new(c.scalar_mul(&self.d, &point));
-        let (x, _) = c.to_affine(&shared).ok_or(Error::InvalidInput)?;
-        Ok(x.to_be_bytes(self.curve.field_len()))
+        with_curve!(self.curve, |c| ecdsa::ecdh(c, &self.d, &peer.x, &peer.y))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ec::curves::P256_ENGINE;
     use crate::hash::{Sha256, Sha384, Sha512};
     use crate::rng::HmacDrbg;
 
@@ -1437,7 +1104,7 @@ x2dqVh/sT12MnE=\n\
             Err(Error::Verification)
         );
         assert_eq!(
-            pk.verify_prehash_generic(Sha256::digest(b"hello").as_ref(), &other),
+            pk.verify_with(&P256_ENGINE, Sha256::digest(b"hello").as_ref(), &other),
             Err(Error::Verification)
         );
     }
@@ -1458,7 +1125,7 @@ x2dqVh/sT12MnE=\n\
         sk: &BoxedEcdsaPrivateKey,
         h: &[u8],
     ) -> Result<(BoxedUint, BoxedUint), Error> {
-        sk.sign_prehash_inner_generic::<D>(h)
+        ecdsa::sign::<D, _, _>(&P256_ENGINE, &sk.d, h)
     }
 
     /// The P-256 fixed backend behind the runtime-curve API must be
@@ -1470,7 +1137,7 @@ x2dqVh/sT12MnE=\n\
         let one = BoxedUint::from_u64(1);
         {
             let curve = CurveId::P256;
-            let n = curve.curve().order();
+            let n = with_curve!(curve, |c| c.order());
             let mut st = 0x5eed_0000 ^ curve as u64;
             let mut scalars = vec![
                 one.clone(),
@@ -1491,13 +1158,14 @@ x2dqVh/sT12MnE=\n\
             for d in &scalars {
                 let sk = BoxedEcdsaPrivateKey::from_bytes(curve, &d.to_be_bytes(32)).unwrap();
                 let pk = sk.public_key();
-                let pk_generic = derive_public_key_generic(curve, &sk.d);
+                let (x, y) = ecdsa::public_key(&P256_ENGINE, &sk.d);
+                let pk_generic = BoxedEcdsaPublicKey { curve, x, y };
                 assert_eq!(pk.to_sec1(), pk_generic.to_sec1(), "{curve:?} public key");
 
                 let dh = BoxedEcdhPrivateKey::from(sk.clone());
                 assert_eq!(
                     dh.diffie_hellman(&peer).unwrap(),
-                    dh.diffie_hellman_generic(&peer).unwrap(),
+                    ecdsa::ecdh(&P256_ENGINE, &dh.d, &peer.x, &peer.y).unwrap(),
                     "{curve:?} ECDH"
                 );
 
@@ -1550,7 +1218,7 @@ x2dqVh/sT12MnE=\n\
                     for (i, (cand, msg)) in cases.iter().enumerate() {
                         assert_eq!(
                             pk.verify_prehash(msg, cand),
-                            pk.verify_prehash_generic(msg, cand),
+                            ecdsa::verify(&P256_ENGINE, &pk.x, &pk.y, msg, &cand.r, &cand.s),
                             "{curve:?} verify case {i} len {len}"
                         );
                     }
@@ -1561,6 +1229,17 @@ x2dqVh/sT12MnE=\n\
         }
     }
 
+    fn check_reduction<const L: usize, C: CurveArith<L>>(
+        _: &C,
+        v: &BoxedUint,
+        m: &BoxedUint,
+        expected: &BoxedUint,
+    ) {
+        use crate::ec::weierstrass::{narrow, widen};
+        let reduced = narrow::<L>(v).reduce_once(&narrow(m));
+        assert_eq!(&widen(&reduced), expected);
+    }
+
     /// `ct_lt` / `reduce_once` against the bit-serial `lt` / `reduce` they
     /// replace, for every curve's order and field prime, on the edges of the
     /// `[0, 2n)` domain and a random sweep (including operands stored wider
@@ -1569,7 +1248,7 @@ x2dqVh/sT12MnE=\n\
     fn reduce_once_matches_long_division() {
         let mut st = 0xd1ff_u64;
         for &curve in CurveId::ALL {
-            let c = curve.curve();
+            let c = curve.oracle();
             // Both ECDSA x-coordinate reductions rely on this bound.
             let n = c.order();
             assert!(c.field_modulus().lt(&n.add(&n)), "{curve:?}");
@@ -1595,6 +1274,10 @@ x2dqVh/sT12MnE=\n\
                     let r = v.reduce_once(&m);
                     assert_eq!(r, v.reduce(&m), "{curve:?}");
                     assert_eq!(r.limbs(), m.limbs());
+                    // The stack path receives only values fitting its limb width.
+                    if v.bit_len() <= 64 * m.limbs() {
+                        with_curve!(curve, |backend| check_reduction(backend, v, &m, &r));
+                    }
                 }
             }
         }
@@ -1685,6 +1368,22 @@ x2dqVh/sT12MnE=\n\
         v2[5] = 1;
         let parsed = BoxedEcdsaPrivateKey::from_pkcs8_der(&v2).unwrap();
         assert_eq!(parsed.public_key().to_sec1(), public);
+        let with_public = |version, point: &[u8]| {
+            let mut body = p8[3..].to_vec();
+            body[2] = version;
+            body.extend(crate::der::encode_tlv(0x81, &[&[0][..], point].concat()));
+            crate::der::encode_sequence(&body)
+        };
+        let wrong = BoxedEcdsaPrivateKey::from_bytes(CurveId::P256, &[1])
+            .unwrap()
+            .public_key()
+            .to_sec1();
+        assert!(BoxedEcdsaPrivateKey::from_pkcs8_der(&with_public(1, &public)).is_ok());
+        assert!(BoxedEcdsaPrivateKey::from_pkcs8_der(&with_public(0, &public)).is_err());
+        assert_eq!(
+            BoxedEcdsaPrivateKey::from_pkcs8_der(&with_public(1, &wrong)).err(),
+            Some(Error::InvalidInput)
+        );
         for v in [2u8, 0x7f] {
             let mut bad = p8.clone();
             bad[5] = v;
@@ -1711,7 +1410,7 @@ x2dqVh/sT12MnE=\n\
         use crate::der::{encode_integer, encode_sequence};
 
         for &curve in CurveId::ALL {
-            let n = curve.curve().order();
+            let n = with_curve!(curve, |c| c.order());
             let max = n
                 .sub(&BoxedUint::from_be_bytes(&[1]))
                 .to_be_bytes(curve.order_len());

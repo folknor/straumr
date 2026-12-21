@@ -534,7 +534,7 @@ impl P256 {
 
         // u2·Q vanishes for the identity (and its odd multiples could not
         // be normalised); `q` is public, so the branch is sound.
-        let q_identity = bool::from(q.z.is_zero());
+        let q_identity = q.z.is_zero().declassify();
         let q_odd = if q_identity {
             [[0u64; 8]; 8]
         } else {
@@ -648,7 +648,7 @@ impl P256 {
     /// y's agree and the identity when they are opposite. **Variable-time**
     /// callers only (the branches are on the operands).
     fn jac_add_affine(&self, p: &Jacobian, x2: &Fe, y2: &Fe) -> Jacobian {
-        if bool::from(p.z.is_zero()) {
+        if p.z.is_zero().declassify() {
             return Jacobian {
                 x: *x2,
                 y: *y2,
@@ -660,8 +660,8 @@ impl P256 {
         let s2 = self.mul(y2, &self.mul(&p.z, &z1z1));
         let h = self.sub(&u2, &p.x);
         let r = self.sub(&s2, &p.y);
-        if bool::from(h.is_zero()) {
-            if bool::from(r.is_zero()) {
+        if h.is_zero().declassify() {
+            if r.is_zero().declassify() {
                 return self.jac_double(p);
             }
             return Jacobian::IDENTITY;
@@ -739,7 +739,7 @@ impl P256 {
         let x3 = field::mul(&field::square(&x), &x);
         let three_x = field::add(&field::add(&x, &x), &x);
         let rhs = field::add(&field::sub(&x3, &three_x), &self.b);
-        bool::from(lhs.ct_eq(&rhs))
+        lhs.ct_eq(&rhs).declassify()
     }
 }
 
@@ -917,8 +917,8 @@ fn wnaf(k: &Fe, w: u32) -> [i8; 257] {
     let mut k = *k;
     let mut i = 0;
     let full = 1i16 << w;
-    while !bool::from(k.is_zero()) {
-        if bool::from(k.is_odd()) {
+    while !k.is_zero().declassify() {
+        if k.is_odd().declassify() {
             let low = (k.as_limbs()[0] & (full as u64 - 1)) as i16;
             let d = if low > full / 2 { low - full } else { low };
             naf[i] = d as i8;

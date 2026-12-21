@@ -3,8 +3,9 @@
 use super::Error;
 use super::curves::CurveId;
 use super::weierstrass::MAX_LIMBS;
-use crate::bignum::BoxedUint;
 use alloc::vec::Vec;
+
+type Parameter = crate::bignum::Uint<MAX_LIMBS>;
 
 /// `prime-field` (`1.2.840.10045.1.1`), the X9.62 `FieldID` type of a curve
 /// over `F_p`.
@@ -62,8 +63,8 @@ impl CurveId {
         let base = seq.read_octet_string().map_err(mal)?;
         let (gx, gy) = match base {
             [0x04, xy @ ..] if xy.len() == 2 * flen => (
-                BoxedUint::from_be_bytes(&xy[..flen]),
-                BoxedUint::from_be_bytes(&xy[flen..]),
+                Parameter::from_be_bytes(&xy[..flen]),
+                Parameter::from_be_bytes(&xy[flen..]),
             ),
             _ => return Err(Error::Malformed),
         };
@@ -74,33 +75,49 @@ impl CurveId {
             return Err(Error::InvalidInput);
         }
         seq.finish().map_err(mal)?;
-        Self::ALL
+        TABLE
             .iter()
-            .copied()
-            .find(|id| {
-                let c = id.curve();
-                c.field_modulus() == p
-                    && c.coefficients() == (a.clone(), b.clone())
-                    && c.generator_affine() == (gx.clone(), gy.clone())
-                    && c.order() == n
-            })
+            .position(|candidate| *candidate == [p, a, b, gx, gy, n])
+            .map(|i| Self::ALL[i])
             .ok_or(Error::InvalidInput)
     }
 }
+
+// Decode the named constants at compile time, once for each curve.
+const fn parameters(id: CurveId) -> [Parameter; 6] {
+    let c = id.params();
+    [
+        Parameter::from_be_hex_const(c.p),
+        Parameter::from_be_hex_const(c.a),
+        Parameter::from_be_hex_const(c.b),
+        Parameter::from_be_hex_const(c.gx),
+        Parameter::from_be_hex_const(c.gy),
+        Parameter::from_be_hex_const(c.n),
+    ]
+}
+const TABLE: [[Parameter; 6]; CurveId::ALL.len()] = {
+    let mut t = [[Parameter::ZERO; 6]; CurveId::ALL.len()];
+    let mut i = 0;
+    while i < CurveId::ALL.len() {
+        t[i] = parameters(CurveId::ALL[i]);
+        i += 1;
+    }
+    t
+};
 
 const MAX_BITS: usize = 64 * MAX_LIMBS;
 
 /// The integer of the big-endian `bytes`, or [`Error::InvalidInput`] if it
 /// is wider than `max_bits`. Leading zero octets (a DER sign octet, octet
 /// string padding) are dropped by a linear scan and the width is checked
-/// before the `BoxedUint` is built, so neither an oversized value nor an
+/// before the `Parameter` is built, so neither an oversized value nor an
 /// oversized limb vector ever reaches the bignum arithmetic.
-fn bounded_uint(bytes: &[u8], max_bits: usize) -> Result<BoxedUint, Error> {
+fn bounded_uint(bytes: &[u8], max_bits: usize) -> Result<Parameter, Error> {
     let (magnitude, bits) = crate::der::unsigned_magnitude(bytes);
     if bits > max_bits {
         return Err(Error::InvalidInput);
     }
-    Ok(BoxedUint::from_be_bytes(magnitude))
+    Ok(Parameter::from_be_bytes(magnitude))
 }
 
 #[cfg(test)]
@@ -216,7 +233,7 @@ mod tests {
         encode_sequence(&body)
     }
 
-    /// The width check sits in front of the `BoxedUint` constructor, so an
+    /// The width check sits in front of the `Parameter` constructor, so an
     /// oversized INTEGER or OCTET STRING never becomes a bignum at all.
     #[test]
     fn bounded_uint_checks_width_before_construction() {
@@ -236,7 +253,7 @@ mod tests {
         let same = bounded_uint(&padded, MAX_BITS).unwrap();
         assert_eq!(same, max);
         // The padding is dropped, not carried as zero limbs.
-        assert_eq!(same.limbs(), max.limbs());
+        assert_eq!(same.as_limbs().len(), MAX_LIMBS);
         assert_eq!(bounded_uint(&[], 0).unwrap().bit_len(), 0);
         assert_eq!(bounded_uint(&[0, 0], 0).unwrap().bit_len(), 0);
         assert_eq!(bounded_uint(&[1], 0).err(), Some(Error::InvalidInput));

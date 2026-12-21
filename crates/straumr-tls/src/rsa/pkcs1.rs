@@ -26,7 +26,7 @@ impl<const LIMBS: usize> RsaPrivateKey<LIMBS> {
     /// [`Error::MessageTooLong`] if the modulus is too small for the digest.
     pub fn sign_pkcs1v15<D: Pkcs1Digest>(&self, msg: &[u8]) -> Result<Vec<u8>, Error> {
         let mut out = vec![0u8; LIMBS * 8];
-        let salt = super::blinding::ambient_salt();
+        let salt = super::private_op::ambient_salt();
         emsa::sign_pkcs1v15::<D, _>(self, msg, &salt, &mut out)?;
         Ok(out)
     }

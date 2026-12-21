@@ -94,7 +94,7 @@ pub(crate) trait RawPrivate {
     fn modulus_bits(&self) -> usize;
     /// `c^d mod n` computed in place, with the same buffer contract as
     /// [`RawPublic::raw_public_in_place`]. `salt` is this operation's
-    /// blinding salt (see `rsa::blinding`).
+    /// blinding salt (see `rsa::private_op`).
     fn raw_private_in_place(&self, buf: &mut [u8], salt: &[u8; 16]);
 }
 
@@ -146,7 +146,7 @@ pub(crate) fn verify_pkcs1v15<D: Pkcs1Digest, K: RawPublic + PublicModulus>(
     // `expected` has served its turn as the modulus buffer; reuse it for the
     // expected encoding rather than demanding a third buffer from the caller.
     encode_pkcs1v15::<D>(msg, expected)?;
-    if bool::from(em.ct_eq(&*expected)) {
+    if em.ct_eq(&*expected).declassify() {
         Ok(())
     } else {
         Err(Error::Verification)
@@ -355,9 +355,8 @@ fn sign_pss_scheme<S: PssHasher, K: RawPrivate, R: RngCore>(
     emsa_pss_encode::<S, R>(msg, em_bits, salt_len, rng, &mut out[k - em_len..])?;
     // The blinding salt comes from the same source, after the PSS salt, so
     // a seeded source still yields the same signature as before.
-    let mut blind = super::blinding::salt_from(rng).map_err(Error::Entropy)?;
+    let blind = super::private_op::salt_from(rng).map_err(Error::Entropy)?;
     key.raw_private_in_place(out, &blind);
-    crate::zeroize::Zeroize::zeroize(&mut blind);
     Ok(())
 }
 
@@ -619,7 +618,7 @@ fn emsa_pss_verify<S: PssHasher>(
 
     // Both inputs are derived from public values, but the codebase uses
     // constant-time comparison throughout for hygiene.
-    if bool::from(h_prime.as_ref().ct_eq(h)) {
+    if h_prime.as_ref().ct_eq(h).declassify() {
         Ok(())
     } else {
         Err(Error::Verification)

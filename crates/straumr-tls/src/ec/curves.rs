@@ -1,6 +1,8 @@
 //! The set of supported elliptic curves and their parameters.
 
-use super::weierstrass::{Curve, CurveParams, Engine};
+#[cfg(test)]
+use super::weierstrass::Curve;
+use super::weierstrass::{CurveParams, Engine};
 #[cfg(test)]
 use crate::bignum::BoxedUint;
 use crate::bignum::Uint;
@@ -20,14 +22,12 @@ pub enum CurveId {
 /// Big-endian hex parameters for a curve (no whitespace: the string
 /// continuations below strip it).
 pub(super) struct Params {
-    p: &'static str,
-    a: &'static str,
+    pub(super) p: &'static str,
+    pub(super) a: &'static str,
     pub(super) b: &'static str,
     pub(super) gx: &'static str,
     pub(super) gy: &'static str,
     pub(super) n: &'static str,
-    field_len: usize,
-    order_len: usize,
 }
 
 impl CurveId {
@@ -40,8 +40,6 @@ impl CurveId {
                 gx: "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
                 gy: "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
                 n: "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
-                field_len: 32,
-                order_len: 32,
             },
             CurveId::P384 => Params {
                 p: "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe\
@@ -56,8 +54,6 @@ impl CurveId {
                      0a60b1ce1d7e819d7a431d7c90ea0e5f",
                 n: "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf\
                     581a0db248b0a77aecec196accc52973",
-                field_len: 48,
-                order_len: 48,
             },
             CurveId::P521 => Params {
                 p: "01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\
@@ -78,16 +74,13 @@ impl CurveId {
                 n: "01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\
                     fffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e9138\
                     6409",
-                field_len: 66,
-                order_len: 66,
             },
         }
     }
 
-    /// The arithmetic for this curve: its `static` engine (see
-    /// [`weierstrass`](super::weierstrass)), built at compile time, so this
-    /// is free to call.
-    pub(crate) fn curve(self) -> &'static dyn Curve {
+    /// Type-erased oracle for group-law tests only.
+    #[cfg(test)]
+    pub(crate) fn oracle(self) -> &'static dyn Curve {
         match self {
             CurveId::P256 => &P256_ENGINE,
             CurveId::P384 => &P384_ENGINE,
@@ -97,8 +90,8 @@ impl CurveId {
 
     /// The field-element byte length: the width of one SEC1 coordinate and
     /// of the ECDH shared secret.
-    pub fn field_len(self) -> usize {
-        self.params().field_len
+    pub const fn field_len(self) -> usize {
+        self.params().p.len() / 2
     }
 
     /// The scalar (group-order) byte length: the width of a private key, of
@@ -106,8 +99,8 @@ impl CurveId {
     /// octet string. Equal to [`field_len`](Self::field_len) on every
     /// supported curve, but kept apart because the two are different
     /// quantities.
-    pub fn order_len(self) -> usize {
-        self.params().order_len
+    pub const fn order_len(self) -> usize {
+        self.params().n.len() / 2
     }
 
     /// The bit length of the group order - the quantity
@@ -115,11 +108,11 @@ impl CurveId {
     /// floors (OpenSSL's `EC_GROUP_order_bits`). Static rather than computed
     /// so a policy check never builds a curve; a test cross-checks every
     /// value against the real parameters.
-    pub fn order_bits(self) -> u32 {
+    pub const fn order_bits(self) -> u32 {
         match self {
-            CurveId::P256 => 256,
-            CurveId::P384 => 384,
-            CurveId::P521 => 521,
+            Self::P256 => P256Params::N_BITS as u32,
+            Self::P384 => P384Params::N_BITS as u32,
+            Self::P521 => P521Params::N_BITS as u32,
         }
     }
 
@@ -164,7 +157,11 @@ macro_rules! curve_params {
             const N: Uint<$limbs> = Uint::from_be_hex_const($id.params().n);
         }
         $(#[$meta])*
-        static $engine: Engine<$limbs> = Engine::new::<$name>();
+        pub(super) static $engine: Engine<$name, $limbs> = Engine::new();
+        const _: () = {
+            assert!($id.field_len() == $name::P_BITS.div_ceil(8));
+            assert!($id.order_len() == $name::N_BITS.div_ceil(8));
+        };
     };
 }
 
@@ -172,6 +169,29 @@ macro_rules! curve_params {
 curve_params!(P256Params, P256_ENGINE, CurveId::P256, 4);
 curve_params!(P384Params, P384_ENGINE, CurveId::P384, 6);
 curve_params!(P521Params, P521_ENGINE, CurveId::P521, 9);
+
+/// One selection per key operation. The body is monomorphized with the
+/// backend's own point type and limb count.
+macro_rules! with_curve {
+    ($id:expr, |$c:ident| $op:expr) => {{
+        use $crate::ec::curves::{CurveId, P384_ENGINE, P521_ENGINE};
+        match $id {
+            CurveId::P256 => {
+                let $c = &$crate::ec::p256::P256::new();
+                $op
+            }
+            CurveId::P384 => {
+                let $c = &P384_ENGINE;
+                $op
+            }
+            CurveId::P521 => {
+                let $c = &P521_ENGINE;
+                $op
+            }
+        }
+    }};
+}
+pub(super) use with_curve;
 
 /// Decodes a big-endian hex string (ASCII whitespace ignored) into a
 /// [`BoxedUint`].
@@ -185,7 +205,7 @@ mod tests {
     use super::*;
 
     fn check(id: CurveId) {
-        let curve = id.curve();
+        let curve = id.oracle();
         // Generator is on the curve.
         let (gx, gy) = curve.to_affine(&curve.generator()).unwrap();
         assert!(curve.is_on_curve(&gx, &gy), "{id:?} generator off-curve");
@@ -235,7 +255,7 @@ mod tests {
         for &curve in CurveId::ALL {
             assert_eq!(
                 curve.order_bits() as usize,
-                curve.curve().order().bit_len(),
+                curve.oracle().order().bit_len(),
                 "{curve:?}"
             );
         }
@@ -263,7 +283,7 @@ mod tests {
     #[test]
     fn p256_known_multiples() {
         // Cross-check small multiples against the established P-256 values.
-        let curve = CurveId::P256.curve();
+        let curve = CurveId::P256.oracle();
         let two_g = curve
             .to_affine(&curve.mul_generator(&BoxedUint::from_u64(2)))
             .unwrap();

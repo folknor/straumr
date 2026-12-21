@@ -3,16 +3,9 @@
 //! Every supported prime-order curve is a [`CurveParams`] implementor: a
 //! zero-sized marker type whose associated constants are the field modulus,
 //! coefficients, generator and order (plus the Montgomery constants derived
-//! from them at compile time). [`Engine<L>`] is the arithmetic over
-//! `L`-limb [`Uint`] field elements on the stack: its formulas, ladders and
-//! inversions are instantiated once per limb width and read the curve's
-//! parameters as data, while the field multiplication - the hot kernel - is
-//! instantiated per curve with the modulus as immediates and reached
-//! through a function pointer. No point operation allocates. The
-//! object-safe [`Curve`] trait is the `BoxedUint`-at-the-boundary view the
-//! runtime curve layer uses.
-//! [`CurveId::curve`](super::curves::CurveId::curve) hands out the
-//! `&'static dyn Curve` for a curve.
+//! from them at compile time). The curve type fixes the field multiply,
+//! and the limb count fixes every stack buffer used by the group formulas.
+//! Only the differential tests need a type-erased view of a point.
 //!
 //! Point addition uses the Renes-Costello-Batina **complete** formulas
 //! (Algorithms 4 and 6), correct for all inputs including the identity and equal points,
@@ -244,7 +237,7 @@ fn ct_lt<const L: usize>(a: &Uint<L>, b: &Uint<L>) -> Choice {
 /// Every value crossing into the engine is bounded by `p` or `n` (validated
 /// at import, reduced by the scalar arithmetic), so nothing above limb `L`
 /// is ever set; a wider *allocation* with zero high limbs is still exact.
-fn narrow<const L: usize>(v: &BoxedUint) -> Uint<L> {
+pub(super) fn narrow<const L: usize>(v: &BoxedUint) -> Uint<L> {
     let mut limbs = [0 as Limb; L];
     for (dst, src) in limbs.iter_mut().zip(v.as_limbs()) {
         *dst = *src;
@@ -256,6 +249,7 @@ fn narrow<const L: usize>(v: &BoxedUint) -> Uint<L> {
 
 /// [`narrow`] for a **public** value whose width is not guaranteed: `None`
 /// if any limb at or above `L` is set (so the value cannot be `< p`).
+#[cfg(test)]
 fn narrow_checked<const L: usize>(v: &BoxedUint) -> Option<Uint<L>> {
     let limbs = v.as_limbs();
     if limbs.len() > L && limbs[L..].iter().any(|&l| l != 0) {
@@ -266,7 +260,7 @@ fn narrow_checked<const L: usize>(v: &BoxedUint) -> Option<Uint<L>> {
 
 /// `v` as an `L`-limb `BoxedUint` - the width the heap arithmetic produced
 /// for this curve, so byte encoders and widths downstream see no change.
-fn widen<const L: usize>(v: &Uint<L>) -> BoxedUint {
+pub(super) fn widen<const L: usize>(v: &Uint<L>) -> BoxedUint {
     BoxedUint::from_limbs(v.as_limbs().to_vec())
 }
 
@@ -322,30 +316,9 @@ impl<const L: usize> Point<L> {
 /// carry digit).
 const MAX_NAF: usize = 64 * MAX_LIMBS + 1;
 
-/// The field multiplication of curve `C`, with its modulus as immediates:
-/// the one piece of the engine instantiated per curve (reached through the
-/// function pointer in [`Engine`], so every curve of one width shares the
-/// formulas, ladders and inversions). The engine argument is unused here;
-/// it is what lets a runtime-built curve read its modulus from memory
-/// through the same pointer type.
-fn field_mul<C: CurveParams<L>, const L: usize>(
-    _: &Engine<L>,
-    a: &Uint<L>,
-    b: &Uint<L>,
-) -> Uint<L> {
-    mont_mul(a, b, &C::P, C::P_INV)
-}
-
-/// A field multiplication of an [`Engine`].
-type MulFn<const L: usize> = fn(&Engine<L>, &Uint<L>, &Uint<L>) -> Uint<L>;
-
-/// The arithmetic engine of one curve over `L` limbs: its parameters as
-/// plain data (built at compile time from a [`CurveParams`] by
-/// [`Engine::new`]) plus the curve's const-modulus multiply. The methods
-/// are generic over the width only, so the code is shared by every curve
-/// of that width - per-curve monomorphisation of the whole engine cost a
-/// megabyte of text across the seventeen curves.
-pub(crate) struct Engine<const L: usize> {
+/// Static arithmetic for one named curve.
+pub(crate) struct Engine<C, const L: usize> {
+    params: core::marker::PhantomData<C>,
     p: Uint<L>,
     n: Uint<L>,
     /// `−n⁻¹ mod 2⁶⁴`.
@@ -355,8 +328,6 @@ pub(crate) struct Engine<const L: usize> {
     r2_p: Uint<L>,
     one_mont_n: Uint<L>,
     r2_n: Uint<L>,
-    a: Uint<L>,
-    b: Uint<L>,
     gx: Uint<L>,
     gy: Uint<L>,
     a_mont: Uint<L>,
@@ -368,13 +339,11 @@ pub(crate) struct Engine<const L: usize> {
     sqrt_exp: Uint<L>,
     p_bits: usize,
     n_bits: usize,
-    /// [`field_mul`] for this curve.
-    mul: MulFn<L>,
 }
 
-impl<const L: usize> Engine<L> {
+impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
     /// The engine of curve `C`.
-    pub(crate) const fn new<C: CurveParams<L>>() -> Self {
+    pub(crate) const fn new() -> Self {
         // The three TLS prime curves all use a = -3 and p = 3 mod 4.
         // Fail at compile time if new parameters need different formulas.
         assert!(C::P.as_limbs()[0] & 3 == 3);
@@ -392,8 +361,6 @@ impl<const L: usize> Engine<L> {
             r2_p: C::R2_P,
             one_mont_n: C::ONE_MONT_N,
             r2_n: C::R2_N,
-            a: C::A,
-            b: C::B,
             gx: C::GX,
             gy: C::GY,
             a_mont: C::A_MONT,
@@ -405,7 +372,7 @@ impl<const L: usize> Engine<L> {
             sqrt_exp: C::SQRT_EXP,
             p_bits: C::P_BITS,
             n_bits: C::N_BITS,
-            mul: field_mul::<C, L>,
+            params: core::marker::PhantomData,
         }
     }
 
@@ -413,7 +380,7 @@ impl<const L: usize> Engine<L> {
 
     #[inline(always)]
     pub(crate) fn mul(&self, a: &Uint<L>, b: &Uint<L>) -> Uint<L> {
-        (self.mul)(self, a, b)
+        mont_mul(a, b, &C::P, C::P_INV)
     }
 
     #[inline(always)]
@@ -838,26 +805,33 @@ impl<const L: usize> Engine<L> {
     /// curve has `p < 2n`. Check `c·Z == X` for each candidate in the field.
     /// The identity never matches. Public verification inputs only.
     pub(crate) fn affine_x_eq_mod_n(&self, point: &Point<L>, v: &Uint<L>) -> bool {
-        if bool::from(point.z.is_zero()) {
+        if point.z.is_zero().declassify() {
             return false;
         }
-        let check = |c: &Uint<L>| bool::from(self.mul(&self.to_mont(c), &point.z).ct_eq(&point.x));
-        if !bool::from(ct_lt(v, &self.p)) {
+        let check = |c: &Uint<L>| {
+            self.mul(&self.to_mont(c), &point.z)
+                .ct_eq(&point.x)
+                .declassify()
+        };
+        if !ct_lt(v, &self.p).declassify() {
             return false;
         }
         if check(v) {
             return true;
         }
         let (next, carry) = v.adc(&self.n, 0);
-        carry == 0 && bool::from(ct_lt(&next, &self.p)) && check(&next)
+        carry == 0 && ct_lt(&next, &self.p).declassify() && check(&next)
     }
 
     /// Whether affine `(x, y)` (plain residues `< p`) satisfies
     /// `y² = x³ + a·x + b (mod p)`.
     pub(crate) fn is_on_curve(&self, x: &Uint<L>, y: &Uint<L>) -> bool {
+        if !(ct_lt(x, &self.p) & ct_lt(y, &self.p)).declassify() {
+            return false;
+        }
         let (xm, ym) = (self.to_mont(x), self.to_mont(y));
         let lhs = self.mul(&ym, &ym);
-        bool::from(lhs.ct_eq(&self.rhs_mont(&xm)))
+        lhs.ct_eq(&self.rhs_mont(&xm)).declassify()
     }
 
     /// `x³ + a·x + b` in Montgomery form.
@@ -877,6 +851,9 @@ impl<const L: usize> Engine<L> {
     /// The x-coordinate of a public key is not secret, so the variable-time
     /// pieces are fine.
     pub(crate) fn decompress(&self, x: &Uint<L>, y_odd: bool) -> Option<(Uint<L>, Uint<L>)> {
+        if !ct_lt(x, &self.p).declassify() {
+            return None;
+        }
         let xm = self.to_mont(x);
         let rhs = self.rhs_mont(&xm);
         let ym = Self::pow_mont(
@@ -886,21 +863,22 @@ impl<const L: usize> Engine<L> {
             |a, b| self.mul(a, b),
             &self.one_mont,
         );
-        if !bool::from(self.mul(&ym, &ym).ct_eq(&rhs)) {
+        if !self.mul(&ym, &ym).ct_eq(&rhs).declassify() {
             return None;
         }
         let y = self.to_plain(&ym);
-        if bool::from(y.is_odd()) == y_odd {
+        if y.is_odd().declassify() == y_odd {
             return Some((*x, y));
         }
         // The other root; only `y = 0` has no root of the other parity, and
         // it cannot occur on a curve of odd prime order (no 2-torsion).
         let neg = self.p.wrapping_sub(&y);
-        (!bool::from(y.is_zero())).then_some((*x, neg))
+        (!y.is_zero().declassify()).then_some((*x, neg))
     }
+}
 
-    // --- runtime boundary ----------------------------------------------------
-
+#[cfg(test)]
+impl<C: CurveParams<L>, const L: usize> Engine<C, L> {
     /// A (possibly secret) scalar for the constant-time ladder. One
     /// allocated wider than the curve (never produced in-tree: every scalar
     /// is validated `< n` or reduced) is reduced first so its high limbs are
@@ -952,8 +930,8 @@ fn wnaf5<const L: usize>(k: &Uint<L>) -> ([i8; MAX_NAF], usize) {
     let mut naf = [0i8; MAX_NAF];
     let mut k = *k;
     let mut i = 0;
-    while !bool::from(k.is_zero()) {
-        if bool::from(k.is_odd()) {
+    while !k.is_zero().declassify() {
+        if k.is_odd().declassify() {
             let low = (k.as_limbs()[0] & 31) as i8;
             let d = if low > 16 { low - 32 } else { low };
             naf[i] = d;
@@ -970,274 +948,243 @@ fn wnaf5<const L: usize>(k: &Uint<L>) -> ([i8; MAX_NAF], usize) {
     (naf, i)
 }
 
-/// A projective point of any supported curve, as seen across the
-/// `BoxedUint` API boundary: the coordinates (in the curve's Montgomery
-/// form) padded to the widest field. Opaque to callers; only the [`Curve`]
-/// that produced it can interpret it.
-#[derive(Clone)]
-pub(crate) struct AnyPoint {
-    x: [Limb; MAX_LIMBS],
-    y: [Limb; MAX_LIMBS],
-    z: [Limb; MAX_LIMBS],
-}
+#[cfg(test)]
+mod oracle {
+    use super::*;
 
-impl Zeroize for AnyPoint {
-    fn zeroize(&mut self) {
-        self.x.zeroize();
-        self.y.zeroize();
-        self.z.zeroize();
-    }
-}
-
-/// A prime-order short-Weierstrass curve, as the runtime-curve layers see
-/// it: `BoxedUint` in and out, the arithmetic dispatched to the curve's
-/// [`Engine`]. Plain residues everywhere; points are opaque [`AnyPoint`]s.
-pub(crate) trait Curve: Sync {
-    /// The group order `n`.
-    fn order(&self) -> BoxedUint;
-    /// The field modulus `p`.
-    fn field_modulus(&self) -> BoxedUint;
-    /// The curve coefficients `(a, b)`. Used to match explicit curve
-    /// parameters against a named curve.
-    fn coefficients(&self) -> (BoxedUint, BoxedUint);
-    /// The base point's affine coordinates `(gx, gy)`.
-    fn generator_affine(&self) -> (BoxedUint, BoxedUint);
-    /// `a⁻¹ mod n` via Fermat (`a^(n-2)`, `n` prime), constant time in `a`
-    /// (a nonce).
-    fn invert_scalar(&self, a: &BoxedUint) -> BoxedUint;
-    /// `a·b mod n` for `a, b < n`, constant time.
-    fn mul_mod_n(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint;
-    /// `a + b mod n` for `a, b < n`, constant time.
-    fn add_mod_n(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint;
-    /// `a − b mod n` for `a, b < n`, constant time.
-    #[cfg(test)]
-    fn sub_mod_n(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint;
-    /// The identity point.
-    #[cfg(test)]
-    fn identity(&self) -> AnyPoint;
-    /// Lifts an affine point `(x, y)` (plain coordinates `< p`) to
-    /// projective form.
-    fn lift_affine(&self, x: &BoxedUint, y: &BoxedUint) -> AnyPoint;
-    /// The base point `G`.
-    #[cfg(test)]
-    fn generator(&self) -> AnyPoint;
-    /// Converts a point to affine `(x, y)` (plain coordinates), or `None`
-    /// for the identity (a public verdict; see [`Engine::to_affine`]).
-    fn to_affine(&self, point: &AnyPoint) -> Option<(BoxedUint, BoxedUint)>;
-    /// Recovers the affine point with the requested Y parity from a
-    /// compressed x-coordinate, or `None` if `x ≥ p` or not on the curve.
-    /// Public inputs only.
-    fn decompress(&self, x: &BoxedUint, y_odd: bool) -> Option<(BoxedUint, BoxedUint)>;
-    /// Complete projective addition `p + q` (any inputs).
-    #[cfg(test)]
-    fn point_add(&self, p: &AnyPoint, q: &AnyPoint) -> AnyPoint;
-    /// Constant-time `scalar · point`; `scalar` must fit the curve's limb
-    /// width (every scalar `< n` does; a wider allocation is reduced first).
-    fn scalar_mul(&self, scalar: &BoxedUint, point: &AnyPoint) -> AnyPoint;
-    /// Constant-time `scalar · G`.
-    fn mul_generator(&self, scalar: &BoxedUint) -> AnyPoint;
-    /// **VARIABLE-TIME** `u1·G + u2·Q` for public `u1, u2 < n`.
-    fn mul_double_vartime(&self, u1: &BoxedUint, u2: &BoxedUint, q: &AnyPoint) -> AnyPoint;
-    /// **VARIABLE-TIME** `x(point) ≡ v (mod n)` for public inputs, `v < n`.
-    fn affine_x_eq_mod_n(&self, point: &AnyPoint, v: &BoxedUint) -> bool;
-    /// Whether affine `(x, y)` (each `< p`) lies on the curve.
-    fn is_on_curve(&self, x: &BoxedUint, y: &BoxedUint) -> bool;
-    /// Whether `v < p` (`v` public).
-    fn in_field(&self, v: &BoxedUint) -> bool;
-
-    // Test hooks: the pieces the differential tests need that the library
-    // itself does not reach through the trait.
-    /// Complete doubling.
-    #[cfg(test)]
-    fn double(&self, p: &AnyPoint) -> AnyPoint;
-    /// The general RCB addition (the oracle for the specialised formulas).
-    #[cfg(test)]
-    fn add_general(&self, p: &AnyPoint, q: &AnyPoint) -> AnyPoint;
-    /// `(λX : λY : λZ)` for a plain residue `λ`.
-    #[cfg(test)]
-    fn scale(&self, p: &AnyPoint, lambda: &BoxedUint) -> AnyPoint;
-    /// `−p`.
-    #[cfg(test)]
-    fn negate(&self, p: &AnyPoint) -> AnyPoint;
-}
-
-impl<const L: usize> Curve for Engine<L> {
-    fn order(&self) -> BoxedUint {
-        widen(&self.n)
+    /// A projective point of any supported curve, as seen across the
+    /// `BoxedUint` API boundary: the coordinates (in the curve's Montgomery
+    /// form) padded to the widest field. Opaque to callers; only the [`Curve`]
+    /// that produced it can interpret it.
+    #[derive(Clone)]
+    pub(crate) struct AnyPoint {
+        pub(super) x: [Limb; MAX_LIMBS],
+        pub(super) y: [Limb; MAX_LIMBS],
+        pub(super) z: [Limb; MAX_LIMBS],
     }
 
-    fn field_modulus(&self) -> BoxedUint {
-        widen(&self.p)
+    impl Zeroize for AnyPoint {
+        fn zeroize(&mut self) {
+            self.x.zeroize();
+            self.y.zeroize();
+            self.z.zeroize();
+        }
     }
 
-    fn coefficients(&self) -> (BoxedUint, BoxedUint) {
-        (widen(&self.a), widen(&self.b))
+    /// A prime-order short-Weierstrass curve, as the runtime-curve layers see
+    /// it: `BoxedUint` in and out, the arithmetic dispatched to the curve's
+    /// [`Engine`]. Plain residues everywhere; points are opaque [`AnyPoint`]s.
+    pub(crate) trait Curve: Sync {
+        /// The group order `n`.
+        fn order(&self) -> BoxedUint;
+        /// The field modulus `p`.
+        fn field_modulus(&self) -> BoxedUint;
+        /// The base point's affine coordinates `(gx, gy)`.
+        fn generator_affine(&self) -> (BoxedUint, BoxedUint);
+        /// `a⁻¹ mod n` via Fermat (`a^(n-2)`, `n` prime), constant time in `a`
+        /// (a nonce).
+        fn invert_scalar(&self, a: &BoxedUint) -> BoxedUint;
+        /// `a·b mod n` for `a, b < n`, constant time.
+        fn mul_mod_n(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint;
+        /// `a + b mod n` for `a, b < n`, constant time.
+        fn add_mod_n(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint;
+        /// `a − b mod n` for `a, b < n`, constant time.
+        fn sub_mod_n(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint;
+        /// The identity point.
+        fn identity(&self) -> AnyPoint;
+        /// The base point `G`.
+        fn generator(&self) -> AnyPoint;
+        /// Converts a point to affine `(x, y)` (plain coordinates), or `None`
+        /// for the identity (a public verdict; see [`Engine::to_affine`]).
+        fn to_affine(&self, point: &AnyPoint) -> Option<(BoxedUint, BoxedUint)>;
+        /// Recovers the affine point with the requested Y parity from a
+        /// compressed x-coordinate, or `None` if `x ≥ p` or not on the curve.
+        /// Public inputs only.
+        fn decompress(&self, x: &BoxedUint, y_odd: bool) -> Option<(BoxedUint, BoxedUint)>;
+        /// Complete projective addition `p + q` (any inputs).
+        fn point_add(&self, p: &AnyPoint, q: &AnyPoint) -> AnyPoint;
+        /// Constant-time `scalar · point`; `scalar` must fit the curve's limb
+        /// width (every scalar `< n` does; a wider allocation is reduced first).
+        fn scalar_mul(&self, scalar: &BoxedUint, point: &AnyPoint) -> AnyPoint;
+        /// Constant-time `scalar · G`.
+        fn mul_generator(&self, scalar: &BoxedUint) -> AnyPoint;
+        /// **VARIABLE-TIME** `u1·G + u2·Q` for public `u1, u2 < n`.
+        fn mul_double_vartime(&self, u1: &BoxedUint, u2: &BoxedUint, q: &AnyPoint) -> AnyPoint;
+        /// **VARIABLE-TIME** `x(point) ≡ v (mod n)` for public inputs, `v < n`.
+        fn affine_x_eq_mod_n(&self, point: &AnyPoint, v: &BoxedUint) -> bool;
+        /// Whether affine `(x, y)` (each `< p`) lies on the curve.
+        fn is_on_curve(&self, x: &BoxedUint, y: &BoxedUint) -> bool;
+        // Test hooks: the pieces the differential tests need that the library
+        // itself does not reach through the trait.
+        /// Complete doubling.
+        fn double(&self, p: &AnyPoint) -> AnyPoint;
+        /// The general RCB addition (the oracle for the specialised formulas).
+        fn add_general(&self, p: &AnyPoint, q: &AnyPoint) -> AnyPoint;
+        /// `(λX : λY : λZ)` for a plain residue `λ`.
+        fn scale(&self, p: &AnyPoint, lambda: &BoxedUint) -> AnyPoint;
+        /// `−p`.
+        fn negate(&self, p: &AnyPoint) -> AnyPoint;
     }
 
-    fn generator_affine(&self) -> (BoxedUint, BoxedUint) {
-        (widen(&self.gx), widen(&self.gy))
-    }
+    impl<C: CurveParams<L>, const L: usize> Curve for Engine<C, L> {
+        fn order(&self) -> BoxedUint {
+            widen(&self.n)
+        }
 
-    fn invert_scalar(&self, a: &BoxedUint) -> BoxedUint {
-        let mut a = narrow::<L>(a);
-        let mut inv = self.invert_mod_n(&a);
-        let out = widen(&inv);
-        a.zeroize();
-        inv.zeroize();
-        out
-    }
+        fn field_modulus(&self) -> BoxedUint {
+            widen(&self.p)
+        }
 
-    fn mul_mod_n(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
-        let (mut a, mut b) = (narrow::<L>(a), narrow::<L>(b));
-        let mut r = self.mul_mod_n(&a, &b);
-        let out = widen(&r);
-        a.zeroize();
-        b.zeroize();
-        r.zeroize();
-        out
-    }
+        fn generator_affine(&self) -> (BoxedUint, BoxedUint) {
+            (widen(&self.gx), widen(&self.gy))
+        }
 
-    fn add_mod_n(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
-        let (mut a, mut b) = (narrow::<L>(a), narrow::<L>(b));
-        let mut r = add_mod(&a, &b, &self.n);
-        let out = widen(&r);
-        a.zeroize();
-        b.zeroize();
-        r.zeroize();
-        out
-    }
-
-    #[cfg(test)]
-    fn sub_mod_n(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
-        let (mut a, mut b) = (narrow::<L>(a), narrow::<L>(b));
-        let mut r = sub_mod(&a, &b, &self.n);
-        let out = widen(&r);
-        a.zeroize();
-        b.zeroize();
-        r.zeroize();
-        out
-    }
-
-    #[cfg(test)]
-    fn identity(&self) -> AnyPoint {
-        Self::to_any(&Engine::identity(self))
-    }
-
-    fn lift_affine(&self, x: &BoxedUint, y: &BoxedUint) -> AnyPoint {
-        Self::to_any(&Engine::lift_affine(self, &narrow(x), &narrow(y)))
-    }
-
-    #[cfg(test)]
-    fn generator(&self) -> AnyPoint {
-        Self::to_any(&Engine::generator(self))
-    }
-
-    fn to_affine(&self, point: &AnyPoint) -> Option<(BoxedUint, BoxedUint)> {
-        let mut p = Self::from_any(point);
-        let out = Engine::to_affine(self, &p).map(|(mut x, mut y)| {
-            let out = (widen(&x), widen(&y));
-            x.zeroize();
-            y.zeroize();
+        fn invert_scalar(&self, a: &BoxedUint) -> BoxedUint {
+            let mut a = narrow::<L>(a);
+            let mut inv = self.invert_mod_n(&a);
+            let out = widen(&inv);
+            a.zeroize();
+            inv.zeroize();
             out
-        });
-        p.zeroize();
-        out
-    }
-
-    fn decompress(&self, x: &BoxedUint, y_odd: bool) -> Option<(BoxedUint, BoxedUint)> {
-        let x = narrow_checked::<L>(x)?;
-        if !bool::from(ct_lt(&x, &self.p)) {
-            return None;
         }
-        Engine::decompress(self, &x, y_odd).map(|(x, y)| (widen(&x), widen(&y)))
-    }
 
-    #[cfg(test)]
-    fn point_add(&self, p: &AnyPoint, q: &AnyPoint) -> AnyPoint {
-        Self::to_any(&Engine::point_add(
-            self,
-            &Self::from_any(p),
-            &Self::from_any(q),
-        ))
-    }
-
-    fn scalar_mul(&self, scalar: &BoxedUint, point: &AnyPoint) -> AnyPoint {
-        let mut k = self.narrow_scalar(scalar);
-        let mut p = Self::from_any(point);
-        let mut r = Engine::scalar_mul(self, &k, &p);
-        let out = Self::to_any(&r);
-        k.zeroize();
-        p.zeroize();
-        r.zeroize();
-        out
-    }
-
-    fn mul_generator(&self, scalar: &BoxedUint) -> AnyPoint {
-        let mut k = self.narrow_scalar(scalar);
-        let mut r = Engine::mul_generator(self, &k);
-        let out = Self::to_any(&r);
-        k.zeroize();
-        r.zeroize();
-        out
-    }
-
-    fn mul_double_vartime(&self, u1: &BoxedUint, u2: &BoxedUint, q: &AnyPoint) -> AnyPoint {
-        Self::to_any(&Engine::mul_double_vartime(
-            self,
-            &narrow(u1),
-            &narrow(u2),
-            &Self::from_any(q),
-        ))
-    }
-
-    fn affine_x_eq_mod_n(&self, point: &AnyPoint, v: &BoxedUint) -> bool {
-        match narrow_checked::<L>(v) {
-            Some(v) => Engine::affine_x_eq_mod_n(self, &Self::from_any(point), &v),
-            None => false,
+        fn mul_mod_n(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
+            let (mut a, mut b) = (narrow::<L>(a), narrow::<L>(b));
+            let mut r = self.mul_mod_n(&a, &b);
+            let out = widen(&r);
+            a.zeroize();
+            b.zeroize();
+            r.zeroize();
+            out
         }
-    }
 
-    fn is_on_curve(&self, x: &BoxedUint, y: &BoxedUint) -> bool {
-        match (narrow_checked::<L>(x), narrow_checked::<L>(y)) {
-            (Some(x), Some(y)) => Engine::is_on_curve(self, &x, &y),
-            _ => false,
+        fn add_mod_n(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
+            let (mut a, mut b) = (narrow::<L>(a), narrow::<L>(b));
+            let mut r = add_mod(&a, &b, &self.n);
+            let out = widen(&r);
+            a.zeroize();
+            b.zeroize();
+            r.zeroize();
+            out
         }
-    }
 
-    fn in_field(&self, v: &BoxedUint) -> bool {
-        narrow_checked::<L>(v).is_some_and(|v| bool::from(ct_lt(&v, &self.p)))
-    }
+        fn sub_mod_n(&self, a: &BoxedUint, b: &BoxedUint) -> BoxedUint {
+            let (mut a, mut b) = (narrow::<L>(a), narrow::<L>(b));
+            let mut r = sub_mod(&a, &b, &self.n);
+            let out = widen(&r);
+            a.zeroize();
+            b.zeroize();
+            r.zeroize();
+            out
+        }
 
-    #[cfg(test)]
-    fn double(&self, p: &AnyPoint) -> AnyPoint {
-        Self::to_any(&Engine::double(self, &Self::from_any(p)))
-    }
+        fn identity(&self) -> AnyPoint {
+            Self::to_any(&Engine::identity(self))
+        }
 
-    #[cfg(test)]
-    fn add_general(&self, p: &AnyPoint, q: &AnyPoint) -> AnyPoint {
-        Self::to_any(&Engine::add_general(
-            self,
-            &Self::from_any(p),
-            &Self::from_any(q),
-        ))
-    }
+        fn generator(&self) -> AnyPoint {
+            Self::to_any(&Engine::generator(self))
+        }
 
-    #[cfg(test)]
-    fn scale(&self, p: &AnyPoint, lambda: &BoxedUint) -> AnyPoint {
-        let l = self.to_mont(&narrow(lambda));
-        let p = Self::from_any(p);
-        Self::to_any(&Point {
-            x: self.mul(&p.x, &l),
-            y: self.mul(&p.y, &l),
-            z: self.mul(&p.z, &l),
-        })
-    }
+        fn to_affine(&self, point: &AnyPoint) -> Option<(BoxedUint, BoxedUint)> {
+            let mut p = Self::from_any(point);
+            let out = Engine::to_affine(self, &p).map(|(mut x, mut y)| {
+                let out = (widen(&x), widen(&y));
+                x.zeroize();
+                y.zeroize();
+                out
+            });
+            p.zeroize();
+            out
+        }
 
-    #[cfg(test)]
-    fn negate(&self, p: &AnyPoint) -> AnyPoint {
-        Self::to_any(&Engine::negate(self, &Self::from_any(p)))
+        fn decompress(&self, x: &BoxedUint, y_odd: bool) -> Option<(BoxedUint, BoxedUint)> {
+            let x = narrow_checked::<L>(x)?;
+            Engine::decompress(self, &x, y_odd).map(|(x, y)| (widen(&x), widen(&y)))
+        }
+
+        fn point_add(&self, p: &AnyPoint, q: &AnyPoint) -> AnyPoint {
+            Self::to_any(&Engine::point_add(
+                self,
+                &Self::from_any(p),
+                &Self::from_any(q),
+            ))
+        }
+
+        fn scalar_mul(&self, scalar: &BoxedUint, point: &AnyPoint) -> AnyPoint {
+            let mut k = self.narrow_scalar(scalar);
+            let mut p = Self::from_any(point);
+            let mut r = Engine::scalar_mul(self, &k, &p);
+            let out = Self::to_any(&r);
+            k.zeroize();
+            p.zeroize();
+            r.zeroize();
+            out
+        }
+
+        fn mul_generator(&self, scalar: &BoxedUint) -> AnyPoint {
+            let mut k = self.narrow_scalar(scalar);
+            let mut r = Engine::mul_generator(self, &k);
+            let out = Self::to_any(&r);
+            k.zeroize();
+            r.zeroize();
+            out
+        }
+
+        fn mul_double_vartime(&self, u1: &BoxedUint, u2: &BoxedUint, q: &AnyPoint) -> AnyPoint {
+            Self::to_any(&Engine::mul_double_vartime(
+                self,
+                &narrow(u1),
+                &narrow(u2),
+                &Self::from_any(q),
+            ))
+        }
+
+        fn affine_x_eq_mod_n(&self, point: &AnyPoint, v: &BoxedUint) -> bool {
+            match narrow_checked::<L>(v) {
+                Some(v) => Engine::affine_x_eq_mod_n(self, &Self::from_any(point), &v),
+                None => false,
+            }
+        }
+
+        fn is_on_curve(&self, x: &BoxedUint, y: &BoxedUint) -> bool {
+            match (narrow_checked::<L>(x), narrow_checked::<L>(y)) {
+                (Some(x), Some(y)) => Engine::is_on_curve(self, &x, &y),
+                _ => false,
+            }
+        }
+
+        fn double(&self, p: &AnyPoint) -> AnyPoint {
+            Self::to_any(&Engine::double(self, &Self::from_any(p)))
+        }
+
+        fn add_general(&self, p: &AnyPoint, q: &AnyPoint) -> AnyPoint {
+            Self::to_any(&Engine::add_general(
+                self,
+                &Self::from_any(p),
+                &Self::from_any(q),
+            ))
+        }
+
+        fn scale(&self, p: &AnyPoint, lambda: &BoxedUint) -> AnyPoint {
+            let l = self.to_mont(&narrow(lambda));
+            let p = Self::from_any(p);
+            Self::to_any(&Point {
+                x: self.mul(&p.x, &l),
+                y: self.mul(&p.y, &l),
+                z: self.mul(&p.z, &l),
+            })
+        }
+
+        fn negate(&self, p: &AnyPoint) -> AnyPoint {
+            Self::to_any(&Engine::negate(self, &Self::from_any(p)))
+        }
     }
 }
+#[cfg(test)]
+use oracle::AnyPoint;
+#[cfg(test)]
+pub(crate) use oracle::Curve;
 
 #[cfg(test)]
 mod tests {
@@ -1273,7 +1220,7 @@ mod tests {
     /// The masked gather returns exactly `table[digit]`.
     #[test]
     fn ct_lookup_selects_the_entry() {
-        let f = Engine::<6>::new::<crate::ec::curves::P384Params>();
+        let f = Engine::<crate::ec::curves::P384Params, 6>::new();
         let mut st = 0x100c_u64;
         let mut table = [f.identity(); 16];
         let mut acc = f.generator();
@@ -1300,7 +1247,7 @@ mod tests {
         use crate::bignum::BoxedMontModulus;
         let mut st = 0xf1e1_u64;
         for &id in CurveId::ALL {
-            let c = id.curve();
+            let c = id.oracle();
             let n = c.order();
             let fq = BoxedMontModulus::new(&n);
             let one = BoxedUint::from_u64(1);
@@ -1336,7 +1283,7 @@ mod tests {
     fn vartime_double_mul_matches_constant_time() {
         let mut st = 0xd0b1_u64;
         for &id in CurveId::ALL {
-            let c = id.curve();
+            let c = id.oracle();
             let n = c.order();
             let one = BoxedUint::from_u64(1);
             let q = c.scalar_mul(&rand_below(&n, &mut st), &c.generator());
@@ -1372,7 +1319,7 @@ mod tests {
     /// `[k + n]P == [k]P` with `k + n` stored in extra limbs.
     #[test]
     fn wide_scalar_is_reduced() {
-        let c = CurveId::P256.curve();
+        let c = CurveId::P256.oracle();
         let n = c.order();
         let k = BoxedUint::from_u64(12345);
         let mut limbs = k.add(&n).as_limbs().to_vec();
@@ -1436,7 +1383,7 @@ mod tests {
     fn specialised_formulas_match_general_addition() {
         let mut st = 0xadd5_u64;
         for &id in CurveId::ALL {
-            let c = id.curve();
+            let c = id.oracle();
             let g = c.generator();
             let mut pts = vec![c.identity(), g.clone()];
             let mut acc = g.clone();
@@ -1471,7 +1418,7 @@ mod tests {
     #[test]
     fn decompress_round_trips() {
         for &id in CurveId::ALL {
-            let c = id.curve();
+            let c = id.oracle();
             let p = c.field_modulus();
             let mut acc = c.generator();
             for k in 1..6u64 {

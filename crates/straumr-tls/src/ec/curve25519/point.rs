@@ -433,7 +433,7 @@ impl Field {
         let mut yb = *enc;
         yb[31] &= 0x7f;
         let yval = ScalarInt::from_le_bytes(&yb);
-        if !bool::from(yval.ct_lt(&self.p)) {
+        if !yval.ct_lt(&self.p).declassify() {
             return None;
         }
         let y = Fe::from_bytes(&yb);
@@ -447,14 +447,14 @@ impl Field {
         // false exactly when neither v·x² == u nor v·x² == −u, i.e. the point
         // is not on the curve.
         let (was_square, mut x) = self.sqrt_ratio_i(u, v);
-        if !bool::from(was_square) {
+        if !was_square.declassify() {
             return None;
         }
 
-        if bool::from(x.is_zero()) && sign == 1 {
+        if x.is_zero().declassify() && sign == 1 {
             return None;
         }
-        if x.is_negative().unwrap_u8() != sign {
+        if x.is_negative().declassify() != (sign != 0) {
             x = self.neg(x);
         }
 

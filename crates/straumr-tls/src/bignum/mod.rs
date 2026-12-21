@@ -31,3 +31,18 @@ pub(crate) use uint::{mod_small_limbs, mod_u32_with_recip, recip_u32, trailing_z
 // The incremental-sieve window is RSA key generation's alone.
 #[cfg(test)]
 pub(crate) use uint::{SIEVE_MIN_BITS, SIEVE_WINDOW};
+
+/// A borrowed exponent for fixed-window, constant-time exponentiation.
+/// Its storage width and any supplied bit bound must be public.
+///
+/// ```compile_fail,E0308
+/// use straumr_tls::bignum::{MontModulus, SecretExponent, Uint};
+/// let modulus = MontModulus::new(Uint::<1>::from_u64(17));
+/// let exponent = SecretExponent(&Uint::<1>::ONE);
+/// modulus.pow_public(&Uint::ONE, exponent);
+/// ```
+pub struct SecretExponent<'a, T>(pub &'a T);
+
+/// A borrowed exponent whose value may control branches and table indices.
+/// Only use for public inputs, e.g. the RSA public exponent.
+pub struct PublicExponent<'a, T>(pub &'a T);

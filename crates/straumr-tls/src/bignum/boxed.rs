@@ -435,6 +435,7 @@ impl BoxedUint {
     }
 }
 
+#[cfg(test)]
 impl BoxedUint {
     /// Reduces a value below twice the modulus with one masked subtraction.
     /// Returns the result at the modulus's limb width.

@@ -7,6 +7,7 @@
 use super::MontModulus;
 use super::Uint;
 use super::uint::Limb;
+use crate::bignum::{PublicExponent, SecretExponent};
 use crate::ct::{ConditionallySelectable, ConstantTimeEq};
 
 impl<const LIMBS: usize> MontModulus<LIMBS> {
@@ -27,9 +28,13 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
     /// `16 * LIMBS * 8` bytes, so 4 KiB for a 2048-bit modulus and 16 KiB for
     /// an 8192-bit one. That matters on small no-`alloc` targets; the window is
     /// a compile-time constant here so it can be lowered if it ever needs to be.
-    pub fn pow(&self, base: &Uint<LIMBS>, exp: &Uint<LIMBS>) -> Uint<LIMBS> {
+    pub fn pow(
+        &self,
+        base: &Uint<LIMBS>,
+        SecretExponent(exp): SecretExponent<'_, Uint<LIMBS>>,
+    ) -> Uint<LIMBS> {
         // The storage width is public; the exponent's own bit length is not.
-        self.pow_bits(base, exp, LIMBS * 64)
+        self.pow_bits(base, SecretExponent(exp), LIMBS * 64)
     }
 
     /// Computes `base^exp mod N` in constant time for a secret `exp` known
@@ -44,7 +49,12 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
     /// scan (one opaque mask per entry, via `Uint::conditional_select`) and
     /// an unconditional multiply per window. The accumulator starts at the
     /// top window's entry, saving the squarings of 1.
-    pub fn pow_bits(&self, base: &Uint<LIMBS>, exp: &Uint<LIMBS>, bits: usize) -> Uint<LIMBS> {
+    pub fn pow_bits(
+        &self,
+        base: &Uint<LIMBS>,
+        SecretExponent(exp): SecretExponent<'_, Uint<LIMBS>>,
+        bits: usize,
+    ) -> Uint<LIMBS> {
         /// Window width in bits. Must divide 64 so windows never straddle limbs.
         const W: usize = 4;
         const TABLE: usize = 1 << W;
@@ -107,11 +117,11 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
     pub fn pow2(
         &self,
         a: &Uint<LIMBS>,
-        x: &Uint<LIMBS>,
+        SecretExponent(x): SecretExponent<'_, Uint<LIMBS>>,
         b: &Uint<LIMBS>,
-        y: &Uint<LIMBS>,
+        SecretExponent(y): SecretExponent<'_, Uint<LIMBS>>,
     ) -> Uint<LIMBS> {
-        self.pow2_bits(a, x, b, y, LIMBS * 64)
+        self.pow2_bits(a, SecretExponent(x), b, SecretExponent(y), LIMBS * 64)
     }
 
     /// [`pow2`](Self::pow2) for secret `x, y` below `2^bits`, `bits` a
@@ -124,9 +134,9 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
     pub fn pow2_bits(
         &self,
         a: &Uint<LIMBS>,
-        x: &Uint<LIMBS>,
+        SecretExponent(x): SecretExponent<'_, Uint<LIMBS>>,
         b: &Uint<LIMBS>,
-        y: &Uint<LIMBS>,
+        SecretExponent(y): SecretExponent<'_, Uint<LIMBS>>,
         bits: usize,
     ) -> Uint<LIMBS> {
         let one_m = self.to_mont(&Uint::ONE);
@@ -220,7 +230,11 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
     /// of operations is a function of `exp` alone, so a secret `base` is still
     /// protected. For the common RSA `e = 65537` this is 16 squarings and one
     /// multiply instead of `pow`'s ~2048 squarings.
-    pub fn pow_public(&self, base: &Uint<LIMBS>, exp: &Uint<LIMBS>) -> Uint<LIMBS> {
+    pub fn pow_public(
+        &self,
+        base: &Uint<LIMBS>,
+        PublicExponent(exp): PublicExponent<'_, Uint<LIMBS>>,
+    ) -> Uint<LIMBS> {
         let bits = exp.bit_len();
         // base^0 = 1.
         if bits == 0 {
@@ -249,7 +263,7 @@ impl<const LIMBS: usize> MontModulus<LIMBS> {
     /// constant-time inversion (binary GCD) is a separate routine.
     pub fn inv_prime(&self, a: &Uint<LIMBS>) -> Uint<LIMBS> {
         let exp = self.modulus().wrapping_sub(&Uint::from_u64(2));
-        self.pow(a, &exp)
+        self.pow(a, SecretExponent(&exp))
     }
 }
 
@@ -282,7 +296,10 @@ mod tests {
             for &base in &bases {
                 for &e in &exps {
                     let got = m
-                        .pow(&Uint::<2>::from_u64(base % n), &Uint::<2>::from_u64(e))
+                        .pow(
+                            &Uint::<2>::from_u64(base % n),
+                            SecretExponent(&Uint::<2>::from_u64(e)),
+                        )
                         .as_limbs()[0];
                     assert_eq!(got, modexp_u64(base % n, e, n), "{base}^{e} mod {n}");
                 }
@@ -303,7 +320,11 @@ mod tests {
                 let b = Uint::<2>::from_u64(base % n);
                 for &e in &exps {
                     let e = Uint::<2>::from_u64(e);
-                    assert_eq!(m.pow_public(&b, &e), m.pow(&b, &e), "{base}^{e:?} mod {n}");
+                    assert_eq!(
+                        m.pow_public(&b, PublicExponent(&e)),
+                        m.pow(&b, SecretExponent(&e)),
+                        "{base}^{e:?} mod {n}"
+                    );
                 }
             }
         }
@@ -353,11 +374,20 @@ mod tests {
             for (i, a) in bases.iter().enumerate() {
                 for (j, x) in exps.iter().enumerate() {
                     // pow_public (skip-zero binary) against the CT window.
-                    assert_eq!(m.pow_public(a, x), m.pow(a, x), "L={L}");
+                    assert_eq!(
+                        m.pow_public(a, PublicExponent(x)),
+                        m.pow(a, SecretExponent(x)),
+                        "L={L}"
+                    );
                     let b = &bases[(i + j + 1) % 4];
                     let y = &exps[(i * 3 + j + 2) % exps.len()];
-                    let want = m.mul_mod(&m.pow(a, x), &m.pow(b, y));
-                    assert_eq!(m.pow2(a, x, b, y), want, "L={L}");
+                    let want =
+                        m.mul_mod(&m.pow(a, SecretExponent(x)), &m.pow(b, SecretExponent(y)));
+                    assert_eq!(
+                        m.pow2(a, SecretExponent(x), b, SecretExponent(y)),
+                        want,
+                        "L={L}"
+                    );
                 }
             }
         }
@@ -391,9 +421,17 @@ mod tests {
                     *l = splitmix64(rng);
                 }
                 let e = Uint::<L>::from_limbs(e);
-                let want = m.pow(&a, &e);
-                assert_eq!(m.pow_bits(&a, &e, 64 * top), want, "pow_bits L={L}");
-                assert_eq!(m.pow_bits(&a, &e, 64 * top + 5), want, "pow_bits+5 L={L}");
+                let want = m.pow(&a, SecretExponent(&e));
+                assert_eq!(
+                    m.pow_bits(&a, SecretExponent(&e), 64 * top),
+                    want,
+                    "pow_bits L={L}"
+                );
+                assert_eq!(
+                    m.pow_bits(&a, SecretExponent(&e), 64 * top + 5),
+                    want,
+                    "pow_bits+5 L={L}"
+                );
                 let b = m.reduce(&Uint::from_limbs(v.map(|l| l.rotate_left(17))));
                 // A second exponent below the same bound (only the low
                 // `top` limbs are perturbed).
@@ -402,14 +440,14 @@ mod tests {
                     *l ^= 0x5555;
                 }
                 let f = Uint::<L>::from_limbs(f);
-                let want2 = m.pow2(&a, &e, &b, &f);
+                let want2 = m.pow2(&a, SecretExponent(&e), &b, SecretExponent(&f));
                 assert_eq!(
-                    m.pow2_bits(&a, &e, &b, &f, 64 * top),
+                    m.pow2_bits(&a, SecretExponent(&e), &b, SecretExponent(&f), 64 * top),
                     want2,
                     "pow2_bits L={L}"
                 );
                 assert_eq!(
-                    m.pow2_bits(&a, &e, &b, &f, 64 * top + 3),
+                    m.pow2_bits(&a, SecretExponent(&e), &b, SecretExponent(&f), 64 * top + 3),
                     want2,
                     "pow2_bits+3 L={L}"
                 );
@@ -449,9 +487,9 @@ mod tests {
         // p=61, q=53, n=3233, e=17, d=2753; encrypt/decrypt m=65.
         let m = MontModulus::new(Uint::<1>::from_u64(3233));
         let msg = Uint::<1>::from_u64(65);
-        let ct = m.pow(&msg, &Uint::from_u64(17));
+        let ct = m.pow(&msg, SecretExponent(&Uint::from_u64(17)));
         assert_eq!(ct, Uint::<1>::from_u64(2790));
-        let back = m.pow(&ct, &Uint::from_u64(2753));
+        let back = m.pow(&ct, SecretExponent(&Uint::from_u64(2753)));
         assert_eq!(back, msg);
     }
 
@@ -469,7 +507,9 @@ mod tests {
         ];
         for a in &values {
             // a^(p-1) == 1 (mod p) for a != 0.
-            assert!(bool::from(m.pow(a, &p_minus_1).ct_eq(&Uint::ONE)));
+            assert!(bool::from(
+                m.pow(a, SecretExponent(&p_minus_1)).ct_eq(&Uint::ONE)
+            ));
             // a * a^-1 == 1 (mod p).
             let inv = m.inv_prime(a);
             assert!(bool::from(m.mul_mod(a, &inv).ct_eq(&Uint::ONE)));

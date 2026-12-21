@@ -52,9 +52,9 @@ const A24: u64 = 121665;
 ///   rejecting this case in DH contexts, so callers exposed to network peer
 ///   input should use [`X25519PrivateKey::diffie_hellman`] (which returns
 ///   `Result`) instead.
-pub fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
+fn x25519(scalar: &X25519PrivateKey, point: &X25519PublicKey) -> [u8; 32] {
     // Clamp the scalar (RFC 7748 §5).
-    let mut k = *scalar;
+    let mut k = crate::zeroize::Zeroizing::new(scalar.scalar);
     k[0] &= 248;
     k[31] &= 127;
     k[31] |= 64;
@@ -63,7 +63,7 @@ pub fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
     // non-canonical residue (`p ≤ u < 2^255`) - the lazy 51-bit
     // representation handles it, and RFC 7748 mandates this masking-only
     // treatment.
-    let mut ub = *point;
+    let mut ub = point.to_bytes();
     ub[31] &= 127;
     let x1 = Fe::from_bytes(&ub);
 
@@ -90,7 +90,7 @@ pub fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
     // coordinates are a function of the secret scalar, and (x2, z2, x3, z3)
     // at the end of the ladder disclose it directly. `Zeroize` issues
     // volatile stores, so LLVM cannot elide them as dead.
-    k.zeroize();
+    drop(k);
     for v in [&mut x2, &mut z2] {
         v.zeroize();
     }
@@ -161,7 +161,7 @@ fn ladder(k: &[u8; 32], x1: &Fe) -> (Fe, Fe) {
 /// as the ladder: the comb gathers by masked scans, and the projective
 /// `(Z + Y)/(Z − Y)` costs one constant-time inversion.
 fn x25519_base(scalar: &[u8; 32]) -> [u8; 32] {
-    let mut k = *scalar;
+    let mut k = crate::zeroize::Zeroizing::new(*scalar);
     k[0] &= 248;
     k[31] &= 127;
     k[31] |= 64;
@@ -174,7 +174,7 @@ fn x25519_base(scalar: &[u8; 32]) -> [u8; 32] {
 
     // The clamped scalar and the point [k]B (all four coordinates, and the
     // sum/difference fed to the inversion) are secret; wipe them.
-    k.zeroize();
+    drop(k);
     for v in [&mut p.x, &mut p.y, &mut p.z, &mut p.t, &mut num, &mut den] {
         v.zeroize();
     }
@@ -252,7 +252,7 @@ impl X25519PrivateKey {
     /// The zero-check is constant time: the candidate output is materialised
     /// regardless and compared with [`ConstantTimeEq`].
     pub fn diffie_hellman(&self, peer: &[u8; 32]) -> Result<[u8; 32], X25519Error> {
-        let out = x25519(&self.scalar, peer);
+        let out = x25519(self, &X25519PublicKey::from_bytes(*peer));
         // Public: with a clamped scalar the output is zero iff the (public)
         // peer point has small order, and the verdict is returned anyway.
         if out.ct_eq(&[0u8; 32]).declassify() {
@@ -295,7 +295,7 @@ pub(crate) const X25519_OID: &[u64] = crate::x509::oid::ID_X25519;
 impl X25519PrivateKey {
     /// Encodes the key as a PKCS#8 `OneAsymmetricKey` DER structure.
     pub fn to_pkcs8_der(&self) -> alloc::vec::Vec<u8> {
-        super::ed25519::encode_pkcs8_private_key(X25519_OID, &self.scalar)
+        crate::der::pkcs8::encode_curve_private_key(X25519_OID, &self.scalar)
     }
 
     /// Encodes the key as a PKCS#8 PEM document (`-----BEGIN PRIVATE KEY-----`).
@@ -307,33 +307,11 @@ impl X25519PrivateKey {
 
     /// Parses a PKCS#8 `OneAsymmetricKey` DER structure.
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, crate::der::Error> {
-        use crate::der::{Error, Reader, tag};
-        let mut r = Reader::new(der);
-        let mut seq = r.read_sequence()?;
-        let v2 = super::ed25519::read_pkcs8_header(&mut seq, X25519_OID)?;
-        // privateKey OCTET STRING wraps `CurvePrivateKey ::= OCTET STRING`
-        // (RFC 8410 §7) and nothing else.
-        let inner = seq.read_octet_string()?;
-        let mut ir = Reader::new(inner);
-        let scalar_bytes = ir.read_octet_string()?;
-        ir.finish()?;
-        if scalar_bytes.len() != 32 {
-            return Err(Error::Malformed);
+        let info = crate::der::pkcs8::PrivateKeyInfo::parse(der)?;
+        let key = Self::from_bytes(*info.curve_private_key(X25519_OID)?);
+        if info.public_key.is_some_and(|bits| bits != key.public_key()) {
+            return Err(crate::der::Error::Malformed);
         }
-        let mut scalar = [0u8; 32];
-        scalar.copy_from_slice(scalar_bytes);
-        let key = X25519PrivateKey { scalar };
-        // The key holds a copy, which it wipes on drop; wipe ours.
-        scalar.zeroize();
-        // RFC 5958 (PKCS#8 v2): skip the OPTIONAL `[0]` attributes; the
-        // OPTIONAL `[1]` publicKey must match the scalar's (see
-        // `ed25519::check_pkcs8_public_key`).
-        if seq.peek_tag() == Some(tag::context(0)) {
-            seq.read_any()?;
-        }
-        super::ed25519::check_pkcs8_public_key(&mut seq, &key.public_key(), v2)?;
-        seq.finish()?;
-        r.finish()?;
         Ok(key)
     }
 
@@ -507,7 +485,10 @@ mod tests {
         // RFC 7748 §5.2, first vector.
         let scalar = hex32("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
         let u = hex32("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
-        let out = x25519(&scalar, &u);
+        let out = x25519(
+            &X25519PrivateKey::from_bytes(scalar),
+            &X25519PublicKey::from_bytes(u),
+        );
         assert_eq!(
             out,
             hex32("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
@@ -520,7 +501,10 @@ mod tests {
         let scalar = hex32("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d");
         let u = hex32("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493");
         assert_eq!(
-            x25519(&scalar, &u),
+            x25519(
+                &X25519PrivateKey::from_bytes(scalar),
+                &X25519PublicKey::from_bytes(u)
+            ),
             hex32("95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957")
         );
     }
@@ -533,7 +517,10 @@ mod tests {
         // scalar bytes and non-base-point u-coordinates.
         let mut k = BASE_POINT;
         let mut u = BASE_POINT;
-        let out = x25519(&k, &u);
+        let out = x25519(
+            &X25519PrivateKey::from_bytes(k),
+            &X25519PublicKey::from_bytes(u),
+        );
         assert_eq!(
             out,
             hex32("422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079")
@@ -541,7 +528,10 @@ mod tests {
         u = k;
         k = out;
         for _ in 1..1000 {
-            let out = x25519(&k, &u);
+            let out = x25519(
+                &X25519PrivateKey::from_bytes(k),
+                &X25519PublicKey::from_bytes(u),
+            );
             u = k;
             k = out;
         }
@@ -557,7 +547,10 @@ mod tests {
         let mut k = BASE_POINT;
         let mut u = BASE_POINT;
         for _ in 0..1_000_000 {
-            let out = x25519(&k, &u);
+            let out = x25519(
+                &X25519PrivateKey::from_bytes(k),
+                &X25519PublicKey::from_bytes(u),
+            );
             u = k;
             k = out;
         }
@@ -616,7 +609,14 @@ mod tests {
             }
         }
         for k in cases {
-            assert_eq!(x25519_base(&k), x25519(&k, &BASE_POINT), "k = {k:02x?}");
+            assert_eq!(
+                x25519_base(&k),
+                x25519(
+                    &X25519PrivateKey::from_bytes(k),
+                    &X25519PublicKey::from_bytes(BASE_POINT)
+                ),
+                "k = {k:02x?}"
+            );
         }
     }
 
@@ -664,7 +664,11 @@ mod tests {
             // of 8, so the product is the identity and the output is zero.
             let r = sk.diffie_hellman(bad);
             assert_eq!(r, Err(X25519Error::SmallOrderPeer), "vector {i}");
-            assert_eq!(x25519(&sk.to_bytes(), bad), [0u8; 32], "vector {i}");
+            assert_eq!(
+                x25519(&sk, &X25519PublicKey::from_bytes(*bad)),
+                [0u8; 32],
+                "vector {i}"
+            );
         }
     }
 }

@@ -642,7 +642,7 @@ mod tests {
         /// Plain-residue inverse.
         fn invert_plain(&self, a: &Fe) -> Fe {
             let p_minus_2 = P.wrapping_sub(&Fe::from_u64(2));
-            self.fp.pow(a, &p_minus_2)
+            self.fp.pow(a, crate::bignum::SecretExponent(&p_minus_2))
         }
     }
 

@@ -1,6 +1,8 @@
 //! HKDF - HMAC-based Extract-and-Expand KDF (RFC 5869).
 
 use crate::hash::{Digest, Hmac};
+use crate::zeroize::{DigestBuffer, Zeroizing};
+
 /// Error returned by the fallible HKDF entry point [`try_hkdf_expand`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -22,7 +24,7 @@ impl core::fmt::Display for Error {
 impl core::error::Error for Error {}
 
 /// An HKDF pseudorandom key for digest `D`.
-pub struct Prk<D: Digest>(D::Output);
+pub struct Prk<D: Digest>(Zeroizing<DigestBuffer<D::Output>>);
 
 impl<D: Digest> Prk<D> {
     /// Imports an existing pseudorandom secret, such as a TLS 1.3 derived
@@ -31,20 +33,14 @@ impl<D: Digest> Prk<D> {
     /// # Panics
     /// Panics if `secret` is not exactly one digest output long.
     pub fn from_secret(secret: &[u8]) -> Self {
-        let mut bytes = D::zeroed_output();
-        bytes.as_mut().copy_from_slice(secret);
-        Self(bytes)
+        let mut key = Zeroizing::digest(D::zeroed_output());
+        key.bytes.as_mut().copy_from_slice(secret);
+        Self(key)
     }
 
     /// Borrows the pseudorandom key bytes.
     pub fn as_bytes(&self) -> &[u8] {
-        self.0.as_ref()
-    }
-}
-
-impl<D: Digest> Drop for Prk<D> {
-    fn drop(&mut self) {
-        crate::zeroize::Zeroize::zeroize(self.0.as_mut());
+        self.0.bytes.as_ref()
     }
 }
 
@@ -52,7 +48,7 @@ impl<D: Digest> Drop for Prk<D> {
 /// and an optional `salt`. HMAC's key padding makes an empty salt equivalent
 /// to the `HashLen` zero bytes specified by RFC 5869.
 pub fn hkdf_extract<D: Digest>(salt: &[u8], ikm: &[u8]) -> Prk<D> {
-    Prk(Hmac::<D>::mac(salt, ikm))
+    Prk(Zeroizing::digest(Hmac::<D>::mac(salt, ikm)))
 }
 
 /// HKDF-Expand: expands a pseudorandom key `prk` into output keying material of
@@ -80,7 +76,7 @@ pub fn try_hkdf_expand<D: Digest>(prk: &Prk<D>, info: &[u8], out: &mut [u8]) -> 
     // key-derived state and is wiped on drop.
     let prf = Hmac::<D>::new(prk.as_bytes());
 
-    let mut prev = D::zeroed_output();
+    let mut prev = Zeroizing::digest(D::zeroed_output());
     let mut has_prev = false;
     let mut counter: u8 = 1;
     let mut filled = 0;
@@ -89,20 +85,16 @@ pub fn try_hkdf_expand<D: Digest>(prk: &Prk<D>, info: &[u8], out: &mut [u8]) -> 
         // T(i) = HMAC(PRK, T(i-1) ‖ info ‖ i), on the keyed state's
         // short-message path when it fits one block.
         let ctr = [counter];
-        let next = prf.mac_parts(&[if has_prev { prev.as_ref() } else { &[] }, info, &ctr]);
-        prev = next;
+        prev.bytes = prf.mac_parts(&[if has_prev { prev.bytes.as_ref() } else { &[] }, info, &ctr]);
         has_prev = true;
 
-        let block = prev.as_ref();
+        let block = prev.bytes.as_ref();
         let take = (out.len() - filled).min(block.len());
         out[filled..filled + take].copy_from_slice(&block[..take]);
         filled += take;
         counter = counter.wrapping_add(1);
     }
 
-    // `prev` still holds the last T(i), a suffix of which may not even have
-    // been copied to `out`; wipe it (`prf` is wiped by its own `Drop`).
-    crate::zeroize::Zeroize::zeroize(prev.as_mut());
     Ok(())
 }
 

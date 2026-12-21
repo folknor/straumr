@@ -7,6 +7,7 @@
 
 use super::{CryptoRng, RngCore, RngError};
 use crate::hash::{Digest, Hmac};
+use crate::zeroize::{DigestBuffer, Zeroizing};
 
 /// HMAC-DRBG instantiated with hash function `D`.
 ///
@@ -56,7 +57,7 @@ pub struct HmacDrbg<D: Digest> {
     /// `Hmac` wipes its state on drop.
     keyed: Hmac<D>,
     /// Internal value updated on each output block.
-    v: D::Output,
+    v: Zeroizing<DigestBuffer<D::Output>>,
     reseed_counter: u64,
 }
 
@@ -85,17 +86,16 @@ impl<D: Digest> HmacDrbg<D> {
             "HMAC-DRBG requires non-empty entropy input (SP 800-90A §8.6.5)"
         );
         // K = 0x00..., V = 0x01...
-        let mut k = D::zeroed_output();
-        let mut v = D::zeroed_output();
-        for b in v.as_mut() {
+        let k = Zeroizing::digest(D::zeroed_output());
+        let mut v = Zeroizing::digest(D::zeroed_output());
+        for b in v.bytes.as_mut() {
             *b = 0x01;
         }
         let mut drbg = HmacDrbg {
-            keyed: Hmac::new(k.as_ref()),
+            keyed: Hmac::new(k.bytes.as_ref()),
             v,
             reseed_counter: 1,
         };
-        crate::zeroize::Zeroize::zeroize(k.as_mut());
         drbg.update(&[entropy, nonce, personalization]);
         drbg
     }
@@ -104,7 +104,7 @@ impl<D: Digest> HmacDrbg<D> {
     /// keyed state's raw-compression short path for the SHA-2 family.
     #[inline]
     fn mac_v(&self) -> D::Output {
-        self.keyed.mac_parts(&[self.v.as_ref()])
+        self.keyed.mac_parts(&[self.v.bytes.as_ref()])
     }
 
     /// Re-keys to `K = HMAC(K, V || sep || provided)` and then sets
@@ -116,14 +116,13 @@ impl<D: Digest> HmacDrbg<D> {
         // message is `V ‖ sep`, one block, so this is the short path too.
         let sep = [sep];
         let mut parts: [&[u8]; 5] = [&[]; 5];
-        parts[0] = self.v.as_ref();
+        parts[0] = self.v.bytes.as_ref();
         parts[1] = &sep;
         let end = 2 + provided.len();
         parts[2..end].copy_from_slice(provided);
-        let mut k = self.keyed.mac_parts(&parts[..end]);
-        self.keyed = Hmac::new(k.as_ref());
-        crate::zeroize::Zeroize::zeroize(k.as_mut());
-        self.v = self.mac_v();
+        let k = Zeroizing::digest(self.keyed.mac_parts(&parts[..end]));
+        self.keyed = Hmac::new(k.bytes.as_ref());
+        self.v.bytes = self.mac_v();
     }
 
     /// The SP 800-90A `HMAC_DRBG_Update` step over the concatenation of
@@ -199,8 +198,8 @@ impl<D: Digest> HmacDrbg<D> {
 
         let mut filled = 0;
         while filled < out.len() {
-            self.v = self.mac_v();
-            let block = self.v.as_ref();
+            self.v.bytes = self.mac_v();
+            let block = self.v.bytes.as_ref();
             let n = (out.len() - filled).min(block.len());
             out[filled..filled + n].copy_from_slice(&block[..n]);
             filled += n;
@@ -226,17 +225,6 @@ pub(crate) fn rfc6979<D: Digest, T>(
         if let Some(candidate) = accept(scratch) {
             return Ok(candidate);
         }
-    }
-}
-
-impl<D: Digest> Drop for HmacDrbg<D> {
-    fn drop(&mut self) {
-        // Wipe the secret chaining value so it does not linger in freed
-        // memory, with the volatile stores in `crate::zeroize` (which LLVM
-        // may not elide), as `HmacPrf` in `kdf::kbkdf` does. The keyed HMAC
-        // state wipes itself in its own `Drop`.
-        use crate::zeroize::Zeroize;
-        self.v.as_mut().zeroize();
     }
 }
 

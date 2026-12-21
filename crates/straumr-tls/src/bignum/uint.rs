@@ -144,12 +144,10 @@ pub(crate) const fn sbb(a: Limb, b: Limb, borrow: Limb) -> (Limb, Limb) {
     (ret as Limb, ((ret >> LIMB_BITS) as Limb) & 1)
 }
 
-impl Uint<4> {
-    /// Reduces a 256-bit value modulo a modulus with its top bit set.
-    /// One masked subtraction suffices because the input is below twice the modulus.
+impl<const LIMBS: usize> Uint<LIMBS> {
+    /// One masked subtraction for a value known to be below twice the modulus.
     #[inline]
     pub(crate) fn reduce_once(&self, modulus: &Self) -> Self {
-        debug_assert!(modulus.as_limbs()[3] >> 63 == 1);
         let (difference, borrow) = self.sbb(modulus, 0);
         Self::conditional_select(&difference, self, Choice::from((borrow ^ 1) as u8))
     }
@@ -424,7 +422,7 @@ impl<const LIMBS: usize> Uint<LIMBS> {
     /// checked rather than returning a meaningless result.)
     pub fn divrem(&self, divisor: &Self) -> (Self, Self) {
         assert!(
-            !bool::from(divisor.is_zero()),
+            !divisor.is_zero().declassify(),
             "Uint::divrem: divisor must be nonzero"
         );
         let mut q = Self::ZERO;

@@ -4,9 +4,10 @@
 //! 2048-bit modulus is `LIMBS = 32`, and every key value (`n`, `e`, `d`, `p`,
 //! `q`) is a `Uint<LIMBS>`. The private key is a typed view over a
 //! [`BoxedRsaPrivateKey`]: the private operation, its blinding, its fault
-//! check and the wiping of its secrets exist once, in [`super::boxed`].
+//! check and the wiping of its secrets exist once, in [`super::key`].
 
 use super::BoxedRsaPrivateKey;
+use crate::bignum::PublicExponent;
 use crate::bignum::{BoxedUint, MontModulus, Uint};
 use crate::ct::ConstantTimeLess;
 #[cfg(test)]
@@ -38,7 +39,7 @@ impl<const LIMBS: usize> Eq for RsaPublicKey<LIMBS> {}
 /// (Montgomery arithmetic needs an odd modulus).
 fn mont_for<const LIMBS: usize>(n: &Uint<LIMBS>) -> Option<MontModulus<LIMBS>> {
     // `n` is public; a plain branch on its parity is fine.
-    if bool::from(n.is_odd()) {
+    if n.is_odd().declassify() {
         Some(MontModulus::new(*n))
     } else {
         None
@@ -100,7 +101,7 @@ impl<const LIMBS: usize> RsaPublicKey<LIMBS> {
     /// The modulus must occupy the top octet of the fixed-width type.
     pub fn new(n: Uint<LIMBS>, e: Uint<LIMBS>) -> Option<Self> {
         super::encoding::validate_modulus_width(&n).ok()?;
-        super::boxed::validate_public_params(
+        super::key::validate_public_params(
             &to_boxed_uint(&n, LIMBS * 8),
             &to_boxed_uint(&e, LIMBS * 8),
             &super::RsaPolicy::DEFAULT,
@@ -136,7 +137,7 @@ impl<const LIMBS: usize> RsaPublicKey<LIMBS> {
     pub fn raw(&self, m: &Uint<LIMBS>) -> Uint<LIMBS> {
         // `e` is public, so use the public-exponent ladder (~17 squarings for
         // e = 65537) rather than the secret-width constant-time `pow`.
-        self.mont.pow_public(m, &self.e)
+        self.mont.pow_public(m, PublicExponent(&self.e))
     }
 }
 
@@ -365,7 +366,7 @@ impl<const LIMBS: usize> RsaPrivateKey<LIMBS> {
     /// cannot be a valid signature or a well-padded plaintext, so every
     /// caller fails closed.
     pub fn raw(&self, c: &Uint<LIMBS>) -> Uint<LIMBS> {
-        self.raw_with_salt(c, &super::blinding::ambient_salt())
+        self.raw_with_salt(c, &super::private_op::ambient_salt())
     }
 
     /// [`raw`](Self::raw) with an explicit blinding salt.
@@ -373,13 +374,14 @@ impl<const LIMBS: usize> RsaPrivateKey<LIMBS> {
         // `c` is public in every caller (a ciphertext or an EMSA-encoded
         // digest), so a plain branch on its range leaks nothing. Reduced, it
         // fits `n`'s octet length.
-        let c = if bool::from(c.ct_lt(&self.n)) {
+        let c = if c.ct_lt(&self.n).declassify() {
             *c
         } else {
             self.mont.reduce(c)
         };
         let k = self.n.bit_len().div_ceil(8);
-        let m = super::boxed::raw_private_blinded_boxed(&self.inner, &to_boxed_uint(&c, k), salt);
+        let m =
+            super::private_op::raw_private_blinded_boxed(&self.inner, &to_boxed_uint(&c, k), salt);
         // `m < n`, so it fits; zero (a failed fault check) does too.
         from_boxed_uint(&m).unwrap_or(Uint::ZERO)
     }
@@ -438,10 +440,10 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[test]
     fn ambient_salts_are_random_where_an_os_csprng_exists() {
-        let a = crate::rsa::blinding::ambient_salt();
-        let b = crate::rsa::blinding::ambient_salt();
-        assert_ne!(a, [0u8; 16], "salt must not be all-zero on a hosted build");
-        assert_ne!(a, b, "per-operation salts must differ");
+        let a = crate::rsa::private_op::ambient_salt();
+        let b = crate::rsa::private_op::ambient_salt();
+        assert_ne!(*a, [0u8; 16], "salt must not be all-zero on a hosted build");
+        assert_ne!(*a, *b, "per-operation salts must differ");
     }
 
     /// A cloned key computes the same results.
