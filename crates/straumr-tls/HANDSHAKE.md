@@ -25,6 +25,26 @@ have them. That failure is kept and reported, with its original kind, by
 every later operation (write, flush, close, shutdown, or a read before the
 end of the stream).
 
+## Negotiation
+
+Pass an ordered slice of `tls::SupportedCipherSuite` to
+`ConfigBuilder::cipher_suites`. Decode numeric configuration with
+`SupportedCipherSuite::from_codepoint`. An empty restriction fails at
+construction. A hybrid-only group list excludes TLS 1.2 from the client
+offer and server selection. External signing still requires setting the
+minimum version to TLS 1.3 explicitly.
+
+`Connection::negotiated_cipher_suite` returns the selected suite once known.
+Use its `codepoint()` or `name()` for diagnostics. Signers, pending requests
+and `Connection::peer_signature_scheme` use
+`signature_registry::SignatureScheme`.
+
+Both certificate directions take a `tls::CertTypePreference`. Empty input
+defaults to X.509. The server follows client order among usable types.
+`negotiated_server_cert_type()` and `negotiated_client_cert_type()` report
+the selected format for each role, defaulting to X.509. Check
+`peer_certificates()` separately for the credentials presented.
+
 ## Extended Master Secret
 
 Both roles require EMS by default in TLS 1.2. A missing extension gives

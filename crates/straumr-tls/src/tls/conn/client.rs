@@ -15,7 +15,8 @@ use crate::ec::x25519::X25519PrivateKey;
 use crate::ec::{BoxedEcdhPrivateKey, CurveId};
 #[cfg(test)]
 use crate::ec::{BoxedEcdsaPrivateKey, Ed25519PrivateKey};
-use crate::hash::{Hmac, Sha256, Sha384};
+use crate::tls::{CertType, CertTypePreference, SupportedCipherSuite};
+
 use crate::mlkem::{CIPHERTEXT_BYTES, MlKem768Ciphertext, MlKem768DecapsKey};
 use crate::rng::RngCore;
 #[cfg(test)]
@@ -29,8 +30,8 @@ use crate::tls::codec::{
 };
 use crate::tls::crypto::sign::LeafRsaForm;
 use crate::tls::crypto::{
-    HashAlg, KeySchedule, Secret, SuiteParams, binder_finished_key, certificate_verify_content,
-    finished_verify_data, kex, lookup_suite, psk_from_resumption, tls_exporter, verify_signature,
+    HashAlg, KeySchedule, Secret, SuiteParams, certificate_verify_content, finished_verify_data,
+    kex, lookup_suite, psk_binder, psk_from_resumption, tls_exporter, verify_signature,
 };
 use crate::tls::keylog::KeyLog;
 use crate::tls::pki::{CrlStore, RootCertStore};
@@ -41,7 +42,6 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::ct::ConstantTimeEq;
 use crate::zeroize::Zeroizing;
 
 use crate::tls::limits::{MAX_HRR_COOKIE_LEN, MAX_OFFERED_EXTERNAL_PSKS, MAX_SESSION_TICKET_LEN};
@@ -82,7 +82,7 @@ impl ClientCertConfig {
     }
 
     #[cfg(test)]
-    pub fn with_external(chain: Vec<Vec<u8>>, schemes: Vec<u16>) -> Self {
+    pub fn with_external(chain: Vec<Vec<u8>>, schemes: Vec<SignatureScheme>) -> Self {
         Self::from_key(chain, SigningKey::External { schemes })
     }
 
@@ -130,10 +130,10 @@ pub(crate) struct ClientConfig {
     /// ALPN protocols to offer (RFC 7301), in preference order. Empty
     /// suppresses the extension. Example: `[b"h2".to_vec(), b"http/1.1".to_vec()]`.
     pub alpn_protocols: Vec<Vec<u8>>,
-    /// Optional restriction on the offered TLS 1.3 cipher suites (IANA wire
-    /// IDs, in preference order). `None` offers the full supported set. See
+    /// Optional restriction on the offered TLS 1.3 cipher suites (in
+    /// preference order). `None` offers the full supported set. See
     /// [`crate::tls::Config::cipher_suites`].
-    pub cipher_suites: Option<Vec<u16>>,
+    pub cipher_suites: Option<Vec<SupportedCipherSuite>>,
     /// `record_size_limit` (RFC 8449) we advertise - the largest plaintext
     /// fragment the server may send us. `None` suppresses the extension; the
     /// peer is then free to use the TLS 1.3 default of 2¹⁴ bytes.
@@ -160,10 +160,10 @@ pub(crate) struct ClientConfig {
     /// ClientHello. `vec![0]` (X.509 only) is the default and suppresses the
     /// extension altogether. Set to e.g. `vec![2, 0]` to prefer raw public
     /// keys with X.509 fallback.
-    pub server_cert_type_preference: Vec<u8>,
+    pub server_cert_type_preference: CertTypePreference,
     /// Same as `server_cert_type_preference` but for the mTLS path: which
     /// certificate types the client is willing to SEND.
-    pub client_cert_type_preference: Vec<u8>,
+    pub client_cert_type_preference: CertTypePreference,
     /// Allowlist of bare `SubjectPublicKeyInfo` DER bytes accepted as the
     /// server's identity when RawPublicKey is the negotiated server-cert
     /// type. Empty disables the path even if the extension list advertises
@@ -203,7 +203,7 @@ pub(crate) struct ClientConfig {
     pub key_share_groups: Vec<NamedGroup>,
     /// The key-exchange groups offered in `supported_groups`, in preference
     /// order. Empty (the default) offers every group the engine implements
-    /// ([`DEFAULT_GROUPS`]). Groups the
+    /// ([`NamedGroup::TLS13`]). Groups the
     /// engine does not implement are dropped; a list that leaves nothing is
     /// rejected at construction with [`Error::HandshakeFailure`]. See
     /// [`crate::tls::Config::key_exchange_groups`].
@@ -236,8 +236,8 @@ impl ClientConfig {
             client_cert: None,
             signature_policy: SignaturePolicy::modern(),
             crls: CrlStore::new(),
-            server_cert_type_preference: alloc::vec![0u8],
-            client_cert_type_preference: alloc::vec![0u8],
+            server_cert_type_preference: CertTypePreference::default(),
+            client_cert_type_preference: CertTypePreference::default(),
             expected_raw_public_keys: Vec::new(),
             raw_public_key_spki: None,
             key_log: None,
@@ -257,12 +257,8 @@ impl ClientConfig {
     /// extension is suppressed entirely on the wire so non-7250-aware peers
     /// don't trip over it. To opt into raw public keys use `[2]`
     /// (RawPublicKey only) or `[2, 0]` (prefer RawPublicKey, accept X.509).
-    pub fn with_server_cert_type_preference(mut self, prefs: Vec<u8>) -> Self {
-        self.server_cert_type_preference = if prefs.is_empty() {
-            alloc::vec![0u8]
-        } else {
-            prefs
-        };
+    pub fn with_server_cert_type_preference(mut self, prefs: CertTypePreference) -> Self {
+        self.server_cert_type_preference = prefs;
         self
     }
 
@@ -274,12 +270,8 @@ impl ClientConfig {
     /// [`with_client_raw_public_key_spki`](Self::with_client_raw_public_key_spki)
     /// so the client has an SPKI to present; otherwise an X.509
     /// [`with_client_cert`](Self::with_client_cert) chain is used.
-    pub fn with_client_cert_type_preference(mut self, prefs: Vec<u8>) -> Self {
-        self.client_cert_type_preference = if prefs.is_empty() {
-            alloc::vec![0u8]
-        } else {
-            prefs
-        };
+    pub fn with_client_cert_type_preference(mut self, prefs: CertTypePreference) -> Self {
+        self.client_cert_type_preference = prefs;
         self
     }
 
@@ -409,49 +401,28 @@ struct PendingClientFlight {
     sats: Secret,
 }
 
-/// Every key-exchange group the TLS 1.3 client implements, in the order it
-/// offers them when [`ClientConfig::groups`] is empty (the same order as
-/// [`crate::tls::NamedGroup::ALL`]).
-///
-/// The initial ClientHello has shares for the first three groups.
-/// A server that requires P-384 can request it with HelloRetryRequest.
-pub(crate) const DEFAULT_GROUPS: [NamedGroup; 4] = [
-    NamedGroup::X25519MLKEM768,
-    NamedGroup::X25519,
-    NamedGroup::SECP256R1,
-    NamedGroup::SECP384R1,
-];
-
 /// The groups the first ClientHello carries a `key_share` for when neither
 /// the offer ([`ClientConfig::groups`]) nor the shares
 /// ([`ClientConfig::key_share_groups`]) are configured.
 ///
 pub(crate) const DEFAULT_SHARE_GROUPS: [NamedGroup; 3] = [
-    NamedGroup::X25519MLKEM768,
-    NamedGroup::X25519,
-    NamedGroup::SECP256R1,
+    NamedGroup::TLS13[0],
+    NamedGroup::TLS13[1],
+    NamedGroup::TLS13[2],
 ];
 
-/// Every group the TLS 1.3 engines implement.
-pub(crate) const SUPPORTED_GROUPS: [NamedGroup; 4] = [
-    NamedGroup::X25519MLKEM768,
-    NamedGroup::X25519,
-    NamedGroup::SECP256R1,
-    NamedGroup::SECP384R1,
-];
-
-/// Resolves [`ClientConfig::groups`] against [`DEFAULT_GROUPS`]: an empty
+/// Resolves [`ClientConfig::groups`] against [`NamedGroup::TLS13`]: an empty
 /// restriction offers the defaults; otherwise the restriction's order is
-/// kept and groups outside [`SUPPORTED_GROUPS`] are dropped. Fails closed
+/// kept and groups outside [`NamedGroup::TLS13`] are dropped. Fails closed
 /// when nothing is left, so a typo cannot silently widen the offer back to
 /// the defaults.
 pub(crate) fn select_offered_groups(restriction: &[NamedGroup]) -> Result<Vec<NamedGroup>, Error> {
     if restriction.is_empty() {
-        return Ok(DEFAULT_GROUPS.to_vec());
+        return Ok(NamedGroup::TLS13.to_vec());
     }
     let mut out = Vec::with_capacity(restriction.len());
     for g in restriction {
-        if SUPPORTED_GROUPS.contains(g) && !out.contains(g) {
+        if NamedGroup::TLS13.contains(g) && !out.contains(g) {
             out.push(*g);
         }
     }
@@ -536,11 +507,11 @@ pub struct ClientConnection {
     /// Defaults to `X509 = 0`; flipped to `RAW_PUBLIC_KEY = 2` only when
     /// the server's EncryptedExtensions actually carries
     /// `server_certificate_type` with that value.
-    negotiated_server_cert_type: u8,
+    negotiated_server_cert_type: CertType,
     /// RFC 7250 §4.2: the server's selected mTLS cert type (the type the
     /// CLIENT must send if `CertificateRequest` arrives). Defaults to
     /// `X509 = 0`.
-    negotiated_client_cert_type: u8,
+    negotiated_client_cert_type: CertType,
     leaf_key: Option<AnyPublicKey>,
     /// The `SignatureScheme` the peer's handshake signature carried and
     /// verified under, for the negotiated-parameter report. `None` until
@@ -679,17 +650,8 @@ impl ClientConnection {
     /// The negotiated cipher suite's wire identifier (e.g. `0x1301` for
     /// `TLS_AES_128_GCM_SHA256`), available once the `ServerHello` has been
     /// processed.
-    pub fn negotiated_cipher_suite(&self) -> Option<u16> {
-        self.suite().map(|s| s.suite.0)
-    }
-
-    /// The IANA name of the negotiated cipher suite, if known.
-    pub fn negotiated_cipher_suite_name(&self) -> Option<&'static str> {
-        self.negotiated_cipher_suite().map(|id| match id {
-            0x1301 => "TLS_AES_128_GCM_SHA256",
-            0x1302 => "TLS_AES_256_GCM_SHA384",
-            _ => "UNKNOWN",
-        })
+    pub fn negotiated_cipher_suite(&self) -> Option<SupportedCipherSuite> {
+        self.suite().map(|s| s.id)
     }
 
     /// The negotiated protocol version string (always `"TLSv1.3"` here),
@@ -706,8 +668,8 @@ impl ClientConnection {
 
     /// The IANA `SignatureScheme` code point of the peer's verified
     /// handshake signature, - its `CertificateVerify` - once verified.
-    pub fn peer_signature_scheme(&self) -> Option<u16> {
-        self.peer_signature_scheme.map(|s| s.0)
+    pub fn peer_signature_scheme(&self) -> Option<SignatureScheme> {
+        self.peer_signature_scheme
     }
 
     /// DER bytes of the OCSP response stapled by the peer on the leaf
@@ -794,13 +756,13 @@ impl ClientConnection {
 
     /// RFC 7250: the negotiated `server_certificate_type` (`0` = X.509, the
     /// default; `2` = RawPublicKey).
-    pub fn negotiated_server_cert_type(&self) -> u8 {
+    pub fn negotiated_server_cert_type(&self) -> CertType {
         self.negotiated_server_cert_type
     }
 
     /// RFC 7250: the negotiated `client_certificate_type` for the client's
     /// own mTLS identity (`0` = X.509, the default; `2` = RawPublicKey).
-    pub fn negotiated_client_cert_type(&self) -> u8 {
+    pub fn negotiated_client_cert_type(&self) -> CertType {
         self.negotiated_client_cert_type
     }
 
@@ -914,23 +876,12 @@ impl ClientConnection {
         server_name: &str,
         rng: &mut R,
     ) -> Result<Self, Error> {
-        const DEFAULT_SUITES: [CipherSuite; 3] = [
-            CipherSuite::AES_128_GCM_SHA256,
-            CipherSuite::AES_256_GCM_SHA384,
-            CipherSuite::CHACHA20_POLY1305_SHA256,
-        ];
-        // A version-spanning client (`offer_tls12`) advertises the TLS 1.2
-        // ECDHE-AEAD suites after the 1.3 trio, so a 1.2-only server can pick
-        // one. A 1.3 server ignores them. Both pass through the same
-        // `cipher_suites` restriction filter.
-        let suites = if config.offer_tls12 {
-            let mut available: Vec<CipherSuite> = DEFAULT_SUITES.to_vec();
-            available.extend(super::SUITES_12.iter().map(|p| p.suite));
-
-            super::select_offered_suites(&config.cipher_suites, &available)?
-        } else {
-            super::select_offered_suites(&config.cipher_suites, &DEFAULT_SUITES)?
-        };
+        let available: Vec<_> = SupportedCipherSuite::ALL
+            .iter()
+            .filter(|s| config.offer_tls12 || s.version() == crate::tls::ProtocolVersion::TLSv1_3)
+            .map(|s| s.params().suite)
+            .collect();
+        let suites = super::select_offered_suites(&config.cipher_suites, &available)?;
         let groups = select_offered_groups(&config.groups)?;
         Self::new_with_offer_inner(config, server_name, rng, &suites, &groups, &[])
     }
@@ -982,7 +933,7 @@ impl ClientConnection {
             share_groups
         } else if !configured_shares.is_empty() {
             configured_shares.as_slice()
-        } else if config.groups.is_empty() && groups == DEFAULT_GROUPS {
+        } else if config.groups.is_empty() && groups == NamedGroup::TLS13 {
             // The default offer: shares for the usual groups only (see
             // `DEFAULT_SHARE_GROUPS`). An explicit offer gets a share for
             // every group in it - the caller chose them.
@@ -1043,7 +994,14 @@ impl ClientConnection {
         // hash matches the session's. The PSK binder and handshake key
         // schedule are tied to that hash. TLS 1.2 suites (no 1.3 hash) stay:
         // a version-spanning hello still lets a 1.2-only server negotiate.
-        let session_hash = config.session.as_ref().map(|s| s.cipher_suite_hash);
+        let session_hash = config
+            .session
+            .as_ref()
+            .and_then(StoredSession::hash)
+            .filter(|hash| suites.iter().any(|s| suite_hash(*s) == Some(*hash)));
+        if session_hash.is_none() {
+            config.session = None;
+        }
         let effective_suites: Vec<CipherSuite> = match session_hash {
             Some(h) => suites
                 .iter()
@@ -1074,7 +1032,7 @@ impl ClientConnection {
                 .iter()
                 .copied()
                 .filter(|g| share_groups.is_empty() || share_groups.contains(g))
-                .filter(|g| SUPPORTED_GROUPS.contains(g))
+                .filter(|g| NamedGroup::TLS13.contains(g))
                 .collect(),
             hrr: None,
             negotiated_group: None,
@@ -1084,8 +1042,8 @@ impl ClientConnection {
             cert_chain: Vec::new(),
             stapled_crls: crate::tls::pki::CrlStore::new(),
             peer_ocsp_response: None,
-            negotiated_server_cert_type: 0, // X.509 default per RFC 7250.
-            negotiated_client_cert_type: 0,
+            negotiated_server_cert_type: CertType::X509, // X.509 default per RFC 7250.
+            negotiated_client_cert_type: CertType::X509,
             leaf_key: None,
             peer_signature_scheme: None,
             last_ticket: None,
@@ -1108,11 +1066,11 @@ impl ClientConnection {
         // any early data is keyed under), then the external PSKs whose hash
         // goes with a suite of this offer (RFC 8446 §4.2.11: the server can
         // only select a PSK together with a suite of its hash).
-        if let Some(session) = conn.config.session.as_ref() {
+        if let (Some(session), Some(hash)) = (conn.config.session.as_ref(), session_hash) {
             conn.psk_offered.push(OfferedPsk {
                 identity: session.scope.ticket.clone(),
                 psk: session.psk.clone(),
-                hash: session.cipher_suite_hash,
+                hash,
                 external: false,
                 binder_label: b"res binder",
             });
@@ -1140,10 +1098,11 @@ impl ClientConnection {
             // 0-RTT is keyed under the suite that issued the ticket, so it
             // can only be offered when that suite is still in our offer.
             if matches!(session.max_early_data_size, Some(n) if n > 0)
-                && effective_suites.contains(&CipherSuite(session.cipher_suite))
+                && let Some(id) = session.cipher_suite
+                && effective_suites.contains(&id.params().suite)
             {
                 conn.early = EarlyData::Offered {
-                    suite: CipherSuite(session.cipher_suite),
+                    suite: id.params().suite,
                     limit: session.early_record_limit,
                 };
             }
@@ -1162,9 +1121,9 @@ impl ClientConnection {
         // Pre-set the transcript alg so the CH update settles the
         // ClientEarlyTrafficSecret derivation below at the right hash.
         if conn.early.active()
-            && let Some(session) = conn.config.session.as_ref()
+            && let Some(hash) = session_hash
         {
-            conn.core.transcript.set_alg(session.cipher_suite_hash);
+            conn.core.transcript.set_alg(hash);
         }
         // Retain the exact emitted ClientHello bytes so a TLS 1.2 downgrade can
         // seed the 1.2 engine's transcript with them (the 1.2 server hashed
@@ -1309,23 +1268,13 @@ impl ClientConnection {
         // the preference list contains anything other than just X.509 (a
         // non-7250-aware server otherwise has to ignore the extension, but
         // we'd rather minimize wire-format surface for the default flow).
-        if self
-            .config
-            .server_cert_type_preference
-            .iter()
-            .any(|t| *t != 0)
-        {
+        if !self.config.server_cert_type_preference.is_x509_only() {
             extensions.push(ext::cert_type_list(
                 crate::tls::codec::ExtensionType::SERVER_CERTIFICATE_TYPE,
                 &self.config.server_cert_type_preference,
             ));
         }
-        if self
-            .config
-            .client_cert_type_preference
-            .iter()
-            .any(|t| *t != 0)
-        {
+        if !self.config.client_cert_type_preference.is_x509_only() {
             extensions.push(ext::cert_type_list(
                 crate::tls::codec::ExtensionType::CLIENT_CERTIFICATE_TYPE,
                 &self.config.client_cert_type_preference,
@@ -1403,7 +1352,7 @@ impl ClientConnection {
         }
         .try_encode()?;
 
-        // Patch the binders: HMAC(binder_finished_key, Transcript-Hash(
+        // Patch the binders: HMAC(finished_key, Transcript-Hash(
         // [message_hash(CH1) ‖ HRR ‖] truncated_CH)) - the bracketed prefix
         // only on the post-HRR retry (RFC 8446 §4.2.11.2).
         if binders_len > 0 {
@@ -1673,8 +1622,7 @@ impl ClientConnection {
                         max_early_data_size: received.max_early_data_size,
                         early_record_limit: self.core.record_size_limits().0,
                         negotiated_alpn: self.alpn_negotiated.clone(),
-                        cipher_suite_hash: suite.hash,
-                        cipher_suite: suite.suite.0,
+                        cipher_suite: Some(suite.id),
                     });
                 }
                 Ok(())
@@ -2299,16 +2247,8 @@ impl ClientConnection {
         let sni_offered = super::common::sni_host_name(&self.server_name).is_some();
         let alpn_offered = !self.config.alpn_protocols.is_empty();
         let rsl_offered = self.config.record_size_limit.is_some();
-        let sct_offered = self
-            .config
-            .server_cert_type_preference
-            .iter()
-            .any(|t| *t != 0);
-        let cct_offered = self
-            .config
-            .client_cert_type_preference
-            .iter()
-            .any(|t| *t != 0);
+        let sct_offered = !self.config.server_cert_type_preference.is_x509_only();
+        let cct_offered = !self.config.client_cert_type_preference.is_x509_only();
         // An extension type we never handle is reported only once the walk
         // is done: the extension-count cap below has to trip first on an
         // over-long list, whatever it is padded with.
@@ -2412,19 +2352,17 @@ impl ClientConnection {
                 } else if ty == crate::tls::codec::ExtensionType::SERVER_CERTIFICATE_TYPE.0 {
                     // RFC 7250 §4.2 server reply: a single byte picking the
                     // cert type for the server's leaf. Must be in our offer.
-                    let selected = ext::parse_cert_type_selection(ext_body)?;
-                    if !self.config.server_cert_type_preference.contains(&selected) {
-                        return Err(Error::IllegalParameter);
-                    }
-                    self.negotiated_server_cert_type = selected;
+                    self.negotiated_server_cert_type = ext::parse_cert_type_selection(
+                        ext_body,
+                        &self.config.server_cert_type_preference,
+                    )?;
                 } else if ty == crate::tls::codec::ExtensionType::CLIENT_CERTIFICATE_TYPE.0 {
                     // RFC 7250 §4.2 server reply for the mTLS leaf. Must be
                     // in our offer.
-                    let selected = ext::parse_cert_type_selection(ext_body)?;
-                    if !self.config.client_cert_type_preference.contains(&selected) {
-                        return Err(Error::IllegalParameter);
-                    }
-                    self.negotiated_client_cert_type = selected;
+                    self.negotiated_client_cert_type = ext::parse_cert_type_selection(
+                        ext_body,
+                        &self.config.client_cert_type_preference,
+                    )?;
                 }
             }
         }
@@ -2439,11 +2377,12 @@ impl ClientConnection {
         // - fail closed rather than try to read its leaf as X.509. Mirrors
         // the TLS 1.2 client. (An explicit selection outside our offer was
         // already `illegal_parameter` in the walk above.)
-        if self.negotiated_server_cert_type == crate::tls::codec::cert_type::X509
+        if self.negotiated_server_cert_type == CertType::X509
             && !self
                 .config
                 .server_cert_type_preference
-                .contains(&crate::tls::codec::cert_type::X509)
+                .as_slice()
+                .contains(&CertType::X509)
         {
             return Err(Error::HandshakeFailure);
         }
@@ -2526,7 +2465,7 @@ impl ClientConnection {
         // wrapping, no chain, and stapled OCSP/CRL extensions don't apply
         // - we ignore any that might be present rather than treat them
         // as authoritative).
-        if self.negotiated_server_cert_type == crate::tls::codec::cert_type::RAW_PUBLIC_KEY {
+        if self.negotiated_server_cert_type == CertType::RawPublicKey {
             if entries.len() != 1 {
                 return Err(Error::BadCertificate);
             }
@@ -2604,7 +2543,7 @@ impl ClientConnection {
         // matching the SPKI against the operator-configured allowlist
         // (constant-time compare). Hostname and OCSP/CRL checks don't
         // apply.
-        if self.negotiated_server_cert_type == crate::tls::codec::cert_type::RAW_PUBLIC_KEY {
+        if self.negotiated_server_cert_type == CertType::RawPublicKey {
             let spki = self.cert_chain.first().ok_or(Error::BadCertificate)?;
             let leaf_key = super::peer::peer_key(spki, &self.config.signature_policy)?;
             // The allowlist decision is shared with the TLS 1.2 engine
@@ -2702,10 +2641,7 @@ impl ClientConnection {
         // RFC 8446 §4.4.4: an incorrect Finished MUST terminate the
         // connection with `decrypt_error`.
         let th = self.core.transcript.current_hash();
-        let expected = finished_verify_data(suite.hash, shts, th.as_slice());
-        if !bool::from(expected.as_slice().ct_eq(body)) {
-            return Err(Error::DecryptError);
-        }
+        crate::tls::crypto::verify_finished(suite.hash, shts, th.as_slice(), body)?;
         self.core.transcript.update(raw);
         // RFC 8446 §5: no middlebox CCS after the peer's Finished, also
         // while our own flight waits for an external signature; the
@@ -2857,10 +2793,10 @@ impl ClientConnection {
 
     /// If the client flight is suspended awaiting an external signature, returns
     /// the IANA scheme code point and the bytes to sign.
-    pub(crate) fn pending_signature(&self) -> Option<(u16, Vec<u8>)> {
+    pub(crate) fn pending_signature(&self) -> Option<(SignatureScheme, Vec<u8>)> {
         self.pending_flight
             .as_ref()
-            .map(|pf| (pf.scheme.0, pf.content.clone()))
+            .map(|pf| (pf.scheme, pf.content.clone()))
     }
 }
 
@@ -2871,6 +2807,16 @@ impl ClientConnection {
     /// `signature_algorithms` (RFC 8446 §4.4.3). `None` when no client cert
     /// is configured or the key can sign under none of the offered schemes.
     fn client_cert_scheme(&self) -> Option<SignatureScheme> {
+        if !self
+            .config
+            .client_cert_type_preference
+            .as_slice()
+            .contains(&self.negotiated_client_cert_type)
+            || (self.negotiated_client_cert_type == CertType::RawPublicKey
+                && self.config.raw_public_key_spki.is_none())
+        {
+            return None;
+        }
         self.config
             .client_cert
             .as_ref()?
@@ -2884,7 +2830,7 @@ impl ClientConnection {
         // RFC 7250 §4.4: when RawPublicKey was negotiated for the client
         // direction, the CertificateEntry list collapses to a single entry
         // whose body is the SPKI DER (no X.509 cert, no per-entry extensions).
-        let rpk = self.negotiated_client_cert_type == crate::tls::codec::cert_type::RAW_PUBLIC_KEY;
+        let rpk = self.negotiated_client_cert_type == CertType::RawPublicKey;
         let mut msg = alloc::vec![hs_type::CERTIFICATE];
         with_len_u24(&mut msg, |b| {
             b.push(0); // certificate_request_context: empty
@@ -2995,7 +2941,7 @@ fn suite_hash(s: CipherSuite) -> Option<HashAlg> {
 /// the binders field laid out as `u16 outer_len ‖ (u8 inner_len ‖
 /// binder_bytes)*`, one entry per offered PSK in order, where each
 /// `binder_bytes` is currently `hash_len` zeros. The function computes
-/// `binder = HMAC(binder_finished_key(binder_key(label)),
+/// `binder = HMAC(finished_key(binder_key(label)),
 /// Transcript-Hash(transcript_prefix ‖ truncated_CH))` for each PSK - the
 /// label is `"res binder"` for a resumption PSK and `"ext binder"` or
 /// `"imp binder"` for an external one (RFC 8446 §4.2.11.2, RFC 9258
@@ -3019,28 +2965,16 @@ fn patch_psk_binders(
     for p in psks {
         let hash = p.hash;
         let hash_len = hash.output_len();
-        let ks = KeySchedule::with_psk(hash, &p.psk);
-        let bk = ks.binder_key(p.binder_label);
-        let fk = binder_finished_key(hash, &bk);
-        let th = if transcript_prefix.is_empty() {
-            hash.hash(&ch[..truncated_len])
-        } else {
-            let mut tbuf = Vec::with_capacity(transcript_prefix.len() + truncated_len);
-            tbuf.extend_from_slice(transcript_prefix);
-            tbuf.extend_from_slice(&ch[..truncated_len]);
-            hash.hash(&tbuf)
-        };
-        let binder: Vec<u8> = match hash {
-            HashAlg::Sha256 => Hmac::<Sha256>::mac(fk.as_slice(), th.as_slice())
-                .as_ref()
-                .to_vec(),
-            HashAlg::Sha384 => Hmac::<Sha384>::mac(fk.as_slice(), th.as_slice())
-                .as_ref()
-                .to_vec(),
-        };
+        let binder = psk_binder(
+            hash,
+            &p.psk,
+            p.binder_label,
+            transcript_prefix,
+            &ch[..truncated_len],
+        );
         // Past this binder's `u8 inner_len`.
         pos += 1;
-        ch[pos..pos + hash_len].copy_from_slice(&binder);
+        ch[pos..pos + hash_len].copy_from_slice(binder.as_slice());
         pos += hash_len;
     }
     debug_assert_eq!(pos, ch.len());
@@ -3104,7 +3038,7 @@ mod tests {
         // `DEFAULT_SHARE_GROUPS` (x25519mlkem768, x25519, secp256r1) and
         // leaves the rest to a HelloRetryRequest.
         let sg = ext::find(&ch.extensions, ExtensionType::SUPPORTED_GROUPS).unwrap();
-        assert_eq!(ext::parse_supported_groups(sg).unwrap(), DEFAULT_GROUPS);
+        assert_eq!(ext::parse_supported_groups(sg).unwrap(), NamedGroup::TLS13);
         let ks = ext::find(&ch.extensions, ExtensionType::KEY_SHARE).unwrap();
         let shares = ext::parse_client_key_shares(ks).unwrap();
         let share_groups: Vec<_> = shares.iter().map(|(g, _)| *g).collect();
@@ -3257,7 +3191,6 @@ mod tests {
     /// is accepted either way.
     #[test]
     fn client_offering_only_raw_public_key_rejects_ee_without_selection() {
-        use crate::tls::codec::cert_type;
         // Empty EE: extensions_len = 0.
         let empty_ee = alloc::vec![hs_type::ENCRYPTED_EXTENSIONS, 0x00, 0x00, 0x02, 0x00, 0x00];
         // EE selecting RawPublicKey: server_certificate_type(0x0014), len 1, 2.
@@ -3272,12 +3205,12 @@ mod tests {
             0x14,
             0x00,
             0x01,
-            cert_type::RAW_PUBLIC_KEY,
+            CertType::RawPublicKey.codepoint(),
         ];
 
         let mut rng = HmacDrbg::<Sha256>::new(b"ee-rpk-only", b"nonce", &[]);
         let cfg = ClientConfig::new(RootCertStore::new())
-            .with_server_cert_type_preference(alloc::vec![cert_type::RAW_PUBLIC_KEY]);
+            .with_server_cert_type_preference(CertTypePreference::new(&[CertType::RawPublicKey]));
         let mut client = ClientConnection::new(cfg, "h", &mut rng).unwrap();
         assert!(matches!(
             client.on_encrypted_extensions(hs_type::ENCRYPTED_EXTENSIONS, &empty_ee),
@@ -3285,27 +3218,22 @@ mod tests {
         ));
 
         let cfg = ClientConfig::new(RootCertStore::new())
-            .with_server_cert_type_preference(alloc::vec![cert_type::RAW_PUBLIC_KEY]);
+            .with_server_cert_type_preference(CertTypePreference::new(&[CertType::RawPublicKey]));
         let mut client = ClientConnection::new(cfg, "h", &mut rng).unwrap();
         client
             .on_encrypted_extensions(hs_type::ENCRYPTED_EXTENSIONS, &rpk_ee)
             .unwrap();
-        assert_eq!(
-            client.negotiated_server_cert_type,
-            cert_type::RAW_PUBLIC_KEY
-        );
+        assert_eq!(client.negotiated_server_cert_type, CertType::RawPublicKey);
 
         // Offered [RawPublicKey, X509]: silence means X.509, which we offered.
-        let cfg =
-            ClientConfig::new(RootCertStore::new()).with_server_cert_type_preference(alloc::vec![
-                cert_type::RAW_PUBLIC_KEY,
-                cert_type::X509
-            ]);
+        let cfg = ClientConfig::new(RootCertStore::new()).with_server_cert_type_preference(
+            CertTypePreference::new(&[CertType::RawPublicKey, CertType::X509]),
+        );
         let mut client = ClientConnection::new(cfg, "h", &mut rng).unwrap();
         client
             .on_encrypted_extensions(hs_type::ENCRYPTED_EXTENSIONS, &empty_ee)
             .unwrap();
-        assert_eq!(client.negotiated_server_cert_type, cert_type::X509);
+        assert_eq!(client.negotiated_server_cert_type, CertType::X509);
     }
 
     /// TLS-CORE-6 - RFC 8446 §4.2.10: a server MUST NOT accept early data
@@ -3329,8 +3257,7 @@ mod tests {
             max_early_data_size: Some(1024),
             early_record_limit: None,
             negotiated_alpn: None,
-            cipher_suite_hash: HashAlg::Sha256,
-            cipher_suite: CipherSuite::AES_128_GCM_SHA256.0,
+            cipher_suite: Some(crate::tls::SupportedCipherSuite::Aes128GcmSha256),
         };
         let config = ClientConfig::new(RootCertStore::new()).with_session(session);
         let mut client = ClientConnection::new(config, "h", &mut rng).unwrap();
@@ -3367,7 +3294,7 @@ mod tests {
     /// aborted its own resumption with illegal_parameter.
     #[test]
     fn early_data_extension_only_when_early_data_is_offered() {
-        let hello = |suite: u16, restrict: Option<alloc::vec::Vec<u16>>| {
+        let hello = |suite: u16, restrict: Option<alloc::vec::Vec<SupportedCipherSuite>>| {
             let session = StoredSession {
                 scope: SessionScope {
                     server_name: "h".into(),
@@ -3381,8 +3308,7 @@ mod tests {
                 max_early_data_size: Some(1024),
                 early_record_limit: None,
                 negotiated_alpn: None,
-                cipher_suite_hash: HashAlg::Sha256,
-                cipher_suite: suite,
+                cipher_suite: SupportedCipherSuite::from_codepoint(suite),
             };
             let mut config = ClientConfig::new(RootCertStore::new()).with_session(session);
             config.cipher_suites = restrict;
@@ -3406,7 +3332,7 @@ mod tests {
             (0, None),
             (
                 CipherSuite::CHACHA20_POLY1305_SHA256.0,
-                Some(alloc::vec![CipherSuite::AES_128_GCM_SHA256.0]),
+                Some(alloc::vec![SupportedCipherSuite::Aes128GcmSha256]),
             ),
         ] {
             let (offered, ch) = hello(suite, restrict);
@@ -3631,8 +3557,8 @@ mod tests {
         let cc = ClientCertConfig::with_external(
             alloc::vec![alloc::vec![0x30, 0x00]],
             alloc::vec![
-                SignatureScheme(0x0808).0,
-                SignatureScheme::ECDSA_SECP384R1_SHA384.0
+                SignatureScheme(0x0808),
+                SignatureScheme::ECDSA_SECP384R1_SHA384
             ],
         );
         let mut client = ClientConnection::new(
@@ -3843,7 +3769,7 @@ mod tests {
                 lifetime_seconds: 0,
             },
             master_secret: [0x42; 48],
-            cipher_suite: 0xC02F,
+            cipher_suite: Some(crate::tls::SupportedCipherSuite::EcdheRsaAes128GcmSha256),
             alpn: None,
             ems_used: true,
         }
@@ -4139,8 +4065,7 @@ mod tests {
                 max_early_data_size: None,
                 early_record_limit: None,
                 negotiated_alpn: None,
-                cipher_suite_hash: HashAlg::Sha256,
-                cipher_suite: CipherSuite::AES_128_GCM_SHA256.0,
+                cipher_suite: Some(crate::tls::SupportedCipherSuite::Aes128GcmSha256),
             }
         }
         fn offers_psk(session: StoredSession, connect_to: &str) -> bool {

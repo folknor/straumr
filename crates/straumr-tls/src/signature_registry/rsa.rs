@@ -397,7 +397,7 @@ mod tests {
         ] {
             let by_id = find_by_id(id).expect(id);
             assert_eq!(by_id.id(), id);
-            let by_scheme = find_by_tls_scheme(scheme).expect(id);
+            let by_scheme = find_by_tls_scheme(SignatureScheme(scheme)).expect(id);
             assert_eq!(by_scheme.id(), id);
         }
         // RSA-PKCS1-SHA512 has an X.509 OID but no handshake dispatch.

@@ -9,6 +9,8 @@
 //! on. `translate` turns a [`Config`] into the engines' configurations, and
 //! `resumption` owns the evidence a resumed session is checked against.
 
+use crate::signature_registry::SignatureScheme;
+use crate::tls::SupportedCipherSuite;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -102,7 +104,7 @@ pub enum Step {
 pub struct SignatureRequest {
     /// IANA `SignatureScheme` code point (RFC 8446 §4.2.3) negotiated for this
     /// handshake - the algorithm the returned signature must use.
-    pub scheme: u16,
+    pub scheme: SignatureScheme,
     /// The exact bytes to sign: the TLS 1.3 `CertificateVerify` signature input
     /// (the 64-octet pad, context string, `0x00`, and transcript hash).
     pub message: Vec<u8>,
@@ -160,7 +162,7 @@ enum Lifecycle {
 }
 
 impl Connection {
-    /// Build a client connection. Picks the engine from `config.max_version`.
+    /// Build a client connection for the configured versions and groups.
     pub fn client(config: &Config) -> Result<Self, Error> {
         let plan = config.plan()?;
         let prepared = resumption::prepare_client(config)?;
@@ -175,8 +177,6 @@ impl Connection {
             // it downgrades to a 1.2 engine if the server selects 1.2.
             Versions::Both => {
                 let t13 = translate::build_tls13_client(config, &prepared)?;
-                // A configuration the 1.2 engine refuses (a group list with
-                // no 1.2 group) fails only if the server does pick 1.2.
                 let downgrade = translate::Downgrade::new(config, &prepared);
                 Box::new(select::ClientSelector::new(t13, downgrade))
             }
@@ -222,14 +222,14 @@ impl Connection {
         self.blocks
     }
 
-    /// Build a server connection. Picks the engine from `config.max_version`.
+    /// Build a server connection for the versions with usable groups and suites.
     /// Requires `config.identity.is_some()` - except for a server pinned to
     /// TLS 1.3 that serves [external PSKs](Config::external_psks) only (RFC
     /// 8446 §2.2: a PSK handshake sends no certificate).
     pub fn server(config: &Config) -> Result<Self, Error> {
         let plan = config.plan()?;
         if config.identity.is_none()
-            && (config.external_psks.is_empty() || plan.admitted != Versions::Tls13)
+            && (config.external_psks.is_empty() || config.min_version != ProtocolVersion::TLSv1_3)
         {
             return Err(ConfigError::MissingIdentity.into());
         }
@@ -715,16 +715,15 @@ impl Connection {
     /// until the handshake has advanced far enough to fix the suite
     /// (ServerHello processed on the client, ClientHello processed on
     /// the server).
-    pub fn negotiated_cipher_suite(&self) -> Option<u16> {
+    pub fn negotiated_cipher_suite(&self) -> Option<SupportedCipherSuite> {
         self.engine.negotiated().cipher_suite
     }
 
     /// The IANA name of the negotiated cipher suite, or `None` until the
-    /// suite is fixed. Returns the well-known strings for the suites
-    /// this crate negotiates (TLS 1.3 trio + the TLS 1.2 ECDHE-AEAD
-    /// set); unknown codes resolve to `"UNKNOWN"`.
+    /// suite is fixed.
     pub fn negotiated_cipher_suite_name(&self) -> Option<&'static str> {
-        self.negotiated_cipher_suite().map(cipher_suite_name)
+        self.negotiated_cipher_suite()
+            .map(SupportedCipherSuite::name)
     }
 
     /// The negotiated ALPN protocol, if any.
@@ -767,7 +766,7 @@ impl Connection {
     /// authentication. `None` before that signature was verified, on a
     /// resumed session (no signature), and on a server the client did not
     /// authenticate to.
-    pub fn peer_signature_scheme(&self) -> Option<u16> {
+    pub fn peer_signature_scheme(&self) -> Option<SignatureScheme> {
         self.engine.negotiated().peer_signature_scheme
     }
 
@@ -848,21 +847,15 @@ impl Connection {
         self.engine.negotiated().extended_master_secret
     }
 
-    /// RFC 7250: `true` when the peer authenticated with a raw public key
-    /// (a bare `SubjectPublicKeyInfo`) rather than an X.509 chain - the
-    /// negotiated `server_certificate_type` on a client, the negotiated
-    /// `client_certificate_type` on a server. `false` when the peer sent
-    /// X.509, sent nothing (a resumed handshake, an anonymous client) or
-    /// on TLS 1.2.
-    pub fn peer_raw_public_key(&self) -> bool {
-        self.engine.negotiated().peer_raw_public_key
+    /// RFC 7250 server certificate format, defaulting to X.509 before selection.
+    pub fn negotiated_server_cert_type(&self) -> super::CertType {
+        self.engine.negotiated().server_cert_type
     }
 
-    /// RFC 7250: `true` when this side's own identity went out as a raw
-    /// public key (a client's mTLS identity, a server's identity) rather
-    /// than an X.509 chain.
-    pub fn own_raw_public_key(&self) -> bool {
-        self.engine.negotiated().own_raw_public_key
+    /// RFC 7250 client certificate format, defaulting to X.509 before selection.
+    /// A format does not imply the client presented a certificate.
+    pub fn negotiated_client_cert_type(&self) -> super::CertType {
+        self.engine.negotiated().client_cert_type
     }
 
     /// Client: the DER `OCSPResponse` the server stapled (RFC 6066 §8 /
@@ -888,34 +881,5 @@ impl Connection {
         } else {
             None
         }
-    }
-}
-
-/// Maps an IANA cipher-suite wire code to its registered name. Covers
-/// every suite this crate negotiates; unknown codes resolve to
-/// `"UNKNOWN"` so the function is total.
-fn cipher_suite_name(id: u16) -> &'static str {
-    match id {
-        0x1301 => "TLS_AES_128_GCM_SHA256",
-        0x1302 => "TLS_AES_256_GCM_SHA384",
-        0x1303 => "TLS_CHACHA20_POLY1305_SHA256",
-        0xC02B => "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
-        0xC02C => "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
-        0xC02F => "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
-        0xC030 => "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
-        0xCCA8 => "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
-        0xCCA9 => "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
-        // Legacy CBC suites: named for the peer's offer, never negotiated.
-        0x000A => "TLS_RSA_WITH_3DES_EDE_CBC_SHA",
-        0x002F => "TLS_RSA_WITH_AES_128_CBC_SHA",
-        0x0035 => "TLS_RSA_WITH_AES_256_CBC_SHA",
-        0x003C => "TLS_RSA_WITH_AES_128_CBC_SHA256",
-        0x003D => "TLS_RSA_WITH_AES_256_CBC_SHA256",
-        0xC012 => "TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA",
-        0xC013 => "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
-        0xC014 => "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
-        0xC027 => "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256",
-        0xC028 => "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA256",
-        _ => "UNKNOWN",
     }
 }

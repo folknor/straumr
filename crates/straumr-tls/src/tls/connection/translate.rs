@@ -150,7 +150,7 @@ fn tls13_client_config(cfg: &Config) -> Result<super::super::conn::ClientConfig,
         }
         cc.groups = groups.iter().map(|g| g.to_wire()).collect();
     }
-    cc.cipher_suites = cipher_suites.map(<[u16]>::to_vec);
+    cc.cipher_suites = cipher_suites.map(<[_]>::to_vec);
     // Offer TLS 1.2 alongside 1.3 when the configured range spans down
     // to 1.2 - so a 1.2-only server can negotiate and the engine can
     // downgrade, whatever session is stored. Pinned `min == 1.3` keeps
@@ -180,8 +180,8 @@ fn tls13_client_config(cfg: &Config) -> Result<super::super::conn::ClientConfig,
             id.key.clone(),
         ));
     }
-    cc = cc.with_server_cert_type_preference(server_cert_type_preference.to_vec());
-    cc = cc.with_client_cert_type_preference(client_cert_type_preference.to_vec());
+    cc = cc.with_server_cert_type_preference(server_cert_type_preference.clone());
+    cc = cc.with_client_cert_type_preference(client_cert_type_preference.clone());
     for spki in expected_raw_public_keys {
         cc = cc.add_expected_raw_public_key(spki.clone());
     }
@@ -227,21 +227,20 @@ pub(super) fn build_tls13_client(
     super::super::conn::ClientConnection::new(cc, server_name, &mut config_rng(cfg)?)
 }
 
-fn groups12(
-    groups: Option<&[super::super::NamedGroup]>,
-) -> Result<Vec<super::super::codec::NamedGroup>, Error> {
+fn groups12(groups: Option<&[super::super::NamedGroup]>) -> Vec<super::super::codec::NamedGroup> {
     let Some(groups) = groups else {
-        return Ok(super::super::conn::GROUPS_12.to_vec());
+        return super::super::codec::NamedGroup::TLS12.to_vec();
     };
     let wire: Vec<_> = groups
         .iter()
         .map(|g| g.to_wire())
-        .filter(|g| super::super::conn::GROUPS_12.contains(g))
+        .filter(|g| super::super::codec::NamedGroup::TLS12.contains(g))
         .collect();
-    if wire.is_empty() {
-        return Err(Error::HandshakeFailure);
-    }
-    Ok(wire)
+    debug_assert!(
+        !wire.is_empty(),
+        "version_plan excludes TLS 1.2 without a usable group"
+    );
+    wire
 }
 
 /// Assembles the per-engine TLS 1.2 client config from the public `Config`.
@@ -301,11 +300,11 @@ fn tls12_client_config(cfg: &Config) -> Result<super::super::conn::ClientConfig1
     let _ = (min_version, max_version);
 
     let mut cc = super::super::conn::ClientConfig12::new(roots.clone());
-    cc.groups = groups12(key_exchange_groups)?;
+    cc.groups = groups12(key_exchange_groups);
     cc.clock = Arc::clone(clock);
     cc.verify_certificates = verify_certificates;
     cc.certificate_verifier = client_verifier(cfg, certificate_verifier);
-    cc.cipher_suites = cipher_suites.map(<[u16]>::to_vec);
+    cc.cipher_suites = cipher_suites.map(<[_]>::to_vec);
     if !alpn_protocols.is_empty() {
         cc = cc.with_alpn(alpn_protocols.to_vec());
     }
@@ -329,8 +328,8 @@ fn tls12_client_config(cfg: &Config) -> Result<super::super::conn::ClientConfig1
     // RFC 7250 raw public keys, forwarded exactly as to the TLS 1.3 engine so
     // a version-spanning handshake authenticates the peer the same way
     // whichever version is negotiated.
-    cc = cc.with_server_cert_type_preference(server_cert_type_preference.to_vec());
-    cc = cc.with_client_cert_type_preference(client_cert_type_preference.to_vec());
+    cc = cc.with_server_cert_type_preference(server_cert_type_preference.clone());
+    cc = cc.with_client_cert_type_preference(client_cert_type_preference.clone());
     for spki in expected_raw_public_keys {
         cc = cc.add_expected_raw_public_key(spki.clone());
     }
@@ -501,8 +500,8 @@ fn tls13_server_config(cfg: &Config) -> Result<super::super::conn::ServerConfig,
     if let Some(ocsp) = stapled_ocsp_response {
         sc = sc.with_stapled_ocsp_response(ocsp.to_vec());
     }
-    sc = sc.with_server_cert_type_preference(server_cert_type_preference.to_vec());
-    sc = sc.with_client_cert_type_preference(client_cert_type_preference.to_vec());
+    sc = sc.with_server_cert_type_preference(server_cert_type_preference.clone());
+    sc = sc.with_client_cert_type_preference(client_cert_type_preference.clone());
     if let Some(spki) = raw_public_key_spki {
         sc = sc.with_raw_public_key_spki(spki.to_vec());
     }
@@ -523,18 +522,11 @@ fn tls13_server_config(cfg: &Config) -> Result<super::super::conn::ServerConfig,
         sc = sc.with_groups(groups.iter().map(|g| g.to_wire()).collect());
     }
     if let Some(list) = cipher_suites {
-        // The server's accept-set and preference order (see
-        // `Config::cipher_suites`); fail closed like the client when nothing
-        // usable is left, rather than widening back to the full set.
-        let supported: Vec<super::super::codec::CipherSuite> =
-            super::super::crypto::supported_suites()
-                .iter()
-                .map(|s| s.suite)
-                .collect();
-        sc = sc.with_cipher_suites(super::super::conn::select_offered_suites(
-            &Some(list.to_vec()),
-            &supported,
-        )?);
+        sc.cipher_suites = list
+            .iter()
+            .map(|s| s.params())
+            .filter(|s| s.version() == ProtocolVersion::TLSv1_3)
+            .collect();
     }
     sc = sc.with_client_cipher_order(!prefer_server_cipher_order);
     if let Some(t) = verification_time {
@@ -542,31 +534,6 @@ fn tls13_server_config(cfg: &Config) -> Result<super::super::conn::ServerConfig,
     }
     sc.key_log = key_log.clone();
     Ok(sc)
-}
-
-/// Every cipher suite the TLS 1.2 server engine can negotiate: the AEAD
-/// suites.
-fn tls12_server_suites() -> Vec<super::super::codec::CipherSuite> {
-    super::super::conn::SUITES_12
-        .iter()
-        .map(|s| s.suite)
-        .collect()
-}
-
-/// Whether a [`Config::cipher_suites`] restriction leaves the server a
-/// TLS 1.3 suite (`None` - no restriction - always does).
-pub(crate) fn restriction_allows_tls13(list: Option<&[u16]>) -> bool {
-    list.is_none_or(|l| {
-        super::super::crypto::supported_suites()
-            .iter()
-            .any(|s| l.contains(&s.suite.0))
-    })
-}
-
-/// Whether a [`Config::cipher_suites`] restriction leaves the server a suite
-/// the TLS 1.2 engine implements.
-pub(crate) fn restriction_allows_tls12(list: Option<&[u16]>) -> bool {
-    list.is_none_or(|l| tls12_server_suites().iter().any(|s| l.contains(&s.0)))
 }
 
 /// The TLS 1.3 server engine configuration, translated once per `Config`
@@ -673,20 +640,20 @@ fn tls12_server_config(cfg: &Config) -> Result<super::super::conn::ServerConfig1
     // actually TLS-1.3-capable (a version-spanning server). A pinned `max=1.2`
     // server must not, or 1.3-capable clients would abort - and neither must
     // a server whose `cipher_suites` leave it no TLS 1.3 suite.
-    sc.groups = groups12(key_exchange_groups)?;
+    sc.groups = groups12(key_exchange_groups);
     sc = sc.with_ticket_lifetime(ticket_lifetime);
     sc = sc.with_supports_tls13(
-        max_version == ProtocolVersion::TLSv1_3 && restriction_allows_tls13(cipher_suites),
+        max_version == ProtocolVersion::TLSv1_3
+            && super::super::crypto::restriction_allows(cipher_suites, ProtocolVersion::TLSv1_3),
     );
     sc.clock = Arc::clone(clock);
     sc.certificate_verifier = certificate_verifier.clone();
     if let Some(list) = cipher_suites {
-        // The accept-set and preference order (see `Config::cipher_suites`);
-        // fail closed when it names nothing this engine implements.
-        sc = sc.with_cipher_suites(super::super::conn::select_offered_suites(
-            &Some(list.to_vec()),
-            &tls12_server_suites(),
-        )?);
+        sc.cipher_suites = list
+            .iter()
+            .map(|s| s.params())
+            .filter(|s| s.version() == ProtocolVersion::TLSv1_2)
+            .collect();
     }
     sc = sc.with_client_cipher_order(!prefer_server_cipher_order);
     if !alpn_protocols.is_empty() {
@@ -713,8 +680,8 @@ fn tls12_server_config(cfg: &Config) -> Result<super::super::conn::ServerConfig1
         sc = sc.with_verification_time(t.clone());
     }
     // RFC 7250 raw public keys, forwarded exactly as to the TLS 1.3 engine.
-    sc = sc.with_server_cert_type_preference(server_cert_type_preference.to_vec());
-    sc = sc.with_client_cert_type_preference(client_cert_type_preference.to_vec());
+    sc = sc.with_server_cert_type_preference(server_cert_type_preference.clone());
+    sc = sc.with_client_cert_type_preference(client_cert_type_preference.clone());
     if let Some(spki) = raw_public_key_spki {
         sc = sc.with_raw_public_key_spki(spki.to_vec());
     }

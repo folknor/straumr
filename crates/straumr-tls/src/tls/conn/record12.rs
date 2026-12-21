@@ -10,13 +10,13 @@
 //!
 //! [`ConnectionCore`]: super::common::ConnectionCore
 
-use super::client12::SuiteParams12;
 use super::common::CloseReason;
 use super::common::RecordBuffers;
 use crate::tls::codec::{
     AlertAction, InboundAlertPolicy, MAX_FRAGMENT, MAX_PLAINTEXT_FRAGMENT, ParsedRecord, Random,
     fragments, is_legal_record_version, read_record_with_max, write_record,
 };
+use crate::tls::crypto::SuiteParams;
 use crate::tls::crypto::record_prot::RecordProtection;
 use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
 use alloc::vec::Vec;
@@ -386,7 +386,7 @@ pub(crate) fn record_fragment_cap(peer_limit: Option<u16>) -> usize {
 /// both randoms.
 #[derive(Clone, Copy)]
 pub(crate) struct Hello12 {
-    pub(crate) suite: SuiteParams12,
+    pub(crate) suite: SuiteParams,
     pub(crate) client_random: Random,
     pub(crate) server_random: Random,
 }

@@ -37,12 +37,17 @@ pub enum NamedGroup {
 
 impl NamedGroup {
     /// Default offer in order of preference.
-    pub const ALL: [NamedGroup; 4] = [
-        NamedGroup::X25519MlKem768,
-        NamedGroup::X25519,
-        NamedGroup::Secp256r1,
-        NamedGroup::Secp384r1,
-    ];
+    pub const ALL: [Self; super::codec::NamedGroup::TLS13.len()] = {
+        let groups = super::codec::NamedGroup::TLS13;
+        let mut result = [Self::X25519; super::codec::NamedGroup::TLS13.len()];
+        let mut i = 0;
+        while i < groups.len() {
+            result[i] =
+                Self::from_wire(groups[i]).expect("implemented group needs a public identity");
+            i += 1;
+        }
+        result
+    };
 
     /// The IANA group name.
     pub fn name(self) -> &'static str {
@@ -77,7 +82,7 @@ impl NamedGroup {
 
     /// The group behind an internal wire codepoint, when it is one the
     /// engines implement.
-    pub(crate) fn from_wire(g: super::codec::NamedGroup) -> Option<Self> {
+    pub(crate) const fn from_wire(g: super::codec::NamedGroup) -> Option<Self> {
         match g {
             super::codec::NamedGroup::SECP256R1 => Some(NamedGroup::Secp256r1),
             super::codec::NamedGroup::SECP384R1 => Some(NamedGroup::Secp384r1),

@@ -209,6 +209,23 @@ pub(crate) fn finished_verify_data(
     out
 }
 
+/// Compare the PRF output after the record engine checks framing and CCS.
+pub(crate) fn verify_finished(
+    hash: HashAlg,
+    master: &[u8; 48],
+    label: &[u8],
+    transcript_hash: &[u8],
+    body: &[u8],
+) -> Result<(), crate::tls::Error> {
+    use crate::ct::ConstantTimeEq;
+    let expected = finished_verify_data(hash, master, label, transcript_hash);
+    if bool::from(expected.as_slice().ct_eq(body)) {
+        Ok(())
+    } else {
+        Err(crate::tls::Error::HandshakeFailure)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,6 +290,29 @@ mod tests {
     }
 
     /// `finished_verify_data` is exactly 12 bytes and depends on its inputs.
+    #[test]
+    fn finished_verification_binds_role_and_transcript() {
+        let master = [0x55; 48];
+        for hash in [HashAlg::Sha256, HashAlg::Sha384] {
+            let transcript = hash.hash(b"handshake");
+            let th = transcript.as_slice();
+            let body = finished_verify_data(hash, &master, b"client finished", th);
+            assert_eq!(
+                verify_finished(hash, &master, b"client finished", th, &body),
+                Ok(())
+            );
+            for (label, transcript) in [
+                (b"server finished", th),
+                (b"client finished", hash.hash(b"other").as_slice()),
+            ] {
+                assert_eq!(
+                    verify_finished(hash, &master, label, transcript, &body),
+                    Err(crate::tls::Error::HandshakeFailure)
+                );
+            }
+        }
+    }
+
     #[test]
     fn finished_verify_data_is_12_bytes() {
         let master = [0x55u8; 48];

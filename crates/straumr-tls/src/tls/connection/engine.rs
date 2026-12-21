@@ -8,6 +8,8 @@
 //! raw public keys. The facade keeps what is not the engine's: lifecycle,
 //! the signing broker and resumption evidence.
 
+use crate::signature_registry::SignatureScheme;
+use crate::tls::SupportedCipherSuite;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -27,11 +29,11 @@ use super::ConfigRng;
 #[derive(Default)]
 pub(super) struct Negotiated<'a> {
     pub(super) version: Option<ProtocolVersion>,
-    pub(super) cipher_suite: Option<u16>,
+    pub(super) cipher_suite: Option<SupportedCipherSuite>,
     pub(super) group: Option<super::super::codec::NamedGroup>,
     pub(super) alpn: Option<&'a [u8]>,
     pub(super) peer_certificates: &'a [Vec<u8>],
-    pub(super) peer_signature_scheme: Option<u16>,
+    pub(super) peer_signature_scheme: Option<SignatureScheme>,
     pub(super) hello_retry_request: bool,
     pub(super) psk_mode: Option<PskKeyExchangeMode>,
     pub(super) external_psk_identity: Option<&'a [u8]>,
@@ -43,8 +45,8 @@ pub(super) struct Negotiated<'a> {
     pub(super) sent_key_updates: u32,
     /// TLS 1.2 only, and only once the handshake completed.
     pub(super) extended_master_secret: Option<bool>,
-    pub(super) peer_raw_public_key: bool,
-    pub(super) own_raw_public_key: bool,
+    pub(super) server_cert_type: crate::tls::CertType,
+    pub(super) client_cert_type: crate::tls::CertType,
     pub(super) peer_ocsp_response: Option<&'a [u8]>,
     pub(super) record_size_limit: bool,
 }
@@ -89,7 +91,7 @@ pub(super) trait SessionEngine: Send {
     }
     /// The external `CertificateVerify` the engine is parked on: scheme and
     /// signature input.
-    fn pending_signature(&self) -> Option<(u16, Vec<u8>)> {
+    fn pending_signature(&self) -> Option<(SignatureScheme, Vec<u8>)> {
         None
     }
     fn provide_signature(&mut self, _signature: &[u8]) -> Result<(), Error> {
@@ -115,8 +117,6 @@ pub(super) trait SessionEngine: Send {
 fn context12(context: &[u8]) -> Option<&[u8]> {
     (!context.is_empty()).then_some(context)
 }
-
-const RAW_PUBLIC_KEY: u8 = super::super::codec::cert_type::RAW_PUBLIC_KEY;
 
 impl SessionEngine for ClientConnection {
     fn feed(&mut self, wire: &[u8]) -> Result<(), Error> {
@@ -174,9 +174,8 @@ impl SessionEngine for ClientConnection {
             peer_key_updates: self.peer_key_updates(),
             sent_key_updates: self.sent_key_updates(),
             extended_master_secret: None,
-            peer_raw_public_key: self.negotiated_server_cert_type() == RAW_PUBLIC_KEY
-                && !self.peer_certificates().is_empty(),
-            own_raw_public_key: self.negotiated_client_cert_type() == RAW_PUBLIC_KEY,
+            server_cert_type: self.negotiated_server_cert_type(),
+            client_cert_type: self.negotiated_client_cert_type(),
             peer_ocsp_response: self.peer_ocsp_response(),
             record_size_limit: self.record_size_limit_negotiated(),
         }
@@ -187,7 +186,7 @@ impl SessionEngine for ClientConnection {
     fn take_session(&mut self) -> Option<ResumptionSessionKind> {
         ClientConnection::take_session(self).map(ResumptionSessionKind::Tls13)
     }
-    fn pending_signature(&self) -> Option<(u16, Vec<u8>)> {
+    fn pending_signature(&self) -> Option<(SignatureScheme, Vec<u8>)> {
         ClientConnection::pending_signature(self)
     }
     fn provide_signature(&mut self, signature: &[u8]) -> Result<(), Error> {
@@ -254,9 +253,8 @@ impl SessionEngine for ServerConnection<ConfigRng> {
             peer_key_updates: self.peer_key_updates(),
             sent_key_updates: self.sent_key_updates(),
             extended_master_secret: None,
-            peer_raw_public_key: self.negotiated_client_cert_type() == RAW_PUBLIC_KEY
-                && !self.peer_certificates().is_empty(),
-            own_raw_public_key: self.negotiated_server_cert_type() == RAW_PUBLIC_KEY,
+            server_cert_type: self.negotiated_server_cert_type(),
+            client_cert_type: self.negotiated_client_cert_type(),
             peer_ocsp_response: None,
             record_size_limit: self.record_size_limit_negotiated(),
         }
@@ -267,7 +265,7 @@ impl SessionEngine for ServerConnection<ConfigRng> {
     fn take_early_data(&mut self) -> Vec<u8> {
         ServerConnection::take_early_data(self)
     }
-    fn pending_signature(&self) -> Option<(u16, Vec<u8>)> {
+    fn pending_signature(&self) -> Option<(SignatureScheme, Vec<u8>)> {
         ServerConnection::pending_signature(self)
     }
     fn provide_signature(&mut self, signature: &[u8]) -> Result<(), Error> {
@@ -330,6 +328,8 @@ impl SessionEngine for ClientConnection12 {
             peer_certificates: self.peer_certificates(),
             peer_signature_scheme: self.peer_signature_scheme(),
             resumed: self.did_resume(),
+            server_cert_type: self.negotiated_server_cert_type,
+            client_cert_type: self.negotiated_client_cert_type,
             extended_master_secret: self.is_handshake_complete().then(|| self.ems_negotiated()),
             peer_ocsp_response: self.peer_ocsp_response(),
             ..Negotiated::default()
@@ -388,6 +388,8 @@ impl SessionEngine for ServerConnection12<ConfigRng> {
             peer_certificates: self.peer_certificates(),
             peer_signature_scheme: self.peer_signature_scheme(),
             resumed: self.did_resume(),
+            server_cert_type: self.negotiated_server_cert_type,
+            client_cert_type: self.negotiated_client_cert_type,
             extended_master_secret: self.is_handshake_complete().then(|| self.ems_negotiated()),
             ..Negotiated::default()
         }

@@ -1,5 +1,6 @@
 //! Connection state machines over the sans-I/O [`ConnectionCore`].
 
+use crate::tls::SupportedCipherSuite;
 mod client;
 mod client12;
 mod common;
@@ -14,16 +15,14 @@ pub(crate) use client::ClientConfig;
 // engine's ECH outcome from outside this module.
 #[allow(unused_imports)]
 pub(crate) use client::{
-    ClientCertConfig, ClientConnection, DEFAULT_GROUPS, DEFAULT_SHARE_GROUPS,
-    ReceivedSessionTicket, SUPPORTED_GROUPS, select_offered_groups,
+    ClientCertConfig, ClientConnection, DEFAULT_SHARE_GROUPS, ReceivedSessionTicket,
+    select_offered_groups,
 };
 pub(crate) use client12::ClientConfig12;
 pub(crate) use client12::ClientConnection12;
 pub(crate) use resume::client::{ResumptionSessionKind, StoredSession, StoredSession12};
 // The buffer hand-over behind `Connection::pop_into` and `recv_into`.
 pub(crate) use common::drain_into;
-// The TLS 1.2 suite and group tables, for the version-spanning connection.
-pub(crate) use client12::{GROUPS_12, SUITES_12, lookup_suite_12};
 pub use server::ReplayWindow;
 pub(crate) use server::ServerConfig;
 pub(crate) use server::ServerConnection;
@@ -93,7 +92,7 @@ impl PskOutcome {
 /// versions are simply never negotiated because none of their suites are
 /// offered.
 pub(crate) fn select_offered_suites(
-    restriction: &Option<Vec<u16>>,
+    restriction: &Option<Vec<SupportedCipherSuite>>,
     supported: &[CipherSuite],
 ) -> Result<Vec<CipherSuite>, crate::tls::Error> {
     match restriction {
@@ -101,7 +100,7 @@ pub(crate) fn select_offered_suites(
         Some(list) => {
             let picked: Vec<CipherSuite> = list
                 .iter()
-                .map(|&id| CipherSuite(id))
+                .map(|id| id.params().suite)
                 .filter(|s| supported.contains(s))
                 .collect();
             if picked.is_empty() {
@@ -165,8 +164,12 @@ mod select_suites_tests {
 
     #[test]
     fn restriction_filters_and_reorders() {
-        // Caller order wins, unknown ids dropped, supported-but-unlisted dropped.
-        let r = Some(alloc::vec![0x1303u16, 0x9999, 0x1301]);
+        // Caller order wins, other versions dropped, supported-but-unlisted dropped.
+        let r = Some(alloc::vec![
+            crate::tls::SupportedCipherSuite::ChaCha20Poly1305Sha256,
+            crate::tls::SupportedCipherSuite::EcdheRsaAes256GcmSha384,
+            crate::tls::SupportedCipherSuite::Aes128GcmSha256
+        ]);
         assert_eq!(select_offered_suites(&r, &[A, B, C]), Ok(alloc::vec![C, A]));
     }
 
@@ -176,7 +179,10 @@ mod select_suites_tests {
         // suite the engine could offer. Widening back to the full set here
         // would let a typo'd suite ID silently re-enable everything the
         // caller meant to disable, so this must error instead.
-        let r = Some(alloc::vec![0x1301u16, 0x1302]);
+        let r = Some(alloc::vec![
+            crate::tls::SupportedCipherSuite::Aes128GcmSha256,
+            crate::tls::SupportedCipherSuite::Aes256GcmSha384
+        ]);
         let tls12 = [CipherSuite(0xC02F), CipherSuite(0xC030)];
         assert_eq!(
             select_offered_suites(&r, &tls12),
@@ -820,7 +826,7 @@ mod loopback_tests {
     /// and verify paths all line up.
     #[test]
     fn server_raw_public_key_loopback() {
-        use crate::tls::codec::cert_type;
+        use crate::tls::{CertType, CertTypePreference};
         use crate::x509::AnyPublicKey;
 
         // Generate an Ed25519 server identity. The SPKI is the public key
@@ -833,10 +839,10 @@ mod loopback_tests {
 
         let server_config = ServerConfig::with_ed25519(alloc::vec::Vec::new(), key)
             .with_raw_public_key_spki(spki.clone())
-            .with_server_cert_type_preference(alloc::vec![
-                cert_type::RAW_PUBLIC_KEY,
-                cert_type::X509,
-            ]);
+            .with_server_cert_type_preference(CertTypePreference::new(&[
+                CertType::RawPublicKey,
+                CertType::X509,
+            ]));
 
         let mut crng = HmacDrbg::<Sha256>::new(b"rpk-client", b"nonce", &[]);
         let srng = HmacDrbg::<Sha256>::new(b"rpk-server", b"nonce", &[]);
@@ -845,10 +851,10 @@ mod loopback_tests {
         // server's SPKI on an allowlist. `RootCertStore` stays empty -
         // there's no PKI to consult when RPK is in use.
         let client_cfg = client_config(RootCertStore::new())
-            .with_server_cert_type_preference(alloc::vec![
-                cert_type::RAW_PUBLIC_KEY,
-                cert_type::X509,
-            ])
+            .with_server_cert_type_preference(CertTypePreference::new(&[
+                CertType::RawPublicKey,
+                CertType::X509,
+            ]))
             .add_expected_raw_public_key(spki.clone());
         let mut client = ClientConnection::new(client_cfg, "loopback.example", &mut crng).unwrap();
         let mut server = ServerConnection::new(server_config, srng);
@@ -900,7 +906,7 @@ mod loopback_tests {
     /// client send path that previously only emitted X.509.
     #[test]
     fn client_raw_public_key_mtls_loopback() {
-        use crate::tls::codec::cert_type;
+        use crate::tls::{CertType, CertTypePreference};
         use crate::tls::{ClientCertConfig, RootCertStore};
         use crate::x509::AnyPublicKey;
 
@@ -918,10 +924,10 @@ mod loopback_tests {
         // instead (without one the server refuses to negotiate RPK at all).
         let server_config = server_config
             .with_client_auth(RootCertStore::new(), true)
-            .with_client_cert_type_preference(alloc::vec![
-                cert_type::RAW_PUBLIC_KEY,
-                cert_type::X509,
-            ])
+            .with_client_cert_type_preference(CertTypePreference::new(&[
+                CertType::RawPublicKey,
+                CertType::X509,
+            ]))
             .add_expected_client_raw_public_key(client_spki.clone());
 
         // Client: trust the server cert; present RPK (no X.509 chain sent).
@@ -930,10 +936,10 @@ mod loopback_tests {
         let cc = ClientCertConfig::with_ed25519(alloc::vec::Vec::new(), client_key);
         let client_cfg = client_config(roots)
             .with_client_cert(cc)
-            .with_client_cert_type_preference(alloc::vec![
-                cert_type::RAW_PUBLIC_KEY,
-                cert_type::X509,
-            ])
+            .with_client_cert_type_preference(CertTypePreference::new(&[
+                CertType::RawPublicKey,
+                CertType::X509,
+            ]))
             .with_client_raw_public_key_spki(client_spki.clone());
 
         let mut crng = HmacDrbg::<Sha256>::new(b"crpk-client", b"nonce", &[]);
@@ -978,7 +984,7 @@ mod loopback_tests {
     /// `client_certificate_type = RawPublicKey`.
     #[test]
     fn server_rejects_untrusted_client_raw_public_key() {
-        use crate::tls::codec::cert_type;
+        use crate::tls::{CertType, CertTypePreference};
         use crate::tls::{ClientCertConfig, RootCertStore};
         use crate::x509::AnyPublicKey;
 
@@ -993,10 +999,10 @@ mod loopback_tests {
 
             let mut server_config = server_config
                 .with_client_auth(RootCertStore::new(), true)
-                .with_client_cert_type_preference(alloc::vec![
-                    cert_type::RAW_PUBLIC_KEY,
-                    cert_type::X509,
-                ]);
+                .with_client_cert_type_preference(CertTypePreference::new(&[
+                    CertType::RawPublicKey,
+                    CertType::X509,
+                ]));
             if let Some(spki) = allowlist {
                 server_config = server_config.add_expected_client_raw_public_key(spki);
             }
@@ -1006,10 +1012,10 @@ mod loopback_tests {
             let cc = ClientCertConfig::with_ed25519(alloc::vec::Vec::new(), client_key);
             let client_cfg = client_config(roots)
                 .with_client_cert(cc)
-                .with_client_cert_type_preference(alloc::vec![
-                    cert_type::RAW_PUBLIC_KEY,
-                    cert_type::X509,
-                ])
+                .with_client_cert_type_preference(CertTypePreference::new(&[
+                    CertType::RawPublicKey,
+                    CertType::X509,
+                ]))
                 .with_client_raw_public_key_spki(client_spki);
 
             let mut crng = HmacDrbg::<Sha256>::new(b"crpk-untrusted-c", b"nonce", &[]);
@@ -1062,7 +1068,7 @@ mod loopback_tests {
     /// `CertificateVerify` time with `BadCertificate`.
     #[test]
     fn server_raw_public_key_allowlist_mismatch() {
-        use crate::tls::codec::cert_type;
+        use crate::tls::{CertType, CertTypePreference};
         use crate::x509::AnyPublicKey;
 
         let mut keygen_rng = HmacDrbg::<Sha256>::new(b"rpk-server-key", b"nonce", &[]);
@@ -1078,13 +1084,13 @@ mod loopback_tests {
 
         let server_config = ServerConfig::with_ed25519(alloc::vec::Vec::new(), key)
             .with_raw_public_key_spki(real_spki)
-            .with_server_cert_type_preference(alloc::vec![cert_type::RAW_PUBLIC_KEY]);
+            .with_server_cert_type_preference(CertTypePreference::new(&[CertType::RawPublicKey]));
 
         let mut crng = HmacDrbg::<Sha256>::new(b"rpk-mismatch-client", b"nonce", &[]);
         let srng = HmacDrbg::<Sha256>::new(b"rpk-mismatch-server", b"nonce", &[]);
 
         let client_cfg = client_config(RootCertStore::new())
-            .with_server_cert_type_preference(alloc::vec![cert_type::RAW_PUBLIC_KEY])
+            .with_server_cert_type_preference(CertTypePreference::new(&[CertType::RawPublicKey]))
             .add_expected_raw_public_key(pinned_spki);
         let mut client = ClientConnection::new(client_cfg, "loopback.example", &mut crng).unwrap();
         let mut server = ServerConnection::new(server_config, srng);
@@ -1100,7 +1106,7 @@ mod loopback_tests {
     /// trust over a bare key without an out-of-band identity policy.
     #[test]
     fn server_raw_public_key_empty_allowlist_rejects() {
-        use crate::tls::codec::cert_type;
+        use crate::tls::{CertType, CertTypePreference};
         use crate::x509::AnyPublicKey;
 
         let mut keygen_rng = HmacDrbg::<Sha256>::new(b"rpk-server-key", b"nonce", &[]);
@@ -1109,13 +1115,13 @@ mod loopback_tests {
 
         let server_config = ServerConfig::with_ed25519(alloc::vec::Vec::new(), key)
             .with_raw_public_key_spki(spki)
-            .with_server_cert_type_preference(alloc::vec![cert_type::RAW_PUBLIC_KEY]);
+            .with_server_cert_type_preference(CertTypePreference::new(&[CertType::RawPublicKey]));
 
         let mut crng = HmacDrbg::<Sha256>::new(b"rpk-empty-client", b"nonce", &[]);
         let srng = HmacDrbg::<Sha256>::new(b"rpk-empty-server", b"nonce", &[]);
 
         let client_cfg = client_config(RootCertStore::new())
-            .with_server_cert_type_preference(alloc::vec![cert_type::RAW_PUBLIC_KEY]);
+            .with_server_cert_type_preference(CertTypePreference::new(&[CertType::RawPublicKey]));
         // No add_expected_raw_public_key - allowlist intentionally empty.
         let mut client = ClientConnection::new(client_cfg, "loopback.example", &mut crng).unwrap();
         let mut server = ServerConnection::new(server_config, srng);
@@ -1135,7 +1141,7 @@ mod loopback_tests {
     /// negotiates RPK but is told to stay silent about it.
     #[test]
     fn client_offering_only_raw_public_key_aborts_when_server_is_silent() {
-        use crate::tls::codec::cert_type;
+        use crate::tls::{CertType, CertTypePreference};
         use crate::x509::AnyPublicKey;
 
         let mut keygen_rng = HmacDrbg::<Sha256>::new(b"rpk-silent-key", b"nonce", &[]);
@@ -1143,15 +1149,15 @@ mod loopback_tests {
         let spki = AnyPublicKey::Ed25519(key.public_key()).to_spki_der();
         let server_config = ServerConfig::with_ed25519(alloc::vec::Vec::new(), key)
             .with_raw_public_key_spki(spki.clone())
-            .with_server_cert_type_preference(alloc::vec![
-                cert_type::RAW_PUBLIC_KEY,
-                cert_type::X509,
-            ]);
+            .with_server_cert_type_preference(CertTypePreference::new(&[
+                CertType::RawPublicKey,
+                CertType::X509,
+            ]));
 
         let mut crng = HmacDrbg::<Sha256>::new(b"rpk-silent-client", b"nonce", &[]);
         let srng = HmacDrbg::<Sha256>::new(b"rpk-silent-server", b"nonce", &[]);
         let client_cfg = client_config(RootCertStore::new())
-            .with_server_cert_type_preference(alloc::vec![cert_type::RAW_PUBLIC_KEY])
+            .with_server_cert_type_preference(CertTypePreference::new(&[CertType::RawPublicKey]))
             .add_expected_raw_public_key(spki);
         let mut client = ClientConnection::new(client_cfg, "loopback.example", &mut crng).unwrap();
         let mut server = ServerConnection::new(server_config, srng);
@@ -1194,12 +1200,12 @@ mod loopback_tests {
     /// terminates with `handshake_failure`.
     #[test]
     fn server_raw_public_key_no_overlap_fails() {
-        use crate::tls::codec::cert_type;
+        use crate::tls::{CertType, CertTypePreference};
 
         // Server configured with X.509 only (no raw_public_key_spki).
         let (server_config, _cert_der) = ed25519_server();
-        let server_config =
-            server_config.with_server_cert_type_preference(alloc::vec![cert_type::X509]);
+        let server_config = server_config
+            .with_server_cert_type_preference(CertTypePreference::new(&[CertType::X509]));
 
         let mut crng = HmacDrbg::<Sha256>::new(b"rpk-noov-client", b"nonce", &[]);
         let srng = HmacDrbg::<Sha256>::new(b"rpk-noov-server", b"nonce", &[]);
@@ -1207,7 +1213,7 @@ mod loopback_tests {
         // Client offers RPK only, so no overlap with the server's
         // accept-set.
         let client_cfg = client_config(RootCertStore::new())
-            .with_server_cert_type_preference(alloc::vec![cert_type::RAW_PUBLIC_KEY]);
+            .with_server_cert_type_preference(CertTypePreference::new(&[CertType::RawPublicKey]));
         let mut client = ClientConnection::new(client_cfg, "loopback.example", &mut crng).unwrap();
         let mut server = ServerConnection::new(server_config, srng);
 
@@ -1809,11 +1815,7 @@ mod loopback_tests {
 
     #[test]
     fn both_roles_enforce_record_limits_under_handshake_keys() {
-        use crate::tls::{
-            ContentType, Error,
-            codec::read_record,
-            crypto::{Secret, lookup_suite},
-        };
+        use crate::tls::{ContentType, Error, codec::read_record, crypto::Secret};
         // EE echoing record_size_limit = 64, followed by an incomplete
         // Certificate. Check both a coalesced EE and a later record.
         let ee = [8, 0, 0, 8, 0, 6, 0, 28, 0, 2, 0, 64];
@@ -1834,8 +1836,7 @@ mod loopback_tests {
             let hello = read_record(&flight).unwrap().unwrap();
             client.read_tls(&flight[..hello.len]);
             client.process_new_packets().unwrap();
-            let suite =
-                lookup_suite(CipherSuite(client.negotiated_cipher_suite().unwrap())).unwrap();
+            let suite = client.negotiated_cipher_suite().unwrap().params();
             let mut sw = suite.crypter(&Secret::new(
                 &client.server_handshake_traffic_secret().unwrap(),
             ));
@@ -2011,7 +2012,7 @@ mod loopback_tests {
             .take_session()
             .expect("server should have emitted a NewSessionTicket");
         assert_eq!(session.psk.len(), 32);
-        assert_eq!(session.cipher_suite_hash, crate::tls::HashAlg::Sha256);
+        assert_eq!(session.hash(), Some(crate::tls::HashAlg::Sha256));
 
         // Phase 2: a new handshake using the stored session.
         let (server_config2, cert_der2) = rsa_server();
@@ -4905,7 +4906,7 @@ mod tls12_loopback_tests {
         }
         let policy = crate::signature_registry::SignaturePolicy::modern();
         for scheme in &tls13 {
-            let algo = crate::signature_registry::find_by_tls_scheme(scheme.0)
+            let algo = crate::signature_registry::find_by_tls_scheme(*scheme)
                 .unwrap_or_else(|| panic!("{scheme:?} offered but unknown to the registry"));
             assert!(
                 policy.permits_algorithm(algo),
@@ -5043,7 +5044,7 @@ mod tls12_loopback_tests {
     /// its `server_certificate_type` set: the config (a self-signed leaf is
     /// attached so the X.509 path stays available) and the bare SPKI it
     /// presents as a raw public key.
-    fn rpk_server12(prefs: Vec<u8>) -> (ServerConfig12, Vec<u8>) {
+    fn rpk_server12(prefs: crate::tls::CertTypePreference) -> (ServerConfig12, Vec<u8>) {
         let mut rng = HmacDrbg::<Sha256>::new(b"loopback-rpk12-key", b"nonce", &[]);
         let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
         let spki = crate::x509::AnyPublicKey::Ecdsa(key.public_key()).to_spki_der();
@@ -5075,14 +5076,16 @@ mod tls12_loopback_tests {
     /// round-trips both ways.
     #[test]
     fn tls12_server_raw_public_key_loopback() {
-        use crate::tls::codec::cert_type;
-        let (server_config, spki) =
-            rpk_server12(alloc::vec![cert_type::RAW_PUBLIC_KEY, cert_type::X509]);
+        use crate::tls::{CertType, CertTypePreference};
+        let (server_config, spki) = rpk_server12(CertTypePreference::new(&[
+            CertType::RawPublicKey,
+            CertType::X509,
+        ]));
         let client_cfg = client_config12(RootCertStore::new())
-            .with_server_cert_type_preference(alloc::vec![
-                cert_type::RAW_PUBLIC_KEY,
-                cert_type::X509,
-            ])
+            .with_server_cert_type_preference(CertTypePreference::new(&[
+                CertType::RawPublicKey,
+                CertType::X509,
+            ]))
             .add_expected_raw_public_key(spki.clone());
         let mut crng = HmacDrbg::<Sha256>::new(b"rpk12-client", b"nonce", &[]);
         let srng = HmacDrbg::<Sha256>::new(b"rpk12-server", b"nonce", &[]);
@@ -5112,16 +5115,20 @@ mod tls12_loopback_tests {
     #[test]
     fn tls12_wrong_pinned_raw_public_key_is_refused() {
         use crate::tls::Error;
-        use crate::tls::codec::cert_type;
+        use crate::tls::{CertType, CertTypePreference};
         #[expect(
             clippy::unwrap_in_result,
             reason = "Fixture setup and preliminary exchanges must succeed before the handshake outcome can be compared"
         )]
         fn attempt(verify: bool, pin: Option<Vec<u8>>) -> Result<(), Error> {
-            let (server_config, _spki) =
-                rpk_server12(alloc::vec![cert_type::RAW_PUBLIC_KEY, cert_type::X509]);
+            let (server_config, _spki) = rpk_server12(CertTypePreference::new(&[
+                CertType::RawPublicKey,
+                CertType::X509,
+            ]));
             let mut client_cfg = client_config12(RootCertStore::new())
-                .with_server_cert_type_preference(alloc::vec![cert_type::RAW_PUBLIC_KEY]);
+                .with_server_cert_type_preference(CertTypePreference::new(&[
+                    CertType::RawPublicKey,
+                ]));
             if let Some(pin) = pin {
                 client_cfg = client_cfg.add_expected_raw_public_key(pin);
             }
@@ -5133,7 +5140,7 @@ mod tls12_loopback_tests {
             let mut server = ServerConnection12::new(server_config, srng);
             drive12(&mut client, &mut server)
         }
-        let (_, spki) = rpk_server12(alloc::vec![cert_type::RAW_PUBLIC_KEY]);
+        let (_, spki) = rpk_server12(CertTypePreference::new(&[CertType::RawPublicKey]));
         let mut wrong = spki.clone();
         let last = wrong.len() - 1;
         wrong[last] ^= 0x01;
@@ -5161,8 +5168,8 @@ mod tls12_loopback_tests {
     #[test]
     fn tls12_client_raw_public_key_mtls_loopback() {
         use crate::tls::Error;
-        use crate::tls::codec::cert_type;
         use crate::tls::conn::ClientCertConfig;
+        use crate::tls::{CertType, CertTypePreference};
         #[derive(Clone, Copy)]
         enum Allow {
             Client,
@@ -5182,10 +5189,10 @@ mod tls12_loopback_tests {
                 crate::x509::AnyPublicKey::Ecdsa(client_key.public_key()).to_spki_der();
             let mut server_config = server_config
                 .with_client_auth(RootCertStore::new(), true)
-                .with_client_cert_type_preference(alloc::vec![
-                    cert_type::RAW_PUBLIC_KEY,
-                    cert_type::X509,
-                ]);
+                .with_client_cert_type_preference(CertTypePreference::new(&[
+                    CertType::RawPublicKey,
+                    CertType::X509,
+                ]));
             match allow {
                 Allow::Client => {
                     server_config =
@@ -5205,10 +5212,10 @@ mod tls12_loopback_tests {
             roots.add_der(server_der).unwrap();
             let client_cfg = client_config12(roots)
                 .with_client_cert(ClientCertConfig::with_ecdsa(Vec::new(), client_key))
-                .with_client_cert_type_preference(alloc::vec![
-                    cert_type::RAW_PUBLIC_KEY,
-                    cert_type::X509,
-                ])
+                .with_client_cert_type_preference(CertTypePreference::new(&[
+                    CertType::RawPublicKey,
+                    CertType::X509,
+                ]))
                 .with_client_raw_public_key_spki(client_spki);
             let mut crng = HmacDrbg::<Sha256>::new(b"crpk12-client", b"nonce", &[]);
             let srng = HmacDrbg::<Sha256>::new(b"crpk12-server", b"nonce", &[]);
@@ -5244,12 +5251,15 @@ mod tls12_loopback_tests {
     #[test]
     fn tls12_server_without_a_raw_public_key_refuses_a_raw_key_only_client() {
         use crate::tls::Error;
-        use crate::tls::codec::cert_type;
+        use crate::tls::{CertType, CertTypePreference};
         #[expect(
             clippy::unwrap_in_result,
             reason = "Fixture setup and preliminary exchanges must succeed before the handshake outcome can be compared"
         )]
-        fn attempt(server_prefs: Vec<u8>, client_prefs: Vec<u8>) -> Result<Vec<Vec<u8>>, Error> {
+        fn attempt(
+            server_prefs: crate::tls::CertTypePreference,
+            client_prefs: crate::tls::CertTypePreference,
+        ) -> Result<Vec<Vec<u8>>, Error> {
             let (server_config, der) = ecdsa_server12();
             let server_config = server_config.with_server_cert_type_preference(server_prefs);
             let mut roots = RootCertStore::new();
@@ -5266,9 +5276,9 @@ mod tls12_loopback_tests {
             assert_eq!(client.peer_certificates(), &[der][..]);
             Ok(client.peer_certificates().to_vec())
         }
-        let x509_only = alloc::vec![cert_type::X509];
-        let rpk_first = alloc::vec![cert_type::RAW_PUBLIC_KEY, cert_type::X509];
-        let rpk_only = alloc::vec![cert_type::RAW_PUBLIC_KEY];
+        let x509_only = CertTypePreference::new(&[CertType::X509]);
+        let rpk_first = CertTypePreference::new(&[CertType::RawPublicKey, CertType::X509]);
+        let rpk_only = CertTypePreference::new(&[CertType::RawPublicKey]);
         assert!(matches!(
             attempt(x509_only.clone(), rpk_only.clone()),
             Err(Error::HandshakeFailure)
@@ -5280,8 +5290,8 @@ mod tls12_loopback_tests {
         assert_eq!(attempt(rpk_first, rpk_first_client()).unwrap().len(), 1);
         assert_eq!(attempt(x509_only, rpk_first_client()).unwrap().len(), 1);
 
-        fn rpk_first_client() -> Vec<u8> {
-            alloc::vec![cert_type::RAW_PUBLIC_KEY, cert_type::X509]
+        fn rpk_first_client() -> CertTypePreference {
+            CertTypePreference::new(&[CertType::RawPublicKey, CertType::X509])
         }
     }
 
@@ -5420,7 +5430,7 @@ mod tls12_loopback_tests {
         // AES-128-GCM, so seeing 0xC030 proves the restriction took effect.
         let mut cfg = client_config12(roots);
         cfg.cipher_suites = Some(alloc::vec![
-            CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384.0
+            crate::tls::SupportedCipherSuite::EcdheRsaAes256GcmSha384
         ]);
         let mut client = ClientConnection12::new(cfg, "loopback.example", &mut crng).unwrap();
         let mut server = ServerConnection12::new(server_config, srng);
@@ -5443,7 +5453,7 @@ mod tls12_loopback_tests {
         assert!(!client.is_handshaking());
         assert_eq!(
             client.negotiated_cipher_suite(),
-            Some(CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384.0),
+            Some(crate::tls::SupportedCipherSuite::EcdheRsaAes256GcmSha384),
         );
     }
 
@@ -5922,13 +5932,13 @@ mod tls12_loopback_tests {
             assert!(!client.is_handshaking() && !server.is_handshaking());
             assert_eq!(
                 client.negotiated_cipher_suite(),
-                Some(CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256.0)
+                Some(crate::tls::SupportedCipherSuite::EcdheEcdsaAes128GcmSha256)
             );
             assert_eq!(
                 client.peer_signature_scheme(),
-                Some(SignatureScheme::ED25519.0)
+                Some(SignatureScheme::ED25519)
             );
-            assert_eq!(server.peer_signature_scheme(), Some(client_scheme.0));
+            assert_eq!(server.peer_signature_scheme(), Some(client_scheme));
             assert_eq!(server.peer_certificates().len(), 1);
 
             client.send_application_data(b"eddsa12-ping").unwrap();
@@ -6164,7 +6174,10 @@ mod tls12_loopback_tests {
                 Some(scheme) => {
                     r.unwrap();
                     assert!(!client.is_handshaking() && !server.is_handshaking());
-                    assert_eq!(client.peer_signature_scheme(), Some(scheme));
+                    assert_eq!(
+                        client.peer_signature_scheme(),
+                        Some(SignatureScheme(scheme))
+                    );
                     client.send_application_data(b"pkcs1-ping").unwrap();
                     let c = client.write_tls();
                     server.read_tls(&c);
@@ -6228,7 +6241,10 @@ mod tls12_loopback_tests {
         let mut server = ServerConnection12::new(server_config, srng);
         pump12_with(&mut client, &mut server, |_, _| {}).unwrap();
         assert!(!client.is_handshaking() && !server.is_handshaking());
-        assert_eq!(server.peer_signature_scheme(), Some(0x0401));
+        assert_eq!(
+            server.peer_signature_scheme(),
+            Some(crate::signature_registry::SignatureScheme::RSA_PKCS1_SHA256)
+        );
         assert_eq!(server.peer_certificates().len(), 1);
     }
 
@@ -8382,7 +8398,7 @@ mod audit_regression_tests {
         // `WaitClientCertVerify`.
         let cc = ClientCertConfig::with_external(
             alloc::vec![client_cert_der],
-            alloc::vec![crate::tls::codec::SignatureScheme::ED25519.0],
+            alloc::vec![crate::tls::codec::SignatureScheme::ED25519],
         );
         let mut crng = HmacDrbg::<Sha256>::new(b"cv-scheme-c", b"nonce", &[]);
         let srng = HmacDrbg::<Sha256>::new(b"cv-scheme-s", b"nonce", &[]);
@@ -8478,10 +8494,8 @@ mod audit_regression_tests {
             // An external client key: the client emits its Certificate and
             // suspends for the signature, leaving the server at
             // `WaitClientCertVerify`.
-            let cc = ClientCertConfig::with_external(
-                alloc::vec![client_cert_der],
-                alloc::vec![honest.0],
-            );
+            let cc =
+                ClientCertConfig::with_external(alloc::vec![client_cert_der], alloc::vec![honest]);
             let mut crng = HmacDrbg::<Sha256>::new(b"pss-family-c", b"nonce", &[]);
             let srng = HmacDrbg::<Sha256>::new(b"pss-family-s", b"nonce", &[]);
             let mut client = ClientConnection::new_with_offer(
@@ -9664,7 +9678,6 @@ mod audit_regression_tests {
     fn stored_sessions_redact_secrets_in_debug() {
         use super::resume::client::SessionScope;
         use crate::tls::conn::{StoredSession, StoredSession12};
-        use crate::tls::crypto::HashAlg;
 
         let s = StoredSession {
             scope: SessionScope {
@@ -9679,8 +9692,7 @@ mod audit_regression_tests {
             max_early_data_size: None,
             early_record_limit: None,
             negotiated_alpn: None,
-            cipher_suite_hash: HashAlg::Sha256,
-            cipher_suite: CipherSuite::AES_128_GCM_SHA256.0,
+            cipher_suite: Some(crate::tls::SupportedCipherSuite::Aes128GcmSha256),
         };
         let d = alloc::format!("{s:?}");
         assert!(d.contains("redacted"), "{d}");
@@ -9699,7 +9711,7 @@ mod audit_regression_tests {
                 lifetime_seconds: 0,
             },
             master_secret: [0xEE; 48],
-            cipher_suite: 0xC02F,
+            cipher_suite: Some(crate::tls::SupportedCipherSuite::EcdheRsaAes128GcmSha256),
             alpn: None,
             ems_used: true,
         };
@@ -9721,9 +9733,7 @@ mod audit_regression_tests {
     #[test]
     fn tls12_client_drops_application_data_received_before_finished() {
         use crate::tls::codec::{read_record, write_record};
-        use crate::tls::conn::{
-            ClientConnection12, ServerConfig12, ServerConnection12, lookup_suite_12,
-        };
+        use crate::tls::conn::{ClientConnection12, ServerConfig12, ServerConnection12};
         use crate::tls::crypto::aead12::RecordCrypter12;
         use crate::tls::keylog::KeyLog;
         use crate::tls::{ContentType, ProtocolVersion};
@@ -9792,13 +9802,13 @@ mod audit_regression_tests {
             sh_body[35 + sid_len],
             sh_body[36 + sid_len],
         ]));
-        let suite = lookup_suite_12(suite).expect("negotiated suite");
+        let suite = crate::tls::crypto::lookup_any_suite(suite).expect("negotiated suite");
         let master = capture.0.lock().unwrap().expect("master secret logged");
 
         // Server write crypter, then an application record at seq 0 - the
         // position the server's Finished would normally occupy.
         let (_client_writer, mut server_writer) =
-            RecordCrypter12::derive_pair(suite.hash, suite.aead, suite.key_len, &master, &sr, &cr);
+            RecordCrypter12::derive_pair(suite.hash, suite.aead, &master, &sr, &cr);
         // `encrypt` yields the fragment; the record header is framed here,
         // as the engine would.
         let app = server_writer
@@ -10407,11 +10417,11 @@ mod audit_regression_tests {
     #[test]
     fn hrr_ch2_with_ch2_only_binder_is_rejected() {
         use crate::hash::Hmac;
-        use crate::tls::crypto::{HashAlg, KeySchedule, binder_finished_key};
+        use crate::tls::crypto::{HashAlg, KeySchedule, finished_key};
 
         let (session, cert_der) = hrr_psk_session(b"hrr-psk-old", 0);
         let psk = session.psk.clone();
-        assert_eq!(session.cipher_suite_hash, HashAlg::Sha256);
+        assert_eq!(session.hash(), Some(HashAlg::Sha256));
         let (mut client, mut server) = hrr_psk_pair(b"hrr-psk-old", session, cert_der, 0);
         let mut ch2_rec = hrr_psk_ch2(&mut client, &mut server);
 
@@ -10420,7 +10430,7 @@ mod audit_regression_tests {
         let msg_start = 5;
         let truncated_len = ch2_rec.len() - 35;
         let ks = KeySchedule::with_psk(HashAlg::Sha256, &psk);
-        let fk = binder_finished_key(HashAlg::Sha256, &ks.binder_key(b"res binder"));
+        let fk = finished_key(HashAlg::Sha256, &ks.binder_key(b"res binder"));
         let th = HashAlg::Sha256.hash(&ch2_rec[msg_start..truncated_len]);
         let old_binder = Hmac::<Sha256>::mac(fk.as_slice(), th.as_slice());
         let n = ch2_rec.len();
@@ -10451,11 +10461,11 @@ mod audit_regression_tests {
         use crate::tls::codec::{
             ExtensionType, ReadCursor, ServerHello, extension as ext, read_handshake, read_record,
         };
-        use crate::tls::crypto::{HashAlg, KeySchedule, binder_finished_key};
+        use crate::tls::crypto::{HashAlg, KeySchedule, finished_key};
 
         let (session, cert_der) = hrr_psk_session(b"psk-idx", 0);
         let psk = session.psk.clone();
-        assert_eq!(session.cipher_suite_hash, HashAlg::Sha256);
+        assert_eq!(session.hash(), Some(HashAlg::Sha256));
         let (server_config, _) = rsa_server();
         let server_config = server_config.with_ticket_key([0x7cu8; 32]);
         let mut roots = RootCertStore::new();
@@ -10489,7 +10499,7 @@ mod audit_regression_tests {
         let mut msg = ch.encode();
         let truncated_len = msg.len() - binders_len;
         let ks = KeySchedule::with_psk(HashAlg::Sha256, &psk);
-        let fk = binder_finished_key(HashAlg::Sha256, &ks.binder_key(b"res binder"));
+        let fk = finished_key(HashAlg::Sha256, &ks.binder_key(b"res binder"));
         let th = HashAlg::Sha256.hash(&msg[..truncated_len]);
         let binder = Hmac::<Sha256>::mac(fk.as_slice(), th.as_slice());
         let n = msg.len();

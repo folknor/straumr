@@ -30,7 +30,6 @@
 //! Records go through [`Records12`], shared with the TLS 1.2 client; the
 //! alert and close rules run in [`record12::drive`].
 
-use super::client12::{GROUPS_12, SUITES_12, SigKind, SuiteParams12, lookup_suite_12};
 #[cfg(test)]
 use super::common::MAX_HANDSHAKE_REASSEMBLY;
 use super::common::{CloseReason, Closed};
@@ -39,9 +38,12 @@ use super::resume::FixedClock;
 use super::resume::server::{ClientAuthPolicy, TicketDomain, TicketPolicy};
 use super::resume::ticket12::{Ticket12Plaintext, open_ticket, seal_ticket};
 use crate::tls::SigningKey;
+#[cfg(test)]
+use crate::tls::crypto::lookup_tls12;
 use crate::tls::crypto::sign::LeafRsaForm;
+use crate::tls::crypto::{SigKind, SuiteParams, supported_suites_for};
+use crate::tls::{CertType, CertTypePreference, SupportedCipherSuite};
 
-use crate::ct::ConstantTimeEq;
 #[cfg(test)]
 use crate::ec::BoxedEcdsaPrivateKey;
 use crate::ec::x25519::X25519PrivateKey;
@@ -60,8 +62,7 @@ use crate::tls::codec::handshake12::{
 };
 use crate::tls::codec::{
     CertificateFormat, CertificateList, CipherSuite, ClientHello, ExtensionType, NamedGroup,
-    Random, ReadCursor, ServerHello, SignatureScheme, cert_type, hs_type, read_handshake,
-    with_len_u24,
+    Random, ReadCursor, ServerHello, SignatureScheme, hs_type, read_handshake, with_len_u24,
 };
 use crate::tls::crypto::Transcript;
 use crate::tls::crypto::aead12::RecordCrypter12;
@@ -149,11 +150,11 @@ pub(crate) struct ServerConfig12 {
     /// `2 = RawPublicKey`). Defaults to `[X509]`; `RawPublicKey` is only
     /// ever selected when `raw_public_key_spki` is set. Mirrors
     /// [`super::server::ServerConfig`].
-    server_cert_type_preference: Vec<u8>,
+    server_cert_type_preference: CertTypePreference,
     /// RFC 7250 §3 `client_certificate_type` accept-set for mTLS.
     /// `RawPublicKey` is only ever selected while
     /// `expected_client_raw_public_keys` is non-empty.
-    client_cert_type_preference: Vec<u8>,
+    client_cert_type_preference: CertTypePreference,
     /// The bare `SubjectPublicKeyInfo` DER sent as our `Certificate` when
     /// `RawPublicKey` is the negotiated server certificate type (RFC 7250
     /// §4.2). Must correspond to `key`.
@@ -163,11 +164,8 @@ pub(crate) struct ServerConfig12 {
     /// 7250 §4.4). A raw key has no chain, so this list is the entire trust
     /// root for that path.
     expected_client_raw_public_keys: Vec<Vec<u8>>,
-    /// Cipher suites this server accepts, in ITS preference order. Empty
-    /// (the default) is the engine's full set ([`SUITES_12`]) in its
-    /// built-in order. See
-    /// [`crate::tls::Config::cipher_suites`].
-    pub(crate) cipher_suites: Vec<CipherSuite>,
+    /// Supported suites in server preference order, resolved once at configuration.
+    pub(crate) cipher_suites: Vec<SuiteParams>,
     pub(crate) groups: Vec<NamedGroup>,
     /// Caller check of a client's chain (mTLS). See
     /// [`crate::tls::Config::certificate_verifier`].
@@ -213,23 +211,15 @@ impl ServerConfig12 {
             require_ems: true,
             supports_tls13: false,
 
-            server_cert_type_preference: alloc::vec![cert_type::X509],
-            client_cert_type_preference: alloc::vec![cert_type::X509],
+            server_cert_type_preference: CertTypePreference::default(),
+            client_cert_type_preference: CertTypePreference::default(),
             raw_public_key_spki: None,
             expected_client_raw_public_keys: Vec::new(),
-            cipher_suites: Vec::new(),
-            groups: GROUPS_12.to_vec(),
+            cipher_suites: supported_suites_for(crate::tls::ProtocolVersion::TLSv1_2).to_vec(),
+            groups: NamedGroup::TLS12.to_vec(),
             certificate_verifier: None,
             prefer_client_order: false,
         }
-    }
-
-    /// Restricts the accepted cipher suites to `suites`, in server preference
-    /// order (see [`ServerConfig12::cipher_suites`]). Entries this engine does
-    /// not implement are ignored; an empty list is the default set.
-    pub fn with_cipher_suites(mut self, suites: Vec<CipherSuite>) -> Self {
-        self.cipher_suites = suites;
-        self
     }
 
     /// Selects the cipher suite in the client's preference order rather
@@ -239,33 +229,12 @@ impl ServerConfig12 {
         self
     }
 
-    /// `true` when the configured restriction (if any) admits `suite`.
-    fn accepts_suite(&self, suite: CipherSuite) -> bool {
-        self.cipher_suites.is_empty() || self.cipher_suites.contains(&suite)
-    }
-
-    /// The TLS 1.2 AEAD suites this server negotiates from, in its
-    /// preference order.
-    fn suite_preference_12(&self) -> Vec<SuiteParams12> {
-        if self.cipher_suites.is_empty() {
-            return SUITES_12.to_vec();
-        }
-        self.cipher_suites
-            .iter()
-            .filter_map(|s| SUITES_12.iter().copied().find(|p| p.suite == *s))
-            .collect()
-    }
-
     /// Sets the RFC 7250 `server_certificate_type` accept-set (`0 = X509`,
     /// `2 = RawPublicKey`). An empty list is coerced to `[X509]`. Combine
     /// with [`with_raw_public_key_spki`](Self::with_raw_public_key_spki) -
     /// without an SPKI to send, `RawPublicKey` is never selected.
-    pub fn with_server_cert_type_preference(mut self, prefs: Vec<u8>) -> Self {
-        self.server_cert_type_preference = if prefs.is_empty() {
-            alloc::vec![cert_type::X509]
-        } else {
-            prefs
-        };
+    pub fn with_server_cert_type_preference(mut self, prefs: CertTypePreference) -> Self {
+        self.server_cert_type_preference = prefs;
         self
     }
 
@@ -274,12 +243,8 @@ impl ServerConfig12 {
     /// `RawPublicKey` is only selected once
     /// [`add_expected_client_raw_public_key`](Self::add_expected_client_raw_public_key)
     /// has given the server something to authenticate a raw key against.
-    pub fn with_client_cert_type_preference(mut self, prefs: Vec<u8>) -> Self {
-        self.client_cert_type_preference = if prefs.is_empty() {
-            alloc::vec![cert_type::X509]
-        } else {
-            prefs
-        };
+    pub fn with_client_cert_type_preference(mut self, prefs: CertTypePreference) -> Self {
+        self.client_cert_type_preference = prefs;
         self
     }
 
@@ -485,7 +450,7 @@ pub struct ServerConnection12<R: RngCore> {
     p256: Option<BoxedEcdhPrivateKey>,
     /// Ephemeral P-384 ECDH private key (used when we pick SECP384R1).
     p384: Option<BoxedEcdhPrivateKey>,
-    /// Negotiated group (one of [`GROUPS_12`]).
+    /// Negotiated group (one of [`NamedGroup::TLS12`]).
     group: Option<NamedGroup>,
 
     /// The suite and randoms (set on CH), then the master secret derived
@@ -562,9 +527,9 @@ pub struct ServerConnection12<R: RngCore> {
     peer_offered_client_cert_type: bool,
     /// The certificate type our `Certificate` carries (`X509` unless
     /// `RawPublicKey` was negotiated).
-    negotiated_server_cert_type: u8,
+    pub(in crate::tls) negotiated_server_cert_type: CertType,
     /// The certificate type the client's `Certificate` must carry under mTLS.
-    negotiated_client_cert_type: u8,
+    pub(in crate::tls) negotiated_client_cert_type: CertType,
 }
 
 // The master secret lives in `session`, which scrubs it on drop.
@@ -608,8 +573,8 @@ impl<R: RngCore> ServerConnection12<R> {
             test_force_no_ems: false,
             peer_offered_server_cert_type: false,
             peer_offered_client_cert_type: false,
-            negotiated_server_cert_type: cert_type::X509,
-            negotiated_client_cert_type: cert_type::X509,
+            negotiated_server_cert_type: CertType::X509,
+            negotiated_client_cert_type: CertType::X509,
         }
     }
 
@@ -619,8 +584,8 @@ impl<R: RngCore> ServerConnection12<R> {
 
     /// The IANA `SignatureScheme` code point of the peer's verified
     /// handshake signature, once verified (mTLS only).
-    pub fn peer_signature_scheme(&self) -> Option<u16> {
-        self.peer_signature_scheme.map(|s| s.0)
+    pub fn peer_signature_scheme(&self) -> Option<SignatureScheme> {
+        self.peer_signature_scheme
     }
 
     /// `true` if this handshake resumed a prior session via RFC 5077
@@ -629,14 +594,14 @@ impl<R: RngCore> ServerConnection12<R> {
         self.resumed
     }
 
-    fn visible_suite(&self) -> Option<SuiteParams12> {
+    fn visible_suite(&self) -> Option<SuiteParams> {
         self.session.hello().map(|h| h.suite)
     }
 
-    /// The negotiated cipher-suite wire identifier, available once the
+    /// The negotiated cipher suite, available once the
     /// `ClientHello` has been processed.
-    pub fn negotiated_cipher_suite(&self) -> Option<u16> {
-        self.visible_suite().map(|s| s.suite.0)
+    pub fn negotiated_cipher_suite(&self) -> Option<SupportedCipherSuite> {
+        self.visible_suite().map(|s| s.id)
     }
 
     /// The ECDHE group of the key exchange, once `ServerKeyExchange` fixed
@@ -1108,7 +1073,6 @@ impl<R: RngCore> ServerConnection12<R> {
             let (client_crypter, server_crypter) = RecordCrypter12::derive_pair(
                 rs.suite.hash,
                 rs.suite.aead,
-                rs.suite.key_len,
                 &rs.master_secret,
                 &sr,
                 &cr,
@@ -1156,11 +1120,12 @@ impl<R: RngCore> ServerConnection12<R> {
             super::client12::check_signing_curve(key.curve(), gs)?;
         }
         let sig_kind = self.config.sig_kind().ok_or(Error::UnsupportedKeyType)?;
-        let candidates: Vec<SuiteParams12> = self
+        let candidates: Vec<SuiteParams> = self
             .config
-            .suite_preference_12()
-            .into_iter()
-            .filter(|p| p.sig_kind == sig_kind)
+            .cipher_suites
+            .iter()
+            .copied()
+            .filter(|p| p.sig_kind == Some(sig_kind))
             .collect();
         let suite = super::choose_suite(
             &candidates,
@@ -1257,17 +1222,19 @@ impl<R: RngCore> ServerConnection12<R> {
         if !policy.accepts_client(parsed.client_leaf.as_deref(), &clock) {
             return None;
         }
-        let suite_code = crate::tls::codec::CipherSuite(parsed.cipher_suite);
+        let suite = parsed.cipher_suite.params();
+        let suite_code = suite.suite;
         // The resumed suite MUST be one the client is still offering, and
         // one this server still accepts (its `cipher_suites` restriction may
         // be narrower than that of the listener that issued the ticket).
-        if !offered.contains(&suite_code) || !self.config.accepts_suite(suite_code) {
+        if !offered.contains(&suite_code)
+            || !self.config.cipher_suites.iter().any(|s| s.id == suite.id)
+        {
             return None;
         }
-        let suite = lookup_suite_12(suite_code)?;
         // The resumed suite must also match the configured server key's
         // signature family.
-        if suite.sig_kind != self.config.sig_kind()? {
+        if suite.sig_kind != Some(self.config.sig_kind()?) {
             return None;
         }
         // Expiry: ticket_lifetime seconds from creation. Every ticket this
@@ -1309,26 +1276,24 @@ impl<R: RngCore> ServerConnection12<R> {
         &mut self,
         extensions: &[(ExtensionType, Vec<u8>)],
     ) -> Result<(), Error> {
-        if let Some(body) = ext::find(extensions, ExtensionType::SERVER_CERTIFICATE_TYPE) {
-            let offered = ext::parse_cert_type_list(body)?;
-            self.peer_offered_server_cert_type = true;
-            let chosen = offered.iter().copied().find(|ct| {
-                self.config.server_cert_type_preference.contains(ct)
-                    && (*ct != cert_type::RAW_PUBLIC_KEY
-                        || self.config.raw_public_key_spki.is_some())
-            });
-            self.negotiated_server_cert_type = chosen.ok_or(Error::HandshakeFailure)?;
-        }
-        if let Some(body) = ext::find(extensions, ExtensionType::CLIENT_CERTIFICATE_TYPE) {
-            let offered = ext::parse_cert_type_list(body)?;
-            self.peer_offered_client_cert_type = true;
-            let chosen = offered.iter().copied().find(|ct| {
-                self.config.client_cert_type_preference.contains(ct)
-                    && (*ct != cert_type::RAW_PUBLIC_KEY
-                        || !self.config.expected_client_raw_public_keys.is_empty())
-            });
-            self.negotiated_client_cert_type = chosen.ok_or(Error::HandshakeFailure)?;
-        }
+        (
+            self.negotiated_server_cert_type,
+            self.peer_offered_server_cert_type,
+        ) = ext::select_cert_type(
+            ext::find(extensions, ExtensionType::SERVER_CERTIFICATE_TYPE),
+            &self.config.server_cert_type_preference,
+            self.config.raw_public_key_spki.is_some(),
+            true,
+        )?;
+        (
+            self.negotiated_client_cert_type,
+            self.peer_offered_client_cert_type,
+        ) = ext::select_cert_type(
+            ext::find(extensions, ExtensionType::CLIENT_CERTIFICATE_TYPE),
+            &self.config.client_cert_type_preference,
+            !self.config.expected_client_raw_public_keys.is_empty(),
+            self.config.client_auth.is_some(),
+        )?;
         Ok(())
     }
 
@@ -1418,7 +1383,7 @@ impl<R: RngCore> ServerConnection12<R> {
     fn send_certificate(&mut self) {
         // RFC 7250 §3: under a negotiated `RawPublicKey` the body is our
         // bare SPKI (negotiation already required it to be configured).
-        if self.negotiated_server_cert_type == cert_type::RAW_PUBLIC_KEY {
+        if self.negotiated_server_cert_type == CertType::RawPublicKey {
             let msg = encode_raw_public_key_certificate(self.config.raw_public_key_spki.as_deref());
             self.transcript.update(&msg);
             self.rec.emit_plain(ContentType::Handshake, &msg);
@@ -1490,7 +1455,7 @@ impl<R: RngCore> ServerConnection12<R> {
         if msg_type != hs_type::CERTIFICATE {
             return Err(Error::UnexpectedMessage);
         }
-        let rpk = self.negotiated_client_cert_type == cert_type::RAW_PUBLIC_KEY;
+        let rpk = self.negotiated_client_cert_type == CertType::RawPublicKey;
         // RFC 7250 §3: a raw-key `Certificate` is one bare SPKI (empty for
         // "no certificate"); the X.509 form is the usual chain.
         let chain = if rpk {
@@ -1754,7 +1719,7 @@ impl<R: RngCore> ServerConnection12<R> {
         // the read side on the peer's CCS and the write side after we emit
         // our own CCS.
         let (client_crypter, server_crypter) =
-            RecordCrypter12::derive_pair(suite.hash, suite.aead, suite.key_len, &master, &sr, &cr);
+            RecordCrypter12::derive_pair(suite.hash, suite.aead, &master, &sr, &cr);
         self.rec
             .stage_keys(client_crypter.into(), server_crypter.into());
         self.session.derive(master)?;
@@ -1802,10 +1767,13 @@ impl<R: RngCore> ServerConnection12<R> {
         // mTLS was negotiated); the client's verify_data is over exactly
         // that prefix.
         let th = self.transcript.current_hash();
-        let expected = finished_verify_data(suite.hash, &master, b"client finished", th.as_slice());
-        if !bool::from(expected.as_slice().ct_eq(body)) {
-            return Err(Error::HandshakeFailure);
-        }
+        crate::tls::crypto::prf::verify_finished(
+            suite.hash,
+            &master,
+            b"client finished",
+            th.as_slice(),
+            body,
+        )?;
         self.transcript.update(raw);
 
         // RFC 5077 §3.3: NewSessionTicket comes AFTER the client's Finished
@@ -1854,12 +1822,15 @@ impl<R: RngCore> ServerConnection12<R> {
         let (hello, mut master) = self.session.keyed()?;
 
         let th = self.transcript.current_hash();
-        let expected =
-            finished_verify_data(hello.suite.hash, &master, b"client finished", th.as_slice());
+        let verified = crate::tls::crypto::prf::verify_finished(
+            hello.suite.hash,
+            &master,
+            b"client finished",
+            th.as_slice(),
+            body,
+        );
         super::wipe(&mut master);
-        if !bool::from(expected.as_slice().ct_eq(body)) {
-            return Err(Error::HandshakeFailure);
-        }
+        verified?;
         self.transcript.update(raw);
         self.rec.close_ccs_window();
         self.state = State::Connected;
@@ -1868,11 +1839,7 @@ impl<R: RngCore> ServerConnection12<R> {
 
     /// RFC 5077 §3.3: emit one `NewSessionTicket` encoding the negotiated
     /// suite + the freshly derived master secret + creation timestamp.
-    fn emit_session_ticket(
-        &mut self,
-        suite: SuiteParams12,
-        master: &[u8; 48],
-    ) -> Result<(), Error> {
+    fn emit_session_ticket(&mut self, suite: SuiteParams, master: &[u8; 48]) -> Result<(), Error> {
         let policy = self.tickets();
         let Some(clock) = policy.clock() else {
             // The clock disappeared after ServerHello. Honour the promise
@@ -1904,7 +1871,7 @@ impl<R: RngCore> ServerConnection12<R> {
             Vec::new()
         } else {
             let plain = Ticket12Plaintext {
-                cipher_suite: suite.suite.0,
+                cipher_suite: suite.id,
                 master_secret: *master,
                 creation_time,
                 // RFC 7627 §5.3: record the EMS status so resumption can
@@ -1942,7 +1909,7 @@ impl<R: RngCore> ServerConnection12<R> {
 
 /// State recovered from a valid client-presented ticket.
 struct ResumedState {
-    suite: SuiteParams12,
+    suite: SuiteParams,
     master_secret: [u8; 48],
     /// RFC 7627 §5.3 - whether the originating session used Extended
     /// Master Secret. The resumed handshake's EMS negotiation MUST match.
@@ -2033,14 +2000,14 @@ impl<R: RngCore> ServerConnection12<R> {
         let master = Zeroizing::new(master);
         Ok(Established {
             version: ProtocolVersion::TLSv1_2,
-            suite: hello.suite.suite.0,
+            suite: hello.suite.id,
             read_seq,
             write_seq,
             alpn: self.alpn_negotiated.clone(),
             server_name: self.peer_server_name.clone(),
             group: self.group.map(|g| g.0),
             peer_certificates: self.client_cert_chain.clone(),
-            peer_signature_scheme: self.peer_signature_scheme.map(|s| s.0),
+            peer_signature_scheme: self.peer_signature_scheme,
             peer_record_size_limit: self.rec.peer_record_size_limit,
             inbound_record_size_limit: self.rec.inbound_record_size_limit,
             record_size_limit_negotiated: self.peer_offered_record_size_limit,
@@ -2065,12 +2032,11 @@ impl<R: RngCore> ServerConnection12<R> {
         let VersionDetail::Tls12(d) = &st.detail else {
             return Err(Error::Decode);
         };
-        let suite = lookup_suite_12(CipherSuite(st.suite)).ok_or(Error::Decode)?;
+        let suite = st.suite.params();
         let mut c = Self::new(config, rng);
         let (mut client, mut server) = RecordCrypter12::derive_pair(
             suite.hash,
             suite.aead,
-            suite.key_len,
             &d.master,
             &d.server_random,
             &d.client_random,
@@ -2090,7 +2056,7 @@ impl<R: RngCore> ServerConnection12<R> {
         c.alpn_negotiated = st.alpn.clone();
         c.peer_server_name = st.server_name.clone();
         c.client_cert_chain = st.peer_certificates.clone();
-        c.peer_signature_scheme = st.peer_signature_scheme.map(SignatureScheme);
+        c.peer_signature_scheme = st.peer_signature_scheme;
         c.peer_offered_record_size_limit = st.record_size_limit_negotiated;
         c.rec.peer_record_size_limit = st.peer_record_size_limit;
         c.rec.inbound_record_size_limit = st.inbound_record_size_limit;
@@ -2503,7 +2469,7 @@ mod tests {
         s.process_new_packets().unwrap();
         assert_eq!(
             s.negotiated_cipher_suite(),
-            Some(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256.0)
+            Some(SupportedCipherSuite::EcdheRsaAes128GcmSha256)
         );
 
         // Walk the emitted records and confirm we see four handshake messages
@@ -2714,7 +2680,7 @@ mod tests {
     ) -> Vec<u8> {
         let key = engine.tickets().seal_key().expect("ticket key configured");
         let plain = Ticket12Plaintext {
-            cipher_suite: TICKET_SUITE.0,
+            cipher_suite: lookup_tls12(TICKET_SUITE).unwrap().id,
             master_secret: [0x5au8; 48],
             creation_time,
             ems_used: false,
@@ -2740,7 +2706,7 @@ mod tests {
         use crate::tls::codec::{hs_type, read_record};
         use crate::x509::Time;
         let now = Time::utc(2026, 1, 1, 0, 0, 0);
-        let suite = lookup_suite_12(TICKET_SUITE).unwrap();
+        let suite = lookup_tls12(TICKET_SUITE).unwrap();
         let nst_ticket_len = |engine: &mut ServerConnection12<HmacDrbg<Sha256>>| {
             engine.emit_session_ticket(suite, &[0x5au8; 48]).unwrap();
             let out = engine.write_tls();
@@ -2868,7 +2834,7 @@ mod tests {
         let mut engine = ticket_engine(cfg());
         let created = engine.tickets().clock().unwrap().now;
         let plain = Ticket12Plaintext {
-            cipher_suite: TICKET_SUITE.0,
+            cipher_suite: lookup_tls12(TICKET_SUITE).unwrap().id,
             master_secret: [0x11u8; 48],
             creation_time: created,
             ems_used: false,
@@ -2973,7 +2939,7 @@ mod tests {
             assert!(engine.tickets().clock().is_none());
             assert!(engine.try_resume(&ticket, &[TICKET_SUITE]).is_none());
             engine
-                .emit_session_ticket(lookup_suite_12(TICKET_SUITE).unwrap(), &[0x5a; 48])
+                .emit_session_ticket(lookup_tls12(TICKET_SUITE).unwrap(), &[0x5a; 48])
                 .unwrap();
             let out = engine.write_tls();
             let record = crate::tls::codec::read_record(&out).unwrap().unwrap();
@@ -3034,7 +3000,7 @@ mod tests {
         // The issuing connection negotiated `h2`.
         let seal = issuer.tickets().seal_key().unwrap();
         let plain = Ticket12Plaintext {
-            cipher_suite: TICKET_SUITE.0,
+            cipher_suite: lookup_tls12(TICKET_SUITE).unwrap().id,
             master_secret: [0x5au8; 48],
             creation_time: now,
             ems_used: false,

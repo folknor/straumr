@@ -273,7 +273,6 @@ impl SigningKey {
                 schemes
                     .iter()
                     .copied()
-                    .map(SignatureScheme)
                     .filter(|&s| {
                         supported.contains(&s)
                             && !s.is_rsa_pkcs1()
@@ -403,7 +402,7 @@ pub(crate) fn verify_signature(
     signature: &[u8],
     policy: &SignaturePolicy,
 ) -> Result<(), Error> {
-    let algo = find_by_tls_scheme(scheme.0).ok_or(Error::PeerMisbehaved)?;
+    let algo = find_by_tls_scheme(scheme).ok_or(Error::PeerMisbehaved)?;
     verify_with(
         algo,
         scheme,
@@ -467,7 +466,7 @@ fn tls12_registry_entry(scheme: SignatureScheme) -> Option<&'static dyn Signatur
         // code point, but the RFC 5246 pair is valid in 1.2 (the policy
         // decides whether it is accepted).
         SignatureScheme::RSA_PKCS1_SHA512 => find_by_id("rsa-pkcs1-sha512"),
-        _ => find_by_tls_scheme(scheme.0),
+        _ => find_by_tls_scheme(scheme),
     }
 }
 
@@ -684,7 +683,7 @@ mod tests {
             let scheme = key.schemes(version, Some(form))[0];
             assert_eq!(scheme, *want_scheme, "scheme for {want_scheme:?}");
             let sig = key.sign(version, scheme, &content, Some(&mut rng)).unwrap();
-            let algo = find_by_tls_scheme(scheme.0).expect("scheme in registry");
+            let algo = find_by_tls_scheme(scheme).expect("scheme in registry");
             assert!(
                 policy.permits(algo, pk),
                 "modern() must permit {}",
@@ -763,7 +762,7 @@ mod tests {
             assert!(rsae.is_rsa_pss_rsae() && !rsae.is_rsa_pss_pss());
             assert!(pss.is_rsa_pss_pss() && !pss.is_rsa_pss_rsae());
             for s in [rsae, pss] {
-                let algo = find_by_tls_scheme(s.0).unwrap();
+                let algo = find_by_tls_scheme(s).unwrap();
                 assert!(policy.permits(algo, &rsae_key), "{}", algo.id());
                 assert!(policy.permits(algo, &pss_any), "{}", algo.id());
             }
@@ -1004,7 +1003,7 @@ mod tests {
         assert_eq!(scheme_of(&[]), Some(SignatureScheme::RSA_PSS_RSAE_SHA256));
         // Binding an external key narrows its advertised schemes.
         let external = SigningKey::External {
-            schemes: all.iter().map(|s| s.0).collect(),
+            schemes: all.to_vec(),
         };
         let schemes_of = |chain: &[Vec<u8>]| {
             external.schemes(ProtocolVersion::TLSv1_3, Some(leaf_rsa_form(chain)))

@@ -80,7 +80,7 @@ pub(crate) fn handshake_schemes(
     } else {
         offered_signature_schemes()
     };
-    schemes.retain(|s| policy.advertises(s.0, Use::Handshake));
+    schemes.retain(|s| policy.advertises(*s, Use::Handshake));
     schemes
 }
 
@@ -89,7 +89,7 @@ pub(crate) fn certificate_schemes(
 ) -> RawExtension {
     let mut schemes = offered_signature_schemes_tls12();
     schemes.push(SignatureScheme::RSA_PKCS1_SHA512);
-    schemes.retain(|s| policy.advertises(s.0, Use::Chain));
+    schemes.retain(|s| policy.advertises(*s, Use::Chain));
     (
         ExtensionType::SIGNATURE_ALGORITHMS_CERT,
         signature_algorithms_list(&schemes).1,
@@ -411,41 +411,69 @@ pub(crate) fn parse_certificate_status(body: &[u8]) -> Result<Vec<u8>, Error> {
 /// to use; `types` is the ordered preference list of certificate-type IDs
 /// (`0 = X509`, `2 = RawPublicKey`). The wire encoding is a `u8`-length list
 /// of `u8`s - the RFC 7250 §3 "CertificateTypeList" struct.
-pub(crate) fn cert_type_list(ty: ExtensionType, types: &[u8]) -> RawExtension {
+pub(crate) fn cert_type_list(ty: ExtensionType, types: &super::CertTypePreference) -> RawExtension {
     let mut body = Vec::new();
-    with_len_u8(&mut body, |b| b.extend_from_slice(types));
+    with_len_u8(&mut body, |b| {
+        b.extend(types.as_slice().iter().map(|t| t.codepoint()));
+    });
     (ty, body)
 }
 
 /// Parses a ClientHello `client_certificate_type` / `server_certificate_type`
 /// body into the offered preference list. The list MUST be non-empty
 /// (RFC 7250 §3 - `CertificateType cert_types<1..2^8-1>`).
-pub(crate) fn parse_cert_type_list(body: &[u8]) -> Result<Vec<u8>, Error> {
+pub(crate) fn parse_cert_type_list(body: &[u8]) -> Result<&[u8], Error> {
     let mut c = ReadCursor::new(body);
     let list = c.vec_u8()?;
     c.expect_empty()?;
     if list.is_empty() {
         return Err(Error::IllegalParameter);
     }
-    Ok(list.to_vec())
+    Ok(list)
+}
+
+/// The peer's first usable preference, and whether to echo the selection.
+/// Silence means X.509. For an unused client identity there is no implicit
+/// credential to check, but an explicit offer must still have an overlap.
+pub(crate) fn select_cert_type(
+    body: Option<&[u8]>,
+    prefs: &super::CertTypePreference,
+    raw_available: bool,
+    identity_used: bool,
+) -> Result<(super::CertType, bool), Error> {
+    match body {
+        Some(body) => prefs
+            .select(parse_cert_type_list(body)?, raw_available)
+            .map(|ty| (ty, true))
+            .ok_or(Error::HandshakeFailure),
+        None if !identity_used || prefs.as_slice().contains(&super::CertType::X509) => {
+            Ok((super::CertType::X509, false))
+        }
+        None => Err(Error::HandshakeFailure),
+    }
 }
 
 /// Builds a `client_certificate_type` / `server_certificate_type` extension
 /// for the server's reply (RFC 7250 §3) - EncryptedExtensions on TLS 1.3,
 /// ServerHello on TLS 1.2: the bare selected byte.
-pub(crate) fn cert_type_selection(ty: ExtensionType, selected: u8) -> RawExtension {
-    let body = alloc::vec![selected];
+pub(crate) fn cert_type_selection(ty: ExtensionType, selected: super::CertType) -> RawExtension {
+    let body = alloc::vec![selected.codepoint()];
     (ty, body)
 }
 
 /// Parses a server-reply (EncryptedExtensions / TLS 1.2 ServerHello)
 /// `client_certificate_type` / `server_certificate_type` body: a single
 /// `u8` (RFC 7250 §3).
-pub(crate) fn parse_cert_type_selection(body: &[u8]) -> Result<u8, Error> {
+pub(crate) fn parse_cert_type_selection(
+    body: &[u8],
+    offered: &super::CertTypePreference,
+) -> Result<super::CertType, Error> {
     let mut c = ReadCursor::new(body);
     let v = c.u8()?;
     c.expect_empty()?;
-    Ok(v)
+    super::CertType::from_codepoint(v)
+        .filter(|ty| offered.as_slice().contains(ty))
+        .ok_or(Error::IllegalParameter)
 }
 
 /// `server_name` (SNI) carrying a single host name.

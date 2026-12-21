@@ -103,7 +103,7 @@ pub(super) fn prepare_client(cfg: &Config) -> Result<PreparedClient, Error> {
     let anonymous_client = cfg.identity.is_none()
         && cfg.signer.is_none()
         && cfg.raw_public_key_spki.is_none()
-        && cfg.client_cert_type_preference == [0];
+        && cfg.client_cert_type_preference.is_x509_only();
     // Only a plain X.509 server checked by the built-in verifier leaves
     // evidence resumption can check again; a platform verifier runs as a
     // certificate verifier too.

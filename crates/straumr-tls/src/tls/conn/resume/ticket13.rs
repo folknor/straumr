@@ -3,6 +3,7 @@
 use super::server::SKEW_SECS;
 use crate::rng::RngCore;
 use crate::tls::Error;
+use crate::tls::SupportedCipherSuite;
 use crate::tls::codec::CipherSuite;
 use alloc::vec::Vec;
 
@@ -76,7 +77,7 @@ pub(crate) struct TicketPlaintext {
     /// a legacy (`TICKET13_FORMAT`) ticket, which still resumes but is never
     /// eligible for 0-RTT - early data is keyed under the issuing suite and
     /// we cannot tell what it was.
-    pub(crate) suite: Option<CipherSuite>,
+    pub(crate) suite: Option<SupportedCipherSuite>,
     pub(crate) client_leaf: Option<Vec<u8>>,
     /// When `client_leaf` is `Some`: the unix time of the full handshake that
     /// verified it - carried unchanged across every ticket issued down a
@@ -140,7 +141,13 @@ impl TicketPlaintext {
         });
         plain.extend_from_slice(&self.creation_secs.to_be_bytes());
         plain.extend_from_slice(&self.age_add.to_be_bytes());
-        plain.extend_from_slice(&self.suite.map(|s| s.0).unwrap_or(0).to_be_bytes());
+        plain.extend_from_slice(
+            &self
+                .suite
+                .map(SupportedCipherSuite::codepoint)
+                .unwrap_or(0)
+                .to_be_bytes(),
+        );
         plain.push(u8::try_from(psk.len()).expect("PSK is clamped to 255 bytes"));
         plain.extend_from_slice(psk);
         plain.push(u8::try_from(alpn.len()).expect("ALPN is at most 255 bytes"));
@@ -231,7 +238,7 @@ pub(crate) fn decrypt_ticket(
     let creation_secs = c.u64().ok()?;
     let age_add = c.u32().ok()?;
     let suite = if format != TICKET13_FORMAT {
-        Some(CipherSuite(c.u16().ok()?))
+        crate::tls::crypto::lookup_suite(CipherSuite(c.u16().ok()?)).map(|s| s.id)
     } else {
         None
     };

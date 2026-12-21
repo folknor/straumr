@@ -93,7 +93,8 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
     let cfg = |server: bool| {
         let hybrid = !server
             && (case == Case::Hybrid || (!v13 && case == Case::Mutual && !scheme.is_empty()));
-        let suites = [code, 0x1301];
+        let suites = [code, 0x1301]
+            .map(|id| straumr_tls::tls::SupportedCipherSuite::from_codepoint(id).unwrap());
         Config::builder()
             .os_rng()
             .versions(v, if hybrid { TLSv1_3 } else { v })
@@ -289,7 +290,12 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
                 assert!(tls.connection().hello_retry_request_used());
             }
             assert_eq!(tls.connection().negotiated_version(), Some(v));
-            assert_eq!(tls.connection().negotiated_cipher_suite(), Some(code));
+            assert_eq!(
+                tls.connection()
+                    .negotiated_cipher_suite()
+                    .map(straumr_tls::tls::SupportedCipherSuite::codepoint),
+                Some(code)
+            );
             assert_eq!(tls.connection().alpn_selected(), Some(&b"http/1.1"[..]));
             if !second || v13 {
                 assert!(

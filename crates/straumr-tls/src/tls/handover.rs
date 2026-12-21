@@ -48,6 +48,7 @@
 //! [`Connection::import_established`]: super::Connection::import_established
 //! [`Config`]: super::Config
 
+use crate::signature_registry::SignatureScheme;
 use crate::tls::{Error, ProtocolVersion};
 use crate::zeroize::Zeroizing;
 use alloc::string::String;
@@ -159,7 +160,7 @@ impl core::fmt::Debug for ExportedState {
 /// `export_established` and consumed by their `import_established`.
 pub(crate) struct Established {
     pub(crate) version: ProtocolVersion,
-    pub(crate) suite: u16,
+    pub(crate) suite: super::SupportedCipherSuite,
     /// Next inbound record's sequence number under the current read key.
     pub(crate) read_seq: u64,
     /// Next outbound record's sequence number under the current write key.
@@ -168,7 +169,7 @@ pub(crate) struct Established {
     pub(crate) server_name: Option<String>,
     pub(crate) group: Option<u16>,
     pub(crate) peer_certificates: Vec<Vec<u8>>,
-    pub(crate) peer_signature_scheme: Option<u16>,
+    pub(crate) peer_signature_scheme: Option<SignatureScheme>,
     /// The peer's `record_size_limit`, bounding what we send.
     pub(crate) peer_record_size_limit: Option<u16>,
     /// Our `record_size_limit` in force on inbound records.
@@ -176,8 +177,8 @@ pub(crate) struct Established {
     /// The client offered `record_size_limit` (drives the
     /// `record_size_limit_negotiated` accessor).
     pub(crate) record_size_limit_negotiated: bool,
-    pub(crate) server_cert_type: u8,
-    pub(crate) client_cert_type: u8,
+    pub(crate) server_cert_type: super::CertType,
+    pub(crate) client_cert_type: super::CertType,
     pub(crate) detail: VersionDetail,
 }
 
@@ -240,7 +241,7 @@ impl Established {
     fn fields(&self, f: &mut dyn FnMut(u8, &[u8])) {
         f(T_VERSION, &self.version.as_u16().to_be_bytes());
         f(T_ROLE, &[ROLE_SERVER]);
-        f(T_SUITE, &self.suite.to_be_bytes());
+        f(T_SUITE, &self.suite.codepoint().to_be_bytes());
         f(T_READ_SEQ, &self.read_seq.to_be_bytes());
         f(T_WRITE_SEQ, &self.write_seq.to_be_bytes());
         f(T_FLAGS, &self.flags().to_be_bytes());
@@ -257,7 +258,7 @@ impl Established {
             f(T_PEER_CERT, c);
         }
         if let Some(s) = self.peer_signature_scheme {
-            f(T_PEER_SIG_SCHEME, &s.to_be_bytes());
+            f(T_PEER_SIG_SCHEME, &s.0.to_be_bytes());
         }
         if let Some(l) = self.peer_record_size_limit {
             f(T_PEER_RECORD_LIMIT, &l.to_be_bytes());
@@ -267,7 +268,10 @@ impl Established {
         }
         f(
             T_CERT_TYPES,
-            &[self.server_cert_type, self.client_cert_type],
+            &[
+                self.server_cert_type.codepoint(),
+                self.client_cert_type.codepoint(),
+            ],
         );
         match &self.detail {
             VersionDetail::Tls13(d) => {
@@ -462,7 +466,9 @@ impl<'a> RawFields<'a> {
         if req(self.role)? != [ROLE_SERVER] {
             return Err(Error::Decode);
         }
-        let suite = be_u16(req(self.suite)?)?;
+        let suite = super::SupportedCipherSuite::from_codepoint(be_u16(req(self.suite)?)?)
+            .filter(|s| s.version() == version)
+            .ok_or(Error::Decode)?;
         let read_seq = be_u64(req(self.read_seq)?)?;
         let write_seq = be_u64(req(self.write_seq)?)?;
         let flags = be_u32(req(self.flags)?)?;
@@ -487,9 +493,7 @@ impl<'a> RawFields<'a> {
                 if self.has_tls12_fields() || flag(F_EMS) {
                     return Err(Error::Decode);
                 }
-                let params =
-                    crate::tls::crypto::lookup_suite(crate::tls::codec::CipherSuite(suite))
-                        .ok_or(Error::Decode)?;
+                let params = suite.params();
                 let hash_len = params.hash.output_len();
                 let secret = |v: Option<&[u8]>| -> Result<Zeroizing<Vec<u8>>, Error> {
                     let v = v.ok_or(Error::Decode)?;
@@ -552,8 +556,6 @@ impl<'a> RawFields<'a> {
                 {
                     return Err(Error::Decode);
                 }
-                crate::tls::conn::lookup_suite_12(crate::tls::codec::CipherSuite(suite))
-                    .ok_or(Error::Decode)?;
                 let master: [u8; 48] = req(self.t12_master)?
                     .try_into()
                     .map_err(|_| Error::Decode)?;
@@ -582,12 +584,14 @@ impl<'a> RawFields<'a> {
             server_name,
             group: opt_u16(self.group)?,
             peer_certificates: self.peer_certs.iter().map(|c| c.to_vec()).collect(),
-            peer_signature_scheme: opt_u16(self.peer_sig_scheme)?,
+            peer_signature_scheme: opt_u16(self.peer_sig_scheme)?.map(SignatureScheme),
             peer_record_size_limit: opt_u16(self.peer_record_limit)?,
             inbound_record_size_limit: opt_u16(self.inbound_record_limit)?,
             record_size_limit_negotiated: flag(F_RECORD_LIMIT_NEGOTIATED),
-            server_cert_type: cert_types[0],
-            client_cert_type: cert_types[1],
+            server_cert_type: super::CertType::from_codepoint(cert_types[0])
+                .ok_or(Error::Decode)?,
+            client_cert_type: super::CertType::from_codepoint(cert_types[1])
+                .ok_or(Error::Decode)?,
             detail,
         })
     }

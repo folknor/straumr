@@ -72,7 +72,7 @@ fn client(version: ProtocolVersion, suite: u16, trust: &[u8]) -> ConfigBuilder {
     Config::builder()
         .os_rng()
         .versions(version, version)
-        .cipher_suites(&[suite])
+        .cipher_suites(&[super::SupportedCipherSuite::from_codepoint(suite).unwrap()])
         .alpn(vec![b"h2".to_vec()])
         .server_name(HOST)
         .roots(roots_of(trust))
@@ -161,7 +161,11 @@ fn round_trip_every_suite() {
         for &suite in suites {
             let client_cfg = client(version, suite, &der).build().unwrap();
             let (mut c, mut s) = connect(&client_cfg, &server_cfg);
-            assert_eq!(s.negotiated_cipher_suite(), Some(suite));
+            assert_eq!(
+                s.negotiated_cipher_suite()
+                    .map(super::SupportedCipherSuite::codepoint),
+                Some(suite)
+            );
             // Several records each way so the sequence numbers are non-zero
             // and unequal.
             for i in 0..3u8 {

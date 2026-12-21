@@ -1,6 +1,7 @@
 //! Stored client sessions and their eligibility for a later ClientHello.
 
 use crate::tls::Clock;
+use crate::tls::SupportedCipherSuite;
 use crate::tls::crypto::HashAlg;
 use crate::tls::limits::{MAX_SESSION_TICKET_LEN, SESSION_LIFETIME_MAX_12, TICKET_LIFETIME_MAX};
 use crate::zeroize::Zeroizing;
@@ -143,7 +144,9 @@ impl StoredSession12 {
     }
 
     pub fn offerable(&self, name: &str, verified: bool, now: Option<u64>) -> bool {
-        self.scope.offerable(self.version(), name, verified, now)
+        self.cipher_suite
+            .is_some_and(|id| id.version() == crate::tls::ProtocolVersion::TLSv1_2)
+            && self.scope.offerable(self.version(), name, verified, now)
     }
 }
 
@@ -173,14 +176,16 @@ pub(crate) struct StoredSession {
     pub early_record_limit: Option<u16>,
     /// ALPN protocol negotiated on the originating connection, if any.
     pub negotiated_alpn: Option<Vec<u8>>,
-    /// Hash function of the original cipher suite (PSK binders and key
-    /// schedule are tied to it).
-    pub cipher_suite_hash: HashAlg,
-    /// IANA id of the cipher suite negotiated on the originating connection.
     /// RFC 8446 §4.6.1: 0-RTT is keyed under this suite, so early data is
     /// only offered - and only accepted - when the resumed handshake lands
-    /// on it again. `0` means "unknown" and simply disables 0-RTT.
-    pub cipher_suite: u16,
+    /// on it again. `None` means "unknown" and simply disables 0-RTT.
+    pub cipher_suite: Option<SupportedCipherSuite>,
+}
+
+impl StoredSession {
+    pub(crate) fn hash(&self) -> Option<HashAlg> {
+        super::resumption_hash(self.cipher_suite, self.psk.len())
+    }
 }
 
 impl core::fmt::Debug for StoredSession {
@@ -190,8 +195,7 @@ impl core::fmt::Debug for StoredSession {
             .field("psk", &format_args!("<{} bytes, redacted>", self.psk.len()))
             .field("max_early_data_size", &self.max_early_data_size)
             .field("negotiated_alpn", &self.negotiated_alpn)
-            .field("cipher_suite_hash", &self.cipher_suite_hash)
-            .field("cipher_suite", &format_args!("{:#06x}", self.cipher_suite))
+            .field("cipher_suite", &self.cipher_suite)
             .finish_non_exhaustive()
     }
 }
@@ -209,7 +213,7 @@ pub(crate) struct StoredSession12 {
     pub master_secret: [u8; 48],
     /// The cipher-suite of the originating connection. The resumed handshake
     /// MUST pick this same suite.
-    pub cipher_suite: u16,
+    pub cipher_suite: Option<SupportedCipherSuite>,
     /// ALPN protocol negotiated on the originating connection, if any.
     pub alpn: Option<Vec<u8>>,
     /// RFC 7627 §5.3 - whether the originating session used Extended Master
@@ -225,7 +229,7 @@ impl core::fmt::Debug for StoredSession12 {
         f.debug_struct("StoredSession12")
             .field("scope", &self.scope)
             .field("master_secret", &format_args!("<48 bytes, redacted>"))
-            .field("cipher_suite", &format_args!("{:#06x}", self.cipher_suite))
+            .field("cipher_suite", &self.cipher_suite)
             .field("alpn", &self.alpn)
             .field("ems_used", &self.ems_used)
             .finish_non_exhaustive()

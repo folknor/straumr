@@ -246,7 +246,7 @@ mod tests {
         let by_oid = find_by_oid(oid::ECDSA_WITH_SHA256).unwrap();
         assert_eq!(by_oid.id(), "ecdsa-with-sha256");
         by_oid.verify(&pk, b"hi", &sig).unwrap();
-        let by_scheme = find_by_tls_scheme(0x0403).unwrap();
+        let by_scheme = find_by_tls_scheme(SignatureScheme::ECDSA_SECP256R1_SHA256).unwrap();
         assert_eq!(by_scheme.id(), "ecdsa-secp256r1-sha256");
     }
 

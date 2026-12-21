@@ -146,14 +146,13 @@ impl RecordCrypter12 {
     pub(crate) fn derive_pair(
         hash: HashAlg,
         alg: AeadAlg,
-        key_len: usize,
         master: &[u8; 48],
         server_random: &[u8; 32],
         client_random: &[u8; 32],
     ) -> (Self, Self) {
         let mut client_key = AeadKey::new(alg);
         let mut server_key = AeadKey::new(alg);
-        assert_eq!(key_len, client_key.bytes_mut().len());
+        let key_len = client_key.bytes_mut().len();
         let iv_len = fixed_iv_len(alg);
         let mut kb = alloc::vec![0u8; 2 * key_len + 2 * iv_len];
         prf::key_block(hash, master, server_random, client_random, &mut kb);
@@ -655,7 +654,6 @@ mod tests {
         let (mut client, mut server) = RecordCrypter12::derive_pair(
             HashAlg::Sha256,
             AeadAlg::ChaCha20Poly1305,
-            32,
             master.as_slice().try_into().unwrap(),
             server_random.as_slice().try_into().unwrap(),
             client_random.as_slice().try_into().unwrap(),
@@ -697,7 +695,6 @@ mod tests {
         let (mut client, mut server) = RecordCrypter12::derive_pair(
             HashAlg::Sha256,
             AeadAlg::ChaCha20Poly1305,
-            32,
             master.as_slice().try_into().unwrap(),
             server_random.as_slice().try_into().unwrap(),
             client_random.as_slice().try_into().unwrap(),
@@ -755,7 +752,7 @@ mod tests {
             let mut reads_server = RecordCrypter12::new(test_key(alg, s_key), s_iv);
 
             let (mut client, mut server) =
-                RecordCrypter12::derive_pair(hash, alg, key_len, &master, &sr, &cr);
+                RecordCrypter12::derive_pair(hash, alg, &master, &sr, &cr);
             let payload = b"layout";
             let a = client
                 .encrypt(ContentType::ApplicationData, payload)

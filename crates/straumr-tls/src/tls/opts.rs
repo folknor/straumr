@@ -17,6 +17,7 @@
 //! * [`CommonOpts`] - consumed by every (protocol, role) builder;
 //! * [`ClientOpts`] / [`ServerOpts`] - consumed by the builders of that role.
 
+use crate::tls::SupportedCipherSuite;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -57,11 +58,11 @@ pub(crate) struct CommonOpts<'a> {
     pub verification_time: Option<&'a Time>,
     pub alpn_protocols: &'a [Vec<u8>],
     pub record_size_limit: Option<u16>,
-    pub cipher_suites: Option<&'a [u16]>,
+    pub cipher_suites: Option<&'a [SupportedCipherSuite]>,
     pub key_exchange_groups: Option<&'a [NamedGroup]>,
     pub require_extended_master_secret: bool,
-    pub server_cert_type_preference: &'a [u8],
-    pub client_cert_type_preference: &'a [u8],
+    pub server_cert_type_preference: &'a super::CertTypePreference,
+    pub client_cert_type_preference: &'a super::CertTypePreference,
     pub raw_public_key_spki: Option<&'a [u8]>,
     pub key_log: &'a Option<Arc<dyn KeyLog>>,
     pub rng: &'a Option<Arc<dyn EntropySource>>,

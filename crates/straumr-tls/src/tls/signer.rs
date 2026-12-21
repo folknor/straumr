@@ -25,6 +25,7 @@
 //!
 //! On Unix, [`Readiness`] wraps an OS file descriptor.
 
+use crate::signature_registry::SignatureScheme;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -49,7 +50,7 @@ pub trait HandshakeSigner: Send + Sync {
     /// produce, most-preferred first. Advertised to the peer; the engine
     /// negotiates the concrete scheme against the peer's offer and passes it
     /// back to [`start_sign`](Self::start_sign).
-    fn schemes(&self) -> Vec<u16>;
+    fn schemes(&self) -> Vec<SignatureScheme>;
 
     /// Begin signing `message` under `scheme`. `message` is the exact bytes to
     /// sign (the signer applies the scheme's own hash/padding); the engine has
@@ -58,7 +59,7 @@ pub trait HandshakeSigner: Send + Sync {
     /// with its own random generator may ignore it.
     fn start_sign(
         &self,
-        scheme: u16,
+        scheme: SignatureScheme,
         message: &[u8],
         entropy: &dyn super::EntropySource,
     ) -> Result<Box<dyn SignOp>, Error>;
@@ -294,20 +295,16 @@ impl LocalSigner {
 }
 
 impl HandshakeSigner for LocalSigner {
-    fn schemes(&self) -> Vec<u16> {
+    fn schemes(&self) -> Vec<SignatureScheme> {
         if matches!(self.key, SigningKey::External { .. }) {
             return Vec::new();
         }
-        self.key
-            .schemes(super::ProtocolVersion::TLSv1_3, None)
-            .into_iter()
-            .map(|s| s.0)
-            .collect()
+        self.key.schemes(super::ProtocolVersion::TLSv1_3, None)
     }
 
     fn start_sign(
         &self,
-        scheme: u16,
+        scheme: SignatureScheme,
         message: &[u8],
         entropy: &dyn super::EntropySource,
     ) -> Result<Box<dyn SignOp>, Error> {
@@ -324,7 +321,7 @@ impl HandshakeSigner for LocalSigner {
         let mut rng = Source(entropy);
         let sig = self.key.sign(
             super::ProtocolVersion::TLSv1_3,
-            super::codec::SignatureScheme(scheme),
+            scheme,
             message,
             Some(&mut rng),
         )?;

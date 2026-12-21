@@ -20,18 +20,20 @@ pub(crate) use aead::{
 };
 #[allow(unused_imports)]
 pub(crate) use hash::Transcript;
-// `HashAlg` is exposed publicly so callers can store it in resumption sessions.
+// External PSKs specify their hash explicitly.
 pub use schedule::HashAlg;
+#[cfg(test)]
+pub(crate) use schedule::finished_key;
 #[allow(unused_imports)]
 pub(crate) use schedule::{
-    KeySchedule, Secret, binder_finished_key, expand_label_dyn, extract, finished_verify_data,
-    next_traffic_secret, psk_from_resumption, tls_exporter, verify_finished,
+    KeySchedule, Secret, expand_label_dyn, extract, finished_verify_data, next_traffic_secret,
+    psk_binder, psk_from_resumption, tls_exporter, verify_finished,
 };
 #[allow(unused_imports)]
 pub(crate) use sign::{certificate_verify_content, verify_signature, verify_signature_tls12};
+pub use suite::SupportedCipherSuite;
 #[allow(unused_imports)]
 pub(crate) use suite::{
-    AeadAlg, SigKind, SuiteParams, SupportedCipherSuite, lookup as lookup_suite,
-    lookup_any as lookup_any_suite, supported as supported_suites,
-    supported_for as supported_suites_for,
+    AeadAlg, SigKind, SuiteParams, lookup as lookup_suite, lookup_any as lookup_any_suite,
+    lookup_tls12, restriction_allows, supported_for as supported_suites_for,
 };

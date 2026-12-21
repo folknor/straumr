@@ -4,6 +4,7 @@
 //! the facade through [`SessionEngine::resolve`]; from then on the facade
 //! drives that engine directly.
 
+use crate::signature_registry::SignatureScheme;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -328,7 +329,7 @@ impl SessionEngine for ClientSelector {
     fn take_session(&mut self) -> Option<super::super::conn::ResumptionSessionKind> {
         self.live_mut().take_session()
     }
-    fn pending_signature(&self) -> Option<(u16, Vec<u8>)> {
+    fn pending_signature(&self) -> Option<(SignatureScheme, Vec<u8>)> {
         self.live().pending_signature()
     }
     fn provide_signature(&mut self, signature: &[u8]) -> Result<(), Error> {

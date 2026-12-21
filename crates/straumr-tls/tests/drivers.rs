@@ -547,11 +547,11 @@ fn drivers_excluded_configuration() {
     for code in [0x19, 0x11eb, 0x11ed, 0x100, 0x101, 0x102, 0x103, 0x104] {
         assert_eq!(NamedGroup::from_codepoint(code), None);
     }
-    for config in [
-        cfg().versions(TLSv1_1, TLSv1_3),
-        cfg().cipher_suites(&[0x002f]),
-        cfg().cipher_suites(&[0x009c]),
-    ] {
+    for code in [0x002f, 0x009c] {
+        assert!(straumr_tls::tls::SupportedCipherSuite::from_codepoint(code).is_none());
+    }
+    {
+        let config = cfg().versions(TLSv1_1, TLSv1_3);
         // Refused when built, or failing that when connected.
         assert!(!config.build().is_ok_and(|c| Connection::client(&c).is_ok()));
     }
@@ -595,6 +595,7 @@ fn public_versions() {
 fn cpu_handshakes() {
     use straumr_tls::tls::NamedGroup::X25519;
     for (v, suite) in [(TLSv1_2, 0xc02b), (TLSv1_3, 0x1301)] {
+        let suite = straumr_tls::tls::SupportedCipherSuite::from_codepoint(suite).unwrap();
         let (key, cert, _, roots) = support::identity("p256");
         let cfg = || {
             Config::builder()

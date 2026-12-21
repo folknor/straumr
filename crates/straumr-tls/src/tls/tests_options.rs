@@ -4,6 +4,7 @@
 //!
 //! The harness draws entropy from `rng::OsRng`, so the module needs `std`.
 
+use crate::tls::SupportedCipherSuite;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -242,12 +243,12 @@ fn min_rsa_key_bits_applies_to_client_certificates() {
     }
 }
 
-const TLS13_AES_128: u16 = 0x1301;
-const TLS13_AES_256: u16 = 0x1302;
-const TLS13_CHACHA20: u16 = 0x1303;
-const ECDSA_AES_128: u16 = 0xC02B;
-const ECDSA_AES_256: u16 = 0xC02C;
-const ECDSA_CHACHA20: u16 = 0xCCA9;
+const TLS13_AES_128: SupportedCipherSuite = SupportedCipherSuite::Aes128GcmSha256;
+const TLS13_AES_256: SupportedCipherSuite = SupportedCipherSuite::Aes256GcmSha384;
+const TLS13_CHACHA20: SupportedCipherSuite = SupportedCipherSuite::ChaCha20Poly1305Sha256;
+const ECDSA_AES_128: SupportedCipherSuite = SupportedCipherSuite::EcdheEcdsaAes128GcmSha256;
+const ECDSA_AES_256: SupportedCipherSuite = SupportedCipherSuite::EcdheEcdsaAes256GcmSha384;
+const ECDSA_CHACHA20: SupportedCipherSuite = SupportedCipherSuite::EcdheEcdsaChaCha20Poly1305Sha256;
 
 /// A P-256 server identity for [`HOST`].
 fn ecdsa_identity() -> (Vec<Vec<u8>>, SigningKey) {
@@ -262,7 +263,7 @@ fn ecdsa_identity() -> (Vec<Vec<u8>>, SigningKey) {
     clippy::unwrap_in_result,
     reason = "The fixture client must construct before negotiation can be checked"
 )]
-fn negotiate(server_cfg: &Config, client_cfg: &Config) -> Result<u16, Error> {
+fn negotiate(server_cfg: &Config, client_cfg: &Config) -> Result<SupportedCipherSuite, Error> {
     let mut client = Connection::client(client_cfg).unwrap();
     let mut server = Connection::server(server_cfg)?;
     let out = run(&mut client, &mut server);
@@ -433,7 +434,7 @@ fn version_spanning_server_follows_its_suite_list() {
     assert!(negotiate(&only13, &client12).is_err());
 
     let neither = server_builder(lo, hi, chain, key)
-        .cipher_suites(&[0x0000])
+        .cipher_suites(&[])
         .build();
     assert_eq!(
         neither.err(),

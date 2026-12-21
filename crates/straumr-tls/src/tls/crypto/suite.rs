@@ -48,6 +48,7 @@ pub(crate) enum SigKind {
 /// The parameters of a supported TLS cipher suite.
 #[derive(Copy, Clone)]
 pub(crate) struct SuiteParams {
+    pub(crate) id: SupportedCipherSuite,
     /// The wire identifier.
     pub(crate) suite: CipherSuite,
     /// The handshake/HKDF hash.
@@ -92,19 +93,16 @@ macro_rules! implemented_suites {
             }
 
             /// The TLS cipher suite code point.
-            #[cfg_attr(not(test), expect(dead_code, reason = "public configuration migration belongs to the engines"))]
             pub fn codepoint(self) -> u16 {
                 self.params().suite.0
             }
 
             /// The IANA registry name.
-            #[cfg_attr(not(test), expect(dead_code, reason = "suite name lookup still lives in the connection adaptor"))]
             pub fn name(self) -> &'static str {
                 self.params().name
             }
 
             /// The TLS version that negotiates this suite.
-            #[cfg_attr(not(test), expect(dead_code, reason = "public configuration migration belongs to the engines"))]
             pub fn version(self) -> ProtocolVersion {
                 self.params().version()
             }
@@ -116,6 +114,7 @@ macro_rules! implemented_suites {
 
         const SUITES: [SuiteParams; SupportedCipherSuite::ALL.len()] = [
             $(SuiteParams {
+                id: SupportedCipherSuite::$variant,
                 suite: CipherSuite::$wire,
                 hash: HashAlg::$hash,
                 aead: AeadAlg::$aead,
@@ -154,6 +153,40 @@ impl SuiteParams {
     }
 }
 
+impl SupportedCipherSuite {
+    /// Diagnostic name for a peer offer, including legacy CBC suites
+    /// that can never be selected.
+    pub fn offer_name(id: u16) -> &'static str {
+        if let Some(suite) = Self::from_codepoint(id) {
+            return suite.name();
+        }
+        match id {
+            0x000A => "TLS_RSA_WITH_3DES_EDE_CBC_SHA",
+            0x002F => "TLS_RSA_WITH_AES_128_CBC_SHA",
+            0x0035 => "TLS_RSA_WITH_AES_256_CBC_SHA",
+            0x003C => "TLS_RSA_WITH_AES_128_CBC_SHA256",
+            0x003D => "TLS_RSA_WITH_AES_256_CBC_SHA256",
+            0xC012 => "TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA",
+            0xC013 => "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
+            0xC014 => "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
+            0xC027 => "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256",
+            0xC028 => "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA256",
+            _ => "UNKNOWN",
+        }
+    }
+}
+
+pub(crate) fn restriction_allows(
+    list: Option<&[SupportedCipherSuite]>,
+    version: ProtocolVersion,
+) -> bool {
+    list.is_none_or(|suites| suites.iter().any(|s| s.version() == version))
+}
+
+pub(crate) fn lookup_tls12(suite: CipherSuite) -> Option<SuiteParams> {
+    lookup_any(suite).filter(|params| params.version() == ProtocolVersion::TLSv1_2)
+}
+
 /// Registry lookup for any implemented suite.
 pub(crate) fn lookup_any(suite: CipherSuite) -> Option<SuiteParams> {
     SupportedCipherSuite::from_codepoint(suite.0).map(SupportedCipherSuite::params)
@@ -172,11 +205,6 @@ pub(crate) fn supported_for(version: ProtocolVersion) -> &'static [SuiteParams] 
         ProtocolVersion::TLSv1_2 => &SUITES[split..],
         _ => &[],
     }
-}
-
-/// The supported TLS 1.3 suites in descending preference order.
-pub(crate) fn supported() -> &'static [SuiteParams] {
-    supported_for(ProtocolVersion::TLSv1_3)
 }
 
 #[cfg(test)]
@@ -204,7 +232,14 @@ mod tests {
         }
         assert_eq!(supported_for(ProtocolVersion::TLSv1_2).len(), 6);
         assert_eq!(supported_for(ProtocolVersion::TLSv1_3).len(), 3);
+        assert_eq!(
+            SupportedCipherSuite::offer_name(0x002f),
+            "TLS_RSA_WITH_AES_128_CBC_SHA"
+        );
         assert_eq!(SupportedCipherSuite::from_codepoint(0x002f), None);
+        assert_eq!(SupportedCipherSuite::from_codepoint(0x009c), None);
+        assert_eq!(SupportedCipherSuite::from_codepoint(0x1304), None);
+        assert_eq!(SupportedCipherSuite::from_codepoint(0x5600), None);
         assert_eq!(SupportedCipherSuite::from_codepoint(0x00ff), None);
     }
 }

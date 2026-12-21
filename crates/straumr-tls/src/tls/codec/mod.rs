@@ -22,11 +22,9 @@ pub(crate) use handshake12::{
     CertificateRequest12, ClientKeyExchange, NewSessionTicket12, ServerHelloDone,
     ServerKeyExchange, signed_message,
 };
-pub use primitives::SignatureScheme;
+pub use primitives::{CertType, CertTypePreference, SignatureScheme};
 #[allow(unused_imports)]
-pub(crate) use primitives::{
-    CertType, CertTypePreference, CipherSuite, ExtensionType, NamedGroup, Random, cert_type,
-};
+pub(crate) use primitives::{CipherSuite, ExtensionType, NamedGroup, Random};
 #[allow(unused_imports)]
 pub(crate) use record::{
     MAX_FRAGMENT, MAX_FRAGMENT_BLOCK, MAX_PLAINTEXT_FRAGMENT, ParsedRecord, fragments,

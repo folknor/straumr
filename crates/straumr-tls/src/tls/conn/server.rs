@@ -14,6 +14,7 @@
 //! `Finished`). It then verifies the client's `Finished` and switches to the
 //! application traffic keys.
 
+use super::PskOutcome;
 use super::common::{CloseReason, Closed};
 use super::common::{ConnectionCore, Engine13, TrafficSecrets, drive13};
 #[cfg(test)]
@@ -24,33 +25,38 @@ use super::resume::ticket13::{
     TICKET13_AAD, TICKET13_FORMAT, TICKET13_FORMAT_AUTH, TICKET13_FORMAT_SUITE, ticket13_aad,
 };
 use super::resume::ticket13::{TicketPlaintext, decrypt_ticket, seal_ticket13};
-use super::{DEFAULT_GROUPS, PskOutcome};
 #[cfg(test)]
 use crate::cipher::{AeadTag, Aes256, Gcm, Nonce96};
 use crate::ec::x25519::X25519PrivateKey;
 use crate::ec::{BoxedEcdhPrivateKey, CurveId};
 #[cfg(test)]
 use crate::ec::{BoxedEcdsaPrivateKey, Ed25519PrivateKey};
-use crate::hash::{Hmac, Sha256, Sha384};
+#[cfg(test)]
+use crate::hash::{Hmac, Sha256};
 use crate::mlkem::{ENCAPS_KEY_BYTES, MlKem768EncapsKey};
 use crate::rng::RngCore;
 #[cfg(test)]
 use crate::rsa::BoxedRsaPrivateKey;
 use crate::signature_registry::SignaturePolicy;
+#[cfg(test)]
+use crate::tls::codec::CipherSuite;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::{
-    CertificateFormat, CertificateList, CipherSuite, ClientHello, ExtensionType, HRR_RANDOM,
-    NamedGroup, NewSessionTicket, Random, ReadCursor, ServerHello, SignatureScheme, hs_type,
-    read_handshake, with_len_u16, with_len_u24,
+    CertificateFormat, CertificateList, ClientHello, ExtensionType, HRR_RANDOM, NamedGroup,
+    NewSessionTicket, Random, ReadCursor, ServerHello, SignatureScheme, hs_type, read_handshake,
+    with_len_u16, with_len_u24,
 };
+#[cfg(test)]
+use crate::tls::crypto::finished_key;
 use crate::tls::crypto::sign::LeafRsaForm;
 use crate::tls::crypto::{
-    HashAlg, KeySchedule, Secret, SuiteParams, binder_finished_key, certificate_verify_content,
-    finished_verify_data, kex, psk_from_resumption, supported_suites, tls_exporter,
+    HashAlg, KeySchedule, Secret, SuiteParams, certificate_verify_content, finished_verify_data,
+    kex, psk_binder, psk_from_resumption, supported_suites_for, tls_exporter,
 };
 use crate::tls::keylog::KeyLog;
 use crate::tls::psk::{ExternalPsk, PskKeyExchangeMode};
 use crate::tls::{AlertDescription, Error, ProtocolVersion, SigningKey};
+use crate::tls::{CertType, CertTypePreference, SupportedCipherSuite};
 use alloc::vec::Vec;
 
 use crate::ct::ConstantTimeEq;
@@ -256,9 +262,9 @@ pub(crate) struct ServerConfig {
     /// `[X509]`; setting it to `[RAW_PUBLIC_KEY]` or
     /// `[RAW_PUBLIC_KEY, X509]` opts this server into raw public keys
     /// (must combine with `raw_public_key_spki`).
-    server_cert_type_preference: Vec<u8>,
+    server_cert_type_preference: CertTypePreference,
     /// RFC 7250 §3 `client_certificate_type` accept-set for mTLS scenarios.
-    client_cert_type_preference: Vec<u8>,
+    client_cert_type_preference: CertTypePreference,
     /// Bare `SubjectPublicKeyInfo` DER to send as the single
     /// `CertificateEntry` body when `RawPublicKey` is the negotiated
     /// server-cert type. MUST encode the public key matching this server's
@@ -281,17 +287,15 @@ pub(crate) struct ServerConfig {
     /// preserves the prior first-acceptable-share-wins behaviour.
     pub(crate) preferred_key_exchange_group: Option<crate::tls::NamedGroup>,
     /// Key-exchange groups this server accepts, in ITS preference order
-    /// (default: every implemented group, [`DEFAULT_GROUPS`]). The first
+    /// (default: every implemented group, [`NamedGroup::TLS13`]). The first
     /// listed group the client sent a share for wins; when the client
     /// shared none of them but advertised one in `supported_groups`, the
     /// server asks for it with a HelloRetryRequest (RFC 8446 §4.1.4);
     /// otherwise (or when the list is empty) the handshake fails. See
     /// [`crate::tls::Config::key_exchange_groups`].
     pub(crate) groups: Vec<NamedGroup>,
-    /// Cipher suites this server accepts, in ITS preference order. Empty
-    /// (the default) is the engine's full set in its built-in order. See
-    /// [`crate::tls::Config::cipher_suites`].
-    pub(crate) cipher_suites: Vec<CipherSuite>,
+    /// Supported suites in server preference order, resolved once at configuration.
+    pub(crate) cipher_suites: Vec<SuiteParams>,
     /// Caller check of a client's chain (mTLS). See
     /// [`crate::tls::Config::certificate_verifier`].
     pub(crate) certificate_verifier: Option<Arc<dyn crate::tls::CertificateVerifier>>,
@@ -343,15 +347,15 @@ impl ServerConfig {
             clock: alloc::sync::Arc::new(crate::tls::SystemClock),
             stapled_crl: None,
             stapled_ocsp_response: None,
-            server_cert_type_preference: alloc::vec![0u8],
-            client_cert_type_preference: alloc::vec![0u8],
+            server_cert_type_preference: CertTypePreference::default(),
+            client_cert_type_preference: CertTypePreference::default(),
             raw_public_key_spki: None,
             expected_client_raw_public_keys: Vec::new(),
 
             key_log: None,
             preferred_key_exchange_group: None,
-            groups: DEFAULT_GROUPS.to_vec(),
-            cipher_suites: Vec::new(),
+            groups: NamedGroup::TLS13.to_vec(),
+            cipher_suites: supported_suites_for(crate::tls::ProtocolVersion::TLSv1_3).to_vec(),
             certificate_verifier: None,
             prefer_client_order: false,
             psk_modes: alloc::vec![PskKeyExchangeMode::PskDheKe],
@@ -404,7 +408,7 @@ impl ServerConfig {
     /// the IANA `SignatureScheme` code points the external key can produce,
     /// most-preferred first. See [`SigningKey::External`].
     #[cfg(test)]
-    pub fn with_external(cert_chain: Vec<Vec<u8>>, schemes: Vec<u16>) -> Self {
+    pub fn with_external(cert_chain: Vec<Vec<u8>>, schemes: Vec<SignatureScheme>) -> Self {
         Self::from_key(cert_chain, SigningKey::External { schemes })
     }
 
@@ -459,24 +463,16 @@ impl ServerConfig {
     /// it and falls back to X.509 otherwise. Combine with
     /// [`with_raw_public_key_spki`](Self::with_raw_public_key_spki) when
     /// RawPublicKey is in the list.
-    pub fn with_server_cert_type_preference(mut self, prefs: Vec<u8>) -> Self {
-        self.server_cert_type_preference = if prefs.is_empty() {
-            alloc::vec![0u8]
-        } else {
-            prefs
-        };
+    pub fn with_server_cert_type_preference(mut self, prefs: CertTypePreference) -> Self {
+        self.server_cert_type_preference = prefs;
         self
     }
 
     /// Sets the RFC 7250 `client_certificate_type` accept-set (mTLS).
     /// Same semantics as
     /// [`with_server_cert_type_preference`](Self::with_server_cert_type_preference).
-    pub fn with_client_cert_type_preference(mut self, prefs: Vec<u8>) -> Self {
-        self.client_cert_type_preference = if prefs.is_empty() {
-            alloc::vec![0u8]
-        } else {
-            prefs
-        };
+    pub fn with_client_cert_type_preference(mut self, prefs: CertTypePreference) -> Self {
+        self.client_cert_type_preference = prefs;
         self
     }
 
@@ -527,30 +523,11 @@ impl ServerConfig {
         self
     }
 
-    /// Restricts the accepted cipher suites to `suites`, in server preference
-    /// order (see [`ServerConfig::cipher_suites`]). Entries the engine does
-    /// not implement are ignored; an empty list is the default order.
-    pub fn with_cipher_suites(mut self, suites: Vec<CipherSuite>) -> Self {
-        self.cipher_suites = suites;
-        self
-    }
-
     /// Selects the cipher suite in the client's preference order rather
     /// than the server's (see [`ServerConfig::prefer_client_order`]).
     pub fn with_client_cipher_order(mut self, client_order: bool) -> Self {
         self.prefer_client_order = client_order;
         self
-    }
-
-    /// The suites this server negotiates from, in its preference order.
-    pub(crate) fn suite_preference(&self) -> Vec<SuiteParams> {
-        if self.cipher_suites.is_empty() {
-            return supported_suites().to_vec();
-        }
-        self.cipher_suites
-            .iter()
-            .filter_map(|s| supported_suites().iter().copied().find(|sp| sp.suite == *s))
-            .collect()
     }
 
     /// Advertises `record_size_limit = limit` (RFC 8449).
@@ -906,11 +883,11 @@ pub struct ServerConnection<R: RngCore> {
     /// (RFC 7250 §4.2).
     peer_offered_client_cert_type: bool,
     /// The certificate type selected for the server's `Certificate` message
-    /// (`cert_type::X509` or `cert_type::RAW_PUBLIC_KEY`). Default `X509`.
-    negotiated_server_cert_type: u8,
+    /// (`CertType::X509` or `CertType::RawPublicKey`). Default `X509`.
+    negotiated_server_cert_type: CertType,
     /// The certificate type selected for any client `Certificate` message.
     /// Default `X509`. Independent of the server-side type per RFC 7250 §3.
-    negotiated_client_cert_type: u8,
+    negotiated_client_cert_type: CertType,
 
     hrr: Option<Retry>,
     /// The group of the key share the ServerHello answered, once fixed.
@@ -957,8 +934,8 @@ impl<R: RngCore> ServerConnection<R> {
             peer_offered_ocsp_staple: false,
             peer_offered_server_cert_type: false,
             peer_offered_client_cert_type: false,
-            negotiated_server_cert_type: crate::tls::codec::cert_type::X509,
-            negotiated_client_cert_type: crate::tls::codec::cert_type::X509,
+            negotiated_server_cert_type: CertType::X509,
+            negotiated_client_cert_type: CertType::X509,
 
             hrr: None,
             negotiated_group: None,
@@ -1053,8 +1030,8 @@ impl<R: RngCore> ServerConnection<R> {
 
     /// The IANA `SignatureScheme` code point of the peer's verified
     /// handshake signature, once verified (mTLS only).
-    pub fn peer_signature_scheme(&self) -> Option<u16> {
-        self.peer_signature_scheme.map(|s| s.0)
+    pub fn peer_signature_scheme(&self) -> Option<SignatureScheme> {
+        self.peer_signature_scheme
     }
 
     /// Whether the just-completed handshake accepted 0-RTT data from the
@@ -1110,14 +1087,14 @@ impl<R: RngCore> ServerConnection<R> {
 
     /// RFC 7250: the negotiated `server_certificate_type` for this server's
     /// own identity (`0` = X.509, the default; `2` = RawPublicKey).
-    pub fn negotiated_server_cert_type(&self) -> u8 {
+    pub fn negotiated_server_cert_type(&self) -> CertType {
         self.negotiated_server_cert_type
     }
 
     /// RFC 7250: the negotiated `client_certificate_type` (`0` = X.509, the
     /// default; `2` = RawPublicKey). Meaningful once a client certificate
     /// was received.
-    pub fn negotiated_client_cert_type(&self) -> u8 {
+    pub fn negotiated_client_cert_type(&self) -> CertType {
         self.negotiated_client_cert_type
     }
 
@@ -1196,8 +1173,8 @@ impl<R: RngCore> ServerConnection<R> {
 
     /// IANA cipher-suite identifier of the negotiated suite, available
     /// once `ServerHello` has been emitted (i.e. `self.suite` is set).
-    pub fn negotiated_cipher_suite(&self) -> Option<u16> {
-        self.suite.map(|s| s.suite.0)
+    pub fn negotiated_cipher_suite(&self) -> Option<SupportedCipherSuite> {
+        self.suite.map(|s| s.id)
     }
 
     /// The `SignatureScheme` this server signs (or signed) its
@@ -1592,12 +1569,12 @@ impl<R: RngCore> ServerConnection<R> {
             // but 0-RTT keys are derived under the issuing suite, so picking
             // a hash-compatible *different* suite would needlessly refuse
             // early data below.
-            let preference = self.config.suite_preference();
+            let preference = &self.config.cipher_suites;
             preference
                 .iter()
                 .copied()
                 .find(|sp| {
-                    Some(sp.suite) == s.suite
+                    Some(sp.id) == s.suite
                         && ch.cipher_suites.contains(&sp.suite)
                         && sp.hash == s.hash
                 })
@@ -1617,7 +1594,7 @@ impl<R: RngCore> ServerConnection<R> {
                 .ok_or(Error::HandshakeFailure)?
         } else {
             super::choose_suite(
-                &self.config.suite_preference(),
+                &self.config.cipher_suites,
                 |sp| sp.suite,
                 &ch.cipher_suites,
                 self.config.prefer_client_order,
@@ -1636,7 +1613,7 @@ impl<R: RngCore> ServerConnection<R> {
         // can only be derived from a PSK that exists.
         let mut early_psk = psk_state
             .as_ref()
-            .filter(|s| accept_early && s.suite == Some(suite.suite));
+            .filter(|s| accept_early && s.suite == Some(suite.id));
 
         // Require TLS 1.3.
         let sv = ext::find(&ch.extensions, ExtensionType::SUPPORTED_VERSIONS)
@@ -1792,59 +1769,24 @@ impl<R: RngCore> ServerConnection<R> {
         // CompressedCertificate is gated on the intersection with our
         // own `config.cert_compression_algorithms` being non-empty.
 
-        // RFC 7250 §4.2: detect server_certificate_type / client_certificate_type
-        // negotiation. Walk the client's offer in order and pick the first
-        // entry that is also in our accept-set; if the client offered the
-        // extension but no overlap exists, fail with `unsupported_certificate`.
-        // RawPublicKey is only viable on the server side if we have an SPKI
-        // to send - if the client only offered RPK and we don't, that's a
-        // hard fail.
-        if let Some(sct_body) = ext::find(&ch.extensions, ExtensionType::SERVER_CERTIFICATE_TYPE) {
-            let offered = ext::parse_cert_type_list(sct_body)?;
-            self.peer_offered_server_cert_type = true;
-            let mut chosen: Option<u8> = None;
-            for ct in &offered {
-                if *ct == crate::tls::codec::cert_type::RAW_PUBLIC_KEY
-                    && self.config.raw_public_key_spki.is_none()
-                {
-                    continue;
-                }
-                if self.config.server_cert_type_preference.contains(ct) {
-                    chosen = Some(*ct);
-                    break;
-                }
-            }
-            match chosen {
-                Some(ct) => self.negotiated_server_cert_type = ct,
-                None => return Err(Error::HandshakeFailure),
-            }
-        }
-        if let Some(cct_body) = ext::find(&ch.extensions, ExtensionType::CLIENT_CERTIFICATE_TYPE) {
-            let offered = ext::parse_cert_type_list(cct_body)?;
-            self.peer_offered_client_cert_type = true;
-            let mut chosen: Option<u8> = None;
-            for ct in &offered {
-                // Fail closed: a client raw public key has no chain to
-                // validate, so it can only be authenticated against the
-                // configured allowlist. With no allowlist there is nothing to
-                // check it against - never select `RawPublicKey` for the
-                // client direction (RFC 7250 §4.4).
-                if *ct == crate::tls::codec::cert_type::RAW_PUBLIC_KEY
-                    && self.config.expected_client_raw_public_keys.is_empty()
-                {
-                    continue;
-                }
-                if self.config.client_cert_type_preference.contains(ct) {
-                    chosen = Some(*ct);
-                    break;
-                }
-            }
-            match chosen {
-                Some(ct) => self.negotiated_client_cert_type = ct,
-                None => return Err(Error::HandshakeFailure),
-            }
-        }
-
+        (
+            self.negotiated_server_cert_type,
+            self.peer_offered_server_cert_type,
+        ) = ext::select_cert_type(
+            ext::find(&ch.extensions, ExtensionType::SERVER_CERTIFICATE_TYPE),
+            &self.config.server_cert_type_preference,
+            self.config.raw_public_key_spki.is_some(),
+            true,
+        )?;
+        (
+            self.negotiated_client_cert_type,
+            self.peer_offered_client_cert_type,
+        ) = ext::select_cert_type(
+            ext::find(&ch.extensions, ExtensionType::CLIENT_CERTIFICATE_TYPE),
+            &self.config.client_cert_type_preference,
+            !self.config.expected_client_raw_public_keys.is_empty(),
+            self.config.client_auth.is_some(),
+        )?;
         // On retry, `set_alg` was already called at CH1 time and the
         // transcript already holds `message_hash(Hash(CH1)) || HRR`; we just
         // append CH2 here. RFC 8446 §4.4.1 fixes this ordering.
@@ -1871,7 +1813,7 @@ impl<R: RngCore> ServerConnection<R> {
             // way around it: a group the deployment did not enable (or that
             // this engine cannot complete) is ignored.
             && self.config.groups.contains(&preferred_pub.to_wire())
-            && Self::implements_group(preferred_pub.to_wire())
+            && NamedGroup::TLS13.contains(&preferred_pub.to_wire())
         {
             let preferred = preferred_pub.to_wire();
             let supported = match ext::find(&ch.extensions, ExtensionType::SUPPORTED_GROUPS) {
@@ -1918,7 +1860,7 @@ impl<R: RngCore> ServerConnection<R> {
                         .collect(),
                     None => Vec::new(),
                 };
-            let usable = |g: &NamedGroup| Self::implements_group(*g);
+            let usable = |g: &NamedGroup| NamedGroup::TLS13.contains(g);
             if !self
                 .config
                 .groups
@@ -2004,7 +1946,7 @@ impl<R: RngCore> ServerConnection<R> {
             }
             // Defence in depth: the HRR only ever names an enabled group,
             // but never complete a key exchange outside the configured set.
-            if !self.config.groups.contains(&want) || !Self::implements_group(want) {
+            if !self.config.groups.contains(&want) || !NamedGroup::TLS13.contains(&want) {
                 return Err(Error::HandshakeFailure);
             }
             Some((&shares[0].0, shares[0].1.as_slice()))
@@ -2016,7 +1958,7 @@ impl<R: RngCore> ServerConnection<R> {
                 .config
                 .groups
                 .iter()
-                .filter(|g| Self::implements_group(**g))
+                .filter(|g| NamedGroup::TLS13.contains(g))
                 .find_map(|g| shares.iter().find(|(sg, _)| sg == g))
                 .ok_or(Error::HandshakeFailure)?;
             Some((g, k.as_slice()))
@@ -2286,21 +2228,10 @@ impl<R: RngCore> ServerConnection<R> {
 
     /// If the flight is suspended awaiting an external signature, returns the
     /// IANA scheme code point and the bytes to sign.
-    pub(crate) fn pending_signature(&self) -> Option<(u16, Vec<u8>)> {
+    pub(crate) fn pending_signature(&self) -> Option<(SignatureScheme, Vec<u8>)> {
         self.pending_flight
             .as_ref()
-            .map(|pf| (pf.scheme.0, pf.content.clone()))
-    }
-
-    /// The key-exchange groups this server can complete.
-    fn implements_group(g: NamedGroup) -> bool {
-        matches!(
-            g,
-            NamedGroup::X25519MLKEM768
-                | NamedGroup::X25519
-                | NamedGroup::SECP256R1
-                | NamedGroup::SECP384R1
-        )
+            .map(|pf| (pf.scheme, pf.content.clone()))
     }
 
     fn key_agreement(
@@ -2457,7 +2388,7 @@ impl<R: RngCore> ServerConnection<R> {
         // the SPKI DER (not an X.509 cert) and carries no per-cert
         // extensions. Negotiation already gated on `raw_public_key_spki`
         // being `Some`.
-        if self.negotiated_server_cert_type == crate::tls::codec::cert_type::RAW_PUBLIC_KEY {
+        if self.negotiated_server_cert_type == CertType::RawPublicKey {
             let spki = self
                 .config
                 .raw_public_key_spki
@@ -2586,7 +2517,7 @@ impl<R: RngCore> ServerConnection<R> {
         // direction, the single CertificateEntry body is a bare SPKI DER and
         // PKI / chain validation does not apply. The application is
         // responsible for trust establishment over the recovered leaf key.
-        if self.negotiated_client_cert_type == crate::tls::codec::cert_type::RAW_PUBLIC_KEY {
+        if self.negotiated_client_cert_type == CertType::RawPublicKey {
             if chain.len() != 1 {
                 return Err(Error::BadCertificate);
             }
@@ -2709,10 +2640,12 @@ impl<R: RngCore> ServerConnection<R> {
         // RFC 8446 §4.4.4: an incorrect Finished MUST terminate the
         // connection with `decrypt_error`.
         let th = self.core.transcript.current_hash();
-        let expected = finished_verify_data(suite.hash, &keys.handshake_secret, th.as_slice());
-        if !bool::from(expected.as_slice().ct_eq(body)) {
-            return Err(Error::DecryptError);
-        }
+        crate::tls::crypto::verify_finished(
+            suite.hash,
+            &keys.handshake_secret,
+            th.as_slice(),
+            body,
+        )?;
         self.core.transcript.update(raw);
 
         // Derive resumption_master_secret over Hash(CH..client Finished).
@@ -2819,7 +2752,7 @@ impl<R: RngCore> ServerConnection<R> {
             alpn: alpn.cloned().unwrap_or_default(),
             creation_secs: creation,
             age_add: ticket_age_add,
-            suite: Some(suite.suite),
+            suite: Some(suite.id),
             client_leaf: client_leaf.cloned(),
             client_auth_secs,
             peer_addr: None,
@@ -2902,14 +2835,14 @@ impl<R: RngCore> ServerConnection<R> {
         let (peer_limit, inbound_limit) = self.core.record_size_limits();
         Ok(Established {
             version: crate::tls::ProtocolVersion::TLSv1_3,
-            suite: suite.suite.0,
+            suite: suite.id,
             read_seq,
             write_seq,
             alpn: self.alpn_negotiated.clone(),
             server_name: self.peer_server_name.clone(),
             group: self.negotiated_group.map(|g| g.0),
             peer_certificates: self.client_cert_chain.clone(),
-            peer_signature_scheme: self.peer_signature_scheme.map(|s| s.0),
+            peer_signature_scheme: self.peer_signature_scheme,
             peer_record_size_limit: peer_limit,
             inbound_record_size_limit: inbound_limit,
             record_size_limit_negotiated: inbound_limit.is_some(),
@@ -2947,7 +2880,7 @@ impl<R: RngCore> ServerConnection<R> {
         let VersionDetail::Tls13(d) = &st.detail else {
             return Err(Error::Decode);
         };
-        let suite = crate::tls::crypto::lookup_suite(CipherSuite(st.suite)).ok_or(Error::Decode)?;
+        let suite = st.suite.params();
         let mut c = Self::new(config, rng);
         let cats = Secret::new(&d.client_secret);
         let sats = Secret::new(&d.server_secret);
@@ -2983,7 +2916,7 @@ impl<R: RngCore> ServerConnection<R> {
         c.peer_server_name = st.server_name.clone();
         c.negotiated_group = st.group.map(NamedGroup);
         c.client_cert_chain = st.peer_certificates.clone();
-        c.peer_signature_scheme = st.peer_signature_scheme.map(SignatureScheme);
+        c.peer_signature_scheme = st.peer_signature_scheme;
         c.negotiated_server_cert_type = st.server_cert_type;
         c.negotiated_client_cert_type = st.client_cert_type;
         c.psk = d.psk.clone();
@@ -3048,7 +2981,7 @@ struct AcceptedPsk {
     /// one. 0-RTT is refused unless this handshake negotiates the very same
     /// suite (the early-data keys are derived under it); `None` (a legacy
     /// ticket) therefore never carries early data.
-    suite: Option<CipherSuite>,
+    suite: Option<SupportedCipherSuite>,
     /// Index of the identity that was selected in the client's
     /// `pre_shared_key.identities` list - echoed back in
     /// `ServerHello.pre_shared_key.selected_identity` (RFC 8446 §4.2.11) so
@@ -3067,40 +3000,6 @@ struct AcceptedPsk {
     /// When the leaf was verified by the original full handshake (see
     /// [`TicketPlaintext::client_auth_secs`]).
     client_auth_secs: u64,
-}
-
-/// The PSK binder for one identity (RFC 8446 §4.2.11.2):
-/// `HMAC(finished_key(binder_key), Transcript-Hash(prefix ‖ truncated CH))`,
-/// where `binder_key` is derived from the PSK's early secret under `label`
-/// - `"res binder"` for a resumption PSK, `"ext binder"` / `"imp binder"`
-///   for an external one ([`ExternalPsk::binder_label`]), so no kind can
-///   stand in for another.
-fn psk_binder(
-    hash: HashAlg,
-    psk: &[u8],
-    label: &[u8],
-    transcript_prefix: &[u8],
-    truncated: &[u8],
-) -> Vec<u8> {
-    let ks = KeySchedule::with_psk(hash, psk);
-    let bk = ks.binder_key(label);
-    let fk = binder_finished_key(hash, &bk);
-    let th = if transcript_prefix.is_empty() {
-        hash.hash(truncated)
-    } else {
-        let mut tbuf = Vec::with_capacity(transcript_prefix.len() + truncated.len());
-        tbuf.extend_from_slice(transcript_prefix);
-        tbuf.extend_from_slice(truncated);
-        hash.hash(&tbuf)
-    };
-    match hash {
-        HashAlg::Sha256 => Hmac::<Sha256>::mac(fk.as_slice(), th.as_slice())
-            .as_ref()
-            .to_vec(),
-        HashAlg::Sha384 => Hmac::<Sha384>::mac(fk.as_slice(), th.as_slice())
-            .as_ref()
-            .to_vec(),
-    }
 }
 
 impl<R: RngCore> ServerConnection<R> {
@@ -3291,10 +3190,8 @@ impl<R: RngCore> ServerConnection<R> {
                 peer_addr: _,
                 record_limit,
             } = decrypted;
-            let hash = match psk.len() {
-                32 => HashAlg::Sha256,
-                48 => HashAlg::Sha384,
-                _ => continue,
+            let Some(hash) = super::resume::resumption_hash(suite, psk.len()) else {
+                continue;
             };
             let hash_len = hash.output_len();
 
@@ -3467,7 +3364,8 @@ mod tests {
         let client_hello = from_hex_vec(include_str!("../../../testdata/rfc8448_client_hello.hex"));
         let chain = test_server_config().cert_chain.clone();
         // rsa_pss_rsae_sha256, which the RFC 8448 ClientHello offers.
-        let cfg = ServerConfig::with_external(chain, alloc::vec![0x0804]);
+        let cfg =
+            ServerConfig::with_external(chain, alloc::vec![SignatureScheme::RSA_PSS_RSAE_SHA256]);
         let mut server = ServerConnection::new(
             cfg,
             ScriptedRng {
@@ -3621,8 +3519,8 @@ mod tests {
         plain.extend_from_slice(&now.to_be_bytes());
         plain.extend_from_slice(&0u32.to_be_bytes());
         plain.extend_from_slice(&suite.0.to_be_bytes());
-        plain.push(32);
-        plain.extend_from_slice(&[0xABu8; 32]);
+        plain.push(48);
+        plain.extend_from_slice(&[0xABu8; 48]);
         plain.push(0); // no alpn
         plain.push(0); // not client-authenticated
         let nonce = [0x42u8; 12];
@@ -3634,7 +3532,7 @@ mod tests {
         wire.extend_from_slice(&buf);
         wire.extend_from_slice(&tag.0);
         let decoded = super::decrypt_ticket(&key, None, &wire, now, 0).expect("v2 ticket decodes");
-        assert_eq!(decoded.suite, Some(suite));
+        assert_eq!(decoded.suite, SupportedCipherSuite::from_codepoint(suite.0));
     }
 
     /// TLS-CORE-4 - tickets are domain-separated by version and format:
@@ -3658,7 +3556,7 @@ mod tests {
         // A real TLS 1.2 ticket (its own plaintext layout) under the same key.
         let mut rng = crate::rng::HmacDrbg::<crate::hash::Sha256>::new(b"xfmt", b"nonce", &[]);
         let plain12 = super::super::resume::ticket12::Ticket12Plaintext {
-            cipher_suite: 0xC02F,
+            cipher_suite: SupportedCipherSuite::EcdheRsaAes128GcmSha256,
             master_secret: [0x11; 48],
             creation_time: now,
             ems_used: true,
@@ -3911,7 +3809,7 @@ mod tests {
         );
     }
 
-    /// The default accept-set selects in server order (`DEFAULT_GROUPS`):
+    /// The default accept-set selects in server order (`NamedGroup::TLS13`):
     /// X25519 beats a secp256r1 share the client listed first.
     #[test]
     fn default_server_selects_in_server_order() {
@@ -4074,7 +3972,7 @@ mod tests {
         // transcript, mirroring `try_accept_psk`.
         let ks = KeySchedule::with_psk(HashAlg::Sha256, &psk);
         let res_bk = ks.binder_key(b"res binder");
-        let fk = binder_finished_key(HashAlg::Sha256, &res_bk);
+        let fk = finished_key(HashAlg::Sha256, &res_bk);
         let th = HashAlg::Sha256.hash(truncated);
         real_binder = Hmac::<Sha256>::mac(fk.as_slice(), th.as_slice())
             .as_ref()
@@ -4257,7 +4155,7 @@ mod tests {
         let truncated = &raw[..raw.len() - binders_field_len];
         let ks = KeySchedule::with_psk(HashAlg::Sha256, psk);
         let res_bk = ks.binder_key(b"res binder");
-        let fk = binder_finished_key(HashAlg::Sha256, &res_bk);
+        let fk = finished_key(HashAlg::Sha256, &res_bk);
         let th = HashAlg::Sha256.hash(truncated);
         let binder = Hmac::<Sha256>::mac(fk.as_slice(), th.as_slice())
             .as_ref()

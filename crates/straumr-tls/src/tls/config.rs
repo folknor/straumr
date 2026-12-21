@@ -1,5 +1,7 @@
 //! Shared TLS client and server configuration. Select a role at connection construction.
 
+use crate::signature_registry::SignatureScheme;
+use crate::tls::{CertTypePreference, SupportedCipherSuite};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -66,7 +68,7 @@ pub enum SigningKey {
     External {
         /// IANA `SignatureScheme` code points the key can produce, preferred
         /// first.
-        schemes: Vec<u16>,
+        schemes: Vec<SignatureScheme>,
     },
 }
 
@@ -278,7 +280,7 @@ pub struct Config {
     /// ALPN protocols. Client: preferences offered. Server: accepted set in
     /// preference order.
     pub(crate) alpn_protocols: Vec<Vec<u8>>,
-    /// Client cipher-suite restriction (IANA wire IDs, in preference order).
+    /// Cipher-suite restriction in preference order.
     /// `None` (the default) offers the library's full curated set. When set,
     /// only suites that appear in BOTH this list and the engine's supported set
     /// are offered, ordered by this list - the seam for curl-style `--ciphers`
@@ -304,7 +306,7 @@ pub struct Config {
     /// TLS 1.2 / TLS 1.3 negotiates that version only - like OpenSSL, which
     /// disables TLS 1.3 when no 1.3 cipher suite is configured - rather than
     /// failing every handshake of the other.
-    pub(crate) cipher_suites: Option<Vec<u16>>,
+    pub(crate) cipher_suites: Option<Vec<SupportedCipherSuite>>,
     /// Server: `true` (the default) picks the negotiated cipher suite in the
     /// server's preference order - the order of
     /// [`cipher_suites`](Self::cipher_suites), or the engine's built-in
@@ -344,12 +346,11 @@ pub struct Config {
     ///
     /// On the client side: the order is the client's preference. On the
     /// server side: this is the server's accept-set; selection picks the
-    /// highest-priority client offer that the server also accepts. Empty
-    /// is rejected at `build()` time.
-    pub(crate) server_cert_type_preference: Vec<u8>,
+    /// highest-priority client offer that the server also accepts. Empty preferences default to X.509.
+    pub(crate) server_cert_type_preference: CertTypePreference,
     /// Client-cert-type preference list for `client_certificate_type` (mTLS).
     /// Wire encoding and defaults mirror `server_cert_type_preference`.
-    pub(crate) client_cert_type_preference: Vec<u8>,
+    pub(crate) client_cert_type_preference: CertTypePreference,
     /// Bare `SubjectPublicKeyInfo` DER for THIS endpoint to send as the single
     /// `CertificateEntry` body (TLS 1.3) or as the whole `Certificate` body
     /// (TLS 1.2, RFC 7250 §3) when `RawPublicKey` is the negotiated cert type
@@ -651,8 +652,8 @@ impl Default for Config {
             key_exchange_groups: None,
             record_size_limit: None,
             require_extended_master_secret: true,
-            server_cert_type_preference: alloc::vec![0u8], // X.509 only.
-            client_cert_type_preference: alloc::vec![0u8],
+            server_cert_type_preference: CertTypePreference::default(), // X.509 only.
+            client_cert_type_preference: CertTypePreference::default(),
             raw_public_key_spki: None,
             expected_raw_public_keys: Vec::new(),
             expected_client_raw_public_keys: Vec::new(),
@@ -763,17 +764,26 @@ impl Config {
         }
         let tls12 = self.min_version == ProtocolVersion::TLSv1_2;
         let tls13 = self.max_version == ProtocolVersion::TLSv1_3;
-        // A restriction must leave a suite of at least one admitted
-        // version; one that names only suites of a version outside the
-        // range, or nothing implemented at all, fails closed.
+        // A hybrid-only client must not advertise a TLS 1.2 fallback.
+        if self.key_exchange_groups.as_ref().is_some_and(Vec::is_empty) {
+            return Err(ConfigError::NoGroups);
+        }
         let suites = self.cipher_suites.as_deref();
-        let usable = Versions::from_flags(
-            tls12 && super::connection::translate::restriction_allows_tls12(suites),
-            tls13 && super::connection::translate::restriction_allows_tls13(suites),
-        )
-        .ok_or(ConfigError::NoUsableCipherSuites)?;
+        let usable13 = tls13 && super::crypto::restriction_allows(suites, ProtocolVersion::TLSv1_3);
+        let usable12 = tls12 && super::crypto::restriction_allows(suites, ProtocolVersion::TLSv1_2);
+        if !usable12 && !usable13 {
+            return Err(ConfigError::NoUsableCipherSuites);
+        }
+        let groups12 = self.key_exchange_groups.as_deref().is_none_or(|groups| {
+            groups
+                .iter()
+                .any(|g| super::codec::NamedGroup::TLS12.contains(&g.to_wire()))
+        });
+        let usable =
+            Versions::from_flags(usable12 && groups12, usable13).ok_or(ConfigError::NoGroups)?;
         Ok(VersionPlan {
-            admitted: Versions::from_flags(tls12, tls13).ok_or(ConfigError::UnsupportedVersion)?,
+            admitted: Versions::from_flags(tls12 && groups12, tls13)
+                .ok_or(ConfigError::NoGroups)?,
             usable,
         })
     }
@@ -786,7 +796,7 @@ impl Config {
     /// is what the platform conflict check and resumption ask about
     /// separately.
     pub(crate) fn server_trust_has_alternates(&self) -> bool {
-        self.server_cert_type_preference != [0]
+        !self.server_cert_type_preference.is_x509_only()
             || !self.expected_raw_public_keys.is_empty()
             || !self.external_psks.is_empty()
             || self.certificate_verifier.is_some()
@@ -807,11 +817,8 @@ impl Config {
         {
             return Err(ConfigError::UnsupportedGroup);
         }
-        if self.key_exchange_groups.as_ref().is_some_and(Vec::is_empty) {
-            return Err(ConfigError::NoGroups);
-        }
         if let Some(id) = &self.identity {
-            plan.check_signing(id)?;
+            plan.check_signing(id, self.min_version)?;
         }
         if self.rng.is_none() {
             return Err(ConfigError::MissingEntropySource);
@@ -855,7 +862,7 @@ impl Versions {
 /// The versions a [`Config`] speaks, from [`Config::version_plan`].
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) struct VersionPlan {
-    /// What `min_version..=max_version` admits. A client offers all of it:
+    /// What the version range and group restriction admit. A client offers all of it:
     /// it speaks first, and a restriction lacking one version's suites only
     /// means that version is never negotiated.
     pub(crate) admitted: Versions,
@@ -866,10 +873,10 @@ pub(crate) struct VersionPlan {
 }
 
 impl VersionPlan {
-    fn check_signing(self, id: &Identity) -> Result<(), ConfigError> {
+    fn check_signing(self, id: &Identity, minimum: ProtocolVersion) -> Result<(), ConfigError> {
         // Clients offer the admitted range even with a suite restriction.
         // No 1.2 engine may be built with a key that requires suspension.
-        if self.admitted != Versions::Tls13
+        if minimum != ProtocolVersion::TLSv1_3
             && !id.key.supports_signing_version(ProtocolVersion::TLSv1_2)
         {
             return Err(ConfigError::ExternalSigningRequiresTls13);
@@ -899,8 +906,7 @@ pub enum ConfigError {
     /// A key-exchange group, key share or preferred group is not one of
     /// [`NamedGroup::ALL`].
     UnsupportedGroup,
-    /// [`Config::key_exchange_groups`] is an empty list, which leaves no
-    /// group to agree a key with.
+    /// [`Config::key_exchange_groups`] leaves no usable group for the enabled versions.
     NoGroups,
     /// The configured protocol range includes TLS 1.2, which cannot
     /// suspend the handshake for external signing.
@@ -908,9 +914,7 @@ pub enum ConfigError {
     /// The identity has no signing scheme for a usable TLS version.
     NoSigningScheme,
     /// The [`Config::cipher_suites`] restriction excludes every cipher suite
-    /// the configured protocol version(s) support. It fails closed rather
-    /// than widening the offer back to the full default set: a typo'd suite
-    /// ID must not re-enable suites the caller deliberately disabled.
+    /// the configured protocol versions support.
     NoUsableCipherSuites,
     /// No entropy source: the sans-I/O engine takes randomness as an input
     /// and never falls back to a default, so install one with
@@ -937,7 +941,7 @@ impl core::fmt::Display for ConfigError {
             }
             ConfigError::InvertedVersions => "min_version is above max_version",
             ConfigError::UnsupportedGroup => "unsupported key-exchange group",
-            ConfigError::NoGroups => "key_exchange_groups is empty",
+            ConfigError::NoGroups => "no usable key-exchange group",
             ConfigError::ExternalSigningRequiresTls13 => {
                 "external signing requires a minimum version of TLS 1.3"
             }
@@ -1169,13 +1173,13 @@ impl ConfigBuilder {
         self.inner.alpn_protocols = protocols;
         self
     }
-    /// Restrict (and order) the client's offered cipher suites to the given
-    /// IANA wire IDs - the seam for curl `--ciphers` / `--tls13-ciphers`. Only
+    /// Restrict and order the accepted suites. Use
+    /// [`SupportedCipherSuite::from_codepoint`] to decode IANA IDs. Only
     /// suites the engine also supports are offered, in this order; an empty
     /// intersection fails closed at [`build`](Self::build) with
     /// [`ConfigError::NoUsableCipherSuites`].
     /// See [`Config::cipher_suites`].
-    pub fn cipher_suites(mut self, suites: &[u16]) -> Self {
+    pub fn cipher_suites(mut self, suites: &[SupportedCipherSuite]) -> Self {
         self.inner.cipher_suites = Some(suites.to_vec());
         self
     }
@@ -1322,32 +1326,23 @@ impl ConfigBuilder {
     }
     /// Sets the `server_certificate_type` preference list (RFC 7250). On the
     /// client side this is the ordered list offered; on the server it is the
-    /// accept-set. Values: `0 = X509` (the default), `2 = RawPublicKey`.
-    /// Empty lists are silently coerced to `[0]`. To switch a server to
+    /// accept-set. Empty preferences default to X.509. To switch a server to
     /// raw public keys, combine with [`raw_public_key_spki`](Self::raw_public_key_spki).
-    pub fn server_cert_type_preference(mut self, prefs: Vec<u8>) -> Self {
-        self.inner.server_cert_type_preference = if prefs.is_empty() {
-            alloc::vec![0u8]
-        } else {
-            prefs
-        };
+    pub fn server_cert_type_preference(mut self, prefs: CertTypePreference) -> Self {
+        self.inner.server_cert_type_preference = prefs;
         self
     }
     /// Sets the `client_certificate_type` preference list (RFC 7250) for
     /// mTLS scenarios. Same semantics as
     /// [`server_cert_type_preference`](Self::server_cert_type_preference).
-    pub fn client_cert_type_preference(mut self, prefs: Vec<u8>) -> Self {
-        self.inner.client_cert_type_preference = if prefs.is_empty() {
-            alloc::vec![0u8]
-        } else {
-            prefs
-        };
+    pub fn client_cert_type_preference(mut self, prefs: CertTypePreference) -> Self {
+        self.inner.client_cert_type_preference = prefs;
         self
     }
     /// Server: sets the bare `SubjectPublicKeyInfo` DER to send as the
     /// `CertificateEntry` body when `RawPublicKey` is the negotiated
     /// server-cert type (RFC 7250 §4.2). Combine with
-    /// `server_cert_type_preference([2])` (or `[2, 0]` for a hybrid) and an
+    /// a preference including `CertType::RawPublicKey` and an
     /// [`identity`](Self::identity) whose signing key matches this SPKI.
     pub fn raw_public_key_spki(mut self, spki_der: Vec<u8>) -> Self {
         self.inner.raw_public_key_spki = Some(spki_der);
@@ -1532,7 +1527,7 @@ mod tests {
             Identity::new(
                 vec![vec![0x30, 0x00]],
                 SigningKey::External {
-                    schemes: vec![0x0807]
+                    schemes: vec![SignatureScheme(0x0807)]
                 }
             )
             .check_key_matches_leaf()
@@ -1603,7 +1598,7 @@ mod tests {
             (
                 base()
                     .versions(ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3)
-                    .cipher_suites(&[0xC02F]),
+                    .cipher_suites(&[SupportedCipherSuite::EcdheRsaAes128GcmSha256]),
                 ConfigError::NoUsableCipherSuites,
             ),
             (
@@ -1660,7 +1655,10 @@ mod tests {
         let reason = ConfigError::ExternalSigningRequiresTls13;
         for max in [ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3] {
             assert_eq!(
-                external(vec![0x0807]).max_version(max).build().err(),
+                external(vec![SignatureScheme(0x0807)])
+                    .max_version(max)
+                    .build()
+                    .err(),
                 Some(reason)
             );
             let plugin = Arc::new(LocalSigner::new(SigningKey::Ed25519(key.clone())));
@@ -1673,7 +1671,11 @@ mod tests {
                 Some(reason)
             );
         }
-        for schemes in [vec![], vec![0xffff], vec![0x0401]] {
+        for schemes in [
+            vec![],
+            vec![SignatureScheme(0xffff)],
+            vec![SignatureScheme(0x0401)],
+        ] {
             assert_eq!(
                 external(schemes)
                     .min_version(ProtocolVersion::TLSv1_3)
@@ -1682,7 +1684,7 @@ mod tests {
                 Some(ConfigError::NoSigningScheme)
             );
         }
-        let mut cfg = external(vec![0x0807])
+        let mut cfg = external(vec![SignatureScheme(0x0807)])
             .min_version(ProtocolVersion::TLSv1_3)
             .build()
             .unwrap();
@@ -1713,12 +1715,12 @@ mod tests {
         /// A device-style signer that cannot read its public key back.
         struct Opaque;
         impl HandshakeSigner for Opaque {
-            fn schemes(&self) -> Vec<u16> {
-                vec![0x0807]
+            fn schemes(&self) -> Vec<SignatureScheme> {
+                vec![SignatureScheme(0x0807)]
             }
             fn start_sign(
                 &self,
-                _scheme: u16,
+                _scheme: SignatureScheme,
                 _message: &[u8],
                 _entropy: &dyn EntropySource,
             ) -> Result<alloc::boxed::Box<dyn SignOp>, super::super::Error> {
@@ -1752,7 +1754,7 @@ mod tests {
                 .stapled_ocsp_response(vec![1, 2, 3])
         };
         let external = SigningKey::External {
-            schemes: vec![0x0807],
+            schemes: vec![SignatureScheme(0x0807)],
         };
         let by_identity = with_plugin().identity(chain_for(&second), external.clone());
         assert!(by_identity.inner.signer.is_none());

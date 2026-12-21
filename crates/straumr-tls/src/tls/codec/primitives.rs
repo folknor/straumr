@@ -94,10 +94,6 @@ u16_id!(
 
 impl NamedGroup {
     /// Default TLS 1.3 preference, including all implemented TLS 1.3 groups.
-    #[allow(
-        dead_code,
-        reason = "engine group negotiation still owns its preference lists"
-    )]
     pub(crate) const TLS13: [Self; 4] = [
         Self::X25519MLKEM768,
         Self::X25519,
@@ -106,10 +102,6 @@ impl NamedGroup {
     ];
 
     /// Default TLS 1.2 preference, in the TLS 1.3 order without the hybrid.
-    #[allow(
-        dead_code,
-        reason = "engine group negotiation still owns its preference lists"
-    )]
     pub(crate) const TLS12: [Self; 3] = [Self::TLS13[1], Self::TLS13[2], Self::TLS13[3]];
 }
 
@@ -228,14 +220,10 @@ impl CertType {
     }
 
     /// Recognizes certificate types supported locally.
-    #[allow(
-        dead_code,
-        reason = "the codec preserves unknown offers for engine negotiation"
-    )]
     pub const fn from_codepoint(codepoint: u8) -> Option<Self> {
         match codepoint {
-            cert_type::X509 => Some(Self::X509),
-            cert_type::RAW_PUBLIC_KEY => Some(Self::RawPublicKey),
+            0 => Some(Self::X509),
+            2 => Some(Self::RawPublicKey),
             _ => None,
         }
     }
@@ -243,53 +231,40 @@ impl CertType {
 
 /// An ordered, nonempty list of supported certificate types.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "engine configuration still owns certificate preference storage"
-)]
 pub struct CertTypePreference(alloc::vec::Vec<CertType>);
 
-#[allow(
-    dead_code,
-    reason = "engine configuration still owns certificate preference storage"
-)]
 impl CertTypePreference {
-    /// Copies the preferences, defaulting to X.509 when the slice is empty.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "engine configuration still owns certificate preference storage"
-        )
-    )]
+    /// Keeps the first occurrence of each type, defaulting to X.509 for an empty slice.
     pub fn new(types: &[CertType]) -> Self {
         if types.is_empty() {
             Self::default()
         } else {
-            Self(types.to_vec())
+            // Keep first occurrence order. This also bounds the wire list
+            // to the number of supported types, even for repeated inputs.
+            let mut ordered = alloc::vec::Vec::new();
+            for &ty in types {
+                if !ordered.contains(&ty) {
+                    ordered.push(ty);
+                }
+            }
+            Self(ordered)
         }
     }
 
     /// The certificate types in preference order.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "engine configuration still owns certificate preference storage"
-        )
-    )]
     pub fn as_slice(&self) -> &[CertType] {
         &self.0
     }
 
+    pub(crate) fn select(&self, offered: &[u8], raw_available: bool) -> Option<CertType> {
+        offered
+            .iter()
+            .copied()
+            .filter_map(CertType::from_codepoint)
+            .find(|ty| (*ty != CertType::RawPublicKey || raw_available) && self.0.contains(ty))
+    }
+
     /// Whether this preference permits only X.509 certificates.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "engine configuration still owns certificate preference storage"
-        )
-    )]
     pub fn is_x509_only(&self) -> bool {
         self.0.iter().all(|ty| *ty == CertType::X509)
     }
@@ -299,22 +274,6 @@ impl Default for CertTypePreference {
     fn default() -> Self {
         Self(alloc::vec![CertType::X509])
     }
-}
-
-/// IANA `TLS Certificate Types` (RFC 7250 §3). The value is the single byte
-/// carried in the `client_certificate_type` / `server_certificate_type`
-/// extension lists and, on the server's reply in EncryptedExtensions, as
-/// the bare selected byte.
-pub(crate) mod cert_type {
-    /// `X509 = 0` (RFC 7250 §3) - the default. The TLS 1.3 `Certificate`
-    /// message carries DER-encoded X.509 certificates, as in RFC 8446 §4.4.2.
-    pub(crate) const X509: u8 = super::CertType::X509.codepoint();
-    /// `RawPublicKey = 2` (RFC 7250 §3). The TLS 1.3 `Certificate` message
-    /// carries a single CertificateEntry whose body is the bare
-    /// `SubjectPublicKeyInfo` DER, with no surrounding X.509 cert and no
-    /// chain. Trust is established out-of-band (a pre-provisioned key, an
-    /// allowlist of accepted SPKIs, or DANE).
-    pub(crate) const RAW_PUBLIC_KEY: u8 = super::CertType::RawPublicKey.codepoint();
 }
 
 u16_id!(
@@ -417,6 +376,37 @@ u16_id!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn certificate_selection_filters_unknown_and_unusable_types_in_peer_order() {
+        use super::super::extension::{parse_cert_type_list, parse_cert_type_selection};
+        use CertType::{RawPublicKey, X509};
+        let prefs = CertTypePreference::new(&[X509, RawPublicKey, X509]);
+        assert_eq!(prefs.as_slice(), &[X509, RawPublicKey]);
+        let offered = parse_cert_type_list(&[4, 255, 2, 1, 0]).unwrap();
+        assert_eq!(offered, &[255, 2, 1, 0]);
+        assert_eq!(prefs.select(offered, true), Some(RawPublicKey));
+        assert_eq!(prefs.select(offered, false), Some(X509));
+        assert_eq!(prefs.select(&offered[..1], true), None);
+        let raw_only = CertTypePreference::new(&[RawPublicKey]);
+        assert_eq!(
+            super::super::extension::select_cert_type(None, &raw_only, true, true),
+            Err(crate::tls::Error::HandshakeFailure)
+        );
+        assert_eq!(
+            parse_cert_type_selection(&[0], &raw_only),
+            Err(crate::tls::Error::IllegalParameter)
+        );
+        assert_eq!(CertTypePreference::default().select(&[2], true), None);
+        assert_eq!(
+            parse_cert_type_selection(&[1], &prefs),
+            Err(crate::tls::Error::IllegalParameter)
+        );
+        assert_eq!(
+            parse_cert_type_selection(&[2, 0], &prefs),
+            Err(crate::tls::Error::Decode)
+        );
+    }
 
     #[test]
     fn certificate_preferences_default_to_x509() {

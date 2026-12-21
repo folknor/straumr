@@ -342,10 +342,22 @@ pub(crate) fn psk_from_resumption(alg: HashAlg, rms: &Secret, ticket_nonce: &[u8
     expand_label_dyn(alg, rms.as_slice(), b"resumption", ticket_nonce, out);
 }
 
-/// Derives the per-binder "finished" key used to MAC the truncated
-/// ClientHello: `HKDF-Expand-Label(binder_key, "finished", "", Hash.length)`.
-pub(crate) fn binder_finished_key(alg: HashAlg, binder_key: &Secret) -> Secret {
-    finished_key(alg, binder_key)
+/// RFC 8446 §4.2.11.2. On retry the prefix includes message_hash and HRR.
+/// The label separates resumption, external and imported PSKs.
+pub(crate) fn psk_binder(
+    hash: HashAlg,
+    psk: &[u8],
+    label: &[u8],
+    prefix: &[u8],
+    truncated: &[u8],
+) -> Secret {
+    let key = KeySchedule::with_psk(hash, psk).binder_key(label);
+    with_suite_hash!(hash, |D| {
+        let mut transcript = D::new();
+        transcript.update(prefix);
+        transcript.update(truncated);
+        finished_verify_data(hash, &key, transcript.finalize().as_ref())
+    })
 }
 
 /// RFC 8446 §7.5 TLS-Exporter: derives application-layer keying material
@@ -436,10 +448,6 @@ pub(crate) fn finished_verify_data(
 }
 
 /// Verifies a TLS 1.3 Finished MAC using the handshake traffic secret.
-#[allow(
-    dead_code,
-    reason = "Finished consumption belongs to the handshake engines"
-)]
 pub(crate) fn verify_finished(
     alg: HashAlg,
     traffic_secret: &Secret,
@@ -573,8 +581,8 @@ mod tests {
         let ext_bk = ks.binder_key(b"ext binder");
         assert_ne!(res_bk.as_slice(), ext_bk.as_slice());
 
-        // `binder_finished_key` derives a different secret again.
-        let bfk = binder_finished_key(alg, &res_bk);
+        // `finished_key` derives a different secret again.
+        let bfk = finished_key(alg, &res_bk);
         assert_ne!(bfk.as_slice(), res_bk.as_slice());
 
         // client_early_traffic_secret over Hash(CH).

@@ -28,6 +28,7 @@ mod tests_handover;
 mod tests_options;
 mod version;
 
+pub use codec::{CertType, CertTypePreference};
 pub use config::{
     CertificateVerifier, ClientAuth, Clock, Config, ConfigBuilder, ConfigError, EntropySource,
     Identity, PeerCertificates, SigningKey, SystemClock,
@@ -36,7 +37,7 @@ pub use config::{
 pub(crate) use conn::ClientCertConfig;
 pub use conn::ReplayWindow;
 pub use connection::{Connection, ResumptionSession, SignatureRequest, Step};
-pub use crypto::HashAlg;
+pub use crypto::{HashAlg, SupportedCipherSuite};
 pub use error::{Alert, AlertDescription, AlertLevel, Error};
 pub use groups::NamedGroup;
 pub use handover::ExportedState;

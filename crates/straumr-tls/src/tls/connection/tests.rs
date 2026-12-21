@@ -6,7 +6,9 @@ use super::*;
 use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
 use crate::hash::Sha256;
 use crate::rng::HmacDrbg;
+use crate::signature_registry::SignatureScheme;
 use crate::tls::AlertDescription;
+use crate::tls::SupportedCipherSuite;
 use crate::tls::conn::ResumptionSessionKind;
 use crate::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
 
@@ -97,13 +99,21 @@ fn pki_platform_requires_a_name_and_runs_before_resumption() {
         assert_eq!(
             cfg(true)
                 .server_name("tls.example")
-                .server_cert_type_preference(vec![2, 0])
+                .server_cert_type_preference(crate::tls::CertTypePreference::new(&[
+                    crate::tls::CertType::RawPublicKey,
+                    crate::tls::CertType::X509
+                ]))
                 .build()
                 .err(),
             Some(ConfigError::PlatformVerifierConflict)
         );
         let mut conflict = cfg(true).server_name("tls.example").build().unwrap();
-        conflict.edit(|c| c.server_cert_type_preference = vec![2, 0]);
+        conflict.edit(|c| {
+            c.server_cert_type_preference = crate::tls::CertTypePreference::new(&[
+                crate::tls::CertType::RawPublicKey,
+                crate::tls::CertType::X509,
+            ]);
+        });
         assert!(matches!(
             Connection::client(&conflict),
             Err(Error::Config(ConfigError::PlatformVerifierConflict))
@@ -289,15 +299,19 @@ fn tls13_client_cfg(session: Option<ResumptionSession>) -> Config {
 /// client's), and fails closed like the client's.
 #[test]
 fn tls13_server_honours_cipher_suites_preference() {
-    const AES_128: u16 = 0x1301;
-    const AES_256: u16 = 0x1302;
-    const CHACHA20: u16 = 0x1303;
+    const AES_128: SupportedCipherSuite = SupportedCipherSuite::Aes128GcmSha256;
+    const AES_256: SupportedCipherSuite = SupportedCipherSuite::Aes256GcmSha384;
+    const CHACHA20: SupportedCipherSuite = SupportedCipherSuite::ChaCha20Poly1305Sha256;
     for (server_list, client_list, expect) in [
         // Server preference wins among what the client offered.
         (&[AES_256, AES_128][..], &[AES_128, AES_256][..], AES_256),
         (&[CHACHA20][..], &[AES_128, AES_256, CHACHA20][..], CHACHA20),
         // A suite the engine lacks is skipped, not a fallback to all.
-        (&[0x1304, AES_256][..], &[AES_128, AES_256][..], AES_256),
+        (
+            &[SupportedCipherSuite::EcdheRsaAes128GcmSha256, AES_256][..],
+            &[AES_128, AES_256][..],
+            AES_256,
+        ),
     ] {
         let server_cfg = tls13_server_builder()
             .cipher_suites(server_list)
@@ -337,7 +351,7 @@ fn tls13_server_honours_cipher_suites_preference() {
     // A list naming nothing the engine implements fails at `build`.
     assert_eq!(
         tls13_server_builder()
-            .cipher_suites(&[0x1304, 0x0000])
+            .cipher_suites(&[SupportedCipherSuite::EcdheRsaAes128GcmSha256])
             .build()
             .err(),
         Some(ConfigError::NoUsableCipherSuites)
@@ -637,14 +651,66 @@ fn negotiated_parameters_of_a_fresh_handshake() {
         assert!(!c.resumed());
         assert!(!c.early_data_offered());
         assert!(!c.early_data_accepted());
-        assert!(!c.peer_raw_public_key());
-        assert!(!c.own_raw_public_key());
+        assert_eq!(c.negotiated_server_cert_type(), crate::tls::CertType::X509);
+        assert_eq!(c.negotiated_client_cert_type(), crate::tls::CertType::X509);
         assert!(!c.record_size_limit_negotiated());
         assert_eq!((c.sent_key_updates(), c.peer_key_updates()), (0, 0));
     }
     assert!(client.peer_ocsp_response().is_none());
     // A session was issued (the ticket rides on drive_pair's extra round).
     assert!(client.take_session().is_some());
+}
+
+#[test]
+fn hybrid_only_groups_exclude_tls12_before_building_engines() {
+    use crate::tls::codec::{ClientHello, ExtensionType, extension as ext};
+    use ProtocolVersion::{TLSv1_2, TLSv1_3};
+    let client = || {
+        tls13_client_builder()
+            .versions(TLSv1_2, TLSv1_3)
+            .key_exchange_groups(&[NamedGroup::X25519MlKem768])
+    };
+    assert_eq!(
+        client().max_version(TLSv1_2).build().err(),
+        Some(ConfigError::NoGroups)
+    );
+    assert_eq!(
+        client()
+            .cipher_suites(&[SupportedCipherSuite::EcdheRsaAes128GcmSha256])
+            .build()
+            .err(),
+        Some(ConfigError::NoGroups)
+    );
+
+    let client_cfg = client().build().unwrap();
+    let server_cfg = tls13_server_builder()
+        .versions(TLSv1_2, TLSv1_3)
+        .key_exchange_groups(&[NamedGroup::X25519MlKem768])
+        .build()
+        .unwrap();
+    for cfg in [&client_cfg, &server_cfg] {
+        let plan = cfg.plan().unwrap();
+        assert_eq!(plan.admitted, Versions::Tls13);
+        assert_eq!(plan.usable, Versions::Tls13);
+    }
+    let mut client = Connection::client(&client_cfg).unwrap();
+    let mut server = Connection::server(&server_cfg).unwrap();
+    let flight = client.pop().unwrap();
+    let hello = ClientHello::decode(&flight[9..]).unwrap();
+    assert_eq!(
+        ext::find(&hello.extensions, ExtensionType::SUPPORTED_VERSIONS),
+        Some(&[2, 3, 4][..])
+    );
+    assert!(
+        hello
+            .cipher_suites
+            .iter()
+            .all(|s| crate::tls::crypto::lookup_suite(*s).is_some())
+    );
+    server.feed(&flight).unwrap();
+    drive_pair(&mut client, &mut server);
+    assert_eq!(client.negotiated_group(), Some(NamedGroup::X25519MlKem768));
+    assert_eq!(client.negotiated_version(), Some(TLSv1_3));
 }
 
 /// `ConfigBuilder::key_exchange_groups` on the client narrows both the
@@ -1178,7 +1244,10 @@ fn external_psk_handshakes() {
                 }
                 // SHA-384 PSK ⇒ a SHA-384 suite.
                 if identity == b"client-b" {
-                    assert_eq!(client.negotiated_cipher_suite(), Some(0x1302));
+                    assert_eq!(
+                        client.negotiated_cipher_suite(),
+                        Some(SupportedCipherSuite::Aes256GcmSha384)
+                    );
                 }
             }
         }
@@ -1337,7 +1406,10 @@ fn rpk_auto_server_cfg() -> (Config, Vec<u8>) {
             super::super::config::SigningKey::Ecdsa(key),
         )
         .raw_public_key_spki(spki.clone())
-        .server_cert_type_preference(alloc::vec![2, 0])
+        .server_cert_type_preference(crate::tls::CertTypePreference::new(&[
+            crate::tls::CertType::RawPublicKey,
+            crate::tls::CertType::X509,
+        ]))
         .build()
         .unwrap();
     (cfg, spki)
@@ -1352,7 +1424,9 @@ fn pinned_client_cfg(max: ProtocolVersion, pin: Vec<u8>) -> Config {
         .versions(ProtocolVersion::TLSv1_2, max)
         .server_name("tls.example")
         .verify_certificates(false)
-        .server_cert_type_preference(alloc::vec![2])
+        .server_cert_type_preference(crate::tls::CertTypePreference::new(&[
+            crate::tls::CertType::RawPublicKey,
+        ]))
         .add_expected_raw_public_key(pin)
         .build()
         .unwrap()
@@ -1394,6 +1468,16 @@ fn pinned_raw_public_key_authenticates_over_tls12() {
     assert_eq!(client.negotiated_version(), Some(ProtocolVersion::TLSv1_2));
     assert_eq!(server.negotiated_version(), Some(ProtocolVersion::TLSv1_2));
     assert_eq!(client.peer_certificates(), core::slice::from_ref(&spki));
+    for peer in [&client, &server] {
+        assert_eq!(
+            peer.negotiated_server_cert_type(),
+            crate::tls::CertType::RawPublicKey
+        );
+        assert_eq!(
+            peer.negotiated_client_cert_type(),
+            crate::tls::CertType::X509
+        );
+    }
 
     let mut wrong = spki;
     let last = wrong.len() - 1;
@@ -1421,6 +1505,16 @@ fn pinned_raw_public_key_still_negotiates_tls13_when_available() {
     assert_eq!(client.negotiated_version(), Some(ProtocolVersion::TLSv1_3));
     assert_eq!(server.negotiated_version(), Some(ProtocolVersion::TLSv1_3));
     assert_eq!(client.peer_certificates(), core::slice::from_ref(&spki));
+    for peer in [&client, &server] {
+        assert_eq!(
+            peer.negotiated_server_cert_type(),
+            crate::tls::CertType::RawPublicKey
+        );
+        assert_eq!(
+            peer.negotiated_client_cert_type(),
+            crate::tls::CertType::X509
+        );
+    }
 }
 
 /// A server pinned to TLS 1.3 (`min == max == 1.3`) still refuses a
@@ -1562,7 +1656,7 @@ fn auto_server_eddsa_serves_tls13_and_tls12() {
             &CertSigner::Ed25519(&ed25519),
             super::super::config::SigningKey::Ed25519(ed25519.clone()),
         ),
-        0x0807u16,
+        SignatureScheme::ED25519,
     )];
     for (cfg, scheme) in &cfgs {
         let mut c13 = Connection::client(&tls13_client_cfg(None)).unwrap();
@@ -1579,7 +1673,10 @@ fn auto_server_eddsa_serves_tls13_and_tls12() {
         assert_eq!(s12.negotiated_version(), Some(ProtocolVersion::TLSv1_2));
         // An ECDHE_ECDSA suite (RFC 8422 §2.2), signed under the key's
         // own scheme.
-        assert_eq!(c12.negotiated_cipher_suite(), Some(0xc02b));
+        assert_eq!(
+            c12.negotiated_cipher_suite(),
+            Some(SupportedCipherSuite::EcdheEcdsaAes128GcmSha256)
+        );
         assert_eq!(c12.peer_signature_scheme(), Some(*scheme));
     }
 }
@@ -1917,7 +2014,7 @@ fn tls13_resumption_round_trip() {
 /// re-enabled everything the caller had deliberately disabled.
 #[test]
 fn cipher_suite_restriction_with_no_match_fails_closed() {
-    let client_cfg = |max: ProtocolVersion, suites: &[u16]| {
+    let client_cfg = |max: ProtocolVersion, suites: &[SupportedCipherSuite]| {
         Config::builder()
             .rng(alloc::sync::Arc::new(crate::rng::OsRng))
             .versions(max, max)
@@ -1929,10 +2026,21 @@ fn cipher_suite_restriction_with_no_match_fails_closed() {
 
     // A TLS-1.3-only list handed to the TLS 1.2 engine, and vice versa.
     for (v, suites) in [
-        (ProtocolVersion::TLSv1_2, &[0x1301u16, 0x1302, 0x1303][..]),
-        (ProtocolVersion::TLSv1_3, &[0xC02Fu16, 0xC030][..]),
-        // A typo'd / unknown codepoint matching nothing at all.
-        (ProtocolVersion::TLSv1_3, &[0x1300u16][..]),
+        (
+            ProtocolVersion::TLSv1_2,
+            &[
+                SupportedCipherSuite::Aes128GcmSha256,
+                SupportedCipherSuite::Aes256GcmSha384,
+                SupportedCipherSuite::ChaCha20Poly1305Sha256,
+            ][..],
+        ),
+        (
+            ProtocolVersion::TLSv1_3,
+            &[
+                SupportedCipherSuite::EcdheRsaAes128GcmSha256,
+                SupportedCipherSuite::EcdheRsaAes256GcmSha384,
+            ][..],
+        ),
         // Explicitly empty is a vacuous restriction, not "defaults".
         (ProtocolVersion::TLSv1_2, &[][..]),
     ] {
@@ -1943,10 +2051,10 @@ fn cipher_suite_restriction_with_no_match_fails_closed() {
         );
         // The same list written into a built configuration is refused
         // by the constructor.
-        let usable: &[u16] = if v == ProtocolVersion::TLSv1_3 {
-            &[0x1301]
+        let usable: &[SupportedCipherSuite] = if v == ProtocolVersion::TLSv1_3 {
+            &[SupportedCipherSuite::Aes128GcmSha256]
         } else {
-            &[0xC02F]
+            &[SupportedCipherSuite::EcdheRsaAes128GcmSha256]
         };
         let mut edited = client_cfg(v, usable).unwrap();
         edited.edit(|c| c.cipher_suites = Some(suites.to_vec()));
@@ -1963,9 +2071,21 @@ fn cipher_suite_restriction_with_no_match_fails_closed() {
     // A list that matches at least one suite of the engine's version
     // range still constructs - extra IDs from the other version are
     // simply not offered.
-    let cfg = client_cfg(ProtocolVersion::TLSv1_2, &[0x1301, 0xC02F]);
+    let cfg = client_cfg(
+        ProtocolVersion::TLSv1_2,
+        &[
+            SupportedCipherSuite::Aes128GcmSha256,
+            SupportedCipherSuite::EcdheRsaAes128GcmSha256,
+        ],
+    );
     assert!(Connection::client(&cfg).is_ok(), "partial match must work");
-    let cfg = client_cfg(ProtocolVersion::TLSv1_3, &[0x1301, 0xC02F]);
+    let cfg = client_cfg(
+        ProtocolVersion::TLSv1_3,
+        &[
+            SupportedCipherSuite::Aes128GcmSha256,
+            SupportedCipherSuite::EcdheRsaAes128GcmSha256,
+        ],
+    );
     assert!(Connection::client(&cfg).is_ok(), "partial match must work");
 
     // Unset (None) keeps meaning "offer the defaults".
@@ -1980,38 +2100,47 @@ fn cipher_suite_restriction_with_no_match_fails_closed() {
     assert!(Connection::client(&cfg).is_ok());
 }
 
-/// `cipher_suite_name` covers every suite the negotiator can pick,
+/// `SupportedCipherSuite::offer_name` covers every suite the negotiator can pick,
 /// plus the unknown-fallback case.
 #[test]
 fn cipher_suite_name_table() {
-    assert_eq!(cipher_suite_name(0x1301), "TLS_AES_128_GCM_SHA256");
-    assert_eq!(cipher_suite_name(0x1302), "TLS_AES_256_GCM_SHA384");
-    assert_eq!(cipher_suite_name(0x1303), "TLS_CHACHA20_POLY1305_SHA256");
     assert_eq!(
-        cipher_suite_name(0xC02B),
+        SupportedCipherSuite::offer_name(0x1301),
+        "TLS_AES_128_GCM_SHA256"
+    );
+    assert_eq!(
+        SupportedCipherSuite::offer_name(0x1302),
+        "TLS_AES_256_GCM_SHA384"
+    );
+    assert_eq!(
+        SupportedCipherSuite::offer_name(0x1303),
+        "TLS_CHACHA20_POLY1305_SHA256"
+    );
+    assert_eq!(
+        SupportedCipherSuite::offer_name(0xC02B),
         "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"
     );
     assert_eq!(
-        cipher_suite_name(0xC02C),
+        SupportedCipherSuite::offer_name(0xC02C),
         "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"
     );
     assert_eq!(
-        cipher_suite_name(0xC02F),
+        SupportedCipherSuite::offer_name(0xC02F),
         "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
     );
     assert_eq!(
-        cipher_suite_name(0xC030),
+        SupportedCipherSuite::offer_name(0xC030),
         "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"
     );
     assert_eq!(
-        cipher_suite_name(0xCCA8),
+        SupportedCipherSuite::offer_name(0xCCA8),
         "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"
     );
     assert_eq!(
-        cipher_suite_name(0xCCA9),
+        SupportedCipherSuite::offer_name(0xCCA9),
         "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"
     );
-    assert_eq!(cipher_suite_name(0xFFFF), "UNKNOWN");
+    assert_eq!(SupportedCipherSuite::offer_name(0xFFFF), "UNKNOWN");
 }
 
 /// Before any wire bytes are exchanged the suite is undetermined on
@@ -2203,7 +2332,7 @@ fn ecdsa_p256_identity() -> (BoxedEcdsaPrivateKey, Vec<u8>) {
 /// suspend/resume produces a wire-valid signature.
 #[test]
 fn server_external_signing_round_trips() {
-    const ECDSA_SECP256R1_SHA256: u16 = 0x0403;
+    const ECDSA_SECP256R1_SHA256: SignatureScheme = SignatureScheme::ECDSA_SECP256R1_SHA256;
     let (key, leaf) = ecdsa_p256_identity();
 
     let server_cfg = Config::builder()
@@ -2272,7 +2401,7 @@ fn server_external_signing_round_trips() {
 /// externally-produced client signature verified.
 #[test]
 fn client_mtls_external_signing_round_trips() {
-    const ECDSA_SECP256R1_SHA256: u16 = 0x0403;
+    const ECDSA_SECP256R1_SHA256: SignatureScheme = SignatureScheme::ECDSA_SECP256R1_SHA256;
     let (server_key, server_leaf) = ecdsa_identity(b"mtls-server", "srv.example");
     let (client_key, client_leaf) = ecdsa_identity(b"mtls-client", "cli.example");
 
@@ -2351,7 +2480,7 @@ fn client_mtls_external_signing_round_trips() {
 #[test]
 fn server_external_signing_rejects_disjoint_schemes() {
     // The server has a valid P-256 scheme but the client only offers Ed25519.
-    const UNOFFERED: u16 = 0x0403;
+    const UNOFFERED: SignatureScheme = SignatureScheme::ECDSA_SECP256R1_SHA256;
     let (_key, leaf) = ecdsa_p256_identity();
     let server_cfg = Config::builder()
         .rng(alloc::sync::Arc::new(crate::rng::OsRng))
@@ -2483,12 +2612,15 @@ fn local_signer_rejects_wrong_schemes_and_uses_supplied_entropy() {
         (&rsa, 0xffff),
     ] {
         assert_eq!(
-            signer.start_sign(scheme, b"message", &Unavailable).err(),
+            signer
+                .start_sign(SignatureScheme(scheme), b"message", &Unavailable)
+                .err(),
             Some(Error::UnsupportedSignatureScheme(scheme))
         );
     }
     assert_eq!(
-        rsa.start_sign(0x0806, b"message", &Unavailable).err(),
+        rsa.start_sign(SignatureScheme(0x0806), b"message", &Unavailable)
+            .err(),
         Some(Error::Entropy(RngError::Unavailable))
     );
 }
@@ -2554,7 +2686,7 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
     ));
     assert_eq!(
         signer.schemes(),
-        [0x0804, 0x0805, 0x0806, 0x0809, 0x080A, 0x080B]
+        [0x0804, 0x0805, 0x0806, 0x0809, 0x080A, 0x080B].map(SignatureScheme)
     );
 
     use crate::signature_registry::SignaturePolicy;
@@ -2627,7 +2759,10 @@ fn local_signer_rsa_follows_the_leaf_spki_form() {
             }
         }
         assert!(observed_signature);
-        assert_eq!(client.peer_signature_scheme(), Some(expected));
+        assert_eq!(
+            client.peer_signature_scheme(),
+            Some(SignatureScheme(expected))
+        );
         assert!(client.is_handshake_complete() && server.is_handshake_complete());
     }
 }
@@ -2645,7 +2780,7 @@ fn drive_with_device_signer_round_trips() {
     use std::os::fd::{AsFd, AsRawFd};
     use std::os::unix::net::UnixStream;
 
-    const ECDSA_SECP256R1_SHA256: u16 = 0x0403;
+    const ECDSA_SECP256R1_SHA256: SignatureScheme = SignatureScheme::ECDSA_SECP256R1_SHA256;
 
     struct DeviceKey {
         key: BoxedEcdsaPrivateKey,
@@ -2660,7 +2795,7 @@ fn drive_with_device_signer_round_trips() {
         polled: bool,
     }
     impl HandshakeSigner for DeviceKey {
-        fn schemes(&self) -> Vec<u16> {
+        fn schemes(&self) -> Vec<SignatureScheme> {
             alloc::vec![ECDSA_SECP256R1_SHA256]
         }
         #[expect(
@@ -2669,7 +2804,7 @@ fn drive_with_device_signer_round_trips() {
         )]
         fn start_sign(
             &self,
-            _scheme: u16,
+            _scheme: SignatureScheme,
             message: &[u8],
             _entropy: &dyn EntropySource,
         ) -> Result<Box<dyn SignOp>, Error> {

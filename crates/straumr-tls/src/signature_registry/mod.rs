@@ -160,10 +160,10 @@ pub fn find_by_oid(oid: &[u64]) -> Option<&'static dyn SignatureAlgorithm> {
 }
 
 /// Looks up a registry entry by TLS 1.3 `SignatureScheme` code point.
-pub fn find_by_tls_scheme(scheme: u16) -> Option<&'static dyn SignatureAlgorithm> {
+pub fn find_by_tls_scheme(scheme: SignatureScheme) -> Option<&'static dyn SignatureAlgorithm> {
     for algo in ALGORITHMS {
         for entry in algo.tls_schemes() {
-            if *entry == SignatureScheme(scheme) {
+            if *entry == scheme {
                 return Some(*algo);
             }
         }
@@ -206,7 +206,9 @@ impl SignaturePolicy {
 }
 
 mod policy {
-    use super::{AnyPublicKey, DEFAULT_MIN_RSA_BITS, Error, SignatureAlgorithm, find_by_id};
+    use super::{
+        AnyPublicKey, DEFAULT_MIN_RSA_BITS, Error, SignatureAlgorithm, SignatureScheme, find_by_id,
+    };
     use crate::rsa::RsaPolicy;
     use alloc::vec::Vec;
 
@@ -401,11 +403,13 @@ mod policy {
     }
 
     impl SignaturePolicy {
-        pub(crate) fn advertises(&self, scheme: u16, usage: Use) -> bool {
+        pub(crate) fn advertises(&self, scheme: SignatureScheme, usage: Use) -> bool {
             // PKCS#1 SHA-512 has no TLS 1.3 handshake dispatch entry.
             // TLS 1.2 can verify it on explicit opt-in but never offers it.
             let algo = match (usage, scheme) {
-                (Use::Chain, 0x0601) => Some(&super::rsa::Pkcs1Sha512 as &dyn SignatureAlgorithm),
+                (Use::Chain, SignatureScheme::RSA_PKCS1_SHA512) => {
+                    Some(&super::rsa::Pkcs1Sha512 as &dyn SignatureAlgorithm)
+                }
                 _ => super::find_by_tls_scheme(scheme),
             };
             algo.is_some_and(|algo| self.allows(usage, algo, None))
@@ -450,7 +454,7 @@ mod tests {
         use alloc::vec::Vec;
         let mut ids: Vec<&str> = Vec::new();
         let mut oids: Vec<&[u64]> = Vec::new();
-        let mut schemes: Vec<u16> = Vec::new();
+        let mut schemes: Vec<SignatureScheme> = Vec::new();
         for algo in ALGORITHMS {
             let id = algo.id();
             assert!(!id.is_empty(), "empty id");
@@ -462,16 +466,16 @@ mod tests {
                 oids.push(oid);
                 assert_eq!(find_by_oid(oid).unwrap().id(), id, "OID {oid:?}");
             }
-            for &SignatureScheme(scheme) in algo.tls_schemes() {
+            for &scheme in algo.tls_schemes() {
                 assert!(
                     !schemes.contains(&scheme),
-                    "{id}: duplicate TLS scheme {scheme:#06x}"
+                    "{id}: duplicate TLS scheme {scheme:?}"
                 );
                 schemes.push(scheme);
                 assert_eq!(
                     find_by_tls_scheme(scheme).unwrap().id(),
                     id,
-                    "scheme {scheme:#06x}"
+                    "scheme {scheme:?}"
                 );
             }
         }
@@ -479,7 +483,7 @@ mod tests {
         assert!(find_by_id("").is_none());
         assert!(find_by_oid(&[]).is_none());
         assert!(find_by_oid(&[1, 2, 840, 113549, 1, 1]).is_none());
-        assert!(find_by_tls_scheme(0x0000).is_none());
+        assert!(find_by_tls_scheme(SignatureScheme(0x0000)).is_none());
     }
 
     #[test]
@@ -500,13 +504,13 @@ mod tests {
         assert_eq!(algo.id(), "ecdsa-with-sha256");
         // TLS scheme for ecdsa_secp256r1_sha256 dispatches through the strict
         // pair entry.
-        let algo = find_by_tls_scheme(0x0403).expect("ecdsa_secp256r1_sha256");
+        let algo = find_by_tls_scheme(SignatureScheme(0x0403)).expect("ecdsa_secp256r1_sha256");
         assert_eq!(algo.id(), "ecdsa-secp256r1-sha256");
         // TLS scheme for rsa_pss_rsae_sha256.
-        let algo = find_by_tls_scheme(0x0804).expect("rsa_pss_rsae_sha256");
+        let algo = find_by_tls_scheme(SignatureScheme(0x0804)).expect("rsa_pss_rsae_sha256");
         assert_eq!(algo.id(), "rsa-pss-rsae-sha256");
         // TLS scheme for rsa_pss_pss_sha384.
-        let algo = find_by_tls_scheme(0x080A).expect("rsa_pss_pss_sha384");
+        let algo = find_by_tls_scheme(SignatureScheme(0x080A)).expect("rsa_pss_pss_sha384");
         assert_eq!(algo.id(), "rsa-pss-pss-sha384");
     }
 
@@ -559,12 +563,12 @@ mod tests {
             (SignaturePolicy::empty().permit(algo.id()), true),
             (SignaturePolicy::modern().permit(algo.id()), true),
         ] {
-            assert!(!policy.advertises(0x0601, Use::Handshake));
-            assert!(policy.advertises(0x0601, Use::Chain));
+            assert!(!policy.advertises(SignatureScheme(0x0601), Use::Handshake));
+            assert!(policy.advertises(SignatureScheme(0x0601), Use::Chain));
             assert_eq!(policy.permits(algo, &key), handshake);
             assert!(policy.permits_certificate(algo, &key));
         }
-        assert!(!SignaturePolicy::empty().advertises(0x0601, Use::Chain));
+        assert!(!SignaturePolicy::empty().advertises(SignatureScheme(0x0601), Use::Chain));
         assert!(!SignaturePolicy::empty().permits_certificate(algo, &key));
     }
 
