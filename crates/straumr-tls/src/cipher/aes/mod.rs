@@ -412,6 +412,8 @@ macro_rules! aes_variant {
             }
         }
 
+        impl crate::cipher::sealed::Sealed for $name {}
+
         impl BlockCipher for $name {
 
             #[inline]

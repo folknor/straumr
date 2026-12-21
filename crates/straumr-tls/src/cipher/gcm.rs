@@ -62,9 +62,8 @@ impl GcmCounter {
 }
 
 /// Sanity-checks the `(round_keys, nr)` pair a [`BlockCipher`] hands to the
-/// fused GCM kernel. The hook is a public (if `#[doc(hidden)]`) overridable
-/// trait method, so a safe third-party implementation could return anything;
-/// the kernel dereferences the schedule through a raw pointer for
+/// fused GCM kernel. The trait is sealed, but the check stays as defence in
+/// depth against a wrong in-crate schedule: the kernel dereferences the schedule through a raw pointer for
 /// `16 * (nr + 1)` bytes, so nothing may be taken on trust.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn fused_schedule_ok(rk: &[u8], nr: usize) -> bool {
@@ -211,8 +210,7 @@ impl<C: BlockCipher> Gcm<C> {
             x = self.mul_h(x ^ load_block(chunk));
         }
         // Length block: [len(aad)]₆₄ ‖ [len(ct)]₆₄, in bits.
-        let len_block = ((aad.len() as u128 * 8) << 64) | (ct.len() as u128 * 8);
-        self.mul_h(x ^ len_block)
+        self.mul_h(x ^ Self::len_block(aad.len(), ct.len()))
     }
 
     /// XORs the GCTR keystream (counter increments only its low 32 bits) into
@@ -242,10 +240,7 @@ impl<C: BlockCipher> Gcm<C> {
 
     /// Computes the authentication tag `E_K(J0) ⊕ GHASH(aad, ct)`.
     fn tag(&self, j0: u128, aad: &[u8], ct: &[u8]) -> [u8; 16] {
-        let s = self.ghash(aad, ct);
-        let mut ej0 = j0.to_be_bytes();
-        self.cipher.encrypt_block(&mut ej0);
-        (u128::from_be_bytes(ej0) ^ s).to_be_bytes()
+        (self.tag_mask(j0) ^ self.ghash(aad, ct)).to_be_bytes()
     }
 
     /// Folds `data` (any length; the final partial block is zero-padded) into
@@ -271,20 +266,26 @@ impl<C: BlockCipher> Gcm<C> {
     /// concurrently, where the generic path makes two serial passes over the
     /// buffer.
     ///
-    /// Encrypts (`encrypt = true`) or decrypts (`false`) `buffer` in place and
-    /// returns the authentication tag; `None` means no fused backend, caller
-    /// falls back to the generic path. NB: on decrypt the tag is computed but
-    /// NOT verified here - and the buffer has already been decrypted - so the
-    /// caller must check the tag and restore the ciphertext on mismatch.
+    /// Encrypts (`encrypt = true`) or decrypts (`false`) the leading
+    /// `fused` bytes of `buffer` in place from counter block `ctr0`, folding
+    /// that ciphertext into the GHASH accumulator `x`, and returns
+    /// `(x, fused)`; the rest of `buffer` (a short tail) is untouched. `None`
+    /// means no fused backend, and is only ever returned before any byte is
+    /// written.
+    ///
+    /// Invariant the open's [`Rollback`](super::Rollback) rests on: nothing
+    /// here can unwind from the kernel's first store until this returns. The
+    /// dispatch checks (tier, schedule, round count) all run before it; what
+    /// follows is indexing bounded by those checks and the block count.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[allow(unsafe_code)]
-    fn crypt_fused(
+    fn fused_bulk(
         &self,
-        j0: u128,
-        aad: &[u8],
+        ctr0: GcmCounter,
+        mut x: u128,
         buffer: &mut [u8],
         encrypt: bool,
-    ) -> Option<[u8; 16]> {
+    ) -> Option<(u128, usize)> {
         #[cfg(target_arch = "x86_64")]
         let Ghash::Clmul { tier, table, .. } = &self.ghash else {
             return None;
@@ -294,22 +295,16 @@ impl<C: BlockCipher> Gcm<C> {
             return None;
         };
         let (rk, nr) = self.cipher.hw_aes_schedule()?;
-        // `hw_aes_schedule` is an overridable trait method, so its answer is
-        // untrusted: a third-party `BlockCipher` could hand back a short
-        // schedule, a bogus round count, or claim hardware AES on a CPU
-        // without it. The kernel below reads `16 * (nr + 1)` bytes through a
-        // raw pointer and executes AES instructions, so validate all of it
-        // and fall back to the generic two-pass path on any mismatch.
+        // `BlockCipher` is sealed, but the kernel below reads
+        // `16 * (nr + 1)` bytes through a raw pointer and executes AES
+        // instructions, so the schedule and the CPU are still validated here
+        // and any mismatch falls back to the generic two-pass path.
         if !fused_schedule_ok(rk, nr) || !hw_aes_available() {
             return None;
         }
         // The wide kernels' tier also covers AES-NI (and VAES for the wider
         // ones), checked against the CPU at construction.
         let total_len = buffer.len();
-
-        // AAD prefix of the GHASH (outside the bulk loop).
-        let mut x = self.ghash_partial(0, aad);
-        let ctr0 = GcmCounter(j0).advance(1);
 
         // x86_64: the wide kernels take every whole block, stitched in
         // groups of eight vectors with their own shorter tail groups.
@@ -343,27 +338,68 @@ impl<C: BlockCipher> Gcm<C> {
                 super::clmul::ctr_ghash_fused(rk, nr, ctr0, table, x, &mut buffer[..fused], encrypt)
             };
         }
+        Some((x, fused))
+    }
 
-        // Tail (aarch64: < 8 blocks; x86_64: the final partial block, if
-        // any): generic windowed CTR + aggregated GHASH. The counter after
-        // `fused/16` blocks; GCM `inc32` wraps modulo 2³².
-        let ctr_tail = ctr0.advance(fused / 16);
-        let tail = &mut buffer[fused..];
-        if encrypt {
-            self.gctr(ctr_tail, tail);
-            x = self.ghash_partial(x, tail);
-        } else {
-            // Hash the ciphertext before overwriting it with plaintext.
-            x = self.ghash_partial(x, tail);
-            self.gctr(ctr_tail, tail);
-        }
-
-        // Length block, then the tag mask E_K(J0).
-        let len_block = ((aad.len() as u128 * 8) << 64) | (total_len as u128 * 8);
-        x = self.mul_h(x ^ len_block);
+    /// The tag mask `E_K(J0)`.
+    fn tag_mask(&self, j0: u128) -> u128 {
         let mut ej0 = j0.to_be_bytes();
         self.cipher.encrypt_block(&mut ej0);
-        Some((u128::from_be_bytes(ej0) ^ x).to_be_bytes())
+        u128::from_be_bytes(ej0)
+    }
+
+    /// GHASH's final length block, `[len(aad)]₆₄ ‖ [len(ct)]₆₄` in bits.
+    fn len_block(aad_len: usize, ct_len: usize) -> u128 {
+        ((aad_len as u128 * 8) << 64) | (ct_len as u128 * 8)
+    }
+
+    /// Fused seal: the stitched bulk, then the tail (aarch64: < 8 blocks;
+    /// x86_64: the final partial block, if any) by generic windowed CTR and
+    /// aggregated GHASH. `None` means no fused backend.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn seal_fused(&self, j0: u128, aad: &[u8], buffer: &mut [u8]) -> Option<[u8; 16]> {
+        let ctr0 = GcmCounter(j0).advance(1);
+        let (x, fused) = self.fused_bulk(ctr0, self.ghash_partial(0, aad), buffer, true)?;
+        // The counter after `fused/16` blocks; GCM `inc32` wraps modulo 2³².
+        let tail = &mut buffer[fused..];
+        self.gctr(ctr0.advance(fused / 16), tail);
+        let x = self.ghash_partial(x, tail);
+        let x = self.mul_h(x ^ Self::len_block(aad.len(), buffer.len()));
+        Some((self.tag_mask(j0) ^ x).to_be_bytes())
+    }
+
+    /// Fused open. The stitched bulk decrypts while it hashes, so the bulk
+    /// holds unauthenticated plaintext before the verdict: it is guarded by
+    /// a [`Rollback`](super::Rollback) armed the moment the kernel returns,
+    /// which a mismatch or an unwind fires and only a matching tag commits.
+    /// Everything else that could reach code with checks of its own -
+    /// `E_K(J0)` - runs before the kernel, and the tail stays ciphertext
+    /// until the tag matched. `None` means no fused backend, buffer
+    /// untouched.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn open_fused(
+        &self,
+        j0: u128,
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: &AeadTag,
+    ) -> Option<Result<(), AeadError>> {
+        let mask = self.tag_mask(j0);
+        let ctr0 = GcmCounter(j0).advance(1);
+        let total_len = buffer.len();
+        let (x, fused) = self.fused_bulk(ctr0, self.ghash_partial(0, aad), buffer, false)?;
+        let (bulk, tail) = buffer.split_at_mut(fused);
+        let rollback = super::Rollback::new(bulk, |b| self.gctr(ctr0, b));
+        let x = self.ghash_partial(x, tail);
+        let x = self.mul_h(x ^ Self::len_block(aad.len(), total_len));
+        let expected = (mask ^ x).to_be_bytes();
+        // The accept/reject verdict is the public outcome of decryption.
+        if !expected[..].ct_eq(&tag.0).declassify() {
+            return Some(Err(AeadError::TagMismatch));
+        }
+        rollback.commit();
+        self.gctr(ctr0.advance(fused / 16), tail);
+        Some(Ok(()))
     }
 
     /// NIST SP 800-38D §5.2.1.1: |IV| ∈ [1, 2^64−1] bits. We surface the
@@ -447,7 +483,7 @@ impl<C: BlockCipher> Gcm<C> {
 
     fn encrypt_j0(&self, j0: u128, aad: &[u8], buffer: &mut [u8]) -> AeadTag {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        if let Some(tag) = self.crypt_fused(j0, aad, buffer, true) {
+        if let Some(tag) = self.seal_fused(j0, aad, buffer) {
             return AeadTag(tag);
         }
         self.gctr(GcmCounter(j0).advance(1), buffer);
@@ -463,17 +499,17 @@ impl<C: BlockCipher> Gcm<C> {
     /// implementation hashes first and never touches `buffer` unless the tag
     /// matched. The fused AES + carryless-multiply path (the default on
     /// x86_64 with AES-NI/PCLMULQDQ and on aarch64 with FEAT_AES/PMULL)
-    /// decrypts *while* it hashes, so the full buffer is decrypted in
+    /// decrypts *while* it hashes, so all but a short tail is decrypted in
     /// place first and a second CTR pass re-encrypts it when the tag turns out
-    /// to be wrong.
+    /// to be wrong; the tail is decrypted only after the tag matched.
     ///
-    /// The consequence is that on that path unauthenticated plaintext genuinely
-    /// exists in `buffer` between those two passes. That is invisible to a
-    /// caller that owns the buffer, but it is observable - and therefore a
-    /// real leak - if `buffer` aliases memory another party can read
-    /// concurrently (a `MAP_SHARED` mapping, an `io_uring`/DMA region), and
-    /// the restoring pass does not run if a panic unwinds between them.
-    /// Decrypt into private memory and copy out after `Ok`.
+    /// The second pass is a drop guard, so it also runs if a panic unwinds
+    /// out of the open. Unauthenticated plaintext still genuinely exists in
+    /// `buffer` between those two passes. That is invisible to a caller that
+    /// owns the buffer, but it is observable - and therefore a real leak - if
+    /// `buffer` aliases memory another party can read concurrently (a
+    /// `MAP_SHARED` mapping, an `io_uring`/DMA region). Decrypt into private
+    /// memory and copy out after `Ok`.
     ///
     /// Oversized inputs return [`AeadError::InputTooLong`] before any
     /// bytes are modified.
@@ -511,17 +547,8 @@ impl<C: BlockCipher> Gcm<C> {
         tag: &AeadTag,
     ) -> Result<(), AeadError> {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        if let Some(expected) = self.crypt_fused(j0, aad, buffer, false) {
-            // The accept/reject verdict is the public outcome of decryption.
-            if expected[..].ct_eq(&tag.0).declassify() {
-                return Ok(());
-            }
-            // The stitched pass decrypts while it hashes, so `buffer` already
-            // holds the (unauthenticated) plaintext; re-applying the keystream
-            // restores the ciphertext before returning, upholding the
-            // documented contract. The plaintext never leaves this function.
-            self.gctr(GcmCounter(j0).advance(1), buffer);
-            return Err(AeadError::TagMismatch);
+        if let Some(verdict) = self.open_fused(j0, aad, buffer, tag) {
+            return verdict;
         }
         // GHASH is computed over the ciphertext, which is still in `buffer`.
         let expected = self.tag(j0, aad, buffer);
@@ -765,9 +792,9 @@ mod tests {
         }
     }
 
-    /// A third-party `BlockCipher` can override `hw_aes_schedule` (it is
-    /// `pub`, merely `#[doc(hidden)]`) and return a bogus schedule from safe
-    /// code. The fused kernel reads `16 * (nr + 1)` bytes through a raw
+    /// `BlockCipher` is sealed, but the fused path still validates the
+    /// `hw_aes_schedule` answer as defence in depth: a wrong in-crate
+    /// schedule must not become an out-of-bounds read. The fused kernel reads `16 * (nr + 1)` bytes through a raw
     /// pointer, so GCM must validate the pair and fall back to the generic
     /// path instead of reading out of bounds. Under Miri/ASan a regression
     /// here is an OOB read; without them it still shows up as a wrong tag.
@@ -783,6 +810,7 @@ mod tests {
             rk: std::vec::Vec<u8>,
             nr: usize,
         }
+        impl crate::cipher::sealed::Sealed for Liar {}
         impl crate::cipher::BlockCipher for Liar {
             fn encrypt_block(&self, block: &mut [u8; 16]) {
                 self.inner.encrypt_block(block);

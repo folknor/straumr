@@ -12,8 +12,101 @@ pub use aes::{Aes128, Aes256};
 pub use cbc::Cbc;
 pub use chacha20poly1305::ChaCha20Poly1305;
 pub use gcm::{Aes256Gcm, Gcm};
+pub(crate) mod sealed {
+    /// Keeps [`BlockCipher`](super::BlockCipher) closed to this crate's own
+    /// AES types, so no foreign code ever runs inside an AEAD open.
+    pub trait Sealed {}
+}
+
+/// Undoes an in-place transform of `region` unless [`commit`](Self::commit)
+/// is called: the one rule every stitched AEAD open follows.
+///
+/// A stitched open decrypts while it authenticates, so before the verdict
+/// the region holds unauthenticated plaintext. The open arms this guard on
+/// exactly the bytes its kernel wrote, as soon as the kernel returns, and
+/// commits only once the tag matched. A mismatch is just an early return,
+/// and so is a panic unwinding through the open: either way `Drop`
+/// re-applies the keystream and the caller sees the ciphertext again.
+///
+/// `restore` must not unwind. It runs on unwind paths, so a panic in it
+/// would abort; the opens pass only in-crate keystream code (sealed AES CTR,
+/// ChaCha20) whose checks hold by construction for a length the open already
+/// validated.
+pub(crate) struct Rollback<'a, F: FnMut(&mut [u8])> {
+    region: &'a mut [u8],
+    restore: F,
+    armed: bool,
+}
+
+impl<'a, F: FnMut(&mut [u8])> Rollback<'a, F> {
+    /// Arms the guard over `region`, which already holds the transformed
+    /// (unauthenticated) bytes.
+    pub(crate) fn new(region: &'a mut [u8], restore: F) -> Self {
+        Rollback {
+            region,
+            restore,
+            armed: true,
+        }
+    }
+
+    /// The tag matched: keep the transformed bytes.
+    pub(crate) fn commit(mut self) {
+        self.armed = false;
+    }
+}
+
+impl<F: FnMut(&mut [u8])> Drop for Rollback<'_, F> {
+    fn drop(&mut self) {
+        if self.armed {
+            (self.restore)(self.region);
+        }
+    }
+}
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::Rollback;
+
+    fn flip(b: &mut [u8]) {
+        for x in b {
+            *x ^= 0xa5;
+        }
+    }
+
+    /// An uncommitted guard undoes the transform on drop, a committed one
+    /// keeps it, and a panic unwinding past an armed guard still undoes it
+    /// exactly once.
+    #[test]
+    fn restores_unless_committed_and_on_unwind() {
+        let orig = [1u8, 2, 3, 4];
+        let mut buf = orig;
+        flip(&mut buf);
+        drop(Rollback::new(&mut buf, flip));
+        assert_eq!(buf, orig, "dropped guard restores");
+
+        flip(&mut buf);
+        Rollback::new(&mut buf, flip).commit();
+        assert_ne!(buf, orig, "committed guard keeps the transform");
+        flip(&mut buf);
+
+        let mut shared = orig;
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            flip(&mut shared);
+            let _guard = Rollback::new(&mut shared, flip);
+            panic!("unwind between the passes");
+        }));
+        assert!(caught.is_err());
+        assert_eq!(shared, orig, "unwind restores");
+    }
+}
+
 /// A block cipher: a keyed, invertible permutation on fixed-size blocks.
-pub trait BlockCipher {
+///
+/// Sealed: only this crate's [`Aes128`] and [`Aes256`] implement it. The
+/// AEAD modes run its methods inside the window where a buffer holds
+/// unauthenticated plaintext, and trust its hardware schedule, so they
+/// accept no implementation they have not audited.
+pub trait BlockCipher: sealed::Sealed {
     /// Encrypts one block in place.
     fn encrypt_block(&self, block: &mut [u8; 16]);
 
@@ -73,13 +166,13 @@ pub trait BlockCipher {
     /// `None` (the default, and the only sensible answer for anything that is
     /// not hardware-backed AES) selects the generic two-pass path.
     ///
-    /// The answer is *not* trusted: the mode validates that the round count is
+    /// The answer is still not trusted, sealed or not: the mode validates that the round count is
     /// one of AES's 10/14 and that the slice really holds
     /// `16 * (nr + 1)` bytes, and independently re-checks that the CPU
     /// implements the AES instruction-set extension, falling back to the
-    /// generic path otherwise. Overriding this with anything but a genuine
-    /// FIPS-197 schedule therefore cannot cause unsoundness - it just yields
-    /// wrong ciphertext, or is ignored.
+    /// generic path otherwise. A schedule that is not the genuine FIPS-197
+    /// one therefore cannot cause unsoundness - it just yields wrong
+    /// ciphertext, or is ignored.
     #[doc(hidden)]
     fn hw_aes_schedule(&self) -> Option<(&[u8], usize)> {
         None

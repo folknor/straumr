@@ -196,23 +196,27 @@ impl ChaCha20Poly1305 {
         tag: &[u8; 16],
     ) -> Result<(), TagMismatch> {
         let mut mac = Self::mac_with_aad(self.poly_key(nonce), aad);
-        // The stitched loop decrypts its prefix while authenticating it; on
-        // a mismatch that prefix is re-encrypted below, so the caller still
-        // only ever sees ciphertext or verified plaintext (the buffer is
-        // exclusively borrowed for the whole call).
+        // The stitched loop decrypts its prefix while authenticating it. A
+        // rollback armed on exactly that prefix as soon as the loop returns
+        // re-encrypts it on a mismatch or an unwind, so the caller only ever
+        // sees ciphertext or verified plaintext. The rest stays ciphertext
+        // until the tag matched.
         #[cfg(target_arch = "x86_64")]
         let done = self.stitched(&mut mac, nonce, buffer, true);
         #[cfg(not(target_arch = "x86_64"))]
         let done = 0;
-        mac.update(&buffer[done..]);
-        let expected = Self::finish_tag(mac, aad.len(), buffer.len());
+        let total_len = buffer.len();
+        let (prefix, rest) = buffer.split_at_mut(done);
+        let rollback = super::Rollback::new(prefix, |p| self.cipher.apply_keystream(nonce, 1, p));
+        mac.update(rest);
+        let expected = Self::finish_tag(mac, aad.len(), total_len);
         // The accept/reject verdict is the public outcome of decryption.
         if !expected.ct_eq(tag).declassify() {
-            self.cipher.apply_keystream(nonce, 1, &mut buffer[..done]);
             return Err(TagMismatch);
         }
+        rollback.commit();
         self.cipher
-            .apply_keystream(nonce, 1 + (done / 64) as u32, &mut buffer[done..]);
+            .apply_keystream(nonce, 1 + (done / 64) as u32, rest);
         Ok(())
     }
 }
@@ -230,6 +234,13 @@ impl ChaCha20Poly1305 {
 /// overlap, measured slower than two passes: 0.710 / 0.660.)
 ///
 /// Returns the bytes covered.
+///
+/// Invariant the open's [`Rollback`](super::Rollback) rests on: nothing here
+/// can unwind from the first keystream store until it returns. The length
+/// assert runs before any store, the pass hook only absorbs (its one
+/// `expect` holds because group 0 sets up the powers), and the counters are
+/// bounded by the validated message cap. Keep it that way: a panic added
+/// after the first store would leave plaintext the rollback never covers.
 ///
 /// # Safety
 /// The CPU must support AVX-512F and AVX-512 IFMA, `mac` must be
