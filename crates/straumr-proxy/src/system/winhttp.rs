@@ -198,9 +198,8 @@ impl Session {
             | ERROR_WINHTTP_NAME_NOT_RESOLVED
             | ERROR_WINHTTP_CANNOT_CONNECT
             | ERROR_WINHTTP_CONNECTION_ERROR => Ok(Pac::Unreachable),
-            ERROR_WINHTTP_TIMEOUT => Err(Error::Pac("WinHTTP evaluation timed out")),
-            ERROR_WINHTTP_LOGIN_FAILURE => Err(Error::Pac("the script needs a login")),
-            _ => Err(Error::Pac("WinHTTP could not run the script")),
+            // ERROR_WINHTTP_TIMEOUT and ERROR_WINHTTP_LOGIN_FAILURE among them.
+            code => Err(Error::NativePac(crate::NativePacFailure::WinHttp(code))),
         };
         let mut resolver = ptr::null_mut();
         // SAFETY: the session is open and `resolver` is valid for writes.
@@ -216,7 +215,7 @@ impl Session {
         // WINHTTP_INVALID_STATUS_CALLBACK is -1. Without the callback the
         // lookup would look like a server that cannot be reached.
         if old.is_some_and(|f| f as usize == usize::MAX) {
-            return Err(Error::Pac("WinHTTP did not start"));
+            return Err(Error::NativePac(crate::NativePacFailure::WinHttpStart));
         }
 
         let (tx, rx) = mpsc::sync_channel(1);
@@ -241,10 +240,12 @@ impl Session {
         }
         match answer {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                return Err(Error::Pac("WinHTTP evaluation timed out"));
+                return Err(Error::NativePac(crate::NativePacFailure::WinHttpWait));
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(Error::Pac("WinHTTP evaluation callback disconnected"));
+                return Err(Error::NativePac(
+                    crate::NativePacFailure::WinHttpCallbackLost,
+                ));
             }
             Ok(0) => {}
             Ok(code) => return failed(code),

@@ -250,15 +250,15 @@ pub(crate) fn evaluate(
     let found = match script {
         Some(script) => vec![Entry::Script(Some(script.into()))],
         None => {
-            let target = url(&asked).ok_or(Error::Invalid("target URL"))?;
+            let target = url(&asked).ok_or(Error::Invalid(crate::InvalidInput::TargetUrl))?;
             // SAFETY: both copies are owned and released when they drop.
             unsafe {
                 let settings = Owned::new(CFNetworkCopySystemProxySettings());
                 let settings = settings
                     .as_ref()
-                    .ok_or(Error::Pac("no system proxy settings"))?;
+                    .ok_or(Error::NativePac(crate::NativePacFailure::NoSystemSettings))?;
                 let list = Owned::new(CFNetworkCopyProxiesForURL(target.0, settings.0))
-                    .ok_or(Error::Pac("no answer from CFNetwork"))?;
+                    .ok_or(Error::NativePac(crate::NativePacFailure::NoCfNetworkAnswer))?;
                 entries(list.0)
             }
         }
@@ -268,13 +268,15 @@ pub(crate) fn evaluate(
         match entry {
             Entry::Route(route) => routes.push(Some(route)),
             Entry::Unusable => routes.push(None),
-            Entry::Script(None) => return Err(Error::Pac("script location")),
+            Entry::Script(None) => {
+                return Err(Error::NativePac(crate::NativePacFailure::ScriptLocation));
+            }
             Entry::Script(Some(script)) => {
                 let asked = asked.clone();
                 let budget = budget.clone();
                 let answer = thread::spawn(move || run(&script, &asked, budget))
                     .join()
-                    .map_err(|_| Error::Pac("CFNetwork evaluation thread panicked"))?;
+                    .map_err(|_| Error::NativePac(crate::NativePacFailure::CfNetworkPanicked))?;
                 let Some(answer) = answer else {
                     return Ok(Pac::Unreachable);
                 };

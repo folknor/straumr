@@ -138,11 +138,11 @@ impl Credentials {
             // SOCKS 4 carries a NUL-terminated user and no password, so a
             // configured password would never be sent.
             Scheme::Socks4 | Scheme::Socks4a if self.user.contains(&0) => {
-                Err(Error::Invalid("SOCKS credentials"))
+                Err(Error::Invalid(crate::InvalidInput::SocksCredentials))
             }
-            Scheme::Socks4 | Scheme::Socks4a if !self.password.is_empty() => {
-                Err(Error::Unsupported("a password for a SOCKS 4 proxy"))
-            }
+            Scheme::Socks4 | Scheme::Socks4a if !self.password.is_empty() => Err(
+                Error::Unsupported(crate::UnsupportedFeature::Socks4Password),
+            ),
             Scheme::Socks4 | Scheme::Socks4a => Ok(()),
             // RFC 1929 gives each field one length octet. It asks for a
             // password of at least one byte, but curl sends an empty one for
@@ -151,7 +151,7 @@ impl Credentials {
                 if (1..=255).contains(&self.user.len()) && self.password.len() <= 255 {
                     Ok(())
                 } else {
-                    Err(Error::Invalid("SOCKS credentials"))
+                    Err(Error::Invalid(crate::InvalidInput::SocksCredentials))
                 }
             }
         }
@@ -189,11 +189,11 @@ impl Proxy {
 
     pub fn new(scheme: Scheme, host: &str, port: u16) -> Result<Self> {
         if port == 0 {
-            return Err(Error::Invalid("proxy port"));
+            return Err(Error::Invalid(crate::InvalidInput::ProxyPort));
         }
         Ok(Self {
             scheme,
-            host: parse_host(host).ok_or(Error::Invalid("proxy host"))?,
+            host: parse_host(host).ok_or(Error::Invalid(crate::InvalidInput::ProxyHost))?,
             port,
             credentials: None,
             headers: Vec::new(),
@@ -222,20 +222,21 @@ impl Proxy {
                         Vocabulary::Curl
                     },
                 )
-                .ok_or(Error::Invalid("proxy scheme"))?,
+                .ok_or(Error::Invalid(crate::InvalidInput::ProxyScheme))?,
                 rest,
             ),
             None => (default, text),
         };
         let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
         if scheme.is_socks() && !matches!(path, "" | "/") {
-            return Err(Error::Unsupported("a SOCKS proxy with a path"));
+            return Err(Error::Unsupported(crate::UnsupportedFeature::SocksPath));
         }
         let (login, host_port) = match authority.rsplit_once('@') {
             Some((login, host)) => (Some(login), host),
             None => (None, authority),
         };
-        let (host, port) = split_port(host_port).ok_or(Error::Invalid("proxy port"))?;
+        let (host, port) =
+            split_port(host_port).ok_or(Error::Invalid(crate::InvalidInput::ProxyPort))?;
         let mut proxy = Self::new(scheme, host, port.unwrap_or(scheme.default_port()))?;
         if let Some(login) = login.filter(|s| !s.is_empty()) {
             let (user, password) = login.split_once(':').unwrap_or((login, ""));
@@ -255,7 +256,7 @@ impl Proxy {
     /// A `Proxy-Authorization` given here replaces Basic credentials.
     pub fn with_header(mut self, name: &str, value: impl AsRef<[u8]>) -> Result<Self> {
         let name = http::HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| Error::Invalid("proxy header"))?;
+            .map_err(|_| Error::Invalid(crate::InvalidInput::ProxyHeader))?;
         if [
             http::header::HOST,
             http::header::CONTENT_LENGTH,
@@ -263,10 +264,10 @@ impl Proxy {
         ]
         .contains(&name)
         {
-            return Err(Error::Invalid("proxy header"));
+            return Err(Error::Invalid(crate::InvalidInput::ProxyHeader));
         }
         let mut value = http::HeaderValue::from_bytes(value.as_ref())
-            .map_err(|_| Error::Invalid("proxy header"))?;
+            .map_err(|_| Error::Invalid(crate::InvalidInput::ProxyHeader))?;
         value.set_sensitive(true);
         self.headers.push((name, value));
         Ok(self)
@@ -298,7 +299,7 @@ impl Proxy {
                 .chain(c.password.iter())
                 .any(u8::is_ascii_control)
         {
-            return Err(Error::Invalid("Basic credentials"));
+            return Err(Error::Invalid(crate::InvalidInput::BasicCredentials));
         }
         let mut pair =
             straumr_tls::Zeroizing::new(Vec::with_capacity(c.user.len() + 1 + c.password.len()));
@@ -307,7 +308,7 @@ impl Proxy {
         pair.extend_from_slice(&c.password);
         let mut value =
             http::HeaderValue::from_str(&format!("Basic {}", STANDARD.encode(pair.as_slice())))
-                .map_err(|_| Error::Invalid("Basic credentials"))?;
+                .map_err(|_| Error::Invalid(crate::InvalidInput::BasicCredentials))?;
         value.set_sensitive(true);
         Ok(Some(value))
     }
@@ -357,14 +358,14 @@ impl Target {
     /// A target with no URL, such as `("imap", "mail.example", 143)`.
     pub fn new(scheme: &str, host: &str, port: u16) -> Result<Self> {
         if scheme.is_empty() || !scheme.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return Err(Error::Invalid("target scheme"));
+            return Err(Error::Invalid(crate::InvalidInput::TargetScheme));
         }
         if port == 0 {
-            return Err(Error::Invalid("target port"));
+            return Err(Error::Invalid(crate::InvalidInput::TargetPort));
         }
         Ok(Self {
             scheme: scheme.to_ascii_lowercase(),
-            host: parse_host(host).ok_or(Error::Invalid("target host"))?,
+            host: parse_host(host).ok_or(Error::Invalid(crate::InvalidInput::TargetHost))?,
             port,
             path: "/".into(),
         })
@@ -372,15 +373,18 @@ impl Target {
     pub fn from_url(url: &Url) -> Result<Self> {
         let mut target = Self::new(
             url.scheme(),
-            url.host_str().ok_or(Error::Invalid("target host"))?,
+            url.host_str()
+                .ok_or(Error::Invalid(crate::InvalidInput::TargetHost))?,
             url.port_or_known_default()
-                .ok_or(Error::Invalid("target port"))?,
+                .ok_or(Error::Invalid(crate::InvalidInput::TargetPort))?,
         )?;
         target.path = url.path().into();
         Ok(target)
     }
     pub fn parse(url: &str) -> Result<Self> {
-        Self::from_url(&Url::parse(url).map_err(|_| Error::Invalid("target URL"))?)
+        Self::from_url(
+            &Url::parse(url).map_err(|_| Error::Invalid(crate::InvalidInput::TargetUrl))?,
+        )
     }
     pub fn scheme(&self) -> &str {
         &self.scheme

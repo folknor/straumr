@@ -220,6 +220,12 @@ impl Session {
                 let (Some(realm), Some(nonce)) = (c.param("realm"), c.param("nonce")) else {
                     continue;
                 };
+                // Echoed back in our header, so each must fit in one. An offer
+                // that cannot be answered is passed over like any other.
+                let echoable = |v: &str| v.bytes().all(|b| (0x20..0x7f).contains(&b) || b == b'\t');
+                if !echoable(realm) || !echoable(nonce) || !c.param("opaque").is_none_or(echoable) {
+                    continue;
+                }
                 // Only `auth`: RFC 2069's form without qop has no client nonce.
                 let auth = c
                     .param("qop")
@@ -345,7 +351,7 @@ impl Session {
                     "username*=UTF-8''{}",
                     percent_encoding::utf8_percent_encode(u, ATTR_CHAR)
                 ),
-                Err(_) => return Err(Error::Invalid("Digest credentials")),
+                Err(_) => return Err(Error::Invalid(crate::InvalidInput::DigestCredentials)),
             }
         };
         let algorithm = match (self.hash, self.sess) {
@@ -369,8 +375,10 @@ impl Session {
         if self.userhash {
             value.push_str(", userhash=true");
         }
-        let mut value =
-            http::HeaderValue::from_str(&value).map_err(|_| Error::Protocol("Digest challenge"))?;
+        // `pick` let through only challenge values a header can carry, and
+        // everything else here is hex or escaped, so only the URI can fail.
+        let mut value = http::HeaderValue::from_str(&value)
+            .map_err(|_| Error::Invalid(crate::InvalidInput::RequestUri))?;
         value.set_sensitive(true);
         Ok(value)
     }

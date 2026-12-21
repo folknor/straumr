@@ -202,7 +202,7 @@ impl Resolver {
             },
         };
         if routes.is_empty() {
-            return Err(Error::Invalid("empty route list"));
+            return Err(Error::Invalid(crate::InvalidInput::EmptyRouteList));
         }
         for route in &mut routes {
             if let Route::Proxy(p) = route
@@ -742,7 +742,7 @@ mod tests {
                 let result = if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                     ready.send(()).unwrap();
                     proceed.lock().unwrap().recv().unwrap();
-                    Err(Error::Invalid("test setting"))
+                    Err(Error::Invalid(crate::InvalidInput::ProxyHost))
                 } else {
                     Ok(None)
                 };

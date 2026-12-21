@@ -31,10 +31,10 @@ impl HttpConnector {
         self
     }
     async fn open(&self, request: straumr_http::Target) -> straumr_http::Result<Transport> {
-        let target = Target::from_url(&request.url).map_err(http_error)?;
+        let target = Target::from_url(&request.url).map_err(connector_error)?;
         self.routes
             .report(&target, self.transport(&request, &target).await)
-            .map_err(http_error)
+            .map_err(connector_error)
     }
     async fn transport(
         &self,
@@ -106,6 +106,9 @@ impl ForwardProxy for Exchange {
     }
     fn before_write(&mut self) -> straumr_http::Result<()> {
         if let Some(permit) = &mut self.login.permit {
+            // A refusal seen since admission: the same kind as a refusal
+            // remembered at admission. The client turns it into a transport
+            // error if part of the head already went out.
             permit.forwarding().map_err(http_error)?;
         }
         Ok(())
@@ -168,20 +171,26 @@ impl Connector for HttpConnector {
         Box::pin(async move { this.open(target).await })
     }
 }
+/// A failure while opening the connection, before any request on it: it
+/// carries the connector stage.
+fn connector_error(error: Error) -> HttpError {
+    HttpError::with_connect_source(http_kind(&error), ConnectStage::Connector, error)
+}
+/// A failure on the forward path, where the HTTP client owns the request.
 fn http_error(error: Error) -> HttpError {
-    let kind = match &error {
+    HttpError::with_source(http_kind(&error), error)
+}
+/// The HTTP kind of a proxy error. The kinds are the HTTP client's; anything
+/// finer is in the typed `straumr_proxy::Error` source.
+fn http_kind(error: &Error) -> ErrorKind {
+    match error {
         Error::Entropy(_) => ErrorKind::RandomUnavailable,
-        Error::Timeout => {
-            return HttpError::with_connect_source(
-                ErrorKind::ConnectTimeout,
-                ConnectStage::Connector,
-                error,
-            );
-        }
+        Error::Timeout => ErrorKind::ConnectTimeout,
         Error::Invalid(_)
         | Error::InvalidEnvironment(_)
         | Error::InvalidSystemSettings(_)
-        | Error::Unsupported(_) => ErrorKind::Invalid,
+        | Error::Unsupported(_)
+        | Error::Misuse(_) => ErrorKind::Invalid,
         Error::OriginTls(_) => ErrorKind::OriginTls,
         Error::ProxyTls { .. } => ErrorKind::ProxyTls,
         Error::AuthenticationRequired => ErrorKind::ProxyAuthenticationRequired,
@@ -189,7 +198,20 @@ fn http_error(error: Error) -> HttpError {
         Error::Refused { status } => ErrorKind::ProxyRefused(*status),
         Error::Socks(code) => ErrorKind::Socks(*code),
         Error::OriginDial(_) | Error::ProxyDial(_) => ErrorKind::Connect,
-        _ => ErrorKind::Proxy,
-    };
-    HttpError::with_source(kind, error)
+        // The proxy broke, went over a limit, or its settings or script
+        // failed: all before the request, all the proxy's business.
+        Error::Io(_)
+        | Error::Closed
+        | Error::Protocol(_)
+        | Error::Internal(_)
+        | Error::LoginCapacity
+        | Error::SettingsProgram { .. }
+        | Error::KdeSettings(_)
+        | Error::SystemRead(_)
+        | Error::WinHttpSettings(_)
+        | Error::Script(_)
+        | Error::NativePac(_)
+        | Error::PacLookup { .. }
+        | Error::MissingEngine => ErrorKind::Proxy,
+    }
 }

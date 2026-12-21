@@ -59,7 +59,9 @@ impl LoginProvider for Ntlm {
             )?)),
             (LoginScheme::Ntlm, None) => Err(Error::AuthenticationRequired),
             // Direct LoginProvider callers can request an unsupported scheme.
-            _ => Err(Error::Unsupported("NTLM provider requires the NTLM scheme")),
+            _ => Err(Error::Unsupported(
+                crate::UnsupportedFeature::ProviderScheme,
+            )),
         }
     }
 }
@@ -116,7 +118,7 @@ impl Client {
         time: fn() -> std::time::SystemTime,
     ) -> Result<Self> {
         fn text(b: &[u8]) -> Result<&str> {
-            std::str::from_utf8(b).map_err(|_| Error::Invalid("NTLM credentials"))
+            std::str::from_utf8(b).map_err(|_| Error::Invalid(crate::InvalidInput::NtlmCredentials))
         }
         let user = text(&login.user)?;
         let (domain, user) = crate::auth::windows_account(user);
@@ -187,7 +189,7 @@ struct Parsed<'a> {
     info: &'a [u8],
 }
 fn parse_challenge(m: &[u8]) -> Result<Parsed<'_>> {
-    let bad = Error::Protocol("NTLM challenge");
+    let bad = Error::Protocol(crate::ProxyViolation::Ntlm(crate::NtlmViolation::Challenge));
     if m.len() < 48 || &m[..8] != SIGNATURE || m[8..12] != 2u32.to_le_bytes() {
         return Err(bad);
     }
@@ -196,23 +198,26 @@ fn parse_challenge(m: &[u8]) -> Result<Parsed<'_>> {
     let flags = u32_at(20);
     // OEM strings would need the client's code page.
     if flags & UNICODE == 0 {
-        return Err(Error::Unsupported("an NTLM proxy without Unicode"));
+        return Err(Error::Unsupported(
+            crate::UnsupportedFeature::NtlmWithoutUnicode,
+        ));
     }
-    let server = m[24..32]
-        .try_into()
-        .map_err(|_| Error::Protocol("NTLM challenge"))?;
+    let server = m[24..32].try_into().map_err(|_| {
+        Error::Protocol(crate::ProxyViolation::Ntlm(crate::NtlmViolation::Challenge))
+    })?;
     let (len, offset) = (usize::from(u16_at(40)), u32_at(44) as usize);
-    let info = if flags & TARGET_INFO == 0 || len == 0 {
-        &[][..]
-    } else {
-        m.get(
-            offset
-                ..offset
-                    .checked_add(len)
-                    .ok_or(Error::Protocol("NTLM challenge"))?,
-        )
-        .ok_or(bad)?
-    };
+    let info =
+        if flags & TARGET_INFO == 0 || len == 0 {
+            &[][..]
+        } else {
+            m.get(
+                offset
+                    ..offset.checked_add(len).ok_or(Error::Protocol(
+                        crate::ProxyViolation::Ntlm(crate::NtlmViolation::Challenge),
+                    ))?,
+            )
+            .ok_or(bad)?
+        };
     Ok(Parsed {
         flags,
         server,
@@ -226,14 +231,20 @@ fn pairs(info: &[u8]) -> Result<Vec<(u16, &[u8])>> {
     let mut rest = info;
     loop {
         let [a, b, c, d, tail @ ..] = rest else {
-            return Err(Error::Protocol("NTLM target info"));
+            return Err(Error::Protocol(crate::ProxyViolation::Ntlm(
+                crate::NtlmViolation::TargetInfo,
+            )));
         };
         let id = u16::from_le_bytes([*a, *b]);
         let len = usize::from(u16::from_le_bytes([*c, *d]));
         if id == AV_EOL {
             return Ok(out);
         }
-        let value = tail.get(..len).ok_or(Error::Protocol("NTLM target info"))?;
+        let value = tail
+            .get(..len)
+            .ok_or(Error::Protocol(crate::ProxyViolation::Ntlm(
+                crate::NtlmViolation::TargetInfo,
+            )))?;
         out.push((id, value));
         rest = &tail[len..];
     }
@@ -248,9 +259,9 @@ fn authenticate(c: &Client, challenge: &[u8], client: [u8; 8], now: u64) -> Resu
         .find(|(id, _)| *id == AV_TIMESTAMP)
         .map(|(_, v)| *v);
     let time = match stamp {
-        Some(v) => v
-            .try_into()
-            .map_err(|_| Error::Protocol("NTLM timestamp"))?,
+        Some(v) => v.try_into().map_err(|_| {
+            Error::Protocol(crate::ProxyViolation::Ntlm(crate::NtlmViolation::Timestamp))
+        })?,
         None => now.to_le_bytes(),
     };
     // With the server's time the client proves the whole exchange with a MIC.
@@ -272,7 +283,11 @@ fn authenticate(c: &Client, challenge: &[u8], client: [u8; 8], now: u64) -> Resu
         info.extend_from_slice(&id.to_le_bytes());
         info.extend_from_slice(
             &u16::try_from(value.len())
-                .map_err(|_| Error::Protocol("NTLM AV pair length"))?
+                .map_err(|_| {
+                    Error::Protocol(crate::ProxyViolation::Ntlm(
+                        crate::NtlmViolation::AvPairLength,
+                    ))
+                })?
                 .to_le_bytes(),
         );
         info.extend_from_slice(value);
@@ -303,7 +318,9 @@ fn authenticate(c: &Client, challenge: &[u8], client: [u8; 8], now: u64) -> Resu
     let header = 88;
     let total = header + payload.iter().map(|p| p.len()).sum::<usize>();
     if total > usize::from(u16::MAX) {
-        return Err(Error::Protocol("NTLM challenge"));
+        return Err(Error::Protocol(crate::ProxyViolation::Ntlm(
+            crate::NtlmViolation::Challenge,
+        )));
     }
     let mut m = SIGNATURE.to_vec();
     m.extend_from_slice(&3u32.to_le_bytes());
@@ -330,7 +347,9 @@ fn authenticate(c: &Client, challenge: &[u8], client: [u8; 8], now: u64) -> Resu
     m.extend_from_slice(&[0, 0, 0, 0]);
     m.extend_from_slice(
         &u32::try_from(total)
-            .map_err(|_| Error::Protocol("NTLM challenge"))?
+            .map_err(|_| {
+                Error::Protocol(crate::ProxyViolation::Ntlm(crate::NtlmViolation::Challenge))
+            })?
             .to_le_bytes(),
     );
     m.extend_from_slice(&flags.to_le_bytes());

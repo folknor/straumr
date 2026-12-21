@@ -94,6 +94,12 @@ pub(crate) struct Forward {
 type Opened = (Tunnel, Option<Forward>);
 
 /// How far an attempt came. It outlives the attempt when time runs out.
+///
+/// It is deliberately not copied onto the returned `Error`: it describes the
+/// whole attempt's history (TLS bytes, earlier legs, a remembered SOCKS
+/// refusal replacing later silence), and every decision that needs it,
+/// falling through to the next route and marking a proxy down, is made here
+/// before the error leaves. It cannot answer whether an HTTP request was sent.
 #[derive(Default)]
 struct AttemptProgress {
     contacted: AtomicBool,
@@ -354,7 +360,9 @@ impl ProxyConnector {
                                 .all(|(name, _)| name == http::header::PROXY_AUTHORIZATION)
                         {
                             if proxy.headers.len() > 1 {
-                                return Err(Error::Invalid("duplicate proxy authorization"));
+                                return Err(Error::Invalid(
+                                    crate::InvalidInput::DuplicateProxyAuthorization,
+                                ));
                             }
                             let mut digest = None;
                             let (auth, permit) = match proxy.headers.first() {
@@ -484,7 +492,9 @@ impl ProxyConnector {
                 .map(|a| Target::new(target.scheme(), &a.ip().to_string(), a.port()))
                 .collect::<Result<_>>()?;
             if list.is_empty() {
-                return Err(Error::Unsupported("an IPv6 target through SOCKS 4"));
+                return Err(Error::Unsupported(
+                    crate::UnsupportedFeature::Ipv6ThroughSocks4,
+                ));
             }
             list
         } else {
@@ -538,7 +548,7 @@ impl ProxyConnector {
                 result => return result,
             }
         }
-        Err(Error::Invalid("target host"))
+        Err(Error::Invalid(crate::InvalidInput::TargetHost))
     }
     /// A stream to the proxy itself.
     async fn reach(
@@ -822,7 +832,21 @@ fn route_failure(proxied: bool, error: &Error) -> straumr_diagnostics::Event {
         Error::Socks(code) => Cause::SocksRefusal(*code),
         Error::Closed => Cause::Closed,
         Error::Protocol(_) => Cause::Protocol,
-        _ => Cause::Other,
+        Error::Invalid(_) => Cause::Invalid,
+        Error::Unsupported(_) => Cause::Unsupported,
+        Error::LoginCapacity => Cause::LoginCapacity,
+        Error::Entropy(_) => Cause::Entropy,
+        Error::Misuse(_) | Error::Internal(_) => Cause::Misuse,
+        Error::InvalidEnvironment(_)
+        | Error::InvalidSystemSettings(_)
+        | Error::SettingsProgram { .. }
+        | Error::KdeSettings(_)
+        | Error::SystemRead(_)
+        | Error::WinHttpSettings(_)
+        | Error::Script(_)
+        | Error::NativePac(_)
+        | Error::PacLookup { .. }
+        | Error::MissingEngine => Cause::Lookup,
     };
     Event::ProxyRouteFailed { proxied, cause }
 }

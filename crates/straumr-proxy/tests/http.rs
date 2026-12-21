@@ -274,7 +274,7 @@ mod pac {
             Error::PacLookup {
                 discovery: straumr_proxy::PacDiscovery::Named,
                 cause: straumr_proxy::PacFailureCause::Fetch(
-                    "the script redirect could not be followed"
+                    straumr_proxy::PacFetchFailure::Redirect
                 ),
             }
         ));

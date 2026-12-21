@@ -53,14 +53,14 @@ unsafe impl Send for Client {}
 impl Client {
     fn new(scheme: LoginScheme, host: &str, login: Option<&Credentials>) -> Result<Self> {
         let units = |bytes: &[u8]| -> Result<Vec<u16>> {
-            let text =
-                std::str::from_utf8(bytes).map_err(|_| Error::Invalid("Windows credentials"))?;
+            let text = std::str::from_utf8(bytes)
+                .map_err(|_| Error::Invalid(crate::InvalidInput::WindowsCredentials))?;
             Ok(text.encode_utf16().collect())
         };
         let mut parts = login
             .map(|c| {
                 let user = std::str::from_utf8(&c.user)
-                    .map_err(|_| Error::Invalid("Windows credentials"))?;
+                    .map_err(|_| Error::Invalid(crate::InvalidInput::WindowsCredentials))?;
                 let (domain, user) = crate::auth::windows_account(user);
                 Ok::<_, Error>((
                     user.encode_utf16().collect::<Vec<_>>(),
@@ -69,7 +69,9 @@ impl Client {
                 ))
             })
             .transpose()?;
-        let length = |len| u32::try_from(len).map_err(|_| Error::Invalid("Windows credentials"));
+        let length = |len| {
+            u32::try_from(len).map_err(|_| Error::Invalid(crate::InvalidInput::WindowsCredentials))
+        };
         let identity = parts
             .as_mut()
             .map(|(user, domain, password)| {
@@ -105,7 +107,9 @@ impl Client {
             )
         };
         if status != SEC_E_OK {
-            return Err(Error::Unsupported("no Windows identity for this login"));
+            return Err(Error::Unsupported(
+                crate::UnsupportedFeature::NoWindowsIdentity(status),
+            ));
         }
         Ok(Self {
             credential,
@@ -124,7 +128,7 @@ impl Exchange for Client {
             .map(|t| {
                 Ok::<_, Error>(SecBuffer {
                     cbBuffer: u32::try_from(t.len())
-                        .map_err(|_| Error::Invalid("SSPI token length"))?,
+                        .map_err(|_| Error::Invalid(crate::InvalidInput::SspiTokenLength))?,
                     BufferType: SECBUFFER_TOKEN,
                     pvBuffer: t.as_ptr().cast_mut().cast(),
                 })

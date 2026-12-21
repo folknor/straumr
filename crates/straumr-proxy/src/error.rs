@@ -3,12 +3,17 @@ use std::{fmt, io};
 /// Why a lookup or a connection failed. A message never quotes a URL, a
 /// credential, a script or anything a proxy sent. A source is the error of
 /// the layer below, including whatever a custom `TlsPolicy` puts in its own.
+///
+/// Every reason is a closed type, so callers branch on it and `Display` is a
+/// function of it. The variant names whose fault it was: the origin, the
+/// proxy (`ProxyDial`, `ProxyTls`, `Io`, `Closed`, `Protocol`, refusals),
+/// local settings, the caller (`Misuse`) or a PAC script.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
     /// A setting, a target or a credential that cannot be used.
-    Invalid(&'static str),
-    Unsupported(&'static str),
+    Invalid(InvalidInput),
+    Unsupported(UnsupportedFeature),
     /// Resolving or reaching the origin failed before sending a request.
     OriginDial(io::Error),
     /// Resolving or reaching the configured proxy failed.
@@ -54,12 +59,18 @@ pub enum Error {
     },
     /// The reply code of a SOCKS proxy that did not connect.
     Socks(u8),
-    /// The proxy broke its protocol or went over a limit.
-    Protocol(&'static str),
+    /// What the proxy sent broke its protocol or went over a limit.
+    Protocol(ProxyViolation),
+    /// A sans-IO `Handshake` was driven in a way its contract forbids.
+    Misuse(Misuse),
+    /// An internal invariant of the handshake did not hold. A bug here.
+    Internal(Invariant),
     /// The proxy closed the connection during the handshake.
     Closed,
     /// A PAC script could not be loaded, failed, or named nothing usable.
-    Pac(&'static str),
+    Script(ScriptFailure),
+    /// The system PAC engine (WinHTTP or CFNetwork) failed.
+    NativePac(NativePacFailure),
     /// A PAC lookup failed, with its discovery source and redacted cause.
     PacLookup {
         discovery: PacDiscovery,
@@ -94,7 +105,10 @@ impl Error {
             | Self::Refused { .. }
             | Self::Socks(_)
             | Self::Protocol(_)
-            | Self::Pac(_)
+            | Self::Misuse(_)
+            | Self::Internal(_)
+            | Self::Script(_)
+            | Self::NativePac(_)
             | Self::PacLookup { .. }
             | Self::MissingEngine => false,
         }
@@ -115,23 +129,235 @@ pub enum PacDiscovery {
 #[non_exhaustive]
 pub enum PacFailureCause {
     Unreachable,
-    Fetch(&'static str),
-    Evaluate(&'static str),
-    Native(&'static str),
+    Fetch(PacFetchFailure),
+    Evaluate(ScriptFailure),
+    Native(NativePacFailure),
 }
 
 impl fmt::Display for PacFailureCause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unreachable => f.write_str("the script cannot be reached"),
-            Self::Fetch(message) => write!(f, "fetch: {message}"),
-            Self::Evaluate(message) => write!(f, "evaluation: {message}"),
-            Self::Native(message) => f.write_str(message),
+            Self::Fetch(why) => write!(f, "fetch: {why}"),
+            Self::Evaluate(why) => write!(f, "evaluation: {why}"),
+            Self::Native(why) => why.fmt(f),
         }
     }
 }
 
 impl std::error::Error for PacFailureCause {}
+
+/// A closed list of reasons, each with its fixed text.
+macro_rules! reasons {
+    ($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $variant:ident => $text:literal,)* }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[non_exhaustive]
+        pub enum $name {
+            $($(#[$vmeta])* $variant,)*
+        }
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(match self {
+                    $(Self::$variant => $text,)*
+                })
+            }
+        }
+    };
+}
+
+reasons! {
+    /// What could not be used.
+    InvalidInput {
+        ProxyPort => "proxy port",
+        ProxyHost => "proxy host",
+        ProxyScheme => "proxy scheme",
+        ProxyHeader => "proxy header",
+        BasicCredentials => "Basic credentials",
+        SocksCredentials => "SOCKS credentials",
+        DigestCredentials => "Digest credentials",
+        NtlmCredentials => "NTLM credentials",
+        WindowsCredentials => "Windows credentials",
+        SspiTokenLength => "SSPI token length",
+        TargetScheme => "target scheme",
+        TargetPort => "target port",
+        TargetHost => "target host",
+        TargetUrl => "target URL",
+        /// The request URI a Digest answer covers cannot go in a header.
+        RequestUri => "request URI",
+        EmptyRouteList => "empty route list",
+        DuplicateProxyAuthorization => "duplicate proxy authorization",
+        HeadLimit => "proxy head limit",
+        TotalLimit => "proxy total limit",
+        LoginLimit => "proxy login limit",
+        UnresolvedSocks4Target => "unresolved target for a socks4 proxy",
+        UnresolvedSocks5Target => "unresolved target for a socks5 proxy",
+    }
+}
+
+/// What this build or this proxy cannot do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum UnsupportedFeature {
+    Socks4Password,
+    SocksPath,
+    Ipv6ThroughSocks4,
+    /// A `LoginProvider` was asked for a scheme it does not offer.
+    ProviderScheme,
+    NtlmWithoutUnicode,
+    /// `AcquireCredentialsHandleW` failed with this `SECURITY_STATUS`.
+    NoWindowsIdentity(i32),
+}
+impl fmt::Display for UnsupportedFeature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Socks4Password => f.write_str("a password for a SOCKS 4 proxy"),
+            Self::SocksPath => f.write_str("a SOCKS proxy with a path"),
+            Self::Ipv6ThroughSocks4 => f.write_str("an IPv6 target through SOCKS 4"),
+            Self::ProviderScheme => f.write_str("a login scheme the provider does not offer"),
+            Self::NtlmWithoutUnicode => f.write_str("an NTLM proxy without Unicode"),
+            Self::NoWindowsIdentity(status) => {
+                write!(f, "no Windows identity for this login (status {status:#x})")
+            }
+        }
+    }
+}
+
+/// What the proxy sent that breaks its protocol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ProxyViolation {
+    /// The replies went over the handshake's total byte budget, whatever the
+    /// protocol.
+    ReplyTooLong,
+    Http(HttpViolation),
+    Socks(SocksViolation),
+    Ntlm(NtlmViolation),
+}
+impl fmt::Display for ProxyViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ReplyTooLong => f.write_str("reply too long"),
+            Self::Http(why) => why.fmt(f),
+            Self::Socks(why) => why.fmt(f),
+            Self::Ntlm(why) => why.fmt(f),
+        }
+    }
+}
+
+reasons! {
+    /// An HTTP proxy's reply to CONNECT, or its login exchange.
+    HttpViolation {
+        MalformedHead => "malformed response head",
+        HeadTooLong => "response head too long",
+        MalformedChunked => "malformed chunked reply",
+        MalformedTrailers => "malformed chunk trailers",
+        MalformedResponse => "malformed proxy response",
+        IncompleteResponse => "incomplete proxy response",
+        UnaskedUpgrade => "upgrade that was not asked for",
+        TooManyLoginRequests => "login took too many requests",
+        ClosedDuringLogin => "connection closed during the login",
+        LoginToken => "login token",
+    }
+}
+
+reasons! {
+    SocksViolation {
+        NotAReply => "not a SOCKS reply",
+        UnofferedLogin => "a SOCKS login that was not offered",
+        AddressType => "SOCKS address type",
+    }
+}
+
+reasons! {
+    NtlmViolation {
+        Challenge => "NTLM challenge",
+        TargetInfo => "NTLM target info",
+        Timestamp => "NTLM timestamp",
+        AvPairLength => "NTLM AV pair length",
+    }
+}
+
+reasons! {
+    /// How a caller drove a `Handshake` against its contract.
+    Misuse {
+        BytesBeforeRequest => "bytes before a request",
+        OutOfOrder => "handshake driven out of order",
+    }
+}
+
+reasons! {
+    /// Handshake states that should be impossible.
+    Invariant {
+        MissingChunkDecoder => "missing chunk decoder",
+        UnknownChunkEvent => "unknown chunk event",
+    }
+}
+
+reasons! {
+    /// Why the PAC script engine gave no usable answer.
+    ScriptFailure {
+        TooLong => "the script is too long",
+        /// The lookup's time was spent before the script was asked.
+        BudgetSpent => "no time was left to ask the script",
+        /// An earlier question hung this script; it is set aside for a while.
+        Quarantined => "the script is set aside after hanging",
+        /// The script did not answer in time, and is now set aside.
+        NoAnswer => "the script takes too long",
+        Stopped => "the script stopped",
+        LoadTimeout => "the script takes too long to load",
+        WorkerCapacity => "script worker capacity exhausted",
+        DoesNotLoad => "the script does not load",
+        Threw => "the script failed",
+        NotText => "the script did not answer with text",
+        CacheCapacity => "script cache capacity exhausted",
+        /// The answer names nothing usable. Also returned by `parse_pac_result`.
+        UnusableAnswer => "no usable proxy in the answer",
+    }
+}
+
+reasons! {
+    /// Why a named PAC script could not be fetched.
+    PacFetchFailure {
+        Deadline => "the fetch deadline expired",
+        Location => "script location",
+        FileUnreadable => "the script file cannot be read",
+        TooLong => "the script is too long",
+        Redirect => "the script redirect could not be followed",
+        Failed => "the script cannot be fetched",
+        Refused => "the script server refused",
+    }
+}
+
+/// Why the system PAC engine failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum NativePacFailure {
+    /// WinHTTP reported this error code.
+    WinHttp(u32),
+    WinHttpStart,
+    /// The wait for WinHTTP's callback ran out of time.
+    WinHttpWait,
+    WinHttpCallbackLost,
+    NoSystemSettings,
+    NoCfNetworkAnswer,
+    ScriptLocation,
+    CfNetworkPanicked,
+}
+impl fmt::Display for NativePacFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WinHttp(code) => write!(f, "WinHTTP could not run the script (code {code})"),
+            Self::WinHttpStart => f.write_str("WinHTTP did not start"),
+            Self::WinHttpWait => f.write_str("WinHTTP evaluation timed out"),
+            Self::WinHttpCallbackLost => f.write_str("WinHTTP evaluation callback disconnected"),
+            Self::NoSystemSettings => f.write_str("no system proxy settings"),
+            Self::NoCfNetworkAnswer => f.write_str("no answer from CFNetwork"),
+            Self::ScriptLocation => f.write_str("script location"),
+            Self::CfNetworkPanicked => f.write_str("CFNetwork evaluation thread panicked"),
+        }
+    }
+}
 
 /// Why a system proxy helper did not provide settings.
 #[derive(Debug)]
@@ -218,11 +444,14 @@ impl fmt::Display for Error {
             }
             Self::Socks(code) => write!(f, "the SOCKS proxy refused the tunnel with code {code}"),
             Self::Protocol(what) => write!(f, "proxy protocol error: {what}"),
+            Self::Misuse(what) => write!(f, "proxy handshake misuse: {what}"),
+            Self::Internal(what) => write!(f, "proxy handshake bug: {what}"),
             Self::Closed => f.write_str("the proxy closed the connection during setup"),
             Self::PacLookup { discovery, cause } => {
                 write!(f, "proxy auto-configuration ({discovery:?}): {cause}")
             }
-            Self::Pac(what) => write!(f, "proxy auto-configuration failed: {what}"),
+            Self::Script(what) => write!(f, "proxy auto-configuration failed: {what}"),
+            Self::NativePac(what) => write!(f, "proxy auto-configuration failed: {what}"),
             Self::MissingEngine => {
                 f.write_str("the settings name a PAC script and the pac feature is off")
             }
@@ -245,7 +474,25 @@ impl std::error::Error for Error {
             | Self::Io(e)
             | Self::OriginTls(e)
             | Self::ProxyTls { source: e, .. } => Some(e),
-            _ => None,
+            Self::SettingsProgram { .. }
+            | Self::Invalid(_)
+            | Self::Unsupported(_)
+            | Self::InvalidEnvironment(_)
+            | Self::InvalidSystemSettings(_)
+            | Self::WinHttpSettings(_)
+            | Self::Timeout
+            | Self::AuthenticationRequired
+            | Self::AuthenticationRejected
+            | Self::LoginCapacity
+            | Self::Refused { .. }
+            | Self::Socks(_)
+            | Self::Protocol(_)
+            | Self::Misuse(_)
+            | Self::Internal(_)
+            | Self::Closed
+            | Self::Script(_)
+            | Self::NativePac(_)
+            | Self::MissingEngine => None,
         }
     }
 }
@@ -255,11 +502,29 @@ impl From<Error> for io::Error {
             Error::OriginDial(e) | Error::ProxyDial(e) | Error::Io(e) => e.kind(),
             Error::Timeout => io::ErrorKind::TimedOut,
             Error::Closed => io::ErrorKind::UnexpectedEof,
-            Error::Invalid(_) | Error::InvalidEnvironment(_) | Error::InvalidSystemSettings(_) => {
-                io::ErrorKind::InvalidInput
-            }
+            Error::Invalid(_)
+            | Error::InvalidEnvironment(_)
+            | Error::InvalidSystemSettings(_)
+            | Error::Misuse(_) => io::ErrorKind::InvalidInput,
+            Error::Unsupported(_) | Error::MissingEngine => io::ErrorKind::Unsupported,
             Error::Protocol(_) => io::ErrorKind::InvalidData,
-            _ => io::ErrorKind::Other,
+            Error::AuthenticationRequired | Error::AuthenticationRejected => {
+                io::ErrorKind::PermissionDenied
+            }
+            Error::Refused { .. } | Error::Socks(_) => io::ErrorKind::ConnectionRefused,
+            Error::LoginCapacity => io::ErrorKind::QuotaExceeded,
+            // The detail is in the wrapped error; io has no kind for these.
+            Error::SettingsProgram { .. }
+            | Error::KdeSettings(_)
+            | Error::SystemRead(_)
+            | Error::WinHttpSettings(_)
+            | Error::ProxyTls { .. }
+            | Error::OriginTls(_)
+            | Error::Entropy(_)
+            | Error::Internal(_)
+            | Error::Script(_)
+            | Error::NativePac(_)
+            | Error::PacLookup { .. } => io::ErrorKind::Other,
         };
         io::Error::new(kind, e)
     }

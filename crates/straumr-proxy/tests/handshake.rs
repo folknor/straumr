@@ -570,16 +570,16 @@ fn proxy_limits_validate_at_construction() {
     for head in [0, 15, (16 << 20) + 1] {
         assert!(matches!(
             Limits::new(head, 32, 1),
-            Err(Error::Invalid("proxy head limit"))
+            Err(Error::Invalid(straumr_proxy::InvalidInput::HeadLimit))
         ));
     }
     assert!(matches!(
         Limits::new(16, 0, 1),
-        Err(Error::Invalid("proxy total limit"))
+        Err(Error::Invalid(straumr_proxy::InvalidInput::TotalLimit))
     ));
     assert!(matches!(
         Limits::new(16, 32, 0),
-        Err(Error::Invalid("proxy login limit"))
+        Err(Error::Invalid(straumr_proxy::InvalidInput::LoginLimit))
     ));
     let limits = Limits::new(16 << 20, 32, 1).unwrap();
     assert_eq!(limits.head_bytes(), 16 << 20);

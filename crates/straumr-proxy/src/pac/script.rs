@@ -92,7 +92,7 @@ impl PacScript {
 
     fn load_inline(text: &str, timeout: Duration, runtime: Runtime) -> Result<Self> {
         if text.len() > limits::SCRIPT_BYTES {
-            return Err(Error::Pac("the script is too long"));
+            return Err(Error::Script(crate::ScriptFailure::TooLong));
         }
         let budget = Budget::new(Arc::clone(&runtime.clock), timeout);
         Self::load(text, timeout, &budget, runtime)
@@ -127,11 +127,11 @@ impl PacScript {
         // sending and receiving so a timeout quarantines that exact context.
         let mut worker = crate::util::lock(&self.worker);
         if budget.remaining().is_zero() {
-            return Err(Error::Pac("the script takes too long"));
+            return Err(Error::Script(crate::ScriptFailure::BudgetSpent));
         }
         if let Worker::Stuck(until) = *worker {
             if self.runtime.clock.now() < until {
-                return Err(Error::Pac("the script takes too long"));
+                return Err(Error::Script(crate::ScriptFailure::Quarantined));
             }
             *worker = Worker::Running(start(
                 std::sync::Arc::<_>::clone(&self.text),
@@ -140,7 +140,7 @@ impl PacScript {
             )?);
         }
         let Worker::Running(tx) = &*worker else {
-            return Err(Error::Pac("the script stopped"));
+            return Err(Error::Script(crate::ScriptFailure::Stopped));
         };
         let (reply, rx) = mpsc::channel();
         let wait_budget = budget.clone();
@@ -164,7 +164,7 @@ impl PacScript {
                 );
                 drop(worker);
                 straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPacWorkerQuarantined);
-                Err(Error::Pac("the script takes too long"))
+                Err(Error::Script(crate::ScriptFailure::NoAnswer))
             }
         }
     }
@@ -172,11 +172,11 @@ impl PacScript {
 
 fn start(text: Arc<str>, budget: &Budget, runtime: Runtime) -> Result<Sender<Question>> {
     if budget.remaining().is_zero() {
-        return Err(Error::Pac("the script takes too long to load"));
+        return Err(Error::Script(crate::ScriptFailure::LoadTimeout));
     }
     let slot = SCRIPT_WORKERS
         .try_acquire()
-        .ok_or(Error::Pac("script worker capacity exhausted"))?;
+        .ok_or(Error::Script(crate::ScriptFailure::WorkerCapacity))?;
     let (tx, rx) = mpsc::channel();
     let (ready_tx, ready) = mpsc::channel();
     let worker_budget = budget.clone();
@@ -191,7 +191,7 @@ fn start(text: Arc<str>, budget: &Budget, runtime: Runtime) -> Result<Sender<Que
         .map_err(Error::Io)?;
     ready
         .recv_timeout(budget.remaining())
-        .map_err(|_| Error::Pac("the script takes too long to load"))??;
+        .map_err(|_| Error::Script(crate::ScriptFailure::LoadTimeout))??;
     Ok(tx)
 }
 fn work(text: &str, budget: Budget, ready: &Sender<Result<()>>, questions: &Receiver<Question>) {
@@ -200,7 +200,7 @@ fn work(text: &str, budget: Budget, ready: &Sender<Result<()>>, questions: &Rece
     let mut context = match load(text) {
         Ok(context) => context,
         Err(_) => {
-            drop(ready.send(Err(Error::Pac("the script does not load"))));
+            drop(ready.send(Err(Error::Script(crate::ScriptFailure::DoesNotLoad))));
             return;
         }
     };
@@ -209,8 +209,8 @@ fn work(text: &str, budget: Budget, ready: &Sender<Result<()>>, questions: &Rece
         arm(q.budget);
         // What a script throws can quote the URL, so it is not passed on.
         let answer = ask(&mut context, &q.url, &q.host)
-            .map_err(|_| Error::Pac("the script failed"))
-            .and_then(|a| a.ok_or(Error::Pac("the script did not answer with text")));
+            .map_err(|_| Error::Script(crate::ScriptFailure::Threw))
+            .and_then(|a| a.ok_or(Error::Script(crate::ScriptFailure::NotText)));
         drop(q.reply.send(answer));
     }
 }
@@ -570,7 +570,9 @@ impl Cache {
 
     pub fn evaluate(&self, source: &Source, target: &Target, budget: Budget) -> Result<Pac> {
         if matches!(source, Source::Text(text) if text.len() > limits::SCRIPT_BYTES) {
-            return Err(source.failure(crate::PacFailureCause::Evaluate("the script is too long")));
+            return Err(source.failure(crate::PacFailureCause::Evaluate(
+                crate::ScriptFailure::TooLong,
+            )));
         }
         let entry = {
             let mut cache = crate::util::lock(&self.entries);
@@ -596,7 +598,7 @@ impl Cache {
                         .map(|(_, key)| key.clone())
                         .ok_or_else(|| {
                             source.failure(crate::PacFailureCause::Evaluate(
-                                "script cache capacity exhausted",
+                                crate::ScriptFailure::CacheCapacity,
                             ))
                         })?;
                     cache.remove(&oldest);
@@ -616,9 +618,7 @@ impl Cache {
                 .and_then(|answer| parse_pac_result(&answer))
                 .map(Pac::Routes)
                 .map_err(|error| match error {
-                    Error::Pac(message) => {
-                        source.failure(crate::PacFailureCause::Evaluate(message))
-                    }
+                    Error::Script(why) => source.failure(crate::PacFailureCause::Evaluate(why)),
                     other => other,
                 }),
             #[cfg(any(test, not(any(windows, target_os = "macos", straumr_check_macos))))]
@@ -631,8 +631,10 @@ fn load_source(source: &Source, budget: &Budget, runtime: &Runtime) -> Loaded {
     let loaded =
         |text: &str| match PacScript::load(text, budget.remaining(), budget, runtime.clone()) {
             Ok(script) => Loaded::Script(Arc::new(script)),
-            Err(Error::Pac(why)) => Loaded::Failed(crate::PacFailureCause::Evaluate(why)),
-            Err(_) => Loaded::Failed(crate::PacFailureCause::Evaluate("the script does not load")),
+            Err(Error::Script(why)) => Loaded::Failed(crate::PacFailureCause::Evaluate(why)),
+            Err(_) => Loaded::Failed(crate::PacFailureCause::Evaluate(
+                crate::ScriptFailure::DoesNotLoad,
+            )),
         };
     match source {
         Source::Text(text) => loaded(text),
@@ -672,7 +674,7 @@ fn decode(bytes: Vec<u8>) -> String {
 #[cfg(any(test, not(any(windows, target_os = "macos", straumr_check_macos))))]
 enum FetchFailure {
     Unreachable,
-    Failed(&'static str),
+    Failed(crate::PacFetchFailure),
 }
 
 /// Fetch directly, without proxy credentials.
@@ -685,21 +687,23 @@ fn fetch(location: &str, budget: &Budget) -> std::result::Result<Vec<u8>, FetchF
     use straumr_http::{BlockingClient, Config, Redirect, Request};
     let timeout = budget.remaining();
     if timeout.is_zero() {
-        return Err(Failed("the fetch deadline expired"));
+        return Err(Failed(crate::PacFetchFailure::Deadline));
     }
-    let url = url::Url::parse(location).map_err(|_| Failed("script location"))?;
+    let url = url::Url::parse(location).map_err(|_| Failed(crate::PacFetchFailure::Location))?;
     if url.scheme() == "file" {
         use std::io::Read;
-        let path = url.to_file_path().map_err(|()| Failed("script location"))?;
+        let path = url
+            .to_file_path()
+            .map_err(|()| Failed(crate::PacFetchFailure::Location))?;
         // A file PAC uses blocking filesystem IO, which has no cancellation hook.
-        let file =
-            std::fs::File::open(path).map_err(|_| Failed("the script file cannot be read"))?;
+        let file = std::fs::File::open(path)
+            .map_err(|_| Failed(crate::PacFetchFailure::FileUnreadable))?;
         let mut bytes = Vec::new();
         file.take(limits::SCRIPT_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| Failed("the script file cannot be read"))?;
+            .map_err(|_| Failed(crate::PacFetchFailure::FileUnreadable))?;
         if bytes.len() > limits::SCRIPT_BYTES {
-            return Err(Failed("the script is too long"));
+            return Err(Failed(crate::PacFetchFailure::TooLong));
         }
         return Ok(bytes);
     }
@@ -717,15 +721,13 @@ fn fetch(location: &str, budget: &Budget) -> std::result::Result<Vec<u8>, FetchF
         idle_pool: None,
         ..Config::default()
     });
-    let request = Request::get(location).map_err(|_| Failed("script location"))?;
+    let request = Request::get(location).map_err(|_| Failed(crate::PacFetchFailure::Location))?;
     let response = match client.send(request) {
         Ok(response) => response,
         Err(error) => {
             let source = error.source();
             return Err(match error.kind() {
-                ErrorKind::RedirectAfterDispatch => {
-                    Failed("the script redirect could not be followed")
-                }
+                ErrorKind::RedirectAfterDispatch => Failed(crate::PacFetchFailure::Redirect),
                 ErrorKind::Truncated => Unreachable,
                 ErrorKind::Transport
                     if source
@@ -751,16 +753,16 @@ fn fetch(location: &str, budget: &Budget) -> std::result::Result<Vec<u8>, FetchF
                 {
                     Unreachable
                 }
-                _ => Failed("the script cannot be fetched"),
+                _ => Failed(crate::PacFetchFailure::Failed),
             });
         }
     };
     if response.status != straumr_http::StatusCode::OK {
-        return Err(Failed("the script server refused"));
+        return Err(Failed(crate::PacFetchFailure::Refused));
     }
     response
         .bytes()
-        .map_err(|_| Failed("the script cannot be fetched"))
+        .map_err(|_| Failed(crate::PacFetchFailure::Failed))
 }
 
 #[cfg(test)]
@@ -788,7 +790,7 @@ mod tests {
                     Budget::new(Arc::clone(&cache.runtime.clock), timeout)
                 ),
                 Err(Error::PacLookup {
-                    cause: crate::PacFailureCause::Fetch("script location"),
+                    cause: crate::PacFailureCause::Fetch(crate::PacFetchFailure::Location),
                     ..
                 })
             ));
@@ -802,7 +804,7 @@ mod tests {
                 Budget::new(Arc::clone(&cache.runtime.clock), timeout)
             ),
             Err(Error::PacLookup {
-                cause: crate::PacFailureCause::Evaluate("the script does not load"),
+                cause: crate::PacFailureCause::Evaluate(crate::ScriptFailure::DoesNotLoad),
                 ..
             })
         ));
@@ -915,7 +917,9 @@ mod tests {
                 &Budget::new(Arc::clone(&runtime.clock), timeout),
                 &runtime
             ),
-            Loaded::Failed(crate::PacFailureCause::Fetch("the script is too long"))
+            Loaded::Failed(crate::PacFailureCause::Fetch(
+                crate::PacFetchFailure::TooLong
+            ))
         ));
     }
 

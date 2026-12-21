@@ -51,8 +51,10 @@ impl Limits {
     /// The head budget must be between 16 bytes and 16 MiB, inclusive.
     /// The total and request budgets must both be nonzero.
     pub fn new(head_bytes: usize, total_bytes: usize, login_requests: usize) -> Result<Self> {
-        let total = NonZeroUsize::new(total_bytes).ok_or(Error::Invalid("proxy total limit"))?;
-        let legs = NonZeroUsize::new(login_requests).ok_or(Error::Invalid("proxy login limit"))?;
+        let total = NonZeroUsize::new(total_bytes)
+            .ok_or(Error::Invalid(crate::InvalidInput::TotalLimit))?;
+        let legs = NonZeroUsize::new(login_requests)
+            .ok_or(Error::Invalid(crate::InvalidInput::LoginLimit))?;
         // The wire-byte cap already bounds how many fields fit in a head.
         // Keep the independent field-count ceiling.
         let response = HttpLimits::new()
@@ -60,7 +62,7 @@ impl Limits {
             .and_then(|limits| limits.try_with_max_header_bytes(head_bytes))
             .and_then(|limits| limits.try_with_max_field_line(head_bytes))
             .and_then(|limits| limits.try_with_max_headers(65_536))
-            .map_err(|_| Error::Invalid("proxy head limit"))?
+            .map_err(|_| Error::Invalid(crate::InvalidInput::HeadLimit))?
             .with_max_body(total.get() as u64);
         Ok(Self {
             response,
@@ -191,7 +193,7 @@ impl Handshake {
             }
             Scheme::Socks5 | Scheme::Socks5h => {
                 if proxy.scheme == Scheme::Socks5 && ip(&this.host).is_none() {
-                    return Err(Error::Invalid("unresolved target for a socks5 proxy"));
+                    return Err(Error::Invalid(crate::InvalidInput::UnresolvedSocks5Target));
                 }
                 this.out = match proxy.credentials {
                     Some(_) => vec![5, 2, 0, 2],
@@ -279,10 +281,10 @@ impl Handshake {
     fn accept(&mut self, bytes: &[u8]) -> Result<()> {
         let max = match self.step() {
             Step::Receive(max) => max,
-            _ => return Err(Error::Protocol("bytes before a request")),
+            _ => return Err(Error::Misuse(crate::Misuse::BytesBeforeRequest)),
         };
         if self.state == State::Failed || bytes.is_empty() || bytes.len() > max {
-            return Err(Error::Protocol("handshake driven out of order"));
+            return Err(Error::Misuse(crate::Misuse::OutOfOrder));
         }
         self.left -= bytes.len();
         match self.state {
@@ -293,7 +295,9 @@ impl Handshake {
                         || b != b'\n' && self.buf.last() == Some(&b'\r')
                         || b == 0
                     {
-                        return Err(Error::Protocol("malformed response head"));
+                        return Err(Error::Protocol(crate::ProxyViolation::Http(
+                            crate::HttpViolation::MalformedHead,
+                        )));
                     }
                     self.buf.push(b);
                 }
@@ -301,7 +305,9 @@ impl Handshake {
                     let head = std::mem::take(&mut self.buf);
                     self.head(&head)?;
                 } else if self.buf.len() >= self.limits.head_bytes() {
-                    return Err(Error::Protocol("response head too long"));
+                    return Err(Error::Protocol(crate::ProxyViolation::Http(
+                        crate::HttpViolation::HeadTooLong,
+                    )));
                 }
             }
             State::Chunked => {
@@ -309,20 +315,23 @@ impl Handshake {
                 let chunks = self
                     .chunks
                     .as_mut()
-                    .ok_or(Error::Protocol("missing chunk decoder"))?;
-                let consumed = match chunks
-                    .decode(&self.buf, false)
-                    .map_err(|_| Error::Protocol("malformed chunked reply"))?
-                {
+                    .ok_or(Error::Internal(crate::Invariant::MissingChunkDecoder))?;
+                let consumed = match chunks.decode(&self.buf, false).map_err(|_| {
+                    Error::Protocol(crate::ProxyViolation::Http(
+                        crate::HttpViolation::MalformedChunked,
+                    ))
+                })? {
                     ChunkStep::NeedMore { consumed } | ChunkStep::Done { consumed } => consumed,
                     ChunkStep::Data { skip, len } => skip + len,
                     ChunkStep::Trailers { skip, len } => {
-                        chunks
-                            .decode(b"", false)
-                            .map_err(|_| Error::Protocol("malformed chunk trailers"))?;
+                        chunks.decode(b"", false).map_err(|_| {
+                            Error::Protocol(crate::ProxyViolation::Http(
+                                crate::HttpViolation::MalformedTrailers,
+                            ))
+                        })?;
                         skip + len
                     }
-                    _ => return Err(Error::Protocol("unknown chunk event")),
+                    _ => return Err(Error::Internal(crate::Invariant::UnknownChunkEvent)),
                 };
                 self.buf.drain(..consumed);
                 if chunks.is_done() {
@@ -336,7 +345,7 @@ impl Handshake {
             }
         }
         if self.left == 0 && matches!(self.step(), Step::Receive(_)) {
-            return Err(Error::Protocol("reply too long"));
+            return Err(Error::Protocol(crate::ProxyViolation::ReplyTooLong));
         }
         Ok(())
     }
@@ -368,16 +377,25 @@ impl Handshake {
     fn head(&mut self, head: &[u8]) -> Result<()> {
         let mut slots = vec![FieldSpan::default(); head.iter().filter(|&&b| b == b'\n').count()];
         let Parsed::Complete { head, .. } =
-            parse_response_head(head, &self.limits.response, Method::Connect, &mut slots)
-                .map_err(|_| Error::Protocol("malformed proxy response"))?
+            parse_response_head(head, &self.limits.response, Method::Connect, &mut slots).map_err(
+                |_| {
+                    Error::Protocol(crate::ProxyViolation::Http(
+                        crate::HttpViolation::MalformedResponse,
+                    ))
+                },
+            )?
         else {
-            return Err(Error::Protocol("incomplete proxy response"));
+            return Err(Error::Protocol(crate::ProxyViolation::Http(
+                crate::HttpViolation::IncompleteResponse,
+            )));
         };
         let response = head.view();
         let fields = Fields(response);
         let status = response.status();
         match status {
-            101 => Err(Error::Protocol("upgrade that was not asked for")),
+            101 => Err(Error::Protocol(crate::ProxyViolation::Http(
+                crate::HttpViolation::UnaskedUpgrade,
+            ))),
             // Interim. The total bounds how many there can be.
             100..=199 => Ok(()),
             200..=299 => {
@@ -400,7 +418,9 @@ impl Handshake {
 
     fn challenged(&mut self, fields: &Fields<'_>) -> Result<()> {
         if self.legs >= self.limits.login_requests() {
-            return Err(Error::Protocol("login took too many requests"));
+            return Err(Error::Protocol(crate::ProxyViolation::Http(
+                crate::HttpViolation::TooManyLoginRequests,
+            )));
         }
         self.legs += 1;
         let first = self.exchange.is_none();
@@ -443,7 +463,11 @@ impl Handshake {
         match framing {
             Some(next) => self.body(next),
             // A connection-bound login cannot move to another connection.
-            None if !first => return Err(Error::Protocol("connection closed during the login")),
+            None if !first => {
+                return Err(Error::Protocol(crate::ProxyViolation::Http(
+                    crate::HttpViolation::ClosedDuringLogin,
+                )));
+            }
             None => {
                 self.body(State::Body(0));
                 self.state = State::Reconnect;
@@ -544,8 +568,12 @@ impl Handshake {
                 out.extend_from_slice(&[0, 0, 0, 1]);
                 Some(name)
             }
-            (None, _) => return Err(Error::Invalid("unresolved target for a socks4 proxy")),
-            _ => return Err(Error::Unsupported("an IPv6 target through SOCKS 4")),
+            (None, _) => return Err(Error::Invalid(crate::InvalidInput::UnresolvedSocks4Target)),
+            _ => {
+                return Err(Error::Unsupported(
+                    crate::UnsupportedFeature::Ipv6ThroughSocks4,
+                ));
+            }
         };
         // Proxy::with_credentials refused a NUL in the user and a password.
         if let Some(c) = &self.proxy.credentials {
@@ -600,7 +628,9 @@ impl Handshake {
             _ => self.buf[0],
         };
         if self.buf[0] != version {
-            return Err(Error::Protocol("not a SOCKS reply"));
+            return Err(Error::Protocol(crate::ProxyViolation::Socks(
+                crate::SocksViolation::NotAReply,
+            )));
         }
         let Some(&code) = self.buf.get(1) else {
             return Ok(());
@@ -625,7 +655,11 @@ impl Handshake {
                     self.state = State::Login;
                 }
                 (0xff, _) => return Err(Error::AuthenticationRequired),
-                _ => return Err(Error::Protocol("a SOCKS login that was not offered")),
+                _ => {
+                    return Err(Error::Protocol(crate::ProxyViolation::Socks(
+                        crate::SocksViolation::UnofferedLogin,
+                    )));
+                }
             },
             State::Login => {
                 if code != 0 {
@@ -639,7 +673,9 @@ impl Handshake {
                     return Err(Error::Socks(code));
                 }
                 if self.buf.len() >= 4 && !matches!(self.buf[3], 1 | 3 | 4) {
-                    return Err(Error::Protocol("SOCKS address type"));
+                    return Err(Error::Protocol(crate::ProxyViolation::Socks(
+                        crate::SocksViolation::AddressType,
+                    )));
                 }
                 if self.buf.len() < 5 || self.buf.len() < self.socks5_len() {
                     return Ok(());
@@ -674,9 +710,11 @@ impl fmt::Debug for Handshake {
 fn challenge(fields: &Fields<'_>, scheme: LoginScheme) -> Option<Option<Result<Vec<u8>>>> {
     let rest = fields.offers(scheme.name())?;
     Some((!rest.is_empty()).then(|| {
-        STANDARD
-            .decode(rest)
-            .map_err(|_| Error::Protocol("login token"))
+        STANDARD.decode(rest).map_err(|_| {
+            Error::Protocol(crate::ProxyViolation::Http(
+                crate::HttpViolation::LoginToken,
+            ))
+        })
     }))
 }
 
@@ -789,10 +827,14 @@ pub(crate) fn poll_drive(
                     Ok(0) => return Poll::Ready(Err(handshake.eof())),
                     Ok(n) => {
                         let result = handshake.received(&buf[..n]);
-                        // Only a whole reply says anything about the password.
+                        // Only a whole reply says anything about the password:
+                        // a broken reply, a misdriven handshake or a bug does not.
                         received(match &result {
                             Ok(()) => !matches!(handshake.step(), Step::Receive(_)),
-                            Err(e) => !matches!(e, Error::Protocol(_)),
+                            Err(e) => !matches!(
+                                e,
+                                Error::Protocol(_) | Error::Misuse(_) | Error::Internal(_)
+                            ),
                         });
                         result?;
                     }

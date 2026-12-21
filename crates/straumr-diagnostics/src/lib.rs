@@ -230,13 +230,25 @@ pub enum ProxyRouteFailure {
     Io(std::io::ErrorKind),
     Timeout,
     OriginTls,
-    ProxyTls { certificate: bool },
+    ProxyTls {
+        certificate: bool,
+    },
     Authentication,
     HttpRefusal(u16),
     SocksRefusal(u8),
     Closed,
     Protocol,
-    Other,
+    /// A target, a setting or a credential that cannot be used.
+    Invalid,
+    Unsupported,
+    LoginCapacity,
+    Entropy,
+    /// A handshake driven against its contract, or one of its invariants
+    /// broken.
+    Misuse,
+    /// Settings, PAC and lookup failures. Route attempts do not produce them
+    /// today; they come before the routes.
+    Lookup,
 }
 
 /// Why a peer certificate could not be used as a path candidate.

@@ -27,7 +27,9 @@ pub use crate::auth::{Exchange, LoginPolicy, LoginProvider, LoginScheme};
 pub use crate::bypass::{Bypass, Dialect};
 pub use crate::connector::{BlockingTunnel, ProxyConnector, Tunnel};
 pub use crate::error::{
-    Error, PacDiscovery, PacFailureCause, ProxyVariable, Result, SettingsProgramFailure,
+    Error, HttpViolation, InvalidInput, Invariant, Misuse, NativePacFailure, NtlmViolation,
+    PacDiscovery, PacFailureCause, PacFetchFailure, ProxyVariable, ProxyViolation, Result,
+    ScriptFailure, SettingsProgramFailure, SocksViolation, UnsupportedFeature,
 };
 pub use crate::handshake::{Handshake, Limits, Progress, Step, drive};
 #[cfg(feature = "http-connector")]

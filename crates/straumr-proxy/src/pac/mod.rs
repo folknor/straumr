@@ -41,7 +41,7 @@ pub fn parse_pac_result(text: &str) -> Result<Vec<Route>> {
 }
 /// None stands for an entry that cannot be used.
 pub(crate) fn collect(entries: impl IntoIterator<Item = Option<Route>>) -> Result<Vec<Route>> {
-    const UNUSABLE: Error = Error::Pac("no usable proxy in the answer");
+    const UNUSABLE: Error = Error::Script(crate::ScriptFailure::UnusableAnswer);
     let mut skipped = false;
     let mut routes = Vec::new();
     for entry in entries {
@@ -98,7 +98,9 @@ impl Source {
     #[cfg(any(windows, target_os = "macos", straumr_check_macos))]
     fn native_error(&self, error: Error) -> Error {
         match error {
-            Error::Pac(message) => self.failure(crate::PacFailureCause::Native(message)),
+            Error::NativePac(why) => self.failure(crate::PacFailureCause::Native(why)),
+            // The native engine ran the script; its answer was unusable.
+            Error::Script(why) => self.failure(crate::PacFailureCause::Evaluate(why)),
             other => other,
         }
     }
@@ -146,7 +148,7 @@ impl Engine {
             return self
                 .session
                 .as_ref()
-                .ok_or(Error::Pac("WinHTTP did not start"))
+                .ok_or(Error::NativePac(crate::NativePacFailure::WinHttpStart))
                 .and_then(|session| session.evaluate(url, target, self.auto_logon, budget))
                 .map_err(|error| source.native_error(error));
         }
@@ -208,7 +210,13 @@ mod tests {
             "PROXY a/b",
             "PROXY a:bad; DIRECT",
         ] {
-            assert!(matches!(parse_pac_result(bad), Err(Error::Pac(_))), "{bad}");
+            assert!(
+                matches!(
+                    parse_pac_result(bad),
+                    Err(Error::Script(crate::ScriptFailure::UnusableAnswer))
+                ),
+                "{bad}"
+            );
         }
     }
     proptest::proptest! {
