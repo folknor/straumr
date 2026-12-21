@@ -52,7 +52,7 @@ fn client_discards_ephemeral_keys_after_server_hello() {
         NamedGroup::X25519,
         NamedGroup::SECP384R1
     ];
-    let mut client = ClientConnection::new(cfg, "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     assert!(client.holds_ephemeral_keys());
     server.read_tls(&client.write_tls());
@@ -140,7 +140,7 @@ fn tls12_application_data_both_directions() {
     let srng = HmacDrbg::<Sha256>::new(b"loopback12-app-s", b"nonce", &[]);
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -201,7 +201,7 @@ fn tls12_client_polices_the_server_key_exchange_scheme() {
         let mut crng = HmacDrbg::<Sha256>::new(b"ske-scheme-c", b"nonce", &[]);
         let srng = HmacDrbg::<Sha256>::new(b"ske-scheme-s", b"nonce", &[]);
         let mut client =
-            ClientConnection12::new(client_config12(roots), "loopback.example", &mut crng).unwrap();
+            ClientConnection12::new(client_config12(roots), loopback(), &mut crng).unwrap();
         let mut server = ServerConnection12::new(server_config, srng);
         let mut patched = false;
         let r = pump12_with(&mut client, &mut server, |from_server, flight| {
@@ -272,8 +272,7 @@ fn tls12_client_presents_no_certificate_the_request_does_not_admit() {
             .configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc)));
         let mut crng = HmacDrbg::<Sha256>::new(b"unsuitable-c", b"nonce", &[]);
         let srng = HmacDrbg::<Sha256>::new(b"unsuitable-s", b"nonce", &[]);
-        let mut client =
-            ClientConnection12::new(client_cfg, "loopback.example", &mut crng).unwrap();
+        let mut client = ClientConnection12::new(client_cfg, loopback(), &mut crng).unwrap();
         let mut server = ServerConnection12::new(server_config, srng);
         let r = pump12_with(&mut client, &mut server, |_, _| {});
         if required {
@@ -303,7 +302,7 @@ fn finished_mismatch_is_decrypt_error() {
     let srng = HmacDrbg::<Sha256>::new(b"fin-mismatch-s", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -352,7 +351,7 @@ fn tls12_client_refuses_a_second_certificate_request() {
     let mut crng = HmacDrbg::<Sha256>::new(b"cr12-dup-c", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"cr12-dup-s", b"nonce", &[]);
     let mut client =
-        ClientConnection12::new(client_config12(roots), "loopback.example", &mut crng).unwrap();
+        ClientConnection12::new(client_config12(roots), loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
 
     // Server flight: SH, Certificate, ServerKeyExchange, ServerHelloDone,

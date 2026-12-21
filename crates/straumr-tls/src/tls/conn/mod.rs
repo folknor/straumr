@@ -140,4 +140,16 @@ pub(crate) fn choose_suite<T: Copy>(
 }
 
 #[cfg(test)]
+fn host(name: &str) -> Option<crate::tls::ReferenceName> {
+    let parsed = crate::tls::ReferenceName::parse(name);
+    assert!(parsed.is_some(), "invalid fixture name {name:?}");
+    parsed
+}
+
+#[cfg(test)]
+fn loopback() -> Option<crate::tls::ReferenceName> {
+    host("loopback.example")
+}
+
+#[cfg(test)]
 mod tests;

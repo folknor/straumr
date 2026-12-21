@@ -11,6 +11,7 @@ use super::{
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::{AlertDescription, CertificateVerifier, PeerCertificates};
 use crate::x509::{Certificate, OcspCertStatus, OcspCheckOptions, OcspResponse, Time};
+use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::{
     ffi::c_void,
@@ -80,7 +81,7 @@ impl CertificateVerifier for Verifier {
 /// at `time`.
 pub(super) fn check(
     chain: &[Vec<u8>],
-    name: &str,
+    name: &crate::tls::ReferenceName,
     staple: Option<&[u8]>,
     time: Option<&crate::x509::Time>,
     extras: &[Extra],
@@ -91,7 +92,7 @@ pub(super) fn check(
         dwLowDateTime: low,
         dwHighDateTime: high,
     };
-    let mut name = decide::wide(name)?;
+    let mut name = decide::wide(&name.to_string())?;
     let store = Store::new()?;
     let leaf = store
         .add(&chain[0])?

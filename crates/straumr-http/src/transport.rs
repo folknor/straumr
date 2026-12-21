@@ -276,10 +276,9 @@ impl Connector for Unix {
                     Box::new(s.compat())
                 }
             };
-            target
-                .origin(io, &tls)
-                .await
-                .map_err(|e| Error::with_connect_source(ErrorKind::OriginTls, ConnectStage::Tls, e))
+            target.origin(io, &tls).await.map_err(|e| {
+                Error::with_connect_source(ErrorKind::origin_tls(&e), ConnectStage::Tls, e)
+            })
         })
     }
 }
@@ -348,15 +347,16 @@ impl Target {
         stage: ConnectStage,
         work: impl Future<Output = io::Result<T>>,
     ) -> Result<T> {
-        let kind = match stage {
-            ConnectStage::Tls => ErrorKind::OriginTls,
-            _ => ErrorKind::Connect,
-        };
         Deadline::new(self.deadline, clock, self.driver)
             .race(
                 async {
-                    work.await
-                        .map_err(|e| Error::with_connect_source(kind, stage, e))
+                    work.await.map_err(|e| {
+                        let kind = match stage {
+                            ConnectStage::Tls => ErrorKind::origin_tls(&e),
+                            _ => ErrorKind::Connect,
+                        };
+                        Error::with_connect_source(kind, stage, e)
+                    })
                 },
                 Error::timeout(stage),
             )
@@ -461,6 +461,73 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(1),
             requirement: RouteRequirement::Any,
         }
+    }
+
+    #[test]
+    fn bracketed_ipv6_origin_checks_ip_san_without_sni() {
+        use std::net::TcpListener;
+        use straumr_tls::{
+            tls::{
+                AlertDescription, Config, Connection, Error as TlsError, RootCertStore, SigningKey,
+            },
+            x509::{Certificate, Time, Validity},
+        };
+
+        // Route both URLs to one local socket so the test needs no IPv6
+        // interface and cannot authenticate the dial address by accident.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let validity = Validity::new(
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2044, 1, 1, 0, 0, 0),
+        );
+        let (cert, key) = Certificate::loopback_server(&validity, &["2001:db8::1"]).unwrap();
+        let mut roots = RootCertStore::new();
+        roots.add_der(cert.to_der().to_vec()).unwrap();
+        let server = Config::builder()
+            .os_rng()
+            .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key))
+            .build()
+            .unwrap();
+        let peer = std::thread::spawn(move || {
+            let accept = || {
+                let socket = listener.accept().unwrap().0;
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                TlsStream::new(socket, Connection::server(&server).unwrap())
+            };
+            assert_eq!(accept().unwrap().connection().peer_server_name(), None);
+            let error = accept().unwrap_err();
+            assert_eq!(
+                error.get_ref().unwrap().downcast_ref::<TlsError>(),
+                Some(&TlsError::AlertReceived(AlertDescription::BadCertificate))
+            );
+        });
+        let direct = Direct(TlsPolicy::with_roots(roots));
+        let open = |url| {
+            let mut request = target(url);
+            request.address = Some(address);
+            run(&direct, request)
+        };
+        drop(open("https://[2001:db8::1]/").unwrap());
+        let Err(error) = open("https://[2001:db8::2]/") else {
+            panic!("wrong IP accepted")
+        };
+        assert_eq!(
+            error.kind(),
+            ErrorKind::OriginCertificate(AlertDescription::BadCertificate)
+        );
+        assert_eq!(error.connect_stage(), Some(ConnectStage::Tls));
+        let source = std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<io::Error>()
+            .unwrap();
+        assert_eq!(
+            source.get_ref().unwrap().downcast_ref::<TlsError>(),
+            Some(&TlsError::CertificateNameMismatch)
+        );
+        peer.join().unwrap();
     }
 
     #[test]

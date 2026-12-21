@@ -50,7 +50,10 @@ struct TestPlatform(bool);
 impl crate::tls::CertificateVerifier for TestPlatform {
     fn verify(&self, peer: &crate::tls::PeerCertificates<'_>) -> Result<(), AlertDescription> {
         assert!(!peer.verified && peer.peer_is_server);
-        assert_eq!(peer.server_name, Some("tls.example"));
+        assert_eq!(
+            peer.server_name,
+            crate::tls::ReferenceName::parse("tls.example").as_ref()
+        );
         if self.0 {
             Ok(())
         } else {

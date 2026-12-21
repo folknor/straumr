@@ -1,5 +1,5 @@
 //! Trust from the platform verifier or an installed root bundle.
-use crate::tls::{AlertDescription, CertificateVerifier, ConfigBuilder, Error, RootCertStore};
+use crate::tls::{CertificateVerifier, ConfigBuilder, RootCertStore};
 use crate::x509::Certificate;
 use alloc::{sync::Arc, vec::Vec};
 use std::io;
@@ -184,23 +184,6 @@ impl crate::TlsConnector {
             Backend::Platform(verifier) => Self::with_platform_verifier(Arc::clone(verifier)),
             Backend::BuiltIn { roots, .. } => Self::with_roots(roots.clone()),
         }
-    }
-}
-
-impl Error {
-    /// Why the server's certificate was refused, as the TLS alert for it. An
-    /// unknown issuer, an expired or a revoked certificate read the same whether
-    /// the built-in verifier or Windows refused:
-    /// `UnknownIssuer` and `CertificateRejected(UNKNOWN_CA)` both give
-    /// `UNKNOWN_CA`. `None` if this is not about a certificate.
-    pub fn certificate_rejection(&self) -> Option<AlertDescription> {
-        if !self.is_certificate_error() {
-            return None;
-        }
-        Some(
-            self.certificate_alert()
-                .unwrap_or(AlertDescription::BadCertificate),
-        )
     }
 }
 

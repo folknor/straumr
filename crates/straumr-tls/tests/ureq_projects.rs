@@ -121,6 +121,61 @@ fn ok_peer(listener: &TcpListener, config: &Config) {
 }
 
 #[test]
+fn ureq_bracketed_ipv6_verifies_ip_without_sni() {
+    use straumr_tls::{
+        tls::SigningKey,
+        x509::{Certificate, Time, Validity},
+    };
+    use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+
+    // Exercise URI parsing and TLS independently of host IPv6 support.
+    #[derive(Debug)]
+    struct Local(std::net::SocketAddr);
+    impl Resolver for Local {
+        fn resolve(
+            &self,
+            _: &ureq::http::Uri,
+            _: &ureq::config::Config,
+            _: NextTimeout,
+        ) -> Result<ResolvedSocketAddrs, Error> {
+            let mut addresses = self.empty();
+            addresses.push(self.0);
+            Ok(addresses)
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let local = Local(listener.local_addr().unwrap());
+    let validity = Validity::new(
+        Time::utc(2024, 1, 1, 0, 0, 0),
+        Time::utc(2044, 1, 1, 0, 0, 0),
+    );
+    let (cert, key) = Certificate::loopback_server(&validity, &["::1"]).unwrap();
+    let mut roots = RootCertStore::new();
+    roots.add_der(cert.to_der().to_vec()).unwrap();
+    let server = Config::builder()
+        .os_rng()
+        .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key))
+        .build()
+        .unwrap();
+    let task = thread::spawn(move || {
+        let mut tls = secure(accept(&listener), &server).unwrap();
+        assert_eq!(tls.connection().peer_server_name(), None);
+        assert!(head(&mut tls).starts_with("GET / HTTP/1.1\r\n"));
+        tls.write_all(OK).unwrap();
+        tls.close().unwrap();
+    });
+    let client = Agent::with_parts(
+        config().build(),
+        ().chain(TcpConnector::default())
+            .chain(TlsConnector::with_roots(roots)),
+        local,
+    );
+    assert_eq!(client.get("https://[::1]/").call().unwrap().status(), 200);
+    task.join().unwrap();
+}
+
+#[test]
 fn ureq_projects_json_and_status() {
     let payload = serde_json::json!({"alive":true});
     let sent = payload.to_string();

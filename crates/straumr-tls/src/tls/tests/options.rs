@@ -643,7 +643,7 @@ fn server_client_auth_failures_send_matching_alerts() {
 
 /// What [`Recorder`] keeps of one call: chain, server name, `verified`,
 /// `peer_is_server`.
-type Seen = (Vec<Vec<u8>>, Option<alloc::string::String>, bool, bool);
+type Seen = (Vec<Vec<u8>>, Option<crate::tls::ReferenceName>, bool, bool);
 
 /// A [`CertificateVerifier`](crate::tls::CertificateVerifier) that records
 /// what it was shown and answers with a fixed verdict.
@@ -672,11 +672,56 @@ impl crate::tls::CertificateVerifier for Recorder {
     fn verify(&self, peer: &crate::tls::PeerCertificates<'_>) -> Result<(), AlertDescription> {
         self.seen.lock().unwrap().push((
             peer.chain.as_slice().to_vec(),
-            peer.server_name.map(alloc::string::ToString::to_string),
+            peer.server_name.cloned(),
             peer.verified,
             peer.peer_is_server,
         ));
         self.verdict
+    }
+}
+
+#[test]
+fn client_name_is_required_for_verification_and_optional_otherwise() {
+    use ProtocolVersion::{TLSv1_2, TLSv1_3};
+    let (chain, key) = ecdsa_identity();
+    for (min, max) in [(TLSv1_2, TLSv1_2), (TLSv1_3, TLSv1_3), (TLSv1_2, TLSv1_3)] {
+        let base = Config::builder()
+            .os_rng()
+            .versions(min, max)
+            .build()
+            .unwrap();
+        for cfg in [
+            base.clone(),
+            base.to_builder().server_name("").build().unwrap(),
+        ] {
+            assert!(matches!(
+                Connection::client(&cfg),
+                Err(Error::MissingServerName)
+            ));
+            let verifier = Recorder::new(Ok(()));
+            let unchecked = cfg
+                .to_builder()
+                .verify_certificates(false)
+                .certificate_verifier(std::sync::Arc::<Recorder>::clone(&verifier))
+                .build()
+                .unwrap();
+            let server = server_builder(min, min, chain.clone(), key.clone())
+                .build()
+                .unwrap();
+            let mut client = Connection::client(&unchecked).unwrap();
+            let mut peer = Connection::server(&server).unwrap();
+            let out = run(&mut client, &mut peer);
+            out.client.unwrap();
+            out.server.unwrap();
+            assert_eq!(peer.peer_server_name(), None);
+            assert_eq!(verifier.seen.lock().unwrap()[0].1, None);
+        }
+        for name in ["[::1]", "010.0.0.1", "bad.example.."] {
+            assert!(matches!(
+                base.to_builder().server_name(name).build(),
+                Err(crate::tls::ConfigError::InvalidServerName)
+            ));
+        }
     }
 }
 
@@ -716,7 +761,12 @@ fn client_certificate_verifier_chooses_the_alert() {
         assert_eq!(seen.len(), 1);
         assert_eq!(
             seen[0],
-            (vec![leaf.clone()], Some(HOST.into()), false, true)
+            (
+                vec![leaf.clone()],
+                crate::tls::ReferenceName::parse(HOST),
+                false,
+                true
+            )
         );
         drop(seen);
 

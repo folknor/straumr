@@ -19,7 +19,7 @@ fn record_size_limit_bounds_handshake_records() {
         client_config(roots).configure(|opts| {
             opts.record_size_limit = Some(crate::tls::RecordSizeLimit::new(64).unwrap());
         }),
-        "loopback.example",
+        loopback(),
         &mut crng,
     )
     .unwrap();
@@ -99,7 +99,7 @@ fn record_size_limit_fragments_writes() {
         client_config(roots).configure(|opts| {
             opts.record_size_limit = Some(crate::tls::RecordSizeLimit::new(64).unwrap());
         }),
-        "loopback.example",
+        loopback(),
         &mut crng,
     )
     .unwrap();
@@ -161,7 +161,7 @@ fn server_clamps_record_size_limit_above_protocol_max() {
             cfg.test_wire_record_limit = Some(0xFFFF);
             cfg
         },
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -219,7 +219,7 @@ fn both_roles_enforce_record_limits_under_handshake_keys() {
             client_config(RootCertStore::new()).configure(|opts| {
                 opts.record_size_limit = Some(crate::tls::RecordSizeLimit::new(64).unwrap());
             }),
-            "loopback.example",
+            loopback(),
             &mut crng,
         )
         .unwrap();
@@ -331,8 +331,7 @@ fn rejects_ccs_after_handshake() {
 
     let mut crng = HmacDrbg::<Sha256>::new(b"ccs-client", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"ccs-server", b"nonce", &[]);
-    let mut client =
-        ClientConnection::new(client_config(roots), "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(client_config(roots), loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);
@@ -361,8 +360,7 @@ fn rejects_ccs_with_bad_body() {
     roots.add_der(cert_der).unwrap();
 
     let mut crng = HmacDrbg::<Sha256>::new(b"badccs-client", b"nonce", &[]);
-    let mut client =
-        ClientConnection::new(client_config(roots), "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(client_config(roots), loopback(), &mut crng).unwrap();
     let _ch1 = client.write_tls();
 
     let mut bad = Vec::new();
@@ -408,7 +406,7 @@ fn tls12_aead_records_keep_the_tight_bound() {
         let srng = HmacDrbg::<Sha256>::new(seed, b"aead-server", &[]);
         let mut client = ClientConnection12::new_with_offer(
             client_config12(roots),
-            "loopback.example",
+            loopback(),
             &mut crng,
             &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
             &[NamedGroup::X25519],
@@ -463,7 +461,7 @@ fn tls12_rejects_pre_tls12_record_version() {
     roots.add_der(der).unwrap();
     let mut crng = HmacDrbg::<Sha256>::new(b"badver-c", b"nonce", &[]);
     let mut client =
-        ClientConnection12::new(client_config12(roots), "loopback.example", &mut crng).unwrap();
+        ClientConnection12::new(client_config12(roots), loopback(), &mut crng).unwrap();
     let _ = client.write_tls(); // drain CH
     let mut rec: Vec<u8> = Vec::new();
     rec.push(ContentType::Handshake.as_u8());
@@ -490,7 +488,7 @@ fn tls12_rejects_duplicate_ccs() {
     let srng = HmacDrbg::<Sha256>::new(b"dupccs-s", b"nonce", &[]);
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -534,7 +532,7 @@ fn tls12_rejects_ccs_before_cke() {
     roots.add_der(der).unwrap();
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -740,7 +738,7 @@ fn client_rejects_handshake_bytes_trailing_finished_across_key_change() {
         let srng = HmacDrbg::<Sha256>::new(tag, b"s", &[]);
         let mut client = ClientConnection::new_with_offer(
             client_config(roots),
-            "loopback.example",
+            loopback(),
             &mut crng,
             &[CipherSuite::AES_128_GCM_SHA256],
             &[NamedGroup::X25519],
@@ -820,7 +818,7 @@ fn tls12_client_rejects_handshake_fragment_spanning_ccs() {
     let mut crng = HmacDrbg::<Sha256>::new(b"ccs-span-c", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"ccs-span-s", b"nonce", &[]);
     let mut client =
-        ClientConnection12::new(client_config12(roots), "loopback.example", &mut crng).unwrap();
+        ClientConnection12::new(client_config12(roots), loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
     server.read_tls(&client.write_tls());
     server.process_new_packets().unwrap();
@@ -897,7 +895,7 @@ fn tls12_client_drops_application_data_received_before_finished() {
     let mut crng = HmacDrbg::<Sha256>::new(b"appdata12-c", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"appdata12-s", b"nonce", &[]);
     let mut client =
-        ClientConnection12::new(client_config12(roots), "loopback.example", &mut crng).unwrap();
+        ClientConnection12::new(client_config12(roots), loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
 
     let ch = client.write_tls();
@@ -990,7 +988,7 @@ fn rsl_loopback(
     }
     let mut crng = HmacDrbg::<Sha256>::new(tag, b"client", &[]);
     let srng = HmacDrbg::<Sha256>::new(tag, b"server", &[]);
-    let mut client = ClientConnection::new(client_config, "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(client_config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     drive_pair(&mut client, &mut server);
     assert!(!client.is_handshaking() && !server.is_handshaking());
@@ -1074,7 +1072,7 @@ fn rsl_loopback_12(
     }
     let mut crng = HmacDrbg::<Sha256>::new(tag, b"client", &[]);
     let srng = HmacDrbg::<Sha256>::new(tag, b"server", &[]);
-    let mut client = ClientConnection12::new(cfg, "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection12::new(cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
     drive_pair(&mut client, &mut server);
     assert!(!client.is_handshaking() && !server.is_handshaking());

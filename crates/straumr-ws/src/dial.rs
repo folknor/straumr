@@ -15,7 +15,7 @@ use std::{
 use futures_lite::{AsyncRead, AsyncWrite, future};
 use straumr_http::{
     ClientLimits, Clock, ConnectStage, Connector, Direct, Driver, Duplex, Error as HttpError,
-    ErrorKind, Protocol, SystemClock, Target, TlsPolicy, tls,
+    ErrorKind, Protocol, SystemClock, Target, TlsPolicy,
 };
 
 use crate::{
@@ -304,11 +304,7 @@ impl From<HttpError> for DialError {
         }
         match stage {
             ConnectStage::Resolve | ConnectStage::Tcp => Self::Connect(error),
-            ConnectStage::Tls
-                if std::error::Error::source(&error)
-                    .and_then(|e| e.downcast_ref::<io::Error>())
-                    .is_some_and(tls::is_certificate_error) =>
-            {
+            ConnectStage::Tls if matches!(error.kind(), ErrorKind::OriginCertificate(_)) => {
                 Self::Certificate(error)
             }
             ConnectStage::Tls => Self::Tls(error),

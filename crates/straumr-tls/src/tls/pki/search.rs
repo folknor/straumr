@@ -621,9 +621,10 @@ mod tests {
         .verify(&chain)
         .unwrap();
         assert!(core::ptr::eq(path.leaf.der, chain[0].as_slice()));
-        path.verify_hostname("leaf.example").unwrap();
+        path.verify_hostname(&crate::tls::ReferenceName::parse("leaf.example").unwrap())
+            .unwrap();
         assert_eq!(
-            path.verify_hostname("ignored.example"),
+            path.verify_hostname(&crate::tls::ReferenceName::parse("ignored.example").unwrap()),
             Err(Error::CertificateNameMismatch)
         );
     }

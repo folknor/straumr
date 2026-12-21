@@ -19,6 +19,12 @@ decide on Windows and uses the installed root bundle elsewhere.
 `TlsPolicy::custom` supplies the complete config for a name and ALPN offer.
 Whatever built the policy, a verifier whose `CertificateVerifier::blocks` is
 true runs on the blocking pool, off the executor.
+
+A local refusal of the origin certificate gives
+`ErrorKind::OriginCertificate(alert)` on direct and tunneled connections.
+Other origin TLS failures give `ErrorKind::OriginTls`. The original cause
+remains available through the error source chain.
+
 `require_extended_master_secret(false)` lets any policy reach TLS 1.2 servers
 that predate RFC 7627; straumr-ws `Dialer::with_tls` and straumr-proxy's
 `with_proxy_tls` and `with_origin_tls` take the same policy.

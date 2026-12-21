@@ -18,6 +18,7 @@ use crate::tls::{CertType, SupportedCipherSuite};
 
 use crate::mlkem::{CIPHERTEXT_BYTES, MlKem768Ciphertext, MlKem768DecapsKey};
 use crate::rng::RngCore;
+use crate::tls::ReferenceName;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::{
     CertificateFormat, CertificateList, CipherSuite, ClientHello, ExtensionType, NamedGroup,
@@ -33,7 +34,6 @@ use crate::tls::{AlertDescription, Error, ProtocolVersion, SigningKey};
 #[cfg(test)]
 use crate::tls::{CertTypePreference, RootCertStore};
 use crate::x509::AnyPublicKey;
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -237,7 +237,7 @@ pub struct ClientConnection {
     pub(crate) signing_seed: Option<crate::tls::crypto::sign::SigningSeed>,
     core: ConnectionCore,
     config: ClientConfig,
-    server_name: String,
+    server_name: Option<ReferenceName>,
     state: State,
     /// External mTLS signing continuation; `Some` while suspended awaiting the
     /// client `CertificateVerify` signature.
@@ -673,7 +673,7 @@ impl ClientConnection {
     /// the offer back to the defaults.
     pub fn new<R: RngCore + crate::rng::CryptoRng>(
         config: ClientConfig,
-        server_name: &str,
+        server_name: Option<ReferenceName>,
         rng: &mut R,
     ) -> Result<Self, Error> {
         let available: Vec<_> = SupportedCipherSuite::ALL
@@ -689,7 +689,7 @@ impl ClientConnection {
     #[cfg(test)]
     pub(crate) fn new_with_offer<R: RngCore + crate::rng::CryptoRng>(
         config: ClientConfig,
-        server_name: &str,
+        server_name: Option<ReferenceName>,
         rng: &mut R,
         suites: &[CipherSuite],
         groups: &[NamedGroup],
@@ -708,7 +708,7 @@ impl ClientConnection {
     #[cfg(test)]
     pub(crate) fn new_with_offer_partial_shares<R: RngCore + crate::rng::CryptoRng>(
         config: ClientConfig,
-        server_name: &str,
+        server_name: Option<ReferenceName>,
         rng: &mut R,
         suites: &[CipherSuite],
         groups: &[NamedGroup],
@@ -720,7 +720,7 @@ impl ClientConnection {
 
     fn new_with_offer_inner<R: RngCore + crate::rng::CryptoRng>(
         config: ClientConfig,
-        server_name: &str,
+        server_name: Option<ReferenceName>,
         rng: &mut R,
         suites: &[CipherSuite],
         groups: &[NamedGroup],
@@ -759,7 +759,7 @@ impl ClientConnection {
         if config
             .session
             .as_ref()
-            .is_some_and(|s| !s.offerable(server_name, config.common.chain_status, now))
+            .is_some_and(|s| !s.offerable(server_name.as_ref(), config.common.chain_status, now))
         {
             config.session = None;
         }
@@ -775,10 +775,9 @@ impl ClientConnection {
         // 1.2, and goes with a fresh random `session_id` whose echo tells the
         // downgraded engine the server resumed.
         if !offer_tls12
-            || config
-                .tls12_session
-                .as_ref()
-                .is_some_and(|s| !s.offerable(server_name, config.common.chain_status, now))
+            || config.tls12_session.as_ref().is_some_and(|s| {
+                !s.offerable(server_name.as_ref(), config.common.chain_status, now)
+            })
         {
             config.tls12_session = None;
         }
@@ -818,7 +817,7 @@ impl ClientConnection {
                 rng,
             )?,
             config,
-            server_name: String::from(server_name),
+            server_name,
             state: State::WaitServerHello,
             pending_flight: None,
             ec_eph: Some(EcEphemerals { x25519, p256, p384 }),
@@ -907,15 +906,8 @@ impl ClientConnection {
             }
         }
         conn.prepare_key_shares(groups, share_groups);
-        let hello = conn.build_client_hello(
-            random,
-            server_name,
-            &effective_suites,
-            groups,
-            share_groups,
-            &[],
-            None,
-        )?;
+        let hello =
+            conn.build_client_hello(random, &effective_suites, groups, share_groups, &[], None)?;
 
         // Pre-set the transcript alg so the CH update settles the
         // ClientEarlyTrafficSecret derivation below at the right hash.
@@ -977,11 +969,9 @@ impl ClientConnection {
     /// permitted after an HRR, §4.2.10), and the PSK binder is computed
     /// over `Transcript-Hash(bytes ‖ truncated CH2)` instead of
     /// `Transcript-Hash(truncated CH1)` (§4.2.11.2).
-    #[allow(clippy::too_many_arguments)]
     fn build_client_hello(
         &self,
         random: Random,
-        server_name: &str,
         suites: &[CipherSuite],
         groups: &[NamedGroup],
         share_only: &[NamedGroup],
@@ -1042,7 +1032,7 @@ impl ClientConnection {
         // RFC 6066 §3: SNI carries a host name only. Omit it when there is no
         // server name or the name is an IP literal (still verified against
         // the certificate's iPAddress SAN entries).
-        if let Some(host) = super::common::sni_host_name(server_name) {
+        if let Some(host) = super::common::sni_host_name(self.server_name.as_ref()) {
             extensions.insert(0, ext::try_server_name(host)?);
         }
         if !self.config.common.alpn_protocols.is_empty() {
@@ -1414,7 +1404,7 @@ impl ClientConnection {
                 // Keep the wire metadata visible even for discarded tickets.
                 let Some(scope) = SessionScope::capture(
                     SessionVersion::Tls13,
-                    &self.server_name,
+                    self.server_name.as_ref(),
                     self.config.common.chain_status,
                     self.config.common.clock.as_ref(),
                     received.ticket,
@@ -1887,7 +1877,6 @@ impl ClientConnection {
 
         let ch2_wire = self.build_client_hello(
             self.client_random,
-            &self.server_name,
             &self.offered_suites.clone(),
             &self.offered_groups.clone(),
             &share_only,
@@ -2057,7 +2046,7 @@ impl ClientConnection {
         // EE-legal extensions this ClientHello offered (the §4.2 table
         // limits what may appear in EncryptedExtensions at all):
 
-        let sni_offered = super::common::sni_host_name(&self.server_name).is_some();
+        let sni_offered = super::common::sni_host_name(self.server_name.as_ref()).is_some();
         let alpn_offered = !self.config.common.alpn_protocols.is_empty();
         let rsl_offered = self.config.common.record_size_limit.is_some();
         let sct_offered = !self
@@ -2417,7 +2406,12 @@ impl ClientConnection {
                     crls: &crls,
                     policy: &self.config.common.signature_policy,
                 };
-                let verified = super::peer::verify_server(&trust, chain, &self.server_name, now)?;
+                let verified = super::peer::verify_server(
+                    &trust,
+                    chain,
+                    self.server_name.as_ref().ok_or(Error::MissingServerName)?,
+                    now,
+                )?;
                 // RFC 6066 §8 / RFC 6960: a stapled OCSP response is only
                 // meaningful once the chain is trusted.
                 if let Some(ocsp) = self.peer_ocsp_response.as_deref() {
@@ -2432,7 +2426,7 @@ impl ClientConnection {
         super::peer::run_certificate_verifier(
             &self.config.common.client_verifier,
             chain,
-            Some(&self.server_name),
+            self.server_name.as_ref(),
             self.config.common.chain_status,
             super::peer::PeerRole::Server,
             self.peer_ocsp_response.as_deref(),
@@ -2837,12 +2831,13 @@ mod tests {
     use crate::rng::HmacDrbg;
     use crate::tls::ContentType;
     use crate::tls::codec::{ClientHello, ExtensionType, read_record};
+    use crate::tls::conn::{host, loopback};
 
     #[test]
     fn client_hello_is_well_formed() {
         let mut rng = HmacDrbg::<Sha256>::new(b"p8-client", b"nonce", &[]);
         let config = ClientConfig::new(RootCertStore::new());
-        let mut client = ClientConnection::new(config, "example.com", &mut rng).unwrap();
+        let mut client = ClientConnection::new(config, host("example.com"), &mut rng).unwrap();
         assert!(client.is_handshaking());
 
         let out = client.write_tls();
@@ -2886,7 +2881,7 @@ mod tests {
         let mut rng = HmacDrbg::<Sha256>::new(b"p8-client-modes", b"nonce", &[]);
         let config = ClientConfig::new(RootCertStore::new());
         assert!(config.session.is_none());
-        let mut client = ClientConnection::new(config, "example.com", &mut rng).unwrap();
+        let mut client = ClientConnection::new(config, host("example.com"), &mut rng).unwrap();
         let out = client.write_tls();
         let rec = read_record(&out).unwrap().unwrap();
         let mut c = ReadCursor::new(rec.fragment);
@@ -2904,7 +2899,8 @@ mod tests {
     fn rejects_garbage_server_hello() {
         let mut rng = HmacDrbg::<Sha256>::new(b"p8-client-2", b"nonce", &[]);
         let mut client =
-            ClientConnection::new(ClientConfig::new(RootCertStore::new()), "h", &mut rng).unwrap();
+            ClientConnection::new(ClientConfig::new(RootCertStore::new()), host("h"), &mut rng)
+                .unwrap();
         let _ = client.write_tls();
         // A handshake record claiming to be a (truncated) ServerHello.
         client.read_tls(&[0x16, 0x03, 0x03, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00]);
@@ -2919,7 +2915,8 @@ mod tests {
     fn rejects_server_hello_with_nonempty_session_id_echo() {
         let mut rng = HmacDrbg::<Sha256>::new(b"sh-sid-echo", b"nonce", &[]);
         let mut client =
-            ClientConnection::new(ClientConfig::new(RootCertStore::new()), "h", &mut rng).unwrap();
+            ClientConnection::new(ClientConfig::new(RootCertStore::new()), host("h"), &mut rng)
+                .unwrap();
         let _ = client.write_tls();
 
         // A ServerHello with a non-HRR random, a non-empty session_id, and an
@@ -2955,7 +2952,7 @@ mod tests {
         // this, the second `alpn` is fine on its own but the test would
         // be checking the wrong code path.)
         config.options().alpn_protocols.push(b"h2".to_vec());
-        let mut client = ClientConnection::new(config, "h", &mut rng).unwrap();
+        let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
         // One ALPN extension carrying a single protocol "h2".
         // ProtocolNameList: u16 length, then one entry (u8 length || bytes).
         let alpn_body: alloc::vec::Vec<u8> = alloc::vec![
@@ -2994,7 +2991,8 @@ mod tests {
     fn client_rejects_trailing_bytes_after_ee_extensions() {
         let mut rng = HmacDrbg::<Sha256>::new(b"ee-trailing", b"nonce", &[]);
         let mut client =
-            ClientConnection::new(ClientConfig::new(RootCertStore::new()), "h", &mut rng).unwrap();
+            ClientConnection::new(ClientConfig::new(RootCertStore::new()), host("h"), &mut rng)
+                .unwrap();
         // EE body = extensions_len(2)=0 ‖ one stray byte.
         let body = [0u8, 0, 0xFF];
         let mut raw = alloc::vec![
@@ -3044,7 +3042,7 @@ mod tests {
         let cfg = ClientConfig::new(RootCertStore::new()).configure(|opts| {
             opts.server_cert_type_preference = CertTypePreference::new(&[CertType::RawPublicKey]);
         });
-        let mut client = ClientConnection::new(cfg, "h", &mut rng).unwrap();
+        let mut client = ClientConnection::new(cfg, host("h"), &mut rng).unwrap();
         assert!(matches!(
             client.on_encrypted_extensions(hs_type::ENCRYPTED_EXTENSIONS, &empty_ee),
             Err(Error::HandshakeFailure)
@@ -3053,7 +3051,7 @@ mod tests {
         let cfg = ClientConfig::new(RootCertStore::new()).configure(|opts| {
             opts.server_cert_type_preference = CertTypePreference::new(&[CertType::RawPublicKey]);
         });
-        let mut client = ClientConnection::new(cfg, "h", &mut rng).unwrap();
+        let mut client = ClientConnection::new(cfg, host("h"), &mut rng).unwrap();
         client
             .on_encrypted_extensions(hs_type::ENCRYPTED_EXTENSIONS, &rpk_ee)
             .unwrap();
@@ -3064,7 +3062,7 @@ mod tests {
             opts.server_cert_type_preference =
                 CertTypePreference::new(&[CertType::RawPublicKey, CertType::X509]);
         });
-        let mut client = ClientConnection::new(cfg, "h", &mut rng).unwrap();
+        let mut client = ClientConnection::new(cfg, host("h"), &mut rng).unwrap();
         client
             .on_encrypted_extensions(hs_type::ENCRYPTED_EXTENSIONS, &empty_ee)
             .unwrap();
@@ -3081,7 +3079,7 @@ mod tests {
         let mut rng = HmacDrbg::<Sha256>::new(b"ee-ed-nopsk", b"nonce", &[]);
         let session = StoredSession {
             scope: SessionScope {
-                server_name: "h".into(),
+                server_name: host("h"),
                 ticket: alloc::vec![0x41; 16],
                 lifetime_seconds: 7200,
                 received_at: crate::tls::connection::clock().unwrap(),
@@ -3095,7 +3093,7 @@ mod tests {
             cipher_suite: Some(crate::tls::SupportedCipherSuite::Aes128GcmSha256),
         };
         let config = ClientConfig::new(RootCertStore::new()).with_session(session);
-        let mut client = ClientConnection::new(config, "h", &mut rng).unwrap();
+        let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
         assert!(
             client.early_data_offered(),
             "the session must trigger a 0-RTT offer"
@@ -3132,7 +3130,7 @@ mod tests {
         let hello = |suite: u16, restrict: Option<alloc::vec::Vec<SupportedCipherSuite>>| {
             let session = StoredSession {
                 scope: SessionScope {
-                    server_name: "h".into(),
+                    server_name: host("h"),
                     ticket: alloc::vec![0x41; 16],
                     lifetime_seconds: 7200,
                     received_at: crate::tls::connection::clock().unwrap(),
@@ -3148,7 +3146,7 @@ mod tests {
             let mut config = ClientConfig::new(RootCertStore::new()).with_session(session);
             config.options().cipher_suites = restrict;
             let mut rng = HmacDrbg::<Sha256>::new(b"ed-ext-offer", b"nonce", &[]);
-            let mut client = ClientConnection::new(config, "h", &mut rng).unwrap();
+            let mut client = ClientConnection::new(config, host("h"), &mut rng).unwrap();
             let out = client.write_tls();
             let msg = read_record(&out).unwrap().unwrap().fragment.to_vec();
             let ch = ClientHello::decode(&msg[4..]).unwrap();
@@ -3225,7 +3223,7 @@ mod tests {
                 config.options().clock = alloc::sync::Arc::new(Stopped);
             }
             let mut rng = HmacDrbg::<Sha256>::new(b"no-clock-13", b"nonce", &[]);
-            let mut client = ClientConnection::new(config, "loopback.example", &mut rng).unwrap();
+            let mut client = ClientConnection::new(config, loopback(), &mut rng).unwrap();
             client.core.transcript.set_alg(HashAlg::Sha256);
             client.cert_chain = crate::tls::CertChain::new(alloc::vec![der.clone()]);
             client.state = State::WaitCertificateVerify;
@@ -3297,7 +3295,8 @@ mod tests {
         // the post-walk `unsupported_extension`, not the cap's `Decode`.
         let mut rng = HmacDrbg::<Sha256>::new(b"h1-ee-cap-ok", b"nonce", &[]);
         let mut client =
-            ClientConnection::new(ClientConfig::new(RootCertStore::new()), "h", &mut rng).unwrap();
+            ClientConnection::new(ClientConfig::new(RootCertStore::new()), host("h"), &mut rng)
+                .unwrap();
         let err = client
             .on_encrypted_extensions(
                 hs_type::ENCRYPTED_EXTENSIONS,
@@ -3311,8 +3310,12 @@ mod tests {
 
         // One more crosses the ceiling and is rejected with `Decode`.
         let mut rng2 = HmacDrbg::<Sha256>::new(b"h1-ee-cap-bad", b"nonce", &[]);
-        let mut client2 =
-            ClientConnection::new(ClientConfig::new(RootCertStore::new()), "h", &mut rng2).unwrap();
+        let mut client2 = ClientConnection::new(
+            ClientConfig::new(RootCertStore::new()),
+            host("h"),
+            &mut rng2,
+        )
+        .unwrap();
         let err = client2
             .on_encrypted_extensions(
                 hs_type::ENCRYPTED_EXTENSIONS,
@@ -3364,7 +3367,7 @@ mod tests {
             let cc = EngineIdentity::with_ed25519(alloc::vec![alloc::vec![0x30, 0x00]], key);
             let config = ClientConfig::new(RootCertStore::new())
                 .configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc)));
-            let mut c = ClientConnection::new(config, "h", &mut rng).unwrap();
+            let mut c = ClientConnection::new(config, host("h"), &mut rng).unwrap();
             c.state = State::WaitCertificate;
             c
         };
@@ -3400,7 +3403,7 @@ mod tests {
         let mut client = ClientConnection::new(
             ClientConfig::new(RootCertStore::new())
                 .configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc))),
-            "h",
+            host("h"),
             &mut rng,
         )
         .unwrap();
@@ -3449,7 +3452,8 @@ mod tests {
         };
         let fresh = |tag: &[u8]| {
             let mut rng = HmacDrbg::<Sha256>::new(tag, b"nonce", &[]);
-            ClientConnection::new(ClientConfig::new(RootCertStore::new()), "h", &mut rng).unwrap()
+            ClientConnection::new(ClientConfig::new(RootCertStore::new()), host("h"), &mut rng)
+                .unwrap()
         };
 
         // ServerHello carrying ALPN (only legal in EncryptedExtensions).
@@ -3532,9 +3536,12 @@ mod tests {
             ("2001:db8::1", false),
         ] {
             let mut rng = HmacDrbg::<Sha256>::new(b"sni-ack-ip", b"nonce", &[]);
-            let mut client =
-                ClientConnection::new(ClientConfig::new(RootCertStore::new()), name, &mut rng)
-                    .unwrap();
+            let mut client = ClientConnection::new(
+                ClientConfig::new(RootCertStore::new()),
+                host(name),
+                &mut rng,
+            )
+            .unwrap();
             let _ = client.write_tls();
             let res = client.on_encrypted_extensions(hs_type::ENCRYPTED_EXTENSIONS, &raw);
             if expect_ok {
@@ -3560,7 +3567,7 @@ mod tests {
                 let mut cfg = ClientConfig::new(RootCertStore::new());
                 cfg.offer_tls12 = offer_tls12;
                 let mut rng = HmacDrbg::<Sha256>::new(b"ch-sni-ip", b"nonce", &[]);
-                let mut client = ClientConnection::new(cfg, name, &mut rng).unwrap();
+                let mut client = ClientConnection::new(cfg, host(name), &mut rng).unwrap();
                 let out = client.write_tls();
                 let msg = read_record(&out).unwrap().unwrap().fragment.to_vec();
                 let ch = ClientHello::decode(&msg[4..]).unwrap();
@@ -3582,7 +3589,7 @@ mod tests {
             let mut cfg = ClientConfig::new(RootCertStore::new());
             cfg.offer_tls12 = offer_tls12;
             let mut rng = HmacDrbg::<Sha256>::new(b"ch-ticket", b"nonce", &[]);
-            let mut client = ClientConnection::new(cfg, "example.com", &mut rng).unwrap();
+            let mut client = ClientConnection::new(cfg, host("example.com"), &mut rng).unwrap();
             let out = client.write_tls();
             let msg = read_record(&out).unwrap().unwrap().fragment.to_vec();
             let ch = ClientHello::decode(&msg[4..]).unwrap();
@@ -3601,7 +3608,7 @@ mod tests {
             scope: SessionScope {
                 ticket,
                 received_at: crate::tls::connection::clock().unwrap(),
-                server_name: String::from(name),
+                server_name: host(name),
                 chain_status: crate::tls::config::ChainStatus::Verified,
                 lifetime_seconds: 0,
             },
@@ -3625,7 +3632,7 @@ mod tests {
             cfg.offer_tls12 = offer_tls12;
             cfg.tls12_session = Some(session12(ticket, "example.com"));
             let mut rng = HmacDrbg::<Sha256>::new(b"ch-ticket12", b"nonce", &[]);
-            let mut client = ClientConnection::new(cfg, "example.com", &mut rng).unwrap();
+            let mut client = ClientConnection::new(cfg, host("example.com"), &mut rng).unwrap();
             let out = client.write_tls();
             let msg = read_record(&out).unwrap().unwrap().fragment.to_vec();
             (client, ClientHello::decode(&msg[4..]).unwrap())
@@ -3652,7 +3659,7 @@ mod tests {
         cfg.offer_tls12 = true;
         cfg.tls12_session = Some(session12(alloc::vec![0xAB; 100], "other.example"));
         let mut rng = HmacDrbg::<Sha256>::new(b"ch-ticket12-name", b"nonce", &[]);
-        let mut other = ClientConnection::new(cfg, "example.com", &mut rng).unwrap();
+        let mut other = ClientConnection::new(cfg, host("example.com"), &mut rng).unwrap();
         let out = other.write_tls();
         let ch = ClientHello::decode(&read_record(&out).unwrap().unwrap().fragment[4..]).unwrap();
         assert!(ch.session_id.is_empty());
@@ -3686,7 +3693,7 @@ mod tests {
         let suspended = |seed: &[u8]| {
             let mut rng = HmacDrbg::<Sha256>::new(seed, b"nonce", &[]);
             let mut client =
-                ClientConnection::new(ClientConfig::new(RootCertStore::new()), "h", &mut rng)
+                ClientConnection::new(ClientConfig::new(RootCertStore::new()), host("h"), &mut rng)
                     .unwrap();
             let _ = client.write_tls();
             // Just enough handshake state for `finish_client_flight` to run.
@@ -3777,7 +3784,7 @@ mod tests {
         let mut rng = HmacDrbg::<Sha256>::new(b"hrr-big-cookie", b"nonce", &[]);
         let mut client = ClientConnection::new(
             ClientConfig::new(RootCertStore::new()),
-            "example.com",
+            host("example.com"),
             &mut rng,
         )
         .unwrap();
@@ -3807,7 +3814,7 @@ mod tests {
         let mut rng2 = HmacDrbg::<Sha256>::new(b"hrr-ok-cookie", b"nonce", &[]);
         let mut client2 = ClientConnection::new(
             ClientConfig::new(RootCertStore::new()),
-            "example.com",
+            host("example.com"),
             &mut rng2,
         )
         .unwrap();
@@ -3856,7 +3863,8 @@ mod tests {
 
         let mut rng = HmacDrbg::<Sha256>::new(b"nst-big-ticket", b"nonce", &[]);
         let mut client =
-            ClientConnection::new(ClientConfig::new(RootCertStore::new()), "h", &mut rng).unwrap();
+            ClientConnection::new(ClientConfig::new(RootCertStore::new()), host("h"), &mut rng)
+                .unwrap();
         let _ = client.write_tls();
         // Park the engine where post-handshake messages are processed and
         // give it what a completed handshake would have left behind.
@@ -3891,7 +3899,7 @@ mod tests {
             let now = crate::tls::connection::clock().unwrap();
             StoredSession {
                 scope: SessionScope {
-                    server_name: name.into(),
+                    server_name: host(name),
                     ticket: alloc::vec![0x41; 16],
                     lifetime_seconds: 3600,
                     received_at: now.saturating_sub(age_secs),
@@ -3908,7 +3916,7 @@ mod tests {
         fn offers_psk(session: StoredSession, connect_to: &str) -> bool {
             let mut rng = HmacDrbg::<Sha256>::new(b"psk-scope", connect_to.as_bytes(), &[]);
             let config = ClientConfig::new(RootCertStore::new()).with_session(session);
-            let client = ClientConnection::new(config, connect_to, &mut rng).unwrap();
+            let client = ClientConnection::new(config, host(connect_to), &mut rng).unwrap();
             !client.psk_offered.is_empty()
         }
 

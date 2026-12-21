@@ -21,6 +21,9 @@ pub enum ErrorKind {
     RandomUnavailable,
     Connect,
     Spawn,
+    /// The client refused the origin certificate with this TLS alert.
+    OriginCertificate(straumr_tls::tls::AlertDescription),
+    /// Another failure negotiating TLS with the origin.
     OriginTls,
     Proxy,
     ProxyTls,
@@ -51,6 +54,14 @@ pub enum ErrorKind {
     Resume,
     Json,
     Reset(h2::ErrorCode),
+}
+
+impl ErrorKind {
+    /// Classify a failure from [crate::Target::origin] before attaching
+    /// its source, including when the connection runs through a tunnel.
+    pub fn origin_tls(source: &io::Error) -> Self {
+        crate::tls::certificate_rejection(source).map_or(Self::OriginTls, Self::OriginCertificate)
+    }
 }
 
 /// A SOCKS refusal code. The proxy adapter receives the reply byte from
@@ -239,3 +250,39 @@ impl From<io::Error> for Error {
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use straumr_tls::tls::{AlertDescription as Alert, Error as TlsError};
+
+    #[test]
+    fn only_local_certificate_refusals_classify_as_origin_certificates() {
+        for (cause, expected) in [
+            (
+                TlsError::CertificateExpired,
+                ErrorKind::OriginCertificate(Alert::CertificateExpired),
+            ),
+            (
+                TlsError::CertificateRejected(Alert::AccessDenied),
+                ErrorKind::OriginCertificate(Alert::AccessDenied),
+            ),
+            (
+                TlsError::AlertReceived(Alert::UnknownCa),
+                ErrorKind::OriginTls,
+            ),
+            (
+                TlsError::CertificateRejected(Alert::InternalError),
+                ErrorKind::OriginTls,
+            ),
+            (TlsError::HandshakeFailure, ErrorKind::OriginTls),
+        ] {
+            let source = io::Error::new(io::ErrorKind::InvalidData, cause);
+            assert_eq!(ErrorKind::origin_tls(&source), expected);
+        }
+        assert_eq!(
+            ErrorKind::origin_tls(&io::Error::from(io::ErrorKind::BrokenPipe)),
+            ErrorKind::OriginTls
+        );
+    }
+}

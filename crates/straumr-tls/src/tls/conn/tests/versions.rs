@@ -129,7 +129,7 @@ fn tls12_client_rejects_downgrade_sentinel() {
 
     let mut crng = HmacDrbg::<Sha256>::new(b"sentinel-rej-c", b"nonce", &[]);
     let cfg = client_config12(roots).with_accept_downgrade_sentinel(false);
-    let mut client = ClientConnection12::new(cfg, "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection12::new(cfg, loopback(), &mut crng).unwrap();
     // Drain the CH so the client is in `WaitServerHello`.
     let _ch_bytes = client.write_tls();
 
@@ -176,7 +176,7 @@ fn tls12_client_rejects_hello_request_post_handshake() {
     let mut crng = HmacDrbg::<Sha256>::new(b"hr-mid-c", b"nonce", &[]);
     let mut client1 = ClientConnection12::new_with_offer(
         client_config12(roots1),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -207,7 +207,7 @@ fn tls12_client_rejects_hello_request_post_handshake() {
     let srng = HmacDrbg::<Sha256>::new(b"hr-post-s", b"nonce", &[]);
     let mut client2 = ClientConnection12::new_with_offer(
         client_config12(roots2),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -283,7 +283,7 @@ fn tls12_fallback_scsv_default_off_and_opt_in() {
     // Default: SCSV is absent from the CH suite list.
     let mut crng = HmacDrbg::<Sha256>::new(b"scsv-off", b"nonce", &[]);
     let cfg = client_config12(RootCertStore::new());
-    let mut client = ClientConnection12::new(cfg, "example.com", &mut crng).unwrap();
+    let mut client = ClientConnection12::new(cfg, host("example.com"), &mut crng).unwrap();
     let bytes = client.write_tls();
     let rec = read_record(&bytes).unwrap().unwrap();
     let mut cur = ReadCursor::new(rec.fragment);
@@ -297,7 +297,7 @@ fn tls12_fallback_scsv_default_off_and_opt_in() {
     // Opted in: 0x5600 is the FIRST suite on the wire.
     let mut crng = HmacDrbg::<Sha256>::new(b"scsv-on", b"nonce", &[]);
     let cfg = client_config12(RootCertStore::new()).with_fallback_scsv(true);
-    let mut client = ClientConnection12::new(cfg, "example.com", &mut crng).unwrap();
+    let mut client = ClientConnection12::new(cfg, host("example.com"), &mut crng).unwrap();
     let bytes = client.write_tls();
     let rec = read_record(&bytes).unwrap().unwrap();
     let mut cur = ReadCursor::new(rec.fragment);
@@ -317,7 +317,7 @@ fn tls12_fallback_scsv_default_off_and_opt_in() {
     let srng = HmacDrbg::<Sha256>::new(b"scsv-full-s", b"nonce", &[]);
     let mut client = ClientConnection12::new(
         client_config12(roots).with_fallback_scsv(true),
-        "loopback.example",
+        loopback(),
         &mut crng,
     )
     .unwrap();
@@ -369,7 +369,7 @@ fn tls12_legacy_fallback_when_server_omits_ems() {
     // randoms-only PRF path can complete (test documents that path).
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots).configure(|opts| opts.require_extended_master_secret = false),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -405,7 +405,7 @@ fn tls12_no_ems_is_full_handshake_only() {
     let srng = HmacDrbg::<Sha256>::new(b"legacy-rt-1s", b"nonce", &[]);
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots).configure(|opts| opts.require_extended_master_secret = false),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],

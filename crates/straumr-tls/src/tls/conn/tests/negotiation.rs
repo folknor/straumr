@@ -25,7 +25,7 @@ fn alpn_negotiates_h2() {
         client_config(roots).configure(|opts| {
             opts.alpn_protocols = alloc::vec![b"http/1.1".to_vec(), b"h2".to_vec()];
         }),
-        "loopback.example",
+        loopback(),
         &mut crng,
     )
     .unwrap();
@@ -51,7 +51,7 @@ fn alpn_no_overlap_rejected() {
     let mut client = ClientConnection::new(
         client_config(roots)
             .configure(|opts| opts.alpn_protocols = alloc::vec![b"http/1.1".to_vec()]),
-        "loopback.example",
+        loopback(),
         &mut crng,
     )
     .unwrap();
@@ -93,7 +93,7 @@ fn rejects_duplicate_extensions_in_server_hello() {
     let mut crng = HmacDrbg::<Sha256>::new(b"dup-ext-client", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -145,7 +145,7 @@ fn rejects_unoffered_cipher_suite_in_server_hello() {
     let mut crng = HmacDrbg::<Sha256>::new(b"unoffered-suite-client", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -195,7 +195,7 @@ fn rejects_unoffered_key_share_group_in_server_hello() {
     let mut crng = HmacDrbg::<Sha256>::new(b"unoffered-group-client", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -244,8 +244,7 @@ fn rejects_server_hello_key_share_for_a_group_without_a_client_share() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
     let mut crng = HmacDrbg::<Sha256>::new(b"no-share-group-client", b"nonce", &[]);
-    let mut client =
-        ClientConnection::new(client_config(roots), "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(client_config(roots), loopback(), &mut crng).unwrap();
     let _ch1 = client.write_tls();
 
     client.read_tls(&synthetic_tls13_server_hello(NamedGroup::SECP384R1, 97));
@@ -282,7 +281,7 @@ fn hostile_shares_for_the_nist_groups_are_illegal_parameters() {
             let srng = HmacDrbg::<Sha256>::new(b"hostile-share-s", b"nonce", &[]);
             let mut client = ClientConnection::new_with_offer(
                 client_config(roots),
-                "loopback.example",
+                loopback(),
                 &mut crng,
                 &[CipherSuite::AES_128_GCM_SHA256],
                 &[group],
@@ -375,7 +374,7 @@ fn tls12_cipher_suite_restriction_is_honoured() {
     cfg.options().cipher_suites = Some(alloc::vec![
         crate::tls::SupportedCipherSuite::EcdheRsaAes256GcmSha384
     ]);
-    let mut client = ClientConnection12::new(cfg, "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection12::new(cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);
@@ -399,7 +398,7 @@ fn tls12_rejects_client_with_no_overlap_suite() {
     // HandshakeFailure.
     let mut client = ClientConnection12::new_with_offer(
         client_config12(RootCertStore::new()),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[
             CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,

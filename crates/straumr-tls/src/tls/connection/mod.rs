@@ -166,7 +166,10 @@ impl Connection {
     /// Build a client connection for the configured versions and groups.
     pub fn client(config: &Config) -> Result<Self, Error> {
         let plan = config.plan()?;
-        let prepared = resumption::prepare_client(config)?;
+        if config.server_auth.requires_name() && config.server_name.is_none() {
+            return Err(Error::MissingServerName);
+        }
+        let prepared = resumption::prepare_client(config);
         let blocks = translate::common(config)
             .client_verifier
             .as_ref()

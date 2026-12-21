@@ -16,16 +16,22 @@ fn pki_platform_requires_a_name_and_runs_before_resumption() {
             Connection::client(&cfg(true).build().unwrap()),
             Err(Error::MissingServerName)
         ));
+        assert!(matches!(
+            Connection::client(&cfg(true).server_name("").build().unwrap()),
+            Err(Error::MissingServerName)
+        ));
         for (name, ok) in [
             ("tls.example", true),
+            ("TLS.Example.", true),
             ("other.example", true),
             ("tls.example", false),
         ] {
             let mut client =
                 Connection::client(&cfg(ok).server_name(name).build().unwrap()).unwrap();
             let mut peer = Connection::server(&server).unwrap();
-            if ok && name == "tls.example" {
+            if ok && matches!(name, "tls.example" | "TLS.Example.") {
                 drive_pair(&mut client, &mut peer);
+                assert_eq!(peer.peer_server_name(), Some("tls.example"));
                 assert!(client.take_session().is_none());
             } else {
                 let expected = if ok {
@@ -90,11 +96,9 @@ fn pki_ticket_revalidates_original_chain() {
         let mut client = Connection::client(&cfg).unwrap();
         drive_pair(&mut client, &mut Connection::server(&server).unwrap());
         let ticket = client.take_session().unwrap();
-        let name = Some("tls.example");
         assert!(
             ticket.valid(
                 &cfg,
-                name,
                 ticket.1.issued,
                 crate::tls::config::ChainStatus::Verified
             ),
@@ -102,19 +106,17 @@ fn pki_ticket_revalidates_original_chain() {
         );
         assert!(!ticket.valid(
             &cfg,
-            name,
             ticket.1.issued + 604800,
             crate::tls::config::ChainStatus::Verified
         ));
         assert!(!ticket.valid(
             &cfg,
-            name,
             ticket.1.issued,
             crate::tls::config::ChainStatus::Unchecked
         ));
+        let unnamed = cfg.to_builder().server_name("").build().unwrap();
         assert!(!ticket.valid(
-            &cfg,
-            None,
+            &unnamed,
             ticket.1.issued,
             crate::tls::config::ChainStatus::Verified
         ));
@@ -151,14 +153,12 @@ fn pki_ticket_revalidates_original_chain() {
         checked.edit(|c| c.verification_time = Some(Time::utc(2026, 1, 1, 0, 0, 0)));
         assert!(stapled.valid(
             &checked,
-            name,
             stapled.1.issued,
             crate::tls::config::ChainStatus::Verified
         ));
         checked.edit(|c| c.verification_time = Some(Time::utc(2028, 1, 1, 0, 0, 0)));
         assert!(!stapled.valid(
             &checked,
-            name,
             stapled.1.issued,
             crate::tls::config::ChainStatus::Verified
         ));
@@ -170,7 +170,7 @@ fn pki_ticket_revalidates_original_chain() {
                 2 => changed
                     .roots
                     .distrust_cert_sha256(crate::hash::sha256(&der)),
-                3 => changed.server_name = Some("elsewhere.example".into()),
+                3 => changed.server_name = crate::tls::ReferenceName::parse("elsewhere.example"),
                 4 => changed.crls.add_der(crl.to_der().to_vec()).unwrap(),
                 _ => changed.certificate_verifier = Some(Arc::new(TestReject)),
             });

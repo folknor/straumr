@@ -2,7 +2,7 @@
 //! (version, role), each built once per configuration and shared by every
 //! connection made from it, plus the verifier a client engine runs.
 
-use alloc::string::String;
+use crate::tls::ReferenceName;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -74,24 +74,6 @@ pub(super) fn common(cfg: &Config) -> Arc<EngineCommon> {
     )
 }
 
-/// The client's intended server name, used for SNI and (when enabled) hostname
-/// verification. A name is **required only when the certificate is checked** -
-/// without it there is nothing to check the peer certificate against, so a
-/// missing name is a misconfiguration. With verification off (e.g. connecting to
-/// a device by IP), the name is optional; an empty string means "no SNI, no
-/// hostname check", which the engines honour by omitting the SNI extension.
-fn resolve_server_name<'a>(
-    server_name: Option<&'a str>,
-    auth: &ServerAuth,
-) -> Result<&'a str, Error> {
-    match server_name {
-        Some("") if auth.requires_name() => Err(Error::MissingServerName),
-        Some(name) => Ok(name),
-        None if !auth.requires_name() => Ok(""),
-        None => Err(Error::MissingServerName),
-    }
-}
-
 fn tls13_client_config(cfg: &Config) -> super::super::conn::ClientConfig {
     let mut cc = super::super::conn::ClientConfig::from_common(common(cfg));
     cc.psk_modes = cfg.psk_modes.clone();
@@ -137,8 +119,7 @@ pub(super) fn build_tls13_client(
     prepared: &PreparedClient,
 ) -> Result<super::super::conn::ClientConnection, Error> {
     let cc = client13(cfg, prepared.resumption.as_ref());
-    let server_name = resolve_server_name(prepared.name.as_deref(), &cfg.server_auth)?;
-    super::super::conn::ClientConnection::new(cc, server_name, &mut config_rng(cfg)?)
+    super::super::conn::ClientConnection::new(cc, cfg.server_name.clone(), &mut config_rng(cfg)?)
 }
 
 fn groups12(groups: Option<&[super::super::NamedGroup]>) -> Vec<super::super::codec::NamedGroup> {
@@ -189,7 +170,7 @@ fn client12(
 /// no configuration.
 pub(super) struct Downgrade {
     config: super::super::conn::ClientConfig12,
-    server_name: String,
+    server_name: Option<ReferenceName>,
     rng: ConfigRng,
 }
 
@@ -199,7 +180,7 @@ impl Downgrade {
     pub(super) fn new(cfg: &Config, prepared: &PreparedClient) -> Result<Self, Error> {
         Ok(Downgrade {
             config: client12(cfg, prepared.resumption.as_ref()),
-            server_name: resolve_server_name(prepared.name.as_deref(), &cfg.server_auth)?.into(),
+            server_name: cfg.server_name.clone(),
             rng: config_rng(cfg)?,
         })
     }
@@ -218,7 +199,7 @@ impl Downgrade {
         } = self;
         super::super::conn::ClientConnection12::adopt_sent_client_hello(
             config,
-            &server_name,
+            server_name,
             sent_ch,
             signing_seed,
             &mut rng,
@@ -231,8 +212,7 @@ pub(super) fn build_tls12_client(
     prepared: &PreparedClient,
 ) -> Result<super::super::conn::ClientConnection12, Error> {
     let cc = client12(cfg, prepared.resumption.as_ref());
-    let server_name = resolve_server_name(prepared.name.as_deref(), &cfg.server_auth)?;
-    super::super::conn::ClientConnection12::new(cc, server_name, &mut config_rng(cfg)?)
+    super::super::conn::ClientConnection12::new(cc, cfg.server_name.clone(), &mut config_rng(cfg)?)
 }
 
 fn tls13_server_config(cfg: &Config) -> Result<super::super::conn::ServerConfig, Error> {

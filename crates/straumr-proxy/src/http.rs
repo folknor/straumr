@@ -146,7 +146,7 @@ fn http_kind(error: &Error) -> ErrorKind {
         | Error::InvalidSystemSettings(_)
         | Error::Unsupported(_)
         | Error::Misuse(_) => ErrorKind::Invalid,
-        Error::OriginTls(_) => ErrorKind::OriginTls,
+        Error::OriginTls(source) => ErrorKind::origin_tls(source),
         Error::ProxyTls { .. } => ErrorKind::ProxyTls,
         Error::AuthenticationRequired => ErrorKind::ProxyAuthenticationRequired,
         Error::AuthenticationRejected => ErrorKind::ProxyAuthenticationRejected,

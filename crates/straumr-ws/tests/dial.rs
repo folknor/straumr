@@ -389,9 +389,8 @@ fn test_untrusted_certificates_are_refused() {
     }
     let (proxy, _) = proxy();
     fails(&named, &request(), &through(proxy, other), |e| {
-        let tls = straumr_http::ErrorKind::OriginTls;
         assert!(
-            matches!(e, DialError::Connector(e) if e.kind() == tls),
+            matches!(e, DialError::Connector(e) if matches!(e.kind(), straumr_http::ErrorKind::OriginCertificate(_))),
             "{e:?}"
         );
     });

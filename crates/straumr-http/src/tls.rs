@@ -184,7 +184,7 @@ impl TlsPolicy {
 }
 fn report_failure(error: &io::Error) {
     straumr_diagnostics::report!(straumr_diagnostics::Event::HttpTlsFailed {
-        certificate: is_certificate_error(error),
+        certificate: certificate_rejection(error).is_some(),
         kind: error.kind(),
     });
 }
@@ -196,10 +196,11 @@ fn unusable(e: straumr_tls::tls::ConfigError) -> io::Error {
 fn invalid(e: straumr_tls::tls::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e)
 }
-pub fn is_certificate_error(e: &io::Error) -> bool {
+/// The local certificate refusal reported by a TLS handshake, if any.
+pub fn certificate_rejection(e: &io::Error) -> Option<straumr_tls::tls::AlertDescription> {
     e.get_ref()
         .and_then(|e| e.downcast_ref::<straumr_tls::tls::Error>())
-        .is_some_and(straumr_tls::tls::Error::is_certificate_error)
+        .and_then(straumr_tls::tls::Error::certificate_rejection)
 }
 
 #[cfg(all(test, feature = "blocking"))]
@@ -326,7 +327,7 @@ mod tests {
                 }
                 Err(alert) => {
                     let e = client.unwrap_err();
-                    assert!(is_certificate_error(&e), "{e:?}");
+                    assert_eq!(certificate_rejection(&e), Some(alert), "{e:?}");
                     let told = server.unwrap_err();
                     let told = told.get_ref().unwrap().downcast_ref::<Error>();
                     assert_eq!(told, Some(&Error::AlertReceived(alert)));

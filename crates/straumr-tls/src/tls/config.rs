@@ -265,9 +265,8 @@ pub struct Config {
     pub(crate) signature_policy: SignaturePolicy,
 
     // ---- Client-side ----
-    /// SNI hostname offered AND verified in the peer leaf certificate.
-    /// Required for client role.
-    pub(crate) server_name: Option<String>,
+    /// The client's reference identity. Only DNS names are sent in SNI.
+    pub(crate) server_name: Option<super::ReferenceName>,
     pub(crate) server_auth: ServerAuth,
     /// Optional fixed time for built-in certificate validity checks
     /// (`notBefore`/`notAfter`), including mTLS. Otherwise use [`Self::clock`].
@@ -598,10 +597,9 @@ pub trait CertificateVerifier: Send + Sync {
 pub struct PeerCertificates<'a> {
     /// The peer's chain as received, DER, leaf first.
     pub chain: &'a super::CertChain,
-    /// Client role: the name the server certificate is checked against
-    /// ([`Config::server_name`], or the ECH public name when the server
-    /// rejected ECH). `None` on the server role.
-    pub server_name: Option<&'a str>,
+    /// The client's normalized reference identity. Absent on the server
+    /// and on clients with verification disabled and no name configured.
+    pub server_name: Option<&'a super::ReferenceName>,
     /// `true` when the built-in verification ran and accepted the chain
     /// (trust anchor, validity, revocation, host name); `false` when it was
     /// disabled or delegated to a platform verifier.
@@ -710,6 +708,7 @@ impl Config {
     pub fn builder() -> ConfigBuilder {
         ConfigBuilder {
             inner: Config::default(),
+            pending_name: None,
         }
     }
 
@@ -718,17 +717,17 @@ impl Config {
     pub fn to_builder(&self) -> ConfigBuilder {
         let mut inner = self.clone();
         inner.engines = Arc::default();
-        ConfigBuilder { inner }
+        ConfigBuilder {
+            inner,
+            pending_name: None,
+        }
     }
 
-    /// This configuration for a client connecting to `name`: the SNI host
-    /// name and the name the server's certificate is checked against. The
-    /// result shares this configuration's validation and engine
-    /// configurations, which the name is not part of, so naming a
-    /// connection costs a clone of the settings and nothing else.
-    pub fn with_server_name(&self, name: impl Into<String>) -> Config {
+    /// Bind a validated client reference identity while sharing the engine
+    /// configurations. Only DNS names are sent as SNI.
+    pub fn with_server_name(&self, name: super::ReferenceName) -> Config {
         let mut named = self.clone();
-        named.server_name = Some(name.into());
+        named.server_name = Some(name);
         named
     }
 
@@ -933,6 +932,8 @@ impl VersionPlan {
 pub enum ConfigError {
     /// The connector has neither bundled nor explicit trust.
     MissingTrust,
+    /// The reference identity is neither a DNS name nor an IP address.
+    InvalidServerName,
     /// [`Config::min_version`] or [`Config::max_version`] is not TLS 1.2 or
     /// TLS 1.3.
     UnsupportedVersion,
@@ -973,6 +974,7 @@ pub enum ConfigError {
 impl core::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
+            ConfigError::InvalidServerName => "invalid TLS server name",
             ConfigError::MissingTrust => "enable webpki-roots or provide explicit trust",
             ConfigError::UnsupportedVersion => {
                 "TLS versions other than 1.2 and 1.3 are not supported"
@@ -1023,6 +1025,8 @@ fn version_rank(v: ProtocolVersion) -> u8 {
 /// Choose versions, credentials, trust roots and protocol options before calling [Self::build].
 pub struct ConfigBuilder {
     inner: Config,
+    // Only a new name needs parsing. A builder from a Config inherits its validated identity.
+    pending_name: Option<String>,
 }
 
 impl ConfigBuilder {
@@ -1203,10 +1207,11 @@ impl ConfigBuilder {
         self.inner.roots = store;
         self
     }
-    /// Set the SNI hostname offered by a client and verified in the peer
-    /// leaf certificate.
-    pub fn server_name(mut self, sni: impl Into<String>) -> Self {
-        self.inner.server_name = Some(sni.into());
+    /// Set the DNS name or unbracketed IP address to verify against the
+    /// server certificate. Only DNS names are sent as SNI. An empty or
+    /// absent name is allowed only with certificate verification disabled.
+    pub fn server_name(mut self, name: impl Into<String>) -> Self {
+        self.pending_name = Some(name.into());
         self
     }
     /// ALPN protocols. Client: preferences. Server: accepted set in
@@ -1491,6 +1496,13 @@ impl ConfigBuilder {
     /// checked when the connection is built.
     pub fn build(self) -> Result<Config, ConfigError> {
         let mut config = self.inner;
+        if let Some(name) = self.pending_name {
+            config.server_name = if name.is_empty() {
+                None
+            } else {
+                Some(super::ReferenceName::parse(&name).ok_or(ConfigError::InvalidServerName)?)
+            };
+        }
         config.engines = Arc::default();
         config.plan()?;
         Ok(config)

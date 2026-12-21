@@ -56,7 +56,7 @@ impl Certificate {
             let san = match ReferenceName::parse(name).ok_or(Error::NameMismatch)? {
                 ReferenceName::Ip(IpAddr::V4(v)) => GeneralName::IpV4(v.octets()),
                 ReferenceName::Ip(IpAddr::V6(v)) => GeneralName::IpV6(v.octets()),
-                ReferenceName::Dns(dns) => GeneralName::Dns(dns),
+                ReferenceName::Dns(dns) => GeneralName::Dns(dns.into()),
             };
             if !names.contains(&san) {
                 names.push(san);

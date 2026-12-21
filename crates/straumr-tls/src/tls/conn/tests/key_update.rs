@@ -12,8 +12,7 @@ fn key_update_client_initiated_round_trip() {
 
     let mut crng = HmacDrbg::<Sha256>::new(b"ku-client", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"ku-server", b"nonce", &[]);
-    let mut client =
-        ClientConnection::new(client_config(roots), "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(client_config(roots), loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);
@@ -144,8 +143,7 @@ fn rejects_illegal_key_update_byte() {
 
     let mut crng = HmacDrbg::<Sha256>::new(b"ku-bad-client", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"ku-bad-server", b"nonce", &[]);
-    let mut client =
-        ClientConnection::new(client_config(roots), "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(client_config(roots), loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);
@@ -378,8 +376,7 @@ fn connected_pair(label: &[u8]) -> (ClientConnection, ServerConnection<HmacDrbg<
     roots.add_der(cert_der).unwrap();
     let mut crng = HmacDrbg::<Sha256>::new(label, b"client", &[]);
     let srng = HmacDrbg::<Sha256>::new(label, b"server", &[]);
-    let mut client =
-        ClientConnection::new(client_config(roots), "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(client_config(roots), loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     drive_pair(&mut client, &mut server);
     assert!(!client.is_handshaking() && !server.is_handshaking());

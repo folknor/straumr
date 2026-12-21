@@ -2,13 +2,45 @@
 use alloc::string::String;
 use core::net::IpAddr;
 
-pub(crate) enum ReferenceName {
+/// A validated TLS reference identity, independent of URL and SNI syntax.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ReferenceName {
+    /// A literal address, matched only against an iPAddress SAN.
     Ip(IpAddr),
-    Dns(String),
+    /// A normalized DNS name, also suitable for SNI.
+    Dns(DnsName),
+}
+
+/// An ASCII DNS reference name with no trailing root dot.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DnsName(String);
+
+impl DnsName {
+    /// The name as sent in the ClientHello.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<DnsName> for String {
+    fn from(name: DnsName) -> String {
+        name.0
+    }
+}
+
+impl core::fmt::Display for ReferenceName {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Ip(ip) => ip.fmt(f),
+            Self::Dns(name) => f.write_str(name.as_str()),
+        }
+    }
 }
 
 impl ReferenceName {
-    pub(crate) fn parse(host: &str) -> Option<Self> {
+    /// Parse a DNS name or unbracketed IP address. Ambiguous numeric
+    /// spellings cannot fall back to DNS.
+    pub fn parse(host: &str) -> Option<Self> {
         use idna::uts46::{AsciiDenyList, DnsLength, Hyphens, Uts46};
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Some(Self::Ip(ip));
@@ -25,7 +57,7 @@ impl ReferenceName {
         if name.is_empty() || looks_like_ip_literal(name) {
             return None;
         }
-        Some(Self::Dns(name.into()))
+        Some(Self::Dns(DnsName(name.into())))
     }
 }
 

@@ -121,7 +121,20 @@ fn origin_certificates_and_address_overrides() {
     let (_, other) = identity(&[]);
     for trust in [other, TlsPolicy::default()] {
         let c = client(ProxyConnector::new(explicit(&route)).with_origin_tls(trust));
-        assert!(c.send(Request::get(&url).unwrap()).is_err());
+        let Err(error) = c.send(Request::get(&url).unwrap()) else {
+            panic!("untrusted origin accepted")
+        };
+        assert_eq!(
+            error.kind(),
+            straumr_http::ErrorKind::OriginCertificate(
+                straumr_tls::tls::AlertDescription::UnknownCa
+            )
+        );
+        let source = std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<straumr_proxy::Error>();
+        assert!(matches!(source, Some(straumr_proxy::Error::OriginTls(io))
+            if io.get_ref().and_then(|cause| cause.downcast_ref::<straumr_tls::tls::Error>()).is_some_and(straumr_tls::tls::Error::is_certificate_error)));
     }
     assert!(log.lock().unwrap().is_empty());
     // The address goes to the proxy while the certificate still has to match
@@ -154,7 +167,10 @@ fn system_trust_refuses_a_private_origin() {
     let Err(e) = c.send(Request::get(&url).unwrap()) else {
         panic!("the private origin was accepted");
     };
-    assert_eq!(e.kind(), straumr_http::ErrorKind::OriginTls);
+    assert!(matches!(
+        e.kind(),
+        straumr_http::ErrorKind::OriginCertificate(_)
+    ));
     assert!(log.lock().unwrap().is_empty());
 }
 #[test]

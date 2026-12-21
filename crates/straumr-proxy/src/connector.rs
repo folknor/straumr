@@ -7,7 +7,7 @@ use crate::{
     host::bare,
     logins::{Logins, Permit},
     socket::{Driver, Socket, dial, resolve},
-    tls::{TlsStream, is_certificate_error},
+    tls::{TlsStream, certificate_rejection},
 };
 use futures_lite::{AsyncRead, AsyncWrite, future};
 use std::{
@@ -541,7 +541,7 @@ impl ProxyConnector {
                 Ok(Tunnel(Inner::Tls(Box::new(tls))))
             }
             Err(source) => Err(Error::ProxyTls {
-                certificate: is_certificate_error(&source),
+                certificate: certificate_rejection(&source).is_some(),
                 source,
             }),
         }

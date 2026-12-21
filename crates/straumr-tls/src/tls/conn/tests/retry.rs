@@ -16,7 +16,7 @@ fn accepts_hello_retry_request_and_resends() {
     // server will "demand" SECP256R1.
     let mut client = ClientConnection::new_with_offer_partial_shares(
         client_config(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519, NamedGroup::SECP256R1],
@@ -63,7 +63,7 @@ fn rejects_second_hello_retry_request() {
     let mut crng = HmacDrbg::<Sha256>::new(b"hrr2-client", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer_partial_shares(
         client_config(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519, NamedGroup::SECP256R1],
@@ -96,7 +96,7 @@ fn rejects_hrr_unoffered_group() {
     // Offer only X25519. The HRR will ask for SECP256R1.
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -145,7 +145,7 @@ fn rejects_sh_suite_switch_after_hrr() {
         let mut crng = HmacDrbg::<Sha256>::new(seed, b"nonce", &[]);
         ClientConnection::new_with_offer_partial_shares(
             client_config(roots),
-            "loopback.example",
+            loopback(),
             &mut crng,
             &[
                 CipherSuite::AES_128_GCM_SHA256,
@@ -191,12 +191,8 @@ fn rejects_sh_suite_switch_after_hrr() {
 #[test]
 fn empty_retry_cookie_is_not_a_valid_change() {
     let mut rng = HmacDrbg::<Sha256>::new(b"empty-cookie", b"nonce", &[]);
-    let mut client = ClientConnection::new(
-        client_config(RootCertStore::new()),
-        "loopback.example",
-        &mut rng,
-    )
-    .unwrap();
+    let mut client =
+        ClientConnection::new(client_config(RootCertStore::new()), loopback(), &mut rng).unwrap();
     client.write_tls();
     client.read_tls(&synthetic_cookie_only_hrr_record(&[]));
     assert_eq!(client.process_new_packets(), Err(crate::tls::Error::Decode));
@@ -212,8 +208,7 @@ fn cookie_only_hrr_keeps_ch1_key_shares() {
     let mut roots = RootCertStore::new();
     roots.add_der(cert_der).unwrap();
     let mut crng = HmacDrbg::<Sha256>::new(b"cookie-hrr-client", b"nonce", &[]);
-    let mut client =
-        ClientConnection::new(client_config(roots), "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(client_config(roots), loopback(), &mut crng).unwrap();
     let ch1 = client.write_tls();
     let ch1_groups = client_hello_share_groups(&ch1);
     assert_eq!(
@@ -243,7 +238,7 @@ fn rejects_tls12_server_hello_after_hello_retry_request() {
     let mut crng = HmacDrbg::<Sha256>::new(b"hrr-then-12-client", b"nonce", &[]);
     let mut config = client_config(roots);
     config.offer_tls12 = true;
-    let mut client = ClientConnection::new(config, "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let _ch1 = client.write_tls();
 
     client.read_tls(&synthetic_cookie_only_hrr_record(b"c"));
@@ -291,7 +286,7 @@ fn hello_retry_request_preferred_group_loopback() {
     // Advertise X25519 and SECP384R1, ship a key_share only for X25519.
     let mut client = ClientConnection::new_with_offer_partial_shares(
         client_config(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519, NamedGroup::SECP384R1],
@@ -338,7 +333,7 @@ fn hello_retry_request_immutability_violation() {
     roots.add_der(_cert_der).unwrap();
     let mut client = ClientConnection::new_with_offer_partial_shares(
         client_config(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519, NamedGroup::SECP384R1],
@@ -399,7 +394,7 @@ fn client_rejects_hrr_selecting_an_already_shared_group() {
     // Shares for BOTH offered groups.
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519, NamedGroup::SECP256R1],

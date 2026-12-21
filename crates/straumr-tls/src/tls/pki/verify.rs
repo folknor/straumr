@@ -31,7 +31,7 @@ use super::{
     search::{ChainPurpose, CheckTime, Verifier},
 };
 use crate::signature_registry::SignaturePolicy;
-use crate::tls::Error;
+use crate::tls::{Error, ReferenceName};
 use crate::x509::cert::CertFields;
 use crate::x509::{AnyPublicKey, CaStatus, Certificate, KeyUsage, KeyUsageBit, Time, cert::CaRole};
 use alloc::vec::Vec;
@@ -104,7 +104,7 @@ impl VerifiedChain<'_> {
     }
 
     /// Authenticate the service against the SANs of the selected leaf.
-    pub(crate) fn verify_hostname(&self, name: &str) -> Result<(), Error> {
+    pub(crate) fn verify_hostname(&self, name: &ReferenceName) -> Result<(), Error> {
         self.leaf.san.verify_hostname(name)
     }
 }
@@ -204,7 +204,7 @@ pub(super) fn check_leaf_profile(
     })
 }
 
-pub(crate) fn platform_leaf(der: &[u8], name: &str) -> Result<(), Error> {
+pub(crate) fn platform_leaf(der: &[u8], name: &ReferenceName) -> Result<(), Error> {
     let cert = Certificate::decode_checked(der)
         .map_err(|_| Error::BadCertificate)?
         .fields;
@@ -238,7 +238,11 @@ impl crate::tls::Config {
     }
     /// Check a server chain using this configuration's built-in roots, CRLs,
     /// clock and algorithm policy. No application callbacks or network I/O.
-    pub fn verify_server_chain(&self, chain: &[Vec<u8>], name: &str) -> Result<(), Error> {
+    pub fn verify_server_chain(
+        &self,
+        chain: &[Vec<u8>],
+        name: &ReferenceName,
+    ) -> Result<(), Error> {
         self.server_path(chain)?.verify_hostname(name)
     }
     /// Check the TLS client purpose against the client-auth roots, or the
@@ -261,7 +265,12 @@ impl crate::tls::Config {
 impl RootCertStore {
     /// Check a leaf-first TLS server chain and its service identity at a supplied UTC time.
     /// Uses [`SignaturePolicy::modern`] and an empty CRL store.
-    pub fn verify_server(&self, chain: &[Vec<u8>], name: &str, time: &Time) -> Result<(), Error> {
+    pub fn verify_server(
+        &self,
+        chain: &[Vec<u8>],
+        name: &ReferenceName,
+        time: &Time,
+    ) -> Result<(), Error> {
         Verifier::new(
             self,
             &CrlStore::new(),
@@ -403,7 +412,10 @@ mod tests {
             )
             .unwrap();
             let der = leaf.to_der();
-            assert_eq!(platform_leaf(der, "leaf.example").is_ok(), accepted);
+            assert_eq!(
+                platform_leaf(der, &ReferenceName::parse("leaf.example").unwrap()).is_ok(),
+                accepted
+            );
             assert_eq!(
                 Verifier::new(
                     &roots,
@@ -448,7 +460,10 @@ mod tests {
             let pinned = issue(1);
             let mut roots = RootCertStore::new();
             roots.add_der(pinned.clone()).unwrap();
-            assert_eq!(platform_leaf(&pinned, "leaf.example").is_ok(), !ca);
+            assert_eq!(
+                platform_leaf(&pinned, &ReferenceName::parse("leaf.example").unwrap()).is_ok(),
+                !ca
+            );
             Verifier::new(
                 &roots,
                 &CrlStore::new(),

@@ -26,7 +26,7 @@ fn keylog_tls13_loopback_agrees() {
     client_config.options().key_log = Some(std::sync::Arc::<WriterKeyLog<_>>::clone(&sink));
     let mut client = ClientConnection::new_with_offer(
         client_config,
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -125,7 +125,8 @@ fn keylog_tls12_loopback_agrees() {
     let mut client_config = ClientConfig12::new(roots);
     client_config.options().key_log = Some(std::sync::Arc::<WriterKeyLog<_>>::clone(&sink));
 
-    let mut client = ClientConnection12::new(client_config, "kl12.example", &mut crng).unwrap();
+    let mut client =
+        ClientConnection12::new(client_config, host("kl12.example"), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);

@@ -50,7 +50,6 @@ pub use error::StoreError;
 pub use identity::is_public_suffix;
 #[cfg(test)]
 pub(crate) use identity::verify_hostname;
-pub(crate) use identity::{is_ip_literal, reference_name};
 #[allow(unused_imports)]
 pub(crate) use revocation::check_stapled_ocsp_for_issuer;
 pub(crate) use verify::LeafIssuer;

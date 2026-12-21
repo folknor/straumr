@@ -2,6 +2,7 @@
 #![allow(unsafe_code)]
 use super::{Extra, macos_decide};
 use crate::tls::{AlertDescription, CertificateVerifier, PeerCertificates};
+use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::{ffi::c_void, ptr};
 
@@ -117,8 +118,9 @@ impl CertificateVerifier for Verifier {
         crate::tls::pki::check_chain_size(peer.chain.as_slice()).map_err(|_| FAILED)?;
         let name = peer
             .server_name
-            .filter(|name| peer.peer_is_server && !name.is_empty())
-            .ok_or(FAILED)?;
+            .filter(|_| peer.peer_is_server)
+            .ok_or(FAILED)?
+            .to_string();
         let time = peer.verification_time.ok_or(FAILED)?;
         let seconds = time
             .to_unix_checked()

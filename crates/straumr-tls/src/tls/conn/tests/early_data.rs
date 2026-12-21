@@ -43,7 +43,7 @@ fn zero_rtt_refused_under_pinned_verification_time() {
         let srng = HmacDrbg::<Sha256>::new(label, b"server", &[]);
         let mut client = ClientConnection::new_with_offer(
             config,
-            "loopback.example",
+            loopback(),
             &mut crng,
             &[CipherSuite::AES_128_GCM_SHA256],
             &[NamedGroup::X25519],
@@ -153,7 +153,7 @@ fn zero_rtt_rejected_on_alpn_mismatch() {
     let srng = HmacDrbg::<Sha256>::new(b"alpn0rtt-server-1", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots).configure(|opts| opts.alpn_protocols = alloc::vec![b"h2".to_vec()]),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -187,7 +187,7 @@ fn zero_rtt_rejected_on_alpn_mismatch() {
         client_config(roots2)
             .configure(|opts| opts.alpn_protocols = alloc::vec![b"http/1.1".to_vec()])
             .with_session(session),
-        "loopback.example",
+        loopback(),
         &mut crng2,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -236,7 +236,7 @@ fn zero_rtt_rejected_on_stale_ticket_age() {
     let srng = HmacDrbg::<Sha256>::new(b"age0rtt-server-1", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -261,7 +261,7 @@ fn zero_rtt_rejected_on_stale_ticket_age() {
     let srng2 = HmacDrbg::<Sha256>::new(b"age0rtt-server-2", b"nonce", &[]);
     let mut client2 = ClientConnection::new_with_offer(
         client_config(roots2).with_session(session),
-        "loopback.example",
+        loopback(),
         &mut crng2,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -327,7 +327,7 @@ fn server_rejects_excess_early_data() {
     let srng = HmacDrbg::<Sha256>::new(b"0rtt-budget-s1", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -360,7 +360,7 @@ fn server_rejects_excess_early_data() {
     let srng2 = HmacDrbg::<Sha256>::new(b"0rtt-budget-s2", b"nonce", &[]);
     let mut client2 = ClientConnection::new_with_offer(
         client_config(roots2).with_session(session),
-        "loopback.example",
+        loopback(),
         &mut crng2,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -404,7 +404,7 @@ fn server_accepts_early_data_exactly_at_budget() {
     let srng = HmacDrbg::<Sha256>::new(b"0rtt-exact-s1", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -417,7 +417,7 @@ fn server_accepts_early_data_exactly_at_budget() {
     for split in [0, 17] {
         let mut peer = ClientConnection::new_with_offer(
             client_config(RootCertStore::new()).with_session(session.clone()),
-            "loopback.example",
+            loopback(),
             &mut crng,
             &[CipherSuite::AES_128_GCM_SHA256],
             &[NamedGroup::X25519],
@@ -450,7 +450,7 @@ fn server_accepts_early_data_exactly_at_budget() {
     let srng2 = HmacDrbg::<Sha256>::new(b"0rtt-exact-s2", b"nonce", &[]);
     let mut client2 = ClientConnection::new_with_offer(
         client_config(RootCertStore::new()).with_session(session),
-        "loopback.example",
+        loopback(),
         &mut crng2,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -495,7 +495,7 @@ fn server_rejects_app_data_after_eoed_before_finished() {
     let srng = HmacDrbg::<Sha256>::new(b"eoed-gap-s1", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -515,7 +515,7 @@ fn server_rejects_app_data_after_eoed_before_finished() {
     let srng2 = HmacDrbg::<Sha256>::new(b"eoed-gap-s2", b"nonce", &[]);
     let mut client2 = ClientConnection::new_with_offer(
         client_config(RootCertStore::new()).with_session(session),
-        "loopback.example",
+        loopback(),
         &mut crng2,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -605,7 +605,7 @@ fn rejected_early_data_falls_back_to_one_rtt() {
     let srng = HmacDrbg::<Sha256>::new(b"skip-ed-s1", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots.clone()),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -625,7 +625,7 @@ fn rejected_early_data_falls_back_to_one_rtt() {
     let mut crng2 = HmacDrbg::<Sha256>::new(b"skip-ed-c2", b"nonce", &[]);
     let mut client2 = ClientConnection::new_with_offer(
         client_config(roots).with_session(session),
-        "loopback.example",
+        loopback(),
         &mut crng2,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -677,7 +677,7 @@ fn server_requires_end_of_early_data_before_finished() {
     let srng = HmacDrbg::<Sha256>::new(b"eoed-req-s1", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots.clone()),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -697,7 +697,7 @@ fn server_requires_end_of_early_data_before_finished() {
     let mut crng2 = HmacDrbg::<Sha256>::new(b"eoed-req-c2", b"nonce", &[]);
     let mut client2 = ClientConnection::new_with_offer(
         client_config(roots).with_session(session),
-        "loopback.example",
+        loopback(),
         &mut crng2,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -741,7 +741,7 @@ fn accepted_early_data_does_not_capture_the_one_rtt_stream() {
     let srng = HmacDrbg::<Sha256>::new(b"eoed-s1", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots.clone()),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -759,7 +759,7 @@ fn accepted_early_data_does_not_capture_the_one_rtt_stream() {
     let mut crng2 = HmacDrbg::<Sha256>::new(b"eoed-c2", b"nonce", &[]);
     let mut client2 = ClientConnection::new_with_offer(
         client_config(roots).with_session(session),
-        "loopback.example",
+        loopback(),
         &mut crng2,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -857,7 +857,7 @@ fn zero_rtt_with_limits(original: Option<u16>, current: Option<u16>, oversized: 
         client_config(roots).configure(|opts| {
             opts.record_size_limit = Some(crate::tls::RecordSizeLimit::new(256).unwrap());
         }),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -900,7 +900,7 @@ fn zero_rtt_with_limits(original: Option<u16>, current: Option<u16>, oversized: 
                 opts.record_size_limit = Some(crate::tls::RecordSizeLimit::new(256).unwrap());
             })
             .with_session(session),
-        "loopback.example",
+        loopback(),
         &mut crng2,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -968,7 +968,7 @@ fn zero_rtt_replay_across_two_servers(window: Option<&crate::tls::ReplayWindow>)
     let srng = HmacDrbg::<Sha256>::new(b"rep-server-1", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -991,7 +991,7 @@ fn zero_rtt_replay_across_two_servers(window: Option<&crate::tls::ReplayWindow>)
     let mut crng_a = HmacDrbg::<Sha256>::new(b"rep-client-2a", b"nonce", &[]);
     let mut client_a = ClientConnection::new_with_offer(
         client_config(RootCertStore::new()).with_session(session.clone()),
-        "loopback.example",
+        loopback(),
         &mut crng_a,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],

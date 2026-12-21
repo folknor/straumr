@@ -13,7 +13,7 @@ fn close_notify_sets_received_flag() {
     let srng = HmacDrbg::<Sha256>::new(b"loopback-cn-server", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -55,7 +55,7 @@ fn close_notify_sets_received_flag_12() {
     let srng = HmacDrbg::<Sha256>::new(b"loopback12-cn-server", b"nonce", &[]);
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519, NamedGroup::SECP256R1],
@@ -96,7 +96,7 @@ fn tls12_send_after_own_close_notify_is_refused() {
     let srng = HmacDrbg::<Sha256>::new(b"close12-s", b"nonce", &[]);
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -327,12 +327,9 @@ fn tls12_client_closes_on_fatal_alert() {
     use crate::tls::{AlertDescription, ContentType, ProtocolVersion};
 
     let mut crng = HmacDrbg::<Sha256>::new(b"alert12-c", b"nonce", &[]);
-    let mut client = ClientConnection12::new(
-        client_config12(RootCertStore::new()),
-        "loopback.example",
-        &mut crng,
-    )
-    .unwrap();
+    let mut client =
+        ClientConnection12::new(client_config12(RootCertStore::new()), loopback(), &mut crng)
+            .unwrap();
     let _ch = client.write_tls();
 
     let mut rec = Vec::new();
@@ -411,7 +408,7 @@ fn tls12_server_closes_on_fatal_alert() {
     let mut crng = HmacDrbg::<Sha256>::new(b"alert12-c2", b"nonce", &[]);
     let mut client = crate::tls::conn::ClientConnection12::new(
         crate::tls::conn::ClientConfig12::new(RootCertStore::new()),
-        "loopback.example",
+        loopback(),
         &mut crng,
     )
     .unwrap();

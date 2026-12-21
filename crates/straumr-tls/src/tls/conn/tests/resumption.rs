@@ -15,8 +15,7 @@ fn accepts_post_handshake_new_session_ticket() {
 
     let mut crng = HmacDrbg::<Sha256>::new(b"nst-client", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"nst-server", b"nonce", &[]);
-    let mut client =
-        ClientConnection::new(client_config(roots), "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(client_config(roots), loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
 
     // Complete the handshake.
@@ -75,7 +74,7 @@ fn psk_resumption_two_phase() {
     let srng = HmacDrbg::<Sha256>::new(b"psk-server-1", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -104,7 +103,7 @@ fn psk_resumption_two_phase() {
     let srng2 = HmacDrbg::<Sha256>::new(b"psk-server-2", b"nonce", &[]);
     let mut client2 = ClientConnection::new_with_offer(
         client_config(roots2).with_session(session),
-        "loopback.example",
+        loopback(),
         &mut crng2,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -170,7 +169,7 @@ fn tls13_ticket_does_not_resume_under_another_sni() {
         let mut crng = HmacDrbg::<Sha256>::new(seed, b"c", &[]);
         let mut client = ClientConnection::new_with_offer(
             cfg,
-            name,
+            host(name),
             &mut crng,
             &[CipherSuite::AES_128_GCM_SHA256],
             &[NamedGroup::X25519],
@@ -189,7 +188,7 @@ fn tls13_ticket_does_not_resume_under_another_sni() {
     assert!(s2.psk_used(), "same SNI must resume");
     // Another name: the ticket does not open, full handshake.
     let mut moved = session;
-    moved.scope.server_name = "other.example".into();
+    moved.scope.server_name = host("other.example");
     let (_, s3) = run("other.example", Some(moved), b"sni-bind-3");
     assert!(!s3.psk_used(), "a ticket must not resume under another SNI");
 }
@@ -211,7 +210,7 @@ fn psk_binder_mismatch_rejected() {
     let srng = HmacDrbg::<Sha256>::new(b"badpsk-server-1", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -231,7 +230,7 @@ fn psk_binder_mismatch_rejected() {
     let srng2 = HmacDrbg::<Sha256>::new(b"badpsk-server-2", b"nonce", &[]);
     let mut client2 = ClientConnection::new_with_offer(
         client_config(roots2).with_session(session),
-        "loopback.example",
+        loopback(),
         &mut crng2,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -267,7 +266,7 @@ fn rejects_hrr_nonempty_session_id_echo() {
     let mut crng = HmacDrbg::<Sha256>::new(b"hrr-sid-client", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519, NamedGroup::SECP256R1],
@@ -320,8 +319,7 @@ fn rejects_malformed_new_session_ticket() {
 
     let mut crng = HmacDrbg::<Sha256>::new(b"badnst-client", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"badnst-server", b"nonce", &[]);
-    let mut client =
-        ClientConnection::new(client_config(roots), "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(client_config(roots), loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);
@@ -372,7 +370,7 @@ fn tls12_resumption_round_trip() {
     let srng = HmacDrbg::<Sha256>::new(b"tls12-resume-1s", b"nonce", &[]);
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -398,7 +396,7 @@ fn tls12_resumption_round_trip() {
     let srng = HmacDrbg::<Sha256>::new(b"tls12-resume-2s", b"nonce", &[]);
     let mut client2 = ClientConnection12::new_with_offer(
         client_config12(roots2).with_session(session),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -433,7 +431,7 @@ fn tls12_future_ticket_skew_and_full_handshake_fallback() {
         }
         let mut client = ClientConnection12::new_with_offer(
             cfg,
-            "loopback.example",
+            loopback(),
             &mut crng,
             &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
             &[NamedGroup::X25519],
@@ -473,7 +471,7 @@ fn tls12_resumption_falls_back_on_bad_ticket() {
     let srng = HmacDrbg::<Sha256>::new(b"tls12-bad-1s", b"nonce", &[]);
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -495,7 +493,7 @@ fn tls12_resumption_falls_back_on_bad_ticket() {
     let srng = HmacDrbg::<Sha256>::new(b"tls12-bad-2s", b"nonce", &[]);
     let mut client2 = ClientConnection12::new_with_offer(
         client_config12(roots2).with_session(session),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -532,7 +530,7 @@ fn tls12_stale_session_falls_back_when_server_has_no_tickets() {
     let srng = HmacDrbg::<Sha256>::new(b"tls12-notk-1s", b"nonce", &[]);
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -550,7 +548,7 @@ fn tls12_stale_session_falls_back_when_server_has_no_tickets() {
     let srng = HmacDrbg::<Sha256>::new(b"tls12-notk-2s", b"nonce", &[]);
     let mut client2 = ClientConnection12::new_with_offer(
         client_config12(roots2).with_session(session),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -601,7 +599,7 @@ fn tls12_resumption_echoes_the_client_session_id() {
     let srng = HmacDrbg::<Sha256>::new(b"tls12-sid-1s", b"nonce", &[]);
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -628,7 +626,7 @@ fn tls12_resumption_echoes_the_client_session_id() {
     let srng = HmacDrbg::<Sha256>::new(b"tls12-sid-2s", b"nonce", &[]);
     let mut client2 = ClientConnection12::new_with_offer(
         client_config12(roots2).with_session(session),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -669,7 +667,7 @@ fn tls12_resumption_ems_to_ems() {
     let srng = HmacDrbg::<Sha256>::new(b"ems-rt-1s", b"nonce", &[]);
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -691,7 +689,7 @@ fn tls12_resumption_ems_to_ems() {
     let srng2 = HmacDrbg::<Sha256>::new(b"ems-rt-2s", b"nonce", &[]);
     let mut client2 = ClientConnection12::new_with_offer(
         client_config12(roots2).with_session(session),
-        "loopback.example",
+        loopback(),
         &mut crng2,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -722,7 +720,7 @@ fn tls12_resumption_cross_ems_aborts() {
     let srng = HmacDrbg::<Sha256>::new(b"cross-ems-1s", b"nonce", &[]);
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -744,7 +742,7 @@ fn tls12_resumption_cross_ems_aborts() {
     let srng2 = HmacDrbg::<Sha256>::new(b"cross-ems-2s", b"nonce", &[]);
     let mut client2 = ClientConnection12::new_with_offer(
         client_config12(roots2).with_session(session),
-        "loopback.example",
+        loopback(),
         &mut crng2,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -812,7 +810,7 @@ fn tls12_client_refuses_a_second_new_session_ticket() {
     let mut crng = HmacDrbg::<Sha256>::new(b"nst12-dup-c", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"nst12-dup-s", b"nonce", &[]);
     let mut client =
-        ClientConnection12::new(client_config12(roots), "loopback.example", &mut crng).unwrap();
+        ClientConnection12::new(client_config12(roots), loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
 
     // Full server flight; the client answers with CKE+CCS+Finished and
@@ -894,7 +892,7 @@ fn stored_sessions_redact_secrets_in_debug() {
 
     let s = StoredSession {
         scope: SessionScope {
-            server_name: "h".into(),
+            server_name: host("h"),
             ticket: alloc::vec![0xAB; 16],
             lifetime_seconds: 60,
             received_at: 0,
@@ -919,7 +917,7 @@ fn stored_sessions_redact_secrets_in_debug() {
         scope: SessionScope {
             ticket: alloc::vec![0xAB; 16],
             received_at: crate::tls::connection::clock().unwrap(),
-            server_name: alloc::string::String::from("example.com"),
+            server_name: host("example.com"),
             chain_status: crate::tls::config::ChainStatus::Verified,
             lifetime_seconds: 0,
         },
@@ -984,7 +982,7 @@ fn tls13_no_auth_ticket_does_not_resume_on_mtls_required_listener() {
         let mut crng = HmacDrbg::<Sha256>::new(tag, b"c", &[]);
         ClientConnection::new_with_offer(
             cfg,
-            "loopback.example",
+            loopback(),
             &mut crng,
             &[CipherSuite::AES_128_GCM_SHA256],
             &[NamedGroup::X25519],
@@ -1050,7 +1048,7 @@ fn tls13_mtls_ticket_resumes_and_restores_peer_certificates() {
     let mut crng = HmacDrbg::<Sha256>::new(b"c4-13m-1", b"c", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots).configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc()))),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -1075,7 +1073,7 @@ fn tls13_mtls_ticket_resumes_and_restores_peer_certificates() {
         client_config(roots2)
             .configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc())))
             .with_session(session),
-        "loopback.example",
+        loopback(),
         &mut crng2,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -1112,7 +1110,7 @@ fn tls12_no_auth_ticket_does_not_resume_on_mtls_required_listener() {
     let mut crng = HmacDrbg::<Sha256>::new(b"c4-12-1", b"c", &[]);
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -1131,7 +1129,7 @@ fn tls12_no_auth_ticket_does_not_resume_on_mtls_required_listener() {
         let mut crng = HmacDrbg::<Sha256>::new(tag, b"c", &[]);
         ClientConnection12::new_with_offer(
             cfg,
-            "loopback.example",
+            loopback(),
             &mut crng,
             &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
             &[NamedGroup::X25519],
@@ -1189,7 +1187,7 @@ fn tls12_mtls_ticket_resumes_and_restores_peer_certificates() {
         let mut crng = HmacDrbg::<Sha256>::new(tag, b"c", &[]);
         let mut client = ClientConnection12::new_with_offer(
             ccfg,
-            "loopback.example",
+            loopback(),
             &mut crng,
             &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
             &[NamedGroup::X25519],
@@ -1330,7 +1328,7 @@ fn server_echoes_the_index_of_the_selected_psk_identity() {
     let srng = HmacDrbg::<Sha256>::new(b"psk-idx", b"s2", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots).with_session(session),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],

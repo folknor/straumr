@@ -37,7 +37,7 @@ fn server_raw_public_key_loopback() {
                 CertTypePreference::new(&[CertType::RawPublicKey, CertType::X509]);
         })
         .configure(|opts| opts.expected_raw_public_keys.push(spki.clone()));
-    let mut client = ClientConnection::new(client_cfg, "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(client_cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);
@@ -117,7 +117,7 @@ fn client_raw_public_key_mtls_loopback() {
 
     let mut crng = HmacDrbg::<Sha256>::new(b"crpk-client", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"crpk-server", b"nonce", &[]);
-    let mut client = ClientConnection::new(client_cfg, "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(client_cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);
@@ -186,7 +186,7 @@ fn server_rejects_untrusted_client_raw_public_key() {
 
         let mut crng = HmacDrbg::<Sha256>::new(b"crpk-untrusted-c", b"nonce", &[]);
         let srng = HmacDrbg::<Sha256>::new(b"crpk-untrusted-s", b"nonce", &[]);
-        let mut client = ClientConnection::new(client_cfg, "loopback.example", &mut crng).unwrap();
+        let mut client = ClientConnection::new(client_cfg, loopback(), &mut crng).unwrap();
         let mut server = ServerConnection::new(server_config, srng);
         for _ in 0..16 {
             let c = client.write_tls();
@@ -261,7 +261,7 @@ fn server_raw_public_key_allowlist_mismatch() {
             opts.server_cert_type_preference = CertTypePreference::new(&[CertType::RawPublicKey]);
         })
         .configure(|opts| opts.expected_raw_public_keys.push(pinned_spki));
-    let mut client = ClientConnection::new(client_cfg, "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(client_cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
 
     assert_eq!(
@@ -295,7 +295,7 @@ fn server_raw_public_key_empty_allowlist_rejects() {
         opts.server_cert_type_preference = CertTypePreference::new(&[CertType::RawPublicKey]);
     });
     // No add_expected_raw_public_key - allowlist intentionally empty.
-    let mut client = ClientConnection::new(client_cfg, "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(client_cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
 
     assert_eq!(
@@ -333,7 +333,7 @@ fn client_offering_only_raw_public_key_aborts_when_server_is_silent() {
             opts.server_cert_type_preference = CertTypePreference::new(&[CertType::RawPublicKey]);
         })
         .configure(|opts| opts.expected_raw_public_keys.push(spki));
-    let mut client = ClientConnection::new(client_cfg, "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(client_cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     server.suppress_server_cert_type_echo_for_test();
 
@@ -390,7 +390,7 @@ fn server_raw_public_key_no_overlap_fails() {
     let client_cfg = client_config(RootCertStore::new()).configure(|opts| {
         opts.server_cert_type_preference = CertTypePreference::new(&[CertType::RawPublicKey]);
     });
-    let mut client = ClientConnection::new(client_cfg, "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(client_cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
 
     // The server fails the CH; the client sees the resulting alert.
@@ -438,7 +438,7 @@ fn tls12_server_raw_public_key_loopback() {
         .configure(|opts| opts.expected_raw_public_keys.push(spki.clone()));
     let mut crng = HmacDrbg::<Sha256>::new(b"rpk12-client", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"rpk12-server", b"nonce", &[]);
-    let mut client = ClientConnection12::new(client_cfg, "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection12::new(client_cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
     try_drive_pair(&mut client, &mut server).unwrap();
     assert_eq!(
@@ -489,8 +489,7 @@ fn tls12_wrong_pinned_raw_public_key_is_refused() {
         };
         let mut crng = HmacDrbg::<Sha256>::new(b"rpk12-wrong-c", b"nonce", &[]);
         let srng = HmacDrbg::<Sha256>::new(b"rpk12-wrong-s", b"nonce", &[]);
-        let mut client =
-            ClientConnection12::new(client_cfg, "loopback.example", &mut crng).unwrap();
+        let mut client = ClientConnection12::new(client_cfg, loopback(), &mut crng).unwrap();
         let mut server = ServerConnection12::new(server_config, srng);
         try_drive_pair(&mut client, &mut server)
     }
@@ -581,8 +580,7 @@ fn tls12_client_raw_public_key_mtls_loopback() {
             .configure(|opts| opts.raw_public_key_spki = Some(client_spki));
         let mut crng = HmacDrbg::<Sha256>::new(b"crpk12-client", b"nonce", &[]);
         let srng = HmacDrbg::<Sha256>::new(b"crpk12-server", b"nonce", &[]);
-        let mut client =
-            ClientConnection12::new(client_cfg, "loopback.example", &mut crng).unwrap();
+        let mut client = ClientConnection12::new(client_cfg, loopback(), &mut crng).unwrap();
         let mut server = ServerConnection12::new(server_config, srng);
         try_drive_pair(&mut client, &mut server)?;
         client.send_application_data(b"crpk12").unwrap();
@@ -632,8 +630,7 @@ fn tls12_server_without_a_raw_public_key_refuses_a_raw_key_only_client() {
             .configure(|opts| opts.expected_raw_public_keys.push(alloc::vec![0x30, 0x00]));
         let mut crng = HmacDrbg::<Sha256>::new(b"rpk12-x509-c", b"nonce", &[]);
         let srng = HmacDrbg::<Sha256>::new(b"rpk12-x509-s", b"nonce", &[]);
-        let mut client =
-            ClientConnection12::new(client_cfg, "loopback.example", &mut crng).unwrap();
+        let mut client = ClientConnection12::new(client_cfg, loopback(), &mut crng).unwrap();
         let mut server = ServerConnection12::new(server_config, srng);
         try_drive_pair(&mut client, &mut server)?;
         assert_eq!(client.peer_certificates().unwrap().as_slice(), &[der][..]);

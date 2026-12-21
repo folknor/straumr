@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use straumr_tls::{
     der::pem_decode,
-    tls::{Config, CrlStore, Error, RootCertStore},
+    tls::{Config, CrlStore, Error, ReferenceName, RootCertStore},
     x509::{Certificate, Time},
 };
 
@@ -50,7 +50,10 @@ fn validate(t: &Value) -> Result<(), Error> {
     }
     if server {
         if let Some(name) = name {
-            cfg.verify_server_chain(&chain, name)?;
+            cfg.verify_server_chain(
+                &chain,
+                &ReferenceName::parse(name).ok_or(Error::BadCertificate)?,
+            )?;
         } else {
             cfg.verify_server_path(&chain)?;
         }

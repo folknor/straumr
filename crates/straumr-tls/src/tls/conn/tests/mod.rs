@@ -72,7 +72,7 @@ fn run_with(server: (ServerConfig, Vec<u8>), suites: &[CipherSuite], groups: &[N
 
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         suites,
         groups,
@@ -155,7 +155,7 @@ fn run_with12(server: (ServerConfig12, Vec<u8>), suites: &[CipherSuite], groups:
 
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         suites,
         groups,
@@ -284,7 +284,7 @@ fn drive_ems_handshake() -> (ClientConnection12, ServerConnection12<HmacDrbg<Sha
     let srng = HmacDrbg::<Sha256>::new(b"ems-s", b"nonce", &[]);
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -307,7 +307,7 @@ fn connected_pair_with_identity(
     let srng = HmacDrbg::<Sha256>::new(tag, b"s", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -325,7 +325,7 @@ fn x25519_client(tag: &[u8]) -> ClientConnection {
     let mut crng = HmacDrbg::<Sha256>::new(tag, b"nonce", &[]);
     ClientConnection::new_with_offer(
         client_config(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -372,7 +372,7 @@ fn hrr_psk_session(seed: &[u8], max_early_data: u32) -> (super::StoredSession, V
     let srng = HmacDrbg::<Sha256>::new(seed, b"s1", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -405,7 +405,7 @@ fn hrr_psk_pair(
     let srng = HmacDrbg::<Sha256>::new(seed, b"s2", &[]);
     let client = ClientConnection::new_with_offer_partial_shares(
         client_config(roots).with_session(session),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519, NamedGroup::SECP256R1],

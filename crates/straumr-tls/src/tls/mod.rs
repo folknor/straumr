@@ -27,6 +27,7 @@ mod secret;
 mod signer;
 mod version;
 
+pub use crate::ident::{DnsName, ReferenceName};
 pub use codec::{CertType, CertTypePreference};
 pub use config::{
     CertificateVerifier, ClientAuth, Clock, Config, ConfigBuilder, ConfigError, EntropySource,

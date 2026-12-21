@@ -6,34 +6,23 @@ use crate::tls::Error;
 #[cfg(test)]
 use crate::x509::Certificate;
 use crate::x509::cert::SubjectAltNames;
-use alloc::string::String;
 use core::net::IpAddr;
 
 #[path = "public_suffix.rs"]
 mod public_suffix;
 pub use public_suffix::is_public_suffix;
 
-/// Canonical spelling for SNI and session lookup.
-pub(crate) fn reference_name(host: &str) -> Result<String, Error> {
-    Ok(
-        match ReferenceName::parse(host).ok_or(Error::BadCertificate)? {
-            ReferenceName::Ip(ip) => alloc::format!("{ip}"),
-            ReferenceName::Dns(name) => name,
-        },
-    )
-}
-
 /// RFC 9525 uses only SAN identities. A CN cannot substitute for a SAN.
 #[cfg(test)]
 pub(crate) fn verify_hostname(cert: &Certificate, host: &str) -> Result<(), Error> {
     cert.sans()
         .map_err(|_| Error::BadCertificate)?
-        .verify_hostname(host)
+        .verify_hostname(&ReferenceName::parse(host).ok_or(Error::BadCertificate)?)
 }
 
 impl SubjectAltNames<'_> {
-    pub(crate) fn verify_hostname(&self, host: &str) -> Result<(), Error> {
-        let matched = match ReferenceName::parse(host).ok_or(Error::BadCertificate)? {
+    pub(crate) fn verify_hostname(&self, host: &ReferenceName) -> Result<(), Error> {
+        let matched = match host {
             ReferenceName::Ip(ip) => self.ips.iter().any(|san| match (san, ip) {
                 (crate::x509::SanIp::V4(a), IpAddr::V4(b)) => *a == b.octets(),
                 (crate::x509::SanIp::V6(a), IpAddr::V6(b)) => *a == b.octets(),
@@ -42,7 +31,7 @@ impl SubjectAltNames<'_> {
             ReferenceName::Dns(name) => self
                 .dns
                 .iter()
-                .any(|pattern| dns_name_matches(pattern, &name)),
+                .any(|pattern| dns_name_matches(pattern, name.as_str())),
         };
         if matched {
             Ok(())
@@ -50,11 +39,6 @@ impl SubjectAltNames<'_> {
             Err(Error::CertificateNameMismatch)
         }
     }
-}
-
-pub(crate) fn is_ip_literal(host: &str) -> bool {
-    host.parse::<core::net::IpAddr>().is_ok()
-        || (!host.contains(':') && looks_like_ip_literal(host))
 }
 
 /// Matches a certificate dNSName `pattern` against `host`, case-insensitively,
@@ -261,10 +245,10 @@ mod tests {
             assert!(verify_hostname(&cert, bad).is_err(), "{bad:?}");
         }
         // Still IP-shaped, so still never sent as SNI.
-        assert!(is_ip_literal("10.0.0.1"));
-        assert!(is_ip_literal("010.0.0.1"));
-        assert!(is_ip_literal("::1"));
-        assert!(!is_ip_literal("ip.example"));
+        assert!(looks_like_ip_literal("10.0.0.1"));
+        assert!(looks_like_ip_literal("010.0.0.1"));
+        assert!(looks_like_ip_literal("::1"));
+        assert!(!looks_like_ip_literal("ip.example"));
     }
 
     /// Regression: `inet_aton` short forms (`10.1`, `2130706433`, `0x7f.1`)
@@ -313,11 +297,11 @@ mod tests {
     #[test]
     fn dns_matcher_refuses_inet_aton_forms_and_empty_labels() {
         for host in ["10.1", "2130706433", "0x7f.1", "0x7f000001", "127.0.1"] {
-            assert!(is_ip_literal(host), "{host:?}");
+            assert!(looks_like_ip_literal(host), "{host:?}");
             assert!(!dns_name_matches(host, host), "{host:?}");
         }
-        assert!(!is_ip_literal("1password.com"));
-        assert!(!is_ip_literal("123.example"));
+        assert!(!looks_like_ip_literal("1password.com"));
+        assert!(!looks_like_ip_literal("123.example"));
         assert!(dns_name_matches("1password.com", "1password.com"));
         assert!(dns_name_matches("123.example", "123.example"));
         assert!(dns_name_matches("victim.com", "victim.com."));

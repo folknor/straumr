@@ -346,7 +346,7 @@ fn interop_node_https() {
     use straumr_tls::{
         ec::{BoxedEcdsaPrivateKey, CurveId},
         rng::OsRng,
-        tls::RootCertStore,
+        tls::{AlertDescription, RootCertStore},
         x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
     };
     if !straumr_test_support::has_peer("node") {
@@ -409,13 +409,13 @@ lines.on("close",()=>process.exit(0))
         };
         assert!(matches!(
             BlockingClient::new(cfg.clone()).send(peer.get("/")),
-            Err(e) if e.kind() == ErrorKind::OriginTls
+            Err(e) if e.kind() == ErrorKind::OriginCertificate(AlertDescription::UnknownCa)
         ));
         cfg.connector = Arc::new(Direct(TlsPolicy::with_roots(roots.clone())));
         let c = BlockingClient::new(cfg.clone());
         assert!(matches!(
             c.send(Request::get("https://wrong.invalid/").unwrap()),
-            Err(e) if e.kind() == ErrorKind::OriginTls
+            Err(e) if e.kind() == ErrorKind::OriginCertificate(AlertDescription::BadCertificate)
         ));
         let r = c.send(peer.get("/")).unwrap();
         assert_eq!(r.protocol, protocol);

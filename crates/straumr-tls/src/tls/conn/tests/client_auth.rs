@@ -45,7 +45,7 @@ fn rsa_client_certificates_under_mtls() {
         let srng = HmacDrbg::<Sha256>::new(b"mtls-rsa-server-rng", b"nonce", &[]);
         let mut client = ClientConnection::new_with_offer(
             client_config(roots).configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc))),
-            "loopback.example",
+            loopback(),
             &mut crng,
             &[CipherSuite::AES_128_GCM_SHA256],
             &[NamedGroup::X25519],
@@ -108,7 +108,7 @@ fn mtls_required_round_trip() {
     let srng = HmacDrbg::<Sha256>::new(b"mtls-server-rng", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots).configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc))),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -192,7 +192,7 @@ fn mtls_rejects_untrusted_client() {
     let srng = HmacDrbg::<Sha256>::new(b"mtls-bad-server", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots).configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc))),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -245,7 +245,7 @@ fn mtls_optional_no_cert() {
     let srng = HmacDrbg::<Sha256>::new(b"mtls-opt-server", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -305,7 +305,7 @@ fn tls12_mtls_required_roundtrip() {
     let srng = HmacDrbg::<Sha256>::new(b"mtls12-server-rng", b"nonce", &[]);
     let mut client = ClientConnection12::new_with_offer(
         client_cfg,
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -377,7 +377,7 @@ fn tls12_rsa_client_certificate_verify_falls_back_to_pkcs1() {
         client_config12(roots).configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc)));
     let mut crng = HmacDrbg::<Sha256>::new(b"pkcs1-cv-c", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"pkcs1-cv-s", b"nonce", &[]);
-    let mut client = ClientConnection12::new(client_cfg, "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection12::new(client_cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
     pump12_with(&mut client, &mut server, |_, _| {}).unwrap();
     assert!(!client.is_handshaking() && !server.is_handshaking());
@@ -428,7 +428,7 @@ fn tls12_mtls_optional_with_cert() {
     let srng = HmacDrbg::<Sha256>::new(b"mtls12-opt-s-rng", b"nonce", &[]);
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots).configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc))),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -458,7 +458,7 @@ fn tls12_mtls_optional_without_cert() {
     let srng = HmacDrbg::<Sha256>::new(b"mtls12-empty-s", b"nonce", &[]);
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots), // no client_cert
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -486,7 +486,7 @@ fn tls12_mtls_required_no_cert_rejected() {
     let srng = HmacDrbg::<Sha256>::new(b"mtls12-req-no-s", b"nonce", &[]);
     let mut client = ClientConnection12::new_with_offer(
         client_config12(roots),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -552,7 +552,7 @@ fn server_rejects_client_cert_verify_scheme_it_did_not_offer() {
     let srng = HmacDrbg::<Sha256>::new(b"cv-scheme-s", b"nonce", &[]);
     let mut client = ClientConnection::new_with_offer(
         client_config(roots).configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc))),
-        "loopback.example",
+        loopback(),
         &mut crng,
         &[CipherSuite::AES_128_GCM_SHA256],
         &[NamedGroup::X25519],
@@ -649,7 +649,7 @@ fn server_rejects_client_cert_verify_under_the_wrong_rsa_pss_family() {
         let srng = HmacDrbg::<Sha256>::new(b"pss-family-s", b"nonce", &[]);
         let mut client = ClientConnection::new_with_offer(
             client_config(roots).configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc))),
-            "loopback.example",
+            loopback(),
             &mut crng,
             &[CipherSuite::AES_128_GCM_SHA256],
             &[NamedGroup::X25519],

@@ -38,7 +38,7 @@ pub(crate) struct VerifiedServer {
 pub(crate) fn verify_server(
     trust: &Trust<'_>,
     chain: &crate::tls::CertChain,
-    name: &str,
+    name: &crate::tls::ReferenceName,
     time: &Time,
 ) -> Result<VerifiedServer, Error> {
     let path = Verifier::new(
@@ -238,7 +238,7 @@ pub(crate) enum PeerRole {
 pub(crate) fn run_certificate_verifier(
     verifier: &Option<alloc::sync::Arc<dyn crate::tls::CertificateVerifier>>,
     chain: &crate::tls::CertChain,
-    server_name: Option<&str>,
+    server_name: Option<&crate::tls::ReferenceName>,
     status: crate::tls::config::ChainStatus,
     role: PeerRole,
     ocsp_response: Option<&[u8]>,

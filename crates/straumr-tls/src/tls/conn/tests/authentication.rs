@@ -34,7 +34,7 @@ fn rsa_pss_spki_server_negotiates_rsa_pss_pss_schemes() {
         let srng = HmacDrbg::<Sha256>::new(b"loopback-pss-server", b"nonce", &[]);
         let mut client = ClientConnection::new_with_offer(
             client_config(roots),
-            "loopback.example",
+            loopback(),
             &mut crng,
             &[CipherSuite::AES_128_GCM_SHA256],
             &[NamedGroup::X25519],
@@ -66,7 +66,7 @@ fn rejects_wrong_hostname() {
     let srng = HmacDrbg::<Sha256>::new(b"hostname-server", b"nonce", &[]);
     // The server cert is for "loopback.example"; connect to a different name.
     let mut client =
-        ClientConnection::new(client_config(roots), "attacker.example", &mut crng).unwrap();
+        ClientConnection::new(client_config(roots), host("attacker.example"), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
 
     assert_eq!(
@@ -88,7 +88,7 @@ fn rejects_expired_certificate() {
 
     let mut crng = HmacDrbg::<Sha256>::new(b"expiry-client", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"expiry-server", b"nonce", &[]);
-    let mut client = ClientConnection::new(config, "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
 
     assert_eq!(
@@ -120,7 +120,7 @@ fn stapled_crl_no_revocation() {
 
     let mut crng = HmacDrbg::<Sha256>::new(b"staple-ok-client", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"staple-ok-server", b"nonce", &[]);
-    let mut client = ClientConnection::new(config, "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);
@@ -151,7 +151,7 @@ fn stapled_crl_revokes_leaf() {
 
     let mut crng = HmacDrbg::<Sha256>::new(b"staple-rev-client", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"staple-rev-server", b"nonce", &[]);
-    let mut client = ClientConnection::new(config, "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     assert_eq!(
         drive_until_client_error(&mut client, &mut server),
@@ -170,7 +170,7 @@ fn no_staple_handshake_unchanged() {
     config.options().verification_time = Some(Time::utc(2026, 5, 1, 0, 0, 0));
     let mut crng = HmacDrbg::<Sha256>::new(b"staple-none-c", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"staple-none-s", b"nonce", &[]);
-    let mut client = ClientConnection::new(config, "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     drive_pair(&mut client, &mut server);
     assert!(!client.is_handshaking());
@@ -196,7 +196,7 @@ fn stapled_crl_skipped_when_verification_disabled() {
     config.options().chain_status = crate::tls::config::ChainStatus::Unchecked;
     let mut crng = HmacDrbg::<Sha256>::new(b"staple-noverify-c", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"staple-noverify-s", b"nonce", &[]);
-    let mut client = ClientConnection::new(config, "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     drive_pair(&mut client, &mut server);
     assert!(!client.is_handshaking());
@@ -236,7 +236,7 @@ fn stapled_ocsp_good() {
 
     let mut crng = HmacDrbg::<Sha256>::new(b"ocsp-good-c", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"ocsp-good-s", b"nonce", &[]);
-    let mut client = ClientConnection::new(config, "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
 
     drive_pair(&mut client, &mut server);
@@ -278,7 +278,7 @@ fn stapled_ocsp_revoked() {
 
     let mut crng = HmacDrbg::<Sha256>::new(b"ocsp-rev-c", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"ocsp-rev-s", b"nonce", &[]);
-    let mut client = ClientConnection::new(config, "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     assert_eq!(
         drive_until_client_error(&mut client, &mut server),
@@ -318,7 +318,7 @@ fn stapled_ocsp_expired_rejected() {
 
     let mut crng = HmacDrbg::<Sha256>::new(b"ocsp-exp-c", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"ocsp-exp-s", b"nonce", &[]);
-    let mut client = ClientConnection::new(config, "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection::new(config, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection::new(server_config, srng);
     assert_eq!(
         drive_until_client_error(&mut client, &mut server),
@@ -392,7 +392,7 @@ fn tls12_stapled_ocsp_good() {
 
     let mut crng = HmacDrbg::<Sha256>::new(b"tls12-ocsp-good-c", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"tls12-ocsp-good-s", b"nonce", &[]);
-    let mut client = ClientConnection12::new(cfg, "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection12::new(cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
     drive_pair(&mut client, &mut server);
     assert!(!client.is_handshaking(), "client did not finish");
@@ -434,7 +434,7 @@ fn tls12_stapled_ocsp_revoked() {
 
     let mut crng = HmacDrbg::<Sha256>::new(b"tls12-ocsp-rev-c", b"nonce", &[]);
     let srng = HmacDrbg::<Sha256>::new(b"tls12-ocsp-rev-s", b"nonce", &[]);
-    let mut client = ClientConnection12::new(cfg, "loopback.example", &mut crng).unwrap();
+    let mut client = ClientConnection12::new(cfg, loopback(), &mut crng).unwrap();
     let mut server = ServerConnection12::new(server_config, srng);
     assert_eq!(
         drive_until_client_error(&mut client, &mut server),

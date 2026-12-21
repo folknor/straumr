@@ -4,7 +4,7 @@ use straumr_tls::{
     ec::{BoxedEcdsaPrivateKey, CurveId},
     rng::{OsRng, RngCore},
     rsa::Ps256Signer,
-    tls::{Config, RootCertStore},
+    tls::{Config, ReferenceName, RootCertStore},
     x509::{
         CertSigner, Certificate, DistinguishedName as Name, Extension, GeneralName as San,
         KeyUsageBits as Ku, Time, Validity, extension::*, oid,
@@ -42,7 +42,9 @@ fn pki_names_and_loopback() {
         "SÆHRIMNIR.test.",
         "saehrimnir.test",
     ] {
-        roots.verify_server(&chain, host, &now()).unwrap();
+        roots
+            .verify_server(&chain, &ReferenceName::parse(host).unwrap(), &now())
+            .unwrap();
     }
     for host in [
         "127.1",
@@ -54,10 +56,11 @@ fn pki_names_and_loopback() {
         "localhost..",
         "localhost\0",
         "*.test",
-        "saehrimnir.test.attacker",
     ] {
-        assert!(roots.verify_server(&chain, host, &now()).is_err(), "{host}");
+        assert!(ReferenceName::parse(host).is_none(), "{host}");
     }
+    let attacker = ReferenceName::parse("saehrimnir.test.attacker").unwrap();
+    assert!(roots.verify_server(&chain, &attacker, &now()).is_err());
     Config::builder()
         .try_identity(chain.to_vec(), straumr_tls::tls::SigningKey::Ecdsa(k))
         .unwrap();
@@ -273,7 +276,7 @@ fn pki_openssl_differential() {
             g.roots()
                 .verify_server(
                     &[leaf.to_der().to_vec(), inter.to_der().to_vec()],
-                    name,
+                    &ReferenceName::parse(name).unwrap(),
                     &time
                 )
                 .is_ok(),
@@ -298,7 +301,7 @@ fn pki_alternate_paths_and_mutations() {
         )
         .to_der()
         .to_vec();
-    let host = "api.svc.example";
+    let host = &ReferenceName::parse("api.svc.example").unwrap();
     let leaf = g.leaf.to_der().to_vec();
     let loop_ca = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&g.issuer),
@@ -407,7 +410,7 @@ fn pki_public_hosts() {
                     })
                     .collect();
                 assert_eq!(
-                    cfg.verify_server_chain(&chain, host),
+                    cfg.verify_server_chain(&chain, &ReferenceName::parse(host).unwrap()),
                     Err(expected),
                     "{host}"
                 );

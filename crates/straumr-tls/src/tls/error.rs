@@ -272,13 +272,8 @@ pub enum Error {
     /// leaf certificate. Maps to `bad_certificate` - the staple cannot be
     /// trusted, so the chain cannot be admitted under stapling.
     OcspResponseInvalid,
-    /// A client `Config` was passed to [`crate::tls::Connection::client`]
-    /// without a `server_name`. The reference identifier is required both
-    /// for the outbound SNI extension (RFC 6066 §3) and as the verification
-    /// reference for the peer certificate's SANs (RFC 6125 §6.4), so we
-    /// fail-closed at construction rather than silently substituting a
-    /// default like `"localhost"` (which would misdirect hostname
-    /// verification and surface as an opaque `BadCertificate` later).
+    /// A verifying client was configured without a reference identity.
+    /// Neither a missing name nor an empty string identifies a peer.
     MissingServerName,
     /// The [`Config`](crate::tls::Config) handed to a connection constructor
     /// cannot be used: the same refusal
@@ -476,9 +471,10 @@ impl Error {
         }
     }
 
-    /// Restrict the wire mapping to errors about a peer certificate.
-    #[cfg(feature = "system-trust")]
-    pub(crate) fn certificate_alert(&self) -> Option<AlertDescription> {
+    /// The TLS alert for a local refusal of the peer certificate. Built-in
+    /// and platform verifiers use the same mapping. An alert received from
+    /// the peer does not indicate a local certificate refusal.
+    pub fn certificate_rejection(&self) -> Option<AlertDescription> {
         self.is_certificate_error().then(|| self.alert())
     }
 }

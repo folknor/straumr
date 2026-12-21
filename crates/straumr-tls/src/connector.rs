@@ -144,11 +144,21 @@ impl<T: Transport> Connector<T> for TlsConnector {
             .uri
             .host()
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        let host = host
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(host);
-        let cfg = self.base()?.with_server_name(host);
+        // URI brackets denote IPv6 only. Never turn bracketed input into DNS.
+        let name = match host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            Some(ip) => ip
+                .parse::<core::net::Ipv6Addr>()
+                .ok()
+                .map(|ip| crate::tls::ReferenceName::Ip(ip.into())),
+            None => crate::tls::ReferenceName::parse(host),
+        }
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                crate::tls::ConfigError::InvalidServerName,
+            )
+        })?;
+        let cfg = self.base()?.with_server_name(name);
         // Errors stay as ureq and callers recognise them (a timeout, a
         // certificate error to downcast); wrapping them to add the host
         // would hide both, so the host is the caller's to add.

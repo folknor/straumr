@@ -7,10 +7,12 @@ use crate::tls::{AlertDescription, Error};
 ///
 /// RFC 6066 §3: "Literal IPv4 and IPv6 addresses are not permitted in
 /// HostName", so an IP-literal reference identity - still verified against
-/// the certificate's iPAddress SAN entries - is never sent. An empty name
-/// (no identity, verification off) is omitted as well.
-pub(crate) fn sni_host_name(server_name: &str) -> Option<&str> {
-    (!server_name.is_empty() && !crate::tls::pki::is_ip_literal(server_name)).then_some(server_name)
+/// the certificate's iPAddress SAN entries - is never sent.
+pub(crate) fn sni_host_name(server_name: Option<&crate::tls::ReferenceName>) -> Option<&str> {
+    match server_name {
+        Some(crate::tls::ReferenceName::Dns(name)) => Some(name.as_str()),
+        Some(crate::tls::ReferenceName::Ip(_)) | None => None,
+    }
 }
 
 /// Only a terminal state needs to remember whether authentication

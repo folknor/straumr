@@ -1,11 +1,11 @@
 //! Stored client sessions and their eligibility for a later ClientHello.
 
 use crate::tls::Clock;
+use crate::tls::ReferenceName;
 use crate::tls::SupportedCipherSuite;
 use crate::tls::crypto::HashAlg;
 use crate::tls::limits::{MAX_SESSION_TICKET_LEN, SESSION_LIFETIME_MAX_12, TICKET_LIFETIME_MAX};
 use crate::zeroize::Zeroizing;
-use alloc::string::String;
 use alloc::vec::Vec;
 
 #[derive(Clone)]
@@ -67,7 +67,7 @@ fn within_lifetime(start: u64, now: u64, lifetime: u32) -> bool {
 /// presents no server certificate, so name and verification mode must match.
 #[derive(Clone)]
 pub(crate) struct SessionScope {
-    pub server_name: String,
+    pub server_name: Option<ReferenceName>,
     pub chain_status: crate::tls::config::ChainStatus,
     pub ticket: Vec<u8>,
     /// Unix seconds, independent of any pinned certificate time.
@@ -78,7 +78,7 @@ pub(crate) struct SessionScope {
 impl SessionScope {
     pub fn capture(
         version: SessionVersion,
-        name: &str,
+        name: Option<&ReferenceName>,
         verified: crate::tls::config::ChainStatus,
         clock: &dyn Clock,
         ticket: Vec<u8>,
@@ -88,7 +88,7 @@ impl SessionScope {
             return None;
         }
         Some(Self {
-            server_name: name.into(),
+            server_name: name.cloned(),
             chain_status: verified,
             ticket,
             received_at: clock.unix_seconds()?,
@@ -99,12 +99,12 @@ impl SessionScope {
     fn offerable(
         &self,
         version: SessionVersion,
-        name: &str,
+        name: Option<&ReferenceName>,
         verified: crate::tls::config::ChainStatus,
         now: Option<u64>,
     ) -> bool {
         version.cacheable(&self.ticket, self.lifetime_seconds)
-            && self.server_name.eq_ignore_ascii_case(name)
+            && self.server_name.as_ref() == name
             && self.chain_status == verified
             && now.is_some_and(|now| {
                 within_lifetime(
@@ -134,7 +134,7 @@ impl core::fmt::Debug for SessionScope {
 impl StoredSession {
     pub fn offerable(
         &self,
-        name: &str,
+        name: Option<&ReferenceName>,
         verified: crate::tls::config::ChainStatus,
         now: Option<u64>,
     ) -> bool {
@@ -150,7 +150,7 @@ impl StoredSession12 {
 
     pub fn offerable(
         &self,
-        name: &str,
+        name: Option<&ReferenceName>,
         verified: crate::tls::config::ChainStatus,
         now: Option<u64>,
     ) -> bool {
@@ -249,7 +249,32 @@ impl core::fmt::Debug for StoredSession12 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tls::conn::resume::FixedClock;
+    use crate::tls::conn::{host, resume::FixedClock};
+
+    #[test]
+    fn tickets_bind_the_normalized_identity_even_without_sni() {
+        use crate::tls::config::ChainStatus::Unchecked;
+        for (original, equivalent, different) in [
+            ("BÜCHER.example.", "xn--bcher-kva.example", "bucher.example"),
+            ("0:0:0:0:0:0:0:1", "::1", "::2"),
+            ("127.0.0.1", "127.0.0.1", "::ffff:127.0.0.1"),
+        ] {
+            for version in [SessionVersion::Tls12 { ems: true }, SessionVersion::Tls13] {
+                let scope = SessionScope::capture(
+                    version,
+                    host(original).as_ref(),
+                    Unchecked,
+                    &FixedClock(Some(1)),
+                    alloc::vec![1],
+                    30,
+                )
+                .unwrap();
+                assert!(scope.offerable(version, host(equivalent).as_ref(), Unchecked, Some(2)));
+                assert!(!scope.offerable(version, host(different).as_ref(), Unchecked, Some(2)));
+                assert!(!scope.offerable(version, None, Unchecked, Some(2)));
+            }
+        }
+    }
 
     #[test]
     fn session_scope_checks_receipt_and_offer_at_both_age_limits() {
@@ -258,7 +283,7 @@ mod tests {
         let capture = |version, size, lifetime, now| {
             SessionScope::capture(
                 version,
-                "Example.org",
+                host("Example.org").as_ref(),
                 crate::tls::config::ChainStatus::Verified,
                 &FixedClock(now),
                 alloc::vec![1; size],
@@ -281,7 +306,7 @@ mod tests {
             let offered = |now| {
                 scope.offerable(
                     version,
-                    "example.ORG",
+                    host("example.ORG").as_ref(),
                     crate::tls::config::ChainStatus::Verified,
                     now,
                 )
@@ -293,20 +318,20 @@ mod tests {
             assert!(!offered(None));
             assert!(!scope.offerable(
                 version,
-                "example.org",
+                host("example.org").as_ref(),
                 crate::tls::config::ChainStatus::Unchecked,
                 Some(1)
             ));
             assert!(!scope.offerable(
                 version,
-                "other.org",
+                host("other.org").as_ref(),
                 crate::tls::config::ChainStatus::Verified,
                 Some(1)
             ));
             scope.ticket.clear();
             assert!(!scope.offerable(
                 version,
-                "example.org",
+                host("example.org").as_ref(),
                 crate::tls::config::ChainStatus::Verified,
                 Some(1)
             ));

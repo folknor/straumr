@@ -344,11 +344,12 @@ impl Pki {
     )
 )]
 fn ask(chain: &[Vec<u8>], name: &str, extras: &[&Certificate]) -> Result<(), Option<Alert>> {
+    let name = crate::tls::ReferenceName::parse(name).ok_or(None)?;
     let ders = extras.iter().map(|c| c.to_der().to_vec());
     #[cfg(windows)]
     {
         let extras: Vec<_> = ders.map(|d| Extra::parse(d).unwrap()).collect();
-        super::windows::check(chain, name, None, Some(&on_windows::wall()), &extras).map_err(Some)
+        super::windows::check(chain, &name, None, Some(&on_windows::wall()), &extras).map_err(Some)
     }
     #[cfg(target_os = "macos")]
     {
@@ -363,7 +364,7 @@ fn ask(chain: &[Vec<u8>], name: &str, extras: &[&Certificate]) -> Result<(), Opt
         verifier
             .verify(&PeerCertificates {
                 chain: &crate::tls::CertChain::new(chain.to_vec()).ok_or(None)?,
-                server_name: Some(name),
+                server_name: Some(&name),
                 verified: false,
                 peer_is_server: true,
                 ocsp_response: None,
@@ -378,7 +379,7 @@ fn ask(chain: &[Vec<u8>], name: &str, extras: &[&Certificate]) -> Result<(), Opt
             .system_trust(&trust)
             .build()
             .unwrap()
-            .verify_server_chain(chain, name)
+            .verify_server_chain(chain, &name)
             .map_err(|e| e.certificate_rejection())
     }
 }
@@ -454,7 +455,10 @@ fn system_from_sources() {
         .system_trust(&trust)
         .build()
         .unwrap()
-        .verify_server_chain(&[cert.to_der().to_vec()], "localhost")
+        .verify_server_chain(
+            &[cert.to_der().to_vec()],
+            &crate::tls::ReferenceName::parse("localhost").unwrap(),
+        )
         .unwrap();
     let absent = dir.path().join("absent.pem");
     let missing = SystemTrust::from_sources(Some(&absent), Some(&[]), none());
@@ -497,7 +501,13 @@ mod on_windows {
         );
         let at = wall();
         let check = |staple| {
-            super::super::windows::check(&chain, "server.example", staple, Some(&at), &extras)
+            super::super::windows::check(
+                &chain,
+                &crate::tls::ReferenceName::parse("server.example").unwrap(),
+                staple,
+                Some(&at),
+                &extras,
+            )
         };
         assert_eq!(check(Some(&revoked)), Err(Alert::CertificateRevoked));
         // Windows may remember the answer for a serial number. This half only
@@ -506,7 +516,13 @@ mod on_windows {
         let good = sign(OcspResponseBuilder::good(&leaf, &pki.middle, now, until).unwrap());
         let chain = pki.chain(&leaf);
         assert_eq!(
-            super::super::windows::check(&chain, "server.example", Some(&good), Some(&at), &extras),
+            super::super::windows::check(
+                &chain,
+                &crate::tls::ReferenceName::parse("server.example").unwrap(),
+                Some(&good),
+                Some(&at),
+                &extras
+            ),
             Ok(())
         );
     }
@@ -528,7 +544,13 @@ mod on_windows {
         let chain = pki.chain(&pki.leaf(&years(2024, 2044), oid::ID_KP_SERVER_AUTH));
         let extras = [Extra::parse(pki.root.to_der().to_vec()).unwrap()];
         let at = |time: Option<&Time>| {
-            super::super::windows::check(&chain, "server.example", None, time, &extras)
+            super::super::windows::check(
+                &chain,
+                &crate::tls::ReferenceName::parse("server.example").unwrap(),
+                None,
+                time,
+                &extras,
+            )
         };
         assert_eq!(at(Some(&wall())), Ok(()));
         let later = Time::utc(2050, 1, 1, 0, 0, 0);

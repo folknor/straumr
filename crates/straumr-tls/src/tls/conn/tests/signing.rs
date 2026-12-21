@@ -137,8 +137,7 @@ fn tls12_eddsa_identities_both_ends() {
         let mut crng = HmacDrbg::<Sha256>::new(b"eddsa12-client-rng", b"nonce", &[]);
         let srng = HmacDrbg::<Sha256>::new(b"eddsa12-server-rng", b"nonce", &[]);
         // Every suite offered: the server must land on an ECDSA one.
-        let mut client =
-            ClientConnection12::new(client_cfg, "loopback.example", &mut crng).unwrap();
+        let mut client = ClientConnection12::new(client_cfg, loopback(), &mut crng).unwrap();
         let mut server = ServerConnection12::new(server_config, srng);
         pump12_with(&mut client, &mut server, |_, _| {}).unwrap();
         assert!(!client.is_handshaking() && !server.is_handshaking());
@@ -215,8 +214,7 @@ fn tls12_server_polices_the_certificate_verify_scheme() {
             .configure(|opts| opts.identity = Some(alloc::sync::Arc::new(cc)));
         let mut crng = HmacDrbg::<Sha256>::new(b"cv-scheme-c", b"nonce", &[]);
         let srng = HmacDrbg::<Sha256>::new(b"cv-scheme-s", b"nonce", &[]);
-        let mut client =
-            ClientConnection12::new(client_cfg, "loopback.example", &mut crng).unwrap();
+        let mut client = ClientConnection12::new(client_cfg, loopback(), &mut crng).unwrap();
         let mut server = ServerConnection12::new(server_config, srng);
         let mut patched = false;
         let r = pump12_with(&mut client, &mut server, |from_server, flight| {
@@ -258,8 +256,7 @@ fn tls12_rsa_server_falls_back_to_pkcs1() {
             Some(offer.iter().map(|&c| SignatureScheme(c)).collect());
         let mut crng = HmacDrbg::<Sha256>::new(b"pkcs1-fallback-c", b"nonce", &[]);
         let srng = HmacDrbg::<Sha256>::new(b"pkcs1-fallback-s", b"nonce", &[]);
-        let mut client =
-            ClientConnection12::new(client_cfg, "loopback.example", &mut crng).unwrap();
+        let mut client = ClientConnection12::new(client_cfg, loopback(), &mut crng).unwrap();
         let mut server = ServerConnection12::new(server_config, srng);
         let r = pump12_with(&mut client, &mut server, |_, _| {});
         match expected {

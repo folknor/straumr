@@ -1,13 +1,11 @@
 //! Resumption evidence: what a client keeps with a session about the
 //! server it authenticated, and the rule for offering that session again.
 
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::super::config::Config;
 use super::super::conn::ResumptionSessionKind;
-use super::super::error::Error;
 
 /// An opaque, resumable TLS session captured from a completed
 /// client handshake.
@@ -43,7 +41,6 @@ impl ResumptionSession {
     pub(super) fn valid(
         &self,
         config: &Config,
-        name: Option<&str>,
         now: u64,
         verified: crate::tls::config::ChainStatus,
     ) -> bool {
@@ -54,7 +51,7 @@ impl ResumptionSession {
         if verified == crate::tls::config::ChainStatus::Unchecked {
             return true;
         }
-        let Some(name) = name else {
+        let Some(name) = config.server_name.as_ref() else {
             return false;
         };
         let time = config
@@ -83,19 +80,14 @@ impl ResumptionSession {
 }
 
 /// What one client connection takes from its configuration beyond the
-/// shared engine configurations: the normalised server name, the session
-/// it offers (if still usable) and how to capture the next one.
+/// shared engine configurations: the session it offers (if still usable)
+/// and how to capture the next one.
 pub(super) struct PreparedClient {
-    pub(super) name: Option<String>,
     pub(super) resumption: Option<ResumptionSession>,
     pub(super) capture: Option<Capture>,
 }
 
-pub(super) fn prepare_client(cfg: &Config) -> Result<PreparedClient, Error> {
-    let name = match cfg.server_name.as_deref() {
-        Some(name) if !name.is_empty() => Some(super::super::pki::reference_name(name)?),
-        other => other.map(String::from),
-    };
+pub(super) fn prepare_client(cfg: &Config) -> PreparedClient {
     // A remote server may restore a client identity from a ticket. Never
     // export one from a credentialed configuration or import one into it.
     let anonymous_client = cfg.identity.is_none()
@@ -116,17 +108,16 @@ pub(super) fn prepare_client(cfg: &Config) -> Result<PreparedClient, Error> {
                 eligible: false,
             });
         }
-        return Ok(PreparedClient {
-            name,
+        return PreparedClient {
             resumption: None,
             capture: None,
-        });
+        };
     };
     let verified = cfg.server_auth.chain_status();
     let mut resumption = cfg.resumption.clone();
     if resumption
         .as_ref()
-        .is_some_and(|s| !s.valid(cfg, name.as_deref(), issued, verified))
+        .is_some_and(|s| !s.valid(cfg, issued, verified))
     {
         resumption = None;
         straumr_diagnostics::report!(straumr_diagnostics::Event::TlsResumptionDiscarded {
@@ -140,9 +131,8 @@ pub(super) fn prepare_client(cfg: &Config) -> Result<PreparedClient, Error> {
             .as_ref()
             .map(|s| std::sync::Arc::<_>::clone(&s.1)),
     });
-    Ok(PreparedClient {
-        name,
+    PreparedClient {
         resumption,
         capture,
-    })
+    }
 }
