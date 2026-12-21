@@ -70,33 +70,73 @@ impl SystemClock {
 }
 
 #[cfg(feature = "high-level-client")]
-pub(crate) struct Deadline {
+pub(crate) struct Deadline<C> {
     end: Instant,
-    clock: std::sync::Arc<dyn Clock>,
-    timer: Sleep,
+    clock: C,
     driver: crate::Driver,
 }
 
 #[cfg(feature = "high-level-client")]
-impl Deadline {
-    pub(crate) fn new(
-        end: Instant,
-        clock: &std::sync::Arc<dyn Clock>,
-        driver: crate::Driver,
-    ) -> Self {
-        Self {
-            end,
-            clock: std::sync::Arc::clone(clock),
-            timer: clock.sleep_on(end, driver),
-            driver,
-        }
+impl<C: std::ops::Deref<Target: Clock>> Deadline<C> {
+    pub(crate) fn new(end: Instant, clock: C, driver: crate::Driver) -> Self {
+        Self { end, clock, driver }
     }
 
     pub(crate) fn expired(&self) -> bool {
         self.clock.now_on(self.driver) >= self.end
     }
 
-    pub(crate) fn poll_timer(&mut self, cx: &mut std::task::Context<'_>) -> bool {
-        self.timer.as_mut().poll(cx).is_ready()
+    pub(crate) fn timer(&self) -> Sleep {
+        self.clock.sleep_on(self.end, self.driver)
+    }
+
+    pub(crate) async fn race<T, E>(
+        &self,
+        work: impl Future<Output = Result<T, E>>,
+        on_expiry: E,
+    ) -> Result<T, E> {
+        if self.expired() {
+            return Err(on_expiry);
+        }
+        futures_lite::future::or(
+            async {
+                self.timer().await;
+                Err(on_expiry)
+            },
+            work,
+        )
+        .await
+    }
+}
+
+#[cfg(all(test, feature = "high-level-client", feature = "blocking"))]
+mod tests {
+    use super::*;
+
+    struct FixedClock(Instant);
+
+    impl Clock for FixedClock {
+        fn now(&self) -> Instant {
+            self.0
+        }
+
+        fn sleep_until(&self, _: Instant) -> Sleep {
+            panic!("an expired deadline must not arm a timer");
+        }
+    }
+
+    #[test]
+    fn expired_race_does_not_poll_work_or_arm_timer() {
+        let now = Instant::now();
+        let clock = FixedClock(now);
+        let deadline = Deadline::new(now, &clock, crate::Driver::Blocking);
+        let work = std::future::poll_fn(|_| -> std::task::Poll<Result<(), _>> {
+            panic!("an expired deadline must not poll the operation");
+        });
+
+        assert_eq!(
+            futures_lite::future::block_on(deadline.race(work, "expired")),
+            Err("expired"),
+        );
     }
 }

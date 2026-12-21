@@ -1,6 +1,8 @@
 //! Deadline-bound stream establishment for callers that drive their own protocol.
 
 use super::*;
+use crate::clock::Deadline;
+#[cfg(feature = "blocking")]
 use futures_lite::future;
 use std::{fmt, sync::Arc};
 
@@ -85,22 +87,25 @@ impl ConnectRoute {
         target: Target,
         clock: &dyn Clock,
     ) -> std::result::Result<Transport, RouteError> {
-        let driver = target.driver;
-        let deadline = target.deadline;
+        let deadline = Deadline::new(target.deadline, clock, target.driver);
         match self {
             Self::Custom(connector) => {
-                until(driver, deadline, clock, ConnectStage::Connector, async {
-                    connector.connect(target).await.map_err(|error| {
-                        if error.kind() == ErrorKind::ConnectTimeout {
-                            RouteError::Timeout(
-                                error.connect_stage().unwrap_or(ConnectStage::Connector),
-                            )
-                        } else {
-                            RouteError::Connector(error)
-                        }
-                    })
-                })
-                .await
+                deadline
+                    .race(
+                        async {
+                            connector.connect(target).await.map_err(|error| {
+                                if error.kind() == ErrorKind::ConnectTimeout {
+                                    RouteError::Timeout(
+                                        error.connect_stage().unwrap_or(ConnectStage::Connector),
+                                    )
+                                } else {
+                                    RouteError::Connector(error)
+                                }
+                            })
+                        },
+                        RouteError::Timeout(ConnectStage::Connector),
+                    )
+                    .await
             }
             Self::Direct(policy) => {
                 target
@@ -109,44 +114,32 @@ impl ConnectRoute {
                 let addresses = if let Some(address) = target.address {
                     vec![address]
                 } else {
-                    until(driver, deadline, clock, ConnectStage::Resolve, async {
-                        target.resolve(None).await.map_err(RouteError::Connect)
-                    })
-                    .await?
+                    deadline
+                        .race(
+                            async { target.resolve(None).await.map_err(RouteError::Connect) },
+                            RouteError::Timeout(ConnectStage::Resolve),
+                        )
+                        .await?
                 };
-                let socket = until(driver, deadline, clock, ConnectStage::Tcp, async {
-                    socket::dial(addresses, target.driver, target.keepalive)
-                        .await
-                        .map_err(RouteError::Connect)
-                })
-                .await?;
-                until(driver, deadline, clock, ConnectStage::Tls, async {
-                    target.origin(socket, policy).await.map_err(RouteError::Tls)
-                })
-                .await
+                let socket = deadline
+                    .race(
+                        async {
+                            socket::dial(addresses, target.driver, target.keepalive)
+                                .await
+                                .map_err(RouteError::Connect)
+                        },
+                        RouteError::Timeout(ConnectStage::Tcp),
+                    )
+                    .await?;
+                deadline
+                    .race(
+                        async { target.origin(socket, policy).await.map_err(RouteError::Tls) },
+                        RouteError::Timeout(ConnectStage::Tls),
+                    )
+                    .await
             }
         }
     }
-}
-
-async fn until<T>(
-    driver: Driver,
-    deadline: Instant,
-    clock: &dyn Clock,
-    stage: ConnectStage,
-    work: impl Future<Output = std::result::Result<T, RouteError>>,
-) -> std::result::Result<T, RouteError> {
-    if clock.now_on(driver) >= deadline {
-        return Err(RouteError::Timeout(stage));
-    }
-    future::or(
-        async {
-            clock.sleep_on(deadline, driver).await;
-            Err(RouteError::Timeout(stage))
-        },
-        work,
-    )
-    .await
 }
 
 #[cfg(all(test, feature = "blocking"))]

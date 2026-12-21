@@ -1,4 +1,5 @@
 use super::*;
+use crate::clock::Deadline;
 use crate::limits::{BODY_BLOCK, DEFAULT_REPRESENTATION_LIMIT, STREAMS};
 use crate::{
     body::Reader,
@@ -219,22 +220,6 @@ pub struct Client {
 #[derive(Clone)]
 pub struct BlockingClient(Client);
 
-async fn until<T>(
-    clock: &dyn Clock,
-    end: Instant,
-    driver: Driver,
-    error: Error,
-    f: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    or(
-        async {
-            clock.sleep_on(end, driver).await;
-            Err(error)
-        },
-        f,
-    )
-    .await
-}
 impl Client {
     #[cfg(feature = "tokio")]
     /// Construct a client. Panics if the configuration is invalid.
@@ -265,7 +250,8 @@ impl Client {
         let cfg = &self.cfg;
         let key = url.origin().ascii_serialization();
         let started = self.cfg.clock.now_on(self.driver);
-        let deadline = after(started, cfg.connect_timeout).min(total);
+        let end = after(started, cfg.connect_timeout).min(total);
+        let deadline = Deadline::new(end, cfg.clock.as_ref(), self.driver);
         let partition =
             (local.is_none() && cfg.connector.path_dependent(url)).then(|| url.path().to_owned());
         let (gate, serialize, evicted) = {
@@ -298,14 +284,9 @@ impl Client {
         }
         let _lock = if cfg.protocol == Protocol::Http2 && serialize {
             Some(
-                until(
-                    cfg.clock.as_ref(),
-                    deadline,
-                    self.driver,
-                    Error::ConnectTimeout,
-                    async { Ok(gate.lock().await) },
-                )
-                .await?,
+                deadline
+                    .race(async { Ok(gate.lock().await) }, Error::ConnectTimeout)
+                    .await?,
             )
         } else {
             None
@@ -378,45 +359,41 @@ impl Client {
                 });
                 victim.ok_or(Error::NotSent)?;
             }
-            until(
-                cfg.clock.as_ref(),
-                deadline,
-                self.driver,
-                Error::ConnectTimeout,
-                async { Ok(self.admission.acquire_arc().await) },
-            )
-            .await?
+            deadline
+                .race(
+                    async { Ok(self.admission.acquire_arc().await) },
+                    Error::ConnectTimeout,
+                )
+                .await?
         };
         let target = Target {
             url: url.clone(),
-            deadline,
+            deadline: end,
             address: local.or(cfg.address_for(url)?),
             protocol: cfg.protocol,
             keepalive: cfg.tcp_keepalive,
             driver: self.driver,
             tunnel: false,
         };
-        let transport = until(
-            cfg.clock.as_ref(),
-            deadline,
-            self.driver,
-            Error::ConnectTimeout,
-            async {
-                if local.is_some() {
-                    Tcp.connect(target).await
-                } else {
-                    cfg.connector
-                        .connect_with_resolver(target, cfg.resolver.clone())
-                        .await
-                }
-            },
-        )
-        .await;
-        if self.cfg.clock.now_on(self.driver) >= total {
+        let transport = deadline
+            .race(
+                async {
+                    if local.is_some() {
+                        Tcp.connect(target).await
+                    } else {
+                        cfg.connector
+                            .connect_with_resolver(target, cfg.resolver.clone())
+                            .await
+                    }
+                },
+                Error::ConnectTimeout,
+            )
+            .await;
+        if Deadline::new(total, cfg.clock.as_ref(), self.driver).expired() {
             return Err(Error::TotalTimeout);
         }
         let stream = match transport {
-            Ok(t) if self.cfg.clock.now_on(self.driver) < deadline => t,
+            Ok(t) if !deadline.expired() => t,
             Ok(_) => return Err(Error::ConnectTimeout),
             Err(e) => {
                 let e = e.at_origin(url);
@@ -447,9 +424,10 @@ impl Client {
             self.cfg.clock.now_on(self.driver),
             req.timeout.unwrap_or(self.cfg.total_timeout),
         );
+        let deadline = Deadline::new(end, self.cfg.clock.as_ref(), self.driver);
         let mut redirected = false;
         let result = or(self.follow(req, end, &mut redirected), async {
-            self.cfg.clock.sleep_on(end, self.driver).await;
+            deadline.timer().await;
             Err(Error::TotalTimeout)
         })
         .await;
@@ -470,6 +448,7 @@ impl Client {
         let redirects = req.redirects.unwrap_or(cfg.redirects);
         let mut hops = 0;
         let mut left_origin = false;
+        let deadline = Deadline::new(end, cfg.clock.as_ref(), self.driver);
         loop {
             req.url.set_fragment(None);
             if !matches!(req.url.scheme(), "http" | "https")
@@ -548,7 +527,7 @@ impl Client {
             let expect_continue = req.expect_continue;
             let pin = req.resume.clone();
             let head_timeout = req.head_timeout;
-            if self.cfg.clock.now_on(self.driver) >= end {
+            if deadline.expired() {
                 return Err(Error::TotalTimeout);
             }
             let reserve = self.acquire(&url, end, local).await?;
@@ -661,7 +640,8 @@ impl Client {
                 redirect_refused,
                 upload_complete: head.upload_complete,
                 reader: Some(reader),
-                deadline: crate::clock::Deadline::new(end, &cfg.clock, self.driver),
+                timer: deadline.timer(),
+                deadline: Deadline::new(end, Arc::clone(&cfg.clock), self.driver),
                 left: limit,
                 expected,
                 buffered_body: cfg.limits.buffered_body,
@@ -679,7 +659,8 @@ pub struct Response {
     pub redirect_refused: Option<RedirectRefusal>,
     upload_complete: Arc<std::sync::atomic::AtomicBool>,
     reader: Option<Reader>,
-    deadline: crate::clock::Deadline,
+    deadline: Deadline<Arc<dyn Clock>>,
+    timer: crate::clock::Sleep,
     left: u64,
     expected: Option<u64>,
     buffered_body: u64,
@@ -756,7 +737,7 @@ impl AsyncRead for Response {
             .min(out.len());
         let n = match Pin::new(reader).poll_read(cx, &mut out[..max]) {
             Poll::Ready(Ok(n)) => n,
-            Poll::Pending if s.deadline.poll_timer(cx) => {
+            Poll::Pending if s.timer.as_mut().poll(cx).is_ready() => {
                 s.reader = None;
                 return Poll::Ready(Err(io::Error::other(Error::TotalTimeout)));
             }
