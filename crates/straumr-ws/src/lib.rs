@@ -112,7 +112,7 @@ pub use close::{CloseCode, CloseFrame};
 pub use conn::{Connection, Event, Role, Sender, State};
 #[cfg(feature = "dial")]
 pub use dial::{DialError, Dialer, Stage};
-pub use error::{Error, HandshakeError, WsError};
+pub use error::{CallRefusal, Error, HandshakeError, WsError};
 pub use handshake::{
     AcceptKey, ClientHandshake, HeadReader, ResponseFields, ServerHandshake, Verified, accept_key,
 };

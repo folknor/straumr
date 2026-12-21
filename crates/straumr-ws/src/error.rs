@@ -3,7 +3,60 @@
 
 use std::{fmt, io};
 
-use crate::{close::CloseCode, conn::State};
+use crate::{close::CloseCode, message::MessageKind};
+
+/// Why a WebSocket operation was refused without changing the connection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum CallRefusal {
+    /// Control frame payload over 125 bytes.
+    ControlTooLong,
+    /// Close code may not be sent (1005, 1006, 1015, or unassigned).
+    CloseCodeNotSendable,
+    /// A close reason needs a status code.
+    ReasonWithoutCode,
+    /// Close reason over 123 bytes.
+    ReasonTooLong,
+    /// A Close frame was already sent.
+    CloseAlreadySent,
+    /// The connection failed.
+    ConnectionFailed,
+    /// A fragmented message is being sent.
+    FragmentInProgress {
+        /// The kind of the message being sent.
+        kind: MessageKind,
+    },
+    /// A fragmented message of the other type is being sent.
+    OtherKindInProgress,
+    /// A client masks every frame; prepared messages are for servers.
+    ClientCannotSendPrepared,
+    /// Buffer shorter than the header.
+    HeaderBufferShort,
+}
+
+impl fmt::Display for CallRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ControlTooLong => f.write_str("control frame payload over 125 bytes"),
+            Self::CloseCodeNotSendable => {
+                f.write_str("close code may not be sent (1005, 1006, 1015, or unassigned)")
+            }
+            Self::ReasonWithoutCode => f.write_str("a close reason needs a status code"),
+            Self::ReasonTooLong => f.write_str("close reason over 123 bytes"),
+            Self::CloseAlreadySent => f.write_str("a Close frame was already sent"),
+            Self::ConnectionFailed => f.write_str("the connection failed"),
+            Self::FragmentInProgress { kind } => {
+                write!(f, "a fragmented {kind:?} message is being sent")
+            }
+            Self::OtherKindInProgress => {
+                f.write_str("a fragmented message of the other type is being sent")
+            }
+            Self::ClientCannotSendPrepared => {
+                f.write_str("a client masks every frame; prepared messages are for servers")
+            }
+            Self::HeaderBufferShort => f.write_str("buffer shorter than the header"),
+        }
+    }
+}
 
 /// Why a connection failed, or why a call was refused.
 ///
@@ -14,9 +67,7 @@ use crate::{close::CloseCode, conn::State};
 ///   as RFC 6455 section 7.1.7 requires: it queues a Close frame with that
 ///   code (except for 1006, which is never sent), stops reading, and reports
 ///   the error once. Flush the output, then close the socket.
-/// - **Refused calls** (`None`): [`InvalidArgument`](WsError::InvalidArgument)
-///   and [`InvalidState`](WsError::InvalidState). The call did nothing and
-///   the connection is unchanged.
+/// - **Refused calls** (`None`): the call did nothing and the connection is unchanged.
 ///
 /// # Examples
 ///
@@ -75,15 +126,8 @@ pub enum WsError {
     /// The peer closed the transport without a closing handshake. No Close
     /// frame can be sent; the status is 1006 (abnormal closure).
     UnexpectedEof,
-    /// A refused call: an argument the protocol does not allow, such as a
-    /// Ping payload over 125 bytes, a close code that may not be sent, or a
-    /// close reason over 123 bytes. The text names the rule. Nothing was
-    /// sent and the connection is unchanged.
-    InvalidArgument(&'static str),
-    /// A refused call: made in the wrong state, for example sending after a
-    /// Close frame was sent. The text names the rule. Nothing was sent and
-    /// the connection is unchanged.
-    InvalidState(&'static str),
+    /// A call was refused without changing the connection.
+    Refused(CallRefusal),
     /// Refused: this client has no masking keys because the operating
     /// system's random source failed when it was created
     /// ([`Connection::client`](crate::Connection::client)). Nothing was
@@ -132,8 +176,7 @@ impl WsError {
     /// assert_eq!(WsError::InvalidUtf8.close_code(), Some(CloseCode::INVALID_PAYLOAD));
     /// assert_eq!(WsError::FrameTooLarge.close_code(), Some(CloseCode::MESSAGE_TOO_BIG));
     /// assert_eq!(WsError::UnexpectedEof.close_code(), Some(CloseCode::ABNORMAL));
-    /// assert_eq!(WsError::InvalidArgument("x").close_code(), None);
-    /// assert_eq!(WsError::InvalidState("x").close_code(), None);
+    /// assert_eq!(WsError::Refused(straumr_ws::CallRefusal::ReasonTooLong).close_code(), None);
     /// ```
     #[must_use]
     pub const fn close_code(&self) -> Option<CloseCode> {
@@ -156,10 +199,7 @@ impl WsError {
             Self::CloseTimeout => Some(CloseCode::ABNORMAL),
             Self::MessageTimeout => Some(CloseCode::POLICY_VIOLATION),
             Self::AllocationFailed => Some(CloseCode::INTERNAL_ERROR),
-            Self::InvalidArgument(_)
-            | Self::InvalidState(_)
-            | Self::RandomUnavailable
-            | Self::OutputFull => None,
+            Self::Refused(_) | Self::RandomUnavailable | Self::OutputFull => None,
         }
     }
 }
@@ -182,8 +222,7 @@ impl fmt::Display for WsError {
             Self::InvalidClosePayload => "close frame payload of one byte",
             Self::InvalidCloseCode => "close status code not allowed on the wire",
             Self::UnexpectedEof => "transport closed without a closing handshake",
-            Self::InvalidArgument(rule) => return write!(f, "invalid argument: {rule}"),
-            Self::InvalidState(rule) => return write!(f, "invalid call order: {rule}"),
+            Self::Refused(reason) => return fmt::Display::fmt(reason, f),
             Self::RandomUnavailable => "could not obtain masking keys",
             Self::OutputFull => "the send would exceed the output budget",
             Self::IdleTimeout => "no input within the idle timeout",
@@ -434,10 +473,20 @@ pub enum Error {
 }
 
 impl Error {
-    /// The error of a send the engine refused in `state`.
-    pub(crate) fn refused(e: WsError, state: State) -> Self {
+    /// The error of a send the engine refused.
+    pub(crate) fn refused(e: WsError) -> Self {
         match e {
-            WsError::InvalidState(_) if state != State::Open => Self::Closed,
+            WsError::Refused(reason) => match reason {
+                CallRefusal::CloseAlreadySent | CallRefusal::ConnectionFailed => Self::Closed,
+                CallRefusal::ControlTooLong
+                | CallRefusal::CloseCodeNotSendable
+                | CallRefusal::ReasonWithoutCode
+                | CallRefusal::ReasonTooLong
+                | CallRefusal::FragmentInProgress { .. }
+                | CallRefusal::OtherKindInProgress
+                | CallRefusal::ClientCannotSendPrepared
+                | CallRefusal::HeaderBufferShort => Self::Protocol(e),
+            },
             e => Self::Protocol(e),
         }
     }
@@ -533,18 +582,38 @@ mod tests {
             WsError::UnexpectedEof.close_code(),
             Some(CloseCode::ABNORMAL)
         );
-        assert_eq!(WsError::InvalidArgument("x").close_code(), None);
+        assert_eq!(
+            WsError::Refused(CallRefusal::ReasonTooLong).close_code(),
+            None
+        );
+    }
+
+    #[test]
+    fn driver_preserves_fragment_refusal() {
+        let reason = CallRefusal::FragmentInProgress {
+            kind: MessageKind::Text,
+        };
+        assert!(matches!(
+            Error::refused(WsError::Refused(reason)),
+            Error::Protocol(WsError::Refused(actual)) if actual == reason
+        ));
+        for reason in [CallRefusal::CloseAlreadySent, CallRefusal::ConnectionFailed] {
+            assert!(matches!(
+                Error::refused(WsError::Refused(reason)),
+                Error::Closed
+            ));
+        }
     }
 
     #[test]
     fn test_errors_display_states_rule() {
         assert_eq!(
-            WsError::InvalidState("closed").to_string(),
-            "invalid call order: closed"
+            WsError::Refused(CallRefusal::ConnectionFailed).to_string(),
+            "the connection failed"
         );
         assert_eq!(
-            WsError::InvalidArgument("too long").to_string(),
-            "invalid argument: too long"
+            WsError::Refused(CallRefusal::ReasonTooLong).to_string(),
+            "close reason over 123 bytes"
         );
         assert!(
             HandshakeError::NotSwitching(404)

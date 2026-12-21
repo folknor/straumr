@@ -196,13 +196,17 @@ fn test_prepared_message_broadcast_and_refusals() {
     // Refused for a client, during fragments, past the budget.
     assert!(matches!(
         client.send_prepared(&msg),
-        Err(WsError::InvalidState(_))
+        Err(WsError::Refused(
+            straumr_ws::CallRefusal::ClientCannotSendPrepared
+        ))
     ));
     let mut c = Connection::server();
     c.send_text_fragment("a", false).unwrap();
     assert!(matches!(
         c.send_prepared(&msg),
-        Err(WsError::InvalidState(_))
+        Err(WsError::Refused(
+            straumr_ws::CallRefusal::FragmentInProgress { .. }
+        ))
     ));
     let mut d = budgeted(100);
     assert_eq!(d.send_prepared(&msg), Err(WsError::OutputFull));
@@ -237,7 +241,7 @@ fn test_send_owned_messages_and_to_message() {
     );
     assert!(matches!(
         conn.send(&Message::Close(None)),
-        Err(WsError::InvalidState(_))
+        Err(WsError::Refused(straumr_ws::CallRefusal::CloseAlreadySent))
     ));
 
     let mut server = Connection::server();

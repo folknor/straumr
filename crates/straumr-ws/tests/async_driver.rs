@@ -1674,7 +1674,9 @@ async fn test_async_prepared_broadcast_reaches_every_half() {
     let (a, _b) = duplex(64);
     assert!(matches!(
         client(a).send_prepared(&PreparedMessage::text("x")).await,
-        Err(Error::Protocol(WsError::InvalidState(_)))
+        Err(Error::Protocol(WsError::Refused(
+            straumr_ws::CallRefusal::ClientCannotSendPrepared
+        )))
     ));
 }
 

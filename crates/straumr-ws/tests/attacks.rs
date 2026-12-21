@@ -237,7 +237,10 @@ fn test_attack_http_bytes_after_upgrade_fail_1002() {
     // The Close with 1002 is queued.
     assert_eq!(conn.output(), [0x88, 0x02, 0x03, 0xEA]);
     // And every later send is refused.
-    assert!(matches!(conn.send_text("x"), Err(WsError::InvalidState(_))));
+    assert!(matches!(
+        conn.send_text("x"),
+        Err(WsError::Refused(straumr_ws::CallRefusal::ConnectionFailed))
+    ));
 }
 
 // T-12: frame flood. Work per poll is bounded by the buffered bytes (FR-53).

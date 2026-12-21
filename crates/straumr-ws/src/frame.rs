@@ -4,7 +4,7 @@
 
 use std::vec::Vec;
 
-use crate::error::WsError;
+use crate::error::{CallRefusal, WsError};
 
 /// A frame opcode.
 ///
@@ -364,7 +364,7 @@ impl FrameHeader {
     ///
     /// # Errors
     ///
-    /// As [`encode`](Self::encode); [`WsError::InvalidArgument`] when `out`
+    /// As [`encode`](Self::encode); [`WsError::Refused`] when `out`
     /// is too short. Nothing is written on error.
     ///
     /// # Examples
@@ -395,7 +395,7 @@ impl FrameHeader {
         }
         let len = self.encoded_len();
         let Some(out) = out.get_mut(..len) else {
-            return Err(WsError::InvalidArgument("buffer shorter than the header"));
+            return Err(WsError::Refused(CallRefusal::HeaderBufferShort));
         };
         let b0 = (u8::from(self.fin) << 7) | (self.rsv << 4) | self.opcode.as_u8();
         let mask_bit = if self.mask.is_some() { 0x80 } else { 0 };

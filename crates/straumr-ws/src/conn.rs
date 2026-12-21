@@ -5,7 +5,7 @@ use core::{fmt, hint::black_box, num::NonZeroUsize};
 
 use crate::{
     close::{CloseCode, CloseFrame},
-    error::WsError,
+    error::{CallRefusal, WsError},
     frame::{FrameHeader, MAX_CONTROL_PAYLOAD, MAX_HEADER_LEN, Opcode, apply_mask},
     keepalive::{Clock, ClockMillis, Keepalive, Millis, Tick, Timeout, due},
     keys::MaskGen,
@@ -503,8 +503,8 @@ impl Writer {
         data: &[u8],
     ) -> Result<(), WsError> {
         self.check_can_send()?;
-        if self.sending.is_some() {
-            return Err(WsError::InvalidState("a fragmented message is being sent"));
+        if let Some(kind) = self.sending {
+            return Err(WsError::Refused(CallRefusal::FragmentInProgress { kind }));
         }
         self.write_fragments(limits, kind.opcode(), data, true)?;
         self.messages_out = self.messages_out.saturating_add(1);
@@ -565,9 +565,7 @@ impl Writer {
             None => kind.opcode(),
             Some(k) if k == kind => Opcode::Continuation,
             Some(_) => {
-                return Err(WsError::InvalidState(
-                    "a fragmented message of the other type is being sent",
-                ));
+                return Err(WsError::Refused(CallRefusal::OtherKindInProgress));
             }
         };
         self.write_fragments(limits, opcode, data, fin)?;
@@ -581,9 +579,7 @@ impl Writer {
     fn send_control(&mut self, opcode: Opcode, payload: &[u8]) -> Result<(), WsError> {
         self.check_can_send()?;
         if payload.len() > MAX_CONTROL_PAYLOAD {
-            return Err(WsError::InvalidArgument(
-                "control frame payload over 125 bytes",
-            ));
+            return Err(WsError::Refused(CallRefusal::ControlTooLong));
         }
         self.check_data_room(self.frame_size(payload.len()))?;
         self.frame(opcode, true, payload)
@@ -609,30 +605,24 @@ impl Writer {
         self.check_can_send()?;
         if let Some(code) = code {
             if !code.is_sendable() {
-                return Err(WsError::InvalidArgument(
-                    "close code may not be sent (1005, 1006, 1015, or unassigned)",
-                ));
+                return Err(WsError::Refused(CallRefusal::CloseCodeNotSendable));
             }
         } else if !reason.is_empty() {
-            return Err(WsError::InvalidArgument(
-                "a close reason needs a status code",
-            ));
+            return Err(WsError::Refused(CallRefusal::ReasonWithoutCode));
         }
         if reason.len() > 123 {
-            return Err(WsError::InvalidArgument("close reason over 123 bytes"));
+            return Err(WsError::Refused(CallRefusal::ReasonTooLong));
         }
         self.queue_close(code, reason)
     }
 
     fn send_prepared(&mut self, message: &PreparedMessage) -> Result<(), WsError> {
         if self.role == Role::Client {
-            return Err(WsError::InvalidState(
-                "a client masks every frame; prepared messages are for servers",
-            ));
+            return Err(WsError::Refused(CallRefusal::ClientCannotSendPrepared));
         }
         self.check_can_send()?;
-        if self.sending.is_some() {
-            return Err(WsError::InvalidState("a fragmented message is being sent"));
+        if let Some(kind) = self.sending {
+            return Err(WsError::Refused(CallRefusal::FragmentInProgress { kind }));
         }
         let frames = message.as_bytes();
         self.check_data_room(frames.len())?;
@@ -800,8 +790,11 @@ impl Writer {
         if self.role == Role::Client && self.masks.is_none() {
             return Err(WsError::RandomUnavailable);
         }
-        if self.sent_close || self.failed {
-            return Err(WsError::InvalidState("a Close frame was already sent"));
+        if self.failed {
+            return Err(WsError::Refused(CallRefusal::ConnectionFailed));
+        }
+        if self.sent_close {
+            return Err(WsError::Refused(CallRefusal::CloseAlreadySent));
         }
         Ok(())
     }
@@ -1665,7 +1658,7 @@ impl Connection {
     ///
     /// # Errors
     ///
-    /// [`WsError::InvalidState`] after a Close frame was sent, or while a
+    /// [`WsError::Refused`] after a Close frame was sent, or while a
     /// fragmented message is being sent.
     ///
     /// # Examples
@@ -1704,7 +1697,7 @@ impl Connection {
     ///
     /// # Errors
     ///
-    /// [`WsError::InvalidState`] after a Close frame was sent, or while a
+    /// [`WsError::Refused`] after a Close frame was sent, or while a
     /// fragmented binary message is being sent.
     ///
     /// # Examples
@@ -1745,8 +1738,8 @@ impl Connection {
     ///
     /// # Errors
     ///
-    /// [`WsError::InvalidArgument`] for a payload over 125 bytes;
-    /// [`WsError::InvalidState`] after a Close frame was sent.
+    /// [`WsError::Refused`] for a payload over 125 bytes;
+    /// [`WsError::Refused`] after a Close frame was sent.
     ///
     /// # Examples
     ///
@@ -1784,9 +1777,9 @@ impl Connection {
     ///
     /// # Errors
     ///
-    /// [`WsError::InvalidArgument`] for a code that may not be sent (1005,
+    /// [`WsError::Refused`] for a code that may not be sent (1005,
     /// 1006, 1015, unassigned codes; see [`CloseCode::is_sendable`]) or a
-    /// reason over 123 bytes; [`WsError::InvalidState`] if a Close frame was
+    /// reason over 123 bytes; [`WsError::Refused`] if a Close frame was
     /// already sent. A refused call sends nothing.
     ///
     /// # Examples
@@ -2406,7 +2399,7 @@ impl Connection {
     ///
     /// # Errors
     ///
-    /// [`WsError::InvalidState`] for the client role (a client masks each
+    /// [`WsError::Refused`] for the client role (a client masks each
     /// frame with a fresh key), after a Close was sent, or while a
     /// fragmented message is being sent; [`WsError::OutputFull`].
     ///
@@ -2657,30 +2650,50 @@ mod tests {
     }
 
     #[test]
+    fn send_after_eof_reports_failure_without_a_close_frame() {
+        let mut conn = Connection::server();
+        conn.feed_eof();
+        assert_eq!(conn.poll().unwrap_err(), WsError::UnexpectedEof);
+        assert!(conn.output().is_empty());
+        assert_eq!(
+            conn.send_text("x"),
+            Err(WsError::Refused(CallRefusal::ConnectionFailed))
+        );
+    }
+
+    #[test]
     fn test_send_wrong_state_refused() {
         let mut conn = Connection::server();
         conn.send_text_fragment("a", false).unwrap();
-        assert!(matches!(conn.send_text("b"), Err(WsError::InvalidState(_))));
+        assert!(matches!(
+            conn.send_text("b"),
+            Err(WsError::Refused(CallRefusal::FragmentInProgress {
+                kind: MessageKind::Text
+            }))
+        ));
         assert!(matches!(
             conn.send_binary_fragment(b"b", true),
-            Err(WsError::InvalidState(_))
+            Err(WsError::Refused(CallRefusal::OtherKindInProgress))
         ));
         conn.send_text_fragment("c", true).unwrap();
         assert!(matches!(
             conn.close(CloseCode::NO_STATUS, ""),
-            Err(WsError::InvalidArgument(_))
+            Err(WsError::Refused(CallRefusal::CloseCodeNotSendable))
         ));
         let long = "x".repeat(124);
         assert!(matches!(
             conn.close(CloseCode::NORMAL, &long),
-            Err(WsError::InvalidArgument(_))
+            Err(WsError::Refused(CallRefusal::ReasonTooLong))
         ));
         conn.close(CloseCode::NORMAL, "").unwrap();
         assert!(matches!(
             conn.close(CloseCode::NORMAL, ""),
-            Err(WsError::InvalidState(_))
+            Err(WsError::Refused(CallRefusal::CloseAlreadySent))
         ));
-        assert!(matches!(conn.send_ping(b""), Err(WsError::InvalidState(_))));
+        assert!(matches!(
+            conn.send_ping(b""),
+            Err(WsError::Refused(CallRefusal::CloseAlreadySent))
+        ));
     }
 
     #[test]

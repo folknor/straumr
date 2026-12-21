@@ -745,7 +745,7 @@ impl<S: Read + Write> WebSocket<S> {
         // Also for one that was refused: a Close may have been queued on the
         // connection itself.
         self.watch();
-        queued.map_err(|e| Error::refused(e, self.connection.state()))?;
+        queued.map_err(Error::refused)?;
         self.flush()
     }
 

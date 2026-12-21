@@ -833,7 +833,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                     }
                     // The caller's own `max_output` is below what is queued.
                     Err(WsError::OutputFull) if queued > 0 => {}
-                    Err(e) => return Poll::Ready(Err(Error::refused(e, self.conn.state()))),
+                    Err(e) => return Poll::Ready(Err(Error::refused(e))),
                 }
             }
             ready!(self.poll_room(turn))?;
@@ -1605,8 +1605,7 @@ macro_rules! sending {
                     // its contract and `max_output` is the only bound.
                     Poll::Ready(core.sendable().and_then(|()| {
                         let item = Item::Message(&item);
-                        item.queue(&mut core.conn)
-                            .map_err(|e| Error::refused(e, core.conn.state()))?;
+                        item.queue(&mut core.conn).map_err(Error::refused)?;
                         if item.is_close() {
                             core.closing(turn);
                         }

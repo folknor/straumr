@@ -20,23 +20,23 @@ fn test_close_server_initiated_completes() {
     // Nothing may follow a Close frame.
     assert!(matches!(
         server.send_text("x"),
-        Err(WsError::InvalidState(_))
+        Err(WsError::Refused(straumr_ws::CallRefusal::CloseAlreadySent))
     ));
     assert!(matches!(
         server.send_binary(b"x"),
-        Err(WsError::InvalidState(_))
+        Err(WsError::Refused(straumr_ws::CallRefusal::CloseAlreadySent))
     ));
     assert!(matches!(
         server.send_text_fragment("x", true),
-        Err(WsError::InvalidState(_))
+        Err(WsError::Refused(straumr_ws::CallRefusal::CloseAlreadySent))
     ));
     assert!(matches!(
         server.send_pong(b""),
-        Err(WsError::InvalidState(_))
+        Err(WsError::Refused(straumr_ws::CallRefusal::CloseAlreadySent))
     ));
     assert!(matches!(
         server.close(CloseCode::NORMAL, ""),
-        Err(WsError::InvalidState(_))
+        Err(WsError::Refused(straumr_ws::CallRefusal::CloseAlreadySent))
     ));
     // The peer may still send data and pings before its Close: data is
     // delivered, pings are not answered, and its Close ends the handshake
@@ -75,7 +75,7 @@ fn test_client_close_from_server_echoed_masked() {
     assert_eq!(client.state(), State::Closed);
     assert!(matches!(
         client.send_text("x"),
-        Err(WsError::InvalidState(_))
+        Err(WsError::Refused(straumr_ws::CallRefusal::CloseAlreadySent))
     ));
 }
 
@@ -105,7 +105,7 @@ fn test_close_during_outgoing_fragments_allowed() {
     server.close(CloseCode::NORMAL, "").unwrap();
     assert!(matches!(
         server.send_text_fragment("t", true),
-        Err(WsError::InvalidState(_))
+        Err(WsError::Refused(straumr_ws::CallRefusal::CloseAlreadySent))
     ));
     let frames = decode_frames(server.output());
     assert_eq!(frames.len(), 2);
@@ -172,6 +172,6 @@ fn test_failure_reported_once_then_closed() {
     assert_eq!(server.output(), [0x88, 0x02, 0x03, 0xEA]);
     assert!(matches!(
         server.send_text("x"),
-        Err(WsError::InvalidState(_))
+        Err(WsError::Refused(straumr_ws::CallRefusal::ConnectionFailed))
     ));
 }
