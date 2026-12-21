@@ -253,20 +253,6 @@ impl ChaCha20 {
             all(target_arch = "aarch64", target_feature = "neon")
         )))]
         let (done, mut block_counter) = (0, counter);
-        #[cfg(straumr_bench_counters)]
-        {
-            use crate::bench_counters::crypto as c;
-            #[cfg(target_arch = "x86_64")]
-            let wide = if simd512::supported() {
-                &c::CHACHA20_AVX512_BYTES
-            } else {
-                &c::CHACHA20_AVX2_BYTES
-            };
-            #[cfg(not(target_arch = "x86_64"))]
-            let wide = &c::CHACHA20_NEON_BYTES;
-            wide.add(done as u64);
-            c::CHACHA20_SCALAR_BYTES.add((buf.len() - done) as u64);
-        }
         for block in buf[done..].chunks_mut(64) {
             let mut ks = self.block(nonce, block_counter);
             for (b, k) in block.iter_mut().zip(ks.iter()) {

@@ -21,11 +21,11 @@
 //! The client's `Clock` is a counting wrapper over the system clock
 //! (`clock.rs`), so the window's timer constructions, cancellations
 //! (including replacements), completions and polls are counted where the
-//! client asks for them. The process's CPU time and voluntary context
-//! switches over the window are read from procfs; the peer is another
-//! process, so they are the client's alone (its pump threads, the async-io
-//! reactor that drives their timers, and this thread's one sleep). With
-//! `--deadline no` the pump threads' own figures are reported too.
+//! client asks for them. CPU time and context switches over the window come
+//! from the sidecar's WINDOW_START..WINDOW_END phase (`avg_cores`,
+//! `vol_cs_delta`, `nonvol_cs_delta`); the peer is another process, so they
+//! are the client's alone (its pump threads, the async-io reactor that
+//! drives their timers, and this thread's one sleep).
 //!
 //! `--deadline yes` adds one genuine pending deadline: one more connection
 //! carries a request the peer never answers, with a head timeout of half
@@ -36,12 +36,13 @@
 //!
 //! Every count is read when the window closes, before the client is
 //! dropped. Teardown then drops it and waits for its pump threads to end;
-//! `shutdown_ms` is that wait. The bench runs one iteration and its record
-//! is the result: the window is a fixed observation, not a ranked wall.
+//! `shutdown_ms` is that wait. The bench runs one iteration; its record
+//! and the sidecar's window phase are the result: the window is a fixed
+//! observation, not a ranked wall.
 
 use super::clock::{CountingClock, Timers};
 use super::{HOLD_PATH, Peer, Wire, choice_or, config, finish};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, ProcStat, Report, millis};
+use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, millis, threads_named};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Barrier};
@@ -133,8 +134,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         None
     };
     std::thread::sleep(SETTLE);
-    let (pumps_before, live) = ProcStat::threads_named(PUMP)?;
-    let process_before = ProcStat::process()?;
+    let live = threads_named(PUMP)?;
     let timers_before = timers.snapshot();
 
     phases.open_window();
@@ -142,8 +142,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let window = phases.close_window();
 
     let timers_window = timers.snapshot().since(timers_before);
-    let process_window = ProcStat::process()?.since(process_before);
-    let (pumps_after, live_after) = ProcStat::threads_named(PUMP)?;
+    let live_after = threads_named(PUMP)?;
     let dialed_total = dialed.load(Relaxed);
     let held = hold.map(Hold::finish).transpose()?;
     drop(client);
@@ -151,7 +150,7 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let mut left = live_after;
     while left > 0 && shutdown.elapsed() < SHUTDOWN_LIMIT {
         std::thread::sleep(Duration::from_millis(1));
-        left = ProcStat::threads_named(PUMP)?.1;
+        left = threads_named(PUMP)?;
     }
     let shutdown_time = shutdown.elapsed();
     drop(peer);
@@ -177,21 +176,12 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.put("timers_fired", timers_window.fired);
     report.put("timer_polls", timers_window.polls);
     report.put("clock_reads", timers_window.reads);
-    process_window.put(report, "process_");
-    if !deadline {
-        // The held connection ends mid-window, and a thread that ended is
-        // missing from the second sum, so the pumps' own figures are only
-        // a difference when the set of threads is the same at both ends.
-        pumps_after.since(pumps_before).put(report, "pump_");
-    }
     // Rates per idle connection-second, over the window as measured.
     let per = connections as f64 * window.as_secs_f64();
     let rate = |n: u64| format!("{:.6}", n as f64 / per);
     report.put("timers_armed_per_conn_s", rate(timers_window.armed));
     report.put("timers_fired_per_conn_s", rate(timers_window.fired));
     report.put("timer_polls_per_conn_s", rate(timers_window.polls));
-    report.put("voluntary_switches_per_conn_s", rate(process_window.voluntary));
-    report.put("cpu_ticks_per_conn_s", rate(process_window.utime + process_window.stime));
     if let Some(held) = held {
         let expected = observation / 2;
         report.put("deadline_kind", "head_timeout");

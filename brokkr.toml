@@ -286,19 +286,12 @@ packages = ["straumr-server"]
 features = ["stub"]
 no_default_features = true
 
-# The two shapes the script benches build (brokkr.d/benches.toml): the timing
-# build, with the CPU mask and the kernel report, and the evidence build,
-# which adds the event counters and the counting allocator. No other sweep
-# compiles code behind those cfgs.
+# The shape the script benches build (brokkr.d/benches.toml), with the CPU
+# mask and the kernel report. No other sweep compiles code behind that cfg.
 [[lint_sweep]]
 name = "bench-timing"
 packages = ["straumr-bench"]
 rustflags = ["--cfg", "straumr_bench"]
-
-[[lint_sweep]]
-name = "bench-evidence"
-packages = ["straumr-bench"]
-rustflags = ["--cfg", "straumr_bench", "--cfg", "straumr_bench_counters"]
 
 [[lint_sweep]]
 name = "tls-ureq"

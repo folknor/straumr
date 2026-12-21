@@ -120,8 +120,6 @@ fn round(a: &mut [u64; 25], rc: u64) {
 
 #[inline(never)]
 pub(super) fn keccak_p(a: &mut [u64; 25]) {
-    #[cfg(straumr_bench_counters)]
-    crate::bench_counters::crypto::KECCAK_SCALAR_PERMUTATIONS.add(1);
     // Enter the lane-complemented representation, run the (identical) rounds,
     // and leave it again. The pattern is round-invariant, so the round count
     // does not matter.

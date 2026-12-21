@@ -1,10 +1,9 @@
 # Benchmark instruments over the straumr crates' public API, driven by the
 # script benches in brokkr.d/benches-*.toml (`brokkr bench NAME`). Not
-# published: brokkr builds it from the tree under test. Two cfgs reach inside
-# the crates, both passed only through a bench's `rustflags`, never a feature,
-# so no other build sees them: `straumr_bench` (the CPU mask outside tests and
-# the selected-kernel report) and `straumr_bench_counters` (event counters,
-# for the evidence arms only).
+# published: brokkr builds it from the tree under test. One cfg reaches inside
+# the crates, passed only through a bench's `rustflags`, never a feature, so
+# no other build sees it: `straumr_bench` (the CPU mask outside tests and the
+# selected-kernel report).
 [package]
 name = "straumr-bench"
 version = "0.0.0"

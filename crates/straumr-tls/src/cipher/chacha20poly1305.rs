@@ -106,10 +106,9 @@ impl ChaCha20Poly1305 {
         }
         // SAFETY: `stitch_ready` confirmed AVX-512F and AVX-512 IFMA.
         #[allow(unsafe_code)]
-        let done = unsafe { stitched_avx512(&self.cipher, mac, nonce, buf, open) };
-        #[cfg(straumr_bench_counters)]
-        crate::bench_counters::crypto::CHACHA20POLY1305_STITCHED_BYTES.add(done as u64);
-        done
+        unsafe {
+            stitched_avx512(&self.cipher, mac, nonce, buf, open)
+        }
     }
 
     /// RFC 8439 §2.8 caps a single ChaCha20-Poly1305 message at

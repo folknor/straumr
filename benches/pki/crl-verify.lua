@@ -18,11 +18,7 @@
 -- decoding, leaving the signature checks.
 --
 -- record.child carries count, case, outcome, crl_entries, crl_bytes,
--- leaf_listed and verification_time. With --evidence on it adds the
--- ctr_* deltas over the window: ctr_crl_entries_calls and
--- ctr_crl_entries_decoded (one decode of every entry per call today),
--- ctr_crl_lookups (one per call), ctr_path_spki_encodings, the
--- signature memo counters, and alloc_*.
+-- leaf_listed and verification_time.
 --
 --   brokkr bench crl-verify --size 100k --case absent,revoked
 

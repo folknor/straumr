@@ -5,9 +5,7 @@
 //! the window and reports how much it did. Outside the window it reports the
 //! kernel each accelerated primitive dispatches to (`kernel_NAME=`, from
 //! `straumr_tls::bench`, so under the `STRAUMR_TEST_CPU` mask the bench
-//! passes), and in the evidence build the change in the crate's dispatch
-//! counters across the window, which shows which backend did the work. In
-//! the timing build the counter keys are absent, never zero.
+//! passes).
 //!
 //! - `tls-bulk`: application data one way through an in-memory
 //!   client/server `Connection` pair, the suite forced on both sides.
@@ -53,35 +51,6 @@ fn put_kernels(report: &mut Report) {
     }
     #[cfg(not(straumr_bench))]
     let _unused = report;
-}
-
-/// The crate's dispatch counters as the window opened. In the timing build
-/// it holds nothing and reports nothing, so the keys are absent, never zero.
-struct Counters {
-    #[cfg(straumr_bench_counters)]
-    before: [(&'static str, u64); 24],
-}
-
-impl Counters {
-    fn start() -> Self {
-        Self {
-            #[cfg(straumr_bench_counters)]
-            before: straumr_tls::bench_counters::crypto::snapshot(),
-        }
-    }
-
-    /// Puts each counter's change since [`Counters::start`].
-    fn put(&self, report: &mut Report) {
-        #[cfg(straumr_bench_counters)]
-        for ((key, after), (_, before)) in straumr_tls::bench_counters::crypto::snapshot()
-            .iter()
-            .zip(self.before.iter())
-        {
-            report.put(key, after - before);
-        }
-        #[cfg(not(straumr_bench_counters))]
-        let _unused = (self, report);
-    }
 }
 
 fn to_usize(name: &str, value: u64) -> Result<usize, Failure> {
@@ -292,7 +261,6 @@ fn tls_bulk(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome 
     report.put("identity", identity.kind);
     report.put("record_bytes", record_bytes);
     put_kernels(report);
-    let counters = Counters::start();
 
     let mut wire_bytes = 0u64;
     let mut records = 0u64;
@@ -320,7 +288,6 @@ fn tls_bulk(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome 
         }
     }
     phases.close_window();
-    counters.put(report);
     report.put("bytes", bytes);
     report.put("sends", sends);
     report.put("records", records);
@@ -365,7 +332,6 @@ fn tls_handshake(args: &mut Args, report: &mut Report, markers: &Markers) -> Out
     );
     report.put("identity", identity.kind);
     put_kernels(report);
-    let counters = Counters::start();
 
     let mut wire = Vec::new();
     let (mut aes, mut chacha) = (0u64, 0u64);
@@ -387,7 +353,6 @@ fn tls_handshake(args: &mut Args, report: &mut Report, markers: &Markers) -> Out
         }
     }
     phases.close_window();
-    counters.put(report);
     report.put("handshakes", count);
     report.put("selected_aes128gcm", aes);
     report.put("selected_chacha20", chacha);
@@ -419,7 +384,6 @@ fn digest(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.put("algo", algo.as_str());
     report.put("chunk", chunk_bytes);
     put_kernels(report);
-    let counters = Counters::start();
 
     phases.open_window();
     let out = match algo.as_str() {
@@ -440,7 +404,6 @@ fn digest(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     };
     let out = black_box(out);
     phases.close_window();
-    counters.put(report);
     report.put("bytes", bytes);
     report.put("updates", updates);
     // Prefixed, so the record keeps it as text even when every digit is
@@ -478,7 +441,6 @@ fn mlkem(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.put("op", op.as_str());
     report.put("param_set", param_set.as_str());
     put_kernels(report);
-    let counters = Counters::start();
 
     let mut fold = 0u8;
     phases.open_window();
@@ -503,7 +465,6 @@ fn mlkem(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         }
     }
     phases.close_window();
-    counters.put(report);
     report.put("count", count);
     report.put("fold", black_box(fold));
     phases.finish(report);
@@ -542,7 +503,6 @@ fn ct_eq(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.put("len", len_arg);
     report.put("equal", if equal { "yes" } else { "no" });
     put_kernels(report);
-    let counters = Counters::start();
 
     let mut matched = 0u64;
     let mut p = 0;
@@ -554,7 +514,6 @@ fn ct_eq(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         p = (p + 1) % CT_PAIRS;
     }
     phases.close_window();
-    counters.put(report);
     let want = if equal { count } else { 0 };
     if matched != want {
         return Err(format!("{matched} of {count} comparisons matched, want {want}"));

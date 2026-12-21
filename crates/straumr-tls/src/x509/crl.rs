@@ -681,8 +681,6 @@ impl CertificateRevocationList {
     /// Iterates the `revokedCertificates` entries. Returns an empty list if
     /// the field is absent.
     pub fn entries(&self) -> Result<Vec<RevokedCertificate>, Error> {
-        #[cfg(straumr_bench_counters)]
-        crate::bench_counters::pki::CRL_ENTRIES_CALLS.add(1);
         let mut out = Vec::new();
         let mut seq = self.tbs_after_algid()?;
         seq.read_element()?; // issuer
@@ -775,16 +773,11 @@ impl CertificateRevocationList {
         if serials.windows(2).any(|w| w[0] == w[1]) {
             return Err(Error::Malformed);
         }
-        #[cfg(straumr_bench_counters)]
-        crate::bench_counters::pki::CRL_ENTRIES_DECODED
-            .add(u64::try_from(out.len()).unwrap_or(u64::MAX));
         Ok(out)
     }
 
     /// Checks a big-endian serial, allowing one leading zero sign pad.
     pub fn is_revoked(&self, serial_be: &[u8]) -> Result<bool, Error> {
-        #[cfg(straumr_bench_counters)]
-        crate::bench_counters::pki::CRL_LOOKUPS.add(1);
         let magnitude = SerialNumber::without_sign_pad(serial_be);
         Ok(self
             .entries()?
@@ -794,8 +787,6 @@ impl CertificateRevocationList {
 
     /// Checks whether the CRL lists this serial number.
     pub fn contains_serial(&self, serial: &SerialNumber) -> Result<bool, Error> {
-        #[cfg(straumr_bench_counters)]
-        crate::bench_counters::pki::CRL_LOOKUPS.add(1);
         Ok(self.entries()?.iter().any(|entry| &entry.serial == serial))
     }
 }

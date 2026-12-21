@@ -7,8 +7,7 @@
 //! driver's default chunk and window, and returns once the last byte has
 //! reached the sink. The decoder sees whatever the blocking driver's reader
 //! has collected when the session asks for it; the public API does not show
-//! those sizes, so only the evidence build reports them, as
-//! `decoder_feeds` and `decoder_fed_bytes` (their ratio is the mean feed).
+//! those sizes, so the arm reports the download's time alone.
 
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::thread;
@@ -17,7 +16,6 @@ use std::time::Duration;
 use straumr_sftp::proto::kinds;
 use straumr_sftp::{RemotePath, SessionOptions, SessionTimeout, Sftp};
 
-use super::{Counters, DECODER_KEYS};
 use crate::common::{Args, Markers, Outcome, Phases, Report};
 
 /// The file's contents repeat with this period.
@@ -48,14 +46,12 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         Sftp::from_io(client_read, client_write, None, options).map_err(|e| format!("connect: {e}"))?;
     let path = RemotePath::new("/bench/file").map_err(|e| e.to_string())?;
     let mut sink = Counting(0);
-    let counters = Counters::start();
 
     phases.open_window();
     let size = sftp
         .download(&path, &mut sink)
         .map_err(|e| format!("download: {e}"))?;
     let window = phases.close_window();
-    counters.put(report, DECODER_KEYS);
 
     if size != bytes || sink.0 != bytes {
         return Err(format!(

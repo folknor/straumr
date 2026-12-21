@@ -513,8 +513,6 @@ impl Decoder {
 
     /// Add bytes received.
     pub fn feed(&mut self, bytes: &[u8]) {
-        #[cfg(straumr_bench_counters)]
-        crate::bench_counters::decoder_feed(self.start, self.buffer.len(), bytes.len());
         if self.start > 0 {
             self.buffer.drain(..self.start);
             self.start = 0;

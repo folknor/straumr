@@ -236,12 +236,8 @@ pub(crate) fn compress512(h: &mut [u64; 8], block: &[u8; 128]) {
 )]
 pub(crate) fn compress512_blocks(h: &mut [u64; 8], data: &[u8]) {
     assert!(data.len().is_multiple_of(128));
-    #[cfg(straumr_bench_counters)]
-    let blocks = (data.len() / 128) as u64;
     #[cfg(target_arch = "aarch64")]
     if super::sha_hw::sha512_supported() {
-        #[cfg(straumr_bench_counters)]
-        crate::bench_counters::crypto::SHA512_HW_BLOCKS.add(blocks);
         for block in data.chunks_exact(128) {
             // SAFETY: guarded by the `sha512_supported()` feature check.
             unsafe { super::sha_hw::compress512(h, block.try_into().unwrap()) };
@@ -250,22 +246,12 @@ pub(crate) fn compress512_blocks(h: &mut [u64; 8], data: &[u8]) {
     }
     #[cfg(target_arch = "x86_64")]
     match x86_backend() {
-        X86Backend::Avx512 => {
-            #[cfg(straumr_bench_counters)]
-            crate::bench_counters::crypto::SHA512_AVX512_BLOCKS.add(blocks);
-            // SAFETY: `x86_backend()` checked AVX2, AVX-512F/VL, BMI1 and BMI2.
-            return unsafe { x86::compress_blocks_avx512(h, data) };
-        }
-        X86Backend::Avx2 => {
-            #[cfg(straumr_bench_counters)]
-            crate::bench_counters::crypto::SHA512_AVX2_BLOCKS.add(blocks);
-            // SAFETY: `x86_backend()` checked AVX2, BMI1 and BMI2.
-            return unsafe { x86::compress_blocks_avx2(h, data) };
-        }
+        // SAFETY: `x86_backend()` checked AVX2, AVX-512F/VL, BMI1 and BMI2.
+        X86Backend::Avx512 => return unsafe { x86::compress_blocks_avx512(h, data) },
+        // SAFETY: `x86_backend()` checked AVX2, BMI1 and BMI2.
+        X86Backend::Avx2 => return unsafe { x86::compress_blocks_avx2(h, data) },
         X86Backend::Portable => {}
     }
-    #[cfg(straumr_bench_counters)]
-    crate::bench_counters::crypto::SHA512_SCALAR_BLOCKS.add(blocks);
     compress512_soft_blocks(h, data);
 }
 

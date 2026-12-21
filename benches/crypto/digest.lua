@@ -6,9 +6,7 @@
 --
 -- --mask (STRAUMR_TEST_CPU, sandybridge by default) picks the dispatch the
 -- Sandy Bridge baseline would get; kernel_sha1=, kernel_sha256= and
--- kernel_sha512= (SHA-384 too) name what was selected, and with --evidence
--- on the *_blocks counters show which backend compressed the blocks. A
--- masked run on newer silicon measures that dispatch on that silicon, not
+-- kernel_sha512= (SHA-384 too) name what was selected. A masked run on newer silicon measures that dispatch on that silicon, not
 -- Sandy Bridge timing. SHA3-256 and SHAKE128 are scalar Keccak everywhere.
 --
 -- Unset, --bytes is sized per algorithm so the window is roughly a minute

@@ -18,9 +18,7 @@
 //!
 //! Every outcome is checked once before the window and on every call
 //! inside it, so a wrong verdict fails the run rather than timing as a fast
-//! one. In the evidence build the report adds `ctr_*`, the deltas of the
-//! crate's PKI counters across the window, and `alloc_*`, the counting
-//! allocator's; in the timing build those keys are absent.
+//! one.
 
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, read_fixture};
 use std::collections::BTreeMap;
@@ -52,7 +50,6 @@ fn crl_ingest(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
         .add_der(der.clone())
         .map_err(|e| format!("{}: the store refuses it: {e:?}", path.display()))?;
 
-    let evidence = Evidence::start();
     phases.open_window();
     for _ in 0..count {
         let mut store = CrlStore::new();
@@ -62,7 +59,6 @@ fn crl_ingest(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
         drop(black_box(store));
     }
     phases.close_window();
-    evidence.put(report);
     phases.finish(report);
     report.put("count", count);
     report.put("crl_entries", entries);
@@ -141,7 +137,6 @@ fn crl_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
     let chain = vec![leaf, intermediate];
     check_once(&config, &chain, &name, |r| case.accepts(r), case.name())?;
 
-    let evidence = Evidence::start();
     phases.open_window();
     for i in 0..count {
         let result = config.verify_server_chain(black_box(&chain), &name);
@@ -150,7 +145,6 @@ fn crl_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcom
         }
     }
     phases.close_window();
-    evidence.put(report);
     phases.finish(report);
     report.put("count", count);
     report.put(
@@ -202,7 +196,6 @@ fn chain_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outc
     let name = manifest.hostname()?;
     check_once(&config, &chain, &name, Result::is_ok, "verified")?;
 
-    let evidence = Evidence::start();
     phases.open_window();
     for i in 0..count {
         let result = config.verify_server_chain(black_box(&chain), &name);
@@ -211,7 +204,6 @@ fn chain_verify(args: &mut Args, report: &mut Report, markers: &Markers) -> Outc
         }
     }
     phases.close_window();
-    evidence.put(report);
     phases.finish(report);
     report.put("count", count);
     report.put("fixture", manifest.get("fixture")?);
@@ -243,13 +235,11 @@ fn rsa_public_key(args: &mut Args, report: &mut Report, markers: &Markers) -> Ou
         return Err(format!("{}: {found} bits, expected {bits}", path.display()));
     }
 
-    let evidence = Evidence::start();
     phases.open_window();
     for _ in 0..count {
         drop(black_box(black_box(&key).public_key()));
     }
     phases.close_window();
-    evidence.put(report);
     phases.finish(report);
     report.put("count", count);
     report.put("modulus_bits", found);
@@ -400,47 +390,4 @@ impl Manifest {
         let host = self.get("hostname")?;
         ReferenceName::parse(host).ok_or_else(|| format!("{}: hostname {host:?}", self.path))
     }
-}
-
-/// The crate's PKI counters and the counting allocator, read around the
-/// window in the evidence build.
-#[cfg(straumr_bench_counters)]
-struct Evidence {
-    counters: [(&'static str, u64); 9],
-    alloc: (u64, u64, u64),
-}
-
-#[cfg(straumr_bench_counters)]
-impl Evidence {
-    fn start() -> Self {
-        Self {
-            counters: straumr_tls::bench_counters::pki::snapshot(),
-            alloc: crate::common::alloc::snapshot(),
-        }
-    }
-
-    /// Puts each counter's change since [`start`](Self::start).
-    fn put(self, report: &mut Report) {
-        let now = straumr_tls::bench_counters::pki::snapshot();
-        for ((name, before), (_, after)) in self.counters.iter().zip(now.iter()) {
-            report.put(&format!("ctr_{name}"), after.saturating_sub(*before));
-        }
-        let (allocs, reallocs, bytes) = crate::common::alloc::snapshot();
-        report.put("alloc_count", allocs.saturating_sub(self.alloc.0));
-        report.put("alloc_reallocs", reallocs.saturating_sub(self.alloc.1));
-        report.put("alloc_bytes", bytes.saturating_sub(self.alloc.2));
-    }
-}
-
-/// The timing build counts nothing and reports no counter keys.
-#[cfg(not(straumr_bench_counters))]
-struct Evidence;
-
-#[cfg(not(straumr_bench_counters))]
-impl Evidence {
-    fn start() -> Self {
-        Self
-    }
-
-    fn put(self, _report: &mut Report) {}
 }

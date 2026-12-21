@@ -60,6 +60,13 @@ So do not be timid:
 
 In a checkout with local research notes, start with `research/STRAUMR-PROMPT.md`.
 
+**Benches.** `brokkr bench` lists them; `brokkr bench NAME --help` gives the
+params. Each runs fixed work and is ranked on the measured child's wall.
+Compare revisions with `brokkr bench --rounds N --commit A --commit B NAME`.
+CPU and wake-ups per phase come from `brokkr sidecar UUID`, window phase.
+`http-idle` and `sftp-idle` are fixed observations, not timings: read their
+record and the sidecar, not the wall.
+
 ## Document folders
 
 The standing layout, across every project.

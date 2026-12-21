@@ -10,10 +10,7 @@
 -- x86 host. The rank is the child's wall; record.child.window_ms is the
 -- window alone. Pair runs of one size only.
 --
--- record.child carries count and modulus_bits. With --evidence on it adds
--- the ctr_* deltas over the window: ctr_rsa_public_key_builds and
--- ctr_mont_modulus_builds (one each per call today; zero Montgomery
--- builds once the context is shared) and alloc_*.
+-- record.child carries count and modulus_bits.
 --
 --   brokkr bench rsa-public-key --bits all
 

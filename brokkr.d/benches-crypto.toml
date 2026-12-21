@@ -38,7 +38,7 @@ changelog = [
 target = "straumr-bench"
 profile = "release"
 uses = ["build"]
-rustflags = [{ from_param = "build" }, { from_param = "evidence" }]
+rustflags = [{ from_param = "build" }]
 params.build = { from = "data.build", default = "sandybridge", help = "native: compile for this CPU; sandybridge: compile for the Sandy Bridge baseline" }
 params.mask = { choices = ["none", "sandybridge", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
 params.suite = { choices = ["tls13-aes128-gcm", "tls13-aes256-gcm", "tls13-chacha20", "tls12-ecdhe-ecdsa-aes128-gcm", "tls12-ecdhe-ecdsa-chacha20"], default = "tls13-chacha20", help = "the suite both sides are restricted to" }
@@ -60,7 +60,7 @@ changelog = [
 target = "straumr-bench"
 profile = "release"
 uses = ["build"]
-rustflags = [{ from_param = "build" }, { from_param = "evidence" }]
+rustflags = [{ from_param = "build" }]
 params.build = { from = "data.build", default = "sandybridge", help = "native: compile for this CPU; sandybridge: compile for the Sandy Bridge baseline" }
 params.mask = { choices = ["none", "sandybridge", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
 params.order = { choices = ["aes-first", "chacha-first"], default = "aes-first", help = "the client's offer order of the two ECDHE-ECDSA AEAD suites" }
@@ -81,7 +81,7 @@ changelog = [
 target = "straumr-bench"
 profile = "release"
 uses = ["build"]
-rustflags = [{ from_param = "build" }, { from_param = "evidence" }]
+rustflags = [{ from_param = "build" }]
 params.build = { from = "data.build", default = "sandybridge", help = "native: compile for this CPU; sandybridge: compile for the Sandy Bridge baseline" }
 params.mask = { choices = ["none", "sandybridge", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
 params.algo = { choices = ["sha1", "sha256", "sha384", "sha512", "sha3-256", "shake128"], default = "sha256", help = "the hash" }
@@ -99,7 +99,7 @@ changelog = [
 target = "straumr-bench"
 profile = "release"
 uses = ["build"]
-rustflags = [{ from_param = "build" }, { from_param = "evidence" }]
+rustflags = [{ from_param = "build" }]
 params.build = { from = "data.build", default = "sandybridge", help = "native: compile for this CPU; sandybridge: compile for the Sandy Bridge baseline" }
 params.mask = { choices = ["none", "sandybridge", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
 params.op = { choices = ["keygen", "encapsulate", "decapsulate"], default = "keygen", help = "the operation" }
@@ -117,7 +117,7 @@ changelog = [
 target = "straumr-bench"
 profile = "release"
 uses = ["build"]
-rustflags = [{ from_param = "build" }, { from_param = "evidence" }]
+rustflags = [{ from_param = "build" }]
 params.build = { from = "data.build", default = "sandybridge", help = "native: compile for this CPU; sandybridge: compile for the Sandy Bridge baseline" }
 params.mask = { choices = ["none", "sandybridge", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
 params.len = { integer = "u32", min = 1, default = "48", help = "bytes per comparison: 16, 32, 48, 64, or a tail length such as 47" }

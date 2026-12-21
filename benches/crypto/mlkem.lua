@@ -7,9 +7,8 @@
 -- kernel needs AVX2, which Sandy Bridge lacks).
 --
 -- --mask (STRAUMR_TEST_CPU, sandybridge by default) picks the dispatch the
--- Sandy Bridge baseline would get; with --evidence on, keccak_x4_*,
--- keccak_x8_* and keccak_scalar_permutations= show which sponge did the
--- work. A masked run on newer silicon measures that dispatch on that
+-- Sandy Bridge baseline would get; kernel_keccak_x4= names the sponge it
+-- selected. A masked run on newer silicon measures that dispatch on that
 -- silicon, not Sandy Bridge timing. The default count is sized for roughly
 -- a minute on a modern x86 host. fold= is the XOR of one byte of every
 -- result, so the work is consumed.

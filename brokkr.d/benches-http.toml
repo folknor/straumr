@@ -10,7 +10,7 @@ script_file = "../benches/http/http-send.lua"
 target = "straumr-bench"
 profile = "release"
 uses = ["build"]
-rustflags = [{ from_param = "build" }, { from_param = "evidence" }]
+rustflags = [{ from_param = "build" }]
 description = "Sequential requests of one prebuilt shape over one established HTTP/1.1 or HTTP/2 session"
 version = 1
 date = 2026-12-21
@@ -27,7 +27,7 @@ script_file = "../benches/http/http-idle.lua"
 target = "straumr-bench"
 profile = "release"
 uses = ["build"]
-rustflags = [{ from_param = "build" }, { from_param = "evidence" }]
+rustflags = [{ from_param = "build" }]
 # A fixed observation, not a ranked wall: one iteration, and its record is
 # the result.
 iterations = 1

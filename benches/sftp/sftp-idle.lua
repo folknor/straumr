@@ -1,17 +1,15 @@
 -- sftp-idle: blocking SFTP sessions over the installed sftp-server that
 -- nobody uses (PERF-009: the stderr worker polls a non-blocking pipe with a
 -- backoff capped at 50 ms for the whole life of a session). An idle bench:
--- one iteration, and the record is the result, not the wall.
+-- one iteration, and the wall is not the result.
 --
 -- --case idle opens --sessions sessions and makes no call for --seconds.
--- Read record.child.stderr_voluntary_switches (the sftp-stderr workers'
--- wake-ups over the window), stderr_utime_ticks and stderr_stime_ticks,
--- the process_* totals beside them, and the per-session-second rates
--- stderr_wakes_per_session_s and stderr_cpu_ticks_per_session_s.
--- live_sessions must equal sessions; stderr_threads is how many workers
--- the window saw. With --evidence on, stderr_reads, stderr_would_block,
--- stderr_waits_timed_out and stderr_waits_returned count what the workers
--- did (a wait that returned before its timeout was woken or spurious).
+-- Its result is the sidecar's window phase: read `brokkr sidecar UUID`,
+-- the WINDOW_START..WINDOW_END phase, and divide vol_cs_delta by sessions
+-- x seconds for the wake-ups per idle session-second (avg_cores and
+-- nonvol_cs_delta beside it). The record checks the workload:
+-- live_sessions must equal sessions, and stderr_threads is how many
+-- sftp-stderr workers the window held.
 --
 -- --case stop-to-join starts each server through sh, leaving a sleep that
 -- holds the stderr pipe open for --hold seconds, as a ProxyCommand
@@ -69,7 +67,7 @@ function bench(params)
     if params.case == "idle" then
         args.seconds = params.seconds or "60"
         required = { "window_ms", "sessions", "live_sessions", "observation_s",
-            "stderr_voluntary_switches", "process_voluntary_switches" }
+            "stderr_threads" }
     else
         args.hold = params.hold or "20"
         required = { "window_ms", "sessions", "close_ms", "workers_gone_ms",

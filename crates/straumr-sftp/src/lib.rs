@@ -3,10 +3,6 @@
 #![warn(missing_docs)]
 
 mod api;
-// Event counters for the benchmark instruments' evidence arms
-// (devtools/bench), compiled only when a bench's rustflags pass the cfg.
-#[cfg(straumr_bench_counters)]
-pub mod bench_counters;
 mod client;
 mod driver;
 mod error;

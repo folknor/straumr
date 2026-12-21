@@ -38,12 +38,8 @@ pub(super) fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
     if super::sha_hw::sha1_supported() {
         // SAFETY: guarded by the `sha1_supported()` feature check.
         unsafe { super::sha_hw::compress_sha1(state, block) };
-        #[cfg(straumr_bench_counters)]
-        crate::bench_counters::crypto::SHA1_HW_BLOCKS.add(1);
         return;
     }
-    #[cfg(straumr_bench_counters)]
-    crate::bench_counters::crypto::SHA1_SCALAR_BLOCKS.add(1);
     compress_soft(state, block);
 }
 
@@ -64,12 +60,8 @@ fn compress_blocks(state: &mut [u32; 5], data: &[u8]) {
     if super::sha_hw::sha1_supported() {
         // SAFETY: guarded by the `sha1_supported()` feature check.
         unsafe { super::sha_hw::compress_sha1_blocks(state, data) };
-        #[cfg(straumr_bench_counters)]
-        crate::bench_counters::crypto::SHA1_HW_BLOCKS.add((data.len() / 64) as u64);
         return;
     }
-    #[cfg(straumr_bench_counters)]
-    crate::bench_counters::crypto::SHA1_SCALAR_BLOCKS.add((data.len() / 64) as u64);
     for block in data.chunks_exact(64) {
         compress_soft(state, block.try_into().unwrap());
     }

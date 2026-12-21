@@ -18,14 +18,12 @@
 //! packet (bar one per cycle, where the cycle ends), so every feed that
 //! follows a completed message moves the partial one after it. The
 //! instrument works out from the layout how many feeds of each kind the run
-//! makes and how many bytes they move (`planned_*`), and the evidence build
-//! counts what the decoder did (`decoder_*`).
+//! makes and how many bytes they move (`planned_*`).
 
 use std::time::Duration;
 
 use straumr_sftp::proto::{Decoder, MAX_PACKET, Message, Reply, kinds};
 
-use super::{Counters, DECODER_KEYS};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
 
 /// Length prefix, kind, request id and the data's own length.
@@ -59,7 +57,6 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let feeds_per_cycle = (cycle / feed) as u64;
     let payload_per_cycle: u64 = totals.iter().map(|t| (t - HEADER) as u64).sum();
     let mut decoder = Decoder::default();
-    let counters = Counters::start();
 
     phases.open_window();
     let mut messages = 0u64;
@@ -83,7 +80,6 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
         }
     }
     let window = phases.close_window();
-    counters.put(report, DECODER_KEYS);
 
     let expected = totals.len() as u64 * cycles;
     if messages != expected || payload != payload_per_cycle * cycles {

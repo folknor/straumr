@@ -14,21 +14,15 @@
 -- varies how many fields that work walks; --body sized takes the
 -- content-length branch and --body expect the expect: 100-continue one.
 --
--- With --evidence on, the child also reports the counting allocator's
--- totals over the window (alloc_calls, alloc_reallocs, alloc_bytes), each
--- per request, the cost of building one request measured alone in setup
--- (build_*), and their difference (send_*_per_request): what the client
--- allocates to send one request and take its response, on its calling
--- thread, its session pump thread and the async-io reactor together. The
--- peer's allocations are in another process and never counted. Evidence
--- runs carry the counting allocator, so take timing from --evidence off.
+-- The peer is another process, so the window's CPU time and context
+-- switches are the client's alone: read them from `brokkr sidecar UUID`,
+-- the WINDOW_START..WINDOW_END phase (avg_cores, vol_cs_delta,
+-- nonvol_cs_delta).
 --
 -- The checks: every request was made, the session was dialed once and never
--- again in the window, the responses came over the protocol asked for, and
--- the allocation keys are present exactly when evidence is on.
+-- again in the window, and the responses came over the protocol asked for.
 --
 --   brokkr bench http-send --protocol h1,h2 --headers 0,8,32
---   brokkr bench http-send --protocol h2 --body sized --evidence on
 
 local result = require("result")
 
@@ -37,7 +31,7 @@ local REQUIRED = {
     "connections_dialed", "window_dials", "us_per_request",
 }
 
-function bench(params, keys)
+function bench(params)
     local r = binary_with(result.options(nil), "http-send", {
         protocol = params.protocol,
         headers = params.headers,
@@ -57,13 +51,6 @@ function bench(params, keys)
     if child.window_dials ~= 0 then
         fail("the window did not run on one session: " .. tostring(child.window_dials)
             .. " dials in the window, " .. tostring(child.connections_dialed) .. " in all")
-    end
-    if keys.evidence == "on" then
-        if child.alloc_calls == nil then
-            fail("an evidence run reported no allocation counts")
-        end
-    elseif child.alloc_calls ~= nil then
-        fail("a timing run reported allocation counts: its build counted")
     end
     record.child = child
 end

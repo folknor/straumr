@@ -1,6 +1,6 @@
 //! `http-peer --protocol h1|h2 --continue no|yes`: the loopback server the
 //! HTTP workloads drive, in a process of its own so that none of its work
-//! lands in the client's counters. It answers every request with `200` and
+//! lands in the client's process. It answers every request with `200` and
 //! the two-byte body `ok`, once the request's body (if any) has arrived,
 //! and never answers a request for the hold path. It prints `port N` on
 //! stdout once it listens, then serves until its stdin reaches EOF.

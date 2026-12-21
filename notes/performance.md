@@ -26,14 +26,14 @@ says how they measure), with calibration figures from this host noted:
 
 | Finding | Benches | First reading |
 |---|---|---|
-| PERF-001 | `tls-bulk`, `tls-handshake`, `digest`, `mlkem` | under the sandybridge build and mask, ChaCha20-Poly1305 257 MB/s against AES-GCM 3.3 GB/s; SHA-256 270 MB/s; the evidence build counts every ChaCha20 and Poly1305 byte scalar |
+| PERF-001 | `tls-bulk`, `tls-handshake`, `digest`, `mlkem` | under the sandybridge build and mask, ChaCha20-Poly1305 257 MB/s against AES-GCM 3.3 GB/s; SHA-256 270 MB/s; the kernel report says `kernel_chacha20=scalar` under the sandybridge mask |
 | PERF-002 | `ct-eq` | 13 ns per 48-byte compare |
 | PERF-003 | `crl-ingest`, `crl-verify` | 7.8 ms per verify against a 100k-entry CRL, 0.26 ms against 1k |
-| PERF-004 | `chain-verify` | `alternate`: 1 memo hit and 4 SPKI encodings per verify |
+| PERF-004 | `chain-verify` | `alternate`: the fixture's manifest says one memo revisit per verify |
 | PERF-005 | `rsa-public-key` | 9.5 us per `public_key()` at 2048 bits, 34 us at 4096 |
-| PERF-006 | `http-send` | 15 us per h1 request, 17 us per h2; allocations per request in the evidence build |
+| PERF-006 | `http-send` | 15 us per h1 request, 17 us per h2 |
 | PERF-007 | `http-idle` | one timer armed per idle connection per second, none fired |
-| PERF-008 | `sftp-decode` | straddled 32 KiB replies move 0.45 bytes per byte fed, exactly as planned |
+| PERF-008 | `sftp-decode` | straddled 32 KiB replies: `planned_surviving_bytes_moved` / `bytes` = 0.45 |
 | PERF-009 | `sftp-idle` | 20.2 stderr-worker wakes per idle session per second |
 
 ---

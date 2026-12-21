@@ -10,19 +10,15 @@
 -- moves the partial one behind it. The pair isolates the move. The child
 -- reports what the layout makes the feeds do (planned_appends,
 -- planned_zero_survivor_drains, planned_compactions,
--- planned_surviving_bytes_moved), and with --evidence on what the decoder
--- counted (decoder_*), which match planned_* while feed drains a prefix.
+-- planned_surviving_bytes_moved).
 --
 -- --arm session downloads the same amount through Sftp::from_io from a
 -- server thread in the child, serving from memory: the decoder inside the
--- whole driver. Feed sizes are the driver's; --evidence on reports
--- decoder_feeds and decoder_fed_bytes, whose ratio is the mean feed.
--- --feed, --packet and --offset belong to the decoder arm and are refused
--- with the session arm.
+-- whole driver, with the driver's feed sizes. --feed, --packet and
+-- --offset belong to the decoder arm and are refused with the session arm.
 --
 -- The result is the child's wall; record.child.window_ms is the decoding
--- alone, and gib_per_s (decoder arm) the rate within it. Read timing from
--- evidence=off runs.
+-- alone, and gib_per_s (decoder arm) the rate within it.
 --
 --   brokkr bench sftp-decode --offset aligned,straddle
 --   brokkr bench sftp-decode --arm session

@@ -1,5 +1,5 @@
 //! What every instrument shares: its command line, its result block, its
-//! phases and markers, and the process counters the idle workloads read.
+//! phases and markers, and the thread count the idle workloads check.
 //!
 //! The result block is `key=value` lines on stderr, one key once, which the
 //! bench script parses into `record`. Diagnostics never take that shape:
@@ -222,178 +222,25 @@ pub fn millis(d: Duration) -> String {
     format!("{:.3}", d.as_secs_f64() * 1e3)
 }
 
-/// CPU time and context switches of this process, or of one of its threads,
-/// read from procfs.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ProcStat {
-    /// User CPU time, in clock ticks.
-    pub utime: u64,
-    /// Kernel CPU time, in clock ticks.
-    pub stime: u64,
-    /// Voluntary context switches: how often it went to sleep.
-    pub voluntary: u64,
-    /// Involuntary context switches.
-    pub involuntary: u64,
-}
-
-impl ProcStat {
-    /// The whole process. CPU time comes from `/proc/self/stat`, which sums
-    /// every thread, live and exited. Context switches do not: the
-    /// `/proc/self/status` counts are the main thread's alone, so they are
-    /// summed over the live threads, and a thread that exited inside an
-    /// interval takes its switches with it.
-    pub fn process() -> Result<Self, Failure> {
-        let whole = Self::read("/proc/self")?;
-        let mut voluntary = 0;
-        let mut involuntary = 0;
-        let tasks = std::fs::read_dir("/proc/self/task").map_err(|e| e.to_string())?;
-        for task in tasks {
-            let dir = task.map_err(|e| e.to_string())?.path();
-            let Ok(stat) = Self::read(&dir.to_string_lossy()) else {
-                continue; // the thread ended while we looked
-            };
-            voluntary += stat.voluntary;
-            involuntary += stat.involuntary;
-        }
-        Ok(Self {
-            voluntary,
-            involuntary,
-            ..whole
-        })
-    }
-
-    /// Every thread of this process whose name (`comm`) is `name`, summed,
-    /// with how many there were.
-    pub fn threads_named(name: &str) -> Result<(Self, u64), Failure> {
-        let mut total = Self::default();
-        let mut count = 0;
-        let tasks = std::fs::read_dir("/proc/self/task").map_err(|e| e.to_string())?;
-        for task in tasks {
-            let dir = task.map_err(|e| e.to_string())?.path();
-            let Ok(comm) = std::fs::read_to_string(dir.join("comm")) else {
-                continue; // the thread ended while we looked
-            };
-            if comm.trim_end() != name {
-                continue;
-            }
-            let Ok(stat) = Self::read(&dir.to_string_lossy()) else {
-                continue;
-            };
-            total.utime += stat.utime;
-            total.stime += stat.stime;
-            total.voluntary += stat.voluntary;
-            total.involuntary += stat.involuntary;
+/// How many live threads of this process are named (`comm`) `name`. A count
+/// only: CPU time and context switches over the window come from the
+/// sidecar's window phase, not from the instrument.
+pub fn threads_named(name: &str) -> Result<u64, Failure> {
+    let mut count = 0;
+    let tasks = std::fs::read_dir("/proc/self/task").map_err(|e| e.to_string())?;
+    for task in tasks {
+        let dir = task.map_err(|e| e.to_string())?.path();
+        let Ok(comm) = std::fs::read_to_string(dir.join("comm")) else {
+            continue; // the thread ended while we looked
+        };
+        if comm.trim_end() == name {
             count += 1;
         }
-        Ok((total, count))
     }
-
-    fn read(dir: &str) -> Result<Self, Failure> {
-        let stat = std::fs::read_to_string(format!("{dir}/stat")).map_err(|e| e.to_string())?;
-        // The command name is in parentheses and may hold spaces: the fields
-        // after it start past the last ')'.
-        let rest = stat
-            .rsplit_once(')')
-            .ok_or("malformed stat")?
-            .1
-            .split_whitespace()
-            .collect::<Vec<_>>();
-        // `rest[0]` is field 3 (state), so field N is `rest[N - 3]`.
-        let field = |n: usize| -> Result<u64, Failure> {
-            rest.get(n - 3)
-                .ok_or("short stat")?
-                .parse()
-                .map_err(|e: std::num::ParseIntError| e.to_string())
-        };
-        let status = std::fs::read_to_string(format!("{dir}/status")).map_err(|e| e.to_string())?;
-        let switches = |key: &str| -> Result<u64, Failure> {
-            status
-                .lines()
-                .find_map(|line| line.strip_prefix(key))
-                .ok_or_else(|| format!("no {key} in status"))?
-                .trim()
-                .parse()
-                .map_err(|e: std::num::ParseIntError| e.to_string())
-        };
-        Ok(Self {
-            utime: field(14)?,
-            stime: field(15)?,
-            voluntary: switches("voluntary_ctxt_switches:")?,
-            involuntary: switches("nonvoluntary_ctxt_switches:")?,
-        })
-    }
-
-    /// The change from `earlier` to `self`.
-    #[must_use]
-    pub fn since(self, earlier: Self) -> Self {
-        Self {
-            utime: self.utime.saturating_sub(earlier.utime),
-            stime: self.stime.saturating_sub(earlier.stime),
-            voluntary: self.voluntary.saturating_sub(earlier.voluntary),
-            involuntary: self.involuntary.saturating_sub(earlier.involuntary),
-        }
-    }
-
-    /// Puts the four fields into `report`, each key prefixed.
-    pub fn put(self, report: &mut Report, prefix: &str) {
-        report.put(&format!("{prefix}utime_ticks"), self.utime);
-        report.put(&format!("{prefix}stime_ticks"), self.stime);
-        report.put(&format!("{prefix}voluntary_switches"), self.voluntary);
-        report.put(&format!("{prefix}involuntary_switches"), self.involuntary);
-    }
+    Ok(count)
 }
 
 /// Reads a fixture file the bench bound as an input.
 pub fn read_fixture(path: &std::path::Path) -> Result<Vec<u8>, Failure> {
     std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
-}
-
-/// Allocation counts from the instrument's global allocator, which exists
-/// only in the evidence build (`straumr_bench_counters`), so a timing run
-/// never pays for counting. The counts are process-wide; a workload that
-/// attributes them to one thread's scope reads them around that scope on
-/// that thread, with every other thread idle.
-#[cfg(straumr_bench_counters)]
-pub mod alloc {
-    use std::alloc::{GlobalAlloc, Layout, System};
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
-    /// Counts calls and bytes, then defers to the system allocator.
-    pub struct Counting;
-
-    static ALLOCS: AtomicU64 = AtomicU64::new(0);
-    static REALLOCS: AtomicU64 = AtomicU64::new(0);
-    static BYTES: AtomicU64 = AtomicU64::new(0);
-
-    // SAFETY: every method defers to `System` with the caller's arguments,
-    // so `System`'s guarantees are the caller's.
-    unsafe impl GlobalAlloc for Counting {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            ALLOCS.fetch_add(1, Relaxed);
-            BYTES.fetch_add(layout.size() as u64, Relaxed);
-            // SAFETY: as the trait requires of the caller.
-            unsafe { System.alloc(layout) }
-        }
-
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            // SAFETY: as the trait requires of the caller.
-            unsafe { System.dealloc(ptr, layout) }
-        }
-
-        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            REALLOCS.fetch_add(1, Relaxed);
-            BYTES.fetch_add(new_size as u64, Relaxed);
-            // SAFETY: as the trait requires of the caller.
-            unsafe { System.realloc(ptr, layout, new_size) }
-        }
-    }
-
-    /// Calls and bytes so far: (allocations, reallocations, bytes requested).
-    pub fn snapshot() -> (u64, u64, u64) {
-        (
-            ALLOCS.load(Relaxed),
-            REALLOCS.load(Relaxed),
-            BYTES.load(Relaxed),
-        )
-    }
 }

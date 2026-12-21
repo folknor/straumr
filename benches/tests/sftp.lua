@@ -91,8 +91,6 @@ end)
 
 local IDLE_BLOCK = "setup_ms=10\nwindow_ms=60000\nteardown_ms=10\ncase=idle\nsessions=16\n"
     .. "observation_s=60.000\nlive_sessions=16\nstderr_threads=16\n"
-    .. "stderr_utime_ticks=1\nstderr_stime_ticks=3\nstderr_voluntary_switches=19200\n"
-    .. "stderr_involuntary_switches=0\nprocess_voluntary_switches=19300\n"
 
 test("the idle case observes sixteen sessions for a minute", function()
     local r = run {
@@ -110,7 +108,7 @@ test("the idle case observes sixteen sessions for a minute", function()
     assert(flag(argv, "--seconds") == "60")
     assert(not has(argv, "--sftp-server"))
     assert(not has(argv, "--hold"))
-    assert(r.record.child.stderr_voluntary_switches == 19200)
+    assert(r.record.child.stderr_threads == 16)
 end)
 
 test("a missing sftp-server refuses the run before the build", function()

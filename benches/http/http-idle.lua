@@ -7,22 +7,21 @@
 -- and idle timeout a day out, no HTTP/2 ping, no TCP keepalive, and
 -- total_timeout at the one-second floor, recorded as knob_*.
 --
--- This bench runs one iteration and its record is the result: the window
--- is a fixed observation, so the wall says nothing. Read, from
--- record.child:
+-- This bench runs one iteration and its result is its record and the
+-- window phase: the window is a fixed observation, so the wall says
+-- nothing. Read, from record.child:
 --
 --   timers_armed, timers_cancelled, timers_fired, timer_polls  the client's
 --       Clock, counted in the window: constructions, drops before firing
 --       (replacements included), completions counted once, polls
---   process_utime_ticks, process_stime_ticks,
---   process_voluntary_switches                                 the client
---       process over the window (the peer is another process)
---   pump_*                                                     the session
---       pump threads alone, with --deadline no
 --   *_per_conn_s                                               the same per
 --       idle connection-second
 --   shutdown_ms                                                dropping the
 --       client until its pumps ended, after the counts were read
+--
+-- and the client process's CPU time and wakes over the window (the peer is
+-- another process) from `brokkr sidecar UUID`, the WINDOW_START..WINDOW_END
+-- phase: avg_cores, vol_cs_delta, nonvol_cs_delta.
 --
 -- Today's client arms and fires about one timer per connection per second;
 -- a client that arms nothing for an idle connection shows none.
@@ -41,8 +40,7 @@ local result = require("result")
 local REQUIRED = {
     "setup_ms", "window_ms", "teardown_ms", "connections", "live_connections",
     "connections_dialed", "observation_s", "timers_armed", "timers_cancelled",
-    "timers_fired", "timer_polls", "process_utime_ticks", "process_stime_ticks",
-    "process_voluntary_switches", "shutdown_ms", "knob_total_timeout_ms",
+    "timers_fired", "timer_polls", "shutdown_ms", "knob_total_timeout_ms",
     "knob_tick_fallback_ms",
 }
 

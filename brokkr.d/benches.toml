@@ -21,22 +21,22 @@
 # bound file and pairs runs only on identical digests, so a fixture that
 # changed never pairs with runs of the old one.
 # The idle benches are the exception to wall ranking: their window is a fixed
-# observation time, they run one iteration, and their result is the record.
+# observation time, they run one iteration, and their result is the record
+# and the window phase.
 #
-# Builds. Every bench takes `build` and `evidence`, spliced into its
-# rustflags from [data.build] and [data.evidence]:
+# Benches measure time only. Per-phase CPU, context switches, faults and I/O
+# come from `brokkr sidecar UUID` over the WINDOW_START..WINDOW_END phase
+# (avg_cores, vol_cs_delta, nonvol_cs_delta, majflt_delta, disk_*_kb;
+# `brokkr man measure`), never from a special build.
+#
+# Builds. Every bench takes `build`, spliced into its rustflags from
+# [data.build]:
 #   build native | sandybridge   -Ctarget-cpu for the whole build, so the
 #                                compiler's own vectorisation matches the CPU
 #                                being emulated; both carry --cfg
 #                                straumr_bench, which lets the
 #                                STRAUMR_TEST_CPU mask apply and the kernel
 #                                report exist
-#   evidence off | on            on adds --cfg straumr_bench_counters: the
-#                                crates' event counters and the instrument's
-#                                counting allocator. Evidence runs carry the
-#                                counters' cost, so they pair only with
-#                                evidence runs (the param is bound); read
-#                                timing from evidence=off
 # Each recipe builds in a target dir of its own, so none of these flags ever
 # reaches the gate's builds.
 
@@ -48,10 +48,5 @@ bench_tests = "../benches/tests"
 native = ["--cfg", "straumr_bench", "-Ctarget-cpu=native"]
 sandybridge = ["--cfg", "straumr_bench", "-Ctarget-cpu=sandybridge"]
 
-[data.evidence]
-off = []
-on = ["--cfg", "straumr_bench_counters"]
-
 [bench_params.build]
 build = { from = "data.build", default = "native", help = "native: compile for this CPU; sandybridge: compile for the Sandy Bridge baseline" }
-evidence = { from = "data.evidence", default = "off", help = "on: compile in the event counters and count allocations; pairs only with evidence runs" }

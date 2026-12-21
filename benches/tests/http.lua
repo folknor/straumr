@@ -35,7 +35,6 @@ test("http-send passes its params as the instrument's flags and keeps the block"
     assert(argv[8] == "--requests" and argv[9] == "4000000", argv[8])
     assert(r.calls[1].measured == true, "the instrument is the measured call")
     assert(r.record.child.window_ms == 50000.25, "window_ms")
-    assert(r.record.child.alloc_calls == nil, "no allocation keys in a timing run")
 end)
 
 test("http-send refuses a run that dialed in the window", function()
@@ -69,36 +68,6 @@ test("http-send accepts a warm-up redial outside the window", function()
     assert(r.record.child.connections_dialed == 2)
 end)
 
-test("http-send refuses allocation counts from a timing build", function()
-    local r = run {
-        bench = "http-send",
-        params = { "--protocol", "h2" },
-        calls = { { exit = 0, stderr = send_with({ "alloc_calls=7" }) } },
-    }
-    assert(r.outcome == "failed", r.outcome)
-    assert(string.find(r.reason, "timing run"), r.reason)
-end)
-
-test("http-send needs allocation counts from an evidence build", function()
-    local r = run {
-        bench = "http-send",
-        params = { "--protocol", "h2", "--evidence", "on" },
-        calls = { { exit = 0, stderr = send_with() } },
-    }
-    assert(r.outcome == "failed", r.outcome)
-    assert(string.find(r.reason, "evidence run"), r.reason)
-    local ok = run {
-        bench = "http-send",
-        params = { "--protocol", "h2", "--evidence", "on" },
-        calls = { { exit = 0, stderr = send_with({
-            "alloc_calls=9000000", "alloc_calls_per_request=9.000",
-            "build_alloc_calls_per_request=4.000", "send_alloc_calls_per_request=5.000",
-        }) } },
-    }
-    assert(ok.outcome == "completed", ok.reason)
-    assert(ok.record.child.send_alloc_calls_per_request == 5, "send share")
-end)
-
 test("http-send refuses a short run", function()
     local lines = {}
     for _, line in ipairs(SEND) do
@@ -124,8 +93,6 @@ local function idle(connections, live, extra)
         "knob_ping_interval=off", "knob_tcp_keepalive=off",
         "timers_armed=6000", "timers_cancelled=0", "timers_fired=6000",
         "timer_polls=6000", "clock_reads=12000",
-        "process_utime_ticks=3", "process_stime_ticks=5",
-        "process_voluntary_switches=12000", "process_involuntary_switches=4",
         "shutdown_ms=2.5", "shutdown_pumps_left=0",
     }
     for _, line in ipairs(extra or {}) do lines[#lines + 1] = line end

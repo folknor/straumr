@@ -17,7 +17,7 @@
 --                        revocation check and its issuer key digest.
 --                        ecdsa only
 -- Each call re-encodes the issuer key's SPKI at every memo lookup and CRL
--- check, which is what the counters show.
+-- check, which is what the wall pays for.
 --
 -- --count overrides the calls, which otherwise come from DEFAULT_COUNT,
 -- sized for about a minute on a modern x86 host. The rank is the child's
@@ -27,13 +27,8 @@
 -- record.child carries count, fixture, outcome, roots, chain_certs, crls
 -- and the manifest's expected_cert_signatures_per_verify,
 -- expected_crl_signatures_per_verify and expected_memo_hits_per_verify.
--- With --evidence on it adds the ctr_*
--- deltas over the window (ctr_path_spki_encodings,
--- ctr_signature_memo_hits, ctr_signature_memo_misses,
--- ctr_cert_signatures_verified, the CRL counters) and alloc_*; the memo
--- hits divided by count should equal the expected hits per call.
 --
---   brokkr bench chain-verify --fixture alternate --evidence on
+--   brokkr bench chain-verify --fixture alternate
 --   brokkr bench chain-verify --fixture linear-8 --kind ecdsa,rsa
 
 local result = require("result")

@@ -9,9 +9,7 @@
 -- Sandy Bridge baseline would get; the child prints kernel_NAME= lines
 -- naming what was selected (read kernel_gcm, kernel_chacha20 and
 -- kernel_poly1305). A masked run on newer silicon measures that dispatch on
--- that silicon, not Sandy Bridge timing. With --evidence on, the counter
--- lines (gcm_*_bytes, chacha20_*_bytes, poly1305_*_bytes,
--- chacha20poly1305_stitched_bytes) show which backend did the work.
+-- that silicon, not Sandy Bridge timing.
 --
 -- Unset, --bytes is sized so the window is roughly a minute on a modern x86
 -- host under the sandybridge mask: AES-GCM runs the stitched AES-NI kernel

@@ -11,12 +11,7 @@
 -- alone from record.child.window_ms. Pair runs of one size only: the work
 -- per load grows with the entries.
 --
--- record.child carries count, crl_entries and crl_bytes. With --evidence
--- on it adds ctr_crl_entries_calls and ctr_crl_entries_decoded (one call
--- and crl_entries decoded per load today; a store that indexes the serials
--- at load still decodes once per load) and alloc_count / alloc_bytes, the
--- allocations over the window. Retained heap is not measured: the counting
--- allocator does not count frees.
+-- record.child carries count, crl_entries and crl_bytes.
 --
 --   brokkr bench crl-ingest --size 100k
 --   brokkr bench --rounds 4 --commit main --commit HEAD crl-ingest --size all

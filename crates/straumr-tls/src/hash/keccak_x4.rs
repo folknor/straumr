@@ -356,17 +356,6 @@ impl<const L: usize> KeccakXn<L> {
 
     /// Applies the 24-round permutation with the kernel matching `L`.
     fn permute(&mut self) {
-        #[cfg(straumr_bench_counters)]
-        {
-            use crate::bench_counters::crypto as c;
-            // One permutation of all `L` interleaved states.
-            let counter = if L == LANES8 {
-                &c::KECCAK_X8_PERMUTATIONS
-            } else {
-                &c::KECCAK_X4_PERMUTATIONS
-            };
-            counter.add(1);
-        }
         match L {
             LANES => {
                 let st: &mut [u64; 25 * LANES] = (&mut self.state[..25 * LANES])

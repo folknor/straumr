@@ -7,8 +7,9 @@
 //! `sftp-stderr` worker stays in its read-or-wait loop the whole window. The
 //! idle timeout only runs while a call waits, so it never ends an idle
 //! session; it is set past the run anyway. The result is what the window
-//! cost: the workers' CPU time and context switches, read from procfs, the
-//! whole process's beside them, and both per session-second.
+//! cost, read from the sidecar's WINDOW_START..WINDOW_END phase
+//! (`vol_cs_delta` over sessions x seconds, `avg_cores`); the report says
+//! the window held `live_sessions` sessions and `stderr_threads` workers.
 //!
 //! `--case stop-to-join` starts each server through `sh`, which first
 //! leaves a `sleep --hold` behind holding the stderr pipe's write end, as a
@@ -25,8 +26,7 @@ use std::time::{Duration, Instant};
 
 use straumr_sftp::{SessionOptions, SessionTimeout, Sftp};
 
-use super::{Counters, STDERR_KEYS};
-use crate::common::{Args, Failure, Markers, Outcome, Phases, ProcStat, Report};
+use crate::common::{Args, Failure, Markers, Outcome, Phases, Report, threads_named};
 
 /// The blocking driver's name for the stderr worker.
 const WORKER: &str = "sftp-stderr";
@@ -80,16 +80,16 @@ fn options(seconds: u64) -> Result<SessionOptions, Failure> {
 /// Opens `count` sessions over `command()`, and notes when they do not run
 /// one stderr worker each.
 fn open(count: u64, options: &SessionOptions, command: impl Fn() -> Command) -> Result<Vec<Sftp>, Failure> {
-    let (_, before) = ProcStat::threads_named(WORKER)?;
+    let before = threads_named(WORKER)?;
     let mut sessions = Vec::new();
     for n in 0..count {
         let sftp = Sftp::from_command(command(), options.clone())
             .map_err(|e| format!("session {n}: {e}"))?;
         sessions.push(sftp);
     }
-    let (_, workers) = ProcStat::threads_named(WORKER)?;
-    // A revision without the worker is still measured, on the process
-    // totals; this says why the worker figures are then empty.
+    let workers = threads_named(WORKER)?;
+    // A revision without the worker is still measured, on the process's
+    // window phase; this says why it then runs no workers.
     let started = workers.saturating_sub(before);
     if started != count {
         eprintln!("note: {count} sessions run {started} {WORKER} threads, not one each");
@@ -101,39 +101,16 @@ fn idle(server: &Path, count: u64, seconds: u64, report: &mut Report, markers: &
     let mut phases = Phases::start(markers);
     let options = options(seconds)?;
     let sessions = open(count, &options, || Command::new(server))?;
-    let counters = Counters::start();
-    let (workers_before, _) = ProcStat::threads_named(WORKER)?;
-    let process_before = ProcStat::process()?;
 
     phases.open_window();
     thread::sleep(Duration::from_secs(seconds));
     let window = phases.close_window();
-    let (workers, threads) = ProcStat::threads_named(WORKER)?;
-    let process = ProcStat::process()?;
-    counters.put(report, STDERR_KEYS);
-    let workers = workers.since(workers_before);
-    let process = process.since(process_before);
+    let threads = threads_named(WORKER)?;
 
     let live = sessions.iter().filter(|s| s.is_usable()).count();
-    let observed = window.as_secs_f64();
-    let session_seconds = count as f64 * observed;
-    report.put("observation_s", format!("{observed:.3}"));
+    report.put("observation_s", format!("{:.3}", window.as_secs_f64()));
     report.put("live_sessions", live);
     report.put("stderr_threads", threads);
-    workers.put(report, "stderr_");
-    process.put(report, "process_");
-    report.put(
-        "stderr_wakes_per_session_s",
-        format!("{:.3}", workers.voluntary as f64 / session_seconds),
-    );
-    report.put(
-        "stderr_cpu_ticks_per_session_s",
-        format!("{:.5}", (workers.utime + workers.stime) as f64 / session_seconds),
-    );
-    report.put(
-        "process_wakes_per_session_s",
-        format!("{:.3}", process.voluntary as f64 / session_seconds),
-    );
     if live != sessions.len() {
         return Err(format!("{} of {count} sessions ended during the window", sessions.len() - live));
     }
@@ -187,10 +164,9 @@ fn measure(
     report: &mut Report,
     phases: &mut Phases<'_>,
 ) -> Outcome {
-    let (_, baseline) = ProcStat::threads_named(WORKER)?;
+    let baseline = threads_named(WORKER)?;
     let before = baseline.saturating_sub(sessions.len() as u64);
     let limit = Duration::from_secs(hold);
-    let counters = Counters::start();
 
     phases.open_window();
     let opened = Instant::now();
@@ -201,14 +177,13 @@ fn measure(
         }
     }
     let closed = opened.elapsed();
-    let mut left = ProcStat::threads_named(WORKER)?.1.saturating_sub(before);
+    let mut left = threads_named(WORKER)?.saturating_sub(before);
     while left > 0 && opened.elapsed() < limit {
         thread::sleep(Duration::from_millis(1));
-        left = ProcStat::threads_named(WORKER)?.1.saturating_sub(before);
+        left = threads_named(WORKER)?.saturating_sub(before);
     }
     let joined = opened.elapsed();
     phases.close_window();
-    counters.put(report, STDERR_KEYS);
 
     let alive = pids.iter().filter(|pid| running(pid)).count();
     report.put("hold_s", hold);

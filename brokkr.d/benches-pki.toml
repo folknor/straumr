@@ -147,7 +147,7 @@ changelog = [
 target = "straumr-bench"
 profile = "release"
 uses = ["build"]
-rustflags = [{ from_param = "build" }, { from_param = "evidence" }]
+rustflags = [{ from_param = "build" }]
 params.size = { from = "data.fixtures.pki.crl", default = "10k", help = "the CRL fixture, by entry count" }
 params.crl = { from = "data.fixtures.pki.crl.{size}.crl", default_only = true, help = "the CRL (bound from size)" }
 params.count = { integer = "u64", min = 1, help = "loads in the window; unset, the script's per-size default" }
@@ -163,7 +163,7 @@ changelog = [
 target = "straumr-bench"
 profile = "release"
 uses = ["build"]
-rustflags = [{ from_param = "build" }, { from_param = "evidence" }]
+rustflags = [{ from_param = "build" }]
 params.size = { from = "data.fixtures.pki.crl", default = "10k", help = "the CRL fixture, by entry count" }
 params.case = { from = "data.fixtures.pki.crl.{size}.leaf", default = "absent", help = "absent: a leaf the CRL does not list, must verify; revoked: the CRL's last entry, must fail CertificateRevoked" }
 params.root = { from = "data.fixtures.pki.crl.{size}.root", default_only = true, help = "the trust anchor (bound from size)" }
@@ -183,7 +183,7 @@ changelog = [
 target = "straumr-bench"
 profile = "release"
 uses = ["build"]
-rustflags = [{ from_param = "build" }, { from_param = "evidence" }]
+rustflags = [{ from_param = "build" }]
 params.fixture = { from = "data.fixtures.pki.chain", default = "linear-4", help = "linear-4, linear-8: a straight chain; alternate: cross-signed intermediates that revisit an edge; crl-covered: a CRL on every edge" }
 params.kind = { from = "data.fixtures.pki.chain.{fixture}", default = "ecdsa", help = "the key type: ecdsa (P-256) or rsa (2048-bit); alternate and crl-covered have ecdsa only" }
 params.roots = { from = "data.fixtures.pki.chain.{fixture}.{kind}.roots", default_only = true, help = "the trust anchors (bound from fixture and kind)" }
@@ -203,7 +203,7 @@ changelog = [
 target = "straumr-bench"
 profile = "release"
 uses = ["build"]
-rustflags = [{ from_param = "build" }, { from_param = "evidence" }]
+rustflags = [{ from_param = "build" }]
 params.bits = { from = "data.fixtures.rsa", default = "2048", help = "the key's modulus bits" }
 params.key = { from = "data.fixtures.rsa.{bits}", default_only = true, help = "the PKCS#1 PEM key (bound from bits)" }
 params.count = { integer = "u64", min = 1, help = "public_key calls in the window; unset, the script's per-size default" }

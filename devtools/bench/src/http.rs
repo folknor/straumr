@@ -2,9 +2,9 @@
 //!
 //! Both workloads drive `straumr_http::BlockingClient` against a loopback
 //! peer that runs in a process of its own (`http-peer`, this binary started
-//! again), so the instrument's process holds only the client: the
-//! allocation counts, CPU time and context switches it reports are the
-//! client's alone, never the server's. The peer prints `port N` on its
+//! again), so the instrument's process holds only the client: the timers it
+//! reports, and the CPU time and context switches the sidecar reads over
+//! its window, are the client's alone, never the server's. The peer prints `port N` on its
 //! stdout once it listens and exits when its stdin closes, which the
 //! instrument does in teardown (and which happens anyway if the instrument
 //! dies), so it never outlives the measured child.

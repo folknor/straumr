@@ -17,21 +17,13 @@
 //!
 //! Each request is built in the window from the shape (URL parse, a clone
 //! of the prebuilt `HeaderMap`, the body bytes): a `Request` is consumed by
-//! the send, so some construction per request is the API's. Its cost is
-//! measured on its own in setup, so the evidence can take it out.
+//! the send, so some construction per request is the API's.
 //!
-//! In the evidence build the counting allocator's totals over the window
-//! are reported, with the construction's own per request. The peer is
-//! another process, so every allocation counted is the client's: the
-//! calling thread (construction, admission, pool checkout, the response
-//! and its body), the session's pump thread (`Engine::begin`, encoding,
-//! decoding the response head into a `HeaderMap`, timers) and the async-io
-//! reactor. The pump runs `Engine::begin` on its own thread, which the
-//! public API cannot bracket; sequential requests over one session are
-//! what make the window's totals divide into requests. The pump's last
-//! steps after a response's end can run past the caller's read of it, so a
-//! few allocations at each edge of the window may land on either side of
-//! it; over a run's requests that is noise.
+//! The peer is another process, so the window's CPU time and context
+//! switches, which the sidecar reads over the WINDOW_START..WINDOW_END
+//! phase, are the client's alone: the calling thread, the session's pump
+//! thread (`Engine::begin`, encoding, decoding the response head) and the
+//! async-io reactor.
 
 use super::{ANSWER, Peer, Wire, choice_or, config, finish};
 use crate::common::{Args, Failure, Markers, Outcome, Phases, Report};
@@ -53,10 +45,6 @@ const MAX_HEADERS: u64 = 64;
 
 /// The sized body.
 const PAYLOAD: [u8; 256] = [b'x'; 256];
-
-/// Requests built to measure construction alone.
-#[cfg(straumr_bench_counters)]
-const BUILD_SAMPLES: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BodyKind {
@@ -131,9 +119,6 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     let mut phases = Phases::start(markers);
     let peer = Peer::start(wire, body == BodyKind::Expect)?;
     let shape = Shape::new(peer.url("/"), fields, body)?;
-    // Before the client exists, so this thread is the only one allocating.
-    #[cfg(straumr_bench_counters)]
-    let built = build_cost(&shape)?;
     let dialed = Arc::new(AtomicU64::new(0));
     let client = BlockingClient::try_new(config(wire, &dialed)).map_err(|e| format!("client: {e}"))?;
     let mut sink = [0; 64];
@@ -142,15 +127,11 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     }
     let dialed_setup = dialed.load(Relaxed);
 
-    #[cfg(straumr_bench_counters)]
-    let before = crate::common::alloc::snapshot();
     phases.open_window();
     for _ in 0..requests {
         exchange(&client, &shape, wire, &mut sink)?;
     }
     let window = phases.close_window();
-    #[cfg(straumr_bench_counters)]
-    let after = crate::common::alloc::snapshot();
     let dialed_window = dialed.load(Relaxed) - dialed_setup;
 
     drop(client);
@@ -167,8 +148,6 @@ pub fn run(args: &mut Args, report: &mut Report, markers: &Markers) -> Outcome {
     report.put("connections_dialed", dialed_setup + dialed_window);
     report.put("window_dials", dialed_window);
     report.put("us_per_request", format!("{:.3}", window.as_secs_f64() * 1e6 / requests as f64));
-    #[cfg(straumr_bench_counters)]
-    put_allocations(report, requests, built, before, after);
     Ok(())
 }
 
@@ -177,46 +156,4 @@ fn exchange(client: &BlockingClient, shape: &Shape, wire: Wire, sink: &mut [u8])
     let request = shape.build()?;
     let mut response = client.send(request).map_err(|e| format!("send: {e}"))?;
     finish(&mut response, wire, sink)
-}
-
-/// Allocation calls, reallocations and bytes one request's construction
-/// costs, as fractions (they divide evenly, being the same every time).
-#[cfg(straumr_bench_counters)]
-fn build_cost(shape: &Shape) -> Result<[f64; 3], Failure> {
-    let mut built = Vec::with_capacity(BUILD_SAMPLES);
-    let before = crate::common::alloc::snapshot();
-    for _ in 0..BUILD_SAMPLES {
-        built.push(shape.build()?);
-    }
-    let after = crate::common::alloc::snapshot();
-    drop(built);
-    let samples = BUILD_SAMPLES as f64;
-    Ok([
-        (after.0 - before.0) as f64 / samples,
-        (after.1 - before.1) as f64 / samples,
-        (after.2 - before.2) as f64 / samples,
-    ])
-}
-
-/// The window's allocation totals, per request, and per request less
-/// construction: what the client itself allocates to send a request and
-/// take its response. Absent from the clean build, never zero there.
-#[cfg(straumr_bench_counters)]
-fn put_allocations(
-    report: &mut Report,
-    requests: u64,
-    built: [f64; 3],
-    before: (u64, u64, u64),
-    after: (u64, u64, u64),
-) {
-    let totals = [after.0 - before.0, after.1 - before.1, after.2 - before.2];
-    let names = ["alloc_calls", "alloc_reallocs", "alloc_bytes"];
-    let n = requests as f64;
-    for ((name, total), build) in names.iter().zip(totals).zip(built) {
-        let per = total as f64 / n;
-        report.put(name, total);
-        report.put(&format!("{name}_per_request"), format!("{per:.3}"));
-        report.put(&format!("build_{name}_per_request"), format!("{build:.3}"));
-        report.put(&format!("send_{name}_per_request"), format!("{:.3}", per - build));
-    }
 }

@@ -4,9 +4,9 @@
 //! Each runs a fixed amount of work through the crates' public API,
 //! between `WINDOW_START` and `WINDOW_END` markers, and prints a `key=value`
 //! block on stderr (`common::Report`): the phase times, the work done, what
-//! proves the intended path ran, and in the evidence build
-//! (`straumr_bench_counters`) the crates' event counters. Exit status 0 done,
-//! 1 failed, 2 usage.
+//! proves the intended path ran. Benches measure time only: CPU, context
+//! switches, faults and I/O over the window come from `brokkr sidecar` on
+//! the WINDOW phase. Exit status 0 done, 1 failed, 2 usage.
 //!
 //! The workloads live in one module per family, each owning its own
 //! subcommands through `run`, which answers `None` for a name it does not
@@ -21,10 +21,6 @@ mod sftp;
 
 use common::{Args, Markers, Outcome, Report};
 use std::process::ExitCode;
-
-#[cfg(straumr_bench_counters)]
-#[global_allocator]
-static ALLOC: common::alloc::Counting = common::alloc::Counting;
 
 /// One family's dispatch: `None` when it does not own `name`.
 type Family = fn(&str, &mut Args, &mut Report, &Markers) -> Option<Outcome>;
