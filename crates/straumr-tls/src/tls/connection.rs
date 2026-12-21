@@ -562,12 +562,16 @@ impl ServerConnectionAuto {
         }
     }
 
-    fn close(&mut self) {
+    fn close(&mut self) -> Result<(), Error> {
         match &mut self.resolved {
             Some(ResolvedServer::Tls13(c)) => c.send_close_notify(),
-            Some(ResolvedServer::Tls12(c)) => c.send_close_notify(),
+            Some(ResolvedServer::Tls12(c)) => {
+                c.send_close_notify();
+                c.check_write_error()?;
+            }
             None => {}
         }
+        Ok(())
     }
 
     /// `true` while still handshaking - which includes the pre-resolution
@@ -819,11 +823,15 @@ impl ClientConnectionAuto {
         }
     }
 
-    fn close(&mut self) {
+    fn close(&mut self) -> Result<(), Error> {
         match &mut self.inner {
             ClientInner::Tls13(c) => c.send_close_notify(),
-            ClientInner::Tls12(c) => c.send_close_notify(),
+            ClientInner::Tls12(c) => {
+                c.send_close_notify();
+                c.check_write_error()?;
+            }
         }
+        Ok(())
     }
 
     fn abort(&mut self, description: AlertDescription) {
@@ -1526,11 +1534,17 @@ impl Connection {
     pub fn close(&mut self) -> Result<(), Error> {
         match &mut self.inner {
             Engine::ClientTls13(c) => c.send_close_notify(),
-            Engine::ClientTls12(c) => c.send_close_notify(),
+            Engine::ClientTls12(c) => {
+                c.send_close_notify();
+                c.check_write_error()?;
+            }
             Engine::ServerTls13(c) => c.send_close_notify(),
-            Engine::ServerTls12(c) => c.send_close_notify(),
-            Engine::ServerTlsAuto(c) => c.close(),
-            Engine::ClientTlsAuto(c) => c.close(),
+            Engine::ServerTls12(c) => {
+                c.send_close_notify();
+                c.check_write_error()?;
+            }
+            Engine::ServerTlsAuto(c) => c.close()?,
+            Engine::ClientTlsAuto(c) => c.close()?,
         }
         Ok(())
     }

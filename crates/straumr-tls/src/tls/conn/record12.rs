@@ -75,6 +75,8 @@ pub(crate) struct Records12 {
     ccs_window_open: bool,
     /// The peer's `ChangeCipherSpec` was processed; RFC 5246 §7.1 allows one.
     ccs_received: bool,
+    /// First failure to queue a record from an infallible send operation.
+    write_error: Option<Error>,
     /// We queued our `close_notify`; nothing but it follows (RFC 5246 §7.2.1).
     sent_close_notify: bool,
     /// The peer's `close_notify` was processed. `state` alone cannot tell a
@@ -100,6 +102,7 @@ impl Records12 {
             pending_write: None,
             ccs_window_open: true,
             ccs_received: false,
+            write_error: None,
             sent_close_notify: false,
             received_close_notify: false,
             peer_record_size_limit: None,
@@ -109,6 +112,13 @@ impl Records12 {
 
     pub(super) fn version(&self) -> ProtocolVersion {
         self.version
+    }
+
+    pub(super) fn check_write_error(&self) -> Result<(), Error> {
+        match &self.write_error {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
     }
 
     pub(super) fn received_close_notify(&self) -> bool {
@@ -136,14 +146,16 @@ impl Records12 {
     /// `write`.
     pub(super) fn change_write_key(&mut self, write: RecordProtection) {
         self.emit_plain(ContentType::ChangeCipherSpec, &[0x01]);
-        self.write = Some(write);
+        if self.write_error.is_none() {
+            self.write = Some(write);
+        }
     }
 
     /// Sends our `ChangeCipherSpec` and switches to the staged write key.
     pub(super) fn change_to_staged_write_key(&mut self) -> Result<(), Error> {
         let write = self.pending_write.take().ok_or(Error::InappropriateState)?;
         self.change_write_key(write);
-        Ok(())
+        self.check_write_error()
     }
 
     /// Both directions keyed from an exported session (`crate::tls::handover`).
@@ -166,6 +178,7 @@ impl Records12 {
         if !self.io.is_drained()
             || self.pending_read.is_some()
             || self.pending_write.is_some()
+            || self.write_error.is_some()
             || self.sent_close_notify
             || self.received_close_notify
         {
@@ -179,14 +192,21 @@ impl Records12 {
 
     /// Frames `payload` unprotected, in records of at most 2^14 bytes.
     pub(super) fn emit_plain(&mut self, ct: ContentType, payload: &[u8]) {
+        if self.write_error.is_some() {
+            return;
+        }
         for chunk in fragments(payload, MAX_PLAINTEXT_FRAGMENT) {
-            drop(write_record(&mut self.io.outbuf, ct, self.version, chunk));
+            if let Err(error) = write_record(&mut self.io.outbuf, ct, self.version, chunk) {
+                self.write_error = Some(error);
+                break;
+            }
         }
     }
 
     /// Protects `payload` (one fragment) under the write key and frames it.
     /// `InappropriateState` before our `ChangeCipherSpec`.
     pub(super) fn emit_encrypted(&mut self, ct: ContentType, payload: &[u8]) -> Result<(), Error> {
+        self.check_write_error()?;
         let crypter = self.write.as_mut().ok_or(Error::InappropriateState)?;
         crypter.encrypt_into(ct, self.version, payload, &mut self.io.outbuf)
     }
@@ -201,18 +221,22 @@ impl Records12 {
             self.emit_encrypted(ContentType::Alert, body)
         } else {
             self.emit_plain(ContentType::Alert, body);
-            Ok(())
+            self.check_write_error()
         }
     }
 
     /// Queues a `close_notify` warning alert, once.
     pub(super) fn send_close_notify(&mut self) {
-        if self.sent_close_notify {
+        if self.sent_close_notify || self.write_error.is_some() {
             return;
         }
-        self.sent_close_notify = true;
         let body = [1u8, AlertDescription::CloseNotify.as_u8()]; // level = warning
-        drop(self.emit_alert(&body));
+        match self.emit_alert(&body) {
+            Ok(()) => self.sent_close_notify = true,
+            Err(error) => {
+                self.write_error.get_or_insert(error);
+            }
+        }
     }
 
     /// Protects application data, in records of at most 2^14 bytes or the
@@ -477,6 +501,7 @@ pub(super) fn fail<E: Engine12>(engine: &mut E, error: &Error) {
 /// "MUST be ignored", which the TLS 1.3 engines do too) rather than failing
 /// the cleanly closed connection with a fatal alert.
 pub(super) fn drive<E: Engine12>(engine: &mut E) -> Result<(), Error> {
+    engine.records().check_write_error()?;
     if engine.records().received_close_notify {
         engine.records().io.discard_input();
         return Ok(());
@@ -498,7 +523,10 @@ fn drain<E: Engine12>(engine: &mut E) -> Result<(), Error> {
         let at = engine.inbound();
         let alert = match engine.records().next_message(at) {
             Ok(Some(Incoming12::Handshake(msg))) => match engine.handle_handshake(&msg) {
-                Ok(()) => continue,
+                Ok(()) => {
+                    engine.records().check_write_error()?;
+                    continue;
+                }
                 Err(e) => {
                     fail(engine, &e);
                     return Err(e);
@@ -546,6 +574,28 @@ fn drain<E: Engine12>(engine: &mut E) -> Result<(), Error> {
                 engine.records().close_ccs_window();
                 return Err(Error::AlertReceived(alert.description));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tls::crypto::{AeadAlg, aead12::RecordCrypter12};
+
+    #[test]
+    fn close_notify_at_write_cap_latches_error() {
+        let alg = AeadAlg::Aes128Gcm;
+        let mut write = RecordCrypter12::new(alg, &[0; 16], &[0; 4]);
+        write.set_seq(alg.max_tls_write_records_per_key());
+        let mut records = Records12::new();
+        records.write = Some(write.into());
+
+        for _ in 0..2 {
+            records.send_close_notify();
+            assert_eq!(records.check_write_error(), Err(Error::TooManyRecords));
+            assert!(!records.sent_close_notify);
+            assert!(records.io.write_tls().is_empty());
         }
     }
 }

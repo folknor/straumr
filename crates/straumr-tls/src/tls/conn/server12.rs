@@ -828,6 +828,7 @@ impl<R: RngCore> ServerConnection12<R> {
     /// Queues application data, refused before the handshake completes and
     /// after our `close_notify`.
     pub fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
+        self.rec.check_write_error()?;
         if self.state != State::Connected {
             return Err(Error::InappropriateState);
         }
@@ -861,9 +862,15 @@ impl<R: RngCore> ServerConnection12<R> {
     /// Queues a `close_notify` warning alert. Idempotent: a second call is a
     /// no-op. Afterwards [`Self::send_application_data`] is refused
     /// (RFC 5246 §7.2.1); the read side stays open for the peer's own
-    /// `close_notify` and any data it sends before it.
+    /// `close_notify` and any data it sends before it. A write failure is
+    /// reported by the next call to `process_new_packets` or
+    /// `send_application_data`.
     pub fn send_close_notify(&mut self) {
         self.rec.send_close_notify();
+    }
+
+    pub(crate) fn check_write_error(&self) -> Result<(), Error> {
+        self.rec.check_write_error()
     }
 
     /// Queues a fatal alert with `description` and closes the connection
