@@ -1,4 +1,9 @@
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use straumr_http::Clock;
 
 pub(crate) const SETTINGS_FAILURE_TTL: Duration = Duration::from_secs(30);
 pub(crate) const SETTINGS_REFRESH: Duration = Duration::from_secs(60);
@@ -62,6 +67,7 @@ impl Default for PacTuning {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn monotonic_now() -> Instant {
     straumr_http::Clock::now(&straumr_http::SystemClock)
 }
@@ -71,16 +77,30 @@ pub(crate) fn wall_now() -> std::time::SystemTime {
     std::time::SystemTime::now()
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Budget(Instant);
+#[derive(Clone)]
+pub(crate) struct Budget {
+    clock: Arc<dyn Clock>,
+    end: Instant,
+}
 
 impl Budget {
-    pub(crate) fn new(timeout: Duration) -> Self {
-        let now = monotonic_now();
-        Self(now.checked_add(timeout).unwrap_or(now))
+    pub(crate) fn new(clock: Arc<dyn Clock>, timeout: Duration) -> Self {
+        let now = clock.now();
+        Self {
+            clock,
+            end: now.checked_add(timeout).unwrap_or(now),
+        }
     }
 
-    pub(crate) fn remaining(self) -> Duration {
-        self.0.saturating_duration_since(monotonic_now())
+    #[cfg(all(
+        feature = "pac",
+        any(test, not(any(windows, target_os = "macos", straumr_check_macos)))
+    ))]
+    pub(crate) fn clock(&self) -> Arc<dyn Clock> {
+        Arc::clone(&self.clock)
+    }
+
+    pub(crate) fn remaining(&self) -> Duration {
+        self.end.saturating_duration_since(self.clock.now())
     }
 }

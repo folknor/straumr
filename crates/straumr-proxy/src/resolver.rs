@@ -182,7 +182,7 @@ impl Resolver {
     /// an async executor. `ProxyConnector` does.
     pub fn lookup(&self, target: &Target) -> Result<Vec<Route>> {
         let inner = &*self.0;
-        let budget = Budget::new(inner.timeout);
+        let budget = Budget::new(Arc::clone(&inner.clock), inner.timeout);
         let mut routes = match &inner.kind {
             Kind::Fixed(routes) => routes.clone(),
             Kind::Table(table) => table.routes(target)?,
@@ -191,7 +191,7 @@ impl Resolver {
                 Pac::Unreachable => return Err(source.failure(crate::PacFailureCause::Unreachable)),
             },
             Kind::System(s) if s.bypass.matches(target) => vec![Route::Direct],
-            Kind::System(system) => match self.settings_with_budget(budget)? {
+            Kind::System(system) => match self.settings_with_budget(&budget)? {
                 Some(s) => {
                     straumr_diagnostics::report!(
                         straumr_diagnostics::Event::ProxySystemSettingsSelected(s.origin)
@@ -243,10 +243,10 @@ impl Resolver {
 
     /// The system settings in use, read again once they are old enough.
     pub fn settings(&self) -> Result<Option<SystemSettings>> {
-        self.settings_with_budget(Budget::new(self.0.timeout))
+        self.settings_with_budget(&Budget::new(Arc::clone(&self.0.clock), self.0.timeout))
     }
 
-    fn settings_with_budget(&self, budget: Budget) -> Result<Option<SystemSettings>> {
+    fn settings_with_budget(&self, budget: &Budget) -> Result<Option<SystemSettings>> {
         let Kind::System(system) = &self.0.kind else {
             return Ok(None);
         };
@@ -300,7 +300,10 @@ impl Inner {
         if s.auto_detect {
             // Without an engine there is no discovery, which is the same as
             // finding nothing.
-            match self.engine.evaluate(&Source::Detect, target, budget) {
+            match self
+                .engine
+                .evaluate(&Source::Detect, target, budget.clone())
+            {
                 Ok(Pac::Routes(routes)) => return Ok(routes),
                 Ok(Pac::Unreachable) | Err(Error::MissingEngine) => {
                     straumr_diagnostics::report!(
@@ -730,14 +733,16 @@ mod tests {
         let resolver = Resolver::builder()
             .environment([("", ""); 0])
             .clock(Arc::<Clock>::clone(&clock))
-            .settings_reader(move |_| {
-                if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            .settings_reader(move |remaining| {
+                let result = if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                     ready.send(()).unwrap();
                     proceed.lock().unwrap().recv().unwrap();
                     Err(Error::Invalid("test setting"))
                 } else {
                     Ok(None)
-                }
+                };
+                assert_eq!(remaining, crate::tuning::PAC_TIMEOUT);
+                result
             })
             .build();
         std::thread::scope(|scope| {

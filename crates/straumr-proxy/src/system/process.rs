@@ -25,7 +25,7 @@ pub(crate) fn run(
     timeout: Duration,
 ) -> Result<Option<Zeroizing<String>>> {
     let fail = |cause| Error::SettingsProgram { program, cause };
-    let budget = Budget::new(timeout);
+    let budget = Budget::new(std::sync::Arc::new(straumr_http::SystemClock), timeout);
     if timeout.is_zero() {
         return Err(fail(Failure::Deadline));
     }

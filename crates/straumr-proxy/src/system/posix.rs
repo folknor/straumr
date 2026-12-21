@@ -210,7 +210,8 @@ pub(crate) fn read(
     env: &DesktopEnvironment,
 ) -> Result<Option<SystemSettings>> {
     use super::process::run;
-    let budget = crate::tuning::Budget::new(timeout);
+    let budget =
+        crate::tuning::Budget::new(std::sync::Arc::new(straumr_http::SystemClock), timeout);
     let gnome = |schema: &str, origin| {
         let output = run(
             "gsettings",

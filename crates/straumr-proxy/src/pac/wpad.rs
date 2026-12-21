@@ -58,7 +58,7 @@ fn fqdn() -> Option<String> {
     Some(format!("{name}.{domain}"))
 }
 
-pub(super) fn discover(budget: crate::tuning::Budget) -> Vec<String> {
+pub(super) fn discover(budget: &crate::tuning::Budget) -> Vec<String> {
     let args = ["-t", "-f", "DHCP4,DHCP6", "device", "show"];
     let dhcp = run("nmcli", &args, budget.remaining()).ok().flatten();
     candidates(

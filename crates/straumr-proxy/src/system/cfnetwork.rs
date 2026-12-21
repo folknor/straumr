@@ -267,6 +267,7 @@ pub(crate) fn evaluate(
             Entry::Script(None) => return Err(Error::Pac("script location")),
             Entry::Script(Some(script)) => {
                 let asked = asked.clone();
+                let budget = budget.clone();
                 let answer = thread::spawn(move || run(&script, &asked, budget))
                     .join()
                     .map_err(|_| Error::Pac("CFNetwork evaluation thread panicked"))?;
