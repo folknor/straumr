@@ -1,5 +1,6 @@
 //! The proxy settings of the operating system or desktop. Reading and parsing
 //! are apart, so every format is tested on every host.
+use crate::proxy::Vocabulary;
 use crate::{Bypass, Proxy, Result, Route, Scheme, Target};
 use std::time::Duration;
 
@@ -129,18 +130,13 @@ impl SystemSettings {
     }
     /// Store a proxy setting under its scheme. An empty one is not set.
     #[cfg(any(unix, windows, test))]
-    fn set(&mut self, key: &str, value: &str, default: Scheme) {
+    fn set(&mut self, key: &str, value: &str, vocabulary: Vocabulary) {
         let value = value.trim();
         if value.is_empty() {
             return;
         }
-        let text = match value.split_once("://") {
-            // The system fixes the version that a bare `socks` means.
-            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("socks") => {
-                format!("{}://{rest}", default.as_str())
-            }
-            Some(_) => value.to_string(),
-            None => format!("{}://{value}", default.as_str()),
+        let Some(default) = Scheme::from_vocabulary(key, vocabulary) else {
+            return;
         };
         let slot = match key {
             "http" => &mut self.http,
@@ -148,7 +144,7 @@ impl SystemSettings {
             "socks" => &mut self.socks,
             _ => return,
         };
-        match Proxy::parse(&text) {
+        match Proxy::parse_endpoint(value, default, vocabulary) {
             Ok(proxy) => *slot = Some(proxy),
             Err(_) => self.unreadable = true,
         }
@@ -157,7 +153,12 @@ impl SystemSettings {
     /// Readers pass None when their settings leave a slot disabled.
     /// A port of zero selects the scheme's default.
     #[cfg(any(unix, test))]
-    pub(crate) fn set_at(&mut self, key: &str, endpoint: Option<(&str, &str)>, default: Scheme) {
+    pub(crate) fn set_at(
+        &mut self,
+        key: &str,
+        endpoint: Option<(&str, &str)>,
+        vocabulary: Vocabulary,
+    ) {
         let Some((host, port)) = endpoint else {
             return;
         };
@@ -177,8 +178,8 @@ impl SystemSettings {
             host.into()
         };
         match port.trim() {
-            "" | "0" => self.set(key, &host, default),
-            port => self.set(key, &format!("{host}:{port}"), default),
+            "" | "0" => self.set(key, &host, vocabulary),
+            port => self.set(key, &format!("{host}:{port}"), vocabulary),
         }
     }
 }
@@ -194,14 +195,14 @@ mod tests {
     #[test]
     fn a_proxy_that_cannot_be_read_never_becomes_direct() {
         let mut s = SystemSettings::new(Origin::Application);
-        s.set("https", "nonsense://p:1", Scheme::Http);
+        s.set("https", "nonsense://p:1", Vocabulary::GSettings);
         let target = |u| Target::parse(u).unwrap();
         assert!(s.manual(&target("https://a.x/")).is_err());
         assert_eq!(
             s.manual(&target("https://localhost/")).unwrap(),
             [Route::Direct]
         );
-        s.set_at("socks", Some(("2001:db8::1", "0")), Scheme::Socks5h);
+        s.set_at("socks", Some(("2001:db8::1", "0")), Vocabulary::GSettings);
         assert_eq!(
             s.socks.as_ref().unwrap().to_string(),
             "socks5h://[2001:db8::1]:1080"

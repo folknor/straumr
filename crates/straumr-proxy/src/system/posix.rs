@@ -1,6 +1,6 @@
 //! GNOME, MATE, KDE and NetworkManager settings.
 use super::{Origin, SystemSettings};
-use crate::{Bypass, Dialect, Result, Scheme};
+use crate::{Bypass, Dialect, Result, proxy::Vocabulary};
 use std::collections::BTreeMap;
 use straumr_tls::Zeroizing;
 
@@ -65,17 +65,13 @@ fn gsettings(values: &Values, schema: &str, origin: Origin) -> Option<SystemSett
             s.auto_detect = s.pac_url.is_none();
         }
         "manual" => {
-            for (key, scheme) in [
-                ("http", Scheme::Http),
-                ("https", Scheme::Http),
-                ("socks", Scheme::Socks5h),
-            ] {
+            for key in ["http", "https", "socks"] {
                 let child = format!("{schema}.{key}");
                 let host = text(&child, "host");
                 // GNOME can supply a default port for an unset host.
                 let endpoint =
                     (!host.trim().is_empty()).then(|| (host.as_str(), raw(&child, "port")));
-                s.set_at(key, endpoint, scheme);
+                s.set_at(key, endpoint, Vocabulary::GSettings);
             }
             let http = format!("{schema}.http");
             if raw(&http, "use-authentication") == "true"
@@ -127,17 +123,17 @@ fn kde(text: &str) -> Option<SystemSettings> {
     match get("proxytype") {
         "" | "0" => {}
         "1" => {
-            for (name, key, scheme) in [
-                ("httpproxy", "http", Scheme::Http),
-                ("httpsproxy", "https", Scheme::Http),
-                ("socksproxy", "socks", Scheme::Socks5h),
+            for (name, key) in [
+                ("httpproxy", "http"),
+                ("httpsproxy", "https"),
+                ("socksproxy", "socks"),
             ] {
                 // `http://host 3128`, with the port after a space.
                 let mut parts = get(name).split_whitespace();
                 let endpoint = parts
                     .next()
                     .map(|host| (host, parts.next().unwrap_or_default()));
-                s.set_at(key, endpoint, scheme);
+                s.set_at(key, endpoint, Vocabulary::Kde);
             }
             let dialect = if get("reversedexception").eq_ignore_ascii_case("true") {
                 Dialect::KdeReversed

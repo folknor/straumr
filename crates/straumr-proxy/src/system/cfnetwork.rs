@@ -2,7 +2,7 @@
 //!
 //! Set `--cfg straumr_check_macos` to type-check this file on another host.
 #![allow(unsafe_code)]
-use crate::{Error, Proxy, Result, Route, Scheme, Target, pac::Pac};
+use crate::{Error, Proxy, Result, Route, Scheme, Target, pac::Pac, proxy::Vocabulary};
 use std::{
     ffi::{CStr, c_char, c_void},
     ptr, thread,
@@ -160,12 +160,16 @@ unsafe fn entries(list: Ref) -> Vec<Entry> {
                     let key = kCFProxyAutoConfigurationURLKey;
                     return Entry::Script(text(CFDictionaryGetValue(entry, key)));
                 }
-                // HTTPS here means a proxy for https URLs, not TLS to it.
-                let scheme = if is(kCFProxyTypeHTTP) || is(kCFProxyTypeHTTPS) {
-                    Scheme::Http
+                let word = if is(kCFProxyTypeHTTP) {
+                    "http"
+                } else if is(kCFProxyTypeHTTPS) {
+                    "https"
                 } else if is(kCFProxyTypeSOCKS) {
-                    Scheme::Socks5h
+                    "socks"
                 } else {
+                    return Entry::Unusable;
+                };
+                let Some(scheme) = Scheme::from_vocabulary(word, Vocabulary::CfNetwork) else {
                     return Entry::Unusable;
                 };
                 let mut port = 0i32;

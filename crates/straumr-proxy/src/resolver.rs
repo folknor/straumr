@@ -555,7 +555,7 @@ fn environment(vars: &[(OsString, OsString)], ignore_case: bool) -> Table {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Origin, Scheme};
+    use crate::Origin;
 
     fn show(result: Result<Vec<Route>>) -> String {
         match result {
@@ -596,6 +596,11 @@ mod tests {
                 &[("ALL_PROXY", "socks5h://s"), ("HTTP_PROXY", "p:1")],
                 "http://a.x/",
                 "http://p:1",
+            ),
+            (
+                &[("ALL_PROXY", "socks://s")],
+                "https://a.x/",
+                "socks4://s:1080",
             ),
             // Uppercase first, and an empty value is no value. Windows names
             // are case-insensitive, so there the first spelling listed wins
@@ -789,7 +794,7 @@ mod tests {
     #[test]
     fn system_settings_come_after_the_environment() {
         let mut s = SystemSettings::new(Origin::Application);
-        s.set_at("https", Some(("sys", "1")), Scheme::Http);
+        s.https = Some(Proxy::parse("http://sys:1").unwrap());
         let build = |vars: &[(&str, &str)]| {
             Resolver::builder()
                 .environment(vars.iter().copied())

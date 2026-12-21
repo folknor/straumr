@@ -1,6 +1,6 @@
 //! Windows Internet Options, as text.
 use super::{Origin, SystemSettings};
-use crate::{Bypass, Dialect, Scheme};
+use crate::{Bypass, Dialect, proxy::Vocabulary};
 
 #[derive(Debug, Default)]
 pub(crate) struct InternetOptions {
@@ -32,11 +32,10 @@ pub(crate) fn settings(options: InternetOptions) -> SystemSettings {
     for (key, server) in entries(options.proxy.as_deref().unwrap_or_default()) {
         match key.as_str() {
             "" => {
-                s.set("http", server, Scheme::Http);
-                s.set("https", server, Scheme::Http);
+                s.set("http", server, Vocabulary::WinInet);
+                s.set("https", server, Vocabulary::WinInet);
             }
-            "socks" => s.set("socks", server, Scheme::Socks4),
-            key => s.set(key, server, Scheme::Http),
+            key => s.set(key, server, Vocabulary::WinInet),
         }
     }
     s
@@ -71,6 +70,10 @@ mod tests {
         let s = read("http=a:80;https=b:443;ftp=c:21;socks=d:1080", "");
         assert_eq!(via(&s, "wss://a.x/"), "http://b:443");
         assert_eq!(s.socks.as_ref().unwrap().to_string(), "socks4://d:1080");
+        assert_eq!(
+            via(&read("https=https://b", ""), "https://a.x/"),
+            "https://b:443"
+        );
         assert_eq!(via(&read("http=a:80", ""), "https://a.x/"), "direct");
         assert!(!settings(InternetOptions::default()).configured());
         let s = settings(InternetOptions {

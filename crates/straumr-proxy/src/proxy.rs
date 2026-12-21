@@ -19,6 +19,50 @@ pub enum Scheme {
     /// The proxy resolves the origin.
     Socks5h,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Vocabulary {
+    Curl,
+    Pac,
+    WinInet,
+    CfNetwork,
+    MacOs,
+    GSettings,
+    Kde,
+}
+
+type SchemeRow = (&'static [Vocabulary], &'static str, Option<i32>, Scheme);
+
+const SCHEME_VOCABULARIES: &[SchemeRow] = {
+    use Scheme::*;
+    use Vocabulary::*;
+    // Numeric entries are WINHTTP_INTERNET_SCHEME values.
+    &[
+        (
+            &[Curl, Pac, WinInet, CfNetwork, MacOs, GSettings, Kde],
+            "http",
+            Some(1),
+            Http,
+        ),
+        // For system slots, HTTPS names the destination protocol. Explicit
+        // proxy URLs are parsed separately and can request TLS to the proxy.
+        (
+            &[WinInet, CfNetwork, MacOs, GSettings, Kde],
+            "https",
+            None,
+            Http,
+        ),
+        (&[Curl, Pac], "https", Some(2), Https),
+        (&[Pac], "proxy", None, Http),
+        (&[Curl, Pac, WinInet], "socks", Some(4), Socks4),
+        (&[CfNetwork, MacOs, GSettings, Kde], "socks", None, Socks5h),
+        (&[Curl, Pac], "socks4", None, Socks4),
+        (&[Curl], "socks4a", None, Socks4a),
+        (&[Curl], "socks5", None, Socks5),
+        (&[Pac], "socks5", None, Socks5h),
+        (&[Curl], "socks5h", None, Socks5h),
+    ]
+};
+
 impl Scheme {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -44,17 +88,20 @@ impl Scheme {
     pub fn resolves_locally(self) -> bool {
         matches!(self, Self::Socks4 | Self::Socks5)
     }
-    fn parse(text: &str) -> Option<Self> {
-        [
-            Self::Http,
-            Self::Https,
-            Self::Socks4,
-            Self::Socks4a,
-            Self::Socks5,
-            Self::Socks5h,
-        ]
-        .into_iter()
-        .find(|s| s.as_str().eq_ignore_ascii_case(text))
+    pub(crate) fn from_vocabulary(word: &str, vocabulary: Vocabulary) -> Option<Self> {
+        SCHEME_VOCABULARIES
+            .iter()
+            .find_map(|(sources, token, _, scheme)| {
+                (sources.contains(&vocabulary) && token.eq_ignore_ascii_case(word))
+                    .then_some(*scheme)
+            })
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn from_winhttp(code: i32) -> Option<Self> {
+        SCHEME_VOCABULARIES
+            .iter()
+            .find_map(|(_, _, number, scheme)| (*number == Some(code)).then_some(*scheme))
     }
 }
 
@@ -156,13 +203,29 @@ impl Proxy {
     /// to http. Credentials are percent-decoded. A path is ignored for HTTP
     /// proxies, as curl does, and refused for SOCKS, where it names a socket.
     pub fn parse(text: &str) -> Result<Self> {
+        Self::parse_endpoint(text, Scheme::Http, Vocabulary::Curl)
+    }
+
+    pub(crate) fn parse_endpoint(
+        text: &str,
+        default: Scheme,
+        vocabulary: Vocabulary,
+    ) -> Result<Self> {
         let text = text.trim();
         let (scheme, rest) = match text.split_once("://") {
             Some((s, rest)) => (
-                Scheme::parse(s).ok_or(Error::Invalid("proxy scheme"))?,
+                Scheme::from_vocabulary(
+                    s,
+                    if s.eq_ignore_ascii_case("socks") {
+                        vocabulary
+                    } else {
+                        Vocabulary::Curl
+                    },
+                )
+                .ok_or(Error::Invalid("proxy scheme"))?,
                 rest,
             ),
-            None => (Scheme::Http, text),
+            None => (default, text),
         };
         let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
         if scheme.is_socks() && !matches!(path, "" | "/") {
@@ -418,11 +481,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vendor_proxy_schemes() {
+        use Scheme::*;
+        use Vocabulary::*;
+        for (vocabulary, https, socks) in [
+            (Curl, Https, Socks4),
+            (Pac, Https, Socks4),
+            (WinInet, Http, Socks4),
+            (CfNetwork, Http, Socks5h),
+            (MacOs, Http, Socks5h),
+            (GSettings, Http, Socks5h),
+            (Kde, Http, Socks5h),
+        ] {
+            for (word, scheme) in [("HTTP", Http), ("HTTPS", https), ("SoCkS", socks)] {
+                assert_eq!(Scheme::from_vocabulary(word, vocabulary), Some(scheme));
+            }
+            assert_eq!(Scheme::from_vocabulary("unknown", vocabulary), None);
+        }
+        for (source, word, scheme) in [
+            (Pac, "PROXY", Http),
+            (Pac, "SOCKS4", Socks4),
+            (Pac, "SOCKS5", Socks5h),
+            (Curl, "SOCKS4", Socks4),
+            (Curl, "SOCKS4A", Socks4a),
+            (Curl, "SOCKS5", Socks5),
+            (Curl, "SOCKS5H", Socks5h),
+        ] {
+            assert_eq!(Scheme::from_vocabulary(word, source), Some(scheme));
+        }
+        for (number, scheme) in [
+            (0, None),
+            (1, Some(Http)),
+            (2, Some(Https)),
+            (3, None),
+            (4, Some(Socks4)),
+        ] {
+            assert_eq!(Scheme::from_winhttp(number), scheme);
+        }
+    }
+
+    #[test]
     fn proxy_urls() {
         for (text, shown) in [
             ("proxy.corp", "http://proxy.corp:80"),
             ("proxy.corp:3128/ignored", "http://proxy.corp:3128"),
             ("HTTPS://Proxy.Corp", "https://proxy.corp:443"),
+            ("SoCkS://proxy.corp", "socks4://proxy.corp:1080"),
             ("socks5h://[::1]", "socks5h://[::1]:1080"),
             ("::1", "http://[::1]:80"),
             ("[::1]:8080", "http://[::1]:8080"),

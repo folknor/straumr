@@ -274,14 +274,7 @@ unsafe fn route(entry: &WINHTTP_PROXY_RESULT_ENTRY) -> Option<Route> {
     if entry.fProxy == 0 {
         return Some(Route::Direct);
     }
-    let scheme = match entry.ProxyScheme {
-        1 => Scheme::Http,
-        2 => Scheme::Https,
-        // INTERNET_SCHEME_SOCKS does not say which version. Windows means 4
-        // wherever it says no more than that.
-        4 => Scheme::Socks4,
-        _ => return None,
-    };
+    let scheme = Scheme::from_winhttp(entry.ProxyScheme)?;
     // SAFETY: the string belongs to the result.
     let host = unsafe { copy(entry.pwszProxy) }?;
     let port = match entry.ProxyPort {

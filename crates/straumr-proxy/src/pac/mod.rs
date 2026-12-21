@@ -1,5 +1,6 @@
 //! PAC scripts. Windows and macOS find, fetch and run them natively. Other
 //! systems need the `pac` feature.
+use crate::proxy::Vocabulary;
 use crate::{Error, Proxy, Result, Route, Scheme, Target};
 use std::time::Duration;
 
@@ -59,15 +60,10 @@ fn parse_entry(entry: &str) -> Option<Route> {
     let (word, place) = entry
         .split_once(char::is_whitespace)
         .map_or((entry, ""), |(w, p)| (w, p.trim()));
-    // As browsers read them: version 4 is resolved here, 5 there.
-    let scheme = match word.to_ascii_uppercase().as_str() {
-        "DIRECT" => return place.is_empty().then_some(Route::Direct),
-        "PROXY" | "HTTP" => Scheme::Http,
-        "HTTPS" => Scheme::Https,
-        "SOCKS" | "SOCKS4" => Scheme::Socks4,
-        "SOCKS5" => Scheme::Socks5h,
-        _ => return None,
-    };
+    if word.eq_ignore_ascii_case("direct") {
+        return place.is_empty().then_some(Route::Direct);
+    }
+    let scheme = Scheme::from_vocabulary(word, Vocabulary::Pac)?;
     // A host, an address literal and a port, nothing else: a second address,
     // a login, a path, a query or a fragment would make `Proxy::parse` read
     // something the script did not plainly name, and a name longer than DNS

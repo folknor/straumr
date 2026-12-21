@@ -1,6 +1,6 @@
 //! macOS System Configuration, as `scutil --proxy` prints it.
 use super::{Origin, SystemSettings};
-use crate::{Bypass, Dialect, Scheme};
+use crate::{Bypass, Dialect, proxy::Vocabulary};
 use std::collections::BTreeMap;
 
 /// Plain values, and the items of the arrays at the top level.
@@ -46,16 +46,12 @@ pub(crate) fn settings(output: &str) -> Option<SystemSettings> {
     let text = |key: &str| dump.values.get(key).map_or("", String::as_str);
     let on = |key: &str| text(key) == "1";
     let mut s = SystemSettings::new(Origin::MacOs);
-    for (name, key, scheme) in [
-        ("HTTP", "http", Scheme::Http),
-        ("HTTPS", "https", Scheme::Http),
-        ("SOCKS", "socks", Scheme::Socks5h),
-    ] {
+    for (name, key) in [("HTTP", "http"), ("HTTPS", "https"), ("SOCKS", "socks")] {
         s.set_at(
             key,
             on(&format!("{name}Enable"))
                 .then(|| (text(&format!("{name}Proxy")), text(&format!("{name}Port")))),
-            scheme,
+            Vocabulary::MacOs,
         );
     }
     s.auto_detect = on("ProxyAutoDiscoveryEnable");
