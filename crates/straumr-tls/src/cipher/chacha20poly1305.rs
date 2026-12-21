@@ -17,6 +17,27 @@ use super::poly1305::Poly1305;
 use super::{AeadError, AeadTag, Nonce96, TagMismatch};
 use crate::ct::ConstantTimeEq;
 
+/// Per-message Poly1305 key. In production only the AEAD key derivation
+/// constructs it.
+pub(super) struct OneTimeKey([u8; 32]);
+
+impl OneTimeKey {
+    pub(super) fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_test_vector(key: &[u8; 32]) -> Self {
+        Self(*key)
+    }
+}
+
+impl Drop for OneTimeKey {
+    fn drop(&mut self) {
+        crate::zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
 /// A ChaCha20-Poly1305 AEAD context keyed with a 256-bit key.
 ///
 /// The 256-bit key is wiped on drop: the only key material this type holds is
@@ -53,16 +74,16 @@ impl ChaCha20Poly1305 {
     /// record; the word-at-a-time volatile wipe makes it free (a per-byte
     /// version measured ~3% slower on a 1 KiB record, which is why this was
     /// once a plain store plus a `black_box` barrier).
-    fn poly_key(&self, nonce: &[u8; 12]) -> [u8; 32] {
+    fn poly_key(&self, nonce: &[u8; 12]) -> OneTimeKey {
         let mut block0 = self.cipher.block(nonce, 0);
         let mut otk = [0u8; 32];
         otk.copy_from_slice(&block0[..32]);
         crate::zeroize::Zeroize::zeroize(&mut block0);
-        otk
+        OneTimeKey(otk)
     }
 
     /// A Poly1305 state for `otk` that has absorbed the padded `aad`.
-    fn mac_with_aad(otk: &[u8; 32], aad: &[u8]) -> Poly1305 {
+    fn mac_with_aad(otk: OneTimeKey, aad: &[u8]) -> Poly1305 {
         let mut mac = Poly1305::new(otk);
         mac.update(aad);
         pad16(&mut mac, aad.len());
@@ -136,8 +157,7 @@ impl ChaCha20Poly1305 {
     }
 
     fn encrypt_inner(&self, nonce: &[u8; 12], aad: &[u8], buffer: &mut [u8]) -> [u8; 16] {
-        let mut otk = self.poly_key(nonce);
-        let mut mac = Self::mac_with_aad(&otk, aad);
+        let mut mac = Self::mac_with_aad(self.poly_key(nonce), aad);
         #[cfg(target_arch = "x86_64")]
         let done = self.stitched(&mut mac, nonce, buffer, false);
         #[cfg(not(target_arch = "x86_64"))]
@@ -147,12 +167,7 @@ impl ChaCha20Poly1305 {
         self.cipher
             .apply_keystream(nonce, 1 + (done / 64) as u32, rest);
         mac.update(rest);
-        let tag = Self::finish_tag(mac, aad.len(), buffer.len());
-        // The one-time key forges tags for this nonce; `Poly1305` wipes its
-        // own copy on drop, so this frame's is the only leftover. Plain store
-        // plus a barrier, for the per-record cost noted on `poly_key`.
-        crate::zeroize::Zeroize::zeroize(&mut otk);
-        tag
+        Self::finish_tag(mac, aad.len(), buffer.len())
     }
 
     /// Verifies `tag` and, only if it matches, decrypts `buffer` in place.
@@ -180,8 +195,7 @@ impl ChaCha20Poly1305 {
         buffer: &mut [u8],
         tag: &[u8; 16],
     ) -> Result<(), TagMismatch> {
-        let mut otk = self.poly_key(nonce);
-        let mut mac = Self::mac_with_aad(&otk, aad);
+        let mut mac = Self::mac_with_aad(self.poly_key(nonce), aad);
         // The stitched loop decrypts its prefix while authenticating it; on
         // a mismatch that prefix is re-encrypted below, so the caller still
         // only ever sees ciphertext or verified plaintext (the buffer is
@@ -192,7 +206,6 @@ impl ChaCha20Poly1305 {
         let done = 0;
         mac.update(&buffer[done..]);
         let expected = Self::finish_tag(mac, aad.len(), buffer.len());
-        crate::zeroize::Zeroize::zeroize(&mut otk);
         // The accept/reject verdict is the public outcome of decryption.
         if !expected.ct_eq(tag).declassify() {
             self.cipher.apply_keystream(nonce, 1, &mut buffer[..done]);
@@ -317,7 +330,8 @@ only one tip for the future, sunscreen would be it.",
         crate::cpu::report_kernel(
             "chacha20poly1305",
             &"stitched avx512-ifma loop vs reference",
-            super::super::poly1305::Poly1305::new(&[0; 32]).stitch_ready(),
+            super::super::poly1305::Poly1305::new(OneTimeKey::from_test_vector(&[0; 32]))
+                .stitch_ready(),
         );
         let key: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(29).wrapping_add(3));
         let nonce: [u8; 12] = core::array::from_fn(|i| (i as u8).wrapping_mul(11).wrapping_add(5));
@@ -328,7 +342,7 @@ only one tip for the future, sunscreen would be it.",
             cipher.apply_keystream(&nonce, 1, &mut ct);
             let block0 = cipher.block(&nonce, 0);
             let otk: [u8; 32] = block0[..32].try_into().unwrap();
-            let mut mac = Poly1305::new(&otk);
+            let mut mac = Poly1305::new(OneTimeKey::from_test_vector(&otk));
             let mut feed = |data: &[u8]| {
                 for chunk in data.chunks(48) {
                     mac.update(chunk);

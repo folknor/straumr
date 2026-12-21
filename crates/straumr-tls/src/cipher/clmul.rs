@@ -393,7 +393,7 @@ mod arm {
     pub(in super::super) unsafe fn ctr_ghash_fused(
         round_keys: &[u8],
         nr: usize,
-        ctr: u128,
+        ctr: super::super::gcm::GcmCounter,
         hpow: &[u128; 8],
         acc: u128,
         buf: &mut [u8],
@@ -424,7 +424,7 @@ mod arm {
     #[target_feature(enable = "aes,neon")]
     unsafe fn fused<const NR: usize>(
         round_keys: &[u8],
-        ctr: u128,
+        ctr: super::super::gcm::GcmCounter,
         hpow: &[u128; 8],
         acc: u128,
         buf: &mut [u8],
@@ -442,16 +442,7 @@ mod arm {
             let mut acc = vld1q_u8(ab.as_ptr());
             let zero = vdupq_n_u8(0);
 
-            // Block `i`'s counter is independent of block `i-1`'s: GCM
-            // `inc32` advances only the rightmost 32 bits, so counter `i` is
-            // `hi ‖ (lo + i mod 2³²)` - no serial dependency chain.
-            let ctr_hi = ctr & !0xffff_ffffu128;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "inc32 keeps the low 32 bits"
-            )]
-            let ctr_lo = ctr as u32;
-            let mut blk: u32 = 0;
+            let mut block = 0;
 
             let n = buf.len();
             let base = buf.as_mut_ptr();
@@ -461,9 +452,9 @@ mod arm {
             let mut b = [vdupq_n_u8(0); 8];
             while off < n {
                 for bj in &mut b {
-                    let cb = (ctr_hi | ctr_lo.wrapping_add(blk) as u128).to_be_bytes();
+                    let cb = ctr.advance(block).0.to_be_bytes();
                     *bj = vld1q_u8(cb.as_ptr());
-                    blk = blk.wrapping_add(1);
+                    block += 1;
                 }
                 // GHASH source: the previous output group when encrypting
                 // (none for the first group), the current input group when
@@ -547,7 +538,15 @@ mod tests {
         for len in [16usize, 64, 127, 129, 256 + 16] {
             let mut buf = std::vec![0u8; len];
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                super::ctr_ghash_fused(&rk, 10, 0, &hpow, 0, &mut buf, true)
+                super::ctr_ghash_fused(
+                    &rk,
+                    10,
+                    super::super::gcm::GcmCounter(0),
+                    &hpow,
+                    0,
+                    &mut buf,
+                    true,
+                )
             }));
             let msg = match r {
                 Ok(_) => panic!("ctr_ghash_fused accepted a {len}-byte buffer"),

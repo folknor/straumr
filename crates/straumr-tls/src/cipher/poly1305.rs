@@ -28,6 +28,7 @@
     reason = "two's-complement reinterpretation in constant-time and carry arithmetic"
 )]
 
+use super::chacha20poly1305::OneTimeKey;
 use crate::zeroize::Zeroize;
 
 /// A Poly1305 authenticator state.
@@ -36,8 +37,7 @@ use crate::zeroize::Zeroize;
 /// the accumulator `h`, the additive pad `s`, and the input-side buffer when
 /// the state goes out of scope - these are all derived from the secret
 /// one-time key.
-#[derive(Clone)]
-pub struct Poly1305 {
+pub(super) struct Poly1305 {
     /// The polynomial state: `r`, its reduction multiples and `h`.
     st: imp::State,
     /// The final additive pad `s`.
@@ -49,14 +49,17 @@ pub struct Poly1305 {
 
 impl Poly1305 {
     /// Creates a Poly1305 state from a 32-byte one-time key (`r ‖ s`).
-    pub fn new(key: &[u8; 32]) -> Self {
-        let (r, s) = key.split_at(16);
-        Poly1305 {
+    pub(super) fn new(key: OneTimeKey) -> Self {
+        let (r, s) = key.bytes().split_at(16);
+        let mac = Poly1305 {
             st: imp::State::new(r.try_into().expect("16-byte r")),
             pad: u128::from_le_bytes(s.try_into().expect("16-byte s")),
             buffer: [0; 16],
             leftover: 0,
-        }
+        };
+        // The key is single-use: consuming it here wipes it on drop.
+        drop(key);
+        mac
     }
 
     /// Absorbs `data` into the authenticator.
@@ -1337,7 +1340,7 @@ mod tests {
         let key =
             from_hex::<32>("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b");
         let msg = b"Cryptographic Forum Research Group";
-        let mut p = Poly1305::new(&key);
+        let mut p = Poly1305::new(OneTimeKey::from_test_vector(&key));
         p.update(msg);
         assert_eq!(
             p.finish(),
@@ -1451,14 +1454,14 @@ mod tests {
             }
             let expected = reference_tag(&key, &data);
 
-            let mut p = Poly1305::new(&key);
+            let mut p = Poly1305::new(OneTimeKey::from_test_vector(&key));
             p.update(&data);
             assert_eq!(p.finish(), expected, "one-shot len={len}");
 
             // Odd-sized chunks, preceded by a tiny one so the leftover
             // buffer engages first; 48-byte chunks keep every run under the
             // two-stripe threshold on some calls and over it on others.
-            let mut p = Poly1305::new(&key);
+            let mut p = Poly1305::new(OneTimeKey::from_test_vector(&key));
             let mut rest = &data[..];
             for chunk_len in [5usize, 301, 48, 48, 257] {
                 let take = chunk_len.min(rest.len());
@@ -1497,7 +1500,7 @@ mod tests {
         // Scalar oracle: updates of under 128 bytes never reach a vector
         // kernel (every vector path needs at least one 128-byte group).
         let scalar_tag = |key: &[u8; 32], data: &[u8]| -> [u8; 16] {
-            let mut p = Poly1305::new(key);
+            let mut p = Poly1305::new(OneTimeKey::from_test_vector(key));
             for chunk in data.chunks(48) {
                 p.update(chunk);
             }
@@ -1507,7 +1510,7 @@ mod tests {
         // largest multiple of 128 bytes through the chosen kernel, then the
         // rest through the scalar path again.
         let forced = |key: &[u8; 32], data: &[u8], pre: usize, tier: u8| -> [u8; 16] {
-            let mut p = Poly1305::new(key);
+            let mut p = Poly1305::new(OneTimeKey::from_test_vector(key));
             let pre = pre.min(data.len() & !15);
             p.update(&data[..pre]);
             let rest = &data[pre..];
@@ -1568,14 +1571,14 @@ mod tests {
             }
 
             // One-shot through the dispatcher.
-            let mut p = Poly1305::new(&key);
+            let mut p = Poly1305::new(OneTimeKey::from_test_vector(&key));
             p.update(&data);
             assert_eq!(p.finish(), expected, "one-shot len={len}");
 
             // Odd-sized chunks large enough to keep hitting the vector
             // paths, preceded by a tiny chunk so the leftover buffer engages
             // first.
-            let mut p = Poly1305::new(&key);
+            let mut p = Poly1305::new(OneTimeKey::from_test_vector(&key));
             let mut rest = &data[..];
             for chunk_len in [5usize, 301, 4096 + 63, 257] {
                 let take = chunk_len.min(rest.len());
@@ -1587,7 +1590,7 @@ mod tests {
 
             // A cycle of odd chunk sizes either side of every threshold
             // (16-byte blocks, 128-byte groups, the 384-byte IFMA minimum).
-            let mut p = Poly1305::new(&key);
+            let mut p = Poly1305::new(OneTimeKey::from_test_vector(&key));
             let mut rest = &data[..];
             for chunk_len in [1usize, 15, 17, 127, 129, 383, 385, 3, 1023].iter().cycle() {
                 if rest.is_empty() {
@@ -1610,7 +1613,7 @@ mod tests {
     #[test]
     fn rfc8439_a3_edge_cases() {
         fn tag(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
-            let mut p = Poly1305::new(key);
+            let mut p = Poly1305::new(OneTimeKey::from_test_vector(key));
             p.update(msg);
             p.finish()
         }
@@ -1675,7 +1678,7 @@ mod tests {
         let key =
             from_hex::<32>("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b");
         let msg = b"Cryptographic Forum Research Group";
-        let mut split = Poly1305::new(&key);
+        let mut split = Poly1305::new(OneTimeKey::from_test_vector(&key));
         split.update(&msg[..7]);
         split.update(&msg[7..16]);
         split.update(&msg[16..]);

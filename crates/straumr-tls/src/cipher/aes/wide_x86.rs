@@ -572,6 +572,8 @@ unsafe fn lane_index<V: Lanes>() -> V {
     unsafe { V::load(IDX.as_ptr() as *const u8) }
 }
 
+// Vector equivalent of GcmCounter::advance: the counter word has been
+// moved to the low lane word and the other increment words are zero.
 #[inline(always)]
 unsafe fn ctr_add<V: Lanes>(c: V, d: V) -> V {
     unsafe { c.add32(d) }
@@ -1373,7 +1375,7 @@ pub(crate) fn gcm_crypt(
     t: Tier,
     rk: &[u8],
     nr: usize,
-    ctr: u128,
+    ctr: super::super::gcm::GcmCounter,
     htab: &HTable,
     x: u128,
     buf: &mut [u8],
@@ -1383,6 +1385,7 @@ pub(crate) fn gcm_crypt(
         detect().is_some_and(|max| t as u8 <= max as u8),
         "unsupported AES tier"
     );
+    let ctr = ctr.0;
     macro_rules! go {
         ($nr:literal) => {{
             check::<$nr>(rk, buf);
