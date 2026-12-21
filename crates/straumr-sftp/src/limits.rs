@@ -37,9 +37,12 @@ pub(crate) fn validate_timeout(timeout: Duration) -> Result<()> {
 
 pub(crate) fn deadline(start: Instant, timeout: Duration) -> Result<Instant> {
     validate_timeout(timeout)?;
-    start
-        .checked_add(timeout)
+    checked_deadline(start, timeout)
         .ok_or_else(|| Error::InvalidConfig("the deadline cannot be represented".into()))
+}
+
+pub(crate) fn checked_deadline(start: Instant, timeout: Duration) -> Option<Instant> {
+    start.checked_add(timeout)
 }
 
 /// Room for everything in a write request besides its data.

@@ -7,7 +7,7 @@
 //! [`Client::settle`], which closes, removes and waits until the server has
 //! answered everything, so no old request can overlap a new one.
 
-use crate::limits::{MAX_LISTING, OVERHEAD};
+use crate::limits::{MAX_LISTING, OVERHEAD, checked_deadline};
 
 use std::collections::VecDeque;
 use std::future::poll_fn;
@@ -177,14 +177,25 @@ impl<T: Transport> Client<T> {
 
     // Moving bytes.
 
+    /// Return the phase deadline and whether the hard deadline expires first.
+    fn bounded_deadline(&self, start: Instant, timeout: Duration) -> (Instant, bool) {
+        // Configuration rejects overflow at startup. If the clock advances
+        // beyond that range during a session, expire the phase immediately
+        // so that I/O and cleanup still have a finite bound.
+        let phase = checked_deadline(start, timeout).unwrap_or(start);
+        match self.deadline {
+            Some(hard) if hard < phase => (hard, true),
+            _ => (phase, false),
+        }
+    }
+
     /// One round of I/O. Any failure ends the session.
     async fn step(&mut self) -> Result<()> {
         if self.dead {
             return Err(Error::Disconnected);
         }
         let started = (self.options.clock)();
-        let idle = after(started, self.idle_left);
-        let deadline = self.deadline.map_or(idle, |hard| hard.min(idle));
+        let (deadline, hard_expires_first) = self.bounded_deadline(started, self.idle_left);
         let before = (self.session.completed(), self.transport.bytes_written());
         let result = {
             let (transport, session) = (&mut self.transport, &mut self.session);
@@ -201,7 +212,7 @@ impl<T: Transport> Client<T> {
                 };
                 return Ok(());
             }
-            Err(StepError::Deadline) if deadline < idle => Error::TimedOut(DEADLINE),
+            Err(StepError::Deadline) if hard_expires_first => Error::TimedOut(DEADLINE),
             Err(StepError::Deadline) => Error::TimedOut("no progress from the server"),
             Err(StepError::Transport(error)) => error,
         };
@@ -228,8 +239,8 @@ impl<T: Transport> Client<T> {
                 self.0.abort();
             }
         }
-        let until = after((self.options.clock)(), self.options.last_words_timeout);
-        let until = self.deadline.map_or(until, |hard| hard.min(until));
+        let (until, _) =
+            self.bounded_deadline((self.options.clock)(), self.options.last_words_timeout);
         let transport = Abort(&mut self.transport);
         poll_fn(|cx| transport.0.poll_failure(cx, until)).await
     }
@@ -1288,8 +1299,8 @@ impl<T: Transport> Client<T> {
         if self.dead {
             return result;
         }
-        let until = after((self.options.clock)(), self.options.shutdown_timeout);
-        let until = self.deadline.map_or(until, |hard| hard.min(until));
+        let (until, _) =
+            self.bounded_deadline((self.options.clock)(), self.options.shutdown_timeout);
         let (transport, session) = (&mut self.transport, &mut self.session);
         poll_fn(|cx| transport.poll_close(cx, session, until)).await;
         self.die();
@@ -1301,11 +1312,6 @@ impl<T: Transport> Client<T> {
         self.die();
         self.transport.abort();
     }
-}
-
-fn after(start: Instant, duration: Duration) -> Instant {
-    // An injected clock can still advance past the representable deadline.
-    start.checked_add(duration).unwrap_or(start)
 }
 
 fn advance(offset: u64, by: u64) -> Result<u64> {
