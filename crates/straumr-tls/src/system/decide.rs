@@ -64,9 +64,10 @@ pub(super) fn verdict(
         && report.status & trust::UNTRUSTED_ROOT != 0
         && report.status & !forgivable == 0
         && report.chains == 1
-        && extras
-            .iter()
-            .any(|e| e.der == report.last && (e.issues || report.length == 1));
+        && extras.iter().any(|e| {
+            e.der == report.last
+                && crate::x509::cert::anchor_allows_path(e.issues, report.length == 1)
+        });
     match if supplied { again()? } else { report.policy } {
         0 => Ok(()),
         code => Err(alert(code)),

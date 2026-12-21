@@ -22,7 +22,7 @@ mod sigalg;
 mod signer;
 mod time;
 
-pub use cert::{Certificate, NameConstraints, NameSubtrees, PreparedCertificate, SanIp};
+pub use cert::{CaStatus, Certificate, NameConstraints, NameSubtrees, PreparedCertificate, SanIp};
 pub use crl::{CertificateRevocationList, CrlBuilder, CrlReason, PreparedCrl, RevokedCertificate};
 pub use csr::CertificationRequest;
 pub use extension::{

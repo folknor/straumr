@@ -35,7 +35,7 @@ const MAX_POLICY_ENTRIES: usize = 256;
 /// Duplicate-extension detection in [`Certificate::walk_extensions`] is a
 /// linear scan over the OIDs seen so far, so one walk is quadratic in the
 /// entry count - and every extension accessor (`key_usage`,
-/// `basic_constraints`, `subject_alt_names`, ...) walks the field afresh, more
+/// `ca_status`, `subject_alt_names`, ...) walks the field afresh, more
 /// than a dozen times per certificate during path validation, for every
 /// certificate in a peer-supplied chain, before anything about the chain is
 /// trusted. A 128 KiB TLS `Certificate` message can carry a single cert with
@@ -50,6 +50,47 @@ pub(super) const MAX_CERT_EXTENSIONS: usize = 64;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Certificate {
     der: Vec<u8>,
+}
+
+/// CA authorization declared by a certificate's basicConstraints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaStatus {
+    /// A v3 certificate without CA authorization.
+    EndEntity,
+    /// An explicitly authorized CA, with an optional path length limit.
+    Ca { path_len: Option<u32> },
+    /// A v1 or v2 certificate, from before extensions were supported.
+    LegacyUnstated,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CaRole {
+    Anchor,
+    Intermediate,
+    Leaf,
+    OcspResponder,
+}
+
+impl CaStatus {
+    pub(crate) fn permits(self, usage: KeyUsage, role: CaRole) -> bool {
+        use super::KeyUsageBit::KeyCertSign;
+
+        let declared_ca = matches!(self, Self::Ca { .. });
+        match role {
+            CaRole::Anchor | CaRole::Intermediate => {
+                (declared_ca || matches!((self, role), (Self::LegacyUnstated, CaRole::Anchor)))
+                    && usage.permits(KeyCertSign)
+            }
+            CaRole::Leaf => declared_ca || !usage.is_set(KeyCertSign),
+            CaRole::OcspResponder => !declared_ca && !usage.is_set(KeyCertSign),
+        }
+    }
+}
+
+/// A configured anchor may terminate a path if it can issue certificates
+/// or the path consists of the exact configured leaf certificate.
+pub(crate) fn anchor_allows_path(issues: bool, exact_leaf: bool) -> bool {
+    issues || exact_leaf
 }
 
 /// The three top-level fields of a `Certificate`.
@@ -466,7 +507,7 @@ impl Certificate {
         if !valid.is_ordered() {
             return Err(Error::Malformed);
         }
-        cert.basic_constraints()?;
+        cert.ca_status()?;
         cert.key_usage()?;
         cert.extended_key_usages()?;
         cert.name_constraints()?;
@@ -1016,10 +1057,8 @@ impl Certificate {
         Ok(out)
     }
 
-    /// Returns `(is_ca, path_len_constraint)` from the `basicConstraints`
-    /// extension, or `None` if the certificate has none. `path_len_constraint`
-    /// is `None` when omitted (i.e. unlimited).
-    pub fn basic_constraints(&self) -> Result<Option<(bool, Option<u32>)>, Error> {
+    /// Classifies the certificate using its version and basicConstraints.
+    pub fn ca_status(&self) -> Result<CaStatus, Error> {
         let mut out = None;
         self.walk_extensions(|id, _critical, value| {
             if id == oid::BASIC_CONSTRAINTS {
@@ -1063,11 +1102,19 @@ impl Certificate {
                 // and nothing after it inside the extnValue.
                 seq.finish()?;
                 r.finish()?;
-                out = Some((is_ca, path_len));
+                out = Some(if is_ca {
+                    CaStatus::Ca { path_len }
+                } else {
+                    CaStatus::EndEntity
+                });
             }
             Ok(())
         })?;
-        Ok(out)
+        match out {
+            Some(status) => Ok(status),
+            None if self.version()? < 3 => Ok(CaStatus::LegacyUnstated),
+            None => Ok(CaStatus::EndEntity),
+        }
     }
 
     /// Returns the parsed `nameConstraints` extension (RFC 5280 §4.2.1.10),
@@ -2798,9 +2845,9 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
             .unwrap();
         cert.check_well_formed().unwrap();
 
-        // basic_constraints accessor reflects what we encoded.
-        let bc = cert.basic_constraints().unwrap().unwrap();
-        assert_eq!(bc, (true, Some(0)));
+        // CA status accessor reflects what we encoded.
+        let bc = cert.ca_status().unwrap();
+        assert_eq!(bc, CaStatus::Ca { path_len: Some(0) });
         // key_usage accessor sees the same wire mask.
         let ku = cert.key_usage().unwrap();
         assert_eq!(
@@ -3354,7 +3401,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let cert = forge_cert_with_version_and_exts(0, &[ext]);
         // Every accessor that goes through `walk_extensions` must reject.
         assert!(matches!(cert.subject_alt_names(), Err(Error::Malformed)));
-        assert!(matches!(cert.basic_constraints(), Err(Error::Malformed)));
+        assert!(matches!(cert.ca_status(), Err(Error::Malformed)));
         assert!(matches!(cert.extensions(), Err(Error::Malformed)));
         assert!(matches!(cert.check_well_formed(), Err(Error::Malformed)));
     }
@@ -3364,7 +3411,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let ext = extension::basic_constraints(false, None);
         let cert = forge_cert_with_version_and_exts(1, &[ext]);
         assert!(matches!(cert.subject_alt_names(), Err(Error::Malformed)));
-        assert!(matches!(cert.basic_constraints(), Err(Error::Malformed)));
+        assert!(matches!(cert.ca_status(), Err(Error::Malformed)));
         assert!(matches!(cert.extensions(), Err(Error::Malformed)));
         assert!(matches!(cert.check_well_formed(), Err(Error::Malformed)));
     }
@@ -3377,8 +3424,8 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let ext = extension::basic_constraints(true, None);
         let cert = forge_cert_with_version_and_exts(2, &[ext]);
         cert.check_well_formed().unwrap();
-        let bc = cert.basic_constraints().unwrap().unwrap();
-        assert_eq!(bc, (true, None));
+        let bc = cert.ca_status().unwrap();
+        assert_eq!(bc, CaStatus::Ca { path_len: None });
     }
 
     /// Forges a signed v3 certificate whose TBSCertificate carries `before`
@@ -3435,7 +3482,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
             )
         }
         let assert_malformed = |cert: &Certificate, what: &str| {
-            assert!(structural(&cert.basic_constraints()), "{what}");
+            assert!(structural(&cert.ca_status()), "{what}");
             assert!(structural(&cert.subject_alt_names()), "{what}");
             assert!(structural(&cert.critical_extension_oids()), "{what}");
             assert!(structural(&cert.check_well_formed()), "{what}");
@@ -3444,12 +3491,15 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // Baseline: the same forge path without splices parses.
         let ok = forge_v3_cert_with_splices(&[], &exts, &[]);
         ok.check_well_formed().unwrap();
-        assert_eq!(ok.basic_constraints().unwrap(), Some((true, None)));
+        assert_eq!(ok.ca_status().unwrap(), CaStatus::Ca { path_len: None });
         assert_eq!(ok.subject_alt_names().unwrap(), ["spliced.example"]);
         // Both unique IDs, once each and in order, are still legal in v3.
         let uids = [0x81u8, 0x02, 0x00, 0xAA, 0x82, 0x02, 0x00, 0xBB];
         let with_uids = forge_v3_cert_with_splices(&uids, &exts, &[]);
-        assert_eq!(with_uids.basic_constraints().unwrap(), Some((true, None)));
+        assert_eq!(
+            with_uids.ca_status().unwrap(),
+            CaStatus::Ca { path_len: None }
+        );
 
         assert_malformed(
             &forge_v3_cert_with_splices(&stray, &exts, &[]),
@@ -3590,7 +3640,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         // Version 2 (=v3) so the version check is satisfied and the duplicate
         // detection (not the version gate) is what fires.
         let cert = forge_cert_with_version_and_exts(2, &[dup_a, dup_b]);
-        assert!(matches!(cert.basic_constraints(), Err(Error::Malformed)));
+        assert!(matches!(cert.ca_status(), Err(Error::Malformed)));
         assert!(matches!(cert.subject_alt_names(), Err(Error::Malformed)));
         assert!(matches!(cert.extensions(), Err(Error::Malformed)));
         assert!(matches!(cert.check_well_formed(), Err(Error::Malformed)));
@@ -3644,7 +3694,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         );
         assert!(matches!(over.extensions(), Err(Error::Malformed)));
         assert!(matches!(over.subject_alt_names(), Err(Error::Malformed)));
-        assert!(matches!(over.basic_constraints(), Err(Error::Malformed)));
+        assert!(matches!(over.ca_status(), Err(Error::Malformed)));
         assert!(matches!(over.check_well_formed(), Err(Error::Malformed)));
     }
 
@@ -3944,6 +3994,28 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
     /// F5: `cA BOOLEAN DEFAULT FALSE` - DER forbids encoding the default,
     /// so an explicit `01 01 00` is rejected rather than read as `false`.
     #[test]
+    fn ca_status_role_permissions() {
+        use CaRole::*;
+        use CaStatus::*;
+
+        let missing = KeyUsage::Absent;
+        let signing = KeyUsage::Present(KeyUsageBits::KEY_CERT_SIGN);
+        let digital = KeyUsage::Present(KeyUsageBits::DIGITAL_SIGNATURE);
+
+        assert!(LegacyUnstated.permits(missing, Anchor));
+        assert!(!LegacyUnstated.permits(missing, Intermediate));
+        assert!(!LegacyUnstated.permits(digital, Anchor));
+        assert!(!EndEntity.permits(signing, Anchor));
+        assert!(!EndEntity.permits(signing, Leaf));
+        assert!(!EndEntity.permits(signing, OcspResponder));
+        assert!(EndEntity.permits(missing, OcspResponder));
+        let ca = Ca { path_len: Some(0) };
+        assert!(ca.permits(missing, Intermediate));
+        assert!(!ca.permits(digital, Intermediate));
+        assert!(!ca.permits(digital, OcspResponder));
+    }
+
+    #[test]
     fn basic_constraints_rejects_explicit_default_false() {
         use crate::der::{encode_boolean, encode_sequence};
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
@@ -3961,7 +4033,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         };
         let cert = Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext])
             .unwrap();
-        assert!(matches!(cert.basic_constraints(), Err(Error::Malformed)));
+        assert!(matches!(cert.ca_status(), Err(Error::Malformed)));
         // The canonical empty SEQUENCE still reads as CA:FALSE.
         let cert = Certificate::self_signed_with_extensions(
             &signer,
@@ -3971,7 +4043,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
             &[extension::basic_constraints(false, None)],
         )
         .unwrap();
-        assert_eq!(cert.basic_constraints().unwrap(), Some((false, None)));
+        assert_eq!(cert.ca_status().unwrap(), CaStatus::EndEntity);
     }
 
     /// F5: an `Extension` whose `critical` is an explicit `BOOLEAN FALSE`

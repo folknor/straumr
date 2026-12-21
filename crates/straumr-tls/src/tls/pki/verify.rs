@@ -30,7 +30,9 @@ use crate::rsa::RsaPolicy;
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::Error;
 use crate::x509::{
-    AnyPublicKey, Certificate, ExtendedKeyUsageRole, KeyUsage, KeyUsageBit, Time, oid,
+    AnyPublicKey, CaStatus, Certificate, ExtendedKeyUsageRole, KeyUsage, KeyUsageBit, Time,
+    cert::{CaRole, anchor_allows_path},
+    oid,
 };
 use alloc::vec::Vec;
 
@@ -552,20 +554,9 @@ pub(super) fn enforce_constraints(
     for (i, cert) in certs.iter().enumerate().skip(1) {
         // Every non-leaf in the supplied chain signs the cert below it, so it
         // MUST be a CA per RFC 5280 §4.2.1.9.
-        let bc = cert
-            .basic_constraints()
-            .map_err(|_| Error::BadCertificate)?
-            .ok_or(Error::BadCertificate)?;
-        if !bc.0 {
-            return Err(Error::BadCertificate);
-        }
-        // If a `keyUsage` extension is present, `keyCertSign` (bit 5) MUST
-        // be set for this CA to sign certificates (RFC 5280 §4.2.1.3).
-        if !cert
-            .key_usage()
-            .map_err(|_| Error::BadCertificate)?
-            .permits(KeyUsageBit::KeyCertSign)
-        {
+        let ca = cert.ca_status().map_err(|_| Error::BadCertificate)?;
+        let usage = cert.key_usage().map_err(|_| Error::BadCertificate)?;
+        if !ca.permits(usage, CaRole::Intermediate) {
             return Err(Error::BadCertificate);
         }
         // RFC 5280 §4.2.1.12 chained to intermediates: an intermediate that
@@ -583,7 +574,10 @@ pub(super) fn enforce_constraints(
         // intermediate certificates between this CA and any leaf. The
         // intermediates below the CA at position `i` live at positions
         // 1..=i-1; self-issued ones among them do not count (§6.1.4(h)).
-        if let Some(plc) = bc.1 {
+        if let CaStatus::Ca {
+            path_len: Some(plc),
+        } = ca
+        {
             let intermediates_below = certs[1..i].iter().filter(|c| !is_self_issued(c)).count();
             if (plc as usize) < intermediates_below {
                 return Err(Error::BadCertificate);
@@ -625,12 +619,16 @@ pub(super) fn enforce_anchor_constraints(
     anchor: &TrustAnchor,
     purpose: ChainPurpose,
 ) -> Result<(), Error> {
-    if !super::store::anchor_may_issue(anchor.is_ca, anchor.key_usage)
-        && (path.len() != 1 || anchor.pinned.as_deref() != Some(path[0].to_der()))
-    {
+    if !anchor_allows_path(
+        anchor.pinned.is_none(),
+        path.len() == 1 && anchor.pinned.as_deref() == Some(path[0].to_der()),
+    ) {
         return Err(Error::BadCertificate);
     }
-    if let Some(plc) = anchor.path_len_constraint {
+    if let CaStatus::Ca {
+        path_len: Some(plc),
+    } = anchor.ca_status
+    {
         let intermediates_below = path[1..]
             .iter()
             .filter(|c| match (c.subject_der(), c.issuer_der()) {
@@ -1318,11 +1316,8 @@ pub(super) fn check_leaf_profile(
     allow_exact_ca_anchor: bool,
 ) -> Result<(), Error> {
     let bad = |_| Error::BadCertificate;
-    let ca = cert
-        .basic_constraints()
-        .map_err(bad)?
-        .is_some_and(|(ca, _)| ca);
-    if (ca && !allow_exact_ca_anchor)
+    let ca = cert.ca_status().map_err(bad)?;
+    if (matches!(ca, CaStatus::Ca { .. }) && !allow_exact_ca_anchor)
         || cert
             .name_constraints()
             .map_err(|_| Error::BadCertificate)?
@@ -1335,11 +1330,7 @@ pub(super) fn check_leaf_profile(
             .inhibit_any_policy()
             .map_err(|_| Error::BadCertificate)?
             .is_some()
-        || (!ca
-            && cert
-                .key_usage()
-                .map_err(bad)?
-                .is_set(KeyUsageBit::KeyCertSign))
+        || !ca.permits(cert.key_usage().map_err(bad)?, CaRole::Leaf)
     {
         return Err(Error::BadCertificate);
     }

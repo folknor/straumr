@@ -2,7 +2,7 @@
 
 use crate::tls::Error;
 use crate::x509::{
-    AnyPublicKey, Certificate, ExtendedKeyUsage, KeyUsage, KeyUsageBit, NameConstraints,
+    AnyPublicKey, CaStatus, Certificate, ExtendedKeyUsage, KeyUsage, NameConstraints, cert::CaRole,
 };
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
@@ -35,24 +35,16 @@ pub(crate) struct TrustAnchor {
     /// path and is otherwise never hashed.
     pub(crate) cert_sha256: [u8; 32],
     pub(crate) name_constraints: Option<NameConstraints>,
-    /// The anchor's own `basicConstraints.pathLenConstraint`, when it declared
-    /// one. RFC 5280 §6.1 does not process the anchor's certificate at all,
-    /// but RFC 5937 ("Using Trust Anchor Constraints during Certification Path
-    /// Processing") allows a relying party to honour constraints the anchor
-    /// carries - and OpenSSL does. Enforced only when actually present, so
-    /// anchors without the field behave exactly as before.
-    pub(crate) path_len_constraint: Option<u32>,
-    /// Only legacy pre-v3 anchors may issue without basicConstraints.
-    pub(crate) is_ca: Option<bool>,
+    pub(crate) ca_status: CaStatus,
     /// The anchor's own `keyUsage`, `Absent`
-    /// when the extension is absent. Like `is_ca`, consulted only when the
+    /// when the extension is absent. Like `ca_status`, consulted only when the
     /// anchor issues a certificate other than itself: an anchor that carries
     /// `keyUsage` without `keyCertSign` - again the pinned end-entity case,
     /// typically `digitalSignature` only - may not issue certificates (RFC
     /// 5280 §4.2.1.3; OpenSSL: `X509_V_ERR_KEYUSAGE_NO_CERTSIGN`).
     pub(crate) key_usage: KeyUsage,
     /// The anchor's own `extKeyUsage` policy. Like
-    /// `path_len_constraint`, enforced only when present (RFC 5937): an
+    /// the CA path length limit, enforced only when present (RFC 5937): an
     /// EKU-scoped root must permit the purpose the chain is being validated
     /// for, the same rule in-chain CAs obey.
     pub(crate) extended_key_usages: ExtendedKeyUsage,
@@ -141,16 +133,10 @@ impl RootCertStore {
         // validator can honour them (see [`TrustAnchor`]). Both are optional
         // fields; an anchor that carries neither is unconstrained exactly as
         // before. A malformed extension is fail-closed like nameConstraints.
-        let basic_constraints = cert.basic_constraints()?;
-        let path_len_constraint =
-            basic_constraints.and_then(|(is_ca, plc)| if is_ca { plc } else { None });
-        // Whether the anchor may issue certificates at all (see
-        // [`TrustAnchor::is_ca`] / [`TrustAnchor::key_usage`]): a pinned
-        // end-entity certificate anchors itself and nothing else.
+        let ca_status = cert.ca_status()?;
         let key_usage = cert.key_usage()?;
-        let is_ca = anchor_ca(&cert, basic_constraints)?;
         let extended_key_usages = cert.extended_key_usages()?;
-        let may_issue = anchor_may_issue(is_ca, key_usage);
+        let may_issue = ca_status.permits(key_usage, CaRole::Anchor);
         let pinned = (!may_issue).then(|| cert.to_der().to_vec());
         Arc::make_mut(&mut self.by_subject)
             .entry(subject_der.clone())
@@ -162,8 +148,7 @@ impl RootCertStore {
             spki_der,
             cert_sha256,
             name_constraints,
-            path_len_constraint,
-            is_ca,
+            ca_status,
             key_usage,
             extended_key_usages,
             pinned,
@@ -302,21 +287,4 @@ impl RootCertStore {
             .iter()
             .map(|a| (a.subject_der.as_slice(), a.spki_der.as_slice()))
     }
-}
-
-// v1/v2 roots predate extensions. Treat v3 certificates without
-// basicConstraints as exact pins, even if keyCertSign is present.
-pub(crate) fn anchor_ca(
-    cert: &Certificate,
-    basic_constraints: Option<(bool, Option<u32>)>,
-) -> Result<Option<bool>, crate::x509::Error> {
-    Ok(match basic_constraints {
-        Some((is_ca, _)) => Some(is_ca),
-        None if cert.version()? < 3 => None,
-        None => Some(false),
-    })
-}
-
-pub(crate) fn anchor_may_issue(is_ca: Option<bool>, key_usage: KeyUsage) -> bool {
-    is_ca != Some(false) && key_usage.permits(KeyUsageBit::KeyCertSign)
 }

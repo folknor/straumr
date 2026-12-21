@@ -169,7 +169,7 @@ impl CertificateVerifier for Verifier {
             let mut anchors = Vec::new();
             for extra in &self.0 {
                 let leaf_anchor = leaf == &extra.der;
-                if !extra.issues && !leaf_anchor {
+                if !crate::x509::cert::anchor_allows_path(extra.issues, leaf_anchor) {
                     continue;
                 }
                 let anchor = certificate(&extra.der)?;

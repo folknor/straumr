@@ -5,7 +5,7 @@ use super::{CrlStore, PathBudget, PolicyOptions, RootCertStore, store::TrustAnch
 use crate::{
     signature_registry::SignaturePolicy,
     tls::Error,
-    x509::{AnyPublicKey, Certificate, KeyUsageBit, Time},
+    x509::{AnyPublicKey, CaStatus, Certificate, Time, cert::CaRole},
 };
 use alloc::vec::Vec;
 use straumr_diagnostics::{CertificateRejection, Event, report};
@@ -119,12 +119,8 @@ impl Search<'_> {
             // The anchor closure requires the exact local certificate for a CA leaf.
             check_leaf_profile(&cert, self.purpose, true)?;
         } else {
-            let ca = cert
-                .basic_constraints()
-                .map_err(bad)?
-                .is_some_and(|(ca, _)| ca);
-            let ku = cert.key_usage().map_err(bad)?;
-            if !ca || !ku.permits(KeyUsageBit::KeyCertSign) {
+            let ca = cert.ca_status().map_err(bad)?;
+            if !ca.permits(cert.key_usage().map_err(bad)?, CaRole::Intermediate) {
                 return Err(Error::BadCertificate);
             }
         }
@@ -298,11 +294,13 @@ impl Search<'_> {
         self.roots.check_distrust_spki(&a.spki_der)?;
         let exact = i == 0 && a.cert_sha256 == top.cert.sha256_thumbprint();
         if (a.pinned.is_some()
-            || pool[0]
-                .cert
-                .basic_constraints()
-                .map_err(|_| Error::BadCertificate)?
-                .is_some_and(|(ca, _)| ca))
+            || matches!(
+                pool[0]
+                    .cert
+                    .ca_status()
+                    .map_err(|_| Error::BadCertificate)?,
+                CaStatus::Ca { .. }
+            ))
             && !exact
         {
             return Err(Error::BadCertificate);

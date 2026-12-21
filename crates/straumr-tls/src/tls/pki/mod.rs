@@ -65,6 +65,3 @@ pub(crate) fn check_chain_size(chain: &[alloc::vec::Vec<u8>]) -> Result<(), crat
     }
     Ok(())
 }
-
-#[cfg(all(feature = "system-trust", any(windows, test)))]
-pub(crate) use store::{anchor_ca, anchor_may_issue};

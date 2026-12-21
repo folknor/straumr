@@ -287,25 +287,11 @@ impl Extra {
         if cert.subject_der().map_err(bad)? != cert.issuer_der().map_err(bad)? {
             return Err(ExtraError::IssuerMismatch);
         }
-        #[cfg(any(windows, test))]
-        let issues = {
-            use crate::tls::pki::{anchor_ca, anchor_may_issue};
-            let ca = anchor_ca(&cert, cert.basic_constraints().map_err(bad)?).map_err(bad)?;
-            anchor_may_issue(ca, cert.key_usage().map_err(bad)?)
-        };
-        #[cfg(all(target_os = "macos", not(test)))]
-        let issues = {
-            // Pre-v3 roots can lack basic constraints. A v3 certificate
-            // without CA authorization is an exact leaf pin.
-            let ca = match cert.basic_constraints().map_err(bad)? {
-                Some((ca, _)) => ca,
-                None => cert.version().map_err(bad)? < 3,
-            };
-            ca && cert
-                .key_usage()
-                .map_err(bad)?
-                .permits(crate::x509::KeyUsageBit::KeyCertSign)
-        };
+        #[cfg(any(windows, target_os = "macos", test))]
+        let issues = cert.ca_status().map_err(bad)?.permits(
+            cert.key_usage().map_err(bad)?,
+            crate::x509::cert::CaRole::Anchor,
+        );
         Ok(Self {
             der,
             #[cfg(any(windows, target_os = "macos", test))]

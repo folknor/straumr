@@ -666,8 +666,14 @@ impl OcspResponse {
                 return Err(Error::Verification);
             }
             let usage = responder.key_usage()?;
-            if !(usage.permits(Ku::DigitalSignature) || usage.permits(Ku::NonRepudiation))
-                || usage.is_set(Ku::KeyCertSign)
+            if !(usage.permits(Ku::DigitalSignature) || usage.permits(Ku::NonRepudiation)) {
+                return Err(Error::Verification);
+            }
+            // A delegated responder may sign status responses. Its
+            // basicConstraints and keyUsage must permit the responder role.
+            if !responder
+                .ca_status()?
+                .permits(usage, super::cert::CaRole::OcspResponder)
             {
                 return Err(Error::Verification);
             }
@@ -680,16 +686,6 @@ impl OcspResponse {
             // ...with id-kp-OCSPSigning in its EKU.
             let ekus = responder.extended_key_usages()?;
             if !ekus.permits(oid::ID_KP_OCSP_SIGNING, ExtendedKeyUsageRole::OcspResponder) {
-                return Err(Error::Verification);
-            }
-            // ...and that is an end-entity, not a CA. A delegated OCSP
-            // responder is an end-entity cert issued by the CA solely to sign
-            // status responses (RFC 6960 §4.2.2.2); a cert with
-            // basicConstraints CA:TRUE is a sub-CA and must not double as a
-            // responder. The id-kp-OCSPSigning EKU is the load-bearing gate,
-            // but rejecting a CA:TRUE cert here closes the door on a sub-CA
-            // (which can already mint certs) additionally forging status.
-            if let Some((true, _)) = responder.basic_constraints()? {
                 return Err(Error::Verification);
             }
             // Responders are end entities. Their role has no processing
