@@ -429,17 +429,6 @@ Shape proposed: one `StreamError`, or new `tls::Error` variants (`QuietLimit`,
 `Truncated`, `OutputQueued`, `SignerNeedsReactor`) wrapped in `io::Error`. Keep
 the first error in the poison latch (`failed: Option<Error>`) and replay it.
 
-## TYP-017 - Two public progress enums for one question
-
-Reported by the tls-session hunter.
-
-`HandshakeStatus { Complete, WantRead, WantWrite }` and `Step { WantRead,
-WantWrite, WantSigner, Complete }` are both public, and `drive()` is
-implemented by calling `handshake()`. `HandshakeStatus::WantRead` carries a doc
-warning that it may really mean "a signature is pending", which is exactly the
-ambiguity `Step` fixes. Shape proposed: drop `HandshakeStatus`, pre-1.0, and
-keep `Step`.
-
 ## TYP-018 - The peer certificate chain as `&[Vec<u8>]`
 
 Reported by the tls-session hunter.
@@ -587,21 +576,14 @@ separates stale from forged. The macOS table under named constants (see the
 
 ## Crypto primitives
 
-## TYP-027 - An ECDSA signature does not know its curve
+## TYP-212 - Boxed EC key generation still exposes panicking wrappers
 
-Reported by the tls-crypto-asym hunter.
-
-`BoxedEcdsaSignature` (`ec/boxed.rs:64`) holds bare `r, s`, and every encoder
-takes the curve again: `to_der(curve)`, `to_bytes(curve)`, `r_bytes(curve)`,
-`s_bytes(curve)`. There are two parsers, `from_der` and `from_der_for_curve`.
-The doc on `enc_len` (`ec/boxed.rs:28-36`) says outright that a signature
-"parsed for one curve and re-encoded for a narrower one" is a real state, and
-the encoders widen to stay total.
-
-Shape proposed: bind the curve at parse or sign time (`Signature { curve, r, s
-}`, with `r, s < n` proven at construction). That removes the widening hack, the
-second parser, and the `in_range` re-checks in both verify paths
-(`ec/boxed.rs:478` and `:497`).
+`BoxedEcdsaPrivateKey::generate` and `BoxedEcdhPrivateKey::generate` in
+`ec/boxed.rs` panic on entropy failure or retry exhaustion. Keep only the
+fallible `try_generate` APIs. Propagate generation errors from production
+callers, including TLS key exchange and configuration, and unwrap explicitly
+in test fixtures. The migration needs callers in `tls/connection.rs` and
+`tls/conn/server12.rs`, among others.
 
 ## TYP-028 - Key agreement: ECDH borrows the ECDSA key type, and shared secrets are bare buffers
 
@@ -707,27 +689,13 @@ hardware is absent. `ghash_bulk` still has a `None` arm for an impossible state
 Tier, htab: HTable } }`, with the aarch64 variant carrying its own table. The
 hunter likens it to the typestate move in `ed029df`.
 
-## TYP-036 - AEAD nonce, tag and key
+## TYP-036 - TLS record keys carry no algorithm or length in their type
 
-Reported by the tls-crypto-sym hunter.
-
-- Nonce: `Gcm::encrypt` takes `nonce: &[u8]` of any length and runs the
-  GHASH-derived `J0` path for anything that is not 12 bytes
-  (`gcm.rs:194-210`). ChaCha20-Poly1305 takes `&[u8; 12]`. Every production
-  caller passes 12 bytes (the 1.3 and 1.2 crypters, tickets, PBES2), so the
-  arbitrary-length path exists for test vectors only.
-- Tag: a bare `[u8; 16]` everywhere. `aead12.rs:89` has its own `TAG_LEN = 16`,
-  and `pbes2.rs:356-363` has a literal `16`.
-- Key: keys are `&[u8; N]` into the ciphers, but `tls/crypto/aead.rs:61
-  Aead::from_key(alg, key: &[u8])` slices `key[..16]` or `key[..32]`. It panics
-  on a short key, silently ignores trailing bytes, and decides the length by
-  `alg` (see CON-008).
-
-Shape proposed: a `Nonce96` type on both AEADs, with the variable-length path
-behind an explicit `Gcm::encrypt_with_long_nonce`, which removes
-`AeadError::InvalidNonceLength` from production entirely. A typed key per
-algorithm (`AeadKey::Aes128([u8;16])`, ...) produced by the key schedule, which
-removes the slicing.
+`Aead::from_key(alg, key: &[u8])` slices the first 16 or 32 bytes. A short
+key panics and an oversized key is silently truncated. Have the TLS 1.2 and
+TLS 1.3 key schedules produce an algorithm-specific fixed-width key
+(`AeadKey::Aes128([u8; 16])`, etc.) and pass it through the record crypter
+constructors, preserving the key wipe after cipher construction.
 
 ## TYP-037 - The Poly1305 one-time key as a cloneable `[u8; 32]`
 
@@ -748,17 +716,6 @@ Reported by the tls-crypto-sym hunter.
 length re-validated per arm (`pbes2.rs:353,375`). Shape proposed:
 `CipherParams::{Aes256Gcm { nonce: [u8;12] }, Aes256Cbc { iv: [u8;16] }}`,
 parsed once, which makes the per-arm length checks unconstructible.
-
-## TYP-041 - The two AEADs fail their infallible forms differently
-
-Reported by the tls-crypto-sym hunter.
-
-`ChaCha20Poly1305::encrypt` panics with `.expect("ChaCha20 input too long")`
-(`chacha20poly1305.rs:122`), and `decrypt` with `panic!("{e}")` (`:177`). `Gcm`
-instead has a curated `reject()` (`gcm.rs:435`). The TLS `Aead::decrypt`
-returns `bool` (`tls/crypto/aead.rs:47`), which collapses `AeadError`
-(InputTooLong versus TagMismatch). The hunter finds that fine for TLS, but notes
-a typed result would cost nothing.
 
 ---
 
@@ -984,7 +941,8 @@ Reported by the ws hunter.
 (`1441`), `on_time` (`1924`), `check_progress` (`1987`), `next_deadline`
 (`2025`) and `should_close_transport` (`2103`) each test their own subset again.
 Nothing stops `failed && !sent_close && received_close` from meaning different
-things at different sites (see BUG-027).
+things at different sites; a misreported send refusal already came from it,
+since fixed by typing the refusals.
 
 Shape proposed: one `Phase` enum owned by the connection, for example `Open |
 Closing { since } | Closed { by: ClosedBy, transport: TransportEnd }` with
@@ -1005,17 +963,6 @@ does `masks.take()` and then puts it back, and during that window a client reads
 as maskless. Shape proposed: `enum Endpoint { Server, Client(Masks) }` with
 `Masks = Ready(MaskGen) | Unavailable`, so masking is a property of the
 endpoint.
-
-## TYP-064 - WebSocket refusals as `&'static str`
-
-Reported by the ws hunter.
-
-`WsError::InvalidArgument(&'static str)` and `InvalidState(&'static str)`
-(`error.rs:82-86`) reach the caller only as prose, and the drivers have to branch
-on them anyway (see BUG-027). Shape proposed: `enum Refusal { ControlTooLong,
-CloseCodeNotSendable, ReasonWithoutCode, ReasonTooLong, CloseAlreadySent,
-FragmentInProgress { kind }, OtherKindInProgress, ClientCannotSendPrepared,
-HeaderBufferShort }`, which makes `Error::refused` an exhaustive match.
 
 ## TYP-065 - `HandshakeError` is four error types in one
 
@@ -1267,8 +1214,6 @@ Reported by the sftp hunter.
 - `Unsupported(&'static str)` mixes extension names (`client.rs:610`) with
   "stating the size of an open file" (`client.rs:1098`). Shape:
   `Unsupported(Capability)` (see CON-072).
-- `Protocol(String)` is fine for a bug report, but a hostile listing name
-  needs its own non-fatal variant (`UnsafeName`, see BUG-035).
 - `Failure.exit: Option<String>` (`error.rs:12`) is an `ExitStatus` rendered to
   text in both drivers (`blocking.rs:202`, `tokio.rs:268`). Shape: typed
   `Option<i32>` code and signal fields, rendered in `Display`.

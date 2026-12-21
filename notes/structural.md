@@ -225,8 +225,7 @@ Reported by the tls-session hunter.
 Reported by the tls-session hunter.
 
 - `tls::` exports `HashAlg` from `crypto` (only so `ExternalPsk::with_hash` can
-  be typed), `ReplayWindow` from `conn`, and both `HandshakeStatus` and `Step`
-  (TYP-017).
+  be typed) and `ReplayWindow` from `conn`.
 - `peek_client_hello` is public, while its incremental counterpart
   `ClientHelloPeeker` is crate-private. So a virtual-hosting caller re-parses
   from offset 0 on every read, the quadratic case the peeker's own doc warns
@@ -1013,18 +1012,6 @@ dispatch), and `cors.rs` (`preflight` from `headers.rs` plus
 `forwarded.rs`, or in http-core's `forward.rs`, which already holds
 `is_hop_by_hop`.
 
-## STR-054 - Two thread pools and a hand-rolled executor
-
-Reported by the server hunter.
-
-`web/sync.rs` keeps a process-global `static IDLE` pool, `web/park.rs` keeps a
-per-server spare-thread pool, and `web/blocking.rs::Exec` is a hand-rolled
-executor that parks connections on the poller: three concurrency mechanisms with
-separate limits and lifetimes (CON-057). The global static means two `App`s in
-one process share idle threads but not limits. Move: a single per-server
-`Threads` service that the poller hands work to and that synchronous handlers
-borrow from.
-
 ## STR-055 - Tokio multi-listener admission and the separate stub driver
 
 Reported by the server hunter.
@@ -1352,15 +1339,3 @@ Reported by the sftp hunter.
   after the whole body has been encoded (`wire.rs:367`). A `write_at` larger
   than `write_chunk` cannot hit it, but the public `Request::Write` with
   arbitrary data can. The hunter calls this fine, just late.
-
-## STR-078 - The family tests depend on example files through `#[path]`
-
-Reported by the sftp and family-tests hunter.
-
-The ureq connector helper (`straumr-tls/examples/support/ureq.rs`) is pulled into
-the family tests with `#[path]`, so tests depend on example code. If `agent()` is
-the shape users are expected to copy, put it in `straumr-tls` behind the `ureq`
-feature (`TlsConnector::agent()` or similar). Otherwise the family test should
-build the agent inline. The WebSocket upgrade glue, which is the same pattern, is
-in BUG-025. The hunter notes that nothing in the family tests belongs to sftp,
-which is correct: its only cross-crate dependency is `straumr-diagnostics`.

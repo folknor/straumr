@@ -182,22 +182,6 @@ alg_oid, alg_params, private_key, public_key: Option }` that wipes as it goes.
 Each key type supplies only the inner decoder and the "public key matches"
 check.
 
-## BUG-006 - The only public RSA public-key constructor is unvalidated and panics
-
-Reported by the tls-crypto-asym hunter.
-
-`BoxedRsaPublicKey::new(n, e)` (`rsa/boxed.rs:917`) is public, validates
-nothing, and panics on an even or zero modulus inside `BoxedMontModulus::new`.
-The checked `try_new` and `try_new_with_policy` are `#[cfg(test)]`, so a
-downstream crate has only the panicking constructor. The const-generic
-`RsaPublicKey::new` (`rsa/keys.rs:109`) returns `Option`, but it also skips the
-exponent and size checks.
-
-Fix proposed: make the checked constructor the public one and the unchecked one
-`pub(crate)`. Better, add a `ValidatedRsaPublicKey` that only the parsers and
-the checked constructor can mint. The wider pattern of public API that exists
-only under `cfg(test)` is filed in `structural.md`.
-
 ## BUG-009 - Policy processing ignores self-issued certificates; three self-issued answers
 
 Reported by the tls-pki hunter.
@@ -569,20 +553,6 @@ Pair it with a typed hand-off (a generic `Upgraded<S, St>` or a ws-side
 a `websocket_upgrade(policy)` helper, and never assembles the fields itself.
 The family test then calls the crate API, not an example file.
 
-## BUG-027 - WebSocket send refusals are misreported as "closed"
-
-Reported by the ws hunter.
-
-- `Error::refused` (`error.rs:438`) turns any `InvalidState` into
-  `Error::Closed` whenever `state != Open`. A fragment-in-progress refusal
-  during `Closing` is therefore reported as "closed", so a caller who wants to
-  retry once the fragment finishes cannot tell that case from a close.
-- `check_can_send` (`conn.rs:811`) reports "a Close frame was already sent"
-  for a connection that failed without sending one.
-
-Both come from the lifecycle being five loose bools, and the refusals being
-`&'static str`. Those two types are filed in `types.md`.
-
 ## BUG-028 - The forward proxy path proves a password on any non-407
 
 Reported by the proxy hunter.
@@ -654,60 +624,14 @@ into it, and `Target::slot()` becomes the only scheme-to-slot map.
 `Vec<Source>`) and states the precedence once. `ProxyVariable` moves out of
 `error.rs`.
 
-## BUG-030 - `socks://` is rejected in `ALL_PROXY`; seven vendor vocabularies disagree
+## BUG-031 - Proxy error adapters still classify variants independently
 
-Reported by the proxy hunter.
-
-The question: what does a vendor's proxy word or number mean as a `Scheme`?
-
-| Site | bare `socks` means |
-|---|---|
-| `Scheme::parse` (env, `ProxyConfig`, `Proxy::parse`) | invalid, so `ALL_PROXY=socks://h` gives `InvalidEnvironment` (curl reads it as SOCKS4) |
-| `pac/mod.rs:63` | `SOCKS`/`SOCKS4` → Socks4, `SOCKS5` → Socks5h |
-| `SystemSettings::set` | rewritten to the caller's `default` |
-| `wininet.rs:38` | Socks4 |
-| `winhttp.rs:282` | Socks4 (numeric scheme 4) |
-| `cfnetwork.rs:166`, `macos.rs:52`, `posix.rs:71,128` | Socks5h |
-
-Similarly, "HTTPS" means TLS to the proxy in `Scheme::parse`, PAC and WinHTTP,
-but in CFNetwork, macOS, GNOME and KDE it means a proxy for https URLs (which
-maps to `Http`). `wininet` passes `https=https://b` through `Proxy::parse` and
-gets TLS to the proxy, which is probably right, but nothing states it.
-
-Owner proposed: `Scheme::from_vocabulary(word, Vocabulary::{Curl, Pac, WinInet,
-WinHttp, CfNetwork, GSettings, Kde})` in `proxy.rs`, with one table and one
-test that covers every row.
-
-## BUG-031 - A PAC server that resets after connecting is not treated as unreachable
-
-Reported by the proxy hunter.
-
-Five sites each classify the proxy `Error` on their own:
-
-| Site | Question | Treated as unreachable/silent |
-|---|---|---|
-| `connector.rs:405` `silent` | fall through to the next route and mark the proxy down? | Dial, OriginDial, ProxyDial, Timeout, Closed, Io, and ProxyTls when not a certificate error |
-| `pac/script.rs:694` `on_failure` | is the PAC server unreachable, so `NextSource` applies? | Dial, OriginDial, ProxyDial, Timeout (not Closed or Io) |
-| `connector.rs:818` `route_failure` | which diagnostics cause? | its own table |
-| `http.rs:170` `http_error` | which `straumr_http::ErrorKind`? | its own table; `LoginCapacity`, `Closed`, `Protocol` and `Pac` all collapse to `Proxy` |
-| `error.rs:223` `From<Error> for io::Error` | which `io::ErrorKind`? | its own table |
-
-The defect: a PAC server that accepts TCP and then resets counts as "silent"
-for routing but as "fetch failed (hard error)" for PAC. That case does not fall
-back to the manual proxies under `PacFailure::NextSource`, even though from the
-user's side it is the same "no server here" situation. `pac/script.rs::fetch`
-builds a full `ProxyConnector` + `HttpConnector` + `BlockingClient` and infers
-"unreachable" through an `on_failure` closure writing to a `Mutex<bool>`.
-
-`Error::Dial` is never constructed anywhere in the crate, yet it is matched in
-`http.rs:184`, `error.rs:226`, `connector.rs:406`, `connector.rs:823` and
-`pac/script.rs:696`.
-
-Owner proposed: a typed error with methods `Error::reach() -> Reach` and
-`Error::peer() -> Peer` (see the proxy error entry in `types.md`). All five
-mappings become total matches on those methods, so adding a variant forces a
-decision in one place. The PAC fetch calls a typed helper returning `Fetched |
-Unreachable | Failed(Cause)`.
+The route diagnostic, HTTP client and standard I/O adapters each map proxy
+errors independently and have catch-all branches. A new variant can get a
+generic diagnostic or error kind without an explicit decision. The HTTP
+adapter still groups login capacity, premature close, protocol and PAC errors
+under `Proxy`. Decide which distinctions each adapter should expose alongside
+the typed stage, peer and failure kind in the proxy error redesign.
 
 ## BUG-033 - Two `Proxy-Authenticate` parsers disagree, so a malformed field can still offer NTLM
 
@@ -738,38 +662,6 @@ Owner proposed: one `Challenges` type, parsed once per 407, with
 and Digest all query it. The RFC 9110 challenge grammar is general HTTP, so
 `straumr-http-core` next to `fields.rs` is the better home: the HTTP client
 will need it for `WWW-Authenticate`.
-
-## BUG-035 - SFTP `is_fatal()` and the session's real liveness disagree
-
-Reported by the sftp hunter.
-
-The question: is the session still usable after this error? Sites:
-- `Error::is_fatal()` (`error.rs:192`): a fixed list of variants that includes
-  `Protocol`.
-- `Client.dead`, which `die()` sets from `step()`/`fail()`, `give_up()`,
-  `close()` and `abort()`.
-- `Session.failed` (`session.rs:57`), set when `receive` fails.
-  `Session::request` does not check it; only `Client.dead` protects it.
-- The doc comment on `Error` (`error.rs:74`): "After TimedOut, Closed or
-  Protocol the connection is gone".
-- `Client::local` (`client.rs:295`), which uses `is_fatal()` to decide whether
-  to kill the session.
-
-The defect: `RemoteName::new` returns `Error::Protocol` for an unsafe listing
-name (`types.rs:211`). `read_dir_inner` passes it up, `finish` settles, and the
-session stays live (`dead == false`, `is_usable() == true`), while `is_fatal()`
-returns true. A caller who follows `is_fatal()` throws away a working session.
-A caller who follows `is_usable()` keeps one that the error docs call gone.
-`refused()`'s "an unfit reply" `Protocol` has the same shape, although the
-session should make it unreachable. A `Limits::decode` failure in `handshake`
-(`client.rs:149`) is a `Protocol` error after the session is ready, which is
-harmless in practice because startup fails.
-
-Owner proposed: make liveness a property of the `Client`/`Session` state that
-the error reports, not predicts. Either errors carry `session_ended: bool` set
-by `die()`, or `is_fatal` is deleted in favour of `is_usable()`. A hostile name
-becomes a non-fatal variant of its own (`UnsafeName`). See the SFTP error entry
-in `types.md`.
 
 ## BUG-037 - The Tokio SFTP driver never fills `Failure::cleanup`; process supervision is written twice
 
@@ -825,14 +717,6 @@ that is threaded through `from_process` → `start` → `Client::start` →
 `ssh::startup_error` (`client.rs:99`, `blocking.rs:559`, `tokio.rs:420`), and
 the four wrappers collapse into one.
 
-## BUG-139 - PKCS#1 private-key parser allocates before checking public exponent width
-
-In `crates/straumr-tls/src/rsa/boxed.rs`,
-`BoxedRsaPrivateKey::from_pkcs1_der_with_policy` converts the public
-exponent INTEGER to a `BoxedUint` before checking
-`RsaPolicy::max_exponent_bits`. Apply the policy to the borrowed DER
-magnitude before constructing the exponent.
-
 ## BUG-127 - A late body call from one HTTP/1.1 exchange can act on the next one
 
 Reported by the BUG-022 implementer.
@@ -843,4 +727,27 @@ finished, lands it on the next pipelined exchange's streamed response. This
 predates BUG-022's change, which only made answers without content refuse
 body calls after the head. Rejecting a stale call needs a writer or token
 scoped to each exchange (`crates/straumr-http-core/src/server.rs`).
+
+## BUG-172 - A compressed writer reply on the blocking server can fail after its head
+
+Reported by the STR-054+CON-057 implementer.
+
+On `web::blocking::Server` a `Reply::writer` body runs inline, but once
+`Compression` wraps it (`compress.rs`, `Source::Transform`) it goes through
+`sync::pipe`, which needs an app offload permit and a thread. Both are taken
+only when the first body block is read, after `answer` in `web/drive.rs` has
+written the head, so permit exhaustion or a failed thread spawn shows as a
+cut-off body instead of a 503. Either reserve the offload before the head is
+committed, or compose the encoder with the inline push sink so the blocking
+server never pipes a producer at all.
+
+## BUG-173 - A piped producer can hold a blocking-server connection forever
+
+Reported by the STR-054+CON-057 implementer.
+
+`Direct::source` in `web/blocking.rs` awaits a piped reader with no deadline,
+while the Tokio wire bounds every source read by `Config::silence`. A
+compressed writer reply (the one piped case there, see BUG-172) whose
+producer stalls in user code before sending pins the connection thread and
+its admission slot until the producer returns.
 

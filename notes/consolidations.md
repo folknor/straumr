@@ -525,26 +525,6 @@ the EC callers do only `bits2int` and the range test. The asym hunter wants one
 ECDSA generic over the arithmetic trait (see the `CurveArith` entry in
 `structural.md`).
 
-## CON-026 - RSA public-key validity is decided twice, unevenly
-
-Reported by the tls-crypto-asym hunter.
-
-Sites:
-- `rsa/boxed.rs:739-767` `check_modulus_size(policy)` +
-  `validate_public_exponent(policy)`.
-- `rsa/encoding.rs:100-135` `validate_public_exponent` +
-  `validate_modulus_width` for `RsaPublicKey<L>`. It hard-wires
-  `RsaPolicy::DEFAULT.max_exponent_bits` and `.min_bits`, takes no policy, and
-  has no `max_bits`, which the fixed width supplies implicitly. Its doc says
-  "Mirrors the boxed-key validator".
-- `rsa/boxed.rs:877-882 keygen_exponent_ok` (test) restates the exponent rule
-  a third time.
-
-Owner proposed: one `RsaPublicParams::validate(n, e, policy)` in `rsa/`. The
-fixed-width parser goes through the boxed parser and then narrows, as the
-private key already does (`encoding.rs:249-251`). See the RSA-family entry in
-`structural.md`.
-
 ## CON-028 - "Is this verdict public?" has three exits from `Choice`
 
 Reported by the tls-crypto-sym hunter, tagged a hazard.
@@ -828,16 +808,6 @@ Owner proposed: one `ConnState { Open, Draining(reason), Closed }` on
 `Capacity`, with transitions in one function and the reason kept. That would
 also feed diagnostics, which today report only `HttpConnectionRetired`.
 
-## CON-045 - The interim-response cap has two types and two owners
-
-Reported by the http-client hunter.
-
-HTTP/1: `ClientLimits.h1_interim: u16`, enforced inside the h1 engine
-(`with_max_interim`), failing with an `HttpError` that surfaces as `Protocol`.
-HTTP/2: `ClientLimits.h2_interim: u8`, enforced in `session.rs:668-671` by
-counting `Event::Informational`, failing with `Error::Limit`. Owner proposed:
-one `interim` limit passed to both engines, with one error kind.
-
 ## CON-046 - "Is this a resumable download?"
 
 Reported by the http-client hunter.
@@ -852,17 +822,6 @@ The `Range` text is built in `request.rs:354-360` and parsed back in
 Owner proposed: `Download` alone decides, so a resume is a resume because the
 request was built as one, and the offset is never round-tripped through header
 text.
-
-## CON-047 - Deadline racing is implemented twice in the HTTP client
-
-Reported by the http-client hunter.
-
-`client::until` (`client.rs:180`) and `route::until` (`route.rs:129`) are two
-implementations, and only the route one checks "already expired" first.
-`follow` checks `now >= end` itself (line 510), `acquire` checks it after
-dialing (line 376), and `Session::admit` checks it a third time. The re-checks
-are fine. Owner proposed: one `Deadline::race(fut, on_expiry)` on
-`clock::Deadline`.
 
 ## CON-048 - Which ALPN the server may pick, and what it means
 
@@ -995,16 +954,17 @@ Owner proposed: one `probe(read_now: impl FnMut(&mut [u8]) ->
 io::Result<Option<usize>>)` that takes the transport's try-read.
 `Endpoint::try_read` and `tls::Stream::try_read` already have that shape.
 
-## CON-057 - How long an idle worker thread lives
+## CON-205 - `sync_route` offloads bypass the app's offload budget
 
-Reported by the server hunter.
+Reported by the STR-054+CON-057 implementer.
 
-`web::blocking::Server::worker_idle_timeout` (configurable, used by the
-`Poller` spare threads) and `sync.rs:66 LINGER = 10 s` (a fixed,
-process-global pool) are two thread pools that each decide this.
-`Workers::default()` also fixes the sync call limit at 256 (`sync.rs:27`), with
-no tie to `Admission::max_connections`. Owner proposed: one pool, owned by the
-server, with one setting (see the thread-pool entry in `structural.md`).
+`App::sync_route` (`web/sync.rs`) launches an offloaded call with its route
+permit only, while `blocking_route`, `sync_layer` and piped body producers
+take a permit from the app's `max_workers`. So "at most `max_workers`
+offloads at once" does not hold for an app with limited routes. One rule:
+every new offload takes an app permit, a limited route also takes its route
+slot, both fail fast (a waiting acquire would let a layer holding the last
+permit deadlock on a producer that needs another).
 
 ## CON-058 - The "invalid response → 500" fallback, three times
 
