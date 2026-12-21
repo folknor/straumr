@@ -6,7 +6,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::extension::{self, Extension, GeneralName, KeyUsage, KeyUsageBits};
+use super::extension::{self, ExtendedKeyUsage, Extension, GeneralName, KeyUsage, KeyUsageBits};
 use super::{
     AnyPrivateKey, AnyPublicKey, CertSigner, CertificationRequest, DistinguishedName, Error,
     SignatureAlgId, Validity, algorithm_identifier, oid,
@@ -1350,9 +1350,8 @@ impl Certificate {
         Ok(out)
     }
 
-    /// Returns the OIDs in the `extKeyUsage` extension, or an empty list if
-    /// absent.
-    pub fn extended_key_usages(&self) -> Result<Vec<Vec<u64>>, Error> {
+    /// Returns the presence and purpose OIDs of the `extKeyUsage` extension.
+    pub fn extended_key_usages(&self) -> Result<ExtendedKeyUsage, Error> {
         let mut out = Vec::new();
         self.walk_extensions(|id, _critical, value| {
             if id == oid::EXT_KEY_USAGE {
@@ -1360,9 +1359,7 @@ impl Certificate {
                 let mut seq = r.read_sequence()?;
                 // RFC 5280 §4.2.1.12: `ExtKeyUsageSyntax ::= SEQUENCE SIZE
                 // (1..MAX) OF KeyPurposeId`. An empty list is malformed -
-                // and must not be mistaken for "no extKeyUsage extension"
-                // (an unconstrained certificate) by callers that key off
-                // the returned list being empty.
+                // absence of the extension is represented separately.
                 if seq.is_empty() {
                     return Err(Error::Malformed);
                 }
@@ -1375,7 +1372,11 @@ impl Certificate {
             }
             Ok(())
         })?;
-        Ok(out)
+        if out.is_empty() {
+            Ok(ExtendedKeyUsage::Absent)
+        } else {
+            Ok(ExtendedKeyUsage::Present(out))
+        }
     }
 
     /// Returns every v3 extension carried by this certificate, in order.
@@ -2808,7 +2809,10 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         );
         // EKU survives.
         let eku = cert.extended_key_usages().unwrap();
-        assert_eq!(eku, vec![oid::ID_KP_SERVER_AUTH.to_vec()]);
+        assert_eq!(
+            eku,
+            ExtendedKeyUsage::Present(vec![oid::ID_KP_SERVER_AUTH.to_vec()])
+        );
         // extensions() lists all three.
         let all = cert.extensions().unwrap();
         assert_eq!(all.len(), 3);

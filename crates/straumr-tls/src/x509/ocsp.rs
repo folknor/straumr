@@ -80,8 +80,8 @@ use super::SerialNumber;
 use super::time::Window;
 
 use super::{
-    AnyPublicKey, CertSigner, Certificate, CrlReason, Error, Extension, SignatureAlgId,
-    SignatureAlgorithmIdentifier, Time, oid,
+    AnyPublicKey, CertSigner, Certificate, CrlReason, Error, ExtendedKeyUsageRole, Extension,
+    SignatureAlgId, SignatureAlgorithmIdentifier, Time, oid,
 };
 use crate::der::{
     Reader, encode_bit_string, encode_context, encode_integer, encode_null, encode_octet_string,
@@ -679,7 +679,7 @@ impl OcspResponse {
             verify_cert_signature_with_policy(&responder, &issuer_key, policy)?;
             // ...with id-kp-OCSPSigning in its EKU.
             let ekus = responder.extended_key_usages()?;
-            if !ekus.iter().any(|o| o.as_slice() == oid::ID_KP_OCSP_SIGNING) {
+            if !ekus.permits(oid::ID_KP_OCSP_SIGNING, ExtendedKeyUsageRole::OcspResponder) {
                 return Err(Error::Verification);
             }
             // ...and that is an end-entity, not a CA. A delegated OCSP
@@ -1841,7 +1841,7 @@ mod tests {
         let issuer_pub = issuer_signer.public_key();
         extracted.verify_signature_with(&issuer_pub).unwrap();
         let ekus = extracted.extended_key_usages().unwrap();
-        assert!(ekus.iter().any(|o| o.as_slice() == oid::ID_KP_OCSP_SIGNING));
+        assert!(ekus.permits(oid::ID_KP_OCSP_SIGNING, ExtendedKeyUsageRole::OcspResponder));
     }
 
     /// Build a delegated OCSP responder cert (signed by `issuer_key`, carrying

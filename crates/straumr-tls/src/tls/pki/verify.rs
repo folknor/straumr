@@ -29,7 +29,9 @@ use super::store::{RootCertStore, TrustAnchor};
 use crate::rsa::RsaPolicy;
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::Error;
-use crate::x509::{AnyPublicKey, Certificate, KeyUsage, KeyUsageBit, Time, oid};
+use crate::x509::{
+    AnyPublicKey, Certificate, ExtendedKeyUsageRole, KeyUsage, KeyUsageBit, Time, oid,
+};
 use alloc::vec::Vec;
 
 /// The identity of the certificate that issued the end-entity certificate of
@@ -262,6 +264,15 @@ pub(crate) enum ChainPurpose {
     /// The leaf is a TLS client certificate (mTLS). Requires
     /// `id-kp-clientAuth` EKU when an EKU extension is present.
     Client,
+}
+
+impl ChainPurpose {
+    fn required_eku(self) -> &'static [u64] {
+        match self {
+            Self::Server => oid::ID_KP_SERVER_AUTH,
+            Self::Client => oid::ID_KP_CLIENT_AUTH,
+        }
+    }
 }
 
 /// [`verify_chain`] for an explicit [`ChainPurpose`] (server or mTLS client
@@ -504,11 +515,6 @@ pub(crate) fn check_signature_policy(
     Ok(())
 }
 
-/// `anyExtendedKeyUsage` (2.5.29.37.0) - an EKU value that asserts the
-/// certificate is valid for *any* purpose, satisfying every specific EKU
-/// requirement (RFC 5280 §4.2.1.12).
-const ANY_EXTENDED_KEY_USAGE: &[u64] = &[2, 5, 29, 37, 0];
-
 /// Per-position chain constraints:
 ///   * every non-leaf must have `basicConstraints.cA = true`;
 ///   * every non-leaf with a `keyUsage` extension must include `keyCertSign`
@@ -529,10 +535,7 @@ pub(super) fn enforce_constraints(
     certs: &[Certificate],
     purpose: ChainPurpose,
 ) -> Result<(), Error> {
-    let required = match purpose {
-        ChainPurpose::Server => oid::ID_KP_SERVER_AUTH,
-        ChainPurpose::Client => oid::ID_KP_CLIENT_AUTH,
-    };
+    let required = purpose.required_eku();
     // RFC 5280 §6.1.4(h): a self-issued certificate (one whose subject equals
     // its issuer but that is not a self-signed trust anchor) does not consume a
     // pathLenConstraint "slot". We count only the non-self-issued intermediates
@@ -573,11 +576,7 @@ pub(super) fn enforce_constraints(
         let ekus = cert
             .extended_key_usages()
             .map_err(|_| Error::BadCertificate)?;
-        if !ekus.is_empty()
-            && !ekus
-                .iter()
-                .any(|o| o.as_slice() == required || o.as_slice() == ANY_EXTENDED_KEY_USAGE)
-        {
+        if !ekus.permits(required, ExtendedKeyUsageRole::Ca) {
             return Err(Error::BadCertificate);
         }
         // `pathLenConstraint = N` permits at most N non-self-issued
@@ -605,7 +604,7 @@ pub(super) fn enforce_constraints(
     let ekus = leaf
         .extended_key_usages()
         .map_err(|_| Error::BadCertificate)?;
-    if !ekus.is_empty() && !ekus.iter().any(|o| o.as_slice() == required) {
+    if !ekus.permits(required, ExtendedKeyUsageRole::TlsLeaf) {
         return Err(Error::BadCertificate);
     }
     Ok(())
@@ -643,18 +642,11 @@ pub(super) fn enforce_anchor_constraints(
             return Err(Error::BadCertificate);
         }
     }
-    if !anchor.extended_key_usages.is_empty() {
-        let required = match purpose {
-            ChainPurpose::Server => oid::ID_KP_SERVER_AUTH,
-            ChainPurpose::Client => oid::ID_KP_CLIENT_AUTH,
-        };
-        if !anchor
-            .extended_key_usages
-            .iter()
-            .any(|o| o.as_slice() == required || o.as_slice() == ANY_EXTENDED_KEY_USAGE)
-        {
-            return Err(Error::BadCertificate);
-        }
+    if !anchor
+        .extended_key_usages
+        .permits(purpose.required_eku(), ExtendedKeyUsageRole::Ca)
+    {
+        return Err(Error::BadCertificate);
     }
     Ok(())
 }
@@ -4781,7 +4773,7 @@ mod tests {
     #[test]
     fn intermediate_with_any_eku_passes() {
         // anyExtendedKeyUsage on the intermediate satisfies every purpose.
-        let (store, chain) = build_chain_with_int_eku(&[ANY_EXTENDED_KEY_USAGE]);
+        let (store, chain) = build_chain_with_int_eku(&[oid::ANY_EXTENDED_KEY_USAGE]);
         verify_chain_now(&store, &chain).unwrap();
     }
 

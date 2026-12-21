@@ -1,7 +1,9 @@
 //! A store of trusted root certificates (trust anchors).
 
 use crate::tls::Error;
-use crate::x509::{AnyPublicKey, Certificate, KeyUsage, KeyUsageBit, NameConstraints};
+use crate::x509::{
+    AnyPublicKey, Certificate, ExtendedKeyUsage, KeyUsage, KeyUsageBit, NameConstraints,
+};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -49,11 +51,11 @@ pub(crate) struct TrustAnchor {
     /// typically `digitalSignature` only - may not issue certificates (RFC
     /// 5280 §4.2.1.3; OpenSSL: `X509_V_ERR_KEYUSAGE_NO_CERTSIGN`).
     pub(crate) key_usage: KeyUsage,
-    /// The anchor's own `extKeyUsage` OIDs, empty when it declared none. Like
-    /// `path_len_constraint`, enforced only when non-empty (RFC 5937): an
+    /// The anchor's own `extKeyUsage` policy. Like
+    /// `path_len_constraint`, enforced only when present (RFC 5937): an
     /// EKU-scoped root must permit the purpose the chain is being validated
     /// for, the same rule in-chain CAs obey.
-    pub(crate) extended_key_usages: Vec<Vec<u64>>,
+    pub(crate) extended_key_usages: ExtendedKeyUsage,
     /// A non-issuing anchor trusts only this exact certificate.
     pub(crate) pinned: Option<Vec<u8>>,
 }

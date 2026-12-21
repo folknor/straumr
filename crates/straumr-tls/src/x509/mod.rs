@@ -25,7 +25,10 @@ mod time;
 pub use cert::{Certificate, NameConstraints, NameSubtrees, PreparedCertificate, SanIp};
 pub use crl::{CertificateRevocationList, CrlBuilder, CrlReason, PreparedCrl, RevokedCertificate};
 pub use csr::CertificationRequest;
-pub use extension::{Extension, GeneralName, KeyUsage, KeyUsageBit, KeyUsageBits};
+pub use extension::{
+    ExtendedKeyUsage, ExtendedKeyUsageRole, Extension, GeneralName, KeyUsage, KeyUsageBit,
+    KeyUsageBits,
+};
 pub use name::DistinguishedName;
 pub(crate) use name::decode_directory_string;
 pub(crate) use name::email_addresses_in_name;
@@ -126,6 +129,8 @@ pub mod oid {
     pub const BASIC_CONSTRAINTS: &[u64] = &[2, 5, 29, 19];
     /// `id-ce-keyUsage` (2.5.29.15).
     pub const KEY_USAGE: &[u64] = &[2, 5, 29, 15];
+    /// `anyExtendedKeyUsage` (2.5.29.37.0).
+    pub const ANY_EXTENDED_KEY_USAGE: &[u64] = &[2, 5, 29, 37, 0];
     /// `id-ce-extKeyUsage` (2.5.29.37).
     pub const EXT_KEY_USAGE: &[u64] = &[2, 5, 29, 37];
     /// `id-kp-serverAuth` (1.3.6.1.5.5.7.3.1).

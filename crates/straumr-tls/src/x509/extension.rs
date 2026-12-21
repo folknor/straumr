@@ -129,6 +129,39 @@ impl KeyUsage {
     }
 }
 
+/// The presence and purpose OIDs of an X.509 extended key usage extension.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExtendedKeyUsage {
+    /// The certificate carries no extended key usage extension.
+    Absent,
+    /// The certificate explicitly declares these purpose OIDs.
+    Present(Vec<Vec<u64>>),
+}
+
+/// The certificate's role when applying extended key usage policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtendedKeyUsageRole {
+    /// A TLS intermediate or trust anchor may declare anyExtendedKeyUsage.
+    Ca,
+    /// A TLS leaf with the extension must name the requested purpose.
+    TlsLeaf,
+    /// A delegated OCSP responder must explicitly declare OCSPSigning.
+    OcspResponder,
+}
+
+impl ExtendedKeyUsage {
+    /// Whether the requested purpose OID is allowed for this certificate role.
+    pub fn permits(&self, purpose: &[u64], role: ExtendedKeyUsageRole) -> bool {
+        match self {
+            Self::Absent => role != ExtendedKeyUsageRole::OcspResponder,
+            Self::Present(oids) => oids.iter().any(|usage| {
+                usage == purpose
+                    || (role == ExtendedKeyUsageRole::Ca && usage == oid::ANY_EXTENDED_KEY_USAGE)
+            }),
+        }
+    }
+}
+
 /// A set of X.509 key usages. The first BIT STRING octet occupies the
 /// low byte of the mask, and the second octet occupies the high byte.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -582,6 +615,28 @@ mod tests {
         let ext = key_usage(bits);
         // Two-byte BIT STRING; second byte 0x80, unused = 7.
         assert_eq!(ext.value, &[0x03, 0x03, 0x07, 0x80, 0x80]);
+    }
+
+    #[test]
+    fn extended_key_usage_policy_by_role() {
+        use ExtendedKeyUsageRole::{Ca, OcspResponder, TlsLeaf};
+
+        let wildcard = ExtendedKeyUsage::Present(vec![oid::ANY_EXTENDED_KEY_USAGE.to_vec()]);
+        let server = ExtendedKeyUsage::Present(vec![oid::ID_KP_SERVER_AUTH.to_vec()]);
+        let responder = ExtendedKeyUsage::Present(vec![oid::ID_KP_OCSP_SIGNING.to_vec()]);
+        for (role, purpose, allows_absent, allows_any) in [
+            (Ca, oid::ID_KP_SERVER_AUTH, true, true),
+            (TlsLeaf, oid::ID_KP_SERVER_AUTH, true, false),
+            (OcspResponder, oid::ID_KP_OCSP_SIGNING, false, false),
+        ] {
+            assert_eq!(
+                ExtendedKeyUsage::Absent.permits(purpose, role),
+                allows_absent
+            );
+            assert_eq!(wildcard.permits(purpose, role), allows_any);
+            assert_eq!(server.permits(purpose, role), role != OcspResponder);
+            assert_eq!(responder.permits(purpose, role), role == OcspResponder);
+        }
     }
 
     #[test]
