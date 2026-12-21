@@ -47,16 +47,6 @@ Reported by the tls-crypto-sym hunter.
   AES-CCM_8, a suite the crate does not implement. The limit itself is BUG-008
   in `bugs.md`, so reword this comment together with that fix.
 
-## DOC-002 - Elliptic-curve docs describe custom curves that do not exist
-
-Reported by the tls-crypto-asym hunter.
-
-- The `BoxedCurve` docs describe custom curves with cofactors, a subgroup check
-  and a `from_params` constructor, none of which exist
-  (`ec/boxed_curve.rs:78-114, 244-249`; `ec/boxed.rs:102-103, 410-411`).
-  `types.md` proposes deleting the single-variant `BoxedCurve`, which would
-  remove these docs with it.
-
 ## DOC-003 - Two stale or stacked docs in the TLS 1.3 engines
 
 Reported by the tls-handshake hunter.

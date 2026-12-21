@@ -89,30 +89,6 @@ Option<SigKind> }`. The 1.3 list, the 1.2 list, the name lookup and
 the cipher layer and the `key_len` fields go. The public `CipherSuite` type is
 in `types.md`.
 
-## CON-009 - Whether a version supports external (suspended) signing
-
-Reported by the tls-session hunter.
-
-Sites:
-- `config.rs:1433 try_into_server_config_12`: `External` returns `None`,
-  which `tls12_server_config` turns into `UnsupportedVersion`.
-- `connection.rs:1175 signature_request` / `provide_signature`: the 1.2
-  engines return `None` or `InappropriateState`.
-- `ServerConnectionAuto::pending_signature` and
-  `ClientConnectionAuto::pending_signature`: 1.2 is `None`.
-- The auto server's `tls12.map_err(|_| HandshakeFailure)`
-  (`connection.rs:475`).
-- On the client, a 1.2 engine with an `External` client certificate is built
-  through `client_cert_from_signing` (`ClientCertConfig::with_external`) with
-  no refusal at config time. Whether that path fails loudly or stalls depends
-  on `conn/client12.rs`. The hunter did not trace it and asks for it to be
-  checked.
-
-Owner proposed: a `SigningCapability` that the `VersionPlan` computes in
-`validate`. A config with an external key and `min_version = 1.2` either
-narrows `usable` to 1.3 with a typed reason, or is refused. The engines are
-never asked.
-
 ## CON-010 - Whether a configuration is plain X.509 with no alternate trust inputs
 
 Reported by the tls-session hunter.
@@ -138,14 +114,14 @@ then staple) and re-parses `chain.first()` from DER on every resumption.
 Owner proposed: a `pki::verify_server(config, chain, name, staple, time)`
 called by both the engines and resumption.
 
-## CON-019 - Use one signature-policy query at call sites
+## CON-019 - Expose one use-aware signature-policy query
 
-Expose the use-aware check in `signature_registry/mod.rs` as a single
-`permits` query. Replace the separate `permits_algorithm`, `permits` and
-`permits_certificate` calls in TLS negotiation, signing and X.509 certificate
-verification. Express whether a key is available and whether the use is
-`Handshake` or `Chain`. Keep explicit TLS 1.2 PKCS#1 SHA-512 verification
-opt-in separate from handshake advertisement.
+In `signature_registry/mod.rs`, consolidate `permits_algorithm`, `permits`
+and `permits_certificate` into a single `permits` taking the use
+(`Handshake` or `Chain`) and key availability. Migrate TLS negotiation,
+signing, the registry's `check_chain_signature` and remaining test callers.
+Keep explicit TLS 1.2 PKCS#1 SHA-512 verification opt-in separate from
+handshake advertisement.
 
 ## CON-023 - Curve facts and the curve backend are restated outside `CurveId`
 
@@ -155,22 +131,22 @@ Reported by the tls-crypto-asym hunter.
 |---|---|
 | Widest order length | `ec/boxed.rs:665 MAX_ORDER_LEN = 66` (pairwise test at `:670`). The comment claims "curve parameters are not `const`", but `CurveId::params()` is a `const fn` (`ec/curves.rs:35`) and contains `order_len`, so this can be a `const` fold over `ALL` |
 | Field and order byte lengths | `Params.field_len`/`order_len` literals (`curves.rs:44-83`), checked against `p`/`n` by a test |
-| Natural hash for a curve | `x509/signer.rs:181-183` (OID) and `:215-217` (sign); `tls/crypto/sign.rs:301-302` and `:377-378`; `tls/conn/server12.rs:1813-1814` |
-| Curve → TLS scheme | `tls/crypto/sign.rs:54-56`; the `strict_ecdsa_entry!` table in `signature_registry/ec.rs` |
+| Natural hash for a curve | `x509/signer.rs:181-183` (OID) and `:215-217` (sign); `SigningKey::sign` in `tls/crypto/sign.rs` |
+| Curve → TLS scheme | `SigningKey::schemes` in `tls/crypto/sign.rs`; the `strict_ecdsa_entry!` table in `signature_registry/ec.rs` |
 | Curve → TLS NamedGroup | `tls/conn/client12.rs:613-615`, where P-521 is the magic `NamedGroup(25)` |
 | Curve → OID | `curves.rs:119-126`, which is the owner |
 
 None disagree yet.
 
 The arithmetic backend is also chosen per operation. `ec/boxed.rs` asks
-`curve.id() == Some(P256)` independently in `derive_public_key` (`:374`),
+whether the curve is `CurveId::P256` independently in `derive_public_key` (`:374`),
 `verify_prehash` (`:473`), `sign_prehash_inner` (`:609`) and `diffie_hellman`
 (`:1156`). A fifth operation added later would silently take the generic path
 for P-256. Separately, `CurveId::curve()` (`curves.rs:91`) returns the generic
 `Engine` for P-256, so "the P-256 engine" means two different objects depending
 on the entry point.
 
-The explicit-parameter path (`match_named`, `boxed_curve.rs:121-142`) compares
+The explicit-parameter path (`CurveId::from_ec_parameters_der` in `ec/parameters.rs`) compares
 freshly built `BoxedUint`s for every curve on every call, where comparing
 `params()` hex would do. The hunter calls this minor.
 
@@ -179,7 +155,7 @@ Owner proposed: `CurveId`, or a `const CurveInfo` table indexed by it, owning
 HashId` and `tls_scheme`. All of these are `const`, so every pairwise test
 becomes a `const` assertion or disappears. Add one `sign_with_natural_hash(&key,
 msg)`. `CurveId::curve()` returns the dispatching backend. See the `CurveArith`
-and `BoxedCurve` entries in `structural.md` and `types.md`.
+entry in `structural.md`.
 
 ## CON-024 - "May this kernel run on this CPU?" is answered per module, as a bool
 
@@ -300,74 +276,8 @@ the `HashId` entry in `types.md`.
 
 ## HTTP
 
-## CON-036 - "Is this start line, target or field line valid?": core and ws answer separately
+## CON-038 - Share HTTP list splitting in proxy and CORS readers
 
-Reported by both the http-core and ws hunters.
-
-Sites:
-- Core: `interpret_request` and `check_target` (`head.rs:925-1060`),
-  `interpret_response` (`response.rs:102-120`), and `is_target_chars`, which
-  also checks `%XX`.
-- ws: `head::request_line` (`head.rs:119`) and `head::status_line`
-  (`head.rs:133`), with `is_visible` as the target rule;
-  `handshake::is_target` (`handshake.rs:144`: starts with `/`, visible, no
-  `#`); and `WsUrl::read` (`url.rs:93-99`), which has its own `%XX` check.
-
-They already disagree:
-- ws accepts only exactly `HTTP/1.1`, and core reads `HTTP/1.2` to `1.9` as
-  1.1.
-- ws accepts any three-digit code (`head.rs:133` returns 0..=999, and the test
-  at `ws/head.rs:327` asserts that `HTTP/1.1 999` parses), and core requires
-  100..=599. The handshake turns out-of-range codes into `Refused { status }`,
-  which is harmless only because 101 is the only accepted value.
-- ws requires the space after the status code, and core tolerates `HTTP/1.1
-  200` with no space.
-- ws refuses targets starting with `//` and accepts any visible ASCII, while
-  core applies RFC 3986 character rules and percent checks.
-  `ServerHandshake::from_request("GET", "/a%zz", ..)` and
-  `write_request(.., "/a%zz")` are accepted, while `WsUrl::parse` and the
-  http-core server refuse them.
-
-So a WebSocket request that a `straumr-server` front accepts can be refused by
-`ServerHandshake::from_head`, or accepted with a different idea of the target.
-
-A latent fail-open seam sits here too. `head::fields()` (`ws/head.rs:37`)
-reparses each line with `parse_field_line` and silently drops lines that fail
-(`filter_map`), relying on http-core's `UpgradeHeadScan` having validated them.
-If the two validators ever diverge, a malformed second `Host` or
-`Sec-WebSocket-Key` line would be dropped rather than counted, and the duplicate
-checks in `from_request` would pass. The ws hunter wants it to be a hard error.
-
-Owner proposed: core. `UpgradeHeadScan` returns typed `RequestLine` /
-`StatusLine` and field spans (it already has `FieldSpan`). ws calls
-`parse_request_head` / `parse_response_head`, which already take caller slots
-and a `Limits`, and applies its stricter rules (GET, HTTP/1.1 only) on top of
-the parsed values, without parsing a second time. A field that fails is an
-error, never a skip. The http-core hunter also suggests a differential head
-corpus in `straumr-family-tests`, run through every parser in the family. The
-move of ws's grammar into core is in `structural.md`.
-
-## CON-037 - "Does the request declare a body?": ws reads Content-Length itself
-
-Reported by both the ws and http-core hunters.
-
-ws `from_request` (`handshake.rs:351-356`) treats the lone byte string `"0"` as
-the only Content-Length meaning no body. http-core's framing (`BodyFraming`,
-`parse_decimal`) is what the server actually used to decide where the frames
-start. So `Content-Length: 00` is length 0 to the server and `UnexpectedBody` to
-ws. That fails closed, but it is the smuggling seam the code's comment worries
-about, decided twice.
-
-Owner proposed: behind an HTTP layer, `from_request(method, target, framing,
-headers)` takes the layer's `BodyFraming` as input. Standalone, it calls the
-http-core framing function. ws never interprets Content-Length itself; with a
-parsed head the check is `head.framing() != BodyFraming::None`.
-
-## CON-038 - Share HTTP list splitting in WebSocket, proxy and CORS readers
-
-- `straumr-ws/src/grammar.rs` still splits every comma in `list`. Use
-  `straumr_http_core::grammar::list_elements` and keep the handshake's
-  token and protocol checks.
 - `straumr-proxy/src/handshake.rs` tracks quoted strings and escapes in
   `Fields::offers`. Use the response head's `header_list` for the split.
   Authentication still owns challenge boundaries and parameter parsing.
@@ -432,40 +342,6 @@ yielding `NeedRead(deadline) | NeedWrite(bytes) | Data | End |
 Failed(UploadFailure)`. `BodyError` and `UploadFailure` become one type. The
 override becomes `match (failure, reply.body)`.
 
-## CON-043 - "Was the request sent?" (retry safety)
-
-Reported by the http-client hunter.
-
-The HTTP client's internal `Error::unprocessed` flag answers whether a
-later redirect hop is known to have gone unprocessed. Callers still lack a
-per-request dispatch state that distinguishes no write, uncertain delivery
-and a sent request. In particular a peer can refuse an HTTP/2 stream after
-the client has written its head.
-
-Owner proposed: record `Dispatch::{NotSent, MaybeSent, Sent}` from admission
-and per-stream transport progress in `session.rs`. Keep peer refusal separate
-from byte progress, including the synthetic refusals for streams above
-GOAWAY's last-stream-id in `h2/conn/mod.rs`. Expose the distinction on
-`Error` without suggesting that a whole redirect chain can be retried based
-only on its last hop.
-
-## CON-044 - "Is this connection still reusable, or retired?"
-
-Reported by the http-client hunter.
-
-`cap.retired.store(true)` is written at nine sites in `session.rs` (among them
-lines 473, 525, 531, 591, 618, 641 and 1078). Reuse is also gated by
-`Entry.reusable = forward.is_none()` (line 919), by `tick` ending a forward
-session when `used == 0` (line 772), by `max_idle_per_host == 0` in
-`Session::end` (line 530) and in the client's `acquire` (line 293), and by the
-folded `pool_idle` (`client.rs:210`). "Forward-proxy connections are single
-use" is stated three times: `reusable`, `tick`, and the `retired` write on the
-first response.
-
-Owner proposed: one `ConnState { Open, Draining(reason), Closed }` on
-`Capacity`, with transitions in one function and the reason kept. That would
-also feed diagnostics, which today report only `HttpConnectionRetired`.
-
 ## CON-046 - "Is this a resumable download?"
 
 Reported by the http-client hunter.
@@ -493,13 +369,10 @@ Owner proposed: `Protocol::alpn()` and `Protocol::from_alpn()`, plus a
 TLS-layer guarantee that the result is in the offer (which straumr-tls should
 enforce itself, if it does not already).
 
-## CON-051 - Unknown `Expect` → 417, three times, configurable once
+## CON-051 - Unknown `Expect` → 417 in the blocking driver and web app
 
-Reported by the server hunter.
-
-Sites: `blocking.rs:692` (417 unless `route_unknown_expectations`);
-`web.rs:723 App::dispatch` (always 417, no opt-out); `stub.rs:471` (always 417,
-sent with `conn.respond` and without the Date header the other replies get).
+`blocking::Driver::drive` answers 417 unless `route_unknown_expectations` is
+set, including for the stub. `web::App::dispatch` always answers 417.
 
 Owner proposed: the engine. `ServerConn` emits the 417 as a policy outcome
 (`ServerEvent::Refuse(status)`), or exposes `head.expectation() -> Expectation
@@ -509,23 +382,20 @@ Owner proposed: the engine. `ServerConn` emits the 417 as a policy outcome
 
 Reported by the server hunter.
 
-Two `Config` structs repeat `clock`, `wall_time`, `limits`, `head_timeouts`,
+Two `Config` structs repeat `clocks`, `limits`, `head_timeouts`,
 `connection_timeout`, `write_timeout`, `linger_timeout` and `linger_bytes`
 (`blocking.rs:147`, `web/drive.rs:13`), with different defaults:
 - head budget 10 s versus 30 s, and idle `None` versus 60 s;
 - body limit `Limits::new()` versus `u64::MAX`;
 - keep-alive `ConnectionPolicy::Close` versus `keep_alive: true`;
-- read slice `head_read_slice` 100 ms (`NonZeroU64`) versus `read_slice` 100 ms
-  (`Duration`);
 - `Admission::max_pending` 0 in `blocking::Config` (`blocking.rs:201`) versus
   16 in `web::blocking::Server` and `runtime::Server`;
 - `TcpOptions`: none for both blocking servers, keepalive plus a 90 s user
   timeout for `runtime::Server` (`runtime.rs:297`).
 
-`adapter::transport()` (`adapter.rs:19`) copies six fields from the web config
-into a blocking config and takes `..Config::default()` for the rest. So the web
-layer's transport silently runs with the blocking defaults for
-`head_read_slice` and `admission`. `Link::plain` patches in `drain_timeout`
+`adapter::transport()` (`adapter.rs:19`) copies clocks, deadlines, the read slice
+and linger budgets from the web config into a blocking config and takes
+`..Config::default()` for the rest. `Link::plain` patches in `drain_timeout`
 and `Link::secure` patches in `handshake_timeout` (`adapter.rs:127-144`).
 
 Owner proposed: one `TransportConfig` (clocks, write and linger budgets,
@@ -573,17 +443,6 @@ Owner proposed: one `probe(read_now: impl FnMut(&mut [u8]) ->
 io::Result<Option<usize>>)` that takes the transport's try-read.
 `Endpoint::try_read` and `tls::Stream::try_read` already have that shape.
 
-## CON-059 - Use the engine's length counter in the server reply driver
-
-`straumr-server/src/web/drive.rs` still keeps a second countdown in `Sink`.
-Use a `ServerConn::response_body_length()` snapshot to check buffered and
-incoming bytes before writing. Use core's `BodyLength` for the zero-length
-producer and surplus-byte checks in `Nothing` and `expect_eof`.
-
-Keep the zero-length probe before sending the head and hold the last
-fixed-length block until the producer succeeds. Only the driver can probe
-the source for EOF or a late error.
-
 ---
 
 ## WebSocket
@@ -617,51 +476,4 @@ second parse.
 
 ---
 
-## Proxy
-
-## CON-069 - "Does this request go forward (absolute-form) or through a tunnel?"
-
-Reported by the proxy hunter.
-
-Sites:
-- `straumr-proxy/src/http.rs:48`: `forward && !request.tunnel && scheme ==
-  "http" && address.is_none() && protocol == Http1`.
-- `straumr-proxy/src/connector.rs:345`: `plan.forward && proxy.scheme ∈ {Http,
-  Https} && !provider.wants(proxy) && headers ⊆ {Proxy-Authorization}`, then
-  `headers.len() > 1` is an error. This sits inside a 50-line closure that also
-  does login admission.
-- `straumr-http/src/session.rs:471` and `:878`: refuse a forward transport for
-  a non-http URL or for h2.
-- `straumr-ws/src/dial.rs:288`: refuses a forward transport.
-
-The hunter considers the last two deliberate re-checks at chokepoints. The
-first two are one decision split across two files by accident of which data is
-in scope: the HTTP layer decides the request half, and the connector decides
-the proxy half.
-
-Owner proposed: `fn forward_plan(&Proxy, &RequestShape, Option<&dyn
-LoginProvider>) -> Option<ForwardPlan>` in a new `forward.rs`, which also takes
-the `Forward` struct and the forward branch of `open()`.
-
----
-
 ## SFTP
-
-## CON-073 - Which SFTP reply fits which request, checked twice and decoded twice
-
-Reported by the sftp hunter.
-
-`Session::queue` maps a `Request` to an `Expect` (`session.rs:165-174`), and
-`accept` checks the fit, including a full trial decode of `StatVfs` and
-`Limits` payloads (`session.rs:253-254`). Each client method then matches the
-reply shape again (`Reply::Attrs(a) => ..., other => refused(...)`) and decodes
-the payload a second time (`client.rs:149, 595`). `refused()` keeps a
-`Protocol("an unfit reply")` branch for shapes the session already ruled out
-(`client.rs:1337`).
-
-Owner proposed: typed calls, `session.request::<Stat>(path) ->
-Ticket<Attrs>`, where `Ticket<R>::take()` returns `Result<R, Status>`. The
-session decodes once into the typed answer (`StatVfs`, `Limits`,
-`OneName(Vec<u8>)`, `Data(Vec<u8>)`). `refused`'s unreachable branch, the
-`Name(mut names) if !names.is_empty()` guard (`client.rs:453`) and the second
-decodes all go away. The hunter likens this to the typestate move in `ed029df`.

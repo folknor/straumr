@@ -61,8 +61,8 @@ TLS and PKI:
 
 HTTP and above:
 - `RequestHead::host() -> Option<&str>` returns validated but unparsed text.
-  `ws/grammar.rs` re-parses it into `HostPort { Host::{Name,V4,V6}, port }` on
-  top of `is_host_value`, and ws policy parses it again (`policy.rs:111, 473`).
+  The WebSocket handshake still has to call core's `HostPort::parse`
+  to turn it into an endpoint for policy.
   The proxy builds an authority with `format!("{}:{}", host, port)`
   (`proxy/handshake.rs:498`).
 - URL host identity in `straumr-http`: `transport.rs:191-196 Target::host`
@@ -85,9 +85,9 @@ name, not `Option<&str>`. In http-core, an `Authority<'a>` (host kind and port)
 returned by `RequestHead::authority()` and accepted by
 `Request::connect(authority)`. In the HTTP client, an `OriginHost { dns_name |
 ip }` built from `Url` once, with `.tls_name()`, `.dial_host()` and
-`.authority()`. The proxy normalises the host once in `parse_host`. ws's
-numeric-host rule (refuse `127.1`) stays an origin-policy rule in ws, applied
-to core's parsed host. The loopback classifier in BUG-016 hangs off this type.
+`.authority()`. The proxy normalises the host once in `parse_host`. Keep
+the numeric-host restriction on concrete endpoints in core's `HostPort`
+when exposing parsed authorities. The loopback classifier in BUG-016 hangs off this type.
 The hostname module move is in `structural.md`.
 
 ## TYP-002 - HTTP status as a bare `u16`
@@ -99,18 +99,16 @@ Reported by the http-core and ws hunters.
 `status_allows_body(u16, Method)`, `is_redirect(u16)`,
 `has_complete_representation(u16)`, `status_class(u16) -> Option<_>`,
 `reason_phrase(u16)` and `HttpError::status() -> Option<u16>`. In ws:
-`ResponseRejected::NotSwitching(u16)`, `Refusal::status() -> u16`,
-`write_refusal(status: u16, ..)` (`policy.rs:647`, which checks 400..=599 at
-run time), `verify(status: u16, ..)` and `head::status_line -> u16`.
+`Refusal::status() -> u16`, `write_refusal(status: u16, ..)` (which checks
+400..=599 at run time), and `verify(status: u16, ..)`.
 
-Validity is checked late and in several places: when written
-(`server.rs:1190`), when parsed (`response.rs:113`), and never in the ws
-status-line reader (see CON-036). `status_class` returns `Option` only because
+HTTP core validates status when writing and parsing a head.
+`status_class` returns `Option` only because
 the input may be out of range. `straumr-http` converts the same value to
 `http::StatusCode` at `session.rs:236` and `:598` with `map_err(|_|
 Error::Protocol)`, a third range check. The class predicates are written out as
 `(100..200).contains(&status)` at `response.rs:127`, `:369`, `client.rs:1127`,
-`server.rs:1190` and `:1210`, `proxy/handshake.rs:361`, `ws/handshake.rs:1424`
+`server.rs:1190` and `:1210`, `proxy/handshake.rs:361`
 and `h2/conn/mod.rs:1775`.
 
 Shape proposed: `Status(NonZeroU16)` in core, constructed only for 100..=599,
@@ -130,8 +128,6 @@ entry in `structural.md`).
 
 Reported by the http-core, server and http-client hunters.
 
-- `ws::ServerHandshake::from_request(method: &str, ...)` compares `method !=
-  "GET"`.
 - Core `Request` stores both `method: Cow<str>` and `method_kind: Method`, two
   representations kept in step.
 - `straumr-server/src/router.rs:15` stores `method: String`, and matching
@@ -180,7 +176,7 @@ Reported by the tls-session, tls-crypto-asym and tls-pki hunters.
   Vec<u16>`, `start_sign(scheme: u16, ..)`, `SigningKey::External { schemes:
   Vec<u16> }`, `Connection::peer_signature_scheme() -> Option<u16>`, and
   `pending_signature() -> Option<(u16, Vec<u8>)>` on every engine adaptor.
-  `codec::SignatureScheme` exists, and `config.rs:1423` and `signer.rs:331`
+  `codec::SignatureScheme` exists, and `crypto/sign.rs` and `signer.rs`
   re-wrap the raw value.
 - Registry: `SignatureAlgorithm::tls_schemes() -> &'static [u16]` and `id() ->
   &'static str`, the literals `&[0x0403]` and so on in
@@ -199,8 +195,7 @@ algorithm.
 Shape proposed: the registry returns `SignatureScheme`. Ids become a closed
 `enum SigAlgId` (or one associated const per registry ZST). `modern()` lists
 variants, and `permit(&str)` stays only as the config-string entry point. A
-typed scheme plus `key.can_sign(scheme)` makes BUG-011's refusal local and
-typed.
+typed scheme would carry the negotiated value through the signer API.
 
 ## TYP-006 - Hash identity spelled three ways, so a registry entry can pair the wrong hashes
 
@@ -282,16 +277,6 @@ runs_own_verifier}` methods with the free functions deleted, and the connector's
 `Unverified` enum on sessions, so a session minted unverified carries that in
 its type. `RawKeyTrust::{Pinned(set), RefuseAll, AcceptUnverified}`. `PeerRole`
 and `ChainStatus` enums for the verifier.
-
-## TYP-011 - Two certificate alerts still use Unknown codes
-
-`AlertDescription::UNKNOWN_CA` and `CERTIFICATE_REVOKED` in `tls/error.rs`
-are constants over `Unknown(48)` and `Unknown(44)`. A decoder that starts
-returning a named variant would silently break comparisons such as
-`Platform::check` in `tls/connection.rs`. Give them real `UnknownCa` and
-`CertificateRevoked` variants and migrate the wire conversions and all
-callers together, including `straumr-tls/src/system/`, TLS tests and
-`straumr-http/src/tls.rs`.
 
 ## TYP-012 - Record size limit, ticket lifetime and early-data size as bare integers
 
@@ -393,73 +378,13 @@ accessor and no empty chain, owned by pki.
 
 ## PKI
 
-## TYP-021 - Separate key-purpose and policy OIDs from raw arc vectors
+## TYP-022 - Require a time at the remaining OCSP call boundaries
 
-`ExtendedKeyUsage` already represents absent and present EKU on
-certificates and trust anchors. Its entries and `permits` argument still
-use raw arcs, and `tls/pki/policy.rs` uses a local `Vec<u64>` alias. Give
-EKU a `KeyPurpose` and certificate policies a separate `PolicyOid` so
-callers cannot mix the domains. Consider a borrowed OID representation or
-encoded constants to avoid allocating an arc vector for comparisons.
-
-Certificate policies, policy mappings, policy constraints and inhibit-any-policy
-accessors return criticality booleans that their consumers discard. Remove
-criticality from the value APIs while retaining extension criticality
-handling in certificate validation.
-
-## TYP-022 - "No time" travels as `Option<&Time>`; `Time` can be undatable
-
-Reported by the tls-pki hunter, rated high.
-
-`now: Option<&Time>` is threaded through `Search::time`, `check_revocation`,
-`check_stapled_ocsp_for_issuer` and `OcspCheckOptions::with_time`. `None`
-silently skips validity, CRL currency, OCSP freshness and responder validity.
-Comments say `None` is "test only" or "verify_certificates = false". The public
-x509 API `OcspResponse::check_for_cert(.., now: Option<&Time>)` exposes it to
-every caller.
-
-`Time` itself carries a possibly unparsable body: `components() -> Option`,
-`to_unix()` coerces garbage to 0, and `to_unix_checked` does not.
-
-Shape proposed: `enum CheckTime { At(Time), Unchecked(Reason) }`, or require
-`&Time` on the live path and give tests their own constructor. A `Time` that
-cannot be dated should not be constructible past the parser, which removes the
-`to_unix_checked().ok_or(Malformed)` dance in `x509/ocsp.rs:726-737`.
-
-## TYP-024 - Name-constraint subtrees, GeneralName tags and attribute tuples
-
-Reported by the tls-pki hunter.
-
-`NameSubtrees.ip` is a `Vec<(Vec<u8>, Vec<u8>)>` (address, mask). The DNS,
-email and URI entries are `String`s whose leading-dot meaning is re-derived in
-`dns_in_subtree` and `host_in_subtree`, and the two re-derive it differently: a
-dNSName "example.com" covers subdomains, a host-form "example.com" does not.
-That is correct per RFC, but only the function you happen to call encodes it.
-GeneralName context tags travel as raw `u8` (`*tag == 0x81` at `verify.rs:735`;
-`0x81 | 0x82 | 0x86 | 0x87 | 0xa4` at `x509/cert.rs:488`), with
-`subject_alt_name_forms()` and `unsupported_forms()` as `u16` bitmasks. `type
-Atv<'a> = (&[u8], u8, &[u8])` (`verify.rs:1136`) is a bare tuple accessed as
-`.0 .1 .2`.
-
-Shape proposed: typed `DnsSubtree` and `HostSubtree` so the difference cannot be
-missed, a `GeneralNameForm` enum plus an `EnumSet`, and a named attribute
-struct.
-
-## TYP-025 - Distrust identities as `(u8, &[u8; 32])`
-
-Reported by the tls-pki hunter.
-
-`RootCertStore::distrust_identities` yields tag `0` for a key and `1` for a
-certificate, and session-ticket binding hashes the tag in `conn/resume/server.rs`. Shape
-proposed: `DistrustEntry::{Spki, Cert}` with a stable `tag()` owned beside it.
-
-## TYP-026 - Preserve the rejected critical extension's identity
-
-`CertProfile::check_critical_extensions` in `x509/mod.rs` drops the
-unrecognized OID when it returns `Error::Verification`. Path and store
-errors can identify an unsupported critical extension but cannot identify
-which one. Carry the OID through the local role check and refusal without
-logging peer-controlled data in diagnostics.
+Make `OcspCheckOptions::new` take `&Time` and remove `with_time`. Update
+`system/windows.rs` to carry the checked instant into `stapled_revoked`.
+Change `check_stapled_ocsp_for_issuer` to accept `&Time` directly and
+update `tls/conn/client.rs` and `client12.rs`. Both boundaries still accept
+missing time and reject it at runtime.
 
 ---
 
@@ -508,28 +433,6 @@ Shape proposed: a `KeyRejected { reason: KeyRejectReason }` (`ModulusBits {
 bits, policy }`, `Exponent`, `EvenModulus`, `NotOnCurve`, ...) carried through
 `x509::Error` unchanged.
 
-## TYP-031 - The single-variant `BoxedCurve` makes impossible states look possible
-
-Reported by the tls-crypto-asym hunter.
-
-`BoxedCurve(Repr::Named(CurveId))` (`ec/boxed_curve.rs:13-18`) has exactly one
-variant, yet:
-- `id()` returns `Option<CurveId>`;
-- every key exposes both `curve()` (`.expect("only named curves are
-  supported")`) and `named_curve() -> Option<CurveId>`
-  (`ec/boxed.rs:454-461, 564-571`);
-- `cofactor_is_one()` is always `true`, `accepts_point()` ignores its
-  arguments and returns `true`, and `x_mod_n` has a dead long-division branch;
-- callers handle the phantom `None` (for example `tls/pki/verify.rs:120-124`
-  maps it to `0` bits).
-
-The doc comments describe custom curves with cofactors, a subgroup check and a
-`from_params` that do not exist (see `docs-drift.md`).
-
-Shape proposed: delete `BoxedCurve`. Keys hold `CurveId`, and explicit-parameter
-parsing becomes `CurveId::from_ec_parameters_der`, which already returns only a
-named curve via `match_named`.
-
 ## TYP-032 - Secret versus public exponent is chosen by method name
 
 Reported by the tls-crypto-asym hunter, as lower priority.
@@ -575,22 +478,6 @@ a request line become different values, so the overlap cannot exist. An
 ...), which is also the natural home for the reasons `can_send()` folds into one
 `bool` (CON-042). A `LimitKind` enum.
 
-## TYP-045 - HTTP client body limits: four interchangeable `u64`s and two countdowns
-
-Reported by the http-client hunter.
-
-`Config.wire_limit`, `Config.body_limit`, `ClientLimits.buffered_body` and
-`Request.limit` (`client.rs:53-55`, `limits.rs:41`, `request.rs:242`) are all
-byte counts, all `u64`, applied at different layers: encoded bytes in
-`decode::bounded`, decoded bytes in `Response.left`, and the `bytes()` helper.
-Nothing stops one being passed for another. `Response::poll_read` also treats
-`expected` from resume and `left` from the limit as two overlapping countdowns
-(`client.rs:719-750`).
-
-Shape proposed: `WireBytes` / `DecodedBytes` newtypes, or one `BodyLimits {
-wire, decoded, buffered }` that `Request` overrides as a whole. One `BodyBudget`
-with a typed "short" versus "over" outcome.
-
 ## TYP-052 - `straumr_http::Target` encodes a proxy concept as `tunnel: bool`
 
 Reported by the proxy hunter.
@@ -601,18 +488,6 @@ The connector input carries `tunnel: bool` and `address`. Shape proposed: a
 ---
 
 ## Server
-
-## TYP-053 - Millisecond `NonZeroU64` next to `Duration`
-
-Reported by the server hunter.
-
-`blocking::Config::disconnect_poll_interval` and `head_read_slice`
-(`blocking.rs:164,167`) and `Admission::accept_poll_interval` (`lib.rs:107`) are
-milliseconds as `NonZeroU64`, while every sibling field is a `Duration`, and
-`web::Config::read_slice` (`web/drive.rs:27`) is the same concept as a
-`Duration`. `web::blocking::Server::serve` then has to reject a zero
-`read_slice` at run time (`web/blocking.rs:199`). Shape proposed: a
-`NonZeroDuration` (or `Slice`) newtype wherever a positive wait is required.
 
 ## TYP-054 - The parser body limit still takes a bare integer
 
@@ -652,18 +527,6 @@ ConnectionDeadline }` error, converted to `io::Error` only at the public
 a typed cause (`Timeout`, `Malformed(HttpError)`, `Transport`, `Cancelled`) on
 listener failures.
 
-## TYP-060 - Clock pairs as two function pointers, re-stamped per driver
-
-Reported by the server hunter.
-
-Every config carries `clock` and `wall_time` separately (`blocking.rs:149-151`,
-`web/drive.rs:15-17`). `ContextInfo::clock: Option<fn() -> Instant>` is
-re-stamped by every driver (`web/drive.rs:152,655`, `runtime.rs:211`). The
-blocking `Driver` also carries `clock_override: Option<&dyn Fn() -> Instant>`,
-and nothing in the crate ever passes `Some`: a dead axis. Shape proposed: one
-`Clocks` value (monotonic plus wall) owned by the connection, which retires
-`clock_override` and the per-driver re-stamping.
-
 ---
 
 ## WebSocket
@@ -677,37 +540,3 @@ for a known public scheme and `Endpoint::BehindProxy` when unknown.
 Update the WS examples and tests, `straumr-server/README.md`,
 `straumr-server/examples/async_server.rs` and `straumr-server/tests/threads.rs`
 together.
-
----
-
-## Proxy
-
-## TYP-075 - The proxy handshake state as loose bools and a mixed enum
-
-Reported by the proxy hunter.
-
-`handshake.rs` keeps `disclosed`, `accepted`, `renewed` and `secret` (bools),
-`legs` and `left` (counters), `exchange: Option<...>`, `digest:
-Option<Arc<Session>>` and `next: Vec<u8>` side by side. `State` mixes the HTTP
-states (`Head`, `Body`, `Chunked`, `Reconnect`) with the SOCKS states
-(`Method`, `Login`, `Socks5`, `Socks4`), and each SOCKS state reads fields that
-exist only for CONNECT, and the reverse. `Handshake::with` calls
-`provider.filter(|p| !is_socks && p.wants(proxy))`, reading the provider policy
-even when the scheme makes it irrelevant.
-
-Shape proposed: the `ed029df` typestate move, `enum Handshake {
-Connect(ConnectHandshake), Socks4(..), Socks5(..) }`, with login progress as
-`Login::{None, Basic { disclosed }, Digest { session, renewed }, Exchange {
-scheme, ex }}`. "Digest once a provider is active" and "Basic after a disclosed
-Digest" then become states that cannot be built, rather than bool combinations
-in `challenged()`.
-
-## TYP-076 - `Plan { full_budget, forward }` and three progress atomics
-
-Reported by the proxy hunter.
-
-In `connector.rs`, `mark_down` reads `contacted && !proxy_ready && (full_budget
-|| !Timeout)`, and error selection reads `silent || answered`. Shape proposed: a
-single monotonic `Reach { NotStarted, Dialing, ProxyReady, Answered }` (one
-`AtomicU8`) and `Budget { Full, Shared }`, which make the ladder readable and its
-order explicit.

@@ -43,38 +43,6 @@ alg_oid, alg_params, private_key, public_key: Option }` that wipes as it goes.
 Each key type supplies only the inner decoder and the "public key matches"
 check.
 
-## BUG-011 - `LocalSigner` offers too few RSA schemes and ignores the requested scheme
-
-Reported by the tls-session hunter.
-
-The question: which signature schemes can a key sign under? Sites:
-- `signer.rs:282 LocalSigner::schemes`: a hard-coded RSA list of
-  PSS-RSAE-SHA256 plus three PSS-PSS schemes. RSAE-SHA384 and RSAE-SHA512 are
-  missing, although the engine supports them.
-- `crypto/sign.rs:268 signature_scheme_for`: one scheme per non-RSA key.
-- `crypto/sign.rs:52 tls_signature_scheme_for_curve`.
-- `crypto/sign.rs:120 TLS12_RSA_SCHEME_PREFERENCE` / `tls12_rsa_scheme_for`.
-- `crypto/sign.rs:254 leaf_permits_scheme`.
-- `config.rs:801`: `validate`'s own list of acceptable ECDSA curves (P256,
-  P384, P521), a third copy of "which curves have a scheme".
-
-So a `LocalSigner` RSA key never offers `rsa_pss_rsae_sha384/512`.
-
-Separately, `LocalSigner::start_sign_with_entropy` (`signer.rs:338`) ignores
-`scheme` for non-RSA keys ("informational"). A scheme the key cannot sign is
-never refused there: it signs with the key's own scheme, and the peer then
-rejects the signature.
-
-Also, `LocalSigner::start_sign` uses `OsRng` directly and bypasses the
-configured `EntropySource`. `drive` always calls `start_sign_with_entropy`, so
-this matters only for direct callers, but it is a second answer to "where does
-randomness come from".
-
-Owner proposed: `SigningKey::schemes(version, leaf_form) -> SchemeSet` in
-`crypto/sign.rs`. `LocalSigner`, `validate` (non-empty means usable) and both
-engines use it, and `start_sign` refuses a scheme the key cannot sign, with a
-typed error.
-
 ## BUG-013 - Outgoing reserved-field policy has six owners; a proxy credential can reach the origin
 
 Reported by the http-core, http-client, ws and proxy hunters.
@@ -137,20 +105,14 @@ also gets `is_proxy_credential(name)` and `is_connect_forbidden(name)` in the
 style of `be5b631`. The proxy's CONNECT writer is filed in `structural.md` (the
 proxy should drive `ClientConn`).
 
-## BUG-016 - HTTP and proxy classify loopback hosts independently
+## BUG-016 - Share the loopback classifier between HTTP and proxy
 
-Reported by both the http-client and proxy hunters.
-
-`straumr-http` uses `socket::loopback_name` for both admission and local
-resolution, but `straumr-proxy/src/bypass.rs` repeats the localhost suffix
-and trailing-dot rules. IP canonicalisation is also separate in HTTP
-`RequestPolicy::route` and proxy host handling.
-
-Share a typed host classifier distinguishing canonical loopback IP literals
-from localhost names. HTTP direct loopback and proxy bypass accept both.
-Keep `LoginPolicy::allows` stricter for credential disclosure, accepting
-only literals for its loopback exception. See the host-identity entry in
-`types.md`.
+`straumr-http` uses `socket::loopback_name` for admission and local resolution
+and canonicalises IPs in `RequestPolicy::route`. The proxy uses its own
+`host::loopback` for bypass and login policy. Share one typed classification
+of canonical loopback IP literals and localhost names across the crates.
+HTTP and bypass accept both. The loopback exception in `LoginPolicy::allows`
+must stay limited to literals.
 
 ## BUG-023 - The server ignores `x-gzip`; three content-coding negotiations break ties differently
 
@@ -207,32 +169,33 @@ its closure. Return `refused.response().into()` on failure so a foreign
 Origin gets 403 and an unsupported version gets 426 with
 `sec-websocket-version: 13`.
 
-## BUG-033 - Two `Proxy-Authenticate` parsers disagree, so a malformed field can still offer NTLM
+## BUG-376 - Installing an identity can retain the previous signing plugin
 
-Reported by the proxy hunter.
+In `straumr-tls/src/tls/config.rs`, `ConfigBuilder::private_key` installs a
+signer and an external identity together. A subsequent `identity` or
+`try_identity` replaces the identity alone, including on a builder from
+`Config::to_builder`. When the replacement is a manually brokered
+`SigningKey::External`, `Connection::drive` can send its signing request
+to the previous plugin. With a local key the config still reports that
+a plugin is installed.
 
-Three parsers handle `Proxy-Authenticate`:
-- `handshake.rs:673` `Fields::offers`: a hand-written comma and quote splitter
-  that takes the first space-delimited word of each part. It is used for
-  Negotiate and NTLM, and through `challenge()` for the base64 token.
-- `digest.rs:43` `parse`: an RFC 9110 §11.6.1 grammar parser, used for Digest
-  (`Session::pick`) and for `offers_basic`.
-- `straumr-http/src/session.rs:592` gathers the `proxy-authenticate` values
-  itself for the forward path and hands raw bytes to `Exchange::response`.
+Clear the previous signer when installing an identity without a plugin.
+Test both replacement paths and a builder cloned from an existing config.
+Decide whether the other per-identity state cleared by `replace_identity`
+should also be cleared on these paths.
 
-The first two disagree:
-- `offers` treats each comma part after a parameter as a candidate scheme,
-  where `digest::parse` knows that `nonce=x` is a parameter.
-- `offers` splits only on a space after the scheme. Tabs and other OWS fall to
-  `digest::parse`'s rules instead.
-- `offers` performs no token68 validation, so any non-empty rest is fed to
-  base64.
+## BUG-382 - A TLS write can report failure after accepting the plaintext
 
-So a field that `digest::parse` rejects as malformed, and that therefore
-"offers nothing", can still make `offers("NTLM")` succeed.
+In `straumr-tls/src/stream.rs`, the blocking writer calls `conn.send` and
+then propagates a failure from `flush` on that same write. In
+`stream/asynchronous.rs`, `poll_send` similarly propagates an immediately
+ready error from `drain_wire` after accepting the input. If the underlying
+writer accepts the full record and then fails flushing it, the peer may
+have the entire message while the caller sees an error on the first byte.
+A caller relying on write counts to decide whether to retry can send twice.
 
-Owner proposed: one `Challenges` type, parsed once per 407, with
-`digest::parse` promoted to `auth::challenge`. The handshake, the forward path
-and Digest all query it. The RFC 9110 challenge grammar is general HTTP, so
-`straumr-http-core` next to `fields.rs` is the better home: the HTTP client
-will need it for `WWW-Authenticate`.
+Test with a writer that accepts the record and fails its flush, in both
+blocking and async streams. Account for accepted bytes and preserve the
+terminal failure for subsequent operations, including explicit flush.
+The HTTP pump conservatively reports uncertain dispatch on a failed write
+that offered request bytes.
