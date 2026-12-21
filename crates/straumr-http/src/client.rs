@@ -519,16 +519,18 @@ impl Client {
             let expected =
                 resume::check(pin.as_ref(), &headers, head.status.as_u16(), &head.headers)?;
             let status = head.status.as_u16();
-            if !matches!(redirects, Redirect::Manual)
-                && head.status.is_redirection()
-                && head.headers.get_all(LOCATION).iter().nth(1).is_some()
+            let target = if !matches!(redirects, Redirect::Manual)
+                && straumr_http_core::status::is_redirect(status)
             {
-                return Err(Error::Redirect);
-            }
-            let target = match redirects {
-                Redirect::Manual => None,
-                _ if straumr_http_core::status::is_redirect(status) => head.headers.get(LOCATION),
-                _ => None,
+                let locations = head.headers.get_all(LOCATION);
+                let mut locations = locations.iter();
+                let target = locations.next();
+                if locations.next().is_some() {
+                    return Err(Error::Redirect);
+                }
+                target
+            } else {
+                None
             };
             if let Some(location) = target {
                 let new = url

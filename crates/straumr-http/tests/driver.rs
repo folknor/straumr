@@ -586,6 +586,37 @@ fn driver_auth_and_form() {
 }
 
 #[test]
+fn driver_duplicate_locations_are_refused_only_for_followed_statuses() {
+    for (status, policy, refused) in [
+        (300, Redirect::Follow(1), false),
+        (304, Redirect::SameOrigin(1), false),
+        (302, Redirect::Follow(1), true),
+        (302, Redirect::Manual, false),
+    ] {
+        let (url, peer) = server(move |mut stream| {
+            head(&mut stream);
+            write!(
+                stream,
+                "HTTP/1.1 {status} Status\r\nLocation: /first\r\nLocation: /second\r\n\r\n"
+            )
+            .unwrap();
+        });
+        let client = BlockingClient::new(Config {
+            redirects: policy,
+            total_timeout: Duration::from_secs(1),
+            ..setup()
+        });
+        let result = client.send(Request::get(&url).unwrap());
+        peer.join().unwrap();
+        if refused {
+            assert_eq!(result.err(), Some(Error::Redirect));
+        } else {
+            assert_eq!(result.unwrap().status, status);
+        }
+    }
+}
+
+#[test]
 fn driver_redirect_errors_are_not_first_hop_refusals() {
     let (url, t) = server(|mut s| {
         assert!(head(&mut s).starts_with("post "));
