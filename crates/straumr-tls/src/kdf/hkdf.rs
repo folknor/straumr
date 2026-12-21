@@ -21,11 +21,38 @@ impl core::fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
+/// An HKDF pseudorandom key for digest `D`.
+pub struct Prk<D: Digest>(D::Output);
+
+impl<D: Digest> Prk<D> {
+    /// Imports an existing pseudorandom secret, such as a TLS 1.3 derived
+    /// secret. The caller is responsible for the secret's provenance.
+    ///
+    /// # Panics
+    /// Panics if `secret` is not exactly one digest output long.
+    pub fn from_secret(secret: &[u8]) -> Self {
+        let mut bytes = D::zeroed_output();
+        bytes.as_mut().copy_from_slice(secret);
+        Self(bytes)
+    }
+
+    /// Borrows the pseudorandom key bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_ref()
+    }
+}
+
+impl<D: Digest> Drop for Prk<D> {
+    fn drop(&mut self) {
+        crate::zeroize::Zeroize::zeroize(self.0.as_mut());
+    }
+}
+
 /// HKDF-Extract: derives a pseudorandom key from input keying material `ikm`
 /// and an optional `salt`. HMAC's key padding makes an empty salt equivalent
 /// to the `HashLen` zero bytes specified by RFC 5869.
-pub fn hkdf_extract<D: Digest>(salt: &[u8], ikm: &[u8]) -> D::Output {
-    Hmac::<D>::mac(salt, ikm)
+pub fn hkdf_extract<D: Digest>(salt: &[u8], ikm: &[u8]) -> Prk<D> {
+    Prk(Hmac::<D>::mac(salt, ikm))
 }
 
 /// HKDF-Expand: expands a pseudorandom key `prk` into output keying material of
@@ -35,7 +62,7 @@ pub fn hkdf_extract<D: Digest>(salt: &[u8], ikm: &[u8]) -> D::Output {
 /// Panics if `out.len() > 255 * HashLen` (the RFC 5869 maximum). Callers that
 /// derive the output length from untrusted input should use the fallible
 /// [`try_hkdf_expand`] instead.
-pub fn hkdf_expand<D: Digest>(prk: &D::Output, info: &[u8], out: &mut [u8]) {
+pub fn hkdf_expand<D: Digest>(prk: &Prk<D>, info: &[u8], out: &mut [u8]) {
     try_hkdf_expand::<D>(prk, info, out).expect("HKDF output too long (> 255 * HashLen)");
 }
 
@@ -43,11 +70,7 @@ pub fn hkdf_expand<D: Digest>(prk: &D::Output, info: &[u8], out: &mut [u8]) {
 /// [`Error::OutputTooLong`] instead of panicking when
 /// `out.len() > 255 * HashLen` (the RFC 5869 maximum). Behaviour is otherwise
 /// byte-for-byte identical for valid lengths.
-pub fn try_hkdf_expand<D: Digest>(
-    prk: &D::Output,
-    info: &[u8],
-    out: &mut [u8],
-) -> Result<(), Error> {
+pub fn try_hkdf_expand<D: Digest>(prk: &Prk<D>, info: &[u8], out: &mut [u8]) -> Result<(), Error> {
     if out.len() > 255 * D::OUTPUT_LEN {
         return Err(Error::OutputTooLong);
     }
@@ -55,7 +78,7 @@ pub fn try_hkdf_expand<D: Digest>(
     // Key the HMAC with `prk` once; each T(i) block clones this keyed state
     // rather than re-deriving the ipad/opad key schedule. `prf` holds
     // key-derived state and is wiped on drop.
-    let prf = Hmac::<D>::new(prk.as_ref());
+    let prf = Hmac::<D>::new(prk.as_bytes());
 
     let mut prev = D::zeroed_output();
     let mut has_prev = false;
@@ -97,8 +120,8 @@ mod tests {
 
         let prk = hkdf_extract::<Sha256>(&salt, &ikm);
         assert_eq!(
-            prk,
-            from_hex::<32>("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5")
+            prk.as_bytes(),
+            &from_hex::<32>("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5")
         );
 
         let mut okm = [0u8; 42];

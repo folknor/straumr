@@ -25,7 +25,7 @@
 //! a single type holds either a 32- or 48-byte secret.
 
 use crate::hash::{Digest, Hmac, Sha256, Sha384};
-use crate::kdf::{hkdf_expand, hkdf_extract};
+use crate::kdf::{Prk, hkdf_expand, hkdf_extract};
 use crate::tls::Error;
 use alloc::vec::Vec;
 
@@ -133,21 +133,7 @@ fn expand_label<D: Digest>(secret: &[u8], label: &[u8], context: &[u8], out: &mu
     info.push(u8::try_from(context.len()).expect("TLS label context fits in one byte"));
     info.extend_from_slice(context);
 
-    // The schedule's secrets are always exactly one hash output long
-    // (`Derive-Secret`/`extract` produce a `Secret` of `D::OUTPUT_LEN`), so
-    // this PRK copy is exact. Guard the copy defensively: a `copy_from_slice`
-    // panics on any length mismatch, and a future caller passing a shorter or
-    // longer `secret` should hit a loud debug assertion rather than a release
-    // panic. PRECONDITION: `secret.len() == D::OUTPUT_LEN`.
-    debug_assert_eq!(
-        secret.len(),
-        D::OUTPUT_LEN,
-        "HKDF-Expand-Label PRK must be exactly one hash output long"
-    );
-    let mut prk = D::zeroed_output();
-    let prk_buf = prk.as_mut();
-    let n = core::cmp::min(secret.len(), prk_buf.len());
-    prk_buf[..n].copy_from_slice(&secret[..n]);
+    let prk = Prk::<D>::from_secret(secret);
     hkdf_expand::<D>(&prk, &info, out);
 }
 
@@ -183,8 +169,8 @@ pub(crate) fn derive_secret(
 /// `HKDF-Extract(salt, ikm)` dispatched on the negotiated hash.
 pub(crate) fn extract(alg: HashAlg, salt: &[u8], ikm: &[u8]) -> Secret {
     match alg {
-        HashAlg::Sha256 => Secret::new(hkdf_extract::<Sha256>(salt, ikm).as_ref()),
-        HashAlg::Sha384 => Secret::new(hkdf_extract::<Sha384>(salt, ikm).as_ref()),
+        HashAlg::Sha256 => Secret::new(hkdf_extract::<Sha256>(salt, ikm).as_bytes()),
+        HashAlg::Sha384 => Secret::new(hkdf_extract::<Sha384>(salt, ikm).as_bytes()),
     }
 }
 
