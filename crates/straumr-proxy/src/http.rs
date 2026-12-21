@@ -6,7 +6,8 @@ use crate::{
 };
 use std::sync::Arc;
 use straumr_http::{
-    Connect, Connector, Error as HttpError, ErrorKind, ForwardProxy, Protocol, Transport,
+    Connect, ConnectStage, Connector, Error as HttpError, ErrorKind, ForwardProxy, Protocol,
+    Transport,
 };
 
 /// CONNECT by default. Opt into absolute form with [Self::forward_http].
@@ -170,7 +171,13 @@ impl Connector for HttpConnector {
 fn http_error(error: Error) -> HttpError {
     let kind = match &error {
         Error::Entropy(_) => ErrorKind::RandomUnavailable,
-        Error::Timeout => ErrorKind::ConnectTimeout,
+        Error::Timeout => {
+            return HttpError::with_connect_source(
+                ErrorKind::ConnectTimeout,
+                ConnectStage::Connector,
+                error,
+            );
+        }
         Error::Invalid(_)
         | Error::InvalidEnvironment(_)
         | Error::InvalidSystemSettings(_)

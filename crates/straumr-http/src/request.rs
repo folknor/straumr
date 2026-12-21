@@ -81,6 +81,7 @@ pub enum Error {
         source: std::sync::Arc<dyn std::error::Error + Send + Sync>,
         origin: Option<String>,
         stream: Option<u32>,
+        connect_stage: Option<ConnectStage>,
     },
 }
 impl PartialEq for Error {
@@ -99,6 +100,30 @@ impl Error {
             source: std::sync::Arc::new(source),
             origin: None,
             stream: None,
+            connect_stage: None,
+        }
+    }
+
+    /// Attaches a cause and the phase in which connection establishment failed.
+    pub fn with_connect_source(
+        kind: ErrorKind,
+        stage: ConnectStage,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::WithSource {
+            kind,
+            source: std::sync::Arc::new(source),
+            origin: None,
+            stream: None,
+            connect_stage: Some(stage),
+        }
+    }
+
+    /// The connection phase, when the producer recorded one.
+    pub fn connect_stage(&self) -> Option<ConnectStage> {
+        match self {
+            Self::WithSource { connect_stage, .. } => *connect_stage,
+            _ => None,
         }
     }
 

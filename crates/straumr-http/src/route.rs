@@ -13,7 +13,7 @@ pub enum ConnectRoute {
     Custom(Arc<dyn Connector>),
 }
 
-/// The phase in which a connection attempt timed out.
+/// The phase in which a connection attempt failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectStage {
     /// Resolving the origin address.
@@ -91,10 +91,10 @@ impl ConnectRoute {
             Self::Custom(connector) => {
                 until(driver, deadline, clock, ConnectStage::Connector, async {
                     connector.connect(target).await.map_err(|error| {
-                        if error.kind() == ErrorKind::ConnectTimeout
-                            && std::error::Error::source(&error).is_none()
-                        {
-                            RouteError::Timeout(ConnectStage::Connector)
+                        if error.kind() == ErrorKind::ConnectTimeout {
+                            RouteError::Timeout(
+                                error.connect_stage().unwrap_or(ConnectStage::Connector),
+                            )
                         } else {
                             RouteError::Connector(error)
                         }
@@ -103,6 +103,9 @@ impl ConnectRoute {
                 .await
             }
             Self::Direct(policy) => {
+                target
+                    .validate_origin_scheme()
+                    .map_err(RouteError::Connect)?;
                 let addresses = if let Some(address) = target.address {
                     vec![address]
                 } else {
@@ -144,4 +147,70 @@ async fn until<T>(
         work,
     )
     .await
+}
+
+#[cfg(all(test, feature = "blocking"))]
+mod tests {
+    use super::*;
+
+    struct FailingConnector(Error);
+
+    impl Connector for FailingConnector {
+        fn connect(&self, _: Target) -> Connect {
+            let error = self.0.clone();
+            Box::pin(async move { Err(error) })
+        }
+    }
+
+    fn target(url: &str) -> Target {
+        Target {
+            url: Url::parse(url).unwrap(),
+            address: Some("127.0.0.1:1".parse().unwrap()),
+            protocol: Protocol::Http1,
+            keepalive: None,
+            driver: Driver::Blocking,
+            deadline: Instant::now() + Duration::from_secs(1),
+            tunnel: false,
+        }
+    }
+
+    #[test]
+    fn connector_timeout_uses_kind_and_stage_even_with_a_source() {
+        let source = || io::Error::from(io::ErrorKind::TimedOut);
+        for (error, stage) in [
+            (
+                Error::with_source(ErrorKind::ConnectTimeout, source()),
+                ConnectStage::Connector,
+            ),
+            (
+                Error::with_connect_source(ErrorKind::ConnectTimeout, ConnectStage::Tls, source()),
+                ConnectStage::Tls,
+            ),
+        ] {
+            let route = ConnectRoute::Custom(Arc::new(FailingConnector(error)));
+            assert!(matches!(
+                route.connect_blocking(target("https://example.test"), &SystemClock),
+                Err(RouteError::Timeout(actual)) if actual == stage
+            ));
+        }
+        let error = Error::with_source(ErrorKind::Connect, source());
+        let route = ConnectRoute::Custom(Arc::new(FailingConnector(error)));
+        assert!(matches!(
+            route.connect_blocking(target("https://example.test"), &SystemClock),
+            Err(RouteError::Connector(error)) if error.kind() == ErrorKind::Connect
+        ));
+    }
+
+    #[test]
+    fn unsupported_direct_scheme_is_invalid_before_dial() {
+        let target = target("ftp://example.test");
+        assert!(matches!(
+            future::block_on(Direct::default().connect(target.clone())),
+            Err(error) if error.kind() == ErrorKind::Invalid
+        ));
+        assert!(matches!(
+            ConnectRoute::Direct(TlsPolicy::default()).connect_blocking(target, &SystemClock),
+            Err(RouteError::Connect(error)) if error.kind() == io::ErrorKind::InvalidInput
+        ));
+    }
 }

@@ -118,11 +118,14 @@ impl Connector for Direct {
     ) -> Connect {
         let tls = self.0.clone();
         Box::pin(async move {
+            target
+                .validate_origin_scheme()
+                .map_err(|e| Error::with_source(ErrorKind::Invalid, e))?;
             let io = target.dial(resolver.as_deref()).await?;
             target
                 .origin(io, &tls)
                 .await
-                .map_err(|e| Error::with_source(ErrorKind::OriginTls, e))
+                .map_err(|e| Error::with_connect_source(ErrorKind::OriginTls, ConnectStage::Tls, e))
         })
     }
 }
@@ -155,6 +158,9 @@ impl Connector for Unix {
     fn connect(&self, target: Target) -> Connect {
         let (path, tls) = (self.path.clone(), self.tls.clone());
         Box::pin(async move {
+            target
+                .validate_origin_scheme()
+                .map_err(|e| Error::with_source(ErrorKind::Invalid, e))?;
             let io: Box<dyn Duplex> = match target.driver {
                 #[cfg(feature = "blocking")]
                 Driver::Blocking => Box::new(
@@ -174,7 +180,7 @@ impl Connector for Unix {
             target
                 .origin(io, &tls)
                 .await
-                .map_err(|e| Error::with_source(ErrorKind::OriginTls, e))
+                .map_err(|e| Error::with_connect_source(ErrorKind::OriginTls, ConnectStage::Tls, e))
         })
     }
 }
@@ -215,25 +221,31 @@ impl Target {
             Some(addr) => vec![addr],
             None => {
                 self.url.port_or_known_default().ok_or(Error::Invalid)?;
-                self.resolve(resolver)
-                    .await
-                    .map_err(|e| Error::with_source(ErrorKind::Connect, e))?
+                self.resolve(resolver).await.map_err(|e| {
+                    Error::with_connect_source(ErrorKind::Connect, ConnectStage::Resolve, e)
+                })?
             }
         };
         socket::dial(list, self.driver, self.keepalive)
             .await
-            .map_err(|e| Error::with_source(ErrorKind::Connect, e))
+            .map_err(|e| Error::with_connect_source(ErrorKind::Connect, ConnectStage::Tcp, e))
     }
+    pub(crate) fn validate_origin_scheme(&self) -> io::Result<()> {
+        match self.url.scheme() {
+            "http" | "https" => Ok(()),
+            _ => Err(io::ErrorKind::InvalidInput.into()),
+        }
+    }
+
     /// Apply the same origin authentication and ALPN to direct and tunneled IO.
     pub async fn origin(
         &self,
         io: impl Duplex + 'static,
         policy: &TlsPolicy,
     ) -> io::Result<Transport> {
-        match self.url.scheme() {
-            "http" => return Ok(Transport::origin(io, self.protocol)),
-            "https" => {}
-            _ => return Err(io::ErrorKind::InvalidInput.into()),
+        self.validate_origin_scheme()?;
+        if self.url.scheme() == "http" {
+            return Ok(Transport::origin(io, self.protocol));
         }
         let offer: &[&[u8]] = match self.protocol {
             Protocol::Http1 => &[straumr_tls::ALPN_HTTP_11],
