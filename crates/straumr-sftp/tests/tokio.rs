@@ -3,7 +3,7 @@
 
 mod common;
 
-use straumr_sftp::wire::status as code;
+use straumr_sftp::wire::StatusCode;
 
 use std::fs;
 use std::future::Future;
@@ -315,14 +315,14 @@ fn a_rename_outlives_the_future_that_asked_for_it() {
                 async move {
                     match r.kind {
                         OPEN => Some(handle(r.id, b"h")),
-                        FSTAT => Some(status(r.id, code::OP_UNSUPPORTED)),
+                        FSTAT => Some(status(r.id, StatusCode::OpUnsupported.as_raw())),
                         STAT => Some(attrs(r.id, 1, 1)),
                         EXTENDED => {
                             asked.notify_one();
                             gate.notified().await;
                             reply.map(|code| status(r.id, code))
                         }
-                        _ => Some(status(r.id, code::OK)),
+                        _ => Some(status(r.id, StatusCode::Ok.as_raw())),
                     }
                 }
             })
@@ -360,7 +360,7 @@ fn a_file_whose_close_is_dropped_is_closed_by_the_next_operation() {
                     Some(match r.kind {
                         OPEN => handle(r.id, b"h"),
                         STAT => attrs(r.id, 1, 1),
-                        _ => status(r.id, code::OK),
+                        _ => status(r.id, StatusCode::Ok.as_raw()),
                     })
                 }
             })
@@ -408,7 +408,7 @@ fn chunks_are_sent_while_the_source_waits() {
             async move {
                 Some(match r.kind {
                     OPEN => handle(r.id, b"h"),
-                    FSTAT => status(r.id, code::OP_UNSUPPORTED),
+                    FSTAT => status(r.id, StatusCode::OpUnsupported.as_raw()),
                     // Far more than the pipe holds: the server takes the next
                     // chunk only once this has been read.
                     _ => {

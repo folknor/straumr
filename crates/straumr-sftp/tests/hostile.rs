@@ -2,7 +2,7 @@
 
 mod common;
 
-use straumr_sftp::wire::status as code;
+use straumr_sftp::wire::StatusCode;
 
 use std::io::{self, Read, Write};
 use std::sync::mpsc;
@@ -50,7 +50,7 @@ fn file(content: Vec<u8>, chunk: usize) -> impl FnMut(&Seen) -> Option<Vec<u8>> 
     move |r| {
         Some(match r.kind {
             OPEN => handle(r.id, b"h"),
-            CLOSE => status(r.id, code::OK),
+            CLOSE => status(r.id, StatusCode::Ok.as_raw()),
             FSTAT => attrs(r.id, content.len() as u64, 1),
             READ => {
                 let (offset, len) = r.range();
@@ -58,7 +58,7 @@ fn file(content: Vec<u8>, chunk: usize) -> impl FnMut(&Seen) -> Option<Vec<u8>> 
                     .get(usize::try_from(offset).unwrap_or(usize::MAX)..)
                     .unwrap_or_default();
                 match rest.len().min(len as usize).min(chunk) {
-                    0 => status(r.id, code::EOF),
+                    0 => status(r.id, StatusCode::Eof.as_raw()),
                     n => data(r.id, &rest[..n]),
                 }
             }
@@ -77,7 +77,7 @@ fn a_protocol_error_during_startup_is_reported_as_such() {
             fields().u32(2).message(straumr_sftp::wire::kind::VERSION),
             "version 2",
         ),
-        (status(0, code::OK), "unknown request"),
+        (status(0, StatusCode::Ok.as_raw()), "unknown request"),
     ] {
         let error = scripted(quick(), move |_, write| write.write_all(&reply)).unwrap_err();
         assert!(
@@ -107,7 +107,9 @@ fn a_server_that_says_nothing_hits_the_connect_timeout() {
 
 #[test]
 fn a_reply_to_an_unknown_request_ends_the_session() {
-    let mut sftp = answering(quick(), &[], |r| Some(status(r.id + 1, code::OK)));
+    let mut sftp = answering(quick(), &[], |r| {
+        Some(status(r.id + 1, StatusCode::Ok.as_raw()))
+    });
     assert!(matches!(sftp.stat("/a"), Err(Error::Protocol(_))));
     assert!(!sftp.is_usable());
     assert!(matches!(sftp.stat("/a"), Err(Error::Disconnected)));
@@ -136,9 +138,9 @@ fn the_deadline_holds_against_a_busy_server() {
     let mut sftp = answering(quick(), &[], |r| {
         Some(match r.kind {
             OPEN => handle(r.id, b"h"),
-            FSTAT => status(r.id, code::OP_UNSUPPORTED),
+            FSTAT => status(r.id, StatusCode::OpUnsupported.as_raw()),
             READ => data(r.id, b"x"),
-            _ => status(r.id, code::OK),
+            _ => status(r.id, StatusCode::Ok.as_raw()),
         })
     });
     let started = Instant::now();
@@ -185,7 +187,7 @@ fn both_sides_writing_at_once_do_not_deadlock() {
     let mut sftp = answering(quick(), &[], move |r| {
         Some(match r.kind {
             OPEN => handle(r.id, b"h"),
-            FSTAT => status(r.id, code::OP_UNSUPPORTED),
+            FSTAT => status(r.id, StatusCode::OpUnsupported.as_raw()),
             _ => padded(r.id),
         })
     });
@@ -207,7 +209,7 @@ fn an_endless_listing_is_cut_off() {
             Some(match r.kind {
                 OPENDIR => handle(r.id, b"d"),
                 READDIR => names(r.id, entries),
-                _ => status(r.id, code::OK),
+                _ => status(r.id, StatusCode::Ok.as_raw()),
             })
         });
         let error = sftp.read_dir("/").unwrap_err();
@@ -222,8 +224,8 @@ fn listing_of(name: &'static [u8]) -> straumr_sftp::Result<Vec<straumr_sftp::Dir
         Some(match r.kind {
             OPENDIR => handle(r.id, b"d"),
             READDIR if !std::mem::replace(&mut sent, true) => names(r.id, &[b".", name, b".."]),
-            READDIR => status(r.id, code::EOF),
-            _ => status(r.id, code::OK),
+            READDIR => status(r.id, StatusCode::Eof.as_raw()),
+            _ => status(r.id, StatusCode::Ok.as_raw()),
         })
     });
     sftp.read_dir("/in")
@@ -274,11 +276,14 @@ fn an_error_in_the_middle_of_a_listing_is_not_its_end() {
         Some(match r.kind {
             OPENDIR => handle(r.id, b"d"),
             READDIR if std::mem::take(&mut first) => names(r.id, &[b"a"]),
-            READDIR => status(r.id, code::FAILURE),
-            _ => status(r.id, code::OK),
+            READDIR => status(r.id, StatusCode::Failure.as_raw()),
+            _ => status(r.id, StatusCode::Ok.as_raw()),
         })
     });
-    assert_eq!(sftp.read_dir("/").unwrap_err().status(), Some(4));
+    assert_eq!(
+        sftp.read_dir("/").unwrap_err().status(),
+        Some(StatusCode::Failure)
+    );
 }
 
 #[test]
@@ -479,7 +484,7 @@ fn an_upload_checkpoint_stops_at_the_first_failed_write() {
             }
             CLOSE => {
                 sender.send(r.field().0.to_vec()).unwrap();
-                status(r.id, code::OK)
+                status(r.id, StatusCode::Ok.as_raw())
             }
             kind => panic!("request {kind}"),
         })
@@ -494,7 +499,7 @@ fn an_upload_checkpoint_stops_at_the_first_failed_write() {
             &mut checkpoint,
         )
         .unwrap_err();
-    assert_eq!(error.status(), Some(4));
+    assert_eq!(error.status(), Some(StatusCode::Failure));
     assert_eq!(checkpoint.offset, 3 * 32 * 1024);
     assert_eq!(handles.recv().unwrap(), b"h", "the file was closed");
     assert!(sftp.is_usable());
@@ -506,7 +511,7 @@ fn an_upload_resumes_only_onto_a_long_enough_file() {
         Some(match r.kind {
             OPEN => handle(r.id, b"h"),
             FSTAT => attrs(r.id, 10, 1),
-            CLOSE => status(r.id, code::OK),
+            CLOSE => status(r.id, StatusCode::Ok.as_raw()),
             kind => panic!("request {kind}"),
         })
     });
@@ -536,7 +541,7 @@ fn a_failed_close_or_wrong_size_fails_the_upload() {
                     assert_eq!(closes, 1);
                     status(r.id, close)
                 }
-                _ => status(r.id, code::OK),
+                _ => status(r.id, StatusCode::Ok.as_raw()),
             })
         });
         let mut checkpoint = UploadCheckpoint::default();
@@ -547,7 +552,7 @@ fn a_failed_close_or_wrong_size_fails_the_upload() {
                 expected: 5,
                 actual: 4,
             } => assert_eq!(size, 4),
-            error => assert_eq!((error.status(), size), (Some(4), 5)),
+            error => assert_eq!((error.status(), size), (Some(StatusCode::Failure), 5)),
         }
         assert_eq!(checkpoint == UploadCheckpoint::default(), size == 4);
         sftp.remove_file("/a").unwrap();
@@ -565,7 +570,7 @@ fn atomic(
         kinds.lock().unwrap().push(r.kind);
         Some(match fault(r)? {
             0 if r.kind == OPEN => handle(r.id, b"h"),
-            0 if r.kind == FSTAT => status(r.id, code::OP_UNSUPPORTED),
+            0 if r.kind == FSTAT => status(r.id, StatusCode::OpUnsupported.as_raw()),
             code => status(r.id, code),
         })
     });
@@ -585,7 +590,7 @@ fn a_failed_atomic_upload_removes_only_its_own_file() {
         let error = sftp
             .upload_atomic("/d/a", &b"x"[..], &UploadOptions::default())
             .unwrap_err();
-        assert_eq!(error.status(), Some(4), "{bad}");
+        assert_eq!(error.status(), Some(StatusCode::Failure), "{bad}");
         let log = log.lock().unwrap();
         let after = log.iter().position(|&kind| kind == bad).unwrap() + 1;
         assert_eq!(&log[after..], rest, "{bad}");
@@ -673,7 +678,7 @@ fn only_a_missing_fstat_is_forgiven() {
             Some(match r.kind {
                 OPEN => handle(r.id, b"h"),
                 FSTAT => status(r.id, code),
-                _ => status(r.id, code::OK),
+                _ => status(r.id, StatusCode::Ok.as_raw()),
             })
         });
         assert_eq!(sftp.upload("/a", &b"x"[..]).is_ok(), fine, "{code}");
@@ -689,14 +694,16 @@ fn an_exclusive_upload_continues_in_the_file_it_made() {
             OPEN => {
                 let exclusive = r.field().1[3] & 0x20 != 0;
                 if exclusive && std::mem::replace(&mut exists, true) {
-                    status(r.id, code::FAILURE)
+                    status(r.id, StatusCode::Failure.as_raw())
                 } else {
                     handle(r.id, b"h")
                 }
             }
             FSTAT => attrs(r.id, 0, 1),
-            WRITE if !std::mem::replace(&mut failed, true) => status(r.id, code::FAILURE),
-            _ => status(r.id, code::OK),
+            WRITE if !std::mem::replace(&mut failed, true) => {
+                status(r.id, StatusCode::Failure.as_raw())
+            }
+            _ => status(r.id, StatusCode::Ok.as_raw()),
         })
     });
     let options = UploadOptions {
@@ -719,7 +726,7 @@ fn an_exclusive_upload_continues_in_the_file_it_made() {
     let error = sftp
         .upload_with("/a", data, &options, &mut fresh)
         .unwrap_err();
-    assert_eq!(error.status(), Some(4));
+    assert_eq!(error.status(), Some(StatusCode::Failure));
     assert!(!fresh.created);
 }
 
@@ -738,7 +745,7 @@ fn attributes_without_content_count_against_a_listing() {
                 body.0.extend(&attrs.0);
                 body.message(straumr_sftp::wire::kind::NAME)
             }
-            _ => status(r.id, code::OK),
+            _ => status(r.id, StatusCode::Ok.as_raw()),
         })
     });
     assert!(matches!(sftp.read_dir("/"), Err(Error::LimitExceeded(_))));
@@ -778,12 +785,12 @@ fn chunks_are_sent_while_the_source_blocks() {
     let mut sftp = answering(quick(), &[], move |r| {
         Some(match r.kind {
             OPEN => handle(r.id, b"h"),
-            FSTAT => status(r.id, code::OP_UNSUPPORTED),
+            FSTAT => status(r.id, StatusCode::OpUnsupported.as_raw()),
             WRITE => {
                 sender.send(()).unwrap();
-                status(r.id, code::OK)
+                status(r.id, StatusCode::Ok.as_raw())
             }
-            _ => status(r.id, code::OK),
+            _ => status(r.id, StatusCode::Ok.as_raw()),
         })
     });
     let sent = sftp.upload("/a", InStep(arrived, 20)).unwrap();
@@ -803,7 +810,7 @@ fn an_empty_file_that_grows_does_not_empty_the_local_one() {
                 size += 1;
                 attrs(r.id, size - 1, 1)
             }
-            _ => status(r.id, code::OK),
+            _ => status(r.id, StatusCode::Ok.as_raw()),
         })
     });
     let options = DownloadOptions::default();
@@ -834,28 +841,41 @@ fn a_lost_connection_is_noticed_before_the_source_is_read_again() {
 
 #[test]
 fn mkdir_all_checks_directory_type_when_stat_omits_it() {
-    use straumr_sftp::wire::status::{FAILURE, NO_SUCH_FILE, OK};
-
     let mut sftp = answering(quick(), &[], |r| {
         Some(match r.kind {
             STAT => fields().u32(r.id).u32(0).message(kind::ATTRS),
-            OPENDIR => status(r.id, FAILURE),
+            OPENDIR => status(r.id, StatusCode::Failure.as_raw()),
             _ => panic!("unexpected request {}", r.kind),
         })
     });
     assert_eq!(
         sftp.create_dir_all("/file").unwrap_err().status(),
-        Some(FAILURE)
+        Some(StatusCode::Failure)
     );
 
     let mut sftp = answering(quick(), &[], |r| {
         Some(match r.kind {
             STAT => fields().u32(r.id).u32(0).message(kind::ATTRS),
             OPENDIR if r.field().0 == b"/parent" => handle(r.id, b"d"),
-            OPENDIR => status(r.id, NO_SUCH_FILE),
-            CLOSE | MKDIR => status(r.id, OK),
+            OPENDIR => status(r.id, StatusCode::NoSuchFile.as_raw()),
+            CLOSE | MKDIR => status(r.id, StatusCode::Ok.as_raw()),
             _ => panic!("unexpected request {}", r.kind),
         })
     });
     sftp.create_dir_all("/parent/child").unwrap();
+}
+
+#[test]
+fn mkdir_all_reports_a_known_non_directory() {
+    let mut sftp = answering(quick(), &[], |r| {
+        assert_eq!(r.kind, STAT);
+        Some(fields().u32(r.id).u32(4).u32(0o100644).message(kind::ATTRS))
+    });
+    let error = sftp.create_dir_all("/file").unwrap_err();
+    assert!(matches!(&error, Error::NotADirectory { path } if path == "/file"));
+    assert_eq!(error.status(), None);
+    assert_eq!(
+        std::io::Error::from(error).kind(),
+        std::io::ErrorKind::NotADirectory
+    );
 }

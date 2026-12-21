@@ -22,7 +22,9 @@ use crate::types::{
     DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Leftover, Length,
     Publication, RemoteFile, RemoteName, SessionOptions, UploadCheckpoint, UploadOptions,
 };
-use crate::wire::{Attrs, Limits, MAX_PACKET, Reply, Request, StatVfs, check_path, open, status};
+use crate::wire::{
+    Attrs, Limits, MAX_PACKET, Reply, Request, StatVfs, StatusCode, check_path, open,
+};
 
 const DEADLINE: &str = "the deadline for the session has passed";
 
@@ -381,7 +383,7 @@ impl<T: Transport> Client<T> {
             }
             // The open failed, so a file of that name is someone else's.
             (Phase::Opening(_), _) => (Publication::NotPublished, Leftover::None),
-            (Phase::Committing(_), _) if code == Some(status::OK) => {
+            (Phase::Committing(_), _) if code == Some(StatusCode::Ok) => {
                 (Publication::Published, Leftover::None)
             }
             (Phase::Committing(_), _) => {
@@ -390,7 +392,7 @@ impl<T: Transport> Client<T> {
                 return Ok(());
             }
             (Phase::Removing(_) | Phase::Owned, _) => {
-                let gone = matches!(code, Some(status::OK | status::NO_SUCH_FILE));
+                let gone = code.is_some_and(|code| code == StatusCode::Ok || code.means_absent());
                 let leftover = if gone {
                     Leftover::None
                 } else {
@@ -530,10 +532,7 @@ impl<T: Transport> Client<T> {
                 Some(true) => break,
                 None => missing.push(end),
                 Some(false) => {
-                    return Err(Error::Status {
-                        code: status::FAILURE,
-                        message: "exists and is not a directory".to_owned(),
-                        operation: "mkdir",
+                    return Err(Error::NotADirectory {
                         path: show(&path[..end]),
                     });
                 }
@@ -637,7 +636,7 @@ impl<T: Transport> Client<T> {
                 // OpenSSH's own client takes an empty answer as the end too.
                 Reply::Name(names) if names.is_empty() => return Ok(entries),
                 Reply::Name(names) => names,
-                Reply::Status(s) if s.code == status::EOF => return Ok(entries),
+                Reply::Status(s) if s.code == StatusCode::Eof => return Ok(entries),
                 other => return Err(refused(other, "readdir", &show(path))),
             };
             seen = seen.saturating_add(names.len());
@@ -768,7 +767,7 @@ impl<T: Transport> Client<T> {
                     filled += data.len();
                     self.session.recycle(data);
                 }
-                Reply::Status(s) if s.code == status::EOF => break,
+                Reply::Status(s) if s.code == StatusCode::Eof => break,
                 other => return Err(refused(other, "read", &file.path)),
             }
         }
@@ -831,7 +830,7 @@ impl<T: Transport> Client<T> {
         match self.call(&Request::Fstat { handle }).await? {
             Reply::Attrs(attrs) => Ok(attrs),
             // Servers without this request answer with either code.
-            Reply::Status(s) if matches!(s.code, status::FAILURE | status::OP_UNSUPPORTED) => {
+            Reply::Status(s) if s.code == StatusCode::Failure || s.code.means_unsupported() => {
                 Ok(Attrs::default())
             }
             other => Err(refused(other, "fstat", &show(path))),
@@ -978,7 +977,7 @@ impl<T: Transport> Client<T> {
             };
             let data = match self.wait(slot.id).await? {
                 Reply::Data(data) => data,
-                Reply::Status(s) if s.code == status::EOF => {
+                Reply::Status(s) if s.code == StatusCode::Eof => {
                     if end.is_some() && !options.allow_changes {
                         return Err(Error::Changed("it ended before its size".to_owned()));
                     }
@@ -1312,7 +1311,7 @@ fn show(path: &[u8]) -> String {
 
 fn ok(reply: Reply, operation: &'static str, path: &str) -> Result<()> {
     match reply {
-        Reply::Status(s) if s.code == status::OK => Ok(()),
+        Reply::Status(s) if s.code == StatusCode::Ok => Ok(()),
         other => Err(refused(other, operation, path)),
     }
 }

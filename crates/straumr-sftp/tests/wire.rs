@@ -168,7 +168,7 @@ fn messages() -> Vec<(Vec<u8>, Message)> {
     let reply = |id, reply| Message::Reply { id, reply };
     let status_of = |message: &[u8]| {
         Reply::Status(straumr_sftp::wire::Status {
-            code: 4,
+            code: straumr_sftp::wire::StatusCode::Failure,
             message: message.to_vec(),
         })
     };
@@ -191,6 +191,16 @@ fn messages() -> Vec<(Vec<u8>, Message)> {
                     (b"c@d".to_vec(), b"2".to_vec()),
                 ],
             },
+        ),
+        (
+            status(1, u32::MAX),
+            reply(
+                1,
+                Reply::Status(straumr_sftp::wire::Status {
+                    code: straumr_sftp::wire::StatusCode::Other(u32::MAX),
+                    message: b"text".to_vec(),
+                }),
+            ),
         ),
         (status(1, 4), reply(1, status_of(b"text"))),
         (

@@ -2,7 +2,7 @@
 
 use std::{fmt, io};
 
-use crate::wire::Extension;
+use crate::wire::{Extension, StatusCode};
 
 /// A server capability required by an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,13 +128,18 @@ pub enum Error {
     Protocol(String),
     /// The server refused a request.
     Status {
-        /// The code, one of [`crate::wire::status`].
-        code: u32,
+        /// The server's outcome code.
+        code: StatusCode,
         /// The server's text, with control characters escaped.
         message: String,
         /// The request that was refused.
         operation: &'static str,
         /// The path it named, if it named one.
+        path: String,
+    },
+    /// A path exists but is not a directory.
+    NotADirectory {
+        /// The path that was expected to be a directory.
         path: String,
     },
     /// The server lacks a capability the operation needs.
@@ -189,16 +194,16 @@ impl Error {
 
     /// Whether the server said that the file does not exist.
     pub fn is_not_found(&self) -> bool {
-        self.status() == Some(crate::wire::status::NO_SUCH_FILE)
+        self.status().is_some_and(StatusCode::means_absent)
     }
 
     /// Whether the server denied permission.
     pub fn is_permission_denied(&self) -> bool {
-        self.status() == Some(crate::wire::status::PERMISSION_DENIED)
+        self.status() == Some(StatusCode::PermissionDenied)
     }
 
     /// The server's status code, if it answered with one.
-    pub fn status(&self) -> Option<u32> {
+    pub fn status(&self) -> Option<StatusCode> {
         match self {
             Error::Status { code, .. } => Some(*code),
             _ => None,
@@ -251,11 +256,15 @@ impl fmt::Display for Error {
                     write!(f, " {path}")?;
                 }
                 write!(f, ": ")?;
+                let code = code.as_raw();
                 if message.is_empty() {
                     write!(f, "SFTP status {code}")
                 } else {
                     write!(f, "{message} (SFTP status {code})")
                 }
+            }
+            Error::NotADirectory { path } => {
+                write!(f, "mkdir {path}: exists and is not a directory")
             }
             Error::Unsupported(capability) => {
                 let what = match capability {
@@ -297,7 +306,6 @@ impl std::error::Error for Error {
 
 impl From<Error> for io::Error {
     fn from(error: Error) -> Self {
-        use crate::wire::status;
         let kind = match &error {
             Error::InvalidConfig(_)
             | Error::InvalidPath(_)
@@ -316,11 +324,12 @@ impl From<Error> for io::Error {
                 io::ErrorKind::InvalidData
             }
             Error::Status { code, .. } => match *code {
-                status::NO_SUCH_FILE => io::ErrorKind::NotFound,
-                status::PERMISSION_DENIED => io::ErrorKind::PermissionDenied,
-                status::OP_UNSUPPORTED => io::ErrorKind::Unsupported,
+                StatusCode::NoSuchFile => io::ErrorKind::NotFound,
+                StatusCode::PermissionDenied => io::ErrorKind::PermissionDenied,
+                StatusCode::OpUnsupported => io::ErrorKind::Unsupported,
                 _ => io::ErrorKind::Other,
             },
+            Error::NotADirectory { .. } => io::ErrorKind::NotADirectory,
             Error::Unsupported(_) => io::ErrorKind::Unsupported,
             Error::LimitExceeded(_) | Error::RandomUnavailable => io::ErrorKind::Other,
         };

@@ -11,7 +11,7 @@ use crate::limits::CLOSE_RESERVE;
 use std::collections::HashMap;
 
 use crate::error::{Capability, Error, Result};
-use crate::wire::{self, Decoder, Limits, Message, Reply, Request, StatVfs, protocol, status};
+use crate::wire::{self, Decoder, Limits, Message, Reply, Request, StatVfs, StatusCode, protocol};
 
 pub use crate::limits::MAX_OUTSTANDING;
 
@@ -255,7 +255,7 @@ impl Session {
         let fits = match (&reply, pending.expect) {
             (Reply::Status(_), Expect::Status) => true,
             // Success without the thing that was asked for is no answer.
-            (Reply::Status(s), _) => s.code != status::OK,
+            (Reply::Status(s), _) => s.code != StatusCode::Ok,
             (Reply::Handle(_), Expect::Handle)
             | (Reply::Name(_), Expect::Name)
             | (Reply::Attrs(_), Expect::Attrs) => true,
@@ -273,7 +273,7 @@ impl Session {
         let abandoned = pending.abandoned;
         if pending.close
             && let Reply::Status(status) = &reply
-            && status.code != status::OK
+            && status.code != StatusCode::Ok
         {
             straumr_diagnostics::report!(straumr_diagnostics::Event::SftpCloseRefused);
         }
