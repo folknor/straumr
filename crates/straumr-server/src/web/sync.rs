@@ -5,7 +5,7 @@ use super::{
     App, Body, ContextInfo, Incoming, Next, Packet, Producer, Reader, Reply, Request, Task,
     drive::BLOCK,
 };
-use crate::Response;
+use crate::{BodyLimit, Response};
 use futures_lite::{future::block_on, io::Cursor};
 use std::{
     io::{self, Read, Write},
@@ -237,20 +237,20 @@ impl App {
     ///
     /// ```
     /// use std::io;
-    /// use straumr_server::{Response, web::{App, Request}};
+    /// use straumr_server::{BodyLimit, Response, web::{App, Request}};
     ///
     /// fn greet(req: Request) -> io::Result<Response> {
-    ///     let name = req.body.blocking().collect(64)?;
+    ///     let name = req.body.blocking().collect(BodyLimit(64))?;
     ///     Ok(Response::new(200).body([b"hello ", &name[..]].concat()))
     /// }
     /// let mut app = App::default();
-    /// app.blocking_route("POST", "/greet", 64, greet);
+    /// app.blocking_route("POST", "/greet", BodyLimit(64), greet);
     /// ```
     pub fn blocking_route<R: Into<Reply>>(
         &mut self,
         method: &str,
         path: &str,
-        max_body: u64,
+        limit: BodyLimit,
         handler: impl Fn(Request) -> R + Send + Sync + 'static,
     ) {
         let workers = std::sync::Arc::<_>::clone(&self.workers);
@@ -259,8 +259,14 @@ impl App {
             let handler = Arc::clone(&handler);
             workers.run(req, move |req| handler(req).into())
         };
-        self.routes
-            .insert_app(method, path, (max_body, Arc::new(call)));
+        self.routes.insert_app(
+            method,
+            path,
+            super::RouteEntry {
+                limit,
+                handler: Arc::new(call),
+            },
+        );
     }
     /// A [`blocking_route`](Self::blocking_route) with a limit of its own: at
     /// most `parallel` calls at once on any driver, no waiting queue, 503
@@ -271,14 +277,14 @@ impl App {
         &mut self,
         method: &str,
         path: &str,
-        max_body: u64,
+        limit: BodyLimit,
         parallel: usize,
         handler: impl Fn(Request) -> Reply + Send + Sync + 'static,
     ) {
         let slots = Arc::new(Workers::new(parallel));
         let workers = std::sync::Arc::<_>::clone(&self.workers);
         let handler = Arc::new(handler);
-        self.route(method, path, max_body, move |req| -> Task<Reply> {
+        self.route(method, path, limit, move |req| -> Task<Reply> {
             let Some(slot) = slots.permit() else {
                 return Box::pin(async { Response::new(503).into() });
             };
@@ -371,15 +377,15 @@ impl Read for BlockingBody {
 }
 impl BlockingBody {
     /// The whole body, up to the route limit and this cap.
-    pub fn collect(self, cap: usize) -> io::Result<Vec<u8>> {
+    pub fn collect(self, cap: BodyLimit) -> io::Result<Vec<u8>> {
         block_on(self.0.collect(cap))
     }
     #[cfg(feature = "json")]
-    pub fn json<T: serde::de::DeserializeOwned>(self, cap: usize) -> io::Result<T> {
+    pub fn json<T: serde::de::DeserializeOwned>(self, cap: BodyLimit) -> io::Result<T> {
         block_on(self.0.json(cap))
     }
     #[cfg(feature = "form")]
-    pub fn form<T: serde::de::DeserializeOwned>(self, cap: usize) -> io::Result<T> {
+    pub fn form<T: serde::de::DeserializeOwned>(self, cap: BodyLimit) -> io::Result<T> {
         block_on(self.0.form(cap))
     }
 }

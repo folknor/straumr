@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 use straumr_server::{
-    OwnedRequestHead, Response, ServerConn, ServerEvent,
+    BodyLimit, OwnedRequestHead, Response, ServerConn, ServerEvent,
     web::{headers::*, *},
 };
 fn head(fields: &str) -> OwnedRequestHead {
@@ -55,15 +55,14 @@ fn streaming_and_admission() {
         if r.head.view().method_str() == "POST" && r.head.view().path() == "/deny" {
             return Response::new(401).into();
         }
-        let mut reply = next.run(r).await;
-        reply.response = reply.response.header("test", "ok");
-        reply
+        let reply = next.run(r).await;
+        reply.header("test", "ok")
     });
-    app.route("POST", "/:a", 4, |r| async move {
-        let data = r.body.collect(4).await.unwrap_or_default();
+    app.route("POST", "/:a", BodyLimit(4), |r| async move {
+        let data = r.body.collect(BodyLimit(4)).await.unwrap_or_default();
         Reply::stream(Response::new(200), None, Cursor::new(data))
     });
-    app.route("GET", "/static/*rest", 0, |r| async move {
+    app.route("GET", "/static/*rest", BodyLimit(0), |r| async move {
         assert_eq!(r.param("rest"), Some("a/b"));
         Response::text(200, "hello").into()
     });
@@ -122,15 +121,20 @@ fn streaming_and_admission() {
         .starts_with("HTTP/1.1 405")
     );
     assert!(wire(&app,"OPTIONS /deny HTTP/1.1\r\nHost: a\r\nOrigin: a\r\nAccess-Control-Request-Method: X Y\r\n\r\n").starts_with("HTTP/1.1 400"));
-    assert!(
-        wire(&app, "POST /ok HTTP/1.0\r\nContent-Length: 1\r\n\r\nx").starts_with("HTTP/1.1 505")
+    let old = wire(
+        &app,
+        "POST /ok HTTP/1.0\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nx",
     );
+    assert!(old.starts_with("HTTP/1.1 200"));
+    assert!(old.contains("connection: close\r\n"));
+    assert!(!old.contains("transfer-encoding:") && !old.contains("content-length:"));
+    assert!(old.ends_with("\r\n\r\nx"));
 }
 #[test]
 fn escaped_body_cannot_read_another_request() {
     let mut app = App::default();
     let (tx, rx) = std::sync::mpsc::channel();
-    app.route("POST", "/", 100, move |req| {
+    app.route("POST", "/", BodyLimit(100), move |req| {
         tx.send(req.body).unwrap();
         async { Response::new(403).into() }
     });
@@ -140,7 +144,7 @@ fn escaped_body_cannot_read_another_request() {
         "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\n1234GET / HTTP/1.1\r\nHost: a\r\n\r\n",
     );
     assert!(out.contains("connection: close"));
-    assert!(block_on(rx.recv().unwrap().collect(100)).is_err());
+    assert!(block_on(rx.recv().unwrap().collect(BodyLimit(100))).is_err());
 }
 #[test]
 fn forwarding_spoofs() {
@@ -237,16 +241,16 @@ fn session_auth_events() {
 fn direct_router_oauth_json_form() {
     type Fields = std::collections::HashMap<String, String>;
     let mut app = App::default();
-    app.route("GET", "/path", 12, |r| async move {
+    app.route("GET", "/path", BodyLimit(12), |r| async move {
         assert_eq!(r.query::<Fields>().unwrap()["q"], "a+b");
-        let form = r.body.form::<Fields>(12).await.unwrap();
+        let form = r.body.form::<Fields>(BodyLimit(12)).await.unwrap();
         Reply::json(200, &form).unwrap()
     });
     let resp = block_on(app.call(Request::new(head(""), b"x=a+b".to_vec())));
-    assert_eq!(resp.response.body_bytes().unwrap(), br#"{"x":"a b"}"#);
+    assert_eq!(resp.response().body_bytes().unwrap(), br#"{"x":"a b"}"#);
     let req = Request::new(head(""), br#"{"x":3}"#.to_vec());
     assert_eq!(
-        block_on(req.body.json::<serde_json::Value>(100)).unwrap()["x"],
+        block_on(req.body.json::<serde_json::Value>(BodyLimit(100))).unwrap()["x"],
         3
     );
 }
@@ -323,7 +327,8 @@ fn validators_before_ranges() {
                 etag: "\"v1\"",
             }],
         )
-        .response
+        .response()
+        .clone()
     };
     for (span, status, data) in [
         ("bytes=1-3", 206, "bcd"),
@@ -394,7 +399,7 @@ fn disk_variants_and_traversal() {
     ] {
         assert_eq!(
             dir.serve(&head("").view(), path, "text/plain")
-                .response
+                .response()
                 .status(),
             404
         );
@@ -402,32 +407,33 @@ fn disk_variants_and_traversal() {
     let release = Directory::open_release(&root, 42).unwrap();
     let published = release.serve(&head("Accept-Encoding: br\r\n").view(), "a", "text/plain");
     assert_eq!(
-        published.response.header_value("etag"),
+        published.response().header_value("etag"),
         Some(&b"W/\"br-000000000000002a\""[..])
     );
-    assert!(published.response.header_value("last-modified").is_none());
+    assert!(published.response().header_value("last-modified").is_none());
 
     let serve = |s: &str| dir.serve(&head(s).view(), "a", "text/plain");
     let reply = serve("Accept-Encoding: br, gzip;q=0\r\nRange: bytes=1-2\r\n");
-    assert_eq!(reply.response.status(), 206);
+    assert_eq!(reply.response().status(), 206);
     assert_eq!(
-        reply.response.header_value("content-encoding").unwrap(),
+        reply.response().header_value("content-encoding").unwrap(),
         b"br"
     );
     let mut out = vec![];
     block_on(reply.into_reader().read_to_end(&mut out)).unwrap();
     assert_eq!(out, b"ro");
-    let original = serve("").response;
-    let date = std::str::from_utf8(original.header_value("last-modified").unwrap()).unwrap();
+    let original = serve("");
+    let date =
+        std::str::from_utf8(original.response().header_value("last-modified").unwrap()).unwrap();
     assert_eq!(
         serve(&format!("If-Modified-Since: {date}\r\n"))
-            .response
+            .response()
             .status(),
         304
     );
     assert_eq!(
         serve("If-Unmodified-Since: Sun, 06 Nov 1994 08:49:37 GMT\r\n")
-            .response
+            .response()
             .status(),
         412
     );
@@ -440,20 +446,20 @@ fn compression_preserves_policy_and_existing_vary() {
         .header("cache-control", "no-transform")
         .header("vary", "Origin");
     let reply = Reply::from(response).compress(&denied.view());
-    assert_eq!(reply.response.status(), 200);
-    assert_eq!(reply.response.body_bytes(), Some(&b"original"[..]));
-    assert_eq!(reply.response.header_value("vary"), Some(&b"Origin"[..]));
+    assert_eq!(reply.response().status(), 200);
+    assert_eq!(reply.response().body_bytes(), Some(&b"original"[..]));
+    assert_eq!(reply.response().header_value("vary"), Some(&b"Origin"[..]));
 
     for vary in ["Origin, aCcEpT-EnCoDiNg", "*"] {
         let reply = Reply::from(Response::text(200, "original").header("vary", vary))
             .compress(&denied.view());
         assert_eq!(
-            reply.response.header_value("content-encoding"),
+            reply.response().header_value("content-encoding"),
             Some(&b"gzip"[..])
         );
         assert_eq!(
             reply
-                .response
+                .response()
                 .header_fields()
                 .filter(|(name, _)| name.eq_ignore_ascii_case(b"vary"))
                 .count(),
@@ -477,7 +483,7 @@ fn independent_codecs() {
         )
         .compress(&h.view());
         assert_eq!(
-            reply.response.header_value("content-encoding").unwrap(),
+            reply.response().header_value("content-encoding").unwrap(),
             coding.as_bytes()
         );
         block_on(reply.into_reader().read_to_end(&mut out)).unwrap();
@@ -502,7 +508,7 @@ fn independent_codecs() {
             assert!(
                 Reply::from(r)
                     .compress(&h.view())
-                    .response
+                    .response()
                     .header_value("content-encoding")
                     .is_none()
             );
@@ -510,7 +516,7 @@ fn independent_codecs() {
         assert_eq!(
             Reply::from(Response::new(200).header("content-encoding", "br"))
                 .compress(&h.view())
-                .response
+                .response()
                 .header_value("content-encoding")
                 .unwrap(),
             b"br"
@@ -526,7 +532,7 @@ fn independent_codecs() {
             .compress(&head(&format!("Accept-Encoding: {v}\r\n")).view());
         assert_eq!(
             reply
-                .response
+                .response()
                 .header_value("content-encoding")
                 .unwrap_or_default(),
             expected.as_bytes()
@@ -538,7 +544,7 @@ fn independent_codecs() {
 #[test]
 fn reject_bombs_before_admission() {
     let mut app = App::default();
-    app.route("POST", "/", 65536, |_| async {
+    app.route("POST", "/", BodyLimit(65536), |_| async {
         panic!("compressed upload reached handler")
     });
     for coding in ["gzip", "zstd"] {
@@ -558,10 +564,12 @@ fn reject_bombs_before_admission() {
 #[test]
 fn direct_call_checks_buffered_length_before_dispatch() {
     let mut app = App::default();
-    app.route("GET", "/path", 3, |_| async { Response::new(204).into() });
+    app.route("GET", "/path", BodyLimit(3), |_| async {
+        Response::new(204).into()
+    });
     for (data, status) in [("abc", 204), ("abcd", 413)] {
         let reply = block_on(app.call(Request::new(head(""), data.as_bytes().to_vec())));
-        assert_eq!(reply.response.status(), status);
+        assert_eq!(reply.response().status(), status);
     }
 }
 
@@ -590,7 +598,7 @@ fn handoff_needs_both_state_and_driver_support() {
 fn synchronous_tile_requests_reuse_the_only_worker_slot() {
     let mut app = App::default();
     app.permissive_cors();
-    app.sync_route("GET", "/tiles/:z/:x/:y", 0, 1, |r| {
+    app.sync_route("GET", "/tiles/:z/:x/:y", BodyLimit(0), 1, |r| {
         assert_eq!(r.param("z"), Some("3"));
         assert_eq!(r.param("x"), Some("2"));
         assert_eq!(r.param("y"), Some("1"));
@@ -617,7 +625,9 @@ fn blocking_web_handler_panic_reports_connection_identity() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
-    app.route("GET", "/", 0, |_| async { panic!("test handler panic") });
+    app.route("GET", "/", BodyLimit(0), |_| async {
+        panic!("test handler panic")
+    });
     let (tx, rx) = mpsc::sync_channel(4);
     let server = blocking::Server::new(app).tcp(listener).with_events(tx);
     let stop = server.shutdown_handle();
@@ -649,7 +659,7 @@ fn blocking_shutdown_counts_the_accepted_peer_waiting_for_admission() {
     let (release, released) = mpsc::channel();
     let released = std::sync::Mutex::new(released);
     let mut app = App::default();
-    app.blocking_route("GET", "/", 0, move |_| {
+    app.blocking_route("GET", "/", BodyLimit(0), move |_| {
         started.send(()).unwrap();
         released.lock().unwrap().recv().unwrap();
         Response::new(204)
@@ -698,7 +708,7 @@ fn synchronous_response_sources_share_the_apps_worker_limit() {
 
     let mut app = App::default();
     app.max_workers(0);
-    app.route("GET", "/path", 0, |_| async {
+    app.route("GET", "/path", BodyLimit(0), |_| async {
         Reply::reader(Response::new(200), Some(1), Cursor::new(b"x"))
     });
     block_on(async {
@@ -706,4 +716,106 @@ fn synchronous_response_sources_share_the_apps_worker_limit() {
         let error = reply.into_reader().read(&mut [0]).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     });
+}
+
+#[test]
+fn head_policy_precedes_cors_and_silent_failures_stay_silent() {
+    use straumr_server::HeadErrors;
+    let mut app = App::default();
+    app.permissive_cors();
+    for head_errors in [HeadErrors::Detailed, HeadErrors::Empty] {
+        let config = Config {
+            head_errors,
+            ..Config::default()
+        };
+        let call = |input: &[u8]| {
+            String::from_utf8(block_on(app.exchange(input, config)).unwrap()).unwrap()
+        };
+        let malformed = call(b"GET / HTTP/1.1\r\n\r\n");
+        assert!(malformed.starts_with("HTTP/1.1 400"));
+        assert!(malformed.contains("connection: close\r\n"));
+        assert!(malformed.contains("access-control-allow-origin: *"));
+        let empty = head_errors == HeadErrors::Empty;
+        assert_eq!(malformed.ends_with("\r\n\r\n"), empty);
+        assert_eq!(call(b"GET /").is_empty(), empty);
+        assert_eq!(call(straumr_http_core::H2_PREFACE).is_empty(), empty);
+    }
+}
+
+#[test]
+fn invalid_stream_never_runs_and_fallback_respects_head() {
+    let mut app = App::default();
+    app.route("GET", "/", BodyLimit(0), |_| async {
+        Reply::writer(Response::new(200), None, |_| panic!("rejected producer"))
+            .header("invalid field", "value")
+    });
+    let app = Arc::new(app);
+    for method in ["HEAD", "GET"] {
+        let response = wire(&app, &format!("{method} / HTTP/1.1\r\nHost: a\r\n\r\n"));
+        assert!(response.starts_with("HTTP/1.1 500"));
+        assert!(response.contains("connection: close\r\n"));
+        assert_eq!(
+            response.split_once("\r\n\r\n").unwrap().1,
+            if method == "GET" {
+                "Invalid response"
+            } else {
+                ""
+            }
+        );
+    }
+    for reply in [
+        Reply::from(Response::new(200).chunked()),
+        Reply::from(Response::switching_protocols("ws")),
+        Reply::upgrade(Response::text(200, "body"), ()),
+    ] {
+        assert_eq!(reply.response().status(), 500);
+        assert!(reply.response().closes());
+        assert!(reply.error().is_some());
+    }
+}
+
+#[test]
+fn collection_cap_only_tightens_the_remaining_route_budget() {
+    use futures_lite::AsyncReadExt;
+    let mut app = App::default();
+    app.route("POST", "/", BodyLimit(3), |mut req| async move {
+        let mut first = [0];
+        req.body.read_exact(&mut first).await.unwrap();
+        let limit = if first[0] == b'a' { 1 } else { u64::MAX };
+        let bytes = req.body.collect(BodyLimit(limit)).await.unwrap_or_default();
+        Response::new(200).body(bytes).into()
+    });
+    for (data, code) in [("ab", 200), ("abc", 413), ("xyz", 200), ("xyzw", 413)] {
+        let request = format!(
+            "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n{}\r\n{data}\r\n0\r\n\r\n",
+            data.len()
+        );
+        let out = block_on(app.exchange(request.as_bytes(), Config::default())).unwrap();
+        assert!(out.starts_with(format!("HTTP/1.1 {code}").as_bytes()));
+        if code == 200 {
+            assert!(out.ends_with(&data.as_bytes()[1..]));
+        }
+    }
+}
+
+#[cfg(feature = "compression")]
+#[test]
+fn http10_compression_ends_at_close() {
+    let mut app = App::default();
+    app.route("GET", "/", BodyLimit(0), |req| async move {
+        Reply::from(Response::text(200, "payload")).compress(&req.head.view())
+    });
+    let out = block_on(app.exchange(
+        b"GET / HTTP/1.0\r\nAccept-Encoding: gzip\r\n\r\n",
+        Config::default(),
+    ))
+    .unwrap();
+    let end = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = std::str::from_utf8(&out[..end]).unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"));
+    assert!(head.contains("content-encoding: gzip") && head.contains("connection: close"));
+    assert!(!head.contains("transfer-encoding:") && !head.contains("content-length:"));
+    let body = &out[end + 4..];
+    assert!(body.starts_with(&[31, 139, 8]));
+    assert!(body.ends_with(&7u32.to_le_bytes()));
 }

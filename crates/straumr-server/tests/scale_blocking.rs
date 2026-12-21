@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_server::{
-    Response,
+    BodyLimit, Response,
     web::{App, blocking::Server},
 };
 
@@ -41,7 +41,7 @@ fn scale_idle_blocking() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
-    app.blocking_route("GET", "/", 0, |_| Response::new(204));
+    app.blocking_route("GET", "/", BodyLimit(0), |_| Response::new(204));
     let mut server = Server::new(app).tcp(listener);
     server.admission.max_connections = N + 1;
     server.config.head_timeouts.idle = Some(Duration::from_secs(180));

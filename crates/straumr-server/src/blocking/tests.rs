@@ -255,7 +255,7 @@ fn independent_collection_cap_and_bare_errors() {
     for input in [EXPECT, b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n1\r\nc\r\n0\r\n\r\n"] {
         let now=TestClock::new(Instant::now());
         let mut stream=Script::new(&now,input);
-        let config=Config {collection_limit:2,..Config::default()};
+        let config=Config {collection_limit:BodyLimit(2),..Config::default()};
         Driver::new(config,now.get(),None,Some(&||now.get())).drive(&mut stream,&|_,_|->Answer {
             Decision::ReadBody(|body,_|{
                 assert!(matches!(body,Err(BodyError::TooLarge)));

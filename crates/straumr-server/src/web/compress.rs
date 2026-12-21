@@ -1,5 +1,5 @@
-use super::{Reader, Reply, Source, SyncReader, coding::score};
-use crate::{OutgoingBody, RequestHead, Response, Version};
+use super::{Reader, Reply, ReplyBody, Source, SyncReader, coding::score};
+use crate::{OutgoingBody, RequestHead, Response};
 use futures_lite::{AsyncRead, io::Cursor};
 use std::{
     io,
@@ -246,7 +246,7 @@ impl Reply {
         if r.status() != 200 || r.header_value("content-encoding").is_some() {
             return self;
         }
-        let allowed = h.version() == Version::Http11
+        let allowed = !matches!(self.body, ReplyBody::Upgrade(_))
             && [
                 "etag",
                 "content-range",
@@ -323,18 +323,19 @@ impl Reply {
             ("gzip", Codec::gzip(), header)
         };
         let codec = Pooled(Some(codec));
-        let left = match self.response.outgoing_body() {
-            OutgoingBody::Length(n) => Some(n),
-            OutgoingBody::Chunked => None,
-            _ => {
-                let bytes = self.response.take_body().unwrap_or_default();
-                self.source = Some(Source::Async(Box::new(Cursor::new(bytes))));
-                None
+        let (source, left) = match self.body {
+            ReplyBody::Buffered => {
+                let bytes = self.response.take_body().unwrap();
+                (Source::Async(Box::new(Cursor::new(bytes))), None)
             }
-        };
-        self.response = self.response.chunked();
-        let Some(source) = self.source else {
-            return std::io::Error::other("compression source is missing").into();
+            ReplyBody::Stream(source) => {
+                let left = match self.response.outgoing_body() {
+                    OutgoingBody::Length(n) => Some(n),
+                    _ => None,
+                };
+                (source, left)
+            }
+            ReplyBody::Upgrade(_) => unreachable!("excluded before negotiation"),
         };
         let response = self.response.header("content-encoding", name);
         let output = Cursor::new(prefix);

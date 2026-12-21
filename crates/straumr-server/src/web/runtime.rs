@@ -10,14 +10,14 @@
 //!
 //! ```no_run
 //! use std::time::Duration;
-//! use straumr_server::{Response, web::{App, runtime::Server}};
+//! use straumr_server::{BodyLimit, Response, web::{App, runtime::Server}};
 //! use tokio::net::TcpListener;
 //!
 //! async fn serve(listener: TcpListener, stop: impl Future<Output = ()>) -> std::io::Result<()> {
 //!     let mut app = App::default();
 //!     app.request_timeout(Duration::from_secs(15));
-//!     app.route("POST", "/heartbeat", 1 << 20, |req| async move {
-//!         match req.body.collect(1 << 20).await {
+//!     app.route("POST", "/heartbeat", BodyLimit(1 << 20), |req| async move {
+//!         match req.body.collect(BodyLimit(1 << 20)).await {
 //!             Ok(_) => Response::new(204).into(),
 //!             Err(_) => Response::new(400).into(),
 //!         }
@@ -313,7 +313,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
         id: info.id,
         listener: info.listener,
     };
-    let result = drive::drive(&mut wire, app, cfg, info.clone(), true, threads).await?;
+    let result = drive::drive(&mut wire, app, cfg, info.clone(), threads).await?;
     Ok(result.map(|(leftover, upgrade)| Upgraded {
         stream: wire.stream,
         leftover,

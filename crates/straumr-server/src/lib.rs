@@ -49,6 +49,8 @@ pub use straumr_http_core::{
 };
 
 pub mod blocking;
+mod exchange;
+pub use exchange::{BodyLimit, HeadErrors};
 pub mod router;
 
 /// Compiles the examples of the README.

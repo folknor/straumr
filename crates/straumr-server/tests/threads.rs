@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_server::{
-    Response,
+    BodyLimit, Response,
     blocking::{ListenerEvent, Phase, ShutdownHandle},
     web::{
         App, Peer, Reply, Request, Upgraded,
@@ -81,27 +81,26 @@ fn head(peer: &mut impl Read) -> String {
 #[test]
 fn plain_handlers_layers_and_errors() {
     fn echo(req: Request) -> io::Result<Response> {
-        let data = req.body.blocking().collect(1 << 20)?;
+        let data = req.body.blocking().collect(BodyLimit(1 << 20))?;
         Ok(Response::new(200).body(data))
     }
     let mut app = App::default();
     let (tx, errors) = mpsc::channel();
     app.sync_layer(move |req, next| {
         let main = thread::current().id();
-        let mut reply = next.run(req);
+        let reply = next.run(req);
         assert_eq!(thread::current().id(), main);
         if let Some(error) = reply.error() {
             tx.send(error.kind()).unwrap();
         }
-        reply.response = reply.response.header("seen", "yes");
-        reply
+        reply.header("seen", "yes")
     });
-    app.blocking_route("POST", "/echo", 100_000, echo);
-    app.blocking_route("GET", "/fail", 0, |_| -> io::Result<Reply> {
+    app.blocking_route("POST", "/echo", BodyLimit(100_000), echo);
+    app.blocking_route("GET", "/fail", BodyLimit(0), |_| -> io::Result<Reply> {
         Err(ErrorKind::NotFound.into())
     });
-    app.sync_route("GET", "/none", 0, 0, |_| unreachable!());
-    app.route("GET", "/async", 0, |_| async {
+    app.sync_route("GET", "/none", BodyLimit(0), 0, |_| unreachable!());
+    app.route("GET", "/async", BodyLimit(0), |_| async {
         futures_lite::future::yield_now().await;
         Response::text(200, "async").into()
     });
@@ -148,7 +147,7 @@ fn plain_handlers_layers_and_errors() {
 #[test]
 fn several_listeners_share_one_server() {
     let mut app = App::default();
-    app.blocking_route("GET", "/", 0, |req| {
+    app.blocking_route("GET", "/", BodyLimit(0), |req| {
         let peer = match req.info.peer {
             Peer::Tcp(addr) => addr.ip().to_string(),
             Peer::Unix => "unix".into(),
@@ -199,17 +198,22 @@ fn several_listeners_share_one_server() {
 fn shutdown_with_requests_in_flight() {
     let mut app = App::default();
     let (entered, seen) = mpsc::channel();
-    app.blocking_route("GET", "/slow", 0, move |req| {
+    app.blocking_route("GET", "/slow", BodyLimit(0), move |req| {
         entered.send(()).unwrap();
         assert!(req.info.wait_stop(TIME));
         thread::sleep(Duration::from_millis(50));
         Response::text(200, "finished")
     });
-    app.blocking_route("POST", "/upload", 10, |req| -> io::Result<Response> {
-        let data = req.body.blocking().collect(10)?;
-        Ok(Response::new(200).body(data))
-    });
-    app.blocking_route("GET", "/", 0, |_| Response::new(204));
+    app.blocking_route(
+        "POST",
+        "/upload",
+        BodyLimit(10),
+        |req| -> io::Result<Response> {
+            let data = req.body.blocking().collect(BodyLimit(10))?;
+            Ok(Response::new(200).body(data))
+        },
+    );
+    app.blocking_route("GET", "/", BodyLimit(0), |_| Response::new(204));
     let server = Running::start(Server::new(app));
     let mut idle = server.connect();
     idle.write_all(&get("/")).unwrap();
@@ -248,12 +252,12 @@ fn drain_ends_on_time() {
     let (entered, seen) = mpsc::channel();
     let (release, gate) = mpsc::channel::<()>();
     let gate = std::sync::Mutex::new(gate);
-    app.blocking_route("GET", "/stuck", 0, move |_| {
+    app.blocking_route("GET", "/stuck", BodyLimit(0), move |_| {
         entered.send(()).unwrap();
         let _lock_result = gate.lock().unwrap().recv();
         Response::new(204)
     });
-    app.blocking_route("POST", "/", 10, |req| {
+    app.blocking_route("POST", "/", BodyLimit(10), |req| {
         // A cancelled read must end `read_to_end`, not spin in it.
         let error = req.body.blocking().read_to_end(&mut Vec::new());
         assert_eq!(error.unwrap_err().kind(), ErrorKind::ConnectionAborted);
@@ -289,12 +293,17 @@ fn drain_ends_on_time() {
 fn slow_clients() {
     let mut app = App::default();
     let (tx, reads) = mpsc::channel();
-    app.blocking_route("POST", "/", 100, move |req| -> io::Result<Response> {
-        let result = req.body.blocking().collect(100);
-        tx.send(result.as_ref().err().map(io::Error::kind)).unwrap();
-        result.map(|data| Response::new(200).body(data))
-    });
-    app.blocking_route("GET", "/large", 0, |_| {
+    app.blocking_route(
+        "POST",
+        "/",
+        BodyLimit(100),
+        move |req| -> io::Result<Response> {
+            let result = req.body.blocking().collect(BodyLimit(100));
+            tx.send(result.as_ref().err().map(io::Error::kind)).unwrap();
+            result.map(|data| Response::new(200).body(data))
+        },
+    );
+    app.blocking_route("GET", "/large", BodyLimit(0), |_| {
         Reply::reader(Response::new(200), None, io::repeat(7))
     });
     let (events, failures) = mpsc::sync_channel(16);
@@ -351,8 +360,8 @@ fn slow_clients() {
 fn idle_peers_make_room_and_busy_ones_do_not() {
     let mut app = App::default();
     let (entered, seen) = mpsc::channel();
-    app.blocking_route("GET", "/", 0, |_| Response::new(204));
-    app.blocking_route("GET", "/hold", 0, move |req| {
+    app.blocking_route("GET", "/", BodyLimit(0), |_| Response::new(204));
+    app.blocking_route("GET", "/hold", BodyLimit(0), move |req| {
         entered.send(()).unwrap();
         req.info.wait_stop(TIME);
         Response::new(204)
@@ -395,7 +404,7 @@ fn idle_peers_make_room_and_busy_ones_do_not() {
 
 fn producers() -> App {
     let mut app = App::default();
-    app.blocking_route("GET", "/lines", 0, |_| {
+    app.blocking_route("GET", "/lines", BodyLimit(0), |_| {
         Reply::writer(Response::new(200), None, |out| {
             writeln!(out, "one")?;
             out.flush()?;
@@ -404,27 +413,27 @@ fn producers() -> App {
         })
     });
     for (path, len) in [("/exact", 40_000), ("/short", 40_001), ("/long", 39_999)] {
-        app.blocking_route("GET", path, 0, move |_| {
+        app.blocking_route("GET", path, BodyLimit(0), move |_| {
             Reply::writer(Response::new(200), Some(len), |out| {
                 out.write_all(&[b'x'; 40_000])
             })
         });
     }
-    app.blocking_route("GET", "/late", 0, |_| {
+    app.blocking_route("GET", "/late", BodyLimit(0), |_| {
         Reply::writer(Response::new(200), Some(3), |out| {
             out.write_all(b"abc")?;
             out.flush()?;
             Err(ErrorKind::Other.into())
         })
     });
-    app.blocking_route("GET", "/failed", 0, |_| {
+    app.blocking_route("GET", "/failed", BodyLimit(0), |_| {
         Reply::writer(Response::new(200), None, |out| {
             out.write_all(b"abc")?;
             out.flush()?;
             Err(ErrorKind::Other.into())
         })
     });
-    app.blocking_route("GET", "/zero", 0, |_| {
+    app.blocking_route("GET", "/zero", BodyLimit(0), |_| {
         Reply::writer(Response::new(200), Some(0), |out| out.write_all(b"x"))
     });
     app
@@ -476,7 +485,7 @@ fn written_bodies_end_only_on_success() {
 #[test]
 fn event_stream_ends_with_the_server() {
     let mut app = App::default();
-    app.blocking_route("GET", "/events", 0, |req| {
+    app.blocking_route("GET", "/events", BodyLimit(0), |req| {
         let info = req.info;
         Reply::events(move |out| {
             loop {
@@ -506,7 +515,7 @@ fn event_stream_ends_with_the_server() {
 fn a_body_does_not_outlive_its_handler() {
     let mut app = App::default();
     let (tx, reads): (_, Receiver<JoinHandle<io::Result<usize>>>) = mpsc::channel();
-    app.blocking_route("POST", "/", 100, move |req| {
+    app.blocking_route("POST", "/", BodyLimit(100), move |req| {
         let mut body = req.body.blocking();
         tx.send(thread::spawn(move || body.read(&mut [0; 8])))
             .unwrap();
@@ -535,8 +544,8 @@ fn one_worker_serves_nested_synchronous_calls() {
     for _ in 0..2 {
         app.sync_layer(|req, next| next.run(req));
     }
-    app.blocking_route("POST", "/", 10, |req| -> io::Result<Response> {
-        Ok(Response::new(200).body(req.body.blocking().collect(10)?))
+    app.blocking_route("POST", "/", BodyLimit(10), |req| -> io::Result<Response> {
+        Ok(Response::new(200).body(req.body.blocking().collect(BodyLimit(10))?))
     });
     let request = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc";
     let ask = |app: &App| {
@@ -571,7 +580,7 @@ fn session(up: Upgraded<Stream>) -> io::Result<()> {
 }
 fn sockets() -> App {
     let mut app = App::default();
-    app.blocking_route("GET", "/ws", 0, |req| {
+    app.blocking_route("GET", "/ws", BodyLimit(0), |req| {
         let h = req.head.view();
         let Ok(ws) = ServerHandshake::from_request(h.method_str(), h.target(), h.headers()) else {
             return Response::new(400).into();
@@ -582,7 +591,7 @@ fn sockets() -> App {
             session,
         )
     });
-    app.blocking_route("GET", "/tokio", 0, |_| {
+    app.blocking_route("GET", "/tokio", BodyLimit(0), |_| {
         Reply::upgrade(Response::switching_protocols("websocket"), ())
     });
     app
@@ -635,7 +644,7 @@ fn foreign_upgrades_and_abort() {
 
 fn parked(subscribers: std::sync::Arc<std::sync::Mutex<Vec<Notify>>>) -> App {
     let mut app = App::default();
-    app.blocking_route("GET", "/ws", 0, move |req| {
+    app.blocking_route("GET", "/ws", BodyLimit(0), move |req| {
         let subscribers = std::sync::Arc::<_>::clone(&subscribers);
         let h = req.head.view();
         let Ok(ws) = ServerHandshake::from_request(h.method_str(), h.target(), h.headers()) else {
@@ -725,7 +734,7 @@ fn parked_sessions_echo_hear_news_and_drain() {
 fn limited_routes_share_the_app_offload_budget() {
     let mut app = App::default();
     app.max_workers(0);
-    app.sync_route("GET", "/", 0, 1, |_| Response::new(204).into());
+    app.sync_route("GET", "/", BodyLimit(0), 1, |_| Response::new(204).into());
     let request = get("/");
     let reply = futures_lite::future::block_on(app.exchange(&request, Default::default())).unwrap();
     assert!(reply.starts_with(b"HTTP/1.1 503"));
@@ -743,7 +752,7 @@ fn limited_routes_share_the_app_offload_budget() {
 fn compressed_writer_requires_a_worker_before_the_head() {
     let mut app = App::default();
     app.max_workers(0);
-    app.blocking_route("GET", "/", 0, |req| {
+    app.blocking_route("GET", "/", BodyLimit(0), |req| {
         Reply::writer(Response::new(200), None, |_| unreachable!()).compress(&req.head.view())
     });
     let server = Running::start(Server::new(app));
@@ -764,7 +773,7 @@ fn compressed_writer_silence_releases_the_connection() {
     let mut app = App::default();
     let (release, gate) = mpsc::channel::<()>();
     let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
-    app.blocking_route("GET", "/stalled", 0, move |req| {
+    app.blocking_route("GET", "/stalled", BodyLimit(0), move |req| {
         let gate = std::sync::Arc::<_>::clone(&gate);
         Reply::writer(Response::new(200), None, move |_| {
             let _released = gate.lock().unwrap().recv();
@@ -772,7 +781,7 @@ fn compressed_writer_silence_releases_the_connection() {
         })
         .compress(&req.head.view())
     });
-    app.blocking_route("GET", "/", 0, |_| Response::new(204));
+    app.blocking_route("GET", "/", BodyLimit(0), |_| Response::new(204));
     let mut server = Server::new(app);
     server.config.silence = Duration::from_millis(50);
     server.admission.max_connections = 1;

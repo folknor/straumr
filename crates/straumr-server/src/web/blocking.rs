@@ -14,7 +14,7 @@
 //!
 //! ```no_run
 //! use std::{io, net::TcpListener, time::Duration};
-//! use straumr_server::{Response, web::{App, Request, blocking::Server}};
+//! use straumr_server::{BodyLimit, Response, web::{App, Request, blocking::Server}};
 //!
 //! fn store(req: Request) -> io::Result<Response> {
 //!     let mut file = std::fs::File::create("upload")?;
@@ -25,8 +25,8 @@
 //! fn main() -> io::Result<()> {
 //!     let mut app = App::default();
 //!     app.permissive_cors();
-//!     app.blocking_route("PUT", "/file", 1 << 30, store);
-//!     app.blocking_route("GET", "/hello/:name", 0, |req| {
+//!     app.blocking_route("PUT", "/file", BodyLimit(1 << 30), store);
+//!     app.blocking_route("GET", "/hello/:name", BodyLimit(0), |req| {
 //!         Response::text(200, req.param("name").unwrap())
 //!     });
 //!     let mut server = Server::new(app)
@@ -331,7 +331,6 @@ impl Worker {
             &self.app,
             self.config,
             info.clone(),
-            true,
             &self.threads,
         )
         .await?;
@@ -712,8 +711,10 @@ impl Wire for Direct<'_> {
             recalled: AtomicBool::new(false),
         }));
         let failure = std::sync::Arc::<_>::clone(&req.body.failure);
-        req.body = Body::new(Box::new(Borrowed(std::sync::Arc::<_>::clone(&lease.0))));
-        req.body.failure = failure;
+        req.body = Body::new(
+            Box::new(Borrowed(std::sync::Arc::<_>::clone(&lease.0))),
+            failure,
+        );
         let reply = app.call(req).await;
         let upload = lease.recall().expect("lent above");
         self.link = Some(upload.link);
@@ -749,16 +750,11 @@ impl Wire for Direct<'_> {
 #[cfg(feature = "compression")]
 fn prepare_reply(conn: &ServerConn, app: &App, mut reply: Reply) -> Reply {
     if conn.response_carries_content(reply.response.status())
-        && matches!(reply.source, Some(Source::Transform(_)))
+        && let super::ReplyBody::Stream(Source::Transform(transform)) = reply.body
     {
         let (workers, threads, info) = reply.offload.take().expect("set by App::call");
-        match reply
-            .source
-            .take()
-            .unwrap()
-            .try_into_async(&workers, &threads, &info)
-        {
-            Ok(reader) => reply.source = Some(Source::Async(reader)),
+        match transform(&workers, &threads, &info) {
+            Ok(reader) => reply.body = super::ReplyBody::Stream(Source::Async(reader)),
             Err(_) => reply = app.decorate(crate::Response::new(503).into()),
         }
     }

@@ -208,3 +208,78 @@ fn delays_head_and_each_chunk() {
         assert!(start.elapsed() >= delay * (u32::try_from(index).unwrap() + 2));
     }
 }
+
+#[test]
+fn configured_head_errors_apply_before_fixture_matching() {
+    use std::time::{Duration, Instant};
+    use straumr_server::{HeadErrors, blocking::Config};
+    // Expire on the second read, after the incomplete head is buffered.
+    fn clock() -> Instant {
+        thread_local! { static READS: std::cell::Cell<u32> = const {std::cell::Cell::new(0)}; }
+        let tick = READS.get();
+        READS.set(tick + 1);
+        Instant::now() + Duration::from_secs(if tick >= 2 { 60 } else { 0 })
+    }
+    for head_errors in [HeadErrors::Detailed, HeadErrors::Empty] {
+        let ask = |input: &[u8], clock: fn() -> Instant| {
+            let config = Config {
+                head_errors,
+                clock,
+                ..Config::default()
+            };
+            let stub = Stub::start_with_config(vec![], config).unwrap();
+            let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
+            client.write_all(input).unwrap();
+            let mut out = String::new();
+            client.read_to_string(&mut out).unwrap();
+            assert!(stub.calls().is_empty());
+            out
+        };
+        let malformed = ask(b"GET / HTTP/1.1\r\n\r\n", Instant::now);
+        assert!(malformed.starts_with("HTTP/1.1 400"));
+        assert_eq!(
+            malformed.ends_with("\r\n\r\n"),
+            head_errors == HeadErrors::Empty
+        );
+        let partial = ask(b"G", clock);
+        match head_errors {
+            HeadErrors::Detailed => assert!(partial.starts_with("HTTP/1.1 408")),
+            HeadErrors::Empty => assert!(partial.is_empty()),
+        }
+    }
+}
+
+#[test]
+fn close_delimited_stream_and_invalid_head_use_only_the_selected_body() {
+    use straumr_server::{BodyLimit, blocking::Config};
+    let stub = Stub::start_with_config(
+        vec![Rule::scripted(
+            2,
+            |call| call.body == b"ok",
+            |call| {
+                let mut response = Response::new(200);
+                if call.head.view().path() == "/bad" {
+                    response = response.header("content-length", "7");
+                }
+                Reply::new(response).stream(None, [b"payload".to_vec()])
+            },
+        )],
+        Config {
+            collection_limit: BodyLimit(2),
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    for (path, status, expected) in [("/", 200, "payload"), ("/bad", 500, "Invalid response")] {
+        let mut peer = std::net::TcpStream::connect(stub.addr).unwrap();
+        write!(peer, "POST {path} HTTP/1.0\r\nContent-Length: 2\r\n\r\nok").unwrap();
+        let mut out = String::new();
+        peer.read_to_string(&mut out).unwrap();
+        let (head, body) = out.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with(&format!("HTTP/1.1 {status}")));
+        assert!(head.contains("connection: close"));
+        assert!(!head.contains("transfer-encoding:"));
+        assert_eq!(body, expected);
+    }
+    assert!(stub.verified());
+}

@@ -1,7 +1,7 @@
 #![cfg(all(feature = "web", feature = "tokio"))]
 use std::{io, time::Duration};
 use straumr_server::{
-    Response,
+    BodyLimit, Response,
     web::{
         runtime::{self, Server},
         *,
@@ -21,7 +21,7 @@ async fn slow_reader_silence_and_truncation() {
     for kind in 0..4 {
         let (s, mut peer) = tokio::io::duplex(512);
         let mut app = App::default();
-        app.route("GET", "/", 0, move |_| async move {
+        app.route("GET", "/", BodyLimit(0), move |_| async move {
             match kind {
                 0 => Reply::tokio(Response::new(200), None, tokio::io::repeat(7)),
                 1 => {
@@ -65,7 +65,7 @@ async fn rejects_undeliverable_handoffs_before_switching() {
     const SWITCH: &[u8] =
         b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n";
     let mut app = App::default();
-    app.route("GET", "/", 0, |_| async {
+    app.route("GET", "/", BodyLimit(0), |_| async {
         Reply::upgrade(Response::switching_protocols("websocket"), ())
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -85,7 +85,7 @@ async fn rejects_undeliverable_handoffs_before_switching() {
 
     // Direct callers can take state, but cannot run a blocking takeover.
     let mut app = App::default();
-    app.route("GET", "/", 0, |_| async {
+    app.route("GET", "/", BodyLimit(0), |_| async {
         Reply::takeover(Response::switching_protocols("websocket"), |_| {
             panic!("wrong driver")
         })
@@ -105,11 +105,11 @@ async fn rejects_undeliverable_handoffs_before_switching() {
 async fn shutdown_during_upload_and_upgrade() {
     for ws in [false, true] {
         let mut app = App::default();
-        app.route("GET", "/", 0, |_| async {
+        app.route("GET", "/", BodyLimit(0), |_| async {
             Reply::upgrade(Response::switching_protocols("websocket"), 17usize)
         });
-        app.route("POST", "/", 10, |r| async move {
-            drop(r.body.collect(10).await);
+        app.route("POST", "/", BodyLimit(10), |r| async move {
+            drop(r.body.collect(BodyLimit(10)).await);
             Response::new(200).into()
         });
         let mut server = Server::new(app);
@@ -155,7 +155,7 @@ async fn shutdown_during_upload_and_upgrade() {
 #[tokio::test(flavor = "current_thread")]
 async fn idle_and_handshake_do_not_block_drain() {
     let mut app = App::default();
-    app.route("GET", "/", 0, |r| async move {
+    app.route("GET", "/", BodyLimit(0), |r| async move {
         let mut rx = r.info.shutdown.unwrap();
         let (mut tx, reply) = runtime::sse();
         tokio::spawn(async move {
@@ -212,7 +212,7 @@ async fn unix_listener() {
         std::io::ErrorKind::AddrInUse
     );
     let mut app = App::default();
-    app.route("GET", "/", 0, |r| async move {
+    app.route("GET", "/", BodyLimit(0), |r| async move {
         assert!(matches!(r.info.peer, Peer::Unix));
         assert_eq!(r.info.listener, 7);
         Response::new(204).close().into()
@@ -237,7 +237,7 @@ async fn cancelled_demand_and_error_latch() {
         let (mut peer, s) = tokio::io::duplex(2048);
         let mut app = App::default();
         app.permissive_cors();
-        app.route("POST", "/", 4096, move |mut r| async move {
+        app.route("POST", "/", BodyLimit(4096), move |mut r| async move {
             use futures_lite::AsyncReadExt;
             if test == 0 {
                 assert!(
@@ -290,7 +290,9 @@ async fn cancelled_demand_and_error_latch() {
 async fn separate_idle_timer() {
     let (mut peer, s) = tokio::io::duplex(512);
     let mut app = App::default();
-    app.route("GET", "/", 0, |_| async { Response::new(204).into() });
+    app.route("GET", "/", BodyLimit(0), |_| async {
+        Response::new(204).into()
+    });
     let cfg = Config {
         head_timeouts: straumr_server::HeadTimeouts {
             head: SHORT,
@@ -319,7 +321,7 @@ async fn separate_idle_timer() {
 async fn early_websocket_frame() {
     let (mut peer, s) = tokio::io::duplex(1024);
     let mut app = App::default();
-    app.route("GET", "/", 0, |r| async move {
+    app.route("GET", "/", BodyLimit(0), |r| async move {
         let h = r.head.view();
         let req =
             straumr_ws::ServerHandshake::from_request(h.method_str(), h.target(), h.headers())
@@ -348,10 +350,12 @@ async fn early_websocket_frame() {
 async fn stalled_upload_never_fakes_eof() {
     let mut app = App::default();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    app.route("POST", "/", 100, move |r| {
+    app.route("POST", "/", BodyLimit(100), move |r| {
         let tx = tx.clone();
         async move {
-            tokio::spawn(async move { tx.send(r.body.collect(100).await).await.unwrap() });
+            tokio::spawn(
+                async move { tx.send(r.body.collect(BodyLimit(100)).await).await.unwrap() },
+            );
             std::future::pending().await
         }
     });
@@ -376,17 +380,16 @@ async fn stalled_upload_never_fakes_eof() {
 async fn request_budget_covers_upload_and_handler_but_not_subscription() {
     let mut app = App::default();
     app.layer(|r, next| async move {
-        let mut reply = next.run(r).await;
-        reply.response = reply.response.header("x-observed", "yes");
-        reply
+        let reply = next.run(r).await;
+        reply.header("x-observed", "yes")
     });
     app.request_timeout(SHORT);
-    app.route("POST", "/", 1024, |r| async move {
-        r.body.collect(1024).await.unwrap();
+    app.route("POST", "/", BodyLimit(1024), |r| async move {
+        r.body.collect(BodyLimit(1024)).await.unwrap();
         Response::new(204).into()
     });
-    app.route("GET", "/", 0, |_| std::future::pending());
-    app.route("GET", "/alerts/json", 0, |_| async {
+    app.route("GET", "/", BodyLimit(0), |_| std::future::pending());
+    app.route("GET", "/alerts/json", BodyLimit(0), |_| async {
         let (mut tx, rx) = tokio::io::duplex(64);
         tokio::spawn(async move {
             sleep(SHORT * 2).await;
@@ -430,7 +433,7 @@ async fn admission_waiters_expire_together_and_idle_slots_are_reused() {
     let mut app = App::default();
     let release = std::sync::Arc::new(tokio::sync::Notify::new());
     let ready = std::sync::Arc::<_>::clone(&release);
-    app.route("GET", "/", 0, move |req| {
+    app.route("GET", "/", BodyLimit(0), move |req| {
         let ready = std::sync::Arc::<_>::clone(&ready);
         async move {
             if req.info.id == 1 {
@@ -507,7 +510,7 @@ async fn erroring_download_never_commits_the_final_block() {
         (Some(0), "HEAD"),
     ] {
         let mut app = App::default();
-        app.route("GET", "/", 0, move |_| async move {
+        app.route("GET", "/", BodyLimit(0), move |_| async move {
             let bytes: &[u8] = if len == Some(0) { b"" } else { b"abc" };
             Reply::reader(Response::new(200).close(), len, Read::chain(bytes, Failed))
         });
@@ -546,7 +549,9 @@ async fn zero_linger_still_finishes_the_response() {
         .await
         .unwrap();
     let mut app = App::default();
-    app.route("POST", "/", 10, |_| async { Response::new(403).into() });
+    app.route("POST", "/", BodyLimit(10), |_| async {
+        Response::new(403).into()
+    });
     let config = Config {
         linger_timeout: Duration::ZERO,
         ..Config::default()
@@ -585,7 +590,9 @@ async fn handler_panic_reports_connection_identity() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
-    app.route("GET", "/", 0, |_| async { panic!("test handler panic") });
+    app.route("GET", "/", BodyLimit(0), |_| async {
+        panic!("test handler panic")
+    });
     let mut server = Server::new(app);
     server.listener = LISTENER;
     let (stop, stopped) = oneshot::channel();
@@ -600,4 +607,39 @@ async fn handler_panic_reports_connection_identity() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     assert_eq!(PANICKED.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn partial_head_timeout_uses_configured_presentation() {
+    use straumr_server::{HeadErrors, HeadTimeouts};
+    let mut app = App::default();
+    app.permissive_cors();
+    for head_errors in [HeadErrors::Detailed, HeadErrors::Empty] {
+        let cfg = Config {
+            head_errors,
+            head_timeouts: HeadTimeouts {
+                head: SHORT,
+                idle: None,
+            },
+            ..Config::default()
+        };
+        let (s, mut peer) = tokio::io::duplex(512);
+        peer.write_all(b"GET /").await.unwrap();
+        assert!(
+            runtime::serve_connection(s, &app, cfg, ContextInfo::default())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let mut out = String::new();
+        peer.read_to_string(&mut out).await.unwrap();
+        match head_errors {
+            HeadErrors::Detailed => {
+                assert!(out.starts_with("HTTP/1.1 408"));
+                assert!(out.contains("connection: close"));
+                assert!(out.contains("access-control-allow-origin: *"));
+            }
+            HeadErrors::Empty => assert!(out.is_empty()),
+        }
+    }
 }

@@ -1,7 +1,7 @@
 //! Streaming application layer. Route handlers own their request. Read to EOF
 //! before committing uploads. Returning early abandons any remaining input.
-//! HTTP/1.0 clients get 505 for unknown-length replies (including SSE), after
-//! the handler runs. Use HTTP/1.1 between a reverse proxy and this server.
+//! Unknown-length replies use chunked framing for HTTP/1.1. For HTTP/1.0
+//! the connection closes to mark the end of the body.
 //!
 //! Set the route limit in bytes. For an upload, stream to temporary storage
 //! and publish only after the reader returns EOF. The same application runs
@@ -12,11 +12,11 @@
 //! work on every server.
 //!
 //! ```
-//! use straumr_server::{Response, web::{App, Config}};
+//! use straumr_server::{BodyLimit, Response, web::{App, Config}};
 //! use futures_lite::{AsyncReadExt, future::block_on};
 //!
 //! let mut app = App::default();
-//! app.route("POST", "/count", 1 << 34, |mut request| async move {
+//! app.route("POST", "/count", BodyLimit(1 << 34), |mut request| async move {
 //!     let mut buf = [0u8; 8192];
 //!     let mut size = 0u64;
 //!     loop {
@@ -31,7 +31,7 @@
 //! let bytes = block_on(app.exchange(input, Config::default())).unwrap();
 //! assert!(bytes.ends_with(b"\r\n\r\n3"));
 //! ```
-use crate::{OwnedRequestHead, Response, router::Router};
+use crate::{BodyLimit, OwnedRequestHead, Response, exchange::BodyBudget, router::Router};
 use futures_lite::{AsyncRead, AsyncReadExt, Stream, io::Cursor};
 use std::{
     any::Any,
@@ -219,7 +219,7 @@ impl AsyncRead for Incoming {
 /// Owned futures-io reader, suitable for forwarding directly to straumr-http.
 pub struct Body {
     source: Option<Reader>,
-    left: u64,
+    budget: BodyBudget,
     known: Option<u64>,
     failure: Arc<AtomicU16>,
 }
@@ -232,9 +232,7 @@ impl AsyncRead for Body {
         if self.failure.load(Ordering::Acquire) == 413 {
             return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
         }
-        let cap = buf
-            .len()
-            .min(self.left.saturating_add(1).try_into().unwrap_or(usize::MAX));
+        let cap = self.budget.read_size(buf.len());
         let n = ready!(
             Pin::new(
                 self.source
@@ -243,32 +241,31 @@ impl AsyncRead for Body {
             )
             .poll_read(cx, &mut buf[..cap])
         )?;
-        if n as u64 > self.left {
+        if self.budget.take(n).is_err() {
             self.failure.store(413, Ordering::Release);
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "route limit",
             )));
         }
-        self.left -= n as u64;
         Poll::Ready(Ok(n))
     }
 }
 impl From<Vec<u8>> for Body {
     fn from(data: Vec<u8>) -> Self {
         let len = data.len() as u64;
-        let mut body = Self::new(Box::new(Cursor::new(data)));
+        let mut body = Self::new(Box::new(Cursor::new(data)), Arc::default());
         body.known = Some(len);
         body
     }
 }
 impl Body {
-    fn new(source: Reader) -> Self {
+    fn new(source: Reader, failure: Arc<AtomicU16>) -> Self {
         Self {
             source: Some(source),
-            left: u64::MAX,
+            budget: BodyLimit(u64::MAX).streaming(),
             known: None,
-            failure: Arc::default(),
+            failure,
         }
     }
     /// Read synchronously, in a synchronous handler or layer, or on a thread
@@ -278,12 +275,12 @@ impl Body {
         BlockingBody(self)
     }
     /// Collect only up to the route limit and the caller's independent cap.
-    pub async fn collect(mut self, cap: usize) -> io::Result<Vec<u8>> {
-        self.left = self.left.min(cap as u64);
+    pub async fn collect(mut self, cap: BodyLimit) -> io::Result<Vec<u8>> {
+        self.budget.restrict_collection(cap);
         let mut data = Vec::new();
         // Incoming yields between packets. Growing the read buffer to its
         // capacity on each poll would repeatedly clear the same spare bytes.
-        let mut buf = vec![0; cap.clamp(1, drive::BLOCK)];
+        let mut buf = vec![0; self.budget.read_size(drive::BLOCK)];
         loop {
             let n = self.read(&mut buf).await?;
             if n == 0 {
@@ -293,11 +290,11 @@ impl Body {
         }
     }
     #[cfg(feature = "json")]
-    pub async fn json<T: serde::de::DeserializeOwned>(self, cap: usize) -> io::Result<T> {
+    pub async fn json<T: serde::de::DeserializeOwned>(self, cap: BodyLimit) -> io::Result<T> {
         serde_json::from_slice(&self.collect(cap).await?).map_err(io::Error::other)
     }
     #[cfg(feature = "form")]
-    pub async fn form<T: serde::de::DeserializeOwned>(self, cap: usize) -> io::Result<T> {
+    pub async fn form<T: serde::de::DeserializeOwned>(self, cap: BodyLimit) -> io::Result<T> {
         serde_urlencoded::from_bytes(&self.collect(cap).await?).map_err(io::Error::other)
     }
 }
@@ -390,22 +387,28 @@ impl Request {
     }
 }
 
+// The response owns the buffered bytes or stream length. Only the constructors
+// below set framing, so middleware cannot detach a source from its declaration.
+enum ReplyBody {
+    Buffered,
+    Stream(Source),
+    Upgrade(Upgrade),
+}
+
+/// A buffered response, a response with a producer, or a protocol handoff.
+/// Use [Self::header] to add fields without replacing the body or its framing.
 pub struct Reply {
-    pub response: Response,
-    source: Option<Source>,
-    upgrade: Option<Upgrade>,
+    response: Response,
+    body: ReplyBody,
     error: Option<io::Error>,
     offload: Option<(Arc<sync::Workers>, Threads, ContextInfo)>,
 }
 impl From<Response> for Reply {
     fn from(response: Response) -> Self {
-        Self {
-            response,
-            source: None,
-            upgrade: None,
-            error: None,
-            offload: None,
+        if response.body_bytes().is_none() || response.status() == 101 {
+            return Self::invalid("a stream or upgrade needs a producer or handoff");
         }
+        Self::new(response, ReplyBody::Buffered)
     }
 }
 /// A 500, or the 400, 408 or 413 of a request body that could not be read.
@@ -423,18 +426,51 @@ impl<T: Into<Reply>> From<io::Result<T>> for Reply {
     }
 }
 impl Reply {
+    fn new(response: Response, body: ReplyBody) -> Self {
+        Self {
+            response,
+            body,
+            error: None,
+            offload: None,
+        }
+    }
+    fn invalid(message: &'static str) -> Self {
+        let mut reply = Self::new(crate::invalid_response(), ReplyBody::Buffered);
+        reply.error = Some(io::Error::new(io::ErrorKind::InvalidInput, message));
+        reply
+    }
+    fn handoff(response: Response, upgrade: Upgrade) -> Self {
+        if !matches!(response.body_bytes(), Some([]))
+            || !matches!(response.status(), 101 | 200..=299)
+        {
+            return Self::invalid("a handoff needs a bodyless 101 or CONNECT success");
+        }
+        Self::new(response, ReplyBody::Upgrade(upgrade))
+    }
+    /// Inspect the response, including its framing and any buffered content.
+    pub fn response(&self) -> &Response {
+        &self.response
+    }
+    /// Append a response header with the same checks as [Response::header].
+    #[must_use]
+    pub fn header(mut self, name: &str, value: impl AsRef<[u8]>) -> Self {
+        self.response = self.response.header(name, value);
+        self
+    }
     /// The error a handler returned in place of a reply. The client never
     /// sees it.
     pub fn error(&self) -> Option<&io::Error> {
         self.error.as_ref()
     }
     fn body(head: Response, len: Option<u64>, source: Source) -> Self {
-        let mut reply = Self::from(match len {
+        if head.status() == 101 {
+            return Self::invalid("a switching response cannot carry a stream");
+        }
+        let response = match len {
             Some(n) => head.content_length(n),
             None => head.chunked(),
-        });
-        reply.source = Some(source);
-        reply
+        };
+        Self::new(response, ReplyBody::Stream(source))
     }
     /// A known-length source must reach EOF immediately after its last byte.
     /// The driver verifies EOF before writing the final block, so a late
@@ -467,10 +503,10 @@ impl Reply {
     ///
     /// ```
     /// use std::io::Write;
-    /// use straumr_server::{Response, web::{App, Reply}};
+    /// use straumr_server::{BodyLimit, Response, web::{App, Reply}};
     ///
     /// let mut app = App::default();
-    /// app.blocking_route("GET", "/numbers", 0, |_| {
+    /// app.blocking_route("GET", "/numbers", BodyLimit(0), |_| {
     ///     Reply::writer(Response::new(200), None, |out| {
     ///         (0..3).try_for_each(|n| writeln!(out, "{n}"))
     ///     })
@@ -490,10 +526,10 @@ impl Reply {
     ///
     /// ```
     /// use std::time::Duration;
-    /// use straumr_server::web::{App, Reply, headers};
+    /// use straumr_server::{BodyLimit, web::{App, Reply, headers}};
     ///
     /// let mut app = App::default();
-    /// app.blocking_route("GET", "/clock", 0, |req| {
+    /// app.blocking_route("GET", "/clock", BodyLimit(0), |req| {
     ///     let info = req.info;
     ///     Reply::events(move |out| {
     ///         while !info.wait_stop(Duration::from_secs(1)) {
@@ -525,9 +561,7 @@ impl Reply {
     /// with Response::switching_protocols. State crosses the boundary once
     /// the driver has flushed the handshake. Downcast it in the callback.
     pub fn upgrade(response: Response, state: impl Any + Send) -> Self {
-        let mut reply = Self::from(response);
-        reply.upgrade = Some(Upgrade::State(Box::new(state)));
-        reply
+        Self::handoff(response, Upgrade::State(Box::new(state)))
     }
     /// Let a closure take the connection over on [`blocking::Server`]. It runs
     /// on the connection's thread once the handshake response is sent. The
@@ -535,11 +569,11 @@ impl Reply {
     /// Response::switching_protocols. Other drivers answer 500.
     ///
     /// ```
-    /// use straumr_server::{Response, web::{App, Reply}};
+    /// use straumr_server::{BodyLimit, Response, web::{App, Reply}};
     /// use straumr_ws::{Connection, ServerHandshake, blocking::WebSocket};
     ///
     /// let mut app = App::default();
-    /// app.blocking_route("GET", "/ws", 0, |req| {
+    /// app.blocking_route("GET", "/ws", BodyLimit(0), |req| {
     ///     let h = req.head.view();
     ///     let ws = match ServerHandshake::from_request(h.method_str(), h.target(), h.headers()) {
     ///         Ok(ws) => ws,
@@ -557,9 +591,7 @@ impl Reply {
         response: Response,
         session: impl FnOnce(Upgraded<blocking::Stream>) -> io::Result<()> + Send + 'static,
     ) -> Self {
-        let mut reply = Self::from(response);
-        reply.upgrade = Some(Upgrade::Takeover(Box::new(session)));
-        reply
+        Self::handoff(response, Upgrade::Takeover(Box::new(session)))
     }
     /// Keep the connection on [`blocking::Server`] without a thread of its
     /// own. `open` runs once the handshake response is sent, and returns the
@@ -571,12 +603,12 @@ impl Reply {
     ///
     /// ```
     /// use std::{io, sync::{Arc, Mutex}};
-    /// use straumr_server::{Response, web::{App, Reply, blocking::{Event, Next, Notify}}};
+    /// use straumr_server::{BodyLimit, Response, web::{App, Reply, blocking::{Event, Next, Notify}}};
     /// use straumr_ws::{Connection, Message, blocking::WebSocket};
     ///
     /// let mut app = App::default();
     /// let subscribers = Arc::new(Mutex::new(Vec::<Notify>::new()));
-    /// app.blocking_route("GET", "/ws", 0, move |req| {
+    /// app.blocking_route("GET", "/ws", BodyLimit(0), move |req| {
     ///     let subscribers = subscribers.clone();
     ///     let h = req.head.view();
     ///     let Ok(ws) = straumr_ws::ServerHandshake::from_request(h.method_str(), h.target(), h.headers()) else {
@@ -610,27 +642,23 @@ impl Reply {
         + Send
         + 'static,
     ) -> Self {
-        let mut reply = Self::from(response);
         let open: Opening = Box::new(move |up, notify| {
             open(up, notify).map(|s| Box::new(s) as Box<dyn blocking::Session>)
         });
-        reply.upgrade = Some(Upgrade::Session(open));
-        reply
+        Self::handoff(response, Upgrade::Session(open))
     }
-    pub fn into_reader(self) -> impl AsyncRead + Unpin + Send {
+    pub fn into_reader(mut self) -> impl AsyncRead + Unpin + Send {
         static WORKERS: std::sync::LazyLock<Arc<sync::Workers>> =
             std::sync::LazyLock::new(Arc::default);
-        self.source.map_or_else(
-            || {
-                Box::new(Cursor::new(
-                    self.response.body_bytes().unwrap_or_default().to_vec(),
-                )) as Reader
-            },
-            |source| match self.offload {
+        match self.body {
+            ReplyBody::Buffered | ReplyBody::Upgrade(_) => {
+                Box::new(Cursor::new(self.response.take_body().unwrap())) as Reader
+            }
+            ReplyBody::Stream(source) => match self.offload {
                 Some((workers, threads, info)) => source.into_async(&workers, &threads, &info),
                 None => source.into_async(&WORKERS, &Threads::shared(), &ContextInfo::default()),
             },
-        )
+        }
     }
     #[cfg(feature = "json")]
     pub fn json(status: u16, value: &impl serde::Serialize) -> serde_json::Result<Self> {
@@ -663,9 +691,13 @@ impl Next {
         }
     }
 }
+struct RouteEntry {
+    limit: BodyLimit,
+    handler: Handler,
+}
 #[derive(Default)]
 pub struct App {
-    routes: Router<(u64, Handler)>,
+    routes: Router<RouteEntry>,
     layers: Vec<Layer>,
     cors: bool,
     workers: Arc<sync::Workers>,
@@ -690,13 +722,16 @@ impl App {
         &mut self,
         method: &str,
         path: &str,
-        max_body: u64,
+        limit: BodyLimit,
         handler: impl Fn(Request) -> F + Send + Sync + 'static,
     ) {
         self.routes.insert_app(
             method,
             path,
-            (max_body, Arc::new(move |req| Box::pin(handler(req)))),
+            RouteEntry {
+                limit,
+                handler: Arc::new(move |req| Box::pin(handler(req))),
+            },
         );
     }
     /// Invoke the same application stack without HTTP serialization.
@@ -728,17 +763,18 @@ impl App {
         let mut reply = next.run(req).await;
         let status = failure.load(Ordering::Acquire);
         if status != 0 {
-            if reply.response.status() < 400 || reply.source.is_some() || reply.error.is_some() {
+            if reply.response.status() < 400
+                || !matches!(reply.body, ReplyBody::Buffered)
+                || reply.error.is_some()
+            {
                 let error = reply.error.take();
                 reply = Response::new(status).into();
                 reply.error = error;
             }
             reply.response = reply.response.close();
         }
-        if reply
-            .source
-            .as_ref()
-            .is_some_and(|source| !matches!(source, Source::Async(_)))
+        if let ReplyBody::Stream(source) = &reply.body
+            && !matches!(source, Source::Async(_))
         {
             reply.offload = Some((
                 std::sync::Arc::<_>::clone(&self.workers),
@@ -763,13 +799,12 @@ impl App {
             return Err(Box::new(Response::new(415)));
         }
         let matched = self.routes.resolve(&head).map_err(Box::new)?;
-        let (limit, handler) = matched.value;
-        if head.content_length().is_some_and(|n| n > *limit)
-            || req.body.known.is_some_and(|n| n > *limit)
-        {
-            return Err(Box::new(Response::new(413)));
-        }
-        req.body.left = *limit;
+        let RouteEntry { limit, handler } = matched.value;
+        let budget = limit.streaming();
+        budget
+            .admit(head.framing(), req.body.known)
+            .map_err(|_| Box::new(Response::new(413)))?;
+        req.body.budget = budget;
         req.params = matched
             .params
             .into_iter()

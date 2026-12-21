@@ -166,7 +166,7 @@ impl Reply {
         config: Config,
     ) -> io::Result<()> {
         thread::sleep(self.head_delay);
-        let Some(mut response) = self.response else {
+        let Some(response) = self.response else {
             if reset {
                 return Ok(());
             }
@@ -174,18 +174,12 @@ impl Reply {
         };
         let date = crate::clock::date((config.wall_time)());
         let mut out = Vec::new();
-        let plan = match conn.respond_head_dated(&response, Some(&date), &mut out) {
-            Ok(plan) => plan,
-            Err(_) => {
+        let (plan, response) =
+            crate::exchange::head_out(conn, Ok(response), &date, &mut out, |error| {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStubFailed {
-                    kind: io::ErrorKind::Other,
+                    kind: error.kind(),
                 });
-                out.clear();
-                response = crate::invalid_response();
-                conn.respond_head_dated(&response, Some(&date), &mut out)
-                    .map_err(io::Error::other)?
-            }
-        };
+            })?;
         stream.write_all(&out)?;
         // The plan alone says whether a body follows (none for HEAD).
         let chunks = match plan {
@@ -461,6 +455,7 @@ fn collect_call(
 ) -> io::Result<()> {
     let counts = pending.counts;
     let mut head = None;
+    let mut budget = config.collection_limit.collection();
     let mut body = Vec::new();
     let mut deadline = Deadline::new((config.clock)(), config.head_timeouts.head);
     loop {
@@ -478,9 +473,7 @@ fn collect_call(
                 pending.active = true;
                 let expects_continue = request.expects_continue();
                 head = Some(request.to_owned());
-                if matches!(request.framing(), crate::BodyFraming::Length(n)
-                    if n > config.collection_limit as u64)
-                {
+                if budget.admit(request.framing(), None).is_err() {
                     break;
                 }
                 deadline = Deadline::new((config.clock)(), config.body_timeout);
@@ -491,7 +484,7 @@ fn collect_call(
                 }
             }
             Ok(ServerEvent::Body(chunk)) => {
-                if chunk.len() > config.collection_limit - body.len() {
+                if budget.take(chunk.len()).is_err() {
                     break;
                 }
                 body.extend_from_slice(chunk);
@@ -545,28 +538,54 @@ fn collect_call(
                 return reply.send(stream, conn, config);
             }
             Ok(ServerEvent::NeedInput) => {
-                stream.set_read_timeout(Some(deadline.left((config.clock)())?))?;
-                let buf = conn.read_buf();
-                match stream.read(buf) {
+                let result = crate::clock::socket_attempt(
+                    || deadline.left((config.clock)()),
+                    |timeout| {
+                        stream.set_read_timeout(Some(timeout))?;
+                        Ok(stream.read(conn.read_buf()))
+                    },
+                );
+                match result {
                     Ok(0) => conn.feed_eof(),
                     Ok(n) => conn.commit(n),
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) if head.is_none() && e.kind() == io::ErrorKind::TimedOut => {
+                        return head_failure(
+                            stream,
+                            conn,
+                            config,
+                            crate::exchange::HeadFailure::Timeout,
+                        );
+                    }
                     Err(e) => return Err(e),
                 }
             }
             Ok(_) => return Ok(()),
+            Err(error) if head.is_none() => {
+                return head_failure(
+                    stream,
+                    conn,
+                    config,
+                    crate::exchange::HeadFailure::Parse(error),
+                );
+            }
             Err(error) => {
                 pending.cause = io::ErrorKind::InvalidData;
-                let mut out = Vec::new();
-                conn.respond(&Response::from_error(&error), &mut out)
-                    .map_err(io::Error::other)?;
-                return stream.write_all(&out);
+                return Reply::new(Response::from_error(&error)).send(stream, conn, config);
             }
         }
     }
     pending.cause = io::ErrorKind::InvalidData;
-    let mut out = Vec::new();
-    conn.respond(&Response::from_error(&HttpError::BodyTooLarge), &mut out)
-        .map_err(io::Error::other)?;
-    stream.write_all(&out)
+    Reply::new(Response::from_error(&HttpError::BodyTooLarge)).send(stream, conn, config)
+}
+
+fn head_failure(
+    stream: &mut TcpStream,
+    conn: &mut ServerConn,
+    config: Config,
+    failure: crate::exchange::HeadFailure,
+) -> io::Result<()> {
+    if let Some(response) = config.head_errors.response(conn, failure) {
+        Reply::new(response).send(stream, conn, config)?;
+    }
+    Ok(())
 }

@@ -9,7 +9,7 @@
 //!
 //! ```no_run
 //! use std::{sync::mpsc, time::{Duration, Instant}};
-//! use straumr_server::{Limits, Response, blocking::*};
+//! use straumr_server::{BodyLimit, Limits, Response, blocking::*};
 //!
 //! fn serve(queue: mpsc::SyncSender<(Vec<u8>, mpsc::Sender<Response>)>) -> std::io::Result<usize> {
 //!     let config = Config {
@@ -22,7 +22,7 @@
 //!         body_timeout: Duration::from_secs(120),
 //!         write_timeout: Duration::from_secs(300),
 //!         limits: Limits::new().with_max_body(u64::MAX),
-//!         collection_limit: 1024,
+//!         collection_limit: BodyLimit(1024),
 //!         ..Config::default()
 //!     };
 //!     Server::bind("127.0.0.1:8080", config)?.serve_with_context(move |head, _| {
@@ -69,7 +69,10 @@
 //! read failure, reset, failed interim write or expired connection can drop
 //! a body callback without running it.
 
-use crate::{BodyFraming, RequestHead, Response, ServerConn, ServerEvent};
+use crate::{
+    BodyFraming, BodyLimit, HeadErrors, RequestHead, Response, ServerConn, ServerEvent,
+    exchange::{BodyBudget, HeadFailure, head_out},
+};
 mod context;
 pub(crate) mod endpoint;
 pub(crate) mod listener;
@@ -132,16 +135,6 @@ pub enum ConnectionPolicy {
     CancelOnDisconnect,
 }
 
-/// Handling of invalid heads, before the application sees a request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HeadErrors {
-    /// Include parser detail and answer partial head timeouts with 408.
-    Detailed,
-    /// Close on timeout, incomplete EOF or HTTP/2 preface. Empty error
-    /// responses, with unsupported versions and transfer codings mapped to 400.
-    Empty,
-}
-
 /// Limits for each transport phase. The head budget includes keep-alive idle time.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -153,7 +146,7 @@ pub struct Config {
     pub limits: crate::Limits,
     /// Independent maximum bytes to collect after admission. This lets
     /// routing inspect a declared length above the application limit.
-    pub collection_limit: usize,
+    pub collection_limit: BodyLimit,
     pub head_errors: HeadErrors,
     /// Let the handler see unknown expectations instead of sending 417.
     pub route_unknown_expectations: bool,
@@ -194,8 +187,7 @@ impl Default for Config {
             linger_bytes: crate::clock::DEFAULT_LINGER_BYTES,
             connection: ConnectionPolicy::Close,
             tcp: crate::TcpOptions::default(),
-            collection_limit: usize::try_from(crate::Limits::new().max_body())
-                .expect("default body limit fits usize"),
+            collection_limit: BodyLimit(crate::Limits::new().max_body()),
             head_errors: HeadErrors::Detailed,
             route_unknown_expectations: false,
             admission: crate::Admission {
@@ -463,6 +455,7 @@ impl<'a> Driver<'a> {
         stream: &mut impl Stream,
         conn: &mut ServerConn,
         deadline: Deadline,
+        mut budget: BodyBudget,
     ) -> Result<Vec<u8>, BodyError> {
         let mut body = Vec::new();
         loop {
@@ -471,9 +464,7 @@ impl<'a> Driver<'a> {
             self.left(deadline).map_err(|_| BodyError::Timeout)?;
             match event {
                 ServerEvent::Body(bytes) => {
-                    if bytes.len() > self.config.collection_limit - body.len() {
-                        return Err(BodyError::TooLarge);
-                    }
+                    budget.take(bytes.len()).map_err(|_| BodyError::TooLarge)?;
                     body.extend_from_slice(bytes);
                 }
                 ServerEvent::RequestEnd => return Ok(body),
@@ -499,29 +490,25 @@ impl<'a> Driver<'a> {
         &self,
         stream: &mut impl Stream,
         conn: &mut ServerConn,
-        mut response: Response,
+        response: Response,
     ) -> io::Result<()> {
         self.phase(Phase::Response);
         let deadline = Deadline::new(self.now(), self.config.write_timeout);
         let mut out = Vec::new();
         let date = crate::clock::date((self.config.wall_time)());
-        let result = if response.body_bytes().is_none() || response.status() < 200 {
-            Err(crate::HttpError::InvalidState(
-                "blocking driver requires a buffered final response",
+        let candidate = if response.body_bytes().is_none() || response.status() < 200 {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                crate::HttpError::InvalidState(
+                    "blocking driver requires a buffered final response",
+                ),
             ))
         } else {
-            conn.respond_head_dated(&response, Some(&date), &mut out)
+            Ok(response)
         };
-        let plan = match result {
-            Ok(plan) => plan,
-            Err(error) => {
-                self.failure(Phase::Response, io::Error::other(error));
-                out.clear();
-                response = crate::invalid_response();
-                conn.respond_head_dated(&response, Some(&date), &mut out)
-                    .map_err(io::Error::other)?
-            }
-        };
+        let (plan, response) = head_out(conn, candidate, &date, &mut out, |error| {
+            self.failure(Phase::Response, error);
+        })?;
         let body = if plan == crate::BodyPlan::Raw {
             response.body_bytes().unwrap_or_default()
         } else {
@@ -577,20 +564,15 @@ impl<'a> Driver<'a> {
         &self,
         stream: &mut impl Stream,
         conn: &mut ServerConn,
-        error: Option<crate::HttpError>,
+        error: HeadFailure,
     ) -> io::Result<()> {
         self.remaining()?;
         if self.slot().is_some_and(|s| !s.transition(false)) {
             return Ok(());
         }
-        let Some(response) = self.config.head_errors.response(error) else {
+        let Some(response) = self.config.head_errors.response(conn, error) else {
             return Ok(());
         };
-        if matches!(conn.progress(), crate::Progress::Head) {
-            conn.feed_eof();
-            drop(conn.poll());
-        }
-        conn.set_keep_alive(false);
         self.send(stream, conn, response)?;
         self.close(stream, true)
     }
@@ -610,9 +592,8 @@ impl<'a> Driver<'a> {
         let start = self.now();
         let deadline = Deadline::new(start, config.body_timeout);
         self.phase(Phase::Body);
-        let over_limit =
-            matches!(framing, BodyFraming::Length(n) if n > config.collection_limit as u64);
-        let body = if over_limit {
+        let budget = config.collection_limit.collection();
+        let body = if budget.admit(framing, None).is_err() {
             Err(BodyError::TooLarge)
         } else {
             if expect {
@@ -627,7 +608,7 @@ impl<'a> Driver<'a> {
                 )?;
                 self.phase(Phase::Body);
             }
-            self.collect(stream, conn, deadline)
+            self.collect(stream, conn, deadline, budget)
         };
         self.remaining()?;
         match body {
@@ -673,13 +654,7 @@ impl<'a> Driver<'a> {
                 self.remaining()?;
                 if head_deadline.left(self.now()).is_err() {
                     self.failure(Phase::Head, io::ErrorKind::TimedOut.into());
-                    if matches!(
-                        conn.progress(),
-                        crate::Progress::Idle | crate::Progress::Closed
-                    ) {
-                        return Ok(());
-                    }
-                    return self.head_error(stream, &mut conn, None);
+                    return self.head_error(stream, &mut conn, HeadFailure::Timeout);
                 }
                 match event {
                     Ok(ServerEvent::Request(head)) => {
@@ -725,10 +700,7 @@ impl<'a> Driver<'a> {
                                 return Err(e);
                             }
                             self.failure(Phase::Head, e);
-                            if conn.progress() != crate::Progress::Head {
-                                return Ok(());
-                            }
-                            return self.head_error(stream, &mut conn, None);
+                            return self.head_error(stream, &mut conn, HeadFailure::Timeout);
                         }
                         if waiting_for_head {
                             waiting_for_head = false;
@@ -737,7 +709,9 @@ impl<'a> Driver<'a> {
                     }
                     Ok(ServerEvent::RequestEnd) => continue,
                     Ok(ServerEvent::Closed) => return Ok(()),
-                    Err(error) => return self.head_error(stream, &mut conn, Some(error)),
+                    Err(error) => {
+                        return self.head_error(stream, &mut conn, HeadFailure::Parse(error));
+                    }
                     _ => return Err(io::Error::other("unexpected HTTP head state")),
                 }
             };
@@ -766,19 +740,5 @@ impl<'a> Driver<'a> {
 #[cfg(test)]
 mod tests;
 
-impl HeadErrors {
-    pub(crate) fn response(self, error: Option<crate::HttpError>) -> Option<Response> {
-        use crate::HttpError::*;
-        Some(match (self, error) {
-            (HeadErrors::Detailed, Some(e)) => Response::from_error(&e),
-            (HeadErrors::Detailed, None) => Response::new(408),
-            (HeadErrors::Empty, None | Some(UnexpectedEof | Http2Preface)) => return None,
-            (HeadErrors::Empty, Some(UnsupportedVersion | UnsupportedTransferEncoding)) => {
-                Response::new(400)
-            }
-            (HeadErrors::Empty, Some(e)) => Response::new(e.status().unwrap_or(400)),
-        })
-    }
-}
 #[cfg(feature = "web")]
 pub(crate) mod adapter;

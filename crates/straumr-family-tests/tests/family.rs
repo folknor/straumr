@@ -11,7 +11,7 @@ use std::{
 use straumr_http::{self as http, Body, Method, Protocol, Request, TlsPolicy};
 use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
 use straumr_server::{
-    Response,
+    BodyLimit, Response,
     tls::{Acceptor, Identity},
     web::{self, App, Reply},
 };
@@ -34,20 +34,24 @@ fn ureq_agent(roots: RootCertStore) -> ureq::Agent {
 
 fn app() -> App {
     let mut app = App::default();
-    app.route("GET", "/", 0, |_| async {
+    app.route("GET", "/", BodyLimit(0), |_| async {
         Response::text(200, "family").into()
     });
     app.route(
         "POST",
         "/echo",
-        PAYLOAD.len() as u64,
+        BodyLimit(PAYLOAD.len() as u64),
         |request| async move {
             assert_eq!(request.head.view().content_length(), None);
             assert_eq!(
                 request.head.view().header_str("transfer-encoding"),
                 Some("chunked")
             );
-            let data = request.body.collect(PAYLOAD.len()).await.unwrap();
+            let data = request
+                .body
+                .collect(BodyLimit(PAYLOAD.len() as u64))
+                .await
+                .unwrap();
             Reply::reader(Response::new(200), None, io::Cursor::new(data))
         },
     );

@@ -2,7 +2,7 @@
 #![cfg(all(feature = "tokio", feature = "json", feature = "form"))]
 
 use straumr_server::{
-    Response,
+    BodyLimit, Response,
     web::{runtime::Server, *},
 };
 use tokio::{
@@ -21,8 +21,12 @@ async fn shared_receiver_on_two_listeners() {
         assert_eq!(headers::bearer(&req.head.view()), Some("test"));
         next.run(req).await
     });
-    app.route("POST", "/v1/events", 1 << 20, |req| async move {
-        let event = req.body.json::<serde_json::Value>(1 << 20).await.unwrap();
+    app.route("POST", "/v1/events", BodyLimit(1 << 20), |req| async move {
+        let event = req
+            .body
+            .json::<serde_json::Value>(BodyLimit(1 << 20))
+            .await
+            .unwrap();
         Reply::json(200, &event).unwrap()
     });
     let first = Server::new(app);
@@ -54,10 +58,10 @@ async fn shared_receiver_on_two_listeners() {
 #[tokio::test(flavor = "current_thread")]
 async fn portal_over_unix() {
     let mut app = App::default();
-    app.route("POST", "/api/login", 128, |req| async move {
+    app.route("POST", "/api/login", BodyLimit(128), |req| async move {
         let fields = req
             .body
-            .form::<std::collections::HashMap<String, String>>(128)
+            .form::<std::collections::HashMap<String, String>>(BodyLimit(128))
             .await
             .unwrap();
         assert_eq!(fields["name"], "Portal User");
@@ -68,7 +72,7 @@ async fn portal_over_unix() {
             )
             .into()
     });
-    app.route("GET", "/assets/*path", 0, |req| async move {
+    app.route("GET", "/assets/*path", BodyLimit(0), |req| async move {
         assert_eq!(headers::cookie(&req.head.view(), "sid"), Some("example"));
         assert_eq!(req.param("path"), Some("index.html"));
         files::embedded(
@@ -81,7 +85,7 @@ async fn portal_over_unix() {
             }],
         )
     });
-    app.route("GET", "/api/events", 0, |_| async {
+    app.route("GET", "/api/events", BodyLimit(0), |_| async {
         let (mut tx, reply) = runtime::sse();
         tx.write_all(headers::event(Some("1"), None, "ready").unwrap().as_bytes())
             .await
@@ -119,25 +123,34 @@ async fn gateway_upload_sizes() {
         "--file\r\nContent-Disposition: form-data; name=doc; filename=invoice.pdf\r\n\r\n";
     const END: &str = "\r\n--file--\r\n";
     let mut app = App::default();
-    app.route("POST", "/documents", 52 << 20, |req| async move {
-        let mut upload = Multipart::new(req, multipart::Limits::default()).unwrap();
-        let mut n = 0;
-        let mut count = 0;
-        while let Some(event) = upload.next().await.unwrap() {
-            match event {
-                Event::Start { name, filename, .. } => {
-                    assert_eq!(name, "doc");
-                    assert_eq!(filename.as_deref(), Some("invoice.pdf"));
+    app.route(
+        "POST",
+        "/documents",
+        BodyLimit(52 << 20),
+        |req| async move {
+            let mut upload = Multipart::new(req, multipart::Limits::default()).unwrap();
+            let mut n = 0;
+            let mut count = 0;
+            while let Some(event) = upload.next().await.unwrap() {
+                match event {
+                    Event::Start { name, filename, .. } => {
+                        assert_eq!(name, "doc");
+                        assert_eq!(filename.as_deref(), Some("invoice.pdf"));
+                    }
+                    Event::Data(chunk) => n += chunk.len(),
+                    Event::End => count += 1,
                 }
-                Event::Data(chunk) => n += chunk.len(),
-                Event::End => count += 1,
             }
-        }
-        assert_eq!((n, count), (FILE, 1));
-        Response::new(204).into()
-    });
-    app.route("POST", "/sync", JSON as u64, |req| async move {
-        let value = req.body.json::<serde_json::Value>(JSON).await.unwrap();
+            assert_eq!((n, count), (FILE, 1));
+            Response::new(204).into()
+        },
+    );
+    app.route("POST", "/sync", BodyLimit(JSON as u64), |req| async move {
+        let value = req
+            .body
+            .json::<serde_json::Value>(BodyLimit(JSON as u64))
+            .await
+            .unwrap();
         assert_eq!(value["ok"], true);
         Response::new(204).close().into()
     });

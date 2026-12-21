@@ -177,7 +177,7 @@ mod drive {
     use super::measure;
     use futures_lite::{future::block_on, io::Cursor};
     use straumr_server::{
-        Response,
+        BodyLimit, Response,
         web::{App, Config, Reply},
     };
 
@@ -200,8 +200,8 @@ mod drive {
     #[test]
     fn test_connection_reuses_response_and_upload_buffers() {
         let mut app = App::default();
-        app.route("POST", "/echo", 1 << 20, |r| async move {
-            let data = r.body.collect(128).await.unwrap_or_default();
+        app.route("POST", "/echo", BodyLimit(1 << 20), |r| async move {
+            let data = r.body.collect(BodyLimit(128)).await.unwrap_or_default();
             Reply::stream(Response::new(200), None, Cursor::new(data))
         });
         let run = |n: usize| {

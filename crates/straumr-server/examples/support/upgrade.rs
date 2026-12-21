@@ -1,11 +1,11 @@
 use straumr_server::{
-    Response,
+    BodyLimit, Response,
     web::{App, Reply},
 };
 use straumr_ws::{self as ws, ServerHandshake};
 
 pub fn echo_route(app: &mut App) {
-    app.route("GET", "/ws", 0, |request| async move {
+    app.route("GET", "/ws", BodyLimit(0), |request| async move {
         let head = request.head.view();
         match ServerHandshake::from_request(head.method_str(), head.target(), head.headers()) {
             Ok(handshake) => Reply::upgrade(

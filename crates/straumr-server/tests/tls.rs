@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 use straumr_server::{
-    Response,
+    BodyLimit, Response,
     blocking::{self, BodyError, ConnectionPolicy, Decision, ListenerEvent, Phase},
     tls::{Acceptor, Identity, Info},
     web::{self, App, ContextInfo, Reply, runtime},
@@ -80,10 +80,10 @@ impl Running {
 
 fn app() -> App {
     let mut app = App::default();
-    app.route("GET", "/", 0, |req| async move {
+    app.route("GET", "/", BodyLimit(0), |req| async move {
         Response::text(200, &describe(req.info.tls.as_deref())).into()
     });
-    app.route("GET", "/broken", 0, |_| async {
+    app.route("GET", "/broken", BodyLimit(0), |_| async {
         struct Broken;
         impl Read for Broken {
             fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
@@ -96,7 +96,7 @@ fn app() -> App {
             Read::chain(&b"part"[..], Broken),
         )
     });
-    app.route("GET", "/ws", 0, |req| async move {
+    app.route("GET", "/ws", BodyLimit(0), |req| async move {
         Reply::upgrade(switch(&req), ())
     });
     app
@@ -171,7 +171,7 @@ fn start(kind: Kind, acceptor: Acceptor, handshake: Duration, connections: usize
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let mut app = app();
-            app.blocking_route("GET", "/wss", 0, |req| {
+            app.blocking_route("GET", "/wss", BodyLimit(0), |req| {
                 Reply::takeover(switch(&req), echo_blocking)
             });
             let mut server = web::blocking::Server::new(app).tls(listener, acceptor);

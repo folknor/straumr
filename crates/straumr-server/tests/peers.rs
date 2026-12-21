@@ -5,7 +5,7 @@ use std::{
     thread,
     time::Duration,
 };
-use straumr_server::{Response, blocking::Stream, web::*};
+use straumr_server::{BodyLimit, Response, blocking::Stream, web::*};
 
 fn socket() -> (TcpListener, std::net::SocketAddr) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -20,11 +20,11 @@ fn config() -> Config {
 }
 fn app() -> App {
     let mut app = App::default();
-    app.route("GET", "/callback", 0, |req| async move {
+    app.route("GET", "/callback", BodyLimit(0), |req| async move {
         assert_eq!(req.head.view().query(), Some("code=x&state=y"));
         Response::text(200, "done").into()
     });
-    app.sync_route("POST", "/echo", 4096, 2, |req| {
+    app.sync_route("POST", "/echo", BodyLimit(4096), 2, |req| {
         let mut data = Vec::new();
         req.body.blocking().read_to_end(&mut data).unwrap();
         Reply::reader(Response::new(200), None, std::io::Cursor::new(data))
@@ -80,7 +80,7 @@ fn websocket() {
     let (l, a) = socket();
     let mut peer = TcpStream::connect(a).unwrap();
     let mut server = App::default();
-    server.route("GET", "/", 0, |req| async move {
+    server.route("GET", "/", BodyLimit(0), |req| async move {
         let h = req.head.view();
         let accepted =
             ServerHandshake::from_request(h.method_str(), h.target(), h.headers()).unwrap();

@@ -1,7 +1,7 @@
 #![cfg(all(feature = "web", feature = "tokio", target_os = "linux"))]
 use std::time::Duration;
 use straumr_server::{
-    Response,
+    BodyLimit, Response,
     web::{App, Reply, runtime::Server},
 };
 use tokio::{
@@ -36,7 +36,9 @@ async fn scale_idle() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
-    app.route("GET", "/", 0, |_| async { Response::new(204).into() });
+    app.route("GET", "/", BodyLimit(0), |_| async {
+        Response::new(204).into()
+    });
     let mut server = Server::new(app);
     server.admission.max_connections = 10000;
     server.config.head_timeouts.idle = Some(Duration::from_secs(180));
@@ -84,7 +86,7 @@ async fn scale_stream() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
-    app.route("POST", "/", N, |mut req| async move {
+    app.route("POST", "/", BodyLimit(N), |mut req| async move {
         use futures_lite::AsyncReadExt;
         let mut buf = vec![0; 32768];
         let mut total = 0;

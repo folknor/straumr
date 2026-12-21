@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use straumr_server::blocking::{
     BodyError, Config, ConnectionPolicy, Decision, ListenerEvent, Server, Stream, serve_connection,
 };
-use straumr_server::{RequestHead, Response};
+use straumr_server::{BodyLimit, RequestHead, Response};
 
 type Answer = Decision<fn(Result<Vec<u8>, BodyError>) -> Response>;
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
@@ -438,7 +438,7 @@ fn large_declared_length_and_unknown_expectation_can_reach_application_policy() 
             .try_with_max_field_line(size)
             .unwrap()
             .with_max_body(u64::MAX),
-        collection_limit: 256 * 1024 * 1024,
+        collection_limit: BodyLimit(256 * 1024 * 1024),
         route_unknown_expectations: true,
         ..Config::default()
     };

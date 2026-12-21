@@ -44,7 +44,13 @@ fn main() -> std::io::Result<()> {
 `Config` holds the parser limits, a collection limit for admitted bodies,
 and a time budget per phase. Use the `Limits::try_with_*` setters for
 configuration values that need range validation. The blocking server and
-stub both use `Config::collection_limit`.
+stub both use `Config::collection_limit`. Set this, each web route limit, and
+the cap passed to `Body::collect` in decoded bytes with `BodyLimit(n)`. Collecting
+after a partial read still respects the route's remaining budget.
+
+All three drivers use `HeadErrors::Detailed` by default. Set `head_errors` to
+`HeadErrors::Empty` for empty error bodies and silent close on partial head
+timeout, incomplete EOF or HTTP/2 preface.
 
 The listener drivers share `Admission`, with a default of 256 active
 connections. The small blocking server disables queuing by default.
@@ -69,7 +75,7 @@ little more than their sockets.
 
 ```rust,no_run
 use std::{io, net::TcpListener};
-use straumr_server::{Response, web::{App, Request, blocking::Server, headers}};
+use straumr_server::{BodyLimit, Response, web::{App, Request, blocking::Server, headers}};
 
 fn upload(req: Request) -> io::Result<Response> {
     let mut file = std::fs::File::create("upload")?;
@@ -88,10 +94,10 @@ fn main() -> io::Result<()> {
         }
         next.run(req)
     });
-    app.blocking_route("GET", "/hello/:name", 0, |req| {
+    app.blocking_route("GET", "/hello/:name", BodyLimit(0), |req| {
         Response::text(200, req.param("name").unwrap())
     });
-    app.blocking_route("PUT", "/upload", 1 << 30, upload);
+    app.blocking_route("PUT", "/upload", BodyLimit(1 << 30), upload);
 
     let mut server = Server::new(app).tcp(TcpListener::bind("127.0.0.1:8080")?);
     server.admission.max_connections = 128;
@@ -116,6 +122,10 @@ so that each listener can trust its own forwarding header. When the limit is rea
 idle keep-alive connections make room for new peers. `shutdown()` lets requests
 in progress finish within `drain_timeout`, `abort()` does not wait.
 
+Middleware inspects a reply with `reply.response()` and adds fields with
+`reply.header(name, value)`. Unknown-length streams use chunked framing on
+HTTP/1.1 and end at connection close on HTTP/1.0.
+
 `Reply::reader` streams from any `Read`, `Reply::writer` from a closure, and
 `Reply::events` does the same for server-sent events. When the driver must
 offload these sources, they share the application's `App::max_workers`
@@ -123,10 +133,10 @@ limit with synchronous handlers and middleware.
 
 ```rust
 use std::time::Duration;
-use straumr_server::web::{App, Reply, headers};
+use straumr_server::{BodyLimit, web::{App, Reply, headers}};
 
 let mut app = App::default();
-app.blocking_route("GET", "/events", 0, |req| {
+app.blocking_route("GET", "/events", BodyLimit(0), |req| {
     let info = req.info;
     Reply::events(move |out| {
         // True when the server stops.
@@ -149,11 +159,11 @@ finish. A Tokio `Server` serves one listener; give each its own
 `Server::listener` number to tell them apart in `info.listener`.
 
 ```rust,no_run
-use straumr_server::{Response, web::{App, runtime::Server}};
+use straumr_server::{BodyLimit, Response, web::{App, runtime::Server}};
 
 # async fn run(stop: tokio::sync::oneshot::Receiver<()>) -> std::io::Result<()> {
 let mut app = App::default();
-app.route("GET", "/hello/:name", 0, |req| async move {
+app.route("GET", "/hello/:name", BodyLimit(0), |req| async move {
     Response::text(200, req.param("name").unwrap()).into()
 });
 let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
@@ -174,7 +184,7 @@ same to either.
 
 ```rust
 use std::io;
-use straumr_server::{Response, web::{App, Reply, Upgraded, blocking::Stream}};
+use straumr_server::{BodyLimit, Response, web::{App, Reply, Upgraded, blocking::Stream}};
 use straumr_ws::{CloseCode, Connection, ServerHandshake, blocking::WebSocket};
 
 fn echo(up: Upgraded<Stream>) -> io::Result<()> {
@@ -198,7 +208,7 @@ fn echo(up: Upgraded<Stream>) -> io::Result<()> {
 }
 
 let mut app = App::default();
-app.blocking_route("GET", "/ws", 0, |req| {
+app.blocking_route("GET", "/ws", BodyLimit(0), |req| {
     let h = req.head.view();
     match ServerHandshake::from_request(h.method_str(), h.target(), h.headers()) {
         Ok(ws) => Reply::takeover(
@@ -215,12 +225,12 @@ On Tokio the route replies with `Reply::upgrade` and the listener's callback
 owns the connection:
 
 ```rust,no_run
-use straumr_server::{Response, web::{App, Reply, runtime::Server}};
+use straumr_server::{BodyLimit, Response, web::{App, Reply, runtime::Server}};
 use straumr_ws::{Connection, ServerHandshake, tokio::WebSocket};
 
 # async fn run(listener: tokio::net::TcpListener, stop: impl Future<Output = ()>) -> std::io::Result<()> {
 let mut app = App::default();
-app.route("GET", "/ws", 0, |req| async move {
+app.route("GET", "/ws", BodyLimit(0), |req| async move {
     let h = req.head.view();
     match ServerHandshake::from_request(h.method_str(), h.target(), h.headers()) {
         Ok(ws) => Reply::upgrade(
@@ -255,7 +265,7 @@ With `tls`, make an identity and hand an acceptor to any of the servers.
 
 ```rust,no_run
 use std::net::TcpListener;
-use straumr_server::{Response, tls::{Acceptor, Identity}};
+use straumr_server::{BodyLimit, Response, tls::{Acceptor, Identity}};
 use straumr_server::web::{App, blocking::Server, runtime};
 
 # async fn run(listener: tokio::net::TcpListener, stop: impl Future<Output = ()>) -> std::io::Result<()> {
@@ -264,7 +274,7 @@ print!("{}", identity.certificate_pem());
 let acceptor = Acceptor::new(identity)?;
 
 let mut app = App::default();
-app.blocking_route("GET", "/", 0, |_| Response::text(200, "hello\n"));
+app.blocking_route("GET", "/", BodyLimit(0), |_| Response::text(200, "hello\n"));
 
 // Threads. Plain HTTP and HTTPS side by side.
 let server = Server::new(app)

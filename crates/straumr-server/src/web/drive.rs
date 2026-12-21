@@ -1,7 +1,8 @@
 use super::*;
 use crate::{
-    BodyPlan, BodyToken, Limits, Progress, ServerConn, ServerEvent, Version,
-    blocking::{Deadline, HeadErrors, Stream, adapter::Socket},
+    BodyPlan, BodyToken, HeadErrors, Limits, Progress, ServerConn, ServerEvent,
+    blocking::{Deadline, Stream, adapter::Socket},
+    exchange::{HeadFailure, head_out},
 };
 use futures_lite::future::{block_on, or};
 use std::{
@@ -16,6 +17,7 @@ pub struct Config {
     /// Wall time for the HTTP Date header.
     pub wall_time: fn() -> SystemTime,
     pub limits: Limits,
+    pub head_errors: HeadErrors,
     pub head_timeouts: crate::HeadTimeouts,
     /// Time to retain connection buffers while waiting for a new request.
     pub idle_buffer_timeout: Duration,
@@ -45,6 +47,7 @@ impl Default for Config {
             clock: Instant::now,
             wall_time: crate::clock::now,
             limits: Limits::new().with_max_body(u64::MAX),
+            head_errors: HeadErrors::Detailed,
             head_timeouts: crate::HeadTimeouts {
                 head: Duration::from_secs(30),
                 idle: Some(Duration::from_secs(60)),
@@ -156,18 +159,22 @@ pub fn serve_connection<S: Stream>(
     let mut wire = Socket::new(stream, &cfg);
     let threads = Threads::shared();
     Ok(
-        block_on(drive(&mut wire, app, cfg, info.clone(), true, &threads))?.map(
-            |(leftover, upgrade)| Upgraded {
+        block_on(drive(&mut wire, app, cfg, info.clone(), &threads))?.map(|(leftover, upgrade)| {
+            Upgraded {
                 stream: wire.stream,
                 leftover,
                 state: upgrade.into_state(),
                 info,
-            },
-        ),
+            }
+        }),
     )
 }
 struct Memory<'a>(&'a [u8], Vec<u8>);
 impl Wire for Memory<'_> {
+    fn takes(&self, _: &Upgrade) -> bool {
+        // App::exchange returns bytes only.
+        false
+    }
     async fn read(&mut self, b: &mut [u8], _: Deadline) -> io::Result<usize> {
         io::Read::read(&mut self.0, b)
     }
@@ -193,15 +200,7 @@ impl App {
     pub async fn exchange(&self, input: &[u8], config: Config) -> io::Result<Vec<u8>> {
         let mut wire = Memory(input, vec![]);
         let threads = Threads::shared();
-        drive(
-            &mut wire,
-            self,
-            config,
-            ContextInfo::default(),
-            false,
-            &threads,
-        )
-        .await?;
+        drive(&mut wire, self, config, ContextInfo::default(), &threads).await?;
         Ok(wire.1)
     }
 }
@@ -278,19 +277,17 @@ impl Upload {
     fn new(cfg: Config, expect: bool, failure: Arc<AtomicU16>) -> (Self, Body) {
         let (tx, demand) = async_channel::bounded(1);
         let (send, rx) = async_channel::bounded(1);
-        let body = Body {
-            source: Some(Box::new(Incoming {
+        let body = Body::new(
+            Box::new(Incoming {
                 back: Some(tx),
                 pull: true,
                 data: Box::pin(rx),
                 pending: false,
                 ended: false,
                 current: Cursor::new(Vec::new()),
-            })),
-            left: u64::MAX,
-            known: None,
-            failure: Arc::clone(&failure),
-        };
+            }),
+            Arc::clone(&failure),
+        );
         (
             Self {
                 demand,
@@ -562,57 +559,53 @@ async fn answer(
     run: &Run<'_>,
 ) -> io::Result<Option<Upgrade>> {
     let info = run.info;
-    let request = c.request();
-    if request.is_some_and(|h| h.version() == Version::Http10)
-        && reply.response.outgoing_body() == crate::OutgoingBody::Chunked
-    {
-        reply = Response::new(505).close().into();
-    }
-    let tunnel =
-        request.is_some_and(|h| straumr_http_core::is_tunnel(h.method(), reply.response.status()));
-    if tunnel != reply.upgrade.is_some()
-        || reply.upgrade.as_ref().is_some_and(|u| !w.takes(u))
-        || (reply.response.body_bytes().is_none() != reply.source.is_some())
-    {
-        response_failed(info, io::ErrorKind::InvalidInput);
-        reply = crate::invalid_response().into();
-    }
-    // For length zero the head itself completes the download. The engine
-    // says whether content follows (not for HEAD, 204, 304 or a tunnel).
-    if c.response_carries_content(reply.response.status())
-        && reply.response.outgoing_body() == crate::OutgoingBody::Length(0)
-        && let Err(error) = expect_eof(w, reply.source.as_mut().unwrap(), run).await
-    {
-        response_failed(info, error.kind());
-        reply = crate::invalid_response().into();
-    }
+    // CONNECT success depends on the request method. The wire must also
+    // be able to deliver the requested handoff before we send its head.
+    let status = reply.response.status();
+    let tunnel = c
+        .request()
+        .is_some_and(|h| straumr_http_core::is_tunnel(h.method(), status));
+    let ready = match &mut reply.body {
+        ReplyBody::Upgrade(upgrade) if tunnel && w.takes(upgrade) => Ok(()),
+        ReplyBody::Upgrade(_) => Err(io::ErrorKind::InvalidInput.into()),
+        _ if tunnel => Err(io::ErrorKind::InvalidInput.into()),
+        // For length zero the head itself completes the download.
+        ReplyBody::Stream(source)
+            if c.response_carries_content(status)
+                && reply.response.outgoing_body() == crate::OutgoingBody::Length(0) =>
+        {
+            expect_eof(w, source, run).await
+        }
+        _ => Ok(()),
+    };
     let date = crate::clock::date((cfg.wall_time)());
     let out = &mut bufs.wire;
-    out.clear();
-    let plan = match c.respond_head_dated(&reply.response, Some(&date), out) {
-        Ok(plan) => plan,
-        Err(_) => {
-            response_failed(info, io::ErrorKind::Other);
-            out.clear();
-            reply = crate::invalid_response().into();
-            c.respond_head_dated(&reply.response, Some(&date), out)
-                .map_err(io::Error::other)?
-        }
-    };
+    let (plan, response) = head_out(c, ready.map(|()| reply.response), &date, out, |error| {
+        response_failed(info, error.kind());
+    })?;
     w.write(out, cfg.budget(cfg.write_timeout)).await?;
     match plan {
-        BodyPlan::None => {}
+        BodyPlan::None => {
+            if let ReplyBody::Upgrade(upgrade) = reply.body
+                && c.is_upgraded()
+            {
+                return Ok(Some(upgrade));
+            }
+        }
         BodyPlan::Raw => {
-            for part in reply.response.body_bytes().unwrap().chunks(BLOCK) {
+            for part in response.body_bytes().unwrap().chunks(BLOCK) {
                 w.write(part, cfg.budget(cfg.write_timeout)).await?;
             }
         }
         BodyPlan::Stream(token) => {
-            if !c.length_reached() && w.inline() && matches!(reply.source, Some(Source::Push(_))) {
-                let Some(Source::Push(producer)) = reply.source.take() else {
-                    unreachable!()
-                };
-                let left = match reply.response.outgoing_body() {
+            let ReplyBody::Stream(mut source) = reply.body else {
+                unreachable!("only streamed replies declare a stream")
+            };
+            if !c.length_reached()
+                && w.inline()
+                && let Source::Push(producer) = source
+            {
+                let left = match response.outgoing_body() {
                     crate::OutgoingBody::Length(n) => Some(n),
                     _ => None,
                 };
@@ -631,7 +624,7 @@ async fn answer(
             } else if !c.length_reached() {
                 let buf = &mut bufs.block;
                 buf.resize(BLOCK, 0);
-                let source = reply.source.as_mut().unwrap();
+                let source = &mut source;
                 loop {
                     let n = w
                         .source(source, buf, run.workers, run.threads, info)
@@ -661,7 +654,7 @@ async fn answer(
             }
         }
     }
-    Ok(reply.upgrade)
+    Ok(None)
 }
 
 pub(crate) async fn drive(
@@ -669,7 +662,6 @@ pub(crate) async fn drive(
     app: &App,
     cfg: Config,
     mut info: ContextInfo,
-    return_upgrade: bool,
     threads: &Threads,
 ) -> io::Result<Option<(Vec<u8>, Upgrade)>> {
     info.clock = Some(cfg.clock);
@@ -691,7 +683,7 @@ pub(crate) async fn drive(
                 return Ok(None);
             }
             match c.poll() {
-                Ok(ServerEvent::Request(h)) => break h.to_owned(),
+                Ok(ServerEvent::Request(h)) => break Ok(h.to_owned()),
                 Ok(ServerEvent::RequestEnd) => continue,
                 Ok(ServerEvent::Closed) => {
                     w.close(false).await?;
@@ -736,25 +728,18 @@ pub(crate) async fn drive(
                         if e.kind() != io::ErrorKind::TimedOut {
                             return Err(e);
                         }
-                        if c.progress() == Progress::Head {
-                            c.feed_eof();
-                            drop(c.poll());
-                            answer(
-                                w,
-                                &mut c,
-                                cfg,
-                                app.decorate(Response::new(408).close().into()),
-                                &mut bufs,
-                                &run,
-                            )
-                            .await?;
-                        }
-                        w.close(false).await?;
-                        return Ok(None);
+                        break Err(HeadFailure::Timeout);
                     }
                 }
-                Err(e) => {
-                    let response = HeadErrors::Detailed.response(Some(e)).unwrap().close();
+                Err(e) => break Err(HeadFailure::Parse(e)),
+                _ => return Err(io::Error::other("unexpected request state")),
+            }
+        };
+        let head = match head {
+            Ok(head) => head,
+            Err(failure) => {
+                let unread = matches!(failure, HeadFailure::Parse(_));
+                if let Some(response) = cfg.head_errors.response(&mut c, failure) {
                     answer(
                         w,
                         &mut c,
@@ -764,10 +749,9 @@ pub(crate) async fn drive(
                         &run,
                     )
                     .await?;
-                    w.close(true).await?;
-                    return Ok(None);
                 }
-                _ => return Err(io::Error::other("unexpected request state")),
+                w.close(unread).await?;
+                return Ok(None);
             }
         };
         if !w.head(false) {
@@ -795,14 +779,6 @@ pub(crate) async fn drive(
         if w.stopping() {
             c.set_keep_alive(false);
         }
-        // App::exchange returns only HTTP bytes. Its caller cannot take
-        // ownership of a switched stream.
-        let reply = if !return_upgrade && reply.upgrade.is_some() {
-            response_failed(&info, io::ErrorKind::InvalidInput);
-            crate::invalid_response().into()
-        } else {
-            reply
-        };
         let state = Box::pin(answer(w, &mut c, cfg, reply, &mut bufs, &run)).await?;
         // answer retains a handoff only when the wire supports it and the
         // HTTP engine accepted the switching response.
