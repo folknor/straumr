@@ -1,5 +1,6 @@
 //! Windows Internet Options, as text.
 use super::{Origin, SystemSettings};
+use crate::proxy::RouteSlot;
 use crate::{Bypass, Dialect, proxy::Vocabulary};
 
 #[derive(Debug, Default)]
@@ -32,10 +33,13 @@ pub(crate) fn settings(options: InternetOptions) -> SystemSettings {
     for (key, server) in entries(options.proxy.as_deref().unwrap_or_default()) {
         match key.as_str() {
             "" => {
-                s.set("http", server, Vocabulary::WinInet);
-                s.set("https", server, Vocabulary::WinInet);
+                s.set(RouteSlot::Http, server, Vocabulary::WinInet);
+                s.set(RouteSlot::Https, server, Vocabulary::WinInet);
             }
-            key => s.set(key, server, Vocabulary::WinInet),
+            "http" => s.set(RouteSlot::Http, server, Vocabulary::WinInet),
+            "https" => s.set(RouteSlot::Https, server, Vocabulary::WinInet),
+            "socks" => s.set(RouteSlot::Fallback, server, Vocabulary::WinInet),
+            _ => {}
         }
     }
     s
@@ -59,6 +63,20 @@ mod tests {
             Route::Proxy(p) => p.to_string(),
         }
     }
+    #[test]
+    fn malformed_specific_proxy_blocks_fallback_for_its_targets() {
+        let s = read("http=a:bad;socks=d:1080", "");
+        for url in ["http://a.x/", "ws://a.x/"] {
+            assert!(matches!(
+                s.manual(&Target::parse(url).unwrap()),
+                Err(crate::Error::InvalidSystemSettings(Origin::Windows))
+            ));
+        }
+        assert_eq!(via(&s, "https://a.x/"), "socks4://d:1080");
+        let no_fallback = read("https=a:bad", "");
+        assert_eq!(via(&no_fallback, "http://a.x/"), "direct");
+    }
+
     #[test]
     fn internet_options() {
         let s = read("proxy.corp:8080", "*.corp;<local>;192.168.*");

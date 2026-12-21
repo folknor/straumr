@@ -7,6 +7,7 @@ mod connector;
 mod digest;
 mod error;
 mod handshake;
+mod host;
 #[cfg(feature = "http-connector")]
 mod http;
 mod logins;

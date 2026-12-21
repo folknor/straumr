@@ -1,5 +1,5 @@
 //! Logins that take several requests on one connection.
-use crate::{Proxy, Result};
+use crate::{Proxy, Result, host::HostPattern};
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 /// A scheme whose token exchange is bound to the connection.
@@ -45,7 +45,7 @@ pub trait LoginProvider: Send + Sync {
 /// default: a token for the user's own account goes only where it is told to.
 #[derive(Debug, Clone, Default)]
 pub struct LoginPolicy {
-    hosts: Vec<String>,
+    hosts: Vec<HostPattern>,
     plain: bool,
 }
 impl LoginPolicy {
@@ -54,7 +54,16 @@ impl LoginPolicy {
         Self {
             hosts: hosts
                 .into_iter()
-                .map(|h| h.as_ref().trim_end_matches('.').to_ascii_lowercase())
+                .map(|h| {
+                    let name = h.as_ref().trim_end_matches('.').to_ascii_lowercase();
+                    match name.strip_prefix("*.") {
+                        Some(suffix) => HostPattern::Domain {
+                            name: suffix.into(),
+                            apex: false,
+                        },
+                        None => HostPattern::Exact(name),
+                    }
+                })
                 .collect(),
             plain: false,
         }
@@ -69,12 +78,7 @@ impl LoginPolicy {
         let host = proxy.host();
         let host = host.trim_end_matches('.');
         // A wildcard grants access to subdomains only. List the apex separately.
-        let listed = self.hosts.iter().any(|h| match h.strip_prefix("*.") {
-            Some(below) => host
-                .strip_suffix(below)
-                .is_some_and(|front| front.len() > 1 && front.ends_with('.')),
-            None => h == host,
-        });
+        let listed = self.hosts.iter().any(|pattern| pattern.matches(host));
         listed
             && (self.plain
                 || proxy.scheme == crate::Scheme::Https

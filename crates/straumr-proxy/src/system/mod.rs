@@ -1,6 +1,6 @@
 //! The proxy settings of the operating system or desktop. Reading and parsing
 //! are apart, so every format is tested on every host.
-use crate::proxy::Vocabulary;
+use crate::proxy::{RouteSlot, Vocabulary};
 use crate::{Bypass, Proxy, Result, Route, Scheme, Target};
 use std::time::Duration;
 
@@ -39,9 +39,8 @@ pub struct SystemSettings {
     pub socks: Option<Proxy>,
     /// Applies to the proxies above, never to the answer of a PAC script.
     pub bypass: Bypass,
-    /// The settings named a proxy that could not be read. Targets that would
-    /// have used it fail instead of connecting directly.
-    pub unreadable: bool,
+    unreadable: std::collections::HashSet<RouteSlot>,
+    pub(crate) invalid_pac: bool,
 }
 /// Without the script or its location, which can hold a token.
 impl std::fmt::Debug for SystemSettings {
@@ -66,7 +65,8 @@ impl SystemSettings {
             https: None,
             socks: None,
             bypass: Bypass::parse("", crate::Dialect::NoProxy),
-            unreadable: false,
+            unreadable: Default::default(),
+            invalid_pac: false,
         }
     }
     /// Read this machine's settings. None when there are none, and an error
@@ -107,47 +107,61 @@ impl SystemSettings {
     #[cfg(any(unix, test))]
     pub(crate) fn configured(&self) -> bool {
         self.uses_pac()
-            || self.unreadable
+            || self.invalid_pac
+            || !self.unreadable.is_empty()
             || self.http.is_some()
             || self.https.is_some()
             || self.socks.is_some()
     }
     /// The answer of the manual proxies.
     pub fn manual(&self, target: &Target) -> Result<Vec<Route>> {
-        if self.bypass.matches(target) {
-            return Ok(vec![Route::Direct]);
-        }
-        let own = match target.slot() {
-            crate::ProxyVariable::Http => &self.http,
-            crate::ProxyVariable::Https => &self.https,
-            _ => &None,
+        target.slot().routes(&self.bypass, target, |slot| {
+            let proxy = match slot {
+                RouteSlot::Http => &self.http,
+                RouteSlot::Https => &self.https,
+                RouteSlot::Fallback => &self.socks,
+            };
+            proxy.as_ref().map(Ok).or_else(|| {
+                self.unreadable
+                    .contains(&slot)
+                    .then_some(Err(crate::Error::InvalidSystemSettings(self.origin)))
+            })
+        })
+    }
+
+    fn store(&mut self, slot: RouteSlot, proxy: Result<Proxy>) {
+        let destination = match slot {
+            RouteSlot::Http => &mut self.http,
+            RouteSlot::Https => &mut self.https,
+            RouteSlot::Fallback => &mut self.socks,
         };
-        match own.as_ref().or(self.socks.as_ref()) {
-            Some(proxy) => Ok(vec![Route::Proxy(proxy.clone())]),
-            None if self.unreadable => Err(crate::Error::InvalidSystemSettings(self.origin)),
-            None => Ok(vec![Route::Direct]),
+        match proxy {
+            Ok(proxy) => {
+                self.unreadable.remove(&slot);
+                *destination = Some(proxy);
+            }
+            Err(_) => {
+                self.unreadable.insert(slot);
+                *destination = None;
+            }
         }
     }
+
     /// Store a proxy setting under its scheme. An empty one is not set.
     #[cfg(any(unix, windows, test))]
-    fn set(&mut self, key: &str, value: &str, vocabulary: Vocabulary) {
+    fn set(&mut self, slot: RouteSlot, value: &str, vocabulary: Vocabulary) {
         let value = value.trim();
         if value.is_empty() {
             return;
         }
-        let Some(default) = Scheme::from_vocabulary(key, vocabulary) else {
-            return;
+        let scheme = match slot {
+            RouteSlot::Http => "http",
+            RouteSlot::Https => "https",
+            RouteSlot::Fallback => "socks",
         };
-        let slot = match key {
-            "http" => &mut self.http,
-            "https" => &mut self.https,
-            "socks" => &mut self.socks,
-            _ => return,
-        };
-        match Proxy::parse_endpoint(value, default, vocabulary) {
-            Ok(proxy) => *slot = Some(proxy),
-            Err(_) => self.unreadable = true,
-        }
+        let default = Scheme::from_vocabulary(scheme, vocabulary)
+            .expect("system vocabulary covers manual proxy schemes");
+        self.store(slot, Proxy::parse_endpoint(value, default, vocabulary));
     }
     /// Validate an enabled slot with its host and port kept apart.
     /// Readers pass None when their settings leave a slot disabled.
@@ -155,7 +169,7 @@ impl SystemSettings {
     #[cfg(any(unix, test))]
     pub(crate) fn set_at(
         &mut self,
-        key: &str,
+        slot: RouteSlot,
         endpoint: Option<(&str, &str)>,
         vocabulary: Vocabulary,
     ) {
@@ -164,7 +178,10 @@ impl SystemSettings {
         };
         let host = host.trim().trim_end_matches('/');
         if host.is_empty() {
-            self.unreadable = true;
+            self.store(
+                slot,
+                Err(crate::Error::Invalid(crate::InvalidInput::ProxyHost)),
+            );
             return;
         }
         let (prefix, address) = host
@@ -178,8 +195,8 @@ impl SystemSettings {
             host.into()
         };
         match port.trim() {
-            "" | "0" => self.set(key, &host, vocabulary),
-            port => self.set(key, &format!("{host}:{port}"), vocabulary),
+            "" | "0" => self.set(slot, &host, vocabulary),
+            port => self.set(slot, &format!("{host}:{port}"), vocabulary),
         }
     }
 }
@@ -195,18 +212,27 @@ mod tests {
     #[test]
     fn a_proxy_that_cannot_be_read_never_becomes_direct() {
         let mut s = SystemSettings::new(Origin::Application);
-        s.set("https", "nonsense://p:1", Vocabulary::GSettings);
+        s.set(RouteSlot::Https, "nonsense://p:1", Vocabulary::GSettings);
         let target = |u| Target::parse(u).unwrap();
         assert!(s.manual(&target("https://a.x/")).is_err());
         assert_eq!(
             s.manual(&target("https://localhost/")).unwrap(),
             [Route::Direct]
         );
-        s.set_at("socks", Some(("2001:db8::1", "0")), Vocabulary::GSettings);
+        assert_eq!(s.manual(&target("http://a.x/")).unwrap(), [Route::Direct]);
+        s.set_at(
+            RouteSlot::Fallback,
+            Some(("2001:db8::1", "0")),
+            Vocabulary::GSettings,
+        );
         assert_eq!(
             s.socks.as_ref().unwrap().to_string(),
             "socks5h://[2001:db8::1]:1080"
         );
-        assert!(s.manual(&target("wss://a.x/")).is_ok());
+        assert!(s.manual(&target("wss://a.x/")).is_err());
+        assert!(matches!(
+            &s.manual(&target("http://a.x/")).unwrap()[0],
+            Route::Proxy(_)
+        ));
     }
 }

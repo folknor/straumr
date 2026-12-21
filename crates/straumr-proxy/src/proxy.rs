@@ -184,7 +184,7 @@ pub struct Proxy {
 }
 impl Proxy {
     pub(crate) fn address(&self) -> ProxyAddr {
-        ProxyAddr(self.scheme, self.host.clone(), self.port)
+        ProxyAddr(self.scheme(), self.host.clone(), self.port)
     }
 
     pub fn new(scheme: Scheme, host: &str, port: u16) -> Result<Self> {
@@ -346,10 +346,79 @@ pub enum Route {
     Proxy(Proxy),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RouteSlot {
+    Http,
+    Https,
+    Fallback,
+}
+
+impl RouteSlot {
+    pub(crate) fn routes<'a>(
+        self,
+        bypass: &crate::Bypass,
+        target: &Target,
+        get: impl Fn(Self) -> Option<Result<&'a Proxy>>,
+    ) -> Result<Vec<Route>> {
+        if bypass.matches(target) {
+            return Ok(vec![Route::Direct]);
+        }
+        match get(self).or_else(|| match self {
+            Self::Http | Self::Https => get(Self::Fallback),
+            Self::Fallback => None,
+        }) {
+            Some(proxy) => Ok(vec![Route::Proxy(proxy?.clone())]),
+            None => Ok(vec![Route::Direct]),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum TargetScheme {
+    Http,
+    Https,
+    Ws,
+    Wss,
+    Other(String),
+}
+impl TargetScheme {
+    fn parse(scheme: &str) -> Result<Self> {
+        if scheme.is_empty() || !scheme.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(Error::Invalid(crate::InvalidInput::TargetScheme));
+        }
+        let scheme = scheme.to_ascii_lowercase();
+        Ok(match scheme.as_str() {
+            "http" => Self::Http,
+            "https" => Self::Https,
+            "ws" => Self::Ws,
+            "wss" => Self::Wss,
+            _ => Self::Other(scheme),
+        })
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+            Self::Ws => "ws",
+            Self::Wss => "wss",
+            Self::Other(scheme) => scheme,
+        }
+    }
+
+    fn slot(&self) -> RouteSlot {
+        match self {
+            Self::Http | Self::Ws => RouteSlot::Http,
+            Self::Https | Self::Wss => RouteSlot::Https,
+            Self::Other(_) => RouteSlot::Fallback,
+        }
+    }
+}
+
 /// What a route is chosen for: a scheme, a host and a port.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Target {
-    pub(crate) scheme: String,
+    scheme: TargetScheme,
     pub(crate) host: Host<String>,
     pub(crate) port: u16,
     pub(crate) path: String,
@@ -357,14 +426,12 @@ pub struct Target {
 impl Target {
     /// A target with no URL, such as `("imap", "mail.example", 143)`.
     pub fn new(scheme: &str, host: &str, port: u16) -> Result<Self> {
-        if scheme.is_empty() || !scheme.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return Err(Error::Invalid(crate::InvalidInput::TargetScheme));
-        }
+        let scheme = TargetScheme::parse(scheme)?;
         if port == 0 {
             return Err(Error::Invalid(crate::InvalidInput::TargetPort));
         }
         Ok(Self {
-            scheme: scheme.to_ascii_lowercase(),
+            scheme,
             host: parse_host(host).ok_or(Error::Invalid(crate::InvalidInput::TargetHost))?,
             port,
             path: "/".into(),
@@ -387,7 +454,7 @@ impl Target {
         )
     }
     pub fn scheme(&self) -> &str {
-        &self.scheme
+        self.scheme.as_str()
     }
     /// The host without brackets.
     pub fn host(&self) -> String {
@@ -399,12 +466,8 @@ impl Target {
     pub(crate) fn ip(&self) -> Option<IpAddr> {
         ip(&self.host)
     }
-    pub(crate) fn slot(&self) -> crate::ProxyVariable {
-        match self.scheme() {
-            "http" | "ws" => crate::ProxyVariable::Http,
-            "https" | "wss" => crate::ProxyVariable::Https,
-            _ => crate::ProxyVariable::All,
-        }
+    pub(crate) fn slot(&self) -> RouteSlot {
+        self.scheme.slot()
     }
 
     /// What a PAC script may see. Never userinfo, a query or a fragment, and
@@ -417,21 +480,21 @@ impl Target {
         straumr_check_macos
     ))]
     pub(crate) fn pac_url(&self) -> String {
-        let (path, default) = match self.slot() {
-            crate::ProxyVariable::Http => (self.path.as_str(), 80),
-            crate::ProxyVariable::Https => ("/", 443),
-            _ => ("/", 0),
+        let (path, default) = match self.scheme {
+            TargetScheme::Http | TargetScheme::Ws => (self.path.as_str(), 80),
+            TargetScheme::Https | TargetScheme::Wss => ("/", 443),
+            TargetScheme::Other(_) => ("/", 0),
         };
         if self.port == default {
-            format!("{}://{}{path}", self.scheme, self.host)
+            format!("{}://{}{path}", self.scheme(), self.host)
         } else {
-            format!("{}://{}:{}{path}", self.scheme, self.host, self.port)
+            format!("{}://{}:{}{path}", self.scheme(), self.host, self.port)
         }
     }
 }
 impl fmt::Debug for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Target({}://{}:{})", self.scheme, self.host, self.port)
+        write!(f, "Target({}://{}:{})", self.scheme(), self.host, self.port)
     }
 }
 

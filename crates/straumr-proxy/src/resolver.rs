@@ -2,6 +2,7 @@
 use crate::{
     Bypass, Dialect, Error, Proxy, ProxyVariable, Result, Route, SystemSettings, Target,
     pac::{Engine, Pac, Source},
+    proxy::RouteSlot,
     tuning::Budget,
 };
 use std::{
@@ -54,18 +55,16 @@ struct Table {
 }
 impl Table {
     fn routes(&self, target: &Target) -> Result<Vec<Route>> {
-        if self.bypass.matches(target) {
-            return Ok(vec![Route::Direct]);
-        }
-        let selected = self
-            .proxies
-            .get_key_value(&target.slot())
-            .or_else(|| self.proxies.get_key_value(&ProxyVariable::All));
-        match selected {
-            None => Ok(vec![Route::Direct]),
-            Some((_, Some(proxy))) => Ok(vec![Route::Proxy(proxy.clone())]),
-            Some((variable, None)) => Err(Error::InvalidEnvironment(*variable)),
-        }
+        target.slot().routes(&self.bypass, target, |slot| {
+            let variable = match slot {
+                RouteSlot::Http => ProxyVariable::Http,
+                RouteSlot::Https => ProxyVariable::Https,
+                RouteSlot::Fallback => ProxyVariable::All,
+            };
+            self.proxies
+                .get(&variable)
+                .map(|proxy| proxy.as_ref().ok_or(Error::InvalidEnvironment(variable)))
+        })
     }
 }
 
@@ -328,6 +327,9 @@ impl Inner {
                     straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyPacFallback);
                 }
             }
+        }
+        if s.invalid_pac {
+            return Err(Error::InvalidSystemSettings(s.origin));
         }
         s.manual(target)
     }

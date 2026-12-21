@@ -1,4 +1,5 @@
 //! Which targets skip the proxy, in the syntax of each settings source.
+use crate::host::HostPattern;
 use crate::proxy::{Target, split_port};
 use std::net::IpAddr;
 
@@ -23,9 +24,7 @@ pub enum Dialect {
 enum Rule {
     Everything,
     Local,
-    Exact(String),
-    /// The name and everything below it.
-    Suffix(String),
+    Host(HostPattern),
     Glob(String),
     /// A glob of digits, such as `10.*`. It never matches a name.
     AddressGlob(String),
@@ -101,14 +100,7 @@ impl Bypass {
                 && match rule {
                     Rule::Everything => true,
                     Rule::Local => ip.is_none() && !host.contains('.'),
-                    Rule::Exact(name) => host == name,
-                    Rule::Suffix(name) => {
-                        ip.is_none()
-                            && host
-                                .strip_suffix(name.as_str())
-                                // A bypass covers both the apex and its subdomains.
-                                .is_some_and(|front| front.is_empty() || front.ends_with('.'))
-                    }
+                    Rule::Host(pattern) => ip.is_none() && pattern.matches(host),
                     Rule::Glob(pattern) => glob(pattern, host),
                     Rule::AddressGlob(pattern) => ip.is_some_and(|a| glob(pattern, &a.to_string())),
                     Rule::Network(network, bits) => {
@@ -153,7 +145,13 @@ fn parse(entry: &str, dialect: Dialect) -> Option<(Rule, Option<u16>)> {
     if let Some(name) = below
         && !name.contains(['*', '?'])
     {
-        return Some((Rule::Suffix(idna(name)?), port));
+        return Some((
+            Rule::Host(HostPattern::Domain {
+                name: idna(name)?,
+                apex: true,
+            }),
+            port,
+        ));
     }
     if host.contains(['*', '?']) {
         let numeric = host
@@ -172,9 +170,9 @@ fn parse(entry: &str, dialect: Dialect) -> Option<(Rule, Option<u16>)> {
         Dialect::NoProxy | Dialect::Kde | Dialect::KdeReversed
     );
     let rule = if covers {
-        Rule::Suffix(name)
+        Rule::Host(HostPattern::Domain { name, apex: true })
     } else {
-        Rule::Exact(name)
+        Rule::Host(HostPattern::Exact(name))
     };
     Some((rule, port))
 }

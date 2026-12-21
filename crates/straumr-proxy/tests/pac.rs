@@ -60,6 +60,27 @@ fn the_representative_corporate_script() {
     }
 }
 
+#[test]
+fn host_suffix_semantics() {
+    use straumr_proxy::{Bypass, Dialect, LoginPolicy, Proxy};
+
+    let bypass = Bypass::parse("*.edge.example", Dialect::NoProxy);
+    let login = LoginPolicy::new(["*.edge.example"]);
+    let pac = script(
+        "function FindProxyForURL(url, host) { return '' + dnsDomainIs(host, 'edge.example'); }",
+    );
+    for (host, bypassed, login_allowed) in [
+        ("edge.example", true, false),
+        ("sub.edge.example", true, true),
+        ("notedge.example", false, false),
+    ] {
+        let url = format!("https://{host}");
+        assert_eq!(bypass.matches(&Target::parse(&url).unwrap()), bypassed);
+        assert_eq!(login.allows(&Proxy::parse(&url).unwrap()), login_allowed);
+        assert_eq!(ask(&pac, &url).unwrap(), "true");
+    }
+}
+
 /// From Chromium's `pac_library_unittest.js`.
 #[test]
 fn chromium_pac_library_boundary_cases() {

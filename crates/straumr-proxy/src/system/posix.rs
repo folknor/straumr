@@ -1,5 +1,6 @@
 //! GNOME, MATE, KDE and NetworkManager settings.
 use super::{Origin, SystemSettings};
+use crate::proxy::RouteSlot;
 use crate::{Bypass, Dialect, Result, proxy::Vocabulary};
 use std::collections::BTreeMap;
 use straumr_tls::Zeroizing;
@@ -65,13 +66,17 @@ fn gsettings(values: &Values, schema: &str, origin: Origin) -> Option<SystemSett
             s.auto_detect = s.pac_url.is_none();
         }
         "manual" => {
-            for key in ["http", "https", "socks"] {
+            for (key, slot) in [
+                ("http", RouteSlot::Http),
+                ("https", RouteSlot::Https),
+                ("socks", RouteSlot::Fallback),
+            ] {
                 let child = format!("{schema}.{key}");
                 let host = text(&child, "host");
                 // GNOME can supply a default port for an unset host.
                 let endpoint =
                     (!host.trim().is_empty()).then(|| (host.as_str(), raw(&child, "port")));
-                s.set_at(key, endpoint, Vocabulary::GSettings);
+                s.set_at(slot, endpoint, Vocabulary::GSettings);
             }
             let http = format!("{schema}.http");
             if raw(&http, "use-authentication") == "true"
@@ -81,13 +86,13 @@ fn gsettings(values: &Values, schema: &str, origin: Origin) -> Option<SystemSett
                 let password = text(&http, "authentication-password");
                 // A login the endpoint cannot carry makes the entry unusable,
                 // as an endpoint Proxy::parse refuses is.
-                match proxy.with_credentials(crate::Credentials::new(
-                    user.as_bytes(),
-                    password.as_bytes(),
-                )) {
-                    Ok(proxy) => s.http = Some(proxy),
-                    Err(_) => s.unreadable = true,
-                }
+                s.store(
+                    RouteSlot::Http,
+                    proxy.with_credentials(crate::Credentials::new(
+                        user.as_bytes(),
+                        password.as_bytes(),
+                    )),
+                );
             }
             let ignored = strings(raw(schema, "ignore-hosts"));
             s.bypass = Bypass::from_entries(
@@ -124,9 +129,9 @@ fn kde(text: &str) -> Option<SystemSettings> {
         "" | "0" => {}
         "1" => {
             for (name, key) in [
-                ("httpproxy", "http"),
-                ("httpsproxy", "https"),
-                ("socksproxy", "socks"),
+                ("httpproxy", RouteSlot::Http),
+                ("httpsproxy", RouteSlot::Https),
+                ("socksproxy", RouteSlot::Fallback),
             ] {
                 // `http://host 3128`, with the port after a space.
                 let mut parts = get(name).split_whitespace();
@@ -144,7 +149,7 @@ fn kde(text: &str) -> Option<SystemSettings> {
         }
         "2" => {
             s.pac_url = Some(get("proxy config script").to_string()).filter(|u| !u.is_empty());
-            s.unreadable = s.pac_url.is_none();
+            s.invalid_pac = s.pac_url.is_none();
         }
         "3" => s.auto_detect = true,
         // 4 is the environment, which was read before this.
@@ -342,7 +347,7 @@ org.gnome.system.proxy.http authentication-password 's3cret'
 ",
         )
         .unwrap();
-        assert!(s.http.is_none() && s.unreadable);
+        assert!(s.http.is_none() && s.unreadable.contains(&RouteSlot::Http));
         assert!(s.manual(&Target::parse("http://a.x/").unwrap()).is_err());
 
         let s = gnome("org.gnome.system.proxy mode 'auto'").unwrap();
@@ -380,7 +385,7 @@ org.gnome.system.proxy.http authentication-password 's3cret'
         assert!(!mode("ProxyType=0").unwrap().configured());
         let pac = mode("ProxyType=2\nProxy Config Script=http://p/x.pac").unwrap();
         assert_eq!(pac.pac_url.as_deref(), Some("http://p/x.pac"));
-        assert!(mode("ProxyType=2").unwrap().unreadable);
+        assert!(mode("ProxyType=2").unwrap().invalid_pac);
         assert!(kde("[Other]\nProxyType=1").is_none());
         for host in ["::1", "http://::1", "http://[::1]"] {
             let ipv6 = mode(&format!("ProxyType=1\nhttpProxy={host} 3128")).unwrap();
