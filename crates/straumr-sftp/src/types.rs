@@ -13,19 +13,28 @@ pub struct SessionOptions {
     pub clock: fn() -> Instant,
     /// Time allowed from the call until the session can be used. It covers
     /// the network connection, the key exchange and the login. Starting the
-    /// process counts too but cannot be interrupted.
+    /// process counts too but cannot be interrupted. Must be positive and at
+    /// most one day.
     pub connect_timeout: Duration,
     /// How long to wait without progress. Progress is a complete reply, or
     /// output accepted by the transport; a server that sends a reply one byte
     /// at a time makes none. Time spent in a local source or sink is free.
     pub idle_timeout: Duration,
-    /// Bytes per read and write request. The server's own limits can lower it.
+    /// Bytes per read and write request. Zero requests the minimum of one byte.
+    /// The server's own limits can lower it.
     pub chunk_size: u32,
-    /// How many reads or writes of a transfer are in flight at once.
+    /// Limit on in-flight reads or writes per transfer. Zero requests one slot.
     pub window: usize,
     /// How many entries one directory listing may have. A fixed limit on its
     /// memory holds as well.
     pub max_entries: usize,
+}
+
+impl SessionOptions {
+    pub(crate) fn validate(&self, started: Instant) -> Result<Instant> {
+        crate::limits::deadline(started, self.idle_timeout)?;
+        crate::limits::deadline(started, self.connect_timeout)
+    }
 }
 
 impl PartialEq for SessionOptions {
@@ -47,7 +56,7 @@ impl Default for SessionOptions {
             clock: Instant::now,
             connect_timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(60),
-            chunk_size: 32 * 1024,
+            chunk_size: crate::limits::DEFAULT_CHUNK,
             window: 64,
             max_entries: 1_000_000,
         }

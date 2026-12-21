@@ -237,6 +237,10 @@ fn the_password_is_given_for_the_question_ssh_asks() {
 
         // Run the askpass program as ssh would, in the environment of ssh.
         let command = config.command(Duration::from_secs(1)).unwrap();
+        assert!(!format!("{command:?}").contains("sesame"));
+        let with_option = config.clone().option("ProxyCommand", "token-sentinel");
+        assert!(!format!("{with_option:?}").contains("token-sentinel"));
+        let command = command.into_command();
         let variables: Vec<_> = command
             .get_envs()
             .filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned())))

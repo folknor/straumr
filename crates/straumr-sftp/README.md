@@ -48,6 +48,7 @@ program that speaks SFTP.
 
 ## Time limits
 
+Both connection and idle timeouts must be positive and at most one day.
 `connect_timeout` covers everything until the session is usable, though
 checking the files in the settings and starting the process cannot be
 interrupted.

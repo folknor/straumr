@@ -7,6 +7,8 @@
 //! [`Client::settle`], which closes, removes and waits until the server has
 //! answered everything, so no old request can overlap a new one.
 
+use crate::limits::{LAST_WORDS, MAX_LISTING, OVERHEAD};
+
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,16 +22,10 @@ use crate::types::{
     DirEntry, DownloadCheckpoint, DownloadOptions, InterruptedUpload, Leftover, Length,
     Publication, RemoteFile, RemoteName, SessionOptions, UploadCheckpoint, UploadOptions,
 };
-use crate::wire::{Attrs, Limits, MAX_PACKET, Reply, Request, StatVfs, extension, open, status};
+use crate::wire::{
+    Attrs, Extension, Limits, MAX_PACKET, Reply, Request, StatVfs, check_path, open, status,
+};
 
-/// Room for everything in a write request besides its data.
-const OVERHEAD: u64 = 1024;
-/// What every server must accept in one write and answer in one read.
-const DEFAULT_CHUNK: u64 = 32 * 1024;
-/// Memory one listing may take.
-const MAX_LISTING: usize = 256 * 1024 * 1024;
-/// How long to wait for the last words of a process that has ended.
-const LAST_WORDS: Duration = Duration::from_secs(2);
 const DEADLINE: &str = "the deadline for the session has passed";
 
 #[derive(Debug)]
@@ -99,7 +95,7 @@ impl<T: Transport> Client<T> {
     pub(crate) async fn start(
         transport: T,
         options: SessionOptions,
-        started: Instant,
+        deadline: Instant,
     ) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut client = Self {
@@ -113,7 +109,7 @@ impl<T: Transport> Client<T> {
             closing: None,
             atomic: None,
             interrupted: None,
-            deadline: Some(after(started, options.connect_timeout)),
+            deadline: Some(deadline),
             idle_left: options.connect_timeout,
             options,
         };
@@ -138,7 +134,7 @@ impl<T: Transport> Client<T> {
         while !self.session.is_ready() {
             self.step().await?;
         }
-        if self.session.supports(extension::LIMITS, b"1") {
+        if self.supports(Extension::LIMITS) {
             // A server may list the extension and still refuse the request.
             if let Reply::Extended(payload) = self.call(&Request::Limits).await? {
                 self.limits = Limits::decode(&payload)?;
@@ -495,8 +491,14 @@ impl<T: Transport> Client<T> {
         let mut missing = Vec::new();
         for end in ends.collect::<Vec<_>>().into_iter().rev() {
             match self.stat(&path[..end]).await {
-                // Without a file type, take the server's word that it exists.
-                Ok(attrs) if attrs.is_dir() || attrs.permissions.is_none() => break,
+                Ok(attrs) if attrs.is_dir() => break,
+                Ok(attrs) if attrs.permissions.is_none() => {
+                    match self.probe_directory(&path[..end]).await {
+                        Ok(()) => break,
+                        Err(error) if error.is_not_found() => missing.push(end),
+                        Err(error) => return Err(error),
+                    }
+                }
                 Ok(_) => {
                     return Err(Error::Status {
                         code: status::FAILURE,
@@ -513,7 +515,13 @@ impl<T: Transport> Client<T> {
             if let Err(error) = self.create_dir(&path[..end], None).await {
                 // Somebody else may have made it in the meantime.
                 let made = error.status().is_some()
-                    && self.stat(&path[..end]).await.is_ok_and(|a| a.is_dir());
+                    && match self.stat(&path[..end]).await {
+                        Ok(attrs) if attrs.is_dir() => true,
+                        Ok(attrs) if attrs.permissions.is_none() => {
+                            self.probe_directory(&path[..end]).await.is_ok()
+                        }
+                        _ => false,
+                    };
                 if !made {
                     return Err(error);
                 }
@@ -532,7 +540,7 @@ impl<T: Transport> Client<T> {
     pub(crate) async fn posix_rename(&mut self, from: &[u8], to: &[u8]) -> Result<()> {
         check_path(from)?;
         check_path(to)?;
-        self.need(extension::POSIX_RENAME, b"1", "posix-rename@openssh.com")?;
+        self.need(Extension::POSIX_RENAME)?;
         self.simple("posix-rename", from, Request::PosixRename { from, to })
             .await
     }
@@ -540,7 +548,7 @@ impl<T: Transport> Client<T> {
     pub(crate) async fn hard_link(&mut self, from: &[u8], to: &[u8]) -> Result<()> {
         check_path(from)?;
         check_path(to)?;
-        self.need(extension::HARDLINK, b"1", "hardlink@openssh.com")?;
+        self.need(Extension::HARDLINK)?;
         self.simple("hardlink", from, Request::HardLink { from, to })
             .await
     }
@@ -554,7 +562,7 @@ impl<T: Transport> Client<T> {
 
     pub(crate) async fn stat_vfs(&mut self, path: &[u8]) -> Result<StatVfs> {
         check_path(path)?;
-        self.need(extension::STATVFS, b"2", "statvfs@openssh.com")?;
+        self.need(Extension::STATVFS)?;
         self.settle().await?;
         match self.call(&Request::StatVfs { path }).await? {
             Reply::Extended(payload) => StatVfs::decode(&payload),
@@ -562,11 +570,17 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    fn need(&self, name: &[u8], version: &[u8], text: &'static str) -> Result<()> {
-        if self.session.supports(name, version) {
+    fn supports(&self, extension: Extension) -> bool {
+        self.session
+            .supports(extension.name.as_bytes(), extension.version)
+    }
+
+    fn need(&self, extension: Extension) -> Result<()> {
+        let name = extension.name;
+        if self.supports(extension) {
             Ok(())
         } else {
-            Err(Error::Unsupported(text))
+            Err(Error::Unsupported(name))
         }
     }
 
@@ -579,12 +593,23 @@ impl<T: Transport> Client<T> {
         self.finish(result).await
     }
 
-    async fn read_dir_inner(&mut self, path: &[u8]) -> Result<Vec<DirEntry>> {
+    async fn probe_directory(&mut self, path: &[u8]) -> Result<()> {
+        self.settle().await?;
+        self.open_directory(path).await?;
+        self.finish(Ok(())).await
+    }
+
+    async fn open_directory(&mut self, path: &[u8]) -> Result<Vec<u8>> {
         let handle = match self.call(&Request::OpenDir { path }).await? {
             Reply::Handle(handle) => handle,
             other => return Err(refused(other, "opendir", &show(path))),
         };
         self.transient.push(handle.clone());
+        Ok(handle)
+    }
+
+    async fn read_dir_inner(&mut self, path: &[u8]) -> Result<Vec<DirEntry>> {
+        let handle = self.open_directory(path).await?;
         let mut entries = Vec::new();
         // Counted with `.` and `..`, or a server could send those for ever.
         let mut seen = 0_usize;
@@ -682,7 +707,7 @@ impl<T: Transport> Client<T> {
     }
 
     pub(crate) async fn sync_file(&mut self, file: &RemoteFile) -> Result<()> {
-        self.need(extension::FSYNC, b"1", "fsync@openssh.com")?;
+        self.need(Extension::FSYNC)?;
         let handle = &file.handle;
         self.simple_file("fsync", file, Request::Fsync { handle })
             .await
@@ -763,7 +788,11 @@ impl<T: Transport> Client<T> {
 
     fn read_chunk(&self) -> u32 {
         let most = MAX_PACKET as u64 - OVERHEAD;
-        let limit = self.limits.read.unwrap_or(DEFAULT_CHUNK).min(most);
+        let limit = self
+            .limits
+            .read
+            .unwrap_or(u64::from(crate::limits::DEFAULT_CHUNK))
+            .min(most);
         // At most MAX_PACKET, so it fits.
         u32::try_from(u64::from(self.options.chunk_size).clamp(1, limit)).unwrap_or(u32::MAX)
     }
@@ -771,7 +800,11 @@ impl<T: Transport> Client<T> {
     fn write_chunk(&self) -> usize {
         let packet = self.limits.packet.unwrap_or(MAX_PACKET as u64);
         let packet = packet.min(MAX_PACKET as u64).saturating_sub(OVERHEAD);
-        let limit = self.limits.write.unwrap_or(DEFAULT_CHUNK).min(packet);
+        let limit = self
+            .limits
+            .write
+            .unwrap_or(u64::from(crate::limits::DEFAULT_CHUNK))
+            .min(packet);
         usize::try_from(u64::from(self.options.chunk_size).clamp(1, limit.max(1)))
             .unwrap_or(usize::MAX)
     }
@@ -982,7 +1015,7 @@ impl<T: Transport> Client<T> {
             return Err(Error::InvalidPath("the checkpoint is for another file"));
         }
         if options.fsync {
-            self.need(extension::FSYNC, b"1", "fsync@openssh.com")?;
+            self.need(Extension::FSYNC)?;
         }
         self.settle().await?;
         let result = self.upload_inner(path, source, options, checkpoint).await;
@@ -1127,10 +1160,10 @@ impl<T: Transport> Client<T> {
     ) -> Result<u64> {
         check_path(path)?;
         if !options.exclusive {
-            self.need(extension::POSIX_RENAME, b"1", "posix-rename@openssh.com")?;
+            self.need(Extension::POSIX_RENAME)?;
         }
         if options.fsync {
-            self.need(extension::FSYNC, b"1", "fsync@openssh.com")?;
+            self.need(Extension::FSYNC)?;
         }
         let temporary = temporary_name(path, self.entropy.as_ref())?;
         self.settle().await?;
@@ -1239,26 +1272,14 @@ impl<T: Transport> Client<T> {
 }
 
 fn after(start: Instant, duration: Duration) -> Instant {
-    // A duration meant as "for ever" must not overflow.
-    start
-        .checked_add(duration)
-        .unwrap_or_else(|| start + Duration::from_secs(365 * 24 * 3600))
+    // An injected clock can still advance past the representable deadline.
+    start.checked_add(duration).unwrap_or(start)
 }
 
 fn advance(offset: u64, by: u64) -> Result<u64> {
     offset
         .checked_add(by)
         .ok_or(Error::LimitExceeded("a file offset beyond 64 bits"))
-}
-
-fn check_path(path: &[u8]) -> Result<()> {
-    if path.is_empty() {
-        Err(Error::InvalidPath("it is empty"))
-    } else if path.contains(&0) {
-        Err(Error::InvalidPath("it holds a NUL byte"))
-    } else {
-        Ok(())
-    }
 }
 
 fn show(path: &[u8]) -> String {

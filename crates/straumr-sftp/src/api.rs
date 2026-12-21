@@ -3,7 +3,7 @@
 /// `$run` waits for an operation in the way of the driver; `$async` is the
 /// `async` keyword, or nothing.
 macro_rules! shared_methods {
-    ($run:ident $($async:tt)?) => {
+    ($run:ident, $adapter:ident, [$($read:tt)+], [$($write:tt)+] $(, $async:tt)?) => {
         /// The extensions the server listed, as name and data.
         pub fn extensions(&self) -> &[(Vec<u8>, Vec<u8>)] {
             self.client.extensions()
@@ -209,6 +209,107 @@ macro_rules! shared_methods {
         /// be the only sign that the data was not stored.
         pub $($async)? fn close_file(&mut self, file: $crate::RemoteFile) -> $crate::Result<()> {
             $run!(self.client.close_file(file))
+        }
+
+        /// Copy a remote file to `sink` and return its size. The sink is flushed.
+        ///
+        /// On an error the sink has received part of the file.
+        pub $($async)? fn download(
+            &mut self,
+            path: impl AsRef<[u8]>,
+            sink: impl $($write)+,
+        ) -> Result<u64> {
+            let mut checkpoint = DownloadCheckpoint::default();
+            $run!(method self.download_with(path, sink, &DownloadOptions::default(), &mut checkpoint))
+        }
+
+        /// As [`Sftp::download`], with options, starting at `checkpoint` and
+        /// keeping it up to date, including when a Tokio future is dropped. See
+        /// [`DownloadCheckpoint`] for how to resume. Returns the size of the file,
+        /// including what came before the resume.
+        pub $($async)? fn download_with(
+            &mut self,
+            path: impl AsRef<[u8]>,
+            sink: impl $($write)+,
+            options: &DownloadOptions,
+            checkpoint: &mut DownloadCheckpoint,
+        ) -> Result<u64> {
+            let mut sink = $adapter(sink);
+            $run!(self.client
+                .download(path.as_ref(), &mut sink, options, checkpoint))
+        }
+
+        /// Read a whole remote file of at most `max_size` bytes.
+        pub $($async)? fn read(&mut self, path: impl AsRef<[u8]>, max_size: u64) -> Result<Vec<u8>> {
+            let mut data = Vec::new();
+            let options = DownloadOptions {
+                max_size: Some(max_size),
+                ..DownloadOptions::default()
+            };
+            let mut checkpoint = DownloadCheckpoint::default();
+            $run!(method self.download_with(path, &mut data, &options, &mut checkpoint))?;
+            Ok(data)
+        }
+
+        /// Copy `source` to a remote file, created or replaced, and return the
+        /// number of bytes. Readers can see the file grow; see
+        /// [`Sftp::upload_atomic`].
+        pub $($async)? fn upload(
+            &mut self,
+            path: impl AsRef<[u8]>,
+            source: impl $($read)+,
+        ) -> Result<u64> {
+            let mut checkpoint = UploadCheckpoint::default();
+            $run!(method self.upload_with(path, source, &UploadOptions::default(), &mut checkpoint))
+        }
+
+        /// As [`Sftp::upload`], with options, starting at `checkpoint` and keeping
+        /// it up to date, including when a Tokio future is dropped. See
+        /// [`UploadCheckpoint`] for how to resume; the source will have been read
+        /// further than the checkpoint. Returns the size of the file, including
+        /// what came before the resume.
+        pub $($async)? fn upload_with(
+            &mut self,
+            path: impl AsRef<[u8]>,
+            source: impl $($read)+,
+            options: &UploadOptions,
+            checkpoint: &mut UploadCheckpoint,
+        ) -> Result<u64> {
+            let mut source = $adapter(source);
+            $run!(self.client
+                .upload(path.as_ref(), &mut source, options, checkpoint))
+        }
+
+        /// Upload to a temporary name in the same directory and then rename it to
+        /// `path`, so that nobody sees part of the file.
+        ///
+        /// Replaces `path`, or with [`UploadOptions::exclusive`] fails if it
+        /// exists. The latter uses the protocol's plain rename. OpenSSH checks and
+        /// renames in one step; another server may let two uploads race.
+        ///
+        /// With [`UploadOptions::mode`] the file is private until it is complete.
+        /// Without it the server's default permissions hold from the start.
+        /// On failure the temporary file is removed if possible. In the Tokio
+        /// driver, the next operation cleans up after a dropped future.
+        /// [`Sftp::interrupted_upload`]
+        /// tells what is left. If the connection is lost during the rename the
+        /// error is [`Error::CommitUnknown`].
+        pub $($async)? fn upload_atomic(
+            &mut self,
+            path: impl AsRef<[u8]>,
+            source: impl $($read)+,
+            options: &UploadOptions,
+        ) -> Result<u64> {
+            let mut source = $adapter(source);
+            $run!(self.client
+                .upload_atomic(path.as_ref(), &mut source, options))
+        }
+
+        /// Wait until the server has answered everything, then close the
+        /// connection and let the process end. If it does not within the idle
+        /// timeout it is killed.
+        pub $($async)? fn close(mut self) -> Result<()> {
+            $run!(self.client.close())
         }
     };
 }

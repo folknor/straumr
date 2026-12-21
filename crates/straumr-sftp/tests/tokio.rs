@@ -3,6 +3,8 @@
 
 mod common;
 
+use straumr_sftp::wire::status as code;
+
 use std::fs;
 use std::future::Future;
 use std::io;
@@ -13,11 +15,11 @@ use std::task::{Context, Poll, Waker, ready};
 use std::time::{Duration, Instant};
 
 use common::{
-    CLOSE, EXTENDED, FSTAT, OPEN, STAT, Scratch, Seen, WRITE, attrs, handle, pattern, quick,
-    read_request, sftp_server, status, version,
+    Scratch, Seen, attrs, handle, pattern, quick, read_request, sftp_server, status, version,
 };
 use straumr_sftp::Attrs;
 use straumr_sftp::tokio::Sftp;
+use straumr_sftp::wire::kind::{CLOSE, EXTENDED, FSTAT, OPEN, STAT, WRITE};
 use straumr_sftp::{
     DownloadCheckpoint, DownloadOptions, Error, Leftover, Publication, SessionOptions, SshConfig,
     UploadCheckpoint, UploadOptions,
@@ -313,14 +315,14 @@ fn a_rename_outlives_the_future_that_asked_for_it() {
                 async move {
                     match r.kind {
                         OPEN => Some(handle(r.id, b"h")),
-                        FSTAT => Some(status(r.id, 8)),
+                        FSTAT => Some(status(r.id, code::OP_UNSUPPORTED)),
                         STAT => Some(attrs(r.id, 1, 1)),
                         EXTENDED => {
                             asked.notify_one();
                             gate.notified().await;
                             reply.map(|code| status(r.id, code))
                         }
-                        _ => Some(status(r.id, 0)),
+                        _ => Some(status(r.id, code::OK)),
                     }
                 }
             })
@@ -358,7 +360,7 @@ fn a_file_whose_close_is_dropped_is_closed_by_the_next_operation() {
                     Some(match r.kind {
                         OPEN => handle(r.id, b"h"),
                         STAT => attrs(r.id, 1, 1),
-                        _ => status(r.id, 0),
+                        _ => status(r.id, code::OK),
                     })
                 }
             })
@@ -406,7 +408,7 @@ fn chunks_are_sent_while_the_source_waits() {
             async move {
                 Some(match r.kind {
                     OPEN => handle(r.id, b"h"),
-                    FSTAT => status(r.id, 8),
+                    FSTAT => status(r.id, code::OP_UNSUPPORTED),
                     // Far more than the pipe holds: the server takes the next
                     // chunk only once this has been read.
                     _ => {

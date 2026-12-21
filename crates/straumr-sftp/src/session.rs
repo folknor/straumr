@@ -6,6 +6,8 @@
 //! half-written output, the requests that still await a reply, and replies
 //! nobody has collected.
 
+use crate::limits::CLOSE_RESERVE;
+
 use std::collections::HashMap;
 
 use crate::error::{Error, Result};
@@ -13,8 +15,6 @@ use crate::wire::{self, Decoder, Limits, Message, Reply, Request, StatVfs, proto
 
 /// How many requests may await a reply.
 pub const MAX_OUTSTANDING: usize = 1024;
-/// How many more may be outstanding to close handles during cleanup.
-const CLOSE_RESERVE: usize = 1024;
 
 /// Names one request of one [`Session`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

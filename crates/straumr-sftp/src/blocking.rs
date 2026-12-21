@@ -6,12 +6,14 @@
 //! is up the caller leaves at once; killing the process then frees the
 //! threads. Nobody waits for them.
 
+use crate::limits::{RECEIVE_BUFFER, SEND_BUFFER};
+
 use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::pin::pin;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::thread;
@@ -21,18 +23,11 @@ use crate::api::shared_methods;
 use crate::client::Client;
 use crate::error::{Error, Failure, PipeFailure, Result};
 use crate::session::Session;
-use crate::ssh::{SshConfig, Tail, classify};
+use crate::ssh::{SshConfig, Tail, startup_error};
 use crate::transport::{Blocking, Transport, retry};
 use crate::types::{
     DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions,
 };
-
-/// Received bytes held for the caller before the reader stops reading.
-const RECEIVE_BUFFER: usize = 1024 * 1024;
-/// Once this much is held for the writer, the rest stays in the session. A
-/// default window fits, so a caller that blocks in its own source has left nothing
-/// behind.
-const SEND_BUFFER: usize = 4 * 1024 * 1024;
 
 /// What the threads and the caller share. No I/O happens under the lock.
 #[derive(Default)]
@@ -93,7 +88,7 @@ impl Shared {
     }
 
     fn read_loop(&self, mut from: impl Read) {
-        let mut buf = vec![0; 64 * 1024];
+        let mut buf = vec![0; crate::limits::IO_BUFFER];
         loop {
             let mut failure = None;
             let count = retry(|| from.read(&mut buf))
@@ -150,7 +145,7 @@ impl Shared {
             let mut rest = buffer.as_slice();
             let mut failed = false;
             while !rest.is_empty() && !failed {
-                let part = &rest[..rest.len().min(64 * 1024)];
+                let part = &rest[..rest.len().min(crate::limits::IO_BUFFER)];
                 match retry(|| to.write(part)) {
                     Ok(count) if count > 0 && count <= part.len() => {
                         rest = &rest[count..];
@@ -194,13 +189,18 @@ struct Process {
 impl Process {
     /// What is known now, and whether more could come.
     fn failure(&mut self) -> (Failure, bool) {
-        let exit = self.child.try_wait().ok().flatten();
+        let (exit, wait_error) = match self.child.try_wait() {
+            Ok(exit) => (exit, None),
+            Err(error) => (
+                None,
+                Some(PipeFailure::new("waiting for the SFTP process", &error)),
+            ),
+        };
         let tail = self.stderr.lock().unwrap_or_else(PoisonError::into_inner);
-        let complete = exit.is_some() && tail.ended;
-        (
-            tail.failure(exit.map(|exit| exit.to_string().into())),
-            complete,
-        )
+        let complete = (exit.is_some() || wait_error.is_some()) && tail.ended;
+        let mut failure = tail.failure(exit.map(|exit| exit.to_string().into()));
+        failure.io = failure.io.or(wait_error);
+        (failure, complete)
     }
 }
 
@@ -221,6 +221,7 @@ impl Pipes {
         write: impl Write + Send + 'static,
         process: Option<Process>,
         interrupt: Option<Interrupt>,
+        is_ssh: bool,
     ) -> Result<Self> {
         let shared = Arc::new(Shared::default());
         // Built first: dropping it on an error below stops what was started.
@@ -230,7 +231,7 @@ impl Pipes {
             process,
             interrupt,
             written: 0,
-            is_ssh: false,
+            is_ssh,
         };
         let reader = Arc::clone(&shared);
         spawn("sftp-read", move || reader.read_loop(read))?;
@@ -371,16 +372,12 @@ impl Transport for Pipes {
                 complete
             });
         }
-        last.io = self.shared.lock().failure;
+        last.io = self.shared.lock().failure.or(last.io);
         Poll::Ready(last)
     }
 
     fn startup_error(&self, failure: Failure) -> Error {
-        if self.is_ssh {
-            classify(failure)
-        } else {
-            Error::Connect(failure)
-        }
+        startup_error(self.is_ssh, failure)
     }
 
     fn poll_close(
@@ -400,14 +397,14 @@ impl Transport for Pipes {
 
 /// The standard library cannot wait for a process with a time limit.
 fn poll_until(clock: fn() -> Instant, deadline: Instant, mut done: impl FnMut() -> bool) {
-    let mut pause = Duration::from_millis(1);
+    let mut pause = crate::limits::REAP_BACKOFF_INITIAL;
     while !done() {
         let left = deadline.saturating_duration_since(clock());
         if left.is_zero() {
             return;
         }
         thread::sleep(pause.min(left));
-        pause = (pause * 2).min(Duration::from_millis(50));
+        pause = (pause * 2).min(crate::limits::REAP_BACKOFF_MAX);
     }
 }
 
@@ -477,6 +474,9 @@ impl Write for LocalFile<'_> {
 }
 
 macro_rules! block {
+    (method $operation:expr) => {
+        $operation
+    };
     ($operation:expr) => {
         run($operation)
     };
@@ -508,28 +508,27 @@ impl Sftp {
 
     /// Connect with `ssh`.
     pub fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
-        let started = (options.clock)();
-        let command = config.command(options.connect_timeout)?;
-        Self::from_process(command, options, true, started)
+        let deadline = options.validate((options.clock)())?;
+        let command = config.command(options.connect_timeout)?.into_command();
+        Self::from_process(command, options, true, deadline)
     }
 
     /// Run `command` and speak SFTP over its standard input and output, as
     /// with a local `sftp-server`.
     pub fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
-        let started = (options.clock)();
-        Self::from_process(command, options, false, started)
+        let deadline = options.validate((options.clock)())?;
+        Self::from_process(command, options, false, deadline)
     }
 
     fn from_process(
         mut command: Command,
         options: SessionOptions,
         is_ssh: bool,
-        started: Instant,
+        deadline: Instant,
     ) -> Result<Self> {
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        if !is_ssh {
+            crate::ssh::pipe_stdio(&mut command);
+        }
         let mut child = command.spawn().map_err(Error::Spawn)?;
         let (Some(stdin), Some(stdout), Some(mut stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -541,16 +540,18 @@ impl Sftp {
             child,
             stderr: Arc::clone(&tail),
         };
-        let mut pipes = Pipes::new(stdout, stdin, Some(process), None)?;
-        pipes.is_ssh = is_ssh;
+        let pipes = Pipes::new(stdout, stdin, Some(process), None, is_ssh)?;
         spawn("sftp-stderr", move || {
-            let mut buf = [0; 4096];
+            let mut buf = [0; crate::limits::STDERR_BUFFER];
             loop {
                 let count = retry(|| stderr.read(&mut buf)).unwrap_or_else(|error| {
                     straumr_diagnostics::report!(straumr_diagnostics::Event::SftpReadFailed {
                         stderr: true,
                         kind: error.kind(),
                     });
+                    tail.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .record_read_error(&error);
                     0
                 });
                 let mut tail = tail.lock().unwrap_or_else(PoisonError::into_inner);
@@ -561,7 +562,7 @@ impl Sftp {
                 }
             }
         })?;
-        Self::start(pipes, options, started)
+        Self::start(pipes, options, deadline)
     }
 
     /// Speak SFTP over a reader and a writer that are already connected to a
@@ -574,43 +575,23 @@ impl Sftp {
     pub fn from_io(
         read: impl Read + Send + 'static,
         write: impl Write + Send + 'static,
-        interrupt: Option<Box<dyn FnOnce() + Send>>,
+        interrupt: Option<Interrupt>,
         options: SessionOptions,
     ) -> Result<Self> {
-        let started = (options.clock)();
-        Self::start(Pipes::new(read, write, None, interrupt)?, options, started)
+        let deadline = options.validate((options.clock)())?;
+        Self::start(
+            Pipes::new(read, write, None, interrupt, false)?,
+            options,
+            deadline,
+        )
     }
 
-    fn start(mut pipes: Pipes, options: SessionOptions, started: Instant) -> Result<Self> {
+    fn start(mut pipes: Pipes, options: SessionOptions, deadline: Instant) -> Result<Self> {
         pipes.clock = options.clock;
-        run(Client::start(pipes, options, started)).map(|client| Self { client })
+        run(Client::start(pipes, options, deadline)).map(|client| Self { client })
     }
 
-    shared_methods!(block);
-
-    /// Copy a remote file to `sink` and return its size. The sink is flushed.
-    ///
-    /// On an error the sink has received part of the file.
-    pub fn download(&mut self, path: impl AsRef<[u8]>, sink: impl Write) -> Result<u64> {
-        let mut checkpoint = DownloadCheckpoint::default();
-        self.download_with(path, sink, &DownloadOptions::default(), &mut checkpoint)
-    }
-
-    /// As [`Sftp::download`], with options, starting at `checkpoint` and
-    /// keeping it up to date. See [`DownloadCheckpoint`] for how to resume.
-    /// Returns the size of the file, including what came before the resume.
-    pub fn download_with(
-        &mut self,
-        path: impl AsRef<[u8]>,
-        sink: impl Write,
-        options: &DownloadOptions,
-        checkpoint: &mut DownloadCheckpoint,
-    ) -> Result<u64> {
-        let mut sink = Blocking(sink);
-        run(self
-            .client
-            .download(path.as_ref(), &mut sink, options, checkpoint))
-    }
+    shared_methods!(block, Blocking, [Read], [Write]);
 
     /// Download into a local file, from the start or from `checkpoint`.
     ///
@@ -633,42 +614,6 @@ impl Sftp {
         self.download_with(path, sink, options, checkpoint)
     }
 
-    /// Read a whole remote file of at most `max_size` bytes.
-    pub fn read(&mut self, path: impl AsRef<[u8]>, max_size: u64) -> Result<Vec<u8>> {
-        let mut data = Vec::new();
-        let options = DownloadOptions {
-            max_size: Some(max_size),
-            ..DownloadOptions::default()
-        };
-        let mut checkpoint = DownloadCheckpoint::default();
-        self.download_with(path, &mut data, &options, &mut checkpoint)?;
-        Ok(data)
-    }
-
-    /// Copy `source` to a remote file, created or replaced, and return the
-    /// number of bytes. Readers can see the file grow; see
-    /// [`Sftp::upload_atomic`].
-    pub fn upload(&mut self, path: impl AsRef<[u8]>, source: impl Read) -> Result<u64> {
-        let mut checkpoint = UploadCheckpoint::default();
-        self.upload_with(path, source, &UploadOptions::default(), &mut checkpoint)
-    }
-
-    /// As [`Sftp::upload`], with options, starting at `checkpoint` and keeping
-    /// it up to date. See [`UploadCheckpoint`] for how to resume. Returns the
-    /// size of the file, including what came before the resume.
-    pub fn upload_with(
-        &mut self,
-        path: impl AsRef<[u8]>,
-        source: impl Read,
-        options: &UploadOptions,
-        checkpoint: &mut UploadCheckpoint,
-    ) -> Result<u64> {
-        let mut source = Blocking(source);
-        run(self
-            .client
-            .upload(path.as_ref(), &mut source, options, checkpoint))
-    }
-
     /// Upload a local file, from the start or from `checkpoint`.
     pub fn upload_file(
         &mut self,
@@ -681,36 +626,6 @@ impl Sftp {
         file.seek(SeekFrom::Start(checkpoint.offset))
             .map_err(Error::Local)?;
         self.upload_with(path, file, options, checkpoint)
-    }
-
-    /// Upload to a temporary name in the same directory and then rename it to
-    /// `path`, so that nobody sees part of the file.
-    ///
-    /// Replaces `path`, or with [`UploadOptions::exclusive`] fails if it
-    /// exists. The latter uses the protocol's plain rename. OpenSSH checks and
-    /// renames in one step; another server may let two uploads race.
-    ///
-    /// With [`UploadOptions::mode`] the file is private until it is complete.
-    /// Without it the server's default permissions hold from the start. On failure the temporary file is removed if possible;
-    /// [`Sftp::interrupted_upload`] tells what is left. If the connection is
-    /// lost during the rename the error is [`Error::CommitUnknown`].
-    pub fn upload_atomic(
-        &mut self,
-        path: impl AsRef<[u8]>,
-        source: impl Read,
-        options: &UploadOptions,
-    ) -> Result<u64> {
-        let mut source = Blocking(source);
-        run(self
-            .client
-            .upload_atomic(path.as_ref(), &mut source, options))
-    }
-
-    /// Wait until the server has answered everything, then close the
-    /// connection and let the process end. If it does not within the idle
-    /// timeout it is killed.
-    pub fn close(mut self) -> Result<()> {
-        run(self.client.close())
     }
 }
 

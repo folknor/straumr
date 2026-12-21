@@ -17,7 +17,8 @@ pub const MAX_PACKET: usize = 256 * 1024;
 /// The longest handle the protocol allows.
 pub const MAX_HANDLE: usize = 256;
 
-mod kind {
+#[doc(hidden)]
+pub mod kind {
     pub const INIT: u8 = 1;
     pub const VERSION: u8 = 2;
     pub const OPEN: u8 = 3;
@@ -88,15 +89,44 @@ pub mod status {
 /// The names of the extensions this crate uses.
 pub mod extension {
     /// Rename that replaces the target.
-    pub const POSIX_RENAME: &[u8] = b"posix-rename@openssh.com";
+    pub const POSIX_RENAME: &[u8] = super::Extension::POSIX_RENAME.name.as_bytes();
     /// Flush an open file to storage.
-    pub const FSYNC: &[u8] = b"fsync@openssh.com";
+    pub const FSYNC: &[u8] = super::Extension::FSYNC.name.as_bytes();
     /// Space and inode counts of a file system.
-    pub const STATVFS: &[u8] = b"statvfs@openssh.com";
+    pub const STATVFS: &[u8] = super::Extension::STATVFS.name.as_bytes();
     /// Create a hard link.
-    pub const HARDLINK: &[u8] = b"hardlink@openssh.com";
+    pub const HARDLINK: &[u8] = super::Extension::HARDLINK.name.as_bytes();
     /// The server's size limits.
-    pub const LIMITS: &[u8] = b"limits@openssh.com";
+    pub const LIMITS: &[u8] = super::Extension::LIMITS.name.as_bytes();
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Extension {
+    pub(crate) name: &'static str,
+    pub(crate) version: &'static [u8],
+}
+
+impl Extension {
+    pub(crate) const POSIX_RENAME: Self = Self {
+        name: "posix-rename@openssh.com",
+        version: b"1",
+    };
+    pub(crate) const FSYNC: Self = Self {
+        name: "fsync@openssh.com",
+        version: b"1",
+    };
+    pub(crate) const STATVFS: Self = Self {
+        name: "statvfs@openssh.com",
+        version: b"2",
+    };
+    pub(crate) const HARDLINK: Self = Self {
+        name: "hardlink@openssh.com",
+        version: b"1",
+    };
+    pub(crate) const LIMITS: Self = Self {
+        name: "limits@openssh.com",
+        version: b"1",
+    };
 }
 
 const ATTR_SIZE: u32 = 0x0000_0001;
@@ -356,7 +386,7 @@ impl Request<'_> {
         match *self {
             R::Open { path, flags, attrs } => {
                 head(kind::OPEN);
-                put_bytes(out, path)?;
+                put_path(out, path)?;
                 put_u32(out, flags);
                 attrs.encode(out)
             }
@@ -383,7 +413,7 @@ impl Request<'_> {
             }
             R::SetStat { path, attrs } => {
                 head(kind::SETSTAT);
-                put_bytes(out, path)?;
+                put_path(out, path)?;
                 attrs.encode(out)
             }
             R::FsetStat { handle, attrs } => {
@@ -393,7 +423,7 @@ impl Request<'_> {
             }
             R::Mkdir { path, attrs } => {
                 head(kind::MKDIR);
-                put_bytes(out, path)?;
+                put_path(out, path)?;
                 attrs.encode(out)
             }
             R::Close { handle } => {
@@ -402,7 +432,7 @@ impl Request<'_> {
             }
             R::Lstat { path } => {
                 head(kind::LSTAT);
-                put_bytes(out, path)
+                put_path(out, path)
             }
             R::Fstat { handle } => {
                 head(kind::FSTAT);
@@ -410,7 +440,7 @@ impl Request<'_> {
             }
             R::OpenDir { path } => {
                 head(kind::OPENDIR);
-                put_bytes(out, path)
+                put_path(out, path)
             }
             R::ReadDir { handle } => {
                 head(kind::READDIR);
@@ -418,45 +448,45 @@ impl Request<'_> {
             }
             R::Remove { path } => {
                 head(kind::REMOVE);
-                put_bytes(out, path)
+                put_path(out, path)
             }
             R::Rmdir { path } => {
                 head(kind::RMDIR);
-                put_bytes(out, path)
+                put_path(out, path)
             }
             R::RealPath { path } => {
                 head(kind::REALPATH);
-                put_bytes(out, path)
+                put_path(out, path)
             }
             R::Stat { path } => {
                 head(kind::STAT);
-                put_bytes(out, path)
+                put_path(out, path)
             }
             R::ReadLink { path } => {
                 head(kind::READLINK);
-                put_bytes(out, path)
+                put_path(out, path)
             }
             R::Rename { from, to } => {
                 head(kind::RENAME);
-                put_bytes(out, from)?;
-                put_bytes(out, to)
+                put_path(out, from)?;
+                put_path(out, to)
             }
             R::Symlink { target, link } => {
                 head(kind::SYMLINK);
-                put_bytes(out, target)?;
-                put_bytes(out, link)
+                put_path(out, target)?;
+                put_path(out, link)
             }
             R::PosixRename { from, to } => {
                 head(kind::EXTENDED);
                 put_bytes(out, extension::POSIX_RENAME)?;
-                put_bytes(out, from)?;
-                put_bytes(out, to)
+                put_path(out, from)?;
+                put_path(out, to)
             }
             R::HardLink { from, to } => {
                 head(kind::EXTENDED);
                 put_bytes(out, extension::HARDLINK)?;
-                put_bytes(out, from)?;
-                put_bytes(out, to)
+                put_path(out, from)?;
+                put_path(out, to)
             }
             R::Fsync { handle } => {
                 head(kind::EXTENDED);
@@ -466,7 +496,7 @@ impl Request<'_> {
             R::StatVfs { path } => {
                 head(kind::EXTENDED);
                 put_bytes(out, extension::STATVFS)?;
-                put_bytes(out, path)
+                put_path(out, path)
             }
             R::Limits => {
                 head(kind::EXTENDED);
@@ -813,4 +843,19 @@ fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
     put_len(out, bytes.len())?;
     out.extend_from_slice(bytes);
     Ok(())
+}
+
+pub(crate) fn check_path(path: &[u8]) -> Result<()> {
+    if path.is_empty() {
+        Err(Error::InvalidPath("it is empty"))
+    } else if path.contains(&0) {
+        Err(Error::InvalidPath("it holds a NUL byte"))
+    } else {
+        Ok(())
+    }
+}
+
+fn put_path(out: &mut Vec<u8>, path: &[u8]) -> Result<()> {
+    check_path(path)?;
+    put_bytes(out, path)
 }

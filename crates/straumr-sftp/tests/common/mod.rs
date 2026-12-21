@@ -1,5 +1,11 @@
 //! A scripted server, a scratch directory and the real `sftp-server`.
-#![allow(dead_code, reason = "each test file uses its own part")]
+// Cargo compiles this file independently into each integration harness, so
+// even an item used by several harnesses can be dead in another. An expectation
+// would therefore be unfulfilled in the harnesses that use the item.
+#![allow(
+    dead_code,
+    reason = "each test harness uses a different subset of the fixtures"
+)]
 
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -8,18 +14,7 @@ use std::time::Duration;
 
 use straumr_sftp::{Result, SessionOptions, Sftp};
 
-pub const OPEN: u8 = 3;
-pub const CLOSE: u8 = 4;
-pub const READ: u8 = 5;
-pub const WRITE: u8 = 6;
-pub const FSTAT: u8 = 8;
-pub const FSETSTAT: u8 = 10;
-pub const OPENDIR: u8 = 11;
-pub const READDIR: u8 = 12;
-pub const REMOVE: u8 = 13;
-pub const REALPATH: u8 = 16;
-pub const STAT: u8 = 17;
-pub const EXTENDED: u8 = 200;
+use straumr_sftp::wire::kind;
 
 /// A field list being built.
 #[derive(Default, Clone)]
@@ -58,7 +53,7 @@ pub fn version(extensions: &[(&str, &str)]) -> Vec<u8> {
     for (name, data) in extensions {
         body = body.bytes(name.as_bytes()).bytes(data.as_bytes());
     }
-    body.message(2)
+    body.message(kind::VERSION)
 }
 
 pub fn status(id: u32, code: u32) -> Vec<u8> {
@@ -67,15 +62,15 @@ pub fn status(id: u32, code: u32) -> Vec<u8> {
         .u32(code)
         .bytes(b"text")
         .bytes(b"en")
-        .message(101)
+        .message(kind::STATUS)
 }
 
 pub fn handle(id: u32, handle: &[u8]) -> Vec<u8> {
-    fields().u32(id).bytes(handle).message(102)
+    fields().u32(id).bytes(handle).message(kind::HANDLE)
 }
 
 pub fn data(id: u32, data: &[u8]) -> Vec<u8> {
-    fields().u32(id).bytes(data).message(103)
+    fields().u32(id).bytes(data).message(kind::DATA)
 }
 
 pub fn names(id: u32, names: &[&[u8]]) -> Vec<u8> {
@@ -85,7 +80,7 @@ pub fn names(id: u32, names: &[&[u8]]) -> Vec<u8> {
     for name in names {
         body = body.bytes(name).bytes(b"-rw-r--r-- long").u32(0);
     }
-    body.message(104)
+    body.message(kind::NAME)
 }
 
 /// ATTRS with a size and a modification time.
@@ -96,7 +91,7 @@ pub fn attrs(id: u32, size: u64, mtime: u32) -> Vec<u8> {
         .u64(size)
         .u32(0)
         .u32(mtime)
-        .message(105)
+        .message(kind::ATTRS)
 }
 
 /// A request as the server sees it.
@@ -167,7 +162,7 @@ pub fn scripted(
     let (client_read, mut server_write) = io::pipe().unwrap();
     std::thread::spawn(move || {
         let (kind, body) = read_message(&mut server_read)?;
-        assert_eq!((kind, body), (1, vec![0, 0, 0, 3]));
+        assert_eq!((kind, body), (kind::INIT, vec![0, 0, 0, 3]));
         script(&mut server_read, &mut server_write)
     });
     Sftp::from_io(client_read, client_write, None, options)

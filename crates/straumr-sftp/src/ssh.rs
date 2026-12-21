@@ -11,7 +11,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use crate::error::{Error, Failure, Result, sanitize};
+use crate::error::{Error, Failure, PipeFailure, Result, sanitize};
+
+pub(crate) fn pipe_stdio(command: &mut Command) {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+}
 
 /// A password or a passphrase. Its `Debug` output hides the value.
 #[derive(Clone, PartialEq, Eq)]
@@ -82,7 +89,9 @@ pub enum HostKeyPolicy {
     #[default]
     Strict,
     /// Accept and record it. A key that differs from a recorded one is still
-    /// refused. The first connection is open to an impostor.
+    /// refused. Without an explicit file, OpenSSH uses its configured user
+    /// known-hosts file, normally `~/.ssh/known_hosts`.
+    /// The first connection is open to an impostor.
     AcceptNew,
 }
 
@@ -107,7 +116,7 @@ pub enum SshConfigFile {
 ///
 /// Needs OpenSSH 8.5 or later, and 8.7 with an [`SshConfigFile`] other than
 /// [`SshConfigFile::Isolated`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SshConfig {
     host: String,
     port: Option<u16>,
@@ -119,6 +128,28 @@ pub struct SshConfig {
     program: Option<PathBuf>,
     askpass: Option<PathBuf>,
     options: Vec<(String, String)>,
+}
+
+impl fmt::Debug for SshConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshConfig").finish_non_exhaustive()
+    }
+}
+
+/// A prepared OpenSSH command with redacted debug output.
+pub struct SshCommand(Command);
+
+impl fmt::Debug for SshCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshCommand").finish_non_exhaustive()
+    }
+}
+
+impl SshCommand {
+    /// Extract the command for spawning. Its environment can contain credentials.
+    pub fn into_command(self) -> Command {
+        self.0
+    }
 }
 
 impl SshConfig {
@@ -225,14 +256,12 @@ impl SshConfig {
 
     /// Check the settings and build the command. Its standard streams are
     /// pipes.
-    pub fn command(&self, connect_timeout: Duration) -> Result<Command> {
+    pub fn command(&self, connect_timeout: Duration) -> Result<SshCommand> {
+        crate::limits::validate_timeout(connect_timeout)?;
         check_host(&self.host)?;
         let isolated = self.config == SshConfigFile::Isolated;
         let mut command = Command::new(self.ssh_program());
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        pipe_stdio(&mut command);
         if isolated {
             self.isolate_environment(&mut command);
         }
@@ -252,7 +281,9 @@ impl SshConfig {
         let mut set = |name: &str, value: &str| {
             command.arg("-o").arg(format!("{name}={value}"));
         };
-        let seconds = connect_timeout.as_secs().clamp(1, 86_400).to_string();
+        // OpenSSH accepts whole seconds. The driver enforces the precise deadline.
+        let seconds = (connect_timeout.as_secs() + u64::from(connect_timeout.subsec_nanos() != 0))
+            .to_string();
         set("ConnectTimeout", &seconds);
         // At this level the server's banner is not shown, so it cannot pose
         // as a message from ssh.
@@ -343,7 +374,7 @@ impl SshConfig {
         }
         command.args(["-s", "--", &self.host, "sftp"]);
         self.set_askpass(&mut command, secret, &prompts, isolated)?;
-        Ok(command)
+        Ok(SshCommand(command))
     }
 
     fn ssh_program(&self) -> PathBuf {
@@ -571,7 +602,14 @@ fn quote(path: &Path) -> Result<String> {
 ///
 /// The categories rest on the wording of OpenSSH, and whole lines are
 /// compared. Anything else is reported as a failed connection, with the text.
-pub(crate) fn classify(failure: Failure) -> Error {
+pub(crate) fn startup_error(is_ssh: bool, failure: Failure) -> Error {
+    if !is_ssh {
+        return Error::Connect(failure);
+    }
+    classify(failure)
+}
+
+fn classify(failure: Failure) -> Error {
     let mut lines = failure.message.lines().map(str::trim_end);
     if lines
         .clone()
@@ -595,6 +633,7 @@ pub(crate) fn classify(failure: Failure) -> Error {
 pub(crate) struct Tail {
     bytes: Vec<u8>,
     cut: bool,
+    read_error: Option<PipeFailure>,
     /// Whether the stream has ended.
     pub(crate) ended: bool,
     /// Whom to wake when it ends.
@@ -603,12 +642,15 @@ pub(crate) struct Tail {
 }
 
 impl Tail {
-    const KEEP: usize = 16 * 1024;
+    pub(crate) fn record_read_error(&mut self, error: &std::io::Error) {
+        self.read_error = Some(PipeFailure::new("reading process stderr", error));
+    }
 
     pub(crate) fn push(&mut self, bytes: &[u8]) {
         self.bytes.extend_from_slice(bytes);
-        if self.bytes.len() > Self::KEEP {
-            self.bytes.drain(..self.bytes.len() - Self::KEEP);
+        if self.bytes.len() > crate::limits::STDERR_TAIL {
+            self.bytes
+                .drain(..self.bytes.len() - crate::limits::STDERR_TAIL);
             self.cut = true;
         }
     }
@@ -625,7 +667,7 @@ impl Tail {
         Failure {
             exit: exit.map(|exit| exit.to_string_lossy().into_owned()),
             message: text.to_owned(),
-            io: None,
+            io: self.read_error,
         }
     }
 }
@@ -723,8 +765,23 @@ mod tests {
     #[test]
     fn a_cut_line_is_dropped() {
         let mut tail = Tail::default();
-        tail.push(&vec![b'x'; Tail::KEEP]);
+        tail.push(&vec![b'x'; crate::limits::STDERR_TAIL]);
         tail.push(b"\nlast\x1b[2J\n");
         assert_eq!(tail.failure(None).message, "last\\u{1b}[2J");
+    }
+
+    #[test]
+    fn connect_timeout_rounds_up_for_openssh() {
+        let cfg = SshConfig::new("example.invalid");
+        let timeout = Duration::from_millis(1900);
+        let command = cfg.command(timeout).unwrap().into_command();
+        assert!(command.get_args().any(|arg| arg == "ConnectTimeout=2"));
+        let start = std::time::Instant::now();
+        assert_eq!(
+            crate::limits::deadline(start, timeout).unwrap() - start,
+            timeout
+        );
+        assert!(cfg.command(Duration::ZERO).is_err());
+        assert!(cfg.command(crate::limits::MAX_TIMEOUT + timeout).is_err());
     }
 }

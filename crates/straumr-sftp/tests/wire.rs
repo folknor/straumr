@@ -155,6 +155,11 @@ fn a_request_that_is_too_long_leaves_no_trace() {
         .unwrap_err();
     assert!(matches!(error, Error::LimitExceeded(_)));
     assert_eq!(out, b"before");
+    for path in [b"".as_slice(), b"a\0b"] {
+        let error = Request::Stat { path }.encode(1, &mut out).unwrap_err();
+        assert!(matches!(error, Error::InvalidPath(_)));
+        assert_eq!(out, b"before");
+    }
 }
 
 /// One of every message a server sends, with how it must read.

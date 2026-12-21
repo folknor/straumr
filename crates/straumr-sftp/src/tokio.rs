@@ -11,7 +11,7 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::Instant;
@@ -24,7 +24,7 @@ use crate::api::shared_methods;
 use crate::client::Client;
 use crate::error::{Error, Failure, PipeFailure, Result};
 use crate::session::Session;
-use crate::ssh::{SshConfig, Tail, classify};
+use crate::ssh::{SshConfig, Tail, startup_error};
 use crate::transport::{Sink, Source, Transport};
 use crate::types::{
     DownloadCheckpoint, DownloadOptions, SessionOptions, UploadCheckpoint, UploadOptions,
@@ -34,6 +34,13 @@ struct Process {
     child: Child,
     stderr: Arc<Mutex<Tail>>,
     is_ssh: bool,
+    stderr_task: ::tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.stderr_task.abort();
+    }
 }
 
 struct Pipes {
@@ -189,7 +196,7 @@ impl Transport for Pipes {
             Poll::Ready(Ok(exit)) => Some(exit.to_string().into()),
             Poll::Ready(Err(error)) => {
                 self.failure
-                    .get_or_insert(PipeFailure::new("waiting for ssh", &error));
+                    .get_or_insert(PipeFailure::new("waiting for the SFTP process", &error));
                 None
             }
             Poll::Pending if late => None,
@@ -201,7 +208,7 @@ impl Transport for Pipes {
             .unwrap_or_else(PoisonError::into_inner);
         if tail.ended || late {
             let mut failure = tail.failure(exit);
-            failure.io = self.failure;
+            failure.io = self.failure.or(failure.io);
             return Poll::Ready(failure);
         }
         tail.waker = Some(cx.waker().clone());
@@ -209,10 +216,10 @@ impl Transport for Pipes {
     }
 
     fn startup_error(&self, failure: Failure) -> Error {
-        match &self.process {
-            Some(process) if process.is_ssh => classify(failure),
-            _ => Error::Connect(failure),
-        }
+        startup_error(
+            self.process.as_ref().is_some_and(|process| process.is_ssh),
+            failure,
+        )
     }
 
     fn poll_close(
@@ -238,8 +245,9 @@ impl Transport for Pipes {
     fn abort(&mut self) {
         self.read = None;
         self.write = None;
-        if let Some(process) = &mut self.process {
-            // Tokio reaps a killed child that is dropped.
+        if let Some(mut process) = self.process.take() {
+            // Dropping the process also cancels the stderr task. Tokio reaps
+            // the child even when the caller retains a disconnected session.
             straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopRequested);
             if let Err(error) = process.child.start_kill() {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::SftpProcessStopFailed {
@@ -271,6 +279,9 @@ impl<T: AsyncWrite + Unpin> Sink for Async<T> {
 }
 
 macro_rules! wait {
+    (method $operation:expr) => {
+        $operation.await
+    };
     ($operation:expr) => {
         $operation.await
     };
@@ -302,28 +313,27 @@ impl Sftp {
 
     /// Connect with `ssh`.
     pub async fn connect_with(config: &SshConfig, options: SessionOptions) -> Result<Self> {
-        let started = (options.clock)();
-        let command = config.command(options.connect_timeout)?;
-        Self::from_process(command, options, true, started).await
+        let deadline = options.validate((options.clock)())?;
+        let command = config.command(options.connect_timeout)?.into_command();
+        Self::from_process(command, options, true, deadline).await
     }
 
     /// Run `command` and speak SFTP over its standard input and output, as
     /// with a local `sftp-server`.
     pub async fn from_command(command: Command, options: SessionOptions) -> Result<Self> {
-        let started = (options.clock)();
-        Self::from_process(command, options, false, started).await
+        let deadline = options.validate((options.clock)())?;
+        Self::from_process(command, options, false, deadline).await
     }
 
     async fn from_process(
         mut command: Command,
         options: SessionOptions,
         is_ssh: bool,
-        started: Instant,
+        deadline: Instant,
     ) -> Result<Self> {
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        if !is_ssh {
+            crate::ssh::pipe_stdio(&mut command);
+        }
         let mut child = ::tokio::process::Command::from(command)
             .kill_on_drop(true)
             .spawn()
@@ -334,23 +344,22 @@ impl Sftp {
             return Err(Error::Spawn(io::Error::other("the pipes are missing")));
         };
         let tail = Arc::new(Mutex::new(Tail::default()));
-        let process = Process {
-            child,
-            stderr: Arc::clone(&tail),
-            is_ssh,
-        };
-        // Ends with the pipe, which is when the process is gone.
-        ::tokio::spawn(async move {
-            let mut buf = [0; 4096];
+        let reader_tail = Arc::clone(&tail);
+        let stderr_task = ::tokio::spawn(async move {
+            let mut buf = [0; crate::limits::STDERR_BUFFER];
             loop {
                 let count = stderr.read(&mut buf).await.unwrap_or_else(|error| {
                     straumr_diagnostics::report!(straumr_diagnostics::Event::SftpReadFailed {
                         stderr: true,
                         kind: error.kind(),
                     });
+                    reader_tail
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .record_read_error(&error);
                     0
                 });
-                let mut tail = tail.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut tail = reader_tail.lock().unwrap_or_else(PoisonError::into_inner);
                 tail.push(&buf[..count]);
                 tail.ended = count == 0;
                 if tail.ended {
@@ -364,9 +373,14 @@ impl Sftp {
         Self::start(
             Box::pin(stdout),
             Box::pin(stdin),
-            Some(process),
+            Some(Process {
+                child,
+                stderr: tail,
+                is_ssh,
+                stderr_task,
+            }),
             options,
-            started,
+            deadline,
         )
         .await
     }
@@ -378,8 +392,8 @@ impl Sftp {
         write: impl AsyncWrite + Send + 'static,
         options: SessionOptions,
     ) -> Result<Self> {
-        let started = (options.clock)();
-        Self::start(Box::pin(read), Box::pin(write), None, options, started).await
+        let deadline = options.validate((options.clock)())?;
+        Self::start(Box::pin(read), Box::pin(write), None, options, deadline).await
     }
 
     async fn start(
@@ -387,7 +401,7 @@ impl Sftp {
         write: Pin<Box<dyn AsyncWrite + Send>>,
         process: Option<Process>,
         options: SessionOptions,
-        started: Instant,
+        deadline: Instant,
     ) -> Result<Self> {
         let pipes = Pipes {
             clock: options.clock,
@@ -395,123 +409,24 @@ impl Sftp {
             write: Some(write),
             process,
             sleep: None,
-            buf: vec![0; 64 * 1024],
+            buf: vec![0; crate::limits::IO_BUFFER],
             written: 0,
             reported: 0,
             unflushed: false,
             write_failed: false,
             failure: None,
         };
-        let client = Client::start(pipes, options, started).await?;
+        let client = Client::start(pipes, options, deadline).await?;
         Ok(Self { client })
     }
 
-    shared_methods!(wait async);
-
-    /// Copy a remote file to `sink` and return its size. The sink is flushed.
-    ///
-    /// On an error the sink has received part of the file.
-    pub async fn download(
-        &mut self,
-        path: impl AsRef<[u8]>,
-        sink: impl AsyncWrite + Unpin,
-    ) -> Result<u64> {
-        let mut checkpoint = DownloadCheckpoint::default();
-        self.download_with(path, sink, &DownloadOptions::default(), &mut checkpoint)
-            .await
-    }
-
-    /// As [`Sftp::download`], with options, starting at `checkpoint` and
-    /// keeping it up to date, also when this future is dropped. See
-    /// [`DownloadCheckpoint`] for how to resume. Returns the size of the file,
-    /// including what came before the resume.
-    pub async fn download_with(
-        &mut self,
-        path: impl AsRef<[u8]>,
-        sink: impl AsyncWrite + Unpin,
-        options: &DownloadOptions,
-        checkpoint: &mut DownloadCheckpoint,
-    ) -> Result<u64> {
-        let mut sink = Async(sink);
-        self.client
-            .download(path.as_ref(), &mut sink, options, checkpoint)
-            .await
-    }
-
-    /// Read a whole remote file of at most `max_size` bytes.
-    pub async fn read(&mut self, path: impl AsRef<[u8]>, max_size: u64) -> Result<Vec<u8>> {
-        let mut data = Vec::new();
-        let options = DownloadOptions {
-            max_size: Some(max_size),
-            ..DownloadOptions::default()
-        };
-        let mut checkpoint = DownloadCheckpoint::default();
-        self.download_with(path, &mut data, &options, &mut checkpoint)
-            .await?;
-        Ok(data)
-    }
-
-    /// Copy `source` to a remote file, created or replaced, and return the
-    /// number of bytes. Readers can see the file grow; see
-    /// [`Sftp::upload_atomic`].
-    pub async fn upload(
-        &mut self,
-        path: impl AsRef<[u8]>,
-        source: impl AsyncRead + Unpin,
-    ) -> Result<u64> {
-        let mut checkpoint = UploadCheckpoint::default();
-        self.upload_with(path, source, &UploadOptions::default(), &mut checkpoint)
-            .await
-    }
-
-    /// As [`Sftp::upload`], with options, starting at `checkpoint` and keeping
-    /// it up to date, also when this future is dropped. See
-    /// [`UploadCheckpoint`] for how to resume; the source will have been read
-    /// further than the checkpoint. Returns the size of the file, including
-    /// what came before the resume.
-    pub async fn upload_with(
-        &mut self,
-        path: impl AsRef<[u8]>,
-        source: impl AsyncRead + Unpin,
-        options: &UploadOptions,
-        checkpoint: &mut UploadCheckpoint,
-    ) -> Result<u64> {
-        let mut source = Async(source);
-        self.client
-            .upload(path.as_ref(), &mut source, options, checkpoint)
-            .await
-    }
-
-    /// Upload to a temporary name in the same directory and then rename it to
-    /// `path`, so that nobody sees part of the file.
-    ///
-    /// Replaces `path`, or with [`UploadOptions::exclusive`] fails if it
-    /// exists. The latter uses the protocol's plain rename. OpenSSH checks and
-    /// renames in one step; another server may let two uploads race.
-    ///
-    /// With [`UploadOptions::mode`] the file is private until it is complete.
-    /// Without it the server's default permissions hold from the start. On failure the temporary file is removed if possible, and after
-    /// a dropped future by the next operation. [`Sftp::interrupted_upload`]
-    /// tells what is left. If the connection is lost during the rename the
-    /// error is [`Error::CommitUnknown`].
-    pub async fn upload_atomic(
-        &mut self,
-        path: impl AsRef<[u8]>,
-        source: impl AsyncRead + Unpin,
-        options: &UploadOptions,
-    ) -> Result<u64> {
-        let mut source = Async(source);
-        self.client
-            .upload_atomic(path.as_ref(), &mut source, options)
-            .await
-    }
-
-    /// Wait until the server has answered everything, then close the
-    /// connection and let the process end. If it does not within the idle
-    /// timeout it is killed.
-    pub async fn close(mut self) -> Result<()> {
-        self.client.close().await
-    }
+    shared_methods!(
+        wait,
+        Async,
+        [AsyncRead + Unpin],
+        [AsyncWrite + Unpin],
+        async
+    );
 }
 
 impl Drop for Sftp {
