@@ -1,6 +1,5 @@
 //! The set of supported elliptic curves and their parameters.
 
-use super::uint_from_be_hex;
 use super::weierstrass::{Curve, CurveParams, Engine};
 #[cfg(test)]
 use crate::bignum::BoxedUint;
@@ -144,12 +143,12 @@ macro_rules! curve_params {
         pub(crate) struct $name;
         $(#[$meta])*
         impl CurveParams<$limbs> for $name {
-            const P: Uint<$limbs> = uint_from_be_hex($id.params().p);
-            const A: Uint<$limbs> = uint_from_be_hex($id.params().a);
-            const B: Uint<$limbs> = uint_from_be_hex($id.params().b);
-            const GX: Uint<$limbs> = uint_from_be_hex($id.params().gx);
-            const GY: Uint<$limbs> = uint_from_be_hex($id.params().gy);
-            const N: Uint<$limbs> = uint_from_be_hex($id.params().n);
+            const P: Uint<$limbs> = Uint::from_be_hex_const($id.params().p);
+            const A: Uint<$limbs> = Uint::from_be_hex_const($id.params().a);
+            const B: Uint<$limbs> = Uint::from_be_hex_const($id.params().b);
+            const GX: Uint<$limbs> = Uint::from_be_hex_const($id.params().gx);
+            const GY: Uint<$limbs> = Uint::from_be_hex_const($id.params().gy);
+            const N: Uint<$limbs> = Uint::from_be_hex_const($id.params().n);
         }
         $(#[$meta])*
         static $engine: Engine<$limbs> = Engine::new::<$name>();

@@ -158,11 +158,10 @@ fn rsa_bits(spki: &[u8], use_: SpkiUse) -> Option<u32> {
     // publicExponent INTEGER }`.
     let mut reader = Reader::new(key_der);
     let mut seq = reader.read_sequence().ok()?;
-    let n = seq.read_unsigned_integer_bytes().ok()?;
-    // The bit length of the big-endian magnitude; an all-zero modulus is
-    // no key at all (`verify` refuses it).
-    let first = n.iter().position(|&b| b != 0)?;
-    let bits = (n.len() - first) * 8 - n[first].leading_zeros() as usize;
+    let (_, bits) = seq.read_unsigned_integer_bits().ok()?;
+    if bits == 0 {
+        return None;
+    }
     u32::try_from(bits).ok()
 }
 

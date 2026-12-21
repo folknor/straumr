@@ -373,7 +373,7 @@ mod tests {
     ];
 
     fn hex(s: &str) -> Uint<4> {
-        crate::ec::uint_from_be_hex(s)
+        crate::bignum::Uint::from_be_hex_const(s)
     }
 
     struct SplitMix64(u64);

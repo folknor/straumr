@@ -1171,7 +1171,7 @@ mod tests {
         let mut minus_one = [0xffu8; 32];
         minus_one[0] = 0xec;
         minus_one[31] = 0x7f;
-        let order8 = crate::ec::uint_from_be_hex::<4>(
+        let order8 = crate::bignum::Uint::<4>::from_be_hex_const(
             "7a03ac9277fdc74ec6cc392cfa53202a0f67100d760b3cba4fd84d3d706a17c7",
         );
         let mut o8 = [0u8; 32];

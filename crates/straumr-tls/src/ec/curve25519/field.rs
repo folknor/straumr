@@ -822,13 +822,13 @@ mod tests {
         // The saturated integer constants match their defining values.
         assert_eq!(
             P_INT,
-            crate::ec::uint_from_be_hex::<4>(
+            crate::bignum::Uint::<4>::from_be_hex_const(
                 "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed"
             )
         );
         assert_eq!(
             L_INT,
-            crate::ec::uint_from_be_hex::<4>(
+            crate::bignum::Uint::<4>::from_be_hex_const(
                 "1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed"
             )
         );

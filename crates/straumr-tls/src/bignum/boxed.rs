@@ -435,6 +435,17 @@ impl BoxedUint {
     }
 }
 
+impl BoxedUint {
+    /// Reduces a value below twice the modulus with one masked subtraction.
+    /// Returns the result at the modulus's limb width.
+    pub(crate) fn reduce_once(&self, modulus: &Self) -> Self {
+        let below = self.ct_lt(modulus);
+        let result = Self::conditional_select(self, &self.sub(modulus), below);
+        // Both candidates fit the modulus's width.
+        Self::from_limbs(result.as_limbs()[..modulus.limbs()].to_vec())
+    }
+}
+
 impl ConstantTimeEq for BoxedUint {
     fn ct_eq(&self, other: &Self) -> Choice {
         let n = self.limbs.len().max(other.limbs.len());

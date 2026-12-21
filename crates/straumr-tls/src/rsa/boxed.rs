@@ -1679,11 +1679,15 @@ impl BoxedRsaPublicKey {
     ) -> Result<Self, crate::der::Error> {
         let mut reader = crate::der::Reader::new(der);
         let mut seq = reader.read_sequence()?;
-        let n = BoxedUint::from_be_bytes(seq.read_unsigned_integer_bytes()?);
-        let e = BoxedUint::from_be_bytes(seq.read_unsigned_integer_bytes()?);
+        let (n, bits) = seq.read_unsigned_integer_bits()?;
+        let e = seq.read_unsigned_integer_bytes()?;
         seq.finish()?;
         reader.finish()?;
-        check_modulus_size(&n, policy).map_err(|_| crate::der::Error::Malformed)?;
+        if !(policy.min_bits..=policy.max_bits).contains(&bits) {
+            return Err(crate::der::Error::Malformed);
+        }
+        let n = BoxedUint::from_be_bytes(n);
+        let e = BoxedUint::from_be_bytes(e);
         validate_public_exponent(&n, &e, policy).map_err(|_| crate::der::Error::Malformed)?;
         Ok(BoxedRsaPublicKey::new(n, e))
     }

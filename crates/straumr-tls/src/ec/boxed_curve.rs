@@ -107,7 +107,7 @@ impl BoxedCurve {
     /// depends only on the (public) widths. Constant time in `x` either way.
     pub(crate) fn x_mod_n(&self, x: &BoxedUint, n: &BoxedUint) -> BoxedUint {
         if self.cofactor_is_one() {
-            super::boxed::reduce_once(x, n)
+            x.reduce_once(n)
         } else {
             x.reduce(n)
         }
@@ -257,12 +257,7 @@ fn max_cofactor_bits(p_bits: usize) -> usize {
 /// before the `BoxedUint` is built, so neither an oversized value nor an
 /// oversized limb vector ever reaches the bignum arithmetic.
 fn bounded_uint(bytes: &[u8], max_bits: usize) -> Result<BoxedUint, Error> {
-    let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
-    let magnitude = &bytes[start..];
-    let bits = match magnitude.first() {
-        Some(top) => 8 * magnitude.len() - top.leading_zeros() as usize,
-        None => 0,
-    };
+    let (magnitude, bits) = crate::der::unsigned_magnitude(bytes);
     if bits > max_bits {
         return Err(Error::InvalidInput);
     }

@@ -68,10 +68,10 @@ pub(crate) const COMB_WINDOWS: usize = 256usize.div_ceil(COMB_W);
 /// to `2^COMB_W − 1`, exactly a width-`COMB_W + 1` wNAF table.
 const G_NAF_W: u32 = COMB_W as u32 + 1;
 
-/// Decodes a 64-character hex string into a [`Fe`] ([`super::uint_from_be_hex`]
+/// Decodes a 64-character hex string into a [`Fe`] ([`Uint::from_be_hex_const`]
 /// at the P-256 width).
 pub(crate) const fn fe_from_hex(hex: &str) -> Fe {
-    super::uint_from_be_hex(hex)
+    Uint::from_be_hex_const(hex)
 }
 
 /// A point in projective coordinates `(X : Y : Z)` with field elements held
@@ -808,7 +808,7 @@ impl Jacobian {
 ///
 /// Reducing mod `n` first gives the documented policy for scalars
 /// `>= n` (and `>= 2²⁵⁵`): `[k]P = [k mod n]P`, and the reduction is the
-/// crate's constant-time single masked subtraction ([`super::reduce_256`]).
+/// crate's constant-time single masked subtraction ([`Uint::reduce_once`]).
 struct OddScalar {
     /// The odd representative `k'`.
     k: Fe,
@@ -818,7 +818,7 @@ struct OddScalar {
 
 impl OddScalar {
     fn new(scalar: &Fe) -> Self {
-        let k = super::reduce_256(scalar, &ORDER);
+        let k = scalar.reduce_once(&ORDER);
         let even = !k.is_odd();
         let n_minus_k = ORDER.wrapping_sub(&k);
         OddScalar {
@@ -1409,7 +1409,7 @@ mod tests {
         let mut rng = HmacDrbg::<Sha256>::new(b"p256-odd-recoding", b"nonce", &[]);
         let check = |k: &Fe| {
             let odd = OddScalar::new(k);
-            let reduced = super::super::reduce_256(k, &n);
+            let reduced = k.reduce_once(&n);
             let even = !bool::from(reduced.is_odd());
             assert_eq!(odd.negate_result, if even { u64::MAX } else { 0 });
             let expect = if even {

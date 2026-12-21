@@ -103,6 +103,12 @@ pub struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    /// Reads a canonical unsigned INTEGER and returns its encoded contents and bit length.
+    pub(crate) fn read_unsigned_integer_bits(&mut self) -> Result<(&'a [u8], usize), Error> {
+        let bytes = self.read_unsigned_integer_bytes()?;
+        Ok((bytes, unsigned_magnitude(bytes).1))
+    }
+
     /// Creates a reader over `data`.
     #[inline]
     pub fn new(data: &'a [u8]) -> Self {
@@ -339,6 +345,21 @@ impl<'a> Reader<'a> {
             Err(Error::TrailingData)
         }
     }
+}
+
+/// Returns the unpadded magnitude and bit length of a public big-endian value.
+pub(crate) fn unsigned_magnitude(bytes: &[u8]) -> (&[u8], usize) {
+    let start = bytes
+        .iter()
+        .position(|&byte| byte != 0)
+        .unwrap_or(bytes.len());
+    let magnitude = &bytes[start..];
+    let bits = magnitude.first().map_or(0, |top| {
+        (magnitude.len() - 1)
+            .saturating_mul(8)
+            .saturating_add(8 - top.leading_zeros() as usize)
+    });
+    (magnitude, bits)
 }
 
 #[cfg(test)]

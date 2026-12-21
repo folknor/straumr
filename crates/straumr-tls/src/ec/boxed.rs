@@ -18,7 +18,7 @@ use super::curves::CurveId;
 /// (which depends on `ec`).
 const EC_PUBLIC_KEY_OID: &[u64] = &[1, 2, 840, 10045, 2, 1];
 use crate::bignum::BoxedUint;
-use crate::ct::Choice;
+use crate::ct::ConstantTimeLess;
 use crate::hash::{Digest, Hmac};
 use crate::rng::{CryptoRng, RngCore, RngError};
 use crate::zeroize::{Zeroize, Zeroizing};
@@ -80,35 +80,11 @@ fn in_range(v: &BoxedUint, n: &BoxedUint) -> bool {
     // Public in every caller: a key-import verdict the caller sees as
     // `Ok`/`Err`, or an RFC 6979 / rejection-sampling decision whose only
     // observable is the (public) retry count.
-    (!v.ct_is_zero() & ct_lt(v, n)).declassify()
-}
-
-/// `a < b` as a [`Choice`], constant time in both operands (see
-/// [`ConstantTimeLess`](crate::ct::ConstantTimeLess) for `BoxedUint`).
-/// Replaces `v.reduce(n) == v`, a bit-serial long division allocating three
-/// vectors per bit.
-pub(super) fn ct_lt(a: &BoxedUint, b: &BoxedUint) -> Choice {
-    crate::ct::ConstantTimeLess::ct_lt(a, b)
-}
-
-/// `v mod n` for `v < 2n`, by one masked subtraction (constant time in `v`),
-/// returned at `n`'s limb width - the width `BoxedUint::reduce` produces.
-///
-/// Every caller is within that bound:
-/// - `bits2int(h, qlen)` with `qlen = n.bit_len()` is `< 2^qlen ≤ 2n`, since
-///   `n ≥ 2^(qlen-1)`;
-/// - an affine x-coordinate is `< p`, and `p < 2n` on every named curve:
-///   they all have cofactor 1, so Hasse gives `n ≥ p + 1 − 2√p > p / 2`
-///   (a custom curve with a cofactor goes through
-///   [`BoxedCurve::x_mod_n`] instead).
-pub(super) fn reduce_once(v: &BoxedUint, n: &BoxedUint) -> BoxedUint {
-    let below = ct_lt(v, n);
-    let r = BoxedUint::conditional_select(v, &v.sub(n), below);
-    // Both candidates fit `n`'s width (`v < n`, or `v − n < n`).
-    BoxedUint::from_limbs(r.as_limbs()[..n.limbs()].to_vec())
+    (!v.ct_is_zero() & v.ct_lt(n)).declassify()
 }
 
 /// RFC 6979 `bits2int`: the integer of the leftmost `qlen` bits of `data`.
+/// With `qlen = n.bit_len()`, the result is below `2^qlen <= 2n`.
 pub(super) fn bits2int(data: &[u8], qlen: usize) -> BoxedUint {
     let blen = data.len() * 8;
     let v = BoxedUint::from_be_bytes(data);
@@ -172,7 +148,7 @@ pub(super) fn generate_k<D: Digest>(
     qlen: usize,
 ) -> BoxedUint {
     let mut d_oct = d.to_be_bytes(order_len);
-    let mut h_oct = reduce_once(&bits2int(hash, qlen), n).to_be_bytes(order_len);
+    let mut h_oct = bits2int(hash, qlen).reduce_once(n).to_be_bytes(order_len);
 
     let mut v = D::zeroed_output();
     for b in v.as_mut() {
@@ -233,7 +209,6 @@ mod fixed {
     use crate::ct::ConstantTimeEq;
     use crate::ec::ecdsa::{bits2int, generate_k};
     use crate::ec::p256::P256;
-    use crate::ec::reduce_256;
     use crate::hash::Digest;
     use crate::zeroize::Zeroize;
     use alloc::vec::Vec;
@@ -311,12 +286,12 @@ mod fixed {
         let n = P256::order();
         let fq = P256::order_modulus();
         let mut d = to_fe(d);
-        let z = reduce_256(&bits2int(prehash), &n);
+        let z = bits2int(prehash).reduce_once(&n);
         let mut k = generate_k::<D>(&d, prehash, &n);
         let out = match c.to_affine(&c.mul_generator(&k)) {
             None => Err(Error::InvalidInput),
             Some((x, _)) => {
-                let r = reduce_256(&x, &n);
+                let r = x.reduce_once(&n);
                 // Public: `r` is published, `r = 0` is a public error.
                 if r.is_zero().declassify() {
                     Err(Error::InvalidInput)
@@ -359,11 +334,11 @@ mod fixed {
         let n = P256::order();
         let fq = P256::order_modulus();
         let (r, s) = (to_fe(r), to_fe(s));
-        let z = reduce_256(&bits2int(prehash), &n);
+        let z = bits2int(prehash).reduce_once(&n);
         let w = P256::invert_scalar(&s);
         let (u1, u2) = (fq.mul_mod(&z, &w), fq.mul_mod(&r, &w));
         match p256_double_mul(&u1, &u2, &to_fe(x), &to_fe(y)) {
-            Some((vx, _)) => bool::from(reduce_256(&vx, &n).ct_eq(&r)),
+            Some((vx, _)) => bool::from(vx.reduce_once(&n).ct_eq(&r)),
             None => false,
         }
     }
@@ -497,7 +472,7 @@ impl BoxedEcdsaPublicKey {
         if !in_range(&sig.r, &n) || !in_range(&sig.s, &n) {
             return Err(Error::Verification);
         }
-        let z = reduce_once(&bits2int(prehash, n.bit_len()), &n);
+        let z = bits2int(prehash, n.bit_len()).reduce_once(&n);
         let w = c.invert_scalar(&sig.s);
         let u1 = c.mul_mod_n(&z, &w);
         let u2 = c.mul_mod_n(&sig.r, &w);
@@ -622,7 +597,7 @@ impl BoxedEcdsaPrivateKey {
         let n = c.order();
         let order_len = self.curve.order_len();
 
-        let z = reduce_once(&bits2int(prehash, n.bit_len()), &n);
+        let z = bits2int(prehash, n.bit_len()).reduce_once(&n);
         let mut k = generate_k::<D>(&self.d, prehash, &n, order_len, n.bit_len());
 
         let affine = c.to_affine(&c.mul_generator(&k));
@@ -1700,9 +1675,9 @@ x2dqVh/sT12MnE=\n\
                     vals.push(BoxedUint::from_be_bytes(&bytes).reduce(&two_m));
                 }
                 for v in &vals {
-                    assert_eq!(bool::from(ct_lt(v, &m)), v.lt(&m), "{curve:?}");
-                    assert_eq!(bool::from(ct_lt(&m, v)), m.lt(v), "{curve:?}");
-                    let r = reduce_once(v, &m);
+                    assert_eq!(bool::from(v.ct_lt(&m)), v.lt(&m), "{curve:?}");
+                    assert_eq!(bool::from(m.ct_lt(v)), m.lt(v), "{curve:?}");
+                    let r = v.reduce_once(&m);
                     assert_eq!(r, v.reduce(&m), "{curve:?}");
                     assert_eq!(r.limbs(), m.limbs());
                 }

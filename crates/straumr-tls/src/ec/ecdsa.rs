@@ -5,7 +5,6 @@
 )]
 
 use super::p256::Fe;
-use super::reduce_256;
 use crate::ct::ConstantTimeLess;
 use crate::hash::{Digest, Hmac};
 use crate::zeroize::Zeroize;
@@ -38,7 +37,7 @@ pub(super) fn generate_k<D: Digest>(d: &Fe, hash: &[u8], n: &Fe) -> Fe {
     d.write_be_bytes(&mut d_oct);
     // bits2octets(hash) = (bits2int(hash) mod n), 32 bytes.
     let mut h_oct = [0u8; 32];
-    reduce_256(&bits2int(hash), n).write_be_bytes(&mut h_oct);
+    bits2int(hash).reduce_once(n).write_be_bytes(&mut h_oct);
 
     let mut v = D::zeroed_output();
     for b in v.as_mut() {
@@ -296,7 +295,7 @@ mod tests {
         if !in_range(&r, &n) || !in_range(&s, &n) {
             return false;
         }
-        let z = reduce_256(&bits2int(prehash), &n);
+        let z = bits2int(prehash).reduce_once(&n);
         let w = fq.inv_prime(&s);
         let u1 = fq.mul_mod(&z, &w);
         let u2 = fq.mul_mod(&r, &w);
@@ -307,7 +306,7 @@ mod tests {
         );
         let sum = curve.point_add(&curve.mul_generator(&u1), &curve.scalar_mul(&u2, &point));
         match curve.to_affine(&sum) {
-            Some((vx, _)) => bool::from(reduce_256(&vx, &n).ct_eq(&r)),
+            Some((vx, _)) => bool::from(vx.reduce_once(&n).ct_eq(&r)),
             None => false,
         }
     }

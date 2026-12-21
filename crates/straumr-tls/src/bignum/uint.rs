@@ -130,7 +130,46 @@ pub(crate) const fn sbb(a: Limb, b: Limb, borrow: Limb) -> (Limb, Limb) {
     (ret as Limb, ((ret >> LIMB_BITS) as Limb) & 1)
 }
 
+impl Uint<4> {
+    /// Reduces a 256-bit value modulo a modulus with its top bit set.
+    /// One masked subtraction suffices because the input is below twice the modulus.
+    #[inline]
+    pub(crate) fn reduce_once(&self, modulus: &Self) -> Self {
+        debug_assert!(modulus.as_limbs()[3] >> 63 == 1);
+        let (difference, borrow) = self.sbb(modulus, 0);
+        Self::conditional_select(&difference, self, Choice::from((borrow ^ 1) as u8))
+    }
+}
+
 impl<const LIMBS: usize> Uint<LIMBS> {
+    /// Decodes big-endian hex at compile time.
+    ///
+    /// Panics on a non-hex digit, an odd length, or a value wider than this type.
+    pub(crate) const fn from_be_hex_const(hex: &str) -> Self {
+        const fn nibble(c: u8) -> u8 {
+            match c {
+                b'0'..=b'9' => c - b'0',
+                b'a'..=b'f' => c - b'a' + 10,
+                b'A'..=b'F' => c - b'A' + 10,
+                _ => panic!("non-hex digit"),
+            }
+        }
+
+        let digits = hex.as_bytes();
+        assert!(digits.len().is_multiple_of(2), "odd hex length");
+        let byte_count = digits.len() / 2;
+        assert!(byte_count <= LIMBS * 8, "hex value wider than the Uint");
+        let mut limbs = [0; LIMBS];
+        let mut i = 0;
+        while i < byte_count {
+            let offset = 2 * (byte_count - 1 - i);
+            let byte = (nibble(digits[offset]) << 4) | nibble(digits[offset + 1]);
+            limbs[i / 8] |= (byte as Limb) << (8 * (i % 8));
+            i += 1;
+        }
+        Self::from_limbs(limbs)
+    }
+
     /// The number of limbs.
     pub const LIMBS: usize = LIMBS;
 
@@ -441,6 +480,48 @@ impl<const LIMBS: usize> ConditionallySelectable for Uint<LIMBS> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Uint::reduce_once` must agree with the bit-serial long division for both
+    /// test moduli, on edge values and a deterministic random sweep.
+    #[test]
+    fn reduce_once_matches_long_division() {
+        let orders: [Uint<4>; 2] = [
+            // P-256 n
+            Uint::from_be_hex_const(
+                "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
+            ),
+            // secp256k1 n: not a supported curve, just a second 256-bit
+            // modulus with its top bit set
+            Uint::from_be_hex_const(
+                "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
+            ),
+        ];
+        let mut st = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            st
+        };
+        for n in &orders {
+            let one = Uint::<4>::ONE;
+            let edges = [
+                Uint::ZERO,
+                one,
+                n.wrapping_sub(&one),
+                *n,
+                n.wrapping_add(&one),
+                Uint::from_limbs([u64::MAX; 4]),
+            ];
+            for v in &edges {
+                assert_eq!(v.reduce_once(n), v.reduce(n), "edge {v:?}");
+            }
+            for _ in 0..10_000 {
+                let v = Uint::from_limbs([next(), next(), next(), next()]);
+                assert_eq!(v.reduce_once(n), v.reduce(n), "input {v:?}");
+            }
+        }
+    }
 
     type U128 = Uint<2>;
 
