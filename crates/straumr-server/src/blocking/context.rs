@@ -21,13 +21,13 @@ pub enum Wait<T> {
 /// A claim can always race detection. The application owns the atomic choice
 /// between withdrawing an unclaimed job and letting claimed work finish.
 pub struct Context<'a> {
-    driver: &'a Driver<'a>,
+    driver: &'a Driver,
     monitor: bool,
     cancelled: Cell<Option<Cancelled>>,
 }
 
 impl<'a> Context<'a> {
-    pub(super) fn new(driver: &'a Driver<'a>, complete: bool) -> Self {
+    pub(super) fn new(driver: &'a Driver, complete: bool) -> Self {
         Self {
             driver,
             monitor: complete && driver.config.connection == ConnectionPolicy::CancelOnDisconnect,
@@ -43,7 +43,7 @@ impl<'a> Context<'a> {
     /// What the TLS handshake settled, or nothing on a plain connection.
     #[cfg(feature = "tls")]
     pub fn tls(&self) -> Option<&crate::tls::Info> {
-        self.driver.tls.map(secure::Session::info)
+        self.driver.tls.as_deref().map(secure::Session::info)
     }
 
     /// Remaining connection and shutdown budget, or MAX when unbounded.
@@ -100,7 +100,7 @@ impl<'a> Context<'a> {
                     Err(TryRecvError::Empty) => Wait::Expired,
                 });
             }
-            let slice = Duration::from_millis(self.driver.config.disconnect_poll_interval.get());
+            let slice = self.driver.config.disconnect_poll_interval.get();
             let outcome = rx.recv_timeout(wait.min(left).min(slice));
             self.live()?;
             match outcome {
@@ -118,10 +118,10 @@ impl From<Cancelled> for io::Error {
     }
 }
 
-impl Driver<'_> {
+impl Driver {
     fn probe(&self) -> io::Result<()> {
         #[cfg(feature = "tls")]
-        if let Some(session) = self.tls {
+        if let Some(session) = &self.tls {
             let budget = self.remaining()?.min(self.config.write_timeout);
             return session.probe(budget, &self.discarded);
         }

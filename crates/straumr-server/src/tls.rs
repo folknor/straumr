@@ -302,7 +302,7 @@ impl Acceptor {
         clock: fn() -> Instant,
     ) -> io::Result<Stream> {
         socket.set_nonblocking(false)?;
-        let end = crate::blocking::Deadline::new(clock(), budget);
+        let end = crate::time::Deadline::new(clock(), budget);
         Stream::accept(self.connection()?, Arc::new(socket), None, end, clock)
     }
 

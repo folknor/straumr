@@ -58,11 +58,12 @@ use crate::blocking::adapter::Transport;
 use crate::{
     BodyFraming, ServerConn, ServerEvent,
     blocking::{
-        Deadline, ListenerEvent, Phase, ShutdownHandle, StopToken, Stream as _,
+        ListenerEvent, Phase, ShutdownHandle, StopToken, Stream as _,
         adapter::Link,
-        endpoint::{self, Endpoint},
-        listener::{Bound, Events, Listen, Origin, Slot},
+        endpoint::{self, Endpoint, Security},
+        listener::{Events, Listen, Origin, Slot},
     },
+    time::Deadline,
 };
 use futures_lite::AsyncRead;
 #[cfg(unix)]
@@ -82,21 +83,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct Place {
-    source: endpoint::Source,
-    #[cfg(feature = "tls")]
-    tls: Option<crate::tls::Acceptor>,
-}
-impl Place {
-    fn plain(source: endpoint::Source) -> Self {
-        Self {
-            source,
-            #[cfg(feature = "tls")]
-            tls: None,
-        }
-    }
-}
-
 /// Serves an [`App`] on any number of listeners, which share its limits and
 /// its shutdown.
 pub struct Server {
@@ -109,8 +95,8 @@ pub struct Server {
     /// poller hands over and offloaded synchronous work alike.
     pub worker_idle_timeout: Duration,
     /// Delay before retrying poll failures or deferred worker dispatch.
-    pub poll_retry: Duration,
-    places: Vec<Place>,
+    pub poll_retry: crate::NonZeroDuration,
+    places: Vec<endpoint::Source>,
     #[cfg(unix)]
     files: Vec<super::local::SocketFile>,
     events: Events,
@@ -124,7 +110,7 @@ impl Server {
             tcp: crate::TcpOptions::default(),
             admission: crate::Admission::default(),
             worker_idle_timeout: Duration::from_secs(10),
-            poll_retry: crate::clock::ACCEPT_RETRY,
+            poll_retry: crate::NonZeroDuration::new(crate::ACCEPT_RETRY).unwrap(),
             places: Vec::new(),
             #[cfg(unix)]
             files: Vec::new(),
@@ -136,7 +122,7 @@ impl Server {
     #[must_use]
     pub fn tcp(mut self, listener: TcpListener) -> Self {
         self.places
-            .push(Place::plain(endpoint::Source::Tcp(listener)));
+            .push(endpoint::Source::Tcp(listener, Security::Plain));
         self
     }
 
@@ -146,10 +132,8 @@ impl Server {
     #[cfg(feature = "tls")]
     #[must_use]
     pub fn tls(mut self, listener: TcpListener, acceptor: crate::tls::Acceptor) -> Self {
-        self.places.push(Place {
-            source: endpoint::Source::Tcp(listener),
-            tls: Some(acceptor),
-        });
+        self.places
+            .push(endpoint::Source::Tcp(listener, Security::Tls(acceptor)));
         self
     }
 
@@ -157,8 +141,7 @@ impl Server {
     #[cfg(unix)]
     #[must_use]
     pub fn unix(mut self, listener: UnixListener) -> Self {
-        self.places
-            .push(Place::plain(endpoint::Source::Unix(listener)));
+        self.places.push(endpoint::Source::Unix(listener));
         self
     }
 
@@ -199,15 +182,14 @@ impl Server {
         }
         #[cfg(unix)]
         let _files = self.files;
-        self.events.stop.initialize_clock(self.config.clock);
-        if self.config.read_slice.is_zero() || self.poll_retry.is_zero() {
-            return Err(ErrorKind::InvalidInput.into());
-        }
+        self.events
+            .stop
+            .initialize_clock(self.config.clocks.monotonic);
         let threads = super::Threads::new(self.worker_idle_timeout);
         let (poller, watcher) = Poller::start(
-            self.config.clock,
+            self.config.clocks.monotonic,
             super::Threads::clone(&threads),
-            self.poll_retry,
+            self.poll_retry.get(),
         )?;
         let told = Arc::downgrade(&poller);
         self.events.stop.on_stop(move || {
@@ -232,18 +214,9 @@ impl Server {
             handshake: self.admission.handshake_timeout,
             drain: self.admission.drain_timeout,
             stop: StopToken::new(self.events.stop.clone()),
-            #[cfg(feature = "tls")]
-            acceptors: self.places.iter().map(|p| p.tls.clone()).collect(),
-        });
-        let bound = self.places.into_iter().map(|place| Bound {
-            #[cfg(feature = "tls")]
-            tls: place.tls.is_some(),
-            #[cfg(not(feature = "tls"))]
-            tls: false,
-            source: place.source,
         });
         let result = Listen {
-            sources: bound.collect(),
+            sources: self.places,
             events: self.events,
             tcp: self.tcp,
             write_timeout: self.config.write_timeout,
@@ -266,8 +239,6 @@ struct Worker {
     handshake: Duration,
     drain: Duration,
     stop: StopToken,
-    #[cfg(feature = "tls")]
-    acceptors: Vec<Option<crate::tls::Acceptor>>,
 }
 
 impl Worker {
@@ -300,12 +271,11 @@ impl Worker {
     async fn run(&self, slot: &Arc<Slot>, origin: Origin, cell: &ParkCell) -> io::Result<()> {
         let link = Link::plain(slot, &self.config, self.drain, origin.start);
         #[cfg(feature = "tls")]
-        let link = match &self.acceptors[origin.source] {
-            Some(acceptor) => link.secure(acceptor, self.handshake)?,
-            None => link,
+        let link = match slot.socket().security() {
+            Security::Tls(acceptor) => link.secure(acceptor, self.handshake)?,
+            Security::Plain => link,
         };
-        let info = ContextInfo {
-            clock: Some(self.config.clock),
+        let mut info = ContextInfo {
             peer: origin.peer,
             id: slot.id,
             listener: origin.source,
@@ -317,33 +287,32 @@ impl Worker {
                 Transport::Tls(stream) => Some(std::sync::Arc::<_>::clone(stream.info())),
                 Transport::Plain(_) => None,
             },
+            ..ContextInfo::default()
         };
+        let read_slice = self
+            .config
+            .read_slice
+            .get()
+            .min(crate::time::MAX_OS_TIMEOUT);
         let mut wire = Direct {
             link: Some(link),
             head: true,
             cell,
             idle_buffer_timeout: self.config.idle_buffer_timeout,
             silence: self.config.silence,
-            read_slice: self.config.read_slice.min(crate::clock::MAX_OS_TIMEOUT),
+            read_slice,
         };
-        let done = drive(
-            &mut wire,
-            &self.app,
-            self.config,
-            info.clone(),
-            &self.threads,
-        )
-        .await?;
+        let done = drive(&mut wire, &self.app, self.config, &mut info, &self.threads).await?;
         let Some((leftover, upgrade)) = done else {
             return Ok(());
         };
         slot.phase(Phase::Upgrade);
         let mut stream = Stream {
             link: wire.link.take().expect("returned by the exchange"),
-            read: crate::clock::MAX_OS_TIMEOUT,
+            read: crate::time::MAX_OS_TIMEOUT,
             write: self.config.write_timeout,
             told: false,
-            read_slice: self.config.read_slice.min(crate::clock::MAX_OS_TIMEOUT),
+            read_slice,
             waits: true,
         };
         let up = |stream: Stream| Upgraded {
@@ -699,7 +668,7 @@ impl Wire for Direct<'_> {
             conn: std::mem::take(c),
             meter: Meter::new(&cfg, head.expects_continue()),
             write: cfg.write_timeout,
-            read_slice: cfg.read_slice,
+            read_slice: self.read_slice,
             failure: std::sync::Arc::<_>::clone(&req.body.failure),
             rest: Vec::new(),
             at: 0,
@@ -958,7 +927,7 @@ impl Stream {
         }
         self.link
             .stream
-            .write_timeout(budget.min(crate::clock::MAX_OS_TIMEOUT))
+            .write_timeout(budget.min(crate::time::MAX_OS_TIMEOUT))
     }
 }
 fn expired(error: io::Error) -> io::Error {

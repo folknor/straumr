@@ -801,3 +801,49 @@ fn identities_and_configuration() {
     assert!(Acceptor::with_config(&h2, identity()).is_err());
     assert!(Identity::self_signed(&["not a name"]).is_err());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn mixed_tokio_listener_preserves_tls_identity() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+    let id = identity();
+    let clear = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let secure = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http = clear.local_addr().unwrap();
+    let https = secure.local_addr().unwrap();
+    let mut app = App::default();
+    app.route("GET", "/", BodyLimit(0), |req| async move {
+        let body = match (req.info.listener, req.info.tls) {
+            (0, None) => "plain".to_owned(),
+            (1, Some(info)) => describe(Some(&info)),
+            _ => panic!("wrong listener security"),
+        };
+        Response::text(200, &body).into()
+    });
+    let (stop, rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(runtime::Server::new(app).serve(
+        [
+            runtime::Listener::Tcp(clear),
+            runtime::Listener::Tls(secure, Acceptor::new(id.clone()).unwrap()),
+        ],
+        async { rx.await.unwrap() },
+    ));
+    let mut plain = TcpStream::connect(http).await.unwrap();
+    plain.write_all(LAST).await.unwrap();
+    let mut out = String::new();
+    plain.read_to_string(&mut out).await.unwrap();
+    assert!(out.ends_with("plain"), "{out}");
+    let client = Connection::client(&trust(&id).build().unwrap()).unwrap();
+    let mut stream = TlsStream::new_async(TcpStream::connect(https).await.unwrap(), client)
+        .await
+        .unwrap();
+    stream.write_all(LAST).await.unwrap();
+    out.clear();
+    stream.read_to_string(&mut out).await.unwrap();
+    assert!(out.contains("sni=localhost"), "{out}");
+    assert!(stream.connection().received_close_notify());
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}

@@ -643,3 +643,113 @@ async fn partial_head_timeout_uses_configured_presentation() {
         }
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn listeners_share_admission_ids_and_idle_eviction() {
+    let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a = first.local_addr().unwrap();
+    let b = second.local_addr().unwrap();
+    let mut app = App::default();
+    app.route("GET", "/", BodyLimit(0), |r| async move {
+        Response::text(200, &format!("{}-{}", r.info.listener, r.info.id)).into()
+    });
+    let mut server = Server::new(app);
+    server.listener = 8;
+    server.admission.max_connections = 1;
+    server.admission.max_pending = 1;
+    let (stop, rx) = oneshot::channel();
+    let task = tokio::spawn(server.tcp([first, second], async { rx.await.unwrap() }));
+    let mut idle = TcpStream::connect(a).await.unwrap();
+    idle.write_all(GET).await.unwrap();
+    let mut response = Vec::new();
+    while !response.ends_with(b"\r\n\r\n8-1") {
+        assert_ne!(
+            timeout(SHORT, idle.read_buf(&mut response))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert!(response.len() < 512);
+    }
+    let mut next = TcpStream::connect(b).await.unwrap();
+    next.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out = String::new();
+    timeout(Duration::from_secs(1), next.read_to_string(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(out.ends_with("\r\n\r\n9-2"), "{out}");
+    assert_eq!(
+        timeout(SHORT, idle.read(&mut [0])).await.unwrap().unwrap(),
+        0
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn mixed_listeners_share_slots_and_shutdown() {
+    let scratch = straumr_test_support::Scratch::new("mixed");
+    let path = scratch.path().join("s.sock");
+    let local = runtime::Local::bind(&path).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut app = App::default();
+    app.route("GET", "/", BodyLimit(0), |r| async move {
+        assert!(matches!(r.info.peer, Peer::Unix));
+        assert_eq!(r.info.listener, 1);
+        Response::new(204).into()
+    });
+    let mut server = Server::new(app);
+    server.admission.max_connections = 1;
+    server.admission.max_pending = 0;
+    let stats = server.admission_stats();
+    let (stop, rx) = oneshot::channel();
+    let task = tokio::spawn(server.serve(
+        [
+            runtime::Listener::Tcp(listener),
+            runtime::Listener::Local(local),
+        ],
+        async { rx.await.unwrap() },
+    ));
+    let mut active = tokio::net::UnixStream::connect(&path).await.unwrap();
+    active.write_all(GET).await.unwrap();
+    let mut prefix = [0; 12];
+    active.read_exact(&mut prefix).await.unwrap();
+    assert_eq!(&prefix, b"HTTP/1.1 204");
+    let mut rejected = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(
+        timeout(SHORT, rejected.read(&mut prefix))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert_eq!(stats.rejected(), 1);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert!(!path.exists());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn invalid_listener_ranges_fail_before_serving() {
+    let error = Server::new(App::default())
+        .tcp([], std::future::pending())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    let mut server = Server::new(App::default());
+    server.listener = usize::MAX;
+    let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let error = server
+        .tcp(vec![a, b], std::future::pending())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+}

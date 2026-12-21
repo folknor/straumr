@@ -1,6 +1,6 @@
 //! HTTP/1.1 server with a sans-IO engine and optional streaming handlers.
 //!
-//! Feed bytes to [`ServerConn`] to drive HTTP without transport I/O. With
+//! Feed bytes to [`straumr_http_core::ServerConn`] to drive HTTP without transport I/O. With
 //! [`blocking::Server`], the handler receives each validated head and decides
 //! whether to respond or allow the driver to collect the body.
 //!
@@ -39,14 +39,15 @@ extern crate alloc;
 
 // The HTTP/1.1 message layer, grammar, and sans-IO engine are
 // straumr-http-core's, shared with the client; this crate adds the drivers.
+pub use clock::Clocks;
+use std::time::Duration;
 pub use straumr_http_core::{
-    BodyFraming, BodyPlan, BodyToken, ChunkStep, ChunkedDecoder, DateCache, FieldSpan, HeadFacts,
-    HeaderValues, Headers, HttpDate, HttpError, InvalidLimit, Limits, ListElements, Method,
-    MethodSet, OutgoingBody, Output, OwnedRequestHead, Parsed, ParsedRequest, Progress, RawHead,
-    RequestHead, Response, ResponseHeadRef, ServerConn, ServerEvent, Span, StatusClass, TargetForm,
-    Version, is_h2_preface, is_hop_by_hop, parse_request_head, reason_phrase, status,
-    status_allows_body, status_class,
+    BodyFraming, HttpError, Limits, Method, OwnedRequestHead, RequestHead, Response, Version,
 };
+use straumr_http_core::{BodyPlan, HttpDate, MethodSet, Progress, ServerConn, ServerEvent};
+#[cfg(feature = "web")]
+use straumr_http_core::{BodyToken, OutgoingBody};
+pub use time::NonZeroDuration;
 
 pub mod blocking;
 mod exchange;
@@ -62,22 +63,6 @@ struct Readme;
 #[cfg(test)]
 const _: () = {
     const fn assert<T: Send + Sync>() {}
-    assert::<ServerConn>();
-    assert::<ServerEvent<'_>>();
-    assert::<Response>();
-    assert::<RequestHead<'_>>();
-    assert::<OwnedRequestHead>();
-    assert::<Headers<'_>>();
-    assert::<HeaderValues<'_, '_>>();
-    assert::<ChunkedDecoder>();
-    assert::<HttpError>();
-    assert::<Limits>();
-    assert::<Method>();
-    assert::<MethodSet>();
-    assert::<Version>();
-    assert::<BodyFraming>();
-    assert::<TargetForm>();
-    assert::<StatusClass>();
     assert::<blocking::Server>();
     assert::<blocking::Config>();
     assert::<blocking::ShutdownHandle>();
@@ -91,6 +76,13 @@ pub mod tls;
 #[cfg(feature = "web")]
 pub mod web;
 
+const ACCEPT_RETRY: Duration = Duration::from_millis(25);
+
+const DEFAULT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_LINGER_TIMEOUT: Duration = Duration::from_secs(1);
+const DEFAULT_LINGER_BYTES: usize = 1024 * 1024;
+
 /// Admission and shutdown policy shared by the blocking and Tokio listeners.
 #[derive(Clone, Copy, Debug)]
 pub struct Admission {
@@ -100,26 +92,26 @@ pub struct Admission {
     /// Accepted peers that may wait for a connection slot. Zero disables queuing.
     pub max_pending: usize,
     /// Time an accepted peer may wait for a slot.
-    pub admission_timeout: std::time::Duration,
+    pub admission_timeout: Duration,
     /// Time from acceptance to complete the TLS handshake.
-    pub handshake_timeout: std::time::Duration,
+    pub handshake_timeout: Duration,
     /// Backoff after a recoverable accept failure.
-    pub accept_retry: std::time::Duration,
-    /// Milliseconds between accept attempts on drivers without a readiness poller.
-    pub accept_poll_interval: std::num::NonZeroU64,
+    pub accept_retry: Duration,
+    /// Time between accept attempts on drivers without a readiness poller.
+    pub accept_poll_interval: NonZeroDuration,
     /// Time for admitted exchanges to finish after the listener stops.
-    pub drain_timeout: std::time::Duration,
+    pub drain_timeout: Duration,
 }
 impl Default for Admission {
     fn default() -> Self {
         Self {
             max_connections: 256,
             max_pending: 16,
-            admission_timeout: std::time::Duration::from_secs(5),
-            handshake_timeout: std::time::Duration::from_secs(10),
-            accept_retry: clock::ACCEPT_RETRY,
-            accept_poll_interval: std::num::NonZeroU64::new(5).unwrap(),
-            drain_timeout: std::time::Duration::from_secs(30),
+            admission_timeout: Duration::from_secs(5),
+            handshake_timeout: Duration::from_secs(10),
+            accept_retry: ACCEPT_RETRY,
+            accept_poll_interval: NonZeroDuration::new(Duration::from_millis(5)).unwrap(),
+            drain_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -129,15 +121,15 @@ impl Default for Admission {
 pub struct HeadTimeouts {
     /// Budget to receive the first complete head, and each later head
     /// once reading it begins.
-    pub head: std::time::Duration,
+    pub head: Duration,
     /// Separate budget for the first byte between requests. With `None`,
     /// the head budget also covers the wait for that byte.
-    pub idle: Option<std::time::Duration>,
+    pub idle: Option<Duration>,
 }
 impl Default for HeadTimeouts {
     fn default() -> Self {
         Self {
-            head: std::time::Duration::from_secs(10),
+            head: Duration::from_secs(10),
             idle: None,
         }
     }
@@ -147,17 +139,13 @@ impl Default for HeadTimeouts {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TcpOptions {
     /// Enable keepalive after this much idle time. `None` keeps the socket default.
-    pub keepalive: Option<std::time::Duration>,
+    pub keepalive: Option<Duration>,
     /// On Linux, bound unacknowledged data using the larger of this floor
     /// and the HTTP write timeout. `None` keeps the kernel default.
-    pub user_timeout_floor: Option<std::time::Duration>,
+    pub user_timeout_floor: Option<Duration>,
 }
 impl TcpOptions {
-    fn apply(
-        self,
-        socket: &socket2::SockRef<'_>,
-        write_timeout: std::time::Duration,
-    ) -> std::io::Result<()> {
+    fn apply(self, socket: &socket2::SockRef<'_>, write_timeout: Duration) -> std::io::Result<()> {
         socket.set_tcp_nodelay(true)?;
         if let Some(idle) = self.keepalive {
             socket.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(idle))?;
@@ -174,6 +162,7 @@ impl TcpOptions {
 
 mod admission;
 mod clock;
+mod time;
 
 fn spawn_named<T: Send + 'static>(
     name: &str,

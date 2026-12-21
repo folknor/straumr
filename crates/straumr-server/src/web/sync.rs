@@ -13,7 +13,7 @@ use std::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// Counts running synchronous calls against a limit, without a queue. The
@@ -101,7 +101,7 @@ impl Default for Threads {
 impl Threads {
     pub fn new(idle_timeout: Duration) -> Self {
         Self(Arc::new(Pool {
-            idle_timeout: idle_timeout.min(crate::clock::MAX_OS_TIMEOUT),
+            idle_timeout: idle_timeout.min(crate::time::MAX_OS_TIMEOUT),
             spare: Mutex::default(),
             ids: AtomicU64::new(0),
         }))
@@ -354,7 +354,7 @@ impl ContextInfo {
         if let Some(stop) = &self.stop {
             return stop.wait(timeout);
         }
-        let clock = self.clock.unwrap_or(Instant::now);
+        let clock = self.clocks.monotonic;
         let start = clock();
         while !self.stopping() {
             let left = timeout.saturating_sub(clock().saturating_duration_since(start));

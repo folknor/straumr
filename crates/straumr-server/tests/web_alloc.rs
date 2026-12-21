@@ -112,7 +112,8 @@ fn measure<T>(f: impl FnOnce() -> T) -> (T, Measured) {
 mod compression {
     use super::measure;
     use futures_lite::{AsyncReadExt, future::block_on};
-    use straumr_server::{OwnedRequestHead, Response, ServerConn, ServerEvent, web::Reply};
+    use straumr_http_core::{ServerConn, ServerEvent};
+    use straumr_server::{OwnedRequestHead, Response, web::Reply};
 
     fn head(coding: &str) -> OwnedRequestHead {
         let mut c = ServerConn::new();

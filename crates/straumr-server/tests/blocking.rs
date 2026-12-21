@@ -393,7 +393,7 @@ fn test_tcp_backpressure_ends_the_response_write() {
 
 #[test]
 fn combined_head_budget_is_split_invariant() {
-    use straumr_server::{
+    use straumr_http_core::{
         FieldSpan, HttpError, Limits, Parsed, ServerConn, ServerEvent, parse_request_head,
     };
     let wire = b"\r\nGET / HTTP/1.1\r\nHost: a\r\nX: b\r\n\r\nextra";

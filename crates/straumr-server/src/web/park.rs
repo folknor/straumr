@@ -62,7 +62,7 @@ impl Poller {
         let poller = Arc::new(Self {
             clock,
             threads,
-            retry: retry.min(crate::clock::MAX_OS_TIMEOUT),
+            retry: retry.min(crate::time::MAX_OS_TIMEOUT),
             sys: sys::Sys::new()?,
             table: Mutex::default(),
             finished: Condvar::new(),
@@ -223,7 +223,7 @@ impl Poller {
                     let retry = now + self.retry;
                     next = Some(next.map_or(retry, |at: Instant| at.min(retry)));
                 }
-                table.next = Some(next.unwrap_or(now + crate::clock::MAX_IDLE_WAIT));
+                table.next = Some(next.unwrap_or(now + crate::time::MAX_IDLE_WAIT));
                 next.map(|at| at.saturating_duration_since(now))
             };
             keys.clear();
@@ -302,7 +302,7 @@ impl Bell {
 
     #[cfg(windows)]
     fn new() -> io::Result<Self> {
-        let (read, write) = crate::clock::wake_pair()?;
+        let (read, write) = crate::blocking::endpoint::wake_pair()?;
         Ok(Self(read, write))
     }
 
@@ -343,7 +343,7 @@ impl Bell {
 
 fn timespec(timeout: Duration) -> rustix::event::Timespec {
     // A day at most: old Linux kernels refuse timeouts past 24 days.
-    rustix::event::Timespec::try_from(timeout.min(crate::clock::MAX_OS_TIMEOUT))
+    rustix::event::Timespec::try_from(timeout.min(crate::time::MAX_OS_TIMEOUT))
         .expect("timeout is capped at a day")
 }
 
@@ -460,7 +460,7 @@ mod sys {
         }
         pub fn wait(&self, keys: &mut Vec<u64>, timeout: Option<Duration>) -> io::Result<()> {
             let mut events = Vec::with_capacity(1024);
-            let timeout = timeout.map(|t| t.min(crate::clock::MAX_OS_TIMEOUT));
+            let timeout = timeout.map(|t| t.min(crate::time::MAX_OS_TIMEOUT));
             // SAFETY: as in `change`.
             #[allow(unsafe_code)]
             let result =
@@ -578,7 +578,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
-        (client, Endpoint::Tcp(Arc::new(server)))
+        (
+            client,
+            Endpoint::Tcp(Arc::new(server), crate::blocking::endpoint::Security::Plain),
+        )
     }
 
     macro_rules! backend {
@@ -625,7 +628,7 @@ mod tests {
     #[test]
     fn readiness_and_notification_claim_a_parked_task_once() {
         let (poller, watcher) =
-            Poller::start(Instant::now, Threads::default(), crate::clock::ACCEPT_RETRY).unwrap();
+            Poller::start(Instant::now, Threads::default(), crate::ACCEPT_RETRY).unwrap();
         let (mut client, socket) = pair();
         let (sent, received) = mpsc::channel();
         poller.park(
@@ -664,7 +667,7 @@ mod tests {
     #[test]
     fn parks_expires_notifies_and_stops() {
         let (poller, watcher) =
-            Poller::start(Instant::now, Threads::default(), crate::clock::ACCEPT_RETRY).unwrap();
+            Poller::start(Instant::now, Threads::default(), crate::ACCEPT_RETRY).unwrap();
         let (tx, rx) = mpsc::channel();
         let task = |tx: mpsc::Sender<(u64, Reason)>, key| -> Task {
             Box::new(move |why| tx.send((key, why)).unwrap())

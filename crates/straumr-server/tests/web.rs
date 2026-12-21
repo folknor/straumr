@@ -7,8 +7,9 @@ use std::{
     net::{TcpListener, TcpStream},
     sync::Arc,
 };
+use straumr_http_core::{ServerConn, ServerEvent};
 use straumr_server::{
-    BodyLimit, OwnedRequestHead, Response, ServerConn, ServerEvent,
+    BodyLimit, OwnedRequestHead, Response,
     web::{forwarded::*, headers::*, *},
 };
 fn head(fields: &str) -> OwnedRequestHead {

@@ -4,6 +4,25 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AcceptBackoff {
+    retry: Option<(Instant, Duration)>,
+}
+
+impl AcceptBackoff {
+    pub(crate) fn remaining(self, now: Instant) -> Option<Duration> {
+        let (start, delay) = self.retry?;
+        delay
+            .checked_sub(now.saturating_duration_since(start))
+            .filter(|left| !left.is_zero())
+    }
+
+    /// Return whether this is the first failure since a successful accept.
+    pub(crate) fn fail(&mut self, now: Instant, delay: Duration) -> bool {
+        self.retry.replace((now, delay)).is_none()
+    }
+}
+
 pub(crate) struct AdmissionQueue<T> {
     waiting: VecDeque<(Instant, T)>,
     capacity: usize,

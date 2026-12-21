@@ -18,8 +18,8 @@ impl Stream for std::os::unix::net::UnixStream {
 
 fn transport(web: &WebConfig) -> Config {
     Config {
-        clock: web.clock,
-        wall_time: web.wall_time,
+        clocks: web.clocks,
+        head_read_slice: web.read_slice,
         connection_timeout: web.connection_timeout,
         write_timeout: web.write_timeout,
         linger_timeout: web.linger_timeout,
@@ -30,13 +30,13 @@ fn transport(web: &WebConfig) -> Config {
 
 pub(crate) struct Socket<S> {
     pub stream: S,
-    driver: Driver<'static>,
+    driver: Driver,
 }
 impl<S> Socket<S> {
     pub fn new(stream: S, cfg: &WebConfig) -> Self {
         Self {
             stream,
-            driver: Driver::new(transport(cfg), (cfg.clock)(), None, None),
+            driver: Driver::new(transport(cfg), (cfg.clocks.monotonic)(), None),
         }
     }
 }
@@ -104,7 +104,7 @@ impl Stream for Transport {
 pub(crate) struct Link {
     pub stream: Transport,
     pub slot: Arc<Slot>,
-    driver: Driver<'static>,
+    driver: Driver,
 }
 /// The driver's cancellation is `Interrupted`, which `std` retries for ever.
 fn cancelled(error: io::Error) -> io::Error {
@@ -134,7 +134,7 @@ impl Link {
         Self {
             stream: Transport::Plain(slot.socket().clone()),
             slot: std::sync::Arc::<_>::clone(slot),
-            driver: Driver::new(config, start, Some(slot), None),
+            driver: Driver::new(config, start, Some(slot)),
         }
     }
     /// Perform the handshake within `budget` from acceptance.

@@ -1,7 +1,7 @@
 //! Registration and request admission share the shutdown lock. No application
 //! code executes under it, including on failed spawn and worker unwind.
 
-use super::endpoint::{Endpoint, Source};
+use super::endpoint::{Endpoint, Security, Source};
 use super::*;
 use crate::{
     Peer,
@@ -54,28 +54,9 @@ struct Registry {
 struct Entry {
     socket: Endpoint,
     reading_head: bool,
-    tls: bool,
     /// Between two requests since then, so it may make room for another peer.
     idle: Option<Instant>,
     evicted: bool,
-}
-
-impl Entry {
-    fn wake(&self, force: bool) {
-        // Wake a TLS reader but let it send close_notify. Blocking head
-        // reads also recheck the registry between timed slices. A shutdown
-        // wakes no reader on Winsock, and a full one would forbid the
-        // goodbye, so there a TLS head read finds out between its slices.
-        let how = if self.tls && !force {
-            if cfg!(windows) {
-                return;
-            }
-            Shutdown::Read
-        } else {
-            Shutdown::Both
-        };
-        drop(self.socket.shutdown(how));
-    }
 }
 
 #[cfg(unix)]
@@ -172,7 +153,7 @@ impl ShutdownHandle {
         state.forced = force;
         for entry in state.active.values() {
             if force || entry.reading_head {
-                entry.wake(force);
+                entry.socket.wake(force);
             }
         }
         self.0.changed.notify_all();
@@ -229,7 +210,7 @@ impl ShutdownHandle {
                 .get_mut(id)
                 .expect("selected under registry lock");
             entry.evicted = true;
-            entry.wake(false);
+            entry.socket.wake(false);
         }
         drop(state);
         #[cfg(feature = "web")]
@@ -275,7 +256,7 @@ impl ShutdownHandle {
             state = self
                 .0
                 .changed
-                .wait_timeout(state, left.min(crate::clock::MAX_IDLE_WAIT))
+                .wait_timeout(state, left.min(crate::time::MAX_IDLE_WAIT))
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
@@ -310,7 +291,7 @@ impl StopToken {
             if self.stopping() {
                 return true;
             }
-            self.0.pause(left.min(crate::clock::MAX_IDLE_WAIT));
+            self.0.pause(left.min(crate::time::MAX_IDLE_WAIT));
         }
         self.stopping()
     }
@@ -383,10 +364,10 @@ impl Slot {
     pub fn socket(&self) -> &Endpoint {
         &self.socket
     }
-    #[cfg(feature = "tls")]
+    #[cfg(any(feature = "tls", feature = "stub"))]
     pub fn tcp(&self) -> Option<Arc<TcpStream>> {
         match self.socket() {
-            Endpoint::Tcp(socket) => Some(std::sync::Arc::<_>::clone(socket)),
+            Endpoint::Tcp(socket, _) => Some(std::sync::Arc::<_>::clone(socket)),
             #[cfg(unix)]
             Endpoint::Unix(_) => None,
         }
@@ -514,8 +495,7 @@ pub struct Server {
     listener: TcpListener,
     config: Config,
     events: Events,
-    #[cfg(feature = "tls")]
-    tls: Option<crate::tls::Acceptor>,
+    security: Security,
 }
 
 impl Server {
@@ -529,11 +509,10 @@ impl Server {
             listener,
             config,
             events: Events {
-                stop: ShutdownHandle::with_clock(config.clock),
+                stop: ShutdownHandle::with_clock(config.clocks.monotonic),
                 ..Events::default()
             },
-            #[cfg(feature = "tls")]
-            tls: None,
+            security: Security::Plain,
         })
     }
 
@@ -559,7 +538,7 @@ impl Server {
     #[cfg(feature = "tls")]
     #[must_use]
     pub fn with_tls(mut self, acceptor: crate::tls::Acceptor) -> Self {
-        self.tls = Some(acceptor);
+        self.security = Security::Tls(acceptor);
         self
     }
 
@@ -582,26 +561,11 @@ impl Server {
         H: Fn(&RequestHead<'_>, &Context<'_>) -> Decision<F> + Send + Sync + 'static,
         F: FnOnce(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Response, Cancelled>,
     {
-        let config = self.config;
-        #[cfg(feature = "tls")]
-        let tls = self.tls;
-        let listen = Listen {
-            sources: vec![Bound {
-                source: Source::Tcp(self.listener),
-                #[cfg(feature = "tls")]
-                tls: tls.is_some(),
-                #[cfg(not(feature = "tls"))]
-                tls: false,
-            }],
-            events: self.events,
-            tcp: config.tcp,
-            write_timeout: config.write_timeout,
-            admission: config.admission,
-        };
+        let (listen, config) = self.into_listener();
         listen.serve(move |slot, origin| {
-            let driver = Driver::new(config, origin.start, Some(slot), None);
+            let driver = Driver::new(config, origin.start, Some(slot));
             #[cfg(feature = "tls")]
-            if let Some(acceptor) = &tls {
+            if let Security::Tls(acceptor) = slot.socket().security() {
                 return driver.secure(slot, acceptor, &handler);
             }
             let result = driver.drive(&mut slot.socket(), &handler);
@@ -609,6 +573,18 @@ impl Server {
                 driver.failure(slot.current(), error);
             }
         })
+    }
+
+    pub(crate) fn into_listener(self) -> (Listen, Config) {
+        let config = self.config;
+        let listen = Listen {
+            sources: vec![Source::Tcp(self.listener, self.security)],
+            events: self.events,
+            tcp: config.tcp,
+            write_timeout: config.write_timeout,
+            admission: config.admission,
+        };
+        (listen, config)
     }
 }
 
@@ -621,11 +597,6 @@ pub(crate) struct Origin {
     pub start: Instant,
 }
 
-pub(crate) struct Bound {
-    pub source: Source,
-    pub tls: bool,
-}
-
 struct Waiting {
     id: u64,
     socket: Endpoint,
@@ -635,7 +606,7 @@ struct Waiting {
 /// The accept loop of both blocking servers. One registry covers all sources,
 /// so they share the admission limit, the IDs and the drain.
 pub(crate) struct Listen {
-    pub sources: Vec<Bound>,
+    pub sources: Vec<Source>,
     pub events: Events,
     pub tcp: crate::TcpOptions,
     pub write_timeout: Duration,
@@ -683,17 +654,17 @@ impl Listen {
         waiting: &mut AdmissionQueue<Waiting>,
     ) -> io::Result<()> {
         for bound in &self.sources {
-            bound.source.prepare()?;
+            bound.prepare()?;
         }
         let stop = &self.events.stop;
         let mut id = 0u64;
-        let mut retries = vec![crate::clock::AcceptBackoff::default(); self.sources.len()];
+        let mut retries = vec![crate::admission::AcceptBackoff::default(); self.sources.len()];
         #[cfg(any(unix, windows))]
         let (wake, mut fds) = {
             #[cfg(unix)]
             let (wake, notify) = AcceptWake::pair()?;
             #[cfg(windows)]
-            let (wake, notify) = crate::clock::wake_pair()?;
+            let (wake, notify) = crate::blocking::endpoint::wake_pair()?;
             wake.set_nonblocking(true)?;
             notify.set_nonblocking(true)?;
             *stop
@@ -728,7 +699,7 @@ impl Listen {
                 if retry.remaining(stop.now()).is_some() {
                     continue;
                 }
-                let (socket, peer) = match bound.source.accept() {
+                let (socket, peer) = match bound.accept() {
                     Ok(pair) => pair,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                     Err(error) if retryable_accept(&error) => {
@@ -740,7 +711,7 @@ impl Listen {
                     Err(error) => return Err(error),
                 };
                 quiet = false;
-                *retry = crate::clock::AcceptBackoff::default();
+                *retry = crate::admission::AcceptBackoff::default();
                 id = id.wrapping_add(1);
                 let origin = Origin {
                     source,
@@ -760,9 +731,7 @@ impl Listen {
             }
             if quiet {
                 #[cfg(not(any(unix, windows)))]
-                stop.pause(Duration::from_millis(
-                    self.admission.accept_poll_interval.get(),
-                ));
+                stop.pause(self.admission.accept_poll_interval.get());
                 #[cfg(any(unix, windows))]
                 {
                     let now = stop.now();
@@ -775,13 +744,13 @@ impl Listen {
                         .into_iter()
                         .chain(backoff)
                         .min()
-                        .map(|duration| duration.min(crate::clock::MAX_OS_TIMEOUT));
+                        .map(|duration| duration.min(crate::time::MAX_OS_TIMEOUT));
                     let ready_sources = self
                         .sources
                         .iter()
                         .zip(&retries)
                         .filter(|(_, retry)| retry.remaining(now).is_none())
-                        .map(|(bound, _)| &bound.source);
+                        .map(|(bound, _)| bound);
                     fds.clear();
                     use rustix::event::{PollFd, PollFlags, Timespec, poll};
                     fds.push(PollFd::new(&wake, PollFlags::IN));
@@ -846,7 +815,6 @@ impl Listen {
                 Entry {
                     socket: peer.socket.clone(),
                     reading_head: true,
-                    tls: self.sources[peer.origin.source].tls,
                     idle: None,
                     evicted: false,
                 },

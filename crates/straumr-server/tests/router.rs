@@ -1,4 +1,5 @@
-use straumr_server::{ServerConn, ServerEvent, router::Router};
+use straumr_http_core::{ServerConn, ServerEvent};
+use straumr_server::router::Router;
 
 #[test]
 fn test_routes_match_method_and_path_and_report_allow() {

@@ -75,14 +75,14 @@ pub mod runtime;
 
 #[derive(Clone, Default)]
 pub struct ContextInfo {
-    /// Monotonic time used for handler deadlines, when supplied by the driver.
-    pub clock: Option<fn() -> std::time::Instant>,
+    /// The connection clocks, also used for handler deadlines.
+    pub clocks: crate::Clocks,
     pub peer: Peer,
     pub id: u64,
     /// Which listener the connection came in on, so that each can have its
     /// own trust, such as which forwarding header to believe. On
     /// [`blocking::Server`] it counts the listeners in the order they were
-    /// added, from zero. On the Tokio server it is `Server::listener`.
+    /// added, from zero. Tokio numbers them from `Server::listener`.
     pub listener: usize,
     #[cfg(feature = "tokio")]
     pub shutdown: Option<tokio::sync::watch::Receiver<bool>>,

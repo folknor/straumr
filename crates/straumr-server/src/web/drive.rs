@@ -1,8 +1,9 @@
 use super::*;
 use crate::{
     BodyPlan, BodyToken, HeadErrors, Limits, Progress, ServerConn, ServerEvent,
-    blocking::{Deadline, Stream, adapter::Socket},
+    blocking::{Stream, adapter::Socket},
     exchange::{HeadFailure, head_out},
+    time::Deadline,
 };
 use futures_lite::future::{block_on, or};
 use futures_lite::{AsyncReadExt, io::Cursor};
@@ -15,15 +16,13 @@ use std::{
 };
 use std::{
     num::NonZeroUsize,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
+use straumr_http_core::BodyLength;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
-    /// Monotonic time for request and response deadlines.
-    pub clock: fn() -> Instant,
-    /// Wall time for the HTTP Date header.
-    pub wall_time: fn() -> SystemTime,
+    pub clocks: crate::Clocks,
     pub limits: Limits,
     pub head_errors: HeadErrors,
     pub head_timeouts: crate::HeadTimeouts,
@@ -34,7 +33,7 @@ pub struct Config {
     /// Total transport budget across requests on blocking drivers.
     pub connection_timeout: Option<Duration>,
     /// Maximum time a blocking web read waits before rechecking cancellation.
-    pub read_slice: Duration,
+    pub read_slice: crate::NonZeroDuration,
     /// Time waiting for each 16 KiB of decoded upload progress.
     pub upload_timeout: Duration,
     pub upload_total: Option<Duration>,
@@ -52,8 +51,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            clock: Instant::now,
-            wall_time: crate::clock::now,
+            clocks: crate::Clocks::default(),
             limits: Limits::new().with_max_body(u64::MAX),
             head_errors: HeadErrors::Detailed,
             head_timeouts: crate::HeadTimeouts {
@@ -63,13 +61,13 @@ impl Default for Config {
             idle_buffer_timeout: Duration::from_secs(1),
             idle_buffer_bytes: 0,
             connection_timeout: None,
-            read_slice: Duration::from_millis(100),
-            upload_timeout: crate::clock::DEFAULT_UPLOAD_TIMEOUT,
+            read_slice: crate::NonZeroDuration::new(Duration::from_millis(100)).unwrap(),
+            upload_timeout: crate::DEFAULT_UPLOAD_TIMEOUT,
             upload_total: None,
             upload_yield_every: NonZeroUsize::new(128).unwrap(),
-            write_timeout: crate::clock::DEFAULT_WRITE_TIMEOUT,
-            linger_timeout: crate::clock::DEFAULT_LINGER_TIMEOUT,
-            linger_bytes: crate::clock::DEFAULT_LINGER_BYTES,
+            write_timeout: crate::DEFAULT_WRITE_TIMEOUT,
+            linger_timeout: crate::DEFAULT_LINGER_TIMEOUT,
+            linger_bytes: crate::DEFAULT_LINGER_BYTES,
             keep_alive: true,
             silence: Duration::from_secs(60),
         }
@@ -163,11 +161,10 @@ pub fn serve_connection<S: Stream>(
     cfg: Config,
     mut info: ContextInfo,
 ) -> io::Result<Option<Upgraded<S>>> {
-    info.clock = Some(cfg.clock);
     let mut wire = Socket::new(stream, &cfg);
     let threads = Threads::shared();
     Ok(
-        block_on(drive(&mut wire, app, cfg, info.clone(), &threads))?.map(|(leftover, upgrade)| {
+        block_on(drive(&mut wire, app, cfg, &mut info, &threads))?.map(|(leftover, upgrade)| {
             Upgraded {
                 stream: wire.stream,
                 leftover,
@@ -208,14 +205,21 @@ impl App {
     pub async fn exchange(&self, input: &[u8], config: Config) -> io::Result<Vec<u8>> {
         let mut wire = Memory(input, vec![]);
         let threads = Threads::shared();
-        drive(&mut wire, self, config, ContextInfo::default(), &threads).await?;
+        drive(
+            &mut wire,
+            self,
+            config,
+            &mut ContextInfo::default(),
+            &threads,
+        )
+        .await?;
         Ok(wire.1)
     }
 }
 pub(super) const BLOCK: usize = 16384;
 impl Config {
     pub(super) fn budget(&self, duration: Duration) -> Deadline {
-        Deadline::new((self.clock)(), duration)
+        Deadline::new((self.clocks.monotonic)(), duration)
     }
 }
 async fn receive(w: &mut impl Wire, c: &mut ServerConn, d: Deadline) -> io::Result<()> {
@@ -385,7 +389,7 @@ impl Upload {
                             c.send_continue(&mut out).map_err(io::Error::other)?;
                             w.write(&out, cfg.budget(cfg.write_timeout)).await?;
                         }
-                        let start = (cfg.clock)();
+                        let start = (cfg.clocks.monotonic)();
                         let d = self.meter.deadline(start);
                         let result = or(async { Ok(Some(task.as_mut().await)) }, async {
                             // A cancelled read retains its outstanding demand, but
@@ -401,7 +405,7 @@ impl Upload {
                         })
                         .await;
                         self.meter
-                            .waited((cfg.clock)().saturating_duration_since(start));
+                            .waited((cfg.clocks.monotonic)().saturating_duration_since(start));
                         if self.send.is_closed() {
                             if let Ok(Some(reply)) = result {
                                 return Ok(reply);
@@ -438,11 +442,7 @@ struct Sink<'a, W> {
     cfg: Config,
     buf: Vec<u8>,
     out: Vec<u8>,
-    left: Option<u64>,
     failed: Option<io::ErrorKind>,
-}
-fn mismatch() -> io::Error {
-    io::Error::other(crate::HttpError::BodyLengthMismatch)
 }
 impl<W: Wire> Sink<'_, W> {
     fn send(&mut self) -> io::Result<()> {
@@ -458,27 +458,28 @@ impl<W: Wire> Sink<'_, W> {
                 .write(&self.out, self.cfg.budget(self.cfg.write_timeout)),
         )
         .inspect_err(|e| self.failed = Some(e.kind()))?;
-        if let Some(left) = &mut self.left {
-            *left -= self.buf.len() as u64;
-        }
         self.buf.clear();
         Ok(())
     }
-    fn check(&mut self, more: usize) -> io::Result<()> {
+
+    // Only send_body spends bytes. Preview both pending blocks on a copy
+    // before allowing even a partial write to flush the previous block.
+    fn check(&mut self, more: usize) -> io::Result<Option<BodyLength>> {
         if let Some(kind) = self.failed {
             return Err(kind.into());
         }
-        let total = (self.buf.len() + more) as u64;
-        if self.left.is_some_and(|left| total > left) {
-            self.failed = Some(io::ErrorKind::Other);
-            return Err(mismatch());
+        let mut length = self.c.response_body_length();
+        if let Some(left) = &mut length {
+            left.consume(self.buf.len())
+                .and_then(|()| left.consume(more))
+                .map_err(io::Error::other)
+                .inspect_err(|e| self.failed = Some(e.kind()))?;
         }
-        Ok(())
+        Ok(length)
     }
     fn finish(mut self) -> io::Result<()> {
-        self.check(0)?;
-        if self.left.is_some_and(|n| n != self.buf.len() as u64) {
-            return Err(mismatch());
+        if let Some(left) = self.check(0)? {
+            left.finish().map_err(io::Error::other)?;
         }
         self.send()
     }
@@ -486,6 +487,9 @@ impl<W: Wire> Sink<'_, W> {
 impl<W: Wire> io::Write for Sink<'_, W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         self.check(data.len())?;
+        if data.is_empty() {
+            return Ok(0);
+        }
         if self.buf.len() == BLOCK {
             self.send()?;
         }
@@ -494,22 +498,23 @@ impl<W: Wire> io::Write for Sink<'_, W> {
         Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.check(0)?;
-        if self.left == Some(self.buf.len() as u64) {
+        if self.check(0)?.is_some_and(|left| left.remaining() == 0) {
             return Ok(());
         }
         self.send()
     }
 }
 /// For a producer that announced an empty body.
-struct Nothing;
+struct Nothing {
+    error: Option<crate::HttpError>,
+}
 impl io::Write for Nothing {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if data.is_empty() {
-            Ok(0)
-        } else {
-            Err(mismatch())
-        }
+        BodyLength::new(0)
+            .consume(data.len())
+            .inspect_err(|e| self.error = Some(*e))
+            .map_err(io::Error::other)?;
+        Ok(0)
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -528,15 +533,14 @@ async fn expect_eof(w: &mut impl Wire, source: &mut Source, run: &Run<'_>) -> io
         && let Source::Push(producer) = source
     {
         let producer = std::mem::replace(producer, Box::new(|_| Ok(())));
-        return producer(&mut Nothing);
+        let mut sink = Nothing { error: None };
+        producer(&mut sink)?;
+        return sink.error.map_or(Ok(()), |e| Err(io::Error::other(e)));
     }
-    if w.source(source, &mut [0], run.workers, run.threads, run.info)
-        .await?
-        != 0
-    {
-        return Err(io::Error::other(crate::HttpError::BodyLengthMismatch));
-    }
-    Ok(())
+    let extra = w
+        .source(source, &mut [0], run.workers, run.threads, run.info)
+        .await?;
+    BodyLength::new(0).consume(extra).map_err(io::Error::other)
 }
 
 /// The buffers a connection writes its responses through, kept from one
@@ -586,7 +590,7 @@ async fn answer(
         }
         _ => Ok(()),
     };
-    let date = crate::clock::date((cfg.wall_time)());
+    let date = cfg.clocks.date();
     let out = &mut bufs.wire;
     let (plan, response) = head_out(c, ready.map(|()| reply.response), &date, out, |error| {
         response_failed(info, error.kind());
@@ -613,10 +617,6 @@ async fn answer(
                 && w.inline()
                 && let Source::Push(producer) = source
             {
-                let left = match response.outgoing_body() {
-                    crate::OutgoingBody::Length(n) => Some(n),
-                    _ => None,
-                };
                 let mut sink = Sink {
                     w: &mut *w,
                     c: &mut *c,
@@ -624,7 +624,6 @@ async fn answer(
                     cfg,
                     buf: Vec::new(),
                     out: Vec::new(),
-                    left,
                     failed: None,
                 };
                 producer(&mut sink)?;
@@ -669,14 +668,14 @@ pub(crate) async fn drive(
     w: &mut impl Wire,
     app: &App,
     cfg: Config,
-    mut info: ContextInfo,
+    info: &mut ContextInfo,
     threads: &Threads,
 ) -> io::Result<Option<(Vec<u8>, Upgrade)>> {
-    info.clock = Some(cfg.clock);
+    info.clocks = cfg.clocks;
     let run = Run {
         workers: &app.workers,
         threads,
-        info: &info,
+        info,
     };
     let mut c = ServerConn::with_limits(cfg.limits);
     c.set_keep_alive(cfg.keep_alive);

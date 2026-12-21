@@ -69,6 +69,7 @@
 //! read failure, reset, failed interim write or expired connection can drop
 //! a body callback without running it.
 
+use crate::time::Deadline;
 use crate::{
     BodyFraming, BodyLimit, HeadErrors, RequestHead, Response, ServerConn, ServerEvent,
     exchange::{BodyBudget, HeadFailure, head_out},
@@ -85,7 +86,7 @@ use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::mpsc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 /// A stream whose next blocking operation can be bounded by a timeout.
 /// Implementations must apply the timeout to the entire operation, including flush.
@@ -138,10 +139,7 @@ pub enum ConnectionPolicy {
 /// Limits for each transport phase. The head budget includes keep-alive idle time.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
-    /// Monotonic time used by the blocking driver and listener.
-    pub clock: fn() -> Instant,
-    /// Wall time for the HTTP Date header.
-    pub wall_time: fn() -> SystemTime,
+    pub clocks: crate::Clocks,
     /// Parser budgets, including the maximum permitted request body.
     pub limits: crate::Limits,
     /// Independent maximum bytes to collect after admission. This lets
@@ -153,11 +151,11 @@ pub struct Config {
     /// Optional total budget from acceptance across requests and phases.
     pub connection_timeout: Option<Duration>,
     pub head_timeouts: crate::HeadTimeouts,
-    /// Maximum wait, in milliseconds, between disconnect probes in a blocking handler.
-    pub disconnect_poll_interval: std::num::NonZeroU64,
-    /// Upper bound, in milliseconds, on a blocking head read before
+    /// Maximum wait between disconnect probes in a blocking handler.
+    pub disconnect_poll_interval: crate::NonZeroDuration,
+    /// Upper bound on a blocking head read before
     /// rechecking listener shutdown or eviction.
-    pub head_read_slice: std::num::NonZeroU64,
+    pub head_read_slice: crate::NonZeroDuration,
     /// Time to collect an admitted body, including interim output.
     pub body_timeout: Duration,
     /// Time to write and flush each interim or final response.
@@ -174,17 +172,17 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            clock: Instant::now,
-            wall_time: crate::clock::now,
+            clocks: crate::Clocks::default(),
             limits: crate::Limits::new(),
             connection_timeout: None,
             head_timeouts: crate::HeadTimeouts::default(),
-            disconnect_poll_interval: std::num::NonZeroU64::new(5).unwrap(),
-            head_read_slice: std::num::NonZeroU64::new(100).unwrap(),
-            body_timeout: crate::clock::DEFAULT_UPLOAD_TIMEOUT,
-            write_timeout: crate::clock::DEFAULT_WRITE_TIMEOUT,
-            linger_timeout: crate::clock::DEFAULT_LINGER_TIMEOUT,
-            linger_bytes: crate::clock::DEFAULT_LINGER_BYTES,
+            disconnect_poll_interval: crate::NonZeroDuration::new(Duration::from_millis(5))
+                .unwrap(),
+            head_read_slice: crate::NonZeroDuration::new(Duration::from_millis(100)).unwrap(),
+            body_timeout: crate::DEFAULT_UPLOAD_TIMEOUT,
+            write_timeout: crate::DEFAULT_WRITE_TIMEOUT,
+            linger_timeout: crate::DEFAULT_LINGER_TIMEOUT,
+            linger_bytes: crate::DEFAULT_LINGER_BYTES,
             connection: ConnectionPolicy::Close,
             tcp: crate::TcpOptions::default(),
             collection_limit: BodyLimit(crate::Limits::new().max_body()),
@@ -248,32 +246,6 @@ impl Config {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Deadline(Option<Instant>);
-
-impl Deadline {
-    pub(crate) fn new(start: Instant, budget: Duration) -> Self {
-        Self(start.checked_add(budget))
-    }
-
-    /// When it passes, if ever.
-    #[cfg(feature = "web")]
-    pub(crate) fn end(self) -> Option<Instant> {
-        self.0
-    }
-
-    pub(crate) fn left(self, now: Instant) -> io::Result<Duration> {
-        let left = self
-            .0
-            .map_or(Duration::MAX, |end| end.saturating_duration_since(now));
-        if left.is_zero() {
-            Err(io::ErrorKind::TimedOut.into())
-        } else {
-            Ok(left)
-        }
-    }
-}
-
 type Collected = Result<Vec<u8>, BodyError>;
 type Reply = Result<Response, Cancelled>;
 
@@ -298,34 +270,50 @@ where
     F: FnOnce(Result<Vec<u8>, BodyError>) -> Response,
 {
     config.validate_simple()?;
-    Driver::new(config, (config.clock)(), None, None)
+    Driver::new(config, (config.clocks.monotonic)(), None)
         .drive(&mut stream, &|head, _| simple(handler(head)))
 }
 
-struct Driver<'a> {
+/// Applications share the request driver. A scripted final response may
+/// deliberately end the transport before normal reuse or lingering close.
+pub(crate) trait Final<S>: From<Response> {
+    fn send(
+        self,
+        driver: &Driver,
+        stream: &mut S,
+        conn: &mut ServerConn,
+    ) -> io::Result<std::ops::ControlFlow<()>>;
+}
+
+impl<S: Stream> Final<S> for Response {
+    fn send(
+        self,
+        driver: &Driver,
+        stream: &mut S,
+        conn: &mut ServerConn,
+    ) -> io::Result<std::ops::ControlFlow<()>> {
+        driver.send(stream, conn, self)?;
+        Ok(std::ops::ControlFlow::Continue(()))
+    }
+}
+
+pub(crate) struct Driver {
     config: Config,
     start: Instant,
     total: Deadline,
-    clock_override: Option<&'a (dyn Fn() -> Instant + Sync)>,
     slot: Option<std::sync::Arc<Slot>>,
     discarded: Cell<bool>,
     #[cfg(feature = "tls")]
-    tls: Option<&'a secure::Session>,
+    tls: Option<Box<secure::Session>>,
 }
 
-impl<'a> Driver<'a> {
-    fn new(
-        config: Config,
-        start: Instant,
-        slot: Option<&std::sync::Arc<Slot>>,
-        clock_override: Option<&'a (dyn Fn() -> Instant + Sync)>,
-    ) -> Self {
-        let total = Deadline(config.connection_timeout.and_then(|d| start.checked_add(d)));
+impl Driver {
+    pub(crate) fn new(config: Config, start: Instant, slot: Option<&std::sync::Arc<Slot>>) -> Self {
+        let total = Deadline::optional(start, config.connection_timeout);
         Self {
             config,
             start,
             total,
-            clock_override,
             slot: slot.cloned(),
             discarded: Cell::new(false),
             #[cfg(feature = "tls")]
@@ -334,8 +322,7 @@ impl<'a> Driver<'a> {
     }
 
     fn now(&self) -> Instant {
-        self.clock_override
-            .map_or_else(self.config.clock, |clock| clock())
+        (self.config.clocks.monotonic)()
     }
 
     fn slot(&self) -> Option<&Slot> {
@@ -367,7 +354,7 @@ impl<'a> Driver<'a> {
             .map(|d| d.min(drain))
     }
 
-    fn left(&self, deadline: Deadline) -> io::Result<Duration> {
+    pub(crate) fn left(&self, deadline: Deadline) -> io::Result<Duration> {
         let outer = self.remaining()?;
         Ok(outer.min(deadline.left(self.now())?))
     }
@@ -382,7 +369,7 @@ impl<'a> Driver<'a> {
         mut op: impl FnMut(&mut S) -> io::Result<T>,
     ) -> io::Result<T> {
         let head_reader = self.slot().filter(|slot| reading && slot.reading_head());
-        crate::clock::socket_attempt(
+        crate::time::socket_attempt(
             || {
                 if head_reader.is_some_and(Slot::woken) {
                     return Err(io::ErrorKind::Interrupted.into());
@@ -391,7 +378,7 @@ impl<'a> Driver<'a> {
             },
             |budget| {
                 if reading {
-                    let slice = Duration::from_millis(self.config.head_read_slice.get());
+                    let slice = self.config.head_read_slice.get();
                     let budget = if head_reader.is_some() {
                         budget.min(slice)
                     } else {
@@ -432,7 +419,7 @@ impl<'a> Driver<'a> {
         Ok(())
     }
 
-    fn output(
+    pub(crate) fn output(
         &self,
         stream: &mut impl Stream,
         deadline: Deadline,
@@ -486,16 +473,23 @@ impl<'a> Driver<'a> {
         }
     }
 
+    pub(crate) fn write_deadline(&self) -> Deadline {
+        Deadline::new(self.now(), self.config.write_timeout)
+    }
+
+    pub(crate) fn date(&self) -> crate::HttpDate {
+        self.config.clocks.date()
+    }
+
     fn send(
         &self,
         stream: &mut impl Stream,
         conn: &mut ServerConn,
         response: Response,
     ) -> io::Result<()> {
-        self.phase(Phase::Response);
-        let deadline = Deadline::new(self.now(), self.config.write_timeout);
+        let deadline = self.write_deadline();
         let mut out = Vec::new();
-        let date = crate::clock::date((self.config.wall_time)());
+        let date = self.date();
         let candidate = if response.body_bytes().is_none() || response.status() < 200 {
             Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -526,7 +520,7 @@ impl<'a> Driver<'a> {
             .remaining()?
             .min(self.config.write_timeout)
             .min(self.config.linger_timeout)
-            .min(crate::clock::MAX_OS_TIMEOUT);
+            .min(crate::time::MAX_OS_TIMEOUT);
         let setup = stream.write_timeout(budget.max(Duration::from_nanos(1)));
         let finish = stream.finish_writing();
         setup?;
@@ -573,20 +567,21 @@ impl<'a> Driver<'a> {
         let Some(response) = self.config.head_errors.response(conn, error) else {
             return Ok(());
         };
+        self.phase(Phase::Response);
         self.send(stream, conn, response)?;
         self.close(stream, true)
     }
 
-    fn admitted<F>(
+    fn admitted<F, R>(
         &self,
         stream: &mut impl Stream,
         conn: &mut ServerConn,
         framing: BodyFraming,
         expect: bool,
         complete: F,
-    ) -> io::Result<(Response, bool)>
+    ) -> io::Result<(R, bool)>
     where
-        F: FnOnce(Collected, &Context<'_>) -> Reply,
+        F: FnOnce(Collected, &Context<'_>) -> Result<R, Cancelled>,
     {
         let config = self.config;
         let start = self.now();
@@ -627,11 +622,12 @@ impl<'a> Driver<'a> {
         Ok((response, failed))
     }
 
-    fn drive<S, H, F>(&self, stream: &mut S, handler: &H) -> io::Result<()>
+    pub(crate) fn drive<S, H, F, R>(&self, stream: &mut S, handler: &H) -> io::Result<()>
     where
         S: Stream,
         H: Fn(&RequestHead<'_>, &Context<'_>) -> Decision<F>,
-        F: FnOnce(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Response, Cancelled>,
+        F: FnOnce(Collected, &Context<'_>) -> Result<R, Cancelled>,
+        R: Final<S>,
     {
         let config = self.config;
         let mut conn = ServerConn::with_limits(config.limits);
@@ -716,7 +712,7 @@ impl<'a> Driver<'a> {
                 }
             };
             let (response, early) = match decision {
-                Decision::Respond(response) => (response, framing != BodyFraming::None),
+                Decision::Respond(response) => (R::from(response), framing != BodyFraming::None),
                 Decision::ReadBody(complete) => {
                     self.admitted(stream, &mut conn, framing, expect, complete)?
                 }
@@ -725,7 +721,10 @@ impl<'a> Driver<'a> {
                 conn.set_keep_alive(false);
             }
             self.remaining()?;
-            self.send(stream, &mut conn, response)?;
+            self.phase(Phase::Response);
+            if response.send(self, stream, &mut conn)?.is_break() {
+                return Ok(());
+            }
             if !conn.persistence().is_keep_alive()
                 || conn.is_upgraded()
                 || self.slot().is_some_and(|s| !s.transition(true))

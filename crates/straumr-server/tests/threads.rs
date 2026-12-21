@@ -821,3 +821,27 @@ fn compressed_writer_silence_releases_the_connection() {
     release.send(()).unwrap();
     server.finish();
 }
+
+#[test]
+fn fixed_writer_cannot_flush_the_last_block_on_an_empty_write() {
+    let mut app = App::default();
+    app.blocking_route("GET", "/full", BodyLimit(0), |_| {
+        Reply::writer(Response::new(200), Some(16_384), |out| {
+            out.write_all(&[b'x'; 16_384])?;
+            assert_eq!(out.write(&[])?, 0);
+            out.flush()?;
+            Err(ErrorKind::Other.into())
+        })
+    });
+    app.blocking_route("GET", "/ignored", BodyLimit(0), |_| {
+        Reply::writer(Response::new(200), Some(0), |out| {
+            assert!(out.write_all(b"x").is_err());
+            Ok(())
+        })
+    });
+    let server = Running::start(Server::new(app));
+    let wire = server.ask(&get("/full"));
+    assert!(wire.starts_with("HTTP/1.1 200") && wire.ends_with("\r\n\r\n"));
+    assert!(server.ask(&get("/ignored")).starts_with("HTTP/1.1 500"));
+    server.finish();
+}

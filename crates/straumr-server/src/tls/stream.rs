@@ -1,6 +1,9 @@
 //! Blocking TLS over a socket shared with the listener's registry.
 use super::Info;
-use crate::blocking::{self, Deadline, listener::Slot};
+use crate::{
+    blocking::{self, listener::Slot},
+    time::Deadline,
+};
 use std::{
     cell::Cell,
     io::{self, ErrorKind, Read, Write},
@@ -10,7 +13,7 @@ use std::{
 };
 use straumr_tls::{TlsStream, tls::Connection};
 
-const LONG: Duration = crate::clock::MAX_OS_TIMEOUT;
+const LONG: Duration = crate::time::MAX_OS_TIMEOUT;
 /// How often a TLS head read on Windows looks for a stop or an eviction: the
 /// default of the plain head reads' `head_read_slice`.
 const WOKEN_POLL: Duration = Duration::from_millis(100);
@@ -32,7 +35,7 @@ impl Wire {
         timeout: fn(&TcpStream, Option<Duration>) -> io::Result<()>,
         mut op: impl FnMut(&TcpStream) -> io::Result<T>,
     ) -> io::Result<T> {
-        crate::clock::socket_attempt(
+        crate::time::socket_attempt(
             || self.end.left((self.clock)()),
             |budget| {
                 timeout(&self.socket, Some(budget))?;
@@ -61,7 +64,7 @@ impl Read for Wire {
             // to look.
             None if cfg!(windows) && self.slot.as_ref().is_some_and(|s| s.reading_head()) => {
                 let slot = self.slot.as_ref();
-                crate::clock::socket_attempt(
+                crate::time::socket_attempt(
                     || {
                         if slot.is_some_and(|s| s.woken()) {
                             return Err(ErrorKind::ConnectionAborted.into());

@@ -1,6 +1,9 @@
 //! Tokio drivers. Shutdown stops admission, wakes idle readers and gives
 //! active handlers and upgrades a shared drain budget.
 //!
+//! Pass an array or vector of listeners to [`Server::tcp`] to share one
+//! admission budget. Use [`Server::serve`] for a mix of transports.
+//!
 //! `Server` bounds connection count, queue length and admission wait. Its
 //! `config` controls the HTTP read and write budgets. Add an application
 //! deadline with [`App::request_timeout`] where handlers need one. The
@@ -33,8 +36,8 @@ use super::{
     drive::{self, Wire},
 };
 use crate::{
-    admission::{AdmissionQueue, idle_victims},
-    blocking::Deadline,
+    admission::{AcceptBackoff, AdmissionQueue, idle_victims},
+    time::Deadline,
 };
 use futures_lite::FutureExt as _;
 use std::{
@@ -185,7 +188,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
             biased;
             _ = stopped(&mut self.stop), if self.head => Ok(0),
             _ = self.idle_registration.wake.notified(), if self.idle => Ok(0),
-            r = timed(self.cfg.clock, d, self.stream.read(b)) => r,
+            r = timed(self.cfg.clocks.monotonic, d, self.stream.read(b)) => r,
         };
         self.finish_read(result)
     }
@@ -200,7 +203,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
             biased;
             _ = stopped(&mut self.stop), if self.head => Ok(0),
             _ = self.idle_registration.wake.notified(), if self.idle => Ok(0),
-            r = timed(self.cfg.clock, d, self.stream.read(b)) => r,
+            r = timed(self.cfg.clocks.monotonic, d, self.stream.read(b)) => r,
             () = tokio::time::sleep(self.cfg.idle_buffer_timeout) => {
                 shrink();
                 return self.read(b, d).await;
@@ -209,7 +212,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         self.finish_read(result)
     }
     async fn write(&mut self, b: &[u8], d: Deadline) -> io::Result<()> {
-        timed(self.cfg.clock, d, async {
+        timed(self.cfg.clocks.monotonic, d, async {
             self.stream.write_all(b).await?;
             self.stream.flush().await
         })
@@ -217,7 +220,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
     }
     async fn close(&mut self, unread: bool) -> io::Result<()> {
         use straumr_diagnostics::{Event, ServerPhase, report};
-        let start = (self.cfg.clock)();
+        let start = (self.cfg.clocks.monotonic)();
         let linger = self.cfg.linger_timeout;
         let write = if linger.is_zero() {
             self.cfg.write_timeout
@@ -225,7 +228,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
             self.cfg.write_timeout.min(linger)
         };
         timed(
-            self.cfg.clock,
+            self.cfg.clocks.monotonic,
             Deadline::new(start, write),
             self.stream.shutdown(),
         )
@@ -238,7 +241,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         let mut buf = [0; crate::DISCARD_BLOCK];
         while left > 0 {
             let n = left.min(buf.len());
-            match timed(self.cfg.clock, deadline, self.stream.read(&mut buf[..n])).await {
+            match timed(
+                self.cfg.clocks.monotonic,
+                deadline,
+                self.stream.read(&mut buf[..n]),
+            )
+            .await
+            {
                 Ok(0) => return Ok(()),
                 Ok(n) => left -= n,
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
@@ -265,8 +274,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
         info: &ContextInfo,
     ) -> io::Result<usize> {
         timed(
-            self.cfg.clock,
-            Deadline::new((self.cfg.clock)(), self.cfg.silence),
+            self.cfg.clocks.monotonic,
+            Deadline::new((self.cfg.clocks.monotonic)(), self.cfg.silence),
             futures_lite::AsyncReadExt::read(r.reader(workers, threads, info), b),
         )
         .await
@@ -282,7 +291,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire for Socket<'_, S> {
     }
     fn idle(&mut self, idle: bool) {
         if idle {
-            self.idle_registration.enter((self.cfg.clock)());
+            self.idle_registration.enter((self.cfg.clocks.monotonic)());
         }
         self.idle = idle;
     }
@@ -300,7 +309,6 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
     can_upgrade: bool,
     threads: &Threads,
 ) -> io::Result<Option<Upgraded<S>>> {
-    info.clock = Some(cfg.clock);
     let (_hold, rx) = watch::channel(false);
     let mut wire = Socket {
         stream,
@@ -313,7 +321,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
         id: info.id,
         listener: info.listener,
     };
-    let result = drive::drive(&mut wire, app, cfg, info.clone(), threads).await?;
+    let result = drive::drive(&mut wire, app, cfg, &mut info, threads).await?;
     Ok(result.map(|(leftover, upgrade)| Upgraded {
         stream: wire.stream,
         leftover,
@@ -342,7 +350,7 @@ impl App {
     /// slot until it returns.
     pub fn request_timeout(&mut self, budget: Duration) {
         self.layer(move |req, next| async move {
-            let clock = req.info.clock.unwrap_or(Instant::now);
+            let clock = req.info.clocks.monotonic;
             let deadline = Deadline::new(clock(), budget);
             if let Ok(left) = deadline.left(clock())
                 && let Ok(reply) = timeout(left, next.run(req)).await
@@ -372,13 +380,16 @@ impl AdmissionStats {
     }
 }
 
+mod listener;
+use listener::{Accepted, Io, Listen, Setup, next_accept};
+pub use listener::{Listener, Listeners};
+
 pub struct Server {
     pub app: Arc<App>,
     pub config: Config,
     pub admission: crate::Admission,
     pub tcp: crate::TcpOptions,
-    /// Reported as [`ContextInfo::listener`], to tell apart several servers
-    /// that share an `App`, one per listener.
+    /// First [`ContextInfo::listener`] number. Listeners are numbered in order.
     pub listener: usize,
     /// How long an idle thread of this server remains available for reuse.
     /// It runs offloaded synchronous handlers, layers and body sources; how
@@ -407,13 +418,30 @@ impl Server {
         self.admission_stats.clone()
     }
 
-    pub async fn tcp(
+    /// Serve any combination of HTTP and HTTPS listeners. Each TLS listener
+    /// has its own acceptor. Use [`Self::tcp_with`] for typed upgrades.
+    pub async fn serve(
         self,
-        listener: TcpListener,
+        listeners: impl IntoIterator<Item = Listener>,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
         self.run(
-            || async { listener.accept().await.map(|(s, p)| (s, Peer::Tcp(p))) },
+            Listeners(listeners.into_iter().collect()),
+            shutdown,
+            Accepted::open,
+            None::<fn(Upgraded<Box<dyn Io>>) -> std::future::Ready<io::Result<()>>>,
+        )
+        .await
+    }
+
+    /// Serve HTTP on one or more TCP sockets with a shared admission queue.
+    pub async fn tcp(
+        self,
+        listeners: impl Into<Listeners<TcpListener>>,
+        shutdown: impl Future<Output = ()>,
+    ) -> io::Result<()> {
+        self.run(
+            listeners.into(),
             shutdown,
             |s: TcpStream| async { Ok(Ready::from(s)) },
             None::<fn(Upgraded<TcpStream>) -> std::future::Ready<io::Result<()>>>,
@@ -424,7 +452,7 @@ impl Server {
     /// The upgrade callback owns the socket until it returns or drain expires.
     pub async fn tcp_with<S, H, F, U, G>(
         self,
-        listener: TcpListener,
+        listeners: impl Into<Listeners<TcpListener>>,
         shutdown: impl Future<Output = ()>,
         accept: H,
         upgrade: U,
@@ -437,7 +465,7 @@ impl Server {
         G: Future<Output = io::Result<()>> + Send,
     {
         self.run(
-            || async { listener.accept().await.map(|(s, p)| (s, Peer::Tcp(p))) },
+            listeners.into(),
             shutdown,
             move |s| {
                 let ready = accept(s);
@@ -453,11 +481,11 @@ impl Server {
     #[cfg(feature = "tls")]
     pub async fn tls(
         self,
-        listener: TcpListener,
+        listeners: impl Into<Listeners<TcpListener>>,
         acceptor: crate::tls::Acceptor,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
-        self.encrypted(listener, acceptor, shutdown, None::<Never>)
+        self.encrypted(listeners, acceptor, shutdown, None::<Never>)
             .await
     }
     /// HTTPS with upgrades. The callback owns the TLS stream and ends it with
@@ -465,7 +493,7 @@ impl Server {
     #[cfg(feature = "tls")]
     pub async fn tls_with<U, G>(
         self,
-        listener: TcpListener,
+        listeners: impl Into<Listeners<TcpListener>>,
         acceptor: crate::tls::Acceptor,
         shutdown: impl Future<Output = ()>,
         upgrade: U,
@@ -474,13 +502,13 @@ impl Server {
         U: Fn(Upgraded<crate::tls::AsyncStream>) -> G + Send + Sync + 'static,
         G: Future<Output = io::Result<()>> + Send,
     {
-        self.encrypted(listener, acceptor, shutdown, Some(upgrade))
+        self.encrypted(listeners, acceptor, shutdown, Some(upgrade))
             .await
     }
     #[cfg(feature = "tls")]
     async fn encrypted<U, G>(
         self,
-        listener: TcpListener,
+        listeners: impl Into<Listeners<TcpListener>>,
         acceptor: crate::tls::Acceptor,
         shutdown: impl Future<Output = ()>,
         upgrade: Option<U>,
@@ -490,7 +518,7 @@ impl Server {
         G: Future<Output = io::Result<()>> + Send,
     {
         self.run(
-            || async { listener.accept().await.map(|(s, p)| (s, Peer::Tcp(p))) },
+            listeners.into(),
             shutdown,
             move |s| {
                 let acceptor = acceptor.clone();
@@ -509,40 +537,39 @@ impl Server {
     #[cfg(unix)]
     pub async fn unix(
         self,
-        listener: tokio::net::UnixListener,
+        listeners: impl Into<Listeners<tokio::net::UnixListener>>,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
         self.run(
-            || async { listener.accept().await.map(|(s, _)| (s, Peer::Unix)) },
+            listeners.into(),
             shutdown,
             |s: tokio::net::UnixStream| async { Ok(Ready::from(s)) },
             None::<fn(Upgraded<tokio::net::UnixStream>) -> std::future::Ready<io::Result<()>>>,
         )
         .await
     }
-    async fn run<
-        T: Setup + Send + 'static,
-        A: Future<Output = io::Result<(T, Peer)>>,
-        S,
-        H,
-        F,
-        U,
-        G,
-    >(
+    async fn run<L: Listen, S, H, F, U, G>(
         self,
-        listen: impl Fn() -> A,
+        listeners: Listeners<L>,
         shutdown: impl Future<Output = ()>,
         accept: H,
         upgrade: Option<U>,
     ) -> io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-        H: Fn(T) -> F + Send + Sync + 'static,
+        H: Fn(L::Stream) -> F + Send + Sync + 'static,
         F: Future<Output = io::Result<Ready<S>>> + Send,
         U: Fn(Upgraded<S>) -> G + Send + Sync + 'static,
         G: Future<Output = io::Result<()>> + Send,
     {
         use straumr_diagnostics::{Event as Diagnostic, ServerPhase, report};
+        let Listeners(listeners) = listeners;
+        if listeners.is_empty() || self.listener.checked_add(listeners.len() - 1).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid listener range",
+            ));
+        }
         let mut tasks = JoinSet::new();
         let slots = Arc::new(Semaphore::new(
             self.admission.max_connections.min(Semaphore::MAX_PERMITS),
@@ -554,16 +581,17 @@ impl Server {
         let mut id = 0u64;
         tokio::pin!(shutdown);
         let mut pending = AdmissionQueue::new(self.admission);
-        let mut retry = crate::clock::AcceptBackoff::default();
+        let mut retries = vec![AcceptBackoff::default(); listeners.len()];
+        let mut cursor = 0;
         let result = loop {
-            let now = (self.config.clock)();
-            for (_, _, id) in pending.expire(now) {
+            let now = (self.config.clocks.monotonic)();
+            for (_, _, _, id) in pending.expire(now) {
                 self.admission_stats.reject(id);
             }
             let wait = pending.next_deadline(now);
             evict.evict(pending.evict_wanted(slots.available_permits()));
-            let backoff = retry.remaining((self.config.clock)());
-            let (stream, peer, connection_id, permit) = tokio::select! {
+            let backoff = retries.iter().filter_map(|r| r.remaining(now)).min();
+            let (stream, peer, listener, id, permit) = tokio::select! {
                 biased;
                 _ = &mut shutdown => break Ok(()),
                 joined = tasks.join_next(), if !tasks.is_empty() => {
@@ -574,31 +602,32 @@ impl Server {
                 },
                 _ = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => continue,
                 _ = std::future::ready(()), if !pending.is_empty() && slots.available_permits() != 0 => {
-                    for (_, _, id) in pending.expire((self.config.clock)()) {
+                    for (_, _, _, id) in pending.expire((self.config.clocks.monotonic)()) {
                         self.admission_stats.reject(id);
                     }
-                    let Some((stream, peer, id)) = pending.admit(slots.available_permits()) else {
+                    let Some((stream, peer, listener, id)) = pending.admit(slots.available_permits()) else {
                         continue;
                     };
-                    (stream, peer, id, Arc::clone(&slots).try_acquire_owned().expect("sole admission loop"))
+                    (stream, peer, listener, id, Arc::clone(&slots).try_acquire_owned().expect("sole admission loop"))
                 }
                 _ = evict.changed.notified() => continue,
                 _ = tokio::time::sleep(backoff.unwrap_or_default()), if backoff.is_some() => continue,
-                next = listen(), if backoff.is_none() => match next {
+                (index, next) = next_accept(&listeners, &retries, &mut cursor, now) => match next {
                     Ok((stream, peer)) => {
-                        retry = crate::clock::AcceptBackoff::default();
+                        retries[index] = AcceptBackoff::default();
+                        let listener = self.listener + index;
                         id = id.wrapping_add(1);
                         if pending.is_empty() && let Ok(permit) = Arc::clone(&slots).try_acquire_owned() {
-                            (stream, peer, id, permit)
+                            (stream, peer, listener, id, permit)
                         } else {
-                            if pending.push((self.config.clock)(), (stream, peer, id)).is_err() {
+                            if pending.push((self.config.clocks.monotonic)(), (stream, peer, listener, id)).is_err() {
                                 self.admission_stats.reject(id);
                             }
                             continue;
                         }
                     }
                     Err(e) if crate::blocking::listener::retryable_accept(&e) => {
-                        if retry.fail((self.config.clock)(), self.admission.accept_retry) {
+                        if retries[index].fail((self.config.clocks.monotonic)(), self.admission.accept_retry) {
                             report!(Diagnostic::ServerAcceptRetry { kind: e.kind() });
                         }
                         continue;
@@ -606,16 +635,12 @@ impl Server {
                     Err(e) => break Err(e),
                 },
             };
-            let id = connection_id;
-            report!(Diagnostic::ServerAccepted {
-                id,
-                listener: self.listener
-            });
+            report!(Diagnostic::ServerAccepted { id, listener });
             let mut rx = stop.subscribe();
             let info = ContextInfo {
                 peer,
                 id,
-                listener: self.listener,
+                listener,
                 shutdown: Some(rx.clone()),
                 ..ContextInfo::default()
             };
@@ -625,7 +650,6 @@ impl Server {
             let evict = std::sync::Arc::<_>::clone(&evict);
             let hooks = std::sync::Arc::<_>::clone(&hooks);
             let threads = Threads::clone(&threads);
-            let listener = self.listener;
             let tcp = self.tcp;
             tasks.spawn(async move {
                 let idle = IdleRegistration::new(evict, id);
@@ -636,7 +660,7 @@ impl Server {
                     phase = ServerPhase::Handshake;
                     let ready = tokio::select! {
                         _ = stopped(&mut rx) => return Ok(()),
-                        r = timed(cfg.clock, Deadline::new((cfg.clock)(), handshake), (hooks.0)(stream)) => r?,
+                        r = timed(cfg.clocks.monotonic, Deadline::new((cfg.clocks.monotonic)(), handshake), (hooks.0)(stream)) => r?,
                     };
                     #[cfg(feature = "tls")]
                     let info = ContextInfo {
@@ -672,7 +696,7 @@ impl Server {
                 }
             });
         };
-        for (_, _, id) in pending.drain() {
+        for (_, _, _, id) in pending.drain() {
             self.admission_stats.reject(id);
         }
         stop.send_replace(true);
@@ -715,21 +739,6 @@ impl<S> From<S> for Ready<S> {
 }
 #[cfg(feature = "tls")]
 type Never = fn(Upgraded<crate::tls::AsyncStream>) -> std::future::Ready<io::Result<()>>;
-trait Setup {
-    fn setup(&self, tcp: crate::TcpOptions, write_timeout: Duration) -> io::Result<()>;
-}
-impl Setup for TcpStream {
-    fn setup(&self, tcp: crate::TcpOptions, write_timeout: Duration) -> io::Result<()> {
-        tcp.apply(&socket2::SockRef::from(self), write_timeout)
-    }
-}
-#[cfg(unix)]
-impl Setup for tokio::net::UnixStream {
-    fn setup(&self, _: crate::TcpOptions, _: Duration) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 /// A bounded SSE pipe. The producer can select on shutdown and send
 /// HEARTBEAT during quiet periods. Writes wait for downstream capacity.
 pub fn sse() -> (tokio::io::DuplexStream, super::Reply) {

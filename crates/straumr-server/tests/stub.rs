@@ -211,20 +211,16 @@ fn delays_head_and_each_chunk() {
 
 #[test]
 fn configured_head_errors_apply_before_fixture_matching() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use straumr_server::{HeadErrors, blocking::Config};
-    // Expire on the second read, after the incomplete head is buffered.
-    fn clock() -> Instant {
-        thread_local! { static READS: std::cell::Cell<u32> = const {std::cell::Cell::new(0)}; }
-        let tick = READS.get();
-        READS.set(tick + 1);
-        Instant::now() + Duration::from_secs(if tick >= 2 { 60 } else { 0 })
-    }
     for head_errors in [HeadErrors::Detailed, HeadErrors::Empty] {
-        let ask = |input: &[u8], clock: fn() -> Instant| {
+        let ask = |input: &[u8]| {
             let config = Config {
                 head_errors,
-                clock,
+                head_timeouts: straumr_server::HeadTimeouts {
+                    head: Duration::from_millis(100),
+                    idle: None,
+                },
                 ..Config::default()
             };
             let stub = Stub::start_with_config(vec![], config).unwrap();
@@ -235,13 +231,13 @@ fn configured_head_errors_apply_before_fixture_matching() {
             assert!(stub.calls().is_empty());
             out
         };
-        let malformed = ask(b"GET / HTTP/1.1\r\n\r\n", Instant::now);
+        let malformed = ask(b"GET / HTTP/1.1\r\n\r\n");
         assert!(malformed.starts_with("HTTP/1.1 400"));
         assert_eq!(
             malformed.ends_with("\r\n\r\n"),
             head_errors == HeadErrors::Empty
         );
-        let partial = ask(b"G", clock);
+        let partial = ask(b"G");
         match head_errors {
             HeadErrors::Detailed => assert!(partial.starts_with("HTTP/1.1 408")),
             HeadErrors::Empty => assert!(partial.is_empty()),
@@ -281,5 +277,101 @@ fn close_delimited_stream_and_invalid_head_use_only_the_selected_body() {
         assert!(!head.contains("transfer-encoding:"));
         assert_eq!(body, expected);
     }
+    assert!(stub.verified());
+}
+
+#[test]
+fn stub_uses_driver_expectation_policy_and_date() {
+    use straumr_server::{Clocks, blocking::Config};
+    for route in [false, true] {
+        let rules = if route {
+            vec![Rule::new(
+                1,
+                |r| r.head.view().has_unknown_expectation(),
+                |_| Response::new(204),
+            )]
+        } else {
+            Vec::new()
+        };
+        let stub = Stub::start_with_config(
+            rules,
+            Config {
+                clocks: Clocks {
+                    wall: || std::time::SystemTime::UNIX_EPOCH,
+                    ..Clocks::default()
+                },
+                route_unknown_expectations: route,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: test\r\nExpect: custom\r\n\r\n")
+            .unwrap();
+        let mut wire = String::new();
+        client.read_to_string(&mut wire).unwrap();
+        let status = if route { 204 } else { 417 };
+        assert!(wire.starts_with(&format!("HTTP/1.1 {status}")), "{wire}");
+        assert!(wire.contains("Thu, 01 Jan 1970 00:00:00 GMT"), "{wire}");
+        assert_eq!(stub.calls().len(), usize::from(route));
+    }
+}
+
+#[test]
+fn stub_keeps_alive_and_sends_continue_before_collection() {
+    use straumr_server::blocking::{Config, ConnectionPolicy};
+    let stub = Stub::start_with_config(
+        vec![Rule::new(2, |_| true, |_| Response::new(204))],
+        Config {
+            connection: ConnectionPolicy::KeepAlive,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
+    client
+        .write_all(
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nExpect: 100-continue\r\n\r\n",
+        )
+        .unwrap();
+    let interim = b"HTTP/1.1 100 Continue\r\n\r\n";
+    let mut head = [0; 25];
+    client.read_exact(&mut head).unwrap();
+    assert_eq!(&head, interim);
+    client
+        .write_all(b"abcGET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut wire = String::new();
+    client.read_to_string(&mut wire).unwrap();
+    assert_eq!(wire.matches("HTTP/1.1 204").count(), 2, "{wire}");
+    assert_eq!(stub.calls()[0].body, b"abc");
+    assert!(stub.verified());
+}
+
+#[test]
+fn connection_deadline_bounds_scripted_delay() {
+    use std::time::Duration;
+    use straumr_server::blocking::Config;
+    let stub = Stub::start_with_config(
+        vec![Rule::scripted(
+            1,
+            |_| true,
+            |_| Reply::new(Response::new(204)).head_delay(Duration::from_millis(300)),
+        )],
+        Config {
+            connection_timeout: Some(Duration::from_millis(100)),
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    let mut client = std::net::TcpStream::connect(stub.addr).unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+        .unwrap();
+    assert_eq!(client.read(&mut [0]).unwrap(), 0);
     assert!(stub.verified());
 }

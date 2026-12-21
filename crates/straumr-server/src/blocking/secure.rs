@@ -45,8 +45,8 @@ impl Stream for &Session {
     }
 }
 
-impl Driver<'_> {
-    pub(super) fn secure<H, F>(&self, slot: &Arc<Slot>, acceptor: &Acceptor, handler: &H)
+impl Driver {
+    pub(super) fn secure<H, F>(mut self, slot: &Arc<Slot>, acceptor: &Acceptor, handler: &H)
     where
         H: Fn(&RequestHead<'_>, &Context<'_>) -> Decision<F>,
         F: FnOnce(Collected, &Context<'_>) -> Reply,
@@ -64,32 +64,25 @@ impl Driver<'_> {
                 return;
             }
         };
-        let driver = Driver {
-            config: self.config,
-            // The head gets its full budget after the handshake. The total
-            // still counts from acceptance.
-            start: self.now(),
-            total: self.total,
-            clock_override: self.clock_override,
-            slot: self.slot.clone(),
-            discarded: Cell::new(false),
-            tls: Some(&session),
-        };
-        match driver.drive(&mut &session, handler) {
+        // The head gets its full budget after the handshake. The total
+        // still counts from acceptance.
+        self.start = self.now();
+        self.tls = Some(Box::new(session));
+        let mut session = self.tls.as_deref().expect("installed above");
+        match self.drive(&mut session, handler) {
             // Idle expiry and a stop return without closing. After an error
             // the missing alert is what tells the client about a truncation.
             Ok(()) => {
-                if let Ok(left) = driver.remaining() {
-                    let mut stream = &session;
+                if let Ok(left) = self.remaining() {
                     let budget = left.min(self.config.write_timeout);
                     drop(
-                        stream
+                        session
                             .write_timeout(budget)
-                            .and_then(|()| stream.finish_writing()),
+                            .and_then(|()| session.finish_writing()),
                     );
                 }
             }
-            Err(error) => driver.failure(slot.current(), error),
+            Err(error) => self.failure(slot.current(), error),
         }
     }
 
@@ -103,7 +96,7 @@ impl Driver<'_> {
             slot.tcp().ok_or(io::ErrorKind::Unsupported)?,
             Some(std::sync::Arc::<_>::clone(slot)),
             Deadline::new(self.now(), budget),
-            self.config.clock,
+            self.config.clocks.monotonic,
         )
     }
 }

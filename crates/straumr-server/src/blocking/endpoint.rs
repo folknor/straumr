@@ -5,10 +5,33 @@ use crate::Peer;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::{net::TcpListener, sync::Arc};
 
+/// The listener policy follows each accepted transport into the registry.
+#[derive(Clone)]
+pub(crate) enum Security {
+    Plain,
+    #[cfg(feature = "tls")]
+    Tls(crate::tls::Acceptor),
+}
+
+impl Security {
+    fn wake(&self, force: bool) -> Option<Shutdown> {
+        if force {
+            return Some(Shutdown::Both);
+        }
+        match self {
+            Self::Plain => Some(Shutdown::Both),
+            // A TLS reader must still be able to send close_notify. On Winsock
+            // shutdown cannot wake a read, so rely on the timed head slices.
+            #[cfg(feature = "tls")]
+            Self::Tls(_) => (!cfg!(windows)).then_some(Shutdown::Read),
+        }
+    }
+}
+
 /// A connected socket. Clones share one descriptor.
 #[derive(Clone)]
 pub(crate) enum Endpoint {
-    Tcp(Arc<TcpStream>),
+    Tcp(Arc<TcpStream>, Security),
     #[cfg(unix)]
     Unix(Arc<UnixStream>),
 }
@@ -16,7 +39,7 @@ pub(crate) enum Endpoint {
 macro_rules! each {
     ($endpoint:expr, $socket:ident => $result:expr) => {
         match $endpoint {
-            Endpoint::Tcp(socket) => {
+            Endpoint::Tcp(socket, _) => {
                 let mut $socket: &TcpStream = socket;
                 let _ = &mut $socket;
                 $result
@@ -32,6 +55,19 @@ macro_rules! each {
 }
 
 impl Endpoint {
+    pub fn security(&self) -> &Security {
+        match self {
+            Self::Tcp(_, security) => security,
+            #[cfg(unix)]
+            Self::Unix(_) => &Security::Plain,
+        }
+    }
+    pub fn wake(&self, force: bool) {
+        if let Some(how) = self.security().wake(force) {
+            drop(self.shutdown(how));
+        }
+    }
+
     pub fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         each!(self, s => s.set_nonblocking(on))
     }
@@ -43,7 +79,7 @@ impl Endpoint {
     pub(crate) fn fd(&self) -> rustix::fd::BorrowedFd<'_> {
         use std::os::fd::AsFd as _;
         match self {
-            Self::Tcp(socket) => socket.as_fd(),
+            Self::Tcp(socket, _) => socket.as_fd(),
             Self::Unix(socket) => socket.as_fd(),
         }
     }
@@ -55,7 +91,7 @@ impl Endpoint {
     pub(crate) fn poll_fd(&self) -> rustix::event::PollFd<'_> {
         let flags = rustix::event::PollFlags::IN;
         match self {
-            Self::Tcp(socket) => rustix::event::PollFd::new(&**socket, flags),
+            Self::Tcp(socket, _) => rustix::event::PollFd::new(&**socket, flags),
             #[cfg(unix)]
             Self::Unix(socket) => rustix::event::PollFd::new(&**socket, flags),
         }
@@ -69,7 +105,7 @@ impl Endpoint {
             let received = recv_now(self.fd(), buf);
             #[cfg(windows)]
             let received = match self {
-                Self::Tcp(socket) => recv_now(socket, buf),
+                Self::Tcp(socket, _) => recv_now(socket, buf),
             };
             #[cfg(not(any(unix, windows)))]
             let received = (&mut &*self).read(buf);
@@ -89,7 +125,7 @@ impl Endpoint {
     pub(super) fn setup(&self, tcp: crate::TcpOptions, write_timeout: Duration) -> io::Result<()> {
         self.set_nonblocking(false)?;
         match self {
-            Self::Tcp(socket) => tcp.apply(&socket2::SockRef::from(&**socket), write_timeout),
+            Self::Tcp(socket, _) => tcp.apply(&socket2::SockRef::from(&**socket), write_timeout),
             #[cfg(unix)]
             Self::Unix(_) => Ok(()),
         }
@@ -124,7 +160,7 @@ impl Stream for &Endpoint {
 }
 
 pub(crate) enum Source {
-    Tcp(TcpListener),
+    Tcp(TcpListener, Security),
     #[cfg(unix)]
     #[cfg_attr(not(feature = "web"), allow(dead_code))]
     Unix(UnixListener),
@@ -135,7 +171,7 @@ impl Source {
     pub(super) fn poll_fd(&self) -> rustix::event::PollFd<'_> {
         use rustix::event::{PollFd, PollFlags};
         match self {
-            Self::Tcp(listener) => PollFd::new(listener, PollFlags::IN),
+            Self::Tcp(listener, _) => PollFd::new(listener, PollFlags::IN),
             #[cfg(unix)]
             Self::Unix(listener) => PollFd::new(listener, PollFlags::IN),
         }
@@ -143,16 +179,19 @@ impl Source {
 
     pub(super) fn prepare(&self) -> io::Result<()> {
         match self {
-            Self::Tcp(listener) => listener.set_nonblocking(true),
+            Self::Tcp(listener, _) => listener.set_nonblocking(true),
             #[cfg(unix)]
             Self::Unix(listener) => listener.set_nonblocking(true),
         }
     }
     pub(super) fn accept(&self) -> io::Result<(Endpoint, Peer)> {
         match self {
-            Self::Tcp(listener) => listener
-                .accept()
-                .map(|(s, peer)| (Endpoint::Tcp(Arc::new(s)), Peer::Tcp(peer))),
+            Self::Tcp(listener, security) => listener.accept().map(|(s, peer)| {
+                (
+                    Endpoint::Tcp(Arc::new(s), security.clone()),
+                    Peer::Tcp(peer),
+                )
+            }),
             #[cfg(unix)]
             Self::Unix(listener) => listener
                 .accept()
@@ -182,4 +221,26 @@ pub(crate) fn recv_now(mut socket: &TcpStream, buf: &mut [u8]) -> io::Result<usi
         return Err(io::ErrorKind::WouldBlock.into());
     }
     socket.read(buf)
+}
+
+/// A pair of pollable wake sockets for Winsock. Only the private writer can
+/// enqueue bytes, and the stream retains them until the poller drains them.
+#[cfg(windows)]
+pub(crate) fn wake_pair() -> io::Result<(std::net::TcpStream, std::net::TcpStream)> {
+    use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .or_else(|_| TcpListener::bind((Ipv6Addr::LOCALHOST, 0)))?;
+    let writer = TcpStream::connect(listener.local_addr()?)?;
+    let (reader, peer) = listener.accept()?;
+    if peer != writer.local_addr()? {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "unexpected peer on TCP wake socket",
+        ));
+    }
+    writer.set_nodelay(true)?;
+    reader.set_nonblocking(true)?;
+    writer.set_nonblocking(true)?;
+    Ok((reader, writer))
 }

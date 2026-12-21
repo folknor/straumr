@@ -27,13 +27,14 @@
 //! [Reply::disconnect] to close the socket before the final response, and add
 //! [Reply::reset] to end the connection with a TCP reset instead of a FIN.
 use crate::{
-    BodyPlan, HttpError, OwnedRequestHead, Response, ServerConn, ServerEvent,
-    blocking::{Config, Deadline},
+    BodyPlan, HttpError, OwnedRequestHead, Response, ServerConn,
+    blocking::{BodyError, Config, Context, Decision, Driver, Final, Server, ShutdownHandle},
 };
 use std::{
-    io::{self, Read, Write},
-    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
-    sync::{Arc, Mutex, mpsc},
+    io,
+    net::{SocketAddr, TcpStream},
+    ops::ControlFlow,
+    sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
@@ -148,31 +149,25 @@ impl Reply {
         self
     }
 
-    fn send(self, stream: &mut TcpStream, conn: &mut ServerConn, config: Config) -> io::Result<()> {
-        let reset = self.reset;
-        let result = self.reply(stream, conn, reset, config);
-        if reset {
-            // The close that follows sends the reset.
-            rustix::net::sockopt::set_socket_linger(&*stream, Some(Duration::ZERO))?;
-        }
-        result
-    }
-
     fn reply(
         self,
-        stream: &mut TcpStream,
+        driver: &Driver,
+        stream: &mut &TcpStream,
         conn: &mut ServerConn,
-        reset: bool,
-        config: Config,
-    ) -> io::Result<()> {
-        thread::sleep(self.head_delay);
-        let Some(response) = self.response else {
-            if reset {
-                return Ok(());
+    ) -> io::Result<ControlFlow<()>> {
+        let deadline = driver.write_deadline();
+        let pause = |delay: Duration| -> io::Result<()> {
+            if !delay.is_zero() {
+                thread::sleep(delay.min(driver.left(deadline)?));
+                driver.left(deadline)?;
             }
-            return stream.shutdown(Shutdown::Write);
+            Ok(())
         };
-        let date = crate::clock::date((config.wall_time)());
+        pause(self.head_delay)?;
+        let Some(response) = self.response else {
+            return Ok(ControlFlow::Break(()));
+        };
+        let date = driver.date();
         let mut out = Vec::new();
         let (plan, response) =
             crate::exchange::head_out(conn, Ok(response), &date, &mut out, |error| {
@@ -180,31 +175,31 @@ impl Reply {
                     kind: error.kind(),
                 });
             })?;
-        stream.write_all(&out)?;
+        driver.output(stream, deadline, &[&out])?;
         // The plan alone says whether a body follows (none for HEAD).
         let chunks = match plan {
             BodyPlan::Raw => vec![response.body_bytes().unwrap_or_default()],
             BodyPlan::Stream(_) => self.chunks.iter().map(Vec::as_slice).collect(),
-            BodyPlan::None => return Ok(()),
+            BodyPlan::None => return Ok(ControlFlow::Continue(())),
         };
         let mut remaining = self.cut_off;
         for chunk in chunks {
             let data = &chunk[..chunk.len().min(remaining.unwrap_or(usize::MAX))];
             if !data.is_empty() {
-                thread::sleep(self.chunk_delay);
+                pause(self.chunk_delay)?;
                 if let BodyPlan::Stream(token) = plan {
                     out.clear();
                     conn.send_body(token, data, &mut out)
                         .map_err(io::Error::other)?;
-                    stream.write_all(&out)?;
+                    driver.output(stream, deadline, &[&out])?;
                 } else {
-                    stream.write_all(data)?;
+                    driver.output(stream, deadline, &[data])?;
                 }
             }
             if let Some(left) = &mut remaining {
                 *left -= data.len();
                 if *left == 0 {
-                    return Ok(());
+                    return Ok(ControlFlow::Break(()));
                 }
             }
         }
@@ -213,9 +208,37 @@ impl Reply {
         {
             out.clear();
             conn.end_body(token, &mut out).map_err(io::Error::other)?;
-            stream.write_all(&out)?;
+            driver.output(stream, deadline, &[&out])?;
         }
-        Ok(())
+        Ok(if remaining == Some(0) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        })
+    }
+}
+
+impl From<Response> for Reply {
+    fn from(response: Response) -> Self {
+        Self::new(response)
+    }
+}
+
+impl Final<&TcpStream> for Reply {
+    fn send(
+        self,
+        driver: &Driver,
+        stream: &mut &TcpStream,
+        conn: &mut ServerConn,
+    ) -> io::Result<ControlFlow<()>> {
+        let reset = self.reset;
+        let result = self.reply(driver, stream, conn);
+        if reset {
+            // A normal half-close would turn the intended reset into a FIN.
+            rustix::net::sockopt::set_socket_linger(*stream, Some(Duration::ZERO))?;
+            return result.map(|_| ControlFlow::Break(()));
+        }
+        result
     }
 }
 
@@ -249,7 +272,7 @@ struct CallLog {
 
 pub struct Stub {
     pub addr: SocketAddr,
-    stop: mpsc::Sender<()>,
+    stop: ShutdownHandle,
     worker: Option<thread::JoinHandle<io::Result<()>>>,
     calls: Arc<CallLog>,
     counts: Arc<Mutex<Counts>>,
@@ -259,7 +282,9 @@ impl Stub {
         Self::start_with_config(rules, Config::default())
     }
 
-    /// Starts a stub with caller-supplied clocks and request limits.
+    /// Use the blocking server's admission, clocks, deadlines and request policy.
+    /// Scripted delays count against the final write and connection budgets.
+    /// Disconnect, reset and cut-off faults bypass the normal lingering close.
     pub fn start_with_config(rules: Vec<Rule>, config: Config) -> io::Result<Self> {
         Self::start_with_retention(rules, config, DEFAULT_RETAINED_CALLS)
     }
@@ -271,10 +296,10 @@ impl Stub {
         config: Config,
         limit: usize,
     ) -> io::Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        listener.set_nonblocking(true)?;
-        let addr = listener.local_addr()?;
-        let (stop, stopped) = mpsc::channel();
+        let server = Server::bind("127.0.0.1:0", config)?;
+        let addr = server.local_addr()?;
+        let stop = server.shutdown_handle();
+        let (listener, config) = server.into_listener();
         let calls = Arc::new(CallLog {
             limit,
             calls: Mutex::new(Vec::new()),
@@ -289,58 +314,26 @@ impl Stub {
         }));
         let tracker = std::sync::Arc::<_>::clone(&counts);
         let worker = crate::spawn_named("straumr-stub", move || {
-            thread::scope(|scope| {
-                let mut workers = Vec::<thread::ScopedJoinHandle<'_, ()>>::new();
-                while matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-                    let mut i = 0;
-                    while i < workers.len() {
-                        if workers[i].is_finished() {
-                            drop(workers.swap_remove(i).join());
-                        } else {
-                            i += 1;
-                        }
+            listener
+                .serve(move |slot, origin| {
+                    let driver = Driver::new(config, origin.start, Some(slot));
+                    let socket = slot.tcp().expect("loopback TCP listener");
+                    let result = driver.drive(&mut &*socket, &|head, _| {
+                        let head = head.to_owned();
+                        let mut pending = Incomplete::start(&tracker);
+                        let rules = &rules;
+                        let log = &log;
+                        Decision::ReadBody(move |body, _: &Context<'_>| {
+                            Ok(pending.complete(head, body, rules, log))
+                        })
+                    });
+                    if let Err(error) = result {
+                        straumr_diagnostics::report!(
+                            straumr_diagnostics::Event::ServerStubFailed { kind: error.kind() }
+                        );
                     }
-                    if workers.len() < config.admission.max_connections {
-                        match listener.accept() {
-                            Ok((stream, _)) => {
-                                let (rules, log, tracker) = (&rules, &log, &tracker);
-                                workers.push(
-                                    thread::Builder::new()
-                                        .name("straumr-fixture".into())
-                                        .spawn_scoped(scope, move || {
-                                            if let Err(error) =
-                                                serve_call(stream, config, rules, log, tracker)
-                                            {
-                                                straumr_diagnostics::report!(
-                                                    straumr_diagnostics::Event::ServerStubFailed {
-                                                        kind: error.kind()
-                                                    }
-                                                );
-                                            }
-                                        })?,
-                                );
-                                continue;
-                            }
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    if !matches!(
-                        stopped.recv_timeout(
-                            Duration::from_millis(config.admission.accept_poll_interval.get(),)
-                                .min(crate::clock::MAX_OS_TIMEOUT)
-                        ),
-                        Err(mpsc::RecvTimeoutError::Timeout)
-                    ) {
-                        break;
-                    }
-                }
-                for worker in workers {
-                    drop(worker.join());
-                }
-                Ok(())
-            })
+                })
+                .map(drop)
         })?;
         Ok(Self {
             addr,
@@ -364,8 +357,10 @@ impl Stub {
 }
 impl Drop for Stub {
     fn drop(&mut self) {
-        let _shutdown = self.stop.send(());
+        self.stop.shutdown();
         let worker = self.worker.take().unwrap().join();
+        // Even a fixture that outlasted drain must finish before verification.
+        self.stop.wait(Duration::MAX);
         if !thread::panicking() {
             match worker {
                 Ok(Ok(())) => {}
@@ -395,32 +390,6 @@ impl Drop for Stub {
     }
 }
 
-fn serve_call(
-    mut stream: TcpStream,
-    config: Config,
-    rules: &[Rule],
-    log: &CallLog,
-    counts: &Mutex<Counts>,
-) -> io::Result<()> {
-    stream.set_nonblocking(false)?;
-    config
-        .tcp
-        .apply(&socket2::SockRef::from(&stream), config.write_timeout)?;
-    stream.set_write_timeout(Some(config.write_timeout))?;
-    let mut conn = ServerConn::with_limits(config.limits);
-    conn.set_keep_alive(false);
-    let mut pending = Incomplete {
-        counts,
-        active: false,
-        cause: io::ErrorKind::UnexpectedEof,
-    };
-    let result = collect_call(&mut stream, &mut conn, config, rules, log, &mut pending);
-    if let Err(error) = &result {
-        pending.cause = error.kind();
-    }
-    result
-}
-
 struct Incomplete<'a> {
     counts: &'a Mutex<Counts>,
     active: bool,
@@ -445,147 +414,77 @@ impl Drop for Incomplete<'_> {
     }
 }
 
-fn collect_call(
-    stream: &mut TcpStream,
-    conn: &mut ServerConn,
-    config: Config,
-    rules: &[Rule],
-    log: &CallLog,
-    pending: &mut Incomplete<'_>,
-) -> io::Result<()> {
-    let counts = pending.counts;
-    let mut head = None;
-    let mut budget = config.collection_limit.collection();
-    let mut body = Vec::new();
-    let mut deadline = Deadline::new((config.clock)(), config.head_timeouts.head);
-    loop {
-        match conn.poll() {
-            Ok(ServerEvent::Request(request)) => {
-                if request.has_unknown_expectation() {
-                    conn.respond(&Response::new(417), &mut body)
-                        .map_err(io::Error::other)?;
-                    return stream.write_all(&body);
-                }
-                counts
-                    .lock()
-                    .map_err(|_| io::Error::other("stub counts lock poisoned"))?
-                    .incomplete += 1;
-                pending.active = true;
-                let expects_continue = request.expects_continue();
-                head = Some(request.to_owned());
-                if budget.admit(request.framing(), None).is_err() {
-                    break;
-                }
-                deadline = Deadline::new((config.clock)(), config.body_timeout);
-                if expects_continue {
-                    let mut out = Vec::new();
-                    conn.send_continue(&mut out).map_err(io::Error::other)?;
-                    stream.write_all(&out)?;
-                }
-            }
-            Ok(ServerEvent::Body(chunk)) => {
-                if budget.take(chunk.len()).is_err() {
-                    break;
-                }
-                body.extend_from_slice(chunk);
-            }
-            Ok(ServerEvent::RequestEnd) => {
-                let call = Call {
-                    head: head.ok_or_else(|| io::Error::other("request ended before its head"))?,
-                    body,
-                };
-                {
-                    let mut calls = log
-                        .calls
-                        .lock()
-                        .map_err(|_| io::Error::other("stub log lock poisoned"))?;
-                    if calls.len() < log.limit {
-                        calls.push(call.clone());
-                    }
-                }
-                let chosen = rules.iter().enumerate().find(|(i, rule)| {
-                    if counts.lock().unwrap().remaining[*i] == 0 || !(rule.matches)(&call) {
-                        return false;
-                    }
-                    let mut counts = counts.lock().unwrap();
-                    let left = &mut counts.remaining[*i];
-                    if *left == 0 {
-                        return false;
-                    }
-                    *left -= 1;
-                    true
-                });
-                let reply = chosen.map_or_else(
-                    || Reply::new(Response::new(404)),
-                    |(_, rule)| (rule.reply)(&call),
-                );
-                {
-                    let mut counts = counts
-                        .lock()
-                        .map_err(|_| io::Error::other("HTTP stub expectation lock poisoned"))?;
-                    counts.incomplete -= 1;
-                    pending.active = false;
-                    if chosen.is_none() {
-                        counts.unmatched += 1;
-                        counts
-                            .first_unmatched_method
-                            .get_or_insert(call.head.view().method());
-                    }
-                }
-                if chosen.is_none() {
-                    straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStubUnmatched);
-                }
-                return reply.send(stream, conn, config);
-            }
-            Ok(ServerEvent::NeedInput) => {
-                let result = crate::clock::socket_attempt(
-                    || deadline.left((config.clock)()),
-                    |timeout| {
-                        stream.set_read_timeout(Some(timeout))?;
-                        Ok(stream.read(conn.read_buf()))
-                    },
-                );
-                match result {
-                    Ok(0) => conn.feed_eof(),
-                    Ok(n) => conn.commit(n),
-                    Err(e) if head.is_none() && e.kind() == io::ErrorKind::TimedOut => {
-                        return head_failure(
-                            stream,
-                            conn,
-                            config,
-                            crate::exchange::HeadFailure::Timeout,
-                        );
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            Ok(_) => return Ok(()),
-            Err(error) if head.is_none() => {
-                return head_failure(
-                    stream,
-                    conn,
-                    config,
-                    crate::exchange::HeadFailure::Parse(error),
-                );
-            }
-            Err(error) => {
-                pending.cause = io::ErrorKind::InvalidData;
-                return Reply::new(Response::from_error(&error)).send(stream, conn, config);
-            }
+impl<'a> Incomplete<'a> {
+    fn start(counts: &'a Mutex<Counts>) -> Self {
+        counts.lock().unwrap().incomplete += 1;
+        Self {
+            counts,
+            active: true,
+            cause: io::ErrorKind::UnexpectedEof,
         }
     }
-    pending.cause = io::ErrorKind::InvalidData;
-    Reply::new(Response::from_error(&HttpError::BodyTooLarge)).send(stream, conn, config)
-}
 
-fn head_failure(
-    stream: &mut TcpStream,
-    conn: &mut ServerConn,
-    config: Config,
-    failure: crate::exchange::HeadFailure,
-) -> io::Result<()> {
-    if let Some(response) = config.head_errors.response(conn, failure) {
-        Reply::new(response).send(stream, conn, config)?;
+    fn complete(
+        &mut self,
+        head: OwnedRequestHead,
+        body: Result<Vec<u8>, BodyError>,
+        rules: &[Rule],
+        log: &CallLog,
+    ) -> Reply {
+        let counts = self.counts;
+        let body = match body {
+            Ok(body) => body,
+            Err(error) => {
+                self.cause = match &error {
+                    BodyError::Timeout => io::ErrorKind::TimedOut,
+                    BodyError::Io(e) => e.kind(),
+                    _ => io::ErrorKind::InvalidData,
+                };
+                return Reply::new(match error {
+                    BodyError::Timeout => Response::new(408),
+                    BodyError::TooLarge => Response::from_error(&HttpError::BodyTooLarge),
+                    BodyError::Malformed(error) => Response::from_error(&error),
+                    BodyError::Io(_) => Response::new(400),
+                });
+            }
+        };
+        let call = Call { head, body };
+        {
+            let mut calls = log.calls.lock().unwrap();
+            if calls.len() < log.limit {
+                calls.push(call.clone());
+            }
+        }
+        let chosen = rules.iter().enumerate().find(|(i, rule)| {
+            if counts.lock().unwrap().remaining[*i] == 0 || !(rule.matches)(&call) {
+                return false;
+            }
+            let mut counts = counts.lock().unwrap();
+            let left = &mut counts.remaining[*i];
+            if *left == 0 {
+                return false;
+            }
+            *left -= 1;
+            true
+        });
+        let reply = chosen.map_or_else(
+            || Reply::new(Response::new(404)),
+            |(_, rule)| (rule.reply)(&call),
+        );
+        {
+            let mut counts = counts.lock().unwrap();
+            counts.incomplete -= 1;
+            self.active = false;
+            if chosen.is_none() {
+                counts.unmatched += 1;
+                counts
+                    .first_unmatched_method
+                    .get_or_insert(call.head.view().method());
+            }
+        }
+        if chosen.is_none() {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::ServerStubUnmatched);
+        }
+        reply
     }
-    Ok(())
 }
