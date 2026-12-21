@@ -214,6 +214,8 @@ pub enum Rejection {
     HeadersTooLarge,
     /// Over `SETTINGS_MAX_CONCURRENT_STREAMS`: reset with `REFUSED_STREAM`.
     TooManyStreams,
+    /// Over the client stream's informational response cap: reset with `CANCEL`.
+    TooManyInterim,
 }
 
 impl core::fmt::Display for Rejection {

@@ -979,6 +979,42 @@ fn sensitive_fields_do_not_enter_the_dynamic_table() {
 }
 
 #[test]
+fn informational_cap_is_per_stream() {
+    let mut c = ClientConn::new(Config::new().max_interim(1));
+    let mut wire = vec![];
+    frame::settings_frame(&[], 16_384, &mut wire).unwrap();
+    c.feed(&wire);
+    assert!(drain_client(&mut c).is_empty());
+    let first = c.send_request(&get("/"), true).unwrap().value();
+    let second = c.send_request(&get("/"), true).unwrap().value();
+    let mut enc = Encoder::new(4096);
+    for stream in [first, second] {
+        assert_eq!(
+            headers(&mut c, &mut enc, stream, &[(b":status", b"103")], false),
+            [C::Informational {
+                stream,
+                status: 103
+            }]
+        );
+    }
+    assert_eq!(
+        headers(&mut c, &mut enc, first, &[(b":status", b"100")], false),
+        [C::Rejected {
+            stream: first,
+            reason: Rejection::TooManyInterim
+        }]
+    );
+    assert_eq!(
+        headers(&mut c, &mut enc, second, &[(b":status", b"204")], true),
+        [C::Response {
+            stream: second,
+            status: 204,
+            end: true
+        }]
+    );
+}
+
+#[test]
 fn informational_heads_forbid_content_length() {
     let mut c = client_with_stream("GET");
     let events = headers(

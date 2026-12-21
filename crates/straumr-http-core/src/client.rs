@@ -1161,10 +1161,10 @@ impl ClientConn {
                 // Interim response (100 Continue, 103 Early Hints): budgeted
                 // by count and by bytes, so a server cannot keep the client
                 // parsing forever without a final answer.
-                self.interim_count = self.interim_count.saturating_add(1);
-                if self.interim_count > self.limits.max_interim() {
+                if self.interim_count == self.limits.max_interim() {
                     return Err(self.fail(HttpError::TooManyInterim));
                 }
+                self.interim_count += 1;
                 self.interim_bytes = self.interim_bytes.saturating_add(len);
                 if self.interim_bytes > self.limits.max_interim_bytes() {
                     return Err(self.fail(HttpError::HeadersTooLarge));

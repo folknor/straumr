@@ -105,6 +105,7 @@ pub struct Config {
     max_frame_size: u32,
     header_table_size: u32,
     max_header_list_size: u32,
+    max_interim: u16,
     max_header_block: u32,
     max_continuations: u32,
     encoder_table_size: u32,
@@ -136,6 +137,7 @@ impl Config {
             max_frame_size: frame::DEFAULT_MAX_FRAME_SIZE,
             header_table_size: 4096,
             max_header_list_size: 16 * 1024,
+            max_interim: crate::h1::Limits::new().max_interim(),
             max_header_block: 64 * 1024,
             max_continuations: 32,
             encoder_table_size: 4096,
@@ -228,6 +230,13 @@ impl Config {
     #[must_use]
     pub const fn max_header_list_size(mut self, n: u32) -> Self {
         self.max_header_list_size = n;
+        self
+    }
+
+    /// Maximum informational response heads accepted per client stream.
+    #[must_use]
+    pub const fn max_interim(mut self, count: u16) -> Self {
+        self.max_interim = count;
         self
     }
 
@@ -514,6 +523,8 @@ struct Stream {
     send_window: i64,
     wants_write: bool,
     priority: PriorityParams,
+    /// Client: informational response heads accepted on this stream.
+    interim: u16,
     /// Client: the final status received; `None` until the response head.
     response_status: Option<u16>,
     /// An extended `CONNECT`'s `:protocol` (RFC 8441).
@@ -1668,6 +1679,7 @@ impl<R: Role> Connection<R> {
             send_window: i64::from(self.peer.initial_window_size),
             wants_write: false,
             priority: PriorityParams::default(),
+            interim: 0,
             response_status: None,
             protocol: None,
         };
@@ -1726,7 +1738,7 @@ impl<R: Role> Connection<R> {
     /// head (informational or final) or trailers.
     fn response_block(&mut self, stream: StreamId, end_stream: bool) -> Result<Step, Fail> {
         let id = stream.value();
-        let Some(s) = self.streams.get(&id) else {
+        let Some(s) = self.streams.get_mut(&id) else {
             if self.recent_resets.contains(&id) {
                 self.charge_control()?;
                 return Ok(Step::Nothing);
@@ -1776,6 +1788,15 @@ impl<R: Role> Connection<R> {
             if end_stream || status == 101 || content_length.is_some() {
                 return reject(self, Rejection::Malformed(Malformed::Status));
             }
+            if s.interim == self.config.max_interim {
+                self.events.push_back(Queued::Rejected {
+                    stream,
+                    reason: Rejection::TooManyInterim,
+                });
+                self.reset(stream, ErrorCode::CANCEL);
+                return Ok(Step::Nothing);
+            }
+            s.interim += 1;
             return Ok(Step::Informational { stream, status });
         }
         let is_head = s.is_head;
@@ -2424,6 +2445,7 @@ impl Connection<Client> {
             send_window: i64::from(self.peer.initial_window_size),
             wants_write: false,
             priority: PriorityParams::default(),
+            interim: 0,
             response_status: None,
             protocol: None,
         };

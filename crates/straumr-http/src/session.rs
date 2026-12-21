@@ -206,7 +206,7 @@ struct Exchange {
     waiting: Option<Instant>,
     head_end: Instant,
     idle_end: Instant,
-    interim: u16,
+    saw_informational: bool,
     answered: bool,
     stopped: bool,
 }
@@ -506,7 +506,7 @@ impl Session {
                 waiting,
                 head_end,
                 idle_end: after(now, self.cfg.idle_timeout),
-                interim: 0,
+                saw_informational: false,
                 answered: false,
                 stopped: false,
             },
@@ -578,11 +578,12 @@ impl Session {
                     };
                     x.idle_end = after(now, self.cfg.idle_timeout);
                     match c.poll().map_err(|e| {
-                        if matches!(e, h1::HttpError::UnexpectedEof) {
-                            Error::with_source(crate::ErrorKind::Truncated, e)
-                        } else {
-                            Error::with_source(crate::ErrorKind::Protocol, e)
-                        }
+                        let kind = match e {
+                            h1::HttpError::UnexpectedEof => crate::ErrorKind::Truncated,
+                            h1::HttpError::TooManyInterim => crate::ErrorKind::Limit,
+                            _ => crate::ErrorKind::Protocol,
+                        };
+                        Error::with_source(kind, e)
                     })? {
                         h1::ClientEvent::NeedInput => break,
                         h1::ClientEvent::Continue => x.waiting = None,
@@ -665,10 +666,7 @@ impl Session {
                             }
                         }
                         Event::Informational { status, .. } => {
-                            x.interim += 1;
-                            if x.interim > u16::from(self.cfg.limits.h2_interim) {
-                                failure = Some((key, Error::Limit));
-                            }
+                            x.saw_informational = true;
                             if status == 100 {
                                 x.waiting = None;
                             }
@@ -683,15 +681,18 @@ impl Session {
                         }
                         Event::Trailers { .. } => done = Some(key),
                         Event::Rejected { reason, .. } => {
-                            failure =
-                                Some((key, Error::with_source(crate::ErrorKind::Protocol, reason)));
+                            let kind = match reason {
+                                conn::Rejection::TooManyInterim => crate::ErrorKind::Limit,
+                                _ => crate::ErrorKind::Protocol,
+                            };
+                            failure = Some((key, Error::with_source(kind, reason)));
                         }
                         Event::Reset { code, remote, .. } => {
                             failure = Some((
                                 key,
                                 if remote
                                     && !x.answered
-                                    && x.interim == 0
+                                    && !x.saw_informational
                                     && code == ErrorCode::REFUSED_STREAM
                                 {
                                     Error::Refused
@@ -901,7 +902,7 @@ pub(super) fn spawn(
                     .map_err(|_| Error::Invalid)?
                     .try_with_max_headers(cfg.limits.h1_response_fields)
                     .map_err(|_| Error::Invalid)?
-                    .with_max_interim(cfg.limits.h1_interim),
+                    .with_max_interim(cfg.limits.interim),
             )),
             Vec::new(),
             0,
@@ -911,6 +912,7 @@ pub(super) fn spawn(
                 .stream_window(65535)
                 .connection_window(1 << 23)
                 .adaptive_window(true)
+                .max_interim(cfg.limits.interim)
                 .max_header_list_size(cfg.limits.h2_response_header_list_size),
         ))),
     };
