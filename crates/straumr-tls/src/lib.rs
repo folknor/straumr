@@ -29,7 +29,7 @@ pub mod tls;
 pub const ALPN_HTTP_11: &[u8] = b"http/1.1";
 pub mod x509;
 mod zeroize;
-pub use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+pub use zeroize::{SharedSecret, Zeroize, ZeroizeOnDrop, Zeroizing};
 
 mod stream;
 pub use stream::TlsStream;
@@ -88,15 +88,19 @@ pub(crate) mod test_util {
     /// A fixed 2048-bit RSA test key (32 limbs), parsed from an embedded
     /// PKCS#1 PEM fixture. Avoids per-test key generation while keeping tests
     /// at a realistic key size.
-    pub(crate) fn rsa_test_key_a() -> crate::rsa::RsaPrivateKey<32> {
-        crate::rsa::RsaPrivateKey::from_pkcs1_pem(include_str!("../testdata/rsa2048_test_a.pem"))
-            .expect("parse RSA-2048 test key A")
+    pub(crate) fn rsa_test_key_a() -> crate::rsa::BoxedRsaPrivateKey {
+        crate::rsa::BoxedRsaPrivateKey::from_pkcs1_pem(include_str!(
+            "../testdata/rsa2048_test_a.pem"
+        ))
+        .expect("parse RSA-2048 test key A")
     }
 
     /// A second, distinct 2048-bit RSA test key.
-    pub(crate) fn rsa_test_key_b() -> crate::rsa::RsaPrivateKey<32> {
-        crate::rsa::RsaPrivateKey::from_pkcs1_pem(include_str!("../testdata/rsa2048_test_b.pem"))
-            .expect("parse RSA-2048 test key B")
+    pub(crate) fn rsa_test_key_b() -> crate::rsa::BoxedRsaPrivateKey {
+        crate::rsa::BoxedRsaPrivateKey::from_pkcs1_pem(include_str!(
+            "../testdata/rsa2048_test_b.pem"
+        ))
+        .expect("parse RSA-2048 test key B")
     }
 }
 

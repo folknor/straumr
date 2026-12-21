@@ -228,13 +228,8 @@ impl RootCertStore {
         if self.distrusted.is_empty() {
             return false;
         }
-        match Certificate::from_der(cert_der.to_vec()) {
-            Ok(cert) => match cert.spki_der() {
-                Ok(spki) => self.check_distrust(cert_der, spki).is_err(),
-                Err(_) => true,
-            },
-            Err(_) => false,
-        }
+        Certificate::decode_checked(cert_der)
+            .is_ok_and(|cert| self.check_distrust(cert_der, cert.fields.spki).is_err())
     }
 
     /// Refuses `cert` when its fingerprint or its public key is distrusted.
@@ -311,6 +306,18 @@ impl RootCertStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_certificate_never_matches_distrust() {
+        let mut store = RootCertStore::new();
+        for _ in 0..2 {
+            for der in [&[0x30, 0][..], &[0x30, 1]] {
+                assert!(!store.is_distrusted(der));
+            }
+            store.distrust_cert_sha256([1; 32]);
+            store.distrust_spki_sha256([2; 32]);
+        }
+    }
 
     #[test]
     fn ticket_distrust_encoding_is_stable_and_domain_separated() {

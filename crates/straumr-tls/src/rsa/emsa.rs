@@ -1,15 +1,4 @@
-//! Shared EMSA padding for RSA signatures and encryption (RFC 8017),
-//! parameterized over the raw RSA primitive so both the const-generic
-//! [`RsaPublicKey`](super::RsaPublicKey)/[`RsaPrivateKey`](super::RsaPrivateKey)
-//! and the runtime-sized boxed keys reuse one implementation.
-//!
-//! # Allocation
-//!
-//! This module is allocator-free: every routine works in caller-supplied
-//! buffers, so the const-generic keys can drive it from exact-size stack
-//! scratch while the boxed keys hand it `Vec`s. There is exactly one
-//! implementation of each constant-time check - the padding logic here is
-//! Bleichenbacher/Manger-sensitive and must never be forked per backend.
+//! EMSA padding for RSA signatures (RFC 8017).
 //!
 //! The buffers a caller must supply are all `k = key_size()` octets. Two
 //! techniques keep it to that: `m'` in PSS is streamed into the digest rather
@@ -50,13 +39,6 @@ pub(crate) trait RawPublic {
 /// before applying the public op. Without this check, the Montgomery `pow`
 /// implicitly reduces the base mod `n`, so `s + t·n` would verify identically
 /// to `s` - a signature-malleability gap.
-///
-/// This is a separate trait from [`RawPublic`] so that the two public-key
-/// backends (const-generic `RsaPublicKey` and runtime-sized
-/// `BoxedRsaPublicKey`) each supply it from the module that owns their
-/// modulus, without routing `n` through the raw primitive (which would also
-/// affect the signing / encryption callers that legitimately operate on
-/// values already reduced mod `n`).
 pub(crate) trait PublicModulus {
     /// Writes the modulus `n` into `out` as exactly `key_size()` big-endian
     /// octets.
@@ -226,7 +208,7 @@ impl PssShake for Shake256 {
 /// The hash / mask-generation pair EMSA-PSS is parameterized over: a
 /// streaming hash of `H_LEN` octets (for `mHash` and `H = Hash(M')`) and a
 /// mask generation function XOR-ed into its destination.
-pub(crate) trait PssHasher: Sized {
+pub trait PssHasher: Sized + sealed::Sealed {
     /// `hLen`.
     const H_LEN: usize;
     /// A fixed-size buffer holding one hash output (exactly `H_LEN` octets).
@@ -248,7 +230,10 @@ pub(crate) trait PssHasher: Sized {
 }
 
 /// RFC 8017 EMSA-PSS: digest `D` for the message hash, MGF1 over digest `M`.
-pub(crate) struct Mgf1Scheme<D: Digest, M: Digest>(D, PhantomData<M>);
+pub struct Mgf1Scheme<D: Digest, M: Digest = D>(D, PhantomData<M>);
+
+impl<D: Digest, M: Digest> sealed::Sealed for Mgf1Scheme<D, M> {}
+impl<X: PssShake> sealed::Sealed for ShakeScheme<X> {}
 
 impl<D: Digest, M: Digest> PssHasher for Mgf1Scheme<D, M> {
     const H_LEN: usize = D::OUTPUT_LEN;
@@ -270,7 +255,7 @@ impl<D: Digest, M: Digest> PssHasher for Mgf1Scheme<D, M> {
 /// RFC 8702 EMSA-PSS: SHAKE `X` (output `X::OUTPUT_LEN`) as the message hash
 /// and, squeezed to the mask length directly, as the mask generation function
 /// - `MGF(seed, len) = SHAKE(seed, len)`, no MGF1 counter.
-pub(crate) struct ShakeScheme<X: PssShake>(X);
+pub struct ShakeScheme<X: PssShake>(X);
 
 impl<X: PssShake> PssHasher for ShakeScheme<X> {
     const H_LEN: usize = X::OUTPUT_LEN;
@@ -303,40 +288,7 @@ impl<X: PssShake> PssHasher for ShakeScheme<X> {
     }
 }
 
-pub(crate) fn sign_pss<D: Digest, M: Digest, K: RawPrivate, R: RngCore>(
-    key: &K,
-    msg: &[u8],
-    rng: &mut R,
-    out: &mut [u8],
-) -> Result<(), Error> {
-    sign_pss_scheme::<Mgf1Scheme<D, M>, K, R>(key, msg, D::OUTPUT_LEN, rng, out)
-}
-
-#[cfg(test)]
-pub(crate) fn sign_pss_with_salt_len<D: Digest, M: Digest, K: RawPrivate, R: RngCore>(
-    key: &K,
-    msg: &[u8],
-    salt_len: usize,
-    rng: &mut R,
-    out: &mut [u8],
-) -> Result<(), Error> {
-    sign_pss_scheme::<Mgf1Scheme<D, M>, K, R>(key, msg, salt_len, rng, out)
-}
-
-#[cfg(test)]
-/// RFC 8702 RSASSA-PSS with SHAKE `X` as hash and MGF, salt of `salt_len`
-/// octets (the RFC's profile is `X::OUTPUT_LEN`).
-pub(crate) fn sign_pss_shake<X: PssShake, K: RawPrivate, R: RngCore>(
-    key: &K,
-    msg: &[u8],
-    salt_len: usize,
-    rng: &mut R,
-    out: &mut [u8],
-) -> Result<(), Error> {
-    sign_pss_scheme::<ShakeScheme<X>, K, R>(key, msg, salt_len, rng, out)
-}
-
-fn sign_pss_scheme<S: PssHasher, K: RawPrivate, R: RngCore>(
+pub(super) fn sign_pss_scheme<S: PssHasher, K: RawPrivate, R: RngCore>(
     key: &K,
     msg: &[u8],
     salt_len: usize,
@@ -360,61 +312,12 @@ fn sign_pss_scheme<S: PssHasher, K: RawPrivate, R: RngCore>(
     Ok(())
 }
 
-pub(crate) fn verify_pss<D: Digest, M: Digest, K: RawPublic + PublicModulus>(
-    key: &K,
-    msg: &[u8],
-    sig: &[u8],
-    em: &mut [u8],
-    db: &mut [u8],
-) -> Result<(), Error> {
-    verify_pss_scheme::<Mgf1Scheme<D, M>, K>(key, msg, sig, Some(D::OUTPUT_LEN), em, db)
-}
-
-/// Verifies an RSA-PSS signature requiring the salt to be exactly `salt_len`
-/// octets.
-pub(crate) fn verify_pss_with_salt_len<D: Digest, M: Digest, K: RawPublic + PublicModulus>(
-    key: &K,
-    msg: &[u8],
-    sig: &[u8],
-    salt_len: usize,
-    em: &mut [u8],
-    db: &mut [u8],
-) -> Result<(), Error> {
-    verify_pss_scheme::<Mgf1Scheme<D, M>, K>(key, msg, sig, Some(salt_len), em, db)
-}
-
-#[cfg(test)]
-/// Verifies an RSA-PSS signature, recovering the salt length from the encoded
-/// message (accepts any valid salt length).
-pub(crate) fn verify_pss_any_salt<D: Digest, M: Digest, K: RawPublic + PublicModulus>(
-    key: &K,
-    msg: &[u8],
-    sig: &[u8],
-    em: &mut [u8],
-    db: &mut [u8],
-) -> Result<(), Error> {
-    verify_pss_scheme::<Mgf1Scheme<D, M>, K>(key, msg, sig, None, em, db)
-}
-
-/// Verifies an RFC 8702 RSASSA-PSS signature (SHAKE `X` as hash and MGF):
-/// `salt_len` as in [`verify_pss_scheme`].
-pub(crate) fn verify_pss_shake<X: PssShake, K: RawPublic + PublicModulus>(
-    key: &K,
-    msg: &[u8],
-    sig: &[u8],
-    salt_len: Option<usize>,
-    em: &mut [u8],
-    db: &mut [u8],
-) -> Result<(), Error> {
-    verify_pss_scheme::<ShakeScheme<X>, K>(key, msg, sig, salt_len, em, db)
-}
-
 /// `em` and `db` are both `key_size()`-octet scratch buffers: `em` holds the
 /// modulus for the RSAVP1 range check and then the recovered encoded message,
 /// `db` the unmasked data block (which is shorter than `k`, so only a prefix is
 /// used). `salt_len` is `Some(n)` to require an `n`-octet salt, `None` to
 /// recover the length from the encoding.
-fn verify_pss_scheme<S: PssHasher, K: RawPublic + PublicModulus>(
+pub(super) fn verify_pss_scheme<S: PssHasher, K: RawPublic + PublicModulus>(
     key: &K,
     msg: &[u8],
     sig: &[u8],
@@ -627,6 +530,8 @@ fn emsa_pss_verify<S: PssHasher>(
 
 #[cfg(test)]
 mod tests {
+    use crate::rsa::{PssSalt, PssSpec};
+
     use crate::bignum::BoxedUint;
     use crate::hash::Sha256;
     use crate::rng::HmacDrbg;
@@ -634,115 +539,22 @@ mod tests {
     // ----------------------------------------------------------------------
 
     // These run on the embedded test key, parsed from a PEM fixture (`der`).
-    use crate::bignum::Uint;
     use crate::rsa::Error;
-    use crate::rsa::RsaPrivateKey;
     use crate::test_util::rsa_test_key_a;
 
-    /// A const-generic private key holding the embedded 2048-bit test key but
-    /// carried in **33 limbs** (`k = 264` octets) instead of the minimal 32.
-    ///
-    /// Because the modulus only occupies ~2048 of the 2112 available bits, its
-    /// top 8 octets are zero (`n < 2^(8·k)` with margin). This buys two things
-    /// the minimal-width boxed keys cannot give a test:
-    ///  * `s + n < 2^2048 + 2^2048 < 2^2112`, so the malleable representative
-    ///    `s + n` fits in `k = 264` octets and round-trips as a value `>= n` -
-    ///    the exact thing RSAVP1 step 1 must reject. With a full-width modulus
-    ///    `s + n` would overflow `k` octets and not be expressible.
-    ///  * `em_len = ceil(2047/8) = 256 < k`, so `k - em_len = 8` leading octets
-    ///    are dropped by `verify_pss` - exercising the strict leading-octet
-    ///    zero-check (RFC 8017 §9.1.2, F4 part 2).
-    ///
-    /// Built via `from_components` (no primes → unblinded path), which is fine:
-    /// signing correctness only needs `d`.
-    fn widened_test_key_33() -> RsaPrivateKey<33> {
-        let key = rsa_test_key_a();
-        let widen = |v: &Uint<32>| -> Uint<33> {
-            let mut be = [0u8; 33 * 8];
-            // Right-align the 32-limb big-endian bytes into the 33-limb buffer.
-            v.write_be_bytes(&mut be[8..]);
-            Uint::<33>::from_be_bytes(&be)
-        };
-        RsaPrivateKey::<33>::from_components(
-            widen(key.modulus()),
-            widen(key.exponent()),
-            widen(key.private_exponent()),
-        )
-        .expect("the test modulus is odd")
-    }
-
-    /// Re-serializes `s + n` to exactly `k` big-endian octets. Asserts the sum
-    /// still fits in `k` octets (requires a non-full-width modulus).
-    fn sig_plus_modulus(sig: &[u8], n: &Uint<33>) -> alloc::vec::Vec<u8> {
-        let k = sig.len();
-        let s = BoxedUint::from_be_bytes(sig);
-        let n_boxed = BoxedUint::from_be_bytes(&{
-            let mut b = alloc::vec![0u8; k];
-            n.write_be_bytes(&mut b);
-            b
-        });
-        let sum = s.add(&n_boxed);
-        assert!(
-            sum.bit_len() <= 8 * k,
-            "s + n overflowed k octets - test needs a non-full-width modulus"
-        );
-        sum.to_be_bytes(k)
-    }
-
-    /// (a) A genuine signature still verifies, and (b) `s + n` (re-serialized to
-    /// the `k`-octet key width) is rejected, for PKCS#1 v1.5 on the
-    /// **const-generic** verify path.
-    ///
-    /// PKCS#1 v1.5 sizes the encoded message to `k = LIMBS·8` octets, so the
-    /// widened (over-provisioned-limb) key cannot be used here - its EM would
-    /// exceed the modulus and signing would not round-trip. We instead use the
-    /// natural 32-limb 2048-bit key (full width) and, like the boxed sibling
-    /// test, scan messages for one whose `s + n` still fits in `k` octets.
-    #[test]
-    fn pkcs1v15_rejects_s_plus_n() {
-        let sk = rsa_test_key_a();
-        let pk = sk.public_key();
-        let n = {
-            let mut nb = [0u8; 256];
-            sk.modulus().write_be_bytes(&mut nb);
-            BoxedUint::from_be_bytes(&nb)
-        };
-        let k = 256;
-
-        for i in 0u32..256 {
-            let mut msg = *b"f4-cg-s-plus-n-0000";
-            msg[15..].copy_from_slice(&i.to_be_bytes());
-            let sig = sk.sign_pkcs1v15::<Sha256>(&msg).unwrap();
-            // (a) the honest signature verifies on the const-generic path.
-            pk.verify_pkcs1v15::<Sha256>(&msg, &sig).unwrap();
-
-            let s = BoxedUint::from_be_bytes(&sig);
-            let sum = s.add(&n);
-            if sum.bit_len() > 8 * k {
-                continue; // s + n overflows k octets - not representable.
-            }
-            // (b) s + n is the malleable representative - must be rejected.
-            let mal = sum.to_be_bytes(k);
-            assert_ne!(mal, sig, "s + n must differ from s");
-            assert_eq!(
-                pk.verify_pkcs1v15::<Sha256>(&msg, &mal),
-                Err(Error::Verification),
-                "const-generic: s + n must be rejected (RSAVP1 step 1)"
-            );
-            return;
-        }
-        panic!("no message yielded a representable s + n in 256 tries");
-    }
-
     /// (a) A genuine PSS signature still verifies, and (b) `s + n` is rejected.
-    /// The widened modulus also drives `verify_pss` through the leading-octet
+    /// The widened modulus also drives verification through the leading-octet
     /// drop (`k - em_len = 8 > 0`), so part (a) doubles as the strict
     /// leading-zero-octet path (F4 part 2): a correct zero-check accepts a
     /// legitimately zero-padded `m`.
     #[test]
     fn pss_rejects_s_plus_n_and_exercises_leading_octet() {
-        let sk = widened_test_key_33();
-        let pk = sk.public_key();
+        // Deliberately overprovision the test buffers by one limb so
+        // both s + n and a leading octet before EM fit.
+        let mut sk = rsa_test_key_a();
+        let mut pk = sk.public_key();
+        sk.k += 8;
+        pk.k += 8;
 
         // Confirm the leading-octet path is exercised: k - em_len > 0.
         let k = 33 * 8;
@@ -755,16 +567,22 @@ mod tests {
 
         let mut rng = HmacDrbg::<Sha256>::new(b"f4-pss", b"nonce", &[]);
         let msg = b"f4 pss";
-        let sig = sk.sign_pss::<Sha256, _>(msg, &mut rng).unwrap();
+        let sig = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
+            .sign(&sk, msg, &mut rng)
+            .unwrap();
 
         // (a) valid signature verifies through the leading-octet drop path.
-        pk.verify_pss::<Sha256>(msg, &sig).unwrap();
+        PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
+            .verify(&pk, msg, &sig)
+            .unwrap();
 
         // (b) s + n must be rejected.
-        let mal = sig_plus_modulus(&sig, pk.modulus());
+        let mal = BoxedUint::from_be_bytes(&sig)
+            .add(pk.modulus())
+            .to_be_bytes(k);
         assert_ne!(mal, sig, "s + n must differ from s");
         assert_eq!(
-            pk.verify_pss::<Sha256>(msg, &mal),
+            PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).verify(&pk, msg, &mal),
             Err(Error::Verification),
             "PSS s + n must be rejected (RSAVP1 step 1)"
         );

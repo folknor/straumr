@@ -208,14 +208,8 @@ impl Drop for X25519PrivateKey {
 impl ZeroizeOnDrop for X25519PrivateKey {}
 
 impl X25519PrivateKey {
-    /// Generates a new private key from `rng`.
-    ///
-    /// `rng` SHOULD be a cryptographically secure CSPRNG (see
-    /// [`CryptoRng`](crate::rng::CryptoRng)). The bound is left at [`RngCore`]
-    /// only so the TLS handshake layers can thread a single shared RNG
-    /// type through ephemeral key-share generation; production callers should
-    /// pass `OsRng` or an HMAC-DRBG seeded from one.
-    pub fn generate<R: RngCore>(rng: &mut R) -> Self {
+    #[cfg(test)]
+    pub(crate) fn generate<R: RngCore + crate::rng::CryptoRng>(rng: &mut R) -> Self {
         Self::try_generate(rng).expect("key generation entropy failed")
     }
 
@@ -251,11 +245,14 @@ impl X25519PrivateKey {
     ///
     /// The zero-check is constant time: the candidate output is materialised
     /// regardless and compared with [`ConstantTimeEq`].
-    pub fn diffie_hellman(&self, peer: &[u8; 32]) -> Result<[u8; 32], X25519Error> {
-        let out = x25519(self, &X25519PublicKey::from_bytes(*peer));
+    pub fn diffie_hellman(&self, peer: &[u8; 32]) -> Result<crate::SharedSecret<32>, X25519Error> {
+        let out = crate::SharedSecret(crate::Zeroizing::new(x25519(
+            self,
+            &X25519PublicKey::from_bytes(*peer),
+        )));
         // Public: with a clamped scalar the output is zero iff the (public)
         // peer point has small order, and the verdict is returned anyway.
-        if out.ct_eq(&[0u8; 32]).declassify() {
+        if out.0.ct_eq(&[0u8; 32]).declassify() {
             Err(X25519Error::SmallOrderPeer)
         } else {
             Ok(out)
@@ -308,6 +305,12 @@ impl X25519PrivateKey {
     /// Parses a PKCS#8 `OneAsymmetricKey` DER structure.
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, crate::der::Error> {
         let info = crate::der::pkcs8::PrivateKeyInfo::parse(der)?;
+        Self::from_pkcs8_info(&info)
+    }
+
+    pub(crate) fn from_pkcs8_info(
+        info: &crate::der::pkcs8::PrivateKeyInfo<'_>,
+    ) -> Result<Self, crate::der::Error> {
         let key = Self::from_bytes(*info.curve_private_key(X25519_OID)?);
         if info.public_key.is_some_and(|bits| bits != key.public_key()) {
             return Err(crate::der::Error::Malformed);
@@ -580,8 +583,8 @@ mod tests {
         );
 
         let shared = hex32("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
-        assert_eq!(a.diffie_hellman(&b.public_key()).unwrap(), shared);
-        assert_eq!(b.diffie_hellman(&a.public_key()).unwrap(), shared);
+        assert_eq!(a.diffie_hellman(&b.public_key()).unwrap()[..], shared);
+        assert_eq!(b.diffie_hellman(&a.public_key()).unwrap()[..], shared);
     }
 
     /// The comb-based public key equals the Montgomery ladder on the base
@@ -623,11 +626,11 @@ mod tests {
     #[test]
     fn generated_keys_agree() {
         let mut rng = HmacDrbg::<Sha256>::new(b"x25519", b"nonce", &[]);
-        let a = X25519PrivateKey::generate(&mut rng);
-        let b = X25519PrivateKey::generate(&mut rng);
+        let a = X25519PrivateKey::try_generate(&mut rng).unwrap();
+        let b = X25519PrivateKey::try_generate(&mut rng).unwrap();
         assert_eq!(
-            a.diffie_hellman(&b.public_key()).unwrap(),
-            b.diffie_hellman(&a.public_key()).unwrap()
+            a.diffie_hellman(&b.public_key()).unwrap()[..],
+            b.diffie_hellman(&a.public_key()).unwrap()[..]
         );
     }
 
@@ -663,7 +666,7 @@ mod tests {
             // point (`2·(1, v) = (0, 0)`), and a clamped scalar is a multiple
             // of 8, so the product is the identity and the output is zero.
             let r = sk.diffie_hellman(bad);
-            assert_eq!(r, Err(X25519Error::SmallOrderPeer), "vector {i}");
+            assert_eq!(r.unwrap_err(), X25519Error::SmallOrderPeer, "vector {i}");
             assert_eq!(
                 x25519(&sk, &X25519PublicKey::from_bytes(*bad)),
                 [0u8; 32],

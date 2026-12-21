@@ -4,20 +4,12 @@ use alloc::vec::Vec;
 
 use super::{Certificate, parse_ipv4};
 use crate::der::{encode_bit_string, encode_context, encode_integer, encode_sequence};
-use crate::hash::Sha256;
-use crate::rsa::{RsaPrivateKey, RsaPublicKey};
+use crate::rsa::{BoxedRsaPrivateKey, BoxedRsaPublicKey};
 use crate::x509::extension;
 use crate::x509::{
     AnyPrivateKey, AnyPublicKey, CertSigner, CertificationRequest, DistinguishedName, Error,
-    Extension, GeneralName, SignatureAlgId, Validity, algorithm_identifier, oid,
+    Extension, GeneralName, SignatureAlgId, Validity,
 };
-
-/// Encodes an RSA `SubjectPublicKeyInfo`.
-pub(super) fn rsa_spki<const LIMBS: usize>(pk: &RsaPublicKey<LIMBS>) -> Vec<u8> {
-    let algid = algorithm_identifier(oid::RSA_ENCRYPTION, true);
-    let key = pk.to_pkcs1_der();
-    encode_sequence(&[algid, encode_bit_string(&key)].concat())
-}
 
 /// Translates the legacy `(is_ca, sans)` shape into a fresh [`Extension`]
 /// vector: critical basicConstraints + (when non-empty) non-critical
@@ -82,29 +74,6 @@ pub(crate) fn build_tbs_raw(
     Ok(encode_sequence(&body))
 }
 
-/// Builds the DER `TBSCertificate` for an RSA subject key (SHA-256 with RSA).
-#[allow(clippy::too_many_arguments)]
-fn build_tbs<const LIMBS: usize>(
-    serial: u64,
-    issuer: &DistinguishedName,
-    subject: &DistinguishedName,
-    validity: &Validity,
-    subject_key: &RsaPublicKey<LIMBS>,
-    is_ca: bool,
-    dns_names: &[&str],
-) -> Result<Vec<u8>, Error> {
-    let exts = legacy_extensions(is_ca, dns_names);
-    build_tbs_raw(
-        serial,
-        issuer,
-        subject,
-        validity,
-        &rsa_spki(subject_key),
-        &algorithm_identifier(oid::SHA256_WITH_RSA, true),
-        &exts,
-    )
-}
-
 /// A `TBSCertificate` awaiting an externally produced signature.
 ///
 /// Returned by [`Certificate::prepare`]. Sign [`tbs`](Self::tbs) with the CA's
@@ -136,11 +105,11 @@ impl Certificate {
     /// Issues a certificate for `subject_key`, signed by `issuer_key` under
     /// `issuer` (use the same key/name for a self-signed certificate). Uses
     /// SHA-256 with RSA PKCS#1 v1.5.
-    pub fn issue<const LIMBS: usize>(
-        issuer_key: &RsaPrivateKey<LIMBS>,
+    pub fn issue(
+        issuer_key: &BoxedRsaPrivateKey,
         issuer: &DistinguishedName,
         subject: &DistinguishedName,
-        subject_key: &RsaPublicKey<LIMBS>,
+        subject_key: &BoxedRsaPublicKey,
         validity: &Validity,
         serial: u64,
         is_ca: bool,
@@ -160,40 +129,31 @@ impl Certificate {
     /// Like [`issue`](Self::issue) but adds a `subjectAltName` extension with
     /// the given dNSName entries (the modern way to bind host names).
     #[allow(clippy::too_many_arguments)]
-    pub fn issue_with_sans<const LIMBS: usize>(
-        issuer_key: &RsaPrivateKey<LIMBS>,
+    pub fn issue_with_sans(
+        issuer_key: &BoxedRsaPrivateKey,
         issuer: &DistinguishedName,
         subject: &DistinguishedName,
-        subject_key: &RsaPublicKey<LIMBS>,
+        subject_key: &BoxedRsaPublicKey,
         validity: &Validity,
         serial: u64,
         is_ca: bool,
         dns_names: &[&str],
     ) -> Result<Certificate, Error> {
-        let tbs = build_tbs(
-            serial,
+        Self::issue_general(
+            &CertSigner::Rsa(issuer_key),
             issuer,
             subject,
+            &AnyPublicKey::Rsa(subject_key.clone()),
             validity,
-            subject_key,
+            serial,
             is_ca,
             dns_names,
-        )?;
-        let sig = issuer_key.sign_pkcs1v15::<Sha256>(&tbs)?;
-        let der = encode_sequence(
-            &[
-                tbs,
-                algorithm_identifier(oid::SHA256_WITH_RSA, true),
-                encode_bit_string(&sig),
-            ]
-            .concat(),
-        );
-        Ok(Certificate { der })
+        )
     }
 
     /// Issues a self-signed certificate (issuer == subject, signed by `key`).
-    pub fn self_signed<const LIMBS: usize>(
-        key: &RsaPrivateKey<LIMBS>,
+    pub fn self_signed(
+        key: &BoxedRsaPrivateKey,
         subject: &DistinguishedName,
         validity: &Validity,
         serial: u64,

@@ -136,7 +136,7 @@ impl MlKem768DecapsKey {
     /// invalid ciphertext this returns a pseudo-random value (implicit
     /// rejection), not an error - the difference is unobservable to
     /// the sender.
-    pub fn decapsulate(&self, ct: &MlKem768Ciphertext) -> [u8; SHARED_SECRET_BYTES] {
+    pub fn decapsulate(&self, ct: &MlKem768Ciphertext) -> crate::SharedSecret<SHARED_SECRET_BYTES> {
         kem::decaps(&self.0, &ct.0)
     }
 
@@ -205,7 +205,8 @@ impl MlKem768EncapsKey {
     pub fn try_encapsulate<R: RngCore>(
         &self,
         rng: &mut R,
-    ) -> Result<(MlKem768Ciphertext, [u8; SHARED_SECRET_BYTES]), crate::rng::RngError> {
+    ) -> Result<(MlKem768Ciphertext, crate::SharedSecret<SHARED_SECRET_BYTES>), crate::rng::RngError>
+    {
         let mut m = crate::zeroize::Zeroizing::new([0; 32]);
         rng.try_fill_bytes(&mut m[..])?;
         Ok(self.encapsulate_deterministic(&m))
@@ -216,7 +217,7 @@ impl MlKem768EncapsKey {
     pub fn encapsulate_deterministic(
         &self,
         m: &[u8; 32],
-    ) -> (MlKem768Ciphertext, [u8; SHARED_SECRET_BYTES]) {
+    ) -> (MlKem768Ciphertext, crate::SharedSecret<SHARED_SECRET_BYTES>) {
         let mut ct = [0u8; CIPHERTEXT_BYTES];
         let ss = kem::encaps(&self.0, &self.1, m, &mut ct);
         (MlKem768Ciphertext(ct), ss)
@@ -418,7 +419,7 @@ mod tests {
             let mut bad = ct;
             bad[idx] ^= mask;
             assert_eq!(
-                dk.decapsulate(&MlKem768Ciphertext::from_bytes(bad)),
+                dk.decapsulate(&MlKem768Ciphertext::from_bytes(bad))[..],
                 from_hex::<32>(want),
                 "tampered byte {idx}"
             );
@@ -440,7 +441,7 @@ mod tests {
         let (dk, ek) = MlKem768DecapsKey::try_generate(&mut rng).unwrap();
         let (ct, ss_a) = ek.try_encapsulate(&mut rng).unwrap();
         let ss_b = dk.decapsulate(&ct);
-        assert_eq!(ss_a, ss_b);
+        assert_eq!(ss_a[..], ss_b[..]);
     }
 
     /// ML-KEM-768 byte-compat with OpenSSL 3.5 (deterministic keygen with
@@ -462,7 +463,7 @@ mod tests {
         ct.copy_from_slice(&ct_bytes);
         let ss = dk.decapsulate(&MlKem768Ciphertext::from_bytes(ct));
         assert_eq!(
-            ss,
+            ss[..],
             from_hex::<32>("2b59302b878ffc5eae9e4f5d4ddc8a73cea97ef10af90d7945b331d288683066")
         );
     }

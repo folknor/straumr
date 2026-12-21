@@ -3,13 +3,14 @@ use crate::bignum::SecretExponent;
 use crate::bignum::test_support::{inverse_oracle::inv_mod_boxed, prime::is_prime_boxed};
 use crate::hash::{Sha1, Sha256};
 use crate::rng::HmacDrbg;
-use crate::rsa::encoding::RSA_ENCRYPTION_OID;
 use crate::rsa::fixtures::{
     MIN_RSA_KEYGEN_BITS, crt_params, from_crt_components, from_pkcs8_pem_encrypted, num_primes,
-    raw_input_be, raw_private, verify_pss_any_salt,
+    raw_input_be, raw_private,
 };
 use crate::rsa::private_op::{derive_blinder_boxed, fresh_blinding_base, raw_private_crt_blinded};
+use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec, ShakeScheme};
 use crate::test_util::rsa_test_key_a;
+use crate::x509::oid::RSA_ENCRYPTION;
 
 fn raw_public(key: &BoxedRsaPublicKey, input: &[u8]) -> Result<Vec<u8>, Error> {
     let mut buf = raw_input_be(key.k, &key.n, input)?;
@@ -17,7 +18,7 @@ fn raw_public(key: &BoxedRsaPublicKey, input: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(buf)
 }
 
-/// Builds a boxed private key from the const-generic test key's parts.
+/// Builds a boxed private key from the test key's parts.
 fn boxed_priv() -> BoxedRsaPrivateKey {
     let key = rsa_test_key_a();
     let mut nb = [0u8; 256];
@@ -33,55 +34,66 @@ fn boxed_priv() -> BoxedRsaPrivateKey {
     )
 }
 
-/// The boxed `_mgf` twins: `<D, D>` is byte-identical to the
-/// single-digest form (PSS, identically seeded DRBGs), a
-/// `<SHA-256, MGF1-SHA-1>` PSS signature verifies only under that pair,
+/// Default and explicit MGF1 digests agree. A mixed pair binds both digests.
 #[test]
-fn boxed_mgf_twins() {
+fn mgf1_default_and_mixed_digests() {
     let (_, pk) = boxed_pub();
     let sk = boxed_priv();
     let drbg = || HmacDrbg::<Sha256>::new(b"boxed-mgf", b"nonce", &[]);
 
-    let a = sk.sign_pss::<Sha256, _>(b"m", &mut drbg()).unwrap();
-    let b = sk
-        .sign_pss_mgf::<Sha256, Sha256, _>(b"m", &mut drbg())
+    let a = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
+        .sign(&sk, b"m", &mut drbg())
+        .unwrap();
+    let b = PssSpec::<Mgf1Scheme<Sha256, Sha256>>::new(PssSalt::Digest)
+        .sign(&sk, b"m", &mut drbg())
         .unwrap();
     assert_eq!(a, b);
-    let a = sk
-        .sign_pss_with_salt_len::<Sha256, _>(b"m", 20, &mut drbg())
+    let a = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Exact(20))
+        .sign(&sk, b"m", &mut drbg())
         .unwrap();
-    let b = sk
-        .sign_pss_with_salt_len_mgf::<Sha256, Sha256, _>(b"m", 20, &mut drbg())
+    let b = PssSpec::<Mgf1Scheme<Sha256, Sha256>>::new(PssSalt::Exact(20))
+        .sign(&sk, b"m", &mut drbg())
         .unwrap();
     assert_eq!(a, b);
-    pk.verify_pss_with_salt_len_mgf::<Sha256, Sha256>(b"m", &a, 20)
+    PssSpec::<Mgf1Scheme<Sha256, Sha256>>::new(PssSalt::Exact(20))
+        .verify(&pk, b"m", &a)
         .unwrap();
-    verify_pss_any_salt::<Sha256, Sha256>(&pk, b"m", &a).unwrap();
+    PssSpec::<Mgf1Scheme<Sha256, Sha256>>::new(PssSalt::Any)
+        .verify(&pk, b"m", &a)
+        .unwrap();
 
-    let sig = sk
-        .sign_pss_mgf::<Sha256, Sha1, _>(b"m", &mut drbg())
+    let sig = PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Digest)
+        .sign(&sk, b"m", &mut drbg())
         .unwrap();
-    pk.verify_pss_mgf::<Sha256, Sha1>(b"m", &sig).unwrap();
-    pk.verify_pss_with_salt_len_mgf::<Sha256, Sha1>(b"m", &sig, 32)
+    PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Digest)
+        .verify(&pk, b"m", &sig)
         .unwrap();
-    verify_pss_any_salt::<Sha256, Sha1>(&pk, b"m", &sig).unwrap();
+    PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Exact(32))
+        .verify(&pk, b"m", &sig)
+        .unwrap();
+    PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Any)
+        .verify(&pk, b"m", &sig)
+        .unwrap();
     assert_eq!(
-        pk.verify_pss::<Sha256>(b"m", &sig),
+        PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).verify(&pk, b"m", &sig),
         Err(Error::Verification)
     );
-    assert_eq!(pk.verify_pss::<Sha1>(b"m", &sig), Err(Error::Verification));
     assert_eq!(
-        pk.verify_pss_mgf::<Sha1, Sha256>(b"m", &sig),
+        PssSpec::<Mgf1Scheme<Sha1>>::new(PssSalt::Digest).verify(&pk, b"m", &sig),
         Err(Error::Verification)
     );
     assert_eq!(
-        pk.verify_pss_mgf::<Sha256, Sha1>(b"other", &sig),
+        PssSpec::<Mgf1Scheme<Sha1, Sha256>>::new(PssSalt::Digest).verify(&pk, b"m", &sig),
+        Err(Error::Verification)
+    );
+    assert_eq!(
+        PssSpec::<Mgf1Scheme<Sha256, Sha1>>::new(PssSalt::Digest).verify(&pk, b"other", &sig),
         Err(Error::Verification)
     );
 }
 
-/// Builds a boxed public key from the const-generic test key.
-fn boxed_pub() -> (crate::rsa::RsaPrivateKey<32>, BoxedRsaPublicKey) {
+/// Builds a boxed public key from the test key.
+fn boxed_pub() -> (crate::rsa::BoxedRsaPrivateKey, BoxedRsaPublicKey) {
     let key = rsa_test_key_a();
     let pk = key.public_key();
     let mut n = [0u8; 256];
@@ -95,7 +107,7 @@ fn boxed_pub() -> (crate::rsa::RsaPrivateKey<32>, BoxedRsaPublicKey) {
 }
 
 #[test]
-fn boxed_verifies_const_generic_signatures() {
+fn reconstructed_public_key_verifies_signatures() {
     let (key, boxed) = boxed_pub();
     let mut r = HmacDrbg::<Sha256>::new(b"boxed-rsa", b"nonce", &[]);
 
@@ -103,8 +115,12 @@ fn boxed_verifies_const_generic_signatures() {
     boxed.verify_pkcs1v15::<Sha256>(b"hello", &s1).unwrap();
     assert!(boxed.verify_pkcs1v15::<Sha256>(b"other", &s1).is_err());
 
-    let s2 = key.sign_pss::<Sha256, _>(b"hello", &mut r).unwrap();
-    boxed.verify_pss::<Sha256>(b"hello", &s2).unwrap();
+    let s2 = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
+        .sign(&key, b"hello", &mut r)
+        .unwrap();
+    PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
+        .verify(&boxed, b"hello", &s2)
+        .unwrap();
 }
 
 #[test]
@@ -123,7 +139,8 @@ fn generate_runtime_key_signs_and_exports() {
     // A small modulus keeps the test fast; the path is identical for larger
     // sizes (the CLI uses this for any non-standard size up to 65536).
     let mut r = HmacDrbg::<Sha256>::new(b"boxed-keygen", b"nonce", &[]);
-    let key = BoxedRsaPrivateKey::generate(1024, BoxedUint::from_u64(65537), &mut r, 12);
+    let key =
+        crate::rsa::fixtures::try_generate(1024, BoxedUint::from_u64(65537), &mut r, 12).unwrap();
     assert_eq!(key.modulus().bit_len(), 1024);
 
     let sig = key.sign_pkcs1v15::<Sha256>(b"runtime keygen").unwrap();
@@ -153,9 +170,9 @@ fn rsa_rejects_modulus_above_16384_bits() {
     assert!(BoxedRsaPublicKey::from_pkcs1_der(&der).is_err());
 }
 
-/// Big-endian bytes of a const-generic test-key component, for hand-built
+/// Big-endian bytes of a test-key component, for hand-built
 /// PKCS#1 blobs.
-fn be32(u: &crate::bignum::Uint<32>) -> Vec<u8> {
+fn be32(u: &BoxedUint) -> Vec<u8> {
     let mut b = vec![0u8; 256];
     u.write_be_bytes(&mut b);
     b
@@ -177,7 +194,7 @@ fn rejects_public_exponent_above_256_bits() {
     assert!(big_e.lt(&n), "e must still be below n for this test");
     assert!(matches!(
         BoxedRsaPublicKey::try_new(n.clone(), big_e.clone()),
-        Err(Error::InvalidKey)
+        Err(Error::Exponent)
     ));
     // Through the unchecked constructor + encoder, then back through
     // the SPKI and PKCS#1 parsers.
@@ -204,7 +221,7 @@ fn rejects_public_exponent_above_256_bits() {
     };
     assert!(matches!(
         BoxedRsaPublicKey::from_pkcs1_der_with_policy(&der, &policy),
-        Err(crate::der::Error::Malformed)
+        Err(Error::Exponent)
     ));
 }
 
@@ -214,7 +231,7 @@ fn rejects_public_exponent_above_256_bits() {
 fn from_pkcs1_der_rejects_private_exponent_out_of_range() {
     use crate::der::{encode_integer, encode_sequence};
     let key = rsa_test_key_a();
-    let (p, q) = key.primes();
+    let (p, q) = key.primes().unwrap();
     let blob = |d: &[u8]| {
         encode_sequence(
             &[
@@ -281,7 +298,7 @@ fn generate_panics_on_tiny_modulus() {
 #[test]
 fn crt_path_matches_full_width_result() {
     let fixed = rsa_test_key_a();
-    let with_primes = fixed.to_boxed();
+    let with_primes = fixed.clone();
     assert!(
         with_primes.crt.is_some(),
         "key with primes must enable the CRT path"
@@ -314,7 +331,7 @@ fn crt_path_matches_full_width_result() {
 /// seed.
 #[test]
 fn private_key_debug_redacts_secrets() {
-    let key = rsa_test_key_a().to_boxed();
+    let key = rsa_test_key_a();
     let s = alloc::format!("{key:?}");
     for (name, secret) in [
         ("d", alloc::format!("{:?}", key.d)),
@@ -333,7 +350,7 @@ fn private_key_debug_redacts_secrets() {
 /// never escapes.
 #[test]
 fn corrupted_crt_half_falls_back_to_correct_signature() {
-    let mut key = rsa_test_key_a().to_boxed();
+    let mut key = rsa_test_key_a();
     let crt = key.crt.as_deref_mut().expect("CRT params present");
     crt.dp = BoxedUint::from_u64(0x1337);
 
@@ -351,7 +368,7 @@ fn corrupted_crt_half_falls_back_to_correct_signature() {
 /// any verification at all.
 #[test]
 fn unverifiable_private_op_fails_closed() {
-    let good = rsa_test_key_a().to_boxed();
+    let good = rsa_test_key_a();
     // Same modulus and primes, but a `d` that inverts nothing.
     let mut key = BoxedRsaPrivateKey::from_components_with_primes(
         good.n.clone(),
@@ -388,7 +405,7 @@ fn unverifiable_private_op_fails_closed() {
 #[test]
 fn from_pkcs1_der_rejects_inconsistent_private_exponent() {
     use crate::der::{encode_integer, encode_sequence};
-    let key = rsa_test_key_a().to_boxed();
+    let key = rsa_test_key_a();
     let be = |v: &BoxedUint| v.to_be_bytes(v.bit_len().div_ceil(8).max(1));
     let der = |d: &BoxedUint| {
         encode_sequence(
@@ -414,7 +431,7 @@ fn from_pkcs1_der_rejects_inconsistent_private_exponent() {
 
 #[test]
 fn boxed_private_key_signs() {
-    // Reconstruct a boxed private key from the const-generic key's parts.
+    // Reconstruct a boxed private key from the key's parts.
     let key = rsa_test_key_a();
     let mut nb = [0u8; 256];
     key.modulus().write_be_bytes(&mut nb);
@@ -429,7 +446,7 @@ fn boxed_private_key_signs() {
     );
 
     let sig = boxed.sign_pkcs1v15::<Sha256>(b"sign me").unwrap();
-    // Verify with the const-generic public key.
+    // Verify with the public key.
     key.public_key()
         .verify_pkcs1v15::<Sha256>(b"sign me", &sig)
         .unwrap();
@@ -441,7 +458,7 @@ fn boxed_private_key_signs() {
 /// debug and exercises the same encoding path.
 fn gen_small_key(seed: &[u8]) -> BoxedRsaPrivateKey {
     let mut rng = HmacDrbg::<Sha256>::new(seed, b"n", &[]);
-    BoxedRsaPrivateKey::generate(1024, BoxedUint::from_u64(65537), &mut rng, 12)
+    crate::rsa::fixtures::try_generate(1024, BoxedUint::from_u64(65537), &mut rng, 12).unwrap()
 }
 
 #[test]
@@ -479,10 +496,10 @@ fn rsa_private_key_pkcs8_pem_roundtrip() {
 fn rsa_encrypted_pkcs8_pem_roundtrip() {
     let sk = gen_small_key(b"rsa-pkcs8-pem-enc");
     let mut rng = HmacDrbg::<Sha256>::new(b"pbes2-enc", b"nonce", &[]);
-    let params = crate::kdf::pbes2::Pbes2Params {
+    let params = crate::der::pkcs8::pbes2::Pbes2Params {
         // Tests run with a tiny iteration count for speed.
-        kdf: crate::kdf::pbes2::KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
-        cipher: crate::kdf::pbes2::CipherChoice::Aes256Gcm,
+        kdf: crate::der::pkcs8::pbes2::KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
+        cipher: crate::der::pkcs8::pbes2::CipherChoice::Aes256Gcm,
         salt_len: 16,
     };
     let pem = sk
@@ -517,9 +534,9 @@ fn rsa_encrypted_pkcs8_pem_roundtrip() {
 fn rsa_encrypted_pkcs8_der_roundtrip_cbc() {
     let sk = gen_small_key(b"rsa-pkcs8-der-cbc");
     let mut rng = HmacDrbg::<Sha256>::new(b"pbes2-cbc", b"nonce", &[]);
-    let params = crate::kdf::pbes2::Pbes2Params {
-        kdf: crate::kdf::pbes2::KdfChoice::Pbkdf2HmacSha512 { iterations: 10_000 },
-        cipher: crate::kdf::pbes2::CipherChoice::Aes256Cbc,
+    let params = crate::der::pkcs8::pbes2::Pbes2Params {
+        kdf: crate::der::pkcs8::pbes2::KdfChoice::Pbkdf2HmacSha512 { iterations: 10_000 },
+        cipher: crate::der::pkcs8::pbes2::CipherChoice::Aes256Cbc,
         salt_len: 16,
     };
     let der = sk
@@ -534,7 +551,7 @@ fn rsa_encrypted_pkcs8_der_roundtrip_cbc() {
 fn rsa_private_key_from_pkcs8_rejects_v2_without_public_key() {
     use crate::der::{encode_integer, encode_null, encode_octet_string, encode_sequence, oid_tlv};
     let sk = gen_small_key(b"rsa-pkcs8-v1");
-    let algid = encode_sequence(&[oid_tlv(RSA_ENCRYPTION_OID), encode_null()].concat());
+    let algid = encode_sequence(&[oid_tlv(RSA_ENCRYPTION), encode_null()].concat());
     let der = encode_sequence(
         &[
             encode_integer(&[1]), // version = 1, not 0
@@ -592,7 +609,7 @@ fn rsa_private_key_from_pkcs8_rejects_missing_null_params() {
     use crate::der::{encode_integer, encode_octet_string, encode_sequence, oid_tlv};
     let sk = gen_small_key(b"rsa-pkcs8-no-null");
     // AlgorithmIdentifier with no parameters at all.
-    let algid = encode_sequence(&oid_tlv(RSA_ENCRYPTION_OID));
+    let algid = encode_sequence(&oid_tlv(RSA_ENCRYPTION));
     let der = encode_sequence(
         &[
             encode_integer(&[0]),
@@ -621,17 +638,16 @@ fn try_new_rejects_degenerate_exponents() {
         assert!(
             matches!(
                 BoxedRsaPublicKey::try_new(n.clone(), e),
-                Err(Error::InvalidKey)
+                Err(Error::Exponent)
             ),
-            "{why} should be rejected as InvalidKey"
+            "{why} should be rejected as an invalid exponent"
         );
     }
     // Sanity: 65537 against a real 2048-bit modulus is accepted.
     assert!(BoxedRsaPublicKey::try_new(n, BoxedUint::from_u64(65537)).is_ok());
 }
 
-/// PKCS#1 DER carrying a degenerate `e` is rejected as Malformed (the
-/// validate_public_exponent failure surfaces through the DER layer).
+/// DER and component import reject degenerate public exponents alike.
 #[test]
 fn from_pkcs1_der_rejects_even_exponent() {
     use crate::der::{encode_integer, encode_sequence};
@@ -698,7 +714,7 @@ fn from_pkcs1_der_rejects_mismatched_modulus() {
     );
     assert!(matches!(
         BoxedRsaPrivateKey::from_pkcs1_der(&der),
-        Err(crate::der::Error::Malformed)
+        Err(Error::InvalidKey)
     ));
 }
 
@@ -740,7 +756,7 @@ fn from_pkcs1_der_rejects_oversized_primes_quickly() {
     ] {
         assert!(matches!(
             BoxedRsaPrivateKey::from_pkcs1_der_with_policy(&der, &RsaPolicy::LEGACY),
-            Err(crate::der::Error::Malformed)
+            Err(Error::InvalidKey)
         ));
     }
     // The component-level guard (also reached via `from_crt_components`):
@@ -821,7 +837,7 @@ fn from_pkcs1_der_rejects_equal_primes() {
     );
     assert!(matches!(
         BoxedRsaPrivateKey::from_pkcs1_der(&der),
-        Err(crate::der::Error::Malformed)
+        Err(Error::InvalidKey)
     ));
 }
 
@@ -859,8 +875,8 @@ fn blinder_derivation_handles_non_multiple_of_32_modulus_length() {
 
 #[test]
 fn blinding_seed_differs_across_keys() {
-    let a = rsa_test_key_a().to_boxed();
-    let b = crate::test_util::rsa_test_key_b().to_boxed();
+    let a = rsa_test_key_a();
+    let b = crate::test_util::rsa_test_key_b();
     assert!(
         a.blinding_seed != b.blinding_seed,
         "distinct private keys must derive distinct blinding seeds"
@@ -1032,12 +1048,17 @@ fn three_prime_crt_matches_full_width_and_roundtrips() {
 
     let pk = key.public_key();
     let mut rng = HmacDrbg::<Sha256>::new(b"rsa-three-prime-ops", b"n", &[]);
-    let sig = key.sign_pss::<Sha256, _>(b"pss", &mut rng).unwrap();
-    pk.verify_pss::<Sha256>(b"pss", &sig).unwrap();
-    let sig = key
-        .sign_pss_shake::<crate::hash::Shake128, _>(b"pss", &mut rng)
+    let sig = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
+        .sign(&key, b"pss", &mut rng)
         .unwrap();
-    pk.verify_pss_shake::<crate::hash::Shake128>(b"pss", &sig)
+    PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
+        .verify(&pk, b"pss", &sig)
+        .unwrap();
+    let sig = PssSpec::<ShakeScheme<crate::hash::Shake128>>::new(PssSalt::Digest)
+        .sign(&key, b"pss", &mut rng)
+        .unwrap();
+    PssSpec::<ShakeScheme<crate::hash::Shake128>>::new(PssSalt::Digest)
+        .verify(&pk, b"pss", &sig)
         .unwrap();
 
     // The blinded operation stays correct across repeated calls (fresh
@@ -1229,7 +1250,8 @@ fn from_parts(parts: [BoxedUint; 8]) -> Result<BoxedRsaPrivateKey, Error> {
 fn generate_accepts_odd_and_small_sizes() {
     for bits in [256usize, 384, 511, 513, 1023, 1025] {
         let mut rng = HmacDrbg::<Sha256>::new(b"rsa-odd-keygen", &bits.to_be_bytes(), &[]);
-        let key = BoxedRsaPrivateKey::generate(bits, BoxedUint::from_u64(65537), &mut rng, 0);
+        let key = crate::rsa::fixtures::try_generate(bits, BoxedUint::from_u64(65537), &mut rng, 0)
+            .unwrap();
         assert_eq!(key.modulus().bit_len(), bits, "modulus size at {bits}");
         let (p, q) = key.primes().unwrap();
         assert_eq!(p.bit_len(), bits.div_ceil(2), "p size at {bits}");
@@ -1300,7 +1322,7 @@ fn try_generate_matches_generate_and_rejects_out_of_range() {
 /// wider than the modulus.
 #[test]
 fn raw_private_roundtrips_against_raw_public() {
-    let key = rsa_test_key_a().to_boxed();
+    let key = rsa_test_key_a();
     let pk = key.public_key();
     let k = key.k;
     let mut m = vec![0u8; k];
@@ -1354,7 +1376,7 @@ fn raw_private_roundtrips_against_raw_public() {
 /// `InvalidKey` rather than releasing a value.
 #[test]
 fn raw_private_without_primes_and_on_fault() {
-    let good = rsa_test_key_a().to_boxed();
+    let good = rsa_test_key_a();
     let m = [0x42u8; 64];
     let s = raw_private(&good, &m).unwrap();
     assert_eq!(raw_private(&boxed_priv(), &m).unwrap(), s);
@@ -1374,7 +1396,7 @@ fn raw_private_without_primes_and_on_fault() {
 /// return exactly what PKCS#1 carries.
 #[test]
 fn from_crt_components_accepts_consistent_parts() {
-    let key = rsa_test_key_a().to_boxed();
+    let key = rsa_test_key_a();
     let parts = crt_parts(&key);
     let one = BoxedUint::from_u64(1);
     let (p, q) = (&parts[3], &parts[4]);
@@ -1410,7 +1432,7 @@ fn from_crt_components_accepts_consistent_parts() {
 /// Each kind of inconsistent part is refused.
 #[test]
 fn from_crt_components_rejects_inconsistent_parts() {
-    let key = rsa_test_key_a().to_boxed();
+    let key = rsa_test_key_a();
     let other = gen_small_key(b"rsa-from-parts-other");
     let good = crt_parts(&key);
     let one = BoxedUint::from_u64(1);
@@ -1425,25 +1447,28 @@ fn from_crt_components_rejects_inconsistent_parts() {
     let cases: alloc::vec::Vec<(&str, [BoxedUint; 8], Error)> = alloc::vec![
         // n
         ("n ≠ p·q", with(0, other.n.clone()), Error::InvalidKey),
-        ("n even", with(0, n.add(&one)), Error::InvalidKey),
+        ("n even", with(0, n.add(&one)), Error::EvenModulus),
         (
             "n too small",
             with(0, BoxedUint::from_u64(0xffff_fff1)),
-            Error::InvalidLength
+            Error::ModulusBits {
+                bits: 32,
+                policy: RsaPolicy::LEGACY
+            }
         ),
         // e
         (
             "e even",
             with(1, BoxedUint::from_u64(65536)),
-            Error::InvalidKey
+            Error::Exponent
         ),
-        ("e = 1", with(1, one.clone()), Error::InvalidKey),
+        ("e = 1", with(1, one.clone()), Error::Exponent),
         (
             "e ≠ the inverse of d",
             with(1, BoxedUint::from_u64(3)),
             Error::InvalidKey
         ),
-        ("e ≥ n", with(1, n.add(&two)), Error::InvalidKey),
+        ("e ≥ n", with(1, n.add(&two)), Error::Exponent),
         // d
         ("d = 0", with(2, BoxedUint::zero(1)), Error::InvalidKey),
         ("d ≥ n", with(2, n.add(&one)), Error::InvalidKey),
@@ -1540,7 +1565,6 @@ stHJrkevmapsUcI1zWxYKH/5C4VKRT7+Tk4P1cVTH8GmOuJQdXAMP6sCAwEAAQ==
 /// (deterministic) PKCS#1 v1.5 signature is byte-identical to it.
 #[test]
 fn insecure_parsers_accept_512_bit_openssl_key() {
-    use crate::der::Error as DerError;
     use crate::test_util::from_hex_vec;
     use crate::x509::AnyPublicKey;
     let ossl_sig = from_hex_vec(
@@ -1550,11 +1574,17 @@ fn insecure_parsers_accept_512_bit_openssl_key() {
 
     assert_eq!(
         BoxedRsaPrivateKey::from_pkcs8_pem(RSA512_PKCS8).err(),
-        Some(DerError::Malformed)
+        Some(Error::ModulusBits {
+            bits: 512,
+            policy: RsaPolicy::DEFAULT
+        })
     );
     assert_eq!(
         BoxedRsaPrivateKey::from_pkcs1_pem(RSA512_PKCS1).err(),
-        Some(DerError::Malformed)
+        Some(Error::ModulusBits {
+            bits: 512,
+            policy: RsaPolicy::DEFAULT
+        })
     );
     assert!(AnyPublicKey::from_spki_pem(RSA512_SPKI).is_err());
 
@@ -1586,7 +1616,10 @@ fn insecure_parsers_accept_512_bit_openssl_key() {
     BoxedRsaPrivateKey::from_pkcs1_der_with_policy(&sk8.to_pkcs1_der(), legacy).unwrap();
     assert_eq!(
         BoxedRsaPublicKey::try_new(pk2.modulus().clone(), pk2.exponent().clone()).err(),
-        Some(Error::InvalidLength)
+        Some(Error::ModulusBits {
+            bits: 512,
+            policy: RsaPolicy::DEFAULT
+        })
     );
     BoxedRsaPublicKey::try_new_with_policy(pk2.modulus().clone(), pk2.exponent().clone(), legacy)
         .unwrap();
@@ -1613,7 +1646,7 @@ fn policy_bounds_primes_and_exponent() {
         ..RsaPolicy::DEFAULT
     };
     assert!(BoxedRsaPrivateKey::from_pkcs1_der_with_policy(&der, &two).is_err());
-    let pk = rsa_test_key_a().to_boxed().public_key();
+    let pk = rsa_test_key_a().public_key();
     let narrow = RsaPolicy {
         max_exponent_bits: 16,
         ..RsaPolicy::DEFAULT
@@ -1621,7 +1654,7 @@ fn policy_bounds_primes_and_exponent() {
     assert!(BoxedRsaPublicKey::from_pkcs1_der_with_policy(&pk.to_pkcs1_der(), &narrow).is_err());
     assert!(matches!(
         BoxedRsaPrivateKey::from_pkcs1_der_with_policy(&der, &narrow),
-        Err(crate::der::Error::Malformed)
+        Err(Error::Exponent)
     ));
     BoxedRsaPublicKey::from_pkcs1_der(&pk.to_pkcs1_der()).unwrap();
 }
@@ -1634,7 +1667,8 @@ fn legacy_floor_is_256_bits() {
     use crate::x509::AnyPublicKey;
     let legacy = &RsaPolicy::LEGACY;
     let mut rng = HmacDrbg::<Sha256>::new(b"insecure-floor", b"nonce", &[]);
-    let sk = BoxedRsaPrivateKey::generate(256, BoxedUint::from_u64(65537), &mut rng, 12);
+    let sk =
+        crate::rsa::fixtures::try_generate(256, BoxedUint::from_u64(65537), &mut rng, 12).unwrap();
     let back = BoxedRsaPrivateKey::from_pkcs1_der_with_policy(&sk.to_pkcs1_der(), legacy).unwrap();
     assert!(bool::from(back.modulus().ct_eq(sk.modulus())));
     let spki = AnyPublicKey::Rsa(sk.public_key()).to_spki_der();
@@ -1649,7 +1683,10 @@ fn legacy_floor_is_256_bits() {
     assert_eq!(n.bit_len(), 255);
     assert_eq!(
         BoxedRsaPublicKey::try_new_with_policy(n, BoxedUint::from_u64(65537), legacy).err(),
-        Some(Error::InvalidLength)
+        Some(Error::ModulusBits {
+            bits: 255,
+            policy: *legacy
+        })
     );
     // An even exponent is still refused.
     let pk = sk.public_key();
@@ -1660,7 +1697,7 @@ fn legacy_floor_is_256_bits() {
             legacy
         )
         .err(),
-        Some(Error::InvalidKey)
+        Some(Error::Exponent)
     );
 }
 
@@ -1737,7 +1774,8 @@ fn cached_blinding_pairs_are_consistent() {
 fn raw_round_trips_across_sizes() {
     for bits in [512usize, 768, 1024, 1031, 1536, 2048, 2049] {
         let mut rng = HmacDrbg::<Sha256>::new(b"sizes", &bits.to_be_bytes(), &[]);
-        let key = BoxedRsaPrivateKey::generate(bits, BoxedUint::from_u64(65537), &mut rng, 4);
+        let key = crate::rsa::fixtures::try_generate(bits, BoxedUint::from_u64(65537), &mut rng, 4)
+            .unwrap();
         let pk = key.public_key();
         let k = key.k;
         for j in 0..3u8 {
@@ -1774,4 +1812,49 @@ fn concurrent_signing_with_shared_cache() {
     for h in handles {
         h.join().unwrap();
     }
+}
+
+#[test]
+fn blinded_and_unblinded_raw_results_agree() {
+    let key = rsa_test_key_a();
+    let plain = boxed_priv();
+    let c = BoxedUint::from_be_bytes(b"some-message-bytes-for-the-rsa-private-op-1234567");
+    let expected = raw_private_blinded_boxed(&plain, &c, &[0; 16]);
+    for k in [&key, &key.clone()] {
+        for salt in [[0; 16], [7; 16]] {
+            assert_eq!(raw_private_blinded_boxed(k, &c, &salt), expected);
+        }
+    }
+    let small = BoxedUint::from_u64(5);
+    assert_eq!(
+        raw_private_blinded_boxed(&key, &key.n.add(&small), &[7; 16]),
+        raw_private_blinded_boxed(&key, &small, &[7; 16])
+    );
+}
+
+#[test]
+#[ignore = "slow in debug"]
+fn keygen_roundtrip_rsa2048() {
+    let mut rng = HmacDrbg::<Sha256>::new(b"rsa-keygen-test", b"nonce", &[]);
+    let e = BoxedUint::from_u64(65537);
+    let key = crate::rsa::fixtures::try_generate(2048, e.clone(), &mut rng, 16).unwrap();
+    assert!(key.modulus().is_odd());
+    assert_eq!(key.exponent(), &e);
+    assert_eq!(key.modulus().bit_len(), 2048);
+    let m = BoxedUint::from_u64(0x0123_4567_89ab_cdef).to_be_bytes(256);
+    let c = raw_public(&key.public_key(), &m).unwrap();
+    assert_ne!(c, m);
+    assert_eq!(raw_private(&key, &c).unwrap(), m);
+}
+/// The blinding salt carries real entropy on any target with an OS
+/// CSPRNG: the operation counter alone starts at 0 on every parse, is
+/// copied by `Clone`, and is inherited across `fork(2)`, so without the
+/// salt the whole blinder sequence is predictable and replayable.
+#[cfg(any(unix, windows))]
+#[test]
+fn ambient_salts_are_random_where_an_os_csprng_exists() {
+    let a = crate::rsa::private_op::ambient_salt();
+    let b = crate::rsa::private_op::ambient_salt();
+    assert_ne!(*a, [0u8; 16], "salt must not be all-zero on a hosted build");
+    assert_ne!(*a, *b, "per-operation salts must differ");
 }

@@ -7,7 +7,7 @@
 
 mod oid;
 mod pem;
-pub(crate) mod pkcs8;
+pub mod pkcs8;
 mod writer;
 
 pub use oid::{encode_oid_arcs, oid_tlv, parse_oid};

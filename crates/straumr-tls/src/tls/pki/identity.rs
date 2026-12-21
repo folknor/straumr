@@ -113,7 +113,7 @@ mod tests {
     #[test]
     fn hostname_san_and_cn() {
         let rsa_key = rsa_test_key_a();
-        let any_key = crate::x509::AnyPrivateKey::Rsa(rsa_key.to_boxed());
+        let any_key = crate::x509::AnyPrivateKey::Rsa(rsa_key.clone());
         // SAN cert: matches SAN entries (incl. wildcard), ignores CN.
         let san_cert = Certificate::self_signed_with_sans(
             &any_key,
@@ -156,7 +156,7 @@ mod tests {
             CertSigner, GeneralName, KeyUsageBits,
             extension::{basic_constraints, key_usage, subject_alt_name},
         };
-        let rsa_key = rsa_test_key_a().to_boxed();
+        let rsa_key = rsa_test_key_a();
         let signer = CertSigner::Rsa(&rsa_key);
         let exts = [
             basic_constraints(false, None),
@@ -235,7 +235,7 @@ mod tests {
             assert_eq!(parse_ipv4(bad), None, "{bad:?}");
         }
 
-        let rsa_key = rsa_test_key_a().to_boxed();
+        let rsa_key = rsa_test_key_a();
         let signer = CertSigner::Rsa(&rsa_key);
         let cert = Certificate::self_signed_with_extensions(
             &signer,

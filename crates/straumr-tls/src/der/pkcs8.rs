@@ -1,5 +1,7 @@
 //! Borrowed RFC 5958 OneAsymmetricKey. The private octets never leave the
 //! caller's buffer until the algorithm-specific decoder imports the key.
+pub mod pbes2;
+
 use super::{Error, Reader, parse_oid, tag};
 use alloc::vec::Vec;
 

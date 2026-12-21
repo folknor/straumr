@@ -228,6 +228,8 @@ pub enum Error {
     Der(crate::der::Error),
     /// An RSA error (e.g. signature verification failure).
     Rsa(crate::rsa::Error),
+    /// Elliptic curve encoding or key validation failed.
+    Ec(crate::ec::Error),
     /// An identity could not obtain entropy.
     Entropy(crate::rng::RngError),
     /// The certificate uses an algorithm this implementation does not support.
@@ -263,6 +265,7 @@ impl core::fmt::Display for Error {
         match self {
             Error::Der(e) => write!(f, "X.509 DER error: {e}"),
             Error::Entropy(e) => e.fmt(f),
+            Error::Ec(e) => e.fmt(f),
             Error::Rsa(e) => write!(f, "X.509 RSA error: {e}"),
             Error::UnsupportedAlgorithm => f.write_str("unsupported X.509 algorithm"),
             Error::Malformed => f.write_str("malformed X.509 certificate"),
@@ -311,7 +314,6 @@ pub(crate) fn algorithm_identifier(algorithm: &[u64], null_params: bool) -> Vec<
 }
 
 mod identity;
-pub use identity::Ps256Signer;
 
 /// An unsupported critical extension. Inspect its arcs explicitly.
 /// Peer-supplied identifiers are excluded from diagnostic formatting.

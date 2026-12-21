@@ -312,7 +312,7 @@ pub fn encrypt(
 
 /// Decrypts the encrypted-PKCS#8 envelope with `password` under
 /// [`Pbes2Limits::DEFAULT`]. Returns the inner unencrypted PKCS#8 DER bytes.
-pub fn decrypt(encrypted_pkcs8_der: &[u8], password: &[u8]) -> Result<Vec<u8>, Error> {
+pub fn decrypt(encrypted_pkcs8_der: &[u8], password: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
     decrypt_with_limits(encrypted_pkcs8_der, password, &Pbes2Limits::DEFAULT)
 }
 
@@ -324,7 +324,7 @@ pub fn decrypt_with_limits(
     encrypted_pkcs8_der: &[u8],
     password: &[u8],
     limits: &Pbes2Limits,
-) -> Result<Vec<u8>, Error> {
+) -> Result<Zeroizing<Vec<u8>>, Error> {
     // ---- Outer SEQUENCE ----
     let mut reader = Reader::new(encrypted_pkcs8_der);
     let mut outer = reader.read_sequence().map_err(|_| Error::BadEncoding)?;
@@ -370,7 +370,7 @@ pub fn decrypt_with_limits(
             drop(key);
             gcm.try_decrypt(nonce, &[], &mut buf, &tag)
                 .map_err(|_| Error::Decryption)?;
-            Ok(buf.into_plain())
+            Ok(buf)
         }
         CipherParams::Aes256Cbc { iv } => {
             if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
@@ -386,7 +386,7 @@ pub fn decrypt_with_limits(
             let len = crate::ct::pkcs7_unpad(&buf).ok_or(Error::Decryption)?;
             crate::zeroize::Zeroize::zeroize(&mut buf[len..]);
             buf.truncate(len);
-            Ok(buf.into_plain())
+            Ok(buf)
         }
     }
 }
@@ -406,7 +406,7 @@ pub fn encrypt_pem(
 }
 
 /// PEM-wrapped variant of [`decrypt`].
-pub fn decrypt_pem(pem: &str, password: &[u8]) -> Result<Vec<u8>, Error> {
+pub fn decrypt_pem(pem: &str, password: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
     let der = pem_decode(pem, PEM_LABEL).map_err(|_| Error::BadEncoding)?;
     decrypt(&der, password)
 }
@@ -664,7 +664,7 @@ mod tests {
         let after = encrypt(&inner, b"pass", &params, &mut rng).unwrap();
         let fresh = encrypt(&inner, b"pass", &params, &mut test_rng(b"seed")).unwrap();
         assert_eq!(after, fresh);
-        assert_eq!(decrypt(&after, b"pass"), Ok(inner));
+        assert_eq!(*decrypt(&after, b"pass").unwrap(), inner);
     }
 
     #[test]
@@ -690,7 +690,7 @@ mod tests {
         };
         let blob = encrypt(&inner, b"swordfish", &params, &mut rng).unwrap();
         let out = decrypt(&blob, b"swordfish").unwrap();
-        assert_eq!(out, inner);
+        assert_eq!(*out, inner);
     }
 
     #[test]
@@ -704,7 +704,7 @@ mod tests {
         };
         let blob = encrypt(&inner, b"swordfish", &params, &mut rng).unwrap();
         let out = decrypt(&blob, b"swordfish").unwrap();
-        assert_eq!(out, inner);
+        assert_eq!(*out, inner);
     }
 
     #[test]
@@ -720,7 +720,7 @@ mod tests {
         };
         let blob = encrypt(&inner, b"hunter2", &params, &mut rng).unwrap();
         let out = decrypt(&blob, b"hunter2").unwrap();
-        assert_eq!(out, inner);
+        assert_eq!(*out, inner);
     }
 
     #[test]
@@ -733,7 +733,7 @@ mod tests {
             salt_len: 16,
         };
         let blob = encrypt(&inner, b"correct", &params, &mut rng).unwrap();
-        assert_eq!(decrypt(&blob, b"wrong"), Err(Error::Decryption));
+        assert_eq!(decrypt(&blob, b"wrong").map(|_| ()), Err(Error::Decryption));
     }
 
     #[test]
@@ -748,7 +748,7 @@ mod tests {
         let blob = encrypt(&inner, b"correct", &params, &mut rng).unwrap();
         // CBC has no MAC; wrong password yields garbled bytes whose padding
         // is overwhelmingly likely to be invalid -> Decryption.
-        assert_eq!(decrypt(&blob, b"wrong"), Err(Error::Decryption));
+        assert_eq!(decrypt(&blob, b"wrong").map(|_| ()), Err(Error::Decryption));
     }
 
     #[test]
@@ -767,7 +767,7 @@ mod tests {
         // few bytes earlier to also exercise the ciphertext path.
         let n = blob.len();
         blob[n - 20] ^= 0x01;
-        assert_eq!(decrypt(&blob, b"pass"), Err(Error::Decryption));
+        assert_eq!(decrypt(&blob, b"pass").map(|_| ()), Err(Error::Decryption));
     }
 
     #[test]
@@ -796,7 +796,10 @@ mod tests {
             }
             idx += 1;
         }
-        assert_eq!(decrypt(&tampered, b"pass"), Err(Error::Decryption));
+        assert_eq!(
+            decrypt(&tampered, b"pass").map(|_| ()),
+            Err(Error::Decryption)
+        );
     }
 
     /// Handcraft an EncryptedPrivateKeyInfo with PBKDF2 iterations = 100
@@ -825,7 +828,7 @@ mod tests {
         let ct = alloc::vec![0u8; 16];
         let blob = encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat());
         assert_eq!(
-            decrypt(&blob, b"x"),
+            decrypt(&blob, b"x").map(|_| ()),
             Err(Error::IterationsOutOfRange {
                 iterations: 100,
                 min: 10_000,
@@ -838,7 +841,7 @@ mod tests {
         };
         // Past the parameter checks, the garbage ciphertext fails instead.
         assert_eq!(
-            decrypt_with_limits(&blob, b"x", &lenient),
+            decrypt_with_limits(&blob, b"x", &lenient).map(|_| ()),
             Err(Error::Decryption)
         );
         let gcm_only = Pbes2Limits {
@@ -846,7 +849,7 @@ mod tests {
             ..lenient
         };
         assert_eq!(
-            decrypt_with_limits(&blob, b"x", &gcm_only),
+            decrypt_with_limits(&blob, b"x", &gcm_only).map(|_| ()),
             Err(Error::UnsupportedAlgorithm)
         );
     }
@@ -878,13 +881,16 @@ mod tests {
             let ct = alloc::vec![0u8; 16];
             encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat())
         };
-        assert_eq!(decrypt(&build(&[]), b"x"), Err(Error::WeakKdfParameters));
         assert_eq!(
-            decrypt(&build(&[0; 7]), b"x"),
+            decrypt(&build(&[]), b"x").map(|_| ()),
             Err(Error::WeakKdfParameters)
         );
         assert_eq!(
-            decrypt(&build(&[0; Pbes2Params::MAX_SALT_LEN + 1]), b"x"),
+            decrypt(&build(&[0; 7]), b"x").map(|_| ()),
+            Err(Error::WeakKdfParameters)
+        );
+        assert_eq!(
+            decrypt(&build(&[0; Pbes2Params::MAX_SALT_LEN + 1]), b"x").map(|_| ()),
             Err(Error::ExcessiveKdfParameters)
         );
         let legacy = Pbes2Limits {
@@ -892,10 +898,13 @@ mod tests {
             ..Pbes2Limits::DEFAULT
         };
         assert_eq!(
-            decrypt_with_limits(&build(&[0; 7]), b"x", &legacy),
+            decrypt_with_limits(&build(&[0; 7]), b"x", &legacy).map(|_| ()),
             Err(Error::Decryption)
         );
-        assert_eq!(decrypt(&build(&[7u8; 16]), b"x"), Err(Error::Decryption));
+        assert_eq!(
+            decrypt(&build(&[7u8; 16]), b"x").map(|_| ()),
+            Err(Error::Decryption)
+        );
     }
 
     /// Handcraft an EncryptedPrivateKeyInfo with PBKDF2 iterations far
@@ -924,7 +933,7 @@ mod tests {
         let ct = alloc::vec![0u8; 16];
         let blob = encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat());
         assert!(matches!(
-            decrypt(&blob, b"x"),
+            decrypt(&blob, b"x").map(|_| ()),
             Err(Error::IterationsOutOfRange {
                 iterations: 2_100_000_000,
                 ..
@@ -952,7 +961,7 @@ mod tests {
         let outer_algid = encode_sequence(&[oid_tlv(OID_PBES2), pbes2_params].concat());
         let blob = encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat());
         assert!(matches!(
-            decrypt(&blob, b"x"),
+            decrypt(&blob, b"x").map(|_| ()),
             Err(Error::IterationsOutOfRange { .. })
         ));
     }
@@ -993,18 +1002,21 @@ mod tests {
             encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat())
         };
         assert_eq!(
-            decrypt(&build(None), b"x"),
+            decrypt(&build(None), b"x").map(|_| ()),
             Err(Error::UnsupportedAlgorithm),
             "absent aes-ICVlen is DEFAULT 12"
         );
         assert_eq!(
-            decrypt(&build(Some(12)), b"x"),
+            decrypt(&build(Some(12)), b"x").map(|_| ()),
             Err(Error::UnsupportedAlgorithm),
             "explicit 12-byte ICV"
         );
         // Explicit 16 passes the parameter checks; the garbage ciphertext
         // then fails authentication instead.
-        assert_eq!(decrypt(&build(Some(16)), b"x"), Err(Error::Decryption));
+        assert_eq!(
+            decrypt(&build(Some(16)), b"x").map(|_| ()),
+            Err(Error::Decryption)
+        );
     }
 
     /// Handcraft an EncryptedPrivateKeyInfo with HMAC-SHA-1 PRF - we
@@ -1031,7 +1043,10 @@ mod tests {
         let outer_algid = encode_sequence(&[oid_tlv(OID_PBES2), pbes2_params].concat());
         let ct = alloc::vec![0u8; 16];
         let blob = encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat());
-        assert_eq!(decrypt(&blob, b"x"), Err(Error::UnsupportedAlgorithm));
+        assert_eq!(
+            decrypt(&blob, b"x").map(|_| ()),
+            Err(Error::UnsupportedAlgorithm)
+        );
     }
 
     /// Outer algorithm OID != PBES2 -> UnsupportedAlgorithm.
@@ -1042,7 +1057,10 @@ mod tests {
         let outer_algid = encode_sequence(&[oid_tlv(pbes1), crate::der::encode_null()].concat());
         let ct = alloc::vec![0u8; 16];
         let blob = encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat());
-        assert_eq!(decrypt(&blob, b"x"), Err(Error::UnsupportedAlgorithm));
+        assert_eq!(
+            decrypt(&blob, b"x").map(|_| ()),
+            Err(Error::UnsupportedAlgorithm)
+        );
     }
 
     /// Inner cipher AES-128-CBC -> UnsupportedAlgorithm.
@@ -1068,7 +1086,10 @@ mod tests {
         let outer_algid = encode_sequence(&[oid_tlv(OID_PBES2), pbes2_params].concat());
         let ct = alloc::vec![0u8; 16];
         let blob = encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat());
-        assert_eq!(decrypt(&blob, b"x"), Err(Error::UnsupportedAlgorithm));
+        assert_eq!(
+            decrypt(&blob, b"x").map(|_| ()),
+            Err(Error::UnsupportedAlgorithm)
+        );
     }
 
     #[test]
@@ -1087,16 +1108,19 @@ mod tests {
                 .ends_with("-----END ENCRYPTED PRIVATE KEY-----")
         );
         let out = decrypt_pem(&pem, b"pass").unwrap();
-        assert_eq!(out, inner);
+        assert_eq!(*out, inner);
     }
 
     #[test]
     fn rejects_bad_pem() {
         // Not a PEM at all.
-        assert_eq!(decrypt_pem("not pem", b"x"), Err(Error::BadEncoding));
+        assert_eq!(
+            decrypt_pem("not pem", b"x").map(|_| ()),
+            Err(Error::BadEncoding)
+        );
         // Wrong label.
         let pem = "-----BEGIN PRIVATE KEY-----\nZm9v\n-----END PRIVATE KEY-----\n";
-        assert_eq!(decrypt_pem(pem, b"x"), Err(Error::BadEncoding));
+        assert_eq!(decrypt_pem(pem, b"x").map(|_| ()), Err(Error::BadEncoding));
     }
 
     /// `integer_to_u32` accepts every valid DER non-negative INTEGER body
@@ -1188,7 +1212,7 @@ mod tests {
         let outer_algid = encode_sequence(&[oid_tlv(OID_PBES2), pbes2_params].concat());
         let ct = alloc::vec![0u8; 16];
         let blob = encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat());
-        assert_eq!(decrypt(&blob, b"x"), Err(Error::BadEncoding));
+        assert_eq!(decrypt(&blob, b"x").map(|_| ()), Err(Error::BadEncoding));
     }
 
     /// Round-trip with an iteration count whose minimal encoding carries a
@@ -1205,6 +1229,6 @@ mod tests {
         };
         let blob = encrypt(&inner, b"swordfish", &params, &mut rng).unwrap();
         let out = decrypt(&blob, b"swordfish").unwrap();
-        assert_eq!(out, inner);
+        assert_eq!(*out, inner);
     }
 }

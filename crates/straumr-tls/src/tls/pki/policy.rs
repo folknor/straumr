@@ -498,7 +498,7 @@ mod tests {
     use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
     use crate::tls::pki::search::{ChainPurpose, CheckTime, Verifier};
     use crate::tls::pki::store::RootCertStore;
-    use crate::tls::pki::test_support::{boxed, validity};
+    use crate::tls::pki::test_support::validity;
     use crate::x509::extension;
     use crate::x509::{CertSigner, Certificate, DistinguishedName, Extension, Time};
     use alloc::vec;
@@ -522,8 +522,6 @@ mod tests {
         let root_k = rsa_test_key_a();
         let int_k = rsa_test_key_b();
         let leaf_k = rsa_test_key_b();
-        let root_b = boxed(&root_k);
-        let int_b = boxed(&int_k);
 
         let root_name = DistinguishedName::common_name("Policy Root");
         let int_name = DistinguishedName::common_name("Policy Intermediate");
@@ -536,10 +534,10 @@ mod tests {
         let mut int_all = vec![extension::basic_constraints(true, None)];
         int_all.extend_from_slice(int_exts);
         let intermediate = Certificate::issue_with_extensions(
-            &CertSigner::Rsa(&root_b),
+            &CertSigner::Rsa(&root_k),
             &root_name,
             &int_name,
-            &crate::x509::AnyPublicKey::Rsa(int_b.public_key()),
+            &crate::x509::AnyPublicKey::Rsa(int_k.public_key()),
             &validity(),
             2,
             &int_all,
@@ -553,10 +551,10 @@ mod tests {
         ];
         leaf_all.extend_from_slice(leaf_exts);
         let leaf = Certificate::issue_with_extensions(
-            &CertSigner::Rsa(&int_b),
+            &CertSigner::Rsa(&int_k),
             &int_name,
             &leaf_name,
-            &crate::x509::AnyPublicKey::Rsa(boxed(&leaf_k).public_key()),
+            &crate::x509::AnyPublicKey::Rsa(leaf_k.public_key()),
             &validity(),
             3,
             &leaf_all,
@@ -592,7 +590,7 @@ mod tests {
         let mut extensions = vec![extension::basic_constraints(true, None)];
         extensions.extend_from_slice(extra);
         Certificate::self_signed_with_extensions(
-            &CertSigner::Rsa(&boxed(&rsa_test_key_a())),
+            &CertSigner::Rsa(&rsa_test_key_a()),
             &DistinguishedName::common_name("Policy Root"),
             &validity(),
             1,
@@ -1081,8 +1079,7 @@ mod tests {
         leaf_exts: &[Extension],
     ) -> (RootCertStore, Vec<Vec<u8>>) {
         let root_k = rsa_test_key_a();
-        let root_b = boxed(&root_k);
-        let ca_b = boxed(&rsa_test_key_b());
+        let ca_b = rsa_test_key_b();
         let root_name = DistinguishedName::common_name("Policy Root");
         let root = Certificate::self_signed(&root_k, &root_name, &validity(), 1, true).unwrap();
 
@@ -1090,7 +1087,7 @@ mod tests {
         int_all.extend_from_slice(int_exts);
         let mut top_down: Vec<Vec<u8>> = Vec::new();
         let mut issuer_name = root_name;
-        let mut signer: &BoxedRsaPrivateKey = &root_b;
+        let mut signer: &BoxedRsaPrivateKey = &root_k;
         for i in 0..intermediates {
             let name = DistinguishedName::common_name(&alloc::format!("Policy Intermediate {i}"));
             let cert = Certificate::issue_with_extensions(
@@ -1224,7 +1221,7 @@ mod tests {
         );
 
         // Boundary of the parse caps, on a self-signed cert.
-        let key = boxed(&rsa_test_key_a());
+        let key = rsa_test_key_a();
         let build = |exts: &[Extension]| {
             Certificate::self_signed_with_extensions(
                 &CertSigner::Rsa(&key),

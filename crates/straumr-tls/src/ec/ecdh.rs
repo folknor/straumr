@@ -38,6 +38,18 @@ mod tests {
     }
 
     #[test]
+    fn rejects_peer_on_a_different_curve() {
+        let local = BoxedEcdhPrivateKey::from_bytes(CurveId::P256, &[1]).unwrap();
+        let peer = BoxedEcdhPrivateKey::from_bytes(CurveId::P384, &[1])
+            .unwrap()
+            .public_key();
+        assert_eq!(
+            local.diffie_hellman(&peer),
+            Err(crate::ec::Error::InvalidInput)
+        );
+    }
+
+    #[test]
     fn alice_bob_agree() {
         let mut rng = HmacDrbg::<Sha256>::new(b"ecdh-agree", b"nonce", &[]);
         let alice = crate::ec::BoxedEcdhPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();

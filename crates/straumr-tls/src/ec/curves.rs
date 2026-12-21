@@ -31,6 +31,17 @@ pub(super) struct Params {
 }
 
 impl CurveId {
+    /// Preferred ECDSA digest for signing on this curve. Verification
+    /// permissions for other pairings belong to the signature registry.
+    pub const fn natural_hash(self) -> crate::hash::HashId {
+        use crate::hash::HashId;
+        match self {
+            Self::P256 => HashId::Sha256,
+            Self::P384 => HashId::Sha384,
+            Self::P521 => HashId::Sha512,
+        }
+    }
+
     pub(super) const fn params(self) -> Params {
         match self {
             CurveId::P256 => Params {

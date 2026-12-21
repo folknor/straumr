@@ -437,7 +437,7 @@ impl AnyPublicKey {
             let key_bits = spki.read_bit_string()?;
             spki.finish()?;
             Ok(AnyPublicKey::Ecdsa(
-                BoxedEcdsaPublicKey::from_sec1(curve, key_bits).map_err(|_| Error::Malformed)?,
+                BoxedEcdsaPublicKey::from_sec1(curve, key_bits).map_err(Error::Ec)?,
             ))
         } else if alg.as_slice() == oid::ID_ED25519 {
             // RFC 8410 §3: AlgorithmIdentifier MUST be the bare OID - no
@@ -575,6 +575,8 @@ impl AnyPublicKey {
 
 #[cfg(test)]
 mod tests {
+    use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec};
+
     use super::*;
     use crate::ec::BoxedEcdsaPrivateKey;
     use crate::hash::{Sha256, Sha384, Sha512};
@@ -591,6 +593,42 @@ mod tests {
         ] {
             assert_eq!(curve.named_curve_oid(), arcs);
         }
+    }
+
+    #[test]
+    fn spki_keeps_policy_and_encoding_errors_distinct() {
+        let spki =
+            |alg: Vec<u8>, bits: &[u8]| encode_sequence(&[alg, encode_bit_string(bits)].concat());
+        let rsa = |key: &[u8]| {
+            AnyPublicKey::from_spki_der(&spki(algorithm_identifier(oid::RSA_ENCRYPTION, true), key))
+                .err()
+        };
+        let huge = encode_sequence(&[encode_integer(&[0xff; 2500]), encode_integer(&[3])].concat());
+        assert_eq!(
+            rsa(&huge),
+            Some(Error::Rsa(crate::rsa::Error::ModulusBits {
+                bits: 20000,
+                policy: RsaPolicy::DEFAULT
+            }))
+        );
+        assert!(matches!(
+            rsa(&huge[..huge.len() - 1]),
+            Some(Error::Rsa(crate::rsa::Error::Der(_)))
+        ));
+        let ec = |point: &[u8]| {
+            AnyPublicKey::from_spki_der(&spki(
+                encode_sequence(&[oid_tlv(oid::EC_PUBLIC_KEY), oid_tlv(oid::PRIME256V1)].concat()),
+                point,
+            ))
+            .err()
+        };
+        let mut point = [0; 65];
+        point[0] = 4;
+        assert_eq!(ec(&point), Some(Error::Ec(crate::ec::Error::InvalidInput)));
+        assert_eq!(
+            ec(&point[..64]),
+            Some(Error::Ec(crate::ec::Error::Malformed))
+        );
     }
 
     #[test]
@@ -860,10 +898,14 @@ mod tests {
     fn rsa_pss_key_dispatches_only_to_matching_pss_entries() {
         let sk = rsa_test_key_a();
         let mut rng = HmacDrbg::<Sha256>::new(b"spki-pss-dispatch", b"n", &[]);
-        let pss256 = sk.sign_pss::<Sha256, _>(b"hi", &mut rng).unwrap();
-        let pss384 = sk.sign_pss::<Sha384, _>(b"hi", &mut rng).unwrap();
-        let pss256_salt20 = sk
-            .sign_pss_with_salt_len::<Sha256, _>(b"hi", 20, &mut rng)
+        let pss256 = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
+            .sign(&sk, b"hi", &mut rng)
+            .unwrap();
+        let pss384 = PssSpec::<Mgf1Scheme<Sha384>>::new(PssSalt::Digest)
+            .sign(&sk, b"hi", &mut rng)
+            .unwrap();
+        let pss256_salt20 = PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Exact(20))
+            .sign(&sk, b"hi", &mut rng)
             .unwrap();
         let pkcs1 = sk.sign_pkcs1v15::<Sha256>(b"hi").unwrap();
         let key = boxed_rsa_a();
@@ -987,8 +1029,8 @@ mod tests {
         assert!(odd.signature_algorithm(&alg256).is_none());
         assert!(odd.verify(&alg256, b"hi", &pss256).is_err());
         let odd_alg = SignatureAlgorithmIdentifier::rsa_pss(odd_params);
-        let pss256_mgf384 = sk
-            .sign_pss_mgf::<Sha256, Sha384, _>(b"hi", &mut rng)
+        let pss256_mgf384 = PssSpec::<Mgf1Scheme<Sha256, Sha384>>::new(PssSalt::Digest)
+            .sign(&sk, b"hi", &mut rng)
             .unwrap();
         for k in [&plain, &unrestricted, &odd] {
             assert_eq!(

@@ -175,6 +175,12 @@ impl Ed25519PrivateKey {
     /// Parses a PKCS#8 `OneAsymmetricKey` DER structure.
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, crate::der::Error> {
         let info = crate::der::pkcs8::PrivateKeyInfo::parse(der)?;
+        Self::from_pkcs8_info(&info)
+    }
+
+    pub(crate) fn from_pkcs8_info(
+        info: &crate::der::pkcs8::PrivateKeyInfo<'_>,
+    ) -> Result<Self, crate::der::Error> {
         let key = Self::from_bytes(*info.curve_private_key(ED25519_OID)?);
         if info
             .public_key
@@ -194,15 +200,15 @@ impl Ed25519PrivateKey {
 
     /// Encrypts the PKCS#8 encoding under PBES2 (RFC 5958 §3 + RFC 8018
     /// §6.2) with caller-supplied parameters, returning the DER-encoded
-    /// `EncryptedPrivateKeyInfo`. Errors as [`crate::kdf::pbes2::encrypt`].
+    /// `EncryptedPrivateKeyInfo`. Errors as [`crate::der::pkcs8::pbes2::encrypt`].
     pub fn to_pkcs8_der_encrypted(
         &self,
         password: &[u8],
-        params: &crate::kdf::pbes2::Pbes2Params,
+        params: &crate::der::pkcs8::pbes2::Pbes2Params,
         rng: &mut impl crate::rng::RngCore,
-    ) -> Result<alloc::vec::Vec<u8>, crate::kdf::pbes2::Error> {
+    ) -> Result<alloc::vec::Vec<u8>, crate::der::pkcs8::pbes2::Error> {
         let der = crate::zeroize::Zeroizing::new(self.to_pkcs8_der());
-        crate::kdf::pbes2::encrypt(&der, password, params, rng)
+        crate::der::pkcs8::pbes2::encrypt(&der, password, params, rng)
     }
 
     /// PEM-wrapped variant of [`Self::to_pkcs8_der_encrypted`]
@@ -210,11 +216,11 @@ impl Ed25519PrivateKey {
     pub fn to_pkcs8_pem_encrypted(
         &self,
         password: &[u8],
-        params: &crate::kdf::pbes2::Pbes2Params,
+        params: &crate::der::pkcs8::pbes2::Pbes2Params,
         rng: &mut impl crate::rng::RngCore,
-    ) -> Result<alloc::string::String, crate::kdf::pbes2::Error> {
+    ) -> Result<alloc::string::String, crate::der::pkcs8::pbes2::Error> {
         let der = crate::zeroize::Zeroizing::new(self.to_pkcs8_der());
-        crate::kdf::pbes2::encrypt_pem(&der, password, params, rng)
+        crate::der::pkcs8::pbes2::encrypt_pem(&der, password, params, rng)
     }
 
     /// Parses an `EncryptedPrivateKeyInfo` DER and decrypts it back to a
@@ -224,19 +230,16 @@ impl Ed25519PrivateKey {
         password: &[u8],
     ) -> Result<Self, crate::der::Error> {
         // The decrypted PrivateKeyInfo is wiped once the key has been read.
-        let inner = crate::zeroize::Zeroizing::new(
-            crate::kdf::pbes2::decrypt(der, password).map_err(|_| crate::der::Error::Malformed)?,
-        );
+        let inner = crate::der::pkcs8::pbes2::decrypt(der, password)
+            .map_err(|_| crate::der::Error::Malformed)?;
         Self::from_pkcs8_der(&inner)
     }
 
     #[cfg(test)]
     /// PEM-wrapped variant of [`Self::from_pkcs8_der_encrypted`].
     pub fn from_pkcs8_pem_encrypted(pem: &str, password: &[u8]) -> Result<Self, crate::der::Error> {
-        let inner = crate::zeroize::Zeroizing::new(
-            crate::kdf::pbes2::decrypt_pem(pem, password)
-                .map_err(|_| crate::der::Error::Malformed)?,
-        );
+        let inner = crate::der::pkcs8::pbes2::decrypt_pem(pem, password)
+            .map_err(|_| crate::der::Error::Malformed)?;
         Self::from_pkcs8_der(&inner)
     }
 }

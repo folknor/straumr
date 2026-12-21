@@ -20,7 +20,7 @@ fn hmac_case<D: Digest>(group: &Fields, case: &Fields) -> Outcome {
     let tag_len = usize::try_from(group.int("tagSize")).unwrap() / 8;
     let full = Hmac::<D>::mac(&key, &msg);
     let full = full.as_ref();
-    let verified = bool::from(Hmac::<D>::new(&key).chain(&msg).verify(&tag));
+    let verified = Hmac::<D>::new(&key).chain(&msg).verify(&tag).declassify();
     if tag.len() != tag_len || tag.len() > full.len() {
         assert!(
             !verified,
@@ -148,7 +148,7 @@ pbkdf2_tests! {
 // derives the AES key, AES-CBC with PKCS#7 padding encrypts `msg` under
 // `iv` - not a PKCS#8 `EncryptedPrivateKeyInfo`. They are checked as that
 // composition through the public `pbkdf2` + `Cbc` API in both
-// directions. The crate's PKCS#8 wrapper (`kdf::pbes2::decrypt`) cannot
+// directions. The crate's PKCS#8 wrapper (`der::pkcs8::pbes2::decrypt`) cannot
 // accept any of them: every case uses 4096 iterations and the wrapper's
 // documented floor is `Pbes2Limits::DEFAULT.min_iterations` (`Error::IterationsOutOfRange`), and it only
 // speaks HMAC-SHA-256/512 with AES-256. For the two files inside its
@@ -215,15 +215,15 @@ fn pbes2_case<D: Digest, const N: usize>(new: fn(&[u8; N]) -> AesKey, case: &Fie
 }
 
 /// Wraps a case in an `EncryptedPrivateKeyInfo` with the given PBKDF2 PRF
-/// OID and `aes256-CBC-PAD`, and checks `kdf::pbes2::decrypt` applies its
+/// OID and `aes256-CBC-PAD`, and checks `der::pkcs8::pbes2::decrypt` applies its
 /// iteration-count floor (or, should a vector ever clear it, decrypts).
 ///
 /// The OIDs here (PBKDF2, aes256-CBC-PAD, PBES2 and the PRFs passed in) are
-/// spelled out on purpose rather than taken from `kdf::pbes2`: an oracle
+/// spelled out on purpose rather than taken from `der::pkcs8::pbes2`: an oracle
 /// that read the decoder's own constants would agree with a wrong one.
 fn pbes2_pkcs8_check(prf_oid: &[u64], case: &Fields) {
+    use crate::der::pkcs8::pbes2::{self, Error};
     use crate::der::{encode_integer, encode_null, encode_octet_string, encode_sequence, oid_tlv};
-    use crate::kdf::pbes2::{self, Error};
     let iterations = case.int("iterationCount");
     let prf = encode_sequence(&[oid_tlv(prf_oid), encode_null()].concat());
     let pbkdf2_params = encode_sequence(
@@ -261,8 +261,8 @@ fn pbes2_pkcs8_check(prf_oid: &[u64], case: &Fields) {
         Ok(case.hex("msg"))
     };
     assert_eq!(
-        pbes2::decrypt(&blob, &case.hex("password")),
-        expected,
+        pbes2::decrypt(&blob, &case.hex("password")).as_deref(),
+        expected.as_ref(),
         "tcId {}: pbes2::decrypt",
         case.tc_id()
     );

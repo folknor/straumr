@@ -48,7 +48,7 @@ impl<T> CtOption<T> {
     #[track_caller]
     pub fn unwrap(self) -> T {
         assert!(
-            self.is_some.unwrap_u8() == 1,
+            self.is_some.declassify(),
             "called `CtOption::unwrap` on a `None` value"
         );
         self.value
@@ -65,7 +65,7 @@ impl<T> CtOption<T> {
     #[inline]
     #[track_caller]
     pub fn expect(self, msg: &str) -> T {
-        assert!(self.is_some.unwrap_u8() == 1, "{msg}");
+        assert!(self.is_some.declassify(), "{msg}");
         self.value
     }
 
@@ -77,7 +77,7 @@ impl<T> CtOption<T> {
     /// to hand the result to non-constant-time code).
     #[inline]
     pub fn into_option(self) -> Option<T> {
-        if bool::from(self.is_some) {
+        if self.is_some.declassify() {
             Some(self.value)
         } else {
             None

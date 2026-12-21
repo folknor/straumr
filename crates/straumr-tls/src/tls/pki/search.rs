@@ -570,7 +570,7 @@ mod tests {
     #[test]
     fn critical_extension_is_local_to_the_refusal() {
         use crate::x509::{CertSigner, Extension};
-        let key = rsa_test_key_a().to_boxed();
+        let key = rsa_test_key_a();
         let cert = Certificate::self_signed_with_extensions(
             &CertSigner::Rsa(&key),
             &DistinguishedName::common_name("unsupported"),

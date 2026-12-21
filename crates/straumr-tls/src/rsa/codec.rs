@@ -7,11 +7,17 @@ use super::{BoxedRsaPrivateKey, BoxedRsaPublicKey, RsaPolicy};
 use crate::bignum::BoxedUint;
 use alloc::vec::Vec;
 
+use crate::Zeroizing;
+use crate::der::{pem_decode, pem_encode};
+use crate::x509::oid::RSA_ENCRYPTION;
+use alloc::string::String;
+const PUBLIC_LABEL: &str = "RSA PUBLIC KEY";
+
 /// PKCS#1 DER for runtime-sized keys.
 impl BoxedRsaPublicKey {
     /// Parses a PKCS#1 `RSAPublicKey` DER structure (`SEQUENCE { n, e }`)
     /// under [`RsaPolicy::DEFAULT`].
-    pub fn from_pkcs1_der(der: &[u8]) -> Result<Self, crate::der::Error> {
+    pub fn from_pkcs1_der(der: &[u8]) -> Result<Self, super::Error> {
         Self::from_pkcs1_der_with_policy(der, &RsaPolicy::DEFAULT)
     }
 
@@ -20,21 +26,17 @@ impl BoxedRsaPublicKey {
     pub fn from_pkcs1_der_with_policy(
         der: &[u8],
         policy: &RsaPolicy,
-    ) -> Result<Self, crate::der::Error> {
+    ) -> Result<Self, super::Error> {
         let mut reader = crate::der::Reader::new(der);
         let mut seq = reader.read_sequence()?;
         let (n, bits) = seq.read_unsigned_integer_bits()?;
         let (e, exponent_bits) = seq.read_unsigned_integer_bits()?;
         seq.finish()?;
         reader.finish()?;
-        if !(policy.min_bits..=policy.max_bits).contains(&bits)
-            || exponent_bits > policy.max_exponent_bits
-        {
-            return Err(crate::der::Error::Malformed);
-        }
+        super::key::check_public_sizes(bits, exponent_bits, policy)?;
         let n = BoxedUint::from_be_bytes(n);
         let e = BoxedUint::from_be_bytes(e);
-        Self::try_new_with_policy(n, e, policy).map_err(|_| crate::der::Error::Malformed)
+        Self::try_new_with_policy(n, e, policy)
     }
 
     /// Encodes the key as a PKCS#1 `RSAPublicKey` DER structure.
@@ -44,11 +46,17 @@ impl BoxedRsaPublicKey {
         let e = self.e.to_be_bytes(self.e.bit_len().div_ceil(8).max(1));
         encode_sequence(&[encode_integer(&n), encode_integer(&e)].concat())
     }
-}
 
-/// DER OID arcs for `rsaEncryption` (RFC 3279 §2.3.1) - shared with the
-/// const-generic encoder in [`super::encoding`].
-use super::encoding::RSA_ENCRYPTION_OID;
+    /// Encodes the key as a PKCS#1 PEM document (`-----BEGIN RSA PUBLIC KEY-----`).
+    pub fn to_pkcs1_pem(&self) -> String {
+        pem_encode(PUBLIC_LABEL, &self.to_pkcs1_der())
+    }
+
+    /// Decodes a PKCS#1 PEM public key.
+    pub fn from_pkcs1_pem(pem: &str) -> Result<Self, super::Error> {
+        Self::from_pkcs1_der(&pem_decode(pem, PUBLIC_LABEL)?)
+    }
+}
 
 /// PKCS#1 DER/PEM for runtime-sized private keys.
 impl BoxedRsaPrivateKey {
@@ -76,7 +84,7 @@ impl BoxedRsaPrivateKey {
     /// INTEGER whose encoding is longer than `n`'s, a prime wider than `n`,
     /// or primes whose bit lengths cannot multiply out to `n`'s are rejected
     /// up front, before any bignum arithmetic runs on them.
-    pub fn from_pkcs1_der(der: &[u8]) -> Result<Self, crate::der::Error> {
+    pub fn from_pkcs1_der(der: &[u8]) -> Result<Self, super::Error> {
         Self::from_pkcs1_der_with_policy(der, &RsaPolicy::DEFAULT)
     }
 
@@ -86,7 +94,7 @@ impl BoxedRsaPrivateKey {
     pub fn from_pkcs1_der_with_policy(
         der: &[u8],
         policy: &RsaPolicy,
-    ) -> Result<Self, crate::der::Error> {
+    ) -> Result<Self, super::Error> {
         let mut reader = crate::der::Reader::new(der);
         let mut seq = reader.read_sequence()?;
         // RFC 8017 A.1.2: `version` is 0 for the two-prime structure, 1 for
@@ -95,27 +103,26 @@ impl BoxedRsaPrivateKey {
         let multi = match seq.read_integer_bytes()? {
             [0] => false,
             [1] => true,
-            _ => return Err(crate::der::Error::Malformed),
+            _ => return Err(crate::der::Error::Malformed.into()),
         };
         let (n_der, modulus_bits) = seq.read_unsigned_integer_bits()?;
         let (e_der, exponent_bits) = seq.read_unsigned_integer_bits()?;
-        if !(policy.min_bits..=policy.max_bits).contains(&modulus_bits)
-            || exponent_bits > policy.max_exponent_bits
-        {
-            return Err(crate::der::Error::Malformed);
-        }
+        super::key::check_public_sizes(modulus_bits, exponent_bits, policy)?;
         // Every private component is at most `n` (RFC 8017 §3.2), so its
         // minimal DER body is never longer than `n`'s. Bounding the raw
         // lengths up front keeps an oversized blob from reaching any
         // bignum arithmetic (see `validate_private_components`).
+        if policy.max_primes < 2 {
+            return Err(super::Error::PrimeCount);
+        }
         let n_len = n_der.len();
         fn bounded<'a>(
             s: &mut crate::der::Reader<'a>,
             max_len: usize,
-        ) -> Result<&'a [u8], crate::der::Error> {
+        ) -> Result<&'a [u8], super::Error> {
             let v = s.read_unsigned_integer_bytes()?;
             if v.len() > max_len {
-                return Err(crate::der::Error::Malformed);
+                return Err(super::Error::InvalidKey);
             }
             Ok(v)
         }
@@ -134,7 +141,7 @@ impl BoxedRsaPrivateKey {
             let mut infos = seq.read_sequence()?;
             while !infos.is_empty() {
                 if other_primes.len() + 2 >= policy.max_primes {
-                    return Err(crate::der::Error::Malformed);
+                    return Err(super::Error::PrimeCount);
                 }
                 let mut info = infos.read_sequence()?;
                 let r = BoxedUint::from_be_bytes(bounded(&mut info, n_len)?);
@@ -144,18 +151,18 @@ impl BoxedRsaPrivateKey {
                 other_primes.push(r);
             }
             if other_primes.is_empty() {
-                return Err(crate::der::Error::Malformed);
+                return Err(crate::der::Error::Malformed.into());
             }
         }
         seq.finish()?;
         reader.finish()?;
-        validate_public_params(&n, &e, policy).map_err(|_| crate::der::Error::Malformed)?;
-        validate_private_exponent(&n, &d).map_err(|_| crate::der::Error::Malformed)?;
+        validate_public_params(&n, &e, policy)?;
+        validate_private_exponent(&n, &d)?;
         {
             let mut all: Vec<&BoxedUint> = alloc::vec![&p, &q];
             all.extend(other_primes.iter());
-            validate_private_components(&n, &all).map_err(|_| crate::der::Error::Malformed)?;
-            validate_crt_consistency(&e, &d, &all).map_err(|_| crate::der::Error::Malformed)?;
+            validate_private_components(&n, &all)?;
+            validate_crt_consistency(&e, &d, &all)?;
         }
         Ok(Self::from_components_with_other_primes(
             n,
@@ -168,20 +175,17 @@ impl BoxedRsaPrivateKey {
     }
 
     /// Decodes a PKCS#1 PEM private key (`-----BEGIN RSA PRIVATE KEY-----`).
-    pub fn from_pkcs1_pem(pem: &str) -> Result<Self, crate::der::Error> {
-        Self::from_pkcs1_der(&crate::zeroize::Zeroizing::new(crate::der::pem_decode(
+    pub fn from_pkcs1_pem(pem: &str) -> Result<Self, super::Error> {
+        Self::from_pkcs1_der(&Zeroizing::new(crate::der::pem_decode(
             pem,
             "RSA PRIVATE KEY",
         )?))
     }
 
     /// [`from_pkcs1_pem`](Self::from_pkcs1_pem) under `policy`.
-    pub fn from_pkcs1_pem_with_policy(
-        pem: &str,
-        policy: &RsaPolicy,
-    ) -> Result<Self, crate::der::Error> {
+    pub fn from_pkcs1_pem_with_policy(pem: &str, policy: &RsaPolicy) -> Result<Self, super::Error> {
         Self::from_pkcs1_der_with_policy(
-            &crate::zeroize::Zeroizing::new(crate::der::pem_decode(pem, "RSA PRIVATE KEY")?),
+            &Zeroizing::new(crate::der::pem_decode(pem, "RSA PRIVATE KEY")?),
             policy,
         )
     }
@@ -193,21 +197,19 @@ impl BoxedRsaPrivateKey {
     ///
     /// # Panics
     /// Panics if the prime factors are not retained (i.e. the key was built via
-    /// [`from_components`](Self::from_components) or imported, not generated).
+    /// [`from_components`](Self::from_components)).
     ///
-    /// The validating importers and [`from_crt_components`](Self::from_crt_components)
+    /// The validating importers
     /// reject primes the CRT precomputation cannot use (even, equal, or
     /// below `5`), so every key they return re-exports a real `qInv`. Only a
     /// key assembled through the unvalidated `from_components_with_*`
     /// constructors from degenerate primes can reach the fallback that
     /// writes `qInv = 0`.
     pub fn to_pkcs1_der(&self) -> Vec<u8> {
-        use super::encoding::{into_plain, secret_concat, secret_integer, secret_tlv};
         use crate::der::{encode_integer, tag};
-        use crate::zeroize::Zeroizing;
         assert!(
             !self.p.is_zero() && !self.q.is_zero(),
-            "to_pkcs1_der requires the prime factors (generated keys only)"
+            "to_pkcs1_der requires the prime factors"
         );
         let one = BoxedUint::from_u64(1);
         let dp = self.d.reduce(&self.p.sub(&one));
@@ -227,7 +229,7 @@ impl BoxedRsaPrivateKey {
         // size and wiped on drop; only the returned encoding outlives this
         // call. (`BoxedUint` temporaries wipe themselves.)
         let int = |v: &BoxedUint| {
-            secret_integer(&Zeroizing::new(
+            Zeroizing::der_integer(&Zeroizing::new(
                 v.to_be_bytes(v.bit_len().div_ceil(8).max(1)),
             ))
         };
@@ -252,22 +254,22 @@ impl BoxedRsaPrivateKey {
                     None => BoxedUint::zero(1),
                 };
                 let fields = [int(r), int(&d_i), int(&t_i)];
-                let body = secret_concat(&[&fields[0], &fields[1], &fields[2]]);
-                infos.push(secret_tlv(tag::SEQUENCE, &body));
+                let body = Zeroizing::der_concat(&[&fields[0], &fields[1], &fields[2]]);
+                infos.push(Zeroizing::der_tlv(tag::SEQUENCE, &body));
             }
             let refs: Vec<&[u8]> = infos.iter().map(|v| v.as_slice()).collect();
-            parts.push(secret_tlv(tag::SEQUENCE, &secret_concat(&refs)));
+            parts.push(Zeroizing::der_tlv(
+                tag::SEQUENCE,
+                &Zeroizing::der_concat(&refs),
+            ));
         }
         let refs: Vec<&[u8]> = parts.iter().map(|v| v.as_slice()).collect();
-        into_plain(secret_tlv(tag::SEQUENCE, &secret_concat(&refs)))
+        Zeroizing::der_tlv(tag::SEQUENCE, &Zeroizing::der_concat(&refs)).into_plain()
     }
 
     /// Encodes the key as a PKCS#1 PEM document.
     pub fn to_pkcs1_pem(&self) -> alloc::string::String {
-        crate::der::pem_encode(
-            "RSA PRIVATE KEY",
-            &crate::zeroize::Zeroizing::new(self.to_pkcs1_der()),
-        )
+        crate::der::pem_encode("RSA PRIVATE KEY", &Zeroizing::new(self.to_pkcs1_der()))
     }
 
     /// Encodes the key as an unencrypted PKCS#8 `PrivateKeyInfo` DER
@@ -281,32 +283,24 @@ impl BoxedRsaPrivateKey {
     /// }
     /// ```
     ///
-    /// Encrypted PKCS#8 (`EncryptedPrivateKeyInfo`, RFC 5958 §3, PBES2 /
-    /// PBKDF2) is intentionally not implemented - pick a stream-cipher AEAD
-    /// envelope of your own choosing instead.
+    /// Use [Self::to_pkcs8_der_encrypted] for password-based encryption.
     ///
     /// # Panics
-    /// Panics if the prime factors are not retained (i.e. the key was built
-    /// via [`from_components`](Self::from_components) or imported, not
-    /// generated). Matches [`to_pkcs1_der`](Self::to_pkcs1_der).
+    /// Panics if the prime factors are absent, as for [Self::to_pkcs1_der].
     pub fn to_pkcs8_der(&self) -> Vec<u8> {
-        use super::encoding::{into_plain, secret_concat, secret_tlv};
         use crate::der::{encode_integer, encode_null, encode_sequence, oid_tlv, tag};
-        let algid = encode_sequence(&[oid_tlv(RSA_ENCRYPTION_OID), encode_null()].concat());
-        let pkcs1 = crate::zeroize::Zeroizing::new(self.to_pkcs1_der());
-        let key = secret_tlv(tag::OCTET_STRING, &pkcs1);
-        let body = secret_concat(&[&encode_integer(&[0]), &algid, &key]);
-        into_plain(secret_tlv(tag::SEQUENCE, &body))
+        let algid = encode_sequence(&[oid_tlv(RSA_ENCRYPTION), encode_null()].concat());
+        let pkcs1 = Zeroizing::new(self.to_pkcs1_der());
+        let key = Zeroizing::der_tlv(tag::OCTET_STRING, &pkcs1);
+        let body = Zeroizing::der_concat(&[&encode_integer(&[0]), &algid, &key]);
+        Zeroizing::der_tlv(tag::SEQUENCE, &body).into_plain()
     }
 
     /// Encodes the key as a PKCS#8 PEM document
     /// (`-----BEGIN PRIVATE KEY-----`, RFC 7468). Distinct from the legacy
     /// `RSA PRIVATE KEY` label which carries a bare PKCS#1 body.
     pub fn to_pkcs8_pem(&self) -> alloc::string::String {
-        crate::der::pem_encode(
-            "PRIVATE KEY",
-            &crate::zeroize::Zeroizing::new(self.to_pkcs8_der()),
-        )
+        crate::der::pem_encode("PRIVATE KEY", &Zeroizing::new(self.to_pkcs8_der()))
     }
 
     /// Parses an unencrypted PKCS#8 `PrivateKeyInfo` DER structure for an
@@ -318,7 +312,7 @@ impl BoxedRsaPrivateKey {
     /// Encrypted PKCS#8 (`EncryptedPrivateKeyInfo`, RFC 5958 §3) is rejected
     /// at the outer SEQUENCE - its first field is an `AlgorithmIdentifier`,
     /// not the version INTEGER.
-    pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, crate::der::Error> {
+    pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, super::Error> {
         Self::from_pkcs8_der_with_policy(der, &RsaPolicy::DEFAULT)
     }
 
@@ -326,23 +320,30 @@ impl BoxedRsaPrivateKey {
     pub fn from_pkcs8_der_with_policy(
         der: &[u8],
         policy: &RsaPolicy,
-    ) -> Result<Self, crate::der::Error> {
-        use crate::der::{Error, pkcs8::PrivateKeyInfo};
-        let info = PrivateKeyInfo::parse(der)?;
+    ) -> Result<Self, super::Error> {
+        let info = crate::der::pkcs8::PrivateKeyInfo::parse(der)?;
+        Self::from_pkcs8_info(&info, policy)
+    }
+
+    pub(crate) fn from_pkcs8_info(
+        info: &crate::der::pkcs8::PrivateKeyInfo<'_>,
+        policy: &RsaPolicy,
+    ) -> Result<Self, super::Error> {
+        use crate::der::Error;
         // RSA imports follow RFC 5958 §2 strictly. Existing EC formats
         // additionally accept a v2 envelope with no public key.
-        if info.alg_oid != RSA_ENCRYPTION_OID
+        if info.alg_oid != RSA_ENCRYPTION
             || info.alg_params != Some(&[crate::der::tag::NULL, 0][..])
             || info.v2 != info.public_key.is_some()
         {
-            return Err(Error::Malformed);
+            return Err(Error::Malformed.into());
         }
         let key = Self::from_pkcs1_der_with_policy(info.private_key, policy)?;
         if info
             .public_key
             .is_some_and(|bits| bits != key.public_key().to_pkcs1_der())
         {
-            return Err(Error::Malformed);
+            return Err(Error::Malformed.into());
         }
         Ok(key)
     }
@@ -351,35 +352,29 @@ impl BoxedRsaPrivateKey {
     /// RFC 7468). The legacy `RSA PRIVATE KEY` PKCS#1 label is **not**
     /// accepted here - use [`from_pkcs1_pem`](Self::from_pkcs1_pem) for
     /// that form.
-    pub fn from_pkcs8_pem(pem: &str) -> Result<Self, crate::der::Error> {
-        Self::from_pkcs8_der(&crate::zeroize::Zeroizing::new(crate::der::pem_decode(
-            pem,
-            "PRIVATE KEY",
-        )?))
+    pub fn from_pkcs8_pem(pem: &str) -> Result<Self, super::Error> {
+        Self::from_pkcs8_der(&Zeroizing::new(crate::der::pem_decode(pem, "PRIVATE KEY")?))
     }
 
     /// [`from_pkcs8_pem`](Self::from_pkcs8_pem) under `policy`.
-    pub fn from_pkcs8_pem_with_policy(
-        pem: &str,
-        policy: &RsaPolicy,
-    ) -> Result<Self, crate::der::Error> {
+    pub fn from_pkcs8_pem_with_policy(pem: &str, policy: &RsaPolicy) -> Result<Self, super::Error> {
         Self::from_pkcs8_der_with_policy(
-            &crate::zeroize::Zeroizing::new(crate::der::pem_decode(pem, "PRIVATE KEY")?),
+            &Zeroizing::new(crate::der::pem_decode(pem, "PRIVATE KEY")?),
             policy,
         )
     }
 
     /// Encrypts the PKCS#8 encoding under PBES2 (RFC 5958 §3 + RFC 8018
     /// §6.2) with caller-supplied parameters, returning the DER-encoded
-    /// `EncryptedPrivateKeyInfo`. Errors as [`crate::kdf::pbes2::encrypt`].
+    /// `EncryptedPrivateKeyInfo`. Errors as [`crate::der::pkcs8::pbes2::encrypt`].
     pub fn to_pkcs8_der_encrypted(
         &self,
         password: &[u8],
-        params: &crate::kdf::pbes2::Pbes2Params,
+        params: &crate::der::pkcs8::pbes2::Pbes2Params,
         rng: &mut impl crate::rng::RngCore,
-    ) -> Result<Vec<u8>, crate::kdf::pbes2::Error> {
-        crate::kdf::pbes2::encrypt(
-            &crate::zeroize::Zeroizing::new(self.to_pkcs8_der()),
+    ) -> Result<Vec<u8>, crate::der::pkcs8::pbes2::Error> {
+        crate::der::pkcs8::pbes2::encrypt(
+            &Zeroizing::new(self.to_pkcs8_der()),
             password,
             params,
             rng,
@@ -391,11 +386,11 @@ impl BoxedRsaPrivateKey {
     pub fn to_pkcs8_pem_encrypted(
         &self,
         password: &[u8],
-        params: &crate::kdf::pbes2::Pbes2Params,
+        params: &crate::der::pkcs8::pbes2::Pbes2Params,
         rng: &mut impl crate::rng::RngCore,
-    ) -> Result<alloc::string::String, crate::kdf::pbes2::Error> {
-        crate::kdf::pbes2::encrypt_pem(
-            &crate::zeroize::Zeroizing::new(self.to_pkcs8_der()),
+    ) -> Result<alloc::string::String, crate::der::pkcs8::pbes2::Error> {
+        crate::der::pkcs8::pbes2::encrypt_pem(
+            &Zeroizing::new(self.to_pkcs8_der()),
             password,
             params,
             rng,
@@ -404,13 +399,9 @@ impl BoxedRsaPrivateKey {
 
     /// Parses an `EncryptedPrivateKeyInfo` DER and decrypts it back to a
     /// PKCS#8 RSA private key.
-    pub fn from_pkcs8_der_encrypted(
-        der: &[u8],
-        password: &[u8],
-    ) -> Result<Self, crate::der::Error> {
-        let inner = crate::zeroize::Zeroizing::new(
-            crate::kdf::pbes2::decrypt(der, password).map_err(|_| crate::der::Error::Malformed)?,
-        );
+    pub fn from_pkcs8_der_encrypted(der: &[u8], password: &[u8]) -> Result<Self, super::Error> {
+        let inner = crate::der::pkcs8::pbes2::decrypt(der, password)
+            .map_err(|_| crate::der::Error::Malformed)?;
         Self::from_pkcs8_der(&inner)
     }
 }

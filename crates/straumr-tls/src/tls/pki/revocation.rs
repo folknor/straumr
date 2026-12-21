@@ -384,7 +384,7 @@ mod ocsp_tests {
     use crate::tls::pki::CrlStore;
     use crate::tls::pki::{
         search::{ChainPurpose, CheckTime, Verifier},
-        test_support::{boxed, validity},
+        test_support::validity,
         verify::IssuerIdentity,
     };
     use crate::x509::{
@@ -446,8 +446,8 @@ mod ocsp_tests {
     }
 
     fn pki() -> Pki {
-        let root_key = boxed(&rsa_test_key_a());
-        let bogus_key = boxed(&rsa_test_key_b());
+        let root_key = rsa_test_key_a();
+        let bogus_key = rsa_test_key_b();
         let root_name = DistinguishedName::common_name("Stapling Root");
         let bogus_name = DistinguishedName::common_name("Bogus CA");
         let leaf_name = DistinguishedName::common_name("leaf.example");
@@ -548,7 +548,7 @@ mod ocsp_tests {
     fn staple_against_in_chain_intermediate() {
         let p = pki();
         let policy = SignaturePolicy::modern();
-        let int_key = boxed(&rsa_test_key_b());
+        let int_key = rsa_test_key_b();
         let root_name = DistinguishedName::common_name("Stapling Root");
         let int_name = DistinguishedName::common_name("Stapling Intermediate");
         let intermediate = Certificate::issue_with_extensions(

@@ -1,11 +1,13 @@
 use std::fs;
+use straumr_tls::rsa::{Mgf1Scheme, PssSalt, PssSpec};
 use straumr_tls::{
     ec::{BoxedEcdsaPrivateKey, CurveId},
     rng::{OsRng, RngCore},
+    rsa::Ps256Signer,
     tls::{Config, RootCertStore},
     x509::{
         CertSigner, Certificate, DistinguishedName as Name, Extension, GeneralName as San,
-        KeyUsageBits as Ku, Ps256Signer, Time, Validity, extension::*, oid,
+        KeyUsageBits as Ku, Time, Validity, extension::*, oid,
     },
 };
 
@@ -81,12 +83,12 @@ fn pki_ps256_and_thumbprints() {
         Ps256Signer::from_pkcs8_der(&rsa.to_pkcs8_der()),
     ] {
         let sig = signer.unwrap().sign(b"header.assertion").unwrap();
-        rsa.public_key()
-            .verify_pss::<Sha256>(b"header.assertion", &sig)
+        PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
+            .verify(&rsa.public_key(), b"header.assertion", &sig)
             .unwrap();
         assert!(
-            rsa.public_key()
-                .verify_pss::<Sha256>(b"other", &sig)
+            PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
+                .verify(&rsa.public_key(), b"other", &sig)
                 .is_err()
         );
     }

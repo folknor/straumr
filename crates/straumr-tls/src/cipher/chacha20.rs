@@ -23,7 +23,7 @@ use super::CounterOverflow;
 /// little-endian words (RFC 8439 §2.3).
 const CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
 
-use crate::zeroize::{Zeroize, ZeroizeOnDrop};
+use crate::zeroize::{ZeroizeOnDrop, Zeroizing};
 
 /// Best-effort wipe of the state matrix inside [`ChaCha20::block`].
 ///
@@ -94,18 +94,7 @@ fn quarter_round(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
 /// the buffer is unchanged.
 #[derive(Clone)]
 pub struct ChaCha20 {
-    key: [u32; 8],
-}
-
-impl Drop for ChaCha20 {
-    fn drop(&mut self) {
-        // The whole state *is* the 256-bit key, so without this a retired
-        // ChaCha20 traffic key (TLS 1.3 `KeyUpdate`, connection close) stays in
-        // freed memory - where the AES-GCM `RecordCrypter` scrubs its round
-        // keys and GHASH subkey. `Zeroize` gives volatile stores plus a
-        // compiler fence, so LLVM cannot elide them as dead stores.
-        self.key.zeroize();
-    }
+    key: Zeroizing<[u32; 8]>,
 }
 
 impl ZeroizeOnDrop for ChaCha20 {}
@@ -113,7 +102,7 @@ impl ZeroizeOnDrop for ChaCha20 {}
 impl ChaCha20 {
     /// Creates a ChaCha20 cipher from a 32-byte key.
     pub fn new(key: &[u8; 32]) -> Self {
-        let mut k = [0u32; 8];
+        let mut k = Zeroizing::new([0u32; 8]);
         for (word, chunk) in k.iter_mut().zip(key.chunks_exact(4)) {
             *word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
@@ -124,7 +113,7 @@ impl ChaCha20 {
     fn state(&self, nonce: &[u8; 12], counter: u32) -> [u32; 16] {
         let mut s = [0u32; 16];
         s[0..4].copy_from_slice(&CONSTANTS);
-        s[4..12].copy_from_slice(&self.key);
+        s[4..12].copy_from_slice(&self.key[..]);
         s[12] = counter;
         for (word, chunk) in s[13..16].iter_mut().zip(nonce.chunks_exact(4)) {
             *word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);

@@ -357,8 +357,8 @@ mod tests {
         use crate::x509::{CertSigner, GeneralName, extension::*};
 
         let key = rsa_test_key_a();
-        let boxed = key.to_boxed();
-        let signer = CertSigner::Rsa(&boxed);
+
+        let signer = CertSigner::Rsa(&key);
         let issuer = DistinguishedName::common_name("profile issuer");
         let subject = DistinguishedName::common_name("leaf.example");
         let root = Certificate::self_signed(&key, &issuer, &validity(), 1, true).unwrap();
@@ -389,7 +389,7 @@ mod tests {
                 &signer,
                 &issuer,
                 &subject,
-                &AnyPublicKey::Rsa(boxed.public_key()),
+                &AnyPublicKey::Rsa(key.public_key()),
                 &validity(),
                 2,
                 &[
@@ -419,7 +419,7 @@ mod tests {
     fn external_leaf_pin_and_ca_leaf_require_the_exact_fingerprint() {
         use crate::x509::{CertSigner, GeneralName, extension::*};
 
-        let key = rsa_test_key_a().to_boxed();
+        let key = rsa_test_key_a();
         let signer = CertSigner::Rsa(&key);
         let name = DistinguishedName::common_name("leaf.example");
         let external = DistinguishedName::common_name("issuer");

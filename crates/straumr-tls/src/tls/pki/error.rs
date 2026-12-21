@@ -138,6 +138,12 @@ impl PathError {
 impl From<crate::x509::Error> for PathError {
     fn from(error: crate::x509::Error) -> Self {
         match error {
+            crate::x509::Error::Rsa(
+                crate::rsa::Error::ModulusBits { .. }
+                | crate::rsa::Error::Exponent
+                | crate::rsa::Error::EvenModulus,
+            )
+            | crate::x509::Error::Ec(crate::ec::Error::InvalidInput) => Self::DisallowedKey,
             crate::x509::Error::UnsupportedAlgorithm => {
                 Self::Signature(SignatureRefusal::UnsupportedAlgorithm)
             }

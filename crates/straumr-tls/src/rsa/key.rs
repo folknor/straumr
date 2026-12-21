@@ -2,9 +2,7 @@
 //!
 //! [`BoxedRsaPublicKey`]/[`BoxedRsaPrivateKey`] hold their modulus as a
 //! [`BoxedUint`], so they accept keys of a size only known at runtime (e.g.
-//! parsed from a certificate). They share the EMSA padding code in
-//! [`super::emsa`] with the const-generic keys, so PKCS#1 v1.5 and PSS behave
-//! identically.
+//! parsed from a certificate).
 #![allow(
     clippy::cast_possible_truncation,
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
@@ -17,7 +15,7 @@ use super::emsa::{self, RawPrivate, RawPublic};
 use super::private_op::{
     BlindingCache, BoxedRsaCrt, derive_blinding_boxed, derive_crt_boxed, raw_private_blinded_boxed,
 };
-use super::{Error, Pkcs1Digest, PssShake};
+use super::{Error, Mgf1Scheme, Pkcs1Digest, PssSalt, PssShake, PssSpec, ShakeScheme};
 use crate::bignum::{BoxedMontModulus, BoxedUint, PublicExponent};
 use crate::ct::ConstantTimeEq;
 use crate::hash::Digest;
@@ -53,8 +51,7 @@ pub struct BoxedRsaPublicKey {
 /// # Side-channel protection
 ///
 /// When the prime factors are known the raw private operation runs Coron's
-/// base blinding (see [`RsaPrivateKey`](super::RsaPrivateKey) for the full
-/// recipe). The blinder is `HMAC-SHA256(seed, counter ‖ salt ‖ c)` - keyed by
+/// base blinding. The blinder is `HMAC-SHA256(seed, counter ‖ salt ‖ c)` - keyed by
 /// a digest of `d`, so unpredictable without the private key, mixed with a
 /// per-key operation counter, so replaying a ciphertext does not replay a
 /// byte-identical computation, and with a random salt (fresh per operation
@@ -163,13 +160,22 @@ impl Drop for BoxedRsaPrivateKey {
 impl crate::zeroize::ZeroizeOnDrop for BoxedRsaPrivateKey {}
 use super::RsaPolicy;
 
-/// Checks the modulus size against `policy`.
-fn check_modulus_size(n: &BoxedUint, policy: &RsaPolicy) -> Result<(), Error> {
-    if (policy.min_bits..=policy.max_bits).contains(&n.bit_len()) {
-        Ok(())
-    } else {
-        Err(Error::InvalidLength)
+/// Check sizes on the borrowed DER before allocating either bignum.
+pub(super) fn check_public_sizes(
+    bits: usize,
+    exponent_bits: usize,
+    policy: &RsaPolicy,
+) -> Result<(), Error> {
+    if !(policy.min_bits..=policy.max_bits).contains(&bits) {
+        return Err(Error::ModulusBits {
+            bits,
+            policy: *policy,
+        });
     }
+    if exponent_bits > policy.max_exponent_bits {
+        return Err(Error::Exponent);
+    }
+    Ok(())
 }
 
 pub(super) fn validate_public_params(
@@ -177,7 +183,7 @@ pub(super) fn validate_public_params(
     e: &BoxedUint,
     policy: &RsaPolicy,
 ) -> Result<(), Error> {
-    check_modulus_size(n, policy)?;
+    check_public_sizes(n.bit_len(), e.bit_len(), policy)?;
     validate_public_exponent(n, e, policy)
 }
 
@@ -194,10 +200,10 @@ pub(super) fn validate_public_params(
 fn validate_public_exponent(n: &BoxedUint, e: &BoxedUint, policy: &RsaPolicy) -> Result<(), Error> {
     // A zero modulus is even, so the odd check also rejects `n = 0`.
     if !n.is_odd() {
-        return Err(Error::InvalidKey);
+        return Err(Error::EvenModulus);
     }
     if !public_exponent_shape(e, policy) || !e.lt(n) {
-        return Err(Error::InvalidKey);
+        return Err(Error::Exponent);
     }
     Ok(())
 }
@@ -325,9 +331,7 @@ impl BoxedRsaPublicKey {
     }
 
     /// Builds a public key from modulus `n` and exponent `e`, rejecting a
-    /// modulus size outside `policy` ([`Error::InvalidLength`]), a
-    /// zero or even modulus or an exponent that fails the shape check (`e < 3`, `e`
-    /// even, `e ≥ n`, or wider than `policy` allows: [`Error::InvalidKey`]).
+    /// modulus outside policy, an even modulus or a degenerate exponent.
     pub fn try_new_with_policy(
         n: BoxedUint,
         e: BoxedUint,
@@ -355,70 +359,31 @@ impl BoxedRsaPublicKey {
         emsa::verify_pkcs1v15::<D, _>(self, msg, sig, &mut em, &mut expected)
     }
 
-    /// Verifies an RSA-PSS signature over `msg`, hashing with `D` and
-    /// requiring the salt length to equal `D`'s output length (the strict
-    /// TLS 1.3 / X.509 profile).
-    pub fn verify_pss<D: Digest>(&self, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
-        self.verify_pss_mgf::<D, D>(msg, sig)
+    pub(crate) fn verify_pss<D: Digest>(&self, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
+        PssSpec::<Mgf1Scheme<D>>::new(PssSalt::Digest).verify(self, msg, sig)
     }
-
-    /// [`verify_pss`](Self::verify_pss) with a distinct MGF1 hash: `D`
-    /// hashes the message and fixes the expected salt length, `M` is the
-    /// digest MGF1 unmasks the data block with. RFC 8017 §8.1 allows `M` to
-    /// differ from `D`; the common case is `M == D`, which is
-    /// [`verify_pss`](Self::verify_pss).
-    pub fn verify_pss_mgf<D: Digest, M: Digest>(
+    pub(crate) fn verify_pss_with_salt_len<D: Digest>(
+        &self,
+        msg: &[u8],
+        sig: &[u8],
+        len: usize,
+    ) -> Result<(), Error> {
+        PssSpec::<Mgf1Scheme<D>>::new(PssSalt::Exact(len)).verify(self, msg, sig)
+    }
+    pub(crate) fn verify_pss_with_salt_len_mgf<D: Digest, M: Digest>(
+        &self,
+        msg: &[u8],
+        sig: &[u8],
+        len: usize,
+    ) -> Result<(), Error> {
+        PssSpec::<Mgf1Scheme<D, M>>::new(PssSalt::Exact(len)).verify(self, msg, sig)
+    }
+    pub(crate) fn verify_pss_shake<X: PssShake>(
         &self,
         msg: &[u8],
         sig: &[u8],
     ) -> Result<(), Error> {
-        let (mut em, mut db) = (vec![0u8; self.k], vec![0u8; self.k]);
-        emsa::verify_pss::<D, M, _>(self, msg, sig, &mut em, &mut db)
-    }
-
-    /// Verifies an RSA-PSS signature over `msg`, requiring the salt to be
-    /// exactly `salt_len` octets.
-    pub fn verify_pss_with_salt_len<D: Digest>(
-        &self,
-        msg: &[u8],
-        sig: &[u8],
-        salt_len: usize,
-    ) -> Result<(), Error> {
-        self.verify_pss_with_salt_len_mgf::<D, D>(msg, sig, salt_len)
-    }
-
-    /// [`verify_pss_with_salt_len`](Self::verify_pss_with_salt_len) with a
-    /// distinct MGF1 hash `M` (RFC 8017 §8.1 allows it to differ from the
-    /// message hash `D`). The common case is `M == D`, which is
-    /// [`verify_pss_with_salt_len`](Self::verify_pss_with_salt_len).
-    pub fn verify_pss_with_salt_len_mgf<D: Digest, M: Digest>(
-        &self,
-        msg: &[u8],
-        sig: &[u8],
-        salt_len: usize,
-    ) -> Result<(), Error> {
-        let (mut em, mut db) = (vec![0u8; self.k], vec![0u8; self.k]);
-        emsa::verify_pss_with_salt_len::<D, M, _>(self, msg, sig, salt_len, &mut em, &mut db)
-    }
-
-    /// Verifies an RSASSA-PSS-SHAKE signature (RFC 8702) over `msg`: `X`
-    /// (SHAKE128 or SHAKE256) is the hash and the mask generation function
-    /// (squeezed directly, not through MGF1), and the salt must be
-    /// `X::OUTPUT_LEN` octets (the RFC 8702 §3.1 profile).
-    pub fn verify_pss_shake<X: PssShake>(&self, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
-        self.verify_pss_shake_with_salt_len::<X>(msg, sig, X::OUTPUT_LEN)
-    }
-
-    /// [`verify_pss_shake`](Self::verify_pss_shake) requiring the salt to be
-    /// exactly `salt_len` octets.
-    pub fn verify_pss_shake_with_salt_len<X: PssShake>(
-        &self,
-        msg: &[u8],
-        sig: &[u8],
-        salt_len: usize,
-    ) -> Result<(), Error> {
-        let (mut em, mut db) = (vec![0u8; self.k], vec![0u8; self.k]);
-        emsa::verify_pss_shake::<X, _>(self, msg, sig, Some(salt_len), &mut em, &mut db)
+        PssSpec::<ShakeScheme<X>>::new(PssSalt::Digest).verify(self, msg, sig)
     }
 }
 
@@ -462,13 +427,11 @@ impl BoxedRsaPrivateKey {
     /// Builds a private key from `n`, `e`, `d` **and** the prime factors
     /// `p`/`q`, so base-blinding stays enabled (unlike
     /// [`from_components`](Self::from_components), which drops the primes and
-    /// thus the blinding). Used by [`RsaPrivateKey::to_boxed`](crate::rsa::RsaPrivateKey::to_boxed)
-    /// to convert a fixed-size key without losing its side-channel protection.
+    /// thus the blinding).
     ///
     /// Like the other component constructors this performs **no validation**;
     /// the components must already be a consistent, trusted key.
-    /// [`from_crt_components`](Self::from_crt_components) is the checked
-    /// form for components that are not.
+    /// Use the validating PKCS#1 or PKCS#8 parsers for key files.
     ///
     /// # Panics
     /// Panics if `n` is even or zero (the Montgomery precomputation requires an
@@ -554,13 +517,9 @@ impl BoxedRsaPrivateKey {
         &self.d
     }
 
-    /// `[n, e, d, p, q]` of a two-prime key (`p`, `q` zero when the key has
-    /// none), or `None` for a multi-prime key: what the fixed-width
-    /// [`RsaPrivateKey`](super::RsaPrivateKey) view over this key exposes.
-    pub(super) fn two_prime_parts(&self) -> Option<[&BoxedUint; 5]> {
-        self.other_primes
-            .is_empty()
-            .then_some([&self.n, &self.e, &self.d, &self.p, &self.q])
+    /// The public exponent.
+    pub fn exponent(&self) -> &BoxedUint {
+        &self.e
     }
 
     /// The prime factors `(p, q)`, or `None` for a key built with
@@ -598,28 +557,20 @@ impl BoxedRsaPrivateKey {
         Ok(out)
     }
 
-    /// Signs `msg` with RSA-PSS, hashing with `D` and a salt of `D`'s output
-    /// length (the TLS 1.3 / X.509 profile).
-    pub fn sign_pss<D: Digest, R: RngCore>(
+    pub(crate) fn sign_pss<D: Digest, R: RngCore>(
         &self,
         msg: &[u8],
         rng: &mut R,
     ) -> Result<Vec<u8>, Error> {
-        self.sign_pss_mgf::<D, D, R>(msg, rng)
+        PssSpec::<Mgf1Scheme<D>>::new(PssSalt::Digest).sign(self, msg, rng)
     }
-
-    /// [`sign_pss`](Self::sign_pss) with a distinct MGF1 hash: `D` hashes
-    /// the message and sets the salt length, `M` is the digest MGF1 masks
-    /// the data block with. RFC 8017 §8.1 allows `M` to differ from `D`; the
-    /// common case is `M == D`, which is [`sign_pss`](Self::sign_pss).
-    pub fn sign_pss_mgf<D: Digest, M: Digest, R: RngCore>(
+    #[cfg(test)]
+    pub(crate) fn sign_pss_mgf<D: Digest, M: Digest, R: RngCore>(
         &self,
         msg: &[u8],
         rng: &mut R,
     ) -> Result<Vec<u8>, Error> {
-        let mut out = vec![0u8; self.k];
-        emsa::sign_pss::<D, M, _, R>(self, msg, rng, &mut out)?;
-        Ok(out)
+        PssSpec::<Mgf1Scheme<D, M>>::new(PssSalt::Digest).sign(self, msg, rng)
     }
 }
 
@@ -636,11 +587,9 @@ impl RawPublic for BoxedRsaPublicKey {
         // `e`'s bit length instead of the modulus width - is the right tool. It
         // is still branchless and leaks nothing about a secret. (For e = 65537
         // this is ~17 squarings instead of ~2048.)
-        let out = self
-            .mont
+        self.mont
             .pow_public(&BoxedUint::from_be_bytes(buf), PublicExponent(&self.e))
-            .to_be_bytes(self.k);
-        buf.copy_from_slice(&out);
+            .write_be_bytes(buf);
     }
 }
 
@@ -649,7 +598,7 @@ impl emsa::PublicModulus for BoxedRsaPublicKey {
         // `k`-wide big-endian `n`, matching the width of a validated signature
         // so the RSAVP1 `s < n` comparison in `emsa::verify_*` is over equal
         // lengths.
-        out.copy_from_slice(&self.n.to_be_bytes(self.k));
+        self.n.write_be_bytes(out);
     }
 }
 
@@ -662,10 +611,7 @@ impl RawPrivate for BoxedRsaPrivateKey {
     }
     fn raw_private_in_place(&self, buf: &mut [u8], salt: &[u8; 16]) {
         let c_uint = BoxedUint::from_be_bytes(buf);
-        let out = crate::zeroize::Zeroizing::new(
-            raw_private_blinded_boxed(self, &c_uint, salt).to_be_bytes(self.k),
-        );
-        buf.copy_from_slice(&out);
+        raw_private_blinded_boxed(self, &c_uint, salt).write_be_bytes(buf);
     }
 }
 

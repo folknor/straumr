@@ -1,4 +1,4 @@
-//! Application-facing certificate and signing helpers.
+//! Application-facing certificate helpers.
 use super::{
     CertSigner, Certificate, DistinguishedName, Error, GeneralName, KeyUsageBits, Validity,
     extension, oid,
@@ -6,15 +6,14 @@ use super::{
 use crate::{
     ec::{BoxedEcdsaPrivateKey, CurveId},
     rng::{CryptoRng, OsRng, RngCore},
-    rsa::BoxedRsaPrivateKey,
 };
-use alloc::{vec, vec::Vec};
+use alloc::vec;
 
 impl Certificate {
     #[cfg(test)]
     /// SAN-bearing server fixture. The CN alone is never a TLS identity.
     pub(crate) fn rsa_server_cert(
-        key: &crate::rsa::RsaPrivateKey<32>,
+        key: &crate::rsa::BoxedRsaPrivateKey,
         name: &crate::x509::DistinguishedName,
         validity: &crate::x509::Validity,
         host: &str,
@@ -79,46 +78,5 @@ impl Certificate {
             ],
         )?;
         Ok((Self::parse_der(cert.to_der())?, key))
-    }
-}
-
-/// JOSE PS256 signing with SHA-256, MGF1-SHA256 and a fresh 32-byte salt.
-pub struct Ps256Signer(BoxedRsaPrivateKey);
-
-impl Ps256Signer {
-    fn checked(key: BoxedRsaPrivateKey) -> Result<Self, Error> {
-        if key.modulus().bit_len() < crate::signature_registry::DEFAULT_MIN_RSA_BITS as usize {
-            return Err(Error::UnsupportedAlgorithm);
-        }
-        Ok(Self(key))
-    }
-    /// Load an unencrypted PKCS#8 or PKCS#1 PEM key.
-    pub fn from_pem(pem: &str) -> Result<Self, Error> {
-        let key = if pem
-            .trim_start()
-            .starts_with("-----BEGIN RSA PRIVATE KEY-----")
-        {
-            BoxedRsaPrivateKey::from_pkcs1_pem(pem)?
-        } else {
-            BoxedRsaPrivateKey::from_pkcs8_pem(pem)?
-        };
-        Self::checked(key)
-    }
-    /// Load unencrypted PKCS#8 DER.
-    pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, Error> {
-        Self::checked(BoxedRsaPrivateKey::from_pkcs8_der(der)?)
-    }
-    /// Sign the original message bytes, e.g. the ASCII JWT signing input.
-    pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
-        self.sign_with_rng(message, &mut OsRng)
-    }
-
-    /// Signs with a caller-supplied cryptographic source for the PSS salt.
-    pub fn sign_with_rng(
-        &self,
-        message: &[u8],
-        rng: &mut (impl RngCore + CryptoRng),
-    ) -> Result<Vec<u8>, Error> {
-        Ok(self.0.sign_pss::<crate::hash::Sha256, _>(message, rng)?)
     }
 }

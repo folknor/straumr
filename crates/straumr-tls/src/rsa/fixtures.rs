@@ -4,7 +4,9 @@ use super::key::{
     validate_private_exponent, validate_public_params,
 };
 use super::private_op::raw_private_checked_boxed;
-use super::{BoxedRsaPrivateKey, BoxedRsaPublicKey, Error, PssShake, RsaPolicy, emsa};
+use super::{
+    BoxedRsaPrivateKey, Error, Mgf1Scheme, PssSalt, PssShake, PssSpec, RsaPolicy, ShakeScheme, emsa,
+};
 use crate::bignum::BoxedUint;
 use crate::ct::ConstantTimeEq;
 use crate::hash::Digest;
@@ -56,15 +58,6 @@ pub(super) fn raw_input_be(k: usize, n: &BoxedUint, input: &[u8]) -> Result<Vec<
     Ok(buf)
 }
 
-pub(crate) fn verify_pss_any_salt<D: Digest, M: Digest>(
-    key: &BoxedRsaPublicKey,
-    msg: &[u8],
-    sig: &[u8],
-) -> Result<(), Error> {
-    let (mut em, mut db) = (vec![0u8; key.k], vec![0u8; key.k]);
-    emsa::verify_pss_any_salt::<D, M, _>(key, msg, sig, &mut em, &mut db)
-}
-
 /// Builds a two-prime private key from all eight RFC 8017 §3.2
 /// `RSAPrivateKey` components - `n`, `e`, `d`, `p`, `q`,
 /// `dP = d mod (p − 1)`, `dQ = d mod (q − 1)` and `qInv = q⁻¹ mod p`
@@ -94,8 +87,8 @@ pub(crate) fn verify_pss_any_salt<D: Digest, M: Digest>(
 /// reported.
 ///
 /// # Errors
-/// * [`Error::InvalidLength`] - `n` outside 256..=16384 bits.
-/// * [`Error::InvalidKey`] - any other inconsistency.
+/// * [`Error::ModulusBits`] for a modulus outside 256..=16384 bits.
+/// * Public key policy errors or [`Error::InvalidKey`] for inconsistent private components.
 #[allow(clippy::too_many_arguments)] // the eight RFC 8017 components
 #[expect(
     clippy::needless_pass_by_value,
@@ -194,10 +187,9 @@ pub(super) fn raw_private(key: &BoxedRsaPrivateKey, input: &[u8]) -> Result<Vec<
 pub(super) fn from_pkcs8_pem_encrypted(
     pem: &str,
     password: &[u8],
-) -> Result<BoxedRsaPrivateKey, crate::der::Error> {
-    let inner = crate::zeroize::Zeroizing::new(
-        crate::kdf::pbes2::decrypt_pem(pem, password).map_err(|_| crate::der::Error::Malformed)?,
-    );
+) -> Result<BoxedRsaPrivateKey, Error> {
+    let inner = crate::der::pkcs8::pbes2::decrypt_pem(pem, password)
+        .map_err(|_| crate::der::Error::Malformed)?;
     BoxedRsaPrivateKey::from_pkcs8_der(&inner)
 }
 
@@ -245,11 +237,11 @@ impl BoxedRsaPrivateKey {
     ) -> Self {
         assert!(
             bits >= MIN_RSA_KEYGEN_BITS,
-            "RsaPrivateKey::generate: bits must be >= {MIN_RSA_KEYGEN_BITS} (got {bits})"
+            "RSA key generation: bits must be >= {MIN_RSA_KEYGEN_BITS} (got {bits})"
         );
         assert!(
             keygen_exponent_ok(bits, &e),
-            "RsaPrivateKey::generate: e must be odd, >= 3, < 2^256 and < 2^(bits - 1)"
+            "RSA key generation: e must be odd, >= 3, < 2^256 and < 2^(bits - 1)"
         );
         generate_unchecked(bits, e, rng, rounds)
     }
@@ -276,9 +268,7 @@ impl BoxedRsaPrivateKey {
         salt_len: usize,
         rng: &mut R,
     ) -> Result<Vec<u8>, Error> {
-        let mut out = vec![0u8; self.k];
-        emsa::sign_pss_with_salt_len::<D, M, _, R>(self, msg, salt_len, rng, &mut out)?;
-        Ok(out)
+        PssSpec::<Mgf1Scheme<D, M>>::new(PssSalt::Exact(salt_len)).sign(self, msg, rng)
     }
 
     /// Signs `msg` with RSASSA-PSS-SHAKE (RFC 8702): `X` (SHAKE128 or
@@ -289,9 +279,7 @@ impl BoxedRsaPrivateKey {
         msg: &[u8],
         rng: &mut R,
     ) -> Result<Vec<u8>, Error> {
-        let mut out = vec![0u8; self.k];
-        emsa::sign_pss_shake::<X, _, R>(self, msg, X::OUTPUT_LEN, rng, &mut out)?;
-        Ok(out)
+        PssSpec::<ShakeScheme<X>>::new(PssSalt::Digest).sign(self, msg, rng)
     }
 }
 
@@ -304,7 +292,7 @@ impl BoxedRsaPrivateKey {
 ///   largest modulus the parsers accept back).
 /// * [`Error::InvalidKey`] - `e < 3`, `e` even, `e ≥ 2^256`, or
 ///   `e ≥ 2^(bits − 1)`.
-pub(super) fn try_generate<R: RngCore + CryptoRng>(
+pub(crate) fn try_generate<R: RngCore + CryptoRng>(
     bits: usize,
     e: BoxedUint,
     rng: &mut R,

@@ -1,12 +1,13 @@
 //! A signing key for issuing certificates and certification requests - RSA
 //! (PKCS#1 v1.5 or PSS), ECDSA or Ed25519.
 
+use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec};
 use alloc::vec::Vec;
 
 use super::{AnyPublicKey, Error, PssHash, PssRestriction, algorithm_identifier, oid};
 use crate::der::{encode_sequence, oid_tlv};
-use crate::ec::{BoxedEcdsaPrivateKey, CurveId, Ed25519PrivateKey};
-use crate::hash::{Digest, Sha256, Sha384, Sha512};
+use crate::ec::{BoxedEcdsaPrivateKey, Ed25519PrivateKey};
+use crate::hash::{Digest, HashId, Sha256, Sha384, Sha512};
 
 use crate::rsa::BoxedRsaPrivateKey;
 
@@ -168,35 +169,23 @@ fn sign_pss_deterministic<D: Digest>(
         nonce.as_ref(),
         b"straumr x509 RSASSA-PSS salt",
     );
-    Ok(key.sign_pss::<D, _>(tbs, &mut drbg)?)
+    Ok(PssSpec::<Mgf1Scheme<D>>::new(PssSalt::Digest).sign(key, tbs, &mut drbg)?)
 }
 
 impl CertSigner<'_> {
-    /// The `signatureAlgorithm` OID arcs.
-    pub(crate) fn sig_alg_oid(&self) -> &'static [u64] {
-        match self {
-            CertSigner::Rsa(_) => oid::SHA256_WITH_RSA,
-            CertSigner::RsaPss(..) => oid::ID_RSASSA_PSS,
-            CertSigner::Ecdsa(k) => match k.curve() {
-                CurveId::P256 => oid::ECDSA_WITH_SHA256,
-                CurveId::P384 => oid::ECDSA_WITH_SHA384,
-                CurveId::P521 => oid::ECDSA_WITH_SHA512,
-            },
-
-            CertSigner::Ed25519(_) => oid::ID_ED25519,
-        }
-    }
-
-    /// The DER `AlgorithmIdentifier` for the signature.
-    ///
-    /// RSA-PKCS1 carries a NULL `parameters`, RSA-PSS its
-    /// `RSASSA-PSS-params`; everything else (ECDSA, Ed25519) is the
-    /// bare OID, no parameters.
+    /// The DER AlgorithmIdentifier for the signature.
     pub(crate) fn algorithm_identifier(&self) -> Vec<u8> {
-        if let CertSigner::RsaPss(_, hash) = self {
-            return rsassa_pss_algid(*hash);
+        match self {
+            Self::Rsa(_) => SignatureAlgId::RsaPkcs1Sha256,
+            Self::RsaPss(_, hash) => return rsassa_pss_algid(*hash),
+            Self::Ecdsa(k) => match k.curve().natural_hash() {
+                HashId::Sha256 => SignatureAlgId::EcdsaSha256,
+                HashId::Sha384 => SignatureAlgId::EcdsaSha384,
+                HashId::Sha512 => SignatureAlgId::EcdsaSha512,
+            },
+            Self::Ed25519(_) => SignatureAlgId::Ed25519,
         }
-        algorithm_identifier(self.sig_alg_oid(), matches!(self, CertSigner::Rsa(_)))
+        .algorithm_identifier()
     }
 
     /// Signs `tbs`, returning the bytes for the signature BIT STRING.
@@ -208,19 +197,7 @@ impl CertSigner<'_> {
                 PssHash::Sha384 => sign_pss_deterministic::<Sha384>(k, tbs),
                 PssHash::Sha512 => sign_pss_deterministic::<Sha512>(k, tbs),
             },
-            CertSigner::Ecdsa(k) => {
-                let curve = k.curve();
-                // Must agree with `sig_alg_oid` above.
-                let sig = match curve {
-                    CurveId::P256 => k.sign::<Sha256>(tbs),
-                    CurveId::P384 => k.sign::<Sha384>(tbs),
-                    CurveId::P521 => k.sign::<Sha512>(tbs),
-                }
-                .map_err(|_| Error::Verification)?;
-                Ok(sig.to_der())
-            }
-            // Must agree with `sig_alg_oid` above.
-
+            CertSigner::Ecdsa(k) => Ok(k.sign_natural(tbs).map_err(Error::Ec)?.to_der()),
             // Ed25519 is PureEdDSA: the raw 64-byte R‖S over the message itself.
             CertSigner::Ed25519(k) => Ok(k.sign(tbs).to_bytes().to_vec()),
         }
@@ -236,6 +213,33 @@ impl CertSigner<'_> {
             CertSigner::Ecdsa(k) => AnyPublicKey::Ecdsa(k.public_key()),
 
             CertSigner::Ed25519(k) => AnyPublicKey::Ed25519(k.public_key()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ec::CurveId;
+    use crate::x509::SignatureAlgorithmIdentifier;
+
+    #[test]
+    fn ecdsa_signing_and_identifier_agree_on_every_curve() {
+        for (curve, oid) in [
+            (CurveId::P256, oid::ECDSA_WITH_SHA256),
+            (CurveId::P384, oid::ECDSA_WITH_SHA384),
+            (CurveId::P521, oid::ECDSA_WITH_SHA512),
+        ] {
+            let key = BoxedEcdsaPrivateKey::from_bytes(curve, &[1]).unwrap();
+            let signer = CertSigner::Ecdsa(&key);
+            let alg =
+                SignatureAlgorithmIdentifier::from_der(&signer.algorithm_identifier()).unwrap();
+            assert_eq!(alg.oid(), oid);
+            let signature = signer.sign(b"certificate").unwrap();
+            signer
+                .public_key()
+                .verify(&alg, b"certificate", &signature)
+                .unwrap();
         }
     }
 }

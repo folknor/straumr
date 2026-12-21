@@ -1,9 +1,10 @@
 //! RSA keys and PKCS#1 v1.5 and PSS signatures. Key generation is for fixtures.
-mod keys;
 #[cfg(test)]
 mod prime;
 
 mod codec;
+mod jose;
+pub use jose::Ps256Signer;
 mod digest_info;
 #[cfg(test)]
 pub(crate) mod fixtures;
@@ -11,17 +12,19 @@ mod key;
 mod private_op;
 // Allocation-free: works entirely in caller-supplied buffers.
 mod emsa;
-mod encoding;
-mod pkcs1;
 #[cfg(test)]
+#[path = "tests/encoding.rs"]
+mod encoding;
+#[cfg(test)]
+mod pkcs1;
 mod pss;
+pub use pss::{PssSalt, PssSpec};
 
 pub use key::{BoxedRsaPrivateKey, BoxedRsaPublicKey};
-pub use keys::{RsaPrivateKey, RsaPublicKey};
 pub use private_op::REFRESH_INTERVAL as BLINDING_REFRESH_INTERVAL;
 
 pub use digest_info::Pkcs1Digest;
-pub use emsa::PssShake;
+pub use emsa::{Mgf1Scheme, PssHasher, PssShake, ShakeScheme};
 
 /// The structural bounds every RSA key parser and checked constructor
 /// applies: one value, passed to the `*_with_policy` form of each parser,
@@ -84,6 +87,18 @@ impl Default for RsaPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
+    /// Key encoding error.
+    Der(crate::der::Error),
+    /// Modulus size outside the requested policy, in bits.
+    ModulusBits { bits: usize, policy: RsaPolicy },
+    /// The modulus is even.
+    EvenModulus,
+    /// Invalid or oversized public exponent.
+    Exponent,
+    /// More factors than permitted by the private key policy.
+    PrimeCount,
+    /// Signing requires a definite PSS salt length.
+    InvalidSaltPolicy,
     /// The signing salt could not be obtained.
     Entropy(crate::rng::RngError),
     /// The message (or encoded digest) is too long for the modulus.
@@ -100,10 +115,22 @@ pub enum Error {
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let msg = match self {
+            Error::Der(error) => return error.fmt(f),
+            Error::InvalidSaltPolicy => "PSS salt recovery is verification-only",
             Error::Entropy(error) => return error.fmt(f),
             Error::MessageTooLong => "message too long for RSA modulus",
             Error::InvalidLength => "signature length mismatch",
             Error::Verification => "RSA signature verification failed",
+            Error::ModulusBits { bits, policy } => {
+                return write!(
+                    f,
+                    "RSA modulus has {bits} bits, expected {}..={}",
+                    policy.min_bits, policy.max_bits
+                );
+            }
+            Error::EvenModulus => "even RSA modulus",
+            Error::Exponent => "invalid RSA public exponent",
+            Error::PrimeCount => "too many RSA prime factors",
             Error::InvalidKey => "RSA key components are malformed",
         };
         f.write_str(msg)
@@ -111,3 +138,9 @@ impl core::fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
+
+impl From<crate::der::Error> for Error {
+    fn from(value: crate::der::Error) -> Self {
+        Self::Der(value)
+    }
+}

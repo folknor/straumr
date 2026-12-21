@@ -66,7 +66,7 @@ macro_rules! schedule {
     ($name:ident, $variant:ident, $bytes:literal, $nr:literal) => {
         #[derive(Clone)]
         pub(crate) struct $name {
-            keys: [[u8; 16]; $nr + 1],
+            keys: crate::Zeroizing<[[u8; 16]; $nr + 1]>,
             backend: Backend,
         }
 
@@ -81,7 +81,7 @@ macro_rules! schedule {
             }
 
             fn expand(key: &[u8; $bytes], backend: Backend) -> Self {
-                let mut keys = [[0; 16]; $nr + 1];
+                let mut keys = crate::Zeroizing::new([[0; 16]; $nr + 1]);
                 key_expansion(backend, key, keys.as_flattened_mut());
                 Self { keys, backend }
             }
@@ -91,7 +91,7 @@ macro_rules! schedule {
         impl Schedule for $name {
             const NR: usize = $nr;
             fn keys(&self) -> &[[u8; 16]] {
-                &self.keys
+                &self.keys[..]
             }
         }
 
@@ -101,11 +101,6 @@ macro_rules! schedule {
             }
         }
 
-        impl Drop for $name {
-            fn drop(&mut self) {
-                crate::zeroize::Zeroize::zeroize(self.keys.as_flattened_mut());
-            }
-        }
         impl crate::zeroize::ZeroizeOnDrop for $name {}
     };
 }

@@ -234,7 +234,7 @@ fn xdh_strict(_: &Fields, case: &Fields) -> Option<Expected> {
 fn xdh_case<const N: usize>(
     case: &Fields,
     public: Option<[u8; N]>,
-    dh: impl FnOnce(&[u8; N]) -> Option<[u8; N]>,
+    dh: impl FnOnce(&[u8; N]) -> Option<crate::SharedSecret<N>>,
 ) -> Outcome {
     match public.and_then(|pk| dh(&pk)) {
         Some(z) => check_eq(&z, &case.hex("shared"), "shared secret"),

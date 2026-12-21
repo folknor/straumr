@@ -153,6 +153,14 @@ impl BoxedUint {
     /// Panics if `self` has any significant byte beyond position `len`
     /// (i.e. the encoded value would not round-trip via [`Self::from_be_bytes`]).
     pub fn to_be_bytes(&self, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        self.write_be_bytes(&mut out);
+        out
+    }
+
+    /// Write a zero-padded big-endian value. Panics if it does not fit.
+    pub fn write_be_bytes(&self, out: &mut [u8]) {
+        let len = out.len();
         // Refuse to silently truncate: every limb byte at position >= len
         // must be zero. Equivalently, `bit_len <= len * 8`. The check runs
         // in O(limbs) and is unconditional on input size (no secret-dependent
@@ -178,7 +186,7 @@ impl BoxedUint {
             !crate::ct::declassify_value(overflow != 0),
             "BoxedUint::to_be_bytes: value does not fit in {len} bytes"
         );
-        let mut out = vec![0u8; len];
+        out.fill(0);
         for (i, &limb) in self.limbs.iter().enumerate() {
             let le = limb.to_le_bytes();
             for (b, &byte) in le.iter().enumerate() {
@@ -188,7 +196,6 @@ impl BoxedUint {
                 }
             }
         }
-        out
     }
 
     /// The number of limbs in the current representation.

@@ -13,7 +13,3 @@ pub(super) fn validity() -> Validity {
 pub(super) fn policy() -> SignaturePolicy {
     SignaturePolicy::modern()
 }
-
-pub(super) fn boxed(k: &crate::rsa::RsaPrivateKey<32>) -> crate::rsa::BoxedRsaPrivateKey {
-    crate::rsa::BoxedRsaPrivateKey::from_pkcs1_der(&k.to_pkcs1_der()).unwrap()
-}

@@ -2,6 +2,7 @@
 use super::common::{Expected, Fields, Outcome, check_eq, load, outcome_of, run_with};
 use crate::hash::{Sha1, Sha256, Sha384, Sha512};
 use crate::rsa::{BoxedRsaPrivateKey, BoxedRsaPublicKey};
+use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec};
 use std::prelude::rust_2021::*;
 
 /// Runs `$body` with `$D` bound to the digest type named by a Wycheproof
@@ -202,9 +203,9 @@ fn pss_verify() {
             let (sha, mgf_sha) = (group.str("sha"), group.str("mgfSha"));
             if sha == mgf_sha {
                 with_digest!(sha, D => {
-                    match pk.verify_pss_with_salt_len::<D>(&msg, &sig, slen) {
+                    match PssSpec::<Mgf1Scheme<D>>::new(PssSalt::Exact(slen)).verify(pk,&msg,&sig) {
                         Err(_) => Outcome::Rejected,
-                        Ok(()) if crate::rsa::fixtures::verify_pss_any_salt::<D, D>(pk, &msg, &sig).is_err() => {
+                        Ok(()) if PssSpec::<Mgf1Scheme<D, D>>::new(PssSalt::Any).verify(pk, &msg, &sig).is_err() => {
                             Outcome::Wrong("any-salt verify disagrees")
                         }
                         Ok(()) => Outcome::Accepted,
@@ -212,9 +213,9 @@ fn pss_verify() {
                 })
             } else {
                 with_digest!(sha, D => with_mgf_digest!(mgf_sha, M => {
-                    match pk.verify_pss_with_salt_len_mgf::<D, M>(&msg, &sig, slen) {
+                    match PssSpec::<Mgf1Scheme<D, M>>::new(PssSalt::Exact(slen)).verify(pk,&msg,&sig) {
                         Err(_) => Outcome::Rejected,
-                        Ok(()) if crate::rsa::fixtures::verify_pss_any_salt::<D, M>(pk, &msg, &sig).is_err() => {
+                        Ok(()) if PssSpec::<Mgf1Scheme<D, M>>::new(PssSalt::Any).verify(pk, &msg, &sig).is_err() => {
                             Outcome::Wrong("any-salt verify disagrees")
                         }
                         Ok(()) => Outcome::Accepted,

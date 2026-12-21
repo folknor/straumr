@@ -9,7 +9,7 @@
 //! transparently when a password is supplied via [`Pkcs8ReadOptions`].
 
 use super::{Error, oid};
-use crate::der::{Reader, parse_oid, pem_decode, tag};
+use crate::der::{Reader, pem_decode, pkcs8::PrivateKeyInfo, tag};
 use crate::ec::{BoxedEcdsaPrivateKey, Ed25519PrivateKey, X25519PrivateKey};
 use crate::rsa::BoxedRsaPrivateKey;
 use crate::zeroize::Zeroizing;
@@ -103,7 +103,7 @@ impl AnyPrivateKey {
     /// [`Error::PasswordRequired`]); a plaintext key ignores any supplied
     /// password.
     ///
-    /// Encrypted input is PBES2 (PBKDF2 with AES-CBC). A wrong password (or otherwise
+    /// Encrypted input is PBES2 (PBKDF2 with AES-CBC or AES-GCM). A wrong password (or otherwise
     /// undecryptable blob) yields [`Error::Malformed`]. An algorithm this crate
     /// does not support yields [`Error::UnsupportedAlgorithm`].
     #[expect(
@@ -122,40 +122,24 @@ impl AnyPrivateKey {
             der
         };
 
-        // Read the privateKeyAlgorithm OID, then hand the whole (plaintext)
-        // PKCS#8 to the matching per-type parser.
-        let mut reader = Reader::new(plain);
-        let mut seq = reader.read_sequence()?;
-        // RFC 5958 §2: `version INTEGER { v1(0), v2(1) }` - v1 is the
-        // PKCS#8 form, v2 the OneAsymmetricKey form that may add a
-        // `publicKey [1]`. Anything else is not a PrivateKeyInfo this crate
-        // knows how to read; reject it here rather than let the per-type
-        // parsers each decide.
-        match seq.read_integer_bytes()? {
-            [0x00] | [0x01] => {}
-            _ => return Err(Error::Malformed),
-        }
-        let mut algid = seq.read_sequence()?;
-        let arcs = parse_oid(algid.read_oid()?)?;
-        let alg = arcs.as_slice();
-
+        let info = PrivateKeyInfo::parse(plain).map_err(|_| Error::Malformed)?;
+        let alg = info.alg_oid.as_slice();
         if alg == oid::RSA_ENCRYPTION {
-            Ok(AnyPrivateKey::Rsa(
-                BoxedRsaPrivateKey::from_pkcs8_der(plain).map_err(|_| Error::Malformed)?,
-            ))
+            Ok(AnyPrivateKey::Rsa(BoxedRsaPrivateKey::from_pkcs8_info(
+                &info,
+                &crate::rsa::RsaPolicy::DEFAULT,
+            )?))
         } else if alg == oid::EC_PUBLIC_KEY {
-            // A binary-field named curve goes to its own key type.
-
             Ok(AnyPrivateKey::Ecdsa(
-                BoxedEcdsaPrivateKey::from_pkcs8_der(plain).map_err(|_| Error::Malformed)?,
+                BoxedEcdsaPrivateKey::from_pkcs8_info(&info).map_err(Error::Ec)?,
             ))
         } else if alg == oid::ID_ED25519 {
             Ok(AnyPrivateKey::Ed25519(
-                Ed25519PrivateKey::from_pkcs8_der(plain).map_err(|_| Error::Malformed)?,
+                Ed25519PrivateKey::from_pkcs8_info(&info).map_err(|_| Error::Malformed)?,
             ))
         } else if alg == oid::ID_X25519 {
             Ok(AnyPrivateKey::X25519(
-                X25519PrivateKey::from_pkcs8_der(plain).map_err(|_| Error::Malformed)?,
+                X25519PrivateKey::from_pkcs8_info(&info).map_err(|_| Error::Malformed)?,
             ))
         } else {
             Err(Error::UnsupportedAlgorithm)
@@ -192,9 +176,7 @@ fn is_encrypted_pkcs8(der: &[u8]) -> Result<bool, Error> {
 
 /// Decrypts a PBES2 `EncryptedPrivateKeyInfo` to its inner PKCS#8 DER.
 fn decrypt_pkcs8(der: &[u8], password: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
-    crate::kdf::pbes2::decrypt(der, password)
-        .map(Zeroizing::new)
-        .map_err(|_| Error::Malformed)
+    crate::der::pkcs8::pbes2::decrypt(der, password).map_err(|_| Error::Malformed)
 }
 
 #[cfg(test)]
@@ -239,10 +221,33 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_x25519_checks_embedded_key_and_parameters() {
+        use crate::der::{
+            encode_integer, encode_null, encode_octet_string, encode_sequence, encode_tlv, oid_tlv,
+        };
+        let key = X25519PrivateKey::from_bytes([42; 32]);
+        let check = |params: Vec<u8>, public: [u8; 32]| {
+            let alg = encode_sequence(&[oid_tlv(oid::ID_X25519), params].concat());
+            let private = encode_octet_string(&encode_octet_string(&key.to_bytes()));
+            let bits = encode_tlv(0x81, &[&[0][..], &public].concat());
+            let der = encode_sequence(&[encode_integer(&[1]), alg, private, bits].concat());
+            AnyPrivateKey::from_pkcs8_der(&der, Pkcs8ReadOptions::new())
+        };
+        assert!(matches!(
+            check(Vec::new(), key.public_key()),
+            Ok(AnyPrivateKey::X25519(_))
+        ));
+        assert!(matches!(
+            check(encode_null(), key.public_key()),
+            Err(Error::Malformed)
+        ));
+        assert!(matches!(check(Vec::new(), [0; 32]), Err(Error::Malformed)));
+    }
+
+    #[test]
     fn dispatch_rsa() {
         let key = crate::test_util::rsa_test_key_a();
-        let sk = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der()).unwrap();
-        let der = sk.to_pkcs8_der();
+        let der = key.to_pkcs8_der();
         assert!(matches!(
             AnyPrivateKey::from_pkcs8_der(&der, Pkcs8ReadOptions::new()).unwrap(),
             AnyPrivateKey::Rsa(_)
@@ -253,9 +258,9 @@ mod tests {
     fn encrypted_roundtrip_and_password_errors() {
         let mut r = rng(b"any-enc");
         let sk = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut r).unwrap();
-        let params = crate::kdf::pbes2::Pbes2Params {
-            kdf: crate::kdf::pbes2::KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
-            cipher: crate::kdf::pbes2::CipherChoice::Aes256Gcm,
+        let params = crate::der::pkcs8::pbes2::Pbes2Params {
+            kdf: crate::der::pkcs8::pbes2::KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
+            cipher: crate::der::pkcs8::pbes2::CipherChoice::Aes256Gcm,
             salt_len: 16,
         };
         let pem = sk

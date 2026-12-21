@@ -1268,14 +1268,16 @@ fn read_skipcerts(body: &[u8]) -> Result<u32, Error> {
 
 #[cfg(test)]
 mod tests {
+    use crate::rsa::{Mgf1Scheme, PssSalt, PssSpec};
+
     use super::*;
     use crate::der::oid_tlv;
     use crate::der::{encode_bit_string, encode_sequence};
     use crate::hash::Sha256;
-    use crate::rsa::RsaPrivateKey;
+    use crate::rsa::BoxedRsaPrivateKey;
     use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
     use crate::x509::Time;
-    use crate::x509::cert::{build::rsa_spki, build_tbs_raw};
+    use crate::x509::cert::build_tbs_raw;
     use crate::x509::name_constraints::{self, NameSubtrees};
     use crate::x509::{
         AnyPrivateKey, AnyPublicKey, DnsSubtree, EmailSubtree, GeneralName, HostSubtree, IpSubtree,
@@ -1299,10 +1301,9 @@ mod tests {
     /// key, and vice versa; a different RSA key never matches either form.
     #[test]
     fn subject_public_key_matches_across_rsa_forms() {
-        use crate::rsa::BoxedRsaPrivateKey;
         use crate::x509::{AnyPublicKey, CertSigner, DistinguishedName, PssHash, PssRestriction};
-        let key_a = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
-        let key_b = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_b().to_pkcs1_der()).unwrap();
+        let key_a = rsa_test_key_a();
+        let key_b = rsa_test_key_b();
         let name = DistinguishedName::common_name("forms.example");
         let validity = Validity::new(
             Time::utc(2024, 1, 1, 0, 0, 0),
@@ -1454,8 +1455,8 @@ tvee2FY=\n\
         cert.verify_signature_with(&parsed_key).unwrap();
     }
 
-    fn rsa_any<const LIMBS: usize>(key: &RsaPrivateKey<LIMBS>) -> AnyPublicKey {
-        AnyPublicKey::Rsa(key.to_boxed().public_key())
+    fn rsa_any(key: &BoxedRsaPrivateKey) -> AnyPublicKey {
+        AnyPublicKey::Rsa(key.public_key())
     }
 
     #[test]
@@ -1564,7 +1565,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
 
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("algid mismatch");
-        let spki = rsa_spki(&key.public_key());
+        let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
 
         // Inner algid = sha256WithRSAEncryption (what we actually sign with).
         let inner_algid = algorithm_identifier(oid::SHA256_WITH_RSA, true);
@@ -1607,7 +1608,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     ) -> Certificate {
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("pss params");
-        let spki = rsa_spki(&key.public_key());
+        let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
         let tbs = build_tbs_raw(1, &name, &name, &validity(), &spki, inner_algid, &[]).unwrap();
         let sig = sign(&tbs);
         Certificate::from_der(encode_sequence(
@@ -1633,15 +1634,13 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     fn pss_signature_params_select_the_verifier() {
         use crate::hash::{Sha384, Sha512};
         use crate::rng::HmacDrbg;
-        use crate::rsa::BoxedRsaPrivateKey;
         use crate::signature_registry::SignaturePolicy;
         use crate::x509::{
             AnyPublicKey, CertSigner, PssHash, PssParams, PssRestriction, SignatureAlgId,
             SignatureAlgorithmIdentifier,
         };
-        let ca_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
-        let leaf_key =
-            BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_b().to_pkcs1_der()).unwrap();
+        let ca_key = rsa_test_key_a();
+        let leaf_key = rsa_test_key_b();
         let ca_name = DistinguishedName::common_name("pss issuer");
         let leaf_name = DistinguishedName::common_name("pss leaf");
         let leaf_pub = AnyPublicKey::Rsa(leaf_key.public_key());
@@ -1725,9 +1724,21 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
                     .unwrap();
             let mut rng = HmacDrbg::<Sha256>::new(b"cert-pss-external", b"n", &[]);
             let sig = match hash {
-                PssHash::Sha256 => ca_key.sign_pss::<Sha256, _>(prepared.tbs(), &mut rng),
-                PssHash::Sha384 => ca_key.sign_pss::<Sha384, _>(prepared.tbs(), &mut rng),
-                PssHash::Sha512 => ca_key.sign_pss::<Sha512, _>(prepared.tbs(), &mut rng),
+                PssHash::Sha256 => PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest).sign(
+                    &ca_key,
+                    prepared.tbs(),
+                    &mut rng,
+                ),
+                PssHash::Sha384 => PssSpec::<Mgf1Scheme<Sha384>>::new(PssSalt::Digest).sign(
+                    &ca_key,
+                    prepared.tbs(),
+                    &mut rng,
+                ),
+                PssHash::Sha512 => PssSpec::<Mgf1Scheme<Sha512>>::new(PssSalt::Digest).sign(
+                    &ca_key,
+                    prepared.tbs(),
+                    &mut rng,
+                ),
             }
             .unwrap();
             let external = prepared.finish(&sig);
@@ -1750,7 +1761,9 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         let inner = pss_algid(PssParams::for_hash(PssHash::Sha256));
         let outer = pss_algid(PssParams::for_hash(PssHash::Sha384));
         let cert = assemble_rsa_cert(&inner, &outer, |tbs| {
-            key.sign_pss::<Sha384, _>(tbs, &mut rng).unwrap()
+            PssSpec::<Mgf1Scheme<Sha384>>::new(PssSalt::Digest)
+                .sign(&key, tbs, &mut rng)
+                .unwrap()
         });
         let pub_key = cert.subject_public_key().unwrap();
         assert_eq!(cert.signature_algorithm_oid().unwrap(), oid::ID_RSASSA_PSS);
@@ -1772,7 +1785,9 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         ));
         // Consistent parameters: the same signature verifies.
         let cert = assemble_rsa_cert(&outer, &outer, |tbs| {
-            key.sign_pss::<Sha384, _>(tbs, &mut rng).unwrap()
+            PssSpec::<Mgf1Scheme<Sha384>>::new(PssSalt::Digest)
+                .sign(&key, tbs, &mut rng)
+                .unwrap()
         });
         cert.verify_signature_with(&pub_key).unwrap();
     }
@@ -1785,12 +1800,9 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
     #[test]
     fn pss_salt_shorter_than_restricted_key_salt_is_refused() {
         use crate::rng::HmacDrbg;
-        use crate::rsa::BoxedRsaPrivateKey;
         use crate::x509::{AnyPublicKey, PssHash, PssParams, PssRestriction};
         let key = rsa_test_key_a();
-        let pk = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der())
-            .unwrap()
-            .public_key();
+        let pk = key.public_key();
         let mut rng = HmacDrbg::<Sha256>::new(b"cert-pss-salt", b"n", &[]);
         let salt = |salt_len| PssParams {
             hash: PssHash::Sha256,
@@ -1800,7 +1812,8 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         };
         let algid20 = pss_algid(salt(20));
         let cert = assemble_rsa_cert(&algid20, &algid20, |tbs| {
-            key.sign_pss_with_salt_len::<Sha256, _>(tbs, 20, &mut rng)
+            PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Exact(20))
+                .sign(&key, tbs, &mut rng)
                 .unwrap()
         });
         assert_eq!(
@@ -1833,7 +1846,8 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         // silently re-verified with the recovered salt).
         let algid32 = pss_algid(salt(32));
         let mislabelled = assemble_rsa_cert(&algid32, &algid32, |tbs| {
-            key.sign_pss_with_salt_len::<Sha256, _>(tbs, 20, &mut rng)
+            PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Exact(20))
+                .sign(&key, tbs, &mut rng)
                 .unwrap()
         });
         assert!(matches!(
@@ -1856,7 +1870,9 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         let empty = encode_sequence(&[oid_tlv(oid::ID_RSASSA_PSS), encode_sequence(&[])].concat());
         for algid in [bare, empty] {
             let cert = assemble_rsa_cert(&algid, &algid, |tbs| {
-                key.sign_pss::<Sha256, _>(tbs, &mut rng).unwrap()
+                PssSpec::<Mgf1Scheme<Sha256>>::new(PssSalt::Digest)
+                    .sign(&key, tbs, &mut rng)
+                    .unwrap()
             });
             assert_eq!(cert.signature_algorithm_oid().unwrap(), oid::ID_RSASSA_PSS);
             assert_eq!(
@@ -1944,7 +1960,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
 
     #[test]
     fn subject_alt_name_roundtrip() {
-        let key = AnyPrivateKey::Rsa(rsa_test_key_a().to_boxed());
+        let key = AnyPrivateKey::Rsa(rsa_test_key_a());
         let cert = Certificate::self_signed_with_sans(
             &key,
             &DistinguishedName::common_name("ignored-cn"),
@@ -1984,7 +2000,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
         cert.check_well_formed().unwrap();
         assert_eq!(cert.subject_alt_names().unwrap(), ["ed.example"]);
 
-        let x = AnyPrivateKey::X25519(X25519PrivateKey::generate(&mut rng));
+        let x = AnyPrivateKey::X25519(X25519PrivateKey::try_generate(&mut rng).unwrap());
         assert!(matches!(x.cert_signer(), Err(Error::UnsupportedAlgorithm)));
         assert!(matches!(
             Certificate::self_signed_with_sans(
@@ -2590,7 +2606,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("forged");
         let algid = algorithm_identifier(oid::SHA256_WITH_RSA, true);
-        let spki = rsa_spki(&key.public_key());
+        let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
         let mut body = alloc::vec::Vec::new();
         // version [0] EXPLICIT INTEGER. Only emit when caller asks for a non-default
         // version; a missing version tag means v1 per RFC 5280.
@@ -2659,7 +2675,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("spliced");
         let algid = algorithm_identifier(oid::SHA256_WITH_RSA, true);
-        let spki = rsa_spki(&key.public_key());
+        let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
         let mut body = alloc::vec::Vec::new();
         body.extend_from_slice(&encode_context(0, &encode_integer(&[2])));
         body.extend_from_slice(&encode_integer(&1u64.to_be_bytes()));
@@ -2768,7 +2784,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("serial-test");
         let algid = algorithm_identifier(oid::SHA256_WITH_RSA, true);
-        let spki = rsa_spki(&key.public_key());
+        let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
 
         // 21 magnitude bytes all = 0x01: high bit clear so no sign-byte pad
         // is added by encode_integer; the INTEGER body itself is 21 bytes.
@@ -2798,7 +2814,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("serial-test");
         let algid = algorithm_identifier(oid::SHA256_WITH_RSA, true);
-        let spki = rsa_spki(&key.public_key());
+        let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
 
         // 20 magnitude bytes with the high bit set on the first; encode_integer
         // will prepend a 0x00 sign byte → 21-byte INTEGER body, of which 20 are
@@ -2831,7 +2847,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let key = rsa_test_key_a();
         let name = DistinguishedName::common_name("neg-serial");
         let algid = algorithm_identifier(oid::SHA256_WITH_RSA, true);
-        let spki = rsa_spki(&key.public_key());
+        let spki = AnyPublicKey::Rsa(key.public_key()).to_spki_der();
 
         // Forge a negative INTEGER serial (high bit set, no leading 0x00).
         // `Reader::read_unsigned_integer_bytes` (called from `serial_number`)

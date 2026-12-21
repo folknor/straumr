@@ -1,43 +1,9 @@
-//! PKCS#1 v1.5 signatures (RFC 8017).
-use alloc::vec;
-use alloc::vec::Vec;
-
-use super::digest_info::Pkcs1Digest;
-use super::emsa;
-use super::{Error, RsaPrivateKey, RsaPublicKey};
-
-impl<const LIMBS: usize> RsaPublicKey<LIMBS> {
-    /// Verifies a PKCS#1 v1.5 signature over `msg`, hashing with `D`.
-    ///
-    /// # Errors
-    /// [`Error::Verification`] if the signature is invalid;
-    /// [`Error::InvalidLength`] if `sig` is not `LIMBS*8` bytes.
-    pub fn verify_pkcs1v15<D: Pkcs1Digest>(&self, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
-        let (mut em, mut expected) = (vec![0u8; LIMBS * 8], vec![0u8; LIMBS * 8]);
-        emsa::verify_pkcs1v15::<D, _>(self, msg, sig, &mut em, &mut expected)
-    }
-}
-
-impl<const LIMBS: usize> RsaPrivateKey<LIMBS> {
-    /// Produces a PKCS#1 v1.5 signature over `msg`, hashing with `D`
-    /// (RFC 8017 §8.2.1).
-    ///
-    /// # Errors
-    /// [`Error::MessageTooLong`] if the modulus is too small for the digest.
-    pub fn sign_pkcs1v15<D: Pkcs1Digest>(&self, msg: &[u8]) -> Result<Vec<u8>, Error> {
-        let mut out = vec![0u8; LIMBS * 8];
-        let salt = super::private_op::ambient_salt();
-        emsa::sign_pkcs1v15::<D, _>(self, msg, &salt, &mut out)?;
-        Ok(out)
-    }
-}
-
 // The tests run on the embedded test keys, parsed from PEM fixtures.
-#[cfg(test)]
 mod tests {
-    use super::*;
     use crate::hash::{Digest, Sha256, Sha384};
+    use crate::rsa::{Error, Pkcs1Digest};
     use crate::test_util::rsa_test_key_a;
+    use alloc::vec::Vec;
 
     #[test]
     fn sign_verify_roundtrip() {
@@ -81,7 +47,6 @@ mod tests {
     /// assembled the same way is accepted.
     #[test]
     fn pkcs1v15_verify_rejects_malformed_encodings() {
-        use crate::bignum::Uint;
         let key = rsa_test_key_a();
         let pk = key.public_key();
         let msg = b"strict EMSA-PKCS1-v1_5 comparison";
@@ -97,10 +62,7 @@ mod tests {
         let sign_em = |em: &[u8]| -> Vec<u8> {
             assert_eq!(em.len(), k);
             assert_eq!(em[0], 0x00, "EM must be < n");
-            let mut out = alloc::vec![0u8; k];
-            key.raw(&Uint::<32>::from_be_bytes(em))
-                .write_be_bytes(&mut out);
-            out
+            crate::rsa::fixtures::raw_private(&key, em).unwrap()
         };
 
         // Canonical: 00 01 FF...FF 00 T - must verify (proves the harness).

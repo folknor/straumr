@@ -223,6 +223,16 @@ impl BoxedEcdsaPrivateKey {
         derive_public_key(self.curve, &self.d)
     }
 
+    /// Sign with the digest selected by this curve.
+    pub fn sign_natural(&self, msg: &[u8]) -> Result<BoxedEcdsaSignature, Error> {
+        use crate::hash::{HashId, Sha256, Sha384, Sha512};
+        match self.curve.natural_hash() {
+            HashId::Sha256 => self.sign::<Sha256>(msg),
+            HashId::Sha384 => self.sign::<Sha384>(msg),
+            HashId::Sha512 => self.sign::<Sha512>(msg),
+        }
+    }
+
     /// Signs `msg`, hashing with `D` and deriving the nonce per RFC 6979.
     pub fn sign<D: Digest>(&self, msg: &[u8]) -> Result<BoxedEcdsaSignature, Error> {
         self.sign_prehash::<D>(D::digest(msg).as_ref())
@@ -511,8 +521,14 @@ impl BoxedEcdsaPrivateKey {
     /// the private scalar. Trailing data after either structure is rejected;
     /// outer public key, if present, must also match the scalar.
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, Error> {
-        use crate::der::{Reader, tag};
         let info = crate::der::pkcs8::PrivateKeyInfo::parse(der).map_err(|_| Error::Malformed)?;
+        Self::from_pkcs8_info(&info)
+    }
+
+    pub(crate) fn from_pkcs8_info(
+        info: &crate::der::pkcs8::PrivateKeyInfo<'_>,
+    ) -> Result<Self, Error> {
+        use crate::der::{Reader, tag};
         if info.alg_oid != EC_PUBLIC_KEY_OID {
             return Err(Error::Malformed);
         }
@@ -560,15 +576,15 @@ impl BoxedEcdsaPrivateKey {
 
     /// Encrypts the PKCS#8 encoding under PBES2 (RFC 5958 §3 + RFC 8018 §6.2)
     /// with caller-supplied parameters, returning the DER `EncryptedPrivateKeyInfo`.
-    /// Errors as [`crate::kdf::pbes2::encrypt`].
+    /// Errors as [`crate::der::pkcs8::pbes2::encrypt`].
     pub fn to_pkcs8_der_encrypted(
         &self,
         password: &[u8],
-        params: &crate::kdf::pbes2::Pbes2Params,
+        params: &crate::der::pkcs8::pbes2::Pbes2Params,
         rng: &mut impl crate::rng::RngCore,
-    ) -> Result<Vec<u8>, crate::kdf::pbes2::Error> {
+    ) -> Result<Vec<u8>, crate::der::pkcs8::pbes2::Error> {
         let der = Zeroizing::new(self.to_pkcs8_der());
-        crate::kdf::pbes2::encrypt(&der, password, params, rng)
+        crate::der::pkcs8::pbes2::encrypt(&der, password, params, rng)
     }
 
     /// PEM-wrapped variant of [`Self::to_pkcs8_der_encrypted`]
@@ -576,28 +592,26 @@ impl BoxedEcdsaPrivateKey {
     pub fn to_pkcs8_pem_encrypted(
         &self,
         password: &[u8],
-        params: &crate::kdf::pbes2::Pbes2Params,
+        params: &crate::der::pkcs8::pbes2::Pbes2Params,
         rng: &mut impl crate::rng::RngCore,
-    ) -> Result<alloc::string::String, crate::kdf::pbes2::Error> {
+    ) -> Result<alloc::string::String, crate::der::pkcs8::pbes2::Error> {
         let der = Zeroizing::new(self.to_pkcs8_der());
-        crate::kdf::pbes2::encrypt_pem(&der, password, params, rng)
+        crate::der::pkcs8::pbes2::encrypt_pem(&der, password, params, rng)
     }
 
     /// Parses an `EncryptedPrivateKeyInfo` DER (PBES2) and decrypts it back to a
     /// PKCS#8 EC private key. Mirrors `BoxedRsaPrivateKey` / `Ed25519PrivateKey`.
     pub fn from_pkcs8_der_encrypted(der: &[u8], password: &[u8]) -> Result<Self, Error> {
-        let inner = Zeroizing::new(
-            crate::kdf::pbes2::decrypt(der, password).map_err(|_| Error::Malformed)?,
-        );
+        let inner =
+            crate::der::pkcs8::pbes2::decrypt(der, password).map_err(|_| Error::Malformed)?;
         Self::from_pkcs8_der(&inner)
     }
 
     #[cfg(test)]
     /// PEM-wrapped variant of [`Self::from_pkcs8_der_encrypted`].
     pub fn from_pkcs8_pem_encrypted(pem: &str, password: &[u8]) -> Result<Self, Error> {
-        let inner = Zeroizing::new(
-            crate::kdf::pbes2::decrypt_pem(pem, password).map_err(|_| Error::Malformed)?,
-        );
+        let inner =
+            crate::der::pkcs8::pbes2::decrypt_pem(pem, password).map_err(|_| Error::Malformed)?;
         Self::from_pkcs8_der(&inner)
     }
 }
@@ -1018,9 +1032,9 @@ x2dqVh/sT12MnE=\n\
     fn ec_encrypted_pkcs8_roundtrip() {
         let mut rng = HmacDrbg::<Sha256>::new(b"ec-pbes2", b"nonce", &[]);
         let sk = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
-        let params = crate::kdf::pbes2::Pbes2Params {
-            kdf: crate::kdf::pbes2::KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
-            cipher: crate::kdf::pbes2::CipherChoice::Aes256Gcm,
+        let params = crate::der::pkcs8::pbes2::Pbes2Params {
+            kdf: crate::der::pkcs8::pbes2::KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
+            cipher: crate::der::pkcs8::pbes2::CipherChoice::Aes256Gcm,
             salt_len: 16,
         };
         // PEM round-trip.
