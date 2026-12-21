@@ -316,7 +316,7 @@ pub(crate) struct ClientConfig {
     /// (§3.4) and the downgraded engine recognises the echo. A 1.3 server
     /// ignores both. Dropped when [`super::StoredSession12`]'s scoping rules
     /// refuse it (other server name, weaker verification, expired), when the
-    /// ticket cannot fit a ClientHello, or when real ECH seals the hello.
+    /// ticket cannot fit a ClientHello.
     pub tls12_session: Option<super::StoredSession12>,
 
     /// Groups the first ClientHello carries a `key_share` for (a subset of
@@ -677,10 +677,7 @@ pub struct ClientConnection {
     /// The `key_exchange` value of every group a hello has carried a share
     /// for, computed once by [`Self::prepare_key_shares`] and reused by
     /// every build of the hello: CH2 after a HelloRetryRequest repeats
-    /// CH1's shares (RFC 8446 §4.1.2), and an ECH inner and outer hello
-    /// must carry identical `key_share` bytes (draft-ietf-tls-esni-22
-    /// §6.1) - so the public keys (28 µs for X25519, 46 µs for P-256) are
-    /// never computed twice.
+    /// CH1's shares (RFC 8446 §4.1.2) without recomputing the public keys.
     key_shares: Vec<(NamedGroup, Vec<u8>)>,
 
     /// CH1 state retained for HelloRetryRequest replay (RFC 8446 §4.1.2):
@@ -875,13 +872,7 @@ pub struct ReceivedSessionTicket {
     pub age_add: u32,
     /// Per-ticket nonce used by `HKDF-Expand-Label(rms, "resumption", nonce)`
     /// to derive the PSK.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "kept with the ticket it came from; the PSK is derived on receipt"
-        )
-    )]
+    #[cfg(test)]
     pub nonce: Vec<u8>,
     /// Opaque ticket bytes - re-presented unchanged on resume.
     pub ticket: Vec<u8>,
@@ -911,6 +902,7 @@ impl ReceivedSessionTicket {
         Ok(ReceivedSessionTicket {
             lifetime_seconds: nst.ticket_lifetime,
             age_add: nst.ticket_age_add,
+            #[cfg(test)]
             nonce: nst.ticket_nonce,
             ticket: nst.ticket,
             max_early_data_size,
@@ -1174,9 +1166,8 @@ impl ClientConnection {
         // A version-spanning client (`offer_tls12`) advertises the TLS 1.2
         // ECDHE-AEAD suites after the 1.3 trio, so a 1.2-only server can pick
         // one. A 1.3 server ignores them. Both pass through the same
-        // `cipher_suites` restriction filter. Real ECH never offers 1.2 (see
-        // `new_with_offer_inner`), so it keeps the 1.3-only suite list.
-        let suites = if config.offer_tls12 && !config_wants_real_ech(&config) {
+        // `cipher_suites` restriction filter.
+        let suites = if config.offer_tls12 {
             let mut available: Vec<CipherSuite> = DEFAULT_SUITES.to_vec();
             available.extend(super::SUITES_12.iter().map(|p| p.suite));
 
@@ -1197,7 +1188,7 @@ impl ClientConnection {
         groups: &[NamedGroup],
     ) -> Self {
         Self::new_with_offer_inner(config, server_name, rng, suites, groups, &[])
-            .expect("ClientConnection::new_with_offer: real ECH configured but unusable")
+            .expect("ClientConnection::new_with_offer: could not build ClientHello")
     }
 
     /// Like [`new_with_offer`] but only includes `key_share` entries for the
@@ -1216,9 +1207,8 @@ impl ClientConnection {
         groups: &[NamedGroup],
         share_groups: &[NamedGroup],
     ) -> Self {
-        Self::new_with_offer_inner(config, server_name, rng, suites, groups, share_groups).expect(
-            "ClientConnection::new_with_offer_partial_shares: real ECH configured but unusable",
-        )
+        Self::new_with_offer_inner(config, server_name, rng, suites, groups, share_groups)
+            .expect("ClientConnection::new_with_offer_partial_shares: could not build ClientHello")
     }
 
     fn new_with_offer_inner<R: RngCore>(
@@ -1256,11 +1246,6 @@ impl ClientConnection {
         let offer_tls12 = config.offer_tls12;
         let mut random: Random = [0u8; 32];
         rng.try_fill_bytes(&mut random).map_err(Error::Entropy)?;
-        // Private seed for the ECH GREASE HKDF expansion (see the
-        // `ech_grease_seed` field). Drawn alongside the CH random so
-        // both share the same RNG provenance but the seed is never
-        // exposed on the wire.
-
         // RFC 8446 §4.6.1 / §2.2: a stored session is scoped to the server
         // it was issued by and to its advertised lifetime. Offering a PSK
         // also means the resumed handshake carries no certificate at all, so
@@ -1298,16 +1283,6 @@ impl ClientConnection {
             }
         }
 
-        // Real ECH and PSKs are not wired together yet
-        // (`seal_real_ech_on_ch1` refuses to seal when a PSK is offered).
-        // ECH must win that conflict: it exists to keep `server_name` off the
-        // wire, whereas the ticket only saves a certificate round trip - so
-        // drop the session (and the external PSKs) and run a full, sealed
-        // handshake instead.
-        if config_wants_real_ech(&config) {
-            config.session = None;
-            config.external_psks.clear();
-        }
         // RFC 8446 §4.2.9: a PSK is only usable in an advertised mode. With
         // none allowed there is nothing to offer.
         if config.psk_modes.is_empty() {
@@ -1315,23 +1290,9 @@ impl ClientConnection {
             config.external_psks.clear();
         }
 
-        // draft-ietf-tls-esni-22 §6.1 / §6.1.7: a real-ECH client never
-        // offers TLS 1.2, not even in the outer hello. The inner hello cannot
-        // offer it (§6.1), so a 1.2 ServerHello can only answer the outer
-        // one - and the downgraded `ClientConnection12` knows nothing about
-        // ECH: it would authenticate the server as the *inner* name and hand
-        // back a usable connection with ECH silently dropped, where the draft
-        // requires authenticating as `public_name` and aborting with
-        // `ech_required`. With 1.2 off the table a conformant server answers
-        // in 1.3, and `on_server_hello` refuses a 1.2 selection outright.
-        let real_ech = config_wants_real_ech(&config);
-        let offer_tls12 = offer_tls12 && !real_ech;
-
         // RFC 5077 §3.4: a TLS 1.2 ticket rides only on a hello that offers
         // 1.2, and goes with a fresh random `session_id` whose echo tells the
-        // downgraded engine the server resumed. Real ECH keeps the offer off
-        // (above) for the same reason as the 1.3 session: the sealed hello
-        // must not be traded for a ticket.
+        // downgraded engine the server resumed.
         let now = config.clock.unix_seconds();
         if !offer_tls12
             || config.tls12_session.as_ref().is_some_and(|s| {
@@ -1477,18 +1438,7 @@ impl ClientConnection {
                 conn.early_data_was_offered = true;
             }
         }
-        // The shares CH1 carries, computed once for every build below (the
-        // ECH inner, outer and GREASE hellos all carry the same bytes).
         conn.prepare_key_shares(groups, share_groups);
-        // draft-ietf-tls-esni-22 §6: if the client is configured for
-        // Real ECH (Some(EchClient { mode: Real(list) })), seal an inner
-        // CH under HPKE and emit the outer CH as the wire ClientHello -
-        // or fail the construction if that is impossible (an unusable
-        // config list, a seal failure): the real `server_name` never
-        // goes out in the clear from a client configured to hide it.
-        // Otherwise build the plain (possibly GREASE) ClientHello via
-        // build_client_hello with `ech_override = None`.
-
         let hello = conn.build_client_hello(
             random,
             server_name,
@@ -1496,7 +1446,6 @@ impl ClientConnection {
             groups,
             share_groups,
             &[],
-            None,
             None,
         )?;
 
@@ -1577,25 +1526,10 @@ impl ClientConnection {
         groups: &[NamedGroup],
         share_only: &[NamedGroup],
         extra_extensions: &[crate::tls::codec::RawExtension],
-        ech_override: Option<&[u8]>,
         hrr_transcript: Option<&[u8]>,
     ) -> Result<Vec<u8>, Error> {
-        // Nothing consults `ech_override` (the crate does not implement
-        // ECH); mark it as deliberately unused.
-        let _ = ech_override;
-        // draft-ietf-tls-esni-22 §6.1: ClientHelloInner "MUST NOT offer to
-        // negotiate TLS 1.2 or below" - only the outer hello may carry the
-        // version-spanning offer (the backend must never downgrade a sealed
-        // hello). The inner form of `encrypted_client_hello` identifies the
-        // inner build.
-
-        let ech_inner = false;
-        let offer_tls12 = self.offer_tls12 && !ech_inner;
-        // The shares themselves were computed by `prepare_key_shares` (the
-        // caller's job, before every build - a hello is built several
-        // times under ECH and on the HRR retry, and all builds must carry
-        // the same bytes); a group the caller did not prepare is a
-        // programming error, not a share to leave out silently.
+        let offer_tls12 = self.offer_tls12;
+        // The caller prepares key shares before building the hello.
         let mut key_shares = Vec::new();
         for &g in groups {
             if !share_only.is_empty() && !share_only.contains(&g) {
@@ -1647,8 +1581,7 @@ impl ClientConnection {
         }
         // RFC 6066 §3: SNI carries a host name only. Omit it when there is no
         // server name or the name is an IP literal (still verified against
-        // the certificate's iPAddress SAN entries). This covers the ECH inner
-        // hello too, whose padding then accounts for the missing extension.
+        // the certificate's iPAddress SAN entries).
         if let Some(host) = super::common::sni_host_name(server_name) {
             extensions.insert(0, ext::try_server_name(host)?);
         }
@@ -1702,15 +1635,6 @@ impl ClientConnection {
         // opted out).
 
         extensions.extend_from_slice(extra_extensions);
-
-        // draft-ietf-tls-esni-22 §6: `encrypted_client_hello`. When the
-        // caller supplied an explicit body (`ech_override`) - the real-
-        // ECH inner-marker for the inner CH, or the outer-form body
-        // for the outer CH skeleton during the seal - emit that
-        // verbatim. Otherwise fall through to the GREASE path if the
-        // config asks for one (a Real-ECH config without a usable
-        // seal - e.g. no supported config in the list - also gets a
-        // GREASE-shape extension so it doesn't downgrade to no ECH).
 
         // RFC 8446 §4.2.9: `psk_key_exchange_modes` names the modes this
         // client can use PSKs in - for the tickets it is about to be issued,
@@ -2298,12 +2222,6 @@ impl ClientConnection {
             if self.hrr_processed {
                 return Err(Error::IllegalParameter);
             }
-            // draft-ietf-tls-esni-22 §6.1.7: a real-ECH hello never offers
-            // TLS 1.2 (see the constructor), and the 1.2 engine could not
-            // honour ECH's rules anyway - it would verify the certificate
-            // against the inner name and never raise `ech_required`. Refuse
-            // the downgrade even if `offer_tls12` somehow survived.
-
             // RFC 8446 §4.2.10: "A client that attempts to send 0-RTT data
             // MUST fail a connection if it receives a ServerHello with TLS
             // 1.2 or older."
@@ -2364,13 +2282,7 @@ impl ClientConnection {
             return Err(Error::UnsupportedVersion);
         }
 
-        // The transcript hash now needs the negotiated hash. We
-        // *defer* feeding `raw` into the transcript past the ECH
-        // accept-signal verification below, because on a real-ECH
-        // accept the live transcript still tracks the OUTER CH bytes
-        // and we need to swap them for the INNER CH bytes before the
-        // SH lands. On reject (or no ECH at all), this is purely a
-        // reordering - the transcript update happens a few lines down.
+        // Switch the transcript to the negotiated hash.
         self.core.transcript.set_alg(suite.hash);
 
         // PSK acceptance (RFC 8446 §4.2.11): `pre_shared_key` in the SH
@@ -2489,24 +2401,6 @@ impl ClientConnection {
             None => ks.enter_handshake_psk_only(),
         }
 
-        // draft-ietf-tls-esni-22 §7: if real-ECH was attempted, the
-        // server tells us whether it accepted by writing 8 bytes into
-        // `sh.random[24..32]`. We recompute the expected signal over
-        // `Hash(inner_CH || sh_with_zero_tail)` keyed from the inner
-        // CH's `random` (§7.2: `HKDF-Extract(0, ClientHelloInner.random)`
-        // - independent of the key schedule; CH2-inner reuses CH1-inner's
-        // random on the HRR retry path per RFC 8446 §4.1.2). On match,
-        // swap the in-transcript outer CH for the inner CH bytes so
-        // every subsequent message ends up on the inner transcript.
-        // On mismatch, leave the transcript alone (outer prevails)
-        // and let EE processing surface a rejection via retry_configs
-        // in wave 3b.4.
-        //
-        // When an HRR already rejected ECH (no valid confirmation in
-        // the HRR - draft §6.1.4), the decision is final: the SH signal
-        // is not consulted, the handshake stays on the outer path, and
-        // a server cannot flip to "accepted" after the fact.
-
         self.core.transcript.update(raw);
         let th = self.core.transcript.current_hash();
         let chts = ks.client_handshake_traffic_secret(th.as_slice());
@@ -2557,8 +2451,7 @@ impl ClientConnection {
         }
 
         // RFC 8446 §4.1.4 / §4.2: a HelloRetryRequest may carry only
-        // `key_share`, `cookie`, `supported_versions` and (draft-ietf-tls-
-        // esni-22 §7.2.1) the ECH confirmation. Anything else is an
+        // `key_share`, `cookie`, and `supported_versions`. Anything else is an
         // unsolicited extension: abort with `unsupported_extension`.
         if hrr.extensions.iter().any(|(ty, _)| {
             let allowed = matches!(
@@ -2650,22 +2543,7 @@ impl ClientConnection {
         // the identity indices it echoes then refer to this shorter list.
         self.psk_offered.retain(|p| p.hash == suite.hash);
 
-        // draft-ietf-tls-esni-22 §7.2.1: if the HRR carries an
-        // `encrypted_client_hello` extension, it MUST be exactly 8
-        // bytes (the `hrr_accept_confirmation` signal). The server
-        // emits it only when it accepted CH1's real ECH; receiving one
-        // when we didn't actually do real ECH is a protocol violation.
-        // Verification happens *before* the §4.4.1 transcript rewrite
-        // so the live transcript still holds the raw CH1-outer bytes
-        // and we can build the inner-transcript signal input on a
-        // throwaway buffer.
-
-        // RFC 8446 §4.4.1 transcript rewrite. On real-ECH accept, the
-        // transcript first swaps from CH1-outer to CH1-inner so the
-        // rewrite produces `message_hash(Hash(inner_CH1))` rather than
-        // `message_hash(Hash(outer_CH1))` - every subsequent message
-        // (HRR included) is then bound to the inner transcript.
-
+        // RFC 8446 §4.4.1: replace ClientHello1 with its synthetic message_hash.
         self.core.transcript.replace_with_message_hash();
         self.core.transcript.update(raw);
 
@@ -2715,7 +2593,6 @@ impl ClientConnection {
             &self.offered_groups.clone(),
             &share_only,
             &extras,
-            None,
             Some(self.core.transcript.buffered_bytes()),
         )?;
         self.core.emit_handshake(&ch2_wire);
@@ -2885,12 +2762,6 @@ impl ClientConnection {
         // Parse the EE body to extract ALPN and early_data, ignoring others.
         // The handshake body lives in raw[4..] (4-byte header).
         let mut early_data_in_ee = false;
-        // ECH (draft §7): on reject, the server may ship `retry_configs`
-        // here. Capture the body and surface it as `Error::EchRejected`
-        // *after* the EE walk has run its uniqueness/format checks (a
-        // malformed neighbour extension still aborts the handshake - we
-        // don't want the rejection to mask a protocol violation).
-
         // RFC 8446 §4.2: "Implementations MUST NOT send extension responses
         // if the remote endpoint did not send the corresponding extension
         // requests ... Upon receiving such an extension, an endpoint MUST
@@ -2898,8 +2769,7 @@ impl ClientConnection {
         // EE-legal extensions this ClientHello offered (the §4.2 table
         // limits what may appear in EncryptedExtensions at all):
 
-        let ech_offered = false;
-        let sni_offered = super::common::sni_host_name(&self.server_name).is_some() || ech_offered;
+        let sni_offered = super::common::sni_host_name(&self.server_name).is_some();
         let alpn_offered = !self.config.alpn_protocols.is_empty();
         let rsl_offered = self.config.record_size_limit.is_some();
         let sct_offered = self
@@ -2954,7 +2824,7 @@ impl ClientConnection {
                     ExtensionType::EARLY_DATA => true,
                     ExtensionType::SERVER_CERTIFICATE_TYPE => sct_offered,
                     ExtensionType::CLIENT_CERTIFICATE_TYPE => cct_offered,
-                    ExtensionType::ENCRYPTED_CLIENT_HELLO => ech_offered,
+                    ExtensionType::ENCRYPTED_CLIENT_HELLO => false,
                     _ => {
                         unknown_extension = true;
                         continue;
@@ -3025,15 +2895,6 @@ impl ClientConnection {
                         return Err(Error::IllegalParameter);
                     }
                     self.negotiated_client_cert_type = selected;
-                } else if ty == crate::tls::codec::ExtensionType::ENCRYPTED_CLIENT_HELLO.0 {
-                    // ECH (draft §7): the body is an `ECHConfigList` the
-                    // client should retry against. Validate it now so a
-                    // malformed list still trips `IllegalParameter`
-                    // rather than being silently surfaced through
-                    // `EchRejected`. Capture the raw bytes; the
-                    // decision to surface as a rejection happens after
-                    // the EE walk, predicated on our own ECH attempt
-                    // having flagged the SH as rejected.
                 }
             }
         }
@@ -3056,20 +2917,6 @@ impl ClientConnection {
         {
             return Err(Error::HandshakeFailure);
         }
-
-        // ECH rejection (draft §7.1 / §6.1.6): the client attempted real
-        // ECH (we have `ech_state`), the SH did not signal accept
-        // (`outcome == Some(Rejected)`), and the EE may carry an
-        // `encrypted_client_hello` extension whose body is a usable
-        // `ECHConfigList` of retry_configs. Do NOT surface anything yet:
-        // EncryptedExtensions is only handshake-traffic protected - it is
-        // not bound to any server certificate - so trusting these bytes
-        // now would let an active MITM (with no certificate at all) hand
-        // us attacker-controlled retry configs and capture the real SNI
-        // on the retry. Stash them and continue the handshake under the
-        // outer/`public_name` identity; `Error::EchRejected` is surfaced
-        // by `on_finished` only after CertificateVerify + Finished have
-        // authenticated the server against `public_name`.
 
         self.core.transcript.update(raw);
 
@@ -3199,16 +3046,6 @@ impl ClientConnection {
         Ok(())
     }
 
-    /// The name the server certificate is verified against.
-    /// draft-ietf-tls-esni-22 §6.1.6: when the server rejected ECH the
-    /// handshake continues under the *outer* identity - the outer CH carried
-    /// `ECHConfig.public_name` as its SNI - so the certificate is checked
-    /// against the public_name. Any other path (no ECH, GREASE, or ECH
-    /// accepted) verifies against the real `server_name`.
-    fn reference_name(&self) -> &str {
-        &self.server_name
-    }
-
     pub(crate) fn on_certificate_verify(
         &mut self,
         msg_type: u8,
@@ -3295,13 +3132,7 @@ impl ClientConnection {
                 now,
                 &self.config.signature_policy,
             )?;
-            // draft-ietf-tls-esni-22 §6.1.6: when the server rejected ECH
-            // the handshake continues under the *outer* identity - the
-            // outer CH carried `ECHConfig.public_name` as its SNI - so the
-            // certificate is checked against the public_name. Any other
-            // path (no ECH, GREASE, or ECH accepted) verifies against the
-            // real `server_name`.
-            verify_hostname(&leaf, self.reference_name())?;
+            verify_hostname(&leaf, &self.server_name)?;
             // RFC 6066 §8 / RFC 6960: a stapled OCSP response is only
             // meaningful once the chain is trusted. Validate now against the
             // leaf's ACTUAL issuer within the validated path - the matched
@@ -3328,7 +3159,7 @@ impl ClientConnection {
         super::common::run_certificate_verifier(
             &self.config.certificate_verifier,
             &self.cert_chain,
-            Some(self.reference_name()),
+            Some(&self.server_name),
             self.config.verify_certificates,
             true,
             self.peer_ocsp_response.as_deref(),
@@ -3370,19 +3201,6 @@ impl ClientConnection {
             return Err(Error::DecryptError);
         }
         self.core.transcript.update(raw);
-
-        // draft-ietf-tls-esni-22 §6.1.6: the server rejected our real-ECH
-        // offer. The handshake authenticated the server against the outer
-        // `public_name` identity (chain + hostname in CertificateVerify,
-        // MAC binding just above) - and ONLY now do we hand any
-        // `retry_configs` lifted from EncryptedExtensions to the caller.
-        // The connection itself must not become usable for application
-        // data: we abort here (before deriving application traffic keys
-        // or emitting our own Finished) and `process_new_packets` tears
-        // the engine down with an `ech_required` alert. If server
-        // authentication had failed, the error above surfaced WITHOUT the
-        // configs. An empty Vec means the server published no
-        // retry_configs (rejection without a refresh offer).
 
         // Derive the application traffic secrets over Hash(CH..server
         // Finished). This must happen BEFORE we emit EOED (which would
@@ -3639,14 +3457,6 @@ impl ClientConnection {
     }
 }
 
-/// Whether `config` asks for real (not GREASE) ECH.
-fn config_wants_real_ech(config: &ClientConfig) -> bool {
-    {
-        let _ = config;
-        false
-    }
-}
-
 /// Maps an internal error to the alert to send the peer.
 fn alert_for(error: &Error) -> AlertDescription {
     if let Some(alert) = error.certificate_alert() {
@@ -3672,9 +3482,6 @@ fn alert_for(error: &Error) -> AlertDescription {
         Error::CertificateRequired => AlertDescription::CertificateRequired,
         Error::OcspResponseInvalid => AlertDescription::BadCertificate,
 
-        // draft-ietf-tls-esni-22 §11.2: `ech_required` (121). The named
-        // variant is deliberately not added to the (exhaustive, public)
-        // `AlertDescription` enum; the raw code is wire-identical.
         _ => AlertDescription::HandshakeFailure,
     }
 }
