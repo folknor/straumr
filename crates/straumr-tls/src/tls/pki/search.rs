@@ -102,7 +102,7 @@ impl Search<'_> {
         let (cert, key) = Certificate::decode_checked(der.to_vec()).map_err(bad)?;
         // Some installed trust anchors have serial zero. Peer certificates
         // on the selected path must have a positive serial (RFC 5280 §4.1.2.2).
-        if cert.serial_bytes().map_err(bad)? == [0] {
+        if !cert.serial_number().map_err(bad)?.is_positive() {
             return Err(Error::BadCertificate);
         }
         self.roots.check_distrust(&cert)?;

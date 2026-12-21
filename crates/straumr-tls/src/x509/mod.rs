@@ -17,6 +17,7 @@ pub mod ocsp;
 mod privkey;
 mod pubkey;
 pub mod sct;
+mod serial;
 mod sigalg;
 mod signer;
 mod time;
@@ -35,6 +36,7 @@ pub use ocsp::{
 pub use privkey::{AnyPrivateKey, Pkcs8ReadOptions};
 pub use pubkey::{AnyPublicKey, PssHash, PssParams, PssRestriction};
 pub use sct::{CtLog, MAX_SCTS, Sct, SctVerification, SctVersion};
+pub use serial::SerialNumber;
 pub use sigalg::{SignatureAlgorithmIdentifier, SignatureParams};
 pub use signer::{CertSigner, SignatureAlgId};
 pub use time::{Time, Validity};

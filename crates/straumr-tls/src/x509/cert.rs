@@ -456,7 +456,7 @@ impl Certificate {
     pub(crate) fn decode_checked(der: Vec<u8>) -> Result<(Self, super::AnyPublicKey), Error> {
         let cert = Self::from_der(der)?;
         cert.check_well_formed()?;
-        cert.serial_bytes()?;
+        cert.serial_number()?;
         cert.check_signature_algid_consistent()?;
         cert.signature_algorithm()?;
         if cert.parts()?.signature.is_empty() || cert.issuer_der()? == [0x30, 0] {
@@ -557,39 +557,20 @@ impl Certificate {
         Ok(seq)
     }
 
-    /// Returns the raw DER body of the certificate's `serialNumber` INTEGER
-    /// (big-endian, strict-DER-canonical: at most one leading `0x00` to keep
-    /// the value non-negative). Used to compare against CRL `userCertificate`
-    /// entries during revocation checks.
-    ///
-    /// RFC 5280 §4.1.2.2 enforcement:
-    /// * the value must be non-negative (handled by
-    ///   [`Reader::read_unsigned_integer_bytes`], which rejects two's-
-    ///   complement negatives at the DER layer);
-    /// * the magnitude must fit in 20 octets - i.e. at most 20 value bytes,
-    ///   plus an optional leading `0x00` sign byte when the high bit of the
-    ///   first magnitude byte is set. CAs that issue 21+ octet serials are
-    ///   non-conformant and have been used in past trust-store confusion
-    ///   attacks to collide with shorter serials in CRL/OCSP comparisons.
-    pub(crate) fn serial_bytes(&self) -> Result<&[u8], Error> {
+    /// Reads the non-negative serial number, enforcing the certificate's
+    /// 20-octet magnitude limit.
+    pub fn serial_number(&self) -> Result<super::SerialNumber, Error> {
         let tbs = self.parts()?.tbs;
         let mut outer = Reader::new(tbs);
         let mut seq = outer.read_sequence()?;
         if seq.peek_tag() == Some(tag::context(0)) {
             seq.read_tlv(tag::context(0))?; // version
         }
-        let body = seq.read_unsigned_integer_bytes()?;
-        // Strip an optional leading 0x00 sign byte (present iff the next
-        // byte's high bit is set; strict-DER guarantees no other leading
-        // 0x00). The remaining "magnitude" bytes must be ≤ 20.
-        let magnitude_len = match body {
-            [0x00, rest @ ..] if !rest.is_empty() => rest.len(),
-            other => other.len(),
-        };
-        if magnitude_len > 20 {
+        let serial = super::SerialNumber::read(&mut seq)?;
+        if serial.magnitude().len() > 20 {
             return Err(Error::Malformed);
         }
-        Ok(body)
+        Ok(serial)
     }
 
     /// Returns the DER bytes of the inner `signature` AlgorithmIdentifier
@@ -3495,7 +3476,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
 
     // X509-2: RFC 5280 §4.1.2.2 - serial magnitude must fit in 20 octets.
     // Build a TBSCertificate with a 21-octet INTEGER body and confirm
-    // `serial_bytes` rejects it. Negative serials are already rejected at the
+    // `serial_number` rejects it. Negative serials are already rejected at the
     // DER layer by `Reader::read_unsigned_integer_bytes`, but exercise that
     // path here too so the check stays exercised.
     #[test]
@@ -3525,7 +3506,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
         let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
         let cert = Certificate { der };
-        assert!(matches!(cert.serial_bytes(), Err(Error::Malformed)));
+        assert!(matches!(cert.serial_number(), Err(Error::Malformed)));
     }
 
     #[test]
@@ -3557,11 +3538,8 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
         let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
         let cert = Certificate { der };
-        let bytes = cert.serial_bytes().unwrap();
-        // The returned body still includes the leading 0x00 sign byte.
-        assert_eq!(bytes.len(), 21);
-        assert_eq!(bytes[0], 0x00);
-        assert_eq!(bytes[1], 0x80);
+        let serial = cert.serial_number().unwrap();
+        assert_eq!(serial.magnitude(), serial_body);
     }
 
     #[test]
@@ -3574,7 +3552,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let spki = rsa_spki(&key.public_key());
 
         // Forge a negative INTEGER serial (high bit set, no leading 0x00).
-        // `Reader::read_unsigned_integer_bytes` (called from `serial_bytes`)
+        // `Reader::read_unsigned_integer_bytes` (called from `serial_number`)
         // must reject this as malformed per X.690.
         let neg = encode_tlv(tag::INTEGER, &[0xFF, 0x42]);
         let mut body = alloc::vec::Vec::new();
@@ -3592,7 +3570,7 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
         let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
         let cert = Certificate { der };
-        assert!(cert.serial_bytes().is_err());
+        assert!(cert.serial_number().is_err());
     }
 
     // X509-3: RFC 5280 §4.2 - at most one occurrence of any extension OID.

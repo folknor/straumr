@@ -415,7 +415,7 @@ pub(super) fn check_revocation(
     work: &mut super::search::Work,
 ) -> Result<(), Error> {
     let cert_issuer = cert.issuer_der().map_err(|_| Error::BadCertificate)?;
-    let serial = cert.serial_bytes().map_err(|_| Error::BadCertificate)?;
+    let serial = cert.serial_number().map_err(|_| Error::BadCertificate)?;
     let mut candidates = crls.crls_with_issuer(cert_issuer).peekable();
     if candidates.peek().is_none() {
         return Ok(());
@@ -460,7 +460,10 @@ pub(super) fn check_revocation(
             continue;
         }
         usable = true;
-        if crl.is_revoked(serial).map_err(|_| Error::BadCertificate)? {
+        if crl
+            .contains_serial(&serial)
+            .map_err(|_| Error::BadCertificate)?
+        {
             return Err(Error::CertificateRevoked);
         }
     }

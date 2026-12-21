@@ -75,6 +75,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::SerialNumber;
+
 use super::{
     AnyPublicKey, CertSigner, Certificate, CrlReason, Error, Extension, SignatureAlgId,
     SignatureAlgorithmIdentifier, Time, oid,
@@ -171,8 +173,8 @@ pub struct OcspSingleResponse {
     /// Hash of the issuer's `subjectPublicKey` BIT STRING value (raw key bits,
     /// no unused-bits octet).
     pub issuer_key_hash: Vec<u8>,
-    /// Raw `serialNumber` INTEGER body (strict-DER canonical magnitude).
-    pub serial: Vec<u8>,
+    /// Serial number from the response CertID.
+    pub serial: SerialNumber,
     /// `CertStatus` mapped to a Rust enum.
     pub status: OcspCertStatus,
     /// `thisUpdate` - the time at which this status is asserted to be
@@ -835,12 +837,7 @@ impl OcspResponse {
         issuer_name_tlv: &[u8],
         issuer_key_bits: &[u8],
     ) -> Result<Option<OcspSingleResponse>, Error> {
-        let serial = leaf.serial_bytes()?;
-        // strict-DER canonical: a single leading 0x00 is the sign-protection
-        // pad and not part of the magnitude. Comparison is on the magnitude
-        // (mirrors the CRL `is_revoked` semantics in `src/x509/crl.rs`).
-        let serial_magnitude = strip_leading_sign_zero(serial);
-
+        let serial = leaf.serial_number()?;
         for r in self.responses()? {
             let Some((nh, kh)) = hash_pair(&r.hash_alg_oid, issuer_name_tlv, issuer_key_bits)
             else {
@@ -849,7 +846,7 @@ impl OcspResponse {
             if r.issuer_name_hash != nh || r.issuer_key_hash != kh {
                 continue;
             }
-            if strip_leading_sign_zero(&r.serial) != serial_magnitude {
+            if r.serial != serial {
                 continue;
             }
             return Ok(Some(r));
@@ -893,7 +890,7 @@ fn read_single_response(reader: &mut Reader<'_>) -> Result<OcspSingleResponse, E
     hash_alg.finish()?;
     let issuer_name_hash = cert_id.read_octet_string()?.to_vec();
     let issuer_key_hash = cert_id.read_octet_string()?.to_vec();
-    let serial = cert_id.read_unsigned_integer_bytes()?.to_vec();
+    let serial = SerialNumber::read(&mut cert_id)?;
     cert_id.finish()?;
 
     // CertStatus ::= CHOICE { good [0] IMPLICIT NULL, revoked [1] IMPLICIT RevokedInfo,
@@ -1037,16 +1034,6 @@ fn spki_key_bits(spki_der: &[u8]) -> Result<&[u8], Error> {
     Ok(bits)
 }
 
-/// Strips a single permitted leading `0x00` (the strict-DER positive-sign
-/// pad) from `bytes`, leaving the bare magnitude. Mirrors the CRL helper.
-fn strip_leading_sign_zero(bytes: &[u8]) -> &[u8] {
-    if bytes.len() > 1 && bytes[0] == 0x00 {
-        &bytes[1..]
-    } else {
-        bytes
-    }
-}
-
 /// Verifies the signature on a delegated responder `cert` under `issuer_key`,
 /// gating on `policy`. Mirrors `tls::pki::verify::verify_cert_against_issuer`:
 /// resolves the cert's `signatureAlgorithm` OID in the registry, rejects any
@@ -1085,7 +1072,7 @@ pub struct OcspResponseBuilder {
     /// the complete TLV, not just the SEQUENCE body).
     issuer_name_tlv: Vec<u8>,
     issuer_key_bits: Vec<u8>,
-    serial: Vec<u8>,
+    serial: SerialNumber,
     status: OcspCertStatus,
     this_update: Time,
     next_update: Option<Time>,
@@ -1140,7 +1127,7 @@ impl OcspResponseBuilder {
         Ok(OcspResponseBuilder {
             issuer_name_tlv: issuer.subject_der()?.to_vec(),
             issuer_key_bits: issuer.subject_public_key_bits()?.to_vec(),
-            serial: leaf.serial_bytes()?.to_vec(),
+            serial: leaf.serial_number()?,
             status,
             this_update,
             next_update,
@@ -1243,7 +1230,7 @@ impl OcspResponseBuilder {
         cert_id_body.extend_from_slice(&ocsp_hash_algid(self.hash_alg_oid));
         cert_id_body.extend_from_slice(&encode_octet_string(&name_hash));
         cert_id_body.extend_from_slice(&encode_octet_string(&key_hash));
-        cert_id_body.extend_from_slice(&encode_integer(&self.serial));
+        cert_id_body.extend_from_slice(&encode_integer(self.serial.magnitude()));
         let cert_id = encode_sequence(&cert_id_body);
 
         // CertStatus.
@@ -1413,7 +1400,7 @@ pub struct OcspRequestBuilder {
     /// the complete TLV, not just the SEQUENCE body).
     issuer_name_tlv: Vec<u8>,
     issuer_key_bits: Vec<u8>,
-    serial: Vec<u8>,
+    serial: SerialNumber,
     hash_alg_oid: &'static [u64],
     nonce: Option<Vec<u8>>,
 }
@@ -1426,7 +1413,7 @@ impl OcspRequestBuilder {
         Ok(OcspRequestBuilder {
             issuer_name_tlv: issuer.subject_der()?.to_vec(),
             issuer_key_bits: issuer.subject_public_key_bits()?.to_vec(),
-            serial: leaf.serial_bytes()?.to_vec(),
+            serial: leaf.serial_number()?,
             hash_alg_oid: oid::ID_SHA1,
             nonce: None,
         })
@@ -1477,7 +1464,7 @@ impl OcspRequestBuilder {
         cert_id_body.extend_from_slice(&ocsp_hash_algid(self.hash_alg_oid));
         cert_id_body.extend_from_slice(&encode_octet_string(&name_hash));
         cert_id_body.extend_from_slice(&encode_octet_string(&key_hash));
-        cert_id_body.extend_from_slice(&encode_integer(&self.serial));
+        cert_id_body.extend_from_slice(&encode_integer(self.serial.magnitude()));
         let cert_id = encode_sequence(&cert_id_body);
 
         // Request ::= SEQUENCE { reqCert CertID, singleRequestExtensions? }

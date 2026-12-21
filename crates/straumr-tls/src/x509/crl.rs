@@ -35,6 +35,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::SerialNumber;
+
 use super::time::read_time;
 use super::{AnyPublicKey, CertSigner, DistinguishedName, Error, SignatureAlgId, Time, oid};
 use crate::der::{
@@ -133,9 +135,8 @@ impl CrlReason {
 /// One row in the CRL's `revokedCertificates` list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RevokedCertificate {
-    /// Raw serial INTEGER body, big-endian (strict-DER canonical: at most
-    /// one leading `0x00` to keep the value non-negative).
-    pub serial: Vec<u8>,
+    /// Serial number of the revoked certificate.
+    pub serial: SerialNumber,
     /// Time at which the certificate was revoked.
     pub revocation_date: Time,
     /// Optional reason code from the `cRLReason` entry extension.
@@ -199,7 +200,7 @@ impl CrlBuilder {
         reason: Option<CrlReason>,
     ) -> &mut Self {
         self.entries.push(RevokedCertificate {
-            serial: serial_be.to_vec(),
+            serial: SerialNumber::from_magnitude(serial_be),
             revocation_date,
             reason,
         });
@@ -283,7 +284,7 @@ fn crl_reason_extension(reason: CrlReason) -> Vec<u8> {
 
 /// Encodes one row of `revokedCertificates`.
 fn encode_revoked(entry: &RevokedCertificate) -> Vec<u8> {
-    let serial = encode_integer(&entry.serial);
+    let serial = encode_integer(entry.serial.magnitude());
     let rdate = entry.revocation_date.to_der_choice();
     let mut body = Vec::new();
     body.extend_from_slice(&serial);
@@ -671,7 +672,7 @@ impl CertificateRevocationList {
                 let mut r = Reader::new(value);
                 let n = r.read_unsigned_integer_bytes()?;
                 r.finish()?;
-                return Ok(Some(strip_leading_sign_zero(n).to_vec()));
+                return Ok(Some(SerialNumber::without_sign_pad(n).to_vec()));
             }
         }
         Ok(None)
@@ -699,7 +700,7 @@ impl CertificateRevocationList {
             let mut list = r.read_sequence()?;
             while !list.is_empty() {
                 let mut entry = list.read_sequence()?;
-                let serial = entry.read_unsigned_integer_bytes()?.to_vec();
+                let serial = SerialNumber::read(&mut entry)?;
                 let revocation_date = read_time(&mut entry)?;
                 let mut reason = None;
                 // Optional crlEntryExtensions (Extensions ::= SEQUENCE OF
@@ -767,40 +768,26 @@ impl CertificateRevocationList {
         // date and reason, a differential on a signed object (CA/Browser Forum
         // servercert issue 589; rustls-webpki and x509-limbo reject it too).
         // Compared by magnitude, as `is_revoked` matches.
-        let mut serials: Vec<&[u8]> = out
-            .iter()
-            .map(|e| strip_leading_sign_zero(&e.serial))
-            .collect();
-        serials.sort_unstable();
+        let mut serials: Vec<_> = out.iter().map(|entry| &entry.serial).collect();
+        serials.sort_unstable_by(|a, b| a.magnitude().cmp(b.magnitude()));
         if serials.windows(2).any(|w| w[0] == w[1]) {
             return Err(Error::Malformed);
         }
         Ok(out)
     }
 
-    /// Whether `serial_be` (the raw INTEGER body, with at most one leading
-    /// `0x00`) is revoked by this CRL.
-    ///
-    /// Comparison is on the *magnitude*: a leading sign-protection `0x00`
-    /// is stripped from both sides, so `02 02 00 7F` matches `7F`.
+    /// Checks a big-endian serial, allowing one leading zero sign pad.
     pub fn is_revoked(&self, serial_be: &[u8]) -> Result<bool, Error> {
-        let needle = strip_leading_sign_zero(serial_be);
-        for e in self.entries()? {
-            if strip_leading_sign_zero(&e.serial) == needle {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let magnitude = SerialNumber::without_sign_pad(serial_be);
+        Ok(self
+            .entries()?
+            .iter()
+            .any(|entry| entry.serial.magnitude() == magnitude))
     }
-}
 
-/// Strips a single permitted leading `0x00` (the strict-DER positive-sign
-/// pad) from `bytes`, leaving the bare magnitude.
-fn strip_leading_sign_zero(bytes: &[u8]) -> &[u8] {
-    if bytes.len() > 1 && bytes[0] == 0x00 {
-        &bytes[1..]
-    } else {
-        bytes
+    /// Checks whether the CRL lists this serial number.
+    pub fn contains_serial(&self, serial: &SerialNumber) -> Result<bool, Error> {
+        Ok(self.entries()?.iter().any(|entry| &entry.serial == serial))
     }
 }
 
@@ -891,9 +878,9 @@ mod tests {
         // Entries decode the way we encoded.
         let entries = crl.entries().unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].serial, alloc::vec![0x01]);
+        assert_eq!(entries[0].serial.magnitude(), &[0x01]);
         assert_eq!(entries[0].reason, Some(CrlReason::KeyCompromise));
-        assert_eq!(entries[1].serial, alloc::vec![0x02, 0x03]);
+        assert_eq!(entries[1].serial.magnitude(), &[0x02, 0x03]);
         assert_eq!(entries[1].reason, Some(CrlReason::Superseded));
 
         // Signature verifies against the issuer.
