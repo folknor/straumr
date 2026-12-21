@@ -322,11 +322,13 @@ fn test_client_trailers_forbidden_fields_are_refused() {
     for &name in FORBIDDEN {
         let mut conn = ClientConn::new();
         let mut out = Vec::new();
-        conn.send_request(&Request::post("/").header("host", "a").chunked(), &mut out)
+        let token = conn
+            .send_request(&Request::post("/").header("host", "a").chunked(), &mut out)
+            .unwrap()
             .unwrap();
         let before = out.len();
         assert_eq!(
-            conn.end_body_with_trailers(&[(name, b"v")], &mut out),
+            conn.end_body_with_trailers(token, &[(name, b"v")], &mut out),
             Err(HttpError::TrailerNotAllowed),
             "{name}"
         );
@@ -382,18 +384,19 @@ fn test_trailers_on_content_length_body_are_refused() {
 
     let mut client = ClientConn::new();
     let mut out = Vec::new();
-    client
+    let token = client
         .send_request(
             &Request::post("/").header("host", "a").content_length(1),
             &mut out,
         )
+        .unwrap()
         .unwrap();
-    client.send_body(b"z", &mut out).unwrap();
+    client.send_body(token, b"z", &mut out).unwrap();
     assert_eq!(
-        client.end_body_with_trailers(&[("x", b"1")], &mut out),
+        client.end_body_with_trailers(token, &[("x", b"1")], &mut out),
         Err(HttpError::TrailerNotAllowed)
     );
-    client.end_body(&mut out).unwrap();
+    client.end_body(token, &mut out).unwrap();
 }
 
 /// FR-35: trailers are dropped with the body for an HTTP/1.0 client (close
@@ -463,13 +466,15 @@ fn test_server_head_streamed_answer_is_complete_at_head() {
 fn test_trailers_written_by_client_parse_on_server() {
     let mut client = ClientConn::new();
     let mut wire = Vec::new();
-    client
+    let token = client
         .send_request(&Request::put("/f").header("host", "a").chunked(), &mut wire)
+        .unwrap()
         .unwrap();
-    client.send_body(b"part one,", &mut wire).unwrap();
-    client.send_body(b" part two", &mut wire).unwrap();
+    client.send_body(token, b"part one,", &mut wire).unwrap();
+    client.send_body(token, b" part two", &mut wire).unwrap();
     client
         .end_body_with_trailers(
+            token,
             &[("content-digest", b"sha-256=:abc:"), ("x-rows", b"2")],
             &mut wire,
         )

@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use crate::{
     CloseReason, Persistence,
-    body::{Decoder, Encoder, Step, push_framing},
+    body::{BodyToken, Decoder, Encoder, Step, push_framing},
     buffer::Buffer,
     date::HttpDate,
     error::HttpError,
@@ -120,38 +120,6 @@ enum ReqState {
     Upgraded,
     Failed,
     Closed,
-}
-
-/// Identifies one streamed response. Use the token returned in
-/// [`BodyPlan::Stream`] for every write and for the end of that body.
-/// A successful end or a connection reset invalidates all copies.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct BodyToken(u64);
-
-impl BodyToken {
-    // A connection can move, be reset, or be replaced by another with
-    // the same request count. Issue IDs only for streamed responses and
-    // refuse exhaustion before writing the head. Never recycle an ID.
-    fn issue() -> Result<Self, HttpError> {
-        const EXHAUSTED: HttpError = HttpError::InvalidState("response token space exhausted");
-        #[cfg(target_has_atomic = "64")]
-        {
-            use core::sync::atomic::{AtomicU64, Ordering};
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                .map(Self)
-                .map_err(|_| EXHAUSTED)
-        }
-        #[cfg(not(target_has_atomic = "64"))]
-        {
-            use std::sync::{Mutex, PoisonError};
-            static NEXT: Mutex<u64> = Mutex::new(0);
-            let mut next = NEXT.lock().unwrap_or_else(PoisonError::into_inner);
-            let token = Self(*next);
-            *next = next.checked_add(1).ok_or(EXHAUSTED)?;
-            Ok(token)
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

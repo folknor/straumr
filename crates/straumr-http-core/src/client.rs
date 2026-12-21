@@ -4,7 +4,7 @@ use alloc::{boxed::Box, vec::Vec};
 
 use crate::{
     CloseReason, HandOff, Persistence, TargetForm,
-    body::{Decoder, Encoder, Step, push_framing},
+    body::{BodyToken, Decoder, Encoder, Step, push_framing},
     buffer::Buffer,
     error::HttpError,
     head::{
@@ -321,10 +321,29 @@ enum State {
     Closed,
 }
 
+enum Admission {
+    Idle,
+    Pipeline,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReqWrite {
-    Streaming(Encoder),
+    Streaming(BodyToken, Encoder),
+    /// A final status arrived instead of 100 Continue.
+    Refused,
     Sent,
+}
+
+impl ReqWrite {
+    fn encoder(&mut self, token: BodyToken) -> Result<&mut Encoder, HttpError> {
+        match self {
+            Self::Streaming(current, encoder) if *current == token => Ok(encoder),
+            Self::Refused => Err(REFUSED),
+            Self::Sent | Self::Streaming(..) => Err(HttpError::InvalidState(
+                "token does not identify an active request body",
+            )),
+        }
+    }
 }
 
 /// The client side of one HTTP/1.1 connection: a sans-IO state machine.
@@ -383,11 +402,6 @@ pub struct ClientConn {
     /// The request was sent with `Expect: 100-continue` and neither a `100`,
     /// a final response, nor body bytes have happened since.
     waiting_continue: bool,
-    /// A final response arrived while waiting for `100`: the promised body
-    /// must not be sent, and the connection closes after the response.
-    body_refused: bool,
-    /// The request body was declared chunked (trailers allowed).
-    req_chunked: bool,
     /// Requests sent after the one being answered, in order: a fixed ring,
     /// so pipelining allocates nothing after construction.
     queue: [Outstanding; MAX_PIPELINE_DEPTH as usize],
@@ -446,6 +460,11 @@ fn write_request(request: &Request, out: &mut Vec<u8>) -> Result<ReqWrite, HttpE
         OutBody::Length(n) => (Encoder::Length { remaining: *n }, Some(*n)),
         OutBody::Chunked => (Encoder::Chunked, None),
     };
+    // Issue before emitting the head so exhaustion leaves the output intact.
+    let req = match request.body {
+        OutBody::Full(_) => ReqWrite::Sent,
+        OutBody::Length(_) | OutBody::Chunked => ReqWrite::Streaming(BodyToken::issue()?, encoder),
+    };
     out.extend_from_slice(request.method().as_bytes());
     out.push(b' ');
     out.extend_from_slice(request.target().as_bytes());
@@ -456,13 +475,10 @@ fn write_request(request: &Request, out: &mut Vec<u8>) -> Result<ReqWrite, HttpE
         out.extend_from_slice(b"connection: close\r\n");
     }
     out.extend_from_slice(b"\r\n");
-    match &request.body {
-        OutBody::Full(b) => {
-            encoder.write(b, out)?;
-            Ok(ReqWrite::Sent)
-        }
-        _ => Ok(ReqWrite::Streaming(encoder)),
+    if let OutBody::Full(b) = &request.body {
+        encoder.write(b, out)?;
     }
+    Ok(req)
 }
 
 impl Default for ClientConn {
@@ -545,8 +561,6 @@ impl ClientConn {
             report_interim: false,
             report_trailers: false,
             waiting_continue: false,
-            body_refused: false,
-            req_chunked: false,
             queue: [Outstanding::EMPTY; MAX_PIPELINE_DEPTH as usize],
             queue_start: 0,
             queued: 0,
@@ -618,6 +632,8 @@ impl ClientConn {
 
     /// Records that the server closed its sending side: ends a body that
     /// runs until close, or reports [`HttpError::UnexpectedEof`] mid-message.
+    /// No further requests can be sent. Keep polling for buffered responses
+    /// to requests already sent.
     ///
     /// # Examples
     ///
@@ -641,8 +657,9 @@ impl ClientConn {
     /// Writes `request` into `out` and starts waiting for its response.
     ///
     /// A full body is sent with `content-length` (omitted for an empty body
-    /// on methods that do not expect one); a streamed body continues with
-    /// [`send_body`](Self::send_body) and [`end_body`](Self::end_body).
+    /// on methods that do not expect one) and returns `None`. A streamed
+    /// body returns `Some(token)`. Pass it to [`send_body`](Self::send_body)
+    /// and [`end_body`](Self::end_body) for this request only.
     ///
     /// A request built with [`Request::expect_continue`] is sent head first:
     /// [`is_waiting_for_continue`](Self::is_waiting_for_continue) is true
@@ -659,8 +676,9 @@ impl ClientConn {
     /// - [`HttpError::InvalidState`] when a request is outstanding and this
     ///   one cannot be pipelined (depth 1, depth full, or not idempotent with
     ///   a full body; see [`can_send`](Self::can_send)), when the connection
-    ///   is closed or upgraded, or when an `expect_continue` request has a
-    ///   full body (it needs `content_length` or `chunked`);
+    ///   has reached EOF, closed or upgraded, when body tokens are exhausted,
+    ///   or when an `expect_continue` request has a full body (it needs
+    ///   `content_length` or `chunked`);
     /// - [`HttpError::UnexpectedData`] when response bytes nobody asked for
     ///   are buffered.
     ///
@@ -675,27 +693,21 @@ impl ClientConn {
     /// conn.send_request(&Request::post("/f").header("host", "a").body(&b"xyz"[..]), &mut out).unwrap();
     /// assert_eq!(out, b"POST /f HTTP/1.1\r\nhost: a\r\ncontent-length: 3\r\n\r\nxyz");
     /// ```
-    pub fn send_request(&mut self, request: &Request, out: &mut Vec<u8>) -> Result<(), HttpError> {
+    pub fn send_request(
+        &mut self,
+        request: &Request,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<BodyToken>, HttpError> {
         if let Some(e) = request.error() {
             return Err(e);
         }
-        if self.settled() {
-            self.state = State::Idle;
-        }
-        match self.state {
-            State::Idle => {}
-            State::Closed | State::Upgraded => {
-                return Err(HttpError::InvalidState(
-                    "the connection is closed or upgraded",
-                ));
-            }
-            _ => return self.send_pipelined(request, out),
-        }
-        if !self.buf.unread().is_empty() {
-            return Err(HttpError::UnexpectedData);
-        }
+        let admission = self.admission()?;
         if !request.has_host {
             return Err(HttpError::MissingHost);
+        }
+        if matches!(admission, Admission::Pipeline) {
+            self.send_pipelined(request, out)?;
+            return Ok(None);
         }
         if request.expect_continue && matches!(request.body, OutBody::Full(_)) {
             // The point of the expectation is to hold the body back until
@@ -708,9 +720,7 @@ impl ClientConn {
         self.req = write_request(request, out)?;
         self.current = Outstanding::new(request);
         self.upgrade_offer.set_from(request);
-        self.req_chunked = matches!(request.body, OutBody::Chunked);
         self.waiting_continue = request.expect_continue;
-        self.body_refused = false;
         self.buf.wipe_consumed();
         self.buf.unpin();
         self.buf.pin_at_pos();
@@ -719,24 +729,14 @@ impl ClientConn {
         self.interim_bytes = 0;
         self.interim_count = 0;
         self.state = State::Head;
-        Ok(())
+        Ok(match self.req {
+            ReqWrite::Streaming(token, _) => Some(token),
+            ReqWrite::Sent | ReqWrite::Refused => None,
+        })
     }
 
     /// Sends `request` behind the ones already outstanding (pipelining).
     fn send_pipelined(&mut self, request: &Request, out: &mut Vec<u8>) -> Result<(), HttpError> {
-        if !self.can_send() {
-            return Err(HttpError::InvalidState(
-                if self.limits.pipeline_depth() <= 1 {
-                    "a request is already outstanding (raise Limits::with_pipeline_depth to pipeline)"
-                } else {
-                    "pipelining needs room in the pipeline depth, idempotent requests, \
-                 every earlier body sent, and no close, upgrade, CONNECT, or expectation"
-                },
-            ));
-        }
-        if !request.has_host {
-            return Err(HttpError::MissingHost);
-        }
         let method = request.method_kind;
         if !method.is_idempotent()
             || request.upgrade
@@ -763,9 +763,7 @@ impl ClientConn {
         self.queued -= 1;
         self.current = next;
         self.upgrade_offer.clear();
-        self.req_chunked = false;
         self.waiting_continue = false;
-        self.body_refused = false;
         self.buf.wipe_consumed();
         self.buf.unpin();
         self.buf.pin_at_pos();
@@ -839,21 +837,44 @@ impl ClientConn {
     /// ```
     #[must_use]
     pub fn can_send(&self) -> bool {
-        match self.state {
-            State::Complete if self.settled() => self.buf.unread().is_empty() && !self.buf.is_eof(),
-            State::Idle => self.buf.unread().is_empty() && !self.buf.is_eof(),
-            State::Closed | State::Upgraded => false,
-            State::Head | State::Interim | State::Body | State::Complete => {
-                self.outstanding() < usize::from(self.limits.pipeline_depth())
-                    && self.current.method.is_idempotent()
-                    && self.req == ReqWrite::Sent
-                    && !self.closing()
-                    && self.upgrade_offer.is_empty()
-                    && !self.waiting_continue
-                    && !self.body_refused
-                    && !self.buf.is_eof()
-            }
+        self.admission().is_ok()
+    }
+
+    /// Classify a new request before considering its method or body.
+    /// Unread bytes are only solicited while a response is outstanding.
+    fn admission(&self) -> Result<Admission, HttpError> {
+        let idle = self.state == State::Idle || self.settled();
+        if idle && !self.buf.unread().is_empty() {
+            return Err(HttpError::UnexpectedData);
         }
+        if self.buf.is_eof() {
+            return Err(HttpError::InvalidState("the connection has reached EOF"));
+        }
+        if idle {
+            return Ok(Admission::Idle);
+        }
+        if matches!(self.state, State::Closed | State::Upgraded) {
+            return Err(HttpError::InvalidState(
+                "the connection is closed or upgraded",
+            ));
+        }
+        if self.outstanding() >= usize::from(self.limits.pipeline_depth())
+            || !self.current.method.is_idempotent()
+            || self.req != ReqWrite::Sent
+            || self.closing()
+            || !self.upgrade_offer.is_empty()
+            || self.waiting_continue
+        {
+            return Err(HttpError::InvalidState(
+                if self.limits.pipeline_depth() <= 1 {
+                    "a request is already outstanding (raise Limits::with_pipeline_depth to pipeline)"
+                } else {
+                    "pipelining needs room in the pipeline depth, idempotent requests, \
+                 every earlier body sent, and no close, upgrade, CONNECT, or expectation"
+                },
+            ));
+        }
+        Ok(Admission::Pipeline)
     }
 
     /// Returns the connection to its initial state for a new socket,
@@ -885,8 +906,6 @@ impl ClientConn {
         self.interim_bytes = 0;
         self.interim_count = 0;
         self.waiting_continue = false;
-        self.body_refused = false;
-        self.req_chunked = false;
         self.queue_start = 0;
         self.queued = 0;
         self.response_failed = false;
@@ -940,7 +959,7 @@ impl ClientConn {
     /// # Errors
     ///
     /// [`HttpError::BodyLengthMismatch`] past the declared length;
-    /// [`HttpError::InvalidState`] when no streamed request is in progress,
+    /// [`HttpError::InvalidState`] when the token is stale or foreign,
     /// or when the server answered an `expect_continue` request with a final
     /// status (the body must not be sent then).
     ///
@@ -951,23 +970,21 @@ impl ClientConn {
     ///
     /// let mut conn = ClientConn::new();
     /// let mut out = Vec::new();
-    /// conn.send_request(&Request::post("/up").header("host", "a").chunked(), &mut out).unwrap();
-    /// conn.send_body(b"part", &mut out).unwrap();
-    /// conn.end_body(&mut out).unwrap();
+    /// let request = Request::post("/up").header("host", "a").chunked();
+    /// let token = conn.send_request(&request, &mut out).unwrap().unwrap();
+    /// conn.send_body(token, b"part", &mut out).unwrap();
+    /// conn.end_body(token, &mut out).unwrap();
     /// assert!(out.ends_with(b"4\r\npart\r\n0\r\n\r\n"));
     /// ```
-    pub fn send_body(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<(), HttpError> {
-        if self.body_refused {
-            return Err(REFUSED);
-        }
-        match &mut self.req {
-            ReqWrite::Streaming(encoder) => {
-                encoder.write(data, out)?;
-                self.waiting_continue = false;
-                Ok(())
-            }
-            ReqWrite::Sent => Err(HttpError::InvalidState("no streamed request in progress")),
-        }
+    pub fn send_body(
+        &mut self,
+        token: BodyToken,
+        data: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), HttpError> {
+        self.req.encoder(token)?.write(data, out)?;
+        self.waiting_continue = false;
+        Ok(())
     }
 
     /// Ends a streamed request body.
@@ -975,8 +992,8 @@ impl ClientConn {
     /// # Errors
     ///
     /// [`HttpError::BodyLengthMismatch`] when fewer bytes than declared were
-    /// sent; [`HttpError::InvalidState`] when no streamed request is in
-    /// progress, or when the server answered an `expect_continue` request
+    /// sent; [`HttpError::InvalidState`] when the token is stale or
+    /// foreign, or when the server answered an `expect_continue` request
     /// with a final status (the body must not be sent then).
     ///
     /// # Examples
@@ -986,13 +1003,14 @@ impl ClientConn {
     ///
     /// let mut conn = ClientConn::new();
     /// let mut out = Vec::new();
-    /// conn.send_request(&Request::post("/").header("host", "a").content_length(2), &mut out).unwrap();
-    /// conn.send_body(b"ok", &mut out).unwrap();
-    /// conn.end_body(&mut out).unwrap();
+    /// let request = Request::post("/").header("host", "a").content_length(2);
+    /// let token = conn.send_request(&request, &mut out).unwrap().unwrap();
+    /// conn.send_body(token, b"ok", &mut out).unwrap();
+    /// conn.end_body(token, &mut out).unwrap();
     /// assert!(out.ends_with(b"\r\n\r\nok"));
     /// ```
-    pub fn end_body(&mut self, out: &mut Vec<u8>) -> Result<(), HttpError> {
-        self.end_body_with_trailers(&[], out)
+    pub fn end_body(&mut self, token: BodyToken, out: &mut Vec<u8>) -> Result<(), HttpError> {
+        self.end_body_with_trailers(token, &[], out)
     }
 
     /// Ends a streamed chunked request body with a trailer section (see
@@ -1012,24 +1030,20 @@ impl ClientConn {
     ///
     /// let mut conn = ClientConn::new();
     /// let mut out = Vec::new();
-    /// conn.send_request(&Request::put("/f").header("host", "a").chunked(), &mut out)?;
-    /// conn.send_body(b"data", &mut out)?;
-    /// conn.end_body_with_trailers(&[("content-digest", b"sha-256=:x:")], &mut out)?;
+    /// let token = conn.send_request(&Request::put("/f").header("host", "a").chunked(), &mut out)?.unwrap();
+    /// conn.send_body(token, b"data", &mut out)?;
+    /// conn.end_body_with_trailers(token, &[("content-digest", b"sha-256=:x:")], &mut out)?;
     /// assert!(out.ends_with(b"0\r\ncontent-digest: sha-256=:x:\r\n\r\n"));
     /// # Ok::<(), straumr_http_core::HttpError>(())
     /// ```
     pub fn end_body_with_trailers(
         &mut self,
+        token: BodyToken,
         trailers: &[(&str, &[u8])],
         out: &mut Vec<u8>,
     ) -> Result<(), HttpError> {
-        if self.body_refused {
-            return Err(REFUSED);
-        }
-        let ReqWrite::Streaming(encoder) = &mut self.req else {
-            return Err(HttpError::InvalidState("no streamed request in progress"));
-        };
-        if !trailers.is_empty() && !self.req_chunked {
+        let encoder = self.req.encoder(token)?;
+        if !trailers.is_empty() && *encoder != Encoder::Chunked {
             return Err(HttpError::TrailerNotAllowed);
         }
         if *encoder == Encoder::Chunked {
@@ -1080,11 +1094,11 @@ impl ClientConn {
                 }
                 State::Body => return self.poll_body(),
                 State::Complete => {
-                    if self.reusable() && self.queued > 0 {
+                    if self.permits_next_response() && self.queued > 0 {
                         // Pipelined: the next response is for the oldest
                         // queued request, and may already be buffered.
                         self.next_queued();
-                    } else if self.reusable() {
+                    } else if self.permits_next_response() {
                         self.state = State::Idle;
                     } else {
                         // Queued requests, if any, will get no response;
@@ -1185,7 +1199,7 @@ impl ClientConn {
                     // body that is never sent leaves the request unfinished,
                     // so the connection closes after this response.
                     self.waiting_continue = false;
-                    self.body_refused = self.req != ReqWrite::Sent;
+                    self.req = ReqWrite::Refused;
                 }
                 self.decoder.start(info.framing);
                 self.state = State::Body;
@@ -1209,15 +1223,15 @@ impl ClientConn {
         self.unfold = Unfold::new();
     }
 
-    fn reusable(&self) -> bool {
-        self.current.persistence.is_keep_alive() && self.req == ReqWrite::Sent && !self.body_refused
+    // EOF prevents new requests but queued responses can still be buffered.
+    fn permits_next_response(&self) -> bool {
+        self.current.persistence.is_keep_alive() && self.req == ReqWrite::Sent
     }
 
-    /// The response ended, the connection stays open, and nothing else is
-    /// outstanding: only the `poll` that reports `Idle` is left, so the
-    /// connection already answers and sends as if it had run.
+    /// The next poll will enter the idle state, where unsolicited input
+    /// and EOF still preclude a new request.
     fn settled(&self) -> bool {
-        self.state == State::Complete && self.queued == 0 && self.reusable()
+        self.state == State::Complete && self.queued == 0 && self.permits_next_response()
     }
 
     fn poll_body(&mut self) -> Result<ClientEvent<'_>, HttpError> {
@@ -1441,13 +1455,13 @@ impl ClientConn {
     /// let mut conn = ClientConn::new();
     /// let mut out = Vec::new();
     /// let upload = Request::put("/big").header("host", "a").content_length(4).expect_continue();
-    /// conn.send_request(&upload, &mut out)?;
+    /// let token = conn.send_request(&upload, &mut out)?.unwrap();
     /// assert!(conn.is_waiting_for_continue());
     /// let _ = conn.feed(b"HTTP/1.1 100 Continue\r\n\r\n");
     /// assert!(matches!(conn.poll()?, ClientEvent::Continue));
     /// assert!(!conn.is_waiting_for_continue());
-    /// conn.send_body(b"data", &mut out)?;
-    /// conn.end_body(&mut out)?;
+    /// conn.send_body(token, b"data", &mut out)?;
+    /// conn.end_body(token, &mut out)?;
     /// # Ok::<(), straumr_http_core::HttpError>(())
     /// ```
     #[must_use]
@@ -1476,11 +1490,7 @@ impl ClientConn {
     /// ```
     #[must_use]
     pub fn is_reusable(&self) -> bool {
-        match self.state {
-            State::Idle => self.buf.unread().is_empty() && !self.buf.is_eof(),
-            State::Complete => self.settled() && self.buf.unread().is_empty(),
-            _ => false,
-        }
+        matches!(self.admission(), Ok(Admission::Idle))
     }
 
     /// The connection's phase, for response deadlines: [`Progress::Idle`]
@@ -1502,8 +1512,7 @@ impl ClientConn {
     /// ```
     #[must_use]
     pub fn progress(&self) -> Progress {
-        if matches!(self.req, ReqWrite::Streaming(_))
-            && !self.body_refused
+        if matches!(self.req, ReqWrite::Streaming(..))
             && !matches!(self.state, State::Closed | State::Upgraded)
         {
             return Progress::WritingBody;
@@ -1514,7 +1523,7 @@ impl ClientConn {
             State::Head | State::Interim => Progress::Head,
             State::Body => Progress::Body,
             State::Complete if self.settled() => Progress::Idle,
-            State::Complete if self.reusable() => Progress::AwaitingResponse,
+            State::Complete if self.permits_next_response() => Progress::AwaitingResponse,
             State::Complete | State::Closed => Progress::Closed,
             State::Upgraded => Progress::Upgraded,
         }
@@ -1658,15 +1667,17 @@ mod tests {
 
         let mut conn = ClientConn::new();
         let mut out = Vec::new();
-        conn.send_request(&Request::post("/").header("host", "a").chunked(), &mut out)
+        let token = conn
+            .send_request(&Request::post("/").header("host", "a").chunked(), &mut out)
+            .unwrap()
             .unwrap();
         let _taken = conn.feed(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n");
         while !matches!(conn.poll().unwrap(), ClientEvent::ResponseEnd) {}
         assert!(matches!(conn.poll().unwrap(), ClientEvent::Closed));
-        assert!(matches!(conn.send_body(b"x", &mut out), Ok(())));
-        assert!(matches!(conn.end_body(&mut out), Ok(())));
+        assert!(matches!(conn.send_body(token, b"x", &mut out), Ok(())));
+        assert!(matches!(conn.end_body(token, &mut out), Ok(())));
         assert!(matches!(
-            conn.end_body(&mut out),
+            conn.end_body(token, &mut out),
             Err(HttpError::InvalidState(_))
         ));
     }

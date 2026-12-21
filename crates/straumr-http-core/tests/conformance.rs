@@ -834,13 +834,15 @@ const ROWS: &[Row] = &[
                 .header("host", "a")
                 .content_length(3)
                 .expect_continue();
-            conn.send_request(&r, &mut out)
-                .map_err(|e| format!("{e:?}"))?;
+            let token = conn
+                .send_request(&r, &mut out)
+                .map_err(|e| format!("{e:?}"))?
+                .expect("streamed upload");
             let waiting = conn.is_waiting_for_continue();
             let _feed_result =
                 conn.feed(b"HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n\r\n");
             let final_first = matches!(conn.poll(), Ok(ClientEvent::Response(_)));
-            let refused = conn.send_body(b"abc", &mut out).is_err();
+            let refused = conn.send_body(token, b"abc", &mut out).is_err();
             ensure(
                 waiting && final_first && refused,
                 "body sent after a final status",

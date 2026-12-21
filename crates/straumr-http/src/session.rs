@@ -208,9 +208,15 @@ impl AsyncRead for Incoming {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Upload {
+    One(h1::BodyToken),
+    Two(StreamId),
+}
+
 struct Exchange {
     job: Job,
-    upload: Option<Reader>,
+    upload: Option<(Upload, Reader)>,
     left: Option<u64>,
     // Bytes ahead of the end of this body in the shared output queue.
     queued: Option<usize>,
@@ -347,7 +353,11 @@ impl Wire {
             c.reset(key, ErrorCode::CANCEL);
         }
     }
-    fn begin(&mut self, r: &Request, forward: Option<&dyn ForwardProxy>) -> Result<StreamId> {
+    fn begin(
+        &mut self,
+        r: &Request,
+        forward: Option<&dyn ForwardProxy>,
+    ) -> Result<(StreamId, Option<Upload>)> {
         let host = crate::transport::authority(&r.url);
         let path = &r.url[url::Position::BeforePath..url::Position::AfterQuery];
         let empty = r.body.is_empty();
@@ -382,9 +392,10 @@ impl Wire {
                         head = head.expect_continue();
                     }
                 }
-                c.send_request(&head, out)
+                let token = c
+                    .send_request(&head, out)
                     .map_err(|e| Error::with_source(crate::ErrorKind::Invalid, e))?;
-                Ok(H1)
+                Ok((H1, token.map(Upload::One)))
             }
             Self::Two(c) => {
                 let mut fields: Vec<_> = r
@@ -401,47 +412,50 @@ impl Wire {
                     fields.push(("expect", b"100-continue"));
                 }
                 let sensitive: Vec<_> = r.headers.iter().map(|(_, v)| v.is_sensitive()).collect();
-                c.send_request_sensitive(
-                    &conn::RequestParts {
-                        method: r.method.as_str(),
-                        scheme: if r.url.scheme() == "https" {
-                            conn::Scheme::Https
-                        } else {
-                            conn::Scheme::Http
+                let key = c
+                    .send_request_sensitive(
+                        &conn::RequestParts {
+                            method: r.method.as_str(),
+                            scheme: if r.url.scheme() == "https" {
+                                conn::Scheme::Https
+                            } else {
+                                conn::Scheme::Http
+                            },
+                            authority: host,
+                            path,
+                            fields: &fields,
                         },
-                        authority: host,
-                        path,
-                        fields: &fields,
-                    },
-                    empty,
-                    &sensitive,
-                )
-                .map_err(|e| {
-                    let kind = match e {
-                        conn::SendError::Busy
-                        | conn::SendError::GoingAway
-                        | conn::SendError::Closed => crate::ErrorKind::NotSent,
-                        _ => crate::ErrorKind::Invalid,
-                    };
-                    Error::with_source(kind, e)
-                })
+                        empty,
+                        &sensitive,
+                    )
+                    .map_err(|e| {
+                        let kind = match e {
+                            conn::SendError::Busy
+                            | conn::SendError::GoingAway
+                            | conn::SendError::Closed => crate::ErrorKind::NotSent,
+                            _ => crate::ErrorKind::Invalid,
+                        };
+                        Error::with_source(kind, e)
+                    })?;
+                Ok((key, (!empty).then_some(Upload::Two(key))))
             }
         }
     }
-    fn send(&mut self, key: StreamId, bytes: &[u8]) -> Result<usize> {
-        match self {
-            Self::One(c, out, _) => {
+    fn send(&mut self, upload: Upload, bytes: &[u8]) -> Result<usize> {
+        match (self, upload) {
+            (Self::One(c, out, _), Upload::One(token)) => {
                 if bytes.is_empty() {
-                    c.end_body(out)
+                    c.end_body(token, out)
                 } else {
-                    c.send_body(bytes, out)
+                    c.send_body(token, bytes, out)
                 }
                 .map_err(|_| Error::new(ErrorKind::Upload))?;
                 Ok(bytes.len())
             }
-            Self::Two(c) => c
+            (Self::Two(c), Upload::Two(key)) => c
                 .send_data(key, bytes, bytes.is_empty())
                 .map_err(|_| Error::new(ErrorKind::Upload)),
+            _ => Err(Error::new(ErrorKind::Upload)),
         }
     }
 }
@@ -502,7 +516,7 @@ impl Session {
             self.cap.retired.store(true, SeqCst);
             return;
         }
-        let key = match self.wire.begin(&job.req, self.forward.as_deref()) {
+        let (key, upload) = match self.wire.begin(&job.req, self.forward.as_deref()) {
             Ok(k) => k,
             Err(e) => {
                 if self.active.is_empty() {
@@ -519,8 +533,12 @@ impl Session {
             self.forward_head = self.wire.output().len();
         }
         let left = job.req.body.length;
-        let upload = (!job.req.body.is_empty())
-            .then(|| std::mem::replace(&mut job.req.body, Body::empty()).open());
+        let upload = upload.map(|id| {
+            (
+                id,
+                std::mem::replace(&mut job.req.body, Body::empty()).open(),
+            )
+        });
         let waiting = (upload.is_some() && job.req.expect_continue)
             .then(|| after(now, self.cfg.continue_timeout));
         let head_end = after(now, job.req.head_timeout.unwrap_or(self.cfg.head_timeout));
@@ -826,7 +844,9 @@ impl Session {
                 changed = true;
                 continue;
             }
-            let Some(r) = &mut x.upload else { continue };
+            let Some((upload, r)) = &mut x.upload else {
+                continue;
+            };
             if x.waiting.is_some() || self.wire.output().len() >= BODY_BLOCK {
                 continue;
             }
@@ -848,7 +868,7 @@ impl Session {
                     }
                 }
             }
-            match self.wire.send(key, &x.chunk[x.pos..]) {
+            match self.wire.send(*upload, &x.chunk[x.pos..]) {
                 Ok(n) => {
                     if let Some(left) = &mut x.left {
                         *left -= n as u64;

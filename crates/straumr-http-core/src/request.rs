@@ -217,8 +217,12 @@ impl Request {
     ///
     /// let mut upstream = ClientConn::new();
     /// let mut out = Vec::new();
-    /// upstream.send_request(&upstream_req, &mut out)?;
+    /// let token = upstream.send_request(&upstream_req, &mut out)?.unwrap();
     /// assert_eq!(out, b"POST /api HTTP/1.1\r\nhost: app\r\nAccept: */*\r\nvia: 1.1 proxy\r\ncontent-length: 2\r\n\r\n");
+    /// let ServerEvent::Body(bytes) = downstream.poll()? else { unreachable!() };
+    /// upstream.send_body(token, bytes, &mut out)?;
+    /// upstream.end_body(token, &mut out)?;
+    /// assert!(out.ends_with(b"\r\n\r\nhi"));
     /// # Ok::<(), straumr_http_core::HttpError>(())
     /// ```
     #[must_use]
@@ -358,11 +362,11 @@ impl Request {
     /// let mut conn = ClientConn::new();
     /// let mut out = Vec::new();
     /// let upload = Request::put("/f").header("host", "a").content_length(9).expect_continue();
-    /// conn.send_request(&upload, &mut out)?;
+    /// let token = conn.send_request(&upload, &mut out)?.unwrap();
     /// assert!(out.ends_with(b"expect: 100-continue\r\ncontent-length: 9\r\n\r\n"));
     /// let _ = conn.feed(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n");
     /// assert!(matches!(conn.poll()?, ClientEvent::Response(r) if r.status() == 413));
-    /// assert!(matches!(conn.send_body(b"too large", &mut out), Err(HttpError::InvalidState(_))));
+    /// assert!(matches!(conn.send_body(token, b"too large", &mut out), Err(HttpError::InvalidState(_))));
     /// assert!(matches!(conn.poll()?, ClientEvent::ResponseEnd));
     /// assert!(matches!(conn.poll()?, ClientEvent::Closed));
     /// # Ok::<(), straumr_http_core::HttpError>(())

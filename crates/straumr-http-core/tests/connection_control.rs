@@ -236,10 +236,12 @@ fn test_client_progress_follows_each_phase() {
     let mut conn = ClientConn::new();
     let mut out = Vec::new();
     assert_eq!(conn.progress(), Progress::Idle);
-    conn.send_request(&Request::post("/").header("host", "a").chunked(), &mut out)
+    let token = conn
+        .send_request(&Request::post("/").header("host", "a").chunked(), &mut out)
+        .unwrap()
         .unwrap();
     assert_eq!(conn.progress(), Progress::WritingBody);
-    conn.end_body(&mut out).unwrap();
+    conn.end_body(token, &mut out).unwrap();
     assert_eq!(conn.progress(), Progress::AwaitingResponse);
     let _feed_result = conn.feed(b"HTTP/1.1 200 OK\r\n");
     assert!(matches!(conn.poll().unwrap(), ClientEvent::NeedInput));
@@ -440,7 +442,7 @@ fn test_reserved_names_0_4_are_refused_in_any_case() {
                 .header(&spelled, "trailers");
             let sent = ClientConn::new().send_request(&request, &mut Vec::new());
             if name == "te" {
-                assert_eq!(sent, Ok(()), "a request may carry TE");
+                assert_eq!(sent, Ok(None), "a request may carry TE");
             } else {
                 assert_eq!(sent, Err(HttpError::ReservedHeader), "request {spelled}");
             }

@@ -253,10 +253,11 @@ fn test_forward_from_round_trips_through_client_and_server() {
         let (_, req) = received(input);
         let mut upstream = ClientConn::new();
         let mut wire = Vec::new();
-        upstream.send_request(&req, &mut wire).unwrap();
-        if framing != BodyFraming::None {
-            upstream.send_body(body, &mut wire).unwrap();
-            upstream.end_body(&mut wire).unwrap();
+        let token = upstream.send_request(&req, &mut wire).unwrap();
+        assert_eq!(token.is_some(), framing != BodyFraming::None);
+        if let Some(token) = token {
+            upstream.send_body(token, body, &mut wire).unwrap();
+            upstream.end_body(token, &mut wire).unwrap();
         }
         let events = drive_server(&[&wire], Limits::new());
         let original = drive_server(&[input], Limits::new());

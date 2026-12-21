@@ -216,15 +216,15 @@ fn upload() -> Request {
 fn test_client_expect_continue_then_body_then_final() {
     let mut conn = ClientConn::new();
     let mut out = Vec::new();
-    conn.send_request(&upload(), &mut out).unwrap();
+    let token = conn.send_request(&upload(), &mut out).unwrap().unwrap();
     assert!(out.ends_with(b"expect: 100-continue\r\ncontent-length: 4\r\n\r\n"));
     assert!(conn.is_waiting_for_continue());
     assert!(matches!(conn.poll().unwrap(), ClientEvent::NeedInput));
     let _feed_result = conn.feed(b"HTTP/1.1 100 Continue\r\n\r\n");
     assert!(matches!(conn.poll().unwrap(), ClientEvent::Continue));
     assert!(!conn.is_waiting_for_continue());
-    conn.send_body(b"data", &mut out).unwrap();
-    conn.end_body(&mut out).unwrap();
+    conn.send_body(token, b"data", &mut out).unwrap();
+    conn.end_body(token, &mut out).unwrap();
     assert!(out.ends_with(b"\r\n\r\ndata"));
     let _feed_result = conn.feed(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n");
     assert!(matches!(conn.poll().unwrap(), ClientEvent::Response(r) if r.status() == 201));
@@ -239,11 +239,11 @@ fn test_client_expect_continue_then_body_then_final() {
 fn test_client_expect_continue_body_without_waiting() {
     let mut conn = ClientConn::new();
     let mut out = Vec::new();
-    conn.send_request(&upload(), &mut out).unwrap();
-    conn.send_body(b"da", &mut out).unwrap();
+    let token = conn.send_request(&upload(), &mut out).unwrap().unwrap();
+    conn.send_body(token, b"da", &mut out).unwrap();
     assert!(!conn.is_waiting_for_continue());
-    conn.send_body(b"ta", &mut out).unwrap();
-    conn.end_body(&mut out).unwrap();
+    conn.send_body(token, b"ta", &mut out).unwrap();
+    conn.end_body(token, &mut out).unwrap();
     let _feed_result = conn.feed(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n");
     assert!(matches!(conn.poll().unwrap(), ClientEvent::Response(r) if r.status() == 204));
     assert!(matches!(conn.poll().unwrap(), ClientEvent::ResponseEnd));
@@ -256,21 +256,21 @@ fn test_client_expect_continue_body_without_waiting() {
 fn test_client_expect_continue_final_status_refuses_the_body() {
     let mut conn = ClientConn::new();
     let mut out = Vec::new();
-    conn.send_request(&upload(), &mut out).unwrap();
+    let token = conn.send_request(&upload(), &mut out).unwrap().unwrap();
     let _feed_result = conn.feed(b"HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n\r\n");
     assert!(matches!(conn.poll().unwrap(), ClientEvent::Response(r) if r.status() == 417));
     assert!(!conn.is_waiting_for_continue());
     let before = out.len();
     assert!(matches!(
-        conn.send_body(b"data", &mut out),
+        conn.send_body(token, b"data", &mut out),
         Err(HttpError::InvalidState(_))
     ));
     assert!(matches!(
-        conn.end_body(&mut out),
+        conn.end_body(token, &mut out),
         Err(HttpError::InvalidState(_))
     ));
     assert!(matches!(
-        conn.end_body_with_trailers(&[("x", b"1")], &mut out),
+        conn.end_body_with_trailers(token, &[("x", b"1")], &mut out),
         Err(HttpError::InvalidState(_))
     ));
     assert_eq!(out.len(), before);
@@ -317,7 +317,10 @@ fn test_expect_continue_round_trip_between_client_and_server() {
     let mut server = ServerConn::new();
     let mut to_server = Vec::new();
     let mut to_client = Vec::new();
-    client.send_request(&upload(), &mut to_server).unwrap();
+    let token = client
+        .send_request(&upload(), &mut to_server)
+        .unwrap()
+        .unwrap();
     let _feed_result = server.feed(&to_server);
     to_server.clear();
     let ServerEvent::Request(req) = server.poll().unwrap() else {
@@ -328,8 +331,8 @@ fn test_expect_continue_round_trip_between_client_and_server() {
     let _feed_result = client.feed(&to_client);
     to_client.clear();
     assert!(matches!(client.poll().unwrap(), ClientEvent::Continue));
-    client.send_body(b"data", &mut to_server).unwrap();
-    client.end_body(&mut to_server).unwrap();
+    client.send_body(token, b"data", &mut to_server).unwrap();
+    client.end_body(token, &mut to_server).unwrap();
     let _feed_result = server.feed(&to_server);
     assert!(matches!(server.poll().unwrap(), ServerEvent::Body(b"data")));
     assert!(matches!(server.poll().unwrap(), ServerEvent::RequestEnd));

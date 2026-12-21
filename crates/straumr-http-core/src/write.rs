@@ -11,11 +11,12 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::{
+    body::BodyToken,
     date::HttpDate,
     error::HttpError,
     message::Response,
     redact::{FieldName, FieldValue},
-    server::{BodyToken, ServerConn},
+    server::ServerConn,
 };
 
 /// Where serialized bytes go.

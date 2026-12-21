@@ -60,6 +60,7 @@ mod server;
 pub mod status;
 mod write;
 
+pub use body::BodyToken;
 pub use chunked::{ChunkStep, ChunkedDecoder};
 #[cfg(feature = "client")]
 pub use client::{ClientConn, ClientEvent, ClientLeniency};
@@ -79,7 +80,7 @@ pub use raw::{HeadFacts, OwnedRequestHead, Parsed, ParsedRequest, RawHead, parse
 pub use request::Request;
 #[cfg(feature = "client")]
 pub use response::{ParsedResponse, ResponseHead, parse_response_head};
-pub use server::{BodyToken, Progress, ServerConn, ServerEvent};
+pub use server::{Progress, ServerConn, ServerEvent};
 pub use status::{
     HandOff, StatusClass, is_tunnel, reason_phrase, status_allows_body, status_class,
 };

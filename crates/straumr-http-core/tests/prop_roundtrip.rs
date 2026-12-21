@@ -138,14 +138,15 @@ proptest! {
         };
         let mut client = ClientConn::new();
         let mut wire = Vec::new();
-        client.send_request(&request, &mut wire).unwrap();
+        let token = client.send_request(&request, &mut wire).unwrap();
         match &mode {
-            BodyMode::Full => {}
+            BodyMode::Full => prop_assert!(token.is_none()),
             BodyMode::Chunked(c) | BodyMode::Length(c) => {
+                let token = token.unwrap();
                 for piece in pieces(&body, c) {
-                    client.send_body(piece, &mut wire).unwrap();
+                    client.send_body(token, piece, &mut wire).unwrap();
                 }
-                client.end_body(&mut wire).unwrap();
+                client.end_body(token, &mut wire).unwrap();
             }
         }
 
@@ -603,13 +604,13 @@ proptest! {
     ) {
         let mut client = ClientConn::new();
         let mut wire = Vec::new();
-        client
+        let token = client
             .send_request(&Request::post("/up").header("host", "a").chunked(), &mut wire)
-            .unwrap();
+            .unwrap().unwrap();
         for piece in pieces(&body, &chunks) {
-            client.send_body(piece, &mut wire).unwrap();
+            client.send_body(token, piece, &mut wire).unwrap();
         }
-        client.end_body_with_trailers(&as_pairs(&trailers), &mut wire).unwrap();
+        client.end_body_with_trailers(token, &as_pairs(&trailers), &mut wire).unwrap();
         let opts = common::Opts { report_trailers: true, report_informational: false };
         let events = common::drive_server_opts(&split(&wire, &cuts), Limits::new(), opts);
         prop_assert_eq!(body_of(&events), body);

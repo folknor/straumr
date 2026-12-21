@@ -115,10 +115,12 @@ fn test_pipelining_refuses_unsafe_requests() {
     // Streamed bodies: nothing goes behind one in progress, and a pipelined
     // request needs a full body.
     let mut conn = ClientConn::with_limits(limits);
-    conn.send_request(&Request::put("/").header("host", "a").chunked(), &mut out)
+    let token = conn
+        .send_request(&Request::put("/").header("host", "a").chunked(), &mut out)
+        .unwrap()
         .unwrap();
     assert!(!conn.can_send());
-    conn.end_body(&mut out).unwrap();
+    conn.end_body(token, &mut out).unwrap();
     assert!(conn.can_send());
     let streamed = Request::put("/2").header("host", "a").content_length(1);
     assert!(matches!(
@@ -649,5 +651,155 @@ fn proxy_keep_alive_cannot_override_close_or_a_close_delimited_body() {
         }
         assert!(matches!(conn.poll(), Ok(ClientEvent::ResponseEnd)));
         assert_eq!(conn.is_reusable(), expected.is_keep_alive());
+    }
+}
+
+#[test]
+fn late_upload_calls_cannot_affect_the_next_request() {
+    let mut conn = ClientConn::new();
+    let mut out = Vec::new();
+    let upload = Request::put("/").header("host", "a").chunked();
+    let first = conn.send_request(&upload, &mut out).unwrap().unwrap();
+    conn.send_body(first, b"one", &mut out).unwrap();
+    conn.end_body(first, &mut out).unwrap();
+    let reply = response("");
+    assert_eq!(conn.feed(&reply), reply.len());
+    assert!(matches!(conn.poll(), Ok(ClientEvent::Response(_))));
+    assert!(matches!(conn.poll(), Ok(ClientEvent::ResponseEnd)));
+
+    let second = conn
+        .send_request(&upload.expect_continue(), &mut out)
+        .unwrap()
+        .unwrap();
+    let before = out.clone();
+    assert!(matches!(
+        conn.send_body(first, b"late", &mut out),
+        Err(HttpError::InvalidState(_))
+    ));
+    assert!(matches!(
+        conn.end_body(first, &mut out),
+        Err(HttpError::InvalidState(_))
+    ));
+    assert!(matches!(
+        conn.end_body_with_trailers(first, &[("x-late", b"1")], &mut out),
+        Err(HttpError::InvalidState(_))
+    ));
+    assert_eq!(out, before);
+    assert!(conn.is_waiting_for_continue());
+    let interim = b"HTTP/1.1 100 Continue\r\n\r\n";
+    assert_eq!(conn.feed(interim), interim.len());
+    assert!(matches!(conn.poll(), Ok(ClientEvent::Continue)));
+    conn.send_body(second, b"two", &mut out).unwrap();
+    conn.end_body_with_trailers(second, &[("x-ok", b"1")], &mut out)
+        .unwrap();
+    assert_eq!(&out[before.len()..], b"3\r\ntwo\r\n0\r\nx-ok: 1\r\n\r\n");
+}
+
+#[test]
+fn upload_tokens_are_distinct_across_connections_and_resets() {
+    let mut conn = ClientConn::new();
+    let mut out = Vec::new();
+    let upload = Request::post("/")
+        .header("host", "a")
+        .content_length(2)
+        .expect_continue();
+    let foreign = ClientConn::new()
+        .send_request(&upload, &mut out)
+        .unwrap()
+        .unwrap();
+    let abandoned = conn.send_request(&upload, &mut out).unwrap().unwrap();
+    conn.reset();
+    let current = conn.send_request(&upload, &mut out).unwrap().unwrap();
+    out.clear();
+    for stale in [foreign, abandoned] {
+        assert!(matches!(
+            conn.send_body(stale, b"x", &mut out),
+            Err(HttpError::InvalidState(_))
+        ));
+    }
+    assert_eq!(
+        conn.send_body(current, b"xxx", &mut out),
+        Err(HttpError::BodyLengthMismatch)
+    );
+    assert_eq!(
+        conn.end_body(current, &mut out),
+        Err(HttpError::BodyLengthMismatch)
+    );
+    assert!(conn.is_waiting_for_continue());
+    assert!(out.is_empty());
+    conn.send_body(current, b"ok", &mut out).unwrap();
+    for stale in [foreign, abandoned] {
+        assert!(matches!(
+            conn.end_body(stale, &mut out),
+            Err(HttpError::InvalidState(_))
+        ));
+    }
+    conn.end_body(current, &mut out).unwrap();
+    assert_eq!(out, b"ok");
+}
+
+fn assert_no_admission(conn: &mut ClientConn) {
+    assert!(!conn.can_send());
+    assert!(!conn.is_reusable());
+    let outstanding = conn.outstanding();
+    let mut out = Vec::new();
+    assert!(matches!(
+        conn.send_request(&get("/late"), &mut out),
+        Err(HttpError::InvalidState(_))
+    ));
+    assert!(out.is_empty());
+    assert_eq!(conn.outstanding(), outstanding);
+}
+
+#[test]
+fn eof_blocks_requests_when_idle_and_at_response_end() {
+    for sent in [false, true] {
+        let mut conn = ClientConn::new();
+        if sent {
+            let reply = response("");
+            conn.send_request(&get("/"), &mut Vec::new()).unwrap();
+            assert_eq!(conn.feed(&reply), reply.len());
+        }
+        conn.feed_eof();
+        if sent {
+            assert!(matches!(conn.poll(), Ok(ClientEvent::Response(_))));
+            assert!(matches!(conn.poll(), Ok(ClientEvent::ResponseEnd)));
+        }
+        assert_no_admission(&mut conn);
+        assert!(matches!(conn.poll(), Ok(ClientEvent::Closed)));
+        conn.reset();
+        assert!(conn.is_reusable());
+    }
+}
+
+#[test]
+fn eof_allows_buffered_pipeline_responses_but_no_more_requests() {
+    for truncated in [false, true] {
+        let mut conn = ClientConn::with_limits(Limits::new().try_with_pipeline_depth(3).unwrap());
+        for path in ["/1", "/2"] {
+            assert_eq!(conn.send_request(&get(path), &mut Vec::new()), Ok(None));
+        }
+        let mut wire = response("");
+        wire.extend(response("ok"));
+        if truncated {
+            wire.pop();
+        }
+        assert_eq!(conn.feed(&wire), wire.len());
+        conn.feed_eof();
+        assert!(matches!(conn.poll(), Ok(ClientEvent::Response(_))));
+        assert!(matches!(conn.poll(), Ok(ClientEvent::ResponseEnd)));
+        assert_no_admission(&mut conn);
+        assert!(matches!(conn.poll(), Ok(ClientEvent::Response(_))));
+        let expected = if truncated { &b"o"[..] } else { b"ok" };
+        assert!(matches!(conn.poll(), Ok(ClientEvent::Body(bytes)) if bytes == expected));
+        if truncated {
+            assert_eq!(conn.poll().err(), Some(HttpError::UnexpectedEof));
+            assert_eq!(conn.outstanding(), 1);
+        } else {
+            assert!(matches!(conn.poll(), Ok(ClientEvent::ResponseEnd)));
+            assert_eq!(conn.outstanding(), 0);
+            assert_no_admission(&mut conn);
+            assert!(matches!(conn.poll(), Ok(ClientEvent::Closed)));
+        }
     }
 }
