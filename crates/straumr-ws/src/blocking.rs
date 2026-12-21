@@ -72,7 +72,7 @@ use std::{
 
 use crate::{
     close::CloseCode,
-    conn::{Connection, Polled, State},
+    conn::{Connection, GiveUp, Polled, State},
     ending::Ending,
     error::{Error, WsError, again, is_timeout},
     handshake::{ClientHandshake, HeadReader, ServerHandshake},
@@ -486,10 +486,7 @@ impl<S: Read + Write> WebSocket<S> {
         // Starts the idle clock; nothing can be due yet.
         let _idle_tick = connection.on_time(Millis(0));
         connection.feed_all(leftover);
-        let ending = Ending::new(
-            connection.take_close_timeout(),
-            connection.limits().close_search(),
-        );
+        let ending = Ending::new(connection.limits().close_search());
         Self {
             stream,
             connection,
@@ -507,28 +504,27 @@ impl<S: Read + Write> WebSocket<S> {
         }
     }
 
-    fn now(&self) -> Millis {
-        Millis::from_duration((self.clock)().saturating_duration_since(self.start))
+    fn elapsed(&self) -> Duration {
+        (self.clock)().saturating_duration_since(self.start)
     }
 
     /// Starts the deadline once the connection is no longer open, whoever
     /// ended it.
     fn watch(&mut self) {
         if self.connection.state() != State::Open {
-            self.ending
-                .start((self.clock)().saturating_duration_since(self.start));
+            self.connection.start_ending(self.elapsed());
         }
     }
 
     fn expired(&self) -> bool {
-        self.ending
-            .expired((self.clock)().saturating_duration_since(self.start))
+        self.connection.ending_expired(self.elapsed())
     }
 
     /// What to report for `e`: the write that failed first, if one did.
     fn failure(&mut self, e: WsError) -> Error {
         match &self.write_failed {
             Some(first) => {
+                self.connection.give_up(GiveUp::Transport);
                 self.dead = true;
                 Error::Io(again(first))
             }
@@ -538,14 +534,15 @@ impl<S: Read + Write> WebSocket<S> {
 
     /// The peer did not answer this end's Close in time.
     fn timed_out(&mut self) -> Error {
+        self.connection.give_up(GiveUp::CloseTimeout);
         self.dead = true;
         WsError::CloseTimeout.into()
     }
 
     /// Ticks the timers after a read; an expiry is written and returned. A
     /// failure to write is found again by whoever writes next.
-    fn tick(&mut self) -> Result<(), Error> {
-        let result = self.connection.on_time(self.now());
+    fn tick(&mut self, now: Duration) -> Result<(), Error> {
+        let result = self.connection.tick(now);
         if !matches!(result, Ok(Tick::Nothing)) {
             drop(self.flush());
         }
@@ -627,7 +624,7 @@ impl<S: Read + Write> WebSocket<S> {
                 Ok(Polled::Message(message)) => {
                     // An unfinished message may be overdue behind this one.
                     // The connection fails now; the caller hears of it next.
-                    self.overdue = self.connection.check_progress(self.now()).err();
+                    self.overdue = self.connection.check_progress(self.elapsed()).err();
                     // The Pong. A failure waits until what was received has
                     // been delivered, a timeout leaves it queued.
                     if self.connection.buffered_output() > 0 {
@@ -663,11 +660,13 @@ impl<S: Read + Write> WebSocket<S> {
                 return Err(Error::Closed);
             }
             if let Some(e) = &self.write_failed {
+                self.connection.give_up(GiveUp::Transport);
                 self.dead = true;
                 return Err(Error::Io(again(e)));
             }
             // The last turn's flush may have met the deadline.
-            let late = late || self.expired();
+            let now = self.elapsed();
+            let late = late || self.connection.ending_expired(now);
             if late && self.ending.exhausted() {
                 return Err(self.timed_out());
             }
@@ -677,7 +676,7 @@ impl<S: Read + Write> WebSocket<S> {
             // Past the deadline the search has its own bound, and a frame that
             // is overdue may stand in front of the Close.
             if core::mem::take(&mut self.unticked) && !late {
-                self.tick()?;
+                self.tick(now)?;
             }
             // Two ends that both wait to write get nowhere: what cannot be
             // written yet waits, and the read goes on.
@@ -711,15 +710,16 @@ impl<S: Read + Write> WebSocket<S> {
                     }
                 }
                 Err(e) if is_timeout(&e) => {
-                    if self.expired() {
+                    let now = self.elapsed();
+                    if self.connection.ending_expired(now) {
                         return Err(self.timed_out());
                     }
-                    self.tick()?;
+                    self.tick(now)?;
                     return Err(Error::Io(e));
                 }
                 Err(e) => {
-                    self.ending
-                        .start((self.clock)().saturating_duration_since(self.start));
+                    self.connection.start_ending(self.elapsed());
+                    self.connection.give_up(GiveUp::Transport);
                     self.dead = true;
                     return Err(Error::Io(e));
                 }
@@ -811,8 +811,6 @@ impl<S: Read + Write> WebSocket<S> {
     #[must_use]
     pub fn with_keepalive(mut self, keepalive: crate::Keepalive) -> Self {
         self.connection = self.connection.with_keepalive(keepalive);
-        self.ending
-            .set_timeout(self.connection.take_close_timeout());
         self
     }
 
@@ -930,6 +928,9 @@ impl<S: Read + Write> WebSocket<S> {
     pub fn flush(&mut self) -> Result<(), Error> {
         self.watch();
         if let Some(e) = &self.write_failed {
+            if self.connection.state() == State::Closed {
+                self.connection.give_up(GiveUp::Transport);
+            }
             return Err(Error::Io(again(e)));
         }
         if self.dead {
@@ -938,6 +939,7 @@ impl<S: Read + Write> WebSocket<S> {
         loop {
             let queued = self.connection.buffered_output() > 0;
             if self.expired() {
+                self.connection.expire_transport();
                 if queued || self.unflushed {
                     return Err(WsError::CloseTimeout.into());
                 }
@@ -966,8 +968,10 @@ impl<S: Read + Write> WebSocket<S> {
                 Err(e) => {
                     if !is_timeout(&e) {
                         self.write_failed = Some(again(&e));
-                        self.ending
-                            .start((self.clock)().saturating_duration_since(self.start));
+                        self.connection.start_ending(self.elapsed());
+                        if self.connection.state() == State::Closed {
+                            self.connection.give_up(GiveUp::Transport);
+                        }
                     }
                     return Err(Error::Io(e));
                 }

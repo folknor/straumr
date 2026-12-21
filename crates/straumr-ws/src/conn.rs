@@ -1,13 +1,13 @@
 //! The connection: frame parsing, reassembly, control frames, the closing
 //! handshake, and the output queue.
 
-use core::{fmt, hint::black_box, num::NonZeroUsize};
+use core::{fmt, hint::black_box, num::NonZeroUsize, time::Duration};
 
 use crate::{
     close::{CloseCode, CloseFrame},
     error::{CallRefusal, WsError},
     frame::{FrameHeader, MAX_CONTROL_PAYLOAD, MAX_HEADER_LEN, Opcode, apply_mask},
-    keepalive::{Clock, ClockMillis, Keepalive, Millis, Tick, Timeout, due},
+    keepalive::{Clock, ClockMillis, Keepalive, Millis, Tick, due},
     keys::MaskGen,
     limits::Limits,
     message::{Message, MessageKind, Received, Stats},
@@ -452,6 +452,22 @@ enum InputEnd {
 enum TransportEnd {
     Draining(InputEnd),
     TimedOut,
+    Broken,
+}
+
+/// What the transport has done with the engine's output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Drain {
+    Pending,
+    Drained,
+    Abandoned,
+}
+
+/// Why the driver stopped looking for a Close.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum GiveUp {
+    CloseTimeout,
+    Transport,
 }
 
 #[derive(Clone, Copy)]
@@ -542,11 +558,6 @@ impl Writer {
     /// Bytes waiting for the transport, a pending automatic Pong included.
     fn pending(&self) -> usize {
         self.out.len() - self.out_pos
-    }
-
-    fn waiting_to_drain(&self, input: InputEnd) -> bool {
-        self.pending() > 0
-            || (self.endpoint.role() == Role::Client && matches!(input, InputEnd::Reading))
     }
 
     /// Unwritten bytes of automatic frames behind the caller's last one, in
@@ -1947,7 +1958,8 @@ impl Connection {
 
 impl Connection {
     /// Sets the keepalive and timeout rules (see [`Keepalive`]); they take
-    /// effect at the next [`on_time`](Self::on_time).
+    /// effect at the next [`on_time`](Self::on_time). A running close
+    /// deadline stays fixed.
     ///
     /// # Examples
     ///
@@ -1997,67 +2009,47 @@ impl Connection {
     /// # Ok::<(), WsError>(())
     /// ```
     pub fn on_time(&mut self, now: Millis) -> Result<Tick, WsError> {
+        self.tick(Duration::from_millis(now.0))
+    }
+
+    /// Drivers keep the fractional millisecond for a failure on this tick.
+    /// They check expiry against the same sample before calling this, so
+    /// the parser stays live for their late search.
+    pub(crate) fn tick(&mut self, elapsed: Duration) -> Result<Tick, WsError> {
+        let now = Millis::from_duration(elapsed).max(self.clock.now);
+        self.clock.now = now;
+        if !self.is_open() && !self.should_close_transport() {
+            self.start_ending(elapsed);
+            if self.ending_expired(elapsed) {
+                if self.state() == State::Closing {
+                    self.give_up(GiveUp::CloseTimeout);
+                    return Err(WsError::CloseTimeout);
+                }
+                // Only draining or waiting for EOF. The protocol outcome
+                // was already delivered, so there is no second error.
+                self.expire_transport();
+                straumr_diagnostics::report!(straumr_diagnostics::Event::WsCloseTimeout);
+            }
+        }
+        if self.state() == State::Closed {
+            return Ok(Tick::Nothing);
+        }
         let clock = &mut self.clock;
         let reader = &mut self.reader;
         let writer = &mut self.writer;
-        let now = now.max(clock.now);
-        clock.now = now;
-        if let Phase::Closed {
-            by,
-            transport: TransportEnd::Draining(input),
-        } = writer.phase
-        {
-            // Closed, but the transport may still wait on a peer that is
-            // not reading our output, or (a client) on the server's EOF:
-            // the close timeout bounds that wait. A timer failure started
-            // it already; any other starts it now.
-            if writer.waiting_to_drain(input) {
-                clock
-                    .close_sent
-                    .get_or_insert_with(|| ClockMillis::new(now));
-                if due(clock.close_sent, clock.close).is_some_and(|d| d <= now) {
-                    writer.phase = Phase::Closed {
-                        by,
-                        transport: TransportEnd::TimedOut,
-                    };
-                    straumr_diagnostics::report!(straumr_diagnostics::Event::WsCloseTimeout);
-                }
-            }
-            return Ok(Tick::Nothing);
-        }
-        if matches!(writer.phase, Phase::Closed { .. }) {
-            return Ok(Tick::Nothing);
-        }
         if reader.arrived || clock.last_rx.is_none() {
             reader.arrived = false;
             clock.last_rx = Some(ClockMillis::new(now));
             clock.ping_sent = false;
         }
         let is_due = |at, after| due(at, after).is_some_and(|d| d <= now);
-        if matches!(writer.phase, Phase::Closing(_)) {
-            clock
-                .close_sent
-                .get_or_insert_with(|| ClockMillis::new(now));
-            if is_due(clock.close_sent, clock.close) {
-                writer.phase = Phase::Closed {
-                    by: ClosedBy::Failed,
-                    transport: TransportEnd::TimedOut,
-                };
-                straumr_diagnostics::report!(straumr_diagnostics::Event::WsCloseTimeout);
-                return Err(WsError::CloseTimeout);
-            }
-        }
         if is_due(clock.last_rx, clock.idle) {
-            clock
-                .close_sent
-                .get_or_insert_with(|| ClockMillis::new(now)); // the queued 1001
+            clock.start_ending(elapsed);
             straumr_diagnostics::report!(straumr_diagnostics::Event::WsIdleTimeout);
             return Err(writer.fail(WsError::IdleTimeout));
         }
         if progress_overdue(clock, reader, now) {
-            clock
-                .close_sent
-                .get_or_insert_with(|| ClockMillis::new(now)); // the queued 1008
+            clock.start_ending(elapsed);
             return Err(writer.fail(WsError::MessageTimeout));
         }
         if !clock.ping_sent
@@ -2075,17 +2067,18 @@ impl Connection {
     }
 
     /// Runs only the clocks that bound an unfinished message and an
-    /// unfinished frame header or control frame, at `now`. A driver calls it
+    /// unfinished frame header or control frame. A driver calls it
     /// after an event, where [`on_time`](Self::on_time) would be wrong: an
     /// application that was slow between two buffered events is not an idle
     /// peer.
-    pub(crate) fn check_progress(&mut self, now: Millis) -> Result<(), WsError> {
-        if self.state() == State::Closed {
+    pub(crate) fn check_progress(&mut self, elapsed: Duration) -> Result<(), WsError> {
+        if self.state() == State::Closed || self.ending_expired(elapsed) {
             return Ok(());
         }
-        let now = now.max(self.clock.now);
+        let now = Millis::from_duration(elapsed).max(self.clock.now);
         self.clock.now = now;
         if progress_overdue(&mut self.clock, &self.reader, now) {
+            self.start_ending(elapsed);
             return Err(self.writer.fail(WsError::MessageTimeout));
         }
         Ok(())
@@ -2098,16 +2091,64 @@ impl Connection {
         self.reader.in_message() || !self.reader.input.is_empty()
     }
 
-    /// Hands the close timeout to a driver, which bounds the end of the
-    /// connection with its stream.
-    pub(crate) fn take_close_timeout(&mut self) -> Timeout {
-        core::mem::replace(&mut self.clock.close, Timeout::Off)
+    /// The first Close or failure starts one deadline, including a write
+    /// failure while buffered input is still being delivered.
+    pub(crate) fn start_ending(&mut self, now: Duration) {
+        self.clock.start_ending(now);
+    }
+
+    /// Stays available to a driver through flush and shutdown, even when
+    /// there is no more work for `on_time`.
+    pub(crate) fn close_deadline(&self) -> Option<Millis> {
+        self.clock.close_deadline()
+    }
+
+    pub(crate) fn ending_expired(&self, now: Duration) -> bool {
+        self.close_deadline()
+            .is_some_and(|at| at <= Millis::from_duration(now).max(self.clock.now))
+    }
+
+    /// No further input will be parsed. Never queue a Close on a broken
+    /// stream or past the deadline, and preserve an existing outcome.
+    pub(crate) fn give_up(&mut self, why: GiveUp) {
+        let by = match self.writer.phase {
+            Phase::Closed {
+                by,
+                transport: TransportEnd::Draining(_),
+            } => by,
+            Phase::Closed { .. } => return,
+            Phase::Open(_) | Phase::Closing(_) => ClosedBy::Failed,
+        };
+        let transport = match why {
+            GiveUp::CloseTimeout => {
+                straumr_diagnostics::report!(straumr_diagnostics::Event::WsCloseTimeout);
+                TransportEnd::TimedOut
+            }
+            GiveUp::Transport => TransportEnd::Broken,
+        };
+        self.writer.phase = Phase::Closed { by, transport };
+    }
+
+    /// Expiry alone can end the transport wait only *after* the parser
+    /// finished. A driver may still find a buffered Close at the deadline.
+    pub(crate) fn expire_transport(&mut self) {
+        if let Phase::Closed {
+            by,
+            transport: TransportEnd::Draining(_),
+        } = self.writer.phase
+        {
+            self.writer.phase = Phase::Closed {
+                by,
+                transport: TransportEnd::TimedOut,
+            };
+        }
     }
 
     /// The earliest time at which [`on_time`](Self::on_time) has work, or
     /// `None` when no timer is armed: sleep until then, and an idle
-    /// connection costs no CPU. Before the first `on_time` the timers have
-    /// no start, so this is `None`.
+    /// connection costs no CPU. A fresh connection has no deadline. Call
+    /// `on_time` after a Close or failure to start the close timer. Until
+    /// then its deadline is projected from the latest tick.
     ///
     /// # Examples
     ///
@@ -2115,14 +2156,16 @@ impl Connection {
     #[must_use]
     pub fn next_deadline(&self) -> Option<Millis> {
         let c = &self.clock;
-        if let Phase::Closed { transport, .. } = self.writer.phase {
-            return match transport {
-                TransportEnd::Draining(input) if self.writer.waiting_to_drain(input) => {
-                    let since = c.close_sent.map_or(c.now, ClockMillis::millis);
-                    c.close.deadline(since)
-                }
-                _ => None,
-            };
+        if self.should_close_transport() {
+            return None;
+        }
+        let close = if self.is_open() {
+            c.close_deadline()
+        } else {
+            c.next_close()
+        };
+        if self.state() == State::Closed {
+            return close;
         }
         let ping = if !c.ping_sent && matches!(self.writer.phase, Phase::Open(_)) {
             due(c.last_rx, c.ping)
@@ -2130,43 +2173,28 @@ impl Connection {
             None
         };
         let idle = due(c.last_rx, c.idle);
-        let close = if matches!(self.writer.phase, Phase::Closing(_)) {
-            let since = c.close_sent.map_or(c.now, ClockMillis::millis);
-            c.close.deadline(since)
-        } else {
-            None
-        };
         let r = &self.reader;
-        let progress = |active: bool, started: Option<ClockMillis>, same: bool| {
-            let since = if same {
-                started.map_or(c.now, ClockMillis::millis)
-            } else {
-                c.now
-            };
-            active.then(|| c.message.deadline(since)).flatten()
-        };
-        let message = progress(
-            r.in_message(),
-            c.message_started,
-            c.message_seq == r.messages_in,
-        );
-        let partial = progress(
-            r.in_partial(),
-            c.partial_started,
-            c.partial_seq == r.frames_in,
-        );
+        let message = c
+            .message_timer
+            .deadline(r.in_message(), r.messages_in, c.now, c.message);
+        let partial = c
+            .partial_timer
+            .deadline(r.in_partial(), r.frames_in, c.now, c.message);
         [ping, idle, close, message, partial]
             .into_iter()
             .flatten()
             .min()
     }
 
-    /// Whether the transport should be closed now: the connection is
-    /// [`State::Closed`] and its output is written. A server closes first
-    /// (RFC 6455 section 7.1.1), so for a server that is the whole rule; a
-    /// client waits for the server to close, so for a client it also needs
-    /// the server's EOF fed or a failure. After the close timeout it is
-    /// true at once, even with output unwritten: the peer stopped reading.
+    /// Whether to close the transport. A server closes first after the
+    /// handshake (RFC 6455 section 7.1.1). A client also waits for EOF
+    /// unless the connection failed. Expiry ends the wait even with
+    /// unwritten output.
+    ///
+    /// This checks only that the engine handed its bytes to the caller
+    /// via [`advance_output`](Self::advance_output). The caller must also
+    /// flush any transport buffers before graceful shutdown, or abandon
+    /// them on failure or expiry.
     ///
     /// # Examples
     ///
@@ -2185,21 +2213,31 @@ impl Connection {
     /// ```
     #[must_use]
     pub fn should_close_transport(&self) -> bool {
-        match self.writer.phase {
+        let drain = match self.writer.phase {
             Phase::Closed {
-                transport: TransportEnd::TimedOut,
+                transport: TransportEnd::TimedOut | TransportEnd::Broken,
                 ..
-            } => true,
-            Phase::Closed {
-                by,
-                transport: TransportEnd::Draining(input),
-            } => {
-                self.writer.pending() == 0
-                    && (self.role() == Role::Server
-                        || matches!(input, InputEnd::Eof)
-                        || !matches!(by, ClosedBy::PeerClose))
+            } => Drain::Abandoned,
+            _ if self.writer.pending() > 0 => Drain::Pending,
+            _ => Drain::Drained,
+        };
+        self.transport_end(drain)
+    }
+
+    /// A driver supplies the actual flush state. Abandonment permits
+    /// teardown but does not make a flushing shutdown safe.
+    pub(crate) fn transport_end(&self, drain: Drain) -> bool {
+        let Phase::Closed { by, transport } = self.writer.phase else {
+            return false;
+        };
+        match drain {
+            Drain::Pending => false,
+            Drain::Abandoned => true,
+            Drain::Drained => {
+                self.role() == Role::Server
+                    || !matches!(by, ClosedBy::PeerClose)
+                    || !matches!(transport, TransportEnd::Draining(InputEnd::Reading))
             }
-            _ => false,
         }
     }
 
@@ -2677,29 +2715,13 @@ impl Sender<'_> {
 /// trickles one frame and not one that keeps sending whole ones.
 fn progress_overdue(clock: &mut Clock, reader: &Reader, now: Millis) -> bool {
     let limit = clock.message;
-    let overdue = |active: bool, started: &mut Option<ClockMillis>, seq: &mut u64, current: u64| {
-        if !active {
-            *started = None;
-            return false;
-        }
-        if started.is_none() || *seq != current {
-            *started = Some(ClockMillis::new(now));
-            *seq = current;
-        }
-        due(*started, limit).is_some_and(|d| d <= now)
-    };
-    let message = overdue(
-        reader.in_message(),
-        &mut clock.message_started,
-        &mut clock.message_seq,
-        reader.messages_in,
-    );
-    let partial = overdue(
-        reader.in_partial(),
-        &mut clock.partial_started,
-        &mut clock.partial_seq,
-        reader.frames_in,
-    );
+    // Both are observed: each records its start even when the other is due.
+    let message = clock
+        .message_timer
+        .observe(reader.in_message(), reader.messages_in, now, limit);
+    let partial = clock
+        .partial_timer
+        .observe(reader.in_partial(), reader.frames_in, now, limit);
     message || partial
 }
 
@@ -2736,6 +2758,105 @@ mod tests {
         out.extend_from_slice(payload);
         apply_mask(&mut out[start..], [1, 2, 3, 4], 0);
         out
+    }
+
+    #[test]
+    fn test_ending_starts_once_and_rounds_up() {
+        let mut conn = Connection::server()
+            .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_millis(100)));
+        conn.close(CloseCode::NORMAL, "").unwrap();
+        assert_eq!(conn.close_deadline(), None);
+        assert!(!conn.ending_expired(Duration::MAX));
+        conn.start_ending(Duration::from_micros(1_500));
+        conn.start_ending(Duration::from_millis(50));
+        conn = conn.with_keepalive(Keepalive::new());
+        assert_eq!(conn.close_deadline(), Some(Millis(102)));
+        assert_eq!(conn.next_deadline(), Some(Millis(102)));
+        assert!(!conn.ending_expired(Duration::from_micros(101_999)));
+        assert!(conn.ending_expired(Duration::from_millis(102)));
+        // Observation alone must leave the late search possible.
+        conn.expire_transport();
+        assert_eq!(conn.state(), State::Closing);
+        assert!(!conn.transport_end(Drain::Abandoned));
+        conn.give_up(GiveUp::CloseTimeout);
+        assert_eq!(conn.state(), State::Closed);
+        assert!(conn.should_close_transport());
+        assert_eq!(conn.next_deadline(), None);
+        assert!(matches!(conn.poll(), Ok(Event::Closed)));
+    }
+
+    #[test]
+    fn test_ending_without_a_timeout_never_expires() {
+        let mut conn =
+            Connection::server().with_keepalive(Keepalive::new().with_close_timeout(Duration::MAX));
+        conn.close(CloseCode::NORMAL, "").unwrap();
+        conn.start_ending(Duration::ZERO);
+        assert_eq!(conn.close_deadline(), None);
+        assert_eq!(conn.next_deadline(), None);
+        assert!(!conn.ending_expired(Duration::MAX));
+    }
+
+    #[test]
+    fn test_ending_retains_a_saturated_deadline() {
+        let mut conn = Connection::server()
+            .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_millis(1)));
+        conn.start_ending(Duration::from_millis(u64::MAX));
+        conn.start_ending(Duration::ZERO);
+        assert_eq!(conn.close_deadline(), Some(Millis(u64::MAX)));
+        assert!(conn.ending_expired(Duration::from_millis(u64::MAX)));
+    }
+
+    #[test]
+    fn test_transport_end_distinguishes_handoff_flush_and_abandonment() {
+        let mut server = Connection::server();
+        let wire = masked(8, true, b"");
+        assert_eq!(server.feed(&wire), wire.len());
+        assert!(matches!(server.poll(), Ok(Event::Close(None))));
+        server.start_ending(Duration::ZERO);
+        assert!(!server.should_close_transport());
+        server.advance_output(usize::MAX);
+        assert!(server.should_close_transport());
+        assert_eq!(server.next_deadline(), None);
+        assert_eq!(server.close_deadline(), Some(Millis(5000)));
+        assert!(!server.transport_end(Drain::Pending));
+        assert!(server.transport_end(Drain::Drained));
+
+        let mut client = Connection::client_with_seed([1; 32]);
+        assert_eq!(client.feed(&[0x88, 0]), 2);
+        assert!(matches!(client.poll(), Ok(Event::Close(None))));
+        client.advance_output(usize::MAX);
+        assert!(!client.transport_end(Drain::Drained));
+        assert!(client.transport_end(Drain::Abandoned));
+        assert_eq!(client.on_time(Millis(7)), Ok(Tick::Nothing));
+        assert_eq!(client.on_time(Millis(5007)), Ok(Tick::Nothing));
+        assert!(client.transport_end(Drain::Drained));
+        assert!(client.should_close_transport());
+    }
+
+    #[test]
+    fn test_write_failure_deadline_while_parsing_buffered_input() {
+        let mut conn = Connection::client_with_seed([1; 32]);
+        conn.send_text("queued").unwrap();
+        assert_eq!(conn.feed(&[0x81, 1, b'x']), 3);
+        conn.start_ending(Duration::from_millis(42));
+        assert_eq!(conn.next_deadline(), Some(Millis(5042)));
+        assert!(matches!(conn.poll(), Ok(Event::Text("x"))));
+        assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+        conn.give_up(GiveUp::Transport);
+        assert_eq!(conn.state(), State::Closed);
+        assert!(conn.should_close_transport());
+        assert_eq!(conn.next_deadline(), None);
+        assert_eq!(
+            conn.send_text("y"),
+            Err(WsError::Refused(CallRefusal::ConnectionFailed))
+        );
+        assert!(matches!(
+            conn.writer.phase,
+            Phase::Closed {
+                transport: TransportEnd::Broken,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -2817,7 +2938,7 @@ mod tests {
 
     #[test]
     fn test_send_over_send_frame_split_into_frames() {
-        let mut conn = Connection::server().with_limits(Limits::new().with_max_frame(200));
+        let mut conn = Connection::server().with_limits(Limits::new().with_send_frame(200));
         conn.send_binary(&vec![7u8; 450]).unwrap();
         let out = conn.output().to_vec();
         let (h1, n1) = FrameHeader::decode(&out).unwrap().unwrap();

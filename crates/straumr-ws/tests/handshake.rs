@@ -248,6 +248,25 @@ fn test_client_verify_head_bad_responses_refused() {
 }
 
 #[test]
+fn opening_key_requires_canonical_base64_for_sixteen_bytes() {
+    for key in [
+        "dGhlIHNhbXBsZSBub25jZR==",
+        "dGhlIHNhbXBsZSBub25jZQ=",
+        "dGhlIHNhbXBsZSBub25jZQA=",
+        "-GhlIHNhbXBsZSBub25jZQ==",
+    ] {
+        let request = request_with(
+            &format!("Sec-WebSocket-Key: {key}\r\n"),
+            "sec-websocket-key:",
+        );
+        assert!(matches!(
+            ServerHandshake::from_head(&request),
+            Err(HandshakeError::InvalidKey)
+        ));
+    }
+}
+
+#[test]
 fn test_accept_key_rfc6455_example_matches() {
     // RFC 6455 section 1.3.
     assert_eq!(

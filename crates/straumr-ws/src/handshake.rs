@@ -27,8 +27,7 @@ use crate::{
     keys::{Entropy, opening_nonce},
     limits::Limits,
 };
-use base64_022::{Engine, engine::general_purpose::STANDARD};
-use sha1::{Digest, Sha1};
+use straumr_tls::hash::{Digest, Sha1};
 
 /// The GUID RFC 6455 section 1.3 appends to the client's key.
 const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -102,11 +101,40 @@ pub fn accept_key(key: &[u8]) -> AcceptKey {
     h.update(key);
     h.update(GUID);
     let digest = h.finalize();
-    let mut out = [0u8; 28];
-    STANDARD
-        .encode_slice(digest, &mut out)
-        .expect("SHA-1 encodes to 28 bytes");
-    AcceptKey(out)
+    AcceptKey(encode_base64(&digest))
+}
+
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn is_opening_key(key: &[u8]) -> bool {
+    // A 16-byte nonce uses 21 full sextets and two bits in the last
+    // sextet. Its four unused bits must be zero before the two pads.
+    let [prefix @ .., tail, b'=', b'='] = key else {
+        return false;
+    };
+    prefix.len() == 21
+        && prefix.iter().all(|byte| BASE64_ALPHABET.contains(byte))
+        && matches!(tail, b'A' | b'Q' | b'g' | b'w')
+}
+
+fn encode_base64<const N: usize>(input: &[u8]) -> [u8; N] {
+    assert_eq!(N, input.len().div_ceil(3) * 4);
+    let mut output = [b'='; N];
+    for (bytes, encoded) in input.chunks(3).zip(output.as_chunks_mut::<4>().0) {
+        let a = bytes[0];
+        let b = bytes.get(1).copied().unwrap_or(0);
+        let c = bytes.get(2).copied().unwrap_or(0);
+        encoded[0] = BASE64_ALPHABET[usize::from(a >> 2)];
+        encoded[1] = BASE64_ALPHABET[usize::from((a & 3) << 4 | b >> 4)];
+        if bytes.len() >= 2 {
+            encoded[2] = BASE64_ALPHABET[usize::from((b & 15) << 2 | c >> 6)];
+        }
+        if bytes.len() == 3 {
+            encoded[3] = BASE64_ALPHABET[usize::from(c & 63)];
+        }
+    }
+    output
 }
 
 /// One member looked for in the `#rule` lists of every field of a name. A
@@ -385,8 +413,7 @@ impl ServerHandshake {
         if keys != 1 {
             return Err(HandshakeError::MissingKey);
         }
-        let mut nonce = [0u8; 24];
-        if key.len() != 24 || STANDARD.decode_slice(key, &mut nonce).ok() != Some(16) {
+        if !is_opening_key(key) {
             return Err(HandshakeError::InvalidKey);
         }
         // Two Origins would let a policy check read one and a later layer
@@ -859,10 +886,7 @@ impl ClientHandshake {
     /// See [`ClientHandshake`].
     #[must_use]
     pub fn with_nonce(nonce: [u8; 16]) -> Self {
-        let mut key = [0u8; 24];
-        STANDARD
-            .encode_slice(nonce, &mut key)
-            .expect("16 bytes encode to 24 bytes");
+        let key = encode_base64(&nonce);
         Self {
             opening: Some((key, accept_key(&key))),
             ..Self::template()

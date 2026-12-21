@@ -123,7 +123,7 @@ pub use message::{Message, MessageKind, Received, Stats};
 pub use policy::{AcceptPolicy, Accepted, Acceptor, Decision, OriginPolicy, accept, write_refusal};
 pub use prepared::PreparedMessage;
 #[cfg(feature = "dial")]
-pub use straumr_http;
+pub use straumr_http::{Connector, Direct, TlsPolicy};
 pub use url::WsUrl;
 
 #[cfg(test)]

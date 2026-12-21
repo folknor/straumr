@@ -1,7 +1,5 @@
 //! [`Limits`]: every size budget of a connection.
 
-use core::num::NonZeroU64;
-
 use crate::frame::MAX_CONTROL_PAYLOAD;
 
 /// The size budgets of a connection.
@@ -10,7 +8,7 @@ use crate::frame::MAX_CONTROL_PAYLOAD;
 /// |---|---|---|
 /// | incoming frame payload ([`max_frame`](Self::max_frame)) | 16 MiB | at least 125 |
 /// | incoming message, all fragments ([`max_message`](Self::max_message)) | 16 MiB | any |
-/// | outgoing frame payload ([`send_frame`](Self::send_frame)) | 1 MiB, or `max_frame` when less | at least 125 |
+/// | outgoing frame payload ([`send_frame`](Self::send_frame)) | 1 MiB | at least 125 |
 /// | pending output ([`max_output`](Self::max_output)) | 32 MiB | any; [`CONTROL_HEADROOM`](Self::CONTROL_HEADROOM) extra bytes for automatic frames and the Close |
 /// | input buffer ([`input_buffer`](Self::input_buffer)) | 64 KiB | 256 B to 1 MiB |
 /// | Tokio send-ahead ([`send_ahead`](Self::send_ahead)) | 64 KiB | any |
@@ -45,7 +43,7 @@ pub struct Limits {
     frame: u64,
     message: u64,
     /// Outgoing frame payload size, when set.
-    send_frame: Option<NonZeroU64>,
+    send_frame: u64,
     output: u64,
     input: usize,
     retain: usize,
@@ -100,7 +98,7 @@ impl Limits {
         Self {
             frame: Self::DEFAULT_MAX_FRAME,
             message: Self::DEFAULT_MAX_MESSAGE,
-            send_frame: None,
+            send_frame: Self::DEFAULT_SEND_FRAME,
             output: Self::DEFAULT_MAX_OUTPUT,
             input: Self::DEFAULT_INPUT_BUFFER,
             send_ahead: 64 * 1024,
@@ -175,9 +173,7 @@ impl Limits {
 
     /// Sets the largest outgoing frame payload, clamped to at least
     /// [`MAX_CONTROL_PAYLOAD`]. Larger
-    /// messages are split into frames of this size. Until it is set it is 1
-    /// MiB, or [`max_frame`](Self::max_frame) when that is less: what this
-    /// end sends is what a peer with the same limits accepts.
+    /// messages are split into frames of this size. The default is 1 MiB.
     ///
     /// # Examples
     ///
@@ -191,11 +187,11 @@ impl Limits {
     /// ```
     #[must_use]
     pub const fn with_send_frame(mut self, bytes: u64) -> Self {
-        self.send_frame = NonZeroU64::new(if bytes < MAX_CONTROL_PAYLOAD as u64 {
+        self.send_frame = if bytes < MAX_CONTROL_PAYLOAD as u64 {
             MAX_CONTROL_PAYLOAD as u64
         } else {
             bytes
-        });
+        };
         self
     }
 
@@ -215,15 +211,11 @@ impl Limits {
     /// ```
     /// use straumr_ws::Limits;
     ///
-    /// assert_eq!(Limits::new().with_max_frame(4096).send_frame(), 4096);
+    /// assert_eq!(Limits::new().with_max_frame(4096).send_frame(), 1 << 20);
     /// ```
     #[must_use]
     pub const fn send_frame(&self) -> u64 {
-        match self.send_frame {
-            Some(bytes) => bytes.get(),
-            None if self.frame < Self::DEFAULT_SEND_FRAME => self.frame,
-            None => Self::DEFAULT_SEND_FRAME,
-        }
+        self.send_frame
     }
 
     /// Sets the pending-output budget: a send that would take the bytes

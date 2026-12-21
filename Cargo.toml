@@ -10,7 +10,6 @@ async-io = "2"
 async-lock = "3"
 async-net = "2"
 base64 = "0.23"
-base64-022 = { package = "base64", version = "0.22", default-features = false }
 blocking = "1"
 boa_engine = { version = "0.22", default-features = false }
 bytes = "1"
@@ -31,7 +30,6 @@ rustix = "1"
 serde = "1"
 serde_json = "1"
 serde_urlencoded = "0.7"
-sha1 = { version = "0.10", default-features = false }
 socket2 = "0.6"
 straumr-diagnostics = { version = "0.1.0", path = "crates/straumr-diagnostics" }
 straumr-http = { version = "0.1.0", path = "crates/straumr-http", default-features = false }

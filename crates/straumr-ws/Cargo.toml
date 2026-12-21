@@ -23,8 +23,7 @@ native-roots = ["straumr-http?/native-roots"]
 system-trust = ["straumr-http?/system-trust"]
 
 [dependencies]
-base64-022.workspace = true
-sha1.workspace = true
+straumr-tls.workspace = true
 straumr-diagnostics.workspace = true
 straumr-http-core.workspace = true
 straumr-http = { workspace = true, optional = true, features = ["blocking", "high-level-client"] }
@@ -49,7 +48,6 @@ required-features = ["dial", "tokio"]
 
 [dev-dependencies]
 straumr-proxy = { workspace = true, features = ["http-connector"] }
-straumr-tls = { workspace = true }
 futures-util = { workspace = true, features = ["sink", "std"] }
 proptest = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }

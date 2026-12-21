@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use straumr_http::{Connect, Protocol, Target, Transport};
 use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
 use straumr_tls::{
     TlsStream,
@@ -18,9 +19,8 @@ use straumr_tls::{
     x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
 };
 use straumr_ws::{
-    AcceptPolicy, ClientHandshake, DialError, Dialer, HandshakeError, Message, Stage, blocking,
-    straumr_http::{self, Connect, Connector, Protocol, Target, TlsPolicy, Transport},
-    tokio as ws,
+    AcceptPolicy, ClientHandshake, Connector, DialError, Dialer, HandshakeError, Message, Stage,
+    TlsPolicy, blocking, tokio as ws,
 };
 
 const LIMIT: Duration = Duration::from_secs(20);

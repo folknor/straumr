@@ -395,6 +395,36 @@ fn closing_in(timeout: Duration) -> Connection {
     Connection::server().with_keepalive(Keepalive::new().with_close_timeout(timeout))
 }
 
+#[test]
+fn test_blocking_engine_deadline_and_zero_search_allowance() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    let time = Arc::new(AtomicU64::new(0));
+    let start = Instant::now();
+    let clock = Arc::clone(&time);
+    let conn =
+        closing_in(Duration::from_millis(100)).with_limits(Limits::new().with_close_search(0));
+    let mut ws = WebSocket::from_upgraded_with_clock(Script::default(), &[], conn, move || {
+        start + Duration::from_micros(clock.load(Ordering::Relaxed))
+    });
+    time.store(1500, Ordering::Relaxed);
+    ws.close(CloseCode::NORMAL, "").unwrap();
+    assert_eq!(
+        ws.connection().next_deadline(),
+        Some(straumr_ws::Millis(102))
+    );
+    time.store(102_000, Ordering::Relaxed);
+    assert!(matches!(
+        ws.read(),
+        Err(Error::Protocol(WsError::CloseTimeout))
+    ));
+    assert_eq!(ws.connection().state(), straumr_ws::State::Closed);
+    assert!(ws.connection().should_close_transport());
+    assert_eq!(ws.connection().next_deadline(), None);
+}
+
 /// The close timeout runs once, from this end's Close: the peer's answer does
 /// not start it again.
 #[test]
@@ -576,6 +606,8 @@ fn test_blocking_failed_send_is_final() {
         .reads
         .push_back(Err(io::ErrorKind::ConnectionReset.into()));
     assert!(matches!(ws.read(), Err(Error::Io(_))));
+    assert_eq!(ws.connection().state(), straumr_ws::State::Closed);
+    assert!(ws.connection().should_close_transport());
     assert!(matches!(ws.send_text("x"), Err(Error::Closed)));
     assert!(ws.get_ref().written.is_empty());
 

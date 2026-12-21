@@ -230,7 +230,7 @@ proptest! {
         seed in any::<[u8; 32]>(),
         frame_limit in prop_oneof![Just(1u64 << 20), 125u64..400],
     ) {
-        let limits = Limits::new().with_max_frame(frame_limit);
+        let limits = Limits::new().with_max_frame(frame_limit).with_send_frame(frame_limit);
         let mut client = Connection::client_with_seed(seed).with_limits(limits);
         let wire = send_all(&mut client, &msgs);
         let mut server = Connection::server().with_limits(limits);

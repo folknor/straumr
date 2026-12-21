@@ -105,7 +105,7 @@ use ::tokio::{
 
 use crate::{
     close::CloseCode,
-    conn::{Connection, Polled, Role},
+    conn::{Connection, Drain, GiveUp, Polled},
     ending::Ending,
     error::{Error, WsError, again},
     handshake::{ClientHandshake, HeadReader, ServerHandshake},
@@ -316,9 +316,8 @@ impl Turn<'_, '_> {
 // ---------------------------------------------------------------------------
 // The connection and its stream
 
-/// Where the connection is in its life. Past `Open` it is the driver, not
-/// the engine's clock, that ends it: one deadline runs from the first Close
-/// or failure until the stream is done.
+/// Delivery of the outcome while the engine's deadline runs through
+/// the last read, flush and shutdown.
 enum Phase {
     Open,
     /// This end sent a Close; messages still arrive until the peer's.
@@ -378,7 +377,7 @@ impl<S> Core<S> {
         // Starts the idle clock; nothing can be due yet.
         let _initial_event = conn.on_time(Millis(0));
         conn.feed_all(leftover);
-        let ending = Ending::new(conn.take_close_timeout(), conn.limits().close_search());
+        let ending = Ending::new(conn.limits().close_search());
         Self {
             stream,
             conn,
@@ -394,17 +393,13 @@ impl<S> Core<S> {
         }
     }
 
-    fn now(&self) -> Millis {
-        Millis::from_duration(self.start.elapsed())
-    }
-
     fn start_deadline(&mut self) {
-        self.ending.start(self.start.elapsed());
+        self.conn.start_ending(self.start.elapsed());
     }
 
     /// `None` too for a timeout that is too long for the clock.
     fn deadline(&self) -> Option<Instant> {
-        self.at(self.ending.at()?)
+        self.at(self.conn.close_deadline()?)
     }
 
     fn at(&self, at: Millis) -> Option<Instant> {
@@ -412,7 +407,7 @@ impl<S> Core<S> {
     }
 
     fn expired(&self) -> bool {
-        self.ending.expired(self.start.elapsed())
+        self.conn.ending_expired(self.start.elapsed())
     }
 
     /// Enters [`Phase::Ending`]. A write that failed is the first failure, and
@@ -446,6 +441,10 @@ impl<S> Core<S> {
             .write_failed
             .as_ref()
             .map_or(e, |e| Error::Io(again(e)));
+        self.conn.give_up(match e {
+            Error::Io(_) => GiveUp::Transport,
+            _ => GiveUp::CloseTimeout,
+        });
         Poll::Ready(Some(Err(e)))
     }
 
@@ -654,7 +653,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                 Ok(Polled::Message(message)) => {
                     // An unfinished message may be overdue behind this one.
                     // The connection fails now; the caller hears of it next.
-                    if let Err(e) = self.conn.check_progress(self.now()) {
+                    if let Err(e) = self.conn.check_progress(self.start.elapsed()) {
                         self.end(Err(e.into()), turn);
                     }
                     // The Pong leaves now if it can. A failure or a wait is
@@ -667,7 +666,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                 // own bound, and a frame that is overdue may stand in front
                 // of the Close.
                 Ok(Polled::NeedInput) if read && !late => {
-                    if let Err(e) = self.conn.check_progress(self.now()) {
+                    if let Err(e) = self.conn.check_progress(self.start.elapsed()) {
                         self.end(Err(e.into()), turn);
                         continue;
                     }
@@ -739,12 +738,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                 // Only now: whatever the stream held was read and parsed, so a
                 // caller that was slow to come back is not an idle peer.
                 Filled::Nothing => {
-                    if self.write_failed.is_some() || self.expired() {
+                    let now = self.start.elapsed();
+                    if self.write_failed.is_some() || self.conn.ending_expired(now) {
                         return self
                             .give_up(WsError::CloseTimeout.into(), turn)
                             .map(|r| r.map(|r| r.map(wrap_close)));
                     }
-                    match self.conn.on_time(self.now()) {
+                    match self.conn.tick(now) {
                         Ok(Tick::PingQueued) => continue,
                         Ok(Tick::Nothing) => {}
                         Err(e) => {
@@ -757,8 +757,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
             if wrote {
                 continue;
             }
-            let clock = self.conn.next_deadline().and_then(|at| self.at(at));
-            let deadline = [self.deadline(), clock].into_iter().flatten().min();
+            let deadline = self.conn.next_deadline().and_then(|at| self.at(at));
             if self.poll_sleep(deadline, turn).is_ready() && !put_off {
                 continue;
             }
@@ -771,16 +770,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
     fn poll_end(&mut self, turn: &mut Turn<'_, '_>) -> Poll<Result<Message, Error>> {
         let failure = loop {
             match self.poll_drain(turn) {
-                Poll::Ready(Ok(())) if self.conn.role() == Role::Client => break None,
                 // Tried once even past the deadline: it is how a connection
                 // ends.
-                Poll::Ready(Ok(())) => match self.poll_shutdown(turn) {
+                Poll::Ready(Ok(())) => match self.poll_shutdown(Drain::Drained, turn) {
                     Poll::Ready(result) => break result.err().map(Error::Io),
                     Poll::Pending if turn.spent => return Poll::Pending,
                     Poll::Pending if self.expired() => break Some(WsError::CloseTimeout.into()),
                     Poll::Pending => {}
                 },
-                Poll::Ready(Err(e)) => break Some(e),
+                Poll::Ready(Err(e)) => {
+                    if self.write_failed.is_some() {
+                        self.conn.give_up(GiveUp::Transport);
+                    } else {
+                        self.conn.expire_transport();
+                    }
+                    break Some(e);
+                }
                 Poll::Pending if turn.spent => return Poll::Pending,
                 Poll::Pending => {}
             }
@@ -800,7 +805,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
         }
     }
 
-    fn poll_shutdown(&mut self, turn: &mut Turn<'_, '_>) -> Poll<io::Result<()>> {
+    /// Do what is due now. A clean client may still need EOF in poll_linger.
+    fn poll_shutdown(&mut self, drain: Drain, turn: &mut Turn<'_, '_>) -> Poll<io::Result<()>> {
+        if self.expired() {
+            self.conn.expire_transport();
+        }
+        if !self.conn.transport_end(drain) {
+            return Poll::Ready(Ok(()));
+        }
         while !self.shut {
             ready!(turn.spend());
             match ready!(Pin::new(&mut self.stream).poll_shutdown(turn.cx)) {
@@ -878,21 +890,39 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
     /// the stream is no error.
     fn poll_linger(&mut self, turn: &mut Turn<'_, '_>) -> Poll<Result<(), Error>> {
         let mut scratch = [const { MaybeUninit::<u8>::uninit() }; STACK_READ];
+        // A shutdown can flush bytes abandoned on a failed or late write.
+        if self.unflushed {
+            return Poll::Ready(Ok(()));
+        }
         while !self.read_done && self.write_failed.is_none() && !self.expired() {
             if turn.spend().is_pending() {
                 return Poll::Pending;
             }
             let mut buf = ReadBuf::uninit(&mut scratch);
             match Pin::new(&mut self.stream).poll_read(turn.cx, &mut buf) {
-                Poll::Ready(Ok(())) => self.read_done = buf.filled().is_empty(),
-                // Both Closes are through: how the peer lets go of the stream
-                // no longer matters.
-                Poll::Ready(Err(e)) => self.read_done = e.kind() != io::ErrorKind::Interrupted,
+                Poll::Ready(Ok(())) => {
+                    if buf.filled().is_empty() {
+                        self.read_done = true;
+                        self.conn.feed_eof();
+                    }
+                }
+                // The outcome was delivered. Record the transport failure
+                // without reporting a second error.
+                Poll::Ready(Err(e)) if e.kind() != io::ErrorKind::Interrupted => {
+                    self.read_done = true;
+                    self.conn.give_up(GiveUp::Transport);
+                }
+                Poll::Ready(Err(_)) => {}
                 Poll::Pending => ready!(self.poll_sleep(self.deadline(), turn)),
             }
         }
+        let drain = if self.write_failed.is_some() || self.conn.buffered_output() > 0 {
+            Drain::Abandoned
+        } else {
+            Drain::Drained
+        };
         loop {
-            match self.poll_shutdown(turn) {
+            match self.poll_shutdown(drain, turn) {
                 Poll::Ready(result) => return Poll::Ready(result.map_err(Error::Io)),
                 Poll::Pending if turn.spent => return Poll::Pending,
                 Poll::Pending if self.expired() => {
@@ -1214,6 +1244,8 @@ impl<S> Shared<S> {
     fn lock(&self) -> MutexGuard<'_, Core<S>> {
         self.core.lock().unwrap_or_else(|poisoned| {
             let mut core = poisoned.into_inner();
+            core.start_deadline();
+            core.conn.give_up(GiveUp::Transport);
             core.phase = Phase::Ended(Some(Error::Closed));
             self.core.clear_poison();
             core

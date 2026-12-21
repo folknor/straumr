@@ -134,7 +134,8 @@ impl Dialer {
     /// # Examples
     ///
     /// ```
-    /// use straumr_ws::{Dialer, straumr_http::{TlsPolicy, straumr_tls::tls::RootCertStore}};
+    /// use straumr_tls::tls::RootCertStore;
+    /// use straumr_ws::{Dialer, TlsPolicy};
     ///
     /// let private_ca = RootCertStore::new();
     /// let dialer = Dialer::new().with_tls(TlsPolicy::with_roots(private_ca));
@@ -158,7 +159,7 @@ impl Dialer {
     ///
     /// ```
     /// use std::sync::Arc;
-    /// use straumr_ws::{Dialer, straumr_http::Direct};
+    /// use straumr_ws::{Dialer, Direct};
     ///
     /// let dialer = Dialer::new().with_connector(Arc::new(Direct::default()));
     /// # let _ = dialer;

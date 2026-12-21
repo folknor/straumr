@@ -15,7 +15,7 @@
 //! it has not seen; it is not encryption.
 use std::{sync::Arc, vec::Vec};
 
-use sha1::{Digest, Sha1};
+use straumr_tls::hash::{Digest, Sha1};
 
 use crate::WsError;
 
@@ -137,8 +137,8 @@ impl MaskGen {
                 if *used + 4 > pool.len() {
                     let mut h = Sha1::new();
                     h.update(seed.as_slice());
-                    h.update(counter.to_le_bytes());
-                    *pool = h.finalize().into();
+                    h.update(&counter.to_le_bytes());
+                    *pool = h.finalize();
                     *counter = counter.wrapping_add(1);
                     *used = 0;
                 }

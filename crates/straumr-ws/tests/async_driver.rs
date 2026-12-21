@@ -668,6 +668,38 @@ async fn test_async_close_is_held_until_the_echo_is_written() {
     assert!(ws.recv().await.is_none());
 }
 
+#[tokio::test(start_paused = true)]
+async fn test_async_client_shutdown_on_failure_or_expiry() {
+    for failed in [true, false] {
+        let stream = Eager::default();
+        stream.set(|s| {
+            s.input = if failed {
+                client_frame(0x1, true, b"masked")
+            } else {
+                server_frame(0x8, true, b"")
+            };
+            s.write_at_most = 64;
+        });
+        let conn = Connection::client_with_seed([1; 32]);
+        let mut ws = WebSocket::from_upgraded(stream.clone(), &[], conn);
+        if failed {
+            assert!(matches!(
+                ws.recv().await,
+                Some(Err(Error::Protocol(WsError::MaskedFrame)))
+            ));
+        } else {
+            assert!(next(&mut ws).await.is_close());
+            assert_eq!(stream.0.lock().unwrap().shutdowns, 0);
+            assert!(!ws.connection().should_close_transport());
+            let start = Instant::now();
+            ws.finish().await.unwrap();
+            assert_eq!(start.elapsed(), Duration::from_secs(5));
+        }
+        assert!(ws.connection().should_close_transport());
+        assert_eq!(stream.0.lock().unwrap().shutdowns, 1);
+    }
+}
+
 /// Whatever the stream sticks on, the peer's Close comes out by the close
 /// timeout, and then why the end was not clean.
 #[tokio::test(start_paused = true)]
@@ -714,6 +746,9 @@ async fn test_async_stuck_flush_cannot_hold_a_failure() {
     assert_eq!(stream.output(), [0x88, 2, 0x03, 0xEA]);
     // One error ends the connection, and is the only one.
     assert!(ws.recv().await.is_none());
+    // A graceful shutdown could flush the abandoned bytes.
+    ws.finish().await.unwrap();
+    assert_eq!(stream.0.lock().unwrap().shutdowns, 0);
 }
 
 #[tokio::test]
@@ -1269,6 +1304,9 @@ async fn test_async_late_search_is_bounded() {
             ws.recv().await,
             Some(Err(Error::Protocol(WsError::CloseTimeout)))
         ));
+        assert_eq!(ws.connection().state(), straumr_ws::State::Closed);
+        assert!(ws.connection().should_close_transport());
+        assert_eq!(ws.connection().next_deadline(), None);
         assert!(ws.recv().await.is_none());
     }
 }

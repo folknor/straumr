@@ -286,29 +286,31 @@ impl Timeout {
     }
 }
 
-/// The connection's clock state: when things last happened, in the
-/// caller's milliseconds. Times are taken at the first `on_time` after
-/// the event, never from a clock of our own.
+/// Once armed, the absolute deadline replaces the configured delay. It
+/// survives both a change of keepalive and a change of connection phase.
+#[derive(Clone, Copy, Debug)]
+enum CloseTimer {
+    Waiting(Timeout),
+    Running(Millis),
+}
+
+/// The connection's clock state in the caller's milliseconds. A driver
+/// can also supply the instant of a Close or failure between ticks.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Clock {
     pub(crate) ping: Timeout,
     pub(crate) idle: Timeout,
-    pub(crate) close: Timeout,
+    close: CloseTimer,
     pub(crate) message: Timeout,
     /// The last tick that saw new input bytes (or the first tick).
     pub(crate) last_rx: Option<ClockMillis>,
     /// Whether a keepalive Ping went out since the last input.
     pub(crate) ping_sent: bool,
-    /// When this end's Close was first seen by a tick.
-    pub(crate) close_sent: Option<ClockMillis>,
-    /// When the message in progress was first seen, and its sequence
-    /// number (messages received before it).
-    pub(crate) message_started: Option<ClockMillis>,
-    pub(crate) message_seq: u64,
-    /// The same for an incomplete frame header or control frame, with the
-    /// number of frames received before it.
-    pub(crate) partial_started: Option<ClockMillis>,
-    pub(crate) partial_seq: u64,
+    /// The message in progress, keyed by the messages received before it.
+    pub(crate) message_timer: ProgressTimer,
+    /// An incomplete frame header or control frame, keyed by the frames
+    /// received before it.
+    pub(crate) partial_timer: ProgressTimer,
     /// The latest time seen; a clock that goes backwards is treated as no
     /// time passing.
     pub(crate) now: Millis,
@@ -323,30 +325,137 @@ impl Default for Clock {
         Self {
             ping: Timeout::Off,
             idle: Timeout::Off,
-            close: Timeout::from_duration(Keepalive::new().close),
+            close: CloseTimer::Waiting(Timeout::from_duration(Keepalive::new().close)),
             message: Timeout::from_duration(Keepalive::new().message),
             last_rx: None,
             ping_sent: false,
-            close_sent: None,
-            message_started: None,
-            message_seq: 0,
-            partial_started: None,
-            partial_seq: 0,
+            message_timer: ProgressTimer::default(),
+            partial_timer: ProgressTimer::default(),
             now: Millis(0),
         }
     }
 }
 
 impl Clock {
+    pub(crate) fn start_ending(&mut self, now: Duration) {
+        if let CloseTimer::Waiting(delay) = self.close {
+            // Round the start up and observations down so a fraction of a
+            // millisecond at the transition cannot shorten the wait.
+            let ms = u64::try_from(now.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX);
+            if let Some(at) = delay.deadline(Millis(ms).max(self.now)) {
+                self.close = CloseTimer::Running(at);
+            }
+        }
+    }
+
+    pub(crate) fn close_deadline(&self) -> Option<Millis> {
+        match self.close {
+            CloseTimer::Waiting(_) => None,
+            CloseTimer::Running(at) => Some(at),
+        }
+    }
+
+    /// Before the first tick after a sans-IO Close, project from the
+    /// latest observation without starting the timer.
+    pub(crate) fn next_close(&self) -> Option<Millis> {
+        match self.close {
+            CloseTimer::Waiting(delay) => delay.deadline(self.now),
+            CloseTimer::Running(at) => Some(at),
+        }
+    }
+
     pub(crate) fn set(&mut self, k: Keepalive) {
         self.ping = Timeout::from_duration(k.ping);
         self.idle = Timeout::from_duration(k.idle);
-        self.close = Timeout::from_duration(k.close);
+        if let CloseTimer::Waiting(delay) = &mut self.close {
+            *delay = Timeout::from_duration(k.close);
+        }
         self.message = Timeout::from_duration(k.message);
+    }
+}
+
+/// How long one unit of input has been in progress: a message, or a frame
+/// header or control frame. `seq` counts the units completed before it, so a
+/// unit that completes and is followed by another starts the time over.
+///
+/// [`observe`](Self::observe) is the only place the start moves, and
+/// [`deadline`](Self::deadline) asks the same question without moving it, so
+/// the tick and the deadline cannot disagree on when a unit started.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ProgressTimer {
+    started: Option<ClockMillis>,
+    seq: u64,
+}
+
+impl ProgressTimer {
+    /// Whether a unit that is `active`, `seq` units in, would start its time
+    /// at the next observation rather than keep the one it has.
+    const fn starts_over(&self, seq: u64) -> bool {
+        self.started.is_none() || self.seq != seq
+    }
+
+    /// Records what is in progress at `now` and tells whether it is overdue.
+    pub(crate) fn observe(&mut self, active: bool, seq: u64, now: Millis, limit: Timeout) -> bool {
+        if !active {
+            self.started = None;
+            return false;
+        }
+        if self.starts_over(seq) {
+            self.started = Some(ClockMillis::new(now));
+            self.seq = seq;
+        }
+        due(self.started, limit).is_some_and(|d| d <= now)
+    }
+
+    /// When the unit in progress becomes overdue, as [`observe`](Self::observe)
+    /// at `now` would start it, without recording anything.
+    pub(crate) fn deadline(
+        &self,
+        active: bool,
+        seq: u64,
+        now: Millis,
+        limit: Timeout,
+    ) -> Option<Millis> {
+        if !active {
+            return None;
+        }
+        let since = match self.started {
+            Some(started) if !self.starts_over(seq) => started.millis(),
+            _ => now,
+        };
+        limit.deadline(since)
     }
 }
 
 /// The deadline of an armed timer.
 pub(crate) fn due(at: Option<ClockMillis>, timeout: Timeout) -> Option<Millis> {
     timeout.deadline(at?.millis())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_progress_timer_deadline_matches_observe() {
+        let limit = Timeout::After(ClockMillis::new(Millis(10)));
+        let mut t = ProgressTimer::default();
+        // Inactive: nothing armed, and observing clears it.
+        assert_eq!(t.deadline(false, 0, Millis(5), limit), None);
+        assert!(!t.observe(false, 0, Millis(5), limit));
+        // Not yet observed: the deadline runs from now, as observe would start it.
+        assert_eq!(t.deadline(true, 0, Millis(5), limit), Some(Millis(15)));
+        assert!(!t.observe(true, 0, Millis(5), limit));
+        // Same unit: the start stays.
+        assert_eq!(t.deadline(true, 0, Millis(9), limit), Some(Millis(15)));
+        assert!(!t.observe(true, 0, Millis(14), limit));
+        assert!(t.observe(true, 0, Millis(15), limit));
+        // The next unit starts over.
+        assert_eq!(t.deadline(true, 1, Millis(20), limit), Some(Millis(30)));
+        assert!(!t.observe(true, 1, Millis(20), limit));
+        assert_eq!(t.deadline(true, 1, Millis(25), limit), Some(Millis(30)));
+        // Off never fires.
+        assert_eq!(t.deadline(true, 1, Millis(25), Timeout::Off), None);
+        assert!(!t.observe(true, 1, Millis(u64::MAX), Timeout::Off));
+    }
 }
