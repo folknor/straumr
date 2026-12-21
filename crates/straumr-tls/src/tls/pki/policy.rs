@@ -29,17 +29,6 @@ use alloc::vec::Vec;
 /// An OID, as the arc vector the x509 layer produces.
 type Oid = Vec<u64>;
 
-/// Upper bound on the total number of nodes the `valid_policy_tree` may
-/// hold. RFC 5280 places no limit, but with `m` policies fully cross-mapped
-/// (`policyMappings` sending each of the `m` issuer-domain policies to all
-/// `m` subject-domain policies) every certificate multiplies the leaf row by
-/// `m`, giving `m^d` nodes at depth `d` - the CVE-2023-0464 shape. A validly
-/// signed chain of a handful of certificates is enough to exhaust memory.
-/// OpenSSL caps the tree at 1000 nodes after that CVE; so do we, failing
-/// closed with `BadCertificate`. Real-world paths carry a few nodes per
-/// level, so the cap is nowhere near legitimate use.
-const MAX_POLICY_TREE_NODES: usize = 1000;
-
 /// Caller-supplied initial conditions for policy processing (RFC 5280 §6.1.1
 /// inputs). Construct via [`PolicyOptions::require`]; the default
 /// [`PolicyOptions::none`] sets no additional policy requirements.
@@ -179,11 +168,14 @@ impl PolicyTree {
 /// policy set is empty, or if a certificate carries a critical
 /// policy-related extension that cannot be satisfied.
 ///
-pub(crate) fn check_policies(path: &[Certificate], opts: &PolicyOptions) -> Result<(), Error> {
+pub(super) fn check_policies(
+    path: &[Certificate],
+    opts: &PolicyOptions,
+    max_nodes: usize,
+) -> Result<(), Error> {
     let n = path.len();
-    if n == 0 {
-        // An explicit policy was required but there is no certificate to carry
-        // one: fail closed.
+    if n == 0 || max_nodes == 0 {
+        // The policy tree requires a path and room for its root.
         return Err(Error::BadCertificate);
     }
 
@@ -218,7 +210,7 @@ pub(crate) fn check_policies(path: &[Certificate], opts: &PolicyOptions) -> Resu
         // explicit_policy "wrap-up" check is §6.1.5. We follow that ordering:
         // process policies here, then do §6.1.4 / §6.1.5 below.
 
-        process_certificate_policies(&mut tree, cert, inhibit_any_policy)?;
+        process_certificate_policies(&mut tree, cert, inhibit_any_policy, max_nodes)?;
 
         // (e): if certificatePolicies is absent, the entire tree is set to
         // NULL (empty). RFC 5280 §6.1.3(e).
@@ -288,6 +280,7 @@ fn process_certificate_policies(
     tree: &mut PolicyTree,
     cert: &Certificate,
     inhibit_any_policy: usize,
+    max_nodes: usize,
 ) -> Result<(), Error> {
     let policies = cert
         .certificate_policies()
@@ -309,10 +302,8 @@ fn process_certificate_policies(
         .collect();
 
     let mut new_nodes: Vec<Node> = Vec::new();
-    // Every node added below goes through this bound check (see
-    // `MAX_POLICY_TREE_NODES`): the check is per-push, not once at commit
-    // time, so the transient `new_nodes` row cannot itself grow unbounded.
-    let existing = tree.nodes.len();
+    // Bound the row as it grows, accounting for already committed nodes.
+    let remaining = max_nodes - tree.nodes.len();
 
     // (d)(1): for each policy P (not anyPolicy) in certificatePolicies:
     for p in &concrete {
@@ -327,7 +318,7 @@ fn process_certificate_policies(
             {
                 matched = true;
                 push_node(
-                    existing,
+                    remaining,
                     &mut new_nodes,
                     Node {
                         valid_policy: (*p).clone(),
@@ -344,7 +335,7 @@ fn process_certificate_policies(
             for &pi in &parent_leaves {
                 if tree.nodes[pi].valid_policy.as_slice() == oid::ANY_POLICY {
                     push_node(
-                        existing,
+                        remaining,
                         &mut new_nodes,
                         Node {
                             valid_policy: (*p).clone(),
@@ -372,7 +363,7 @@ fn process_certificate_policies(
                     .any(|nn| nn.parent == pi && nn.valid_policy == e);
                 if !already {
                     push_node(
-                        existing,
+                        remaining,
                         &mut new_nodes,
                         Node {
                             valid_policy: e.clone(),
@@ -394,11 +385,9 @@ fn process_certificate_policies(
     Ok(())
 }
 
-/// Appends `node` to the row under construction unless doing so would take
-/// the tree (the `existing` committed nodes plus this row) past
-/// [`MAX_POLICY_TREE_NODES`], in which case the path is rejected.
-fn push_node(existing: usize, new_nodes: &mut Vec<Node>, node: Node) -> Result<(), Error> {
-    if existing + new_nodes.len() >= MAX_POLICY_TREE_NODES {
+/// Appends a node if the row has room within the policy-tree budget.
+fn push_node(remaining: usize, new_nodes: &mut Vec<Node>, node: Node) -> Result<(), Error> {
+    if new_nodes.len() >= remaining {
         return Err(Error::BadCertificate);
     }
     new_nodes.push(node);
@@ -1143,6 +1132,15 @@ mod tests {
         let (store, chain) = build_deep_chain(1, &int_exts, &leaf_exts);
         assert_eq!(chain.len(), 2);
         verify(&store, &chain, &PolicyOptions::require(&[refs[0]])).unwrap();
+        let path: Vec<_> = chain
+            .iter()
+            .map(|der| Certificate::parse_der(der).unwrap())
+            .collect();
+        assert_eq!(
+            super::check_policies(&path, &PolicyOptions::require(&[refs[0]]), 110),
+            Err(crate::tls::Error::BadCertificate)
+        );
+        super::check_policies(&path, &PolicyOptions::require(&[refs[0]]), 111).unwrap();
     }
 
     /// PKI-3: 20 policies fully cross-mapped is 400 `policyMappings` pairs -

@@ -42,9 +42,9 @@ const MAX_POLICY_ENTRIES: usize = 256;
 /// ~10 000 minimal, distinct extensions, which would cost on the order of
 /// 10^9 slice comparisons per handshake. Real certificates carry well under
 /// twenty extensions (the CA/Browser Forum profile lists about a dozen), so
-/// 64 is far above anything conformant; the CRL parser bounds
-/// `crlExtensions` the same way.
-const MAX_CERT_EXTENSIONS: usize = 64;
+/// 64 leaves room for issuer-specific extensions. CSRs use the same
+/// limit for the extensions they request. CRLs carry a smaller set.
+pub(super) const MAX_CERT_EXTENSIONS: usize = 64;
 
 /// A parsed/owned X.509 certificate, stored as its DER encoding.
 #[derive(Clone, Debug, PartialEq, Eq)]

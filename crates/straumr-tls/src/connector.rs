@@ -8,7 +8,7 @@ use alloc::{boxed::Box, sync::Arc, vec};
 use std::{
     fmt,
     io::{self, Read, Write},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
 };
 use ureq::{
     Error,
@@ -24,6 +24,9 @@ use ureq::{
 pub struct TlsConnector {
     trust: Trust,
     allow_legacy_ems: bool,
+    /// The configuration every connection starts from, built on first use and
+    /// shared by clones. Each connection only adds its server name.
+    base: Arc<OnceLock<Config>>,
 }
 
 #[derive(Clone, Default)]
@@ -46,6 +49,7 @@ impl TlsConnector {
     /// if the TLS 1.2 handshake completes without EMS.
     pub fn require_extended_master_secret(mut self, required: bool) -> Self {
         self.allow_legacy_ems = !required;
+        self.base = Arc::default();
         self
     }
     pub fn with_roots(roots: RootCertStore) -> Self {
@@ -65,10 +69,37 @@ impl TlsConnector {
     pub fn dangerously_accept_invalid_certificates(self) -> Self {
         Self {
             trust: Trust::Dangerous,
-            ..self
+            allow_legacy_ems: self.allow_legacy_ems,
+            base: Arc::default(),
         }
     }
+
+    fn base(&self) -> io::Result<&Config> {
+        if let Some(config) = self.base.get() {
+            return Ok(config);
+        }
+        let cfg = Config::builder()
+            .os_rng()
+            .require_extended_master_secret(!self.allow_legacy_ems)
+            .alpn(vec![crate::ALPN_HTTP_11.to_vec()]);
+        let cfg = match &self.trust {
+            Trust::Roots(r) => cfg.roots(r.clone()),
+            Trust::Dangerous => cfg.dangerously_accept_invalid_certificates(),
+            Trust::Platform(v) => cfg.platform_verifier(std::sync::Arc::<_>::clone(v)),
+            #[cfg(feature = "webpki-roots")]
+            Trust::Mozilla => cfg.roots(RootCertStore::mozilla()),
+            #[cfg(not(feature = "webpki-roots"))]
+            Trust::Mozilla => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "enable webpki-roots or provide explicit trust",
+                ));
+            }
+        };
+        Ok(self.base.get_or_init(|| cfg.build()))
+    }
 }
+
 impl<T: Transport> Connector<T> for TlsConnector {
     type Out = Box<dyn Transport>;
     fn connect(
@@ -88,27 +119,12 @@ impl<T: Transport> Connector<T> for TlsConnector {
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
             .unwrap_or(host);
-        let cfg = Config::builder()
-            .os_rng()
-            .server_name(host)
-            .require_extended_master_secret(!self.allow_legacy_ems)
-            .alpn(vec![crate::ALPN_HTTP_11.to_vec()]);
-        let cfg = match &self.trust {
-            Trust::Roots(r) => cfg.roots(r.clone()),
-            Trust::Dangerous => cfg.dangerously_accept_invalid_certificates(),
-            Trust::Platform(v) => cfg.platform_verifier(std::sync::Arc::<_>::clone(v)),
-            #[cfg(feature = "webpki-roots")]
-            Trust::Mozilla => cfg.roots(RootCertStore::mozilla()),
-            #[cfg(not(feature = "webpki-roots"))]
-            Trust::Mozilla => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "enable webpki-roots or provide explicit trust",
-                )
-                .into());
-            }
-        };
-        let conn = Connection::client(&cfg.build()).map_err(invalid)?;
+        let mut cfg = self.base()?.clone();
+        cfg.server_name = Some(host.into());
+        // Errors stay as ureq and callers recognise them (a timeout, a
+        // certificate error to downcast); wrapping them to add the host
+        // would hide both, so the host is the caller's to add.
+        let conn = Connection::client(&cfg).map_err(invalid)?;
         let mut adapter = TransportAdapter::new(
             t.boxed(),
             std::sync::Arc::<
@@ -175,7 +191,9 @@ impl Transport for Secure {
         Ok(n > 0)
     }
     fn is_open(&mut self) -> bool {
-        let s = self.stream.get_mut().unwrap();
+        let Ok(s) = self.stream.get_mut() else {
+            return false;
+        };
         !s.connection().received_close_notify() && s.get_mut().get_mut().is_open()
     }
     fn is_tls(&self) -> bool {

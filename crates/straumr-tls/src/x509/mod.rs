@@ -321,3 +321,79 @@ pub(crate) fn algorithm_identifier(algorithm: &[u64], null_params: bool) -> Vec<
 
 mod identity;
 pub use identity::Ps256Signer;
+
+/// Certificate extension processing differs by the certificate's role.
+#[derive(Clone, Copy)]
+pub(crate) enum CertProfile {
+    TrustAnchor,
+    TlsPath,
+    OcspResponder,
+}
+
+impl CertProfile {
+    fn recognizes_critical(self, arcs: &[u64]) -> bool {
+        match arcs {
+            oid::BASIC_CONSTRAINTS
+            | oid::KEY_USAGE
+            | oid::EXT_KEY_USAGE
+            | oid::SUBJECT_ALT_NAME => true,
+            oid::NAME_CONSTRAINTS => matches!(self, Self::TrustAnchor | Self::TlsPath),
+            oid::CERTIFICATE_POLICIES
+            | oid::POLICY_MAPPINGS
+            | oid::POLICY_CONSTRAINTS
+            | oid::INHIBIT_ANY_POLICY => matches!(self, Self::TlsPath),
+            oid::ID_PKIX_OCSP_NOCHECK => matches!(self, Self::OcspResponder),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn check_critical_extensions(self, cert: &Certificate) -> Result<(), Error> {
+        for arcs in cert.critical_extension_oids()? {
+            if !self.recognizes_critical(&arcs) {
+                return Err(Error::Verification);
+            }
+            if arcs == oid::NAME_CONSTRAINTS {
+                cert.name_constraints()?.ok_or(Error::Verification)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::{CertProfile, oid};
+
+    #[test]
+    fn critical_certificate_extensions_by_role() {
+        let profiles = [
+            CertProfile::TrustAnchor,
+            CertProfile::TlsPath,
+            CertProfile::OcspResponder,
+        ];
+        for (arcs, expected) in [
+            (oid::BASIC_CONSTRAINTS, [true; 3]),
+            (oid::KEY_USAGE, [true; 3]),
+            (oid::EXT_KEY_USAGE, [true; 3]),
+            (oid::SUBJECT_ALT_NAME, [true; 3]),
+            (oid::NAME_CONSTRAINTS, [true, true, false]),
+            (oid::CERTIFICATE_POLICIES, [false, true, false]),
+            (oid::POLICY_MAPPINGS, [false, true, false]),
+            (oid::POLICY_CONSTRAINTS, [false, true, false]),
+            (oid::INHIBIT_ANY_POLICY, [false, true, false]),
+            (oid::ID_PKIX_OCSP_NOCHECK, [false, false, true]),
+            (oid::ID_PKIX_OCSP_NONCE, [false; 3]),
+            (oid::SUBJECT_KEY_IDENTIFIER, [false; 3]),
+            (oid::AUTHORITY_KEY_IDENTIFIER, [false; 3]),
+            (oid::CRL_DISTRIBUTION_POINTS, [false; 3]),
+            (oid::SCT_LIST, [false; 3]),
+            (oid::CT_POISON, [false; 3]),
+        ] {
+            assert_eq!(
+                profiles.map(|profile| profile.recognizes_critical(arcs)),
+                expected,
+                "{arcs:?}"
+            );
+        }
+    }
+}

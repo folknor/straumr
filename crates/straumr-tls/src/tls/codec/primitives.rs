@@ -293,7 +293,7 @@ u16_id!(
         /// renegotiation_info (RFC 5746). In TLS 1.2 ClientHello/ServerHello,
         /// an empty body advertises support for secure renegotiation.
         RENEGOTIATION_INFO = 0xff01,
-        /// CRL stapling, a purecrypto private/experimental extension carried
+        /// CRL stapling, this crate's private/experimental extension carried
         /// as a per-certificate extension in the TLS 1.3 `Certificate` message
         /// (RFC 8446 §4.4.2). Body: a DER-encoded RFC 5280 `CertificateList`
         /// (CRL). The unassigned IANA code point `0xFE10` is used.

@@ -15,21 +15,12 @@ use super::super::crypto::{AEAD_TAG_LEN, RecordCrypter, Transcript};
 use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
 use alloc::vec::Vec;
 
-/// Maximum bytes the handshake-message reassembly buffer is allowed to hold
-/// at once. The TLS record layer caps a single record's plaintext at
-/// 2¹⁴ + 256 bytes, but a handshake message may legally span many records -
-/// its own 3-byte length field allows up to 2²⁴ − 1 ≈ 16 MiB. Without a
-/// ceiling, a peer that streams a giant length-claim or a slow drip of
-/// fragments can grow `hs_pending` without bound and pin memory.
-///
-/// 128 KiB comfortably covers a real-world chain (4-5 X.509 certs of a few
-/// kilobytes each, an ML-DSA-87 signature at ~4.6 KiB, a hybrid ML-KEM
-/// keyshare blob) with margin to spare, and is far below what an oversized
-/// handshake message could justify.
-pub(crate) const MAX_HANDSHAKE_REASSEMBLY: usize = 128 * 1024;
+pub(crate) use crate::tls::limits::MAX_HANDSHAKE_REASSEMBLY;
+use crate::tls::limits::{MAX_EMPTY_RECORDS, MAX_PENDING_PLAINTEXT, MAX_QUIET_MESSAGES};
 
 /// Bound consecutive empty records separately from the bytes awaiting
 /// collection by the application. Reading must not reset the empty count.
+/// The other quiet-peer bounds, and how they relate, are in `tls::limits`.
 #[derive(Default)]
 pub(super) struct ReceiveBudget {
     empty: u8,
@@ -39,7 +30,7 @@ pub(super) struct ReceiveBudget {
 impl ReceiveBudget {
     // Count messages, not fragments, so a fragmented certificate counts once.
     pub(super) fn control(&mut self) -> Result<(), Error> {
-        if self.quiet >= 1024 {
+        if self.quiet >= MAX_QUIET_MESSAGES {
             return Err(Error::PeerMisbehaved);
         }
         self.quiet += 1;
@@ -52,7 +43,7 @@ impl ReceiveBudget {
     pub(super) fn account(&mut self, pending: usize, incoming: usize) -> Result<(), Error> {
         if incoming == 0 {
             self.control()?;
-            if self.empty >= 32 {
+            if self.empty >= MAX_EMPTY_RECORDS {
                 return Err(Error::PeerMisbehaved);
             }
             self.empty += 1;
@@ -60,7 +51,7 @@ impl ReceiveBudget {
             self.empty = 0;
             self.quiet = 0;
         }
-        if pending.saturating_add(incoming) > 4 * 1024 * 1024 {
+        if pending.saturating_add(incoming) > MAX_PENDING_PLAINTEXT {
             return Err(Error::PlaintextBufferFull);
         }
         Ok(())
@@ -634,7 +625,9 @@ impl ConnectionCore {
             // (only protected TLSCiphertext records get the extra 256 bytes
             // of AEAD expansion, checked after decryption). Anything longer
             // is a `record_overflow`.
-            if !matches!(content_type, ContentType::ApplicationData) && fragment.len() > (1 << 14) {
+            if !matches!(content_type, ContentType::ApplicationData)
+                && fragment.len() > MAX_PLAINTEXT_FRAGMENT
+            {
                 return Err(Error::RecordOverflow);
             }
             let frag_start = self.in_off + 5;

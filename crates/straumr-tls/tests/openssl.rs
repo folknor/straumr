@@ -19,6 +19,28 @@ impl Drop for Peer {
         drop(self.0.wait());
     }
 }
+/// Reads the address a `s_server -accept 127.0.0.1:0` bound from its
+/// `ACCEPT` line, then keeps draining its output so it never blocks on it.
+/// The peer owns its port from the start, so nothing can take it in between,
+/// and a peer that fails to start is reported here at once.
+fn accept_addr(peer: &mut Peer) -> std::net::SocketAddr {
+    let mut out = BufReader::new(peer.0.stdout.take().unwrap());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if out.read_line(&mut line).unwrap() == 0 {
+            panic!(
+                "openssl s_server exited before listening: {:?}",
+                peer.0.wait()
+            );
+        }
+        if let Some(addr) = line.trim_end().strip_prefix("ACCEPT ") {
+            let addr = addr.parse().unwrap();
+            std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
+            return addr;
+        }
+    }
+}
 fn bound(s: TcpStream) -> TcpStream {
     s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
     s.set_write_timeout(Some(Duration::from_secs(4))).unwrap();
@@ -78,13 +100,13 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
             .alpn(vec![b"http/1.1".to_vec()])
     };
     for server in [false, true] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let mut listen = Some(listener);
-        if !server {
-            listen.take();
-        }
+        // Against s_client we listen; s_server binds a port of its own.
+        let listen = server.then(|| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            listener
+        });
+        let mut peer_addr = None;
         let mut stored = None;
         let mut persistent = None;
         for second in [false, true] {
@@ -99,7 +121,7 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
                 cmd.args([
                     "s_client",
                     "-connect",
-                    &addr.to_string(),
+                    &listen.as_ref().unwrap().local_addr().unwrap().to_string(),
                     "-servername",
                     "localhost",
                     "-CAfile",
@@ -113,13 +135,12 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
                 cmd.args([
                     "s_server",
                     "-accept",
-                    &addr.to_string(),
+                    "127.0.0.1:0",
                     "-cert",
                     "cert.pem",
                     "-key",
                     "key.pem",
                     "-rev",
-                    "-quiet",
                 ]);
             }
             cmd.args(if v13 {
@@ -165,11 +186,14 @@ fn scenario(code: u16, suite: &str, group: &str, kind: &str, scheme: &str, case:
             let mut peer = persistent
                 .take()
                 .unwrap_or_else(|| Peer(cmd.spawn().unwrap()));
+            if !server && peer_addr.is_none() {
+                peer_addr = Some(accept_addr(&mut peer));
+            }
             let start = Instant::now();
             let socket = loop {
                 if let Ok(s) = match &listen {
                     Some(l) => l.accept().map(|x| x.0),
-                    None => TcpStream::connect(addr),
+                    None => TcpStream::connect(peer_addr.unwrap()),
                 } {
                     break bound(s);
                 }

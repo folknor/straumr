@@ -1,11 +1,11 @@
 //! Bounded path construction. Each branch shares the same work allowance.
 //! Only a complete, checked path may supply an OCSP issuer.
 use super::verify::*;
-use super::{CrlStore, PolicyOptions, RootCertStore, store::TrustAnchor};
+use super::{CrlStore, PathBudget, PolicyOptions, RootCertStore, store::TrustAnchor};
 use crate::{
     signature_registry::SignaturePolicy,
     tls::Error,
-    x509::{AnyPublicKey, Certificate, Time},
+    x509::{AnyPublicKey, Certificate, KeyUsageBits, Time},
 };
 use alloc::vec::Vec;
 use straumr_diagnostics::{CertificateRejection, Event, report};
@@ -30,6 +30,7 @@ type Fingerprint = [u8; 32];
 
 #[derive(Default)]
 pub(super) struct Work {
+    budget: PathBudget,
     edges: Vec<(usize, Fingerprint, bool)>,
     crls: Vec<(usize, Fingerprint, bool)>,
     expansions: usize,
@@ -39,7 +40,7 @@ pub(super) struct Work {
 
 impl Work {
     fn charge(&self) -> Result<(), Error> {
-        if self.edges.len() + self.crls.len() >= 64 {
+        if self.edges.len() + self.crls.len() >= self.budget.signatures {
             return Err(Error::PathLimit);
         }
         Ok(())
@@ -51,6 +52,8 @@ impl Work {
         key: &AnyPublicKey,
         spki: &[u8],
     ) -> Result<bool, Error> {
+        // The immutable CrlStore outlives Work, so an address identifies a
+        // CRL throughout the search without hashing its DER on every visit.
         let id = core::ptr::from_ref(crl).addr();
         let digest = crate::hash::sha256(spki);
         if let Some((_, _, ok)) = self.crls.iter().find(|(i, k, _)| *i == id && *k == digest) {
@@ -101,28 +104,26 @@ impl Search<'_> {
         }
         self.roots.check_distrust(&cert)?;
         check_key(&key, self.policy).map_err(bad)?;
-        check_critical_extensions_recognized(&cert, true)?;
+        crate::x509::CertProfile::TlsPath
+            .check_critical_extensions(&cert)
+            .map_err(bad)?;
         if let Some(now) = self.time
             && !cert.validity().map_err(bad)?.accepts(now)
         {
             return Err(Error::CertificateExpired);
         }
-        let ca = cert
-            .basic_constraints()
-            .map_err(bad)?
-            .is_some_and(|(ca, _)| ca);
-        let ku = cert.key_usage().map_err(bad)?;
         if leaf {
-            if cert.name_constraints().map_err(bad)?.is_some()
-                || cert.policy_mappings().map_err(bad)?.is_some()
-                || cert.inhibit_any_policy().map_err(bad)?.is_some()
-                || (!ca && ku.is_some_and(|m| m & KU_KEY_CERT_SIGN != 0))
-            {
+            // The anchor closure requires the exact local certificate for a CA leaf.
+            check_leaf_profile(&cert, self.purpose, true)?;
+        } else {
+            let ca = cert
+                .basic_constraints()
+                .map_err(bad)?
+                .is_some_and(|(ca, _)| ca);
+            let ku = cert.key_usage().map_err(bad)?;
+            if !ca || ku.is_some_and(|m| m & KeyUsageBits::KEY_CERT_SIGN.0 == 0) {
                 return Err(Error::BadCertificate);
             }
-            enforce_constraints(core::slice::from_ref(&cert), self.purpose)?;
-        } else if !ca || ku.is_some_and(|m| m & KU_KEY_CERT_SIGN == 0) {
-            return Err(Error::BadCertificate);
         }
         Ok(Candidate {
             subject: cert.subject_der().map_err(bad)?.to_vec(),
@@ -133,13 +134,8 @@ impl Search<'_> {
     }
 
     pub fn verify(&self, chain: &[Vec<u8>]) -> Result<VerifiedChain, Error> {
-        let leaf = chain.first().ok_or(Error::BadCertificate)?;
-        if chain.len() > crate::tls::pki::MAX_CERTIFICATE_ENTRIES
-            || chain.iter().any(|c| c.len() > 128 * 1024)
-            || chain.iter().map(Vec::len).sum::<usize>() > 512 * 1024
-        {
-            return Err(Error::PathLimit);
-        }
+        super::check_chain_size(chain)?;
+        let leaf = &chain[0];
         let mut candidates = alloc::vec![self.candidate(leaf, true).inspect_err(|error| {
             report!(Event::TlsCertificateRejected {
                 index: 0,
@@ -216,7 +212,7 @@ impl Search<'_> {
             .filter(|a| pinned && a.pinned.as_deref() == Some(child.cert.to_der()));
         for anchor in self.roots.anchors_with_subject(&child.issuer).chain(extra) {
             work.expansions += 1;
-            if work.expansions > 512 {
+            if work.expansions > work.budget.expansions {
                 return Err(Error::PathLimit);
             }
             match self.close(pool, path, anchor, work) {
@@ -230,10 +226,10 @@ impl Search<'_> {
                 continue;
             }
             work.expansions += 1;
-            if path.len() >= MAX_CHAIN_LEN {
+            if path.len() >= work.budget.depth {
                 break;
             }
-            if work.expansions > 512 {
+            if work.expansions > work.budget.expansions {
                 return Err(Error::PathLimit);
             }
             let result = (|| {
@@ -297,16 +293,15 @@ impl Search<'_> {
                 work,
             )?;
         }
-        // Each closure also has the policy module's independent 1000-node limit.
         work.closures += 1;
-        if work.closures > 32 {
+        if work.closures > work.budget.closures {
             return Err(Error::PathLimit);
         }
         let path: Vec<_> = ids.iter().map(|i| pool[*i].cert.clone()).collect();
         enforce_constraints(&path, self.purpose)?;
         enforce_anchor_constraints(&path, a, self.purpose)?;
         enforce_name_constraints(&path, a.name_constraints.as_ref(), self.purpose, work)?;
-        super::policy::check_policies(&path, self.options)?;
+        super::policy::check_policies(&path, self.options, work.budget.policy_nodes)?;
         match path.get(1) {
             Some(issuer) => LeafIssuer::from_cert(issuer),
             None => Ok(LeafIssuer::from_anchor(a)),

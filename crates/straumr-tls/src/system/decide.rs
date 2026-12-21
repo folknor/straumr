@@ -58,6 +58,8 @@ pub(super) fn verdict(
     again: impl FnOnce() -> Result<u32, AlertDescription>,
 ) -> Result<(), AlertDescription> {
     let forgivable = trust::UNTRUSTED_ROOT | trust::REVOCATION_UNKNOWN | trust::REVOCATION_OFFLINE;
+    // Relax unknown-root policy only for one simple chain. The last
+    // certificate cannot authorize a second chain in the same report.
     let supplied = report.policy == code::UNTRUSTED_ROOT
         && report.status & trust::UNTRUSTED_ROOT != 0
         && report.status & !forgivable == 0
@@ -99,14 +101,7 @@ pub(super) fn malformed(code: u32) -> bool {
 
 /// The limits of the built-in verifier, before anything is copied.
 pub(super) fn check_size(chain: &[Vec<u8>]) -> Result<(), AlertDescription> {
-    if chain.is_empty()
-        || chain.len() > 64
-        || chain.iter().any(|c| c.len() > 128 * 1024)
-        || chain.iter().map(Vec::len).sum::<usize>() > 512 * 1024
-    {
-        return Err(AlertDescription::BadCertificate);
-    }
-    Ok(())
+    crate::tls::pki::check_chain_size(chain).map_err(|_| AlertDescription::BadCertificate)
 }
 
 /// The name as a NUL-terminated wide string. It arrives normalised, so a

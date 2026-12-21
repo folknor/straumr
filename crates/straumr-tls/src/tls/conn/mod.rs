@@ -5,6 +5,7 @@ mod client12;
 mod common;
 mod server;
 mod server12;
+#[cfg(test)]
 mod stream;
 mod ticket12;
 
@@ -32,7 +33,7 @@ pub(crate) use common::drain_into;
 // from the same 6-entry SUITES_12 table as the TLS 1.2 layer.
 #[allow(unused_imports)]
 pub(crate) use client12::{GROUPS_12, SUITES_12, SigKind, SuiteParams12, lookup_suite_12};
-pub(crate) use server::ReplayWindow;
+pub use server::ReplayWindow;
 #[allow(unused_imports)]
 pub(crate) use server::ServerConnection;
 pub(crate) use server::{ServerConfig, ServerKey};
@@ -2733,10 +2734,25 @@ mod loopback_tests {
     /// servers, a second connection presenting the same binder is refused
     /// 0-RTT (the handshake still completes via the regular PSK path, so
     /// the replayed early data is silently dropped).
-    // `ReplayWindow` is a shared, locked set and so is `std`-only.
     #[test]
     fn zero_rtt_replay_detected() {
+        zero_rtt_replay_across_two_servers(Some(&crate::tls::ReplayWindow::new()));
+    }
+
+    /// Two servers configured separately, neither given a window, still
+    /// refuse each other's replays: both use the process-wide window.
+    #[test]
+    fn zero_rtt_replay_detected_without_a_configured_window() {
         use crate::tls::ReplayWindow;
+        assert!(ReplayWindow::shared().same_as(&ReplayWindow::shared()));
+        zero_rtt_replay_across_two_servers(None);
+    }
+
+    fn zero_rtt_replay_across_two_servers(window: Option<&crate::tls::ReplayWindow>) {
+        let with_window = |config: ServerConfig| match window {
+            Some(window) => config.with_replay_window(window.clone()),
+            None => config,
+        };
 
         // Phase 1: establish a ticket with 0-RTT capability.
         let (server_config, cert_der) = rsa_server();
@@ -2773,17 +2789,14 @@ mod loopback_tests {
         }
         let session = client.take_session().expect("ticket");
 
-        // The shared replay window across the two phase-2 servers.
-        let window = ReplayWindow::new();
-
         // Phase 2a: first resumption with 0-RTT - accepted.
         let mut server_a = {
             let (server_config_a, cert_der_a) = rsa_server();
             let _ = cert_der_a;
             let server_config_a = server_config_a
                 .with_ticket_key([0xb2u8; 32])
-                .with_max_early_data(16384)
-                .with_replay_window(window.clone());
+                .with_max_early_data(16384);
+            let server_config_a = with_window(server_config_a);
             let srng_a = HmacDrbg::<Sha256>::new(b"rep-server-2a", b"nonce", &[]);
             ServerConnection::new(server_config_a, srng_a)
         };
@@ -2812,8 +2825,8 @@ mod loopback_tests {
             let _ = cert_der_b;
             let server_config_b = server_config_b
                 .with_ticket_key([0xb2u8; 32])
-                .with_max_early_data(16384)
-                .with_replay_window(window.clone());
+                .with_max_early_data(16384);
+            let server_config_b = with_window(server_config_b);
             let srng_b = HmacDrbg::<Sha256>::new(b"rep-server-2b", b"nonce", &[]);
             ServerConnection::new(server_config_b, srng_b)
         };
@@ -10455,7 +10468,7 @@ mod conformance {
             budget.control().unwrap();
         }
         assert_eq!(budget.control(), Err(Error::PeerMisbehaved));
-        let limit = 4 * 1024 * 1024;
+        let limit = crate::tls::limits::MAX_PENDING_PLAINTEXT;
         budget.account(limit - 1, 1).unwrap();
         budget.account(limit, 0).unwrap();
         assert_eq!(budget.account(limit, 1), Err(Error::PlaintextBufferFull));

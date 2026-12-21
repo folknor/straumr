@@ -1,6 +1,6 @@
 project = "straumr"
 
-# The one sweep: every crate with every feature on, the shape the gate ran
+# The full sweep: every crate with every feature on, the shape the gate ran
 # before this entry existed (brokkr's no-`[[check]]` fallback is one
 # `--all-features` sweep). Every feature stays covered: the tokio drivers,
 # the server's `tls` and `web` family, WebSocket dial, `system-trust`, and
@@ -58,6 +58,23 @@ features = [
     "straumr-ws/public-suffix",
 ]
 parallel = { budget = "cores" }
+
+# Exercise dispatch and record round trips under both runtime masks on the host.
+[[check]]
+name = "tls-portable-cpu"
+packages = ["straumr-tls"]
+features = ["client", "server"]
+lib_tests = true
+only = ["cpu_profile_tier", "tls_gcm_dispatch"]
+env = { STRAUMR_TEST_CPU = "portable" }
+
+[[check]]
+name = "tls-sandybridge-cpu"
+packages = ["straumr-tls"]
+features = ["client", "server"]
+lib_tests = true
+only = ["cpu_profile_tier", "tls_gcm_dispatch"]
+env = { STRAUMR_TEST_CPU = "sandybridge" }
 
 [test]
 debug = true
@@ -119,6 +136,14 @@ pattern = '"/\* \{0\} \*/"'
 paths = ["crates/straumr-tls/src/**/*.rs"]
 exclude = ["crates/straumr-tls/src/ct/barrier.rs"]
 message = "use crate::ct::barrier::{opaque, mask_from_bit}"
+
+# The TLS engines' bounds on what a peer may send live in one file, beside the
+# assertions that keep the overlapping ones consistent.
+[[textlint]]
+name = "tls-limits-owner"
+pattern = '^(?:pub(?:\([a-z]+\))? )?const (?:MAX|MIN)_'
+paths = ["crates/straumr-tls/src/tls/conn/**/*.rs", "crates/straumr-tls/src/tls/connection.rs", "crates/straumr-tls/src/stream.rs", "crates/straumr-tls/src/stream/**/*.rs"]
+message = "declare peer-facing bounds in crates/straumr-tls/src/tls/limits.rs"
 
 [manifest]
 lints_workspace_required = true

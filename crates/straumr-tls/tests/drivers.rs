@@ -75,6 +75,9 @@ fn drivers_close_and_truncation() {
             if clean {
                 assert_eq!(result.unwrap(), 40000);
                 assert_eq!(s.read(&mut [1]).unwrap(), 0);
+                // TLS 1.2 answered the close_notify already; TLS 1.3 leaves
+                // our side open until we close it.
+                s.close().unwrap();
             } else {
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
             }
@@ -792,4 +795,118 @@ fn tokio_protocol_error_sends_the_alert() {
         .await
         .unwrap();
     });
+}
+
+/// A peer that sends close_notify and goes away has ended the stream: both
+/// drivers report the end, on every version, even though the close_notify
+/// they answer with (TLS 1.2) can no longer be delivered.
+#[test]
+fn drivers_end_at_close_notify_when_the_peer_is_gone() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    struct Hangup {
+        inner: TcpStream,
+        gone: Arc<AtomicBool>,
+    }
+    impl Read for Hangup {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+    impl Write for Hangup {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.gone.load(Ordering::SeqCst) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+    for version in [TLSv1_2, TLSv1_3] {
+        let (listener, cfg, roots) = local();
+        let addr = listener.local_addr().unwrap();
+        let peer = thread::spawn(move || {
+            let mut s = TlsStream::new(
+                limited(listener.accept().unwrap().0),
+                Connection::server(&cfg).unwrap(),
+            )
+            .unwrap();
+            s.write_all(&[3; 1000]).unwrap();
+            s.close().unwrap();
+        });
+        let cfg = Config::builder()
+            .os_rng()
+            .versions(version, version)
+            .roots(roots)
+            .server_name("localhost")
+            .build();
+        let gone = Arc::new(AtomicBool::new(false));
+        let transport = Hangup {
+            inner: limited(TcpStream::connect(addr).unwrap()),
+            gone: Arc::clone(&gone),
+        };
+        let mut s = TlsStream::new(transport, Connection::client(&cfg).unwrap()).unwrap();
+        peer.join().unwrap();
+        gone.store(true, Ordering::SeqCst);
+        let mut out = Vec::new();
+        assert_eq!(s.read_to_end(&mut out).unwrap(), 1000, "{version:?}");
+        assert_eq!(s.read(&mut [0]).unwrap(), 0);
+        assert_eq!(
+            s.write(b"late").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[cfg(feature = "tokio")]
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(12), async {
+                for version in [TLSv1_2, TLSv1_3] {
+                    let (key, cert, _, roots) = support::identity("ed");
+                    let server = Config::builder()
+                        .os_rng()
+                        .identity(vec![cert.to_der().to_vec()], key)
+                        .build();
+                    let client = Config::builder()
+                        .os_rng()
+                        .roots(roots)
+                        .versions(version, version)
+                        .server_name("localhost")
+                        .build();
+                    let (a, b) = duplex(65536);
+                    let peer = tokio::spawn(async move {
+                        let mut tls = TlsStream::new_async(a, Connection::server(&server).unwrap())
+                            .await
+                            .unwrap();
+                        tls.write_all(&[3; 1000]).await.unwrap();
+                        tls.shutdown().await.unwrap();
+                        // Dropping the stream drops the duplex half, so the
+                        // client's answering close_notify has nowhere to go.
+                    });
+                    let mut tls = TlsStream::new_async(b, Connection::client(&client).unwrap())
+                        .await
+                        .unwrap();
+                    peer.await.unwrap();
+                    let mut out = Vec::new();
+                    assert_eq!(
+                        tls.read_to_end(&mut out).await.unwrap(),
+                        1000,
+                        "{version:?}"
+                    );
+                    assert_eq!(tls.read(&mut [0]).await.unwrap(), 0);
+                }
+            })
+            .await
+            .unwrap();
+        });
+    }
 }

@@ -230,8 +230,7 @@ impl Path {
                 store.0.as_ptr(),
                 &para,
                 CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT
-                    | CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT
-                    | CERT_CHAIN_CACHE_END_CERT,
+                    | CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT,
                 ptr::null(),
                 &mut path,
             )

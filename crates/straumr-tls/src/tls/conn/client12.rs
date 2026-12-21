@@ -1,5 +1,3 @@
-#![allow(dead_code, unreachable_pub)]
-
 //! TLS 1.2 client state machine (RFC 5246 + RFC 5077) - ECDHE-AEAD.
 //!
 //! [`ClientConnection12`] drives a full 1-RTT TLS 1.2 client handshake using
@@ -343,6 +341,13 @@ impl ClientConfig12 {
     /// RFC 7507: enable/disable emitting `TLS_FALLBACK_SCSV` (`0x5600`).
     /// Default is `false`. Use this only when the caller has deliberately
     /// downgraded to TLS 1.2 after a prior higher-version attempt failed.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "engine knobs and accessors the public Connection does not surface; tests use them"
+        )
+    )]
     pub fn with_fallback_scsv(mut self, enabled: bool) -> Self {
         self.send_fallback_scsv = enabled;
         self
@@ -354,6 +359,13 @@ impl ClientConfig12 {
     /// `true` because this code only ever negotiates TLS 1.2 and the
     /// sentinel is informational; flip to `false` only when wrapping the
     /// client in a TLS-1.3 fallback chain.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "engine knobs and accessors the public Connection does not surface; tests use them"
+        )
+    )]
     pub fn with_accept_downgrade_sentinel(mut self, enabled: bool) -> Self {
         self.accept_downgrade_sentinel = enabled;
         self
@@ -432,7 +444,7 @@ impl StoredSession12 {
     ) -> bool {
         let expired = match (now, self.received_at.as_ref()) {
             (Some(now), Some(at)) => now.to_unix().checked_sub(at.to_unix()).is_none_or(|age| {
-                age >= 86400
+                age >= u64::from(crate::tls::limits::SESSION_LIFETIME_MAX_12)
                     || (self.lifetime_seconds != 0 && age >= u64::from(self.lifetime_seconds))
             }),
             _ => true,
@@ -605,8 +617,10 @@ pub(crate) fn lookup_suite_12(s: CipherSuite) -> Option<SuiteParams12> {
 /// limit is the plaintext fragment length itself; a value above the protocol
 /// maximum, which a peer may legally send, is simply capped).
 pub(crate) fn record_fragment_cap(peer_limit: Option<u16>) -> usize {
-    const PROTOCOL_MAX: usize = 1 << 14;
-    peer_limit.map_or(PROTOCOL_MAX, |l| usize::from(l).min(PROTOCOL_MAX))
+    use crate::tls::codec::MAX_PLAINTEXT_FRAGMENT;
+    peer_limit.map_or(MAX_PLAINTEXT_FRAGMENT, |l| {
+        usize::from(l).min(MAX_PLAINTEXT_FRAGMENT)
+    })
 }
 
 /// Whether the leaf's public key is compatible with `kind` (matches what the
@@ -1200,7 +1214,7 @@ impl ClientConnection12 {
         // server name or the name is an IP literal (still verified against
         // the certificate's iPAddress SAN entries).
         if let Some(host) = super::common::sni_host_name(&self.server_name) {
-            extensions.insert(0, ext::server_name(host));
+            extensions.insert(0, ext::try_server_name(host)?);
         }
         if !self.config.alpn_protocols.is_empty() {
             let protos: Vec<&[u8]> = self
@@ -1209,7 +1223,7 @@ impl ClientConnection12 {
                 .iter()
                 .map(alloc::vec::Vec::as_slice)
                 .collect();
-            extensions.push(ext::alpn_protocols(&protos));
+            extensions.push(ext::try_alpn_protocols(&protos)?);
         }
         if let Some(limit) = self.config.record_size_limit {
             extensions.push(ext::record_size_limit(limit));
@@ -1288,6 +1302,10 @@ impl ClientConnection12 {
 
     /// Protocol version string (`"TLSv1.2"`, or `"TLSv1.1"`/`"TLSv1.0"` on the
     /// opt-in legacy path) once a SH has been processed.
+    #[expect(
+        dead_code,
+        reason = "engine accessors the public Connection answers on its own"
+    )]
     pub fn protocol_version(&self) -> Option<&'static str> {
         self.visible_suite().map(|_| "TLSv1.2")
     }
@@ -1314,6 +1332,10 @@ impl ClientConnection12 {
         self.alpn_negotiated.as_deref()
     }
 
+    #[expect(
+        dead_code,
+        reason = "engine accessors the public Connection answers on its own"
+    )]
     pub fn client_random(&self) -> [u8; 32] {
         self.client_random
     }
@@ -1325,6 +1347,13 @@ impl ClientConnection12 {
     /// `CLIENT_RANDOM <client_random_hex> <master_secret_hex>` line.
     /// The connection's own copy is scrubbed on drop; the returned copy
     /// is the caller's to wipe.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "engine knobs and accessors the public Connection does not surface; tests use them"
+        )
+    )]
     pub fn master_secret(&self) -> Option<[u8; 48]> {
         self.master
     }
@@ -2883,6 +2912,7 @@ fn alert_for(error: &Error) -> AlertDescription {
     }
 }
 
+#[cfg(test)]
 impl super::stream::ConnectionIo for ClientConnection12 {
     fn read_tls(&mut self, bytes: &[u8]) {
         ClientConnection12::read_tls(self, bytes);

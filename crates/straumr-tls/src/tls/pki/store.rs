@@ -118,46 +118,33 @@ impl RootCertStore {
     /// parse is rejected rather than added with its constraints silently
     /// ignored.
     pub fn add_der(&mut self, der: Vec<u8>) -> Result<(), Error> {
-        let (cert, key) = Certificate::decode_checked(der).map_err(|_| Error::BadCertificate)?;
-        let subject_der = cert
-            .subject_der()
-            .map_err(|_| Error::BadCertificate)?
-            .to_vec();
-        // Parsed with the insecure RSA floor (256 bits): an anchor key is
-        // only ever used behind `SignaturePolicy::permits`, whose own
-        // `min_rsa_bits` (2048 by default) decides whether a small root
-        // can anchor anything. A sub-1024-bit root therefore loads but
-        // verifies nothing until the policy is lowered explicitly.
-        super::verify::check_critical_extensions_recognized(&cert, false)?;
-        let spki_der = cert.spki_der().map_err(|_| Error::BadCertificate)?.to_vec();
-        let cert_sha256 = crate::hash::sha256(cert.to_der());
-        let name_constraints = cert.name_constraints().map_err(|_| Error::BadCertificate)?;
+        self.add_der_checked(der).map_err(|_| Error::BadCertificate)
+    }
+
+    pub(crate) fn add_der_checked(&mut self, der: Vec<u8>) -> Result<(), crate::x509::Error> {
+        let (cert, key) = Certificate::decode_checked(der)?;
+        let subject_der = cert.subject_der()?.to_vec();
+        // An anchor may carry a smaller key than the default policy permits.
+        // Verification applies the active signature policy before using it.
+        crate::x509::CertProfile::TrustAnchor.check_critical_extensions(&cert)?;
+        let spki_der = cert.spki_der()?.to_vec();
+        let cert_sha256 = cert.sha256_thumbprint();
+        let name_constraints = cert.name_constraints()?;
         // RFC 5937 anchor constraints: keep the anchor's own
         // `pathLenConstraint` and `extKeyUsage`, when it declares them, so the
         // validator can honour them (see [`TrustAnchor`]). Both are optional
         // fields; an anchor that carries neither is unconstrained exactly as
         // before. A malformed extension is fail-closed like nameConstraints.
-        let basic_constraints = cert
-            .basic_constraints()
-            .map_err(|_| Error::BadCertificate)?;
+        let basic_constraints = cert.basic_constraints()?;
         let path_len_constraint =
             basic_constraints.and_then(|(is_ca, plc)| if is_ca { plc } else { None });
         // Whether the anchor may issue certificates at all (see
         // [`TrustAnchor::is_ca`] / [`TrustAnchor::key_usage`]): a pinned
         // end-entity certificate anchors itself and nothing else.
-        let key_usage = cert.key_usage().map_err(|_| Error::BadCertificate)?;
-        // v1/v2 roots predate extensions. Treat v3 certificates without
-        // basicConstraints as exact pins, even if keyCertSign is present.
-        let is_ca = match basic_constraints {
-            Some((is_ca, _)) => Some(is_ca),
-            None if cert.version().map_err(|_| Error::BadCertificate)? < 3 => None,
-            None => Some(false),
-        };
-        let extended_key_usages = cert
-            .extended_key_usages()
-            .map_err(|_| Error::BadCertificate)?;
-        let may_issue = is_ca != Some(false)
-            && key_usage.is_none_or(|ku| (ku & super::verify::KU_KEY_CERT_SIGN) != 0);
+        let key_usage = cert.key_usage()?;
+        let is_ca = anchor_ca(&cert, basic_constraints)?;
+        let extended_key_usages = cert.extended_key_usages()?;
+        let may_issue = anchor_may_issue(is_ca, key_usage);
         let pinned = (!may_issue).then(|| cert.to_der().to_vec());
         Arc::make_mut(&mut self.anchors).push(TrustAnchor {
             subject_der,
@@ -239,7 +226,7 @@ impl RootCertStore {
         }
         let spki = cert.spki_der().map_err(|_| Error::BadCertificate)?;
         self.check_distrust_spki(spki)?;
-        let fp = crate::hash::sha256(cert.to_der());
+        let fp = cert.sha256_thumbprint();
         if self.distrusted.cert_sha256.contains(&fp) {
             return Err(Error::BadCertificate);
         }
@@ -304,4 +291,22 @@ impl RootCertStore {
             .iter()
             .map(|a| (a.subject_der.as_slice(), a.spki_der.as_slice()))
     }
+}
+
+// v1/v2 roots predate extensions. Treat v3 certificates without
+// basicConstraints as exact pins, even if keyCertSign is present.
+pub(crate) fn anchor_ca(
+    cert: &Certificate,
+    basic_constraints: Option<(bool, Option<u32>)>,
+) -> Result<Option<bool>, crate::x509::Error> {
+    Ok(match basic_constraints {
+        Some((is_ca, _)) => Some(is_ca),
+        None if cert.version()? < 3 => None,
+        None => Some(false),
+    })
+}
+
+pub(crate) fn anchor_may_issue(is_ca: Option<bool>, key_usage: Option<u16>) -> bool {
+    is_ca != Some(false)
+        && key_usage.is_none_or(|usage| usage & crate::x509::KeyUsageBits::KEY_CERT_SIGN.0 != 0)
 }

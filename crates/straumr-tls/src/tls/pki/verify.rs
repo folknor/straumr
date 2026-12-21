@@ -28,19 +28,8 @@ use super::crls::CrlStore;
 use super::store::{RootCertStore, TrustAnchor};
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::Error;
-use crate::x509::{AnyPublicKey, Certificate, Time, Validity, oid};
+use crate::x509::{AnyPublicKey, Certificate, KeyUsageBits, Time, Validity, oid};
 use alloc::vec::Vec;
-
-/// `keyUsage` bit-0 `digitalSignature` (RFC 5280 §4.2.1.3).
-const KU_DIGITAL_SIGNATURE: u16 = 0x80; // bit 0 in BIT STRING wire order = MSB of byte 0
-/// `keyUsage` bit-5 `keyCertSign`.
-pub(super) const KU_KEY_CERT_SIGN: u16 = 0x04;
-/// `keyUsage` bit-6 `cRLSign` (RFC 5280 §4.2.1.3 / §6.3.3).
-const KU_CRL_SIGN: u16 = 0x02;
-
-/// Maximum number of certificates on a selected path below the anchor.
-/// Search bounds the larger, unordered peer pool separately.
-pub(super) const MAX_CHAIN_LEN: usize = 10;
 
 /// The identity of the certificate that issued the end-entity certificate of
 /// a validated chain - what an OCSP `CertID` (RFC 6960 §4.1.1) and a
@@ -215,7 +204,6 @@ pub(crate) fn leaf_issuer(
 /// Equivalent to [`verify_chain_for_purpose`] with [`ChainPurpose::Server`]
 /// (the most common case). Use the explicit form for client-cert
 /// verification in mTLS.
-#[allow(dead_code)] // useful for tests / future internal callers
 pub(crate) fn verify_chain(
     store: &RootCertStore,
     chain: &[Vec<u8>],
@@ -250,7 +238,6 @@ pub(crate) fn verify_chain_with_crls(
 /// response) keyed on the issuer.
 ///
 /// Isolated path tests may pass `None` to skip time checks.
-#[allow(dead_code)] // useful for tests / future internal callers
 pub(crate) fn verify_chain_with_crls_verified(
     store: &RootCertStore,
     crls: &CrlStore,
@@ -288,8 +275,7 @@ pub(crate) enum ChainPurpose {
 /// leaf).
 ///
 /// Isolated path tests may pass `None` to skip time checks.
-#[allow(dead_code)] // useful for tests / future internal callers
-pub(crate) fn verify_chain_for_purpose(
+fn verify_chain_for_purpose(
     store: &RootCertStore,
     chain: &[Vec<u8>],
     now: Option<&Time>,
@@ -307,8 +293,9 @@ pub(crate) fn verify_chain_for_purpose(
 /// The default inputs still enforce constraints imposed by the chain.
 ///
 /// Isolated path tests may pass `None` to skip time checks.
-#[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn verify_chain_with_policy(
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_chain_with_policy(
     store: &RootCertStore,
     crls: &CrlStore,
     chain: &[Vec<u8>],
@@ -370,7 +357,7 @@ pub(crate) fn verify_client_chain(
     verify_chain_with_crls_for_purpose(roots, crls, chain, Some(&now), policy, ChainPurpose::Client)
 }
 
-/// The system clock as a [`Time`]; `None` on `no_std`, which has none.
+/// Read UTC from the system clock, if available.
 fn system_now() -> Option<Time> {
     crate::tls::Clock::unix_seconds(&crate::tls::SystemClock).map(Time::from_unix)
 }
@@ -437,7 +424,7 @@ pub(super) fn check_revocation(
     if candidates.peek().is_none() {
         return Ok(());
     }
-    if issuer_key_usage.is_some_and(|mask| mask & KU_CRL_SIGN == 0) {
+    if issuer_key_usage.is_some_and(|mask| mask & KeyUsageBits::CRL_SIGN.0 == 0) {
         return Err(Error::BadCertificate);
     }
     let issuer_spki = issuer_key.to_spki_der();
@@ -451,12 +438,8 @@ pub(super) fn check_revocation(
             report!(Event::TlsCrlSkipped(CrlRejection::InvalidAlgorithm));
             continue;
         };
-        let Some(crl_algo) = issuer_key.signature_algorithm(&crl_sig_alg) else {
-            report!(Event::TlsCrlSkipped(CrlRejection::UnsupportedAlgorithm));
-            continue;
-        };
-        if !policy.permits_certificate(crl_algo, &issuer_spki) {
-            report!(Event::TlsCrlSkipped(CrlRejection::DisallowedAlgorithm));
+        if let Err(reason) = check_signature_policy(issuer_key, &crl_sig_alg, policy) {
+            report!(Event::TlsCrlSkipped(reason));
             continue;
         }
         if !matches!(crl.crl_number(), Ok(Some(_))) {
@@ -504,21 +487,27 @@ pub(super) fn verify_cert_against_issuer(
     issuer_key: &AnyPublicKey,
     policy: &SignaturePolicy,
 ) -> Result<(), Error> {
-    if check_key(issuer_key, policy).is_err() {
-        return Err(Error::BadCertificate);
-    }
     let sig_alg = cert
         .signature_algorithm()
         .map_err(|_| Error::BadCertificate)?;
-    let algo = issuer_key
-        .signature_algorithm(&sig_alg)
-        .ok_or(Error::BadCertificate)?;
-    let issuer_spki = issuer_key.to_spki_der();
-    if !policy.permits_certificate(algo, &issuer_spki) {
-        return Err(Error::BadCertificate);
-    }
+    check_signature_policy(issuer_key, &sig_alg, policy).map_err(|_| Error::BadCertificate)?;
     cert.verify_signature_with(issuer_key)
         .map_err(|_| Error::BadCertificate)
+}
+
+pub(crate) fn check_signature_policy(
+    key: &AnyPublicKey,
+    algorithm: &crate::x509::SignatureAlgorithmIdentifier,
+    policy: &SignaturePolicy,
+) -> Result<(), straumr_diagnostics::CrlRejection> {
+    use straumr_diagnostics::CrlRejection;
+    let algo = key
+        .signature_algorithm(algorithm)
+        .ok_or(CrlRejection::UnsupportedAlgorithm)?;
+    if check_key(key, policy).is_err() || !policy.permits_certificate(algo, &key.to_spki_der()) {
+        return Err(CrlRejection::DisallowedAlgorithm);
+    }
+    Ok(())
 }
 
 /// `anyExtendedKeyUsage` (2.5.29.37.0) - an EKU value that asserts the
@@ -576,7 +565,7 @@ pub(super) fn enforce_constraints(
         // If a `keyUsage` extension is present, `keyCertSign` (bit 5) MUST
         // be set for this CA to sign certificates (RFC 5280 §4.2.1.3).
         if let Some(mask) = cert.key_usage().map_err(|_| Error::BadCertificate)?
-            && (mask & KU_KEY_CERT_SIGN) == 0
+            && (mask & KeyUsageBits::KEY_CERT_SIGN.0) == 0
         {
             return Err(Error::BadCertificate);
         }
@@ -611,7 +600,7 @@ pub(super) fn enforce_constraints(
     // present) must include the required purpose.
     let leaf = &certs[0];
     if let Some(mask) = leaf.key_usage().map_err(|_| Error::BadCertificate)?
-        && (mask & KU_DIGITAL_SIGNATURE) == 0
+        && (mask & KeyUsageBits::DIGITAL_SIGNATURE.0) == 0
     {
         return Err(Error::BadCertificate);
     }
@@ -639,7 +628,7 @@ pub(super) fn enforce_anchor_constraints(
     anchor: &TrustAnchor,
     purpose: ChainPurpose,
 ) -> Result<(), Error> {
-    if (anchor.is_ca == Some(false) || anchor.key_usage.is_some_and(|m| m & KU_KEY_CERT_SIGN == 0))
+    if !super::store::anchor_may_issue(anchor.is_ca, anchor.key_usage)
         && (path.len() != 1 || anchor.pinned.as_deref() != Some(path[0].to_der()))
     {
         return Err(Error::BadCertificate);
@@ -1275,55 +1264,6 @@ fn dn_in_subtree(name: &[u8], base: &[u8], fail_closed: bool) -> bool {
     }
 }
 
-/// RFC 5280 §4.2: reject the certificate if it carries any critical extension
-/// whose OID we don't recognize. The handler set (basicConstraints, keyUsage,
-/// extKeyUsage, subjectAltName, nameConstraints) is intentionally narrow -
-/// every critical extension outside this set is treated as "we cannot enforce
-/// this constraint", which must result in rejection.
-///
-/// `nameConstraints` is recognized whenever it parses: every subtree form is
-/// evaluated by [`enforce_name_constraints`] irrespective of criticality, and
-/// a form the crate cannot evaluate is failed closed there exactly when the
-/// subordinate certificate presents a name of that form. A critical
-/// `nameConstraints` that does not parse is rejected here (the leaf's is
-/// otherwise never parsed).
-pub(super) fn check_critical_extensions_recognized(
-    cert: &Certificate,
-    policy_processing: bool,
-) -> Result<(), Error> {
-    let critical = cert
-        .critical_extension_oids()
-        .map_err(|_| Error::BadCertificate)?;
-    for o in critical {
-        let bytes = o.as_slice();
-        if bytes == oid::BASIC_CONSTRAINTS
-            || bytes == oid::KEY_USAGE
-            || bytes == oid::EXT_KEY_USAGE
-            || bytes == oid::SUBJECT_ALT_NAME
-        {
-            continue;
-        }
-        // The default path validator processes these. Trust anchors
-        // are outside the policy tree and reject critical policy extensions.
-        if policy_processing
-            && (bytes == oid::CERTIFICATE_POLICIES
-                || bytes == oid::POLICY_MAPPINGS
-                || bytes == oid::POLICY_CONSTRAINTS
-                || bytes == oid::INHIBIT_ANY_POLICY)
-        {
-            continue;
-        }
-        if bytes == oid::NAME_CONSTRAINTS {
-            cert.name_constraints()
-                .map_err(|_| Error::BadCertificate)?
-                .ok_or(Error::BadCertificate)?;
-            continue;
-        }
-        return Err(Error::BadCertificate);
-    }
-    Ok(())
-}
-
 /// Normalize once, before SNI, session lookup and certificate matching.
 pub(crate) fn reference_name(host: &str) -> Result<alloc::string::String, Error> {
     use idna::uts46::{AsciiDenyList, DnsLength, Hyphens, Uts46};
@@ -1382,25 +1322,46 @@ pub(crate) fn is_ip_literal(host: &str) -> bool {
     host.parse::<core::net::IpAddr>().is_ok() || (!host.contains(':') && looks_like_ip(host))
 }
 
-pub(crate) fn platform_leaf(der: &[u8], name: &str) -> Result<(), Error> {
-    let cert = Certificate::parse_der(der).map_err(|_| Error::BadCertificate)?;
-    if cert
+pub(super) fn check_leaf_profile(
+    cert: &Certificate,
+    purpose: ChainPurpose,
+    allow_exact_ca_anchor: bool,
+) -> Result<(), Error> {
+    let bad = |_| Error::BadCertificate;
+    let ca = cert
         .basic_constraints()
-        .map_err(|_| Error::BadCertificate)?
-        .is_some_and(|(ca, _)| ca)
+        .map_err(bad)?
+        .is_some_and(|(ca, _)| ca);
+    if (ca && !allow_exact_ca_anchor)
         || cert
             .name_constraints()
             .map_err(|_| Error::BadCertificate)?
             .is_some()
         || cert
-            .key_usage()
+            .policy_mappings()
             .map_err(|_| Error::BadCertificate)?
-            .is_some_and(|m| m & KU_KEY_CERT_SIGN != 0)
+            .is_some()
+        || cert
+            .inhibit_any_policy()
+            .map_err(|_| Error::BadCertificate)?
+            .is_some()
+        || (!ca
+            && cert
+                .key_usage()
+                .map_err(bad)?
+                .is_some_and(|m| m & KeyUsageBits::KEY_CERT_SIGN.0 != 0))
     {
         return Err(Error::BadCertificate);
     }
-    check_critical_extensions_recognized(&cert, true)?;
-    enforce_constraints(core::slice::from_ref(&cert), ChainPurpose::Server)?;
+    enforce_constraints(core::slice::from_ref(cert), purpose)
+}
+
+pub(crate) fn platform_leaf(der: &[u8], name: &str) -> Result<(), Error> {
+    let cert = Certificate::parse_der(der).map_err(|_| Error::BadCertificate)?;
+    crate::x509::CertProfile::TlsPath
+        .check_critical_extensions(&cert)
+        .map_err(|_| Error::BadCertificate)?;
+    check_leaf_profile(&cert, ChainPurpose::Server, false)?;
     verify_hostname(&cert, name)
 }
 
@@ -1444,6 +1405,7 @@ impl crate::tls::Config {
 
 impl RootCertStore {
     /// Check a leaf-first TLS server chain and its service identity at a supplied UTC time.
+    /// Uses [`SignaturePolicy::modern`] and an empty CRL store.
     pub fn verify_server(&self, chain: &[Vec<u8>], name: &str, time: &Time) -> Result<(), Error> {
         verify_chain(self, chain, Some(time), &SignaturePolicy::modern())?;
         verify_hostname(
@@ -1616,6 +1578,55 @@ mod tests {
             &policy,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn platform_and_builtin_leaf_profiles_agree() {
+        use crate::x509::{CertSigner, GeneralName, extension::*};
+
+        let key = rsa_test_key_a();
+        let boxed = key.to_boxed();
+        let signer = CertSigner::Rsa(&boxed);
+        let issuer = DistinguishedName::common_name("profile issuer");
+        let subject = DistinguishedName::common_name("leaf.example");
+        let root = Certificate::self_signed(&key, &issuer, &validity(), 1, true).unwrap();
+        let mut roots = RootCertStore::new();
+        roots.add_der(root.to_der().to_vec()).unwrap();
+
+        for (extension, accepted) in [
+            (basic_constraints(false, None), true),
+            (basic_constraints(true, None), false),
+            (
+                key_usage(KeyUsageBits::DIGITAL_SIGNATURE | KeyUsageBits::KEY_CERT_SIGN),
+                false,
+            ),
+            (
+                name_constraints(&[GeneralName::Dns(".example".into())], &[]),
+                false,
+            ),
+            (policy_mappings(&[(&[1, 2, 3], &[1, 2, 4])]), false),
+            (inhibit_any_policy(1), false),
+        ] {
+            let leaf = Certificate::issue_with_extensions(
+                &signer,
+                &issuer,
+                &subject,
+                &AnyPublicKey::Rsa(boxed.public_key()),
+                &validity(),
+                2,
+                &[
+                    subject_alt_name(&[GeneralName::Dns("leaf.example".into())]),
+                    extension,
+                ],
+            )
+            .unwrap();
+            let der = leaf.to_der();
+            assert_eq!(platform_leaf(der, "leaf.example").is_ok(), accepted);
+            assert_eq!(
+                verify_chain(&roots, &[der.to_vec()], None, &policy()).is_ok(),
+                accepted
+            );
+        }
     }
 
     #[test]

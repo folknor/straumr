@@ -12,15 +12,22 @@ Pipe the current list in and redirect stdout to the chosen output file:
         repos/publicsuffix/list/contents/public_suffix_list.dat | \
         python3 -I crates/straumr-tls/src/tls/pki/public_suffix_list.py
 
-Nothing is fetched when the crate builds or runs.
+Use `--check public_suffix_list.dat` with the recorded input to verify
+the checked-in table. Nothing is fetched when the crate builds or runs.
 """
 
+import argparse
 import hashlib
 import pathlib
 import sys
 
 BEGIN = "// ===BEGIN ICANN DOMAINS==="
 END = "// ===END ICANN DOMAINS==="
+# Pin the provenance to the bytes, including when the input is piped in.
+KNOWN_REVISIONS = {
+    "4354ae7182c0999108c563b45831db34692a7deb5c1721cff458be0be115eb0e":
+        "12c041cdee5e0c1f58bbb79e9b5bb8866d556023",
+}
 
 
 def ascii_name(rule):
@@ -35,9 +42,11 @@ def ascii_name(rule):
 
 
 def main():
-    if len(sys.argv) > 2:
-        sys.exit(f"usage: {sys.argv[0]} [public_suffix_list.dat]")
-    raw = pathlib.Path(sys.argv[1]).read_bytes() if len(sys.argv) == 2 else sys.stdin.buffer.read()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input", type=pathlib.Path, nargs="?")
+    parser.add_argument("--check", action="store_true", help="compare to the checked-in table")
+    args = parser.parse_args()
+    raw = args.input.read_bytes() if args.input else sys.stdin.buffer.read()
     text = raw.decode("utf-8")
     lines = text.splitlines()
     notice = []
@@ -79,13 +88,22 @@ def main():
     out.append("//\n")
     out.extend(f"{line}\n" for line in notice)
     out.append("//\n")
-    out.append(f"// Input SHA-256: {hashlib.sha256(raw).hexdigest()}\n\n")
+    digest = hashlib.sha256(raw).hexdigest()
+    if revision := KNOWN_REVISIONS.get(digest):
+        out.append(f"// publicsuffix/list revision: {revision}\n")
+    out.append(f"// Input SHA-256: {digest}\n\n")
     out.append(table("EXACT", "Rules that name a public suffix outright.", exact))
     out.append("\n")
     out.append(table("WILDCARD", "`*.P` rules, as `P`: every child of `P` is a public suffix.", wildcard))
     out.append("\n")
     out.append(table("EXCEPTION", "`!N` rules, as `N`: not a public suffix despite a wildcard.", exception))
-    sys.stdout.write("".join(out))
+    generated = "".join(out)
+    if args.check:
+        table_path = pathlib.Path(__file__).with_suffix(".rs")
+        if table_path.read_bytes() != generated.encode("utf-8"):
+            sys.exit(f"{table_path.name} differs from the generated table")
+    else:
+        sys.stdout.write(generated)
 
 
 if __name__ == "__main__":

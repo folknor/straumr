@@ -435,10 +435,8 @@ impl OcspResponse {
     ) -> Result<(), Error> {
         let p = self.basic_parts()?;
         let alg = SignatureAlgorithmIdentifier::from_der(p.sig_algid)?;
-        let algo = key.signature_algorithm(&alg).ok_or(Error::Verification)?;
-        if !policy.permits_certificate(algo, &key.to_spki_der()) {
-            return Err(Error::Verification);
-        }
+        crate::tls::pki::check_signature_policy(key, &alg, policy)
+            .map_err(|_| Error::Verification)?;
         key.verify(&alg, p.tbs, p.signature)
     }
 
@@ -689,13 +687,9 @@ impl OcspResponse {
             if let Some((true, _)) = responder.basic_constraints()? {
                 return Err(Error::Verification);
             }
-            // ...and that it carries no critical extension we don't
-            // recognize. RFC 5280 §4.2 requires rejecting a certificate with
-            // an unhandled critical extension; the chain validator enforces
-            // this (`tls::pki::verify::check_critical_extensions_recognized`)
-            // but the responder cert never passes through that path, so
-            // mirror the same allowlist here before trusting its key.
-            check_responder_critical_extensions(&responder)?;
+            // Responders are end entities. Their role has no processing
+            // for name constraints or certificate policy extensions.
+            super::CertProfile::OcspResponder.check_critical_extensions(&responder)?;
             // ...and (when a clock is supplied) still inside its own
             // notBefore/notAfter window. Without this, the private key of an
             // expired-but-once-valid OCSPSigning cert could forge a "good"
@@ -1066,43 +1060,9 @@ fn verify_cert_signature_with_policy(
     policy: &SignaturePolicy,
 ) -> Result<(), Error> {
     let sig_alg = cert.signature_algorithm()?;
-    let algo = issuer_key
-        .signature_algorithm(&sig_alg)
-        .ok_or(Error::Verification)?;
-    if !policy.permits_certificate(algo, &issuer_key.to_spki_der()) {
-        return Err(Error::Verification);
-    }
+    crate::tls::pki::check_signature_policy(issuer_key, &sig_alg, policy)
+        .map_err(|_| Error::Verification)?;
     cert.verify_signature_with(issuer_key)
-}
-
-/// RFC 5280 §4.2: reject the delegated responder certificate if it carries
-/// any critical extension whose OID we don't recognize. This replicates
-/// `tls::pki::verify::check_critical_extensions_recognized` (which is private
-/// to the TLS layer and returns its error type) for the OCSP path: the
-/// recognized set is basicConstraints, keyUsage, extKeyUsage, and
-/// subjectAltName - the extensions the surrounding `check_for_cert_with_options`
-/// logic actually evaluates - plus `id-pkix-ocsp-nocheck` (RFC 6960
-/// §4.2.2.2.1), whose semantics ("don't revocation-check the responder") the
-/// TLS layer honours when it checks the responder against its CRLs.
-/// A critical `nameConstraints` is rejected outright: constraints restrict
-/// certificates *issued by* the holder, the responder is required to be an
-/// end-entity (CA:TRUE is rejected above), and nothing in this path evaluates
-/// subtrees - accepting it would let a constraint we can't honor appear
-/// honored. Every other critical extension fails closed.
-fn check_responder_critical_extensions(cert: &Certificate) -> Result<(), Error> {
-    for o in cert.critical_extension_oids()? {
-        let bytes = o.as_slice();
-        if bytes == oid::BASIC_CONSTRAINTS
-            || bytes == oid::KEY_USAGE
-            || bytes == oid::EXT_KEY_USAGE
-            || bytes == oid::SUBJECT_ALT_NAME
-            || bytes == oid::ID_PKIX_OCSP_NOCHECK
-        {
-            continue;
-        }
-        return Err(Error::Verification);
-    }
-    Ok(())
 }
 
 /// Encodes a bare `AlgorithmIdentifier` for an OCSP `CertID.hashAlgorithm`

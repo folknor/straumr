@@ -15,6 +15,7 @@ mod error;
 mod groups;
 mod handover;
 pub(crate) mod keylog;
+pub(crate) mod limits;
 pub(crate) mod opts;
 pub(crate) mod peek;
 pub(crate) mod pki;
@@ -33,8 +34,7 @@ pub use config::{
 };
 #[cfg(test)]
 pub(crate) use conn::ClientCertConfig;
-#[cfg(test)]
-pub(crate) use conn::ReplayWindow;
+pub use conn::ReplayWindow;
 pub use connection::{Connection, HandshakeStatus, ResumptionSession, SignatureRequest, Step};
 pub use crypto::HashAlg;
 pub use error::{Alert, AlertDescription, Error};

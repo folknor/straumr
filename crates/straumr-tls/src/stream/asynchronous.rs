@@ -69,18 +69,11 @@ fn read_some<S, W: Wire<S>>(
     }
 }
 
-/// Give the executor one turn.
-async fn yield_now() {
-    let mut yielded = false;
-    poll_fn(|cx| {
-        if yielded {
-            return Poll::Ready(());
-        }
-        yielded = true;
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    })
-    .await;
+/// Wait out a signer pause without a runtime timer: a short-lived thread
+/// sleeps and wakes the task, so the executor runs other work meanwhile.
+async fn pause(signer: &mut SignerWait) -> io::Result<()> {
+    let pause = signer.pause();
+    off_thread(move || std::thread::sleep(pause)).await
 }
 
 /// Run `f` on a new thread and wait for it without blocking the executor.
@@ -130,43 +123,54 @@ impl<S> TlsStream<S> {
         if stream.conn.verifier_blocks() {
             return stream.handshake_off_thread::<W>().await;
         }
-        poll_fn(|cx| {
-            for _ in 0..32 {
-                let step = stream.conn.drive().map_err(invalid)?;
-                match step {
-                    Step::WantSigner(Some(_)) => return Poll::Ready(Err(external_signer())),
-                    Step::WantSigner(None) => break,
-                    _ => (),
-                }
-                // On a small duplex transport both writes can be pending.
-                // CCS and post-handshake tickets can cross other flights.
-                match stream.drain_wire::<W>(cx) {
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(())) if matches!(step, Step::Complete) => {
-                        return Poll::Ready(Ok(()));
-                    }
-                    Poll::Ready(Ok(())) if matches!(step, Step::WantWrite) => continue,
-                    Poll::Pending if stream.conn.received_close_notify() => {
-                        return Poll::Pending;
-                    }
-                    _ => (),
-                }
-                ready!(stream.receive_async::<W>(cx))?;
-            }
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        })
-        .await?;
+        let mut signer = SignerWait::default();
+        // Ready(true) once the handshake is complete, Ready(false) while a
+        // signer without a readiness handle is still working.
+        while !poll_fn(|cx| stream.poll_handshake::<W>(cx)).await? {
+            pause(&mut signer).await?;
+        }
         Ok(stream)
     }
 
+    fn poll_handshake<W: Wire<S>>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        for _ in 0..crate::tls::limits::ASYNC_POLL_BUDGET {
+            let step = self.conn.drive().map_err(invalid)?;
+            match step {
+                Step::WantSigner(Some(_)) => return Poll::Ready(Err(external_signer())),
+                Step::WantSigner(None) => return Poll::Ready(Ok(false)),
+                _ => (),
+            }
+            // On a small duplex transport both writes can be pending.
+            // CCS and post-handshake tickets can cross other flights.
+            match self.drain_wire::<W>(cx) {
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) if matches!(step, Step::Complete) => {
+                    return Poll::Ready(Ok(true));
+                }
+                Poll::Ready(Ok(())) if matches!(step, Step::WantWrite) => continue,
+                // The peer has closed, so reading cannot help; only the
+                // pending write can still make progress. Returning Pending
+                // is sound because `drain_wire` returned Pending from the
+                // transport's write or flush, which registered the waker.
+                Poll::Pending if self.conn.received_close_notify() => {
+                    return Poll::Pending;
+                }
+                _ => (),
+            }
+            ready!(self.receive_async::<W>(cx))?;
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+
     async fn handshake_off_thread<W: Wire<S>>(mut self) -> io::Result<Self> {
+        let mut signer = SignerWait::default();
         loop {
             let step = self.conn.drive().map_err(invalid)?;
             match step {
                 Step::WantSigner(Some(_)) => return Err(external_signer()),
                 Step::WantSigner(None) => {
-                    yield_now().await;
+                    pause(&mut signer).await?;
                     continue;
                 }
                 _ => (),
@@ -177,13 +181,14 @@ impl<S> TlsStream<S> {
                 Step::WantRead => {}
                 _ => continue,
             }
+            let mut storage = alloc::vec![0; MAX_PLAINTEXT_FRAGMENT];
             let input = poll_fn(|cx| {
-                let mut storage = alloc::vec![0; 16384];
                 let n = ready!(read_some::<S, W>(&mut self.io, cx, &mut storage))?;
-                storage.truncate(n);
-                Poll::Ready(io::Result::Ok(storage))
+                Poll::Ready(io::Result::Ok(n))
             })
             .await?;
+            storage.truncate(input);
+            let input = storage;
             if input.is_empty() {
                 self.feed(&input)?;
                 continue;
@@ -259,7 +264,7 @@ impl<S> TlsStream<S> {
     }
 
     fn receive_async<W: Wire<S>>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let mut storage = [0; 16384];
+        let mut storage = [0; MAX_PLAINTEXT_FRAGMENT];
         let n = ready!(read_some::<S, W>(&mut self.io, cx, &mut storage))?;
         let result = self.feed(&storage[..n]);
         if result.is_err() {
@@ -275,7 +280,13 @@ impl<S> TlsStream<S> {
         cx: &mut Context<'_>,
         put: impl FnOnce(&[u8]) -> usize,
     ) -> Poll<io::Result<()>> {
-        for _ in 0..32 {
+        for _ in 0..crate::tls::limits::ASYNC_POLL_BUDGET {
+            if self.eof {
+                // Our answering close_notify, if any, is a courtesy to a peer
+                // that may have gone already; the stream ended either way.
+                drop(ready!(self.drain_wire::<W>(cx)));
+                return Poll::Ready(Ok(()));
+            }
             // Make progress in both directions even when both peers have
             // filled the underlying transport's write buffers.
             if !self.closed
@@ -287,15 +298,8 @@ impl<S> TlsStream<S> {
                 self.offset += put(&self.plain[self.offset..]);
                 return Poll::Ready(Ok(()));
             }
-            if self.conn.received_close_notify() {
-                if self.conn.negotiated_version() == Some(crate::tls::ProtocolVersion::TLSv1_2)
-                    && !self.closed
-                {
-                    self.conn.close().map_err(invalid)?;
-                    ready!(self.drain_wire::<W>(cx))?;
-                    self.closed = true;
-                }
-                return Poll::Ready(Ok(()));
+            if self.reached_end()? {
+                continue;
             }
             ready!(self.receive_async::<W>(cx))?;
         }
@@ -312,7 +316,7 @@ impl<S> TlsStream<S> {
         self.writable()?;
         // At most one record is queued, so a slow peer holds the writer back.
         ready!(self.drain_wire::<W>(cx))?;
-        let n = buf.len().min(16384);
+        let n = buf.len().min(MAX_PLAINTEXT_FRAGMENT);
         if n != 0 {
             self.conn.send(&buf[..n]).map_err(invalid)?;
             // Once accepted, never return Pending for these bytes.

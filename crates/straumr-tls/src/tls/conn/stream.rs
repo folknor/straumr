@@ -1,5 +1,3 @@
-#![allow(dead_code, unreachable_pub)]
-
 //! A blocking [`std::io`] adapter over the sans-I/O connection core.
 //!
 //! [`Stream`] wraps a TLS [`Connection`] together with any
@@ -128,7 +126,7 @@ impl<'a, C: ConnectionIo, T: Read + Write> Stream<'a, C, T> {
     /// of transport bytes consumed (0 on EOF).
     fn read_and_process(&mut self) -> io::Result<usize> {
         // A full 16 KiB record plus its framing per transport read.
-        let mut buf = [0u8; 16 * 1024 + 512];
+        let mut buf = [0u8; crate::tls::codec::MAX_FRAGMENT_BLOCK + 5];
         let n = self.sock.read(&mut buf)?;
         if n == 0 {
             return Ok(0);

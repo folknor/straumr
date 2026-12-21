@@ -76,12 +76,6 @@ impl AlertDescription {
     /// [`from_u8`](Self::from_u8) round-trip it correctly either way.
     pub const INAPPROPRIATE_FALLBACK: AlertDescription = AlertDescription::Unknown(86);
 
-    /// `too_many_cids_requested` (52) - RFC 9147 §9: a DTLS 1.3 peer asked
-    /// for more connection IDs than this endpoint will issue. Spelled as an
-    /// associated constant for the same reason as
-    /// [`INAPPROPRIATE_FALLBACK`](Self::INAPPROPRIATE_FALLBACK).
-    pub const TOO_MANY_CIDS_REQUESTED: AlertDescription = AlertDescription::Unknown(52);
-
     /// `certificate_revoked` (44) - RFC 8446 §6.2: the peer's certificate
     /// was revoked by its signer. Spelled as an associated constant for the
     /// same reason as [`INAPPROPRIATE_FALLBACK`](Self::INAPPROPRIATE_FALLBACK).
@@ -282,12 +276,6 @@ pub enum Error {
     MissingEntropySource,
     /// The configured entropy source could not fulfill a request.
     Entropy(crate::rng::RngError),
-    /// A DTLS 1.3 peer sent more `RequestConnectionId` messages than this
-    /// engine will answer (RFC 9147 §9: "endpoints MAY handle an excessive
-    /// number of RequestConnectionId messages by terminating the connection
-    /// using a `too_many_cids_requested` alert"). Maps to
-    /// `too_many_cids_requested` (52).
-    TooManyConnectionIdsRequested,
     /// The signing key handed to
     /// [`ConfigBuilder::try_identity`](crate::tls::ConfigBuilder::try_identity)
     /// (or the public key a [`HandshakeSigner`](crate::tls::HandshakeSigner)
@@ -301,7 +289,7 @@ pub enum Error {
     /// sign a handshake signature under for the negotiated protocol version:
     /// an ECDSA key on secp256k1 or SM2 (no code point exists at all -
     /// refused by [`ConfigBuilder::try_identity`](crate::tls::ConfigBuilder::try_identity)),
-    /// or a Brainpool key in a TLS 1.2 / DTLS 1.2 handshake (RFC 8734's code
+    /// or a Brainpool key in a TLS 1.2 handshake (RFC 8734's code
     /// points are TLS 1.3 only). Signing under a NIST code point instead
     /// would produce a `CertificateVerify` / `ServerKeyExchange` every
     /// conformant peer rejects.
@@ -366,9 +354,6 @@ impl core::fmt::Display for Error {
             Error::Entropy(error) => error.fmt(f),
             Error::MissingEntropySource => {
                 f.write_str("Config has no entropy source (set ConfigBuilder::rng)")
-            }
-            Error::TooManyConnectionIdsRequested => {
-                f.write_str("peer requested too many DTLS connection IDs")
             }
             Error::IdentityKeyMismatch => {
                 f.write_str("signing key does not match the leaf certificate's public key")

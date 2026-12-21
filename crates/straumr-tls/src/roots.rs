@@ -50,8 +50,8 @@ impl RootCertStore {
     }
     /// Load the installed roots, see [`add_native_roots_reporting`]
     /// (Self::add_native_roots_reporting), and return how many were added.
-    /// `NotFound` if there is no source at all, `InvalidData` if the sources
-    /// held no usable root.
+    /// `NotFound` if an explicitly configured source cannot be read or no
+    /// source exists, and `InvalidData` if the sources held no usable root.
     #[cfg(any(feature = "native-roots", feature = "system-trust"))]
     pub fn add_native_roots(&mut self) -> std::io::Result<usize> {
         self.add_native_roots_reporting().into_result()
@@ -69,7 +69,8 @@ impl RootCertStore {
     ///
     /// A certificate found twice is added once. A file that cannot be read
     /// and a certificate that does not parse or is refused as an anchor are
-    /// skipped and listed in the report; they do not stop the load.
+    /// skipped and listed in the report. An unreadable bundle named by
+    /// `SSL_CERT_FILE` or directory named by `SSL_CERT_DIR` aborts the load.
     ///
     /// On macOS this reads the bundle file the system ships, not the trust
     /// settings of the keychains: roots an administrator added to or removed
@@ -77,6 +78,18 @@ impl RootCertStore {
     #[cfg(any(feature = "native-roots", feature = "system-trust"))]
     pub fn add_native_roots_reporting(&mut self) -> NativeRoots {
         native::load(self, &native::Sources::from_env())
+    }
+
+    /// Load roots with caller-supplied source overrides, without reading the
+    /// environment. An omitted override selects the platform's usual paths.
+    /// An empty directory slice disables hashed-directory loading.
+    #[cfg(any(feature = "native-roots", feature = "system-trust"))]
+    pub fn add_native_roots_from(
+        &mut self,
+        file: Option<&std::path::Path>,
+        dirs: Option<&[std::path::PathBuf]>,
+    ) -> NativeRoots {
+        native::load(self, &native::Sources::with_overrides(file, dirs))
     }
 }
 
@@ -91,6 +104,8 @@ pub struct NativeRoots {
     pub sources: alloc::vec::Vec<std::path::PathBuf>,
     /// What was left out, and why.
     pub skipped: alloc::vec::Vec<Skipped>,
+    /// An unreadable explicitly configured source, with its variable and path.
+    pub source_error: Option<alloc::string::String>,
 }
 
 /// A file or a certificate in it that [`NativeRoots`] left out.
@@ -119,6 +134,9 @@ impl core::fmt::Display for Skipped {
 impl NativeRoots {
     pub(crate) fn into_result(self) -> std::io::Result<usize> {
         use std::io::{Error, ErrorKind};
+        if let Some(reason) = self.source_error {
+            return Err(Error::new(ErrorKind::NotFound, reason));
+        }
         if self.loaded > 0 {
             return Ok(self.loaded);
         }
@@ -186,29 +204,34 @@ mod native {
         /// Read only the first that exists.
         pub first_file_only: bool,
         pub dirs: Vec<PathBuf>,
+        pub explicit_dirs: bool,
     }
 
     impl Sources {
         pub fn from_env() -> Self {
             let var = |name| std::env::var_os(name).filter(|v: &OsString| !v.is_empty());
-            let (files, first_file_only) = match var("SSL_CERT_FILE") {
-                Some(file) => (alloc::vec![PathBuf::from(file)], false),
-                None => (FILES.iter().map(PathBuf::from).collect(), true),
-            };
-            let dirs = match var("SSL_CERT_DIR") {
-                Some(dirs) => std::env::split_paths(&dirs).collect(),
-                None => DIRS.iter().map(PathBuf::from).collect(),
-            };
+            let file = var("SSL_CERT_FILE").map(PathBuf::from);
+            let dirs =
+                var("SSL_CERT_DIR").map(|dirs| std::env::split_paths(&dirs).collect::<Vec<_>>());
+            Self::with_overrides(file.as_deref(), dirs.as_deref())
+        }
+
+        pub(super) fn with_overrides(file: Option<&Path>, dirs: Option<&[PathBuf]>) -> Self {
             Self {
-                files,
-                first_file_only,
-                dirs,
+                files: file.map_or_else(
+                    || FILES.iter().map(PathBuf::from).collect(),
+                    |file| alloc::vec![file.to_path_buf()],
+                ),
+                first_file_only: file.is_none(),
+                dirs: dirs.map_or_else(|| DIRS.iter().map(PathBuf::from).collect(), <[_]>::to_vec),
+                explicit_dirs: dirs.is_some(),
             }
         }
     }
 
     pub(super) fn load(store: &mut RootCertStore, sources: &Sources) -> NativeRoots {
         let mut out = NativeRoots::default();
+        let mut staged = store.clone();
         let mut seen = HashSet::new();
         let skip = |out: &mut NativeRoots, path: &Path, e: std::io::Error| {
             out.skipped.push(Skipped {
@@ -217,22 +240,30 @@ mod native {
                 reason: e.to_string(),
             });
         };
+        let fail = |mut out: NativeRoots, var, path: &Path, e: std::io::Error| {
+            out.source_error = Some(alloc::format!("{var} {}: {e}", path.display()));
+            skip(&mut out, path, e);
+            out.loaded = 0;
+            out
+        };
         for path in &sources.files {
             match std::fs::read(path) {
                 Ok(bytes) => {
                     out.sources.push(path.clone());
-                    add_file(store, &mut seen, &mut out, path, &bytes);
+                    add_file(&mut staged, &mut seen, &mut out, path, &bytes);
                     if sources.first_file_only {
                         break;
                     }
                 }
-                Err(e) if e.kind() == ErrorKind::NotFound && sources.first_file_only => {}
+                Err(e) if !sources.first_file_only => return fail(out, "SSL_CERT_FILE", path, e),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => skip(&mut out, path, e),
             }
         }
         for dir in &sources.dirs {
             let entries = match std::fs::read_dir(dir) {
                 Ok(entries) => entries,
+                Err(e) if sources.explicit_dirs => return fail(out, "SSL_CERT_DIR", dir, e),
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(e) => {
                     skip(&mut out, dir, e);
@@ -247,15 +278,39 @@ mod native {
                 .collect();
             names.sort();
             for path in names {
-                match std::fs::read(&path) {
-                    Ok(bytes) => add_file(store, &mut seen, &mut out, &path, &bytes),
+                match read_hashed_file(&path) {
+                    Ok(bytes) => add_file(&mut staged, &mut seen, &mut out, &path, &bytes),
                     // A dangling link left behind by a removed certificate.
                     Err(e) if e.kind() == ErrorKind::NotFound => {}
                     Err(e) => skip(&mut out, &path, e),
                 }
             }
         }
+        *store = staged;
         out
+    }
+
+    /// Bound reads even if a file grows after the metadata check.
+    fn read_hashed_file(path: &Path) -> std::io::Result<Vec<u8>> {
+        use std::io::{Error, Read};
+        const MAX_HASHED_FILE_BYTES: u64 = 1024 * 1024;
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "expected a regular root file",
+            ));
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(MAX_HASHED_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_HASHED_FILE_BYTES {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "hashed root file is too large",
+            ));
+        }
+        Ok(bytes)
     }
 
     /// `c_rehash` names: eight hex digits, a dot, a decimal counter. An `r`
@@ -289,9 +344,9 @@ mod native {
             });
         };
         let mut loaded = 0;
-        let mut add = |der: Vec<u8>| -> Result<(), crate::tls::Error> {
+        let mut add = |der: Vec<u8>| -> Result<(), crate::x509::Error> {
             if seen.insert(crate::hash::sha256(&der)) {
-                store.add_der(der)?;
+                store.add_der_checked(der)?;
                 loaded += 1;
             }
             Ok(())
@@ -399,6 +454,7 @@ mod native {
             let sources = Sources {
                 files: alloc::vec![dir.join("missing.pem"), bundle.clone()],
                 first_file_only: true,
+                explicit_dirs: false,
                 dirs: alloc::vec![hashed_dir.clone(), dir.join("nowhere")],
             };
             let mut store = RootCertStore::new();
@@ -418,6 +474,26 @@ mod native {
             );
         }
 
+        #[test]
+        fn named_directory_missing_rolls_back_bundle() {
+            let dir = straumr_test_support::Scratch::new("named-directory");
+            let bundle = dir.path().join("bundle.pem");
+            std::fs::write(&bundle, pem()).unwrap();
+            let missing = dir.path().join("missing");
+            let sources = Sources {
+                files: alloc::vec![bundle],
+                first_file_only: true,
+                dirs: alloc::vec![missing.clone()],
+                explicit_dirs: true,
+            };
+            let mut store = RootCertStore::new();
+            let error = load(&mut store, &sources).into_result().unwrap_err();
+            assert_eq!(store.len(), 0);
+            assert_eq!(error.kind(), ErrorKind::NotFound);
+            assert!(error.to_string().contains("SSL_CERT_DIR"));
+            assert!(error.to_string().contains(&missing.display().to_string()));
+        }
+
         /// A named file that is missing is reported, not silently passed.
         #[test]
         fn named_file_missing() {
@@ -425,12 +501,17 @@ mod native {
             let sources = Sources {
                 files: alloc::vec![dir.path().join("absent.pem")],
                 first_file_only: false,
-                dirs: Vec::new(),
+                dirs: alloc::vec![dir.path().to_path_buf()],
+                explicit_dirs: false,
             };
-            let report = load(&mut RootCertStore::new(), &sources);
+            std::fs::write(dir.path().join("00000000.0"), pem()).unwrap();
+            let mut store = RootCertStore::new();
+            let report = load(&mut store, &sources);
+            assert_eq!(store.len(), 0);
             assert_eq!(report.skipped.len(), 1);
             let e = report.into_result().unwrap_err();
             assert_eq!(e.kind(), ErrorKind::NotFound);
+            assert!(e.to_string().contains("SSL_CERT_FILE"));
         }
     }
 }

@@ -7,6 +7,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
+// publicsuffix/list revision: 12c041cdee5e0c1f58bbb79e9b5bb8866d556023
 // Input SHA-256: 4354ae7182c0999108c563b45831db34692a7deb5c1721cff458be0be115eb0e
 
 /// Rules that name a public suffix outright.

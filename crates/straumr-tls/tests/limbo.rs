@@ -10,7 +10,9 @@ use straumr_tls::{
 fn validate(t: &Value) -> Result<(), Error> {
     let mut roots = RootCertStore::new();
     for a in t["trusted_certs"].as_array().unwrap() {
-        drop(roots.add_pem(a.as_str().unwrap()));
+        roots.add_pem(a.as_str().unwrap()).inspect_err(|error| {
+            std::eprintln!("{} trusted certificate refused: {error:?}", t["id"]);
+        })?;
     }
     let mut crls = CrlStore::new();
     for c in t["crls"].as_array().unwrap() {
@@ -65,18 +67,28 @@ fn validate(t: &Value) -> Result<(), Error> {
 #[test]
 #[ignore = "requires the external x509-limbo corpus"]
 fn compare_limbo() {
-    let data = std::fs::read(std::env::var("LIMBO_JSON").unwrap()).unwrap();
+    let data =
+        std::fs::read(std::env::var_os("LIMBO_JSON").expect("set LIMBO_JSON, see README")).unwrap();
     let json: Value = serde_json::from_slice(&data).unwrap();
     // Pin every disagreement in both directions. A resolved discrepancy
     // also requires review, so stale exceptions cannot accumulate.
     let mut known = BTreeMap::new();
-    for line in include_str!("limbo-policy.txt").lines() {
+    for (index, line) in include_str!("limbo-policy.txt").lines().enumerate() {
+        let number = index + 1;
         let mut fields = line.splitn(3, ' ');
-        let outcome = fields.next().unwrap();
-        let id = fields.next().unwrap();
-        let reason = fields.next().unwrap();
-        assert!(!reason.is_empty());
-        assert!(known.insert(id, (outcome, reason)).is_none());
+        let (Some(outcome @ ("accept" | "reject")), Some(id), Some(reason)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            panic!("invalid limbo-policy.txt line {number}: {line}");
+        };
+        assert!(
+            !id.is_empty() && !reason.trim().is_empty(),
+            "invalid limbo-policy.txt line {number}: {line}"
+        );
+        assert!(
+            known.insert(id, (outcome, reason)).is_none(),
+            "duplicate case on limbo-policy.txt line {number}: {id}"
+        );
     }
     let mut unexpected = Vec::new();
     let mut accepted = 0;

@@ -442,8 +442,7 @@ impl ServerConfig12 {
     /// defaults to two hours.
     #[allow(dead_code)] // builder not yet surfaced by the public config wrapper
     pub fn with_ticket_lifetime(mut self, seconds: u32) -> Self {
-        const MAX: u32 = 7 * 24 * 60 * 60;
-        self.ticket_lifetime = seconds.min(MAX);
+        self.ticket_lifetime = seconds.min(crate::tls::limits::TICKET_LIFETIME_MAX);
         self
     }
 
@@ -1368,7 +1367,11 @@ impl<R: RngCore> ServerConnection12<R> {
 
         // A version-spanning server can also negotiate TLS 1.3. Its
         // dispatcher chose this engine because the client did not offer it.
-        if ch.cipher_suites.contains(&CipherSuite(0x5600)) && self.config.supports_tls13 {
+        if ch
+            .cipher_suites
+            .contains(&CipherSuite(super::client12::TLS_FALLBACK_SCSV))
+            && self.config.supports_tls13
+        {
             return Err(Error::InappropriateFallback);
         }
         if ch.legacy_version < 0x0303 {
@@ -1699,6 +1702,7 @@ impl<R: RngCore> ServerConnection12<R> {
         use crate::hash::Hmac;
         let key = self.config.ticket_key.as_ref()?;
         let mut mac = Hmac::<Sha256>::new(key);
+        // A domain separator kept as first spelled; see `TICKET12_AAD`.
         mac.update(b"purecrypto tls12 ticket client-auth binding v1");
         match self.config.client_auth.as_ref() {
             None => mac.update(&[0u8]),
@@ -2514,7 +2518,14 @@ impl<R: RngCore> ServerConnection12<R> {
             let ticket = seal_ticket(&mut self.rng, &key, &plain_bytes);
             super::wipe(&mut plain_bytes);
             super::wipe(&mut key);
-            ticket?
+            let ticket = ticket?;
+            // A ticket over the ceiling every client keeps to could never be
+            // presented again; send the empty one instead.
+            if ticket.len() > crate::tls::limits::MAX_SESSION_TICKET_LEN {
+                Vec::new()
+            } else {
+                ticket
+            }
         };
         let nst = NewSessionTicket12 {
             lifetime: self.config.ticket_lifetime,
@@ -2614,6 +2625,7 @@ fn alert_for(error: &Error) -> AlertDescription {
     }
 }
 
+#[cfg(test)]
 impl<R: RngCore> super::stream::ConnectionIo for ServerConnection12<R> {
     fn read_tls(&mut self, bytes: &[u8]) {
         ServerConnection12::read_tls(self, bytes);
@@ -3380,8 +3392,9 @@ mod tests {
     /// u16 `leaf_len` cannot be recorded in a ticket, and a ticket without the
     /// leaf would resume the session as anonymous. `emit_session_ticket` must
     /// then send the RFC 5077 §3.3 zero-length ticket (the ServerHello already
-    /// promised one) instead of a usable ticket with `client_auth = 0`. A leaf
-    /// at the bound still gets a real ticket.
+    /// promised one) instead of a usable ticket with `client_auth = 0`. So
+    /// does a leaf whose ticket would exceed the session-ticket ceiling; a
+    /// leaf whose ticket lands exactly on it still gets a real ticket.
     #[test]
     fn tls12_ticket_not_issued_for_an_oversized_client_leaf() {
         use crate::tls::codec::{hs_type, read_record};
@@ -3424,14 +3437,28 @@ mod tests {
         let mut engine = ticket_engine(
             test_rsa_server_config()
                 .with_ticket_key([0x44u8; 32])
-                .with_verification_time(now),
+                .with_verification_time(now.clone()),
         );
         engine.client_cert_chain = alloc::vec![alloc::vec![0x30u8; max_leaf]];
         assert_eq!(
             nst_ticket_len(&mut engine),
-            u16::MAX as usize,
-            "leaf at the bound: the largest encodable ticket"
+            0,
+            "encodable, but over the ticket ceiling every client keeps to"
         );
+
+        // The sealed ticket is the leaf plus a fixed overhead, so the largest
+        // leaf whose ticket is still issued yields a ticket at the ceiling.
+        let cap = crate::tls::limits::MAX_SESSION_TICKET_LEN;
+        let fit = max_leaf - (u16::MAX as usize - cap);
+        for (leaf, expect) in [(fit, cap), (fit + 1, 0)] {
+            let mut engine = ticket_engine(
+                test_rsa_server_config()
+                    .with_ticket_key([0x44u8; 32])
+                    .with_verification_time(now.clone()),
+            );
+            engine.client_cert_chain = alloc::vec![alloc::vec![0x30u8; leaf]];
+            assert_eq!(nst_ticket_len(&mut engine), expect, "leaf of {leaf} bytes");
+        }
     }
 
     /// A ticket issued by a listener that trusts client-auth root A must NOT

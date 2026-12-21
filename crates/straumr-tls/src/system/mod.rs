@@ -27,7 +27,7 @@ mod windows;
 /// certificate below the root that is known to be revoked is refused. If
 /// nobody can be asked, for instance because outgoing connections are blocked,
 /// revocation stays unknown and does not fail the handshake. Windows is told to
-/// spend at most five seconds in total on fetching revocation data. Fetching a missing intermediate or root runs
+/// apply an accumulated timeout when fetching revocation data. Fetching a missing intermediate or root runs
 /// under the limits Windows itself has. The call blocks the thread that feeds
 /// the connection and no timeout interrupts it, see [`blocks`](Self::blocks).
 ///
@@ -74,12 +74,7 @@ impl SystemTrust {
             .into_iter()
             .enumerate()
             .map(|(index, der)| {
-                Extra::parse(der).map_err(|error| {
-                    straumr_diagnostics::report!(
-                        straumr_diagnostics::Event::TlsExtraRootRejected { index }
-                    );
-                    io::Error::new(io::ErrorKind::InvalidInput, ExtraRootError { index, error })
-                })
+                Extra::parse(der).map_err(|error| ExtraRootError::input(index, error))
             })
             .collect::<io::Result<Vec<_>>>()?;
         #[cfg(windows)]
@@ -89,10 +84,10 @@ impl SystemTrust {
         #[cfg(not(windows))]
         {
             let mut roots = crate::tls::RootCertStore::new();
-            for extra in extras {
+            for (index, extra) in extras.into_iter().enumerate() {
                 roots
-                    .add_der(extra.der)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                    .add_der_checked(extra.der)
+                    .map_err(|error| ExtraRootError::input(index, ExtraError::X509(error)))?;
             }
             let report = roots.add_native_roots_reporting();
             let skipped = report.skipped.clone();
@@ -163,7 +158,7 @@ impl Error {
 struct Extra {
     der: Vec<u8>,
     /// May sign other certificates. The same rule as in `RootCertStore`.
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    #[cfg(any(windows, test))]
     issues: bool,
 }
 
@@ -171,6 +166,13 @@ struct Extra {
 struct ExtraRootError {
     index: usize,
     error: ExtraError,
+}
+
+impl ExtraRootError {
+    fn input(index: usize, error: ExtraError) -> io::Error {
+        straumr_diagnostics::report!(straumr_diagnostics::Event::TlsExtraRootRejected { index });
+        io::Error::new(io::ErrorKind::InvalidInput, Self { index, error })
+    }
 }
 
 impl core::fmt::Display for ExtraRootError {
@@ -205,23 +207,21 @@ impl core::fmt::Display for ExtraError {
 
 impl Extra {
     fn parse(der: Vec<u8>) -> Result<Self, ExtraError> {
-        const KEY_CERT_SIGN: u16 = crate::x509::KeyUsageBits::KEY_CERT_SIGN.0;
         let bad = ExtraError::X509;
         let cert = Certificate::parse_der(&der).map_err(bad)?;
         if cert.subject_der().map_err(bad)? != cert.issuer_der().map_err(bad)? {
             return Err(ExtraError::IssuerMismatch);
         }
-        let ca = match cert.basic_constraints().map_err(bad)? {
-            Some((ca, _)) => ca,
-            None => cert.version().map_err(bad)? < 3,
+        #[cfg(any(windows, test))]
+        let issues = {
+            use crate::tls::pki::{anchor_ca, anchor_may_issue};
+            let ca = anchor_ca(&cert, cert.basic_constraints().map_err(bad)?).map_err(bad)?;
+            anchor_may_issue(ca, cert.key_usage().map_err(bad)?)
         };
-        let signs = cert
-            .key_usage()
-            .map_err(bad)?
-            .is_none_or(|usage| usage & KEY_CERT_SIGN != 0);
         Ok(Self {
             der,
-            issues: ca && signs,
+            #[cfg(any(windows, test))]
+            issues,
         })
     }
 }

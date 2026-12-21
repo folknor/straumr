@@ -1,4 +1,4 @@
-//! Unified [`Connection`] enum over the four TLS/DTLS connection engines.
+//! Unified [`Connection`] enum over the TLS 1.2 and TLS 1.3 engines.
 //!
 //! All eight per-(version, role) connection types live behind a single
 //! state-machine-pump API: [`Connection::handshake`], [`feed`](Connection::feed),
@@ -113,7 +113,7 @@ pub struct SignatureRequest {
     pub message: Vec<u8>,
 }
 
-/// An opaque, resumable TLS or DTLS session captured from a completed
+/// An opaque, resumable TLS session captured from a completed
 /// client handshake.
 ///
 /// Obtain one with [`Connection::take_session`] after the handshake finishes,
@@ -149,8 +149,8 @@ impl ResumptionSession {
     fn valid(&self, config: &Config, now: u64, verified: bool) -> bool {
         let evidence = &self.1;
         let cap = match self.0 {
-            ResumptionSessionKind::Tls12(_) => 86400,
-            ResumptionSessionKind::Tls13(_) => 604800,
+            ResumptionSessionKind::Tls12(_) => u64::from(super::limits::SESSION_LIFETIME_MAX_12),
+            ResumptionSessionKind::Tls13(_) => u64::from(super::limits::TICKET_LIFETIME_MAX),
         };
         if evidence.verified != verified
             || now
@@ -304,7 +304,7 @@ enum ResumptionSessionKind {
     Tls12(super::conn::StoredSession12),
 }
 
-/// A unified TLS or DTLS connection (client or server, any supported
+/// A unified TLS connection (client or server, any supported
 /// version).
 ///
 /// Construct via [`Connection::client`] or [`Connection::server`], passing a
@@ -347,16 +347,7 @@ enum Engine {
     ClientTlsAuto(Box<ClientConnectionAuto>),
 }
 
-/// Upper bound on bytes *retained* while waiting to decide a deferred
-/// connection's version (the server's first ClientHello, the client's first
-/// ServerHello). A ClientHello (even with PQ key shares / ECH / large CA lists)
-/// fits comfortably under this; a peer that dribbles bytes without ever
-/// completing its hello is cut off with `decode_error` rather than buffered
-/// unboundedly. The bound is checked after the pending bytes have been offered
-/// to the engine, never before: a single large read that decides the version
-/// on its own (a ServerHello followed by a big certificate chain, a ClientHello
-/// followed by 0-RTT data) retains nothing and is never cut off.
-const MAX_HS_PEEK: usize = 64 * 1024;
+use super::limits::MAX_HS_PEEK;
 
 /// The single concrete server engine a [`ServerConnectionAuto`] resolves to.
 #[allow(clippy::large_enum_variant)]
@@ -890,9 +881,7 @@ impl Connection {
         // Start a 1.3 client emitting a hybrid ClientHello; it downgrades to a
         // 1.2 engine if the server selects 1.2. Pinning `min_version = TLSv1_3`
         // keeps a pure-1.3 client.
-        if config.max_version == ProtocolVersion::TLSv1_3
-            && config.min_version != ProtocolVersion::TLSv1_3
-        {
+        if config.spans_tls12_and_tls13() {
             let t13 = build_tls13_client(config)?;
             // The hybrid ClientHello was emitted at construction; capture it to
             // seed the 1.2 engine on downgrade.
@@ -967,8 +956,7 @@ impl Connection {
         // A cipher-suite restriction that leaves only one of TLS 1.2 / 1.3
         // pins the server to that version (OpenSSL disables TLS 1.3 when no
         // 1.3 suite is configured); one that leaves neither fails closed.
-        let spans = config.max_version == ProtocolVersion::TLSv1_3
-            && config.min_version != ProtocolVersion::TLSv1_3;
+        let spans = config.spans_tls12_and_tls13();
         if spans {
             let suites = config.cipher_suites.as_deref();
             match (
@@ -1056,7 +1044,6 @@ impl Connection {
         if self.handshake_failed() {
             return Err(Error::InappropriateState);
         }
-        // Refill DTLS pending queue.
         if self.wants_write() {
             Ok(HandshakeStatus::WantWrite)
         } else {
@@ -1680,7 +1667,7 @@ impl Connection {
 
     /// The IANA name of the negotiated cipher suite, or `None` until the
     /// suite is fixed. Returns the well-known strings for the suites
-    /// purecrypto negotiates (TLS 1.3 trio + the TLS 1.2 ECDHE-AEAD
+    /// this crate negotiates (TLS 1.3 trio + the TLS 1.2 ECDHE-AEAD
     /// set); unknown codes resolve to `"UNKNOWN"`.
     pub fn negotiated_cipher_suite_name(&self) -> Option<&'static str> {
         self.negotiated_cipher_suite().map(cipher_suite_name)
@@ -2041,7 +2028,6 @@ impl Connection {
             Engine::ServerTls12(c) => c.wants_write(),
             Engine::ServerTlsAuto(c) => c.wants_write(),
             Engine::ClientTlsAuto(c) => c.wants_write(),
-            // DTLS: any pending datagram counts as wanting-write.
         }
     }
 }
@@ -2104,7 +2090,7 @@ pub(crate) fn tls13_client_config(cfg: &Config) -> Result<super::conn::ClientCon
     let parts = cfg.parts();
     let CommonOpts {
         clock,
-        min_version,
+        min_version: _,
         max_version,
         identity,
         roots,
@@ -2165,7 +2151,7 @@ pub(crate) fn tls13_client_config(cfg: &Config) -> Result<super::conn::ClientCon
     // offer next to the 1.2 suites; a stored 1.2 session presents its
     // ticket, and the downgraded engine picks the rest of it up
     // through `tls12_client_config`.
-    cc.offer_tls12 = min_version != ProtocolVersion::TLSv1_3;
+    cc.offer_tls12 = cfg.spans_tls12_and_tls13();
     // A floor below TLS 1.2 also offers the legacy CBC suites, so a
     // server capped at TLS 1.1/1.0 can still answer this hello.
     if cc.offer_tls12
@@ -3098,6 +3084,29 @@ mod tests {
             .server_name("tls.example")
             .verify_certificates(false)
             .build()
+    }
+
+    #[test]
+    fn client_rejects_unencodable_alpn() {
+        for (min, max) in [
+            (ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_2),
+            (ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3),
+            (ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_3),
+        ] {
+            for protocols in [
+                alloc::vec![alloc::vec![b'a'; 256]],
+                alloc::vec![alloc::vec![b'a'; 255]; 256],
+            ] {
+                let config = tls13_client_builder()
+                    .versions(min, max)
+                    .alpn(protocols)
+                    .build();
+                assert!(matches!(
+                    Connection::client(&config),
+                    Err(Error::HandshakeFailure)
+                ));
+            }
+        }
     }
 
     #[test]

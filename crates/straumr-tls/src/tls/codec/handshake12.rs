@@ -5,12 +5,6 @@
 //! separate `ClientKeyExchange`/`ServerHelloDone` steps). They are kept in
 //! a separate module from the TLS 1.3 codec so the two protocol paths
 //! cannot accidentally cross-pollinate.
-//!
-//! All structs here are wired into the codec but the *consumers* (state
-//! machines for client12/server12) land in commit 3 and later, so the
-//! items are flagged `#[allow(dead_code)]`.
-
-#![allow(dead_code)]
 
 use super::{
     NamedGroup, ReadCursor, SignatureScheme, handshake::hs_type, put_u8, put_u16, with_len_u8,

@@ -1,3 +1,4 @@
+use crate::tls::codec::MAX_PLAINTEXT_FRAGMENT;
 use crate::tls::{Connection, Error, Step};
 use alloc::vec::Vec;
 use core::fmt;
@@ -7,10 +8,9 @@ pub(crate) fn invalid(e: Error) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, e)
 }
 
-/// Received bytes allowed without any application data coming out of them.
-/// Tickets and key updates cost the peer little and give the reader nothing,
-/// so there is an end to them. Well above what any handshake takes.
-const MAX_QUIET: usize = 1 << 20;
+/// The driver's share of the quiet-peer bounds; see `tls::limits` for why
+/// it counts bytes and how it relates to the engine's own counts.
+use crate::tls::limits::MAX_QUIET_BYTES as MAX_QUIET;
 
 /// TLS over blocking I/O or asynchronous I/O: tokio's `AsyncRead` and
 /// `AsyncWrite` with the `tokio` feature (`new_async`), the futures-io ones
@@ -25,6 +25,9 @@ pub struct TlsStream<S> {
     plain: Vec<u8>,
     offset: usize,
     closed: bool,
+    /// The peer's close_notify was reached after the last of its data: every
+    /// later read is the end of the stream.
+    eof: bool,
     failed: bool,
     /// Bytes taken in since the last application data came out.
     quiet: usize,
@@ -50,6 +53,7 @@ impl<S> TlsStream<S> {
             plain: Vec::new(),
             offset: 0,
             closed: false,
+            eof: false,
             failed: false,
             quiet: 0,
             wire: Vec::new(),
@@ -137,27 +141,65 @@ impl<S> TlsStream<S> {
             Ok(())
         }
     }
+    /// Whether the peer's close_notify ends our write side too. TLS 1.3
+    /// lets each side close on its own (RFC 8446 §6.1); every earlier
+    /// version, and a session closed before it chose one, must answer with a
+    /// close_notify of its own and write nothing more.
+    fn peer_close_ends_writes(&self) -> bool {
+        self.conn.negotiated_version() != Some(crate::tls::ProtocolVersion::TLSv1_3)
+    }
     fn writable(&self) -> io::Result<()> {
         self.check()?;
-        if self.closed
-            || (self.conn.received_close_notify()
-                && self.conn.negotiated_version() != Some(crate::tls::ProtocolVersion::TLSv1_3))
-        {
+        if self.closed || (self.conn.received_close_notify() && self.peer_close_ends_writes()) {
             return Err(ErrorKind::BrokenPipe.into());
         }
         Ok(())
+    }
+    /// Called once no decrypted data is left. Whether the stream has ended:
+    /// the peer's close_notify has arrived, and both drivers then report the
+    /// end of the stream, never an error. Where the version requires it, our
+    /// own close_notify is queued here; the driver sends it, and a peer that
+    /// already went away does not turn the end into a failure.
+    fn reached_end(&mut self) -> io::Result<bool> {
+        if !self.eof && self.conn.received_close_notify() {
+            self.eof = true;
+            if !self.closed && self.peer_close_ends_writes() {
+                self.closed = true;
+                self.conn.close().map_err(invalid)?;
+            }
+        }
+        Ok(self.eof)
+    }
+}
+
+/// Waits for a signer that reports no readiness handle, so the handshake can
+/// only ask again. Backs off from a short first pause so that a fast device
+/// is not slowed down and a slow one (a remote HSM) does not cost a core.
+#[derive(Default)]
+pub(crate) struct SignerWait {
+    next: core::time::Duration,
+}
+
+impl SignerWait {
+    const FIRST: core::time::Duration = core::time::Duration::from_micros(50);
+    const LONGEST: core::time::Duration = core::time::Duration::from_millis(10);
+
+    pub(crate) fn pause(&mut self) -> core::time::Duration {
+        self.next = (self.next * 2).clamp(Self::FIRST, Self::LONGEST);
+        self.next
     }
 }
 impl<S: Read + Write> TlsStream<S> {
     /// Complete the handshake, flushing all flights before returning.
     pub fn new(io: S, conn: Connection) -> io::Result<Self> {
         let mut s = Self::start(io, conn);
+        let mut signer = SignerWait::default();
         loop {
             match s.conn.drive().map_err(invalid)? {
                 Step::WantRead => s.receive()?,
                 Step::WantWrite => s.flush()?,
                 Step::WantSigner(Some(r)) => r.wait()?,
-                Step::WantSigner(None) => std::thread::yield_now(),
+                Step::WantSigner(None) => std::thread::sleep(signer.pause()),
                 Step::Complete => {
                     s.flush()?;
                     return Ok(s);
@@ -170,8 +212,22 @@ impl<S: Read + Write> TlsStream<S> {
         self.conn.request_key_update().map_err(invalid)?;
         self.flush()
     }
+    /// Writes whatever the engine has queued, without flushing the
+    /// transport. Returns whether there was anything.
+    fn send_queued(&mut self) -> io::Result<bool> {
+        self.check()?;
+        // Never resume a connection after losing part of an encrypted record.
+        self.failed = true;
+        self.wire.clear();
+        self.conn.pop_into(&mut self.wire).map_err(invalid)?;
+        let any = !self.wire.is_empty();
+        self.io.write_all(&self.wire)?;
+        self.wire.clear();
+        self.failed = false;
+        Ok(any)
+    }
     fn receive(&mut self) -> io::Result<()> {
-        let mut buf = [0; 16384];
+        let mut buf = [0; MAX_PLAINTEXT_FRAGMENT];
         let n = loop {
             match self.io.read(&mut buf) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -205,19 +261,15 @@ impl<S: Read + Write> TlsStream<S> {
 impl<S: Read + Write> Write for TlsStream<S> {
     fn flush(&mut self) -> io::Result<()> {
         self.check()?;
-        // Never resume a connection after losing part of an encrypted record.
+        self.send_queued()?;
         self.failed = true;
-        self.wire.clear();
-        self.conn.pop_into(&mut self.wire).map_err(invalid)?;
-        self.io.write_all(&self.wire)?;
-        self.wire.clear();
         self.io.flush()?;
         self.failed = false;
         Ok(())
     }
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.writable()?;
-        let n = buf.len().min(16384);
+        let n = buf.len().min(MAX_PLAINTEXT_FRAGMENT);
         if n > 0 {
             self.conn.send(&buf[..n]).map_err(invalid)?;
             self.flush()?;
@@ -227,16 +279,21 @@ impl<S: Read + Write> Write for TlsStream<S> {
 }
 impl<S: Read + Write> Read for TlsStream<S> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if out.is_empty() {
+        if out.is_empty() || self.eof {
             return Ok(0);
         }
         while !self.fill()? {
-            if self.conn.received_close_notify() {
-                self.close()?;
+            if self.reached_end()? {
+                // Our answering close_notify is a courtesy to a peer that
+                // may have gone already; the stream ended either way.
+                drop(self.flush());
                 return Ok(0);
             }
             self.receive()?;
-            self.flush()?;
+            // Answers the engine owes (a key update, an alert) go out now.
+            if self.send_queued()? {
+                self.flush()?;
+            }
         }
         let n = out.len().min(self.plain.len() - self.offset);
         out[..n].copy_from_slice(&self.plain[self.offset..self.offset + n]);

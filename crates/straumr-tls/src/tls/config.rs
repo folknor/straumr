@@ -42,12 +42,11 @@ pub enum SigningKey {
     Rsa(BoxedRsaPrivateKey),
     /// ECDSA key; the scheme is chosen from the curve at sign time.
     Ecdsa(BoxedEcdsaPrivateKey),
-    /// Ed25519 key; signs `ed25519`. In (D)TLS 1.2 it authenticates the
+    /// Ed25519 key; signs `ed25519`. In TLS 1.2 it authenticates the
     /// `ECDHE_ECDSA` suites (RFC 8422 §2.2, §5.1.3).
     Ed25519(Ed25519PrivateKey),
     /// An **external** signing key: no key material is held in-process. When the
-    /// handshake needs the `CertificateVerify` (or DTLS 1.2 `ServerKeyExchange`)
-    /// signature it suspends; the caller fetches the bytes via
+    /// handshake needs the `CertificateVerify` signature it suspends; the caller fetches the bytes via
     /// [`Connection::signature_request`](crate::tls::Connection::signature_request),
     /// signs them out-of-band (e.g. on a TPM/HSM, synchronously or `.await`ed),
     /// and resumes with
@@ -68,8 +67,8 @@ pub enum SigningKey {
     /// entries are narrowed to the family the leaf's SPKI form permits
     /// (`rsa_pss_rsae_*` for `rsaEncryption`, `rsa_pss_pss_*` of the
     /// restricted digest for `id-RSASSA-PSS`), so an RSA signer may list
-    /// both. Supported for TLS 1.3 and DTLS 1.2/1.3 (classic TLS 1.2 server
-    /// auth is not).
+    /// both. Supported for TLS 1.3 only; the TLS 1.2 engines take no
+    /// external key.
     External {
         /// IANA `SignatureScheme` code points the key can produce, preferred
         /// first.
@@ -265,15 +264,15 @@ pub struct Config {
     /// Honoured only when the client advertised `status_request` in its
     /// `ClientHello`.
     pub stapled_ocsp_response: Option<Vec<u8>>,
-    /// (D)TLS 1.2 / (D)TLS 1.3 session-ticket key. `None` = no tickets
+    /// TLS 1.2 / TLS 1.3 session-ticket key. `None` = no tickets
     /// issued.
     /// Wiped when the `Config` is dropped (see [`Secret32`]).
     /// Ignored when client authentication is configured.
     pub ticket_key: Option<Secret32>,
     /// Cap on bytes the server accepts as 0-RTT early data. `0` = no 0-RTT.
     pub max_early_data_size: u32,
-    /// 0-RTT replay protection (TLS 1.3 / DTLS 1.3 server). `None` = skip
-    /// the check.
+    /// 0-RTT replay window (TLS 1.3 server). `None` = the process-wide
+    /// [`ReplayWindow::shared`]; there is no way to skip the check.
     pub replay_window: Option<ReplayWindow>,
 
     // ---- Both ----
@@ -653,6 +652,10 @@ impl Config {
         }
     }
 
+    pub(crate) fn spans_tls12_and_tls13(&self) -> bool {
+        self.min_version == ProtocolVersion::TLSv1_2 && self.max_version == ProtocolVersion::TLSv1_3
+    }
+
     pub(crate) fn check_versions(&self) -> Result<(), super::Error> {
         if !matches!(
             self.min_version,
@@ -703,9 +706,6 @@ fn version_rank(v: ProtocolVersion) -> u8 {
         ProtocolVersion::TLSv1_1 => 3,
         ProtocolVersion::TLSv1_2 => 4,
         ProtocolVersion::TLSv1_3 => 5,
-        ProtocolVersion::DTLSv1_0 => 2,
-        ProtocolVersion::DTLSv1_2 => 4,
-        ProtocolVersion::DTLSv1_3 => 5,
         ProtocolVersion::Unknown(_) => 0,
     }
 }
@@ -961,33 +961,34 @@ impl ConfigBuilder {
         self.inner.stapled_ocsp_response = Some(der);
         self
     }
-    /// (D)TLS 1.2 / 1.3 server: session-ticket / NewSessionTicket key (a
+    /// TLS 1.2 / 1.3 server: session-ticket / NewSessionTicket key (a
     /// `[u8; 32]` or a [`Secret32`]).
     pub fn ticket_key(mut self, key: impl Into<Secret32>) -> Self {
         self.inner.ticket_key = Some(key.into());
         self
     }
-    /// TLS 1.3 / DTLS 1.3 server: 0-RTT max early data size (the DTLS 1.3
-    /// server accepts early data only on a resumption, so it also needs a
-    /// [`Self::ticket_key`]).
+    /// TLS 1.3 server: 0-RTT max early data size (early data comes only on
+    /// a resumption, so it also needs a [`Self::ticket_key`]).
     ///
     /// 0-RTT data is replayable. The server enforces the RFC 8446 §8.2
     /// ticket-age freshness window (~10 s), which bounds the replay
-    /// exposure in time but does not detect replays inside that window -
-    /// pair this knob with [`Self::replay_window`] (shared across all
-    /// instances accepting the same ticket key) when early data triggers
-    /// non-idempotent actions.
+    /// exposure in time, and refuses a binder already in its replay window
+    /// inside it: the process-wide window, or [`Self::replay_window`].
+    /// Servers in other processes or on other hosts that accept the same
+    /// ticket key share no window, so act on early data only when doing so
+    /// is idempotent.
     ///
-    /// The freshness window needs a clock that advances, i.e. the system
-    /// clock (`std`). With a pinned [`Self::verification_time`] - the only
-    /// clock a `no_std` server has - the TLS 1.3 and DTLS 1.3 servers
-    /// neither advertise nor accept early data, replay window or not: every
-    /// 0-RTT flight falls back to the 1-RTT handshake.
+    /// The freshness window needs a clock that advances. With a pinned
+    /// [`Self::verification_time`] the server neither advertises nor
+    /// accepts early data, replay window or not: every 0-RTT flight falls
+    /// back to the 1-RTT handshake.
     pub fn max_early_data(mut self, max: u32) -> Self {
         self.inner.max_early_data_size = max;
         self
     }
-    /// TLS 1.3 / DTLS 1.3 server: shared anti-replay set for 0-RTT.
+    /// TLS 1.3 server: the anti-replay set for 0-RTT, in place of the
+    /// process-wide one every server otherwise shares. Every configuration
+    /// that accepts the same ticket key must use the same window.
     pub fn replay_window(mut self, window: ReplayWindow) -> Self {
         self.inner.replay_window = Some(window);
         self
@@ -1147,8 +1148,7 @@ impl SigningKey {
     /// Construct a per-(version, role) [`super::conn::ServerKey`] from this
     /// signing key (TLS 1.3 server).
     ///
-    /// Only the `std`-gated `LocalSigner` and the DTLS 1.3 server builder
-    /// call this, so it is compiled with them.
+    /// `LocalSigner` is its only caller.
     pub(crate) fn to_server_key_13(&self) -> super::conn::ServerKey {
         match self {
             SigningKey::Rsa(k) => super::conn::ServerKey::Rsa(k.clone()),

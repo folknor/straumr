@@ -1,8 +1,3 @@
-// Many methods/fields on the internal `ClientConfig` / `StoredSession` /
-// `ClientCertConfig` builders are reachable only through the unified
-// `tls::Config` façade now; silence the dead-code lint here.
-#![allow(dead_code, unreachable_pub)]
-
 //! The TLS 1.3 client handshake state machine.
 //!
 //! [`ClientConnection`] drives a full 1-RTT client handshake over the sans-I/O
@@ -43,46 +38,10 @@ use alloc::vec::Vec;
 use crate::ct::ConstantTimeEq;
 use crate::zeroize::Zeroizing;
 
-/// Flood guard on post-handshake `KeyUpdate` messages (RFC 8446 §4.6.3),
-/// shared by both TLS 1.3 engines.
-///
-/// Each inbound `KeyUpdate` costs two HKDF-Expand-Label pairs plus an AEAD
-/// key schedule, and each `update_requested` makes us emit our own reply -
-/// a five-byte handshake message in a ~27-byte record - with no natural
-/// backpressure if the peer never reads. A peer streaming them back to back
-/// would otherwise grow our queued output without any ceiling.
-///
-/// The rule is a bound on the *run* of back-to-back updates, not a lifetime
-/// count: a `KeyUpdate` that was the only record deprotected under the read
-/// key it retires (the read sequence number is at most 1 when it is
-/// processed - this also covers several `KeyUpdate`s coalesced into one
-/// record) extends the run; any other record under that key - application
-/// data, a ticket, an alert - resets it to zero. Once a run exceeds this
-/// constant the connection is failed as `PeerMisbehaved`. A peer that
-/// rekeys on a timer over live traffic is therefore never limited, however
-/// long the connection lives; only a peer sending nothing but `KeyUpdate`s,
-/// sixty-five in a row, is cut off. (The per-key record cap is 2²³, so a
-/// legitimate peer that rekeys *because* the key is exhausted always has
-/// traffic under it.)
-pub(crate) const MAX_CONSECUTIVE_KEY_UPDATES: u32 = 64;
-
-/// Upper bound on a HelloRetryRequest `cookie` we are willing to echo in the
-/// retry ClientHello (RFC 8446 §4.2.2). The wire vector allows up to 2^16-1
-/// bytes, but the cookie has to fit *inside* CH2 alongside the key shares,
-/// the session ticket and - under ECH - a second, sealed copy of the whole
-/// hello. A pre-auth peer that sent a 64 KiB cookie would otherwise push the
-/// encoder past the `u16` extensions-block length. Real stateless-HRR cookies
-/// are a transcript hash plus a little state (tens to a few hundred bytes);
-/// 8 KiB is ample and keeps CH2 well inside the wire limits.
-const MAX_HRR_COOKIE_LEN: usize = 8 * 1024;
-
-/// Upper bound on a `NewSessionTicket.ticket` we will keep for resumption.
-/// The ticket is re-presented verbatim in a later ClientHello's
-/// `pre_shared_key` identity, so an oversized one is a hello we could never
-/// encode. RFC 8446 puts no cap on the field; real tickets run from a few
-/// hundred bytes to a couple of KiB. Larger ones are simply not stored (the
-/// handshake that carried them is unaffected).
-pub(super) const MAX_SESSION_TICKET_LEN: usize = 16 * 1024;
+pub(crate) use crate::tls::limits::{
+    MAX_CONSECUTIVE_KEY_UPDATES, MAX_HRR_COOKIE_LEN, MAX_OFFERED_EXTERNAL_PSKS,
+    MAX_SESSION_TICKET_LEN,
+};
 
 /// Ceiling on `CertificateEntry` structures in a server `Certificate`
 /// message. A real chain is a leaf plus a handful of intermediates; RFC 8446
@@ -909,10 +868,6 @@ struct OfferedPsk {
     binder_label: &'static [u8],
 }
 
-/// Cap on the external PSKs one ClientHello offers. Each identity rides in
-/// the hello with a binder, and a server tries them in order.
-const MAX_OFFERED_EXTERNAL_PSKS: usize = 8;
-
 /// A `NewSessionTicket` received from the server, exposed for inspection and
 /// (eventually) PSK-based resumption.
 #[derive(Clone, Debug)]
@@ -924,6 +879,13 @@ pub struct ReceivedSessionTicket {
     pub age_add: u32,
     /// Per-ticket nonce used by `HKDF-Expand-Label(rms, "resumption", nonce)`
     /// to derive the PSK.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "kept with the ticket it came from; the PSK is derived on receipt"
+        )
+    )]
     pub nonce: Vec<u8>,
     /// Opaque ticket bytes - re-presented unchanged on resume.
     pub ticket: Vec<u8>,
@@ -936,14 +898,13 @@ pub struct ReceivedSessionTicket {
 impl ReceivedSessionTicket {
     fn from_wire(nst: NstWire) -> Result<Self, Error> {
         // RFC 8446 §4.6.1 caps the lifetime at 7 days.
-        const MAX_LIFETIME: u32 = 7 * 24 * 60 * 60;
-        if nst.ticket_lifetime > MAX_LIFETIME {
+        if nst.ticket_lifetime > crate::tls::limits::TICKET_LIFETIME_MAX {
             return Err(Error::Decode);
         }
         // Look up an optional early_data extension (type 0x002a).
         let mut max_early_data_size = None;
         for (ty, body) in &nst.extensions {
-            if ty.0 == 0x002a {
+            if *ty == ExtensionType::EARLY_DATA {
                 if body.len() != 4 {
                     return Err(Error::Decode);
                 }
@@ -961,6 +922,11 @@ impl ReceivedSessionTicket {
     }
 }
 
+// Engine-level accessors; `Connection` answers these for callers itself.
+#[expect(
+    dead_code,
+    reason = "engine accessors the public Connection answers on its own"
+)]
 impl ClientConnection {
     /// The negotiated cipher suite's wire identifier (e.g. `0x1301` for
     /// `TLS_AES_128_GCM_SHA256`), available once the `ServerHello` has been
@@ -1205,6 +1171,7 @@ impl ClientConnection {
         Self::new_with_offer_inner(config, server_name, rng, &suites, &groups, &[])
     }
 
+    #[cfg(test)]
     pub(crate) fn new_with_offer<R: RngCore>(
         config: ClientConfig,
         server_name: &str,
@@ -1297,7 +1264,13 @@ impl ClientConnection {
                 .unix_seconds()
                 .map(Time::from_unix)
                 .and_then(|now| now.to_unix().checked_sub(session.received_at.to_unix()))
-                .is_none_or(|age| age >= u64::from(session.lifetime_seconds.min(604800)));
+                .is_none_or(|age| {
+                    age >= u64::from(
+                        session
+                            .lifetime_seconds
+                            .min(crate::tls::limits::TICKET_LIFETIME_MAX),
+                    )
+                });
             let wrong_mode = config.verify_certificates != session.verify_certificates;
             if !session.server_name.eq_ignore_ascii_case(server_name)
                 || expired
@@ -1664,7 +1637,7 @@ impl ClientConnection {
         // the certificate's iPAddress SAN entries). This covers the ECH inner
         // hello too, whose padding then accounts for the missing extension.
         if let Some(host) = super::common::sni_host_name(server_name) {
-            extensions.insert(0, ext::server_name(host));
+            extensions.insert(0, ext::try_server_name(host)?);
         }
         if !self.config.alpn_protocols.is_empty() {
             let protos: alloc::vec::Vec<&[u8]> = self
@@ -1673,7 +1646,7 @@ impl ClientConnection {
                 .iter()
                 .map(alloc::vec::Vec::as_slice)
                 .collect();
-            extensions.push(ext::alpn_protocols(&protos));
+            extensions.push(ext::try_alpn_protocols(&protos)?);
         }
         if let Some(limit) = self.config.record_size_limit {
             extensions.push(ext::record_size_limit(limit));
@@ -1905,18 +1878,6 @@ impl ClientConnection {
     #[cfg(test)]
     pub(crate) fn emit_unfragmented_application_data_for_test(&mut self, data: &[u8]) {
         self.core.emit_unfragmented_application_data_for_test(data);
-    }
-
-    /// Test hook: fast-forward the write-side record sequence counter.
-    #[cfg(test)]
-    pub(crate) fn set_write_seq_for_test(&mut self, seq: u64) {
-        self.core.set_write_seq_for_test(seq);
-    }
-
-    /// Test hook: the write-side record sequence number, if keys are in.
-    #[cfg(test)]
-    pub(crate) fn write_seq_for_test(&self) -> Option<u64> {
-        self.core.write_seq()
     }
 
     /// Test hook: bytes still buffered in the handshake transcript. Zero once
@@ -3191,7 +3152,7 @@ impl ClientConnection {
         // The TLS 1.3 `Certificate` message carries per-cert extensions
         // (RFC 8446 §4.4.2). We recognise two on the leaf entry: the
         // RFC 6066 §8 `status_request` (stapled OCSP response) and the
-        // purecrypto-private `CRL_RESPONSE` staple.
+        // crate-private `CRL_RESPONSE` staple.
         let mut stapled = crate::tls::pki::CrlStore::new();
         let mut stapled_ocsp: Option<Vec<u8>> = None;
         if let Some((_leaf, exts)) = entries.first() {

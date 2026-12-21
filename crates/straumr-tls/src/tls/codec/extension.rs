@@ -169,6 +169,20 @@ pub(crate) fn alpn_protocols(protocols: &[&[u8]]) -> RawExtension {
     (ExtensionType::ALPN, body)
 }
 
+/// Encodes caller-configured ALPN names after checking the wire lengths.
+pub(crate) fn try_alpn_protocols(protocols: &[&[u8]]) -> Result<RawExtension, Error> {
+    let mut remaining = usize::from(u16::MAX) - 2;
+    for proto in protocols {
+        if proto.is_empty() || proto.len() > usize::from(u8::MAX) {
+            return Err(Error::HandshakeFailure);
+        }
+        remaining = remaining
+            .checked_sub(1 + proto.len())
+            .ok_or(Error::HandshakeFailure)?;
+    }
+    Ok(alpn_protocols(protocols))
+}
+
 /// Parses an ALPN extension body. Returns the list of protocol names.
 pub(crate) fn parse_alpn(body: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
     let mut outer = ReadCursor::new(body);
@@ -443,6 +457,14 @@ pub(crate) fn server_name(host: &str) -> RawExtension {
         with_len_u16(list, |b| b.extend_from_slice(host.as_bytes()));
     });
     (ExtensionType::SERVER_NAME, body)
+}
+
+/// Encodes an SNI name that fits both the name list and extension body.
+pub(crate) fn try_server_name(host: &str) -> Result<RawExtension, Error> {
+    if host.len() > usize::from(u16::MAX) - 5 {
+        return Err(Error::HandshakeFailure);
+    }
+    Ok(server_name(host))
 }
 
 /// Parses an incoming `server_name` (SNI) extension and returns the first

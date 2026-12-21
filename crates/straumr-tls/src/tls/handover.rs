@@ -54,10 +54,14 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 /// Leading magic of every exported blob.
+/// The letters name the library this crate was cut from. The magic stays:
+/// a handover moves a live connection into another process, typically a
+/// newer build, which must recognise what the older one exported, and a
+/// new magic would buy nothing but a second one to accept.
 const MAGIC: &[u8; 8] = b"PCTLSEST";
 
 /// The format this build writes. Bump on any change an older importer could
-/// misread; keep accepting every older version a supported exporter writes.
+/// misread. Only the versions listed above are accepted.
 const FORMAT_VERSION: u16 = 2;
 
 /// The role byte for a server connection (the only role exported today).
@@ -99,8 +103,13 @@ const F_EARLY_DATA_OFFERED: u32 = 1 << 3;
 const F_EARLY_DATA_ACCEPTED: u32 = 1 << 4;
 const F_RECORD_LIMIT_NEGOTIATED: u32 = 1 << 5;
 const F_PSK_USED: u32 = 1 << 7;
-// Bit 6 belonged to v1.
-const F_KNOWN: u32 = ((1 << 8) - 1) & !(1 << 6);
+const F_KNOWN: u32 = F_RESUMED
+    | F_EMS
+    | F_HRR
+    | F_EARLY_DATA_OFFERED
+    | F_EARLY_DATA_ACCEPTED
+    | F_RECORD_LIMIT_NEGOTIATED
+    | F_PSK_USED;
 
 /// An established connection's exported state: an opaque, versioned byte
 /// blob produced by [`Connection::export_established`] and consumed by

@@ -48,12 +48,15 @@ const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
 /// Associated data every TLS 1.2 ticket is sealed under (see the module
 /// docs; the TLS 1.3 counterpart is `server::TICKET13_AAD`).
+/// The label's text names the library this crate was cut from. It stays:
+/// it is only a domain separator, and a new spelling would make every
+/// ticket already issued unreadable to the next build.
 pub(crate) const TICKET12_AAD: &[u8] = b"purecrypto tls12 ticket v1";
 /// Leading byte of the ticket plaintext: format/version tag.
 const TICKET12_FORMAT: u8 = 0x12;
 /// Minimum plaintext: 1 (format) + 2 (suite) + 48 (master) + 8 (creation)
 /// + 1 (ems_used) + 1 (alpn_len) + 1 (client_auth).
-const MIN_PLAIN_LEN: usize = 1 + 2 + 48 + 8 + 1 + 1 + 1;
+const PLAIN_FIXED_LEN: usize = 1 + 2 + 48 + 8 + 1 + 1 + 1;
 
 /// The TLS 1.2 ticket payload - what the server learns when it decrypts a
 /// returning client's ticket. `Debug` redacts the master secret.
@@ -124,7 +127,7 @@ impl Ticket12Plaintext {
     /// issuer must apply: a sealed ticket past the u16 trips the encoder's
     /// length assertion.
     pub(crate) const fn max_client_leaf_len(alpn_len: usize) -> usize {
-        u16::MAX as usize - NONCE_LEN - TAG_LEN - MIN_PLAIN_LEN - 2 - alpn_len
+        u16::MAX as usize - NONCE_LEN - TAG_LEN - PLAIN_FIXED_LEN - 2 - alpn_len
     }
 
     /// Serialises the plaintext layout described in the module docs. A
@@ -137,7 +140,7 @@ impl Ticket12Plaintext {
             .as_deref()
             .filter(|l| l.len() <= Self::MAX_CLIENT_LEAF_LEN);
         let mut out =
-            Vec::with_capacity(MIN_PLAIN_LEN + alpn.len() + 2 + leaf.map_or(0, <[u8]>::len));
+            Vec::with_capacity(PLAIN_FIXED_LEN + alpn.len() + 2 + leaf.map_or(0, <[u8]>::len));
         out.push(TICKET12_FORMAT);
         out.extend_from_slice(&self.cipher_suite.to_be_bytes());
         out.extend_from_slice(&self.master_secret);
@@ -164,7 +167,7 @@ impl Ticket12Plaintext {
     /// on any structural inconsistency (wrong format tag, length mismatch,
     /// oversized alpn, trailing bytes).
     pub(crate) fn decode(buf: &[u8]) -> Option<Self> {
-        if buf.len() < MIN_PLAIN_LEN {
+        if buf.len() < PLAIN_FIXED_LEN {
             return None;
         }
         let mut c = crate::tls::codec::ReadCursor::new(buf);

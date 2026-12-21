@@ -44,98 +44,93 @@ use crate::ct::ConstantTimeEq;
 
 use std::sync::{Arc, Mutex};
 
-/// The `KeyUpdate` flood guard is shared with the client engine; see its
-/// definition for the rule.
-use super::client::MAX_CONSECUTIVE_KEY_UPDATES;
-
-/// Floor on the ciphertext-byte budget for the RFC 8446 §4.2.10 "skip
-/// rejected early data" window. A client whose 0-RTT offer we decline is
-/// already streaming records we cannot decrypt; we discard up to this many
-/// bytes of them before treating a `bad_record_mac` as fatal again. The
-/// budget is `max(config.max_early_data_size, this)` - a server that never
-/// advertises early data can still be handed a ticket from a peer that did.
-const MIN_SKIP_EARLY_DATA_BUDGET: usize = 16 * 1024;
-
-/// Slack added to the skip budget for record framing and AEAD expansion
-/// (5-byte header + content-type byte + 16-byte tag per record), so a client
-/// that exactly fills `max_early_data_size` plaintext bytes is not cut off
-/// mid-flight.
-const SKIP_EARLY_DATA_OVERHEAD: usize = 4 * 1024;
+use crate::tls::limits::{
+    MAX_CONSECUTIVE_KEY_UPDATES, MAX_PSK_IDENTITIES, MAX_SESSION_TICKET_LEN,
+    MAX_TICKET_AGE_DEVIATION_MS, MIN_SKIP_EARLY_DATA_BUDGET, REPLAY_WINDOW_DEFAULT_CAPACITY,
+    REPLAY_WINDOW_RETENTION_MS, SKIP_EARLY_DATA_OVERHEAD,
+};
 
 /// A shared anti-replay set for 0-RTT (RFC 8446 §8). Each connection that
 /// accepts a PSK binder records it here; a binder already in the set is
 /// refused for 0-RTT (the handshake proceeds with 1-RTT instead).
 ///
-/// Entries live for [`REPLAY_WINDOW_RETENTION_MS`] - the longest a captured
-/// flight can still pass the §8.2 ticket-age freshness check - and only
-/// *expired* entries are ever evicted. When the set is full of live
-/// entries, 0-RTT is refused (1-RTT fallback) rather than making room:
-/// evicting a live binder to admit a new one would let an attacker with a
-/// single valid ticket flood the window with fresh binders, flush a
-/// victim's binder, and replay the victim's captured early data. This is
-/// still a best-effort defense: the spec acknowledges that 0-RTT is
-/// inherently replayable across servers that do not share state.
-#[derive(Clone, Default)]
+/// Every server has one. Unless [`ConfigBuilder::replay_window`] installs
+/// another, a server uses the process-wide window ([`ReplayWindow::shared`]),
+/// so two separately built configurations accepting the same ticket key
+/// still refuse each other's replays. A window of its own is for a server
+/// whose tickets no other configuration in the process can open, or one
+/// that needs a different capacity.
+///
+/// Entries live for the longest a captured flight can still pass the §8.2
+/// ticket-age freshness check (twice the allowed ticket-age deviation plus a
+/// second), and only *expired* entries are ever evicted. When the set is
+/// full of live entries, 0-RTT is refused (1-RTT fallback, reported as
+/// `TlsReplayWindowFull`) rather than making room: evicting a live binder
+/// to admit a new one would let an attacker with a single valid ticket
+/// flood the window with fresh binders, flush a victim's binder, and replay
+/// the victim's captured early data. This is still a best-effort defense:
+/// the spec acknowledges that 0-RTT is inherently replayable across
+/// processes and servers that do not share state.
+///
+/// [`ConfigBuilder::replay_window`]: crate::tls::ConfigBuilder::replay_window
+#[derive(Clone)]
 pub struct ReplayWindow {
     inner: Arc<Mutex<ReplayWindowInner>>,
 }
 
-/// How long a binder stays in the [`ReplayWindow`]. RFC 8446 §8.2 admits a
-/// ClientHello whose reported ticket age is within
-/// [`MAX_TICKET_AGE_DEVIATION_MS`] of the server's expected age; the
-/// reported age is fixed in the captured flight while the expected age
-/// grows with time, so a flight first accepted with its age a full
-/// deviation *ahead* of expectation stays acceptable until it is a full
-/// deviation *behind* - `2 × MAX_TICKET_AGE_DEVIATION_MS` after first sight.
-/// The extra second covers the one-second granularity of the ticket's
-/// creation timestamp. Past that, the freshness check alone rejects the
-/// replay and the entry is dead weight.
-const REPLAY_WINDOW_RETENTION_MS: u64 = 2 * MAX_TICKET_AGE_DEVIATION_MS + 1_000;
-
-/// Default [`ReplayWindow`] capacity: live binders it holds before 0-RTT is
-/// refused for lack of room. Sized so that saturating it costs an attacker
-/// this many handshakes per [`REPLAY_WINDOW_RETENTION_MS`] (each one a full
-/// binder verification on the server) while keeping the worst-case footprint
-/// at a few megabytes.
-const REPLAY_WINDOW_DEFAULT_CAPACITY: usize = 16 * 1024;
+impl core::fmt::Debug for ReplayWindow {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ReplayWindow(..)")
+    }
+}
 
 struct ReplayWindowInner {
-    seen: std::collections::HashSet<Vec<u8>>,
+    /// The binders held, each stored once and shared with `order`.
+    seen: std::collections::HashSet<Arc<[u8]>>,
     /// Insertion order, each with the instant its entry expires. Insertions
     /// are timestamped monotonically, so the front is always the oldest and
     /// expiry sweeps stop at the first live entry.
-    order: std::collections::VecDeque<(Vec<u8>, std::time::Instant)>,
+    order: std::collections::VecDeque<(Arc<[u8]>, std::time::Instant)>,
     cap: usize,
 }
 
-impl Default for ReplayWindowInner {
+impl Default for ReplayWindow {
     fn default() -> Self {
-        ReplayWindowInner {
-            seen: Default::default(),
-            order: Default::default(),
-            cap: REPLAY_WINDOW_DEFAULT_CAPACITY,
-        }
+        ReplayWindow::with_capacity(REPLAY_WINDOW_DEFAULT_CAPACITY)
     }
 }
 
 impl ReplayWindow {
-    /// A fresh anti-replay set with the default capacity
-    /// ([`REPLAY_WINDOW_DEFAULT_CAPACITY`] live binders).
+    /// A fresh anti-replay set of its own, with the default capacity (16 Ki
+    /// live binders).
     pub fn new() -> Self {
         ReplayWindow::default()
     }
 
-    /// A fresh anti-replay set holding at most `cap` live binders. Once full,
-    /// 0-RTT is refused until entries expire - size it for the expected
-    /// 0-RTT handshake rate over [`REPLAY_WINDOW_RETENTION_MS`].
-    #[allow(dead_code)] // not yet surfaced by the public connection wrapper
+    /// The process-wide window every server uses unless it was given one of
+    /// its own. Clones share one set.
+    pub fn shared() -> Self {
+        static SHARED: std::sync::OnceLock<ReplayWindow> = std::sync::OnceLock::new();
+        SHARED.get_or_init(ReplayWindow::new).clone()
+    }
+
+    /// A fresh anti-replay set holding at most `cap` live binders (at least
+    /// one). Once full, 0-RTT is refused until entries expire: size it for
+    /// the expected 0-RTT handshake rate over about 21 seconds.
     pub fn with_capacity(cap: usize) -> Self {
         ReplayWindow {
             inner: Arc::new(Mutex::new(ReplayWindowInner {
+                seen: Default::default(),
+                order: Default::default(),
                 cap: cap.max(1),
-                ..Default::default()
             })),
         }
+    }
+
+    /// Whether two handles share one set.
+    #[cfg(test)]
+    pub(crate) fn same_as(&self, other: &ReplayWindow) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     /// Records `binder` and returns whether it was a new entry. `true` means
@@ -143,14 +138,19 @@ impl ReplayWindow {
     /// window full of live binders, in which case 0-RTT is refused (fail
     /// closed) rather than a live binder evicted.
     fn check_and_insert_at(&self, binder: &[u8], now: std::time::Instant) -> bool {
-        let mut inner = self.inner.lock().expect("replay window poisoned");
+        // A panic may leave the expiry queue and the seen set out of sync.
+        // Refuse early data while allowing the handshake to proceed.
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
         // Sweep expired entries first: they can no longer pass the
         // freshness check, so they are only occupying capacity.
         while let Some((_, expiry)) = inner.order.front()
             && *expiry <= now
         {
-            let (old, _) = inner.order.pop_front().expect("front just observed");
-            inner.seen.remove(&old);
+            if let Some((old, _)) = inner.order.pop_front() {
+                inner.seen.remove(&old);
+            }
         }
         if inner.seen.contains(binder) {
             return false;
@@ -161,8 +161,9 @@ impl ReplayWindow {
             return false;
         }
         let expiry = now + std::time::Duration::from_millis(REPLAY_WINDOW_RETENTION_MS);
-        inner.seen.insert(binder.to_vec());
-        inner.order.push_back((binder.to_vec(), expiry));
+        let binder: Arc<[u8]> = Arc::from(binder);
+        inner.seen.insert(Arc::clone(&binder));
+        inner.order.push_back((binder, expiry));
         true
     }
 }
@@ -263,12 +264,11 @@ pub(crate) struct ServerConfig {
     /// not advertise it in NewSessionTickets and does not accept early
     /// data even if offered.
     max_early_data_size: u32,
-    /// Optional anti-replay set: a binder presented twice within the
+    /// The anti-replay set: a binder presented twice within the
     /// [`REPLAY_WINDOW_RETENTION_MS`] freshness horizon is refused for
-    /// 0-RTT, as is any binder while the set is full of live entries. The
-    /// same `ReplayWindow` should be shared across all `ServerConfig`s in
-    /// the same process.
-    replay_window: Option<ReplayWindow>,
+    /// 0-RTT, as is any binder while the set is full of live entries.
+    /// Defaults to the process-wide [`ReplayWindow::shared`].
+    replay_window: ReplayWindow,
     /// Client-certificate authentication policy. `None` (default) skips
     /// `CertificateRequest`: a server does not demand a client cert.
     client_auth: Option<ClientAuthPolicy>,
@@ -289,7 +289,7 @@ pub(crate) struct ServerConfig {
     pub(crate) clock: alloc::sync::Arc<dyn crate::tls::Clock>,
     /// Optional DER-encoded CRL to staple as a per-certificate extension
     /// on the leaf entry of the TLS 1.3 `Certificate` message
-    /// (purecrypto-private extension `0xFE10`). The client validates the
+    /// (this crate's private extension `0xFE10`). The client validates the
     /// stapled CRL against the chain it just verified and consults it for
     /// revocation. TLS 1.2 has no per-cert extension list in `Certificate`,
     /// so stapling is silently dropped for TLS 1.2 servers.
@@ -387,7 +387,7 @@ impl ServerConfig {
             ticket_key: None,
             ticket_lifetime: 7200,
             max_early_data_size: 0,
-            replay_window: None,
+            replay_window: ReplayWindow::shared(),
             client_auth: None,
             signature_policy: SignaturePolicy::modern(),
             crls: crate::tls::pki::CrlStore::new(),
@@ -655,8 +655,7 @@ impl ServerConfig {
     /// 7 days per RFC 8446 §4.6.1; defaults to two hours.
     #[allow(dead_code)] // not yet surfaced by the public connection wrapper
     pub fn with_ticket_lifetime(mut self, seconds: u32) -> Self {
-        const MAX: u32 = 7 * 24 * 60 * 60;
-        self.ticket_lifetime = seconds.min(MAX);
+        self.ticket_lifetime = seconds.min(crate::tls::limits::TICKET_LIFETIME_MAX);
         self
     }
 
@@ -670,9 +669,9 @@ impl ServerConfig {
     /// Anti-replay (RFC 8446 §8): the server always enforces the §8.2
     /// ticket-age freshness window (~10 s), which bounds how long a
     /// captured 0-RTT flight stays replayable but does NOT detect replays
-    /// inside that window. Deployments acting on early data should also
-    /// install a [`Self::with_replay_window`] shared across all server
-    /// instances that accept the same ticket key.
+    /// inside that window. The replay window does, within this process:
+    /// the process-wide one unless [`Self::with_replay_window`] installs
+    /// another.
     ///
     /// The freshness window needs a clock that advances, which here means
     /// the system clock (`std`). Under a pinned
@@ -687,11 +686,11 @@ impl ServerConfig {
         self
     }
 
-    /// Installs a [`ReplayWindow`] for 0-RTT anti-replay. The same window
-    /// should be shared across all `ServerConfig`s in the process so that a
-    /// binder seen in one connection blocks it in the next.
+    /// Replaces the process-wide [`ReplayWindow`] with `window`. Every
+    /// configuration that accepts the same ticket key must use the same one,
+    /// or a binder seen by one is not refused by the other.
     pub fn with_replay_window(mut self, window: ReplayWindow) -> Self {
-        self.replay_window = Some(window);
+        self.replay_window = window;
         self
     }
 
@@ -1837,7 +1836,7 @@ impl<R: RngCore> ServerConnection<R> {
         // `inappropriate_fallback` (86) alert, as the TLS 1.2 engine does
         // (`AlertDescription::INAPPROPRIATE_FALLBACK`).
         const TLS_FALLBACK_SCSV: super::super::codec::CipherSuite =
-            super::super::codec::CipherSuite(0x5600);
+            super::super::codec::CipherSuite(super::client12::TLS_FALLBACK_SCSV);
         if ch.cipher_suites.contains(&TLS_FALLBACK_SCSV)
             && let Some(sv_ext) = ext::find(&ch.extensions, ExtensionType::SUPPORTED_VERSIONS)
             && ext::client_offers_tls13(sv_ext).unwrap_or(false)
@@ -1872,7 +1871,7 @@ impl<R: RngCore> ServerConnection<R> {
 
         // 0-RTT acceptance precondition: PSK was selected, the client
         // offered early_data, and our policy is non-zero. Anti-replay: if a
-        // ReplayWindow is configured and this binder was seen, reject 0-RTT
+        // this binder was seen in the replay window, reject 0-RTT
         // (proceed with 1-RTT, the spec-compliant fallback). RFC 8446
         // §4.2.10 forbids 0-RTT after HRR, so on retry we hard-disable it.
         let client_offered_early = ext::find(&ch.extensions, ExtensionType::EARLY_DATA).is_some();
@@ -1889,9 +1888,11 @@ impl<R: RngCore> ServerConnection<R> {
             && client_offered_early
             && self.config.max_early_data_size > 0;
         if accept_early
-            && let Some(window) = self.config.replay_window.as_ref()
             && let Some(s) = psk_state.as_ref()
-            && !window.check_and_insert_at(&s.selected_binder, self.config.clock.monotonic())
+            && !self
+                .config
+                .replay_window
+                .check_and_insert_at(&s.selected_binder, self.config.clock.monotonic())
         {
             // Key the replay window on the binder of the *actually-selected*
             // identity (the first whose ticket decrypted), not `binders[0]`.
@@ -2838,7 +2839,7 @@ impl<R: RngCore> ServerConnection<R> {
                     // ever carries any. Two opt-in extensions today: the
                     // RFC 6066 §8 `status_request` carrying a stapled OCSP
                     // response (emitted only when the client offered the
-                    // extension), and the purecrypto-private CRL_RESPONSE
+                    // extension), and the crate-private CRL_RESPONSE
                     // staple.
                     with_len_u16(list, |b| {
                         if i == 0
@@ -3210,13 +3211,12 @@ impl<R: RngCore> ServerConnection<R> {
             &plain,
         )?;
         drop(plain);
-        // `NewSessionTicket.ticket` is `opaque ticket<1..2^16-1>`
-        // (RFC 8446 §4.6.1). A client leaf that still fits the plaintext's
-        // u16 `leaf_len` can push `nonce ‖ plaintext ‖ tag` past that, and
-        // the encoder's length assertion would then panic. Issue no ticket
-        // instead (sending none is always allowed in TLS 1.3); dropping the
-        // leaf would resume an authenticated session as an anonymous one.
-        if ticket.len() > MAX_NST_TICKET_LEN {
+        // A large client leaf makes a ticket no client could present again
+        // (see `MAX_SESSION_TICKET_LEN`, which is also well under the
+        // `opaque ticket<1..2^16-1>` wire field). Issue no ticket instead
+        // (sending none is always allowed in TLS 1.3); dropping the leaf
+        // would resume an authenticated session as an anonymous one.
+        if ticket.len() > MAX_SESSION_TICKET_LEN {
             self.pending_nst = false;
             return Ok(());
         }
@@ -3477,15 +3477,6 @@ struct AcceptedPsk {
     client_auth_secs: u64,
 }
 
-/// How many of the identities a ClientHello offers are looked at (RFC 8446
-/// §4.2.11 lets the server pick any one of them, so the rest are simply not
-/// candidates). Each candidate costs a ticket decryption - and, on a match,
-/// a binder computation over the whole ClientHello - before the client has
-/// proved anything, so the work an unauthenticated peer can demand per
-/// ClientHello is bounded here rather than by how many seven-byte
-/// identities fit into one.
-const MAX_PSK_IDENTITIES: usize = 16;
-
 /// The PSK binder for one identity (RFC 8446 §4.2.11.2):
 /// `HMAC(finished_key(binder_key), Transcript-Hash(prefix ‖ truncated CH))`,
 /// where `binder_key` is derived from the PSK's early secret under `label`
@@ -3520,11 +3511,6 @@ fn psk_binder(
     }
 }
 
-/// RFC 8446 §8.2: maximum allowed deviation, in milliseconds, between the
-/// client's reported ticket age and the server-side expected age before
-/// 0-RTT is refused. Covers the round-trip time of the ClientHello plus the
-/// one-second granularity of the ticket's embedded creation timestamp.
-const MAX_TICKET_AGE_DEVIATION_MS: u64 = 10_000;
 impl<R: RngCore> ServerConnection<R> {
     fn ticket_now(&self) -> Option<u64> {
         self.ticket_clock().map(|(now, _)| now)
@@ -3566,6 +3552,7 @@ impl<R: RngCore> ServerConnection<R> {
     fn ticket_seal_key(&self) -> Option<[u8; 32]> {
         let key = self.config.ticket_key.as_ref()?;
         let mut mac = Hmac::<Sha256>::new(key);
+        // A domain separator kept as first spelled; see `TICKET13_AAD`.
         mac.update(b"purecrypto tls13 ticket client-auth binding v1");
         match self.config.client_auth.as_ref() {
             None => mac.update(&[0u8]),
@@ -3882,10 +3869,10 @@ impl<R: RngCore> ServerConnection<R> {
 /// cryptographically domain-separated even though `Config::ticket_key`
 /// feeds both engines: a ticket minted by one can never authenticate under
 /// the other, regardless of how the plaintext happens to parse.
+/// The label's text names the library this crate was cut from. It stays:
+/// it is only a domain separator, and a new spelling would make every
+/// ticket already issued unreadable to the next build.
 pub(crate) const TICKET13_AAD: &[u8] = b"purecrypto tls13 ticket v1";
-/// Largest sealed ticket a `NewSessionTicket` can carry: the field is
-/// `opaque ticket<1..2^16-1>` (RFC 8446 §4.6.1).
-const MAX_NST_TICKET_LEN: usize = u16::MAX as usize;
 /// Leading byte of the TLS 1.3 ticket plaintext: format/version tag.
 /// `0x13` is the original layout; `0x14` adds the issuing `cipher_suite`
 /// right after `ticket_age_add` (RFC 8446 §4.6.1: 0-RTT is keyed under the
@@ -4296,7 +4283,7 @@ mod tests {
 
     fn test_server_config() -> ServerConfig {
         let key = rsa_test_key_a();
-        let name = DistinguishedName::common_name("purecrypto test server");
+        let name = DistinguishedName::common_name("straumr test server");
         let validity = Validity::new(
             Time::utc(2024, 1, 1, 0, 0, 0),
             Time::utc(2034, 1, 1, 0, 0, 0),
@@ -5515,6 +5502,8 @@ mod tests {
             "no NewSessionTicket for a huge leaf"
         );
         assert!(emit(u16::MAX as usize).is_empty());
+        // Over the ticket ceiling every client keeps to, though encodable.
+        assert!(emit(MAX_SESSION_TICKET_LEN).is_empty());
         // A leaf of a few KiB still gets its ticket.
         let out = emit(4096);
         let rec = read_record(&out).unwrap().unwrap();

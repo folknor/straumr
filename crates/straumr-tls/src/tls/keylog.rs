@@ -1,14 +1,14 @@
-//! `SSLKEYLOGFILE`-format key-material sink for TLS / DTLS.
+//! `SSLKEYLOGFILE`-format key-material sink for TLS.
 //!
 //! Wireshark, NSS, curl and friends use a de-facto file format known as
 //! `SSLKEYLOGFILE` to dump the per-handshake secrets needed to decrypt a
-//! captured TLS / DTLS trace offline. The format is one line per secret:
+//! captured TLS trace offline. The format is one line per secret:
 //!
 //! ```text
 //! <LABEL> <client_random_hex> <secret_hex>
 //! ```
 //!
-//! [`KeyLog`] is the trait every TLS / DTLS engine in this crate calls into
+//! [`KeyLog`] is the trait every TLS engine in this crate calls into
 //! when it derives a logged secret. The sink is registered once, on the
 //! [`super::Config`], and the engine invokes
 //! [`KeyLog::log`] right after each derivation. When no sink is registered
@@ -19,12 +19,12 @@
 //!
 //! | label | scope |
 //! |---|---|
-//! | `CLIENT_RANDOM` | TLS 1.2 / DTLS 1.2: the 48-byte master secret |
-//! | `CLIENT_HANDSHAKE_TRAFFIC_SECRET` | TLS 1.3 / DTLS 1.3 |
-//! | `SERVER_HANDSHAKE_TRAFFIC_SECRET` | TLS 1.3 / DTLS 1.3 |
-//! | `CLIENT_TRAFFIC_SECRET_0` | TLS 1.3 / DTLS 1.3 application secret |
-//! | `SERVER_TRAFFIC_SECRET_0` | TLS 1.3 / DTLS 1.3 application secret |
-//! | `EXPORTER_SECRET` | TLS 1.3 / DTLS 1.3 exporter master secret |
+//! | `CLIENT_RANDOM` | TLS 1.2: the 48-byte master secret |
+//! | `CLIENT_HANDSHAKE_TRAFFIC_SECRET` | TLS 1.3 |
+//! | `SERVER_HANDSHAKE_TRAFFIC_SECRET` | TLS 1.3 |
+//! | `CLIENT_TRAFFIC_SECRET_0` | TLS 1.3 application secret |
+//! | `SERVER_TRAFFIC_SECRET_0` | TLS 1.3 application secret |
+//! | `EXPORTER_SECRET` | TLS 1.3 exporter master secret |
 //! | `CLIENT_EARLY_TRAFFIC_SECRET` | TLS 1.3 0-RTT |
 //!
 //! The convenience implementation [`WriterKeyLog`] wraps any
@@ -89,11 +89,12 @@ impl<W: std::io::Write + Send> KeyLog for WriterKeyLog<W> {
         use straumr_diagnostics::{Event, report};
         // Key logging stays best effort. Report only local I/O kinds after
         // releasing the writer lock, without the line, label or destination.
-        let (write, flush) = if let Ok(mut w) = self.writer.lock() {
-            (w.write_all(line.as_bytes()), w.flush())
-        } else {
-            report!(Event::TlsKeyLogUnavailable);
-            return;
+        let (write, flush) = {
+            let mut writer = self
+                .writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (writer.write_all(line.as_bytes()), writer.flush())
         };
         for error in [write.err(), flush.err()].into_iter().flatten() {
             report!(Event::TlsKeyLogFailed { kind: error.kind() });
@@ -120,11 +121,11 @@ impl<W: std::io::Write + Send> KeyLog for WriterKeyLog<W> {
 /// that user - still its owner - can read the secrets back (or simply
 /// restore the mode). Such a file is refused, before its mode is touched.
 /// "This process" means the user id new files are created with, which is
-/// read off a short-lived, owner-only probe file created next to `path`
-/// (or, when that directory is not writable, in
-/// [`std::env::temp_dir`]); the crate has no `libc` dependency to ask the
-/// kernel directly. If no probe file can be created at all, a pre-existing
-/// `path` is refused. A file this call creates needs no probe.
+/// read off a short-lived, owner-only probe file created next to `path`;
+/// the crate has no `libc` dependency to ask the kernel directly. Nothing is
+/// created anywhere else: if the directory holding `path` is not writable, a
+/// pre-existing `path` is refused (let this call create the file, or make
+/// the directory writable). A file this call creates needs no probe.
 ///
 /// On other platforms there is no ownership check: the protection there is
 /// the symlink and regular-file checks only.
@@ -219,28 +220,25 @@ fn check_owner(file_uid: u32, process_uid: u32, nlink: u64) -> std::io::Result<(
 /// metadata of a file this process has just created: an owner-only probe
 /// file made with `O_CREAT | O_EXCL` under a name nobody else can have
 /// prepared, examined through its open handle, and removed again. The probe
-/// goes in `path`'s own directory first, so that any id translation the
-/// filesystem applies (an id-mapped or squashing mount) applies to both
-/// files alike, and in [`std::env::temp_dir`] when that directory is not
-/// writable (a keylog file pre-created for an unprivileged service). An
-/// error is returned when neither works; the caller then refuses the file.
+/// goes in `path`'s own directory, the one the caller named, so that any id
+/// translation the filesystem applies (an id-mapped or squashing mount)
+/// applies to both files alike. An error is returned when it cannot be
+/// created; the caller then refuses the file.
 #[cfg(unix)]
 fn file_creation_uid(path: &std::path::Path) -> std::io::Result<u32> {
     let beside = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => std::path::PathBuf::from("."),
     };
-    probe_uid_in(&beside)
-        .or_else(|_| probe_uid_in(&std::env::temp_dir()))
-        .map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                alloc::format!(
-                    "keylog file already exists and its ownership cannot be checked \
+    probe_uid_in(&beside).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            alloc::format!(
+                "keylog file already exists and its ownership cannot be checked \
                      (no probe file could be created: {e}); refusing to write secrets to it"
-                ),
-            )
-        })
+            ),
+        )
+    })
 }
 
 /// Creates an owner-only file in `dir`, returns the uid it was created
@@ -289,111 +287,60 @@ fn probe_uid_in(dir: &std::path::Path) -> std::io::Result<u32> {
 /// the `libc` crate's per-target definitions). Getting one wrong is not
 /// harmless: on Linux the bit means something else on other architectures
 /// (`O_LARGEFILE` on arm / aarch64), so the open would quietly follow links.
+///
+/// One match, first arm wins, one fallback: a target nobody listed gets
+/// `None`. `o_nofollow_flag_refuses_links_by_itself` checks the value
+/// against the kernel wherever the tests run.
 #[cfg(unix)]
 fn o_nofollow() -> Option<i32> {
     // Linux / Android: the value is per architecture. arm, aarch64,
     // powerpc(64) and m68k use 0o100000 (there 0o400000 is `O_LARGEFILE`
     // or `O_DIRECT`, which would silently follow links); the asm-generic
     // value 0o400000 holds for the rest Rust targets (sparc and mips spell
-    // it 0x20000 in their own headers - the same number). An architecture
-    // not listed gets `None` and the symlink pre-check alone.
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
+    // it 0x20000 in their own headers - the same number).
+    core::cfg_select! {
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "m68k"
+            )
+        ) => Some(0o100000),
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "loongarch64",
+                target_arch = "s390x",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "mips32r6",
+                target_arch = "mips64r6",
+                target_arch = "sparc",
+                target_arch = "sparc64",
+                target_arch = "csky",
+                target_arch = "hexagon"
+            )
+        ) => Some(0o400000),
+        any(target_os = "solaris", target_os = "illumos") => Some(0o400000),
         any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "m68k"
-        )
-    ))]
-    {
-        Some(0o100000)
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "riscv32",
-            target_arch = "riscv64",
-            target_arch = "loongarch64",
-            target_arch = "s390x",
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_arch = "mips32r6",
-            target_arch = "mips64r6",
-            target_arch = "sparc",
-            target_arch = "sparc64",
-            target_arch = "csky",
-            target_arch = "hexagon"
-        )
-    ))]
-    {
-        Some(0o400000)
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "m68k",
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "riscv32",
-            target_arch = "riscv64",
-            target_arch = "loongarch64",
-            target_arch = "s390x",
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_arch = "mips32r6",
-            target_arch = "mips64r6",
-            target_arch = "sparc",
-            target_arch = "sparc64",
-            target_arch = "csky",
-            target_arch = "hexagon"
-        ))
-    ))]
-    {
-        None
-    }
-    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
-    {
-        Some(0o400000)
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "netbsd",
-        target_os = "openbsd"
-    ))]
-    {
-        Some(0x0100)
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "solaris",
-        target_os = "illumos",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "netbsd",
-        target_os = "openbsd"
-    )))]
-    {
-        None
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        ) => Some(0x0100),
+        _ => None,
     }
 }
 
@@ -558,7 +505,8 @@ mod tests {
     }
 
     /// The probe reports the uid this process creates files with: the same
-    /// one an ordinary file it creates carries, from either probe location.
+    /// one an ordinary file it creates carries. Nothing is probed outside the
+    /// directory the caller named.
     #[cfg(unix)]
     #[test]
     fn file_creation_uid_matches_files_this_process_creates() {
@@ -570,11 +518,8 @@ mod tests {
         let uid = std::fs::metadata(&mine).unwrap().uid();
         assert_eq!(probe_uid_in(dir).unwrap(), uid);
         assert_eq!(file_creation_uid(&mine).unwrap(), uid);
-        // A directory that does not exist: falls back to the temp dir.
-        assert_eq!(
-            file_creation_uid(&dir.join("missing").join("x.log")).unwrap(),
-            uid
-        );
+        // A directory that does not exist: refused, never probed elsewhere.
+        assert!(file_creation_uid(&dir.join("missing").join("x.log")).is_err());
         assert!(probe_uid_in(&dir.join("missing")).is_err());
         assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1, "probes removed");
     }

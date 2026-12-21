@@ -289,7 +289,7 @@ impl RecordCrypter {
         self.seq += 1;
 
         // RFC 8446 §5.4 counts the type and all padding in the bound.
-        if buf.len() > (1 << 14) + 1 {
+        if buf.len() > usize::from(crate::tls::codec::extension::RECORD_SIZE_LIMIT_MAX) {
             return Err(Error::RecordOverflow);
         }
 

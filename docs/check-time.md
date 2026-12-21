@@ -9,9 +9,9 @@ or a slow test in a library's unit tests.
 - **The test sweep enables every feature.** The workspace script compares
   the package and feature lists in the `all` sweep against the manifests.
   Separate clippy sweeps build defaults, no defaults, server web and stub,
-  and the ureq connector without bundled roots. Windows MSVC and AArch64
-  Linux musl sweeps require the corresponding rustup standard libraries.
-  Cross-target sweeps type-check their targets and run no target binaries.
+  and the ureq connector without bundled roots. The gate checks the host target.
+  Two filtered TLS unit-test lanes exercise dispatch with the portable and
+  Sandy Bridge runtime masks.
 - **Local test defaults.** An unqualified `brokkr test` selects
   `straumr-server`. The dev profile optimizes dependencies at level 2 to
   reduce test execution time.
