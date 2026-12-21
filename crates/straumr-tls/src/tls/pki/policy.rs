@@ -256,7 +256,12 @@ impl<'a> PolicyState<'a> {
     pub fn intermediate(&mut self, policies: &'a Policies, self_issued: bool) -> Result<(), Error> {
         self.process(policies, self_issued)?;
         if !policies.mappings.is_empty() {
-            process_mappings(&mut self.tree, &policies.mappings, self.mapping > 0);
+            process_mappings(
+                &mut self.tree,
+                &policies.mappings,
+                self.mapping > 0,
+                self.max_nodes,
+            )?;
         }
         // §6.1.4(h)-(j). Rollover CAs still impose their own limits.
         if !self_issued {
@@ -391,9 +396,14 @@ fn push_node<'a>(
 }
 
 /// RFC 5280 §6.1.4(b).
-fn process_mappings<'a>(tree: &mut PolicyTree<'a>, mappings: &'a [(Oid, Oid)], allowed: bool) {
+fn process_mappings<'a>(
+    tree: &mut PolicyTree<'a>,
+    mappings: &'a [(Oid, Oid)],
+    allowed: bool,
+    max_nodes: usize,
+) -> Result<(), Error> {
     if allowed {
-        apply_policy_mappings(tree, mappings);
+        apply_policy_mappings(tree, mappings, max_nodes)?;
     } else {
         // Mapping is inhibited: RFC 5280 §6.1.4(b)(2) - delete each node
         // of depth i whose valid_policy is an issuerDomainPolicy that is
@@ -434,27 +444,50 @@ fn process_mappings<'a>(tree: &mut PolicyTree<'a>, mappings: &'a [(Oid, Oid)], a
         tree.nodes = survive;
         tree.prune();
     }
+    Ok(())
 }
 
-/// RFC 5280 §6.1.4(b)(1): apply policy mappings to the current leaf row. For
-/// each leaf node whose valid_policy is an issuerDomainPolicy `idp`, set its
-/// expected_policy_set to the set of subjectDomainPolicies that `idp` maps to.
-fn apply_policy_mappings<'a>(tree: &mut PolicyTree<'a>, mappings: &'a [(Oid, Oid)]) {
-    let d = tree.depth;
-    for i in 0..tree.nodes.len() {
-        if tree.nodes[i].depth != d {
-            continue;
-        }
-        let vp = tree.nodes[i].valid_policy;
-        let subjects: Vec<&[u64]> = mappings
-            .iter()
-            .filter(|(idp, _)| idp.as_slice() == vp)
-            .map(|(_, sdp)| sdp.as_slice())
-            .collect();
-        if !subjects.is_empty() {
-            tree.nodes[i].expected_policy_set = subjects;
+/// RFC 5280 §6.1.4(b)(1). Group by issuer before editing the row so a
+/// synthesized node gets the entire set, even for interleaved mappings.
+fn apply_policy_mappings<'a>(
+    tree: &mut PolicyTree<'a>,
+    mappings: &'a [(Oid, Oid)],
+    max_nodes: usize,
+) -> Result<(), Error> {
+    use alloc::collections::{BTreeMap, BTreeSet};
+    let mut by_issuer = BTreeMap::<&[u64], BTreeSet<&[u64]>>::new();
+    for (issuer, subject) in mappings {
+        by_issuer.entry(issuer).or_default().insert(subject);
+    }
+    // anyPolicy cannot be mapped, so the sole anyPolicy node, if
+    // present, is a child of the previous row's anyPolicy node.
+    let mut any_parent = None;
+    let mut matched = BTreeSet::new();
+    for node in tree.nodes.iter_mut().filter(|n| n.depth == tree.depth) {
+        if node.valid_policy == oid::ANY_POLICY {
+            any_parent = Some(node.parent);
+        } else if let Some(subjects) = by_issuer.get(node.valid_policy) {
+            node.expected_policy_set = subjects.iter().copied().collect();
+            matched.insert(node.valid_policy);
         }
     }
+    if let Some(parent) = any_parent {
+        for (issuer, subjects) in by_issuer {
+            if !matched.contains(issuer) {
+                push_node(
+                    max_nodes,
+                    &mut tree.nodes,
+                    Node {
+                        valid_policy: issuer,
+                        expected_policy_set: subjects.into_iter().collect(),
+                        parent,
+                        depth: tree.depth,
+                    },
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// RFC 5280 §6.1.5(g). Only branches reaching the leaf count. Read
@@ -874,6 +907,57 @@ mod tests {
     }
 
     #[test]
+    fn mapping_through_any_policy_preserves_the_issuer_domain() {
+        for subject in [POLICY_B, POLICY_C] {
+            let (store, chain) = build_chain(
+                &[
+                    extension::certificate_policies(&[oid::ANY_POLICY]),
+                    extension::policy_mappings(&[(POLICY_A, POLICY_B), (POLICY_A, POLICY_C)]),
+                ],
+                &[extension::certificate_policies(&[subject])],
+            );
+            let mut opts = PolicyOptions::require(&[POLICY_A]);
+            verify(&store, &chain, &opts).unwrap();
+            // The concrete match takes precedence over anyPolicy fallback.
+            assert_eq!(
+                verify(&store, &chain, &PolicyOptions::require(&[subject])),
+                Err(Error::BadCertificate)
+            );
+            opts.inhibit_policy_mapping = true;
+            assert_eq!(verify(&store, &chain, &opts), Err(Error::BadCertificate));
+            opts.initial_policies = Some(vec![subject.to_vec()]);
+            verify(&store, &chain, &opts).unwrap();
+        }
+    }
+
+    #[test]
+    fn mapped_siblings_share_the_tree_cap_and_do_not_duplicate_existing_nodes() {
+        let opts = PolicyOptions::require(&[POLICY_A]);
+        let policies = Policies {
+            oids: vec![oid::ANY_POLICY.to_vec(), POLICY_B.to_vec()],
+            mappings: vec![
+                (POLICY_A.to_vec(), POLICY_B.to_vec()),
+                (POLICY_B.to_vec(), POLICY_C.to_vec()),
+                (POLICY_A.to_vec(), POLICY_C.to_vec()),
+            ],
+            limits: PolicyLimits::default(),
+        };
+        let state = |cap| PolicyState::new(&opts, PolicyLimits::default(), cap).unwrap();
+        // Root, anyPolicy and B fill three slots. Only A needs a new node.
+        assert_eq!(
+            state(3).intermediate(&policies, false),
+            Err(Error::BadCertificate)
+        );
+        let mut allowed = state(4);
+        allowed.intermediate(&policies, false).unwrap();
+        assert_eq!(allowed.tree.nodes.len(), 4);
+        let sibling = &allowed.tree.nodes[3];
+        assert_eq!(sibling.parent, 0);
+        assert_eq!(sibling.valid_policy, POLICY_A);
+        assert_eq!(sibling.expected_policy_set, [POLICY_B, POLICY_C]);
+    }
+
+    #[test]
     fn inhibit_policy_mapping_blocks_translation() {
         // Same mapping shape, but mapping is inhibited from the start. The
         // issuer-domain POLICY_B node is deleted when the mapping would apply,
@@ -975,7 +1059,7 @@ mod tests {
         };
 
         let mappings = [(POLICY_B.to_vec(), POLICY_A.to_vec())];
-        process_mappings(&mut tree, &mappings, false);
+        process_mappings(&mut tree, &mappings, false, 3).unwrap();
 
         // Node 0 stays at index 0; old node 2 moves to index 1 and its parent
         // (old 0) must remap to 0 - which it still does here, but the link is

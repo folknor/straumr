@@ -20,15 +20,6 @@ use crate::rsa::{RsaPrivateKey, RsaPublicKey};
 
 const PEM_LABEL: &str = "CERTIFICATE";
 
-/// Upper bound on the `PolicyInformation` entries accepted in one
-/// `certificatePolicies` extension, and on the pairs accepted in one
-/// `policyMappings` extension. Both feed RFC 5280 §6.1 policy-tree
-/// processing, whose growth is the product of these counts across the path
-/// (see `tls::pki::policy::MAX_POLICY_TREE_NODES`); bounding the per-cert
-/// fan-out keeps the parse itself, and the transient work before the tree
-/// cap fires, small. Real certificates carry a handful of entries.
-const MAX_POLICY_ENTRIES: usize = 256;
-
 /// Upper bound on the number of entries accepted in a certificate's
 /// `extensions` field.
 ///
@@ -44,7 +35,7 @@ const MAX_POLICY_ENTRIES: usize = 256;
 /// twenty extensions (the CA/Browser Forum profile lists about a dozen), so
 /// 64 leaves room for issuer-specific extensions. CSRs use the same
 /// limit for the extensions they request. CRLs carry a smaller set.
-pub(super) const MAX_CERT_EXTENSIONS: usize = 64;
+pub(super) const MAX_CERT_EXTENSIONS: usize = super::limits::VERIFY_LIMITS.certificate_extensions;
 
 /// A parsed/owned X.509 certificate, stored as its DER encoding.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1145,7 +1136,7 @@ impl Certificate {
                     {
                         return Err(Error::Malformed);
                     }
-                    if oids.len() >= MAX_POLICY_ENTRIES {
+                    if oids.len() >= super::limits::VERIFY_LIMITS.policy_entries {
                         return Err(Error::Malformed);
                     }
                     oids.push(pid);
@@ -1204,7 +1195,7 @@ impl Certificate {
                     {
                         return Err(Error::Malformed);
                     }
-                    if pairs.len() >= MAX_POLICY_ENTRIES {
+                    if pairs.len() >= super::limits::VERIFY_LIMITS.policy_entries {
                         return Err(Error::Malformed);
                     }
                     pairs.push((issuer, subject));

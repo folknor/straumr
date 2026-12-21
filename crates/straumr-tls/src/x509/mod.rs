@@ -12,6 +12,7 @@ pub(crate) mod cert;
 mod crl;
 mod csr;
 pub mod extension;
+pub(crate) mod limits;
 mod name;
 pub mod ocsp;
 mod privkey;
@@ -34,7 +35,8 @@ pub(crate) use name::decode_directory_string;
 pub(crate) use name::email_addresses_in_name;
 pub use ocsp::{
     OcspCertStatus, OcspCheckOptions, OcspRequest, OcspRequestBuilder, OcspResponse,
-    OcspResponseBuilder, OcspResponseStatus, OcspSingleResponse, PreparedOcsp,
+    OcspResponseBuilder, OcspResponseStatus, OcspSigner, OcspSingleResponse, PreparedOcsp,
+    VerifiedStaple,
 };
 pub use privkey::{AnyPrivateKey, Pkcs8ReadOptions};
 pub use pubkey::{AnyPublicKey, PssHash, PssParams, PssRestriction};

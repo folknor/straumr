@@ -24,7 +24,7 @@
 //! [`verify_hostname`] separately matches the end-entity certificate against
 //! the expected DNS or IP subject alternative name.
 
-use super::crls::CrlStore;
+use super::crls::{Coverage, CrlStore};
 use super::store::{RootCertStore, TrustAnchor};
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::Error;
@@ -33,6 +33,14 @@ use crate::x509::{
     cert::CaRole, oid,
 };
 use alloc::vec::Vec;
+
+/// The selected issuer and the path signature allowance available for the
+/// single leaf staple. TLS 1.2 can receive it in a later handshake message.
+#[derive(Debug)]
+pub(crate) struct LeafIssuer {
+    pub(super) identity: IssuerIdentity,
+    pub(super) signatures: super::search::SignatureWork,
+}
 
 /// The identity of the certificate that issued the end-entity certificate of
 /// a validated chain - what an OCSP `CertID` (RFC 6960 §4.1.1) and a
@@ -45,22 +53,22 @@ use alloc::vec::Vec;
 /// leaf's issuer; this value carries the *actual* issuer - the in-chain
 /// certificate that signed the leaf, or the matched trust anchor.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LeafIssuer {
+pub(super) struct IssuerIdentity {
     /// The issuer's subject `Name` - full DER TLV, byte-exact as encoded in
     /// the issuing certificate (what `issuerNameHash` is computed over).
-    pub(crate) name_der: Vec<u8>,
+    pub(super) name_der: Vec<u8>,
     /// The issuer's `SubjectPublicKeyInfo` - full DER TLV, byte-exact as
     /// encoded in the issuing certificate (its `subjectPublicKey` BIT STRING
     /// content is what `issuerKeyHash` is computed over).
-    pub(crate) spki_der: Vec<u8>,
+    pub(super) spki_der: Vec<u8>,
     /// The issuer's keyUsage, which decides whether a CRL it signed
     /// can speak for a delegated OCSP responder it certified.
-    pub(crate) key_usage: KeyUsage,
+    pub(super) key_usage: KeyUsage,
 }
 
-impl LeafIssuer {
+impl IssuerIdentity {
     pub(super) fn from_anchor(anchor: &TrustAnchor) -> Self {
-        LeafIssuer {
+        IssuerIdentity {
             name_der: anchor.subject_der.clone(),
             spki_der: anchor.spki_der.clone(),
             key_usage: anchor.key_usage,
@@ -68,7 +76,7 @@ impl LeafIssuer {
     }
 
     pub(super) fn from_cert(cert: &Certificate) -> Result<Self, Error> {
-        Ok(LeafIssuer {
+        Ok(IssuerIdentity {
             name_der: cert
                 .subject_der()
                 .map_err(|_| Error::BadCertificate)?
@@ -97,7 +105,7 @@ pub(crate) fn spki_key(
 }
 
 /// The result of a successful chain verification.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct VerifiedChain {
     /// The end-entity (leaf) public key - the key whose possession the peer
     /// proves in its `CertificateVerify`.
@@ -332,29 +340,9 @@ fn verify_chain_inner(
 /// Decides the revocation status of `cert` from the CRLs in `crls` that
 /// name its issuer (RFC 5280 §6.3).
 ///
-/// Configuring a CRL for an issuer is what asks for revocation checking of
-/// the certificates it signed, so the rule has three outcomes:
-///
-/// * No CRL in the store names the issuer: nothing was asked, `Ok`.
-/// * At least one of them is *usable* - signed by `issuer_key` under an
-///   algorithm `policy` permits, current at `now` (`thisUpdate <= now`, and
-///   `now <= nextUpdate` when present), and carrying the `cRLNumber` RFC 5280
-///   §5.2.3 requires: the cert is revoked ([`Error::CertificateRevoked`]) if
-///   any usable CRL lists its serial, otherwise `Ok`.
-/// * CRLs name the issuer but none is usable, or the issuer's keyUsage
-///   withholds `cRLSign` (§4.2.1.3, §6.3.3(f)), so none can be: the status
-///   is undetermined and the path fails closed with
-///   [`Error::BadCertificate`]. A forged, stale or future-dated list cannot
-///   hide a revocation, which is what rustls-webpki (unknown status denied)
-///   and OpenSSL (`unable to get CRL`, `CRL has expired`) do as well.
-///
-/// The store only ever holds complete CRLs: a delta CRL or one with an
-/// issuingDistributionPoint is refused when it is added, so "names the
-/// issuer" means "claims to cover every certificate the issuer signed".
-///
-/// `issuer_key_usage` is the issuer's keyUsage, whether it is an
-/// intermediate or the trust anchor. CRL signatures consume the same shared
-/// work allowance as path signatures.
+/// The store decides whether coverage applies. Once requested, at
+/// least one list must be current, numbered and signed under the issuer
+/// key and policy. Any usable list can establish revocation.
 pub(super) fn check_revocation(
     cert: &Certificate,
     issuer_key: &AnyPublicKey,
@@ -362,21 +350,17 @@ pub(super) fn check_revocation(
     crls: &CrlStore,
     now: Option<&Time>,
     policy: &SignaturePolicy,
-    work: &mut super::search::Work,
+    work: &mut super::search::SignatureWork,
 ) -> Result<(), Error> {
     let cert_issuer = cert.issuer_der().map_err(|_| Error::BadCertificate)?;
     let serial = cert.serial_number().map_err(|_| Error::BadCertificate)?;
-    let mut candidates = crls.crls_with_issuer(cert_issuer).peekable();
-    if candidates.peek().is_none() {
+    let Coverage::Lists(candidates) = crls.coverage(cert_issuer, issuer_key_usage)? else {
         return Ok(());
-    }
-    if !issuer_key_usage.permits(KeyUsageBit::CrlSign) {
-        return Err(Error::BadCertificate);
-    }
-    let issuer_spki = issuer_key.to_spki_der();
+    };
+    let issuer_digest = crate::hash::sha256(&issuer_key.to_spki_der());
     let mut usable = false;
     use straumr_diagnostics::{CrlRejection, Event, report};
-    for (index, crl) in candidates {
+    for (id, crl) in candidates {
         // RFC 5280 §5.1.1.2: the CRL's `signatureAlgorithm` must be one we
         // accept under `policy` - the same whitelist that gates cert-chain
         // signatures.
@@ -400,7 +384,7 @@ pub(super) fn check_revocation(
                 continue;
             }
         }
-        if !work.check_crl(index, crl, issuer_key, &issuer_spki)? {
+        if !work.check_crl(id, crl, issuer_key, issuer_digest)? {
             report!(Event::TlsCrlSkipped(CrlRejection::InvalidSignature));
             continue;
         }
@@ -483,7 +467,7 @@ pub(super) fn check_names(
                 + set.uri.len()
                 + set.directory.len();
             work.comparisons = work.comparisons.saturating_add(names.saturating_mul(count));
-            if work.comparisons > 100_000 {
+            if work.comparisons > work.limits.comparisons {
                 return Err(Error::PathLimit);
             }
         }
@@ -924,7 +908,7 @@ fn atv_matches(name: &Atv<'_>, base: &Atv<'_>, fail_closed: bool) -> bool {
 
 /// Upper bound on the attributes of one RDN that [`rdn_matches`] pairs up;
 /// a larger RDN is treated as undecodable.
-const MAX_RDN_ATTRS: usize = 8;
+const MAX_RDN_ATTRS: usize = super::VERIFY_LIMITS.rdn_attributes;
 
 /// Whether two RDNs (sets of `AttributeTypeAndValue`) match: same number of
 /// attributes and a one-to-one pairing of matching attributes, irrespective
@@ -5969,7 +5953,7 @@ mod tests {
         // are exhausted. Only a self-issued rollover can still succeed.
         chain.push(rollover.to_der().to_vec());
         let issuer = leaf_issuer(&roots, &chain, &policy()).unwrap();
-        assert_eq!(issuer.spki_der, rollover.spki_der().unwrap());
+        assert_eq!(issuer.identity.spki_der, rollover.spki_der().unwrap());
         let other = DistinguishedName::common_name("Other CA");
         let ordinary = issue(6, &other, &[]);
         let chain = [

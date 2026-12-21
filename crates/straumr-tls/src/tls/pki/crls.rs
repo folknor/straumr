@@ -8,9 +8,9 @@
 //!   * If the store has no CRL naming a cert's issuer, nothing asked for
 //!     that issuer to be checked and the cert is not considered revoked.
 //!   * If CRLs naming the issuer are present, at least one must be usable -
-//!     signed by the issuer key under the signature policy, current, and
-//!     carrying a `cRLNumber` - and the cert is rejected iff a usable one
-//!     lists it ([`CertificateRevocationList::is_revoked`]).
+//!     signed by an issuer permitted to sign CRLs under the key usage and
+//!     signature policy, current, and carrying a `cRLNumber`. Any usable
+//!     list can establish revocation ([`CertificateRevocationList::is_revoked`]).
 //!   * If none of them is usable, the status is undetermined and the path
 //!     fails closed. Only the party that configured or stapled the CRLs can
 //!     cause that, and it already decides whom it trusts.
@@ -22,7 +22,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::x509::{CertificateRevocationList, Error};
+use crate::x509::{CertificateRevocationList, Error, KeyUsage, KeyUsageBit};
 
 /// A set of CRLs against which peer certificate chains may be checked.
 ///
@@ -30,8 +30,9 @@ use crate::x509::{CertificateRevocationList, Error};
 /// and copied only when a shared store is added to. Lookups by issuer are
 /// indexed. The store is not capped: the configured CRLs come from the
 /// application, and a peer can add at most one stapled CRL to a connection
-/// (one extension of each type per certificate entry, within the 64 KiB an
-/// extension and the 128 KiB a handshake message may hold).
+/// (the leaf's CRL extension, bounded by the TLS extension length field
+/// and handshake message limit). CRL signature checks share the path
+/// verification budget.
 #[derive(Clone, Default)]
 pub struct CrlStore {
     crls: Arc<Vec<StoredCrl>>,
@@ -47,6 +48,18 @@ pub struct CrlStore {
 struct StoredCrl {
     crl: CertificateRevocationList,
     issuer_der: Vec<u8>,
+}
+
+/// The index identifies an entry within a store. Bind it to its DER hash
+/// as well because a later OCSP check takes a store separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CrlId(usize, [u8; 32]);
+
+type IndexedCrl<'a> = (CrlId, &'a CertificateRevocationList);
+
+pub(super) enum Coverage<I> {
+    NotRequested,
+    Lists(I),
 }
 
 impl CrlStore {
@@ -98,16 +111,24 @@ impl CrlStore {
         self.crls.is_empty()
     }
 
-    /// Iterates every CRL whose issuer `Name` DER matches `name_der`.
-    pub(crate) fn crls_with_issuer<'a>(
-        &'a self,
-        name_der: &'a [u8],
-    ) -> impl Iterator<Item = (usize, &'a CertificateRevocationList)> + 'a {
-        self.by_issuer
-            .get(name_der)
-            .into_iter()
-            .flatten()
-            .filter_map(|&index| self.crls.get(index).map(|stored| (index, &stored.crl)))
+    /// Only complete CRLs can enter the store (the parser rejects
+    /// delta and issuingDistributionPoint CRLs). A matching issuer name
+    /// therefore requests coverage for every certificate it signed. If
+    /// keyUsage forbids cRLSign the requested status is undetermined.
+    pub(super) fn coverage(
+        &self,
+        name_der: &[u8],
+        usage: KeyUsage,
+    ) -> Result<Coverage<impl Iterator<Item = IndexedCrl<'_>>>, crate::tls::Error> {
+        let Some(indices) = self.by_issuer.get(name_der) else {
+            return Ok(Coverage::NotRequested);
+        };
+        if !usage.permits(KeyUsageBit::CrlSign) {
+            return Err(crate::tls::Error::BadCertificate);
+        }
+        Ok(Coverage::Lists(indices.iter().map(|&index| {
+            (CrlId(index, self.digests[index]), &self.crls[index].crl)
+        })))
     }
 
     /// SHA-256 of every CRL's DER, in insertion order. Session-ticket
@@ -165,7 +186,10 @@ mod tests {
         assert_eq!(store.len(), 1);
 
         let dn_der = dn.to_der();
-        let found: Vec<_> = store.crls_with_issuer(&dn_der).collect();
+        let Coverage::Lists(lists) = store.coverage(&dn_der, KeyUsage::Absent).unwrap() else {
+            panic!("missing issuer coverage");
+        };
+        let found: Vec<_> = lists.collect();
         assert_eq!(found.len(), 1);
         // The CRL we get back is the one we stored (matches by signature).
         assert!(
@@ -175,9 +199,17 @@ mod tests {
                 .is_ok()
         );
 
-        // Lookups against a *different* DN find nothing.
+        let forbidden = KeyUsage::Present(crate::x509::KeyUsageBits::KEY_CERT_SIGN);
+        assert!(matches!(
+            store.coverage(&dn_der, forbidden),
+            Err(crate::tls::Error::BadCertificate)
+        ));
+        // A usage restriction is irrelevant without a matching list.
         let other = DistinguishedName::common_name("nope").to_der();
-        assert_eq!(store.crls_with_issuer(&other).count(), 0);
+        assert!(matches!(
+            store.coverage(&other, forbidden),
+            Ok(Coverage::NotRequested)
+        ));
     }
 
     #[test]

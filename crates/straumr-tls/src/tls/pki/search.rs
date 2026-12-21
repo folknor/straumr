@@ -1,15 +1,17 @@
 //! Bounded path construction. Each branch shares the same work allowance.
 //! Only a complete, checked path may supply an OCSP issuer.
+use super::crls::CrlId;
 use super::policy::{Policies, PolicyState};
 use super::store::CaConstraints;
 use super::verify::*;
-use super::{CrlStore, PathBudget, PolicyOptions, RootCertStore, store::TrustAnchor};
+use super::{CrlStore, PolicyOptions, RootCertStore, store::TrustAnchor};
 use crate::{
     signature_registry::SignaturePolicy,
     tls::Error,
     x509::{
         AnyPublicKey, CaStatus, Certificate, ExtendedKeyUsageRole, KeyUsage, NameConstraints, Time,
         cert::{CaRole, anchor_allows_path},
+        limits::{VERIFY_LIMITS, VerifyLimits},
     },
 };
 use alloc::vec::Vec;
@@ -40,47 +42,36 @@ pub(super) struct Search<'a> {
 
 type Fingerprint = [u8; 32];
 
-#[derive(Default)]
 pub(super) struct Work {
-    budget: PathBudget,
+    pub limits: &'static VerifyLimits,
     edges: Vec<(usize, Fingerprint, bool)>,
-    crls: Vec<(usize, Fingerprint, bool)>,
+    signatures: SignatureWork,
     expansions: usize,
     closures: usize,
     pub comparisons: usize,
 }
 
 impl Work {
+    fn new() -> Self {
+        Self {
+            limits: &VERIFY_LIMITS,
+            edges: Vec::new(),
+            signatures: SignatureWork {
+                remaining: VERIFY_LIMITS.signatures,
+                crls: Vec::new(),
+            },
+            expansions: 0,
+            closures: 0,
+            comparisons: 0,
+        }
+    }
+
     fn expand(&mut self) -> Result<(), Error> {
         self.expansions += 1;
-        if self.expansions > self.budget.expansions {
+        if self.expansions > self.limits.expansions {
             return Err(Error::PathLimit);
         }
         Ok(())
-    }
-
-    fn charge(&self) -> Result<(), Error> {
-        if self.edges.len() + self.crls.len() >= self.budget.signatures {
-            return Err(Error::PathLimit);
-        }
-        Ok(())
-    }
-
-    pub fn check_crl(
-        &mut self,
-        id: usize,
-        crl: &crate::x509::CertificateRevocationList,
-        key: &AnyPublicKey,
-        spki: &[u8],
-    ) -> Result<bool, Error> {
-        let digest = crate::hash::sha256(spki);
-        if let Some((_, _, ok)) = self.crls.iter().find(|(i, k, _)| *i == id && *k == digest) {
-            return Ok(*ok);
-        }
-        self.charge()?;
-        let ok = crl.verify_signature_with(key).is_ok();
-        self.crls.push((id, digest, ok));
-        Ok(ok)
     }
 
     fn signature(
@@ -98,7 +89,7 @@ impl Work {
         {
             *ok
         } else {
-            self.charge()?;
+            self.signatures.charge()?;
             let ok = verify_cert_against_issuer(cert, key, policy).is_ok();
             self.edges.push((child, digest, ok));
             ok
@@ -108,6 +99,37 @@ impl Work {
         } else {
             Err(Error::BadCertificate)
         }
+    }
+}
+
+/// Certificate edges and CRLs debit one allowance. Only the CRL memo
+/// is still useful after path selection, for a delegated OCSP responder.
+#[derive(Clone, Debug)]
+pub(super) struct SignatureWork {
+    remaining: usize,
+    crls: Vec<(CrlId, Fingerprint, bool)>,
+}
+
+impl SignatureWork {
+    fn charge(&mut self) -> Result<(), Error> {
+        self.remaining = self.remaining.checked_sub(1).ok_or(Error::PathLimit)?;
+        Ok(())
+    }
+
+    pub fn check_crl(
+        &mut self,
+        id: CrlId,
+        crl: &crate::x509::CertificateRevocationList,
+        key: &AnyPublicKey,
+        digest: Fingerprint,
+    ) -> Result<bool, Error> {
+        if let Some((_, _, ok)) = self.crls.iter().find(|(i, k, _)| *i == id && *k == digest) {
+            return Ok(*ok);
+        }
+        self.charge()?;
+        let ok = crl.verify_signature_with(key).is_ok();
+        self.crls.push((id, digest, ok));
+        Ok(ok)
     }
 }
 
@@ -127,13 +149,13 @@ impl<'a> PathState<'a> {
     fn anchor(
         search: &'a Search<'_>,
         anchor: &'a TrustAnchor,
-        budget: &PathBudget,
+        limits: &VerifyLimits,
     ) -> Result<Self, Error> {
         let mut state = Self {
             path: Vec::new(),
             remaining: u32::MAX,
             names: Vec::new(),
-            policies: PolicyState::new(search.options, anchor.policy_limits, budget.policy_nodes)?,
+            policies: PolicyState::new(search.options, anchor.policy_limits, limits.policy_nodes)?,
             purpose: search.purpose,
         };
         state.constrain(&anchor.constraints)?;
@@ -176,7 +198,7 @@ impl<'a> PathState<'a> {
 
     fn finish(&self, leaf: &'a Candidate, work: &mut Work) -> Result<(), Error> {
         work.closures += 1;
-        if work.closures > work.budget.closures {
+        if work.closures > work.limits.closures {
             return Err(Error::PathLimit);
         }
         check_names(
@@ -196,10 +218,10 @@ enum Issuer<'a> {
 }
 
 impl Issuer<'_> {
-    fn leaf_issuer(self) -> Result<LeafIssuer, Error> {
+    fn leaf_issuer(self) -> Result<IssuerIdentity, Error> {
         match self {
-            Self::Anchor(a) => Ok(LeafIssuer::from_anchor(a)),
-            Self::Intermediate(c) => LeafIssuer::from_cert(&c.cert),
+            Self::Anchor(a) => Ok(IssuerIdentity::from_anchor(a)),
+            Self::Intermediate(c) => IssuerIdentity::from_cert(&c.cert),
         }
     }
 }
@@ -278,12 +300,16 @@ impl Search<'_> {
                 }
             }
         }
-        let issuer = self
-            .search_anchors(&candidates, &rejected, kind, &mut Work::default())
+        let mut work = Work::new();
+        let identity = self
+            .search_anchors(&candidates, &rejected, kind, &mut work)
             .map_err(|e| self.blame_self_signed(&candidates[0], e))?;
         Ok(VerifiedChain {
             leaf_key: candidates.swap_remove(0).key,
-            leaf_issuer: issuer,
+            leaf_issuer: LeafIssuer {
+                identity,
+                signatures: work.signatures,
+            },
         })
     }
 
@@ -316,7 +342,7 @@ impl Search<'_> {
         rejected: &[(Vec<u8>, Error)],
         kind: LeafKind,
         work: &mut Work,
-    ) -> Result<LeafIssuer, Error> {
+    ) -> Result<IssuerIdentity, Error> {
         let leaf = &pool[0];
         let mut failure = Error::UnknownIssuer;
         let mut order = alloc::vec![leaf];
@@ -363,7 +389,7 @@ impl Search<'_> {
                     return Err(Error::BadCertificate);
                 }
                 self.roots.check_distrust_spki(&anchor.spki_der)?;
-                let state = PathState::anchor(self, anchor, &work.budget)?;
+                let state = PathState::anchor(self, anchor, work.limits)?;
                 if exact {
                     // Preserve signature and CRL checks for self-issued pins.
                     if leaf.self_issued {
@@ -374,7 +400,7 @@ impl Search<'_> {
                 Ok(state)
             })();
             let result = match start {
-                Ok(_) if exact => return Ok(LeafIssuer::from_anchor(anchor)),
+                Ok(_) if exact => return Ok(IssuerIdentity::from_anchor(anchor)),
                 Ok(state) => self.walk(&order, Issuer::Anchor(anchor), &state, work),
                 Err(e) => {
                     report!(Event::TlsPathRejected {
@@ -409,7 +435,7 @@ impl Search<'_> {
             self.crls,
             self.time,
             self.policy,
-            work,
+            &mut work.signatures,
         )
     }
 
@@ -419,7 +445,7 @@ impl Search<'_> {
         issuer: Issuer<'a>,
         state: &PathState<'a>,
         work: &mut Work,
-    ) -> Result<LeafIssuer, Error> {
+    ) -> Result<IssuerIdentity, Error> {
         let (name, key, usage) = match issuer {
             Issuer::Anchor(a) => (&a.subject_der, &a.key, a.key_usage),
             Issuer::Intermediate(c) => (&c.subject, &c.key, c.usage),
@@ -429,7 +455,7 @@ impl Search<'_> {
             let leaf = child.index == 0;
             if &child.issuer != name
                 || state.path.contains(&child.index)
-                || (!leaf && state.path.len() + 1 >= work.budget.depth)
+                || (!leaf && state.path.len() + 1 >= work.limits.depth)
             {
                 continue;
             }

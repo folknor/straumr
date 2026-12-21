@@ -20,7 +20,7 @@ use super::store::RootCertStore;
 use super::verify::leaf_issuer;
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::Error;
-use crate::x509::{Certificate, OcspCertStatus, OcspCheckOptions, OcspResponse, Time};
+use crate::x509::{Certificate, OcspCertStatus, OcspCheckOptions, OcspResponse, OcspSigner, Time};
 #[cfg(test)]
 use alloc::vec::Vec;
 
@@ -97,43 +97,34 @@ pub(crate) fn check_stapled_ocsp_for_issuer(
 ) -> Result<(), Error> {
     let invalid = |_| Error::OcspResponseInvalid;
     let resp = OcspResponse::from_der(ocsp_der.to_vec()).map_err(invalid)?;
-    let status = resp
+    let verified = resp
         .check_for_cert_with_issuer_info(
             leaf,
-            &issuer.name_der,
-            &issuer.spki_der,
+            &issuer.identity.name_der,
+            &issuer.identity.spki_der,
             &OcspCheckOptions::new(policy).with_time(now),
         )
         .map_err(invalid)?;
-    let issuer_key = policy.key_from_spki(&issuer.spki_der).map_err(invalid)?;
-    // The x509 check verified the response either with the issuer key or,
-    // failing that, with the embedded responder's.
-    if resp
-        .verify_signature_with_policy(&issuer_key, policy)
-        .is_err()
-    {
-        let responder = resp
-            .delegated_responder_cert()
-            .ok()
-            .flatten()
-            .ok_or(Error::OcspResponseInvalid)?;
+    if let OcspSigner::Delegated(responder) = verified.signer {
         store
             .check_distrust(&responder)
             .map_err(|_| Error::OcspResponseInvalid)?;
         if !has_ocsp_nocheck(&responder).map_err(invalid)? {
+            // Each client evaluates a single leaf staple. Continue from
+            // the selected path's remaining allowance and CRL memo.
             super::verify::check_revocation(
                 &responder,
-                &issuer_key,
-                issuer.key_usage,
+                &verified.issuer_key,
+                issuer.identity.key_usage,
                 crls,
                 now,
                 policy,
-                &mut super::search::Work::default(),
+                &mut issuer.signatures.clone(),
             )
             .map_err(|_| Error::OcspResponseInvalid)?;
         }
     }
-    match status {
+    match verified.status {
         OcspCertStatus::Good => Ok(()),
         OcspCertStatus::Revoked { .. } => Err(Error::CertificateRevoked),
         OcspCertStatus::Unknown => Err(Error::OcspResponseInvalid),
@@ -156,7 +147,7 @@ mod tests {
     use crate::rsa::BoxedRsaPrivateKey;
     use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
     use crate::tls::pki::CrlStore;
-    use crate::tls::pki::verify::{LeafIssuer, verify_chain_with_crls_verified};
+    use crate::tls::pki::verify::{IssuerIdentity, verify_chain_with_crls_verified};
     use crate::x509::{
         AnyPublicKey, CertSigner, DistinguishedName, OcspResponseBuilder, Validity, extension,
     };
@@ -367,8 +358,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            verified.leaf_issuer,
-            LeafIssuer {
+            verified.leaf_issuer.identity,
+            IssuerIdentity {
                 name_der: intermediate.subject_der().unwrap().to_vec(),
                 spki_der: intermediate.spki_der().unwrap().to_vec(),
                 key_usage: crate::x509::KeyUsage::Absent,
@@ -441,6 +432,68 @@ mod tests {
         by_key.distrust_spki_sha256(crate::hash::sha256(responder.spki_der().unwrap()));
         assert_eq!(run(&by_key, &delegated), Err(Error::OcspResponseInvalid));
         run(&by_key, &direct).unwrap();
+    }
+
+    #[test]
+    fn responder_reuses_path_crls_but_cannot_restart_the_signature_budget() {
+        use crate::x509::{CrlBuilder, limits::VERIFY_LIMITS};
+        let p = pki();
+        let policy = SignaturePolicy::modern();
+        let root = CertSigner::Rsa(&p.root_key);
+        let name = p.root.subject().unwrap();
+        let responder = Certificate::issue_with_extensions(
+            &root,
+            &name,
+            &DistinguishedName::common_name("OCSP Responder"),
+            &AnyPublicKey::Rsa(p.bogus_key.public_key()),
+            &validity(),
+            21,
+            &[
+                extension::basic_constraints(false, None),
+                extension::extended_key_usage(&[crate::x509::oid::ID_KP_OCSP_SIGNING]),
+            ],
+        )
+        .unwrap();
+        let staple = OcspResponseBuilder::good(&p.leaf, &p.root, now(), None)
+            .unwrap()
+            .delegated_responder_cert(der(&responder))
+            .sign(&CertSigner::Rsa(&p.bogus_key))
+            .unwrap();
+
+        // One leaf edge and all remaining slots spent on CRL entries.
+        let clean = CrlBuilder::new(&name, now(), None).sign(&root).unwrap();
+        let mut store = CrlStore::new();
+        for _ in 1..VERIFY_LIMITS.signatures {
+            store.add_der(clean.to_der().to_vec()).unwrap();
+        }
+        let verified = verify_chain_with_crls_verified(
+            &p.store,
+            &store,
+            &[der(&p.leaf)],
+            Some(&now()),
+            &policy,
+        )
+        .unwrap();
+        let check = |crls| {
+            check_stapled_ocsp_for_issuer(
+                &p.store,
+                crls,
+                &verified.leaf_issuer,
+                &p.leaf,
+                staple.to_der(),
+                &policy,
+                Some(&now()),
+            )
+        };
+        check(&store).unwrap();
+        // A different, equally valid CRL in slot zero cannot reuse the
+        // previous result or pay for another signature.
+        let mut other = CrlStore::new();
+        let different = CrlBuilder::new(&name, Time::utc(2026, 1, 1, 0, 0, 0), None)
+            .sign(&root)
+            .unwrap();
+        other.add_der(different.to_der().to_vec()).unwrap();
+        assert_eq!(check(&other), Err(Error::OcspResponseInvalid));
     }
 
     /// RFC 6960 §4.2.2.2.1: a delegated responder without
@@ -554,7 +607,7 @@ mod tests {
     fn leaf_issuer_matches_verifier() {
         let p = pki();
         let policy = SignaturePolicy::modern();
-        let expected = LeafIssuer {
+        let expected = IssuerIdentity {
             name_der: p.root.subject_der().unwrap().to_vec(),
             spki_der: p.root.spki_der().unwrap().to_vec(),
             key_usage: p.root.key_usage().unwrap(),
@@ -572,19 +625,20 @@ mod tests {
                 &policy,
             )
             .unwrap();
-            assert_eq!(verified.leaf_issuer, expected);
-            assert_eq!(leaf_issuer(&p.store, &chain, &policy).unwrap(), expected);
+            assert_eq!(verified.leaf_issuer.identity, expected);
+            assert_eq!(
+                leaf_issuer(&p.store, &chain, &policy).unwrap().identity,
+                expected
+            );
         }
         // A leaf that is neither anchored nor signed by chain[1] has no
         // issuer.
         let empty = RootCertStore::new();
-        assert_eq!(
-            leaf_issuer(&empty, &[der(&p.leaf), der(&p.bogus)], &policy),
-            Err(Error::UnknownIssuer)
-        );
-        assert_eq!(
-            leaf_issuer(&empty, &[der(&p.leaf)], &policy),
-            Err(Error::UnknownIssuer)
-        );
+        for chain in [vec![der(&p.leaf), der(&p.bogus)], vec![der(&p.leaf)]] {
+            assert_eq!(
+                leaf_issuer(&empty, &chain, &policy).unwrap_err(),
+                Error::UnknownIssuer
+            );
+        }
     }
 }

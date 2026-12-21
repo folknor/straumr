@@ -193,6 +193,23 @@ pub struct OcspResponse {
     der: Vec<u8>,
 }
 
+/// The key that authenticated a response. An embedded certificate by
+/// itself says nothing about which key signed it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum OcspSigner {
+    Issuer,
+    Delegated(Certificate),
+}
+
+/// Outcome of a successful OCSP check. The relying party still applies
+/// its local distrust and revocation policy to a delegated responder.
+#[derive(Debug)]
+pub struct VerifiedStaple {
+    pub status: OcspCertStatus,
+    pub signer: OcspSigner,
+    pub(crate) issuer_key: AnyPublicKey,
+}
+
 /// The split of a `BasicOCSPResponse` into the bits we hash, the algorithm
 /// identifier we route through, and the signature value.
 struct BasicParts<'a> {
@@ -463,6 +480,12 @@ impl OcspResponse {
     /// permits a chain but in practice the responder cert is one entry,
     /// signed by the issuer.
     pub fn delegated_responder_cert(&self) -> Result<Option<Certificate>, Error> {
+        self.responder_der()?
+            .map(|der| Certificate::from_der(der.to_vec()))
+            .transpose()
+    }
+
+    fn responder_der(&self) -> Result<Option<&[u8]>, Error> {
         let p = self.basic_parts()?;
         let Some(inner) = p.certs_inner else {
             return Ok(None);
@@ -472,8 +495,7 @@ impl OcspResponse {
         if list.is_empty() {
             return Ok(None);
         }
-        let first = list.read_element()?;
-        Ok(Some(Certificate::from_der(first.to_vec())?))
+        Ok(Some(list.read_element()?))
     }
 
     /// Iterates the `responses` SEQUENCE OF SingleResponse.
@@ -559,9 +581,7 @@ impl OcspResponse {
         Ok(None)
     }
 
-    /// Backward-compatible convenience wrapper over
-    /// [`check_for_cert_with_options`](Self::check_for_cert_with_options) that
-    /// applies [`SignaturePolicy::modern()`] to every signature it verifies.
+    /// Checks the response using [`SignaturePolicy::modern()`] for every signature.
     /// Prefer the options form when you need to supply your own policy (e.g.
     /// the TLS layer threads its configured `signature_policy`) or a request
     /// nonce.
@@ -619,6 +639,7 @@ impl OcspResponse {
         opts: &OcspCheckOptions<'_>,
     ) -> Result<OcspCertStatus, Error> {
         self.check_for_cert_with_issuer_info(leaf, issuer.subject_der()?, issuer.spki_der()?, opts)
+            .map(|verified| verified.status)
     }
 
     /// [`check_for_cert_with_options`](Self::check_for_cert_with_options)
@@ -636,14 +657,15 @@ impl OcspResponse {
     /// against whatever unvalidated certificate the peer happened to send
     /// after the leaf.
     ///
-    /// Semantics are otherwise identical to `check_for_cert_with_options`.
+    /// Returns both the status and the authenticated signer so the caller
+    /// can apply local policy to the exact delegated certificate checked.
     pub fn check_for_cert_with_issuer_info(
         &self,
         leaf: &Certificate,
         issuer_name_der: &[u8],
         issuer_spki_der: &[u8],
         opts: &OcspCheckOptions<'_>,
-    ) -> Result<OcspCertStatus, Error> {
+    ) -> Result<VerifiedStaple, Error> {
         let policy = opts.policy;
         let now = opts.now;
         // 1. Signature. Try the issuer key first; fall back to a delegated
@@ -654,15 +676,14 @@ impl OcspResponse {
         // here.
         let issuer_key = policy.key_from_spki(issuer_spki_der)?;
         let issuer_key_bits = spki_key_bits(issuer_spki_der)?;
-        if self
+        let signer = if self
             .verify_signature_with_policy(&issuer_key, policy)
-            .is_err()
+            .is_ok()
         {
-            let responder = self
-                .delegated_responder_cert()?
-                .ok_or(Error::Verification)?;
-            let (responder, responder_key) =
-                Certificate::decode_checked(responder.to_der().to_vec())?;
+            OcspSigner::Issuer
+        } else {
+            let der = self.responder_der()?.ok_or(Error::Verification)?;
+            let (responder, responder_key) = Certificate::decode_checked(der.to_vec())?;
             // RFC 5280 §4.2.1.12 allows digitalSignature or nonRepudiation.
             use super::KeyUsageBit as Ku;
             if responder.issuer_der()? != issuer_name_der {
@@ -707,7 +728,8 @@ impl OcspResponse {
                 return Err(Error::Verification);
             }
             self.verify_signature_with_policy(&responder_key, policy)?;
-        }
+            OcspSigner::Delegated(responder)
+        };
 
         // 2. Locate the SingleResponse for this leaf.
         let single = self
@@ -745,7 +767,11 @@ impl OcspResponse {
             }
         }
 
-        Ok(single.status)
+        Ok(VerifiedStaple {
+            status: single.status,
+            signer,
+            issuer_key,
+        })
     }
 
     /// Like [`check_for_cert`](Self::check_for_cert), but additionally
@@ -1895,7 +1921,17 @@ mod tests {
             .delegated_responder_cert(vec![0x30, 0])
             .sign(&CertSigner::Rsa(&ca))
             .unwrap();
+        let policy = SignaturePolicy::modern();
+        let check = |response: &OcspResponse| {
+            response.check_for_cert_with_issuer_info(
+                &leaf,
+                issuer.subject_der().unwrap(),
+                issuer.spki_der().unwrap(),
+                &OcspCheckOptions::new(&policy).with_time(Some(&now)),
+            )
+        };
         assert!(direct.check_for_cert(&leaf, &issuer, Some(&now)).is_ok());
+        assert_eq!(check(&direct).unwrap().signer, OcspSigner::Issuer);
         for (name, usage, accepted) in [
             (issuer.subject().unwrap(), Ku::NON_REPUDIATION, true),
             (issuer.subject().unwrap(), Ku::DIGITAL_SIGNATURE, true),
@@ -1925,13 +1961,17 @@ mod tests {
                 .prepare(SignatureAlgId::RsaPkcs1Sha512)
                 .unwrap();
             let signature = key.sign_pkcs1v15::<Sha512>(response.tbs()).unwrap();
+            let response = response.finish(&signature);
             assert_eq!(
-                response
-                    .finish(&signature)
-                    .check_for_cert(&leaf, &issuer, Some(&now))
-                    .is_ok(),
+                response.check_for_cert(&leaf, &issuer, Some(&now)).is_ok(),
                 accepted
             );
+            if accepted {
+                assert_eq!(
+                    check(&response).unwrap().signer,
+                    OcspSigner::Delegated(cert)
+                );
+            }
         }
     }
 

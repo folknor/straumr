@@ -80,7 +80,7 @@ const OID_INVALIDITY_DATE: &[u64] = &[2, 5, 29, 24];
 /// comparisons. Real CRLs carry two to four top-level extensions
 /// (`cRLNumber`, `authorityKeyIdentifier`, occasionally an IDP), so 32 is far
 /// above anything conformant.
-const MAX_CRL_EXTENSIONS: usize = 32;
+const MAX_CRL_EXTENSIONS: usize = super::limits::VERIFY_LIMITS.crl_extensions;
 
 /// Reasons a certificate may be revoked (RFC 5280 §5.3.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
