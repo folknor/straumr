@@ -46,7 +46,7 @@
 //!     .with_limits(Limits::new().with_max_message(64 * 1024));
 //! let handshake = ServerHandshake::from_request("GET", "/ws", headers)?;
 //! let decision = policy.check(&handshake)?; // Origin, Host, subprotocol
-//! for (name, value) in handshake.response_fields(decision.protocol)? {
+//! for (name, value) in decision.response_fields() {
 //!     // Add each to a `101 Switching Protocols` response.
 //!     # let _ = (name, value);
 //! }
@@ -114,13 +114,15 @@ pub use conn::{Connection, Event, Role, Sender, State};
 pub use dial::{DialError, Dialer, Stage};
 pub use error::{CallRefusal, Error, HandshakeError, WsError};
 pub use handshake::{
-    AcceptKey, ClientHandshake, HeadReader, ResponseFields, ServerHandshake, Verified, accept_key,
+    AcceptKey, ClientHandshake, HeadReader, ServerHandshake, Verified, accept_key,
 };
 pub use head::Refusal;
 pub use keepalive::{Keepalive, Millis, Tick};
 pub use limits::Limits;
 pub use message::{Message, MessageKind, Received, Stats};
-pub use policy::{AcceptPolicy, Accepted, Acceptor, Decision, OriginPolicy, accept, write_refusal};
+pub use policy::{
+    AcceptPolicy, Accepted, Acceptor, Decision, OriginPolicy, ResponseFields, accept, write_refusal,
+};
 pub use prepared::PreparedMessage;
 #[cfg(feature = "dial")]
 pub use straumr_http::{Connector, Direct, TlsPolicy};

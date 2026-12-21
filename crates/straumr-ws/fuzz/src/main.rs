@@ -239,8 +239,9 @@ fn server_head(data: &[u8]) {
     if let Ok(Some((h, len))) = got {
         assert!(len <= end && !h.host().is_empty());
         let mut out = Vec::new();
-        h.write_response(None, &mut out).expect("no protocol");
-        let _ = AcceptPolicy::new().check(&h);
+        if let Ok(decision) = AcceptPolicy::new().check(&h) {
+            decision.write_response(&mut out);
+        }
     }
 }
 

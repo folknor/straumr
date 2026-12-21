@@ -297,7 +297,12 @@ fn test_interim_responses_precede_the_answer() {
             .unwrap()
             .unwrap();
         let mut reply = Vec::new();
-        request.write_response(Some("jmap"), &mut reply).unwrap();
+        AcceptPolicy::new()
+            .with_protocols(&["jmap"])
+            .unwrap()
+            .check(&request)
+            .unwrap()
+            .write_response(&mut reply);
         // The first frame comes along with the head.
         reply.extend_from_slice(&[0x81, 2, b'h', b'i']);
         s.write_all(&reply).unwrap();

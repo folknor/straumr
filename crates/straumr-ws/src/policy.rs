@@ -18,7 +18,7 @@ use crate::{
     conn::Connection,
     error::HandshakeError,
     grammar::{HostPort, Origin, is_token, trim_ows},
-    handshake::{HeadReader, ServerHandshake},
+    handshake::{AcceptKey, HeadReader, ServerHandshake, check_extra},
     keepalive::Keepalive,
     limits::Limits,
 };
@@ -284,17 +284,187 @@ pub struct AcceptPolicy {
     secure: Option<bool>,
 }
 
-/// What a policy decided for an acceptable request.
+/// Proof that a particular opening request passed an acceptance policy.
 ///
 /// # Examples
 ///
 /// See [`AcceptPolicy::check`].
+///
+/// ```compile_fail
+/// use straumr_ws::ServerHandshake;
+///
+/// fn respond(request: &ServerHandshake, out: &mut Vec<u8>) {
+///     request.write_response(None, out);
+/// }
+/// ```
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Decision<'a> {
-    /// The subprotocol to select: the first of the policy's that the client
-    /// offered.
-    pub protocol: Option<&'a str>,
+    accept: &'a AcceptKey,
+    protocol: Option<&'a str>,
+}
+
+impl<'a> Decision<'a> {
+    /// The first preferred subprotocol the client offered, if any.
+    ///
+    /// See [`AcceptPolicy::check`] for an example.
+    #[must_use]
+    pub fn protocol(&self) -> Option<&'a str> {
+        self.protocol
+    }
+
+    /// Writes the `101` with the negotiated subprotocol and `extra` response
+    /// headers (a `Set-Cookie`, a server name). Extra headers are validated: a token name that is not
+    /// one the handshake writes itself (`upgrade`, `connection`,
+    /// `sec-websocket-*`, ...), and a value with no control bytes and no
+    /// surrounding whitespace.
+    ///
+    /// # Errors
+    ///
+    /// [`HandshakeError::InvalidExtraHeader`] for a bad extra header.
+    /// Nothing is written then.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_ws::{HandshakeError, ServerHandshake};
+    ///
+    /// let h = ServerHandshake::from_request("GET", "/", [
+    ///     ("Host", &b"a"[..]), ("Upgrade", b"websocket"), ("Connection", b"Upgrade"),
+    ///     ("Sec-WebSocket-Version", b"13"), ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ=="),
+    /// ])?;
+    /// let decision = straumr_ws::AcceptPolicy::new().check(&h)?;
+    /// let mut out = Vec::new();
+    /// decision.write_response_with(&[("x-served-by", b"edge-1")], &mut out)?;
+    /// assert!(out.ends_with(b"x-served-by: edge-1\r\n\r\n"));
+    /// let bad = decision.write_response_with(&[("Upgrade", b"h2c")], &mut out);
+    /// assert_eq!(bad, Err(HandshakeError::InvalidExtraHeader));
+    /// # Ok::<(), HandshakeError>(())
+    /// ```
+    pub fn write_response_with(
+        &self,
+        extra: &[(&str, &[u8])],
+        out: &mut Vec<u8>,
+    ) -> Result<(), HandshakeError> {
+        for (name, value) in extra {
+            check_extra(name, value)?;
+        }
+        self.write_response(out);
+        // Insert the extra fields before the blank line that ends the head.
+        let end = out.len() - 2;
+        let mut tail = Vec::new();
+        for (name, value) in extra {
+            // budget: caller: the extra headers the caller passes
+            tail.extend_from_slice(name.as_bytes());
+            tail.extend_from_slice(b": ");
+            tail.extend_from_slice(value);
+            tail.extend_from_slice(b"\r\n");
+        }
+        let _ = out.splice(end..end, tail);
+        Ok(())
+    }
+
+    /// The `101` response's header fields as `(name, value)` pairs, for an
+    /// HTTP server that writes the status line itself: `upgrade`, `connection`,
+    /// `sec-websocket-accept`, and `sec-websocket-protocol` when one is
+    /// selected.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_ws::{AcceptPolicy, ServerHandshake};
+    ///
+    /// let h = ServerHandshake::from_request("GET", "/", [
+    ///     ("Host", &b"a"[..]), ("Upgrade", b"websocket"), ("Connection", b"Upgrade"),
+    ///     ("Sec-WebSocket-Version", b"13"), ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ=="),
+    ///     ("Sec-WebSocket-Protocol", b"chat"), ("Origin", b"http://a"),
+    /// ])?;
+    /// let decision = AcceptPolicy::new().with_protocols(&["chat"])?.check(&h)?;
+    /// let fields: Vec<_> = decision.response_fields().collect();
+    /// assert_eq!(fields, [
+    ///     ("upgrade", &b"websocket"[..]),
+    ///     ("connection", b"upgrade"),
+    ///     ("sec-websocket-accept", b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+    ///     ("sec-websocket-protocol", b"chat"),
+    /// ]);
+    /// # Ok::<(), straumr_ws::HandshakeError>(())
+    /// ```
+    #[must_use]
+    pub fn response_fields(&self) -> ResponseFields<'a> {
+        ResponseFields {
+            accept: self.accept.as_bytes(),
+            protocol: self.protocol,
+            next: 0,
+        }
+    }
+
+    /// Writes the complete `101 Switching Protocols` response, using
+    /// the negotiated subprotocol. No
+    /// extension is ever accepted. An HTTP server that writes the status line
+    /// itself sends [`response_fields`](Self::response_fields) instead.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_ws::ServerHandshake;
+    ///
+    /// let h = ServerHandshake::from_request("GET", "/", [
+    ///     ("Host", &b"a"[..]), ("Upgrade", b"websocket"), ("Connection", b"Upgrade"),
+    ///     ("Sec-WebSocket-Version", b"13"), ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ=="),
+    /// ])?;
+    /// let decision = straumr_ws::AcceptPolicy::new().check(&h)?;
+    /// let mut out = Vec::new();
+    /// decision.write_response(&mut out);
+    /// assert_eq!(out, b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\
+    ///     connection: upgrade\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n");
+    /// # Ok::<(), straumr_ws::HandshakeError>(())
+    /// ```
+    pub fn write_response(&self, out: &mut Vec<u8>) {
+        // budget: max_head: fixed lines, the accept value, and one protocol from the request
+        out.extend_from_slice(b"HTTP/1.1 101 Switching Protocols\r\n");
+        for (name, value) in self.response_fields() {
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(value);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"\r\n");
+    }
+}
+
+/// The header fields of a `101` response, from
+/// [`Decision::response_fields`].
+///
+/// # Examples
+///
+/// See [`Decision::response_fields`].
+#[derive(Clone, Debug)]
+pub struct ResponseFields<'s> {
+    accept: &'s [u8],
+    protocol: Option<&'s str>,
+    next: u8,
+}
+
+impl<'s> Iterator for ResponseFields<'s> {
+    type Item = (&'static str, &'s [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let item = match self.next {
+                0 => Some(("upgrade", &b"websocket"[..])),
+                1 => Some(("connection", &b"upgrade"[..])),
+                2 => Some(("sec-websocket-accept", self.accept)),
+                3 => self
+                    .protocol
+                    .map(|p| ("sec-websocket-protocol", p.as_bytes())),
+                _ => return None,
+            };
+            self.next += 1;
+            if item.is_some() {
+                return item;
+            }
+        }
+    }
 }
 
 impl AcceptPolicy {
@@ -555,7 +725,7 @@ impl AcceptPolicy {
     ///     ("Origin", b"https://chat.example"), ("Sec-WebSocket-Protocol", b"v1, v2"),
     /// ])?;
     /// let policy = AcceptPolicy::new().with_protocols(&["v2", "v1"])?;
-    /// assert_eq!(policy.check(&h)?.protocol, Some("v2"));
+    /// assert_eq!(policy.check(&h)?.protocol(), Some("v2"));
     ///
     /// let strict = AcceptPolicy::new().with_protocols(&["v3"])?.require_protocol();
     /// assert_eq!(strict.check(&h), Err(HandshakeError::ProtocolRequired));
@@ -578,7 +748,10 @@ impl AcceptPolicy {
         if protocol.is_none() && self.require_protocol {
             return Err(HandshakeError::ProtocolRequired);
         }
-        Ok(Decision { protocol })
+        Ok(Decision {
+            accept: handshake.accept_key(),
+            protocol,
+        })
     }
 }
 
@@ -614,7 +787,7 @@ impl ServerHandshake {
         out: &mut Vec<u8>,
     ) -> Result<Connection, HandshakeError> {
         let decision = policy.check(self)?;
-        self.write_response(decision.protocol, out)?;
+        decision.write_response(out);
         Ok(policy.connection())
     }
 }

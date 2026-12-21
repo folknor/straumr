@@ -214,7 +214,10 @@ fn test_memory_per_connection_matches_formula() {
     let mut response = Vec::with_capacity(512);
     let before = allocations();
     let (handshake, _) = ServerHandshake::from_head(request).unwrap().unwrap();
-    handshake.write_response(None, &mut response).unwrap();
+    straumr_ws::AcceptPolicy::new()
+        .check(&handshake)
+        .unwrap()
+        .write_response(&mut response);
     assert_eq!(allocations() - before, 1, "allocations per handshake");
     drop(handshake);
 

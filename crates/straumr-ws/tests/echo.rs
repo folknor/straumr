@@ -94,19 +94,20 @@ fn echo_server(mut stream: TcpStream) -> Option<Got> {
             return None;
         }
     };
-    // The policy decision is the server's: here, one allowed origin.
-    if handshake
-        .origin()
-        .is_some_and(|o| o != "http://allowed.example")
-    {
-        drop(stream.write_all(
-            b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-        ));
-        return None;
-    }
-    let protocol = handshake.protocols().find(|p| *p == "echo");
+    let policy = straumr_ws::AcceptPolicy::new()
+        .with_origins(straumr_ws::OriginPolicy::allow(&["http://allowed.example"]).unwrap())
+        .with_protocols(&["echo"])
+        .unwrap();
     let mut response = Vec::new();
-    handshake.write_response(protocol, &mut response).ok()?;
+    let decision = match policy.check(&handshake) {
+        Ok(decision) => decision,
+        Err(refused) => {
+            refused.write_response(&mut response);
+            drop(stream.write_all(&response));
+            return None;
+        }
+    };
+    decision.write_response(&mut response);
     stream.write_all(&response).ok()?;
 
     let mut conn = Connection::server();

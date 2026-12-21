@@ -4,7 +4,9 @@
 //! target), refusals, and RFC 6455's own example.
 
 use proptest::prelude::*;
-use straumr_ws::{ClientHandshake, HandshakeError, ServerHandshake, accept_key};
+use straumr_ws::{
+    AcceptPolicy, ClientHandshake, HandshakeError, OriginPolicy, ServerHandshake, accept_key,
+};
 
 /// RFC 6455 section 1.2's request.
 const RFC_REQUEST: &[u8] = b"GET /chat HTTP/1.1\r\n\
@@ -48,7 +50,13 @@ fn test_from_head_rfc6455_request_accepted() {
 
     // RFC 6455 section 1.3's response, with the protocol chosen.
     let mut response = Vec::new();
-    hs.write_response(Some("chat"), &mut response).unwrap();
+    AcceptPolicy::new()
+        .with_origins(OriginPolicy::allow(&["http://example.com"]).unwrap())
+        .with_protocols(&["chat"])
+        .unwrap()
+        .check(&hs)
+        .unwrap()
+        .write_response(&mut response);
     assert_eq!(
         response,
         b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\n\
@@ -206,9 +214,13 @@ fn test_client_handshake_raw_heads_round_trip() {
     assert_eq!(server.host(), "server.example.com");
 
     let mut response = Vec::new();
-    server
-        .write_response(Some("superchat"), &mut response)
-        .unwrap();
+    AcceptPolicy::new()
+        .with_origins(OriginPolicy::allow(&["http://example.com"]).unwrap())
+        .with_protocols(&["superchat"])
+        .unwrap()
+        .check(&server)
+        .unwrap()
+        .write_response(&mut response);
     response.extend_from_slice(&[0x81, 0x00]); // first frame right behind
     let (verified, head_len) = client.verify_head(&response).unwrap().unwrap();
     assert_eq!(verified.protocol, Some("superchat"));
@@ -307,7 +319,7 @@ proptest! {
         client.write_request("h", "/", &mut request).unwrap();
         let (server, _) = ServerHandshake::from_head(&request).unwrap().unwrap();
         let mut response = Vec::new();
-        server.write_response(None, &mut response).unwrap();
+        AcceptPolicy::new().check(&server).unwrap().write_response(&mut response);
         prop_assert_eq!(
             client.verify_head(&response).map(|r| r.map(|(v, len)| (v.protocol, len))),
             Ok(Some((None, response.len())))
@@ -343,8 +355,8 @@ fn test_server_extension_offers_declined() {
         let policy = straumr_ws::AcceptPolicy::new();
         let decision = policy.check(&h).unwrap();
         assert!(
-            h.response_fields(decision.protocol)
-                .unwrap()
+            decision
+                .response_fields()
                 .all(|(name, _)| name != "sec-websocket-extensions")
         );
         let mut response = Vec::new();
@@ -398,13 +410,14 @@ fn test_extra_headers_reserved_and_bad_values_refused() {
     )
     .unwrap()
     .unwrap();
+    let decision = AcceptPolicy::new().check(&server).unwrap();
     assert_eq!(
-        server.write_response_with(None, &[("Sec-WebSocket-Accept", b"x")], &mut out),
+        decision.write_response_with(&[("Sec-WebSocket-Accept", b"x")], &mut out),
         Err(straumr_ws::HandshakeError::InvalidExtraHeader)
     );
     assert!(out.is_empty());
-    server
-        .write_response_with(None, &[("set-cookie", b"a=b; HttpOnly")], &mut out)
+    decision
+        .write_response_with(&[("set-cookie", b"a=b; HttpOnly")], &mut out)
         .unwrap();
     let text = String::from_utf8(out).unwrap();
     assert!(text.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
