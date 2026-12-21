@@ -8571,7 +8571,7 @@ mod audit_regression_tests {
     /// row.
     #[test]
     fn key_update_flood_is_rate_limited_on_the_client_too() {
-        use super::client::MAX_CONSECUTIVE_KEY_UPDATES;
+        use crate::tls::limits::MAX_CONSECUTIVE_KEY_UPDATES;
         let (server_config, cert_der) = rsa_server();
         let (mut client, mut server) = connected_pair(server_config, cert_der, b"ku-flood-c");
 
@@ -8600,7 +8600,7 @@ mod audit_regression_tests {
     ///   directions, three times the cap.
     #[test]
     fn timer_style_key_updates_with_traffic_are_unlimited() {
-        use super::client::MAX_CONSECUTIVE_KEY_UPDATES;
+        use crate::tls::limits::MAX_CONSECUTIVE_KEY_UPDATES;
         let (server_config, cert_der) = rsa_server();
         let (mut client, mut server) = connected_pair(server_config, cert_der, b"ku-timer");
 
@@ -8642,7 +8642,7 @@ mod audit_regression_tests {
     /// back-to-back updates begin.
     #[test]
     fn key_update_run_is_reset_by_traffic() {
-        use super::client::MAX_CONSECUTIVE_KEY_UPDATES;
+        use crate::tls::limits::MAX_CONSECUTIVE_KEY_UPDATES;
         let (server_config, cert_der) = rsa_server();
         let (mut client, mut server) = connected_pair(server_config, cert_der, b"ku-reset");
 

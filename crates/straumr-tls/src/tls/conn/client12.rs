@@ -451,7 +451,7 @@ impl StoredSession12 {
         };
         self.ems_used
             && !self.ticket.is_empty()
-            && self.ticket.len() <= super::client::MAX_SESSION_TICKET_LEN
+            && self.ticket.len() <= crate::tls::limits::MAX_SESSION_TICKET_LEN
             && self.server_name.eq_ignore_ascii_case(server_name)
             && self.verify_certificates == verify_certificates
             && !expired
@@ -2720,7 +2720,9 @@ impl ClientConnection12 {
             // `session_ticket` extension, so an oversized one is a hello we
             // could not encode. Like the TLS 1.3 client, keep only tickets up
             // to `MAX_SESSION_TICKET_LEN`; the handshake itself is unaffected.
-            if !nst.ticket.is_empty() && nst.ticket.len() <= super::client::MAX_SESSION_TICKET_LEN {
+            if !nst.ticket.is_empty()
+                && nst.ticket.len() <= crate::tls::limits::MAX_SESSION_TICKET_LEN
+            {
                 self.received_ticket = self
                     .config
                     .clock
@@ -3654,7 +3656,7 @@ mod tests {
     /// expired one: the hello goes out without it.
     #[test]
     fn client12_oversized_cached_ticket_is_not_offered() {
-        for len in [super::super::client::MAX_SESSION_TICKET_LEN + 1, 65535] {
+        for len in [crate::tls::limits::MAX_SESSION_TICKET_LEN + 1, 65535] {
             let mut rng = HmacDrbg::<Sha256>::new(b"c12-huge-ticket", b"nonce", &[]);
             let mut s = stored_session(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
             s.ticket = alloc::vec![0x41; len];
@@ -3664,7 +3666,7 @@ mod tests {
         }
         // At the bound it is still usable.
         let mut s = stored_session(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
-        s.ticket = alloc::vec![0x41; super::super::client::MAX_SESSION_TICKET_LEN];
+        s.ticket = alloc::vec![0x41; crate::tls::limits::MAX_SESSION_TICKET_LEN];
         assert!(s.usable_for("example.com", true, super::system_now()));
         s.ticket.push(0x41);
         assert!(!s.usable_for("example.com", true, super::system_now()));

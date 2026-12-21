@@ -38,7 +38,7 @@ use alloc::vec::Vec;
 use crate::ct::ConstantTimeEq;
 use crate::zeroize::Zeroizing;
 
-pub(crate) use crate::tls::limits::{
+use crate::tls::limits::{
     MAX_CONSECUTIVE_KEY_UPDATES, MAX_HRR_COOKIE_LEN, MAX_OFFERED_EXTERNAL_PSKS,
     MAX_SESSION_TICKET_LEN,
 };

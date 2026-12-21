@@ -118,7 +118,9 @@ impl Encoder {
     }
 
     fn field(&mut self, field: HeaderField<'_>, out: &mut Vec<u8>) {
-        let never = field.sensitive || is_credential(field.name);
+        // Credential heuristics apply to regular fields. In particular,
+        // :authority is routing information and is eligible for indexing.
+        let never = field.sensitive || (!field.name.starts_with(b":") && is_credential(field.name));
         let found = self.table.find(field.name, field.value);
         if let Some((index, true)) = found
             && !never

@@ -1,7 +1,7 @@
 //! The connection: frame parsing, reassembly, control frames, the closing
 //! handshake, and the output queue.
 
-use core::{fmt, hint::black_box};
+use core::{fmt, hint::black_box, num::NonZeroUsize};
 
 use crate::{
     close::{CloseCode, CloseFrame},
@@ -444,8 +444,8 @@ struct Writer {
     out: Vec<u8>,
     out_pos: usize,
     /// Where the last automatic Pong starts in `out`, while it is the last
-    /// frame queued and none of it has been written.
-    pong_at: Option<usize>,
+    /// frame queued and none of it has been written. Stores the offset plus one.
+    pong_at: Option<NonZeroUsize>,
     /// Where the last frame the caller queued ends in `out`: what follows is
     /// automatic (Pongs, keepalive Pings).
     data_end: usize,
@@ -746,6 +746,7 @@ impl Writer {
         // pings but never reads from growing the queue without bound.
         let start = self
             .pong_at
+            .map(|offset| offset.get() - 1)
             .filter(|&start| start >= self.out_pos)
             .unwrap_or(self.out.len());
         let size = self.frame_size(payload.len());
@@ -763,7 +764,7 @@ impl Writer {
         // A Pong of at most 125 bytes always encodes; the result can only
         // be `Ok`, or `RandomUnavailable` for a client that cannot send.
         if self.raw_frame(Opcode::Pong, true, payload).is_ok() {
-            self.pong_at = Some(start);
+            self.pong_at = NonZeroUsize::new(start + 1);
         }
     }
 
@@ -1838,7 +1839,7 @@ impl Connection {
         let before = w.out_pos;
         w.out_pos = w.out_pos.saturating_add(n).min(w.out.len());
         w.bytes_out = w.bytes_out.saturating_add((w.out_pos - before) as u64);
-        if w.pong_at.is_some_and(|start| start < w.out_pos) {
+        if w.pong_at.is_some_and(|offset| offset.get() <= w.out_pos) {
             // Part of the Pong is on the wire: it can no longer be replaced.
             w.pong_at = None;
         }
@@ -1853,7 +1854,9 @@ impl Connection {
             w.pong_at = None;
         } else if w.out_pos > OUT_COMPACT && w.out_pos > w.out.len() / 2 {
             let _drained = w.out.drain(..w.out_pos);
-            w.pong_at = w.pong_at.map(|start| start - w.out_pos);
+            w.pong_at = w
+                .pong_at
+                .and_then(|offset| NonZeroUsize::new(offset.get() - w.out_pos));
             w.data_end = w.data_end.saturating_sub(w.out_pos);
             w.out_pos = 0;
         }
