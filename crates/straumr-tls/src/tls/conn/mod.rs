@@ -2996,9 +2996,9 @@ mod loopback_tests {
     /// before the client `Finished` is verified - MUST be rejected with
     /// `unexpected_message`, not buffered into the regular receive path.
     ///
-    /// The pre-`Connected` accept gate keys off the *live* early-data
-    /// condition (`early_data_remaining`), not the sticky `early_data_accepted`
-    /// flag, so this window is closed once EOED is processed.
+    /// The pre-`Connected` accept gate is the core's read epoch, not the
+    /// sticky `early_data_accepted` flag, so this window is closed once EOED
+    /// moves the read side to the handshake key.
     // Session tickets / PSK resumption need a wall clock: without `std`,
     // `now()` is 0, no ticket is issued and the age check never runs.
     #[test]

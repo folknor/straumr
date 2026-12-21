@@ -15,7 +15,7 @@
 //! application traffic keys.
 
 use super::DEFAULT_GROUPS;
-use super::common::{ConnectionCore, Incoming};
+use super::common::{ConnectionCore, Engine13, TrafficSecrets, drive13};
 #[cfg(test)]
 use super::resume::FixedClock;
 use super::resume::server::{ClientAuthPolicy, TicketDomain, TicketPolicy};
@@ -36,13 +36,12 @@ use crate::signature_registry::SignaturePolicy;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::{
     CertificateFormat, CertificateList, CipherSuite, ClientHello, ExtensionType, HRR_RANDOM,
-    KeyUpdate, NamedGroup, NewSessionTicket, Random, ReadCursor, ServerHello, SignatureScheme,
-    hs_type, read_handshake, with_len_u16, with_len_u24,
+    NamedGroup, NewSessionTicket, Random, ReadCursor, ServerHello, SignatureScheme, hs_type,
+    read_handshake, with_len_u16, with_len_u24,
 };
 use crate::tls::crypto::{
     HashAlg, KeySchedule, Secret, SuiteParams, binder_finished_key, certificate_verify_content,
-    finished_verify_data, kex, next_traffic_secret, psk_from_resumption, supported_suites,
-    tls_exporter,
+    finished_verify_data, kex, psk_from_resumption, supported_suites, tls_exporter,
 };
 use crate::tls::keylog::KeyLog;
 use crate::tls::psk::{ExternalPsk, PskKeyExchangeMode};
@@ -54,9 +53,9 @@ use crate::ct::ConstantTimeEq;
 use std::sync::{Arc, Mutex};
 
 use crate::tls::limits::{
-    MAX_CONSECUTIVE_KEY_UPDATES, MAX_PSK_IDENTITIES, MAX_SESSION_TICKET_LEN,
-    MAX_TICKET_AGE_DEVIATION_MS, MIN_SKIP_EARLY_DATA_BUDGET, REPLAY_WINDOW_DEFAULT_CAPACITY,
-    REPLAY_WINDOW_RETENTION_MS, SKIP_EARLY_DATA_OVERHEAD,
+    MAX_PSK_IDENTITIES, MAX_SESSION_TICKET_LEN, MAX_TICKET_AGE_DEVIATION_MS,
+    MIN_SKIP_EARLY_DATA_BUDGET, REPLAY_WINDOW_DEFAULT_CAPACITY, REPLAY_WINDOW_RETENTION_MS,
+    SKIP_EARLY_DATA_OVERHEAD,
 };
 
 /// A shared anti-replay set for 0-RTT (RFC 8446 §8). Each connection that
@@ -862,11 +861,14 @@ mod retry_tests {
 
 /// What checking the client's Finished needs, derived together at the end
 /// of our flight: the suite, the client handshake and application traffic
-/// secrets, and the schedule the resumption secret comes from.
+/// secrets, our application traffic secret (whose key our Finished already
+/// installed for writing), and the schedule the resumption secret comes
+/// from.
 struct ClientFinishKeys {
     suite: SuiteParams,
     handshake_secret: Secret,
     application_secret: Secret,
+    server_application_secret: Secret,
     ks: KeySchedule,
 }
 
@@ -898,11 +900,6 @@ pub struct ServerConnection<R: RngCore> {
     config: alloc::sync::Arc<ServerConfig>,
     rng: R,
     state: State,
-    /// True once the peer's close_notify alert has been processed. Lets
-    /// callers distinguish a graceful TLS shutdown from an abrupt
-    /// transport close (truncation attack) - `state` alone can't, since
-    /// failure paths also park the connection in [`State::Closed`].
-    received_close_notify: bool,
     /// True once the handshake actually completed (the engine reached
     /// [`State::Connected`]). Sticky across a later close, and - unlike
     /// `!is_handshaking()` - never set by a pre-completion failure or alert.
@@ -912,10 +909,6 @@ pub struct ServerConnection<R: RngCore> {
     /// What checking the client's Finished needs, set together once our
     /// flight is out and consumed by that check.
     client_finish: Option<ClientFinishKeys>,
-    client_app_secret: Option<Secret>,
-    /// Current write-side (`server_application_traffic_secret_N`); stepped
-    /// by each outgoing `KeyUpdate`.
-    server_app_secret: Option<Secret>,
     /// `exporter_master_secret` for the application-layer Exporter API.
     exporter_secret: Option<Secret>,
     /// ALPN protocol the server picked from the client's offer.
@@ -949,13 +942,9 @@ pub struct ServerConnection<R: RngCore> {
     /// for ticket PSKs.
     rms: Option<Secret>,
     /// True if we accepted 0-RTT on this handshake (peer offered early_data
-    /// in CH AND policy allows). Drives the early-read-key install and EOED
-    /// expectation.
+    /// in CH AND policy allows), for reporting and handover; the live
+    /// early-data window is the core's read epoch.
     early_data_accepted: bool,
-    /// Length of the current run of back-to-back `KeyUpdate`s from the
-    /// client (see [`MAX_CONSECUTIVE_KEY_UPDATES`]); reset by any other
-    /// record under the key an update retires.
-    consecutive_key_updates: u32,
     /// Test-only: leave `server_certificate_type` out of EncryptedExtensions
     /// even though the client offered it - the behaviour of a server that
     /// does not implement RFC 7250 and ignores the extension. Lets a
@@ -963,19 +952,6 @@ pub struct ServerConnection<R: RngCore> {
     /// fails closed (RFC 7250 §4.2: absence means X.509).
     #[cfg(test)]
     suppress_server_cert_type_echo: bool,
-    /// RFC 8446 §4.2.10: when 0-RTT is accepted, this tracks the remaining
-    /// plaintext byte budget the client may consume under the early-data
-    /// key. Initialized to `config.max_early_data_size` on 0-RTT acceptance;
-    /// decremented for each application-data record decrypted under the
-    /// early-data crypter; on underflow we emit `unexpected_message` and
-    /// fail the handshake. `None` means 0-RTT was not accepted (so no
-    /// budget tracking is needed) or the budget has already been retired
-    /// (EndOfEarlyData has been received).
-    early_data_remaining: Option<u32>,
-    /// When 0-RTT is accepted, the client-handshake-traffic secret is stashed
-    /// here, with the suite it keys, and installed as the read key only
-    /// after EndOfEarlyData arrives.
-    deferred_chts: Option<(SuiteParams, Secret)>,
     /// Signature scheme negotiated for our `CertificateVerify` (the key's fixed
     /// scheme, or - for an external key - the first advertised scheme the
     /// client also offered). Set while processing the ClientHello.
@@ -1036,9 +1012,6 @@ pub struct ServerConnection<R: RngCore> {
     /// The client offered 0-RTT (`early_data` in its ClientHello), whether
     /// or not it was accepted.
     early_data_offered: bool,
-    /// Post-handshake `KeyUpdate`s received from / sent to the client.
-    peer_key_updates: u32,
-    sent_key_updates: u32,
 }
 
 impl<R: RngCore> ServerConnection<R> {
@@ -1047,23 +1020,19 @@ impl<R: RngCore> ServerConnection<R> {
     /// The configuration is shared, unchanged, by every connection built
     /// from the same `Arc`.
     pub fn new(config: impl Into<alloc::sync::Arc<ServerConfig>>, rng: R) -> Self {
-        // RFC 8446 §5: a change_cipher_spec record received before the first
-        // ClientHello is an unexpected record type, not middlebox noise.
-        let mut core = ConnectionCore::new();
-        core.set_ccs_window_open(false);
         ServerConnection {
-            core,
+            // RFC 8446 §5: a change_cipher_spec record received before the
+            // first ClientHello is an unexpected record type, not middlebox
+            // noise.
+            core: ConnectionCore::new_server(),
             config: config.into(),
             rng,
             state: State::WaitClientHello,
-            received_close_notify: false,
             handshake_completed: false,
             negotiated_sig_scheme: None,
             pending_flight: None,
             suite: None,
             client_finish: None,
-            client_app_secret: None,
-            server_app_secret: None,
             exporter_secret: None,
             alpn_negotiated: None,
             peer_server_name: None,
@@ -1075,11 +1044,8 @@ impl<R: RngCore> ServerConnection<R> {
             pending_nst: false,
             rms: None,
             early_data_accepted: false,
-            consecutive_key_updates: 0,
             #[cfg(test)]
             suppress_server_cert_type_echo: false,
-            early_data_remaining: None,
-            deferred_chts: None,
             client_cert_chain: Vec::new(),
             client_leaf_key: None,
             peer_signature_scheme: None,
@@ -1096,8 +1062,6 @@ impl<R: RngCore> ServerConnection<R> {
             hrr_selected_group: None,
             negotiated_group: None,
             early_data_offered: false,
-            peer_key_updates: 0,
-            sent_key_updates: 0,
         }
     }
 
@@ -1233,12 +1197,12 @@ impl<R: RngCore> ServerConnection<R> {
 
     /// Number of post-handshake `KeyUpdate` messages received from the client.
     pub fn peer_key_updates(&self) -> u32 {
-        self.peer_key_updates
+        self.core.traffic().map_or(0, TrafficSecrets::received)
     }
 
     /// Number of `KeyUpdate` messages this server has sent.
     pub fn sent_key_updates(&self) -> u32 {
-        self.sent_key_updates
+        self.core.traffic().map_or(0, TrafficSecrets::sent)
     }
 
     /// RFC 7250: the negotiated `server_certificate_type` for this server's
@@ -1304,7 +1268,7 @@ impl<R: RngCore> ServerConnection<R> {
     /// without a graceful shutdown - for EOF-delimited application
     /// protocols that is a truncation attack indicator (RFC 8446 §6.1).
     pub fn received_close_notify(&self) -> bool {
-        self.received_close_notify
+        self.core.received_close_notify()
     }
 
     /// The ALPN protocol picked from the client's offer, if any.
@@ -1334,24 +1298,8 @@ impl<R: RngCore> ServerConnection<R> {
         self.negotiated_sig_scheme
     }
 
-    /// `client_application_traffic_secret_0`, exposed for keylogfile output
-    /// in the server CLI. Available once the handshake completes.
-    #[expect(dead_code)] // not yet surfaced by the public connection wrapper
-    pub fn client_application_traffic_secret_0(&self) -> Option<Vec<u8>> {
-        self.client_app_secret
-            .as_ref()
-            .map(|s| s.as_slice().to_vec())
-    }
-
-    /// `server_application_traffic_secret_0`. See above.
-    #[expect(dead_code)] // not yet surfaced by the public connection wrapper
-    pub fn server_application_traffic_secret_0(&self) -> Option<Vec<u8>> {
-        self.server_app_secret
-            .as_ref()
-            .map(|s| s.as_slice().to_vec())
-    }
-
-    /// `exporter_master_secret`. See above.
+    /// `exporter_master_secret`, exposed for keylogfile output. Available
+    /// once our flight is out.
     #[cfg_attr(not(test), expect(dead_code))] // not surfaced by the public connection wrapper
     pub fn exporter_master_secret(&self) -> Option<Vec<u8>> {
         self.exporter_secret.as_ref().map(|s| s.as_slice().to_vec())
@@ -1382,18 +1330,13 @@ impl<R: RngCore> ServerConnection<R> {
     ///
     /// Returns `Err(TooManyRecords)` if the write side hit the per-key
     /// record-sequence cap and the record could not be protected - the bytes
-    /// were NOT transmitted. [`Self::maybe_auto_key_update`] normally rekeys
-    /// long before that point.
+    /// were NOT transmitted. The automatic `KeyUpdate` normally rekeys long
+    /// before that point (see `ConnectionCore::send_application_data`).
     pub fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
-        if self.state != State::Connected || self.core.sent_close_notify() {
+        if self.state != State::Connected {
             return Err(Error::InappropriateState);
         }
-        self.core.check_write_error()?;
-        for fragment in self.core.application_fragments(data) {
-            self.maybe_auto_key_update()?;
-            self.core.emit_application_fragment(fragment)?;
-        }
-        Ok(())
+        self.core.send_application_data(data)
     }
 
     /// Test hook: emits one protected `application_data` record carrying all
@@ -1437,27 +1380,7 @@ impl<R: RngCore> ServerConnection<R> {
     /// rules a well-behaved peer's record stream cannot reach.
     #[cfg(test)]
     pub(crate) fn handle_handshake_for_test(&mut self, msg: &[u8]) -> Result<(), Error> {
-        self.handle_handshake(msg)
-    }
-
-    fn maybe_auto_key_update(&mut self) -> Result<(), Error> {
-        if self.server_app_secret.is_none() {
-            return Ok(());
-        }
-        // A reply owed to the peer's KeyUpdate(update_requested) precedes
-        // this application record (RFC 8446 §4.6.3); it rotates the write
-        // key, so the soft-limit check is moot.
-        if self.core.take_key_update_reply() {
-            return self.send_key_update(false);
-        }
-        if self
-            .core
-            .write_seq()
-            .is_some_and(|seq| seq >= super::super::crypto::KEY_UPDATE_SOFT_LIMIT)
-        {
-            self.send_key_update(false)?;
-        }
-        Ok(())
+        self.dispatch_handshake(msg)
     }
 
     /// Removes and returns any received application plaintext.
@@ -1525,101 +1448,10 @@ impl<R: RngCore> ServerConnection<R> {
 
     /// Processes all buffered records, advancing the handshake.
     pub fn process_new_packets(&mut self) -> Result<(), Error> {
-        // RFC 8446 §6.1: "Any data received after a closure alert has been
-        // received MUST be ignored."
-        if self.received_close_notify {
-            self.core.discard_input();
-            return Ok(());
-        }
-        loop {
-            match self.core.next_message() {
-                Ok(Some(Incoming::Handshake(msg))) => {
-                    if let Err(e) = self.handle_handshake(&msg) {
-                        self.core.send_alert(e.alert());
-                        self.close();
-                        return Err(e);
-                    }
-                }
-                Ok(Some(Incoming::ApplicationData(plaintext_len))) => {
-                    // Accept early-data records before the handshake completes
-                    // only while 0-RTT is *live* - i.e. the early-data read key
-                    // is installed and its byte budget is still armed. We gate
-                    // on `early_data_remaining` (the live signal, cleared at
-                    // EndOfEarlyData) rather than the sticky `early_data_accepted`
-                    // flag: after EOED rotates us onto the client-handshake key
-                    // and zeroes the budget, an ApplicationData record in
-                    // `WaitClientFinished` must be rejected, not buffered into
-                    // `app_in` before the client Finished is verified.
-                    if self.state != State::Connected && self.early_data_remaining.is_none() {
-                        self.core.send_alert(Error::UnexpectedMessage.alert());
-                        self.close();
-                        // `ConnectionCore` never buffered the plaintext (the
-                        // handshake is incomplete, so the peer is not
-                        // authenticated), but drop anything already queued so
-                        // an application draining on the error path cannot
-                        // read it.
-                        let _ = self.core.take_received();
-                        return Err(Error::UnexpectedMessage);
-                    }
-                    // RFC 8446 §4.2.10: enforce `max_early_data_size`. A
-                    // record arriving under the early-data read key (before
-                    // EndOfEarlyData has rotated us onto the client-handshake
-                    // key) is debited from `early_data_remaining`. Underflow
-                    // is a `unexpected_message` violation.
-                    if self.state != State::Connected
-                        && let Some(remaining) = self.early_data_remaining.as_mut()
-                    {
-                        let Ok(consumed) = u32::try_from(plaintext_len) else {
-                            self.core.send_alert(Error::UnexpectedMessage.alert());
-                            self.close();
-                            return Err(Error::UnexpectedMessage);
-                        };
-                        if consumed > *remaining {
-                            self.core.send_alert(Error::UnexpectedMessage.alert());
-                            self.close();
-                            return Err(Error::UnexpectedMessage);
-                        }
-                        *remaining -= consumed;
-                    }
-                }
-                Ok(Some(Incoming::Alert(alert))) => {
-                    match self.core.receive_alert(alert, self.handshake_completed) {
-                        Ok(false) => continue,
-                        Ok(true) => {
-                            self.received_close_notify = true;
-                            return Ok(());
-                        }
-                        Err(error) => {
-                            self.close();
-                            return Err(error);
-                        }
-                    }
-                }
-                // A latched write-side failure (see
-                // `ConnectionCore::check_write_error`) means a record we
-                // believed we sent is not on the wire; surface it rather
-                // than reporting a clean drain.
-                Ok(None) => {
-                    // One KeyUpdate answers every request of this drain.
-                    if self.core.take_key_update_reply()
-                        && let Err(e) = self.send_key_update(false)
-                    {
-                        self.core.send_alert(e.alert());
-                        self.state = State::Closed;
-                        return Err(e);
-                    }
-                    return self.core.check_write_error();
-                }
-                Err(e) => {
-                    self.core.send_alert(e.alert());
-                    self.close();
-                    return Err(e);
-                }
-            }
-        }
+        drive13(self)
     }
 
-    fn handle_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
+    fn dispatch_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
         let mut c = ReadCursor::new(msg);
         let (msg_type, body) = read_handshake(&mut c)?;
         match self.state {
@@ -1627,37 +1459,24 @@ impl<R: RngCore> ServerConnection<R> {
             State::WaitClientHelloRetry => self.on_client_hello_retry(msg_type, body, msg),
             State::WaitClientCertificate => self.on_client_certificate(msg_type, body, msg),
             State::WaitClientCertVerify => self.on_client_cert_verify(msg_type, body, msg),
-            State::WaitClientFinished => {
-                if self.early_data_accepted
-                    && self.deferred_chts.is_some()
-                    && msg_type != hs_type::END_OF_EARLY_DATA
-                {
+            // Under accepted 0-RTT the client's records open under the early
+            // key until its EndOfEarlyData, which must come first.
+            State::WaitClientFinished if self.core.in_early_data() => {
+                if msg_type != hs_type::END_OF_EARLY_DATA {
                     return Err(Error::UnexpectedMessage);
                 }
-                if msg_type == hs_type::END_OF_EARLY_DATA
-                    && self.early_data_accepted
-                    && let Some((suite, chts)) = self.deferred_chts.take()
-                {
-                    if !body.is_empty() {
-                        return Err(Error::IllegalParameter);
-                    }
-                    self.core.set_read(suite.crypter(&chts))?;
-                    // The early-data read key is gone; application records
-                    // from here on are 1-RTT-bound and go to the regular
-                    // receive buffer again.
-                    self.core.set_early_data_routing(false);
-                    // RFC 8446 §4.2.10: client signaled end of early data.
-                    // The early-data byte budget is no longer relevant -
-                    // subsequent application records arrive under the
-                    // client-handshake / -application keys.
-                    self.early_data_remaining = None;
-                    // Feed EOED into the transcript so client-Finished MAC
-                    // matches the client's view.
-                    self.core.transcript.update(msg);
-                    return Ok(());
+                if !body.is_empty() {
+                    return Err(Error::IllegalParameter);
                 }
-                self.on_client_finished(msg_type, body, msg)
+                // The 0-RTT window closes: application records from here on
+                // are refused until the client Finished authenticates it.
+                self.core.end_early_data()?;
+                // Feed EOED into the transcript so client-Finished MAC
+                // matches the client's view.
+                self.core.transcript.update(msg);
+                Ok(())
             }
+            State::WaitClientFinished => self.on_client_finished(msg_type, body, msg),
             State::Connected => self.on_post_handshake(msg_type, body),
             _ => Err(Error::UnexpectedMessage),
         }
@@ -1668,89 +1487,23 @@ impl<R: RngCore> ServerConnection<R> {
     /// may handle post-handshake `Certificate` / `CertificateVerify` for mTLS.
     fn on_post_handshake(&mut self, msg_type: u8, body: &[u8]) -> Result<(), Error> {
         match msg_type {
-            hs_type::KEY_UPDATE => self.handle_key_update(body),
+            hs_type::KEY_UPDATE => self.core.receive_key_update(body),
             _ => Err(Error::UnexpectedMessage),
         }
     }
 
-    /// Symmetric counterpart of the client's `handle_key_update` - derives
-    /// the next `client_application_traffic_secret`, re-keys the read side,
-    /// and replies with our own `KeyUpdate(not_requested)` if the peer
-    /// requested it.
-    ///
-    /// Flood-guarded by [`MAX_CONSECUTIVE_KEY_UPDATES`]: each inbound
-    /// `KeyUpdate(update_requested)` costs us two HKDF-Expand-Label pairs, an
-    /// AEAD key schedule and an outbound record, and a peer that never reads
-    /// can stream them back to back. Past that many in a row with no other
-    /// traffic the connection is failed as `PeerMisbehaved`.
-    fn handle_key_update(&mut self, body: &[u8]) -> Result<(), Error> {
-        let ku = KeyUpdate::decode(body)?;
-        if ku.request_update {
-            self.core.io.budget.control()?;
-        }
-        // Flood guard: a KeyUpdate that was the only record under the key it
-        // retires extends the back-to-back run; any other traffic under that
-        // key resets it.
-        if self.core.read_records_under_current_key() > 1 {
-            self.consecutive_key_updates = 0;
-        }
-        self.consecutive_key_updates = self.consecutive_key_updates.saturating_add(1);
-        if self.consecutive_key_updates > MAX_CONSECUTIVE_KEY_UPDATES {
-            return Err(Error::PeerMisbehaved);
-        }
-        self.peer_key_updates = self.peer_key_updates.saturating_add(1);
-        let suite = self.suite.ok_or(Error::IllegalParameter)?;
-        let prev = self
-            .client_app_secret
-            .as_ref()
-            .ok_or(Error::IllegalParameter)?;
-        let next = next_traffic_secret(suite.hash, prev);
-        self.core.set_read(suite.crypter(&next))?;
-        self.client_app_secret = Some(next);
-        if ku.request_update {
-            // Replied to once per drain / before our next application
-            // record, however many requests arrived (RFC 8446 §4.6.3; see
-            // `ConnectionCore`'s `key_update_reply_pending`).
-            self.core.defer_key_update_reply();
-        }
-        Ok(())
-    }
-
-    /// Emits a `KeyUpdate` and rolls the write side forward.
-    fn send_key_update(&mut self, request_peer_update: bool) -> Result<(), Error> {
-        let suite = self.suite.ok_or(Error::InappropriateState)?;
-        let prev = self
-            .server_app_secret
-            .as_ref()
-            .ok_or(Error::InappropriateState)?;
-        self.core.check_write_error()?;
-        let ku = KeyUpdate {
-            request_update: request_peer_update,
-        };
-        self.core.emit_handshake(&ku.encode());
-        self.core.check_write_error()?;
-        let next = next_traffic_secret(suite.hash, prev);
-        self.core.set_write(suite.crypter(&next));
-        self.server_app_secret = Some(next);
-        self.sent_key_updates = self.sent_key_updates.saturating_add(1);
-        Ok(())
-    }
-
     #[cfg(test)]
     pub(super) fn emit_key_update_for_test(&mut self) -> Result<(), Error> {
-        self.send_key_update(true)
+        self.core.emit_key_update_for_test()
     }
 
     /// Requests a key update from the peer; symmetric to
     /// [`ClientConnection::request_key_update`](super::ClientConnection::request_key_update).
-    // Not yet surfaced by the public `ServerConnection` wrapper (that type
-    // lives in `tls::connection`); the engine-side half is complete and the
-    // automatic rekey in `maybe_auto_key_update` uses the same machinery.
     pub fn request_key_update(&mut self) -> Result<(), Error> {
-        if self.state != State::Connected || self.core.sent_close_notify() {
+        if self.state != State::Connected {
             return Err(Error::InappropriateState);
         }
-        self.send_key_update(true)
+        self.core.request_key_update()
     }
 
     /// Initial CH dispatcher: handles the very first ClientHello on a
@@ -1795,7 +1548,7 @@ impl<R: RngCore> ServerConnection<R> {
         // RFC 8446 §5: from the first ClientHello on, a peer in middlebox-
         // compatibility mode may send a dummy change_cipher_spec (it does so
         // right after CH2 following an HRR); drop those until its Finished.
-        self.core.set_ccs_window_open(true);
+        self.core.hello_received();
 
         // RFC 8446 §4.1.4: CH2 after HRR must echo CH1 unmodified except for
         // the narrow list of permitted edits (key_share narrowed to the
@@ -2222,7 +1975,7 @@ impl<R: RngCore> ServerConnection<R> {
                     let budget = (self.config.max_early_data_size as usize)
                         .max(MIN_SKIP_EARLY_DATA_BUDGET)
                         .saturating_add(SKIP_EARLY_DATA_OVERHEAD);
-                    self.core.begin_skip_early_data(budget);
+                    self.core.skip_rejected_early_data(budget);
                 }
                 self.emit_hello_retry_request(&ch, suite, preferred)?;
                 return Ok(());
@@ -2264,7 +2017,7 @@ impl<R: RngCore> ServerConnection<R> {
                     let budget = (self.config.max_early_data_size as usize)
                         .max(MIN_SKIP_EARLY_DATA_BUDGET)
                         .saturating_add(SKIP_EARLY_DATA_OVERHEAD);
-                    self.core.begin_skip_early_data(budget);
+                    self.core.skip_rejected_early_data(budget);
                 }
                 self.emit_hello_retry_request(&ch, suite, want)?;
                 return Ok(());
@@ -2285,19 +2038,12 @@ impl<R: RngCore> ServerConnection<R> {
                 kl.log("CLIENT_EARLY_TRAFFIC_SECRET", &ch.random, cets.as_slice());
             }
             self.early_data_accepted = true;
-            // RFC 8446 §4.2.10: arm the receive-side byte budget. Records
-            // decrypted under the early-data key in `process_new_packets`
-            // decrement this; underflow tears the connection down with
-            // `unexpected_message`.
-            self.early_data_remaining = Some(self.config.max_early_data_size);
-            {
-                self.core.set_read(suite.crypter(&cets))?;
-                // Quarantine: while the early-data read key is installed,
-                // decrypted application plaintext is replayable 0-RTT data
-                // and must land in the dedicated early-data buffer, never
-                // in the buffer `take_received_plaintext` drains.
-                self.core.set_early_data_routing(true);
-            }
+            // The early-data epoch: plaintext under this key is replayable
+            // 0-RTT data, quarantined from the buffer
+            // `take_received_plaintext` drains, and debited from
+            // `max_early_data_size` (RFC 8446 §4.2.10).
+            self.core
+                .accept_early_data(suite.crypter(&cets), self.config.max_early_data_size)?;
             Some(cets)
         } else {
             if client_offered_early {
@@ -2312,7 +2058,7 @@ impl<R: RngCore> ServerConnection<R> {
                 let budget = (self.config.max_early_data_size as usize)
                     .max(MIN_SKIP_EARLY_DATA_BUDGET)
                     .saturating_add(SKIP_EARLY_DATA_OVERHEAD);
-                self.core.begin_skip_early_data(budget);
+                self.core.skip_rejected_early_data(budget);
             }
             None
         };
@@ -2451,15 +2197,11 @@ impl<R: RngCore> ServerConnection<R> {
             );
         }
 
-        {
-            self.core.set_write(suite.crypter(&shts));
-            if self.early_data_accepted {
-                self.deferred_chts = Some((suite, chts.clone()));
-            } else {
-                self.core.set_read(suite.crypter(&chts))?;
-            }
-            self.core.emit_ccs();
-        }
+        // Under accepted 0-RTT the client handshake key waits in the core
+        // for EndOfEarlyData; otherwise it opens the client's next record.
+        self.core.set_write(suite.crypter(&shts));
+        self.core.install_handshake_read(suite.crypter(&chts))?;
+        self.core.emit_ccs();
 
         // Encrypted server flight. Under PSK resumption we omit Certificate
         // and CertificateVerify (RFC 8446 §2.2). With mTLS we also emit
@@ -2553,6 +2295,9 @@ impl<R: RngCore> ServerConnection<R> {
         ch_random: [u8; 32],
     ) -> Result<(), Error> {
         self.send_finished(suite, &shts);
+        // CertificateVerify and Finished must be queued before the flight
+        // counts as sent.
+        self.core.check_write_error()?;
 
         // Derive application traffic secrets over Hash(CH..server Finished).
         ks.enter_master();
@@ -2577,11 +2322,10 @@ impl<R: RngCore> ServerConnection<R> {
         self.client_finish = Some(ClientFinishKeys {
             suite,
             handshake_secret: chts,
-            application_secret: cats.clone(),
+            application_secret: cats,
+            server_application_secret: sats,
             ks,
         });
-        self.client_app_secret = Some(cats);
-        self.server_app_secret = Some(sats);
         #[cfg(test)]
         {
             self.server_hs_secret = Some(shts);
@@ -3058,29 +2802,26 @@ impl<R: RngCore> ServerConnection<R> {
         let th_rms = self.core.transcript.current_hash();
         self.rms = Some(keys.ks.resumption_master_secret(th_rms.as_slice()));
 
-        {
-            self.core
-                .set_read(suite.crypter(&keys.application_secret))?;
-            // RFC 8449 §4: the limit we echoed in EncryptedExtensions binds
-            // the client's records from the application-traffic keys onward.
-            if self.peer_offered_record_size_limit
-                && let Some(limit) = self.config.record_size_limit
-            {
-                self.core.set_inbound_record_size_limit(limit);
-            }
-        }
-        // RFC 8446 §5: ChangeCipherSpec is no longer permitted after this point.
-        self.core.close_ccs_window();
-        // Belt and braces for RFC 8446 §4.5: whatever route got us here, the
-        // 0-RTT window is over. Leaving `early_data_routing` set would divert
-        // the client's authenticated 1-RTT stream into the replayable
-        // early-data quarantine, and a stale byte budget would keep the
-        // pre-handshake ApplicationData gate open.
-        self.core.set_early_data_routing(false);
-        self.early_data_remaining = None;
-        // The peer is authenticated: received application plaintext may now
-        // be buffered for the application (see `ConnectionCore`).
-        self.core.set_app_data_allowed(true);
+        // The application epoch: the client is authenticated, so its
+        // plaintext reaches the application from here on (never the 0-RTT
+        // quarantine), no middlebox CCS may follow, and RFC 8449 §4 has the
+        // limit we echoed in EncryptedExtensions bind its records from the
+        // application-traffic keys onward. Our write key is the one our
+        // Finished installed.
+        let inbound_limit = self
+            .config
+            .record_size_limit
+            .filter(|_| self.peer_offered_record_size_limit);
+        let read = suite.crypter(&keys.application_secret);
+        self.core.install_application(
+            read,
+            inbound_limit,
+            TrafficSecrets::new(
+                suite,
+                keys.application_secret,
+                keys.server_application_secret,
+            ),
+        )?;
         // No further transcript hash is needed (RMS was just derived), so
         // stop buffering handshake bytes: post-handshake `KeyUpdate` /
         // `NewSessionTicket` traffic must not grow the heap for the life of
@@ -3102,6 +2843,12 @@ impl<R: RngCore> ServerConnection<R> {
     /// Emits one NewSessionTicket (RFC 8446 §4.6.1).
     fn emit_session_ticket(&mut self) -> Result<(), Error> {
         if !self.pending_nst {
+            return Ok(());
+        }
+        // Nothing follows our own close_notify (RFC 8446 §6.1); sending no
+        // ticket is always allowed.
+        if self.core.sent_close_notify() {
+            self.pending_nst = false;
             return Ok(());
         }
         let policy = self.tickets();
@@ -3231,7 +2978,6 @@ impl<R: RngCore> ServerConnection<R> {
         use crate::zeroize::Zeroizing;
         if self.state != State::Connected
             || !self.handshake_completed
-            || self.received_close_notify
             || self.pending_flight.is_some()
             || self.pending_nst
             || !self.core.is_quiescent()
@@ -3239,6 +2985,7 @@ impl<R: RngCore> ServerConnection<R> {
             return Err(Error::InappropriateState);
         }
         let suite = self.suite.ok_or(Error::InappropriateState)?;
+        let traffic = self.core.traffic().ok_or(Error::InappropriateState)?;
         let (read_seq, write_seq) = self.core.record_seqs().ok_or(Error::InappropriateState)?;
         let secret = |s: &Option<Secret>| -> Result<Zeroizing<Vec<u8>>, Error> {
             let s = s.as_ref().ok_or(Error::InappropriateState)?;
@@ -3262,16 +3009,16 @@ impl<R: RngCore> ServerConnection<R> {
             server_cert_type: self.negotiated_server_cert_type,
             client_cert_type: self.negotiated_client_cert_type,
             detail: VersionDetail::Tls13(Tls13Detail {
-                client_secret: secret(&self.client_app_secret)?,
-                server_secret: secret(&self.server_app_secret)?,
+                client_secret: Zeroizing::new(traffic.read_secret().as_slice().to_vec()),
+                server_secret: Zeroizing::new(traffic.write_secret().as_slice().to_vec()),
                 exporter_secret: secret(&self.exporter_secret)?,
                 resumption_secret: self
                     .rms
                     .as_ref()
                     .map(|s| Zeroizing::new(s.as_slice().to_vec())),
-                peer_key_updates: self.peer_key_updates,
-                sent_key_updates: self.sent_key_updates,
-                consecutive_key_updates: self.consecutive_key_updates,
+                peer_key_updates: traffic.received(),
+                sent_key_updates: traffic.sent(),
+                consecutive_key_updates: traffic.consecutive(),
                 psk_used: self.psk_used,
                 psk_mode: self
                     .psk_mode
@@ -3305,23 +3052,28 @@ impl<R: RngCore> ServerConnection<R> {
         read.set_seq(st.read_seq);
         let mut write = suite.crypter(&sats);
         write.set_seq(st.write_seq);
-        c.core.set_read(read)?;
         c.core.set_write(write);
         if let Some(l) = st.peer_record_size_limit {
             c.core.set_peer_record_size_limit(l);
         }
-        if let Some(l) = st.inbound_record_size_limit {
-            c.core.set_inbound_record_size_limit(l);
-        }
-        c.core.close_ccs_window();
-        c.core.set_early_data_routing(false);
-        c.core.set_app_data_allowed(true);
+        // Straight into the application epoch: no middlebox window, no
+        // early-data routing, whatever the snapshot reports about 0-RTT.
+        c.core.install_application(
+            read,
+            st.inbound_record_size_limit,
+            TrafficSecrets::resumed(
+                suite,
+                cats,
+                sats,
+                d.peer_key_updates,
+                d.sent_key_updates,
+                d.consecutive_key_updates,
+            ),
+        )?;
         c.core.transcript.set_alg(suite.hash);
         c.core.transcript.seal();
 
         c.suite = Some(suite);
-        c.client_app_secret = Some(cats);
-        c.server_app_secret = Some(sats);
         c.exporter_secret = Some(Secret::new(&d.exporter_secret));
         c.rms = d.resumption_secret.as_ref().map(|r| Secret::new(r));
         c.alpn_negotiated = st.alpn.clone();
@@ -3347,12 +3099,27 @@ impl<R: RngCore> ServerConnection<R> {
         }
         c.early_data_offered = d.early_data_offered;
         c.early_data_accepted = d.early_data_accepted;
-        c.peer_key_updates = d.peer_key_updates;
-        c.sent_key_updates = d.sent_key_updates;
-        c.consecutive_key_updates = d.consecutive_key_updates;
         c.state = State::Connected;
         c.handshake_completed = true;
         Ok(c)
+    }
+}
+
+impl<R: RngCore> Engine13 for ServerConnection<R> {
+    fn core(&mut self) -> &mut ConnectionCore {
+        &mut self.core
+    }
+
+    fn handle_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
+        self.dispatch_handshake(msg)
+    }
+
+    fn handshake_completed(&self) -> bool {
+        self.handshake_completed
+    }
+
+    fn close(&mut self) {
+        ServerConnection::close(self);
     }
 }
 

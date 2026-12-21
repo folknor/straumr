@@ -8,7 +8,7 @@
 //! traffic keys.
 
 use super::StoredSession;
-use super::common::{ConnectionCore, Incoming};
+use super::common::{ConnectionCore, Engine13, TrafficSecrets, drive13};
 use super::resume::client::{SessionScope, SessionVersion};
 use crate::ec::x25519::X25519PrivateKey;
 use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, CurveId, Ed25519PrivateKey};
@@ -19,14 +19,13 @@ use crate::rsa::BoxedRsaPrivateKey;
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::codec::extension as ext;
 use crate::tls::codec::{
-    CertificateFormat, CertificateList, CipherSuite, ClientHello, ExtensionType, KeyUpdate,
-    NamedGroup, NewSessionTicket as NstWire, Random, ReadCursor, ServerHello, SignatureScheme,
-    hs_type, read_handshake, with_len_u16, with_len_u24,
+    CertificateFormat, CertificateList, CipherSuite, ClientHello, ExtensionType, NamedGroup,
+    NewSessionTicket as NstWire, Random, ReadCursor, ServerHello, SignatureScheme, hs_type,
+    read_handshake, with_len_u16, with_len_u24,
 };
 use crate::tls::crypto::{
     HashAlg, KeySchedule, Secret, SuiteParams, binder_finished_key, certificate_verify_content,
-    finished_verify_data, kex, lookup_suite, next_traffic_secret, psk_from_resumption,
-    tls_exporter, verify_signature,
+    finished_verify_data, kex, lookup_suite, psk_from_resumption, tls_exporter, verify_signature,
 };
 use crate::tls::keylog::KeyLog;
 use crate::tls::pki::{CrlStore, RootCertStore, verify_chain_with_crls_verified, verify_hostname};
@@ -40,10 +39,7 @@ use alloc::vec::Vec;
 use crate::ct::ConstantTimeEq;
 use crate::zeroize::Zeroizing;
 
-use crate::tls::limits::{
-    MAX_CONSECUTIVE_KEY_UPDATES, MAX_HRR_COOKIE_LEN, MAX_OFFERED_EXTERNAL_PSKS,
-    MAX_SESSION_TICKET_LEN,
-};
+use crate::tls::limits::{MAX_HRR_COOKIE_LEN, MAX_OFFERED_EXTERNAL_PSKS, MAX_SESSION_TICKET_LEN};
 
 /// A client certificate + signing key, set on [`ClientConfig`] to satisfy a
 /// server's `CertificateRequest` (mTLS, RFC 8446 §4.3.2).
@@ -569,11 +565,6 @@ pub struct ClientConnection {
     /// External mTLS signing continuation; `Some` while suspended awaiting the
     /// client `CertificateVerify` signature.
     pending_flight: Option<PendingClientFlight>,
-    /// True once the peer's close_notify alert has been processed. Lets
-    /// callers distinguish a graceful TLS shutdown from an abrupt
-    /// transport close (truncation attack) - `state` alone can't, since
-    /// `fail()` also parks the connection in [`State::Closed`].
-    received_close_notify: bool,
     /// True once the handshake actually completed (the engine reached
     /// [`State::Connected`]). Sticky across a later close, and - unlike
     /// `!is_handshaking()` - never set by a pre-completion failure or alert.
@@ -615,9 +606,6 @@ pub struct ClientConnection {
     hrr_processed: bool,
     /// The group of the server's `key_share`, once the ServerHello fixed it.
     negotiated_group: Option<NamedGroup>,
-    /// Post-handshake `KeyUpdate`s received from / sent to the server.
-    peer_key_updates: u32,
-    sent_key_updates: u32,
 
     /// The `key_share` group the server selected in a HelloRetryRequest, if the
     /// HRR carried one. RFC 8446 §4.1.4: the real ServerHello that follows the
@@ -635,12 +623,6 @@ pub struct ClientConnection {
     /// schedule and both handshake traffic secrets.
     hs: Option<HandshakeKeys>,
 
-    /// Current write-side (`client_application_traffic_secret_N`) - stepped by
-    /// each outgoing `KeyUpdate`.
-    client_app_secret: Option<Secret>,
-    /// Current read-side (`server_application_traffic_secret_N`) - stepped by
-    /// each incoming `KeyUpdate`.
-    server_app_secret: Option<Secret>,
     /// `exporter_master_secret` for [`Self::tls_exporter`] (RFC 8446 §7.5).
     exporter_secret: Option<Secret>,
 
@@ -747,10 +729,6 @@ pub struct ClientConnection {
     /// already-sent ClientHello to a TLS 1.2 engine. No alert is emitted and no
     /// state advances.
     downgrade_to_tls12: bool,
-    /// Length of the current run of back-to-back `KeyUpdate`s from the
-    /// server (see [`MAX_CONSECUTIVE_KEY_UPDATES`]); reset by any other
-    /// record under the key an update retires.
-    consecutive_key_updates: u32,
     /// The exact ClientHello handshake-message bytes we emitted (header
     /// included), retained so a 1.2 downgrade can seed the TLS 1.2 engine's
     /// transcript with them without re-encoding.
@@ -944,14 +922,14 @@ impl ClientConnection {
 
     /// Number of post-handshake `KeyUpdate` messages received from the server.
     pub fn peer_key_updates(&self) -> u32 {
-        self.peer_key_updates
+        self.core.traffic().map_or(0, TrafficSecrets::received)
     }
 
     /// Number of `KeyUpdate` messages this client has sent (explicit
     /// [`request_key_update`](Self::request_key_update) calls and the
     /// automatic pre-limit rekeys alike).
     pub fn sent_key_updates(&self) -> u32 {
-        self.sent_key_updates
+        self.core.traffic().map_or(0, TrafficSecrets::sent)
     }
 
     /// RFC 7250: the negotiated `server_certificate_type` (`0` = X.509, the
@@ -1002,17 +980,17 @@ impl ClientConnection {
     /// `client_application_traffic_secret_0`, available after the handshake
     /// completes.
     pub fn client_application_traffic_secret_0(&self) -> Option<Vec<u8>> {
-        self.client_app_secret
-            .as_ref()
-            .map(|s| s.as_slice().to_vec())
+        self.core
+            .traffic()
+            .map(|t| t.write_secret().as_slice().to_vec())
     }
 
     /// `server_application_traffic_secret_0`, available after the handshake
     /// completes.
     pub fn server_application_traffic_secret_0(&self) -> Option<Vec<u8>> {
-        self.server_app_secret
-            .as_ref()
-            .map(|s| s.as_slice().to_vec())
+        self.core
+            .traffic()
+            .map(|t| t.read_secret().as_slice().to_vec())
     }
 
     /// `exporter_master_secret`, available after the handshake completes.
@@ -1216,7 +1194,7 @@ impl ClientConnection {
         };
 
         let mut conn = ClientConnection {
-            core: ConnectionCore::new(),
+            core: ConnectionCore::new_client(),
             signing_seed: crate::tls::crypto::sign::SigningSeed::reserve(
                 config.client_cert.as_ref(),
                 rng,
@@ -1225,7 +1203,6 @@ impl ClientConnection {
             server_name: String::from(server_name),
             state: State::WaitServerHello,
             pending_flight: None,
-            received_close_notify: false,
             handshake_completed: false,
             ec_eph: Some(EcEphemerals { x25519, p256, p384 }),
             mlkem: None,
@@ -1242,14 +1219,10 @@ impl ClientConnection {
                 .collect(),
             hrr_processed: false,
             negotiated_group: None,
-            peer_key_updates: 0,
-            sent_key_updates: 0,
 
             hrr_selected_group: None,
             hrr_selected_suite: None,
             hs: None,
-            client_app_secret: None,
-            server_app_secret: None,
             exporter_secret: None,
             cert_chain: Vec::new(),
             stapled_crls: crate::tls::pki::CrlStore::new(),
@@ -1279,7 +1252,6 @@ impl ClientConnection {
             offer_tls12,
             legacy_session_id,
             downgrade_to_tls12: false,
-            consecutive_key_updates: 0,
             sent_client_hello: Vec::new(),
         };
         // Remember the offered PSKs so we can seed the schedule when the
@@ -1674,7 +1646,7 @@ impl ClientConnection {
     /// without a graceful shutdown - for EOF-delimited application
     /// protocols that is a truncation attack indicator (RFC 8446 §6.1).
     pub fn received_close_notify(&self) -> bool {
-        self.received_close_notify
+        self.core.received_close_notify()
     }
 
     /// Sends application data (only valid once the handshake completes, and
@@ -1684,18 +1656,13 @@ impl ClientConnection {
     ///
     /// Returns `Err(TooManyRecords)` if the write side hit the per-key
     /// record-sequence cap and the record could not be protected - the bytes
-    /// were NOT transmitted. [`Self::maybe_auto_key_update`] normally rekeys
-    /// long before that point.
+    /// were NOT transmitted. The automatic `KeyUpdate` normally rekeys long
+    /// before that point (see `ConnectionCore::send_application_data`).
     pub fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
-        if self.state != State::Connected || self.core.sent_close_notify() {
+        if self.state != State::Connected {
             return Err(Error::InappropriateState);
         }
-        self.core.check_write_error()?;
-        for fragment in self.core.application_fragments(data) {
-            self.maybe_auto_key_update()?;
-            self.core.emit_application_fragment(fragment)?;
-        }
-        Ok(())
+        self.core.send_application_data(data)
     }
 
     /// Test hook: emits one protected `application_data` record carrying all
@@ -1714,32 +1681,12 @@ impl ClientConnection {
     /// post-handshake rules a well-behaved peer's record stream cannot reach.
     #[cfg(test)]
     pub(crate) fn handle_handshake_for_test(&mut self, msg: &[u8]) -> Result<(), Error> {
-        self.handle_handshake(msg)
+        self.dispatch_handshake(msg)
     }
 
     #[cfg(test)]
     pub(crate) fn transcript_len_for_test(&self) -> usize {
         self.core.transcript.buffered_len()
-    }
-
-    fn maybe_auto_key_update(&mut self) -> Result<(), Error> {
-        if self.client_app_secret.is_none() {
-            return Ok(());
-        }
-        // A reply owed to the peer's KeyUpdate(update_requested) precedes
-        // this application record (RFC 8446 §4.6.3); it rotates the write
-        // key, so the soft-limit check is moot.
-        if self.core.take_key_update_reply() {
-            return self.send_key_update(false);
-        }
-        if self
-            .core
-            .write_seq()
-            .is_some_and(|seq| seq >= super::super::crypto::KEY_UPDATE_SOFT_LIMIT)
-        {
-            self.send_key_update(false)?;
-        }
-        Ok(())
     }
 
     /// Sends `data` as 0-RTT (early) application data under
@@ -1755,10 +1702,13 @@ impl ClientConnection {
         if !self.early_data_offered {
             return Err(Error::InappropriateState);
         }
-        if self.state != State::WaitServerHello || self.cets.is_none() {
+        if self.state != State::WaitServerHello
+            || self.cets.is_none()
+            || self.core.sent_close_notify()
+        {
             return Err(Error::InappropriateState);
         }
-        self.core.send_application_data(data);
+        self.core.send_early_data(data);
         Ok(())
     }
 
@@ -1789,79 +1739,7 @@ impl ClientConnection {
     /// Processes all buffered records, advancing the handshake. On a protocol
     /// error it queues a fatal alert and returns the error.
     pub fn process_new_packets(&mut self) -> Result<(), Error> {
-        // RFC 8446 §6.1: "Any data received after a closure alert has been
-        // received MUST be ignored."
-        if self.received_close_notify {
-            self.core.discard_input();
-            return Ok(());
-        }
-        loop {
-            match self.core.next_message() {
-                Ok(Some(Incoming::Handshake(msg))) => {
-                    if let Err(e) = self.handle_handshake(&msg) {
-                        self.fail(&e);
-                        return Err(e);
-                    }
-                    if self.downgrade_to_tls12 {
-                        // The ServerHello selected TLS 1.2: stop processing as
-                        // 1.3 (the rest of the server's flight must not be
-                        // parsed by this engine). The version-spanning
-                        // front-end re-feeds the buffered flight to a TLS 1.2
-                        // engine seeded with our sent ClientHello.
-                        return Ok(());
-                    }
-                }
-                Ok(Some(Incoming::ApplicationData(_))) => {
-                    if self.state != State::Connected {
-                        let e = Error::UnexpectedMessage;
-                        self.fail(&e);
-                        // `ConnectionCore` never buffered the plaintext (the
-                        // handshake is incomplete, so the peer is not
-                        // authenticated), but drop anything already queued so
-                        // an application draining on the error path cannot
-                        // read it.
-                        let _ = self.core.take_received();
-                        return Err(e);
-                    }
-                }
-                Ok(Some(Incoming::Alert(alert))) => {
-                    match self.core.receive_alert(alert, self.handshake_completed) {
-                        Ok(false) => continue,
-                        Ok(true) => {
-                            self.received_close_notify = true;
-                            return Ok(());
-                        }
-                        Err(error) => {
-                            self.close();
-                            return Err(error);
-                        }
-                    }
-                }
-                // A latched write-side failure (see
-                // `ConnectionCore::check_write_error`) means a record we
-                // believed we sent is not on the wire; surface it rather
-                // than reporting a clean drain.
-                Ok(None) => {
-                    // One KeyUpdate answers every request of this drain.
-                    if self.core.take_key_update_reply()
-                        && let Err(e) = self.send_key_update(false)
-                    {
-                        self.fail(&e);
-                        return Err(e);
-                    }
-                    return self.core.check_write_error();
-                }
-                Err(e) => {
-                    self.fail(&e);
-                    return Err(e);
-                }
-            }
-        }
-    }
-
-    fn fail(&mut self, error: &Error) {
-        self.core.send_alert(error.alert());
-        self.close();
+        drive13(self)
     }
 
     /// Parks the engine in [`State::Closed`] for good. A suspended mTLS
@@ -1875,7 +1753,7 @@ impl ClientConnection {
         self.pending_flight = None;
     }
 
-    fn handle_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
+    fn dispatch_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
         let mut c = ReadCursor::new(msg);
         let (msg_type, body) = read_handshake(&mut c)?;
 
@@ -1943,76 +1821,9 @@ impl ClientConnection {
                 }
                 Ok(())
             }
-            hs_type::KEY_UPDATE => self.handle_key_update(body),
+            hs_type::KEY_UPDATE => self.core.receive_key_update(body),
             _ => Err(Error::UnexpectedMessage),
         }
-    }
-
-    /// Processes an incoming `KeyUpdate`. Re-keys the read side from the
-    /// previous `server_application_traffic_secret_N`. If the peer asked us
-    /// to update too (`update_requested == 1`), emit our own `KeyUpdate`
-    /// (`update_not_requested`) and step the write side as well.
-    pub(crate) fn handle_key_update(&mut self, body: &[u8]) -> Result<(), Error> {
-        let ku = KeyUpdate::decode(body)?;
-        if ku.request_update {
-            self.core.io.budget.control()?;
-        }
-        // Flood guard (see `MAX_CONSECUTIVE_KEY_UPDATES`): a KeyUpdate that
-        // was the only record under the key it retires extends the
-        // back-to-back run; any other traffic under that key resets it.
-        if self.core.read_records_under_current_key() > 1 {
-            self.consecutive_key_updates = 0;
-        }
-        self.consecutive_key_updates = self.consecutive_key_updates.saturating_add(1);
-        if self.consecutive_key_updates > MAX_CONSECUTIVE_KEY_UPDATES {
-            return Err(Error::PeerMisbehaved);
-        }
-        self.peer_key_updates = self.peer_key_updates.saturating_add(1);
-        let suite = self.suite().ok_or(Error::IllegalParameter)?;
-
-        // Read side: derive next server_app_secret and re-key.
-        let prev = self
-            .server_app_secret
-            .as_ref()
-            .ok_or(Error::IllegalParameter)?;
-        let next = next_traffic_secret(suite.hash, prev);
-        self.core.set_read(suite.crypter(&next))?;
-        self.server_app_secret = Some(next);
-
-        if ku.request_update {
-            // Owe the peer our own KeyUpdate (not_requested - RFC 8446
-            // §4.6.3 permits only one round of request). It goes out once
-            // per drain / before our next application record, so a burst
-            // of requests costs one reply (see `ConnectionCore`'s
-            // `key_update_reply_pending`).
-            self.core.defer_key_update_reply();
-        }
-        Ok(())
-    }
-
-    /// Emits a `KeyUpdate` and steps the write side. If `request_peer_update`
-    /// is set, the peer will respond with its own `KeyUpdate(not_requested)`.
-    fn send_key_update(&mut self, request_peer_update: bool) -> Result<(), Error> {
-        let suite = self.suite().ok_or(Error::InappropriateState)?;
-        let prev = self
-            .client_app_secret
-            .as_ref()
-            .ok_or(Error::InappropriateState)?;
-        self.core.check_write_error()?;
-        let ku = KeyUpdate {
-            request_update: request_peer_update,
-        };
-        // Emit the message under the *current* write key (RFC 8446 §4.6.3:
-        // "after sending a KeyUpdate, the sender SHALL send all its traffic
-        // using the next generation of keys").
-        self.core.emit_handshake(&ku.encode());
-        self.core.check_write_error()?;
-
-        let next = next_traffic_secret(suite.hash, prev);
-        self.core.set_write(suite.crypter(&next));
-        self.client_app_secret = Some(next);
-        self.sent_key_updates = self.sent_key_updates.saturating_add(1);
-        Ok(())
     }
 
     /// Requests a key update from the peer. The write side rolls forward
@@ -2022,10 +1833,10 @@ impl ClientConnection {
     /// Returns `Err(InappropriateState)` if called before the handshake
     /// completes.
     pub fn request_key_update(&mut self) -> Result<(), Error> {
-        if self.state != State::Connected || self.core.sent_close_notify() {
+        if self.state != State::Connected {
             return Err(Error::InappropriateState);
         }
-        self.send_key_update(true)
+        self.core.request_key_update()
     }
 
     fn on_server_hello(&mut self, msg_type: u8, body: &[u8], raw: &[u8]) -> Result<(), Error> {
@@ -2287,7 +2098,7 @@ impl ClientConnection {
         }
 
         {
-            self.core.set_read(suite.crypter(&shts))?;
+            self.core.install_handshake_read(suite.crypter(&shts))?;
             if self.early_data_offered {
                 self.deferred_client_hs_secret = Some(chts.clone());
             } else {
@@ -3064,6 +2875,10 @@ impl ClientConnection {
             return Err(Error::DecryptError);
         }
         self.core.transcript.update(raw);
+        // RFC 8446 §5: no middlebox CCS after the peer's Finished, also
+        // while our own flight waits for an external signature; the
+        // Finished must have ended its record before that pause.
+        self.core.peer_finished()?;
 
         // Derive the application traffic secrets over Hash(CH..server
         // Finished). This must happen BEFORE we emit EOED (which would
@@ -3169,27 +2984,26 @@ impl ClientConnection {
         let th_rms = self.core.transcript.current_hash();
         let rms = hs.ks.resumption_master_secret(th_rms.as_slice());
         self.rms = Some(rms);
+        // The flight - CertificateVerify, Finished - must be queued before
+        // the handshake may count as complete.
+        self.core.check_write_error()?;
 
-        {
-            self.core.set_write(suite.crypter(&cats));
-            self.core.set_read(suite.crypter(&sats))?;
-            // RFC 8449 §4: our advertised limit binds the server's records
-            // from the application-traffic keys onward.
-            if self.record_size_limit_negotiated
-                && let Some(limit) = self.config.record_size_limit
-            {
-                self.core.set_inbound_record_size_limit(limit);
-            }
-        }
-        // Retain both directions' app secrets so we can step them on KeyUpdate.
-        self.client_app_secret = Some(cats);
-        self.server_app_secret = Some(sats);
-        // RFC 8446 §5: ChangeCipherSpec is no longer expected after the
-        // handshake completes.
-        self.core.close_ccs_window();
-        // The server is authenticated: received application plaintext may now
-        // be buffered for the application (see `ConnectionCore`).
-        self.core.set_app_data_allowed(true);
+        // The application epoch: the server is authenticated, so its
+        // plaintext reaches the application from here on, and RFC 8449 §4
+        // has our advertised limit bind its records from the
+        // application-traffic keys onward. Both directions' secrets stay
+        // with the core for KeyUpdate.
+        let inbound_limit = self
+            .config
+            .record_size_limit
+            .filter(|_| self.record_size_limit_negotiated);
+        self.core.set_write(suite.crypter(&cats));
+        let read = suite.crypter(&sats);
+        self.core.install_application(
+            read,
+            inbound_limit,
+            TrafficSecrets::new(suite, sats, cats),
+        )?;
         // No further transcript hash is needed (RMS was just derived), so
         // stop buffering handshake bytes: post-handshake `KeyUpdate` /
         // `NewSessionTicket` traffic must not grow the heap for the life of
@@ -3208,7 +3022,9 @@ impl ClientConnection {
     /// notably after a fatal error or alert closed the connection - it is
     /// [`Error::InappropriateState`] and emits nothing.
     pub(crate) fn provide_signature(&mut self, signature: &[u8]) -> Result<(), Error> {
-        if self.state != State::AwaitingCertVerifySignature {
+        // Nothing follows our own close_notify, the rest of a flight
+        // included.
+        if self.state != State::AwaitingCertVerifySignature || self.core.sent_close_notify() {
             return Err(Error::InappropriateState);
         }
         let pf = self
@@ -3322,6 +3138,31 @@ impl ClientConnection {
 
 /// Returns the hash function fixed by a cipher suite, if we recognize the
 /// suite identifier.
+impl Engine13 for ClientConnection {
+    fn core(&mut self) -> &mut ConnectionCore {
+        &mut self.core
+    }
+
+    fn handle_handshake(&mut self, msg: &[u8]) -> Result<(), Error> {
+        self.dispatch_handshake(msg)
+    }
+
+    fn handshake_completed(&self) -> bool {
+        self.handshake_completed
+    }
+
+    fn close(&mut self) {
+        ClientConnection::close(self);
+    }
+
+    /// The ServerHello selected TLS 1.2: the rest of the server's flight
+    /// must not be parsed by this engine. The version-spanning front-end
+    /// re-feeds it to a TLS 1.2 engine seeded with our sent ClientHello.
+    fn handed_off(&self) -> bool {
+        self.downgrade_to_tls12
+    }
+}
+
 fn suite_hash(s: CipherSuite) -> Option<HashAlg> {
     lookup_suite(s).map(|p| p.hash)
 }

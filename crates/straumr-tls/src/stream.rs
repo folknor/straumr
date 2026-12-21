@@ -28,6 +28,10 @@ pub struct TlsStream<S> {
     /// The peer's close_notify was reached after the last of its data: every
     /// later read is the end of the stream.
     eof: bool,
+    /// The stream's own failure latch. It cannot be read off the
+    /// connection's lifecycle instead: transport I/O errors, an EOF without
+    /// close_notify and the quiet-traffic limit all fail the stream before,
+    /// or without, the `Connection` seeing any error.
     failed: bool,
     /// Bytes taken in since the last application data came out.
     quiet: usize,

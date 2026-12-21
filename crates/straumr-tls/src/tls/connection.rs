@@ -317,13 +317,34 @@ pub struct Connection {
     /// The in-flight external signing operation, while [`Connection::drive`] is
     /// waiting on the signer's device.
     active_sign: Option<Box<dyn super::signer::SignOp>>,
-    /// An explicit abort or failed feed allows only draining queued data.
-    aborted: bool,
+    /// Whether the connection still accepts work; see [`Lifecycle`].
+    lifecycle: Lifecycle,
     /// Whether anything has been received yet.
     heard: bool,
     capture: Option<Capture>,
     /// A verifier may wait on disk or network inside `feed`.
     blocks: bool,
+}
+
+/// Whether a [`Connection`] still accepts work. Handshaking and established
+/// are not stored here: the engine owns those facts, and completion stays
+/// true across a later failure. A connection that is not `Open` only lets
+/// the caller drain what is queued (its fatal alert, if one was queued):
+/// [`Connection::feed`], [`send`](Connection::send),
+/// [`drive`](Connection::drive) and the other entry points that would
+/// advance the engine fail with [`Error::InappropriateState`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lifecycle {
+    Open,
+    /// An operation failed part way - a feed whose records did not all
+    /// process, a signature that could not be produced or applied - so
+    /// nothing sound is left to resume. `feed` enters this state before it
+    /// processes anything and leaves it only on success, so an error on any
+    /// path, however it returns, is never forgotten.
+    Failed,
+    /// The caller aborted with a fatal alert
+    /// ([`Connection::abort_with_alert`]).
+    Aborted,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -533,7 +554,21 @@ impl ServerConnectionAuto {
                 c.send_close_notify();
                 c.check_write_error()?;
             }
-            None => {}
+            // Closed before any ClientHello chose the version: there is no
+            // engine to carry on, so none is ever built - the close_notify
+            // goes out as a plaintext record and nothing further is
+            // processed.
+            None => {
+                if self.pending.take().is_some() {
+                    self.buffered = Vec::new();
+                    drop(super::codec::write_record(
+                        &mut self.aborted_out,
+                        super::ContentType::Alert,
+                        ProtocolVersion::TLSv1_2,
+                        &super::Alert::warning(AlertDescription::CloseNotify).encode(),
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -963,7 +998,7 @@ impl Connection {
             signer: config.signer.clone(),
             signer_entropy: config.rng.clone(),
             active_sign: None,
-            aborted: false,
+            lifecycle: Lifecycle::Open,
             heard,
             capture,
             blocks,
@@ -1045,14 +1080,47 @@ impl Connection {
     /// # }
     /// ```
     pub fn drive(&mut self) -> Result<Step, Error> {
-        // An aborted connection only flushes its fatal alert.
-        if self.aborted {
+        // A failed or aborted connection only flushes what it queued.
+        if self.lifecycle != Lifecycle::Open {
             return if self.wants_write() {
                 Ok(Step::WantWrite)
             } else {
                 Err(Error::InappropriateState)
             };
         }
+        match self.drive_signer() {
+            Ok(Some(step)) => return Ok(step),
+            Ok(None) => {}
+            // A signature that could not be started, produced or applied
+            // leaves no flight to resume.
+            Err(e) => {
+                self.fail();
+                return Err(e);
+            }
+        }
+        // The engine marks the handshake complete when it builds its final
+        // flight. Give the caller a chance to send that flight first.
+        if self.wants_write() {
+            Ok(Step::WantWrite)
+        } else if self.is_handshake_complete() {
+            Ok(Step::Complete)
+        } else if self.handshake_failed() {
+            Err(Error::InappropriateState)
+        } else {
+            Ok(Step::WantRead)
+        }
+    }
+
+    /// Marks the connection failed and drops any signing operation in
+    /// flight; only queued output can still be drained.
+    fn fail(&mut self) {
+        self.lifecycle = Lifecycle::Failed;
+        self.active_sign = None;
+    }
+
+    /// Brokers the identity signature the engine is parked on, if any:
+    /// `Some(step)` while the signer is still working.
+    fn drive_signer(&mut self) -> Result<Option<Step>, Error> {
         // If the engine has parked awaiting the identity signature, broker it
         // through the installed HandshakeSigner rather than asking the caller.
         if self.active_sign.is_none()
@@ -1080,27 +1148,17 @@ impl Connection {
                         .as_ref()
                         .expect("still in flight")
                         .readiness();
-                    return Ok(Step::WantSigner(readiness));
+                    return Ok(Some(Step::WantSigner(readiness)));
                 }
                 super::signer::SignProgress::Done(sig) => {
                     self.active_sign = None;
                     self.provide_signature(sig)?;
-                    // Fall through: provide_signature drove the engine, so the
+                    // provide_signature drove the engine, so the
                     // CertificateVerify + Finished records are now pending.
                 }
             }
         }
-        // The engine marks the handshake complete when it builds its final
-        // flight. Give the caller a chance to send that flight first.
-        if self.wants_write() {
-            Ok(Step::WantWrite)
-        } else if self.is_handshake_complete() {
-            Ok(Step::Complete)
-        } else if self.handshake_failed() {
-            Err(Error::InappropriateState)
-        } else {
-            Ok(Step::WantRead)
-        }
+        Ok(None)
     }
 
     /// If the handshake is suspended awaiting an external `CertificateVerify`
@@ -1114,6 +1172,9 @@ impl Connection {
     /// `.await`ed) and call [`provide_signature`](Self::provide_signature); the
     /// engine then emits the rest of its flight.
     pub fn signature_request(&self) -> Option<SignatureRequest> {
+        if self.lifecycle != Lifecycle::Open {
+            return None;
+        }
         let pending = match &self.inner {
             Engine::ServerTls13(c) => c.pending_signature(),
             Engine::ClientTls13(c) => c.pending_signature(),
@@ -1129,26 +1190,37 @@ impl Connection {
     ///
     /// # Errors
     /// Returns [`Error::InappropriateState`] if the handshake is not currently
-    /// awaiting an external signature.
+    /// awaiting an external signature. Any other error consumed the
+    /// suspended flight, and the connection is failed.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "The public signing API takes ownership of the signature supplied by the caller"
     )]
     pub fn provide_signature(&mut self, signature: Vec<u8>) -> Result<(), Error> {
-        match &mut self.inner {
+        if self.signature_request().is_none() {
+            return Err(Error::InappropriateState);
+        }
+        let r = match &mut self.inner {
             Engine::ServerTls13(c) => c.provide_signature(&signature),
             Engine::ClientTls13(c) => c.provide_signature(&signature),
             Engine::ServerTlsAuto(c) => c.provide_signature(&signature),
             Engine::ClientTlsAuto(c) => c.provide_signature(&signature),
             _ => Err(Error::InappropriateState),
+        };
+        if r.is_err() {
+            self.fail();
         }
+        // A brokered signing operation for this flight has nothing left to
+        // deliver.
+        self.active_sign = None;
+        r
     }
 
     /// Wire bytes from the peer into the engine. Returns the number of
     /// bytes consumed. An error is terminal even if a prefix was processed.
     /// Do not retry the slice. Drain any pending alert with `pop`.
     pub fn feed(&mut self, wire_in: &[u8]) -> Result<usize, Error> {
-        if self.aborted {
+        if self.lifecycle != Lifecycle::Open {
             return Err(Error::InappropriateState);
         }
         // Keep a large caller-owned slice out of the record and version
@@ -1166,15 +1238,23 @@ impl Connection {
             }
             self.heard = true;
         }
-        self.aborted = true;
+        // Failed until every chunk processed: any early return below leaves
+        // the connection drain-only.
+        self.lifecycle = Lifecycle::Failed;
         let mut rest = wire_in;
         while rest.len() > 32768 {
             let (chunk, tail) = rest.split_at(32768);
-            self.feed_chunk(chunk)?;
+            if let Err(e) = self.feed_chunk(chunk) {
+                self.fail();
+                return Err(e);
+            }
             rest = tail;
         }
-        self.feed_chunk(rest)?;
-        self.aborted = false;
+        if let Err(e) = self.feed_chunk(rest) {
+            self.fail();
+            return Err(e);
+        }
+        self.lifecycle = Lifecycle::Open;
         Ok(wire_in.len())
     }
 
@@ -1223,7 +1303,7 @@ impl Connection {
     /// queued and [`Error::OutputBufferFull`] is returned;
     /// the connection stays usable, so pop and send again.
     pub fn send(&mut self, app: &[u8]) -> Result<(), Error> {
-        if self.aborted {
+        if self.lifecycle != Lifecycle::Open {
             return Err(Error::InappropriateState);
         }
         let pending = self.pending_output();
@@ -1346,6 +1426,9 @@ impl Connection {
     /// engine returns [`Error::InappropriateState`]. See the 0-RTT replay
     /// caveat in the crate docs - early data is replayable.
     pub fn write_early_data(&mut self, data: &[u8]) -> Result<(), Error> {
+        if self.lifecycle != Lifecycle::Open {
+            return Err(Error::InappropriateState);
+        }
         match &mut self.inner {
             Engine::ClientTls13(c) => c.write_early_data(data),
             Engine::ClientTlsAuto(c) => c.write_early_data(data),
@@ -1406,7 +1489,7 @@ impl Connection {
     /// over, stop using it - and never let both sides write: two writers
     /// would reuse a sequence number, and with it an AEAD nonce.
     pub fn export_established(&self) -> Result<super::ExportedState, Error> {
-        if self.aborted || self.active_sign.is_some() {
+        if self.lifecycle != Lifecycle::Open || self.active_sign.is_some() {
             return Err(Error::InappropriateState);
         }
         let st = match &self.inner {
@@ -1463,8 +1546,13 @@ impl Connection {
     /// Close the connection, emitting a close_notify alert (RFC 8446 §6.1 /
     /// RFC 5246 §7.2.1). The alert is queued for [`pop`](Self::pop);
     /// nothing more can be sent afterwards, but the peer's records - its
-    /// answering close_notify above all - are still read.
+    /// answering close_notify above all - are still read. On a failed or
+    /// aborted connection there is nothing left to close gracefully: it
+    /// queues nothing and succeeds.
     pub fn close(&mut self) -> Result<(), Error> {
+        if self.lifecycle != Lifecycle::Open {
+            return Ok(());
+        }
         match &mut self.inner {
             Engine::ClientTls13(c) => c.send_close_notify(),
             Engine::ClientTls12(c) => {
@@ -1507,7 +1595,9 @@ impl Connection {
     /// [`BadCertificate`]: AlertDescription::BadCertificate
     /// [`CertificateExpired`]: AlertDescription::CertificateExpired
     pub fn abort_with_alert(&mut self, description: AlertDescription) -> Result<(), Error> {
-        if self.aborted {
+        // A failed connection already queued its fatal alert, if it could;
+        // a second one would follow it.
+        if self.lifecycle != Lifecycle::Open {
             return Ok(());
         }
         match &mut self.inner {
@@ -1518,7 +1608,7 @@ impl Connection {
             Engine::ServerTlsAuto(c) => c.abort(description),
             Engine::ClientTlsAuto(c) => c.abort(description),
         }
-        self.aborted = true;
+        self.lifecycle = Lifecycle::Aborted;
         self.active_sign = None;
         Ok(())
     }
@@ -1855,6 +1945,9 @@ impl Connection {
     /// [`Error::InappropriateState`] before the handshake completes, on a
     /// TLS 1.2 connection or after closure.
     pub fn request_key_update(&mut self) -> Result<(), Error> {
+        if self.lifecycle != Lifecycle::Open {
+            return Err(Error::InappropriateState);
+        }
         if let Some(c) = self.tls13_client_mut() {
             c.request_key_update()
         } else if let Some(c) = self.tls13_server_mut() {

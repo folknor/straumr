@@ -877,6 +877,38 @@ fn abort_with_alert_after_handshake_reaches_the_peer() {
 /// `abort_with_alert` before any key exists goes out as a plaintext
 /// alert record - from a client that has not seen the ServerHello yet, and
 /// from a version-spanning server that has not seen a ClientHello.
+/// A failed feed leaves the connection drain-only: its fatal alert can be
+/// popped, and nothing else - no close_notify, no second alert, no
+/// application data, no KeyUpdate, no signature - is accepted or queued.
+#[test]
+fn failed_connection_only_drains_its_alert() {
+    let v = ProtocolVersion::TLSv1_3;
+    let mut client = Connection::client(&unverifying_client(v, v).build().unwrap()).unwrap();
+    client.drive().unwrap();
+    let _ch = client.pop().unwrap();
+    // A ServerHello with an empty body: a decode error.
+    assert!(client.feed(&[22, 3, 3, 0, 4, 2, 0, 0, 0]).is_err());
+    assert!(matches!(client.drive(), Ok(crate::tls::Step::WantWrite)));
+    assert!(!client.pop().unwrap().is_empty(), "the fatal alert drains");
+    client.close().unwrap();
+    client
+        .abort_with_alert(AlertDescription::HandshakeFailure)
+        .unwrap();
+    assert!(
+        client.pop().unwrap().is_empty(),
+        "nothing follows the alert"
+    );
+    assert_eq!(client.feed(&[22]), Err(Error::InappropriateState));
+    assert_eq!(client.send(b"x"), Err(Error::InappropriateState));
+    assert_eq!(client.request_key_update(), Err(Error::InappropriateState));
+    assert!(client.signature_request().is_none());
+    assert_eq!(
+        client.provide_signature(alloc::vec![0; 64]),
+        Err(Error::InappropriateState)
+    );
+    assert!(matches!(client.drive(), Err(Error::InappropriateState)));
+}
+
 #[test]
 fn abort_with_alert_before_keys_is_a_plaintext_record() {
     let (chain, key) = ecdsa_identity();
