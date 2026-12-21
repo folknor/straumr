@@ -20,6 +20,17 @@ lives here rather than in `consolidations.md`.
 
 ---
 
+## BUG-263 - TLS 1.2 accepts tickets arbitrarily far ahead of the server clock
+
+`straumr-tls/src/tls/conn/server12.rs` in `try_resume` computes ticket age
+with `now.saturating_sub(parsed.creation_time)`. A nonzero issuance time
+in the future therefore passes the lifetime check with age zero, however
+large the difference. This can extend ticket acceptance after a clock
+rollback or across listeners sharing keys with skewed clocks. TLS 1.3
+already limits future issuance to 60 seconds of skew. Decide the allowed
+skew for TLS 1.2 and test both edges with an injected clock and a sealed
+ticket. A rejected ticket should fall back to a full handshake.
+
 ## BUG-211 - A TLS 1.3 abort can send a graceful closure alert
 
 `Connection::abort_with_alert` in `tls/connection.rs` promises a fatal
@@ -30,112 +41,6 @@ description precedence, so the peer reports a clean end of data. Code 90
 also choose either code for a rejection. Restrict fatal alert choices
 at both API boundaries, including the equivalent `Unknown(u8)` values,
 and test what the peer observes.
-
-## BUG-002 - RSA key-size bounds answered in eight places; staples fail under a lowered floor
-
-Reported by both the tls-pki and tls-crypto-asym hunters.
-
-The question: which RSA modulus sizes are acceptable, and under which bounds is
-a key parsed?
-
-| Site | Lower | Upper |
-|---|---|---|
-| `RsaPolicy::DEFAULT` (`rsa/mod.rs:53-62`), used by every boxed parser | 1024 | 16384 |
-| `RsaPolicy::LEGACY`, which `decode_checked` always uses for the subject key (`x509/cert.rs:496`): search candidates, store anchors and OCSP responders | legacy | legacy |
-| `tls/pki/verify.rs::rsa_parse_policy` picks DEFAULT or LEGACY from `policy.min_rsa_bits` for `cert_key`/`spki_key`, but not for the search, which goes through `decode_checked` | | |
-| `tls/pki/verify.rs:116 check_key` | `policy.min_rsa_bits` | 8192, a literal |
-| `SignaturePolicy::permits` (`signature_registry.rs:347, 376`), which re-parses the SPKI on every signature | `min_rsa_bits` | none |
-| `permits_certificate`, which repeats the floor for its sha512 special case | | |
-| `rsa_bits` probe (`rsa/registry.rs:155-167`) | none | none |
-| `x509/identity.rs::Ps256Signer::checked` (signing) | `DEFAULT_MIN_RSA_BITS` | |
-
-Observed consequences:
-- A 12288-bit key parses under `RsaPolicy` and passes
-  `SignaturePolicy::permits`, but `check_key` refuses it.
-- The doc on `rsa_bits` promises it returns `None` when the entry would not
-  accept the key, "so the key-size policy hook agrees with `verify`". It
-  actually returns `Some(20000)` for a modulus that `verify` rejects through
-  `from_pkcs1_der`. The direction is safe today, but nothing enforces it.
-- `x509/ocsp.rs:648` and `tls/pki/ocsp.rs:108` parse the issuer key with
-  `AnyPublicKey::from_spki_der`, meaning `DEFAULT`. With `min_rsa_bits`
-  lowered (say, for a 1024-bit legacy anchor), the chain verifies but every
-  staple for it fails with `OcspResponseInvalid`. That fails closed, but the
-  two halves of one verification disagree about whether the issuer key exists.
-
-ECDSA has the same split. `check_key` maps curve to bits by hand
-(`verify.rs:118-126`), `SignatureAlgorithm::ec_curve_bits` does it again, and
-`supported_key` is a third "which curves" list.
-
-Owners proposed:
-- pki hunter: `SignaturePolicy` owns a `KeyPolicy` (`rsa: RangeInclusive<u32>`,
-  `ec_min_bits`, `curves`, and a derived `rsa_parse: RsaPolicy`) with one
-  `KeyPolicy::admit(&AnyPublicKey) -> Result<KeyStrength>`. Key parsing
-  everywhere, OCSP included, takes the policy.
-- asym hunter: `RsaPolicy` is the single structural bound, and
-  `SignaturePolicy` carries its own floor and refers to `RsaPolicy` for the
-  ceiling. Delete the 8192 literal, and make `rsa_bits` run the same
-  `check_modulus_size(policy)`.
-
-See also BUG-003, which describes a second acceptance path for the same keys.
-
-## BUG-003 - `verify(spki)` and `verify_key(&AnyPublicKey)` accept different keys
-
-Reported by the tls-crypto-asym hunter.
-
-Every signature-registry entry implements both methods
-(`ec/registry.rs:203-216`, `rsa/registry.rs:210-217, 247-294`):
-- `verify(spki)` re-parses the SPKI with its own walker (`ecdsa_spki_curve`,
-  `parse_ed25519_spki`, `rsa_spki_key_der`). For RSA it always parses under
-  `RsaPolicy::DEFAULT` (`parse_rsa_spki` → `from_pkcs1_der`).
-- `verify_key` takes an `AnyPublicKey` that may have been parsed under
-  `RsaPolicy::LEGACY` (`x509/cert.rs:720`
-  `subject_public_key_with_rsa_policy`).
-
-The two disagree today: a 512-bit key parsed under LEGACY verifies through
-`verify_key` but fails through `verify` on the same bytes. The tests at
-`ec/registry.rs:556-640` (`spki_trailing_junk_rejected` and similar) are
-pairwise-agreement tests. They catch the trailing-junk drift they were written
-for and nothing else.
-
-Owner proposed: one `AnyPublicKey::from_spki_der_with(policy)`.
-`SignatureAlgorithm` keeps only `verify_key` (and `_with_params`), and a
-default `verify(spki)` parses once and delegates. The `rsa_modulus_bits` and
-`ec_curve_bits` probes become methods on `AnyPublicKey` (`modulus_bits()`,
-`curve()`), so they read the same parsed value. This depends on moving the
-registries out of the primitive modules (see `structural.md`).
-
-## BUG-004 - `Certificate::public_key::<LIMBS>` accepts a malformed SPKI; seven SPKI walkers
-
-Reported by the tls-crypto-asym hunter.
-
-The question: what is a well-formed SPKI or AlgorithmIdentifier for key type
-X? Seven walkers answer it:
-- `x509/pubkey.rs:401-460`, `AnyPublicKey::from_spki_der_with_rsa_policy`:
-  the canonical one.
-- `ec/registry.rs:45-64` `ecdsa_spki_curve`. Its comment says it "mirrors
-  `x509::pubkey::from_spki_der`".
-- `ec/registry.rs:131-147` `parse_ed25519_spki`.
-- `rsa/registry.rs:66-85` `rsa_spki_key_der`.
-- `rsa/boxed.rs:1736-1753` `BoxedRsaPublicKey::from_spki_der_with_policy`.
-- `rsa/encoding.rs:205-219` `RsaPublicKey::<L>::from_spki_der`.
-- `x509/cert.rs:666-678` `Certificate::public_key::<LIMBS>`.
-
-The defect is the last one. It reads the algorithm OID and ignores the
-parameters (no `read_null`, no `algid.finish()`), and it never `finish()`es the
-SPKI sequence. Trailing junk after the BIT STRING and a missing or garbage NULL
-parameter are both accepted, where every other walker rejects them.
-`verify_signature::<LIMBS>` (`:688`) then verifies with that key, outside
-`SignaturePolicy`.
-
-The `id-ecPublicKey` OID is also duplicated as `ec/boxed.rs:19
-EC_PUBLIC_KEY_OID`. Its comment says "`ec` cannot depend on `x509`", which is
-false: `ec/curves.rs:120` and `ec/registry.rs:40` already import
-`crate::x509::oid`. `ed25519.rs:32 ED25519_OID` and `x25519.rs:290 X25519_OID`
-are the same.
-
-Owner proposed: `x509::pubkey`, or a new `spki` module under `der`/`pki`. The
-primitives expose `from_sec1`, `from_pkcs1_der` or `from_bytes` for the inner
-key only, and never walk an SPKI.
 
 ## BUG-005 - An RFC 5958 v2 RSA PKCS#8 key is rejected; five PKCS#8 envelope parsers
 
@@ -332,42 +237,6 @@ also gets `is_proxy_credential(name)` and `is_connect_forbidden(name)` in the
 style of `be5b631`. The proxy's CONNECT writer is filed in `structural.md` (the
 proxy should drive `ClientConn`).
 
-## BUG-014 - Keep-alive is decided five times; the forward-proxy path ignores `Proxy-Connection: close`
-
-Reported by both the http-core and proxy hunters.
-
-Sites:
-- `straumr-http-core/src/head.rs:1042-1045` (request).
-- `straumr-http-core/src/response.rs:141-145` (response, plus
-  `framing != UntilClose`).
-- `straumr-http-core/src/server.rs:1231-1235`, which combines it with
-  `allow_keep_alive`, `body_read` and `failed`.
-- `straumr-http-core/src/client.rs:1181` `reusable()`.
-- `straumr-proxy/src/handshake.rs:701-714` `Fields::framing`, which re-derives
-  it from the raw `connection` and `proxy-connection` fields with its own comma
-  split and `trim_ows`. The splitter is not quote-aware, unlike core's
-  `list_elements`.
-
-The defect: the proxy crate honours `Proxy-Connection: close` and
-`Proxy-Connection: keep-alive` for HTTP/1.0, and the core ignores
-`Proxy-Connection` entirely. So `straumr-http`'s forward-proxy path
-(`session.rs:590`, through `ClientConn::is_reusable`) can reuse a connection
-that the proxy marked `Proxy-Connection: close`, while `straumr-proxy`'s
-CONNECT path would not.
-
-The value travels as a bool: `keep_alive` is in `RequestInfo`,
-`ResponseInfo`, `ServerConn`, `ClientConn` and `Queued.close`, with
-`allow_keep_alive`, `body_refused`, `response_failed`, `upgrade_asked` and
-`asked.connect` on top of it.
-
-Owner proposed: `scan_fields` records the proxy-connection tokens in
-`FieldFacts`, and one `persistence(version, facts, framing)` function produces
-a `Persistence { KeepAlive, CloseAfter(Reason), HandOff(Tunnel |
-Upgrade(proto)) }` that requests and responses share.
-`ResponseHead::persistence()` exposes it, so the proxy reads it, possibly with
-an opt-in to honour `Proxy-Connection`. The hand-off half is the tunnel
-question filed in `consolidations.md`.
-
 ## BUG-016 - "Is this host loopback?" has four answers that disagree
 
 Reported by both the http-client and proxy hunters.
@@ -394,32 +263,6 @@ Owner proposed: one `Host::loopback() -> Option<LoopbackKind { Literal,
 LocalhostName }>` on a typed host, in http-core or a shared host module. Each
 policy then picks the kinds it accepts, explicitly. See the host-identity entry
 in `types.md`.
-
-## BUG-018 - `straumr-http` errors drop their stream and origin context
-
-Reported by the http-client hunter.
-
-`request.rs:9-85` declares every variant twice, in `Error` and in `ErrorKind`.
-`kind()` (lines 137-171) is a 30-arm hand mapping, and a new variant means
-editing four places: both enums, `kind()` and `before_dispatch()`.
-
-The defect: `at_origin` and `on_stream` (lines 113-135) change only
-`WithSource`. `Exchange::finish` (`session.rs:214-222`) calls `on_stream(key)`
-on every HTTP/2 failure. But the errors that matter most per stream, namely
-`Error::Reset(code)`, `Error::Refused`, `Error::Limit` (the interim cap) and
-the timeouts, are plain variants (`session.rs:670, 697-699, 753`). So
-`err.stream()` and `err.origin()` return `None` for them, and a caller cannot
-tell which stream was reset or at which origin a timeout happened.
-
-Also: `PartialEq` compares only `kind()`, so two errors with different origins
-or streams are "equal". `Reset(u32)` should carry `h2::ErrorCode`,
-`ProxyRefused(u16)` should carry `StatusCode`, and `Socks(u8)` should carry a
-SOCKS reply enum.
-
-Shape proposed: `struct Error { kind: ErrorKind, source: Option<Arc<dyn
-Error>>, origin: Option<Origin>, stream: Option<StreamId> }`, with one
-`ErrorKind` enum that carries typed payloads. `before_dispatch` becomes a fact
-set where the error is minted (see the dispatch entry in `consolidations.md`).
 
 ## BUG-021 - An HTTP/1.0 client gets 505 from the web layer and a close-delimited body from the stub
 
@@ -555,60 +398,18 @@ Refused, Retry(Session), Unknown }`. Both paths feed it, and the `Permit`
 updates move behind it. Nothing in the tests feeds the same 403/407/502
 sequence to the tunnel and forward paths.
 
-## BUG-029 - Unreadable per-scheme system proxy settings fall through to the SOCKS proxy
+## BUG-029 - Give manual settings one slot representation and named PAC one source
 
-Reported by the proxy hunter.
+Environment, explicit, and system lookup share slot selection, but environment
+storage is still keyed by `ProxyVariable` and `SystemSettings` stores its
+manual proxies separately from the unreadable-slot markers. Replace both
+representations with a table of unset, set, or unreadable slots. Keep
+environment variable names at the environment and error boundary.
 
-Two routing tables answer "which proxy serves this target, and what if the
-setting cannot be read?":
-- `straumr-proxy/src/resolver.rs:51` `Table::routes`, for the environment and
-  `ProxyConfig`. Lookup is `slot`, falling back to `All`. An unreadable slot is
-  `None` and gives an error even when `All` is set. The `BAD` test asserts
-  this.
-- `straumr-proxy/src/system/mod.rs:114` `SystemSettings::manual`. Lookup is
-  `slot`, falling back to `socks`. Unreadability is one global bool
-  (`SystemSettings.unreadable`), checked only when no proxy matched.
-
-Defects:
-- With `http=<unreadable>` and `socks=s:1080`, `http://` targets go through
-  the SOCKS proxy. The user named a proxy for http, it could not be read, and
-  the target silently takes another proxy. The environment side would error.
-- With `https=<unreadable>` and no http or socks proxy, plain `http://`
-  targets error even though their own slot is simply unset.
-
-The slot axis is spelled three ways. `ProxyVariable { Http, Https, All }`
-lives in `error.rs`, is named after environment variables, and keys
-`Table.proxies`. `SystemSettings` has `http`, `https` and `socks` fields, with
-`socks` acting as `All`. `SystemSettings::set(key: &str, ...)` and `set_at` take
-`"http"`, `"https"` or `"socks"` and silently ignore any other key (`wininet.rs`
-feeds `ftp=` through it). Also, `auto_detect`, `pac_url` and `pac_script` can
-all be set together, and `Inner::system` quietly prefers the URL over the
-script. All fields are `pub` on a `#[non_exhaustive]` struct.
-
-Owner proposed: one `ProxyTable { http: Slot, https: Slot, fallback: Slot }`
-with `enum Slot { Unset, Set(Proxy), Unreadable }` and one `route(target)`
-method. `Table`, `SystemSettings` (minus PAC) and the explicit config all build
-into it, and `Target::slot()` becomes the only scheme-to-slot map.
-`SystemSettings` holds `detect: bool, pac: Option<pac::Source>` (or an ordered
-`Vec<Source>`) and states the precedence once. `ProxyVariable` moves out of
-`error.rs`.
-
-## BUG-219 - A proxy auth or entropy failure before dispatch is not wrapped as `RedirectAfterDispatch`
-
-`straumr-http` `Error::before_dispatch` (`request.rs`) returns false for
-`ProxyAuthenticationRequired`, `ProxyAuthenticationRejected` and
-`RandomUnavailable`, so `Client::send` (`client.rs`, the `redirected &&
-before_dispatch()` arm) does not wrap them when a later redirect hop fails
-with one. The proxy produces all three before any request goes out on that
-hop: a CONNECT or SOCKS login failure or a remembered refusal in
-`ProxyConnector::open`, Digest entropy failure in the forward
-`try_authorization`, and a refusal seen in the forward `before_write` with no
-head bytes written. Only a forward 407 (`Exchange::response`) is after
-dispatch. The proxy HTTP adapter keeps the auth kinds (callers branch on them)
-and now tags every connector-setup error with `ConnectStage::Connector`.
-Fix in straumr-http: treat an error carrying a connect stage as pre-dispatch,
-and give the forward `try_authorization` and zero-byte `before_write` failures
-the same treatment (they carry no stage).
+Represent the named PAC as one source rather than two public options with
+URL precedence. Keep discovery ahead of the named source. Update the
+`SystemSettings` construction in `straumr-proxy/tests/http.rs` for both
+changes.
 
 ## BUG-033 - Two `Proxy-Authenticate` parsers disagree, so a malformed field can still offer NTLM
 
@@ -640,60 +441,6 @@ and Digest all query it. The RFC 9110 challenge grammar is general HTTP, so
 `straumr-http-core` next to `fields.rs` is the better home: the HTTP client
 will need it for `WWW-Authenticate`.
 
-## BUG-037 - The Tokio SFTP driver never fills `Failure::cleanup`; process supervision is written twice
-
-Reported by the sftp hunter.
-
-The questions are when the process is gone, what was learned when it ended,
-and how it is killed and reaped. Each driver answers them on its own:
-- Blocking: `Process::failure`, `Pipes::stop` (kill, reap thread, records a
-  `cleanup` `PipeFailure`), `poll_until`, and the stderr thread with
-  non-blocking backoff (`blocking.rs:184-336, 586-620`).
-- Tokio: `Pipes::poll_failure`, `abort` (`start_kill`, a reaper task only when
-  a host-key log exists, otherwise `kill_on_drop` with orphan reaping), and the
-  stderr task (`tokio.rs:91-102, 259-330, 446-463`).
-
-The defect: Tokio never sets `Failure::cleanup` or records a kill failure into
-`Failure`, and blocking does. When there is no host-key log, Tokio relies on
-`kill_on_drop` and Tokio's orphan reaping, so it never sees a reap failure.
-Also, blocking's `complete` condition requires both "exited or wait failed" and
-"stderr ended", while Tokio gives up on stderr at `late`.
-
-Owner proposed: a shared sans-IO `ProcessFailure` accumulator that takes
-events (exit, wait error, stderr chunk, stderr end, kill error) and answers
-`is_complete()` and `failure()`. The drivers only feed it events. The
-`REAP_BACKOFF_*` doubling loops in `poll_until`, the blocking stderr thread and
-`windows_pipe::read_async` would be absorbed too.
-
-## BUG-038 - SFTP startup-failure classification changes with the diagnostics switch
-
-Reported by the sftp hunter.
-
-The question: why did the connection attempt fail (`Connect`, `HostKey` or
-`Authentication`)? Sites:
-1. `Client::start` (`client.rs:131-138`) maps `TimedOut` to a connect timeout
-   and `Closed` after `is_ready` to `Connect`, and otherwise calls
-   `ssh::startup_error`.
-2. `ssh::startup_error` / `classify` (`ssh.rs:862-888`) works from the stderr
-   text.
-3. `HostKeyLog::finish` (`ssh.rs:801-844`) re-runs `classify` on the `-E` log
-   and then rewrites `failure.message` back to stderr, but only for `Connect`.
-4. The connect wrappers repeat `match log { Some(log) => log.finish(result),
-   None => result }` four times (`blocking.rs:528-547`, `tokio.rs:386-408`).
-
-The defect: (3) exists because `-E` moves OpenSSH's own messages out of
-stderr, and `for_driver` adds `-E` only when `straumr_diagnostics::enabled()`.
-So which text gets classified, and what ends up in
-`HostKey`/`Authentication`'s `message` (the log text, where `Connect` carries
-stderr), depends on whether diagnostics are enabled.
-
-Owner proposed: an `ssh::Startup` value made by `for_driver()`. It owns the
-optional log, holds both text sources and exposes one `classify(Failure) ->
-Error`. `Client::start` takes `Option<&Startup>` in place of the `is_ssh: bool`
-that is threaded through `from_process` → `start` → `Client::start` →
-`ssh::startup_error` (`client.rs:99`, `blocking.rs:559`, `tokio.rs:420`), and
-the four wrappers collapse into one.
-
 ## BUG-215 - A late HTTP/1.1 upload call can write to a later request
 
 After a streamed upload finishes and its response is read, a caller can
@@ -704,3 +451,16 @@ The methods check only `body_refused` and the current `ReqWrite` in
 `crates/straumr-http-core/src/client.rs`. Bind these calls to the request
 that opened the upload and reject stale calls before changing its framing,
 output or continue state. This occurs with sequential reuse at depth one.
+
+## BUG-275 - The HTTP/1 client can send a new request after EOF
+
+In `crates/straumr-http-core/src/client.rs`, feed a complete HTTP/1.1
+response with `Content-Length: 0`, record EOF and poll through
+`ResponseEnd`. With no unread bytes, `can_send()` is false but
+`is_reusable()` is true. Before another poll, `send_request` changes the
+settled connection to idle and writes a new request that cannot get a
+response. The same write succeeds after EOF on an idle connection.
+
+Check EOF consistently when advertising reuse and admitting new requests.
+Keep processing buffered responses to already pipelined requests and keep
+reporting truncation for incomplete ones.

@@ -156,7 +156,7 @@ Reported by both the tls-session and tls-handshake hunters.
 `Config::cipher_suites: Option<Vec<u16>>`, `ConfigBuilder::cipher_suites(&[u16])`,
 `ClientConfig::cipher_suites`, `Connection::negotiated_cipher_suite() ->
 Option<u16>`, `CommonOpts::cipher_suites: Option<&[u16]>`,
-`StoredSession::cipher_suite` (`client.rs:521`) and
+`StoredSession::cipher_suite` (`conn/resume/client.rs`) and
 `StoredSession12::cipher_suite`, where `0` means unknown.
 `restriction_allows_tls13/12` compare `l.contains(&s.suite.0)` on raw
 integers. Internally there is already `codec::CipherSuite(u16)` plus
@@ -184,7 +184,7 @@ Reported by the tls-session, tls-crypto-asym and tls-pki hunters.
   re-wrap the raw value.
 - Registry: `SignatureAlgorithm::tls_schemes() -> &'static [u16]` and `id() ->
   &'static str`, the literals `&[0x0403]` and so on in
-  `ec/registry.rs:316-390` and `rsa/registry.rs:315-430`, and
+  `signature_registry/ec.rs` and `signature_registry/rsa.rs`, and
   `find_by_tls_scheme(0x0403)`. `tls/crypto/sign.rs:54` already uses
   `SignatureScheme::ECDSA_SECP256R1_SHA256`.
 - Policy: `SignaturePolicy::modern()` lists ids as string literals,
@@ -208,11 +208,11 @@ Reported by the tls-crypto-asym hunter, with the run-time half from the
 tls-crypto-sym hunter.
 
 - The registry macros take `$digest:ty` and `$pss_hash:expr` as independent
-  arguments (`rsa/registry.rs:227-299`, `rsa_pss_entry!`). Nothing stops
+  arguments (`signature_registry/rsa.rs`, `rsa_pss_entry!`). Nothing stops
   `Sha384` being paired with `PssHash::Sha256`, in which case the entry hashes
   with one digest and checks the salt length and key restriction against
   another.
-- `verify_pss_with_params` (`rsa/registry.rs:174-199`) maps the run-time enum
+- `verify_pss_with_params` (`signature_registry/rsa.rs`) maps the run-time enum
   `PssHash` back to a generic type with a hand `match`.
 - `PssHash::output_len` (`x509/pubkey.rs:46`) restates `Digest::OUTPUT_LEN` as
   the literals 32, 48 and 64.
@@ -269,7 +269,7 @@ Reported by both the tls-handshake and tls-session hunters.
   parallel `Trust { Mozilla, Roots, Platform, Dangerous }` enum that re-encodes
   the same axis plus a root source.
 - `verify_certificates: bool` is stored on sessions and compared with `==`
-  (`client.rs:1291`, `client12.rs:441`).
+  (`SessionScope::offerable` in `conn/resume/client.rs`).
 - `check_raw_public_key(verify, allowlist, spki)` takes the raw-key allowlist
   as `&[Vec<u8>]` next to a verify `bool`, and the server passes `true`
   literally.
@@ -503,7 +503,7 @@ struct.
 Reported by the tls-pki hunter.
 
 `RootCertStore::distrust_identities` yields tag `0` for a key and `1` for a
-certificate, and session-ticket binding hashes the tag (CON-001). Shape
+certificate, and session-ticket binding hashes the tag in `conn/resume/server.rs`. Shape
 proposed: `DistrustEntry::{Spki, Cert}` with a stable `tag()` owned beside it.
 
 ## TYP-026 - Verifier refusals collapse to `BadCertificate`; OCSP outcomes to `Malformed`
@@ -557,15 +557,6 @@ separates stale from forged. The macOS table under named constants (see the
 
 ## Crypto primitives
 
-## TYP-212 - Boxed EC key generation still exposes panicking wrappers
-
-`BoxedEcdsaPrivateKey::generate` and `BoxedEcdhPrivateKey::generate` in
-`ec/boxed.rs` panic on entropy failure or retry exhaustion. Keep only the
-fallible `try_generate` APIs. Propagate generation errors from production
-callers, including TLS key exchange and configuration, and unwrap explicitly
-in test fixtures. The migration needs callers in `tls/connection.rs` and
-`tls/conn/server12.rs`, among others.
-
 ## TYP-028 - Key agreement: ECDH borrows the ECDSA key type, and shared secrets are bare buffers
 
 Reported by the tls-crypto-asym hunter.
@@ -593,9 +584,11 @@ signatures. The `EcKey::P256(..)` split from the `CurveArith` entry in
 
 Reported by the tls-crypto-asym hunter.
 
-The EC registry maps every `ec::Error` to `x509::Error::Malformed` or
-`Verification` (`ec/registry.rs:70, 125-127, 171-173`), so "point not on curve"
-(`InvalidInput`) and "bad encoding" (`Malformed`) become the same thing. The RSA
+The SPKI reader and the EC registry map every `ec::Error` to
+`x509::Error::Malformed` or `Verification` (`AnyPublicKey::from_spki_der` for
+the point, `verify_ecdsa_key` in `signature_registry/ec.rs` for the signature),
+so "point not on curve" (`InvalidInput`) and "bad encoding" (`Malformed`) become
+the same thing. The RSA
 parsers return `der::Error::Malformed` for key-policy rejections
 (`rsa/boxed.rs:1686-1687`, `rsa/encoding.rs:110-134`), while the checked
 constructor returns `rsa::Error::InvalidLength` / `InvalidKey` for the same
@@ -658,14 +651,6 @@ directly, two concrete types, `Schedule128([u8;176])` and
 fn bytes(&self) -> &[u8; ...] }`. Every assert above becomes unconstructible,
 and the run-time `nr: usize` in `gcm_crypt` goes away. This is part of the
 concrete-AES-modes rewrite in `structural.md`.
-
-## TYP-036 - TLS record keys carry no algorithm or length in their type
-
-`Aead::from_key(alg, key: &[u8])` slices the first 16 or 32 bytes. A short
-key panics and an oversized key is silently truncated. Have the TLS 1.2 and
-TLS 1.3 key schedules produce an algorithm-specific fixed-width key
-(`AeadKey::Aes128([u8; 16])`, etc.) and pass it through the record crypter
-constructors, preserving the key wipe after cipher construction.
 
 ## TYP-040 - The PBES2 cipher choice and IV as a tuple
 
@@ -985,21 +970,12 @@ Range)>)`.
 
 ## Proxy
 
-## TYP-074 - The proxy target scheme as a `String`
+## TYP-074 - Use the typed target scheme in the HTTP adapter
 
-Reported by the proxy hunter.
-
-`Target.scheme: String` (`proxy.rs`). Several places branch on string
-compares: `slot()` (`"http" | "ws"`, `"https" | "wss"`), `http.rs:50`
-(`target.scheme() == "http"`), `HttpConnector::path_dependent` (`url.scheme() ==
-"http"`), and `pac_url()`. `Target::new("imap", ...)` and `"http"` share one
-representation. The security rule "only the origin of a secure URL is shown to
-PAC" depends on `slot()` returning `Https`. `straumr-ws::http_url` maps ws to
-http before the connector sees it, so the `"ws"` arms in `slot()` are reachable
-only through `Target::new("ws", ...)`.
-
-Shape proposed: `TargetScheme { Http, Https, Ws, Wss, Other(Lowercase) }` with
-`is_secure()`, `default_port()` and the proxy slot as methods (see CON-062).
+`Target` classifies its scheme for routing and PAC URL construction. The
+HTTP adapter still compares the string scheme in its forward-proxy and
+`path_dependent` predicates. Expose the typed classification to those
+predicates and migrate the scheme accessor and callers together.
 
 ## TYP-075 - The proxy handshake state as loose bools and a mixed enum
 
@@ -1030,16 +1006,6 @@ In `connector.rs`, `mark_down` reads `contacted && !proxy_ready && (full_budget
 single monotonic `Reach { NotStarted, Dialing, ProxyReady, Answered }` (one
 `AtomicU8`) and `Budget { Full, Shared }`, which make the ladder readable and its
 order explicit.
-
-## TYP-078 - Host patterns: the same `*.` syntax with different apex meanings
-
-Reported by the proxy hunter.
-
-`LoginPolicy.hosts: Vec<String>`, where `*.x` means "below x, not x itself";
-`bypass::Rule::Suffix`, where `*.x` means "x and below"; and PAC
-`dnsDomainIs`, which is a literal suffix. This is intended, but it is the same
-syntax with no shared type, and nothing ties the documented behaviours together.
-Shape proposed: a `HostPattern` type with an explicit `apex: bool`.
 
 ---
 
@@ -1133,24 +1099,10 @@ Shape proposed: an `OpenOptions` builder, as in std, that cannot express an
 invalid combination and that the client's three sites use. A `Mode` type
 (permission bits only, masked to `0o7777`) and a `FileType` derived on read.
 
-## TYP-085 - SFTP booleans that are really variants
+## TYP-085 - Validate SFTP session timeouts before connecting
 
-Reported by the sftp hunter.
+SessionOptions validates its timeout durations only when a driver starts.
+Provide a builder or validated options type so callers can check the timeout
+configuration before connecting. The drivers still need checked deadline
+arithmetic against the clock at the start of each connection.
 
-- `is_ssh: bool` selects how a startup failure is classified (see BUG-038).
-- `SshCommand { accepts_new: bool, inherits_environment: bool }` and
-  `build_command(_, snapshot_environment: bool)`: three booleans describing
-  one environment policy (`Isolated`, `Inherit`, or `Snapshot(Vec<(OsString,
-  OsString)>)`). The comment at `ssh.rs:247` says `Command` hides its
-  inheritance setting, which is why the policy should be owned data, not
-  rebuilt from `Command` afterwards. Today `ValidatedSshConfig::command`
-  rebuilds the command with `skip(2)` to drop the old `-o ConnectTimeout=` pair
-  (`ssh.rs:184`), which depends on the argument layout chosen at `ssh.rs:393`.
-  Keeping the arguments as data and rendering the `Command` last removes that
-  positional coupling.
-- `SessionOptions.chunk_size: u32` ("zero requests one byte") and `window:
-  usize` ("zero requests one slot") should be `NonZeroU32` and `NonZeroUsize`.
-  The clamps at `client.rs:813, 824, 835` exist only because of the zero case.
-- `SessionOptions` timeouts are validated only at connect (`types.rs:38`). A
-  `SessionOptions::new()` builder or a validated wrapper would give the same
-  "nothing was started" guarantee earlier. The hunter calls this low priority.

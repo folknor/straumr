@@ -25,90 +25,6 @@ Paths are relative to the crate's `src/` unless they name the crate.
 
 ## TLS
 
-## CON-001 - Which trust configuration a resumption ticket is bound to
-
-Reported by the tls-handshake hunter, who tags it security-critical.
-
-Sites: `tls/conn/server.rs:3569 ServerConnection::ticket_seal_key` and
-`tls/conn/server12.rs:1276 ServerConnection12::ticket_seal_key`. The bodies are
-identical apart from the domain-separator string: an HMAC over client-auth
-presence, `required`, anchor identities, distrust identities and CRL digests.
-
-They do not disagree today. But an input added to one copy (a new revocation
-source, for example) and left out of the other would be a cross-listener
-authentication bypass on that version only, and no test would notice.
-
-Owner proposed: one `fn ticket_binding_key(ticket_key, client_auth, crls,
-label) -> TicketKey` next to `ClientAuthPolicy`. Better, a `TicketSealer` built
-once per `ServerConfig`. The key is a pure function of `ServerConfig`, yet
-today an HMAC over the whole trust store and the CRL digests runs on every
-connection, so caching it there is also a performance win.
-
-## CON-002 - May a ticket's recorded client leaf still stand in for client auth?
-
-Reported by the tls-handshake hunter.
-
-Sites: `tls/conn/server.rs:3622 resumable_client_leaf` ("Mirrors the TLS 1.2
-engine's try_resume") and `tls/conn/server12.rs:1364-1397`, inline in
-`try_resume`. They share the validity-or-raw-key discrimination and the
-`verification_time.unwrap_or(now)` choice. The "required and no leaf, so refuse"
-check is inline in 1.2 (`server12.rs:1354`), and in 1.3 it sits in
-`try_accept_psk`.
-
-No disagreement was found in the leaf check itself. The surrounding conditions
-are composed separately in each engine.
-
-Owner proposed: `ResumedClientIdentity::still_acceptable(&ClientAuthPolicy,
-&allowlist, now)` in one shared server-resumption module (see the resumption
-module entry in `structural.md`).
-
-## CON-003 - The ticket clock, and when tickets and 0-RTT are available
-
-Reported by the tls-handshake hunter.
-
-Sites: `tls/conn/server.rs:3532-3554` (`ticket_now`, `ticket_clock`,
-`tickets_available`, `early_data_available`) and
-`tls/conn/server12.rs:1254-1262`.
-
-They already disagree, slightly. The 1.3 path has a `test_ticket_time` override
-and also tells whether the clock is "live" (a pinned `verification_time` turns
-0-RTT off). The 1.2 path does neither. Both treat `0` as "no clock" through a
-bare `filter(|t| *t != 0)`, so "zero means absent" is written twice.
-
-Owner proposed: a `TicketClock` type (`Option<UnixSeconds>` plus `pinned:
-bool`), derived once from `Clock` and the config.
-
-## CON-004 - May this stored session be offered, and when is it too old?
-
-Reported by both the tls-handshake and tls-session hunters.
-
-Sites:
-- `tls/conn/client.rs:1277-1299`, inline in `new_with_offer_inner`.
-- `tls/conn/client12.rs:424 StoredSession12::usable_for`, whose doc says
-  "Mirrors the TLS 1.3 scoping".
-- `tls/connection.rs:154 ResumptionSession::valid`, which picks
-  `SESSION_LIFETIME_MAX_12` or `TICKET_LIFETIME_MAX` by session kind. The
-  engines separately cap what they store and what they accept.
-
-The 1.2 and 1.3 copies disagree on three points:
-- `lifetime_seconds == 0`: the 1.2 copy reads it as "no hint, no client-side
-  expiry", capped at `SESSION_LIFETIME_MAX_12`. The 1.3 copy computes
-  `age >= min(0, MAX)`, so the session is always expired. Both are defensible
-  per RFC, but nothing forces the choice to be made consciously.
-- An empty ticket is refused by the 1.2 copy only.
-- The 1.2 copy also requires `ems_used`.
-
-Name matching, the verification mode and the ticket length cap are spelled the
-same way in both.
-
-Owners proposed:
-- handshake hunter: a `SessionScope { server_name: ServerName, verified:
-  Verified }` stored inside both session types, with one `fn offerable(&self,
-  target, now, lifetime_rule)`. The version-specific parts (lifetime meaning,
-  EMS) become explicit parameters rather than silent forks.
-- session hunter: `ResumptionSessionKind::max_age()` next to `limits.rs`,
-  consulted by the wrapper and the engines.
-
 ## CON-007 - Which key-exchange groups are supported, and what an empty restriction means
 
 Reported by both the tls-handshake and tls-session hunters.
@@ -320,11 +236,10 @@ Reported by the tls-crypto-asym hunter.
 
 | Question | Sites |
 |---|---|
-| Order bits | `ec/registry.rs:92-98` (`curve_order_bits`, with a pairwise test at `:451`); `tls/pki/verify.rs:120-124` (repeats the literals, `_ => 0`) |
 | Widest order length | `ec/boxed.rs:665 MAX_ORDER_LEN = 66` (pairwise test at `:670`). The comment claims "curve parameters are not `const`", but `CurveId::params()` is a `const fn` (`ec/curves.rs:35`) and contains `order_len`, so this can be a `const` fold over `ALL` |
 | Field and order byte lengths | `Params.field_len`/`order_len` literals (`curves.rs:44-83`), checked against `p`/`n` by a test |
 | Natural hash for a curve | `x509/signer.rs:181-183` (OID) and `:215-217` (sign); `tls/crypto/sign.rs:301-302` and `:377-378`; `tls/conn/server12.rs:1813-1814` |
-| Curve → TLS scheme | `tls/crypto/sign.rs:54-56`; the `strict_ecdsa_entry!` table in `ec/registry.rs:316-339` |
+| Curve → TLS scheme | `tls/crypto/sign.rs:54-56`; the `strict_ecdsa_entry!` table in `signature_registry/ec.rs` |
 | Curve → TLS NamedGroup | `tls/conn/client12.rs:613-615`, where P-521 is the magic `NamedGroup(25)` |
 | Curve → OID | `curves.rs:119-126`, which is the owner |
 
@@ -464,19 +379,6 @@ Owner proposed: `ct`. Make `declassify` the only exit in non-test code: drop
 `pub(crate)` for the limb-mask helpers only. A `brokkr.toml` text rule, like the
 one already guarding `asm!` (`barrier.rs:11`), would hold the line.
 
-## CON-032 - What a stitched AEAD does on a failed open, twice, and not unwind-safe
-
-Reported by the tls-crypto-sym hunter, tagged a hazard.
-
-`gcm.rs:534-545` and `chacha20poly1305.rs:206-221` each re-encrypt the
-decrypted prefix independently, each with its own doc caveat. GCM's doc admits
-that unauthenticated plaintext exists in the buffer between the passes, and is
-never restored if a panic unwinds in between (`gcm.rs:493-499`).
-
-Owner proposed: a shared "decrypt-then-verify with restore" guard, a drop
-guard that re-applies the keystream unless it is disarmed on success. That puts
-the contract in one place and makes it unwind-safe.
-
 ## CON-033 - Which concrete digest a `HashAlg` means, and how Finished is verified
 
 Reported by the tls-crypto-sym hunter.
@@ -500,24 +402,6 @@ the `HashId` entry in `types.md`.
 ---
 
 ## HTTP
-
-## CON-035 - "Is this response a hand-off (tunnel or upgrade)?"
-
-Reported by the http-core hunter.
-
-Sites:
-- `straumr-http-core/src/server.rs:265 is_tunnel`.
-- `straumr-http-core/src/response.rs:122`: `asked.connect && 2xx`.
-- `straumr-http-core/src/client.rs:1107-1123`, which recomputes the same
-  expression a second time, for state, after `interpret_response` already
-  computed it for framing.
-- `straumr-http-core/src/status.rs:222`, the CONNECT clause of
-  `status_allows_body`.
-- `straumr-proxy/src/handshake.rs:358-372`: `200..=299` means open.
-
-They agree today. Owner proposed: `Status::hands_off(method)`, with
-`ResponseInfo` storing the answer (as `Persistence::HandOff`, see BUG-014's
-proposal) so the client state machine reads it and does not recompute it.
 
 ## CON-036 - "Is this start line, target or field line valid?": core and ws answer separately
 
@@ -687,22 +571,18 @@ and no longer resets fields by hand.
 
 Reported by the http-client hunter.
 
-Sites:
-- `Error::before_dispatch` (`request.rs:173-206`): a 30-arm table.
-- `session.rs:390-398`: maps `SendError::{Busy, GoingAway, Closed}` to
-  `NotSent` and everything else to `Invalid`.
-- `session.rs:692-699`: `Refused` only if `remote && !answered && interim == 0
-  && REFUSED_STREAM`.
-- h2 `conn/mod.rs:1523-1536`: turns streams above GOAWAY's last-stream-id into
-  a synthesised `Reset { REFUSED_STREAM, remote: true }`, which the session
-  then re-classifies by the rule above.
-- `Session::admit` (`session.rs:459-469`): `NotSent` versus `TotalTimeout`.
-- `Client::send` (`client.rs:417-422`): re-labels `before_dispatch` errors
-  after a redirect.
+The HTTP client's internal `Error::unprocessed` flag answers whether a
+later redirect hop is known to have gone unprocessed. Callers still lack a
+per-request dispatch state that distinguishes no write, uncertain delivery
+and a sent request. In particular a peer can refuse an HTTP/2 stream after
+the client has written its head.
 
-Owner proposed: the engine knows whether bytes of this stream left the socket.
-Mint a `Dispatch::{NotSent, MaybeSent, Sent}` fact where the error is created
-and carry it in `Error`, rather than reconstructing it from the kind.
+Owner proposed: record `Dispatch::{NotSent, MaybeSent, Sent}` from admission
+and per-stream transport progress in `session.rs`. Keep peer refusal separate
+from byte progress, including the synthetic refusals for streams above
+GOAWAY's last-stream-id in `h2/conn/mod.rs`. Expose the distinction on
+`Error` without suggesting that a whole redirect chain can be retried based
+only on its last hop.
 
 ## CON-044 - "Is this connection still reusable, or retired?"
 
@@ -894,16 +774,6 @@ in the declared body" and exposes it.
 
 ## WebSocket
 
-## CON-060 - Share WebSocket transport completion and outcome ordering
-
-`blocking::WebSocket::receive` and `tokio::Core::poll_receive` / `poll_end`
-still separately account for late search reads, track dirty and abandoned
-output, hold the peer's Close through its echo, and order write errors,
-protocol errors and overdue messages. Move those decisions into the shared
-driver core in `notes/ws-driver-core.md`, links L3-L5 with STR-059. The core
-must supply the actual drain state to `Connection::transport_end` and choose
-forced teardown when shutdown could flush abandoned bytes.
-
 ## CON-061 - The encoded size and fragmentation of a frame or message
 
 Reported by the ws hunter.
@@ -946,25 +816,6 @@ the poorer answer and the drivers get the richer one.
 
 Owner proposed: one client opening machine (see `structural.md`) that returns
 `Opened | Refused(Refusal) | Rejected(ResponseRejected)`. `NotSwitching` goes.
-
-## CON-064 - Subprotocol selection, twice
-
-Reported by the ws hunter.
-
-`ServerHandshake::select_protocol` (`handshake.rs:563`) and
-`AcceptPolicy::check` (`policy.rs:578`) each loop over "server preference
-first". They agree today. Owner proposed: `check` calls `select_protocol`, or
-`select_protocol` is removed.
-
-## CON-065 - The Origin's scheme under `with_secure` is read two ways
-
-Reported by the ws hunter.
-
-`check` (`policy.rs:567-577`) compares the raw Origin string with `"https://"`
-by prefix, while `permits` has already parsed the same Origin into `Origin {
-scheme }`. The rule is applied only to `SameOrigin`, not to `AllowList`, which
-pins the scheme through its entries. Owner proposed: `OriginPolicy::permits(
-origin, host, transport)`, using the parsed scheme.
 
 ## CON-066 - Two URL parsers kept in step by a run-time agreement check
 

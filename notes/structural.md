@@ -53,25 +53,12 @@ owns the KeyUpdate step, the flood guard and auto-rekey for both roles.
 hunter expects each file to lose several hundred lines, and this class of bug to
 disappear. It is the `ed029df` move applied to 1.3.
 
-## STR-002 - One resumption module per role, not per version
-
-Reported by the tls-handshake hunter.
-
-Ticket key binding, the ticket clock, resumed-client-leaf acceptance (server)
-and session scoping (client) are version-independent policy spread over four
-engine files (CON-001 to CON-004). The 1.3 ticket format is embedded in
-`server.rs:3892-4236` (`TICKET13_*`), while 1.2 has its own `ticket12.rs`, which
-the hunter calls an accident.
-
-Move: `conn/resume/{server,client}.rs`, with both ticket formats moved next to
-it, as the single owner.
-
 ## STR-003 - Per-version engine configs: a second config layer, translated four times
 
 Reported by both the tls-handshake and tls-session hunters.
 
 `ClientConfig` (about 240 lines, with a public builder), `ServerConfig`,
-`ClientCertConfig`, `ReplayWindow`, `StoredSession` and `StoredSession12` all
+`ClientCertConfig` and `ReplayWindow` all
 live in the handshake files, and their builders (cert-type preference, ALPN,
 record size limit, CRLs, verification time, ticket key) are re-spelled for 1.2
 and 1.3. The session scope owns `tls::Config`, so these look like a second
@@ -268,7 +255,8 @@ Reported by the tls-pki hunter.
 `verify.rs` is 6,360 lines (about 1,500 of code). It holds the verification
 entry points (six near-identical wrappers: `verify_chain`, `_with_crls`,
 `_with_crls_verified`, `_for_purpose`, `_with_policy`, `verify_client_chain`),
-key admission (`check_key`, `cert_key`, `spki_key`, `rsa_parse_policy`),
+the TLS key reads (`cert_key`, `spki_key`, thin wrappers over
+`SignaturePolicy::key_from_spki`),
 revocation (`check_revocation`), signature gating, per-position constraints,
 anchor constraints, the name-constraint engine (DNS, IP, email, URI and DN
 matching with RFC 4518 normalisation), hostname verification (`reference_name`,
@@ -285,7 +273,6 @@ Move:
 - `pki/revocation.rs`: CRL and OCSP evaluation together. Today
   `check_revocation` lives in `verify.rs` and stapling in `ocsp.rs`, and
   responder revocation crosses between them.
-- `pki/keys.rs`: the `KeyPolicy` from BUG-002.
 - One `Verifier { roots, crls, time: CheckTime, policy, purpose, limits }`
   with `.verify(chain) -> VerifiedChain`. `Search` already is this struct, and
   the wrappers are argument shuffling. `PolicyOptions` is only ever `none()`
@@ -383,22 +370,6 @@ The hunter did not review the `roots.rs` native loader's
 
 ## Crypto primitives
 
-## STR-019 - Move the signature-registry impls out of the primitive modules
-
-Reported by the tls-crypto-asym hunter.
-
-`ec/registry.rs` (661 lines) and `rsa/registry.rs` (1,130 lines) implement
-`crate::signature_registry::SignatureAlgorithm`. To do so they import
-`x509::{AnyPublicKey, Error, PssParams, PssRestriction, SignatureParams, oid}`
-and `der::Reader`, and they encode TLS code points. So the primitives depend on
-X.509 and TLS vocabulary, and the RFC 4055 key-restriction logic
-(`check_pss_restriction`) sits in `rsa/`.
-
-Move: both registries go to `signature_registry/{ec,rsa}.rs`, or under `x509/`.
-`ec/` and `rsa/` then depend only on `bignum`, `hash`, `ct`, `rng` and `der` (for
-their own key formats). The hunter calls this the prerequisite for BUG-003 and
-BUG-004, and puts it first in its order.
-
 ## STR-020 - Put the curve boundary at the key, not on every field multiply
 
 Reported by the tls-crypto-asym hunter.
@@ -429,11 +400,10 @@ Reported by the tls-crypto-asym hunter.
 
 `RsaPublicKey<LIMBS>` (`rsa/keys.rs`) has its own `MontModulus<LIMBS>` and
 `raw()` via `pow_public`. It takes no IFMA path, and has its own `RawPublic`
-impl, its own validator (CON-026) and its own SPKI parser (BUG-004). The private
-half was already collapsed into a "typed view over a `BoxedRsaPrivateKey`"
-(`keys.rs:5-7`), but the public half was not. Production users are
-`x509/cert.rs:66-699` (the fixed-width certificate builder and
-`verify_signature::<LIMBS>`) and `x509/identity.rs:17`.
+impl and its own validator (CON-026). The private half was already collapsed
+into a "typed view over a `BoxedRsaPrivateKey`" (`keys.rs:5-7`), but the public
+half was not. Production users are the fixed-width certificate builder in
+`x509/cert.rs` and `x509/identity.rs`.
 
 Move: delete `RsaPublicKey<L>` / `RsaPrivateKey<L>` and port `cert.rs`'s typed
 helpers to the boxed keys. If a compile-time width is wanted for tests, make
@@ -446,8 +416,8 @@ Reported by the tls-crypto-asym hunter.
 
 `rsa/boxed.rs` is 3,984 lines doing five jobs: the key types and Drop/zeroize
 (`:29-163`); CRT, blinding and the private operation (`:168-730`); key
-validation (`:739-870`); the sign/verify API (`:903-1660`); the PKCS#1, SPKI and
-PKCS#8 codecs (`:1667-2150`); plus about 1,830 lines of tests.
+validation (`:739-870`); the sign/verify API (`:903-1660`); the PKCS#1 and
+PKCS#8 codecs; plus about 1,830 lines of tests.
 
 The PSS method set explodes combinatorially: `verify_pss`, `_mgf`,
 `_with_salt_len`, `_with_salt_len_mgf`, `_any_salt`, `_any_salt_mgf`,
@@ -456,11 +426,11 @@ side (`:989-1087, 1540-1617`).
 
 Move: `rsa/key.rs` (types and validation), `rsa/private_op.rs` (CRT, Garner,
 blinding; it shares state with `blinding.rs`, which should merge in),
-`rsa/codec.rs` (PKCS#1 and PKCS#8 only, with SPKI going to BUG-004's owner),
+`rsa/codec.rs` (PKCS#1 and PKCS#8; SPKI already lives only in `x509::pubkey`),
 and tests in `rsa/tests/`. One `verify_pss(&self, msg, sig, &PssSpec { hash:
 HashId, mgf: Mgf, salt: SaltLen })` with `SaltLen = Exact(n) | DigestLen | Any`,
-which is the typed form of the `Option<u32>` / `u32::MAX` sentinel that
-`check_pss_restriction` uses (`rsa/registry.rs:115`).
+which `check_pss_restriction` (`signature_registry/rsa.rs`) would then take
+instead of its loose hash, MGF1 digest and salt.
 
 ## STR-024 - Public API that exists only under `cfg(test)`
 
@@ -1089,14 +1059,12 @@ Move:
   `next_deadline` and `progress_overdue` live in `conn.rs` and reach into it
   field by field.
 
-## STR-059 - One WebSocket driver core, two thin pumps
+## STR-059 - Exercise the shared WebSocket lifecycle once
 
-Build the crate-private driver core in `ending.rs` and move the duplicated
-receive, drain, close and finish logic out of `blocking.rs` and `tokio.rs`.
-Keep I/O, budget and wakeups in the pumps. Tokio needs an injectable clock
-shared by its timer and due checks. Move lifecycle coverage into one set
-of core tests and retain pump-specific coverage in the driver tests.
-Follow `notes/ws-driver-core.md`, links L3-L5 with CON-060.
+Move remaining lifecycle cases from `blocking_driver.rs`, `async_driver.rs`
+and `closing.rs` into direct `ending::Driver` tests. Keep pump checks for
+I/O interleaving, blocking timeouts, split wakeups, injected timers and
+Sink close versus finish. Follow link L5 in `notes/ws-driver-core.md`.
 
 ## STR-060 - A sans-IO client opening, symmetric with the server's `Acceptor`
 
