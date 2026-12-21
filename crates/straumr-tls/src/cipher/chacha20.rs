@@ -239,6 +239,10 @@ impl ChaCha20 {
             simd512::apply_keystream(&self.key, nonce, counter, buf)
         } else if buf.len() > 128 && simd::supported() {
             simd::apply_keystream(&self.key, nonce, counter, buf)
+        } else if buf.len() > 128
+            && let Some(encoding) = xmm::supported()
+        {
+            xmm::apply_keystream(encoding, &self.key, nonce, counter, buf)
         } else {
             (0, counter)
         };
@@ -277,6 +281,11 @@ pub(super) fn bench_kernel() -> &'static str {
         return "avx512-16way";
     } else if simd::supported() {
         return "avx2-8way";
+    } else if let Some(encoding) = xmm::supported() {
+        return match encoding {
+            xmm::Encoding::Avx => "avx-4way",
+            xmm::Encoding::Ssse3 => "ssse3-4way",
+        };
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     if neon::supported() {
@@ -745,6 +754,252 @@ mod simd {
     }
 }
 
+/// SSSE3 / AVX 4-way ChaCha20 keystream (x86_64), for CPUs without AVX2 -
+/// Sandy Bridge and Ivy Bridge among them. The layout is the NEON kernel's:
+/// each of the 16 state words is a `__m128i` holding one block counter per
+/// lane, so the quarter-round indices are the scalar ones, and the lanes are
+/// transposed back into blocks at the end. One 4-block set per pass, not two:
+/// x86 has 16 vector registers, and one set's state already fills them.
+///
+/// Rotations: `<<< 16` and `<<< 8` are byte shuffles (`pshufb`), `<<< 12`
+/// and `<<< 7` shift/shift/or. One body serves two entry points, compiled
+/// with `ssse3` and with `avx` (the same instructions in VEX three-operand
+/// form, which saves the register copies of the two-operand encoding).
+/// Pinned byte-for-byte to the scalar path by a differential test under
+/// each entry point.
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+mod xmm {
+    use super::CONSTANTS;
+    use core::arch::x86_64::*;
+
+    /// Which encoding to run, decided once per call from the CPU.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Encoding {
+        Ssse3,
+        Avx,
+    }
+
+    pub(super) fn supported() -> Option<Encoding> {
+        if crate::cpu::avx() {
+            Some(Encoding::Avx)
+        } else if crate::cpu::ssse3() {
+            Some(Encoding::Ssse3)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn rol<const N: i32, const M: i32>(x: __m128i) -> __m128i {
+        unsafe { _mm_or_si128(_mm_slli_epi32::<N>(x), _mm_srli_epi32::<M>(x)) }
+    }
+
+    #[inline(always)]
+    unsafe fn qr(
+        v: &mut [__m128i; 16],
+        r16: __m128i,
+        r8: __m128i,
+        a: usize,
+        b: usize,
+        c: usize,
+        d: usize,
+    ) {
+        unsafe {
+            v[a] = _mm_add_epi32(v[a], v[b]);
+            v[d] = _mm_shuffle_epi8(_mm_xor_si128(v[d], v[a]), r16);
+            v[c] = _mm_add_epi32(v[c], v[d]);
+            v[b] = rol::<12, 20>(_mm_xor_si128(v[b], v[c]));
+            v[a] = _mm_add_epi32(v[a], v[b]);
+            v[d] = _mm_shuffle_epi8(_mm_xor_si128(v[d], v[a]), r8);
+            v[c] = _mm_add_epi32(v[c], v[d]);
+            v[b] = rol::<7, 25>(_mm_xor_si128(v[b], v[c]));
+        }
+    }
+
+    /// The initial state for blocks `ctr .. ctr + 4`, lane = block.
+    #[inline(always)]
+    unsafe fn init4(key: &[u32; 8], n: &[u32; 3], ctr: u32) -> [__m128i; 16] {
+        unsafe {
+            let set = |w: u32| _mm_set1_epi32(w as i32);
+            [
+                set(CONSTANTS[0]),
+                set(CONSTANTS[1]),
+                set(CONSTANTS[2]),
+                set(CONSTANTS[3]),
+                set(key[0]),
+                set(key[1]),
+                set(key[2]),
+                set(key[3]),
+                set(key[4]),
+                set(key[5]),
+                set(key[6]),
+                set(key[7]),
+                _mm_add_epi32(set(ctr), _mm_setr_epi32(0, 1, 2, 3)),
+                set(n[0]),
+                set(n[1]),
+                set(n[2]),
+            ]
+        }
+    }
+
+    /// Twenty rounds over a 4-block set.
+    #[inline(always)]
+    unsafe fn rounds(v: &mut [__m128i; 16]) {
+        unsafe {
+            #[rustfmt::skip]
+            let r16 = _mm_setr_epi8(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
+            #[rustfmt::skip]
+            let r8 = _mm_setr_epi8(3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14);
+            for _ in 0..10 {
+                qr(v, r16, r8, 0, 4, 8, 12);
+                qr(v, r16, r8, 1, 5, 9, 13);
+                qr(v, r16, r8, 2, 6, 10, 14);
+                qr(v, r16, r8, 3, 7, 11, 15);
+                qr(v, r16, r8, 0, 5, 10, 15);
+                qr(v, r16, r8, 1, 6, 11, 12);
+                qr(v, r16, r8, 2, 7, 8, 13);
+                qr(v, r16, r8, 3, 4, 9, 14);
+            }
+        }
+    }
+
+    /// Feed-forward, transpose lane-major into four 64-byte blocks, and either
+    /// XOR them into `p` (`XOR`) or store the raw keystream there. `p` must
+    /// address 256 writable bytes.
+    #[inline(always)]
+    unsafe fn emit4<const XOR: bool>(v: &[__m128i; 16], init: &[__m128i; 16], p: *mut u8) {
+        unsafe {
+            for g in 0..4 {
+                let w0 = _mm_add_epi32(v[4 * g], init[4 * g]);
+                let w1 = _mm_add_epi32(v[4 * g + 1], init[4 * g + 1]);
+                let w2 = _mm_add_epi32(v[4 * g + 2], init[4 * g + 2]);
+                let w3 = _mm_add_epi32(v[4 * g + 3], init[4 * g + 3]);
+                // 4×4 transpose of 32-bit lanes: row i = words 4g..4g+4 of
+                // block i.
+                let lo01 = _mm_unpacklo_epi32(w0, w1);
+                let hi01 = _mm_unpackhi_epi32(w0, w1);
+                let lo23 = _mm_unpacklo_epi32(w2, w3);
+                let hi23 = _mm_unpackhi_epi32(w2, w3);
+                let rows = [
+                    _mm_unpacklo_epi64(lo01, lo23),
+                    _mm_unpackhi_epi64(lo01, lo23),
+                    _mm_unpacklo_epi64(hi01, hi23),
+                    _mm_unpackhi_epi64(hi01, hi23),
+                ];
+                for (i, r) in rows.iter().enumerate() {
+                    let q = p.add(64 * i + 16 * g).cast::<__m128i>();
+                    if XOR {
+                        _mm_storeu_si128(q, _mm_xor_si128(_mm_loadu_si128(q), *r));
+                    } else {
+                        _mm_storeu_si128(q, *r);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Scrubs a key-bearing state set: `init[4..12]` is the key broadcast
+    /// across lanes and `v` the pre-feed-forward state (key-equivalent).
+    #[inline(always)]
+    fn wipe(v: &mut [__m128i; 16], init: &mut [__m128i; 16]) {
+        for x in v.iter_mut().chain(init.iter_mut()) {
+            // SAFETY: `x` is a live exclusive reference, and `__m128i` is
+            // plain integer data for which all-zero bytes are a valid value.
+            unsafe { core::ptr::write_volatile(x, core::mem::zeroed()) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Applies the keystream to as much of `buf` as the kernel covers and
+    /// returns `(bytes done, next block counter)`. The remainder is at most
+    /// 128 bytes, left for the caller's scalar loop (a 4-wide pass for a
+    /// tail that short would mostly compute discarded blocks).
+    pub(super) fn apply_keystream(
+        encoding: Encoding,
+        key: &[u32; 8],
+        nonce: &[u8; 12],
+        counter: u32,
+        buf: &mut [u8],
+    ) -> (usize, u32) {
+        let n = super::nonce_words(nonce);
+        // SAFETY: each arm asserts the entry point's feature first; the
+        // body's pointer arithmetic stays inside `buf` and its own scratch.
+        match encoding {
+            Encoding::Avx => {
+                assert!(crate::cpu::avx());
+                unsafe { apply_avx(key, &n, counter, buf) }
+            }
+            Encoding::Ssse3 => {
+                assert!(crate::cpu::ssse3());
+                unsafe { apply_ssse3(key, &n, counter, buf) }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx")]
+    unsafe fn apply_avx(key: &[u32; 8], n: &[u32; 3], counter: u32, buf: &mut [u8]) -> (usize, u32) {
+        unsafe { body(key, n, counter, buf) }
+    }
+
+    #[target_feature(enable = "ssse3")]
+    unsafe fn apply_ssse3(
+        key: &[u32; 8],
+        n: &[u32; 3],
+        counter: u32,
+        buf: &mut [u8],
+    ) -> (usize, u32) {
+        unsafe { body(key, n, counter, buf) }
+    }
+
+    /// Inlined into each entry point, so it is compiled with that entry's
+    /// features.
+    #[inline(always)]
+    unsafe fn body(key: &[u32; 8], n: &[u32; 3], counter: u32, buf: &mut [u8]) -> (usize, u32) {
+        unsafe {
+            let mut ctr = counter;
+            let mut off = 0usize;
+            let base = buf.as_mut_ptr();
+            let len = buf.len();
+            // Outside the loop so that one wipe at the end covers them; every
+            // pass overwrites them fully.
+            let mut init = [_mm_setzero_si128(); 16];
+            let mut v = init;
+            while off + 256 <= len {
+                init = init4(key, n, ctr);
+                v = init;
+                rounds(&mut v);
+                emit4::<true>(&v, &init, base.add(off));
+                off += 256;
+                ctr = ctr.wrapping_add(4);
+            }
+            // Tail of three or four blocks (129..256 bytes): a 4-block set
+            // into scratch, XORed as far as needed. Blocks past the end of
+            // `buf` are computed and discarded, so a counter wrap they could
+            // incur is harmless.
+            if off + 128 < len {
+                init = init4(key, n, ctr);
+                v = init;
+                rounds(&mut v);
+                let mut ks = [0u8; 256];
+                emit4::<false>(&v, &init, ks.as_mut_ptr());
+                let used = len - off;
+                for (dst, k) in buf[off..].iter_mut().zip(ks.iter()) {
+                    *dst ^= *k;
+                }
+                // Raw keystream for this key: the scalar path's barrier
+                // (per call, so not `Zeroize` - see `wipe_words`).
+                ks = [0u8; 256];
+                let _ = core::hint::black_box(&ks);
+                off = len;
+                ctr = ctr.wrapping_add(used.div_ceil(64) as u32);
+            }
+            wipe(&mut v, &mut init);
+            (off, ctr)
+        }
+    }
+}
+
 /// The three nonce words (state words 13-15).
 #[cfg(target_arch = "x86_64")]
 #[inline]
@@ -1193,7 +1448,19 @@ only one tip for the future, sunscreen would be it.";
             &"avx512 16-wide kernel vs scalar",
             super::simd512::supported(),
         );
-        if !(avx2 || avx512) {
+        // Both XMM entry points wherever the CPU has their feature, not only
+        // the one the dispatcher would pick.
+        let avx = crate::cpu::report_kernel(
+            "chacha20",
+            &"avx 4-wide kernel vs scalar",
+            crate::cpu::avx(),
+        );
+        let ssse3 = crate::cpu::report_kernel(
+            "chacha20",
+            &"ssse3 4-wide kernel vs scalar",
+            crate::cpu::ssse3(),
+        );
+        if !(avx2 || avx512 || avx || ssse3) {
             return;
         }
         let key: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(1));
@@ -1249,6 +1516,16 @@ only one tip for the future, sunscreen would be it.";
                     check("avx512", 64, &|w| {
                         super::simd512::apply_keystream(&c.key, &nonce, ctr, w)
                     });
+                }
+                for (name, encoding, has) in [
+                    ("avx", super::xmm::Encoding::Avx, avx),
+                    ("ssse3", super::xmm::Encoding::Ssse3, ssse3),
+                ] {
+                    if has {
+                        check(name, 128, &|w| {
+                            super::xmm::apply_keystream(encoding, &c.key, &nonce, ctr, w)
+                        });
+                    }
                 }
                 // ...and the dispatcher, which must agree with both.
                 let mut simd = base.clone();

@@ -192,8 +192,8 @@ mod x86 {
         )*};
     }
     probes!(
-        sse2, ssse3, aes, pclmulqdq, sha, avx2, avx512f, avx512bw, avx512vl, avx512ifma, bmi1,
-        bmi2, vaes, vpclmulqdq
+        sse2, ssse3, aes, pclmulqdq, sha, avx, avx2, avx512f, avx512bw, avx512vl, avx512ifma,
+        bmi1, bmi2, vaes, vpclmulqdq
     );
 
     #[test]
@@ -206,7 +206,8 @@ mod x86 {
         assert!(!aes() || has!("aes"));
         assert!(!pclmulqdq() || has!("pclmulqdq"));
         assert!(!sha() || has!("sha") && has!("sse4.1"));
-        assert!(!avx2() || has!("avx2") && has!("avx"));
+        assert!(!avx() || has!("avx") && ssse3());
+        assert!(!avx2() || has!("avx2") && avx());
         assert!(!avx512f() || has!("avx512f") && avx2() && has!("fma") && has!("f16c"));
         assert!(!avx512ifma() || avx512f() && has!("avx512ifma"));
         assert!(!avx512vl() || avx512f() && has!("avx512vl"));
