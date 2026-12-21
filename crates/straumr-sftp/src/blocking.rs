@@ -10,7 +10,7 @@ use crate::limits::{RECEIVE_BUFFER, SEND_BUFFER};
 
 use std::fs::{File, OpenOptions};
 use std::future::Future;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 use std::pin::pin;
 use std::process::{Child, Command};
@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use crate::api::shared_methods;
 use crate::client::Client;
 use crate::error::{Error, Failure, PipeFailure, Result};
+use crate::local_resume::LocalResume;
 use crate::session::Session;
 use crate::ssh::{SshConfig, Tail, ValidatedSshConfig};
 use crate::transport::{Blocking, StepError, Transport, retry};
@@ -462,19 +463,17 @@ struct LocalFile<'a> {
 impl LocalFile<'_> {
     fn file(&mut self) -> io::Result<&mut File> {
         if self.file.is_none() {
+            let resume = LocalResume {
+                offset: self.offset,
+            };
             let mut file = OpenOptions::new()
                 .write(true)
-                .create(self.offset == 0)
+                .create(resume.create_download())
                 .truncate(false)
                 .open(self.path)?;
-            if file.metadata()?.len() < self.offset {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "the local file is shorter than the checkpoint",
-                ));
-            }
-            file.set_len(self.offset)?;
-            file.seek(SeekFrom::Start(self.offset))?;
+            let seek = resume.checked_seek(file.metadata()?.len())?;
+            file.set_len(resume.offset)?;
+            file.seek(seek)?;
             self.file = Some(file);
         }
         self.file.as_mut().ok_or(io::ErrorKind::NotFound.into())
@@ -688,8 +687,12 @@ impl Sftp {
         let local = local.as_ref();
         let result = (|| {
             let mut file = File::open(local).map_err(Error::Local)?;
-            file.seek(SeekFrom::Start(checkpoint.offset))
-                .map_err(Error::Local)?;
+            let resume = LocalResume {
+                offset: checkpoint.offset,
+            };
+            let len = file.metadata().map_err(Error::Local)?.len();
+            let seek = resume.checked_seek(len).map_err(Error::Local)?;
+            file.seek(seek).map_err(Error::Local)?;
             self.upload_with(path, file, options, checkpoint)
         })();
         result.map_err(|error: Error| error.with_local_path(local))

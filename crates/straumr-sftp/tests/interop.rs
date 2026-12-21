@@ -412,6 +412,20 @@ fn a_resume_drops_what_lies_beyond_the_checkpoint() {
         created: true,
     };
     let mut sftp = connect();
+    fs::write(dir.path("short"), b"short").unwrap();
+    let before = checkpoint.clone();
+    let error = sftp
+        .upload_file(
+            dir.path("short"),
+            dir.remote("up"),
+            &UploadOptions::default(),
+            &mut checkpoint,
+        )
+        .unwrap_err();
+    assert!(matches!(error, Error::LocalFile { source, .. }
+        if source.kind() == std::io::ErrorKind::InvalidData));
+    assert_eq!(checkpoint, before);
+    assert_eq!(fs::metadata(dir.path("up")).unwrap().len(), 120_000);
     sftp.upload_with(
         dir.remote("up"),
         &content[30_000..],

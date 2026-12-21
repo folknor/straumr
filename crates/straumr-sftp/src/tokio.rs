@@ -24,6 +24,7 @@ use ::tokio::time::{Sleep, sleep_until};
 use crate::api::shared_methods;
 use crate::client::Client;
 use crate::error::{Error, Failure, PipeFailure, Result};
+use crate::local_resume::LocalResume;
 use crate::session::Session;
 use crate::ssh::{SshConfig, Tail, ValidatedSshConfig};
 use crate::transport::{Sink, Source, StepError, Transport};
@@ -71,20 +72,16 @@ impl Sink for LocalFile {
 }
 
 async fn open_download(path: PathBuf, offset: u64) -> io::Result<::tokio::fs::File> {
+    let resume = LocalResume { offset };
     let mut file = ::tokio::fs::OpenOptions::new()
         .write(true)
-        .create(offset == 0)
+        .create(resume.create_download())
         .truncate(false)
         .open(path)
         .await?;
-    if file.metadata().await?.len() < offset {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "the local file is shorter than the checkpoint",
-        ));
-    }
-    file.set_len(offset).await?;
-    file.seek(io::SeekFrom::Start(offset)).await?;
+    let seek = resume.checked_seek(file.metadata().await?.len())?;
+    file.set_len(resume.offset).await?;
+    file.seek(seek).await?;
     Ok(file)
 }
 
@@ -555,9 +552,12 @@ impl Sftp {
         let local = local.as_ref();
         let result = async {
             let mut file = ::tokio::fs::File::open(local).await.map_err(Error::Local)?;
-            file.seek(io::SeekFrom::Start(checkpoint.offset))
-                .await
-                .map_err(Error::Local)?;
+            let resume = LocalResume {
+                offset: checkpoint.offset,
+            };
+            let len = file.metadata().await.map_err(Error::Local)?.len();
+            let seek = resume.checked_seek(len).map_err(Error::Local)?;
+            file.seek(seek).await.map_err(Error::Local)?;
             self.upload_with(path, file, options, checkpoint).await
         }
         .await;

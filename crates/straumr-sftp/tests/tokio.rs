@@ -540,6 +540,15 @@ fn local_files_resume_and_preserve_unopened_destination() {
                 .unwrap(),
             6
         );
+        fs::write(&source, b"ab").unwrap();
+        let before = upload.clone();
+        let error = sftp
+            .upload_file(&source, &remote, &UploadOptions::default(), &mut upload)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::LocalFile { source, .. }
+            if source.kind() == std::io::ErrorKind::InvalidData));
+        assert_eq!(upload, before);
         fs::write(&target, b"abc stale bytes").unwrap();
         let mut download = DownloadCheckpoint::default();
         sftp.download_file(&remote, &target, &DownloadOptions::default(), &mut download)
