@@ -135,7 +135,7 @@ pub(crate) fn map_request(
     let mut p = Pseudo::default();
     let mut regular = false;
     let mut host = None;
-    let mut content_length = None::<&[u8]>;
+    let mut has_content_length = false;
     for f in list.iter() {
         if let Some(rest) = f.name.strip_prefix(b":") {
             if regular {
@@ -163,7 +163,7 @@ pub(crate) fn map_request(
             return Err(Malformed::Authority);
         }
         if f.name == b"content-length" {
-            content_length = Some(f.value);
+            has_content_length = true;
         }
     }
     let method = p.method.ok_or(Malformed::MissingPseudo)?;
@@ -210,13 +210,6 @@ pub(crate) fn map_request(
     if authority.is_some_and(|a| a.contains(&b'@')) {
         return Err(Malformed::Authority);
     }
-    if end_stream && content_length.is_some_and(|v| v != b"0") {
-        // A body was announced but the stream ended with the head. http-net
-        // checks the digits; a value other than "0" here is either a length
-        // that can never be met or not a length.
-        return Err(Malformed::ContentLength);
-    }
-
     // The HTTP/1.1 rendering.
     synth.clear();
     synth.extend_from_slice(method);
@@ -254,7 +247,7 @@ pub(crate) fn map_request(
         }
         synth.extend_from_slice(b"\r\n");
     }
-    if !end_stream && content_length.is_none() {
+    if !end_stream && !has_content_length {
         synth.extend_from_slice(b"transfer-encoding: chunked\r\n");
     }
     synth.extend_from_slice(b"\r\n");
@@ -268,6 +261,9 @@ pub(crate) fn map_request(
     };
     let view = parsed.view();
     let content_length = view.content_length();
+    if end_stream && content_length.is_some_and(|n| n != 0) {
+        return Err(Malformed::ContentLength);
+    }
     let head = view.to_owned();
     Ok(Mapped {
         head,
@@ -307,10 +303,7 @@ pub(crate) fn check_response(list: &HeaderList) -> Result<(u16, Option<u64>), Ma
         regular = true;
         check_regular(&f)?;
         if f.name == b"content-length" {
-            let n = core::str::from_utf8(f.value)
-                .ok()
-                .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|v| v.parse::<u64>().ok())
+            let n = straumr_http_core::grammar::parse_decimal(f.value)
                 .ok_or(Malformed::ContentLength)?;
             if content_length.replace(n).is_some() {
                 return Err(Malformed::ContentLength);
@@ -387,7 +380,7 @@ mod tests {
             map(&with(&[(b"content-length", b"5")]), true).err(),
             Some(Malformed::ContentLength)
         );
-        assert!(map(&with(&[(b"content-length", b"0")]), true).is_ok());
+        assert!(map(&with(&[(b"content-length", b"00")]), true).is_ok());
     }
 
     #[test]

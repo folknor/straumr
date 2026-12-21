@@ -439,6 +439,32 @@ fn test_request_head_checks() {
 }
 
 #[test]
+fn test_request_content_length_requires_one_unsigned_decimal() {
+    let mut c = ClientConn::new(Config::new());
+    let pending = c.output().len();
+    for fields in [
+        &[("content-length", b"+5".as_slice())][..],
+        &[("content-length", b"18446744073709551616".as_slice())],
+        &[
+            ("content-length", b"5".as_slice()),
+            ("Content-Length", b"5"),
+        ],
+    ] {
+        let request = RequestParts { fields, ..get("/") };
+        assert_eq!(
+            c.send_request(&request, false),
+            Err(SendError::Field(Malformed::ContentLength))
+        );
+        assert_eq!(c.output().len(), pending);
+    }
+    let request = RequestParts {
+        fields: &[("content-length", b"5")],
+        ..get("/")
+    };
+    assert!(c.send_request(&request, false).is_ok());
+}
+
+#[test]
 fn test_goaway_refuses_unprocessed_streams() {
     let (mut c, mut s) = pair(Config::new());
     for path in ["/a", "/b", "/c"] {

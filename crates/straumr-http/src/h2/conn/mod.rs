@@ -1951,14 +1951,13 @@ impl<R: Role> Connection<R> {
                 return Err(SendError::Field(e));
             }
             if lower == b"content-length" {
-                send_length = core::str::from_utf8(value)
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok());
-                if send_length.is_none() {
+                let length = straumr_http_core::grammar::parse_decimal(value);
+                if send_length.is_some() || length.is_none() {
                     self.scratch_fields = names;
                     self.scratch_spans = spans;
-                    return Err(SendError::Field(Malformed::FieldValue));
+                    return Err(SendError::Field(Malformed::ContentLength));
                 }
+                send_length = length;
             }
             spans.push((start, names.len(), i));
         }
@@ -2364,14 +2363,13 @@ impl Connection<Client> {
                 return Err(SendError::Field(e));
             }
             if lower == b"content-length" {
-                send_length = core::str::from_utf8(value)
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok());
-                if send_length.is_none() {
+                let length = straumr_http_core::grammar::parse_decimal(value);
+                if send_length.is_some() || length.is_none() {
                     self.scratch_fields = names;
                     self.scratch_spans = spans;
                     return Err(SendError::Field(Malformed::ContentLength));
                 }
+                send_length = length;
             }
             spans.push((start, names.len(), i));
         }

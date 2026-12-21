@@ -11,10 +11,7 @@ fn tag(value: &[u8]) -> bool {
             .all(|b| *b > 32 && *b != 127 && *b != b'"')
 }
 fn decimal(s: &str) -> Result<u64> {
-    if !s.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Error::Resume);
-    }
-    s.parse().map_err(|_| Error::Resume)
+    straumr_http_core::grammar::parse_decimal(s.as_bytes()).ok_or(Error::Resume)
 }
 fn single(headers: &HeaderMap, name: HeaderName) -> Result<&str> {
     let mut values = headers.get_all(name).iter();
