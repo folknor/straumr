@@ -26,11 +26,10 @@ says how they measure), with calibration figures from this host noted:
 
 | Finding | Benches | First reading |
 |---|---|---|
-| PERF-001 | `tls-bulk`, `tls-handshake`, `digest`, `mlkem` | under the sandybridge build and mask, ChaCha20-Poly1305 257 MB/s against AES-GCM 3.3 GB/s; SHA-256 270 MB/s; the kernel report says `kernel_chacha20=scalar` under the sandybridge mask |
+| PERF-001 | `tls-bulk`, `tls-handshake`, `digest`, `mlkem` | under the sandybridge build and mask, ChaCha20-Poly1305 257 MB/s against AES-GCM 3.3 GB/s (about 640 MB/s since the XMM ChaCha20 kernel); SHA-256 270 MB/s |
 | PERF-002 | `ct-eq` | 13 ns per 48-byte compare |
 | PERF-006 | `http-send` | 15 us per h1 request, 17 us per h2 |
 | PERF-008 | `sftp-decode` | straddled 32 KiB replies: `planned_surviving_bytes_moved` / `bytes` = 0.45 |
-| PERF-009 | `sftp-idle` | 20.2 stderr-worker wakes per idle session per second |
 
 ---
 
@@ -38,28 +37,32 @@ says how they measure), with calibration figures from this host noted:
 
 Reported by the tls-crypto-sym hunter, as one of its top findings.
 
-Every non-AES kernel is gated on a feature Sandy Bridge lacks. ChaCha20 needs
-AVX2 or AVX-512. Poly1305 needs AVX2 or IFMA. SHA-512 needs AVX2+BMI1+BMI2.
-SHA-256 and SHA-1 need SHA-NI. Keccak needs AVX2. `cpu.rs` now exports
-`sse2`, `sse3`, `ssse3` and `sse41`, but only AES and GHASH use them.
+ChaCha20 is done: the 4-way SSSE3/AVX kernel took ChaCha20-Poly1305 bulk
+under the sandybridge build and mask from 16.7 s to 6.7 s per 4 GiB
+(`tls-bulk`). What is left, as sparred and agreed:
 
-The hunter proposes three kernels on top of the capability-token harness
-(`consolidations.md`, the CPU-capability entry):
-- an SSSE3/AVX 4-way ChaCha20 (the classic `vpshufb`-rotate kernel);
-- an SSE/AVX SHA-256 and SHA-512 message-schedule kernel (the Intel "AVX1"
-  SHA-2 paths);
-- a 2^26-radix Poly1305 on SSE2/AVX.
+- **Poly1305.** After the ChaCha kernel, the scalar radix-2^44 MAC is about
+  37% of the AEAD's primitive time under the mask (256 MiB: Poly1305 63 ms,
+  ChaCha20 107 ms, release build, this host). A two-lane radix-2^26 SSE2/AVX
+  kernel at the gain published for this generation would make the AEAD about
+  15% faster, the bar agreed for doing it. Measure seal and open at record
+  sizes, not the raw MAC; prove the `pmuludq` input bounds and keep the final
+  reduction branch-free.
+- **SHA-256 and SHA-512.** Vectorize the message schedule within one stream:
+  four 32-bit words per XMM for SHA-256 (two dependent stages per update,
+  from `W[t-2]`), but only two 64-bit words per XMM for SHA-512. The scalar
+  baselines differ: `compress256_soft` builds the whole schedule first,
+  `compress512_soft_blocks` already rings it, so compare single-block
+  latency and bulk throughput against each.
+- **TLS 1.2 suite order.** Static today: AES-128-GCM, ChaCha20-Poly1305,
+  AES-256-GCM (`tls/crypto/suite.rs`). A CPU-aware default must key on the
+  AEAD tier actually available, not `cpu::aes()`: the accelerated AES-GCM
+  tier (`wide_x86::detect`) also needs PCLMULQDQ and SSSE3. It is local
+  policy: honour explicit suite lists, the configured ordering authority and
+  a resumed session's suite.
 
-Together these would make ChaCha20-Poly1305 and SHA-2 competitive on the
-machine the project promises to run on. The `cpu_seals` measurement
-(`cipher/mod.rs:190`) under `STRAUMR_TEST_CPU=sandybridge` would show the gap.
-
-Related: at the hunt, the TLS 1.2 suite order was static and never consulted
-`cpu::aes()`; the rationale comment calling ChaCha20 "the no-AES-NI fallback"
-is gone, and where the order is decided now has not been rechecked. With ChaCha scalar-only on Sandy Bridge, putting AES-GCM
-first is correct there. On a CPU without AES-NI, though, the stack still prefers
-software AES-GCM, which is far slower than scalar ChaCha. The preference could
-come from the same capability owner.
+Sandy Bridge figures here come from masked runs on a newer host; crossover
+and throughput claims still want a run on the real machine.
 
 ## PERF-002 - `[T]::ct_eq` runs one barrier per byte
 
@@ -89,12 +92,3 @@ that has one, which is a memmove of all unconsumed bytes for each 64 KiB read. W
 packets this is bounded. The hunter proposes a ring buffer, or compacting only
 once past half capacity.
 
-## PERF-009 - The blocking SFTP stderr thread polls 20 times a second for the session's life
-
-Reported by the sftp hunter, who notes it may be intended.
-
-The blocking stderr thread (`driver/blocking.rs`) polls a non-blocking fd with
-a backoff capped at 50 ms for the whole life of the session: 20 wake-ups a
-second per idle connection. On Unix a blocking read would do, as long as `stop`
-can interrupt it. The catch is that a `ProxyCommand` grandchild can keep stderr
-open.
