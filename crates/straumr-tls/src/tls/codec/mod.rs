@@ -27,8 +27,13 @@ pub(crate) use record::{
     is_legal_record_version, read_record, read_record_with_max, write_record,
 };
 
-use super::Error;
+use super::{ContentType, Error};
 use alloc::vec::Vec;
+
+/// Checks whether the first byte is a recognized TLS record content type.
+pub(crate) fn could_start_tls(first: u8) -> bool {
+    !matches!(ContentType::from_u8(first), ContentType::Unknown(_))
+}
 
 /// A cursor over a byte slice for decoding TLS structures. Every read is
 /// bounds-checked and yields [`Error::Decode`] on underflow.

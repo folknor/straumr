@@ -1219,10 +1219,7 @@ impl Connection {
         {
             // Another protocol's text would be taken for a record header and
             // a length that never arrives.
-            if matches!(
-                super::ContentType::from_u8(*first),
-                super::ContentType::Unknown(_)
-            ) {
+            if !super::codec::could_start_tls(*first) {
                 self.abort_with_alert(AlertDescription::UnexpectedMessage)?;
                 return Err(Error::NotTls);
             }

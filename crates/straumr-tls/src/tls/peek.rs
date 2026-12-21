@@ -14,7 +14,9 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::tls::codec::{ClientHello, ExtensionType, extension as ext, hs_type, read_record};
+use crate::tls::codec::{
+    ClientHello, ExtensionType, could_start_tls, extension as ext, hs_type, read_record,
+};
 use crate::tls::{ContentType, Error};
 
 /// SNI and offered ALPN extracted from a ClientHello by [`peek_client_hello`].
@@ -50,7 +52,7 @@ pub struct ClientHelloInfo {
 /// never encrypted - so no keys are involved.
 pub fn peek_client_hello(buf: &[u8]) -> Result<Option<ClientHelloInfo>, Error> {
     if let Some(first) = buf.first()
-        && matches!(ContentType::from_u8(*first), ContentType::Unknown(_))
+        && !could_start_tls(*first)
     {
         return Err(Error::NotTls);
     }
