@@ -582,13 +582,18 @@ impl ServerHandshake {
     ///     ("Sec-WebSocket-Version", b"13"), ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ=="),
     ///     ("Sec-WebSocket-Protocol", b"v1.rpc, v2.rpc"),
     /// ])?;
-    /// assert_eq!(h.select_protocol(&["v2.rpc", "v1.rpc"]), Some("v2.rpc"));
-    /// assert_eq!(h.select_protocol(&["V2.RPC"]), None);
+    /// assert_eq!(h.select_protocol(["v2.rpc", "v1.rpc"]), Some("v2.rpc"));
+    /// assert_eq!(h.select_protocol(["V2.RPC"]), None);
     /// # Ok::<(), straumr_ws::HandshakeError>(())
     /// ```
     #[must_use]
-    pub fn select_protocol<'p>(&self, preference: &[&'p str]) -> Option<&'p str> {
-        preference.iter().copied().find(|p| self.offered(p))
+    pub fn select_protocol<'p>(
+        &self,
+        preference: impl IntoIterator<Item = &'p str>,
+    ) -> Option<&str> {
+        preference
+            .into_iter()
+            .find_map(|preferred| self.protocols().find(|offered| *offered == preferred))
     }
 
     /// Writes the `101` with the selected `protocol` and `extra` response

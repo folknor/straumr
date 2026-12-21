@@ -223,13 +223,20 @@ impl OriginPolicy {
     /// See [`OriginPolicy`].
     #[must_use]
     pub fn permits(&self, origin: Option<&str>, host: &str) -> bool {
+        self.permits_on_transport(origin, host, None)
+    }
+
+    fn permits_on_transport(&self, origin: Option<&str>, host: &str, secure: Option<bool>) -> bool {
         match (self, origin) {
             (Self::Any, _) => true,
             (Self::SameOrigin { allow_missing } | Self::AllowList { allow_missing, .. }, None) => {
                 *allow_missing
             }
             (Self::SameOrigin { .. }, Some(origin)) => {
-                web_origin(origin.as_bytes()).is_some_and(|o| same_authority(&o, host))
+                web_origin(origin.as_bytes()).is_some_and(|o| {
+                    secure.is_none_or(|tls| tls == o.scheme.eq_ignore_ascii_case(b"https"))
+                        && same_authority(&o, host)
+                })
             }
             (Self::AllowList { origins, .. }, Some(origin)) => {
                 let Some(o) = web_origin(origin.as_bytes()) else {
@@ -561,24 +568,13 @@ impl AcceptPolicy {
         if !self.host_allowed(handshake.host()) {
             return Err(HandshakeError::HostRefused);
         }
-        if !self.origins.permits(handshake.origin(), handshake.host()) {
+        if !self
+            .origins
+            .permits_on_transport(handshake.origin(), handshake.host(), self.secure)
+        {
             return Err(HandshakeError::OriginRefused);
         }
-        if let (Some(tls), OriginPolicy::SameOrigin { .. }, Some(origin)) =
-            (self.secure, &self.origins, handshake.origin())
-        {
-            let scheme = if tls { "https://" } else { "http://" };
-            let matches = origin
-                .get(..scheme.len())
-                .is_some_and(|s| s.eq_ignore_ascii_case(scheme));
-            if !matches {
-                return Err(HandshakeError::OriginRefused);
-            }
-        }
-        let protocol = self
-            .protocols
-            .iter()
-            .find_map(|p| handshake.protocols().find(|offered| offered == p));
+        let protocol = handshake.select_protocol(self.protocols.iter().map(String::as_str));
         if protocol.is_none() && self.require_protocol {
             return Err(HandshakeError::ProtocolRequired);
         }
@@ -964,7 +960,7 @@ mod tests {
     fn test_secure_same_origin_pins_scheme() {
         let wss = AcceptPolicy::new().with_secure(true);
         assert!(
-            wss.check(&handshake("a.example", Some("https://a.example")))
+            wss.check(&handshake("a.example", Some("HTTPS://a.example")))
                 .is_ok()
         );
         assert_eq!(
@@ -978,6 +974,22 @@ mod tests {
         );
         // Missing Origin is still governed by allow_missing.
         assert!(wss.check(&handshake("a.example", None)).is_ok());
+    }
+
+    #[test]
+    fn test_allow_list_pins_its_own_scheme() {
+        let policy = AcceptPolicy::new()
+            .with_secure(true)
+            .with_origins(OriginPolicy::allow(&["http://a.example"]).unwrap());
+        assert!(
+            policy
+                .check(&handshake("a.example", Some("http://a.example")))
+                .is_ok()
+        );
+        assert_eq!(
+            policy.check(&handshake("a.example", Some("https://a.example"))),
+            Err(HandshakeError::OriginRefused)
+        );
     }
 
     #[test]
