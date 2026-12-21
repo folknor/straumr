@@ -20,38 +20,16 @@ lives here rather than in `consolidations.md`.
 
 ---
 
-## BUG-001 - Four error-to-alert tables, already disagreeing
+## BUG-211 - A TLS 1.3 abort can send a graceful closure alert
 
-Reported by both the tls-handshake and tls-session hunters.
-
-Sites: `tls/conn/client.rs:3651`, `tls/conn/server.rs:4237`,
-`tls/conn/client12.rs:2404`, `tls/conn/server12.rs:2150`, each a full
-`match Error -> AlertDescription` with a `_` arm. There is also a shared
-prefix in `Error::certificate_alert` (`tls/error.rs:413`), and
-`Platform::verify` (`tls/connection.rs:219`) applies
-`certificate_alert().unwrap_or(BadCertificate)`.
-
-Disagreements found:
-- `MissingExtension` maps to `missing_extension` on the 1.3 engines and to
-  `handshake_failure` (the default arm) on both 1.2 engines.
-- `UnsupportedExtension` is mapped on client12, but server12 has no arm and
-  falls to `handshake_failure`.
-- `InappropriateFallback` maps to `inappropriate_fallback` only in the server
-  copies. The client copies send `handshake_failure`, which is probably
-  unreachable.
-- `ExtendedMasterSecretRequired`, `OutputBufferFull`, `NotTls`,
-  `UnsupportedKeyType`, `IdentityKeyMismatch` and `Config(_)` fall to
-  `handshake_failure` in every table, and nothing records whether that was
-  chosen.
-
-Any new `Error` variant has to be added four times, and the wildcard arm hides
-an omission.
-
-Owner proposed: one exhaustive `impl Error { fn alert(&self) ->
-AlertDescription }` with no wildcard, in `tls/error.rs`. Where a role really
-needs a different alert, that should be a different `Error` variant, not a
-different table. `Engine12::alert_for` (`record12.rs:459`) then goes away. The
-session hunter points to `81fc0c9` as the same move for certificate policy.
+`Connection::abort_with_alert` in `tls/connection.rs` promises a fatal
+alert but accepts any `AlertDescription`. After a TLS 1.3 handshake,
+passing `CloseNotify` sends level 2 with code 0. RFC 8446 §6 gives the
+description precedence, so the peer reports a clean end of data. Code 90
+(`UserCanceled`) lets the peer continue. `CertificateVerifier::verify` can
+also choose either code for a rejection. Restrict fatal alert choices
+at both API boundaries, including the equivalent `Unknown(u8)` values,
+and test what the peer observes.
 
 ## BUG-002 - RSA key-size bounds answered in eight places; staples fail under a lowered floor
 
@@ -443,15 +421,6 @@ Error>>, origin: Option<Origin>, stream: Option<StreamId> }`, with one
 `ErrorKind` enum that carries typed payloads. `before_dispatch` becomes a fact
 set where the error is minted (see the dispatch entry in `consolidations.md`).
 
-## BUG-020 - An idle pooled HTTP/1 connection closed by the server is classified as a protocol error
-
-Reported by the http-client hunter.
-
-`Session::received` on HTTP/1 with no active exchange returns `Protocol` for
-an EOF (`bytes.is_empty()`, `session.rs:542-544`) before `pump` can return
-`Truncated`. Nothing observes it today, but the hunter notes it would mislead
-any future diagnostics.
-
 ## BUG-021 - An HTTP/1.0 client gets 505 from the web layer and a close-delimited body from the stub
 
 Reported by the server hunter.
@@ -624,14 +593,22 @@ into it, and `Target::slot()` becomes the only scheme-to-slot map.
 `Vec<Source>`) and states the precedence once. `ProxyVariable` moves out of
 `error.rs`.
 
-## BUG-031 - Proxy error adapters still classify variants independently
+## BUG-219 - A proxy auth or entropy failure before dispatch is not wrapped as `RedirectAfterDispatch`
 
-The route diagnostic, HTTP client and standard I/O adapters each map proxy
-errors independently and have catch-all branches. A new variant can get a
-generic diagnostic or error kind without an explicit decision. The HTTP
-adapter still groups login capacity, premature close, protocol and PAC errors
-under `Proxy`. Decide which distinctions each adapter should expose alongside
-the typed stage, peer and failure kind in the proxy error redesign.
+`straumr-http` `Error::before_dispatch` (`request.rs`) returns false for
+`ProxyAuthenticationRequired`, `ProxyAuthenticationRejected` and
+`RandomUnavailable`, so `Client::send` (`client.rs`, the `redirected &&
+before_dispatch()` arm) does not wrap them when a later redirect hop fails
+with one. The proxy produces all three before any request goes out on that
+hop: a CONNECT or SOCKS login failure or a remembered refusal in
+`ProxyConnector::open`, Digest entropy failure in the forward
+`try_authorization`, and a refusal seen in the forward `before_write` with no
+head bytes written. Only a forward 407 (`Exchange::response`) is after
+dispatch. The proxy HTTP adapter keeps the auth kinds (callers branch on them)
+and now tags every connector-setup error with `ConnectStage::Connector`.
+Fix in straumr-http: treat an error carrying a connect stage as pre-dispatch,
+and give the forward `try_authorization` and zero-byte `before_write` failures
+the same treatment (they carry no stage).
 
 ## BUG-033 - Two `Proxy-Authenticate` parsers disagree, so a malformed field can still offer NTLM
 
@@ -717,37 +694,13 @@ that is threaded through `from_process` → `start` → `Client::start` →
 `ssh::startup_error` (`client.rs:99`, `blocking.rs:559`, `tokio.rs:420`), and
 the four wrappers collapse into one.
 
-## BUG-127 - A late body call from one HTTP/1.1 exchange can act on the next one
+## BUG-215 - A late HTTP/1.1 upload call can write to a later request
 
-Reported by the BUG-022 implementer.
-
-`ServerConn::send_body` and `end_body` act on whatever response is
-currently streaming. A caller that issues one late, after its own exchange
-finished, lands it on the next pipelined exchange's streamed response. This
-predates BUG-022's change, which only made answers without content refuse
-body calls after the head. Rejecting a stale call needs a writer or token
-scoped to each exchange (`crates/straumr-http-core/src/server.rs`).
-
-## BUG-172 - A compressed writer reply on the blocking server can fail after its head
-
-Reported by the STR-054+CON-057 implementer.
-
-On `web::blocking::Server` a `Reply::writer` body runs inline, but once
-`Compression` wraps it (`compress.rs`, `Source::Transform`) it goes through
-`sync::pipe`, which needs an app offload permit and a thread. Both are taken
-only when the first body block is read, after `answer` in `web/drive.rs` has
-written the head, so permit exhaustion or a failed thread spawn shows as a
-cut-off body instead of a 503. Either reserve the offload before the head is
-committed, or compose the encoder with the inline push sink so the blocking
-server never pipes a producer at all.
-
-## BUG-173 - A piped producer can hold a blocking-server connection forever
-
-Reported by the STR-054+CON-057 implementer.
-
-`Direct::source` in `web/blocking.rs` awaits a piped reader with no deadline,
-while the Tokio wire bounds every source read by `Config::silence`. A
-compressed writer reply (the one piped case there, see BUG-172) whose
-producer stalls in user code before sending pins the connection thread and
-its admission slot until the producer returns.
-
+After a streamed upload finishes and its response is read, a caller can
+reuse the same `ClientConn` for a second streamed upload. A late `send_body`
+from the first upload writes into the second one and can end its wait for
+100 Continue. A late `end_body` or `end_body_with_trailers` can finish it.
+The methods check only `body_refused` and the current `ReqWrite` in
+`crates/straumr-http-core/src/client.rs`. Bind these calls to the request
+that opened the upload and reject stale calls before changing its framing,
+output or continue state. This occurs with sequential reuse at depth one.

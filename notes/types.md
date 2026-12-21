@@ -328,20 +328,15 @@ Shape proposed: a `Lifecycle` enum on `Connection` (`Handshaking | Established
 | Closing | Failed(Error) | Aborted`), with the driver reading it rather than
 keeping its own `failed`.
 
-## TYP-011 - Alert level as magic bytes; `AlertDescription` as a closed enum with `Unknown(n)` consts
+## TYP-011 - Two certificate alerts still use Unknown codes
 
-Reported by the tls-handshake and tls-session hunters.
-
-Alerts are `[u8; 2]` with level magic numbers (see CON-005).
-`AlertDescription` is a closed enum, so `UNKNOWN_CA`, `ACCESS_DENIED`,
-`CERTIFICATE_REVOKED` and `INAPPROPRIATE_FALLBACK` are `Unknown(n)` consts.
-`Platform::check` compares `alert == UNKNOWN_CA`, which works only because
-`from_u8(48)` happens to produce `Unknown(48)`. If someone later adds a real
-`UnknownCa` variant, `from_u8` starts returning it, and every comparison against
-the `Unknown(48)` const silently stops matching.
-
-Shape proposed: an `AlertLevel` enum. Make `AlertDescription`
-`#[non_exhaustive]` and give these real variants now, pre-1.0.
+`AlertDescription::UNKNOWN_CA` and `CERTIFICATE_REVOKED` in `tls/error.rs`
+are constants over `Unknown(48)` and `Unknown(44)`. A decoder that starts
+returning a named variant would silently break comparisons such as
+`Platform::check` in `tls/connection.rs`. Give them real `UnknownCa` and
+`CertificateRevoked` variants and migrate the wire conversions and all
+callers together, including `straumr-tls/src/system/`, TLS tests and
+`straumr-http/src/tls.rs`.
 
 ## TYP-012 - Record size limit, ticket lifetime and early-data size as bare integers
 
@@ -442,20 +437,6 @@ accessor and no empty chain, owned by pki.
 ---
 
 ## PKI
-
-## TYP-020 - basicConstraints as `Option<(bool, Option<u32>)>`
-
-Reported by the tls-pki hunter, rated high.
-
-`x509/cert.rs:1041`. Consumers write `.is_some_and(|(ca, _)| ca)`, `bc.0`,
-`bc.1` and `Some((true, _))` (`x509/ocsp.rs:687`). `TrustAnchor::is_ca:
-Option<bool>` is a tri-state meaning "legacy pre-v3, no BC" / CA / not CA, and
-the meaning lives only in `anchor_ca`'s comment.
-
-Shape proposed: `enum CaStatus { EndEntity, Ca { path_len: Option<u32> },
-LegacyUnstated }`, produced once with the version taken into account.
-`anchor_may_issue`, `check_leaf_profile`, `Search::candidate`,
-`enforce_constraints` and `Extra::parse` match on it (see CON-014).
 
 ## TYP-021 - OIDs as `Vec<u64>`, and extension criticality as a discarded tuple bool
 
@@ -678,17 +659,6 @@ fn bytes(&self) -> &[u8; ...] }`. Every assert above becomes unconstructible,
 and the run-time `nr: usize` in `gcm_crypt` goes away. This is part of the
 concrete-AES-modes rewrite in `structural.md`.
 
-## TYP-035 - GCM state as `ghash_hw: bool` + `tier: Option<Tier>` + a zeroed `hpow`
-
-Reported by the tls-crypto-sym hunter.
-
-On x86_64, `Gcm` stores `ghash_hw` and `tier` (`gcm.rs:93,104`), and `ghash_hw
-== tier.is_some()` always holds (`gcm.rs:128`). `hpow` is all zeros when
-hardware is absent. `ghash_bulk` still has a `None` arm for an impossible state
-(`gcm.rs:166`). Shape proposed: `enum Ghash { Soft { h: u128 }, Clmul { tier:
-Tier, htab: HTable } }`, with the aarch64 variant carrying its own table. The
-hunter likens it to the typestate move in `ed029df`.
-
 ## TYP-036 - TLS record keys carry no algorithm or length in their type
 
 `Aead::from_key(alg, key: &[u8])` slices the first 16 or 32 bytes. A short
@@ -696,17 +666,6 @@ key panics and an oversized key is silently truncated. Have the TLS 1.2 and
 TLS 1.3 key schedules produce an algorithm-specific fixed-width key
 (`AeadKey::Aes128([u8; 16])`, etc.) and pass it through the record crypter
 constructors, preserving the key wipe after cipher construction.
-
-## TYP-037 - The Poly1305 one-time key as a cloneable `[u8; 32]`
-
-Reported by the tls-crypto-sym hunter.
-
-`Poly1305::new(&[u8; 32])` is public and `Poly1305` is `Clone`. The
-"single-use" invariant (`poly1305.rs:15`) lives only in prose. Shape proposed: a
-`OneTimeKey` that `Poly1305::new` consumes by value, minted only by
-`ChaCha20Poly1305::poly_key`, which makes "MAC two messages with one key" much
-harder to write. The public `Poly1305` is otherwise unused outside
-`chacha20poly1305.rs`, the tests and the wycheproof harness.
 
 ## TYP-040 - The PBES2 cipher choice and IV as a tuple
 
@@ -872,17 +831,14 @@ and `RejectedUnix` for that reason (`listener.rs:18-27`). The web layer has a re
 `map_or(Peer::Unix, Peer::Tcp)` (`web/blocking.rs:290`). Shape proposed: use
 `Peer` from the listener up, and fold the two `Rejected` variants into one.
 
-## TYP-058 - Three adjacent bools on `answer()`
+## TYP-058 - The in-memory exchange still passes a handoff flag to `drive`
 
-Reported by the server hunter.
-
-`answer(w, c, cfg, reply, head, old, upgrade, bufs, info, workers)` carries
-`#[allow(clippy::too_many_arguments)]` and three adjacent bools
-(`web/drive.rs:537`). The 408 and head-error call sites pass `false, false,
-false` (`:722,742`). `head` and `old` are facts about the request that the engine
-already holds (`c.request()`), and `upgrade` is a capability of the wire, which
-already exists as `Wire::takes`. Shape proposed: drop `head` and `old`, and
-derive `upgrade` from `takes`.
+`App::exchange` returns bytes and cannot deliver a switched stream. It
+passes `false` for `return_upgrade` to `drive` in `web/drive.rs`, which
+rejects handoffs separately before calling `answer`. Have `Memory::takes`
+refuse every handoff and drop the flag and separate check. Remove the
+argument at all call sites, including the blocking listener in
+`web/blocking.rs` and the Tokio socket in `web/runtime.rs`.
 
 ## TYP-059 - Server outcomes a caller cannot branch on
 
@@ -929,40 +885,6 @@ and nothing in the crate ever passes `Some`: a dead axis. Shape proposed: one
 ---
 
 ## WebSocket
-
-## TYP-061 - The WebSocket connection lifecycle as five loose bools
-
-Reported by the ws hunter.
-
-`Reader.received_close`, `Reader.eof`, `Writer.sent_close`, `Writer.failed` and
-`Writer.timed_out` together encode one lifecycle. `Connection::state()`
-(`conn.rs:1061`) works out `Open/Closing/Closed` from three of them. Then
-`can_send` (`1103`), `check_can_send` (`806`), `feed_all` (`1208`), `poll_inner`
-(`1441`), `on_time` (`1924`), `check_progress` (`1987`), `next_deadline`
-(`2025`) and `should_close_transport` (`2103`) each test their own subset again.
-Nothing stops `failed && !sent_close && received_close` from meaning different
-things at different sites; a misreported send refusal already came from it,
-since fixed by typing the refusals.
-
-Shape proposed: one `Phase` enum owned by the connection, for example `Open |
-Closing { since } | Closed { by: ClosedBy, transport: TransportEnd }` with
-`ClosedBy = PeerClose | Failed(WsError) | Wiped`. `state()`, `can_send` and
-`should_close_transport` become matches on it. The hunter calls this the
-`ed029df` move applied to ws, and CON-060's closing machine extends it.
-
-## TYP-063 - Role and mask source as two fields that must agree
-
-Reported by the ws hunter.
-
-`Writer.role` and `Writer.masks: Option<MaskGen>` are separate. `frame_size`
-(`conn.rs:477`) decides "do we mask" from `masks.is_some()`, `raw_frame`
-(`681`) from `(masks, role)`, `send_prepared` (`635`) from `role`, and
-`check_can_send` (`807`) from both. A server with `masks = Some(..)` would mask
-its output, a protocol error the peer must reject. `release_buffers` (`2138`)
-does `masks.take()` and then puts it back, and during that window a client reads
-as maskless. Shape proposed: `enum Endpoint { Server, Client(Masks) }` with
-`Masks = Ready(MaskGen) | Unavailable`, so masking is a property of the
-endpoint.
 
 ## TYP-065 - `HandshakeError` is four error types in one
 
@@ -1062,35 +984,6 @@ Range)>)`.
 ---
 
 ## Proxy
-
-## TYP-073 - The proxy `Error` is mostly prose; its two real axes are implicit
-
-Reported by the proxy hunter.
-
-`error.rs`: `Invalid(&'static str)`, `Unsupported(&str)`, `Protocol(&str)`,
-`Pac(&str)`, and the `Fetch(&str)` / `Evaluate(&str)` / `Native(&str)` cases of
-`PacFailureCause`. More than 60 construction sites pass a free-form string, so
-nothing can branch on "response head too long" versus "login took too many
-requests" versus "SOCKS address type". Specifically:
-- `Error::Pac("the script takes too long")` is used for both worker quarantine
-  and a spent budget, so a caller cannot tell a script that loops forever from a
-  slow network.
-- `Error::Unsupported("no Windows identity for this login")` from SSPI hides
-  the SSPI status code.
-- `Error::WinHttpSettings(u32)` is typed, but WinHTTP PAC failures go through
-  `Error::Pac(&str)` (`winhttp.rs:244`) and lose the code.
-
-Two axes that matter are absent: whose fault it was (origin, proxy, local
-configuration, PAC script), spread today over the variant names (`OriginDial`,
-`ProxyDial`, `ProxyTls`, `OriginTls`, and `Io` meaning "the proxy broke"); and
-whether the proxy said anything, tracked by `AttemptProgress` in three
-`AtomicBool`s and then lost by the error. BUG-031 shows five functions rebuilding
-them from variant lists.
-
-Shape proposed: `Error { stage: Stage, peer: Peer, answered: bool, kind: Kind
-}`, or nested enums such as `Kind::Protocol(ProtocolViolation)` with a closed
-`ProtocolViolation` enum. `Display` becomes a function of the type. The dead
-`Error::Dial` goes.
 
 ## TYP-074 - The proxy target scheme as a `String`
 
@@ -1239,22 +1132,6 @@ to chmod.
 Shape proposed: an `OpenOptions` builder, as in std, that cannot express an
 invalid combination and that the client's three sites use. A `Mode` type
 (permission bits only, masked to `0o7777`) and a `FileType` derived on read.
-
-## TYP-084 - Tuples and loose maps in SFTP `Attrs`
-
-Reported by the sftp hunter.
-
-`uid_gid: Option<(u32, u32)>` and `times: Option<(u32, u32)>` (accessed,
-modified) can both be swapped silently on construction. `mtime()` widens to
-`u64` while the wire value is `u32`, and `DownloadCheckpoint.mtime: Option<u64>`
-stores the widened value. `extended: Vec<(Vec<u8>, Vec<u8>)>` and the session's
-`extensions: Vec<(Vec<u8>, Vec<u8>)>` (public through `Sftp::extensions()`) are
-loosely keyed maps. `Session::supports(name, version)` takes two bare byte
-slices that can be swapped.
-
-Shape proposed: named structs `Owner { uid, gid }` and `Times { accessed,
-modified }` with a `SystemTime` accessor, and a small `Extensions` type with
-`get(name)` and `supports(Extension)`.
 
 ## TYP-085 - SFTP booleans that are really variants
 

@@ -1083,8 +1083,7 @@ Move:
   a secret-hygiene buffer discipline that wants a `WipedVec` newtype whose
   `Drop` and grow paths enforce it. Today every call site has to remember, and
   the `budget:` comments are the evidence.
-- `conn/lifecycle.rs`: the `Phase` from TYP-061 and the closing machine from
-  CON-060.
+- `conn/lifecycle.rs`: the connection phase and closing machine.
 - `conn/timers.rs`: today's `keepalive::Clock`, which is state cut off from the
   behaviour that acts on it. `Clock` lives in `keepalive.rs`, while `on_time`,
   `next_deadline` and `progress_overdue` live in `conn.rs` and reach into it
@@ -1092,21 +1091,12 @@ Move:
 
 ## STR-059 - One WebSocket driver core, two thin pumps
 
-Reported by the ws hunter, as the largest maintainability win in the crate.
-
-`blocking.rs` (1,050 lines) and `tokio.rs` (1,650) each re-implement the end
-game: Ending, the late search, delivering close after the echo, reporting the
-first write failure, "unreported" errors (CON-060). Every lifecycle fix has to be
-made twice and tested twice (`blocking_driver.rs` versus `async_driver.rs`,
-`closing.rs`). Move: these rules go into a sans-IO `DriverCore`, or into the
-engine's lifecycle, with an action/outcome interface. The tokio waker and budget
-machinery (`drive`, `Turn`, `Wakers`) and the blocking `TcpOpening` are then the
-only driver-specific code.
-
-The tokio driver also has no injectable clock (`Instant::now()`,
-`tokio.rs:385`), while blocking has `from_upgraded_with_clock` and dial threads a
-`Clock` through. Tokio timers are testable only with tokio's paused time. A
-shared core would take `now` like the rest.
+Build the crate-private driver core in `ending.rs` and move the duplicated
+receive, drain, close and finish logic out of `blocking.rs` and `tokio.rs`.
+Keep I/O, budget and wakeups in the pumps. Tokio needs an injectable clock
+shared by its timer and due checks. Move lifecycle coverage into one set
+of core tests and retain pump-specific coverage in the driver tests.
+Follow `notes/ws-driver-core.md`, links L3-L5 with CON-060.
 
 ## STR-060 - A sans-IO client opening, symmetric with the server's `Acceptor`
 
@@ -1133,22 +1123,6 @@ validation, client request writing and response verification, and the resumable
 Move: split by side, into `server/{request.rs, policy.rs, acceptor.rs}` and
 `client/{request.rs, verify.rs, opening.rs}`, with `accept_key` in `keys.rs`,
 which already claims the nonce.
-
-## STR-063 - WebSocket dependency edges
-
-Reported by the ws hunter.
-
-- ws re-exports all of `straumr_http` (`lib.rs:126`) under `dial`, making the
-  whole http surface part of ws's public API, so a breaking change in http is a
-  breaking change in ws. Re-export only `TlsPolicy`, `Connector` and `Direct`.
-- ws pulls `sha1` and `base64-022` from outside, while straumr-tls has its own
-  SHA-1 for legacy signatures. `tests/shared_primitives.rs` ("compatibility
-  vectors carried forward from the original handshake helpers") tests a
-  third-party crate. Either own the 28-byte accept computation via a tiny
-  shared `straumr-primitives` crate, or drop the test.
-- `Limits::send_frame()` defaults to `max_frame` (`limits.rs:224`), tying
-  "what this end sends" to "what this end accepts", which are two different
-  peers' axes. Make the default independent.
 
 ## STR-064 - WebSocket tests are grouped by when they were written
 
@@ -1206,8 +1180,8 @@ boundary, and keep it in their own module.
 Reported by the proxy hunter.
 
 `open` does route iteration, budget sharing, forward eligibility (CON-069), login
-admission, down-marking, error precedence (BUG-031) and diagnostics. Moving
-CON-069 to `forward.rs` and BUG-031's classification onto `Error` leaves `open` as
+admission, down-marking, error precedence and diagnostics. Moving
+CON-069 to `forward.rs` and the fallback classification onto `Error` leaves `open` as
 a short loop over `attempt(route) -> Outcome`. The down-proxy memory
 (`Shared.down`, `mark_down`, `order`) is a separate concern and could be a
 `DownList` type beside `Logins`.
@@ -1231,8 +1205,8 @@ Reported by the proxy hunter.
 Reported by the proxy hunter.
 
 Unit tests live in whichever file owns the code, and nothing exercises the
-shared decisions across their sites. BUG-031 has no test comparing the routing
-and PAC classifications, BUG-028 has none feeding the same 403/407/502 sequence
+shared decisions across their sites. Nothing compares the route-fallback and
+PAC-fetch reachability classifications, BUG-028 has none feeding the same 403/407/502 sequence
 to the tunnel and forward paths, and BUG-029 has no table test putting the env
 and system tables side by side. Once each decision has one owner, each owner gets
 one table-driven test, and the cross-path tests go away rather than becoming

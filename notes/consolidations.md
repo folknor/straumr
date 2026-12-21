@@ -109,50 +109,6 @@ Owners proposed:
 - session hunter: `ResumptionSessionKind::max_age()` next to `limits.rs`,
   consulted by the wrapper and the engines.
 
-## CON-005 - Alert body parsing and what an inbound alert means
-
-Reported by the tls-handshake hunter.
-
-Sites: `tls/conn/common.rs:1024 parse_alert` (1.3) and
-`tls/conn/record12.rs:369 parse_alert` (1.2). The inbound policy lives in
-`client.rs:2018-2044`, `server.rs:1606-1632` and `record12.rs:drain`
-(521-549).
-
-They already disagree:
-- The 1.3 parser accepts any level byte (`0`, `7`, ...) as a warning. The 1.2
-  parser rejects levels other than 1 or 2 with `decode_error`.
-- On benign alerts, 1.2 lets `user_canceled` and `no_renegotiation` continue
-  only at warning level, and 1.3 lets `user_canceled` continue at any level.
-  That matches RFC 8446 §6, where the level is ignored, but it is a separately
-  written rule.
-- Outbound alerts are built as raw `[2, desc]` or `[1, desc]` byte pairs in
-  `common.rs:567,575` and `record12.rs:197,214,466`.
-
-Owner proposed: an `AlertLevel` enum and one `Alert::decode` in codec, plus one
-`InboundAlertPolicy { version }` that answers continue, graceful close or fatal.
-Both drivers call it.
-
-## CON-006 - Certificate message parsing: three parsers, two answers for an empty certificate
-
-Reported by the tls-handshake hunter.
-
-Sites:
-- `tls/conn/client.rs:3757 parse_certificate_list`, returning `(der, exts)`.
-- `tls/conn/server.rs:3408 parse_certificate_list`, which refuses any
-  extension with `UnsupportedExtension`.
-- `tls/conn/client12.rs:2376 parse_certificate_list_12`.
-
-The entry cap is reached three ways: `client.rs` re-exports
-`pki::MAX_CERTIFICATE_ENTRIES`, `server.rs` reaches it through
-`super::client::`, and `client12.rs` reads `pki::` directly.
-
-They disagree: a zero-length certificate is `Error::Decode` (`decode_error`) in
-1.3 and `Error::BadCertificate` (`bad_certificate`) in 1.2.
-
-Owner proposed: one codec-level `CertificateList::decode(version,
-role_policy)` returning typed entries, with the per-entry extension policy as a
-parameter.
-
 ## CON-007 - Which key-exchange groups are supported, and what an empty restriction means
 
 Reported by both the tls-handshake and tls-session hunters.
@@ -265,40 +221,6 @@ then staple) and re-parses `chain.first()` from DER on every resumption.
 
 Owner proposed: a `pki::verify_server(config, chain, name, staple, time)`
 called by both the engines and resumption.
-
-## CON-014 - "May this certificate issue certificates?"
-
-Reported by the tls-pki hunter.
-
-Sites:
-1. `store::anchor_ca` and `anchor_may_issue` (bottom of `tls/pki/store.rs`),
-   used for anchors.
-2. `system/mod.rs::Extra::parse`, the `cfg(any(windows, test))` branch, which
-   calls (1).
-3. `system/mod.rs::Extra::parse`, the `cfg(all(target_os = "macos",
-   not(test)))` branch, which re-implements (1) inline. It agrees with (1)
-   today, but it is compiled only on macOS non-test builds, so no test anywhere
-   exercises it: the test build takes branch (2). The hunter calls this the
-   textbook drift case.
-4. `Search::candidate` for non-leaf candidates (`search.rs:121-129`): `ca &&
-   keyCertSign-if-present`. v1/v2 certificates are treated as non-CA here but
-   as may-issue at (1).
-5. `enforce_constraints` (`verify.rs:551-567`) re-checks the same CA and
-   keyCertSign rule on the closed path. This is a deliberate re-check of (4).
-6. `check_leaf_profile` (`verify.rs:1321`): a leaf that is not a CA but has
-   keyCertSign is refused.
-7. `x509/ocsp.rs:662-689`: a delegated responder must have no keyCertSign and
-   must not be `CA:TRUE`.
-
-The anchor-or-pin rule also exists three times: `RootCertStore`, Windows
-`verdict`'s `e.issues || report.length == 1`, and macOS's `!extra.issues &&
-!leaf_anchor`.
-
-Owner proposed: one `CaStatus` / `IssuingAuthority` predicate on the parsed
-certificate (see `types.md`), with a role parameter (anchor, in-path CA, leaf,
-OCSP responder). Delete branch (3) and call the shared function on every
-platform. `Extra.issues` is computed by the shared predicate, and the pin
-semantics are stated once.
 
 ## CON-017 - "Was the OCSP response signed by the issuer or by a delegated responder?"
 
@@ -541,15 +463,6 @@ Owner proposed: `ct`. Make `declassify` the only exit in non-test code: drop
 `From<Choice> for bool` or gate it to `cfg(test)`, and make `unwrap_u8`
 `pub(crate)` for the limb-mask helpers only. A `brokkr.toml` text rule, like the
 one already guarding `asm!` (`barrier.rs:11`), would hold the line.
-
-## CON-030 - The GCM counter after n blocks is computed four ways
-
-Reported by the tls-crypto-sym hunter.
-
-`gcm.rs:51 inc32`; `gcm.rs:378-379`, which recomputes `ctr0 + fused/16` mod
-2^32 inline; the x86 kernels via `Lanes::add32`; and the aarch64 kernel in
-`clmul.rs`. Owner proposed: a `GcmCounter(u128)` with `advance(n)`, so the tail
-formula cannot be got wrong separately.
 
 ## CON-032 - What a stitched AEAD does on a failed open, twice, and not unwind-safe
 
@@ -954,18 +867,6 @@ Owner proposed: one `probe(read_now: impl FnMut(&mut [u8]) ->
 io::Result<Option<usize>>)` that takes the transport's try-read.
 `Endpoint::try_read` and `tls::Stream::try_read` already have that shape.
 
-## CON-205 - `sync_route` offloads bypass the app's offload budget
-
-Reported by the STR-054+CON-057 implementer.
-
-`App::sync_route` (`web/sync.rs`) launches an offloaded call with its route
-permit only, while `blocking_route`, `sync_layer` and piped body producers
-take a permit from the app's `max_workers`. So "at most `max_workers`
-offloads at once" does not hold for an app with limited routes. One rule:
-every new offload takes an app permit, a limited route also takes its route
-slot, both fail fast (a waiting acquire would let a layer holding the last
-permit deadlock on a producer that needs another).
-
 ## CON-058 - The "invalid response → 500" fallback, three times
 
 Reported by the server hunter.
@@ -993,43 +894,15 @@ in the declared body" and exposes it.
 
 ## WebSocket
 
-## CON-060 - When a WebSocket connection ends, and who closes the transport (four owners)
+## CON-060 - Share WebSocket transport completion and outcome ordering
 
-Reported by the ws hunter.
-
-Sites:
-- Engine: the closed branch of `Connection::on_time` (`conn.rs:1924-1940`), its
-  `sent_close` branch (`1947-1956`), and `next_deadline` (`2025-2053`), which
-  recomputes the same rules independently. `should_close_transport` (`2103`)
-  answers "the server closes first".
-- Blocking driver: `Ending` plus `watch()` (`blocking.rs:514`), `late`,
-  `exhausted`, `searched`, `timed_out()`, with deadline starts in `flush()`
-  (`966`) and on read errors (`718`). It uses seven bools (`write_failed`,
-  `unreported`, `held`, `unflushed`, `overdue`, `unticked`, `dead`).
-- Tokio driver: its own `Phase { Open, Closing, Ending, Ended }`
-  (`tokio.rs:322`), with deadline starts in `end`, `over`, `closing` and
-  `poll_write`, a role check in `poll_end` (`774`, "server shuts down") and
-  linger logic (`879`).
-- Both drivers call `take_close_timeout()`, which turns the engine's close
-  timer off. So the engine's close-timeout code in `on_time` and
-  `next_deadline` is live only for sans-IO users: two implementations of
-  "close timeout", each exercised in a different mode.
-
-Disagreement today: the tokio server shuts the stream down in `poll_end` once
-output drains, which `should_close_transport` agrees with for servers. For
-clients, tokio ends the outcome before EOF and lingers later, while
-`should_close_transport` requires `eof || failed`. The tokio core never calls
-`should_close_transport`, so these can drift with nothing to catch it. The
-comments in both drivers spell out the same rules word for word ("A failure was
-told already...", "Past the deadline the search has its own bound...").
-
-Owner proposed: a sans-IO `Ending`/`Closer` state machine inside the core (an
-extension of the lifecycle `Phase` in `types.md`). It owns the deadline, the
-post-deadline search allowance, the "who shuts down" rule and the "what to
-report last" rule. It takes `now` and read/write outcomes and emits `Action {
-Write, Read(max), Shutdown, Deliver(outcome), Done }`. Both drivers become I/O
-pumps for it, and the engine's own close timer merges into the same machine
-instead of being switched off. See the driver-core entry in `structural.md`.
+`blocking::WebSocket::receive` and `tokio::Core::poll_receive` / `poll_end`
+still separately account for late search reads, track dirty and abandoned
+output, hold the peer's Close through its echo, and order write errors,
+protocol errors and overdue messages. Move those decisions into the shared
+driver core in `notes/ws-driver-core.md`, links L3-L5 with STR-059. The core
+must supply the actual drain state to `Connection::transport_end` and choose
+forced teardown when shutdown could flush abandoned bytes.
 
 ## CON-061 - The encoded size and fragmentation of a frame or message
 
@@ -1105,18 +978,6 @@ Owner proposed: one parser. Either `straumr_http::Url` learns `ws`/`wss` and
 `WsUrl` becomes a thin view (scheme, authority, origin-form target with the raw
 bytes kept), or `WsUrl` produces the connector `Target` directly without a
 second parse.
-
-## CON-067 - WebSocket message-progress timers, twice
-
-Reported by the ws hunter.
-
-`progress_overdue` (`conn.rs:2570`) mutates the clocks and decides "due".
-`next_deadline` (`2055-2072`) re-derives the same "since" logic without
-mutating (`started == UNSET || !same → now`). They agree only because the two
-closures are kept in step.
-
-Owner proposed: one `ProgressTimer { started: Option<Millis>, seq }` with
-`observe(active, seq, now)` and `due(limit) -> Option<Millis>`, used by both.
 
 ## CON-068 - The WebSocket opening I/O loop, three to five times
 
