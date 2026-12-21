@@ -48,7 +48,7 @@ impl Peer {
         Config {
             protocol: self.protocol,
             total_timeout: Duration::from_secs(5),
-            redirects: Redirect::Follow(3),
+            redirects: Redirect::Follow(std::num::NonZeroUsize::new(3).unwrap()),
             ..Config::default()
         }
     }
@@ -164,7 +164,7 @@ fn interop_pool_race_keepalive() {
     }
     let p = Peer::new(Protocol::Http2);
     let c = BlockingClient::new(Config {
-        ping_interval: Some(Duration::from_millis(30)),
+        ping_interval: straumr_http::NonZeroDuration::new(Duration::from_millis(30)),
         ..p.config()
     });
     let barrier = std::sync::Barrier::new(8);

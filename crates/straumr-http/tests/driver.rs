@@ -230,7 +230,7 @@ fn driver_override_redirect() {
         .unwrap();
     });
     let mut cfg = Config {
-        redirects: Redirect::Follow(1),
+        redirects: Redirect::Follow(std::num::NonZeroUsize::new(1).unwrap()),
         user_agent: Some({
             let mut agent = http::HeaderValue::from_static("secret");
             agent.set_sensitive(true);
@@ -393,7 +393,7 @@ fn driver_h2_ping_timeout() {
     let c = BlockingClient::new(Config {
         protocol: Protocol::Http2,
         ping_timeout: T,
-        ping_interval: Some(T),
+        ping_interval: straumr_http::NonZeroDuration::new(T),
         ..setup()
     });
     assert!(matches!(
@@ -446,7 +446,10 @@ fn driver_pool_expiry_and_unread_drop() {
                 .unwrap();
         });
         let c = BlockingClient::new(Config {
-            pool_idle: T,
+            idle_pool: Some(straumr_http::IdlePool {
+                timeout: straumr_http::NonZeroDuration::new(T).unwrap(),
+                ..Config::default().idle_pool.unwrap()
+            }),
             ..setup()
         });
         let r = c.send(Request::get(&url).unwrap()).unwrap();
@@ -490,7 +493,10 @@ fn driver_resume_rejects_unverified_responses() {
 
 #[test]
 fn driver_manual_redirect_and_cross_origin_secrets() {
-    for policy in [Redirect::Manual, Redirect::Follow(5)] {
+    for policy in [
+        Redirect::Manual,
+        Redirect::Follow(std::num::NonZeroUsize::new(5).unwrap()),
+    ] {
         let (url, t) = server(|mut s| {
             head(&mut s);
             let mut buf = [0; 6];
@@ -548,7 +554,7 @@ fn driver_trust_boundary_and_deadline_after_headers() {
     thread::sleep(T * 3);
     assert_eq!(response.bytes(), Err(Error::TotalTimeout));
     let secure = BlockingClient::new(Config {
-        https_only: true,
+        scheme_policy: straumr_http::SchemePolicy::HttpsOnly,
         ..setup()
     });
     assert!(matches!(
@@ -588,9 +594,21 @@ fn driver_auth_and_form() {
 #[test]
 fn driver_duplicate_locations_are_refused_only_for_followed_statuses() {
     for (status, policy, refused) in [
-        (300, Redirect::Follow(1), false),
-        (304, Redirect::SameOrigin(1), false),
-        (302, Redirect::Follow(1), true),
+        (
+            300,
+            Redirect::Follow(std::num::NonZeroUsize::new(1).unwrap()),
+            false,
+        ),
+        (
+            304,
+            Redirect::SameOrigin(std::num::NonZeroUsize::new(1).unwrap()),
+            false,
+        ),
+        (
+            302,
+            Redirect::Follow(std::num::NonZeroUsize::new(1).unwrap()),
+            true,
+        ),
         (302, Redirect::Manual, false),
     ] {
         let (url, peer) = server(move |mut stream| {
@@ -623,8 +641,8 @@ fn driver_redirect_errors_are_not_first_hop_refusals() {
         s.write_all(b"HTTP/1.1 303 See Other\r\nLocation: http://other.invalid/\r\nContent-Length: 0\r\n\r\n").unwrap();
     });
     let c = BlockingClient::new(Config {
-        redirects: Redirect::Follow(1),
-        https_or_loopback: true,
+        redirects: Redirect::Follow(std::num::NonZeroUsize::new(1).unwrap()),
+        scheme_policy: straumr_http::SchemePolicy::HttpsOrLoopback,
         ..setup()
     });
     assert_eq!(
@@ -665,7 +683,7 @@ fn driver_redirect_proxy_setup_failure_reports_prior_dispatch() {
         });
         let client = BlockingClient::new(Config {
             connector: Arc::new(Route(failure.clone())),
-            redirects: Redirect::Follow(1),
+            redirects: Redirect::Follow(std::num::NonZeroUsize::new(1).unwrap()),
             ..setup()
         });
         let error = client
@@ -688,7 +706,7 @@ fn driver_loopback_is_direct_and_cannot_be_overridden_off_host() {
     let never = Arc::new(Never(AtomicUsize::new(0)));
     let c = BlockingClient::new(Config {
         connector: std::sync::Arc::<Never>::clone(&never),
-        https_or_loopback: true,
+        scheme_policy: straumr_http::SchemePolicy::HttpsOrLoopback,
         addresses: [("localhost".into(), "192.0.2.1:80".parse().unwrap())].into(),
         ..setup()
     });
@@ -915,7 +933,9 @@ fn zero_length_and_mutated_resume_are_checked_before_dial() {
             0 => request.url.set_path("/b"),
             1 => request.method = Method::HEAD,
             2 => request.headers.clear(),
-            3 => request.redirects = Some(Redirect::Follow(2)),
+            3 => {
+                request.redirects = Some(Redirect::Follow(std::num::NonZeroUsize::new(2).unwrap()));
+            }
             _ => request = request.header("accept-encoding", "gzip").unwrap(),
         }
         assert_eq!(c.send(request).err(), Some(Error::Resume));

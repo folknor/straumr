@@ -10,6 +10,7 @@ use futures_lite::{AsyncRead, AsyncReadExt, future::or};
 use std::{
     collections::HashMap,
     net::SocketAddr,
+    num::NonZeroUsize,
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -19,9 +20,44 @@ use std::{
 pub enum Redirect {
     #[default]
     Manual,
-    SameOrigin(usize),
-    Follow(usize),
+    SameOrigin(NonZeroUsize),
+    Follow(NonZeroUsize),
 }
+/// Allowed URL schemes for requests and redirect destinations.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SchemePolicy {
+    #[default]
+    Any,
+    HttpsOnly,
+    /// Require HTTPS except for direct loopback HTTP.
+    HttpsOrLoopback,
+}
+
+/// A strictly positive duration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NonZeroDuration(Duration);
+
+impl NonZeroDuration {
+    pub const fn new(duration: Duration) -> Option<Self> {
+        if duration.is_zero() {
+            None
+        } else {
+            Some(Self(duration))
+        }
+    }
+
+    pub const fn get(self) -> Duration {
+        self.0
+    }
+}
+
+/// Retention policy for idle pooled connections.
+#[derive(Debug, Clone, Copy)]
+pub struct IdlePool {
+    pub timeout: NonZeroDuration,
+    pub max_per_host: NonZeroUsize,
+}
+
 /// Pool, connector and timeout policy shared by clones. The total deadline
 /// spans queueing, DNS, redirects, headers and the last read of the body.
 #[derive(Clone)]
@@ -35,20 +71,17 @@ pub struct Config {
     pub total_timeout: Duration,
     pub continue_timeout: Duration,
     pub tcp_keepalive: Option<Duration>,
-    pub ping_interval: Option<Duration>,
+    pub ping_interval: Option<NonZeroDuration>,
     pub ping_timeout: Duration,
-    pub pool_idle: Duration,
-    /// Maximum retained idle connections per origin. Zero disables reuse.
-    pub max_idle_per_host: usize,
+    /// Idle connection retention. Set to `None` to disable reuse.
+    pub idle_pool: Option<IdlePool>,
     pub max_connections_per_host: usize,
     pub addresses: HashMap<String, SocketAddr>,
     pub connector: Arc<dyn Connector>,
     /// Override address lookup for direct connections. Address pins take precedence.
     pub resolver: Option<Arc<dyn Resolver>>,
     pub redirects: Redirect,
-    pub https_only: bool,
-    /// Require HTTPS except for direct, pinned loopback HTTP.
-    pub https_or_loopback: bool,
+    pub scheme_policy: SchemePolicy,
     /// Limit representation bytes before content decoding.
     pub wire_limit: u64,
     pub decode: bool,
@@ -68,12 +101,10 @@ impl std::fmt::Debug for Config {
             .field("tcp_keepalive", &self.tcp_keepalive)
             .field("ping_interval", &self.ping_interval)
             .field("ping_timeout", &self.ping_timeout)
-            .field("pool_idle", &self.pool_idle)
-            .field("max_idle_per_host", &self.max_idle_per_host)
+            .field("idle_pool", &self.idle_pool)
             .field("max_connections_per_host", &self.max_connections_per_host)
             .field("redirects", &self.redirects)
-            .field("https_only", &self.https_only)
-            .field("https_or_loopback", &self.https_or_loopback)
+            .field("scheme_policy", &self.scheme_policy)
             .field("wire_limit", &self.wire_limit)
             .field("decode", &self.decode)
             .field("body_limit", &self.body_limit)
@@ -98,11 +129,6 @@ impl Config {
             || (self.protocol == Protocol::Http2
                 && self.ping_interval.is_some()
                 && self.ping_timeout.is_zero())
-            || (self.https_only && self.https_or_loopback)
-            || matches!(
-                self.redirects,
-                Redirect::Follow(0) | Redirect::SameOrigin(0)
-            )
         {
             return Err(Error::Invalid);
         }
@@ -123,17 +149,18 @@ impl Default for Config {
             total_timeout: secs(600),
             continue_timeout: secs(1),
             tcp_keepalive: Some(crate::socket::DEFAULT_TCP_KEEPALIVE),
-            ping_interval: Some(secs(30)),
+            ping_interval: NonZeroDuration::new(secs(30)),
             ping_timeout: secs(10),
-            pool_idle: secs(60),
-            max_idle_per_host: 8,
+            idle_pool: Some(IdlePool {
+                timeout: NonZeroDuration::new(secs(60)).unwrap(),
+                max_per_host: NonZeroUsize::new(8).unwrap(),
+            }),
             max_connections_per_host: 64,
             addresses: HashMap::new(),
             connector: Arc::new(Direct::default()),
             resolver: None,
             redirects: Redirect::Manual,
-            https_only: false,
-            https_or_loopback: false,
+            scheme_policy: SchemePolicy::Any,
             wire_limit: DEFAULT_REPRESENTATION_LIMIT,
             decode: true,
             body_limit: DEFAULT_REPRESENTATION_LIMIT,
@@ -204,12 +231,8 @@ impl Client {
     pub fn try_tokio(cfg: Config) -> Result<Self> {
         Self::new(cfg, Driver::Tokio)
     }
-    fn new(mut cfg: Config, driver: Driver) -> Result<Self> {
+    fn new(cfg: Config, driver: Driver) -> Result<Self> {
         cfg.validate()?;
-        // Fold the legacy zero-duration setting into the idle-count policy.
-        if cfg.pool_idle.is_zero() {
-            cfg.max_idle_per_host = 0;
-        }
         Ok(Self {
             admission: Arc::new(async_lock::Semaphore::new(cfg.limits.connections)),
             cfg: Arc::new(cfg),
@@ -278,6 +301,7 @@ impl Client {
             // Reusing pooled entries and removing idle entries both require this
             // lock. A newly dialed entry takes its first permit before insertion.
             // The session can release permits while we hold the lock.
+            let max_idle = cfg.idle_pool.map_or(0, |pool| pool.max_per_host.get());
             let mut idle = 0;
             p.connections.retain(|(_, c)| {
                 if c.closed() {
@@ -285,12 +309,12 @@ impl Client {
                 }
                 if c.idle() {
                     idle += 1;
-                    idle <= cfg.max_idle_per_host
+                    idle <= max_idle
                 } else {
                     true
                 }
             });
-            if cfg.max_idle_per_host > 0
+            if cfg.idle_pool.is_some()
                 && let Some(r) = p
                     .connections
                     .iter()
@@ -436,7 +460,7 @@ impl Client {
             if !matches!(req.url.scheme(), "http" | "https")
                 || !req.url.username().is_empty()
                 || req.url.password().is_some()
-                || cfg.https_only && req.url.scheme() != "https"
+                || cfg.scheme_policy == SchemePolicy::HttpsOnly && req.url.scheme() != "https"
                 || req.method == Method::CONNECT
             {
                 return Err(Error::Invalid);
@@ -448,7 +472,9 @@ impl Client {
             }) {
                 return Err(Error::Invalid);
             }
-            let local = if cfg.https_or_loopback && req.url.scheme() == "http" {
+            let local = if cfg.scheme_policy == SchemePolicy::HttpsOrLoopback
+                && req.url.scheme() == "http"
+            {
                 let ip = match req.url.host() {
                     Some(url::Host::Domain("localhost")) => std::net::Ipv4Addr::LOCALHOST.into(),
                     Some(url::Host::Ipv4(ip)) if ip.is_loopback() => ip.into(),
@@ -543,7 +569,7 @@ impl Client {
                     !cross || !matches!(redirects, Redirect::SameOrigin(_)) && (empty || rewrite);
                 if allowed && (rewrite || retry.is_some()) {
                     let cap = match redirects {
-                        Redirect::Follow(n) | Redirect::SameOrigin(n) => n,
+                        Redirect::Follow(n) | Redirect::SameOrigin(n) => n.get(),
                         Redirect::Manual => 0,
                     };
                     if hops >= cap || url.scheme() == "https" && new.scheme() != "https" {

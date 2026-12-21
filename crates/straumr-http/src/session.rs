@@ -527,7 +527,7 @@ impl Session {
             }
             if self.active.is_empty() {
                 self.empty_since = Some(now);
-                if self.cfg.max_idle_per_host == 0 {
+                if self.cfg.idle_pool.is_none() {
                     self.cap.retired.store(true, SeqCst);
                 }
             }
@@ -725,9 +725,9 @@ impl Session {
     fn tick(&mut self, now: Instant) -> Result<Option<Instant>> {
         let mut next = after(now, self.cfg.total_timeout.max(Duration::from_secs(1)));
         if let Wire::Two(c) = &mut self.wire
-            && let Some(interval) = self.cfg.ping_interval.filter(|d| !d.is_zero())
+            && let Some(interval) = self.cfg.ping_interval
         {
-            if self.ping_end.is_none() && now >= after(self.quiet, interval) {
+            if self.ping_end.is_none() && now >= after(self.quiet, interval.get()) {
                 self.sequence = self.sequence.wrapping_add(1);
                 if c.ping(self.sequence.to_be_bytes()) {
                     self.probe_bytes = c.output().len();
@@ -738,7 +738,10 @@ impl Session {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::HttpPingTimeout);
                 return Err(Error::PingTimeout);
             }
-            next = next.min(self.ping_end.unwrap_or_else(|| after(self.quiet, interval)));
+            next = next.min(
+                self.ping_end
+                    .unwrap_or_else(|| after(self.quiet, interval.get())),
+            );
         }
         let mut failed = Vec::new();
         for (&key, x) in &mut self.active {
@@ -773,8 +776,8 @@ impl Session {
             {
                 return Ok(None);
             }
-            if let Some(start) = self.empty_since {
-                let expiry = after(start, self.cfg.pool_idle);
+            if let (Some(start), Some(pool)) = (self.empty_since, self.cfg.idle_pool) {
+                let expiry = after(start, pool.timeout.get());
                 if now >= expiry {
                     return Ok(None);
                 }

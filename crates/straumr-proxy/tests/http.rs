@@ -341,7 +341,9 @@ fn forward_absolute_form_and_redirect_isolation() {
         .unwrap()
         .bearer("secret")
         .unwrap();
-    req.redirects = Some(straumr_http::Redirect::Follow(1));
+    req.redirects = Some(straumr_http::Redirect::Follow(
+        std::num::NonZeroUsize::new(1).unwrap(),
+    ));
     assert_eq!(c.send(req).unwrap().text().unwrap(), "origin");
     assert!(contains(
         &log,

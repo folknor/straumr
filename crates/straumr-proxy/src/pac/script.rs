@@ -710,10 +710,10 @@ fn fetch(location: &str, budget: &Budget) -> std::result::Result<Option<Vec<u8>>
         clock: budget.clock(),
         connect_timeout: timeout,
         total_timeout: budget.remaining(),
-        redirects: Redirect::Follow(limits::REDIRECTS),
+        redirects: Redirect::Follow(std::num::NonZeroUsize::new(limits::REDIRECTS).unwrap()),
         decode: false,
         body_limit: limits::SCRIPT_BYTES as u64,
-        max_idle_per_host: 0,
+        idle_pool: None,
         ..Config::default()
     });
     let request = Request::get(location).map_err(|_| "script location")?;

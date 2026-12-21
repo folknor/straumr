@@ -74,7 +74,7 @@ framing and decoder errors. Drop it to abandon the exchange. An unfinished
 HTTP/1.1 response retires its connection. HTTP/2 cancels the stream.
 Holding an unread response also holds a reservation. The pool opens another
 connection on saturation until the per-origin or client-wide cap. Set
-`max_idle_per_host` to zero to disable reuse. The body limit counts bytes
+`Config::idle_pool` to `None` to disable reuse. The body limit counts bytes
 delivered after decoding. The `bytes`, `text` and `json` helpers also enforce
 `ClientLimits::buffered_body`, which defaults to 32 MiB. Streaming callers can
 reuse a buffer with `chunk_into`.
@@ -106,7 +106,7 @@ A 204 with framing fields, including a zero Content-Length, is rejected.
 
 ## Policy
 
-Set `https_only` to prohibit cleartext. With `https_or_loopback`, cleartext
+Use `SchemePolicy::HttpsOnly` to prohibit cleartext. With `SchemePolicy::HttpsOrLoopback`, cleartext
 is limited to direct loopback addresses or localhost pinned to loopback.
 That exception bypasses custom connectors and rejects nonlocal overrides.
 
