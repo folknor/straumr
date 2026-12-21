@@ -20,6 +20,11 @@ So do not be timid:
   vectors, differential tests, fuzzing, interop runs, proofs.
 - No baby steps, stubs, throwaway prototypes or "left as future work". Build
   the real thing, test it properly, finish it.
+- There is no backwards compatibility to keep. These are new crates: change
+  any public API, type, signature or contract whenever a better shape calls
+  for it, and update every caller in the same change. No deprecation shims,
+  compatibility wrappers, re-exports kept "for callers" or old names left
+  beside new ones.
 - Bold is not careless. This is TLS: a wrong accept is the worst bug there is.
   Never weaken a check or a test to get to green, and report exactly what you
   ran and what you did not.
