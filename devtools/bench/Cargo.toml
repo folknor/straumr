@@ -1,0 +1,29 @@
+# Benchmark instruments over the straumr crates' public API, driven by the
+# script benches in brokkr.d/benches-*.toml (`brokkr bench NAME`). Not
+# published: brokkr builds it from the tree under test. Two cfgs reach inside
+# the crates, both passed only through a bench's `rustflags`, never a feature,
+# so no other build sees them: `straumr_bench` (the CPU mask outside tests and
+# the selected-kernel report) and `straumr_bench_counters` (event counters,
+# for the evidence arms only).
+[package]
+name = "straumr-bench"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+license.workspace = true
+
+[[bin]]
+name = "straumr-bench"
+path = "src/main.rs"
+
+[dependencies]
+straumr-tls = { workspace = true, features = ["webpki-roots"] }
+straumr-http = { workspace = true, features = ["blocking", "high-level-client"] }
+straumr-http-core = { workspace = true, features = ["client"] }
+straumr-server = { workspace = true, features = ["stub"] }
+straumr-sftp.workspace = true
+# Finds the installed peers the SFTP workloads run (sftp-server).
+straumr-test-support.workspace = true
+
+[lints]
+workspace = true

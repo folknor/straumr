@@ -1,0 +1,13 @@
+{
+  "verification_time": "2026-06-01T00:00:00Z",
+  "hostname": "localhost",
+  "roots": "1",
+  "chain_certs": "3",
+  "crls": "3",
+  "fixture": "chain-crl-covered",
+  "expect": "verified",
+  "cert_signatures_per_verify": "3",
+  "crl_signatures_per_verify": "3",
+  "memo_hits_per_verify": "0",
+  "crl_entries_each": "16"
+}

@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "devtools/fuzz", "devtools/fuzz/engine", "devtools/fuzz-ws"]
+members = [
+    "crates/*",
+    "devtools/bench",
+    "devtools/fuzz",
+    "devtools/fuzz/engine",
+    "devtools/fuzz-ws",
+]
 
 [workspace.dependencies]
 async-channel = "2"
@@ -36,6 +42,7 @@ straumr-http = { version = "0.1.0", path = "crates/straumr-http", default-featur
 straumr-http-core = { version = "0.1.0", path = "crates/straumr-http-core", default-features = false }
 straumr-proxy = { version = "0.1.0", path = "crates/straumr-proxy", default-features = false }
 straumr-server = { version = "0.1.0", path = "crates/straumr-server", default-features = false }
+straumr-sftp = { version = "0.1.0", path = "crates/straumr-sftp", default-features = false }
 straumr-test-support = { path = "crates/straumr-test-support", version = "0.1.0" }
 straumr-tls = { version = "0.1.0", path = "crates/straumr-tls", default-features = false }
 straumr-ws = { version = "0.1.0", path = "crates/straumr-ws", default-features = false }
@@ -66,7 +73,14 @@ repository = "https://github.com/folknor/straumr"
 # An `#[expect]` whose lint no longer fires is a stale exception.
 unfulfilled_lint_expectations = "deny"
 # Set by hand to type-check straumr-proxy's macOS module on another host.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(straumr_check_macos)"] }
+# `straumr_bench` and `straumr_bench_counters` are passed only by the script
+# benches' rustflags (devtools/bench): the CPU mask and kernel report, and the
+# event counters.
+unexpected_cfgs = { level = "warn", check-cfg = [
+    "cfg(straumr_check_macos)",
+    "cfg(straumr_bench)",
+    "cfg(straumr_bench_counters)",
+] }
 
 [workspace.lints.clippy]
 # Style: modern idiomatic Rust

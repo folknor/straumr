@@ -89,11 +89,17 @@ impl Poly1305 {
             let vec_len = data.len() & !127;
             ifma::blocks(&mut self.st, &data[..vec_len]);
             data = &data[vec_len..];
+            #[cfg(straumr_bench_counters)]
+            crate::bench_counters::crypto::POLY1305_IFMA_BYTES.add(vec_len as u64);
         } else if data.len() >= simd::MIN_LEN && simd::supported() {
             let vec_len = data.len() & !127;
             simd::blocks(self, &data[..vec_len]);
             data = &data[vec_len..];
+            #[cfg(straumr_bench_counters)]
+            crate::bench_counters::crypto::POLY1305_AVX2_BYTES.add(vec_len as u64);
         }
+        #[cfg(straumr_bench_counters)]
+        crate::bench_counters::crypto::POLY1305_SCALAR_BYTES.add(data.len() as u64);
 
         // 64-bit targets: interleaved Horner stripes - four (`h = (h + m)·r⁴`)
         // over runs of at least 512 bytes, where the `r³`/`r⁴` setup and
@@ -124,6 +130,19 @@ impl Poly1305 {
             self.buffer[..rem.len()].copy_from_slice(rem);
             self.leftover = rem.len();
         }
+    }
+
+    /// The bulk kernel [`update`](Self::update) picks for a long message
+    /// under the active CPU profile.
+    #[cfg(straumr_bench)]
+    pub(super) fn bench_kernel() -> &'static str {
+        #[cfg(target_arch = "x86_64")]
+        if ifma::supported() {
+            return "avx512ifma";
+        } else if simd::supported() {
+            return "avx2";
+        }
+        "scalar"
     }
 
     /// Whether ChaCha20-Poly1305's stitched loop can run: AVX-512 IFMA (and

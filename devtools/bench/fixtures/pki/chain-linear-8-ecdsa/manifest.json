@@ -1,0 +1,12 @@
+{
+  "verification_time": "2026-06-01T00:00:00Z",
+  "hostname": "localhost",
+  "roots": "1",
+  "chain_certs": "9",
+  "crls": "0",
+  "fixture": "chain-linear-8-ecdsa",
+  "expect": "verified",
+  "cert_signatures_per_verify": "9",
+  "crl_signatures_per_verify": "0",
+  "memo_hits_per_verify": "0"
+}

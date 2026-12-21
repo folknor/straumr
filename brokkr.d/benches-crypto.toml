@@ -1,0 +1,125 @@
+# -- crypto: symmetric crypto, digests, constant-time comparison (PERF-001, PERF-002)
+#
+# The straumr-bench crypto instruments (devtools/bench/src/crypto.rs). Each
+# bench builds for the Sandy Bridge baseline by default (params.build
+# redeclared) and runs its child under the STRAUMR_TEST_CPU profile `mask`
+# names, `sandybridge` by default, so the dispatch takes the kernels the
+# declared target CPU would get. A masked run on newer silicon measures that
+# dispatch on that silicon, not Sandy Bridge timing. Every result carries
+# kernel_NAME= lines naming the kernel each primitive dispatched to.
+#
+# The TLS identities are committed fixtures, written by the fixture
+# generator, one directory per kind: the CA certificate, the leaf for
+# "localhost" and its PKCS#8 key. Each file is its own file entry, bound by
+# the `root`, `leaf` and `key` params under the `identity` the run picks.
+
+[data.tls_identity.ecdsa-p256.root.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p256/root.der"
+[data.tls_identity.ecdsa-p256.leaf.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p256/leaf.der"
+[data.tls_identity.ecdsa-p256.key.p8]
+file = "devtools/bench/fixtures/tls/ecdsa-p256/leaf-key.p8"
+
+[data.tls_identity.rsa2048.root.der]
+file = "devtools/bench/fixtures/tls/rsa2048/root.der"
+[data.tls_identity.rsa2048.leaf.der]
+file = "devtools/bench/fixtures/tls/rsa2048/leaf.der"
+[data.tls_identity.rsa2048.key.p8]
+file = "devtools/bench/fixtures/tls/rsa2048/leaf-key.p8"
+
+[bench.tls-bulk]
+script_file = "../benches/crypto/tls-bulk.lua"
+description = "Application data one way through an in-memory TLS client/server pair, one forced suite"
+version = 1
+date = 2026-12-21
+changelog = [
+  { version = 1, date = 2026-12-21, note = "Added: seal and open of a fixed byte count through Connection, suite forced on both sides" },
+]
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }, { from_param = "evidence" }]
+params.build = { from = "data.build", default = "sandybridge", help = "native: compile for this CPU; sandybridge: compile for the Sandy Bridge baseline" }
+params.mask = { choices = ["none", "sandybridge", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
+params.suite = { choices = ["tls13-aes128-gcm", "tls13-aes256-gcm", "tls13-chacha20", "tls12-ecdhe-ecdsa-aes128-gcm", "tls12-ecdhe-ecdsa-chacha20"], default = "tls13-chacha20", help = "the suite both sides are restricted to" }
+params.record-bytes = { integer = "u32", min = 1, max = 16384, default = "16384", help = "plaintext bytes per send, one record each: 16384 full records, 256 small ones" }
+params.bytes = { integer = "u64", min = 1, help = "plaintext bytes moved in the window, a multiple of record-bytes; unset, the script's per-suite default" }
+params.identity = { from = "data.tls_identity", default = "ecdsa-p256", help = "the server identity; the tls12 suites need ecdsa-p256" }
+params.root = { from = "data.tls_identity.{identity}.root", default_only = true, help = "the CA certificate (bound from identity)" }
+params.leaf = { from = "data.tls_identity.{identity}.leaf", default_only = true, help = "the leaf certificate (bound from identity)" }
+params.key = { from = "data.tls_identity.{identity}.key", default_only = true, help = "the leaf's PKCS#8 key (bound from identity)" }
+
+[bench.tls-handshake]
+script_file = "../benches/crypto/tls-handshake.lua"
+description = "Fresh full TLS 1.2 ECDHE-ECDSA handshakes offering AES-GCM and ChaCha20 in a chosen order"
+version = 1
+date = 2026-12-21
+changelog = [
+  { version = 1, date = 2026-12-21, note = "Added: a fixed count of full handshakes, no resumption, counting the suite each selected" },
+]
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }, { from_param = "evidence" }]
+params.build = { from = "data.build", default = "sandybridge", help = "native: compile for this CPU; sandybridge: compile for the Sandy Bridge baseline" }
+params.mask = { choices = ["none", "sandybridge", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
+params.order = { choices = ["aes-first", "chacha-first"], default = "aes-first", help = "the client's offer order of the two ECDHE-ECDSA AEAD suites" }
+params.count = { integer = "u64", min = 1, default = "300000", help = "handshakes in the window (about a minute at the 200 us a handshake pair took in calibration)" }
+params.identity = { from = "data.tls_identity", default = "ecdsa-p256", help = "the server identity; must be ecdsa-p256" }
+params.root = { from = "data.tls_identity.{identity}.root", default_only = true, help = "the CA certificate (bound from identity)" }
+params.leaf = { from = "data.tls_identity.{identity}.leaf", default_only = true, help = "the leaf certificate (bound from identity)" }
+params.key = { from = "data.tls_identity.{identity}.key", default_only = true, help = "the leaf's PKCS#8 key (bound from identity)" }
+
+[bench.digest]
+script_file = "../benches/crypto/digest.lua"
+description = "One streaming hash over a fixed byte count through straumr_tls::hash"
+version = 1
+date = 2026-12-21
+changelog = [
+  { version = 1, date = 2026-12-21, note = "Added: SHA-1, SHA-2, SHA3-256 and SHAKE128 over a fixed byte count in fixed-size updates" },
+]
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }, { from_param = "evidence" }]
+params.build = { from = "data.build", default = "sandybridge", help = "native: compile for this CPU; sandybridge: compile for the Sandy Bridge baseline" }
+params.mask = { choices = ["none", "sandybridge", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
+params.algo = { choices = ["sha1", "sha256", "sha384", "sha512", "sha3-256", "shake128"], default = "sha256", help = "the hash" }
+params.chunk = { integer = "u32", min = 1, default = "16384", help = "bytes per update call" }
+params.bytes = { integer = "u64", min = 1, help = "bytes hashed in the window, a multiple of chunk; unset, the script's per-algorithm default" }
+
+[bench.mlkem]
+script_file = "../benches/crypto/mlkem.lua"
+description = "A fixed count of ML-KEM keygen, encapsulate or decapsulate through straumr_tls::mlkem"
+version = 1
+date = 2026-12-21
+changelog = [
+  { version = 1, date = 2026-12-21, note = "Added: deterministic ML-KEM-768 operations, the public caller of the multi-lane Keccak" },
+]
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }, { from_param = "evidence" }]
+params.build = { from = "data.build", default = "sandybridge", help = "native: compile for this CPU; sandybridge: compile for the Sandy Bridge baseline" }
+params.mask = { choices = ["none", "sandybridge", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
+params.op = { choices = ["keygen", "encapsulate", "decapsulate"], default = "keygen", help = "the operation" }
+params.param-set = { choices = ["ml-kem-768"], default = "ml-kem-768", help = "the parameter set (the public API has ML-KEM-768 only)" }
+params.count = { integer = "u64", min = 1, default = "3000000", help = "operations in the window (about a minute at the 19 to 24 us an operation took in calibration)" }
+
+[bench.ct-eq]
+script_file = "../benches/crypto/ct-eq.lua"
+description = "A fixed count of [u8]::ct_eq comparisons of one length, equal or not"
+version = 1
+date = 2026-12-21
+changelog = [
+  { version = 1, date = 2026-12-21, note = "Added: ct_eq over a batch of opaque buffer pairs" },
+]
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }, { from_param = "evidence" }]
+params.build = { from = "data.build", default = "sandybridge", help = "native: compile for this CPU; sandybridge: compile for the Sandy Bridge baseline" }
+params.mask = { choices = ["none", "sandybridge", "portable"], default = "sandybridge", help = "STRAUMR_TEST_CPU for the child: none runs on what this CPU has" }
+params.len = { integer = "u32", min = 1, default = "48", help = "bytes per comparison: 16, 32, 48, 64, or a tail length such as 47" }
+params.equal = { choices = ["yes", "no"], default = "yes", help = "yes: the pairs match; no: they differ in the last byte" }
+params.count = { integer = "u64", min = 1, help = "comparisons in the window; unset, 240e9 / len, so every length compares about the same bytes" }

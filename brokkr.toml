@@ -1,5 +1,14 @@
 project = "straumr"
 
+# The script benches: what they share, then one file per family.
+include = [
+    "brokkr.d/benches.toml",
+    "brokkr.d/benches-crypto.toml",
+    "brokkr.d/benches-pki.toml",
+    "brokkr.d/benches-http.toml",
+    "brokkr.d/benches-sftp.toml",
+]
+
 # The full sweep: every crate with every feature on, the shape the gate ran
 # before this entry existed (brokkr's no-`[[check]]` fallback is one
 # `--all-features` sweep). Every feature stays covered: the tokio drivers,
@@ -17,6 +26,7 @@ project = "straumr"
 [[check]]
 name = "all"
 packages = [
+    "straumr-bench",
     "straumr-diagnostics",
     "straumr-family-tests",
     "straumr-fuzz",
@@ -66,6 +76,7 @@ env = { STRAUMR_NATIVE_BUILD = "1" }
 name = "doctests"
 doc_only = true
 packages = [
+    "straumr-bench",
     "straumr-diagnostics",
     "straumr-family-tests",
     "straumr-fuzz",
@@ -275,6 +286,20 @@ packages = ["straumr-server"]
 features = ["stub"]
 no_default_features = true
 
+# The two shapes the script benches build (brokkr.d/benches.toml): the timing
+# build, with the CPU mask and the kernel report, and the evidence build,
+# which adds the event counters and the counting allocator. No other sweep
+# compiles code behind those cfgs.
+[[lint_sweep]]
+name = "bench-timing"
+packages = ["straumr-bench"]
+rustflags = ["--cfg", "straumr_bench"]
+
+[[lint_sweep]]
+name = "bench-evidence"
+packages = ["straumr-bench"]
+rustflags = ["--cfg", "straumr_bench", "--cfg", "straumr_bench_counters"]
+
 [[lint_sweep]]
 name = "tls-ureq"
 packages = ["straumr-tls"]
@@ -296,6 +321,7 @@ name = "windows-all"
 target = "x86_64-pc-windows-msvc"
 when = "off"
 packages = [
+    "straumr-bench",
     "straumr-diagnostics",
     "straumr-family-tests",
     "straumr-fuzz",

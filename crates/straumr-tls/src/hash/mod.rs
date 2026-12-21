@@ -21,6 +21,43 @@ pub use sha256::{Sha256, sha256};
 pub use sha512::{Sha384, Sha512, sha384, sha512};
 pub use shake::{Shake128, Shake256, shake128, shake256};
 
+/// The digest and Keccak kernels this process dispatches to, as
+/// (primitive, kernel) pairs, under the active CPU profile (including any
+/// `STRAUMR_TEST_CPU` mask), each from the dispatcher's own probe.
+#[cfg(straumr_bench)]
+pub(crate) fn bench_kernels() -> [(&'static str, &'static str); 4] {
+    #[cfg(target_arch = "x86_64")]
+    let (sha1, sha256) = (
+        if sha_hw::sha1_supported() { "sha-ni" } else { "scalar" },
+        if sha_hw::sha256_supported() { "sha-ni" } else { "scalar" },
+    );
+    #[cfg(target_arch = "aarch64")]
+    let (sha1, sha256) = (
+        if sha_hw::sha1_supported() { "armv8-sha1" } else { "scalar" },
+        if sha_hw::sha256_supported() { "armv8-sha2" } else { "scalar" },
+    );
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let (sha1, sha256) = ("scalar", "scalar");
+    // The multi-lane sponges ML-KEM's matrix and noise sampling use: the
+    // widest first, as `mlkem::indcpa` tries them.
+    #[cfg(target_arch = "x86_64")]
+    let keccak = if keccak_x4::supported8() {
+        "avx512-8way"
+    } else if keccak_x4::supported() {
+        "avx2-4way"
+    } else {
+        "scalar"
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let keccak = "scalar";
+    [
+        ("sha1", sha1),
+        ("sha256", sha256),
+        ("sha512", sha512::bench_kernel()),
+        ("keccak_x4", keccak),
+    ]
+}
+
 /// Identity of a SHA-2 digest used by the TLS and signature registries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HashId {

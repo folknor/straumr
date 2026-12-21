@@ -54,7 +54,7 @@ So do not be timid:
 | `crates/straumr-http-core` | Shared HTTP/1.1 grammar and sans-IO engines |
 | `crates/straumr-proxy` | proxy discovery and tunnels |
 | `crates/straumr-sftp` | SFTP client over the system `ssh` |
-| `devtools/` | Unpublished workspace members for working on the crates: the fuzzers, each run from its own directory with `run_all.py` |
+| `devtools/` | Unpublished workspace members for working on the crates: the fuzzers, each run from its own directory with `run_all.py`, and `bench`, the instruments behind the script benches (`brokkr bench`; `brokkr.d/benches.toml` says how they measure) |
 | `docs/`, `reference/`, `notes/` | see Document folders below |
 | `research/` | upstream sources to read and copy from, and research notes; gitignored, never edit the sources. Written from reading, not running: leads, not facts |
 

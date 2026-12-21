@@ -1,0 +1,43 @@
+# -- http: the client's send path and idle connections (PERF-006, PERF-007)
+#
+# Both drive straumr_http::BlockingClient against a loopback peer the
+# instrument starts as a process of its own, so every count they report is
+# the client's. What each measures and how to read it is in its script's
+# header comment.
+
+[bench.http-send]
+script_file = "../benches/http/http-send.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }, { from_param = "evidence" }]
+description = "Sequential requests of one prebuilt shape over one established HTTP/1.1 or HTTP/2 session"
+version = 1
+date = 2026-12-21
+changelog = [
+  { version = 1, date = 2026-12-21, note = "First version" },
+]
+params.protocol = { choices = ["h1", "h2"], default = "h2", help = "h1: HTTP/1.1 keep-alive; h2: HTTP/2 with prior knowledge over cleartext" }
+params.headers = { integer = "u32", min = 0, max = 64, default = "8", help = "request fields beyond the client's own" }
+params.body = { choices = ["none", "sized", "expect"], default = "none", help = "none: GET; sized: a 256-byte POST with content-length; expect: the same with expect: 100-continue" }
+params.requests = { integer = "u64", min = 1, default = "4000000", help = "requests in the window (about a minute at the 15 to 17 us a request took in calibration)" }
+
+[bench.http-idle]
+script_file = "../benches/http/http-idle.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }, { from_param = "evidence" }]
+# A fixed observation, not a ranked wall: one iteration, and its record is
+# the result.
+iterations = 1
+description = "Timers, CPU time and wakes of pooled idle HTTP client connections over a fixed observation"
+version = 1
+date = 2026-12-21
+changelog = [
+  { version = 1, date = 2026-12-21, note = "First version" },
+]
+params.protocol = { choices = ["h1", "h2"], default = "h1", help = "h1: HTTP/1.1 keep-alive; h2: HTTP/2 with prior knowledge over cleartext" }
+params.connections = { integer = "u32", min = 1, max = 4096, default = "100", help = "idle pooled connections held through the observation" }
+params.seconds = { integer = "u32", min = 1, max = 600, default = "60", help = "the observation, in seconds" }
+params.deadline = { choices = ["no", "yes"], default = "no", help = "yes: one more connection carries a request with a head timeout of half the observation" }

@@ -133,6 +133,8 @@ impl BoxedMontModulus {
     /// # Panics
     /// Panics if `modulus` is even or zero.
     pub fn new(modulus: &BoxedUint) -> Self {
+        #[cfg(straumr_bench_counters)]
+        crate::bench_counters::pki::MONT_MODULUS_BUILDS.add(1);
         // Zero is even, so the odd-modulus assertion below also catches it;
         // we check explicitly first to give a precise diagnostic and to
         // document that a zero modulus is rejected rather than silently

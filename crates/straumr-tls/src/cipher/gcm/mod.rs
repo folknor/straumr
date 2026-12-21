@@ -138,6 +138,17 @@ impl Gcm {
             let x = with_schedule!(&self.cipher, |s| unsafe {
                 fused_x86::gcm_crypt(tier, s, ctr0, table, x, &mut buffer[..n], encrypt)
             });
+            #[cfg(straumr_bench_counters)]
+            {
+                use crate::bench_counters::crypto as c;
+                use crate::cipher::wide_x86::Tier;
+                let counter = match tier {
+                    Tier::Xmm => &c::GCM_FUSED_XMM_BYTES,
+                    Tier::Ymm => &c::GCM_FUSED_YMM_BYTES,
+                    Tier::Zmm => &c::GCM_FUSED_ZMM_BYTES,
+                };
+                counter.add(n as u64);
+            }
             (x, n)
         };
         #[cfg(target_arch = "aarch64")]
@@ -150,6 +161,8 @@ impl Gcm {
             let x = with_schedule!(&self.cipher, |s| unsafe {
                 fused_arm::ctr_ghash_fused(s, ctr0, table, x, &mut buffer[..n], encrypt)
             });
+            #[cfg(straumr_bench_counters)]
+            crate::bench_counters::crypto::GCM_FUSED_PMULL_BYTES.add(n as u64);
             (x, n)
         };
         Some((x, fused))
@@ -302,6 +315,8 @@ impl Gcm {
         if let Some(tag) = self.seal_fused(j0, aad, buffer) {
             return AeadTag(tag);
         }
+        #[cfg(straumr_bench_counters)]
+        crate::bench_counters::crypto::GCM_TWO_PASS_BYTES.add(buffer.len() as u64);
         self.gctr(GcmCounter(j0).advance(1), buffer);
         AeadTag(self.tag(j0, aad, buffer))
     }
@@ -366,6 +381,8 @@ impl Gcm {
         if let Some(verdict) = self.open_fused(j0, aad, buffer, tag) {
             return verdict;
         }
+        #[cfg(straumr_bench_counters)]
+        crate::bench_counters::crypto::GCM_TWO_PASS_BYTES.add(buffer.len() as u64);
         // GHASH is computed over the ciphertext, which is still in `buffer`.
         let expected = self.tag(j0, aad, buffer);
         // The accept/reject verdict is the public outcome of decryption.

@@ -1,6 +1,7 @@
-//! OS-aware runtime probes. Only the test binary can mask features.
+//! OS-aware runtime probes. Only the test binary and a benchmark build
+//! (`straumr_bench`) can mask features, through `STRAUMR_TEST_CPU`.
 
-#[cfg(test)]
+#[cfg(any(test, straumr_bench))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TestProfile {
     Host,
@@ -8,7 +9,7 @@ pub(crate) enum TestProfile {
     SandyBridge,
 }
 
-#[cfg(test)]
+#[cfg(any(test, straumr_bench))]
 pub(crate) fn test_profile() -> TestProfile {
     static PROFILE: std::sync::OnceLock<TestProfile> = std::sync::OnceLock::new();
     *PROFILE.get_or_init(|| match std::env::var("STRAUMR_TEST_CPU").as_deref() {
@@ -157,7 +158,7 @@ mod x86 {
         static CPU: OnceLock<Features> = OnceLock::new();
         CPU.get_or_init(|| {
             let raw = Features::detect();
-            #[cfg(test)]
+            #[cfg(any(test, straumr_bench))]
             let raw = {
                 let mut f = raw;
                 match super::test_profile() {
@@ -167,7 +168,11 @@ mod x86 {
                         f.bmi2 = false;
                     }
                     super::TestProfile::SandyBridge => {
+                        // Sandy Bridge has AVX but neither FMA nor F16C
+                        // (both arrived with Ivy Bridge and Haswell).
                         f.avx2 = false;
+                        f.fma = false;
+                        f.f16c = false;
                         f.sha = false;
                         f.bmi1 = false;
                         f.bmi2 = false;
@@ -282,7 +287,7 @@ macro_rules! arm_has {
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub(crate) fn neon() -> bool {
-    #[cfg(test)]
+    #[cfg(any(test, straumr_bench))]
     if test_profile() != TestProfile::Host {
         return false;
     }

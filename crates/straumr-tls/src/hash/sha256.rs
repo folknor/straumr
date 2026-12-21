@@ -139,8 +139,12 @@ pub(crate) fn compress256(h: &mut [u32; 8], block: &[u8; 64]) {
     if super::sha_hw::sha256_supported() {
         // SAFETY: guarded by the `sha256_supported()` feature check.
         unsafe { super::sha_hw::compress256(h, block) };
+        #[cfg(straumr_bench_counters)]
+        crate::bench_counters::crypto::SHA256_HW_BLOCKS.add(1);
         return;
     }
+    #[cfg(straumr_bench_counters)]
+    crate::bench_counters::crypto::SHA256_SCALAR_BLOCKS.add(1);
     compress256_soft(h, block);
 }
 
@@ -161,8 +165,12 @@ fn compress256_blocks(h: &mut [u32; 8], data: &[u8]) {
     if super::sha_hw::sha256_supported() {
         // SAFETY: guarded by the `sha256_supported()` feature check.
         unsafe { super::sha_hw::compress256_blocks(h, data) };
+        #[cfg(straumr_bench_counters)]
+        crate::bench_counters::crypto::SHA256_HW_BLOCKS.add((data.len() / 64) as u64);
         return;
     }
+    #[cfg(straumr_bench_counters)]
+    crate::bench_counters::crypto::SHA256_SCALAR_BLOCKS.add((data.len() / 64) as u64);
     for block in data.chunks_exact(64) {
         compress256_soft(h, block.try_into().unwrap());
     }

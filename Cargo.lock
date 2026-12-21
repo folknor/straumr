@@ -1474,6 +1474,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
+name = "straumr-bench"
+version = "0.0.0"
+dependencies = [
+ "straumr-http",
+ "straumr-http-core",
+ "straumr-server",
+ "straumr-sftp",
+ "straumr-test-support",
+ "straumr-tls",
+]
+
+[[package]]
 name = "straumr-diagnostics"
 version = "0.1.0"
 dependencies = [

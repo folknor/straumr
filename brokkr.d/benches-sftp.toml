@@ -1,0 +1,39 @@
+# -- sftp: the decoder and idle sessions (PERF-008, PERF-009)
+#
+# sftp-decode is ranked on the measured child's wall over a fixed number of
+# bytes. sftp-idle is an idle bench (brokkr.d/benches.toml): its window is a
+# fixed observation time or a stop it waits out, it runs one iteration, and
+# its record is the result.
+
+[bench.sftp-decode]
+script_file = "../benches/sftp/sftp-decode.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }, { from_param = "evidence" }]
+description = "SFTP reply decoding: the Decoder on a built stream, or a whole in-process download"
+version = 1
+date = 2026-12-21
+changelog = [{ version = 1, date = 2026-12-21, note = "First version" }]
+params.arm = { choices = ["decoder", "session"], default = "decoder", help = "decoder: feed the Decoder a built stream; session: download through Sftp::from_io" }
+params.feed = { integer = "u32", min = 64, max = 1048576, help = "decoder arm: bytes per feed (default 65536, the driver's read)" }
+params.packet = { choices = ["small", "chunk", "large", "max", "mix"], help = "decoder arm: DATA payloads of 1 KiB, 32 KiB, 128 KiB, the most a packet holds, or a mix (default chunk)" }
+params.offset = { choices = ["aligned", "straddle"], help = "decoder arm: packets end on feed boundaries, or boundaries fall inside packets (default straddle)" }
+params.gib = { integer = "u32", min = 1, help = "GiB to decode (default 2560 for the decoder arm, 512 for the session arm)" }
+
+[bench.sftp-idle]
+script_file = "../benches/sftp/sftp-idle.lua"
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }, { from_param = "evidence" }]
+iterations = 1
+description = "Idle blocking SFTP sessions: stderr worker wake-ups and CPU, or how long their workers take to stop"
+version = 1
+date = 2026-12-21
+changelog = [{ version = 1, date = 2026-12-21, note = "First version" }]
+params.case = { choices = ["idle", "stop-to-join"], default = "idle", help = "idle: hold sessions open and observe; stop-to-join: close sessions whose stderr a descendant holds" }
+params.sessions = { integer = "u32", min = 1, max = 256, default = "16", help = "sessions held open" }
+params.seconds = { integer = "u32", min = 1, max = 3600, help = "idle case: observation seconds (default 60)" }
+params.hold = { integer = "u32", min = 1, max = 600, help = "stop-to-join case: seconds the descendant holds stderr, and the longest the window waits (default 20)" }
+params.sftp_server = { free = true, help = "the sftp-server binary; unset, found where the repository's tests find it" }

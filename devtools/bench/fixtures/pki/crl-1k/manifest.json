@@ -1,0 +1,11 @@
+{
+  "fixture": "crl-1k",
+  "verification_time": "2026-06-01T00:00:00Z",
+  "hostname": "localhost",
+  "crl_entries": "1000",
+  "leaf_serial": "0x7f000001",
+  "leaf_revoked_serial": "0x2000000",
+  "revoked_entry_position": "last",
+  "expect_absent": "verified",
+  "expect_revoked": "certificate_revoked"
+}

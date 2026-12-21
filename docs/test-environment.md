@@ -15,7 +15,7 @@ the checkout and Cargo's target directory when the default is unsuitable.
 | Variable | Owner | Meaning |
 |---|---|---|
 | `STRAUMR_TEST_ROOT` | Test support fixtures resolver | Nonempty TLS crate directory containing `testdata/wycheproof`. Defaults to the TLS manifest directory. |
-| `STRAUMR_TEST_CPU` | TLS CPU probes | Unit-test profile. Unset uses the host, `portable` and `sandybridge` cap detected features. Both caps disable NEON on AArch64. Invalid values fail. |
+| `STRAUMR_TEST_CPU` | TLS CPU probes | CPU profile for unit tests and for bench builds (`--cfg straumr_bench`, see `brokkr.d/benches.toml`). Unset uses the host, `portable` and `sandybridge` cap detected features; `sandybridge` clears AVX2, FMA, F16C, SHA and BMI1/2. Both caps disable NEON on AArch64. Invalid values fail. Other builds ignore it. |
 | `STRAUMR_EXPECT_XMM` | TLS CPU probes | Any value enables the XMM dispatch assertion in the TLS GCM unit test. |
 | `STRAUMR_NATIVE_BUILD` | TLS CPU probes | Any value declares the test build native, so the baseline-CPU unit test accepts target features beyond Sandy Bridge (AVX2, BMI, ADX, MOVBE, SHA, FMA, AVX-512). The full gate sets it because the owner's cargo config builds with `-Ctarget-cpu=native`; leave it unset for builds that ship. |
 | `STRAUMR_WS_MODEL_SEEDS` | WebSocket test environment | Number of async model seeds, default 3000. |

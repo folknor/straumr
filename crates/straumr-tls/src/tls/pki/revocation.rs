@@ -341,6 +341,8 @@ pub(super) fn check_revocation(
     let Coverage::Lists(candidates) = crls.coverage(cert.issuer, issuer_key_usage)? else {
         return Ok(());
     };
+    #[cfg(straumr_bench_counters)]
+    crate::bench_counters::pki::PATH_SPKI_ENCODINGS.add(1);
     let issuer_digest = crate::hash::sha256(&issuer_key.to_spki_der());
     let mut usable = false;
     use straumr_diagnostics::{CrlRejection, Event, report};

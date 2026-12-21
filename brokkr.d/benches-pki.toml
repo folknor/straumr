@@ -1,0 +1,209 @@
+# -- pki: path verification, CRLs, RSA keys (PERF-003 to PERF-005)
+#
+# The straumr-bench pki instruments (devtools/bench/src/pki.rs). The inputs
+# are the committed fixtures `straumr-bench fixtures` wrote into
+# devtools/bench/fixtures (its doc comment lists every file and how the
+# RSA keys beyond 2048 bits were made). Each file is its own file entry,
+# bound by a default_only param under the fixture the run picks, so every
+# file a run reads is reserved, digested and paired. The PKI fixtures pin
+# their verification instant in manifest.json, which the instruments read;
+# the clock never decides an outcome.
+#
+# Every instrument checks its outcome before the window and on every call
+# inside it, so a wrong verdict fails the run instead of timing as a fast
+# one. Each script holds a per-fixture default count, sized for a window of
+# about a minute on a modern x86 host; --count overrides it.
+
+# CRL fixtures, by entry count: the root, the intermediate that issues the
+# CRL, the CRL, the manifest, and the two leaves the case picks from.
+[data.fixtures.pki.crl.1k.root.der]
+file = "devtools/bench/fixtures/pki/crl-1k/root.der"
+[data.fixtures.pki.crl.1k.intermediate.der]
+file = "devtools/bench/fixtures/pki/crl-1k/intermediate.der"
+[data.fixtures.pki.crl.1k.crl.der]
+file = "devtools/bench/fixtures/pki/crl-1k/crl.der"
+[data.fixtures.pki.crl.1k.manifest.json]
+file = "devtools/bench/fixtures/pki/crl-1k/manifest.json"
+[data.fixtures.pki.crl.1k.leaf.absent]
+file = "devtools/bench/fixtures/pki/crl-1k/leaf.der"
+[data.fixtures.pki.crl.1k.leaf.revoked]
+file = "devtools/bench/fixtures/pki/crl-1k/leaf-revoked.der"
+
+[data.fixtures.pki.crl.10k.root.der]
+file = "devtools/bench/fixtures/pki/crl-10k/root.der"
+[data.fixtures.pki.crl.10k.intermediate.der]
+file = "devtools/bench/fixtures/pki/crl-10k/intermediate.der"
+[data.fixtures.pki.crl.10k.crl.der]
+file = "devtools/bench/fixtures/pki/crl-10k/crl.der"
+[data.fixtures.pki.crl.10k.manifest.json]
+file = "devtools/bench/fixtures/pki/crl-10k/manifest.json"
+[data.fixtures.pki.crl.10k.leaf.absent]
+file = "devtools/bench/fixtures/pki/crl-10k/leaf.der"
+[data.fixtures.pki.crl.10k.leaf.revoked]
+file = "devtools/bench/fixtures/pki/crl-10k/leaf-revoked.der"
+
+[data.fixtures.pki.crl.100k.root.der]
+file = "devtools/bench/fixtures/pki/crl-100k/root.der"
+[data.fixtures.pki.crl.100k.intermediate.der]
+file = "devtools/bench/fixtures/pki/crl-100k/intermediate.der"
+[data.fixtures.pki.crl.100k.crl.der]
+file = "devtools/bench/fixtures/pki/crl-100k/crl.der"
+[data.fixtures.pki.crl.100k.manifest.json]
+file = "devtools/bench/fixtures/pki/crl-100k/manifest.json"
+[data.fixtures.pki.crl.100k.leaf.absent]
+file = "devtools/bench/fixtures/pki/crl-100k/leaf.der"
+[data.fixtures.pki.crl.100k.leaf.revoked]
+file = "devtools/bench/fixtures/pki/crl-100k/leaf-revoked.der"
+
+# Chain fixtures, by shape and key type: trust anchors, the chain leaf
+# first, the CRLs (an empty file when there are none), each a concatenation
+# of whole DER objects, and the manifest.
+[data.fixtures.pki.chain.linear-4.ecdsa.roots.der]
+file = "devtools/bench/fixtures/pki/chain-linear-4-ecdsa/roots.der"
+[data.fixtures.pki.chain.linear-4.ecdsa.chain.der]
+file = "devtools/bench/fixtures/pki/chain-linear-4-ecdsa/chain.der"
+[data.fixtures.pki.chain.linear-4.ecdsa.crls.der]
+file = "devtools/bench/fixtures/pki/chain-linear-4-ecdsa/crls.der"
+[data.fixtures.pki.chain.linear-4.ecdsa.manifest.json]
+file = "devtools/bench/fixtures/pki/chain-linear-4-ecdsa/manifest.json"
+
+[data.fixtures.pki.chain.linear-4.rsa.roots.der]
+file = "devtools/bench/fixtures/pki/chain-linear-4-rsa/roots.der"
+[data.fixtures.pki.chain.linear-4.rsa.chain.der]
+file = "devtools/bench/fixtures/pki/chain-linear-4-rsa/chain.der"
+[data.fixtures.pki.chain.linear-4.rsa.crls.der]
+file = "devtools/bench/fixtures/pki/chain-linear-4-rsa/crls.der"
+[data.fixtures.pki.chain.linear-4.rsa.manifest.json]
+file = "devtools/bench/fixtures/pki/chain-linear-4-rsa/manifest.json"
+
+[data.fixtures.pki.chain.linear-8.ecdsa.roots.der]
+file = "devtools/bench/fixtures/pki/chain-linear-8-ecdsa/roots.der"
+[data.fixtures.pki.chain.linear-8.ecdsa.chain.der]
+file = "devtools/bench/fixtures/pki/chain-linear-8-ecdsa/chain.der"
+[data.fixtures.pki.chain.linear-8.ecdsa.crls.der]
+file = "devtools/bench/fixtures/pki/chain-linear-8-ecdsa/crls.der"
+[data.fixtures.pki.chain.linear-8.ecdsa.manifest.json]
+file = "devtools/bench/fixtures/pki/chain-linear-8-ecdsa/manifest.json"
+
+[data.fixtures.pki.chain.linear-8.rsa.roots.der]
+file = "devtools/bench/fixtures/pki/chain-linear-8-rsa/roots.der"
+[data.fixtures.pki.chain.linear-8.rsa.chain.der]
+file = "devtools/bench/fixtures/pki/chain-linear-8-rsa/chain.der"
+[data.fixtures.pki.chain.linear-8.rsa.crls.der]
+file = "devtools/bench/fixtures/pki/chain-linear-8-rsa/crls.der"
+[data.fixtures.pki.chain.linear-8.rsa.manifest.json]
+file = "devtools/bench/fixtures/pki/chain-linear-8-rsa/manifest.json"
+
+[data.fixtures.pki.chain.alternate.ecdsa.roots.der]
+file = "devtools/bench/fixtures/pki/chain-alternate/roots.der"
+[data.fixtures.pki.chain.alternate.ecdsa.chain.der]
+file = "devtools/bench/fixtures/pki/chain-alternate/chain.der"
+[data.fixtures.pki.chain.alternate.ecdsa.crls.der]
+file = "devtools/bench/fixtures/pki/chain-alternate/crls.der"
+[data.fixtures.pki.chain.alternate.ecdsa.manifest.json]
+file = "devtools/bench/fixtures/pki/chain-alternate/manifest.json"
+
+[data.fixtures.pki.chain.crl-covered.ecdsa.roots.der]
+file = "devtools/bench/fixtures/pki/chain-crl-covered/roots.der"
+[data.fixtures.pki.chain.crl-covered.ecdsa.chain.der]
+file = "devtools/bench/fixtures/pki/chain-crl-covered/chain.der"
+[data.fixtures.pki.chain.crl-covered.ecdsa.crls.der]
+file = "devtools/bench/fixtures/pki/chain-crl-covered/crls.der"
+[data.fixtures.pki.chain.crl-covered.ecdsa.manifest.json]
+file = "devtools/bench/fixtures/pki/chain-crl-covered/manifest.json"
+
+# The TLS identities the generator writes. The crypto benches bind them
+# through [data.tls_identity]; these entries register the same files under
+# the generator's own layout.
+[data.fixtures.tls.ecdsa-p256.root.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p256/root.der"
+[data.fixtures.tls.ecdsa-p256.leaf.der]
+file = "devtools/bench/fixtures/tls/ecdsa-p256/leaf.der"
+[data.fixtures.tls.ecdsa-p256.key.p8]
+file = "devtools/bench/fixtures/tls/ecdsa-p256/leaf-key.p8"
+[data.fixtures.tls.rsa2048.root.der]
+file = "devtools/bench/fixtures/tls/rsa2048/root.der"
+[data.fixtures.tls.rsa2048.leaf.der]
+file = "devtools/bench/fixtures/tls/rsa2048/leaf.der"
+[data.fixtures.tls.rsa2048.key.p8]
+file = "devtools/bench/fixtures/tls/rsa2048/leaf-key.p8"
+
+# RSA private keys, PKCS#1 PEM, by modulus bits.
+[data.fixtures.rsa.2048.pem]
+file = "devtools/bench/fixtures/rsa/rsa2048.pem"
+[data.fixtures.rsa.3072.pem]
+file = "devtools/bench/fixtures/rsa/rsa3072.pem"
+[data.fixtures.rsa.4096.pem]
+file = "devtools/bench/fixtures/rsa/rsa4096.pem"
+
+[bench.crl-ingest]
+script_file = "../benches/pki/crl-ingest.lua"
+description = "A fixed count of fresh CrlStore::add_der loads of a committed 1k, 10k or 100k-entry CRL"
+version = 1
+date = 2026-12-21
+changelog = [
+  { version = 1, date = 2026-12-21, note = "Added: the straumr-bench crl-ingest instrument over the committed CRL fixtures" },
+]
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }, { from_param = "evidence" }]
+params.size = { from = "data.fixtures.pki.crl", default = "10k", help = "the CRL fixture, by entry count" }
+params.crl = { from = "data.fixtures.pki.crl.{size}.crl", default_only = true, help = "the CRL (bound from size)" }
+params.count = { integer = "u64", min = 1, help = "loads in the window; unset, the script's per-size default" }
+
+[bench.crl-verify]
+script_file = "../benches/pki/crl-verify.lua"
+description = "A fixed count of verify_server_chain calls against a store holding a 1k, 10k or 100k-entry CRL, leaf absent or revoked"
+version = 1
+date = 2026-12-21
+changelog = [
+  { version = 1, date = 2026-12-21, note = "Added: the straumr-bench crl-verify instrument; absent must verify, revoked must fail CertificateRevoked" },
+]
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }, { from_param = "evidence" }]
+params.size = { from = "data.fixtures.pki.crl", default = "10k", help = "the CRL fixture, by entry count" }
+params.case = { from = "data.fixtures.pki.crl.{size}.leaf", default = "absent", help = "absent: a leaf the CRL does not list, must verify; revoked: the CRL's last entry, must fail CertificateRevoked" }
+params.root = { from = "data.fixtures.pki.crl.{size}.root", default_only = true, help = "the trust anchor (bound from size)" }
+params.intermediate = { from = "data.fixtures.pki.crl.{size}.intermediate", default_only = true, help = "the CRL issuer, sent after the leaf (bound from size)" }
+params.crl = { from = "data.fixtures.pki.crl.{size}.crl", default_only = true, help = "the CRL (bound from size)" }
+params.manifest = { from = "data.fixtures.pki.crl.{size}.manifest", default_only = true, help = "the fixture manifest with the verification instant (bound from size)" }
+params.count = { integer = "u64", min = 1, help = "verifications in the window; unset, the script's per-size default" }
+
+[bench.chain-verify]
+script_file = "../benches/pki/chain-verify.lua"
+description = "A fixed count of verify_server_chain calls over a committed linear, alternate-path or CRL-covered chain"
+version = 1
+date = 2026-12-21
+changelog = [
+  { version = 1, date = 2026-12-21, note = "Added: the straumr-bench chain-verify instrument over the committed chain fixtures" },
+]
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }, { from_param = "evidence" }]
+params.fixture = { from = "data.fixtures.pki.chain", default = "linear-4", help = "linear-4, linear-8: a straight chain; alternate: cross-signed intermediates that revisit an edge; crl-covered: a CRL on every edge" }
+params.kind = { from = "data.fixtures.pki.chain.{fixture}", default = "ecdsa", help = "the key type: ecdsa (P-256) or rsa (2048-bit); alternate and crl-covered have ecdsa only" }
+params.roots = { from = "data.fixtures.pki.chain.{fixture}.{kind}.roots", default_only = true, help = "the trust anchors (bound from fixture and kind)" }
+params.chain = { from = "data.fixtures.pki.chain.{fixture}.{kind}.chain", default_only = true, help = "the peer chain, leaf first (bound from fixture and kind)" }
+params.crls = { from = "data.fixtures.pki.chain.{fixture}.{kind}.crls", default_only = true, help = "the CRLs, possibly none (bound from fixture and kind)" }
+params.manifest = { from = "data.fixtures.pki.chain.{fixture}.{kind}.manifest", default_only = true, help = "the fixture manifest with the verification instant (bound from fixture and kind)" }
+params.count = { integer = "u64", min = 1, help = "verifications in the window; unset, the script's per-fixture default" }
+
+[bench.rsa-public-key]
+script_file = "../benches/pki/rsa-public-key.lua"
+description = "A fixed count of BoxedRsaPrivateKey::public_key calls on a committed 2048, 3072 or 4096-bit key"
+version = 1
+date = 2026-12-21
+changelog = [
+  { version = 1, date = 2026-12-21, note = "Added: the straumr-bench rsa-public-key instrument over the committed RSA keys" },
+]
+target = "straumr-bench"
+profile = "release"
+uses = ["build"]
+rustflags = [{ from_param = "build" }, { from_param = "evidence" }]
+params.bits = { from = "data.fixtures.rsa", default = "2048", help = "the key's modulus bits" }
+params.key = { from = "data.fixtures.rsa.{bits}", default_only = true, help = "the PKCS#1 PEM key (bound from bits)" }
+params.count = { integer = "u64", min = 1, help = "public_key calls in the window; unset, the script's per-size default" }

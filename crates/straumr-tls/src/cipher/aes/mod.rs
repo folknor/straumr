@@ -45,6 +45,33 @@ fn detect_backend() -> Backend {
     Backend::Software
 }
 
+/// The AES, GHASH and GCM kernels a key expanded now would get, as
+/// (primitive, kernel) pairs. GHASH and the fused GCM loop take their tier
+/// from the AES key's backend, so all three follow from `detect_backend`.
+#[cfg(straumr_bench)]
+pub(super) fn bench_kernels() -> [(&'static str, &'static str); 3] {
+    let (aes, ghash, gcm) = match detect_backend() {
+        Backend::Software => ("soft", "soft", "two-pass"),
+        #[cfg(target_arch = "x86_64")]
+        Backend::Hardware { wide: None } => ("aesni", "soft", "two-pass"),
+        #[cfg(target_arch = "x86_64")]
+        Backend::Hardware {
+            wide: Some(Tier::Xmm),
+        } => ("aesni-xmm", "clmul-xmm", "fused-xmm"),
+        #[cfg(target_arch = "x86_64")]
+        Backend::Hardware {
+            wide: Some(Tier::Ymm),
+        } => ("vaes-ymm", "vpclmul-ymm", "fused-ymm"),
+        #[cfg(target_arch = "x86_64")]
+        Backend::Hardware {
+            wide: Some(Tier::Zmm),
+        } => ("vaes-zmm", "vpclmul-zmm", "fused-zmm"),
+        #[cfg(target_arch = "aarch64")]
+        Backend::Hardware { .. } => ("armv8-aes", "pmull", "fused-pmull"),
+    };
+    [("aes", aes), ("ghash", ghash), ("gcm", gcm)]
+}
+
 mod sealed {
     pub trait Sealed {}
 }

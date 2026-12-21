@@ -318,6 +318,8 @@ pub(super) fn public_exponent_shape(e: &BoxedUint, policy: &RsaPolicy) -> bool {
 
 impl BoxedRsaPublicKey {
     fn from_checked_components(n: BoxedUint, e: BoxedUint) -> Self {
+        #[cfg(straumr_bench_counters)]
+        crate::bench_counters::pki::RSA_PUBLIC_KEY_BUILDS.add(1);
         let k = n.bit_len().div_ceil(8);
         let mont = BoxedMontModulus::new(&n);
         BoxedRsaPublicKey { n, e, mont, k }

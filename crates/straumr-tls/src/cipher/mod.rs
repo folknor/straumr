@@ -15,6 +15,34 @@ pub(crate) use aes::{Aes128, Aes256};
 pub use cbc::Cbc;
 pub use chacha20poly1305::ChaCha20Poly1305;
 pub use gcm::Gcm;
+
+/// The symmetric kernels this process dispatches to for long messages, as
+/// (primitive, kernel) pairs, under the active CPU profile (including any
+/// `STRAUMR_TEST_CPU` mask). Each name comes from the dispatcher's own
+/// probe, so it cannot drift from what the dispatch selects.
+#[cfg(straumr_bench)]
+pub(crate) fn bench_kernels() -> [(&'static str, &'static str); 6] {
+    let [aes, ghash, gcm] = aes::bench_kernels();
+    let poly1305 = poly1305::Poly1305::bench_kernel();
+    [
+        aes,
+        ghash,
+        gcm,
+        ("chacha20", chacha20::bench_kernel()),
+        ("poly1305", poly1305),
+        (
+            "chacha20poly1305",
+            // The stitched loop runs exactly where Poly1305's IFMA kernel can
+            // (`Poly1305::stitch_ready`), for messages of 1 KiB and more.
+            if poly1305 == "avx512ifma" {
+                "stitched-avx512ifma"
+            } else {
+                "two-pass"
+            },
+        ),
+    ]
+}
+
 /// Undoes an in-place transform of `region` unless [`commit`](Self::commit)
 /// is called: the one rule every stitched AEAD open follows.
 ///

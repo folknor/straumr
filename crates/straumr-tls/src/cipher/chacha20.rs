@@ -253,6 +253,20 @@ impl ChaCha20 {
             all(target_arch = "aarch64", target_feature = "neon")
         )))]
         let (done, mut block_counter) = (0, counter);
+        #[cfg(straumr_bench_counters)]
+        {
+            use crate::bench_counters::crypto as c;
+            #[cfg(target_arch = "x86_64")]
+            let wide = if simd512::supported() {
+                &c::CHACHA20_AVX512_BYTES
+            } else {
+                &c::CHACHA20_AVX2_BYTES
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let wide = &c::CHACHA20_NEON_BYTES;
+            wide.add(done as u64);
+            c::CHACHA20_SCALAR_BYTES.add((buf.len() - done) as u64);
+        }
         for block in buf[done..].chunks_mut(64) {
             let mut ks = self.block(nonce, block_counter);
             for (b, k) in block.iter_mut().zip(ks.iter()) {
@@ -266,6 +280,23 @@ impl ChaCha20 {
             block_counter = block_counter.wrapping_add(1);
         }
     }
+}
+
+/// The kernel [`ChaCha20::xor_ctr32`] picks for a long buffer under the
+/// active CPU profile.
+#[cfg(straumr_bench)]
+pub(super) fn bench_kernel() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    if simd512::supported() {
+        return "avx512-16way";
+    } else if simd::supported() {
+        return "avx2-8way";
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if neon::supported() {
+        return "neon-4way";
+    }
+    "scalar"
 }
 
 /// Whether `len` bytes starting at block `counter` stay within RFC 8439's

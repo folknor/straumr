@@ -119,15 +119,23 @@ impl Work {
         key: &AnyPublicKey,
         policy: &SignaturePolicy,
     ) -> Result<(), PathError> {
+        #[cfg(straumr_bench_counters)]
+        crate::bench_counters::pki::PATH_SPKI_ENCODINGS.add(1);
         let digest = crate::hash::sha256(&key.to_spki_der());
         if let Some((_, _, verdict)) = self
             .edges
             .iter()
             .find(|(i, k, _)| *i == child && *k == digest)
         {
+            #[cfg(straumr_bench_counters)]
+            crate::bench_counters::pki::SIGNATURE_MEMO_HITS.add(1);
             return verdict.clone();
         }
+        #[cfg(straumr_bench_counters)]
+        crate::bench_counters::pki::SIGNATURE_MEMO_MISSES.add(1);
         self.signatures.charge()?;
+        #[cfg(straumr_bench_counters)]
+        crate::bench_counters::pki::CERT_SIGNATURES_VERIFIED.add(1);
         let verdict = verify_cert_against_issuer(cert, key, policy);
         self.edges.push((child, digest, verdict.clone()));
         verdict
@@ -462,6 +470,8 @@ impl Verifier<'_> {
                     | PathError::ExactAnchorRequired
             )
         {
+            #[cfg(straumr_bench_counters)]
+            crate::bench_counters::pki::PATH_SPKI_ENCODINGS.add(1);
             let spki = leaf.key.to_spki_der();
             if !self
                 .roots

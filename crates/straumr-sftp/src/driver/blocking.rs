@@ -13,7 +13,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::pin::pin;
 use std::process::{Child, Command};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, WaitTimeoutResult};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -79,10 +79,20 @@ impl Shared {
         guard: MutexGuard<'a, State>,
         left: Duration,
     ) -> MutexGuard<'a, State> {
+        self.wait_for(guard, left).0
+    }
+
+    /// Wait for a change for at most `left`, and say whether the time ran
+    /// out. A return before the timeout is a notification or a spurious
+    /// wake-up; the condition variable does not tell them apart.
+    fn wait_for<'a>(
+        &self,
+        guard: MutexGuard<'a, State>,
+        left: Duration,
+    ) -> (MutexGuard<'a, State>, WaitTimeoutResult) {
         self.changed
             .wait_timeout(guard, left)
             .unwrap_or_else(PoisonError::into_inner)
-            .0
     }
 
     fn hand_over(&self, state: &mut State, session: &mut Session) {
@@ -534,20 +544,42 @@ impl Sftp {
         spawn("sftp-stderr", move || {
             let mut buf = [0; crate::limits::STDERR_BUFFER];
             let mut backoff = crate::process::Backoff::default();
+            // Published before each wait, and on the way out when it drops,
+            // where the worker is awake anyway.
+            #[cfg(straumr_bench_counters)]
+            let mut tally = crate::bench_counters::StderrTally::default();
             loop {
                 if shared.lock().stop {
                     return;
                 }
                 let read = retry(|| stderr.read(&mut buf));
+                #[cfg(straumr_bench_counters)]
+                {
+                    tally.reads += 1;
+                }
                 if read
                     .as_ref()
                     .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
                 {
+                    #[cfg(straumr_bench_counters)]
+                    {
+                        tally.would_block += 1;
+                        tally.publish();
+                    }
                     let state = shared.lock();
                     if state.stop {
                         return;
                     }
-                    drop(shared.wait_until(state, backoff.next()));
+                    // Whether the wait timed out is evidence only: the loop
+                    // reads again either way.
+                    let (state, _waited) = shared.wait_for(state, backoff.next());
+                    drop(state);
+                    #[cfg(straumr_bench_counters)]
+                    if _waited.timed_out() {
+                        tally.timed_out += 1;
+                    } else {
+                        tally.returned += 1;
+                    }
                     continue;
                 }
                 backoff = crate::process::Backoff::default();

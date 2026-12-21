@@ -8,6 +8,14 @@
 extern crate alloc;
 #[cfg_attr(test, macro_use)]
 extern crate std;
+// The benchmark instruments' way in (devtools/bench), compiled only when a
+// bench's rustflags pass the cfg: `bench`, the CPU mask outside tests and
+// the selected-kernel report; `bench_counters`, event counters for the
+// evidence arms. No other build has either module.
+#[cfg(straumr_bench)]
+pub mod bench;
+#[cfg(straumr_bench_counters)]
+pub mod bench_counters;
 pub mod bignum;
 mod cipher;
 mod cpu;
