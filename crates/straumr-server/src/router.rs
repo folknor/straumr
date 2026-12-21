@@ -1,6 +1,6 @@
 //! Method and raw path matching, with named segment captures.
 
-use crate::{RequestHead, Response};
+use crate::{Method, MethodSet, RequestHead, Response};
 use std::collections::BTreeSet;
 
 /// A route table with literal segments and `:name` captures.
@@ -110,15 +110,8 @@ impl<T> Router<T> {
     /// Match the request, or produce the 404 or 405 response.
     #[allow(clippy::result_large_err)]
     pub fn resolve<'a>(&'a self, request: &RequestHead<'a>) -> Result<Matched<'a, T>, Response> {
-        self.lookup(request, false)
-    }
-    #[allow(clippy::result_large_err)]
-    pub(crate) fn lookup<'a>(
-        &'a self,
-        request: &RequestHead<'a>,
-        fallback: bool,
-    ) -> Result<Matched<'a, T>, Response> {
-        let mut allowed = BTreeSet::new();
+        let mut allowed = MethodSet::EMPTY;
+        let mut extensions = BTreeSet::new();
         let mut best = None;
         for route in &self.routes {
             let mut path = request.path();
@@ -156,13 +149,16 @@ impl<T> Router<T> {
                 }
             }) && done;
             if matches {
-                allowed.insert(route.method.as_str());
-                if fallback && route.method == "GET" {
-                    allowed.insert("HEAD");
+                let method = Method::from_bytes(route.method.as_bytes());
+                let methods = MethodSet::EMPTY.with(method);
+                if method == Method::Other {
+                    extensions.insert(route.method.as_str());
+                } else {
+                    allowed = allowed.union(methods);
                 }
                 let exact = request.method_str() == route.method;
                 let rank = (rank, exact);
-                if (exact || (fallback && request.method_str() == "HEAD" && route.method == "GET"))
+                if (exact || (method != Method::Other && methods.allows(request.method())))
                     && best.as_ref().is_none_or(|(previous, _)| rank > *previous)
                 {
                     best = Some((
@@ -178,9 +174,17 @@ impl<T> Router<T> {
         if let Some((_, matched)) = best {
             return Ok(matched);
         }
-        if allowed.is_empty() {
+        if allowed.is_empty() && extensions.is_empty() {
             return Err(Response::new(404));
         }
-        Err(Response::new(405).header("allow", allowed.into_iter().collect::<Vec<_>>().join(", ")))
+        let mut value = Vec::new();
+        allowed.write_allow(&mut value);
+        for name in extensions {
+            if !value.is_empty() {
+                value.extend_from_slice(b", ");
+            }
+            value.extend_from_slice(name.as_bytes());
+        }
+        Err(Response::new(405).header("allow", value))
     }
 }

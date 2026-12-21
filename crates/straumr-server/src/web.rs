@@ -726,7 +726,7 @@ impl App {
         if head.header("content-encoding").is_some() {
             return Err(Box::new(Response::new(415)));
         }
-        let matched = self.routes.lookup(&head, true).map_err(Box::new)?;
+        let matched = self.routes.resolve(&head).map_err(Box::new)?;
         let (limit, handler) = matched.value;
         if head.content_length().is_some_and(|n| n > *limit)
             || req.body.known.is_some_and(|n| n > *limit)

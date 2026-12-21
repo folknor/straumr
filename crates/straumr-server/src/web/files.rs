@@ -2,7 +2,7 @@
 //! by a trusted publisher. Replace files atomically and refresh precompressed
 //! siblings together. Disk access is blocking, use a sync route or offload.
 use super::{Reply, coding::score, headers::unique};
-use crate::{RequestHead, Response};
+use crate::{Method, MethodSet, RequestHead, Response};
 #[cfg(any(unix, windows))]
 use std::io::{self, Read, Seek};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -101,8 +101,11 @@ impl Meta<'_> {
             }
             r
         };
-        if !matches!(h.method(), crate::Method::Get | crate::Method::Head) {
-            return (Response::new(405).header("allow", "GET, HEAD"), None);
+        const METHODS: MethodSet = MethodSet::of(&[Method::Get]);
+        if !METHODS.allows(h.method()) {
+            let mut allow = Vec::new();
+            METHODS.write_allow(&mut allow);
+            return (Response::new(405).header("allow", allow), None);
         }
         let precondition_failed = if h.header("if-match").is_some() {
             !tags(h, "if-match", &self.tag, true)

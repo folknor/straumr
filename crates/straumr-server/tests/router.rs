@@ -6,14 +6,23 @@ fn test_routes_match_method_and_path_and_report_allow() {
     router.insert("GET", "/bench/:name", "read");
     router.insert("POST", "/bench/:name", "write");
     router.insert("GET", "/bench/latest", "latest");
+    router.insert("HEAD", "/bench/:name", "metadata");
+    router.insert("PROPFIND", "/bench/:name", "properties");
     for (request, expected) in [
         ("GET /bench/latest?probe=abc", Some(("latest", vec![]))),
         (
             "POST /bench/a%2Fb",
             Some(("write", vec![("name", "a%2Fb")])),
         ),
+        ("HEAD /bench/latest", Some(("latest", vec![]))),
+        ("HEAD /bench/x", Some(("metadata", vec![("name", "x")]))),
+        (
+            "PROPFIND /bench/x",
+            Some(("properties", vec![("name", "x")])),
+        ),
         ("GET /unknown", None),
         ("PUT /bench/x", None),
+        ("propfind /bench/x", None),
     ] {
         let mut conn = ServerConn::new();
         let wire = format!("{request} HTTP/1.1\r\nHost: example\r\n\r\n");
@@ -26,9 +35,12 @@ fn test_routes_match_method_and_path_and_report_allow() {
                 assert_eq!(*route.value, value);
                 assert_eq!(route.params, params);
             }
-            (Err(response), None) if request.starts_with("PUT") => {
+            (Err(response), None) if request.ends_with("/bench/x") => {
                 assert_eq!(response.status(), 405);
-                assert_eq!(response.header_value("allow"), Some(&b"GET, POST"[..]));
+                assert_eq!(
+                    response.header_value("allow"),
+                    Some(&b"GET, HEAD, POST, PROPFIND"[..])
+                );
             }
             (Err(response), None) => assert_eq!(response.status(), 404),
             _ => panic!("unexpected route result"),
@@ -55,5 +67,30 @@ fn asterisks_remain_literal_in_the_standalone_router() {
             panic!()
         };
         assert_eq!(router.resolve(&head).ok().map(|r| *r.value), value);
+    }
+}
+
+#[test]
+fn get_only_route_allows_and_advertises_head() {
+    let mut router = Router::default();
+    router.insert("GET", "/file", 1);
+    for method in ["HEAD", "PUT"] {
+        let mut conn = ServerConn::new();
+        let wire = format!("{method} /file HTTP/1.1\r\nHost: example\r\n\r\n");
+        assert_eq!(conn.feed(wire.as_bytes()), wire.len());
+        let ServerEvent::Request(head) = conn.poll().unwrap() else {
+            panic!("expected request head");
+        };
+        match router.resolve(&head) {
+            Ok(route) => {
+                assert_eq!(method, "HEAD");
+                assert_eq!(*route.value, 1);
+            }
+            Err(response) => {
+                assert_eq!(method, "PUT");
+                assert_eq!(response.status(), 405);
+                assert_eq!(response.header_value("allow"), Some(&b"GET, HEAD"[..]));
+            }
+        }
     }
 }

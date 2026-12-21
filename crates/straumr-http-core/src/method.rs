@@ -252,6 +252,20 @@ impl MethodSet {
         self.bits & (1 << method.index()) != 0
     }
 
+    /// Whether a method is allowed, including HEAD when GET is present.
+    /// Callers that store extension method names must match those names exactly.
+    ///
+    /// ```
+    /// use straumr_http_core::{Method, MethodSet};
+    ///
+    /// assert!(MethodSet::of(&[Method::Get]).allows(Method::Head));
+    /// assert!(!MethodSet::of(&[Method::Head]).allows(Method::Get));
+    /// ```
+    #[must_use]
+    pub const fn allows(&self, method: Method) -> bool {
+        self.contains(method) || (matches!(method, Method::Head) && self.contains(Method::Get))
+    }
+
     /// The methods in either set.
     ///
     /// # Examples
@@ -298,7 +312,7 @@ impl MethodSet {
         ALL.into_iter().filter(move |m| set.contains(*m))
     }
 
-    /// Appends the registered members to `out` as an `Allow` field value,
+    /// Appends the allowed registered methods to `out` as an `Allow` field value,
     /// in [`Method::index`] order, separated by `", "`. `Other` is left out
     /// (it has no name to write).
     ///
@@ -309,11 +323,15 @@ impl MethodSet {
     ///
     /// let mut out = Vec::new();
     /// MethodSet::of(&[Method::Options, Method::Get, Method::Other]).write_allow(&mut out);
-    /// assert_eq!(out, b"GET, OPTIONS");
+    /// assert_eq!(out, b"GET, HEAD, OPTIONS");
     /// ```
     pub fn write_allow(&self, out: &mut Vec<u8>) {
         let mut first = true;
-        for name in self.iter().filter_map(|m| m.as_str()) {
+        for name in ALL
+            .into_iter()
+            .filter(|&method| self.allows(method))
+            .filter_map(|method| method.as_str())
+        {
             if !first {
                 out.extend_from_slice(b", ");
             }
