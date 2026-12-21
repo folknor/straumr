@@ -109,7 +109,22 @@ pub use url::Url;
     feature = "high-level-client",
     any(feature = "blocking", feature = "tokio")
 ))]
+mod error;
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
+pub use error::{Error, ErrorKind, Result, SocksReply};
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
 mod request;
+#[cfg(all(
+    feature = "high-level-client",
+    any(feature = "blocking", feature = "tokio")
+))]
+use clock::after;
 #[cfg(all(
     feature = "high-level-client",
     any(feature = "blocking", feature = "tokio")
