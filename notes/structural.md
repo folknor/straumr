@@ -589,17 +589,6 @@ the AES-CBC and AES-GCM envelope choice, and PKCS#7 padding. It depends on
 Move: `x509/pkcs8/encrypted.rs`, or a top-level `pkcs8/`, returning
 `Zeroizing<Vec<u8>>`. `kdf/` is then HKDF and PBKDF2, as its name says.
 
-## STR-030 - `zeroize.rs` depends on `bignum` and `ct`
-
-Reported by the tls-crypto-sym hunter.
-
-`zeroize.rs:118` implements `DefaultIsZeroes for crate::bignum::Uint<LIMBS>`,
-with an `unsafe` byte wipe justified by `Uint`'s layout, and `:134` does the same
-for `ct::Choice`. A support primitive that must know the layout of an asymmetric
-type is an edge pointing the wrong way. Move: those impls go into
-`bignum/uint.rs` and `ct/mod.rs`. The coherence rules allow it, since the trait
-is local.
-
 ## STR-031 - Secret containers have four owners, plus hand-placed wipes
 
 Reported by the tls-crypto-sym hunter.

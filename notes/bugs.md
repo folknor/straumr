@@ -198,35 +198,6 @@ Fix proposed: make the checked constructor the public one and the unchecked one
 the checked constructor can mint. The wider pattern of public API that exists
 only under `cfg(test)` is filed in `structural.md`.
 
-## BUG-055 - TLS 1.3 send_key_update rotates the write key even when the KeyUpdate was not emitted
-
-Reported by the BUG-008 spar.
-
-The question: is the new write key installed only after the peer has been told?
-`send_key_update` in `tls/conn/client.rs` (around `:2206`) and
-`tls/conn/server.rs` (around `:1755`) emits the `KeyUpdate` through the
-error-latching path and then installs the next secret and crypter
-unconditionally. If the emit fails (the old key at its per-key ceiling), the
-engine switches keys that the peer never heard about. An application send can
-then queue data under the new key and still return `TooManyRecords`. The
-regression `write_past_the_cap_reports_instead_of_dropping` in
-`tls/conn/mod.rs` checks only the returned error, so it misses that state. Fix:
-propagate the emit failure before rotating, and test that no record follows a
-failed update.
-
-## BUG-056 - TLS 1.3 rekey cadence is checked once per write, not per fragment
-
-Reported by the BUG-008 spar.
-
-The question: does `KEY_UPDATE_SOFT_LIMIT` bound the records sent per key
-generation? The client and server check the threshold once, before an
-application write (`tls/conn/client.rs` around `:1885`, and the server's
-counterpart). The common path in `tls/conn/common.rs` (around `:530`) can then
-emit many fragments from that one write. So a single large write can overshoot
-the cadence, run into the hard per-key ceiling, and queue a prefix before it
-reports failure. Fix: check the cadence per fragment and rotate before the
-fragment that reaches it.
-
 ## BUG-009 - Policy processing ignores self-issued certificates; three self-issued answers
 
 Reported by the tls-pki hunter.
@@ -521,14 +492,6 @@ Owner proposed: the engine, which already implements the close-delimited rule.
 Delete the 505 override, or, if 505 is the policy, make it an engine option
 that every driver gets. Then `compress` can drop its version check.
 
-## BUG-022 - HEAD response body suppression is decided in three layers
-
-The web driver and stub each check the request method before producing a
-response body. The HTTP core engine separately uses the method to select
-`Encoder::Discard`, but still returns `BodyPlan::Stream` for streaming
-responses. Decide how the engine can tell drivers to skip a body producer
-while preserving response framing and completing the stream state.
-
 ## BUG-023 - The server ignores `x-gzip`; three content-coding negotiations break ties differently
 
 Reported by the server hunter, with the client side from the http-client
@@ -746,29 +709,6 @@ mappings become total matches on those methods, so adding a variant forces a
 decision in one place. The PAC fetch calls a typed helper returning `Fetched |
 Unreachable | Failed(Cause)`.
 
-## BUG-032 - A configured SOCKS4 password is silently dropped; logins are validated only at use
-
-Reported by the proxy hunter.
-
-What makes a login usable is decided lazily, in a different place for each
-wire format:
-- Basic: no `:` and no control bytes, in `Proxy::basic_authorization`, only
-  when a value is built. So a bad Basic login is discovered after the TCP
-  connect.
-- SOCKS5: user length 1..=255 and password length ≤255, in `Handshake::with`,
-  and again with `Protocol` errors in `socks()`.
-- SOCKS4: no NUL in the user. The password is silently dropped, so a
-  configured password is never reported as unused.
-- Digest: the user must be UTF-8 (`digest.rs:339`).
-- NTLM and SSPI: user and password must be UTF-8. The `DOMAIN\user` or UPN
-  split is done separately (`auth::windows_account`, called from both
-  `ntlm.rs` and `sspi.rs`).
-
-Owner proposed: a validated `Login` with per-scheme views (`basic() ->
-Result<BasicPair>`, `socks5() -> Result<Socks5Login>`, `windows() ->
-Result<WindowsAccount>`), built once at `Proxy` construction, so an unusable
-login is rejected before any dial.
-
 ## BUG-033 - Two `Proxy-Authenticate` parsers disagree, so a malformed field can still offer NTLM
 
 Reported by the proxy hunter.
@@ -885,33 +825,22 @@ that is threaded through `from_process` → `start` → `Client::start` →
 `ssh::startup_error` (`client.rs:99`, `blocking.rs:559`, `tokio.rs:420`), and
 the four wrappers collapse into one.
 
-## BUG-039 - TLS 1.2 drops record-write and close_notify failures that TLS 1.3 latches
+## BUG-139 - PKCS#1 private-key parser allocates before checking public exponent width
 
-Reported by the tls-handshake hunter.
+In `crates/straumr-tls/src/rsa/boxed.rs`,
+`BoxedRsaPrivateKey::from_pkcs1_der_with_policy` converts the public
+exponent INTEGER to a `BoxedUint` before checking
+`RsaPolicy::max_exponent_bits`. Apply the policy to the borrowed DER
+magnitude before constructing the exponent.
 
-- `record12.rs:183 emit_plain` drops `write_record` errors (`drop(...)`),
-  where the 1.3 core latches them in `write_error`. It is unreachable today,
-  because fragmentation keeps payloads small, but the failure policy differs by
-  version without explanation.
-- `record12.rs:215 send_close_notify` drops the `emit_alert` result. A
-  close_notify that failed to encrypt (at the sequence cap) vanishes silently.
-  In 1.3 the same failure is latched and surfaced.
+## BUG-127 - A late body call from one HTTP/1.1 exchange can act on the next one
 
-## BUG-064 - Saturating byte range endpoints can hide reversed bounds
+Reported by the BUG-022 implementer.
 
-The single-range parser in `straumr-server/src/web/conditional.rs` saturates
-each decimal endpoint at `u64::MAX` before comparing the bounds. For
-`bytes=18446744073709551617-18446744073709551616` both endpoints become equal,
-so a reversed range is treated as unsatisfiable (416) instead of ignored
-like an ordinary reversed range. Compare the decimal bounds at their original
-precision before clamping to the representation length.
+`ServerConn::send_body` and `end_body` act on whatever response is
+currently streaming. A caller that issues one late, after its own exchange
+finished, lands it on the next pipelined exchange's streamed response. This
+predates BUG-022's change, which only made answers without content refuse
+body calls after the head. Rejecting a stale call needs a writer or token
+scoped to each exchange (`crates/straumr-http-core/src/server.rs`).
 
-## BUG-118 - PKCS#1 public exponent allocates before its width check
-
-`BoxedRsaPublicKey::from_pkcs1_der_with_policy` in
-`crates/straumr-tls/src/rsa/boxed.rs` constructs a `BoxedUint` from the
-full public exponent INTEGER before `validate_public_exponent` checks
-`RsaPolicy::max_exponent_bits`. An otherwise valid modulus can therefore
-be followed by a large canonical exponent that allocates a limb vector
-before rejection. Check the exponent's DER bit length against the policy
-before constructing it.

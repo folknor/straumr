@@ -300,48 +300,6 @@ OCSP responder). Delete branch (3) and call the shared function on every
 platform. `Extra.issues` is computed by the shared predicate, and the pin
 semantics are stated once.
 
-## CON-015 - "Does this certificate permit purpose P?" (EKU)
-
-Reported by the tls-pki hunter.
-
-Sites: the `enforce_constraints` CA branch (accepts anyEKU), its leaf branch
-(does not accept anyEKU), `enforce_anchor_constraints` (accepts anyEKU), and
-`x509/ocsp.rs:677` (OCSPSigning, no anyEKU). The `ChainPurpose -> OID` mapping
-is written out twice (`verify.rs:534` and `:645`). `ANY_EXTENDED_KEY_USAGE` is a
-local const in `verify.rs:512`, not in `oid`.
-
-They agree today. Accepting anyEKU on CAs but not on leaves is a deliberate
-policy that lives in nobody's type.
-
-Owner proposed: `ChainPurpose::required_eku()` plus
-`ExtendedKeyUsage::permits(purpose, Role)`.
-
-## CON-016 - "Is a dated object current at `now`?"
-
-Reported by the tls-pki hunter.
-
-Sites:
-1. `Validity::accepts` (`x509/time.rs:353`): `nb <= now <= na`, inclusive at
-   both ends, compared by components.
-2. CRL currency in `check_revocation` (`verify.rs:445-457`) reuses (1) via the
-   hack `Validity::new(this_update, n.clone())` when nextUpdate is absent, so
-   it is inclusive at `nextUpdate`.
-3. x509 OCSP freshness (`x509/ocsp.rs:720-756`): `thisUpdate <= now <
-   nextUpdate`, exclusive at nextUpdate, compared in unix seconds through
-   `to_unix_checked`, with an optional `max_age`.
-4. OCSP responder certificate validity uses (1).
-5. macOS leaf-as-anchor validity uses (1) (`system/macos.rs:184`). Windows
-   defers to CryptoAPI.
-6. `decode_checked` checks "notBefore <= notAfter" via
-   `valid.accepts(&valid.not_before)` (`x509/cert.rs:466`).
-
-They disagree: a CRL and an OCSP response with the same `nextUpdate` disagree
-at that exact second, and CRLs have no max-age at all.
-
-Owner proposed: one `Freshness`/`Window` type in `x509::time`
-(`Window::{closed(a, b), open_end(a), until(a, max_age)}`) with a single
-`contains(now)`. The CRL and OCSP paths then state which window they use.
-
 ## CON-017 - "Was the OCSP response signed by the issuer or by a delegated responder?"
 
 Reported by the tls-pki hunter.
@@ -612,16 +570,6 @@ Reported by the tls-crypto-sym hunter.
 2^32 inline; the x86 kernels via `Lanes::add32`; and the aarch64 kernel in
 `clmul.rs`. Owner proposed: a `GcmCounter(u128)` with `advance(n)`, so the tail
 formula cannot be got wrong separately.
-
-## CON-031 - Acceptable PBES2 salt and iteration counts differ by direction
-
-Reported by the tls-crypto-sym hunter.
-
-`encrypt` requires `salt_len >= 8` and `iterations != 0`
-(`pbes2.rs:237-250`). `decrypt` accepts any non-empty salt and checks
-iterations against `Pbes2Limits` (`pbes2.rs:112-138`, `parse_kdf_algid`). The
-asymmetry is documented, but it is two policies for one question. Owner
-proposed: `Pbes2Limits` carries `min_salt_len` and both directions apply it.
 
 ## CON-032 - What a stitched AEAD does on a failed open, twice, and not unwind-safe
 
@@ -927,15 +875,6 @@ maps it to `Protocol` and rejects unknown values again, spelling `b"h2"` twice
 Owner proposed: `Protocol::alpn()` and `Protocol::from_alpn()`, plus a
 TLS-layer guarantee that the result is in the offer (which straumr-tls should
 enforce itself, if it does not already).
-
-## CON-049 - The cross-origin User-Agent rule is written twice
-
-Reported by the http-client hunter, as a smell.
-
-`follow` adds `User-Agent` after leaving the origin only if the value is not
-sensitive (`client.rs:469-473`), and the cross-origin scrub separately keeps
-`USER_AGENT` only if it is not sensitive. Same rule, two sites. The redirect
-policy extraction in `structural.md` would own it.
 
 ## CON-050 - How a head error and a head timeout are presented
 

@@ -626,22 +626,6 @@ return, so the hybrid key-share combiner takes a single input type. An
 signatures. The `EcKey::P256(..)` split from the `CurveArith` entry in
 `structural.md` would make the curve check a compile-time one.
 
-## TYP-029 - ML-KEM parameter sets as loose const generics and literals
-
-Reported by the tls-crypto-asym hunter.
-
-`kem::keygen::<3, 2>`, `kem::encaps::<3, 2, 2, 10, 4>`, `kem::decaps::<3, 2, 2,
-10, 4>`, `kem::ct_bytes(3, 10, 4)` and `kem::ek_bytes(3)`
-(`mlkem/mod.rs:47-51, 122, 145, 261`). `384 * 3` appears as a literal three
-times (`:124, :132, :173`). `const POLYBYTES_LOCAL: usize = 384` at `:290`
-shadows `indcpa::POLYBYTES`. `kem.rs:28 MAX_CT_BYTES = 1568` is ML-KEM-1024's
-size, kept for a parameter set that does not exist. Five positional `usize`
-generics invite transposing `ETA1`/`ETA2` or `DU`/`DV`.
-
-Shape proposed: `trait ParamSet { const K, ETA1, ETA2, DU, DV; }` with `struct
-MlKem768;`. The sizes become associated consts, `kem` and `indcpa` take `<P:
-ParamSet>`, and the 384-byte offsets come from `P`.
-
 ## TYP-030 - Key-policy rejections flatten to `Malformed`
 
 Reported by the tls-crypto-asym hunter.
@@ -691,16 +675,6 @@ Reported by the tls-crypto-asym hunter, as lower priority.
 class by which method it calls. The hunter found no misuse. Shape proposed: a
 `Public<T>` / `Secret<T>` wrapper on the exponent argument, so a wrong choice
 is a compile error.
-
-## TYP-033 - EC key generation loops forever on a stuck RNG
-
-Reported by the tls-crypto-asym hunter.
-
-`BoxedEcdsaPrivateKey::generate` and `BoxedEcdhPrivateKey::generate` loop
-forever on a stuck RNG. This is documented, and the hunter finds it acceptable.
-Shape proposed: a `try_generate` that bounds the retries (with P(reject) < 1/2
-per draw, 128 draws is a 2^-128 false failure) and returns `RngError`, turning a
-hang into a typed failure.
 
 ## TYP-034 - The AES key schedule as `(&[u8], usize)`
 
@@ -821,19 +795,6 @@ a request line become different values, so the overlap cannot exist. An
 ...), which is also the natural home for the reasons `can_send()` folds into one
 `bool` (CON-042). A `LimitKind` enum.
 
-## TYP-043 - Limits that serve two meanings
-
-Reported by the http-core hunter.
-
-`max_start_line` also bounds the chunk-size line (`limits.rs:302`).
-`max_header_bytes` also bounds the total of chunk extensions (`error.rs:146`)
-and the total of interim heads (`client.rs:1136`). A caller who tightens header
-bytes against header floods changes the chunk-extension budget without knowing.
-The proxy's `head()` shows the confusion from outside: it passes a byte count
-as the header-field count (`try_with_max_headers(self.limits.head.min(65_536))`).
-Shape proposed: each budget gets its own named field. Defaults may still derive
-from the others, as `trailer_bytes: None` already does.
-
 ## TYP-045 - HTTP client body limits: four interchangeable `u64`s and two countdowns
 
 Reported by the http-client hunter.
@@ -849,26 +810,6 @@ Nothing stops one being passed for another. `Response::poll_read` also treats
 Shape proposed: `WireBytes` / `DecodedBytes` newtypes, or one `BodyLimits {
 wire, decoded, buffered }` that `Request` overrides as a whole. One `BodyBudget`
 with a typed "short" versus "over" outcome.
-
-## TYP-046 - The HTTP client scheme policy as two mutually exclusive bools
-
-Reported by the http-client hunter.
-
-`https_only` and `https_or_loopback` (`client.rs:49-51`) are rejected together at
-run time by `validate()` (line 101). Shape proposed: `enum SchemePolicy { Any,
-HttpsOnly, HttpsOrLoopback }`, which cannot hold the bad pair.
-
-## TYP-047 - "Off" with two spellings in the HTTP client config
-
-Reported by the http-client hunter.
-
-`pool_idle == 0` is folded into `max_idle_per_host = 0` in `Client::new`
-(`client.rs:209-212`), so two knobs mean "no reuse". `ping_interval: Some(0)`
-means off in `tick` (`session.rs:728`), and so does `None`. `validate` checks
-`ping_timeout` only when the interval is `Some`, so `Some(0)` with a zero
-timeout passes. `Redirect::Follow(0)` and `SameOrigin(0)` are invalid and are
-rejected at run time. Shape proposed: `Option<NonZero...>` and nonzero-only
-`Option<Duration>`, and `Redirect::Follow(NonZeroUsize)`.
 
 ## TYP-048 - The HTTP/1 exchange is keyed by a fake HTTP/2 stream id
 
@@ -904,18 +845,6 @@ which get no flag only because they come last. Inserting any synthesised field
 earlier would shift every flag onto the wrong field. Shape proposed: carry the
 flag in the field (`(name, value, Sensitivity)` or `HeaderField::sensitive`).
 That also removes a `Vec<bool>` per request (see `performance.md`).
-
-## TYP-051 - A refused redirect comes back as an ordinary response
-
-Reported by the http-client hunter.
-
-`follow()` (`client.rs:540-597`): under `Redirect::Follow`, if `allowed` is
-false (cross-origin with a body, or `SameOrigin` leaving the origin) or the body
-cannot be replayed, the 3xx comes back as a normal `Response`. The caller cannot
-tell "the policy refused" from "this was the final answer". Shape proposed: a
-typed outcome, such as `Response::redirect_refused: Option<RedirectRefusal>`,
-or an error kind. The redirect-policy extraction in `structural.md` makes it a
-`RedirectStep::Refused(reason)`.
 
 ## TYP-052 - `straumr_http::Target` encodes a proxy concept as `tunnel: bool`
 
@@ -1062,20 +991,6 @@ Closing { since } | Closed { by: ClosedBy, transport: TransportEnd }` with
 `ClosedBy = PeerClose | Failed(WsError) | Wiped`. `state()`, `can_send` and
 `should_close_transport` become matches on it. The hunter calls this the
 `ed029df` move applied to ws, and CON-060's closing machine extends it.
-
-## TYP-062 - Millisecond sentinels in one `u64`
-
-Reported by the ws hunter.
-
-`keepalive.rs:250` (`UNSET = u64::MAX`), `Clock` (all ten fields), `ms()`
-(`305`), and `Ending.timeout/at` (`ending.rs:21-24`). `take_close_timeout`
-(`conn.rs:2008`) has to turn `UNSET - 1` ("Duration::MAX") back into `UNSET`
-("off"): two sentinel meanings in one `u64`. `on_time` clamps `now` to `UNSET -
-1` so that a real time can never look like "unset". The comment says plain
-`u64` keeps `Connection` small, but `Option<NonZeroU64>`-style niches cost
-nothing, and the 512-byte size test (`lib.rs:155`) would still pass. Shape
-proposed: `Option<Millis>` for instants, and `enum Timeout { Off,
-After(Millis) }` for settings.
 
 ## TYP-063 - Role and mask source as two fields that must agree
 
@@ -1319,25 +1234,6 @@ cannot fail during encoding and leaves no entry point that could forget the
 check. It owns `parent()`, `file_name()`, `ancestors()`, `join(&RemoteName)` and
 `Display`. `SymlinkTarget` (opaque bytes, which may be relative or dangling) for
 the symlink target, so the compiler catches a swap.
-
-## TYP-080 - SFTP status codes as `u32`
-
-Reported by the sftp hunter.
-
-`wire::status` is a module of `u32` constants. `Status.code: u32`,
-`Error::Status { code: u32 }` and `Error::status() -> Option<u32>` carry the
-value. Classification is by integer comparison at `client.rs:1323` (`ok`),
-`:375` (commit succeeded), `:384` (the temporary file is gone: OK or
-NO_SUCH_FILE), `:844` (fstat unsupported: FAILURE or OP_UNSUPPORTED), `:649, 781,
-995` (EOF), `session.rs:248, 266`, and `error.rs:175, 180, 295-300` (not found,
-permission denied, the `io::ErrorKind` mapping). `client.rs:530` mints its own
-`Error::Status { code: FAILURE, message: "exists and is not a directory" }`, a
-server status the server never sent.
-
-Shape proposed: a `#[non_exhaustive] enum StatusCode { Ok, Eof, NoSuchFile,
-..., Other(u32) }` with methods for these questions (`means_absent`,
-`means_unsupported`). `Error::Status` is constructed only from a real `Status`,
-and the client-made case becomes `Error::NotADirectory { path }`.
 
 ## TYP-081 - SFTP handles as `Vec<u8>`
 
