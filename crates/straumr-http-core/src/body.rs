@@ -1,10 +1,12 @@
 //! Body decoding (Content-Length, chunked, read-until-close) and encoding.
 
 use crate::{
+    BodyFraming,
     error::HttpError,
-    head::{BodyFraming, HeadKind, HeadScanner, Scan, find_line},
+    grammar::{hex_value, is_ows, is_tchar, skip_ows, skip_value},
     limits::Limits,
-    scan::{hex_value, is_ows, is_tchar, push_decimal, push_hex, skip_ows, skip_value},
+    parse::scanner::{HeadKind, HeadScanner, Scan, find_line},
+    wire::push_hex,
     write::Output,
 };
 
@@ -399,13 +401,55 @@ pub(crate) fn parse_chunk_line(line: &[u8]) -> Result<(u64, usize), HttpError> {
     Ok((size, line.len() - digits))
 }
 
+/// Bytes still owed by a fixed-length body. A transform that changes the
+/// wire length can check the original producer with an independent counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BodyLength(u64);
+
+impl BodyLength {
+    /// Start a body with the given declared length.
+    #[must_use]
+    pub const fn new(declared: u64) -> Self {
+        Self(declared)
+    }
+
+    /// Bytes still required before the body can end.
+    #[must_use]
+    pub const fn remaining(self) -> u64 {
+        self.0
+    }
+
+    /// Count a block, leaving the counter unchanged on overrun.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpError::BodyLengthMismatch`] if the block exceeds the bytes left.
+    pub fn consume(&mut self, bytes: usize) -> Result<(), HttpError> {
+        self.0 = self
+            .0
+            .checked_sub(bytes as u64)
+            .ok_or(HttpError::BodyLengthMismatch)?;
+        Ok(())
+    }
+
+    /// Check the producer's end of body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpError::BodyLengthMismatch`] if bytes are still owed.
+    pub fn finish(self) -> Result<(), HttpError> {
+        if self.0 == 0 {
+            Ok(())
+        } else {
+            Err(HttpError::BodyLengthMismatch)
+        }
+    }
+}
+
 /// How an outgoing body is written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Encoder {
-    /// Exactly `remaining` more bytes.
-    Length {
-        remaining: u64,
-    },
+    Length(BodyLength),
     Chunked,
     /// HTTP/1.0 peer and unknown length: raw bytes, end by closing.
     CloseDelimited,
@@ -422,12 +466,8 @@ impl Encoder {
         out: &mut O,
     ) -> Result<(), HttpError> {
         match self {
-            Self::Length { remaining } => {
-                let n = data.len() as u64;
-                if n > *remaining {
-                    return Err(HttpError::BodyLengthMismatch);
-                }
-                *remaining -= n;
+            Self::Length(length) => {
+                length.consume(data.len())?;
                 out.put(data);
             }
             Self::Chunked => {
@@ -448,30 +488,13 @@ impl Encoder {
 
     pub(crate) fn finish<O: Output + ?Sized>(&mut self, out: &mut O) -> Result<(), HttpError> {
         match self {
-            Self::Length { remaining } if *remaining != 0 => Err(HttpError::BodyLengthMismatch),
+            Self::Length(length) => length.finish(),
             Self::Chunked => {
                 out.put(b"0\r\n\r\n");
                 Ok(())
             }
             _ => Ok(()),
         }
-    }
-}
-
-/// Writes the framing header line(s) for a body.
-pub(crate) fn push_framing<O: Output + ?Sized>(
-    out: &mut O,
-    encoder: Encoder,
-    declared_len: Option<u64>,
-) {
-    match (encoder, declared_len) {
-        (Encoder::Chunked, _) => out.put(b"transfer-encoding: chunked\r\n"),
-        (_, Some(n)) => {
-            out.put(b"content-length: ");
-            push_decimal(out, n);
-            out.put(b"\r\n");
-        }
-        _ => {}
     }
 }
 
@@ -656,7 +679,7 @@ mod tests {
     #[test]
     fn test_encoder_length_mismatch() {
         let mut out = Vec::new();
-        let mut e = Encoder::Length { remaining: 3 };
+        let mut e = Encoder::Length(BodyLength::new(3));
         assert_eq!(
             e.write(b"abcd", &mut out),
             Err(HttpError::BodyLengthMismatch)

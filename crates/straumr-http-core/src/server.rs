@@ -3,23 +3,19 @@
 use alloc::vec::Vec;
 
 use crate::{
-    CloseReason, Persistence,
-    body::{BodyToken, Decoder, Encoder, Step, push_framing},
+    CloseReason, Headers, HttpDate, HttpError, Limits, Method, Persistence, RequestHead, Response,
+    Version,
+    body::{BodyLength, BodyToken, Decoder, Encoder, Step},
     buffer::Buffer,
-    date::HttpDate,
-    error::HttpError,
-    head::{
-        HeadKind, HeadScanner, Headers, RequestHead, RequestInfo, Scan, Version,
-        drop_forbidden_trailers, interpret_request,
+    fields::{check_response_field, check_trailers, check_upgrade_protocol},
+    out::OutBody,
+    parse::{
+        interpret::{RequestInfo, interpret_request},
+        scanner::{HeadKind, HeadScanner, Scan, drop_forbidden_trailers},
     },
-    limits::Limits,
-    message::{
-        OutBody, Response, check_response_field, check_trailers, check_upgrade_protocol,
-        push_last_chunk_with_trailers, write_field,
-    },
-    method::Method,
     preface::is_h2_preface,
     status::{HandOff, ResponseKind, response_kind, write_status_line},
+    wire::{push_framing, push_last_chunk_with_trailers, write_field},
     write::{BodyPlan, OutgoingBody, Output, ResponseHeadRef},
 };
 
@@ -255,10 +251,20 @@ impl ServerConn {
     /// that only [`end_body`](Self::end_body) is left.
     #[must_use]
     pub fn length_reached(&self) -> bool {
-        matches!(
-            self.resp,
-            RespState::Streaming(_, Encoder::Length { remaining: 0 })
-        )
+        self.response_body_length()
+            .is_some_and(|length| length.remaining() == 0)
+    }
+
+    /// Snapshot of the counter for an active fixed-length response stream.
+    /// Drivers can check buffered bytes against the snapshot before sending
+    /// them. Only [`Self::send_body`] advances the connection's counter.
+    /// Returns `None` outside such a stream.
+    #[must_use]
+    pub fn response_body_length(&self) -> Option<BodyLength> {
+        match self.resp {
+            RespState::Streaming(_, Encoder::Length(length)) => Some(length),
+            _ => None,
+        }
     }
 
     /// A connection with the default [`Limits`].
@@ -1261,16 +1267,14 @@ impl ServerConn {
         } else {
             self.persistence()
         };
-        let (encoder, declared) = match body {
-            OutgoingBody::Empty => (Encoder::Length { remaining: 0 }, Some(0)),
-            OutgoingBody::Full(n) | OutgoingBody::Length(n) => {
-                (Encoder::Length { remaining: n }, Some(n))
-            }
+        let encoder = match body {
+            OutgoingBody::Empty => Encoder::Length(BodyLength::new(0)),
+            OutgoingBody::Full(n) | OutgoingBody::Length(n) => Encoder::Length(BodyLength::new(n)),
             OutgoingBody::Chunked if version == Version::Http10 => {
                 persistence = persistence.restrict(CloseReason::UntilClose);
-                (Encoder::CloseDelimited, None)
+                Encoder::CloseDelimited
             }
-            OutgoingBody::Chunked => (Encoder::Chunked, None),
+            OutgoingBody::Chunked => Encoder::Chunked,
         };
 
         // The engine alone decides whether content follows the head. An
@@ -1289,7 +1293,7 @@ impl ServerConn {
 
         write_status_line(out, status);
         if send_framing {
-            push_framing(out, encoder, declared);
+            push_framing(out, encoder);
         }
         match persistence {
             Persistence::CloseAfter(_) => out.put(b"connection: close\r\n"),

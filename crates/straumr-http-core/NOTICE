@@ -19,7 +19,7 @@ Commit 611f4182c624537bb958d5cc060bcdb5f4c9deaf (0.10.0, compared with 0.7.0)
 License: Apache-2.0 OR MIT (LICENSES/parse-net-APACHE, LICENSES/parse-net-MIT)
 MIT: Copyright (c) 2026 James Gober
 Apache-2.0: Copyright (C) 2025 James Gober. [https://jamesgober.com]
-src/class.rs byte classification, the token and OWS helpers, the
+src/grammar/class.rs byte classification, src/grammar.rs token and OWS helpers, the
 field-value check, decimal parsing, and the civil calendar helpers in
 src/date.rs. Extracted the HTTP subset and adapted it to local error types.
 Of what is used here, 0.10.0 differs from 0.7.0 only in the calendar clamp,

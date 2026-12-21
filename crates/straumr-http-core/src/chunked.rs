@@ -7,10 +7,11 @@
 //! after the data, and trailer validation with the trailer budgets.
 
 use crate::{
+    BodyFraming,
     body::{Decoder, Step, TrailerMode},
     error::HttpError,
-    head::{BodyFraming, HeadScanner},
     limits::Limits,
+    parse::scanner::HeadScanner,
 };
 
 /// One step of [`ChunkedDecoder::decode`], with explicit byte accounting so

@@ -6,6 +6,7 @@ use std::{
     pin::Pin,
     task::{Context, Poll, ready},
 };
+use straumr_http_core::BodyLength;
 mod crc;
 mod encoder;
 mod huffman;
@@ -94,19 +95,21 @@ impl Drop for Pooled {
 struct Encoded<S> {
     source: S,
     codec: Pooled,
-    left: Option<u64>,
+    left: Option<BodyLength>,
     output: Cursor<Vec<u8>>,
     done: bool,
 }
 impl<S> Encoded<S> {
     fn push(&mut self, mut data: &[u8]) -> io::Result<()> {
         let end = data.is_empty();
-        if let Some(n) = &mut self.left {
-            *n = n
-                .checked_sub(data.len() as u64)
-                .ok_or(io::ErrorKind::InvalidData)?;
-            if end && *n != 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
+        // Compression changes the wire length. Count source bytes before
+        // they enter the codec, independently of the chunked wire encoder.
+        if let Some(length) = &mut self.left {
+            length
+                .consume(data.len())
+                .map_err(|_| io::ErrorKind::InvalidData)?;
+            if end {
+                length.finish().map_err(|_| io::ErrorKind::UnexpectedEof)?;
             }
         }
         self.output.set_position(0);
@@ -257,28 +260,24 @@ impl Reply {
             .iter()
             .all(|k| r.header_value(k).is_none())
             && !r.header_value("content-type").is_some_and(|s| {
+                // Content-Type is one media type. Only its prefix before
+                // the first parameter matters here.
                 s.split(|&b| b == b';')
                     .next()
                     .unwrap()
                     .trim_ascii()
                     .eq_ignore_ascii_case(b"text/event-stream")
             })
-            && !r.header_fields().any(|(name, value)| {
-                name.eq_ignore_ascii_case(b"cache-control")
-                    && value
-                        .split(|&b| b == b',')
-                        .any(|s| s.trim_ascii().eq_ignore_ascii_case(b"no-transform"))
-            });
+            && !r
+                .header_list("cache-control")
+                .any(|s| s.eq_ignore_ascii_case(b"no-transform"));
         if !allowed {
             return self;
         }
-        if !r.header_fields().any(|(name, value)| {
-            name.eq_ignore_ascii_case(b"vary")
-                && value.split(|&b| b == b',').any(|item| {
-                    let item = item.trim_ascii();
-                    item == b"*" || item.eq_ignore_ascii_case(b"accept-encoding")
-                })
-        }) {
+        if !r
+            .header_list("vary")
+            .any(|item| item == b"*" || item.eq_ignore_ascii_case(b"accept-encoding"))
+        {
             self.response = self.response.header("vary", "Accept-Encoding");
         }
         let identity = score(h, "identity");
@@ -330,7 +329,7 @@ impl Reply {
             }
             ReplyBody::Stream(source) => {
                 let left = match self.response.outgoing_body() {
-                    OutgoingBody::Length(n) => Some(n),
+                    OutgoingBody::Length(n) => Some(BodyLength::new(n)),
                     _ => None,
                 };
                 (source, left)
@@ -377,5 +376,54 @@ impl Reply {
                 })),
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_lite::{AsyncReadExt, future::block_on};
+    use straumr_http_core::{ServerConn, ServerEvent};
+
+    #[test]
+    fn compression_checks_list_members_and_unencoded_length() {
+        let mut conn = ServerConn::new();
+        let wire = b"GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: , gzip,\r\nAccept-Encoding: identity;q=0\r\n\r\n";
+        assert_eq!(conn.feed(wire), wire.len());
+        let ServerEvent::Request(head) = conn.poll().unwrap() else {
+            panic!("request")
+        };
+        let response = Response::new(200).header("Cache-Control", r#"example="x,no-transform,y""#);
+        let denied = Reply::from(
+            response
+                .clone()
+                .header("cache-control", "public, NO-TRANSFORM"),
+        )
+        .compress(&head);
+        assert!(denied.response().header_value("content-encoding").is_none());
+        for (len, expected) in [
+            (2, io::ErrorKind::InvalidData),
+            (4, io::ErrorKind::UnexpectedEof),
+        ] {
+            let reply =
+                Reply::stream(response.clone(), Some(len), Cursor::new(b"abc")).compress(&head);
+            assert_eq!(
+                reply.response().header_value("content-encoding"),
+                Some(&b"gzip"[..])
+            );
+            let error = block_on(reply.into_reader().read_to_end(&mut Vec::new())).unwrap_err();
+            assert_eq!(error.kind(), expected);
+        }
+    }
+
+    #[test]
+    fn malformed_quoted_coding_cannot_hide_an_exclusion() {
+        let mut conn = ServerConn::new();
+        let wire = b"GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: *, \"oops, gzip;q=0\r\n\r\n";
+        assert_eq!(conn.feed(wire), wire.len());
+        let ServerEvent::Request(head) = conn.poll().unwrap() else {
+            panic!("request")
+        };
+        assert_eq!(score(&head, "gzip"), 0);
     }
 }

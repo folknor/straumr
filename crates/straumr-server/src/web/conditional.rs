@@ -165,6 +165,9 @@ fn tags(h: &RequestHead<'_>, field: &str, tag: Option<EntityTag<'_>>, strong: bo
         if s == b"*" {
             return true;
         }
+        // Entity tags use opaque-tag (RFC 9110 section 8.8.3). Backslash
+        // is literal here. A quoted-string list walker would hide the
+        // comma after a tag ending in backslash and lose the next tag.
         let mut quoted = false;
         s.split(|&c| {
             if c == b'"' {
@@ -220,6 +223,11 @@ mod tests {
             (
                 "GET",
                 "If-None-Match: \"other\", W/\"a,b\"\r\n",
+                Plan::NotModified,
+            ),
+            (
+                "GET",
+                "If-None-Match: \"other\\\", \"a,b\"\r\n",
                 Plan::NotModified,
             ),
             ("PUT", "If-None-Match: *\r\n", Plan::PreconditionFailed),

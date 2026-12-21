@@ -8,14 +8,15 @@
 use alloc::{borrow::Cow, string::String, vec::Vec};
 use core::fmt;
 
+use super::{OutBody, body_debug};
 use crate::{
-    error::HttpError,
-    fields::is_h1_managed_field,
-    head::{BodyFraming, RequestHead, check_target, is_h2c},
-    message::{OutBody, body_debug, field_value, push_field},
-    method::Method,
-    redact::{SerializedFields, Target, serialized_fields},
-    scan::{is_protocol, is_token},
+    BodyFraming, HeaderValues, HttpError, ListElements, Method, RequestHead,
+    fields::{check_request_field, check_upgrade_protocol},
+    forward::ForwardPolicy,
+    grammar::is_token,
+    parse::interpret::check_target,
+    redact::{SerializedFields, Target},
+    wire::write_field,
 };
 
 /// A request for a [`ClientConn`](crate::ClientConn) to send.
@@ -239,14 +240,9 @@ impl Request {
         if let Some(host) = head.host() {
             request = request.header("host", host);
         }
-        for (name, value) in head.end_to_end_headers() {
-            // `content-length` is end-to-end, but the connection derives it
-            // from the body mode below; `host` was written above from the
-            // authority; `proxy-authorization` was meant for this proxy.
-            if !["content-length", "host", "proxy-authorization"]
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(name))
-            {
+        let policy = ForwardPolicy::new(head.connection_options());
+        for (name, value) in head.headers() {
+            if policy.forward_request_field(name) {
                 request = request.header(name, value);
             }
         }
@@ -257,7 +253,7 @@ impl Request {
         }
     }
 
-    /// Adds a header field, validated as for [`Response::header`], except
+    /// Adds a header field, validated as for [`crate::Response::header`], except
     /// that `te` is allowed on a request. A second `host`, or a `host` value
     /// that is not `host[:port]`, is refused with [`HttpError::InvalidHost`].
     ///
@@ -271,18 +267,12 @@ impl Request {
     pub fn header(mut self, name: &str, value: impl AsRef<[u8]>) -> Self {
         if self.error.is_none() {
             let value = value.as_ref();
-            let is_host = name.eq_ignore_ascii_case("host");
-            if is_host && (self.has_host || !crate::scan::is_host_value(value)) {
-                self.error = Some(HttpError::InvalidHost);
-            } else if let Err(e) = push_field(
-                &mut self.fields,
-                name,
-                value,
-                is_h1_managed_field(name) && !name.eq_ignore_ascii_case("te"),
-            ) {
-                self.error = Some(e);
-            } else {
-                self.has_host |= is_host;
+            match check_request_field(name, value, self.has_host) {
+                Err(e) => self.error = Some(e),
+                Ok(host) => {
+                    write_field(&mut self.fields, name, value);
+                    self.has_host |= host;
+                }
             }
         }
         self
@@ -407,16 +397,14 @@ impl Request {
     #[must_use]
     pub fn upgrade(mut self, protocol: &str) -> Self {
         if self.error.is_none() {
-            if is_h2c(protocol.as_bytes()) {
-                self.error = Some(HttpError::UpgradeNotOffered);
-            } else if is_protocol(protocol.as_bytes()) {
+            if let Err(e) = check_upgrade_protocol(protocol.as_bytes()) {
+                self.error = Some(e);
+            } else {
                 self.upgrade = true;
                 self.fields
                     .extend_from_slice(b"connection: upgrade\r\nupgrade: ");
                 self.fields.extend_from_slice(protocol.as_bytes());
                 self.fields.extend_from_slice(b"\r\n");
-            } else {
-                self.error = Some(HttpError::InvalidHeaderValue);
             }
         }
         self
@@ -471,7 +459,14 @@ impl Request {
     /// ```
     #[must_use]
     pub fn header_value(&self, name: &str) -> Option<&[u8]> {
-        field_value(&self.fields, name)
+        HeaderValues::outgoing(&self.fields, name).next()
+    }
+
+    /// Elements of a list field across all lines added to the builder.
+    /// See [`crate::grammar::list_elements`] for quoting and whitespace.
+    #[must_use]
+    pub fn header_list<'a, 'n>(&'a self, name: &'n str) -> ListElements<'a, 'n> {
+        HeaderValues::outgoing(&self.fields, name).elements()
     }
 
     pub(crate) fn error(&self) -> Option<HttpError> {
@@ -480,14 +475,6 @@ impl Request {
 
     pub(crate) fn fields(&self) -> &[u8] {
         &self.fields
-    }
-
-    /// The values of the `upgrade` fields [`upgrade`](Self::upgrade) added
-    /// (`header` refuses the name, so these are the only ones).
-    pub(crate) fn upgrade_offers(&self) -> impl Iterator<Item = &[u8]> {
-        serialized_fields(&self.fields)
-            .filter(|(n, _)| n.eq_ignore_ascii_case(b"upgrade"))
-            .map(|(_, v)| v)
     }
 }
 

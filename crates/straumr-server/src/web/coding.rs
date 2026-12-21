@@ -16,28 +16,31 @@ fn quality(s: &str) -> Option<u16> {
 pub fn score(h: &RequestHead<'_>, name: &str) -> u16 {
     let mut wildcard = None;
     let mut exact = None;
-    for line in h.header_all("accept-encoding") {
-        let Ok(s) = std::str::from_utf8(line) else {
+    for element in h.header_list("accept-encoding") {
+        // This grammar permits only coding tokens and weights. A quote
+        // could hide an explicit exclusion inside one list element.
+        if element.contains(&b'"') {
+            return 0;
+        }
+        let Ok(part) = std::str::from_utf8(element) else {
             return 0;
         };
-        for part in s.split(',') {
-            let mut p = part.split(';');
-            let coding = p.next().unwrap().trim_ascii();
-            let q = match p.next() {
-                None => 1000,
-                Some(v) => v
-                    .trim_ascii()
-                    .split_once('=')
-                    .filter(|(k, _)| k.eq_ignore_ascii_case("q") && p.next().is_none())
-                    .and_then(|(_, v)| quality(v))
-                    .unwrap_or(0),
-            };
-            if coding.eq_ignore_ascii_case(name) {
-                exact = Some(exact.unwrap_or(1000u16).min(q));
-            }
-            if coding == "*" {
-                wildcard = Some(wildcard.unwrap_or(1000u16).min(q));
-            }
+        let mut p = part.split(';');
+        let coding = p.next().unwrap().trim_ascii();
+        let q = match p.next() {
+            None => 1000,
+            Some(v) => v
+                .trim_ascii()
+                .split_once('=')
+                .filter(|(k, _)| k.eq_ignore_ascii_case("q") && p.next().is_none())
+                .and_then(|(_, v)| quality(v))
+                .unwrap_or(0),
+        };
+        if coding.eq_ignore_ascii_case(name) {
+            exact = Some(exact.unwrap_or(1000u16).min(q));
+        }
+        if coding == "*" {
+            wildcard = Some(wildcard.unwrap_or(1000u16).min(q));
         }
     }
     exact.unwrap_or_else(|| {

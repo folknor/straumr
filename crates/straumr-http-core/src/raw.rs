@@ -14,14 +14,13 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::{
-    error::HttpError,
-    head::{
-        Field, FieldSpan, HeadKind, LineScan, RequestHead, RequestInfo, Scan, SliceSink, Span,
-        check_target, interpret_request, parse_version,
+    FieldSpan, HttpError, Limits, Method, RequestHead, Span,
+    grammar::{check_field_value, is_ows, is_token},
+    memchr::find_byte,
+    parse::{
+        interpret::{RequestInfo, check_target, interpret_request, parse_version},
+        scanner::{Field, HeadKind, LineScan, Scan, SliceSink},
     },
-    limits::Limits,
-    method::Method,
-    scan::{check_field_value, find_byte, is_ows, is_token},
 };
 
 /// The bytes of a head and the spans of its parts, all relative to

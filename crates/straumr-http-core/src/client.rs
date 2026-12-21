@@ -1,22 +1,21 @@
 //! The client side of an HTTP/1.1 connection, without I/O.
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 
 use crate::{
-    CloseReason, HandOff, Persistence, TargetForm,
-    body::{BodyToken, Decoder, Encoder, Step, push_framing},
+    CloseReason, HandOff, Headers, HttpError, Limits, Method, Persistence, Progress, Request,
+    ResponseHead, TargetForm,
+    body::{BodyLength, BodyToken, Decoder, Encoder, Step},
     buffer::Buffer,
-    error::HttpError,
-    head::{
-        Field, HeadKind, HeadScanner, Headers, Scan, drop_forbidden_trailers, protocol_matches,
+    fields::check_trailers,
+    grammar::protocol_matches,
+    memchr::find_byte,
+    out::OutBody,
+    parse::{
+        interpret::{ResponseInfo, interpret_response},
+        scanner::{HeadKind, HeadScanner, Scan, drop_forbidden_trailers},
     },
-    limits::{Limits, MAX_PIPELINE_DEPTH},
-    message::{OutBody, check_trailers, push_last_chunk_with_trailers},
-    method::Method,
-    request::Request,
-    response::{ResponseHead, ResponseInfo, interpret_response},
-    scan::{find_byte, list_elements},
-    server::Progress,
+    wire::{push_framing, push_last_chunk_with_trailers},
 };
 
 /// The validated protocols offered by the outstanding request.
@@ -24,16 +23,13 @@ use crate::{
 struct UpgradeOffer(Vec<Box<[u8]>>);
 
 impl UpgradeOffer {
-    fn set_from(&mut self, request: &Request) {
-        self.0.clear();
+    fn from_request(request: &Request) -> Self {
         if request.upgrade {
             // Only Request::upgrade can add these fields, and it validates each token.
-            self.0.extend(request.upgrade_offers().map(Box::from));
+            Self(request.header_list("upgrade").map(Box::from).collect())
+        } else {
+            Self::default()
         }
-    }
-
-    fn clear(&mut self) {
-        self.0.clear();
     }
 
     fn is_empty(&self) -> bool {
@@ -45,21 +41,16 @@ impl UpgradeOffer {
     /// them matches a protocol in the request offer.
     /// Names compare ASCII case-insensitively; a bare name matches a versioned
     /// one either way (`websocket` and `websocket/13`).
-    fn switches_to_offered(&self, head: &[u8], fields: &[Field]) -> bool {
+    fn switches_to_offered(&self, response: ResponseHead<'_>) -> bool {
         let mut named = false;
-        for field in fields {
-            if !field.name.get(head).eq_ignore_ascii_case(b"upgrade") {
-                continue;
-            }
-            for chosen in list_elements(field.value.get(head)) {
-                named = true;
-                let offered = self
-                    .0
-                    .iter()
-                    .any(|o| protocol_matches(chosen, o) || protocol_matches(o, chosen));
-                if !offered {
-                    return false;
-                }
+        for chosen in response.header_list("upgrade") {
+            named = true;
+            let offered = self
+                .0
+                .iter()
+                .any(|o| protocol_matches(chosen, o) || protocol_matches(o, chosen));
+            if !offered {
+                return false;
             }
         }
         named
@@ -321,6 +312,7 @@ enum State {
     Closed,
 }
 
+#[derive(Clone, Copy)]
 enum Admission {
     Idle,
     Pipeline,
@@ -387,26 +379,14 @@ pub struct ClientConn {
     trailers: HeadScanner,
     decoder: Decoder,
     info: ResponseInfo,
-    current: Outstanding,
-    upgrade_offer: UpgradeOffer,
+    current: RequestPlan,
+    /// Preallocate the ring only when pipelining is enabled. After ResponseEnd
+    /// the current slot can still hold the previous response while all depth
+    /// slots are occupied by requests awaiting their turn.
+    queue: VecDeque<RequestPlan>,
     state: State,
-    req: ReqWrite,
-    /// Bytes of interim (1xx) heads seen for the current request. They
-    /// count against the header budget so that a server cannot keep the
-    /// client parsing forever without answering.
-    interim_bytes: usize,
-    /// Interim heads seen for the current request, against `max_interim`.
-    interim_count: u16,
     report_interim: bool,
     report_trailers: bool,
-    /// The request was sent with `Expect: 100-continue` and neither a `100`,
-    /// a final response, nor body bytes have happened since.
-    waiting_continue: bool,
-    /// Requests sent after the one being answered, in order: a fixed ring,
-    /// so pipelining allocates nothing after construction.
-    queue: [Outstanding; MAX_PIPELINE_DEPTH as usize],
-    queue_start: usize,
-    queued: usize,
     /// The connection failed while a response was being read, so that
     /// request stays unanswered: `outstanding()` still counts it.
     response_failed: bool,
@@ -416,61 +396,92 @@ pub struct ClientConn {
 }
 
 /// Request facts kept until the corresponding response completes.
-#[derive(Clone, Copy, Debug)]
-struct Outstanding {
+struct RequestPlan {
     method: Method,
     proxy: bool,
     persistence: Persistence,
+    offer: UpgradeOffer,
+    upload: ReqWrite,
+    waiting_continue: bool,
+    interim_bytes: usize,
+    interim_count: u16,
 }
 
-impl Outstanding {
+impl RequestPlan {
     const EMPTY: Self = Self {
         method: Method::Get,
         proxy: false,
         persistence: Persistence::KeepAlive,
+        offer: UpgradeOffer(Vec::new()),
+        upload: ReqWrite::Sent,
+        waiting_continue: false,
+        interim_bytes: 0,
+        interim_count: 0,
     };
 
-    fn new(request: &Request) -> Self {
-        let form = TargetForm::validated(request.method_kind, request.target().as_bytes());
-        Self {
-            method: request.method_kind,
-            proxy: matches!(form, TargetForm::Absolute | TargetForm::Authority),
-            persistence: if request.close {
-                Persistence::CloseAfter(CloseReason::Connection)
-            } else {
-                Persistence::KeepAlive
-            },
-        }
+    // A close request can be the last in a pipeline. Admission checks
+    // persistence separately before allowing another request behind it.
+    fn pipelinable(&self) -> bool {
+        self.method != Method::Connect
+            && self.method.is_idempotent()
+            && self.offer.is_empty()
+            && !self.waiting_continue
+            && self.upload == ReqWrite::Sent
     }
 }
 
-/// Writes the request line, fields, framing, and (for a full body) the body;
-/// returns how the rest of the body, if any, is to be written.
-fn write_request(request: &Request, out: &mut Vec<u8>) -> Result<ReqWrite, HttpError> {
+fn write_request(
+    request: &Request,
+    admission: Admission,
+    out: &mut Vec<u8>,
+) -> Result<RequestPlan, HttpError> {
+    if !request.has_host {
+        return Err(HttpError::MissingHost);
+    }
+    if request.expect_continue && matches!(request.body, OutBody::Full(_)) {
+        return Err(HttpError::InvalidState(
+            "expect_continue needs a streamed body (content_length or chunked), sent after ClientEvent::Continue",
+        ));
+    }
     let method = request.method_kind;
     let expects_body = matches!(method, Method::Post | Method::Put | Method::Patch);
-    let (mut encoder, declared) = match &request.body {
-        OutBody::Full(b) if b.is_empty() && !expects_body => (Encoder::Discard, None),
-        OutBody::Full(b) => (
-            Encoder::Length {
-                remaining: b.len() as u64,
-            },
-            Some(b.len() as u64),
-        ),
-        OutBody::Length(n) => (Encoder::Length { remaining: *n }, Some(*n)),
-        OutBody::Chunked => (Encoder::Chunked, None),
+    let mut encoder = match &request.body {
+        OutBody::Full(b) if b.is_empty() && !expects_body => Encoder::Discard,
+        OutBody::Full(b) => Encoder::Length(BodyLength::new(b.len() as u64)),
+        OutBody::Length(n) => Encoder::Length(BodyLength::new(*n)),
+        OutBody::Chunked => Encoder::Chunked,
     };
     // Issue before emitting the head so exhaustion leaves the output intact.
-    let req = match request.body {
+    let upload = match request.body {
         OutBody::Full(_) => ReqWrite::Sent,
         OutBody::Length(_) | OutBody::Chunked => ReqWrite::Streaming(BodyToken::issue()?, encoder),
     };
+    let form = TargetForm::validated(method, request.target().as_bytes());
+    let plan = RequestPlan {
+        method,
+        proxy: matches!(form, TargetForm::Absolute | TargetForm::Authority),
+        persistence: if request.close {
+            Persistence::CloseAfter(CloseReason::Connection)
+        } else {
+            Persistence::KeepAlive
+        },
+        offer: UpgradeOffer::from_request(request),
+        upload,
+        waiting_continue: request.expect_continue,
+        interim_bytes: 0,
+        interim_count: 0,
+    };
+    if matches!(admission, Admission::Pipeline) && !plan.pipelinable() {
+        return Err(HttpError::InvalidState(
+            "only idempotent requests with a full body and no CONNECT, upgrade or expectation can be pipelined",
+        ));
+    }
     out.extend_from_slice(request.method().as_bytes());
     out.push(b' ');
     out.extend_from_slice(request.target().as_bytes());
     out.extend_from_slice(b" HTTP/1.1\r\n");
     out.extend_from_slice(request.fields());
-    push_framing(out, encoder, declared);
+    push_framing(out, encoder);
     if request.close {
         out.extend_from_slice(b"connection: close\r\n");
     }
@@ -478,7 +489,7 @@ fn write_request(request: &Request, out: &mut Vec<u8>) -> Result<ReqWrite, HttpE
     if let OutBody::Full(b) = &request.body {
         encoder.write(b, out)?;
     }
-    Ok(req)
+    Ok(plan)
 }
 
 impl Default for ClientConn {
@@ -491,7 +502,7 @@ impl core::fmt::Debug for ClientConn {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ClientConn")
             .field("state", &self.state)
-            .field("request", &self.req)
+            .field("request", &self.current.upload)
             .field("buffered", &self.buf.unread().len())
             .field("limits", &self.limits)
             .finish()
@@ -552,18 +563,14 @@ impl ClientConn {
             trailers: HeadScanner::new(),
             decoder: Decoder::new(),
             info: ResponseInfo::EMPTY,
-            current: Outstanding::EMPTY,
-            upgrade_offer: UpgradeOffer::default(),
+            current: RequestPlan::EMPTY,
+            queue: VecDeque::with_capacity(match limits.pipeline_depth() {
+                1 => 0,
+                depth => usize::from(depth),
+            }),
             state: State::Idle,
-            req: ReqWrite::Sent,
-            interim_bytes: 0,
-            interim_count: 0,
             report_interim: false,
             report_trailers: false,
-            waiting_continue: false,
-            queue: [Outstanding::EMPTY; MAX_PIPELINE_DEPTH as usize],
-            queue_start: 0,
-            queued: 0,
             response_failed: false,
             leniency: ClientLeniency::new(),
             unfold: Unfold::new(),
@@ -702,85 +709,22 @@ impl ClientConn {
             return Err(e);
         }
         let admission = self.admission()?;
-        if !request.has_host {
-            return Err(HttpError::MissingHost);
-        }
-        if matches!(admission, Admission::Pipeline) {
-            self.send_pipelined(request, out)?;
-            return Ok(None);
-        }
-        if request.expect_continue && matches!(request.body, OutBody::Full(_)) {
-            // The point of the expectation is to hold the body back until
-            // the server agrees; a full body would be written at once.
-            return Err(HttpError::InvalidState(
-                "expect_continue needs a streamed body (content_length or chunked), \
-                 sent after ClientEvent::Continue",
-            ));
-        }
-        self.req = write_request(request, out)?;
-        self.current = Outstanding::new(request);
-        self.upgrade_offer.set_from(request);
-        self.waiting_continue = request.expect_continue;
-        self.buf.wipe_consumed();
-        self.buf.unpin();
-        self.buf.pin_at_pos();
-        self.scanner.reset();
-        self.unfold = Unfold::new();
-        self.interim_bytes = 0;
-        self.interim_count = 0;
-        self.state = State::Head;
-        Ok(match self.req {
+        let plan = write_request(request, admission, out)?;
+        let token = match plan.upload {
             ReqWrite::Streaming(token, _) => Some(token),
             ReqWrite::Sent | ReqWrite::Refused => None,
-        })
-    }
-
-    /// Sends `request` behind the ones already outstanding (pipelining).
-    fn send_pipelined(&mut self, request: &Request, out: &mut Vec<u8>) -> Result<(), HttpError> {
-        let method = request.method_kind;
-        if !method.is_idempotent()
-            || request.upgrade
-            || request.expect_continue
-            || !matches!(request.body, OutBody::Full(_))
-        {
-            return Err(HttpError::InvalidState(
-                "only idempotent requests with a full body and no upgrade or expectation \
-                 can be pipelined",
-            ));
+        };
+        match admission {
+            Admission::Idle => self.start_response(plan),
+            Admission::Pipeline => self.queue.push_back(plan),
         }
-        let req = write_request(request, out)?;
-        debug_assert_eq!(req, ReqWrite::Sent);
-        let slot = (self.queue_start + self.queued) % self.queue.len();
-        self.queue[slot] = Outstanding::new(request);
-        self.queued += 1;
-        Ok(())
+        Ok(token)
     }
 
-    /// Starts on the response to the oldest queued request.
-    fn next_queued(&mut self) {
-        let next = self.queue[self.queue_start];
-        self.queue_start = (self.queue_start + 1) % self.queue.len();
-        self.queued -= 1;
-        self.current = next;
-        self.upgrade_offer.clear();
-        self.waiting_continue = false;
-        self.buf.wipe_consumed();
-        self.buf.unpin();
-        self.buf.pin_at_pos();
-        self.scanner.reset();
-        self.interim_bytes = 0;
-        self.interim_count = 0;
+    fn start_response(&mut self, plan: RequestPlan) {
+        self.current = plan;
+        self.next_head();
         self.state = State::Head;
-    }
-
-    /// Whether this exchange or a queued request requires closure.
-    fn closing(&self) -> bool {
-        !self.current.persistence.is_keep_alive()
-            || (0..self.queued).any(|i| {
-                !self.queue[(self.queue_start + i) % self.queue.len()]
-                    .persistence
-                    .is_keep_alive()
-            })
     }
 
     /// The number of requests sent whose response has not completed:
@@ -806,9 +750,9 @@ impl ClientConn {
     pub fn outstanding(&self) -> usize {
         match self.state {
             State::Idle => 0,
-            State::Head | State::Interim | State::Body => 1 + self.queued,
-            State::Complete | State::Upgraded => self.queued,
-            State::Closed => self.queued + usize::from(self.response_failed),
+            State::Head | State::Interim | State::Body => 1 + self.queue.len(),
+            State::Complete | State::Upgraded => self.queue.len(),
+            State::Closed => self.queue.len() + usize::from(self.response_failed),
         }
     }
 
@@ -817,7 +761,7 @@ impl ClientConn {
     /// and nothing unsolicited is buffered. With requests outstanding
     /// (pipelining): fewer than [`Limits::pipeline_depth`] are outstanding,
     /// all of them are idempotent with their bodies fully sent, none asked
-    /// to close, upgrade, `CONNECT`, or expect `100 Continue`, and the
+    /// to close, upgrade, or `CONNECT`, none is waiting for `100 Continue`, and the
     /// response being read, once its head has arrived, keeps the connection
     /// open (RFC 9112 section 9.6: after `close`, or a response that ends
     /// with the connection, the client sends nothing more). The new request
@@ -859,15 +803,16 @@ impl ClientConn {
             ));
         }
         if self.outstanding() >= usize::from(self.limits.pipeline_depth())
-            || !self.current.method.is_idempotent()
-            || self.req != ReqWrite::Sent
-            || self.closing()
-            || !self.upgrade_offer.is_empty()
-            || self.waiting_continue
+            || !self.current.pipelinable()
+            || !self.current.persistence.is_keep_alive()
+            || self
+                .queue
+                .back()
+                .is_some_and(|tail| !tail.persistence.is_keep_alive())
         {
             return Err(HttpError::InvalidState(
                 if self.limits.pipeline_depth() <= 1 {
-                    "a request is already outstanding (raise Limits::with_pipeline_depth to pipeline)"
+                    "a request is already outstanding (raise Limits::try_with_pipeline_depth to pipeline)"
                 } else {
                     "pipelining needs room in the pipeline depth, idempotent requests, \
                  every earlier body sent, and no close, upgrade, CONNECT, or expectation"
@@ -899,15 +844,9 @@ impl ClientConn {
         self.trailers.reset();
         self.decoder = Decoder::new();
         self.info = ResponseInfo::EMPTY;
-        self.current = Outstanding::EMPTY;
-        self.upgrade_offer.clear();
+        self.current = RequestPlan::EMPTY;
         self.state = State::Idle;
-        self.req = ReqWrite::Sent;
-        self.interim_bytes = 0;
-        self.interim_count = 0;
-        self.waiting_continue = false;
-        self.queue_start = 0;
-        self.queued = 0;
+        self.queue.clear();
         self.response_failed = false;
     }
 
@@ -982,8 +921,8 @@ impl ClientConn {
         data: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(), HttpError> {
-        self.req.encoder(token)?.write(data, out)?;
-        self.waiting_continue = false;
+        self.current.upload.encoder(token)?.write(data, out)?;
+        self.current.waiting_continue = false;
         Ok(())
     }
 
@@ -1042,7 +981,7 @@ impl ClientConn {
         trailers: &[(&str, &[u8])],
         out: &mut Vec<u8>,
     ) -> Result<(), HttpError> {
-        let encoder = self.req.encoder(token)?;
+        let encoder = self.current.upload.encoder(token)?;
         if !trailers.is_empty() && *encoder != Encoder::Chunked {
             return Err(HttpError::TrailerNotAllowed);
         }
@@ -1052,8 +991,8 @@ impl ClientConn {
             check_trailers(trailers)?;
             encoder.finish(out)?;
         }
-        self.req = ReqWrite::Sent;
-        self.waiting_continue = false;
+        self.current.upload = ReqWrite::Sent;
+        self.current.waiting_continue = false;
         Ok(())
     }
 
@@ -1094,12 +1033,12 @@ impl ClientConn {
                 }
                 State::Body => return self.poll_body(),
                 State::Complete => {
-                    if self.permits_next_response() && self.queued > 0 {
-                        // Pipelined: the next response is for the oldest
-                        // queued request, and may already be buffered.
-                        self.next_queued();
-                    } else if self.permits_next_response() {
-                        self.state = State::Idle;
+                    if self.permits_next_response() {
+                        if let Some(next) = self.queue.pop_front() {
+                            self.start_response(next);
+                        } else {
+                            self.state = State::Idle;
+                        }
                     } else {
                         // Queued requests, if any, will get no response;
                         // `outstanding()` says how many.
@@ -1155,29 +1094,26 @@ impl ClientConn {
             if let Persistence::HandOff(kind) = info.persistence {
                 // An upgrade must name at least one protocol, and every
                 // selected protocol must have been offered (RFC 9110 7.8).
-                if kind == HandOff::Upgrade
-                    && !self
-                        .upgrade_offer
-                        .switches_to_offered(self.buf.from(start), &self.scanner.fields)
+                if kind == HandOff::Upgrade && !self.current.offer.switches_to_offered(self.view())
                 {
                     return Err(self.fail(HttpError::UnexpectedUpgrade));
                 }
-                self.waiting_continue = false;
+                self.current.waiting_continue = false;
                 self.state = State::Upgraded;
             } else if (100..200).contains(&status) {
                 // Interim response (100 Continue, 103 Early Hints): budgeted
                 // by count and by bytes, so a server cannot keep the client
                 // parsing forever without a final answer.
-                if self.interim_count == self.limits.max_interim() {
+                if self.current.interim_count == self.limits.max_interim() {
                     return Err(self.fail(HttpError::TooManyInterim));
                 }
-                self.interim_count += 1;
-                self.interim_bytes = self.interim_bytes.saturating_add(len);
-                if self.interim_bytes > self.limits.max_interim_bytes() {
+                self.current.interim_count += 1;
+                self.current.interim_bytes = self.current.interim_bytes.saturating_add(len);
+                if self.current.interim_bytes > self.limits.max_interim_bytes() {
                     return Err(self.fail(HttpError::HeadersTooLarge));
                 }
-                if status == 100 && self.waiting_continue {
-                    self.waiting_continue = false;
+                if status == 100 && self.current.waiting_continue {
+                    self.current.waiting_continue = false;
                     self.next_head();
                     return Ok(ClientEvent::Continue);
                 }
@@ -1193,13 +1129,13 @@ impl ClientConn {
                 if self.current.persistence.is_keep_alive() {
                     self.current.persistence = info.persistence;
                 }
-                if self.waiting_continue {
+                if self.current.waiting_continue {
                     // RFC 9110 section 10.1.1: a final status instead of 100
                     // means the server does not want the body. A promised
                     // body that is never sent leaves the request unfinished,
                     // so the connection closes after this response.
-                    self.waiting_continue = false;
-                    self.req = ReqWrite::Refused;
+                    self.current.waiting_continue = false;
+                    self.current.upload = ReqWrite::Refused;
                 }
                 self.decoder.start(info.framing);
                 self.state = State::Body;
@@ -1225,13 +1161,13 @@ impl ClientConn {
 
     // EOF prevents new requests but queued responses can still be buffered.
     fn permits_next_response(&self) -> bool {
-        self.current.persistence.is_keep_alive() && self.req == ReqWrite::Sent
+        self.current.persistence.is_keep_alive() && self.current.upload == ReqWrite::Sent
     }
 
     /// The next poll will enter the idle state, where unsolicited input
     /// and EOF still preclude a new request.
     fn settled(&self) -> bool {
-        self.state == State::Complete && self.queued == 0 && self.permits_next_response()
+        self.state == State::Complete && self.queue.is_empty() && self.permits_next_response()
     }
 
     fn poll_body(&mut self) -> Result<ClientEvent<'_>, HttpError> {
@@ -1466,7 +1402,7 @@ impl ClientConn {
     /// ```
     #[must_use]
     pub fn is_waiting_for_continue(&self) -> bool {
-        self.waiting_continue
+        self.current.waiting_continue
     }
 
     /// Whether the connection can carry another request now: no request
@@ -1512,7 +1448,7 @@ impl ClientConn {
     /// ```
     #[must_use]
     pub fn progress(&self) -> Progress {
-        if matches!(self.req, ReqWrite::Streaming(..))
+        if matches!(self.current.upload, ReqWrite::Streaming(..))
             && !matches!(self.state, State::Closed | State::Upgraded)
         {
             return Progress::WritingBody;
@@ -1553,7 +1489,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::head::BodyFraming;
+    use crate::BodyFraming;
 
     fn get() -> Request {
         Request::get("/").header("host", "a")

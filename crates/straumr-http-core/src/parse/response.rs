@@ -1,109 +1,17 @@
-//! The client side of the head grammar: status lines, response framing
-//! (RFC 9112 section 6.3), and the views of a parsed response head.
-
+//! Borrowed response views and stateless parsing.
+use super::{
+    interpret::{ResponseInfo, interpret_response},
+    scanner::{Field, HeadKind, LineScan, Scan, SliceSink},
+};
+use crate::{
+    BodyFraming, FieldSpan, HeaderValues, Headers, HttpError, Limits, ListElements, Method,
+    Persistence, Span, Version,
+    forward::{ForwardPolicy, end_to_end},
+    headers::{find_header, header_values},
+    raw::{Parsed, RawHead, head_len},
+};
 use core::fmt;
 
-use crate::{
-    Persistence,
-    error::HttpError,
-    forward::{HopByHop, end_to_end},
-    head::{
-        BodyFraming, Field, FieldScanPolicy, FieldSpan, HeadKind, HeaderValues, Headers, LineScan,
-        ListElements, Scan, SliceSink, Span, Version, body_framing, find_header, header_values,
-        list_values, parse_version, scan_fields,
-    },
-    limits::Limits,
-    method::Method,
-    raw::{Parsed, RawHead, head_len},
-    scan::is_reason,
-    status::{HandOff, ResponseKind, response_kind},
-};
-
-/// Everything learned from a response head.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ResponseInfo {
-    pub(crate) status: u16,
-    pub(crate) start_line: Span,
-    reason: Span,
-    pub(crate) version: Version,
-    pub(crate) framing: BodyFraming,
-    content_length: Option<u64>,
-    pub(crate) persistence: Persistence,
-}
-
-impl ResponseInfo {
-    pub(crate) const EMPTY: Self = Self {
-        status: 0,
-        start_line: Span { start: 0, end: 0 },
-        reason: Span { start: 0, end: 0 },
-        version: Version::Http11,
-        framing: BodyFraming::None,
-        content_length: None,
-        persistence: Persistence::KeepAlive,
-    };
-}
-
-pub(crate) fn interpret_response(
-    head: &[u8],
-    start: Span,
-    fields: &[Field],
-    limits: &Limits,
-    method: Method,
-    proxy_connection: bool,
-) -> Result<ResponseInfo, HttpError> {
-    let line = start.get(head);
-    let base = start.start as usize;
-    // status-line = HTTP-version SP status-code SP [ reason-phrase ]
-    // The SP after the code is required of senders, but some servers omit
-    // it when the reason is empty (`HTTP/1.1 200`); accepting that cannot
-    // change framing, so the client does (RFC 9112 section 4).
-    if line.len() < 12 || line[8] != b' ' || (line.len() > 12 && line[12] != b' ') {
-        return Err(HttpError::InvalidStartLine);
-    }
-    let version = parse_version(&line[..8])?;
-    let code = &line[9..12];
-    if !code.iter().all(u8::is_ascii_digit) {
-        return Err(HttpError::InvalidStatus);
-    }
-    let status = code
-        .iter()
-        .fold(0u16, |acc, &d| acc * 10 + u16::from(d - b'0'));
-    if !(100..=599).contains(&status) {
-        return Err(HttpError::InvalidStatus);
-    }
-    let reason_start = line.len().min(13);
-    let reason = &line[reason_start..];
-    if !is_reason(reason) {
-        return Err(HttpError::InvalidStartLine);
-    }
-
-    let kind = response_kind(method, status);
-    // RFC 9110 section 9.3.6 ignores both framing fields on a successful CONNECT.
-    // RFC 9110 section 5.6.1.2 permits a bounded number of empty list elements.
-    let facts = scan_fields(
-        head,
-        fields,
-        FieldScanPolicy {
-            max_empty_transfer_codings: 16,
-            ignore_framing: kind == ResponseKind::HandOff(HandOff::Tunnel),
-            proxy_connection,
-        },
-    )?;
-    let framing = body_framing(&facts, version, limits, Some(kind))?;
-    let persistence = match kind {
-        ResponseKind::HandOff(kind) => Persistence::HandOff(kind),
-        _ => facts.persistence(version, framing),
-    };
-    Ok(ResponseInfo {
-        status,
-        start_line: start,
-        reason: Span::new(base + reason_start, base + line.len()),
-        version,
-        framing,
-        content_length: facts.content_length,
-        persistence,
-    })
-}
 /// A parsed response head, borrowed from the client connection's buffer.
 ///
 /// # Examples
@@ -131,7 +39,7 @@ impl<'a> ResponseHead<'a> {
         Self { head, fields, info }
     }
 
-    /// As [`RequestHead::parts`], for a response.
+    /// As [`crate::RequestHead::parts`], for a response.
     pub(crate) const fn parts(&self) -> (&'a [u8], &'a [Field], &'a ResponseInfo) {
         (self.head, self.fields, self.info)
     }
@@ -203,10 +111,7 @@ impl<'a> ResponseHead<'a> {
     /// ```
     #[must_use]
     pub fn headers(&self) -> Headers<'a> {
-        Headers {
-            head: self.head,
-            fields: self.fields.iter(),
-        }
+        Headers::new(self.head, self.fields)
     }
 
     /// The value of the first field named `name` (ASCII case-insensitive).
@@ -284,7 +189,7 @@ impl<'a> ResponseHead<'a> {
     }
 
     /// The elements of a list field across every line with this name (see
-    /// [`RequestHead::header_list`]).
+    /// [`crate::RequestHead::header_list`]).
     ///
     /// # Examples
     ///
@@ -298,7 +203,7 @@ impl<'a> ResponseHead<'a> {
     /// ```
     #[must_use]
     pub fn header_list<'n>(&self, name: &'n str) -> ListElements<'a, 'n> {
-        list_values(self.head, self.fields, name)
+        self.header_all(name).elements()
     }
 
     /// Whether this is an interim (1xx) response head, as reported by
@@ -403,7 +308,7 @@ impl<'a> ResponseHead<'a> {
 }
 impl<'a> ResponseHead<'a> {
     /// The fields a proxy forwards: every field except the hop-by-hop ones
-    /// (as [`RequestHead::end_to_end_headers`]), in order, linear in the
+    /// (as [`crate::RequestHead::end_to_end_headers`]), in order, linear in the
     /// head. `content-length` is kept; the next hop's framing is the
     /// proxy's to write.
     ///
@@ -423,7 +328,7 @@ impl<'a> ResponseHead<'a> {
     pub fn end_to_end_headers(&self) -> impl Iterator<Item = (&'a str, &'a [u8])> + use<'a> {
         end_to_end(
             self.headers(),
-            HopByHop::new(self.header_list("connection")),
+            ForwardPolicy::new(self.header_list("connection")),
         )
     }
 }

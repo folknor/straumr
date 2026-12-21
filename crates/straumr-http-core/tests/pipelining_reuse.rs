@@ -803,3 +803,63 @@ fn eof_allows_buffered_pipeline_responses_but_no_more_requests() {
         }
     }
 }
+
+#[test]
+fn each_queued_response_starts_with_a_fresh_scanner_and_interim_budget() {
+    let interim = b"HTTP/1.1 103 Hints\r\n\r\n";
+    let limits = Limits::new()
+        .try_with_pipeline_depth(3)
+        .unwrap()
+        .with_max_interim(1)
+        .try_with_max_interim_bytes(interim.len())
+        .unwrap();
+    let mut conn = ClientConn::with_limits(limits);
+    conn.set_leniency(straumr_http_core::ClientLeniency::new().with_obs_fold_in_responses(true));
+    let mut out = Vec::new();
+    conn.send_request(&get("/"), &mut out).unwrap();
+    conn.send_request(&get("/fold"), &mut out).unwrap();
+    conn.send_request(&get("/last").close(), &mut out).unwrap();
+    let mut wire = interim.to_vec();
+    wire.extend_from_slice(b"HTTP/1.1 204 A\r\n\r\nHTTP/1.1 204 B\r\nX: a\r\n b\r\n\r\n");
+    wire.extend_from_slice(interim);
+    wire.extend_from_slice(b"HTTP/1.1 204 C\r\n\r\n");
+    assert_eq!(conn.feed(&wire), wire.len());
+    for expected in ["A", "B", "C"] {
+        let ClientEvent::Response(head) = conn.poll().unwrap() else {
+            panic!("response")
+        };
+        assert_eq!(head.reason(), expected);
+        if expected == "B" {
+            assert_eq!(head.header_str("x"), Some("a   b"));
+        }
+        assert!(matches!(conn.poll(), Ok(ClientEvent::ResponseEnd)));
+        assert!(!conn.can_send(), "close on the last queued request");
+    }
+    assert!(matches!(conn.poll(), Ok(ClientEvent::Closed)));
+}
+
+#[test]
+fn rejected_pipeline_candidates_leave_the_wire_and_queue_untouched() {
+    let mut conn = ClientConn::with_limits(Limits::new().try_with_pipeline_depth(2).unwrap());
+    let mut out = Vec::new();
+    conn.send_request(&get("/"), &mut out).unwrap();
+    let first = out.clone();
+    for request in [
+        Request::new("CONNECT", "a:443").header("host", "a:443"),
+        get("/").upgrade("foo/1"),
+        get("/").expect_continue(),
+        get("/").content_length(0),
+        get("/").chunked().expect_continue(),
+        Request::post("/").header("host", "a"),
+    ] {
+        assert!(matches!(
+            conn.send_request(&request, &mut out),
+            Err(HttpError::InvalidState(_))
+        ));
+        assert_eq!(out, first);
+        assert_eq!(conn.outstanding(), 1);
+        assert!(conn.can_send());
+    }
+    conn.send_request(&get("/ok"), &mut out).unwrap();
+    assert_eq!(conn.outstanding(), 2);
+}

@@ -36,7 +36,6 @@ pub const DEFAULT_TCP_KEEPALIVE: core::time::Duration = core::time::Duration::fr
 mod body;
 mod buffer;
 mod chunked;
-mod class;
 #[cfg(feature = "client")]
 mod client;
 mod date;
@@ -44,42 +43,42 @@ mod error;
 pub mod fields;
 mod forward;
 pub mod grammar;
-mod head;
+mod headers;
 mod limits;
-mod message;
+mod memchr;
 mod method;
+mod out;
+mod parse;
 mod preface;
 mod raw;
 mod redact;
-#[cfg(feature = "client")]
-mod request;
-#[cfg(feature = "client")]
-mod response;
-mod scan;
 mod server;
 pub mod status;
+mod wire;
 mod write;
 
-pub use body::BodyToken;
+pub use body::{BodyLength, BodyToken};
 pub use chunked::{ChunkStep, ChunkedDecoder};
 #[cfg(feature = "client")]
 pub use client::{ClientConn, ClientEvent, ClientLeniency};
 pub use date::{DateCache, HttpDate};
 pub use error::HttpError;
 pub use forward::is_hop_by_hop;
-pub use head::{
-    BodyFraming, CloseReason, FieldSpan, HeaderValues, Headers, ListElements, Persistence,
-    RequestHead, Span, TargetForm, UpgradeHeadScan, Version, parse_field_line,
-};
+pub use headers::{HeaderValues, Headers, ListElements};
 pub use limits::{InvalidLimit, Limits};
-pub use message::Response;
 pub use method::{Method, MethodSet};
+#[cfg(feature = "client")]
+pub use out::request::Request;
+pub use out::response::Response;
+#[cfg(feature = "client")]
+pub use parse::response::{ParsedResponse, ResponseHead, parse_response_head};
+pub use parse::{
+    BodyFraming, CloseReason, Persistence, TargetForm, Version,
+    request::RequestHead,
+    scanner::{FieldSpan, Span, UpgradeHeadScan, parse_field_line},
+};
 pub use preface::{H2_PREFACE, is_h2_preface};
 pub use raw::{HeadFacts, OwnedRequestHead, Parsed, ParsedRequest, RawHead, parse_request_head};
-#[cfg(feature = "client")]
-pub use request::Request;
-#[cfg(feature = "client")]
-pub use response::{ParsedResponse, ResponseHead, parse_response_head};
 pub use server::{Progress, ServerConn, ServerEvent};
 pub use status::{
     HandOff, StatusClass, is_tunnel, reason_phrase, status_allows_body, status_class,

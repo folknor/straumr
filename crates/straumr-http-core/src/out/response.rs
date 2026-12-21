@@ -6,112 +6,16 @@
 //! from the body and the exchange; setting them by hand is refused, which
 //! makes conflicting framing on the way out impossible.
 
-use alloc::{borrow::Cow, format, string::String, vec::Vec};
-use core::fmt;
-
+use super::{OutBody, body_debug};
 use crate::{
-    error::HttpError,
-    fields::{is_h1_managed_field, is_trailer_forbidden},
-    head::is_h2c,
-    redact::{SerializedFields, serialized_fields},
-    scan::{check_field_value, is_protocol, is_token, trim_ows},
-    write::{OutgoingBody, Output},
+    HeaderValues, HttpError, ListElements, OutgoingBody,
+    fields::{check_response_field, check_upgrade_protocol},
+    headers::serialized_fields,
+    redact::SerializedFields,
+    wire::write_field,
 };
-
-/// How an outgoing message's body is supplied.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum OutBody {
-    /// The whole body, sent with `content-length`.
-    Full(Cow<'static, [u8]>),
-    /// Streamed afterwards with exactly this many bytes.
-    Length(u64),
-    /// Streamed afterwards with chunked encoding.
-    Chunked,
-}
-
-/// Validates outgoing trailer fields (all of them, before anything is
-/// written), then appends the last chunk and the trailer section:
-/// `0\r\n`, the fields, and the blank line.
-pub(crate) fn push_last_chunk_with_trailers<O: Output + ?Sized>(
-    out: &mut O,
-    trailers: &[(&str, &[u8])],
-) -> Result<(), HttpError> {
-    check_trailers(trailers)?;
-    out.put(b"0\r\n");
-    for &(name, value) in trailers {
-        write_field(out, name, value);
-    }
-    out.put(b"\r\n");
-    Ok(())
-}
-
-/// Checks the protocol of a `101`: a token or a `name/version` product
-/// token, never `h2c` (RFC 9113 section 3.1).
-pub(crate) fn check_upgrade_protocol(protocol: &[u8]) -> Result<(), HttpError> {
-    if !is_protocol(protocol) {
-        Err(HttpError::InvalidHeaderValue)
-    } else if is_h2c(protocol) {
-        Err(HttpError::UpgradeNotOffered)
-    } else {
-        Ok(())
-    }
-}
-
-/// Checks one outgoing response field with the rules of
-/// [`Response::header`]; returns whether it is the `date` field.
-pub(crate) fn check_response_field(name: &str, value: &[u8]) -> Result<bool, HttpError> {
-    check_field(name, value, is_h1_managed_field(name))?;
-    Ok(name.eq_ignore_ascii_case("date"))
-}
-
-/// Validates outgoing trailer fields without writing them. Also used for a
-/// body whose trailers are dropped (HTTP/1.0 close-delimited), so a
-/// call fails the same way whatever framing the peer forced.
-pub(crate) fn check_trailers(trailers: &[(&str, &[u8])]) -> Result<(), HttpError> {
-    for &(name, value) in trailers {
-        if is_trailer_forbidden(name) {
-            return Err(HttpError::TrailerNotAllowed);
-        }
-        check_field(name, value, false)?;
-    }
-    Ok(())
-}
-
-/// Checks one outgoing field: a token name that is not `reserved`, and a
-/// value without control bytes or surrounding whitespace.
-fn check_field(name: &str, value: &[u8], reserved: bool) -> Result<(), HttpError> {
-    if !is_token(name.as_bytes()) {
-        return Err(HttpError::InvalidHeaderName);
-    }
-    if reserved {
-        return Err(HttpError::ReservedHeader);
-    }
-    if trim_ows(value).len() != value.len() {
-        // Surrounding whitespace would be stripped by the recipient; refusing
-        // it keeps what is sent equal to what is received.
-        return Err(HttpError::InvalidHeaderValue);
-    }
-    check_field_value(value)
-}
-
-pub(crate) fn write_field<O: Output + ?Sized>(out: &mut O, name: &str, value: &[u8]) {
-    out.put(name.as_bytes());
-    out.put(b": ");
-    out.put(value);
-    out.put(b"\r\n");
-}
-
-/// Validates a field and appends `name: value\r\n`.
-pub(crate) fn push_field(
-    fields: &mut Vec<u8>,
-    name: &str,
-    value: &[u8],
-    reserved: bool,
-) -> Result<(), HttpError> {
-    check_field(name, value, reserved)?;
-    write_field(fields, name, value);
-    Ok(())
-}
+use alloc::{borrow::Cow, format, vec::Vec};
+use core::fmt;
 
 /// A response for a [`ServerConn`](crate::ServerConn) to send.
 ///
@@ -282,10 +186,12 @@ impl Response {
     pub fn header(mut self, name: &str, value: impl AsRef<[u8]>) -> Self {
         if self.error.is_none() {
             let value = value.as_ref();
-            if let Err(e) = push_field(&mut self.fields, name, value, is_h1_managed_field(name)) {
-                self.error = Some(e);
-            } else if name.eq_ignore_ascii_case("date") {
-                self.has_date = true;
+            match check_response_field(name, value) {
+                Err(e) => self.error = Some(e),
+                Ok(date) => {
+                    write_field(&mut self.fields, name, value);
+                    self.has_date |= date;
+                }
             }
         }
         self
@@ -436,7 +342,14 @@ impl Response {
     /// ```
     #[must_use]
     pub fn header_value(&self, name: &str) -> Option<&[u8]> {
-        field_value(&self.fields, name)
+        HeaderValues::outgoing(&self.fields, name).next()
+    }
+
+    /// Elements of a list field across all lines added to the builder.
+    /// See [`crate::grammar::list_elements`] for quoting and whitespace.
+    #[must_use]
+    pub fn header_list<'a, 'n>(&'a self, name: &'n str) -> ListElements<'a, 'n> {
+        HeaderValues::outgoing(&self.fields, name).elements()
     }
 
     /// Every header field added to this response, as `(name, value)` in
@@ -558,21 +471,6 @@ impl fmt::Debug for Response {
             .field("error", &self.error)
             .finish()
     }
-}
-
-pub(crate) fn body_debug(body: &OutBody) -> String {
-    match body {
-        OutBody::Full(b) => format!("{} bytes", b.len()),
-        OutBody::Length(n) => format!("streamed, {n} bytes"),
-        OutBody::Chunked => "streamed, chunked".into(),
-    }
-}
-
-/// Looks a header up in serialized `name: value\r\n` lines.
-pub(crate) fn field_value<'a>(fields: &'a [u8], name: &str) -> Option<&'a [u8]> {
-    serialized_fields(fields)
-        .find(|(n, _)| n.eq_ignore_ascii_case(name.as_bytes()))
-        .map(|(_, v)| v)
 }
 
 #[cfg(test)]

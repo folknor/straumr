@@ -10,7 +10,7 @@
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use crate::head::{Headers, ListElements, RequestHead};
+use crate::{Headers, ListElements, RequestHead};
 
 use crate::fields::is_standard_hop_by_hop;
 
@@ -55,16 +55,26 @@ fn cmp_ignore_case(a: &[u8], b: &[u8]) -> Ordering {
 /// `Connection` fields list, read once, sorted, and deduplicated, so each
 /// lookup is a binary search. A head without `Connection` allocates
 /// nothing.
-pub(crate) struct HopByHop<'a> {
+pub(crate) struct ForwardPolicy<'a> {
     listed: Vec<&'a [u8]>,
 }
 
-impl<'a> HopByHop<'a> {
+impl<'a> ForwardPolicy<'a> {
     pub(crate) fn new(options: ListElements<'a, '_>) -> Self {
         let mut listed: Vec<&'a [u8]> = options.collect();
         listed.sort_unstable_by(|a, b| cmp_ignore_case(a, b));
         listed.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         Self { listed }
+    }
+
+    /// The proxy regenerates Host from the authority and Content-Length
+    /// from the body. Proxy-Authorization belongs to the incoming hop.
+    #[cfg(feature = "client")]
+    pub(crate) fn forward_request_field(&self, name: &str) -> bool {
+        !self.contains(name)
+            && !["host", "content-length", "proxy-authorization"]
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(name))
     }
 
     pub(crate) fn contains(&self, name: &str) -> bool {
@@ -79,7 +89,7 @@ impl<'a> HopByHop<'a> {
 /// The fields of `headers` that `hop` does not name.
 pub(crate) fn end_to_end<'a>(
     headers: Headers<'a>,
-    hop: HopByHop<'a>,
+    hop: ForwardPolicy<'a>,
 ) -> impl Iterator<Item = (&'a str, &'a [u8])> + use<'a> {
     headers.filter(move |(name, _)| !hop.contains(name))
 }
@@ -108,7 +118,10 @@ impl<'a> RequestHead<'a> {
     /// # Ok::<(), straumr_http_core::HttpError>(())
     /// ```
     pub fn end_to_end_headers(&self) -> impl Iterator<Item = (&'a str, &'a [u8])> + use<'a> {
-        end_to_end(self.headers(), HopByHop::new(self.connection_options()))
+        end_to_end(
+            self.headers(),
+            ForwardPolicy::new(self.connection_options()),
+        )
     }
 }
 
@@ -152,7 +165,7 @@ mod tests {
         let Ok(ServerEvent::Request(req)) = conn.poll() else {
             panic!("request");
         };
-        let set = HopByHop::new(req.connection_options());
+        let set = ForwardPolicy::new(req.connection_options());
         for name in [
             "connection",
             "TE",

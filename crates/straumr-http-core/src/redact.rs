@@ -9,7 +9,7 @@
 
 use core::fmt;
 
-use crate::fields::is_credential;
+use crate::{fields::is_credential, headers::serialized_fields};
 
 /// A request target as `Debug` shows it: the path, and the query as its
 /// length only, since a query often carries a token or a signature.
@@ -71,15 +71,6 @@ impl fmt::Debug for SerializedFields<'_> {
             )
             .finish()
     }
-}
-
-/// Splits serialized `name: value\r\n` lines into `(name, value)` pairs.
-pub(crate) fn serialized_fields(fields: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
-    fields.split(|&b| b == b'\n').filter_map(|line| {
-        let line = line.strip_suffix(b"\r")?;
-        let colon = line.iter().position(|&b| b == b':')?;
-        Some((&line[..colon], line.get(colon + 2..).unwrap_or(&[])))
-    })
 }
 
 #[cfg(test)]

@@ -102,21 +102,37 @@ pub const fn all(s: &[u8], class: Class) -> bool {
     true
 }
 
-macro_rules! predicate {
-    ($(#[$doc:meta])* $name:ident, $bit:ident, $example_yes:literal, $example_no:literal) => {
-        $(#[$doc])*
-        #[inline]
-        #[must_use]
-        pub const fn $name(b: u8) -> bool {
-            has(b, $bit)
-        }
-    };
+#[inline]
+pub(super) const fn is_field_text(b: u8) -> bool {
+    has(b, FIELD_TEXT)
 }
 
-predicate!(is_tchar, TCHAR, b'~', b'(');
-predicate!(is_field_text, FIELD_TEXT, b'\t', b'\r');
-predicate!(is_qdtext, QDTEXT, b' ', b'"');
-predicate!(is_hexdig, HEXDIG, b'F', b'g');
+#[inline]
+pub(super) const fn is_hexdig(b: u8) -> bool {
+    has(b, HEXDIG)
+}
+
+#[inline]
+pub(crate) const fn is_qdtext(b: u8) -> bool {
+    has(b, QDTEXT)
+}
+
+/// Whether `b` is a `tchar`, a byte allowed in a token (RFC 9110 section
+/// 5.6.2).
+///
+/// # Examples
+///
+/// ```
+/// use straumr_http_core::grammar::is_tchar;
+///
+/// assert!(is_tchar(b'~'));
+/// assert!(!is_tchar(b'('));
+/// ```
+#[inline]
+#[must_use]
+pub const fn is_tchar(b: u8) -> bool {
+    has(b, TCHAR)
+}
 
 #[inline]
 #[must_use]

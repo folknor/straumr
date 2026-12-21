@@ -23,7 +23,7 @@ const REPORT: Opts = Opts {
     report_informational: false,
 };
 
-/// Every name `message.rs` keeps out of outgoing trailers.
+/// Every name `fields.rs` keeps out of outgoing trailers.
 const FORBIDDEN: &[&str] = &[
     "content-length",
     "transfer-encoding",

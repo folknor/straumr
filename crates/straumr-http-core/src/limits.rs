@@ -528,9 +528,11 @@ impl Limits {
     /// The current message's head stays pinned while its body streams, and
     /// the decoder may need one whole chunk-size line or trailer section on
     /// top of it, so this always fits whatever the parser is waiting to
-    /// complete, with space left to read into. A connection's memory is this buffer plus `max_headers`
-    /// field records of 16 bytes each (and as many for trailers when they
-    /// are reported).
+    /// complete, with space left to read into. In addition to this buffer,
+    /// parsing uses up to `max_headers` field records of 16 bytes each and
+    /// up to `max_trailer_fields` records when trailers are reported.
+    /// Clients with pipelining enabled reserve a ring of `pipeline_depth`
+    /// request plans. Upgrade requests also retain the offered protocols.
     ///
     /// # Examples
     ///

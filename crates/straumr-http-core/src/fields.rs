@@ -1,4 +1,9 @@
-//! Shared HTTP field classification.
+//! Shared HTTP field classification and outgoing validation.
+
+use crate::{
+    HttpError,
+    grammar::{check_field_value, is_h2c, is_protocol, is_token, trim_ows},
+};
 
 /// Name parts that mark a field as carrying a credential: the standard
 /// fields (`authorization`, `proxy-authorization`, `cookie`, `set-cookie`,
@@ -100,4 +105,71 @@ pub fn is_trailer_forbidden(name: &str) -> bool {
         || TRAILER_FORBIDDEN
             .iter()
             .any(|field| field.eq_ignore_ascii_case(name))
+}
+
+/// Checks the protocol of a `101`: a token or a `name/version` product
+/// token, never `h2c` (RFC 9113 section 3.1).
+pub(crate) fn check_upgrade_protocol(protocol: &[u8]) -> Result<(), HttpError> {
+    if !is_protocol(protocol) {
+        Err(HttpError::InvalidHeaderValue)
+    } else if is_h2c(protocol) {
+        Err(HttpError::UpgradeNotOffered)
+    } else {
+        Ok(())
+    }
+}
+
+/// Checks one outgoing response field with the rules of
+/// [`crate::Response::header`]; returns whether it is the `date` field.
+pub(crate) fn check_response_field(name: &str, value: &[u8]) -> Result<bool, HttpError> {
+    check_field(name, value, is_h1_managed_field(name))?;
+    Ok(name.eq_ignore_ascii_case("date"))
+}
+
+/// Validates outgoing trailer fields without writing them. Also used for a
+/// body whose trailers are dropped (HTTP/1.0 close-delimited), so a
+/// call fails the same way whatever framing the peer forced.
+pub(crate) fn check_trailers(trailers: &[(&str, &[u8])]) -> Result<(), HttpError> {
+    for &(name, value) in trailers {
+        if is_trailer_forbidden(name) {
+            return Err(HttpError::TrailerNotAllowed);
+        }
+        check_field(name, value, false)?;
+    }
+    Ok(())
+}
+
+/// Checks one outgoing field: a token name that is not `reserved`, and a
+/// value without control bytes or surrounding whitespace.
+fn check_field(name: &str, value: &[u8], reserved: bool) -> Result<(), HttpError> {
+    if !is_token(name.as_bytes()) {
+        return Err(HttpError::InvalidHeaderName);
+    }
+    if reserved {
+        return Err(HttpError::ReservedHeader);
+    }
+    if trim_ows(value).len() != value.len() {
+        // Surrounding whitespace would be stripped by the recipient; refusing
+        // it keeps what is sent equal to what is received.
+        return Err(HttpError::InvalidHeaderValue);
+    }
+    check_field_value(value)
+}
+
+#[cfg(feature = "client")]
+pub(crate) fn check_request_field(
+    name: &str,
+    value: &[u8],
+    has_host: bool,
+) -> Result<bool, HttpError> {
+    let host = name.eq_ignore_ascii_case("host");
+    if host && (has_host || !crate::grammar::is_host_value(value)) {
+        return Err(HttpError::InvalidHost);
+    }
+    check_field(
+        name,
+        value,
+        is_h1_managed_field(name) && !name.eq_ignore_ascii_case("te"),
+    )?;
+    Ok(host)
 }

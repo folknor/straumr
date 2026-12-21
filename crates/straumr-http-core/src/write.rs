@@ -11,10 +11,10 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::{
+    Response,
     body::BodyToken,
     date::HttpDate,
     error::HttpError,
-    message::Response,
     redact::{FieldName, FieldValue},
     server::ServerConn,
 };
@@ -540,6 +540,29 @@ mod tests {
         conn.end_body(second, &mut out).unwrap();
         assert_eq!(out, b"2\r\nok\r\n0\r\n\r\n");
         assert_eq!(conn.requests_served(), 2);
+    }
+
+    #[test]
+    fn response_length_snapshot_can_check_buffered_bytes_without_sending_them() {
+        let mut conn = conn_after(GET);
+        assert!(conn.response_body_length().is_none());
+        let mut out = Vec::new();
+        let response = Response::new(200).content_length(3);
+        let BodyPlan::Stream(token) = conn.respond_head_only(&response, &mut out).unwrap() else {
+            panic!("expected stream")
+        };
+        let mut pending = conn.response_body_length().unwrap();
+        pending.consume(2).unwrap();
+        assert_eq!(pending.finish(), Err(HttpError::BodyLengthMismatch));
+        assert_eq!(pending.consume(2), Err(HttpError::BodyLengthMismatch));
+        assert_eq!(pending.remaining(), 1);
+        assert_eq!(conn.response_body_length().unwrap().remaining(), 3);
+        conn.send_body(token, b"ab", &mut out).unwrap();
+        assert_eq!(conn.response_body_length(), Some(pending));
+        conn.send_body(token, b"c", &mut out).unwrap();
+        assert!(conn.length_reached());
+        conn.end_body(token, &mut out).unwrap();
+        assert!(conn.response_body_length().is_none());
     }
 
     #[test]
