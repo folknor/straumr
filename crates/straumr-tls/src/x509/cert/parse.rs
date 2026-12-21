@@ -1,0 +1,3405 @@
+//! Certificate decoding, accessors, and signature verification.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use super::{
+    CaStatus, Certificate, MAX_CERT_EXTENSIONS, has_empty_dns_label, looks_like_ip_literal,
+};
+use crate::der::{Reader, parse_oid, pem_decode, pem_encode, tag};
+use crate::x509::extension::{ExtendedKeyUsage, Extension, KeyUsage, KeyUsageBits};
+use crate::x509::name_constraints::{directory_name_tlv, ia5_name, parse_name_constraints};
+use crate::x509::{DistinguishedName, Error, NameConstraints, Validity, oid};
+
+const PEM_LABEL: &str = "CERTIFICATE";
+
+/// The three top-level fields of a `Certificate`.
+struct ParsedCert<'a> {
+    /// Raw `TBSCertificate` element (tag-length-value), used for signing.
+    tbs: &'a [u8],
+    /// Raw `signatureAlgorithm` `AlgorithmIdentifier` (tag-length-value).
+    sig_algid: &'a [u8],
+    /// Signature bits.
+    signature: &'a [u8],
+}
+
+impl Certificate {
+    /// Wraps existing certificate DER (validating only that it is a single
+    /// SEQUENCE with no trailing bytes). Rejecting trailing junk is
+    /// important so `to_der()` returns the same bytes a hash of the cert
+    /// would commit to - two implementations parsing the same blob agree.
+    /// This checks only the envelope. Use [Self::parse_der] for checked input.
+    pub fn from_der(der: Vec<u8>) -> Result<Certificate, Error> {
+        let mut r = Reader::new(&der);
+        r.read_sequence()?;
+        r.finish()?;
+        Ok(Certificate { der })
+    }
+
+    /// Decode certificate fields and supported algorithms before returning.
+    /// This does not establish trust, check dates against a clock or verify a signature.
+    pub fn parse_der(der: &[u8]) -> Result<Self, Error> {
+        Self::decode_checked(der.to_vec()).map(|(cert, _)| cert)
+    }
+
+    pub(crate) fn decode_checked(der: Vec<u8>) -> Result<(Self, crate::x509::AnyPublicKey), Error> {
+        let cert = Self::from_der(der)?;
+        cert.check_well_formed()?;
+        cert.serial_number()?;
+        cert.check_signature_algid_consistent()?;
+        cert.signature_algorithm()?;
+        if cert.parts()?.signature.is_empty() || cert.issuer_der()? == [0x30, 0] {
+            return Err(Error::Malformed);
+        }
+        let valid = cert.validity()?;
+        if !valid.is_ordered() {
+            return Err(Error::Malformed);
+        }
+        cert.ca_status()?;
+        cert.key_usage()?;
+        cert.extended_key_usages()?;
+        cert.name_constraints()?;
+        cert.certificate_policies()?;
+        cert.policy_mappings()?;
+        cert.policy_constraints()?;
+        cert.inhibit_any_policy()?;
+        cert.subject_alt_ips()?;
+        cert.subject_alt_emails()?;
+        cert.subject_alt_uris()?;
+        cert.subject_alt_directory_names()?;
+        let critical = cert.critical_extension_oids()?;
+        let san_critical = critical.iter().any(|o| o == oid::SUBJECT_ALT_NAME);
+        if cert.subject_der()? == [0x30, 0] && !san_critical {
+            return Err(Error::Malformed);
+        }
+        for (tag, value) in cert.subject_alt_name_entries()? {
+            match tag {
+                0x81 | 0x82 | 0x86 | 0x87 | 0xa4 => (),
+                0x88 if !san_critical => {
+                    parse_oid(&value)?;
+                }
+                0xa0 | 0xa3 | 0xa5 if !san_critical && !value.is_empty() => (),
+                _ => return Err(Error::Malformed),
+            }
+        }
+        let key = cert.subject_public_key_with_rsa_policy(&crate::rsa::RsaPolicy::LEGACY)?;
+        Ok((cert, key))
+    }
+
+    /// SHA-256 fingerprint over the original DER.
+    pub fn sha256_thumbprint(&self) -> [u8; 32] {
+        crate::hash::sha256(self.to_der())
+    }
+
+    /// Legacy SHA-1 identifier for JWT x5t. Use SHA-256 for trust decisions.
+    pub fn sha1_thumbprint(&self) -> [u8; 20] {
+        crate::hash::sha1(self.to_der())
+    }
+
+    /// Parses a PEM `CERTIFICATE` document. The decoded body goes through the
+    /// same structural check as [`Certificate::from_der`]: a single SEQUENCE
+    /// with no trailing bytes.
+    pub fn from_pem(pem: &str) -> Result<Certificate, Error> {
+        Certificate::from_der(pem_decode(pem, PEM_LABEL)?)
+    }
+
+    /// The DER encoding.
+    pub fn to_der(&self) -> &[u8] {
+        &self.der
+    }
+
+    /// The PEM encoding.
+    pub fn to_pem(&self) -> String {
+        pem_encode(PEM_LABEL, &self.der)
+    }
+
+    /// Splits the outer certificate into its three top-level parts.
+    fn parts(&self) -> Result<ParsedCert<'_>, Error> {
+        let mut outer = Reader::new(&self.der);
+        let mut cert = outer.read_sequence()?;
+        let tbs = cert.read_element()?;
+        let sig_algid = cert.read_element()?;
+        let signature = cert.read_bit_string()?;
+        // Strict DER (X.690 §11): no trailing bytes inside the outer
+        // SEQUENCE. Two parsers must agree on what was signed; trailing
+        // junk inside the wrapper is both a covert channel and a
+        // fingerprint-collision risk.
+        cert.finish()?;
+        Ok(ParsedCert {
+            tbs,
+            sig_algid,
+            signature,
+        })
+    }
+
+    /// Returns a sub-reader over the `TBSCertificate` contents, positioned at
+    /// the issuer (version, serial, and inner signature algorithm skipped).
+    fn tbs_after_algid(&self) -> Result<Reader<'_>, Error> {
+        let tbs = self.parts()?.tbs;
+        let mut outer = Reader::new(tbs);
+        let mut seq = outer.read_sequence()?;
+        if seq.peek_tag() == Some(tag::context(0)) {
+            seq.read_tlv(tag::context(0))?; // version
+        }
+        seq.read_integer_bytes()?; // serialNumber
+        seq.read_sequence()?; // inner signature AlgorithmIdentifier
+        Ok(seq)
+    }
+
+    /// Reads the non-negative serial number, enforcing the certificate's
+    /// 20-octet magnitude limit.
+    pub fn serial_number(&self) -> Result<crate::x509::SerialNumber, Error> {
+        let tbs = self.parts()?.tbs;
+        let mut outer = Reader::new(tbs);
+        let mut seq = outer.read_sequence()?;
+        if seq.peek_tag() == Some(tag::context(0)) {
+            seq.read_tlv(tag::context(0))?; // version
+        }
+        let serial = crate::x509::SerialNumber::read(&mut seq)?;
+        if serial.magnitude().len() > 20 {
+            return Err(Error::Malformed);
+        }
+        Ok(serial)
+    }
+
+    /// Returns the DER bytes of the inner `signature` AlgorithmIdentifier
+    /// inside `TBSCertificate` (RFC 5280 §4.1.2.3). The outer
+    /// `signatureAlgorithm` MUST match these bytes byte-for-byte; a
+    /// difference indicates an algorithm-substitution attempt and triggers
+    /// rejection in [`check_signature_algid_consistent`].
+    pub(crate) fn inner_signature_algid_der(&self) -> Result<&[u8], Error> {
+        let tbs = self.parts()?.tbs;
+        let mut outer = Reader::new(tbs);
+        let mut seq = outer.read_sequence()?;
+        if seq.peek_tag() == Some(tag::context(0)) {
+            seq.read_tlv(tag::context(0))?;
+        }
+        seq.read_integer_bytes()?;
+        let bytes = seq.read_element()?;
+        Ok(bytes)
+    }
+
+    /// Returns the DER bytes of the outer `signatureAlgorithm`
+    /// AlgorithmIdentifier (RFC 5280 §4.1.1.2).
+    pub(crate) fn outer_signature_algid_der(&self) -> Result<&[u8], Error> {
+        Ok(self.parts()?.sig_algid)
+    }
+
+    /// RFC 5280 §4.1.1.2: the inner and outer signature AlgorithmIdentifier
+    /// fields MUST be identical. We compare the raw DER (parameters
+    /// included), which catches both OID and parameter mismatches.
+    pub(crate) fn check_signature_algid_consistent(&self) -> Result<(), Error> {
+        let inner = self.inner_signature_algid_der()?;
+        let outer = self.outer_signature_algid_der()?;
+        if inner == outer {
+            Ok(())
+        } else {
+            Err(Error::Malformed)
+        }
+    }
+
+    /// The certificate issuer.
+    pub fn issuer(&self) -> Result<DistinguishedName, Error> {
+        let mut seq = self.tbs_after_algid()?;
+        DistinguishedName::decode(&mut seq)
+    }
+
+    /// The raw DER bytes of the certificate's `issuer` field - the full
+    /// `Name` TLV (`30 LL ...`). Used for byte-exact chain-building matches
+    /// (RFC 5280 §7.1 requires byte equality for issuer/subject linking).
+    // Consumed by the path validator (`tls::pki`).
+    pub(crate) fn issuer_der(&self) -> Result<&[u8], Error> {
+        let mut seq = self.tbs_after_algid()?;
+        let bytes = seq.read_element()?;
+        Ok(bytes)
+    }
+
+    /// Uses the same exact Name comparison as chain building. A rollover
+    /// can be self-issued without being signed by its new subject key.
+    pub(crate) fn is_self_issued(&self) -> Result<bool, Error> {
+        Ok(self.subject_der()? == self.issuer_der()?)
+    }
+
+    /// The certificate subject.
+    pub fn subject(&self) -> Result<DistinguishedName, Error> {
+        let mut seq = self.tbs_after_algid()?;
+        DistinguishedName::decode(&mut seq)?; // issuer
+        Validity::decode(&mut seq)?; // validity
+        DistinguishedName::decode(&mut seq)
+    }
+
+    /// The raw DER bytes of the certificate's `subject` field - the full
+    /// `Name` TLV. Used for byte-exact chain-building matches.
+    pub(crate) fn subject_der(&self) -> Result<&[u8], Error> {
+        let mut seq = self.tbs_after_algid()?;
+        seq.read_element()?; // issuer
+        seq.read_element()?; // validity
+        let bytes = seq.read_element()?;
+        Ok(bytes)
+    }
+
+    /// The subject's public key as an algorithm-agnostic [`AnyPublicKey`]
+    /// (every SPKI algorithm [`AnyPublicKey::from_spki_der`] accepts; an
+    /// `id-RSASSA-PSS` key SPKI is [`AnyPublicKey::RsaPss`] with its RFC
+    /// 4055 restriction preserved).
+    ///
+    /// [`AnyPublicKey::from_spki_der`]: crate::x509::AnyPublicKey::from_spki_der
+    /// [`AnyPublicKey::RsaPss`]: crate::x509::AnyPublicKey::RsaPss
+    pub fn subject_public_key(&self) -> Result<crate::x509::AnyPublicKey, Error> {
+        crate::x509::AnyPublicKey::from_spki_der(self.spki_der()?)
+    }
+
+    /// [`subject_public_key`](Self::subject_public_key) with an RSA key held
+    /// to `rsa`, via [`AnyPublicKey::from_spki_der_with_rsa_policy`].
+    /// [`RsaPolicy::LEGACY`](crate::rsa::RsaPolicy::LEGACY) accepts keys
+    /// down to 256 bits: pair it with a policy gate such as
+    /// [`verify_signature_with_policy`](Self::verify_signature_with_policy)
+    /// so the key size is still decided explicitly.
+    ///
+    /// [`AnyPublicKey::from_spki_der_with_rsa_policy`]: crate::x509::AnyPublicKey::from_spki_der_with_rsa_policy
+    pub fn subject_public_key_with_rsa_policy(
+        &self,
+        rsa: &crate::rsa::RsaPolicy,
+    ) -> Result<crate::x509::AnyPublicKey, Error> {
+        crate::x509::AnyPublicKey::from_spki_der_with_rsa_policy(self.spki_der()?, rsa)
+    }
+
+    /// `true` when `key` is the subject public key this certificate certifies.
+    ///
+    /// Both sides are compared as their *canonical* `SubjectPublicKeyInfo`
+    /// re-encoding ([`AnyPublicKey::to_spki_der`]), so the answer is
+    /// independent of how the certificate happened to encode the key -
+    /// non-canonical parameter encodings do not cause false negatives.
+    /// Different algorithms (or the same algorithm on a different curve /
+    /// parameter set) never match, with one deliberate exception: the two
+    /// RSA forms ([`AnyPublicKey::Rsa`] and [`AnyPublicKey::RsaPss`]) are
+    /// compared on the RSA key itself, so an RSA private key's public half
+    /// (always the `rsaEncryption` form) matches a certificate that
+    /// certifies the same modulus under an `id-RSASSA-PSS`
+    /// AlgorithmIdentifier - the key does belong to that certificate; the
+    /// PSS restriction governs how it may be *used*, which is
+    /// [`subject_public_key`](Self::subject_public_key)'s job to report.
+    /// Errors only when the certificate's SPKI cannot be parsed.
+    ///
+    /// This is the check behind "does this private key belong to this
+    /// certificate": derive the public key from the private key and pass it
+    /// here (e.g. before installing a TLS identity or signing with a CA key).
+    ///
+    /// [`AnyPublicKey::to_spki_der`]: crate::x509::AnyPublicKey::to_spki_der
+    /// [`AnyPublicKey::Rsa`]: crate::x509::AnyPublicKey::Rsa
+    /// [`AnyPublicKey::RsaPss`]: crate::x509::AnyPublicKey::RsaPss
+    pub fn subject_public_key_matches(
+        &self,
+        key: &crate::x509::AnyPublicKey,
+    ) -> Result<bool, Error> {
+        use crate::x509::AnyPublicKey;
+        // A pure comparison against a key the caller already holds, so the
+        // small-RSA floor of the default parser protects nothing here.
+        let certified = self.subject_public_key_with_rsa_policy(&crate::rsa::RsaPolicy::LEGACY)?;
+        Ok(match (&certified, key) {
+            (AnyPublicKey::Rsa(a) | AnyPublicKey::RsaPss(a, _), AnyPublicKey::Rsa(b))
+            | (AnyPublicKey::Rsa(a), AnyPublicKey::RsaPss(b, _)) => {
+                a.to_pkcs1_der() == b.to_pkcs1_der()
+            }
+            _ => certified.to_spki_der() == key.to_spki_der(),
+        })
+    }
+
+    /// The DER `SubjectPublicKeyInfo` exactly as encoded in the certificate
+    /// (the full tag-length-value), borrowed from the stored DER.
+    ///
+    /// Unlike `subject_public_key()?.to_spki_der()` - which re-encodes the SPKI
+    /// from the parsed key and so can differ for a non-canonically encoded
+    /// certificate - this returns the original on-the-wire bytes. Hash these
+    /// directly for public-key pinning (e.g. curl/OpenSSL
+    /// `--pinnedpubkey sha256//...`, which pins `SHA-256(SPKI)`).
+    pub fn spki_der(&self) -> Result<&[u8], Error> {
+        let mut seq = self.tbs_after_algid()?;
+        DistinguishedName::decode(&mut seq)?; // issuer
+        Validity::decode(&mut seq)?; // validity
+        DistinguishedName::decode(&mut seq)?; // subject
+        Ok(seq.read_element()?) // full SubjectPublicKeyInfo TLV
+    }
+
+    /// The raw value of the `subjectPublicKey` BIT STRING (the key bits,
+    /// with the leading unused-bits octet stripped, exactly as the wire
+    /// carried them). Used to compute the `issuerKeyHash` field of an OCSP
+    /// `CertID` (RFC 6960 §4.1.1): the hash MUST be over the SubjectPublicKey
+    /// BIT STRING's value content excluding the tag, length, and number-of-
+    /// unused-bits octets.
+    pub(crate) fn subject_public_key_bits(&self) -> Result<&[u8], Error> {
+        let mut seq = self.tbs_after_algid()?;
+        DistinguishedName::decode(&mut seq)?; // issuer
+        Validity::decode(&mut seq)?; // validity
+        DistinguishedName::decode(&mut seq)?; // subject
+        let spki = seq.read_element()?; // full SubjectPublicKeyInfo TLV
+        let mut spki_r = Reader::new(spki);
+        let mut spki_seq = spki_r.read_sequence()?;
+        spki_seq.read_sequence()?; // algid
+        Ok(spki_seq.read_bit_string()?)
+    }
+
+    /// Verifies the certificate signature against `issuer`, dispatching on the
+    /// certificate's `signatureAlgorithm` - OID and parameters, see
+    /// [`signature_algorithm`](Self::signature_algorithm) - through
+    /// [`crate::signature_registry`] (RSA PKCS#1 v1.5 and PSS, ECDSA on every
+    /// supported curve, Ed25519).
+    ///
+    /// As mandated by RFC 5280 §4.1.1.2, this first confirms the outer
+    /// `signatureAlgorithm` is byte-identical to the inner
+    /// `TBSCertificate.signature` AlgorithmIdentifier (returning
+    /// [`Error::Malformed`] otherwise), closing the signature-algorithm-
+    /// confusion gap where an attacker pairs a strong inner algid with a weak
+    /// (attacker-controlled) outer one. The check is idempotent, so callers
+    /// such as the TLS path that already invoke
+    /// `check_signature_algid_consistent`
+    /// separately remain correct.
+    ///
+    /// SECURITY: this method applies **no** signature-algorithm-strength or
+    /// key-size policy. A SHA-1- or MD5-based signature, or an undersized RSA
+    /// key, will verify **successfully** here. Callers MUST enforce their own
+    /// policy (e.g. `tls::pki::verify` gates each signature through
+    /// `SignaturePolicy::permits` before trusting it). Do not treat a
+    /// successful return as evidence the algorithm is acceptable.
+    pub fn verify_signature_with(&self, issuer: &crate::x509::AnyPublicKey) -> Result<(), Error> {
+        self.check_signature_algid_consistent()?;
+        let parts = self.parts()?;
+        let alg = crate::x509::SignatureAlgorithmIdentifier::from_der(parts.sig_algid)?;
+        issuer.verify(&alg, parts.tbs, parts.signature)
+    }
+
+    /// [`verify_signature_with`](Self::verify_signature_with) behind a
+    /// [`SignaturePolicy`](crate::signature_registry::SignaturePolicy) gate -
+    /// the check the TLS chain validator applies to every chain signature:
+    /// the registry entry the signature dispatches to must be on the
+    /// policy's whitelist, and the issuer key must pass
+    /// [`SignaturePolicy::admit_key`](crate::signature_registry::SignaturePolicy::admit_key)
+    /// (under [`SignaturePolicy::modern`](crate::signature_registry::SignaturePolicy::modern):
+    /// RSA of 2048 to 8192 bits, EC of at least 256-bit order, Ed25519).
+    /// A refused algorithm or key is [`Error::Verification`].
+    ///
+    /// This is how a non-TLS caller (e.g. an `openssl_x509_verify`
+    /// equivalent) opts in to legacy keys: read the issuer key with
+    /// [`SignaturePolicy::key_from_spki`](crate::signature_registry::SignaturePolicy::key_from_spki)
+    /// under `SignaturePolicy::modern().with_min_rsa_bits(512)` and verify
+    /// under that same policy.
+    pub fn verify_signature_with_policy(
+        &self,
+        issuer: &crate::x509::AnyPublicKey,
+        policy: &crate::signature_registry::SignaturePolicy,
+    ) -> Result<(), Error> {
+        let alg = self.signature_algorithm()?;
+        let algo = issuer
+            .signature_algorithm(&alg)
+            .ok_or(Error::Verification)?;
+        if !policy.permits_certificate(algo, issuer) {
+            return Err(Error::Verification);
+        }
+        self.verify_signature_with(issuer)
+    }
+
+    /// The OID arcs of the certificate's outer `signatureAlgorithm` field,
+    /// parameters ignored. Useful for inspection (e.g. CLI tooling printing
+    /// a chain); routing a verify through the signature-algorithm registry
+    /// takes [`signature_algorithm`](Self::signature_algorithm), which
+    /// carries the parameters an `id-RSASSA-PSS` signature needs.
+    pub fn signature_algorithm_oid(&self) -> Result<Vec<u64>, Error> {
+        crate::x509::sigalg::algid_oid(self.parts()?.sig_algid)
+    }
+
+    /// The certificate's outer `signatureAlgorithm` - OID plus the
+    /// parameters that select the verifier (the `RSASSA-PSS-params` of an
+    /// `id-RSASSA-PSS` signature, RFC 4055 §3.1). See
+    /// [`SignatureAlgorithmIdentifier::from_der`] for what is rejected.
+    ///
+    /// [`SignatureAlgorithmIdentifier::from_der`]: crate::x509::SignatureAlgorithmIdentifier::from_der
+    pub fn signature_algorithm(&self) -> Result<crate::x509::SignatureAlgorithmIdentifier, Error> {
+        crate::x509::SignatureAlgorithmIdentifier::from_der(self.parts()?.sig_algid)
+    }
+
+    /// The certificate's validity period (`notBefore` / `notAfter`).
+    pub fn validity(&self) -> Result<Validity, Error> {
+        let mut seq = self.tbs_after_algid()?;
+        DistinguishedName::decode(&mut seq)?; // issuer
+        Validity::decode(&mut seq)
+    }
+
+    /// The dNSName entries of the `subjectAltName` extension, or an empty list
+    /// if the certificate has no such extension.
+    pub fn subject_alt_names(&self) -> Result<Vec<String>, Error> {
+        let mut names = Vec::new();
+        self.walk_extensions(|id, _critical, value| {
+            if id == oid::SUBJECT_ALT_NAME {
+                parse_dns_names(value, &mut names)?;
+            }
+            Ok(())
+        })?;
+        Ok(names)
+    }
+
+    /// Whether the certificate carries a `subjectAltName` extension at all -
+    /// regardless of which `GeneralName` variants it holds.
+    ///
+    /// An IP-only SAN gives an empty [`Certificate::subject_alt_names`]
+    /// list but this method still returns true. TLS hostname verification
+    /// requires a matching DNS or IP SAN regardless of the common name.
+    pub fn has_subject_alt_name(&self) -> Result<bool, Error> {
+        let mut found = false;
+        self.walk_extensions(|id, _critical, _value| {
+            if id == oid::SUBJECT_ALT_NAME {
+                found = true;
+            }
+            Ok(())
+        })?;
+        Ok(found)
+    }
+
+    /// The iPAddress entries of the `subjectAltName` extension, returned as
+    /// the canonical 4-byte (IPv4) or 16-byte (IPv6) octet strings per
+    /// RFC 5280 §4.2.1.6.
+    ///
+    /// IPv4-mapped-IPv6 addresses (`::ffff:0.0.0.0/96` - 16-byte entries
+    /// whose first 10 bytes are zero and bytes 10..12 are `0xff 0xff`)
+    /// are rejected: the host-level TCP/IP stack treats them as the
+    /// embedded IPv4, but a name-constraints checker comparing 16-byte
+    /// blobs would not. To avoid that scope confusion this accessor
+    /// refuses to surface them at all; senders that genuinely mean to
+    /// bind the IPv4 address should put it in a 4-byte iPAddress entry
+    /// instead.
+    pub fn subject_alt_ips(&self) -> Result<Vec<SanIp>, Error> {
+        let mut out = Vec::new();
+        self.walk_extensions(|id, _critical, value| {
+            if id == oid::SUBJECT_ALT_NAME {
+                parse_ip_addresses(value, &mut out)?;
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// The rfc822Name entries of the `subjectAltName` extension (RFC 5280
+    /// §4.2.1.6), verbatim, or an empty list if the certificate has no such
+    /// extension. Each entry must be non-empty printable ASCII (an IA5String
+    /// with no control characters), else the certificate is `Malformed`.
+    pub fn subject_alt_emails(&self) -> Result<Vec<String>, Error> {
+        let mut out = Vec::new();
+        self.walk_extensions(|id, _critical, value| {
+            if id == oid::SUBJECT_ALT_NAME {
+                walk_general_names(value, |t, v| {
+                    if t == 0x81 {
+                        out.push(String::from(ia5_san_name(v)?));
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// The uniformResourceIdentifier entries of the `subjectAltName`
+    /// extension, verbatim, or an empty list if the certificate has no such
+    /// extension. Each entry must be non-empty printable ASCII, else the
+    /// certificate is `Malformed`.
+    pub fn subject_alt_uris(&self) -> Result<Vec<String>, Error> {
+        let mut out = Vec::new();
+        self.walk_extensions(|id, _critical, value| {
+            if id == oid::SUBJECT_ALT_NAME {
+                walk_general_names(value, |t, v| {
+                    if t == 0x86 {
+                        out.push(String::from(ia5_san_name(v)?));
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// The directoryName entries of the `subjectAltName` extension as raw
+    /// DER `Name` TLVs, or an empty list if the certificate has no such
+    /// extension. Each entry must decode as an `RDNSequence`, else the
+    /// certificate is `Malformed`.
+    pub fn subject_alt_directory_names(&self) -> Result<Vec<Vec<u8>>, Error> {
+        let mut out = Vec::new();
+        self.walk_extensions(|id, _critical, value| {
+            if id == oid::SUBJECT_ALT_NAME {
+                walk_general_names(value, |t, v| {
+                    if t == 0xA4 {
+                        out.push(directory_name_tlv(v)?.to_vec());
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Bitmask of the `GeneralName` CHOICE alternatives present in the
+    /// `subjectAltName` extension: bit `n` is set when at least one `[n]`
+    /// entry exists (`otherName` is bit 0, `rfc822Name` bit 1, ... ,
+    /// `registeredID` bit 8). Zero when there is no such extension. Used by
+    /// the chain validator to tell whether a name-constraint form it cannot
+    /// evaluate would actually apply to this certificate.
+    // Consumed only by the `tls`-gated path validator (`tls::pki`).
+    pub(crate) fn subject_alt_name_forms(&self) -> Result<u16, Error> {
+        let mut forms = 0u16;
+        self.walk_extensions(|id, _critical, value| {
+            if id == oid::SUBJECT_ALT_NAME {
+                walk_general_names(value, |t, _| {
+                    let choice = t & 0x1f;
+                    if choice <= 8 {
+                        forms |= 1 << choice;
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })?;
+        Ok(forms)
+    }
+
+    /// Every `GeneralName` of the `subjectAltName` extension as a raw
+    /// `(tag, content)` pair, in wire order; empty when there is no such
+    /// extension. Used by the chain validator to compare the name set of a
+    /// re-issued pinned certificate against the pinned anchor's byte-for-byte.
+    pub(crate) fn subject_alt_name_entries(&self) -> Result<Vec<(u8, Vec<u8>)>, Error> {
+        let mut out = Vec::new();
+        self.walk_extensions(|id, _critical, value| {
+            if id == oid::SUBJECT_ALT_NAME {
+                walk_general_names(value, |t, v| {
+                    out.push((t, v.to_vec()));
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Classifies the certificate using its version and basicConstraints.
+    pub fn ca_status(&self) -> Result<CaStatus, Error> {
+        let mut out = None;
+        self.walk_extensions(|id, _critical, value| {
+            if id == oid::BASIC_CONSTRAINTS {
+                let mut r = Reader::new(value);
+                let mut seq = r.read_sequence()?;
+                // `cA BOOLEAN DEFAULT FALSE`: an explicit FALSE is not DER.
+                let is_ca = crate::x509::read_default_false_boolean(&mut seq)?;
+                let path_len = if !seq.is_empty() {
+                    // Strict-DER unsigned INTEGER: no leading sign byte
+                    // unnecessarily, no negative encodings, no empty body.
+                    // `pathLenConstraint` must fit in u32 - reject ≥ 5 bytes
+                    // (after the at-most-one permitted leading 0x00) before
+                    // accumulation rather than relying on `checked_shl`,
+                    // which doesn't detect value overflow (RFC 5280 §4.2.1.9).
+                    let bytes = seq.read_unsigned_integer_bytes()?;
+                    // Strip the at-most-one permitted leading 0x00.
+                    let mag = if bytes.len() > 1 && bytes[0] == 0x00 {
+                        &bytes[1..]
+                    } else {
+                        bytes
+                    };
+                    if mag.len() > 4 {
+                        return Err(Error::Malformed);
+                    }
+                    let mut v: u32 = 0;
+                    for &b in mag {
+                        v = (v << 8) | b as u32;
+                    }
+                    Some(v)
+                } else {
+                    None
+                };
+                // RFC 5280 §4.2.1.9: pathLenConstraint is only meaningful
+                // when cA=TRUE (and keyCertSign is asserted). A cA=FALSE
+                // cert carrying one is malformed - reject it rather than
+                // let two parsers disagree on what it means.
+                if !is_ca && path_len.is_some() {
+                    return Err(Error::Malformed);
+                }
+                // No trailing bytes inside the BasicConstraints SEQUENCE,
+                // and nothing after it inside the extnValue.
+                seq.finish()?;
+                r.finish()?;
+                out = Some(if is_ca {
+                    CaStatus::Ca { path_len }
+                } else {
+                    CaStatus::EndEntity
+                });
+            }
+            Ok(())
+        })?;
+        match out {
+            Some(status) => Ok(status),
+            None if self.version()? < 3 => Ok(CaStatus::LegacyUnstated),
+            None => Ok(CaStatus::EndEntity),
+        }
+    }
+
+    /// Returns the parsed `nameConstraints` extension (RFC 5280 §4.2.1.10),
+    /// or `None` if the certificate has none. The dNSName, iPAddress,
+    /// rfc822Name, uniformResourceIdentifier and directoryName subtrees are
+    /// surfaced by form; any other GeneralName form is recorded in
+    /// [`NameSubtrees::unsupported_forms`] so the chain validator can fail
+    /// closed when a subordinate certificate presents a name of that form.
+    pub fn name_constraints(&self) -> Result<Option<NameConstraints>, Error> {
+        let mut out: Option<NameConstraints> = None;
+        self.walk_extensions(|id, _critical, value| {
+            if id == oid::NAME_CONSTRAINTS {
+                out = Some(parse_name_constraints(value)?);
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Returns the `policyIdentifier` OIDs from the `certificatePolicies`
+    /// extension (RFC 5280 §4.2.1.4), in order, or an empty list if the
+    /// certificate has no such extension. `anyPolicy` (2.5.29.32.0) is
+    /// surfaced like any other OID - the policy-tree validator interprets it.
+    ///
+    /// Policy qualifiers are parsed-past but not returned (only the leading
+    /// `policyIdentifier` of each `PolicyInformation` is needed for path
+    /// validation). The second flag of the tuple reports whether the
+    /// extension was marked critical.
+    ///
+    /// At most 256 `PolicyInformation` entries are accepted; a longer list is
+    /// rejected as malformed (it bounds RFC 5280 §6.1 policy-tree fan-out).
+    #[allow(clippy::type_complexity)]
+    pub fn certificate_policies(&self) -> Result<Option<(Vec<Vec<u64>>, bool)>, Error> {
+        let mut out: Option<(Vec<Vec<u64>>, bool)> = None;
+        self.walk_extensions(|id, critical, value| {
+            if id == oid::CERTIFICATE_POLICIES {
+                let mut oids = Vec::new();
+                let mut r = Reader::new(value);
+                let mut seq = r.read_sequence()?;
+                // RFC 5280 §4.2.1.4: `certificatePolicies ::= SEQUENCE SIZE
+                // (1..MAX) OF PolicyInformation` - an empty list is malformed.
+                if seq.is_empty() {
+                    return Err(Error::Malformed);
+                }
+                // PolicyInformation ::= SEQUENCE { policyIdentifier OID,
+                //   policyQualifiers SEQUENCE OF .. OPTIONAL }
+                while !seq.is_empty() {
+                    let mut pi = seq.read_sequence()?;
+                    let pid = parse_oid(pi.read_oid()?)?;
+                    // RFC 5280 §4.2.1.4: at most one PolicyInformation per
+                    // policyIdentifier. A duplicate is a parser-confusion
+                    // vector (two validators disagreeing on which entry wins),
+                    // so reject it.
+                    if oids
+                        .iter()
+                        .any(|p: &Vec<u64>| p.as_slice() == pid.as_slice())
+                    {
+                        return Err(Error::Malformed);
+                    }
+                    if oids.len() >= crate::x509::limits::VERIFY_LIMITS.policy_entries {
+                        return Err(Error::Malformed);
+                    }
+                    oids.push(pid);
+                    // Validate each PolicyQualifierInfo envelope even when
+                    // the application does not consume the qualifier value.
+                    if !pi.is_empty() {
+                        let mut qualifiers = pi.read_sequence()?;
+                        if qualifiers.is_empty() {
+                            return Err(Error::Malformed);
+                        }
+                        while !qualifiers.is_empty() {
+                            let mut qualifier = qualifiers.read_sequence()?;
+                            parse_oid(qualifier.read_oid()?)?;
+                            qualifier.read_element()?;
+                            qualifier.finish()?;
+                        }
+                    }
+                    pi.finish()?;
+                }
+                r.finish()?;
+                out = Some((oids, critical));
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Returns the `policyMappings` extension (RFC 5280 §4.2.1.5) as a list of
+    /// `(issuerDomainPolicy, subjectDomainPolicy)` OID pairs, or `None` if
+    /// absent. The boolean reports the extension's critical flag.
+    ///
+    /// RFC 5280 §4.2.1.5: a CA MUST NOT map to or from `anyPolicy`; such a
+    /// mapping is rejected as malformed.
+    ///
+    /// At most 256 pairs are accepted; a longer list is rejected as
+    /// malformed (it bounds RFC 5280 §6.1 policy-tree fan-out).
+    #[allow(clippy::type_complexity)]
+    pub fn policy_mappings(&self) -> Result<Option<(Vec<(Vec<u64>, Vec<u64>)>, bool)>, Error> {
+        let mut out: Option<(Vec<(Vec<u64>, Vec<u64>)>, bool)> = None;
+        self.walk_extensions(|id, critical, value| {
+            if id == oid::POLICY_MAPPINGS {
+                let mut pairs = Vec::new();
+                let mut r = Reader::new(value);
+                let mut seq = r.read_sequence()?;
+                if seq.is_empty() {
+                    // SEQUENCE SIZE (1..MAX): an empty mapping list is malformed.
+                    return Err(Error::Malformed);
+                }
+                while !seq.is_empty() {
+                    let mut m = seq.read_sequence()?;
+                    let issuer = parse_oid(m.read_oid()?)?;
+                    let subject = parse_oid(m.read_oid()?)?;
+                    m.finish()?;
+                    // RFC 5280 §4.2.1.5: neither domain policy may be anyPolicy.
+                    if issuer.as_slice() == oid::ANY_POLICY || subject.as_slice() == oid::ANY_POLICY
+                    {
+                        return Err(Error::Malformed);
+                    }
+                    if pairs.len() >= crate::x509::limits::VERIFY_LIMITS.policy_entries {
+                        return Err(Error::Malformed);
+                    }
+                    pairs.push((issuer, subject));
+                }
+                r.finish()?;
+                out = Some((pairs, critical));
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Returns the `policyConstraints` extension (RFC 5280 §4.2.1.11) as
+    /// `(requireExplicitPolicy, inhibitPolicyMapping)` skip-counts, each
+    /// `Option<u32>` (`None` when that field is absent). The boolean reports
+    /// the critical flag. Returns `None` for the whole tuple if the
+    /// certificate carries no `policyConstraints` extension.
+    #[allow(clippy::type_complexity)]
+    pub fn policy_constraints(&self) -> Result<Option<(Option<u32>, Option<u32>, bool)>, Error> {
+        let mut out: Option<(Option<u32>, Option<u32>, bool)> = None;
+        self.walk_extensions(|id, critical, value| {
+            if id == oid::POLICY_CONSTRAINTS {
+                let mut r = Reader::new(value);
+                let mut seq = r.read_sequence()?;
+                // PolicyConstraints ::= SEQUENCE {
+                //   requireExplicitPolicy [0] SkipCerts OPTIONAL,
+                //   inhibitPolicyMapping  [1] SkipCerts OPTIONAL }
+                // SkipCerts ::= INTEGER (0..MAX). The fields are IMPLICIT-
+                // tagged on a primitive INTEGER, so they carry the PRIMITIVE
+                // context tags 0x80 ([0]) / 0x81 ([1]) - not the constructed
+                // 0xA0 / 0xA1.
+                const CTX0: u8 = 0x80;
+                const CTX1: u8 = 0x81;
+                let require = if seq.peek_tag() == Some(CTX0) {
+                    Some(read_skipcerts(seq.read_tlv(CTX0)?)?)
+                } else {
+                    None
+                };
+                let inhibit = if seq.peek_tag() == Some(CTX1) {
+                    Some(read_skipcerts(seq.read_tlv(CTX1)?)?)
+                } else {
+                    None
+                };
+                seq.finish()?;
+                r.finish()?;
+                // RFC 5280 §4.2.1.11: the extension MUST carry at least one
+                // of the two fields - an empty SEQUENCE is malformed.
+                if require.is_none() && inhibit.is_none() {
+                    return Err(Error::Malformed);
+                }
+                out = Some((require, inhibit, critical));
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Returns the `inhibitAnyPolicy` skip-count (RFC 5280 §4.2.1.14), or
+    /// `None` if the extension is absent. The boolean reports the critical
+    /// flag (the RFC requires this extension to be critical).
+    pub fn inhibit_any_policy(&self) -> Result<Option<(u32, bool)>, Error> {
+        let mut out: Option<(u32, bool)> = None;
+        self.walk_extensions(|id, critical, value| {
+            if id == oid::INHIBIT_ANY_POLICY {
+                // InhibitAnyPolicy ::= SkipCerts ::= INTEGER (0..MAX).
+                let mut r = Reader::new(value);
+                let n = read_skipcerts(r.read_tlv(tag::INTEGER)?)?;
+                r.finish()?;
+                out = Some((n, critical));
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Returns the raw inner DER (the `extnValue` body) of the
+    /// `SignedCertificateTimestampList` extension (RFC 6962 §3.3), or `None`
+    /// if the certificate carries no embedded-SCT extension. The body is the
+    /// DER OCTET STRING wrapping the TLS-serialized SCT list - see
+    /// [`crate::x509::sct`] for parsing.
+    pub fn sct_list_extension(&self) -> Result<Option<Vec<u8>>, Error> {
+        let mut out = None;
+        self.walk_extensions(|id, _critical, value| {
+            if id == oid::SCT_LIST {
+                out = Some(value.to_vec());
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Returns the raw DER `TBSCertificate` element (tag-length-value) - the
+    /// bytes the certificate signature commits to. Exposed for RFC 6962
+    /// precertificate reconstruction in [`crate::x509::sct`].
+    pub(crate) fn tbs_der(&self) -> Result<&[u8], Error> {
+        Ok(self.parts()?.tbs)
+    }
+
+    /// Returns the certificate's declared key usages, if the extension is present.
+    pub fn key_usage(&self) -> Result<KeyUsage, Error> {
+        let mut out = KeyUsage::Absent;
+        self.walk_extensions(|id, _critical, value| {
+            if id == oid::KEY_USAGE {
+                // Parse the BIT STRING manually so we accept non-zero unused-
+                // bits prefixes (the `Reader::read_bit_string` helper only
+                // handles `unused_bits == 0`, which is fine for SPKI keys but
+                // not for `keyUsage`).
+                let mut r = Reader::new(value);
+                let raw = r.read_tlv(tag::BIT_STRING)?;
+                if raw.is_empty() {
+                    return Err(Error::Malformed);
+                }
+                // X.690 §8.6.2.2: `unused_bits` is in the range 0..=7.
+                if raw[0] > 7 {
+                    return Err(Error::Malformed);
+                }
+                let unused = raw[0];
+                let bytes = &raw[1..];
+                // DER §11.2.1: the `unused` trailing bits of the final content
+                // octet MUST be zero. A BIT STRING that declares N unused bits
+                // but leaves any of them set is non-canonical - reject it,
+                // matching the codebase's strict-DER stance (it rejects
+                // non-canonical INTEGERs and trailing data elsewhere). With no
+                // content octets there are no trailing bits, so `unused` must
+                // also be 0 (an empty BIT STRING cannot have unused bits).
+                if let Some(&last) = bytes.last() {
+                    if unused > 0 && (last & ((1u8 << unused) - 1)) != 0 {
+                        return Err(Error::Malformed);
+                    }
+                } else if unused != 0 {
+                    return Err(Error::Malformed);
+                }
+                // DER §11.2.2 (named bit list): trailing zero bits are
+                // removed, so the final content octet is never 0x00 and
+                // `KeyUsage` (nine named bits) never needs more than two
+                // octets. Anything longer either carries bits RFC 5280 does
+                // not define or pads with zero octets a strict decoder
+                // would not emit - reject both rather than silently ignore
+                // the extra octets.
+                if bytes.len() > 2
+                    || bytes
+                        .last()
+                        .is_none_or(|b| b.trailing_zeros() != u32::from(unused))
+                    || bytes.get(1).is_some_and(|b| *b != 0x80)
+                {
+                    return Err(Error::Malformed);
+                }
+                let mut mask: u16 = 0;
+                if !bytes.is_empty() {
+                    mask |= bytes[0] as u16;
+                }
+                if bytes.len() > 1 {
+                    mask |= (bytes[1] as u16) << 8;
+                }
+                // No trailing bytes after the BIT STRING inside extnValue.
+                r.finish()?;
+                out = KeyUsage::Present(KeyUsageBits(mask));
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Returns the presence and purpose OIDs of the `extKeyUsage` extension.
+    pub fn extended_key_usages(&self) -> Result<ExtendedKeyUsage, Error> {
+        let mut out = Vec::new();
+        self.walk_extensions(|id, _critical, value| {
+            if id == oid::EXT_KEY_USAGE {
+                let mut r = Reader::new(value);
+                let mut seq = r.read_sequence()?;
+                // RFC 5280 §4.2.1.12: `ExtKeyUsageSyntax ::= SEQUENCE SIZE
+                // (1..MAX) OF KeyPurposeId`. An empty list is malformed -
+                // absence of the extension is represented separately.
+                if seq.is_empty() {
+                    return Err(Error::Malformed);
+                }
+                while !seq.is_empty() {
+                    let raw = seq.read_oid()?;
+                    out.push(parse_oid(raw)?);
+                }
+                // No trailing bytes after the SEQUENCE inside extnValue.
+                r.finish()?;
+            }
+            Ok(())
+        })?;
+        if out.is_empty() {
+            Ok(ExtendedKeyUsage::Absent)
+        } else {
+            Ok(ExtendedKeyUsage::Present(out))
+        }
+    }
+
+    /// Returns every v3 extension carried by this certificate, in order.
+    /// Used by the CLI's `x509 -text -ext` dump and the chain validator
+    /// for unknown-critical detection.
+    pub fn extensions(&self) -> Result<Vec<Extension>, Error> {
+        let mut out = Vec::new();
+        self.walk_extensions(|id, critical, value| {
+            out.push(Extension {
+                oid: id.to_vec(),
+                critical,
+                value: value.to_vec(),
+            });
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Walks the certificate's extensions and returns the OIDs of every entry
+    /// marked `critical = true`. Used by chain validation to enforce RFC 5280
+    /// §4.2: any critical extension the verifier doesn't understand must
+    /// cause the certificate to be rejected.
+    pub(crate) fn critical_extension_oids(&self) -> Result<Vec<Vec<u64>>, Error> {
+        let mut out = Vec::new();
+        self.walk_extensions(|id, critical, _value| {
+            if critical {
+                out.push(id.to_vec());
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// The certificate's X.509 version as a number (1, 2 or 3), read from the
+    /// TBSCertificate `version` field (absent means v1, RFC 5280 §4.1.2.1).
+    pub(crate) fn version(&self) -> Result<u8, Error> {
+        let tbs_bytes = self.parts()?.tbs;
+        let mut outer = Reader::new(tbs_bytes);
+        let mut seq = outer.read_sequence()?;
+        if seq.peek_tag() == Some(tag::context(0)) {
+            let body = seq.read_tlv(tag::context(0))?;
+            let mut vr = Reader::new(body);
+            let v = vr.read_integer_bytes()?;
+            vr.finish()?;
+            // INTEGER 0 ⇒ v1, INTEGER 1 ⇒ v2, INTEGER 2 ⇒ v3.
+            match v {
+                [0] => Err(Error::Malformed),
+                [1] => Ok(2),
+                [2] => Ok(3),
+                _ => Err(Error::Malformed),
+            }
+        } else {
+            // Default is v1 when the version field is absent.
+            Ok(1)
+        }
+    }
+
+    /// Walks the certificate's `extensions` field, calling `f(oid, critical,
+    /// value)` for each entry. Returns `Ok(())` if the certificate has no
+    /// extensions block at all.
+    fn walk_extensions(
+        &self,
+        mut f: impl FnMut(&[u64], bool, &[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        // RFC 5280 §4.1.2.1: the extensions field MUST only be present when
+        // version is v3 (`INTEGER 2`). Re-parse the version field from the
+        // raw TBSCertificate so we can enforce this constraint regardless
+        // of what `tbs_after_algid` chose to skip.
+        let version = self.version()?;
+
+        let mut seq = self.tbs_after_algid()?;
+        // The names are validated exactly as `DistinguishedName::decode`
+        // would, without building their strings: every extension accessor
+        // must still reject a certificate with a malformed issuer/subject.
+        DistinguishedName::skip(&mut seq)?; // issuer
+        Validity::decode(&mut seq)?; // validity
+        DistinguishedName::skip(&mut seq)?; // subject
+        seq.read_element()?; // subjectPublicKeyInfo
+
+        // Skip the optional issuerUniqueID [1] and subjectUniqueID [2]
+        // (IMPLICIT primitive context tags 0x81 / 0x82), each at most once
+        // and in that order. RFC 5280 §4.1.2.8 permits these in v2 / v3 only
+        // - a v1 cert carrying them is malformed, and we will reject any
+        // v1/v2 cert that exposes an extensions block below anyway.
+        // v2/v3 unique identifiers are IMPLICIT BIT STRINGs, in tag order.
+        for tag in [0x81, 0x82] {
+            if seq.peek_tag() == Some(tag) {
+                let raw = seq.read_tlv(tag)?;
+                let (&unused, bytes) = raw.split_first().ok_or(Error::Malformed)?;
+                if version == 1
+                    || unused > 7
+                    || (unused != 0 && bytes.last().is_none_or(|b| b & ((1 << unused) - 1) != 0))
+                {
+                    return Err(Error::Malformed);
+                }
+            }
+        }
+        match seq.peek_tag() {
+            None => {
+                seq.finish()?;
+                return Ok(());
+            }
+            Some(t) if t == tag::context(3) => {}
+            Some(_) => return Err(Error::Malformed),
+        }
+        // RFC 5280 §4.1.2.1: extensions MUST only appear in v3 certificates.
+        // Reject any v1 / v2 certificate that carries an `[3] extensions`
+        // block - historically a downgrade vector when a verifier was
+        // lulled into reading critical extensions (basicConstraints,
+        // keyUsage, ...) from a cert it then treated as pre-v3 and so
+        // exempted from extension-driven policy.
+        if version < 3 {
+            return Err(Error::Malformed);
+        }
+        let wrapper = seq.read_tlv(tag::context(3))?;
+        // `extensions` is the last TBSCertificate field (RFC 5280 §4.1):
+        // nothing may follow it.
+        seq.finish()?;
+        let mut outer = Reader::new(wrapper);
+        let mut exts = outer.read_sequence()?;
+        // No trailing bytes between the extensions SEQUENCE and the end of
+        // the [3] wrapper.
+        outer.finish()?;
+        // RFC 5280 §4.1.2.9: `Extensions ::= SEQUENCE SIZE (1..MAX) OF
+        // Extension` - a present-but-empty extensions block is malformed.
+        if exts.is_empty() {
+            return Err(Error::Malformed);
+        }
+
+        // RFC 5280 §4.2: "A certificate MUST NOT include more than one
+        // instance of a particular extension." Track seen OIDs and reject
+        // a duplicate at the first repetition. Without this check, two
+        // parsers that disagree on which copy wins (the first or the last)
+        // can be steered to opposite policy decisions on the same cert -
+        // the classic CVE-2014-1568 / CVE-2020-0601 shape.
+        //
+        // The OIDs are compared as their DER bodies: `parse_oid` accepts
+        // only the canonical encoding, so two bodies name the same OID
+        // exactly when they are byte-equal.
+        let mut seen: Vec<&[u8]> = Vec::new();
+        while !exts.is_empty() {
+            let mut ext = exts.read_sequence()?;
+            let id_der = ext.read_oid()?;
+            let id = parse_oid(id_der)?;
+            if seen.contains(&id_der) {
+                return Err(Error::Malformed);
+            }
+            // Bound the quadratic duplicate scan (see `MAX_CERT_EXTENSIONS`)
+            // before it is fed another entry.
+            if seen.len() >= MAX_CERT_EXTENSIONS {
+                return Err(Error::Malformed);
+            }
+            seen.push(id_der);
+            let critical = crate::x509::read_default_false_boolean(&mut ext)?;
+            let value = ext.read_octet_string()?;
+            // No trailing bytes inside the Extension SEQUENCE after extnValue.
+            ext.finish()?;
+            f(&id, critical, value)?;
+        }
+        Ok(())
+    }
+
+    /// Checks that the certificate is structurally well-formed: the outer
+    /// SEQUENCE, signature algorithm and value, and every parsed `TBSCertificate`
+    /// field (issuer, validity, subject, SPKI, extensions). Returns
+    /// [`Error::Malformed`] on any structural defect.
+    pub fn check_well_formed(&self) -> Result<(), Error> {
+        self.parts()?; // outer structure: tbs, signatureAlgorithm, signature
+        self.issuer()?;
+        self.validity()?;
+        self.subject()?;
+        self.subject_alt_names()?; // walks SPKI + extensions
+        Ok(())
+    }
+}
+
+/// Parses a `SubjectAltName` value (`SEQUENCE OF GeneralName`), collecting
+/// the dNSName (`[2] IA5String`, tag 0x82) entries.
+///
+/// The validation here is intentionally strict beyond a literal reading of
+/// RFC 5280 §4.2.1.6 (which only requires IA5). Each entry must additionally:
+///
+/// * be non-empty (zero-length dNSName entries are nonsense and exist only
+///   to confuse downstream matchers);
+/// * contain only printable ASCII (`0x20..=0x7E`) - control characters
+///   (including NUL) are rejected to defeat embedded-NUL host confusion in
+///   any consumer that forwards the parsed `String` across an FFI boundary
+///   or into a log line that splits on `\n`;
+/// * NOT be an IP literal in disguise. RFC 6125 §6.5.2: implementations
+///   "MUST NOT seek a match for a reference identifier of CN-ID or DNS-ID
+///   if the presented identifiers include an IP address". The cheapest way
+///   to enforce that is at parse time: dNSName entries shaped like an IPv4
+///   address `inet_aton` accepts ([`looks_like_ip_literal`]) or containing
+///   a colon (any IPv6 form) are rejected here so they can never reach the
+///   hostname matcher. IPs belong in the iPAddress (`[7]`) slot - see
+///   [`Certificate::subject_alt_ips`];
+/// * have no empty label ([`has_empty_dns_label`]): `a..b`, `.a`, `a..`.
+pub(in crate::x509) fn parse_dns_names(der: &[u8], out: &mut Vec<String>) -> Result<(), Error> {
+    walk_general_names(der, |t, value| {
+        if t == 0x82 {
+            let s = ia5_san_name(value)?;
+            if looks_like_ip_literal(s) || has_empty_dns_label(s) {
+                return Err(Error::Malformed);
+            }
+            out.push(String::from(s));
+        }
+        Ok(())
+    })
+}
+
+/// Walks a `GeneralNames ::= SEQUENCE SIZE (1..MAX) OF GeneralName` body
+/// (the value of a `subjectAltName` extension), handing each entry's raw
+/// tag and content octets to `f`. An empty list, or trailing bytes after
+/// the SEQUENCE, is `Malformed`.
+fn walk_general_names(
+    der: &[u8],
+    mut f: impl FnMut(u8, &[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut reader = Reader::new(der);
+    let mut seq = reader.read_sequence()?;
+    // RFC 5280 §4.2.1.6: `GeneralNames ::= SEQUENCE SIZE (1..MAX) OF
+    // GeneralName` - an empty subjectAltName is malformed.
+    if seq.is_empty() {
+        return Err(Error::Malformed);
+    }
+    while !seq.is_empty() {
+        let (t, value) = seq.read_any()?;
+        f(t, value)?;
+    }
+    // No trailing bytes after the SEQUENCE inside extnValue.
+    reader.finish()?;
+    Ok(())
+}
+
+/// Validates a SAN entry carried as an IA5String (dNSName, rfc822Name,
+/// uniformResourceIdentifier): non-empty printable ASCII only, see
+/// [`ia5_name`]. A constraint may legitimately be empty (a dNSName `""`
+/// covers every host); a presented name may not.
+fn ia5_san_name(value: &[u8]) -> Result<&str, Error> {
+    if value.is_empty() {
+        return Err(Error::Malformed);
+    }
+    ia5_name(value)
+}
+
+/// An iPAddress SAN entry surfaced from a parsed cert.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SanIp {
+    /// 4-byte IPv4 address as stored in the SAN.
+    V4([u8; 4]),
+    /// 16-byte IPv6 address (an IPv4-mapped form is rejected at parse
+    /// time and never appears here).
+    V6([u8; 16]),
+}
+
+/// Parses iPAddress (`[7] OCTET STRING`, tag 0x87) entries from a SAN
+/// extension body. 4-byte entries are returned as `V4`; 16-byte entries
+/// as `V6`, with IPv4-mapped-IPv6 (`::ffff:0.0.0.0/96`) rejected as
+/// Malformed.
+fn parse_ip_addresses(der: &[u8], out: &mut Vec<SanIp>) -> Result<(), Error> {
+    let mut reader = Reader::new(der);
+    let mut seq = reader.read_sequence()?;
+    // `GeneralNames ::= SEQUENCE SIZE (1..MAX)` (parity with `parse_dns_names`).
+    if seq.is_empty() {
+        return Err(Error::Malformed);
+    }
+    while !seq.is_empty() {
+        let (t, value) = seq.read_any()?;
+        if t == 0x87 {
+            match value.len() {
+                4 => {
+                    let mut v = [0u8; 4];
+                    v.copy_from_slice(value);
+                    out.push(SanIp::V4(v));
+                }
+                16 => {
+                    // RFC 4291 §2.5.5.2 IPv4-mapped-IPv6 form
+                    // `::ffff:0.0.0.0/96`: first 10 bytes zero, bytes
+                    // 10..12 = 0xff 0xff. The host stack treats it as
+                    // the IPv4 in bytes 12..16, but a 16-byte
+                    // comparator does not - so we refuse to surface it.
+                    if value[..10].iter().all(|&b| b == 0) && value[10] == 0xff && value[11] == 0xff
+                    {
+                        return Err(Error::Malformed);
+                    }
+                    let mut v = [0u8; 16];
+                    v.copy_from_slice(value);
+                    out.push(SanIp::V6(v));
+                }
+                _ => return Err(Error::Malformed),
+            }
+        }
+    }
+    // No trailing bytes after the SEQUENCE inside extnValue (parity with
+    // `parse_dns_names`).
+    reader.finish()?;
+    Ok(())
+}
+
+/// Decodes a `SkipCerts ::= INTEGER (0..MAX)` value body (the raw INTEGER
+/// content octets) into a `u32`, applying strict-DER unsigned-integer rules
+/// (no negative encodings, at most one leading `0x00`) and rejecting values
+/// that don't fit in 32 bits. Used by `policyConstraints` and
+/// `inhibitAnyPolicy` (RFC 5280 §4.2.1.11 / §4.2.1.14).
+fn read_skipcerts(body: &[u8]) -> Result<u32, Error> {
+    // `body` is the content octets of the INTEGER (the [0]/[1] IMPLICIT
+    // context tag already stripped for policyConstraints, or the bare INTEGER
+    // body for inhibitAnyPolicy). Strict-DER unsigned-integer rules:
+    //   * non-empty,
+    //   * a leading 0x00 is permitted only when the next byte's high bit is
+    //     set (otherwise it's a non-canonical leading zero),
+    //   * the top bit of the first octet must be clear (SkipCerts is a
+    //     non-negative INTEGER (0..MAX); a set high bit is a negative
+    //     two's-complement encoding).
+    if body.is_empty() {
+        return Err(Error::Malformed);
+    }
+    if body[0] & 0x80 != 0 {
+        // Negative encoding - not allowed for SkipCerts.
+        return Err(Error::Malformed);
+    }
+    let mag: &[u8] = match body {
+        // A leading 0x00 followed by a byte whose high bit is set is the only
+        // legitimate leading-zero (the sign byte); any other leading 0x00 is
+        // non-canonical. (We already rejected body[0] & 0x80, so a lone 0x00
+        // is the canonical encoding of zero and passes through.)
+        [0x00] => body,
+        [0x00, b, ..] if b & 0x80 != 0 => &body[1..],
+        [0x00, ..] => return Err(Error::Malformed),
+        other => other,
+    };
+    if mag.len() > 4 {
+        return Err(Error::Malformed);
+    }
+    let mut v: u32 = 0;
+    for &b in mag {
+        v = (v << 8) | b as u32;
+    }
+    Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::der::oid_tlv;
+    use crate::der::{encode_bit_string, encode_sequence};
+    use crate::hash::Sha256;
+    use crate::rsa::RsaPrivateKey;
+    use crate::test_util::{rsa_test_key_a, rsa_test_key_b};
+    use crate::x509::Time;
+    use crate::x509::cert::{build::rsa_spki, build_tbs_raw};
+    use crate::x509::name_constraints::{self, NameSubtrees};
+    use crate::x509::{AnyPrivateKey, AnyPublicKey, GeneralName, algorithm_identifier};
+    use crate::x509::{cert::CaRole, extension};
+    use alloc::vec;
+
+    fn validity() -> Validity {
+        Validity::new(
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2034, 1, 1, 0, 0, 0),
+        )
+    }
+
+    /// `subject_public_key_matches` is a canonical-SPKI comparison: the
+    /// certified key matches itself and not a different key of the same
+    /// algorithm.
+    /// An RSA private key's public half (`rsaEncryption`) belongs to a
+    /// certificate that certifies the same modulus as an `id-RSASSA-PSS`
+    /// key, and vice versa; a different RSA key never matches either form.
+    #[test]
+    fn subject_public_key_matches_across_rsa_forms() {
+        use crate::rsa::BoxedRsaPrivateKey;
+        use crate::x509::{AnyPublicKey, CertSigner, DistinguishedName, PssHash, PssRestriction};
+        let key_a = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
+        let key_b = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_b().to_pkcs1_der()).unwrap();
+        let name = DistinguishedName::common_name("forms.example");
+        let validity = Validity::new(
+            Time::utc(2024, 1, 1, 0, 0, 0),
+            Time::utc(2034, 1, 1, 0, 0, 0),
+        );
+        let pss_cert = Certificate::self_signed_general(
+            &CertSigner::RsaPss(&key_a, PssHash::Sha256),
+            &name,
+            &validity,
+            1,
+            false,
+            &[],
+        )
+        .unwrap();
+        let rsa_cert = Certificate::self_signed_general(
+            &CertSigner::Rsa(&key_a),
+            &name,
+            &validity,
+            2,
+            false,
+            &[],
+        )
+        .unwrap();
+        let a_rsa = AnyPublicKey::Rsa(key_a.public_key());
+        let a_pss = AnyPublicKey::RsaPss(
+            key_a.public_key(),
+            PssRestriction::for_hash(PssHash::Sha384),
+        );
+        let b_rsa = AnyPublicKey::Rsa(key_b.public_key());
+        for cert in [&pss_cert, &rsa_cert] {
+            assert!(cert.subject_public_key_matches(&a_rsa).unwrap());
+            assert!(!cert.subject_public_key_matches(&b_rsa).unwrap());
+        }
+        // An `rsaEncryption` certificate matches any PSS form of its key.
+        assert!(rsa_cert.subject_public_key_matches(&a_pss).unwrap());
+        // Two PSS forms of the same key with different restrictions are
+        // compared as canonical SPKIs and differ.
+        let a_pss256 = AnyPublicKey::RsaPss(
+            key_a.public_key(),
+            PssRestriction::for_hash(PssHash::Sha256),
+        );
+        assert!(pss_cert.subject_public_key_matches(&a_pss256).unwrap());
+        assert!(!pss_cert.subject_public_key_matches(&a_pss).unwrap());
+    }
+
+    #[test]
+    fn subject_public_key_matches_distinguishes_keys() {
+        use crate::ec::Ed25519PrivateKey;
+        use crate::x509::{AnyPublicKey, CertSigner};
+        let key_a = Ed25519PrivateKey::from_bytes([0x11; 32]);
+        let key_b = Ed25519PrivateKey::from_bytes([0x22; 32]);
+        let cert = Certificate::self_signed_general(
+            &CertSigner::Ed25519(&key_a),
+            &DistinguishedName::common_name("match.example"),
+            &validity(),
+            1,
+            false,
+            &["match.example"],
+        )
+        .unwrap();
+        assert!(
+            cert.subject_public_key_matches(&AnyPublicKey::Ed25519(key_a.public_key()))
+                .unwrap()
+        );
+        assert!(
+            !cert
+                .subject_public_key_matches(&AnyPublicKey::Ed25519(key_b.public_key()))
+                .unwrap()
+        );
+    }
+
+    /// Issue #25: `spki_der()` returns the certificate's on-the-wire
+    /// SubjectPublicKeyInfo, and `SHA-256` of it equals the public-key pin that
+    /// curl/OpenSSL compute (`--pinnedpubkey sha256//...`). Fixture cert + pin
+    /// generated by OpenSSL 3.x.
+    #[test]
+    fn spki_der_matches_openssl_pin() {
+        use crate::hash::Digest;
+        const CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBgTCCASegAwIBAgIUaMKOLEGL7hmOfuMyATVi+TgNxSIwCgYIKoZIzj0EAwIw\n\
+FjEUMBIGA1UEAwwLcGluLmV4YW1wbGUwHhcNMjYwNjA4MDk1MTMxWhcNMzYwNjA1\n\
+MDk1MTMxWjAWMRQwEgYDVQQDDAtwaW4uZXhhbXBsZTBZMBMGByqGSM49AgEGCCqG\n\
+SM49AwEHA0IABGhf2FQmn+VA2jfcICCeVevaiFBlw7EwWpX69NE1DRxUlva+zITd\n\
+OLZSDu3v3Yro/59okcjXp++BtPhGdcGbo0ajUzBRMB0GA1UdDgQWBBQ5i0J8evfA\n\
+qxirsPn/c4VFmp6HdDAfBgNVHSMEGDAWgBQ5i0J8evfAqxirsPn/c4VFmp6HdDAP\n\
+BgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIQCVcvEwWVzOio4YkRpj\n\
+Y1NEr6FN2fy1H0zXF9zOOKr4uwIgDxEtUqWUho9z6vzcpmKVCSk8QInuvwkVR40o\n\
+tvee2FY=\n\
+-----END CERTIFICATE-----\n";
+        // `openssl x509 -pubkey | openssl pkey -pubin -outform DER |
+        //  openssl dgst -sha256` - the exact value curl pins.
+        let expected_pin: [u8; 32] = [
+            0x56, 0x8b, 0x4e, 0x3b, 0x17, 0x91, 0x8f, 0x83, 0x05, 0xca, 0x99, 0x7a, 0x0e, 0x77,
+            0xd8, 0x67, 0xb3, 0x48, 0x52, 0x00, 0x7d, 0xf5, 0xdb, 0xf2, 0x43, 0x1c, 0x04, 0x90,
+            0x1a, 0xe6, 0x22, 0x39,
+        ];
+
+        let cert = Certificate::from_pem(CERT_PEM).unwrap();
+        let spki = cert.spki_der().unwrap();
+        // It is a well-formed SPKI TLV (SEQUENCE) that re-parses to the key.
+        assert_eq!(spki[0], 0x30, "spki_der starts with the SEQUENCE tag");
+        assert!(cert.subject_public_key().is_ok());
+        // The authoritative interop check: SHA-256 of the on-wire SPKI equals
+        // the OpenSSL/curl public-key pin, proving byte-exact agreement.
+        assert_eq!(
+            Sha256::digest(spki).as_ref(),
+            &expected_pin,
+            "SHA-256(spki_der) must match the OpenSSL/curl public-key pin",
+        );
+    }
+
+    /// `from_pem` must apply the same structural check as `from_der`: the
+    /// decoded body is one SEQUENCE with nothing after it. Otherwise a PEM
+    /// blob with appended junk would hash/pin differently from what a peer
+    /// parsed out of it.
+    #[test]
+    fn from_pem_rejects_trailing_data() {
+        let name = DistinguishedName::common_name("pem trailing data");
+        let cert =
+            Certificate::self_signed(&rsa_test_key_a(), &name, &validity(), 1, true).unwrap();
+        assert_eq!(Certificate::from_pem(&cert.to_pem()).unwrap(), cert);
+        let mut der = cert.to_der().to_vec();
+        der.push(0x00);
+        let pem = pem_encode(PEM_LABEL, &der);
+        assert!(Certificate::from_pem(&pem).is_err());
+        assert!(Certificate::from_der(der).is_err());
+    }
+
+    #[test]
+    fn self_signed_roundtrip_and_verify() {
+        let key = rsa_test_key_a();
+        // A non-ASCII organization exercises UTF8String encoding.
+        let name =
+            DistinguishedName::common_name("straumr test CA").with_organization("Þórsmörk Lab");
+
+        let cert = Certificate::self_signed(&key, &name, &validity(), 1, true).unwrap();
+
+        // Structure round-trips through PEM.
+        let pem = cert.to_pem();
+        assert_eq!(Certificate::from_pem(&pem).unwrap(), cert);
+
+        // Fields parse back.
+        assert_eq!(cert.subject().unwrap(), name);
+        assert_eq!(cert.issuer().unwrap(), name);
+        let parsed_key = cert.subject_public_key().unwrap();
+        assert!(cert.subject_public_key_matches(&rsa_any(&key)).unwrap());
+
+        // The self-signature verifies with the embedded key.
+        cert.verify_signature_with(&parsed_key).unwrap();
+    }
+
+    fn rsa_any<const LIMBS: usize>(key: &RsaPrivateKey<LIMBS>) -> AnyPublicKey {
+        AnyPublicKey::Rsa(key.to_boxed().public_key())
+    }
+
+    #[test]
+    fn ca_signs_leaf() {
+        let ca_key = rsa_test_key_a();
+        let leaf_key = rsa_test_key_b();
+        let ca_name = DistinguishedName::common_name("Root CA");
+        let leaf_name = DistinguishedName::common_name("leaf.example");
+
+        let leaf = Certificate::issue(
+            &ca_key,
+            &ca_name,
+            &leaf_name,
+            &leaf_key.public_key(),
+            &validity(),
+            2,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(leaf.subject().unwrap(), leaf_name);
+        assert_eq!(leaf.issuer().unwrap(), ca_name);
+        // Verifies under the CA key, not under the leaf's own key.
+        leaf.verify_signature_with(&rsa_any(&ca_key)).unwrap();
+        assert!(leaf.verify_signature_with(&rsa_any(&leaf_key)).is_err());
+    }
+
+    #[test]
+    fn tampered_cert_fails_verification() {
+        let key = rsa_test_key_a();
+        let cert = Certificate::self_signed(
+            &key,
+            &DistinguishedName::common_name("x"),
+            &validity(),
+            1,
+            true,
+        )
+        .unwrap();
+
+        let mut der = cert.to_der().to_vec();
+        // Flip a byte inside the TBS.
+        let idx = der.len() / 3;
+        der[idx] ^= 1;
+        let bad = Certificate::from_der(der).unwrap();
+        assert!(bad.verify_signature_with(&rsa_any(&key)).is_err());
+    }
+
+    // A P-256 ECDSA self-signed certificate produced by OpenSSL
+    // (`openssl req -x509`, ecdsa-with-SHA256).
+    const OPENSSL_EC_CERT: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBjjCCATWgAwIBAgIUdDq5AMJ2buWe3Zp8FzA8x1IJ/I4wCgYIKoZIzj0EAwIw\n\
+HTEbMBkGA1UEAwwScHVyZWNyeXB0byBlYyB0ZXN0MB4XDTI2MDUyNTE1NTcwMloX\n\
+DTM2MDUyMjE1NTcwMlowHTEbMBkGA1UEAwwScHVyZWNyeXB0byBlYyB0ZXN0MFkw\n\
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEI/Rjb2Q5+virvsM30rQD4uAVpo5XDfzp\n\
+6QEzGS5q032wAZMNKRyj79yAAFn9UwJzHjtFjQ8dexLQ+yFTHj994KNTMFEwHQYD\n\
+VR0OBBYEFDkJ9uOVaokxPfzPjax49XgMM02PMB8GA1UdIwQYMBaAFDkJ9uOVaokx\n\
+PfzPjax49XgMM02PMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIg\n\
+RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
+3sC6s2rrQa4gzDiVjwYM2ggX\n\
+-----END CERTIFICATE-----\n";
+
+    #[test]
+    fn parse_and_verify_openssl_ec_cert() {
+        let cert = Certificate::from_pem(OPENSSL_EC_CERT).unwrap();
+        assert_eq!(
+            cert.subject().unwrap(),
+            // The fixture predates the rename; its signed subject is fixed.
+            DistinguishedName::common_name("purecrypto ec test")
+        );
+        let key = cert.subject_public_key().unwrap();
+        assert!(matches!(key, crate::x509::AnyPublicKey::Ecdsa(_)));
+        // Self-signed: verifies under its own embedded key.
+        cert.verify_signature_with(&key).unwrap();
+    }
+
+    #[test]
+    fn ec_self_signed_general() {
+        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
+        use crate::rng::HmacDrbg;
+
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"ec-ca", b"n", &[]);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let signer = crate::x509::CertSigner::Ecdsa(&key);
+        let name = DistinguishedName::common_name("ec self-signed");
+
+        let cert =
+            Certificate::self_signed_general(&signer, &name, &validity(), 1, true, &[]).unwrap();
+
+        assert_eq!(cert.subject().unwrap(), name);
+        assert_eq!(cert.issuer().unwrap(), name);
+        // The ecdsa-with-SHA256 self-signature verifies under the embedded key.
+        let key = cert.subject_public_key().unwrap();
+        assert!(matches!(key, crate::x509::AnyPublicKey::Ecdsa(_)));
+        cert.verify_signature_with(&key).unwrap();
+        cert.check_well_formed().unwrap();
+    }
+
+    // Finding 1 (RFC 5280 §4.1.1.2): the public verify entry point must reject
+    // a certificate whose outer signatureAlgorithm differs from the inner
+    // TBSCertificate.signature, even though the raw signature is valid over the
+    // TBS. Previously the comparator existed but was only called by the TLS
+    // orchestrator and tests; verify_signature_with now enforces it directly.
+    #[test]
+    fn verify_signature_with_rejects_inner_outer_algid_mismatch() {
+        use crate::der::{encode_bit_string, encode_integer, encode_sequence};
+
+        let key = rsa_test_key_a();
+        let name = DistinguishedName::common_name("algid mismatch");
+        let spki = rsa_spki(&key.public_key());
+
+        // Inner algid = sha256WithRSAEncryption (what we actually sign with).
+        let inner_algid = algorithm_identifier(oid::SHA256_WITH_RSA, true);
+        let mut body = alloc::vec::Vec::new();
+        body.extend_from_slice(&encode_integer(&1u64.to_be_bytes())); // serial
+        body.extend_from_slice(&inner_algid);
+        body.extend_from_slice(&name.to_der());
+        body.extend_from_slice(&validity().to_der());
+        body.extend_from_slice(&name.to_der());
+        body.extend_from_slice(&spki);
+        let tbs = encode_sequence(&body);
+        let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
+
+        // Outer algid = sha1WithRSAEncryption - a *different* OID. The
+        // signature itself still validates over the TBS bytes.
+        let outer_algid = algorithm_identifier(oid::SHA1_WITH_RSA, true);
+        let der = encode_sequence(&[tbs, outer_algid, encode_bit_string(&sig)].concat());
+        let cert = Certificate::from_der(der).unwrap();
+
+        // The cert embeds its own (signing) key, so verify against that.
+        let pub_key = cert.subject_public_key().unwrap();
+
+        assert!(matches!(
+            cert.check_signature_algid_consistent(),
+            Err(Error::Malformed)
+        ));
+        assert!(matches!(
+            cert.verify_signature_with(&pub_key),
+            Err(Error::Malformed)
+        ));
+    }
+
+    /// Assembles `Certificate { tbs, outer_algid, sig }` around a hand-built
+    /// self-issued TBS for RSA test key A whose inner `signature` field is
+    /// `inner_algid`; `sign` produces the signature over the TBS bytes.
+    fn assemble_rsa_cert(
+        inner_algid: &[u8],
+        outer_algid: &[u8],
+        sign: impl FnOnce(&[u8]) -> Vec<u8>,
+    ) -> Certificate {
+        let key = rsa_test_key_a();
+        let name = DistinguishedName::common_name("pss params");
+        let spki = rsa_spki(&key.public_key());
+        let tbs = build_tbs_raw(1, &name, &name, &validity(), &spki, inner_algid, &[]);
+        let sig = sign(&tbs);
+        Certificate::from_der(encode_sequence(
+            &[tbs, outer_algid.to_vec(), encode_bit_string(&sig)].concat(),
+        ))
+        .unwrap()
+    }
+
+    /// The `id-RSASSA-PSS` `AlgorithmIdentifier` naming `params`.
+    fn pss_algid(params: crate::x509::PssParams) -> Vec<u8> {
+        let params = crate::x509::PssRestriction::Restricted(params).encode_params();
+        encode_sequence(&[oid_tlv(oid::ID_RSASSA_PSS), params].concat())
+    }
+
+    /// RFC 4055 §3.1: the digest of an `id-RSASSA-PSS` certificate signature
+    /// is the one its `RSASSA-PSS-params` name. A CA certified as plain
+    /// `rsaEncryption` issuing with PSS-SHA-384 / SHA-512 verifies (this
+    /// used to be verified as SHA-256 and fail), the dispatch entry is the
+    /// one for the signature's digest, the PSS forms of the issuer key apply
+    /// their restriction to the same parameters, and two-phase issuance
+    /// writes the identical identifier.
+    #[test]
+    fn pss_signature_params_select_the_verifier() {
+        use crate::hash::{Sha384, Sha512};
+        use crate::rng::HmacDrbg;
+        use crate::rsa::BoxedRsaPrivateKey;
+        use crate::signature_registry::SignaturePolicy;
+        use crate::x509::{
+            AnyPublicKey, CertSigner, PssHash, PssParams, PssRestriction, SignatureAlgId,
+            SignatureAlgorithmIdentifier,
+        };
+        let ca_key = BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_a().to_pkcs1_der()).unwrap();
+        let leaf_key =
+            BoxedRsaPrivateKey::from_pkcs1_der(&rsa_test_key_b().to_pkcs1_der()).unwrap();
+        let ca_name = DistinguishedName::common_name("pss issuer");
+        let leaf_name = DistinguishedName::common_name("pss leaf");
+        let leaf_pub = AnyPublicKey::Rsa(leaf_key.public_key());
+        let ca_rsa = AnyPublicKey::Rsa(ca_key.public_key());
+        let policy = SignaturePolicy::modern();
+        for (hash, id, alg_id) in [
+            (
+                PssHash::Sha256,
+                "rsa-pss-pss-sha256",
+                SignatureAlgId::RsaPssSha256,
+            ),
+            (
+                PssHash::Sha384,
+                "rsa-pss-pss-sha384",
+                SignatureAlgId::RsaPssSha384,
+            ),
+            (
+                PssHash::Sha512,
+                "rsa-pss-pss-sha512",
+                SignatureAlgId::RsaPssSha512,
+            ),
+        ] {
+            let leaf = Certificate::issue_general(
+                &CertSigner::RsaPss(&ca_key, hash),
+                &ca_name,
+                &leaf_name,
+                &leaf_pub,
+                &validity(),
+                1,
+                false,
+                &["pss.example"],
+            )
+            .unwrap();
+            let alg = leaf.signature_algorithm().unwrap();
+            assert_eq!(
+                alg,
+                SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(hash))
+            );
+            assert_eq!(leaf.signature_algorithm_oid().unwrap(), oid::ID_RSASSA_PSS);
+            leaf.check_signature_algid_consistent().unwrap();
+            leaf.verify_signature_with(&ca_rsa).unwrap();
+            let algo = ca_rsa.signature_algorithm(&alg).unwrap();
+            assert_eq!(algo.id(), id);
+            assert!(policy.permits(algo, &ca_rsa));
+            // The PSS forms of the issuer key: unrestricted and pinned to
+            // the signature's parameter set accept, pinned elsewhere refuses.
+            leaf.verify_signature_with(&AnyPublicKey::RsaPss(
+                ca_key.public_key(),
+                PssRestriction::Unrestricted,
+            ))
+            .unwrap();
+            leaf.verify_signature_with(&AnyPublicKey::RsaPss(
+                ca_key.public_key(),
+                PssRestriction::for_hash(hash),
+            ))
+            .unwrap();
+            let other = if hash == PssHash::Sha256 {
+                PssHash::Sha384
+            } else {
+                PssHash::Sha256
+            };
+            assert_eq!(
+                leaf.verify_signature_with(&AnyPublicKey::RsaPss(
+                    ca_key.public_key(),
+                    PssRestriction::for_hash(other),
+                ))
+                .err(),
+                Some(Error::UnsupportedAlgorithm)
+            );
+            // Tampering is caught through the same path.
+            let mut der = leaf.to_der().to_vec();
+            let i = der.len() / 3;
+            der[i] ^= 0x01;
+            if let Ok(bad) = Certificate::from_der(der) {
+                assert!(bad.verify_signature_with(&ca_rsa).is_err());
+            }
+            // Two-phase issuance: the same identifier, an external PSS
+            // signature over the named digest.
+            let prepared =
+                Certificate::prepare(alg_id, &ca_name, &leaf_name, &leaf_pub, &validity(), 2, &[]);
+            let mut rng = HmacDrbg::<Sha256>::new(b"cert-pss-external", b"n", &[]);
+            let sig = match hash {
+                PssHash::Sha256 => ca_key.sign_pss::<Sha256, _>(prepared.tbs(), &mut rng),
+                PssHash::Sha384 => ca_key.sign_pss::<Sha384, _>(prepared.tbs(), &mut rng),
+                PssHash::Sha512 => ca_key.sign_pss::<Sha512, _>(prepared.tbs(), &mut rng),
+            }
+            .unwrap();
+            let external = prepared.finish(&sig);
+            assert_eq!(external.signature_algorithm().unwrap(), alg);
+            external.verify_signature_with(&ca_rsa).unwrap();
+        }
+    }
+
+    /// RFC 5280 §4.1.1.2 covers the parameters too: the same
+    /// `id-RSASSA-PSS` OID inside and out, with the outer parameters
+    /// naming the digest the signature was really made with and the inner
+    /// ones another, is malformed - an outer-only verifier would accept it.
+    #[test]
+    fn pss_params_must_match_between_tbs_and_outer_algid() {
+        use crate::hash::Sha384;
+        use crate::rng::HmacDrbg;
+        use crate::x509::{PssHash, PssParams};
+        let key = rsa_test_key_a();
+        let mut rng = HmacDrbg::<Sha256>::new(b"cert-pss-mismatch", b"n", &[]);
+        let inner = pss_algid(PssParams::for_hash(PssHash::Sha256));
+        let outer = pss_algid(PssParams::for_hash(PssHash::Sha384));
+        let cert = assemble_rsa_cert(&inner, &outer, |tbs| {
+            key.sign_pss::<Sha384, _>(tbs, &mut rng).unwrap()
+        });
+        let pub_key = cert.subject_public_key().unwrap();
+        assert_eq!(cert.signature_algorithm_oid().unwrap(), oid::ID_RSASSA_PSS);
+        assert_eq!(
+            cert.signature_algorithm()
+                .unwrap()
+                .pss_params()
+                .unwrap()
+                .hash,
+            PssHash::Sha384
+        );
+        assert!(matches!(
+            cert.check_signature_algid_consistent(),
+            Err(Error::Malformed)
+        ));
+        assert!(matches!(
+            cert.verify_signature_with(&pub_key),
+            Err(Error::Malformed)
+        ));
+        // Consistent parameters: the same signature verifies.
+        let cert = assemble_rsa_cert(&outer, &outer, |tbs| {
+            key.sign_pss::<Sha384, _>(tbs, &mut rng).unwrap()
+        });
+        cert.verify_signature_with(&pub_key).unwrap();
+    }
+
+    /// The signature's `saltLength` is honoured rather than assumed equal to
+    /// the digest length, and RFC 4055 §3.3 bounds it from below by a
+    /// PSS-restricted issuer key's own `saltLength`: a salt-20 signature
+    /// verifies under an `rsaEncryption` key or a key restricted to a salt
+    /// of at most 20, and is refused under one restricted to 32.
+    #[test]
+    fn pss_salt_shorter_than_restricted_key_salt_is_refused() {
+        use crate::rng::HmacDrbg;
+        use crate::rsa::BoxedRsaPrivateKey;
+        use crate::x509::{AnyPublicKey, PssHash, PssParams, PssRestriction};
+        let key = rsa_test_key_a();
+        let pk = BoxedRsaPrivateKey::from_pkcs1_der(&key.to_pkcs1_der())
+            .unwrap()
+            .public_key();
+        let mut rng = HmacDrbg::<Sha256>::new(b"cert-pss-salt", b"n", &[]);
+        let salt = |salt_len| PssParams {
+            hash: PssHash::Sha256,
+            mgf1_hash: PssHash::Sha256,
+            salt_len,
+            trailer_field: 1,
+        };
+        let algid20 = pss_algid(salt(20));
+        let cert = assemble_rsa_cert(&algid20, &algid20, |tbs| {
+            key.sign_pss_with_salt_len::<Sha256, _>(tbs, 20, &mut rng)
+                .unwrap()
+        });
+        assert_eq!(
+            cert.signature_algorithm().unwrap().pss_params(),
+            Some(&salt(20))
+        );
+        cert.verify_signature_with(&AnyPublicKey::Rsa(pk.clone()))
+            .unwrap();
+        for restriction in [
+            PssRestriction::Unrestricted,
+            PssRestriction::Restricted(salt(20)),
+            PssRestriction::Restricted(salt(16)),
+            PssRestriction::Restricted(salt(0)),
+        ] {
+            cert.verify_signature_with(&AnyPublicKey::RsaPss(pk.clone(), restriction))
+                .unwrap();
+        }
+        for restriction in [
+            PssRestriction::for_hash(PssHash::Sha256),
+            PssRestriction::Restricted(salt(21)),
+        ] {
+            assert_eq!(
+                cert.verify_signature_with(&AnyPublicKey::RsaPss(pk.clone(), restriction))
+                    .err(),
+                Some(Error::UnsupportedAlgorithm)
+            );
+        }
+        // The parameters are what is verified with: the same salt-20
+        // signature labelled as salt 32 fails the RSA check (it is not
+        // silently re-verified with the recovered salt).
+        let algid32 = pss_algid(salt(32));
+        let mislabelled = assemble_rsa_cert(&algid32, &algid32, |tbs| {
+            key.sign_pss_with_salt_len::<Sha256, _>(tbs, 20, &mut rng)
+                .unwrap()
+        });
+        assert!(matches!(
+            mislabelled.verify_signature_with(&AnyPublicKey::Rsa(pk.clone())),
+            Err(Error::Rsa(_))
+        ));
+    }
+
+    /// An `id-RSASSA-PSS` signature `AlgorithmIdentifier` without
+    /// parameters (or with an empty SEQUENCE) means the DER defaults -
+    /// SHA-1 / MGF1-SHA-1 / salt 20 - which the crate does not implement:
+    /// `UnsupportedAlgorithm`, never a silent SHA-256 assumption. The bare
+    /// OID accessor still works for inspection.
+    #[test]
+    fn pss_signature_without_params_is_unsupported() {
+        use crate::rng::HmacDrbg;
+        let key = rsa_test_key_a();
+        let mut rng = HmacDrbg::<Sha256>::new(b"cert-pss-noparams", b"n", &[]);
+        let bare = encode_sequence(&oid_tlv(oid::ID_RSASSA_PSS));
+        let empty = encode_sequence(&[oid_tlv(oid::ID_RSASSA_PSS), encode_sequence(&[])].concat());
+        for algid in [bare, empty] {
+            let cert = assemble_rsa_cert(&algid, &algid, |tbs| {
+                key.sign_pss::<Sha256, _>(tbs, &mut rng).unwrap()
+            });
+            assert_eq!(cert.signature_algorithm_oid().unwrap(), oid::ID_RSASSA_PSS);
+            assert_eq!(
+                cert.signature_algorithm().err(),
+                Some(Error::UnsupportedAlgorithm)
+            );
+            let pub_key = cert.subject_public_key().unwrap();
+            assert_eq!(
+                cert.verify_signature_with(&pub_key).err(),
+                Some(Error::UnsupportedAlgorithm)
+            );
+            // The rest of the certificate remains inspectable.
+            assert_eq!(
+                cert.subject().unwrap(),
+                DistinguishedName::common_name("pss params")
+            );
+        }
+    }
+
+    /// OpenSSL 3 fixtures (`openssl req -x509 -sha384 -sigopt
+    /// rsa_padding_mode:pss -sigopt rsa_pss_saltlen:48`): a self-signed
+    /// certificate whose signature is `id-RSASSA-PSS` with SHA-384 /
+    /// MGF1-SHA-384 / salt 48 over an `rsaEncryption` key, and one over an
+    /// `RSA-PSS` key (`openssl genpkey -algorithm RSA-PSS -pkeyopt
+    /// rsa_pss_keygen_md:sha384 ...`) whose SPKI restricts the key to the
+    /// same parameters.
+    #[test]
+    fn openssl_pss_sha384_fixtures_verify() {
+        use crate::x509::{
+            AnyPublicKey, PssHash, PssParams, PssRestriction, SignatureAlgorithmIdentifier,
+        };
+        let want = SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(PssHash::Sha384));
+        let rsae =
+            Certificate::from_pem(include_str!("../../../testdata/rsa_pss_sha384_openssl.pem"))
+                .unwrap();
+        let pss = Certificate::from_pem(include_str!(
+            "../../../testdata/rsa_pss_pss_sha384_openssl.pem"
+        ))
+        .unwrap();
+        let rsae_key = rsae.subject_public_key().unwrap();
+        assert!(matches!(rsae_key, AnyPublicKey::Rsa(_)));
+        let pss_key = pss.subject_public_key().unwrap();
+        assert!(matches!(
+            &pss_key,
+            AnyPublicKey::RsaPss(_, r) if *r == PssRestriction::for_hash(PssHash::Sha384)
+        ));
+        for (cert, key) in [(&rsae, &rsae_key), (&pss, &pss_key)] {
+            assert_eq!(cert.signature_algorithm().unwrap(), want);
+            cert.check_signature_algid_consistent().unwrap();
+            cert.verify_signature_with(key).unwrap();
+            assert_eq!(
+                key.signature_algorithm(&want).unwrap().id(),
+                "rsa-pss-pss-sha384"
+            );
+            let mut der = cert.to_der().to_vec();
+            let i = der.len() / 2;
+            der[i] ^= 0x01;
+            if let Ok(bad) = Certificate::from_der(der) {
+                assert!(bad.verify_signature_with(key).is_err());
+            }
+        }
+        // The two keys differ; neither verifies the other's certificate.
+        assert!(rsae.verify_signature_with(&pss_key).is_err());
+        assert!(pss.verify_signature_with(&rsae_key).is_err());
+    }
+
+    #[test]
+    fn validity_and_well_formed() {
+        let key = rsa_test_key_a();
+        let cert = Certificate::self_signed(
+            &key,
+            &DistinguishedName::common_name("x"),
+            &validity(),
+            1,
+            false,
+        )
+        .unwrap();
+        cert.check_well_formed().unwrap();
+        let v = cert.validity().unwrap();
+        assert_eq!(v.not_before, Time::utc(2024, 1, 1, 0, 0, 0));
+        assert!(v.accepts(&Time::utc(2026, 5, 26, 0, 0, 0)));
+        // No SAN extension on a plain self-signed cert.
+        assert!(cert.subject_alt_names().unwrap().is_empty());
+    }
+
+    #[test]
+    fn subject_alt_name_roundtrip() {
+        let key = AnyPrivateKey::Rsa(rsa_test_key_a().to_boxed());
+        let cert = Certificate::self_signed_with_sans(
+            &key,
+            &DistinguishedName::common_name("ignored-cn"),
+            &validity(),
+            1,
+            false,
+            &["example.com", "*.example.com", "localhost"],
+        )
+        .unwrap();
+        cert.check_well_formed().unwrap();
+        assert_eq!(
+            cert.subject_alt_names().unwrap(),
+            ["example.com", "*.example.com", "localhost"]
+        );
+    }
+
+    /// `self_signed_with_sans` now accepts any signing [`AnyPrivateKey`], not
+    /// just RSA: an Ed25519 key issues a SAN certificate, while a key-agreement
+    /// key (X25519) is rejected as it cannot sign.
+    #[test]
+    fn self_signed_with_sans_accepts_non_rsa_and_rejects_key_agreement() {
+        use crate::ec::{Ed25519PrivateKey, X25519PrivateKey};
+        use crate::hash::Sha256;
+        use crate::rng::HmacDrbg;
+        let mut rng = HmacDrbg::<Sha256>::new(b"cert-sans-nonrsa", b"nonce", &[]);
+
+        let ed = AnyPrivateKey::Ed25519(Ed25519PrivateKey::generate(&mut rng));
+        let cert = Certificate::self_signed_with_sans(
+            &ed,
+            &DistinguishedName::common_name("cn"),
+            &validity(),
+            1,
+            false,
+            &["ed.example"],
+        )
+        .unwrap();
+        cert.check_well_formed().unwrap();
+        assert_eq!(cert.subject_alt_names().unwrap(), ["ed.example"]);
+
+        let x = AnyPrivateKey::X25519(X25519PrivateKey::generate(&mut rng));
+        assert!(matches!(x.cert_signer(), Err(Error::UnsupportedAlgorithm)));
+        assert!(matches!(
+            Certificate::self_signed_with_sans(
+                &x,
+                &DistinguishedName::common_name("cn"),
+                &validity(),
+                1,
+                false,
+                &[],
+            ),
+            Err(Error::UnsupportedAlgorithm)
+        ));
+    }
+
+    // An OpenSSL-issued P-384 self-signed certificate (ecdsa-with-SHA384) -
+    // covers the parse + ECDSA-P-384 verification path offline.
+    const OPENSSL_P384_CERT: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIB0DCCAVagAwIBAgIUFfDkHLsaJs8XpNp/X26eBwaW0GwwCgYIKoZIzj0EAwMw\n\
+HzEdMBsGA1UEAwwUcHVyZWNyeXB0byBwMzg0IHRlc3QwHhcNMjYwNTI1MTc0MTA2\n\
+WhcNMzYwNTIyMTc0MTA2WjAfMR0wGwYDVQQDDBRwdXJlY3J5cHRvIHAzODQgdGVz\n\
+dDB2MBAGByqGSM49AgEGBSuBBAAiA2IABAaRzx9xN0xEjH+XylpvGcNzgATGjcJ5\n\
+EG6ZcuaFhG77H9Mt9FZkSDSgExkKfyw4Ux+FucZyuqi/R1HAhvZQbsfDESwSzKaX\n\
+eta82AAFlW21rNICGPlnbgcBWHdPRW75T6NTMFEwHQYDVR0OBBYEFMcuZqhquDSL\n\
+HxHY+LHcSb+Q7JhiMB8GA1UdIwQYMBaAFMcuZqhquDSLHxHY+LHcSb+Q7JhiMA8G\n\
+A1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwMDaAAwZQIxANhANplvbyG3UYpPKRBw\n\
+zonaqEOgq726vkmse4rPtI3e2qssKRgyBnJ7eK3aw/QtZAIwN67oHB6vv9uYce3C\n\
+ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
+-----END CERTIFICATE-----\n";
+
+    #[test]
+    fn issue_with_extensions_round_trip() {
+        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
+        use crate::rng::HmacDrbg;
+        use crate::x509::extension::{
+            KeyUsageBits, basic_constraints, extended_key_usage, key_usage,
+        };
+
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"ext-test", b"n", &[]);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let signer = crate::x509::CertSigner::Ecdsa(&key);
+        let name = DistinguishedName::common_name("ext-cert");
+
+        let exts = [
+            basic_constraints(true, Some(0)),
+            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
+            extended_key_usage(&[oid::ID_KP_SERVER_AUTH]),
+        ];
+        let cert = Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &exts)
+            .unwrap();
+        cert.check_well_formed().unwrap();
+
+        // CA status accessor reflects what we encoded.
+        let bc = cert.ca_status().unwrap();
+        assert_eq!(bc, CaStatus::Ca { path_len: Some(0) });
+        // key_usage accessor sees the same wire mask.
+        let ku = cert.key_usage().unwrap();
+        assert_eq!(
+            ku,
+            KeyUsage::Present(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN)
+        );
+        // EKU survives.
+        let eku = cert.extended_key_usages().unwrap();
+        assert_eq!(
+            eku,
+            ExtendedKeyUsage::Present(vec![oid::ID_KP_SERVER_AUTH.to_vec()])
+        );
+        // extensions() lists all three.
+        let all = cert.extensions().unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].oid, oid::BASIC_CONSTRAINTS);
+        assert_eq!(all[1].oid, oid::KEY_USAGE);
+        assert_eq!(all[2].oid, oid::EXT_KEY_USAGE);
+        // Self-signature still verifies under the embedded key.
+        let pk = cert.subject_public_key().unwrap();
+        cert.verify_signature_with(&pk).unwrap();
+    }
+
+    #[test]
+    fn two_phase_external_signing_matches_one_shot() {
+        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
+        use crate::rng::HmacDrbg;
+        use crate::x509::SignatureAlgId;
+        use crate::x509::extension::{KeyUsageBits, basic_constraints, key_usage};
+
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"two-phase", b"n", &[]);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let signer = crate::x509::CertSigner::Ecdsa(&key);
+        let subject = DistinguishedName::common_name("two-phase-ca");
+        let subject_key = signer.public_key();
+        let exts = [
+            basic_constraints(true, None),
+            key_usage(KeyUsageBits::KEY_CERT_SIGN | KeyUsageBits::CRL_SIGN),
+        ];
+
+        // One-shot, in-process signing.
+        let one_shot = Certificate::issue_with_extensions(
+            &signer,
+            &subject,
+            &subject,
+            &subject_key,
+            &validity(),
+            7,
+            &exts,
+        )
+        .unwrap();
+
+        // Two-phase: the CA key is invoked only on the prepared TBS - the
+        // builder is handed a SignatureAlgId, not a key.
+        let prepared = Certificate::prepare(
+            SignatureAlgId::EcdsaSha256,
+            &subject,
+            &subject,
+            &subject_key,
+            &validity(),
+            7,
+            &exts,
+        );
+        let sig = signer.sign(prepared.tbs()).unwrap();
+        let two_phase = prepared.finish(&sig);
+
+        // ECDSA here is RFC 6979 deterministic → byte-identical to the one-shot.
+        assert_eq!(one_shot.to_der(), two_phase.to_der());
+        // The externally assembled certificate verifies under the CA key.
+        two_phase.verify_signature_with(&subject_key).unwrap();
+    }
+
+    #[test]
+    fn key_usage_rejects_invalid_unused_bits() {
+        // BIT STRING `unused_bits` is in 0..=7 (X.690 §8.6.2.2). Forge a
+        // keyUsage extension with unused = 0xFF and confirm the accessor
+        // refuses it.
+        use crate::der::{encode_tlv, tag};
+        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
+        use crate::rng::HmacDrbg;
+        use crate::x509::extension::Extension;
+
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"ku-bad", b"n", &[]);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let signer = crate::x509::CertSigner::Ecdsa(&key);
+        let name = DistinguishedName::common_name("ku-bad");
+
+        // BIT STRING { unused=0xFF, bits=0x80 }: structurally a BIT STRING
+        // (the parser reads the TLV), but `unused > 7` is illegal.
+        let bad_bs = encode_tlv(tag::BIT_STRING, &[0xff, 0x80]);
+        let ext = Extension {
+            oid: oid::KEY_USAGE.to_vec(),
+            critical: true,
+            value: bad_bs,
+        };
+        let cert = Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext])
+            .unwrap();
+        assert!(matches!(cert.key_usage(), Err(Error::Malformed)));
+    }
+
+    #[test]
+    fn key_usage_rejects_nonzero_unused_trailing_bits() {
+        // DER §11.2.1: the declared `unused` trailing bits of the final
+        // content octet MUST be zero. A keyUsage BIT STRING with unused=1 but
+        // bit 0 of the last byte set (0x81 → low bit is an "unused" bit yet
+        // it's 1) is non-canonical and must be rejected - not silently masked.
+        use crate::der::{encode_tlv, tag};
+        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
+        use crate::rng::HmacDrbg;
+        use crate::x509::extension::Extension;
+
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"ku-trailing", b"n", &[]);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let signer = crate::x509::CertSigner::Ecdsa(&key);
+        let name = DistinguishedName::common_name("ku-trailing");
+
+        // BIT STRING { unused=1, bits=0x81 }: declares 1 unused trailing bit,
+        // but that bit (the LSB) is set - illegal per DER.
+        let bad_bs = encode_tlv(tag::BIT_STRING, &[0x01, 0x81]);
+        let ext = Extension {
+            oid: oid::KEY_USAGE.to_vec(),
+            critical: true,
+            value: bad_bs,
+        };
+        let cert = Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext])
+            .unwrap();
+        assert!(matches!(cert.key_usage(), Err(Error::Malformed)));
+
+        // A named bit list must omit all seven trailing zeros.
+        let good_bs = encode_tlv(tag::BIT_STRING, &[0x07, 0x80]);
+        let ext = Extension {
+            oid: oid::KEY_USAGE.to_vec(),
+            critical: true,
+            value: good_bs,
+        };
+        let cert = Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext])
+            .unwrap();
+        assert_eq!(
+            cert.key_usage().unwrap(),
+            KeyUsage::Present(KeyUsageBits::DIGITAL_SIGNATURE)
+        );
+    }
+
+    #[test]
+    fn parse_and_verify_openssl_p384_cert() {
+        let cert = Certificate::from_pem(OPENSSL_P384_CERT).unwrap();
+        cert.check_well_formed().unwrap();
+        let key = cert.subject_public_key().unwrap();
+        match &key {
+            crate::x509::AnyPublicKey::Ecdsa(k) => {
+                assert_eq!(k.curve(), crate::ec::CurveId::P384);
+            }
+            _ => panic!("expected ECDSA P-384"),
+        }
+        // Self-signed: the ecdsa-with-SHA384 signature verifies under its key.
+        cert.verify_signature_with(&key).unwrap();
+    }
+
+    // H-6: strict DER (X.690 §11) - no trailing bytes inside the outer
+    // SEQUENCE of a Certificate. Hand-build a cert wrapper that adds a
+    // stray byte between the BIT STRING (signature) and the SEQUENCE
+    // close; `from_der` lets it through (outer-only check) but `parts`,
+    // which is what every accessor goes through, now rejects it.
+    #[test]
+    fn cert_rejects_intra_sequence_trailing_bytes() {
+        use crate::der::{encode_sequence, encode_tlv};
+
+        let key = rsa_test_key_a();
+        let good = Certificate::self_signed(
+            &key,
+            &DistinguishedName::common_name("trail.example"),
+            &validity(),
+            1,
+            false,
+        )
+        .unwrap();
+
+        // Decompose the good cert's outer SEQUENCE into its three parts,
+        // then re-encode with one extra (BOOLEAN false) TLV spliced in
+        // before the close.
+        let mut outer = Reader::new(good.to_der());
+        let mut seq = outer.read_sequence().unwrap();
+        let tbs = seq.read_element().unwrap();
+        let algid = seq.read_element().unwrap();
+        let sig_bit = seq.read_element().unwrap();
+        // Stray trailer: a BOOLEAN(false). 0x01 / 0x01 / 0x00.
+        let trailer = encode_tlv(0x01, &[0x00]);
+
+        let mut body = alloc::vec::Vec::new();
+        body.extend_from_slice(tbs);
+        body.extend_from_slice(algid);
+        body.extend_from_slice(sig_bit);
+        body.extend_from_slice(&trailer);
+        let tampered_der = encode_sequence(&body);
+
+        // The outer SEQUENCE wrapper is well-formed, so from_der accepts -
+        // but ANY accessor that goes through `parts()` now fails because
+        // it calls `cert.finish()`.
+        let tampered = Certificate::from_der(tampered_der).unwrap();
+        assert!(tampered.subject().is_err());
+        assert!(tampered.signature_algorithm_oid().is_err());
+    }
+
+    /// Builds a synthetic `SubjectAltName` extension body (the bytes that
+    /// would sit inside the OCTET STRING wrapper of the v3 extension)
+    /// containing a single dNSName entry with the supplied raw bytes.
+    fn san_with_dns(value: &[u8]) -> alloc::vec::Vec<u8> {
+        // GeneralName CHOICE [2] IMPLICIT IA5String  →  context tag 0x82.
+        let mut entry = alloc::vec![0x82u8];
+        // single-byte length (every test value is short).
+        assert!(value.len() < 128, "test helper assumes short value");
+        entry.push(u8::try_from(value.len()).unwrap());
+        entry.extend_from_slice(value);
+        // Wrap in SEQUENCE.
+        let mut seq = alloc::vec![0x30u8, u8::try_from(entry.len()).unwrap()];
+        seq.extend_from_slice(&entry);
+        seq
+    }
+
+    #[test]
+    fn san_dns_parser_rejects_embedded_nul() {
+        let der = san_with_dns(b"victim.example\x00attacker.example");
+        let mut out = alloc::vec::Vec::new();
+        assert!(super::parse_dns_names(&der, &mut out).is_err());
+    }
+
+    #[test]
+    fn san_dns_parser_rejects_control_characters() {
+        for bad in [
+            b"victim.example\nattacker.example".as_slice(),
+            b"victim.example\rinjection".as_slice(),
+            b"victim.example\x01ctrl".as_slice(),
+            b"victim.example\x7fdel".as_slice(),
+        ] {
+            let der = san_with_dns(bad);
+            let mut out = alloc::vec::Vec::new();
+            assert!(
+                super::parse_dns_names(&der, &mut out).is_err(),
+                "should reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn san_dns_parser_rejects_empty_entry() {
+        let der = san_with_dns(b"");
+        let mut out = alloc::vec::Vec::new();
+        assert!(super::parse_dns_names(&der, &mut out).is_err());
+    }
+
+    #[test]
+    fn san_dns_parser_rejects_ipv4_literal() {
+        for bad in [
+            b"10.0.0.1".as_slice(),
+            b"127.0.0.1".as_slice(),
+            b"255.255.255.255".as_slice(),
+            b"0.0.0.0".as_slice(),
+        ] {
+            let der = san_with_dns(bad);
+            let mut out = alloc::vec::Vec::new();
+            assert!(
+                super::parse_dns_names(&der, &mut out).is_err(),
+                "should reject {bad:?}"
+            );
+        }
+    }
+
+    /// Regression: every IPv4 spelling `inet_aton` accepts (short forms, a
+    /// bare 32-bit number, hex, octal) is IP-shaped, not only the strict
+    /// dotted quad - such a dNSName reached an IP while dodging iPAddress
+    /// name constraints. Empty labels are refused too (`victim.com..`
+    /// escaped an excluded `victim.com`).
+    #[test]
+    fn san_dns_parser_rejects_inet_aton_forms_and_empty_labels() {
+        for bad in [
+            b"10.1".as_slice(),
+            b"127.1".as_slice(),
+            b"2130706433".as_slice(),
+            b"0x7f.1".as_slice(),
+            b"0x7f000001".as_slice(),
+            b"0X7F000001".as_slice(),
+            b"017700000001".as_slice(),
+            b"10.0.0.1.".as_slice(),
+            b"1.2.3.4.5".as_slice(),
+            b"victim.com..".as_slice(),
+            b"a..victim.com".as_slice(),
+            b".victim.com".as_slice(),
+        ] {
+            let der = san_with_dns(bad);
+            let mut out = alloc::vec::Vec::new();
+            assert!(
+                super::parse_dns_names(&der, &mut out).is_err(),
+                "should reject {bad:?}"
+            );
+        }
+        assert!(!super::looks_like_ip_literal("1password.com"));
+        assert!(!super::looks_like_ip_literal("123.example"));
+        assert!(!super::looks_like_ip_literal("example.com."));
+        assert!(!super::looks_like_ip_literal("0xg"));
+        assert!(!super::has_empty_dns_label("example.com."));
+        assert!(super::has_empty_dns_label("example.com.."));
+        assert!(super::has_empty_dns_label(""));
+    }
+
+    #[test]
+    fn san_dns_parser_rejects_ipv6_literal() {
+        for bad in [
+            b"::1".as_slice(),
+            b"2001:db8::1".as_slice(),
+            b"::ffff:10.0.0.1".as_slice(),
+            b"fe80::1".as_slice(),
+        ] {
+            let der = san_with_dns(bad);
+            let mut out = alloc::vec::Vec::new();
+            assert!(
+                super::parse_dns_names(&der, &mut out).is_err(),
+                "should reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn san_dns_parser_accepts_normal_names() {
+        for ok in [
+            b"example.com".as_slice(),
+            b"www.example.com".as_slice(),
+            b"*.example.com".as_slice(),
+            b"xn--bcher-kva.example.de".as_slice(), // IDN A-label
+            // Numeric-looking labels are fine as long as they're not a full
+            // IPv4 dotted-quad (e.g. AS-number-style labels).
+            b"v6.example.com".as_slice(),
+            b"10.example".as_slice(), // last label not numeric → not IP
+            b"1password.com".as_slice(),
+            b"123.example".as_slice(),
+            b"0x7f.example".as_slice(),
+            b"a.b.c.d.example.com.".as_slice(), // single trailing dot is fine
+        ] {
+            let der = san_with_dns(ok);
+            let mut out = alloc::vec::Vec::new();
+            super::parse_dns_names(&der, &mut out).expect("should accept");
+            assert_eq!(
+                out.last().map(String::as_str),
+                Some(core::str::from_utf8(ok).unwrap())
+            );
+        }
+    }
+
+    /// Builds a synthetic `SubjectAltName` body containing a single
+    /// iPAddress (tag 0x87) entry of the supplied length.
+    fn san_with_ip(bytes: &[u8]) -> alloc::vec::Vec<u8> {
+        let mut entry = alloc::vec![0x87u8, u8::try_from(bytes.len()).unwrap()];
+        entry.extend_from_slice(bytes);
+        let mut seq = alloc::vec![0x30u8, u8::try_from(entry.len()).unwrap()];
+        seq.extend_from_slice(&entry);
+        seq
+    }
+
+    #[test]
+    fn san_ip_parser_accepts_v4_and_v6() {
+        let v4_der = san_with_ip(&[10, 0, 0, 1]);
+        let mut out = alloc::vec::Vec::new();
+        super::parse_ip_addresses(&v4_der, &mut out).unwrap();
+        assert_eq!(out, alloc::vec![super::SanIp::V4([10, 0, 0, 1])]);
+
+        let mut v6 = [0u8; 16];
+        v6[..2].copy_from_slice(&[0x20, 0x01]); // 2001:db8::1
+        v6[2..4].copy_from_slice(&[0x0d, 0xb8]);
+        v6[15] = 1;
+        let v6_der = san_with_ip(&v6);
+        let mut out = alloc::vec::Vec::new();
+        super::parse_ip_addresses(&v6_der, &mut out).unwrap();
+        assert_eq!(out, alloc::vec![super::SanIp::V6(v6)]);
+    }
+
+    #[test]
+    fn san_ip_parser_rejects_ipv4_mapped_ipv6() {
+        // ::ffff:10.0.0.1 - first 10 bytes zero, bytes 10-11 = 0xff 0xff,
+        // bytes 12..16 = the IPv4. The host stack treats this as the
+        // IPv4 address, but the SAN matcher compares 16 bytes - refuse.
+        let mut bytes = [0u8; 16];
+        bytes[10] = 0xff;
+        bytes[11] = 0xff;
+        bytes[12] = 10;
+        bytes[13] = 0;
+        bytes[14] = 0;
+        bytes[15] = 1;
+        let der = san_with_ip(&bytes);
+        let mut out = alloc::vec::Vec::new();
+        assert!(super::parse_ip_addresses(&der, &mut out).is_err());
+    }
+
+    #[test]
+    fn san_ip_parser_rejects_wrong_length() {
+        // 5 bytes is neither IPv4 nor IPv6.
+        let der = san_with_ip(&[10, 0, 0, 1, 99]);
+        let mut out = alloc::vec::Vec::new();
+        assert!(super::parse_ip_addresses(&der, &mut out).is_err());
+    }
+
+    #[test]
+    fn cidr_mask_accepts_canonical_and_rejects_non_contiguous() {
+        // Every valid /n prefix length for IPv4 passes.
+        for n in 0..=32u32 {
+            let mut mask = [0u8; 4];
+            let mut bits = n;
+            for byte in &mut mask {
+                let take = bits.min(8);
+                *byte = if take == 0 { 0 } else { 0xffu8 << (8 - take) };
+                bits -= take;
+            }
+            assert!(
+                name_constraints::is_contiguous_cidr_mask(&mask),
+                "rejected canonical /{n}: {mask:02x?}"
+            );
+        }
+        // Classic non-CIDR shapes are rejected.
+        assert!(!name_constraints::is_contiguous_cidr_mask(&[
+            0xff, 0x00, 0xff, 0x00
+        ]));
+        assert!(!name_constraints::is_contiguous_cidr_mask(&[
+            0x80, 0x80, 0x00, 0x00
+        ]));
+        assert!(!name_constraints::is_contiguous_cidr_mask(&[
+            0xfe, 0xff, 0xff, 0xff
+        ])); // gap in MSB byte
+        // A byte that is itself non-contiguous (0x0f, 0xa5, ...) fails.
+        assert!(!name_constraints::is_contiguous_cidr_mask(&[
+            0xff, 0xff, 0x0f, 0x00
+        ]));
+    }
+
+    #[test]
+    fn name_constraints_rejects_non_contiguous_ip_mask() {
+        use crate::der::encode_sequence;
+        // Forge a permittedSubtrees containing a single GeneralSubtree whose
+        // base is iPAddress [7] = addr (4) || mask (4), with the mask set to
+        // a non-CIDR shape (0xff00ff00). The parser must reject this rather
+        // than store it as a usable subtree.
+        let bad = [10u8, 0, 0, 0, 0xff, 0x00, 0xff, 0x00];
+        // iPAddress [7] IMPLICIT OCTET STRING - primitive context-specific 7.
+        let mut ip_tlv = alloc::vec::Vec::new();
+        ip_tlv.push(0x87);
+        ip_tlv.push(u8::try_from(bad.len()).unwrap());
+        ip_tlv.extend_from_slice(&bad);
+        let subtree = encode_sequence(&ip_tlv);
+        // permittedSubtrees [0] IMPLICIT SEQUENCE OF GeneralSubtree
+        let mut perm = alloc::vec::Vec::new();
+        perm.push(0xA0); // context 0, constructed
+        perm.push(u8::try_from(subtree.len()).unwrap());
+        perm.extend_from_slice(&subtree);
+        let body = encode_sequence(&perm);
+        assert!(name_constraints::parse_name_constraints(&body).is_err());
+    }
+
+    #[test]
+    fn name_constraints_rejects_empty_sequence() {
+        use crate::der::encode_sequence;
+        // RFC 5280 §4.2.1.10: at least one of permittedSubtrees /
+        // excludedSubtrees MUST be present. An empty NameConstraints SEQUENCE
+        // constrains nothing and must be rejected, not parsed as a vacuous
+        // (no-op) constraint.
+        let body = encode_sequence(&[]);
+        assert!(name_constraints::parse_name_constraints(&body).is_err());
+        // A NameConstraints with one real subtree still parses.
+        let dns = b"example.com";
+        let mut dns_tlv = alloc::vec::Vec::new();
+        dns_tlv.push(0x82); // dNSName [2] IMPLICIT IA5String
+        dns_tlv.push(u8::try_from(dns.len()).unwrap());
+        dns_tlv.extend_from_slice(dns);
+        let subtree = encode_sequence(&dns_tlv);
+        let mut perm = alloc::vec::Vec::new();
+        perm.push(0xA0);
+        perm.push(u8::try_from(subtree.len()).unwrap());
+        perm.extend_from_slice(&subtree);
+        let body = encode_sequence(&perm);
+        let nc = name_constraints::parse_name_constraints(&body).unwrap();
+        assert_eq!(nc.permitted.dns, alloc::vec![String::from("example.com")]);
+    }
+
+    /// Every `SEQUENCE SIZE (1..MAX)` extension body must be rejected when
+    /// empty rather than read as "extension present but constrains nothing":
+    /// an empty extKeyUsage would otherwise pass the chain validator's
+    /// "no EKU ⇒ unconstrained" test, an empty permittedSubtrees would read
+    /// as "everything permitted", and an empty subjectAltName /
+    /// certificatePolicies is simply malformed (RFC 5280 §4.2.1.4, §4.2.1.6,
+    /// §4.2.1.10, §4.2.1.12).
+    #[test]
+    fn empty_size_constrained_extension_bodies_are_rejected() {
+        use crate::der::encode_sequence;
+        let empty_seq = encode_sequence(&[]);
+        let ext = |o: &[u64]| Extension {
+            oid: o.to_vec(),
+            critical: false,
+            value: empty_seq.clone(),
+        };
+
+        let cert = forge_cert_with_version_and_exts(2, &[ext(oid::EXT_KEY_USAGE)]);
+        assert!(matches!(cert.extended_key_usages(), Err(Error::Malformed)));
+
+        let cert = forge_cert_with_version_and_exts(2, &[ext(oid::SUBJECT_ALT_NAME)]);
+        assert!(matches!(cert.subject_alt_names(), Err(Error::Malformed)));
+        assert!(matches!(cert.subject_alt_ips(), Err(Error::Malformed)));
+
+        let cert = forge_cert_with_version_and_exts(2, &[ext(oid::CERTIFICATE_POLICIES)]);
+        assert!(matches!(cert.certificate_policies(), Err(Error::Malformed)));
+
+        // permittedSubtrees [0] present but empty.
+        let body = encode_sequence(&[0xA0, 0x00]);
+        assert!(name_constraints::parse_name_constraints(&body).is_err());
+        // excludedSubtrees [1] present but empty, alongside a real permitted
+        // entry - the empty list still poisons the whole extension.
+        let mut perm = alloc::vec![0xA0u8];
+        let subtree = encode_sequence(&[0x82, 0x01, b'a']);
+        perm.push(u8::try_from(subtree.len()).unwrap());
+        perm.extend_from_slice(&subtree);
+        perm.extend_from_slice(&[0xA1, 0x00]);
+        assert!(name_constraints::parse_name_constraints(&encode_sequence(&perm)).is_err());
+    }
+
+    /// Forges a TBSCertificate with a caller-controlled `version` tag and an
+    /// `[3] EXPLICIT extensions` block, signs it with the issuer key, and
+    /// returns the resulting [`Certificate`]. Used by the v1/v2-extensions
+    /// regression tests below.
+    fn forge_cert_with_version_and_exts(version: u8, exts: &[Extension]) -> Certificate {
+        use crate::der::{encode_bit_string, encode_context, encode_integer, encode_sequence};
+
+        let key = rsa_test_key_a();
+        let name = DistinguishedName::common_name("forged");
+        let algid = algorithm_identifier(oid::SHA256_WITH_RSA, true);
+        let spki = rsa_spki(&key.public_key());
+        let mut body = alloc::vec::Vec::new();
+        // version [0] EXPLICIT INTEGER. Only emit when caller asks for a non-default
+        // version; a missing version tag means v1 per RFC 5280.
+        body.extend_from_slice(&encode_context(0, &encode_integer(&[version])));
+        body.extend_from_slice(&encode_integer(&1u64.to_be_bytes()));
+        body.extend_from_slice(&algid);
+        body.extend_from_slice(&name.to_der());
+        body.extend_from_slice(&validity().to_der());
+        body.extend_from_slice(&name.to_der());
+        body.extend_from_slice(&spki);
+        // Bypass the legitimate v3-only builder: encode the `[3] extensions`
+        // block directly so the cert can carry extensions regardless of the
+        // version field. This is the exact non-conformant shape the parser
+        // must reject.
+        body.extend_from_slice(&extension::encode_extensions_field(exts));
+        let tbs = encode_sequence(&body);
+        let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
+        let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
+        Certificate { der }
+    }
+
+    // X509-1: RFC 5280 §4.1.2.1 forbids the `[3] extensions` field on v1
+    // (version INTEGER 0) and v2 (version INTEGER 1) certificates. Two parsers
+    // that disagree on whether to read those extensions for policy can be
+    // steered to opposite trust decisions; reject the malformed shape outright.
+    #[test]
+    fn v1_cert_with_extensions_is_rejected() {
+        let ext = extension::basic_constraints(true, None);
+        let cert = forge_cert_with_version_and_exts(0, &[ext]);
+        // Every accessor that goes through `walk_extensions` must reject.
+        assert!(matches!(cert.subject_alt_names(), Err(Error::Malformed)));
+        assert!(matches!(cert.ca_status(), Err(Error::Malformed)));
+        assert!(matches!(cert.extensions(), Err(Error::Malformed)));
+        assert!(matches!(cert.check_well_formed(), Err(Error::Malformed)));
+    }
+
+    #[test]
+    fn v2_cert_with_extensions_is_rejected() {
+        let ext = extension::basic_constraints(false, None);
+        let cert = forge_cert_with_version_and_exts(1, &[ext]);
+        assert!(matches!(cert.subject_alt_names(), Err(Error::Malformed)));
+        assert!(matches!(cert.ca_status(), Err(Error::Malformed)));
+        assert!(matches!(cert.extensions(), Err(Error::Malformed)));
+        assert!(matches!(cert.check_well_formed(), Err(Error::Malformed)));
+    }
+
+    #[test]
+    fn v3_cert_with_extensions_is_accepted() {
+        // Same forge path, but with the version tag set to 2 (v3); this must
+        // succeed so the prior two tests are not spuriously passing because
+        // of an unrelated parse failure.
+        let ext = extension::basic_constraints(true, None);
+        let cert = forge_cert_with_version_and_exts(2, &[ext]);
+        cert.check_well_formed().unwrap();
+        let bc = cert.ca_status().unwrap();
+        assert_eq!(bc, CaStatus::Ca { path_len: None });
+    }
+
+    /// Forges a signed v3 certificate whose TBSCertificate carries `before`
+    /// spliced in after the SPKI (where the optional unique IDs live), then
+    /// the `[3] extensions` block (omitted when `exts` is empty), then
+    /// `after`.
+    fn forge_v3_cert_with_splices(before: &[u8], exts: &[Extension], after: &[u8]) -> Certificate {
+        use crate::der::{encode_bit_string, encode_context, encode_integer, encode_sequence};
+
+        let key = rsa_test_key_a();
+        let name = DistinguishedName::common_name("spliced");
+        let algid = algorithm_identifier(oid::SHA256_WITH_RSA, true);
+        let spki = rsa_spki(&key.public_key());
+        let mut body = alloc::vec::Vec::new();
+        body.extend_from_slice(&encode_context(0, &encode_integer(&[2])));
+        body.extend_from_slice(&encode_integer(&1u64.to_be_bytes()));
+        body.extend_from_slice(&algid);
+        body.extend_from_slice(&name.to_der());
+        body.extend_from_slice(&validity().to_der());
+        body.extend_from_slice(&name.to_der());
+        body.extend_from_slice(&spki);
+        body.extend_from_slice(before);
+        if !exts.is_empty() {
+            body.extend_from_slice(&extension::encode_extensions_field(exts));
+        }
+        body.extend_from_slice(after);
+        let tbs = encode_sequence(&body);
+        let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
+        let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
+        Certificate { der }
+    }
+
+    /// Regression: `walk_extensions` treated any tag other than `[3]` after
+    /// the SPKI as "no extensions" and never checked that TBSCertificate
+    /// ended after them. A `[4] NULL` spliced in before `[3]` silently
+    /// dropped basicConstraints and the SAN while `check_well_formed`
+    /// passed, and junk after `[3]` was accepted. Both must be rejected as
+    /// structurally invalid: `Malformed` for an unexpected element where
+    /// `[3]` belongs, the DER layer's `TrailingData` for bytes after it.
+    #[test]
+    fn tbs_certificate_is_parsed_to_the_end() {
+        let exts = [
+            extension::basic_constraints(true, None),
+            extension::subject_alt_name(&[GeneralName::Dns("spliced.example".into())]),
+        ];
+        // `[4] { NULL }` - a constructed context tag no TBSCertificate
+        // field uses - and a bare NULL as trailing junk.
+        let stray = [0xA4u8, 0x02, 0x05, 0x00];
+        let junk = [0x05u8, 0x00];
+        fn structural<T>(r: &Result<T, Error>) -> bool {
+            matches!(
+                r,
+                Err(Error::Malformed | Error::Der(crate::der::Error::TrailingData))
+            )
+        }
+        let assert_malformed = |cert: &Certificate, what: &str| {
+            assert!(structural(&cert.ca_status()), "{what}");
+            assert!(structural(&cert.subject_alt_names()), "{what}");
+            assert!(structural(&cert.critical_extension_oids()), "{what}");
+            assert!(structural(&cert.check_well_formed()), "{what}");
+        };
+
+        // Baseline: the same forge path without splices parses.
+        let ok = forge_v3_cert_with_splices(&[], &exts, &[]);
+        ok.check_well_formed().unwrap();
+        assert_eq!(ok.ca_status().unwrap(), CaStatus::Ca { path_len: None });
+        assert_eq!(ok.subject_alt_names().unwrap(), ["spliced.example"]);
+        // Both unique IDs, once each and in order, are still legal in v3.
+        let uids = [0x81u8, 0x02, 0x00, 0xAA, 0x82, 0x02, 0x00, 0xBB];
+        let with_uids = forge_v3_cert_with_splices(&uids, &exts, &[]);
+        assert_eq!(
+            with_uids.ca_status().unwrap(),
+            CaStatus::Ca { path_len: None }
+        );
+
+        assert_malformed(
+            &forge_v3_cert_with_splices(&stray, &exts, &[]),
+            "[4] before [3]",
+        );
+        assert_malformed(
+            &forge_v3_cert_with_splices(&[], &exts, &junk),
+            "junk after [3]",
+        );
+        assert_malformed(
+            &forge_v3_cert_with_splices(&[], &exts, &stray),
+            "[4] after [3]",
+        );
+        // With no extensions at all the trailing element is just as stray.
+        assert_malformed(
+            &forge_v3_cert_with_splices(&stray, &[], &[]),
+            "[4] with no [3]",
+        );
+        // A repeated or out-of-order unique ID is a stray element too.
+        let repeated = [0x81u8, 0x02, 0x00, 0xAA, 0x81, 0x02, 0x00, 0xAA];
+        assert_malformed(
+            &forge_v3_cert_with_splices(&repeated, &exts, &[]),
+            "repeated issuerUniqueID",
+        );
+        let swapped = [0x82u8, 0x02, 0x00, 0xBB, 0x81, 0x02, 0x00, 0xAA];
+        assert_malformed(
+            &forge_v3_cert_with_splices(&swapped, &exts, &[]),
+            "subjectUniqueID before issuerUniqueID",
+        );
+    }
+
+    // X509-2: RFC 5280 §4.1.2.2 - serial magnitude must fit in 20 octets.
+    // Build a TBSCertificate with a 21-octet INTEGER body and confirm
+    // `serial_number` rejects it. Negative serials are already rejected at the
+    // DER layer by `Reader::read_unsigned_integer_bytes`, but exercise that
+    // path here too so the check stays exercised.
+    #[test]
+    fn serial_with_21_octet_magnitude_is_rejected() {
+        use crate::der::{encode_bit_string, encode_context, encode_integer, encode_sequence};
+
+        let key = rsa_test_key_a();
+        let name = DistinguishedName::common_name("serial-test");
+        let algid = algorithm_identifier(oid::SHA256_WITH_RSA, true);
+        let spki = rsa_spki(&key.public_key());
+
+        // 21 magnitude bytes all = 0x01: high bit clear so no sign-byte pad
+        // is added by encode_integer; the INTEGER body itself is 21 bytes.
+        let serial_body = [0x01u8; 21];
+        let mut body = alloc::vec::Vec::new();
+        body.extend_from_slice(&encode_context(0, &encode_integer(&[2])));
+        body.extend_from_slice(&encode_integer(&serial_body));
+        body.extend_from_slice(&algid);
+        body.extend_from_slice(&name.to_der());
+        body.extend_from_slice(&validity().to_der());
+        body.extend_from_slice(&name.to_der());
+        body.extend_from_slice(&spki);
+        body.extend_from_slice(&extension::encode_extensions_field(&[
+            extension::basic_constraints(false, None),
+        ]));
+        let tbs = encode_sequence(&body);
+        let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
+        let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
+        let cert = Certificate { der };
+        assert!(matches!(cert.serial_number(), Err(Error::Malformed)));
+    }
+
+    #[test]
+    fn serial_with_20_octet_magnitude_and_leading_zero_is_accepted() {
+        use crate::der::{encode_bit_string, encode_context, encode_integer, encode_sequence};
+
+        let key = rsa_test_key_a();
+        let name = DistinguishedName::common_name("serial-test");
+        let algid = algorithm_identifier(oid::SHA256_WITH_RSA, true);
+        let spki = rsa_spki(&key.public_key());
+
+        // 20 magnitude bytes with the high bit set on the first; encode_integer
+        // will prepend a 0x00 sign byte → 21-byte INTEGER body, of which 20 are
+        // magnitude. RFC 5280 permits this.
+        let mut serial_body = [0xCCu8; 20];
+        serial_body[0] = 0x80;
+        let mut body = alloc::vec::Vec::new();
+        body.extend_from_slice(&encode_context(0, &encode_integer(&[2])));
+        body.extend_from_slice(&encode_integer(&serial_body));
+        body.extend_from_slice(&algid);
+        body.extend_from_slice(&name.to_der());
+        body.extend_from_slice(&validity().to_der());
+        body.extend_from_slice(&name.to_der());
+        body.extend_from_slice(&spki);
+        body.extend_from_slice(&extension::encode_extensions_field(&[
+            extension::basic_constraints(false, None),
+        ]));
+        let tbs = encode_sequence(&body);
+        let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
+        let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
+        let cert = Certificate { der };
+        let serial = cert.serial_number().unwrap();
+        assert_eq!(serial.magnitude(), serial_body);
+    }
+
+    #[test]
+    fn negative_serial_is_rejected() {
+        use crate::der::{encode_bit_string, encode_context, encode_sequence, encode_tlv, tag};
+
+        let key = rsa_test_key_a();
+        let name = DistinguishedName::common_name("neg-serial");
+        let algid = algorithm_identifier(oid::SHA256_WITH_RSA, true);
+        let spki = rsa_spki(&key.public_key());
+
+        // Forge a negative INTEGER serial (high bit set, no leading 0x00).
+        // `Reader::read_unsigned_integer_bytes` (called from `serial_number`)
+        // must reject this as malformed per X.690.
+        let neg = encode_tlv(tag::INTEGER, &[0xFF, 0x42]);
+        let mut body = alloc::vec::Vec::new();
+        body.extend_from_slice(&encode_context(0, &crate::der::encode_integer(&[2])));
+        body.extend_from_slice(&neg);
+        body.extend_from_slice(&algid);
+        body.extend_from_slice(&name.to_der());
+        body.extend_from_slice(&validity().to_der());
+        body.extend_from_slice(&name.to_der());
+        body.extend_from_slice(&spki);
+        body.extend_from_slice(&extension::encode_extensions_field(&[
+            extension::basic_constraints(false, None),
+        ]));
+        let tbs = encode_sequence(&body);
+        let sig = key.sign_pkcs1v15::<Sha256>(&tbs).unwrap();
+        let der = encode_sequence(&[tbs, algid, encode_bit_string(&sig)].concat());
+        let cert = Certificate { der };
+        assert!(cert.serial_number().is_err());
+    }
+
+    // X509-3: RFC 5280 §4.2 - at most one occurrence of any extension OID.
+    // Forge a TBSCertificate carrying two basicConstraints extensions and
+    // confirm every extension-walking accessor returns `Error::Malformed`.
+    #[test]
+    fn duplicate_extension_oid_is_rejected() {
+        let dup_a = extension::basic_constraints(true, Some(0));
+        let dup_b = extension::basic_constraints(false, None);
+        // Version 2 (=v3) so the version check is satisfied and the duplicate
+        // detection (not the version gate) is what fires.
+        let cert = forge_cert_with_version_and_exts(2, &[dup_a, dup_b]);
+        assert!(matches!(cert.ca_status(), Err(Error::Malformed)));
+        assert!(matches!(cert.subject_alt_names(), Err(Error::Malformed)));
+        assert!(matches!(cert.extensions(), Err(Error::Malformed)));
+        assert!(matches!(cert.check_well_formed(), Err(Error::Malformed)));
+    }
+
+    #[test]
+    fn distinct_extensions_are_accepted() {
+        use crate::x509::extension::KeyUsageBits;
+        let exts = [
+            extension::basic_constraints(true, Some(0)),
+            extension::key_usage(KeyUsageBits::KEY_CERT_SIGN),
+        ];
+        let cert = forge_cert_with_version_and_exts(2, &exts);
+        cert.check_well_formed().unwrap();
+        assert_eq!(cert.extensions().unwrap().len(), 2);
+    }
+
+    /// One distinct, non-critical private-arc extension per index, so a
+    /// forged certificate can carry an arbitrary number of entries without
+    /// tripping the duplicate-OID guard.
+    fn distinct_private_extensions(n: usize) -> Vec<Extension> {
+        (0..n)
+            .map(|i| Extension {
+                oid: alloc::vec![1, 3, 6, 1, 4, 1, 99_999, i as u64],
+                critical: false,
+                value: alloc::vec![0x05, 0x00], // NULL
+            })
+            .collect()
+    }
+
+    /// The per-certificate extension count is bounded: the duplicate-OID scan
+    /// is quadratic and re-run by every accessor, so a peer must not be able
+    /// to pack thousands of distinct extensions into one cert and turn chain
+    /// validation into a CPU sink. Exactly the cap parses; one more is
+    /// Malformed from every accessor, not only from `extensions()`.
+    #[test]
+    fn extension_count_is_capped() {
+        let at_cap = forge_cert_with_version_and_exts(
+            2,
+            &distinct_private_extensions(super::MAX_CERT_EXTENSIONS),
+        );
+        assert_eq!(
+            at_cap.extensions().unwrap().len(),
+            super::MAX_CERT_EXTENSIONS
+        );
+        at_cap.check_well_formed().unwrap();
+
+        let over = forge_cert_with_version_and_exts(
+            2,
+            &distinct_private_extensions(super::MAX_CERT_EXTENSIONS + 1),
+        );
+        assert!(matches!(over.extensions(), Err(Error::Malformed)));
+        assert!(matches!(over.subject_alt_names(), Err(Error::Malformed)));
+        assert!(matches!(over.ca_status(), Err(Error::Malformed)));
+        assert!(matches!(over.check_well_formed(), Err(Error::Malformed)));
+    }
+
+    /// Wraps a dNSName byte string into a single `GeneralSubtree` SEQUENCE
+    /// (`base` = dNSName `[2]`, tag 0x82), the unit `parse_subtrees` consumes.
+    fn dns_subtree(name: &[u8]) -> alloc::vec::Vec<u8> {
+        let mut base = alloc::vec![0x82u8, u8::try_from(name.len()).unwrap()];
+        base.extend_from_slice(name);
+        let mut seq = alloc::vec![0x30u8, u8::try_from(base.len()).unwrap()];
+        seq.extend_from_slice(&base);
+        seq
+    }
+
+    #[test]
+    fn name_constraint_dns_subtree_rejects_control_chars() {
+        // A nameConstraints dNSName subtree carrying an embedded NUL (or other
+        // control char) must be rejected, mirroring the SAN dNSName parser.
+        for bad in [b"evil\x00.example".as_slice(), b"evil\n.example".as_slice()] {
+            let body = dns_subtree(bad);
+            let mut out = NameSubtrees::default();
+            assert!(
+                name_constraints::parse_subtrees(&body, &mut out).is_err(),
+                "should reject {bad:?}"
+            );
+        }
+        // ...but an EMPTY dNSName is legal (RFC 5280 §4.2.1.10: it is a
+        // left-extension of every name, so it matches all DNS names - the
+        // CA/Browser Forum technically-constrained sub-CA form). It must parse
+        // and be carried through to the matcher, not rejected as Malformed.
+        let body = dns_subtree(b"");
+        let mut out = NameSubtrees::default();
+        name_constraints::parse_subtrees(&body, &mut out).unwrap();
+        assert_eq!(out.dns, alloc::vec![alloc::string::String::new()]);
+        assert_eq!(out.unsupported_forms, 0);
+    }
+
+    #[test]
+    fn name_constraint_dns_subtree_accepts_normal_name() {
+        let body = dns_subtree(b".example.com");
+        let mut out = NameSubtrees::default();
+        name_constraints::parse_subtrees(&body, &mut out).unwrap();
+        assert_eq!(
+            out.dns,
+            alloc::vec![alloc::string::String::from(".example.com")]
+        );
+    }
+
+    /// Wraps one raw `GeneralName` TLV into a `GeneralSubtree` SEQUENCE,
+    /// optionally followed by raw trailing bytes (`minimum` / `maximum`).
+    fn subtree_of(base: &[u8], trailing: &[u8]) -> alloc::vec::Vec<u8> {
+        use crate::der::encode_sequence;
+        encode_sequence(&[base, trailing].concat())
+    }
+
+    /// A raw DER `Name` with a single `O=` attribute of the given string tag.
+    fn org_name(tag_byte: u8, value: &str) -> alloc::vec::Vec<u8> {
+        use crate::der::{encode_sequence, encode_string, encode_tlv, tag};
+        let atv =
+            encode_sequence(&[oid_tlv(oid::ORGANIZATION), encode_string(tag_byte, value)].concat());
+        encode_sequence(&encode_tlv(tag::SET, &atv))
+    }
+
+    /// Every evaluable form lands in its own list, verbatim; the forms the
+    /// crate cannot evaluate are recorded as a bitmask over the CHOICE index.
+    #[test]
+    fn name_constraint_subtrees_split_by_form() {
+        use crate::der::{encode_context, encode_sequence, encode_tlv, tag};
+        let name = org_name(tag::UTF8_STRING, "Corp");
+        let other_name = encode_context(
+            0,
+            &encode_sequence(
+                &[
+                    oid_tlv(&[1, 3, 6, 1, 4, 1, 311, 20, 2, 3]),
+                    encode_context(0, &encode_tlv(tag::UTF8_STRING, b"u@corp")),
+                ]
+                .concat(),
+            ),
+        );
+        let body = [
+            subtree_of(&encode_tlv(0x81, b".Example.COM"), &[]),
+            subtree_of(&encode_tlv(0x82, b"example.com"), &[]),
+            subtree_of(&encode_tlv(0xA4, &name), &[]),
+            subtree_of(&encode_tlv(0x86, b"host.example"), &[]),
+            subtree_of(&encode_tlv(0x87, &[10, 0, 0, 0, 255, 0, 0, 0]), &[]),
+            subtree_of(&other_name, &[]),
+            subtree_of(&encode_tlv(0x88, &[0x2b, 0x06, 0x01]), &[]),
+            subtree_of(&encode_context(3, &encode_sequence(&[])), &[]),
+            subtree_of(&encode_context(5, &encode_sequence(&[])), &[]),
+        ]
+        .concat();
+        let mut out = NameSubtrees::default();
+        name_constraints::parse_subtrees(&body, &mut out).unwrap();
+        assert_eq!(out.email, alloc::vec![String::from(".Example.COM")]);
+        assert_eq!(out.dns, alloc::vec![String::from("example.com")]);
+        assert_eq!(out.directory, alloc::vec![name]);
+        assert_eq!(out.uri, alloc::vec![String::from("host.example")]);
+        assert_eq!(
+            out.ip,
+            alloc::vec![(alloc::vec![10, 0, 0, 0], alloc::vec![255, 0, 0, 0])]
+        );
+        assert_eq!(
+            out.unsupported_forms,
+            (1 << 0) | (1 << 3) | (1 << 5) | (1 << 8)
+        );
+        // Through the extension body, into the two lists.
+        let nc_body = encode_sequence(
+            &[
+                encode_context(0, &subtree_of(&encode_tlv(0x81, b"corp.example"), &[])),
+                encode_context(1, &subtree_of(&other_name, &[])),
+            ]
+            .concat(),
+        );
+        let nc = name_constraints::parse_name_constraints(&nc_body).unwrap();
+        assert_eq!(
+            nc.permitted.email,
+            alloc::vec![String::from("corp.example")]
+        );
+        assert_eq!(nc.permitted.unsupported_forms, 0);
+        assert_eq!(nc.excluded.unsupported_forms, 1 << 0);
+        assert_eq!(nc.unsupported_forms(), 1 << 0);
+        // An empty directoryName (a prefix of every name) is legal.
+        let mut out = NameSubtrees::default();
+        name_constraints::parse_subtrees(
+            &subtree_of(&encode_tlv(0xA4, &encode_sequence(&[])), &[]),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.directory, alloc::vec![encode_sequence(&[])]);
+    }
+
+    /// RFC 5280 §4.2.1.10: `minimum` MUST be 0 and `maximum` MUST be absent.
+    #[test]
+    fn name_constraint_subtree_rejects_minimum_and_maximum() {
+        use crate::der::encode_tlv;
+        let base = encode_tlv(0x82, b"example.com");
+        // minimum [0] = 1
+        assert!(
+            name_constraints::parse_subtrees(
+                &subtree_of(&base, &[0x80, 0x01, 0x01]),
+                &mut NameSubtrees::default()
+            )
+            .is_err()
+        );
+        // minimum [0] = 0, explicitly encoded (non-DER for a DEFAULT value)
+        assert!(
+            name_constraints::parse_subtrees(
+                &subtree_of(&base, &[0x80, 0x01, 0x00]),
+                &mut NameSubtrees::default()
+            )
+            .is_err()
+        );
+        // maximum [1] = 5
+        assert!(
+            name_constraints::parse_subtrees(
+                &subtree_of(&base, &[0x81, 0x01, 0x05]),
+                &mut NameSubtrees::default()
+            )
+            .is_err()
+        );
+        // Sanity: without either the same subtree parses.
+        name_constraints::parse_subtrees(&subtree_of(&base, &[]), &mut NameSubtrees::default())
+            .unwrap();
+    }
+
+    /// A directoryName subtree must wrap exactly one well-formed `Name`.
+    #[test]
+    fn name_constraint_subtree_rejects_malformed_directory_name() {
+        use crate::der::{encode_sequence, encode_tlv, tag};
+        let bad = [
+            // Not a SEQUENCE at all.
+            encode_tlv(0x04, b"x"),
+            // Two Names.
+            [
+                org_name(tag::UTF8_STRING, "a"),
+                org_name(tag::UTF8_STRING, "b"),
+            ]
+            .concat(),
+            // An RDN that is not a SET.
+            encode_sequence(&encode_sequence(&[])),
+            // An empty SET (SIZE (1..MAX)).
+            encode_sequence(&encode_tlv(tag::SET, &[])),
+            // A value with an unsupported string tag (BOOLEAN).
+            encode_sequence(&encode_tlv(
+                tag::SET,
+                &encode_sequence(&[oid_tlv(oid::ORGANIZATION), encode_tlv(0x01, &[0xff])].concat()),
+            )),
+            // A control character in the value.
+            org_name(tag::UTF8_STRING, "Co\u{0}rp"),
+            // Truncated.
+            org_name(tag::UTF8_STRING, "Corp")[..5].to_vec(),
+            // Nothing inside the [4].
+            alloc::vec![],
+        ];
+        for name in bad {
+            let body = subtree_of(&encode_tlv(0xA4, &name), &[]);
+            assert!(
+                name_constraints::parse_subtrees(&body, &mut NameSubtrees::default()).is_err(),
+                "should reject {name:02x?}"
+            );
+        }
+        // A primitive [4] is not how an EXPLICIT Name is encoded.
+        let body = subtree_of(&encode_tlv(0x84, &org_name(tag::UTF8_STRING, "Corp")), &[]);
+        assert!(name_constraints::parse_subtrees(&body, &mut NameSubtrees::default()).is_err());
+    }
+
+    /// rfc822Name / URI subtrees follow the dNSName byte rules; a tag that
+    /// is not a GeneralName alternative is malformed rather than "unsupported".
+    #[test]
+    fn name_constraint_subtree_rejects_bad_ia5_and_unknown_tags() {
+        use crate::der::encode_tlv;
+        for t in [0x81u8, 0x86] {
+            for bad in [
+                b"a\x00@x".as_slice(),
+                b"a\n".as_slice(),
+                b"\xc3\xa9".as_slice(),
+            ] {
+                let body = subtree_of(&encode_tlv(t, bad), &[]);
+                assert!(
+                    name_constraints::parse_subtrees(&body, &mut NameSubtrees::default()).is_err(),
+                    "tag {t:02x} should reject {bad:?}"
+                );
+            }
+        }
+        for t in [0x89u8, 0x80, 0xA1, 0xA2, 0xA6, 0xA7, 0xA8] {
+            let body = subtree_of(&encode_tlv(t, b"x"), &[]);
+            assert!(
+                name_constraints::parse_subtrees(&body, &mut NameSubtrees::default()).is_err(),
+                "tag {t:02x} should be malformed"
+            );
+        }
+    }
+
+    /// The SAN accessors for the rfc822Name / URI / directoryName forms and
+    /// the presence bitmask.
+    #[test]
+    fn subject_alt_name_accessors_by_form() {
+        use crate::der::{encode_sequence, encode_tlv, tag};
+        let dn = DistinguishedName::common_name("alias").with_organization("Corp");
+        let cert = forge_cert_with_version_and_exts(
+            2,
+            &[extension::subject_alt_name(&[
+                GeneralName::Dns("host.example".into()),
+                GeneralName::Email("a@example.com".into()),
+                GeneralName::Uri("https://example.com/".into()),
+                GeneralName::DirectoryName(dn.clone()),
+                GeneralName::IpV4([10, 0, 0, 1]),
+            ])],
+        );
+        assert_eq!(
+            cert.subject_alt_names().unwrap(),
+            vec![String::from("host.example")]
+        );
+        assert_eq!(
+            cert.subject_alt_emails().unwrap(),
+            vec![String::from("a@example.com")]
+        );
+        assert_eq!(
+            cert.subject_alt_uris().unwrap(),
+            vec![String::from("https://example.com/")]
+        );
+        assert_eq!(
+            cert.subject_alt_directory_names().unwrap(),
+            vec![dn.to_der()]
+        );
+        assert_eq!(
+            cert.subject_alt_name_forms().unwrap(),
+            (1 << 1) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7)
+        );
+        // No SAN at all: empty everything, zero mask.
+        let bare =
+            forge_cert_with_version_and_exts(2, &[extension::basic_constraints(false, None)]);
+        assert!(bare.subject_alt_emails().unwrap().is_empty());
+        assert!(bare.subject_alt_uris().unwrap().is_empty());
+        assert!(bare.subject_alt_directory_names().unwrap().is_empty());
+        assert_eq!(bare.subject_alt_name_forms().unwrap(), 0);
+        // Malformed entries of each form make the accessor fail.
+        let raw_san = |entries: &[alloc::vec::Vec<u8>]| Extension {
+            oid: oid::SUBJECT_ALT_NAME.to_vec(),
+            critical: false,
+            value: encode_sequence(&entries.concat()),
+        };
+        let cert = forge_cert_with_version_and_exts(2, &[raw_san(&[encode_tlv(0x81, b"")])]);
+        assert!(matches!(cert.subject_alt_emails(), Err(Error::Malformed)));
+        let cert = forge_cert_with_version_and_exts(2, &[raw_san(&[encode_tlv(0x86, b"a\x00")])]);
+        assert!(matches!(cert.subject_alt_uris(), Err(Error::Malformed)));
+        let cert = forge_cert_with_version_and_exts(
+            2,
+            &[raw_san(&[encode_tlv(0xA4, &encode_tlv(tag::SET, &[]))])],
+        );
+        assert!(cert.subject_alt_directory_names().is_err());
+        // ...while the other accessors on the same certificate are unaffected
+        // by an entry of a different form.
+        let cert = forge_cert_with_version_and_exts(2, &[raw_san(&[encode_tlv(0x81, b"")])]);
+        assert!(cert.subject_alt_names().unwrap().is_empty());
+        assert_eq!(cert.subject_alt_name_forms().unwrap(), 1 << 1);
+    }
+
+    /// F5: `cA BOOLEAN DEFAULT FALSE` - DER forbids encoding the default,
+    /// so an explicit `01 01 00` is rejected rather than read as `false`.
+    #[test]
+    fn ca_status_role_permissions() {
+        use CaRole::*;
+        use CaStatus::*;
+
+        let missing = KeyUsage::Absent;
+        let signing = KeyUsage::Present(KeyUsageBits::KEY_CERT_SIGN);
+        let digital = KeyUsage::Present(KeyUsageBits::DIGITAL_SIGNATURE);
+
+        assert!(LegacyUnstated.permits(missing, Anchor));
+        assert!(!LegacyUnstated.permits(missing, Intermediate));
+        assert!(!LegacyUnstated.permits(digital, Anchor));
+        assert!(!EndEntity.permits(signing, Anchor));
+        assert!(!EndEntity.permits(signing, Leaf));
+        assert!(!EndEntity.permits(signing, OcspResponder));
+        assert!(EndEntity.permits(missing, OcspResponder));
+        let ca = Ca { path_len: Some(0) };
+        assert!(ca.permits(missing, Intermediate));
+        assert!(!ca.permits(digital, Intermediate));
+        assert!(!ca.permits(digital, OcspResponder));
+    }
+
+    #[test]
+    fn basic_constraints_rejects_explicit_default_false() {
+        use crate::der::{encode_boolean, encode_sequence};
+        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
+        use crate::rng::HmacDrbg;
+        use crate::x509::extension::Extension;
+
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"bc-false", b"n", &[]);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let signer = crate::x509::CertSigner::Ecdsa(&key);
+        let name = DistinguishedName::common_name("bc-false");
+        let ext = Extension {
+            oid: oid::BASIC_CONSTRAINTS.to_vec(),
+            critical: true,
+            value: encode_sequence(&encode_boolean(false)),
+        };
+        let cert = Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext])
+            .unwrap();
+        assert!(matches!(cert.ca_status(), Err(Error::Malformed)));
+        // The canonical empty SEQUENCE still reads as CA:FALSE.
+        let cert = Certificate::self_signed_with_extensions(
+            &signer,
+            &name,
+            &validity(),
+            1,
+            &[extension::basic_constraints(false, None)],
+        )
+        .unwrap();
+        assert_eq!(cert.ca_status().unwrap(), CaStatus::EndEntity);
+    }
+
+    /// F5: an `Extension` whose `critical` is an explicit `BOOLEAN FALSE`
+    /// encodes its DEFAULT and is rejected by every accessor that walks the
+    /// extensions; the `TRUE` counterpart parses.
+    #[test]
+    fn extension_explicit_critical_false_is_rejected() {
+        use crate::der::{encode_boolean, encode_context, encode_octet_string, encode_sequence};
+        let raw_ext = |critical: &[u8]| {
+            encode_sequence(
+                &[
+                    oid_tlv(oid::BASIC_CONSTRAINTS),
+                    critical.to_vec(),
+                    encode_octet_string(&encode_sequence(&[])),
+                ]
+                .concat(),
+            )
+        };
+        let field = |ext: Vec<u8>| encode_context(3, &encode_sequence(&ext));
+        let bad = forge_v3_cert_with_splices(&[], &[], &field(raw_ext(&encode_boolean(false))));
+        assert!(matches!(bad.extensions(), Err(Error::Malformed)));
+        assert!(matches!(bad.check_well_formed(), Err(Error::Malformed)));
+        let good = forge_v3_cert_with_splices(&[], &[], &field(raw_ext(&encode_boolean(true))));
+        assert!(good.extensions().unwrap()[0].critical);
+        let good = forge_v3_cert_with_splices(&[], &[], &field(raw_ext(&[])));
+        assert!(!good.extensions().unwrap()[0].critical);
+    }
+
+    /// F5: a `keyUsage` BIT STRING is a named bit list, so DER §11.2.2
+    /// trims trailing zero bits: a zero final octet (`03 03 07 80 00`) or
+    /// more than the two octets RFC 5280's nine bits need is rejected
+    /// instead of having the extra octets ignored.
+    #[test]
+    fn key_usage_rejects_non_minimal_bit_string() {
+        use crate::der::{encode_tlv, tag};
+        use crate::ec::{BoxedEcdsaPrivateKey, CurveId};
+        use crate::rng::HmacDrbg;
+        use crate::x509::extension::Extension;
+
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"ku-minimal", b"n", &[]);
+        let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut rng).unwrap();
+        let signer = crate::x509::CertSigner::Ecdsa(&key);
+        let name = DistinguishedName::common_name("ku-minimal");
+        let with = |content: &[u8]| {
+            let ext = Extension {
+                oid: oid::KEY_USAGE.to_vec(),
+                critical: true,
+                value: encode_tlv(tag::BIT_STRING, content),
+            };
+            Certificate::self_signed_with_extensions(&signer, &name, &validity(), 1, &[ext])
+                .unwrap()
+                .key_usage()
+        };
+        // Trailing zero octet.
+        assert!(matches!(with(&[0x07, 0x80, 0x00]), Err(Error::Malformed)));
+        // Three content octets, even with a defined-looking pattern.
+        assert!(matches!(
+            with(&[0x07, 0x80, 0x80, 0x80]),
+            Err(Error::Malformed)
+        ));
+        // Minimal encodings of the same usages parse.
+        assert_eq!(
+            with(&[0x07, 0x80]).unwrap(),
+            KeyUsage::Present(KeyUsageBits(0x0080))
+        );
+        assert_eq!(
+            with(&[0x07, 0x80, 0x80]).unwrap(),
+            KeyUsage::Present(KeyUsageBits(0x8080))
+        );
+        // RFC 5280 requires at least one asserted bit. Named bit lists
+        // must also encode the exact number of unused bits.
+        assert!(with(&[0x00]).is_err());
+        assert!(with(&[0x01, 0x80]).is_err());
+    }
+
+    /// A 512-bit RSA self-signed certificate made by OpenSSL 3.5
+    /// (`testdata/rsa512_selfsigned_cert.pem`): the certificate parses, the
+    /// default key parser refuses its key, the insecure one loads it, and
+    /// the policy-gated verify rejects it under the default 2048-bit floor
+    /// (and under 1024) but accepts it once the floor is lowered to 512.
+    #[test]
+    fn rsa512_certificate_needs_explicit_policy_opt_in() {
+        use crate::signature_registry::SignaturePolicy;
+        use crate::x509::AnyPublicKey;
+        let cert =
+            Certificate::from_pem(include_str!("../../../testdata/rsa512_selfsigned_cert.pem"))
+                .unwrap();
+        assert!(cert.subject_public_key().is_err());
+        let legacy = &crate::rsa::RsaPolicy::LEGACY;
+        let key = cert.subject_public_key_with_rsa_policy(legacy).unwrap();
+        match &key {
+            AnyPublicKey::Rsa(k) => assert_eq!(k.modulus().bit_len(), 512),
+            _ => panic!("expected an RSA key"),
+        }
+        let spki = cert.spki_der().unwrap();
+        assert!(AnyPublicKey::from_spki_der(spki).is_err());
+        assert!(AnyPublicKey::from_spki_der_with_rsa_policy(spki, legacy).is_ok());
+        assert!(cert.subject_public_key_matches(&key).unwrap());
+
+        for policy in [
+            SignaturePolicy::modern(),
+            SignaturePolicy::modern().with_min_rsa_bits(1024),
+        ] {
+            assert_eq!(
+                cert.verify_signature_with_policy(&key, &policy),
+                Err(Error::Verification)
+            );
+        }
+        let legacy = SignaturePolicy::modern().with_min_rsa_bits(512);
+        cert.verify_signature_with_policy(&key, &legacy).unwrap();
+        // The policy that admits the key also reads it, and the one that
+        // refuses it refuses at the read.
+        let read = legacy.key_from_spki(spki).unwrap();
+        cert.verify_signature_with_policy(&read, &legacy).unwrap();
+        assert_eq!(
+            SignaturePolicy::modern().key_from_spki(spki).err(),
+            Some(Error::UnsupportedAlgorithm)
+        );
+
+        // A policy that does not whitelist the algorithm still refuses it,
+        // whatever the key size.
+        let narrow = SignaturePolicy::empty()
+            .permit("ed25519")
+            .with_min_rsa_bits(512);
+        assert_eq!(
+            cert.verify_signature_with_policy(&key, &narrow),
+            Err(Error::Verification)
+        );
+        // A different key never verifies.
+        let other = Certificate::self_signed(
+            &rsa_test_key_a(),
+            &DistinguishedName::common_name("x"),
+            &validity(),
+            1,
+            false,
+        )
+        .unwrap()
+        .subject_public_key()
+        .unwrap();
+        assert!(cert.verify_signature_with_policy(&other, &legacy).is_err());
+    }
+}

@@ -14,6 +14,7 @@ mod csr;
 pub mod extension;
 pub(crate) mod limits;
 mod name;
+mod name_constraints;
 pub mod ocsp;
 mod privkey;
 mod pubkey;
@@ -23,7 +24,7 @@ mod sigalg;
 mod signer;
 mod time;
 
-pub use cert::{CaStatus, Certificate, NameConstraints, NameSubtrees, PreparedCertificate, SanIp};
+pub use cert::{CaStatus, Certificate, PreparedCertificate, SanIp};
 pub use crl::{CertificateRevocationList, CrlBuilder, CrlReason, PreparedCrl, RevokedCertificate};
 pub use csr::CertificationRequest;
 pub use extension::{
@@ -33,6 +34,7 @@ pub use extension::{
 pub use name::DistinguishedName;
 pub(crate) use name::decode_directory_string;
 pub(crate) use name::email_addresses_in_name;
+pub use name_constraints::{NameConstraints, NameSubtrees};
 pub use ocsp::{
     OcspCertStatus, OcspCheckOptions, OcspRequest, OcspRequestBuilder, OcspResponse,
     OcspResponseBuilder, OcspResponseStatus, OcspSigner, OcspSingleResponse, PreparedOcsp,
