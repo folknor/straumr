@@ -60,6 +60,7 @@ mod coding;
 mod compress;
 #[cfg(feature = "compression")]
 pub use compress::Compression;
+pub mod conditional;
 #[cfg(feature = "files")]
 pub mod files;
 pub mod headers;

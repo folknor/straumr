@@ -1,0 +1,220 @@
+//! Preconditions and single byte ranges for an existing representation.
+
+use super::headers::unique;
+use crate::{Method, RequestHead};
+use straumr_http_core::HttpDate;
+
+/// An HTTP entity tag, borrowing its opaque bytes without the quotes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EntityTag<'a> {
+    weak: bool,
+    opaque: &'a [u8],
+}
+
+impl<'a> EntityTag<'a> {
+    /// Parse an entity tag field value without surrounding whitespace.
+    pub fn parse(value: &'a [u8]) -> Option<Self> {
+        let (weak, value) = match value.strip_prefix(b"W/") {
+            Some(value) => (true, value),
+            None => (false, value),
+        };
+        let opaque = value.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
+        opaque
+            .iter()
+            .all(|b| matches!(b, 0x21 | 0x23..=0x7e | 0x80..=0xff))
+            .then_some(Self { weak, opaque })
+    }
+
+    fn matches(self, other: Self, strong: bool) -> bool {
+        (!strong || !(self.weak || other.weak)) && self.opaque == other.opaque
+    }
+}
+
+/// A satisfiable byte range in the selected representation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ByteRange {
+    pub start: u64,
+    pub count: u64,
+}
+
+/// The result of evaluating conditions after selecting a representation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Plan {
+    Full,
+    NotModified,
+    PreconditionFailed,
+    Partial(ByteRange),
+    Unsatisfiable,
+}
+
+/// Evaluate preconditions and, when a length is supplied, a single GET range.
+/// Modification times are Unix seconds. If-Range requires a strong entity tag.
+/// Callers handle routing, representation selection, and response headers.
+pub fn plan(
+    h: &RequestHead<'_>,
+    tag: Option<EntityTag<'_>>,
+    modified: Option<u64>,
+    len: Option<u64>,
+) -> Plan {
+    let date = |name: &str| {
+        unique(h, name)
+            .ok()
+            .flatten()
+            .and_then(HttpDate::parse_unix_seconds)
+    };
+    let precondition_failed = if h.header("if-match").is_some() {
+        !tags(h, "if-match", tag, true)
+    } else {
+        modified
+            .zip(date("if-unmodified-since"))
+            .is_some_and(|(a, b)| a > b)
+    };
+    if precondition_failed {
+        return Plan::PreconditionFailed;
+    }
+
+    let retrieval = matches!(h.method(), Method::Get | Method::Head);
+    if h.header("if-none-match").is_some() {
+        if tags(h, "if-none-match", tag, false) {
+            return if retrieval {
+                Plan::NotModified
+            } else {
+                Plan::PreconditionFailed
+            };
+        }
+    } else if retrieval
+        && modified
+            .zip(date("if-modified-since"))
+            .is_some_and(|(a, b)| a <= b)
+    {
+        return Plan::NotModified;
+    }
+
+    let Some(len) = len.filter(|_| h.method() == Method::Get) else {
+        return Plan::Full;
+    };
+    let mut if_range = h.header_all("if-range");
+    if let Some(value) = if_range.next() {
+        // Modification times can repeat across replacements. Only a strong
+        // tag authorizes combining bytes from separate responses.
+        let matches = tag
+            .zip(EntityTag::parse(value))
+            .is_some_and(|(tag, candidate)| tag.matches(candidate, true));
+        if !matches || if_range.next().is_some() {
+            return Plan::Full;
+        }
+    }
+    match unique(h, "range")
+        .ok()
+        .flatten()
+        .and_then(|v| range(v, len))
+    {
+        None => Plan::Full,
+        Some(Err(())) => Plan::Unsatisfiable,
+        Some(Ok(span)) => Plan::Partial(span),
+    }
+}
+
+fn number(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(s.bytes().fold(0u64, |n, b| {
+        n.saturating_mul(10).saturating_add(u64::from(b - b'0'))
+    }))
+}
+fn range(value: &str, len: u64) -> Option<Result<ByteRange, ()>> {
+    let (unit, span) = value.split_once('=')?;
+    if !unit.eq_ignore_ascii_case("bytes") || span.contains(',') {
+        return None;
+    }
+    let (a, b) = span.trim_ascii().split_once('-')?;
+    let last = len.saturating_sub(1);
+    let (start, end) = if a.is_empty() {
+        (len.saturating_sub(number(b)?), last)
+    } else {
+        let n = number(a)?;
+        let m = if b.is_empty() {
+            last
+        } else {
+            let m = number(b)?;
+            if m < n {
+                return None;
+            }
+            m.min(last)
+        };
+        (n, m)
+    };
+    Some(if start >= len {
+        Err(())
+    } else {
+        Ok(ByteRange {
+            start,
+            count: end - start + 1,
+        })
+    })
+}
+
+fn tags(h: &RequestHead<'_>, field: &str, tag: Option<EntityTag<'_>>, strong: bool) -> bool {
+    h.header_all(field).any(|line| {
+        let s = line.trim_ascii();
+        if s == b"*" {
+            return true;
+        }
+        let mut quoted = false;
+        s.split(|&c| {
+            if c == b'"' {
+                quoted = !quoted;
+            }
+            c == b',' && !quoted
+        })
+        .any(|v| {
+            let candidate = EntityTag::parse(v.trim_ascii());
+            tag.zip(candidate)
+                .is_some_and(|(tag, candidate)| tag.matches(candidate, strong))
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use straumr_http_core::{ServerConn, ServerEvent};
+
+    #[test]
+    fn evaluates_conditions_before_ranges() {
+        let tag = EntityTag::parse(b"\"a,b\"");
+        let span = Plan::Partial(ByteRange { start: 1, count: 2 });
+        for (method, fields, expected) in [
+            (
+                "GET",
+                "If-Match: W/\"a,b\"\r\nIf-None-Match: *\r\n",
+                Plan::PreconditionFailed,
+            ),
+            (
+                "GET",
+                "If-None-Match: \"other\", W/\"a,b\"\r\n",
+                Plan::NotModified,
+            ),
+            ("PUT", "If-None-Match: *\r\n", Plan::PreconditionFailed),
+            ("GET", "If-Range: W/\"a,b\"\r\n", Plan::Full),
+            (
+                "GET",
+                "If-Range: \"a,b\"\r\nIf-Range: \"a,b\"\r\n",
+                Plan::Full,
+            ),
+            ("GET", "If-Range: \"a,b\"\r\n", span),
+            ("HEAD", "", Plan::Full),
+            ("GET", "", span),
+        ] {
+            let mut conn = ServerConn::new();
+            let wire =
+                format!("{method} / HTTP/1.1\r\nHost: a\r\nRange: bytes=1-2\r\n{fields}\r\n");
+            assert_eq!(conn.feed(wire.as_bytes()), wire.len());
+            let ServerEvent::Request(req) = conn.poll().unwrap() else {
+                panic!("expected a request");
+            };
+            assert_eq!(plan(&req, tag, None, Some(3)), expected, "{wire:?}");
+        }
+    }
+}

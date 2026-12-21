@@ -1,7 +1,11 @@
 //! Representation selection for GET and HEAD. Disk trees must be maintained
 //! by a trusted publisher. Replace files atomically and refresh precompressed
 //! siblings together. Disk access is blocking, use a sync route or offload.
-use super::{Reply, coding::score, headers::unique};
+use super::{
+    Reply,
+    coding::score,
+    conditional::{self, ByteRange, EntityTag, Plan},
+};
 use crate::{Method, MethodSet, RequestHead, Response};
 #[cfg(any(unix, windows))]
 use std::io::{self, Read, Seek};
@@ -9,93 +13,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 struct Meta<'a> {
     len: u64,
-    tag: String,
+    tag: &'a str,
     modified: Option<SystemTime>,
     encoding: &'a str,
     mime: &'a str,
 }
-fn number(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some(s.bytes().fold(0u64, |n, b| {
-        n.saturating_mul(10).saturating_add(u64::from(b - b'0'))
-    }))
-}
-fn range(value: &str, len: u64) -> Option<Result<(u64, u64), ()>> {
-    let (unit, span) = value.split_once('=')?;
-    if !unit.eq_ignore_ascii_case("bytes") || span.contains(',') {
-        return None;
-    }
-    let (a, b) = span.trim_ascii().split_once('-')?;
-    let last = len.saturating_sub(1);
-    let (start, end) = if a.is_empty() {
-        (len.saturating_sub(number(b)?), last)
-    } else {
-        let n = number(a)?;
-        let m = if b.is_empty() {
-            last
-        } else {
-            let m = number(b)?;
-            if m < n {
-                return None;
-            }
-            m.min(last)
-        };
-        (n, m)
-    };
-    Some(if start >= len {
-        Err(())
-    } else {
-        Ok((start, end - start + 1))
-    })
-}
-fn weak(s: &str) -> &str {
-    s.strip_prefix("W/").unwrap_or(s)
-}
-fn tags(h: &RequestHead<'_>, field: &str, tag: &str, strong: bool) -> bool {
-    h.header_all(field).any(|line| {
-        let Ok(s) = std::str::from_utf8(line) else {
-            return false;
-        };
-        if s == "*" {
-            return true;
-        }
-        let mut quoted = false;
-        s.split(|c| {
-            if c == '"' {
-                quoted = !quoted;
-            }
-            c == ',' && !quoted
-        })
-        .any(|v| {
-            let v = v.trim_ascii();
-            if strong {
-                !tag.starts_with("W/") && v == tag
-            } else {
-                weak(v) == weak(tag)
-            }
-        })
-    })
-}
 impl Meta<'_> {
-    fn plan(&self, h: &RequestHead<'_>) -> (Response, Option<(u64, u64)>) {
+    fn plan(&self, h: &RequestHead<'_>) -> (Response, Option<ByteRange>) {
         use straumr_http_core::HttpDate;
         let m = self
             .modified
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs());
         let modified = m.map(HttpDate::from_unix_seconds);
-        let date = |name: &str| {
-            unique(h, name)
-                .ok()
-                .flatten()
-                .and_then(HttpDate::parse_unix_seconds)
-        };
         let response = |code| {
             let mut r = Response::new(code)
                 .header("vary", "Accept-Encoding")
-                .header("etag", &self.tag);
+                .header("etag", self.tag);
             if let Some(d) = &modified {
                 r = r.header("last-modified", d.as_str());
             }
@@ -107,56 +41,34 @@ impl Meta<'_> {
             METHODS.write_allow(&mut allow);
             return (Response::new(405).header("allow", allow), None);
         }
-        let precondition_failed = if h.header("if-match").is_some() {
-            !tags(h, "if-match", &self.tag, true)
-        } else {
-            m.zip(date("if-unmodified-since"))
-                .is_some_and(|(a, b)| a > b)
-        };
-        if precondition_failed {
-            return (response(412), None);
-        }
-        let not_modified = if h.header("if-none-match").is_some() {
-            tags(h, "if-none-match", &self.tag, false)
-        } else {
-            m.zip(date("if-modified-since"))
-                .is_some_and(|(a, b)| a <= b)
-        };
-        if not_modified {
-            return (response(304), None);
-        }
-        let valid = match unique(h, "if-range") {
-            Ok(None) => true,
-            Ok(Some(v)) => {
-                // Disk mtimes can repeat within a second or be preserved
-                // across replacements. Never use one to splice two versions.
-                !self.tag.starts_with("W/") && v == self.tag
-            }
-            Err(_) => false,
-        };
-        let selected = if valid && h.method() == crate::Method::Get {
-            unique(h, "range")
-                .ok()
-                .flatten()
-                .and_then(|v| range(v, self.len))
-        } else {
-            None
-        };
-        let (mut r, start, count) = match selected {
-            None => (response(200), 0, self.len),
-            Some(Err(())) => {
+        let tag = EntityTag::parse(self.tag.as_bytes());
+        let (mut r, span) = match conditional::plan(h, tag, m, Some(self.len)) {
+            Plan::NotModified => return (response(304), None),
+            Plan::PreconditionFailed => return (response(412), None),
+            Plan::Unsatisfiable => {
                 return (
                     response(416).header("content-range", format!("bytes */{}", self.len)),
                     None,
                 );
             }
-            Some(Ok((s, n))) => (
+            Plan::Full => (
+                response(200),
+                ByteRange {
+                    start: 0,
+                    count: self.len,
+                },
+            ),
+            Plan::Partial(span) => (
                 response(206).header(
                     "content-range",
-                    format!("bytes {s}-{}/{}", s + n - 1, self.len),
+                    format!(
+                        "bytes {}-{}/{}",
+                        span.start,
+                        span.start + span.count - 1,
+                        self.len
+                    ),
                 ),
-                s,
-                n,
+                span,
             ),
         };
         if self.encoding != "identity" {
@@ -165,7 +77,7 @@ impl Meta<'_> {
         (
             r.header("accept-ranges", "bytes")
                 .header("content-type", self.mime),
-            Some((start, count)),
+            Some(span),
         )
     }
 }
@@ -189,7 +101,7 @@ pub fn embedded(h: &RequestHead<'_>, mime: &str, variants: &[Asset]) -> Reply {
     };
     let meta = Meta {
         len: asset.data.len() as u64,
-        tag: asset.etag.into(),
+        tag: asset.etag,
         modified: None,
         encoding: asset.encoding,
         mime,
@@ -197,7 +109,7 @@ pub fn embedded(h: &RequestHead<'_>, mime: &str, variants: &[Asset]) -> Reply {
     let (r, span) = meta.plan(h);
     match span {
         None => r.into(),
-        Some((s, n)) => {
+        Some(ByteRange { start: s, count: n }) => {
             let start = usize::try_from(s).expect("range starts within the asset");
             let end = usize::try_from(s + n).expect("range ends within the asset");
             r.body(&asset.data[start..end]).into()
@@ -406,7 +318,7 @@ mod disk {
             };
             let (r, span) = Meta {
                 len: meta.len(),
-                tag,
+                tag: &tag,
                 modified,
                 encoding: coding,
                 mime,
@@ -414,7 +326,7 @@ mod disk {
             .plan(h);
             Ok(match span {
                 None => r.into(),
-                Some((s, n)) => {
+                Some(ByteRange { start: s, count: n }) => {
                     file.seek(io::SeekFrom::Start(s))?;
                     Reply::reader(r, Some(n), file.take(n))
                 }
