@@ -10,14 +10,14 @@ use crate::{
     keepalive::{Clock, Keepalive, Millis, Tick, UNSET, due},
     keys::MaskGen,
     limits::Limits,
-    message::{Message, MessageKind, Stats},
+    message::{Message, MessageKind, Received, Stats},
     prepared::PreparedMessage,
 };
 
 /// Smallest input allocation.
 const INPUT_MIN: usize = 4096;
 /// Data messages at least this long are moved out of the reader by
-/// `poll_owned`; shorter ones are copied, and their buffer reused.
+/// `poll_message`; shorter ones are copied, and their buffer reused.
 const MOVE_MIN: usize = 4096;
 /// Output already written beyond this is compacted away eagerly.
 const OUT_COMPACT: usize = 64 * 1024;
@@ -132,38 +132,26 @@ impl Event<'_> {
             Event::Binary(data) => Message::Binary(data.to_vec()),
             Event::Ping(data) => Message::Ping(data.to_vec()),
             Event::Pong(data) => Message::Pong(data.to_vec()),
-            Event::Close(frame) => Message::Close(frame.map(|f| (f.code, f.reason.into()))),
+            Event::Close(frame) => owned_close(*frame),
             Event::NeedInput | Event::Closed => return None,
         })
     }
 }
 
-/// What [`Connection::poll_owned`] returns.
+fn owned_close(frame: Option<CloseFrame<'_>>) -> Message {
+    Message::Close(frame.map(|f| (f.code, f.reason.into())))
+}
+
 #[derive(Debug)]
-pub(crate) enum Polled {
-    Message(Message),
-    /// A data message, moved into the caller's buffer.
-    Data(MessageKind),
+pub(crate) enum Polled<T> {
+    Message(T),
+    Close(Message),
+    Discarded,
     NeedInput,
     Closed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
-    Text,
-    Binary,
-}
-
-impl From<Kind> for MessageKind {
-    fn from(kind: Kind) -> Self {
-        match kind {
-            Kind::Text => Self::Text,
-            Kind::Binary => Self::Binary,
-        }
-    }
-}
-
-impl Kind {
+impl MessageKind {
     const fn opcode(self) -> Opcode {
         match self {
             Self::Text => Opcode::Text,
@@ -175,7 +163,7 @@ impl Kind {
 /// A data frame whose payload is being read.
 #[derive(Clone, Copy, Debug)]
 struct Streaming {
-    kind: Kind,
+    kind: MessageKind,
     fin: bool,
     remaining: u64,
     mask: Option<[u8; 4]>,
@@ -199,7 +187,7 @@ struct Reader {
     filled: usize,
     eof: bool,
     frame: Option<Streaming>,
-    message: Option<Kind>,
+    message: Option<MessageKind>,
     msg: Vec<u8>,
     /// A text message being reassembled: every byte in it was validated
     /// once, as it arrived, so delivering it needs no second pass.
@@ -449,7 +437,7 @@ struct Writer {
     /// Where the last frame the caller queued ends in `out`: what follows is
     /// automatic (Pongs, keepalive Pings).
     data_end: usize,
-    sending: Option<Kind>,
+    sending: Option<MessageKind>,
     sent_close: bool,
     failed: bool,
     /// The pending-output budget, copied from the limits.
@@ -508,7 +496,12 @@ impl Writer {
         }
     }
 
-    fn send_message(&mut self, limits: &Limits, kind: Kind, data: &[u8]) -> Result<(), WsError> {
+    fn send_message(
+        &mut self,
+        limits: &Limits,
+        kind: MessageKind,
+        data: &[u8],
+    ) -> Result<(), WsError> {
         self.check_can_send()?;
         if self.sending.is_some() {
             return Err(WsError::InvalidState("a fragmented message is being sent"));
@@ -563,7 +556,7 @@ impl Writer {
     fn send_fragment(
         &mut self,
         limits: &Limits,
-        kind: Kind,
+        kind: MessageKind,
         data: &[u8],
         fin: bool,
     ) -> Result<(), WsError> {
@@ -1463,7 +1456,7 @@ fn poll_inner<'r>(
                         apply_mask(chunk, key, f.phase);
                     }
                     match f.kind {
-                        Kind::Binary => {
+                        MessageKind::Binary => {
                             let claim = Claim {
                                 ahead: usize::try_from(f.remaining).unwrap_or(usize::MAX),
                                 last: f.fin,
@@ -1476,7 +1469,7 @@ fn poll_inner<'r>(
                             // budget: max_message: `grow` made the room first
                             reader.msg.extend_from_slice(chunk);
                         }
-                        Kind::Text => {
+                        MessageKind::Text => {
                             let need = chunk.len() + usize::from(reader.carry_len);
                             let claim = Claim {
                                 ahead: usize::try_from(f.remaining).unwrap_or(usize::MAX),
@@ -1514,10 +1507,10 @@ fn poll_inner<'r>(
                 reader.message = None;
                 reader.delivered = true;
                 reader.messages_in = reader.messages_in.saturating_add(1);
-                reader.lent = Some(Lent::Reassembled(f.kind.into()));
+                reader.lent = Some(Lent::Reassembled(f.kind));
                 return Ok(match f.kind {
-                    Kind::Text => Event::Text(&reader.text),
-                    Kind::Binary => Event::Binary(&reader.msg),
+                    MessageKind::Text => Event::Text(&reader.text),
+                    MessageKind::Binary => Event::Binary(&reader.msg),
                 });
             }
 
@@ -1600,8 +1593,8 @@ fn poll_inner<'r>(
                     return Err(writer.fail(WsError::UnexpectedContinuation));
                 }
                 (_, Some(_)) => return Err(writer.fail(WsError::ExpectedContinuation)),
-                (Opcode::Text, None) => Kind::Text,
-                (_, None) => Kind::Binary,
+                (Opcode::Text, None) => MessageKind::Text,
+                (_, None) => MessageKind::Binary,
             };
             let total = (reader.message_len() as u64).saturating_add(header.payload_len);
             if total > limits.max_message() {
@@ -1627,19 +1620,19 @@ fn poll_inner<'r>(
                 // Validated once; counted and lent (for `detach_message`)
                 // only once it is valid.
                 let event = match kind {
-                    Kind::Text => match core::str::from_utf8(payload) {
+                    MessageKind::Text => match core::str::from_utf8(payload) {
                         Ok(text) => Event::Text(text),
                         Err(_) => return Err(writer.fail(WsError::InvalidUtf8)),
                     },
-                    Kind::Binary => Event::Binary(payload),
+                    MessageKind::Binary => Event::Binary(payload),
                 };
                 reader.messages_in = reader.messages_in.saturating_add(1);
-                reader.lent = Some(Lent::Input(kind.into(), start, end));
+                reader.lent = Some(Lent::Input(kind, start, end));
                 return Ok(event);
             }
 
             reader.pos += header_len;
-            if reader.message.is_none() && kind == Kind::Text {
+            if reader.message.is_none() && kind == MessageKind::Text {
                 // Reuse the binary buffer's allocation; it is empty here, so
                 // the conversion checks nothing.
                 let bytes = core::mem::take(&mut reader.msg);
@@ -1684,7 +1677,7 @@ impl Connection {
     /// ```
     pub fn send_text(&mut self, text: &str) -> Result<(), WsError> {
         self.writer
-            .send_message(&self.limits, Kind::Text, text.as_bytes())
+            .send_message(&self.limits, MessageKind::Text, text.as_bytes())
     }
 
     /// Sends a binary message (split like [`send_text`](Self::send_text)).
@@ -1701,7 +1694,8 @@ impl Connection {
     /// assert_eq!(conn.output(), [0x82, 0x03, 1, 2, 3]);
     /// ```
     pub fn send_binary(&mut self, data: &[u8]) -> Result<(), WsError> {
-        self.writer.send_message(&self.limits, Kind::Binary, data)
+        self.writer
+            .send_message(&self.limits, MessageKind::Binary, data)
     }
 
     /// Sends one fragment of a text message; `fin` ends the message. Each
@@ -1724,7 +1718,7 @@ impl Connection {
     /// ```
     pub fn send_text_fragment(&mut self, text: &str, fin: bool) -> Result<(), WsError> {
         self.writer
-            .send_fragment(&self.limits, Kind::Text, text.as_bytes(), fin)
+            .send_fragment(&self.limits, MessageKind::Text, text.as_bytes(), fin)
     }
 
     /// Sends one fragment of a binary message; `fin` ends the message.
@@ -1744,7 +1738,7 @@ impl Connection {
     /// ```
     pub fn send_binary_fragment(&mut self, data: &[u8], fin: bool) -> Result<(), WsError> {
         self.writer
-            .send_fragment(&self.limits, Kind::Binary, data, fin)
+            .send_fragment(&self.limits, MessageKind::Binary, data, fin)
     }
 
     /// Sends a Ping (payload at most 125 bytes).
@@ -2267,22 +2261,12 @@ impl Connection {
         }
     }
 
-    /// As [`poll`](Self::poll), with the message owned: a reassembled one is
-    /// moved out, not copied. With `into`, a data message goes into it by
-    /// [`detach_message`](Self::detach_message) instead, and the connection
-    /// keeps `into`'s old allocation for the next one.
-    pub(crate) fn poll_owned(&mut self, into: Option<&mut Vec<u8>>) -> Result<Polled, WsError> {
+    /// Polls for a message, moving large allocations out of the reader.
+    pub(crate) fn poll_message(&mut self) -> Result<Polled<Message>, WsError> {
         let event = self.poll()?;
-        if matches!(event, Event::Text(_) | Event::Binary(_))
-            && let Some(into) = into
-        {
-            return Ok(match self.detach_message(into) {
-                Some(kind) => Polled::Data(kind),
-                None => Polled::NeedInput,
-            });
-        }
         match event {
             Event::NeedInput => return Ok(Polled::NeedInput),
+            Event::Close(frame) => return Ok(Polled::Close(owned_close(frame))),
             Event::Closed => return Ok(Polled::Closed),
             // Large data is taken from the reader below.
             Event::Text(t) if t.len() >= MOVE_MIN => {}
@@ -2326,6 +2310,30 @@ impl Connection {
             None => return Ok(Polled::NeedInput),
         };
         Ok(Polled::Message(message))
+    }
+
+    pub(crate) fn poll_into(&mut self, into: &mut Vec<u8>) -> Result<Polled<Received>, WsError> {
+        // budget: max_message: a copy of a control payload (125 bytes).
+        Ok(match self.poll()? {
+            Event::Text(_) | Event::Binary(_) => match self.detach_message(into) {
+                Some(kind) => Polled::Message(Received::Data(kind)),
+                None => Polled::NeedInput,
+            },
+            Event::Close(frame) => Polled::Close(owned_close(frame)),
+            Event::NeedInput => Polled::NeedInput,
+            Event::Closed => Polled::Closed,
+            Event::Ping(data) => Polled::Message(Received::Control(Message::Ping(data.to_vec()))),
+            Event::Pong(data) => Polled::Message(Received::Control(Message::Pong(data.to_vec()))),
+        })
+    }
+
+    pub(crate) fn poll_close_search<T>(&mut self) -> Result<Polled<T>, WsError> {
+        Ok(match self.poll()? {
+            Event::Close(frame) => Polled::Close(owned_close(frame)),
+            Event::NeedInput => Polled::NeedInput,
+            Event::Closed => Polled::Closed,
+            _ => Polled::Discarded,
+        })
     }
 
     /// Moves the message the last [`poll`](Self::poll) returned
@@ -2455,7 +2463,7 @@ impl Sender<'_> {
     /// See [`Connection::poll_split`].
     pub fn send_text(&mut self, text: &str) -> Result<(), WsError> {
         self.writer
-            .send_message(self.limits, Kind::Text, text.as_bytes())
+            .send_message(self.limits, MessageKind::Text, text.as_bytes())
     }
 
     /// As [`Connection::send_binary`].
@@ -2479,7 +2487,8 @@ impl Sender<'_> {
     /// # Ok::<(), straumr_ws::WsError>(())
     /// ```
     pub fn send_binary(&mut self, data: &[u8]) -> Result<(), WsError> {
-        self.writer.send_message(self.limits, Kind::Binary, data)
+        self.writer
+            .send_message(self.limits, MessageKind::Binary, data)
     }
 
     /// As [`Connection::send_ping`].

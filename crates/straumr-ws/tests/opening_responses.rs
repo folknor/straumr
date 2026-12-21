@@ -135,3 +135,53 @@ fn test_opening_response_budget_is_cumulative() {
         Err(HandshakeError::HeadTooLarge)
     );
 }
+
+#[test]
+fn test_tcp_opening_restores_timeouts_after_refusal() {
+    use std::{
+        net::{TcpListener, TcpStream},
+        time::{Duration, Instant},
+    };
+
+    for accepting in [true, false] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        stream.set_read_timeout(None).unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let observer = stream.try_clone().unwrap();
+        let original = (
+            stream.read_timeout().unwrap(),
+            stream.write_timeout().unwrap(),
+        );
+        if accepting {
+            peer.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+        } else {
+            peer.write_all(REFUSAL).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        if accepting {
+            let error =
+                blocking::accept_tcp_until(stream, &straumr_ws::AcceptPolicy::new(), deadline)
+                    .err()
+                    .unwrap();
+            assert!(matches!(error, Error::Handshake(_)));
+        } else {
+            let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+            let error = blocking::connect_tcp_until(stream, "localhost", "/", &handshake, deadline)
+                .err()
+                .unwrap();
+            assert_refused(error);
+        }
+        assert_eq!(
+            (
+                observer.read_timeout().unwrap(),
+                observer.write_timeout().unwrap()
+            ),
+            original
+        );
+    }
+}

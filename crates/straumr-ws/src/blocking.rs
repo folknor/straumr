@@ -77,7 +77,7 @@ use crate::{
     error::{Error, WsError, again, is_timeout},
     handshake::{ClientHandshake, HeadReader, ServerHandshake},
     keepalive::{Millis, Tick},
-    message::{Message, MessageKind, Received},
+    message::{Message, Received},
     policy::{AcceptPolicy, Acceptor},
 };
 
@@ -158,7 +158,9 @@ pub fn accept_with<S: Read + Write>(
 }
 
 /// Accepts a TCP upgrade with one absolute deadline for reads and writes.
-/// On success, the socket's original timeouts are restored.
+/// The socket's original timeouts are restored after the handshake, even if
+/// it fails. If the handshake fails, its error takes precedence over a
+/// timeout restoration error.
 ///
 /// # Errors
 ///
@@ -173,19 +175,27 @@ pub fn accept_tcp_until(
     policy: &AcceptPolicy,
     deadline: Instant,
 ) -> Result<(WebSocket<std::net::TcpStream>, ServerHandshake), Error> {
-    let read_timeout = stream.read_timeout()?;
-    let write_timeout = stream.write_timeout()?;
-    let accepted = accept_handshake(
-        &mut TcpOpening {
-            stream: &mut stream,
-            deadline,
-        },
-        policy,
-    )?;
-    stream.set_read_timeout(read_timeout)?;
-    stream.set_write_timeout(write_timeout)?;
+    let accepted = tcp_opening(&mut stream, deadline, |opening| {
+        accept_handshake(opening, policy)
+    })?;
     let ws = WebSocket::from_upgraded(stream, &[], accepted.connection);
     Ok((ws, accepted.handshake))
+}
+
+fn tcp_opening<T>(
+    stream: &mut std::net::TcpStream,
+    deadline: Instant,
+    handshake: impl FnOnce(&mut TcpOpening<'_>) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let read_timeout = stream.read_timeout()?;
+    let write_timeout = stream.write_timeout()?;
+    let result = handshake(&mut TcpOpening { stream, deadline });
+    let restore_read = stream.set_read_timeout(read_timeout);
+    let restore_write = stream.set_write_timeout(write_timeout);
+    let value = result?;
+    restore_read?;
+    restore_write?;
+    Ok(value)
 }
 
 struct TcpOpening<'a> {
@@ -340,7 +350,9 @@ pub fn connect_with<S: Read + Write>(
 }
 
 /// Opens a client upgrade over TCP with one absolute deadline.
-/// The socket's previous timeouts are restored on success.
+/// The socket's original timeouts are restored after the handshake, even if
+/// it fails. If the handshake fails, its error takes precedence over a
+/// timeout restoration error.
 ///
 /// # Errors
 ///
@@ -356,24 +368,14 @@ pub fn connect_tcp_until(
     handshake: &ClientHandshake,
     deadline: Instant,
 ) -> Result<(WebSocket<std::net::TcpStream>, Option<String>), Error> {
-    let read_timeout = stream.read_timeout()?;
-    let write_timeout = stream.write_timeout()?;
     let ClientOpening {
         connection,
         bytes,
         head_len,
         protocol,
-    } = connect_handshake(
-        &mut TcpOpening {
-            stream: &mut stream,
-            deadline,
-        },
-        host,
-        path,
-        handshake,
-    )?;
-    stream.set_read_timeout(read_timeout)?;
-    stream.set_write_timeout(write_timeout)?;
+    } = tcp_opening(&mut stream, deadline, |opening| {
+        connect_handshake(opening, host, path, handshake)
+    })?;
     let ws = WebSocket::from_upgraded(
         stream,
         bytes.get(head_len..).unwrap_or_default(),
@@ -565,12 +567,7 @@ impl<S: Read + Write> WebSocket<S> {
     ///
     /// See [`from_upgraded`](Self::from_upgraded).
     pub fn read(&mut self) -> Result<Message, Error> {
-        Ok(match self.receive(None)? {
-            Received::Control(message) => message,
-            // Only a buffer given to `receive` takes data apart.
-            Received::Data(MessageKind::Text) => Message::Text(String::new()),
-            Received::Data(MessageKind::Binary) => Message::Binary(Vec::new()),
-        })
+        self.receive(Connection::poll_message, core::convert::identity)
     }
 
     /// As [`read`](Self::read), with a data message moved into `into`
@@ -597,29 +594,37 @@ impl<S: Read + Write> WebSocket<S> {
     /// # Ok::<(), straumr_ws::Error>(())
     /// ```
     pub fn read_into(&mut self, into: &mut Vec<u8>) -> Result<Received, Error> {
-        self.receive(Some(into))
+        self.receive(|conn| conn.poll_into(into), Received::Control)
     }
 
-    fn receive(&mut self, mut into: Option<&mut Vec<u8>>) -> Result<Received, Error> {
+    fn receive<T>(
+        &mut self,
+        mut poll_message: impl FnMut(&mut Connection) -> Result<Polled<T>, WsError>,
+        wrap_close: impl FnOnce(Message) -> T,
+    ) -> Result<T, Error> {
         if let Some(e) = self.overdue.take() {
             drop(self.flush());
             return Err(self.failure(e));
         }
         loop {
             if self.held.is_some() {
-                return self.deliver_close().map(Received::Control);
+                return self.deliver_close().map(wrap_close);
             }
             self.watch();
             let late = self.expired();
             // The close search discards data, so it must leave the caller's buffer alone.
-            let destination = if late { None } else { into.as_deref_mut() };
-            match self.connection.poll_owned(destination) {
-                Ok(Polled::Message(message)) if message.is_close() => {
+            let polled = if late {
+                self.connection.poll_close_search()
+            } else {
+                poll_message(&mut self.connection)
+            };
+            match polled {
+                Ok(Polled::Close(message)) => {
                     self.held = Some(message);
                     continue;
                 }
-                Ok(Polled::Message(_) | Polled::Data(_)) if late => continue,
-                Ok(polled @ (Polled::Message(_) | Polled::Data(_))) => {
+                Ok(Polled::Discarded) => continue,
+                Ok(Polled::Message(message)) => {
                     // An unfinished message may be overdue behind this one.
                     // The connection fails now; the caller hears of it next.
                     self.overdue = self.connection.check_progress(self.now()).err();
@@ -628,11 +633,7 @@ impl<S: Read + Write> WebSocket<S> {
                     if self.connection.buffered_output() > 0 {
                         drop(self.flush());
                     }
-                    return Ok(match polled {
-                        Polled::Data(kind) => Received::Data(kind),
-                        Polled::Message(message) => Received::Control(message),
-                        Polled::NeedInput | Polled::Closed => continue,
-                    });
+                    return Ok(message);
                 }
                 Ok(Polled::Closed) => {
                     if self.dead {

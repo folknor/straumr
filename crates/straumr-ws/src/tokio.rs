@@ -110,7 +110,7 @@ use crate::{
     error::{Error, WsError, again},
     handshake::{ClientHandshake, HeadReader, ServerHandshake},
     keepalive::{Millis, Tick},
-    message::{Message, MessageKind, Received},
+    message::{Message, Received},
     policy::{AcceptPolicy, Acceptor},
     prepared::PreparedMessage,
 };
@@ -606,25 +606,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
     }
 
     fn poll_recv(&mut self, turn: &mut Turn<'_, '_>) -> Poll<Option<Result<Message, Error>>> {
-        self.poll_recv_into(turn, None).map(|r| {
-            r.map(|r| {
-                r.map(|r| match r {
-                    Received::Control(message) => message,
-                    // Only a buffer given to `poll_recv_into` takes data apart.
-                    Received::Data(MessageKind::Text) => Message::Text(String::new()),
-                    Received::Data(MessageKind::Binary) => Message::Binary(Vec::new()),
-                })
-            })
-        })
+        self.poll_receive(turn, Connection::poll_message, core::convert::identity)
     }
 
-    /// As `poll_recv`, with a data message moved into `into`. Data messages
-    /// otherwise come as `Received::Control` too.
     fn poll_recv_into(
         &mut self,
         turn: &mut Turn<'_, '_>,
-        mut into: Option<&mut Vec<u8>>,
+        into: &mut Vec<u8>,
     ) -> Poll<Option<Result<Received, Error>>> {
+        self.poll_receive(turn, |conn| conn.poll_into(into), Received::Control)
+    }
+
+    fn poll_receive<T>(
+        &mut self,
+        turn: &mut Turn<'_, '_>,
+        mut poll_message: impl FnMut(&mut Connection) -> Result<Polled<T>, WsError>,
+        wrap_close: impl FnOnce(Message) -> T,
+    ) -> Poll<Option<Result<T, Error>>> {
         // Something was read in this poll. Before that, time that passed may
         // be the caller's: its input is still in the stream.
         let mut read = false;
@@ -635,21 +633,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
             match &mut self.phase {
                 Phase::Open | Phase::Closing => {}
                 Phase::Ending(_) => {
-                    return self.poll_end(turn).map(|r| Some(r.map(Received::Control)));
+                    return self.poll_end(turn).map(|r| Some(r.map(wrap_close)));
                 }
                 Phase::Ended(failure) => return Poll::Ready(failure.take().map(Err)),
             }
             let late = self.expired();
             // The close search discards data, so it must leave the caller's buffer alone.
-            let destination = if late { None } else { into.as_deref_mut() };
-            match self.conn.poll_owned(destination) {
-                Ok(Polled::Message(message)) if message.is_close() => {
+            let polled = if late {
+                self.conn.poll_close_search()
+            } else {
+                poll_message(&mut self.conn)
+            };
+            match polled {
+                Ok(Polled::Close(message)) => {
                     self.end(Ok(message), turn);
                     continue;
                 }
                 // Only the peer's Close is still looked for.
-                Ok(Polled::Message(_) | Polled::Data(_)) if late => continue,
-                Ok(polled @ (Polled::Message(_) | Polled::Data(_))) => {
+                Ok(Polled::Discarded) => continue,
+                Ok(Polled::Message(message)) => {
                     // An unfinished message may be overdue behind this one.
                     // The connection fails now; the caller hears of it next.
                     if let Err(e) = self.conn.check_progress(self.now()) {
@@ -658,11 +660,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                     // The Pong leaves now if it can. A failure or a wait is
                     // found again by the next poll.
                     drop(self.poll_drain(turn));
-                    return Poll::Ready(Some(Ok(match polled {
-                        Polled::Data(kind) => Received::Data(kind),
-                        Polled::Message(message) => Received::Control(message),
-                        Polled::NeedInput | Polled::Closed => continue,
-                    })));
+                    return Poll::Ready(Some(Ok(message)));
                 }
                 // Frames that complete no message must not keep the clock
                 // from being looked at. Past the deadline the search has its
@@ -687,7 +685,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
             if late && self.ending.exhausted() {
                 return self
                     .give_up(WsError::CloseTimeout.into(), turn)
-                    .map(|r| r.map(|r| r.map(Received::Control)));
+                    .map(|r| r.map(|r| r.map(wrap_close)));
             }
 
             // A write and a read take turns, so that neither a slow reader
@@ -728,7 +726,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                     self.read_done = true;
                     return self
                         .give_up(Error::Io(e), turn)
-                        .map(|r| r.map(|r| r.map(Received::Control)));
+                        .map(|r| r.map(|r| r.map(wrap_close)));
                 }
                 // This side is woken to go on.
                 Filled::Skipped => return Poll::Pending,
@@ -744,7 +742,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Core<S> {
                     if self.write_failed.is_some() || self.expired() {
                         return self
                             .give_up(WsError::CloseTimeout.into(), turn)
-                            .map(|r| r.map(|r| r.map(Received::Control)));
+                            .map(|r| r.map(|r| r.map(wrap_close)));
                     }
                     match self.conn.on_time(self.now()) {
                         Ok(Tick::PingQueued) => continue,
@@ -1439,9 +1437,7 @@ macro_rules! receiving {
                 into: &mut Vec<u8>,
             ) -> Option<Result<Received, Error>> {
                 poll_fn(|cx| {
-                    self.drive(Side::Recv, cx, |core, turn| {
-                        core.poll_recv_into(turn, Some(&mut *into))
-                    })
+                    self.drive(Side::Recv, cx, |core, turn| core.poll_recv_into(turn, into))
                 })
                 .await
             }
