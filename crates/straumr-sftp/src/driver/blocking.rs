@@ -213,6 +213,10 @@ struct Pipes {
     interrupt: Option<Interrupt>,
     /// What `State::written` was when `step` last returned.
     written: u64,
+    /// The only writer of the pipe the stderr worker polls besides stderr;
+    /// dropping it in `stop` wakes the worker to end.
+    #[cfg(unix)]
+    stderr_wake: Option<io::PipeWriter>,
 }
 
 impl Pipes {
@@ -230,6 +234,8 @@ impl Pipes {
             process,
             interrupt,
             written: 0,
+            #[cfg(unix)]
+            stderr_wake: None,
         };
         let reader = Arc::clone(&shared);
         spawn("sftp-read", move || reader.read_loop(read))?;
@@ -298,6 +304,9 @@ impl Pipes {
     fn stop(&mut self) -> Option<PipeFailure> {
         let mut failure = None;
         self.shared.lock().stop = true;
+        // Before anything that may wait: the stderr worker ends at once.
+        #[cfg(unix)]
+        drop(self.stderr_wake.take());
         self.shared.changed.notify_all();
         if let Some(interrupt) = self.interrupt.take() {
             // This is the caller's code and may block.
@@ -391,6 +400,70 @@ impl Transport for Pipes {
 
     fn abort(&mut self) {
         let _failure = self.stop();
+    }
+}
+
+/// Collects the child's stderr into `tail` until it ends or the session
+/// stops. It waits in poll(2) on stderr and on `wake`, whose only writer
+/// `Pipes::stop` drops, so a quiet session costs no wake-ups however long a
+/// `ProxyCommand` descendant keeps stderr open, and stopping is immediate.
+/// stderr is non-blocking, so a readiness that has nothing behind it cannot
+/// block the read.
+#[cfg(unix)]
+fn watch_stderr(
+    mut stderr: std::process::ChildStderr,
+    wake: &io::PipeReader,
+    tail: &Mutex<ProcessFailure>,
+) {
+    use rustix::event::{PollFd, PollFlags, poll};
+    let record = |buf: &[u8], read: io::Result<usize>| {
+        tail.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record_read(buf, read)
+    };
+    let mut buf = [0; crate::limits::STDERR_BUFFER];
+    loop {
+        let mut fds = [
+            PollFd::new(&stderr, PollFlags::IN),
+            PollFd::new(wake, PollFlags::IN),
+        ];
+        match poll(&mut fds, None) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => {
+                record(&buf, Err(error.into()));
+                return;
+            }
+        }
+        let (out, stop) = (fds[0].revents(), fds[1].revents());
+        // Stopping wins over anything still to read.
+        if !stop.is_empty() {
+            return;
+        }
+        if out.contains(PollFlags::NVAL) {
+            record(&buf, Err(io::Error::other("the stderr descriptor is not open")));
+            return;
+        }
+        if out.is_empty() {
+            continue;
+        }
+        // Readable, hung up (an empty pipe whose writers closed may report
+        // only that) or failed: a read says which.
+        match retry(|| stderr.read(&mut buf)) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                // A hang-up or error with nothing to read would wake poll
+                // again at once: end instead of spinning.
+                if out.intersects(PollFlags::HUP | PollFlags::ERR) {
+                    record(&buf, Err(io::Error::other("stderr failed with nothing to read")));
+                    return;
+                }
+            }
+            read => {
+                if record(&buf, read) {
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -516,21 +589,30 @@ impl Sftp {
             host_key_log: startup.and_then(|startup| startup.log.clone()),
             stderr: Arc::clone(&tail),
         };
-        let pipes = Pipes::new(stdout, stdin, Some(process), None)?;
+        // From here `pipes` owns the child: an error below stops it.
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut pipes = Pipes::new(stdout, stdin, Some(process), None)?;
         #[cfg(unix)]
         {
             use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
             let flags = fcntl_getfl(&stderr).map_err(|error| spawn_error(error.into()))?;
             fcntl_setfl(&stderr, flags | OFlags::NONBLOCK)
                 .map_err(|error| spawn_error(error.into()))?;
+            // Made after the spawn and close-on-exec, so no child holds it.
+            let (wake, writer) = io::pipe().map_err(&spawn_error)?;
+            pipes.stderr_wake = Some(writer);
+            spawn("sftp-stderr", move || watch_stderr(stderr, &wake, &tail))?;
         }
-        #[cfg(not(windows))]
-        let mut stderr = stderr;
         #[cfg(windows)]
         let mut stderr = crate::windows_pipe::ProcessStderr(File::from(
             std::os::windows::io::OwnedHandle::from(stderr),
         ));
+        // An anonymous pipe has no overlapped reads to wait on beside a stop
+        // event, and a blocking read cannot be cancelled without a race, so
+        // this reader peeks and waits a while between tries.
+        #[cfg(windows)]
         let shared = Arc::clone(&pipes.shared);
+        #[cfg(windows)]
         spawn("sftp-stderr", move || {
             let mut buf = [0; crate::limits::STDERR_BUFFER];
             let mut backoff = crate::process::Backoff::default();

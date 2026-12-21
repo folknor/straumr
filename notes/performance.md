@@ -29,7 +29,6 @@ says how they measure), with calibration figures from this host noted:
 | PERF-001 | `tls-bulk`, `tls-handshake`, `digest`, `mlkem` | under the sandybridge build and mask, ChaCha20-Poly1305 257 MB/s against AES-GCM 3.3 GB/s; SHA-256 270 MB/s; the kernel report says `kernel_chacha20=scalar` under the sandybridge mask |
 | PERF-002 | `ct-eq` | 13 ns per 48-byte compare |
 | PERF-006 | `http-send` | 15 us per h1 request, 17 us per h2 |
-| PERF-007 | `http-idle` | one timer armed per idle connection per second, none fired |
 | PERF-008 | `sftp-decode` | straddled 32 KiB replies: `planned_surviving_bytes_moved` / `bytes` = 0.45 |
 | PERF-009 | `sftp-idle` | 20.2 stderr-worker wakes per idle session per second |
 
@@ -80,14 +79,6 @@ Reported by the http-client hunter, as minor.
 per request, and the `HeaderMap` to `h1::Request` conversion rebuilds the
 request through a builder chain, one call per field (not rechecked since the
 hunt). The hunter does not think these are hot enough to matter.
-
-## PERF-007 - A periodic wake per HTTP client connection that no deadline needs
-
-Reported by the http-client hunter, as a smell.
-
-`tick` defaults the next wake to `total_timeout.max(1s)` (`session.rs`),
-which schedules a periodic wake for every connection even when no deadline is
-pending.
 
 ## PERF-008 - The SFTP decoder memmoves its unconsumed bytes on every feed
 
