@@ -1,0 +1,212 @@
+//! SOCKS 4/4a and SOCKS 5 handshakes.
+use crate::{
+    Credentials, Error, Proxy, Result, Scheme, Target, auth::LoginVerdict, handshake::Phase,
+    host::bare,
+};
+use std::net::IpAddr;
+use url::Host;
+
+pub(super) struct Socks4(Vec<u8>);
+impl Socks4 {
+    pub fn new(proxy: &Proxy, target: &Target) -> Result<(Self, Phase)> {
+        let mut out = vec![4, 1];
+        out.extend_from_slice(&target.port.to_be_bytes());
+        let name = match (target.ip(), &target.host) {
+            (Some(IpAddr::V4(v4)), _) => {
+                out.extend_from_slice(&v4.octets());
+                None
+            }
+            (None, Host::Domain(name)) if proxy.scheme == Scheme::Socks4a => {
+                // 0.0.0.x with x set announces a name after the user.
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                Some(name)
+            }
+            (None, _) => return Err(Error::Invalid(crate::InvalidInput::UnresolvedSocks4Target)),
+            _ => {
+                return Err(Error::Unsupported(
+                    crate::UnsupportedFeature::Ipv6ThroughSocks4,
+                ));
+            }
+        };
+        // Proxy::with_credentials refused a NUL in the user and a password.
+        if let Some(c) = &proxy.credentials {
+            out.extend_from_slice(&c.user);
+        }
+        out.push(0);
+        if let Some(name) = name {
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+        }
+
+        Ok((Self(Vec::with_capacity(8)), Phase::send(out)))
+    }
+    pub fn needed(&self) -> usize {
+        8 - self.0.len()
+    }
+    pub fn receive(&mut self, bytes: &[u8]) -> Result<Phase> {
+        self.0.extend_from_slice(bytes);
+        if self.0[0] != 0 {
+            return Err(Error::Protocol(crate::ProxyViolation::Socks(
+                crate::SocksViolation::NotAReply,
+            )));
+        }
+        if let Some(&code) = self.0.get(1)
+            && code != 90
+        {
+            return Err(Error::Socks(code));
+        }
+        Ok(if self.needed() == 0 {
+            Phase::Open
+        } else {
+            Phase::Read
+        })
+    }
+}
+
+pub(super) struct Socks5 {
+    state: State,
+    request: Vec<u8>,
+    buf: Vec<u8>,
+    pub verdict: LoginVerdict,
+}
+enum State {
+    Method(Option<Credentials>),
+    Login,
+    Reply,
+}
+
+impl Socks5 {
+    pub fn new(proxy: &Proxy, target: &Target) -> Result<(Self, Phase)> {
+        if proxy.scheme == Scheme::Socks5 && target.ip().is_none() {
+            return Err(Error::Invalid(crate::InvalidInput::UnresolvedSocks5Target));
+        }
+        let methods = if proxy.has_credentials() {
+            vec![5, 2, 0, 2]
+        } else {
+            vec![5, 1, 0]
+        };
+        let this = Self {
+            state: State::Method(proxy.credentials.clone()),
+            request: Self::request(target),
+            buf: Vec::new(),
+            verdict: LoginVerdict::Unknown,
+        };
+        Ok((this, Phase::send(methods)))
+    }
+
+    pub fn login(&self) -> bool {
+        matches!(self.state, State::Login)
+    }
+
+    fn request(target: &Target) -> Vec<u8> {
+        let mut out = vec![5, 1, 0];
+        match (target.ip(), &target.host) {
+            (Some(IpAddr::V4(v4)), _) => {
+                out.push(1);
+                out.extend_from_slice(&v4.octets());
+            }
+            (Some(IpAddr::V6(v6)), _) => {
+                out.push(4);
+                out.extend_from_slice(&v6.octets());
+            }
+            (None, host) => {
+                // A Target holds at most 255 bytes of name.
+                let name = bare(host);
+                out.extend_from_slice(&[
+                    3,
+                    u8::try_from(name.len()).expect("SOCKS target names are at most 255 bytes"),
+                ]);
+                out.extend_from_slice(name.as_bytes());
+            }
+        }
+        out.extend_from_slice(&target.port.to_be_bytes());
+
+        out
+    }
+
+    pub fn needed(&self) -> usize {
+        let total = match self.state {
+            State::Method(_) | State::Login => 2,
+            State::Reply => match *self.buf.as_slice() {
+                [_, _, _, 1, ..] => 10,
+                [_, _, _, 4, ..] => 22,
+                [_, _, _, 3] => 5,
+                [_, _, _, 3, n, ..] => 7 + usize::from(n),
+                _ => 4,
+            },
+        };
+        total - self.buf.len()
+    }
+
+    pub fn receive(&mut self, bytes: &[u8]) -> Result<Phase> {
+        self.buf.extend_from_slice(bytes);
+        // Servers disagree about the version of the login reply.
+        if !self.login() && self.buf[0] != 5 {
+            return Err(Error::Protocol(crate::ProxyViolation::Socks(
+                crate::SocksViolation::NotAReply,
+            )));
+        }
+        let Some(&code) = self.buf.get(1) else {
+            return Ok(Phase::Read);
+        };
+        let phase = match &self.state {
+            State::Method(credentials) => match (code, credentials) {
+                (0, _) => self.connect(),
+                (2, Some(c)) => {
+                    // Proxy::with_credentials bounds both to 255 bytes.
+                    let len = |field: &[u8]| {
+                        u8::try_from(field.len())
+                            .expect("SOCKS 5 login fields are at most 255 bytes")
+                    };
+                    let login = [
+                        &[1, len(&c.user)],
+                        c.user.as_slice(),
+                        &[len(&c.password)],
+                        &c.password,
+                    ]
+                    .concat();
+
+                    self.state = State::Login;
+                    Phase::send(login)
+                }
+                (0xff, _) => return Err(Error::AuthenticationRequired),
+                _ => {
+                    return Err(Error::Protocol(crate::ProxyViolation::Socks(
+                        crate::SocksViolation::UnofferedLogin,
+                    )));
+                }
+            },
+
+            State::Login => {
+                if code != 0 {
+                    self.verdict = LoginVerdict::Refused;
+                    return Err(Error::AuthenticationRejected);
+                }
+                self.verdict = LoginVerdict::Accepted;
+                self.connect()
+            }
+            State::Reply => {
+                if code != 0 {
+                    return Err(Error::Socks(code));
+                }
+                if self.buf.len() >= 4 && !matches!(self.buf[3], 1 | 3 | 4) {
+                    return Err(Error::Protocol(crate::ProxyViolation::Socks(
+                        crate::SocksViolation::AddressType,
+                    )));
+                }
+
+                if self.needed() > 0 {
+                    return Ok(Phase::Read);
+                }
+                Phase::Open
+            }
+        };
+        self.buf.clear();
+        Ok(phase)
+    }
+
+    fn connect(&mut self) -> Phase {
+        self.state = State::Reply;
+        Phase::send(std::mem::take(&mut self.request))
+    }
+}

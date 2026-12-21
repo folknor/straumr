@@ -289,7 +289,6 @@ reasons! {
 reasons! {
     /// Handshake states that should be impossible.
     Invariant {
-        MissingChunkDecoder => "missing chunk decoder",
         UnknownChunkEvent => "unknown chunk event",
     }
 }

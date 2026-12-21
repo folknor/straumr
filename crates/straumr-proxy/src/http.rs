@@ -1,8 +1,8 @@
 //! Routing and authentication for the HTTP client.
 use crate::{
     Error, ProxyConnector, Target, TargetScheme,
-    auth::LoginVerdict,
-    connector::{Forward, Plan, until},
+    connector::{Budget, Plan, until},
+    forward::{Forward, Mode},
 };
 use straumr_http::{
     Connect, ConnectStage, Connector, Error as HttpError, ErrorKind, ForwardProxy, Protocol,
@@ -44,12 +44,12 @@ impl HttpConnector {
         let end = request.deadline.min(limit);
         let plan = Plan {
             end,
-            full_budget: end == limit,
-            forward: self.forward
-                && !request.tunnel
-                && matches!(target.scheme(), TargetScheme::Http)
-                && request.address.is_none()
-                && request.protocol == Protocol::Http1,
+            budget: if end == limit {
+                Budget::Full
+            } else {
+                Budget::Shared
+            },
+            mode: Mode::for_request(self.forward, request, target),
         };
         let (tunnel, forward) = self
             .routes
@@ -86,11 +86,6 @@ struct Exchange {
     routes: ProxyConnector,
     target: Target,
 }
-impl Exchange {
-    fn sends_credentials(&self) -> bool {
-        self.login.auth.is_some() || self.login.digest.is_some()
-    }
-}
 impl ForwardProxy for Exchange {
     fn authorization(&self, method: &str, uri: &str) -> Option<http::HeaderValue> {
         self.try_authorization(method, uri).ok().flatten()
@@ -100,67 +95,24 @@ impl ForwardProxy for Exchange {
         method: &str,
         uri: &str,
     ) -> straumr_http::Result<Option<http::HeaderValue>> {
-        match &self.login.digest {
-            Some((session, login)) => session
-                .authorization(login, method, uri, self.routes.entropy.as_ref())
-                .map(Some)
-                .map_err(http_error),
-            None => Ok(self.login.auth.clone()),
-        }
+        self.login
+            .authorization(method, uri, self.routes.entropy.as_ref())
+            .map_err(http_error)
     }
     fn before_write(&mut self) -> straumr_http::Result<()> {
-        let sends_credentials = self.sends_credentials();
-        if let Some(permit) = &mut self.login.permit {
-            // A refusal seen since admission: the same kind as a refusal
-            // remembered at admission. The client turns it into a transport
-            // error if part of the head already went out.
-            permit.forwarding(sends_credentials).map_err(http_error)?;
-        }
-        Ok(())
+        self.login.before_write().map_err(http_error)
     }
     fn response(
         &mut self,
         status: http::StatusCode,
         challenges: &[&[u8]],
     ) -> straumr_http::Result<()> {
-        let sent = self.sends_credentials();
-        let (refused, digest_retry) = if let Some(mut permit) = self.login.permit.take() {
-            permit.answered();
-            let verdict = LoginVerdict::judge(
-                status.as_u16(),
-                sent,
-                self.login
-                    .digest
-                    .as_ref()
-                    .map(|(session, _)| session.as_ref()),
-                || challenges.iter().copied(),
-            );
-            permit.record(&verdict);
-            (
-                matches!(verdict, LoginVerdict::Refused),
-                matches!(verdict, LoginVerdict::Retry(_)),
+        self.routes
+            .report(
+                &self.target,
+                self.login.response(status.as_u16(), challenges),
             )
-        } else {
-            // Application-supplied authorization has no cached login.
-            (sent, false)
-        };
-        if status == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
-            let reason = if refused {
-                Error::AuthenticationRejected
-            } else if !digest_retry
-                && challenges.iter().copied().any(crate::digest::offers_basic)
-                && let Some(error) = self.login.basic_error.take()
-            {
-                error
-            } else {
-                Error::AuthenticationRequired
-            };
-            return self
-                .routes
-                .report(&self.target, Err(reason))
-                .map_err(http_error);
-        }
-        Ok(())
+            .map_err(http_error)
     }
 }
 impl Connector for HttpConnector {

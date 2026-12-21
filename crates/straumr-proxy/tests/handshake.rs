@@ -638,3 +638,132 @@ fn proxy_limits_validate_at_construction() {
     assert_eq!(limits.total_bytes(), 32);
     assert_eq!(limits.login_requests(), 1);
 }
+
+#[test]
+fn no_new_leg_after_the_last_byte_of_the_budget() {
+    let login = [5, 2, 1, 0];
+    let target = Target::parse("https://o.x/").unwrap();
+    for bound in [2, 4] {
+        let mut handshake = Handshake::with(
+            &Proxy::parse("socks5h://u:p@p").unwrap(),
+            &target,
+            Limits::new(1024, bound, 1).unwrap(),
+            None,
+        )
+        .unwrap();
+        let mut io = Script::new(login);
+        assert!(matches!(
+            drive(&mut io, &mut handshake),
+            Err(Error::Protocol(straumr_proxy::ProxyViolation::ReplyTooLong))
+        ));
+        assert_eq!(io.rest(), &login[bound..]);
+        assert_eq!(io.written.len(), if bound == 2 { 4 } else { 9 });
+        assert_eq!(handshake.step(), Step::Failed);
+        assert!(!handshake.holds_secret());
+    }
+    let challenge = "HTTP/1.1 407 No\r\nProxy-Authenticate: NTLM\r\nContent-Length: 0\r\n\r\n";
+    let mut handshake = Handshake::with(
+        &Proxy::parse("http://p").unwrap(),
+        &target,
+        Limits::new(1024, challenge.len(), 2).unwrap(),
+        Some(Arc::new(Tokens)),
+    )
+    .unwrap();
+    let mut io = Script::new(challenge);
+    assert!(matches!(
+        drive(&mut io, &mut handshake),
+        Err(Error::Protocol(straumr_proxy::ProxyViolation::ReplyTooLong))
+    ));
+    assert_eq!(io.sent().matches("CONNECT ").count(), 1);
+    let ok = "HTTP/1.1 200 OK\r\n\r\n";
+    let mut handshake = Handshake::with(
+        &Proxy::parse("http://p").unwrap(),
+        &target,
+        Limits::new(1024, ok.len(), 1).unwrap(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        drive(&mut Script::new(ok), &mut handshake).unwrap(),
+        Progress::Open
+    );
+}
+
+#[test]
+fn malformed_fields_and_parameters_cannot_start_an_exchange() {
+    for field in [
+        "NTLM !",
+        "NTLM ==",
+        "NTLM, Basic realm=\"open",
+        "Other realm=x, NTLM = y",
+        "NTLM realm=x",
+    ] {
+        let (mut handshake, seen) = ntlm("http://p");
+        let mut io = Script::new(format!(
+            "HTTP/1.1 407 No\r\nProxy-Authenticate: {field}\r\nContent-Length: 0\r\n\r\n"
+        ));
+        assert!(
+            matches!(
+                drive(&mut io, &mut handshake),
+                Err(Error::AuthenticationRequired)
+            ),
+            "{field}"
+        );
+        assert!(seen.0.lock().unwrap().is_empty());
+        assert_eq!(io.sent().matches("CONNECT ").count(), 1);
+    }
+}
+
+#[test]
+fn active_schemes_do_not_fall_back_to_passwords_or_other_providers() {
+    let challenge = |scheme: &str| {
+        format!("HTTP/1.1 407 No\r\nProxy-Authenticate: {scheme}\r\nContent-Length: 0\r\n\r\n")
+    };
+    let digest = "Digest realm=x, nonce=y, qop=auth";
+    for (first, second) in [("NTLM", digest), (digest, "Basic, NTLM")] {
+        let (mut handshake, seen) = ntlm("http://u:p@p");
+        let mut io = Script::new(challenge(first) + &challenge(second));
+        assert!(matches!(
+            drive(&mut io, &mut handshake),
+            Err(Error::AuthenticationRejected)
+        ));
+        assert_eq!(io.sent().matches("CONNECT ").count(), 2);
+        assert!(!io.sent().contains("Basic "));
+        assert_eq!(seen.0.lock().unwrap().len(), usize::from(first == "NTLM"));
+    }
+}
+
+#[test]
+fn socks_never_consults_the_http_provider_and_only_the_login_is_secret() {
+    struct HttpOnly;
+    impl LoginProvider for HttpOnly {
+        fn wants(&self, _: &Proxy) -> bool {
+            panic!("HTTP policy queried for SOCKS")
+        }
+        fn start(&self, _: LoginScheme, _: &Proxy) -> Result<Box<dyn Exchange>> {
+            panic!("HTTP exchange started for SOCKS")
+        }
+    }
+    for url in ["socks4a://p", "socks5h://u:p@p"] {
+        let mut handshake = Handshake::with(
+            &Proxy::parse(url).unwrap(),
+            &Target::parse("http://o.x").unwrap(),
+            Limits::default(),
+            Some(Arc::new(HttpOnly)),
+        )
+        .unwrap();
+        assert!(!handshake.holds_secret());
+        if url.starts_with("socks5") {
+            handshake.sent(4);
+            handshake.received(&[5, 2]).unwrap();
+            assert!(handshake.holds_secret());
+            handshake.sent(1);
+            assert!(handshake.holds_secret());
+            handshake.sent(4);
+            assert!(!handshake.holds_secret());
+            handshake.received(&[1, 0]).unwrap();
+            assert!(handshake.accepted());
+            assert!(!handshake.holds_secret());
+        }
+    }
+}

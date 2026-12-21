@@ -3,7 +3,7 @@ use crate::{
     Bypass, Dialect, Error, ManualProxies, PacSource, Proxy, ProxySlot, ProxyVariable, Result,
     Route, SystemSettings, Target,
     pac::{Engine, Pac, Source},
-    proxy::RouteSlot,
+    target::RouteSlot,
     tuning::Budget,
 };
 use std::{

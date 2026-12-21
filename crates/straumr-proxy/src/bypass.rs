@@ -1,6 +1,9 @@
 //! Which targets skip the proxy, in the syntax of each settings source.
 use crate::host::HostPattern;
-use crate::proxy::{Target, split_port};
+use crate::{
+    Target,
+    host::{loopback, split_port},
+};
 use std::net::IpAddr;
 
 /// The syntax a list is written in.
@@ -85,16 +88,12 @@ impl Bypass {
         &self.skipped
     }
     pub fn matches(&self, target: &Target) -> bool {
+        if self.loopback && loopback(&target.host).is_some() {
+            return true;
+        }
         let ip = target.ip();
         let host = target.host();
         let host = host.strip_suffix('.').unwrap_or(&host);
-        if self.loopback
-            && (host == "localhost"
-                || host.ends_with(".localhost")
-                || ip.is_some_and(|a| a.is_loopback()))
-        {
-            return true;
-        }
         let listed = self.rules.iter().any(|(rule, port)| {
             port.is_none_or(|p| p == target.port)
                 && match rule {

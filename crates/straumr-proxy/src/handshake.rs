@@ -1,24 +1,16 @@
-//! The tunnel handshake without IO: CONNECT with its logins, and SOCKS 4, 4a
-//! and 5. A driver moves bytes, owns the clock and makes the connections.
+//! Protocol dispatch, output cursor and handshake-wide byte budget.
+mod connect;
+mod socks;
+
 use crate::{
-    Error, Result, Scheme,
-    auth::{Exchange, LoginProvider, LoginScheme, LoginVerdict},
-    digest::Session,
-    proxy::{Proxy, Target, bare, ip},
+    Error, Proxy, Result, Scheme, Target,
+    auth::{LoginProvider, LoginVerdict, Session},
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
-use std::{
-    fmt,
-    io::{self, Read, Write},
-    net::IpAddr,
-    num::NonZeroUsize,
-    sync::Arc,
-};
-use straumr_http::h1::{
-    BodyFraming, ChunkStep, ChunkedDecoder, FieldSpan, Limits as HttpLimits, Method, Parsed,
-    ResponseHead, parse_response_head, status::HandOff,
-};
-use url::Host;
+use std::{fmt, num::NonZeroUsize, sync::Arc};
+use straumr_http::h1::Limits as HttpLimits;
+use straumr_tls::tls::EntropySource;
+
+pub(crate) const HANDSHAKE_READ_SIZE: usize = 4096;
 
 /// What the driver has to do next.
 #[derive(Debug, PartialEq, Eq)]
@@ -33,6 +25,8 @@ pub enum Step<'a> {
     Reconnect,
     /// The connection is the tunnel.
     Open,
+    /// A prior error ended this handshake.
+    Failed,
 }
 
 /// Bounds on what a proxy may send, apart from any time limit.
@@ -93,49 +87,39 @@ impl Default for Limits {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
-    Head,
-    Body(usize),
-    Chunked,
-    Method,
-    Login,
-    Socks5,
-    Socks4,
-    Reconnect,
+/// A tunnel handshake. Only the selected protocol owns its login and reply state.
+pub struct Handshake {
+    protocol: Protocol,
+    phase: Phase,
+    left: usize,
+}
+
+enum Protocol {
+    Connect(Box<connect::Connect>),
+    Socks4(socks::Socks4),
+    Socks5(socks::Socks5),
+}
+
+enum Phase {
+    Send { bytes: Vec<u8>, offset: usize },
+    Read,
+    Reconnect(Vec<u8>),
     Open,
     Failed,
 }
 
-pub struct Handshake {
-    entropy: Arc<dyn straumr_tls::tls::EntropySource>,
-    proxy: Proxy,
-    host: Host<String>,
-    port: u16,
-    limits: Limits,
-    provider: Option<Arc<dyn LoginProvider>>,
-    exchange: Option<(LoginScheme, Box<dyn Exchange>)>,
-    out: Vec<u8>,
-    sent: usize,
-    /// The queued bytes hold a secret.
-    secret: bool,
-    state: State,
-    buf: Vec<u8>,
-    chunks: Option<ChunkedDecoder>,
-    left: usize,
-    legs: usize,
-    /// The next request, queued once the body of a 407 has been read.
-    next: Vec<u8>,
-    disclosed: bool,
-    verdict: LoginVerdict,
-    /// The Digest nonce the last request answered.
-    digest: Option<Arc<Session>>,
+impl Phase {
+    fn send(bytes: Vec<u8>) -> Self {
+        Self::Send { bytes, offset: 0 }
+    }
 }
 
 impl Handshake {
     /// Supplies entropy for HTTP Digest client nonces.
-    pub fn with_entropy(mut self, entropy: Arc<dyn straumr_tls::tls::EntropySource>) -> Self {
-        self.entropy = entropy;
+    pub fn with_entropy(mut self, entropy: Arc<dyn EntropySource>) -> Self {
+        if let Protocol::Connect(connect) = &mut self.protocol {
+            connect.entropy = entropy;
+        }
         self
     }
 
@@ -150,703 +134,161 @@ impl Handshake {
         limits: Limits,
         provider: Option<Arc<dyn LoginProvider>>,
     ) -> Result<Self> {
-        let mut this = Self {
-            entropy: Arc::new(straumr_tls::rng::OsRng),
-            proxy: proxy.clone(),
-            host: target.host.clone(),
-            port: target.port,
-            left: limits.total_bytes(),
+        let provider = crate::auth::provider_for(proxy, provider);
+        Self::selected(
+            proxy,
+            target,
             limits,
-            provider: provider.filter(|p| !proxy.scheme.is_socks() && p.wants(proxy)),
-            exchange: None,
-            out: Vec::new(),
-            sent: 0,
-            secret: false,
-            state: State::Head,
-            buf: Vec::new(),
-            chunks: None,
-            legs: 1,
-            next: Vec::new(),
-            disclosed: false,
-            verdict: LoginVerdict::Unknown,
-            digest: None,
-        };
-        match proxy.scheme {
+            provider,
+            Arc::new(straumr_tls::rng::OsRng),
+            None,
+        )
+    }
+
+    pub(crate) fn selected(
+        proxy: &Proxy,
+        target: &Target,
+        limits: Limits,
+        provider: Option<Arc<dyn LoginProvider>>,
+        entropy: Arc<dyn EntropySource>,
+        cached: Option<Arc<Session>>,
+    ) -> Result<Self> {
+        let left = limits.total_bytes();
+        let (protocol, phase) = match proxy.scheme {
             Scheme::Http | Scheme::Https => {
-                // With a login provider Basic waits until the proxy offers
-                // nothing better, so the password is not sent for nothing.
-                // A login Basic cannot carry waits for the challenge too.
-                let basic = if this.provider.is_none() && !proxy.has_custom_authorization() {
-                    proxy.preemptive_basic()
-                } else {
-                    None
-                };
-                this.secret = basic.is_some() || proxy.has_custom_authorization();
-                this.out = this.request(basic.as_ref().map(http::HeaderValue::as_bytes));
+                let (connect, phase) =
+                    connect::Connect::new(proxy, target, limits, provider, entropy, cached)?;
+                (Protocol::Connect(Box::new(connect)), phase)
             }
             Scheme::Socks4 | Scheme::Socks4a => {
-                this.out = this.socks4()?;
-                this.state = State::Socks4;
+                let (socks, phase) = socks::Socks4::new(proxy, target)?;
+                (Protocol::Socks4(socks), phase)
             }
             Scheme::Socks5 | Scheme::Socks5h => {
-                if proxy.scheme == Scheme::Socks5 && ip(&this.host).is_none() {
-                    return Err(Error::Invalid(crate::InvalidInput::UnresolvedSocks5Target));
-                }
-                this.out = match proxy.credentials {
-                    Some(_) => vec![5, 2, 0, 2],
-                    None => vec![5, 1, 0],
-                };
-                this.state = State::Method;
+                let (socks, phase) = socks::Socks5::new(proxy, target)?;
+                (Protocol::Socks5(socks), phase)
             }
-        }
-        Ok(this)
+        };
+        Ok(Self {
+            protocol,
+            phase,
+            left,
+        })
     }
 
     pub fn step(&self) -> Step<'_> {
-        match self.state {
-            State::Reconnect => return Step::Reconnect,
-            State::Open => return Step::Open,
-            _ => {}
-        }
-        if self.sent < self.out.len() {
-            return Step::Send(&self.out[self.sent..]);
-        }
-        let n = self.buf.len();
-        Step::Receive(
-            match self.state {
-                State::Head => {
-                    4 - [&b"\r\n\r"[..], b"\r\n", b"\r"]
-                        .iter()
-                        .find(|s| self.buf.ends_with(s))
-                        .map_or(0, |s| s.len())
-                }
-                State::Body(left) => left.min(HANDSHAKE_READ_SIZE),
-                State::Chunked => self.chunks.as_ref().map_or(1, |chunks| {
-                    // Outside payload, read bytewise to stop exactly at the end.
-                    usize::try_from(
-                        chunks
-                            .remaining_chunk_data()
-                            .clamp(1, HANDSHAKE_READ_SIZE as u64),
-                    )
-                    .unwrap_or(1)
-                }),
-                State::Method | State::Login => 2 - n,
-                State::Socks4 => 8 - n,
-                State::Socks5 => self.socks5_len() - n,
-                _ => 1,
+        match &self.phase {
+            Phase::Send { bytes, offset } => Step::Send(&bytes[*offset..]),
+            Phase::Read => {
+                let needed = match &self.protocol {
+                    Protocol::Connect(h) => h.needed(),
+                    Protocol::Socks4(h) => h.needed(),
+                    Protocol::Socks5(h) => h.needed(),
+                };
+                Step::Receive(needed.min(self.left))
             }
-            .min(self.left.max(1)),
-        )
+            Phase::Reconnect(_) => Step::Reconnect,
+            Phase::Open => Step::Open,
+            Phase::Failed => Step::Failed,
+        }
     }
+
     pub fn sent(&mut self, n: usize) {
-        self.sent = (self.sent + n).min(self.out.len());
-        self.disclosed |= self.secret && n > 0;
-        if self.sent == self.out.len() {
-            self.out.clear();
-            self.sent = 0;
-            self.secret = false;
+        if let Phase::Send { bytes, offset } = &mut self.phase {
+            *offset = offset.saturating_add(n);
+            if *offset >= bytes.len() {
+                self.phase = Phase::Read;
+            }
         }
     }
-    /// An error is final.
+
+    /// An error is final. Do not start another request when the current
+    /// reply has already used the last byte of the total budget.
     pub fn received(&mut self, bytes: &[u8]) -> Result<()> {
-        let result = self.accept(bytes);
-        if matches!(result, Err(Error::AuthenticationRejected))
-            && !self.proxy.has_custom_authorization()
-        {
-            self.verdict = LoginVerdict::Refused;
-        }
+        let result = self.accept(bytes).and_then(|phase| {
+            if self.left == 0 && !matches!(phase, Phase::Open) {
+                return Err(Error::Protocol(crate::ProxyViolation::ReplyTooLong));
+            }
+            self.phase = phase;
+            Ok(())
+        });
         if result.is_err() {
-            self.state = State::Failed;
+            self.phase = Phase::Failed;
         }
         result
     }
-    /// The proxy closed the connection.
-    pub fn eof(&mut self) -> Error {
-        self.state = State::Failed;
-        Error::Closed
-    }
-    pub fn reconnected(&mut self) {
-        if self.state == State::Reconnect {
-            self.state = State::Head;
-        }
-    }
-    /// The bytes to send next hold a secret.
-    pub fn holds_secret(&self) -> bool {
-        self.secret
-    }
-    /// The login succeeded. An HTTP proxy may open a tunnel without having
-    /// looked at the credentials, which this cannot tell apart.
-    pub fn accepted(&self) -> bool {
-        matches!(self.verdict, LoginVerdict::Accepted)
-    }
 
-    pub(crate) fn verdict(&self) -> &LoginVerdict {
-        &self.verdict
-    }
-
-    fn accept(&mut self, bytes: &[u8]) -> Result<()> {
+    fn accept(&mut self, bytes: &[u8]) -> Result<Phase> {
         let max = match self.step() {
             Step::Receive(max) => max,
+            Step::Failed => return Err(Error::Misuse(crate::Misuse::OutOfOrder)),
             _ => return Err(Error::Misuse(crate::Misuse::BytesBeforeRequest)),
         };
-        if self.state == State::Failed || bytes.is_empty() || bytes.len() > max {
+        if bytes.is_empty() || bytes.len() > max {
             return Err(Error::Misuse(crate::Misuse::OutOfOrder));
         }
         self.left -= bytes.len();
-        match self.state {
-            State::Body(left) => self.body(State::Body(left - bytes.len())),
-            State::Head => {
-                for &b in bytes {
-                    if b == b'\n' && self.buf.last() != Some(&b'\r')
-                        || b != b'\n' && self.buf.last() == Some(&b'\r')
-                        || b == 0
-                    {
-                        return Err(Error::Protocol(crate::ProxyViolation::Http(
-                            crate::HttpViolation::MalformedHead,
-                        )));
-                    }
-                    self.buf.push(b);
-                }
-                if self.buf.ends_with(b"\r\n\r\n") {
-                    let head = std::mem::take(&mut self.buf);
-                    self.head(&head)?;
-                } else if self.buf.len() >= self.limits.head_bytes() {
-                    return Err(Error::Protocol(crate::ProxyViolation::Http(
-                        crate::HttpViolation::HeadTooLong,
-                    )));
-                }
-            }
-            State::Chunked => {
-                self.buf.extend_from_slice(bytes);
-                let chunks = self
-                    .chunks
-                    .as_mut()
-                    .ok_or(Error::Internal(crate::Invariant::MissingChunkDecoder))?;
-                let consumed = match chunks.decode(&self.buf, false).map_err(|_| {
-                    Error::Protocol(crate::ProxyViolation::Http(
-                        crate::HttpViolation::MalformedChunked,
-                    ))
-                })? {
-                    ChunkStep::NeedMore { consumed } | ChunkStep::Done { consumed } => consumed,
-                    ChunkStep::Data { skip, len } => skip + len,
-                    ChunkStep::Trailers { skip, len } => {
-                        chunks.decode(b"", false).map_err(|_| {
-                            Error::Protocol(crate::ProxyViolation::Http(
-                                crate::HttpViolation::MalformedTrailers,
-                            ))
-                        })?;
-                        skip + len
-                    }
-                    _ => return Err(Error::Internal(crate::Invariant::UnknownChunkEvent)),
-                };
-                self.buf.drain(..consumed);
-                if chunks.is_done() {
-                    self.chunks = None;
-                    self.body(State::Body(0));
-                }
-            }
-            _ => {
-                self.buf.extend_from_slice(bytes);
-                self.socks()?;
-            }
-        }
-        if self.left == 0 && matches!(self.step(), Step::Receive(_)) {
-            return Err(Error::Protocol(crate::ProxyViolation::ReplyTooLong));
-        }
-        Ok(())
-    }
-
-    fn request(&self, authorization: Option<&[u8]>) -> Vec<u8> {
-        let authority = self.authority();
-        let mut out = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n").into_bytes();
-        let mut field = |name: &[u8], value: &[u8]| {
-            for part in [name, b": ", value, b"\r\n"] {
-                out.extend_from_slice(part);
-            }
-        };
-        if let Some(value) = authorization.filter(|_| !self.proxy.has_custom_authorization()) {
-            field(b"Proxy-Authorization", value);
-        }
-        for (name, value) in &self.proxy.headers {
-            field(name.as_str().as_bytes(), value.as_bytes());
-        }
-        out.extend_from_slice(b"\r\n");
-        out
-    }
-
-    fn head(&mut self, head: &[u8]) -> Result<()> {
-        let mut slots = vec![FieldSpan::default(); head.iter().filter(|&&b| b == b'\n').count()];
-        let Parsed::Complete { head, .. } =
-            parse_response_head(head, &self.limits.response, Method::Connect, &mut slots).map_err(
-                |_| {
-                    Error::Protocol(crate::ProxyViolation::Http(
-                        crate::HttpViolation::MalformedResponse,
-                    ))
-                },
-            )?
-        else {
-            return Err(Error::Protocol(crate::ProxyViolation::Http(
-                crate::HttpViolation::IncompleteResponse,
-            )));
-        };
-        let response = head.view();
-        let fields = Fields(response);
-        let status = response.status();
-        match (response.persistence().hand_off(), status) {
-            (Some(HandOff::Upgrade), _) => Err(Error::Protocol(crate::ProxyViolation::Http(
-                crate::HttpViolation::UnaskedUpgrade,
-            ))),
-            // Interim. The total bounds how many there can be.
-            (None, 100..=199) => Ok(()),
-            (Some(HandOff::Tunnel), _) => {
-                if let Some((scheme, mut exchange)) = self.exchange.take()
-                    && let Some(Some(token)) = challenge(&fields, scheme)
-                {
-                    exchange.step(Some(&token?))?;
-                }
-                self.verdict = self.judge(status, &fields);
-                self.state = State::Open;
-                Ok(())
-            }
-            (None, 407) => self.challenged(&fields),
-            (None, status) => Err(Error::Refused { status }),
+        match &mut self.protocol {
+            Protocol::Connect(h) => h.receive(bytes, self.left),
+            Protocol::Socks4(h) => h.receive(bytes),
+            Protocol::Socks5(h) => h.receive(bytes),
         }
     }
 
-    fn judge(&self, status: u16, fields: &Fields<'_>) -> LoginVerdict {
-        if self.proxy.has_custom_authorization() {
-            return LoginVerdict::Unknown;
-        }
-        LoginVerdict::judge(status, self.disclosed, self.digest.as_deref(), || {
-            fields.all("proxy-authenticate")
-        })
+    /// The proxy closed the connection.
+    pub fn eof(&mut self) -> Error {
+        self.phase = Phase::Failed;
+        Error::Closed
     }
 
-    fn challenged(&mut self, fields: &Fields<'_>) -> Result<()> {
-        if self.legs >= self.limits.login_requests() {
-            return Err(Error::Protocol(crate::ProxyViolation::Http(
-                crate::HttpViolation::TooManyLoginRequests,
-            )));
+    pub fn reconnected(&mut self) {
+        if let Phase::Reconnect(bytes) = &mut self.phase {
+            self.phase = Phase::send(std::mem::take(bytes));
         }
-        self.legs += 1;
-        let first = self.exchange.is_none();
-        let authorization = if let Some((scheme, exchange)) = &mut self.exchange {
-            // A repeated bare challenge means the last token was refused.
-            let Some(Some(token)) = challenge(fields, *scheme) else {
-                return Err(Error::AuthenticationRejected);
-            };
-            let token = exchange
-                .step(Some(&token?))?
-                .ok_or(Error::AuthenticationRejected)?;
-            scheme.header(&token)
-        } else if let Some(start) = (!self.disclosed).then(|| self.start(fields)).transpose()?
-            && let Some((scheme, mut exchange)) = start
-        {
-            let token = exchange.step(None)?.ok_or(Error::AuthenticationRequired)?;
-            self.exchange = Some((scheme, exchange));
-            scheme.header(&token)
-        } else if let Some(digest) = self.digest(fields)? {
-            digest
-        } else if self.disclosed {
-            return Err(Error::AuthenticationRejected);
-        } else if fields
-            .all("proxy-authenticate")
-            .any(crate::digest::offers_basic)
-            && let Some(basic) = self.proxy.basic_authorization()?
-        {
-            basic.as_bytes().to_vec()
-        } else {
-            return Err(Error::AuthenticationRequired);
-        };
-        self.next = self.request(Some(&authorization));
-        let framing = fields.framing();
-        if framing == Some(State::Chunked) {
-            // Use the shared HTTP/1 grammar and its chunk-line limit.
-            self.chunks = Some(ChunkedDecoder::new(
-                &HttpLimits::new().with_max_body(self.left as u64),
-            ));
-        }
-        match framing {
-            Some(next) => self.body(next),
-            // A connection-bound login cannot move to another connection.
-            None if !first => {
-                return Err(Error::Protocol(crate::ProxyViolation::Http(
-                    crate::HttpViolation::ClosedDuringLogin,
-                )));
+    }
+
+    /// The bytes to send next hold a secret.
+    pub fn holds_secret(&self) -> bool {
+        matches!(self.phase, Phase::Send { .. })
+            && match &self.protocol {
+                Protocol::Connect(h) => h.login.carries_secret(),
+                Protocol::Socks4(_) => false,
+                Protocol::Socks5(h) => h.login(),
             }
-            None => {
-                self.body(State::Body(0));
-                self.state = State::Reconnect;
-            }
-        }
-        Ok(())
     }
-    fn start(&self, fields: &Fields<'_>) -> Result<Option<(LoginScheme, Box<dyn Exchange>)>> {
-        let Some(provider) = &self.provider else {
-            return Ok(None);
-        };
-        for &scheme in provider.schemes() {
-            if fields.offers(scheme.name()).is_some() {
-                return Ok(Some((scheme, provider.start(scheme, &self.proxy)?)));
-            }
-        }
-        Ok(None)
+
+    /// An HTTP proxy may open a tunnel without examining the credentials,
+    /// which this cannot distinguish from a successful login.
+    pub fn accepted(&self) -> bool {
+        matches!(self.verdict(), LoginVerdict::Accepted)
     }
-    /// A Digest answer to this 407, or None to go on to Basic.
-    fn digest(&mut self, fields: &Fields<'_>) -> Result<Option<Vec<u8>>> {
-        if self.proxy.credentials.is_none() || self.proxy.has_custom_authorization() {
-            return Ok(None);
+
+    pub(crate) fn verdict(&self) -> &LoginVerdict {
+        match &self.protocol {
+            Protocol::Connect(h) => &h.verdict,
+            Protocol::Socks4(_) => &LoginVerdict::Unknown,
+            Protocol::Socks5(h) => &h.verdict,
         }
-        let session = match self.judge(407, fields) {
-            LoginVerdict::Retry(session) => session,
-            LoginVerdict::Refused => return Err(Error::AuthenticationRejected),
-            LoginVerdict::Unknown | LoginVerdict::Accepted => return Ok(None),
-        };
-        let login = self
-            .proxy
-            .credentials
-            .as_ref()
-            .ok_or(Error::AuthenticationRequired)?;
-        let value =
-            session.authorization(login, "CONNECT", &self.authority(), self.entropy.as_ref())?;
-        self.digest = Some(session);
-        Ok(Some(value.as_bytes().to_vec()))
     }
-    /// Answer the first request with a nonce from an earlier login.
-    pub(crate) fn resume(&mut self, session: Arc<Session>) -> Result<()> {
-        let Some(login) = &self.proxy.credentials else {
-            return Ok(());
-        };
-        if self.proxy.scheme.is_socks()
-            || self.proxy.has_custom_authorization()
-            || self.provider.is_some()
-            || self.sent > 0
-            || self.state != State::Head
-        {
-            return Ok(());
-        }
-        let value =
-            session.authorization(login, "CONNECT", &self.authority(), self.entropy.as_ref())?;
-        self.out = self.request(Some(value.as_bytes()));
-        self.secret = true;
-        self.digest = Some(session);
-        Ok(())
-    }
-    /// The Digest nonce in use, to keep for later logins.
+
     pub(crate) fn session(&self) -> Option<Arc<Session>> {
-        self.digest.clone()
-    }
-    fn authority(&self) -> String {
-        format!("{}:{}", self.host, self.port)
-    }
-    /// Move through the body of a 407. At its end the next request goes out.
-    fn body(&mut self, state: State) {
-        self.state = match state {
-            State::Body(0) => {
-                self.out = std::mem::take(&mut self.next);
-                self.sent = 0;
-                self.secret = true;
-                State::Head
-            }
-            state => state,
-        };
-    }
-    fn socks4(&self) -> Result<Vec<u8>> {
-        let mut out = vec![4, 1];
-        out.extend_from_slice(&self.port.to_be_bytes());
-        let name = match (ip(&self.host), &self.host) {
-            (Some(IpAddr::V4(v4)), _) => {
-                out.extend_from_slice(&v4.octets());
-                None
-            }
-            (None, Host::Domain(name)) if self.proxy.scheme == Scheme::Socks4a => {
-                // 0.0.0.x with x set announces a name after the user.
-                out.extend_from_slice(&[0, 0, 0, 1]);
-                Some(name)
-            }
-            (None, _) => return Err(Error::Invalid(crate::InvalidInput::UnresolvedSocks4Target)),
-            _ => {
-                return Err(Error::Unsupported(
-                    crate::UnsupportedFeature::Ipv6ThroughSocks4,
-                ));
-            }
-        };
-        // Proxy::with_credentials refused a NUL in the user and a password.
-        if let Some(c) = &self.proxy.credentials {
-            out.extend_from_slice(&c.user);
-        }
-        out.push(0);
-        if let Some(name) = name {
-            out.extend_from_slice(name.as_bytes());
-            out.push(0);
-        }
-        Ok(out)
-    }
-    fn socks5_request(&mut self) {
-        let mut out = vec![5, 1, 0];
-        match (ip(&self.host), &self.host) {
-            (Some(IpAddr::V4(v4)), _) => {
-                out.push(1);
-                out.extend_from_slice(&v4.octets());
-            }
-            (Some(IpAddr::V6(v6)), _) => {
-                out.push(4);
-                out.extend_from_slice(&v6.octets());
-            }
-            (None, host) => {
-                // A Target holds at most 255 bytes of name.
-                let name = bare(host);
-                out.extend_from_slice(&[
-                    3,
-                    u8::try_from(name.len()).expect("SOCKS target names are at most 255 bytes"),
-                ]);
-                out.extend_from_slice(name.as_bytes());
-            }
-        }
-        out.extend_from_slice(&self.port.to_be_bytes());
-        self.out = out;
-        self.state = State::Socks5;
-    }
-    fn socks5_len(&self) -> usize {
-        match *self.buf.as_slice() {
-            [_, _, _, 1, ..] => 10,
-            [_, _, _, 4, ..] => 22,
-            [_, _, _, 3] => 5,
-            [_, _, _, 3, n, ..] => 7 + usize::from(n),
-            _ => 4,
-        }
-    }
-    fn socks(&mut self) -> Result<()> {
-        let version = match self.state {
-            State::Method | State::Socks5 => 5,
-            State::Socks4 => 0,
-            // Servers disagree about the version of the login reply.
-            _ => self.buf[0],
-        };
-        if self.buf[0] != version {
-            return Err(Error::Protocol(crate::ProxyViolation::Socks(
-                crate::SocksViolation::NotAReply,
-            )));
-        }
-        let Some(&code) = self.buf.get(1) else {
-            return Ok(());
-        };
-        match self.state {
-            State::Method => match (code, &self.proxy.credentials) {
-                (0, _) => self.socks5_request(),
-                (2, Some(c)) => {
-                    // Proxy::with_credentials bounds both to 255 bytes.
-                    let len = |field: &[u8]| {
-                        u8::try_from(field.len())
-                            .expect("SOCKS 5 login fields are at most 255 bytes")
-                    };
-                    self.out = [
-                        &[1, len(&c.user)],
-                        c.user.as_slice(),
-                        &[len(&c.password)],
-                        &c.password,
-                    ]
-                    .concat();
-                    self.secret = true;
-                    self.state = State::Login;
-                }
-                (0xff, _) => return Err(Error::AuthenticationRequired),
-                _ => {
-                    return Err(Error::Protocol(crate::ProxyViolation::Socks(
-                        crate::SocksViolation::UnofferedLogin,
-                    )));
-                }
-            },
-            State::Login => {
-                if code != 0 {
-                    return Err(Error::AuthenticationRejected);
-                }
-                self.verdict = LoginVerdict::Accepted;
-                self.socks5_request();
-            }
-            State::Socks5 => {
-                if code != 0 {
-                    return Err(Error::Socks(code));
-                }
-                if self.buf.len() >= 4 && !matches!(self.buf[3], 1 | 3 | 4) {
-                    return Err(Error::Protocol(crate::ProxyViolation::Socks(
-                        crate::SocksViolation::AddressType,
-                    )));
-                }
-                if self.buf.len() < 5 || self.buf.len() < self.socks5_len() {
-                    return Ok(());
-                }
-                self.state = State::Open;
-            }
-            _ => {
-                if code != 90 {
-                    return Err(Error::Socks(code));
-                }
-                if self.buf.len() < 8 {
-                    return Ok(());
-                }
-                self.state = State::Open;
-            }
-        }
-        self.buf.clear();
-        Ok(())
-    }
-}
-impl fmt::Debug for Handshake {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Handshake")
-            .field("proxy", &self.proxy)
-            .field("state", &self.state)
-            .finish_non_exhaustive()
-    }
-}
-
-/// The outer option is whether the scheme is offered, the inner one whether
-/// it came with a token.
-fn challenge(fields: &Fields<'_>, scheme: LoginScheme) -> Option<Option<Result<Vec<u8>>>> {
-    let rest = fields.offers(scheme.name())?;
-    Some((!rest.is_empty()).then(|| {
-        STANDARD.decode(rest).map_err(|_| {
-            Error::Protocol(crate::ProxyViolation::Http(
-                crate::HttpViolation::LoginToken,
-            ))
-        })
-    }))
-}
-
-/// The header fields of a head that ends in an empty line.
-struct Fields<'a>(ResponseHead<'a>);
-impl<'a> Fields<'a> {
-    fn all(&self, name: &str) -> impl Iterator<Item = &'a [u8]> {
-        self.0
-            .headers()
-            .filter_map(move |(field, value)| field.eq_ignore_ascii_case(name).then_some(value))
-    }
-    /// What follows the name of an offered login scheme.
-    fn offers(&self, scheme: &str) -> Option<&'a [u8]> {
-        self.all("proxy-authenticate").find_map(|value| {
-            let mut quoted = false;
-            let mut escaped = false;
-            value
-                .split(move |b| {
-                    if escaped {
-                        escaped = false;
-                    } else {
-                        match b {
-                            b'\\' if quoted => escaped = true,
-                            b'"' => quoted = !quoted,
-                            b',' => return !quoted,
-                            _ => {}
-                        }
-                    }
-                    false
-                })
-                .find_map(|part| {
-                    let part = part.trim_ascii();
-                    let end = part.iter().position(|b| *b == b' ').unwrap_or(part.len());
-                    part[..end]
-                        .eq_ignore_ascii_case(scheme.as_bytes())
-                        .then(|| part[end..].trim_ascii())
-                })
-        })
-    }
-    /// How to read past a 407 when the proxy permits another request.
-    fn framing(&self) -> Option<State> {
-        if !self.0.persistence().is_keep_alive() {
-            return None;
-        }
-        match self.0.framing() {
-            BodyFraming::Chunked => Some(State::Chunked),
-            BodyFraming::Length(n) => usize::try_from(n).ok().map(State::Body),
-            BodyFraming::None => Some(State::Body(0)),
+        match &self.protocol {
+            Protocol::Connect(h) => h.login.session(),
             _ => None,
         }
     }
 }
 
-/// Where a driver stopped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Progress {
-    Open,
-    Reconnect,
-}
-
-const HANDSHAKE_READ_SIZE: usize = 4096;
-
-pub(crate) fn handshake_io_error(error: io::Error) -> Error {
-    match error.kind() {
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Error::Timeout,
-        _ => Error::Io(error),
-    }
-}
-
-pub(crate) fn poll_drive(
-    handshake: &mut Handshake,
-    flushed: &mut bool,
-    mut write: impl FnMut(&[u8], bool) -> std::task::Poll<Result<usize>>,
-    mut flush: impl FnMut() -> std::task::Poll<io::Result<()>>,
-    mut read: impl FnMut(&mut [u8]) -> std::task::Poll<io::Result<usize>>,
-    mut received: impl FnMut(bool),
-) -> std::task::Poll<Result<Progress>> {
-    use std::task::{Poll, ready};
-    let mut buf = [0; HANDSHAKE_READ_SIZE];
-    loop {
-        match handshake.step() {
-            Step::Open => return Poll::Ready(Ok(Progress::Open)),
-            Step::Reconnect => return Poll::Ready(Ok(Progress::Reconnect)),
-            Step::Send(bytes) => match ready!(write(bytes, handshake.holds_secret())) {
-                Ok(0) => return Poll::Ready(Err(handshake.eof())),
-                Ok(n) => {
-                    handshake.sent(n);
-                    *flushed = false;
-                }
-                Err(Error::Io(e)) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Poll::Ready(Err(e)),
-            },
-            Step::Receive(max) => {
-                if !*flushed {
-                    ready!(flush()).map_err(handshake_io_error)?;
-                    *flushed = true;
-                }
-                let max = max.min(buf.len());
-                match ready!(read(&mut buf[..max])) {
-                    Ok(0) => return Poll::Ready(Err(handshake.eof())),
-                    Ok(n) => {
-                        let result = handshake.received(&buf[..n]);
-                        // Only a whole reply says anything about the password:
-                        // a broken reply, a misdriven handshake or a bug does not.
-                        received(match &result {
-                            Ok(()) => !matches!(handshake.step(), Step::Receive(_)),
-                            Err(e) => !matches!(
-                                e,
-                                Error::Protocol(_) | Error::Misuse(_) | Error::Internal(_)
-                            ),
-                        });
-                        result?;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => return Poll::Ready(Err(handshake_io_error(e))),
-                }
-            }
-        }
-    }
-}
-
-/// Run a handshake over a stream the caller owns. On `Open` the stream is the
-/// tunnel and nothing of it has been read. Time limits are the stream's.
-pub fn drive(io: &mut (impl Read + Write), handshake: &mut Handshake) -> Result<Progress> {
-    use std::{cell::RefCell, task::Poll};
-    let io = RefCell::new(io);
-    let mut flushed = true;
-    match poll_drive(
-        handshake,
-        &mut flushed,
-        |bytes, _| Poll::Ready(io.borrow_mut().write(bytes).map_err(handshake_io_error)),
-        || Poll::Ready(io.borrow_mut().flush()),
-        |buf| Poll::Ready(io.borrow_mut().read(buf)),
-        |_| {},
-    ) {
-        Poll::Ready(result) => result,
-        Poll::Pending => unreachable!("blocking IO always returns Ready"),
+impl fmt::Debug for Handshake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let protocol = match self.protocol {
+            Protocol::Connect(_) => "CONNECT",
+            Protocol::Socks4(_) => "SOCKS4",
+            Protocol::Socks5(_) => "SOCKS5",
+        };
+        f.debug_struct("Handshake")
+            .field("protocol", &protocol)
+            .field("remaining", &self.left)
+            .finish_non_exhaustive()
     }
 }

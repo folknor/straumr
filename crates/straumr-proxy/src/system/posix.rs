@@ -1,6 +1,6 @@
 //! GNOME, MATE, KDE and NetworkManager settings.
 use super::{Origin, PacSource, SystemSettings};
-use crate::proxy::RouteSlot;
+use crate::target::RouteSlot;
 use crate::{Bypass, Dialect, Result, proxy::Vocabulary};
 use std::collections::BTreeMap;
 use straumr_tls::Zeroizing;

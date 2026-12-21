@@ -3,7 +3,7 @@ Commit 91191c86ac4bf093dcfa721131b572f3a75ec3e6
 License: MIT OR Apache-2.0 (LICENSES/coqui-proxy-APACHE, LICENSES/coqui-proxy-MIT)
 MIT: Copyright (c) 2026 jose-pr <jose-pr@coqui.dev>
 src/pac/prelude.js unchanged. Adapted and largely rewritten from it: src/bypass.rs,
-src/sspi.rs, src/system, src/pac and the settings dumps in their tests. Changed:
+src/auth/sspi.rs, src/system, src/pac and the settings dumps in their tests. Changed:
 values that cannot be read are errors, address rules have their own matcher and
 do not match names, the desktop in use decides, PAC downloads go through
 straumr-http, and CFNetwork and WinHTTP sit behind one evaluator. Its MPL-2.0

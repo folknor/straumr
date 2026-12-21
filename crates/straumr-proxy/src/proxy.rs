@@ -1,8 +1,11 @@
-//! Proxies, routes and the targets they are chosen for.
-use crate::{Error, Result};
-use std::{fmt, net::IpAddr, str::FromStr};
-use url::{Host, Url};
-
+//! Proxy endpoints, scheme vocabularies and manual routing tables.
+use crate::{
+    Credentials, Error, Result, Target,
+    host::{bare, parse_host, split_port},
+    target::RouteSlot,
+};
+use std::{fmt, str::FromStr};
+use url::Host;
 /// The protocol a proxy speaks, and who resolves the name of the origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -102,64 +105,6 @@ impl Scheme {
         SCHEME_VOCABULARIES
             .iter()
             .find_map(|(_, _, number, scheme)| (*number == Some(code)).then_some(*scheme))
-    }
-}
-
-/// A user name and password as raw bytes. Debug shows neither.
-#[derive(Clone)]
-pub struct Credentials {
-    pub(crate) user: Vec<u8>,
-    pub(crate) password: straumr_tls::Zeroizing<Vec<u8>>,
-}
-impl PartialEq for Credentials {
-    fn eq(&self, other: &Self) -> bool {
-        self.user == other.user && *self.password == *other.password
-    }
-}
-impl Eq for Credentials {}
-impl Credentials {
-    /// A Windows account is written `DOMAIN\user` or `user@REALM`.
-    pub fn new(user: impl Into<Vec<u8>>, password: impl Into<Vec<u8>>) -> Self {
-        Self {
-            user: user.into(),
-            password: straumr_tls::Zeroizing::new(password.into()),
-        }
-    }
-}
-impl Credentials {
-    /// Whether the wire format `scheme` fixes can carry this login. SOCKS
-    /// fixes it when the proxy is named, so a bad login is refused before any
-    /// dial. HTTP does not: the proxy's challenge picks Basic, Digest or a
-    /// Windows scheme, each with its own limits, so an HTTP login is checked
-    /// by the scheme that is chosen, when it is chosen.
-    fn check(&self, scheme: Scheme) -> Result<()> {
-        match scheme {
-            Scheme::Http | Scheme::Https => Ok(()),
-            // SOCKS 4 carries a NUL-terminated user and no password, so a
-            // configured password would never be sent.
-            Scheme::Socks4 | Scheme::Socks4a if self.user.contains(&0) => {
-                Err(Error::Invalid(crate::InvalidInput::SocksCredentials))
-            }
-            Scheme::Socks4 | Scheme::Socks4a if !self.password.is_empty() => Err(
-                Error::Unsupported(crate::UnsupportedFeature::Socks4Password),
-            ),
-            Scheme::Socks4 | Scheme::Socks4a => Ok(()),
-            // RFC 1929 gives each field one length octet. It asks for a
-            // password of at least one byte, but curl sends an empty one for
-            // `socks5h://user@host` and servers take it, so that is allowed.
-            Scheme::Socks5 | Scheme::Socks5h => {
-                if (1..=255).contains(&self.user.len()) && self.password.len() <= 255 {
-                    Ok(())
-                } else {
-                    Err(Error::Invalid(crate::InvalidInput::SocksCredentials))
-                }
-            }
-        }
-    }
-}
-impl fmt::Debug for Credentials {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Credentials(***)")
     }
 }
 
@@ -292,38 +237,6 @@ impl Proxy {
     pub fn has_credentials(&self) -> bool {
         self.credentials.is_some()
     }
-    /// The `Proxy-Authorization: Basic` value of these credentials, for a
-    /// client that sends absolute-form requests to the proxy itself.
-    pub fn basic_authorization(&self) -> Result<Option<http::HeaderValue>> {
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        let Some(c) = &self.credentials else {
-            return Ok(None);
-        };
-        // RFC 7617 cannot express these, so the proxy would read another login.
-        if c.user.contains(&b':')
-            || c.user
-                .iter()
-                .chain(c.password.iter())
-                .any(u8::is_ascii_control)
-        {
-            return Err(Error::Invalid(crate::InvalidInput::BasicCredentials));
-        }
-        let mut pair =
-            straumr_tls::Zeroizing::new(Vec::with_capacity(c.user.len() + 1 + c.password.len()));
-        pair.extend_from_slice(&c.user);
-        pair.push(b':');
-        pair.extend_from_slice(&c.password);
-        let mut value =
-            http::HeaderValue::from_str(&format!("Basic {}", STANDARD.encode(pair.as_slice())))
-                .map_err(|_| Error::Invalid(crate::InvalidInput::BasicCredentials))?;
-        value.set_sensitive(true);
-        Ok(Some(value))
-    }
-    /// Basic to send before any challenge. A login Basic cannot express is
-    /// held back, since the challenge may still offer Digest or NTLM.
-    pub(crate) fn preemptive_basic(&self) -> Option<http::HeaderValue> {
-        self.basic_authorization().ok().flatten()
-    }
 }
 impl FromStr for Proxy {
     type Err = Error;
@@ -351,13 +264,6 @@ impl fmt::Debug for Proxy {
 pub enum Route {
     Direct,
     Proxy(Proxy),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum RouteSlot {
-    Http,
-    Https,
-    Fallback,
 }
 
 /// A configured but unreadable proxy must prevent fallback.
@@ -428,199 +334,6 @@ impl ManualProxies {
             ProxySlot::Set(proxy) => Ok(vec![Route::Proxy(proxy.clone())]),
             ProxySlot::Unreadable => Err(unreadable(slot)),
             ProxySlot::Unset => Ok(vec![Route::Direct]),
-        }
-    }
-}
-
-/// The destination scheme, independent of the protocol spoken by the proxy.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TargetScheme {
-    Http,
-    Https,
-    Ws,
-    Wss,
-    Other(String),
-}
-impl TargetScheme {
-    pub(crate) fn parse(scheme: &str) -> Result<Self> {
-        if scheme.is_empty() || !scheme.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return Err(Error::Invalid(crate::InvalidInput::TargetScheme));
-        }
-        let scheme = scheme.to_ascii_lowercase();
-        Ok(match scheme.as_str() {
-            "http" => Self::Http,
-            "https" => Self::Https,
-            "ws" => Self::Ws,
-            "wss" => Self::Wss,
-            _ => Self::Other(scheme),
-        })
-    }
-
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::Http => "http",
-            Self::Https => "https",
-            Self::Ws => "ws",
-            Self::Wss => "wss",
-            Self::Other(scheme) => scheme,
-        }
-    }
-
-    fn slot(&self) -> RouteSlot {
-        match self {
-            Self::Http | Self::Ws => RouteSlot::Http,
-            Self::Https | Self::Wss => RouteSlot::Https,
-            Self::Other(_) => RouteSlot::Fallback,
-        }
-    }
-}
-
-/// What a route is chosen for: a scheme, a host and a port.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Target {
-    scheme: TargetScheme,
-    pub(crate) host: Host<String>,
-    pub(crate) port: u16,
-    pub(crate) path: String,
-}
-impl Target {
-    /// A target with no URL, such as `("imap", "mail.example", 143)`.
-    pub fn new(scheme: &str, host: &str, port: u16) -> Result<Self> {
-        let scheme = TargetScheme::parse(scheme)?;
-        if port == 0 {
-            return Err(Error::Invalid(crate::InvalidInput::TargetPort));
-        }
-        Ok(Self {
-            scheme,
-            host: parse_host(host).ok_or(Error::Invalid(crate::InvalidInput::TargetHost))?,
-            port,
-            path: "/".into(),
-        })
-    }
-    pub fn from_url(url: &Url) -> Result<Self> {
-        let mut target = Self::new(
-            url.scheme(),
-            url.host_str()
-                .ok_or(Error::Invalid(crate::InvalidInput::TargetHost))?,
-            url.port_or_known_default()
-                .ok_or(Error::Invalid(crate::InvalidInput::TargetPort))?,
-        )?;
-        target.path = url.path().into();
-        Ok(target)
-    }
-    pub fn parse(url: &str) -> Result<Self> {
-        Self::from_url(
-            &Url::parse(url).map_err(|_| Error::Invalid(crate::InvalidInput::TargetUrl))?,
-        )
-    }
-    pub fn scheme(&self) -> &TargetScheme {
-        &self.scheme
-    }
-    /// The host without brackets.
-    pub fn host(&self) -> String {
-        bare(&self.host)
-    }
-    pub fn port(&self) -> u16 {
-        self.port
-    }
-    pub(crate) fn ip(&self) -> Option<IpAddr> {
-        ip(&self.host)
-    }
-    pub(crate) fn at_address(&self, address: std::net::SocketAddr) -> Result<Self> {
-        if address.port() == 0 {
-            return Err(Error::Invalid(crate::InvalidInput::TargetPort));
-        }
-        let host = match address.ip() {
-            IpAddr::V4(ip) => Host::Ipv4(ip),
-            IpAddr::V6(ip) => Host::Ipv6(ip),
-        };
-        Ok(Self {
-            host,
-            port: address.port(),
-            ..self.clone()
-        })
-    }
-
-    /// What a PAC script may see. Never userinfo, a query or a fragment, and
-    /// only the origin of a secure URL.
-    #[cfg(any(
-        test,
-        windows,
-        target_os = "macos",
-        feature = "pac",
-        straumr_check_macos
-    ))]
-    pub(crate) fn pac_url(&self) -> String {
-        let (path, default) = match self.scheme {
-            TargetScheme::Http | TargetScheme::Ws => (self.path.as_str(), 80),
-            TargetScheme::Https | TargetScheme::Wss => ("/", 443),
-            TargetScheme::Other(_) => ("/", 0),
-        };
-        if self.port == default {
-            format!("{}://{}{path}", self.scheme().as_str(), self.host)
-        } else {
-            format!(
-                "{}://{}:{}{path}",
-                self.scheme().as_str(),
-                self.host,
-                self.port
-            )
-        }
-    }
-}
-impl fmt::Debug for Target {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Target({}://{}:{})",
-            self.scheme().as_str(),
-            self.host,
-            self.port
-        )
-    }
-}
-
-pub(crate) fn ip(host: &Host<String>) -> Option<IpAddr> {
-    match host {
-        Host::Ipv4(v4) => Some(IpAddr::V4(*v4)),
-        // ::ffff:10.0.0.1 is the same peer as 10.0.0.1.
-        Host::Ipv6(v6) => Some(IpAddr::V6(*v6).to_canonical()),
-        Host::Domain(_) => None,
-    }
-}
-pub(crate) fn bare(host: &Host<String>) -> String {
-    match host {
-        Host::Domain(d) => d.clone(),
-        Host::Ipv4(v4) => v4.to_string(),
-        Host::Ipv6(v6) => v6.to_string(),
-    }
-}
-/// A bare or bracketed host. IDNA and IPv4 shorthand are normalized, so
-/// nothing that could split a request line or a SOCKS field gets through.
-pub(crate) fn parse_host(text: &str) -> Option<Host<String>> {
-    if let Ok(v6) = text.parse::<std::net::Ipv6Addr>() {
-        return Some(Host::Ipv6(v6));
-    }
-    match Host::parse(text).ok()? {
-        Host::Domain(d) if d.trim_end_matches('.').is_empty() || d.len() > 255 => None,
-        host => Some(host),
-    }
-}
-/// `host`, `host:port`, `[v6]`, `[v6]:port` or a bare IPv6 address.
-pub(crate) fn split_port(text: &str) -> Option<(&str, Option<u16>)> {
-    if text.parse::<std::net::Ipv6Addr>().is_ok() {
-        return Some((text, None));
-    }
-    let after_bracket = text.rfind(']').map_or(0, |i| i + 1);
-    match text[after_bracket..].rfind(':') {
-        None => Some((text, None)),
-        Some(i) => {
-            let (host, port) = text.split_at(after_bracket + i);
-            let port = &port[1..];
-            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            Some((host, Some(port.parse().ok().filter(|p| *p != 0)?)))
         }
     }
 }
@@ -756,21 +469,5 @@ mod tests {
                 .is_err()
         );
         assert!(socks4.with_credentials(Credentials::new("u", "")).is_ok());
-    }
-    #[test]
-    fn scripts_see_no_secrets() {
-        let see = |u| Target::parse(u).unwrap().pac_url();
-        assert_eq!(see("https://u:p@h.x/secret?token=1"), "https://h.x/");
-        assert_eq!(
-            see("http://u:p@h.x:81/path?token=1#f"),
-            "http://h.x:81/path"
-        );
-        assert_eq!(see("wss://[::1]/x"), "wss://[::1]/");
-        assert_eq!(
-            Target::new("imap", "mail.x", 143).unwrap().pac_url(),
-            "imap://mail.x:143/"
-        );
-        assert!(Target::new("imap", "a\r\nb", 143).is_err());
-        assert!(Target::new("imap", "a\0b", 143).is_err());
     }
 }

@@ -1,3 +1,69 @@
+//! Host syntax and classification shared by routes, bypass and login policy.
+use std::net::IpAddr;
+use url::Host;
+
+pub(crate) enum Loopback {
+    Literal,
+    Localhost,
+}
+
+pub(crate) fn loopback(host: &Host<String>) -> Option<Loopback> {
+    match host {
+        Host::Domain(name) => {
+            let name = name.strip_suffix('.').unwrap_or(name);
+            (name == "localhost" || name.ends_with(".localhost")).then_some(Loopback::Localhost)
+        }
+        _ => ip(host)
+            .filter(IpAddr::is_loopback)
+            .map(|_| Loopback::Literal),
+    }
+}
+
+pub(crate) fn ip(host: &Host<String>) -> Option<IpAddr> {
+    match host {
+        Host::Ipv4(v4) => Some(IpAddr::V4(*v4)),
+        // ::ffff:10.0.0.1 is the same peer as 10.0.0.1.
+        Host::Ipv6(v6) => Some(IpAddr::V6(*v6).to_canonical()),
+        Host::Domain(_) => None,
+    }
+}
+pub(crate) fn bare(host: &Host<String>) -> String {
+    match host {
+        Host::Domain(d) => d.clone(),
+        Host::Ipv4(v4) => v4.to_string(),
+        Host::Ipv6(v6) => v6.to_string(),
+    }
+}
+/// A bare or bracketed host. IDNA and IPv4 shorthand are normalized, so
+/// nothing that could split a request line or a SOCKS field gets through.
+pub(crate) fn parse_host(text: &str) -> Option<Host<String>> {
+    if let Ok(v6) = text.parse::<std::net::Ipv6Addr>() {
+        return Some(Host::Ipv6(v6));
+    }
+    match Host::parse(text).ok()? {
+        Host::Domain(d) if d.trim_end_matches('.').is_empty() || d.len() > 255 => None,
+        host => Some(host),
+    }
+}
+/// `host`, `host:port`, `[v6]`, `[v6]:port` or a bare IPv6 address.
+pub(crate) fn split_port(text: &str) -> Option<(&str, Option<u16>)> {
+    if text.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Some((text, None));
+    }
+    let after_bracket = text.rfind(']').map_or(0, |i| i + 1);
+    match text[after_bracket..].rfind(':') {
+        None => Some((text, None)),
+        Some(i) => {
+            let (host, port) = text.split_at(after_bracket + i);
+            let port = &port[1..];
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some((host, Some(port.parse().ok().filter(|p| *p != 0)?)))
+        }
+    }
+}
+
 /// A DNS label match. Callers normalize names according to their own syntax.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HostPattern {
@@ -22,6 +88,25 @@ impl HostPattern {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_names_are_distinct_from_addresses() {
+        for name in ["localhost", "name.localhost.", "LOCALHOST."] {
+            assert!(matches!(
+                loopback(&parse_host(name).unwrap()),
+                Some(Loopback::Localhost)
+            ));
+        }
+        for address in ["127.1", "[::1]", "::ffff:127.0.0.1"] {
+            assert!(matches!(
+                loopback(&parse_host(address).unwrap()),
+                Some(Loopback::Literal)
+            ));
+        }
+        for remote in ["notlocalhost", "localhost.test", "192.0.2.1"] {
+            assert!(loopback(&parse_host(remote).unwrap()).is_none());
+        }
+    }
 
     #[test]
     fn apex_policy_and_label_boundary() {

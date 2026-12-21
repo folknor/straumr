@@ -2,170 +2,13 @@
 //!
 //! A session is one nonce from the proxy. It is kept with the login so that
 //! later requests and tunnels answer without a 407 first, counting up `nc`.
+use super::Challenges;
 use crate::{Credentials, Error, Result};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use straumr_tls::{
     hash::{Digest, Sha256, legacy::Md5},
     tls::EntropySource,
 };
-
-/// One challenge of a `Proxy-Authenticate` field.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Challenge {
-    /// Lowercase.
-    pub scheme: String,
-    pub token68: Option<String>,
-    /// Names lowercase, values unquoted.
-    pub params: Vec<(String, String)>,
-}
-impl Challenge {
-    fn param(&self, name: &str) -> Option<&str> {
-        self.params
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v.as_str())
-    }
-}
-
-fn tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-}
-fn t68char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"-._~+/".contains(&b)
-}
-
-pub(crate) fn offers_basic(value: &[u8]) -> bool {
-    parse(value).is_some_and(|challenges| challenges.iter().any(|c| c.scheme == "basic"))
-}
-
-/// Every challenge in one field value, RFC 9110 section 11.6.1. None when
-/// the value does not follow the grammar.
-fn parse(value: &[u8]) -> Option<Vec<Challenge>> {
-    let mut at = 0;
-    let ows = |at: &mut usize| {
-        while value.get(*at).is_some_and(|b| matches!(b, b' ' | b'\t')) {
-            *at += 1;
-        }
-    };
-    let token = |at: &mut usize| {
-        let start = *at;
-        while value.get(*at).copied().is_some_and(tchar) {
-            *at += 1;
-        }
-        std::str::from_utf8(&value[start..*at])
-            .unwrap_or_default()
-            .to_owned()
-    };
-    // An auth-param starting here, which leaves `at` past it.
-    let param = |at: &mut usize| -> Option<Option<(String, String)>> {
-        let start = *at;
-        let name = token(at);
-        ows(at);
-        if name.is_empty() || value.get(*at) != Some(&b'=') {
-            *at = start;
-            return Some(None);
-        }
-        *at += 1;
-        ows(at);
-        let text = if value.get(*at) == Some(&b'"') {
-            *at += 1;
-            let mut text = Vec::new();
-            loop {
-                match *value.get(*at)? {
-                    b'"' => break,
-                    b'\\' => {
-                        *at += 1;
-                        text.push(*value.get(*at)?);
-                    }
-                    b => text.push(b),
-                }
-                *at += 1;
-            }
-            *at += 1;
-            String::from_utf8(text).ok()?
-        } else {
-            let v = token(at);
-            if v.is_empty() {
-                // Not a parameter: token68 padding.
-                *at = start;
-                return Some(None);
-            }
-            v
-        };
-        Some(Some((name.to_ascii_lowercase(), text)))
-    };
-    let mut out: Vec<Challenge> = Vec::new();
-    'challenges: loop {
-        while value
-            .get(at)
-            .is_some_and(|b| matches!(b, b' ' | b'\t' | b','))
-        {
-            at += 1;
-        }
-        if at == value.len() {
-            return Some(out);
-        }
-        let scheme = token(&mut at);
-        if scheme.is_empty() {
-            return None;
-        }
-        let mut challenge = Challenge {
-            scheme: scheme.to_ascii_lowercase(),
-            token68: None,
-            params: Vec::new(),
-        };
-        let spaced = value.get(at) == Some(&b' ');
-        ows(&mut at);
-        if spaced && at < value.len() && value[at] != b',' {
-            match param(&mut at)? {
-                Some(first) => {
-                    challenge.params.push(first);
-                    // More parameters follow commas, until a new scheme.
-                    loop {
-                        let back = at;
-                        ows(&mut at);
-                        if value.get(at) != Some(&b',') {
-                            at = back;
-                            break;
-                        }
-                        while value
-                            .get(at)
-                            .is_some_and(|b| matches!(b, b' ' | b'\t' | b','))
-                        {
-                            at += 1;
-                        }
-                        match param(&mut at)? {
-                            Some(p) => challenge.params.push(p),
-                            None => {
-                                out.push(challenge);
-                                continue 'challenges;
-                            }
-                        }
-                    }
-                }
-                None => {
-                    let start = at;
-                    while value.get(at).copied().is_some_and(t68char) {
-                        at += 1;
-                    }
-                    while value.get(at) == Some(&b'=') {
-                        at += 1;
-                    }
-                    if at == start {
-                        return None;
-                    }
-                    challenge.token68 =
-                        Some(String::from_utf8_lossy(&value[start..at]).into_owned());
-                }
-            }
-        }
-        ows(&mut at);
-        if at < value.len() && value[at] != b',' {
-            return None;
-        }
-        out.push(challenge);
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hash {
@@ -212,61 +55,58 @@ impl std::fmt::Debug for Session {
 impl Session {
     /// The best Digest challenge this supports, with whether it says the
     /// last nonce went stale. None when Digest is not offered in a usable way.
-    pub fn pick<'a>(fields: impl Iterator<Item = &'a [u8]>) -> Option<(Self, bool)> {
+    pub fn pick(offers: &Challenges) -> Option<(Self, bool)> {
         let mut best: Option<(Self, bool)> = None;
-        for value in fields {
-            // A field that cannot be read offers nothing we could answer.
-            for c in parse(value).unwrap_or_default() {
-                if c.scheme != "digest" {
-                    continue;
-                }
-                let (Some(realm), Some(nonce)) = (c.param("realm"), c.param("nonce")) else {
-                    continue;
-                };
-                // Echoed back in our header, so each must fit in one. An offer
-                // that cannot be answered is passed over like any other.
-                let echoable = |v: &str| v.bytes().all(|b| (0x20..0x7f).contains(&b) || b == b'\t');
-                if !echoable(realm) || !echoable(nonce) || !c.param("opaque").is_none_or(echoable) {
-                    continue;
-                }
-                // Only `auth`: RFC 2069's form without qop has no client nonce.
-                let auth = c
-                    .param("qop")
-                    .is_some_and(|q| q.split(',').any(|t| t.trim().eq_ignore_ascii_case("auth")));
-                let algorithm = c.param("algorithm").unwrap_or("MD5").to_ascii_uppercase();
-                let (hash, sess) = match algorithm.as_str() {
-                    "MD5" => (Hash::Md5, false),
-                    "MD5-SESS" => (Hash::Md5, true),
-                    "SHA-256" => (Hash::Sha256, false),
-                    "SHA-256-SESS" => (Hash::Sha256, true),
-                    _ => continue,
-                };
-                let charset = c.param("charset").unwrap_or("UTF-8");
-                if !auth || !charset.eq_ignore_ascii_case("UTF-8") {
-                    continue;
-                }
-                let session = Self {
-                    realm: realm.to_owned(),
-                    nonce: nonce.to_owned(),
-                    opaque: c.param("opaque").map(str::to_owned),
-                    hash,
-                    sess,
-                    userhash: c
-                        .param("userhash")
-                        .is_some_and(|v| v.eq_ignore_ascii_case("true")),
-                    nc: AtomicU32::new(0),
-                    proven: AtomicBool::new(false),
-                    renewed: false,
-                };
-                let stale = c
-                    .param("stale")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-                if best
-                    .as_ref()
-                    .is_none_or(|(b, _)| b.hash == Hash::Md5 && hash == Hash::Sha256)
-                {
-                    best = Some((session, stale));
-                }
+        for c in &offers.list {
+            if c.scheme != "digest" {
+                continue;
+            }
+            let (Some(realm), Some(nonce)) = (c.param("realm"), c.param("nonce")) else {
+                continue;
+            };
+            // Echoed back in our header, so each must fit in one. An offer
+            // that cannot be answered is passed over like any other.
+            let echoable = |v: &str| v.bytes().all(|b| (0x20..0x7f).contains(&b) || b == b'\t');
+            if !echoable(realm) || !echoable(nonce) || !c.param("opaque").is_none_or(echoable) {
+                continue;
+            }
+            // Only `auth`: RFC 2069's form without qop has no client nonce.
+            let auth = c
+                .param("qop")
+                .is_some_and(|q| q.split(',').any(|t| t.trim().eq_ignore_ascii_case("auth")));
+            let algorithm = c.param("algorithm").unwrap_or("MD5").to_ascii_uppercase();
+            let (hash, sess) = match algorithm.as_str() {
+                "MD5" => (Hash::Md5, false),
+                "MD5-SESS" => (Hash::Md5, true),
+                "SHA-256" => (Hash::Sha256, false),
+                "SHA-256-SESS" => (Hash::Sha256, true),
+                _ => continue,
+            };
+            let charset = c.param("charset").unwrap_or("UTF-8");
+            if !auth || !charset.eq_ignore_ascii_case("UTF-8") {
+                continue;
+            }
+            let session = Self {
+                realm: realm.to_owned(),
+                nonce: nonce.to_owned(),
+                opaque: c.param("opaque").map(str::to_owned),
+                hash,
+                sess,
+                userhash: c
+                    .param("userhash")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true")),
+                nc: AtomicU32::new(0),
+                proven: AtomicBool::new(false),
+                renewed: false,
+            };
+            let stale = c
+                .param("stale")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            if best
+                .as_ref()
+                .is_none_or(|(b, _)| b.hash == Hash::Md5 && hash == Hash::Sha256)
+            {
+                best = Some((session, stale));
             }
         }
         best
@@ -292,7 +132,7 @@ impl Session {
                 straumr_diagnostics::report!(straumr_diagnostics::Event::EntropyUnavailable);
             })
             .map_err(Error::Entropy)?;
-        let cnonce: String = cnonce.iter().map(|b| format!("{b:02x}")).collect();
+        let cnonce = crate::util::hex(&cnonce);
         // A shared session assigns unique counts, but concurrent requests can
         // arrive out of order. Squid with nonce_strictness enabled rejects them.
         let nc = self.nc.fetch_add(1, Relaxed).wrapping_add(1);
@@ -417,14 +257,14 @@ mod tests {
 
     fn field(value: &http::HeaderValue, name: &str) -> String {
         let text = value.to_str().unwrap().strip_prefix("Digest ").unwrap();
-        let c = &parse(format!("Digest {text}").as_bytes()).unwrap()[0];
+        let c = &crate::auth::challenge::parse(format!("Digest {text}").as_bytes()).unwrap()[0];
         c.param(name).unwrap().to_owned()
     }
 
     #[test]
     fn rfc_7616_section_3_9_1() {
         let login = Credentials::new("Mufasa", "Circle of Life");
-        let (sha, stale) = Session::pick([RFC_7616].into_iter()).unwrap();
+        let (sha, stale) = Session::pick(&Challenges::new([RFC_7616])).unwrap();
         assert!(!stale);
         assert_eq!(sha.hash, Hash::Sha256, "SHA-256 is preferred");
         let v = sha
@@ -452,7 +292,7 @@ mod tests {
             .rposition(|w| w == b", Digest ")
             .unwrap()
             + 2..];
-        let (md5, _) = Session::pick([md5].into_iter()).unwrap();
+        let (md5, _) = Session::pick(&Challenges::new([md5])).unwrap();
         assert_eq!(md5.hash, Hash::Md5);
         let v = md5
             .answer(&login, "GET", "/dir/index.html", 1, CNONCE)
@@ -466,7 +306,7 @@ mod tests {
             opaque=\"HRPCssKJSGjCrkzDg8OhwpzCiGPChXYjwrI2QmXDnsOS\", charset=UTF-8, userhash=true, \
             Digest realm=\"api@example.org\", qop=\"auth\", algorithm=SHA-256, userhash=true, \
             nonce=\"5TsQWLVdgBdmrQ0XsxbDODV+57QdFR34I9HAbC/RVvkK\"";
-        let (s, _) = Session::pick([&challenge[..]].into_iter()).unwrap();
+        let (s, _) = Session::pick(&Challenges::new([&challenge[..]])).unwrap();
         assert!(
             s.userhash && s.hash == Hash::Sha256,
             "SHA-512-256 is skipped"
@@ -492,7 +332,7 @@ mod tests {
     #[test]
     fn sess_counts_and_stale() {
         let c = b"Digest realm=\"r\", nonce=\"n\", qop=\"auth\", algorithm=MD5-sess, stale=TRUE";
-        let (s, stale) = Session::pick([&c[..]].into_iter()).unwrap();
+        let (s, stale) = Session::pick(&Challenges::new([&c[..]])).unwrap();
         assert!(stale && s.sess);
         let login = Credentials::new("u", "p");
         let ha1 = Hash::Md5.hex(&[Hash::Md5.hex(&[b"u:r:p"]).as_bytes(), b":n:c"]);
@@ -518,21 +358,10 @@ mod tests {
             b"Basic realm=\"r\"",
         ] {
             assert!(
-                Session::pick([c].into_iter()).is_none(),
+                Session::pick(&Challenges::new([c])).is_none(),
                 "{}",
                 String::from_utf8_lossy(c)
             );
         }
-    }
-    #[test]
-    fn challenge_grammar() {
-        let list = parse(b"Negotiate, NTLM TlRMTVNTUAAC==, Basic realm=\"a, \\\"b\\\"\", Digest nonce=x,qop=auth").unwrap();
-        let schemes: Vec<_> = list.iter().map(|c| c.scheme.as_str()).collect();
-        assert_eq!(schemes, ["negotiate", "ntlm", "basic", "digest"]);
-        assert_eq!(list[1].token68.as_deref(), Some("TlRMTVNTUAAC=="));
-        assert_eq!(list[2].param("realm"), Some("a, \"b\""));
-        assert_eq!(list[3].param("qop"), Some("auth"));
-        assert!(parse(b"Basic realm=\"open").is_none());
-        assert!(parse(b"=").is_none());
     }
 }

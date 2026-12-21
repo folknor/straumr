@@ -1,6 +1,8 @@
 //! Keeps a rejected password from being sent again until the account locks.
 use crate::{
-    Credentials, Error, Proxy, Result, auth::LoginVerdict, digest::Session, proxy::ProxyAddr,
+    Credentials, Error, Proxy, Result,
+    auth::{LoginVerdict, Session},
+    proxy::ProxyAddr,
 };
 use async_lock::{Mutex as Gate, MutexGuardArc};
 use std::{
@@ -313,7 +315,15 @@ mod tests {
                     permit.sending().unwrap();
                 }
                 permit.answered();
-                permit.record(&LoginVerdict::judge(status, sent, None, std::iter::empty));
+                permit.record(&LoginVerdict::judge(
+                    status,
+                    if sent {
+                        crate::auth::Sent::Credentials
+                    } else {
+                        crate::auth::Sent::Anonymous
+                    },
+                    &crate::auth::Challenges::default(),
+                ));
                 assert!(permit.entry.lock().not_before.is_none());
                 drop(permit);
                 let held = poll_once(logins.admit(&proxy))

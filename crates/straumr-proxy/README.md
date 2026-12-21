@@ -158,4 +158,7 @@ reply and a failed TLS handshake with a proxy that answered are final. A
 direct route is used only where the list of routes has one.
 
 The handshake itself is `Handshake`, which does no IO. `drive` runs it on a
-stream of your own.
+stream of your own. A caller driving it directly must send the current
+request before supplying reply bytes and respect the maximum in
+`Step::Receive`. A handshake error is terminal (`Step::Failed`). The total
+reply budget includes all login rounds and reconnects.

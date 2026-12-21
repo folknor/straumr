@@ -1,7 +1,7 @@
 //! The proxy settings of the operating system or desktop. Reading and parsing
 //! are apart, so every format is tested on every host.
-use crate::proxy::{RouteSlot, Vocabulary};
 use crate::{Bypass, ManualProxies, Proxy, ProxySlot, Result, Route, Scheme, Target};
+use crate::{proxy::Vocabulary, target::RouteSlot};
 use std::time::Duration;
 
 #[cfg(any(target_os = "macos", straumr_check_macos))]

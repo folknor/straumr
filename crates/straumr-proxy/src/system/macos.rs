@@ -1,6 +1,6 @@
 //! macOS System Configuration, as `scutil --proxy` prints it.
 use super::{Origin, PacSource, SystemSettings};
-use crate::proxy::RouteSlot;
+use crate::target::RouteSlot;
 use crate::{Bypass, Dialect, proxy::Vocabulary};
 use std::collections::BTreeMap;
 

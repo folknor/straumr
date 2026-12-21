@@ -1,21 +1,22 @@
 //! Takes a target through its routes to an open stream.
 use crate::{
     Error, Handshake, Limits, LoginProvider, Proxy, Resolver, Result, Route, Target, TlsPolicy,
-    handshake::{Progress, handshake_io_error, poll_drive},
+    down::DownList,
+    drive::{Progress, handshake_io_error, poll_drive},
+    forward::{Forward, Mode},
+    host::bare,
     logins::{Logins, Permit},
-    proxy::bare,
     socket::{Driver, Socket, dial, resolve},
     tls::{TlsStream, is_certificate_error},
 };
 use futures_lite::{AsyncRead, AsyncWrite, future};
 use std::{
-    collections::HashMap,
     fmt, io,
     net::{SocketAddr, TcpStream},
     pin::Pin,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc,
+        atomic::{AtomicU8, Ordering::Relaxed},
     },
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -30,7 +31,7 @@ type Observer = dyn Fn(&Target, &Error) + Send + Sync;
 struct Shared {
     logins: Logins,
     /// Proxies that could not be reached, and when.
-    down: Mutex<HashMap<crate::proxy::ProxyAddr, Instant>>,
+    down: DownList,
 }
 
 /// Opens connections along the routes a `Resolver` chooses. Clones share what
@@ -67,48 +68,103 @@ impl Default for ProxyConnector {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Budget {
+    Full,
+    /// The HTTP request imposed an earlier deadline.
+    Shared,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct Plan {
     pub end: Instant,
-    pub full_budget: bool,
-    pub forward: bool,
+    pub budget: Budget,
+    pub mode: Mode,
 }
+
 impl Plan {
     fn tunnel(end: Instant) -> Self {
         Self {
             end,
-            full_budget: true,
-            forward: false,
+            budget: Budget::Full,
+            mode: Mode::Tunnel,
+        }
+    }
+
+    fn share(self, now: Instant, remaining: usize) -> Self {
+        let count = u32::try_from(remaining).unwrap_or(u32::MAX);
+        Self {
+            end: now + self.end.saturating_duration_since(now) / count,
+            ..self
         }
     }
 }
-#[cfg_attr(
-    not(feature = "http-connector"),
-    expect(dead_code, reason = "Only the HTTP integration consumes this state")
-)]
-pub(crate) struct Forward {
-    /// Sent with the request, unless a Digest nonce answers it instead.
-    pub auth: Option<http::HeaderValue>,
-    pub permit: Option<Permit>,
-    pub basic_error: Option<Error>,
-    pub digest: Option<(Arc<crate::digest::Session>, crate::Credentials)>,
+
+enum Failure {
+    Retry(Error),
+    Final(Error),
 }
+
 type Opened = (Tunnel, Option<Forward>);
 
-/// How far an attempt came. It outlives the attempt when time runs out.
-///
-/// It is deliberately not copied onto the returned `Error`: it describes the
-/// whole attempt's history (TLS bytes, earlier legs, a remembered SOCKS
-/// refusal replacing later silence), and every decision that needs it,
-/// falling through to the next route and marking a proxy down, is made here
-/// before the error leaves. It cannot answer whether an HTTP request was sent.
+/// Progress survives cancellation, reconnects and retries of SOCKS addresses.
+/// TLS can send a byte before the proxy stream is ready. That forbids
+/// fallback even when a failed TLS handshake still marks the proxy down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Reach {
+    NotStarted,
+    Dialing,
+    TlsAnswered,
+    ProxyReady,
+    Answered,
+}
+
+#[derive(Default)]
+struct ProgressMark(AtomicU8);
+
+impl ProgressMark {
+    fn advance(&self, next: Reach) {
+        self.0.fetch_max(next as u8, Relaxed);
+    }
+    fn get(&self) -> Reach {
+        match self.0.load(Relaxed) {
+            0 => Reach::NotStarted,
+            1 => Reach::Dialing,
+            2 => Reach::TlsAnswered,
+            3 => Reach::ProxyReady,
+            4 => Reach::Answered,
+            _ => unreachable!("only Reach discriminants are stored"),
+        }
+    }
+}
+
 #[derive(Default)]
 struct AttemptProgress {
-    contacted: AtomicBool,
-    proxy_ready: AtomicBool,
-    /// The proxy sent a byte, in TLS or after it.
-    answered: Arc<AtomicBool>,
+    reach: Arc<ProgressMark>,
     /// The first refusal, while other addresses of the origin are tried.
-    refusal: Mutex<Option<Error>>,
+    refusal: Option<Error>,
+}
+
+impl Error {
+    fn marks_down(&self, reach: Reach, budget: Budget) -> bool {
+        self.unreachable()
+            && matches!(reach, Reach::Dialing | Reach::TlsAnswered)
+            && (budget != Budget::Shared || !matches!(self, Error::Timeout))
+    }
+
+    fn fallback(self, reach: Reach, refusal: Option<Error>) -> Failure {
+        if !self.unreachable() {
+            Failure::Final(self)
+        } else if let Some(refusal) = refusal {
+            // A refusal is worth more than the silence after it.
+            Failure::Final(refusal)
+        } else if matches!(reach, Reach::TlsAnswered | Reach::Answered) {
+            Failure::Final(self)
+        } else {
+            Failure::Retry(self)
+        }
+    }
 }
 
 pub(crate) async fn until<T>(
@@ -177,7 +233,6 @@ impl ProxyConnector {
         self.limits = limits;
         self
     }
-    /// How an `https://` proxy is authenticated.
     /// How long an unreachable proxy is moved behind other proxies.
     pub fn with_down_ttl(mut self, ttl: Duration) -> Self {
         self.down_ttl = ttl;
@@ -196,6 +251,7 @@ impl ProxyConnector {
         self
     }
 
+    /// How an `https://` proxy is authenticated.
     pub fn with_proxy_tls(mut self, policy: TlsPolicy) -> Self {
         self.proxy_tls = policy;
         self
@@ -311,181 +367,94 @@ impl ProxyConnector {
         keepalive: Option<Duration>,
         plan: Plan,
     ) -> Result<Opened> {
-        let end = plan.end;
-        let routes = until(self.clock.as_ref(), end, self.lookup(target)).await?;
-        let routes = self.order(routes);
+        let mut routes = until(self.clock.as_ref(), plan.end, self.lookup(target)).await?;
+        self.shared
+            .down
+            .order(&mut routes, self.clock.now(), self.down_ttl);
         let asked = match address {
             Some(a) => target.at_address(a)?,
             None => target.clone(),
         };
-        let mut left = routes.len();
         let mut last = Error::Timeout;
-        for route in routes {
-            let now = self.clock.now();
-            let share = now
-                + end.saturating_duration_since(now)
-                    / u32::try_from(left.max(1)).unwrap_or(u32::MAX);
-            left -= 1;
-            let error = match &route {
-                Route::Direct => {
-                    let attempt = async {
-                        let list = resolve(&bare(&asked.host), asked.port)
-                            .await
-                            .map_err(Error::OriginDial)?;
-                        let socket = dial(list, reactor, keepalive)
-                            .await
-                            .map_err(Error::OriginDial)?;
-                        Ok((Tunnel(Inner::Tcp(socket)), None))
-                    };
-                    match until(self.clock.as_ref(), share, attempt).await {
-                        Ok(tunnel) => return Ok(tunnel),
-                        Err(e) => e,
-                    }
-                }
-                Route::Proxy(proxy) => {
-                    let seen = AttemptProgress::default();
-                    let attempt = async {
-                        if plan.forward
-                            && matches!(proxy.scheme, crate::Scheme::Http | crate::Scheme::Https)
-                            && !self
-                                .provider
-                                .as_ref()
-                                .is_some_and(|provider| provider.wants(proxy))
-                            && proxy
-                                .headers
-                                .iter()
-                                .all(|(name, _)| name == http::header::PROXY_AUTHORIZATION)
-                        {
-                            if proxy.headers.len() > 1 {
-                                return Err(Error::Invalid(
-                                    crate::InvalidInput::DuplicateProxyAuthorization,
-                                ));
-                            }
-                            let mut digest = None;
-                            let mut basic_error = None;
-                            let (auth, permit) = match proxy.headers.first() {
-                                Some((_, header)) => (Some(header.clone()), None),
-                                None => {
-                                    let permit = self
-                                        .shared
-                                        .logins
-                                        .admit_with_clock(proxy, &self.clock, self.login_backoff)
-                                        .await?;
-                                    // Once the proxy has asked for Digest,
-                                    // the password is not sent as Basic.
-                                    digest = permit
-                                        .as_ref()
-                                        .and_then(Permit::session)
-                                        .zip(proxy.credentials.clone());
-                                    let basic = match digest {
-                                        Some(_) => None,
-                                        None => match proxy.basic_authorization() {
-                                            Ok(value) => value,
-                                            Err(error) => {
-                                                basic_error = Some(error);
-                                                None
-                                            }
-                                        },
-                                    };
-                                    (basic, permit)
-                                }
-                            };
-                            seen.contacted.store(true, Relaxed);
-                            let io = self.reach(proxy, reactor, keepalive, &seen).await?;
-                            seen.proxy_ready.store(true, Relaxed);
-                            Ok((
-                                io,
-                                Some(Forward {
-                                    auth,
-                                    permit,
-                                    basic_error,
-                                    digest,
-                                }),
-                            ))
-                        } else {
-                            self.attempt(proxy, &asked, reactor, keepalive, &seen)
-                                .await
-                                .map(|io| (io, None))
-                        }
-                    };
-                    let e = match until(self.clock.as_ref(), share, attempt).await {
-                        Ok(tunnel) => {
-                            self.down().remove(&proxy.address());
-                            return Ok(tunnel);
-                        }
-                        Err(e) => e,
-                    };
-                    let silent = e.unreachable();
-                    if silent
-                        && seen.contacted.load(Relaxed)
-                        && !seen.proxy_ready.load(Relaxed)
-                        && (plan.full_budget || !matches!(e, Error::Timeout))
-                    {
-                        self.mark_down(proxy);
-                        straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyMarkedDown);
-                    }
-                    if !silent || seen.answered.load(Relaxed) {
-                        // A refusal is worth more than the silence after it.
-                        let refusal = seen.refusal.into_inner();
-                        let error = match refusal.unwrap_or_else(std::sync::PoisonError::into_inner)
-                        {
-                            Some(refusal) if silent => refusal,
-                            _ => e,
-                        };
-                        straumr_diagnostics::report!(route_failure(true, &error));
-                        return Err(error);
-                    }
-                    e
-                }
+        for (index, route) in routes.iter().enumerate() {
+            let share = plan.share(self.clock.now(), routes.len() - index);
+            let failure = match self.attempt(route, &asked, reactor, keepalive, share).await {
+                Ok(opened) => return Ok(opened),
+                Err(failure) => failure,
             };
-            straumr_diagnostics::report!(route_failure(matches!(route, Route::Proxy(_)), &error));
-            last = error;
+            let error = match &failure {
+                Failure::Retry(e) | Failure::Final(e) => e,
+            };
+            straumr_diagnostics::report!(route_failure(matches!(route, Route::Proxy(_)), error));
+            match failure {
+                Failure::Final(error) => return Err(error),
+                Failure::Retry(error) => last = error,
+            }
         }
         Err(last)
     }
-    fn down(&self) -> std::sync::MutexGuard<'_, HashMap<crate::proxy::ProxyAddr, Instant>> {
-        let mut down = crate::util::lock(&self.shared.down);
-        let now = self.clock.now();
-        down.retain(|_, at| now.saturating_duration_since(*at) < self.down_ttl);
-        down
-    }
-    fn mark_down(&self, proxy: &Proxy) {
-        let key = proxy.address();
-        let mut down = self.down();
-        if down.len() >= crate::tuning::DOWN_CAPACITY
-            && !down.contains_key(&key)
-            && let Some(oldest) = down
-                .iter()
-                .min_by_key(|(_, at)| *at)
-                .map(|(key, _)| key.clone())
-        {
-            down.remove(&oldest);
-        }
-        down.insert(key, self.clock.now());
-    }
-
-    /// Proxies that are down go last, but never behind a direct route: a
-    /// failure must not send later traffic around the proxies.
-    fn order(&self, mut routes: Vec<Route>) -> Vec<Route> {
-        let down = self.down();
-        if !down.is_empty() {
-            for proxies in routes.split_mut(|r| *r == Route::Direct) {
-                proxies.sort_by_cached_key(
-                    |r| matches!(r, Route::Proxy(p) if down.contains_key(&p.address())),
-                );
-            }
-        }
-        routes
-    }
 
     async fn attempt(
+        &self,
+        route: &Route,
+        target: &Target,
+        reactor: Driver,
+        keepalive: Option<Duration>,
+        plan: Plan,
+    ) -> std::result::Result<Opened, Failure> {
+        let Route::Proxy(proxy) = route else {
+            return until(self.clock.as_ref(), plan.end, async {
+                let list = resolve(&target.host(), target.port)
+                    .await
+                    .map_err(Error::OriginDial)?;
+                let socket = dial(list, reactor, keepalive)
+                    .await
+                    .map_err(Error::OriginDial)?;
+                Ok((Tunnel(Inner::Tcp(socket)), None))
+            })
+            .await
+            .map_err(Failure::Retry);
+        };
+
+        let mut seen = AttemptProgress::default();
+        let attempt = self.via_proxy(proxy, target, reactor, keepalive, plan.mode, &mut seen);
+        match until(self.clock.as_ref(), plan.end, attempt).await {
+            Ok(opened) => {
+                self.shared.down.recovered(proxy);
+                Ok(opened)
+            }
+            Err(error) => {
+                let reach = seen.reach.get();
+                if error.marks_down(reach, plan.budget) {
+                    self.shared.down.mark(proxy, self.clock.now());
+                    straumr_diagnostics::report!(straumr_diagnostics::Event::ProxyMarkedDown);
+                }
+                Err(error.fallback(reach, seen.refusal))
+            }
+        }
+    }
+
+    pub(crate) async fn admit(&self, proxy: &Proxy) -> Result<Option<Permit>> {
+        self.shared
+            .logins
+            .admit_with_clock(proxy, &self.clock, self.login_backoff)
+            .await
+    }
+
+    async fn via_proxy(
         &self,
         proxy: &Proxy,
         target: &Target,
         reactor: Driver,
         keepalive: Option<Duration>,
-        seen: &AttemptProgress,
-    ) -> Result<Tunnel> {
+        mode: Mode,
+        seen: &mut AttemptProgress,
+    ) -> Result<Opened> {
+        let provider = crate::auth::provider_for(proxy, self.provider.clone());
+        if let Some(forward) = mode.prepare(self, proxy, provider.as_deref()).await? {
+            let io = self.reach(proxy, reactor, keepalive, seen).await?;
+            return Ok((io, Some(forward)));
+        }
         let targets = if proxy.scheme.resolves_locally() && target.ip().is_none() {
             let v4 = proxy.scheme == crate::Scheme::Socks4;
             let list: Vec<_> = resolve(&bare(&target.host), target.port)
@@ -505,27 +474,23 @@ impl ProxyConnector {
         } else {
             vec![target.clone()]
         };
-        let mut permit = self
-            .shared
-            .logins
-            .admit_with_clock(proxy, &self.clock, self.login_backoff)
-            .await?;
+        let mut permit = self.admit(proxy).await?;
         let mut left = targets.len();
         for target in &targets {
             left -= 1;
-            let mut handshake =
-                Handshake::with(proxy, target, self.limits.clone(), self.provider.clone())?
-                    .with_entropy(Arc::clone(&self.entropy));
-            if let Some(session) = permit.as_ref().and_then(Permit::session) {
-                handshake.resume(session)?;
-            }
+            let mut handshake = Handshake::selected(
+                proxy,
+                target,
+                self.limits.clone(),
+                provider.clone(),
+                Arc::clone(&self.entropy),
+                permit.as_ref().and_then(Permit::session),
+            )?;
             let result = loop {
-                seen.contacted.store(true, Relaxed);
                 let mut tunnel = self.reach(proxy, reactor, keepalive, seen).await?;
-                seen.proxy_ready.store(true, Relaxed);
                 match negotiate(&mut tunnel, &mut handshake, seen, &mut permit).await {
-                    Ok(true) => break Ok(tunnel),
-                    Ok(false) => handshake.reconnected(),
+                    Ok(Progress::Open) => break Ok(tunnel),
+                    Ok(Progress::Reconnect) => handshake.reconnected(),
                     Err(e) => break Err(e),
                 }
             };
@@ -539,13 +504,9 @@ impl ProxyConnector {
                 // Network or host unreachable, refused, or expired. Version 4
                 // has one code for everything, which says too little.
                 Err(Error::Socks(code @ 3..=6)) if left > 0 => {
-                    let mut refusal = seen
-                        .refusal
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    refusal.get_or_insert(Error::Socks(code));
+                    seen.refusal.get_or_insert(Error::Socks(code));
                 }
-                result => return result,
+                result => return result.map(|io| (io, None)),
             }
         }
         Err(Error::Invalid(crate::InvalidInput::TargetHost))
@@ -558,22 +519,27 @@ impl ProxyConnector {
         keepalive: Option<Duration>,
         seen: &AttemptProgress,
     ) -> Result<Tunnel> {
+        seen.reach.advance(Reach::Dialing);
         let host = bare(&proxy.host);
         let list = resolve(&host, proxy.port).await.map_err(Error::ProxyDial)?;
         let socket = dial(list, reactor, keepalive)
             .await
             .map_err(Error::ProxyDial)?;
         if proxy.scheme != crate::Scheme::Https {
+            seen.reach.advance(Reach::ProxyReady);
             return Ok(Tunnel(Inner::Tcp(socket)));
         }
         let offer: &[&[u8]] = &[straumr_tls::ALPN_HTTP_11];
         let socket = Heard {
             socket,
-            heard: std::sync::Arc::<_>::clone(&seen.answered),
+            first_byte: Some(Arc::clone(&seen.reach)),
         };
         let tls = self.proxy_tls.connect(socket, &host, offer);
         match tls.await {
-            Ok(tls) => Ok(Tunnel(Inner::Tls(Box::new(tls)))),
+            Ok(tls) => {
+                seen.reach.advance(Reach::Answered);
+                Ok(Tunnel(Inner::Tls(Box::new(tls))))
+            }
             Err(source) => Err(Error::ProxyTls {
                 certificate: is_certificate_error(&source),
                 source,
@@ -582,15 +548,15 @@ impl ProxyConnector {
     }
 }
 
-/// Run a handshake. False asks for a new connection.
+/// Drive this leg until the tunnel opens or the proxy asks for a fresh connection.
 async fn negotiate(
     io: &mut Tunnel,
     handshake: &mut Handshake,
     seen: &AttemptProgress,
     permit: &mut Option<Permit>,
-) -> Result<bool> {
+) -> Result<Progress> {
     let mut flushed = true;
-    let progress = std::future::poll_fn(|cx| {
+    std::future::poll_fn(|cx| {
         let io = std::cell::RefCell::new((&mut *io, cx));
         let permit = std::cell::RefCell::new(&mut *permit);
         poll_drive(
@@ -614,15 +580,14 @@ async fn negotiate(
                 Pin::new(&mut **io).poll_read(cx, buf)
             },
             |settled| {
-                seen.answered.store(true, Relaxed);
+                seen.reach.advance(Reach::Answered);
                 if settled && let Some(permit) = permit.borrow_mut().as_mut() {
                     permit.answered();
                 }
             },
         )
     })
-    .await?;
-    Ok(matches!(progress, Progress::Open))
+    .await
 }
 
 /// The socket to a proxy under TLS. It notes the first byte the proxy
@@ -630,7 +595,7 @@ async fn negotiate(
 /// the next route be tried.
 struct Heard {
     socket: Socket,
-    heard: Arc<AtomicBool>,
+    first_byte: Option<Arc<ProgressMark>>,
 }
 impl AsyncRead for Heard {
     fn poll_read(
@@ -640,8 +605,10 @@ impl AsyncRead for Heard {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let n = std::task::ready!(Pin::new(&mut this.socket).poll_read(cx, buf))?;
-        if n > 0 {
-            this.heard.store(true, Relaxed);
+        if n > 0
+            && let Some(progress) = this.first_byte.take()
+        {
+            progress.advance(Reach::TlsAnswered);
         }
         Poll::Ready(Ok(n))
     }
@@ -848,4 +815,55 @@ fn route_failure(proxied: bool, error: &Error) -> straumr_diagnostics::Event {
         | Error::MissingEngine => Cause::Lookup,
     };
     Event::ProxyRouteFailed { proxied, cause }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_and_down_marking_have_distinct_thresholds() {
+        use Reach::*;
+        for (reach, retry, down) in [
+            (NotStarted, true, false),
+            (Dialing, true, true),
+            (TlsAnswered, false, true),
+            (ProxyReady, true, false),
+            (Answered, false, false),
+        ] {
+            assert_eq!(
+                matches!(Error::Timeout.fallback(reach, None), Failure::Retry(_)),
+                retry
+            );
+            assert_eq!(Error::Timeout.marks_down(reach, Budget::Full), down);
+            assert!(!Error::Timeout.marks_down(reach, Budget::Shared));
+            assert_eq!(Error::Closed.marks_down(reach, Budget::Shared), down);
+            assert!(!Error::AuthenticationRejected.marks_down(reach, Budget::Full));
+            assert!(matches!(
+                Error::AuthenticationRejected.fallback(reach, None),
+                Failure::Final(Error::AuthenticationRejected)
+            ));
+        }
+    }
+
+    #[test]
+    fn reconnect_cannot_erase_an_answer() {
+        let progress = ProgressMark::default();
+        assert_eq!(progress.get(), Reach::NotStarted);
+        for state in [Reach::Dialing, Reach::TlsAnswered, Reach::Answered] {
+            progress.advance(state);
+            assert_eq!(progress.get(), state);
+        }
+        progress.advance(Reach::Dialing);
+        progress.advance(Reach::ProxyReady);
+        assert_eq!(progress.get(), Reach::Answered);
+        assert!(matches!(
+            Error::Timeout.fallback(progress.get(), Some(Error::Socks(3))),
+            Failure::Final(Error::Socks(3))
+        ));
+        assert!(matches!(
+            Error::Socks(5).fallback(progress.get(), Some(Error::Socks(3))),
+            Failure::Final(Error::Socks(5))
+        ));
+    }
 }

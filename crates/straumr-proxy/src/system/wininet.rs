@@ -1,6 +1,6 @@
 //! Windows Internet Options, as text.
 use super::{Origin, PacSource, SystemSettings};
-use crate::proxy::RouteSlot;
+use crate::target::RouteSlot;
 use crate::{Bypass, Dialect, proxy::Vocabulary};
 
 #[derive(Debug, Default)]
