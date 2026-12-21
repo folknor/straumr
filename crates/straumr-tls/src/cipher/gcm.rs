@@ -12,7 +12,7 @@
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 
-use super::{AeadError, BlockCipher, TagMismatch};
+use super::{AeadError, AeadTag, BlockCipher, Nonce96};
 use crate::ct::ConstantTimeEq;
 use crate::zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -190,14 +190,18 @@ impl<C: BlockCipher> Gcm<C> {
         gf_mul(x, self.h)
     }
 
+    fn j0_96(nonce: Nonce96) -> u128 {
+        let mut block = [0u8; 16];
+        block[..12].copy_from_slice(&nonce.0);
+        block[15] = 1;
+        u128::from_be_bytes(block)
+    }
+
     /// Computes the pre-counter block `J0` for a nonce of any length.
+    #[cfg(test)]
     pub(super) fn j0(&self, nonce: &[u8]) -> u128 {
         if nonce.len() == 12 {
-            // Recommended case: J0 = IV ‖ 0³¹ ‖ 1.
-            let mut block = [0u8; 16];
-            block[..12].copy_from_slice(nonce);
-            block[15] = 1;
-            u128::from_be_bytes(block)
+            Self::j0_96(Nonce96(nonce.try_into().expect("96-bit nonce")))
         } else {
             // J0 = GHASH_H(IV padded ‖ 0⁶⁴ ‖ [len(IV)]₆₄).
             let mut x = 0u128;
@@ -401,6 +405,7 @@ impl<C: BlockCipher> Gcm<C> {
     /// Computed in `u64` and saturated to `usize::MAX` so 16/32-bit targets
     /// (where `1usize << 61` would not even compile) keep a valid bound: any
     /// slice they can address is shorter than 2^61 − 1 bytes anyway.
+    #[cfg(test)]
     const MAX_NONCE_LEN: usize = {
         const CAP: u64 = (1u64 << 61) - 1;
         if CAP > usize::MAX as u64 {
@@ -413,7 +418,8 @@ impl<C: BlockCipher> Gcm<C> {
     /// bytes. Above this, the 32-bit GCTR counter wraps and reuses keystream.
     pub const MAX_PLAINTEXT_LEN: u64 = (1u64 << 36) - 32;
 
-    fn validate(nonce: &[u8], buffer: &[u8]) -> Result<(), AeadError> {
+    #[cfg(test)]
+    fn validate_nonce(nonce: &[u8]) -> Result<(), AeadError> {
         // On 16/32-bit targets (e.g. `wasm32`) `MAX_NONCE_LEN` saturates to
         // `usize::MAX`, so `nonce.len() <= MAX_NONCE_LEN` is trivially true -
         // no addressable slice can reach 2^61 bytes there. The check is kept
@@ -423,63 +429,67 @@ impl<C: BlockCipher> Gcm<C> {
         if nonce.is_empty() || nonce.len() > Self::MAX_NONCE_LEN {
             return Err(AeadError::InvalidNonceLength);
         }
+        Ok(())
+    }
+
+    fn validate_buffer(buffer: &[u8]) -> Result<(), AeadError> {
         if (buffer.len() as u64) > Self::MAX_PLAINTEXT_LEN {
             return Err(AeadError::InputTooLong);
         }
         Ok(())
     }
 
-    /// The panic the infallible entry points raise for a parameter the
-    /// fallible twins would have reported as `e`. Kept mode-specific so the
-    /// documented panic messages cite the limit that was crossed.
-    fn reject(e: AeadError) -> ! {
-        match e {
-            AeadError::InvalidNonceLength => {
-                panic!("AES-GCM nonce must be 1..=2^61-1 bytes (NIST SP 800-38D §5.2.1.1)")
-            }
-            AeadError::InputTooLong => {
-                panic!("AES-GCM plaintext exceeds 2^39 − 256 bits (NIST SP 800-38D §5.2.1.1)")
-            }
-            other => panic!("AES-GCM: {other}"),
-        }
-    }
-
     /// Encrypts `buffer` in place and returns the 16-byte authentication tag,
     /// binding the optional `aad`.
     ///
     /// # Panics
-    /// Panics if `nonce.is_empty()` or `buffer.len()` exceeds the NIST
-    /// SP 800-38D plaintext cap (`2^39 − 256` bits). Callers whose nonce
-    /// length comes from untrusted input should use
+    /// Panics if `buffer.len()` exceeds the NIST
+    /// SP 800-38D plaintext cap (`2^39 − 256` bits). Callers handling untrusted input sizes should use
     /// [`try_encrypt`](Self::try_encrypt).
-    pub fn encrypt(&self, nonce: &[u8], aad: &[u8], buffer: &mut [u8]) -> [u8; 16] {
+    pub fn encrypt(&self, nonce: Nonce96, aad: &[u8], buffer: &mut [u8]) -> AeadTag {
         self.try_encrypt(nonce, aad, buffer)
-            .unwrap_or_else(|e| Self::reject(e))
+            .unwrap_or_else(|e| super::reject_aead(e))
     }
 
     /// Fallible [`encrypt`](Self::encrypt): returns
-    /// [`AeadError::InvalidNonceLength`] for an empty (or > `2^61 − 1` byte)
-    /// nonce and [`AeadError::InputTooLong`] past the NIST plaintext cap,
+    /// [`AeadError::InputTooLong`] past the NIST plaintext cap,
     /// instead of panicking. `buffer` is untouched on error.
     pub fn try_encrypt(
+        &self,
+        nonce: Nonce96,
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<AeadTag, AeadError> {
+        Self::validate_buffer(buffer)?;
+        Ok(self.encrypt_j0(Self::j0_96(nonce), aad, buffer))
+    }
+
+    /// Encrypts in place with a variable-length nonce.
+    /// An invalid nonce length or oversized input leaves the buffer untouched.
+    #[cfg(test)]
+    pub fn encrypt_with_variable_nonce(
         &self,
         nonce: &[u8],
         aad: &[u8],
         buffer: &mut [u8],
-    ) -> Result<[u8; 16], AeadError> {
-        Self::validate(nonce, buffer)?;
-        let j0 = self.j0(nonce);
+    ) -> Result<AeadTag, AeadError> {
+        Self::validate_nonce(nonce)?;
+        Self::validate_buffer(buffer)?;
+        Ok(self.encrypt_j0(self.j0(nonce), aad, buffer))
+    }
+
+    fn encrypt_j0(&self, j0: u128, aad: &[u8], buffer: &mut [u8]) -> AeadTag {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if let Some(tag) = self.crypt_fused(j0, aad, buffer, true) {
-            return Ok(tag);
+            return AeadTag(tag);
         }
         self.gctr(inc32(j0), buffer);
-        Ok(self.tag(j0, aad, buffer))
+        AeadTag(self.tag(j0, aad, buffer))
     }
 
     /// Verifies `tag` and, only if it matches, decrypts `buffer` in place.
     ///
-    /// The tag is checked in constant time. On mismatch [`TagMismatch`] is
+    /// The tag is checked in constant time. On mismatch [`AeadError::TagMismatch`] is
     /// returned and `buffer` holds the original ciphertext on return.
     ///
     /// How that is achieved depends on the code path. The portable two-pass
@@ -498,42 +508,45 @@ impl<C: BlockCipher> Gcm<C> {
     /// the restoring pass does not run if a panic unwinds between them.
     /// Decrypt into private memory and copy out after `Ok`.
     ///
-    /// # Panics
-    /// Panics if `nonce.is_empty()` or `buffer.len()` exceeds the NIST cap.
-    /// Callers whose nonce length comes from untrusted input should use
-    /// [`try_decrypt`](Self::try_decrypt).
-    pub fn decrypt(
-        &self,
-        nonce: &[u8],
-        aad: &[u8],
-        buffer: &mut [u8],
-        tag: &[u8; 16],
-    ) -> Result<(), TagMismatch> {
-        match self.try_decrypt(nonce, aad, buffer, tag) {
-            Ok(()) => Ok(()),
-            Err(AeadError::TagMismatch) => Err(TagMismatch),
-            Err(e) => Self::reject(e),
-        }
-    }
-
-    /// Fallible [`decrypt`](Self::decrypt): reports a bad nonce length or an
-    /// over-long input as [`AeadError::InvalidNonceLength`] /
-    /// [`AeadError::InputTooLong`] instead of panicking, and a failed tag
-    /// check as [`AeadError::TagMismatch`]. The buffer contract is the same
-    /// as `decrypt`'s: on any error it holds the original ciphertext.
+    /// Oversized inputs return [`AeadError::InputTooLong`] before any
+    /// bytes are modified.
     pub fn try_decrypt(
         &self,
+        nonce: Nonce96,
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: &AeadTag,
+    ) -> Result<(), AeadError> {
+        Self::validate_buffer(buffer)?;
+        self.decrypt_j0(Self::j0_96(nonce), aad, buffer, tag)
+    }
+
+    /// Decrypts in place with a variable-length nonce.
+    /// An invalid nonce length or oversized input leaves the buffer untouched.
+    #[cfg(test)]
+    pub fn decrypt_with_variable_nonce(
+        &self,
         nonce: &[u8],
         aad: &[u8],
         buffer: &mut [u8],
-        tag: &[u8; 16],
+        tag: &AeadTag,
     ) -> Result<(), AeadError> {
-        Self::validate(nonce, buffer)?;
-        let j0 = self.j0(nonce);
+        Self::validate_nonce(nonce)?;
+        Self::validate_buffer(buffer)?;
+        self.decrypt_j0(self.j0(nonce), aad, buffer, tag)
+    }
+
+    fn decrypt_j0(
+        &self,
+        j0: u128,
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: &AeadTag,
+    ) -> Result<(), AeadError> {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if let Some(expected) = self.crypt_fused(j0, aad, buffer, false) {
             // The accept/reject verdict is the public outcome of decryption.
-            if expected[..].ct_eq(tag).declassify() {
+            if expected[..].ct_eq(&tag.0).declassify() {
                 return Ok(());
             }
             // The stitched pass decrypts while it hashes, so `buffer` already
@@ -546,7 +559,7 @@ impl<C: BlockCipher> Gcm<C> {
         // GHASH is computed over the ciphertext, which is still in `buffer`.
         let expected = self.tag(j0, aad, buffer);
         // The accept/reject verdict is the public outcome of decryption.
-        if !expected[..].ct_eq(tag).declassify() {
+        if !expected[..].ct_eq(&tag.0).declassify() {
             return Err(AeadError::TagMismatch);
         }
         self.gctr(inc32(j0), buffer);
@@ -685,11 +698,11 @@ mod tests {
                 let mut buf: Vec<u8> = (0..msg_len)
                     .map(|i| (i as u8).wrapping_mul(37).wrapping_add(13))
                     .collect();
-                let tag = g.encrypt(&nonce, &aad, &mut buf);
+                let tag = g.encrypt(Nonce96(nonce), &aad, &mut buf);
                 // buf now holds the ciphertext GHASH actually ran over.
                 let expected = (ej0 ^ ghash_serial_ref(h, &aad, &buf)).to_be_bytes();
                 assert_eq!(
-                    tag, expected,
+                    tag.0, expected,
                     "tag mismatch at aad_len={aad_len} msg_len={msg_len}"
                 );
             }
@@ -735,20 +748,25 @@ mod tests {
                 .collect();
             let mut a = pt.clone();
             let mut b = pt.clone();
-            let ta = fused.encrypt(nonce, aad, &mut a);
-            let tb = plain.encrypt(nonce, aad, &mut b);
+            let ta = fused.encrypt(Nonce96(*nonce), aad, &mut a);
+            let tb = plain.encrypt(Nonce96(*nonce), aad, &mut b);
             assert_eq!(a, b, "ciphertext len={len} aad={}", aad.len());
             assert_eq!(ta, tb, "tag len={len} aad={}", aad.len());
 
             // Fused decrypt round-trips.
-            fused.decrypt(nonce, aad, &mut a, &ta).unwrap();
+            fused
+                .try_decrypt(Nonce96(*nonce), aad, &mut a, &ta)
+                .unwrap();
             assert_eq!(a, pt, "roundtrip len={len} aad={}", aad.len());
 
             // Rejection restores the ciphertext byte-for-byte.
             let ct = b.clone();
             let mut bad = ta;
-            bad[15] ^= 1;
-            assert_eq!(fused.decrypt(nonce, aad, &mut b, &bad), Err(TagMismatch));
+            bad.0[15] ^= 1;
+            assert_eq!(
+                fused.try_decrypt(Nonce96(*nonce), aad, &mut b, &bad),
+                Err(AeadError::TagMismatch)
+            );
             assert_eq!(b, ct, "restore on mismatch len={len} aad={}", aad.len());
         }
 
@@ -811,11 +829,11 @@ mod tests {
                 let aad = b"header";
                 let mut a = pt.clone();
                 let mut b = pt.clone();
-                let ta = g.encrypt(&nonce, aad, &mut a);
-                let tb = reference.encrypt(&nonce, aad, &mut b);
+                let ta = g.encrypt(Nonce96(nonce), aad, &mut a);
+                let tb = reference.encrypt(Nonce96(nonce), aad, &mut b);
                 assert_eq!(a, b, "ciphertext len={msg_len} rk_len={len} nr={nr}");
                 assert_eq!(ta, tb, "tag len={msg_len} rk_len={len} nr={nr}");
-                g.decrypt(&nonce, aad, &mut a, &ta).unwrap();
+                g.try_decrypt(Nonce96(nonce), aad, &mut a, &ta).unwrap();
                 assert_eq!(a, pt);
             }
         }
@@ -944,15 +962,21 @@ mod tests {
                 fill(len as u64, &mut buf);
                 let pt = buf[7..].to_vec();
                 let mut want = pt.clone();
-                let want_tag = sw.encrypt(n, &aad, &mut want);
-                let tag = hw.encrypt(n, &aad, &mut buf[7..]);
+                let want_tag = sw.encrypt_with_variable_nonce(n, &aad, &mut want).unwrap();
+                let tag = hw
+                    .encrypt_with_variable_nonce(n, &aad, &mut buf[7..])
+                    .unwrap();
                 assert_eq!(&buf[7..], &want[..], "{name} ct len={len} aad={aad_len}");
                 assert_eq!(tag, want_tag, "{name} tag len={len} aad={aad_len}");
                 let mut bad = tag;
-                bad[0] ^= 0x80;
-                assert!(hw.decrypt(n, &aad, &mut buf[7..], &bad).is_err());
+                bad.0[0] ^= 0x80;
+                assert!(
+                    hw.decrypt_with_variable_nonce(n, &aad, &mut buf[7..], &bad)
+                        .is_err()
+                );
                 assert_eq!(&buf[7..], &want[..], "{name} restore len={len}");
-                hw.decrypt(n, &aad, &mut buf[7..], &tag).unwrap();
+                hw.decrypt_with_variable_nonce(n, &aad, &mut buf[7..], &tag)
+                    .unwrap();
                 assert_eq!(&buf[7..], &pt[..], "{name} pt len={len} aad={aad_len}");
             }
         }
@@ -981,8 +1005,8 @@ mod tests {
         let g = gcm128("00000000000000000000000000000000");
         let nonce = from_hex::<12>("000000000000000000000000");
         let mut buf: [u8; 0] = [];
-        let tag = g.encrypt(&nonce, &[], &mut buf);
-        assert_eq!(tag, from_hex::<16>("58e2fccefa7e3061367f1d57a4e7455a"));
+        let tag = g.encrypt(Nonce96(nonce), &[], &mut buf);
+        assert_eq!(tag.0, from_hex::<16>("58e2fccefa7e3061367f1d57a4e7455a"));
     }
 
     #[test]
@@ -990,9 +1014,9 @@ mod tests {
         let g = gcm128("00000000000000000000000000000000");
         let nonce = from_hex::<12>("000000000000000000000000");
         let mut buf = from_hex::<16>("00000000000000000000000000000000");
-        let tag = g.encrypt(&nonce, &[], &mut buf);
+        let tag = g.encrypt(Nonce96(nonce), &[], &mut buf);
         assert_eq!(buf, from_hex::<16>("0388dace60b6a392f328c2b971b2fe78"));
-        assert_eq!(tag, from_hex::<16>("ab6e47d42cec13bdf53a67b21257bddf"));
+        assert_eq!(tag.0, from_hex::<16>("ab6e47d42cec13bdf53a67b21257bddf"));
     }
 
     #[test]
@@ -1003,7 +1027,7 @@ mod tests {
             "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72\
              1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255",
         );
-        let tag = g.encrypt(&nonce, &[], &mut buf);
+        let tag = g.encrypt(Nonce96(nonce), &[], &mut buf);
         assert_eq!(
             buf,
             from_hex::<64>(
@@ -1011,7 +1035,7 @@ mod tests {
                  21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985"
             )
         );
-        assert_eq!(tag, from_hex::<16>("4d5c2af327cd64a62cf35abd2ba6fab4"));
+        assert_eq!(tag.0, from_hex::<16>("4d5c2af327cd64a62cf35abd2ba6fab4"));
     }
 
     #[test]
@@ -1023,7 +1047,7 @@ mod tests {
             "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72\
              1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
         );
-        let tag = g.encrypt(&nonce, &aad, &mut buf);
+        let tag = g.encrypt(Nonce96(nonce), &aad, &mut buf);
         assert_eq!(
             buf,
             from_hex::<60>(
@@ -1031,7 +1055,7 @@ mod tests {
                  21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091"
             )
         );
-        assert_eq!(tag, from_hex::<16>("5bc94fbc3221a5db94fae95ae7121a47"));
+        assert_eq!(tag.0, from_hex::<16>("5bc94fbc3221a5db94fae95ae7121a47"));
     }
 
     /// McGrew-Viega GCM spec Test Case 5: the same key/AAD/plaintext as TC4
@@ -1047,7 +1071,9 @@ mod tests {
              1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
         );
         let mut buf = plaintext;
-        let tag = g.encrypt(&nonce, &aad, &mut buf);
+        let tag = g
+            .encrypt_with_variable_nonce(&nonce, &aad, &mut buf)
+            .unwrap();
         assert_eq!(
             buf,
             from_hex::<60>(
@@ -1055,8 +1081,9 @@ mod tests {
                  73806900e49f24b22b097544d4896b424989b5e1ebac0f07c23f4598"
             )
         );
-        assert_eq!(tag, from_hex::<16>("3612d2e79e3b0785561be14aaca2fccb"));
-        g.decrypt(&nonce, &aad, &mut buf, &tag).unwrap();
+        assert_eq!(tag.0, from_hex::<16>("3612d2e79e3b0785561be14aaca2fccb"));
+        g.decrypt_with_variable_nonce(&nonce, &aad, &mut buf, &tag)
+            .unwrap();
         assert_eq!(buf, plaintext);
     }
 
@@ -1075,7 +1102,9 @@ mod tests {
              1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
         );
         let mut buf = plaintext;
-        let tag = g.encrypt(&nonce, &aad, &mut buf);
+        let tag = g
+            .encrypt_with_variable_nonce(&nonce, &aad, &mut buf)
+            .unwrap();
         assert_eq!(
             buf,
             from_hex::<60>(
@@ -1083,8 +1112,9 @@ mod tests {
                  01e4a9a4fba43c90ccdcb281d48c7c6fd62875d2aca417034c34aee5"
             )
         );
-        assert_eq!(tag, from_hex::<16>("619cc5aefffe0bfa462af43c1699d050"));
-        g.decrypt(&nonce, &aad, &mut buf, &tag).unwrap();
+        assert_eq!(tag.0, from_hex::<16>("619cc5aefffe0bfa462af43c1699d050"));
+        g.decrypt_with_variable_nonce(&nonce, &aad, &mut buf, &tag)
+            .unwrap();
         assert_eq!(buf, plaintext);
     }
 
@@ -1105,7 +1135,7 @@ mod tests {
              1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255",
         );
         let mut buf = plaintext;
-        let tag = g.encrypt(&nonce, &[], &mut buf);
+        let tag = g.encrypt(Nonce96(nonce), &[], &mut buf);
         assert_eq!(
             buf,
             from_hex::<64>(
@@ -1113,8 +1143,8 @@ mod tests {
                  8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015ad"
             )
         );
-        assert_eq!(tag, from_hex::<16>("b094dac5d93471bdec1a502270e3cc6c"));
-        g.decrypt(&nonce, &[], &mut buf, &tag).unwrap();
+        assert_eq!(tag.0, from_hex::<16>("b094dac5d93471bdec1a502270e3cc6c"));
+        g.try_decrypt(Nonce96(nonce), &[], &mut buf, &tag).unwrap();
         assert_eq!(buf, plaintext);
 
         // TC16: 60-byte plaintext with 20 bytes of AAD.
@@ -1124,7 +1154,7 @@ mod tests {
              1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
         );
         let mut buf = plaintext;
-        let tag = g.encrypt(&nonce, &aad, &mut buf);
+        let tag = g.encrypt(Nonce96(nonce), &aad, &mut buf);
         assert_eq!(
             buf,
             from_hex::<60>(
@@ -1132,8 +1162,8 @@ mod tests {
                  8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662"
             )
         );
-        assert_eq!(tag, from_hex::<16>("76fc6ece0f4e1768cddf8853bb2d551b"));
-        g.decrypt(&nonce, &aad, &mut buf, &tag).unwrap();
+        assert_eq!(tag.0, from_hex::<16>("76fc6ece0f4e1768cddf8853bb2d551b"));
+        g.try_decrypt(Nonce96(nonce), &aad, &mut buf, &tag).unwrap();
         assert_eq!(buf, plaintext);
     }
 
@@ -1148,25 +1178,31 @@ mod tests {
         );
 
         let mut buf = plaintext;
-        let tag = g.encrypt(&nonce, &aad, &mut buf);
+        let tag = g.encrypt(Nonce96(nonce), &aad, &mut buf);
         // Correct tag decrypts back to the plaintext.
-        g.decrypt(&nonce, &aad, &mut buf, &tag).unwrap();
+        g.try_decrypt(Nonce96(nonce), &aad, &mut buf, &tag).unwrap();
         assert_eq!(buf, plaintext);
 
         // A corrupted tag is rejected, and the buffer is left as ciphertext.
         let mut ct = plaintext;
-        let tag = g.encrypt(&nonce, &aad, &mut ct);
+        let tag = g.encrypt(Nonce96(nonce), &aad, &mut ct);
         let ciphertext = ct;
         let mut bad_tag = tag;
-        bad_tag[0] ^= 1;
-        assert_eq!(g.decrypt(&nonce, &aad, &mut ct, &bad_tag), Err(TagMismatch));
+        bad_tag.0[0] ^= 1;
+        assert_eq!(
+            g.try_decrypt(Nonce96(nonce), &aad, &mut ct, &bad_tag),
+            Err(AeadError::TagMismatch)
+        );
         assert_eq!(ct, ciphertext, "buffer must be unchanged on auth failure");
 
         // Tampered AAD is also rejected.
         let mut ct = ciphertext;
         let mut bad_aad = aad;
         bad_aad[0] ^= 1;
-        assert_eq!(g.decrypt(&nonce, &bad_aad, &mut ct, &tag), Err(TagMismatch));
+        assert_eq!(
+            g.try_decrypt(Nonce96(nonce), &bad_aad, &mut ct, &tag),
+            Err(AeadError::TagMismatch)
+        );
     }
 
     /// The fallible forms report an empty nonce as an error with the buffer
@@ -1177,12 +1213,12 @@ mod tests {
         let g = gcm128("00000000000000000000000000000000");
         let mut buf = *b"twelve bytes";
         assert_eq!(
-            g.try_encrypt(&[], b"", &mut buf),
+            g.encrypt_with_variable_nonce(&[], b"", &mut buf),
             Err(AeadError::InvalidNonceLength)
         );
         assert_eq!(&buf, b"twelve bytes", "buffer untouched on error");
         assert_eq!(
-            g.try_decrypt(&[], b"", &mut buf, &[0u8; 16]),
+            g.decrypt_with_variable_nonce(&[], b"", &mut buf, &AeadTag([0; 16])),
             Err(AeadError::InvalidNonceLength)
         );
         assert_eq!(&buf, b"twelve bytes");
@@ -1190,27 +1226,22 @@ mod tests {
         let nonce = [7u8; 12];
         let mut a = *b"twelve bytes";
         let mut b = *b"twelve bytes";
-        let tag_a = g.encrypt(&nonce, b"aad", &mut a);
-        let tag_b = g.try_encrypt(&nonce, b"aad", &mut b).unwrap();
+        let tag_a = g.encrypt(Nonce96(nonce), b"aad", &mut a);
+        let tag_b = g.try_encrypt(Nonce96(nonce), b"aad", &mut b).unwrap();
         assert_eq!(a, b);
         assert_eq!(tag_a, tag_b);
 
         let mut bad = tag_b;
-        bad[3] ^= 1;
+        bad.0[3] ^= 1;
         assert_eq!(
-            g.try_decrypt(&nonce, b"aad", &mut b, &bad),
+            g.try_decrypt(Nonce96(nonce), b"aad", &mut b, &bad),
             Err(AeadError::TagMismatch)
         );
         assert_eq!(a, b, "ciphertext restored on tag failure");
-        assert_eq!(g.try_decrypt(&nonce, b"aad", &mut b, &tag_b), Ok(()));
+        assert_eq!(
+            g.try_decrypt(Nonce96(nonce), b"aad", &mut b, &tag_b),
+            Ok(())
+        );
         assert_eq!(&b, b"twelve bytes");
-    }
-
-    #[test]
-    #[should_panic(expected = "AES-GCM nonce must be 1..=2^61-1 bytes")]
-    fn encrypt_empty_nonce_still_panics() {
-        let g = gcm128("00000000000000000000000000000000");
-        let mut buf = [0u8; 4];
-        let _ = g.encrypt(&[], b"", &mut buf);
     }
 }

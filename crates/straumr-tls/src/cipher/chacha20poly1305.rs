@@ -14,7 +14,7 @@
 
 use super::chacha20::ChaCha20;
 use super::poly1305::Poly1305;
-use super::{AeadError, TagMismatch};
+use super::{AeadError, AeadTag, Nonce96, TagMismatch};
 use crate::ct::ConstantTimeEq;
 
 /// A ChaCha20-Poly1305 AEAD context keyed with a 256-bit key.
@@ -117,9 +117,9 @@ impl ChaCha20Poly1305 {
     /// Panics if `buffer.len()` exceeds [`Self::MAX_PLAINTEXT_LEN`]. Callers
     /// whose input sizes come from untrusted input should use
     /// [`try_encrypt`](Self::try_encrypt).
-    pub fn encrypt(&self, nonce: &[u8; 12], aad: &[u8], buffer: &mut [u8]) -> [u8; 16] {
+    pub fn encrypt(&self, nonce: Nonce96, aad: &[u8], buffer: &mut [u8]) -> AeadTag {
         self.try_encrypt(nonce, aad, buffer)
-            .expect("ChaCha20 input too long")
+            .unwrap_or_else(|e| super::reject_aead(e))
     }
 
     /// Fallible [`encrypt`](Self::encrypt): returns
@@ -127,12 +127,12 @@ impl ChaCha20Poly1305 {
     /// exceeds [`Self::MAX_PLAINTEXT_LEN`]. `buffer` is untouched on error.
     pub fn try_encrypt(
         &self,
-        nonce: &[u8; 12],
+        nonce: Nonce96,
         aad: &[u8],
         buffer: &mut [u8],
-    ) -> Result<[u8; 16], AeadError> {
+    ) -> Result<AeadTag, AeadError> {
         Self::check_len(buffer.len() as u64)?;
-        Ok(self.encrypt_inner(nonce, aad, buffer))
+        Ok(AeadTag(self.encrypt_inner(&nonce.0, aad, buffer)))
     }
 
     fn encrypt_inner(&self, nonce: &[u8; 12], aad: &[u8], buffer: &mut [u8]) -> [u8; 16] {
@@ -158,40 +158,19 @@ impl ChaCha20Poly1305 {
     /// Verifies `tag` and, only if it matches, decrypts `buffer` in place.
     ///
     /// The tag is checked in constant time; on mismatch the buffer is left as
-    /// ciphertext and [`TagMismatch`] is returned.
+    /// ciphertext and [`AeadError::TagMismatch`] is returned.
     ///
-    /// # Panics
-    /// Panics if `buffer.len()` exceeds [`Self::MAX_PLAINTEXT_LEN`]. Callers
-    /// whose input sizes come from untrusted input should use
-    /// [`try_decrypt`](Self::try_decrypt).
-    pub fn decrypt(
-        &self,
-        nonce: &[u8; 12],
-        aad: &[u8],
-        buffer: &mut [u8],
-        tag: &[u8; 16],
-    ) -> Result<(), TagMismatch> {
-        match self.try_decrypt(nonce, aad, buffer, tag) {
-            Ok(()) => Ok(()),
-            Err(AeadError::TagMismatch) => Err(TagMismatch),
-            Err(e) => panic!("{e}"),
-        }
-    }
-
-    /// Fallible [`decrypt`](Self::decrypt): returns
-    /// [`AeadError::InputTooLong`] instead of panicking when `buffer.len()`
-    /// exceeds [`Self::MAX_PLAINTEXT_LEN`], and [`AeadError::TagMismatch`]
-    /// when the tag does not verify. `buffer` is left as ciphertext on
-    /// either error.
+    /// Oversized inputs return [`AeadError::InputTooLong`] before any
+    /// bytes are modified.
     pub fn try_decrypt(
         &self,
-        nonce: &[u8; 12],
+        nonce: Nonce96,
         aad: &[u8],
         buffer: &mut [u8],
-        tag: &[u8; 16],
+        tag: &AeadTag,
     ) -> Result<(), AeadError> {
         Self::check_len(buffer.len() as u64)?;
-        Ok(self.decrypt_inner(nonce, aad, buffer, tag)?)
+        Ok(self.decrypt_inner(&nonce.0, aad, buffer, &tag.0)?)
     }
 
     fn decrypt_inner(
@@ -312,7 +291,7 @@ only one tip for the future, sunscreen would be it.",
     fn rfc8439_seal() {
         let (key, nonce, aad, plaintext) = vector();
         let mut buf = plaintext;
-        let tag = ChaCha20Poly1305::new(&key).encrypt(&nonce, &aad, &mut buf);
+        let tag = ChaCha20Poly1305::new(&key).encrypt(Nonce96(nonce), &aad, &mut buf);
         let expected_ct = from_hex::<114>(
             "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6\
              3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36\
@@ -320,7 +299,7 @@ only one tip for the future, sunscreen would be it.",
              3ff4def08e4b7a9de576d26586cec64b6116",
         );
         assert_eq!(buf, expected_ct);
-        assert_eq!(tag, from_hex::<16>("1ae10b594f09e26a7e902ecbd0600691"));
+        assert_eq!(tag.0, from_hex::<16>("1ae10b594f09e26a7e902ecbd0600691"));
     }
 
     /// The AEAD (stitched loop where available, two passes otherwise) must
@@ -368,19 +347,23 @@ only one tip for the future, sunscreen would be it.",
             for aad in [&b""[..], &b"thirteen byte"[..]] {
                 let (want_ct, want_tag) = reference(aad, &pt);
                 let mut buf = pt.clone();
-                let tag = aead.encrypt(&nonce, aad, &mut buf);
+                let tag = aead.encrypt(Nonce96(nonce), aad, &mut buf);
                 assert_eq!(buf, want_ct, "ciphertext len={len} aad={}", aad.len());
-                assert_eq!(tag, want_tag, "tag len={len} aad={}", aad.len());
+                assert_eq!(tag.0, want_tag, "tag len={len} aad={}", aad.len());
 
                 let mut bad = tag;
-                bad[15] ^= 0x80;
-                assert_eq!(aead.decrypt(&nonce, aad, &mut buf, &bad), Err(TagMismatch));
+                bad.0[15] ^= 0x80;
+                assert_eq!(
+                    aead.try_decrypt(Nonce96(nonce), aad, &mut buf, &bad),
+                    Err(AeadError::TagMismatch)
+                );
                 assert_eq!(
                     buf, want_ct,
                     "rejected open must keep the ciphertext, len={len}"
                 );
 
-                aead.decrypt(&nonce, aad, &mut buf, &tag).unwrap();
+                aead.try_decrypt(Nonce96(nonce), aad, &mut buf, &tag)
+                    .unwrap();
                 assert_eq!(buf, pt, "round trip len={len}");
             }
         }
@@ -407,17 +390,18 @@ only one tip for the future, sunscreen would be it.",
         let nonce = [4u8; 12];
         let pt = [0x6Bu8; 300];
         let (mut a, mut b) = (pt, pt);
-        let ta = aead.encrypt(&nonce, b"ad", &mut a);
-        let tb = aead.try_encrypt(&nonce, b"ad", &mut b).unwrap();
+        let ta = aead.encrypt(Nonce96(nonce), b"ad", &mut a);
+        let tb = aead.try_encrypt(Nonce96(nonce), b"ad", &mut b).unwrap();
         assert_eq!((a, ta), (b, tb));
         let mut bad = tb;
-        bad[0] ^= 1;
+        bad.0[0] ^= 1;
         assert_eq!(
-            aead.try_decrypt(&nonce, b"ad", &mut b, &bad),
+            aead.try_decrypt(Nonce96(nonce), b"ad", &mut b, &bad),
             Err(AeadError::TagMismatch)
         );
         assert_eq!(b, a);
-        aead.try_decrypt(&nonce, b"ad", &mut b, &tb).unwrap();
+        aead.try_decrypt(Nonce96(nonce), b"ad", &mut b, &tb)
+            .unwrap();
         assert_eq!(b, pt);
     }
 
@@ -427,16 +411,20 @@ only one tip for the future, sunscreen would be it.",
         let aead = ChaCha20Poly1305::new(&key);
 
         let mut buf = plaintext;
-        let tag = aead.encrypt(&nonce, &aad, &mut buf);
+        let tag = aead.encrypt(Nonce96(nonce), &aad, &mut buf);
         let ciphertext = buf;
-        aead.decrypt(&nonce, &aad, &mut buf, &tag).unwrap();
+        aead.try_decrypt(Nonce96(nonce), &aad, &mut buf, &tag)
+            .unwrap();
         assert_eq!(buf, plaintext);
 
         // Corrupted tag is rejected; buffer left as ciphertext.
         let mut buf = ciphertext;
         let mut bad = tag;
-        bad[0] ^= 1;
-        assert_eq!(aead.decrypt(&nonce, &aad, &mut buf, &bad), Err(TagMismatch));
+        bad.0[0] ^= 1;
+        assert_eq!(
+            aead.try_decrypt(Nonce96(nonce), &aad, &mut buf, &bad),
+            Err(AeadError::TagMismatch)
+        );
         assert_eq!(buf, ciphertext);
 
         // Tampered AAD is rejected.
@@ -444,8 +432,8 @@ only one tip for the future, sunscreen would be it.",
         let mut bad_aad = aad;
         bad_aad[0] ^= 1;
         assert_eq!(
-            aead.decrypt(&nonce, &bad_aad, &mut buf, &tag),
-            Err(TagMismatch)
+            aead.try_decrypt(Nonce96(nonce), &bad_aad, &mut buf, &tag),
+            Err(AeadError::TagMismatch)
         );
     }
 }

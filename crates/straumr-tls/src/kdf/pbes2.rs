@@ -41,7 +41,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::cipher::{Aes256, Aes256Gcm, Cbc};
+use crate::cipher::{AeadTag, Aes256, Aes256Gcm, Cbc, Nonce96};
 use crate::der::{
     Reader, encode_integer, encode_octet_string, encode_sequence, oid_tlv, parse_oid, pem_decode,
     pem_encode,
@@ -277,8 +277,8 @@ pub fn encrypt(
             rng.fill_bytes(&mut iv);
             let gcm = Aes256Gcm::new(Aes256::new(&key));
             let mut buf = pkcs8_der.to_vec();
-            let tag = gcm.encrypt(&iv, &[], &mut buf);
-            buf.extend_from_slice(&tag);
+            let tag = gcm.encrypt(Nonce96(iv), &[], &mut buf);
+            buf.extend_from_slice(&tag.0);
             (encode_aes256_gcm_algid(&iv), buf)
         }
         CipherChoice::Aes256Cbc => {
@@ -360,24 +360,24 @@ pub fn decrypt_with_limits(
     // the wipe of our key copy.
     match cipher_kind {
         CipherChoice::Aes256Gcm => {
-            if iv_bytes.len() != 12 {
-                return Err(Error::BadEncoding);
-            }
-            if ciphertext.len() < 16 {
+            let nonce = Nonce96(
+                iv_bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::BadEncoding)?,
+            );
+            if ciphertext.len() < AeadTag::LEN {
                 return Err(Error::Decryption);
             }
-            let split = ciphertext.len() - 16;
+            let split = ciphertext.len() - AeadTag::LEN;
             let (ct, tag) = ciphertext.split_at(split);
             let mut buf = ct.to_vec();
-            let mut tag_arr = [0u8; 16];
-            tag_arr.copy_from_slice(tag);
-            let mut iv_arr = [0u8; 12];
-            iv_arr.copy_from_slice(&iv_bytes);
+            let tag = AeadTag(tag.try_into().map_err(|_| Error::Decryption)?);
             let mut key = [0u8; 32];
             derive_key(password, &salt, &kdf, &mut key)?;
             let gcm = Aes256Gcm::new(Aes256::new(&key));
             crate::zeroize::Zeroize::zeroize(&mut key[..]);
-            gcm.decrypt(&iv_arr, &[], &mut buf, &tag_arr)
+            gcm.try_decrypt(nonce, &[], &mut buf, &tag)
                 .map_err(|_| Error::Decryption)?;
             Ok(buf)
         }

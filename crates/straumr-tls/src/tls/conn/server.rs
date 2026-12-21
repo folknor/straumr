@@ -16,7 +16,7 @@
 
 use super::DEFAULT_GROUPS;
 use super::common::{ConnectionCore, Incoming};
-use crate::cipher::{Aes256, Gcm};
+use crate::cipher::{AeadTag, Aes256, Gcm, Nonce96};
 use crate::ec::x25519::X25519PrivateKey;
 use crate::ec::{BoxedEcdhPrivateKey, BoxedEcdsaPrivateKey, CurveId, Ed25519PrivateKey};
 use crate::hash::{Hmac, Sha256, Sha384};
@@ -4060,11 +4060,11 @@ pub(crate) fn seal_ticket13<R: RngCore>(
     // Plaintext until `encrypt` overwrites it in place; `Zeroizing` covers
     // the copy that `Vec` growth may have left behind.
     let mut buf = plain.encode();
-    let tag = gcm.encrypt(&nonce, aad, &mut buf);
-    let mut ticket = Vec::with_capacity(12 + buf.len() + 16);
+    let tag = gcm.encrypt(Nonce96(nonce), aad, &mut buf);
+    let mut ticket = Vec::with_capacity(12 + buf.len() + AeadTag::LEN);
     ticket.extend_from_slice(&nonce);
     ticket.extend_from_slice(&buf);
-    ticket.extend_from_slice(&tag);
+    ticket.extend_from_slice(&tag.0);
     Ok(ticket)
 }
 
@@ -4135,19 +4135,22 @@ pub(crate) fn open_ticket13(
     now_secs: u64,
     ticket_lifetime_secs: u32,
 ) -> Option<TicketPlaintext> {
-    if ticket.len() < 12 + 16 {
+    if ticket.len() < 12 + AeadTag::LEN {
         return None;
     }
     let nonce: &[u8; 12] = ticket[..12].try_into().ok()?;
     let body = &ticket[12..];
-    let (ct, tag_slice) = body.split_at(body.len() - 16);
-    let tag: &[u8; 16] = tag_slice.try_into().ok()?;
+    let (ct, tag_slice) = body.split_at(body.len() - AeadTag::LEN);
+    let tag: &[u8; AeadTag::LEN] = tag_slice.try_into().ok()?;
     // `Zeroizing`, not a manual wipe at the end: every `?`/`return None`
     // below (a malformed plaintext, an expired ticket) used to leave the
     // decrypted PSK sitting in this buffer.
     let mut buf = crate::zeroize::Zeroizing::new(ct.to_vec());
     let gcm = Gcm::new(Aes256::new(key));
-    if gcm.decrypt(nonce, aad, &mut buf, tag).is_err() {
+    if gcm
+        .try_decrypt(Nonce96(*nonce), aad, &mut buf, &AeadTag(*tag))
+        .is_err()
+    {
         return None;
     }
     // Parse the plaintext (layout on `TicketPlaintext`).
@@ -4485,11 +4488,11 @@ mod tests {
         let nonce = [0x42u8; 12];
         let gcm = Gcm::new(Aes256::new(key));
         let mut buf = plain;
-        let tag = gcm.encrypt(&nonce, aad, &mut buf);
-        let mut wire = Vec::with_capacity(12 + buf.len() + 16);
+        let tag = gcm.encrypt(Nonce96(nonce), aad, &mut buf);
+        let mut wire = Vec::with_capacity(12 + buf.len() + AeadTag::LEN);
         wire.extend_from_slice(&nonce);
         wire.extend_from_slice(&buf);
-        wire.extend_from_slice(&tag);
+        wire.extend_from_slice(&tag.0);
         wire
     }
 
@@ -4547,11 +4550,11 @@ mod tests {
         let nonce = [0x42u8; 12];
         let gcm = Gcm::new(Aes256::new(&key));
         let mut buf = plain;
-        let tag = gcm.encrypt(&nonce, super::TICKET13_AAD, &mut buf);
-        let mut wire = Vec::with_capacity(12 + buf.len() + 16);
+        let tag = gcm.encrypt(Nonce96(nonce), super::TICKET13_AAD, &mut buf);
+        let mut wire = Vec::with_capacity(12 + buf.len() + AeadTag::LEN);
         wire.extend_from_slice(&nonce);
         wire.extend_from_slice(&buf);
-        wire.extend_from_slice(&tag);
+        wire.extend_from_slice(&tag.0);
         let decoded = super::decrypt_ticket(&key, None, &wire, now, 0).expect("v2 ticket decodes");
         assert_eq!(decoded.suite, Some(suite));
     }
@@ -5379,11 +5382,11 @@ mod tests {
         let nonce = [0x42u8; 12];
         let gcm = Gcm::new(Aes256::new(key));
         let mut buf = plain;
-        let tag = gcm.encrypt(&nonce, super::TICKET13_AAD, &mut buf);
-        let mut wire = Vec::with_capacity(12 + buf.len() + 16);
+        let tag = gcm.encrypt(Nonce96(nonce), super::TICKET13_AAD, &mut buf);
+        let mut wire = Vec::with_capacity(12 + buf.len() + AeadTag::LEN);
         wire.extend_from_slice(&nonce);
         wire.extend_from_slice(&buf);
-        wire.extend_from_slice(&tag);
+        wire.extend_from_slice(&tag.0);
         wire
     }
 

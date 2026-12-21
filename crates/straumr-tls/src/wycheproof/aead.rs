@@ -1,5 +1,5 @@
 use super::common::{Fields, Outcome, check, check_eq};
-use crate::cipher::{Aes128, Aes256, BlockCipher, ChaCha20Poly1305, Gcm};
+use crate::cipher::{AeadTag, Aes128, Aes256, BlockCipher, ChaCha20Poly1305, Gcm, Nonce96};
 use std::prelude::rust_2021::*;
 /// Runs one `AeadTest` case through an AEAD given closures for encrypt /
 /// decrypt. `enc` returns the tag (`None` when the mode refuses the
@@ -85,10 +85,17 @@ fn gcm_with<C: BlockCipher>(cipher: C, group: &Fields, case: &Fields) -> Outcome
     assert_eq!(group.int("tagSize"), 128);
     aead_case(
         case,
-        |iv, aad, buf| gcm.try_encrypt(iv, aad, buf).ok().map(|t| t.to_vec()),
+        |iv, aad, buf| {
+            gcm.encrypt_with_variable_nonce(iv, aad, buf)
+                .ok()
+                .map(|t| t.0.to_vec())
+        },
         |iv, aad, buf, tag| {
             let tag: [u8; 16] = tag.try_into().ok()?;
-            Some(gcm.try_decrypt(iv, aad, buf, &tag).is_ok())
+            Some(
+                gcm.decrypt_with_variable_nonce(iv, aad, buf, &AeadTag(tag))
+                    .is_ok(),
+            )
         },
     )
 }
@@ -110,8 +117,11 @@ fn chacha20_poly1305() {
         let aead = ChaCha20Poly1305::new(&key);
         fixed_aead::<12, 16, _, _>(
             case,
-            |n, aad, buf| aead.encrypt(n, aad, buf),
-            |n, aad, buf, tag| aead.decrypt(n, aad, buf, tag).is_ok(),
+            |n, aad, buf| aead.encrypt(Nonce96(*n), aad, buf).0,
+            |n, aad, buf, tag| {
+                aead.try_decrypt(Nonce96(*n), aad, buf, &AeadTag(*tag))
+                    .is_ok()
+            },
         )
     });
 }

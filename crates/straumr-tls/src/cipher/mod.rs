@@ -129,18 +129,31 @@ impl core::fmt::Display for TagMismatch {
 
 impl core::error::Error for TagMismatch {}
 
-/// Error returned by the fallible AEAD entry points (`try_new`,
-/// `try_encrypt`, `try_decrypt`, `try_seal`, `try_open`) when a
-/// caller-supplied parameter is outside what the mode accepts.
-///
-/// The infallible forms (`new`, `encrypt`, `decrypt`, ...) panic on the same
-/// conditions; the fallible twins exist so callers that take key, nonce or
-/// input lengths from untrusted input can reject them without a panic guard.
+/// A 96-bit nonce for AES-GCM and ChaCha20-Poly1305.
+#[derive(Clone, Copy)]
+pub struct Nonce96(pub [u8; 12]);
+
+/// A full-width authentication tag for AES-GCM and ChaCha20-Poly1305.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AeadTag(pub [u8; Self::LEN]);
+
+impl AeadTag {
+    /// The encoded tag length in bytes.
+    pub const LEN: usize = 16;
+}
+
+#[cold]
+#[track_caller]
+fn reject_aead(error: AeadError) -> ! {
+    panic!("{error}")
+}
+
+/// A length or authentication error from a fallible AEAD operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AeadError {
-    /// The nonce length is outside the mode's permitted range (e.g. empty
-    /// for AES-GCM, outside `7..=13` bytes for AES-CCM).
+    /// The nonce is outside the range accepted by the GCM vector harness.
+    #[cfg(test)]
     InvalidNonceLength,
     /// The plaintext / ciphertext or associated data exceeds the mode's
     /// standardised maximum (e.g. the per-nonce CCM payload cap, or GCM's
@@ -153,6 +166,7 @@ pub enum AeadError {
 impl core::fmt::Display for AeadError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            #[cfg(test)]
             AeadError::InvalidNonceLength => f.write_str("AEAD nonce length not supported"),
             AeadError::InputTooLong => f.write_str("AEAD input exceeds the mode's length limit"),
             AeadError::TagMismatch => f.write_str("AEAD authentication tag mismatch"),
@@ -192,7 +206,7 @@ impl core::error::Error for CounterOverflow {}
 fn cpu_seals() {
     use core::hint::black_box;
     use std::time::{Duration, Instant};
-    fn time(name: &str, seal: impl Fn(&[u8; 12], &[u8], &mut [u8]) -> [u8; 16]) {
+    fn time(name: &str, seal: impl Fn(&[u8; 12], &[u8], &mut [u8]) -> AeadTag) {
         let mut buf = [0; 16384];
         let mut count = 0u64;
         let start = Instant::now();
@@ -208,7 +222,9 @@ fn cpu_seals() {
         );
     }
     let aes = Gcm::new(Aes128::new(&[1; 16]));
-    time("AES-128-GCM", |n, a, b| aes.encrypt(n, a, b));
+    time("AES-128-GCM", |n, a, b| aes.encrypt(Nonce96(*n), a, b));
     let chacha = ChaCha20Poly1305::new(&[2; 32]);
-    time("ChaCha20-Poly1305", |n, a, b| chacha.encrypt(n, a, b));
+    time("ChaCha20-Poly1305", |n, a, b| {
+        chacha.encrypt(Nonce96(*n), a, b)
+    });
 }

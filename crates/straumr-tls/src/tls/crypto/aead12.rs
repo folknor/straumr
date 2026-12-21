@@ -44,6 +44,7 @@ use super::aead::Aead;
 use super::prf;
 use super::schedule::HashAlg;
 use super::suite::AeadAlg;
+use crate::cipher::AeadTag;
 use crate::tls::{ContentType, Error, ProtocolVersion};
 use alloc::vec::Vec;
 
@@ -66,9 +67,6 @@ pub(crate) fn record_iv_len(alg: AeadAlg) -> usize {
         AeadAlg::ChaCha20Poly1305 => 0,
     }
 }
-
-/// The AEAD tag length; both families use 16-byte tags.
-const TAG_LEN: usize = 16;
 
 /// How a suite turns the record sequence number into the 12-byte AEAD nonce.
 enum NonceScheme {
@@ -277,7 +275,7 @@ impl RecordCrypter12 {
     /// the fragment: the explicit nonce (GCM only) followed by the
     /// ciphertext and tag.
     fn seal(&self, seq: u64, aad: &[u8], payload: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.explicit_len() + payload.len() + TAG_LEN);
+        let mut out = Vec::with_capacity(self.explicit_len() + payload.len() + AeadTag::LEN);
         self.seal_into(seq, aad, payload, &mut out);
         out
     }
@@ -289,12 +287,12 @@ impl RecordCrypter12 {
         let explicit = seq.to_be_bytes();
         let explicit = &explicit[..self.explicit_len()];
         let nonce = self.aead_nonce(seq, explicit);
-        out.reserve(explicit.len() + payload.len() + TAG_LEN);
+        out.reserve(explicit.len() + payload.len() + AeadTag::LEN);
         out.extend_from_slice(explicit);
         let start = out.len();
         out.extend_from_slice(payload);
         let tag = self.aead.encrypt(&nonce, aad, &mut out[start..]);
-        out.extend_from_slice(&tag);
+        out.extend_from_slice(&tag.0);
     }
 
     #[cfg(test)]
@@ -310,13 +308,12 @@ impl RecordCrypter12 {
         aad_for: impl FnOnce(u16) -> A,
     ) -> Result<Vec<u8>, Error> {
         let explicit_len = self.explicit_len();
-        if fragment.len() < explicit_len + TAG_LEN {
+        if fragment.len() < explicit_len + AeadTag::LEN {
             return Err(Error::Decode);
         }
         let (explicit, body) = fragment.split_at(explicit_len);
-        let (ct_bytes, tag_bytes) = body.split_at(body.len() - TAG_LEN);
-        let mut tag = [0u8; TAG_LEN];
-        tag.copy_from_slice(tag_bytes);
+        let (ct_bytes, tag_bytes) = body.split_at(body.len() - AeadTag::LEN);
+        let tag = AeadTag(tag_bytes.try_into().map_err(|_| Error::Decode)?);
         let plaintext_len = ct_bytes.len();
         if plaintext_len > (1usize << 14) {
             return Err(Error::RecordOverflow);
@@ -324,7 +321,11 @@ impl RecordCrypter12 {
         let aad = aad_for(u16::try_from(plaintext_len).map_err(|_| Error::RecordOverflow)?);
         let nonce = self.aead_nonce(seq, explicit);
         let mut buf = ct_bytes.to_vec();
-        if !self.aead.decrypt(&nonce, aad.as_ref(), &mut buf, &tag) {
+        if self
+            .aead
+            .decrypt(&nonce, aad.as_ref(), &mut buf, &tag)
+            .is_err()
+        {
             return Err(Error::BadRecordMac);
         }
         Ok(buf)
@@ -341,21 +342,25 @@ impl RecordCrypter12 {
         aad_for: impl FnOnce(u16) -> A,
     ) -> Result<core::ops::Range<usize>, Error> {
         let explicit_len = self.explicit_len();
-        if fragment.len() < explicit_len + TAG_LEN {
+        if fragment.len() < explicit_len + AeadTag::LEN {
             return Err(Error::Decode);
         }
-        let plaintext_len = fragment.len() - explicit_len - TAG_LEN;
+        let plaintext_len = fragment.len() - explicit_len - AeadTag::LEN;
         if plaintext_len > (1usize << 14) {
             return Err(Error::RecordOverflow);
         }
         let aad = aad_for(u16::try_from(plaintext_len).map_err(|_| Error::RecordOverflow)?);
-        let mut tag = [0u8; TAG_LEN];
-        tag.copy_from_slice(&fragment[explicit_len + plaintext_len..]);
+        let tag = AeadTag(
+            fragment[explicit_len + plaintext_len..]
+                .try_into()
+                .map_err(|_| Error::Decode)?,
+        );
         let (explicit, body) = fragment.split_at_mut(explicit_len);
         let nonce = self.aead_nonce(seq, explicit);
-        if !self
+        if self
             .aead
             .decrypt(&nonce, aad.as_ref(), &mut body[..plaintext_len], &tag)
+            .is_err()
         {
             return Err(Error::BadRecordMac);
         }
@@ -418,7 +423,7 @@ impl RecordCrypter12 {
             content_type,
             u16::try_from(payload.len()).map_err(|_| Error::RecordOverflow)?,
         );
-        let fragment_len = self.explicit_len() + payload.len() + TAG_LEN;
+        let fragment_len = self.explicit_len() + payload.len() + AeadTag::LEN;
         let wire_len = u16::try_from(fragment_len).map_err(|_| Error::RecordOverflow)?;
         out.reserve(5 + fragment_len);
         out.push(content_type.as_u8());
@@ -605,7 +610,7 @@ mod tests {
             );
             let mut expect = payload.to_vec();
             let tag = aead.encrypt(&nonce, &aad, &mut expect);
-            expect.extend_from_slice(&tag);
+            expect.extend_from_slice(&tag.0);
             assert_eq!(wire, expect, "record {seq}");
         }
     }

@@ -17,7 +17,7 @@
 
 use super::schedule::{HashAlg, Secret, traffic_key_iv};
 use super::suite::AeadAlg;
-use crate::cipher::{Aes128, Aes256, ChaCha20Poly1305, Gcm};
+use crate::cipher::{AeadError, AeadTag, Aes128, Aes256, ChaCha20Poly1305, Gcm, Nonce96};
 use crate::ct::{Choice, ConditionallySelectable, ConstantTimeEq};
 use crate::tls::{ContentType, Error};
 use alloc::vec::Vec;
@@ -30,11 +30,11 @@ pub(crate) enum Aead {
 }
 
 impl Aead {
-    pub(crate) fn encrypt(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
+    pub(crate) fn encrypt(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> AeadTag {
         match self {
-            Aead::Aes128(g) => g.encrypt(nonce, aad, buf),
-            Aead::Aes256(g) => g.encrypt(nonce, aad, buf),
-            Aead::ChaCha20Poly1305(c) => c.encrypt(nonce, aad, buf),
+            Aead::Aes128(g) => g.encrypt(Nonce96(*nonce), aad, buf),
+            Aead::Aes256(g) => g.encrypt(Nonce96(*nonce), aad, buf),
+            Aead::ChaCha20Poly1305(c) => c.encrypt(Nonce96(*nonce), aad, buf),
         }
     }
 
@@ -43,14 +43,13 @@ impl Aead {
         nonce: &[u8; 12],
         aad: &[u8],
         buf: &mut [u8],
-        tag: &[u8; 16],
-    ) -> bool {
-        let r = match self {
-            Aead::Aes128(g) => g.decrypt(nonce, aad, buf, tag),
-            Aead::Aes256(g) => g.decrypt(nonce, aad, buf, tag),
-            Aead::ChaCha20Poly1305(c) => c.decrypt(nonce, aad, buf, tag),
-        };
-        r.is_ok()
+        tag: &AeadTag,
+    ) -> Result<(), AeadError> {
+        match self {
+            Aead::Aes128(g) => g.try_decrypt(Nonce96(*nonce), aad, buf, tag),
+            Aead::Aes256(g) => g.try_decrypt(Nonce96(*nonce), aad, buf, tag),
+            Aead::ChaCha20Poly1305(c) => c.try_decrypt(Nonce96(*nonce), aad, buf, tag),
+        }
     }
 
     /// Builds an AEAD for the given algorithm from a raw key. The key length
@@ -108,7 +107,7 @@ pub(crate) const KEY_UPDATE_SOFT_LIMIT: u64 = (1 << 23) - (1 << 16);
 
 /// Authentication-tag length of every TLS 1.3 AEAD this crate negotiates
 /// (AES-GCM and ChaCha20-Poly1305 both use 16-byte tags).
-pub(crate) const AEAD_TAG_LEN: usize = 16;
+pub(crate) const AEAD_TAG_LEN: usize = AeadTag::LEN;
 
 /// One direction's record protection: an AEAD keyed from a traffic secret,
 /// plus the static IV and a record sequence counter.
@@ -249,7 +248,7 @@ impl RecordCrypter {
         out.extend_from_slice(content);
         out.push(content_type.as_u8());
         let tag = self.aead.encrypt(&nonce, &header, &mut out[inner_start..]);
-        out.extend_from_slice(&tag);
+        out.extend_from_slice(&tag.0);
         Ok(())
     }
 
@@ -284,13 +283,12 @@ impl RecordCrypter {
         }
         let tag_at = fragment.len() - AEAD_TAG_LEN;
         let (buf, tag_bytes) = fragment.split_at_mut(tag_at);
-        let mut tag = [0u8; 16];
-        tag.copy_from_slice(tag_bytes);
+        let tag = AeadTag(tag_bytes.try_into().map_err(|_| Error::Decode)?);
 
         // Peek, don't consume: the sequence number advances only once the
         // AEAD has actually accepted the record (see `peek_nonce`).
         let nonce = self.peek_nonce(MAX_READ_SEQ)?;
-        if !self.aead.decrypt(&nonce, header, buf, &tag) {
+        if self.aead.decrypt(&nonce, header, buf, &tag).is_err() {
             return Err(Error::BadRecordMac);
         }
         self.seq += 1;
@@ -618,7 +616,7 @@ mod tests {
             // Authenticate the received legacy version even when it differs from 0303.
             let header = [23, 3, 1, hi, lo];
             let tag = aead.encrypt(&iv, &header, &mut inner);
-            inner.extend_from_slice(&tag);
+            inner.extend_from_slice(&tag.0);
             let mut reader = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, 16, &secret);
             let result = reader.decrypt(&header, &inner);
             if size == 16385 {
@@ -652,7 +650,7 @@ mod tests {
         let header = [23u8, 3, 3, 0, u8::try_from(inner.len() + 16).unwrap()];
         let tag = aead.encrypt(&nonce, &header, &mut inner);
         let mut fragment = inner;
-        fragment.extend_from_slice(&tag);
+        fragment.extend_from_slice(&tag.0);
 
         let mut reader = RecordCrypter::new(HashAlg::Sha256, AeadAlg::Aes128Gcm, 16, &secret);
         reader.set_seq_for_test(seq);

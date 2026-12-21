@@ -38,14 +38,14 @@
 //! MUST keep the same status (EMS↔EMS or legacy↔legacy). A cross-EMS
 //! resumption attempt is rejected with `IllegalParameter`.
 
-use crate::cipher::{Aes256, Gcm};
+use crate::cipher::{AeadTag, Aes256, Gcm, Nonce96};
 use crate::rng::RngCore;
 use alloc::vec::Vec;
 
 /// The fixed-size header of the encrypted ticket: 12-byte GCM nonce.
 const NONCE_LEN: usize = 12;
 /// AES-256-GCM authentication tag length.
-const TAG_LEN: usize = 16;
+const TAG_LEN: usize = AeadTag::LEN;
 /// Associated data every TLS 1.2 ticket is sealed under (see the module
 /// docs; the TLS 1.3 counterpart is `server::TICKET13_AAD`).
 /// The label's text names the library this crate was cut from. It stays:
@@ -234,11 +234,11 @@ pub(crate) fn seal_ticket_with_aad<R: RngCore>(
         .map_err(crate::tls::Error::Entropy)?;
     let gcm = Gcm::new(Aes256::new(key));
     let mut buf = plain.to_vec();
-    let tag = gcm.encrypt(&nonce, aad, &mut buf);
+    let tag = gcm.encrypt(Nonce96(nonce), aad, &mut buf);
     let mut ticket = Vec::with_capacity(NONCE_LEN + buf.len() + TAG_LEN);
     ticket.extend_from_slice(&nonce);
     ticket.extend_from_slice(&buf);
-    ticket.extend_from_slice(&tag);
+    ticket.extend_from_slice(&tag.0);
     Ok(ticket)
 }
 
@@ -260,7 +260,8 @@ pub(crate) fn open_ticket_with_aad(key: &[u8; 32], aad: &[u8], ticket: &[u8]) ->
     let tag: &[u8; TAG_LEN] = tag_slice.try_into().ok()?;
     let mut buf = ct.to_vec();
     let gcm = Gcm::new(Aes256::new(key));
-    gcm.decrypt(nonce, aad, &mut buf, tag).ok()?;
+    gcm.try_decrypt(Nonce96(*nonce), aad, &mut buf, &AeadTag(*tag))
+        .ok()?;
     Some(buf)
 }
 
@@ -401,17 +402,17 @@ mod tests {
         let nonce = [7u8; 12];
         let gcm = Gcm::new(Aes256::new(&key));
         let mut buf = b"payload".to_vec();
-        let tag = gcm.encrypt(&nonce, super::super::server::TICKET13_AAD, &mut buf);
+        let tag = gcm.encrypt(Nonce96(nonce), super::super::server::TICKET13_AAD, &mut buf);
         let mut ticket = nonce.to_vec();
         ticket.extend_from_slice(&buf);
-        ticket.extend_from_slice(&tag);
+        ticket.extend_from_slice(&tag.0);
         assert!(open_ticket(&key, &ticket).is_none());
         // And the pre-v1 empty AAD.
         let mut buf = b"payload".to_vec();
-        let tag = gcm.encrypt(&nonce, &[], &mut buf);
+        let tag = gcm.encrypt(Nonce96(nonce), &[], &mut buf);
         let mut ticket = nonce.to_vec();
         ticket.extend_from_slice(&buf);
-        ticket.extend_from_slice(&tag);
+        ticket.extend_from_slice(&tag.0);
         assert!(open_ticket(&key, &ticket).is_none());
     }
 
