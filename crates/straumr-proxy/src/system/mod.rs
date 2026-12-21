@@ -9,7 +9,7 @@ pub(crate) mod cfnetwork;
 mod macos;
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
 mod posix;
-#[cfg(any(unix, test, feature = "pac"))]
+#[cfg(any(unix, test, all(feature = "pac", not(windows))))]
 pub(crate) mod process;
 #[cfg(windows)]
 pub(crate) mod winhttp;

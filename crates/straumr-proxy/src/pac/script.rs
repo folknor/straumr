@@ -1,8 +1,10 @@
 //! PAC scripts on the Boa engine. Each script has its own thread, so one that
 //! does not finish is left behind and its caller goes on.
-use super::{Pac, Source, parse_pac_result, wpad};
+#[cfg(any(test, not(any(windows, target_os = "macos", straumr_check_macos))))]
+use super::wpad;
+use super::{Pac, Source, parse_pac_result};
 use crate::{
-    Error, Resolver, Result, Target,
+    Error, Result, Target,
     bypass::{contains, glob_within},
 };
 use boa_engine::{
@@ -544,6 +546,7 @@ fn own_address(v6: bool) -> Option<IpAddr> {
 
 enum Loaded {
     Script(Arc<PacScript>),
+    #[cfg(any(test, not(any(windows, target_os = "macos", straumr_check_macos))))]
     Unreachable,
     Failed(crate::PacFailureCause),
 }
@@ -613,6 +616,7 @@ impl Cache {
                     }
                     other => other,
                 }),
+            #[cfg(any(test, not(any(windows, target_os = "macos", straumr_check_macos))))]
             Loaded::Unreachable => Ok(Pac::Unreachable),
             Loaded::Failed(why) => Err(source.failure(*why)),
         }
@@ -627,6 +631,7 @@ fn load_source(source: &Source, budget: Budget, runtime: &Runtime) -> Loaded {
         };
     match source {
         Source::Text(text) => loaded(text),
+        #[cfg(any(test, not(any(windows, target_os = "macos", straumr_check_macos))))]
         Source::Location(url) => match fetch(url, budget) {
             Ok(Some(bytes)) => loaded(&decode(bytes)),
             Ok(None) => Loaded::Unreachable,
@@ -634,6 +639,7 @@ fn load_source(source: &Source, budget: Budget, runtime: &Runtime) -> Loaded {
         },
         // Nobody named this script, so whatever answers without one on a
         // guessed address is no failure.
+        #[cfg(any(test, not(any(windows, target_os = "macos", straumr_check_macos))))]
         Source::Detect => wpad::discover(budget)
             .iter()
             .find_map(|url| {
@@ -646,9 +652,12 @@ fn load_source(source: &Source, budget: Budget, runtime: &Runtime) -> Loaded {
                 None
             })
             .unwrap_or(Loaded::Unreachable),
+        #[cfg(all(not(test), any(windows, target_os = "macos", straumr_check_macos)))]
+        Source::Location(_) | Source::Detect => unreachable!("native PAC handles remote sources"),
     }
 }
 /// UTF-8, or else Latin-1.
+#[cfg(any(test, not(any(windows, target_os = "macos", straumr_check_macos))))]
 fn decode(bytes: Vec<u8>) -> String {
     match String::from_utf8(bytes) {
         Ok(text) => text.trim_start_matches('\u{feff}').into(),
@@ -657,6 +666,7 @@ fn decode(bytes: Vec<u8>) -> String {
 }
 /// None when there is no way to the server. Never through a proxy, and with
 /// no login.
+#[cfg(any(test, not(any(windows, target_os = "macos", straumr_check_macos))))]
 fn fetch(location: &str, budget: Budget) -> std::result::Result<Option<Vec<u8>>, &'static str> {
     use crate::http::HttpConnector;
     use straumr_http::{BlockingClient, Config, Redirect, Request};
@@ -678,7 +688,7 @@ fn fetch(location: &str, budget: Budget) -> std::result::Result<Option<Vec<u8>>,
     }
     let unreachable = Arc::new(Mutex::new(false));
     let seen = std::sync::Arc::<_>::clone(&unreachable);
-    let connector = crate::ProxyConnector::new(Resolver::direct())
+    let connector = crate::ProxyConnector::new(crate::Resolver::direct())
         .with_timeout(timeout)
         .on_failure(move |_, e| {
             *crate::util::lock(&seen) = matches!(

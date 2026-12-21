@@ -24,24 +24,24 @@ const FAILED: AlertDescription = AlertDescription::InternalError;
 const REVOCATION_MILLIS: u32 = 5_000;
 
 const _: () = {
-    assert!(code::EXPIRED == error::CERT_E_EXPIRED as u32);
-    assert!(code::VALIDITY_NESTING == error::CERT_E_VALIDITYPERIODNESTING as u32);
-    assert!(code::WRONG_PURPOSE == error::CERT_E_PURPOSE as u32);
-    assert!(code::UNTRUSTED_ROOT == error::CERT_E_UNTRUSTEDROOT as u32);
-    assert!(code::CHAINING == error::CERT_E_CHAINING as u32);
-    assert!(code::REVOKED_BY_ISSUER == error::CERT_E_REVOKED as u32);
-    assert!(code::UNTRUSTED_TEST_ROOT == error::CERT_E_UNTRUSTEDTESTROOT as u32);
-    assert!(code::NAME_MISMATCH == error::CERT_E_CN_NO_MATCH as u32);
-    assert!(code::WRONG_USAGE == error::CERT_E_WRONG_USAGE as u32);
-    assert!(code::EXPLICIT_DISTRUST == error::TRUST_E_EXPLICIT_DISTRUST as u32);
-    assert!(code::UNTRUSTED_CA == error::CERT_E_UNTRUSTEDCA as u32);
-    assert!(code::INVALID_NAME == error::CERT_E_INVALID_NAME as u32);
-    assert!(code::REVOKED == error::CRYPT_E_REVOKED as u32);
-    assert!(code::BAD_SIGNATURE == error::TRUST_E_CERT_SIGNATURE as u32);
-    assert!(code::BASIC_CONSTRAINTS == error::TRUST_E_BASIC_CONSTRAINTS as u32);
-    assert!(code::ASN1 == error::CRYPT_E_ASN1_ERROR as u32);
-    assert!(code::ASN1_INTERNAL == error::CRYPT_E_ASN1_INTERNAL as u32);
-    assert!(code::ASN1_MEMORY == error::CRYPT_E_ASN1_MEMORY as u32);
+    assert!(code::EXPIRED == error::CERT_E_EXPIRED.cast_unsigned());
+    assert!(code::VALIDITY_NESTING == error::CERT_E_VALIDITYPERIODNESTING.cast_unsigned());
+    assert!(code::WRONG_PURPOSE == error::CERT_E_PURPOSE.cast_unsigned());
+    assert!(code::UNTRUSTED_ROOT == error::CERT_E_UNTRUSTEDROOT.cast_unsigned());
+    assert!(code::CHAINING == error::CERT_E_CHAINING.cast_unsigned());
+    assert!(code::REVOKED_BY_ISSUER == error::CERT_E_REVOKED.cast_unsigned());
+    assert!(code::UNTRUSTED_TEST_ROOT == error::CERT_E_UNTRUSTEDTESTROOT.cast_unsigned());
+    assert!(code::NAME_MISMATCH == error::CERT_E_CN_NO_MATCH.cast_unsigned());
+    assert!(code::WRONG_USAGE == error::CERT_E_WRONG_USAGE.cast_unsigned());
+    assert!(code::EXPLICIT_DISTRUST == error::TRUST_E_EXPLICIT_DISTRUST.cast_unsigned());
+    assert!(code::UNTRUSTED_CA == error::CERT_E_UNTRUSTEDCA.cast_unsigned());
+    assert!(code::INVALID_NAME == error::CERT_E_INVALID_NAME.cast_unsigned());
+    assert!(code::REVOKED == error::CRYPT_E_REVOKED.cast_unsigned());
+    assert!(code::BAD_SIGNATURE == error::TRUST_E_CERT_SIGNATURE.cast_unsigned());
+    assert!(code::BASIC_CONSTRAINTS == error::TRUST_E_BASIC_CONSTRAINTS.cast_unsigned());
+    assert!(code::ASN1 == error::CRYPT_E_ASN1_ERROR.cast_unsigned());
+    assert!(code::ASN1_INTERNAL == error::CRYPT_E_ASN1_INTERNAL.cast_unsigned());
+    assert!(code::ASN1_MEMORY == error::CRYPT_E_ASN1_MEMORY.cast_unsigned());
     assert!(trust::UNTRUSTED_ROOT == CERT_TRUST_IS_UNTRUSTED_ROOT);
     assert!(trust::REVOCATION_UNKNOWN == CERT_TRUST_REVOCATION_STATUS_UNKNOWN);
     assert!(trust::REVOCATION_OFFLINE == CERT_TRUST_IS_OFFLINE_REVOCATION);
@@ -120,7 +120,7 @@ pub(super) fn check(
 }
 
 fn size_u32<T>() -> u32 {
-    size_of::<T>() as u32
+    u32::try_from(size_of::<T>()).expect("CryptoAPI structure size fits in a DWORD")
 }
 
 fn length(data: &[u8]) -> Result<u32, AlertDescription> {

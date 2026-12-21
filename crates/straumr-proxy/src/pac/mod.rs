@@ -5,7 +5,10 @@ use std::time::Duration;
 
 #[cfg(feature = "pac")]
 mod script;
-#[cfg(feature = "pac")]
+#[cfg(all(
+    feature = "pac",
+    any(test, not(any(windows, target_os = "macos", straumr_check_macos)))
+))]
 mod wpad;
 #[cfg(feature = "pac")]
 pub use script::PacScript;
@@ -13,7 +16,7 @@ pub use script::PacScript;
 /// What came of asking a script.
 #[derive(Debug)]
 #[cfg_attr(
-    not(any(windows, target_os = "macos", feature = "pac")),
+    not(any(windows, target_os = "macos", straumr_check_macos, feature = "pac")),
     expect(
         dead_code,
         reason = "No PAC backend constructs these outcomes on this target"
@@ -96,7 +99,7 @@ impl Source {
         Error::PacLookup { discovery, cause }
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", straumr_check_macos))]
     fn native_error(&self, error: Error) -> Error {
         match error {
             Error::Pac(message) => self.failure(crate::PacFailureCause::Native(message)),
@@ -151,7 +154,7 @@ impl Engine {
                 .and_then(|session| session.evaluate(url, target, self.auto_logon, budget))
                 .map_err(|error| source.native_error(error));
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(all(not(windows), any(target_os = "macos", straumr_check_macos)))]
         if !matches!(source, Source::Text(_)) {
             let url = match source {
                 Source::Location(url) => Some(url.as_str()),

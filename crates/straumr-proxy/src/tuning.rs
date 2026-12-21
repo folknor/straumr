@@ -5,9 +5,9 @@ pub(crate) const SETTINGS_REFRESH: Duration = Duration::from_secs(60);
 pub(crate) const PAC_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) const DOWN_TTL: Duration = Duration::from_secs(300);
 pub(crate) const SOCKS_ADDRESSES: usize = 4;
-#[cfg(any(unix, test, feature = "pac"))]
+#[cfg(any(unix, test, all(feature = "pac", not(windows))))]
 pub(crate) const HELPER_POLL: Duration = Duration::from_millis(1);
-#[cfg(any(unix, test, feature = "pac"))]
+#[cfg(any(unix, test, all(feature = "pac", not(windows))))]
 pub(crate) const HELPER_OUTPUT: usize = 1 << 20;
 
 pub(crate) const LOGIN_SWEEP: usize = 64;
@@ -15,7 +15,7 @@ pub(crate) const LOGIN_CAPACITY: usize = 1024;
 pub(crate) const LOGIN_BACKOFF: Duration = Duration::from_secs(64);
 pub(crate) const DOWN_CAPACITY: usize = 1024;
 pub(crate) const LOOKUP_CAPACITY: usize = 16;
-#[cfg(any(unix, test, feature = "pac"))]
+#[cfg(any(unix, test, all(feature = "pac", not(windows))))]
 pub(crate) const HELPER_READERS: usize = 16;
 #[cfg(any(target_os = "macos", straumr_check_macos))]
 pub(crate) const CF_RUN_LOOP_SLICE: Duration = Duration::from_millis(50);
@@ -33,6 +33,7 @@ pub(crate) mod pac {
     pub(crate) const LOOKUPS_PER_CALL: u32 = 32;
     pub(crate) const DNS_WORKERS: usize = 16;
     pub(crate) const SCRIPT_WORKERS: usize = 64;
+    #[cfg(any(test, not(any(windows, target_os = "macos", straumr_check_macos))))]
     pub(crate) const REDIRECTS: usize = 3;
 }
 

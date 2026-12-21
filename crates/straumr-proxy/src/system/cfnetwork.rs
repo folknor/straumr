@@ -237,10 +237,6 @@ fn run(script: &str, target: &str, budget: crate::tuning::Budget) -> Option<Vec<
 
 /// Let the system choose, WPAD included. CFNetwork does not say why a script
 /// gave no answer, so every such case counts as unreachable.
-#[cfg_attr(
-    not(target_os = "macos"),
-    expect(dead_code, reason = "entry point type-checked without a macOS caller")
-)]
 pub(crate) fn evaluate(
     script: Option<&str>,
     target: &Target,

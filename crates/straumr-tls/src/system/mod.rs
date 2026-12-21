@@ -1,5 +1,4 @@
-//! Trust decided by the machine: the operating system on Windows, the
-//! installed root bundle elsewhere.
+//! Trust from the platform verifier or an installed root bundle.
 use crate::tls::{AlertDescription, ConfigBuilder, Error};
 use crate::x509::Certificate;
 use alloc::vec::Vec;
@@ -7,6 +6,8 @@ use std::io;
 
 #[cfg(any(windows, test))]
 mod decide;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(windows)]
 mod windows;
 
@@ -33,19 +34,23 @@ mod windows;
 /// under the limits Windows itself has. The call blocks the thread that feeds
 /// the connection and no timeout interrupts it, see [`blocks`](Self::blocks).
 ///
-/// Elsewhere the roots are read once, here, as
-/// [`RootCertStore::add_native_roots_reporting`](crate::tls::RootCertStore::add_native_roots_reporting)
-/// finds them (which reads `SSL_CERT_FILE` and `SSL_CERT_DIR`; see
-/// [`from_sources`](Self::from_sources) to name the sources instead), and
-/// the built-in verifier does the rest. On macOS that is the
-/// bundle file the system ships, not the keychain trust settings: doing those
-/// means Security.framework, which this crate does not call yet.
+/// On macOS each full handshake evaluates the server with Security.framework
+/// and the current keychain trust settings. This can block, including while
+/// fetching missing intermediates. Caller-supplied roots with existing trust
+/// settings are evaluated under those settings. Explicit file sources use the built-in
+/// verifier instead.
 ///
-/// Use the result as the only source of trust: on Windows, other roots, CRLs,
+/// On other systems the installed roots are read once, honoring
+/// `SSL_CERT_FILE` and `SSL_CERT_DIR`, and the built-in verifier checks the
+/// chain.
+///
+/// With platform trust on Windows or macOS, other roots, CRLs,
 /// raw keys, a fixed time or a changed signature policy in the same
 /// configuration make `Connection::client` fail.
 #[derive(Clone)]
 pub struct SystemTrust {
+    #[cfg(target_os = "macos")]
+    macos_verifier: Option<alloc::sync::Arc<macos::Verifier>>,
     #[cfg(windows)]
     verifier: alloc::sync::Arc<windows::Verifier>,
     #[cfg(not(windows))]
@@ -62,7 +67,7 @@ impl core::fmt::Debug for SystemTrust {
 
 impl SystemTrust {
     /// Trust what the machine trusts. Fails if no root bundle is installed,
-    /// which cannot happen on Windows.
+    /// when using the built-in verifier.
     pub fn new() -> io::Result<Self> {
         Self::with_extra_roots([])
     }
@@ -72,7 +77,7 @@ impl SystemTrust {
     /// certificates only vouches for itself. Anything else is `InvalidInput`.
     ///
     /// What the machine distrusts or knows to be revoked stays refused on
-    /// Windows, below an extra root too.
+    /// Windows, below an extra root too. macOS applies the keychain settings.
     pub fn with_extra_roots(roots: impl IntoIterator<Item = Vec<u8>>) -> io::Result<Self> {
         Self::build(roots, None)
     }
@@ -107,12 +112,20 @@ impl SystemTrust {
         #[cfg(windows)]
         {
             let _ = sources;
-            return Ok(Self {
+            Ok(Self {
                 verifier: alloc::sync::Arc::new(windows::Verifier::new(extras)),
-            });
+            })
         }
         #[cfg(not(windows))]
         {
+            #[cfg(target_os = "macos")]
+            if sources.is_none() {
+                return Ok(Self {
+                    macos_verifier: Some(alloc::sync::Arc::new(macos::Verifier(extras))),
+                    roots: crate::tls::RootCertStore::new(),
+                    skipped: Vec::new(),
+                });
+            }
             let mut roots = crate::tls::RootCertStore::new();
             for (index, extra) in extras.into_iter().enumerate() {
                 roots
@@ -125,21 +138,33 @@ impl SystemTrust {
             };
             let skipped = report.skipped.clone();
             report.into_result()?;
-            Ok(Self { roots, skipped })
+            Ok(Self {
+                #[cfg(target_os = "macos")]
+                macos_verifier: None,
+                roots,
+                skipped,
+            })
         }
     }
 
     /// Whether feeding a connection during its handshake can block on disk or
     /// network. An async driver then has to do that on another thread.
     pub fn blocks(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.macos_verifier.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
         cfg!(windows)
     }
 
     /// Installed root files and certificates that were left out because
-    /// they could not be read or used. Always empty on Windows.
+    /// they could not be read or used. Empty when using a platform verifier.
     pub fn skipped(&self) -> &[crate::Skipped] {
         #[cfg(windows)]
-        return &[];
+        {
+            &[]
+        }
         #[cfg(not(windows))]
         &self.skipped
     }
@@ -150,9 +175,18 @@ impl ConfigBuilder {
     /// or exemption set before.
     pub fn system_trust(self, trust: &SystemTrust) -> Self {
         #[cfg(windows)]
-        return self
-            .roots(crate::tls::RootCertStore::new())
-            .platform_verifier(trust.verifier.clone());
+        {
+            let verifier = alloc::sync::Arc::clone(&trust.verifier);
+            self.roots(crate::tls::RootCertStore::new())
+                .platform_verifier(verifier)
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(verifier) = &trust.macos_verifier {
+            let verifier = alloc::sync::Arc::clone(verifier);
+            return self
+                .roots(crate::tls::RootCertStore::new())
+                .platform_verifier(verifier);
+        }
         #[cfg(not(windows))]
         self.verify_certificates(true).roots(trust.roots.clone())
     }
@@ -160,11 +194,19 @@ impl ConfigBuilder {
 
 #[cfg(feature = "ureq")]
 impl crate::TlsConnector {
-    /// Authenticate servers as this machine would. On Windows a ureq timeout
-    /// cannot interrupt the check itself, see [`SystemTrust`].
+    /// Authenticate servers as this machine would. A ureq timeout cannot
+    /// interrupt a native trust evaluation, see [`SystemTrust`].
     pub fn with_system_trust(trust: &SystemTrust) -> Self {
         #[cfg(windows)]
-        return Self::with_platform_verifier(trust.verifier.clone());
+        {
+            let verifier = alloc::sync::Arc::clone(&trust.verifier);
+            Self::with_platform_verifier(verifier)
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(verifier) = &trust.macos_verifier {
+            let verifier = alloc::sync::Arc::clone(verifier);
+            return Self::with_platform_verifier(verifier);
+        }
         #[cfg(not(windows))]
         Self::with_roots(trust.roots.clone())
     }
@@ -191,7 +233,7 @@ impl Error {
 struct Extra {
     der: Vec<u8>,
     /// May sign other certificates. The same rule as in `RootCertStore`.
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     issues: bool,
 }
 
@@ -251,9 +293,22 @@ impl Extra {
             let ca = anchor_ca(&cert, cert.basic_constraints().map_err(bad)?).map_err(bad)?;
             anchor_may_issue(ca, cert.key_usage().map_err(bad)?)
         };
+        #[cfg(all(target_os = "macos", not(test)))]
+        let issues = {
+            // Pre-v3 roots can lack basic constraints. A v3 certificate
+            // without CA authorization is an exact leaf pin.
+            let ca = match cert.basic_constraints().map_err(bad)? {
+                Some((ca, _)) => ca,
+                None => cert.version().map_err(bad)? < 3,
+            };
+            ca && cert
+                .key_usage()
+                .map_err(bad)?
+                .is_none_or(|usage| usage & crate::x509::KeyUsageBits::KEY_CERT_SIGN.0 != 0)
+        };
         Ok(Self {
             der,
-            #[cfg(any(windows, test))]
+            #[cfg(any(windows, target_os = "macos", test))]
             issues,
         })
     }

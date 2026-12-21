@@ -3,7 +3,7 @@
 //! siblings together. Disk access is blocking, use a sync route or offload.
 use super::{Reply, coding::score, headers::unique};
 use crate::{RequestHead, Response};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::io::{self, Read, Seek};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -202,11 +202,15 @@ pub fn embedded(h: &RequestHead<'_>, mime: &str, variants: &[Asset]) -> Reply {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod disk {
     use super::*;
-    use rustix::fs::{Mode, OFlags, openat};
-    use std::{fs::File, os::unix::fs::MetadataExt, path::Path};
+    use std::{
+        fs::{File, Metadata},
+        path::Path,
+    };
+    #[cfg(windows)]
+    mod windows;
     // Segment policy adapted from web-net under MIT, see NOTICE.
     /// Windows device names, refused everywhere so a site behaves the same on
     /// every system.
@@ -250,7 +254,53 @@ mod disk {
         let s = crate::web::decode_component(s)?;
         (safe_segment(&s) && !s.chars().any(char::is_control)).then_some(s)
     }
-    use rustix::io::Errno;
+    fn missing(error: &io::Error) -> bool {
+        #[cfg(unix)]
+        if rustix::io::Errno::from_io_error(error) == Some(rustix::io::Errno::LOOP) {
+            return true;
+        }
+        matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        )
+    }
+
+    #[cfg(unix)]
+    fn open_child(parent: &File, name: &str, directory: bool) -> io::Result<File> {
+        use rustix::fs::{Mode, OFlags, openat};
+        let mut flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        if directory {
+            flags |= OFlags::DIRECTORY;
+        }
+        Ok(File::from(openat(parent, name, flags, Mode::empty())?))
+    }
+
+    #[cfg(windows)]
+    use windows::open_child;
+
+    #[cfg(unix)]
+    fn local_tag(meta: &Metadata, coding: &str) -> String {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "W/\"{coding}-{}-{}-{}-{}-{}\"",
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec()
+        )
+    }
+
+    #[cfg(windows)]
+    fn local_tag(meta: &Metadata, coding: &str) -> String {
+        use std::os::windows::fs::MetadataExt;
+        format!(
+            "W/\"{coding}-{}-{}-{}\"",
+            meta.creation_time(),
+            meta.last_write_time(),
+            meta.file_size()
+        )
+    }
 
     pub struct Directory {
         root: File,
@@ -259,7 +309,10 @@ mod disk {
     impl Directory {
         pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
             let root = root.as_ref();
+            #[cfg(unix)]
             let dir = File::open(root)?;
+            #[cfg(windows)]
+            let dir = windows::open_root(root)?;
             if !dir.metadata()?.is_dir() {
                 return Err(io::Error::new(
                     io::ErrorKind::NotADirectory,
@@ -286,40 +339,25 @@ mod disk {
         pub fn serve(&self, h: &RequestHead<'_>, raw: &str, mime: &str) -> Reply {
             match self.find(h, raw, mime) {
                 Ok(reply) => reply,
-                Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => Response::new(404).into(),
-                Err(error) => io::Error::from(error).into(),
+                Err(error) if missing(&error) => Response::new(404).into(),
+                Err(error) => error.into(),
             }
         }
-        fn find(&self, h: &RequestHead<'_>, raw: &str, mime: &str) -> Result<Reply, Errno> {
-            let mut parent = self
-                .root
-                .try_clone()
-                .map_err(|e| Errno::from_io_error(&e).unwrap_or(Errno::IO))?;
+        fn find(&self, h: &RequestHead<'_>, raw: &str, mime: &str) -> io::Result<Reply> {
+            let mut parent = self.root.try_clone()?;
             let mut parts = raw.split('/');
-            let name = parts.next_back().and_then(segment).ok_or(Errno::NOENT)?;
-            let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+            let absent = || io::Error::from(io::ErrorKind::NotFound);
+            let name = parts.next_back().and_then(segment).ok_or_else(absent)?;
             for part in parts {
-                parent = File::from(openat(
-                    &parent,
-                    segment(part).ok_or(Errno::NOENT)?,
-                    flags | OFlags::DIRECTORY,
-                    Mode::empty(),
-                )?);
+                parent = open_child(&parent, &segment(part).ok_or_else(absent)?, true)?;
             }
             let open = |ext: &str| {
-                let file = File::from(openat(
-                    &parent,
-                    format!("{name}{ext}"),
-                    flags,
-                    Mode::empty(),
-                )?);
-                let meta = file
-                    .metadata()
-                    .map_err(|e| Errno::from_io_error(&e).unwrap_or(Errno::IO))?;
+                let file = open_child(&parent, &format!("{name}{ext}"), false)?;
+                let meta = file.metadata()?;
                 if meta.is_file() {
                     Ok((file, meta))
                 } else {
-                    Err(Errno::NOENT)
+                    Err(absent())
                 }
             };
             let (mut file, mut meta) = open("")?;
@@ -336,7 +374,7 @@ mod disk {
                 }
                 let (candidate, m) = match open(ext) {
                     Ok(file) => file,
-                    Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => continue,
+                    Err(error) if missing(&error) => continue,
                     Err(error) => return Err(error),
                 };
                 if self.revision.is_some()
@@ -360,15 +398,7 @@ mod disk {
                     });
                     // These validators describe a local filesystem. The
                     // release policy uses the publication revision instead.
-                    let tag = format!(
-                        "W/\"{coding}-{}-{}-{}-{}-{}\"",
-                        meta.dev(),
-                        meta.ino(),
-                        meta.len(),
-                        meta.mtime(),
-                        meta.mtime_nsec()
-                    );
-                    (modified, tag)
+                    (modified, local_tag(&meta, coding))
                 }
             };
             let (r, span) = Meta {
@@ -382,13 +412,12 @@ mod disk {
             Ok(match span {
                 None => r.into(),
                 Some((s, n)) => {
-                    file.seek(io::SeekFrom::Start(s))
-                        .map_err(|e| Errno::from_io_error(&e).unwrap_or(Errno::IO))?;
+                    file.seek(io::SeekFrom::Start(s))?;
                     Reply::reader(r, Some(n), file.take(n))
                 }
             })
         }
     }
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use disk::Directory;

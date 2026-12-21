@@ -1,0 +1,213 @@
+//! Evaluate each server chain with the current keychain trust settings.
+#![allow(unsafe_code)]
+use super::Extra;
+use crate::tls::{AlertDescription, CertificateVerifier, PeerCertificates};
+use alloc::vec::Vec;
+use core::{ffi::c_void, ptr};
+
+type Ref = *const c_void;
+const NULL: Ref = ptr::null();
+const FAILED: AlertDescription = AlertDescription::BadCertificate;
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFTypeArrayCallBacks: ArrayCallbacks;
+    fn CFArrayCreate(
+        allocator: Ref,
+        values: *const Ref,
+        count: isize,
+        callbacks: *const ArrayCallbacks,
+    ) -> Ref;
+    fn CFDataCreate(allocator: Ref, bytes: *const u8, count: isize) -> Ref;
+    fn CFStringCreateWithBytes(
+        allocator: Ref,
+        bytes: *const u8,
+        count: isize,
+        encoding: u32,
+        external: u8,
+    ) -> Ref;
+    fn CFDateCreate(allocator: Ref, seconds: f64) -> Ref;
+    fn CFRelease(value: Ref);
+    fn CFErrorGetCode(error: Ref) -> isize;
+}
+
+#[repr(C)]
+struct ArrayCallbacks {
+    version: isize,
+    retain: Option<unsafe extern "C" fn(Ref, Ref) -> Ref>,
+    release: Option<unsafe extern "C" fn(Ref, Ref)>,
+    description: Option<unsafe extern "C" fn(Ref) -> Ref>,
+    equal: Option<unsafe extern "C" fn(Ref, Ref) -> u8>,
+}
+
+#[link(name = "Security", kind = "framework")]
+unsafe extern "C" {
+    fn SecCertificateCreateWithData(allocator: Ref, data: Ref) -> Ref;
+    fn SecPolicyCreateSSL(server: u8, hostname: Ref) -> Ref;
+    fn SecTrustCreateWithCertificates(certs: Ref, policy: Ref, trust: *mut Ref) -> i32;
+    fn SecTrustSetVerifyDate(trust: Ref, date: Ref) -> i32;
+    fn SecTrustSettingsCopyTrustSettings(cert: Ref, domain: u32, settings: *mut Ref) -> i32;
+    fn SecTrustSetAnchorCertificates(trust: Ref, anchors: Ref) -> i32;
+    fn SecTrustSetAnchorCertificatesOnly(trust: Ref, only: u8) -> i32;
+    fn SecTrustSetOCSPResponse(trust: Ref, response: Ref) -> i32;
+    fn SecTrustEvaluateWithError(trust: Ref, error: *mut Ref) -> bool;
+}
+
+struct Owned(Ref);
+
+impl Owned {
+    // Only pass an owned reference from a Create call.
+    fn created(value: Ref) -> Result<Self, AlertDescription> {
+        if value.is_null() {
+            Err(FAILED)
+        } else {
+            Ok(Self(value))
+        }
+    }
+
+    fn data(bytes: &[u8]) -> Result<Self, AlertDescription> {
+        // SAFETY: CF copies the bytes from the live slice.
+        Self::created(unsafe { CFDataCreate(NULL, bytes.as_ptr(), bytes.len().cast_signed()) })
+    }
+
+    fn certificate_array(certificates: &[Self]) -> Result<Self, AlertDescription> {
+        let refs: Vec<_> = certificates.iter().map(|cert| cert.0).collect();
+        // SAFETY: the array copies the reference list and retains the live
+        // certificates through the CoreFoundation callbacks.
+        Self::created(unsafe {
+            CFArrayCreate(
+                NULL,
+                refs.as_ptr(),
+                refs.len().cast_signed(),
+                &raw const kCFTypeArrayCallBacks,
+            )
+        })
+    }
+}
+
+fn certificate(der: &[u8]) -> Result<Owned, AlertDescription> {
+    let data = Owned::data(der)?;
+    // SAFETY: data is a live CFData.
+    Owned::created(unsafe { SecCertificateCreateWithData(NULL, data.0) })
+}
+
+// Security.framework gives application anchors precedence over keychain
+// settings. Leave certificates with settings in any domain to the native
+// policy so an application anchor cannot override an administrator's deny.
+fn may_supply_anchor(cert: &Owned) -> bool {
+    const ITEM_NOT_FOUND: i32 = -25300;
+    const NO_TRUST_SETTINGS: i32 = -25263;
+    [0, 1, 2].into_iter().all(|domain| {
+        let mut settings = NULL;
+        // SAFETY: cert is a live SecCertificate and settings is writable.
+        let status =
+            unsafe { SecTrustSettingsCopyTrustSettings(cert.0, domain, &raw mut settings) };
+        drop(Owned::created(settings));
+        matches!(status, ITEM_NOT_FOUND | NO_TRUST_SETTINGS)
+    })
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // SAFETY: the constructor requires a non-null owned CF reference.
+        unsafe { CFRelease(self.0) };
+    }
+}
+
+pub(super) struct Verifier(pub(super) Vec<Extra>);
+
+impl CertificateVerifier for Verifier {
+    fn blocks(&self) -> bool {
+        true
+    }
+
+    fn verify(&self, peer: &PeerCertificates<'_>) -> Result<(), AlertDescription> {
+        crate::tls::pki::check_chain_size(peer.chain).map_err(|_| FAILED)?;
+        let name = peer
+            .server_name
+            .filter(|name| peer.peer_is_server && !name.is_empty())
+            .ok_or(FAILED)?;
+        let time = peer.verification_time.ok_or(FAILED)?;
+        let seconds = time
+            .to_unix_checked()
+            // All seconds through year 9999 are exactly representable.
+            .filter(|secs| *secs <= 253_402_300_799)
+            .map(|secs| secs as f64)
+            .ok_or(FAILED)?;
+        let (leaf, intermediates) = peer.chain.split_first().ok_or(FAILED)?;
+        let mut certs = Vec::with_capacity(peer.chain.len());
+        certs.push(certificate(leaf)?);
+        certs.extend(intermediates.iter().filter_map(|der| certificate(der).ok()));
+        let certs = Owned::certificate_array(&certs)?;
+        // SAFETY: CoreFoundation copies the live hostname bytes. All
+        // subsequent calls receive live objects of the indicated types.
+        unsafe {
+            let hostname = Owned::created(CFStringCreateWithBytes(
+                NULL,
+                name.as_ptr(),
+                name.len().cast_signed(),
+                0x0800_0100,
+                0,
+            ))?;
+            let policy = Owned::created(SecPolicyCreateSSL(1, hostname.0))?;
+            let mut trust = NULL;
+            let status = SecTrustCreateWithCertificates(certs.0, policy.0, &raw mut trust);
+            if status != 0 {
+                return Err(FAILED);
+            }
+            let trust = Owned::created(trust)?;
+            let date = Owned::created(CFDateCreate(NULL, seconds - 978_307_200.0))?;
+            if SecTrustSetVerifyDate(trust.0, date.0) != 0 {
+                return Err(FAILED);
+            }
+            if let Some(staple) = peer.ocsp_response {
+                let staple = Owned::data(staple)?;
+                if SecTrustSetOCSPResponse(trust.0, staple.0) != 0 {
+                    return Err(FAILED);
+                }
+            }
+            let mut anchors = Vec::new();
+            for extra in &self.0 {
+                let leaf_anchor = leaf == &extra.der;
+                if !extra.issues && !leaf_anchor {
+                    continue;
+                }
+                let anchor = certificate(&extra.der)?;
+                if !may_supply_anchor(&anchor) {
+                    continue;
+                }
+                if leaf_anchor {
+                    // The leaf's validity still matters when it is an anchor.
+                    let validity = crate::x509::Certificate::parse_der(leaf)
+                        .and_then(|cert| cert.validity())
+                        .map_err(|_| FAILED)?;
+                    if !validity.accepts(time) {
+                        return Err(AlertDescription::CertificateExpired);
+                    }
+                }
+                anchors.push(anchor);
+            }
+            if !anchors.is_empty() {
+                let anchors = Owned::certificate_array(&anchors)?;
+                if SecTrustSetAnchorCertificates(trust.0, anchors.0) != 0
+                    || SecTrustSetAnchorCertificatesOnly(trust.0, 0) != 0
+                {
+                    return Err(FAILED);
+                }
+            }
+            let mut error = NULL;
+            let trusted = SecTrustEvaluateWithError(trust.0, &raw mut error);
+            let error = Owned::created(error);
+            if trusted {
+                return Ok(());
+            }
+            // Security.framework reports the primary failure as an OSStatus.
+            Err(match error.map(|error| CFErrorGetCode(error.0)) {
+                Ok(-67818 | -67819) => AlertDescription::CertificateExpired,
+                Ok(-67820) => AlertDescription::CertificateRevoked,
+                Ok(-67843 | -25318) => AlertDescription::UNKNOWN_CA,
+                _ => FAILED,
+            })
+        }
+    }
+}

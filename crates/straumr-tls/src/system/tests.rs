@@ -322,7 +322,28 @@ fn ask(chain: &[Vec<u8>], name: &str, extras: &[&Certificate]) -> Result<(), Opt
         let extras: Vec<_> = ders.map(|d| Extra::parse(d).unwrap()).collect();
         super::windows::check(chain, name, None, Some(&on_windows::wall()), &extras).map_err(Some)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use crate::tls::{CertificateVerifier, PeerCertificates};
+        let verifier = super::macos::Verifier(ders.map(|d| Extra::parse(d).unwrap()).collect());
+        let now = Time::from_unix(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        );
+        verifier
+            .verify(&PeerCertificates {
+                chain,
+                server_name: Some(name),
+                verified: false,
+                peer_is_server: true,
+                ocsp_response: None,
+                verification_time: Some(&now),
+            })
+            .map_err(Some)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let trust = SystemTrust::with_extra_roots(ders).unwrap();
         crate::tls::Config::builder()

@@ -1,5 +1,5 @@
 #![cfg(feature = "web")]
-#[cfg(any(feature = "compression", all(feature = "files", unix)))]
+#[cfg(any(feature = "compression", all(feature = "files", any(unix, windows))))]
 use futures_lite::AsyncReadExt;
 use futures_lite::{future::block_on, io::Cursor};
 use std::{
@@ -353,7 +353,7 @@ fn validators_before_ranges() {
     }
     assert_eq!(get("Accept-Encoding: *;q=0\r\n").status(), 406);
 }
-#[cfg(all(feature = "files", unix))]
+#[cfg(all(feature = "files", any(unix, windows)))]
 #[test]
 fn disk_variants_and_traversal() {
     use files::*;
@@ -363,8 +363,20 @@ fn disk_variants_and_traversal() {
     std::fs::write(scratch.path().join("Cargo.toml"), b"private").unwrap();
     std::fs::write(root.join("a"), b"original").unwrap();
     std::fs::write(root.join("a.br"), b"brotli").unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink("..", root.join("link")).unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink("../Cargo.toml", root.join("a.gz")).unwrap();
+    #[cfg(windows)]
+    for link in [
+        std::os::windows::fs::symlink_dir(scratch.path(), root.join("link")),
+        std::os::windows::fs::symlink_file(scratch.path().join("Cargo.toml"), root.join("a.gz")),
+    ] {
+        if let Err(error) = link {
+            // Windows requires Developer Mode or SeCreateSymbolicLinkPrivilege.
+            assert_eq!(error.raw_os_error(), Some(1314), "{error}");
+        }
+    }
     let dir = Directory::open(&root).unwrap();
     for path in [
         "..",
