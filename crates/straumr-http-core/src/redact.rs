@@ -9,34 +9,7 @@
 
 use core::fmt;
 
-/// Name parts that mark a field as carrying a credential: the standard
-/// fields (`authorization`, `proxy-authorization`, `cookie`, `set-cookie`,
-/// RFC 9110 sections 11.6.2 and 11.7.2, RFC 6265) and the usual custom
-/// ones (`x-api-key`, `x-auth-token`, `x-csrf-token`, `x-session-id`).
-/// Matched ASCII case-insensitively anywhere in the name; redacting a
-/// harmless field is cheaper than printing a secret.
-const CREDENTIAL_PARTS: &[&[u8]] = &[
-    b"auth",
-    b"cookie",
-    b"token",
-    b"secret",
-    b"key",
-    b"session",
-    b"password",
-    b"passwd",
-    b"csrf",
-    b"xsrf",
-    b"signature",
-    b"credential",
-];
-
-/// Whether a field named `name` carries credentials.
-pub(crate) fn is_credential(name: &[u8]) -> bool {
-    CREDENTIAL_PARTS.iter().any(|part| {
-        name.windows(part.len())
-            .any(|w| w.eq_ignore_ascii_case(part))
-    })
-}
+use crate::fields::is_credential;
 
 /// A request target as `Debug` shows it: the path, and the query as its
 /// length only, since a query often carries a token or a signature.

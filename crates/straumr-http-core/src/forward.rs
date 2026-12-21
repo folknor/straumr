@@ -12,19 +12,7 @@ use core::cmp::Ordering;
 
 use crate::head::{Headers, ListElements, RequestHead};
 
-/// The fields that are hop-by-hop whatever `Connection` lists: they describe
-/// this one connection (RFC 9110 section 7.6.1 names `Connection`,
-/// `Proxy-Connection`, `Keep-Alive`, `TE`, `Transfer-Encoding`, `Upgrade`;
-/// `Trailer` announces trailers of a body that is re-framed per hop).
-const HOP_BY_HOP: &[&str] = &[
-    "connection",
-    "keep-alive",
-    "proxy-connection",
-    "te",
-    "transfer-encoding",
-    "upgrade",
-    "trailer",
-];
+use crate::fields::is_standard_hop_by_hop;
 
 /// Whether a field named `name` is hop-by-hop: one of `connection`,
 /// `keep-alive`, `proxy-connection`, `te`, `transfer-encoding`, `upgrade`,
@@ -52,7 +40,7 @@ const HOP_BY_HOP: &[&str] = &[
 /// ```
 #[must_use]
 pub fn is_hop_by_hop(name: &str, mut connection_options: ListElements<'_, '_>) -> bool {
-    HOP_BY_HOP.iter().any(|h| h.eq_ignore_ascii_case(name))
+    is_standard_hop_by_hop(name)
         || connection_options.any(|o| o.eq_ignore_ascii_case(name.as_bytes()))
 }
 
@@ -80,7 +68,7 @@ impl<'a> HopByHop<'a> {
     }
 
     pub(crate) fn contains(&self, name: &str) -> bool {
-        HOP_BY_HOP.iter().any(|h| h.eq_ignore_ascii_case(name))
+        is_standard_hop_by_hop(name)
             || self
                 .listed
                 .binary_search_by(|o| cmp_ignore_case(o, name.as_bytes()))
@@ -139,7 +127,7 @@ mod tests {
         let Ok(ServerEvent::Request(req)) = conn.poll() else {
             panic!("request");
         };
-        for name in HOP_BY_HOP {
+        for name in crate::fields::HOP_BY_HOP {
             assert!(is_hop_by_hop(name, req.connection_options()), "{name}");
             let upper = name.to_ascii_uppercase();
             assert!(is_hop_by_hop(&upper, req.connection_options()), "{upper}");

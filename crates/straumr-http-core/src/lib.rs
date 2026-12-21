@@ -39,6 +39,7 @@ mod class;
 mod client;
 mod date;
 mod error;
+pub mod fields;
 mod forward;
 pub mod grammar;
 mod head;

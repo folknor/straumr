@@ -1,0 +1,103 @@
+//! Shared HTTP field classification.
+
+/// Name parts that mark a field as carrying a credential: the standard
+/// fields (`authorization`, `proxy-authorization`, `cookie`, `set-cookie`,
+/// RFC 9110 sections 11.6.2 and 11.7.2, RFC 6265) and the usual custom
+/// ones (`x-api-key`, `x-auth-token`, `x-csrf-token`, `x-session-id`).
+/// Matched ASCII case-insensitively anywhere in the name; redacting a
+/// harmless field is cheaper than printing a secret.
+const CREDENTIAL_PARTS: &[&[u8]] = &[
+    b"auth",
+    b"cookie",
+    b"token",
+    b"secret",
+    b"key",
+    b"session",
+    b"password",
+    b"passwd",
+    b"csrf",
+    b"xsrf",
+    b"signature",
+    b"credential",
+];
+
+/// Whether a field named `name` carries credentials.
+pub fn is_credential(name: &[u8]) -> bool {
+    CREDENTIAL_PARTS.iter().any(|part| {
+        name.windows(part.len())
+            .any(|w| w.eq_ignore_ascii_case(part))
+    })
+}
+/// The fields that are hop-by-hop whatever `Connection` lists: they describe
+/// this one connection (RFC 9110 section 7.6.1 names `Connection`,
+/// `Proxy-Connection`, `Keep-Alive`, `TE`, `Transfer-Encoding`, `Upgrade`;
+/// `Trailer` announces trailers of a body that is re-framed per hop).
+pub(crate) const HOP_BY_HOP: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "transfer-encoding",
+    "upgrade",
+    "trailer",
+];
+
+/// Whether a field applies to one hop, independent of any Connection options.
+pub fn is_standard_hop_by_hop(name: &str) -> bool {
+    HOP_BY_HOP
+        .iter()
+        .any(|field| field.eq_ignore_ascii_case(name))
+}
+
+/// HTTP/1.1 fields managed by connection framing and forwarding.
+pub fn is_h1_managed_field(name: &str) -> bool {
+    name.eq_ignore_ascii_case("content-length") || is_standard_hop_by_hop(name)
+}
+
+/// Connection-specific fields forbidden by RFC 9113 section 8.2.2.
+/// TE is checked separately because HTTP/2 permits the value "trailers".
+pub fn is_h2_connection_specific(name: &[u8]) -> bool {
+    HOP_BY_HOP.iter().any(|field| {
+        *field != "te" && *field != "trailer" && field.as_bytes().eq_ignore_ascii_case(name)
+    })
+}
+
+/// Fields RFC 9110 section 6.5.1 keeps out of trailers: those that frame
+/// the message, route or authenticate it, modify the request, control the
+/// response, or describe the content. A recipient may process a trailer
+/// after the body, too late for any of them. Reviewed once per version.
+const TRAILER_FORBIDDEN: &[&str] = &[
+    "host",
+    "expect",
+    "max-forwards",
+    "range",
+    "if-match",
+    "if-none-match",
+    "if-modified-since",
+    "if-unmodified-since",
+    "if-range",
+    "authorization",
+    "proxy-authorization",
+    "www-authenticate",
+    "proxy-authenticate",
+    "cookie",
+    "set-cookie",
+    "content-type",
+    "content-encoding",
+    "content-range",
+    "cache-control",
+    "expires",
+    "date",
+    "location",
+    "retry-after",
+    "vary",
+    "age",
+];
+
+/// HTTP/1.1 fields forbidden in trailers.
+pub fn is_trailer_forbidden(name: &str) -> bool {
+    is_h1_managed_field(name)
+        || TRAILER_FORBIDDEN
+            .iter()
+            .any(|field| field.eq_ignore_ascii_case(name))
+}

@@ -10,22 +10,13 @@ use core::fmt;
 
 use crate::{
     error::HttpError,
+    fields::is_h1_managed_field,
     head::{BodyFraming, RequestHead, check_target, is_h2c},
     message::{OutBody, body_debug, field_value, push_field},
     method::Method,
     redact::{SerializedFields, Target, serialized_fields},
     scan::{is_protocol, is_token},
 };
-
-const REQUEST_RESERVED: &[&str] = &[
-    "content-length",
-    "transfer-encoding",
-    "connection",
-    "upgrade",
-    "trailer",
-    "keep-alive",
-    "proxy-connection",
-];
 
 /// A request for a [`ClientConn`](crate::ClientConn) to send.
 ///
@@ -279,7 +270,12 @@ impl Request {
             let is_host = name.eq_ignore_ascii_case("host");
             if is_host && (self.has_host || !crate::scan::is_host_value(value)) {
                 self.error = Some(HttpError::InvalidHost);
-            } else if let Err(e) = push_field(&mut self.fields, name, value, REQUEST_RESERVED) {
+            } else if let Err(e) = push_field(
+                &mut self.fields,
+                name,
+                value,
+                is_h1_managed_field(name) && !name.eq_ignore_ascii_case("te"),
+            ) {
                 self.error = Some(e);
             } else {
                 self.has_host |= is_host;

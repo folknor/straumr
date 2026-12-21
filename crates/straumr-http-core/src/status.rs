@@ -184,6 +184,18 @@ pub const fn status_class(status: u16) -> Option<StatusClass> {
     })
 }
 
+/// Whether the status can redirect a request to a new Location.
+#[must_use]
+pub const fn is_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// Whether the status permits a complete representation in a GET response.
+#[must_use]
+pub const fn has_complete_representation(status: u16) -> bool {
+    status_allows_body(status, crate::Method::Get) && status != 206
+}
+
 /// Whether a response with `status` to a request with `request` method can
 /// carry a body (RFC 9112 section 6.3, rules 1 and 2): false for 1xx, 204,
 /// 304, any response to `HEAD`, and a 2xx to `CONNECT` (which turns the

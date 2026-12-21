@@ -11,6 +11,7 @@ use core::fmt;
 
 use crate::{
     error::HttpError,
+    fields::{is_h1_managed_field, is_trailer_forbidden},
     head::is_h2c,
     redact::{SerializedFields, serialized_fields},
     scan::{check_field_value, is_protocol, is_token, trim_ows},
@@ -27,46 +28,6 @@ pub(crate) enum OutBody {
     /// Streamed afterwards with chunked encoding.
     Chunked,
 }
-
-/// Fields RFC 9110 section 6.5.1 keeps out of trailers: those that frame
-/// the message, route or authenticate it, modify the request, control the
-/// response, or describe the content. A recipient may process a trailer
-/// after the body, too late for any of them. Reviewed once per version.
-const TRAILER_FORBIDDEN: &[&str] = &[
-    "content-length",
-    "transfer-encoding",
-    "host",
-    "connection",
-    "keep-alive",
-    "te",
-    "trailer",
-    "upgrade",
-    "proxy-connection",
-    "expect",
-    "max-forwards",
-    "range",
-    "if-match",
-    "if-none-match",
-    "if-modified-since",
-    "if-unmodified-since",
-    "if-range",
-    "authorization",
-    "proxy-authorization",
-    "www-authenticate",
-    "proxy-authenticate",
-    "cookie",
-    "set-cookie",
-    "content-type",
-    "content-encoding",
-    "content-range",
-    "cache-control",
-    "expires",
-    "date",
-    "location",
-    "retry-after",
-    "vary",
-    "age",
-];
 
 /// Validates outgoing trailer fields (all of them, before anything is
 /// written), then appends the last chunk and the trailer section:
@@ -99,7 +60,7 @@ pub(crate) fn check_upgrade_protocol(protocol: &[u8]) -> Result<(), HttpError> {
 /// Checks one outgoing response field with the rules of
 /// [`Response::header`]; returns whether it is the `date` field.
 pub(crate) fn check_response_field(name: &str, value: &[u8]) -> Result<bool, HttpError> {
-    check_field(name, value, RESPONSE_RESERVED)?;
+    check_field(name, value, is_h1_managed_field(name))?;
     Ok(name.eq_ignore_ascii_case("date"))
 }
 
@@ -108,24 +69,21 @@ pub(crate) fn check_response_field(name: &str, value: &[u8]) -> Result<bool, Htt
 /// call fails the same way whatever framing the peer forced.
 pub(crate) fn check_trailers(trailers: &[(&str, &[u8])]) -> Result<(), HttpError> {
     for &(name, value) in trailers {
-        if TRAILER_FORBIDDEN
-            .iter()
-            .any(|f| f.eq_ignore_ascii_case(name))
-        {
+        if is_trailer_forbidden(name) {
             return Err(HttpError::TrailerNotAllowed);
         }
-        check_field(name, value, &[])?;
+        check_field(name, value, false)?;
     }
     Ok(())
 }
 
 /// Checks one outgoing field: a token name that is not `reserved`, and a
 /// value without control bytes or surrounding whitespace.
-fn check_field(name: &str, value: &[u8], reserved: &[&str]) -> Result<(), HttpError> {
+fn check_field(name: &str, value: &[u8], reserved: bool) -> Result<(), HttpError> {
     if !is_token(name.as_bytes()) {
         return Err(HttpError::InvalidHeaderName);
     }
-    if reserved.iter().any(|r| r.eq_ignore_ascii_case(name)) {
+    if reserved {
         return Err(HttpError::ReservedHeader);
     }
     if trim_ows(value).len() != value.len() {
@@ -148,26 +106,12 @@ pub(crate) fn push_field(
     fields: &mut Vec<u8>,
     name: &str,
     value: &[u8],
-    reserved: &[&str],
+    reserved: bool,
 ) -> Result<(), HttpError> {
     check_field(name, value, reserved)?;
     write_field(fields, name, value);
     Ok(())
 }
-
-/// Fields the connection owns: framing, connection management, and the
-/// hop-by-hop fields of RFC 9110 section 7.6.1. A response also may not set
-/// `te`, which only a request can carry (section 10.1.4).
-const RESPONSE_RESERVED: &[&str] = &[
-    "content-length",
-    "transfer-encoding",
-    "connection",
-    "upgrade",
-    "trailer",
-    "keep-alive",
-    "proxy-connection",
-    "te",
-];
 
 /// A response for a [`ServerConn`](crate::ServerConn) to send.
 ///
@@ -334,7 +278,7 @@ impl Response {
     pub fn header(mut self, name: &str, value: impl AsRef<[u8]>) -> Self {
         if self.error.is_none() {
             let value = value.as_ref();
-            if let Err(e) = push_field(&mut self.fields, name, value, RESPONSE_RESERVED) {
+            if let Err(e) = push_field(&mut self.fields, name, value, is_h1_managed_field(name)) {
                 self.error = Some(e);
             } else if name.eq_ignore_ascii_case("date") {
                 self.has_date = true;
