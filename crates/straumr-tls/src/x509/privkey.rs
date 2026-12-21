@@ -261,7 +261,9 @@ mod tests {
             cipher: crate::kdf::pbes2::CipherChoice::Aes256Gcm,
             salt_len: 16,
         };
-        let pem = sk.to_pkcs8_pem_encrypted(b"swordfish", &params, &mut r);
+        let pem = sk
+            .to_pkcs8_pem_encrypted(b"swordfish", &params, &mut r)
+            .unwrap();
 
         // Correct password decrypts and dispatches.
         let opts = Pkcs8ReadOptions::new().password(b"swordfish");

@@ -83,7 +83,7 @@ pub fn try_hkdf_expand<D: Digest>(
 
     // `prev` still holds the last T(i), a suffix of which may not even have
     // been copied to `out`; wipe it (`prf` is wiped by its own `Drop`).
-    super::wipe(prev.as_mut());
+    crate::zeroize::Zeroize::zeroize(prev.as_mut());
     Ok(())
 }
 

@@ -50,7 +50,8 @@ macro_rules! impl_ct_ord_uint {
                     bit |= bit >> pow;
                     pow <<= 1;
                 }
-                Choice::from(core::hint::black_box((bit & 1) as u8))
+                // `Choice::from` applies the barrier.
+                Choice::from((bit & 1) as u8)
             }
         }
 

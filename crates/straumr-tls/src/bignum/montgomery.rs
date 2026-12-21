@@ -30,7 +30,9 @@ pub(crate) const fn inv_mod_2_64(n: u64) -> u64 {
 /// Returns `a` when `bit == 1`, `b` when `bit == 0`, without branching on
 /// `bit`. A `const` counterpart of
 /// [`ConditionallySelectable::conditional_select`]
-/// with the same `black_box`-masked limb select, so that [`add_mod`],
+/// with a `black_box`-masked limb select (the `asm!` barrier in
+/// `ct::barrier` is not `const`-callable, so these `const fn`s keep
+/// `black_box`), so that [`add_mod`],
 /// [`sub_mod`], [`MontModulus::new`] and [`MontModulus::mont_mul`] can run at
 /// compile time while staying
 /// constant time when called at runtime on secret moduli (RSA primes).

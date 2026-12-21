@@ -26,15 +26,15 @@ use crate::zeroize::Zeroize;
 /// Field elements and scalars are four 64-bit limbs (256 bits).
 pub(crate) type Fe = Uint<4>;
 
-// Curve parameters (hex, big-endian).
-const B_HEX: &str = "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b";
+// Curve parameters (hex, big-endian), from the one table in `curves`.
+const B_HEX: &str = super::CurveId::P256.params().b;
 /// The curve coefficient `b`, decoded and converted to Montgomery form at
 /// compile time.
 const B: Fe = field::to_mont_const(&fe_from_hex(B_HEX));
 #[cfg(test)]
-const GX_HEX: &str = "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296";
+const GX_HEX: &str = super::CurveId::P256.params().gx;
 #[cfg(test)]
-const GY_HEX: &str = "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
+const GY_HEX: &str = super::CurveId::P256.params().gy;
 /// The generator's affine coordinates in Montgomery form (compile-time
 /// conversion of the FIPS 186 hex) - the same values as
 /// `P256_GEN_TABLE[0][0]`.
@@ -42,7 +42,7 @@ const GY_HEX: &str = "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837
 const GX: Fe = field::to_mont_const(&fe_from_hex(GX_HEX));
 #[cfg(test)]
 const GY: Fe = field::to_mont_const(&fe_from_hex(GY_HEX));
-const N_HEX: &str = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551";
+const N_HEX: &str = super::CurveId::P256.params().n;
 /// The group order `n`, decoded at compile time.
 const ORDER: Fe = fe_from_hex(N_HEX);
 /// The order-`n` Montgomery context, so ECDSA does not redo the `R² mod n`
@@ -68,7 +68,8 @@ pub(crate) const COMB_WINDOWS: usize = 256usize.div_ceil(COMB_W);
 /// to `2^COMB_W − 1`, exactly a width-`COMB_W + 1` wNAF table.
 const G_NAF_W: u32 = COMB_W as u32 + 1;
 
-/// Decodes a 64-character hex string into a [`Fe`].
+/// Decodes a 64-character hex string into a [`Fe`] ([`super::uint_from_be_hex`]
+/// at the P-256 width).
 pub(crate) const fn fe_from_hex(hex: &str) -> Fe {
     super::uint_from_be_hex(hex)
 }

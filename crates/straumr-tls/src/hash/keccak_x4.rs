@@ -349,7 +349,7 @@ impl<const L: usize> KeccakXn<L> {
                 me.state[L * i + l] = u64::from_le_bytes(chunk.try_into().unwrap());
             }
         }
-        super::zeroize::zero_bytes(&mut block);
+        crate::zeroize::Zeroize::zeroize(&mut block[..]);
         me.permute();
         me
     }
@@ -387,7 +387,7 @@ impl<const L: usize> KeccakXn<L> {
     pub(crate) fn zeroize(&mut self) {
         // Only the `25 * L` prefix is ever written; the rest of the
         // widest-kernel-sized array stays at its initial zero.
-        super::zeroize::zero_words(&mut self.state[..25 * L]);
+        crate::zeroize::Zeroize::zeroize(&mut self.state[..25 * L]);
     }
 }
 

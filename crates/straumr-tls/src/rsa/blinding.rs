@@ -10,14 +10,18 @@
 //!
 //! The update is not a bare squaring (OpenSSL's `r ← r²`): every operation
 //! also multiplies in a power `xᵗ` of the refresh-time base `x`, with
-//! `t ∈ 0..16` drawn fresh per operation, so the blinder walks
+//! `t ∈ 0..16` taken from the per-operation blinder (keyed by the
+//! operation's salt from [`per_op_salt`]), so the blinder walks
 //! `rₖ₊₁ = rₖ² · x^tₖ`. The table `xᵗ`, `x^(−t)` (both kept with the
 //! `e`-th power where needed) is built once per refresh, the multiplier is
 //! picked by a constant-time scan, so the update is a fixed sequence of two
 //! squarings, two multiplications and two table scans. The fresh `t` is what
 //! keeps two copies of the same state - a key inherited across `fork(2)` -
 //! from replaying each other's blinders: they diverge with probability
-//! 15/16 at every operation. A clone starts with an empty cache.
+//! 15/16 at every operation. That holds only where the salt is fresh OS
+//! entropy; on a target without an OS source (or when the OS source fails)
+//! the salt is the per-instance one and two forked copies replay each
+//! other. A clone starts with an empty cache.
 //!
 //! Every [`REFRESH_INTERVAL`] operations the pair is re-derived from scratch
 //! (a fresh HMAC-derived `x` and its Fermat inverse through the CRT).
@@ -36,6 +40,54 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::bignum::{BoxedMontModulus, BoxedUint};
 use crate::ct::ConstantTimeEq;
+
+/// Domain label of the blinding-seed derivation. Shared by both private-key
+/// types, whose seeds must agree for the same `d` (`to_boxed` relies on it).
+const SEED_LABEL: &[u8] = b"purecrypto-rsa-blinding-seed-v1";
+
+/// The HMAC key for per-operation blinders: `SHA-256(label ‖ d)`, with `d`
+/// big-endian at the full width of its limb storage (`limbs` is
+/// little-endian limb order). Sizing by `bit_len()` would make the hashed
+/// length depend on the leading zero bits of the private exponent. Each
+/// limb's byte image is wiped after hashing.
+pub(super) fn derive_seed(limbs: &[u64]) -> [u8; 32] {
+    use crate::hash::{Digest, Sha256};
+    use crate::zeroize::Zeroize;
+    let mut h = Sha256::new();
+    h.update(SEED_LABEL);
+    for limb in limbs.iter().rev() {
+        let mut bytes = limb.to_be_bytes();
+        h.update(&bytes);
+        bytes.zeroize();
+    }
+    let digest = h.finalize();
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(digest.as_ref());
+    seed
+}
+
+/// A per-key-instance blinding salt: 16 bytes of OS entropy, all-zero when
+/// the target has no OS source or it fails (the blinder then rests on the
+/// key-derived seed and the operation counter alone). Never panics: key
+/// construction and cloning are infallible.
+pub(super) fn instance_salt() -> [u8; 16] {
+    let mut salt = [0u8; 16];
+    if !crate::rng::try_os_entropy(&mut salt) {
+        salt = [0u8; 16];
+    }
+    salt
+}
+
+/// The salt mixed into one private operation's blinder: fresh OS entropy
+/// when available, else the key's per-instance salt. Never panics.
+pub(super) fn per_op_salt(instance: &[u8; 16]) -> [u8; 16] {
+    let mut salt = [0u8; 16];
+    if crate::rng::try_os_entropy(&mut salt) {
+        salt
+    } else {
+        *instance
+    }
+}
 
 /// Operations between two full re-derivations of the blinding pair.
 pub(super) const REFRESH_INTERVAL: u32 = 64;

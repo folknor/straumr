@@ -47,7 +47,7 @@ impl Drop for Ed25519PrivateKey {
         // Best-effort wipe of the seed before it leaves the stack, through
         // `Zeroize` (volatile stores plus a compiler fence, so LLVM cannot
         // elide the writes as a dead store).
-        wipe(&mut self.seed);
+        crate::zeroize::Zeroize::zeroize(&mut self.seed[..]);
     }
 }
 
@@ -92,7 +92,7 @@ impl Ed25519PrivateKey {
         clamp(&mut a);
         let mut prefix = [0u8; 32];
         prefix.copy_from_slice(&h[32..]);
-        wipe(&mut h);
+        crate::zeroize::Zeroize::zeroize(&mut h[..]);
         (a, prefix)
     }
 
@@ -105,8 +105,8 @@ impl Ed25519PrivateKey {
         let f = Field::new();
         let (mut a, mut prefix) = key.expand();
         key.public = f.encode(&f.mul_base(&a));
-        wipe(&mut a);
-        wipe(&mut prefix);
+        crate::zeroize::Zeroize::zeroize(&mut a[..]);
+        crate::zeroize::Zeroize::zeroize(&mut prefix[..]);
         key
     }
 
@@ -148,22 +148,14 @@ impl Ed25519PrivateKey {
         // byte and limb forms), the signing prefix, and the nonce `r` (hash,
         // limbs, bytes). Leaking `r` alone recovers `a` from `S = r + k·a`.
         // `k` and `s` are public.
-        wipe(&mut a);
-        wipe(&mut prefix);
-        wipe(&mut r_hash);
-        wipe(&mut r_bytes);
+        crate::zeroize::Zeroize::zeroize(&mut a[..]);
+        crate::zeroize::Zeroize::zeroize(&mut prefix[..]);
+        crate::zeroize::Zeroize::zeroize(&mut r_hash[..]);
+        crate::zeroize::Zeroize::zeroize(&mut r_bytes[..]);
         crate::zeroize::Zeroize::zeroize(&mut r);
         crate::zeroize::Zeroize::zeroize(&mut a_scalar);
         Ed25519Signature(sig)
     }
-}
-
-/// Best-effort wipe of a transient secret buffer via
-/// [`crate::zeroize::Zeroize`]: volatile stores plus a compiler fence, so
-/// LLVM cannot elide them as dead stores.
-#[inline]
-fn wipe(buf: &mut [u8]) {
-    crate::zeroize::Zeroize::zeroize(buf);
 }
 
 /// Reads the `version` and `privateKeyAlgorithm` fields of an RFC 8410 §7
@@ -320,13 +312,13 @@ impl Ed25519PrivateKey {
 
     /// Encrypts the PKCS#8 encoding under PBES2 (RFC 5958 §3 + RFC 8018
     /// §6.2) with caller-supplied parameters, returning the DER-encoded
-    /// `EncryptedPrivateKeyInfo`.
+    /// `EncryptedPrivateKeyInfo`. Errors as [`crate::kdf::pbes2::encrypt`].
     pub fn to_pkcs8_der_encrypted(
         &self,
         password: &[u8],
         params: &crate::kdf::pbes2::Pbes2Params,
         rng: &mut impl crate::rng::RngCore,
-    ) -> alloc::vec::Vec<u8> {
+    ) -> Result<alloc::vec::Vec<u8>, crate::kdf::pbes2::Error> {
         let der = crate::zeroize::Zeroizing::new(self.to_pkcs8_der());
         crate::kdf::pbes2::encrypt(&der, password, params, rng)
     }
@@ -338,7 +330,7 @@ impl Ed25519PrivateKey {
         password: &[u8],
         params: &crate::kdf::pbes2::Pbes2Params,
         rng: &mut impl crate::rng::RngCore,
-    ) -> alloc::string::String {
+    ) -> Result<alloc::string::String, crate::kdf::pbes2::Error> {
         let der = crate::zeroize::Zeroizing::new(self.to_pkcs8_der());
         crate::kdf::pbes2::encrypt_pem(&der, password, params, rng)
     }

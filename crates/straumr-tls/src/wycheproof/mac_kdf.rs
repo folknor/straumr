@@ -2,7 +2,7 @@ use super::common::{Fields, Outcome, check, check_eq, load, run};
 use crate::{
     cipher::{Aes128, Aes256, BlockCipher, Cbc},
     hash::{Digest, Hmac, Sha1, Sha3_256, Sha3_512, Sha256, Sha384, Sha512},
-    kdf::{hkdf_extract, try_hkdf_expand, try_pbkdf2},
+    kdf::{hkdf_extract, pbkdf2, try_hkdf_expand},
 };
 use std::prelude::rust_2021::*;
 // ---- HMAC --------------------------------------------------------------
@@ -99,7 +99,7 @@ fn pbkdf2_case<D: Digest>(case: &Fields) -> Outcome {
         return Outcome::Rejected;
     };
     let mut out = vec![0u8; usize::try_from(case.int("dkLen")).unwrap()];
-    match try_pbkdf2::<D>(
+    match pbkdf2::<D>(
         &case.hex("password"),
         &case.hex("salt"),
         iterations,
@@ -147,10 +147,10 @@ pbkdf2_tests! {
 // The `PbeTest` vectors are the bare RFC 8018 §6.2 scheme - PBKDF2-HMAC-H
 // derives the AES key, AES-CBC with PKCS#7 padding encrypts `msg` under
 // `iv` - not a PKCS#8 `EncryptedPrivateKeyInfo`. They are checked as that
-// composition through the public `try_pbkdf2` + `Cbc` API in both
+// composition through the public `pbkdf2` + `Cbc` API in both
 // directions. The crate's PKCS#8 wrapper (`kdf::pbes2::decrypt`) cannot
 // accept any of them: every case uses 4096 iterations and the wrapper's
-// documented floor is 10 000 (`Error::WeakKdfParameters`), and it only
+// documented floor is `Pbes2Limits::DEFAULT.min_iterations` (`Error::IterationsOutOfRange`), and it only
 // speaks HMAC-SHA-256/512 with AES-256. For the two files inside its
 // algorithm set, each case is additionally wrapped in DER and fed to
 // `decrypt`, asserting it fails for exactly that policy reason (which also
@@ -191,7 +191,7 @@ fn pbes2_case<D: Digest, C: BlockCipher, const N: usize>(
     let msg = case.hex("msg");
     let ct = case.hex("ct");
     let mut key = [0u8; N];
-    if try_pbkdf2::<D>(
+    if pbkdf2::<D>(
         &case.hex("password"),
         &case.hex("salt"),
         iterations,
@@ -249,8 +249,13 @@ fn pbes2_pkcs8_check(prf_oid: &[u64], case: &Fields) {
         .concat(),
     );
     let blob = encode_sequence(&[algid, encode_octet_string(&case.hex("ct"))].concat());
-    let expected = if iterations < 10_000 {
-        Err(Error::WeakKdfParameters)
+    let limits = pbes2::Pbes2Limits::DEFAULT;
+    let expected = if iterations < u64::from(limits.min_iterations) {
+        Err(Error::IterationsOutOfRange {
+            iterations: u32::try_from(iterations).expect("Wycheproof iteration count"),
+            min: limits.min_iterations,
+            max: limits.max_iterations,
+        })
     } else {
         Ok(case.hex("msg"))
     };

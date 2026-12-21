@@ -24,11 +24,9 @@ use super::Choice;
 /// | --- | --- | --- |
 /// | `straumr-tls` [`conditional_select(a, b, c)`](Self::conditional_select) | `a` | `b` |
 /// | `subtle` `conditional_select(a, b, c)` | `b` | `a` |
-/// | `straumr-tls` [`conditional_select_b_if_true(a, b, c)`](Self::conditional_select_b_if_true) | `b` | `a` |
 ///
-/// Code ported from `subtle` should call
-/// [`conditional_select_b_if_true`](Self::conditional_select_b_if_true), which
-/// has exactly `subtle`'s semantics. [`conditional_assign`](Self::conditional_assign)
+/// Code ported from `subtle` swaps the first two arguments.
+/// [`conditional_assign`](Self::conditional_assign)
 /// and [`conditional_swap`](Self::conditional_swap) mean the same thing in both
 /// crates.
 pub trait ConditionallySelectable: Copy {
@@ -36,22 +34,8 @@ pub trait ConditionallySelectable: Copy {
     /// secret-dependent branch.
     ///
     /// **Note the argument order:** this returns `a` when `choice` is true,
-    /// which is the *opposite* of the `subtle` crate. Use
-    /// [`conditional_select_b_if_true`](Self::conditional_select_b_if_true)
-    /// for `subtle`-compatible semantics.
+    /// which is the *opposite* of the `subtle` crate.
     fn conditional_select(a: &Self, b: &Self, choice: Choice) -> Self;
-
-    #[cfg(test)]
-    /// Returns `b` if `choice` is true, otherwise `a` - the `subtle` crate's
-    /// `conditional_select` convention, for code ported from it.
-    ///
-    /// Same constant-time guarantees as
-    /// [`conditional_select`](Self::conditional_select), of which this is a
-    /// plain argument swap.
-    #[inline]
-    fn conditional_select_b_if_true(a: &Self, b: &Self, choice: Choice) -> Self {
-        Self::conditional_select(b, a, choice)
-    }
 
     /// Sets `self` to `other` if `choice` is true, otherwise leaves it
     /// unchanged.
@@ -72,17 +56,16 @@ pub trait ConditionallySelectable: Copy {
 }
 
 /// The all-ones (`choice` true) / all-zero `u64` mask behind a multi-limb
-/// select, passed through `black_box` so LLVM cannot see its 0 / −1 range
-/// and lower the masked arithmetic back into a branch on the secret.
+/// select, passed through [`super::barrier`] so LLVM cannot see its 0 / −1
+/// range and lower the masked arithmetic back into a branch on the secret.
 ///
 /// One barrier per *selection*: the slice helpers below derive this once
 /// and apply it with plain `&` / `^` across every limb, where a per-limb
-/// [`u64::conditional_select`] would pay the barrier (a memory round-trip)
-/// on each limb - the difference between 2.2 and 1 µs on a 16-entry gather
-/// of 32-limb values.
+/// [`u64::conditional_select`] would pay the barrier on each limb (a memory
+/// round-trip on targets without the `asm!` form).
 #[inline]
 pub(crate) fn limb_mask(choice: Choice) -> u64 {
-    core::hint::black_box((choice.unwrap_u8() as u64).wrapping_neg())
+    super::barrier::mask_from_bit(u64::from(choice.unwrap_u8()))
 }
 
 /// `out[i] ← a[i]` when `choice` is true, else `b[i]`, over the common
@@ -114,7 +97,7 @@ macro_rules! impl_cond_select_uint {
                 // `mask` is all-ones when choice is true, all-zeros otherwise;
                 // one barrier per scalar select (see `limb_mask` for the
                 // slice forms, which share one mask across all limbs).
-                let mask = core::hint::black_box((choice.unwrap_u8() as $t).wrapping_neg());
+                let mask = (super::barrier::opaque(u64::from(choice.unwrap_u8())) as $t).wrapping_neg();
                 // choice => b ^ (a ^ b) = a; !choice => b ^ 0 = b.
                 b ^ (mask & (a ^ b))
             }
@@ -194,21 +177,16 @@ mod tests {
     }
 
     #[test]
-    fn b_if_true_all_widths() {
+    fn swapped_order_all_widths() {
         macro_rules! check {
             ($($t:ty),+ $(,)?) => {$(
                 let a: $t = 3;
                 let b: $t = 5;
-                assert_eq!(<$t>::conditional_select_b_if_true(&a, &b, t()), b);
-                assert_eq!(<$t>::conditional_select_b_if_true(&a, &b, f()), a);
-                // Exactly the mirror image of `conditional_select`.
-                assert_eq!(
-                    <$t>::conditional_select_b_if_true(&a, &b, t()),
-                    <$t>::conditional_select(&b, &a, t())
-                );
+                assert_eq!(<$t>::conditional_select(&b, &a, t()), b);
+                assert_eq!(<$t>::conditional_select(&b, &a, f()), a);
                 let (lo, hi) = (<$t>::MIN, <$t>::MAX);
-                assert_eq!(<$t>::conditional_select_b_if_true(&lo, &hi, t()), hi);
-                assert_eq!(<$t>::conditional_select_b_if_true(&lo, &hi, f()), lo);
+                assert_eq!(<$t>::conditional_select(&hi, &lo, t()), hi);
+                assert_eq!(<$t>::conditional_select(&hi, &lo, f()), lo);
             )+};
         }
         check!(
@@ -217,31 +195,25 @@ mod tests {
 
         let a = [1u8, 2, 3];
         let b = [4u8, 5, 6];
-        assert_eq!(<[u8; 3]>::conditional_select_b_if_true(&a, &b, t()), b);
-        assert_eq!(<[u8; 3]>::conditional_select_b_if_true(&a, &b, f()), a);
+        assert_eq!(<[u8; 3]>::conditional_select(&b, &a, t()), b);
+        assert_eq!(<[u8; 3]>::conditional_select(&b, &a, f()), a);
         let a = [u64::MAX; 4];
         let b = [0u64; 4];
-        assert_eq!(<[u64; 4]>::conditional_select_b_if_true(&a, &b, t()), b);
-        assert_eq!(<[u64; 4]>::conditional_select_b_if_true(&a, &b, f()), a);
+        assert_eq!(<[u64; 4]>::conditional_select(&b, &a, t()), b);
+        assert_eq!(<[u64; 4]>::conditional_select(&b, &a, f()), a);
 
         let c = Choice::from(1);
         let d = Choice::from(0);
-        assert_eq!(
-            Choice::conditional_select_b_if_true(&c, &d, t()).unwrap_u8(),
-            0
-        );
-        assert_eq!(
-            Choice::conditional_select_b_if_true(&c, &d, f()).unwrap_u8(),
-            1
-        );
+        assert_eq!(Choice::conditional_select(&d, &c, t()).unwrap_u8(), 0);
+        assert_eq!(Choice::conditional_select(&d, &c, f()).unwrap_u8(), 1);
     }
 
     #[test]
-    fn u8_b_if_true_exhaustive() {
+    fn u8_select_exhaustive() {
         for a in 0u8..=u8::MAX {
             for b in 0u8..=u8::MAX {
-                assert_eq!(u8::conditional_select_b_if_true(&a, &b, t()), b);
-                assert_eq!(u8::conditional_select_b_if_true(&a, &b, f()), a);
+                assert_eq!(u8::conditional_select(&b, &a, t()), b);
+                assert_eq!(u8::conditional_select(&b, &a, f()), a);
             }
         }
     }

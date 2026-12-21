@@ -93,54 +93,11 @@ const R2: Fe = {
 /// multiplication (`a⁻¹R⁻¹ · R³ · R⁻¹`).
 const R3: Fe = mul_const(&R2, &R2);
 
-/// Returns an all-ones/all-zeros `u64` mask from a 0/1 bit, behind an
-/// optimisation barrier: without it LLVM sees a mask that is provably
+/// Returns an all-ones/all-zeros `u64` mask from a 0/1 bit, behind the
+/// crate's optimisation barrier: without it LLVM sees a mask that is provably
 /// `0` or `−1` and lowers the masked selects below into a conditional
-/// move or branch on the bit - which, for a borrow out of a secret
-/// operand, is exactly the secret-dependent control flow the Valgrind
-/// harness flags. One barrier per selection, as in the other backends.
-#[inline(always)]
-pub(crate) fn mask_from_bit(bit: u64) -> u64 {
-    barrier::opaque(0u64.wrapping_sub(bit & 1))
-}
-
-/// The optimisation barrier behind every mask, as in `bignum::safegcd` and
-/// `falcon::fpr`.
-///
-/// On x86-64 and AArch64 an empty `asm!` block names the value as a
-/// read/write register operand: no instruction is emitted, but the optimizer
-/// must treat the result as unknown, so it cannot prove a mask is a
-/// comparison result and turn the masked arithmetic into a branch. Elsewhere
-/// it falls back to [`core::hint::black_box`], which does the same through a
-/// memory round-trip - a store and a reload on the critical path of every
-/// field addition and subtraction. The `unsafe` opt-in is scoped to this
-/// module, per the crate's `unsafe_code = "deny"` policy.
-mod barrier {
-    #![allow(unsafe_code)]
-
-    /// Returns `x` as a value the optimizer knows nothing about.
-    #[inline(always)]
-    pub(crate) fn opaque(x: u64) -> u64 {
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        {
-            let mut v = x;
-            // SAFETY: the template is a comment only; it executes nothing,
-            // names `v` as its sole (register) operand, and touches no memory.
-            unsafe {
-                core::arch::asm!(
-                    "/* {0} */",
-                    inout(reg) v,
-                    options(pure, nomem, nostack, preserves_flags)
-                );
-            }
-            v
-        }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        {
-            core::hint::black_box(x)
-        }
-    }
-}
+/// move or branch on the bit. One barrier per selection.
+pub(crate) use crate::ct::barrier::mask_from_bit;
 
 /// [`mask_from_bit`] without the barrier, for the `const` chain that
 /// derives compile-time constants (`R2`, `R3`, the Montgomery form of the

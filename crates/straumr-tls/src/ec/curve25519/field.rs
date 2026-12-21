@@ -115,7 +115,7 @@ fn m(a: u64, b: u64) -> u128 {
 /// selection, not once per limb.
 #[inline(always)]
 pub(crate) fn mask_from_bit(bit: u64) -> u64 {
-    core::hint::black_box(bit.wrapping_neg())
+    crate::ct::barrier::mask_from_bit(bit)
 }
 
 /// All-ones iff `a == b`, else zero, without a branch. One barrier sits on
@@ -126,10 +126,10 @@ pub(crate) fn mask_from_bit(bit: u64) -> u64 {
 /// table scan, caught by the Valgrind harness).
 #[inline(always)]
 pub(crate) fn eq_mask(a: u64, b: u64) -> u64 {
-    let d = core::hint::black_box(a ^ b);
+    let d = crate::ct::barrier::opaque(a ^ b);
     // `(d | −d) >> 63` is 1 iff `d != 0`; subtracting 1 flips it to the
     // "equal" sense as a full mask.
-    core::hint::black_box(((d | d.wrapping_neg()) >> 63).wrapping_sub(1))
+    crate::ct::barrier::opaque(((d | d.wrapping_neg()) >> 63).wrapping_sub(1))
 }
 
 impl Fe {

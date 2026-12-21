@@ -12,7 +12,6 @@ use super::random_prime;
 use crate::bignum::inv_mod_ct;
 use crate::bignum::{MontModulus, Uint};
 use crate::ct::{ConstantTimeEq, ConstantTimeLess};
-use crate::hash::{Digest, Sha256};
 #[cfg(test)]
 use crate::rng::CryptoRng;
 #[cfg(test)]
@@ -198,42 +197,23 @@ impl<const LIMBS: usize> Clone for RsaPrivateKey<LIMBS> {
             blind_counter: AtomicU32::new(self.blind_counter.load(Ordering::Relaxed)),
             // Fresh salt: two clones must not produce the same blinder
             // sequence (the counter alone is copied).
-            blind_salt: fresh_blind_salt(),
+            blind_salt: crate::rsa::blinding::instance_salt(),
             mont: self.mont.clone(),
             crt: self.crt.clone(),
         }
     }
 }
 
-/// A per-key-instance blinding salt: 16 bytes of OS entropy where the target
-/// has an OS CSPRNG, all-zero otherwise (bare-metal `no_std`, where the
-/// blinder stays the pre-existing deterministic seed-plus-counter value).
-pub(super) fn fresh_blind_salt() -> [u8; 16] {
-    let mut salt = [0u8; 16];
-    let _ = crate::rng::try_os_entropy(&mut salt);
-    salt
-}
-
 /// The freshness inputs to one private operation's blinder: the per-key
 /// operation counter (public, monotone) and a random salt (see
-/// [`per_op_blind_salt`]). Bundled so the derivation keeps a readable
+/// [`crate::rsa::blinding::per_op_salt`]). Bundled so the derivation keeps a
+/// readable
 /// argument list.
 pub(super) struct BlindNonce {
     /// Per-key operation counter.
     pub counter: u32,
     /// Random salt: fresh per operation where the target has an OS CSPRNG.
     pub salt: [u8; 16],
-}
-
-/// The salt mixed into one private operation's blinder: fresh OS entropy when
-/// available, else the key's per-instance salt.
-pub(super) fn per_op_blind_salt(instance: &[u8; 16]) -> [u8; 16] {
-    let mut salt = [0u8; 16];
-    if crate::rng::try_os_entropy(&mut salt) {
-        salt
-    } else {
-        *instance
-    }
 }
 
 /// Computes `phi(n) − 1` from the prime factors and the derived HMAC seed.
@@ -259,20 +239,9 @@ fn derive_blinding<const LIMBS: usize>(
         phi.wrapping_sub(&Uint::ONE)
     };
 
-    // Blinding-key derivation: SHA-256 over a domain separator and d's bytes.
-    // The result is opaque to anyone without `d`; it then keys an HMAC whose
-    // input is the ciphertext, yielding a unique-per-ciphertext blinder.
-    let mut h = Sha256::new();
-    h.update(b"purecrypto-rsa-blinding-seed-v1");
-    // Stream `d` limb-by-limb (BE) so we don't need a const-generic stack
-    // buffer of `LIMBS * 8` bytes.
-    for i in 0..LIMBS {
-        let limb_bytes = d.as_limbs()[LIMBS - 1 - i].to_be_bytes();
-        h.update(&limb_bytes);
-    }
-    let digest = h.finalize();
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(digest.as_ref());
+    // Blinding-key derivation, shared with the runtime-sized key: opaque to
+    // anyone without `d`; it keys an HMAC whose input is the ciphertext.
+    let seed = crate::rsa::blinding::derive_seed(d.as_limbs());
     (phi_n_minus_1, seed)
 }
 
@@ -458,24 +427,19 @@ fn raw_private_crt_blinded<const LIMBS: usize>(
 }
 
 impl<const LIMBS: usize> RsaPublicKey<LIMBS> {
-    /// Creates a public key from a modulus and exponent.
+    /// Creates a public key from a modulus and exponent, or `None` when the
+    /// modulus is even or zero (Montgomery arithmetic needs an odd modulus,
+    /// so such a key could only panic later).
     ///
-    /// This constructor performs **no validation** - it is intended for
-    /// components that are already trusted (e.g. produced by
-    /// [`RsaPrivateKey::generate`]). Untrusted input (anything parsed from a
-    /// certificate, SPKI, key file, or the network) must go through the
-    /// fallible parsers instead - [`Self::from_pkcs1_der`] /
-    /// [`Self::from_spki_der`] - which reject a zero/even modulus and a
-    /// degenerate exponent before a key is built.
-    ///
-    /// # Panics
-    /// A key built here with an even (or zero) modulus does not panic
-    /// immediately, but every subsequent public operation
-    /// ([`Self::raw`], `verify_*`, `encrypt_*`) will panic in
-    /// `MontModulus::new`, which requires an odd modulus.
-    pub fn new(n: Uint<LIMBS>, e: Uint<LIMBS>) -> Self {
-        let mont = mont_for(&n);
-        RsaPublicKey { n, e, mont }
+    /// Beyond that the exponent and the modulus size are **not validated** -
+    /// it is intended for components that are already trusted (e.g.
+    /// produced by [`RsaPrivateKey::generate`]). Untrusted input (anything
+    /// parsed from a certificate, SPKI, key file, or the network) must go
+    /// through the fallible parsers instead - [`Self::from_pkcs1_der`] /
+    /// [`Self::from_spki_der`] - which also reject a degenerate exponent.
+    pub fn new(n: Uint<LIMBS>, e: Uint<LIMBS>) -> Option<Self> {
+        let mont = Some(mont_for(&n)?);
+        Some(RsaPublicKey { n, e, mont })
     }
 
     /// The modulus `n`.
@@ -494,11 +458,10 @@ impl<const LIMBS: usize> RsaPublicKey<LIMBS> {
     /// verification primitive). `m` must be less than `n`.
     ///
     /// # Panics
-    /// Panics if the modulus is even or zero (Montgomery arithmetic requires
-    /// an odd modulus). Keys obtained from the fallible parsers
-    /// ([`Self::from_pkcs1_der`] / [`Self::from_spki_der`]) are pre-validated
-    /// and never trip this; only a key assembled from unchecked components
-    /// via [`Self::new`] can.
+    /// Panics if the modulus is even or zero. [`Self::new`] and the parsers
+    /// refuse such a modulus; only the public half of a private key built
+    /// from unchecked components ([`RsaPrivateKey::from_components`]) can
+    /// carry one.
     pub fn raw(&self, m: &Uint<LIMBS>) -> Uint<LIMBS> {
         // `e` is public, so use the public-exponent ladder (~17 squarings for
         // e = 65537) rather than the secret-width constant-time `pow`.
@@ -685,7 +648,7 @@ impl<const LIMBS: usize> RsaPrivateKey<LIMBS> {
             phi_n_minus_1,
             blinding_seed,
             blind_counter: AtomicU32::new(0),
-            blind_salt: fresh_blind_salt(),
+            blind_salt: crate::rsa::blinding::instance_salt(),
             mont,
             crt: None,
         }
@@ -727,7 +690,7 @@ impl<const LIMBS: usize> RsaPrivateKey<LIMBS> {
             phi_n_minus_1,
             blinding_seed,
             blind_counter: AtomicU32::new(0),
-            blind_salt: fresh_blind_salt(),
+            blind_salt: crate::rsa::blinding::instance_salt(),
             mont,
             crt,
         }
@@ -827,7 +790,7 @@ impl<const LIMBS: usize> RsaPrivateKey<LIMBS> {
         let modulus = self.mont.as_ref().expect("Montgomery modulus must be odd");
         let nonce = BlindNonce {
             counter: self.blind_counter.fetch_add(1, Ordering::Relaxed),
-            salt: per_op_blind_salt(&self.blind_salt),
+            salt: crate::rsa::blinding::per_op_salt(&self.blind_salt),
         };
         let full_width = || {
             raw_private_blinded(
@@ -919,13 +882,13 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[test]
     fn blind_salts_are_random_where_an_os_csprng_exists() {
-        let a = fresh_blind_salt();
-        let b = fresh_blind_salt();
+        let a = crate::rsa::blinding::instance_salt();
+        let b = crate::rsa::blinding::instance_salt();
         assert_ne!(a, [0u8; 16], "salt must not be all-zero on a hosted build");
         assert_ne!(a, b, "per-instance salts must differ");
         let instance = [0x5au8; 16];
         assert_ne!(
-            per_op_blind_salt(&instance),
+            crate::rsa::blinding::per_op_salt(&instance),
             instance,
             "per-operation salt must be fresh, not the instance fallback"
         );

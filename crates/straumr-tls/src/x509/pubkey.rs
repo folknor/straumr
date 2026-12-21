@@ -14,20 +14,6 @@ use crate::rsa::BoxedRsaPublicKey;
 
 const SPKI_LABEL: &str = "PUBLIC KEY";
 
-/// The X.509 named-curve OID for a curve.
-fn curve_oid(curve: CurveId) -> &'static [u64] {
-    match curve {
-        CurveId::P256 => oid::PRIME256V1,
-        CurveId::P384 => oid::SECP384R1,
-        CurveId::P521 => oid::SECP521R1,
-    }
-}
-
-/// Maps a named-curve OID to a [`CurveId`].
-fn curve_from_oid(arcs: &[u64]) -> Option<CurveId> {
-    CurveId::ALL.iter().copied().find(|c| curve_oid(*c) == arcs)
-}
-
 /// The digest an RSA-PSS key restriction names (RFC 4055 §3.1
 /// `hashAlgorithm` / MGF1 hash). Only the SHA-2 digests the signature
 /// registry can verify PSS under are representable; an `id-RSASSA-PSS` SPKI
@@ -363,7 +349,11 @@ impl AnyPublicKey {
             }
             AnyPublicKey::Ecdsa(k) => {
                 let algid = encode_sequence(
-                    &[oid_tlv(oid::EC_PUBLIC_KEY), oid_tlv(curve_oid(k.curve()))].concat(),
+                    &[
+                        oid_tlv(oid::EC_PUBLIC_KEY),
+                        oid_tlv(k.curve().named_curve_oid()),
+                    ]
+                    .concat(),
                 );
                 encode_sequence(&[algid, encode_bit_string(&k.to_sec1())].concat())
             }
@@ -456,7 +446,8 @@ impl AnyPublicKey {
             // or any junk.
             algid.finish()?;
 
-            let curve = curve_from_oid(curve_arcs.as_slice()).ok_or(Error::UnsupportedAlgorithm)?;
+            let curve = CurveId::from_named_curve_oid(curve_arcs.as_slice())
+                .ok_or(Error::UnsupportedAlgorithm)?;
             let key_bits = spki.read_bit_string()?;
             spki.finish()?;
             Ok(AnyPublicKey::Ecdsa(
@@ -604,6 +595,17 @@ mod tests {
     use crate::rng::HmacDrbg;
     use crate::test_util::rsa_test_key_a;
     use crate::x509::SignatureAlgorithmIdentifier;
+
+    #[test]
+    fn public_named_curve_oids_match_curve_registry() {
+        for (curve, arcs) in [
+            (CurveId::P256, oid::PRIME256V1),
+            (CurveId::P384, oid::SECP384R1),
+            (CurveId::P521, oid::SECP521R1),
+        ] {
+            assert_eq!(curve.named_curve_oid(), arcs);
+        }
+    }
 
     #[test]
     fn rsa_spki_roundtrip() {

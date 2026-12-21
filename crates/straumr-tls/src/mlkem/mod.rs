@@ -326,16 +326,7 @@ mod tests {
     use alloc::vec::Vec;
 
     fn unhex(s: &str) -> Vec<u8> {
-        let b = s.as_bytes();
-        let mut v = Vec::with_capacity(b.len() / 2);
-        let mut i = 0;
-        while i < b.len() {
-            let hi = (b[i] as char).to_digit(16).unwrap() as u8;
-            let lo = (b[i + 1] as char).to_digit(16).unwrap() as u8;
-            v.push((hi << 4) | lo);
-            i += 2;
-        }
-        v
+        crate::test_util::from_hex_vec(s)
     }
 
     // NIST ACVP FIPS 203 known-answer tests for ML-KEM (keyGen, deterministic

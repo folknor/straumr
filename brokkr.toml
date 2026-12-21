@@ -111,6 +111,15 @@ pattern = '\b(?:all|any)\(\s*\)'
 paths = ["crates/straumr-tls/src/**/*.rs"]
 message = "simplify empty cfg predicates and their enclosing conditions"
 
+# One optimisation barrier for secret-derived masks, so its strength and its
+# fallback cannot diverge between backends again.
+[[textlint]]
+name = "ct-barrier-owner"
+pattern = '"/\* \{0\} \*/"'
+paths = ["crates/straumr-tls/src/**/*.rs"]
+exclude = ["crates/straumr-tls/src/ct/barrier.rs"]
+message = "use crate::ct::barrier::{opaque, mask_from_bit}"
+
 [manifest]
 lints_workspace_required = true
 

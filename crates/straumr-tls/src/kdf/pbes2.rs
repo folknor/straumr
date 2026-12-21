@@ -27,7 +27,9 @@
 //! still observable, and that single bit per query is all a
 //! Vaudenay-style attack needs. Wrapping your own private keys, where the
 //! only envelopes you ever open are ones you produced, is unaffected. A
-//! service must not expose this loader to untrusted envelopes.
+//! service that must open envelopes it did not produce should accept only
+//! GCM: [`Pbes2Limits::allow_cbc`] set to `false` refuses CBC envelopes as
+//! [`Error::UnsupportedAlgorithm`] before any key is derived.
 #![allow(
     clippy::cast_possible_truncation,
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
@@ -86,11 +88,20 @@ pub struct Pbes2Params {
     pub salt_len: usize,
 }
 
+impl Pbes2Params {
+    /// The PBKDF2 iteration count of [`Pbes2Params::default`] (the OWASP
+    /// recommendation for PBKDF2-HMAC-SHA256).
+    pub const DEFAULT_ITERATIONS: u32 = 600_000;
+    /// The largest `salt_len` [`encrypt`] accepts; a longer salt buys nothing
+    /// and only grows the envelope.
+    pub const MAX_SALT_LEN: usize = 1024;
+}
+
 impl Default for Pbes2Params {
     fn default() -> Self {
         Self {
             kdf: KdfChoice::Pbkdf2HmacSha256 {
-                iterations: 600_000,
+                iterations: Self::DEFAULT_ITERATIONS,
             },
             cipher: CipherChoice::Aes256Gcm,
             salt_len: 16,
@@ -98,7 +109,41 @@ impl Default for Pbes2Params {
     }
 }
 
-/// Errors returned by [`decrypt`] / [`decrypt_pem`].
+/// What [`decrypt_with_limits`] accepts from an envelope it opens. The
+/// iteration count and the cipher are chosen by whoever wrote the envelope,
+/// so they are the caller's policy, not the format's.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Pbes2Limits {
+    /// The smallest PBKDF2 iteration count accepted.
+    pub min_iterations: u32,
+    /// The largest PBKDF2 iteration count accepted. The count is
+    /// attacker-controlled, so without a cap a crafted blob can demand ~2.1
+    /// billion iterations of CPU work before the first integrity check.
+    pub max_iterations: u32,
+    /// Whether unauthenticated `aes256-CBC-PAD` envelopes are opened (see
+    /// the module docs on padding oracles).
+    pub allow_cbc: bool,
+}
+
+impl Pbes2Limits {
+    /// The limits of [`decrypt`]: at least 10 000 iterations (rejecting
+    /// fixture-style counts and OpenSSL's historical default of 2048), at
+    /// most 10 000 000 (about 17 times [`Pbes2Params::DEFAULT_ITERATIONS`]),
+    /// CBC allowed for interoperability.
+    pub const DEFAULT: Self = Self {
+        min_iterations: 10_000,
+        max_iterations: 10_000_000,
+        allow_cbc: true,
+    };
+}
+
+impl Default for Pbes2Limits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Errors returned by [`encrypt`] and [`decrypt`] and their variants.
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -112,16 +157,22 @@ pub enum Error {
     /// derived key was somehow wrong. Returned as one variant to avoid a
     /// padding oracle.
     Decryption,
-    /// KDF parameters below the floor we accept. On [`decrypt`]: an
-    /// iteration count under 10_000, or an empty PBKDF2 salt. On
-    /// [`try_encrypt`]: a `salt_len` under 8 bytes (RFC 8018 §A.2), or a
-    /// zero iteration count.
+    /// KDF parameters below the floor we accept. On decrypt: an empty
+    /// PBKDF2 salt. On [`encrypt`]: a `salt_len` under 8 bytes (RFC 8018
+    /// §A.2), or a zero iteration count.
     WeakKdfParameters,
-    /// Iteration count above the ceiling we accept (currently
-    /// 10_000_000). The count is attacker-controlled on decrypt; without
-    /// a cap a crafted blob can demand ~2.1 billion PBKDF2 iterations -
-    /// minutes of CPU - before any authentication check runs.
+    /// On [`encrypt`]: a `salt_len` above [`Pbes2Params::MAX_SALT_LEN`].
     ExcessiveKdfParameters,
+    /// On decrypt: the envelope's PBKDF2 iteration count lies outside the
+    /// [`Pbes2Limits`] in force.
+    IterationsOutOfRange {
+        /// The count the envelope carries.
+        iterations: u32,
+        /// The smallest count accepted.
+        min: u32,
+        /// The largest count accepted.
+        max: u32,
+    },
 }
 
 impl core::fmt::Display for Error {
@@ -134,6 +185,14 @@ impl core::fmt::Display for Error {
             Error::ExcessiveKdfParameters => {
                 f.write_str("PBES2 KDF parameters above acceptance ceiling")
             }
+            Error::IterationsOutOfRange {
+                iterations,
+                min,
+                max,
+            } => write!(
+                f,
+                "PBES2 iteration count {iterations} outside the accepted {min}..={max}"
+            ),
         }
     }
 }
@@ -155,21 +214,6 @@ const OID_AES256_CBC_PAD: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 1, 42];
 /// `aes256-GCM` (RFC 5084).
 const OID_AES256_GCM: &[u64] = &[2, 16, 840, 1, 101, 3, 4, 1, 46];
 
-/// PBKDF2 iteration-count floor enforced on decrypt. Anything weaker is
-/// rejected as [`Error::WeakKdfParameters`]; this catches both fixture-style
-/// (1) and historical OpenSSL-default (2048) inputs that we don't want to
-/// silently accept.
-const MIN_PBKDF2_ITERATIONS: u32 = 10_000;
-
-/// PBKDF2 iteration-count ceiling enforced on decrypt. The count is
-/// attacker-controlled, so without a cap a crafted blob can demand up to
-/// ~2.1 billion iterations of CPU work before the first integrity check
-/// (a decryption-as-DoS vector). 10 million is ~17× the OWASP-recommended
-/// default (600_000) - far above any legitimate envelope while keeping
-/// the worst-case cost of a hostile blob bounded. [`encrypt`] is not
-/// capped: callers choose their own iteration count there.
-const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
-
 /// PEM label for `EncryptedPrivateKeyInfo` (RFC 7468 §11).
 const PEM_LABEL: &str = "ENCRYPTED PRIVATE KEY";
 
@@ -178,25 +222,13 @@ const PEM_LABEL: &str = "ENCRYPTED PRIVATE KEY";
 /// Encrypts `pkcs8_der` with `password`. Generates random salt + IV.
 /// Returns the DER-encoded `EncryptedPrivateKeyInfo`.
 ///
-/// # Panics
-/// Panics if `params.salt_len < 8` (RFC 8018 §A.2 minimum) or the PBKDF2
-/// iteration count in `params.kdf` is zero. Callers whose parameters come
-/// from configuration or user input should use the fallible
-/// [`try_encrypt`] instead.
+/// Returns [`Error::WeakKdfParameters`] when `params.salt_len < 8` (RFC 8018
+/// §A.2) or the PBKDF2 iteration count is zero, and
+/// [`Error::ExcessiveKdfParameters`] when `params.salt_len` exceeds
+/// [`Pbes2Params::MAX_SALT_LEN`]. No randomness is drawn and no key is
+/// derived on error. The iteration count is otherwise the caller's choice:
+/// it is not held to [`Pbes2Limits`].
 pub fn encrypt(
-    pkcs8_der: &[u8],
-    password: &[u8],
-    params: &Pbes2Params,
-    rng: &mut impl RngCore,
-) -> Vec<u8> {
-    try_encrypt(pkcs8_der, password, params, rng)
-        .unwrap_or_else(|e| panic!("PBES2 parameters rejected: {e}"))
-}
-
-/// Fallible [`encrypt`]: returns [`Error::WeakKdfParameters`] when
-/// `params.salt_len < 8` or the PBKDF2 iteration count is zero, instead of
-/// panicking. No randomness is drawn and no key is derived on error.
-pub fn try_encrypt(
     pkcs8_der: &[u8],
     password: &[u8],
     params: &Pbes2Params,
@@ -204,6 +236,9 @@ pub fn try_encrypt(
 ) -> Result<Vec<u8>, Error> {
     if params.salt_len < 8 {
         return Err(Error::WeakKdfParameters);
+    }
+    if params.salt_len > Pbes2Params::MAX_SALT_LEN {
+        return Err(Error::ExcessiveKdfParameters);
     }
     let iterations = match params.kdf {
         KdfChoice::Pbkdf2HmacSha256 { iterations } | KdfChoice::Pbkdf2HmacSha512 { iterations } => {
@@ -220,7 +255,7 @@ pub fn try_encrypt(
 
     // 2. Derive a 32-byte AES-256 key.
     let mut key = [0u8; 32];
-    derive_key(password, &salt, &params.kdf, &mut key);
+    derive_key(password, &salt, &params.kdf, &mut key)?;
 
     // 3. Encrypt.
     let (cipher_algid, ciphertext) = match params.cipher {
@@ -248,7 +283,7 @@ pub fn try_encrypt(
     };
     // The expanded schedules inside the cipher objects above have gone out
     // of scope; wipe our copy of the derived AES key too.
-    wipe(&mut key);
+    crate::zeroize::Zeroize::zeroize(&mut key[..]);
 
     // 4. PBES2-params SEQUENCE.
     let pbes2_params =
@@ -263,17 +298,24 @@ pub fn try_encrypt(
     ))
 }
 
-/// Decrypts the encrypted-PKCS#8 envelope with `password`. Returns the
-/// inner unencrypted PKCS#8 DER bytes.
-///
-/// The PBKDF2 iteration count carried in the envelope must lie within
-/// `10_000 ..= 10_000_000`; counts below the floor are rejected as
-/// [`Error::WeakKdfParameters`], counts above the ceiling as
-/// [`Error::ExcessiveKdfParameters`] (the count is attacker-controlled,
-/// so an uncapped value is a CPU-exhaustion vector). The PBKDF2 salt must
-/// also be present: an empty one is rejected as
-/// [`Error::WeakKdfParameters`].
+/// Decrypts the encrypted-PKCS#8 envelope with `password` under
+/// [`Pbes2Limits::DEFAULT`]. Returns the inner unencrypted PKCS#8 DER bytes.
 pub fn decrypt(encrypted_pkcs8_der: &[u8], password: &[u8]) -> Result<Vec<u8>, Error> {
+    decrypt_with_limits(encrypted_pkcs8_der, password, &Pbes2Limits::DEFAULT)
+}
+
+/// Decrypts the encrypted-PKCS#8 envelope with `password`, accepting only
+/// what `limits` allows. An iteration count outside
+/// `limits.min_iterations..=limits.max_iterations` is
+/// [`Error::IterationsOutOfRange`], carrying the observed count; a CBC
+/// envelope under `allow_cbc: false` is [`Error::UnsupportedAlgorithm`]; an
+/// empty PBKDF2 salt is [`Error::WeakKdfParameters`]. All of these are
+/// checked before any key is derived.
+pub fn decrypt_with_limits(
+    encrypted_pkcs8_der: &[u8],
+    password: &[u8],
+    limits: &Pbes2Limits,
+) -> Result<Vec<u8>, Error> {
     // ---- Outer SEQUENCE ----
     let mut reader = Reader::new(encrypted_pkcs8_der);
     let mut outer = reader.read_sequence().map_err(|_| Error::BadEncoding)?;
@@ -290,8 +332,11 @@ pub fn decrypt(encrypted_pkcs8_der: &[u8], password: &[u8]) -> Result<Vec<u8>, E
     let mut pbes2_params = algid.read_sequence().map_err(|_| Error::BadEncoding)?;
     algid.finish().map_err(|_| Error::BadEncoding)?;
 
-    let (kdf, salt) = parse_kdf_algid(&mut pbes2_params)?;
+    let (kdf, salt) = parse_kdf_algid(&mut pbes2_params, limits)?;
     let (cipher_kind, iv_bytes) = parse_cipher_algid(&mut pbes2_params)?;
+    if cipher_kind == CipherChoice::Aes256Cbc && !limits.allow_cbc {
+        return Err(Error::UnsupportedAlgorithm);
+    }
     pbes2_params.finish().map_err(|_| Error::BadEncoding)?;
 
     // ---- encryptedData OCTET STRING ----
@@ -319,9 +364,9 @@ pub fn decrypt(encrypted_pkcs8_der: &[u8], password: &[u8]) -> Result<Vec<u8>, E
             let mut iv_arr = [0u8; 12];
             iv_arr.copy_from_slice(&iv_bytes);
             let mut key = [0u8; 32];
-            derive_key(password, &salt, &kdf, &mut key);
+            derive_key(password, &salt, &kdf, &mut key)?;
             let gcm = Aes256Gcm::new(Aes256::new(&key));
-            wipe(&mut key);
+            crate::zeroize::Zeroize::zeroize(&mut key[..]);
             gcm.decrypt(&iv_arr, &[], &mut buf, &tag_arr)
                 .map_err(|_| Error::Decryption)?;
             Ok(buf)
@@ -337,9 +382,9 @@ pub fn decrypt(encrypted_pkcs8_der: &[u8], password: &[u8]) -> Result<Vec<u8>, E
             iv_arr.copy_from_slice(&iv_bytes);
             let mut buf = ciphertext.to_vec();
             let mut key = [0u8; 32];
-            derive_key(password, &salt, &kdf, &mut key);
+            derive_key(password, &salt, &kdf, &mut key)?;
             let mut cbc = Cbc::new(Aes256::new(&key), &iv_arr);
-            wipe(&mut key);
+            crate::zeroize::Zeroize::zeroize(&mut key[..]);
             cbc.decrypt(&mut buf).map_err(|_| Error::Decryption)?;
             // Constant-time PKCS#7 padding validation, then strip the padding.
             let stripped = strip_pkcs7_padding(buf)?;
@@ -348,26 +393,18 @@ pub fn decrypt(encrypted_pkcs8_der: &[u8], password: &[u8]) -> Result<Vec<u8>, E
     }
 }
 
-/// Best-effort wipe of a secret buffer via [`crate::zeroize::Zeroize`]
-/// (volatile stores plus a compiler fence, so the writes are not elided as
-/// dead stores).
-#[inline]
-fn wipe(buf: &mut [u8]) {
-    crate::zeroize::Zeroize::zeroize(buf);
-}
-
 /// PEM-wrapped variant of [`encrypt`] using the RFC 7468 §11
-/// `ENCRYPTED PRIVATE KEY` label.
-///
-/// # Panics
-/// As [`encrypt`]: on a salt shorter than 8 bytes or a zero iteration count.
+/// `ENCRYPTED PRIVATE KEY` label, with the same errors.
 pub fn encrypt_pem(
     pkcs8_der: &[u8],
     password: &[u8],
     params: &Pbes2Params,
     rng: &mut impl RngCore,
-) -> String {
-    pem_encode(PEM_LABEL, &encrypt(pkcs8_der, password, params, rng))
+) -> Result<String, Error> {
+    Ok(pem_encode(
+        PEM_LABEL,
+        &encrypt(pkcs8_der, password, params, rng)?,
+    ))
 }
 
 /// PEM-wrapped variant of [`decrypt`].
@@ -380,8 +417,11 @@ pub fn decrypt_pem(pem: &str, password: &[u8]) -> Result<Vec<u8>, Error> {
 
 /// Decodes a parsed KDF `AlgorithmIdentifier` from the next position of
 /// `r`, returning the chosen KDF + its salt. Enforces PBKDF2 + a
-/// supported PRF + iteration-count floor.
-fn parse_kdf_algid(r: &mut Reader<'_>) -> Result<(KdfChoice, Vec<u8>), Error> {
+/// supported PRF + the iteration-count range of `limits`.
+fn parse_kdf_algid(
+    r: &mut Reader<'_>,
+    limits: &Pbes2Limits,
+) -> Result<(KdfChoice, Vec<u8>), Error> {
     let mut kdf_seq = r.read_sequence().map_err(|_| Error::BadEncoding)?;
     let oid = parse_oid(kdf_seq.read_oid().map_err(|_| Error::BadEncoding)?)
         .map_err(|_| Error::BadEncoding)?;
@@ -403,18 +443,19 @@ fn parse_kdf_algid(r: &mut Reader<'_>) -> Result<(KdfChoice, Vec<u8>), Error> {
     // one precomputed table breaks every file encrypted with this envelope.
     // RFC 8018 §4.1 requires a salt; reject its absence like any other
     // below-floor KDF parameter. (Only emptiness is rejected: real-world
-    // envelopes use 8- or 16-byte salts, and `encrypt` asserts ≥ 8, but a
+    // envelopes use 8- or 16-byte salts, and `encrypt` requires ≥ 8, but a
     // short-yet-present salt is left to interoperate.)
     if salt.is_empty() {
         return Err(Error::WeakKdfParameters);
     }
     let iter_bytes = p.read_integer_bytes().map_err(|_| Error::BadEncoding)?;
     let iterations = iteration_count_to_u32(iter_bytes)?;
-    if iterations < MIN_PBKDF2_ITERATIONS {
-        return Err(Error::WeakKdfParameters);
-    }
-    if iterations > MAX_PBKDF2_ITERATIONS {
-        return Err(Error::ExcessiveKdfParameters);
+    if !(limits.min_iterations..=limits.max_iterations).contains(&iterations) {
+        return Err(Error::IterationsOutOfRange {
+            iterations,
+            min: limits.min_iterations,
+            max: limits.max_iterations,
+        });
     }
 
     // Optional keyLength: skip if present (we always derive 32 bytes for
@@ -561,15 +602,23 @@ fn integer_to_u32_or(bytes: &[u8], too_big: Error) -> Result<u32, Error> {
 /// An out-parameter rather than a returned array so the caller's buffer is
 /// the only copy: returning `[u8; 32]` by value would leave a second,
 /// unwiped copy of the key wherever the compiler spilled the return slot.
-fn derive_key(password: &[u8], salt: &[u8], kdf: &KdfChoice, out: &mut [u8; 32]) {
+fn derive_key(
+    password: &[u8],
+    salt: &[u8],
+    kdf: &KdfChoice,
+    out: &mut [u8; 32],
+) -> Result<(), Error> {
+    // Both callers have refused a zero count already; the mapping keeps the
+    // PBKDF2 error typed rather than unwrapped.
     match *kdf {
         KdfChoice::Pbkdf2HmacSha256 { iterations } => {
-            pbkdf2::<Sha256>(password, salt, iterations, out);
+            pbkdf2::<Sha256>(password, salt, iterations, out)
         }
         KdfChoice::Pbkdf2HmacSha512 { iterations } => {
-            pbkdf2::<Sha512>(password, salt, iterations, out);
+            pbkdf2::<Sha512>(password, salt, iterations, out)
         }
     }
+    .map_err(|_| Error::WeakKdfParameters)
 }
 
 /// Encodes the PBKDF2 `AlgorithmIdentifier` over the chosen PRF + salt.
@@ -609,7 +658,7 @@ fn encode_aes256_gcm_algid(nonce: &[u8; 12]) -> Vec<u8> {
 fn strip_pkcs7_padding(mut buf: Vec<u8>) -> Result<Vec<u8>, Error> {
     let n = buf.len();
     if n == 0 || !n.is_multiple_of(16) {
-        wipe(&mut buf);
+        crate::zeroize::Zeroize::zeroize(&mut buf[..]);
         return Err(Error::Decryption);
     }
     let last = buf[n - 1];
@@ -652,7 +701,7 @@ fn strip_pkcs7_padding(mut buf: Vec<u8>) -> Result<Vec<u8>, Error> {
         // `buf` holds the (wrong-key or tampered) decryption result; wipe
         // it before the rejection so the recovered bytes don't linger in
         // freed memory.
-        wipe(&mut buf);
+        crate::zeroize::Zeroize::zeroize(&mut buf[..]);
         return Err(Error::Decryption);
     }
     buf.truncate(n - pad_len);
@@ -662,7 +711,7 @@ fn strip_pkcs7_padding(mut buf: Vec<u8>) -> Result<Vec<u8>, Error> {
 /// Constant-time `(x <= y)` over `u8`, returning `0xFF` for true and
 /// `0x00` for false.
 ///
-/// The mask is passed through [`core::hint::black_box`] (as the crate's
+/// The mask is passed through [`crate::ct::barrier`] (as the crate's
 /// [`ct`](crate::ct) primitives do) so the optimizer cannot recognise the
 /// `0`/`0xFF` shape and rewrite the masked padding checks as branches.
 #[inline]
@@ -672,7 +721,7 @@ fn ct_le_u8(x: u8, y: u8) -> u8 {
     // diff >= 0  ->  high bit of diff cleared  ->  want 0xFF.
     // diff < 0   ->  high bit set              ->  want 0x00.
     let sign = ((diff as u16) >> 15) as u8; // 1 if negative, 0 otherwise.
-    core::hint::black_box(sign.wrapping_sub(1)) // 0 -> 0xFF; 1 -> 0x00
+    crate::ct::barrier::mask_from_bit(u64::from(sign ^ 1)) as u8 // 0 -> 0xFF; 1 -> 0x00
 }
 
 /// Constant-time "x != 0", returning `0xFF` if nonzero else `0x00`. Barrier
@@ -685,7 +734,7 @@ fn ct_nonzero_u8(x: u8) -> u8 {
     v |= v >> 2;
     v |= v >> 1;
     let bit = v & 1;
-    core::hint::black_box(0u8.wrapping_sub(bit))
+    crate::ct::barrier::mask_from_bit(u64::from(bit)) as u8
 }
 
 /// Constant-time "1 <= x <= 16".
@@ -718,12 +767,10 @@ mod tests {
         v
     }
 
-    /// `try_encrypt` refuses a short salt and a zero iteration count as
-    /// `WeakKdfParameters` (the same variant `decrypt` uses for the floor)
-    /// and never touches the RNG when it does; for valid parameters it
-    /// produces exactly what `encrypt` does.
+    /// `encrypt` refuses a short salt and a zero iteration count as
+    /// `WeakKdfParameters` and never touches the RNG when it does.
     #[test]
-    fn try_encrypt_rejects_weak_parameters_without_drawing_randomness() {
+    fn encrypt_rejects_weak_parameters_without_drawing_randomness() {
         let inner = synthetic_pkcs8();
         let short_salt = Pbes2Params {
             salt_len: 7,
@@ -731,7 +778,7 @@ mod tests {
         };
         let mut rng = test_rng(b"seed");
         assert_eq!(
-            try_encrypt(&inner, b"pass", &short_salt, &mut rng),
+            encrypt(&inner, b"pass", &short_salt, &mut rng),
             Err(Error::WeakKdfParameters)
         );
         let zero_iter = Pbes2Params {
@@ -739,29 +786,31 @@ mod tests {
             ..Pbes2Params::default()
         };
         assert_eq!(
-            try_encrypt(&inner, b"pass", &zero_iter, &mut rng),
+            encrypt(&inner, b"pass", &zero_iter, &mut rng),
             Err(Error::WeakKdfParameters)
         );
         // Both rejected calls left the RNG stream untouched: the same seed
-        // now yields the same blob through either entry point.
+        // now yields the same blob as a fresh generator.
         let params = Pbes2Params {
             kdf: KdfChoice::Pbkdf2HmacSha256 { iterations: 10_000 },
             ..Pbes2Params::default()
         };
-        let via_try = try_encrypt(&inner, b"pass", &params, &mut rng).unwrap();
-        let via_panicking = encrypt(&inner, b"pass", &params, &mut test_rng(b"seed"));
-        assert_eq!(via_try, via_panicking);
-        assert_eq!(decrypt(&via_try, b"pass"), Ok(inner));
+        let after = encrypt(&inner, b"pass", &params, &mut rng).unwrap();
+        let fresh = encrypt(&inner, b"pass", &params, &mut test_rng(b"seed")).unwrap();
+        assert_eq!(after, fresh);
+        assert_eq!(decrypt(&after, b"pass"), Ok(inner));
     }
 
     #[test]
-    #[should_panic(expected = "PBES2 parameters rejected")]
-    fn encrypt_short_salt_still_panics() {
+    fn encrypt_rejects_oversized_salt() {
         let params = Pbes2Params {
-            salt_len: 4,
+            salt_len: Pbes2Params::MAX_SALT_LEN + 1,
             ..Pbes2Params::default()
         };
-        let _ = encrypt(&synthetic_pkcs8(), b"pass", &params, &mut test_rng(b"seed"));
+        assert_eq!(
+            encrypt(&synthetic_pkcs8(), b"pass", &params, &mut test_rng(b"seed")),
+            Err(Error::ExcessiveKdfParameters)
+        );
     }
 
     #[test]
@@ -773,7 +822,7 @@ mod tests {
             cipher: CipherChoice::Aes256Gcm,
             salt_len: 16,
         };
-        let blob = encrypt(&inner, b"swordfish", &params, &mut rng);
+        let blob = encrypt(&inner, b"swordfish", &params, &mut rng).unwrap();
         let out = decrypt(&blob, b"swordfish").unwrap();
         assert_eq!(out, inner);
     }
@@ -787,7 +836,7 @@ mod tests {
             cipher: CipherChoice::Aes256Cbc,
             salt_len: 16,
         };
-        let blob = encrypt(&inner, b"swordfish", &params, &mut rng);
+        let blob = encrypt(&inner, b"swordfish", &params, &mut rng).unwrap();
         let out = decrypt(&blob, b"swordfish").unwrap();
         assert_eq!(out, inner);
     }
@@ -803,7 +852,7 @@ mod tests {
             cipher: CipherChoice::Aes256Cbc,
             salt_len: 16,
         };
-        let blob = encrypt(&inner, b"hunter2", &params, &mut rng);
+        let blob = encrypt(&inner, b"hunter2", &params, &mut rng).unwrap();
         let out = decrypt(&blob, b"hunter2").unwrap();
         assert_eq!(out, inner);
     }
@@ -817,7 +866,7 @@ mod tests {
             cipher: CipherChoice::Aes256Gcm,
             salt_len: 16,
         };
-        let blob = encrypt(&inner, b"correct", &params, &mut rng);
+        let blob = encrypt(&inner, b"correct", &params, &mut rng).unwrap();
         assert_eq!(decrypt(&blob, b"wrong"), Err(Error::Decryption));
     }
 
@@ -830,7 +879,7 @@ mod tests {
             cipher: CipherChoice::Aes256Cbc,
             salt_len: 16,
         };
-        let blob = encrypt(&inner, b"correct", &params, &mut rng);
+        let blob = encrypt(&inner, b"correct", &params, &mut rng).unwrap();
         // CBC has no MAC; wrong password yields garbled bytes whose padding
         // is overwhelmingly likely to be invalid -> Decryption.
         assert_eq!(decrypt(&blob, b"wrong"), Err(Error::Decryption));
@@ -845,7 +894,7 @@ mod tests {
             cipher: CipherChoice::Aes256Gcm,
             salt_len: 16,
         };
-        let mut blob = encrypt(&inner, b"pass", &params, &mut rng);
+        let mut blob = encrypt(&inner, b"pass", &params, &mut rng).unwrap();
         // Flip a byte in the OCTET STRING payload. The OCTET STRING is the
         // last TLV in the outer SEQUENCE; the final byte is part of the
         // GCM tag, so flipping it tests the auth check directly. Flip a
@@ -864,7 +913,7 @@ mod tests {
             cipher: CipherChoice::Aes256Gcm,
             salt_len: 16,
         };
-        let blob = encrypt(&inner, b"pass", &params, &mut rng);
+        let blob = encrypt(&inner, b"pass", &params, &mut rng).unwrap();
         // Re-decode the outer DER and flip a byte inside the GCM nonce
         // OCTET STRING. Easier: re-parse to locate it.
         // Quick-and-dirty: scan for the nonce OCTET STRING pattern (the
@@ -885,7 +934,8 @@ mod tests {
     }
 
     /// Handcraft an EncryptedPrivateKeyInfo with PBKDF2 iterations = 100
-    /// and verify the floor rejects it.
+    /// and verify the floor rejects it, reporting the count; a caller's
+    /// lower floor admits it.
     #[test]
     fn reject_pbkdf2_iterations_below_10k() {
         let salt = [0u8; 16];
@@ -908,7 +958,31 @@ mod tests {
         // Bogus ciphertext block (1 AES block of zeros) - we never reach decryption.
         let ct = alloc::vec![0u8; 16];
         let blob = encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat());
-        assert_eq!(decrypt(&blob, b"x"), Err(Error::WeakKdfParameters));
+        assert_eq!(
+            decrypt(&blob, b"x"),
+            Err(Error::IterationsOutOfRange {
+                iterations: 100,
+                min: 10_000,
+                max: 10_000_000
+            })
+        );
+        let lenient = Pbes2Limits {
+            min_iterations: 1,
+            ..Pbes2Limits::DEFAULT
+        };
+        // Past the parameter checks, the garbage ciphertext fails instead.
+        assert_eq!(
+            decrypt_with_limits(&blob, b"x", &lenient),
+            Err(Error::Decryption)
+        );
+        let gcm_only = Pbes2Limits {
+            allow_cbc: false,
+            ..lenient
+        };
+        assert_eq!(
+            decrypt_with_limits(&blob, b"x", &gcm_only),
+            Err(Error::UnsupportedAlgorithm)
+        );
     }
 
     /// An envelope whose PBKDF2 salt is absent (a zero-length OCTET STRING)
@@ -969,7 +1043,13 @@ mod tests {
         let outer_algid = encode_sequence(&[oid_tlv(OID_PBES2), pbes2_params].concat());
         let ct = alloc::vec![0u8; 16];
         let blob = encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat());
-        assert_eq!(decrypt(&blob, b"x"), Err(Error::ExcessiveKdfParameters));
+        assert!(matches!(
+            decrypt(&blob, b"x"),
+            Err(Error::IterationsOutOfRange {
+                iterations: 2_100_000_000,
+                ..
+            })
+        ));
 
         // The boundary itself is accepted by the KDF parser (the bogus
         // ciphertext then fails as Decryption, proving we got past the
@@ -978,7 +1058,7 @@ mod tests {
         let kdf_params = encode_sequence(
             &[
                 encode_octet_string(&salt),
-                encode_integer(&(MAX_PBKDF2_ITERATIONS + 1).to_be_bytes()),
+                encode_integer(&(Pbes2Limits::DEFAULT.max_iterations + 1).to_be_bytes()),
                 encode_sequence(
                     &[oid_tlv(OID_HMAC_WITH_SHA256), crate::der::encode_null()].concat(),
                 ),
@@ -991,7 +1071,10 @@ mod tests {
         let pbes2_params = encode_sequence(&[kdf_algid, cipher_algid].concat());
         let outer_algid = encode_sequence(&[oid_tlv(OID_PBES2), pbes2_params].concat());
         let blob = encode_sequence(&[outer_algid, encode_octet_string(&ct)].concat());
-        assert_eq!(decrypt(&blob, b"x"), Err(Error::ExcessiveKdfParameters));
+        assert!(matches!(
+            decrypt(&blob, b"x"),
+            Err(Error::IterationsOutOfRange { .. })
+        ));
     }
 
     /// RFC 5084 §3.2: `GCMParameters.aes-ICVlen` has DEFAULT 12, so an
@@ -1117,7 +1200,7 @@ mod tests {
             cipher: CipherChoice::Aes256Gcm,
             salt_len: 16,
         };
-        let pem = encrypt_pem(&inner, b"pass", &params, &mut rng);
+        let pem = encrypt_pem(&inner, b"pass", &params, &mut rng).unwrap();
         assert!(pem.starts_with("-----BEGIN ENCRYPTED PRIVATE KEY-----\n"));
         assert!(
             pem.trim_end()
@@ -1240,7 +1323,7 @@ mod tests {
             cipher: CipherChoice::Aes256Gcm,
             salt_len: 16,
         };
-        let blob = encrypt(&inner, b"swordfish", &params, &mut rng);
+        let blob = encrypt(&inner, b"swordfish", &params, &mut rng).unwrap();
         let out = decrypt(&blob, b"swordfish").unwrap();
         assert_eq!(out, inner);
     }

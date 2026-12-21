@@ -118,18 +118,20 @@ impl<R: CryptoRng + ?Sized> CryptoRng for &mut R {}
 /// Best-effort OS entropy for defence-in-depth paths that must stay
 /// infallible (currently the RSA blinding salts).
 ///
-/// Fills `dest` and returns `true` when the target has an [`OsRng`] - `std`
-/// on unix / windows / `fullrust`, or one of the wasm host backends. On a
-/// bare-metal `no_std` build it returns `false` without touching `dest` and
-/// the caller must fall back to its deterministic derivation. Deliberately
-/// not a `Result`: these callers cannot be made fallible without a breaking
-/// change, and a missing OS CSPRNG must degrade to the previous (still
-/// constant-time) behaviour rather than abort an operation.
+/// Fills `dest` and returns `true` when the target has an [`OsRng`] (unix,
+/// windows, or the wasm host backend) and it succeeded. On a target without
+/// one, or when the OS source fails, it returns `false` (`dest` may be
+/// partly written) and the caller falls back to its deterministic
+/// derivation. Deliberately not a `Result`: these callers sit inside
+/// infallible key constructors and private operations, and a missing OS
+/// source must degrade to the still constant-time key-derived blinder
+/// rather than abort an operation.
 #[cfg(any(unix, windows, all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn try_os_entropy(dest: &mut [u8]) -> bool {
-    let mut rng = OsRng;
-    rng.fill_bytes(dest);
-    true
+    // A failing OS source reports `false` like a missing one: the callers
+    // (RSA blinding salts) degrade to their key-derived fallback rather
+    // than panic inside an infallible key operation.
+    OsRng.try_fill_bytes(dest).is_ok()
 }
 
 /// No OS CSPRNG on this target (bare-metal `no_std`): the caller keeps its
@@ -147,16 +149,13 @@ pub(crate) fn try_os_entropy(dest: &mut [u8]) -> bool {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OsRng;
 
-// Per-thread cached `/dev/urandom` file handle. Keep one open file per
-// thread to avoid the open/close overhead that dominates the cost of a
-// small entropy draw. `/dev/urandom` survives indefinitely under POSIX,
-// so a cached handle stays valid for the thread's lifetime. File errors
-// are returned by the fallible API. Apple uses the system entropy call.
+// One process-wide `/dev/urandom` handle, opened on first use: the open
+// dominates the cost of a small entropy draw, and a per-thread handle would
+// hold one descriptor per thread that ever drew entropy. `&File` is `Read`,
+// and concurrent reads of `/dev/urandom` are safe. An open failure is not
+// cached: the next draw retries. Apple uses the system entropy call.
 #[cfg(all(unix, not(target_vendor = "apple")))]
-std::thread_local! {
-    static URANDOM: core::cell::RefCell<Option<std::fs::File>> =
-        const { core::cell::RefCell::new(None) };
-}
+static URANDOM: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
 
 #[cfg(all(unix, target_vendor = "apple"))]
 mod os_apple {
@@ -262,18 +261,20 @@ fn urandom_fill(dest: &mut [u8]) -> std::io::Result<()> {
     )))]
     const O_CLOEXEC: i32 = 0;
 
-    URANDOM.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(
-                std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(O_CLOEXEC)
-                    .open("/dev/urandom")?,
-            );
+    let file = match URANDOM.get() {
+        Some(file) => file,
+        None => {
+            let opened = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(O_CLOEXEC)
+                .open("/dev/urandom")?;
+            // A racing thread may have set it first; either handle serves,
+            // and the loser's is closed here.
+            URANDOM.get_or_init(|| opened)
         }
-        slot.as_mut().unwrap().read_exact(dest)
-    })
+    };
+    let mut reader: &std::fs::File = file;
+    reader.read_exact(dest)
 }
 
 #[cfg(unix)]
@@ -350,7 +351,7 @@ mod tests {
         use std::os::fd::AsRawFd;
 
         urandom_fill(&mut [0; 16]).unwrap();
-        let fd = URANDOM.with(|cell| cell.borrow().as_ref().expect("cached fd").as_raw_fd());
+        let fd = URANDOM.get().expect("cached fd").as_raw_fd();
 
         // F_GETFD = 1, FD_CLOEXEC = 1 (both fixed across Unix). Use raw
         // libc-style probe via a tiny extern; we deliberately don't pull

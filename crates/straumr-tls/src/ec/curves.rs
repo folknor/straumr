@@ -20,19 +20,19 @@ pub enum CurveId {
 
 /// Big-endian hex parameters for a curve (no whitespace: the string
 /// continuations below strip it).
-struct Params {
+pub(super) struct Params {
     p: &'static str,
     a: &'static str,
-    b: &'static str,
-    gx: &'static str,
-    gy: &'static str,
-    n: &'static str,
+    pub(super) b: &'static str,
+    pub(super) gx: &'static str,
+    pub(super) gy: &'static str,
+    pub(super) n: &'static str,
     field_len: usize,
     order_len: usize,
 }
 
 impl CurveId {
-    const fn params(self) -> Params {
+    pub(super) const fn params(self) -> Params {
         match self {
             CurveId::P256 => Params {
                 p: "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
@@ -165,23 +165,7 @@ curve_params!(P521Params, P521_ENGINE, CurveId::P521, 9);
 /// [`BoxedUint`].
 #[cfg(test)]
 fn hex(s: &str) -> BoxedUint {
-    let mut bytes = alloc::vec::Vec::with_capacity(s.len() / 2);
-    let digits: alloc::vec::Vec<u8> = s
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .map(|c| match c {
-            b'0'..=b'9' => c - b'0',
-            b'a'..=b'f' => c - b'a' + 10,
-            b'A'..=b'F' => c - b'A' + 10,
-            _ => 0,
-        })
-        .collect();
-    let mut i = 0;
-    while i + 1 < digits.len() {
-        bytes.push((digits[i] << 4) | digits[i + 1]);
-        i += 2;
-    }
-    BoxedUint::from_be_bytes(&bytes)
+    BoxedUint::from_be_bytes(&crate::test_util::from_hex_vec(s))
 }
 
 #[cfg(test)]

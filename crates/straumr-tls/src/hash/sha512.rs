@@ -168,8 +168,8 @@ impl State512 {
 
     /// Best-effort wipe of the state words and partial block.
     fn zeroize(&mut self) {
-        super::zeroize::zero_words(&mut self.h);
-        super::zeroize::zero_bytes(&mut self.block);
+        crate::zeroize::Zeroize::zeroize(&mut self.h[..]);
+        crate::zeroize::Zeroize::zeroize(&mut self.block[..]);
         self.block_len = 0;
         self.msg_len = 0;
     }

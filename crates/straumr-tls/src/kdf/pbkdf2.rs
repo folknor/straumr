@@ -2,7 +2,7 @@
 
 use crate::hash::{Digest, Hmac};
 
-/// Error returned by the fallible PBKDF2 entry point [`try_pbkdf2`].
+/// Error returned by [`pbkdf2`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -34,46 +34,23 @@ impl core::error::Error for Error {}
 /// Higher iteration counts increase the cost of brute-force guessing; pick the
 /// largest value tolerable for your latency budget.
 ///
-/// # Panics
-///
-/// Panics if `iterations` is zero, or if `out.len()` would require more than
-/// `2^32 - 1` blocks (RFC 8018 §5.2 caps the block counter at a 32-bit
-/// integer). The block-count limit is `(2^32 - 1) * hlen` bytes - i.e.
-/// hundreds of GiB even for SHA-256 - and is unreachable in practice;
-/// enforcing it makes a future caller's bug fail loudly rather than wrap
-/// the counter into `block_index = 1` and silently re-derive the first
-/// blocks. Callers that take the iteration count or the output length from
-/// untrusted input should use the fallible [`try_pbkdf2`] instead.
+/// Returns [`Error::ZeroIterations`] when `iterations == 0` and
+/// [`Error::OutputTooLong`] when `out.len()` exceeds the RFC 8018 §5.2
+/// block-counter limit (`(2^32 - 1) * hlen` bytes); `out` is left untouched
+/// on error.
 ///
 /// ```
 /// use straumr_tls::hash::Sha256;
-/// use straumr_tls::kdf::pbkdf2;
-///
-/// let mut key = [0u8; 32];
-/// pbkdf2::<Sha256>(b"password", b"salt", 4096, &mut key);
-/// ```
-pub fn pbkdf2<D: Digest>(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) {
-    try_pbkdf2::<D>(password, salt, iterations, out).unwrap_or_else(|e| panic!("{e}"));
-}
-
-/// Fallible PBKDF2: like [`pbkdf2`], but returns [`Error::ZeroIterations`]
-/// when `iterations == 0` and [`Error::OutputTooLong`] when `out.len()`
-/// exceeds the RFC 8018 §5.2 block-counter limit, instead of panicking.
-/// Behaviour is otherwise byte-for-byte identical for valid parameters, and
-/// `out` is left untouched on error.
-///
-/// ```
-/// use straumr_tls::hash::Sha256;
-/// use straumr_tls::kdf::{Pbkdf2Error, try_pbkdf2};
+/// use straumr_tls::kdf::{Pbkdf2Error, pbkdf2};
 ///
 /// let mut key = [0u8; 32];
 /// assert_eq!(
-///     try_pbkdf2::<Sha256>(b"password", b"salt", 0, &mut key),
+///     pbkdf2::<Sha256>(b"password", b"salt", 0, &mut key),
 ///     Err(Pbkdf2Error::ZeroIterations)
 /// );
-/// assert!(try_pbkdf2::<Sha256>(b"password", b"salt", 4096, &mut key).is_ok());
+/// assert!(pbkdf2::<Sha256>(b"password", b"salt", 4096, &mut key).is_ok());
 /// ```
-pub fn try_pbkdf2<D: Digest>(
+pub fn pbkdf2<D: Digest>(
     password: &[u8],
     salt: &[u8],
     iterations: u32,
@@ -142,8 +119,8 @@ fn derive_block<D: Digest>(
     // Wipe the PRF chaining value and the block accumulator: both are
     // password-derived key material (`acc` IS the derived block). `Zeroize`
     // issues volatile stores, so they are not elided.
-    super::wipe(u.as_mut());
-    super::wipe(acc.as_mut());
+    crate::zeroize::Zeroize::zeroize(u.as_mut());
+    crate::zeroize::Zeroize::zeroize(acc.as_mut());
 }
 
 #[cfg(test)]
@@ -175,7 +152,7 @@ mod tests {
     #[test]
     fn sha256_c1() {
         let mut out = [0u8; 32];
-        pbkdf2::<Sha256>(b"password", b"salt", 1, &mut out);
+        pbkdf2::<Sha256>(b"password", b"salt", 1, &mut out).unwrap();
         assert_eq!(
             out,
             from_hex::<32>("120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b")
@@ -185,7 +162,7 @@ mod tests {
     #[test]
     fn sha256_c2() {
         let mut out = [0u8; 32];
-        pbkdf2::<Sha256>(b"password", b"salt", 2, &mut out);
+        pbkdf2::<Sha256>(b"password", b"salt", 2, &mut out).unwrap();
         assert_eq!(
             out,
             from_hex::<32>("ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43")
@@ -195,7 +172,7 @@ mod tests {
     #[test]
     fn sha256_c4096() {
         let mut out = [0u8; 32];
-        pbkdf2::<Sha256>(b"password", b"salt", 4096, &mut out);
+        pbkdf2::<Sha256>(b"password", b"salt", 4096, &mut out).unwrap();
         assert_eq!(
             out,
             from_hex::<32>("c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a")
@@ -211,7 +188,8 @@ mod tests {
             b"saltSALTsaltSALTsaltSALTsaltSALTsalt",
             4096,
             &mut out,
-        );
+        )
+        .unwrap();
         assert_eq!(
             out,
             from_hex::<40>(
@@ -225,35 +203,26 @@ mod tests {
     fn partial_block_output() {
         // Output shorter than one digest must match the prefix of a full block.
         let mut full = [0u8; 32];
-        pbkdf2::<Sha256>(b"pw", b"salt", 10, &mut full);
+        pbkdf2::<Sha256>(b"pw", b"salt", 10, &mut full).unwrap();
         let mut short = [0u8; 20];
-        pbkdf2::<Sha256>(b"pw", b"salt", 10, &mut short);
+        pbkdf2::<Sha256>(b"pw", b"salt", 10, &mut short).unwrap();
         assert_eq!(short, full[..20]);
     }
 
-    /// The fallible form reports a zero iteration count as an error, leaves
-    /// the output untouched, and otherwise matches the panicking form byte
-    /// for byte.
+    /// A zero iteration count is an error and leaves the output untouched.
     #[test]
-    fn try_pbkdf2_rejects_zero_iterations_and_matches_infallible() {
+    fn rejects_zero_iterations_untouched() {
         let mut out = [0xAAu8; 32];
         assert_eq!(
-            try_pbkdf2::<Sha256>(b"pw", b"salt", 0, &mut out),
+            pbkdf2::<Sha256>(b"pw", b"salt", 0, &mut out),
             Err(Error::ZeroIterations)
         );
         assert_eq!(out, [0xAAu8; 32], "output must be untouched on error");
-
-        let mut a = [0u8; 40];
-        let mut b = [0u8; 40];
-        pbkdf2::<Sha256>(b"pw", b"salt", 7, &mut a);
-        assert_eq!(try_pbkdf2::<Sha256>(b"pw", b"salt", 7, &mut b), Ok(()));
-        assert_eq!(a, b);
     }
 
     #[test]
-    #[should_panic(expected = "at least one iteration")]
-    fn pbkdf2_zero_iterations_still_panics() {
-        let mut out = [0u8; 32];
-        pbkdf2::<Sha256>(b"pw", b"salt", 0, &mut out);
+    fn zero_iterations_error_message() {
+        let e = pbkdf2::<Sha256>(b"pw", b"salt", 0, &mut [0u8; 32]).unwrap_err();
+        assert!(alloc::format!("{e}").contains("at least one iteration"));
     }
 }

@@ -19,10 +19,6 @@ use crate::der::{
 
 const PEM_LABEL: &str = "CERTIFICATE REQUEST";
 
-/// Upper bound on the extensions a CSR may request, bounding the duplicate
-/// scan in `walk_extension_requests` (the certificate walker's limit).
-const MAX_REQUESTED_EXTENSIONS: usize = 64;
-
 /// A PKCS#10 certification request, stored as its DER encoding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CertificationRequest {
@@ -217,7 +213,7 @@ impl CertificationRequest {
                 let mut ext = exts.read_sequence()?;
                 let eid_der = ext.read_oid()?;
                 let eid = parse_oid(eid_der)?;
-                if seen.contains(&eid_der) || seen.len() >= MAX_REQUESTED_EXTENSIONS {
+                if seen.contains(&eid_der) || seen.len() >= super::cert::MAX_CERT_EXTENSIONS {
                     return Err(Error::Malformed);
                 }
                 seen.push(eid_der);

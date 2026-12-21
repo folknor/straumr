@@ -229,8 +229,8 @@ impl Keccak {
 
     /// Best-effort wipe of the sponge state and absorb buffer.
     pub(super) fn zeroize(&mut self) {
-        super::zeroize::zero_words(&mut self.state);
-        super::zeroize::zero_bytes(&mut self.buf);
+        crate::zeroize::Zeroize::zeroize(&mut self.state[..]);
+        crate::zeroize::Zeroize::zeroize(&mut self.buf[..]);
         self.buf_len = 0;
         self.squeeze_offset = 0;
     }

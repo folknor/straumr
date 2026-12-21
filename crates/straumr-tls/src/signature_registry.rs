@@ -27,26 +27,14 @@
 //! adding an algorithm to `ALGORITHMS` does NOT auto-permit it; the caller
 //! has to add the id explicitly. The shipped default
 //! `SignaturePolicy::modern` permits the modern IANA-blessed set -
-//! RSA-PSS-RSAE / RSA-PSS-PSS / RSA-PKCS1 with SHA-256/384, ECDSA,
-//! Ed25519/Ed448, and ML-DSA - with RSA keys ≥ 2048 bits and ECDSA curves
-//! of ≥ 256-bit group order. For ECDSA the two dispatch paths differ: X.509
-//! chain signatures are keyed by the signature OID
-//! (`ecdsa-with-sha256/384/512`), which does not pin a curve, so any
-//! supported curve at or above the `min_ec_bits` floor (P-256 / P-384 /
-//! P-521, secp256k1, brainpoolP256/320/384/512r1) is accepted with the
-//! OID's hash - P-224, brainpoolP224r1 and the `legacy-ec` curves are
-//! refused by default: the sub-256-bit prime curves by the floor, and every
-//! `legacy-ec` binary-field curve - whatever its order, eleven of them
-//! reach 256 bits - until the caller opts in with
-//! `SignaturePolicy::with_binary_curves` (the floor then applies to them
-//! as well). The matched-curve / matched-hash restriction over
-//! P-256/P-384/P-521 applies to TLS 1.3 `CertificateVerify` scheme dispatch.
+//! RSA-PSS, RSA PKCS#1, ECDSA and Ed25519, with default floors of
+//! 2048 bits for RSA and 256 bits for the ECDSA group order. X.509 signature
+//! OIDs select the ECDSA hash independently of the curve. TLS 1.3
+//! `CertificateVerify` schemes bind a curve and hash together.
 
 use crate::x509::Error;
 
-// The module is gated behind `x509` at the crate root: it returns
-// `x509::Error` and the per-primitive impls re-use the SPKI parsers in
-// `src/x509/pubkey.rs`. Without `x509`, none of these types exist.
+pub(crate) const DEFAULT_MIN_RSA_BITS: u32 = 2048;
 
 /// A signature algorithm straumr-tls can verify.
 ///
@@ -136,30 +124,14 @@ pub trait SignatureAlgorithm: Sync + 'static {
         None
     }
 
-    /// For policy decisions: the bit length of the group order of the curve
-    /// an ECDSA (or SM2) `spki` names. `None` for non-EC algorithms, and for
-    /// an EC entry whose SPKI does not parse or names a curve the entry
-    /// cannot use (that SPKI fails at verify time regardless).
-    ///
-    /// The OID-keyed `ecdsa-with-sha*` entries accept every curve the crate
-    /// compiles in, down to the 160-bit SEC 2 curves under `legacy-ec`, so
-    /// the curve's strength is a property of the key, not of the entry -
-    /// exactly like the RSA modulus size. [`SignaturePolicy::min_ec_bits`]
-    /// floors it.
+    /// Bit length of the ECDSA group order named by a supported SPKI.
+    /// Returns `None` for non-EC algorithms and unsupported SPKIs.
     fn ec_curve_bits(&self, _spki: &[u8]) -> Option<u32> {
         None
     }
 
-    /// For policy decisions: whether `spki` is an ECDSA key on a
-    /// binary-field (characteristic-two) curve - the `sect*` / `c2*` /
-    /// WTLS curves of the `legacy-ec` feature. `false` for every other
-    /// key and algorithm, and always `false` without `legacy-ec`.
-    ///
-    /// Group-order size alone does not tell these curves apart from the
-    /// prime curves: sect283k1 ... sect571r1 and five X9.62 `c2*` curves
-    /// have an order of 256 bits or more, so
-    /// [`SignaturePolicy::min_ec_bits`] would let them through.
-    /// [`SignaturePolicy::allow_binary_curves`] gates them.
+    /// Whether the SPKI uses a binary-field curve. The built-in entries
+    /// support prime-field curves and return `false`.
     fn ec_binary_curve(&self, _spki: &[u8]) -> bool {
         false
     }
@@ -194,7 +166,7 @@ pub static ALGORITHMS: &[&'static dyn SignatureAlgorithm] = &[
     &crate::ec::registry::EcdsaSha512AnyCurve,
     // Strict curve/hash-pair ECDSA entries (TLS scheme dispatch, fine-grained
     // policy whitelisting). Matched-pair entries carry an IANA TLS scheme;
-    // cross-hash and secp256k1 entries have none and are policy-only.
+    // cross-hash entries are policy-only.
     &crate::ec::registry::EcdsaP256Sha256,
     &crate::ec::registry::EcdsaP384Sha384,
     &crate::ec::registry::EcdsaP521Sha512,
@@ -205,10 +177,6 @@ pub static ALGORITHMS: &[&'static dyn SignatureAlgorithm] = &[
     &crate::ec::registry::EcdsaP521Sha256,
     &crate::ec::registry::EcdsaP521Sha384,
     &crate::ec::registry::Ed25519,
-    // SM2 (GB/T 32918.2, RFC 8998) - not on modern(); explicit opt-in.
-    // Composite ML-DSA (RFC 10073): ML-DSA + ECDSA / EdDSA under one OID.
-    // SLH-DSA (FIPS 205) × 12 parameter sets. None are on `modern()`;
-    // explicit opt-in (signatures are 7-50 KB).
 ];
 
 /// Looks up a registry entry by X.509 `AlgorithmIdentifier` OID arcs.
@@ -246,7 +214,7 @@ pub fn find_by_id(id: &str) -> Option<&'static dyn SignatureAlgorithm> {
 }
 
 mod policy {
-    use super::{Error, SignatureAlgorithm, find_by_id};
+    use super::{DEFAULT_MIN_RSA_BITS, Error, SignatureAlgorithm, find_by_id};
     use alloc::vec::Vec;
 
     /// Compares two `&dyn SignatureAlgorithm` references for logical equality.
@@ -267,7 +235,7 @@ mod policy {
     /// modern IANA-blessed set: RSA-PKCS1 / RSA-PSS-RSAE with SHA-256/384/512,
     /// ECDSA (any supported curve of at least 256-bit group order for X.509
     /// chain signatures; matched curve/hash pairs over P-256/P-384/P-521 for
-    /// TLS 1.3 `CertificateVerify`), Ed25519, and Ed448. RSA keys must be at
+    /// TLS 1.3 `CertificateVerify`), and Ed25519. RSA keys must be at
     /// least 2048 bits.
     #[derive(Clone)]
     pub struct SignaturePolicy {
@@ -276,74 +244,18 @@ mod policy {
         chain_sha512_rsa: bool,
         /// Minimum acceptable RSA modulus length, in bits.
         pub min_rsa_bits: u32,
-        /// Minimum acceptable ECDSA / SM2 curve strength: the bit length of
-        /// the curve's group order (256 for P-256, secp256k1 and
-        /// brainpoolP256r1; 224 for P-224; 161 for secp160k1). The
-        /// OID-keyed `ecdsa-with-sha*` entries accept every curve the
-        /// crate compiles in, so without this floor a chain signed over
-        /// P-224 - or, under `legacy-ec`, secp160r1 - verified under the
-        /// "modern" whitelist. Mirrors `min_rsa_bits`.
+        /// Minimum bit length of the ECDSA curve's group order.
         pub min_ec_bits: u32,
-        /// Whether ECDSA keys on a binary-field curve (the `sect*` / `c2*` /
-        /// WTLS curves of the `legacy-ec` feature) are acceptable at all.
-        /// `false` in [`modern`](Self::modern) and [`empty`](Self::empty).
-        ///
-        /// `min_ec_bits` measures the group order only, and eleven binary
-        /// curves (sect283k1/r1, sect409k1/r1, sect571k1/r1, c2pnb272w1,
-        /// c2pnb304w1, c2tnb359v1, c2pnb368w1, c2tnb431r1) have an order
-        /// of 256 bits or more, so the floor alone would admit them
-        /// through the OID-keyed `ecdsa-with-sha*` entries. When `true`, a
-        /// binary curve is still subject to `min_ec_bits`. Has no effect
-        /// in a build without `legacy-ec`, which has no binary curves.
+        /// Whether policy allows binary-field curves. The built-in
+        /// signature algorithms provide prime-field ECDSA.
         pub allow_binary_curves: bool,
     }
 
     impl SignaturePolicy {
-        /// The shipped default whitelist: modern IANA-blessed signature
-        /// algorithms, RSA ≥ 2048 bits, ECDSA curves ≥ 256-bit order.
-        ///
-        /// Permitted ids:
-        ///   * `rsa-pkcs1-sha256`, `rsa-pkcs1-sha384`
-        ///   * `rsa-pss-rsae-sha256`, `rsa-pss-rsae-sha384`, `rsa-pss-rsae-sha512`
-        ///   * `rsa-pss-pss-sha256`, `rsa-pss-pss-sha384`, `rsa-pss-pss-sha512`
-        ///     - `id-RSASSA-PSS` chain signatures (RFC 4055), including
-        ///       under a PSS-key-restricted issuer key
-        ///       ([`AnyPublicKey::RsaPss`](crate::x509::AnyPublicKey::RsaPss)),
-        ///       and the TLS 1.3 `rsa_pss_pss_*` `CertificateVerify` schemes
-        ///       (RFC 8446 §4.2.3; only under an `id-RSASSA-PSS` SPKI)
-        ///   * `ecdsa-with-sha256`, `ecdsa-with-sha384`, `ecdsa-with-sha512`
-        ///     - the OID-keyed X.509 chain-dispatch entries. The
-        ///       `ecdsa-with-SHA-N` OID does not pin a curve, so these accept
-        ///       **any supported curve at or above the `min_ec_bits` floor**
-        ///       (256 by default: P-256, P-384, P-521, secp256k1,
-        ///       brainpoolP256r1/P320r1/P384r1/P512r1) with the OID's hash.
-        ///       P-224, brainpoolP224r1 and the `legacy-ec` prime curves fall
-        ///       below the floor and need [`Self::with_min_ec_bits`]. The
-        ///       `legacy-ec` binary-field curves are refused whatever their
-        ///       order and need [`Self::with_binary_curves`] (plus a lowered
-        ///       floor for those under 256 bits).
-        ///   * `ecdsa-secp256r1-sha256`, `ecdsa-secp384r1-sha384`,
-        ///     `ecdsa-secp521r1-sha512`, and the RFC 8734 Brainpool pairs
-        ///     `ecdsa-brainpoolP256r1-sha256`, `ecdsa-brainpoolP384r1-sha384`,
-        ///     `ecdsa-brainpoolP512r1-sha512` - the TLS 1.3
-        ///     `CertificateVerify` scheme-dispatch entries; this is where the
-        ///     matched-curve / matched-hash restriction applies.
-        ///   * `ed25519`, `ed448`
-        ///   * `ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87` (NIST FIPS 204)
-        ///   * the ten composite ML-DSA entries (RFC 10073, with the
-        ///     `mldsa-composite` feature): `mldsa65-ecdsa-p384-sha512`,
-        ///     `mldsa87-ecdsa-p384-sha512`, `mldsa87-ed448-shake256`, ... The
-        ///     ECDSA component counts against `min_ec_bits`.
-        ///
-        /// Note the asymmetry for ECDSA: an X.509 chain signature over
-        /// secp256k1 (or any supported-curve / SHA-256-384-512 combination
-        /// that meets the curve floor) verifies under this policy via the
-        /// OID-keyed entries; only the TLS 1.3 `CertificateVerify` path is
-        /// limited to the matched pairs above.
-        ///
-        /// Everything else in [`super::ALGORITHMS`] (SHA-1 RSA, the
-        /// scheme-less secp256k1 / cross-hash ECDSA pair entries, SLH-DSA,
-        /// ...) is one-line opt-in via [`Self::permit`].
+        /// Allows RSA PKCS#1 with SHA-256 and SHA-384, RSA-PSS and ECDSA
+        /// with SHA-256/384/512, and Ed25519. X.509 chain signatures can
+        /// also use RSA PKCS#1 with SHA-512. The default key floors are
+        /// 2048 bits for RSA and 256 bits for the ECDSA group order.
         pub fn modern() -> Self {
             let permitted_ids = [
                 "rsa-pkcs1-sha256",
@@ -364,19 +276,6 @@ mod policy {
                 "ecdsa-secp384r1-sha384",
                 "ecdsa-secp521r1-sha512",
                 "ed25519",
-                "ml-dsa-44",
-                "ml-dsa-65",
-                "ml-dsa-87",
-                // Composite ML-DSA (RFC 10073). Absent from the registry
-                // (and so skipped below) without `mldsa-composite`. The
-                // ECDSA half is floored by `min_ec_bits` like plain ECDSA.
-                "mldsa44-ed25519-sha512",
-                "mldsa44-ecdsa-p256-sha256",
-                "mldsa65-ecdsa-p256-sha512",
-                "mldsa65-ecdsa-p384-sha512",
-                "mldsa65-ed25519-sha512",
-                "mldsa87-ecdsa-p384-sha512",
-                "mldsa87-ecdsa-p521-sha512",
             ];
             let mut permitted = Vec::new();
             for id in permitted_ids {
@@ -387,7 +286,7 @@ mod policy {
             SignaturePolicy {
                 permitted,
                 chain_sha512_rsa: true,
-                min_rsa_bits: 2048,
+                min_rsa_bits: DEFAULT_MIN_RSA_BITS,
                 min_ec_bits: 256,
                 allow_binary_curves: false,
             }
@@ -401,7 +300,7 @@ mod policy {
             SignaturePolicy {
                 permitted: Vec::new(),
                 chain_sha512_rsa: false,
-                min_rsa_bits: 2048,
+                min_rsa_bits: DEFAULT_MIN_RSA_BITS,
                 min_ec_bits: 256,
                 allow_binary_curves: false,
             }
@@ -442,24 +341,14 @@ mod policy {
             self
         }
 
-        /// Overrides the EC curve-strength floor (bit length of the curve's
-        /// group order; see [`Self::min_ec_bits`]). `with_min_ec_bits(224)`
-        /// admits P-224 and brainpoolP224r1 chain signatures; 160 admits
-        /// every `legacy-ec` prime curve. The floor never admits a
-        /// binary-field curve by itself: those also need
-        /// [`with_binary_curves`](Self::with_binary_curves).
+        /// Overrides the minimum bit length of the ECDSA group order.
         pub fn with_min_ec_bits(mut self, bits: u32) -> Self {
             self.min_ec_bits = bits;
             self
         }
 
-        /// Sets whether ECDSA keys on a `legacy-ec` binary-field curve are
-        /// acceptable (see [`Self::allow_binary_curves`]; `false` by
-        /// default). The [`min_ec_bits`](Self::min_ec_bits) floor still
-        /// applies: `with_binary_curves(true)` alone admits the eleven binary
-        /// curves of 256-bit order or more (sect283k1 ... sect571r1,
-        /// c2pnb272w1 ... c2tnb431r1); the smaller ones need the floor
-        /// lowered as well (`with_min_ec_bits(112)` admits all of them).
+        /// Sets the policy flag for binary-field curves. The built-in
+        /// signature algorithms provide prime-field ECDSA.
         pub fn with_binary_curves(mut self, allow: bool) -> Self {
             self.allow_binary_curves = allow;
             self
@@ -467,7 +356,7 @@ mod policy {
 
         /// `true` if `algo` is on the whitelist and `spki`'s parameters meet
         /// the key-size floors: `min_rsa_bits` for an RSA entry,
-        /// `min_ec_bits` for an ECDSA / SM2 one, and - for an ECDSA key on a
+        /// `min_ec_bits` for an ECDSA one, and - for an ECDSA key on a
         /// binary-field curve - only when `allow_binary_curves` is set. An
         /// EC entry whose SPKI it cannot read reports no curve size and is
         /// not floored here - it fails at verify time instead.
@@ -674,10 +563,7 @@ mod tests {
     /// verifies the certificate under its own subject key (for
     /// `id-RSASSA-PSS`, the entry the signature's parameters select), and
     /// the default `modern()` policy's verdict on that entry is the
-    /// documented one:
-    /// every NIST/Ed/ML-DSA signer is permitted, secp256k1 and Brainpool
-    /// chain signatures ride the OID-keyed `ecdsa-with-sha*` entries (so
-    /// they are permitted too), and SLH-DSA is opt-in only.
+    /// documented one for each built-in signer.
     #[test]
     fn every_cert_signer_verifies_through_registry_and_policy() {
         use crate::ec::{BoxedEcdsaPrivateKey, CurveId, Ed25519PrivateKey};

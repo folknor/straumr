@@ -88,7 +88,7 @@ pub struct Ps256Signer(BoxedRsaPrivateKey);
 
 impl Ps256Signer {
     fn checked(key: BoxedRsaPrivateKey) -> Result<Self, Error> {
-        if key.modulus().bit_len() < 2048 {
+        if key.modulus().bit_len() < crate::signature_registry::DEFAULT_MIN_RSA_BITS as usize {
             return Err(Error::UnsupportedAlgorithm);
         }
         Ok(Self(key))

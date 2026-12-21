@@ -47,7 +47,7 @@ impl<D: Digest> Hmac<D> {
             let mut hashed = D::digest(key);
             let h = hashed.as_ref();
             buf[..h.len()].copy_from_slice(h);
-            super::zeroize::zero_bytes(hashed.as_mut());
+            crate::zeroize::Zeroize::zeroize(hashed.as_mut());
         } else {
             buf[..key.len()].copy_from_slice(key);
         }
@@ -69,9 +69,9 @@ impl<D: Digest> Hmac<D> {
         // K' and both pad blocks are trivially key-equivalent - `K' ^ ipad` is
         // one XOR away from K' - so leaving them in the constructor's stack
         // frame would defeat the careful `Drop` on `inner`/`outer` below.
-        super::zeroize::zero_bytes(block.as_mut());
-        super::zeroize::zero_bytes(ipad_block.as_mut());
-        super::zeroize::zero_bytes(opad_block.as_mut());
+        crate::zeroize::Zeroize::zeroize(block.as_mut());
+        crate::zeroize::Zeroize::zeroize(ipad_block.as_mut());
+        crate::zeroize::Zeroize::zeroize(opad_block.as_mut());
 
         Hmac { inner, outer }
     }
@@ -106,7 +106,7 @@ impl<D: Digest> Hmac<D> {
         outer.update(inner.as_ref());
         // The inner digest is keyed intermediate state (H(K ^ ipad || m)),
         // not the tag; wipe it once it has been folded into the outer hash.
-        super::zeroize::zero_bytes(inner.as_mut());
+        crate::zeroize::Zeroize::zeroize(inner.as_mut());
         outer.finalize()
     }
 
@@ -121,7 +121,7 @@ impl<D: Digest> Hmac<D> {
         let ok = tag.as_ref().ct_eq(expected);
         // The recomputed tag is exactly what a forger wants; don't let it
         // drop in the clear.
-        super::zeroize::zero_bytes(tag.as_mut());
+        crate::zeroize::Zeroize::zeroize(tag.as_mut());
         ok
     }
 

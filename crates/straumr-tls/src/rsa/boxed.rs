@@ -13,15 +13,15 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::blinding::BlindingCache;
 use super::emsa::{self, RawPrivate, RawPublic};
 use super::{Error, Pkcs1Digest, PssShake};
 use crate::bignum::{BoxedMontModulus, BoxedUint};
 use crate::ct::ConstantTimeEq;
-use crate::hash::{Digest, HmacSha256, Sha256};
+use crate::hash::{Digest, HmacSha256};
 #[cfg(test)]
 use crate::rng::CryptoRng;
 use crate::rng::RngCore;
+use crate::rsa::blinding::BlindingCache;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 /// A runtime-sized RSA public key.
@@ -122,7 +122,7 @@ impl Clone for BoxedRsaPrivateKey {
             blinding_seed: self.blinding_seed,
             blind_counter: AtomicU32::new(self.blind_counter.load(Ordering::Relaxed)),
             // Fresh salt: a clone must not replay the original's blinders.
-            blind_salt: super::keys::fresh_blind_salt(),
+            blind_salt: crate::rsa::blinding::instance_salt(),
             // Likewise an empty blinding cache.
             blind_cache: BlindingCache::new(self.mont.limbs()),
         }
@@ -189,19 +189,7 @@ fn derive_blinding_boxed(primes: &[&BoxedUint], d: &BoxedUint) -> (Option<BoxedU
         Some(phi.sub(&one))
     };
 
-    let mut h = Sha256::new();
-    h.update(b"purecrypto-rsa-blinding-seed-v1");
-    // Serialize `d` at the fixed width of its limb storage: sizing it by
-    // `bit_len()` would make the hashed length (and the top-down limb scan)
-    // depend on the leading zero bits of the private exponent.
-    let mut d_bytes = d.to_be_bytes(d.limbs() * 8);
-    h.update(&d_bytes);
-    // `d_bytes` is the private exponent in the clear: wipe it before the
-    // `Vec` is freed.
-    super::wipe(&mut d_bytes);
-    let digest = h.finalize();
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(digest.as_ref());
+    let seed = crate::rsa::blinding::derive_seed(d.as_limbs());
     (phi_n_minus_1, seed)
 }
 
@@ -400,7 +388,7 @@ fn derive_blinder_boxed(
     // The blinder is as secret as the private exponent it masks: wipe the
     // byte form now that it lives in `r_raw` (a `BoxedUint`, which zeroizes
     // itself on drop).
-    super::wipe(&mut blinder_bytes);
+    crate::zeroize::Zeroize::zeroize(&mut blinder_bytes[..]);
     let r = mont.reduce(&r_raw);
     // The blinder is secret: replace the two degenerate values by a masked
     // select rather than an early-exit compare.
@@ -691,7 +679,7 @@ fn raw_private_checked_boxed(key: &BoxedRsaPrivateKey, c: &BoxedUint) -> Option<
     // One counter bump per private operation. `Relaxed` is enough: the value
     // only has to differ between operations, it orders nothing else.
     let nonce = key.blind_counter.fetch_add(1, Ordering::Relaxed);
-    let salt = super::keys::per_op_blind_salt(&key.blind_salt);
+    let salt = crate::rsa::blinding::per_op_salt(&key.blind_salt);
     let Some(crt) = key.crt.as_deref() else {
         return Some(raw_private_full_width(key, nonce, &salt, c));
     };
@@ -929,7 +917,7 @@ fn raw_input_be(k: usize, n: &BoxedUint, input: &[u8]) -> Result<Vec<u8>, Error>
     let mut buf = vec![0u8; k];
     buf[k - input.len()..].copy_from_slice(input);
     if !emsa::ct_lt_be(&buf, &n.to_be_bytes(k)) {
-        super::wipe(&mut buf);
+        crate::zeroize::Zeroize::zeroize(&mut buf[..]);
         return Err(Error::MessageTooLong);
     }
     Ok(buf)
@@ -1163,7 +1151,7 @@ impl BoxedRsaPrivateKey {
             crt: None,
             blinding_seed,
             blind_counter: AtomicU32::new(0),
-            blind_salt: super::keys::fresh_blind_salt(),
+            blind_salt: crate::rsa::blinding::instance_salt(),
             blind_cache: BlindingCache::new(k.div_ceil(8)),
         }
     }
@@ -1244,7 +1232,7 @@ impl BoxedRsaPrivateKey {
             crt,
             blinding_seed,
             blind_counter: AtomicU32::new(0),
-            blind_salt: super::keys::fresh_blind_salt(),
+            blind_salt: crate::rsa::blinding::instance_salt(),
             blind_cache: BlindingCache::new(k.div_ceil(8)),
         }
     }
@@ -1542,7 +1530,7 @@ impl BoxedRsaPrivateKey {
         let c = BoxedUint::from_be_bytes(&buf);
         // `buf` held the input, which can be secret (a raw "private
         // encryption" of a message); `c` wipes itself on drop.
-        super::wipe(&mut buf);
+        crate::zeroize::Zeroize::zeroize(&mut buf[..]);
         let m = raw_private_checked_boxed(self, &c).ok_or(Error::InvalidKey)?;
         Ok(m.to_be_bytes(self.k))
     }
@@ -1678,7 +1666,7 @@ impl RawPrivate for BoxedRsaPrivateKey {
         buf.copy_from_slice(&out);
         // `out` is the raw private-op result (decrypted EM / signature
         // representative): wipe the temporary before its Vec is freed.
-        super::wipe(&mut out);
+        crate::zeroize::Zeroize::zeroize(&mut out[..]);
     }
 }
 
@@ -2127,13 +2115,13 @@ impl BoxedRsaPrivateKey {
 
     /// Encrypts the PKCS#8 encoding under PBES2 (RFC 5958 §3 + RFC 8018
     /// §6.2) with caller-supplied parameters, returning the DER-encoded
-    /// `EncryptedPrivateKeyInfo`.
+    /// `EncryptedPrivateKeyInfo`. Errors as [`crate::kdf::pbes2::encrypt`].
     pub fn to_pkcs8_der_encrypted(
         &self,
         password: &[u8],
         params: &crate::kdf::pbes2::Pbes2Params,
         rng: &mut impl crate::rng::RngCore,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>, crate::kdf::pbes2::Error> {
         crate::kdf::pbes2::encrypt(
             &crate::zeroize::Zeroizing::new(self.to_pkcs8_der()),
             password,
@@ -2149,7 +2137,7 @@ impl BoxedRsaPrivateKey {
         password: &[u8],
         params: &crate::kdf::pbes2::Pbes2Params,
         rng: &mut impl crate::rng::RngCore,
-    ) -> alloc::string::String {
+    ) -> Result<alloc::string::String, crate::kdf::pbes2::Error> {
         crate::kdf::pbes2::encrypt_pem(
             &crate::zeroize::Zeroizing::new(self.to_pkcs8_der()),
             password,
@@ -2677,7 +2665,9 @@ mod tests {
             cipher: crate::kdf::pbes2::CipherChoice::Aes256Gcm,
             salt_len: 16,
         };
-        let pem = sk.to_pkcs8_pem_encrypted(b"swordfish", &params, &mut rng);
+        let pem = sk
+            .to_pkcs8_pem_encrypted(b"swordfish", &params, &mut rng)
+            .unwrap();
         assert!(pem.starts_with("-----BEGIN ENCRYPTED PRIVATE KEY-----\n"));
         assert!(
             pem.trim_end()
@@ -2712,7 +2702,9 @@ mod tests {
             cipher: crate::kdf::pbes2::CipherChoice::Aes256Cbc,
             salt_len: 16,
         };
-        let der = sk.to_pkcs8_der_encrypted(b"pass", &params, &mut rng);
+        let der = sk
+            .to_pkcs8_der_encrypted(b"pass", &params, &mut rng)
+            .unwrap();
         let parsed = BoxedRsaPrivateKey::from_pkcs8_der_encrypted(&der, b"pass").unwrap();
         assert_eq!(parsed.to_pkcs1_der(), sk.to_pkcs1_der());
     }
@@ -3845,7 +3837,7 @@ stHJrkevmapsUcI1zWxYKH/5C4VKRT7+Tk4P1cVTH8GmOuJQdXAMP6sCAwEAAQ==
     /// empty.
     #[test]
     fn cached_blinding_through_refreshes() {
-        use super::super::blinding::REFRESH_INTERVAL;
+        use crate::rsa::blinding::REFRESH_INTERVAL;
         let key = gen_small_key(b"blinding-cache");
         let pk = key.public_key();
         let sig0 = key.sign_pkcs1v15::<Sha256>(b"cache").unwrap();
@@ -3878,7 +3870,7 @@ stHJrkevmapsUcI1zWxYKH/5C4VKRT7+Tk4P1cVTH8GmOuJQdXAMP6sCAwEAAQ==
     /// across a refresh; and consecutive pairs differ.
     #[test]
     fn cached_blinding_pairs_are_consistent() {
-        use super::super::blinding::REFRESH_INTERVAL;
+        use crate::rsa::blinding::REFRESH_INTERVAL;
         let key = gen_small_key(b"blinding-pairs");
         let crt = key.crt.as_deref().unwrap();
         let mont = &key.mont;

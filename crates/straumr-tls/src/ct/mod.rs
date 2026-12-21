@@ -9,14 +9,13 @@
 //! [`ConditionallySelectable`] pattern, reimplemented from scratch with no
 //! external dependencies, and is close enough to the `subtle` crate to replace
 //! it. One deliberate difference: [`ConditionallySelectable::conditional_select`]
-//! returns `a` when the choice is true (`subtle` returns `b`); see
-//! [`ConditionallySelectable::conditional_select_b_if_true`] for the `subtle`
-//! order.
+//! returns `a` when the choice is true (`subtle` returns `b`).
 //!
 //! # What "constant time" means here
 //!
 //! These routines avoid secret-dependent branches and table indexing at the
-//! source level, and apply [`core::hint::black_box`] as an optimization barrier.
+//! source level, and pass every secret-derived mask through the one
+//! optimisation barrier in [`barrier`].
 //!
 //! Converting a [`Choice`] into a plain [`bool`] is the one deliberately
 //! *variable-time* operation - do it only once a value is no longer secret.
@@ -35,6 +34,7 @@ pub(crate) fn declassify_value<T: Copy>(value: T) -> T {
     value
 }
 
+pub(crate) mod barrier;
 mod eq;
 mod ord;
 mod select;
@@ -90,9 +90,7 @@ impl From<u8> for Choice {
         // and 0 for `x == 0`, with no data-dependent branch on `value`. The
         // barrier keeps LLVM from folding the bit back into whatever
         // comparison produced it and lowering the consumer to a branch.
-        Choice(core::hint::black_box(
-            ((value | value.wrapping_neg()) >> 7) & 1,
-        ))
+        Choice(barrier::opaque(u64::from(((value | value.wrapping_neg()) >> 7) & 1)) as u8)
     }
 }
 

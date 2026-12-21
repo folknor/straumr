@@ -1007,12 +1007,13 @@ impl BoxedEcdsaPrivateKey {
 
     /// Encrypts the PKCS#8 encoding under PBES2 (RFC 5958 §3 + RFC 8018 §6.2)
     /// with caller-supplied parameters, returning the DER `EncryptedPrivateKeyInfo`.
+    /// Errors as [`crate::kdf::pbes2::encrypt`].
     pub fn to_pkcs8_der_encrypted(
         &self,
         password: &[u8],
         params: &crate::kdf::pbes2::Pbes2Params,
         rng: &mut impl crate::rng::RngCore,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>, crate::kdf::pbes2::Error> {
         let der = Zeroizing::new(self.to_pkcs8_der());
         crate::kdf::pbes2::encrypt(&der, password, params, rng)
     }
@@ -1024,7 +1025,7 @@ impl BoxedEcdsaPrivateKey {
         password: &[u8],
         params: &crate::kdf::pbes2::Pbes2Params,
         rng: &mut impl crate::rng::RngCore,
-    ) -> alloc::string::String {
+    ) -> Result<alloc::string::String, crate::kdf::pbes2::Error> {
         let der = Zeroizing::new(self.to_pkcs8_der());
         crate::kdf::pbes2::encrypt_pem(&der, password, params, rng)
     }
@@ -1169,10 +1170,7 @@ mod tests {
     use crate::rng::HmacDrbg;
 
     fn from_hex(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
+        crate::test_util::from_hex_vec(s)
     }
 
     // RFC 6979 A.2.5 - P-256, SHA-256, message "sample".
@@ -1465,14 +1463,18 @@ x2dqVh/sT12MnE=\n\
             salt_len: 16,
         };
         // PEM round-trip.
-        let pem = sk.to_pkcs8_pem_encrypted(b"swordfish", &params, &mut rng);
+        let pem = sk
+            .to_pkcs8_pem_encrypted(b"swordfish", &params, &mut rng)
+            .unwrap();
         assert!(pem.starts_with("-----BEGIN ENCRYPTED PRIVATE KEY-----"));
         let parsed = BoxedEcdsaPrivateKey::from_pkcs8_pem_encrypted(&pem, b"swordfish").unwrap();
         assert_eq!(parsed.public_key().to_sec1(), sk.public_key().to_sec1());
         // Wrong password is rejected.
         assert!(BoxedEcdsaPrivateKey::from_pkcs8_pem_encrypted(&pem, b"wrong").is_err());
         // DER round-trip.
-        let der = sk.to_pkcs8_der_encrypted(b"swordfish", &params, &mut rng);
+        let der = sk
+            .to_pkcs8_der_encrypted(b"swordfish", &params, &mut rng)
+            .unwrap();
         let parsed_der =
             BoxedEcdsaPrivateKey::from_pkcs8_der_encrypted(&der, b"swordfish").unwrap();
         assert_eq!(parsed_der.public_key().to_sec1(), sk.public_key().to_sec1());

@@ -11,7 +11,6 @@ pub(crate) mod sha512;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod sha_hw;
 mod shake;
-mod zeroize;
 
 pub use hmac::{Hmac, HmacSha256};
 pub use sha1::{Sha1, sha1};

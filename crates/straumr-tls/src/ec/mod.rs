@@ -28,27 +28,34 @@ pub use ed25519::{Ed25519PrivateKey, Ed25519PublicKey, Ed25519Signature};
 pub use x25519::{X25519PrivateKey, X25519PublicKey};
 
 /// Decodes a big-endian hex string of fixed-width curve constants into a
-/// [`Uint`](crate::bignum::Uint).
+/// [`Uint`](crate::bignum::Uint). The crate's one hex decoder for curve
+/// constants.
 ///
-/// The per-curve field modules each used to carry an identical nibble decoder
-/// and byte loop; this is the one shared copy. The input is always a hardcoded,
-/// even-length, valid-hex curve constant of at most `LIMBS * 8` bytes, so a
-/// malformed digit decodes as a zero nibble rather than erroring.
+/// # Panics
+///
+/// On a non-hex digit, an odd length, or more than `LIMBS * 8` bytes. The
+/// callers are `const` items, so a typo in a curve constant is a compile
+/// error, not a wrong curve.
 pub(crate) const fn uint_from_be_hex<const LIMBS: usize>(hex: &str) -> crate::bignum::Uint<LIMBS> {
     const fn nibble(c: u8) -> u8 {
         match c {
             b'0'..=b'9' => c - b'0',
             b'a'..=b'f' => c - b'a' + 10,
             b'A'..=b'F' => c - b'A' + 10,
-            _ => 0,
+            _ => panic!("curve constant: non-hex digit"),
         }
     }
     let h = hex.as_bytes();
-    debug_assert!(h.len().is_multiple_of(2), "hex must have even length");
+    assert!(h.len().is_multiple_of(2), "curve constant: odd hex length");
     let n = h.len() / 2;
+    assert!(n <= LIMBS * 8, "curve constant: wider than the Uint");
     // Decode into a stack buffer wide enough for every curve here (P-521 is the
     // widest at 66 bytes); `from_be_bytes` left-pads into the `Uint<LIMBS>`.
     let mut bytes = [0u8; 72];
+    assert!(
+        n <= bytes.len(),
+        "curve constant: wider than the decode buffer"
+    );
     let mut i = 0;
     while i < n {
         bytes[i] = (nibble(h[2 * i]) << 4) | nibble(h[2 * i + 1]);

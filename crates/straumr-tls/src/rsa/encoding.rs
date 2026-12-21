@@ -251,7 +251,7 @@ impl<const LIMBS: usize> RsaPublicKey<LIMBS> {
         reader.finish()?;
         validate_modulus_width(&n)?;
         validate_public_exponent(&n, &e)?;
-        Ok(RsaPublicKey::new(n, e))
+        RsaPublicKey::new(n, e).ok_or(Error::Malformed)
     }
 
     /// Encodes the key as a PKCS#1 PEM document (`-----BEGIN RSA PUBLIC KEY-----`).
@@ -478,13 +478,13 @@ impl<const LIMBS: usize> RsaPrivateKey<LIMBS> {
 
     /// Encrypts the PKCS#8 encoding under PBES2 (RFC 5958 §3 + RFC 8018
     /// §6.2) with caller-supplied parameters, returning the DER-encoded
-    /// `EncryptedPrivateKeyInfo`.
+    /// `EncryptedPrivateKeyInfo`. Errors as [`crate::kdf::pbes2::encrypt`].
     pub fn to_pkcs8_der_encrypted(
         &self,
         password: &[u8],
         params: &crate::kdf::pbes2::Pbes2Params,
         rng: &mut impl crate::rng::RngCore,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>, crate::kdf::pbes2::Error> {
         crate::kdf::pbes2::encrypt(&Zeroizing::new(self.to_pkcs8_der()), password, params, rng)
     }
 
@@ -495,7 +495,7 @@ impl<const LIMBS: usize> RsaPrivateKey<LIMBS> {
         password: &[u8],
         params: &crate::kdf::pbes2::Pbes2Params,
         rng: &mut impl crate::rng::RngCore,
-    ) -> String {
+    ) -> Result<String, crate::kdf::pbes2::Error> {
         crate::kdf::pbes2::encrypt_pem(&Zeroizing::new(self.to_pkcs8_der()), password, params, rng)
     }
 
@@ -1104,7 +1104,7 @@ mod tests {
         let big_e = Uint::<32>::from_be_bytes(&e_raw);
         assert_eq!(big_e.bit_len(), 2000);
         assert!(bool::from(big_e.ct_lt(pk.modulus())));
-        let bad = RsaPublicKey::<32>::new(*pk.modulus(), big_e);
+        let bad = RsaPublicKey::<32>::new(*pk.modulus(), big_e).unwrap();
         assert!(matches!(
             RsaPublicKey::<32>::from_spki_der(&bad.to_spki_der()),
             Err(Error::Malformed)

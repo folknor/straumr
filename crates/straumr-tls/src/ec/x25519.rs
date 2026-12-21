@@ -402,14 +402,7 @@ mod tests {
     }
 
     fn hex32(s: &str) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        let h = s.as_bytes();
-        for i in 0..32 {
-            let hi = (h[2 * i] as char).to_digit(16).unwrap() as u8;
-            let lo = (h[2 * i + 1] as char).to_digit(16).unwrap() as u8;
-            out[i] = (hi << 4) | lo;
-        }
-        out
+        crate::test_util::from_hex(s)
     }
 
     #[test]

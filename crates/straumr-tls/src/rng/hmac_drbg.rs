@@ -5,7 +5,7 @@
     reason = "limb, lane and byte arithmetic: each truncation takes the low bits on purpose"
 )]
 
-use super::{CryptoRng, RngCore};
+use super::{CryptoRng, RngCore, RngError};
 use crate::hash::{Digest, Hmac};
 
 /// HMAC-DRBG instantiated with hash function `D`.
@@ -239,6 +239,17 @@ impl<D: Digest> RngCore for HmacDrbg<D> {
     fn fill_bytes(&mut self, dest: &mut [u8]) {
         self.generate(dest, &[]);
     }
+
+    /// The fallible draw: an exhausted reseed interval is
+    /// [`RngError::Unavailable`] rather than the panic of [`generate`](Self::generate).
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
+        let requests = dest.len().div_ceil(MAX_BYTES_PER_REQUEST).max(1) as u64;
+        if self.reseed_counter.saturating_add(requests) > RESEED_INTERVAL {
+            return Err(RngError::Unavailable);
+        }
+        self.generate(dest, &[]);
+        Ok(())
+    }
 }
 
 impl<D: Digest> CryptoRng for HmacDrbg<D> {}
@@ -247,6 +258,15 @@ impl<D: Digest> CryptoRng for HmacDrbg<D> {}
 mod tests {
     use super::*;
     use crate::hash::Sha256;
+
+    #[test]
+    fn try_fill_reports_exhausted_reseed_interval() {
+        let mut d = HmacDrbg::<Sha256>::new(b"entropy-entropy-entropy", b"nonce", &[]);
+        d.reseed_counter = RESEED_INTERVAL - 1;
+        let mut out = [0u8; 16];
+        assert_eq!(d.try_fill_bytes(&mut out), Ok(()));
+        assert_eq!(d.try_fill_bytes(&mut out), Err(RngError::Unavailable));
+    }
     use crate::test_util::from_hex;
 
     #[test]

@@ -141,18 +141,15 @@ fn sbb(a: Limb, b: Limb, borrow: Limb) -> (Limb, Limb) {
 }
 
 /// All-ones when `bit` is 1, all-zeros when 0 (`bit ∈ {0, 1}`). The field
-/// kernels apply it with plain `&`/`^` across the limbs, the discipline of
-/// the native P-256 field (`p256_field::mask_from_bit`); a `black_box`
-/// here would be a compiler barrier inside every multiplication (measured
-/// +12% at 6 limbs, +30% at 9), so only the point-table gather, which runs
-/// once per window, pays for an opaque mask.
+/// kernels derive it once per decision and apply it with plain `&`/`^`
+/// across the limbs, the discipline of the native P-256 field.
 #[inline(always)]
 fn mask(bit: Limb) -> Limb {
     // Barrier: the bit is a borrow or carry out of a secret operand, and
     // without it LLVM lowers the masked select that follows into a
     // conditional move or branch on that bit (the Valgrind harness flags
     // both). Measured at a few percent on the field kernels.
-    core::hint::black_box(bit.wrapping_neg())
+    crate::ct::barrier::mask_from_bit(bit)
 }
 
 /// Montgomery multiplication `a·b·R⁻¹ mod m` (CIOS) for `a, b < m`, with the
@@ -307,7 +304,7 @@ impl<const L: usize> Point<L> {
         let mut y = [0 as Limb; L];
         let mut z = [0 as Limb; L];
         for (j, entry) in table.iter().enumerate() {
-            let hit = core::hint::black_box(mask(j.ct_eq(&digit).unwrap_u8() as Limb));
+            let hit = mask(j.ct_eq(&digit).unwrap_u8() as Limb);
             let (ex, ey, ez) = (entry.x.as_limbs(), entry.y.as_limbs(), entry.z.as_limbs());
             for i in 0..L {
                 x[i] |= ex[i] & hit;

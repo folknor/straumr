@@ -31,15 +31,6 @@ pub use emsa::PssShake;
 /// exponents are 3, 17, or 65537; 256 bits is far above anything legitimate.
 pub(crate) const MAX_RSA_EXPONENT_BITS: usize = 256;
 
-/// Best-effort wipe of a buffer that held secret material (a decrypted
-/// encoded message, a blinder, a raw private-op output) before it is
-/// dropped, via [`crate::zeroize::Zeroize`] (volatile stores plus a compiler
-/// fence, so LLVM cannot elide the stores as dead).
-#[inline]
-pub(crate) fn wipe(buf: &mut [u8]) {
-    crate::zeroize::Zeroize::zeroize(buf);
-}
-
 /// Errors produced by RSA operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
