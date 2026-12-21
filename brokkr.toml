@@ -17,8 +17,8 @@ project = "straumr"
 [[check]]
 name = "all"
 packages = [
-    "straumr",
     "straumr-diagnostics",
+    "straumr-family-tests",
     "straumr-http",
     "straumr-http-core",
     "straumr-proxy",
@@ -30,13 +30,6 @@ packages = [
 ]
 features = [
     "straumr-diagnostics/observer", "straumr-diagnostics/log",
-    "straumr/tls", "straumr/server", "straumr/http-core", "straumr/http", "straumr/ws",
-    "straumr/proxy", "straumr/sftp", "straumr/tokio", "straumr/ureq",
-    "straumr/pac", "straumr/futures-io", "straumr/ws-dial", "straumr/native-roots",
-    "straumr/webpki-roots", "straumr/server-tls", "straumr/system-trust",
-    "straumr/web", "straumr/json", "straumr/form", "straumr/multipart",
-    "straumr/files", "straumr/compression", "straumr/stub",
-    "straumr/public-suffix",
     "straumr-http/high-level-client", "straumr-http/webpki-roots",
     "straumr-http/native-roots", "straumr-http/system-trust",
     "straumr-http/tokio", "straumr-http/public-suffix",

@@ -1,4 +1,4 @@
-use straumr::server::{
+use straumr_server::{
     Response,
     blocking::{BodyError, Config, Decision, Server},
     tls::{Acceptor, Identity},

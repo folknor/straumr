@@ -48,5 +48,17 @@ rustix = { workspace = true, features = ["event", "net"] }
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs"] }
 
+[[example]]
+name = "blocking_server"
+required-features = ["web"]
+
+[[example]]
+name = "async_server"
+required-features = ["web", "tokio"]
+
+[[example]]
+name = "tls_server"
+required-features = ["tls"]
+
 [lints]
 workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "straumr-family-tests"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dev-dependencies]
+straumr-http = { workspace = true, features = ["high-level-client", "tokio"] }
+straumr-proxy = { workspace = true, features = ["http-connector", "tokio"] }
+straumr-server = { workspace = true, features = ["tls", "tokio", "web"] }
+straumr-tls = { workspace = true, features = ["tokio", "ureq"] }
+straumr-ws = { workspace = true, features = ["tokio"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+ureq.workspace = true
+
+[lints]
+workspace = true

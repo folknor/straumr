@@ -1,4 +1,4 @@
-use straumr::http::{Client, Config, Request};
+use straumr_http::{Client, Config, Request};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

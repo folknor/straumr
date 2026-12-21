@@ -1,8 +1,8 @@
 // Compile the examples' connector and upgrade helpers in the family tests
 // through path modules so both entry points exercise the same code.
-#[path = "../examples/support/ureq.rs"]
+#[path = "../../straumr-tls/examples/support/ureq.rs"]
 mod connector;
-#[path = "../examples/support/upgrade.rs"]
+#[path = "../../straumr-server/examples/support/upgrade.rs"]
 mod upgrade;
 
 use std::{
@@ -12,20 +12,18 @@ use std::{
     thread,
     time::Duration,
 };
-use straumr::{
-    http::{self, Body, Method, Protocol, Request, TlsPolicy},
-    proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver},
-    server::{
-        Response,
-        tls::{Acceptor, Identity},
-        web::{self, App, Reply},
-    },
-    tls::{
-        TlsConnector, TlsStream,
-        tls::{self, Connection, RootCertStore},
-    },
-    ws,
+use straumr_http::{self as http, Body, Method, Protocol, Request, TlsPolicy};
+use straumr_proxy::{HttpConnector, ProxyConfig, ProxyConnector, Resolver};
+use straumr_server::{
+    Response,
+    tls::{Acceptor, Identity},
+    web::{self, App, Reply},
 };
+use straumr_tls::{
+    TlsConnector, TlsStream,
+    tls::{self, Connection, RootCertStore},
+};
+use straumr_ws as ws;
 
 const LIMIT: Duration = Duration::from_secs(5);
 static PAYLOAD: &[u8] = &[b'x'; 96 * 1024];
@@ -229,7 +227,6 @@ fn family_ureq_tls() {
     server.join().unwrap();
 }
 
-#[cfg(feature = "tokio")]
 mod asynchronous {
     use super::*;
     use tokio::{

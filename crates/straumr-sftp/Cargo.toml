@@ -21,5 +21,9 @@ straumr-test-support.workspace = true
 proptest = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt", "time", "process", "io-util", "macros", "sync"] }
 
+[[example]]
+name = "sftp_upload"
+required-features = []
+
 [lints]
 workspace = true

@@ -41,7 +41,7 @@ So do not be timid:
 
 | Path | Role |
 |---|---|
-| `crates/straumr` | umbrella, re-exports |
+| `crates/straumr-family-tests` | Unpublished cross-crate integration tests |
 | `crates/straumr-tls` | TLS 1.2 + 1.3, X.509, crypto, trust roots, ureq connector |
 | `crates/straumr-server` | HTTP/1.1 server, web layer, TLS listener, test stub |
 | `crates/straumr-ws` | WebSocket client and server, and dialing |

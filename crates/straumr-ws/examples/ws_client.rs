@@ -1,14 +1,12 @@
-#[path = "support/ws_endpoint.rs"]
-mod ws_endpoint;
-
 use std::time::Duration;
-use straumr::ws::{ClientHandshake, Dialer, blocking};
+use straumr_ws::{ClientHandshake, Dialer, blocking};
 
+const ADDRESS: &str = "127.0.0.1:8081";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dialer = Dialer::new().with_timeout(TIMEOUT);
-    let url = format!("ws://{}/ws", ws_endpoint::ADDRESS);
+    let url = format!("ws://{ADDRESS}/ws");
     let (mut ws, _) = blocking::dial(&url, &ClientHandshake::new(), &dialer)?;
     ws.get_mut().set_read_timeout(Some(TIMEOUT));
     ws.get_mut().set_write_timeout(Some(TIMEOUT));

@@ -1,5 +1,5 @@
 use std::{io, net::TcpListener};
-use straumr::server::{
+use straumr_server::{
     Response,
     web::{App, Config, ContextInfo, serve_connection},
 };

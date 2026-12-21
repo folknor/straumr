@@ -1,5 +1,5 @@
 use std::fs::File;
-use straumr::sftp::{Sftp, SshConfig};
+use straumr_sftp::{Sftp, SshConfig};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();

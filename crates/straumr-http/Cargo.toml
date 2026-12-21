@@ -42,6 +42,7 @@ base64 = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["macros"] }
 async-channel.workspace = true
 straumr-test-support.workspace = true
 straumr-tls = { workspace = true, features = ["client", "server", "webpki-roots", "public-suffix"] }
@@ -51,6 +52,10 @@ proptest = { workspace = true, features = ["std"] }
 [[example]]
 name = "straumr-fetch"
 required-features = ["high-level-client"]
+
+[[example]]
+name = "pooled_client"
+required-features = ["high-level-client", "tokio", "webpki-roots"]
 
 [lints]
 workspace = true

@@ -1,10 +1,8 @@
-use straumr::{
-    server::{
-        Response,
-        web::{App, Reply},
-    },
-    ws::{self, ServerHandshake},
+use straumr_server::{
+    Response,
+    web::{App, Reply},
 };
+use straumr_ws::{self as ws, ServerHandshake};
 
 pub fn echo_route(app: &mut App) {
     app.route("GET", "/ws", 0, |request| async move {

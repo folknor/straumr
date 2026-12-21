@@ -1,5 +1,5 @@
 use std::time::Duration;
-use straumr::tls::TlsConnector;
+use straumr_tls::TlsConnector;
 use ureq::{
     Agent,
     unversioned::{

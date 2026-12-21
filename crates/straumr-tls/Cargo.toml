@@ -47,5 +47,9 @@ serde_json.workspace = true
 # that only works while the standard library has the sole impl.
 ureq = { workspace = true, features = ["json"]}
 
+[[example]]
+name = "https_get"
+required-features = ["ureq", "webpki-roots"]
+
 [lints]
 workspace = true
