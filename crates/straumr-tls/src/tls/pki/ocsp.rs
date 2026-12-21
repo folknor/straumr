@@ -105,7 +105,7 @@ pub(crate) fn check_stapled_ocsp_for_issuer(
             &OcspCheckOptions::new(policy).with_time(now),
         )
         .map_err(invalid)?;
-    let issuer_key = crate::x509::AnyPublicKey::from_spki_der(&issuer.spki_der).map_err(invalid)?;
+    let issuer_key = policy.key_from_spki(&issuer.spki_der).map_err(invalid)?;
     // The x509 check verified the response either with the issuer key or,
     // failing that, with the embedded responder's.
     if resp

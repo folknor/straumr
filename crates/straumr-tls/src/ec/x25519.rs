@@ -286,8 +286,9 @@ impl X25519PublicKey {
     }
 }
 
-/// RFC 8410 `id-X25519` algorithm OID (1.3.101.110).
-pub(crate) const X25519_OID: &[u64] = &[1, 3, 101, 110];
+/// RFC 8410 `id-X25519` algorithm OID (1.3.101.110), from the one OID table
+/// in [`crate::x509::oid`].
+pub(crate) const X25519_OID: &[u64] = crate::x509::oid::ID_X25519;
 
 /// PKCS#8 v1 (RFC 8410) private-key serialization. Structurally identical to
 /// Ed25519's, with the `id-X25519` OID and the raw 32-byte scalar.

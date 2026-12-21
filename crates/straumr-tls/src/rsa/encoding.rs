@@ -1,5 +1,6 @@
-//! PKCS#1 (RFC 8017), SPKI (RFC 5280 §4.1.2.7), and PKCS#8 (RFC 5958 §2)
-//! DER/PEM serialization for the const-generic RSA keys.
+//! PKCS#1 (RFC 8017) and PKCS#8 (RFC 5958 §2) DER/PEM serialization for the
+//! const-generic RSA keys. SPKI is not here: `x509::AnyPublicKey` is the one
+//! `SubjectPublicKeyInfo` reader and writer.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -9,15 +10,13 @@ use crate::bignum::Uint;
 #[cfg(test)]
 use crate::ct::ConstantTimeLess;
 use crate::der::{
-    Error, Reader, encode_bit_string, encode_integer, encode_null, encode_sequence, oid_tlv,
-    parse_oid, pem_decode, pem_encode,
+    Error, Reader, encode_integer, encode_null, encode_sequence, oid_tlv, parse_oid, pem_decode,
+    pem_encode,
 };
 use crate::zeroize::Zeroizing;
 
 const PUBLIC_LABEL: &str = "RSA PUBLIC KEY";
 const PRIVATE_LABEL: &str = "RSA PRIVATE KEY";
-#[cfg(test)]
-const SPKI_LABEL: &str = "PUBLIC KEY";
 const PKCS8_LABEL: &str = "PRIVATE KEY";
 
 /// DER OID arcs for `rsaEncryption` (RFC 3279 §2.3.1), from the one OID
@@ -133,58 +132,6 @@ impl<const LIMBS: usize> RsaPublicKey<LIMBS> {
     /// Decodes a PKCS#1 PEM public key.
     pub fn from_pkcs1_pem(pem: &str) -> Result<Self, Error> {
         Self::from_pkcs1_der(&pem_decode(pem, PUBLIC_LABEL)?)
-    }
-
-    /// Encodes the key as an X.509 `SubjectPublicKeyInfo` (SPKI) DER
-    /// structure (RFC 5280 §4.1.2.7). The AlgorithmIdentifier is
-    /// `rsaEncryption` (OID `1.2.840.113549.1.1.1`) with explicit `NULL`
-    /// parameters (RFC 3279 §2.3.1); the BIT STRING body is the PKCS#1
-    /// `RSAPublicKey` DER produced by [`to_pkcs1_der`](Self::to_pkcs1_der).
-    pub fn to_spki_der(&self) -> Vec<u8> {
-        encode_sequence(
-            &[
-                rsa_encryption_algid(),
-                encode_bit_string(&self.to_pkcs1_der()),
-            ]
-            .concat(),
-        )
-    }
-
-    #[cfg(test)]
-    /// Encodes the key as a PEM `-----BEGIN PUBLIC KEY-----` document
-    /// (RFC 7468). Distinct from the legacy `RSA PUBLIC KEY` label which
-    /// carries a bare PKCS#1 body.
-    pub fn to_spki_pem(&self) -> String {
-        pem_encode(SPKI_LABEL, &self.to_spki_der())
-    }
-
-    /// Parses an X.509 `SubjectPublicKeyInfo` (SPKI) DER structure for an
-    /// RSA public key. Validates that the algorithm OID is `rsaEncryption`,
-    /// the parameters field is an explicit `NULL` (strict per RFC 3279
-    /// §2.3.1 / fix H-7), and the inner BIT STRING decodes as a valid
-    /// PKCS#1 `RSAPublicKey`.
-    pub fn from_spki_der(der: &[u8]) -> Result<Self, Error> {
-        let mut reader = Reader::new(der);
-        let mut outer = reader.read_sequence()?;
-        let mut algid = outer.read_sequence()?;
-        let alg = parse_oid(algid.read_oid()?)?;
-        if alg.as_slice() != RSA_ENCRYPTION_OID {
-            return Err(Error::Malformed);
-        }
-        algid.read_null()?;
-        algid.finish()?;
-        let key_bits = outer.read_bit_string()?;
-        outer.finish()?;
-        reader.finish()?;
-        Self::from_pkcs1_der(key_bits)
-    }
-
-    #[cfg(test)]
-    /// Parses an SPKI PEM document (`-----BEGIN PUBLIC KEY-----`, RFC 7468).
-    /// The legacy `RSA PUBLIC KEY` PKCS#1 label is **not** accepted here -
-    /// use [`from_pkcs1_pem`](Self::from_pkcs1_pem) for that form.
-    pub fn from_spki_pem(pem: &str) -> Result<Self, Error> {
-        Self::from_spki_der(&pem_decode(pem, SPKI_LABEL)?)
     }
 }
 
@@ -402,22 +349,6 @@ mod tests {
     // ---- SPKI / PKCS#8 round-trip and reject tests ----
 
     #[test]
-    fn const_generic_spki_der_roundtrip() {
-        let pk = rsa_test_key_a().public_key();
-        let der = pk.to_spki_der();
-        assert_eq!(der[0], 0x30);
-        assert_eq!(RsaPublicKey::<32>::from_spki_der(&der).unwrap(), pk);
-    }
-
-    #[test]
-    fn const_generic_spki_pem_roundtrip() {
-        let pk = rsa_test_key_a().public_key();
-        let pem = pk.to_spki_pem();
-        assert!(pem.starts_with("-----BEGIN PUBLIC KEY-----\n"));
-        assert_eq!(RsaPublicKey::<32>::from_spki_pem(&pem).unwrap(), pk);
-    }
-
-    #[test]
     fn const_generic_pkcs8_der_roundtrip() {
         let key = rsa_test_key_a();
         let der = key.to_pkcs8_der();
@@ -435,43 +366,6 @@ mod tests {
         assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----\n"));
         let parsed = RsaPrivateKey::<32>::from_pkcs8_pem(&pem).unwrap();
         assert_eq!(parsed.modulus(), key.modulus());
-    }
-
-    /// Cross-implementation interop: the const-generic SPKI must be
-    /// byte-equal to the boxed-key SPKI for the same underlying RSA
-    /// modulus/exponent pair (and parseable by either parser).
-    #[test]
-    fn const_generic_spki_matches_boxed() {
-        use crate::bignum::BoxedUint;
-        let pk = rsa_test_key_a().public_key();
-        let cg_spki = pk.to_spki_der();
-        let mut nb = [0u8; 256];
-        pk.modulus().write_be_bytes(&mut nb);
-        let mut eb = [0u8; 256];
-        pk.exponent().write_be_bytes(&mut eb);
-        let boxed = BoxedRsaPublicKey::try_new(
-            BoxedUint::from_be_bytes(&nb),
-            BoxedUint::from_be_bytes(&eb),
-        )
-        .unwrap();
-        assert_eq!(cg_spki, boxed.to_spki_der());
-        // And the boxed parser eats the const-generic output.
-        BoxedRsaPublicKey::from_spki_der(&cg_spki).unwrap();
-    }
-
-    #[test]
-    fn const_generic_spki_rejects_non_rsa_oid() {
-        // Ed25519 OID, bare AlgorithmIdentifier.
-        let algid = encode_sequence(&oid_tlv(&[1, 3, 101, 112]));
-        let spki = encode_sequence(&[algid, encode_bit_string(&[0u8; 32])].concat());
-        assert!(RsaPublicKey::<32>::from_spki_der(&spki).is_err());
-    }
-
-    #[test]
-    fn const_generic_spki_rejects_missing_null_params() {
-        let algid = encode_sequence(&oid_tlv(RSA_ENCRYPTION_OID));
-        let spki = encode_sequence(&[algid, encode_bit_string(&[0u8; 16])].concat());
-        assert!(RsaPublicKey::<32>::from_spki_der(&spki).is_err());
     }
 
     #[test]
@@ -512,13 +406,6 @@ mod tests {
                 "version {bad_version:02x?} must be rejected"
             );
         }
-    }
-
-    #[test]
-    fn const_generic_spki_pem_rejects_pkcs1_label() {
-        let pk = rsa_test_key_a().public_key();
-        let pkcs1_pem = pem_encode(PUBLIC_LABEL, &pk.to_pkcs1_der());
-        assert!(RsaPublicKey::<32>::from_spki_pem(&pkcs1_pem).is_err());
     }
 
     // ---- RSA-1: component-level validation on const-generic parse paths ----
@@ -869,7 +756,7 @@ mod tests {
     /// BN-6: a 2000-bit public exponent (`< n`, odd) is rejected by the
     /// const-generic public parsers.
     #[test]
-    fn const_generic_from_spki_der_rejects_oversized_exponent() {
+    fn const_generic_from_pkcs1_der_rejects_oversized_exponent() {
         let pk = rsa_test_key_a().public_key();
         let mut e_raw = [0u8; 250];
         e_raw[0] = 0x80;
@@ -884,11 +771,6 @@ mod tests {
             ]
             .concat(),
         );
-        let spki = encode_sequence(&[rsa_encryption_algid(), encode_bit_string(&pkcs1)].concat());
-        assert!(matches!(
-            RsaPublicKey::<32>::from_spki_der(&spki),
-            Err(Error::Malformed)
-        ));
         assert!(matches!(
             RsaPublicKey::<32>::from_pkcs1_der(&pkcs1),
             Err(Error::Malformed)

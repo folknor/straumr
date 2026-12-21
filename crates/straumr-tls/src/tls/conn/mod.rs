@@ -4778,7 +4778,7 @@ mod tls12_loopback_tests {
             let algo = crate::signature_registry::find_by_tls_scheme(scheme.0)
                 .unwrap_or_else(|| panic!("{scheme:?} offered but unknown to the registry"));
             assert!(
-                policy.permits(algo, &[]),
+                policy.permits_algorithm(algo),
                 "{scheme:?} offered but not permitted by SignaturePolicy::modern()"
             );
         }

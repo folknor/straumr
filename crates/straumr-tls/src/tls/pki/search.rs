@@ -106,7 +106,7 @@ impl Search<'_> {
             return Err(Error::BadCertificate);
         }
         self.roots.check_distrust(&cert)?;
-        check_key(&key, self.policy).map_err(bad)?;
+        self.policy.admit_key(&key).map_err(bad)?;
         crate::x509::CertProfile::TlsPath
             .check_critical_extensions(&cert)
             .map_err(bad)?;

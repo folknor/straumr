@@ -324,13 +324,12 @@ pub(crate) fn sign_certificate_verify<R: RngCore>(
 /// `CertificateVerify` scheme is then checked against this list
 /// (§7.4.8).
 ///
-/// The policy is probed with an empty SPKI: the RSA entries' minimum
-/// modulus size can only be judged against a concrete key, which happens
-/// when the chain is verified.
+/// Only the whitelist is consulted: key sizes can only be judged against a
+/// concrete key, which happens when the chain is verified.
 pub(crate) fn tls12_certificate_request_schemes(policy: &SignaturePolicy) -> Vec<SignatureScheme> {
     let mut out: Vec<SignatureScheme> = Vec::new();
     for algo in crate::signature_registry::ALGORITHMS {
-        if !policy.permits(*algo, &[]) {
+        if !policy.permits_algorithm(*algo) {
             continue;
         }
         for &scheme in algo.tls_schemes() {
@@ -539,15 +538,10 @@ fn verify_with(
     if !form_ok {
         return Err(Error::PeerMisbehaved);
     }
-    // The policy's key-size floors read the SPKI form (a few hundred bytes
-    // re-encoded from the parsed key, walked with the DER reader only); the
-    // verification runs on the parsed key, so an RSA key's Montgomery
-    // context is never rebuilt here.
-    let spki = key.to_spki_der();
-    if !policy.permits(algo, &spki) {
+    if !policy.permits(algo, key) {
         return Err(Error::BadCertificate);
     }
-    match algo.verify_key(key, message, signature) {
+    match algo.verify(key, message, signature) {
         Ok(()) => Ok(()),
         // `UnsupportedAlgorithm` here means the SPKI's key type doesn't match
         // the scheme (e.g. an RSA key against `ecdsa_secp256r1_sha256`).
@@ -689,7 +683,7 @@ mod tests {
             assert_eq!(signature_scheme_for(key), Some(scheme));
             let algo = find_by_tls_scheme(scheme.0).expect("scheme in registry");
             assert!(
-                policy.permits(algo, &pk.to_spki_der()),
+                policy.permits(algo, pk),
                 "modern() must permit {}",
                 algo.id()
             );
@@ -767,16 +761,8 @@ mod tests {
             assert!(pss.is_rsa_pss_pss() && !pss.is_rsa_pss_rsae());
             for s in [rsae, pss] {
                 let algo = find_by_tls_scheme(s.0).unwrap();
-                assert!(
-                    policy.permits(algo, &rsae_key.to_spki_der()),
-                    "{}",
-                    algo.id()
-                );
-                assert!(
-                    policy.permits(algo, &pss_any.to_spki_der()),
-                    "{}",
-                    algo.id()
-                );
+                assert!(policy.permits(algo, &rsae_key), "{}", algo.id());
+                assert!(policy.permits(algo, &pss_any), "{}", algo.id());
             }
             // One PSS signature serves both code points; the key form decides.
             let sig = sign_rsa_pss(&rsa, rsae, &content, &mut rng).unwrap();

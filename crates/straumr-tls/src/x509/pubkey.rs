@@ -397,7 +397,9 @@ impl AnyPublicKey {
     /// [`SignaturePolicy`](crate::signature_registry::SignaturePolicy) gate
     /// (e.g. [`Certificate::verify_signature_with_policy`](crate::x509::Certificate::verify_signature_with_policy)),
     /// whose default RSA floor (2048 bits) still refuses such a key unless
-    /// lowered explicitly.
+    /// lowered explicitly. A caller that will judge the key by a policy
+    /// anyway should parse it with
+    /// [`SignaturePolicy::key_from_spki`](crate::signature_registry::SignaturePolicy::key_from_spki).
     pub fn from_spki_der_with_rsa_policy(der: &[u8], rsa: &RsaPolicy) -> Result<Self, Error> {
         let policy = rsa;
         let rsa = |bits: &[u8]| BoxedRsaPublicKey::from_pkcs1_der_with_policy(bits, policy);
@@ -474,7 +476,7 @@ impl AnyPublicKey {
     /// picks an entry in [`ALGORITHMS`](crate::signature_registry::ALGORITHMS)
     /// (see [`signature_algorithm`](Self::signature_algorithm)), which then
     /// verifies with this key as parsed and the identifier's parameters
-    /// ([`SignatureAlgorithm::verify_key_with_params`](crate::signature_registry::SignatureAlgorithm::verify_key_with_params)).
+    /// ([`SignatureAlgorithm::verify_with_params`](crate::signature_registry::SignatureAlgorithm::verify_with_params)).
     /// RSA signatures are PKCS#1 v1.5 or RSA-PSS (the OID fixes which; the
     /// `RSASSA-PSS-params` fix the digest and salt length); ECDSA
     /// signatures are DER `Ecdsa-Sig-Value`; Ed25519 is raw 64-byte R‖S.
@@ -493,7 +495,7 @@ impl AnyPublicKey {
     /// ([`Certificate::verify_signature_with`](crate::x509::Certificate::verify_signature_with),
     /// the CRL/CSR/OCSP verifiers); none of them impose a strength whitelist.
     /// Callers MUST apply their own policy - the TLS path gates every signature
-    /// through `SignaturePolicy::permits` in `tls::pki::verify` before
+    /// through [`SignaturePolicy::permits`](crate::signature_registry::SignaturePolicy::permits) before
     /// trusting it. Do not treat a successful return as evidence the algorithm
     /// is acceptable.
     pub fn verify(
@@ -505,7 +507,7 @@ impl AnyPublicKey {
         let algo = self
             .signature_algorithm(sig_alg)
             .ok_or(Error::UnsupportedAlgorithm)?;
-        algo.verify_key_with_params(self, msg, sig, sig_alg.params())
+        algo.verify_with_params(self, msg, sig, sig_alg.params())
     }
 
     /// The [`crate::signature_registry`] entry [`verify`](Self::verify)

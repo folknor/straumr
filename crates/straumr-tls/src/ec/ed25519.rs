@@ -28,8 +28,8 @@ use crate::hash::{Digest, Sha512};
 use crate::rng::{CryptoRng, RngCore};
 
 /// The `id-Ed25519` OID (1.3.101.112), used for both the key and the signature
-/// algorithm (RFC 8410).
-pub(crate) const ED25519_OID: &[u64] = &[1, 3, 101, 112];
+/// algorithm (RFC 8410), from the one OID table in [`crate::x509::oid`].
+pub(crate) const ED25519_OID: &[u64] = crate::x509::oid::ID_ED25519;
 
 /// An Ed25519 private key - a 32-byte seed.
 #[derive(Clone)]

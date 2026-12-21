@@ -13,10 +13,9 @@ use super::Error;
 use super::boxed_curve::BoxedCurve;
 use super::curves::CurveId;
 
-/// `id-ecPublicKey` (`1.2.840.10045.2.1`) - the PKCS#8 / SPKI algorithm OID for
-/// elliptic-curve keys. Defined locally because `ec` cannot depend on `x509`
-/// (which depends on `ec`).
-const EC_PUBLIC_KEY_OID: &[u64] = &[1, 2, 840, 10045, 2, 1];
+/// `id-ecPublicKey` (`1.2.840.10045.2.1`) - the PKCS#8 algorithm OID for
+/// elliptic-curve keys, from the one OID table in [`crate::x509::oid`].
+const EC_PUBLIC_KEY_OID: &[u64] = crate::x509::oid::EC_PUBLIC_KEY;
 use crate::bignum::BoxedUint;
 use crate::ct::ConstantTimeLess;
 use crate::hash::{Digest, Hmac};

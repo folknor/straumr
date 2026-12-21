@@ -13,8 +13,9 @@
 //!   * the X.509 `AlgorithmIdentifier` OIDs it matches (a single algorithm
 //!     may match several),
 //!   * the TLS 1.3 `SignatureScheme` code points it implements (often empty),
-//!   * a `verify(spki, message, signature)` method that parses the
-//!     `SubjectPublicKeyInfo` DER, recovers the key, and verifies.
+//!   * a `verify(key, message, signature)` method over an already-parsed
+//!     [`AnyPublicKey`](crate::x509::AnyPublicKey). The SPKI is walked once,
+//!     by [`crate::x509::AnyPublicKey`], and never by an entry.
 //!
 //! The slice is small (≈10-20 entries) and linear scans cost a few nanoseconds
 //! - dwarfed by the actual asymmetric verification. There is no `HashMap`, no
@@ -30,16 +31,29 @@
 //! 2048 bits for RSA and 256 bits for the ECDSA group order. X.509 signature
 //! OIDs select the ECDSA hash independently of the curve. TLS 1.3
 //! `CertificateVerify` schemes bind a curve and hash together.
+//!
+//! # Key admission
+//!
+//! Which keys are acceptable at all has one owner:
+//! [`SignaturePolicy::admit_key`]. A key is parsed under the structural
+//! bounds of [`RsaPolicy::LEGACY`](crate::rsa::RsaPolicy::LEGACY) (sanity
+//! only: 256 to 16384 bits) by [`SignaturePolicy::key_from_spki`], and then
+//! judged by the policy: RSA modulus within `min_rsa_bits` and
+//! [`SignaturePolicy::MAX_RSA_BITS`], ECDSA on a named curve whose group
+//! order meets `min_ec_bits`, Ed25519; nothing else.
 
-use crate::x509::Error;
+mod ec;
+mod rsa;
+
+use crate::x509::{AnyPublicKey, Error, SignatureParams};
 
 pub(crate) const DEFAULT_MIN_RSA_BITS: u32 = 2048;
 
 /// A signature algorithm straumr-tls can verify.
 ///
-/// Implementors are zero-sized types in `src/{rsa,ec}/registry.rs`
-/// that delegate to the primitive's existing `verify` method after parsing the
-/// `SubjectPublicKeyInfo` to recover the key.
+/// Implementors are zero-sized types in this module's `rsa` and `ec`
+/// submodules that delegate to the primitive's `verify` method under an
+/// already-parsed key.
 pub trait SignatureAlgorithm: Sync + 'static {
     /// Stable identifier for whitelisting (e.g. `"ecdsa-secp256r1-sha256"`).
     fn id(&self) -> &'static str;
@@ -54,80 +68,39 @@ pub trait SignatureAlgorithm: Sync + 'static {
     /// chains).
     fn tls_schemes(&self) -> &'static [u16];
 
-    /// Verifies `signature` over `message` under `spki` (the full
-    /// `SubjectPublicKeyInfo` DER, so curve / key parameters travel with the
-    /// key), with the entry's default parameters - for the RSA-PSS entries,
-    /// the TLS 1.3 profile (MGF1 over the entry's digest, salt as long as
-    /// the digest).
-    fn verify(&self, spki: &[u8], message: &[u8], signature: &[u8]) -> Result<(), Error>;
+    /// Verifies `signature` over `message` under `key`, with the entry's
+    /// default parameters - for the RSA-PSS entries, the TLS 1.3 profile
+    /// (MGF1 over the entry's digest, salt as long as the digest). A key of
+    /// another type, an ECDSA key on another curve, or an `id-RSASSA-PSS`
+    /// key whose restriction the entry cannot satisfy is
+    /// [`Error::UnsupportedAlgorithm`].
+    ///
+    /// No key-size policy is applied here: that is
+    /// [`SignaturePolicy::permits`]'s job.
+    fn verify(&self, key: &AnyPublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error>;
 
     /// Like [`verify`](Self::verify), but with the parameters an X.509
-    /// signature `AlgorithmIdentifier` carried
-    /// ([`SignatureParams`](crate::x509::SignatureParams)).
+    /// signature `AlgorithmIdentifier` carried ([`SignatureParams`]).
     ///
     /// Only RSASSA-PSS has parameters that matter (RFC 4055 §3.1): the
     /// `rsa-pss-*` entries verify with the signature's MGF1 digest (any
     /// SHA-2, equal to the message digest or not - RFC 8017 §8.1) and salt
     /// length, after checking that its message digest is the entry's and
     /// its trailer field is 1. Every other entry accepts
-    /// [`SignatureParams::None`](crate::x509::SignatureParams::None) only
-    /// (the default implementation), and every entry refuses parameters
-    /// meant for another algorithm with [`Error::UnsupportedAlgorithm`].
+    /// [`SignatureParams::None`] only (the default implementation), and
+    /// every entry refuses parameters meant for another algorithm with
+    /// [`Error::UnsupportedAlgorithm`].
     fn verify_with_params(
         &self,
-        spki: &[u8],
+        key: &AnyPublicKey,
         message: &[u8],
         signature: &[u8],
-        params: crate::x509::SignatureParams,
+        params: SignatureParams,
     ) -> Result<(), Error> {
         match params {
-            crate::x509::SignatureParams::None => self.verify(spki, message, signature),
+            SignatureParams::None => self.verify(key, message, signature),
             _ => Err(Error::UnsupportedAlgorithm),
         }
-    }
-
-    /// Like [`verify`](Self::verify), under an already-parsed key, with
-    /// the same acceptance rules (a key of another type, or an
-    /// `id-RSASSA-PSS` key whose restriction the entry cannot satisfy,
-    /// is [`Error::UnsupportedAlgorithm`]). The default re-encodes `key`
-    /// as an SPKI and takes the `verify` path; the RSA, ECDSA and EdDSA
-    /// entries override it to verify with the key as parsed - rebuilding
-    /// an RSA key's Montgomery context from its SPKI costs 16-34 µs per
-    /// 2048-bit key, more than the rest of a chain step.
-    fn verify_key(
-        &self,
-        key: &crate::x509::AnyPublicKey,
-        message: &[u8],
-        signature: &[u8],
-    ) -> Result<(), Error> {
-        self.verify(&key.to_spki_der(), message, signature)
-    }
-
-    /// Like [`verify_with_params`](Self::verify_with_params), under an
-    /// already-parsed key; see [`verify_key`](Self::verify_key).
-    fn verify_key_with_params(
-        &self,
-        key: &crate::x509::AnyPublicKey,
-        message: &[u8],
-        signature: &[u8],
-        params: crate::x509::SignatureParams,
-    ) -> Result<(), Error> {
-        match params {
-            crate::x509::SignatureParams::None => self.verify_key(key, message, signature),
-            _ => self.verify_with_params(&key.to_spki_der(), message, signature, params),
-        }
-    }
-
-    /// For policy decisions: RSA modulus length in bits. `None` for non-RSA
-    /// algorithms.
-    fn rsa_modulus_bits(&self, _spki: &[u8]) -> Option<u32> {
-        None
-    }
-
-    /// Bit length of the ECDSA group order named by a supported SPKI.
-    /// Returns `None` for non-EC algorithms and unsupported SPKIs.
-    fn ec_curve_bits(&self, _spki: &[u8]) -> Option<u32> {
-        None
     }
 }
 
@@ -135,42 +108,42 @@ pub trait SignatureAlgorithm: Sync + 'static {
 /// is small so this is cheap.
 pub static ALGORITHMS: &[&'static dyn SignatureAlgorithm] = &[
     // Legacy SHA-1 / RSA - opt-in only.
-    &crate::rsa::registry::Pkcs1Sha1,
-    &crate::rsa::registry::Pkcs1Sha256,
-    &crate::rsa::registry::Pkcs1Sha384,
-    &crate::rsa::registry::Pkcs1Sha512,
-    &crate::rsa::registry::PssRsaeSha256,
-    &crate::rsa::registry::PssRsaeSha384,
-    &crate::rsa::registry::PssRsaeSha512,
+    &rsa::Pkcs1Sha1,
+    &rsa::Pkcs1Sha256,
+    &rsa::Pkcs1Sha384,
+    &rsa::Pkcs1Sha512,
+    &rsa::PssRsaeSha256,
+    &rsa::PssRsaeSha384,
+    &rsa::PssRsaeSha512,
     // RSA-PSS with a PSS-key-restricted SPKI (`id-RSASSA-PSS`), one entry
     // per SHA-2 digest. None carries an X.509 OID: `id-RSASSA-PSS` does not
     // name a digest by itself, so `AnyPublicKey::signature_algorithm` routes
     // an `id-RSASSA-PSS` signature to the entry for the digest its
     // `RSASSA-PSS-params` name.
-    &crate::rsa::registry::PssPssSha256,
-    &crate::rsa::registry::PssPssSha384,
-    &crate::rsa::registry::PssPssSha512,
+    &rsa::PssPssSha256,
+    &rsa::PssPssSha384,
+    &rsa::PssPssSha512,
     // RSA-PSS with SHAKE as hash and MGF (RFC 8702), OID-keyed. Not on
     // `modern()`; explicit opt-in.
-    &crate::rsa::registry::PssShake128,
-    &crate::rsa::registry::PssShake256,
+    &rsa::PssShake128,
+    &rsa::PssShake256,
     // OID-keyed ECDSA entries (X.509 chain dispatch).
-    &crate::ec::registry::EcdsaSha256AnyCurve,
-    &crate::ec::registry::EcdsaSha384AnyCurve,
-    &crate::ec::registry::EcdsaSha512AnyCurve,
+    &ec::EcdsaSha256AnyCurve,
+    &ec::EcdsaSha384AnyCurve,
+    &ec::EcdsaSha512AnyCurve,
     // Strict curve/hash-pair ECDSA entries (TLS scheme dispatch, fine-grained
     // policy whitelisting). Matched-pair entries carry an IANA TLS scheme;
     // cross-hash entries are policy-only.
-    &crate::ec::registry::EcdsaP256Sha256,
-    &crate::ec::registry::EcdsaP384Sha384,
-    &crate::ec::registry::EcdsaP521Sha512,
-    &crate::ec::registry::EcdsaP256Sha384,
-    &crate::ec::registry::EcdsaP256Sha512,
-    &crate::ec::registry::EcdsaP384Sha256,
-    &crate::ec::registry::EcdsaP384Sha512,
-    &crate::ec::registry::EcdsaP521Sha256,
-    &crate::ec::registry::EcdsaP521Sha384,
-    &crate::ec::registry::Ed25519,
+    &ec::EcdsaP256Sha256,
+    &ec::EcdsaP384Sha384,
+    &ec::EcdsaP521Sha512,
+    &ec::EcdsaP256Sha384,
+    &ec::EcdsaP256Sha512,
+    &ec::EcdsaP384Sha256,
+    &ec::EcdsaP384Sha512,
+    &ec::EcdsaP521Sha256,
+    &ec::EcdsaP521Sha384,
+    &ec::Ed25519,
 ];
 
 /// Looks up a registry entry by X.509 `AlgorithmIdentifier` OID arcs.
@@ -208,7 +181,8 @@ pub fn find_by_id(id: &str) -> Option<&'static dyn SignatureAlgorithm> {
 }
 
 mod policy {
-    use super::{DEFAULT_MIN_RSA_BITS, Error, SignatureAlgorithm, find_by_id};
+    use super::{AnyPublicKey, DEFAULT_MIN_RSA_BITS, Error, SignatureAlgorithm, find_by_id};
+    use crate::rsa::RsaPolicy;
     use alloc::vec::Vec;
 
     /// Compares two `&dyn SignatureAlgorithm` references for logical equality.
@@ -335,21 +309,64 @@ mod policy {
             self
         }
 
-        /// `true` if `algo` is on the whitelist and `spki`'s parameters meet
-        /// the key-size floors: `min_rsa_bits` for an RSA entry,
-        /// `min_ec_bits` for an ECDSA one. An EC entry whose SPKI it cannot read reports no curve size and is
-        /// not floored here - it fails at verify time instead.
-        pub fn permits(&self, algo: &dyn SignatureAlgorithm, spki: &[u8]) -> bool {
-            if !self.permitted.iter().any(|a| algo_eq(*a, algo)) {
-                return false;
+        /// The largest RSA modulus, in bits, any policy admits. Every
+        /// Montgomery multiplication is quadratic in the modulus width, so
+        /// this bounds what a peer-chosen key costs per verification; the
+        /// structural parse ceiling ([`RsaPolicy::max_bits`]) is above it.
+        pub const MAX_RSA_BITS: u32 = 8192;
+
+        /// `true` if `algo` is on the whitelist, whatever key it would
+        /// verify under. For offers and advertised scheme lists, where no
+        /// key exists yet; a verification asks [`permits`](Self::permits).
+        pub fn permits_algorithm(&self, algo: &dyn SignatureAlgorithm) -> bool {
+            self.permitted.iter().any(|a| algo_eq(*a, algo))
+        }
+
+        /// `true` if `algo` is on the whitelist and `key` passes
+        /// [`admit_key`](Self::admit_key). Whether `key`'s type fits `algo`
+        /// is the entry's own check at verify time.
+        pub fn permits(&self, algo: &dyn SignatureAlgorithm, key: &AnyPublicKey) -> bool {
+            self.permits_algorithm(algo) && self.admit_key(key).is_ok()
+        }
+
+        /// The one answer to "is this key acceptable at all": an RSA key
+        /// (`rsaEncryption` or `id-RSASSA-PSS`) whose modulus is at least
+        /// `min_rsa_bits` (and never below [`RsaPolicy::LEGACY`]'s floor,
+        /// the smallest key any parser here reads) and at most
+        /// [`MAX_RSA_BITS`](Self::MAX_RSA_BITS); an ECDSA key on a named
+        /// curve whose group order has at least `min_ec_bits` bits; an
+        /// Ed25519 key. Anything else - X25519, explicit curve parameters -
+        /// is [`Error::UnsupportedAlgorithm`].
+        pub fn admit_key(&self, key: &AnyPublicKey) -> Result<(), Error> {
+            let floor = u32::try_from(RsaPolicy::LEGACY.min_bits)
+                .unwrap_or(u32::MAX)
+                .max(self.min_rsa_bits);
+            let admitted = match key {
+                AnyPublicKey::Rsa(k) | AnyPublicKey::RsaPss(k, _) => {
+                    u32::try_from(k.modulus().bit_len())
+                        .is_ok_and(|bits| (floor..=Self::MAX_RSA_BITS).contains(&bits))
+                }
+                AnyPublicKey::Ecdsa(k) => k
+                    .named_curve()
+                    .is_some_and(|curve| curve.order_bits() >= self.min_ec_bits),
+                AnyPublicKey::Ed25519(_) => true,
+                _ => false,
+            };
+            if admitted {
+                Ok(())
+            } else {
+                Err(Error::UnsupportedAlgorithm)
             }
-            if let Some(bits) = algo.rsa_modulus_bits(spki)
-                && bits < self.min_rsa_bits
-            {
-                return false;
-            }
-            algo.ec_curve_bits(spki)
-                .is_none_or(|bits| bits >= self.min_ec_bits)
+        }
+
+        /// Parses `spki` under the structural bounds of
+        /// [`RsaPolicy::LEGACY`] and then [`admit_key`](Self::admit_key)s
+        /// the result: the one way a key this policy will judge is read,
+        /// so the parse never refuses a key the policy would admit.
+        pub fn key_from_spki(&self, spki: &[u8]) -> Result<AnyPublicKey, Error> {
+            let key = AnyPublicKey::from_spki_der_with_rsa_policy(spki, &RsaPolicy::LEGACY)?;
+            self.admit_key(&key)?;
+            Ok(key)
         }
     }
 
@@ -359,23 +376,25 @@ mod policy {
                 // The X.509-only PKCS#1 SHA-512 entry has no handshake
                 // dispatch code. RFC 8446 §4.2.3 assigns 0x0601 for chains.
                 if certificate && scheme == 0x0601 && a.id() == "rsa-pkcs1-sha512" {
-                    return self.chain_sha512_rsa || self.permits(*a, &[]);
+                    return self.chain_sha512_rsa || self.permits_algorithm(*a);
                 }
-                a.tls_schemes().contains(&scheme) && self.permits(*a, &[])
+                a.tls_schemes().contains(&scheme) && self.permits_algorithm(*a)
             })
         }
 
+        /// [`permits`](Self::permits) for a certificate-path signature
+        /// (certificate, CRL, OCSP response): it also allows PKCS#1 v1.5
+        /// with SHA-512, which `modern()` keeps off the handshake list,
+        /// under an admitted `rsaEncryption` key.
         pub(crate) fn permits_certificate(
             &self,
             algo: &dyn SignatureAlgorithm,
-            spki: &[u8],
+            key: &AnyPublicKey,
         ) -> bool {
             if self.chain_sha512_rsa && algo.id() == "rsa-pkcs1-sha512" {
-                return algo
-                    .rsa_modulus_bits(spki)
-                    .is_some_and(|bits| bits >= self.min_rsa_bits);
+                return matches!(key, AnyPublicKey::Rsa(_)) && self.admit_key(key).is_ok();
             }
-            self.permits(algo, spki)
+            self.permits(algo, key)
         }
 
         pub(crate) fn is_modern(&self) -> bool {
@@ -491,7 +510,10 @@ mod tests {
             "ed25519",
         ] {
             let algo = find_by_id(id).unwrap();
-            assert!(policy.permits(algo, &[]), "modern() should permit {id}");
+            assert!(
+                policy.permits_algorithm(algo),
+                "modern() should permit {id}"
+            );
         }
     }
 
@@ -499,9 +521,9 @@ mod tests {
     fn empty_policy_permits_nothing_until_opt_in() {
         let algo = find_by_id("ed25519").unwrap();
         let policy = SignaturePolicy::empty();
-        assert!(!policy.permits(algo, &[]));
+        assert!(!policy.permits_algorithm(algo));
         let policy = policy.permit("ed25519");
-        assert!(policy.permits(algo, &[]));
+        assert!(policy.permits_algorithm(algo));
     }
 
     /// `permit` drops an unknown id on the floor (so a typo'd allow-list is
@@ -514,7 +536,7 @@ mod tests {
         assert!(
             !SignaturePolicy::empty()
                 .permit("ed25519-typo")
-                .permits(algo, &[])
+                .permits_algorithm(algo)
         );
         assert!(matches!(
             SignaturePolicy::empty().try_permit("ed25519-typo"),
@@ -529,7 +551,7 @@ mod tests {
             .unwrap()
             .try_permit("ed25519")
             .unwrap();
-        assert!(policy.permits(algo, &[]));
+        assert!(policy.permits_algorithm(algo));
     }
 
     /// Every `x509::CertSigner` variant issues a self-signed certificate
@@ -613,7 +635,7 @@ mod tests {
                 assert!(find_by_oid(alg.oid()).is_none());
             }
             assert_eq!(
-                policy.permits(algo, &subject.to_spki_der()),
+                policy.permits(algo, &subject),
                 *permitted,
                 "modern() verdict for {id}"
             );
@@ -627,27 +649,93 @@ mod tests {
         }
     }
 
-    #[test]
-    fn min_rsa_bits_floor_rejects_small_keys() {
-        use crate::x509::AnyPublicKey;
-        let key = crate::test_util::rsa_test_key_a();
-        let pk = key.public_key();
-        let mut n = [0u8; 256];
-        pk.modulus().write_be_bytes(&mut n);
-        let mut e = [0u8; 256];
-        pk.exponent().write_be_bytes(&mut e);
-        let boxed = crate::rsa::BoxedRsaPublicKey::try_new(
+    /// An RSA public key with a `bits`-bit modulus `2^(bits-1) + 1` and
+    /// `e = 65537`, built under bounds wide enough for every size tested.
+    /// Admission reads only the modulus width, so the value need not be a
+    /// real RSA modulus.
+    fn rsa_key_of(bits: usize) -> crate::rsa::BoxedRsaPublicKey {
+        let mut n = alloc::vec![0u8; bits.div_ceil(8)];
+        n[0] = 1 << ((bits - 1) % 8);
+        *n.last_mut().unwrap() |= 1;
+        let wide = crate::rsa::RsaPolicy {
+            min_bits: 16,
+            max_bits: 20_000,
+            ..crate::rsa::RsaPolicy::DEFAULT
+        };
+        crate::rsa::BoxedRsaPublicKey::try_new_with_policy(
             crate::bignum::BoxedUint::from_be_bytes(&n),
-            crate::bignum::BoxedUint::from_be_bytes(&e),
+            crate::bignum::BoxedUint::from_be_bytes(&[1, 0, 1]),
+            &wide,
         )
-        .unwrap();
-        let spki = AnyPublicKey::Rsa(boxed).to_spki_der();
+        .unwrap()
+    }
 
+    /// `admit_key` is the one key-size answer: RSA within
+    /// [`min_rsa_bits`, `MAX_RSA_BITS`] in both forms, never below the
+    /// structural parse floor even when `min_rsa_bits` is lower, and
+    /// `key_from_spki` agrees with it on every key it can parse.
+    #[test]
+    fn admit_key_owns_the_rsa_size_range() {
+        use crate::x509::PssRestriction;
+        let modern = SignaturePolicy::modern();
+        let lowered = SignaturePolicy::modern().with_min_rsa_bits(0);
+        let ceiling = SignaturePolicy::MAX_RSA_BITS as usize;
+        for (bits, by_modern, by_lowered) in [
+            (100, false, false),
+            (255, false, false),
+            (256, false, true),
+            (1024, false, true),
+            (2047, false, true),
+            (2048, true, true),
+            (ceiling, true, true),
+            (ceiling + 1, false, false),
+            (16384, false, false),
+        ] {
+            let k = rsa_key_of(bits);
+            for key in [
+                AnyPublicKey::Rsa(k.clone()),
+                AnyPublicKey::RsaPss(k, PssRestriction::Unrestricted),
+            ] {
+                assert_eq!(modern.admit_key(&key).is_ok(), by_modern, "{bits}");
+                assert_eq!(lowered.admit_key(&key).is_ok(), by_lowered, "{bits}");
+                if (256..=16384).contains(&bits) {
+                    let spki = key.to_spki_der();
+                    assert_eq!(modern.key_from_spki(&spki).is_ok(), by_modern, "{bits}");
+                    assert_eq!(lowered.key_from_spki(&spki).is_ok(), by_lowered, "{bits}");
+                }
+            }
+        }
         let algo = find_by_id("rsa-pkcs1-sha256").unwrap();
-        // 2048-bit key permitted under default min.
-        assert!(SignaturePolicy::modern().permits(algo, &spki));
-        // Asking for ≥ 4096 bits rejects a 2048-bit key.
-        let strict = SignaturePolicy::modern().with_min_rsa_bits(4096);
-        assert!(!strict.permits(algo, &spki));
+        let key = AnyPublicKey::Rsa(rsa_key_of(2048));
+        assert!(modern.permits(algo, &key));
+        assert!(!modern.clone().with_min_rsa_bits(4096).permits(algo, &key));
+        // A key the whitelist does not name is refused whatever its size.
+        assert!(!SignaturePolicy::empty().permits(algo, &key));
+    }
+
+    /// Keys no entry verifies under are not admitted, and the chain-only
+    /// PKCS#1 SHA-512 allowance needs an admitted `rsaEncryption` key.
+    #[test]
+    fn admit_key_refuses_other_key_types_and_sha512_needs_plain_rsa() {
+        use crate::rng::HmacDrbg;
+        use crate::x509::PssRestriction;
+        let mut rng = HmacDrbg::<crate::hash::Sha256>::new(b"admit-types", b"n", &[]);
+        let policy = SignaturePolicy::modern();
+        let x25519 = AnyPublicKey::X25519(crate::ec::X25519PublicKey::from_bytes([9; 32]));
+        assert_eq!(policy.admit_key(&x25519), Err(Error::UnsupportedAlgorithm));
+        let ed =
+            AnyPublicKey::Ed25519(crate::ec::Ed25519PrivateKey::generate(&mut rng).public_key());
+        policy.admit_key(&ed).unwrap();
+
+        let sha512 = find_by_id("rsa-pkcs1-sha512").unwrap();
+        let k = rsa_key_of(2048);
+        assert!(!policy.permits(sha512, &AnyPublicKey::Rsa(k.clone())));
+        assert!(policy.permits_certificate(sha512, &AnyPublicKey::Rsa(k.clone())));
+        assert!(!policy.permits_certificate(
+            sha512,
+            &AnyPublicKey::RsaPss(k, PssRestriction::Unrestricted)
+        ));
+        assert!(!policy.permits_certificate(sha512, &AnyPublicKey::Rsa(rsa_key_of(1024))));
+        assert!(!policy.permits_certificate(sha512, &ed));
     }
 }

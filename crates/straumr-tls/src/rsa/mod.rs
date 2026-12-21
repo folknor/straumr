@@ -12,7 +12,6 @@ mod encoding;
 mod pkcs1;
 #[cfg(test)]
 mod pss;
-pub(crate) mod registry;
 
 pub use blinding::REFRESH_INTERVAL as BLINDING_REFRESH_INTERVAL;
 pub use boxed::{BoxedRsaPrivateKey, BoxedRsaPublicKey};

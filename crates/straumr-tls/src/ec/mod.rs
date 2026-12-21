@@ -15,7 +15,6 @@ pub mod ed25519;
 mod p256;
 mod p256_field;
 mod p256_gtable;
-pub(crate) mod registry;
 mod weierstrass;
 pub mod x25519;
 

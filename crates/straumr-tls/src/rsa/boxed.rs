@@ -1692,80 +1692,6 @@ impl BoxedRsaPublicKey {
         let e = self.e.to_be_bytes(self.e.bit_len().div_ceil(8).max(1));
         encode_sequence(&[encode_integer(&n), encode_integer(&e)].concat())
     }
-
-    /// Encodes the key as an X.509 `SubjectPublicKeyInfo` (SPKI) DER structure
-    /// (RFC 5280 §4.1.2.7). The envelope is
-    /// `SEQUENCE { AlgorithmIdentifier, BIT STRING }` where the
-    /// AlgorithmIdentifier is `rsaEncryption` (OID `1.2.840.113549.1.1.1`)
-    /// with an explicit `NULL` parameter (RFC 3279 §2.3.1), and the
-    /// BIT STRING wraps the PKCS#1 `RSAPublicKey` DER produced by
-    /// [`to_pkcs1_der`](Self::to_pkcs1_der).
-    ///
-    /// SPKI is the form X.509 certificates, JWKs, and most modern key-
-    /// management tooling expect; the PKCS#1 form is only used by legacy
-    /// OpenSSL-style PEM files.
-    pub fn to_spki_der(&self) -> Vec<u8> {
-        use crate::der::{encode_bit_string, encode_null, encode_sequence, oid_tlv};
-        let algid = encode_sequence(&[oid_tlv(RSA_ENCRYPTION_OID), encode_null()].concat());
-        encode_sequence(&[algid, encode_bit_string(&self.to_pkcs1_der())].concat())
-    }
-
-    #[cfg(test)]
-    /// Encodes the key as a PEM `-----BEGIN PUBLIC KEY-----` document
-    /// (RFC 7468). The body is [`to_spki_der`](Self::to_spki_der). Note the
-    /// label has no `RSA ` prefix - the OID inside the SPKI disambiguates
-    /// the algorithm.
-    pub fn to_spki_pem(&self) -> alloc::string::String {
-        crate::der::pem_encode("PUBLIC KEY", &self.to_spki_der())
-    }
-
-    /// Parses an X.509 `SubjectPublicKeyInfo` (SPKI) DER structure for an RSA
-    /// public key. Validates that the algorithm OID is `rsaEncryption`, the
-    /// parameters field is an explicit `NULL` (per RFC 3279 §2.3.1 strict -
-    /// absent or non-NULL is rejected, mirroring the hardening from fix H-7
-    /// applied to the X.509 SPKI parser), and the inner BIT STRING decodes
-    /// as a valid PKCS#1 `RSAPublicKey`.
-    pub fn from_spki_der(der: &[u8]) -> Result<Self, crate::der::Error> {
-        Self::from_spki_der_with_policy(der, &RsaPolicy::DEFAULT)
-    }
-
-    /// [`from_spki_der`](Self::from_spki_der) under `policy`.
-    pub fn from_spki_der_with_policy(
-        der: &[u8],
-        policy: &RsaPolicy,
-    ) -> Result<Self, crate::der::Error> {
-        let mut reader = crate::der::Reader::new(der);
-        let mut outer = reader.read_sequence()?;
-        let mut algid = outer.read_sequence()?;
-        let alg = crate::der::parse_oid(algid.read_oid()?)?;
-        if alg.as_slice() != RSA_ENCRYPTION_OID {
-            return Err(crate::der::Error::Malformed);
-        }
-        algid.read_null()?;
-        algid.finish()?;
-        let key_bits = outer.read_bit_string()?;
-        outer.finish()?;
-        reader.finish()?;
-        Self::from_pkcs1_der_with_policy(key_bits, policy)
-    }
-
-    #[cfg(test)]
-    /// Parses an SPKI PEM document (`-----BEGIN PUBLIC KEY-----`, RFC 7468).
-    /// The legacy `RSA PUBLIC KEY` label (PKCS#1) is **not** accepted here -
-    /// use [`from_pkcs1_der`](Self::from_pkcs1_der) after a PEM strip for
-    /// that form.
-    pub fn from_spki_pem(pem: &str) -> Result<Self, crate::der::Error> {
-        Self::from_spki_der(&crate::der::pem_decode(pem, "PUBLIC KEY")?)
-    }
-
-    #[cfg(test)]
-    /// [`from_spki_pem`](Self::from_spki_pem) under `policy`.
-    pub fn from_spki_pem_with_policy(
-        pem: &str,
-        policy: &RsaPolicy,
-    ) -> Result<Self, crate::der::Error> {
-        Self::from_spki_der_with_policy(&crate::der::pem_decode(pem, "PUBLIC KEY")?, policy)
-    }
 }
 
 /// DER OID arcs for `rsaEncryption` (RFC 3279 §2.3.1) - shared with the
@@ -2326,7 +2252,12 @@ mod tests {
         // Through the unchecked constructor + encoder, then back through
         // the SPKI and PKCS#1 parsers.
         let unchecked = BoxedRsaPublicKey::from_checked_components(n.clone(), big_e);
-        assert!(BoxedRsaPublicKey::from_spki_der(&unchecked.to_spki_der()).is_err());
+        assert!(
+            crate::x509::AnyPublicKey::from_spki_der(
+                &crate::x509::AnyPublicKey::Rsa(unchecked.clone()).to_spki_der()
+            )
+            .is_err()
+        );
         assert!(BoxedRsaPublicKey::from_pkcs1_der(&unchecked.to_pkcs1_der()).is_err());
         // A 256-bit odd e is the boundary and still accepted.
         let mut e_bytes = vec![0u8; 32];
@@ -2586,36 +2517,6 @@ mod tests {
     }
 
     #[test]
-    fn rsa_public_key_spki_der_roundtrip() {
-        let sk = gen_small_key(b"rsa-spki-der");
-        let pk = sk.public_key();
-        let der = pk.to_spki_der();
-        // Sanity: outer SEQUENCE.
-        assert_eq!(der[0], 0x30);
-        let parsed = BoxedRsaPublicKey::from_spki_der(&der).unwrap();
-        assert_eq!(parsed.to_pkcs1_der(), pk.to_pkcs1_der());
-
-        // Cross-check against the X.509 layer: an SPKI built by AnyPublicKey
-        // for the same key bytes must be byte-identical, so SPKI bytes
-        // produced by either route are interchangeable.
-        {
-            let any_spki = crate::x509::AnyPublicKey::Rsa(parsed).to_spki_der();
-            assert_eq!(der, any_spki);
-        }
-    }
-
-    #[test]
-    fn rsa_public_key_spki_pem_roundtrip() {
-        let sk = gen_small_key(b"rsa-spki-pem");
-        let pk = sk.public_key();
-        let pem = pk.to_spki_pem();
-        assert!(pem.starts_with("-----BEGIN PUBLIC KEY-----\n"));
-        assert!(pem.trim_end().ends_with("-----END PUBLIC KEY-----"));
-        let parsed = BoxedRsaPublicKey::from_spki_pem(&pem).unwrap();
-        assert_eq!(parsed.to_pkcs1_der(), pk.to_pkcs1_der());
-    }
-
-    #[test]
     fn rsa_private_key_pkcs8_der_roundtrip() {
         let sk = gen_small_key(b"rsa-pkcs8-der");
         let der = sk.to_pkcs8_der();
@@ -2698,47 +2599,6 @@ mod tests {
             .unwrap();
         let parsed = BoxedRsaPrivateKey::from_pkcs8_der_encrypted(&der, b"pass").unwrap();
         assert_eq!(parsed.to_pkcs1_der(), sk.to_pkcs1_der());
-    }
-
-    /// SPKI carrying a non-RSA algorithm OID (here: id-Ed25519) must be
-    /// rejected, not silently treated as RSA.
-    #[test]
-    fn rsa_public_key_from_spki_rejects_non_rsa_oid() {
-        use crate::der::{encode_bit_string, encode_sequence, oid_tlv};
-        // Ed25519 OID `1.3.101.112`, no parameters; key body is irrelevant
-        // because we should reject before reaching it.
-        let algid = encode_sequence(&oid_tlv(&[1, 3, 101, 112]));
-        let dummy_key = [0u8; 32];
-        let spki = encode_sequence(&[algid, encode_bit_string(&dummy_key)].concat());
-        assert!(BoxedRsaPublicKey::from_spki_der(&spki).is_err());
-    }
-
-    /// SPKI for `rsaEncryption` with the parameters field absent must be
-    /// rejected (RFC 3279 §2.3.1; matches the strict-NULL fix H-7 applied
-    /// to the X.509 SPKI parser).
-    #[test]
-    fn rsa_public_key_from_spki_rejects_missing_null_params() {
-        use crate::der::{encode_bit_string, encode_sequence, oid_tlv};
-        // AlgorithmIdentifier with the OID but no NULL after it.
-        let algid = encode_sequence(&oid_tlv(RSA_ENCRYPTION_OID));
-        // The BIT STRING content must still be valid PKCS#1 to ensure we're
-        // failing on the algid check, not on a later parse step - but the
-        // algid check happens first, so even garbage here is fine.
-        let dummy = [0u8; 16];
-        let spki = encode_sequence(&[algid, encode_bit_string(&dummy)].concat());
-        assert!(BoxedRsaPublicKey::from_spki_der(&spki).is_err());
-    }
-
-    /// A PEM with the legacy PKCS#1 label (`RSA PUBLIC KEY`) must not be
-    /// accepted by the SPKI PEM importer - the label disambiguates the
-    /// inner format.
-    #[test]
-    fn rsa_public_key_from_spki_pem_rejects_pkcs1_label() {
-        let sk = gen_small_key(b"rsa-spki-wrong-label");
-        // The boxed public key only owns to_pkcs1_der, no to_pkcs1_pem on
-        // the public type - wrap manually with the legacy label.
-        let pkcs1_pem = crate::der::pem_encode("RSA PUBLIC KEY", &sk.public_key().to_pkcs1_der());
-        assert!(BoxedRsaPublicKey::from_spki_pem(&pkcs1_pem).is_err());
     }
 
     /// PKCS#8 with `version = 1` (v2 of the format, RFC 5958 §2) is not
@@ -3756,6 +3616,7 @@ stHJrkevmapsUcI1zWxYKH/5C4VKRT7+Tk4P1cVTH8GmOuJQdXAMP6sCAwEAAQ==
     fn insecure_parsers_accept_512_bit_openssl_key() {
         use crate::der::Error as DerError;
         use crate::test_util::from_hex_vec;
+        use crate::x509::AnyPublicKey;
         let ossl_sig = from_hex_vec(
             "1ff21365a01c26137e0cc3c1299614ffa8a4aa1bbd77283e26f88be4cfae3764\
              81c57ea06e7009341eb603ea9d16abe59850fce9cdf1f8fa9d7087d82d92d86a",
@@ -3769,30 +3630,29 @@ stHJrkevmapsUcI1zWxYKH/5C4VKRT7+Tk4P1cVTH8GmOuJQdXAMP6sCAwEAAQ==
             BoxedRsaPrivateKey::from_pkcs1_pem(RSA512_PKCS1).err(),
             Some(DerError::Malformed)
         );
-        assert_eq!(
-            BoxedRsaPublicKey::from_spki_pem(RSA512_SPKI).err(),
-            Some(DerError::Malformed)
-        );
+        assert!(AnyPublicKey::from_spki_pem(RSA512_SPKI).is_err());
 
         let legacy = &RsaPolicy::LEGACY;
         let sk8 = BoxedRsaPrivateKey::from_pkcs8_pem_with_policy(RSA512_PKCS8, legacy).unwrap();
         let sk1 = BoxedRsaPrivateKey::from_pkcs1_pem_with_policy(RSA512_PKCS1, legacy).unwrap();
-        let pk = BoxedRsaPublicKey::from_spki_pem_with_policy(RSA512_SPKI, legacy).unwrap();
+        let any = AnyPublicKey::from_spki_pem_with_rsa_policy(RSA512_SPKI, legacy).unwrap();
+        assert_eq!(any.to_spki_pem(), RSA512_SPKI);
+        let AnyPublicKey::Rsa(pk) = any else {
+            panic!("expected an rsaEncryption key");
+        };
         assert_eq!(pk.modulus().bit_len(), 512);
         assert!(bool::from(sk8.modulus().ct_eq(pk.modulus())));
         assert!(bool::from(sk1.modulus().ct_eq(pk.modulus())));
         assert_eq!(sk1.to_pkcs1_pem(), RSA512_PKCS1);
         assert_eq!(sk8.to_pkcs8_pem(), RSA512_PKCS8);
-        assert_eq!(pk.to_spki_pem(), RSA512_SPKI);
 
         pk.verify_pkcs1v15::<Sha256>(b"hello", &ossl_sig).unwrap();
         assert_eq!(sk8.sign_pkcs1v15::<Sha256>(b"hello").unwrap(), ossl_sig);
         assert!(pk.verify_pkcs1v15::<Sha256>(b"hellO", &ossl_sig).is_err());
 
         // The DER entry points and the raw-component constructor agree.
-        let spki_der = pk.to_spki_der();
-        assert!(BoxedRsaPublicKey::from_spki_der(&spki_der).is_err());
-        let pk2 = BoxedRsaPublicKey::from_spki_der_with_policy(&spki_der, legacy).unwrap();
+        let pk2 =
+            BoxedRsaPublicKey::from_pkcs1_der_with_policy(&pk.to_pkcs1_der(), legacy).unwrap();
         assert!(BoxedRsaPublicKey::from_pkcs1_der(&pk.to_pkcs1_der()).is_err());
         BoxedRsaPublicKey::from_pkcs1_der_with_policy(&pk.to_pkcs1_der(), legacy).unwrap();
         assert!(BoxedRsaPrivateKey::from_pkcs8_der(&sk8.to_pkcs8_der()).is_err());
@@ -3852,14 +3712,15 @@ stHJrkevmapsUcI1zWxYKH/5C4VKRT7+Tk4P1cVTH8GmOuJQdXAMP6sCAwEAAQ==
     /// shorter is refused, and the other public-key checks still apply.
     #[test]
     fn legacy_floor_is_256_bits() {
+        use crate::x509::AnyPublicKey;
         let legacy = &RsaPolicy::LEGACY;
         let mut rng = HmacDrbg::<Sha256>::new(b"insecure-floor", b"nonce", &[]);
         let sk = BoxedRsaPrivateKey::generate(256, BoxedUint::from_u64(65537), &mut rng, 12);
         let back =
             BoxedRsaPrivateKey::from_pkcs1_der_with_policy(&sk.to_pkcs1_der(), legacy).unwrap();
         assert!(bool::from(back.modulus().ct_eq(sk.modulus())));
-        BoxedRsaPublicKey::from_spki_der_with_policy(&sk.public_key().to_spki_der(), legacy)
-            .unwrap();
+        let spki = AnyPublicKey::Rsa(sk.public_key()).to_spki_der();
+        AnyPublicKey::from_spki_der_with_rsa_policy(&spki, legacy).unwrap();
         assert_eq!(RsaPolicy::LEGACY.min_bits, MIN_RSA_KEYGEN_BITS);
 
         // A 255-bit odd modulus is below the floor.

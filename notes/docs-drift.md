@@ -47,7 +47,7 @@ Reported by the tls-crypto-sym hunter.
   AES-CCM_8, a suite the crate does not implement. The limit itself is BUG-008
   in `bugs.md`, so reword this comment together with that fix.
 
-## DOC-002 - Elliptic-curve docs describe custom curves and a dependency rule that do not exist
+## DOC-002 - Elliptic-curve docs describe custom curves that do not exist
 
 Reported by the tls-crypto-asym hunter.
 
@@ -56,10 +56,6 @@ Reported by the tls-crypto-asym hunter.
   (`ec/boxed_curve.rs:78-114, 244-249`; `ec/boxed.rs:102-103, 410-411`).
   `types.md` proposes deleting the single-variant `BoxedCurve`, which would
   remove these docs with it.
-- `ec/boxed.rs:16-18` claims that `ec` cannot import `x509`, which is why
-  `EC_PUBLIC_KEY_OID` is a local copy. `ec/curves.rs:120` and
-  `ec/registry.rs:40` already import `crate::x509::oid`. BUG-004 in `bugs.md`
-  covers the duplicated OIDs themselves.
 
 ## DOC-003 - Two stale or stacked docs in the TLS 1.3 engines
 

@@ -7,41 +7,39 @@
 //! schemes) entries, one per SHA-2 digest, and two RSA-PSS-SHAKE (RFC 8702
 //! `id-RSASSA-PSS-SHAKE128` / `-SHAKE256`, X.509 only) entries - each
 //! implementing [`SignatureAlgorithm`].
-//! Each `verify` parses the SPKI to recover the RSA public key, then
-//! delegates to the existing `BoxedRsaPublicKey::verify_pkcs1v15` /
-//! `verify_pss*`. A PSS entry's digest is the *message* digest; under
-//! `verify_with_params` the MGF1 digest is whichever SHA-2 the signature's
-//! parameters name (RFC 8017 §8.1 lets it differ), via `verify_pss*_mgf`.
+//! Each `verify` takes the already-parsed key (the SPKI is walked once, by
+//! `x509::pubkey`), checks that its form - `rsaEncryption`, or
+//! `id-RSASSA-PSS` and its restriction - permits the entry's use, then
+//! delegates to `BoxedRsaPublicKey::verify_pkcs1v15` / `verify_pss*`. A PSS
+//! entry's digest is the *message* digest; under `verify_with_params` the
+//! MGF1 digest is whichever SHA-2 the signature's parameters name (RFC 8017
+//! §8.1 lets it differ), via `verify_pss*_mgf`.
 
-use crate::der::{Reader, parse_oid};
+use super::SignatureAlgorithm;
 use crate::hash::{Digest, Sha1, Sha256, Sha384, Sha512, Shake128, Shake256};
 use crate::rsa::{BoxedRsaPublicKey, PssShake};
-use crate::signature_registry::SignatureAlgorithm;
 use crate::x509::{AnyPublicKey, Error, PssHash, PssParams, PssRestriction, SignatureParams, oid};
 
-/// Which SPKI forms an RSA registry entry accepts, and how it checks an
+/// Which RSA key forms an entry accepts, and how it checks an
 /// `id-RSASSA-PSS` key's restriction.
 #[derive(Clone, Copy)]
-enum SpkiUse {
+enum KeyUse {
     /// PKCS#1 v1.5: `rsaEncryption` only. RFC 4055 §1.2 makes
     /// `id-RSASSA-PSS` a *key restriction* ("the key MUST only be used with
     /// RSASSA-PSS"), so verifying a v1.5 signature under such a key would
     /// ignore the very restriction the issuer encoded.
     Pkcs1,
     /// RSASSA-PSS over `hash` with MGF1 over `mgf1_hash` (trailer 1) and a
-    /// salt of `salt_len` octets - either being "whatever the key's own
-    /// restriction says" when `None` (the key-size policy probe, which must
-    /// accept every SPKI some parameter set would verify under): an
-    /// `rsaEncryption` SPKI, or - unless `rsa_encryption_only` - an
-    /// `id-RSASSA-PSS` SPKI whose `RSASSA-PSS-params`, when present, permit
-    /// that signature (RFC 4055 §3.3: digests equal, salt at least the
-    /// key's). The `rsa_pss_rsae_*` entries set `rsa_encryption_only`: RFC
-    /// 8446 §4.2.3 defines those schemes for a key certified as
+    /// salt of `salt_len` octets: an `rsaEncryption` key, or - unless
+    /// `rsa_encryption_only` - an `id-RSASSA-PSS` key whose restriction
+    /// permits that signature (RFC 4055 §3.3: digests equal, salt at least
+    /// the key's). The `rsa_pss_rsae_*` entries set `rsa_encryption_only`:
+    /// RFC 8446 §4.2.3 defines those schemes for a key certified as
     /// `rsaEncryption`, and a PSS-restricted key signs under `rsa_pss_pss_*`.
     Pss {
         hash: PssHash,
-        mgf1_hash: Option<PssHash>,
-        salt_len: Option<u32>,
+        mgf1_hash: PssHash,
+        salt_len: u32,
         rsa_encryption_only: bool,
     },
     /// RSASSA-PSS with SHAKE (RFC 8702): an `rsaEncryption` SPKI, or an
@@ -52,67 +50,26 @@ enum SpkiUse {
     PssShake,
 }
 
-/// Walks `spki` to the PKCS#1 `RSAPublicKey` DER inside it, accepting the
-/// SPKI forms `use_` names.
-///
-/// For `rsaEncryption` the explicit `NULL` parameters are required
-/// (RFC 3279 §2.3.1). For `id-RSASSA-PSS` the parameters are either absent
-/// (an unrestricted PSS key) or an `RSASSA-PSS-params` SEQUENCE, decoded by
-/// [`PssRestriction::decode`] and then required to permit the entry's
-/// parameter set ([`check_pss_restriction`]) - a key restricted to another
-/// set is rejected rather than silently verified with the wrong
-/// parameters. Trailing junk inside the AlgorithmIdentifier SEQUENCE or
-/// after the BIT STRING is rejected (strict DER).
-fn rsa_spki_key_der(spki: &[u8], use_: SpkiUse) -> Result<&[u8], Error> {
-    let mut reader = Reader::new(spki);
-    let mut outer = reader.read_sequence()?;
-    let mut algid = outer.read_sequence()?;
-    let alg = parse_oid(algid.read_oid()?)?;
-    if alg.as_slice() == oid::RSA_ENCRYPTION {
-        algid.read_null()?;
-        algid.finish()?;
-    } else if alg.as_slice() == oid::ID_RSASSA_PSS {
-        let restriction = PssRestriction::decode(&mut algid)?;
-        algid.finish()?;
-        check_pss_restriction(&restriction, use_)?;
-    } else {
-        return Err(Error::UnsupportedAlgorithm);
-    }
-    let key_bits = outer.read_bit_string()?;
-    outer.finish()?;
-    reader.finish()?;
-    Ok(key_bits)
-}
-
 /// Whether an `id-RSASSA-PSS` key carrying `restriction` may be used the
 /// way `use_` names: never for PKCS#1 v1.5 or the `rsa_pss_rsae_*`
 /// schemes, for SHAKE-PSS only when unrestricted, and for SHA-2 PSS when
 /// the restriction permits the parameter set (RFC 4055 §3.3: digests
 /// equal, salt at least the key's).
-fn check_pss_restriction(restriction: &PssRestriction, use_: SpkiUse) -> Result<(), Error> {
+fn check_pss_restriction(restriction: &PssRestriction, use_: KeyUse) -> Result<(), Error> {
     let (hash, mgf1_hash, salt_len) = match use_ {
-        SpkiUse::Pss {
+        KeyUse::Pss {
             hash,
             mgf1_hash,
             salt_len,
             rsa_encryption_only: false,
         } => (hash, mgf1_hash, salt_len),
-        SpkiUse::PssShake if *restriction == PssRestriction::Unrestricted => return Ok(()),
+        KeyUse::PssShake if *restriction == PssRestriction::Unrestricted => return Ok(()),
         _ => return Err(Error::UnsupportedAlgorithm),
-    };
-    // The key-size policy probe leaves the MGF1 digest and the salt
-    // open: the key is usable by this entry iff its message digest
-    // matches; the MGF1 digest and the salt bound are checked per
-    // signature (`verify_with_params` names both).
-    let mgf1_hash = match (mgf1_hash, restriction) {
-        (Some(m), _) => m,
-        (None, PssRestriction::Restricted(k)) => k.mgf1_hash,
-        (None, PssRestriction::Unrestricted) => hash,
     };
     let permitted = restriction.permits_params(&PssParams {
         hash,
         mgf1_hash,
-        salt_len: salt_len.unwrap_or(u32::MAX),
+        salt_len,
         trailer_field: 1,
     });
     if permitted {
@@ -122,19 +79,10 @@ fn check_pss_restriction(restriction: &PssRestriction, use_: SpkiUse) -> Result<
     }
 }
 
-/// Parses the SPKI to extract an RSA public key, accepting the SPKI forms
-/// `use_` names (see [`rsa_spki_key_der`]).
-fn parse_rsa_spki(spki: &[u8], use_: SpkiUse) -> Result<BoxedRsaPublicKey, Error> {
-    Ok(BoxedRsaPublicKey::from_pkcs1_der(rsa_spki_key_der(
-        spki, use_,
-    )?)?)
-}
-
-/// The RSA key inside an already-parsed `key`, under the same acceptance
-/// rules as [`parse_rsa_spki`]: an `rsaEncryption` key as is, an
+/// The RSA key inside `key`: an `rsaEncryption` key as is, an
 /// `id-RSASSA-PSS` key when its restriction permits `use_`
 /// ([`check_pss_restriction`]), anything else refused.
-fn rsa_key(key: &AnyPublicKey, use_: SpkiUse) -> Result<&BoxedRsaPublicKey, Error> {
+fn rsa_key(key: &AnyPublicKey, use_: KeyUse) -> Result<&BoxedRsaPublicKey, Error> {
     match key {
         AnyPublicKey::Rsa(k) => Ok(k),
         AnyPublicKey::RsaPss(k, restriction) => {
@@ -143,26 +91,6 @@ fn rsa_key(key: &AnyPublicKey, use_: SpkiUse) -> Result<&BoxedRsaPublicKey, Erro
         }
         _ => Err(Error::UnsupportedAlgorithm),
     }
-}
-
-/// Returns the modulus length, in bits, of the RSA key inside `spki` - or
-/// `None` when this entry would not accept the key at all, so the key-size
-/// policy hook agrees with `verify`.
-///
-/// Reads the modulus INTEGER with the DER reader alone: building the key
-/// would set up its Montgomery context (16-34 µs for a 2048-bit modulus)
-/// just to learn a length.
-fn rsa_bits(spki: &[u8], use_: SpkiUse) -> Option<u32> {
-    let key_der = rsa_spki_key_der(spki, use_).ok()?;
-    // RFC 8017 A.1.1: `RSAPublicKey ::= SEQUENCE { modulus INTEGER,
-    // publicExponent INTEGER }`.
-    let mut reader = Reader::new(key_der);
-    let mut seq = reader.read_sequence().ok()?;
-    let (_, bits) = seq.read_unsigned_integer_bits().ok()?;
-    if bits == 0 {
-        return None;
-    }
-    u32::try_from(bits).ok()
 }
 
 /// RSASSA-PSS verification with the signature's `RSASSA-PSS-params`: `D`
@@ -206,15 +134,10 @@ macro_rules! rsa_pkcs1_entry {
             fn id(&self) -> &'static str { $id }
             fn x509_oids(&self) -> &'static [&'static [u64]] { &[$oid] }
             fn tls_schemes(&self) -> &'static [u16] { $tls }
-            fn verify(&self, spki: &[u8], message: &[u8], signature: &[u8]) -> Result<(), Error> {
-                let key = parse_rsa_spki(spki, SpkiUse::Pkcs1)?;
+            fn verify(&self, key: &AnyPublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error> {
+                let key = rsa_key(key, KeyUse::Pkcs1)?;
                 key.verify_pkcs1v15::<$digest>(message, signature).map_err(Error::Rsa)
             }
-            fn verify_key(&self, key: &AnyPublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error> {
-                let key = rsa_key(key, SpkiUse::Pkcs1)?;
-                key.verify_pkcs1v15::<$digest>(message, signature).map_err(Error::Rsa)
-            }
-            fn rsa_modulus_bits(&self, spki: &[u8]) -> Option<u32> { rsa_bits(spki, SpkiUse::Pkcs1) }
         }
     };
 }
@@ -229,8 +152,8 @@ macro_rules! rsa_pss_entry {
         pub(crate) struct $name;
 
         impl $name {
-            fn spki_use(mgf1_hash: Option<PssHash>, salt_len: Option<u32>) -> SpkiUse {
-                SpkiUse::Pss {
+            fn key_use(mgf1_hash: PssHash, salt_len: u32) -> KeyUse {
+                KeyUse::Pss {
                     hash: $pss_hash,
                     mgf1_hash,
                     salt_len,
@@ -243,20 +166,19 @@ macro_rules! rsa_pss_entry {
             fn id(&self) -> &'static str { $id }
             fn x509_oids(&self) -> &'static [&'static [u64]] { &[] }
             fn tls_schemes(&self) -> &'static [u16] { $tls }
-            fn verify(&self, spki: &[u8], message: &[u8], signature: &[u8]) -> Result<(), Error> {
-                let salt_len = $pss_hash.output_len();
-                let key = parse_rsa_spki(spki, Self::spki_use(Some($pss_hash), Some(salt_len)))?;
+            fn verify(&self, key: &AnyPublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error> {
+                let key = rsa_key(key, Self::key_use($pss_hash, $pss_hash.output_len()))?;
                 key.verify_pss::<$digest>(message, signature).map_err(Error::Rsa)
             }
             fn verify_with_params(
                 &self,
-                spki: &[u8],
+                key: &AnyPublicKey,
                 message: &[u8],
                 signature: &[u8],
                 params: SignatureParams,
             ) -> Result<(), Error> {
                 let p = match params {
-                    SignatureParams::None => return self.verify(spki, message, signature),
+                    SignatureParams::None => return self.verify(key, message, signature),
                     SignatureParams::RsaPss(p) => p,
                 };
                 // The message digest must be the entry's and the trailer
@@ -265,34 +187,8 @@ macro_rules! rsa_pss_entry {
                 if p.hash != $pss_hash || p.trailer_field != 1 {
                     return Err(Error::UnsupportedAlgorithm);
                 }
-                let key =
-                    parse_rsa_spki(spki, Self::spki_use(Some(p.mgf1_hash), Some(p.salt_len)))?;
-                verify_pss_with_params::<$digest>(&key, $pss_hash, message, signature, &p)
-            }
-            fn verify_key(&self, key: &AnyPublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error> {
-                let salt_len = $pss_hash.output_len();
-                let key = rsa_key(key, Self::spki_use(Some($pss_hash), Some(salt_len)))?;
-                key.verify_pss::<$digest>(message, signature).map_err(Error::Rsa)
-            }
-            fn verify_key_with_params(
-                &self,
-                key: &AnyPublicKey,
-                message: &[u8],
-                signature: &[u8],
-                params: SignatureParams,
-            ) -> Result<(), Error> {
-                let p = match params {
-                    SignatureParams::None => return self.verify_key(key, message, signature),
-                    SignatureParams::RsaPss(p) => p,
-                };
-                if p.hash != $pss_hash || p.trailer_field != 1 {
-                    return Err(Error::UnsupportedAlgorithm);
-                }
-                let key = rsa_key(key, Self::spki_use(Some(p.mgf1_hash), Some(p.salt_len)))?;
+                let key = rsa_key(key, Self::key_use(p.mgf1_hash, p.salt_len))?;
                 verify_pss_with_params::<$digest>(key, $pss_hash, message, signature, &p)
-            }
-            fn rsa_modulus_bits(&self, spki: &[u8]) -> Option<u32> {
-                rsa_bits(spki, Self::spki_use(None, None))
             }
         }
     };
@@ -387,10 +283,10 @@ rsa_pss_entry!(
 // their message digest and passes them to `verify_with_params`, which
 // verifies with the signature's MGF1 digest (any SHA-2, equal to the
 // message digest or not) and salt length. The signing key may be certified
-// as `rsaEncryption` or, PSS-restricted, as `id-RSASSA-PSS`; an SPKI whose
-// own RSASSA-PSS-params restrict the key to another digest or MGF1 digest,
-// or to a longer salt, is rejected by `parse_rsa_spki` rather than
-// mis-verified (RFC 4055 §3.3).
+// as `rsaEncryption` or, PSS-restricted, as `id-RSASSA-PSS`; a key whose
+// own RSASSA-PSS-params restrict it to another digest or MGF1 digest, or to
+// a longer salt, is refused by `rsa_key` rather than mis-verified (RFC 4055
+// §3.3).
 //
 // In TLS they are the `rsa_pss_pss_*` schemes (RFC 8446 §4.2.3; salt =
 // digest length). The RFC ties those code points to an `id-RSASSA-PSS`
@@ -446,16 +342,9 @@ macro_rules! rsa_pss_shake_entry {
             fn id(&self) -> &'static str { $id }
             fn x509_oids(&self) -> &'static [&'static [u64]] { &[$oid] }
             fn tls_schemes(&self) -> &'static [u16] { &[] }
-            fn verify(&self, spki: &[u8], message: &[u8], signature: &[u8]) -> Result<(), Error> {
-                let key = parse_rsa_spki(spki, SpkiUse::PssShake)?;
+            fn verify(&self, key: &AnyPublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error> {
+                let key = rsa_key(key, KeyUse::PssShake)?;
                 key.verify_pss_shake::<$xof>(message, signature).map_err(Error::Rsa)
-            }
-            fn verify_key(&self, key: &AnyPublicKey, message: &[u8], signature: &[u8]) -> Result<(), Error> {
-                let key = rsa_key(key, SpkiUse::PssShake)?;
-                key.verify_pss_shake::<$xof>(message, signature).map_err(Error::Rsa)
-            }
-            fn rsa_modulus_bits(&self, spki: &[u8]) -> Option<u32> {
-                rsa_bits(spki, SpkiUse::PssShake)
             }
         }
     };
@@ -564,7 +453,7 @@ mod tests {
         // SHA-1 is in the registry for opt-in interop. The verify path
         // round-trips a freshly minted SHA-1 RSA signature.
         let key = rsa_test_key_a();
-        let spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key()).to_spki_der();
+        let spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key());
         let sig = key.sign_pkcs1v15::<crate::hash::Sha1>(b"hi").unwrap();
         let algo = find_by_id("rsa-pkcs1-sha1").expect("rsa-pkcs1-sha1");
         algo.verify(&spki, b"hi", &sig).unwrap();
@@ -584,19 +473,17 @@ mod tests {
         let key = rsa_test_key_a();
         let mut rng = crate::rng::HmacDrbg::<Sha256>::new(b"reg-rsae-form", b"n", &[]);
         let sig = key.sign_pss::<Sha256, _>(b"hi", &mut rng).unwrap();
-        let rsae_spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key()).to_spki_der();
+        let rsae_spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key());
         let unrestricted = pss_spki(None);
         let restricted = pss_spki(Some(pss_params(oid::ID_SHA256, oid::ID_SHA256, 32)));
         let rsae = find_by_id("rsa-pss-rsae-sha256").unwrap();
         let pss = find_by_id("rsa-pss-pss-sha256").unwrap();
         rsae.verify(&rsae_spki, b"hi", &sig).unwrap();
-        assert_eq!(rsae.rsa_modulus_bits(&rsae_spki), Some(2048));
         for spki in [&unrestricted, &restricted] {
             assert_eq!(
                 rsae.verify(spki, b"hi", &sig).err(),
                 Some(Error::UnsupportedAlgorithm)
             );
-            assert_eq!(rsae.rsa_modulus_bits(spki), None);
             pss.verify(spki, b"hi", &sig).unwrap();
         }
         pss.verify(&rsae_spki, b"hi", &sig).unwrap();
@@ -614,7 +501,7 @@ mod tests {
         let mut rng = crate::rng::HmacDrbg::<Sha256>::new(b"reg-pss-shake", b"n", &[]);
         let sig128 = key.sign_pss_shake::<Shake128, _>(b"hi", &mut rng).unwrap();
         let sig256 = key.sign_pss_shake::<Shake256, _>(b"hi", &mut rng).unwrap();
-        let rsae_spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key()).to_spki_der();
+        let rsae_spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key());
         let unrestricted = pss_spki(None);
         let restricted = pss_spki(Some(pss_params(oid::ID_SHA256, oid::ID_SHA256, 32)));
 
@@ -639,13 +526,11 @@ mod tests {
                 algo.verify(spki, b"hi", sig).unwrap();
                 assert!(algo.verify(spki, b"other", sig).is_err());
                 assert!(algo.verify(spki, b"hi", other).is_err());
-                assert_eq!(algo.rsa_modulus_bits(spki), Some(2048));
             }
             assert_eq!(
                 algo.verify(&restricted, b"hi", sig).err(),
                 Some(Error::UnsupportedAlgorithm)
             );
-            assert_eq!(algo.rsa_modulus_bits(&restricted), None);
             // Parameters belonging to `id-RSASSA-PSS` are refused.
             let params = PssParams::for_hash(PssHash::Sha256);
             assert_eq!(
@@ -672,8 +557,7 @@ mod tests {
                 .err(),
                 Some(Error::Der(crate::der::Error::TrailingData))
             );
-            for spki in [&rsae_spki, &unrestricted] {
-                let pk = AnyPublicKey::from_spki_der(spki).unwrap();
+            for pk in [&rsae_spki, &unrestricted] {
                 assert_eq!(
                     pk.signature_algorithm(&algid)
                         .map(crate::signature_registry::SignatureAlgorithm::id),
@@ -682,7 +566,7 @@ mod tests {
                 pk.verify(&algid, b"hi", sig).unwrap();
                 assert!(pk.verify(&algid, b"hi", other).is_err());
             }
-            let pk = AnyPublicKey::from_spki_der(&restricted).unwrap();
+            let pk = &restricted;
             assert!(pk.signature_algorithm(&algid).is_none());
             assert_eq!(
                 pk.verify(&algid, b"hi", sig).err(),
@@ -698,18 +582,22 @@ mod tests {
         // parameters when the key is `id-RSASSA-PSS`), so the X.509 PSS
         // entries accept both SPKI forms.
         let key = rsa_test_key_a();
-        let spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key()).to_spki_der();
+        let spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key());
         let mut rng = crate::rng::HmacDrbg::<Sha256>::new(b"reg-pss-pss", b"n", &[]);
         let sig = key.sign_pss::<Sha256, _>(b"hi", &mut rng).unwrap();
         let algo = find_by_id("rsa-pss-pss-sha256").unwrap();
         algo.verify(&spki, b"hi", &sig).unwrap();
-        assert_eq!(algo.rsa_modulus_bits(&spki), Some(2048));
     }
 
     /// Builds an `id-RSASSA-PSS` SPKI around the shared RSA test key, with
     /// the given AlgorithmIdentifier parameters (`None` = absent =
-    /// unrestricted key).
-    fn pss_spki(params: Option<alloc::vec::Vec<u8>>) -> alloc::vec::Vec<u8> {
+    /// unrestricted key), parsed back into the key the registry verifies
+    /// under.
+    fn pss_spki(params: Option<alloc::vec::Vec<u8>>) -> AnyPublicKey {
+        AnyPublicKey::from_spki_der(&pss_spki_der(params)).unwrap()
+    }
+
+    fn pss_spki_der(params: Option<alloc::vec::Vec<u8>>) -> alloc::vec::Vec<u8> {
         use crate::der::{encode_bit_string, encode_sequence, oid_tlv};
         let pkcs1 = boxed_pk_from_rsa_test_key().to_pkcs1_der();
         let mut algid = oid_tlv(oid::ID_RSASSA_PSS);
@@ -751,9 +639,12 @@ mod tests {
         algo.verify(&pss_spki(Some(good)), b"hi", &sig).unwrap();
 
         // An empty params SEQUENCE means ALL fields take their DER DEFAULTs -
-        // SHA-1 / MGF1-SHA-1 / salt 20 - which is not the supported set.
+        // SHA-1 / MGF1-SHA-1 / salt 20 - which no key parse accepts.
         let empty = encode_sequence(&[]);
-        assert!(algo.verify(&pss_spki(Some(empty)), b"hi", &sig).is_err());
+        assert_eq!(
+            AnyPublicKey::from_spki_der(&pss_spki_der(Some(empty))).err(),
+            Some(Error::UnsupportedAlgorithm)
+        );
         // Mismatched hash or MGF1 hash must each reject.
         let bad_hash = pss_params(oid::ID_SHA384, oid::ID_SHA256, 32);
         assert!(algo.verify(&pss_spki(Some(bad_hash)), b"hi", &sig).is_err());
@@ -769,17 +660,6 @@ mod tests {
         assert!(
             algo.verify(&pss_spki(Some(long_salt)), b"hi", &sig)
                 .is_err()
-        );
-        // Key-size probing goes through the same parse: restricted-to-other
-        // parameters also hide the modulus from policy, while a salt
-        // restriction (checked per signature) does not.
-        assert_eq!(algo.rsa_modulus_bits(&pss_spki(None)), Some(2048));
-        let bad_hash = pss_params(oid::ID_SHA384, oid::ID_SHA256, 32);
-        assert_eq!(algo.rsa_modulus_bits(&pss_spki(Some(bad_hash))), None);
-        let long_salt = pss_params(oid::ID_SHA256, oid::ID_SHA256, 48);
-        assert_eq!(
-            algo.rsa_modulus_bits(&pss_spki(Some(long_salt))),
-            Some(2048)
         );
     }
 
@@ -926,7 +806,7 @@ mod tests {
         let unrestricted = pss_spki(None);
         let r_mixed = pss_spki(Some(pss_params(oid::ID_SHA256, oid::ID_SHA384, 32)));
         let r_plain = pss_spki(Some(pss_params(oid::ID_SHA256, oid::ID_SHA256, 32)));
-        let rsa_spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key()).to_spki_der();
+        let rsa_spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key());
 
         for spki in [&unrestricted, &r_mixed, &rsa_spki] {
             algo.verify_with_params(spki, b"hi", &mixed, params(PssHash::Sha384))
@@ -941,7 +821,6 @@ mod tests {
                 algo.verify_with_params(spki, b"hi", &mixed, params(PssHash::Sha512))
                     .is_err()
             );
-            assert_eq!(algo.rsa_modulus_bits(spki), Some(2048));
         }
         assert_eq!(
             algo.verify_with_params(&unrestricted, b"hi", &mixed, params(PssHash::Sha512))
@@ -1006,7 +885,6 @@ mod tests {
             .unwrap();
         let r = pss_spki(Some(pss_params(oid::ID_SHA512, oid::ID_SHA256, 32)));
         a512.verify_with_params(&r, b"hi", &sig, p).unwrap();
-        assert_eq!(a512.rsa_modulus_bits(&r), Some(2048));
         assert!(a512.verify_with_params(&r, b"other", &sig, p).is_err());
         assert!(
             a512.verify_with_params(
@@ -1018,7 +896,7 @@ mod tests {
             .is_err()
         );
         // The parameter set round-trips through `AnyPublicKey`.
-        let any = AnyPublicKey::from_spki_der(&r).unwrap();
+        let any = r;
         let alg = SignatureAlgorithmIdentifier::rsa_pss(PssParams {
             hash: PssHash::Sha512,
             mgf1_hash: PssHash::Sha256,
@@ -1063,8 +941,6 @@ mod tests {
         assert!(a384.verify(&r256, b"hi", &sig384).is_err());
         assert!(a384.verify(&r512, b"hi", &sig384).is_err());
         assert!(a512.verify(&r256, b"hi", &sig512).is_err());
-        assert_eq!(a384.rsa_modulus_bits(&r384), Some(2048));
-        assert_eq!(a384.rsa_modulus_bits(&r256), None);
         // The RSAE entries never accept a PSS-restricted key, whatever its
         // digest (RFC 8446 §4.2.3).
         assert!(
@@ -1075,7 +951,7 @@ mod tests {
         );
         // The key's own dispatch picks the entry for the signature's digest,
         // gated by its restriction.
-        let any = AnyPublicKey::from_spki_der(&r384).unwrap();
+        let any = r384;
         let alg384 = SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(PssHash::Sha384));
         let alg512 = SignatureAlgorithmIdentifier::rsa_pss(PssParams::for_hash(PssHash::Sha512));
         assert_eq!(
@@ -1103,12 +979,9 @@ mod tests {
                 algo.verify(&spki, b"hi", &sig).is_err(),
                 "{id} must refuse a PSS-restricted key"
             );
-            // The key-size hook agrees with `verify` rather than reporting a
-            // modulus for a key this entry would never accept.
-            assert_eq!(algo.rsa_modulus_bits(&spki), None, "{id}");
         }
         // The same signature under an `rsaEncryption` SPKI still verifies.
-        let rsa_spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key()).to_spki_der();
+        let rsa_spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key());
         find_by_id("rsa-pkcs1-sha256")
             .unwrap()
             .verify(&rsa_spki, b"hi", &sig)
@@ -1118,13 +991,11 @@ mod tests {
     #[test]
     fn pkcs1_sha256_verify_via_registry() {
         let key = rsa_test_key_a();
-        let spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key()).to_spki_der();
+        let spki = AnyPublicKey::Rsa(boxed_pk_from_rsa_test_key());
         let sig = key.sign_pkcs1v15::<Sha256>(b"hi").unwrap();
 
         let algo = find_by_id("rsa-pkcs1-sha256").unwrap();
         algo.verify(&spki, b"hi", &sig).unwrap();
         assert!(algo.verify(&spki, b"other", &sig).is_err());
-        // Modulus bits exposed for policy.
-        assert_eq!(algo.rsa_modulus_bits(&spki), Some(2048));
     }
 }

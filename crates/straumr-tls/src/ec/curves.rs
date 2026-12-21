@@ -110,6 +110,19 @@ impl CurveId {
         self.params().order_len
     }
 
+    /// The bit length of the group order - the quantity
+    /// [`SignaturePolicy::min_ec_bits`](crate::signature_registry::SignaturePolicy::min_ec_bits)
+    /// floors (OpenSSL's `EC_GROUP_order_bits`). Static rather than computed
+    /// so a policy check never builds a curve; a test cross-checks every
+    /// value against the real parameters.
+    pub fn order_bits(self) -> u32 {
+        match self {
+            CurveId::P256 => 256,
+            CurveId::P384 => 384,
+            CurveId::P521 => 521,
+        }
+    }
+
     /// Every supported curve, in declaration order.
     pub const ALL: &'static [CurveId] = &[CurveId::P256, CurveId::P384, CurveId::P521];
 
@@ -212,6 +225,19 @@ mod tests {
     fn all_curves_consistent() {
         for &id in CurveId::ALL {
             check(id);
+        }
+    }
+
+    /// The static `order_bits` table agrees with the real group order of
+    /// every curve.
+    #[test]
+    fn order_bits_match_params() {
+        for &curve in CurveId::ALL {
+            assert_eq!(
+                curve.order_bits() as usize,
+                curve.curve().order().bit_len(),
+                "{curve:?}"
+            );
         }
     }
 

@@ -684,42 +684,6 @@ impl Certificate {
         Ok(bytes)
     }
 
-    /// The subject's RSA public key. `LIMBS` must match the key's modulus size.
-    pub fn public_key<const LIMBS: usize>(&self) -> Result<RsaPublicKey<LIMBS>, Error> {
-        let mut seq = self.tbs_after_algid()?;
-        DistinguishedName::decode(&mut seq)?; // issuer
-        Validity::decode(&mut seq)?; // validity
-        DistinguishedName::decode(&mut seq)?; // subject
-        let mut spki = seq.read_sequence()?;
-        let alg = parse_oid(spki.read_sequence()?.read_oid()?)?;
-        if alg.as_slice() != oid::RSA_ENCRYPTION {
-            return Err(Error::UnsupportedAlgorithm);
-        }
-        let key_der = spki.read_bit_string()?;
-        Ok(RsaPublicKey::from_pkcs1_der(key_der)?)
-    }
-
-    /// Verifies the certificate signature against `issuer_key`. Only
-    /// `sha256WithRSAEncryption` is supported.
-    ///
-    /// As mandated by RFC 5280 §4.1.1.2, this first confirms the outer
-    /// `signatureAlgorithm` is byte-identical to the inner
-    /// `TBSCertificate.signature` AlgorithmIdentifier (via
-    /// `check_signature_algid_consistent`), keeping this typed entry point
-    /// uniform with [`verify_signature_with`](Self::verify_signature_with).
-    pub fn verify_signature<const LIMBS: usize>(
-        &self,
-        issuer_key: &RsaPublicKey<LIMBS>,
-    ) -> Result<(), Error> {
-        self.check_signature_algid_consistent()?;
-        let parts = self.parts()?;
-        if super::sigalg::algid_oid(parts.sig_algid)? != oid::SHA256_WITH_RSA {
-            return Err(Error::UnsupportedAlgorithm);
-        }
-        issuer_key.verify_pkcs1v15::<Sha256>(parts.tbs, parts.signature)?;
-        Ok(())
-    }
-
     /// The subject's public key as an algorithm-agnostic [`AnyPublicKey`]
     /// (every SPKI algorithm [`AnyPublicKey::from_spki_der`] accepts; an
     /// `id-RSASSA-PSS` key SPKI is [`AnyPublicKey::RsaPss`] with its RFC
@@ -851,16 +815,17 @@ impl Certificate {
     /// [`SignaturePolicy`](crate::signature_registry::SignaturePolicy) gate -
     /// the check the TLS chain validator applies to every chain signature:
     /// the registry entry the signature dispatches to must be on the
-    /// policy's whitelist, and the issuer key must meet its key-size floors
-    /// (RSA ≥ 2048 bits and EC ≥ 256-bit order under
-    /// [`SignaturePolicy::modern`](crate::signature_registry::SignaturePolicy::modern)).
+    /// policy's whitelist, and the issuer key must pass
+    /// [`SignaturePolicy::admit_key`](crate::signature_registry::SignaturePolicy::admit_key)
+    /// (under [`SignaturePolicy::modern`](crate::signature_registry::SignaturePolicy::modern):
+    /// RSA of 2048 to 8192 bits, EC of at least 256-bit order, Ed25519).
     /// A refused algorithm or key is [`Error::Verification`].
     ///
     /// This is how a non-TLS caller (e.g. an `openssl_x509_verify`
-    /// equivalent) opts in to legacy keys: parse the issuer with
-    /// [`subject_public_key_with_rsa_policy`](Self::subject_public_key_with_rsa_policy)
-    /// under [`RsaPolicy::LEGACY`](crate::rsa::RsaPolicy::LEGACY) and
-    /// verify under `SignaturePolicy::modern().with_min_rsa_bits(512)`.
+    /// equivalent) opts in to legacy keys: read the issuer key with
+    /// [`SignaturePolicy::key_from_spki`](crate::signature_registry::SignaturePolicy::key_from_spki)
+    /// under `SignaturePolicy::modern().with_min_rsa_bits(512)` and verify
+    /// under that same policy.
     pub fn verify_signature_with_policy(
         &self,
         issuer: &super::AnyPublicKey,
@@ -870,7 +835,7 @@ impl Certificate {
         let algo = issuer
             .signature_algorithm(&alg)
             .ok_or(Error::Verification)?;
-        if !policy.permits_certificate(algo, &issuer.to_spki_der()) {
+        if !policy.permits_certificate(algo, issuer) {
             return Err(Error::Verification);
         }
         self.verify_signature_with(issuer)
@@ -2262,11 +2227,15 @@ tvee2FY=\n\
         // Fields parse back.
         assert_eq!(cert.subject().unwrap(), name);
         assert_eq!(cert.issuer().unwrap(), name);
-        let parsed_key = cert.public_key::<32>().unwrap();
-        assert_eq!(parsed_key, key.public_key());
+        let parsed_key = cert.subject_public_key().unwrap();
+        assert!(cert.subject_public_key_matches(&rsa_any(&key)).unwrap());
 
         // The self-signature verifies with the embedded key.
-        cert.verify_signature::<32>(&parsed_key).unwrap();
+        cert.verify_signature_with(&parsed_key).unwrap();
+    }
+
+    fn rsa_any<const LIMBS: usize>(key: &RsaPrivateKey<LIMBS>) -> AnyPublicKey {
+        AnyPublicKey::Rsa(key.to_boxed().public_key())
     }
 
     #[test]
@@ -2290,8 +2259,8 @@ tvee2FY=\n\
         assert_eq!(leaf.subject().unwrap(), leaf_name);
         assert_eq!(leaf.issuer().unwrap(), ca_name);
         // Verifies under the CA key, not under the leaf's own key.
-        leaf.verify_signature::<32>(&ca_key.public_key()).unwrap();
-        assert!(leaf.verify_signature::<32>(&leaf_key.public_key()).is_err());
+        leaf.verify_signature_with(&rsa_any(&ca_key)).unwrap();
+        assert!(leaf.verify_signature_with(&rsa_any(&leaf_key)).is_err());
     }
 
     #[test]
@@ -2311,7 +2280,7 @@ tvee2FY=\n\
         let idx = der.len() / 3;
         der[idx] ^= 1;
         let bad = Certificate::from_der(der).unwrap();
-        assert!(bad.verify_signature::<32>(&key.public_key()).is_err());
+        assert!(bad.verify_signature_with(&rsa_any(&key)).is_err());
     }
 
     // A P-256 ECDSA self-signed certificate produced by OpenSSL
@@ -2496,7 +2465,7 @@ RENTjAEB2yR6Dd5XY5jNxLqSJH4fJUKeGH8lMauQh7YCIGf8bBLXdk+nCnKjuiZw\n\
             leaf.verify_signature_with(&ca_rsa).unwrap();
             let algo = ca_rsa.signature_algorithm(&alg).unwrap();
             assert_eq!(algo.id(), id);
-            assert!(policy.permits(algo, &ca_rsa.to_spki_der()));
+            assert!(policy.permits(algo, &ca_rsa));
             // The PSS forms of the issuer key: unrestricted and pinned to
             // the signature's parameter set accept, pinned elsewhere refuses.
             leaf.verify_signature_with(&AnyPublicKey::RsaPss(
@@ -4153,6 +4122,14 @@ ychU4nzuraYi2jNpgZhSF+plk2mEygHvRKTdSsvVFUfuVRIu\n\
         }
         let legacy = SignaturePolicy::modern().with_min_rsa_bits(512);
         cert.verify_signature_with_policy(&key, &legacy).unwrap();
+        // The policy that admits the key also reads it, and the one that
+        // refuses it refuses at the read.
+        let read = legacy.key_from_spki(spki).unwrap();
+        cert.verify_signature_with_policy(&read, &legacy).unwrap();
+        assert_eq!(
+            SignaturePolicy::modern().key_from_spki(spki).err(),
+            Some(Error::UnsupportedAlgorithm)
+        );
 
         // A policy that does not whitelist the algorithm still refuses it,
         // whatever the key size.

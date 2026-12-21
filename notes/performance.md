@@ -71,15 +71,13 @@ on every path edge. Fix proposed: pre-index the serials as a sorted
 `Vec<SerialNumber>` at `CrlStore::add_der`, which already calls `entries()` once
 and throws the result away.
 
-## PERF-004 - Signature policy re-parses and re-encodes the key for every chain signature
+## PERF-004 - The chain search re-encodes the key for every signature memo
 
 Reported by the tls-pki hunter.
 
-`SignaturePolicy::permits()` re-parses the SPKI (`rsa_modulus_bits(spki)`), and
-`check_signature_policy` re-encodes the key via `key.to_spki_der()`, for every
-chain signature. `Work::signature` also hashes `key.to_spki_der()` on every
-call. The parsed key already knows its size and its SPKI. The `ParsedCert` move
-in `structural.md` would carry both.
+`Work::signature` (`tls/pki/search.rs`) hashes `key.to_spki_der()` on every
+call, re-encoding a key whose SPKI bytes the certificate already holds. The
+`ParsedCert` move in `structural.md` would carry them.
 
 ## PERF-005 - `BoxedRsaPrivateKey::public_key()` rebuilds a Montgomery context on every call
 

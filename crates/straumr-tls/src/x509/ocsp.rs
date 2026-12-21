@@ -649,7 +649,10 @@ impl OcspResponse {
         // 1. Signature. Try the issuer key first; fall back to a delegated
         //    responder cert if present. Both the BasicOCSPResponse signature
         //    and the responder cert's signature are gated by `policy`.
-        let issuer_key = AnyPublicKey::from_spki_der(issuer_spki_der)?;
+        // Read and admitted by the same policy that judges the chain, so a
+        // lowered RSA floor that verifies the chain also reads its issuer
+        // here.
+        let issuer_key = policy.key_from_spki(issuer_spki_der)?;
         let issuer_key_bits = spki_key_bits(issuer_spki_der)?;
         if self
             .verify_signature_with_policy(&issuer_key, policy)

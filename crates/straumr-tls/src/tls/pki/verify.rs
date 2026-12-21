@@ -26,7 +26,6 @@
 
 use super::crls::CrlStore;
 use super::store::{RootCertStore, TrustAnchor};
-use crate::rsa::RsaPolicy;
 use crate::signature_registry::SignaturePolicy;
 use crate::tls::Error;
 use crate::x509::{
@@ -81,72 +80,13 @@ impl LeafIssuer {
     }
 }
 
-/// The RSA parse bounds `policy` calls for: [`RsaPolicy::DEFAULT`], or
-/// [`RsaPolicy::LEGACY`] when the policy has been lowered below the default
-/// parse floor (via `SignaturePolicy::with_min_rsa_bits` /
-/// `ConfigBuilder::min_rsa_key_bits`), so a peer key that small must be
-/// parsed for the policy to judge it. Under the default 2048-bit signature
-/// floor this is the default.
-fn rsa_parse_policy(policy: &SignaturePolicy) -> RsaPolicy {
-    let floor = u32::try_from(RsaPolicy::DEFAULT.min_bits).unwrap_or(u32::MAX);
-    if policy.min_rsa_bits < floor {
-        RsaPolicy::LEGACY
-    } else {
-        RsaPolicy::DEFAULT
-    }
-}
-
-// The generic X.509 parser recognises more key types than this TLS profile.
-// Apply the same restriction to leaf keys, raw keys and issuer keys.
-fn supported_key(key: &AnyPublicKey) -> bool {
-    use crate::ec::CurveId;
-    match key {
-        AnyPublicKey::Ecdsa(k) => matches!(
-            k.named_curve(),
-            Some(CurveId::P256 | CurveId::P384 | CurveId::P521)
-        ),
-        AnyPublicKey::Rsa(_) | AnyPublicKey::RsaPss(..) | AnyPublicKey::Ed25519(_) => true,
-        _ => false,
-    }
-}
-
-pub(super) fn check_key(
-    key: &AnyPublicKey,
-    policy: &SignaturePolicy,
-) -> Result<(), crate::x509::Error> {
-    use crate::ec::CurveId;
-    let allowed = match key {
-        AnyPublicKey::Rsa(k) | AnyPublicKey::RsaPss(k, _) => {
-            (policy.min_rsa_bits as usize..=8192).contains(&k.modulus().bit_len())
-        }
-        AnyPublicKey::Ecdsa(k) => {
-            policy.min_ec_bits
-                <= match k.named_curve() {
-                    Some(CurveId::P256) => 256,
-                    Some(CurveId::P384) => 384,
-                    Some(CurveId::P521) => 521,
-                    _ => 0,
-                }
-        }
-        _ => true,
-    };
-    if allowed && supported_key(key) {
-        Ok(())
-    } else {
-        Err(crate::x509::Error::UnsupportedAlgorithm)
-    }
-}
-
-/// The subject key of `cert`, parsed with the RSA floor `policy` calls for:
-/// [`rsa_parse_policy`]. Every use of the key in the TLS engines still
-/// passes `policy.permits`, which applies the policy's own `min_rsa_bits`.
+/// The subject key of `cert`, read and admitted by `policy`
+/// ([`SignaturePolicy::key_from_spki`]).
 pub(crate) fn cert_key(
     cert: &Certificate,
     policy: &SignaturePolicy,
 ) -> Result<AnyPublicKey, crate::x509::Error> {
-    let key = cert.subject_public_key_with_rsa_policy(&rsa_parse_policy(policy))?;
-    check_key(&key, policy)?;
-    Ok(key)
+    policy.key_from_spki(cert.spki_der()?)
 }
 
 /// [`cert_key`] for a bare `SubjectPublicKeyInfo` (RFC 7250 raw keys).
@@ -154,9 +94,7 @@ pub(crate) fn spki_key(
     spki: &[u8],
     policy: &SignaturePolicy,
 ) -> Result<AnyPublicKey, crate::x509::Error> {
-    let key = AnyPublicKey::from_spki_der_with_rsa_policy(spki, &rsa_parse_policy(policy))?;
-    check_key(&key, policy)?;
-    Ok(key)
+    policy.key_from_spki(spki)
 }
 
 /// The result of a successful chain verification.
@@ -511,7 +449,7 @@ pub(crate) fn check_signature_policy(
     let algo = key
         .signature_algorithm(algorithm)
         .ok_or(CrlRejection::UnsupportedAlgorithm)?;
-    if check_key(key, policy).is_err() || !policy.permits_certificate(algo, &key.to_spki_der()) {
+    if !policy.permits_certificate(algo, key) {
         return Err(CrlRejection::DisallowedAlgorithm);
     }
     Ok(())
