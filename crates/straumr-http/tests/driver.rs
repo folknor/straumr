@@ -599,6 +599,48 @@ fn driver_redirect_errors_are_not_first_hop_refusals() {
 }
 
 #[test]
+fn driver_redirect_proxy_setup_failure_reports_prior_dispatch() {
+    struct Route(Error);
+    impl Connector for Route {
+        fn connect(&self, target: Target) -> Connect {
+            let error = self.0;
+            Box::pin(async move {
+                if target.url.host_str() == Some("other.invalid") {
+                    return Err(error);
+                }
+                Tcp.connect(target).await
+            })
+        }
+    }
+
+    for (failure, expected) in [
+        (Error::Proxy, Error::RedirectAfterDispatch),
+        (Error::ProxyTls, Error::RedirectAfterDispatch),
+        (Error::ProxyRefused(502), Error::RedirectAfterDispatch),
+        (Error::Socks(1), Error::RedirectAfterDispatch),
+        (
+            Error::ProxyAuthenticationRequired,
+            Error::ProxyAuthenticationRequired,
+        ),
+    ] {
+        let (url, peer) = server(|mut stream| {
+            head(&mut stream);
+            stream.write_all(b"HTTP/1.1 303 See Other\r\nLocation: http://other.invalid/\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+        let client = BlockingClient::new(Config {
+            connector: Arc::new(Route(failure)),
+            redirects: Redirect::Follow(1),
+            ..setup()
+        });
+        assert_eq!(
+            client.send(Request::new(Method::GET, &url).unwrap()).err(),
+            Some(expected)
+        );
+        peer.join().unwrap();
+    }
+}
+
+#[test]
 fn driver_loopback_is_direct_and_cannot_be_overridden_off_host() {
     let never = Arc::new(Never(AtomicUsize::new(0)));
     let c = BlockingClient::new(Config {

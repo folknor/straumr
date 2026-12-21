@@ -8,6 +8,8 @@ use std::{
     task::{Context, Poll, ready},
 };
 
+pub(crate) const ACCEPTED_CODINGS: &str = "gzip, br, zstd";
+
 /// The one coding to undo, or None to hand the body over as it came. Every
 /// field and every list element counts alike (RFC 9110 section 8.4), and
 /// `identity` is no coding. A body with more than one coding, one this
@@ -204,6 +206,12 @@ mod tests {
     }
     #[test]
     fn which_coding_is_undone() {
+        for advertised in ACCEPTED_CODINGS.split(',').map(str::trim) {
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_ENCODING, HeaderValue::from_str(advertised).unwrap());
+            let _decoded = reader(&mut headers, Box::new(Cursor::new(Vec::<u8>::new()))).unwrap();
+            assert!(!headers.contains_key(CONTENT_ENCODING), "{advertised}");
+        }
         for (fields, expected) in [
             (&["gzip"][..], Some("gzip")),
             (&["X-GZIP"], Some("gzip")),

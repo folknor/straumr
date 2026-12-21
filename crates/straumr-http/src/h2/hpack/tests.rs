@@ -249,7 +249,9 @@ fn test_encoder_never_indexes_credentials() {
         [
             HeaderField::new(b"authorization", b"Bearer abc"),
             HeaderField::new(b"cookie", b"id=1"),
-            HeaderField::sensitive(b"x-secret", b"1"),
+            HeaderField::new(b"x-api-key", b"1"),
+            HeaderField::new(b"x-auth-token", b"2"),
+            HeaderField::sensitive(b"x-private", b"3"),
         ],
         &mut block,
     );

@@ -21,8 +21,10 @@ use std::{
     task::{Context, Poll},
 };
 
-const STREAMS: usize = 32;
-const BLOCK: usize = 16384;
+use crate::limits::{
+    BODY_BLOCK, H1_READ_AHEAD, MAX_H1_RESPONSE_HEAD_BYTES, MAX_H2_INTERIM,
+    MAX_H2_RESPONSE_HEADER_LIST_SIZE, STREAMS,
+};
 const H1: StreamId = StreamId::ZERO;
 
 #[derive(Default)]
@@ -216,9 +218,10 @@ impl Exchange {
     }
     fn head(&mut self, status: u16, headers: HeaderMap) -> Result<()> {
         let status = StatusCode::from_u16(status).map_err(|_| Error::Protocol)?;
-        if status.as_u16() < 200
-            || status.as_u16() > 599
-            || self.answered
+        if matches!(
+            h1::status_class(status.as_u16()),
+            None | Some(h1::StatusClass::Informational)
+        ) || self.answered
             || headers.contains_key(TRANSFER_ENCODING) && headers.contains_key(CONTENT_LENGTH)
             || status == StatusCode::NO_CONTENT
                 && (headers.contains_key(TRANSFER_ENCODING) || headers.contains_key(CONTENT_LENGTH))
@@ -260,20 +263,27 @@ impl Exchange {
 }
 
 enum Wire {
-    One(Box<h1::ClientConn>, Vec<u8>),
+    One(Box<h1::ClientConn>, Vec<u8>, usize),
     Two(Box<conn::ClientConn>),
 }
 impl Wire {
     fn output(&self) -> &[u8] {
         match self {
-            Self::One(_, out) => out,
+            Self::One(_, out, sent) => &out[*sent..],
             Self::Two(c) => c.output(),
         }
     }
     fn consume(&mut self, n: usize) {
         match self {
-            Self::One(_, out) => {
-                out.drain(..n);
+            Self::One(_, out, sent) => {
+                *sent += n;
+                if *sent == out.len() {
+                    out.clear();
+                    *sent = 0;
+                } else if *sent >= out.len() - *sent {
+                    out.drain(..*sent);
+                    *sent = 0;
+                }
             }
             Self::Two(c) => c.consume_output(n),
         }
@@ -284,11 +294,11 @@ impl Wire {
         }
     }
     fn begin(&mut self, r: &Request, forward: Option<&dyn ForwardProxy>) -> Result<StreamId> {
-        let host = &r.url[url::Position::BeforeHost..url::Position::AfterPort];
+        let host = crate::transport::authority(&r.url);
         let path = &r.url[url::Position::BeforePath..url::Position::AfterQuery];
         let empty = r.body.is_empty();
         match self {
-            Self::One(c, out) => {
+            Self::One(c, out, _) => {
                 let target = if forward.is_some() {
                     r.url.as_str()
                 } else {
@@ -359,7 +369,7 @@ impl Wire {
     }
     fn send(&mut self, key: StreamId, bytes: &[u8]) -> Result<usize> {
         match self {
-            Self::One(c, out) => {
+            Self::One(c, out, _) => {
                 if bytes.is_empty() {
                     c.end_body(out)
                 } else {
@@ -486,7 +496,7 @@ impl Session {
         self.quiet = now;
         loop {
             let n = match &mut self.wire {
-                Wire::One(c, _) => {
+                Wire::One(c, _, _) => {
                     if self.active.is_empty() {
                         return Err(Error::Protocol);
                     }
@@ -520,7 +530,7 @@ impl Session {
             let mut done = None;
             let mut failure = None;
             match &mut self.wire {
-                Wire::One(c, out) => {
+                Wire::One(c, out, sent) => {
                     let Some(x) = self.active.get_mut(&H1) else {
                         return Ok(());
                     };
@@ -554,6 +564,7 @@ impl Session {
                             )?;
                             if x.stopped {
                                 out.clear();
+                                *sent = 0;
                             }
                         }
                         h1::ClientEvent::Body(b) => x.data(b),
@@ -600,6 +611,8 @@ impl Session {
                         } => {
                             x.head(
                                 status,
+                                // The engine validates a single leading :status
+                                // before emitting Event::Response.
                                 headers(fields.iter().skip(1).map(|f| (f.name, f.value)))?,
                             )?;
                             if end_stream {
@@ -608,7 +621,7 @@ impl Session {
                         }
                         Event::Informational { status, .. } => {
                             x.interim += 1;
-                            if x.interim > 16 {
+                            if x.interim > MAX_H2_INTERIM {
                                 failure = Some((key, Error::Limit));
                             }
                             if status == 100 {
@@ -729,6 +742,8 @@ impl Session {
         let mut failed = Vec::new();
         // Start after the last writer. A continuously ready first stream
         // must not monopolize the connection window or output budget.
+        // Each active exchange owns a permit, and the permit cap is at most
+        // STREAMS. Keep the snapshot on the stack for the upload hot path.
         let mut order = [H1; STREAMS];
         let mut count = 0;
         for &key in self.active.keys() {
@@ -746,11 +761,11 @@ impl Session {
                 continue;
             }
             let Some(r) = &mut x.upload else { continue };
-            if x.waiting.is_some() || self.wire.output().len() >= BLOCK {
+            if x.waiting.is_some() || self.wire.output().len() >= BODY_BLOCK {
                 continue;
             }
             if x.pos == x.chunk.len() {
-                x.chunk.resize(BLOCK, 0);
+                x.chunk.resize(BODY_BLOCK, 0);
                 match Pin::new(r).poll_read(cx, &mut x.chunk) {
                     Poll::Ready(Ok(n)) => {
                         x.chunk.truncate(n);
@@ -801,7 +816,7 @@ impl Session {
     fn readable(&self) -> bool {
         self.active
             .get(&H1)
-            .is_none_or(|x| x.job.pipe.data.lock().unwrap().bytes.len() < 65535)
+            .is_none_or(|x| x.job.pipe.data.lock().unwrap().bytes.len() < H1_READ_AHEAD)
     }
 }
 
@@ -829,16 +844,17 @@ pub(super) fn spawn(
             Box::new(h1::ClientConn::with_limits(
                 h1::Limits::new()
                     .with_max_body(u64::MAX)
-                    .with_max_header_bytes(65536),
+                    .with_max_header_bytes(MAX_H1_RESPONSE_HEAD_BYTES),
             )),
             Vec::new(),
+            0,
         ),
         Protocol::Http2 => Wire::Two(Box::new(conn::ClientConn::new(
             conn::Config::new()
                 .stream_window(65535)
                 .connection_window(1 << 23)
                 .adaptive_window(true)
-                .max_header_list_size(65536),
+                .max_header_list_size(MAX_H2_RESPONSE_HEADER_LIST_SIZE),
         ))),
     };
     let now = cfg.clock.now();
@@ -883,7 +899,7 @@ pub(super) fn spawn(
 async fn pump(mut s: Session, mut io: Box<dyn Duplex>, rx: Receiver<Job>) {
     let mut rx = Box::pin(rx);
     let mut timer = None;
-    let mut buf = vec![0; BLOCK];
+    let mut buf = vec![0; BODY_BLOCK];
     let mut flush = false;
     let result: Result<()> = std::future::poll_fn(|cx| {
         // Limit work per wake even when both ends are continuously ready.
@@ -904,7 +920,7 @@ async fn pump(mut s: Session, mut io: Box<dyn Duplex>, rx: Receiver<Job>) {
                     Poll::Pending => {}
                 }
             }
-            if s.wire.output().len() < BLOCK {
+            if s.wire.output().len() < BODY_BLOCK {
                 match rx.as_mut().poll_next(cx) {
                     Poll::Ready(Some(job)) => {
                         s.admit(job, now);

@@ -5,13 +5,17 @@ use std::{fmt, io, sync::Arc};
 pub use straumr_tls::TlsStream;
 use straumr_tls::tls::{Config, Connection, RootCertStore};
 
+type ConfiguredRoots = Result<RootCertStore, Arc<io::Error>>;
+
 type Make = dyn Fn(&str, &[&[u8]]) -> io::Result<Config> + Send + Sync;
 /// How a TLS peer is authenticated. The default trusts the root sets that
-/// are compiled in, see the `webpki-roots` and `native-roots` features.
+/// are compiled in, see the `webpki-roots` and `native-roots` features. The
+/// first lookup caches its configured roots or its error for this policy and
+/// its clones.
 #[derive(Clone, Default)]
 pub struct TlsPolicy {
     make: Option<Arc<Make>>,
-    configured: Arc<async_lock::Mutex<Option<RootCertStore>>>,
+    configured: Arc<async_lock::Mutex<Option<ConfiguredRoots>>>,
     /// Overrides what the configuration says about Extended Master Secret.
     ems: Option<bool>,
     entropy: Option<Arc<dyn straumr_tls::tls::EntropySource>>,
@@ -26,6 +30,11 @@ fn alpn(offer: &[&[u8]]) -> Vec<Vec<u8>> {
     offer.iter().map(|p| p.to_vec()).collect()
 }
 impl TlsPolicy {
+    /// Load the configured roots now and report any configuration error.
+    pub fn configured() -> io::Result<Self> {
+        RootCertStore::configured().map(Self::with_roots)
+    }
+
     /// Trust exactly these roots.
     pub fn with_roots(roots: RootCertStore) -> Self {
         Self::custom(move |name, offer| {
@@ -132,11 +141,19 @@ impl TlsPolicy {
             make(name, offer)?
         } else {
             let mut cache = self.configured.lock().await;
-            if cache.is_none() {
-                *cache = Some(blocking::unblock(RootCertStore::configured).await?);
-            }
+            let roots = if let Some(roots) = cache.as_ref() {
+                roots
+            } else {
+                let roots = blocking::unblock(RootCertStore::configured)
+                    .await
+                    .map_err(Arc::new);
+                cache.insert(roots)
+            };
+            let roots = roots
+                .as_ref()
+                .map_err(|error| io::Error::new(error.kind(), Arc::clone(error)))?;
             Config::builder()
-                .roots(cache.as_ref().unwrap().clone())
+                .roots(roots.clone())
                 .server_name(name)
                 .alpn(alpn(offer))
                 .build()

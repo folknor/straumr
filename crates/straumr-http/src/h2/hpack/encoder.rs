@@ -5,15 +5,7 @@ use alloc::vec::Vec;
 use super::table::Table;
 use super::{HeaderField, huffman, int};
 
-/// Names whose values are never put in a dynamic table, whatever the
-/// caller says: credentials, which a compression side channel could guess
-/// a byte at a time (RFC 7541 section 7.1.3).
-const NEVER_INDEXED: [&[u8]; 4] = [
-    b"authorization",
-    b"proxy-authorization",
-    b"cookie",
-    b"set-cookie",
-];
+use straumr_http_core::fields::is_credential;
 
 /// Names whose values rarely repeat; indexing them only evicts entries that
 /// would have been reused.
@@ -126,7 +118,7 @@ impl Encoder {
     }
 
     fn field(&mut self, field: HeaderField<'_>, out: &mut Vec<u8>) {
-        let never = field.sensitive || NEVER_INDEXED.contains(&field.name);
+        let never = field.sensitive || is_credential(field.name);
         let found = self.table.find(field.name, field.value);
         if let Some((index, true)) = found
             && !never

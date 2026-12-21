@@ -17,6 +17,8 @@ mod client;
 #[cfg(feature = "high-level-client")]
 mod decode;
 #[cfg(feature = "high-level-client")]
+mod limits;
+#[cfg(feature = "high-level-client")]
 pub mod resume;
 #[cfg(feature = "high-level-client")]
 mod session;

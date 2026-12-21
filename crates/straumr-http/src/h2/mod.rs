@@ -8,7 +8,8 @@ pub mod hpack;
 pub use error::{ErrorCode, FrameError};
 pub use hpack::HpackError;
 
-/// The crate version, as published (`CARGO_PKG_VERSION`).
+/// The published `straumr-http` crate version. This module-level alias is
+/// retained for callers that already report it in diagnostics.
 ///
 /// # Examples
 ///

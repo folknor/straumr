@@ -16,14 +16,7 @@ use crate::h1::{FieldSpan, Limits, OwnedRequestHead, Parsed, parse_request_head}
 use super::error::Malformed;
 use crate::h2::hpack::{HeaderField, HeaderList};
 
-/// Fields RFC 9113 section 8.2.2 forbids in HTTP/2.
-const CONNECTION_SPECIFIC: [&[u8]; 5] = [
-    b"connection",
-    b"keep-alive",
-    b"proxy-connection",
-    b"transfer-encoding",
-    b"upgrade",
-];
+pub(crate) use straumr_http_core::fields::is_h2_connection_specific as is_connection_specific;
 
 /// The request's scheme.
 #[non_exhaustive]
@@ -96,7 +89,7 @@ pub(crate) fn check_value(value: &[u8]) -> Result<(), Malformed> {
 pub(crate) fn check_regular(f: &HeaderField<'_>) -> Result<(), Malformed> {
     check_name(f.name)?;
     check_value(f.value)?;
-    if CONNECTION_SPECIFIC.contains(&f.name) {
+    if is_connection_specific(f.name) {
         return Err(Malformed::ConnectionSpecific);
     }
     if f.name == b"te" && !f.value.eq_ignore_ascii_case(b"trailers") {
@@ -325,15 +318,6 @@ pub(crate) fn check_response(list: &HeaderList) -> Result<(u16, Option<u64>), Ma
         }
     }
     Ok((status.ok_or(Malformed::Status)?, content_length))
-}
-
-/// Whether a response field is one this side drops when it maps an
-/// HTTP/1.1 response onto HTTP/2 (section 8.2.2: an intermediary removes
-/// them).
-pub(crate) fn is_connection_specific(name: &[u8]) -> bool {
-    CONNECTION_SPECIFIC
-        .iter()
-        .any(|c| c.eq_ignore_ascii_case(name))
 }
 
 #[cfg(test)]

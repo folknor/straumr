@@ -39,6 +39,40 @@ pub enum Error {
     Json,
     Reset(u32),
 }
+impl Error {
+    pub(crate) fn before_dispatch(self) -> bool {
+        match self {
+            Self::Invalid
+            | Self::Connect
+            | Self::OriginTls
+            | Self::Proxy
+            | Self::ProxyTls
+            | Self::ProxyRefused(_)
+            | Self::Socks(_)
+            | Self::ConnectTimeout
+            | Self::NotSent
+            | Self::Refused
+            | Self::Limit => true,
+            Self::RandomUnavailable
+            | Self::ProxyAuthenticationRequired
+            | Self::ProxyAuthenticationRejected
+            | Self::RedirectAfterDispatch
+            | Self::IdleTimeout
+            | Self::TotalTimeout
+            | Self::HeadTimeout
+            | Self::PingTimeout
+            | Self::Transport
+            | Self::Protocol
+            | Self::Truncated
+            | Self::Upload
+            | Self::Redirect
+            | Self::Decode
+            | Self::Resume
+            | Self::Json
+            | Self::Reset(_) => false,
+        }
+    }
+}
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "HTTP {self:?}")
@@ -68,6 +102,33 @@ pub struct Request {
     pub redirects: Option<Redirect>,
     pub limit: Option<u64>,
 }
+pub(crate) struct DebugHeaders<'a>(pub(crate) &'a HeaderMap);
+
+impl std::fmt::Debug for DebugHeaders<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut map = f.debug_map();
+        for (name, value) in self.0 {
+            if value.is_sensitive()
+                || straumr_http_core::fields::is_credential(name.as_str().as_bytes())
+            {
+                map.entry(name, &"<redacted>");
+            } else {
+                map.entry(name, value);
+            }
+        }
+        map.finish()
+    }
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("method", &self.method)
+            .field("headers", &DebugHeaders(&self.headers))
+            .finish_non_exhaustive()
+    }
+}
+
 impl Request {
     pub fn new(method: Method, url: &str) -> Result<Self> {
         let url = Url::parse(url).map_err(|_| Error::Invalid)?;
@@ -90,7 +151,9 @@ impl Request {
     pub fn header(mut self, name: &str, value: impl AsRef<[u8]>) -> Result<Self> {
         let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| Error::Invalid)?;
         let mut value = HeaderValue::from_bytes(value.as_ref()).map_err(|_| Error::Invalid)?;
-        value.set_sensitive(matches!(name, AUTHORIZATION | PROXY_AUTHORIZATION | COOKIE));
+        value.set_sensitive(straumr_http_core::fields::is_credential(
+            name.as_str().as_bytes(),
+        ));
         self.headers
             .try_insert(name, value)
             .map_err(|_| Error::Limit)?;

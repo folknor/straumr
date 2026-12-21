@@ -1,4 +1,8 @@
 use super::*;
+use crate::limits::{
+    BODY_BLOCK, DEFAULT_REPRESENTATION_LIMIT, MAX_ORIGINS, MAX_REQUEST_FIELD_BYTES,
+    MAX_REQUEST_FIELDS, MAX_URL_BYTES,
+};
 use crate::{
     body::Reader,
     session::{self, Entry, Reservation},
@@ -15,7 +19,7 @@ use std::{
     task::{Context, Poll},
 };
 
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 pub enum Redirect {
     #[default]
     Manual,
@@ -51,6 +55,56 @@ pub struct Config {
     pub body_limit: u64,
     pub user_agent: Option<HeaderValue>,
 }
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("protocol", &self.protocol)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("head_timeout", &self.head_timeout)
+            .field("idle_timeout", &self.idle_timeout)
+            .field("total_timeout", &self.total_timeout)
+            .field("continue_timeout", &self.continue_timeout)
+            .field("tcp_keepalive", &self.tcp_keepalive)
+            .field("ping_interval", &self.ping_interval)
+            .field("ping_timeout", &self.ping_timeout)
+            .field("pool_idle", &self.pool_idle)
+            .field("max_idle_per_host", &self.max_idle_per_host)
+            .field("max_connections_per_host", &self.max_connections_per_host)
+            .field("redirects", &self.redirects)
+            .field("https_only", &self.https_only)
+            .field("https_or_loopback", &self.https_or_loopback)
+            .field("wire_limit", &self.wire_limit)
+            .field("decode", &self.decode)
+            .field("body_limit", &self.body_limit)
+            .finish_non_exhaustive()
+    }
+}
+impl Config {
+    fn address_for(&self, url: &Url) -> Result<Option<SocketAddr>> {
+        Ok(self
+            .addresses
+            .get(url.host_str().ok_or(Error::Invalid)?)
+            .copied())
+    }
+
+    /// Check client settings before constructing a client.
+    pub fn validate(&self) -> Result<()> {
+        if self.max_connections_per_host == 0
+            || (self.protocol == Protocol::Http2
+                && self.ping_interval.is_some()
+                && self.ping_timeout.is_zero())
+            || (self.https_only && self.https_or_loopback)
+            || matches!(
+                self.redirects,
+                Redirect::Follow(0) | Redirect::SameOrigin(0)
+            )
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         let secs = Duration::from_secs;
@@ -73,9 +127,9 @@ impl Default for Config {
             redirects: Redirect::Manual,
             https_only: false,
             https_or_loopback: false,
-            wire_limit: 2 << 30,
+            wire_limit: DEFAULT_REPRESENTATION_LIMIT,
             decode: true,
-            body_limit: 2 << 30,
+            body_limit: DEFAULT_REPRESENTATION_LIMIT,
             user_agent: None,
         }
     }
@@ -92,7 +146,13 @@ type Pool = Arc<Mutex<HashMap<String, Origin>>>;
 struct Dial(Pool, String);
 impl Drop for Dial {
     fn drop(&mut self) {
-        if let Some(p) = self.0.lock().unwrap().get_mut(&self.1) {
+        // A poisoned pool may be the reason we are already unwinding. Cleanup
+        // still releases this dial's admission slot without a second panic.
+        let mut pool = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(p) = pool.get_mut(&self.1) {
             p.dialing -= 1;
         }
     }
@@ -126,6 +186,12 @@ impl Client {
     pub fn tokio(cfg: Config) -> Self {
         Self::new(cfg, Driver::Tokio)
     }
+    /// Construct a Tokio client after validating the configuration.
+    #[cfg(feature = "tokio")]
+    pub fn try_tokio(cfg: Config) -> Result<Self> {
+        cfg.validate()?;
+        Ok(Self::tokio(cfg))
+    }
     fn new(cfg: Config, driver: Driver) -> Self {
         Self {
             cfg: Arc::new(cfg),
@@ -148,13 +214,15 @@ impl Client {
             (local.is_none() && cfg.connector.path_dependent(url)).then(|| url.path().to_owned());
         let (gate, serialize) = {
             let mut pool = self.pool.lock().unwrap();
-            if pool.len() >= 256 && !pool.contains_key(&key) {
+            if pool.len() >= MAX_ORIGINS && !pool.contains_key(&key) {
+                // Each in-flight acquisition holds a gate clone until it
+                // leaves acquire, keeping its origin alive across awaits.
                 pool.retain(|_, p| {
                     p.dialing != 0
                         || Arc::strong_count(&p.gate) > 1
                         || p.connections.iter().any(|(_, c)| !c.closed() && !c.idle())
                 });
-                if pool.len() >= 256 {
+                if pool.len() >= MAX_ORIGINS {
                     return Err(Error::Limit);
                 }
             }
@@ -174,6 +242,9 @@ impl Client {
         {
             let mut pool = self.pool.lock().unwrap();
             let p = pool.get_mut(&key).ok_or(Error::NotSent)?;
+            // Reusing pooled entries and removing idle entries both require this
+            // lock. A newly dialed entry takes its first permit before insertion.
+            // The session can release permits while we hold the lock.
             let mut idle = 0;
             p.connections.retain(|(_, c)| {
                 if c.closed() {
@@ -218,10 +289,7 @@ impl Client {
         let target = Target {
             url: url.clone(),
             deadline,
-            address: local.or(cfg
-                .addresses
-                .get(url.host_str().ok_or(Error::Invalid)?)
-                .copied()),
+            address: local.or(cfg.address_for(url)?),
             protocol: cfg.protocol,
             keepalive: cfg.tcp_keepalive,
             driver: self.driver,
@@ -270,15 +338,9 @@ impl Client {
         })
         .await;
         match result {
-            Err(
-                Error::Invalid
-                | Error::Limit
-                | Error::Connect
-                | Error::OriginTls
-                | Error::ConnectTimeout
-                | Error::NotSent
-                | Error::Refused,
-            ) if redirected => Err(Error::RedirectAfterDispatch),
+            Err(error) if redirected && error.before_dispatch() => {
+                Err(Error::RedirectAfterDispatch)
+            }
             result => result,
         }
     }
@@ -303,20 +365,9 @@ impl Client {
                 return Err(Error::Invalid);
             }
             if req.headers.keys().any(|n| {
-                matches!(
-                    n.as_str(),
-                    "host"
-                        | "content-length"
-                        | "connection"
-                        | "transfer-encoding"
-                        | "expect"
-                        | "upgrade"
-                        | "proxy-connection"
-                        | "proxy-authorization"
-                        | "keep-alive"
-                        | "te"
-                        | "trailer"
-                )
+                let name = n.as_str();
+                straumr_http_core::fields::is_h1_managed_field(name)
+                    || matches!(name, "host" | "expect" | "proxy-authorization")
             }) {
                 return Err(Error::Invalid);
             }
@@ -327,14 +378,10 @@ impl Client {
                     Some(url::Host::Ipv6(ip)) if ip.is_loopback() => ip.into(),
                     _ => return Err(Error::Invalid),
                 };
-                let addr = cfg
-                    .addresses
-                    .get(req.url.host_str().ok_or(Error::Invalid)?)
-                    .copied()
-                    .unwrap_or(SocketAddr::new(
-                        ip,
-                        req.url.port_or_known_default().ok_or(Error::Invalid)?,
-                    ));
+                let addr = cfg.address_for(&req.url)?.unwrap_or(SocketAddr::new(
+                    ip,
+                    req.url.port_or_known_default().ok_or(Error::Invalid)?,
+                ));
                 if !addr.ip().is_loopback() {
                     return Err(Error::Invalid);
                 }
@@ -342,7 +389,7 @@ impl Client {
             } else {
                 None
             };
-            if req.headers.len() > 2048 {
+            if req.headers.len() > MAX_REQUEST_FIELDS {
                 return Err(Error::Limit);
             }
             if let Some(agent) = &cfg.user_agent
@@ -354,15 +401,15 @@ impl Client {
             if cfg.decode && !range {
                 req.headers
                     .entry(ACCEPT_ENCODING)
-                    .or_insert(HeaderValue::from_static("gzip, br, zstd"));
+                    .or_insert(HeaderValue::from_static(decode::ACCEPTED_CODINGS));
             }
-            if req.url.as_str().len() > 65536
+            if req.url.as_str().len() > MAX_URL_BYTES
                 || req
                     .headers
                     .iter()
                     .map(|(k, v)| k.as_str().len() + v.len() + 32)
                     .sum::<usize>()
-                    > 65536
+                    > MAX_REQUEST_FIELD_BYTES
             {
                 return Err(Error::Limit);
             }
@@ -401,7 +448,7 @@ impl Client {
             }
             let target = match redirects {
                 Redirect::Manual => None,
-                _ if matches!(status, 301 | 302 | 303 | 307 | 308) => head.headers.get(LOCATION),
+                _ if straumr_http_core::status::is_redirect(status) => head.headers.get(LOCATION),
                 _ => None,
             };
             if let Some(location) = target {
@@ -473,7 +520,7 @@ impl Client {
             let reader = if cfg.decode
                 && !range
                 && method != Method::HEAD
-                && !matches!(status, 204 | 206 | 304)
+                && straumr_http_core::status::has_complete_representation(status)
             {
                 decode::reader(&mut head.headers, reader)?
             } else {
@@ -504,6 +551,15 @@ pub struct Response {
     end: Instant,
     left: u64,
     expected: Option<u64>,
+}
+impl std::fmt::Debug for Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("protocol", &self.protocol)
+            .field("headers", &crate::request::DebugHeaders(&self.headers))
+            .finish_non_exhaustive()
+    }
 }
 impl Response {
     fn new(
@@ -536,7 +592,7 @@ impl Response {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
     pub async fn chunk(&mut self) -> Result<Option<Vec<u8>>> {
-        let mut data = vec![0; 16384];
+        let mut data = vec![0; BODY_BLOCK];
         let n = self.read(&mut data).await?;
         data.truncate(n);
         Ok((n != 0).then_some(data))
@@ -568,12 +624,11 @@ impl AsyncRead for Response {
             return Poll::Ready(Err(io::Error::other(Error::TotalTimeout)));
         }
         let reader = s.reader.as_mut().unwrap();
-        let max = s
-            .left
-            .min(s.expected.unwrap_or(u64::MAX))
-            .saturating_add(1)
-            .min(16384)
-            .min(out.len() as u64) as usize;
+        let remaining = s.left.min(s.expected.unwrap_or(u64::MAX)).saturating_add(1);
+        let max = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(BODY_BLOCK)
+            .min(out.len());
         let n = match std::task::ready!(Pin::new(reader).poll_read(cx, &mut out[..max])) {
             Ok(n) => n,
             Err(e) => {
@@ -603,6 +658,11 @@ impl AsyncRead for Response {
 impl BlockingClient {
     pub fn new(config: Config) -> Self {
         Self(Client::new(config, Driver::Blocking))
+    }
+    /// Construct a blocking client after validating the configuration.
+    pub fn try_new(config: Config) -> Result<Self> {
+        config.validate()?;
+        Ok(Self::new(config))
     }
     pub fn send(&self, r: Request) -> Result<BlockingResponse> {
         block_on(self.0.send(r)).map(BlockingResponse)

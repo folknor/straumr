@@ -25,9 +25,13 @@ pub struct Target {
 }
 impl Target {
     pub fn authority(&self) -> &str {
-        &self.url[url::Position::BeforeHost..url::Position::AfterPort]
+        authority(&self.url)
     }
 }
+pub(crate) fn authority(url: &Url) -> &str {
+    &url[url::Position::BeforeHost..url::Position::AfterPort]
+}
+
 pub trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
 /// A single forward exchange. Credentials stay outside the origin request.
@@ -90,7 +94,8 @@ impl Connector for Direct {
 /// Every connection goes to one Unix socket, such as a local daemon's API.
 /// The URL still names the host, which the request carries in `Host`, and an
 /// `https` URL still authenticates that host with the TLS policy. Timeouts
-/// apply as over TCP.
+/// apply as over TCP. The socket path replaces the TCP address, and TCP
+/// keepalive has no effect on a Unix socket.
 #[cfg(unix)]
 #[derive(Clone, Debug)]
 pub struct Unix {
