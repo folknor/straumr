@@ -23,15 +23,30 @@ fn config() -> Config {
 }
 fn app() -> App {
     let mut app = App::default();
-    app.route("GET", "/callback", BodyLimit(0), |req| async move {
-        assert_eq!(req.head.view().query(), Some("code=x&state=y"));
-        Response::text(200, "done").into()
-    });
-    app.sync_route("POST", "/echo", BodyLimit(4096), 2, |req| {
-        let mut data = Vec::new();
-        req.body.blocking().read_to_end(&mut data).unwrap();
-        Reply::reader(Response::new(200), None, std::io::Cursor::new(data))
-    });
+    app.route(
+        straumr_server::Method::GET,
+        "/callback",
+        BodyLimit(0),
+        |req| async move {
+            assert_eq!(req.head.view().query(), Some("code=x&state=y"));
+            Response::text(straumr_server::FinalStatus::OK, "done").into()
+        },
+    );
+    app.sync_route(
+        straumr_server::Method::POST,
+        "/echo",
+        BodyLimit(4096),
+        2,
+        |req| {
+            let mut data = Vec::new();
+            req.body.blocking().read_to_end(&mut data).unwrap();
+            Reply::reader(
+                Response::new(straumr_server::FinalStatus::OK),
+                None,
+                std::io::Cursor::new(data),
+            )
+        },
+    );
     app
 }
 #[test]
@@ -83,16 +98,21 @@ fn websocket() {
     let (l, a) = socket();
     let mut peer = TcpStream::connect(a).unwrap();
     let mut server = App::default();
-    server.route("GET", "/", BodyLimit(0), |req| async move {
-        let h = req.head.view();
-        let accepted =
-            ServerHandshake::from_request(h.method_str(), h.target(), h.headers()).unwrap();
-        Reply::upgrade(
-            Response::switching_protocols("websocket")
-                .header("sec-websocket-accept", accepted.accept_key().as_bytes()),
-            Connection::server(),
-        )
-    });
+    server.route(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        |req| async move {
+            let h = req.head.view();
+            let accepted =
+                ServerHandshake::from_request(&h.method(), h.target(), h.headers()).unwrap();
+            Reply::upgrade(
+                Response::switching_protocols("websocket")
+                    .header("sec-websocket-accept", accepted.accept_key().as_bytes()),
+                Connection::server(),
+            )
+        },
+    );
     let mut wire=b"GET / HTTP/1.1\r\nHost: example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".to_vec();
     wire.extend_from_slice(&[0x81, 0x82, 1, 2, 3, 4, b'h' ^ 1, b'i' ^ 2]);
     peer.write_all(&wire).unwrap();
@@ -212,7 +232,7 @@ fn same_wire() {
                     use straumr_server::blocking::*;
                     serve_connection(stream, Config::default(), |_| {
                         Decision::<fn(Result<Vec<u8>, BodyError>) -> Response>::Respond(
-                            Response::text(200, "done"),
+                            Response::text(straumr_server::FinalStatus::OK, "done"),
                         )
                     })
                     .unwrap();

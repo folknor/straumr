@@ -11,7 +11,7 @@ use straumr_tls::tls::EntropySource;
 
 pub(super) struct Connect {
     proxy: Proxy,
-    authority: String,
+    authority: straumr_http_core::grammar::OwnedAuthority,
     conn: ClientConn,
     requests_left: usize,
     pub entropy: Arc<dyn EntropySource>,
@@ -40,9 +40,18 @@ impl Connect {
         entropy: Arc<dyn EntropySource>,
         cached: Option<Arc<Session>>,
     ) -> Result<(Self, Phase)> {
-        let authority = format!("{}:{}", target.host, target.port);
-        let (login, authorization) =
-            Attempt::initial(proxy, provider, cached, &authority, entropy.as_ref())?;
+        let authority = straumr_http_core::grammar::OwnedAuthority::parse(format!(
+            "{}:{}",
+            target.host, target.port
+        ))
+        .ok_or(Error::Invalid(crate::InvalidInput::TargetHost))?;
+        let (login, authorization) = Attempt::initial(
+            proxy,
+            provider,
+            cached,
+            authority.view().as_str(),
+            entropy.as_ref(),
+        )?;
         let mut this = Self {
             proxy: proxy.clone(),
             authority,
@@ -58,7 +67,7 @@ impl Connect {
     }
 
     fn request(&mut self, authorization: Option<&[u8]>) -> Result<Vec<u8>> {
-        let mut request = Request::new("CONNECT", &self.authority).header("Host", &self.authority);
+        let mut request = Request::connect(self.authority.view());
         if let Some(value) = authorization {
             request = request.header("Proxy-Authorization", value);
         }
@@ -108,8 +117,8 @@ impl Connect {
                     return Ok(Phase::Read);
                 }
                 ClientEvent::Response(head) => match head.status() {
-                    200..=299 => continue, // wait for Upgraded
-                    407 => {
+                    status if status.class() == straumr_http_core::StatusClass::Success => continue, // wait for Upgraded
+                    straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED => {
                         let offers = Challenges::new(head.header_all("proxy-authenticate"));
                         let reusable = head.persistence().is_keep_alive();
                         let remaining = head.content_length();
@@ -126,7 +135,11 @@ impl Connect {
                         }
                         self.retry = Some(Retry { answer, remaining });
                     }
-                    status => return Err(Error::Refused { status }),
+                    _ => {
+                        return Err(Error::Refused {
+                            status: head.status(),
+                        });
+                    }
                 },
                 ClientEvent::Body(data) => {
                     if let Some(Retry {
@@ -167,9 +180,12 @@ impl Connect {
                 .ok_or(Error::Protocol(ProxyViolation::Http(
                     HttpViolation::TooManyLoginRequests,
                 )))?;
-        let answer = self
-            .login
-            .answer(&self.proxy, offers, &self.authority, self.entropy.as_ref());
+        let answer = self.login.answer(
+            &self.proxy,
+            offers,
+            self.authority.view().as_str(),
+            self.entropy.as_ref(),
+        );
         if matches!(answer, Err(Error::AuthenticationRejected))
             && !matches!(self.login, Attempt::Custom)
         {

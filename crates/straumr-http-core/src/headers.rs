@@ -351,7 +351,7 @@ mod tests {
     #[test]
     fn list_elements_agree_across_stores_and_redact_credentials() {
         let first = r#"a, , b="secret\",c""#;
-        let response = Response::new(200)
+        let response = Response::new(crate::FinalStatus::OK)
             .header("X-Key", first)
             .header("x-key", ", d");
         let expected = [first.as_bytes(), b", d"];

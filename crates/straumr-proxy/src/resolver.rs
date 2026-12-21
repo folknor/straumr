@@ -840,6 +840,20 @@ mod tests {
     }
 
     #[test]
+    fn proxy_login_keys_ignore_a_single_dns_root_label() {
+        let dotted = Proxy::parse("http://SYS.:80").unwrap();
+        let plain = Proxy::parse("http://sys:80").unwrap();
+        assert_eq!(dotted.host(), plain.host());
+        let routes = Resolver::builder()
+            .environment([("ALL_PROXY", "http://sys.:80")])
+            .login(Proxy::parse("http://u:p@sys:80").unwrap())
+            .build()
+            .lookup(&Target::parse("https://example.test/").unwrap())
+            .unwrap();
+        assert!(matches!(&routes[0], Route::Proxy(p) if p.has_credentials()));
+    }
+
+    #[test]
     fn system_settings_come_after_the_environment() {
         let mut s = SystemSettings::new(Origin::Application);
         s.proxies.https = ProxySlot::Set(Proxy::parse("http://sys:1").unwrap());

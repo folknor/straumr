@@ -71,14 +71,17 @@ impl Plan {
         }
     }
 
-    pub(super) fn automatic(&self, status: StatusCode) -> bool {
-        matches!(self, Self::Automatic)
-            && straumr_http_core::status::has_complete_representation(status.as_u16())
+    pub(super) fn automatic(&self, status: straumr_http_core::Status) -> bool {
+        matches!(self, Self::Automatic) && status.has_complete_representation()
     }
 
-    pub(super) fn expected(&self, status: StatusCode, headers: &HeaderMap) -> Result<Option<u64>> {
+    pub(super) fn expected(
+        &self,
+        status: straumr_http_core::Status,
+        headers: &HeaderMap,
+    ) -> Result<Option<u64>> {
         match self {
-            Self::Resume(pin) => pin.expected(status.as_u16(), headers).map(Some),
+            Self::Resume(pin) => pin.expected(status, headers).map(Some),
             _ => Ok(None),
         }
     }

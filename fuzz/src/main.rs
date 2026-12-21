@@ -62,7 +62,7 @@ fn x509(data: &[u8]) {
         c.subject_alt_emails(),
     );
     let _ = (c.subject_alt_uris(), c.subject_alt_directory_names());
-    let _ = (c.basic_constraints(), c.name_constraints(), c.key_usage());
+    let _ = (c.ca_status(), c.name_constraints(), c.key_usage());
     let _ = (
         c.certificate_policies(),
         c.policy_mappings(),
@@ -74,7 +74,7 @@ fn x509(data: &[u8]) {
         c.extensions(),
     );
     let _ = (c.sct_list_extension(), c.signature_algorithm());
-    let _ = c.subject_public_key_insecure();
+    let _ = c.subject_public_key_with_rsa_policy(&straumr_tls::rsa::RsaPolicy::LEGACY);
     // What parsed re-parses from its own encoding.
     assert!(Certificate::parse_der(c.to_der()).is_ok());
 }
@@ -100,7 +100,7 @@ fn ocsp(data: &[u8]) {
 
 /// Keys and the other DER objects a peer or a file hands over.
 fn keys(data: &[u8]) {
-    let _ = AnyPublicKey::from_spki_der_insecure(data);
+    let _ = AnyPublicKey::from_spki_der_with_rsa_policy(data, &straumr_tls::rsa::RsaPolicy::LEGACY);
     let _ = AnyPublicKey::from_spki_der(data);
     let _ = AnyPrivateKey::from_pkcs8_der(data, Pkcs8ReadOptions::default());
     let _ = SignatureAlgorithmIdentifier::from_der(data);
@@ -187,10 +187,10 @@ fn h2_client(data: &[u8]) {
     let mut c = ClientConn::new(conn::Config::new().adaptive_window(true));
     c.set_time(Instant::now());
     let get = RequestParts {
-        method: "GET",
+        method: straumr_http_core::Method::GET,
         scheme: Scheme::Https,
-        authority: "example.com",
-        path: "/",
+        authority: straumr_http_core::Authority::parse("example.com").unwrap(),
+        path: straumr_http_core::OriginForm::parse("/"),
         fields: &[],
     };
     let _ = c.send_request(&get, true);
@@ -209,7 +209,7 @@ fn h2_server(data: &[u8]) {
         loop {
             match s.poll() {
                 Ok(Some(Event::Request { stream, .. })) => {
-                    let _ = s.send_headers(stream, 200, &[], false);
+                    let _ = s.send_headers(stream, straumr_http_core::status::OK, &[], false);
                     let _ = s.send_data(stream, b"hello", true);
                 }
                 Ok(Some(Event::Data { stream, data, .. })) => {
@@ -268,7 +268,7 @@ fn proxy_reply(data: &[u8]) {
                 reply = &reply[n..];
             }
             Step::Reconnect => h.reconnected(),
-            Step::Open => return,
+            Step::Open | Step::Failed => return,
         }
     }
 }

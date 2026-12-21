@@ -19,7 +19,7 @@ let mut conn = ServerConn::new();
 let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
 let mut out = Vec::new();
 while !matches!(conn.poll()?, ServerEvent::RequestEnd) {}
-conn.respond(&Response::text(200, "ok"), &mut out)?;
+conn.respond(&Response::text(straumr_http_core::FinalStatus::OK, "ok"), &mut out)?;
 # Ok::<(), std::io::Error>(())
 ```
 

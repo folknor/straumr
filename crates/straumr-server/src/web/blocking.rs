@@ -19,15 +19,15 @@
 //! fn store(req: Request) -> io::Result<Response> {
 //!     let mut file = std::fs::File::create("upload")?;
 //!     io::copy(&mut req.body.blocking(), &mut file)?;
-//!     Ok(Response::new(204))
+//!     Ok(Response::new(straumr_server::FinalStatus::NO_CONTENT))
 //! }
 //!
 //! fn main() -> io::Result<()> {
 //!     let mut app = App::default();
 //!     app.permissive_cors();
-//!     app.blocking_route("PUT", "/file", BodyLimit(1 << 30), store);
-//!     app.blocking_route("GET", "/hello/:name", BodyLimit(0), |req| {
-//!         Response::text(200, req.param("name").unwrap().as_str())
+//!     app.blocking_route(straumr_server::Method::PUT, "/file", BodyLimit(1 << 30), store);
+//!     app.blocking_route(straumr_server::Method::GET, "/hello/:name", BodyLimit(0), |req| {
+//!         Response::text(straumr_server::FinalStatus::OK, req.param("name").unwrap().as_str())
 //!     });
 //!     let mut server = Server::new(app)
 //!         .tcp(TcpListener::bind("127.0.0.1:8080")?)
@@ -715,7 +715,10 @@ fn prepare_reply(conn: &ServerConn, app: &App, mut reply: Reply) -> Reply {
         let (workers, threads, info) = reply.offload.take().expect("set by App::call");
         match transform(&workers, &threads, &info) {
             Ok(reader) => reply.body = super::ReplyBody::Stream(Source::Async(reader)),
-            Err(_) => reply = app.decorate(crate::Response::new(503).into()),
+            Err(_) => {
+                reply = app
+                    .decorate(crate::Response::new(crate::FinalStatus::SERVICE_UNAVAILABLE).into());
+            }
         }
     }
     reply

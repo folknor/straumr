@@ -31,11 +31,14 @@ fn ureq_agent(roots: RootCertStore) -> ureq::Agent {
 
 fn app() -> App {
     let mut app = App::default();
-    app.route("GET", "/", BodyLimit(0), |_| async {
-        Response::text(200, "family").into()
-    });
     app.route(
-        "POST",
+        straumr_http_core::Method::GET,
+        "/",
+        BodyLimit(0),
+        |_| async { Response::text(straumr_http_core::FinalStatus::OK, "family").into() },
+    );
+    app.route(
+        straumr_http_core::Method::POST,
         "/echo",
         BodyLimit(PAYLOAD.len() as u64),
         |request| async move {
@@ -49,18 +52,27 @@ fn app() -> App {
                 .collect(BodyLimit(PAYLOAD.len() as u64))
                 .await
                 .unwrap();
-            Reply::reader(Response::new(200), None, io::Cursor::new(data))
+            Reply::reader(
+                Response::new(straumr_http_core::FinalStatus::OK),
+                None,
+                io::Cursor::new(data),
+            )
         },
     );
-    app.route("GET", "/ws", BodyLimit(0), |req| async move {
-        match ws::AcceptPolicy::new().upgrade(&req.head.view()) {
-            Ok(upgrade) => {
-                let (response, connection) = upgrade.into_parts();
-                Reply::upgrade(response, connection)
+    app.route(
+        straumr_http_core::Method::GET,
+        "/ws",
+        BodyLimit(0),
+        |req| async move {
+            match ws::AcceptPolicy::new().upgrade(&req.head.view()) {
+                Ok(upgrade) => {
+                    let (response, connection) = upgrade.into_parts();
+                    Reply::upgrade(response, connection)
+                }
+                Err(refused) => refused.response().into(),
             }
-            Err(refused) => refused.response().into(),
-        }
-    });
+        },
+    );
     app
 }
 
@@ -621,7 +633,7 @@ fn websocket_response_corpus_matches_http_client_heads() {
         let result = parse_response_head(
             wire,
             &Limits::new(),
-            straumr_http_core::Method::Get,
+            straumr_http_core::Method::GET,
             &mut fields,
         );
         let mut client = ClientConn::new();
@@ -651,5 +663,126 @@ fn websocket_response_corpus_matches_http_client_heads() {
             }
             other => panic!("{text:?} {other:?}"),
         }
+    }
+}
+
+/// A single exchange on loopback. Give the fixture the actual request head
+/// and close after its response, including for close-delimited streams.
+fn reply_once(
+    reply: impl FnOnce(&str) -> Vec<u8> + Send + 'static,
+) -> (SocketAddr, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = thread::spawn(move || {
+        let mut socket = accept_until(&listener, Instant::now() + LIMIT).unwrap();
+        socket_timeouts(&socket).unwrap();
+        let mut input = BufReader::new(&socket);
+        let mut request = String::new();
+        while !request.ends_with("\r\n\r\n") {
+            assert_ne!(input.read_line(&mut request).unwrap(), 0);
+        }
+        socket.write_all(&reply(&request)).unwrap();
+    });
+    (addr, peer)
+}
+
+#[test]
+fn client_consumes_server_framing() {
+    use straumr_http_core::{BodyPlan, FinalStatus, ServerConn, ServerEvent};
+
+    for (method, legacy) in [
+        (Method::GET, false),
+        (Method::GET, true),
+        (Method::HEAD, false),
+    ] {
+        let head = method == Method::HEAD;
+        let (addr, peer) = reply_once(move |request| {
+            // Model an intermediary speaking HTTP/1.0 upstream. The server
+            // must choose close delimitation for a stream of unknown length.
+            let request = if legacy {
+                request.replacen("HTTP/1.1", "HTTP/1.0", 1)
+            } else {
+                request.to_owned()
+            };
+            let mut server = ServerConn::new();
+            assert_eq!(server.feed(request.as_bytes()), request.len());
+            assert!(matches!(server.poll().unwrap(), ServerEvent::Request(_)));
+            assert!(matches!(server.poll().unwrap(), ServerEvent::RequestEnd));
+            let mut bytes = Vec::new();
+            let response = Response::new(FinalStatus::OK);
+            if head {
+                assert_eq!(
+                    server.respond(&response.content_length(7), &mut bytes),
+                    Ok(BodyPlan::None)
+                );
+            } else {
+                let BodyPlan::Stream(token) =
+                    server.respond(&response.chunked(), &mut bytes).unwrap()
+                else {
+                    panic!("stream expected")
+                };
+                server.send_body(token, b"payload", &mut bytes).unwrap();
+                server
+                    .end_body_with_trailers(token, &[("x-check", b"done")], &mut bytes)
+                    .unwrap();
+                assert_eq!(bytes.ends_with(b"0\r\nx-check: done\r\n\r\n"), !legacy);
+            }
+            bytes
+        });
+        let client = http::BlockingClient::new(http::Config {
+            total_timeout: LIMIT,
+            ..http::Config::default()
+        });
+        let response = client
+            .send(Request::new(method, &format!("http://{addr}/")).unwrap())
+            .unwrap();
+        assert_eq!(response.status, http::StatusCode::OK);
+        if head {
+            assert_eq!(response.headers["content-length"], "7");
+            assert!(response.bytes().unwrap().is_empty());
+        } else {
+            assert!(!response.headers.contains_key("content-length"));
+            if legacy {
+                assert_eq!(response.headers["connection"], "close");
+                assert!(!response.headers.contains_key("transfer-encoding"));
+            } else {
+                assert_eq!(response.headers["transfer-encoding"], "chunked");
+                assert!(!response.headers.contains_key("x-check"));
+            }
+            assert_eq!(response.bytes().unwrap(), b"payload");
+        }
+        peer.join().unwrap();
+    }
+}
+
+#[test]
+fn connect_refusals_reach_the_client_with_the_proxy_cause() {
+    use http::{ErrorKind, StatusCode};
+    use std::error::Error as _;
+    for (status, kind) in [
+        (407, ErrorKind::ProxyAuthenticationRequired),
+        (403, ErrorKind::ProxyRefused(StatusCode::FORBIDDEN)),
+    ] {
+        let (addr, peer) = reply_once(move |request| {
+            assert!(request.starts_with("CONNECT example.invalid:443 HTTP/1.1\r\n"));
+            format!("HTTP/1.1 {status} Refused\r\nProxy-Authenticate: Basic realm=test\r\nContent-Length: 0\r\n\r\n").into_bytes()
+        });
+        let client = http::BlockingClient::new(client_config(RootCertStore::new(), Some(addr)));
+        let error = client
+            .send(Request::get("https://example.invalid/").unwrap())
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), kind);
+        let source = error
+            .source()
+            .unwrap()
+            .downcast_ref::<straumr_proxy::Error>()
+            .unwrap();
+        match source {
+            straumr_proxy::Error::AuthenticationRequired => assert_eq!(status, 407),
+            straumr_proxy::Error::Refused { status: code } => assert_eq!(code.as_u16(), status),
+            other => panic!("unexpected proxy cause {other:?}"),
+        }
+        peer.join().unwrap();
     }
 }

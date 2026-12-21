@@ -10,18 +10,18 @@
 //! let server = Server::bind("127.0.0.1:8080", Config::default())?;
 //! server.serve(|head| {
 //!     if head.path() != "/echo" {
-//!         return Decision::Respond(Response::new(404));
+//!         return Decision::Respond(Response::new(straumr_server::FinalStatus::NOT_FOUND));
 //!     }
 //!     if head.method_str() != "POST" {
-//!         return Decision::Respond(Response::new(405).header("allow", "POST"));
+//!         return Decision::Respond(Response::new(straumr_server::FinalStatus::METHOD_NOT_ALLOWED).header("allow", "POST"));
 //!     }
 //!     if head.content_length().is_none() {
-//!         return Decision::Respond(Response::new(411));
+//!         return Decision::Respond(Response::new(straumr_server::FinalStatus::LENGTH_REQUIRED));
 //!     }
 //!     Decision::ReadBody(|body| match body {
-//!         Ok(bytes) => Response::new(200).body(bytes),
-//!         Err(BodyError::Timeout) => Response::new(408),
-//!         Err(_) => Response::new(400),
+//!         Ok(bytes) => Response::new(straumr_server::FinalStatus::OK).body(bytes),
+//!         Err(BodyError::Timeout) => Response::new(straumr_server::FinalStatus::REQUEST_TIMEOUT),
+//!         Err(_) => Response::new(straumr_server::FinalStatus::BAD_REQUEST),
 //!     })
 //! })?;
 //! # Ok::<(), std::io::Error>(())
@@ -42,8 +42,8 @@ extern crate alloc;
 pub use clock::Clocks;
 use std::time::Duration;
 pub use straumr_http_core::{
-    BodyFraming, BodyLimit, Limits, Method, OwnedRequestHead, PeerError, RequestHead, Response,
-    UsageError, Version,
+    BodyFraming, BodyLimit, FinalStatus, Limits, Method, OwnedRequestHead, PeerError, RequestHead,
+    Response, UsageError, Version,
 };
 use straumr_http_core::{BodyPlan, HttpDate, MethodSet, Progress, ServerConn, ServerEvent};
 #[cfg(feature = "web")]
@@ -244,7 +244,11 @@ fn spawn_named<T: Send + 'static>(
 }
 
 fn invalid_response() -> Response {
-    Response::text(500, "Invalid response").close()
+    Response::text(
+        crate::FinalStatus::INTERNAL_SERVER_ERROR,
+        "Invalid response",
+    )
+    .close()
 }
 
 /// Socket reads one disconnect probe may spend on a peer that keeps sending.

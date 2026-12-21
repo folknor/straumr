@@ -83,7 +83,7 @@ impl Connection<Client> {
             Ok(v) => v,
             Err(m) => return reject(self, Rejection::Malformed(m)),
         };
-        if status < 200 {
+        if status.is_informational() {
             if end_stream {
                 return reject(self, Rejection::Malformed(Malformed::Status));
             }
@@ -152,9 +152,8 @@ impl Connection<Client> {
     }
 
     /// Opens a stream with a request head; returns its identifier. Names
-    /// are lowercased; `host` and the fields HTTP/2 forbids (`connection`,
-    /// `keep-alive`, `proxy-connection`, `transfer-encoding`, `upgrade`)
-    /// are dropped, since `:authority` carries the host. `end_stream` means
+    /// are lowercased. Host and connection-specific fields are rejected.
+    /// `end_stream` means
     /// no body follows; otherwise send it with
     /// [`send_data`](Connection::send_data), whose total must match a
     /// `content-length` given here.
@@ -184,43 +183,21 @@ impl Connection<Client> {
         if self.streams.len() >= limit {
             return Err(SendError::Busy);
         }
-        let method = request.method.as_bytes();
-        let token = |b: &u8| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        };
-        if method.is_empty() || !method.iter().all(token) {
-            return Err(SendError::Field(Malformed::MissingPseudo));
-        }
-        let request_method = Method::from_bytes(method);
-        let connect = request_method == Method::Connect;
-        let authority = request.authority.as_bytes();
-        if authority.is_empty() || authority.contains(&b'@') {
+        let method = request.method.as_str().as_bytes();
+        let request_method = Kind::from(&request.method);
+        let connect = request_method == Kind::Connect;
+        let authority = request.authority.as_str().as_bytes();
+        if connect && request.authority.endpoint().port.is_none() {
             return Err(SendError::Field(Malformed::Authority));
         }
-        fields::check_value(authority).map_err(SendError::Field)?;
-        let path = request.path.as_bytes();
-        let origin_form = path.first() == Some(&b'/') || (path == b"*" && method == b"OPTIONS");
-        if !connect && !origin_form {
-            return Err(SendError::Field(Malformed::Path));
-        }
-        fields::check_value(path).map_err(SendError::Field)?;
+        let path = match (request_method, request.path) {
+            (Kind::Connect, None) => b"".as_slice(),
+            (Kind::Connect, Some(_)) | (_, None) => return Err(SendError::Field(Malformed::Path)),
+            (kind, Some(path)) if path.as_str() == "*" && kind != Kind::Options => {
+                return Err(SendError::Field(Malformed::Path));
+            }
+            (_, Some(path)) => path.as_str().as_bytes(),
+        };
 
         let mut names = core::mem::take(&mut self.scratch_fields);
         names.clear();
@@ -229,9 +206,6 @@ impl Connection<Client> {
         let mut send_length = None;
         for (i, field) in request.fields.iter().enumerate() {
             let HeaderField { name, value, .. } = *field;
-            if fields::is_connection_specific(name) || name.eq_ignore_ascii_case(b"host") {
-                continue;
-            }
             let start = names.len();
             names.extend(name.iter().map(u8::to_ascii_lowercase));
             let lower = names.get(start..).unwrap_or_default();
@@ -239,6 +213,11 @@ impl Connection<Client> {
                 self.scratch_fields = names;
                 self.scratch_spans = spans;
                 return Err(SendError::Field(e));
+            }
+            if lower == b"host" {
+                self.scratch_fields = names;
+                self.scratch_spans = spans;
+                return Err(SendError::Field(Malformed::Authority));
             }
             if lower == b"content-length" {
                 let length = crate::grammar::parse_decimal(value);
@@ -311,24 +290,24 @@ impl Connection<Client> {
 /// use straumr_http_core::h2::{conn::{RequestParts, Scheme}, hpack::HeaderField};
 ///
 /// let head = RequestParts {
-///     method: "GET",
+///     method: straumr_http_core::Method::GET,
 ///     scheme: Scheme::Https,
-///     authority: "example.com",
-///     path: "/index.html",
+///     authority: straumr_http_core::Authority::parse("example.com").unwrap(),
+///     path: straumr_http_core::OriginForm::parse("/index.html"),
 ///     fields: &[HeaderField::new(b"accept", b"text/html")],
 /// };
-/// assert_eq!(head.path, "/index.html");
+/// assert_eq!(head.path.unwrap().as_str(), "/index.html");
 /// ```
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct RequestParts<'a> {
     /// The method (`CONNECT` sends no `:scheme` or `:path`).
-    pub method: &'a str,
+    pub method: crate::Method,
     /// The scheme.
     pub scheme: Scheme,
     /// The authority (`host[:port]`, no userinfo).
-    pub authority: &'a str,
+    pub authority: crate::Authority<'a>,
     /// The path and query, starting with `/` (`*` for `OPTIONS`).
-    pub path: &'a str,
+    pub path: Option<crate::OriginForm<'a>>,
     /// Regular fields. [`HeaderField::sensitive`] forces never-indexed HPACK encoding.
     pub fields: &'a [HeaderField<'a>],
 }

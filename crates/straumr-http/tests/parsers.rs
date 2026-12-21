@@ -55,7 +55,7 @@ proptest! {
         let mut scratch = [h1::FieldSpan::default();64];
         let limits = h1::Limits::new();
         drop(h1::parse_request_head(&payload,&limits,&mut scratch));
-        drop(h1::parse_response_head(&payload,&limits,h1::Method::Get,&mut scratch));
+        drop(h1::parse_response_head(&payload,&limits,h1::Method::GET,&mut scratch));
     }
     #[cfg(all(feature = "high-level-client", any(feature = "blocking", feature = "tokio")))]
     #[test]

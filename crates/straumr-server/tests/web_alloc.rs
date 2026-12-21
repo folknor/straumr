@@ -127,7 +127,7 @@ mod compression {
 
     fn compress(h: &OwnedRequestHead, data: &[u8], take: Option<usize>) -> Vec<u8> {
         let reply = Reply::stream(
-            Response::new(200),
+            Response::new(straumr_server::FinalStatus::OK),
             Some(data.len() as u64),
             futures_lite::io::Cursor::new(data.to_vec()),
         )
@@ -201,10 +201,19 @@ mod drive {
     #[test]
     fn test_connection_reuses_response_and_upload_buffers() {
         let mut app = App::default();
-        app.route("POST", "/echo", BodyLimit(1 << 20), |r| async move {
-            let data = r.body.collect(BodyLimit(128)).await.unwrap_or_default();
-            Reply::stream(Response::new(200), None, Cursor::new(data))
-        });
+        app.route(
+            straumr_server::Method::POST,
+            "/echo",
+            BodyLimit(1 << 20),
+            |r| async move {
+                let data = r.body.collect(BodyLimit(128)).await.unwrap_or_default();
+                Reply::stream(
+                    Response::new(straumr_server::FinalStatus::OK),
+                    None,
+                    Cursor::new(data),
+                )
+            },
+        );
         let run = |n: usize| {
             let input = requests(n);
             let (out, m) = measure(|| block_on(app.exchange(&input, Config::default())));

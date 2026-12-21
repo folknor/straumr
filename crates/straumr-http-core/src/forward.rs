@@ -72,9 +72,14 @@ impl<'a> ForwardPolicy<'a> {
     #[cfg(feature = "client")]
     pub(crate) fn forward_request_field(&self, name: &str) -> bool {
         !self.contains(name)
-            && !["host", "content-length", "proxy-authorization"]
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(name))
+            && !matches!(
+                crate::fields::ReservedHeader::for_name(name),
+                Some(
+                    crate::fields::ReservedHeader::Routing
+                        | crate::fields::ReservedHeader::Framing
+                        | crate::fields::ReservedHeader::ProxyCredential
+                )
+            )
     }
 
     pub(crate) fn contains(&self, name: &str) -> bool {

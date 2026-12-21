@@ -55,7 +55,7 @@
 //! while let Some(event) = conn.poll()? {
 //!     if let Event::Request { stream, head, .. } = event {
 //!         assert_eq!(head.view().path(), "/hello");
-//!         conn.send_headers(stream, 200, &[("content-type", b"text/plain")], false)?;
+//!         conn.send_headers(stream, straumr_http_core::status::OK, &[("content-type", b"text/plain")], false)?;
 //!         conn.send_data(stream, b"hi", true)?;
 //!         served += 1;
 //!     }
@@ -79,7 +79,7 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
-use crate::{FieldSpan, Limits, Method, OwnedRequestHead, status::response_kind};
+use crate::{FieldSpan, Limits, OwnedRequestHead, method::Kind, status::response_kind};
 pub use error::{ConnError, ConnErrorKind, Malformed, Rejection, Violation};
 use fields::ResponseFraming;
 pub use fields::Scheme;
@@ -449,7 +449,7 @@ pub enum Event<'a> {
         /// The stream.
         stream: StreamId,
         /// The status.
-        status: u16,
+        status: crate::Status,
         /// The fields, checked by RFC 9113 section 8.
         fields: &'a HeaderList,
         /// No body follows.
@@ -460,7 +460,7 @@ pub enum Event<'a> {
         /// The stream.
         stream: StreamId,
         /// The status, `100` to `199` (never `101`).
-        status: u16,
+        status: crate::Status,
         /// The fields, `:status` first.
         fields: &'a HeaderList,
     },
@@ -519,7 +519,7 @@ struct Stream<S> {
     /// This side sent `END_STREAM`.
     local_ended: bool,
     /// The request method on the wire.
-    method: Method,
+    method: Kind,
     /// Expected incoming DATA length and bytes received.
     content_length: Option<u64>,
     received: u64,
@@ -595,12 +595,12 @@ mod sealed {
         Trailers(StreamId),
         Response {
             stream: StreamId,
-            status: u16,
+            status: crate::Status,
             end_stream: bool,
         },
         Informational {
             stream: StreamId,
-            status: u16,
+            status: crate::Status,
         },
     }
 }
@@ -1810,7 +1810,7 @@ impl<R: Role> Connection<R> {
             let start = names.len();
             names.extend(name.as_bytes().iter().map(u8::to_ascii_lowercase));
             let lower = names.get(start..).unwrap_or_default();
-            if let Err(e) = fields::check_regular(&HeaderField::new(lower, value)) {
+            if let Err(e) = fields::check_trailer(&HeaderField::new(lower, value)) {
                 self.scratch_fields = names;
                 self.scratch_spans = spans;
                 return Err(SendError::Field(e));

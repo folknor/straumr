@@ -12,7 +12,10 @@ fn main() -> std::io::Result<()> {
     Server::bind("127.0.0.1:8443", Config::default())?
         .with_tls(Acceptor::new(identity)?)
         .serve(|_| -> HandlerDecision {
-            Decision::Respond(Response::text(200, "hello over TLS\n"))
+            Decision::Respond(Response::text(
+                straumr_server::FinalStatus::OK,
+                "hello over TLS\n",
+            ))
         })?;
     Ok(())
 }

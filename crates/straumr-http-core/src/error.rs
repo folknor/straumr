@@ -148,14 +148,18 @@ pub enum PeerError {
 impl PeerError {
     /// Status to send for this refusal.
     #[must_use]
-    pub const fn status(self) -> u16 {
+    pub const fn status(self) -> crate::FinalStatus {
         match self {
-            Self::StartLineTooLong => 414,
-            Self::HeadersTooLarge | Self::TooManyHeaders | Self::FieldLineTooLong => 431,
-            Self::BodyTooLarge => 413,
-            Self::UnsupportedVersion | Self::Http2Preface => 505,
-            Self::UnsupportedTransferEncoding => 501,
-            _ => 400,
+            Self::StartLineTooLong => crate::FinalStatus::URI_TOO_LONG,
+            Self::HeadersTooLarge | Self::TooManyHeaders | Self::FieldLineTooLong => {
+                crate::FinalStatus::REQUEST_HEADER_FIELDS_TOO_LARGE
+            }
+            Self::BodyTooLarge => crate::FinalStatus::CONTENT_TOO_LARGE,
+            Self::UnsupportedVersion | Self::Http2Preface => {
+                crate::FinalStatus::HTTP_VERSION_NOT_SUPPORTED
+            }
+            Self::UnsupportedTransferEncoding => crate::FinalStatus::NOT_IMPLEMENTED,
+            _ => crate::FinalStatus::BAD_REQUEST,
         }
     }
     /// Static text safe for a refusal body.
@@ -218,12 +222,8 @@ impl core::error::Error for PeerError {}
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UsageError {
-    /// The supplied method is not a token.
-    InvalidMethod,
     /// The target is malformed or incompatible with the method.
     InvalidTarget,
-    /// The status is out of range or invalid for this response operation.
-    InvalidStatus,
     BareCr,
     InvalidHeaderName,
     InvalidHeaderValue,
@@ -348,9 +348,7 @@ impl fmt::Display for InvalidState {
 impl fmt::Display for UsageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::InvalidMethod => PeerError::InvalidMethod.message(),
             Self::InvalidTarget => PeerError::InvalidTarget.message(),
-            Self::InvalidStatus => PeerError::InvalidStatus.message(),
             Self::UnexpectedData => PeerError::UnexpectedData.message(),
             Self::BareCr => "carriage return in outgoing field value",
             Self::InvalidHeaderValue => "invalid field value or surrounding whitespace",
@@ -439,9 +437,7 @@ mod tests {
         PeerError::TooManyInterim,
     ];
     const USAGE: &[UsageError] = &[
-        UsageError::InvalidMethod,
         UsageError::InvalidTarget,
-        UsageError::InvalidStatus,
         UsageError::BareCr,
         UsageError::InvalidHeaderName,
         UsageError::InvalidHeaderValue,

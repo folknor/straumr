@@ -146,7 +146,11 @@ fn test_server_trailers_response_at_trailers_event_keeps_alive() {
     loop {
         match conn.poll().unwrap() {
             ServerEvent::Trailers(_) => {
-                conn.respond(&Response::new(204), &mut out).unwrap();
+                conn.respond(
+                    &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
+                    &mut out,
+                )
+                .unwrap();
             }
             ServerEvent::RequestEnd => break,
             _ => {}
@@ -296,7 +300,10 @@ fn test_server_trailers_forbidden_fields_are_refused_and_write_nothing() {
         for spelled in [name.to_string(), name.to_ascii_uppercase()] {
             let (mut conn, mut out) = streaming_server(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
             let BodyPlan::Stream(token) = conn
-                .respond(&Response::new(200).chunked(), &mut out)
+                .respond(
+                    &Response::new(straumr_http_core::FinalStatus::OK).chunked(),
+                    &mut out,
+                )
                 .unwrap()
             else {
                 panic!("expected stream")
@@ -347,7 +354,10 @@ fn test_server_trailers_invalid_fields_are_refused() {
     ] {
         let (mut conn, mut out) = streaming_server(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
         let BodyPlan::Stream(token) = conn
-            .respond(&Response::new(200).chunked(), &mut out)
+            .respond(
+                &Response::new(straumr_http_core::FinalStatus::OK).chunked(),
+                &mut out,
+            )
             .unwrap()
         else {
             panic!("expected stream")
@@ -366,7 +376,10 @@ fn test_server_trailers_invalid_fields_are_refused() {
 fn test_trailers_on_content_length_body_are_refused() {
     let (mut conn, mut out) = streaming_server(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     let BodyPlan::Stream(token) = conn
-        .respond(&Response::new(200).content_length(2), &mut out)
+        .respond(
+            &Response::new(straumr_http_core::FinalStatus::OK).content_length(2),
+            &mut out,
+        )
         .unwrap()
     else {
         panic!("expected stream")
@@ -406,7 +419,10 @@ fn test_trailers_on_content_length_body_are_refused() {
 fn test_server_trailers_dropped_for_http10_but_validated() {
     let (mut conn, mut out) = streaming_server(b"GET / HTTP/1.0\r\n\r\n");
     let plan = conn
-        .respond(&Response::new(200).chunked(), &mut out)
+        .respond(
+            &Response::new(straumr_http_core::FinalStatus::OK).chunked(),
+            &mut out,
+        )
         .unwrap();
     let BodyPlan::Stream(token) = plan else {
         panic!("expected stream")
@@ -431,14 +447,17 @@ fn test_server_trailers_dropped_for_http10_but_validated() {
 fn test_server_head_streamed_answer_is_complete_at_head() {
     let (mut other, mut buf) = streaming_server(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     let BodyPlan::Stream(token) = other
-        .respond(&Response::new(200).chunked(), &mut buf)
+        .respond(
+            &Response::new(straumr_http_core::FinalStatus::OK).chunked(),
+            &mut buf,
+        )
         .unwrap()
     else {
         panic!("expected stream")
     };
     for response in [
-        Response::new(200).chunked(),
-        Response::new(200).content_length(4),
+        Response::new(straumr_http_core::FinalStatus::OK).chunked(),
+        Response::new(straumr_http_core::FinalStatus::OK).content_length(4),
     ] {
         let (mut conn, mut out) = streaming_server(b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n");
         assert_eq!(conn.respond(&response, &mut out), Ok(BodyPlan::None));

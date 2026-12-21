@@ -188,7 +188,8 @@ fn serve_one(conn: &mut ServerConn, request: &[u8], response: &Response, out: &m
 #[test]
 fn test_server_keep_alive_steady_state_allocates_nothing() {
     let mut conn = ServerConn::new();
-    let response = Response::text(200, "ok").header("cache-control", "no-store");
+    let response = Response::text(straumr_http_core::FinalStatus::OK, "ok")
+        .header("cache-control", "no-store");
     let mut out = Vec::with_capacity(4096);
     let requests = [BROWSER_GET, POST_LENGTH, POST_CHUNKED];
 
@@ -218,7 +219,7 @@ fn test_server_pipelined_steady_state_allocates_nothing() {
     batch.extend_from_slice(POST_LENGTH);
     batch.extend_from_slice(POST_CHUNKED);
     let mut conn = ServerConn::new();
-    let response = Response::new(204);
+    let response = Response::new(straumr_http_core::FinalStatus::NO_CONTENT);
     let mut out = Vec::with_capacity(4096);
 
     let run = |conn: &mut ServerConn, out: &mut Vec<u8>| {
@@ -481,7 +482,7 @@ const POST_TRAILERS: &[u8] = b"POST /api/upload HTTP/1.1\r\nHost: app.example.co
 fn test_server_reported_trailers_steady_state_allocates_nothing() {
     let mut conn = ServerConn::new();
     conn.set_report_trailers(true);
-    let response = Response::new(204);
+    let response = Response::new(straumr_http_core::FinalStatus::NO_CONTENT);
     let mut out = Vec::with_capacity(4096);
     let mut run = |conn: &mut ServerConn| {
         let mut fed = 0;
@@ -531,7 +532,11 @@ fn test_write_head_into_reused_vec_allocates_nothing() {
         ("x-request-id", b"0123456789abcdef"),
         ("vary", b"accept-encoding"),
     ];
-    let head = ResponseHeadRef::new(200, &fields, OutgoingBody::Full(13));
+    let head = ResponseHeadRef::new(
+        straumr_http_core::FinalStatus::OK,
+        &fields,
+        OutgoingBody::Full(13),
+    );
     let date = HttpDate::from_unix_seconds(1_700_000_000);
     let mut out = Vec::with_capacity(4096);
     let mut run = |conn: &mut ServerConn| {
@@ -571,7 +576,7 @@ fn test_write_head_into_reused_vec_allocates_nothing() {
 #[test]
 fn test_respond_head_only_allocates_nothing() {
     let mut conn = ServerConn::new();
-    let response = Response::new(200)
+    let response = Response::new(straumr_http_core::FinalStatus::OK)
         .header("content-type", "application/octet-stream")
         .body(vec![b'x'; 64 * 1024]);
     let mut out = Vec::with_capacity(4096);
@@ -733,7 +738,7 @@ fn test_client_pipelined_steady_state_allocates_nothing() {
 fn test_server_wipe_steady_state_allocates_nothing() {
     let mut conn = ServerConn::new();
     conn.set_wipe(true);
-    let response = Response::new(204);
+    let response = Response::new(straumr_http_core::FinalStatus::NO_CONTENT);
     let mut out = Vec::with_capacity(4096);
     for _ in 0..64 {
         serve_one(&mut conn, BROWSER_GET, &response, &mut out);
@@ -750,7 +755,7 @@ fn test_server_wipe_steady_state_allocates_nothing() {
 #[test]
 fn test_server_reset_reuse_allocates_nothing() {
     let mut conn = ServerConn::new();
-    let response = Response::new(204);
+    let response = Response::new(straumr_http_core::FinalStatus::NO_CONTENT);
     let mut out = Vec::with_capacity(4096);
     serve_one(&mut conn, BROWSER_GET, &response, &mut out);
     conn.reset();
@@ -783,7 +788,7 @@ fn test_stateless_parsers_allocate_nothing_ever() {
             assert_eq!(refused.err(), Some(PeerError::MissingHost));
             let response =
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok";
-            let parsed = parse_response_head(response, &limits, Method::Get, &mut fields);
+            let parsed = parse_response_head(response, &limits, Method::GET, &mut fields);
             assert!(matches!(parsed, Ok(Parsed::Complete { .. })));
         }
     });
@@ -795,7 +800,7 @@ fn test_stateless_parsers_allocate_nothing_ever() {
 #[test]
 fn test_copy_into_reused_vectors_allocates_nothing() {
     let mut conn = ServerConn::new();
-    let response = Response::new(204);
+    let response = Response::new(straumr_http_core::FinalStatus::NO_CONTENT);
     let mut out = Vec::with_capacity(4096);
     let mut bytes = Vec::new();
     let mut fields: Vec<FieldSpan> = Vec::new();

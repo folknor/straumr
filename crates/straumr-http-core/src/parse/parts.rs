@@ -3,7 +3,7 @@
 
 use super::scanner::Span;
 use crate::headers::FieldBlock;
-use crate::{Limits, ParsedRequest, PeerError, fields::check_field_parts, grammar::is_token};
+use crate::{Limits, ParsedRequest, PeerError, fields::check_field_parts};
 #[cfg(feature = "client")]
 use crate::{Method, ParsedResponse};
 
@@ -25,16 +25,18 @@ impl HeadBuffer {
     /// Returns an HTTP error on malformed input or budget exhaustion.
     pub fn request<'h>(
         &mut self,
-        method: &str,
+        method: &crate::Method,
         target: &str,
         headers: impl IntoIterator<Item = (&'h str, &'h [u8])>,
         max_bytes: usize,
     ) -> Result<ParsedRequest<'_>, PeerError> {
-        if !is_token(method.as_bytes()) {
-            return Err(PeerError::InvalidMethod);
-        }
         let start = self.build(
-            &[method.as_bytes(), b" ", target.as_bytes(), b" HTTP/1.1"],
+            &[
+                method.as_str().as_bytes(),
+                b" ",
+                target.as_bytes(),
+                b" HTTP/1.1",
+            ],
             headers,
             max_bytes,
         )?;
@@ -56,7 +58,7 @@ impl HeadBuffer {
     pub fn response<'h>(
         &mut self,
         method: Method,
-        status: u16,
+        status: crate::Status,
         headers: impl IntoIterator<Item = (&'h str, &'h [u8])>,
         max_bytes: usize,
     ) -> Result<ParsedResponse<'_>, PeerError> {

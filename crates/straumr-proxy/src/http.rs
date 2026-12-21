@@ -30,7 +30,7 @@ impl HttpConnector {
         self
     }
     async fn open(&self, request: straumr_http::Target) -> straumr_http::Result<Transport> {
-        let target = Target::from_url(&request.url).map_err(connector_error)?;
+        let target = Target::from_url(request.origin.url()).map_err(connector_error)?;
         self.routes
             .report(&target, self.transport(&request, &target).await)
             .map_err(connector_error)
@@ -87,12 +87,12 @@ struct Exchange {
     target: Target,
 }
 impl ForwardProxy for Exchange {
-    fn authorization(&self, method: &str, uri: &str) -> Option<http::HeaderValue> {
+    fn authorization(&self, method: &http::Method, uri: &str) -> Option<http::HeaderValue> {
         self.try_authorization(method, uri).ok().flatten()
     }
     fn try_authorization(
         &self,
-        method: &str,
+        method: &http::Method,
         uri: &str,
     ) -> straumr_http::Result<Option<http::HeaderValue>> {
         self.login
@@ -104,20 +104,20 @@ impl ForwardProxy for Exchange {
     }
     fn response(
         &mut self,
-        status: http::StatusCode,
+        status: straumr_http_core::Status,
         challenges: &[&[u8]],
     ) -> straumr_http::Result<()> {
         self.routes
-            .report(
-                &self.target,
-                self.login.response(status.as_u16(), challenges),
-            )
+            .report(&self.target, self.login.response(status, challenges))
             .map_err(http_error)
     }
 }
 impl Connector for HttpConnector {
     fn path_dependent(&self, url: &url::Url) -> bool {
-        matches!(TargetScheme::parse(url.scheme()), Ok(TargetScheme::Http))
+        matches!(
+            TargetScheme::parse(url.scheme()),
+            Ok(TargetScheme::Web(straumr_http_core::WebScheme::Http))
+        )
     }
     fn connect(&self, target: straumr_http::Target) -> Connect {
         let this = self.clone();
@@ -150,9 +150,7 @@ fn http_kind(error: &Error) -> ErrorKind {
         Error::ProxyTls { .. } => ErrorKind::ProxyTls,
         Error::AuthenticationRequired => ErrorKind::ProxyAuthenticationRequired,
         Error::AuthenticationRejected => ErrorKind::ProxyAuthenticationRejected,
-        Error::Refused { status } => {
-            http::StatusCode::from_u16(*status).map_or(ErrorKind::Proxy, ErrorKind::ProxyRefused)
-        }
+        Error::Refused { status } => ErrorKind::ProxyRefused((*status).into()),
         Error::Socks(code) => ErrorKind::Socks((*code).into()),
         Error::OriginDial(_) | Error::ProxyDial(_) => ErrorKind::Connect,
         // The proxy broke, went over a limit, or its settings or script
@@ -182,15 +180,30 @@ mod tests {
     fn only_plain_http_uses_path_dependent_pooling() {
         let connector = HttpConnector::default();
         for (url, scheme) in [
-            ("HTTP://host/path", TargetScheme::Http),
-            ("https://host/path", TargetScheme::Https),
-            ("ws://host/path", TargetScheme::Ws),
-            ("wss://host/path", TargetScheme::Wss),
+            (
+                "HTTP://host/path",
+                TargetScheme::Web(straumr_http_core::WebScheme::Http),
+            ),
+            (
+                "https://host/path",
+                TargetScheme::Web(straumr_http_core::WebScheme::Https),
+            ),
+            (
+                "ws://host/path",
+                TargetScheme::Web(straumr_http_core::WebScheme::Ws),
+            ),
+            (
+                "wss://host/path",
+                TargetScheme::Web(straumr_http_core::WebScheme::Wss),
+            ),
             ("imap://host:143/path", TargetScheme::Other("imap".into())),
         ] {
             let url = url::Url::parse(url).unwrap();
             assert_eq!(Target::from_url(&url).unwrap().scheme(), &scheme);
-            assert_eq!(connector.path_dependent(&url), scheme == TargetScheme::Http);
+            assert_eq!(
+                connector.path_dependent(&url),
+                scheme == TargetScheme::Web(straumr_http_core::WebScheme::Http)
+            );
         }
     }
 

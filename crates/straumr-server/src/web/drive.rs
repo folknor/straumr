@@ -539,7 +539,7 @@ async fn answer(
     let status = reply.response.status();
     let tunnel = c
         .request()
-        .is_some_and(|h| straumr_http_core::is_tunnel(h.method(), status));
+        .is_some_and(|h| status.as_status().hands_off(&h.method()));
     let ready = match &mut reply.body {
         ReplyBody::Upgrade(upgrade) if tunnel && w.takes(upgrade) => Ok(()),
         ReplyBody::Upgrade(_) => Err(io::ErrorKind::InvalidInput.into()),

@@ -85,9 +85,15 @@ fn refusal_keeps_order_case_and_bytes_without_disclosing_values() {
     ];
     let (answer, len) = handshake.verify_head(wire).unwrap().unwrap();
     assert_eq!(len, wire.len());
-    assert_eq!(handshake.verify(103, fields), Ok(None));
     assert_eq!(
-        handshake.verify(401, fields).unwrap().as_ref(),
+        handshake.verify(straumr_http_core::status::EARLY_HINTS, fields),
+        Ok(None)
+    );
+    assert_eq!(
+        handshake
+            .verify(straumr_http_core::status::UNAUTHORIZED, fields)
+            .unwrap()
+            .as_ref(),
         Some(&answer)
     );
     let OpeningResponse::Refused(reply) = answer else {

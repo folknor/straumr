@@ -214,7 +214,7 @@ fn launch(
     Box::pin(async move {
         rx.recv()
             .await
-            .unwrap_or_else(|_| Response::new(503).into())
+            .unwrap_or_else(|_| Response::new(crate::FinalStatus::SERVICE_UNAVAILABLE).into())
     })
 }
 
@@ -240,14 +240,14 @@ impl App {
     ///
     /// fn greet(req: Request) -> io::Result<Response> {
     ///     let name = req.body.blocking().collect(BodyLimit(64))?;
-    ///     Ok(Response::new(200).body([b"hello ", &name[..]].concat()))
+    ///     Ok(Response::new(straumr_server::FinalStatus::OK).body([b"hello ", &name[..]].concat()))
     /// }
     /// let mut app = App::default();
-    /// app.blocking_route("POST", "/greet", BodyLimit(64), greet);
+    /// app.blocking_route(straumr_server::Method::POST, "/greet", BodyLimit(64), greet);
     /// ```
     pub fn blocking_route<R: Into<Reply>>(
         &mut self,
-        method: &str,
+        method: crate::Method,
         path: &str,
         limit: BodyLimit,
         handler: impl Fn(Request) -> R + Send + Sync + 'static,
@@ -274,7 +274,7 @@ impl App {
     /// after shutdown.
     pub fn sync_route(
         &mut self,
-        method: &str,
+        method: crate::Method,
         path: &str,
         limit: BodyLimit,
         parallel: usize,
@@ -285,7 +285,9 @@ impl App {
         let handler = Arc::new(handler);
         self.route(method, path, limit, move |req| -> Task<Reply> {
             let Some(slot) = slots.permit() else {
-                return Box::pin(async { Response::new(503).into() });
+                return Box::pin(async {
+                    Response::new(crate::FinalStatus::SERVICE_UNAVAILABLE).into()
+                });
             };
             let handler = Arc::clone(&handler);
             workers.run(req, move |req| {
@@ -303,7 +305,7 @@ impl App {
     /// let mut app = App::default();
     /// app.sync_layer(|req, next| {
     ///     if headers::bearer(&req.head.view()) != Some("secret") {
-    ///         return Response::new(401).into();
+    ///         return Response::new(straumr_server::FinalStatus::UNAUTHORIZED).into();
     ///     }
     ///     next.run(req)
     /// });

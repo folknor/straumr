@@ -19,10 +19,10 @@
 //! async fn serve(listener: TcpListener, stop: impl Future<Output = ()>) -> std::io::Result<()> {
 //!     let mut app = App::default();
 //!     app.request_timeout(Duration::from_secs(15));
-//!     app.route("POST", "/heartbeat", BodyLimit(1 << 20), |req| async move {
+//!     app.route(straumr_server::Method::POST, "/heartbeat", BodyLimit(1 << 20), |req| async move {
 //!         match req.body.collect(BodyLimit(1 << 20)).await {
-//!             Ok(_) => Response::new(204).into(),
-//!             Err(_) => Response::new(400).into(),
+//!             Ok(_) => Response::new(straumr_server::FinalStatus::NO_CONTENT).into(),
+//!             Err(_) => Response::new(straumr_server::FinalStatus::BAD_REQUEST).into(),
 //!         }
 //!     });
 //!     let mut server = Server::new(app);
@@ -384,7 +384,9 @@ impl App {
                 return reply;
             }
             straumr_diagnostics::report!(straumr_diagnostics::Event::ServerRequestTimeout);
-            let mut reply = super::Reply::from(crate::Response::new(503).close());
+            let mut reply = super::Reply::from(
+                crate::Response::new(crate::FinalStatus::SERVICE_UNAVAILABLE).close(),
+            );
             reply.failure = Some(super::RequestFailure::RequestTimeout);
             reply
         });

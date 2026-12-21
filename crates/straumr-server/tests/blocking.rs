@@ -14,9 +14,9 @@ const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
 
 fn echo(_: &RequestHead<'_>) -> Answer {
     Decision::ReadBody(|body| match body {
-        Ok(bytes) => Response::new(200).body(bytes),
-        Err(BodyError::Timeout) => Response::new(408),
-        Err(_) => Response::new(400),
+        Ok(bytes) => Response::new(straumr_server::FinalStatus::OK).body(bytes),
+        Err(BodyError::Timeout) => Response::new(straumr_server::FinalStatus::REQUEST_TIMEOUT),
+        Err(_) => Response::new(straumr_server::FinalStatus::BAD_REQUEST),
     })
 }
 
@@ -57,7 +57,7 @@ fn test_expect_keep_alive_and_curl() {
         server
             .serve(|req| -> Answer {
                 if req.method_str() == "GET" {
-                    return Decision::Respond(Response::new(200));
+                    return Decision::Respond(Response::new(straumr_server::FinalStatus::OK));
                 }
                 echo(req)
             })
@@ -155,7 +155,12 @@ fn test_early_refusal_reaches_a_client_uploading_a_large_body() {
     let stop = server.shutdown_handle();
     let join = thread::spawn(move || {
         server
-            .serve(|_| -> Answer { Decision::Respond(Response::text(403, "denied")) })
+            .serve(|_| -> Answer {
+                Decision::Respond(Response::text(
+                    straumr_server::FinalStatus::FORBIDDEN,
+                    "denied",
+                ))
+            })
             .unwrap()
     });
     let mut stream = connect(addr);
@@ -296,7 +301,10 @@ fn test_slow_response_progress_does_not_refresh_write_deadline() {
     };
     let start = Instant::now();
     let error = serve_connection(stream, config, |_| -> Answer {
-        Decision::Respond(Response::text(200, &"x".repeat(4096)))
+        Decision::Respond(Response::text(
+            straumr_server::FinalStatus::OK,
+            &"x".repeat(4096),
+        ))
     })
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
@@ -375,7 +383,9 @@ fn test_tcp_backpressure_ends_the_response_write() {
         server
             .with_events(done)
             .serve(|_| -> Answer {
-                Decision::Respond(Response::new(200).body(vec![0; 16 * 1024 * 1024]))
+                Decision::Respond(
+                    Response::new(straumr_server::FinalStatus::OK).body(vec![0; 16 * 1024 * 1024]),
+                )
             })
             .unwrap();
     });
@@ -470,7 +480,7 @@ fn large_declared_length_and_unknown_expectation_can_reach_application_policy() 
                 assert_eq!(head.content_length(), Some(u64::MAX));
                 let status = if head.method_str() == "GET" { 200 } else { 413 };
                 Decision::Respond(
-                    Response::new(status)
+                    Response::new(straumr_server::FinalStatus::new(status).unwrap())
                         .header("x-protocol", "1")
                         .body(b"evidence".to_vec()),
                 )
@@ -519,7 +529,7 @@ fn shutdown_during_active_response_never_dispatches_pipeline_or_waits_for_idle()
                 .serve(move |_| -> Answer {
                     tx.send(()).unwrap();
                     signal.shutdown();
-                    Decision::Respond(Response::new(200))
+                    Decision::Respond(Response::new(straumr_server::FinalStatus::OK))
                 })
                 .unwrap()
         });
@@ -557,7 +567,7 @@ fn idle_partial_and_keep_alive_readers_wake_without_dispatch() {
         server
             .serve(move |_| -> Answer {
                 tx.send(()).unwrap();
-                Decision::Respond(Response::new(200))
+                Decision::Respond(Response::new(straumr_server::FinalStatus::OK))
             })
             .unwrap()
     });
@@ -599,7 +609,7 @@ fn aborted_body_drops_completion_and_stuck_handler_is_counted() {
                     let tx = tx.clone();
                     Decision::ReadBody(move |_| {
                         tx.send(true).unwrap();
-                        Response::new(400)
+                        Response::new(straumr_server::FinalStatus::BAD_REQUEST)
                     })
                 })
                 .unwrap()
@@ -646,7 +656,9 @@ fn panic_and_invalid_output_are_observable_and_release_capacity() {
                 if req.path() == "/" {
                     panic!("worker panic");
                 }
-                Decision::Respond(Response::new(200).header("invalid name", "x"))
+                Decision::Respond(
+                    Response::new(straumr_server::FinalStatus::OK).header("invalid name", "x"),
+                )
             })
             .unwrap()
     });
@@ -693,7 +705,12 @@ fn early_close_signals_cap_after_half_close_and_bounds_slow_uploads() {
     let join = thread::spawn(move || {
         server
             .with_events(tx)
-            .serve(|_| -> Answer { Decision::Respond(Response::text(403, "denied")) })
+            .serve(|_| -> Answer {
+                Decision::Respond(Response::text(
+                    straumr_server::FinalStatus::FORBIDDEN,
+                    "denied",
+                ))
+            })
             .unwrap()
     });
     let mut c = connect(addr);
@@ -733,7 +750,9 @@ fn force_ends_an_in_progress_write() {
         server
             .with_events(tx)
             .serve(|_| -> Answer {
-                Decision::Respond(Response::new(200).body(vec![0; 32 * 1024 * 1024]))
+                Decision::Respond(
+                    Response::new(straumr_server::FinalStatus::OK).body(vec![0; 32 * 1024 * 1024]),
+                )
             })
             .unwrap()
     });
@@ -777,7 +796,10 @@ fn late_reader_after_upload_over_discard_limit() {
                     .unwrap()
                     .recv_timeout(Duration::from_secs(3))
                     .unwrap();
-                Decision::Respond(Response::text(403, "denied"))
+                Decision::Respond(Response::text(
+                    straumr_server::FinalStatus::FORBIDDEN,
+                    "denied",
+                ))
             })
             .unwrap()
     });

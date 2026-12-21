@@ -29,12 +29,12 @@ fn main() -> std::io::Result<()> {
     let server = Server::bind("127.0.0.1:8080", Config::default())?;
     server.serve(|head| {
         if head.method_str() != "POST" {
-            return Decision::Respond(Response::new(405).header("allow", "POST"));
+            return Decision::Respond(Response::new(straumr_server::FinalStatus::METHOD_NOT_ALLOWED).header("allow", "POST"));
         }
         Decision::ReadBody(|body| match body {
-            Ok(bytes) => Response::new(200).body(bytes),
-            Err(BodyError::Timeout) => Response::new(408),
-            Err(_) => Response::new(400),
+            Ok(bytes) => Response::new(straumr_server::FinalStatus::OK).body(bytes),
+            Err(BodyError::Timeout) => Response::new(straumr_server::FinalStatus::REQUEST_TIMEOUT),
+            Err(_) => Response::new(straumr_server::FinalStatus::BAD_REQUEST),
         })
     })?;
     Ok(())
@@ -88,7 +88,7 @@ use straumr_server::{BodyLimit, Response, web::{App, Request, blocking::Server, 
 fn upload(req: Request) -> io::Result<Response> {
     let mut file = std::fs::File::create("upload")?;
     let size = io::copy(&mut req.body.blocking(), &mut file)?;
-    Ok(Response::text(200, &format!("{size} bytes\n")))
+    Ok(Response::text(straumr_server::FinalStatus::OK, &format!("{size} bytes\n")))
 }
 
 fn main() -> io::Result<()> {
@@ -98,14 +98,14 @@ fn main() -> io::Result<()> {
         if req.head.view().method_str() == "PUT"
             && headers::bearer(&req.head.view()) != Some("secret")
         {
-            return Response::new(401).into();
+            return Response::new(straumr_server::FinalStatus::UNAUTHORIZED).into();
         }
         next.run(req)
     });
-    app.blocking_route("GET", "/hello/:name", BodyLimit(0), |req| {
-        Response::text(200, req.param("name").unwrap().as_str())
+    app.blocking_route(straumr_server::Method::GET, "/hello/:name", BodyLimit(0), |req| {
+        Response::text(straumr_server::FinalStatus::OK, req.param("name").unwrap().as_str())
     });
-    app.blocking_route("PUT", "/upload", BodyLimit(1 << 30), upload);
+    app.blocking_route(straumr_server::Method::PUT, "/upload", BodyLimit(1 << 30), upload);
 
     let mut server = Server::new(app).tcp(TcpListener::bind("127.0.0.1:8080")?);
     server.admission.max_connections = 128;
@@ -149,7 +149,7 @@ use std::time::Duration;
 use straumr_server::{BodyLimit, web::{App, Reply, sse}};
 
 let mut app = App::default();
-app.blocking_route("GET", "/events", BodyLimit(0), |req| {
+app.blocking_route(straumr_server::Method::GET, "/events", BodyLimit(0), |req| {
     let info = req.info;
     Reply::events(move |out| {
         // True when the server stops.
@@ -178,8 +178,8 @@ use straumr_server::{BodyLimit, Response, web::{App, runtime::Server}};
 
 # async fn run(stop: tokio::sync::oneshot::Receiver<()>) -> std::io::Result<()> {
 let mut app = App::default();
-app.route("GET", "/hello/:name", BodyLimit(0), |req| async move {
-    Response::text(200, req.param("name").unwrap().as_str()).into()
+app.route(straumr_server::Method::GET, "/hello/:name", BodyLimit(0), |req| async move {
+    Response::text(straumr_server::FinalStatus::OK, req.param("name").unwrap().as_str()).into()
 });
 let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
 Server::new(app).tcp(listener, async { stop.await.unwrap() }).await?;
@@ -230,7 +230,7 @@ fn echo(up: Upgraded<Stream>, connection: Connection) -> io::Result<()> {
 }
 
 let mut app = App::default();
-app.blocking_route("GET", "/ws", BodyLimit(0), |req| {
+app.blocking_route(straumr_server::Method::GET, "/ws", BodyLimit(0), |req| {
     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
     match policy.upgrade(&req.head.view()) {
         Ok(upgrade) => {
@@ -251,7 +251,7 @@ use straumr_ws::{AcceptPolicy, Endpoint, Transport, Upgrade, tokio::WebSocket};
 
 # async fn run(listener: tokio::net::TcpListener, stop: impl Future<Output = ()>) -> std::io::Result<()> {
 let mut app = App::default();
-app.route("GET", "/ws", BodyLimit(0), |req| async move {
+app.route(straumr_server::Method::GET, "/ws", BodyLimit(0), |req| async move {
     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
     match policy.upgrade(&req.head.view()) {
         Ok(upgrade) => {
@@ -295,7 +295,7 @@ print!("{}", identity.certificate_pem());
 let acceptor = Acceptor::new(identity)?;
 
 let mut app = App::default();
-app.blocking_route("GET", "/", BodyLimit(0), |_| Response::text(200, "hello\n"));
+app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), |_| Response::text(straumr_server::FinalStatus::OK, "hello\n"));
 
 // Threads. Plain HTTP and HTTPS side by side.
 let server = Server::new(app)

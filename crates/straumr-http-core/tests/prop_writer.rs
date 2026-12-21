@@ -116,6 +116,10 @@ proptest! {
         let date = HttpDate::from_unix_seconds(1_000_000_000);
         let date = dated.then_some(&date);
 
+        let Some(status) = straumr_http_core::FinalStatus::new(status) else {
+            prop_assert!(!(200..=599).contains(&status) && status != 101);
+            return Ok(());
+        };
         let mut response = Response::new(status);
         for (n, v) in &fields {
             response = response.header(n, v);
@@ -194,7 +198,7 @@ proptest! {
         }
         let borrowed: Vec<(&str, &[u8])> = fields.iter().map(|(n, v)| (n.as_str(), v.as_slice())).collect();
         let head = ResponseHeadRef {
-            status: 101,
+            status: straumr_http_core::FinalStatus::SWITCHING_PROTOCOLS,
             fields: &borrowed,
             body: OutgoingBody::Empty,
             close: false,

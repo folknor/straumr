@@ -1,73 +1,22 @@
-//! Request methods and sets of them.
+//! Exact HTTP methods at the API boundary. The scanner keeps a compact
+//! classification alongside the span, so parsing never allocates a token.
+pub use http::Method;
 
-use alloc::vec::Vec;
-
-/// The request method.
-///
-/// Methods are case-sensitive (RFC 9110 section 9.1): `get` is a different,
-/// unregistered method and parses as [`Method::Other`]. The exact text is
-/// always available from [`RequestHead::method_str`](crate::RequestHead::method_str).
-/// A variant is added only when an RFC registers the method.
-///
-/// # Examples
-///
-/// ```
-/// use straumr_http_core::Method;
-///
-/// assert_eq!(Method::from_bytes(b"GET"), Method::Get);
-/// assert_eq!(Method::from_bytes(b"get"), Method::Other);
-/// assert_eq!(Method::Post.as_str(), Some("POST"));
-/// ```
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Method {
-    /// `GET`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
     Get,
-    /// `HEAD`: the response carries headers but never a body.
     Head,
-    /// `POST`
     Post,
-    /// `PUT`
     Put,
-    /// `DELETE`
     Delete,
-    /// `CONNECT`: the target is in authority form; a 2xx response turns the
-    /// connection into a tunnel.
     Connect,
-    /// `OPTIONS`: the only method that may use the `*` target.
     Options,
-    /// `TRACE`
     Trace,
-    /// `PATCH`
     Patch,
-    /// Any other token.
     Other,
 }
-
-/// Every variant in [`Method::index`] order.
-const ALL: [Method; 10] = [
-    Method::Get,
-    Method::Head,
-    Method::Post,
-    Method::Put,
-    Method::Delete,
-    Method::Connect,
-    Method::Options,
-    Method::Trace,
-    Method::Patch,
-    Method::Other,
-];
-
-impl Method {
-    /// Classifies a method token (case-sensitive).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert_eq!(straumr_http_core::Method::from_bytes(b"PATCH"), straumr_http_core::Method::Patch);
-    /// ```
-    #[must_use]
-    pub fn from_bytes(token: &[u8]) -> Self {
+impl Kind {
+    pub(crate) fn from_bytes(token: &[u8]) -> Self {
         match token {
             b"GET" => Self::Get,
             b"HEAD" => Self::Head,
@@ -82,261 +31,91 @@ impl Method {
         }
     }
 
-    /// The method's text, or `None` for [`Method::Other`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert_eq!(straumr_http_core::Method::Other.as_str(), None);
-    /// ```
-    #[must_use]
-    pub const fn as_str(&self) -> Option<&'static str> {
-        Some(match self {
-            Self::Get => "GET",
-            Self::Head => "HEAD",
-            Self::Post => "POST",
-            Self::Put => "PUT",
-            Self::Delete => "DELETE",
-            Self::Connect => "CONNECT",
-            Self::Options => "OPTIONS",
-            Self::Trace => "TRACE",
-            Self::Patch => "PATCH",
-            Self::Other => return None,
-        })
-    }
-
-    /// Whether the method is safe (RFC 9110 section 9.2.1): `GET`, `HEAD`,
-    /// `OPTIONS`, `TRACE`. [`Method::Other`] is not; decide from the text.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::Method;
-    ///
-    /// assert!(Method::Head.is_safe());
-    /// assert!(!Method::Put.is_safe());
-    /// ```
-    #[must_use]
-    pub const fn is_safe(&self) -> bool {
-        matches!(self, Self::Get | Self::Head | Self::Options | Self::Trace)
-    }
-
-    /// Whether the method is idempotent (RFC 9110 section 9.2.2): the safe
-    /// methods plus `PUT` and `DELETE`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::Method;
-    ///
-    /// assert!(Method::Delete.is_idempotent());
-    /// assert!(!Method::Post.is_idempotent());
-    /// ```
-    #[must_use]
-    pub const fn is_idempotent(&self) -> bool {
-        self.is_safe() || matches!(self, Self::Put | Self::Delete)
-    }
-
-    /// A dense index, `0..=9` in declaration order (`Other` is 9), for bit
-    /// sets and lookup tables.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::Method;
-    ///
-    /// assert_eq!(Method::Get.index(), 0);
-    /// assert_eq!(Method::Other.index(), 9);
-    /// ```
-    #[must_use]
-    pub const fn index(&self) -> u8 {
-        match self {
-            Self::Get => 0,
-            Self::Head => 1,
-            Self::Post => 2,
-            Self::Put => 3,
-            Self::Delete => 4,
-            Self::Connect => 5,
-            Self::Options => 6,
-            Self::Trace => 7,
-            Self::Patch => 8,
-            Self::Other => 9,
-        }
+    #[cfg(feature = "client")]
+    pub(crate) fn is_idempotent(self) -> bool {
+        matches!(
+            self,
+            Self::Get | Self::Head | Self::Options | Self::Trace | Self::Put | Self::Delete
+        )
     }
 }
 
-/// A set of methods: one bit per [`Method`], so a membership check is one
-/// AND. For routers and for the `Allow` field of a `405` response.
-///
-/// [`Method::Other`] cannot be represented precisely: `contains(Method::Other)`
-/// means "some extension method is allowed", and
-/// [`write_allow`](Self::write_allow) leaves it out.
-///
-/// # Examples
-///
-/// ```
-/// use straumr_http_core::{Method, MethodSet};
-///
-/// const READ: MethodSet = MethodSet::of(&[Method::Get, Method::Head]);
-/// let allowed = READ.with(Method::Post);
-/// assert!(allowed.contains(Method::Post));
-/// assert!(!allowed.contains(Method::Delete));
-///
-/// let mut allow = Vec::new();
-/// allowed.write_allow(&mut allow);
-/// assert_eq!(allow, b"GET, HEAD, POST");
-/// ```
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+impl From<Method> for Kind {
+    fn from(method: Method) -> Self {
+        Self::from(&method)
+    }
+}
+impl From<&Method> for Kind {
+    fn from(method: &Method) -> Self {
+        Self::from_bytes(method.as_str().as_bytes())
+    }
+}
+
+const REGISTERED: [Method; 9] = [
+    Method::GET,
+    Method::HEAD,
+    Method::POST,
+    Method::PUT,
+    Method::DELETE,
+    Method::CONNECT,
+    Method::OPTIONS,
+    Method::TRACE,
+    Method::PATCH,
+];
+
+/// Exact, case-sensitive membership, including extension methods.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MethodSet {
     bits: u16,
+    extensions: Vec<Method>,
 }
-
 impl MethodSet {
-    /// The empty set.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// assert!(straumr_http_core::MethodSet::EMPTY.is_empty());
-    /// ```
-    pub const EMPTY: Self = Self { bits: 0 };
-
-    /// The set of `methods`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::{Method, MethodSet};
-    ///
-    /// let set = MethodSet::of(&[Method::Put, Method::Delete, Method::Put]);
-    /// assert_eq!(set.iter().count(), 2);
-    /// ```
-    #[must_use]
-    pub const fn of(methods: &[Method]) -> Self {
-        let mut set = Self::EMPTY;
-        let mut i = 0;
-        while i < methods.len() {
-            set = set.with(methods[i]);
-            i += 1;
+    pub fn of(methods: &[Method]) -> Self {
+        let mut set = Self::default();
+        for m in methods {
+            set.insert(m);
         }
         set
     }
-
-    /// This set with `method` added.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::{Method, MethodSet};
-    ///
-    /// assert!(MethodSet::EMPTY.with(Method::Get).contains(Method::Get));
-    /// ```
-    #[must_use]
-    pub const fn with(self, method: Method) -> Self {
-        Self {
-            bits: self.bits | (1 << method.index()),
+    pub fn insert(&mut self, method: &Method) {
+        if let Some(i) = REGISTERED.iter().position(|m| m == method) {
+            self.bits |= 1 << i;
+        } else if let Err(i) = self
+            .extensions
+            .binary_search_by(|m| m.as_str().cmp(method.as_str()))
+        {
+            self.extensions.insert(i, method.clone());
         }
     }
-
-    /// Whether `method` is in the set.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::{Method, MethodSet};
-    ///
-    /// assert!(!MethodSet::EMPTY.contains(Method::Get));
-    /// ```
-    #[must_use]
-    pub const fn contains(&self, method: Method) -> bool {
-        self.bits & (1 << method.index()) != 0
-    }
-
-    /// Whether a method is allowed, including HEAD when GET is present.
-    /// Callers that store extension method names must match those names exactly.
-    ///
-    /// ```
-    /// use straumr_http_core::{Method, MethodSet};
-    ///
-    /// assert!(MethodSet::of(&[Method::Get]).allows(Method::Head));
-    /// assert!(!MethodSet::of(&[Method::Head]).allows(Method::Get));
-    /// ```
-    #[must_use]
-    pub const fn allows(&self, method: Method) -> bool {
-        self.contains(method) || (matches!(method, Method::Head) && self.contains(Method::Get))
-    }
-
-    /// The methods in either set.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::{Method, MethodSet};
-    ///
-    /// let both = MethodSet::of(&[Method::Get]).union(MethodSet::of(&[Method::Post]));
-    /// assert!(both.contains(Method::Get) && both.contains(Method::Post));
-    /// ```
-    #[must_use]
-    pub const fn union(self, other: Self) -> Self {
-        Self {
-            bits: self.bits | other.bits,
+    pub fn contains(&self, method: &Method) -> bool {
+        if let Some(i) = REGISTERED.iter().position(|m| m == method) {
+            self.bits & (1 << i) != 0
+        } else {
+            self.extensions
+                .binary_search_by(|m| m.as_str().cmp(method.as_str()))
+                .is_ok()
         }
     }
-
-    /// Whether the set is empty.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::{Method, MethodSet};
-    ///
-    /// assert!(!MethodSet::of(&[Method::Get]).is_empty());
-    /// ```
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.bits == 0
+    pub fn allows(&self, method: &Method) -> bool {
+        self.contains(method) || (*method == Method::HEAD && self.contains(&Method::GET))
     }
-
-    /// The members in [`Method::index`] order.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::{Method, MethodSet};
-    ///
-    /// let set = MethodSet::of(&[Method::Post, Method::Get]);
-    /// assert_eq!(set.iter().collect::<Vec<_>>(), [Method::Get, Method::Post]);
-    /// ```
-    pub fn iter(&self) -> impl Iterator<Item = Method> + use<> {
-        let set = *self;
-        ALL.into_iter().filter(move |m| set.contains(*m))
+    pub fn is_empty(&self) -> bool {
+        self.bits == 0 && self.extensions.is_empty()
     }
-
-    /// Appends the allowed registered methods to `out` as an `Allow` field value,
-    /// in [`Method::index`] order, separated by `", "`. `Other` is left out
-    /// (it has no name to write).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::{Method, MethodSet};
-    ///
-    /// let mut out = Vec::new();
-    /// MethodSet::of(&[Method::Options, Method::Get, Method::Other]).write_allow(&mut out);
-    /// assert_eq!(out, b"GET, HEAD, OPTIONS");
-    /// ```
+    /// Registered methods in registry order, then sorted extensions.
+    /// GET implies HEAD.
     pub fn write_allow(&self, out: &mut Vec<u8>) {
         let mut first = true;
-        for name in ALL
-            .into_iter()
-            .filter(|&method| self.allows(method))
-            .filter_map(|method| method.as_str())
+        for m in REGISTERED
+            .iter()
+            .filter(|m| self.allows(m))
+            .chain(&self.extensions)
         {
             if !first {
                 out.extend_from_slice(b", ");
             }
             first = false;
-            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(m.as_str().as_bytes());
         }
     }
 }
@@ -344,52 +123,42 @@ impl MethodSet {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn test_method_properties_match_rfc_9110() {
-        let safe = [Method::Get, Method::Head, Method::Options, Method::Trace];
-        let idempotent = [
-            Method::Get,
-            Method::Head,
-            Method::Options,
-            Method::Trace,
-            Method::Put,
-            Method::Delete,
-        ];
-        for m in ALL {
-            assert_eq!(m.is_safe(), safe.contains(&m), "{m:?}");
-            assert_eq!(m.is_idempotent(), idempotent.contains(&m), "{m:?}");
+    fn precise_membership_and_allow() {
+        let mut set = MethodSet::of(&REGISTERED);
+        let extension = Method::from_bytes(b"PROPFIND").unwrap();
+        for m in &REGISTERED {
+            assert!(set.contains(m));
+            assert!(!MethodSet::default().contains(m));
+            assert_eq!(
+                Kind::from(m) as usize,
+                REGISTERED.iter().position(|x| x == m).unwrap()
+            );
         }
-    }
-
-    #[test]
-    fn test_method_index_dense_round_trips() {
-        for (i, m) in ALL.iter().enumerate() {
-            assert_eq!(usize::from(m.index()), i);
-            if let Some(text) = m.as_str() {
-                assert_eq!(Method::from_bytes(text.as_bytes()), *m);
-            }
-        }
-    }
-
-    #[test]
-    fn test_method_set_operations_cover_every_method() {
-        let all = MethodSet::of(&ALL);
-        assert_eq!(all.iter().count(), 10);
-        for m in ALL {
-            assert!(all.contains(m));
-            assert!(!MethodSet::EMPTY.contains(m));
-            assert_eq!(MethodSet::EMPTY.with(m).iter().collect::<Vec<_>>(), [m]);
-        }
-        assert!(MethodSet::default().is_empty());
+        set.insert(&extension);
+        set.insert(&extension);
+        assert!(set.contains(&extension));
+        assert!(!set.contains(&Method::from_bytes(b"propfind").unwrap()));
         let mut out = Vec::new();
-        all.write_allow(&mut out);
+        set.write_allow(&mut out);
         assert_eq!(
             out,
-            b"GET, HEAD, POST, PUT, DELETE, CONNECT, OPTIONS, TRACE, PATCH"
+            b"GET, HEAD, POST, PUT, DELETE, CONNECT, OPTIONS, TRACE, PATCH, PROPFIND"
         );
-        let mut out = Vec::new();
-        MethodSet::of(&[Method::Other]).write_allow(&mut out);
-        assert!(out.is_empty());
+        assert!(MethodSet::of(&[Method::GET]).allows(&Method::HEAD));
+        assert!(!MethodSet::of(&[Method::HEAD]).allows(&Method::GET));
+    }
+    #[test]
+    fn method_tokens_match_wire_grammar() {
+        for b in 0..=255 {
+            assert_eq!(
+                Method::from_bytes(&[b]).is_ok(),
+                crate::grammar::is_tchar(b)
+            );
+        }
+        assert!(Method::from_bytes(b"").is_err());
+        for method in [b"GET\r\n".as_slice(), b"GET /x", b"G\nET"] {
+            assert!(Method::from_bytes(method).is_err());
+        }
     }
 }

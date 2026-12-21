@@ -621,7 +621,7 @@ fn test_rfc_reject_cases_produce_exact_errors() {
         let bytewise = drive_server(&bytes, Limits::new());
         assert_eq!(whole, bytewise, "{name}: split changed the result");
         assert_eq!(whole.last(), Some(&Ev::Err(*expected)), "{name}: {whole:?}");
-        assert!((400..600).contains(&expected.status()), "{name}");
+        assert!((400..600).contains(&expected.status().as_u16()), "{name}");
     }
 }
 
@@ -709,7 +709,7 @@ fn get() -> Request {
 }
 
 fn head() -> Request {
-    Request::new("HEAD", "/").header("host", "a")
+    Request::new(straumr_http_core::Method::HEAD, "/").header("host", "a")
 }
 
 const RESPONSES: &[ResponseCase] = &[
@@ -1106,8 +1106,11 @@ fn test_client_half_close_after_complete_request_still_gets_response() {
     assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
     assert!(matches!(conn.poll(), Ok(ServerEvent::RequestEnd)));
     let mut out = Vec::new();
-    conn.respond(&Response::text(200, "still here"), &mut out)
-        .unwrap();
+    conn.respond(
+        &Response::text(straumr_http_core::FinalStatus::OK, "still here"),
+        &mut out,
+    )
+    .unwrap();
     assert!(out.ends_with(b"still here"));
     assert!(matches!(conn.poll(), Ok(ServerEvent::Closed)));
 }
@@ -1135,7 +1138,11 @@ fn test_unregistered_status_keeps_the_space_before_an_empty_reason() {
     let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     while !matches!(conn.poll(), Ok(ServerEvent::RequestEnd)) {}
     let mut out = Vec::new();
-    conn.respond(&Response::new(299), &mut out).unwrap();
+    conn.respond(
+        &Response::new(straumr_http_core::FinalStatus::new(299).unwrap()),
+        &mut out,
+    )
+    .unwrap();
     assert!(
         out.starts_with(b"HTTP/1.1 299 \r\n"),
         "{:?}",

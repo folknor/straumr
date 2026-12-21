@@ -232,9 +232,9 @@ proptest! {
             Err(e) => Err(e),
         };
         let mut fields = [FieldSpan::default(); 64];
-        let asked = if head_request { Method::Head } else { Method::Get };
+        let asked = if head_request { Method::HEAD } else { Method::GET };
         let stateless = match parse_response_head(&input, &limits, asked, &mut fields) {
-            Ok(Parsed::Complete { head, .. }) if (100..200).contains(&head.view().status()) => {
+            Ok(Parsed::Complete { head, .. }) if head.view().status().is_informational() => {
                 return Ok(());
             }
             Ok(Parsed::Complete { head, .. }) => Ok(Some(response_facts(&head.view()))),

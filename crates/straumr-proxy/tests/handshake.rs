@@ -597,7 +597,7 @@ fn malformed_connect_fields_are_never_skipped() {
             straumr_http_core::parse_response_head(
                 reply.as_bytes(),
                 &straumr_http_core::Limits::new(),
-                straumr_http_core::Method::Connect,
+                straumr_http_core::Method::CONNECT,
                 &mut fields
             )
             .is_err()

@@ -73,7 +73,11 @@ impl Attempt {
         session.authorization(login, "CONNECT", authority, entropy)
     }
 
-    pub fn success(&mut self, status: u16, offers: &Challenges) -> Result<LoginVerdict> {
+    pub fn success(
+        &mut self,
+        status: straumr_http_core::Status,
+        offers: &Challenges,
+    ) -> Result<LoginVerdict> {
         if let Self::Exchange(scheme, exchange) = self
             && let Some(token) = offers.token(*scheme)?
         {
@@ -119,7 +123,11 @@ impl Attempt {
         if !proxy.has_credentials() {
             return Err(Error::AuthenticationRequired);
         }
-        match LoginVerdict::judge(407, self.sent(), offers) {
+        match LoginVerdict::judge(
+            straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED,
+            self.sent(),
+            offers,
+        ) {
             LoginVerdict::Retry(session) => {
                 let value = Self::digest(proxy, &session, authority, entropy)?;
                 *self = Self::Digest(session);

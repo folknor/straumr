@@ -105,10 +105,10 @@ impl HeadErrors {
                 return None;
             }
             (Self::Detailed, Parse(e)) => Response::from_error(&e),
-            (Self::Detailed, Timeout) => Response::new(408),
+            (Self::Detailed, Timeout) => Response::new(crate::FinalStatus::REQUEST_TIMEOUT),
             (Self::Empty, Timeout | Parse(UnexpectedEof | Http2Preface)) => return None,
             (Self::Empty, Parse(UnsupportedVersion | UnsupportedTransferEncoding)) => {
-                Response::new(400)
+                Response::new(crate::FinalStatus::BAD_REQUEST)
             }
             (Self::Empty, Parse(e)) => Response::new(e.status()),
         };
@@ -231,7 +231,8 @@ impl Exchange {
 }
 
 pub(crate) fn expectation_refusal(head: &RequestHead<'_>, route_unknown: bool) -> Option<Response> {
-    (!route_unknown && head.has_unknown_expectation()).then(|| Response::new(417))
+    (!route_unknown && head.has_unknown_expectation())
+        .then(|| Response::new(crate::FinalStatus::EXPECTATION_FAILED))
 }
 
 impl HeadFailure {
@@ -244,13 +245,13 @@ impl HeadFailure {
 }
 
 impl BodyError {
-    pub fn status(&self) -> u16 {
+    pub fn status(&self) -> crate::FinalStatus {
         match self {
-            Self::Timeout => 408,
-            Self::TooLarge => 413,
+            Self::Timeout => crate::FinalStatus::REQUEST_TIMEOUT,
+            Self::TooLarge => crate::FinalStatus::CONTENT_TOO_LARGE,
             Self::Malformed(e) => e.status(),
-            Self::Io(_) => 400,
-            Self::Invariant => 500,
+            Self::Io(_) => crate::FinalStatus::BAD_REQUEST,
+            Self::Invariant => crate::FinalStatus::INTERNAL_SERVER_ERROR,
         }
     }
 

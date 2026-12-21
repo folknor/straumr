@@ -8,7 +8,7 @@
 //!     |call| call.head.view().query() == Some("page=1")
 //!         && call.head.view().header("x-test") == Some(&b"yes"[..])
 //!         && call.body == b"download",
-//!     |_| Reply::new(Response::new(200))
+//!     |_| Reply::new(Response::new(straumr_server::FinalStatus::OK))
 //!         .stream(Some(6), [b"abc".to_vec(), b"def".to_vec()])
 //!         .head_delay(Duration::from_millis(5))
 //!         .chunk_delay(Duration::from_millis(5))
@@ -96,7 +96,7 @@ impl Reply {
 
     /// Close without sending a final response.
     pub fn disconnect() -> Self {
-        let mut reply = Self::new(Response::new(200));
+        let mut reply = Self::new(Response::new(crate::FinalStatus::OK));
         reply.response = None;
         reply
     }
@@ -464,7 +464,7 @@ impl<'a> Incomplete<'a> {
             true
         });
         let reply = chosen.map_or_else(
-            || Reply::new(Response::new(404)),
+            || Reply::new(Response::new(crate::FinalStatus::NOT_FOUND)),
             |(_, rule)| (rule.reply)(&call),
         );
         {

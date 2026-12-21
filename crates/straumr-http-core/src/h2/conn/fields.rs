@@ -12,7 +12,9 @@
 use alloc::vec::Vec;
 
 use crate::{
-    FieldSpan, Limits, Method, OwnedRequestHead, Parsed, parse_request_head,
+    FieldSpan, Limits, OwnedRequestHead, Parsed,
+    method::Kind,
+    parse_request_head,
     status::{ResponseKind, response_kind},
 };
 
@@ -48,26 +50,16 @@ pub(crate) struct Mapped {
     pub(crate) scheme: Option<Scheme>,
     pub(crate) content_length: Option<u64>,
     /// Original wire method, before mapping extended CONNECT to GET.
-    pub(crate) method: Method,
+    pub(crate) method: Kind,
     /// An extended `CONNECT`'s `:protocol` (RFC 8441).
     pub(crate) protocol: Option<alloc::boxed::Box<[u8]>>,
 }
 
-/// A token character (RFC 9110 section 5.6.2), either case.
-const fn is_tchar(b: u8) -> bool {
-    is_tchar_lower(b.to_ascii_lowercase())
-}
-
-const fn is_tchar_lower(b: u8) -> bool {
-    matches!(b,
-        b'a'..=b'z' | b'0'..=b'9'
-        | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_'
-        | b'`' | b'|' | b'~')
-}
+use crate::grammar::is_tchar;
 
 /// A regular field name: a token of lowercase characters.
 pub(crate) fn check_name(name: &[u8]) -> Result<(), Malformed> {
-    if !name.is_empty() && name.iter().all(|&b| is_tchar_lower(b)) {
+    if !name.is_empty() && name.iter().all(|&b| is_tchar(b) && !b.is_ascii_uppercase()) {
         Ok(())
     } else {
         Err(Malformed::FieldName)
@@ -102,13 +94,31 @@ pub(crate) fn check_regular(f: &HeaderField<'_>) -> Result<(), Malformed> {
     Ok(())
 }
 
+/// Only requests can advertise support for receiving trailers.
+pub(super) fn check_response_field(field: &HeaderField<'_>) -> Result<(), Malformed> {
+    check_regular(field)?;
+    if field.name == b"te" {
+        return Err(Malformed::Te);
+    }
+    Ok(())
+}
+
+pub(super) fn check_trailer(field: &HeaderField<'_>) -> Result<(), Malformed> {
+    check_regular(field)?;
+    let name = core::str::from_utf8(field.name).map_err(|_| Malformed::FieldName)?;
+    if crate::fields::is_trailer_forbidden(name) {
+        return Err(Malformed::ForbiddenTrailer);
+    }
+    Ok(())
+}
+
 /// Checks trailers: regular fields only.
 pub(crate) fn check_trailers(list: &HeaderList) -> Result<(), Malformed> {
     for f in list.iter() {
         if f.name.first() == Some(&b':') {
             return Err(Malformed::PseudoInTrailers);
         }
-        check_regular(&f)?;
+        check_trailer(&f)?;
     }
     Ok(())
 }
@@ -274,9 +284,9 @@ pub(crate) fn map_request(
         scheme,
         content_length,
         method: if extended_connect {
-            Method::Connect
+            Kind::Connect
         } else {
-            view.method()
+            view.parts().2.method
         },
         protocol: p.protocol.map(alloc::boxed::Box::from),
     })
@@ -312,8 +322,8 @@ impl ResponseFraming {
 /// Checks the leading `:status`, regular fields and response framing.
 pub(super) fn check_response(
     list: &HeaderList,
-    method: Method,
-) -> Result<(u16, ResponseFraming), Malformed> {
+    method: Kind,
+) -> Result<(crate::Status, ResponseFraming), Malformed> {
     let mut status = None;
     let mut regular = false;
     let mut content_length = None;
@@ -332,13 +342,14 @@ pub(super) fn check_response(
             let value = core::str::from_utf8(f.value)
                 .ok()
                 .and_then(|v| v.parse::<u16>().ok())
-                .filter(|v| digits && (100..=599).contains(v) && *v != 101);
+                .filter(|v| digits && *v != 101)
+                .and_then(crate::Status::new);
             let code = value.ok_or(Malformed::Status)?;
             status = Some((code, response_kind(method, code)));
             continue;
         }
         regular = true;
-        check_regular(&f)?;
+        check_response_field(&f)?;
         // RFC 9110 section 9.3.6 ignores Content-Length on a tunnel.
         if f.name == b"content-length" && !matches!(status, Some((_, ResponseKind::HandOff(_)))) {
             let n = crate::grammar::parse_decimal(f.value).ok_or(Malformed::ContentLength)?;
@@ -348,7 +359,7 @@ pub(super) fn check_response(
         }
     }
     let (code, kind) = status.ok_or(Malformed::Status)?;
-    if code < 200 && content_length.is_some() {
+    if code.is_informational() && content_length.is_some() {
         return Err(Malformed::Status);
     }
     Ok((code, ResponseFraming::new(kind, content_length)))
@@ -407,7 +418,7 @@ mod tests {
         assert_eq!(h.header_str("accept"), Some("*/*"));
         assert_eq!(h.framing(), crate::BodyFraming::None);
         assert_eq!(m.scheme, Some(Scheme::Https));
-        assert_eq!(m.method, Method::Get);
+        assert_eq!(m.method, Kind::Get);
     }
 
     #[test]
@@ -621,7 +632,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.head.view().host(), Some("h"));
-        assert_eq!(m.method, Method::Head);
+        assert_eq!(m.method, Kind::Head);
         // te: trailers is allowed.
         assert!(map(&with(&[(b"te", b"trailers")]), true).is_ok());
         // A matching host is allowed, and appears once.

@@ -216,10 +216,6 @@ impl Dialer {
             .ok_or(DialError::DeadlineOverflow)?;
         // All that can be wrong with the request, before anything is dialled.
         let url = WsUrl::parse(url).map_err(DialError::Url)?;
-        // It is for a proxy, and this request goes to the server.
-        if handshake.has_header("proxy-authorization") {
-            return Err(DialError::Config(ConfigError::ProxyCredentialToServer));
-        }
         let client = if let Some(fill) = self.entropy.clone() {
             ClientOpening::with_entropy(handshake, url.authority(), url.target(), move |dest| {
                 fill(dest)
@@ -232,13 +228,16 @@ impl Dialer {
         }
         .map_err(opening_error)?;
         let target = Target {
-            url: url.connector_url().map_err(DialError::Url)?,
+            origin: straumr_http::OriginHost::from_url(
+                url.connector_url().map_err(DialError::Url)?,
+            )
+            .ok_or(DialError::Url(crate::UrlError::InvalidUrl))?,
             address: self.address,
             protocol: Protocol::Http1,
             keepalive: self.keepalive,
             driver,
             deadline: end,
-            tunnel: true,
+            requirement: straumr_http::RouteRequirement::Tunnel,
         };
         Ok(Opening { target, client })
     }
@@ -778,10 +777,9 @@ mod tests {
             let mapped = ws.connector_url().unwrap();
             assert_eq!(mapped.port_or_known_default(), Some(ws.port()));
             assert!(
-                mapped
-                    .host_str()
+                straumr_http::OriginHost::from_url(mapped)
                     .unwrap()
-                    .trim_matches(['[', ']'])
+                    .dial_host()
                     .eq_ignore_ascii_case(ws.host())
             );
             let mut request = Vec::new();

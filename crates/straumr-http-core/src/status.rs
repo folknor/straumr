@@ -1,54 +1,121 @@
-//! The HTTP status code registry: a named constant for every registered
-//! code, the canonical reason phrases, and status classes.
-//!
-//! Status codes are plain `u16` values throughout the crate; these
-//! constants give them names. The registry is the IANA HTTP Status Code
-//! Registry, with the names RFC 9110 section 15 uses (`413 Content Too
-//! Large`, `422 Unprocessable Content`). `306` and `418` are reserved and
-//! unused there, so they have no constant and no phrase.
-//!
-//! # Examples
-//!
-//! ```
-//! use straumr_http_core::{Response, reason_phrase, status};
-//!
-//! let r = Response::new(status::NO_CONTENT);
-//! assert_eq!(r.status(), 204);
-//! assert_eq!(reason_phrase(status::TOO_EARLY), "Too Early");
-//! assert_eq!(status::REQUEST_HEADER_FIELDS_TOO_LARGE, 431);
-//! ```
+//! HTTP status registry, wire range and operation-specific subsets.
+use crate::method::Kind;
+use core::num::NonZeroU16;
 
-/// One table drives both the constants and `reason_phrase`, so the two can
-/// never disagree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Status(NonZeroU16);
+impl Status {
+    pub const fn new(code: u16) -> Option<Self> {
+        if code < 100 || code > 599 {
+            return None;
+        }
+        match NonZeroU16::new(code) {
+            Some(code) => Some(Self(code)),
+            None => None,
+        }
+    }
+    pub const fn as_u16(self) -> u16 {
+        self.0.get()
+    }
+    pub const fn class(self) -> StatusClass {
+        match self.as_u16() / 100 {
+            1 => StatusClass::Informational,
+            2 => StatusClass::Success,
+            3 => StatusClass::Redirection,
+            4 => StatusClass::ClientError,
+            _ => StatusClass::ServerError,
+        }
+    }
+    pub const fn is_informational(self) -> bool {
+        self.as_u16() < 200
+    }
+    pub const fn is_redirect(self) -> bool {
+        matches!(self.as_u16(), 301 | 302 | 303 | 307 | 308)
+    }
+    pub const fn has_complete_representation(self) -> bool {
+        matches!(response_kind(Kind::Get, self), ResponseKind::Body) && self.as_u16() != 206
+    }
+    pub fn allows_body(self, method: &crate::Method) -> bool {
+        matches!(response_kind(Kind::from(method), self), ResponseKind::Body)
+    }
+    pub fn hands_off(self, method: &crate::Method) -> bool {
+        matches!(
+            response_kind(Kind::from(method), self),
+            ResponseKind::HandOff(_)
+        )
+    }
+    /// Empty for unassigned and reserved codes.
+    pub const fn reason(self) -> &'static str {
+        phrase(self)
+    }
+}
+
+macro_rules! display_code {
+    ($name:ident) => {
+        impl core::fmt::Display for $name {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                self.as_u16().fmt(f)
+            }
+        }
+        impl PartialEq<u16> for $name {
+            fn eq(&self, other: &u16) -> bool {
+                self.as_u16() == *other
+            }
+        }
+    };
+}
+display_code!(Status);
+macro_rules! subset {
+    ($name:ident, $codes:pat) => {
+        #[doc=concat!("HTTP status restricted to ", stringify!($codes), ".")]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub struct $name(Status);
+        impl $name {
+            pub const fn new(code: u16) -> Option<Self> {
+                if matches!(code, $codes) {
+                    Some(Self(Status::new(code).unwrap()))
+                } else {
+                    None
+                }
+            }
+            pub const fn as_status(self) -> Status {
+                self.0
+            }
+            pub const fn as_u16(self) -> u16 {
+                self.0.as_u16()
+            }
+        }
+        impl From<$name> for Status {
+            fn from(code: $name) -> Self {
+                code.0
+            }
+        }
+        display_code!($name);
+    };
+}
+subset!(FinalStatus, 101 | 200..=599);
+subset!(InterimStatus, 102..=199);
+subset!(RefusalStatus, 400..=599);
+
+impl From<RefusalStatus> for FinalStatus {
+    fn from(code: RefusalStatus) -> Self {
+        Self(code.0)
+    }
+}
+
 macro_rules! registry {
-    ($(($code:literal, $name:ident, $phrase:literal)),* $(,)?) => {
+    ($(($code:literal, $name:ident, $phrase:literal, $($range:ident)*)),* $(,)?) => {
         $(
             #[doc = concat!("`", stringify!($code), " ", $phrase, "`")]
-            pub const $name: u16 = $code;
+            pub const $name: Status = Status::new($code).unwrap();
+            $(impl $range {
+                #[doc = concat!(stringify!($code), " ", $phrase)]
+                pub const $name: Self = Self::new($code).unwrap();
+            })*
         )*
 
-        /// The canonical reason phrase for a status code: every code in
-        /// the IANA HTTP Status Code Registry, with the RFC 9110 names;
-        /// `""` for an unassigned code and for the reserved `306` and
-        /// `418`.
-        ///
-        /// When the phrase is empty the serializer still writes the space
-        /// after the code (`HTTP/1.1 299 ` CRLF), as RFC 9112 section 4
-        /// requires.
-        ///
-        /// # Examples
-        ///
-        /// ```
-        /// use straumr_http_core::reason_phrase;
-        ///
-        /// assert_eq!(reason_phrase(404), "Not Found");
-        /// assert_eq!(reason_phrase(103), "Early Hints");
-        /// assert_eq!(reason_phrase(418), "");
-        /// assert_eq!(reason_phrase(299), "");
-        /// ```
-        #[must_use]
-        pub const fn reason_phrase(status: u16) -> &'static str {
-            match status {
+        const fn phrase(status: Status) -> &'static str {
+            match status.as_u16() {
                 $($code => $phrase,)*
                 _ => "",
             }
@@ -58,8 +125,8 @@ macro_rules! registry {
         /// registered code, built at compile time so a response head starts
         /// with one copy.
         #[inline]
-        pub(crate) const fn status_line(status: u16) -> Option<&'static [u8]> {
-            match status {
+        pub(crate) const fn status_line(status: Status) -> Option<&'static [u8]> {
+            match status.as_u16() {
                 $($code => Some(
                     concat!("HTTP/1.1 ", stringify!($code), " ", $phrase, "\r\n").as_bytes()
                 ),)*
@@ -73,78 +140,70 @@ macro_rules! registry {
 }
 
 registry! {
-    (100, CONTINUE, "Continue"),
-    (101, SWITCHING_PROTOCOLS, "Switching Protocols"),
-    (102, PROCESSING, "Processing"),
-    (103, EARLY_HINTS, "Early Hints"),
-    (200, OK, "OK"),
-    (201, CREATED, "Created"),
-    (202, ACCEPTED, "Accepted"),
-    (203, NON_AUTHORITATIVE_INFORMATION, "Non-Authoritative Information"),
-    (204, NO_CONTENT, "No Content"),
-    (205, RESET_CONTENT, "Reset Content"),
-    (206, PARTIAL_CONTENT, "Partial Content"),
-    (207, MULTI_STATUS, "Multi-Status"),
-    (208, ALREADY_REPORTED, "Already Reported"),
-    (226, IM_USED, "IM Used"),
-    (300, MULTIPLE_CHOICES, "Multiple Choices"),
-    (301, MOVED_PERMANENTLY, "Moved Permanently"),
-    (302, FOUND, "Found"),
-    (303, SEE_OTHER, "See Other"),
-    (304, NOT_MODIFIED, "Not Modified"),
-    (305, USE_PROXY, "Use Proxy"),
-    (307, TEMPORARY_REDIRECT, "Temporary Redirect"),
-    (308, PERMANENT_REDIRECT, "Permanent Redirect"),
-    (400, BAD_REQUEST, "Bad Request"),
-    (401, UNAUTHORIZED, "Unauthorized"),
-    (402, PAYMENT_REQUIRED, "Payment Required"),
-    (403, FORBIDDEN, "Forbidden"),
-    (404, NOT_FOUND, "Not Found"),
-    (405, METHOD_NOT_ALLOWED, "Method Not Allowed"),
-    (406, NOT_ACCEPTABLE, "Not Acceptable"),
-    (407, PROXY_AUTHENTICATION_REQUIRED, "Proxy Authentication Required"),
-    (408, REQUEST_TIMEOUT, "Request Timeout"),
-    (409, CONFLICT, "Conflict"),
-    (410, GONE, "Gone"),
-    (411, LENGTH_REQUIRED, "Length Required"),
-    (412, PRECONDITION_FAILED, "Precondition Failed"),
-    (413, CONTENT_TOO_LARGE, "Content Too Large"),
-    (414, URI_TOO_LONG, "URI Too Long"),
-    (415, UNSUPPORTED_MEDIA_TYPE, "Unsupported Media Type"),
-    (416, RANGE_NOT_SATISFIABLE, "Range Not Satisfiable"),
-    (417, EXPECTATION_FAILED, "Expectation Failed"),
-    (421, MISDIRECTED_REQUEST, "Misdirected Request"),
-    (422, UNPROCESSABLE_CONTENT, "Unprocessable Content"),
-    (423, LOCKED, "Locked"),
-    (424, FAILED_DEPENDENCY, "Failed Dependency"),
-    (425, TOO_EARLY, "Too Early"),
-    (426, UPGRADE_REQUIRED, "Upgrade Required"),
-    (428, PRECONDITION_REQUIRED, "Precondition Required"),
-    (429, TOO_MANY_REQUESTS, "Too Many Requests"),
-    (431, REQUEST_HEADER_FIELDS_TOO_LARGE, "Request Header Fields Too Large"),
-    (451, UNAVAILABLE_FOR_LEGAL_REASONS, "Unavailable For Legal Reasons"),
-    (500, INTERNAL_SERVER_ERROR, "Internal Server Error"),
-    (501, NOT_IMPLEMENTED, "Not Implemented"),
-    (502, BAD_GATEWAY, "Bad Gateway"),
-    (503, SERVICE_UNAVAILABLE, "Service Unavailable"),
-    (504, GATEWAY_TIMEOUT, "Gateway Timeout"),
-    (505, HTTP_VERSION_NOT_SUPPORTED, "HTTP Version Not Supported"),
-    (506, VARIANT_ALSO_NEGOTIATES, "Variant Also Negotiates"),
-    (507, INSUFFICIENT_STORAGE, "Insufficient Storage"),
-    (508, LOOP_DETECTED, "Loop Detected"),
-    (510, NOT_EXTENDED, "Not Extended"),
-    (511, NETWORK_AUTHENTICATION_REQUIRED, "Network Authentication Required"),
+    (100, CONTINUE, "Continue", ),
+    (101, SWITCHING_PROTOCOLS, "Switching Protocols", FinalStatus),
+    (102, PROCESSING, "Processing", InterimStatus),
+    (103, EARLY_HINTS, "Early Hints", InterimStatus),
+    (200, OK, "OK", FinalStatus),
+    (201, CREATED, "Created", FinalStatus),
+    (202, ACCEPTED, "Accepted", FinalStatus),
+    (203, NON_AUTHORITATIVE_INFORMATION, "Non-Authoritative Information", FinalStatus),
+    (204, NO_CONTENT, "No Content", FinalStatus),
+    (205, RESET_CONTENT, "Reset Content", FinalStatus),
+    (206, PARTIAL_CONTENT, "Partial Content", FinalStatus),
+    (207, MULTI_STATUS, "Multi-Status", FinalStatus),
+    (208, ALREADY_REPORTED, "Already Reported", FinalStatus),
+    (226, IM_USED, "IM Used", FinalStatus),
+    (300, MULTIPLE_CHOICES, "Multiple Choices", FinalStatus),
+    (301, MOVED_PERMANENTLY, "Moved Permanently", FinalStatus),
+    (302, FOUND, "Found", FinalStatus),
+    (303, SEE_OTHER, "See Other", FinalStatus),
+    (304, NOT_MODIFIED, "Not Modified", FinalStatus),
+    (305, USE_PROXY, "Use Proxy", FinalStatus),
+    (307, TEMPORARY_REDIRECT, "Temporary Redirect", FinalStatus),
+    (308, PERMANENT_REDIRECT, "Permanent Redirect", FinalStatus),
+    (400, BAD_REQUEST, "Bad Request", FinalStatus RefusalStatus),
+    (401, UNAUTHORIZED, "Unauthorized", FinalStatus RefusalStatus),
+    (402, PAYMENT_REQUIRED, "Payment Required", FinalStatus RefusalStatus),
+    (403, FORBIDDEN, "Forbidden", FinalStatus RefusalStatus),
+    (404, NOT_FOUND, "Not Found", FinalStatus RefusalStatus),
+    (405, METHOD_NOT_ALLOWED, "Method Not Allowed", FinalStatus RefusalStatus),
+    (406, NOT_ACCEPTABLE, "Not Acceptable", FinalStatus RefusalStatus),
+    (407, PROXY_AUTHENTICATION_REQUIRED, "Proxy Authentication Required", FinalStatus RefusalStatus),
+    (408, REQUEST_TIMEOUT, "Request Timeout", FinalStatus RefusalStatus),
+    (409, CONFLICT, "Conflict", FinalStatus RefusalStatus),
+    (410, GONE, "Gone", FinalStatus RefusalStatus),
+    (411, LENGTH_REQUIRED, "Length Required", FinalStatus RefusalStatus),
+    (412, PRECONDITION_FAILED, "Precondition Failed", FinalStatus RefusalStatus),
+    (413, CONTENT_TOO_LARGE, "Content Too Large", FinalStatus RefusalStatus),
+    (414, URI_TOO_LONG, "URI Too Long", FinalStatus RefusalStatus),
+    (415, UNSUPPORTED_MEDIA_TYPE, "Unsupported Media Type", FinalStatus RefusalStatus),
+    (416, RANGE_NOT_SATISFIABLE, "Range Not Satisfiable", FinalStatus RefusalStatus),
+    (417, EXPECTATION_FAILED, "Expectation Failed", FinalStatus RefusalStatus),
+    (421, MISDIRECTED_REQUEST, "Misdirected Request", FinalStatus RefusalStatus),
+    (422, UNPROCESSABLE_CONTENT, "Unprocessable Content", FinalStatus RefusalStatus),
+    (423, LOCKED, "Locked", FinalStatus RefusalStatus),
+    (424, FAILED_DEPENDENCY, "Failed Dependency", FinalStatus RefusalStatus),
+    (425, TOO_EARLY, "Too Early", FinalStatus RefusalStatus),
+    (426, UPGRADE_REQUIRED, "Upgrade Required", FinalStatus RefusalStatus),
+    (428, PRECONDITION_REQUIRED, "Precondition Required", FinalStatus RefusalStatus),
+    (429, TOO_MANY_REQUESTS, "Too Many Requests", FinalStatus RefusalStatus),
+    (431, REQUEST_HEADER_FIELDS_TOO_LARGE, "Request Header Fields Too Large", FinalStatus RefusalStatus),
+    (451, UNAVAILABLE_FOR_LEGAL_REASONS, "Unavailable For Legal Reasons", FinalStatus RefusalStatus),
+    (500, INTERNAL_SERVER_ERROR, "Internal Server Error", FinalStatus RefusalStatus),
+    (501, NOT_IMPLEMENTED, "Not Implemented", FinalStatus RefusalStatus),
+    (502, BAD_GATEWAY, "Bad Gateway", FinalStatus RefusalStatus),
+    (503, SERVICE_UNAVAILABLE, "Service Unavailable", FinalStatus RefusalStatus),
+    (504, GATEWAY_TIMEOUT, "Gateway Timeout", FinalStatus RefusalStatus),
+    (505, HTTP_VERSION_NOT_SUPPORTED, "HTTP Version Not Supported", FinalStatus RefusalStatus),
+    (506, VARIANT_ALSO_NEGOTIATES, "Variant Also Negotiates", FinalStatus RefusalStatus),
+    (507, INSUFFICIENT_STORAGE, "Insufficient Storage", FinalStatus RefusalStatus),
+    (508, LOOP_DETECTED, "Loop Detected", FinalStatus RefusalStatus),
+    (510, NOT_EXTENDED, "Not Extended", FinalStatus RefusalStatus),
+    (511, NETWORK_AUTHENTICATION_REQUIRED, "Network Authentication Required", FinalStatus RefusalStatus),
 }
 
-/// The class of a status code (RFC 9110 section 15).
-///
-/// # Examples
-///
-/// ```
-/// use straumr_http_core::{StatusClass, status_class};
-///
-/// assert_eq!(status_class(302), Some(StatusClass::Redirection));
-/// ```
+/// Status class (RFC 9110 section 15).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StatusClass {
@@ -158,42 +217,6 @@ pub enum StatusClass {
     ClientError,
     /// `5xx`: the server failed to fulfil a valid request.
     ServerError,
-}
-
-/// The class of `status`, or `None` outside `100..=599`.
-///
-/// # Examples
-///
-/// ```
-/// use straumr_http_core::{StatusClass, status_class};
-///
-/// assert_eq!(status_class(204), Some(StatusClass::Success));
-/// assert_eq!(status_class(503), Some(StatusClass::ServerError));
-/// assert_eq!(status_class(99), None);
-/// assert_eq!(status_class(600), None);
-/// ```
-#[must_use]
-pub const fn status_class(status: u16) -> Option<StatusClass> {
-    Some(match status {
-        100..=199 => StatusClass::Informational,
-        200..=299 => StatusClass::Success,
-        300..=399 => StatusClass::Redirection,
-        400..=499 => StatusClass::ClientError,
-        500..=599 => StatusClass::ServerError,
-        _ => return None,
-    })
-}
-
-/// Whether the status can redirect a request to a new Location.
-#[must_use]
-pub const fn is_redirect(status: u16) -> bool {
-    matches!(status, 301 | 302 | 303 | 307 | 308)
-}
-
-/// Whether the status permits a complete representation in a GET response.
-#[must_use]
-pub const fn has_complete_representation(status: u16) -> bool {
-    status_allows_body(status, crate::Method::Get) && status != 206
 }
 
 /// How a response transfers an HTTP/1 connection or HTTP/2 stream to another protocol.
@@ -233,83 +256,33 @@ impl ResponseKind {
 /// Classify a response after validating the status for the protocol.
 /// A successful CONNECT establishes a tunnel even for status 204.
 #[must_use]
-pub const fn response_kind(method: crate::Method, status: u16) -> ResponseKind {
-    match (method, status) {
-        (_, SWITCHING_PROTOCOLS) => ResponseKind::HandOff(HandOff::Upgrade),
-        (crate::Method::Connect, 200..=299) => ResponseKind::HandOff(HandOff::Tunnel),
-        (_, 100..=199 | NO_CONTENT) => ResponseKind::NoBody,
-        (_, NOT_MODIFIED) => ResponseKind::NotModified,
-        (crate::Method::Head, _) => ResponseKind::Head,
+pub(crate) const fn response_kind(method: Kind, status: Status) -> ResponseKind {
+    match (method, status.as_u16()) {
+        (_, 101) => ResponseKind::HandOff(HandOff::Upgrade),
+        (Kind::Connect, 200..=299) => ResponseKind::HandOff(HandOff::Tunnel),
+        (_, 100..=199 | 204) => ResponseKind::NoBody,
+        (_, 304) => ResponseKind::NotModified,
+        (Kind::Head, _) => ResponseKind::Head,
         _ => ResponseKind::Body,
     }
 }
 
-/// Whether a response with `status` to a request with `method` hands the
-/// connection to another protocol: a `101`, or a 2xx to `CONNECT`.
-///
-/// # Examples
-///
-/// ```
-/// use straumr_http_core::{Method, is_tunnel};
-///
-/// assert!(is_tunnel(Method::Get, 101));
-/// assert!(is_tunnel(Method::Connect, 200));
-/// assert!(!is_tunnel(Method::Get, 200));
-/// ```
-#[must_use]
-pub const fn is_tunnel(method: crate::Method, status: u16) -> bool {
-    matches!(response_kind(method, status), ResponseKind::HandOff(_))
-}
-
-/// Whether a response with `status` to a request with `request` method can
-/// carry a body (RFC 9112 section 6.3, rules 1 and 2): false for 1xx, 204,
-/// 304, any response to `HEAD`, and a 2xx to `CONNECT` (which turns the
-/// connection into a tunnel). For proxies and clients deciding how to read
-/// or forward a response.
-///
-/// # Examples
-///
-/// ```
-/// use straumr_http_core::{Method, status_allows_body};
-///
-/// assert!(status_allows_body(200, Method::Get));
-/// assert!(!status_allows_body(200, Method::Head));
-/// assert!(!status_allows_body(304, Method::Get));
-/// assert!(!status_allows_body(200, Method::Connect));
-/// assert!(status_allows_body(407, Method::Connect));
-/// ```
-#[must_use]
-pub const fn status_allows_body(status: u16, request: crate::Method) -> bool {
-    matches!(response_kind(request, status), ResponseKind::Body)
-}
-
-/// Begin an empty HTTP/1.1 refusal, including framing and connection close.
-/// Append any additional fields and the final CRLF.
-///
-/// # Errors
-/// Returns [`crate::UsageError::InvalidStatus`] without writing unless the status is 4xx or 5xx.
-pub fn write_refusal_head<O: crate::Output + ?Sized>(
-    out: &mut O,
-    status: u16,
-) -> Result<(), crate::UsageError> {
-    if !(400..=599).contains(&status) {
-        return Err(crate::UsageError::InvalidStatus);
-    }
-    write_status_line(out, status);
+/// Begin an empty refusal. Append additional fields and a final CRLF.
+pub fn write_refusal_head<O: crate::Output + ?Sized>(out: &mut O, status: RefusalStatus) {
+    write_status_line(out, status.as_status());
     out.put(b"content-length: 0\r\nconnection: close\r\n");
-    Ok(())
 }
 
 /// Writes `HTTP/1.1 <code> <phrase>` CRLF: one copy from the compile-time
 /// table for a registered code, the parts otherwise (an unregistered code
 /// still gets the space after it, RFC 9112 section 4).
 #[inline]
-pub(crate) fn write_status_line<O: crate::Output + ?Sized>(out: &mut O, status: u16) {
+pub(crate) fn write_status_line<O: crate::Output + ?Sized>(out: &mut O, status: Status) {
     if let Some(line) = status_line(status) {
         out.put(line);
     } else {
         out.put(b"HTTP/1.1 ");
-        crate::wire::push_decimal(out, u64::from(status));
+        crate::wire::push_decimal(out, u64::from(status.as_u16()));
         out.put(b" \r\n");
     }
 }
@@ -321,15 +294,13 @@ mod tests {
     #[test]
     fn test_status_line_table_matches_the_parts_for_every_code() {
         use alloc::{format, vec::Vec};
-        for status in 100..=599u16 {
+        for code in 100..=599u16 {
+            let status = Status::new(code).unwrap();
             let mut out = Vec::new();
             write_status_line(&mut out, status);
-            let expected = format!("HTTP/1.1 {status} {}\r\n", reason_phrase(status));
+            let expected = format!("HTTP/1.1 {status} {}\r\n", status.reason());
             assert_eq!(out, expected.as_bytes(), "status {status}");
-            assert_eq!(
-                status_line(status).is_some(),
-                !reason_phrase(status).is_empty()
-            );
+            assert_eq!(status_line(status).is_some(), !status.reason().is_empty());
         }
     }
 
@@ -337,17 +308,17 @@ mod tests {
     fn test_status_allows_body_follows_rfc_9112_6_3() {
         use crate::Method;
         for status in 100..200 {
-            assert!(!status_allows_body(status, Method::Get));
+            assert!(!Status::new(status).unwrap().allows_body(&Method::GET));
         }
-        for m in [Method::Get, Method::Post, Method::Other] {
-            assert!(status_allows_body(200, m));
-            assert!(!status_allows_body(204, m));
-            assert!(!status_allows_body(304, m));
-            assert!(status_allows_body(500, m));
+        for m in [Method::GET, Method::POST, "PURGE".parse().unwrap()] {
+            assert!(Status::new(200).unwrap().allows_body(&m));
+            assert!(!Status::new(204).unwrap().allows_body(&m));
+            assert!(!Status::new(304).unwrap().allows_body(&m));
+            assert!(Status::new(500).unwrap().allows_body(&m));
         }
-        assert!(!status_allows_body(500, Method::Head));
-        assert!(!status_allows_body(299, Method::Connect));
-        assert!(status_allows_body(300, Method::Connect));
+        assert!(!Status::new(500).unwrap().allows_body(&Method::HEAD));
+        assert!(!Status::new(299).unwrap().allows_body(&Method::CONNECT));
+        assert!(Status::new(300).unwrap().allows_body(&Method::CONNECT));
     }
 
     #[test]
@@ -373,12 +344,16 @@ mod tests {
             (511, "Network Authentication Required"),
         ];
         for (code, phrase) in added {
-            assert_eq!(reason_phrase(code), phrase, "{code}");
+            assert_eq!(
+                Status::new(code).map_or("", Status::reason),
+                phrase,
+                "{code}"
+            );
         }
         assert_eq!(REGISTERED.len(), 61);
         for &(code, phrase) in REGISTERED {
-            assert_eq!(reason_phrase(code), phrase);
-            assert!(status_class(code).is_some());
+            assert_eq!(Status::new(code).map_or("", Status::reason), phrase);
+            assert!(Status::new(code).is_some());
         }
     }
 
@@ -387,18 +362,36 @@ mod tests {
         for code in [
             0, 99, 104, 199, 209, 299, 306, 399, 418, 420, 499, 509, 599, 600, 999,
         ] {
-            assert_eq!(reason_phrase(code), "", "{code}");
+            assert_eq!(Status::new(code).map_or("", Status::reason), "", "{code}");
         }
     }
 
     #[test]
     fn test_status_class_boundaries() {
-        assert_eq!(status_class(100), Some(StatusClass::Informational));
-        assert_eq!(status_class(199), Some(StatusClass::Informational));
-        assert_eq!(status_class(200), Some(StatusClass::Success));
-        assert_eq!(status_class(399), Some(StatusClass::Redirection));
-        assert_eq!(status_class(400), Some(StatusClass::ClientError));
-        assert_eq!(status_class(599), Some(StatusClass::ServerError));
-        assert_eq!(status_class(0), None);
+        assert_eq!(
+            Status::new(100).map(Status::class),
+            Some(StatusClass::Informational)
+        );
+        assert_eq!(
+            Status::new(199).map(Status::class),
+            Some(StatusClass::Informational)
+        );
+        assert_eq!(
+            Status::new(200).map(Status::class),
+            Some(StatusClass::Success)
+        );
+        assert_eq!(
+            Status::new(399).map(Status::class),
+            Some(StatusClass::Redirection)
+        );
+        assert_eq!(
+            Status::new(400).map(Status::class),
+            Some(StatusClass::ClientError)
+        );
+        assert_eq!(
+            Status::new(599).map(Status::class),
+            Some(StatusClass::ServerError)
+        );
+        assert_eq!(Status::new(0).map(Status::class), None);
     }
 }

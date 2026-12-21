@@ -124,7 +124,7 @@ fn exercise(end: End, claim: bool) {
                 let _waiting = Waiting(jobs, drop_tx);
                 enqueue.send(()).unwrap();
                 assert_eq!(ctx.wait(&rx, Instant::now() + TIME * 2)?, Wait::Ready(()));
-                Ok(Response::new(200))
+                Ok(Response::new(straumr_server::FinalStatus::OK))
             })
         })
         .unwrap()
@@ -208,7 +208,7 @@ fn truncated_upload_is_a_body_error_even_when_monitoring() {
                     Err(BodyError::Malformed(PeerError::UnexpectedEof))
                 ));
                 ctx.check()?;
-                Ok(Response::new(400))
+                Ok(Response::new(straumr_server::FinalStatus::BAD_REQUEST))
             })
         })
         .unwrap()
@@ -235,7 +235,7 @@ fn swallowed_cancellation_cannot_send_a_response() {
                 let (_send, rx) = mpsc::channel::<()>();
                 tx.send(()).unwrap();
                 assert!(ctx.wait(&rx, Instant::now() + TIME).is_err());
-                Ok(Response::new(200))
+                Ok(Response::new(straumr_server::FinalStatus::OK))
             })
         })
         .unwrap()
@@ -265,7 +265,7 @@ fn wait_distinguishes_reply_expiry_and_worker_side_discard() {
                 drop(tx);
                 assert_eq!(ctx.wait(&rx, deadline)?, Wait::Ready(1));
                 assert_eq!(ctx.wait(&rx, deadline)?, Wait::Closed);
-                Ok(Response::new(204))
+                Ok(Response::new(straumr_server::FinalStatus::NO_CONTENT))
             })
         })
         .unwrap()

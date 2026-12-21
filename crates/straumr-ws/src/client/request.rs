@@ -142,13 +142,6 @@ impl ClientHandshake {
         })
     }
 
-    #[cfg(feature = "dial")]
-    pub(crate) fn has_header(&self, name: &str) -> bool {
-        self.headers
-            .iter()
-            .any(|h| h.name.eq_ignore_ascii_case(name))
-    }
-
     /// Sets the limits of the resulting connection, in force from the first
     /// byte after the server's response head.
     ///
@@ -236,10 +229,10 @@ impl ClientHandshake {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::InvalidExtraHeader`] unless given a
-    /// token name that is not one the handshake writes itself (`host`,
-    /// `upgrade`, `connection`, `origin`, `sec-websocket-*`, body framing),
-    /// and a value with no control bytes and no surrounding whitespace.
+    /// [`ConfigError::InvalidExtraHeader`] for an invalid name or value,
+    /// including surrounding whitespace. Reserved names include `Host`,
+    /// `Origin`, `Expect`, `Proxy-Authorization`, `Sec-WebSocket-*`, framing
+    /// fields and hop-by-hop fields.
     ///
     /// # Examples
     ///

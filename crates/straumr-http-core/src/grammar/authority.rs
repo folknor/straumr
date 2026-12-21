@@ -2,6 +2,100 @@
 //! HTTP wire syntax also permits values that cannot identify a network
 //! endpoint, such as an empty Host or a port outside the u16 range.
 
+/// Why this host can be reached locally. Name-based routing exceptions
+/// must never authorize credentials intended only for literal addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Loopback {
+    Localhost,
+    Literal(core::net::IpAddr),
+}
+
+impl<T: AsRef<str>> Host<T> {
+    pub fn loopback(&self) -> Option<Loopback> {
+        let ip = match self {
+            Self::Name(n) => {
+                let name = n.as_ref();
+                let name = name.strip_suffix('.').unwrap_or(name);
+                return name
+                    .rsplit('.')
+                    .next()?
+                    .eq_ignore_ascii_case("localhost")
+                    .then_some(Loopback::Localhost);
+            }
+            Self::V4(ip) => core::net::IpAddr::V4(*ip),
+            Self::V6(ip) => ip.to_canonical(),
+        };
+        ip.is_loopback().then_some(Loopback::Literal(ip))
+    }
+}
+
+/// A concrete HTTP authority with its original wire spelling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Authority<'a> {
+    text: &'a str,
+    endpoint: HostPort<'a>,
+}
+impl<'a> Authority<'a> {
+    pub fn parse(text: &'a str) -> Option<Self> {
+        Some(Self {
+            text,
+            endpoint: HostPort::parse(text.as_bytes())?,
+        })
+    }
+    pub fn as_str(self) -> &'a str {
+        self.text
+    }
+    pub fn endpoint(self) -> HostPort<'a> {
+        self.endpoint
+    }
+}
+
+/// A concrete authority that can outlive a request buffer. Retain the
+/// validated spelling so a retry uses exactly the same target and Host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedAuthority {
+    text: String,
+    host: Host<usize>,
+    port: Option<u16>,
+    empty_port: bool,
+}
+
+impl OwnedAuthority {
+    pub fn parse(text: String) -> Option<Self> {
+        let endpoint = Authority::parse(&text)?.endpoint();
+        Some(Self {
+            host: endpoint.host.map_name(<[u8]>::len),
+            port: endpoint.port,
+            empty_port: endpoint.empty_port,
+            text,
+        })
+    }
+
+    pub fn view(&self) -> Authority<'_> {
+        Authority {
+            text: &self.text,
+            endpoint: HostPort {
+                host: self.host.map_name(|len| &self.text.as_bytes()[..len]),
+                port: self.port,
+                empty_port: self.empty_port,
+            },
+        }
+    }
+}
+
+/// Path and query, or the asterisk form for OPTIONS.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OriginForm<'a>(&'a str);
+impl<'a> OriginForm<'a> {
+    pub fn parse(path: &'a str) -> Option<Self> {
+        (path == "*" || (path.starts_with('/') && super::is_target_chars(path.as_bytes())))
+            .then_some(Self(path))
+    }
+    pub fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+
 use super::{is_host_value, trim_ows};
 use core::net::{Ipv4Addr, Ipv6Addr};
 use core::str::FromStr;

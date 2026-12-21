@@ -162,18 +162,18 @@ pub enum BodyPlan {
 ///
 /// let fields: &[(&str, &[u8])] = &[("content-type", b"text/plain")];
 /// let head = ResponseHeadRef {
-///     status: 200,
+///     status: straumr_http_core::FinalStatus::OK,
 ///     fields,
 ///     body: OutgoingBody::Full(5),
 ///     close: false,
 ///     upgrade: None,
 /// };
-/// assert_eq!(head, ResponseHeadRef::new(200, fields, OutgoingBody::Full(5)));
+/// assert_eq!(head, ResponseHeadRef::new(straumr_http_core::FinalStatus::OK, fields, OutgoingBody::Full(5)));
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ResponseHeadRef<'a> {
     /// The status code (`100..=599`; among the 1xx codes only `101`).
-    pub status: u16,
+    pub status: crate::FinalStatus,
     /// The fields, in order, as `(name, value)`.
     pub fields: &'a [(&'a str, &'a [u8])],
     /// How the body is supplied.
@@ -223,11 +223,15 @@ impl<'a> ResponseHeadRef<'a> {
     /// ```
     /// use straumr_http_core::{OutgoingBody, ResponseHeadRef};
     ///
-    /// let head = ResponseHeadRef::new(204, &[], OutgoingBody::Empty);
+    /// let head = ResponseHeadRef::new(straumr_http_core::FinalStatus::NO_CONTENT, &[], OutgoingBody::Empty);
     /// assert!(!head.close);
     /// ```
     #[must_use]
-    pub const fn new(status: u16, fields: &'a [(&'a str, &'a [u8])], body: OutgoingBody) -> Self {
+    pub const fn new(
+        status: crate::FinalStatus,
+        fields: &'a [(&'a str, &'a [u8])],
+        body: OutgoingBody,
+    ) -> Self {
         Self {
             status,
             fields,
@@ -274,7 +278,7 @@ impl ServerConn {
     ///
     /// let body: &[u8] = b"console.log(1)";
     /// let fields: &[(&str, &[u8])] = &[("content-type", b"text/javascript")];
-    /// let head = ResponseHeadRef::new(200, fields, OutgoingBody::Full(body.len() as u64));
+    /// let head = ResponseHeadRef::new(straumr_http_core::FinalStatus::OK, fields, OutgoingBody::Full(body.len() as u64));
     /// let mut out = Vec::with_capacity(256);
     /// let plan = conn.write_head(&head, None, &mut out)?;
     /// assert_eq!(plan, BodyPlan::Raw);
@@ -290,7 +294,7 @@ impl ServerConn {
     /// let _ = conn.feed(b"GET /log HTTP/1.1\r\nHost: a\r\n\r\n");
     /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     /// let mut out = Vec::new();
-    /// let head = ResponseHeadRef::new(200, &[], OutgoingBody::Chunked);
+    /// let head = ResponseHeadRef::new(straumr_http_core::FinalStatus::OK, &[], OutgoingBody::Chunked);
     /// let BodyPlan::Stream(token) = conn.write_head(&head, None, &mut out)? else { panic!("expected stream") };
     /// conn.send_body(token, b"line\n", &mut out)?;
     /// conn.end_body_with_trailers(token, &[], &mut out)?;
@@ -341,7 +345,7 @@ impl ServerConn {
     /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     /// let mut slab = Slab { buf: [0; 512], len: 0, overflow: false };
-    /// conn.respond_into(&Response::text(200, "hi"), None, &mut slab)?;
+    /// conn.respond_into(&Response::text(straumr_http_core::FinalStatus::OK, "hi"), None, &mut slab)?;
     /// assert!(!slab.overflow);
     /// assert!(slab.buf[..slab.len].ends_with(b"\r\n\r\nhi"));
     /// # Ok::<(), std::io::Error>(())
@@ -380,7 +384,11 @@ mod tests {
     fn test_write_head_full_body_plans_raw_and_completes() {
         let mut conn = conn_after(GET);
         let mut out = Vec::new();
-        let head = ResponseHeadRef::new(200, &[("x", b"1")], OutgoingBody::Full(3));
+        let head = ResponseHeadRef::new(
+            crate::FinalStatus::OK,
+            &[("x", b"1")],
+            OutgoingBody::Full(3),
+        );
         assert_eq!(conn.write_head(&head, None, &mut out), Ok(BodyPlan::Raw));
         assert_eq!(out, b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\nx: 1\r\n\r\n");
         assert_eq!(conn.requests_served(), 1);
@@ -391,17 +399,18 @@ mod tests {
     fn test_write_head_head_request_and_bodiless_plan_none() {
         let mut conn = conn_after(b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n");
         let mut out = Vec::new();
-        let head = ResponseHeadRef::new(200, &[], OutgoingBody::Full(9));
+        let head = ResponseHeadRef::new(crate::FinalStatus::OK, &[], OutgoingBody::Full(9));
         assert_eq!(conn.write_head(&head, None, &mut out), Ok(BodyPlan::None));
         assert!(out.ends_with(b"content-length: 9\r\n\r\n"));
 
         let mut conn = conn_after(GET);
         let mut out = Vec::new();
-        let head = ResponseHeadRef::new(204, &[], OutgoingBody::Empty);
+        let head = ResponseHeadRef::new(crate::FinalStatus::NO_CONTENT, &[], OutgoingBody::Empty);
         assert_eq!(conn.write_head(&head, None, &mut out), Ok(BodyPlan::None));
         assert_eq!(out, b"HTTP/1.1 204 No Content\r\n\r\n");
         let mut conn = conn_after(GET);
-        let head = ResponseHeadRef::new(304, &[], OutgoingBody::Full(1));
+        let head =
+            ResponseHeadRef::new(crate::FinalStatus::NOT_MODIFIED, &[], OutgoingBody::Full(1));
         assert_eq!(
             conn.write_head(&head, None, &mut Vec::new()),
             Err(UsageError::BodyNotAllowed)
@@ -425,7 +434,7 @@ mod tests {
         ] {
             let mut conn = conn_after(GET);
             let mut out = Vec::new();
-            let head = ResponseHeadRef::new(200, fields, OutgoingBody::Empty);
+            let head = ResponseHeadRef::new(crate::FinalStatus::OK, fields, OutgoingBody::Empty);
             assert_eq!(
                 conn.write_head(&head, None, &mut out),
                 Err(err),
@@ -433,7 +442,8 @@ mod tests {
             );
             assert!(out.is_empty());
             // Nothing changed: a normal response still goes out.
-            conn.respond(&Response::new(204), &mut out).unwrap();
+            conn.respond(&Response::new(crate::FinalStatus::NO_CONTENT), &mut out)
+                .unwrap();
         }
     }
 
@@ -443,7 +453,11 @@ mod tests {
             b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n";
         let mut conn = conn_after(upgrade_req);
         let mut out = Vec::new();
-        let mut head = ResponseHeadRef::new(101, &[], OutgoingBody::Empty);
+        let mut head = ResponseHeadRef::new(
+            crate::FinalStatus::SWITCHING_PROTOCOLS,
+            &[],
+            OutgoingBody::Empty,
+        );
         assert!(matches!(
             conn.write_head(&head, None, &mut out),
             Err(UsageError::InvalidState(_))
@@ -463,7 +477,7 @@ mod tests {
             conn.write_head(&head, None, &mut out),
             Err(UsageError::InvalidHeaderValue)
         );
-        let mut on_200 = ResponseHeadRef::new(200, &[], OutgoingBody::Empty);
+        let mut on_200 = ResponseHeadRef::new(crate::FinalStatus::OK, &[], OutgoingBody::Empty);
         on_200.upgrade = Some("websocket");
         assert!(matches!(
             conn.write_head(&on_200, None, &mut out),
@@ -484,7 +498,7 @@ mod tests {
         let date = HttpDate::from_unix_seconds(0);
         let mut conn = conn_after(GET);
         let mut out = Vec::new();
-        let head = ResponseHeadRef::new(204, &[], OutgoingBody::Empty);
+        let head = ResponseHeadRef::new(crate::FinalStatus::NO_CONTENT, &[], OutgoingBody::Empty);
         assert_eq!(
             conn.write_head(&head, Some(&date), &mut out),
             Ok(BodyPlan::None)
@@ -497,7 +511,8 @@ mod tests {
         let mut conn = conn_after(GET);
         let mut out = Vec::new();
         let fields: &[(&str, &[u8])] = &[("Date", b"x")];
-        let head = ResponseHeadRef::new(204, fields, OutgoingBody::Empty);
+        let head =
+            ResponseHeadRef::new(crate::FinalStatus::NO_CONTENT, fields, OutgoingBody::Empty);
         assert_eq!(
             conn.write_head(&head, Some(&date), &mut out),
             Ok(BodyPlan::None)
@@ -511,7 +526,7 @@ mod tests {
             conn_after(b"GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n\r\n");
         let mut out = Vec::new();
         let BodyPlan::Stream(first) = conn
-            .respond(&Response::new(200).chunked(), &mut out)
+            .respond(&Response::new(crate::FinalStatus::OK).chunked(), &mut out)
             .unwrap()
         else {
             panic!("expected stream")
@@ -519,7 +534,7 @@ mod tests {
         conn.end_body(first, &mut out).unwrap();
         assert!(matches!(conn.poll(), Ok(ServerEvent::Request(h)) if h.path() == "/b"));
         assert!(matches!(conn.poll(), Ok(ServerEvent::RequestEnd)));
-        let head = ResponseHeadRef::new(200, &[], OutgoingBody::Chunked);
+        let head = ResponseHeadRef::new(crate::FinalStatus::OK, &[], OutgoingBody::Chunked);
         let BodyPlan::Stream(second) = conn.write_head(&head, None, &mut out).unwrap() else {
             panic!("expected stream")
         };
@@ -550,7 +565,7 @@ mod tests {
         let mut conn = conn_after(GET);
         assert!(conn.response_body_length().is_none());
         let mut out = Vec::new();
-        let response = Response::new(200).content_length(3);
+        let response = Response::new(crate::FinalStatus::OK).content_length(3);
         let BodyPlan::Stream(token) = conn.respond_head_only(&response, &mut out).unwrap() else {
             panic!("expected stream")
         };
@@ -571,7 +586,7 @@ mod tests {
     #[test]
     fn test_body_token_rejects_replaced_and_foreign_streams() {
         fn start(conn: &mut ServerConn) -> BodyToken {
-            let response = Response::new(200).content_length(1);
+            let response = Response::new(crate::FinalStatus::OK).content_length(1);
             let BodyPlan::Stream(token) =
                 conn.respond_head_only(&response, &mut Vec::new()).unwrap()
             else {
@@ -611,7 +626,10 @@ mod tests {
         let mut conn = conn_after(GET);
         let mut out = Vec::new();
         let BodyPlan::Stream(token) = conn_after(GET)
-            .respond(&Response::new(200).chunked(), &mut Vec::new())
+            .respond(
+                &Response::new(crate::FinalStatus::OK).chunked(),
+                &mut Vec::new(),
+            )
             .unwrap()
         else {
             panic!("expected stream")
@@ -620,7 +638,7 @@ mod tests {
             conn.send_body(token, b"x", &mut out),
             Err(UsageError::InvalidState(_))
         ));
-        let head = ResponseHeadRef::new(200, &[], OutgoingBody::Length(3));
+        let head = ResponseHeadRef::new(crate::FinalStatus::OK, &[], OutgoingBody::Length(3));
         let BodyPlan::Stream(token) = conn.write_head(&head, None, &mut out).unwrap() else {
             panic!("expected stream")
         };

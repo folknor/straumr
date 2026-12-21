@@ -1,7 +1,4 @@
-use crate::{
-    AcceptPolicy, ConfigError, Connection, HeadReadError, HeadReader, RequestRefusal,
-    ServerHandshake,
-};
+use crate::{AcceptPolicy, Connection, HeadReadError, HeadReader, RequestRefusal, ServerHandshake};
 
 /// Appends a complete refusal response: `HTTP/1.1 <status> <reason>`,
 /// `content-length: 0`, `connection: close`, and `retry-after` when given.
@@ -9,34 +6,27 @@ use crate::{
 /// limit, 503 when shedding load. (A [`RequestRefusal`] writes its own
 /// with [`RequestRefusal::write_response`].)
 ///
-/// # Errors
-///
-/// [`ConfigError::InvalidStatus`] for a status outside 400 to 599;
-/// nothing is written.
-///
 /// # Examples
 ///
 /// ```
 /// let mut out = Vec::new();
-/// straumr_ws::write_refusal(503, Some(30), &mut out)?;
+/// straumr_ws::write_refusal(straumr_http_core::RefusalStatus::SERVICE_UNAVAILABLE, Some(30), &mut out);
 /// assert_eq!(out, b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\
 ///     connection: close\r\nretry-after: 30\r\n\r\n");
-/// assert!(straumr_ws::write_refusal(200, None, &mut out).is_err());
+/// assert!(straumr_http_core::RefusalStatus::new(200).is_none());
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn write_refusal(
-    status: u16,
+    status: straumr_http_core::RefusalStatus,
     retry_after_seconds: Option<u32>,
     out: &mut Vec<u8>,
-) -> Result<(), ConfigError> {
+) {
     // budget: fixed status and framing plus at most ten decimal digits.
-    straumr_http_core::status::write_refusal_head(out, status)
-        .map_err(|_| ConfigError::InvalidStatus)?;
+    straumr_http_core::status::write_refusal_head(out, status);
     if let Some(secs) = retry_after_seconds {
         out.extend_from_slice(std::format!("retry-after: {secs}\r\n").as_bytes());
     }
     out.extend_from_slice(b"\r\n");
-    Ok(())
 }
 
 /// An accepted connection: write [`response`](Self::response) to the

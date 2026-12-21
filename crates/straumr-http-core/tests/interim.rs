@@ -29,11 +29,19 @@ fn server_at_request_end(input: &[u8]) -> ServerConn {
 fn test_server_send_informational_then_final_are_written_in_order() {
     let mut conn = server_at_request_end(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     let mut out = Vec::new();
-    let hints = Response::new(103).header("link", "</a.css>; rel=preload");
+    let hints = Response::informational(straumr_http_core::InterimStatus::EARLY_HINTS)
+        .header("link", "</a.css>; rel=preload");
     conn.send_informational(&hints, &mut out).unwrap();
-    conn.send_informational(&Response::new(103), &mut out)
-        .unwrap();
-    conn.respond(&Response::text(200, "ok"), &mut out).unwrap();
+    conn.send_informational(
+        &Response::informational(straumr_http_core::InterimStatus::EARLY_HINTS),
+        &mut out,
+    )
+    .unwrap();
+    conn.respond(
+        &Response::text(straumr_http_core::FinalStatus::OK, "ok"),
+        &mut out,
+    )
+    .unwrap();
     let text = String::from_utf8(out).unwrap();
     let first = text.find("HTTP/1.1 103 Early Hints\r\nlink: </a.css>; rel=preload\r\n\r\n");
     let second = text.rfind("HTTP/1.1 103 Early Hints\r\n\r\n");
@@ -54,14 +62,20 @@ fn test_server_send_informational_any_method_and_before_the_body() {
     let _feed_result = conn.feed(b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n");
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Request(_)));
     let mut out = Vec::new();
-    conn.send_informational(&Response::new(103), &mut out)
-        .unwrap();
+    conn.send_informational(
+        &Response::informational(straumr_http_core::InterimStatus::EARLY_HINTS),
+        &mut out,
+    )
+    .unwrap();
 
     let mut conn = ServerConn::new();
     let _feed_result = conn.feed(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n");
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Request(_)));
-    conn.send_informational(&Response::new(102), &mut out)
-        .unwrap();
+    conn.send_informational(
+        &Response::informational(straumr_http_core::InterimStatus::PROCESSING),
+        &mut out,
+    )
+    .unwrap();
     assert!(out.ends_with(b"HTTP/1.1 102 Processing\r\n\r\n"));
 }
 
@@ -70,14 +84,10 @@ fn test_server_send_informational_any_method_and_before_the_body() {
 #[test]
 fn test_server_send_informational_wrong_status_is_invalid_status() {
     for status in [99, 100, 101, 200, 204, 600] {
-        let mut conn = server_at_request_end(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
-        let mut out = Vec::new();
-        assert_eq!(
-            conn.send_informational(&Response::new(status), &mut out),
-            Err(UsageError::InvalidStatus),
+        assert!(
+            straumr_http_core::InterimStatus::new(status).is_none(),
             "{status}"
         );
-        assert!(out.is_empty());
     }
 }
 
@@ -88,44 +98,69 @@ fn test_server_send_informational_refusals() {
     let mut out = Vec::new();
     let mut conn = server_at_request_end(b"GET / HTTP/1.0\r\n\r\n");
     assert_eq!(
-        conn.send_informational(&Response::new(103), &mut out),
+        conn.send_informational(
+            &Response::informational(straumr_http_core::InterimStatus::EARLY_HINTS),
+            &mut out
+        ),
         Err(UsageError::InterimNotAllowed)
     );
 
     let mut conn = server_at_request_end(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
-    conn.respond(&Response::new(200).chunked(), &mut out)
-        .unwrap();
+    conn.respond(
+        &Response::new(straumr_http_core::FinalStatus::OK).chunked(),
+        &mut out,
+    )
+    .unwrap();
     out.clear();
     assert_eq!(
-        conn.send_informational(&Response::new(103), &mut out),
+        conn.send_informational(
+            &Response::informational(straumr_http_core::InterimStatus::EARLY_HINTS),
+            &mut out
+        ),
         Err(UsageError::InterimNotAllowed)
     );
     assert!(out.is_empty());
 
     let mut conn = server_at_request_end(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     assert_eq!(
-        conn.send_informational(&Response::new(103).body(&b"x"[..]), &mut out),
+        conn.send_informational(
+            &Response::informational(straumr_http_core::InterimStatus::EARLY_HINTS).body(&b"x"[..]),
+            &mut out
+        ),
         Err(UsageError::BodyNotAllowed)
     );
     assert_eq!(
-        conn.send_informational(&Response::new(103).chunked(), &mut out),
+        conn.send_informational(
+            &Response::informational(straumr_http_core::InterimStatus::EARLY_HINTS).chunked(),
+            &mut out
+        ),
         Err(UsageError::BodyNotAllowed)
     );
     // A builder error comes first.
     assert_eq!(
-        conn.send_informational(&Response::new(103).header("upgrade", "x"), &mut out),
+        conn.send_informational(
+            &Response::informational(straumr_http_core::InterimStatus::EARLY_HINTS)
+                .header("upgrade", "x"),
+            &mut out
+        ),
         Err(UsageError::ReservedHeader)
     );
 
     let mut conn = ServerConn::new();
     assert!(matches!(
-        conn.send_informational(&Response::new(103), &mut out),
+        conn.send_informational(
+            &Response::informational(straumr_http_core::InterimStatus::EARLY_HINTS),
+            &mut out
+        ),
         Err(UsageError::InvalidState(_))
     ));
     let _feed_result = conn.feed(b"GET / HTTP/1.1\r\n\r\n");
     assert!(conn.poll().is_err());
     assert!(matches!(
-        conn.send_informational(&Response::new(103), &mut out),
+        conn.send_informational(
+            &Response::informational(straumr_http_core::InterimStatus::EARLY_HINTS),
+            &mut out
+        ),
         Err(UsageError::InvalidState(_))
     ));
 }
@@ -337,7 +372,12 @@ fn test_expect_continue_round_trip_between_client_and_server() {
     let _feed_result = server.feed(&to_server);
     assert!(matches!(server.poll().unwrap(), ServerEvent::Body(b"data")));
     assert!(matches!(server.poll().unwrap(), ServerEvent::RequestEnd));
-    server.respond(&Response::new(204), &mut to_client).unwrap();
+    server
+        .respond(
+            &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
+            &mut to_client,
+        )
+        .unwrap();
     let _feed_result = client.feed(&to_client);
     assert!(matches!(client.poll().unwrap(), ClientEvent::Response(r) if r.status() == 204));
 }

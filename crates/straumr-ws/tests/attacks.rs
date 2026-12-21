@@ -126,7 +126,7 @@ fn test_attack_smuggled_body_refused_400() {
         ("Transfer-Encoding", b"chunked"),
     ];
     assert_eq!(
-        ServerHandshake::from_request("GET", "/", fields),
+        ServerHandshake::from_request(&straumr_ws::Method::GET, "/", fields),
         Err(RequestRefusal::UnexpectedBody)
     );
 }
@@ -296,7 +296,13 @@ fn test_attack_dns_rebinding_foreign_host_refused_403() {
     else {
         panic!("fresh reader reported buffer misuse");
     };
-    assert_eq!((e, e.status()), (RequestRefusal::HostRefused, 403));
+    assert_eq!(
+        (e, e.status()),
+        (
+            RequestRefusal::HostRefused,
+            straumr_http_core::RefusalStatus::FORBIDDEN
+        )
+    );
 }
 
 // T-5: header flood.

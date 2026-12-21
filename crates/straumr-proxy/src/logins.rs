@@ -316,7 +316,7 @@ mod tests {
                 }
                 permit.answered();
                 permit.record(&LoginVerdict::judge(
-                    status,
+                    straumr_http_core::Status::new(status).unwrap(),
                     if sent {
                         crate::auth::Sent::Credentials
                     } else {

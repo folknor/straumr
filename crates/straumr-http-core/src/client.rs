@@ -3,13 +3,14 @@
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 
 use crate::{
-    CloseReason, HandOff, Headers, Limits, Method, PeerError, Persistence, Progress, Request,
-    ResponseHead, TargetForm, UsageError,
+    CloseReason, HandOff, Headers, Limits, PeerError, Persistence, Progress, Request, ResponseHead,
+    TargetForm, UsageError,
     body::{BodyLength, BodyToken, Decoder, Encoder, Step},
     buffer::Buffer,
     fields::check_trailers,
     grammar::protocol_matches,
     memchr::find_byte,
+    method::Kind,
     out::OutBody,
     parse::{
         interpret::{ResponseInfo, interpret_response},
@@ -429,7 +430,7 @@ pub struct ClientConn {
 
 /// Request facts kept until the corresponding response completes.
 struct RequestPlan {
-    method: Method,
+    method: Kind,
     proxy: bool,
     persistence: Persistence,
     offer: UpgradeOffer,
@@ -445,7 +446,7 @@ impl RequestPlan {
     // A close request can be the last in a pipeline. Admission checks
     // persistence separately before allowing another request behind it.
     fn pipelinable(&self) -> bool {
-        self.method != Method::Connect
+        self.method != Kind::Connect
             && self.method.is_idempotent()
             && self.offer.is_empty()
             && self.upload == ReqWrite::Sent
@@ -465,8 +466,8 @@ fn write_request(
             crate::InvalidState::ExpectNeedsStream,
         ));
     }
-    let method = request.method_kind;
-    let expects_body = matches!(method, Method::Post | Method::Put | Method::Patch);
+    let method = Kind::from(request.method());
+    let expects_body = matches!(method, Kind::Post | Kind::Put | Kind::Patch);
     let mut encoder = match &request.body {
         OutBody::Full(b) if b.is_empty() && !expects_body => Encoder::Discard,
         OutBody::Full(b) => Encoder::Length(BodyLength::new(b.len() as u64)),
@@ -498,7 +499,7 @@ fn write_request(
             crate::InvalidState::NotPipelinable,
         ));
     }
-    out.extend_from_slice(request.method().as_bytes());
+    out.extend_from_slice(request.method().as_str().as_bytes());
     out.push(b' ');
     out.extend_from_slice(request.target().as_bytes());
     out.extend_from_slice(b" HTTP/1.1\r\n");
@@ -1132,7 +1133,7 @@ impl ClientConn {
                     return Err(self.fail(PeerError::UnexpectedUpgrade));
                 }
                 self.state = State::Upgraded(info);
-            } else if (100..200).contains(&info.status) {
+            } else if info.status.is_informational() {
                 if let Err(e) = budget.charge(len, &self.limits) {
                     return Err(self.fail(e));
                 }
@@ -1656,7 +1657,7 @@ mod tests {
     fn test_head_response_has_no_body_and_connection_is_reused() {
         let mut conn = ClientConn::new();
         conn.send_request(
-            &Request::new("HEAD", "/").header("host", "a"),
+            &Request::new(crate::Method::HEAD, "/").header("host", "a"),
             &mut Vec::new(),
         )
         .unwrap();

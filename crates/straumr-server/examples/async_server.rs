@@ -12,18 +12,23 @@ const ADDRESS: &str = "127.0.0.1:8081";
 async fn main() -> io::Result<()> {
     let listener = TcpListener::bind(ADDRESS).await?;
     let mut app = App::default();
-    app.route("GET", "/ws", BodyLimit(0), |req| async move {
-        match ws::AcceptPolicy::new()
-            .with_endpoint(ws::Endpoint::Known(ws::Transport::Plain))
-            .upgrade(&req.head.view())
-        {
-            Ok(upgrade) => {
-                let (response, connection) = upgrade.into_parts();
-                Reply::upgrade(response, connection)
+    app.route(
+        straumr_server::Method::GET,
+        "/ws",
+        BodyLimit(0),
+        |req| async move {
+            match ws::AcceptPolicy::new()
+                .with_endpoint(ws::Endpoint::Known(ws::Transport::Plain))
+                .upgrade(&req.head.view())
+            {
+                Ok(upgrade) => {
+                    let (response, connection) = upgrade.into_parts();
+                    Reply::upgrade(response, connection)
+                }
+                Err(refused) => refused.response().into(),
             }
-            Err(refused) => refused.response().into(),
-        }
-    });
+        },
+    );
     Server::new(app)
         .tcp_with(
             listener,

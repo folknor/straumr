@@ -133,7 +133,7 @@ fn test_builders_debug_redact_every_spelling() {
         }
         assert_eq!(request.header_value(name), Some(value.as_bytes()));
 
-        let response = Response::new(200)
+        let response = Response::new(straumr_http_core::FinalStatus::OK)
             .header("x-visible", "shown")
             .header(name, &value);
         for shown in both(&response) {
@@ -225,7 +225,7 @@ fn test_owned_and_stateless_views_debug_redact_credentials() {
     let cookie = "sid=s3cr3t-session; HttpOnly";
     let input = response_with("Set-Cookie", cookie);
     let mut slots = [FieldSpan::default(); 16];
-    let parsed = parse_response_head(&input, &Limits::new(), Method::Get, &mut slots).unwrap();
+    let parsed = parse_response_head(&input, &Limits::new(), Method::GET, &mut slots).unwrap();
     for shown in both(&parsed) {
         assert_redacted("Parsed<ParsedResponse>", &shown, cookie);
     }
@@ -248,7 +248,11 @@ fn test_response_head_ref_debug_redacts_every_spelling() {
     for &name in SPELLINGS {
         let value = secret(name);
         let fields: &[(&str, &[u8])] = &[(name, value.as_bytes()), ("x-visible", b"shown")];
-        let head = ResponseHeadRef::new(200, fields, OutgoingBody::Empty);
+        let head = ResponseHeadRef::new(
+            straumr_http_core::FinalStatus::OK,
+            fields,
+            OutgoingBody::Empty,
+        );
         for shown in both(&head) {
             assert_redacted(name, &shown, &value);
             assert!(shown.contains("shown"), "{shown}");

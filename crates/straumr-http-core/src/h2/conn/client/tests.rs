@@ -83,12 +83,12 @@ fn drain_client(c: &mut ClientConn) -> Vec<C> {
                     ..
                 } => C::Response {
                     stream: stream.value(),
-                    status,
+                    status: status.as_u16(),
                     end: end_stream,
                 },
                 Event::Informational { stream, status, .. } => C::Informational {
                     stream: stream.value(),
-                    status,
+                    status: status.as_u16(),
                 },
                 Event::Data {
                     stream,
@@ -209,10 +209,10 @@ fn pair(server: Config) -> (ClientConn, ServerConn) {
 
 fn get(path: &str) -> RequestParts<'_> {
     RequestParts {
-        method: "GET",
+        method: crate::Method::GET,
         scheme: Scheme::Https,
-        authority: "example.com",
-        path,
+        authority: crate::Authority::parse("example.com").unwrap(),
+        path: crate::OriginForm::parse(path),
         fields: &[],
     }
 }
@@ -249,8 +249,13 @@ fn test_request_and_response_round_trip() {
             end: true
         }]
     );
-    s.send_headers(stream, 200, &[("content-type", b"text/plain")], false)
-        .unwrap();
+    s.send_headers(
+        stream,
+        crate::status::OK,
+        &[("content-type", b"text/plain")],
+        false,
+    )
+    .unwrap();
     s.send_data(stream, b"hi", true).unwrap();
     let (ce, _) = pump(&mut c, &mut s);
     assert_eq!(
@@ -277,15 +282,11 @@ fn test_request_and_response_round_trip() {
 fn test_request_body_informational_and_trailers() {
     let (mut c, mut s) = pair(Config::new());
     let head = RequestParts {
-        method: "POST",
+        method: crate::Method::POST,
         scheme: Scheme::Https,
-        authority: "example.com",
-        path: "/upload",
-        fields: &[
-            HeaderField::new(b"Content-Length", b"5"),
-            HeaderField::new(b"Connection", b"close"),
-            HeaderField::new(b"Host", b"x"),
-        ],
+        authority: crate::Authority::parse("example.com").unwrap(),
+        path: crate::OriginForm::parse("/upload"),
+        fields: &[HeaderField::new(b"Content-Length", b"5")],
     };
     let stream = c.send_request(&head, false).unwrap();
     assert_eq!(c.send_data(stream, b"hel", false), Ok(3));
@@ -313,10 +314,24 @@ fn test_request_body_informational_and_trailers() {
             }
         ]
     );
-    s.send_headers(stream, 103, &[("link", b"</a.css>; rel=preload")], false)
+    s.send_headers(
+        stream,
+        crate::status::EARLY_HINTS,
+        &[("link", b"</a.css>; rel=preload")],
+        false,
+    )
+    .unwrap();
+    s.send_headers(stream, crate::status::OK, &[], false)
         .unwrap();
-    s.send_headers(stream, 200, &[], false).unwrap();
     s.send_data(stream, b"ok", false).unwrap();
+    let pending = s.output().len();
+    for name in ["Content-Length", "HOST", "Proxy-Authorization"] {
+        assert_eq!(
+            s.send_trailers(stream, &[(name, b"1")]),
+            Err(SendError::Field(Malformed::ForbiddenTrailer))
+        );
+        assert_eq!(s.output().len(), pending);
+    }
     s.send_trailers(stream, &[("x-sum", b"1")]).unwrap();
     let (ce, _) = pump(&mut c, &mut s);
     assert_eq!(
@@ -348,13 +363,18 @@ fn test_request_body_informational_and_trailers() {
 fn test_head_response_carries_no_body() {
     let (mut c, mut s) = pair(Config::new());
     let head = RequestParts {
-        method: "HEAD",
+        method: crate::Method::HEAD,
         ..get("/")
     };
     let stream = c.send_request(&head, true).unwrap();
     pump(&mut c, &mut s);
-    s.send_headers(stream, 200, &[("content-length", b"10")], false)
-        .unwrap();
+    s.send_headers(
+        stream,
+        crate::status::OK,
+        &[("content-length", b"10")],
+        false,
+    )
+    .unwrap();
     let (ce, _) = pump(&mut c, &mut s);
     assert_eq!(
         ce,
@@ -371,18 +391,24 @@ fn test_head_response_carries_no_body() {
 fn test_connect_success_keeps_data_open_in_both_directions() {
     let (mut c, mut s) = pair(Config::new());
     let request = RequestParts {
-        method: "CONNECT",
-        authority: "example.com:443",
+        method: crate::Method::CONNECT,
+        authority: crate::Authority::parse("example.com:443").unwrap(),
         fields: &[HeaderField::new(b"content-length", b"0")],
         ..get("")
     };
     let stream = c.send_request(&request, false).unwrap();
     pump(&mut c, &mut s);
     assert_eq!(
-        s.send_headers(stream, 200, &[("Content-Length", b"0")], false),
+        s.send_headers(
+            stream,
+            crate::status::OK,
+            &[("Content-Length", b"0")],
+            false
+        ),
         Err(SendError::Field(Malformed::ContentLength))
     );
-    s.send_headers(stream, 204, &[], false).unwrap();
+    s.send_headers(stream, crate::status::NO_CONTENT, &[], false)
+        .unwrap();
     assert_eq!(
         pump(&mut c, &mut s).0,
         [C::Response {
@@ -416,24 +442,25 @@ fn test_connect_success_keeps_data_open_in_both_directions() {
 fn test_early_no_content_does_not_end_the_request_upload() {
     let (mut c, mut s) = pair(Config::new());
     let request = RequestParts {
-        method: "POST",
+        method: crate::Method::POST,
         fields: &[HeaderField::new(b"content-length", b"1")],
         ..get("/")
     };
     let stream = c.send_request(&request, false).unwrap();
     pump(&mut c, &mut s);
-    for status in [103, 204] {
+    for status in [crate::status::EARLY_HINTS, crate::status::NO_CONTENT] {
         assert_eq!(
             s.send_headers(stream, status, &[("content-length", b"0")], false),
             Err(SendError::Field(Malformed::ContentLength))
         );
     }
     assert_eq!(
-        s.send_headers(stream, 200, &[("content-length", b"1")], true),
+        s.send_headers(stream, crate::status::OK, &[("content-length", b"1")], true),
         Err(SendError::Body)
     );
     assert!(s.output().is_empty());
-    s.send_headers(stream, 204, &[], false).unwrap();
+    s.send_headers(stream, crate::status::NO_CONTENT, &[], false)
+        .unwrap();
     assert_eq!(
         pump(&mut c, &mut s).0,
         [C::Response {
@@ -459,7 +486,8 @@ fn test_the_peer_stream_limit_makes_the_client_wait() {
     let first = c.send_request(&get("/a"), true).unwrap();
     assert_eq!(c.send_request(&get("/b"), true), Err(SendError::Busy));
     pump(&mut c, &mut s);
-    s.send_headers(first, 204, &[], true).unwrap();
+    s.send_headers(first, crate::status::NO_CONTENT, &[], true)
+        .unwrap();
     pump(&mut c, &mut s);
     assert!(c.send_request(&get("/b"), true).is_ok());
 }
@@ -467,27 +495,24 @@ fn test_the_peer_stream_limit_makes_the_client_wait() {
 #[test]
 fn test_request_head_checks() {
     let (mut c, _) = pair(Config::new());
+    for bad in ["http://x/", "", "/a\rb"] {
+        assert!(crate::OriginForm::parse(bad).is_none());
+    }
+    for bad in ["user@example.com", "", "127.1"] {
+        assert!(crate::Authority::parse(bad).is_none());
+    }
+    assert!(crate::Method::from_bytes(b"G T").is_err());
+    let pending = c.output().len();
     let bad = [
         RequestParts {
-            path: "http://x/",
+            fields: &[HeaderField::new(b"Connection", b"close")],
             ..get("/")
         },
         RequestParts {
-            path: "",
+            fields: &[HeaderField::new(b"Host", b"x")],
             ..get("/")
         },
-        RequestParts {
-            authority: "user@example.com",
-            ..get("/")
-        },
-        RequestParts {
-            authority: "",
-            ..get("/")
-        },
-        RequestParts {
-            method: "G T",
-            ..get("/")
-        },
+        RequestParts { ..get("*") },
         RequestParts {
             fields: &[HeaderField::new(b"a b", b"1")],
             ..get("/")
@@ -507,12 +532,12 @@ fn test_request_head_checks() {
             "{head:?}"
         );
     }
-    assert!(c.output().is_empty() || c.output().len() < 200);
+    assert_eq!(pending, c.output().len());
     // CONNECT carries no :scheme or :path.
     let connect = RequestParts {
-        method: "CONNECT",
-        path: "",
-        authority: "example.com:443",
+        method: crate::Method::CONNECT,
+        path: None,
+        authority: crate::Authority::parse("example.com:443").unwrap(),
         ..get("/")
     };
     assert!(c.send_request(&connect, false).is_ok());
@@ -599,7 +624,8 @@ fn test_server_graceful_shutdown_seen_by_a_client() {
     s.shutdown();
     let (ce, _) = pump(&mut c, &mut s);
     assert_eq!(ce, [C::GoAway(ErrorCode::NO_ERROR)]);
-    s.send_headers(stream, 204, &[], true).unwrap();
+    s.send_headers(stream, crate::status::NO_CONTENT, &[], true)
+        .unwrap();
     let (ce, _) = pump(&mut c, &mut s);
     assert_eq!(
         ce,
@@ -622,7 +648,8 @@ fn test_client_shutdown() {
     let (_, se) = pump(&mut c, &mut s);
     assert!(matches!(se.first(), Some(S::Request { .. })));
     assert!(!c.is_done());
-    s.send_headers(stream, 204, &[], true).unwrap();
+    s.send_headers(stream, crate::status::NO_CONTENT, &[], true)
+        .unwrap();
     pump(&mut c, &mut s);
     assert!(c.is_done());
 }
@@ -636,8 +663,13 @@ fn client_with_stream(method: &str) -> ClientConn {
     frame::settings_frame(&[], 16_384, &mut wire).unwrap();
     c.feed(&wire);
     assert!(drain_client(&mut c).is_empty());
-    c.send_request(&RequestParts { method, ..get("/") }, true)
-        .unwrap();
+    let mut request = get("/");
+    request.method = method.parse().unwrap();
+    if request.method == crate::Method::CONNECT {
+        request.authority = crate::Authority::parse("example.com:443").unwrap();
+        request.path = None;
+    }
+    c.send_request(&request, true).unwrap();
     c
 }
 
@@ -1034,7 +1066,7 @@ fn interleaved_outbound_headers_preserve_inbound_continuations() {
         for id in [first, second] {
             let Some(Event::Response {
                 stream,
-                status: 200,
+                status: crate::status::OK,
                 fields,
                 ..
             }) = c.poll().unwrap()
@@ -1255,8 +1287,13 @@ fn a_no_error_reset_before_the_end_is_not_a_clean_end() {
     let (mut c, mut s) = pair(Config::new());
     let stream = c.send_request(&get("/file"), true).unwrap();
     pump(&mut c, &mut s);
-    s.send_headers(stream, 200, &[("content-length", b"10")], false)
-        .unwrap();
+    s.send_headers(
+        stream,
+        crate::status::OK,
+        &[("content-length", b"10")],
+        false,
+    )
+    .unwrap();
     s.send_data(stream, b"half", false).unwrap();
     s.reset(stream, ErrorCode::NO_ERROR);
     let (ce, _) = pump(&mut c, &mut s);
@@ -1285,7 +1322,8 @@ fn adaptive_window_keeps_growing_across_samples() {
     pump(&mut c, &mut s);
     let stream = c.send_request(&get("/big"), true).unwrap();
     to_server(&mut c, &mut s);
-    s.send_headers(stream, 200, &[], false).unwrap();
+    s.send_headers(stream, crate::status::OK, &[], false)
+        .unwrap();
     let chunk = vec![7u8; 1 << 20];
     let mut windows = vec![c.config.stream_window];
     let mut per_trip = vec![];
@@ -1321,7 +1359,8 @@ fn adaptive_window_keeps_growing_across_samples() {
     pump(&mut c, &mut s);
     let stream = c.send_request(&get("/big"), true).unwrap();
     to_server(&mut c, &mut s);
-    s.send_headers(stream, 200, &[], false).unwrap();
+    s.send_headers(stream, crate::status::OK, &[], false)
+        .unwrap();
     while s.send_data(stream, &chunk, false).unwrap() > 0 {}
     to_client(&mut s, &mut c);
     assert!(!c.output().windows(8).any(|w| w == BDP_PING));

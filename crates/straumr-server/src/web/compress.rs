@@ -393,8 +393,8 @@ mod tests {
         let ServerEvent::Request(head) = conn.poll().unwrap() else {
             panic!("request")
         };
-        let response =
-            crate::Response::new(200).header("Cache-Control", r#"example="x,no-transform,y""#);
+        let response = crate::Response::new(crate::FinalStatus::OK)
+            .header("Cache-Control", r#"example="x,no-transform,y""#);
         let denied = Reply::from(
             response
                 .clone()

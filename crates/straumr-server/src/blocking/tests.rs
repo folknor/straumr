@@ -98,7 +98,7 @@ impl Stream for Script<'_> {
 
 type Answer = Decision<fn(Result<Vec<u8>, BodyError>, &Context<'_>) -> Result<Response, Cancelled>>;
 fn reject(_: &RequestHead<'_>, _: &Context<'_>) -> Answer {
-    Decision::Respond(Response::new(403))
+    Decision::Respond(Response::new(crate::FinalStatus::FORBIDDEN))
 }
 
 #[test]
@@ -184,7 +184,7 @@ fn interim_uses_body_budget_and_failed_interim_never_starts_final() {
         let result = Driver::new(config, clock(), None).drive(&mut stream, &|_, _| -> Answer {
             Decision::ReadBody(|body, _| {
                 assert!(matches!(body, Err(BodyError::Timeout)));
-                Ok(Response::new(408))
+                Ok(Response::new(crate::FinalStatus::REQUEST_TIMEOUT))
             })
         });
         if slow {
@@ -284,7 +284,7 @@ fn independent_collection_cap_and_bare_errors() {
             .drive(&mut stream, &|_, _| -> Answer {
                 Decision::ReadBody(|body, _| {
                     assert!(matches!(body, Err(BodyError::TooLarge)));
-                    Ok(Response::new(413))
+                    Ok(Response::new(crate::FinalStatus::CONTENT_TOO_LARGE))
                 })
             })
             .unwrap();

@@ -63,20 +63,11 @@ pub(crate) fn is_target(s: &str) -> bool {
     s.starts_with('/') && straumr_http_core::grammar::is_target_chars(s.as_bytes())
 }
 
-/// Whether `name` is a field the handshake writes itself, so a caller may
-/// not add it: `host`, `upgrade`, `connection`, any `sec-websocket-*`, and
-/// the body framing fields.
+/// Reserve HTTP-managed fields and proxy credentials on every path into
+/// the handshake, along with Origin and the WebSocket negotiation fields.
 fn reserved(name: &str) -> bool {
-    [
-        "host",
-        "upgrade",
-        "connection",
-        "content-length",
-        "transfer-encoding",
-        "origin",
-    ]
-    .iter()
-    .any(|r| name.eq_ignore_ascii_case(r))
+    straumr_http_core::fields::ReservedHeader::for_name(name).is_some()
+        || name.eq_ignore_ascii_case("origin")
         || name
             .get(..14)
             .is_some_and(|p| p.eq_ignore_ascii_case("sec-websocket-"))

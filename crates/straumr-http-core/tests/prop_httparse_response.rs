@@ -45,7 +45,7 @@ fn head_of(resp: &ResponseHead<'_>, len: usize) -> Head {
     let line = raw.start_line().get(raw.bytes());
     Head {
         len,
-        status: resp.status(),
+        status: resp.status().as_u16(),
         minor: match resp.version() {
             Version::Http10 => 0,
             _ => 1,
@@ -75,7 +75,7 @@ fn ours(input: &[u8]) -> Ours {
     // As many slots as `Limits::new().max_headers()`, so the array is never
     // the reason for a refusal.
     let mut fields = [FieldSpan::default(); 100];
-    match parse_response_head(input, &Limits::new(), Method::Get, &mut fields) {
+    match parse_response_head(input, &Limits::new(), Method::GET, &mut fields) {
         Ok(Parsed::Complete { head, len }) => Ours::Head(head_of(&head.view(), len)),
         Ok(_) => Ours::Incomplete,
         Err(e) => Ours::Refused(e),

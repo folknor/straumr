@@ -16,14 +16,14 @@
 //! use futures_lite::{AsyncReadExt, future::block_on};
 //!
 //! let mut app = App::default();
-//! app.route("POST", "/count", BodyLimit(1 << 34), |mut request| async move {
+//! app.route(straumr_server::Method::POST, "/count", BodyLimit(1 << 34), |mut request| async move {
 //!     let mut buf = [0u8; 8192];
 //!     let mut size = 0u64;
 //!     loop {
 //!         match request.body.read(&mut buf).await {
-//!             Ok(0) => return Response::text(200, &size.to_string()).into(),
+//!             Ok(0) => return Response::text(straumr_server::FinalStatus::OK, &size.to_string()).into(),
 //!             Ok(n) => size += n as u64,
-//!             Err(_) => return Response::new(400).into(),
+//!             Err(_) => return Response::new(straumr_server::FinalStatus::BAD_REQUEST).into(),
 //!         }
 //!     }
 //! });

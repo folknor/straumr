@@ -148,7 +148,7 @@ fn test_pipelining_refuses_unsafe_requests() {
     assert!(!conn.can_send());
     let mut conn = ClientConn::with_limits(limits);
     conn.send_request(
-        &Request::new("CONNECT", "a:443").header("host", "a:443"),
+        &Request::new(straumr_http_core::Method::CONNECT, "a:443").header("host", "a:443"),
         &mut out,
     )
     .unwrap();
@@ -195,7 +195,10 @@ fn test_pipelined_requests_round_trip_through_a_server() {
             ServerEvent::RequestEnd => {
                 let path = targets.last().cloned().unwrap_or_default();
                 server
-                    .respond(&Response::text(200, &path), &mut answers)
+                    .respond(
+                        &Response::text(straumr_http_core::FinalStatus::OK, &path),
+                        &mut answers,
+                    )
                     .unwrap();
             }
             ServerEvent::NeedInput => break,
@@ -294,13 +297,21 @@ fn test_shrink_idle_only_frees_an_idle_connection() {
     assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
     assert!(!conn.shrink_idle(), "E-186: mid-request");
     assert!(matches!(conn.poll(), Ok(ServerEvent::RequestEnd)));
-    conn.respond(&Response::new(204), &mut Vec::new()).unwrap();
+    conn.respond(
+        &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
+        &mut Vec::new(),
+    )
+    .unwrap();
     assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
     assert!(!conn.shrink_idle(), "pipelined bytes are buffered");
     let _feed_result = conn.feed(b" HTTP/1.1\r\nHost: a\r\n\r\n");
     assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
     assert!(matches!(conn.poll(), Ok(ServerEvent::RequestEnd)));
-    conn.respond(&Response::new(204), &mut Vec::new()).unwrap();
+    conn.respond(
+        &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
+        &mut Vec::new(),
+    )
+    .unwrap();
     assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
     assert!(conn.shrink_idle());
     // The connection keeps working after a shrink.
@@ -342,7 +353,11 @@ fn test_wipe_zeroes_finished_requests_and_the_released_buffer() {
         conn.set_wipe(wipe);
         let _feed_result = conn.feed(request.as_bytes());
         while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
-        conn.respond(&Response::new(204), &mut Vec::new()).unwrap();
+        conn.respond(
+            &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
+            &mut Vec::new(),
+        )
+        .unwrap();
         // The next poll releases the finished request.
         assert!(matches!(conn.poll().unwrap(), ServerEvent::NeedInput));
         let _feed_result = conn.feed(b"GET /next HTTP/1.1\r\nHost: a\r\n\r\n");
@@ -431,7 +446,11 @@ fn test_wipe_covers_stale_copies_left_by_compaction() {
                 match conn.poll().unwrap() {
                     ServerEvent::RequestEnd => {
                         out.clear();
-                        conn.respond(&Response::new(204), &mut out).unwrap();
+                        conn.respond(
+                            &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
+                            &mut out,
+                        )
+                        .unwrap();
                     }
                     ServerEvent::NeedInput => break,
                     _ => {}
@@ -853,7 +872,7 @@ fn rejected_pipeline_candidates_leave_the_wire_and_queue_untouched() {
     conn.send_request(&get("/"), &mut out).unwrap();
     let first = out.clone();
     for request in [
-        Request::new("CONNECT", "a:443").header("host", "a:443"),
+        Request::new(straumr_http_core::Method::CONNECT, "a:443").header("host", "a:443"),
         get("/").upgrade("foo/1"),
         get("/").expect_continue(),
         get("/").content_length(0),

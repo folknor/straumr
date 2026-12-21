@@ -13,7 +13,6 @@ use crate::{
     BodyFraming, HeaderValues, ListElements, Method, RequestHead, UsageError,
     fields::{check_request_field, check_upgrade_protocol},
     forward::ForwardPolicy,
-    grammar::is_token,
     headers::FieldBlock,
     parse::interpret::check_target,
     redact::Target,
@@ -39,8 +38,7 @@ use crate::{
 /// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct Request {
-    method: Cow<'static, str>,
-    pub(crate) method_kind: Method,
+    method: Method,
     target: String,
     fields: FieldBlock,
     pub(crate) body: OutBody,
@@ -60,24 +58,16 @@ impl Request {
     /// # Examples
     ///
     /// ```
-    /// let r = straumr_http_core::Request::new("PURGE", "/cache/a");
+    /// let r = straumr_http_core::Request::new("PURGE".parse().unwrap(), "/cache/a");
     /// assert_eq!(r.method(), "PURGE");
     /// ```
     #[must_use]
-    pub fn new(method: &str, target: &str) -> Self {
-        let method_kind = Method::from_bytes(method.as_bytes());
-        let mut error = None;
-        if !is_token(method.as_bytes()) {
-            error = Some(UsageError::InvalidMethod);
-        } else if check_target(method_kind, target.as_bytes()).is_err() {
-            error = Some(UsageError::InvalidTarget);
-        }
+    pub fn new(method: Method, target: &str) -> Self {
+        let error = check_target(crate::method::Kind::from(&method), target.as_bytes())
+            .err()
+            .map(|_| UsageError::InvalidTarget);
         Self {
-            method: match method_kind.as_str() {
-                Some(s) => Cow::Borrowed(s),
-                None => Cow::Owned(method.into()),
-            },
-            method_kind,
+            method,
             target: target.into(),
             fields: FieldBlock::default(),
             body: OutBody::Full(Cow::Borrowed(&[])),
@@ -89,6 +79,12 @@ impl Request {
         }
     }
 
+    /// A CONNECT request with matching authority-form target and Host.
+    /// A missing port fails the target check at send time.
+    pub fn connect(authority: crate::Authority<'_>) -> Self {
+        Self::new(Method::CONNECT, authority.as_str()).header("Host", authority.as_str())
+    }
+
     /// A `GET` request.
     ///
     /// # Examples
@@ -98,7 +94,7 @@ impl Request {
     /// ```
     #[must_use]
     pub fn get(target: &str) -> Self {
-        Self::new("GET", target)
+        Self::new(crate::Method::GET, target)
     }
 
     /// A `POST` request.
@@ -110,7 +106,7 @@ impl Request {
     /// ```
     #[must_use]
     pub fn post(target: &str) -> Self {
-        Self::new("POST", target)
+        Self::new(crate::Method::POST, target)
     }
 
     /// A `HEAD` request: its response carries headers and no body.
@@ -122,7 +118,7 @@ impl Request {
     /// ```
     #[must_use]
     pub fn head(target: &str) -> Self {
-        Self::new("HEAD", target)
+        Self::new(crate::Method::HEAD, target)
     }
 
     /// A `PUT` request.
@@ -134,7 +130,7 @@ impl Request {
     /// ```
     #[must_use]
     pub fn put(target: &str) -> Self {
-        Self::new("PUT", target)
+        Self::new(crate::Method::PUT, target)
     }
 
     /// A `DELETE` request.
@@ -146,7 +142,7 @@ impl Request {
     /// ```
     #[must_use]
     pub fn delete(target: &str) -> Self {
-        Self::new("DELETE", target)
+        Self::new(crate::Method::DELETE, target)
     }
 
     /// An `OPTIONS` request; `*` asks about the server as a whole.
@@ -158,7 +154,7 @@ impl Request {
     /// ```
     #[must_use]
     pub fn options(target: &str) -> Self {
-        Self::new("OPTIONS", target)
+        Self::new(crate::Method::OPTIONS, target)
     }
 
     /// A request for an upstream server built from a received head, for a
@@ -228,7 +224,7 @@ impl Request {
     /// ```
     #[must_use]
     pub fn forward_from(head: &RequestHead<'_>) -> Self {
-        let mut request = Self::new(head.method_str(), head.target());
+        let mut request = Self::new(head.method(), head.target());
         if head.is_upgrade() {
             if request.error.is_none() {
                 request.error = Some(UsageError::InvalidState(
@@ -253,8 +249,9 @@ impl Request {
         }
     }
 
-    /// Adds a header field, validated as for [`crate::Response::header`], except
-    /// that `te` is allowed on a request. A second `host`, or a `host` value
+    /// Adds a header field, validated as for [`crate::Response::header`].
+    /// TE requires a Connection option the serializer does not emit.
+    /// A second `host`, or a `host` value
     /// that is not `host[:port]`, is refused with [`UsageError::InvalidHost`].
     ///
     /// # Examples
@@ -415,10 +412,10 @@ impl Request {
     /// # Examples
     ///
     /// ```
-    /// assert_eq!(straumr_http_core::Request::new("OPTIONS", "*").method(), "OPTIONS");
+    /// assert_eq!(straumr_http_core::Request::new(straumr_http_core::Method::OPTIONS, "*").method(), "OPTIONS");
     /// ```
     #[must_use]
-    pub fn method(&self) -> &str {
+    pub fn method(&self) -> &Method {
         &self.method
     }
 
@@ -504,10 +501,7 @@ mod tests {
 
     #[test]
     fn test_request_validates_method_target_and_host() {
-        assert_eq!(
-            Request::new("G T", "/").error(),
-            Some(UsageError::InvalidMethod)
-        );
+        assert!(Method::from_bytes(b"G T").is_err());
         assert_eq!(
             Request::get("no-slash").error(),
             Some(UsageError::InvalidTarget)
@@ -542,7 +536,7 @@ mod tests {
             assert_eq!(r.error(), None);
         }
         assert_eq!(Request::put("*").error(), Some(UsageError::InvalidTarget));
-        assert_eq!(Request::head("/").method_kind, Method::Head);
+        assert_eq!(Request::head("/").method(), &Method::HEAD);
     }
 
     #[test]

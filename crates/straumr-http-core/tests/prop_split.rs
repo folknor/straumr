@@ -103,7 +103,7 @@ fn drive_lenient_client(pieces: &[&[u8]], limits: Limits, head: bool) -> Vec<Ev>
     for _ in 0..1_000_000 {
         match conn.poll() {
             Ok(ClientEvent::Response(r)) => events.push(Ev::Status {
-                status: r.status(),
+                status: r.status().as_u16(),
                 headers: r
                     .headers()
                     .map(|(n, v)| (n.to_string(), v.to_vec()))
@@ -111,7 +111,7 @@ fn drive_lenient_client(pieces: &[&[u8]], limits: Limits, head: bool) -> Vec<Ev>
                 framing: r.framing(),
             }),
             Ok(ClientEvent::Informational(r)) => events.push(Ev::Informational {
-                status: r.status(),
+                status: r.status().as_u16(),
                 headers: r
                     .headers()
                     .map(|(n, v)| (n.to_string(), v.to_vec()))
@@ -315,7 +315,7 @@ fn drive_pipelined(pieces: &[&[u8]], heads: &[bool]) -> Vec<Ev> {
     for _ in 0..1_000_000 {
         match conn.poll() {
             Ok(ClientEvent::Response(r)) => events.push(Ev::Status {
-                status: r.status(),
+                status: r.status().as_u16(),
                 headers: vec![],
                 framing: r.framing(),
             }),

@@ -38,14 +38,14 @@ impl LoginPolicy {
     }
     pub fn allows(&self, proxy: &Proxy) -> bool {
         let host = proxy.host();
-        let host = host.trim_end_matches('.');
+        let host = host.as_str();
         // A wildcard grants access to subdomains only. List the apex separately.
         let listed = self.hosts.iter().any(|pattern| pattern.matches(host));
         listed
             && (self.plain
                 || proxy.scheme == crate::Scheme::Https
                 // Password disclosure requires a literal loopback address.
-                || matches!(loopback(&proxy.host), Some(Loopback::Literal)))
+                || matches!(loopback(&proxy.host), Some(Loopback::Literal(_))))
     }
 }
 

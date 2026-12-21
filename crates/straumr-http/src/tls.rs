@@ -120,9 +120,6 @@ impl TlsPolicy {
     ///
     /// [`connect`]: Self::connect
     pub async fn client(&self, name: &str, offer: &[&[u8]]) -> io::Result<Connection> {
-        // Only certificate matching strips the DNS root label. URL origins
-        // and explicit address pins keep their original host identities.
-        let name = name.strip_suffix('.').unwrap_or(name);
         let config = self.config(name, offer).await?;
         Connection::client(&config).map_err(invalid)
     }

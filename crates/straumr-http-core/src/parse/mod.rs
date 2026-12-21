@@ -7,7 +7,7 @@ pub(crate) mod request;
 pub(crate) mod response;
 pub(crate) mod scanner;
 
-use crate::{HandOff, Method};
+use crate::{HandOff, method::Kind};
 
 /// The HTTP version of a message.
 ///
@@ -100,11 +100,11 @@ pub enum TargetForm {
 
 impl TargetForm {
     /// Classifies a target that has already passed `check_target`.
-    pub(crate) fn validated(method: Method, target: &[u8]) -> Self {
+    pub(crate) fn validated(method: Kind, target: &[u8]) -> Self {
         match target.first() {
             Some(b'/') => Self::Origin,
             Some(b'*') => Self::Asterisk,
-            _ if method == Method::Connect => Self::Authority,
+            _ if method == Kind::Connect => Self::Authority,
             _ => Self::Absolute,
         }
     }

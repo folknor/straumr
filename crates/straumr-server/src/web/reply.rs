@@ -126,7 +126,7 @@ impl From<Response> for Reply {
 /// Logging layers find the cause in [`Reply::error`].
 impl From<io::Error> for Reply {
     fn from(error: io::Error) -> Self {
-        let mut reply = Self::from(Response::new(500));
+        let mut reply = Self::from(Response::new(crate::FinalStatus::INTERNAL_SERVER_ERROR));
         reply.error = Some(error);
         reply
     }
@@ -153,7 +153,7 @@ impl Reply {
     }
     fn handoff(response: Response, upgrade: Upgrade) -> Self {
         if !matches!(response.body_bytes(), Some([]))
-            || !matches!(response.status(), 101 | 200..=299)
+            || !matches!(response.status().as_u16(), 101 | 200..=299)
         {
             return Self::invalid("a handoff needs a bodyless 101 or CONNECT success");
         }
@@ -223,8 +223,8 @@ impl Reply {
     /// use straumr_server::{BodyLimit, Response, web::{App, Reply}};
     ///
     /// let mut app = App::default();
-    /// app.blocking_route("GET", "/numbers", BodyLimit(0), |_| {
-    ///     Reply::writer(Response::new(200), None, |out| {
+    /// app.blocking_route(straumr_server::Method::GET, "/numbers", BodyLimit(0), |_| {
+    ///     Reply::writer(Response::new(straumr_server::FinalStatus::OK), None, |out| {
     ///         (0..3).try_for_each(|n| writeln!(out, "{n}"))
     ///     })
     /// });
@@ -264,7 +264,7 @@ impl Reply {
     /// use straumr_ws::{AcceptPolicy, Endpoint, Transport, blocking::WebSocket};
     ///
     /// let mut app = App::default();
-    /// app.blocking_route("GET", "/ws", BodyLimit(0), |req| {
+    /// app.blocking_route(straumr_server::Method::GET, "/ws", BodyLimit(0), |req| {
     ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
     ///     let (head, connection) = match policy.upgrade(&req.head.view()) {
     ///         Ok(upgrade) => upgrade.into_parts(),
@@ -297,7 +297,7 @@ impl Reply {
     ///
     /// let mut app = App::default();
     /// let subscribers = Arc::new(Mutex::new(Vec::<Notify>::new()));
-    /// app.blocking_route("GET", "/ws", BodyLimit(0), move |req| {
+    /// app.blocking_route(straumr_server::Method::GET, "/ws", BodyLimit(0), move |req| {
     ///     let subscribers = subscribers.clone();
     ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
     ///     let (head, connection) = match policy.upgrade(&req.head.view()) {
@@ -349,7 +349,10 @@ impl Reply {
         }
     }
     #[cfg(feature = "json")]
-    pub fn json(status: u16, value: &impl serde::Serialize) -> serde_json::Result<Self> {
+    pub fn json(
+        status: crate::FinalStatus,
+        value: &impl serde::Serialize,
+    ) -> serde_json::Result<Self> {
         Ok(Response::new(status)
             .header("content-type", "application/json")
             .body(serde_json::to_vec(value)?)

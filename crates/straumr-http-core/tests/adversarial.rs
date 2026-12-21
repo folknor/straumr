@@ -44,9 +44,30 @@ fn test_absolute_form_authority_overrides_host() {
     };
     assert_eq!(req.target(), "http://example.com:8080/a/b?x=1");
     assert_eq!(req.host(), Some("example.com:8080"));
+    assert_eq!(req.authority().unwrap().endpoint().port, Some(8080));
     assert_eq!(req.header("host"), Some(&b"other.test"[..]));
     assert_eq!(req.path(), "/a/b");
     assert_eq!(req.query(), Some("x=1"));
+}
+
+#[test]
+fn connect_authority_never_falls_back_to_a_different_host() {
+    for target in ["[::1]:8443", "127.1:443", "0x7f.1:443"] {
+        let mut conn = ServerConn::new();
+        let wire = format!("CONNECT {target} HTTP/1.1\r\nHost: other.test:443\r\n\r\n");
+        assert_eq!(conn.feed(wire.as_bytes()), wire.len());
+        let ServerEvent::Request(req) = conn.poll().unwrap() else {
+            panic!("expected a request");
+        };
+        assert_eq!(req.host(), Some(target));
+        assert_eq!(req.header("host"), Some(&b"other.test:443"[..]));
+        if target.starts_with('[') {
+            assert_eq!(req.authority().unwrap().as_str(), target);
+            assert_eq!(req.authority().unwrap().endpoint().port, Some(8443));
+        } else {
+            assert!(req.authority().is_none());
+        }
+    }
 }
 
 #[test]
@@ -250,7 +271,11 @@ fn test_send_continue_then_body_then_final_response() {
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Body(b"abc")));
     assert!(matches!(conn.poll().unwrap(), ServerEvent::RequestEnd));
     out.clear();
-    conn.respond(&Response::new(204), &mut out).unwrap();
+    conn.respond(
+        &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
+        &mut out,
+    )
+    .unwrap();
     assert!(out.starts_with(b"HTTP/1.1 204 "));
     assert!(!out.windows(17).any(|w| w == b"connection: close"));
 }
@@ -275,7 +300,11 @@ fn test_send_continue_refused_out_of_place() {
     let mut conn = ServerConn::new();
     let _feed_result = conn.feed(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n");
     first_request(&mut conn).unwrap();
-    conn.respond(&Response::new(413), &mut out).unwrap();
+    conn.respond(
+        &Response::new(straumr_http_core::FinalStatus::CONTENT_TOO_LARGE),
+        &mut out,
+    )
+    .unwrap();
     out.clear();
     assert_eq!(
         conn.send_continue(&mut out),
@@ -293,7 +322,11 @@ fn test_final_response_instead_of_continue_closes() {
         .feed(b"POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 10\r\n\r\n");
     first_request(&mut conn).unwrap();
     let mut out = Vec::new();
-    conn.respond(&Response::new(417), &mut out).unwrap();
+    conn.respond(
+        &Response::new(straumr_http_core::FinalStatus::EXPECTATION_FAILED),
+        &mut out,
+    )
+    .unwrap();
     assert!(out.windows(17).any(|w| w == b"connection: close"));
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Closed));
 }
@@ -311,7 +344,11 @@ fn test_answer_at_request_event_keeps_bodiless_connection_alive() {
         conn.feed(b"GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n");
     first_request(&mut conn).unwrap();
     let mut out = Vec::new();
-    conn.respond(&Response::text(200, "a"), &mut out).unwrap();
+    conn.respond(
+        &Response::text(straumr_http_core::FinalStatus::OK, "a"),
+        &mut out,
+    )
+    .unwrap();
     assert!(
         !out.windows(17).any(|w| w == b"connection: close"),
         "{}",
@@ -330,7 +367,8 @@ fn test_answer_at_request_event_with_unread_body_still_closes() {
     let _feed_result = conn.feed(b"POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\n");
     first_request(&mut conn).unwrap();
     let mut out = Vec::new();
-    conn.respond(&Response::new(200), &mut out).unwrap();
+    conn.respond(&Response::new(straumr_http_core::FinalStatus::OK), &mut out)
+        .unwrap();
     assert!(out.windows(17).any(|w| w == b"connection: close"));
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Closed));
 }
@@ -640,7 +678,11 @@ fn test_early_answer_with_unread_body_closes_before_smuggled_request() {
     );
     assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
     let mut out = Vec::new();
-    conn.respond(&Response::new(401), &mut out).unwrap();
+    conn.respond(
+        &Response::new(straumr_http_core::FinalStatus::UNAUTHORIZED),
+        &mut out,
+    )
+    .unwrap();
     assert!(out.windows(17).any(|w| w == b"connection: close"));
     assert!(matches!(conn.poll(), Ok(ServerEvent::Closed)));
     assert!(matches!(conn.poll(), Ok(ServerEvent::Closed)));
@@ -776,7 +818,8 @@ fn test_h2c_upgrade_is_served_as_http11() {
         conn.respond(&Response::switching_protocols("h2c"), &mut out),
         Err(UsageError::UpgradeNotOffered)
     );
-    conn.respond(&Response::new(200), &mut out).unwrap();
+    conn.respond(&Response::new(straumr_http_core::FinalStatus::OK), &mut out)
+        .unwrap();
     assert!(out.starts_with(b"HTTP/1.1 200 OK\r\n"));
     assert!(!out.windows(17).any(|w| w == b"connection: close"));
     assert!(!out.windows(7).any(|w| w.eq_ignore_ascii_case(b"upgrade")));
@@ -845,7 +888,11 @@ fn test_switching_protocols_must_name_an_offered_protocol() {
     assert_eq!(result, Err(UsageError::UpgradeNotOffered));
     assert!(!conn.is_upgraded());
     let mut out = Vec::new();
-    conn.respond(&Response::new(426), &mut out).unwrap();
+    conn.respond(
+        &Response::new(straumr_http_core::FinalStatus::UPGRADE_REQUIRED),
+        &mut out,
+    )
+    .unwrap();
     assert!(out.starts_with(b"HTTP/1.1 426 Upgrade Required\r\n"));
     assert!(!conn.is_upgraded());
 
@@ -1089,7 +1136,11 @@ fn test_unanswered_pipelining_flood_stays_in_the_bounded_buffer() {
     );
     assert_eq!(conn.progress(), Progress::AwaitingResponse);
 
-    conn.respond(&Response::new(204), &mut Vec::new()).unwrap();
+    conn.respond(
+        &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
+        &mut Vec::new(),
+    )
+    .unwrap();
     assert!(matches!(conn.poll(), Ok(ServerEvent::Request(r)) if r.path() == "/"));
 }
 

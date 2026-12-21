@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use super::table::Table;
 use super::{HeaderField, huffman, int};
 
-use crate::fields::is_credential;
+use crate::fields::credential_bytes;
 
 /// Names whose values rarely repeat; indexing them only evicts entries that
 /// would have been reused.
@@ -120,7 +120,8 @@ impl Encoder {
     fn field(&mut self, field: HeaderField<'_>, out: &mut Vec<u8>) {
         // Credential heuristics apply to regular fields. In particular,
         // :authority is routing information and is eligible for indexing.
-        let never = field.sensitive || (!field.name.starts_with(b":") && is_credential(field.name));
+        let never =
+            field.sensitive || (!field.name.starts_with(b":") && credential_bytes(field.name));
         let found = self.table.find(field.name, field.value);
         if let Some((index, true)) = found
             && !never

@@ -41,7 +41,9 @@ fn scale_idle_blocking() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
-    app.blocking_route("GET", "/", BodyLimit(0), |_| Response::new(204));
+    app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), |_| {
+        Response::new(straumr_server::FinalStatus::NO_CONTENT)
+    });
     let mut server = Server::new(app).tcp(listener);
     server.admission.max_connections = N + 1;
     server.config.exchange.head_timeouts.idle = Some(Duration::from_secs(180));

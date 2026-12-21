@@ -484,11 +484,11 @@ fn test_deadline_while_connecting() {
 
 /// Keeps what it was asked for and hands out an HTTP/2 stream.
 #[derive(Default)]
-struct Wrong(Arc<Mutex<HashMap<String, bool>>>);
+struct Wrong(Arc<Mutex<HashMap<String, straumr_http::RouteRequirement>>>);
 impl Connector for Wrong {
     fn connect(&self, target: Target) -> Connect {
-        let asked = target.url.to_string();
-        self.0.lock().unwrap().insert(asked, target.tunnel);
+        let asked = target.origin.url().to_string();
+        self.0.lock().unwrap().insert(asked, target.requirement);
         Box::pin(async move {
             let mut transport = straumr_http::Tcp.connect(target).await?;
             transport.protocol = Protocol::Http2;
@@ -511,7 +511,10 @@ fn test_connector_contract() {
         );
     });
     let asked = asked.lock().unwrap();
-    assert_eq!(asked.get(&format!("http://{addr}/a?b")), Some(&true));
+    assert_eq!(
+        asked.get(&format!("http://{addr}/a?b")),
+        Some(&straumr_http::RouteRequirement::Tunnel)
+    );
 }
 
 #[test]
@@ -519,8 +522,18 @@ fn test_invalid_requests_dial_nothing() {
     let wrong = Wrong::default();
     let asked = std::sync::Arc::<_>::clone(&wrong.0);
     let dialer = Dialer::new().with_connector(Arc::new(wrong));
-    let good = "ws://a.example/";
+
     let plain = ClientHandshake::new();
+    for name in [
+        "Proxy-Authorization",
+        "Keep-Alive",
+        "TE",
+        "Trailer",
+        "Proxy-Connection",
+        "Expect",
+    ] {
+        assert!(plain.clone().with_header(name, b"x").is_err(), "{name}");
+    }
     assert!(plain.clone().with_header("host", b"b.example").is_err());
     assert!(plain.clone().with_header("x", b"a\r\nb: c").is_err());
     assert!(plain.clone().with_protocols(&["a b"]).is_err());
@@ -532,20 +545,9 @@ fn test_invalid_requests_dial_nothing() {
         ("ws://0x7f.1/", plain.clone()),
         ("ws://127.0.0.1./", plain.clone()),
         ("ws://a.example\\@b.example/", plain.clone()),
-        (
-            good,
-            plain
-                .clone()
-                .with_header("Proxy-Authorization", b"x")
-                .unwrap(),
-        ),
     ] {
         fails(url, &request, &dialer, |e| {
-            if url == good {
-                assert!(matches!(e, DialError::Config(_)), "{url} {e:?}");
-            } else {
-                assert!(matches!(e, DialError::Url(_)), "{url} {e:?}");
-            }
+            assert!(matches!(e, DialError::Url(_)), "{url} {e:?}");
         });
     }
     assert!(asked.lock().unwrap().is_empty());

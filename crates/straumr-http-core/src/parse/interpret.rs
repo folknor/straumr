@@ -2,12 +2,13 @@
 
 use super::scanner::Field;
 use crate::{
-    BodyFraming, CloseReason, Limits, Method, PeerError, Persistence, Span, TargetForm, Version,
+    BodyFraming, CloseReason, Limits, PeerError, Persistence, Span, TargetForm, Version,
     grammar::{
         is_h2c, is_host_value, is_target_chars, is_token, list_elements, parse_decimal,
         transfer_codings,
     },
     memchr::find_byte,
+    method::Kind,
     status::ResponseKind,
 };
 #[cfg(feature = "client")]
@@ -191,7 +192,7 @@ fn body_framing(
 /// bytes, so the facts stay valid when the bytes are copied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RequestInfo {
-    pub(crate) method: Method,
+    pub(crate) method: Kind,
     pub(crate) start_line: Span,
     pub(crate) method_span: Span,
     pub(crate) target: Span,
@@ -204,7 +205,7 @@ pub(crate) struct RequestInfo {
     pub(crate) expect_continue: bool,
     pub(super) unknown_expectation: bool,
     pub(crate) host: Option<Span>,
-    /// The authority of an absolute-form target, which replaces `Host`.
+    /// The authority from an absolute-form or CONNECT target, when present.
     pub(crate) authority: Option<Span>,
     /// The path-and-query part of the target: the whole target except for
     /// the absolute form, where it is what follows the authority.
@@ -212,12 +213,12 @@ pub(crate) struct RequestInfo {
 }
 
 /// Validates a request target against the forms its method allows.
-pub(crate) fn check_target(method: Method, target: &[u8]) -> Result<(), PeerError> {
+pub(crate) fn check_target(method: Kind, target: &[u8]) -> Result<(), PeerError> {
     let ok = match target.first() {
         None => false,
-        Some(b'/') => method != Method::Connect && is_target_chars(target),
-        Some(b'*') if target.len() == 1 => method == Method::Options,
-        Some(_) if method == Method::Connect => {
+        Some(b'/') => method != Kind::Connect && is_target_chars(target),
+        Some(b'*') if target.len() == 1 => method == Kind::Options,
+        Some(_) if method == Kind::Connect => {
             // authority-form: host ":" port, with a non-empty host and port.
             is_authority(target)
                 && target
@@ -287,7 +288,7 @@ pub(crate) fn interpret_request(
         return Err(PeerError::InvalidMethod);
     }
     let version = parse_version(&line[sp2 + 1..])?;
-    let method = Method::from_bytes(method_bytes);
+    let method = Kind::from_bytes(method_bytes);
     let target = &line[sp1 + 1..sp2];
     check_target(method, target)?;
     let target_start = base + sp1 + 1;
@@ -299,6 +300,8 @@ pub(crate) fn interpret_request(
             Some(Span::new(target_start + a, target_start + b)),
             Span::new(target_start + b, base + sp2),
         )
+    } else if target_form == TargetForm::Authority {
+        (Some(target_span), target_span)
     } else {
         (None, target_span)
     };
@@ -355,7 +358,7 @@ pub(crate) fn interpret_request(
 /// Everything learned from a response head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ResponseInfo {
-    pub(crate) status: u16,
+    pub(crate) status: crate::Status,
     pub(crate) start_line: Span,
     pub(super) reason: Span,
     pub(crate) version: Version,
@@ -370,7 +373,7 @@ pub(crate) fn interpret_response(
     start: Span,
     fields: &[Field],
     limits: &Limits,
-    method: Method,
+    method: Kind,
     proxy_connection: bool,
 ) -> Result<ResponseInfo, PeerError> {
     let line = start.get(head);
@@ -390,9 +393,7 @@ pub(crate) fn interpret_response(
     let status = code
         .iter()
         .fold(0u16, |acc, &d| acc * 10 + u16::from(d - b'0'));
-    if !(100..=599).contains(&status) {
-        return Err(PeerError::InvalidStatus);
-    }
+    let status = crate::Status::new(status).ok_or(PeerError::InvalidStatus)?;
     let reason_start = line.len().min(13);
     let reason = &line[reason_start..];
     if !is_reason(reason) {
@@ -447,11 +448,11 @@ mod tests {
 
     #[test]
     fn test_authority_targets_refuse_empty_host_and_bad_escapes() {
-        assert!(check_target(Method::Connect, b"a%41:443").is_ok());
-        assert!(check_target(Method::Connect, b"a%4:443").is_err());
-        assert!(check_target(Method::Get, b"http://a%zz/").is_err());
-        assert!(check_target(Method::Get, b"http://a%41b/").is_ok());
-        assert!(check_target(Method::Get, b"ftp://h/").is_ok());
+        assert!(check_target(Kind::Connect, b"a%41:443").is_ok());
+        assert!(check_target(Kind::Connect, b"a%4:443").is_err());
+        assert!(check_target(Kind::Get, b"http://a%zz/").is_err());
+        assert!(check_target(Kind::Get, b"http://a%41b/").is_ok());
+        assert!(check_target(Kind::Get, b"ftp://h/").is_ok());
     }
 
     #[test]
@@ -474,24 +475,24 @@ mod tests {
 
     #[test]
     fn test_target_forms_follow_method() {
-        assert!(check_target(Method::Get, b"/").is_ok());
-        assert!(check_target(Method::Options, b"*").is_ok());
-        assert!(check_target(Method::Get, b"*").is_err());
-        assert!(check_target(Method::Connect, b"example.com:443").is_ok());
-        assert!(check_target(Method::Connect, b"[::1]:443").is_ok());
-        assert!(check_target(Method::Connect, b"example.com").is_err());
-        assert!(check_target(Method::Connect, b"/").is_err());
-        assert!(check_target(Method::Get, b"http://example.com/a?b").is_ok());
-        assert!(check_target(Method::Get, b"http://[::1]:80/").is_ok());
-        assert!(check_target(Method::Get, b"http://x").is_ok());
-        assert!(check_target(Method::Get, b"http://x?q").is_ok());
-        assert!(check_target(Method::Get, b"http://u@x/").is_err());
-        assert!(check_target(Method::Get, b"http:x").is_err());
-        assert!(check_target(Method::Get, b"http://:80/").is_err());
-        assert!(check_target(Method::Get, b"http://x/[a]").is_err());
-        assert!(check_target(Method::Connect, b":443").is_err());
-        assert!(check_target(Method::Get, b"1http://x").is_err());
-        assert!(check_target(Method::Get, b"example.com").is_err());
-        assert!(check_target(Method::Get, b"").is_err());
+        assert!(check_target(Kind::Get, b"/").is_ok());
+        assert!(check_target(Kind::Options, b"*").is_ok());
+        assert!(check_target(Kind::Get, b"*").is_err());
+        assert!(check_target(Kind::Connect, b"example.com:443").is_ok());
+        assert!(check_target(Kind::Connect, b"[::1]:443").is_ok());
+        assert!(check_target(Kind::Connect, b"example.com").is_err());
+        assert!(check_target(Kind::Connect, b"/").is_err());
+        assert!(check_target(Kind::Get, b"http://example.com/a?b").is_ok());
+        assert!(check_target(Kind::Get, b"http://[::1]:80/").is_ok());
+        assert!(check_target(Kind::Get, b"http://x").is_ok());
+        assert!(check_target(Kind::Get, b"http://x?q").is_ok());
+        assert!(check_target(Kind::Get, b"http://u@x/").is_err());
+        assert!(check_target(Kind::Get, b"http:x").is_err());
+        assert!(check_target(Kind::Get, b"http://:80/").is_err());
+        assert!(check_target(Kind::Get, b"http://x/[a]").is_err());
+        assert!(check_target(Kind::Connect, b":443").is_err());
+        assert!(check_target(Kind::Get, b"1http://x").is_err());
+        assert!(check_target(Kind::Get, b"example.com").is_err());
+        assert!(check_target(Kind::Get, b"").is_err());
     }
 }

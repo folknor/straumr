@@ -651,7 +651,9 @@ fn direct_tls_and_tunnel_refusals_keep_their_meaning() {
     );
     assert!(matches!(
         std::error::Error::source(&error).and_then(|e| e.downcast_ref::<straumr_proxy::Error>()),
-        Some(straumr_proxy::Error::Refused { status: 403 })
+        Some(straumr_proxy::Error::Refused {
+            status: straumr_http_core::status::FORBIDDEN
+        })
     ));
 }
 

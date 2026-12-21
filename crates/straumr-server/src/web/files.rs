@@ -36,31 +36,37 @@ impl Meta<'_> {
             }
             r
         };
-        const METHODS: MethodSet = MethodSet::of(&[Method::Get]);
-        if !METHODS.allows(h.method()) {
+        let methods: MethodSet = MethodSet::of(&[Method::GET]);
+        if !methods.allows(&h.method()) {
             let mut allow = Vec::new();
-            METHODS.write_allow(&mut allow);
-            return (Response::new(405).header("allow", allow), None);
+            methods.write_allow(&mut allow);
+            return (
+                Response::new(crate::FinalStatus::METHOD_NOT_ALLOWED).header("allow", allow),
+                None,
+            );
         }
         let tag = EntityTag::parse(self.tag.as_bytes());
         let (mut r, span) = match conditional::plan(h, tag, m, Some(self.len)) {
-            Plan::NotModified => return (response(304), None),
-            Plan::PreconditionFailed => return (response(412), None),
+            Plan::NotModified => return (response(crate::FinalStatus::NOT_MODIFIED), None),
+            Plan::PreconditionFailed => {
+                return (response(crate::FinalStatus::PRECONDITION_FAILED), None);
+            }
             Plan::Unsatisfiable => {
                 return (
-                    response(416).header("content-range", format!("bytes */{}", self.len)),
+                    response(crate::FinalStatus::RANGE_NOT_SATISFIABLE)
+                        .header("content-range", format!("bytes */{}", self.len)),
                     None,
                 );
             }
             Plan::Full => (
-                response(200),
+                response(crate::FinalStatus::OK),
                 ByteRange {
                     start: 0,
                     count: self.len,
                 },
             ),
             Plan::Partial(span) => (
-                response(206).header(
+                response(crate::FinalStatus::PARTIAL_CONTENT).header(
                     "content-range",
                     format!(
                         "bytes {}-{}/{}",
@@ -254,7 +260,9 @@ mod disk {
         ) -> Reply {
             match self.find(h, raw, mime) {
                 Ok(reply) => reply,
-                Err(error) if missing(&error) => Response::new(404).into(),
+                Err(error) if missing(&error) => {
+                    Response::new(crate::FinalStatus::NOT_FOUND).into()
+                }
                 Err(error) => error.into(),
             }
         }

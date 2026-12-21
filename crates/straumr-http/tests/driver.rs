@@ -824,7 +824,7 @@ fn driver_redirect_proxy_setup_failure_reports_prior_dispatch() {
         fn connect(&self, target: Target) -> Connect {
             let error = self.0.clone();
             Box::pin(async move {
-                if target.url.host_str() == Some("other.invalid") {
+                if target.origin.url().host_str() == Some("other.invalid") {
                     return Err(error);
                 }
                 Tcp.connect(target).await
@@ -904,10 +904,14 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
         DuringWrite,
     }
     impl ForwardProxy for Fail {
-        fn authorization(&self, _: &str, _: &str) -> Option<http::HeaderValue> {
+        fn authorization(&self, _: &http::Method, _: &str) -> Option<http::HeaderValue> {
             None
         }
-        fn try_authorization(&self, _: &str, _: &str) -> Result<Option<http::HeaderValue>> {
+        fn try_authorization(
+            &self,
+            _: &http::Method,
+            _: &str,
+        ) -> Result<Option<http::HeaderValue>> {
             if matches!(self, Self::Authorization) {
                 return Err(Error::new(ErrorKind::RandomUnavailable));
             }
@@ -923,7 +927,7 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
             }
             Err(Error::new(ErrorKind::ProxyAuthenticationRejected))
         }
-        fn response(&mut self, _: StatusCode, _: &[&[u8]]) -> Result<()> {
+        fn response(&mut self, _: straumr_http_core::Status, _: &[&[u8]]) -> Result<()> {
             unreachable!()
         }
     }
@@ -957,7 +961,7 @@ fn driver_redirect_forward_failure_depends_on_bytes_written() {
     }
     impl Connector for Fail {
         fn connect(&self, target: Target) -> Connect {
-            if target.url.host_str() != Some("other.invalid") {
+            if target.origin.url().host_str() != Some("other.invalid") {
                 return Tcp.connect(target);
             }
             let mut transport = Transport::origin(OneByte(*self), Protocol::Http1);
@@ -1299,7 +1303,7 @@ fn zero_length_and_mutated_resume_are_checked_before_dial() {
 fn forwarding_checks_credentials_only_while_writing_the_head() {
     struct Route(Arc<std::sync::atomic::AtomicBool>);
     impl ForwardProxy for Route {
-        fn authorization(&self, _: &str, _: &str) -> Option<http::HeaderValue> {
+        fn authorization(&self, _: &http::Method, _: &str) -> Option<http::HeaderValue> {
             None
         }
         fn before_write(&mut self) -> Result<()> {
@@ -1309,7 +1313,7 @@ fn forwarding_checks_credentials_only_while_writing_the_head() {
                 Ok(())
             }
         }
-        fn response(&mut self, _: StatusCode, _: &[&[u8]]) -> Result<()> {
+        fn response(&mut self, _: straumr_http_core::Status, _: &[&[u8]]) -> Result<()> {
             Ok(())
         }
     }

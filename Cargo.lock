@@ -1529,6 +1529,7 @@ dependencies = [
 name = "straumr-http-core"
 version = "0.1.0"
 dependencies = [
+ "http",
  "httparse",
  "proptest",
  "straumr-diagnostics",

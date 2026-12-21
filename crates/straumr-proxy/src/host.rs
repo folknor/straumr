@@ -2,21 +2,15 @@
 use std::net::IpAddr;
 use url::Host;
 
-pub(crate) enum Loopback {
-    Literal,
-    Localhost,
-}
-
+pub(crate) use straumr_http_core::grammar::Loopback;
 pub(crate) fn loopback(host: &Host<String>) -> Option<Loopback> {
+    use straumr_http_core::grammar::Host as Endpoint;
     match host {
-        Host::Domain(name) => {
-            let name = name.strip_suffix('.').unwrap_or(name);
-            (name == "localhost" || name.ends_with(".localhost")).then_some(Loopback::Localhost)
-        }
-        _ => ip(host)
-            .filter(IpAddr::is_loopback)
-            .map(|_| Loopback::Literal),
+        Host::Domain(name) => Endpoint::Name(name.as_str()),
+        Host::Ipv4(ip) => Endpoint::V4(*ip),
+        Host::Ipv6(ip) => Endpoint::V6(*ip),
     }
+    .loopback()
 }
 
 pub(crate) fn ip(host: &Host<String>) -> Option<IpAddr> {
@@ -41,7 +35,15 @@ pub(crate) fn parse_host(text: &str) -> Option<Host<String>> {
         return Some(Host::Ipv6(v6));
     }
     match Host::parse(text).ok()? {
-        Host::Domain(d) if d.trim_end_matches('.').is_empty() || d.len() > 255 => None,
+        Host::Domain(mut d) => {
+            if d.ends_with('.') {
+                d.pop();
+            }
+            if d.is_empty() || d.ends_with('.') || d.len() > 255 {
+                return None;
+            }
+            Some(Host::Domain(d))
+        }
         host => Some(host),
     }
 }
@@ -100,7 +102,7 @@ mod tests {
         for address in ["127.1", "[::1]", "::ffff:127.0.0.1"] {
             assert!(matches!(
                 loopback(&parse_host(address).unwrap()),
-                Some(Loopback::Literal)
+                Some(Loopback::Literal(_))
             ));
         }
         for remote in ["notlocalhost", "localhost.test", "192.0.2.1"] {

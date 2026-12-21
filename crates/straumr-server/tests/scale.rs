@@ -36,8 +36,8 @@ async fn scale_idle() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
-    app.route("GET", "/", BodyLimit(0), |_| async {
-        Response::new(204).into()
+    app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
+        Response::new(straumr_server::FinalStatus::NO_CONTENT).into()
     });
     let mut server = Server::new(app);
     server.admission.max_connections = 10000;
@@ -86,25 +86,30 @@ async fn scale_stream() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
-    app.route("POST", "/", BodyLimit(N), |mut req| async move {
-        use futures_lite::AsyncReadExt;
-        let mut buf = vec![0; 32768];
-        let mut total = 0;
-        loop {
-            let n = req.body.read(&mut buf).await.unwrap();
-            if n == 0 {
-                break;
+    app.route(
+        straumr_server::Method::POST,
+        "/",
+        BodyLimit(N),
+        |mut req| async move {
+            use futures_lite::AsyncReadExt;
+            let mut buf = vec![0; 32768];
+            let mut total = 0;
+            loop {
+                let n = req.body.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                assert!(buf[..n].iter().all(|b| *b == 42));
+                total += n as u64;
             }
-            assert!(buf[..n].iter().all(|b| *b == 42));
-            total += n as u64;
-        }
-        assert_eq!(total, N);
-        Reply::reader(
-            Response::new(200),
-            Some(N),
-            std::io::Read::take(std::io::repeat(17), N),
-        )
-    });
+            assert_eq!(total, N);
+            Reply::reader(
+                Response::new(straumr_server::FinalStatus::OK),
+                Some(N),
+                std::io::Read::take(std::io::repeat(17), N),
+            )
+        },
+    );
     let (tx, rx) = oneshot::channel();
     let running = tokio::spawn(Server::new(app).tcp(listener, async { rx.await.unwrap() }));
     let mut s = TcpStream::connect(addr).await.unwrap();

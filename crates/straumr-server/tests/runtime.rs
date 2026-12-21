@@ -21,21 +21,38 @@ async fn slow_reader_silence_and_truncation() {
     for kind in 0..4 {
         let (s, mut peer) = tokio::io::duplex(512);
         let mut app = App::default();
-        app.route("GET", "/", BodyLimit(0), move |_| async move {
-            match kind {
-                0 => Reply::tokio(Response::new(200), None, tokio::io::repeat(7)),
-                1 => {
-                    let (tx, reply) = runtime::sse();
-                    tokio::spawn(async move {
-                        sleep(Duration::from_secs(1)).await;
-                        drop(tx);
-                    });
-                    reply
+        app.route(
+            straumr_server::Method::GET,
+            "/",
+            BodyLimit(0),
+            move |_| async move {
+                match kind {
+                    0 => Reply::tokio(
+                        Response::new(straumr_server::FinalStatus::OK),
+                        None,
+                        tokio::io::repeat(7),
+                    ),
+                    1 => {
+                        let (tx, reply) = runtime::sse();
+                        tokio::spawn(async move {
+                            sleep(Duration::from_secs(1)).await;
+                            drop(tx);
+                        });
+                        reply
+                    }
+                    2 => Reply::tokio(
+                        Response::new(straumr_server::FinalStatus::OK),
+                        Some(100),
+                        &b"short"[..],
+                    ),
+                    _ => Reply::tokio(
+                        Response::new(straumr_server::FinalStatus::OK),
+                        Some(2),
+                        &b"excess"[..],
+                    ),
                 }
-                2 => Reply::tokio(Response::new(200), Some(100), &b"short"[..]),
-                _ => Reply::tokio(Response::new(200), Some(2), &b"excess"[..]),
-            }
-        });
+            },
+        );
         peer.write_all(GET).await.unwrap();
         let cfg = Config {
             transport: straumr_server::TransportConfig {
@@ -68,7 +85,7 @@ async fn rejects_undeliverable_handoffs_before_switching() {
     const SWITCH: &[u8] =
         b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n";
     let mut app = App::default();
-    app.route("GET", "/", BodyLimit(0), |_| async {
+    app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
         Reply::upgrade(Response::switching_protocols("websocket"), ())
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -88,7 +105,7 @@ async fn rejects_undeliverable_handoffs_before_switching() {
 
     // Direct callers can take state, but cannot run a blocking takeover.
     let mut app = App::default();
-    app.route("GET", "/", BodyLimit(0), |_| async {
+    app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
         Reply::takeover(Response::switching_protocols("websocket"), |_| {
             panic!("wrong driver")
         })
@@ -108,13 +125,18 @@ async fn rejects_undeliverable_handoffs_before_switching() {
 async fn shutdown_during_upload_and_upgrade() {
     for ws in [false, true] {
         let mut app = App::default();
-        app.route("GET", "/", BodyLimit(0), |_| async {
+        app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
             Reply::upgrade(Response::switching_protocols("websocket"), 17usize)
         });
-        app.route("POST", "/", BodyLimit(10), |r| async move {
-            drop(r.body.collect(BodyLimit(10)).await);
-            Response::new(200).into()
-        });
+        app.route(
+            straumr_server::Method::POST,
+            "/",
+            BodyLimit(10),
+            |r| async move {
+                drop(r.body.collect(BodyLimit(10)).await);
+                Response::new(straumr_server::FinalStatus::OK).into()
+            },
+        );
         let mut server = Server::new(app);
         server.admission.drain_timeout = SHORT;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -158,17 +180,22 @@ async fn shutdown_during_upload_and_upgrade() {
 #[tokio::test(flavor = "current_thread")]
 async fn idle_and_handshake_do_not_block_drain() {
     let mut app = App::default();
-    app.route("GET", "/", BodyLimit(0), |r| async move {
-        let mut rx = r.info.shutdown.unwrap();
-        let (mut tx, reply) = runtime::sse();
-        tokio::spawn(async move {
-            rx.wait_for(|v| *v).await.unwrap();
-            tx.write_all(sse::event(None, None, "bye").unwrap().as_bytes())
-                .await
-                .unwrap();
-        });
-        reply
-    });
+    app.route(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        |r| async move {
+            let mut rx = r.info.shutdown.unwrap();
+            let (mut tx, reply) = runtime::sse();
+            tokio::spawn(async move {
+                rx.wait_for(|v| *v).await.unwrap();
+                tx.write_all(sse::event(None, None, "bye").unwrap().as_bytes())
+                    .await
+                    .unwrap();
+            });
+            reply
+        },
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = oneshot::channel();
@@ -215,11 +242,18 @@ async fn unix_listener() {
         std::io::ErrorKind::AddrInUse
     );
     let mut app = App::default();
-    app.route("GET", "/", BodyLimit(0), |r| async move {
-        assert!(matches!(r.info.peer, Peer::Unix));
-        assert_eq!(r.info.listener, 7);
-        Response::new(204).close().into()
-    });
+    app.route(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        |r| async move {
+            assert!(matches!(r.info.peer, Peer::Unix));
+            assert_eq!(r.info.listener, 7);
+            Response::new(straumr_server::FinalStatus::NO_CONTENT)
+                .close()
+                .into()
+        },
+    );
     let (tx, rx) = oneshot::channel();
     let mut server = Server::new(app);
     server.listener = 7;
@@ -256,25 +290,34 @@ async fn cancelled_demand_and_error_latch() {
             }
             reply
         });
-        app.route("POST", "/", BodyLimit(4096), move |mut r| async move {
-            use futures_lite::AsyncReadExt;
-            if test == 0 {
-                assert!(
-                    timeout(Duration::from_millis(5), r.body.read(&mut [0; 1]))
-                        .await
-                        .is_err()
-                );
-                drop(r.body);
-                sleep(Duration::from_millis(100)).await;
-                return Response::new(403).into();
-            }
-            assert!(r.body.read(&mut [0; 1]).await.is_err());
-            assert!(r.body.read(&mut [0; 1]).await.is_err());
-            if test == 1 {
-                return Response::new(200).into();
-            }
-            Response::text(400, "application rejected framing").into()
-        });
+        app.route(
+            straumr_server::Method::POST,
+            "/",
+            BodyLimit(4096),
+            move |mut r| async move {
+                use futures_lite::AsyncReadExt;
+                if test == 0 {
+                    assert!(
+                        timeout(Duration::from_millis(5), r.body.read(&mut [0; 1]))
+                            .await
+                            .is_err()
+                    );
+                    drop(r.body);
+                    sleep(Duration::from_millis(100)).await;
+                    return Response::new(straumr_server::FinalStatus::FORBIDDEN).into();
+                }
+                assert!(r.body.read(&mut [0; 1]).await.is_err());
+                assert!(r.body.read(&mut [0; 1]).await.is_err());
+                if test == 1 {
+                    return Response::new(straumr_server::FinalStatus::OK).into();
+                }
+                Response::text(
+                    straumr_server::FinalStatus::BAD_REQUEST,
+                    "application rejected framing",
+                )
+                .into()
+            },
+        );
         peer.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n")
             .await
             .unwrap();
@@ -312,8 +355,8 @@ async fn cancelled_demand_and_error_latch() {
 async fn separate_idle_timer() {
     let (mut peer, s) = tokio::io::duplex(512);
     let mut app = App::default();
-    app.route("GET", "/", BodyLimit(0), |_| async {
-        Response::new(204).into()
+    app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
+        Response::new(straumr_server::FinalStatus::NO_CONTENT).into()
     });
     let cfg = Config {
         exchange: straumr_server::ExchangeConfig {
@@ -346,17 +389,22 @@ async fn separate_idle_timer() {
 async fn early_websocket_frame() {
     let (mut peer, s) = tokio::io::duplex(1024);
     let mut app = App::default();
-    app.route("GET", "/", BodyLimit(0), |r| async move {
-        let h = r.head.view();
-        let req =
-            straumr_ws::ServerHandshake::from_request(h.method_str(), h.target(), h.headers())
-                .unwrap();
-        Reply::upgrade(
-            Response::switching_protocols("websocket")
-                .header("sec-websocket-accept", req.accept_key().as_bytes()),
-            (),
-        )
-    });
+    app.route(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        |r| async move {
+            let h = r.head.view();
+            let req =
+                straumr_ws::ServerHandshake::from_request(&h.method(), h.target(), h.headers())
+                    .unwrap();
+            Reply::upgrade(
+                Response::switching_protocols("websocket")
+                    .header("sec-websocket-accept", req.accept_key().as_bytes()),
+                (),
+            )
+        },
+    );
     peer.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n\x81\x81\x01\x02\x03\x04Y").await.unwrap();
     let up = runtime::serve_connection(s, &app, Config::default(), ContextInfo::default())
         .await
@@ -375,15 +423,20 @@ async fn early_websocket_frame() {
 async fn stalled_upload_never_fakes_eof() {
     let mut app = App::default();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    app.route("POST", "/", BodyLimit(100), move |r| {
-        let tx = tx.clone();
-        async move {
-            tokio::spawn(
-                async move { tx.send(r.body.collect(BodyLimit(100)).await).await.unwrap() },
-            );
-            std::future::pending().await
-        }
-    });
+    app.route(
+        straumr_server::Method::POST,
+        "/",
+        BodyLimit(100),
+        move |r| {
+            let tx = tx.clone();
+            async move {
+                tokio::spawn(async move {
+                    tx.send(r.body.collect(BodyLimit(100)).await).await.unwrap();
+                });
+                std::future::pending().await
+            }
+        },
+    );
     let (mut peer, s) = tokio::io::duplex(1024);
     let task = tokio::spawn(async move {
         runtime::serve_connection(s, &app, Config::default(), ContextInfo::default()).await
@@ -415,19 +468,35 @@ async fn request_budget_covers_upload_and_handler_but_not_subscription() {
         reply.header("x-observed", "yes")
     });
     app.request_timeout(SHORT);
-    app.route("POST", "/", BodyLimit(1024), |r| async move {
-        r.body.collect(BodyLimit(1024)).await.unwrap();
-        Response::new(204).into()
+    app.route(
+        straumr_server::Method::POST,
+        "/",
+        BodyLimit(1024),
+        |r| async move {
+            r.body.collect(BodyLimit(1024)).await.unwrap();
+            Response::new(straumr_server::FinalStatus::NO_CONTENT).into()
+        },
+    );
+    app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| {
+        std::future::pending()
     });
-    app.route("GET", "/", BodyLimit(0), |_| std::future::pending());
-    app.route("GET", "/alerts/json", BodyLimit(0), |_| async {
-        let (mut tx, rx) = tokio::io::duplex(64);
-        tokio::spawn(async move {
-            sleep(SHORT * 2).await;
-            tx.write_all(b"{}\n").await.unwrap();
-        });
-        Reply::tokio(Response::new(200).close(), None, rx)
-    });
+    app.route(
+        straumr_server::Method::GET,
+        "/alerts/json",
+        BodyLimit(0),
+        |_| async {
+            let (mut tx, rx) = tokio::io::duplex(64);
+            tokio::spawn(async move {
+                sleep(SHORT * 2).await;
+                tx.write_all(b"{}\n").await.unwrap();
+            });
+            Reply::tokio(
+                Response::new(straumr_server::FinalStatus::OK).close(),
+                None,
+                rx,
+            )
+        },
+    );
     for (request, status) in [
         ("GET / HTTP/1.1\r\nHost: a\r\n\r\n", 503),
         (
@@ -467,7 +536,7 @@ async fn admission_waiters_expire_together_and_idle_slots_are_reused() {
     let mut app = App::default();
     let release = std::sync::Arc::new(tokio::sync::Notify::new());
     let ready = std::sync::Arc::<_>::clone(&release);
-    app.route("GET", "/", BodyLimit(0), move |req| {
+    app.route(straumr_server::Method::GET, "/", BodyLimit(0), move |req| {
         let ready = std::sync::Arc::<_>::clone(&ready);
         async move {
             if req.info.id == 1 {
@@ -478,7 +547,9 @@ async fn admission_waiters_expire_together_and_idle_slots_are_reused() {
                 });
                 reply
             } else {
-                Response::new(204).close().into()
+                Response::new(straumr_server::FinalStatus::NO_CONTENT)
+                    .close()
+                    .into()
             }
         }
     });
@@ -544,10 +615,19 @@ async fn erroring_download_never_commits_the_final_block() {
         (Some(0), "HEAD"),
     ] {
         let mut app = App::default();
-        app.route("GET", "/", BodyLimit(0), move |_| async move {
-            let bytes: &[u8] = if len == Some(0) { b"" } else { b"abc" };
-            Reply::reader(Response::new(200).close(), len, Read::chain(bytes, Failed))
-        });
+        app.route(
+            straumr_server::Method::GET,
+            "/",
+            BodyLimit(0),
+            move |_| async move {
+                let bytes: &[u8] = if len == Some(0) { b"" } else { b"abc" };
+                Reply::reader(
+                    Response::new(straumr_server::FinalStatus::OK).close(),
+                    len,
+                    Read::chain(bytes, Failed),
+                )
+            },
+        );
         let (mut peer, s) = tokio::io::duplex(1024);
         peer.write_all(format!("{method} / HTTP/1.1\r\nHost: a\r\n\r\n").as_bytes())
             .await
@@ -583,9 +663,12 @@ async fn zero_linger_still_finishes_the_response() {
         .await
         .unwrap();
     let mut app = App::default();
-    app.route("POST", "/", BodyLimit(10), |_| async {
-        Response::new(403).into()
-    });
+    app.route(
+        straumr_server::Method::POST,
+        "/",
+        BodyLimit(10),
+        |_| async { Response::new(straumr_server::FinalStatus::FORBIDDEN).into() },
+    );
     let config = Config {
         transport: straumr_server::TransportConfig {
             linger_timeout: Duration::ZERO,
@@ -627,7 +710,7 @@ async fn handler_panic_reports_connection_identity() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
-    app.route("GET", "/", BodyLimit(0), |_| async {
+    app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
         panic!("test handler panic")
     });
     let mut server = Server::new(app);
@@ -691,9 +774,18 @@ async fn listeners_share_admission_ids_and_idle_eviction() {
     let a = first.local_addr().unwrap();
     let b = second.local_addr().unwrap();
     let mut app = App::default();
-    app.route("GET", "/", BodyLimit(0), |r| async move {
-        Response::text(200, &format!("{}-{}", r.info.listener, r.info.id)).into()
-    });
+    app.route(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        |r| async move {
+            Response::text(
+                straumr_server::FinalStatus::OK,
+                &format!("{}-{}", r.info.listener, r.info.id),
+            )
+            .into()
+        },
+    );
     let mut server = Server::new(app);
     server.listener = 8;
     server.admission.max_connections = 1;
@@ -740,11 +832,16 @@ async fn mixed_listeners_share_slots_and_shutdown() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
-    app.route("GET", "/", BodyLimit(0), |r| async move {
-        assert!(matches!(r.info.peer, Peer::Unix));
-        assert_eq!(r.info.listener, 1);
-        Response::new(204).into()
-    });
+    app.route(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        |r| async move {
+            assert!(matches!(r.info.peer, Peer::Unix));
+            assert_eq!(r.info.listener, 1);
+            Response::new(straumr_server::FinalStatus::NO_CONTENT).into()
+        },
+    );
     let mut server = Server::new(app);
     server.admission.max_connections = 1;
     server.admission.max_pending = 0;

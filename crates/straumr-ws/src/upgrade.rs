@@ -75,7 +75,7 @@ impl RequestRefusal {
     /// ```
     #[must_use]
     pub fn response(&self) -> Response {
-        let response = Response::new(self.status()).close();
+        let response = Response::new(self.status().into()).close();
         if *self == Self::UnsupportedVersion {
             response.header("sec-websocket-version", "13")
         } else {

@@ -109,11 +109,14 @@ impl Engine for H1Engine {
         self.out.clear();
     }
 
-    fn begin(&mut self, r: &Request) -> Result<((), Option<h1::BodyToken>)> {
+    fn begin(
+        &mut self,
+        r: &Request,
+        host: straumr_http_core::Authority<'_>,
+    ) -> Result<((), Option<h1::BodyToken>)> {
         if self.forward.is_some() && r.url.scheme() != "http" {
             return Err(Error::new(ErrorKind::Invalid));
         }
-        let host = crate::transport::authority(&r.url);
         let path = request_path(r);
         let empty = r.body.is_empty();
         let target = if self.forward.is_some() {
@@ -121,10 +124,10 @@ impl Engine for H1Engine {
         } else {
             path
         };
-        let mut head = h1::Request::new(r.method.as_str(), target).header("host", host);
+        let mut head = h1::Request::new(r.method.clone(), target).header("host", host.as_str());
         if let Some(proxy) = &self.forward {
             head = head.close();
-            if let Some(value) = proxy.try_authorization(r.method.as_str(), target)? {
+            if let Some(value) = proxy.try_authorization(&r.method, target)? {
                 head = head.header("proxy-authorization", value.as_bytes());
             }
         }
@@ -175,7 +178,7 @@ impl Engine for H1Engine {
             Error::with_source(kind, e)
         })? {
             h1::ClientEvent::NeedInput => return Ok(Step::NeedInput),
-            h1::ClientEvent::Continue => ExchangeEvent::Interim(100),
+            h1::ClientEvent::Continue => ExchangeEvent::Interim(h1::status::CONTINUE),
             h1::ClientEvent::Informational(r) => ExchangeEvent::Interim(r.status()),
             h1::ClientEvent::Response(r) => {
                 if let Some(mut proxy) = self.forward.take() {
@@ -184,16 +187,12 @@ impl Engine for H1Engine {
                         .filter(|(k, _)| k.eq_ignore_ascii_case("proxy-authenticate"))
                         .map(|(_, v)| v)
                         .collect();
-                    proxy.response(
-                        StatusCode::from_u16(r.status())
-                            .map_err(|_| Error::new(ErrorKind::Protocol))?,
-                        &challenges,
-                    )?;
+                    proxy.response(r.status(), &challenges)?;
                 }
 
                 ExchangeEvent::Head {
                     status: r.status(),
-                    headers: headers(r.headers().map(|(k, v)| (k.as_bytes(), v)))?,
+                    headers: HeaderMap::try_from(r.headers()).map_err(header_error)?,
                     end: false,
                 }
             }

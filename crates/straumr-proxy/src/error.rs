@@ -59,7 +59,7 @@ pub enum Error {
     LoginCapacity,
     /// CONNECT was answered with this status.
     Refused {
-        status: u16,
+        status: straumr_http_core::Status,
     },
     /// The reply code of a SOCKS proxy that did not connect.
     Socks(u8),
@@ -547,7 +547,12 @@ mod tests {
             (Error::OriginTls(broken()), false),
             (Error::AuthenticationRequired, false),
             (Error::AuthenticationRejected, false),
-            (Error::Refused { status: 502 }, false),
+            (
+                Error::Refused {
+                    status: straumr_http_core::status::BAD_GATEWAY,
+                },
+                false,
+            ),
             (Error::Socks(3), false),
             (Error::Protocol(ProxyViolation::ReplyTooLong), false),
             (Error::InvalidConnect(UsageError::ReservedHeader), false),

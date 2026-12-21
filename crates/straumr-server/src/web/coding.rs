@@ -28,7 +28,7 @@ pub fn ranked(h: &RequestHead<'_>) -> impl Iterator<Item = ContentCoding> + use<
 }
 
 pub(super) fn unavailable() -> super::Reply {
-    crate::Response::new(406)
+    crate::Response::new(crate::FinalStatus::NOT_ACCEPTABLE)
         .header("vary", "Accept-Encoding")
         .into()
 }

@@ -20,7 +20,7 @@
 //!     match conn.poll()? {
 //!         ServerEvent::Request(head) => assert_eq!(head.path(), "/hello"),
 //!         ServerEvent::RequestEnd => {
-//!             conn.respond(&Response::text(200, "hi"), &mut out)?;
+//!             conn.respond(&Response::text(straumr_http_core::FinalStatus::OK, "hi"), &mut out)?;
 //!         }
 //!         ServerEvent::NeedInput => break,
 //!         other => panic!("{other:?}"),
@@ -47,6 +47,8 @@ pub mod fields;
 mod forward;
 pub mod grammar;
 mod headers;
+mod http_types;
+pub use http_types::HeaderMapError;
 mod limits;
 mod memchr;
 mod method;
@@ -68,6 +70,8 @@ pub use chunked::{ChunkStep, ChunkedDecoder};
 pub use client::{ClientConn, ClientEvent, ClientLeniency};
 pub use date::{DateCache, HttpDate, RetryAfter};
 pub use error::{InvalidState, PeerError, UsageError};
+pub use grammar::{Authority, OriginForm};
+mod scheme;
 pub use forward::is_hop_by_hop;
 pub use headers::{HeaderValues, Headers, ListElements};
 pub use limits::{BodyLimit, InvalidLimit, LimitKind, Limits};
@@ -85,10 +89,9 @@ pub use parse::{
 };
 pub use preface::{H2_PREFACE, is_h2_preface};
 pub use raw::{HeadFacts, OwnedRequestHead, Parsed, ParsedRequest, RawHead, parse_request_head};
+pub use scheme::{Transport, WebScheme};
 pub use server::{Progress, ServerConn, ServerEvent};
-pub use status::{
-    HandOff, StatusClass, is_tunnel, reason_phrase, status_allows_body, status_class,
-};
+pub use status::{FinalStatus, HandOff, InterimStatus, RefusalStatus, Status, StatusClass};
 pub use write::{BodyPlan, OutgoingBody, Output, ResponseHeadRef};
 
 /// Drivers move these between threads.

@@ -74,7 +74,7 @@ impl Download {
         }
         Ok(())
     }
-    pub(super) fn expected(&self, status: u16, h: &HeaderMap) -> Result<u64> {
+    pub(super) fn expected(&self, status: straumr_http_core::Status, h: &HeaderMap) -> Result<u64> {
         if status != 206
             || single(h, ETAG)? != self.etag
             || h.contains_key(CONTENT_ENCODING)
@@ -181,11 +181,11 @@ mod tests {
             let mut h = HeaderMap::new();
             h.insert(ETAG,HeaderValue::from_static("\"one\""));
             h.insert(CONTENT_RANGE,format!("bytes {a}-{b}/{total}").parse().unwrap());
-            let got = pin.expected(206,&h);
+            let got = pin.expected(straumr_http_core::status::PARTIAL_CONTENT,&h);
             proptest::prop_assert_eq!(got.is_ok(),a==offset && a<=b && b.checked_add(1)==Some(total));
             let end = offset.saturating_add(1);
             h.insert(CONTENT_RANGE,format!("bytes {offset}-{offset}/{end}").parse().unwrap());
-            proptest::prop_assert_eq!(pin.expected(206,&h).is_ok(),offset<u64::MAX);
+            proptest::prop_assert_eq!(pin.expected(straumr_http_core::status::PARTIAL_CONTENT,&h).is_ok(),offset<u64::MAX);
         }
     }
 }

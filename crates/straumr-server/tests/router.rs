@@ -4,11 +4,11 @@ use straumr_server::router::Router;
 #[test]
 fn test_routes_match_method_and_path_and_report_allow() {
     let mut router = Router::default();
-    router.insert("GET", "/bench/:name", "read");
-    router.insert("POST", "/bench/:name", "write");
-    router.insert("GET", "/bench/latest", "latest");
-    router.insert("HEAD", "/bench/:name", "metadata");
-    router.insert("PROPFIND", "/bench/:name", "properties");
+    router.insert(straumr_server::Method::GET, "/bench/:name", "read");
+    router.insert(straumr_server::Method::POST, "/bench/:name", "write");
+    router.insert(straumr_server::Method::GET, "/bench/latest", "latest");
+    router.insert(straumr_server::Method::HEAD, "/bench/:name", "metadata");
+    router.insert("PROPFIND".parse().unwrap(), "/bench/:name", "properties");
     for (request, expected) in [
         ("GET /bench/latest?probe=abc", Some(("latest", vec![]))),
         (
@@ -52,9 +52,9 @@ fn test_routes_match_method_and_path_and_report_allow() {
 #[test]
 fn asterisks_remain_literal_in_the_standalone_router() {
     let mut router = Router::default();
-    router.insert("GET", "/files/*", 1);
-    router.insert("GET", "/files/*name", 2);
-    router.insert("GET", "/files/*/page", 3);
+    router.insert(straumr_server::Method::GET, "/files/*", 1);
+    router.insert(straumr_server::Method::GET, "/files/*name", 2);
+    router.insert(straumr_server::Method::GET, "/files/*/page", 3);
     for (path, value) in [
         ("*", Some(1)),
         ("*name", Some(2)),
@@ -74,7 +74,7 @@ fn asterisks_remain_literal_in_the_standalone_router() {
 #[test]
 fn get_only_route_allows_and_advertises_head() {
     let mut router = Router::default();
-    router.insert("GET", "/file", 1);
+    router.insert(straumr_server::Method::GET, "/file", 1);
     for method in ["HEAD", "PUT"] {
         let mut conn = ServerConn::new();
         let wire = format!("{method} /file HTTP/1.1\r\nHost: example\r\n\r\n");
@@ -93,5 +93,25 @@ fn get_only_route_allows_and_advertises_head() {
                 assert_eq!(response.header_value("allow"), Some(&b"GET, HEAD"[..]));
             }
         }
+    }
+}
+
+#[test]
+fn replacement_preserves_other_methods_capture_names() {
+    use straumr_server::Method;
+    let mut router = Router::default();
+    router.insert(Method::GET, "/:original", 1);
+    router.insert(Method::POST, "/:original", 2);
+    router.insert(Method::GET, "/:replacement", 3);
+    for (method, name, value) in [("HEAD", "replacement", 3), ("POST", "original", 2)] {
+        let mut conn = ServerConn::new();
+        let wire = format!("{method} /x HTTP/1.1\r\nHost: example\r\n\r\n");
+        assert_eq!(conn.feed(wire.as_bytes()), wire.len());
+        let ServerEvent::Request(head) = conn.poll().unwrap() else {
+            panic!("request expected")
+        };
+        let matched = router.resolve(&head).unwrap();
+        assert_eq!(*matched.value, value);
+        assert_eq!(matched.params, [(name, "x")]);
     }
 }

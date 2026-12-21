@@ -122,11 +122,6 @@ async fn connect(
 /// (RFC 6761 section 6.3), so a resolver or a network cannot point them
 /// elsewhere. Version 4 first: a local server bound only to 127.0.0.1 is
 /// the common case.
-pub(crate) fn loopback_name(host: &str) -> bool {
-    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
-    host == "localhost" || host.ends_with(".localhost")
-}
-
 pub async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
     DnsPool::default().resolve(host, port).await
 }
@@ -135,10 +130,16 @@ impl DnsPool {
     pub async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
         let list = match host.parse::<IpAddr>() {
             Ok(ip) => vec![SocketAddr::new(ip, port)],
-            Err(_) if loopback_name(host) => vec![
-                SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port),
-                SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), port),
-            ],
+            Err(_)
+                if straumr_http_core::grammar::Host::Name(host)
+                    .loopback()
+                    .is_some() =>
+            {
+                vec![
+                    SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port),
+                    SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), port),
+                ]
+            }
             Err(_) => {
                 // The OS resolver is synchronous. Keep the permit in the work
                 // item so cancelling its waiter cannot admit another lookup
@@ -289,7 +290,12 @@ mod tests {
             assert_eq!(got, loopback, "{name}");
         }
         for name in ["localhost.example", "notlocalhost", "localhostx"] {
-            assert!(!loopback_name(name), "{name}");
+            assert!(
+                straumr_http_core::grammar::Host::Name(name)
+                    .loopback()
+                    .is_none(),
+                "{name}"
+            );
         }
     }
 

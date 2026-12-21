@@ -164,7 +164,7 @@ mod pipe {
     pub(crate) struct Reservation(Entry, Arc<Permit>);
     pub(crate) struct Head {
         pub progress: Arc<Progress>,
-        pub status: StatusCode,
+        pub status: straumr_http_core::Status,
         pub headers: HeaderMap,
         pub request_headers: HeaderMap,
         pub protocol: Protocol,
@@ -173,6 +173,7 @@ mod pipe {
         pub async fn start(
             self,
             req: Request,
+            host: OriginHost,
             end: Instant,
             pipe: Arc<Pipe>,
         ) -> Result<(Head, Reader)> {
@@ -185,6 +186,7 @@ mod pipe {
                 .tx
                 .try_send(Job {
                     req,
+                    host,
                     end,
                     tx,
                     pipe,
@@ -220,6 +222,7 @@ mod pipe {
     }
     pub(super) struct Job {
         pub(super) req: Request,
+        pub(super) host: OriginHost,
         pub(super) end: Instant,
         pub(super) tx: Sender<Result<Head>>,
         pub(super) pipe: Arc<Pipe>,
@@ -483,18 +486,18 @@ impl<Upload: Copy> Exchange<Upload> {
         }
     }
 
-    fn head(&mut self, protocol: Protocol, status: u16, headers: HeaderMap) -> Result<()> {
-        let status = StatusCode::from_u16(status).map_err(|_| Error::new(ErrorKind::Protocol))?;
-        if matches!(
-            straumr_http_core::status_class(status.as_u16()),
-            None | Some(straumr_http_core::StatusClass::Informational)
-        ) || self.answered
-        {
+    fn head(
+        &mut self,
+        protocol: Protocol,
+        status: straumr_http_core::Status,
+        headers: HeaderMap,
+    ) -> Result<()> {
+        if status.is_informational() || self.answered {
             return Err(Error::new(ErrorKind::Protocol));
         }
         self.answered = true;
-        self.success = status.is_success();
-        if self.upload.is_some() && (self.waiting.is_some() || !status.is_success()) {
+        self.success = status.class() == straumr_http_core::StatusClass::Success;
+        if self.upload.is_some() && (self.waiting.is_some() || !self.success) {
             self.upload = None;
             self.stopped = true;
             self.waiting = None;
@@ -529,9 +532,9 @@ impl<Upload: Copy> Exchange<Upload> {
 // An adapter owns protocol state and reports only exchange-level events.
 // DATA borrows the engine buffer until the pipe has taken its copy.
 enum ExchangeEvent<'a> {
-    Interim(u16),
+    Interim(straumr_http_core::Status),
     Head {
-        status: u16,
+        status: straumr_http_core::Status,
         headers: HeaderMap,
         end: bool,
     },
@@ -563,7 +566,11 @@ trait Engine: Send + 'static {
     fn stream(_key: Self::Key) -> Option<StreamId> {
         None
     }
-    fn begin(&mut self, request: &Request) -> Result<(Self::Key, Option<Self::Upload>)>;
+    fn begin(
+        &mut self,
+        request: &Request,
+        authority: straumr_http_core::Authority<'_>,
+    ) -> Result<(Self::Key, Option<Self::Upload>)>;
     fn send(&mut self, upload: Self::Upload, bytes: &[u8]) -> Result<usize>;
     fn reset(&mut self, key: Self::Key) -> Option<Retirement>;
     fn stop_upload(&mut self) {}
@@ -587,21 +594,13 @@ fn request_path(request: &Request) -> &str {
     &request.url[url::Position::BeforePath..url::Position::AfterQuery]
 }
 
-// HTTP/1 and HeaderValue accept the same field-value bytes. HTTP/2's
-// field-section validation is separate from conversion into the public
-// HeaderMap, which also enforces representational limits.
-fn headers<'a>(items: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> Result<HeaderMap> {
-    let mut h = HeaderMap::new();
-    for (k, v) in items {
-        h.try_append(
-            HeaderName::from_bytes(k)
-                .map_err(|e| Error::with_source(crate::ErrorKind::Protocol, e))?,
-            HeaderValue::from_bytes(v)
-                .map_err(|e| Error::with_source(crate::ErrorKind::Protocol, e))?,
-        )
-        .map_err(|_| Error::new(ErrorKind::Limit))?;
+fn header_error(error: straumr_http_core::HeaderMapError) -> Error {
+    use straumr_http_core::HeaderMapError;
+    match error {
+        HeaderMapError::Name(e) => Error::with_source(ErrorKind::Protocol, e),
+        HeaderMapError::Value(e) => Error::with_source(ErrorKind::Protocol, e),
+        HeaderMapError::Capacity => Error::new(ErrorKind::Limit),
     }
-    Ok(h)
 }
 
 struct Session<E: Engine> {
@@ -638,7 +637,7 @@ impl<E: Engine> Session<E> {
             return;
         }
         let ahead = self.wire.output().len();
-        let (key, upload) = match self.wire.begin(&job.req) {
+        let (key, upload) = match self.wire.begin(&job.req, job.host.authority()) {
             Ok(k) => k,
             Err(e) => {
                 if self.active.is_empty() {
@@ -1129,8 +1128,12 @@ mod tests {
             let request = Request::new(Method::POST, "http://example.test/")
                 .unwrap()
                 .body(Body::bytes(b"x"));
-            let mut receive =
-                Box::pin(r.start(request, now + Duration::from_secs(1), Arc::default()));
+            let mut receive = Box::pin(r.start(
+                request,
+                OriginHost::from_url(Url::parse("http://example.test/").unwrap()).unwrap(),
+                now + Duration::from_secs(1),
+                Arc::default(),
+            ));
             assert!(receive.as_mut().poll(&mut cx).is_pending());
             readers.push(receive);
             pump.admit(rx.try_recv().unwrap(), now);

@@ -5,23 +5,8 @@ use crate::{
     grammar::{Host, HostPort},
 };
 
-/// Transport used by a WebSocket endpoint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Transport {
-    /// Plain HTTP.
-    Plain,
-    /// HTTP over TLS.
-    Tls,
-}
-
-impl Transport {
-    pub(crate) const fn default_port(self) -> u16 {
-        match self {
-            Self::Plain => 80,
-            Self::Tls => 443,
-        }
-    }
-}
+pub use straumr_http_core::Transport;
+use straumr_http_core::WebScheme;
 
 /// What the server knows about its public endpoint.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,8 +32,8 @@ impl Scheme {
     #[must_use]
     pub const fn transport(self) -> Transport {
         match self {
-            Self::Ws => Transport::Plain,
-            Self::Wss => Transport::Tls,
+            Self::Ws => WebScheme::Ws.transport(),
+            Self::Wss => WebScheme::Wss.transport(),
         }
     }
 

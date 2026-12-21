@@ -21,14 +21,19 @@ async fn shared_receiver_on_two_listeners() {
         assert_eq!(headers::bearer(&req.head.view()), Some("test"));
         next.run(req).await
     });
-    app.route("POST", "/v1/events", BodyLimit(1 << 20), |req| async move {
-        let event = req
-            .body
-            .json::<serde_json::Value>(BodyLimit(1 << 20))
-            .await
-            .unwrap();
-        Reply::json(200, &event).unwrap()
-    });
+    app.route(
+        straumr_server::Method::POST,
+        "/v1/events",
+        BodyLimit(1 << 20),
+        |req| async move {
+            let event = req
+                .body
+                .json::<serde_json::Value>(BodyLimit(1 << 20))
+                .await
+                .unwrap();
+            Reply::json(straumr_server::FinalStatus::OK, &event).unwrap()
+        },
+    );
     let first = Server::new(app);
     let mut second = Server::new(App::default());
     second.app = std::sync::Arc::<_>::clone(&first.app);
@@ -58,40 +63,55 @@ async fn shared_receiver_on_two_listeners() {
 #[tokio::test(flavor = "current_thread")]
 async fn portal_over_unix() {
     let mut app = App::default();
-    app.route("POST", "/api/login", BodyLimit(128), |req| async move {
-        let fields = req
-            .body
-            .form::<std::collections::HashMap<String, String>>(BodyLimit(128))
-            .await
-            .unwrap();
-        assert_eq!(fields["name"], "Portal User");
-        Response::new(204)
-            .header(
-                "set-cookie",
-                headers::session("sid", "example", true, None).unwrap(),
+    app.route(
+        straumr_server::Method::POST,
+        "/api/login",
+        BodyLimit(128),
+        |req| async move {
+            let fields = req
+                .body
+                .form::<std::collections::HashMap<String, String>>(BodyLimit(128))
+                .await
+                .unwrap();
+            assert_eq!(fields["name"], "Portal User");
+            Response::new(straumr_server::FinalStatus::NO_CONTENT)
+                .header(
+                    "set-cookie",
+                    headers::session("sid", "example", true, None).unwrap(),
+                )
+                .into()
+        },
+    );
+    app.route(
+        straumr_server::Method::GET,
+        "/assets/*path",
+        BodyLimit(0),
+        |req| async move {
+            assert_eq!(headers::cookie(&req.head.view(), "sid"), Some("example"));
+            assert_eq!(req.param("path").map(RawPath::as_str), Some("index.html"));
+            files::embedded(
+                &req.head.view(),
+                "text/html",
+                &[files::Asset {
+                    data: b"<p>hello</p>",
+                    encoding: straumr_http_core::ContentCoding::Identity,
+                    etag: "\"page\"",
+                }],
             )
-            .into()
-    });
-    app.route("GET", "/assets/*path", BodyLimit(0), |req| async move {
-        assert_eq!(headers::cookie(&req.head.view(), "sid"), Some("example"));
-        assert_eq!(req.param("path").map(RawPath::as_str), Some("index.html"));
-        files::embedded(
-            &req.head.view(),
-            "text/html",
-            &[files::Asset {
-                data: b"<p>hello</p>",
-                encoding: straumr_http_core::ContentCoding::Identity,
-                etag: "\"page\"",
-            }],
-        )
-    });
-    app.route("GET", "/api/events", BodyLimit(0), |_| async {
-        let (mut tx, reply) = runtime::sse();
-        tx.write_all(sse::event(Some("1"), None, "ready").unwrap().as_bytes())
-            .await
-            .unwrap();
-        reply
-    });
+        },
+    );
+    app.route(
+        straumr_server::Method::GET,
+        "/api/events",
+        BodyLimit(0),
+        |_| async {
+            let (mut tx, reply) = runtime::sse();
+            tx.write_all(sse::event(Some("1"), None, "ready").unwrap().as_bytes())
+                .await
+                .unwrap();
+            reply
+        },
+    );
     let scratch = straumr_test_support::Scratch::new("portal-flow");
     let path = scratch.path().join("s.sock");
     let listener = runtime::Local::bind(&path).unwrap();
@@ -124,7 +144,7 @@ async fn gateway_upload_sizes() {
     const END: &str = "\r\n--file--\r\n";
     let mut app = App::default();
     app.route(
-        "POST",
+        straumr_server::Method::POST,
         "/documents",
         BodyLimit(52 << 20),
         |req| async move {
@@ -142,18 +162,25 @@ async fn gateway_upload_sizes() {
                 }
             }
             assert_eq!((n, count), (FILE, 1));
-            Response::new(204).into()
+            Response::new(straumr_server::FinalStatus::NO_CONTENT).into()
         },
     );
-    app.route("POST", "/sync", BodyLimit(JSON as u64), |req| async move {
-        let value = req
-            .body
-            .json::<serde_json::Value>(BodyLimit(JSON as u64))
-            .await
-            .unwrap();
-        assert_eq!(value["ok"], true);
-        Response::new(204).close().into()
-    });
+    app.route(
+        straumr_server::Method::POST,
+        "/sync",
+        BodyLimit(JSON as u64),
+        |req| async move {
+            let value = req
+                .body
+                .json::<serde_json::Value>(BodyLimit(JSON as u64))
+                .await
+                .unwrap();
+            assert_eq!(value["ok"], true);
+            Response::new(straumr_server::FinalStatus::NO_CONTENT)
+                .close()
+                .into()
+        },
+    );
     let (mut peer, s) = tokio::io::duplex(64 << 10);
     let send = async {
         for (path, ty, prefix, n, suffix) in [

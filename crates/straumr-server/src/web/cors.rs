@@ -5,7 +5,7 @@ use std::io;
 use straumr_http_core::grammar::{is_token, list_members};
 
 pub(super) fn preflight(h: &RequestHead<'_>) -> Option<Response> {
-    if h.method_str() != "OPTIONS"
+    if h.method() != crate::Method::OPTIONS
         || h.header("origin").is_none()
         || h.header("access-control-request-method").is_none()
     {
@@ -20,7 +20,7 @@ pub(super) fn preflight(h: &RequestHead<'_>) -> Option<Response> {
         {
             return Err(invalid());
         }
-        let mut r = Response::new(204)
+        let mut r = Response::new(crate::FinalStatus::NO_CONTENT)
             .header("access-control-allow-origin", "*")
             .header("access-control-allow-methods", method)
             .header(
@@ -32,7 +32,7 @@ pub(super) fn preflight(h: &RequestHead<'_>) -> Option<Response> {
         }
         Ok(r)
     }
-    Some(build(h).unwrap_or_else(|_| Response::new(400)))
+    Some(build(h).unwrap_or_else(|_| Response::new(crate::FinalStatus::BAD_REQUEST)))
 }
 
 /// `response` open to every origin. A proxied reply may already carry its

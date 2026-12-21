@@ -5,7 +5,7 @@
 //! [`HostPort`] and [`Origin`] additionally require a concrete endpoint.
 
 mod authority;
-pub use authority::{Host, HostPort, Origin};
+pub use authority::{Authority, Host, HostPort, Loopback, Origin, OriginForm, OwnedAuthority};
 
 mod class;
 pub use class::is_tchar;

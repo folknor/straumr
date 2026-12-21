@@ -14,9 +14,10 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::{
-    FieldSpan, Limits, Method, PeerError, RequestHead, Span, UsageError,
+    FieldSpan, Limits, PeerError, RequestHead, Span, UsageError,
     grammar::{check_field_value, is_ows, is_token},
     memchr::find_byte,
+    method::Kind,
     parse::{
         interpret::{RequestInfo, check_target, interpret_request, parse_version},
         scanner::{Field, HeadKind, LineScan, Scan, SliceSink},
@@ -435,7 +436,7 @@ fn validate(bytes: &[u8], fields: &[Field], info: &RequestInfo) -> Result<(), cr
     if m.start != sl.start || m.is_empty() || !m.fits(len) {
         return Err(crate::InvalidState::MethodSpan);
     }
-    if !is_token(m.get(bytes)) || Method::from_bytes(m.get(bytes)) != info.method {
+    if !is_token(m.get(bytes)) || Kind::from_bytes(m.get(bytes)) != info.method {
         return Err(crate::InvalidState::MethodMismatch);
     }
     if t.start != m.end + 1
@@ -861,7 +862,7 @@ mod tests {
         assert!(refused(
             bytes.clone(),
             fields.clone(),
-            tamper_facts(&|i| i.method = Method::Post)
+            tamper_facts(&|i| i.method = Kind::Post)
         ));
         assert!(refused(
             bytes.clone(),

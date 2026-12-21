@@ -79,8 +79,11 @@ impl Engine for H2Engine {
         Some(key)
     }
 
-    fn begin(&mut self, r: &Request) -> Result<(StreamId, Option<StreamId>)> {
-        let host = crate::transport::authority(&r.url);
+    fn begin(
+        &mut self,
+        r: &Request,
+        host: straumr_http_core::Authority<'_>,
+    ) -> Result<(StreamId, Option<StreamId>)> {
         let path = request_path(r);
         let empty = r.body.is_empty();
         let length = r
@@ -97,23 +100,19 @@ impl Engine for H2Engine {
         if !empty && r.expect_continue {
             fields.push(HeaderField::new(b"expect", b"100-continue"));
         }
-        fields.extend(r.headers.iter().map(|(k, v)| HeaderField {
-            name: k.as_str().as_bytes(),
-            value: v.as_bytes(),
-            sensitive: v.is_sensitive(),
-        }));
+        fields.extend(r.headers.iter().map(HeaderField::from));
         let key = self
             .conn
             .send_request(
                 &conn::RequestParts {
-                    method: r.method.as_str(),
+                    method: r.method.clone(),
                     scheme: if r.url.scheme() == "https" {
                         conn::Scheme::Https
                     } else {
                         conn::Scheme::Http
                     },
                     authority: host,
-                    path,
+                    path: straumr_http_core::OriginForm::parse(path),
                     fields: &fields,
                 },
                 empty,
@@ -155,8 +154,7 @@ impl Engine for H2Engine {
                 stream,
                 ExchangeEvent::Head {
                     status,
-                    // The engine validated the single leading :status.
-                    headers: headers(fields.iter().skip(1).map(|f| (f.name, f.value)))?,
+                    headers: HeaderMap::try_from(fields).map_err(header_error)?,
                     end: end_stream,
                 },
             ),
@@ -282,7 +280,14 @@ mod tests {
         request
             .headers
             .append("x-custom", HeaderValue::from_static("public"));
-        engine.begin(&request).unwrap();
+        engine
+            .begin(
+                &request,
+                OriginHost::from_url(request.url.clone())
+                    .unwrap()
+                    .authority(),
+            )
+            .unwrap();
 
         let Decoded::Frame {
             frame: Frame::Headers { fragment, .. },

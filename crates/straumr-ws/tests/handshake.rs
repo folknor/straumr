@@ -88,7 +88,8 @@ fn test_from_head_and_from_request_same_result() {
         ("Sec-WebSocket-Protocol", b"chat, superchat"),
         ("Sec-WebSocket-Version", b"13"),
     ];
-    let from_pairs = ServerHandshake::from_request("GET", "/chat", headers).unwrap();
+    let from_pairs =
+        ServerHandshake::from_request(&straumr_ws::Method::GET, "/chat", headers).unwrap();
     assert_eq!(from_head, from_pairs);
 }
 
@@ -247,7 +248,10 @@ fn test_client_verify_head_bad_responses_refused() {
     else {
         panic!("unexpected upgrade")
     };
-    assert_eq!((refusal.status(), len), (403, wire.len()));
+    assert_eq!(
+        (refusal.status(), len),
+        (straumr_http_core::status::FORBIDDEN, wire.len())
+    );
     assert_eq!(refusal.header("Content-Length"), Some(&b"0"[..]));
     assert_eq!(
         client.verify_head(b"HTTP/1.1 101\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\r\n"),
@@ -354,14 +358,16 @@ fn retained_request_text_and_protocol_ranges_at_the_limit() {
     fields.push(("Sec-WebSocket-Protocol", offered.as_bytes()));
     let other = b"a.example".len() + tokens.iter().map(String::len).sum::<usize>();
     let mut target = format!("/{}", "x".repeat(ServerHandshake::MAX_HEAD - other - 1));
-    let hs = ServerHandshake::from_request("GET", &target, fields.iter().copied()).unwrap();
+    let hs =
+        ServerHandshake::from_request(&straumr_ws::Method::GET, &target, fields.iter().copied())
+            .unwrap();
     assert_eq!(hs.target(), target);
     assert_eq!(hs.host(), "a.example");
     assert_eq!(hs.origin(), None);
     assert!(hs.protocols().eq(tokens.iter().map(String::as_str)));
     target.push('x');
     assert_eq!(
-        ServerHandshake::from_request("GET", &target, fields),
+        ServerHandshake::from_request(&straumr_ws::Method::GET, &target, fields),
         Err(RequestRefusal::HeadTooLarge)
     );
 }
@@ -390,7 +396,8 @@ fn test_server_extension_offers_declined() {
         let mut fields = base_fields();
         fields.push(("Sec-WebSocket-Extensions", offer));
         fields.push(("Sec-WebSocket-Extensions", offer));
-        let h = straumr_ws::ServerHandshake::from_request("GET", "/", fields).unwrap();
+        let h = straumr_ws::ServerHandshake::from_request(&straumr_ws::Method::GET, "/", fields)
+            .unwrap();
         let policy = straumr_ws::AcceptPolicy::new();
         let decision = policy.check(&h).unwrap();
         assert!(
@@ -417,7 +424,7 @@ fn test_client_verify_unoffered_extension_refused() {
             ("Sec-WebSocket-Extensions", accepted),
         ];
         assert_eq!(
-            client.verify(101, fields),
+            client.verify(straumr_http_core::status::SWITCHING_PROTOCOLS, fields),
             Err(straumr_ws::ResponseRejected::UnexpectedExtension)
         );
     }
@@ -429,6 +436,12 @@ fn test_extra_headers_reserved_and_bad_values_refused() {
     for (name, value) in [
         ("Host", &b"x"[..]),
         ("connection", b"close"),
+        ("pRoXy-AuThOrIzAtIoN", b"Basic xxx"),
+        ("Proxy-Connection", b"keep-alive"),
+        ("Keep-Alive", b"timeout=5"),
+        ("TE", b"trailers"),
+        ("Trailer", b"x"),
+        ("Expect", b"100-continue"),
         ("SEC-WEBSOCKET-PROTOCOL", b"x"),
         ("Content-Length", b"0"),
         ("bad name", b"x"),
@@ -511,7 +524,10 @@ fn template_has_no_nonce_for_writing_or_verification() {
         Err(ConfigError::MissingNonce)
     );
     assert!(out.is_empty());
-    assert_eq!(client.verify(101, []), Err(ResponseRejected::MissingNonce));
+    assert_eq!(
+        client.verify(straumr_http_core::status::SWITCHING_PROTOCOLS, []),
+        Err(ResponseRejected::MissingNonce)
+    );
 }
 
 #[test]
@@ -546,13 +562,15 @@ fn core_target_rules_apply_to_urls_writers_and_external_headers() {
         assert!(out.is_empty());
         assert!(straumr_ws::WsUrl::parse(&format!("ws://a{target}")).is_err());
         assert_eq!(
-            ServerHandshake::from_request("GET", target, base_fields()),
+            ServerHandshake::from_request(&straumr_ws::Method::GET, target, base_fields()),
             Err(RequestRefusal::MalformedHead)
         );
     }
     for status in [0, 99, 600, 999] {
+        assert!(straumr_http_core::Status::new(status).is_none());
+        let wire = format!("HTTP/1.1 {status:03} Bad\r\n\r\n");
         assert_eq!(
-            client.verify(status, []),
+            client.verify_head(wire.as_bytes()),
             Err(ResponseRejected::MalformedHead)
         );
     }
@@ -569,7 +587,7 @@ fn core_target_rules_apply_to_urls_writers_and_external_headers() {
         let mut fields = base_fields();
         fields.push((name, value));
         assert_eq!(
-            ServerHandshake::from_request("GET", "/", fields).map(|_| ()),
+            ServerHandshake::from_request(&straumr_ws::Method::GET, "/", fields).map(|_| ()),
             expected
         );
     }
@@ -670,11 +688,17 @@ fn test_client_upgrade_must_be_websocket_alone() {
         ]
     };
     assert_eq!(
-        client.verify(101, fields(b"WebSocket")),
+        client.verify(
+            straumr_http_core::status::SWITCHING_PROTOCOLS,
+            fields(b"WebSocket")
+        ),
         Ok(Some(straumr_ws::OpeningResponse::Opened { protocol: None }))
     );
     assert_eq!(
-        client.verify(101, fields(b"websocket, h2c")),
+        client.verify(
+            straumr_http_core::status::SWITCHING_PROTOCOLS,
+            fields(b"websocket, h2c")
+        ),
         Err(ResponseRejected::MissingUpgrade)
     );
 }

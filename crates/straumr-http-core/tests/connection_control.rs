@@ -10,7 +10,7 @@ use common::{Ev, drive_server};
 use straumr_http_core::{
     BodyPlan, ClientConn, ClientEvent, CloseReason, DateCache, HandOff, HttpDate, Limits, Method,
     OutgoingBody, PeerError, Persistence, Progress, Request, Response, ResponseHeadRef, ServerConn,
-    ServerEvent, UsageError, status_allows_body,
+    ServerEvent, UsageError,
 };
 
 fn at_request_end(conn: &mut ServerConn) {
@@ -37,7 +37,11 @@ fn test_server_set_keep_alive_false_before_respond_closes_after_it() {
         Persistence::CloseAfter(CloseReason::Disabled)
     );
     let mut out = Vec::new();
-    conn.respond(&Response::new(204), &mut out).unwrap();
+    conn.respond(
+        &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
+        &mut out,
+    )
+    .unwrap();
     assert!(closes(&out));
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Closed));
 }
@@ -52,7 +56,10 @@ fn test_server_set_keep_alive_false_mid_stream_ends_after_the_response() {
     at_request_end(&mut conn);
     let mut out = Vec::new();
     let BodyPlan::Stream(token) = conn
-        .respond(&Response::new(200).chunked(), &mut out)
+        .respond(
+            &Response::new(straumr_http_core::FinalStatus::OK).chunked(),
+            &mut out,
+        )
         .unwrap()
     else {
         panic!("expected stream")
@@ -73,7 +80,11 @@ fn test_server_set_keep_alive_applies_early_and_cannot_force_open() {
     let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     at_request_end(&mut conn);
     let mut out = Vec::new();
-    conn.respond(&Response::new(204), &mut out).unwrap();
+    conn.respond(
+        &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
+        &mut out,
+    )
+    .unwrap();
     assert!(closes(&out));
 
     let mut conn = ServerConn::new();
@@ -85,7 +96,11 @@ fn test_server_set_keep_alive_applies_early_and_cannot_force_open() {
         Persistence::CloseAfter(CloseReason::Connection)
     );
     let mut out = Vec::new();
-    conn.respond(&Response::new(204), &mut out).unwrap();
+    conn.respond(
+        &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
+        &mut out,
+    )
+    .unwrap();
     assert!(closes(&out));
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Closed));
 }
@@ -100,11 +115,18 @@ fn test_server_requests_served_counts_completed_responses() {
     );
     let mut out = Vec::new();
     at_request_end(&mut conn);
-    conn.respond(&Response::new(204), &mut out).unwrap();
+    conn.respond(
+        &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
+        &mut out,
+    )
+    .unwrap();
     assert_eq!(conn.requests_served(), 1);
     at_request_end(&mut conn);
     let BodyPlan::Stream(token) = conn
-        .respond(&Response::new(200).content_length(1), &mut out)
+        .respond(
+            &Response::new(straumr_http_core::FinalStatus::OK).content_length(1),
+            &mut out,
+        )
         .unwrap()
     else {
         panic!("expected stream")
@@ -121,8 +143,11 @@ fn test_server_requests_served_counts_completed_responses() {
     let mut conn = ServerConn::new();
     let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     at_request_end(&mut conn);
-    conn.send_informational(&Response::new(103), &mut out)
-        .unwrap();
+    conn.send_informational(
+        &Response::informational(straumr_http_core::InterimStatus::EARLY_HINTS),
+        &mut out,
+    )
+    .unwrap();
     assert_eq!(conn.requests_served(), 0);
 }
 
@@ -148,7 +173,10 @@ fn test_server_progress_follows_each_phase() {
         ServerEvent::AwaitingResponse
     ));
     let BodyPlan::Stream(token) = conn
-        .respond(&Response::new(200).chunked(), &mut out)
+        .respond(
+            &Response::new(straumr_http_core::FinalStatus::OK).chunked(),
+            &mut out,
+        )
         .unwrap()
     else {
         panic!("expected stream")
@@ -162,14 +190,22 @@ fn test_server_progress_follows_each_phase() {
     // An early answer with unread body bytes ends the connection.
     let _feed_result = conn.feed(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\n");
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Request(_)));
-    conn.respond(&Response::new(413), &mut out).unwrap();
+    conn.respond(
+        &Response::new(straumr_http_core::FinalStatus::CONTENT_TOO_LARGE),
+        &mut out,
+    )
+    .unwrap();
     assert_eq!(conn.progress(), Progress::Closed);
     // After a parse error one answer is still expected, then it is over.
     let mut conn = ServerConn::new();
     let _feed_result = conn.feed(b"GET / HTTP/1.1\r\n\r\n");
     assert!(conn.poll().is_err());
     assert_eq!(conn.progress(), Progress::AwaitingResponse);
-    conn.respond(&Response::new(400), &mut out).unwrap();
+    conn.respond(
+        &Response::new(straumr_http_core::FinalStatus::BAD_REQUEST),
+        &mut out,
+    )
+    .unwrap();
     assert_eq!(conn.progress(), Progress::Closed);
     // An upgrade.
     let mut conn = ServerConn::new();
@@ -191,22 +227,22 @@ fn test_server_progress_answered_at_request_event_stays_idle() {
     for (request, response, expected) in [
         (
             &b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..],
-            Response::new(204),
+            Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
             Progress::Idle,
         ),
         (
             &b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n"[..],
-            Response::new(200),
+            Response::new(straumr_http_core::FinalStatus::OK),
             Progress::Idle,
         ),
         (
             &b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..],
-            Response::new(204).close(),
+            Response::new(straumr_http_core::FinalStatus::NO_CONTENT).close(),
             Progress::Closed,
         ),
         (
             &b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"[..],
-            Response::new(204),
+            Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
             Progress::Closed,
         ),
     ] {
@@ -311,13 +347,18 @@ fn test_server_respond_with_date_and_caller_date_wins() {
         conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n");
     at_request_end(&mut conn);
     let mut out = Vec::new();
-    conn.respond_with_date(&Response::new(204), &date, &mut out)
-        .unwrap();
+    conn.respond_with_date(
+        &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
+        &date,
+        &mut out,
+    )
+    .unwrap();
     let line = format!("date: {date}\r\n");
     assert!(String::from_utf8_lossy(&out).contains(&line));
     at_request_end(&mut conn);
     let mut out = Vec::new();
-    let own = Response::new(204).header("date", "Tue, 15 Nov 1994 08:12:31 GMT");
+    let own = Response::new(straumr_http_core::FinalStatus::NO_CONTENT)
+        .header("date", "Tue, 15 Nov 1994 08:12:31 GMT");
     conn.respond_with_date(&own, &date, &mut out).unwrap();
     let text = String::from_utf8_lossy(&out);
     assert_eq!(text.matches("date: ").count(), 1, "{text}");
@@ -411,8 +452,8 @@ fn test_upgrade_protocols_omit_h2c_and_need_an_upgrade() {
     );
 }
 
-/// The 0.4 reserved names, any case: `trailer`, `keep-alive`, and
-/// `proxy-connection` on both builders, `te` on responses only.
+/// The 0.4 reserved names, any case: `trailer`, `keep-alive`,
+/// `proxy-connection` and `te` on both builders.
 #[test]
 fn test_reserved_names_0_4_are_refused_in_any_case() {
     for name in ["trailer", "keep-alive", "proxy-connection", "te"] {
@@ -422,30 +463,37 @@ fn test_reserved_names_0_4_are_refused_in_any_case() {
             at_request_end(&mut conn);
             let mut out = Vec::new();
             assert_eq!(
-                conn.respond(&Response::new(200).header(&spelled, "x"), &mut out),
+                conn.respond(
+                    &Response::new(straumr_http_core::FinalStatus::OK).header(&spelled, "x"),
+                    &mut out
+                ),
                 Err(UsageError::ReservedHeader),
                 "response {spelled}"
             );
             let fields = [(spelled.as_str(), &b"x"[..])];
-            let head = ResponseHeadRef::new(200, &fields, OutgoingBody::Empty);
+            let head = ResponseHeadRef::new(
+                straumr_http_core::FinalStatus::OK,
+                &fields,
+                OutgoingBody::Empty,
+            );
             assert_eq!(
                 conn.write_head(&head, None, &mut out),
                 Err(UsageError::ReservedHeader),
                 "borrowed {spelled}"
             );
             assert!(out.is_empty(), "{spelled}");
-            conn.respond(&Response::new(204), &mut out).unwrap();
+            conn.respond(
+                &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
+                &mut out,
+            )
+            .unwrap();
             assert!(out.starts_with(b"HTTP/1.1 204 "));
 
             let request = Request::get("/")
                 .header("host", "a")
                 .header(&spelled, "trailers");
             let sent = ClientConn::new().send_request(&request, &mut Vec::new());
-            if name == "te" {
-                assert_eq!(sent, Ok(None), "a request may carry TE");
-            } else {
-                assert_eq!(sent, Err(UsageError::ReservedHeader), "request {spelled}");
-            }
+            assert_eq!(sent, Err(UsageError::ReservedHeader), "request {spelled}");
         }
     }
 }
@@ -510,28 +558,30 @@ fn test_field_line_section_budget_smaller_is_headers_too_large() {
     assert_eq!(events.last(), Some(&Ev::Err(PeerError::HeadersTooLarge)));
 }
 
-/// `status_allows_body` against RFC 9112 section 6.3 rules 1 and 2.
+/// `Status::allows_body` against RFC 9112 section 6.3 rules 1 and 2.
 #[test]
 fn test_status_allows_body_table() {
     let rows: &[(u16, Method, bool)] = &[
-        (100, Method::Get, false),
-        (103, Method::Post, false),
-        (199, Method::Get, false),
-        (200, Method::Get, true),
-        (200, Method::Head, false),
-        (404, Method::Head, false),
-        (200, Method::Connect, false),
-        (299, Method::Connect, false),
-        (407, Method::Connect, true),
-        (204, Method::Post, false),
-        (205, Method::Post, true),
-        (304, Method::Get, false),
-        (500, Method::Other, true),
+        (100, Method::GET, false),
+        (103, Method::POST, false),
+        (199, Method::GET, false),
+        (200, Method::GET, true),
+        (200, Method::HEAD, false),
+        (404, Method::HEAD, false),
+        (200, Method::CONNECT, false),
+        (299, Method::CONNECT, false),
+        (407, Method::CONNECT, true),
+        (204, Method::POST, false),
+        (205, Method::POST, true),
+        (304, Method::GET, false),
+        (500, "PURGE".parse().unwrap(), true),
     ];
-    for &(status, method, allows) in rows {
+    for (status, method, allows) in rows {
         assert_eq!(
-            status_allows_body(status, method),
-            allows,
+            straumr_http_core::Status::new(*status)
+                .unwrap()
+                .allows_body(method),
+            *allows,
             "{status} {method:?}"
         );
     }
@@ -546,13 +596,13 @@ fn both_engines_agree_on_handoff_and_leave_the_new_protocol_untouched() {
             HandOff::Upgrade,
         ),
         (
-            Request::new("CONNECT", "a:443"),
-            Response::new(204),
+            Request::new(straumr_http_core::Method::CONNECT, "a:443"),
+            Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
             HandOff::Tunnel,
         ),
         (
-            Request::new("CONNECT", "a:443"),
-            Response::new(299),
+            Request::new(straumr_http_core::Method::CONNECT, "a:443"),
+            Response::new(straumr_http_core::FinalStatus::new(299).unwrap()),
             HandOff::Tunnel,
         ),
     ] {

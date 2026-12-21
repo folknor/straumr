@@ -21,9 +21,7 @@ impl std::fmt::Debug for DebugHeaders<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut map = f.debug_map();
         for (name, value) in self.0 {
-            if value.is_sensitive()
-                || straumr_http_core::fields::is_credential(name.as_str().as_bytes())
-            {
+            if value.is_sensitive() || straumr_http_core::fields::is_credential(name) {
                 map.entry(name, &"<redacted>");
             } else {
                 map.entry(name, value);
@@ -66,9 +64,7 @@ impl Request {
             HeaderName::from_bytes(name.as_bytes()).map_err(|_| Error::new(ErrorKind::Invalid))?;
         let mut value =
             HeaderValue::from_bytes(value.as_ref()).map_err(|_| Error::new(ErrorKind::Invalid))?;
-        value.set_sensitive(straumr_http_core::fields::is_credential(
-            name.as_str().as_bytes(),
-        ));
+        value.set_sensitive(straumr_http_core::fields::is_credential(&name));
         self.headers
             .try_insert(name, value)
             .map_err(|_| Error::new(ErrorKind::Limit))?;

@@ -794,7 +794,7 @@ fn route_failure(proxied: bool, error: &Error) -> straumr_diagnostics::Event {
             certificate: *certificate,
         },
         Error::AuthenticationRequired | Error::AuthenticationRejected => Cause::Authentication,
-        Error::Refused { status } => Cause::HttpRefusal(*status),
+        Error::Refused { status } => Cause::HttpRefusal(status.as_u16()),
         Error::Socks(code) => Cause::SocksRefusal(*code),
         Error::Closed => Cause::Closed,
         Error::Protocol(_) => Cause::Protocol,

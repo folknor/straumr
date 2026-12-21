@@ -41,8 +41,11 @@ fn byte_at_a_time(conn: &mut ServerConn, head: &[u8]) -> Duration {
             ServerEvent::NeedInput => fed += conn.feed(&head[fed..=fed]),
             ServerEvent::RequestEnd => {
                 out.clear();
-                conn.respond(&Response::new(204), &mut out)
-                    .expect("respond");
+                conn.respond(
+                    &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
+                    &mut out,
+                )
+                .expect("respond");
                 return started.elapsed();
             }
             _ => {}

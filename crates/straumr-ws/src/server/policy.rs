@@ -74,12 +74,11 @@ struct WebOrigin<T> {
 impl<'a> WebOrigin<&'a [u8]> {
     fn parse(value: &'a str) -> Option<Self> {
         let origin = Origin::parse(value.as_bytes())?;
-        let transport = if origin.scheme.eq_ignore_ascii_case(b"http") {
-            Transport::Plain
-        } else if origin.scheme.eq_ignore_ascii_case(b"https") {
-            Transport::Tls
-        } else {
-            return None;
+        use straumr_http_core::WebScheme;
+        let scheme = WebScheme::parse(std::str::from_utf8(origin.scheme).ok()?)?;
+        let transport = match scheme {
+            WebScheme::Http | WebScheme::Https => scheme.transport(),
+            WebScheme::Ws | WebScheme::Wss => return None,
         };
         Some(Self {
             transport,
@@ -315,7 +314,7 @@ impl<'a> Decision<'a> {
     /// ```
     /// use straumr_ws::{ConfigError, ServerHandshake};
     ///
-    /// let h = ServerHandshake::from_request("GET", "/", [
+    /// let h = ServerHandshake::from_request(&straumr_ws::Method::GET, "/", [
     ///     ("Host", &b"a"[..]), ("Upgrade", b"websocket"), ("Connection", b"Upgrade"),
     ///     ("Sec-WebSocket-Version", b"13"), ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ=="),
     /// ])?;
@@ -361,7 +360,7 @@ impl<'a> Decision<'a> {
     /// ```
     /// use straumr_ws::{AcceptPolicy, ServerHandshake};
     ///
-    /// let h = ServerHandshake::from_request("GET", "/", [
+    /// let h = ServerHandshake::from_request(&straumr_ws::Method::GET, "/", [
     ///     ("Host", &b"a"[..]), ("Upgrade", b"websocket"), ("Connection", b"Upgrade"),
     ///     ("Sec-WebSocket-Version", b"13"), ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ=="),
     ///     ("Sec-WebSocket-Protocol", b"chat"), ("Origin", b"http://a"),
@@ -395,7 +394,7 @@ impl<'a> Decision<'a> {
     /// ```
     /// use straumr_ws::ServerHandshake;
     ///
-    /// let h = ServerHandshake::from_request("GET", "/", [
+    /// let h = ServerHandshake::from_request(&straumr_ws::Method::GET, "/", [
     ///     ("Host", &b"a"[..]), ("Upgrade", b"websocket"), ("Connection", b"Upgrade"),
     ///     ("Sec-WebSocket-Version", b"13"), ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ=="),
     /// ])?;
@@ -588,7 +587,7 @@ impl AcceptPolicy {
     /// ```
     /// use straumr_ws::{AcceptPolicy, Endpoint, RequestRefusal, ServerHandshake, Transport};
     ///
-    /// let h = ServerHandshake::from_request("GET", "/", [
+    /// let h = ServerHandshake::from_request(&straumr_ws::Method::GET, "/", [
     ///     ("Host", &b"chat.example"[..]), ("Upgrade", b"websocket"), ("Connection", b"Upgrade"),
     ///     ("Sec-WebSocket-Version", b"13"), ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ=="),
     ///     ("Origin", b"http://chat.example"),
@@ -705,7 +704,7 @@ impl AcceptPolicy {
     /// ```
     /// use straumr_ws::{AcceptPolicy, RequestRefusal, ServerHandshake};
     ///
-    /// let h = ServerHandshake::from_request("GET", "/", [
+    /// let h = ServerHandshake::from_request(&straumr_ws::Method::GET, "/", [
     ///     ("Host", &b"chat.example"[..]), ("Upgrade", b"websocket"), ("Connection", b"Upgrade"),
     ///     ("Sec-WebSocket-Version", b"13"), ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ=="),
     ///     ("Origin", b"https://chat.example"), ("Sec-WebSocket-Protocol", b"v1, v2"),
@@ -829,7 +828,7 @@ mod tests {
         if let Some(o) = origin {
             fields.push(("Origin", o.as_bytes()));
         }
-        ServerHandshake::from_request("GET", "/", fields).unwrap()
+        ServerHandshake::from_request(&crate::Method::GET, "/", fields).unwrap()
     }
 
     #[test]
@@ -927,10 +926,18 @@ mod tests {
     #[test]
     fn test_write_refusal_statuses() {
         let mut out = Vec::new();
-        write_refusal(429, None, &mut out).unwrap();
+        write_refusal(
+            straumr_http_core::RefusalStatus::TOO_MANY_REQUESTS,
+            None,
+            &mut out,
+        );
         assert!(out.starts_with(b"HTTP/1.1 429 Too Many Requests\r\n"));
         out.clear();
-        write_refusal(499, None, &mut out).unwrap();
+        write_refusal(
+            straumr_http_core::RefusalStatus::new(499).unwrap(),
+            None,
+            &mut out,
+        );
         assert!(out.starts_with(b"HTTP/1.1 499 \r\n"));
         for error in [
             RequestRefusal::MissingUpgrade,
@@ -942,16 +949,11 @@ mod tests {
             let mut out = Vec::new();
             error.write_response(&mut out);
             let status = error.status();
-            let reason = straumr_http_core::reason_phrase(status);
+            let reason = status.as_status().reason();
             assert!(out.starts_with(format!("HTTP/1.1 {status} {reason}\r\n").as_bytes()));
         }
         for bad in [0, 101, 399, 600] {
-            let mut out = Vec::new();
-            assert_eq!(
-                write_refusal(bad, None, &mut out),
-                Err(ConfigError::InvalidStatus)
-            );
-            assert!(out.is_empty());
+            assert!(straumr_http_core::RefusalStatus::new(bad).is_none());
         }
     }
 

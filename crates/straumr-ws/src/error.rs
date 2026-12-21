@@ -251,7 +251,7 @@ impl core::error::Error for WsError {}
 ///
 /// let headers = [("Host", &b"a"[..]), ("Upgrade", b"websocket"), ("Connection", b"Upgrade"),
 ///                ("Sec-WebSocket-Version", b"8"), ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ==")];
-/// let err = ServerHandshake::from_request("GET", "/", headers).unwrap_err();
+/// let err = ServerHandshake::from_request(&straumr_ws::Method::GET, "/", headers).unwrap_err();
 /// assert_eq!(err, RequestRefusal::UnsupportedVersion);
 /// assert_eq!(err.status(), 426);
 /// ```
@@ -340,11 +340,11 @@ impl RequestRefusal {
     /// assert_eq!(straumr_ws::RequestRefusal::OriginRefused.status(), 403);
     /// ```
     #[must_use]
-    pub const fn status(&self) -> u16 {
+    pub const fn status(&self) -> straumr_http_core::RefusalStatus {
         match self {
-            Self::UnsupportedVersion => 426,
-            Self::HeadTooLarge => 431,
-            Self::OriginRefused | Self::HostRefused => 403,
+            Self::UnsupportedVersion => straumr_http_core::RefusalStatus::UPGRADE_REQUIRED,
+            Self::HeadTooLarge => straumr_http_core::RefusalStatus::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            Self::OriginRefused | Self::HostRefused => straumr_http_core::RefusalStatus::FORBIDDEN,
             Self::NotGet
             | Self::MalformedHead
             | Self::InvalidHost
@@ -355,7 +355,7 @@ impl RequestRefusal {
             | Self::InvalidKey
             | Self::InvalidProtocol
             | Self::UnexpectedBody
-            | Self::ProtocolRequired => 400,
+            | Self::ProtocolRequired => straumr_http_core::RefusalStatus::BAD_REQUEST,
         }
     }
 
@@ -373,8 +373,7 @@ impl RequestRefusal {
     /// ```
     pub fn write_response(&self, out: &mut Vec<u8>) {
         let status = self.status();
-        straumr_http_core::status::write_refusal_head(out, status)
-            .expect("request refusals are 4xx or 5xx");
+        straumr_http_core::status::write_refusal_head(out, status);
         if status == 426 {
             // budget: fixed
             out.extend_from_slice(b"sec-websocket-version: 13\r\n");
@@ -445,10 +444,6 @@ pub enum ConfigError {
     InvalidProtocol,
     /// An extra handshake header has a reserved name or invalid syntax.
     InvalidExtraHeader,
-    /// Refusal status must be between 400 and 599.
-    InvalidStatus,
-    /// Proxy authorization cannot be sent to the WebSocket server.
-    ProxyCredentialToServer,
     /// The handshake has no opening nonce.
     MissingNonce,
 }
@@ -461,10 +456,6 @@ impl fmt::Display for ConfigError {
             Self::InvalidTarget => f.write_str("invalid request target"),
             Self::InvalidProtocol => f.write_str("invalid or unoffered subprotocol"),
             Self::InvalidExtraHeader => f.write_str("reserved or malformed extra handshake header"),
-            Self::InvalidStatus => f.write_str("refusal status must be between 400 and 599"),
-            Self::ProxyCredentialToServer => {
-                f.write_str("proxy authorization cannot be sent to the WebSocket server")
-            }
             Self::MissingNonce => f.write_str("the handshake has no opening nonce"),
         }
     }
@@ -716,9 +707,12 @@ mod tests {
             "close reason over 123 bytes"
         );
         assert!(
-            Error::Refused(crate::Refusal::new(404, []))
-                .to_string()
-                .contains("404")
+            Error::Refused(crate::Refusal::new(
+                straumr_http_core::status::NOT_FOUND,
+                []
+            ))
+            .to_string()
+            .contains("404")
         );
         assert_eq!(RequestRefusal::UnsupportedVersion.status(), 426);
     }

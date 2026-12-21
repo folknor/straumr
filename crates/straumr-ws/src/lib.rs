@@ -50,7 +50,7 @@
 //! let policy = AcceptPolicy::new()
 //!     .with_protocols(&["jmap"])?
 //!     .with_limits(Limits::new().with_max_message(64 * 1024));
-//! let handshake = ServerHandshake::from_request("GET", "/ws", headers)?;
+//! let handshake = ServerHandshake::from_request(&straumr_ws::Method::GET, "/ws", headers)?;
 //! let decision = policy.check(&handshake)?; // Origin, Host, subprotocol
 //! for (name, value) in decision.response_fields() {
 //!     // Add each to a `101 Switching Protocols` response.
@@ -115,6 +115,9 @@ mod server;
 pub mod tokio;
 mod upgrade;
 mod url;
+
+/// HTTP types used by the handshake adapters.
+pub use straumr_http_core::{Method, RefusalStatus, Status};
 
 pub use client::{ClientHandshake, ClientOpening, Opened, OpeningResponse};
 pub use close::{CloseCode, CloseFrame, OwnedCloseFrame};

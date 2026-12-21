@@ -172,7 +172,11 @@ fn test_connection_is_dead_after_an_error() {
     assert!(matches!(conn.poll(), Ok(ServerEvent::Closed)));
     assert!(matches!(conn.poll(), Ok(ServerEvent::Closed)));
     let mut out = Vec::new();
-    conn.respond(&Response::new(400), &mut out).unwrap();
+    conn.respond(
+        &Response::new(straumr_http_core::FinalStatus::BAD_REQUEST),
+        &mut out,
+    )
+    .unwrap();
     assert!(out.windows(17).any(|w| w == b"connection: close"));
     assert!(matches!(conn.poll(), Ok(ServerEvent::Closed)));
 }
@@ -203,38 +207,40 @@ fn test_outgoing_messages_cannot_inject_framing() {
     let mut out = Vec::new();
     for (bad, expected) in [
         (
-            Response::new(200).header("x", "a\r\nContent-Length: 0"),
+            Response::new(straumr_http_core::FinalStatus::OK).header("x", "a\r\nContent-Length: 0"),
             UsageError::BareCr,
         ),
         (
-            Response::new(200).header("x", "a\nb"),
+            Response::new(straumr_http_core::FinalStatus::OK).header("x", "a\nb"),
             UsageError::InvalidHeaderValue,
         ),
         (
-            Response::new(200).header("Transfer-Encoding", "chunked"),
+            Response::new(straumr_http_core::FinalStatus::OK)
+                .header("Transfer-Encoding", "chunked"),
             UsageError::ReservedHeader,
         ),
         (
-            Response::new(200).header("Content-Length", "1"),
+            Response::new(straumr_http_core::FinalStatus::OK).header("Content-Length", "1"),
             UsageError::ReservedHeader,
         ),
         (
-            Response::new(200).header("Connection", "keep-alive"),
+            Response::new(straumr_http_core::FinalStatus::OK).header("Connection", "keep-alive"),
             UsageError::ReservedHeader,
         ),
         (
-            Response::new(200).header("Upgrade", "x"),
+            Response::new(straumr_http_core::FinalStatus::OK).header("Upgrade", "x"),
             UsageError::ReservedHeader,
         ),
         (
-            Response::new(200).header("x\r\ny", "1"),
+            Response::new(straumr_http_core::FinalStatus::OK).header("x\r\ny", "1"),
             UsageError::InvalidHeaderName,
         ),
     ] {
         assert_eq!(conn.respond(&bad, &mut out), Err(expected), "{bad:?}");
         assert!(out.is_empty(), "nothing is written for a refused response");
     }
-    conn.respond(&Response::new(200), &mut out).unwrap();
+    conn.respond(&Response::new(straumr_http_core::FinalStatus::OK), &mut out)
+        .unwrap();
 }
 
 /// T-22, response splitting and CRLF injection through the builders: a CR,
@@ -254,9 +260,6 @@ fn test_builder_injection_is_refused_and_writes_nothing() {
         (Request::get("/a\r\nX: y"), UsageError::InvalidTarget),
         (Request::get("/a\nX: y"), UsageError::InvalidTarget),
         (Request::get("/a b"), UsageError::InvalidTarget),
-        (Request::new("GET\r\n", "/"), UsageError::InvalidMethod),
-        (Request::new("GET /x", "/"), UsageError::InvalidMethod),
-        (Request::new("G\nET", "/"), UsageError::InvalidMethod),
         (
             Request::get("/").header("x", "a\r\nX-Injected: 1"),
             UsageError::BareCr,
@@ -296,7 +299,7 @@ fn test_builder_injection_is_refused_and_writes_nothing() {
         (b"a\nX-Injected: 1", UsageError::InvalidHeaderValue),
         (b"a\r\nX-Injected: 1", UsageError::BareCr),
     ] {
-        let response = Response::new(200).header("x-value", value);
+        let response = Response::new(straumr_http_core::FinalStatus::OK).header("x-value", value);
         assert_eq!(
             conn.respond(&response, &mut out),
             Err(expected),
@@ -305,7 +308,8 @@ fn test_builder_injection_is_refused_and_writes_nothing() {
         );
         assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
     }
-    conn.respond(&Response::new(200), &mut out).unwrap();
+    conn.respond(&Response::new(straumr_http_core::FinalStatus::OK), &mut out)
+        .unwrap();
     assert!(out.starts_with(b"HTTP/1.1 200 OK\r\n"));
 }
 

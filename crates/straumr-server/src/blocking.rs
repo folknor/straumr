@@ -33,28 +33,28 @@
 //!     };
 //!     Server::bind("127.0.0.1:8080", config)?.serve_with_context(move |head, _| {
 //!         match head.content_length() {
-//!             None => return Decision::Respond(Response::new(411)),
-//!             Some(n) if n > 1024 => return Decision::Respond(Response::new(413)),
+//!             None => return Decision::Respond(Response::new(straumr_server::FinalStatus::LENGTH_REQUIRED)),
+//!             Some(n) if n > 1024 => return Decision::Respond(Response::new(straumr_server::FinalStatus::CONTENT_TOO_LARGE)),
 //!             _ => {}
 //!         }
 //!         let queue = queue.clone();
 //!         Decision::ReadBody(move |body: Result<Vec<u8>, BodyError>, ctx: &Context<'_>| {
 //!             let bytes = match body {
 //!                 Ok(bytes) => bytes,
-//!                 Err(BodyError::Timeout) => return Ok(Response::new(408)),
-//!                 Err(_) => return Ok(Response::new(400)),
+//!                 Err(BodyError::Timeout) => return Ok(Response::new(straumr_server::FinalStatus::REQUEST_TIMEOUT)),
+//!                 Err(_) => return Ok(Response::new(straumr_server::FinalStatus::BAD_REQUEST)),
 //!             };
 //!             ctx.check()?;
 //!             let (sender, receiver) = mpsc::channel();
 //!             let deadline = Instant::now() + Duration::from_secs(60);
 //!             // This example permits jobs to finish after the waiter leaves.
 //!             if queue.try_send((bytes, sender)).is_err() {
-//!                 return Ok(Response::new(503));
+//!                 return Ok(Response::new(straumr_server::FinalStatus::SERVICE_UNAVAILABLE));
 //!             }
 //!             Ok(match ctx.wait(&receiver, deadline)? {
 //!                 Wait::Ready(reply) => reply,
-//!                 Wait::Closed => Response::new(500),
-//!                 Wait::Expired => Response::new(504),
+//!                 Wait::Closed => Response::new(straumr_server::FinalStatus::INTERNAL_SERVER_ERROR),
+//!                 Wait::Expired => Response::new(straumr_server::FinalStatus::GATEWAY_TIMEOUT),
 //!             })
 //!         })
 //!     })
@@ -385,7 +385,7 @@ impl Driver {
         let deadline = self.io.write_deadline();
         let mut out = Vec::new();
         let date = self.io.date();
-        let candidate = if response.body_bytes().is_none() || response.status() < 200 {
+        let candidate = if response.body_bytes().is_none() || response.status() == 101 {
             Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 BufferedFinalRequired,

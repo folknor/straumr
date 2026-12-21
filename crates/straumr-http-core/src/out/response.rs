@@ -28,18 +28,18 @@ use core::fmt;
 /// ```
 /// use straumr_http_core::Response;
 ///
-/// let ok = Response::text(200, "hello");
+/// let ok = Response::text(straumr_http_core::FinalStatus::OK, "hello");
 /// assert_eq!(ok.status(), 200);
 ///
-/// let asset = Response::new(200)
+/// let asset = Response::new(straumr_http_core::FinalStatus::OK)
 ///     .header("content-type", "text/css")
 ///     .header("cache-control", "max-age=31536000, immutable")
 ///     .body(&b"body { margin: 0 }"[..]);
 /// assert_eq!(asset.header_value("content-type"), Some(&b"text/css"[..]));
 /// ```
 #[derive(Clone, PartialEq, Eq)]
-pub struct Response {
-    status: u16,
+pub struct Response<S = crate::FinalStatus> {
+    status: S,
     fields: FieldBlock,
     pub(crate) body: OutBody,
     pub(crate) close: bool,
@@ -51,17 +51,24 @@ pub struct Response {
 impl Response {
     /// A response with this status, no extra headers, and an empty body.
     ///
-    /// The status is validated when the response is written (`100..=599`,
-    /// and only `101` among the 1xx codes).
-    ///
     /// # Examples
     ///
     /// ```
-    /// let r = straumr_http_core::Response::new(204);
+    /// let r = straumr_http_core::Response::new(straumr_http_core::FinalStatus::NO_CONTENT);
     /// assert_eq!(r.status(), 204);
     /// ```
     #[must_use]
-    pub fn new(status: u16) -> Self {
+    pub fn new(status: crate::FinalStatus) -> Self {
+        Self::empty(status)
+    }
+
+    pub fn informational(status: crate::InterimStatus) -> Response<crate::InterimStatus> {
+        Response::empty(status)
+    }
+}
+
+impl<S: Copy> Response<S> {
+    fn empty(status: S) -> Self {
         Self {
             status,
             fields: FieldBlock::default(),
@@ -72,17 +79,19 @@ impl Response {
             error: None,
         }
     }
+}
 
+impl Response {
     /// A `text/plain; charset=utf-8` response with `text` as its body.
     ///
     /// # Examples
     ///
     /// ```
-    /// let r = straumr_http_core::Response::text(404, "no such page");
+    /// let r = straumr_http_core::Response::text(straumr_http_core::FinalStatus::NOT_FOUND, "no such page");
     /// assert_eq!(r.body_bytes(), Some(&b"no such page"[..]));
     /// ```
     #[must_use]
-    pub fn text(status: u16, text: &str) -> Self {
+    pub fn text(status: crate::FinalStatus, text: &str) -> Self {
         Self::new(status)
             .header("content-type", "text/plain; charset=utf-8")
             .body(text.as_bytes().to_vec())
@@ -140,7 +149,7 @@ impl Response {
     /// ```
     #[must_use]
     pub fn switching_protocols(protocol: &str) -> Self {
-        let mut r = Self::new(101);
+        let mut r = Self::new(crate::FinalStatus::SWITCHING_PROTOCOLS);
         r.upgrade = true;
         if let Err(e) = check_upgrade_protocol(protocol.as_bytes()) {
             r.error = Some(e);
@@ -149,7 +158,9 @@ impl Response {
         r.error = r.fields.push_upgrade(protocol).err();
         r
     }
+}
 
+impl<S: Copy> Response<S> {
     /// Adds a header field. The name must be a token and the value may not
     /// contain control characters other than tab, nor leading or trailing
     /// whitespace. The framing and hop-by-hop fields (`content-length`,
@@ -163,7 +174,7 @@ impl Response {
     /// ```
     /// use straumr_http_core::{UsageError, Response, ServerConn};
     ///
-    /// let bad = Response::new(200).header("content-length", "5");
+    /// let bad = Response::new(straumr_http_core::FinalStatus::OK).header("content-length", "5");
     /// let mut conn = ServerConn::new();
     /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     /// let _ = conn.poll();
@@ -191,7 +202,7 @@ impl Response {
     ///
     /// ```
     /// static PAGE: &[u8] = b"<!doctype html><title>x</title>";
-    /// let r = straumr_http_core::Response::new(200).body(PAGE);
+    /// let r = straumr_http_core::Response::new(straumr_http_core::FinalStatus::OK).body(PAGE);
     /// assert_eq!(r.body_bytes(), Some(PAGE));
     /// ```
     #[must_use]
@@ -211,7 +222,7 @@ impl Response {
     /// # Examples
     ///
     /// ```
-    /// let r = straumr_http_core::Response::new(200).chunked();
+    /// let r = straumr_http_core::Response::new(straumr_http_core::FinalStatus::OK).chunked();
     /// assert_eq!(r.body_bytes(), None);
     /// ```
     #[must_use]
@@ -226,7 +237,7 @@ impl Response {
     /// # Examples
     ///
     /// ```
-    /// let r = straumr_http_core::Response::new(200).content_length(1 << 20);
+    /// let r = straumr_http_core::Response::new(straumr_http_core::FinalStatus::OK).content_length(1 << 20);
     /// assert_eq!(r.body_bytes(), None);
     /// ```
     #[must_use]
@@ -241,7 +252,7 @@ impl Response {
     /// # Examples
     ///
     /// ```
-    /// let r = straumr_http_core::Response::new(503).close();
+    /// let r = straumr_http_core::Response::new(straumr_http_core::FinalStatus::SERVICE_UNAVAILABLE).close();
     /// assert!(r.closes());
     /// ```
     #[must_use]
@@ -260,15 +271,15 @@ impl Response {
     /// ```
     /// use straumr_http_core::Response;
     ///
-    /// let mut r = Response::new(200).header("x-request", "1").close();
-    /// r.clear(204);
+    /// let mut r = Response::new(straumr_http_core::FinalStatus::OK).header("x-request", "1").close();
+    /// r.clear(straumr_http_core::FinalStatus::NO_CONTENT);
     /// assert_eq!(r.status(), 204);
     /// assert_eq!(r.header_value("x-request"), None);
     /// assert!(!r.closes());
     /// r = r.header("x-request", "2"); // reuses the field storage
     /// assert_eq!(r.header_value("x-request"), Some(&b"2"[..]));
     /// ```
-    pub fn clear(&mut self, status: u16) {
+    pub fn clear(&mut self, status: S) {
         self.status = status;
         self.fields.clear();
         self.body = OutBody::Full(Cow::Borrowed(&[]));
@@ -283,10 +294,10 @@ impl Response {
     /// # Examples
     ///
     /// ```
-    /// assert_eq!(straumr_http_core::Response::new(418).status(), 418);
+    /// assert_eq!(straumr_http_core::Response::new(straumr_http_core::FinalStatus::new(418).unwrap()).status(), 418);
     /// ```
     #[must_use]
-    pub fn status(&self) -> u16 {
+    pub fn status(&self) -> S {
         self.status
     }
 
@@ -295,7 +306,7 @@ impl Response {
     /// # Examples
     ///
     /// ```
-    /// assert!(!straumr_http_core::Response::new(200).closes());
+    /// assert!(!straumr_http_core::Response::new(straumr_http_core::FinalStatus::OK).closes());
     /// ```
     #[must_use]
     pub fn closes(&self) -> bool {
@@ -307,7 +318,7 @@ impl Response {
     /// # Examples
     ///
     /// ```
-    /// assert_eq!(straumr_http_core::Response::new(200).body_bytes(), Some(&[][..]));
+    /// assert_eq!(straumr_http_core::Response::new(straumr_http_core::FinalStatus::OK).body_bytes(), Some(&[][..]));
     /// ```
     #[must_use]
     pub fn body_bytes(&self) -> Option<&[u8]> {
@@ -324,7 +335,7 @@ impl Response {
     /// # Examples
     ///
     /// ```
-    /// let r = straumr_http_core::Response::new(200).header("x-id", "7");
+    /// let r = straumr_http_core::Response::new(straumr_http_core::FinalStatus::OK).header("x-id", "7");
     /// assert_eq!(r.header_value("X-ID"), Some(&b"7"[..]));
     /// ```
     #[must_use]
@@ -352,7 +363,7 @@ impl Response {
     /// # Examples
     ///
     /// ```
-    /// let r = straumr_http_core::Response::new(200).header("a", "1").header("B", "2");
+    /// let r = straumr_http_core::Response::new(straumr_http_core::FinalStatus::OK).header("a", "1").header("B", "2");
     /// let all: Vec<_> = r.header_fields().collect();
     /// assert_eq!(all, [(&b"a"[..], &b"1"[..]), (&b"B"[..], &b"2"[..])]);
     /// ```
@@ -369,7 +380,7 @@ impl Response {
     /// # Examples
     ///
     /// ```
-    /// let r = straumr_http_core::Response::new(200)
+    /// let r = straumr_http_core::Response::new(straumr_http_core::FinalStatus::OK)
     ///     .header("x-a", "1")
     ///     .header("x-b", "2")
     ///     .header("X-A", "3")
@@ -399,9 +410,9 @@ impl Response {
     /// ```
     /// use straumr_http_core::{OutgoingBody, Response};
     ///
-    /// assert_eq!(Response::text(200, "hi").outgoing_body(), OutgoingBody::Full(2));
-    /// assert_eq!(Response::new(200).content_length(9).outgoing_body(), OutgoingBody::Length(9));
-    /// assert_eq!(Response::new(200).chunked().outgoing_body(), OutgoingBody::Chunked);
+    /// assert_eq!(Response::text(straumr_http_core::FinalStatus::OK, "hi").outgoing_body(), OutgoingBody::Full(2));
+    /// assert_eq!(Response::new(straumr_http_core::FinalStatus::OK).content_length(9).outgoing_body(), OutgoingBody::Length(9));
+    /// assert_eq!(Response::new(straumr_http_core::FinalStatus::OK).chunked().outgoing_body(), OutgoingBody::Chunked);
     /// ```
     #[must_use]
     pub fn outgoing_body(&self) -> OutgoingBody {
@@ -418,10 +429,10 @@ impl Response {
     /// # Examples
     ///
     /// ```
-    /// let mut r = straumr_http_core::Response::text(200, "hi");
+    /// let mut r = straumr_http_core::Response::text(straumr_http_core::FinalStatus::OK, "hi");
     /// assert_eq!(r.take_body().as_deref(), Some(&b"hi"[..]));
     /// assert_eq!(r.body_bytes(), Some(&[][..]));
-    /// assert_eq!(straumr_http_core::Response::new(200).chunked().take_body(), None);
+    /// assert_eq!(straumr_http_core::Response::new(straumr_http_core::FinalStatus::OK).chunked().take_body(), None);
     /// ```
     pub fn take_body(&mut self) -> Option<Cow<'static, [u8]>> {
         match &mut self.body {
@@ -451,7 +462,7 @@ impl Response {
 
 /// Shows status, fields, body size, and flags; the values of credential
 /// fields (`set-cookie` above all) are replaced by `<redacted N bytes>`.
-impl fmt::Debug for Response {
+impl<S: fmt::Debug> fmt::Debug for Response<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Response")
             .field("status", &self.status)
@@ -472,25 +483,31 @@ mod tests {
     #[test]
     fn test_response_refuses_reserved_and_invalid_headers() {
         assert_eq!(
-            Response::new(200)
+            Response::new(crate::FinalStatus::OK)
                 .header("Transfer-Encoding", "chunked")
                 .error(),
             Some(UsageError::ReservedHeader)
         );
         assert_eq!(
-            Response::new(200).header("bad name", "x").error(),
+            Response::new(crate::FinalStatus::OK)
+                .header("bad name", "x")
+                .error(),
             Some(UsageError::InvalidHeaderName)
         );
         assert_eq!(
-            Response::new(200).header("x", "a\r\nInjected: 1").error(),
+            Response::new(crate::FinalStatus::OK)
+                .header("x", "a\r\nInjected: 1")
+                .error(),
             Some(UsageError::BareCr)
         );
         assert_eq!(
-            Response::new(200).header("x", " padded").error(),
+            Response::new(crate::FinalStatus::OK)
+                .header("x", " padded")
+                .error(),
             Some(UsageError::InvalidHeaderValue)
         );
         // The first error sticks.
-        let r = Response::new(200)
+        let r = Response::new(crate::FinalStatus::OK)
             .header("a b", "1")
             .header("connection", "close");
         assert_eq!(r.error(), Some(UsageError::InvalidHeaderName));
@@ -536,13 +553,16 @@ mod tests {
             Response::switching_protocols("foo/").error(),
             Some(UsageError::InvalidHeaderValue)
         );
-        assert_eq!(Response::new(200).upgrade_protocol(), None);
+        assert_eq!(
+            Response::new(crate::FinalStatus::OK).upgrade_protocol(),
+            None
+        );
     }
 
     /// Threat T-35: credential values never reach `Debug` output.
     #[test]
     fn test_debug_redacts_credential_fields() {
-        let r = Response::new(200)
+        let r = Response::new(crate::FinalStatus::OK)
             .header("Set-Cookie", "sid=s3cr3t; HttpOnly")
             .header("x-trace", "visible");
         let shown = alloc::format!("{r:?}");

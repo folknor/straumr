@@ -10,9 +10,16 @@ fn retry_fixtures() {
         Rule::new(
             1,
             |r| r.head.view().query() == Some("q=3"),
-            |_| Response::new(429).header("retry-after", "1"),
+            |_| {
+                Response::new(straumr_server::FinalStatus::TOO_MANY_REQUESTS)
+                    .header("retry-after", "1")
+            },
         ),
-        Rule::new(1, |_| true, |_| Response::text(200, "ok")),
+        Rule::new(
+            1,
+            |_| true,
+            |_| Response::text(straumr_server::FinalStatus::OK, "ok"),
+        ),
     ])
     .unwrap();
     assert!(!server.verified());
@@ -31,7 +38,11 @@ fn retry_fixtures() {
 #[test]
 fn retention_limit_preserves_rule_matching() {
     let stub = Stub::start_with_retention(
-        vec![Rule::new(2, |_| true, |_| Response::new(204))],
+        vec![Rule::new(
+            2,
+            |_| true,
+            |_| Response::new(straumr_server::FinalStatus::NO_CONTENT),
+        )],
         Default::default(),
         1,
     )
@@ -98,7 +109,7 @@ fn streamed_and_cut_off_responses() {
                     && call.body == b"data"
             },
             move |_| {
-                let reply = Reply::new(Response::new(200))
+                let reply = Reply::new(Response::new(straumr_server::FinalStatus::OK))
                     .stream(length, [b"abc".to_vec(), b"def".to_vec()]);
                 match cut {
                     Some(n) => reply.cut_off(n),
@@ -141,7 +152,7 @@ fn reset_instead_of_a_fin() {
             |_| true,
             move |_| match cut {
                 None => Reply::disconnect().reset(),
-                Some(n) => Reply::new(Response::new(200))
+                Some(n) => Reply::new(Response::new(straumr_server::FinalStatus::OK))
                     .stream(Some(6), [b"abcdef".to_vec()])
                     .cut_off(n)
                     .reset(),
@@ -180,7 +191,7 @@ fn delays_head_and_each_chunk() {
         1,
         |_| true,
         move |_| {
-            Reply::new(Response::new(200))
+            Reply::new(Response::new(straumr_server::FinalStatus::OK))
                 .stream(Some(2), [vec![b'a'], vec![b'b']])
                 .head_delay(delay)
                 .chunk_delay(delay)
@@ -256,7 +267,7 @@ fn close_delimited_stream_and_invalid_head_use_only_the_selected_body() {
             2,
             |call| call.body == b"ok",
             |call| {
-                let mut response = Response::new(200);
+                let mut response = Response::new(straumr_server::FinalStatus::OK);
                 if call.head.view().path() == "/bad" {
                     response = response.header("content-length", "7");
                 }
@@ -291,7 +302,7 @@ fn stub_uses_driver_expectation_policy_and_date() {
             vec![Rule::new(
                 1,
                 |r| r.head.view().has_unknown_expectation(),
-                |_| Response::new(204),
+                |_| Response::new(straumr_server::FinalStatus::NO_CONTENT),
             )]
         } else {
             Vec::new()
@@ -331,7 +342,11 @@ fn stub_uses_driver_expectation_policy_and_date() {
 fn stub_keeps_alive_and_sends_continue_before_collection() {
     use straumr_server::blocking::Config;
     let stub = Stub::start_with_config(
-        vec![Rule::new(2, |_| true, |_| Response::new(204))],
+        vec![Rule::new(
+            2,
+            |_| true,
+            |_| Response::new(straumr_server::FinalStatus::NO_CONTENT),
+        )],
         Config {
             exchange: straumr_server::ExchangeConfig {
                 keep_alive: true,
@@ -372,7 +387,10 @@ fn connection_deadline_bounds_scripted_delay() {
         vec![Rule::scripted(
             1,
             |_| true,
-            |_| Reply::new(Response::new(204)).head_delay(Duration::from_millis(300)),
+            |_| {
+                Reply::new(Response::new(straumr_server::FinalStatus::NO_CONTENT))
+                    .head_delay(Duration::from_millis(300))
+            },
         )],
         Config {
             transport: straumr_server::TransportConfig {

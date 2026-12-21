@@ -245,7 +245,7 @@ impl Client {
 
     async fn acquire(
         &self,
-        url: &Url,
+        host: &OriginHost,
         total: Instant,
         route: Route,
         origin: &Arc<url::Origin>,
@@ -254,6 +254,7 @@ impl Client {
         let started = cfg.clock.now_on(self.driver);
         let end = after(started, cfg.connect_timeout).min(total);
         let deadline = Deadline::new(end, cfg.clock.as_ref(), self.driver);
+        let url = host.url();
         let partition =
             if matches!(route, Route::Configured(_)) && cfg.connector.path_dependent(url) {
                 RoutePartition::Path(url.path().to_owned())
@@ -269,7 +270,7 @@ impl Client {
             Checkout::Dial(ticket, permit) => (ticket, permit),
         };
         let target = Target {
-            url: url.clone(),
+            origin: host.clone(),
             deadline: end,
             address: match route {
                 Route::Configured(addr) | Route::Loopback(addr) => addr,
@@ -277,7 +278,7 @@ impl Client {
             protocol: cfg.protocol,
             keepalive: cfg.tcp_keepalive,
             driver: self.driver,
-            tunnel: false,
+            requirement: RouteRequirement::Any,
         };
         let (connector, resolver): (&dyn Connector, _) = match route {
             Route::Loopback(_) => (&Tcp, None),
@@ -342,11 +343,13 @@ impl Client {
             }
             let sent = admitted.sent();
             let reserve = self
-                .acquire(&sent.url, end, admitted.route, &hop.origin)
+                .acquire(&admitted.host, end, admitted.route, &hop.origin)
                 .await?;
             let pipe = Arc::new(session::Pipe::default());
             hop.pipe = Some(Arc::clone(&pipe));
-            let (mut head, reader) = reserve.start(admitted.request, end, pipe).await?;
+            let (mut head, reader) = reserve
+                .start(admitted.request, admitted.host, end, pipe)
+                .await?;
             let expected = sent.expected(&head)?;
             let redirect_refused = match hop.redirects.next(&sent, &hop.origin, &mut head)? {
                 RedirectStep::Final => None,
@@ -376,7 +379,7 @@ impl Client {
                 origin: Arc::clone(&hop.origin),
                 stream: hop.stream(),
                 redirected: hop.redirects.followed > 0,
-                status: head.status,
+                status: head.status.into(),
                 url: sent.url,
                 protocol: head.protocol,
                 headers: head.headers,

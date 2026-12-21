@@ -73,7 +73,7 @@ pub fn plan(
         return Plan::PreconditionFailed;
     }
 
-    let retrieval = matches!(h.method(), Method::Get | Method::Head);
+    let retrieval = matches!(h.method(), Method::GET | Method::HEAD);
     if h.header("if-none-match").is_some() {
         if tags(h, "if-none-match", tag, false) {
             return if retrieval {
@@ -90,7 +90,7 @@ pub fn plan(
         return Plan::NotModified;
     }
 
-    let Some(len) = len.filter(|_| h.method() == Method::Get) else {
+    let Some(len) = len.filter(|_| h.method() == Method::GET) else {
         return Plan::Full;
     };
     let mut if_range = h.header_all("if-range");

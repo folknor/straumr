@@ -1,44 +1,12 @@
 //! Socket-free decisions for one request and the redirect chain it belongs to.
 use super::*;
-use straumr_http_core::status;
+use straumr_http_core::Status;
 
 fn can_forward_cross_origin(value: &HeaderValue) -> bool {
     !value.is_sensitive()
 }
 
-/// The reason a caller-supplied request header is reserved. Available as
-/// the source of an [ErrorKind::Invalid] error during request admission.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ReservedHeader {
-    Framing,
-    HopByHop,
-    Routing,
-    Expectation,
-    ProxyCredential,
-}
-
-impl ReservedHeader {
-    fn classify(name: &HeaderName) -> Option<Self> {
-        match *name {
-            HOST => Some(Self::Routing),
-            EXPECT => Some(Self::Expectation),
-            PROXY_AUTHORIZATION => Some(Self::ProxyCredential),
-            CONTENT_LENGTH | TRANSFER_ENCODING => Some(Self::Framing),
-            _ if straumr_http_core::fields::is_h1_managed_field(name.as_str()) => {
-                Some(Self::HopByHop)
-            }
-            _ => None,
-        }
-    }
-}
-
-impl std::fmt::Display for ReservedHeader {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "reserved HTTP request header ({self:?})")
-    }
-}
-
-impl std::error::Error for ReservedHeader {}
+pub use straumr_http_core::fields::ReservedHeader;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Route {
@@ -51,6 +19,7 @@ pub(super) enum Route {
 pub(super) struct Admitted {
     pub request: Request,
     pub route: Route,
+    pub host: OriginHost,
     decoded_limit: DecodedBytes,
     decode: decode::Plan,
 }
@@ -58,22 +27,21 @@ pub(super) struct Admitted {
 pub(super) struct RequestPolicy;
 
 impl RequestPolicy {
-    fn route(url: &Url, cfg: &Config) -> Result<Route> {
+    fn route(endpoint: &OriginHost, cfg: &Config) -> Result<Route> {
+        let url = endpoint.url();
         let invalid = Error::new(ErrorKind::Invalid);
         let host = url.host_str().ok_or_else(|| invalid.clone())?;
         let pin = cfg.addresses.get(host).copied();
         match (url.scheme(), cfg.scheme_policy) {
             ("https", _) | ("http", SchemePolicy::Any) => Ok(Route::Configured(pin)),
             ("http", SchemePolicy::HttpsOrLoopback) => {
-                let literal = match url.host() {
-                    Some(url::Host::Domain(name)) if socket::loopback_name(name) => None,
-                    Some(url::Host::Ipv4(ip)) => Some(std::net::IpAddr::V4(ip)),
-                    Some(url::Host::Ipv6(ip)) => Some(ip.to_canonical()),
-                    _ => return Err(invalid),
+                use straumr_http_core::grammar::Loopback;
+                let literal = match endpoint.loopback() {
+                    Some(Loopback::Localhost) => None,
+                    Some(Loopback::Literal(ip)) => Some(ip),
+                    None => return Err(invalid),
                 };
-                if literal.is_some_and(|ip| !ip.is_loopback())
-                    || pin.is_some_and(|addr| !addr.ip().to_canonical().is_loopback())
-                {
+                if pin.is_some_and(|addr| !addr.ip().to_canonical().is_loopback()) {
                     return Err(invalid);
                 }
                 let port = url.port_or_known_default().ok_or(invalid)?;
@@ -96,7 +64,12 @@ impl RequestPolicy {
         if let Some(reason) = request.headers.keys().find_map(ReservedHeader::classify) {
             return Err(Error::with_source(ErrorKind::Invalid, reason));
         }
-        let route = Self::route(&request.url, cfg)?;
+        if request.url.as_str().len() > cfg.limits.url_bytes {
+            return Err(Error::new(ErrorKind::Limit));
+        }
+        let host = OriginHost::from_url(request.url.clone())
+            .ok_or_else(|| Error::new(ErrorKind::Invalid))?;
+        let route = Self::route(&host, cfg)?;
         let decode = decode::Plan::prepare(&mut request, cfg.decode)?;
         let headers = &mut request.headers;
         if let Some(agent) = &cfg.user_agent
@@ -108,7 +81,6 @@ impl RequestPolicy {
                 .map_err(|_| Error::new(ErrorKind::Limit))?;
         }
         if headers.len() > cfg.limits.request_fields
-            || request.url.as_str().len() > cfg.limits.url_bytes
             || headers
                 .iter()
                 .try_fold(cfg.limits.request_field_bytes, |left, (k, v)| {
@@ -121,6 +93,7 @@ impl RequestPolicy {
             return Err(Error::new(ErrorKind::Limit));
         }
         Ok(Admitted {
+            host,
             decoded_limit: request
                 .decoded_limit
                 .unwrap_or(DecodedBytes(cfg.body_limit)),
@@ -163,7 +136,7 @@ impl Sent {
         self.decode.expected(head.status, &head.headers)
     }
 
-    pub fn decode(&self, status: StatusCode) -> bool {
+    pub fn decode(&self, status: Status) -> bool {
         self.decode.automatic(status)
     }
 }
@@ -208,7 +181,7 @@ impl RedirectPolicy {
             Redirect::SameOrigin(n) | Redirect::Follow(n) => n.get(),
         };
         let status = head.status.as_u16();
-        if !status::is_redirect(status) {
+        if !head.status.is_redirect() {
             return Ok(RedirectStep::Final);
         }
         let mut locations = head.headers.get_all(LOCATION).iter();
@@ -453,11 +426,11 @@ mod tests {
             let sent = RequestPolicy::admit(req, &Config::default(), false)
                 .unwrap()
                 .sent();
-            assert_eq!(sent.decode(StatusCode::OK), decode);
+            assert_eq!(sent.decode(straumr_http_core::status::OK), decode);
             for status in [
-                StatusCode::PARTIAL_CONTENT,
-                StatusCode::NO_CONTENT,
-                StatusCode::NOT_MODIFIED,
+                straumr_http_core::status::PARTIAL_CONTENT,
+                straumr_http_core::status::NO_CONTENT,
+                straumr_http_core::status::NOT_MODIFIED,
             ] {
                 assert!(!sent.decode(status));
             }
@@ -474,7 +447,7 @@ mod tests {
         let sent = admitted.sent();
         let mut head = session::Head {
             progress: Arc::default(),
-            status: StatusCode::from_u16(status).map_err(|_| Error::new(ErrorKind::Invalid))?,
+            status: Status::new(status).ok_or_else(|| Error::new(ErrorKind::Invalid))?,
             headers: HeaderMap::new(),
             request_headers: admitted.request.headers,
             protocol: Protocol::Http1,
@@ -504,7 +477,7 @@ mod tests {
                 admitted.request.headers[ACCEPT_ENCODING],
                 if explicit { "br" } else { "identity" }
             );
-            assert!(!admitted.sent().decode(StatusCode::OK));
+            assert!(!admitted.sent().decode(straumr_http_core::status::OK));
             let req = if explicit {
                 get()
                     .range(5, None)
@@ -533,7 +506,7 @@ mod tests {
                 next.request.headers[ACCEPT_ENCODING],
                 if explicit { "br" } else { "gzip, br, zstd" }
             );
-            assert!(next.sent().decode(StatusCode::OK));
+            assert!(next.sent().decode(straumr_http_core::status::OK));
         }
     }
 

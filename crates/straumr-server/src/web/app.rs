@@ -58,7 +58,7 @@ impl App {
     /// in the closure. A duplicate route shape is a configuration error.
     pub fn route<F: Future<Output = Reply> + Send + 'static>(
         &mut self,
-        method: &str,
+        method: crate::Method,
         path: &str,
         limit: BodyLimit,
         handler: impl Fn(Request) -> F + Send + Sync + 'static,
@@ -104,7 +104,7 @@ impl App {
         if let Some(failure) = failure.get() {
             // Preserve only deliberate buffered error replies. An upload
             // failure always rules out reuse, streaming and handoff.
-            match (&reply.body, reply.response.status(), &reply.error) {
+            match (&reply.body, reply.response.status().as_u16(), &reply.error) {
                 (ReplyBody::Buffered, 400.., None) => {}
                 _ => {
                     let error = reply.error.take();
@@ -135,14 +135,16 @@ impl App {
     pub(super) fn dispatch(&self, req: &mut Request) -> Result<Next, Box<Response>> {
         let head = req.head.view();
         if head.header("content-encoding").is_some() {
-            return Err(Box::new(Response::new(415)));
+            return Err(Box::new(Response::new(
+                crate::FinalStatus::UNSUPPORTED_MEDIA_TYPE,
+            )));
         }
         let matched = self.routes.resolve(&head).map_err(Box::new)?;
         let RouteEntry { limit, handler } = matched.value;
         let budget = crate::exchange::BodyBudget::streaming(*limit);
         budget
             .admit(head.framing(), req.body.known)
-            .map_err(|_| Box::new(Response::new(413)))?;
+            .map_err(|_| Box::new(Response::new(crate::FinalStatus::CONTENT_TOO_LARGE)))?;
         req.body.budget = budget;
         req.params = Params::from_captures(matched.params);
         Ok(Next {

@@ -5,6 +5,46 @@ use crate::{
     grammar::{check_field_value, is_h2c, is_protocol, is_token, trim_ows},
 };
 
+/// The reason a caller-supplied request header is reserved. Available as
+/// the source of the HTTP client invalid request error during admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReservedHeader {
+    Framing,
+    HopByHop,
+    Routing,
+    Expectation,
+    ProxyCredential,
+}
+
+impl ReservedHeader {
+    pub fn classify(name: &http::HeaderName) -> Option<Self> {
+        Self::for_name(name.as_str())
+    }
+
+    pub fn for_name(name: &str) -> Option<Self> {
+        match name {
+            _ if name.eq_ignore_ascii_case("host") => Some(Self::Routing),
+            _ if name.eq_ignore_ascii_case("expect") => Some(Self::Expectation),
+            _ if name.eq_ignore_ascii_case("proxy-authorization") => Some(Self::ProxyCredential),
+            _ if name.eq_ignore_ascii_case("content-length")
+                || name.eq_ignore_ascii_case("transfer-encoding") =>
+            {
+                Some(Self::Framing)
+            }
+            _ if is_standard_hop_by_hop(name) => Some(Self::HopByHop),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ReservedHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "reserved HTTP request header ({self:?})")
+    }
+}
+
+impl std::error::Error for ReservedHeader {}
+
 /// Name parts that mark a field as carrying a credential: the standard
 /// fields (`authorization`, `proxy-authorization`, `cookie`, `set-cookie`,
 /// RFC 9110 sections 11.6.2 and 11.7.2, RFC 6265) and the usual custom
@@ -27,7 +67,11 @@ const CREDENTIAL_PARTS: &[&[u8]] = &[
 ];
 
 /// Whether a field named `name` carries credentials.
-pub fn is_credential(name: &[u8]) -> bool {
+pub fn is_credential(name: &http::HeaderName) -> bool {
+    credential_bytes(name.as_str().as_bytes())
+}
+
+pub(crate) fn credential_bytes(name: &[u8]) -> bool {
     CREDENTIAL_PARTS.iter().any(|part| {
         name.windows(part.len())
             .any(|w| w.eq_ignore_ascii_case(part))
@@ -185,10 +229,6 @@ pub(crate) fn check_request_field(
     if host && (has_host || !crate::grammar::is_host_value(value)) {
         return Err(UsageError::InvalidHost);
     }
-    check_field(
-        name,
-        value,
-        is_h1_managed_field(name) && !name.eq_ignore_ascii_case("te"),
-    )?;
+    check_field(name, value, is_h1_managed_field(name))?;
     Ok(host)
 }

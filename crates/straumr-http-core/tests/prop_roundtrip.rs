@@ -127,7 +127,7 @@ proptest! {
         mode in body_mode(),
         cuts in proptest::collection::vec(any::<usize>(), 0..12),
     ) {
-        let mut request = Request::new(&method, &target).header("host", "example.test");
+        let mut request = Request::new(method.parse().unwrap(), &target).header("host", "example.test");
         for (n, v) in &headers {
             request = request.header(n, v);
         }
@@ -173,7 +173,7 @@ proptest! {
         let mut server = ServerConn::new();
         let _feed_result = server.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
         while !matches!(server.poll().unwrap(), ServerEvent::RequestEnd) {}
-        let mut response = Response::new(status);
+        let mut response = Response::new(straumr_http_core::FinalStatus::new(status).unwrap());
         for (n, v) in &headers {
             response = response.header(n, v);
         }
@@ -321,7 +321,7 @@ proptest! {
         head in any::<bool>(),
     ) {
         let request = if head {
-            Request::new("HEAD", "/").header("host", "a").upgrade("x")
+            Request::new(straumr_http_core::Method::HEAD, "/").header("host", "a").upgrade("x")
         } else {
             Request::get("/").header("host", "a").upgrade("x")
         };
@@ -638,7 +638,7 @@ proptest! {
         let _feed_result = server.feed(b"GET / HTTP/1.1\r\nHost: a\r\nTE: trailers\r\n\r\n");
         while !matches!(server.poll().unwrap(), ServerEvent::RequestEnd) {}
         let mut wire = Vec::new();
-        let BodyPlan::Stream(token) = server.respond(&Response::new(200).chunked(), &mut wire).unwrap() else { panic!("expected stream") };
+        let BodyPlan::Stream(token) = server.respond(&Response::new(straumr_http_core::FinalStatus::OK).chunked(), &mut wire).unwrap() else { panic!("expected stream") };
         for piece in pieces(&body, &chunks) {
             server.send_body(token, piece, &mut wire).unwrap();
         }
@@ -667,13 +667,13 @@ proptest! {
         while !matches!(server.poll().unwrap(), ServerEvent::RequestEnd) {}
         let mut wire = Vec::new();
         for (status, fields) in &interims {
-            let mut interim = Response::new(*status);
+            let mut interim = Response::informational(straumr_http_core::InterimStatus::new(*status).unwrap());
             for (n, v) in fields {
                 interim = interim.header(n, v);
             }
             server.send_informational(&interim, &mut wire).unwrap();
         }
-        server.respond(&Response::text(200, "final"), &mut wire).unwrap();
+        server.respond(&Response::text(straumr_http_core::FinalStatus::OK, "final"), &mut wire).unwrap();
         let request = Request::get("/").header("host", "a");
         let on = common::Opts { report_trailers: false, report_informational: true };
         let reported = common::drive_client_opts(&request, &split(&wire, &cuts), Limits::new(), on);

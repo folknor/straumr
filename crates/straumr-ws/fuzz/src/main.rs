@@ -317,7 +317,7 @@ fn handshake_key(data: &[u8]) {
         Err(RequestRefusal::InvalidKey)
     };
     assert_eq!(
-        ServerHandshake::from_request("GET", "/", fields).map(|_| ()),
+        ServerHandshake::from_request(&straumr_ws::Method::GET, "/", fields).map(|_| ()),
         expected
     );
 }

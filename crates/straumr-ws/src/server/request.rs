@@ -129,13 +129,13 @@ impl ServerHandshake {
     ///     ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ=="),
     ///     ("Origin", b"http://127.0.0.1:8080"),
     /// ];
-    /// let handshake = ServerHandshake::from_request("GET", "/rpc", headers)?;
+    /// let handshake = ServerHandshake::from_request(&straumr_ws::Method::GET, "/rpc", headers)?;
     /// assert_eq!(handshake.target(), "/rpc");
     /// assert_eq!(handshake.host(), "127.0.0.1:8080");
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn from_request<'h, I>(
-        method: &str,
+        method: &Method,
         target: &str,
         headers: I,
     ) -> Result<Self, RequestRefusal>
@@ -159,7 +159,7 @@ impl ServerHandshake {
         if !head::is_http11(&request.raw()) {
             return Err(RequestRefusal::MalformedHead);
         }
-        if request.method() != Method::Get {
+        if request.method() != Method::GET {
             return Err(RequestRefusal::NotGet);
         }
         let target = request.target();
@@ -171,11 +171,9 @@ impl ServerHandshake {
         if request.framing() != BodyFraming::None {
             return Err(RequestRefusal::UnexpectedBody);
         }
-        let host = request
-            .host()
-            .ok_or(RequestRefusal::InvalidHost)?
-            .as_bytes();
-        let parsed = HostPort::parse(host).ok_or(RequestRefusal::InvalidHost)?;
+        let authority = request.authority().ok_or(RequestRefusal::InvalidHost)?;
+        let host = authority.as_str().as_bytes();
+        let parsed = authority.endpoint();
         let mut upgrade = Listed::default();
         let mut connection = Listed::default();
         let (mut origins, mut origin): (usize, &[u8]) = (0, &[]);
@@ -376,7 +374,7 @@ impl ServerHandshake {
     /// ```
     /// use straumr_ws::ServerHandshake;
     ///
-    /// let h = ServerHandshake::from_request("GET", "/", [
+    /// let h = ServerHandshake::from_request(&straumr_ws::Method::GET, "/", [
     ///     ("Host", &b"a"[..]), ("Upgrade", b"websocket"), ("Connection", b"Upgrade"),
     ///     ("Sec-WebSocket-Version", b"13"), ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ=="),
     ///     ("Sec-WebSocket-Protocol", b"v1.rpc, v2.rpc"),
@@ -507,17 +505,17 @@ mod tests {
     #[test]
     fn test_server_invalid_requests_refused() {
         let ok = rfc_headers();
-        assert!(ServerHandshake::from_request("GET", "/", ok).is_ok());
+        assert!(ServerHandshake::from_request(&crate::Method::GET, "/", ok).is_ok());
         assert_eq!(
-            ServerHandshake::from_request("POST", "/", ok),
+            ServerHandshake::from_request(&crate::Method::POST, "/", ok),
             Err(RequestRefusal::NotGet)
         );
         assert_eq!(
-            ServerHandshake::from_request("get", "/", ok),
+            ServerHandshake::from_request(&"get".parse().unwrap(), "/", ok),
             Err(RequestRefusal::NotGet)
         );
         assert_eq!(
-            ServerHandshake::from_request("GET", "/a b", ok),
+            ServerHandshake::from_request(&crate::Method::GET, "/a b", ok),
             Err(RequestRefusal::MalformedHead)
         );
         let expect = [
@@ -529,27 +527,27 @@ mod tests {
         ];
         for (i, e) in expect.into_iter().enumerate() {
             assert_eq!(
-                ServerHandshake::from_request("GET", "/", without(i)),
+                ServerHandshake::from_request(&crate::Method::GET, "/", without(i)),
                 Err(e)
             );
         }
         let mut twice: Vec<(&str, &[u8])> = ok.to_vec();
         twice.push(("sec-websocket-key", b"dGhlIHNhbXBsZSBub25jZQ=="));
         assert_eq!(
-            ServerHandshake::from_request("GET", "/", twice),
+            ServerHandshake::from_request(&crate::Method::GET, "/", twice),
             Err(RequestRefusal::MissingKey)
         );
         let mut two_versions: Vec<(&str, &[u8])> = ok.to_vec();
         two_versions.push(("sec-websocket-version", b"13"));
         assert_eq!(
-            ServerHandshake::from_request("GET", "/", two_versions),
+            ServerHandshake::from_request(&crate::Method::GET, "/", two_versions),
             Err(RequestRefusal::UnsupportedVersion)
         );
         for bad_version in [&b"8"[..], b"13, 8", b"013", b""] {
             let mut h = without(3);
             h.push(("Sec-WebSocket-Version", bad_version));
             assert_eq!(
-                ServerHandshake::from_request("GET", "/", h),
+                ServerHandshake::from_request(&crate::Method::GET, "/", h),
                 Err(RequestRefusal::UnsupportedVersion),
                 "{bad_version:?}"
             );
@@ -565,7 +563,7 @@ mod tests {
             let mut h = without(4);
             h.push(("Sec-WebSocket-Key", bad_key));
             assert_eq!(
-                ServerHandshake::from_request("GET", "/", h),
+                ServerHandshake::from_request(&crate::Method::GET, "/", h),
                 Err(RequestRefusal::InvalidKey),
                 "{bad_key:?}"
             );
@@ -573,7 +571,7 @@ mod tests {
         let mut proto: Vec<(&str, &[u8])> = ok.to_vec();
         proto.push(("Sec-WebSocket-Protocol", b"a b"));
         assert_eq!(
-            ServerHandshake::from_request("GET", "/", proto),
+            ServerHandshake::from_request(&crate::Method::GET, "/", proto),
             Err(RequestRefusal::InvalidProtocol)
         );
         // More than 64 offered protocols are refused rather than stored.
@@ -581,14 +579,14 @@ mod tests {
         let mut proto: Vec<(&str, &[u8])> = ok.to_vec();
         proto.push(("Sec-WebSocket-Protocol", &list));
         assert_eq!(
-            ServerHandshake::from_request("GET", "/", proto),
+            ServerHandshake::from_request(&crate::Method::GET, "/", proto),
             Err(RequestRefusal::InvalidProtocol)
         );
         // Offers across several fields accumulate, in order.
         let mut proto: Vec<(&str, &[u8])> = ok.to_vec();
         proto.push(("Sec-WebSocket-Protocol", b"a, , b"));
         proto.push(("sec-websocket-protocol", b"c"));
-        let h = ServerHandshake::from_request("GET", "/", proto).unwrap();
+        let h = ServerHandshake::from_request(&crate::Method::GET, "/", proto).unwrap();
         assert_eq!(h.protocols().collect::<Vec<_>>(), ["a", "b", "c"]);
         assert_eq!(h.origin(), None);
     }
@@ -598,7 +596,7 @@ mod tests {
         let with = |name: &'static str, value: &'static [u8]| {
             let mut h: Vec<(&str, &[u8])> = rfc_headers().to_vec();
             h.push((name, value));
-            ServerHandshake::from_request("GET", "/", h)
+            ServerHandshake::from_request(&crate::Method::GET, "/", h)
         };
         // A comma inside a quoted string does not split, and a quoted
         // string is not a token.
@@ -619,32 +617,32 @@ mod tests {
         let mut h = without(2);
         h.push(("Connection", b"\"upgrade\""));
         assert_eq!(
-            ServerHandshake::from_request("GET", "/", h),
+            ServerHandshake::from_request(&crate::Method::GET, "/", h),
             Err(RequestRefusal::MissingConnectionUpgrade)
         );
         let mut h = without(1);
         h.push(("Upgrade", b"(websocket) h2c"));
         assert_eq!(
-            ServerHandshake::from_request("GET", "/", h),
+            ServerHandshake::from_request(&crate::Method::GET, "/", h),
             Err(RequestRefusal::MissingUpgrade)
         );
         // A list that does not parse holds nothing (fail closed).
         let mut h = without(1);
         h.push(("Upgrade", b"websocket, \"x"));
         assert_eq!(
-            ServerHandshake::from_request("GET", "/", h),
+            ServerHandshake::from_request(&crate::Method::GET, "/", h),
             Err(RequestRefusal::MissingUpgrade)
         );
         // Empty elements are fine; a member that is no token spoils the
         // field, and the whole request, whatever another field says.
         let mut h = without(2);
         h.push(("Connection", b"keep-alive, , Upgrade"));
-        assert!(ServerHandshake::from_request("GET", "/", h.clone()).is_ok());
+        assert!(ServerHandshake::from_request(&crate::Method::GET, "/", h.clone()).is_ok());
         for bad in [&b"keep-alive (legacy), Upgrade"[..], b"a b", b"\"x"] {
             let mut h = h.clone();
             h.push(("Connection", bad));
             assert_eq!(
-                ServerHandshake::from_request("GET", "/", h),
+                ServerHandshake::from_request(&crate::Method::GET, "/", h),
                 Err(RequestRefusal::MissingConnectionUpgrade)
             );
         }
@@ -654,18 +652,21 @@ mod tests {
         ] {
             let mut h = without(1);
             h.push(("Upgrade", value));
-            assert_eq!(ServerHandshake::from_request("GET", "/", h).is_ok(), ok);
+            assert_eq!(
+                ServerHandshake::from_request(&crate::Method::GET, "/", h).is_ok(),
+                ok
+            );
         }
         for host in [&b"a/b"[..], b"u@a", b"a b", b"", b"a:99999"] {
             let mut h = without(0);
             h.push(("Host", host));
             assert_eq!(
-                ServerHandshake::from_request("GET", "/", h),
+                ServerHandshake::from_request(&crate::Method::GET, "/", h),
                 Err(RequestRefusal::InvalidHost)
             );
         }
         assert_eq!(
-            ServerHandshake::from_request("GET", "/a#b", rfc_headers()),
+            ServerHandshake::from_request(&crate::Method::GET, "/a#b", rfc_headers()),
             Err(RequestRefusal::MalformedHead)
         );
     }

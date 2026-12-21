@@ -404,10 +404,25 @@ fn test_a_request_and_its_response() {
             end: true
         }]
     );
+    let pending = conn.output().len();
+    assert_eq!(
+        conn.send_headers(
+            sid(1),
+            crate::status::OK,
+            &[("Connection", b"close")],
+            false
+        ),
+        Err(SendError::Field(Malformed::ConnectionSpecific))
+    );
+    assert_eq!(
+        conn.send_headers(sid(1), crate::status::OK, &[("TE", b"trailers")], false),
+        Err(SendError::Field(Malformed::Te))
+    );
+    assert_eq!(conn.output().len(), pending);
     conn.send_headers(
         sid(1),
-        200,
-        &[("Content-Type", b"text/plain"), ("Connection", b"close")],
+        crate::status::OK,
+        &[("Content-Type", b"text/plain")],
         false,
     )
     .unwrap();
@@ -703,7 +718,8 @@ fn test_stream_cap_refuses_and_keeps_hpack_in_step() {
             code: ErrorCode::REFUSED_STREAM
         }]
     );
-    conn.send_headers(sid(1), 204, &[], true).unwrap();
+    conn.send_headers(sid(1), crate::status::NO_CONTENT, &[], true)
+        .unwrap();
     let mut c2 = Client::bare();
     c2.enc = core::mem::replace(&mut c.enc, Encoder::new(0));
     c2.headers(
@@ -861,7 +877,8 @@ fn test_push_promise_from_a_client() {
 fn test_send_window_and_writable() {
     let (mut conn, mut reader) = open(Config::new());
     let _ = run(&mut conn, &Client::bare().get(1, "/big").take());
-    conn.send_headers(sid(1), 200, &[], false).unwrap();
+    conn.send_headers(sid(1), crate::status::OK, &[], false)
+        .unwrap();
     let body = vec![1u8; 100_000];
     // The peer's initial windows are 65,535.
     assert_eq!(conn.send_data(sid(1), &body, true), Ok(65_535));
@@ -893,7 +910,8 @@ fn test_send_window_and_writable() {
 fn test_peer_initial_window_change_applies_to_open_streams() {
     let (mut conn, _) = open(Config::new());
     let _ = run(&mut conn, &Client::bare().get(1, "/").take());
-    conn.send_headers(sid(1), 200, &[], false).unwrap();
+    conn.send_headers(sid(1), crate::status::OK, &[], false)
+        .unwrap();
     let mut c = Client::bare();
     c.frame(&Frame::Settings(
         Settings::from_payload(&[0, 4, 0, 0, 0, 10]).unwrap(),
@@ -932,10 +950,20 @@ fn test_head_and_bodiless_statuses_end_with_the_head() {
     let mut c = Client::bare();
     c.headers(1, &f, true).get(3, "/");
     let _ = run(&mut conn, &c.take());
-    conn.send_headers(sid(1), 200, &[("content-length", b"10")], false)
-        .unwrap();
-    conn.send_headers(sid(3), 304, &[("content-length", b"25")], false)
-        .unwrap();
+    conn.send_headers(
+        sid(1),
+        crate::status::OK,
+        &[("content-length", b"10")],
+        false,
+    )
+    .unwrap();
+    conn.send_headers(
+        sid(3),
+        crate::status::NOT_MODIFIED,
+        &[("content-length", b"25")],
+        false,
+    )
+    .unwrap();
     let out = reader.read(&mut conn);
     assert!(
         out.iter()
@@ -954,39 +982,46 @@ fn test_send_api_refusals() {
         Err(SendError::OutOfOrder)
     );
     assert_eq!(
-        conn.send_headers(sid(1), 101, &[], false),
+        conn.send_headers(sid(1), crate::status::SWITCHING_PROTOCOLS, &[], false),
         Err(SendError::Status)
     );
+    assert!(crate::Status::new(600).is_none());
     assert_eq!(
-        conn.send_headers(sid(1), 600, &[], false),
-        Err(SendError::Status)
-    );
-    assert_eq!(
-        conn.send_headers(sid(1), 103, &[], true),
+        conn.send_headers(sid(1), crate::status::EARLY_HINTS, &[], true),
         Err(SendError::Status)
     );
     assert!(matches!(
-        conn.send_headers(sid(1), 200, &[("a", b"x\r\ny")], false),
+        conn.send_headers(sid(1), crate::status::OK, &[("a", b"x\r\ny")], false),
         Err(SendError::Field(_))
     ));
     assert!(matches!(
-        conn.send_headers(sid(1), 200, &[("a b", b"x")], false),
+        conn.send_headers(sid(1), crate::status::OK, &[("a b", b"x")], false),
         Err(SendError::Field(_))
     ));
     // Informational heads, then the final one.
-    conn.send_headers(sid(1), 103, &[("link", b"</a.css>; rel=preload")], false)
-        .unwrap();
-    conn.send_headers(sid(1), 200, &[("content-length", b"2")], false)
-        .unwrap();
+    conn.send_headers(
+        sid(1),
+        crate::status::EARLY_HINTS,
+        &[("link", b"</a.css>; rel=preload")],
+        false,
+    )
+    .unwrap();
+    conn.send_headers(
+        sid(1),
+        crate::status::OK,
+        &[("content-length", b"2")],
+        false,
+    )
+    .unwrap();
     assert_eq!(
-        conn.send_headers(sid(1), 200, &[], false),
+        conn.send_headers(sid(1), crate::status::OK, &[], false),
         Err(SendError::OutOfOrder)
     );
     assert_eq!(conn.send_data(sid(1), b"abc", true), Err(SendError::Body));
     assert_eq!(conn.send_data(sid(1), b"a", true), Err(SendError::Body));
     assert_eq!(conn.send_data(sid(1), b"ab", true), Ok(2));
     assert_eq!(
-        conn.send_headers(sid(7), 200, &[], false),
+        conn.send_headers(sid(7), crate::status::OK, &[], false),
         Err(SendError::UnknownStream)
     );
 }
@@ -1031,8 +1066,10 @@ fn test_graceful_shutdown() {
     // Stream 5, after the final GOAWAY: ignored.
     assert!(run(&mut conn, &c.get(5, "/ignored").take()).is_empty());
     assert!(!conn.is_done());
-    conn.send_headers(sid(1), 204, &[], true).unwrap();
-    conn.send_headers(sid(3), 204, &[], true).unwrap();
+    conn.send_headers(sid(1), crate::status::NO_CONTENT, &[], true)
+        .unwrap();
+    conn.send_headers(sid(3), crate::status::NO_CONTENT, &[], true)
+        .unwrap();
     assert!(conn.is_done());
 }
 
@@ -1056,7 +1093,7 @@ fn test_large_response_head_is_split_into_continuations() {
     let (mut conn, mut reader) = open(Config::new().encoder_table_size(0));
     let _ = run(&mut conn, &Client::bare().get(1, "/").take());
     let big = vec![b'v'; 40_000];
-    conn.send_headers(sid(1), 200, &[("x-big", &big)], true)
+    conn.send_headers(sid(1), crate::status::OK, &[("x-big", &big)], true)
         .unwrap();
     let out = reader.read(&mut conn);
     assert_eq!(out.len(), 1);
@@ -1153,7 +1190,8 @@ fn test_browser_cancels_stay_under_the_reset_budget() {
             "{i}: {evs:?}"
         );
         if i % 5 != 0 {
-            conn.send_headers(sid(id), 204, &[], true).unwrap();
+            conn.send_headers(sid(id), crate::status::NO_CONTENT, &[], true)
+                .unwrap();
         }
         let n = conn.output().len();
         conn.consume_output(n);
@@ -1629,11 +1667,17 @@ fn test_extended_connect_opens_a_tunnel() {
 
     // The synthesized GET must not hide CONNECT response semantics.
     assert_eq!(
-        conn.send_headers(sid(1), 200, &[("content-length", b"0")], false),
+        conn.send_headers(
+            sid(1),
+            crate::status::OK,
+            &[("content-length", b"0")],
+            false
+        ),
         Err(SendError::Field(Malformed::ContentLength))
     );
     // The 2xx head, then DATA both ways until each side ends.
-    conn.send_headers(sid(1), 200, &[], false).unwrap();
+    conn.send_headers(sid(1), crate::status::OK, &[], false)
+        .unwrap();
     assert_eq!(conn.send_data(sid(1), b"from server", false), Ok(11));
     let evs = run(
         &mut conn,
@@ -1779,7 +1823,7 @@ fn test_late_window_updates_after_a_close_are_not_a_flood() {
         assert_eq!(evs.len(), 20);
         for i in 0..20u32 {
             let s = sid(1 + 2 * i);
-            conn.send_headers(s, 200, &[], false).unwrap();
+            conn.send_headers(s, crate::status::OK, &[], false).unwrap();
             for n in 0..4 {
                 assert_eq!(conn.send_data(s, &[b'x'; 100], n == 3), Ok(100));
             }

@@ -7,8 +7,8 @@ use straumr_server::{
 fn main() -> io::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:8080")?;
     let mut app = App::default();
-    app.route("GET", "/", BodyLimit(0), |_| async {
-        Response::text(200, "hello\n").into()
+    app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
+        Response::text(straumr_server::FinalStatus::OK, "hello\n").into()
     });
     for socket in listener.incoming() {
         if let Err(error) =

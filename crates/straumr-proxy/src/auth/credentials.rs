@@ -97,7 +97,9 @@ mod tests {
             ("p:80", "p:80"),
             ("q:81", "q:81"),
             ("https://p:81", "https://p:81"),
-            ("p.:81", "p.:81"),
+            ("p.:81", "u:p@p:81"),
+            ("p.:80", "p:80"),
+            ("sub.p.:81", "sub.p:81"),
         ] {
             let mut routes = [Route::Direct, Route::Proxy(Proxy::parse(endpoint).unwrap())];
             defaults.apply(&mut routes);

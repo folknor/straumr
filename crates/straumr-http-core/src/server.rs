@@ -3,11 +3,12 @@
 use alloc::vec::Vec;
 
 use crate::{
-    CloseReason, Headers, HttpDate, Limits, Method, PeerError, Persistence, RequestHead, Response,
+    CloseReason, Headers, HttpDate, Limits, PeerError, Persistence, RequestHead, Response,
     UsageError, Version,
     body::{BodyLength, BodyToken, Decoder, Encoder, Step},
     buffer::Buffer,
     fields::{check_response_field, check_trailers, check_upgrade_protocol},
+    method::Kind,
     out::OutBody,
     parse::{
         interpret::{RequestInfo, interpret_request},
@@ -35,7 +36,7 @@ use crate::{
 ///         ServerEvent::Request(req) => assert_eq!(req.path(), "/echo"),
 ///         ServerEvent::Body(chunk) => body.extend_from_slice(chunk),
 ///         ServerEvent::RequestEnd => {
-///             conn.respond(&Response::new(200).body(body.clone()), &mut out).unwrap();
+///             conn.respond(&Response::new(straumr_http_core::FinalStatus::OK).body(body.clone()), &mut out).unwrap();
 ///         }
 ///         ServerEvent::NeedInput => break,
 ///         other => panic!("{other:?}"),
@@ -241,7 +242,7 @@ pub enum Progress {
 ///     match conn.poll().unwrap() {
 ///         ServerEvent::Request(req) => paths.push(req.path().to_string()),
 ///         ServerEvent::RequestEnd => {
-///             conn.respond(&Response::text(200, "ok"), &mut out).unwrap();
+///             conn.respond(&Response::text(straumr_http_core::FinalStatus::OK, "ok"), &mut out).unwrap();
 ///         }
 ///         ServerEvent::NeedInput => break,
 ///         other => panic!("{other:?}"),
@@ -617,7 +618,7 @@ impl ServerConn {
     fn fail(&mut self, e: PeerError) -> PeerError {
         // Save the request-line decision while the failed head is pinned.
         let request_line_is_head = match &self.state {
-            RequestPhase::Active(exchange) => exchange.info.method == Method::Head,
+            RequestPhase::Active(exchange) => exchange.info.method == Kind::Head,
             _ => self
                 .scanner
                 .start_line()
@@ -718,8 +719,6 @@ impl ServerConn {
     /// # Errors
     ///
     /// - the first error recorded by the [`Response`] builder;
-    /// - [`UsageError::InvalidStatus`] for a status outside `100..=599`, or a
-    ///   1xx other than 101;
     /// - [`UsageError::BodyNotAllowed`] for a body on 1xx, 204, 304, 101, or a
     ///   2xx to `CONNECT`;
     /// - [`UsageError::UpgradeNotOffered`] for a 101 whose protocol the
@@ -737,7 +736,7 @@ impl ServerConn {
     /// let _ = conn.feed(b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n");
     /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     /// let mut out = Vec::new();
-    /// conn.respond(&Response::text(200, "hello"), &mut out).unwrap();
+    /// conn.respond(&Response::text(straumr_http_core::FinalStatus::OK, "hello"), &mut out).unwrap();
     /// // HEAD: the length is announced, the body is not sent.
     /// assert!(out.windows(17).any(|w| w == b"content-length: 5"));
     /// assert!(out.ends_with(b"\r\n\r\n"));
@@ -770,7 +769,7 @@ impl ServerConn {
     /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     /// let mut out = Vec::new();
-    /// conn.respond_with_date(&Response::new(204), dates.update(784_111_777), &mut out)?;
+    /// conn.respond_with_date(&Response::new(straumr_http_core::FinalStatus::NO_CONTENT), dates.update(784_111_777), &mut out)?;
     /// assert!(out.windows(35).any(|w| w == b"date: Sun, 06 Nov 1994 08:49:37 GMT"));
     /// # Ok::<(), std::io::Error>(())
     /// ```
@@ -809,7 +808,7 @@ impl ServerConn {
     /// let mut conn = ServerConn::new();
     /// let _ = conn.feed(b"GET /big HTTP/1.1\r\nHost: a\r\n\r\n");
     /// while !matches!(conn.poll()?, ServerEvent::RequestEnd) {}
-    /// let response = Response::new(200).body(vec![b'x'; 64 * 1024]);
+    /// let response = Response::new(straumr_http_core::FinalStatus::OK).body(vec![b'x'; 64 * 1024]);
     /// let mut head = Vec::new();
     /// let plan = conn.respond_head_only(&response, &mut head)?;
     /// assert_eq!(plan, BodyPlan::Raw);
@@ -853,8 +852,7 @@ impl ServerConn {
     ///
     /// # Errors
     ///
-    /// The first error recorded by the builder; [`UsageError::InvalidStatus`]
-    /// unless the status is in `102..=199`; [`UsageError::BodyNotAllowed`]
+    /// The first builder error, or [`UsageError::BodyNotAllowed`]
     /// for a body; [`UsageError::InterimNotAllowed`] for an HTTP/1.0 request
     /// or once the final response has started; [`UsageError::InvalidState`]
     /// when there is no request (or after a parse error, an upgrade, or the
@@ -869,24 +867,21 @@ impl ServerConn {
     /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     /// let mut out = Vec::new();
-    /// let hints = Response::new(103).header("link", "</style.css>; rel=preload; as=style");
+    /// let hints = Response::informational(straumr_http_core::InterimStatus::EARLY_HINTS).header("link", "</style.css>; rel=preload; as=style");
     /// conn.send_informational(&hints, &mut out)?;
-    /// conn.respond(&Response::text(200, "page"), &mut out)?;
+    /// conn.respond(&Response::text(straumr_http_core::FinalStatus::OK, "page"), &mut out)?;
     /// assert!(out.starts_with(b"HTTP/1.1 103 Early Hints\r\nlink: </style.css>"));
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn send_informational(
         &mut self,
-        interim: &Response,
+        interim: &Response<crate::InterimStatus>,
         out: &mut Vec<u8>,
     ) -> Result<(), UsageError> {
         if let Some(e) = interim.error() {
             return Err(e);
         }
         let status = interim.status();
-        if !(102..=199).contains(&status) {
-            return Err(UsageError::InvalidStatus);
-        }
         if !matches!(&interim.body, OutBody::Full(b) if b.is_empty()) {
             return Err(UsageError::BodyNotAllowed);
         }
@@ -898,7 +893,7 @@ impl ServerConn {
         if exchange.info.version != Version::Http11 || self.resp != ResponsePhase::Idle {
             return Err(UsageError::InterimNotAllowed);
         }
-        write_status_line(out, status);
+        write_status_line(out, status.as_status());
         out.extend_from_slice(interim.fields());
         out.extend_from_slice(b"\r\n");
         Ok(())
@@ -923,7 +918,7 @@ impl ServerConn {
     /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     /// conn.set_keep_alive(false);
     /// let mut out = Vec::new();
-    /// conn.respond(&Response::new(204), &mut out).unwrap();
+    /// conn.respond(&Response::new(straumr_http_core::FinalStatus::NO_CONTENT), &mut out).unwrap();
     /// assert!(out.windows(17).any(|w| w == b"connection: close"));
     /// assert!(matches!(conn.poll().unwrap(), ServerEvent::Closed));
     /// ```
@@ -982,7 +977,7 @@ impl ServerConn {
     /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     /// assert_eq!(conn.requests_served(), 0);
-    /// conn.respond(&Response::new(204), &mut Vec::new()).unwrap();
+    /// conn.respond(&Response::new(straumr_http_core::FinalStatus::NO_CONTENT), &mut Vec::new()).unwrap();
     /// assert_eq!(conn.requests_served(), 1);
     /// ```
     #[must_use]
@@ -1008,7 +1003,7 @@ impl ServerConn {
     /// let _ = conn.feed(b"cd");
     /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     /// assert_eq!(conn.progress(), Progress::AwaitingResponse);
-    /// let plan = conn.respond(&Response::new(200).chunked(), &mut Vec::new()).unwrap();
+    /// let plan = conn.respond(&Response::new(straumr_http_core::FinalStatus::OK).chunked(), &mut Vec::new()).unwrap();
     /// let BodyPlan::Stream(token) = plan else { panic!("expected stream") };
     /// assert_eq!(conn.progress(), Progress::WritingBody);
     /// conn.end_body(token, &mut Vec::new()).unwrap();
@@ -1130,7 +1125,7 @@ impl ServerConn {
     /// assert!(matches!(conn.poll().unwrap(), ServerEvent::Request(_)));
     /// assert!(!conn.shrink_idle()); // a request is in progress
     /// assert!(matches!(conn.poll().unwrap(), ServerEvent::RequestEnd));
-    /// conn.respond(&Response::new(204), &mut Vec::new()).unwrap();
+    /// conn.respond(&Response::new(straumr_http_core::FinalStatus::NO_CONTENT), &mut Vec::new()).unwrap();
     /// assert!(matches!(conn.poll().unwrap(), ServerEvent::NeedInput));
     /// assert!(conn.shrink_idle());
     /// ```
@@ -1212,23 +1207,26 @@ impl ServerConn {
     /// let mut conn = ServerConn::new();
     /// let _ = conn.feed(b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n");
     /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
-    /// assert!(!conn.response_carries_content(200));
+    /// assert!(!conn.response_carries_content(straumr_http_core::FinalStatus::OK));
     /// ```
     #[must_use]
-    pub fn response_carries_content(&self, status: u16) -> bool {
-        crate::status_allows_body(status, self.answer_method())
+    pub fn response_carries_content(&self, status: crate::FinalStatus) -> bool {
+        matches!(
+            response_kind(self.answer_method(), status.as_status()),
+            ResponseKind::Body
+        )
     }
 
     /// The method a response answers: the request's, or for a failed head
     /// `HEAD` when its request line says so and `GET` otherwise.
-    fn answer_method(&self) -> Method {
+    fn answer_method(&self) -> Kind {
         match &self.state {
             RequestPhase::Active(exchange) => exchange.info.method,
             RequestPhase::Upgraded(info, _) => info.method,
             RequestPhase::Failed {
                 request_line_is_head: true,
-            } => Method::Head,
-            _ => Method::Get,
+            } => Kind::Head,
+            _ => Kind::Get,
         }
     }
 
@@ -1256,7 +1254,7 @@ impl ServerConn {
     ) -> Result<Persistence, UsageError> {
         if let ResponseKind::HandOff(transition) = kind {
             let complete = matches!(&self.state, RequestPhase::Active(exchange)
-                if exchange.read() && (exchange.info.upgrade || exchange.info.method == Method::Connect));
+                if exchange.read() && (exchange.info.upgrade || exchange.info.method == Kind::Connect));
             if !complete || (transition == HandOff::Upgrade && upgrade.is_none()) {
                 return Err(UsageError::InvalidState(
                     crate::InvalidState::IncompleteUpgrade,
@@ -1294,15 +1292,12 @@ impl ServerConn {
         let has_date = spec.check()?;
         let version = self.response_version()?;
         let (status, body, upgrade) = (spec.status(), spec.body(), spec.upgrade());
-        if !(100..=599).contains(&status) || ((100..200).contains(&status) && status != 101) {
-            return Err(UsageError::InvalidStatus);
-        }
         if upgrade.is_some() && status != 101 {
             return Err(UsageError::InvalidState(
                 crate::InvalidState::UpgradeNeeds101,
             ));
         }
-        let kind = response_kind(self.answer_method(), status);
+        let kind = response_kind(self.answer_method(), status.as_status());
         let send_framing = matches!(kind, ResponseKind::Body | ResponseKind::Head);
         if !send_framing && !matches!(body, OutgoingBody::Empty | OutgoingBody::Full(0)) {
             return Err(UsageError::BodyNotAllowed);
@@ -1332,7 +1327,7 @@ impl ServerConn {
             }
         };
 
-        write_status_line(out, status);
+        write_status_line(out, status.as_status());
         if send_framing {
             push_framing(out, encoder);
         }
@@ -1455,7 +1450,7 @@ impl ServerConn {
     /// let _ = conn.feed(b"GET /log HTTP/1.1\r\nHost: a\r\n\r\n");
     /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     /// let mut out = Vec::new();
-    /// let plan = conn.respond(&Response::new(200).chunked(), &mut out).unwrap();
+    /// let plan = conn.respond(&Response::new(straumr_http_core::FinalStatus::OK).chunked(), &mut out).unwrap();
     /// let BodyPlan::Stream(token) = plan else { panic!("expected stream") };
     /// conn.send_body(token, b"line 1\n", &mut out).unwrap();
     /// conn.end_body(token, &mut out).unwrap();
@@ -1487,7 +1482,7 @@ impl ServerConn {
     /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     /// let mut out = Vec::new();
-    /// let plan = conn.respond(&Response::new(200).content_length(3), &mut out).unwrap();
+    /// let plan = conn.respond(&Response::new(straumr_http_core::FinalStatus::OK).content_length(3), &mut out).unwrap();
     /// let BodyPlan::Stream(token) = plan else { panic!("expected stream") };
     /// conn.send_body(token, b"ab", &mut out).unwrap();
     /// assert_eq!(conn.end_body(token, &mut out), Err(UsageError::BodyLengthMismatch));
@@ -1530,7 +1525,7 @@ impl ServerConn {
     /// let _ = conn.feed(b"GET /data HTTP/1.1\r\nHost: a\r\nTE: trailers\r\n\r\n");
     /// while !matches!(conn.poll().unwrap(), ServerEvent::RequestEnd) {}
     /// let mut out = Vec::new();
-    /// let plan = conn.respond(&Response::new(200).chunked(), &mut out)?;
+    /// let plan = conn.respond(&Response::new(straumr_http_core::FinalStatus::OK).chunked(), &mut out)?;
     /// let BodyPlan::Stream(token) = plan else { panic!("expected stream") };
     /// conn.send_body(token, b"rows", &mut out)?;
     /// assert_eq!(
@@ -1570,7 +1565,7 @@ impl ServerConn {
 /// checked here. `start_response` is generic over it, so each source gets
 /// its own compiled path with no runtime dispatch.
 pub(crate) trait HeadSource {
-    fn status(&self) -> u16;
+    fn status(&self) -> crate::FinalStatus;
     fn body(&self) -> OutgoingBody;
     fn close(&self) -> bool;
     /// The protocol of a 101.
@@ -1583,7 +1578,7 @@ pub(crate) trait HeadSource {
 
 impl HeadSource for Response {
     #[inline]
-    fn status(&self) -> u16 {
+    fn status(&self) -> crate::FinalStatus {
         Response::status(self)
     }
 
@@ -1622,7 +1617,7 @@ impl HeadSource for Response {
 
 impl HeadSource for ResponseHeadRef<'_> {
     #[inline]
-    fn status(&self) -> u16 {
+    fn status(&self) -> crate::FinalStatus {
         self.status
     }
 
@@ -1700,7 +1695,11 @@ mod tests {
         let _taken = conn.feed(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nab");
         assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
         let mut out = Vec::new();
-        conn.respond(&Response::new(413), &mut out).unwrap();
+        conn.respond(
+            &Response::new(crate::FinalStatus::CONTENT_TOO_LARGE),
+            &mut out,
+        )
+        .unwrap();
         assert!(out.windows(17).any(|w| w == b"connection: close"));
         assert!(matches!(conn.poll(), Ok(ServerEvent::Closed)));
     }
@@ -1721,7 +1720,10 @@ mod tests {
             assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
             let mut out = Vec::new();
             let BodyPlan::Stream(token) = conn
-                .respond(&Response::new(413).content_length(2), &mut out)
+                .respond(
+                    &Response::new(crate::FinalStatus::CONTENT_TOO_LARGE).content_length(2),
+                    &mut out,
+                )
                 .unwrap()
             else {
                 panic!("expected stream")
@@ -1762,7 +1764,7 @@ mod tests {
         assert!(matches!(conn.poll(), Ok(ServerEvent::Body(b"x"))));
         let mut out = Vec::new();
         let BodyPlan::Stream(token) = conn
-            .respond(&Response::new(200).chunked(), &mut out)
+            .respond(&Response::new(crate::FinalStatus::OK).chunked(), &mut out)
             .unwrap()
         else {
             panic!("expected stream")
@@ -1789,7 +1791,7 @@ mod tests {
             }
             let mut out = Vec::new();
             let BodyPlan::Stream(token) = conn
-                .respond(&Response::new(200).chunked(), &mut out)
+                .respond(&Response::new(crate::FinalStatus::OK).chunked(), &mut out)
                 .unwrap()
             else {
                 panic!("expected stream")
@@ -1808,7 +1810,10 @@ mod tests {
         assert_eq!(conn.poll().unwrap_err(), PeerError::ObsFold);
         let mut out = Vec::new();
         let BodyPlan::Stream(token) = conn
-            .respond(&Response::new(400).chunked(), &mut out)
+            .respond(
+                &Response::new(crate::FinalStatus::BAD_REQUEST).chunked(),
+                &mut out,
+            )
             .unwrap()
         else {
             panic!("expected stream")
@@ -1827,7 +1832,11 @@ mod tests {
             let waiting = match conn.poll().unwrap() {
                 ServerEvent::RequestEnd => {
                     requests += 1;
-                    conn.respond(&Response::new(204), &mut Vec::new()).unwrap();
+                    conn.respond(
+                        &Response::new(crate::FinalStatus::NO_CONTENT),
+                        &mut Vec::new(),
+                    )
+                    .unwrap();
                     false
                 }
                 ServerEvent::Body(b) => {
@@ -1908,7 +1917,11 @@ mod tests {
         for _ in 0..31 {
             assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
             assert!(matches!(conn.poll(), Ok(ServerEvent::RequestEnd)));
-            conn.respond(&Response::new(204), &mut Vec::new()).unwrap();
+            conn.respond(
+                &Response::new(crate::FinalStatus::NO_CONTENT),
+                &mut Vec::new(),
+            )
+            .unwrap();
         }
         // It does not pay yet, and nobody is waiting.
         assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
@@ -1994,9 +2007,13 @@ mod tests {
         let _taken = conn.feed(b"GET / HTTP/1.1\r\n\r\n");
         assert_eq!(conn.poll().unwrap_err(), PeerError::MissingHost);
         let mut out = Vec::new();
-        conn.respond(&Response::new(400), &mut out).unwrap();
+        conn.respond(&Response::new(crate::FinalStatus::BAD_REQUEST), &mut out)
+            .unwrap();
         assert!(out.starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
-        assert!(conn.respond(&Response::new(400), &mut out).is_err());
+        assert!(
+            conn.respond(&Response::new(crate::FinalStatus::BAD_REQUEST), &mut out)
+                .is_err()
+        );
         assert!(matches!(conn.poll(), Ok(ServerEvent::Closed)));
     }
 
@@ -2006,7 +2023,7 @@ mod tests {
         let token = BodyToken::issue().unwrap();
         let mut out = Vec::new();
         assert!(matches!(
-            conn.respond(&Response::new(200), &mut out),
+            conn.respond(&Response::new(crate::FinalStatus::OK), &mut out),
             Err(UsageError::InvalidState(_))
         ));
         assert!(matches!(
@@ -2019,25 +2036,23 @@ mod tests {
         ));
         let _taken = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
         assert_eq!(events(&mut conn), vec!["req /", "end"]);
+        assert!(crate::FinalStatus::new(99).is_none());
+        assert!(crate::FinalStatus::new(100).is_none());
         assert_eq!(
-            conn.respond(&Response::new(99), &mut out),
-            Err(UsageError::InvalidStatus)
-        );
-        assert_eq!(
-            conn.respond(&Response::new(100), &mut out),
-            Err(UsageError::InvalidStatus)
-        );
-        assert_eq!(
-            conn.respond(&Response::new(204).body(&b"x"[..]), &mut out),
+            conn.respond(
+                &Response::new(crate::FinalStatus::NO_CONTENT).body(&b"x"[..]),
+                &mut out
+            ),
             Err(UsageError::BodyNotAllowed)
         );
         assert!(matches!(
             conn.respond(&Response::switching_protocols("x"), &mut out),
             Err(UsageError::InvalidState(_))
         ));
-        conn.respond(&Response::new(204), &mut out).unwrap();
+        conn.respond(&Response::new(crate::FinalStatus::NO_CONTENT), &mut out)
+            .unwrap();
         assert!(matches!(
-            conn.respond(&Response::new(200), &mut out),
+            conn.respond(&Response::new(crate::FinalStatus::OK), &mut out),
             Err(UsageError::InvalidState(_))
         ));
     }
@@ -2048,7 +2063,8 @@ mod tests {
         let _taken = conn.feed(b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n");
         assert_eq!(events(&mut conn), vec!["req /", "end"]);
         let mut out = Vec::new();
-        conn.respond(&Response::text(200, "x"), &mut out).unwrap();
+        conn.respond(&Response::text(crate::FinalStatus::OK, "x"), &mut out)
+            .unwrap();
         assert!(out.windows(22).any(|w| w == b"connection: keep-alive"));
         assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
 
@@ -2056,7 +2072,7 @@ mod tests {
         assert_eq!(events(&mut conn), vec!["req /", "end"]);
         let mut out = Vec::new();
         let BodyPlan::Stream(token) = conn
-            .respond(&Response::new(200).chunked(), &mut out)
+            .respond(&Response::new(crate::FinalStatus::OK).chunked(), &mut out)
             .unwrap()
         else {
             panic!("expected stream")
@@ -2090,7 +2106,7 @@ mod tests {
             assert!(!conn.is_upgraded());
             assert!(out.is_empty());
         }
-        let response = Response::new(204)
+        let response = Response::new(crate::FinalStatus::NO_CONTENT)
             .header("Date", "old")
             .without_header("date");
         conn.respond_dated(&response, Some(b"replacement"), &mut out)
@@ -2129,7 +2145,11 @@ mod tests {
             conn.respond(&Response::switching_protocols("irc"), &mut out),
             Err(UsageError::UpgradeNotOffered)
         );
-        conn.respond(&Response::new(426), &mut out).unwrap();
+        conn.respond(
+            &Response::new(crate::FinalStatus::UPGRADE_REQUIRED),
+            &mut out,
+        )
+        .unwrap();
         assert!(out.starts_with(b"HTTP/1.1 426 Upgrade Required\r\n"));
         assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
     }
@@ -2147,7 +2167,8 @@ mod tests {
             conn.respond(&Response::switching_protocols("websocket"), &mut out),
             Err(UsageError::InvalidState(_))
         ));
-        conn.respond(&Response::new(200), &mut out).unwrap();
+        conn.respond(&Response::new(crate::FinalStatus::OK), &mut out)
+            .unwrap();
         assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));
     }
 
@@ -2157,7 +2178,11 @@ mod tests {
         let _taken = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
         assert_eq!(events(&mut conn), vec!["req /", "end"]);
         let mut out = Vec::new();
-        conn.respond(&Response::new(299), &mut out).unwrap();
+        conn.respond(
+            &Response::new(crate::FinalStatus::new(299).unwrap()),
+            &mut out,
+        )
+        .unwrap();
         assert!(out.starts_with(b"HTTP/1.1 299 \r\n"));
     }
 
@@ -2168,7 +2193,8 @@ mod tests {
             conn.feed(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\nTLS");
         assert_eq!(events(&mut conn), vec!["req example.com:443", "end"]);
         let mut out = Vec::new();
-        conn.respond(&Response::new(200), &mut out).unwrap();
+        conn.respond(&Response::new(crate::FinalStatus::OK), &mut out)
+            .unwrap();
         assert_eq!(out, b"HTTP/1.1 200 OK\r\n\r\n");
         assert!(matches!(conn.poll(), Ok(ServerEvent::Upgraded)));
         assert_eq!(conn.remaining_input(), b"TLS");

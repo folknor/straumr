@@ -1,7 +1,6 @@
 //! Method and raw path matching, with named segment captures.
 
 use crate::{Method, MethodSet, RequestHead, Response};
-use std::collections::BTreeSet;
 
 /// A route table with literal segments and `:name` captures.
 /// Literal segments take precedence over captures from left to right.
@@ -12,12 +11,11 @@ pub struct Router<T> {
 
 #[derive(Debug)]
 struct Route<T> {
-    method: String,
     pattern: Vec<Segment>,
-    value: T,
+    handlers: Vec<(Method, T)>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 enum Segment {
     Literal(String),
     Param(String),
@@ -48,21 +46,17 @@ pub struct Matched<'a, T> {
 
 impl<T> Router<T> {
     /// Add a route. A duplicate method and path shape replaces the prior route.
-    pub fn insert(&mut self, method: &str, pattern: &str, value: T) {
+    pub fn insert(&mut self, method: Method, pattern: &str, value: T) {
         self.add(method, pattern, value, false);
     }
 
     // Only App supports terminal rest captures and rejects duplicate routes.
     #[cfg(feature = "web")]
-    pub(crate) fn insert_app(&mut self, method: &str, pattern: &str, value: T) {
+    pub(crate) fn insert_app(&mut self, method: Method, pattern: &str, value: T) {
         self.add(method, pattern, value, true);
     }
 
-    fn add(&mut self, method: &str, pattern: &str, value: T, app: bool) {
-        assert!(
-            straumr_http_core::grammar::is_token(method.as_bytes()),
-            "invalid route method"
-        );
+    fn add(&mut self, method: Method, pattern: &str, value: T, app: bool) {
         assert!(
             pattern.starts_with('/')
                 && straumr_http_core::grammar::is_target_chars(pattern.as_bytes())
@@ -88,30 +82,38 @@ impl<T> Router<T> {
                 Segment::Literal(part.into())
             });
         }
-        if let Some(i) = self.routes.iter().position(|route| {
-            route.method == method
-                && route.pattern.len() == pattern.len()
+        // Duplicate detection ignores capture names. Group only identical
+        // patterns so each method still gets its own parameter names.
+        for route in &mut self.routes {
+            if route.pattern.len() == pattern.len()
                 && route
                     .pattern
                     .iter()
                     .zip(&pattern)
                     .all(|(a, b)| a.same_shape(b))
-        }) {
-            assert!(!app, "duplicate route");
-            self.routes.remove(i);
+                && let Some(i) = route.handlers.iter().position(|(m, _)| *m == method)
+            {
+                assert!(!app, "duplicate route");
+                route.handlers.swap_remove(i);
+                break;
+            }
         }
-        self.routes.push(Route {
-            method: method.into(),
-            pattern,
-            value,
-        });
+        self.routes.retain(|route| !route.handlers.is_empty());
+        if let Some(route) = self.routes.iter_mut().find(|r| r.pattern == pattern) {
+            route.handlers.push((method, value));
+        } else {
+            self.routes.push(Route {
+                pattern,
+                handlers: vec![(method, value)],
+            });
+        }
     }
 
     /// Match the request, or produce the 404 or 405 response.
     #[allow(clippy::result_large_err)]
     pub fn resolve<'a>(&'a self, request: &RequestHead<'a>) -> Result<Matched<'a, T>, Response> {
-        let mut allowed = MethodSet::EMPTY;
-        let mut extensions = BTreeSet::new();
+        let mut allowed = MethodSet::default();
+        let requested = request.method();
         let mut best = None;
         for route in &self.routes {
             let mut path = request.path();
@@ -149,42 +151,34 @@ impl<T> Router<T> {
                 }
             }) && done;
             if matches {
-                let method = Method::from_bytes(route.method.as_bytes());
-                let methods = MethodSet::EMPTY.with(method);
-                if method == Method::Other {
-                    extensions.insert(route.method.as_str());
-                } else {
-                    allowed = allowed.union(methods);
+                let mut selected = None;
+                for (method, value) in &route.handlers {
+                    allowed.insert(method);
+                    if *method == requested {
+                        selected = Some((true, value));
+                    } else if requested == Method::HEAD
+                        && *method == Method::GET
+                        && selected.is_none()
+                    {
+                        selected = Some((false, value));
+                    }
                 }
-                let exact = request.method_str() == route.method;
-                let rank = (rank, exact);
-                if (exact || (method != Method::Other && methods.allows(request.method())))
-                    && best.as_ref().is_none_or(|(previous, _)| rank > *previous)
-                {
-                    best = Some((
-                        rank,
-                        Matched {
-                            value: &route.value,
-                            params,
-                        },
-                    ));
+                if let Some((exact, value)) = selected {
+                    let rank = (rank, exact);
+                    if best.as_ref().is_none_or(|(previous, _)| rank > *previous) {
+                        best = Some((rank, Matched { value, params }));
+                    }
                 }
             }
         }
         if let Some((_, matched)) = best {
             return Ok(matched);
         }
-        if allowed.is_empty() && extensions.is_empty() {
-            return Err(Response::new(404));
+        if allowed.is_empty() {
+            return Err(Response::new(crate::FinalStatus::NOT_FOUND));
         }
         let mut value = Vec::new();
         allowed.write_allow(&mut value);
-        for name in extensions {
-            if !value.is_empty() {
-                value.extend_from_slice(b", ");
-            }
-            value.extend_from_slice(name.as_bytes());
-        }
-        Err(Response::new(405).header("allow", value))
+        Err(Response::new(crate::FinalStatus::METHOD_NOT_ALLOWED).header("allow", value))
     }
 }

@@ -102,7 +102,7 @@ impl Connection<Server> {
             peer_ended: end_stream,
             local_ended: false,
             role: ServerStream::default(),
-            method: Method::Other,
+            method: Kind::Other,
             content_length: None,
             received: 0,
             send_length: None,
@@ -120,7 +120,12 @@ impl Connection<Server> {
                 stream,
                 reason: Rejection::HeadersTooLarge,
             });
-            let _send_head_result = self.send_head(stream, 431, &[], true);
+            let _send_head_result = self.send_head(
+                stream,
+                crate::status::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                &[],
+                true,
+            );
             if !end_stream {
                 // Ask the client to stop sending the body (RFC 9113 8.1).
                 self.reset_for_peer(stream, ErrorCode::NO_ERROR, false)?;
@@ -214,7 +219,7 @@ impl Connection<Server> {
     fn send_head(
         &mut self,
         stream: StreamId,
-        status: u16,
+        status: crate::Status,
         fields: &[(&str, &[u8])],
         end_stream: bool,
     ) -> Result<(), SendError> {
@@ -228,10 +233,10 @@ impl Connection<Server> {
         if s.role.sent_final {
             return Err(SendError::OutOfOrder);
         }
-        if !(100..=599).contains(&status) || status == 101 {
+        if status == 101 {
             return Err(SendError::Status);
         }
-        let informational = status < 200;
+        let informational = status.is_informational();
         if informational && end_stream {
             return Err(SendError::Status);
         }
@@ -246,14 +251,11 @@ impl Connection<Server> {
         let mut send_length = None;
         for (i, (name, value)) in fields.iter().enumerate() {
             let name = name.as_bytes();
-            if fields::is_connection_specific(name) {
-                continue;
-            }
             let start = names.len();
             names.extend(name.iter().map(u8::to_ascii_lowercase));
             let lower = names.get(start..).unwrap_or_default();
             let field = HeaderField::new(lower, value);
-            if let Err(e) = fields::check_regular(&field) {
+            if let Err(e) = fields::check_response_field(&field) {
                 self.scratch_fields = names;
                 self.scratch_spans = spans;
                 return Err(SendError::Field(e));
@@ -276,6 +278,7 @@ impl Connection<Server> {
             self.scratch_spans = spans;
             return Err(SendError::Body);
         }
+        let status = status.as_u16();
         let mut status_text = [0u8; 3];
         status_text[0] = b'0' + u8::try_from(status / 100).map_err(|_| SendError::Status)?;
         status_text[1] = b'0' + (status / 10 % 10) as u8;
@@ -340,10 +343,8 @@ impl Connection<Server> {
 
     /// Sends a response head (or an informational `1xx` head, which may
     /// come more than once before the final one). `fields` are regular
-    /// fields; names are lowercased, and the fields HTTP/2 forbids
-    /// (`connection`, `keep-alive`, `proxy-connection`,
-    /// `transfer-encoding`, `upgrade`) are dropped, so an HTTP/1.1
-    /// response maps across as it is. `end_stream` means no body follows;
+    /// fields. Names are lowercased and forbidden fields rejected.
+    /// `end_stream` means no body follows,
     /// it is forced for final responses to `HEAD` and for `204` and `304`,
     /// except that every successful `CONNECT` opens a tunnel. A tunnel
     /// carries DATA without a content length. Supplying `content-length`
@@ -355,7 +356,7 @@ impl Connection<Server> {
     pub fn send_headers(
         &mut self,
         stream: StreamId,
-        status: u16,
+        status: crate::Status,
         fields: &[(&str, &[u8])],
         end_stream: bool,
     ) -> Result<(), SendError> {

@@ -131,7 +131,7 @@ pub fn drive_server_opts(pieces: &[&[u8]], limits: Limits, opts: Opts) -> Vec<Ev
                 events.push(Ev::End);
                 let response = match &upgrade_to {
                     Some(protocol) => Response::switching_protocols(protocol),
-                    None => Response::new(200),
+                    None => Response::new(straumr_http_core::FinalStatus::OK),
                 };
                 conn.respond(&response, &mut out).expect("respond");
             }
@@ -199,7 +199,7 @@ pub fn drive_client_opts(
     for _ in 0..10_000_000 {
         match conn.poll() {
             Ok(ClientEvent::Response(r)) => events.push(Ev::Status {
-                status: r.status(),
+                status: r.status().as_u16(),
                 headers: r
                     .headers()
                     .map(|(n, v)| (n.to_string(), v.to_vec()))
@@ -209,7 +209,7 @@ pub fn drive_client_opts(
             Ok(ClientEvent::Body(b)) => push_body(&mut events, b),
             Ok(ClientEvent::Trailers(t)) => events.push(Ev::Trailers(fields_of(t))),
             Ok(ClientEvent::Informational(r)) => events.push(Ev::Informational {
-                status: r.status(),
+                status: r.status().as_u16(),
                 headers: fields_of(r.headers()),
             }),
             Ok(ClientEvent::Continue) => events.push(Ev::Continue),

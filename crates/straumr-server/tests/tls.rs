@@ -80,31 +80,48 @@ impl Running {
 
 fn app() -> App {
     let mut app = App::default();
-    app.route("GET", "/", BodyLimit(0), |req| async move {
-        Response::text(200, &describe(req.info.tls.as_deref())).into()
-    });
-    app.route("GET", "/broken", BodyLimit(0), |_| async {
-        struct Broken;
-        impl Read for Broken {
-            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                Err(io::Error::other("lost the source"))
+    app.route(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        |req| async move {
+            Response::text(
+                straumr_server::FinalStatus::OK,
+                &describe(req.info.tls.as_deref()),
+            )
+            .into()
+        },
+    );
+    app.route(
+        straumr_server::Method::GET,
+        "/broken",
+        BodyLimit(0),
+        |_| async {
+            struct Broken;
+            impl Read for Broken {
+                fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                    Err(io::Error::other("lost the source"))
+                }
             }
-        }
-        Reply::reader(
-            Response::new(200),
-            Some(9),
-            Read::chain(&b"part"[..], Broken),
-        )
-    });
-    app.route("GET", "/ws", BodyLimit(0), |req| async move {
-        Reply::upgrade(switch(&req), ())
-    });
+            Reply::reader(
+                Response::new(straumr_server::FinalStatus::OK),
+                Some(9),
+                Read::chain(&b"part"[..], Broken),
+            )
+        },
+    );
+    app.route(
+        straumr_server::Method::GET,
+        "/ws",
+        BodyLimit(0),
+        |req| async move { Reply::upgrade(switch(&req), ()) },
+    );
     app
 }
 
 fn switch(req: &web::Request) -> Response {
     let h = req.head.view();
-    let accepted = ServerHandshake::from_request(h.method_str(), h.target(), h.headers());
+    let accepted = ServerHandshake::from_request(&h.method(), h.target(), h.headers());
     Response::switching_protocols("websocket").header(
         "sec-websocket-accept",
         accepted.unwrap().accept_key().as_bytes(),
@@ -160,7 +177,10 @@ fn start(kind: Kind, acceptor: Acceptor, handshake: Duration, connections: usize
             let stop = server.shutdown_handle();
             let join = thread::spawn(move || {
                 let left = server.serve_with_context(|_, ctx| -> ContextAnswer {
-                    Decision::Respond(Response::text(200, &describe(ctx.tls())))
+                    Decision::Respond(Response::text(
+                        straumr_server::FinalStatus::OK,
+                        &describe(ctx.tls()),
+                    ))
                 });
                 assert_eq!(left.unwrap(), 0);
             });
@@ -174,7 +194,7 @@ fn start(kind: Kind, acceptor: Acceptor, handshake: Duration, connections: usize
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let mut app = app();
-            app.blocking_route("GET", "/wss", BodyLimit(0), |req| {
+            app.blocking_route(straumr_server::Method::GET, "/wss", BodyLimit(0), |req| {
                 Reply::takeover(switch(&req), echo_blocking)
             });
             let mut server = web::blocking::Server::new(app).tls(listener, acceptor);
@@ -400,7 +420,9 @@ fn handshakes_hold_an_admission_slot() {
     let addr = server.local_addr().unwrap();
     let stop = server.shutdown_handle();
     let join = thread::spawn(move || {
-        server.serve(|_| -> Answer { Decision::Respond(Response::new(204)) })
+        server.serve(|_| -> Answer {
+            Decision::Respond(Response::new(straumr_server::FinalStatus::NO_CONTENT))
+        })
     });
     let _stalled = tcp(addr);
     while stop.active() == 0 {
@@ -500,7 +522,7 @@ fn truncated_upload_and_disconnects() {
                     let bytes = match body {
                         Err(BodyError::Io(e)) => {
                             tx.send(format!("{:?}", e.kind())).unwrap();
-                            return Ok(Response::new(400));
+                            return Ok(Response::new(straumr_server::FinalStatus::BAD_REQUEST));
                         }
                         body => body.unwrap(),
                     };
@@ -510,7 +532,7 @@ fn truncated_upload_and_disconnects() {
                     let result = ctx.wait(&rx, end);
                     tx.send(format!("waited {}", result.is_ok())).unwrap();
                     result?;
-                    Ok(Response::new(200).body(bytes))
+                    Ok(Response::new(straumr_server::FinalStatus::OK).body(bytes))
                 },
             )
         })
@@ -817,14 +839,19 @@ async fn mixed_tokio_listener_preserves_tls_identity() {
     let http = clear.local_addr().unwrap();
     let https = secure.local_addr().unwrap();
     let mut app = App::default();
-    app.route("GET", "/", BodyLimit(0), |req| async move {
-        let body = match (req.info.listener, req.info.tls) {
-            (0, None) => "plain".to_owned(),
-            (1, Some(info)) => describe(Some(&info)),
-            _ => panic!("wrong listener security"),
-        };
-        Response::text(200, &body).into()
-    });
+    app.route(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        |req| async move {
+            let body = match (req.info.listener, req.info.tls) {
+                (0, None) => "plain".to_owned(),
+                (1, Some(info)) => describe(Some(&info)),
+                _ => panic!("wrong listener security"),
+            };
+            Response::text(straumr_server::FinalStatus::OK, &body).into()
+        },
+    );
     let (stop, rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(runtime::Server::new(app).serve(
         [

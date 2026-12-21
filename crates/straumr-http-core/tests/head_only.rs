@@ -27,7 +27,8 @@ fn after(conn: &mut ServerConn) -> String {
 }
 
 fn response(status: u16, body: &[u8], kind: u8) -> Response {
-    let r = Response::new(status).header("x-kind", "test");
+    let r = Response::new(straumr_http_core::FinalStatus::new(status).unwrap())
+        .header("x-kind", "test");
     match kind {
         0 => r.body(body.to_vec()),
         1 => r.body(body.to_vec()).close(),
@@ -106,7 +107,10 @@ fn test_head_only_plans() {
     let mut conn = ready(REQUESTS[0]);
     let mut out = Vec::new();
     assert_eq!(
-        conn.respond_head_only(&Response::new(200).body(big.clone()), &mut out),
+        conn.respond_head_only(
+            &Response::new(straumr_http_core::FinalStatus::OK).body(big.clone()),
+            &mut out
+        ),
         Ok(BodyPlan::Raw)
     );
     assert!(out.ends_with(b"content-length: 10000\r\n\r\n"));
@@ -115,34 +119,46 @@ fn test_head_only_plans() {
     let mut conn = ready(REQUESTS[1]);
     let mut out = Vec::new();
     assert_eq!(
-        conn.respond_head_only(&Response::new(200).body(big.clone()), &mut out),
+        conn.respond_head_only(
+            &Response::new(straumr_http_core::FinalStatus::OK).body(big.clone()),
+            &mut out
+        ),
         Ok(BodyPlan::None)
     );
     assert!(out.ends_with(b"content-length: 10000\r\n\r\n"));
 
     // HEAD with a streamed body: framing announced, nothing to produce.
     for r in [
-        Response::new(200).chunked(),
-        Response::new(200).content_length(7),
+        Response::new(straumr_http_core::FinalStatus::OK).chunked(),
+        Response::new(straumr_http_core::FinalStatus::OK).content_length(7),
     ] {
         let mut conn = ready(REQUESTS[1]);
         assert_eq!(
             conn.respond_head_only(&r, &mut Vec::new()),
             Ok(BodyPlan::None)
         );
-        assert!(!conn.response_carries_content(200));
+        assert!(!conn.response_carries_content(straumr_http_core::FinalStatus::OK));
     }
 
     // Empty body, 204, and a streamed body.
     for (r, plan) in [
-        (Response::new(200), BodyPlan::None),
-        (Response::new(204), BodyPlan::None),
+        (
+            Response::new(straumr_http_core::FinalStatus::OK),
+            BodyPlan::None,
+        ),
+        (
+            Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
+            BodyPlan::None,
+        ),
     ] {
         let mut conn = ready(REQUESTS[0]);
         assert_eq!(conn.respond_head_only(&r, &mut Vec::new()), Ok(plan));
     }
     assert!(matches!(
-        ready(REQUESTS[0]).respond_head_only(&Response::new(200).chunked(), &mut Vec::new()),
+        ready(REQUESTS[0]).respond_head_only(
+            &Response::new(straumr_http_core::FinalStatus::OK).chunked(),
+            &mut Vec::new()
+        ),
         Ok(BodyPlan::Stream(_))
     ));
 }
@@ -153,7 +169,7 @@ fn test_head_only_errors_write_nothing() {
     let mut conn = ServerConn::new();
     let mut out = Vec::new();
     assert!(matches!(
-        conn.respond_head_only(&Response::new(200), &mut out),
+        conn.respond_head_only(&Response::new(straumr_http_core::FinalStatus::OK), &mut out),
         Err(UsageError::InvalidState(_))
     ));
     assert!(out.is_empty());
@@ -161,17 +177,20 @@ fn test_head_only_errors_write_nothing() {
     // A body on a 204, and a second response.
     let mut conn = ready(REQUESTS[0]);
     assert_eq!(
-        conn.respond_head_only(&Response::new(204).body(&b"x"[..]), &mut out),
+        conn.respond_head_only(
+            &Response::new(straumr_http_core::FinalStatus::NO_CONTENT).body(&b"x"[..]),
+            &mut out
+        ),
         Err(UsageError::BodyNotAllowed)
     );
     assert!(out.is_empty());
     assert_eq!(
-        conn.respond_head_only(&Response::new(200), &mut out),
+        conn.respond_head_only(&Response::new(straumr_http_core::FinalStatus::OK), &mut out),
         Ok(BodyPlan::None)
     );
     let len = out.len();
     assert!(matches!(
-        conn.respond_head_only(&Response::new(200), &mut out),
+        conn.respond_head_only(&Response::new(straumr_http_core::FinalStatus::OK), &mut out),
         Err(UsageError::InvalidState(_))
     ));
     assert_eq!(out.len(), len);

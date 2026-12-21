@@ -93,7 +93,7 @@ impl Bypass {
         }
         let ip = target.ip();
         let host = target.host();
-        let host = host.strip_suffix('.').unwrap_or(&host);
+        let host = host.as_str();
         let listed = self.rules.iter().any(|(rule, port)| {
             port.is_none_or(|p| p == target.port)
                 && match rule {

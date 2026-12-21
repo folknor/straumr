@@ -161,12 +161,12 @@ pub(crate) fn is_visible(s: &[u8]) -> bool {
 ///
 /// ```no_run
 /// fn status(refusal: &straumr_ws::Refusal) -> u16 {
-///     refusal.status()
+///     refusal.status().as_u16()
 /// }
 /// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct Refusal {
-    status: u16,
+    status: straumr_http_core::Status,
     // Error is also carried by established connections. Only a refusal
     // should pay for the header index.
     headers: Box<RefusalHeaders>,
@@ -181,7 +181,7 @@ struct RefusalHeaders {
 
 impl Refusal {
     pub(crate) fn new<'a>(
-        status: u16,
+        status: straumr_http_core::Status,
         headers: impl IntoIterator<Item = (&'a str, &'a [u8])>,
     ) -> Self {
         let mut names = String::new();
@@ -211,7 +211,7 @@ impl Refusal {
     ///
     /// See [`Refusal`].
     #[must_use]
-    pub fn status(&self) -> u16 {
+    pub fn status(&self) -> straumr_http_core::Status {
         self.status
     }
 

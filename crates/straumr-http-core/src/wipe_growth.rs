@@ -60,7 +60,8 @@ fn serve(wire: &[u8], wipe: bool) {
             match conn.poll().unwrap() {
                 ServerEvent::NeedInput => break,
                 ServerEvent::RequestEnd => {
-                    conn.respond(&Response::new(204), &mut out).unwrap();
+                    conn.respond(&Response::new(crate::FinalStatus::NO_CONTENT), &mut out)
+                        .unwrap();
                 }
                 _ => {}
             }

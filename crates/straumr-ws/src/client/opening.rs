@@ -51,7 +51,7 @@ impl HeadReader<ResponseRejected> {
             let budget = head::MAX_HEAD - self.interim;
             let Parsed::Complete { head, len } = self
                 .scan
-                .response(remaining, budget, Method::Get)
+                .response(remaining, budget, Method::GET)
                 .map_err(head::response_error)?
             else {
                 return Ok(None);

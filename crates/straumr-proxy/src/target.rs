@@ -16,10 +16,7 @@ pub(crate) enum RouteSlot {
 /// The destination scheme, independent of the protocol spoken by the proxy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetScheme {
-    Http,
-    Https,
-    Ws,
-    Wss,
+    Web(straumr_http_core::WebScheme),
     Other(String),
 }
 impl TargetScheme {
@@ -28,29 +25,22 @@ impl TargetScheme {
             return Err(Error::Invalid(crate::InvalidInput::TargetScheme));
         }
         let scheme = scheme.to_ascii_lowercase();
-        Ok(match scheme.as_str() {
-            "http" => Self::Http,
-            "https" => Self::Https,
-            "ws" => Self::Ws,
-            "wss" => Self::Wss,
-            _ => Self::Other(scheme),
-        })
+        Ok(straumr_http_core::WebScheme::parse(&scheme).map_or(Self::Other(scheme), Self::Web))
     }
 
     pub fn as_str(&self) -> &str {
         match self {
-            Self::Http => "http",
-            Self::Https => "https",
-            Self::Ws => "ws",
-            Self::Wss => "wss",
+            Self::Web(scheme) => scheme.as_str(),
             Self::Other(scheme) => scheme,
         }
     }
 
     pub(crate) fn slot(&self) -> RouteSlot {
         match self {
-            Self::Http | Self::Ws => RouteSlot::Http,
-            Self::Https | Self::Wss => RouteSlot::Https,
+            Self::Web(scheme) => match scheme.transport() {
+                straumr_http_core::Transport::Plain => RouteSlot::Http,
+                straumr_http_core::Transport::Tls => RouteSlot::Https,
+            },
             Self::Other(_) => RouteSlot::Fallback,
         }
     }
@@ -133,8 +123,15 @@ impl Target {
     ))]
     pub(crate) fn pac_url(&self) -> String {
         let (path, default) = match self.scheme {
-            TargetScheme::Http | TargetScheme::Ws => (self.path.as_str(), 80),
-            TargetScheme::Https | TargetScheme::Wss => ("/", 443),
+            TargetScheme::Web(scheme) => {
+                let transport = scheme.transport();
+                let path = if transport == straumr_http_core::Transport::Plain {
+                    self.path.as_str()
+                } else {
+                    "/"
+                };
+                (path, transport.default_port())
+            }
             TargetScheme::Other(_) => ("/", 0),
         };
         if self.port == default {

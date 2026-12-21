@@ -16,8 +16,11 @@ impl Mode {
         target: &crate::Target,
     ) -> Self {
         if enabled
-            && !request.tunnel
-            && matches!(target.scheme(), crate::TargetScheme::Http)
+            && request.requirement == straumr_http::RouteRequirement::Any
+            && matches!(
+                target.scheme(),
+                crate::TargetScheme::Web(straumr_http_core::WebScheme::Http)
+            )
             && request.address.is_none()
             && request.protocol == straumr_http::Protocol::Http1
         {
@@ -87,14 +90,14 @@ pub(crate) struct Forward {
 impl Forward {
     pub fn authorization(
         &self,
-        method: &str,
+        method: &http::Method,
         uri: &str,
         entropy: &dyn straumr_tls::tls::EntropySource,
     ) -> Result<Option<http::HeaderValue>> {
         match &self.authorization {
-            Authorization::Digest(session, login) => {
-                session.authorization(login, method, uri, entropy).map(Some)
-            }
+            Authorization::Digest(session, login) => session
+                .authorization(login, method.as_str(), uri, entropy)
+                .map(Some),
             Authorization::Header(value) => Ok(Some(value.clone())),
             Authorization::Absent(_) => Ok(None),
         }
@@ -107,12 +110,12 @@ impl Forward {
         Ok(())
     }
 
-    pub fn response(&mut self, status: u16, fields: &[&[u8]]) -> Result<()> {
+    pub fn response(&mut self, status: straumr_http_core::Status, fields: &[&[u8]]) -> Result<()> {
         use crate::auth::{Challenges, LoginVerdict, Sent};
         let Some(mut permit) = self.permit.take() else {
             let sent = !matches!(self.authorization, Authorization::Absent(_));
             // Application-supplied authorization has no cached login.
-            return match (status, sent) {
+            return match (status.as_u16(), sent) {
                 (407, true) => Err(Error::AuthenticationRejected),
                 (407, false) => Err(Error::AuthenticationRequired),
                 _ => Ok(()),
@@ -131,7 +134,7 @@ impl Forward {
         };
         let verdict = LoginVerdict::judge(status, sent, &offers);
         permit.record(&verdict);
-        match (status, verdict) {
+        match (status.as_u16(), verdict) {
             (407, LoginVerdict::Refused) => Err(Error::AuthenticationRejected),
             (407, LoginVerdict::Unknown)
                 if offers.basic()
@@ -199,7 +202,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(matches!(
-                login.response(407, &[b"Basic, NTLM !"]),
+                login.response(
+                    straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED,
+                    &[b"Basic, NTLM !"]
+                ),
                 Err(Error::AuthenticationRequired)
             ));
             let mut login = Mode::Forward
@@ -208,7 +214,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(matches!(
-                login.response(407, &[b"NTLM !", b"Basic"]),
+                login.response(
+                    straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED,
+                    &[b"NTLM !", b"Basic"]
+                ),
                 Err(Error::Invalid(crate::InvalidInput::BasicCredentials))
             ));
         });

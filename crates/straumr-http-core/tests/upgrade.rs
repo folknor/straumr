@@ -82,21 +82,33 @@ fn components_cannot_inject_lines_or_hide_fields() {
     ] {
         assert!(
             buffer
-                .request("GET", "/", [("Host", &b"x"[..]), extra], 100)
+                .request(
+                    &straumr_http_core::Method::GET,
+                    "/",
+                    [("Host", &b"x"[..]), extra],
+                    100
+                )
                 .is_err()
         );
     }
     for target in ["/bad%2", "/x HTTP/1.1\r\nHost: y", "/x#frag"] {
         assert_eq!(
             buffer
-                .request("GET", target, [("Host", &b"x"[..])], 100)
+                .request(
+                    &straumr_http_core::Method::GET,
+                    target,
+                    [("Host", &b"x"[..])],
+                    100
+                )
                 .unwrap_err(),
             PeerError::InvalidTarget
         );
     }
     let fields = [("Host", &b"x"[..]), ("Content-Length", b"00")];
     let wire = b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 00\r\n\r\n";
-    let parsed = buffer.request("GET", "/", fields, wire.len()).unwrap();
+    let parsed = buffer
+        .request(&straumr_http_core::Method::GET, "/", fields, wire.len())
+        .unwrap();
     let request = parsed.view();
     assert_eq!(request.raw().bytes(), wire);
     assert_eq!(request.framing(), BodyFraming::None);
@@ -106,7 +118,7 @@ fn components_cannot_inject_lines_or_hide_fields() {
     );
     assert_eq!(
         buffer
-            .request("GET", "/", fields, wire.len() - 1)
+            .request(&straumr_http_core::Method::GET, "/", fields, wire.len() - 1)
             .unwrap_err(),
         PeerError::HeadersTooLarge
     );
@@ -124,7 +136,7 @@ fn response_status_line_and_empty_fields() {
         let wire = format!("{line}\r\n\r\n");
         let mut state = UpgradeHeadScan::default();
         let Parsed::Complete { head, len } = state
-            .response(wire.as_bytes(), wire.len(), Method::Get)
+            .response(wire.as_bytes(), wire.len(), Method::GET)
             .unwrap()
         else {
             panic!()
@@ -139,7 +151,7 @@ fn response_status_line_and_empty_fields() {
         let wire = format!("HTTP/1.1 {bad}\r\n\r\n");
         assert!(
             UpgradeHeadScan::default()
-                .response(wire.as_bytes(), 100, Method::Get)
+                .response(wire.as_bytes(), 100, Method::GET)
                 .is_err()
         );
     }

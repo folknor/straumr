@@ -54,19 +54,33 @@ fn streaming_and_admission() {
     app.permissive_cors();
     app.layer(|r, next| async move {
         if r.head.view().method_str() == "POST" && r.head.view().path() == "/deny" {
-            return Response::new(401).into();
+            return Response::new(straumr_server::FinalStatus::UNAUTHORIZED).into();
         }
         let reply = next.run(r).await;
         reply.header("test", "ok")
     });
-    app.route("POST", "/:a", BodyLimit(4), |r| async move {
-        let data = r.body.collect(BodyLimit(4)).await.unwrap_or_default();
-        Reply::stream(Response::new(200), None, Cursor::new(data))
-    });
-    app.route("GET", "/static/*rest", BodyLimit(0), |r| async move {
-        assert_eq!(r.param("rest").map(RawPath::as_str), Some("a/b"));
-        Response::text(200, "hello").into()
-    });
+    app.route(
+        straumr_server::Method::POST,
+        "/:a",
+        BodyLimit(4),
+        |r| async move {
+            let data = r.body.collect(BodyLimit(4)).await.unwrap_or_default();
+            Reply::stream(
+                Response::new(straumr_server::FinalStatus::OK),
+                None,
+                Cursor::new(data),
+            )
+        },
+    );
+    app.route(
+        straumr_server::Method::GET,
+        "/static/*rest",
+        BodyLimit(0),
+        |r| async move {
+            assert_eq!(r.param("rest").map(RawPath::as_str), Some("a/b"));
+            Response::text(straumr_server::FinalStatus::OK, "hello").into()
+        },
+    );
     let app = Arc::new(app);
     let ok = wire(
         &app,
@@ -150,10 +164,15 @@ fn streaming_and_admission() {
 fn escaped_body_cannot_read_another_request() {
     let mut app = App::default();
     let (tx, rx) = std::sync::mpsc::channel();
-    app.route("POST", "/", BodyLimit(100), move |req| {
-        tx.send(req.body).unwrap();
-        async { Response::new(403).into() }
-    });
+    app.route(
+        straumr_server::Method::POST,
+        "/",
+        BodyLimit(100),
+        move |req| {
+            tx.send(req.body).unwrap();
+            async { Response::new(straumr_server::FinalStatus::FORBIDDEN).into() }
+        },
+    );
     let app = Arc::new(app);
     let out = wire(
         &app,
@@ -257,11 +276,16 @@ fn session_auth_events() {
 fn direct_router_oauth_json_form() {
     type Fields = std::collections::HashMap<String, String>;
     let mut app = App::default();
-    app.route("GET", "/path", BodyLimit(12), |r| async move {
-        assert_eq!(r.query::<Fields>().unwrap()["q"], "a+b");
-        let form = r.body.form::<Fields>(BodyLimit(12)).await.unwrap();
-        Reply::json(200, &form).unwrap()
-    });
+    app.route(
+        straumr_server::Method::GET,
+        "/path",
+        BodyLimit(12),
+        |r| async move {
+            assert_eq!(r.query::<Fields>().unwrap()["q"], "a+b");
+            let form = r.body.form::<Fields>(BodyLimit(12)).await.unwrap();
+            Reply::json(straumr_server::FinalStatus::OK, &form).unwrap()
+        },
+    );
     let resp = block_on(app.call(Request::new(head(""), b"x=a+b".to_vec())));
     assert_eq!(resp.response().body_bytes().unwrap(), br#"{"x":"a b"}"#);
     let req = Request::new(head(""), br#"{"x":3}"#.to_vec());
@@ -462,7 +486,7 @@ fn disk_variants_and_traversal() {
 #[test]
 fn compression_preserves_policy_and_existing_vary() {
     let denied = head("Accept-Encoding: gzip, identity;q=0\r\n");
-    let response = Response::text(200, "original")
+    let response = Response::text(straumr_server::FinalStatus::OK, "original")
         .header("cache-control", "no-transform")
         .header("vary", "Origin");
     let reply = Reply::from(response).compress(&denied.view());
@@ -471,8 +495,10 @@ fn compression_preserves_policy_and_existing_vary() {
     assert_eq!(reply.response().header_value("vary"), Some(&b"Origin"[..]));
 
     for vary in ["Origin, aCcEpT-EnCoDiNg", "*"] {
-        let reply = Reply::from(Response::text(200, "original").header("vary", vary))
-            .compress(&denied.view());
+        let reply = Reply::from(
+            Response::text(straumr_server::FinalStatus::OK, "original").header("vary", vary),
+        )
+        .compress(&denied.view());
         assert_eq!(
             reply.response().header_value("content-encoding"),
             Some(&b"gzip"[..])
@@ -497,7 +523,7 @@ fn independent_codecs() {
         let data = b"abcdefghijk".repeat(100000);
         let mut out = vec![];
         let reply = Reply::reader(
-            Response::new(200),
+            Response::new(straumr_server::FinalStatus::OK),
             Some(data.len() as u64),
             std::io::Cursor::new(data.clone()),
         )
@@ -521,9 +547,10 @@ fn independent_codecs() {
         assert!(got.status.success());
         assert!(got.stdout == data);
         for r in [
-            Response::new(206),
-            Response::new(200).header("content-type", "text/event-stream"),
-            Response::new(200).header("cache-control", "No-Transform"),
+            Response::new(straumr_server::FinalStatus::PARTIAL_CONTENT),
+            Response::new(straumr_server::FinalStatus::OK)
+                .header("content-type", "text/event-stream"),
+            Response::new(straumr_server::FinalStatus::OK).header("cache-control", "No-Transform"),
         ] {
             assert!(
                 Reply::from(r)
@@ -534,11 +561,13 @@ fn independent_codecs() {
             );
         }
         assert_eq!(
-            Reply::from(Response::new(200).header("content-encoding", "br"))
-                .compress(&h.view())
-                .response()
-                .header_value("content-encoding")
-                .unwrap(),
+            Reply::from(
+                Response::new(straumr_server::FinalStatus::OK).header("content-encoding", "br")
+            )
+            .compress(&h.view())
+            .response()
+            .header_value("content-encoding")
+            .unwrap(),
             b"br"
         );
     }
@@ -548,7 +577,7 @@ fn independent_codecs() {
         ("gzip;q=0.5, zstd;q=0.4", "gzip"),
         ("gzip;q=0.5, identity;q=1", ""),
     ] {
-        let reply = Reply::from(Response::text(200, "x"))
+        let reply = Reply::from(Response::text(straumr_server::FinalStatus::OK, "x"))
             .compress(&head(&format!("Accept-Encoding: {v}\r\n")).view());
         assert_eq!(
             reply
@@ -564,14 +593,22 @@ fn independent_codecs() {
 #[test]
 fn reject_bombs_before_admission() {
     let mut app = App::default();
-    app.route("POST", "/", BodyLimit(65536), |_| async {
-        panic!("compressed upload reached handler")
-    });
+    app.route(
+        straumr_server::Method::POST,
+        "/",
+        BodyLimit(65536),
+        |_| async { panic!("compressed upload reached handler") },
+    );
     for coding in ["gzip", "zstd"] {
         let h = head(&format!("Accept-Encoding: {coding}\r\n"));
         let mut bomb = vec![];
         let reader = std::io::Read::take(std::io::repeat(0), 4 << 20);
-        let reply = Reply::reader(Response::new(200), Some(4 << 20), reader).compress(&h.view());
+        let reply = Reply::reader(
+            Response::new(straumr_server::FinalStatus::OK),
+            Some(4 << 20),
+            reader,
+        )
+        .compress(&h.view());
         block_on(reply.into_reader().read_to_end(&mut bomb)).unwrap();
         assert!(bomb.len() < 65536);
         let mut req=format!("POST / HTTP/1.1\r\nHost: a\r\nContent-Encoding: {coding}\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",bomb.len()).into_bytes();
@@ -584,9 +621,12 @@ fn reject_bombs_before_admission() {
 #[test]
 fn direct_call_checks_buffered_length_before_dispatch() {
     let mut app = App::default();
-    app.route("GET", "/path", BodyLimit(3), |_| async {
-        Response::new(204).into()
-    });
+    app.route(
+        straumr_server::Method::GET,
+        "/path",
+        BodyLimit(3),
+        |_| async { Response::new(straumr_server::FinalStatus::NO_CONTENT).into() },
+    );
     for (data, status) in [("abc", 204), ("abcd", 413)] {
         let reply = block_on(app.call(Request::new(head(""), data.as_bytes().to_vec())));
         assert_eq!(reply.response().status(), status);
@@ -598,7 +638,7 @@ fn handoff_needs_both_state_and_driver_support() {
     for state in [false, true] {
         let mut app = App::default();
         app.layer(move |_, _| async move {
-            let r = Response::new(200);
+            let r = Response::new(straumr_server::FinalStatus::OK);
             if state {
                 Reply::upgrade(r, ())
             } else {
@@ -618,15 +658,21 @@ fn handoff_needs_both_state_and_driver_support() {
 fn synchronous_tile_requests_reuse_the_only_worker_slot() {
     let mut app = App::default();
     app.permissive_cors();
-    app.sync_route("GET", "/tiles/:z/:x/:y", BodyLimit(0), 1, |r| {
-        assert_eq!(r.param("z").map(RawPath::as_str), Some("3"));
-        assert_eq!(r.param("x").map(RawPath::as_str), Some("2"));
-        assert_eq!(r.param("y").map(RawPath::as_str), Some("1"));
-        Response::new(200)
-            .header("content-encoding", "br")
-            .body(&b"tile"[..])
-            .into()
-    });
+    app.sync_route(
+        straumr_server::Method::GET,
+        "/tiles/:z/:x/:y",
+        BodyLimit(0),
+        1,
+        |r| {
+            assert_eq!(r.param("z").map(RawPath::as_str), Some("3"));
+            assert_eq!(r.param("x").map(RawPath::as_str), Some("2"));
+            assert_eq!(r.param("y").map(RawPath::as_str), Some("1"));
+            Response::new(straumr_server::FinalStatus::OK)
+                .header("content-encoding", "br")
+                .body(&b"tile"[..])
+                .into()
+        },
+    );
     let app = Arc::new(app);
     let out = wire(
         &app,
@@ -645,7 +691,7 @@ fn blocking_web_handler_panic_reports_connection_identity() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let mut app = App::default();
-    app.route("GET", "/", BodyLimit(0), |_| async {
+    app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
         panic!("test handler panic")
     });
     let (tx, rx) = mpsc::sync_channel(4);
@@ -681,10 +727,10 @@ fn blocking_shutdown_counts_the_accepted_peer_waiting_for_admission() {
     let (release, released) = mpsc::channel();
     let released = std::sync::Mutex::new(released);
     let mut app = App::default();
-    app.blocking_route("GET", "/", BodyLimit(0), move |_| {
+    app.blocking_route(straumr_server::Method::GET, "/", BodyLimit(0), move |_| {
         started.send(()).unwrap();
         released.lock().unwrap().recv().unwrap();
-        Response::new(204)
+        Response::new(straumr_server::FinalStatus::NO_CONTENT)
     });
     let (events, received) = mpsc::sync_channel(16);
     let mut server = blocking::Server::new(app).tcp(listener).with_events(events);
@@ -730,9 +776,18 @@ fn synchronous_response_sources_share_the_apps_worker_limit() {
 
     let mut app = App::default();
     app.max_workers(0);
-    app.route("GET", "/path", BodyLimit(0), |_| async {
-        Reply::reader(Response::new(200), Some(1), Cursor::new(b"x"))
-    });
+    app.route(
+        straumr_server::Method::GET,
+        "/path",
+        BodyLimit(0),
+        |_| async {
+            Reply::reader(
+                Response::new(straumr_server::FinalStatus::OK),
+                Some(1),
+                Cursor::new(b"x"),
+            )
+        },
+    );
     block_on(async {
         let reply = app.call(Request::new(head(""), Vec::new())).await;
         let error = reply.into_reader().read(&mut [0]).await.unwrap_err();
@@ -770,9 +825,11 @@ fn head_policy_precedes_cors_and_silent_failures_stay_silent() {
 #[test]
 fn invalid_stream_never_runs_and_fallback_respects_head() {
     let mut app = App::default();
-    app.route("GET", "/", BodyLimit(0), |_| async {
-        Reply::writer(Response::new(200), None, |_| panic!("rejected producer"))
-            .header("invalid field", "value")
+    app.route(straumr_server::Method::GET, "/", BodyLimit(0), |_| async {
+        Reply::writer(Response::new(straumr_server::FinalStatus::OK), None, |_| {
+            panic!("rejected producer")
+        })
+        .header("invalid field", "value")
     });
     let app = Arc::new(app);
     for method in ["HEAD", "GET"] {
@@ -789,9 +846,9 @@ fn invalid_stream_never_runs_and_fallback_respects_head() {
         );
     }
     for reply in [
-        Reply::from(Response::new(200).chunked()),
+        Reply::from(Response::new(straumr_server::FinalStatus::OK).chunked()),
         Reply::from(Response::switching_protocols("ws")),
-        Reply::upgrade(Response::text(200, "body"), ()),
+        Reply::upgrade(Response::text(straumr_server::FinalStatus::OK, "body"), ()),
     ] {
         assert_eq!(reply.response().status(), 500);
         assert!(reply.response().closes());
@@ -803,13 +860,20 @@ fn invalid_stream_never_runs_and_fallback_respects_head() {
 fn collection_cap_only_tightens_the_remaining_route_budget() {
     use futures_lite::AsyncReadExt;
     let mut app = App::default();
-    app.route("POST", "/", BodyLimit(3), |mut req| async move {
-        let mut first = [0];
-        req.body.read_exact(&mut first).await.unwrap();
-        let limit = if first[0] == b'a' { 1 } else { u64::MAX };
-        let bytes = req.body.collect(BodyLimit(limit)).await.unwrap_or_default();
-        Response::new(200).body(bytes).into()
-    });
+    app.route(
+        straumr_server::Method::POST,
+        "/",
+        BodyLimit(3),
+        |mut req| async move {
+            let mut first = [0];
+            req.body.read_exact(&mut first).await.unwrap();
+            let limit = if first[0] == b'a' { 1 } else { u64::MAX };
+            let bytes = req.body.collect(BodyLimit(limit)).await.unwrap_or_default();
+            Response::new(straumr_server::FinalStatus::OK)
+                .body(bytes)
+                .into()
+        },
+    );
     for (data, code) in [("ab", 200), ("abc", 413), ("xyz", 200), ("xyzw", 413)] {
         let request = format!(
             "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n{}\r\n{data}\r\n0\r\n\r\n",
@@ -827,9 +891,15 @@ fn collection_cap_only_tightens_the_remaining_route_budget() {
 #[test]
 fn http10_compression_ends_at_close() {
     let mut app = App::default();
-    app.route("GET", "/", BodyLimit(0), |req| async move {
-        Reply::from(Response::text(200, "payload")).compress(&req.head.view())
-    });
+    app.route(
+        straumr_server::Method::GET,
+        "/",
+        BodyLimit(0),
+        |req| async move {
+            Reply::from(Response::text(straumr_server::FinalStatus::OK, "payload"))
+                .compress(&req.head.view())
+        },
+    );
     let out = block_on(app.exchange(
         b"GET / HTTP/1.0\r\nAccept-Encoding: gzip\r\n\r\n",
         Config::default(),
@@ -849,10 +919,15 @@ fn http10_compression_ends_at_close() {
 fn expectation_policy_applies_before_preflight_and_can_route() {
     let mut app = App::default();
     app.permissive_cors();
-    app.route("POST", "/", BodyLimit(0), |req| async move {
-        assert!(req.head.view().has_unknown_expectation());
-        Response::new(204).into()
-    });
+    app.route(
+        straumr_server::Method::POST,
+        "/",
+        BodyLimit(0),
+        |req| async move {
+            assert!(req.head.view().has_unknown_expectation());
+            Response::new(straumr_server::FinalStatus::NO_CONTENT).into()
+        },
+    );
     let app = Arc::new(app);
     let post = "POST / HTTP/1.1\r\nHost: a\r\nExpect: custom\r\n\r\n";
     let options = "OPTIONS / HTTP/1.1\r\nHost: a\r\nOrigin: http://a\r\nAccess-Control-Request-Method: POST\r\nExpect: custom\r\n\r\n";
@@ -904,7 +979,9 @@ fn coding_aliases_exclusions_and_ties_agree() {
             );
             assert_eq!(r.header_value("vary"), Some(&b"Accept-Encoding"[..]));
         };
-        check(Reply::from(Response::text(200, "x")).compress(&h.view()));
+        check(
+            Reply::from(Response::text(straumr_server::FinalStatus::OK, "x")).compress(&h.view()),
+        );
         for _ in 0..2 {
             check(embedded(&h.view(), "text/plain", &variants));
             variants.reverse();

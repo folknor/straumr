@@ -9,7 +9,7 @@
 
 use core::fmt;
 
-use crate::fields::is_credential;
+use crate::fields::credential_bytes;
 
 /// A request target as `Debug` shows it: the path, and the query as its
 /// length only, since a query often carries a token or a signature.
@@ -35,7 +35,7 @@ pub(crate) struct FieldValue<'a> {
 
 impl fmt::Debug for FieldValue<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if is_credential(self.name) {
+        if credential_bytes(self.name) {
             return write!(f, "<redacted {} bytes>", self.value.len());
         }
         match core::str::from_utf8(self.value) {
@@ -65,7 +65,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_is_credential_any_case_matches_standard_and_custom_names() {
+    fn test_credential_bytes_any_case_matches_standard_and_custom_names() {
         for name in [
             &b"Authorization"[..],
             b"PROXY-AUTHORIZATION",
@@ -79,7 +79,7 @@ mod tests {
             b"x-amz-signature",
             b"www-authenticate",
         ] {
-            assert!(is_credential(name), "{name:?}");
+            assert!(credential_bytes(name), "{name:?}");
         }
         for name in [
             &b"accept"[..],
@@ -89,7 +89,7 @@ mod tests {
             b"keep-alive",
             b"",
         ] {
-            assert!(!is_credential(name), "{name:?}");
+            assert!(!credential_bytes(name), "{name:?}");
         }
     }
 

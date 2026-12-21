@@ -57,7 +57,7 @@ impl<'a> ResponseHead<'a> {
     /// assert_eq!(resp.status(), 200);
     /// ```
     #[must_use]
-    pub fn status(&self) -> u16 {
+    pub fn status(&self) -> crate::Status {
         self.info.status
     }
 
@@ -221,7 +221,7 @@ impl<'a> ResponseHead<'a> {
     /// ```
     #[must_use]
     pub fn is_informational(&self) -> bool {
-        (100..200).contains(&self.info.status)
+        self.info.status.is_informational()
     }
 
     /// How the response body is delimited (accounts for `HEAD` requests and
@@ -383,7 +383,7 @@ impl fmt::Debug for ParsedResponse<'_> {
 ///
 /// let input = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n";
 /// let mut fields = [FieldSpan::default(); 8];
-/// let Parsed::Complete { head, .. } = parse_response_head(input, &Limits::new(), Method::Head, &mut fields)? else {
+/// let Parsed::Complete { head, .. } = parse_response_head(input, &Limits::new(), Method::HEAD, &mut fields)? else {
 ///     panic!("incomplete");
 /// };
 /// // A response to HEAD has no body, whatever its fields say.
@@ -420,14 +420,9 @@ impl<'a> ParsedResponse<'a> {
         limits: &Limits,
         request_method: Method,
     ) -> Result<Self, PeerError> {
-        let info = interpret_response(
-            bytes,
-            start,
-            fields,
-            limits,
-            request_method,
-            request_method == Method::Connect,
-        )?;
+        let connect = request_method == Method::CONNECT;
+        let info =
+            interpret_response(bytes, start, fields, limits, request_method.into(), connect)?;
         Ok(Self {
             bytes,
             fields,
@@ -456,7 +451,7 @@ mod tests {
             lines.start_line(),
             &fields,
             &Limits::new(),
-            Method::Get,
+            crate::method::Kind::Get,
             false,
         )
     }
@@ -467,23 +462,23 @@ mod tests {
         let limits = Limits::new();
         let tunnel = b"HTTP/1.1 200 OK\r\nContent-Length: invalid\r\nContent-Length: 1\r\nTransfer-Encoding: invalid;\r\n\r\ntunnel";
         let Ok(Parsed::Complete { head, len }) =
-            parse_response_head(tunnel, &limits, Method::Connect, &mut fields)
+            parse_response_head(tunnel, &limits, Method::CONNECT, &mut fields)
         else {
             panic!("successful CONNECT ignores framing fields");
         };
         assert_eq!(head.view().content_length(), None);
         assert_eq!(&tunnel[len..], b"tunnel");
-        assert!(parse_response_head(tunnel, &limits, Method::Get, &mut fields).is_err());
+        assert!(parse_response_head(tunnel, &limits, Method::GET, &mut fields).is_err());
 
         let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: , chunked, ,\r\n\r\n";
         let Ok(Parsed::Complete { head, .. }) =
-            parse_response_head(response, &limits, Method::Get, &mut fields)
+            parse_response_head(response, &limits, Method::GET, &mut fields)
         else {
             panic!("responses tolerate a bounded number of empty codings");
         };
         assert_eq!(head.view().framing(), BodyFraming::Chunked);
         let excessive = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: ,,,,,,,,,,,,,,,,,chunked\r\n\r\n";
-        assert!(parse_response_head(excessive, &limits, Method::Get, &mut fields).is_err());
+        assert!(parse_response_head(excessive, &limits, Method::GET, &mut fields).is_err());
     }
 
     #[test]
@@ -491,10 +486,10 @@ mod tests {
         let mut fields = [FieldSpan::default(); 3];
         let limits = Limits::new();
         for (method, status) in [
-            (Method::Get, 204),
-            (Method::Head, 200),
-            (Method::Get, 304),
-            (Method::Get, 103),
+            (Method::GET, 204),
+            (Method::HEAD, 200),
+            (Method::GET, 304),
+            (Method::GET, 103),
         ] {
             let msg = format!(
                 "HTTP/1.1 {status}\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n"
@@ -506,12 +501,12 @@ mod tests {
         }
         let msg = b"HTTP/1.1 204 Empty\r\nTransfer-Encoding: chunked\r\n\r\n";
         assert_eq!(
-            parse_response_head(msg, &limits, Method::Get, &mut fields).err(),
+            parse_response_head(msg, &limits, Method::GET, &mut fields).err(),
             Some(PeerError::InvalidTransferEncoding)
         );
         let msg = b"HTTP/1.1 204 Empty\r\nContent-Length: 9\r\n\r\nnext";
         let Parsed::Complete { head, len } =
-            parse_response_head(msg, &limits, Method::Get, &mut fields).unwrap()
+            parse_response_head(msg, &limits, Method::GET, &mut fields).unwrap()
         else {
             panic!()
         };
@@ -550,7 +545,7 @@ mod tests {
         let mut fields = [FieldSpan::default(); 4];
         let input = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc";
         let Ok(Parsed::Complete { head, len }) =
-            parse_response_head(input, &Limits::new(), Method::Get, &mut fields)
+            parse_response_head(input, &Limits::new(), Method::GET, &mut fields)
         else {
             panic!()
         };
@@ -562,7 +557,7 @@ mod tests {
         );
         let mut fields = [FieldSpan::default(); 4];
         let Ok(Parsed::Complete { head, .. }) =
-            parse_response_head(input, &Limits::new(), Method::Connect, &mut fields)
+            parse_response_head(input, &Limits::new(), Method::CONNECT, &mut fields)
         else {
             panic!()
         };
@@ -572,7 +567,7 @@ mod tests {
             parse_response_head(
                 b"\r\nHTTP/1.1 200 OK\r\n\r\n",
                 &Limits::new(),
-                Method::Get,
+                Method::GET,
                 &mut fields
             )
             .err(),
@@ -580,13 +575,13 @@ mod tests {
         );
         let mut fields = [FieldSpan::default(); 4];
         assert!(matches!(
-            parse_response_head(b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n", &Limits::new(), Method::Get, &mut fields),
+            parse_response_head(b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n", &Limits::new(), Method::GET, &mut fields),
             Ok(Parsed::Complete { head, .. }) if head.view().is_informational()
         ));
         let v = vec![b'x'; 3];
         let mut fields = [FieldSpan::default(); 4];
         assert!(matches!(
-            parse_response_head(&v, &Limits::new(), Method::Get, &mut fields),
+            parse_response_head(&v, &Limits::new(), Method::GET, &mut fields),
             Ok(Parsed::Partial)
         ));
     }

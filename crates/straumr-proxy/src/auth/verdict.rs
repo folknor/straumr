@@ -18,9 +18,9 @@ pub(crate) enum LoginVerdict {
 }
 
 impl LoginVerdict {
-    pub fn judge(status: u16, sent: Sent<'_>, offers: &Challenges) -> Self {
+    pub fn judge(status: straumr_http_core::Status, sent: Sent<'_>, offers: &Challenges) -> Self {
         let disclosed = !matches!(sent, Sent::Anonymous);
-        match status {
+        match status.as_u16() {
             200..=299 if disclosed => {
                 if let Sent::Digest(session) = sent {
                     session.prove();
@@ -74,18 +74,30 @@ mod tests {
             (407, Sent::Credentials, &empty, Refused),
             (502, Sent::Credentials, &empty, Unknown),
         ] {
-            let verdict = LoginVerdict::judge(status, sent, offers);
+            let verdict = LoginVerdict::judge(
+                straumr_http_core::Status::new(status).unwrap(),
+                sent,
+                offers,
+            );
             assert_eq!(
                 std::mem::discriminant(&verdict),
                 std::mem::discriminant(&expected),
                 "{status}"
             );
         }
-        let Retry(first) = LoginVerdict::judge(407, Sent::Credentials, &digest) else {
+        let Retry(first) = LoginVerdict::judge(
+            straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED,
+            Sent::Credentials,
+            &digest,
+        ) else {
             panic!("Digest alone can replace preemptive Basic");
         };
         let stale = Challenges::new([&b"Digest realm=r, nonce=n2, qop=auth, stale=true"[..]]);
-        let Retry(second) = LoginVerdict::judge(407, Sent::Digest(&first), &stale) else {
+        let Retry(second) = LoginVerdict::judge(
+            straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED,
+            Sent::Digest(&first),
+            &stale,
+        ) else {
             panic!("allow one stale nonce renewal");
         };
         for (status, offers, expected) in [
@@ -94,7 +106,11 @@ mod tests {
             (502, &empty, Unknown),
             (204, &empty, Accepted),
         ] {
-            let verdict = LoginVerdict::judge(status, Sent::Digest(&second), offers);
+            let verdict = LoginVerdict::judge(
+                straumr_http_core::Status::new(status).unwrap(),
+                Sent::Digest(&second),
+                offers,
+            );
             assert_eq!(
                 std::mem::discriminant(&verdict),
                 std::mem::discriminant(&expected),
@@ -103,7 +119,11 @@ mod tests {
             assert_eq!(second.proven(), status == 204);
         }
         assert!(matches!(
-            LoginVerdict::judge(407, Sent::Digest(&second), &digest),
+            LoginVerdict::judge(
+                straumr_http_core::status::PROXY_AUTHENTICATION_REQUIRED,
+                Sent::Digest(&second),
+                &digest
+            ),
             Retry(_)
         ));
     }

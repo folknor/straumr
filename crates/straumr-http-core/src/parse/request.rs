@@ -22,7 +22,7 @@ use core::fmt;
 /// let mut conn = ServerConn::new();
 /// let _ = conn.feed(b"GET /search?q=rust HTTP/1.1\r\nHost: example.com\r\n\r\n");
 /// let ServerEvent::Request(req) = conn.poll().unwrap() else { panic!() };
-/// assert_eq!(req.method(), Method::Get);
+/// assert_eq!(req.method(), Method::GET);
 /// assert_eq!(req.path(), "/search");
 /// assert_eq!(req.query(), Some("q=rust"));
 /// assert_eq!(req.version(), Version::Http11);
@@ -56,11 +56,11 @@ impl<'a> RequestHead<'a> {
     /// # let mut conn = ServerConn::new();
     /// # let _ = conn.feed(b"DELETE /x HTTP/1.1\r\nHost: a\r\n\r\n");
     /// # let ServerEvent::Request(req) = conn.poll().unwrap() else { panic!() };
-    /// assert_eq!(req.method(), Method::Delete);
+    /// assert_eq!(req.method(), Method::DELETE);
     /// ```
     #[must_use]
     pub fn method(&self) -> Method {
-        self.info.method
+        Method::from_bytes(self.info.method_span.get(self.head)).expect("validated method token")
     }
 
     /// The method exactly as received.
@@ -72,7 +72,7 @@ impl<'a> RequestHead<'a> {
     /// # let mut conn = ServerConn::new();
     /// # let _ = conn.feed(b"PROPFIND /x HTTP/1.1\r\nHost: a\r\n\r\n");
     /// # let ServerEvent::Request(req) = conn.poll().unwrap() else { panic!() };
-    /// assert_eq!(req.method(), Method::Other);
+    /// assert_eq!(req.method(), "PROPFIND");
     /// assert_eq!(req.method_str(), "PROPFIND");
     /// ```
     #[must_use]
@@ -282,10 +282,8 @@ impl<'a> RequestHead<'a> {
 
     /// The authority the request is for (`host [":" port]`), if known.
     ///
-    /// This is the `Host` field, except for an absolute-form target
-    /// (`GET http://example.com/ HTTP/1.1`), whose authority wins: RFC 9112
-    /// section 3.2.2 requires a server to ignore `Host` then, so the two can
-    /// never be read differently. The raw field stays available through
+    /// Use the request target for absolute-form requests and CONNECT, and
+    /// the Host field otherwise. The raw field stays available through
     /// `header("host")`. HTTP/1.1 requests always carry a valid `Host`;
     /// HTTP/1.0 requests may not, and an empty `Host` (a target with no
     /// authority) is reported as `Some("")`.
@@ -311,6 +309,11 @@ impl<'a> RequestHead<'a> {
             .authority
             .or(self.info.host)
             .and_then(|s| core::str::from_utf8(s.get(self.head)).ok())
+    }
+
+    /// Effective authority when it denotes a concrete endpoint.
+    pub fn authority(&self) -> Option<crate::Authority<'a>> {
+        crate::Authority::parse(self.host()?)
     }
 
     /// Whether the client sent `Expect: 100-continue` and is waiting for a

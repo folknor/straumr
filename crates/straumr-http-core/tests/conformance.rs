@@ -404,7 +404,7 @@ const ROWS: &[Row] = &[
         statement: "a response to HEAD has no body, whatever its fields say",
         check: || {
             let ev = client(
-                &Request::new("HEAD", "/").header("host", "a"),
+                &Request::new(straumr_http_core::Method::HEAD, "/").header("host", "a"),
                 b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n",
             );
             ensure(
@@ -453,7 +453,7 @@ const ROWS: &[Row] = &[
         statement: "a 2xx response to CONNECT switches to a tunnel; Content-Length and Transfer-Encoding are ignored",
         check: || {
             let ev = client(
-                &Request::new("CONNECT", "a:443").header("host", "a:443"),
+                &Request::new(straumr_http_core::Method::CONNECT, "a:443").header("host", "a:443"),
                 b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nTLS",
             );
             ensure(
@@ -477,9 +477,13 @@ const ROWS: &[Row] = &[
         section: "RFC 9110 8.6",
         statement: "a server MUST NOT send Content-Length in a 1xx or 204 response",
         check: || {
-            answer(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", &Response::new(204)).and_then(
-                |(out, _)| ensure(!contains(&out, b"content-length"), "content-length on 204"),
+            answer(
+                b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+                &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
             )
+            .and_then(|(out, _)| {
+                ensure(!contains(&out, b"content-length"), "content-length on 204")
+            })
         },
     },
     Row {
@@ -488,7 +492,7 @@ const ROWS: &[Row] = &[
         check: || {
             answer(
                 b"CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\n\r\n",
-                &Response::new(200),
+                &Response::new(straumr_http_core::FinalStatus::OK),
             )
             .and_then(|(out, _)| {
                 ensure(
@@ -504,7 +508,7 @@ const ROWS: &[Row] = &[
         check: || {
             answer(
                 b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n",
-                &Response::text(200, "hello"),
+                &Response::text(straumr_http_core::FinalStatus::OK, "hello"),
             )
             .and_then(|(out, _)| {
                 ensure(
@@ -546,11 +550,14 @@ const ROWS: &[Row] = &[
         section: "RFC 9112 9.3",
         statement: "HTTP/1.1 connections persist by default; \"close\" in Connection ends them after the response",
         check: || {
-            answer(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", &Response::new(204))
-                .and_then(|(_, closed)| ensure(!closed, "HTTP/1.1 closed by default"))?;
+            answer(
+                b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+                &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
+            )
+            .and_then(|(_, closed)| ensure(!closed, "HTTP/1.1 closed by default"))?;
             answer(
                 b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
-                &Response::new(204),
+                &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
             )
             .and_then(|(out, closed)| {
                 ensure(
@@ -564,11 +571,14 @@ const ROWS: &[Row] = &[
         section: "RFC 9112 9.3",
         statement: "an HTTP/1.0 connection persists only when the client sent keep-alive",
         check: || {
-            answer(b"GET / HTTP/1.0\r\n\r\n", &Response::new(204))
-                .and_then(|(_, closed)| ensure(closed, "HTTP/1.0 kept alive without asking"))?;
+            answer(
+                b"GET / HTTP/1.0\r\n\r\n",
+                &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
+            )
+            .and_then(|(_, closed)| ensure(closed, "HTTP/1.0 kept alive without asking"))?;
             answer(
                 b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
-                &Response::new(204),
+                &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
             )
             .and_then(|(out, closed)| {
                 ensure(
@@ -587,8 +597,11 @@ const ROWS: &[Row] = &[
                 conn.feed(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nab");
             drop(conn.poll());
             let mut out = Vec::new();
-            conn.respond(&Response::new(413), &mut out)
-                .map_err(|e| format!("{e:?}"))?;
+            conn.respond(
+                &Response::new(straumr_http_core::FinalStatus::CONTENT_TOO_LARGE),
+                &mut out,
+            )
+            .map_err(|e| format!("{e:?}"))?;
             ensure(
                 contains(&out, b"connection: close")
                     && matches!(conn.poll(), Ok(ServerEvent::Closed)),
@@ -612,8 +625,11 @@ const ROWS: &[Row] = &[
                         if !matches!(conn.poll(), Ok(ServerEvent::AwaitingResponse)) {
                             return Err("next request parsed before the response".into());
                         }
-                        conn.respond(&Response::new(204), &mut Vec::new())
-                            .map_err(|e| format!("{e:?}"))?;
+                        conn.respond(
+                            &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
+                            &mut Vec::new(),
+                        )
+                        .map_err(|e| format!("{e:?}"))?;
                     }
                     Ok(ServerEvent::NeedInput) => break,
                     other => return Err(format!("{other:?}")),
@@ -791,7 +807,10 @@ const ROWS: &[Row] = &[
             let _feed_result = conn.feed(b"GET / HTTP/1.0\r\n\r\n");
             while !matches!(conn.poll(), Ok(ServerEvent::RequestEnd)) {}
             let mut out = Vec::new();
-            let hints = conn.send_informational(&Response::new(103), &mut out);
+            let hints = conn.send_informational(
+                &Response::informational(straumr_http_core::InterimStatus::EARLY_HINTS),
+                &mut out,
+            );
             let cont = conn.send_continue(&mut out);
             ensure(
                 hints == Err(UsageError::InterimNotAllowed)
@@ -809,13 +828,25 @@ const ROWS: &[Row] = &[
             let _feed_result = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
             while !matches!(conn.poll(), Ok(ServerEvent::RequestEnd)) {}
             let mut out = Vec::new();
-            conn.send_informational(&Response::new(103), &mut out)
-                .map_err(|e| format!("{e:?}"))?;
-            conn.send_informational(&Response::new(102), &mut out)
-                .map_err(|e| format!("{e:?}"))?;
-            conn.respond(&Response::new(204), &mut out)
-                .map_err(|e| format!("{e:?}"))?;
-            let late = conn.send_informational(&Response::new(103), &mut Vec::new());
+            conn.send_informational(
+                &Response::informational(straumr_http_core::InterimStatus::EARLY_HINTS),
+                &mut out,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            conn.send_informational(
+                &Response::informational(straumr_http_core::InterimStatus::PROCESSING),
+                &mut out,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            conn.respond(
+                &Response::new(straumr_http_core::FinalStatus::NO_CONTENT),
+                &mut out,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let late = conn.send_informational(
+                &Response::informational(straumr_http_core::InterimStatus::EARLY_HINTS),
+                &mut Vec::new(),
+            );
             let events = client(&get(), &out);
             ensure(
                 late == Err(UsageError::InterimNotAllowed)
@@ -875,7 +906,10 @@ const ROWS: &[Row] = &[
             while !matches!(conn.poll(), Ok(ServerEvent::RequestEnd)) {}
             let mut out = Vec::new();
             let BodyPlan::Stream(token) = conn
-                .respond(&Response::new(200).chunked(), &mut out)
+                .respond(
+                    &Response::new(straumr_http_core::FinalStatus::OK).chunked(),
+                    &mut out,
+                )
                 .map_err(|e| format!("{e:?}"))?
             else {
                 return Err("expected a streamed response".into());

@@ -204,23 +204,23 @@ impl Proxy {
     /// also be used when forwarding. CONNECT owns the authority, framing,
     /// connection options and expectation handling.
     pub fn with_header(mut self, name: &str, value: impl AsRef<[u8]>) -> Result<Self> {
-        use http::header::{EXPECT, HOST, PROXY_AUTHORIZATION};
         use straumr_http_core::{
             UsageError,
-            fields::{is_h1_managed_field, validate_field},
+            fields::{ReservedHeader, validate_field},
         };
 
         let value = value.as_ref();
         validate_field(name, value).map_err(Error::InvalidConnect)?;
         let name = http::HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| Error::InvalidConnect(UsageError::InvalidHeaderName))?;
-        if name == HOST || name == EXPECT || is_h1_managed_field(name.as_str()) {
+        let role = ReservedHeader::classify(&name);
+        if role.is_some_and(|r| r != ReservedHeader::ProxyCredential) {
             return Err(Error::InvalidConnect(UsageError::ReservedHeader));
         }
         let mut value = http::HeaderValue::from_bytes(value)
             .map_err(|_| Error::InvalidConnect(UsageError::InvalidHeaderValue))?;
         value.set_sensitive(true);
-        if name == PROXY_AUTHORIZATION {
+        if role == Some(ReservedHeader::ProxyCredential) {
             if self.authorization.is_some() {
                 return Err(Error::Invalid(
                     crate::InvalidInput::DuplicateProxyAuthorization,

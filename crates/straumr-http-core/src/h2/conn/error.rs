@@ -238,7 +238,7 @@ pub enum Malformed {
     /// `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding`,
     /// or `upgrade`.
     ConnectionSpecific,
-    /// `te` with a value other than `trailers`.
+    /// `te` outside a request head or with a value other than `trailers`.
     Te,
     /// A pseudo-header this crate does not accept (`:protocol` included,
     /// unless [`Config::connect_protocol`](super::Config::connect_protocol)
@@ -261,6 +261,8 @@ pub enum Malformed {
     Authority,
     /// Pseudo-headers in trailers.
     PseudoInTrailers,
+    /// A field with framing, routing or other semantics forbidden in trailers.
+    ForbiddenTrailer,
     /// A second field section without `END_STREAM`.
     TrailersWithoutEnd,
     /// `content-length` is forbidden, invalid, repeated or inconsistent with the body.

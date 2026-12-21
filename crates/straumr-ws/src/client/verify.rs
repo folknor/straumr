@@ -40,21 +40,21 @@ impl ClientHandshake {
     /// let client = ClientHandshake::with_nonce([1; 16]);
     /// let bad = [("Upgrade", &b"websocket"[..]), ("Connection", b"upgrade"),
     ///            ("Sec-WebSocket-Accept", b"AAAAAAAAAAAAAAAAAAAAAAAAAAA=")];
-    /// assert_eq!(client.verify(101, bad), Err(ResponseRejected::AcceptMismatch));
-    /// assert!(matches!(client.verify(403, []), Ok(Some(straumr_ws::OpeningResponse::Refused(_)))));
+    /// assert_eq!(client.verify(straumr_http_core::status::SWITCHING_PROTOCOLS, bad), Err(ResponseRejected::AcceptMismatch));
+    /// assert!(matches!(client.verify(straumr_http_core::status::FORBIDDEN, []), Ok(Some(straumr_ws::OpeningResponse::Refused(_)))));
     ///
     /// let client = ClientHandshake::with_nonce(*b"the sample nonce").with_protocols(&["chat"]).unwrap();
     /// let good = [
     ///     ("Upgrade", &b"websocket"[..]), ("Connection", b"Upgrade"),
     ///     ("Sec-WebSocket-Accept", b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), ("Sec-WebSocket-Protocol", b"chat"),
     /// ];
-    /// let response = client.verify(101, good)?;
+    /// let response = client.verify(straumr_http_core::status::SWITCHING_PROTOCOLS, good)?;
     /// assert!(matches!(response, Some(straumr_ws::OpeningResponse::Opened { protocol: Some("chat") })));
     /// # Ok::<(), ResponseRejected>(())
     /// ```
     pub fn verify<'h, I>(
         &self,
-        status: u16,
+        status: straumr_http_core::Status,
         headers: I,
     ) -> Result<Option<OpeningResponse<'_>>, ResponseRejected>
     where
@@ -79,7 +79,7 @@ impl ClientHandshake {
         });
         let mut buffer = HeadBuffer::default();
         let parsed = buffer
-            .response(Method::Get, status, headers, crate::head::MAX_PARTS)
+            .response(Method::GET, status, headers, crate::head::MAX_PARTS)
             .map_err(crate::head::response_error)?;
         self.verify_http(&parsed.view())
     }
@@ -209,7 +209,7 @@ mod tests {
             ("Sec-WebSocket-Protocol", b"chat"),
         ];
         assert_eq!(
-            client.verify(101, good),
+            client.verify(straumr_http_core::status::SWITCHING_PROTOCOLS, good),
             Ok(Some(OpeningResponse::Opened {
                 protocol: Some("chat")
             }))
@@ -217,48 +217,51 @@ mod tests {
         let mut ext = good.to_vec();
         ext.push(("Sec-WebSocket-Extensions", b"permessage-deflate"));
         assert_eq!(
-            client.verify(101, ext),
+            client.verify(straumr_http_core::status::SWITCHING_PROTOCOLS, ext),
             Err(ResponseRejected::UnexpectedExtension)
         );
         let mut empty_ext = good.to_vec();
         empty_ext.push(("Sec-WebSocket-Extensions", b" , "));
         assert_eq!(
-            client.verify(101, empty_ext),
+            client.verify(straumr_http_core::status::SWITCHING_PROTOCOLS, empty_ext),
             Err(ResponseRejected::UnexpectedExtension)
         );
         // A value that is not a list is refused, not read as empty.
         let mut broken_ext = good.to_vec();
         broken_ext.push(("Sec-WebSocket-Extensions", b"\"x"));
         assert_eq!(
-            client.verify(101, broken_ext),
+            client.verify(straumr_http_core::status::SWITCHING_PROTOCOLS, broken_ext),
             Err(ResponseRejected::UnexpectedExtension)
         );
         let mut other = good.to_vec();
         other[3] = ("Sec-WebSocket-Protocol", b"superchat");
         assert_eq!(
-            client.verify(101, other),
+            client.verify(straumr_http_core::status::SWITCHING_PROTOCOLS, other),
             Err(ResponseRejected::InvalidProtocol)
         );
         let mut twice = good.to_vec();
         twice.push(("Sec-WebSocket-Protocol", b"chat"));
         assert_eq!(
-            client.verify(101, twice),
+            client.verify(straumr_http_core::status::SWITCHING_PROTOCOLS, twice),
             Err(ResponseRejected::InvalidProtocol)
         );
         let mut two_accepts = good.to_vec();
         two_accepts.push(("Sec-WebSocket-Accept", b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
         assert_eq!(
-            client.verify(101, two_accepts),
+            client.verify(straumr_http_core::status::SWITCHING_PROTOCOLS, two_accepts),
             Err(ResponseRejected::AcceptMismatch)
         );
         assert_eq!(
-            client.verify(101, good[1..].to_vec()),
+            client.verify(
+                straumr_http_core::status::SWITCHING_PROTOCOLS,
+                good[1..].to_vec()
+            ),
             Err(ResponseRejected::MissingUpgrade)
         );
         let mut no_conn = good.to_vec();
         let _removed = no_conn.remove(1);
         assert_eq!(
-            client.verify(101, no_conn),
+            client.verify(straumr_http_core::status::SWITCHING_PROTOCOLS, no_conn),
             Err(ResponseRejected::MissingConnectionUpgrade)
         );
         let mut out = Vec::new();

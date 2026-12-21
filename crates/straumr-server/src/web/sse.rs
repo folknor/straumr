@@ -36,7 +36,7 @@ impl Reply {
     /// use straumr_server::{BodyLimit, web::{App, Reply, sse}};
     ///
     /// let mut app = App::default();
-    /// app.blocking_route("GET", "/clock", BodyLimit(0), |req| {
+    /// app.blocking_route(straumr_server::Method::GET, "/clock", BodyLimit(0), |req| {
     ///     let info = req.info;
     ///     Reply::events(move |out| {
     ///         while !info.wait_stop(Duration::from_secs(1)) {
@@ -57,7 +57,7 @@ impl Reply {
     }
 }
 fn event_stream() -> Response {
-    Response::new(200)
+    Response::new(crate::FinalStatus::OK)
         .header("content-type", "text/event-stream")
         .header("cache-control", "no-cache, no-transform")
         .header("x-accel-buffering", "no")

@@ -2,7 +2,7 @@
 use super::*;
 use crate::clock::Deadline;
 use futures_lite::{AsyncRead, AsyncWrite};
-use std::{net::SocketAddr, pin::Pin};
+use std::{net::SocketAddr, pin::Pin, sync::Arc};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Protocol {
@@ -36,9 +36,16 @@ impl Protocol {
     }
 }
 
+/// Whether a connector may use absolute-form HTTP forwarding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteRequirement {
+    Any,
+    Tunnel,
+}
+
 #[derive(Clone)]
 pub struct Target {
-    pub url: Url,
+    pub origin: OriginHost,
     pub address: Option<SocketAddr>,
     pub protocol: Protocol,
     pub keepalive: Option<Duration>,
@@ -47,15 +54,58 @@ pub struct Target {
     pub deadline: Instant,
     /// The stream will carry more than HTTP, such as a WebSocket after its
     /// upgrade. A proxy has to tunnel it, so `Transport::forward` stays empty.
-    pub tunnel: bool,
+    pub requirement: RouteRequirement,
 }
-impl Target {
-    pub fn authority(&self) -> &str {
-        authority(&self.url)
+/// URL host views for HTTP, DNS and certificate matching. The wire
+/// authority includes IPv6 brackets and the explicit non-default port.
+/// Only certificate matching removes the DNS root label.
+#[derive(Clone)]
+pub struct OriginHost(Arc<Endpoint>);
+
+struct Endpoint {
+    url: Url,
+    authority: straumr_http_core::grammar::OwnedAuthority,
+}
+
+impl OriginHost {
+    /// Bind the authority to this immutable URL before routing. All sessions
+    /// and connector attempts for this hop share the same parsed endpoint.
+    pub fn from_url(url: Url) -> Option<Self> {
+        // Reject a second root label before the TLS layer can independently
+        // strip another dot from an already normalized reference name.
+        let host = url.host_str()?;
+        if host == "." || host.ends_with("..") {
+            return None;
+        }
+        let text = &url[url::Position::BeforeHost..url::Position::AfterPort];
+        let authority = straumr_http_core::grammar::OwnedAuthority::parse(text.to_owned())?;
+        Some(Self(Arc::new(Endpoint { url, authority })))
     }
-}
-pub(crate) fn authority(url: &Url) -> &str {
-    &url[url::Position::BeforeHost..url::Position::AfterPort]
+
+    pub fn url(&self) -> &Url {
+        &self.0.url
+    }
+    pub fn authority(&self) -> straumr_http_core::Authority<'_> {
+        self.0.authority.view()
+    }
+    pub fn dial_host(&self) -> &str {
+        let raw = self.url().host_str().expect("validated URL host");
+        match self.authority().endpoint().host {
+            straumr_http_core::grammar::Host::V6(_) => &raw[1..raw.len() - 1],
+            _ => raw,
+        }
+    }
+    pub fn tls_name(&self) -> &str {
+        let name = self.dial_host();
+        name.strip_suffix('.').unwrap_or(name)
+    }
+    pub fn loopback(&self) -> Option<straumr_http_core::grammar::Loopback> {
+        self.authority()
+            .endpoint()
+            .host
+            .map_name(|_| self.dial_host())
+            .loopback()
+    }
 }
 
 pub trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -64,15 +114,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
 pub trait ForwardProxy: Send {
     /// The `Proxy-Authorization` value for a request with this method and
     /// absolute-form target. Digest answers each request on its own.
-    fn authorization(&self, method: &str, uri: &str) -> Option<HeaderValue>;
+    fn authorization(&self, method: &http::Method, uri: &str) -> Option<HeaderValue>;
 
     /// Builds credentials or reports a local failure before sending the request.
-    fn try_authorization(&self, method: &str, uri: &str) -> Result<Option<HeaderValue>> {
+    fn try_authorization(&self, method: &http::Method, uri: &str) -> Result<Option<HeaderValue>> {
         Ok(self.authorization(method, uri))
     }
     fn before_write(&mut self) -> Result<()>;
     /// `challenges` are the response's `Proxy-Authenticate` values.
-    fn response(&mut self, status: StatusCode, challenges: &[&[u8]]) -> Result<()>;
+    fn response(&mut self, status: straumr_http_core::Status, challenges: &[&[u8]]) -> Result<()>;
 }
 pub struct Transport {
     pub forward: Option<Box<dyn ForwardProxy>>,
@@ -135,7 +185,7 @@ impl Connector for Tcp {
         limits: &'a ClientLimits,
     ) -> ConnectUntil<'a> {
         Box::pin(async move {
-            if target.url.scheme() != "http" {
+            if target.origin.url().scheme() != "http" {
                 return Err(Error::new(ErrorKind::Connect));
             }
             let io = target.dial(clock, resolver, limits).await?;
@@ -169,7 +219,7 @@ impl Connector for Direct {
                 .validate_origin_scheme()
                 .map_err(|e| Error::with_source(ErrorKind::Invalid, e))?;
             let io = target.dial(clock, resolver, limits).await?;
-            if target.url.scheme() == "http" {
+            if target.origin.url().scheme() == "http" {
                 return Ok(Transport::origin(io, target.protocol));
             }
             target
@@ -243,20 +293,15 @@ impl Transport {
     }
 }
 impl Target {
-    fn host(&self) -> &str {
-        self.url
-            .host_str()
-            .unwrap_or_default()
-            .trim_matches(['[', ']'])
-    }
     async fn resolve(
         &self,
         resolver: Option<&dyn Resolver>,
         dns: &socket::DnsPool,
     ) -> io::Result<Vec<SocketAddr>> {
-        let host = self.host();
+        let host = self.origin.dial_host();
         let port = self
-            .url
+            .origin
+            .url()
             .port_or_known_default()
             .ok_or(io::ErrorKind::InvalidInput)?;
         if let Some(resolver) = resolver {
@@ -319,7 +364,7 @@ impl Target {
     }
 
     fn validate_origin_scheme(&self) -> io::Result<()> {
-        match self.url.scheme() {
+        match self.origin.url().scheme() {
             "http" | "https" => Ok(()),
             _ => Err(io::ErrorKind::InvalidInput.into()),
         }
@@ -332,7 +377,7 @@ impl Target {
         policy: &TlsPolicy,
     ) -> io::Result<Transport> {
         self.validate_origin_scheme()?;
-        if self.url.scheme() == "http" {
+        if self.origin.url().scheme() == "http" {
             return Ok(Transport::origin(io, self.protocol));
         }
         let offer: Vec<_> = self
@@ -342,7 +387,7 @@ impl Target {
             .copied()
             .map(Protocol::alpn)
             .collect();
-        let tls = policy.connect(io, self.host(), &offer).await?;
+        let tls = policy.connect(io, self.origin.tls_name(), &offer).await?;
         let protocol = self.protocol.negotiated(tls.protocol())?;
         Ok(Transport::origin(tls, protocol))
     }
@@ -352,6 +397,26 @@ impl Target {
 mod tests {
     use crate::*;
     use futures_lite::future;
+    #[test]
+    fn origin_views_keep_wire_and_dial_identity() {
+        assert!(OriginHost::from_url(Url::parse("https://example.test../").unwrap()).is_none());
+        for (url, authority, dial, tls) in [
+            (
+                "https://A.Example.:8443/",
+                "a.example.:8443",
+                "a.example.",
+                "a.example",
+            ),
+            ("https://[::1]:444/", "[::1]:444", "::1", "::1"),
+            ("http://127.1/", "127.0.0.1", "127.0.0.1", "127.0.0.1"),
+        ] {
+            let host = OriginHost::from_url(Url::parse(url).unwrap()).unwrap();
+            assert_eq!(host.authority().as_str(), authority);
+            assert_eq!(host.dial_host(), dial);
+            assert_eq!(host.tls_name(), tls);
+        }
+    }
+
     #[test]
     fn alpn_selection_follows_the_protocol_offer() {
         for protocol in [Protocol::Http1, Protocol::Http2] {
@@ -388,13 +453,13 @@ mod tests {
 
     fn target(url: &str) -> Target {
         Target {
-            url: Url::parse(url).unwrap(),
+            origin: OriginHost::from_url(Url::parse(url).unwrap()).unwrap(),
             address: Some("127.0.0.1:1".parse().unwrap()),
             protocol: Protocol::Http1,
             keepalive: None,
             driver: Driver::Blocking,
             deadline: Instant::now() + Duration::from_secs(1),
-            tunnel: false,
+            requirement: RouteRequirement::Any,
         }
     }
 
