@@ -321,9 +321,8 @@ pub fn connect_with<S: Read + Write>(
     path: &str,
     handshake: &ClientHandshake,
 ) -> Result<(WebSocket<S>, Option<String>), Error> {
-    let (opening::Opened { protocol, leftover }, connection) =
-        connect_handshake(&mut stream, host, path, handshake)?;
-    let ws = WebSocket::from_upgraded(stream, &leftover, connection);
+    let (connection, protocol) = connect_handshake(&mut stream, host, path, handshake)?;
+    let ws = WebSocket::from_upgraded(stream, &[], connection);
     Ok((ws, protocol))
 }
 
@@ -346,11 +345,10 @@ pub fn connect_tcp_until(
     handshake: &ClientHandshake,
     deadline: Instant,
 ) -> Result<(WebSocket<std::net::TcpStream>, Option<String>), Error> {
-    let (opening::Opened { protocol, leftover }, connection) =
-        tcp_opening(&mut stream, deadline, |opening| {
-            connect_handshake(opening, host, path, handshake)
-        })?;
-    let ws = WebSocket::from_upgraded(stream, &leftover, connection);
+    let (connection, protocol) = tcp_opening(&mut stream, deadline, |opening| {
+        connect_handshake(opening, host, path, handshake)
+    })?;
+    let ws = WebSocket::from_upgraded(stream, &[], connection);
     Ok((ws, protocol))
 }
 
@@ -359,7 +357,7 @@ fn connect_handshake<S: Read + Write>(
     host: &str,
     path: &str,
     handshake: &ClientHandshake,
-) -> Result<(opening::Opened, Connection), Error> {
+) -> Result<(Connection, Option<String>), Error> {
     complete(opening::connect(
         &mut Blocking(stream),
         host,

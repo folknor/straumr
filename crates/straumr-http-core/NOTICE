@@ -25,3 +25,6 @@ src/date.rs. Extracted the HTTP subset and adapted it to local error types.
 Of what is used here, 0.10.0 differs from 0.7.0 only in the calendar clamp,
 which now stops at the first and last days of the years an `i32` holds; the
 0.10.0 form is the one taken.
+src/grammar/authority.rs includes Host and Origin rules and tests moved
+from straumr-ws, adapted to use the shared wire grammar and concrete IP
+addresses and to reject ambiguous numeric names.

@@ -460,3 +460,179 @@ mod asynchronous {
         server.await.unwrap();
     }
 }
+
+#[test]
+fn websocket_request_corpus_agrees_at_the_http_handoff() {
+    use http::h1::{FieldSpan, Limits, Parsed, ServerConn, ServerEvent, parse_request_head};
+    use ws::{AcceptPolicy, ServerHandshake};
+
+    for (line, extra, valid_http, valid_ws) in [
+        ("GET /a%20b?x=%2F HTTP/1.1", "", true, true),
+        ("GET / HTTP/1.1", "Content-Length: 00\r\n", true, true),
+        ("GET / HTTP/1.1", "Content-Length: 01\r\n", true, false),
+        (
+            "GET / HTTP/1.1",
+            "Transfer-Encoding: chunked\r\n",
+            true,
+            false,
+        ),
+        (
+            "GET / HTTP/1.1",
+            "Content-Length: 0\r\nContent-Length: 00\r\n",
+            false,
+            false,
+        ),
+        (
+            "GET / HTTP/1.1",
+            "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n",
+            false,
+            false,
+        ),
+        ("GET / HTTP/1.1", "Host: x\r\n", false, false),
+        ("GET / HTTP/1.1", "Host : x\r\n", false, false),
+        ("GET / HTTP/1.1", "Sec-WebSocket-Key : x\r\n", false, false),
+        ("GET / HTTP/1.1", "Sec-WebSocket-Key: x\r\n", true, false),
+        ("GET /a%zz HTTP/1.1", "", false, false),
+        ("GET /[x] HTTP/1.1", "", false, false),
+        ("GET //other/x HTTP/1.1", "", true, false),
+        ("GET http://other/x HTTP/1.1", "", true, false),
+        ("GET / HTTP/1.0", "", true, false),
+        ("GET / HTTP/1.2", "", true, false),
+        ("\r\nGET / HTTP/1.1", "", true, false),
+    ] {
+        let text = format!(
+            "{line}\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n{extra}\r\n"
+        );
+        let wire = text.as_bytes();
+        let standalone = ServerHandshake::from_head(wire);
+        assert_eq!(matches!(standalone, Ok(Some(_))), valid_ws, "{text:?}");
+        let mut fields = [FieldSpan::default(); 8];
+        let stateless = parse_request_head(wire, &Limits::new(), &mut fields);
+        let mut server = ServerConn::new();
+        assert_eq!(server.feed(wire), wire.len());
+        let event = server.poll();
+        match (stateless, event) {
+            (Ok(Parsed::Complete { head, len }), Ok(ServerEvent::Request(request))) => {
+                assert!(valid_http, "{text:?}");
+                assert_eq!(len, wire.len());
+                assert_eq!(head.view().framing(), request.framing());
+                for view in [head.view(), request] {
+                    assert_eq!(
+                        AcceptPolicy::new().upgrade(&view).is_ok(),
+                        valid_ws,
+                        "{text:?}"
+                    );
+                    assert_eq!(
+                        ServerHandshake::from_http(&view).map(|h| Some((h, len))),
+                        standalone,
+                        "{text:?}"
+                    );
+                }
+            }
+            (Err(a), Err(b)) => {
+                assert!(!valid_http, "{text:?}");
+                assert_eq!(a, b);
+                assert!(standalone.is_err());
+            }
+            other => panic!("{text:?} {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn websocket_response_corpus_matches_http_client_heads() {
+    use http::h1::{
+        ClientConn, ClientEvent, FieldSpan, Limits, Parsed, Request as HttpRequest,
+        parse_response_head,
+    };
+
+    use straumr_proxy::{Error, Handshake, HttpViolation, Proxy, ProxyViolation, Step, Target};
+
+    let proxy = Proxy::parse("http://proxy.example:8080").unwrap();
+    let target = Target::new("https", "example.com", 443).unwrap();
+    let handshake = ws::ClientHandshake::with_nonce(*b"the sample nonce");
+    for (line, extra, valid_http, valid_ws) in [
+        ("HTTP/1.1 101", "", true, true),
+        ("HTTP/1.1 101 Switch", "", true, true),
+        (
+            "HTTP/1.1 101",
+            "Transfer-Encoding: chunked\r\n",
+            false,
+            false,
+        ),
+        ("HTTP/1.1 101", "Sec-WebSocket-Accept : x\r\n", false, false),
+        ("HTTP/1.1 101", "Sec-WebSocket-Accept: x\r\n", true, false),
+        ("HTTP/1.2 101", "", true, false),
+        ("HTTP/1.0 101", "", true, false),
+        ("HTTP/1.1 999 ", "", false, false),
+        ("HTTP/1.1 099 ", "", false, false),
+    ] {
+        let text = format!(
+            "{line}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+            Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n{extra}\r\n"
+        );
+        let wire = text.as_bytes();
+        // A CONNECT client distinguishes a syntactically valid but
+        // unsolicited 101 from a malformed response to the same request.
+        let mut tunnel = Handshake::new(&proxy, &target).unwrap();
+        let Step::Send(request) = tunnel.step() else {
+            panic!()
+        };
+        tunnel.sent(request.len());
+        let error = wire
+            .iter()
+            .try_for_each(|byte| tunnel.received(std::slice::from_ref(byte)))
+            .unwrap_err();
+        let Error::Protocol(ProxyViolation::Http(why)) = error else {
+            panic!("{error:?}")
+        };
+        assert_eq!(
+            why,
+            if valid_http {
+                HttpViolation::UnaskedUpgrade
+            } else {
+                HttpViolation::MalformedResponse
+            },
+            "{text:?}"
+        );
+        let standalone = handshake.verify_head(wire);
+        assert_eq!(
+            matches!(
+                standalone,
+                Ok(Some((ws::OpeningResponse::Opened { .. }, _)))
+            ),
+            valid_ws,
+            "{text:?}"
+        );
+        let mut fields = [FieldSpan::default(); 8];
+        let result = parse_response_head(wire, &Limits::new(), http::h1::Method::Get, &mut fields);
+        let mut client = ClientConn::new();
+        let request = HttpRequest::get("/")
+            .header("host", "x")
+            .upgrade("websocket");
+        client.send_request(&request, &mut Vec::new()).unwrap();
+        assert_eq!(client.feed(wire), wire.len());
+        match (result, client.poll()) {
+            (Ok(Parsed::Complete { head, len }), Ok(ClientEvent::Response(response))) => {
+                assert!(valid_http, "{text:?}");
+                assert_eq!(len, wire.len());
+                for view in [head.view(), response] {
+                    assert_eq!(
+                        handshake
+                            .verify_http(&view)
+                            .map(|answer| answer.map(|a| (a, len))),
+                        standalone,
+                        "{text:?}"
+                    );
+                }
+            }
+            (Err(a), Err(b)) => {
+                assert!(!valid_http, "{text:?}");
+                assert_eq!(a, b);
+                assert!(standalone.is_err());
+            }
+            other => panic!("{text:?} {other:?}"),
+        }
+    }
+}

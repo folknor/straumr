@@ -263,13 +263,12 @@ pub enum RequestRefusal {
     /// The head is not strict HTTP/1.1: a bad request line (only
     /// `HTTP/1.1` is accepted), a bare CR or LF, a malformed field line,
     /// or (from [`from_request`](crate::ServerHandshake::from_request)) a
-    /// target that is empty or not visible ASCII.
+    /// target outside the accepted origin-form grammar.
     MalformedHead,
-    /// The head did not end within
-    /// [`ServerHandshake::MAX_HEAD`](crate::ServerHandshake::MAX_HEAD)
-    /// bytes. Answered with 431.
+    /// The raw head, retained text or reconstructed fields exceeded the
+    /// opening budget. Answered with 431.
     HeadTooLarge,
-    /// No `Host` field, more than one, or one that is not visible ASCII.
+    /// Missing, repeated or invalid `Host` authority.
     InvalidHost,
     /// More than one `Origin` field, or one that is not visible ASCII.
     InvalidOrigin,
@@ -285,8 +284,7 @@ pub enum RequestRefusal {
     UnsupportedVersion,
     /// A `Sec-WebSocket-Protocol` offer is invalid or exceeds the limit.
     InvalidProtocol,
-    /// The upgrade request declares a body (`Transfer-Encoding`, or a
-    /// `Content-Length` other than `0`). The bytes after the head must be
+    /// The upgrade request declares a body or has invalid framing. The bytes after the head must be
     /// WebSocket frames only, or a front proxy that reads the body would
     /// disagree with this end about where the frames start (request
     /// smuggling). Answer `400`.
@@ -308,11 +306,7 @@ impl fmt::Display for RequestRefusal {
         match self {
             Self::NotGet => f.write_str("the opening handshake must be a GET request"),
             Self::MalformedHead => f.write_str("the HTTP head is not well-formed HTTP/1.1"),
-            Self::HeadTooLarge => write!(
-                f,
-                "the HTTP head exceeds {} KiB",
-                crate::head::MAX_HEAD / 1024
-            ),
+            Self::HeadTooLarge => f.write_str("the HTTP head exceeds the opening byte budget"),
             Self::InvalidHost => f.write_str("missing, repeated, or invalid Host"),
             Self::InvalidOrigin => f.write_str("repeated or invalid Origin"),
             Self::MissingUpgrade => f.write_str("missing `Upgrade: websocket`"),
@@ -321,9 +315,9 @@ impl fmt::Display for RequestRefusal {
             Self::InvalidKey => f.write_str("Sec-WebSocket-Key is not 16 base64-encoded bytes"),
             Self::UnsupportedVersion => f.write_str("Sec-WebSocket-Version must be 13"),
             Self::InvalidProtocol => f.write_str("invalid or unoffered subprotocol"),
-            Self::UnexpectedBody => f.write_str(
-                "the upgrade request declares a body (Transfer-Encoding or Content-Length)",
-            ),
+            Self::UnexpectedBody => {
+                f.write_str("the upgrade request declares a body or has invalid framing")
+            }
             Self::OriginRefused => f.write_str("the Origin is not allowed to connect"),
             Self::ProtocolRequired => f.write_str("none of the server's subprotocols was offered"),
             Self::HostRefused => f.write_str("the Host is not one of this server's names"),
@@ -422,11 +416,7 @@ impl fmt::Display for ResponseRejected {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MalformedHead => f.write_str("the HTTP head is not well-formed HTTP/1.1"),
-            Self::HeadTooLarge => write!(
-                f,
-                "the HTTP head exceeds {} KiB",
-                crate::head::MAX_HEAD / 1024
-            ),
+            Self::HeadTooLarge => f.write_str("the HTTP head exceeds the opening byte budget"),
             Self::MissingUpgrade => f.write_str("missing `Upgrade: websocket`"),
             Self::MissingConnectionUpgrade => f.write_str("missing `Connection: upgrade`"),
             Self::AcceptMismatch => f.write_str("Sec-WebSocket-Accept does not match the key"),

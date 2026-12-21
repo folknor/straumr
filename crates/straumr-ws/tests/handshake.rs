@@ -533,3 +533,44 @@ fn shrinking_after_an_interim_response_is_a_sticky_reader_error() {
     reader.reset();
     assert_eq!(reader.client(&client, bytes), Ok(None));
 }
+
+#[test]
+fn core_target_rules_apply_to_urls_writers_and_external_headers() {
+    let client = ClientHandshake::with_nonce([7; 16]);
+    for target in ["/a%zz", "/a%0", "/a%", "/[a]", "/x#f", "/a\\b", "/x?y=|"] {
+        let mut out = Vec::new();
+        assert_eq!(
+            client.write_request("a", target, &mut out),
+            Err(ConfigError::InvalidTarget)
+        );
+        assert!(out.is_empty());
+        assert!(straumr_ws::WsUrl::parse(&format!("ws://a{target}")).is_err());
+        assert_eq!(
+            ServerHandshake::from_request("GET", target, base_fields()),
+            Err(RequestRefusal::MalformedHead)
+        );
+    }
+    for status in [0, 99, 600, 999] {
+        assert_eq!(
+            client.verify(status, []),
+            Err(ResponseRejected::MalformedHead)
+        );
+    }
+    for (name, value, expected) in [
+        ("Content-Length", &b"00"[..], Ok(())),
+        (
+            "Content-Length",
+            b"00001",
+            Err(RequestRefusal::UnexpectedBody),
+        ),
+        ("X", b"x\r\nHost: y", Err(RequestRefusal::MalformedHead)),
+        ("Host ", b"x", Err(RequestRefusal::MalformedHead)),
+    ] {
+        let mut fields = base_fields();
+        fields.push((name, value));
+        assert_eq!(
+            ServerHandshake::from_request("GET", "/", fields).map(|_| ()),
+            expected
+        );
+    }
+}

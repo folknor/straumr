@@ -1,8 +1,9 @@
 use std::{fmt, ops::Range};
+use straumr_http_core::{BodyFraming, HeadBuffer, Method, Parsed, RequestHead, TargetForm};
 
 use crate::{
     AcceptKey, AcceptPolicy, Connection, HeadReadError, HeadReader, RequestRefusal, accept_key,
-    grammar::{self, Authority, HostPort, Listed, is_target, is_token},
+    grammar::{self, Authority, HostPort, Listed, is_token},
     head::{self, is_visible},
     keys::is_opening_key,
 };
@@ -89,22 +90,22 @@ impl ServerHandshake {
     /// its method, request target, and header fields, as an HTTP layer
     /// parsed them.
     ///
-    /// Checked: the method is `GET`; the target is visible ASCII; exactly
+    /// Checked: the method is `GET`; the target is origin-form; exactly
     /// one `Host`; `Upgrade` lists `websocket` and `Connection` lists
     /// `upgrade` (case-insensitive, in any field of that name);
     /// exactly one `Sec-WebSocket-Version`, equal to `13`; exactly one
     /// `Sec-WebSocket-Key`, the canonical base64 of 16 bytes; at most one
     /// `Origin`; every offered subprotocol a token, at most 64; no body (no
-    /// `Transfer-Encoding`, no `Content-Length` other than `0`), because the
-    /// bytes after the head are the first frames. The HTTP
-    /// layer is trusted for the rest (an HTTP/1.1 request, well-formed
-    /// fields); [`from_head`](Self::from_head) checks those too.
+    /// `Transfer-Encoding`, no nonzero or duplicate `Content-Length`).
+    /// Supply HTTP/1.1 fields with surrounding whitespace already removed.
+    /// The reconstructed head may occupy up to 32 KiB. Prefer
+    /// [`Self::from_http`] when the HTTP layer already has a parsed head.
     ///
     /// # Errors
     ///
-    /// [`RequestRefusal::HeadTooLarge`] if the retained text exceeds [`Self::MAX_HEAD`],
+    /// [`RequestRefusal::HeadTooLarge`] if the reconstructed head or retained text exceeds its budget,
     /// [`RequestRefusal::NotGet`], [`MalformedHead`](RequestRefusal::MalformedHead)
-    /// (bad target), [`InvalidHost`](RequestRefusal::InvalidHost),
+    /// (bad target or field syntax), [`InvalidHost`](RequestRefusal::InvalidHost),
     /// [`MissingUpgrade`](RequestRefusal::MissingUpgrade),
     /// [`MissingConnectionUpgrade`](RequestRefusal::MissingConnectionUpgrade),
     /// [`UnsupportedVersion`](RequestRefusal::UnsupportedVersion),
@@ -141,32 +142,50 @@ impl ServerHandshake {
     where
         I: IntoIterator<Item = (&'h str, &'h [u8])>,
     {
-        if method != "GET" {
-            return Err(RequestRefusal::NotGet);
-        }
-        // Origin-form only: a resource name starting with `/` (RFC 6455
-        // section 4.1). An absolute-form target would carry an authority
-        // that HTTP says to use instead of `Host`, so the Host policy would
-        // check a value the target overrides; `*` and authority-form are
-        // not WebSocket requests.
-        if target.starts_with("//") || !is_target(target) {
+        let mut buffer = HeadBuffer::default();
+        let parsed = buffer
+            .request(method, target, headers, head::MAX_PARTS)
+            .map_err(head::request_error)?;
+        Self::from_http(&parsed.view())
+    }
+
+    /// Check a parsed request using the HTTP layer's Host and body framing.
+    /// Pass through the original head, before rewriting or filtering fields.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_request`]. The wire version must be exactly HTTP/1.1.
+    pub fn from_http(request: &RequestHead<'_>) -> Result<Self, RequestRefusal> {
+        if !head::is_http11(&request.raw()) {
             return Err(RequestRefusal::MalformedHead);
         }
+        if request.method() != Method::Get {
+            return Err(RequestRefusal::NotGet);
+        }
+        let target = request.target();
+        // An absolute target overrides Host. Reject network-path references
+        // here too, since a downstream router may treat them as authorities.
+        if request.target_form() != TargetForm::Origin || target.starts_with("//") {
+            return Err(RequestRefusal::MalformedHead);
+        }
+        if request.framing() != BodyFraming::None {
+            return Err(RequestRefusal::UnexpectedBody);
+        }
+        let host = request
+            .host()
+            .ok_or(RequestRefusal::InvalidHost)?
+            .as_bytes();
+        let parsed = HostPort::parse(host).ok_or(RequestRefusal::InvalidHost)?;
         let mut upgrade = Listed::default();
         let mut connection = Listed::default();
-        let (mut hosts, mut host): (usize, &[u8]) = (0, &[]);
         let (mut origins, mut origin): (usize, &[u8]) = (0, &[]);
         let (mut keys, mut key): (usize, &[u8]) = (0, &[]);
         let (mut versions, mut version_ok) = (0usize, false);
-        let mut body = false;
         // Borrowed until the record is built, so it takes one allocation.
         let mut protocols: [&[u8]; Self::MAX_PROTOCOLS] = [&[]; Self::MAX_PROTOCOLS];
         let mut protocol_count = 0usize;
-        for (name, value) in headers {
-            if name.eq_ignore_ascii_case("host") {
-                hosts += 1;
-                host = value;
-            } else if name.eq_ignore_ascii_case("upgrade") {
+        for (name, value) in request.headers() {
+            if name.eq_ignore_ascii_case("upgrade") {
                 upgrade.read(value, b"websocket", grammar::is_protocol);
             } else if name.eq_ignore_ascii_case("connection") {
                 connection.read(value, b"upgrade", is_token);
@@ -179,14 +198,8 @@ impl ServerHandshake {
             } else if name.eq_ignore_ascii_case("origin") {
                 origins += 1;
                 origin = value;
-            } else if name.eq_ignore_ascii_case("transfer-encoding") {
-                body = true;
-            } else if name.eq_ignore_ascii_case("content-length") {
-                // Only a lone `0` declares no body; anything else (another
-                // number, a list, garbage) is refused, never interpreted.
-                body |= value != b"0";
             } else if name.eq_ignore_ascii_case("sec-websocket-protocol") {
-                for p in grammar::list(value) {
+                for p in grammar::list_elements(value) {
                     let Some(slot) = protocols.get_mut(protocol_count) else {
                         return Err(RequestRefusal::InvalidProtocol);
                     };
@@ -198,18 +211,14 @@ impl ServerHandshake {
                 }
             }
         }
-        if body {
-            return Err(RequestRefusal::UnexpectedBody);
-        }
-        let parsed = HostPort::parse(host).ok_or(RequestRefusal::InvalidHost)?;
-        if hosts != 1 {
-            return Err(RequestRefusal::InvalidHost);
-        }
         if !upgrade.ok() {
             return Err(RequestRefusal::MissingUpgrade);
         }
         if !connection.ok() {
             return Err(RequestRefusal::MissingConnectionUpgrade);
+        }
+        if !request.is_upgrade() {
+            return Err(RequestRefusal::MalformedHead);
         }
         if versions != 1 || !version_ok {
             return Err(RequestRefusal::UnsupportedVersion);
@@ -450,13 +459,14 @@ impl HeadReader<RequestRefusal> {
         &mut self,
         bytes: &[u8],
     ) -> Result<Option<(ServerHandshake, usize)>, RequestRefusal> {
-        let Some(head) = head::split_resume(&mut self.scan, bytes)? else {
+        let Parsed::Complete { head, len } = self
+            .scan
+            .request(bytes, head::MAX_HEAD)
+            .map_err(head::request_error)?
+        else {
             return Ok(None);
         };
-        let (method, target) =
-            head::request_line(head.first).ok_or(RequestRefusal::MalformedHead)?;
-        let handshake = ServerHandshake::from_request(method, target, head.fields())?;
-        Ok(Some((handshake, head.len)))
+        Ok(Some((ServerHandshake::from_http(&head.view())?, len)))
     }
 }
 #[cfg(test)]
@@ -603,7 +613,7 @@ mod tests {
         );
         assert_eq!(
             with("Sec-WebSocket-Protocol", b"chat\x00"),
-            Err(RequestRefusal::InvalidProtocol)
+            Err(RequestRefusal::MalformedHead)
         );
         // `upgrade` inside quotes or a comment is not the token.
         let mut h = without(2);

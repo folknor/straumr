@@ -103,7 +103,9 @@ fn test_attack_smuggled_body_refused_400() {
         "Content-Length: 5\r\n",
         "Transfer-Encoding: chunked\r\n",
         "Content-Length: 0\r\nContent-Length: 5\r\n",
-        "Content-Length: 00\r\n",
+        "Content-Length: 0\r\nContent-Length: 00\r\n",
+        "Content-Length: 00\r\nTransfer-Encoding: chunked\r\n",
+        "Content-Length: 01\r\n",
         "Content-Length: 0, 0\r\n",
         "transfer-encoding: identity\r\n",
     ] {
@@ -131,11 +133,11 @@ fn test_attack_smuggled_body_refused_400() {
 
 #[test]
 fn test_attack_smuggled_body_zero_length_accepted() {
-    assert!(
-        ServerHandshake::from_head(&request("Content-Length: 0\r\n"))
-            .unwrap()
-            .is_some()
-    );
+    for zero in ["0", "00", "000000000000000000000000"] {
+        let wire = request(&format!("Content-Length: {zero}\r\n"));
+        let (_, len) = ServerHandshake::from_head(&wire).unwrap().unwrap();
+        assert_eq!(len, wire.len());
+    }
 }
 
 // T-4: algorithmic complexity in the head reader.

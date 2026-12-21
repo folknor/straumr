@@ -39,11 +39,7 @@ impl AcceptPolicy {
     /// }
     /// ```
     pub fn upgrade(&self, head: &RequestHead<'_>) -> Result<Upgrade, RequestRefusal> {
-        let request =
-            ServerHandshake::from_request(head.method_str(), head.target(), head.headers())?;
-        if !head.is_upgrade() {
-            return Err(RequestRefusal::MalformedHead);
-        }
+        let request = ServerHandshake::from_http(head)?;
         let decision = self.check(&request)?;
         Ok(Upgrade {
             response: decision.response(),

@@ -74,8 +74,9 @@ pub use out::response::Response;
 pub use parse::response::{ParsedResponse, ResponseHead, parse_response_head};
 pub use parse::{
     BodyFraming, CloseReason, Persistence, TargetForm, Version,
+    parts::HeadBuffer,
     request::RequestHead,
-    scanner::{FieldSpan, Span, UpgradeHeadScan, parse_field_line},
+    scanner::{FieldSpan, Span, UpgradeHeadScan},
 };
 pub use preface::{H2_PREFACE, is_h2_preface};
 pub use raw::{HeadFacts, OwnedRequestHead, Parsed, ParsedRequest, RawHead, parse_request_head};

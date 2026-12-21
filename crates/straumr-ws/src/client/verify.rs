@@ -2,12 +2,13 @@ use crate::{
     ClientHandshake, HeadReader, Refusal, ResponseRejected,
     grammar::{self, Listed, Subprotocol, is_token},
 };
+use straumr_http_core::{HeadBuffer, Method, ResponseHead};
 
 /// Whether the comma list `value` is `websocket` alone (ASCII
 /// case-insensitive): a client fails a response whose `Upgrade` names
 /// anything else (RFC 6455 section 4.1).
 fn only_websocket(value: &[u8]) -> bool {
-    let mut members = grammar::list(value).peekable();
+    let mut members = grammar::list_elements(value).peekable();
     members.peek().is_some() && members.all(|m| m.eq_ignore_ascii_case(b"websocket"))
 }
 
@@ -15,10 +16,13 @@ impl ClientHandshake {
     /// Checks the server's response (RFC 6455 section 4.1, the client's
     /// side) from its status and header fields, as an HTTP layer parsed
     /// them. Returns `None` for an informational response other than 101.
-    /// The HTTP layer is responsible for syntax and size limits.
+    /// Supply trimmed HTTP/1.1 fields. The reconstructed head is capped at
+    /// 32 KiB. Prefer [`Self::verify_http`] with a parsed response.
     ///
     /// # Errors
     ///
+    /// [`ResponseRejected::MalformedHead`] for invalid HTTP,
+    /// [`ResponseRejected::HeadTooLarge`] for an oversized head,
     /// [`ResponseRejected::MissingNonce`] for a template,
     /// [`MissingUpgrade`](ResponseRejected::MissingUpgrade),
     /// [`MissingConnectionUpgrade`](ResponseRejected::MissingConnectionUpgrade),
@@ -56,12 +60,51 @@ impl ClientHandshake {
     where
         I: IntoIterator<Item = (&'h str, &'h [u8])>,
     {
+        // List fields allow OWS around each member, including empty
+        // members. Preserve even an empty Extensions field for rejection.
+        // The accept value and selected protocol still match exactly.
+        let headers = headers.into_iter().map(|(name, value)| {
+            let list = status == 101
+                && (name.eq_ignore_ascii_case("upgrade")
+                    || name.eq_ignore_ascii_case("connection")
+                    || name.eq_ignore_ascii_case("sec-websocket-extensions"));
+            (
+                name,
+                if list {
+                    grammar::trim_ows(value)
+                } else {
+                    value
+                },
+            )
+        });
+        let mut buffer = HeadBuffer::default();
+        let parsed = buffer
+            .response(Method::Get, status, headers, crate::head::MAX_PARTS)
+            .map_err(crate::head::response_error)?;
+        self.verify_http(&parsed.view())
+    }
+
+    /// Check one HTTP/1.1 response to the opening GET, including any
+    /// informational response, with all its original fields.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::verify`], including malformed HTTP/1.1 responses.
+    pub fn verify_http(
+        &self,
+        response: &ResponseHead<'_>,
+    ) -> Result<Option<OpeningResponse<'_>>, ResponseRejected> {
+        if !crate::head::is_http11(&response.raw()) {
+            return Err(ResponseRejected::MalformedHead);
+        }
+        let status = response.status();
+        let headers = response.headers();
         let (_, expected) = self
             .opening
             .as_ref()
             .ok_or(ResponseRejected::MissingNonce)?;
         if status != 101 {
-            if (100..=199).contains(&status) {
+            if response.is_informational() {
                 return Ok(None);
             }
             return Ok(Some(OpeningResponse::Refused(Refusal::new(

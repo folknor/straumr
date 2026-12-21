@@ -1,6 +1,7 @@
 //! HTTP/1 head scanning, interpretation and borrowed views.
 
 pub(crate) mod interpret;
+pub(crate) mod parts;
 pub(crate) mod request;
 #[cfg(feature = "client")]
 pub(crate) mod response;

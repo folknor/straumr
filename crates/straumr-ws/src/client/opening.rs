@@ -1,4 +1,8 @@
-use crate::{ClientHandshake, HeadReadError, HeadReader, OpeningResponse, ResponseRejected, head};
+use crate::{
+    ClientHandshake, Connection, Error, HeadReadError, HeadReader, OpeningResponse,
+    ResponseRejected, WsError, head,
+};
+use straumr_http_core::{Method, Parsed};
 
 impl HeadReader<ResponseRejected> {
     /// Reads a server's response head from `bytes` (the same buffer as on
@@ -45,15 +49,172 @@ impl HeadReader<ResponseRejected> {
             // own the buffer and only append between calls.
             let remaining = &bytes[self.interim..];
             let budget = head::MAX_HEAD - self.interim;
-            let Some(head) = head::split_with_limit(&mut self.scan, remaining, budget)? else {
+            let Parsed::Complete { head, len } = self
+                .scan
+                .response(remaining, budget, Method::Get)
+                .map_err(head::response_error)?
+            else {
                 return Ok(None);
             };
-            let status = head::status_line(head.first).ok_or(ResponseRejected::MalformedHead)?;
-            if let Some(answer) = handshake.verify(status, head.fields())? {
-                return Ok(Some((answer, self.interim + head.len)));
+            if let Some(answer) = handshake.verify_http(&head.view())? {
+                return Ok(Some((answer, self.interim + len)));
             }
-            self.interim += head.len;
-            self.scan = head::Scan::default();
+            self.interim += len;
+            self.scan = Default::default();
         }
+    }
+}
+
+/// A single client opening without transport I/O. Write [`Self::request`]
+/// once, then pass successive reads to [`Self::feed`]. Use a fresh nonce
+/// for each opening.
+///
+/// # Examples
+///
+/// ```
+/// use straumr_ws::{ClientHandshake, ClientOpening};
+///
+/// let handshake = ClientHandshake::with_nonce(*b"the sample nonce");
+/// let mut opening = ClientOpening::new(handshake, "example.com", "/chat")?;
+/// assert!(opening.request().starts_with(b"GET /chat HTTP/1.1\r\n"));
+/// assert!(opening.feed(b"HTTP/1.1 100 Continue\r\n\r\n")?.is_none());
+/// let reply = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+///     Connection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n\x81\x00";
+/// let opened = opening.feed(reply)?.expect("complete");
+/// assert_eq!(opened.leftover, b"\x81\x00");
+/// let mut connection = opened.connection;
+/// connection.feed_all(opened.leftover);
+/// # Ok::<(), straumr_ws::Error>(())
+/// ```
+pub struct ClientOpening {
+    handshake: ClientHandshake,
+    request: Vec<u8>,
+    connection: Option<Connection>,
+    response: ResponseBuffer,
+}
+
+/// A verified protocol switch. Feed [`Self::leftover`] to the connection
+/// before reading any more bytes from the transport.
+pub struct Opened<'a> {
+    /// Client connection configured by the handshake.
+    pub connection: Connection,
+    /// Selected subprotocol, if any.
+    pub protocol: Option<String>,
+    /// Bytes following the response in the final input chunk.
+    pub leftover: &'a [u8],
+}
+
+impl core::fmt::Debug for Opened<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Opened")
+            .field("protocol", &self.protocol)
+            .field("leftover_bytes", &self.leftover.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ClientOpening {
+    /// Prepare the request with the supplied handshake nonce and OS masking keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] for an invalid request or missing nonce
+    /// and [`Error::Protocol`] if masking entropy is unavailable.
+    pub fn new(handshake: ClientHandshake, authority: &str, target: &str) -> Result<Self, Error> {
+        Self::prepare(handshake, authority, target, ClientHandshake::connection)
+    }
+
+    /// Use a template and a caller's cryptographically secure source for
+    /// both a fresh request nonce and all subsequent masking keys.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`], including failure to draw a nonce.
+    pub fn with_entropy(
+        template: &ClientHandshake,
+        authority: &str,
+        target: &str,
+        fill: impl Fn(&mut [u8]) -> Result<(), WsError> + Send + Sync + 'static,
+    ) -> Result<Self, Error> {
+        let handshake = template.renewed(Some(&fill))?;
+        Self::prepare(handshake, authority, target, |h| {
+            h.connection_with_entropy(fill)
+        })
+    }
+
+    fn prepare(
+        handshake: ClientHandshake,
+        authority: &str,
+        target: &str,
+        connect: impl FnOnce(&ClientHandshake) -> Result<Connection, WsError>,
+    ) -> Result<Self, Error> {
+        let mut request = Vec::new();
+        handshake.write_request(authority, target, &mut request)?;
+        let connection = Some(connect(&handshake)?);
+        Ok(Self {
+            handshake,
+            request,
+            connection,
+            response: ResponseBuffer::default(),
+        })
+    }
+
+    /// The complete HTTP request. It may contain credentials.
+    #[must_use]
+    pub fn request(&self) -> &[u8] {
+        &self.request
+    }
+
+    /// Supply only new bytes. Returns `Ok(None)` while more input is needed.
+    /// Informational responses share the final head's 16 KiB allowance.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Refused`] carries the final HTTP refusal. [`Error::Response`]
+    /// reports a malformed or invalid response. Calling again after a final
+    /// result, including an error, returns [`Error::Closed`].
+    pub fn feed<'a>(&mut self, chunk: &'a [u8]) -> Result<Option<Opened<'a>>, Error> {
+        if self.connection.is_none() {
+            return Err(Error::Closed);
+        }
+        let Some((answer, leftover)) = self
+            .response
+            .feed(&self.handshake, chunk)
+            .inspect_err(|_| self.connection = None)?
+        else {
+            return Ok(None);
+        };
+        let connection = self.connection.take().ok_or(Error::Closed)?;
+        match answer {
+            OpeningResponse::Opened { protocol } => Ok(Some(Opened {
+                connection,
+                protocol: protocol.map(str::to_owned),
+                leftover,
+            })),
+            OpeningResponse::Refused(reply) => Err(Error::Refused(reply)),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ResponseBuffer {
+    bytes: Vec<u8>,
+    reader: HeadReader<ResponseRejected>,
+}
+
+impl ResponseBuffer {
+    pub(crate) fn feed<'c, 'a>(
+        &mut self,
+        handshake: &'c ClientHandshake,
+        chunk: &'a [u8],
+    ) -> Result<Option<(OpeningResponse<'c>, &'a [u8])>, ResponseRejected> {
+        let before = self.bytes.len();
+        // budget: max_head: never copy an unbounded tail of frames or refusal body.
+        let take = chunk.len().min(head::MAX_HEAD - before);
+        self.bytes.extend_from_slice(&chunk[..take]);
+        let Some((answer, len)) = self.reader.read_client(handshake, &self.bytes)? else {
+            return Ok(None);
+        };
+        Ok(Some((answer, &chunk[len - before..])))
     }
 }

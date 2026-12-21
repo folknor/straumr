@@ -134,7 +134,6 @@ impl ClientHandshake {
     }
 
     /// Resolve the request options with a fresh nonce from the dialer's source.
-    #[cfg(feature = "dial")]
     pub(crate) fn renewed(&self, source: Option<&Entropy>) -> Result<Self, WsError> {
         let fresh = Self::with_nonce(opening_nonce(source)?);
         Ok(Self {

@@ -134,9 +134,19 @@ pub(crate) fn check_trailers(trailers: &[(&str, &[u8])]) -> Result<(), HttpError
         if is_trailer_forbidden(name) {
             return Err(HttpError::TrailerNotAllowed);
         }
-        check_field(name, value, false)?;
+        validate_field(name, value)?;
     }
     Ok(())
+}
+
+/// Check an individual HTTP field before adding it to a head.
+/// Protocol-specific restrictions on reserved names belong to the caller.
+///
+/// # Errors
+///
+/// Rejects non-token names, control bytes and surrounding whitespace.
+pub fn validate_field(name: &str, value: &[u8]) -> Result<(), HttpError> {
+    check_field(name, value, false)
 }
 
 /// Checks one outgoing field: a token name that is not `reserved`, and a

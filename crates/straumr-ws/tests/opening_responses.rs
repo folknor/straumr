@@ -262,3 +262,93 @@ fn test_tcp_opening_restores_timeouts_after_refusal() {
         );
     }
 }
+
+#[test]
+fn client_opening_consumes_deltas_and_transfers_the_connection_once() {
+    use straumr_ws::{ClientOpening, Event, Limits, Role};
+
+    let template = ClientHandshake::template()
+        .with_protocols(&["chat"])
+        .unwrap()
+        .with_limits(Limits::new().with_max_message(512));
+    let mut opening = ClientOpening::with_entropy(&template, "example.com", "/chat", |dest| {
+        if dest.len() == 16 {
+            dest.copy_from_slice(b"the sample nonce");
+        } else {
+            dest.fill(0x73);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let (request, len) = straumr_ws::ServerHandshake::from_head(opening.request())
+        .unwrap()
+        .unwrap();
+    assert_eq!(len, opening.request().len());
+    assert_eq!(request.target(), "/chat");
+    let policy = straumr_ws::AcceptPolicy::new()
+        .with_protocols(&["chat"])
+        .unwrap();
+    let mut reply = INTERIM.to_vec();
+    policy.check(&request).unwrap().write_response(&mut reply);
+    for byte in &reply[..reply.len() - 1] {
+        assert!(opening.feed(std::slice::from_ref(byte)).unwrap().is_none());
+    }
+    let tail = b"\n\x81\x02hi";
+    let opened = opening.feed(tail).unwrap().unwrap();
+    assert_eq!(opened.leftover, &tail[1..]);
+    assert_eq!(opened.protocol.as_deref(), Some("chat"));
+    let mut connection = opened.connection;
+    assert_eq!(connection.role(), Role::Client);
+    assert_eq!(connection.limits().max_message(), 512);
+    connection.feed_all(opened.leftover);
+    assert!(matches!(connection.poll(), Ok(Event::Text("hi"))));
+    connection.send_text("ok").unwrap();
+    assert_eq!(&connection.output()[2..6], &[0x73; 4]);
+    assert!(matches!(opening.feed(SWITCH), Err(Error::Closed)));
+}
+
+#[test]
+fn client_opening_terminal_results_and_budget() {
+    use straumr_ws::{ClientOpening, ResponseRejected, ServerHandshake, WsError};
+
+    let new =
+        || ClientOpening::new(ClientHandshake::with_nonce(*b"the sample nonce"), "x", "/").unwrap();
+    let mut refused = new();
+    assert!(refused.feed(INTERIM).unwrap().is_none());
+    assert_refused(refused.feed(REFUSAL).unwrap_err());
+    assert!(matches!(refused.feed(SWITCH), Err(Error::Closed)));
+    let mut malformed = new();
+    assert!(matches!(
+        malformed.feed(b"HTTP/1.1 999\r\n\r\n"),
+        Err(Error::Response(ResponseRejected::MalformedHead))
+    ));
+    assert!(matches!(malformed.feed(SWITCH), Err(Error::Closed)));
+    let mut large = new();
+    assert!(large.feed(INTERIM).unwrap().is_none());
+    let mut wire = b"HTTP/1.1 403\r\nX: ".to_vec();
+    wire.resize(ServerHandshake::MAX_HEAD - INTERIM.len(), b'a');
+    assert!(matches!(
+        large.feed(&wire),
+        Err(Error::Response(ResponseRejected::HeadTooLarge))
+    ));
+    let mut valid = new();
+    let mut wire = SWITCH.to_vec();
+    wire.resize(4 * ServerHandshake::MAX_HEAD, 0);
+    let opened = valid.feed(&wire).unwrap().unwrap();
+    assert!(std::ptr::eq(opened.leftover, &wire[SWITCH.len() - 4..]));
+
+    for fail_at in [16, 1024] {
+        let result =
+            ClientOpening::with_entropy(&ClientHandshake::template(), "x", "/", move |dest| {
+                if dest.len() == fail_at {
+                    return Err(WsError::RandomUnavailable);
+                }
+                dest.fill(1);
+                Ok(())
+            });
+        assert!(matches!(
+            result,
+            Err(Error::Protocol(WsError::RandomUnavailable))
+        ));
+    }
+}

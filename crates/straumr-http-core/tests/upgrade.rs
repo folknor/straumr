@@ -1,0 +1,146 @@
+//! Incremental and component-based parsers share HTTP/1 interpretation.
+
+use straumr_http_core::{BodyFraming, HeadBuffer, HttpError, Parsed, UpgradeHeadScan};
+
+#[test]
+fn request_spans_and_length_at_every_cut() {
+    let wire = b"GET /a HTTP/1.1\r\nHost: x\r\nA: 1\r\nB:\t two \r\n\r\nrest";
+    let end = wire.len() - 4;
+    for cut in 0..=wire.len() {
+        let mut state = UpgradeHeadScan::default();
+        if cut < end {
+            assert!(matches!(
+                state.request(&wire[..cut], end),
+                Ok(Parsed::Partial)
+            ));
+        }
+        let Parsed::Complete { head, len } = state.request(&wire[..cut.max(end)], end).unwrap()
+        else {
+            panic!("cut {cut}")
+        };
+        let request = head.view();
+        let raw = request.raw();
+        assert_eq!(raw.start_line().get(raw.bytes()), b"GET /a HTTP/1.1");
+        assert_eq!(len, end);
+        assert_eq!(
+            request.headers().collect::<Vec<_>>(),
+            [("Host", &b"x"[..]), ("A", b"1"), ("B", b"two")]
+        );
+    }
+    let mut state = UpgradeHeadScan::default();
+    assert!(matches!(
+        state.request(b"GET / HTTP/1.1\r", 100),
+        Ok(Parsed::Partial)
+    ));
+    assert_eq!(
+        state.request(b"GET / HTTP/1.1\rx", 100).unwrap_err(),
+        HttpError::BareCr
+    );
+}
+
+#[test]
+fn bytewise_scanning_keeps_fields_across_spill() {
+    let mut wire = b"GET / HTTP/1.1\r\nHost: x\r\n".to_vec();
+    let mut count = 1;
+    while wire.len() < 16 * 1024 - 64 {
+        wire.extend_from_slice(b"X-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n");
+        count += 1;
+    }
+    let mut state = UpgradeHeadScan::default();
+    for end in 1..=wire.len() {
+        assert!(matches!(
+            state.request(&wire[..end], 16384),
+            Ok(Parsed::Partial)
+        ));
+    }
+    let mut duplicate = state.clone();
+    let mut invalid = wire.clone();
+    invalid.extend_from_slice(b"Host: x\r\n\r\n");
+    assert_eq!(
+        duplicate.request(&invalid, 16384).unwrap_err(),
+        HttpError::InvalidHost
+    );
+    wire.extend_from_slice(b"\r\n");
+    let Parsed::Complete { head, len } = state.request(&wire, 16384).unwrap() else {
+        panic!()
+    };
+    assert_eq!(len, wire.len());
+    assert_eq!(head.view().headers().count(), count);
+    assert_eq!(head.view().host(), Some("x"));
+}
+
+#[test]
+fn components_cannot_inject_lines_or_hide_fields() {
+    let mut buffer = HeadBuffer::default();
+    for extra in [
+        ("X", &b"x\r\nHost: y"[..]),
+        ("X ", b"value"),
+        ("Y:B", b"value"),
+        ("X", b" pad"),
+        ("Host", b"x"),
+        ("Content-Length", b"0, 0"),
+    ] {
+        assert!(
+            buffer
+                .request("GET", "/", [("Host", &b"x"[..]), extra], 100)
+                .is_err()
+        );
+    }
+    for target in ["/bad%2", "/x HTTP/1.1\r\nHost: y", "/x#frag"] {
+        assert_eq!(
+            buffer
+                .request("GET", target, [("Host", &b"x"[..])], 100)
+                .unwrap_err(),
+            HttpError::InvalidTarget
+        );
+    }
+    let fields = [("Host", &b"x"[..]), ("Content-Length", b"00")];
+    let wire = b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 00\r\n\r\n";
+    let parsed = buffer.request("GET", "/", fields, wire.len()).unwrap();
+    let request = parsed.view();
+    assert_eq!(request.raw().bytes(), wire);
+    assert_eq!(request.framing(), BodyFraming::None);
+    assert_eq!(
+        request.to_owned().view().headers().collect::<Vec<_>>(),
+        fields
+    );
+    assert_eq!(
+        buffer
+            .request("GET", "/", fields, wire.len() - 1)
+            .unwrap_err(),
+        HttpError::HeadersTooLarge
+    );
+}
+
+#[cfg(feature = "client")]
+#[test]
+fn response_status_line_and_empty_fields() {
+    use straumr_http_core::Method;
+    for (line, status) in [
+        ("HTTP/1.1 101 Switching Protocols", 101),
+        ("HTTP/1.1 404", 404),
+        ("HTTP/1.1 101 OK", 101),
+    ] {
+        let wire = format!("{line}\r\n\r\n");
+        let mut state = UpgradeHeadScan::default();
+        let Parsed::Complete { head, len } = state
+            .response(wire.as_bytes(), wire.len(), Method::Get)
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(head.view().status(), status);
+        assert_eq!(head.view().headers().count(), 0);
+        assert_eq!(len, wire.len());
+    }
+    for bad in [
+        "10", "1010", "-10", " 101", "101 a\0b", "999 ", "099", "600",
+    ] {
+        let wire = format!("HTTP/1.1 {bad}\r\n\r\n");
+        assert!(
+            UpgradeHeadScan::default()
+                .response(wire.as_bytes(), 100, Method::Get)
+                .is_err()
+        );
+    }
+}

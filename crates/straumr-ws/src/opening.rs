@@ -3,10 +3,10 @@
 
 use std::io;
 
-use crate::{
-    AcceptPolicy, Accepted, Acceptor, ClientHandshake, Connection, Error, HeadReader,
-    OpeningResponse, Refusal, ResponseRejected,
-};
+use crate::{AcceptPolicy, Accepted, Acceptor, ClientHandshake, ClientOpening, Connection, Error};
+
+#[cfg(feature = "dial")]
+use crate::{OpeningResponse, Refusal, ResponseRejected, client::ResponseBuffer};
 
 pub(crate) trait OpeningIo {
     async fn read(&mut self, chunk: &mut [u8]) -> io::Result<usize>;
@@ -16,8 +16,7 @@ pub(crate) trait OpeningIo {
 async fn receive<T>(
     io: &mut impl OpeningIo,
     mut parse: impl FnMut(&[u8]) -> Option<T>,
-) -> io::Result<(T, Vec<u8>)> {
-    let mut bytes = Vec::new();
+) -> io::Result<T> {
     let mut chunk = [0; 4096];
     loop {
         let n = match io.read(&mut chunk).await {
@@ -26,10 +25,8 @@ async fn receive<T>(
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
-        // budget: max_head: parsing stops at MAX_HEAD plus at most one read.
-        bytes.extend_from_slice(chunk.get(..n).ok_or(io::ErrorKind::InvalidData)?);
-        if let Some(result) = parse(&bytes) {
-            return Ok((result, bytes));
+        if let Some(result) = parse(chunk.get(..n).ok_or(io::ErrorKind::InvalidData)?) {
+            return Ok(result);
         }
     }
 }
@@ -39,7 +36,13 @@ pub(crate) async fn accept(
     policy: &AcceptPolicy,
 ) -> Result<Accepted, Error> {
     let mut acceptor = Acceptor::with_policy(policy.clone());
-    let (answer, _) = receive(io, |bytes| acceptor.reply(bytes).transpose()).await?;
+    let mut bytes = Vec::new();
+    let answer = receive(io, |chunk| {
+        // budget: max_head: at most one read beyond the head.
+        bytes.extend_from_slice(chunk);
+        acceptor.reply(&bytes).transpose()
+    })
+    .await?;
     match answer {
         Ok(accepted) => {
             io.send(&accepted.response).await?;
@@ -57,22 +60,14 @@ pub(crate) async fn accept(
     }
 }
 
+#[cfg(feature = "dial")]
 pub(crate) enum ClientError {
     Io(io::Error),
     Refused(Refusal),
     Rejected(ResponseRejected),
 }
 
-impl From<ClientError> for Error {
-    fn from(error: ClientError) -> Self {
-        match error {
-            ClientError::Io(e) => Self::Io(e),
-            ClientError::Refused(r) => Self::Refused(r),
-            ClientError::Rejected(e) => Self::Response(e),
-        }
-    }
-}
-
+#[cfg(feature = "dial")]
 pub(crate) struct Opened {
     pub(crate) protocol: Option<String>,
     pub(crate) leftover: Vec<u8>,
@@ -83,37 +78,42 @@ pub(crate) async fn connect(
     host: &str,
     path: &str,
     handshake: &ClientHandshake,
-) -> Result<(Opened, Connection), Error> {
-    let mut request = Vec::new();
-    handshake.write_request(host, path, &mut request)?;
-    let opened = upgrade(io, &request, handshake).await?;
-    Ok((opened, handshake.connection()?))
+) -> Result<(Connection, Option<String>), Error> {
+    let mut opening = ClientOpening::new(handshake.clone(), host, path)?;
+    io.send(opening.request()).await?;
+    receive(io, |chunk| {
+        let answer = opening.feed(chunk).transpose()?;
+        Some(answer.map(|mut opened| {
+            opened.connection.feed_all(opened.leftover);
+            (opened.connection, opened.protocol)
+        }))
+    })
+    .await?
 }
 
-/// Dialers must validate and serialize before making a network connection.
+/// Dialers validate and serialize before making a network connection.
+#[cfg(feature = "dial")]
 pub(crate) async fn upgrade(
     io: &mut impl OpeningIo,
     request: &[u8],
     handshake: &ClientHandshake,
 ) -> Result<Opened, ClientError> {
     io.send(request).await.map_err(ClientError::Io)?;
-    let mut reader = HeadReader::new();
-    let (answer, mut bytes) = receive(io, |bytes| reader.read_client(handshake, bytes).transpose())
-        .await
-        .map_err(ClientError::Io)?;
-    let (answer, consumed) = answer.map_err(ClientError::Rejected)?;
-    match answer {
-        OpeningResponse::Refused(r) => Err(ClientError::Refused(r)),
-        OpeningResponse::Opened { protocol } => {
+    let mut response = ResponseBuffer::default();
+    receive(io, |chunk| {
+        let answer = response.feed(handshake, chunk).transpose()?;
+        Some(match answer {
+            Err(e) => Err(ClientError::Rejected(e)),
+            Ok((OpeningResponse::Refused(r), _)) => Err(ClientError::Refused(r)),
             // budget: max_head: the selected protocol and at most one read of frames.
-            let protocol = protocol.map(str::to_owned);
-            bytes.drain(..consumed);
-            Ok(Opened {
-                protocol,
-                leftover: bytes,
-            })
-        }
-    }
+            Ok((OpeningResponse::Opened { protocol }, leftover)) => Ok(Opened {
+                protocol: protocol.map(str::to_owned),
+                leftover: leftover.to_vec(),
+            }),
+        })
+    })
+    .await
+    .map_err(ClientError::Io)?
 }
 
 #[cfg(any(feature = "dial", feature = "tokio"))]

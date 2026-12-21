@@ -3,7 +3,6 @@
 use crate::{
     error::UrlError,
     grammar::{Host, HostPort},
-    head::is_visible,
 };
 
 /// Transport used by a WebSocket endpoint.
@@ -137,17 +136,9 @@ impl WsUrl {
     }
 
     fn read(scheme: Scheme, rest: &str) -> Option<Self> {
-        if !is_visible(rest.as_bytes()) || rest.contains('#') {
-            return None;
-        }
         let (authority, target) =
             rest.split_at_checked(rest.find(['/', '?']).unwrap_or(rest.len()))?;
-        let escaped = |e: &str| {
-            e.as_bytes()
-                .get(..2)
-                .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
-        };
-        if !target.split('%').skip(1).all(escaped) {
+        if !straumr_http_core::grammar::is_target_chars(target.as_bytes()) {
             return None;
         }
         let parsed = HostPort::parse(authority.as_bytes())?;

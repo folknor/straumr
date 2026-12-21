@@ -1,0 +1,226 @@
+//! Concrete hosts and serialized origins for routing and origin policy.
+//! HTTP wire syntax also permits values that cannot identify a network
+//! endpoint, such as an empty Host or a port outside the u16 range.
+
+use super::{is_host_value, trim_ows};
+use core::net::{Ipv4Addr, Ipv6Addr};
+use core::str::FromStr;
+
+/// A host (RFC 3986 section 3.2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Host<T> {
+    /// A registered name, as sent. Never holds `%`: browsers decode before
+    /// they send, and a raw comparison would miss `%61dmin.example` for
+    /// `admin.example`.
+    Name(T),
+    /// A dotted-decimal IPv4 address.
+    V4(Ipv4Addr),
+    /// A bracketed IPv6 address.
+    V6(Ipv6Addr),
+}
+
+impl<T> Host<T> {
+    /// Change the storage of a registered name, preserving IP addresses.
+    pub fn map_name<U>(self, map: impl FnOnce(T) -> U) -> Host<U> {
+        match self {
+            Self::Name(n) => Host::Name(map(n)),
+            Self::V4(ip) => Host::V4(ip),
+            Self::V6(ip) => Host::V6(ip),
+        }
+    }
+}
+
+impl Host<&[u8]> {
+    /// Names compared ASCII case-insensitively, addresses by value.
+    #[must_use]
+    pub fn eq_ignore_ascii_case(&self, other: &Host<impl AsRef<[u8]>>) -> bool {
+        match (self, other) {
+            (Host::Name(a), Host::Name(b)) => a.eq_ignore_ascii_case(b.as_ref()),
+            (Host::V4(a), Host::V4(b)) => a == b,
+            (Host::V6(a), Host::V6(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    /// Parses `s`, which holds no port. A name made of digits and dots, or
+    /// whose last label is a number (`127.1`, `0x7f.1`), must be a canonical
+    /// IPv4 address: RFC 3986 reads such hosts as names and the WHATWG URL
+    /// standard as addresses, and refusing them removes the disagreement.
+    fn parse(s: &[u8]) -> Option<Host<&[u8]>> {
+        if let [b'[', inner @ .., b']'] = s {
+            let text = core::str::from_utf8(inner).ok()?;
+            return Ipv6Addr::from_str(text).ok().map(Host::V6);
+        }
+        if s.is_empty() || s.contains(&b'%') {
+            return None;
+        }
+        let bare = s.strip_suffix(b".").unwrap_or(s);
+        let last = bare.rsplit(|&b| b == b'.').next().unwrap_or(bare);
+        let numeric = match last {
+            [b'0', b'x' | b'X', hex @ ..] => hex.iter().all(u8::is_ascii_hexdigit),
+            [] => false,
+            _ => last.iter().all(u8::is_ascii_digit),
+        };
+        if numeric {
+            // The standard library accepts canonical dotted decimal only.
+            let text = core::str::from_utf8(s).ok()?;
+            return Ipv4Addr::from_str(text).ok().map(Host::V4);
+        }
+        Some(Host::Name(s))
+    }
+}
+
+/// `uri-host [ ":" port ]`, the host never empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostPort<'a> {
+    pub host: Host<&'a [u8]>,
+    pub port: Option<u16>,
+    /// A `:` with no digits after it, which RFC 3986 allows.
+    pub empty_port: bool,
+}
+
+impl<'a> HostPort<'a> {
+    /// Parses an authority exactly as given: no whitespace, no userinfo.
+    #[must_use]
+    pub fn parse(s: &'a [u8]) -> Option<Self> {
+        if !is_host_value(s) {
+            return None;
+        }
+        let split = if s.first() == Some(&b'[') {
+            s.iter().position(|&b| b == b']')? + 1
+        } else {
+            s.iter().position(|&b| b == b':').unwrap_or(s.len())
+        };
+        let (host, rest) = s.split_at_checked(split)?;
+        let host = Host::parse(host)?;
+        let (port, empty_port) = match rest {
+            [] => (None, false),
+            [b':'] => (None, true),
+            [b':', digits @ ..] if digits.iter().all(u8::is_ascii_digit) => (
+                Some(core::str::from_utf8(digits).ok()?.parse().ok()?),
+                false,
+            ),
+            _ => return None,
+        };
+        Some(Self {
+            host,
+            port,
+            empty_port,
+        })
+    }
+}
+
+/// A serialized origin (RFC 6454 section 7): `scheme "://" host [ ":" port ]`,
+/// with no path, query, fragment, userinfo, or empty port. `null` is `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Origin<'a> {
+    pub scheme: &'a [u8],
+    pub host: Host<&'a [u8]>,
+    pub port: Option<u16>,
+}
+
+impl<'a> Origin<'a> {
+    /// Parse a single origin with optional surrounding HTTP whitespace.
+    #[must_use]
+    pub fn parse(value: &'a [u8]) -> Option<Self> {
+        let v = trim_ows(value);
+        let end = v.windows(3).position(|w| w == b"://")?;
+        let scheme = v.get(..end)?;
+        let authority = HostPort::parse(v.get(end + 3..)?)?;
+        (super::is_scheme(scheme) && !authority.empty_port).then_some(Self {
+            scheme,
+            host: authority.host,
+            port: authority.port,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_host_edge_cases() {
+        let hp = |v: &'static [u8]| HostPort::parse(v);
+        assert_eq!(hp(b"a").unwrap().host, Host::Name(&b"a"[..]));
+        let e = hp(b"a:").unwrap();
+        assert_eq!((e.port, e.empty_port), (None, true));
+        assert_eq!(hp(b"a:0").unwrap().port, Some(0));
+        assert_eq!(hp(b"a:65535").unwrap().port, Some(65535));
+        assert_eq!(hp(b"[::1]").unwrap().host, Host::V6(Ipv6Addr::LOCALHOST));
+        assert_eq!(hp(b"[::1]:80").unwrap().port, Some(80));
+        assert_eq!(
+            hp(b"1.2.3.4").unwrap().host,
+            Host::V4(Ipv4Addr::new(1, 2, 3, 4))
+        );
+        assert_eq!(
+            hp(b"123.example").unwrap().host,
+            Host::Name(&b"123.example"[..])
+        );
+        assert_eq!(
+            hp(b"example.com.").unwrap().host,
+            Host::Name(&b"example.com."[..])
+        );
+        for bad in [
+            &b""[..],
+            b"a:65536",
+            b"a:-1",
+            b"a:+1",
+            b"a:8x",
+            b"[::1",
+            b"[zz]",
+            b"[]",
+            b"[::1%25eth0]",
+            b"[1:2:3:4:5:6:7:8:9]",
+            b"::1",
+            b"a:1:2",
+            b"[::1]x",
+            b"[::1]@x",
+            b"%41.com",
+            b"a%00b.example",
+            b"a b",
+            b" a",
+            b"a/b",
+            b":80",
+            b"a\rb",
+            b"a.com:80@b.com",
+            b"user@b.com",
+            b"1.2.3",
+            b"01.2.3.4",
+            b"256.0.0.1",
+            b"127.1",
+            b"0x7f.0.0.1",
+            b"1.2.3.4.",
+            b"example.123",
+            b"a.0x10",
+        ] {
+            assert_eq!(hp(bad), None, "{:?}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
+    fn test_origin_edge_cases() {
+        let o = Origin::parse;
+        assert_eq!(o(b"https://a.com").unwrap().port, None);
+        assert_eq!(o(b"https://a.com:443").unwrap().port, Some(443));
+        assert_eq!(o(b"HTTPS://A.COM").unwrap().scheme, b"HTTPS");
+        assert!(matches!(o(b"http://[::1]:8080").unwrap().host, Host::V6(_)));
+        for bad in [
+            &b"null"[..],
+            b"Null",
+            b"https://a.com/",
+            b"https://a.com:",
+            b"https://user@a.com",
+            b"file://",
+            b"https:a.com",
+            b"1https://a.com",
+            b"https://a.com?x",
+            b"https://a.com#x",
+            b"ht tp://a.com",
+            b"://a.com",
+            b"",
+        ] {
+            assert_eq!(o(bad), None, "{:?}", String::from_utf8_lossy(bad));
+        }
+    }
+}

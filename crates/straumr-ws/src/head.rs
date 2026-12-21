@@ -1,20 +1,8 @@
-//! A strict, bounded reader for a WebSocket request or the sequence of
-//! HTTP/1.1 response heads. It exists so the handshake works over raw bytes when no
-//! HTTP layer is in front; with one, use the `(name, value)`
-//! entry points instead and this module is not involved.
-//!
-//! Only what the handshake needs is accepted: CRLF line endings (a bare CR
-//! or LF is refused the moment it arrives), a token method, a visible-ASCII
-//! target, exactly `HTTP/1.1`, token field names with no whitespace before
-//! the colon, no obsolete line folding, and no control bytes in values. The
-//! whole head must fit in [`MAX_HEAD`] bytes. There are no bodies: a
-//! handshake request has none, and a refused response's body is not read.
+//! WebSocket handshake budgets, reader lifecycle and HTTP refusal storage.
+//! HTTP core owns scanning, field spans and framing.
 
-use crate::{
-    HeadReadError,
-    error::{RequestRefusal, ResponseRejected},
-    grammar::{is_field_value, is_token},
-};
+use crate::{HeadReadError, RequestRefusal, ResponseRejected};
+use straumr_http_core::{HttpError, UpgradeHeadScan as Scan};
 
 /// The largest head accepted, request line and fields together.
 pub(crate) const MAX_HEAD: usize = 16 * 1024;
@@ -54,7 +42,7 @@ pub(crate) const MAX_HEAD: usize = 16 * 1024;
 /// assert_eq!((handshake.target(), len), ("/chat", request.len()));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct HeadReader<E> {
     pub(crate) scan: Scan,
     pub(crate) interim: usize,
@@ -118,131 +106,47 @@ impl<E> HeadReader<E> {
     }
 }
 
-/// A complete head: the first line and the field lines, both without their
-/// line endings, and the length of the head in bytes.
-#[derive(Debug)]
-pub(crate) struct Head<'a> {
-    pub(crate) first: &'a [u8],
-    fields: &'a [u8],
-    pub(crate) len: usize,
-}
+// A parts adapter may need both the full retained-text allowance and
+// a separate allowance for field names, separators and unretained fields.
+pub(crate) const MAX_PARTS: usize = 2 * MAX_HEAD;
 
-impl<'a> Head<'a> {
-    /// The fields as `(name, value)` pairs, values trimmed of surrounding
-    /// spaces and tabs. Every line was validated by [`split_resume`].
-    pub(crate) fn fields(&self) -> impl Iterator<Item = (&'a str, &'a [u8])> + use<'a> {
-        lines(self.fields).filter_map(field)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum HeadError {
-    HeadTooLarge,
-    MalformedHead,
-}
-
-impl From<HeadError> for RequestRefusal {
-    fn from(error: HeadError) -> Self {
-        match error {
-            HeadError::HeadTooLarge => Self::HeadTooLarge,
-            HeadError::MalformedHead => Self::MalformedHead,
-        }
-    }
-}
-
-impl From<HeadError> for ResponseRejected {
-    fn from(error: HeadError) -> Self {
-        match error {
-            HeadError::HeadTooLarge => Self::HeadTooLarge,
-            HeadError::MalformedHead => Self::MalformedHead,
-        }
-    }
-}
-
-pub(crate) use straumr_http_core::UpgradeHeadScan as Scan;
-
-/// Continues scanning from `state`: `bytes` must be the buffer an
-/// earlier call saw, grown at the end. Only the new bytes are scanned for
-/// line endings, so the total work over all calls is linear in the head,
-/// however it was cut (the slow-head CPU amplification of CVE-2023-43669
-/// is not possible). The fields are validated once, when the head is
-/// complete.
-pub(crate) fn split_resume<'a>(
-    state: &mut Scan,
-    bytes: &'a [u8],
-) -> Result<Option<Head<'a>>, HeadError> {
-    split_with_limit(state, bytes, MAX_HEAD)
-}
-
-pub(crate) fn split_with_limit<'a>(
-    state: &mut Scan,
-    bytes: &'a [u8],
-    limit: usize,
-) -> Result<Option<Head<'a>>, HeadError> {
-    if limit == 0 {
-        return Err(HeadError::HeadTooLarge);
-    }
-    let parsed = state.scan(bytes, limit).map_err(|error| {
-        use straumr_http_core::HttpError;
-        match error {
-            HttpError::HeadersTooLarge
+fn exceeds_budget(error: HttpError) -> bool {
+    matches!(
+        error,
+        HttpError::HeadersTooLarge
             | HttpError::StartLineTooLong
-            | HttpError::FieldLineTooLong => HeadError::HeadTooLarge,
-            _ => HeadError::MalformedHead,
-        }
-    })?;
-    let Some((first, len)) = parsed else {
-        if bytes.len() >= limit {
-            return Err(HeadError::HeadTooLarge);
-        }
-        return Ok(None);
-    };
-    if len > limit {
-        return Err(HeadError::HeadTooLarge);
-    }
-    let fields = &bytes[first.len() + 2..len - 2];
-    Ok(Some(Head { first, fields, len }))
+            | HttpError::FieldLineTooLong
+            | HttpError::TooManyHeaders
+    )
 }
 
-/// The lines of a CRLF-terminated block, without their endings.
-fn lines(block: &[u8]) -> impl Iterator<Item = &[u8]> {
-    // Every LF follows a CR (checked by `split_resume`); the piece after the last
-    // LF is empty and has no CR, so it drops out.
-    block
-        .split(|&b| b == b'\n')
-        .filter_map(|line| line.strip_suffix(b"\r"))
+pub(crate) fn request_error(error: HttpError) -> RequestRefusal {
+    match error {
+        HttpError::MissingHost | HttpError::InvalidHost => RequestRefusal::InvalidHost,
+        HttpError::DuplicateContentLength
+        | HttpError::InvalidContentLength
+        | HttpError::ConflictingFraming
+        | HttpError::InvalidTransferEncoding
+        | HttpError::UnsupportedTransferEncoding
+        | HttpError::TransferEncodingInHttp10
+        | HttpError::BodyTooLarge => RequestRefusal::UnexpectedBody,
+        e if exceeds_budget(e) => RequestRefusal::HeadTooLarge,
+        _ => RequestRefusal::MalformedHead,
+    }
 }
 
-/// Parses one field line, or `None` if it is malformed.
-fn field(line: &[u8]) -> Option<(&str, &[u8])> {
-    straumr_http_core::parse_field_line(line).ok()
+pub(crate) fn response_error(error: HttpError) -> ResponseRejected {
+    if exceeds_budget(error) {
+        ResponseRejected::HeadTooLarge
+    } else {
+        ResponseRejected::MalformedHead
+    }
 }
 
-/// The method and target of a request line `METHOD SP target SP HTTP/1.1`.
-pub(crate) fn request_line(line: &[u8]) -> Option<(&str, &str)> {
-    let mut parts = line.split(|&b| b == b' ');
-    let (method, target, version) = (parts.next()?, parts.next()?, parts.next()?);
-    if parts.next().is_some() || !is_token(method) || !is_visible(target) || version != b"HTTP/1.1"
-    {
-        return None;
-    }
-    Some((
-        core::str::from_utf8(method).ok()?,
-        core::str::from_utf8(target).ok()?,
-    ))
-}
-
-/// The status code of a status line `HTTP/1.1 SP 3DIGIT [SP reason]`.
-pub(crate) fn status_line(line: &[u8]) -> Option<u16> {
-    let rest = line.strip_prefix(b"HTTP/1.1 ")?;
-    let (code, reason) = rest.split_at_checked(3)?;
-    if !code.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    if !(reason.is_empty() || reason.first() == Some(&b' ')) || !is_field_value(reason) {
-        return None;
-    }
-    Some(code.iter().fold(0u16, |n, d| n * 10 + u16::from(d - b'0')))
+// Version::Http11 also represents later minor versions in HTTP core.
+// WebSocket openings require the exact wire version, even after handoff.
+pub(crate) fn is_http11(raw: &straumr_http_core::RawHead<'_>) -> bool {
+    raw.start_line().start == 0 && raw.version().get(raw.bytes()) == b"HTTP/1.1"
 }
 
 /// One or more visible ASCII characters (no space, no control).
@@ -346,104 +250,5 @@ impl core::fmt::Debug for Refusal {
             .field("status", &self.status)
             .field("headers", &names)
             .finish()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    fn split(bytes: &[u8]) -> Result<Option<Head<'_>>, HeadError> {
-        split_resume(&mut Scan::default(), bytes)
-    }
-
-    use std::vec::Vec;
-
-    use super::*;
-
-    #[test]
-    fn test_split_complete_head_returns_fields() {
-        let wire = b"GET / HTTP/1.1\r\nA: 1\r\nB:\t two \r\n\r\nrest";
-        let head = split(wire).unwrap().unwrap();
-        assert_eq!(head.first, b"GET / HTTP/1.1");
-        assert_eq!(head.len, wire.len() - 4);
-        let fields: Vec<_> = head.fields().collect();
-        assert_eq!(fields, [("A", &b"1"[..]), ("B", b"two")]);
-    }
-
-    #[test]
-    fn test_split_no_fields_accepted() {
-        let head = split(b"HTTP/1.1 101 OK\r\n\r\n").unwrap().unwrap();
-        assert_eq!(head.first, b"HTTP/1.1 101 OK");
-        assert_eq!(head.fields().count(), 0);
-    }
-
-    #[test]
-    fn test_split_resume_accepts_bytewise_input() {
-        let mut wire = b"GET / HTTP/1.1\r\n".to_vec();
-        while wire.len() < MAX_HEAD - 40 {
-            wire.extend_from_slice(b"X-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n");
-        }
-        wire.extend_from_slice(b"\r\n");
-        let mut state = Scan::default();
-        let mut len = None;
-        for end in 1..=wire.len() {
-            if let Some(head) = split_resume(&mut state, &wire[..end]).unwrap() {
-                len = Some(head.len);
-                break;
-            }
-        }
-        assert_eq!(len, Some(wire.len()));
-        // The public reader owns the length check across calls.
-        let mut reader = crate::HeadReader::new();
-        assert!(reader.server(&wire[..wire.len() - 1]).unwrap().is_none());
-        assert_eq!(
-            reader.server(&wire[..wire.len() - 2]),
-            Err(crate::HeadReadError::BufferShrank)
-        );
-    }
-
-    #[test]
-    fn test_split_resume_matches_split_for_every_cut() {
-        let wire = b"GET /a HTTP/1.1\r\nHost: x\r\nA:\tb\r\n\r\nframes";
-        let whole = split(wire).unwrap().unwrap();
-        for cut in 0..=wire.len() {
-            let mut state = Scan::default();
-            let early = split_resume(&mut state, &wire[..cut]).unwrap();
-            let head = early
-                .or_else(|| split_resume(&mut state, wire).unwrap())
-                .unwrap();
-            assert_eq!(
-                (head.first, head.len),
-                (whole.first, whole.len),
-                "cut {cut}"
-            );
-        }
-        // A bare CR split from what follows it is still refused.
-        let mut state = Scan::default();
-        assert!(
-            split_resume(&mut state, b"GET / HTTP/1.1\r")
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            split_resume(&mut state, b"GET / HTTP/1.1\rx").unwrap_err(),
-            HeadError::MalformedHead
-        );
-    }
-
-    #[test]
-    fn test_status_line_forms_parsed_or_refused() {
-        assert_eq!(status_line(b"HTTP/1.1 101 Switching Protocols"), Some(101));
-        assert_eq!(status_line(b"HTTP/1.1 404"), Some(404));
-        assert_eq!(status_line(b"HTTP/1.1 999 "), Some(999));
-        for bad in [
-            &b"HTTP/1.1 10"[..],
-            b"HTTP/1.1 1010",
-            b"HTTP/1.1 -10",
-            b"HTTP/1.0 101",
-            b"HTTP/1.1  101",
-            b"HTTP/1.1 101 a\x00b",
-        ] {
-            assert_eq!(status_line(bad), None, "{bad:?}");
-        }
     }
 }

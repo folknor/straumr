@@ -642,15 +642,24 @@ pub fn parse_request_head<'a>(
     let slots: &'a [FieldSpan] = slots;
     let fields = slots.get(..count).unwrap_or(&[]);
     let bytes = input.get(..len).unwrap_or(input);
-    let info = interpret_request(bytes, lines.start_line(), fields, limits)?;
-    Ok(Parsed::Complete {
-        head: ParsedRequest {
+    let head = ParsedRequest::interpret(bytes, lines.start_line(), fields, limits)?;
+    Ok(Parsed::Complete { head, len })
+}
+
+impl<'a> ParsedRequest<'a> {
+    pub(crate) fn interpret(
+        bytes: &'a [u8],
+        start: Span,
+        fields: &'a [FieldSpan],
+        limits: &Limits,
+    ) -> Result<Self, HttpError> {
+        let info = interpret_request(bytes, start, fields, limits)?;
+        Ok(Self {
             bytes,
             fields,
             info,
-        },
-        len,
-    })
+        })
+    }
 }
 
 #[cfg(test)]

@@ -762,10 +762,10 @@ pub async fn connect_with<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (opened, connection) =
+    let (connection, protocol) =
         opening::connect(&mut TokioIo(&mut stream), host, path, handshake).await?;
-    let ws = WebSocket::from_upgraded(stream, &opened.leftover, connection);
-    Ok((ws, opened.protocol))
+    let ws = WebSocket::from_upgraded(stream, &[], connection);
+    Ok((ws, protocol))
 }
 
 /// Accepts an upgrade within one absolute deadline, including the reply.

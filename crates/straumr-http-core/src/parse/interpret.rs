@@ -271,11 +271,7 @@ fn is_authority(s: &[u8]) -> bool {
 fn split_absolute_form(target: &[u8]) -> Option<(usize, usize)> {
     let colon = find_byte(b':', target)?;
     let scheme = &target[..colon];
-    let scheme_ok = scheme.first().is_some_and(u8::is_ascii_alphabetic)
-        && scheme
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
-    if !scheme_ok || !target[colon..].starts_with(b"://") {
+    if !crate::grammar::is_scheme(scheme) || !target[colon..].starts_with(b"://") {
         return None;
     }
     let auth_start = colon + 3;

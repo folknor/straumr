@@ -2,7 +2,10 @@
 //! reads or builds HTTP text (routers, upgrade handshakes, multipart
 //! headers) and must agree with the parser byte for byte.
 //!
-//! Each function here is the one the connection itself calls.
+//! [`HostPort`] and [`Origin`] additionally require a concrete endpoint.
+
+mod authority;
+pub use authority::{Host, HostPort, Origin};
 
 mod class;
 pub use class::is_tchar;
@@ -10,6 +13,13 @@ pub(crate) use class::{hex_value, is_qdtext};
 
 use crate::{error::HttpError, memchr::find_byte};
 use core::net::Ipv6Addr;
+
+pub(crate) fn is_scheme(scheme: &[u8]) -> bool {
+    scheme.first().is_some_and(u8::is_ascii_alphabetic)
+        && scheme
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
 
 /// Whether every byte of `s` may appear in a field value:
 /// `field-vchar / SP / HTAB / obs-text` (RFC 9110 section 5.5). Leading and

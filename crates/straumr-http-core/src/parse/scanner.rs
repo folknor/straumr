@@ -448,47 +448,128 @@ impl LineScan {
     }
 }
 
-/// Incremental syntax scanner for an HTTP upgrade handshake.
-/// The caller checks the start line and applies its handshake-specific rules.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct UpgradeHeadScan(LineScan);
+/// Incremental HTTP/1 head parser for protocol upgrades. The caller
+/// appends to the same buffer until completion and starts a new parser for
+/// the next head. Leading blank lines and obsolete folding are errors.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct UpgradeHeadScan {
+    lines: LineScan,
+    fields: UpgradeFields,
+}
+
+// Keep a typical browser opening allocation-free. Larger heads still get
+// the entire byte budget, even when split one byte at a time.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+struct UpgradeFields {
+    inline: [Field; 16],
+    len: usize,
+    spill: Vec<Field>,
+}
+
+impl FieldSink for UpgradeFields {
+    fn put(&mut self, field: Field) -> Result<(), HttpError> {
+        if let Some(slot) = self.inline.get_mut(self.len) {
+            *slot = field;
+        } else {
+            if self.spill.is_empty() {
+                self.spill.extend_from_slice(&self.inline);
+            }
+            self.spill.push(field);
+        }
+        self.len += 1;
+        Ok(())
+    }
+}
+
+impl UpgradeFields {
+    fn fields(&self) -> &[Field] {
+        self.inline.get(..self.len).unwrap_or(&self.spill)
+    }
+}
 
 impl UpgradeHeadScan {
-    /// Returns the start line and the full head length when the head is complete.
+    /// Read a request, retaining field spans and applying ordinary request
+    /// framing. The byte budget includes the terminating blank line.
     ///
     /// # Errors
     ///
-    /// Returns an HTTP error for an invalid head or a head exceeding `max_bytes`.
-    /// The caller must keep the original prefix when providing more input.
-    pub fn scan<'a>(
-        &mut self,
+    /// Returns a syntax, framing or limit error as for [`crate::parse_request_head`].
+    pub fn request<'a>(
+        &'a mut self,
         bytes: &'a [u8],
         max_bytes: usize,
-    ) -> Result<Option<(&'a [u8], usize)>, HttpError> {
+    ) -> Result<crate::Parsed<crate::ParsedRequest<'a>>, HttpError> {
+        let Some((len, limits)) = self.scan(bytes, max_bytes)? else {
+            return Ok(crate::Parsed::Partial);
+        };
+        let head = crate::ParsedRequest::interpret(
+            &bytes[..len],
+            self.lines.start_line(),
+            self.fields.fields(),
+            &limits,
+        )?;
+        Ok(crate::Parsed::Complete { head, len })
+    }
+
+    /// Read one response, including an informational response. Start a fresh
+    /// parser with the remaining budget for the next response.
+    ///
+    /// # Errors
+    ///
+    /// Returns a syntax, framing or limit error as for [`crate::parse_response_head`].
+    #[cfg(feature = "client")]
+    pub fn response<'a>(
+        &'a mut self,
+        bytes: &'a [u8],
+        max_bytes: usize,
+        method: crate::Method,
+    ) -> Result<crate::Parsed<crate::ParsedResponse<'a>>, HttpError> {
+        let Some((len, limits)) = self.scan(bytes, max_bytes)? else {
+            return Ok(crate::Parsed::Partial);
+        };
+        let head = crate::ParsedResponse::interpret(
+            &bytes[..len],
+            self.lines.start_line(),
+            self.fields.fields(),
+            &limits,
+            method,
+        )?;
+        Ok(crate::Parsed::Complete { head, len })
+    }
+
+    fn scan(
+        &mut self,
+        bytes: &[u8],
+        max_bytes: usize,
+    ) -> Result<Option<(usize, Limits)>, HttpError> {
+        if max_bytes == 0 || bytes.len().min(max_bytes) < self.lines.scan {
+            return Err(HttpError::HeadersTooLarge);
+        }
         // The request parser has room for the HTTP/2 preface. An upgrade
         // caller can specify a smaller budget, enforced by the input slice.
-        let parser_budget = max_bytes.clamp(24, 16 * 1024 * 1024);
+        let parser_budget = max_bytes.clamp(24, crate::limits::HARD_CAP);
         let limits = Limits::new()
+            .with_max_body(u64::MAX)
             .try_with_max_start_line(parser_budget)
             .and_then(|limits| limits.try_with_max_header_bytes(parser_budget))
             .and_then(|limits| limits.try_with_max_field_line(parser_budget))
             .and_then(|limits| limits.try_with_max_headers(max_bytes.min(65_536)))
             .and_then(|limits| {
-                limits.try_with_max_head_bytes(max_bytes.clamp(24, 32 * 1024 * 1024))
+                limits.try_with_max_head_bytes(max_bytes.clamp(24, 2 * crate::limits::HARD_CAP))
             })
             .map_err(|_| HttpError::HeadersTooLarge)?;
         let at_budget = bytes.len() >= max_bytes;
         let bytes = &bytes[..bytes.len().min(max_bytes)];
-        let from = self.0.scan.saturating_sub(1);
+        let from = self.lines.scan.saturating_sub(1);
         match self
-            .0
-            .advance(bytes, &limits, HeadKind::Upgrade, &mut Discard)?
+            .lines
+            .advance(bytes, &limits, HeadKind::Upgrade, &mut self.fields)?
         {
-            Scan::Done(len) => Ok(Some((self.0.start_line().get(bytes), len))),
+            Scan::Done(len) => Ok(Some((len, limits))),
             Scan::Partial => {
                 // Refuse a bare CR as soon as its following byte arrives.
                 if bytes
-                    .get(from..self.0.scan)
+                    .get(from..self.lines.scan)
                     .unwrap_or_default()
                     .windows(2)
                     .any(|w| w[0] == b'\r' && w[1] != b'\n')
@@ -514,10 +595,10 @@ fn test_shared_upgrade_scanner_advances_once_per_byte() {
     wire.extend_from_slice(b"\r\n");
     let mut state = UpgradeHeadScan::default();
     for end in 1..=wire.len() {
-        assert_eq!(state.0.scan, end - 1);
+        assert_eq!(state.lines.scan, end - 1);
         let head = state.scan(&wire[..end], 16 * 1024).unwrap();
-        assert_eq!(head.map(|(_, len)| len), (end == wire.len()).then_some(end));
-        assert_eq!(state.0.scan, end);
+        assert_eq!(head.map(|(len, _)| len), (end == wire.len()).then_some(end));
+        assert_eq!(state.lines.scan, end);
     }
 }
 
@@ -528,26 +609,14 @@ fn test_upgrade_scanner_respects_a_budget_below_the_h2_preface_size() {
     let boundary = wire.len() - b"extra".len();
     let mut scan = UpgradeHeadScan::default();
     assert_eq!(
-        scan.scan(wire, boundary).unwrap(),
-        Some((&b"HTTP/1.1 101 X"[..], boundary))
+        scan.scan(wire, boundary).unwrap().map(|(len, _)| len),
+        Some(boundary)
     );
     let mut scan = UpgradeHeadScan::default();
     assert_eq!(
         scan.scan(wire, boundary - 1),
         Err(HttpError::HeadersTooLarge)
     );
-}
-
-/// Parses a header field line without the terminating CRLF.
-///
-/// # Errors
-///
-/// Returns the corresponding header syntax error for a malformed line.
-pub fn parse_field_line(line: &[u8]) -> Result<(&str, &[u8]), HttpError> {
-    let field = parse_field(line, 0)?;
-    let name =
-        core::str::from_utf8(field.name.get(line)).map_err(|_| HttpError::InvalidHeaderName)?;
-    Ok((name, field.value.get(line)))
 }
 
 /// Validates one field line (`line` starts at offset `base` in the head).

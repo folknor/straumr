@@ -12,6 +12,8 @@
 //! takes a `ws://` or `wss://` URL and opens the stream itself, with TLS,
 //! through proxies, and within a deadline: see `Dialer`.
 //!
+//! For sans-IO openings use [`ClientOpening`] on the client and [`Acceptor`] on the server.
+//!
 //! ## A blocking client
 //!
 //! ```no_run
@@ -114,7 +116,7 @@ pub mod tokio;
 mod upgrade;
 mod url;
 
-pub use client::{ClientHandshake, OpeningResponse};
+pub use client::{ClientHandshake, ClientOpening, Opened, OpeningResponse};
 pub use close::{CloseCode, CloseFrame, OwnedCloseFrame};
 pub use conn::{Connection, Event, Role, Sender, State};
 #[cfg(feature = "dial")]
@@ -146,6 +148,8 @@ mod tests {
         assert::<crate::Connection>();
         assert::<crate::ServerHandshake>();
         assert::<crate::ClientHandshake>();
+        assert::<crate::ClientOpening>();
+        assert::<crate::Opened<'static>>();
         assert::<crate::WsError>();
         assert::<crate::RequestRefusal>();
         assert::<crate::Error>();

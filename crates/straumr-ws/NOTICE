@@ -23,8 +23,5 @@ Commit 611f4182c624537bb958d5cc060bcdb5f4c9deaf
 License: Apache-2.0 OR MIT (LICENSES/parse-net-APACHE, LICENSES/parse-net-MIT)
 MIT: Copyright (c) 2026 James Gober
 Apache-2.0: Copyright (C) 2025 James Gober. [https://jamesgober.com]
-src/grammar.rs: the Host and Origin rules and the test cases (the token
-rules now come from straumr-http-core),
-rewritten to the handshake's needs without spans and error kinds. Its
-quote-aware list parser is replaced by a plain split at commas, since every
-list in a handshake holds tokens and a member that is not one is refused.
+src/grammar.rs retains token and field grammar tests. Host and Origin
+parsing and their tests moved to straumr-http-core.

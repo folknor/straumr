@@ -407,22 +407,33 @@ pub fn parse_response_head<'a>(
     let slots: &'a [FieldSpan] = slots;
     let fields = slots.get(..count).unwrap_or(&[]);
     let bytes = input.get(..len).unwrap_or(input);
-    let info = interpret_response(
-        bytes,
-        lines.start_line(),
-        fields,
-        limits,
-        request_method,
-        request_method == Method::Connect,
-    )?;
-    Ok(Parsed::Complete {
-        head: ParsedResponse {
+    let head =
+        ParsedResponse::interpret(bytes, lines.start_line(), fields, limits, request_method)?;
+    Ok(Parsed::Complete { head, len })
+}
+
+impl<'a> ParsedResponse<'a> {
+    pub(crate) fn interpret(
+        bytes: &'a [u8],
+        start: Span,
+        fields: &'a [FieldSpan],
+        limits: &Limits,
+        request_method: Method,
+    ) -> Result<Self, HttpError> {
+        let info = interpret_response(
+            bytes,
+            start,
+            fields,
+            limits,
+            request_method,
+            request_method == Method::Connect,
+        )?;
+        Ok(Self {
             bytes,
             fields,
             info,
-        },
-        len,
-    })
+        })
+    }
 }
 
 #[cfg(test)]

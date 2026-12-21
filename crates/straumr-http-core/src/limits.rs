@@ -2,7 +2,7 @@
 
 /// Upper bound for the start-line and header-section budgets. Keeps every
 /// buffer offset inside `u32` and every buffer allocation sane.
-const HARD_CAP: usize = 16 * 1024 * 1024;
+pub(crate) const HARD_CAP: usize = 16 * 1024 * 1024;
 
 /// Bytes of buffer space, beyond the head budget, used to stream body data.
 const BODY_WINDOW: usize = 16 * 1024;

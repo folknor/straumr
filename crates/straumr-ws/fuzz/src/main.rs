@@ -305,10 +305,21 @@ fn handshake_key(data: &[u8]) {
         && data.ends_with(b"==")
         && data[..22].iter().all(|c| value(c).is_some())
         && value(&data[21]).is_some_and(|v| v % 16 == 0);
-    match ServerHandshake::from_request("GET", "/", fields) {
-        Ok(_) => assert!(canonical, "{data:?}"),
-        Err(e) => assert!(!canonical && e == RequestRefusal::InvalidKey, "{e}"),
-    }
+    // The HTTP adapter rejects malformed field values before the key check.
+    let bad_field = data.iter().any(|&b| (b < 32 && b != b'\t') || b == 127)
+        || matches!(data.first(), Some(b' ' | b'\t'))
+        || matches!(data.last(), Some(b' ' | b'\t'));
+    let expected = if canonical {
+        Ok(())
+    } else if bad_field {
+        Err(RequestRefusal::MalformedHead)
+    } else {
+        Err(RequestRefusal::InvalidKey)
+    };
+    assert_eq!(
+        ServerHandshake::from_request("GET", "/", fields).map(|_| ()),
+        expected
+    );
 }
 
 /// What a URL gives back parses to the same URL, and can be asked for.
