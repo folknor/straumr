@@ -31,9 +31,10 @@
 #
 # Builds. Every bench takes `build`, spliced into its rustflags from
 # [data.build]:
-#   build native | sandybridge   -Ctarget-cpu for the whole build, so the
+#   build native | sandybridge | x86-64
+#                                -Ctarget-cpu for the whole build, so the
 #                                compiler's own vectorisation matches the CPU
-#                                being emulated; both carry --cfg
+#                                being emulated; each carries --cfg
 #                                straumr_bench, which lets the
 #                                STRAUMR_TEST_CPU mask apply and the kernel
 #                                report exist
@@ -47,6 +48,12 @@ bench_tests = "../benches/tests"
 [data.build]
 native = ["--cfg", "straumr_bench", "-Ctarget-cpu=native"]
 sandybridge = ["--cfg", "straumr_bench", "-Ctarget-cpu=sandybridge"]
+# The Sandy Bridge build also takes that CPU's tuning: LLVM writes scalar
+# rotates as `shld`, cheap there and slow on AMD, which skews a masked run of
+# rotate-heavy scalar code on an AMD host. `x86-64` is the default target of a
+# plain cargo build and has no such tuning (`x86-64-v2` does). The compiler
+# uses nothing past SSE2 outside the kernels that ask for it.
+x86-64 = ["--cfg", "straumr_bench", "-Ctarget-cpu=x86-64"]
 
 [bench_params.build]
 build = { from = "data.build", default = "native", help = "native: compile for this CPU; sandybridge: compile for the Sandy Bridge baseline" }

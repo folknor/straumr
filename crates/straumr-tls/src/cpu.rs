@@ -6,7 +6,9 @@
 pub(crate) enum TestProfile {
     Host,
     Portable,
+    Westmere,
     SandyBridge,
+    Haswell,
 }
 
 #[cfg(any(test, straumr_bench))]
@@ -15,8 +17,10 @@ pub(crate) fn test_profile() -> TestProfile {
     *PROFILE.get_or_init(|| match std::env::var("STRAUMR_TEST_CPU").as_deref() {
         Err(std::env::VarError::NotPresent) => TestProfile::Host,
         Ok("portable") => TestProfile::Portable,
+        Ok("westmere") => TestProfile::Westmere,
         Ok("sandybridge") => TestProfile::SandyBridge,
-        _ => panic!("STRAUMR_TEST_CPU must be portable or sandybridge"),
+        Ok("haswell") => TestProfile::Haswell,
+        _ => panic!("STRAUMR_TEST_CPU must be portable, westmere, sandybridge or haswell"),
     })
 }
 
@@ -144,6 +148,8 @@ mod x86 {
             self.sha &= self.sse41;
             self.avx &= self.sse42;
             self.avx2 &= self.avx;
+            self.fma &= self.avx;
+            self.f16c &= self.avx;
             self.avx512f &= self.avx2 && self.fma && self.f16c;
             self.avx512bw &= self.avx512f;
             self.avx512vl &= self.avx512f;
@@ -166,6 +172,21 @@ mod x86 {
                         f.sse2 = false;
                         f.bmi1 = false;
                         f.bmi2 = false;
+                    }
+                    super::TestProfile::Westmere => {
+                        // SSE4.2, AES-NI and PCLMULQDQ, but no AVX.
+                        f.avx = false;
+                        f.sha = false;
+                        f.bmi1 = false;
+                        f.bmi2 = false;
+                    }
+                    super::TestProfile::Haswell => {
+                        // AVX2, FMA and BMI1/2, but no SHA-NI, AVX-512, VAES
+                        // or VPCLMULQDQ (`checked` clears what needs F).
+                        f.sha = false;
+                        f.avx512f = false;
+                        f.vaes = false;
+                        f.vpclmulqdq = false;
                     }
                     super::TestProfile::SandyBridge => {
                         // Sandy Bridge has AVX but neither FMA nor F16C
@@ -192,8 +213,8 @@ mod x86 {
         )*};
     }
     probes!(
-        sse2, ssse3, aes, pclmulqdq, sha, avx, avx2, avx512f, avx512bw, avx512vl, avx512ifma,
-        bmi1, bmi2, vaes, vpclmulqdq
+        sse2, ssse3, aes, pclmulqdq, sha, avx, avx2, avx512f, avx512bw, avx512vl, avx512ifma, bmi1,
+        bmi2, vaes, vpclmulqdq
     );
 
     #[test]
@@ -262,6 +283,8 @@ mod x86 {
             let f = f.checked();
             assert!(!f.avx512f && !f.avx512bw && !f.avx512vl && !f.avx512ifma);
         }
+        let no_avx = Features { avx: false, ..all }.checked();
+        assert!(!no_avx.fma && !no_avx.f16c);
         assert!(!Features { sse3: false, ..all }.checked().sha);
         assert!(!Features { aes: false, ..all }.checked().vaes);
         assert!(

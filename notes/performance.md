@@ -26,7 +26,7 @@ says how they measure), with calibration figures from this host noted:
 
 | Finding | Benches | First reading |
 |---|---|---|
-| PERF-001 | `tls-bulk`, `tls-handshake`, `digest`, `mlkem` | under the sandybridge build and mask, ChaCha20-Poly1305 257 MB/s against AES-GCM 3.3 GB/s (about 640 MB/s since the XMM ChaCha20 kernel); SHA-256 270 MB/s |
+| PERF-001 | `tls-bulk`, `tls-handshake`, `digest`, `mlkem` | Poly1305 is still scalar under the sandybridge mask; measure with `--build x86-64`, see the entry |
 | PERF-002 | `ct-eq` | 13 ns per 48-byte compare |
 | PERF-006 | `http-send` | 15 us per h1 request, 17 us per h2 |
 | PERF-008 | `sftp-decode` | straddled 32 KiB replies: `planned_surviving_bytes_moved` / `bytes` = 0.45 |
@@ -37,9 +37,33 @@ says how they measure), with calibration figures from this host noted:
 
 Reported by the tls-crypto-sym hunter, as one of its top findings.
 
-ChaCha20 is done: the 4-way SSSE3/AVX kernel took ChaCha20-Poly1305 bulk
-under the sandybridge build and mask from 16.7 s to 6.7 s per 4 GiB
-(`tls-bulk`). What is left, as sparred and agreed:
+**Measure with `--build x86-64`, not the sandybridge build.** LLVM's Sandy
+Bridge tuning (`x86-64-v2` has it too) writes scalar rotates as `shld`, cheap on
+that CPU and slow on this AMD host. It made rotate-heavy scalar code look two to
+three times slower than the same code in a plain build, so the first figures
+here (ChaCha20-Poly1305 257 MB/s, SHA-256 270 MB/s) and the gains measured
+against them were inflated.
+
+Done, under the sandybridge mask on this host with the plain build:
+
+- **ChaCha20**, the 4-way SSSE3/AVX kernel: ChaCha20-Poly1305 bulk 2.4 s to
+  1.7 s per GiB (`tls-bulk`). The sandybridge build had said 16.7 s to 6.7 s
+  per 4 GiB.
+- **SHA-256**: 5.1 s to 2.3 s per 2 GiB (`digest`). Rewriting the scalar path
+  (ring schedule, rotating names) gives 3.1 s of that; the SSSE3/AVX schedule
+  the rest. One block per call: 3.3 s scalar, 2.4 s with the kernel. Scheduling
+  four blocks at once was not built: with its schedule work removed the kernel
+  takes 2.20 s against 2.27 s, so on this host the schedule costs it about 3%.
+  That is a sign there is little to win, not a bound on other layouts.
+- **SHA-512**: 2.0 s to 1.8 s per 2 GiB with the AVX schedule, 2.1 s to 1.9 s
+  at one block per call. An SSSE3 build gained nothing and is not there. The
+  same kernel takes over one-block calls from the AVX2 one (2.1 s to 1.9 s).
+
+On a real Sandy Bridge (the Xeon E5-1650) the numbers are still to be taken: `brokkr bench digest
+--build sandybridge --mask none`, with `--algo sha256` and `sha512`, against the
+same with `--mask portable`, and again with `--chunk 64` (`128` for SHA-512).
+
+What is left, as sparred and agreed:
 
 - **Poly1305.** After the ChaCha kernel, the scalar radix-2^44 MAC is about
   37% of the AEAD's primitive time under the mask (256 MiB: Poly1305 63 ms,
@@ -47,13 +71,8 @@ under the sandybridge build and mask from 16.7 s to 6.7 s per 4 GiB
   kernel at the gain published for this generation would make the AEAD about
   15% faster, the bar agreed for doing it. Measure seal and open at record
   sizes, not the raw MAC; prove the `pmuludq` input bounds and keep the final
-  reduction branch-free.
-- **SHA-256 and SHA-512.** Vectorize the message schedule within one stream:
-  four 32-bit words per XMM for SHA-256 (two dependent stages per update,
-  from `W[t-2]`), but only two 64-bit words per XMM for SHA-512. The scalar
-  baselines differ: `compress256_soft` builds the whole schedule first,
-  `compress512_soft_blocks` already rings it, so compare single-block
-  latency and bulk throughput against each.
+  reduction branch-free. The 37% was not taken with the plain build: take it
+  again before deciding, since it decides whether 15% is reachable.
 - **TLS 1.2 suite order.** Static today: AES-128-GCM, ChaCha20-Poly1305,
   AES-256-GCM (`tls/crypto/suite.rs`). A CPU-aware default must key on the
   AEAD tier actually available, not `cpu::aes()`: the accelerated AES-GCM

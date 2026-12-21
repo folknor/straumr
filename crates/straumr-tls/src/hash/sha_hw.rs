@@ -30,25 +30,16 @@ pub(super) fn sha256_supported() -> bool {
     crate::cpu::sha2()
 }
 
-/// SHA-256 compression of one 64-byte block, dispatched to the active backend.
+/// SHA-256 compression of `data` (a whole number of 64-byte blocks), dispatched
+/// to the active backend. The backend loads the hash state into registers once
+/// and keeps it there across every block, so a single multi-block call avoids
+/// the per-block state spill/reload and dispatch overhead that repeated
+/// one-block calls incur - a measurable throughput win on bulk input.
 ///
 /// # Safety
 /// The caller must have checked [`sha256_supported`]; this executes the SHA
 /// extension instructions unconditionally, and they fault with SIGILL on a CPU
 /// without them.
-pub(super) unsafe fn compress256(h: &mut [u32; 8], block: &[u8; 64]) {
-    // SAFETY: the caller's obligation is exactly this function's.
-    unsafe { compress256_blocks(h, block) }
-}
-
-/// SHA-256 compression of `data` (a whole number of 64-byte blocks), dispatched
-/// to the active backend. The backend loads the hash state into registers once
-/// and keeps it there across every block, so a single multi-block call avoids
-/// the per-block state spill/reload and dispatch overhead that repeated
-/// [`compress256`] calls incur - a measurable throughput win on bulk input.
-///
-/// # Safety
-/// The caller must have checked [`sha256_supported`] (see [`compress256`]).
 pub(super) unsafe fn compress256_blocks(h: &mut [u32; 8], data: &[u8]) {
     assert!(data.len().is_multiple_of(64));
     assert!(sha256_supported(), "hardware SHA-256 backend not available");

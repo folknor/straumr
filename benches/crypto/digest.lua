@@ -1,13 +1,16 @@
 -- digest: one streaming hash of --algo over --bytes, fed in --chunk-byte
 -- update calls through the public straumr_tls::hash API, the digest consumed
 -- through black_box. The wall is the compression function's cost for that
--- algorithm under the dispatch the mask allows (PERF-001: SHA-1 and SHA-256
--- need SHA-NI, SHA-512 AVX2+BMI, none of which Sandy Bridge has).
+-- algorithm under the dispatch the mask allows (PERF-001). Compare tiers with
+-- --build x86-64: the default sandybridge build's rotates are slow on AMD
+-- hosts (brokkr.d/benches.toml, data.build).
 --
 -- --mask (STRAUMR_TEST_CPU, sandybridge by default) picks the dispatch the
 -- Sandy Bridge baseline would get; kernel_sha1=, kernel_sha256= and
--- kernel_sha512= (SHA-384 too) name what was selected. A masked run on newer silicon measures that dispatch on that silicon, not
--- Sandy Bridge timing. SHA3-256 and SHAKE128 are scalar Keccak everywhere.
+-- kernel_sha512= (SHA-384 too) name what was selected. SHA-512 selects by
+-- call size: --chunk 128 runs kernel_sha512_one_block= instead. A masked run
+-- on newer silicon measures that dispatch on that silicon, not Sandy Bridge
+-- timing. SHA3-256 and SHAKE128 are scalar Keccak everywhere.
 --
 -- Unset, --bytes is sized per algorithm so the window is roughly a minute
 -- on a modern x86 host under the sandybridge mask, rounded down to whole

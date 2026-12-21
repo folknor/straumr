@@ -6,6 +6,7 @@ pub(crate) mod keccak;
 pub(crate) mod keccak_x4;
 #[cfg(feature = "legacy-digests")]
 pub mod legacy;
+mod rounds;
 mod sha1;
 pub(crate) mod sha256;
 mod sha3;
@@ -25,19 +26,21 @@ pub use shake::{Shake128, Shake256, shake128, shake256};
 /// (primitive, kernel) pairs, under the active CPU profile (including any
 /// `STRAUMR_TEST_CPU` mask), each from the dispatcher's own probe.
 #[cfg(straumr_bench)]
-pub(crate) fn bench_kernels() -> [(&'static str, &'static str); 4] {
+pub(crate) fn bench_kernels() -> [(&'static str, &'static str); 5] {
     #[cfg(target_arch = "x86_64")]
-    let (sha1, sha256) = (
-        if sha_hw::sha1_supported() { "sha-ni" } else { "scalar" },
-        if sha_hw::sha256_supported() { "sha-ni" } else { "scalar" },
-    );
+    let sha1 = if sha_hw::sha1_supported() {
+        "sha-ni"
+    } else {
+        "scalar"
+    };
     #[cfg(target_arch = "aarch64")]
-    let (sha1, sha256) = (
-        if sha_hw::sha1_supported() { "armv8-sha1" } else { "scalar" },
-        if sha_hw::sha256_supported() { "armv8-sha2" } else { "scalar" },
-    );
+    let sha1 = if sha_hw::sha1_supported() {
+        "armv8-sha1"
+    } else {
+        "scalar"
+    };
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let (sha1, sha256) = ("scalar", "scalar");
+    let sha1 = "scalar";
     // The multi-lane sponges ML-KEM's matrix and noise sampling use: the
     // widest first, as `mlkem::indcpa` tries them.
     #[cfg(target_arch = "x86_64")]
@@ -52,8 +55,9 @@ pub(crate) fn bench_kernels() -> [(&'static str, &'static str); 4] {
     let keccak = "scalar";
     [
         ("sha1", sha1),
-        ("sha256", sha256),
-        ("sha512", sha512::bench_kernel()),
+        ("sha256", sha256::bench_kernel()),
+        ("sha512", sha512::bench_kernel(usize::MAX)),
+        ("sha512_one_block", sha512::bench_kernel(1)),
         ("keccak_x4", keccak),
     ]
 }
