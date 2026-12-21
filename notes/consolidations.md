@@ -3,8 +3,7 @@
 Each entry is one domain question that more than one site answers
 independently. The unit of an entry is the question: every site that answers it
 belongs here, along with where the hunters think the single owner should live.
-These are hunter readings and may be wrong. Where a scattered decision has
-already produced a defect, the whole account lives in `bugs.md` instead.
+These are hunter readings and may be wrong.
 
 1. An entry is removed entirely when completely resolved. No historical record
    stays here.
@@ -47,6 +46,8 @@ Sites:
 - `gcm.rs:71 hw_aes_available`, which exists only to distrust the
   `BlockCipher` hook.
 - `chacha20.rs:310` (avx512f), `:552` (avx2), `:778` and `:923` (neon).
+  Added since the hunt: `xmm::supported()` (`avx`, else `ssse3`), whose two
+  entry points carry the matching `#[target_feature]` strings by hand.
 - `poly1305.rs:686` (avx512ifma), `:1067` (avx2), and `stitch_ready` (`:130`).
 - `sha512.rs:396 x86_backend` (`avx2 && bmi1 && bmi2`, then `avx512vl`),
   copied by hand into the test at `sha512.rs:916,921`.
@@ -78,12 +79,11 @@ Disagreements already visible:
   tests, `test_cap::with` is thread-local and read per call. So a `Gcm` built
   outside a cap but used inside one runs a GHASH tier different from its AES
   tier. That is harmless today, since both are verified.
-- `TestProfile::SandyBridge` in `cpu.rs` masks `avx2`, `sha`, `bmi1` and
-  `bmi2` but leaves `fma` and `f16c` set, which real Sandy Bridge lacks. The
-  `build_stays_within_sandy_bridge` list (`cpu.rs:56-65`) does include `fma`.
-  That is two lists answering "what does Sandy Bridge lack". It is cosmetic
-  today, because nothing consumes those flags except the `avx512f` chain, which
-  `avx2=false` already kills.
+- Two lists in `cpu.rs` answer "what does Sandy Bridge lack", and they still
+  differ. `TestProfile::SandyBridge` masks `avx2`, `fma`, `f16c`, `sha`,
+  `bmi1` and `bmi2`; `build_stays_within_sandy_bridge` checks `avx2`, `bmi1`,
+  `bmi2`, `adx`, `movbe`, `sha`, `fma` and `avx512f`, but not `f16c`. It is
+  cosmetic today: no kernel consumes `adx`, `movbe` or `f16c`.
 
 The only proof token, `wide_x86::Tier` (`wide_x86.rs:49`), is a plain enum that
 any crate code can write. So each of the five dispatchers re-runs `detect()` and

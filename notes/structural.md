@@ -1,10 +1,9 @@
 # Structural findings from the design hunt
 
 Shape and placement: moves, splits and rewrites, each with the payoff a hunter
-claimed for it. These are hunter readings and may be wrong. Type-axis findings
-are in `types.md`, scattered decisions in `consolidations.md`, and defects in
-`bugs.md`. Many of the moves below are the home those entries ask for, and they
-say so.
+claimed for it. These are hunter readings and may be wrong. Scattered decisions
+are in `consolidations.md`; many of the moves below are the home those entries
+ask for, and they say so.
 
 1. An entry is removed entirely when completely resolved. No historical record
    stays here.
