@@ -1,5 +1,7 @@
 //! Per-request decisions shared by the server drivers.
-use crate::{BodyFraming, BodyPlan, HttpDate, HttpError, Progress, Response, ServerConn};
+use crate::{
+    BodyFraming, BodyLimit, BodyPlan, HttpDate, PeerError, Progress, Response, ServerConn,
+};
 use crate::{
     ExchangeConfig, RequestHead, ServerEvent,
     blocking::{BodyError, FailureCause},
@@ -17,29 +19,19 @@ pub(crate) fn phase_timeout(error: &io::Error) -> bool {
         && !matches!(error.get_ref(), Some(cause) if cause.is::<crate::blocking::Cancelled>())
 }
 
-fn refusal_status(e: &HttpError) -> u16 {
-    e.status().unwrap_or(400)
-}
-
-/// Maximum decoded request bytes a route may read or a collector may buffer.
-/// Zero permits only an empty body. The parser's independent [crate::Limits]
-/// still apply before a driver admits the request.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BodyLimit(pub u64);
-
 pub(crate) struct BodyBudget(u64);
 
 #[derive(Debug)]
 pub(crate) struct TooLarge;
 
-impl BodyLimit {
-    pub(crate) fn collection(self) -> BodyBudget {
+impl BodyBudget {
+    pub(crate) fn collection(limit: BodyLimit) -> BodyBudget {
         // Even on a narrow target a single Vec must be addressable.
-        BodyBudget(self.0.min(isize::MAX as u64))
+        BodyBudget(limit.0.min(isize::MAX as u64))
     }
     #[cfg(feature = "web")]
-    pub(crate) fn streaming(self) -> BodyBudget {
-        BodyBudget(self.0)
+    pub(crate) fn streaming(limit: BodyLimit) -> BodyBudget {
+        BodyBudget(limit.0)
     }
 }
 
@@ -63,7 +55,7 @@ impl BodyBudget {
 
     #[cfg(feature = "web")]
     pub(crate) fn restrict_collection(&mut self, cap: BodyLimit) {
-        self.0 = self.0.min(cap.collection().0);
+        self.0 = self.0.min(BodyBudget::collection(cap).0);
     }
 
     /// Probe one byte past the limit to distinguish exact EOF from overflow.
@@ -84,14 +76,28 @@ pub enum HeadErrors {
 }
 
 pub(crate) enum HeadFailure {
-    Parse(HttpError),
+    Parse(PeerError),
     Timeout,
+}
+
+// This exchange always drives ServerConn. Keep the TLS offer beside the
+// decision to refuse an HTTP/2 preface on the same listener.
+#[cfg(feature = "tls")]
+pub(crate) fn listener_alpn(configured: &[Vec<u8>]) -> io::Result<Vec<Vec<u8>>> {
+    use straumr_tls::ALPN_HTTP_11;
+    if configured.iter().any(|p| p != ALPN_HTTP_11) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "this server only speaks http/1.1",
+        ));
+    }
+    Ok(vec![ALPN_HTTP_11.to_vec()])
 }
 
 impl HeadErrors {
     pub(crate) fn response(self, conn: &mut ServerConn, failure: HeadFailure) -> Option<Response> {
         use HeadFailure::{Parse, Timeout};
-        use HttpError::{
+        use PeerError::{
             Http2Preface, UnexpectedEof, UnsupportedTransferEncoding, UnsupportedVersion,
         };
         let response = match (self, failure) {
@@ -104,7 +110,7 @@ impl HeadErrors {
             (Self::Empty, Parse(UnsupportedVersion | UnsupportedTransferEncoding)) => {
                 Response::new(400)
             }
-            (Self::Empty, Parse(e)) => Response::new(refusal_status(&e)),
+            (Self::Empty, Parse(e)) => Response::new(e.status()),
         };
         // A partial head must become a failed request before it can be answered.
         if conn.progress() == Progress::Head {
@@ -242,7 +248,7 @@ impl BodyError {
         match self {
             Self::Timeout => 408,
             Self::TooLarge => 413,
-            Self::Malformed(e) => refusal_status(e),
+            Self::Malformed(e) => e.status(),
             Self::Io(_) => 400,
             Self::Invariant => 500,
         }

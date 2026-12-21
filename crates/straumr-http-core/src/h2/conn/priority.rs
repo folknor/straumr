@@ -12,7 +12,7 @@
 /// # Examples
 ///
 /// ```
-/// use straumr_http::h2::conn::PriorityParams;
+/// use straumr_http_core::h2::conn::PriorityParams;
 ///
 /// assert_eq!(PriorityParams::parse(b"u=1, i"), PriorityParams { urgency: 1, incremental: true });
 /// assert_eq!(PriorityParams::parse(b"i=?0"), PriorityParams::default());

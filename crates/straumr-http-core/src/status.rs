@@ -283,6 +283,23 @@ pub const fn status_allows_body(status: u16, request: crate::Method) -> bool {
     matches!(response_kind(request, status), ResponseKind::Body)
 }
 
+/// Begin an empty HTTP/1.1 refusal, including framing and connection close.
+/// Append any additional fields and the final CRLF.
+///
+/// # Errors
+/// Returns [`crate::UsageError::InvalidStatus`] without writing unless the status is 4xx or 5xx.
+pub fn write_refusal_head<O: crate::Output + ?Sized>(
+    out: &mut O,
+    status: u16,
+) -> Result<(), crate::UsageError> {
+    if !(400..=599).contains(&status) {
+        return Err(crate::UsageError::InvalidStatus);
+    }
+    write_status_line(out, status);
+    out.put(b"content-length: 0\r\nconnection: close\r\n");
+    Ok(())
+}
+
 /// Writes `HTTP/1.1 <code> <phrase>` CRLF: one copy from the compile-time
 /// table for a registered code, the parts otherwise (an unregistered code
 /// still gets the space after it, RFC 9112 section 4).

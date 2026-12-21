@@ -2,7 +2,7 @@
 use super::LoginScheme;
 use crate::{Error, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use straumr_http::h1::grammar::{is_tchar, is_token, list_elements, trim_ows};
+use straumr_http_core::grammar::{is_tchar, is_token, list_elements, trim_ows};
 
 #[derive(Default)]
 pub(crate) struct Challenges {

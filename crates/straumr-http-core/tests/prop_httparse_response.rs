@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 
 use proptest::prelude::*;
 use straumr_http_core::{
-    ClientConn, ClientEvent, FieldSpan, HttpError, Limits, Method, Parsed, Request, ResponseHead,
+    ClientConn, ClientEvent, FieldSpan, Limits, Method, Parsed, PeerError, Request, ResponseHead,
     Version, parse_response_head,
 };
 
@@ -35,7 +35,7 @@ struct Head {
 
 enum Ours {
     Head(Head),
-    Refused(HttpError),
+    Refused(PeerError),
     Incomplete,
 }
 
@@ -159,30 +159,30 @@ fn has_later_minor_version(input: &[u8]) -> bool {
 /// the rule it enforces. An httparse-accepted input refused for any other
 /// reason is a failure. Two variants are documented only for one shape
 /// each, so the input and the head httparse read are needed to tell.
-fn stricter_reason(e: HttpError, input: &[u8], theirs: &Head) -> Option<&'static str> {
+fn stricter_reason(e: PeerError, input: &[u8], theirs: &Head) -> Option<&'static str> {
     Some(match e {
-        HttpError::BareLf => {
+        PeerError::BareLf => {
             "LF must follow CR (RFC 9112 2.2 MAY accept; refused so every hop agrees on line ends)"
         }
-        HttpError::InvalidStartLine if matches!(input.first(), Some(b'\r' | b'\n')) => {
+        PeerError::InvalidStartLine if matches!(input.first(), Some(b'\r' | b'\n')) => {
             "an empty line before the status line (RFC 9112 2.2 lets only a server skip them)"
         }
-        HttpError::InvalidStatus if !(100..=599).contains(&theirs.status) => {
+        PeerError::InvalidStatus if !(100..=599).contains(&theirs.status) => {
             "status code outside 100..=599 (RFC 9110 15); httparse takes any three digits"
         }
-        HttpError::InvalidContentLength => "Content-Length is 1*DIGIT (RFC 9112 6.3)",
-        HttpError::DuplicateContentLength => "a second Content-Length refused even when equal",
-        HttpError::ConflictingFraming => {
+        PeerError::InvalidContentLength => "Content-Length is 1*DIGIT (RFC 9112 6.3)",
+        PeerError::DuplicateContentLength => "a second Content-Length refused even when equal",
+        PeerError::ConflictingFraming => {
             "Content-Length with Transfer-Encoding refused (RFC 9112 6.1)"
         }
-        HttpError::InvalidTransferEncoding => {
+        PeerError::InvalidTransferEncoding => {
             "Transfer-Encoding must end in one chunked; RFC 9112 6.3 reads anything else to close"
         }
-        HttpError::UnsupportedTransferEncoding => "codings other than chunked are not implemented",
-        HttpError::TransferEncodingInHttp10 => {
+        PeerError::UnsupportedTransferEncoding => "codings other than chunked are not implemented",
+        PeerError::TransferEncodingInHttp10 => {
             "Transfer-Encoding in HTTP/1.0 is faulty framing (RFC 9112 6.1)"
         }
-        HttpError::BodyTooLarge => "declared body above max_body, refused on the header line",
+        PeerError::BodyTooLarge => "declared body above max_body, refused on the header line",
         // The size budgets (StartLineTooLong, HeadersTooLarge,
         // TooManyHeaders) would belong here too, but no input in this file
         // is large enough to reach them.
@@ -195,7 +195,7 @@ enum Outcome {
     /// Both accepted the same head.
     Agreed,
     /// http-net refused a head httparse accepted, for a documented reason.
-    Stricter(HttpError),
+    Stricter(PeerError),
     /// http-net processed HTTP/1.2..1.9 as 1.1; httparse refused it.
     LaterMinor,
     /// Neither accepted a complete head.
@@ -352,7 +352,7 @@ fn test_client_conn_and_stateless_parser_agree_on_every_mutation() {
     for input in single_mutations() {
         let same = match (ours(&input), client(&input)) {
             (Ours::Head(a), Ours::Head(b)) => a == b,
-            (Ours::Head(a), Ours::Refused(HttpError::UnexpectedUpgrade)) => a.status == 101,
+            (Ours::Head(a), Ours::Refused(PeerError::UnexpectedUpgrade)) => a.status == 101,
             (Ours::Refused(a), Ours::Refused(b)) => a == b,
             (Ours::Incomplete, Ours::Incomplete) => true,
             _ => false,

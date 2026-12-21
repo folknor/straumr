@@ -1,6 +1,6 @@
 //! Multiplexed HTTP/2 adapter. The connection owns framing and flow control.
 use super::*;
-use crate::h2::{
+use straumr_http_core::h2::{
     ErrorCode,
     conn::{self, Event, ResetOrigin},
     hpack::HeaderField,
@@ -233,7 +233,7 @@ impl Engine for H2Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::h2::{
+    use straumr_http_core::h2::{
         frame::{self, Decoded, Frame},
         hpack::{Decoder, HeaderList},
     };

@@ -2,7 +2,7 @@
 
 use super::scanner::Field;
 use crate::{
-    BodyFraming, CloseReason, HttpError, Limits, Method, Persistence, Span, TargetForm, Version,
+    BodyFraming, CloseReason, Limits, Method, PeerError, Persistence, Span, TargetForm, Version,
     grammar::{
         is_h2c, is_host_value, is_target_chars, is_token, list_elements, parse_decimal,
         transfer_codings,
@@ -13,7 +13,7 @@ use crate::{
 #[cfg(feature = "client")]
 use crate::{HandOff, grammar::is_reason, status::response_kind};
 
-pub(crate) fn parse_version(v: &[u8]) -> Result<Version, HttpError> {
+pub(crate) fn parse_version(v: &[u8]) -> Result<Version, PeerError> {
     match v {
         [b'H', b'T', b'T', b'P', b'/', major, b'.', minor]
             if major.is_ascii_digit() && minor.is_ascii_digit() =>
@@ -21,10 +21,10 @@ pub(crate) fn parse_version(v: &[u8]) -> Result<Version, HttpError> {
             match (major, minor) {
                 (b'1', b'0') => Ok(Version::Http10),
                 (b'1', _) => Ok(Version::Http11),
-                _ => Err(HttpError::UnsupportedVersion),
+                _ => Err(PeerError::UnsupportedVersion),
             }
         }
-        _ => Err(HttpError::InvalidVersion),
+        _ => Err(PeerError::InvalidVersion),
     }
 }
 
@@ -78,7 +78,7 @@ fn scan_fields(
     head: &[u8],
     fields: &[Field],
     policy: FieldScanPolicy,
-) -> Result<FieldFacts, HttpError> {
+) -> Result<FieldFacts, PeerError> {
     let mut facts = FieldFacts::default();
     let mut empty_codings = policy.max_empty_transfer_codings;
     // The lengths of the seven names below: most fields are ruled out before
@@ -93,10 +93,10 @@ fn scan_fields(
         let value = field.value.get(head);
         if !policy.ignore_framing && name.eq_ignore_ascii_case(b"content-length") {
             if facts.content_length.is_some() {
-                return Err(HttpError::DuplicateContentLength);
+                return Err(PeerError::DuplicateContentLength);
             }
             facts.content_length =
-                Some(parse_decimal(value).ok_or(HttpError::InvalidContentLength)?);
+                Some(parse_decimal(value).ok_or(PeerError::InvalidContentLength)?);
         } else if !policy.ignore_framing && name.eq_ignore_ascii_case(b"transfer-encoding") {
             facts.te_seen = true;
             let mut chunked_params = false;
@@ -110,7 +110,7 @@ fn scan_fields(
                 }
             });
             if !on_grammar || chunked_params {
-                return Err(HttpError::InvalidTransferEncoding);
+                return Err(PeerError::InvalidTransferEncoding);
             }
         } else if name.eq_ignore_ascii_case(b"connection")
             || (policy.proxy_connection && name.eq_ignore_ascii_case(b"proxy-connection"))
@@ -152,16 +152,16 @@ fn body_framing(
     version: Version,
     limits: &Limits,
     response: Option<ResponseKind>,
-) -> Result<BodyFraming, HttpError> {
+) -> Result<BodyFraming, PeerError> {
     if facts.te_seen {
         if version == Version::Http10 {
-            return Err(HttpError::TransferEncodingInHttp10);
+            return Err(PeerError::TransferEncodingInHttp10);
         }
         if facts.content_length.is_some() {
-            return Err(HttpError::ConflictingFraming);
+            return Err(PeerError::ConflictingFraming);
         }
         if response.is_some_and(|kind| !kind.allows_framing_fields()) {
-            return Err(HttpError::InvalidTransferEncoding);
+            return Err(PeerError::InvalidTransferEncoding);
         }
     }
     // A length on a 204 is tolerated on receipt. HEAD and 304 can
@@ -171,15 +171,15 @@ fn body_framing(
     }
     if facts.te_seen {
         if facts.te_chunked != 1 || !facts.te_last_chunked {
-            return Err(HttpError::InvalidTransferEncoding);
+            return Err(PeerError::InvalidTransferEncoding);
         }
         if facts.te_other {
-            return Err(HttpError::UnsupportedTransferEncoding);
+            return Err(PeerError::UnsupportedTransferEncoding);
         }
         return Ok(BodyFraming::Chunked);
     }
     match facts.content_length {
-        Some(n) if n > limits.max_body() => Err(HttpError::BodyTooLarge),
+        Some(n) if n > limits.max_body().0 => Err(PeerError::BodyTooLarge),
         Some(0) => Ok(BodyFraming::None),
         Some(n) => Ok(BodyFraming::Length(n)),
         None if response.is_some() => Ok(BodyFraming::UntilClose),
@@ -212,7 +212,7 @@ pub(crate) struct RequestInfo {
 }
 
 /// Validates a request target against the forms its method allows.
-pub(crate) fn check_target(method: Method, target: &[u8]) -> Result<(), HttpError> {
+pub(crate) fn check_target(method: Method, target: &[u8]) -> Result<(), PeerError> {
     let ok = match target.first() {
         None => false,
         Some(b'/') => method != Method::Connect && is_target_chars(target),
@@ -230,7 +230,7 @@ pub(crate) fn check_target(method: Method, target: &[u8]) -> Result<(), HttpErro
     if ok {
         Ok(())
     } else {
-        Err(HttpError::InvalidTarget)
+        Err(PeerError::InvalidTarget)
     }
 }
 
@@ -271,20 +271,20 @@ pub(crate) fn interpret_request(
     start: Span,
     fields: &[Field],
     limits: &Limits,
-) -> Result<RequestInfo, HttpError> {
+) -> Result<RequestInfo, PeerError> {
     let line = start.get(head);
     let base = start.start as usize;
-    let sp1 = find_byte(b' ', line).ok_or(HttpError::InvalidStartLine)?;
+    let sp1 = find_byte(b' ', line).ok_or(PeerError::InvalidStartLine)?;
     let sp2 = line
         .iter()
         .rposition(|&b| b == b' ')
-        .ok_or(HttpError::InvalidStartLine)?;
+        .ok_or(PeerError::InvalidStartLine)?;
     if sp2 == sp1 {
-        return Err(HttpError::InvalidStartLine);
+        return Err(PeerError::InvalidStartLine);
     }
     let method_bytes = &line[..sp1];
     if !is_token(method_bytes) {
-        return Err(HttpError::InvalidMethod);
+        return Err(PeerError::InvalidMethod);
     }
     let version = parse_version(&line[sp2 + 1..])?;
     let method = Method::from_bytes(method_bytes);
@@ -294,7 +294,7 @@ pub(crate) fn interpret_request(
     let target_span = Span::new(target_start, base + sp2);
     let target_form = TargetForm::validated(method, target);
     let (authority, origin) = if target_form == TargetForm::Absolute {
-        let (a, b) = split_absolute_form(target).ok_or(HttpError::InvalidTarget)?;
+        let (a, b) = split_absolute_form(target).ok_or(PeerError::InvalidTarget)?;
         (
             Some(Span::new(target_start + a, target_start + b)),
             Span::new(target_start + b, base + sp2),
@@ -314,14 +314,14 @@ pub(crate) fn interpret_request(
     )?;
     let framing = body_framing(&facts, version, limits, None)?;
     if facts.hosts > 1 {
-        return Err(HttpError::InvalidHost);
+        return Err(PeerError::InvalidHost);
     }
     if let Some(host) = facts.host {
         if !is_host_value(host.get(head)) {
-            return Err(HttpError::InvalidHost);
+            return Err(PeerError::InvalidHost);
         }
     } else if version == Version::Http11 {
-        return Err(HttpError::MissingHost);
+        return Err(PeerError::MissingHost);
     }
     Ok(RequestInfo {
         method,
@@ -372,7 +372,7 @@ pub(crate) fn interpret_response(
     limits: &Limits,
     method: Method,
     proxy_connection: bool,
-) -> Result<ResponseInfo, HttpError> {
+) -> Result<ResponseInfo, PeerError> {
     let line = start.get(head);
     let base = start.start as usize;
     // status-line = HTTP-version SP status-code SP [ reason-phrase ]
@@ -380,23 +380,23 @@ pub(crate) fn interpret_response(
     // it when the reason is empty (`HTTP/1.1 200`); accepting that cannot
     // change framing, so the client does (RFC 9112 section 4).
     if line.len() < 12 || line[8] != b' ' || (line.len() > 12 && line[12] != b' ') {
-        return Err(HttpError::InvalidStartLine);
+        return Err(PeerError::InvalidStartLine);
     }
     let version = parse_version(&line[..8])?;
     let code = &line[9..12];
     if !code.iter().all(u8::is_ascii_digit) {
-        return Err(HttpError::InvalidStatus);
+        return Err(PeerError::InvalidStatus);
     }
     let status = code
         .iter()
         .fold(0u16, |acc, &d| acc * 10 + u16::from(d - b'0'));
     if !(100..=599).contains(&status) {
-        return Err(HttpError::InvalidStatus);
+        return Err(PeerError::InvalidStatus);
     }
     let reason_start = line.len().min(13);
     let reason = &line[reason_start..];
     if !is_reason(reason) {
-        return Err(HttpError::InvalidStartLine);
+        return Err(PeerError::InvalidStartLine);
     }
 
     let kind = response_kind(method, status);
@@ -461,15 +461,15 @@ mod tests {
         assert_eq!(parse_version(b"HTTP/1.9"), Ok(Version::Http11));
         assert_eq!(
             parse_version(b"HTTP/2.0"),
-            Err(HttpError::UnsupportedVersion)
+            Err(PeerError::UnsupportedVersion)
         );
         assert_eq!(
             parse_version(b"HTTP/0.9"),
-            Err(HttpError::UnsupportedVersion)
+            Err(PeerError::UnsupportedVersion)
         );
-        assert_eq!(parse_version(b"http/1.1"), Err(HttpError::InvalidVersion));
-        assert_eq!(parse_version(b"HTTP/1.10"), Err(HttpError::InvalidVersion));
-        assert_eq!(parse_version(b"HTTP/1"), Err(HttpError::InvalidVersion));
+        assert_eq!(parse_version(b"http/1.1"), Err(PeerError::InvalidVersion));
+        assert_eq!(parse_version(b"HTTP/1.10"), Err(PeerError::InvalidVersion));
+        assert_eq!(parse_version(b"HTTP/1"), Err(PeerError::InvalidVersion));
     }
 
     #[test]

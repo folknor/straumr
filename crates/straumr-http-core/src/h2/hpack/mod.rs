@@ -21,7 +21,7 @@
 //! # Examples
 //!
 //! ```
-//! use straumr_http::h2::hpack::{Decoder, Encoder, HeaderField, HeaderList};
+//! use straumr_http_core::h2::hpack::{Decoder, Encoder, HeaderField, HeaderList};
 //!
 //! let mut encoder = Encoder::new(4096);
 //! let mut block = Vec::new();
@@ -40,7 +40,7 @@
 //! assert_eq!(list.get(":status"), Some(&b"200"[..]));
 //! assert_eq!(list.get("x-token"), Some(&b"s3cret"[..]));
 //! assert!(list.iter().any(|f| f.name == b"x-token" && f.sensitive));
-//! # Ok::<(), straumr_http::h2::HpackError>(())
+//! # Ok::<(), straumr_http_core::h2::HpackError>(())
 //! ```
 
 mod decoder;
@@ -203,7 +203,7 @@ struct Stored {
 /// # Examples
 ///
 /// ```
-/// use straumr_http::h2::hpack::{Decoder, HeaderList};
+/// use straumr_http_core::h2::hpack::{Decoder, HeaderList};
 ///
 /// // ":method: GET" twice is 2 * (7 + 3 + 32) = 84 bytes.
 /// let mut list = HeaderList::new(83);
@@ -211,7 +211,7 @@ struct Stored {
 /// assert!(list.is_oversized());
 /// assert_eq!(list.size(), 84);
 /// assert_eq!(list.len(), 1);
-/// # Ok::<(), straumr_http::h2::HpackError>(())
+/// # Ok::<(), straumr_http_core::h2::HpackError>(())
 /// ```
 #[derive(Clone)]
 pub struct HeaderList {

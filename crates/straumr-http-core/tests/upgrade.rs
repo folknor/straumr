@@ -1,6 +1,6 @@
 //! Incremental and component-based parsers share HTTP/1 interpretation.
 
-use straumr_http_core::{BodyFraming, HeadBuffer, HttpError, Parsed, UpgradeHeadScan};
+use straumr_http_core::{BodyFraming, HeadBuffer, Parsed, PeerError, UpgradeHeadScan};
 
 #[test]
 fn request_spans_and_length_at_every_cut() {
@@ -34,7 +34,7 @@ fn request_spans_and_length_at_every_cut() {
     ));
     assert_eq!(
         state.request(b"GET / HTTP/1.1\rx", 100).unwrap_err(),
-        HttpError::BareCr
+        PeerError::BareCr
     );
 }
 
@@ -58,7 +58,7 @@ fn bytewise_scanning_keeps_fields_across_spill() {
     invalid.extend_from_slice(b"Host: x\r\n\r\n");
     assert_eq!(
         duplicate.request(&invalid, 16384).unwrap_err(),
-        HttpError::InvalidHost
+        PeerError::InvalidHost
     );
     wire.extend_from_slice(b"\r\n");
     let Parsed::Complete { head, len } = state.request(&wire, 16384).unwrap() else {
@@ -91,7 +91,7 @@ fn components_cannot_inject_lines_or_hide_fields() {
             buffer
                 .request("GET", target, [("Host", &b"x"[..])], 100)
                 .unwrap_err(),
-            HttpError::InvalidTarget
+            PeerError::InvalidTarget
         );
     }
     let fields = [("Host", &b"x"[..]), ("Content-Length", b"00")];
@@ -108,7 +108,7 @@ fn components_cannot_inject_lines_or_hide_fields() {
         buffer
             .request("GET", "/", fields, wire.len() - 1)
             .unwrap_err(),
-        HttpError::HeadersTooLarge
+        PeerError::HeadersTooLarge
     );
 }
 

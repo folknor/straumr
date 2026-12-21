@@ -1,9 +1,6 @@
 #![cfg_attr(feature = "high-level-client", doc = include_str!("../README.md"))]
 #![forbid(unsafe_code)]
-extern crate alloc;
 pub use straumr_tls;
-pub mod h1;
-pub mod h2;
 
 #[cfg(any(feature = "blocking", feature = "tokio"))]
 pub mod socket;

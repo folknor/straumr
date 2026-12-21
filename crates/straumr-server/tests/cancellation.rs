@@ -7,7 +7,7 @@ use std::sync::{
 };
 use std::thread;
 use std::time::{Duration, Instant};
-use straumr_server::{HttpError, Response, blocking::*};
+use straumr_server::{PeerError, Response, blocking::*};
 
 const POST: &[u8] = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx";
 const TIME: Duration = Duration::from_secs(3);
@@ -205,7 +205,7 @@ fn truncated_upload_is_a_body_error_even_when_monitoring() {
             Decision::ReadBody(|body, ctx| {
                 assert!(matches!(
                     body,
-                    Err(BodyError::Malformed(HttpError::UnexpectedEof))
+                    Err(BodyError::Malformed(PeerError::UnexpectedEof))
                 ));
                 ctx.check()?;
                 Ok(Response::new(400))

@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use super::table::Table;
 use super::{HeaderField, huffman, int};
 
-use straumr_http_core::fields::is_credential;
+use crate::fields::is_credential;
 
 /// Names whose values rarely repeat; indexing them only evicts entries that
 /// would have been reused.
@@ -39,7 +39,7 @@ const NOT_WORTH_INDEXING: [&[u8]; 11] = [
 /// # Examples
 ///
 /// ```
-/// use straumr_http::h2::hpack::{Encoder, HeaderField};
+/// use straumr_http_core::h2::hpack::{Encoder, HeaderField};
 ///
 /// let mut encoder = Encoder::new(4096);
 /// let mut block = Vec::new();

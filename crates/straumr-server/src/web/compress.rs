@@ -1,6 +1,6 @@
 use super::{
     Reader, Reply, ReplyBody, Source, SyncReader,
-    coding::{ContentCoding, unavailable},
+    coding::{ranked, unavailable},
 };
 use crate::{OutgoingBody, RequestHead};
 use futures_lite::{AsyncRead, io::Cursor};
@@ -10,6 +10,7 @@ use std::{
     task::{Context, Poll, ready},
 };
 use straumr_http_core::BodyLength;
+use straumr_http_core::ContentCoding;
 mod crc;
 mod encoder;
 mod huffman;
@@ -283,7 +284,7 @@ impl Reply {
         {
             self.response = self.response.header("vary", "Accept-Encoding");
         }
-        let Some(coding) = ContentCoding::ranked(h).find(|c| *c != ContentCoding::Br) else {
+        let Some(coding) = ranked(h).find(|c| *c != ContentCoding::Br) else {
             return unavailable();
         };
         if coding == ContentCoding::Identity {
@@ -424,6 +425,6 @@ mod tests {
         let ServerEvent::Request(head) = conn.poll().unwrap() else {
             panic!("request")
         };
-        assert!(ContentCoding::ranked(&head).next().is_none());
+        assert!(ranked(&head).next().is_none());
     }
 }

@@ -592,12 +592,12 @@ fn malformed_connect_fields_are_never_skipped() {
         )
         .unwrap();
         assert!(drive(&mut Script::new(reply.as_bytes()), &mut hs).is_err());
-        let mut fields = [straumr_http::h1::FieldSpan::default(); 8];
+        let mut fields = [straumr_http_core::FieldSpan::default(); 8];
         assert!(
-            straumr_http::h1::parse_response_head(
+            straumr_http_core::parse_response_head(
                 reply.as_bytes(),
-                &straumr_http::h1::Limits::new(),
-                straumr_http::h1::Method::Connect,
+                &straumr_http_core::Limits::new(),
+                straumr_http_core::Method::Connect,
                 &mut fields
             )
             .is_err()
@@ -622,7 +622,10 @@ fn proxy_limits_validate_at_construction() {
     for head in [0, 15, (16 << 20) + 1] {
         assert!(matches!(
             Limits::new(head, 32, 1),
-            Err(Error::Invalid(straumr_proxy::InvalidInput::HeadLimit))
+            Err(Error::InvalidLimit(straumr_http_core::InvalidLimit {
+                limit: straumr_http_core::LimitKind::StartLine,
+                ..
+            }))
         ));
     }
     assert!(matches!(
@@ -771,7 +774,7 @@ fn socks_never_consults_the_http_provider_and_only_the_login_is_secret() {
 #[test]
 fn connect_limits_apply_to_whole_heads_and_interim_sequences() {
     use std::error::Error as _;
-    use straumr_http::h1::HttpError;
+    use straumr_http_core::PeerError;
 
     let proxy = Proxy::parse("p").unwrap();
     let target = Target::parse("https://o.x/").unwrap();
@@ -782,17 +785,17 @@ fn connect_limits_apply_to_whole_heads_and_interim_sequences() {
         (
             ok.len() - 1,
             ok.to_owned(),
-            Some(HttpError::HeadersTooLarge),
+            Some(PeerError::HeadersTooLarge),
         ),
         (
             ok.len(),
             interim.repeat(2) + ok,
-            Some(HttpError::HeadersTooLarge),
+            Some(PeerError::HeadersTooLarge),
         ),
         (
             1024,
             interim.repeat(17) + ok,
-            Some(HttpError::TooManyInterim),
+            Some(PeerError::TooManyInterim),
         ),
     ] {
         let mut io = Script::new(reply + "tunnel");
@@ -802,7 +805,7 @@ fn connect_limits_apply_to_whole_heads_and_interim_sequences() {
         if let Some(why) = expected {
             let error = result.unwrap_err();
             assert_eq!(
-                error.source().unwrap().downcast_ref::<HttpError>(),
+                error.source().unwrap().downcast_ref::<PeerError>(),
                 Some(&why)
             );
             assert_eq!(handshake.step(), Step::Failed);
@@ -816,7 +819,7 @@ fn connect_limits_apply_to_whole_heads_and_interim_sequences() {
 #[test]
 fn a_broken_challenge_body_prevents_the_next_request() {
     use std::error::Error as _;
-    use straumr_http::h1::HttpError;
+    use straumr_http_core::PeerError;
 
     let (mut handshake, _) = ntlm("http://p");
     let mut io = Script::new(
@@ -824,8 +827,8 @@ fn a_broken_challenge_body_prevents_the_next_request() {
     );
     let error = drive(&mut io, &mut handshake).unwrap_err();
     assert_eq!(
-        error.source().unwrap().downcast_ref::<HttpError>(),
-        Some(&HttpError::InvalidChunkSize)
+        error.source().unwrap().downcast_ref::<PeerError>(),
+        Some(&PeerError::InvalidChunkSize)
     );
     assert_eq!(io.sent().matches("CONNECT ").count(), 1);
     assert!(!io.sent().contains("Proxy-Authorization"));

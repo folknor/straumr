@@ -242,6 +242,7 @@ mod tests {
 
     fn connect(
         policy: &TlsPolicy,
+        offer: &[&[u8]],
         also: impl Future<Output = ()>,
     ) -> (
         io::Result<TlsStream<async_io::Async<TcpStream>>>,
@@ -254,6 +255,7 @@ mod tests {
         let (cert, key) = Certificate::loopback_server(&valid, &[]).unwrap();
         let server = Config::builder()
             .os_rng()
+            .alpn(vec![b"h2".to_vec()])
             .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key))
             .build()
             .unwrap();
@@ -271,7 +273,7 @@ mod tests {
                 let io = async_io::Async::<TcpStream>::connect(address)
                     .await
                     .unwrap();
-                policy.connect(io, "127.0.0.1", &[]).await
+                policy.connect(io, "127.0.0.1", offer).await
             },
             async {
                 also.await;
@@ -279,6 +281,25 @@ mod tests {
             },
         ));
         (client, peer.join().unwrap())
+    }
+
+    #[test]
+    fn custom_factory_cannot_expand_the_callers_offer() {
+        let policy = TlsPolicy::custom(|name, offer| {
+            assert_eq!(offer, &[straumr_tls::ALPN_HTTP_11]);
+            Config::builder()
+                .os_rng()
+                .server_name(name)
+                .alpn(vec![b"h2".to_vec()])
+                .dangerously_accept_invalid_certificates()
+                .build()
+                .map_err(unusable)
+        });
+        let (client, server) = connect(&policy, &[straumr_tls::ALPN_HTTP_11], async {});
+        server.unwrap();
+        let error = client.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "unexpected ALPN");
     }
 
     #[test]
@@ -295,7 +316,7 @@ mod tests {
                     .build()
                     .map_err(unusable)
             });
-            let (client, server) = connect(&policy, async move {
+            let (client, server) = connect(&policy, &[], async move {
                 // Only runs while the handshake is waiting.
                 while let Ok(reply) = questions.recv().await {
                     reply.send(()).unwrap();
@@ -349,7 +370,7 @@ mod tests {
     #[test]
     fn system_trust_refuses_a_stranger() {
         let trust = straumr_tls::SystemTrust::new().unwrap();
-        let (client, _) = connect(&TlsPolicy::with_system_trust(trust), async {});
+        let (client, _) = connect(&TlsPolicy::with_system_trust(trust), &[], async {});
         let e = client.unwrap_err();
         let e = e.get_ref().unwrap().downcast_ref::<Error>().unwrap();
         assert_eq!(e.certificate_rejection(), Some(AlertDescription::UnknownCa));

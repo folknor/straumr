@@ -14,8 +14,8 @@ mod common;
 
 use common::{Ev, Opts, drive_server_opts, split};
 use straumr_http_core::{
-    BodyFraming, BodyPlan, ClientConn, ClientEvent, HttpError, Limits, Request, Response,
-    ServerConn, ServerEvent,
+    BodyFraming, BodyPlan, ClientConn, ClientEvent, Limits, PeerError, Request, Response,
+    ServerConn, ServerEvent, UsageError,
 };
 
 const REPORT: Opts = Opts {
@@ -164,7 +164,7 @@ fn test_server_trailers_over_count_budget_are_too_many_headers() {
     assert!(whole_and_bytewise(&ok, limits, REPORT).contains(&Ev::End));
     let over = chunked_request(b"A: 1\r\nB: 2\r\nC: 3\r\n");
     let events = whole_and_bytewise(&over, limits, REPORT);
-    assert_eq!(events.last(), Some(&Ev::Err(HttpError::TooManyHeaders)));
+    assert_eq!(events.last(), Some(&Ev::Err(PeerError::TooManyHeaders)));
     // The header count is unaffected by the trailer budget.
     let many_headers =
         b"POST / HTTP/1.1\r\nHost: a\r\nA: 1\r\nB: 2\r\nC: 3\r\nContent-Length: 0\r\n\r\n";
@@ -181,7 +181,7 @@ fn test_server_trailers_over_byte_budget_are_headers_too_large() {
     assert!(whole_and_bytewise(&at, limits, REPORT).contains(&Ev::End));
     let over = chunked_request(b"X: vvvvv\r\n");
     let events = whole_and_bytewise(&over, limits, REPORT);
-    assert_eq!(events.last(), Some(&Ev::Err(HttpError::HeadersTooLarge)));
+    assert_eq!(events.last(), Some(&Ev::Err(PeerError::HeadersTooLarge)));
 }
 
 /// E-46 for trailers: one trailer line over `max_field_line` is refused.
@@ -195,17 +195,17 @@ fn test_server_trailers_long_field_line_is_field_line_too_long() {
     assert!(whole_and_bytewise(&at, limits, REPORT).contains(&Ev::End));
     let over = chunked_request(b"X: 0123456789abcdefghijklmnopqr\r\n");
     let events = whole_and_bytewise(&over, limits, REPORT);
-    assert_eq!(events.last(), Some(&Ev::Err(HttpError::FieldLineTooLong)));
+    assert_eq!(events.last(), Some(&Ev::Err(PeerError::FieldLineTooLong)));
 }
 
 /// E-111: trailer lines follow the header rules.
 #[test]
 fn test_server_trailers_bad_lines_are_refused_like_headers() {
     for (trailer, err) in [
-        (&b" folded\r\n"[..], HttpError::ObsFold),
-        (b"X : 1\r\n", HttpError::WhitespaceBeforeColon),
-        (b"X: a\x00b\r\n", HttpError::InvalidHeaderValue),
-        (b"no-colon\r\n", HttpError::InvalidHeaderName),
+        (&b" folded\r\n"[..], PeerError::ObsFold),
+        (b"X : 1\r\n", PeerError::WhitespaceBeforeColon),
+        (b"X: a\x00b\r\n", PeerError::InvalidHeaderValue),
+        (b"no-colon\r\n", PeerError::InvalidHeaderName),
     ] {
         let events = whole_and_bytewise(&chunked_request(trailer), Limits::new(), REPORT);
         assert_eq!(events.last(), Some(&Ev::Err(err)), "{trailer:?}");
@@ -305,7 +305,7 @@ fn test_server_trailers_forbidden_fields_are_refused_and_write_nothing() {
             let before = out.len();
             assert_eq!(
                 conn.end_body_with_trailers(token, &[("x-ok", b"1"), (&spelled, b"v")], &mut out),
-                Err(HttpError::TrailerNotAllowed),
+                Err(UsageError::TrailerNotAllowed),
                 "{spelled}"
             );
             assert_eq!(out.len(), before, "{spelled}: bytes written on refusal");
@@ -329,7 +329,7 @@ fn test_client_trailers_forbidden_fields_are_refused() {
         let before = out.len();
         assert_eq!(
             conn.end_body_with_trailers(token, &[(name, b"v")], &mut out),
-            Err(HttpError::TrailerNotAllowed),
+            Err(UsageError::TrailerNotAllowed),
             "{name}"
         );
         assert_eq!(out.len(), before);
@@ -340,10 +340,10 @@ fn test_client_trailers_forbidden_fields_are_refused() {
 #[test]
 fn test_server_trailers_invalid_fields_are_refused() {
     for (name, value, err) in [
-        ("bad name", &b"v"[..], HttpError::InvalidHeaderName),
-        ("x", b"a\r\nInjected: 1", HttpError::BareCr),
-        ("x", b" padded", HttpError::InvalidHeaderValue),
-        ("x", b"nul\x00", HttpError::InvalidHeaderValue),
+        ("bad name", &b"v"[..], UsageError::InvalidHeaderName),
+        ("x", b"a\r\nInjected: 1", UsageError::BareCr),
+        ("x", b" padded", UsageError::InvalidHeaderValue),
+        ("x", b"nul\x00", UsageError::InvalidHeaderValue),
     ] {
         let (mut conn, mut out) = streaming_server(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
         let BodyPlan::Stream(token) = conn
@@ -375,7 +375,7 @@ fn test_trailers_on_content_length_body_are_refused() {
     let before = out.clone();
     assert_eq!(
         conn.end_body_with_trailers(token, &[("x", b"1")], &mut out),
-        Err(HttpError::TrailerNotAllowed)
+        Err(UsageError::TrailerNotAllowed)
     );
     assert_eq!(conn.requests_served(), 0);
     assert_eq!(out, before);
@@ -394,7 +394,7 @@ fn test_trailers_on_content_length_body_are_refused() {
     client.send_body(token, b"z", &mut out).unwrap();
     assert_eq!(
         client.end_body_with_trailers(token, &[("x", b"1")], &mut out),
-        Err(HttpError::TrailerNotAllowed)
+        Err(UsageError::TrailerNotAllowed)
     );
     client.end_body(token, &mut out).unwrap();
 }
@@ -415,7 +415,7 @@ fn test_server_trailers_dropped_for_http10_but_validated() {
     conn.send_body(token, b"data", &mut out).unwrap();
     assert_eq!(
         conn.end_body_with_trailers(token, &[("set-cookie", b"a=1")], &mut out),
-        Err(HttpError::TrailerNotAllowed)
+        Err(UsageError::TrailerNotAllowed)
     );
     conn.end_body_with_trailers(token, &[("x-sum", b"9")], &mut out)
         .unwrap();
@@ -451,11 +451,11 @@ fn test_server_head_streamed_answer_is_complete_at_head() {
         let head_len = out.len();
         assert!(matches!(
             conn.send_body(token, b"data", &mut out),
-            Err(HttpError::InvalidState(_))
+            Err(UsageError::InvalidState(_))
         ));
         assert!(matches!(
             conn.end_body_with_trailers(token, &[("x-sum", b"9")], &mut out),
-            Err(HttpError::InvalidState(_))
+            Err(UsageError::InvalidState(_))
         ));
         assert_eq!(out.len(), head_len);
     }
@@ -515,7 +515,7 @@ fn test_transfer_encoding_quoted_parameter_still_refused() {
     let input = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked;x=\"a,b\"\r\n\r\n";
     assert_eq!(
         common::server_error(input),
-        Some(HttpError::InvalidTransferEncoding)
+        Some(PeerError::InvalidTransferEncoding)
     );
     let input = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip;q=\"1,chunked\"\r\n\r\n";
     assert!(common::server_error(input).is_some());

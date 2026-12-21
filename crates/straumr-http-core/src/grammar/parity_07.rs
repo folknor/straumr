@@ -5,7 +5,7 @@ use super::*;
 
 /// The http-net 0.7 grammar, copied verbatim as the reference.
 mod old {
-    use crate::error::HttpError;
+    use crate::error::PeerError;
 
     pub(super) const TCHAR: u8 = 1;
     pub(super) const FIELD: u8 = 2;
@@ -124,7 +124,7 @@ mod old {
         s
     }
 
-    pub(super) fn check_field_value(value: &[u8]) -> Result<(), HttpError> {
+    pub(super) fn check_field_value(value: &[u8]) -> Result<(), PeerError> {
         let (chunks, rest) = value.as_chunks::<8>();
         for chunk in chunks {
             let w = u64::from_le_bytes(*chunk);
@@ -141,13 +141,13 @@ mod old {
         check_field_bytes(rest)
     }
 
-    pub(super) fn check_field_bytes(bytes: &[u8]) -> Result<(), HttpError> {
+    pub(super) fn check_field_bytes(bytes: &[u8]) -> Result<(), PeerError> {
         for &b in bytes {
             if !has(b, FIELD) {
                 return Err(if b == b'\r' {
-                    HttpError::BareCr
+                    PeerError::BareCr
                 } else {
-                    HttpError::InvalidHeaderValue
+                    PeerError::InvalidHeaderValue
                 });
             }
         }

@@ -9,7 +9,7 @@
 use std::time::Instant;
 
 use straumr_fuzz_engine::Target;
-use straumr_http::h2::{
+use straumr_http_core::h2::{
     conn::{self, ClientConn, Event, RequestParts, Scheme, ServerConn},
     hpack::{Decoder, HeaderList},
 };
@@ -199,7 +199,7 @@ fn h2_client(data: &[u8]) {
 }
 
 fn h2_server(data: &[u8]) {
-    let mut wire = straumr_http::h2::frame::PREFACE.to_vec();
+    let mut wire = straumr_http_core::h2::frame::PREFACE.to_vec();
     wire.extend_from_slice(data);
     let mut s = ServerConn::new(conn::Config::new().connect_protocol(true));
     let mut rest = &wire[..];

@@ -42,7 +42,8 @@ extern crate alloc;
 pub use clock::Clocks;
 use std::time::Duration;
 pub use straumr_http_core::{
-    BodyFraming, HttpError, Limits, Method, OwnedRequestHead, RequestHead, Response, Version,
+    BodyFraming, BodyLimit, Limits, Method, OwnedRequestHead, PeerError, RequestHead, Response,
+    UsageError, Version,
 };
 use straumr_http_core::{BodyPlan, HttpDate, MethodSet, Progress, ServerConn, ServerEvent};
 #[cfg(feature = "web")]
@@ -51,7 +52,7 @@ pub use time::NonZeroDuration;
 
 pub mod blocking;
 mod exchange;
-pub use exchange::{BodyLimit, HeadErrors};
+pub use exchange::HeadErrors;
 pub mod router;
 
 /// Compiles the examples of the README.
@@ -135,7 +136,7 @@ impl ExchangeConfig {
     /// Persistent connections with route-specific upload limits.
     pub fn streaming() -> Self {
         Self {
-            limits: Limits::new().with_max_body(u64::MAX),
+            limits: Limits::new().with_max_body(BodyLimit(u64::MAX)),
             head_timeouts: HeadTimeouts {
                 head: Duration::from_secs(30),
                 idle: Some(Duration::from_secs(60)),
@@ -208,6 +209,14 @@ pub struct TcpOptions {
     pub user_timeout_floor: Option<Duration>,
 }
 impl TcpOptions {
+    /// TCP defaults for the Tokio listener. The blocking transport keeps
+    /// the system defaults unless configured by the caller.
+    #[cfg(all(feature = "tokio", feature = "web"))]
+    pub(crate) const RUNTIME: Self = Self {
+        keepalive: Some(Duration::from_secs(60)),
+        user_timeout_floor: Some(Duration::from_secs(90)),
+    };
+
     fn apply(self, socket: &socket2::SockRef<'_>, write_timeout: Duration) -> std::io::Result<()> {
         socket.set_tcp_nodelay(true)?;
         if let Some(idle) = self.keepalive {

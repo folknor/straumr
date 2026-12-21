@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::{
-    FieldSpan, HttpError, Limits, Method, RequestHead, Span,
+    FieldSpan, Limits, Method, PeerError, RequestHead, Span, UsageError,
     grammar::{check_field_value, is_ows, is_token},
     memchr::find_byte,
     parse::{
@@ -167,7 +167,7 @@ impl fmt::Debug for RawHead<'_> {
 /// let facts = req.copy_into(&mut bytes, &mut fields);
 /// let owned = OwnedRequestHead::from_parts(bytes, fields, facts)?;
 /// assert_eq!(owned.view().path(), "/x");
-/// # Ok::<(), straumr_http_core::HttpError>(())
+/// # Ok::<(), std::io::Error>(())
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeadFacts {
@@ -231,7 +231,7 @@ impl<'a> RequestHead<'a> {
     /// assert_eq!(bytes, b"POST /api HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\n");
     /// let owned = OwnedRequestHead::from_parts(bytes, fields, facts)?;
     /// assert_eq!(owned.view().content_length(), Some(2));
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     #[must_use = "the facts are needed to rebuild a view from the copied bytes"]
     pub fn copy_into(&self, bytes: &mut Vec<u8>, fields: &mut Vec<FieldSpan>) -> HeadFacts {
@@ -320,12 +320,12 @@ impl OwnedRequestHead {
     ///
     /// # Errors
     ///
-    /// [`HttpError::InvalidState`], naming the first rule that failed.
+    /// [`UsageError::InvalidState`], naming the first rule that failed.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{HttpError, OwnedRequestHead, ServerConn, ServerEvent};
+    /// use straumr_http_core::{UsageError, OwnedRequestHead, ServerConn, ServerEvent};
     ///
     /// let mut conn = ServerConn::new();
     /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
@@ -335,16 +335,16 @@ impl OwnedRequestHead {
     /// bytes[16] = b' '; // the first field name now starts with a space
     /// assert!(matches!(
     ///     OwnedRequestHead::from_parts(bytes, fields, facts),
-    ///     Err(HttpError::InvalidState(_))
+    ///     Err(UsageError::InvalidState(_))
     /// ));
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn from_parts(
         bytes: Vec<u8>,
         fields: Vec<FieldSpan>,
         facts: HeadFacts,
-    ) -> Result<Self, HttpError> {
-        validate(&bytes, &fields, &facts.info).map_err(HttpError::InvalidState)?;
+    ) -> Result<Self, UsageError> {
+        validate(&bytes, &fields, &facts.info).map_err(UsageError::InvalidState)?;
         Ok(Self {
             block: crate::headers::FieldBlock { bytes, fields },
             facts,
@@ -399,6 +399,8 @@ impl OwnedRequestHead {
         let capacity = bytes.capacity();
         bytes.resize(capacity, 0);
         crate::buffer::zero(&mut bytes);
+        #[cfg(all(test, feature = "client"))]
+        crate::wipe_growth::inspect(&bytes);
     }
 }
 
@@ -409,11 +411,11 @@ impl fmt::Debug for OwnedRequestHead {
 }
 
 /// The checks behind [`OwnedRequestHead::from_parts`].
-fn validate(bytes: &[u8], fields: &[Field], info: &RequestInfo) -> Result<(), &'static str> {
+fn validate(bytes: &[u8], fields: &[Field], info: &RequestInfo) -> Result<(), crate::InvalidState> {
     let len = bytes.len();
     let sl = info.start_line;
     if !sl.fits(len) || sl.is_empty() {
-        return Err("the start line span is outside the head");
+        return Err(crate::InvalidState::StartLineSpan);
     }
     // Only empty lines (RFC 9112 section 2.2) may come before the start line.
     let before = Span {
@@ -422,92 +424,92 @@ fn validate(bytes: &[u8], fields: &[Field], info: &RequestInfo) -> Result<(), &'
     }
     .get(bytes);
     if before.len() % 2 != 0 || !before.chunks(2).all(|c| c == b"\r\n") {
-        return Err("bytes before the start line are not empty lines");
+        return Err(crate::InvalidState::LeadingBytes);
     }
     if bytes.get(sl.end as usize..sl.end as usize + 2) != Some(b"\r\n") {
-        return Err("the start line does not end in CRLF");
+        return Err(crate::InvalidState::StartLineEnd);
     }
     // method SP target SP version
     let m = info.method_span;
     let t = info.target;
     if m.start != sl.start || m.is_empty() || !m.fits(len) {
-        return Err("the method span does not start the start line");
+        return Err(crate::InvalidState::MethodSpan);
     }
     if !is_token(m.get(bytes)) || Method::from_bytes(m.get(bytes)) != info.method {
-        return Err("the method bytes do not match the facts");
+        return Err(crate::InvalidState::MethodMismatch);
     }
     if t.start != m.end + 1
         || t.is_empty()
         || t.end >= sl.end
         || bytes.get(m.end as usize) != Some(&b' ')
     {
-        return Err("the target span is not after the method");
+        return Err(crate::InvalidState::TargetSpan);
     }
     if bytes.get(t.end as usize) != Some(&b' ') {
-        return Err("the target is not followed by a space");
+        return Err(crate::InvalidState::TargetEnd);
     }
     if check_target(info.method, t.get(bytes)).is_err() {
-        return Err("the target bytes are not a valid target for the method");
+        return Err(crate::InvalidState::InvalidTarget);
     }
     let version = Span {
         start: t.end + 1,
         end: sl.end,
     };
     if parse_version(version.get(bytes)) != Ok(info.version) {
-        return Err("the version bytes do not match the facts");
+        return Err(crate::InvalidState::VersionMismatch);
     }
     let inside_target = |s: Span| s.start >= t.start && s.end <= t.end && s.start <= s.end;
     if !inside_target(info.origin) {
-        return Err("the origin span is outside the target");
+        return Err(crate::InvalidState::OriginSpan);
     }
     if info.authority.is_some_and(|a| !inside_target(a)) {
-        return Err("the authority span is outside the target");
+        return Err(crate::InvalidState::AuthoritySpan);
     }
     // Field lines, back to back after the start line.
     let mut pos = sl.end as usize + 2;
     for field in fields {
         let (name, value) = (field.name, field.value);
         if name.start as usize != pos || name.is_empty() || !name.fits(len) {
-            return Err("a field line does not start where the previous line ended");
+            return Err(crate::InvalidState::FieldStart);
         }
         if !is_token(name.get(bytes)) || bytes.get(name.end as usize) != Some(&b':') {
-            return Err("a field name is not a token followed by a colon");
+            return Err(crate::InvalidState::FieldName);
         }
         if !value.fits(len) || value.start < name.end + 1 {
-            return Err("a field value span is outside its line");
+            return Err(crate::InvalidState::ValueSpan);
         }
         let lead = Span {
             start: name.end + 1,
             end: value.start,
         };
         if !lead.get(bytes).iter().all(|&b| is_ows(b)) {
-            return Err("bytes between a colon and its value are not whitespace");
+            return Err(crate::InvalidState::BeforeValue);
         }
         let v = value.get(bytes);
         if v.first().is_some_and(|&b| is_ows(b)) || v.last().is_some_and(|&b| is_ows(b)) {
-            return Err("a field value has surrounding whitespace");
+            return Err(crate::InvalidState::ValueWhitespace);
         }
         if check_field_value(v).is_err() {
-            return Err("a field value holds a byte a field may not");
+            return Err(crate::InvalidState::FieldValue);
         }
         let mut end = value.end as usize;
         while bytes.get(end).is_some_and(|&b| is_ows(b)) {
             end += 1;
         }
         if bytes.get(end..end + 2) != Some(b"\r\n") {
-            return Err("a field line does not end in CRLF after its value");
+            return Err(crate::InvalidState::FieldEnd);
         }
         pos = end + 2;
     }
     if pos + 2 != len || bytes.get(pos..) != Some(b"\r\n") {
-        return Err("the head does not end with the blank line");
+        return Err(crate::InvalidState::HeadEnd);
     }
     if let Some(host) = info.host {
         let is_host_value = fields
             .iter()
             .any(|f| f.value == host && f.name.get(bytes).eq_ignore_ascii_case(b"host"));
         if !is_host_value {
-            return Err("the host span is not the value of a Host field");
+            return Err(crate::InvalidState::HostSpan);
         }
     }
     Ok(())
@@ -524,7 +526,7 @@ fn validate(bytes: &[u8], fields: &[Field], info: &RequestInfo) -> Result<(), &'
 /// let mut fields = [FieldSpan::default(); 16];
 /// let parsed = parse_request_head(b"GET / HTTP/1.1\r\nHo", &Limits::new(), &mut fields)?;
 /// assert!(matches!(parsed, Parsed::Partial));
-/// # Ok::<(), straumr_http_core::HttpError>(())
+/// # Ok::<(), std::io::Error>(())
 /// ```
 #[non_exhaustive]
 #[derive(Debug)]
@@ -575,7 +577,7 @@ impl ParsedRequest<'_> {
     /// let mut fields = [FieldSpan::default(); 4];
     /// let Parsed::Complete { head, .. } = parse_request_head(b"GET / HTTP/1.0\r\n\r\n", &Limits::new(), &mut fields)? else { panic!() };
     /// let _facts = head.facts();
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     #[must_use]
     pub fn facts(&self) -> HeadFacts {
@@ -600,7 +602,7 @@ impl fmt::Debug for ParsedRequest<'_> {
 /// the start. A caller that receives a head in many small pieces and needs
 /// linear total work should use `ServerConn`, which resumes where it
 /// stopped. A head with more fields than `fields` holds is
-/// [`HttpError::TooManyHeaders`] (as is one over
+/// [`PeerError::TooManyHeaders`] (as is one over
 /// [`Limits::max_headers`]).
 ///
 /// # Errors
@@ -608,7 +610,7 @@ impl fmt::Debug for ParsedRequest<'_> {
 /// Every request parse error `ServerConn::poll` can return for a head,
 /// except `UnexpectedEof` (running out of input is `Partial` here) and
 /// `Http2Preface` (the preface is reported as
-/// [`HttpError::UnsupportedVersion`]; call
+/// [`PeerError::UnsupportedVersion`]; call
 /// [`is_h2_preface`](crate::is_h2_preface) first to tell them apart).
 ///
 /// # Examples
@@ -625,13 +627,13 @@ impl fmt::Debug for ParsedRequest<'_> {
 /// assert_eq!(req.path(), "/notes");
 /// assert_eq!(req.content_length(), Some(5));
 /// assert_eq!(&input[len..], b"hello");
-/// # Ok::<(), straumr_http_core::HttpError>(())
+/// # Ok::<(), std::io::Error>(())
 /// ```
 pub fn parse_request_head<'a>(
     input: &'a [u8],
     limits: &Limits,
     fields: &'a mut [FieldSpan],
-) -> Result<Parsed<ParsedRequest<'a>>, HttpError> {
+) -> Result<Parsed<ParsedRequest<'a>>, PeerError> {
     let mut lines = LineScan::new();
     let mut sink = SliceSink::new(fields);
     let len = match lines.advance(input, limits, HeadKind::Request, &mut sink)? {
@@ -652,7 +654,7 @@ impl<'a> ParsedRequest<'a> {
         start: Span,
         fields: &'a [FieldSpan],
         limits: &Limits,
-    ) -> Result<Self, HttpError> {
+    ) -> Result<Self, PeerError> {
         let info = interpret_request(bytes, start, fields, limits)?;
         Ok(Self {
             bytes,
@@ -768,7 +770,7 @@ mod tests {
         let refused = |b: Vec<u8>, f: Vec<FieldSpan>, facts: HeadFacts| {
             matches!(
                 OwnedRequestHead::from_parts(b, f, facts),
-                Err(HttpError::InvalidState(_))
+                Err(UsageError::InvalidState(_))
             )
         };
         // Bytes changed under the spans.
@@ -901,7 +903,7 @@ mod tests {
         let mut fields = [FieldSpan::default(); 4];
         assert_eq!(
             parse_request_head(b"GET / HTTP/1.1\r\n\r\n", &Limits::new(), &mut fields).err(),
-            Some(HttpError::MissingHost)
+            Some(PeerError::MissingHost)
         );
         assert_eq!(
             parse_request_head(
@@ -910,7 +912,7 @@ mod tests {
                 &mut fields
             )
             .err(),
-            Some(HttpError::BareLf)
+            Some(PeerError::BareLf)
         );
         // More fields than the caller's array holds.
         let mut one = [FieldSpan::default(); 1];
@@ -921,7 +923,7 @@ mod tests {
                 &mut one
             )
             .err(),
-            Some(HttpError::TooManyHeaders)
+            Some(PeerError::TooManyHeaders)
         );
         let mut none: [FieldSpan; 0] = [];
         assert!(matches!(

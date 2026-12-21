@@ -6,7 +6,7 @@ use crate::{
     handshake::{HANDSHAKE_READ_SIZE, Phase},
 };
 use std::sync::Arc;
-use straumr_http::h1::{ClientConn, ClientEvent, HttpError, Request};
+use straumr_http_core::{ClientConn, ClientEvent, PeerError, Request};
 use straumr_tls::tls::EntropySource;
 
 pub(super) struct Connect {
@@ -27,17 +27,8 @@ struct Retry {
     remaining: Option<u64>,
 }
 
-fn response_error(error: HttpError) -> Error {
-    Error::Protocol(match error {
-        HttpError::UnexpectedUpgrade => ProxyViolation::Http(HttpViolation::UnaskedUpgrade),
-        HttpError::StartLineTooLong
-        | HttpError::HeadersTooLarge
-        | HttpError::FieldLineTooLong
-        | HttpError::TooManyHeaders
-        | HttpError::TooManyInterim
-        | HttpError::BodyTooLarge => ProxyViolation::HttpResponse(error),
-        _ => ProxyViolation::Http(HttpViolation::MalformedResponse),
-    })
+fn response_error(error: PeerError) -> Error {
+    Error::Protocol(ProxyViolation::HttpResponse(error))
 }
 
 impl Connect {
@@ -104,13 +95,7 @@ impl Connect {
             return Err(Error::Internal(Invariant::HttpInput));
         }
         loop {
-            let event = self.conn.poll().map_err(|error| {
-                if self.retry.is_some() {
-                    Error::Protocol(ProxyViolation::HttpResponse(error))
-                } else {
-                    response_error(error)
-                }
-            })?;
+            let event = self.conn.poll().map_err(response_error)?;
             match event {
                 ClientEvent::NeedInput => {
                     // The core's combined head limit applies only to requests.
@@ -118,7 +103,7 @@ impl Connect {
                     if self.retry.is_none()
                         && self.conn.remaining_input().len() >= self.conn.limits().max_start_line()
                     {
-                        return Err(response_error(HttpError::HeadersTooLarge));
+                        return Err(response_error(PeerError::HeadersTooLarge));
                     }
                     return Ok(Phase::Read);
                 }

@@ -80,7 +80,7 @@ async fn portal_over_unix() {
             "text/html",
             &[files::Asset {
                 data: b"<p>hello</p>",
-                encoding: coding::ContentCoding::Identity,
+                encoding: straumr_http_core::ContentCoding::Identity,
                 etag: "\"page\"",
             }],
         )

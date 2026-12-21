@@ -7,7 +7,7 @@
 pub mod reference;
 
 use straumr_http_core::{
-    BodyFraming, ClientConn, ClientEvent, HttpError, Limits, Request, Response, ServerConn,
+    BodyFraming, ClientConn, ClientEvent, Limits, PeerError, Request, Response, ServerConn,
     ServerEvent, Version,
 };
 
@@ -40,7 +40,7 @@ pub enum Ev {
     End,
     Upgraded(Vec<u8>),
     Closed,
-    Err(HttpError),
+    Err(PeerError),
 }
 
 /// What the drivers ask the connection to report beyond the default events.
@@ -270,7 +270,7 @@ pub fn drive_client_opts(
 }
 
 /// The first error a server reports for `input` fed whole, if any.
-pub fn server_error(input: &[u8]) -> Option<HttpError> {
+pub fn server_error(input: &[u8]) -> Option<PeerError> {
     drive_server(&[input], Limits::new())
         .into_iter()
         .find_map(|e| match e {

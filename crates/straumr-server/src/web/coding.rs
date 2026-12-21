@@ -13,55 +13,18 @@ fn quality(s: &str) -> Option<u16> {
         _ => None,
     }
 }
-/// Supported representations. Equal weights favor zstd, br, gzip, then identity.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ContentCoding {
-    Zstd,
-    Br,
-    Gzip,
-    Identity,
-}
+use straumr_http_core::ContentCoding;
 
-impl ContentCoding {
-    pub const ALL: [Self; 4] = [Self::Zstd, Self::Br, Self::Gzip, Self::Identity];
-
-    pub fn parse(token: &str) -> Option<Self> {
-        if token.eq_ignore_ascii_case("x-gzip") {
-            return Some(Self::Gzip);
-        }
-        Self::ALL
-            .into_iter()
-            .find(|coding| token.eq_ignore_ascii_case(coding.token()))
-    }
-
-    pub fn token(self) -> &'static str {
-        match self {
-            Self::Zstd => "zstd",
-            Self::Br => "br",
-            Self::Gzip => "gzip",
-            Self::Identity => "identity",
-        }
-    }
-
-    pub fn suffix(self) -> &'static str {
-        match self {
-            Self::Zstd => ".zst",
-            Self::Br => ".br",
-            Self::Gzip => ".gz",
-            Self::Identity => "",
-        }
-    }
-
-    /// Walk acceptable choices in preference order so disk variants can
-    /// be checked lazily, including their freshness.
-    pub fn ranked(h: &RequestHead<'_>) -> impl Iterator<Item = Self> + use<> {
-        let weights = weights(h);
-        let mut choices = Self::ALL.map(|c| (weights[c as usize], c));
-        choices.sort_by_key(|(q, _)| std::cmp::Reverse(*q));
-        choices
-            .into_iter()
-            .filter_map(|(q, c)| (q != 0).then_some(c))
-    }
+/// Equal weights favor zstd, br, gzip, then identity.
+/// Walk acceptable choices in preference order so disk variants can
+/// be checked lazily, including their freshness.
+pub fn ranked(h: &RequestHead<'_>) -> impl Iterator<Item = ContentCoding> + use<> {
+    let weights = weights(h);
+    let mut choices = ContentCoding::ALL.map(|c| (weights[c as usize], c));
+    choices.sort_by_key(|(q, _)| std::cmp::Reverse(*q));
+    choices
+        .into_iter()
+        .filter_map(|(q, c)| (q != 0).then_some(c))
 }
 
 pub(super) fn unavailable() -> super::Reply {

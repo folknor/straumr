@@ -11,7 +11,7 @@ use crate::h2::frame::{FrameType, StreamId};
 /// # Examples
 ///
 /// ```
-/// use straumr_http::h2::ErrorCode;
+/// use straumr_http_core::h2::ErrorCode;
 ///
 /// assert_eq!(ErrorCode::PROTOCOL_ERROR.value(), 0x1);
 /// assert_eq!(ErrorCode::new(0xb), ErrorCode::ENHANCE_YOUR_CALM);
@@ -107,7 +107,7 @@ impl fmt::Display for ErrorCode {
 /// # Examples
 ///
 /// ```
-/// use straumr_http::h2::{ErrorCode, frame};
+/// use straumr_http_core::h2::{ErrorCode, frame};
 ///
 /// // A PING frame on stream 1: PING belongs to the connection.
 /// let mut wire = vec![0, 0, 8, 0x6, 0, 0, 0, 0, 1];
@@ -188,7 +188,7 @@ impl FrameError {
     /// # Examples
     ///
     /// ```
-    /// use straumr_http::h2::{ErrorCode, FrameError};
+    /// use straumr_http_core::h2::{ErrorCode, FrameError};
     ///
     /// assert_eq!(FrameError::ZeroIncrement.code(), ErrorCode::PROTOCOL_ERROR);
     /// assert_eq!(

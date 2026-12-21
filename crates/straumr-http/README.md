@@ -157,6 +157,11 @@ proxy login during CONNECT and credential preparation before the first
 forwarded byte. A forward proxy's 407 follows dispatch and reports the
 authentication error directly. Treat ambiguous failures as potentially processed.
 
+Automatic decoding applies to complete responses with a single supported
+coding. HEAD, partial responses, range requests and unknown or stacked
+codings keep their original headers and bytes. Range requests default to
+identity encoding. Each redirect recalculates the policy for its next hop.
+
 `resume::download` sends an identity range with a strong validator and
 requires a matching 206, ETag, Content-Range and byte count.
 Setting `If-Range` manually leaves response handling to you, including
@@ -172,7 +177,7 @@ for Graph. Never advance on the basis of local read progress.
 
 ## Integration
 
-`h1::ClientConn` and `h2::conn::ClientConn` are the sans-IO protocol engines.
+`straumr_http_core::ClientConn` and `straumr_http_core::h2::conn::ClientConn` are the sans-IO protocol engines.
 A custom `Connector` establishes the route and returns a `Transport` with an
 origin stream implementing futures-io and the negotiated protocol.
 HTTP and WebSocket drivers call `Connector::connect_until` with an absolute

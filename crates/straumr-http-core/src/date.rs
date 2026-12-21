@@ -10,6 +10,24 @@
 
 use core::fmt;
 
+/// A Retry-After value before conversion against the driver's clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetryAfter {
+    DelaySeconds(u64),
+    UnixSeconds(u64),
+}
+impl RetryAfter {
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        let s = value.trim();
+        if let Some(delay) = crate::grammar::parse_decimal(s.as_bytes()) {
+            Some(Self::DelaySeconds(delay))
+        } else {
+            HttpDate::parse_unix_seconds(s).map(Self::UnixSeconds)
+        }
+    }
+}
+
 /// A formatted `Date` value: an IMF-fixdate such as
 /// `Sun, 06 Nov 1994 08:49:37 GMT` (always 29 bytes).
 ///
@@ -393,6 +411,20 @@ mod tests {
     use super::*;
     const MAX_SECONDS: u64 = HttpDate::MAX_SECONDS;
 
+    #[test]
+    fn retry_after_distinguishes_relative_and_absolute_time() {
+        assert_eq!(
+            RetryAfter::parse(" \t00123 "),
+            Some(RetryAfter::DelaySeconds(123))
+        );
+        assert_eq!(
+            RetryAfter::parse("Thu, 01 Jan 1970 00:02:03 GMT"),
+            Some(RetryAfter::UnixSeconds(123))
+        );
+        for value in ["", "+1", "-1", "1,2", "18446744073709551616"] {
+            assert_eq!(RetryAfter::parse(value), None);
+        }
+    }
     #[test]
     fn test_shared_http_date_input_formats() {
         for date in [

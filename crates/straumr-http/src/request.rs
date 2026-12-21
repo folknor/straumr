@@ -133,23 +133,22 @@ impl Request {
                 "bytes={start}-{}",
                 end.map(|v| v.to_string()).unwrap_or_default()
             ),
-        )?
-        .header("accept-encoding", "identity")
+        )
     }
 }
 
 pub fn retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
     let mut values = headers.get_all(RETRY_AFTER).iter();
-    let s = values.next()?.to_str().ok()?.trim();
+    let s = values.next()?.to_str().ok()?;
     if values.next().is_some() {
         return None;
     }
-    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
-        return Some(Duration::from_secs(s.parse().ok()?));
-    }
-    Some(
-        (std::time::UNIX_EPOCH + Duration::from_secs(crate::h1::HttpDate::parse_unix_seconds(s)?))
+    use straumr_http_core::RetryAfter;
+    Some(match RetryAfter::parse(s)? {
+        RetryAfter::DelaySeconds(delay) => Duration::from_secs(delay),
+        RetryAfter::UnixSeconds(when) => std::time::UNIX_EPOCH
+            .checked_add(Duration::from_secs(when))?
             .duration_since(now)
             .unwrap_or_default(),
-    )
+    })
 }

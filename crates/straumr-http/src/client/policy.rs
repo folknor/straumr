@@ -52,7 +52,7 @@ pub(super) struct Admitted {
     pub request: Request,
     pub route: Route,
     decoded_limit: DecodedBytes,
-    decode: bool,
+    decode: decode::Plan,
 }
 
 pub(super) struct RequestPolicy;
@@ -97,6 +97,7 @@ impl RequestPolicy {
             return Err(Error::with_source(ErrorKind::Invalid, reason));
         }
         let route = Self::route(&request.url, cfg)?;
+        let decode = decode::Plan::prepare(&mut request, cfg.decode)?;
         let headers = &mut request.headers;
         if let Some(agent) = &cfg.user_agent
             && (!left_origin || can_forward_cross_origin(agent))
@@ -104,15 +105,6 @@ impl RequestPolicy {
         {
             headers
                 .try_insert(USER_AGENT, agent.clone())
-                .map_err(|_| Error::new(ErrorKind::Limit))?;
-        }
-        let decode = cfg.decode && !headers.contains_key(RANGE);
-        if decode && !headers.contains_key(ACCEPT_ENCODING) {
-            headers
-                .try_insert(
-                    ACCEPT_ENCODING,
-                    HeaderValue::from_static(decode::ACCEPTED_CODINGS),
-                )
                 .map_err(|_| Error::new(ErrorKind::Limit))?;
         }
         if headers.len() > cfg.limits.request_fields
@@ -127,9 +119,6 @@ impl RequestPolicy {
                 .is_none()
         {
             return Err(Error::new(ErrorKind::Limit));
-        }
-        if let Some(pin) = &request.resume {
-            pin.validate(&request)?;
         }
         Ok(Admitted {
             decoded_limit: request
@@ -151,8 +140,7 @@ pub(super) struct Sent {
     retry: Option<Body>,
     expect_continue: bool,
     head_timeout: Option<Duration>,
-    resume: Option<resume::Download>,
-    decode: bool,
+    decode: decode::Plan,
 }
 
 impl Admitted {
@@ -165,24 +153,18 @@ impl Admitted {
             retry: req.body.replay(),
             expect_continue: req.expect_continue,
             head_timeout: req.head_timeout,
-            resume: req.resume.clone(),
-            decode: self.decode,
+            decode: self.decode.clone(),
         }
     }
 }
 
 impl Sent {
     pub fn expected(&self, head: &session::Head) -> Result<Option<u64>> {
-        self.resume
-            .as_ref()
-            .map(|pin| pin.expected(head.status.as_u16(), &head.headers))
-            .transpose()
+        self.decode.expected(head.status, &head.headers)
     }
 
     pub fn decode(&self, status: StatusCode) -> bool {
-        self.decode
-            && self.method != Method::HEAD
-            && status::has_complete_representation(status.as_u16())
+        self.decode.automatic(status)
     }
 }
 
@@ -287,6 +269,7 @@ impl RedirectPolicy {
                 headers.remove(name);
             }
         }
+        sent.decode.redirect(&mut headers);
         self.followed += 1;
         self.left_origin |= cross_origin;
         let request = Request {
@@ -507,6 +490,51 @@ mod tests {
 
     fn follow() -> RedirectPolicy {
         RedirectPolicy::new(Redirect::Follow(NonZeroUsize::MIN))
+    }
+
+    #[test]
+    fn range_offer_tracks_the_redirected_request() {
+        for explicit in [false, true] {
+            let mut req = get().header("range", "bytes=5-").unwrap();
+            if explicit {
+                req = req.header("accept-encoding", "br").unwrap();
+            }
+            let admitted = RequestPolicy::admit(req, &Config::default(), false).unwrap();
+            assert_eq!(
+                admitted.request.headers[ACCEPT_ENCODING],
+                if explicit { "br" } else { "identity" }
+            );
+            assert!(!admitted.sent().decode(StatusCode::OK));
+            let req = if explicit {
+                get()
+                    .range(5, None)
+                    .unwrap()
+                    .header("accept-encoding", "br")
+                    .unwrap()
+            } else {
+                get().range(5, None).unwrap()
+            };
+            let mut redirects =
+                RedirectPolicy::new(Redirect::Follow(NonZeroUsize::new(2).unwrap()));
+            let RedirectStep::Follow { request, .. } =
+                step(&mut redirects, req, 302, &["/same-origin"]).unwrap()
+            else {
+                panic!()
+            };
+            assert!(request.headers.contains_key(RANGE));
+            let RedirectStep::Follow { request, .. } =
+                step(&mut redirects, request, 302, &["https://other.test/"]).unwrap()
+            else {
+                panic!()
+            };
+            let next = RequestPolicy::admit(request, &Config::default(), true).unwrap();
+            assert!(!next.request.headers.contains_key(RANGE));
+            assert_eq!(
+                next.request.headers[ACCEPT_ENCODING],
+                if explicit { "br" } else { "gzip, br, zstd" }
+            );
+            assert!(next.sent().decode(StatusCode::OK));
+        }
     }
 
     #[test]

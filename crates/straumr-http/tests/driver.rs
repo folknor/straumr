@@ -10,6 +10,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 use straumr_http::*;
+use straumr_http_core::h2;
 
 const T: Duration = Duration::from_millis(70);
 fn setup() -> Config {

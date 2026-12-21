@@ -2,7 +2,6 @@
 use super::*;
 use crate::{
     body::Reader,
-    h2::frame::StreamId,
     limits::{BODY_BLOCK, PUMP_STEPS_PER_POLL},
 };
 use async_channel::Receiver;
@@ -17,10 +16,9 @@ use std::{
     task::{Context, Poll},
 };
 use straumr_diagnostics::HttpRetirement as Retirement;
+use straumr_http_core::h2::frame::StreamId;
 
-#[path = "h1/engine.rs"]
 mod http1;
-#[path = "h2/engine.rs"]
 mod http2;
 
 use pipe::{Capacity, Job};

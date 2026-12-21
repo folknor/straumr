@@ -1,5 +1,6 @@
 //! Single-exchange HTTP/1 adapter, including forward-proxy head handling.
 use super::*;
+use straumr_http_core as h1;
 
 #[derive(Default)]
 struct Output {
@@ -36,7 +37,7 @@ impl H1Engine {
     pub(super) fn new(cfg: &Config, forward: Option<Box<dyn ForwardProxy>>) -> Result<Self> {
         let mut conn = h1::ClientConn::with_limits(
             h1::Limits::new()
-                .with_max_body(u64::MAX)
+                .with_max_body(straumr_http_core::BodyLimit(u64::MAX))
                 .try_with_max_header_bytes(cfg.limits.h1_response_head_bytes)
                 .map_err(|_| Error::new(ErrorKind::Invalid))?
                 .try_with_max_headers(cfg.limits.h1_response_fields)
@@ -167,8 +168,8 @@ impl Engine for H1Engine {
         }
         let event = match self.conn.poll().map_err(|e| {
             let kind = match e {
-                h1::HttpError::UnexpectedEof => ErrorKind::Truncated,
-                h1::HttpError::TooManyInterim => ErrorKind::Limit,
+                h1::PeerError::UnexpectedEof => ErrorKind::Truncated,
+                h1::PeerError::TooManyInterim => ErrorKind::Limit,
                 _ => ErrorKind::Protocol,
             };
             Error::with_source(kind, e)

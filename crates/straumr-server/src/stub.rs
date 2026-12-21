@@ -27,7 +27,7 @@
 //! [Reply::disconnect] to close the socket before the final response, and add
 //! [Reply::reset] to end the connection with a TCP reset instead of a FIN.
 use crate::{
-    BodyPlan, HttpError, OwnedRequestHead, Response, ServerConn,
+    BodyPlan, OwnedRequestHead, PeerError, Response, ServerConn,
     blocking::{BodyError, Config, Context, Decision, Driver, Final, Server, ShutdownHandle},
 };
 use std::{
@@ -438,7 +438,7 @@ impl<'a> Incomplete<'a> {
             Err(error) => {
                 self.cause = error.io_kind();
                 return Reply::new(match error {
-                    BodyError::TooLarge => Response::from_error(&HttpError::BodyTooLarge),
+                    BodyError::TooLarge => Response::from_error(&PeerError::BodyTooLarge),
                     BodyError::Malformed(error) => Response::from_error(&error),
                     other => Response::new(other.status()),
                 });

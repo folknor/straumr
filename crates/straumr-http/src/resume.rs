@@ -44,6 +44,10 @@ pub fn download(url: &str, offset: u64, etag: &str) -> Result<Request> {
     }
     let mut r = Request::get(url)?
         .range(offset, None)?
+        .header(
+            "accept-encoding",
+            straumr_http_core::ContentCoding::Identity.token(),
+        )?
         .header("if-range", etag)?;
     r.url.set_fragment(None);
     r.resume = Some(Download {
@@ -63,7 +67,8 @@ impl Download {
             || !matches!(req.redirects, Some(Redirect::Manual))
             || single(&req.headers, IF_RANGE)? != self.etag
             || single(&req.headers, RANGE)? != format!("bytes={}-", self.offset)
-            || !single(&req.headers, ACCEPT_ENCODING)?.eq_ignore_ascii_case("identity")
+            || !single(&req.headers, ACCEPT_ENCODING)?
+                .eq_ignore_ascii_case(straumr_http_core::ContentCoding::Identity.token())
         {
             return Err(Error::new(ErrorKind::Resume));
         }
@@ -73,7 +78,8 @@ impl Download {
         if status != 206
             || single(h, ETAG)? != self.etag
             || h.contains_key(CONTENT_ENCODING)
-                && !single(h, CONTENT_ENCODING)?.eq_ignore_ascii_case("identity")
+                && !single(h, CONTENT_ENCODING)?
+                    .eq_ignore_ascii_case(straumr_http_core::ContentCoding::Identity.token())
         {
             return Err(Error::new(ErrorKind::Resume));
         }

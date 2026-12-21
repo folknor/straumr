@@ -1,37 +1,20 @@
-//! The crate-wide error type.
-
+//! HTTP/1 errors, separated by the direction of the operation.
 use core::fmt;
 
-/// Why a message was refused, or why a call was out of order.
-///
-/// Parse errors are final for the connection: HTTP/1.1 framing cannot be
-/// resynchronised after a malformed message without risking request
-/// smuggling, so after any parse error the connection must be closed. A
-/// server should first answer with [`status`](HttpError::status) (for
-/// example through [`ServerConn::respond`](crate::ServerConn::respond),
-/// which still accepts one response after a parse error and marks it
-/// `connection: close`).
-///
-/// Builder errors ([`ReservedHeader`](HttpError::ReservedHeader),
-/// [`InvalidHeaderName`](HttpError::InvalidHeaderName) on an outgoing message,
-/// and so on) and [`InvalidState`](HttpError::InvalidState) are programming
-/// errors on the caller's side and leave the connection usable.
-///
-/// # Examples
+/// A failure parsing peer input. Close the connection after a parse
+/// failure. A server can first send one [`crate::Response::from_error`].
 ///
 /// ```
-/// use straumr_http_core::{HttpError, ServerConn, ServerEvent};
-///
+/// use straumr_http_core::{PeerError, ServerConn};
 /// let mut conn = ServerConn::new();
-/// let n = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n");
-/// assert!(n > 0);
+/// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n");
 /// let err = conn.poll().unwrap_err();
-/// assert_eq!(err, HttpError::ConflictingFraming);
-/// assert_eq!(err.status(), Some(400));
+/// assert_eq!(err, PeerError::ConflictingFraming);
+/// assert_eq!(err.status(), 400);
 /// ```
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum HttpError {
+pub enum PeerError {
     /// The request line or status line does not have the shape
     /// `method SP target SP version` / `version SP code SP reason`.
     InvalidStartLine,
@@ -55,9 +38,7 @@ pub enum HttpError {
     Http2Preface,
     /// A received three-character status code that is not digits or is
     /// outside `100..=599` (a code of another length is
-    /// [`InvalidStartLine`](HttpError::InvalidStartLine)); or a code the call
-    /// cannot send: outside `100..=599`, a 1xx other than 101 as a final
-    /// response, or a non-1xx (or 100 or 101) as an informational response.
+    /// [`InvalidStartLine`](PeerError::InvalidStartLine)).
     InvalidStatus,
     /// The request line (or status line) exceeds
     /// [`Limits::max_start_line`](crate::Limits::max_start_line). Answer 414.
@@ -79,8 +60,7 @@ pub enum HttpError {
     /// [`Limits::max_field_line`](crate::Limits::max_field_line). Answer 431.
     FieldLineTooLong,
     /// A carriage return that is not followed by a line feed in a received
-    /// head or trailer section, or any carriage return in an outgoing field
-    /// value (in a chunk line it is
+    /// head or trailer section (in a chunk line it is
     /// [`InvalidChunkSize`](Self::InvalidChunkSize) or
     /// [`InvalidChunkExtension`](Self::InvalidChunkExtension)). Refused
     /// because recipients disagree on what it means, which is a smuggling
@@ -100,9 +80,7 @@ pub enum HttpError {
     /// requires rejecting it).
     WhitespaceBeforeColon,
     /// A field value contains a control character other than horizontal tab
-    /// (a carriage return is [`BareCr`](HttpError::BareCr)); an outgoing
-    /// value has leading or trailing whitespace; or an upgrade protocol is
-    /// not a token.
+    /// (a carriage return is [`BareCr`](PeerError::BareCr)).
     InvalidHeaderValue,
     /// An HTTP/1.1 request without a `Host` field.
     MissingHost,
@@ -126,7 +104,7 @@ pub enum HttpError {
     InvalidTransferEncoding,
     /// A transfer coding before the final `chunked` (for example
     /// `gzip, chunked`). Answer 501. A `Transfer-Encoding` that does not end
-    /// in `chunked` is [`InvalidTransferEncoding`](HttpError::InvalidTransferEncoding).
+    /// in `chunked` is [`InvalidTransferEncoding`](PeerError::InvalidTransferEncoding).
     UnsupportedTransferEncoding,
     /// `Transfer-Encoding` in an HTTP/1.0 message, whose framing is then
     /// faulty by RFC 9112 section 6.1.
@@ -165,6 +143,94 @@ pub enum HttpError {
     /// than [`Limits::max_interim`](crate::Limits::max_interim): a server
     /// that never sends its final response. Close the connection.
     TooManyInterim,
+}
+
+impl PeerError {
+    /// Status to send for this refusal.
+    #[must_use]
+    pub const fn status(self) -> u16 {
+        match self {
+            Self::StartLineTooLong => 414,
+            Self::HeadersTooLarge | Self::TooManyHeaders | Self::FieldLineTooLong => 431,
+            Self::BodyTooLarge => 413,
+            Self::UnsupportedVersion | Self::Http2Preface => 505,
+            Self::UnsupportedTransferEncoding => 501,
+            _ => 400,
+        }
+    }
+    /// Static text safe for a refusal body.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::InvalidStartLine => "malformed start line: expected three space-separated parts",
+            Self::InvalidMethod => "invalid method: must be a token",
+            Self::InvalidTarget => "invalid request target",
+            Self::InvalidVersion => "invalid HTTP version: expected HTTP/DIGIT.DIGIT",
+            Self::UnsupportedVersion => "unsupported HTTP version: only HTTP/1.0 and HTTP/1.1",
+            Self::Http2Preface => {
+                "HTTP/2 connection preface on an HTTP/1.1 connection: route it to an HTTP/2 \
+                 engine or answer 505"
+            }
+            Self::InvalidStatus => "invalid status code: expected three digits in 100..=599",
+            Self::StartLineTooLong => "start line exceeds the configured limit",
+            Self::HeadersTooLarge => "header section exceeds the configured byte limit",
+            Self::TooManyHeaders => "more header fields than the configured limit",
+            Self::FieldLineTooLong => "a field line exceeds the configured limit",
+            Self::BareCr => "carriage return not followed by line feed",
+            Self::BareLf => "line feed not preceded by carriage return",
+            Self::ObsFold => "field line starts with whitespace (obsolete line folding)",
+            Self::InvalidHeaderName => "invalid field name or missing colon",
+            Self::WhitespaceBeforeColon => "whitespace between field name and colon",
+            Self::InvalidHeaderValue => "control character in field value",
+            Self::MissingHost => "HTTP/1.1 request without a Host field",
+            Self::InvalidHost => "duplicate or malformed Host field",
+            Self::InvalidContentLength => "Content-Length is not a single decimal number",
+            Self::DuplicateContentLength => "Content-Length appears more than once",
+            Self::ConflictingFraming => "both Content-Length and Transfer-Encoding are present",
+            Self::InvalidTransferEncoding => {
+                "Transfer-Encoding is malformed or does not end in a single chunked"
+            }
+            Self::UnsupportedTransferEncoding => "transfer coding other than chunked",
+            Self::TransferEncodingInHttp10 => "Transfer-Encoding in an HTTP/1.0 message",
+            Self::InvalidChunkSize => "invalid chunk size",
+            Self::InvalidChunkExtension => "invalid chunk extension",
+            Self::InvalidChunkTerminator => "chunk data not followed by CRLF",
+            Self::ChunkLineTooLong => "chunk-size line exceeds the configured limit",
+            Self::ChunkExtensionsTooLarge => {
+                "chunk extensions exceed the header byte limit for the message"
+            }
+            Self::BodyTooLarge => "body exceeds the configured limit",
+            Self::UnexpectedEof => "connection closed in the middle of a message",
+            Self::UnexpectedData => "data received when no message was expected",
+            Self::UnexpectedUpgrade => "protocol switch that the request did not ask for",
+            Self::TooManyInterim => "more interim responses than the configured limit",
+        }
+    }
+}
+impl fmt::Display for PeerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+impl core::error::Error for PeerError {}
+
+/// A rejected local operation or invalid outgoing message.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UsageError {
+    /// The supplied method is not a token.
+    InvalidMethod,
+    /// The target is malformed or incompatible with the method.
+    InvalidTarget,
+    /// The status is out of range or invalid for this response operation.
+    InvalidStatus,
+    BareCr,
+    InvalidHeaderName,
+    InvalidHeaderValue,
+    MissingHost,
+    InvalidHost,
+    UnexpectedData,
+    HeadersTooLarge,
     /// An outgoing message tried to set a header the connection owns
     /// (`content-length`, `transfer-encoding`, `connection`, `upgrade`,
     /// `trailer`, `keep-alive`, `proxy-connection`, and `te` on a response);
@@ -192,187 +258,106 @@ pub enum HttpError {
     /// response control, content handling), or trailers on a body that is
     /// not chunked. Send the field in the header section instead.
     TrailerNotAllowed,
-    /// A call made in the wrong state, for example `respond` twice for one
-    /// request. The text names the rule that was broken.
-    InvalidState(&'static str),
+    /// The operation cannot be performed in the current state.
+    InvalidState(InvalidState),
 }
 
-impl HttpError {
-    /// The status code a server should answer with when this error came from
-    /// parsing a request, or `None` for errors that are not about a request
-    /// (response parsing, builder misuse, connection state).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::HttpError;
-    ///
-    /// assert_eq!(HttpError::BodyTooLarge.status(), Some(413));
-    /// assert_eq!(HttpError::TooManyHeaders.status(), Some(431));
-    /// assert_eq!(HttpError::InvalidState("x").status(), None);
-    /// ```
-    #[must_use]
-    pub const fn status(&self) -> Option<u16> {
-        match self {
-            Self::StartLineTooLong => Some(414),
-            Self::HeadersTooLarge | Self::TooManyHeaders | Self::FieldLineTooLong => Some(431),
-            Self::BodyTooLarge => Some(413),
-            Self::UnsupportedVersion | Self::Http2Preface => Some(505),
-            Self::UnsupportedTransferEncoding => Some(501),
-            Self::InvalidStartLine
-            | Self::InvalidMethod
-            | Self::InvalidTarget
-            | Self::InvalidVersion
-            | Self::BareCr
-            | Self::BareLf
-            | Self::ObsFold
-            | Self::InvalidHeaderName
-            | Self::WhitespaceBeforeColon
-            | Self::InvalidHeaderValue
-            | Self::MissingHost
-            | Self::InvalidHost
-            | Self::InvalidContentLength
-            | Self::DuplicateContentLength
-            | Self::ConflictingFraming
-            | Self::InvalidTransferEncoding
-            | Self::TransferEncodingInHttp10
-            | Self::InvalidChunkSize
-            | Self::InvalidChunkExtension
-            | Self::InvalidChunkTerminator
-            | Self::ChunkLineTooLong
-            | Self::ChunkExtensionsTooLarge => Some(400),
-            Self::InvalidStatus
-            | Self::UnexpectedEof
-            | Self::UnexpectedData
-            | Self::UnexpectedUpgrade
-            | Self::TooManyInterim
-            | Self::ReservedHeader
-            | Self::BodyNotAllowed
-            | Self::BodyLengthMismatch
-            | Self::UpgradeNotOffered
-            | Self::InterimNotAllowed
-            | Self::TrailerNotAllowed
-            | Self::InvalidState(_) => None,
-        }
-    }
-
-    /// Whether parsing bytes from the peer can produce this error. After
-    /// such an error from `poll`, the connection is finished: send at most
-    /// one error response, then close.
-    ///
-    /// Some variants are also usage errors (for example
-    /// [`InvalidTarget`](HttpError::InvalidTarget) comes from a bad request
-    /// line or from `Request::new` with a bad target): the call that
-    /// returned the error tells which it was, since `poll` returns only
-    /// peer errors.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::HttpError;
-    ///
-    /// assert!(HttpError::ConflictingFraming.is_peer_error());
-    /// assert!(!HttpError::ReservedHeader.is_peer_error());
-    /// ```
-    #[must_use]
-    pub const fn is_peer_error(&self) -> bool {
-        !matches!(
-            self,
-            Self::ReservedHeader
-                | Self::BodyNotAllowed
-                | Self::BodyLengthMismatch
-                | Self::UpgradeNotOffered
-                | Self::InterimNotAllowed
-                | Self::TrailerNotAllowed
-                | Self::InvalidState(_)
-        )
-    }
-
-    /// Whether a caller mistake (builder misuse, a call in the wrong state)
-    /// can produce this error. Such an error leaves the connection usable:
-    /// nothing was written.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use straumr_http_core::HttpError;
-    ///
-    /// assert!(HttpError::ReservedHeader.is_usage_error());
-    /// assert!(!HttpError::BareLf.is_usage_error());
-    /// // Raised by parsing or by a builder: both.
-    /// assert!(HttpError::InvalidTarget.is_peer_error() && HttpError::InvalidTarget.is_usage_error());
-    /// ```
-    #[must_use]
-    pub const fn is_usage_error(&self) -> bool {
-        matches!(
-            self,
-            Self::InvalidMethod
-                | Self::InvalidTarget
-                | Self::InvalidStatus
-                | Self::BareCr
-                | Self::InvalidHeaderName
-                | Self::InvalidHeaderValue
-                | Self::MissingHost
-                | Self::InvalidHost
-                | Self::UnexpectedData
-                | Self::ReservedHeader
-                | Self::BodyNotAllowed
-                | Self::BodyLengthMismatch
-                | Self::UpgradeNotOffered
-                | Self::InterimNotAllowed
-                | Self::TrailerNotAllowed
-                | Self::InvalidState(_)
-        )
-    }
+/// The condition preventing a call or reconstruction of an owned head.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InvalidState {
+    NoRequest,
+    InterimNeedsRequest,
+    ConnectionGone,
+    AlreadyResponding,
+    IncompleteUpgrade,
+    UpgradeNeeds101,
+    InactiveResponse,
+    ContinueNeedsBody,
+    BodyTokenExhausted,
+    UpgradeNotForwardable,
+    InactiveUpload,
+    ExpectNeedsStream,
+    NotPipelinable,
+    ReachedEof,
+    UploadRefused,
+    PipelineFull,
+    StartLineSpan,
+    LeadingBytes,
+    StartLineEnd,
+    MethodSpan,
+    MethodMismatch,
+    TargetSpan,
+    TargetEnd,
+    InvalidTarget,
+    VersionMismatch,
+    OriginSpan,
+    AuthoritySpan,
+    FieldStart,
+    FieldName,
+    ValueSpan,
+    BeforeValue,
+    ValueWhitespace,
+    FieldValue,
+    FieldEnd,
+    HeadEnd,
+    HostSpan,
 }
-
-impl fmt::Display for HttpError {
+impl fmt::Display for InvalidState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let msg = match self {
-            Self::InvalidStartLine => "malformed start line: expected three space-separated parts",
-            Self::InvalidMethod => "invalid method: must be a token",
-            Self::InvalidTarget => "invalid request target",
-            Self::InvalidVersion => "invalid HTTP version: expected HTTP/DIGIT.DIGIT",
-            Self::UnsupportedVersion => "unsupported HTTP version: only HTTP/1.0 and HTTP/1.1",
-            Self::Http2Preface => {
-                "HTTP/2 connection preface on an HTTP/1.1 connection: route it to an HTTP/2 \
-                 engine or answer 505"
-            }
-            Self::InvalidStatus => "invalid status code: expected three digits in 100..=599",
-            Self::StartLineTooLong => "start line exceeds the configured limit",
-            Self::HeadersTooLarge => "header section exceeds the configured byte limit",
-            Self::TooManyHeaders => "more header fields than the configured limit",
-            Self::FieldLineTooLong => "a field line exceeds the configured limit",
-            Self::BareCr => "carriage return not followed by line feed",
-            Self::BareLf => "line feed not preceded by carriage return",
-            Self::ObsFold => "field line starts with whitespace (obsolete line folding)",
-            Self::InvalidHeaderName => "invalid field name or missing colon",
-            Self::WhitespaceBeforeColon => "whitespace between field name and colon",
-            Self::InvalidHeaderValue => {
-                "control character in field value, or surrounding whitespace in an outgoing value"
-            }
-            Self::MissingHost => "HTTP/1.1 request without a Host field",
+        f.write_str(match self {
+            Self::NoRequest => "no request to respond to",
+            Self::InterimNeedsRequest => "an interim response needs a request to answer",
+            Self::ConnectionGone => "the connection is closed or upgraded",
+            Self::AlreadyResponding => "a response was already started",
+            Self::IncompleteUpgrade => "a switch needs a complete upgrade or CONNECT request",
+            Self::UpgradeNeeds101 => "an upgrade protocol needs status 101",
+            Self::InactiveResponse => "no matching streamed response in progress",
+            Self::ContinueNeedsBody => "100 Continue needs a request whose body is still to come",
+            Self::BodyTokenExhausted => "body token space exhausted",
+            Self::UpgradeNotForwardable => "an upgrade request is hop-by-hop",
+            Self::InactiveUpload => "token does not identify an active request body",
+            Self::ExpectNeedsStream => "expect_continue needs a streamed body",
+            Self::NotPipelinable => "request cannot be pipelined on this connection",
+            Self::ReachedEof => "the connection has reached EOF",
+            Self::UploadRefused => "the server answered instead of sending 100 Continue",
+            Self::PipelineFull => "the pipeline depth is exhausted",
+            Self::StartLineSpan => "the start line span is outside the head",
+            Self::LeadingBytes => "bytes before the start line are not empty lines",
+            Self::StartLineEnd => "the start line does not end in CRLF",
+            Self::MethodSpan => "the method span does not start the start line",
+            Self::MethodMismatch => "the method bytes do not match the facts",
+            Self::TargetSpan => "the target span is not after the method",
+            Self::TargetEnd => "the target is not followed by a space",
+            Self::InvalidTarget => "the target bytes are not a valid target for the method",
+            Self::VersionMismatch => "the version bytes do not match the facts",
+            Self::OriginSpan => "the origin span is outside the target",
+            Self::AuthoritySpan => "the authority span is outside the target",
+            Self::FieldStart => "a field line does not start where the previous line ended",
+            Self::FieldName => "a field name is not a token followed by a colon",
+            Self::ValueSpan => "a field value span is outside its line",
+            Self::BeforeValue => "bytes between a colon and its value are not whitespace",
+            Self::ValueWhitespace => "a field value has surrounding whitespace",
+            Self::FieldValue => "a field value holds a byte a field may not",
+            Self::FieldEnd => "a field line does not end in CRLF after its value",
+            Self::HeadEnd => "the head does not end with the blank line",
+            Self::HostSpan => "the host span is not the value of a Host field",
+        })
+    }
+}
+impl fmt::Display for UsageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidMethod => PeerError::InvalidMethod.message(),
+            Self::InvalidTarget => PeerError::InvalidTarget.message(),
+            Self::InvalidStatus => PeerError::InvalidStatus.message(),
+            Self::UnexpectedData => PeerError::UnexpectedData.message(),
+            Self::BareCr => "carriage return in outgoing field value",
+            Self::InvalidHeaderValue => "invalid field value or surrounding whitespace",
+            Self::InvalidHeaderName => "invalid field name",
+            Self::MissingHost => "request needs a Host field",
             Self::InvalidHost => "duplicate or malformed Host field",
-            Self::InvalidContentLength => "Content-Length is not a single decimal number",
-            Self::DuplicateContentLength => "Content-Length appears more than once",
-            Self::ConflictingFraming => "both Content-Length and Transfer-Encoding are present",
-            Self::InvalidTransferEncoding => {
-                "Transfer-Encoding is malformed or does not end in a single chunked"
-            }
-            Self::UnsupportedTransferEncoding => "transfer coding other than chunked",
-            Self::TransferEncodingInHttp10 => "Transfer-Encoding in an HTTP/1.0 message",
-            Self::InvalidChunkSize => "invalid chunk size",
-            Self::InvalidChunkExtension => "invalid chunk extension",
-            Self::InvalidChunkTerminator => "chunk data not followed by CRLF",
-            Self::ChunkLineTooLong => "chunk-size line exceeds the configured limit",
-            Self::ChunkExtensionsTooLarge => {
-                "chunk extensions exceed the header byte limit for the message"
-            }
-            Self::BodyTooLarge => "body exceeds the configured limit",
-            Self::UnexpectedEof => "connection closed in the middle of a message",
-            Self::UnexpectedData => "data received when no message was expected",
-            Self::UnexpectedUpgrade => "protocol switch that the request did not ask for",
-            Self::TooManyInterim => "more interim responses than the configured limit",
+            Self::HeadersTooLarge => "outgoing header offsets exceed the representable range",
             Self::ReservedHeader => {
                 "header is managed by the connection; use the builder method instead"
             }
@@ -389,179 +374,175 @@ impl fmt::Display for HttpError {
                 "101 names a protocol the request did not offer (or h2c); \
                  answer with an offered protocol or a normal response"
             }
-            Self::InvalidState(rule) => return write!(f, "invalid call order: {rule}"),
-        };
-        f.write_str(msg)
+            Self::InvalidState(rule) => return write!(f, "invalid state: {rule}"),
+        })
     }
 }
+impl core::error::Error for UsageError {}
 
-impl core::error::Error for HttpError {}
-
-/// For drivers that return `std::io::Result`, so `conn.poll()?` works
-/// there: running out of input is `UnexpectedEof`, a caller mistake is
-/// `InvalidInput`, and anything the peer sent is `InvalidData`. The
-/// `HttpError` is the source, so it can be read back with
-/// `io::Error::get_ref` and `downcast_ref`.
-///
-/// # Examples
-///
-/// ```
-/// use std::io;
-/// use straumr_http_core::{HttpError, ServerConn};
-///
-/// fn read_head(conn: &mut ServerConn) -> io::Result<()> {
-///     let _ = conn.feed(b"GET / HTTP/1.1\n\n");
-///     conn.poll()?;
-///     Ok(())
-/// }
-///
-/// let e = read_head(&mut ServerConn::new()).unwrap_err();
-/// assert_eq!(e.kind(), io::ErrorKind::InvalidData);
-/// assert_eq!(e.get_ref().and_then(|e| e.downcast_ref::<HttpError>()), Some(&HttpError::BareLf));
-/// ```
-impl From<HttpError> for std::io::Error {
-    fn from(error: HttpError) -> Self {
-        let kind = if error == HttpError::UnexpectedEof {
-            std::io::ErrorKind::UnexpectedEof
-        } else if error.is_peer_error() {
-            std::io::ErrorKind::InvalidData
-        } else {
-            std::io::ErrorKind::InvalidInput
-        };
-        Self::new(kind, error)
+impl From<UsageError> for std::io::Error {
+    fn from(error: UsageError) -> Self {
+        Self::new(std::io::ErrorKind::InvalidInput, error)
+    }
+}
+impl From<PeerError> for std::io::Error {
+    fn from(error: PeerError) -> Self {
+        Self::new(
+            if error == PeerError::UnexpectedEof {
+                std::io::ErrorKind::UnexpectedEof
+            } else {
+                std::io::ErrorKind::InvalidData
+            },
+            error,
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::string::ToString;
-
     use super::*;
-
-    #[test]
-    fn test_status_mapping_covers_request_errors() {
-        assert_eq!(HttpError::StartLineTooLong.status(), Some(414));
-        assert_eq!(HttpError::UnsupportedVersion.status(), Some(505));
-        assert_eq!(HttpError::UnsupportedTransferEncoding.status(), Some(501));
-        assert_eq!(HttpError::BareCr.status(), Some(400));
-        assert_eq!(HttpError::UnexpectedEof.status(), None);
-    }
-
-    /// Every variant, so the category and text tests cannot miss one.
-    const ALL: &[HttpError] = &[
-        HttpError::InvalidStartLine,
-        HttpError::InvalidMethod,
-        HttpError::InvalidTarget,
-        HttpError::InvalidVersion,
-        HttpError::UnsupportedVersion,
-        HttpError::Http2Preface,
-        HttpError::InvalidStatus,
-        HttpError::StartLineTooLong,
-        HttpError::HeadersTooLarge,
-        HttpError::TooManyHeaders,
-        HttpError::FieldLineTooLong,
-        HttpError::BareCr,
-        HttpError::BareLf,
-        HttpError::ObsFold,
-        HttpError::InvalidHeaderName,
-        HttpError::WhitespaceBeforeColon,
-        HttpError::InvalidHeaderValue,
-        HttpError::MissingHost,
-        HttpError::InvalidHost,
-        HttpError::InvalidContentLength,
-        HttpError::DuplicateContentLength,
-        HttpError::ConflictingFraming,
-        HttpError::InvalidTransferEncoding,
-        HttpError::UnsupportedTransferEncoding,
-        HttpError::TransferEncodingInHttp10,
-        HttpError::InvalidChunkSize,
-        HttpError::InvalidChunkExtension,
-        HttpError::InvalidChunkTerminator,
-        HttpError::ChunkLineTooLong,
-        HttpError::ChunkExtensionsTooLarge,
-        HttpError::BodyTooLarge,
-        HttpError::UnexpectedEof,
-        HttpError::UnexpectedData,
-        HttpError::UnexpectedUpgrade,
-        HttpError::TooManyInterim,
-        HttpError::ReservedHeader,
-        HttpError::BodyNotAllowed,
-        HttpError::BodyLengthMismatch,
-        HttpError::UpgradeNotOffered,
-        HttpError::InterimNotAllowed,
-        HttpError::TrailerNotAllowed,
-        HttpError::InvalidState("rule"),
+    const ALL: &[PeerError] = &[
+        PeerError::InvalidStartLine,
+        PeerError::InvalidMethod,
+        PeerError::InvalidTarget,
+        PeerError::InvalidVersion,
+        PeerError::UnsupportedVersion,
+        PeerError::Http2Preface,
+        PeerError::InvalidStatus,
+        PeerError::StartLineTooLong,
+        PeerError::HeadersTooLarge,
+        PeerError::TooManyHeaders,
+        PeerError::FieldLineTooLong,
+        PeerError::BareCr,
+        PeerError::BareLf,
+        PeerError::ObsFold,
+        PeerError::InvalidHeaderName,
+        PeerError::WhitespaceBeforeColon,
+        PeerError::InvalidHeaderValue,
+        PeerError::MissingHost,
+        PeerError::InvalidHost,
+        PeerError::InvalidContentLength,
+        PeerError::DuplicateContentLength,
+        PeerError::ConflictingFraming,
+        PeerError::InvalidTransferEncoding,
+        PeerError::UnsupportedTransferEncoding,
+        PeerError::TransferEncodingInHttp10,
+        PeerError::InvalidChunkSize,
+        PeerError::InvalidChunkExtension,
+        PeerError::InvalidChunkTerminator,
+        PeerError::ChunkLineTooLong,
+        PeerError::ChunkExtensionsTooLarge,
+        PeerError::BodyTooLarge,
+        PeerError::UnexpectedEof,
+        PeerError::UnexpectedData,
+        PeerError::UnexpectedUpgrade,
+        PeerError::TooManyInterim,
     ];
-
+    const USAGE: &[UsageError] = &[
+        UsageError::InvalidMethod,
+        UsageError::InvalidTarget,
+        UsageError::InvalidStatus,
+        UsageError::BareCr,
+        UsageError::InvalidHeaderName,
+        UsageError::InvalidHeaderValue,
+        UsageError::MissingHost,
+        UsageError::InvalidHost,
+        UsageError::UnexpectedData,
+        UsageError::HeadersTooLarge,
+        UsageError::ReservedHeader,
+        UsageError::BodyNotAllowed,
+        UsageError::BodyLengthMismatch,
+        UsageError::UpgradeNotOffered,
+        UsageError::InterimNotAllowed,
+        UsageError::TrailerNotAllowed,
+        UsageError::InvalidState(InvalidState::NoRequest),
+        UsageError::InvalidState(InvalidState::InterimNeedsRequest),
+        UsageError::InvalidState(InvalidState::ConnectionGone),
+        UsageError::InvalidState(InvalidState::AlreadyResponding),
+        UsageError::InvalidState(InvalidState::IncompleteUpgrade),
+        UsageError::InvalidState(InvalidState::UpgradeNeeds101),
+        UsageError::InvalidState(InvalidState::InactiveResponse),
+        UsageError::InvalidState(InvalidState::ContinueNeedsBody),
+        UsageError::InvalidState(InvalidState::BodyTokenExhausted),
+        UsageError::InvalidState(InvalidState::UpgradeNotForwardable),
+        UsageError::InvalidState(InvalidState::InactiveUpload),
+        UsageError::InvalidState(InvalidState::ExpectNeedsStream),
+        UsageError::InvalidState(InvalidState::NotPipelinable),
+        UsageError::InvalidState(InvalidState::ReachedEof),
+        UsageError::InvalidState(InvalidState::UploadRefused),
+        UsageError::InvalidState(InvalidState::PipelineFull),
+        UsageError::InvalidState(InvalidState::StartLineSpan),
+        UsageError::InvalidState(InvalidState::LeadingBytes),
+        UsageError::InvalidState(InvalidState::StartLineEnd),
+        UsageError::InvalidState(InvalidState::MethodSpan),
+        UsageError::InvalidState(InvalidState::MethodMismatch),
+        UsageError::InvalidState(InvalidState::TargetSpan),
+        UsageError::InvalidState(InvalidState::TargetEnd),
+        UsageError::InvalidState(InvalidState::InvalidTarget),
+        UsageError::InvalidState(InvalidState::VersionMismatch),
+        UsageError::InvalidState(InvalidState::OriginSpan),
+        UsageError::InvalidState(InvalidState::AuthoritySpan),
+        UsageError::InvalidState(InvalidState::FieldStart),
+        UsageError::InvalidState(InvalidState::FieldName),
+        UsageError::InvalidState(InvalidState::ValueSpan),
+        UsageError::InvalidState(InvalidState::BeforeValue),
+        UsageError::InvalidState(InvalidState::ValueWhitespace),
+        UsageError::InvalidState(InvalidState::FieldValue),
+        UsageError::InvalidState(InvalidState::FieldEnd),
+        UsageError::InvalidState(InvalidState::HeadEnd),
+        UsageError::InvalidState(InvalidState::HostSpan),
+    ];
     #[test]
-    fn test_every_variant_has_a_category() {
-        for e in ALL {
-            assert!(e.is_peer_error() || e.is_usage_error(), "{e:?}");
-            // A usage-only error never maps to a status: it is not about a request.
-            if !e.is_peer_error() {
-                assert_eq!(e.status(), None, "{e:?}");
-            }
-        }
-        assert!(HttpError::UpgradeNotOffered.is_usage_error());
-        assert!(!HttpError::UpgradeNotOffered.is_peer_error());
-        assert!(HttpError::BareLf.is_peer_error() && !HttpError::BareLf.is_usage_error());
+    fn status_mapping() {
+        assert_eq!(PeerError::StartLineTooLong.status(), 414);
+        assert_eq!(PeerError::UnsupportedVersion.status(), 505);
+        assert_eq!(PeerError::UnsupportedTransferEncoding.status(), 501);
+        assert_eq!(PeerError::BodyTooLarge.status(), 413);
+        assert_eq!(PeerError::TooManyHeaders.status(), 431);
+        assert_eq!(PeerError::BareCr.status(), 400);
+        assert_eq!(PeerError::UnexpectedEof.status(), 400);
     }
-
-    /// Threat T-37: error text is static and never reflects input bytes.
     #[test]
-    fn test_display_every_variant_is_static_ascii_text() {
-        for e in ALL {
+    fn display_and_io_source() {
+        use std::io::ErrorKind;
+        fn check<E: Copy + Eq + core::error::Error + 'static + Into<std::io::Error>>(
+            e: E,
+            kind: ErrorKind,
+        ) {
             let text = e.to_string();
-            assert!(!text.is_empty(), "{e:?}");
+            assert!(!text.is_empty());
             assert!(
                 text.bytes().all(|b| b.is_ascii_graphic() || b == b' '),
                 "{e:?}: {text}"
             );
-            // A missing line continuation leaves a run of indentation.
-            assert!(!text.contains("  "), "{e:?}: {text}");
-            assert_eq!(text.trim(), text, "{e:?}");
+            assert!(!text.contains("  "));
+            assert_eq!(text.trim(), text);
+            let io = e.into();
+            assert_eq!(io.kind(), kind);
+            assert_eq!(io.get_ref().and_then(|i| i.downcast_ref::<E>()), Some(&e));
+            assert_eq!(io.to_string(), text);
         }
-    }
-
-    #[test]
-    fn test_display_is_actionable() {
-        assert_eq!(
-            HttpError::InvalidState("respond called twice").to_string(),
-            "invalid call order: respond called twice"
-        );
+        for &e in ALL {
+            check(
+                e,
+                if e == PeerError::UnexpectedEof {
+                    ErrorKind::UnexpectedEof
+                } else {
+                    ErrorKind::InvalidData
+                },
+            );
+        }
+        for &e in USAGE {
+            check(e, ErrorKind::InvalidInput);
+        }
         assert!(
-            HttpError::ConflictingFraming
+            PeerError::ConflictingFraming
                 .to_string()
                 .contains("Content-Length")
         );
-    }
-
-    /// Every variant maps to the documented `io::ErrorKind` and stays
-    /// readable as the source.
-    #[test]
-    fn test_into_io_error_every_variant_has_its_kind() {
-        use std::io::ErrorKind;
-        for e in ALL {
-            let io = std::io::Error::from(*e);
-            let expected = if *e == HttpError::UnexpectedEof {
-                ErrorKind::UnexpectedEof
-            } else if e.is_peer_error() {
-                ErrorKind::InvalidData
-            } else {
-                ErrorKind::InvalidInput
-            };
-            assert_eq!(io.kind(), expected, "{e:?}");
-            let inner = io.get_ref().and_then(|i| i.downcast_ref::<HttpError>());
-            assert_eq!(inner, Some(e));
-            assert_eq!(io.to_string(), e.to_string());
-        }
         assert_eq!(
-            std::io::Error::from(HttpError::ReservedHeader).kind(),
-            ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            std::io::Error::from(HttpError::BareLf).kind(),
-            ErrorKind::InvalidData
+            UsageError::InvalidState(InvalidState::AlreadyResponding).to_string(),
+            "invalid state: a response was already started"
         );
     }
 }

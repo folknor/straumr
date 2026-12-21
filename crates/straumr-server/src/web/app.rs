@@ -139,7 +139,7 @@ impl App {
         }
         let matched = self.routes.resolve(&head).map_err(Box::new)?;
         let RouteEntry { limit, handler } = matched.value;
-        let budget = limit.streaming();
+        let budget = crate::exchange::BodyBudget::streaming(*limit);
         budget
             .admit(head.framing(), req.body.known)
             .map_err(|_| Box::new(Response::new(413)))?;

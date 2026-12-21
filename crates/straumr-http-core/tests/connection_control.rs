@@ -8,9 +8,9 @@ mod common;
 
 use common::{Ev, drive_server};
 use straumr_http_core::{
-    BodyPlan, ClientConn, ClientEvent, CloseReason, DateCache, HandOff, HttpDate, HttpError,
-    Limits, Method, OutgoingBody, Persistence, Progress, Request, Response, ResponseHeadRef,
-    ServerConn, ServerEvent, status_allows_body,
+    BodyPlan, ClientConn, ClientEvent, CloseReason, DateCache, HandOff, HttpDate, Limits, Method,
+    OutgoingBody, PeerError, Persistence, Progress, Request, Response, ResponseHeadRef, ServerConn,
+    ServerEvent, UsageError, status_allows_body,
 };
 
 fn at_request_end(conn: &mut ServerConn) {
@@ -114,7 +114,7 @@ fn test_server_requests_served_counts_completed_responses() {
     conn.end_body(token, &mut out).unwrap();
     assert_eq!(conn.requests_served(), 2);
     let err = conn.poll().unwrap_err();
-    assert_eq!(err, HttpError::MissingHost);
+    assert_eq!(err, PeerError::MissingHost);
     conn.respond(&Response::from_error(&err), &mut out).unwrap();
     assert_eq!(conn.requests_served(), 3);
     // Interim responses are not completed responses.
@@ -423,14 +423,14 @@ fn test_reserved_names_0_4_are_refused_in_any_case() {
             let mut out = Vec::new();
             assert_eq!(
                 conn.respond(&Response::new(200).header(&spelled, "x"), &mut out),
-                Err(HttpError::ReservedHeader),
+                Err(UsageError::ReservedHeader),
                 "response {spelled}"
             );
             let fields = [(spelled.as_str(), &b"x"[..])];
             let head = ResponseHeadRef::new(200, &fields, OutgoingBody::Empty);
             assert_eq!(
                 conn.write_head(&head, None, &mut out),
-                Err(HttpError::ReservedHeader),
+                Err(UsageError::ReservedHeader),
                 "borrowed {spelled}"
             );
             assert!(out.is_empty(), "{spelled}");
@@ -444,7 +444,7 @@ fn test_reserved_names_0_4_are_refused_in_any_case() {
             if name == "te" {
                 assert_eq!(sent, Ok(None), "a request may carry TE");
             } else {
-                assert_eq!(sent, Err(HttpError::ReservedHeader), "request {spelled}");
+                assert_eq!(sent, Err(UsageError::ReservedHeader), "request {spelled}");
             }
         }
     }
@@ -477,13 +477,13 @@ fn test_field_line_at_budget_passes_one_more_is_field_line_too_long() {
             } else {
                 assert_eq!(
                     whole.last(),
-                    Some(&Ev::Err(HttpError::FieldLineTooLong)),
+                    Some(&Ev::Err(PeerError::FieldLineTooLong)),
                     "{n}"
                 );
             }
         }
     }
-    assert_eq!(HttpError::FieldLineTooLong.status(), Some(431));
+    assert_eq!(PeerError::FieldLineTooLong.status(), 431);
 }
 
 /// E-46: the line is refused as soon as it is too long, before its end
@@ -495,7 +495,7 @@ fn test_field_line_refused_before_the_line_completes() {
     let mut partial = b"GET / HTTP/1.1\r\nHost: a\r\nX: ".to_vec();
     partial.extend(std::iter::repeat_n(b'v', 100));
     let _feed_result = conn.feed(&partial);
-    assert_eq!(conn.poll().unwrap_err(), HttpError::FieldLineTooLong);
+    assert_eq!(conn.poll().unwrap_err(), PeerError::FieldLineTooLong);
 }
 
 /// The section budget still decides when it is the smaller one.
@@ -507,7 +507,7 @@ fn test_field_line_section_budget_smaller_is_headers_too_large() {
         .try_with_max_field_line(1024)
         .unwrap();
     let events = drive_server(&[&with_field_line(60)], limits);
-    assert_eq!(events.last(), Some(&Ev::Err(HttpError::HeadersTooLarge)));
+    assert_eq!(events.last(), Some(&Ev::Err(PeerError::HeadersTooLarge)));
 }
 
 /// `status_allows_body` against RFC 9112 section 6.3 rules 1 and 2.

@@ -11,7 +11,7 @@ mod class;
 pub use class::is_tchar;
 pub(crate) use class::{hex_value, is_qdtext};
 
-use crate::{error::HttpError, memchr::find_byte};
+use crate::{error::PeerError, memchr::find_byte};
 use core::net::Ipv6Addr;
 
 pub(crate) fn is_scheme(scheme: &[u8]) -> bool {
@@ -117,11 +117,11 @@ pub(crate) fn printable_run(s: &[u8]) -> usize {
 /// Validates a field value (already trimmed of OWS), with parse-net's SWAR
 /// check.
 ///
-/// A CR is reported as [`HttpError::BareCr`] because that is the smuggling
+/// A CR is reported as [`PeerError::BareCr`] because that is the smuggling
 /// vector it represents; every other control byte (parse-net's `LineFeed`,
-/// `Nul`, and `Control` kinds) is [`HttpError::InvalidHeaderValue`].
+/// `Nul`, and `Control` kinds) is [`PeerError::InvalidHeaderValue`].
 #[inline]
-pub(crate) fn check_field_value(value: &[u8]) -> Result<(), HttpError> {
+pub(crate) fn check_field_value(value: &[u8]) -> Result<(), PeerError> {
     match value[printable_run(value)..]
         .iter()
         .copied()
@@ -130,11 +130,11 @@ pub(crate) fn check_field_value(value: &[u8]) -> Result<(), HttpError> {
         None => Ok(()),
         Some(13) => {
             straumr_diagnostics::report!(straumr_diagnostics::Event::HttpHeadRejected);
-            Err(HttpError::BareCr)
+            Err(PeerError::BareCr)
         }
         Some(_) => {
             straumr_diagnostics::report!(straumr_diagnostics::Event::HttpHeadRejected);
-            Err(HttpError::InvalidHeaderValue)
+            Err(PeerError::InvalidHeaderValue)
         }
     }
 }
@@ -356,38 +356,50 @@ pub fn parse_decimal(s: &[u8]) -> Option<u64> {
 /// ```
 #[inline]
 pub fn list_elements(value: &[u8]) -> ListSplit<'_> {
-    ListSplit {
-        rest: value,
+    ListSplit(list_members(value))
+}
+
+/// Split a comma list, retaining empty members for grammars that forbid them.
+/// Commas inside quoted strings are part of the member.
+pub fn list_members(value: &[u8]) -> ListMembers<'_> {
+    ListMembers {
+        rest: Some(value),
         // Almost every list value has no quoted string; those are split
         // with the word-at-a-time comma search instead of the byte walk.
         quoted: find_byte(b'"', value).is_some(),
     }
 }
 
-/// The iterator behind [`list_elements`].
+/// Iterator over nonempty list elements.
 #[derive(Clone)]
-pub struct ListSplit<'a> {
-    rest: &'a [u8],
-    quoted: bool,
-}
+pub struct ListSplit<'a>(ListMembers<'a>);
 
 impl<'a> Iterator for ListSplit<'a> {
     type Item = &'a [u8];
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.find(|member| !member.is_empty())
+    }
+}
+
+/// Iterator over all list members.
+#[derive(Clone)]
+pub struct ListMembers<'a> {
+    rest: Option<&'a [u8]>,
+    quoted: bool,
+}
+
+impl<'a> Iterator for ListMembers<'a> {
+    type Item = &'a [u8];
 
     fn next(&mut self) -> Option<&'a [u8]> {
-        while !self.rest.is_empty() {
-            let end = if self.quoted {
-                element_end(self.rest)
-            } else {
-                find_byte(b',', self.rest).unwrap_or(self.rest.len())
-            };
-            let element = trim_ows(&self.rest[..end]);
-            self.rest = self.rest.get(end + 1..).unwrap_or(&[]);
-            if !element.is_empty() {
-                return Some(element);
-            }
-        }
-        None
+        let rest = self.rest?;
+        let end = if self.quoted {
+            element_end(rest)
+        } else {
+            find_byte(b',', rest).unwrap_or(rest.len())
+        };
+        self.rest = rest.get(end + 1..);
+        Some(trim_ows(&rest[..end]))
     }
 }
 
@@ -602,18 +614,18 @@ mod tests {
     fn test_field_value_rejects_controls_and_reports_cr() {
         assert!(check_field_value(b"text/html; q=0.9\tx").is_ok());
         assert!(check_field_value(b"caf\xc3\xa9 \x80\xff").is_ok());
-        assert_eq!(check_field_value(b"a\rb"), Err(HttpError::BareCr));
+        assert_eq!(check_field_value(b"a\rb"), Err(PeerError::BareCr));
         assert_eq!(
             check_field_value(b"abcdefgh\x00ijk"),
-            Err(HttpError::InvalidHeaderValue)
+            Err(PeerError::InvalidHeaderValue)
         );
         assert_eq!(
             check_field_value(b"abcdefghijklmno\x7f"),
-            Err(HttpError::InvalidHeaderValue)
+            Err(PeerError::InvalidHeaderValue)
         );
         assert_eq!(
             check_field_value(b"abcdefg\nhij"),
-            Err(HttpError::InvalidHeaderValue)
+            Err(PeerError::InvalidHeaderValue)
         );
     }
 

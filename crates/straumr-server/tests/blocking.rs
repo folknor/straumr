@@ -336,7 +336,7 @@ fn test_shutdown_drains_an_admitted_request() {
 fn test_unaccepted_expectation_and_oversize_never_send_continue() {
     let config = Config {
         exchange: straumr_server::ExchangeConfig {
-            limits: straumr_server::Limits::new().with_max_body(8),
+            limits: straumr_server::Limits::new().with_max_body(BodyLimit(8)),
             ..Default::default()
         },
         ..Config::default()
@@ -409,7 +409,7 @@ fn test_tcp_backpressure_ends_the_response_write() {
 #[test]
 fn combined_head_budget_is_split_invariant() {
     use straumr_http_core::{
-        FieldSpan, HttpError, Limits, Parsed, ServerConn, ServerEvent, parse_request_head,
+        FieldSpan, Limits, Parsed, PeerError, ServerConn, ServerEvent, parse_request_head,
     };
     let wire = b"\r\nGET / HTTP/1.1\r\nHost: a\r\nX: b\r\n\r\nextra";
     let end = wire.len() - 5;
@@ -420,7 +420,7 @@ fn combined_head_budget_is_split_invariant() {
         if cap == end {
             assert!(matches!(parsed,Ok(Parsed::Complete{len,..}) if len==end));
         } else {
-            assert!(matches!(parsed, Err(HttpError::HeadersTooLarge)));
+            assert!(matches!(parsed, Err(PeerError::HeadersTooLarge)));
         }
         for split in 0..=wire.len() {
             let mut conn = ServerConn::with_limits(limits);
@@ -433,7 +433,7 @@ fn combined_head_budget_is_split_invariant() {
             if cap == end {
                 assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
             } else {
-                assert_eq!(conn.poll().unwrap_err(), HttpError::HeadersTooLarge);
+                assert_eq!(conn.poll().unwrap_err(), PeerError::HeadersTooLarge);
             }
         }
     }
@@ -453,7 +453,7 @@ fn large_declared_length_and_unknown_expectation_can_reach_application_policy() 
                 .unwrap()
                 .try_with_max_field_line(size)
                 .unwrap()
-                .with_max_body(u64::MAX),
+                .with_max_body(BodyLimit(u64::MAX)),
             route_unknown_expectations: true,
             ..Default::default()
         },
@@ -672,7 +672,7 @@ fn panic_and_invalid_output_are_observable_and_release_capacity() {
     join.join().unwrap();
     assert_eq!(stop.dropped_events(), 2);
     assert!(
-        matches!(rx.recv().unwrap(),ListenerEvent::Failure{phase:Phase::Response,error,..} if error.get_ref().and_then(|e| e.downcast_ref::<straumr_server::HttpError>())==Some(&straumr_server::HttpError::InvalidHeaderName))
+        matches!(rx.recv().unwrap(),ListenerEvent::Failure{phase:Phase::Response,error,..} if error.get_ref().and_then(|e| e.downcast_ref::<straumr_server::UsageError>())==Some(&straumr_server::UsageError::InvalidHeaderName))
     );
 }
 

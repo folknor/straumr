@@ -1,6 +1,6 @@
 [package]
 name = "straumr-http-core"
-description = "HTTP/1.1 grammar, message types and sans-IO connection engines shared by straumr's server and client"
+description = "HTTP/1.1 and HTTP/2 grammar, message types and sans-IO connection engines shared by straumr's server and client"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

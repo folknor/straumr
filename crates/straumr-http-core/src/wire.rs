@@ -1,5 +1,5 @@
 //! Primitive HTTP/1 wire writers.
-use crate::{HttpError, Output, body::Encoder, fields::check_trailers};
+use crate::{Output, UsageError, body::Encoder, fields::check_trailers};
 
 /// Writes `n` in lowercase hexadecimal.
 pub(crate) fn push_hex<O: Output + ?Sized>(out: &mut O, n: u64) {
@@ -59,7 +59,7 @@ pub(crate) fn write_field<O: Output + ?Sized>(out: &mut O, name: &str, value: &[
 pub(crate) fn push_last_chunk_with_trailers<O: Output + ?Sized>(
     out: &mut O,
     trailers: &[(&str, &[u8])],
-) -> Result<(), HttpError> {
+) -> Result<(), UsageError> {
     check_trailers(trailers)?;
     out.put(b"0\r\n");
     for &(name, value) in trailers {

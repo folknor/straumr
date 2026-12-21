@@ -115,7 +115,7 @@ impl Body {
     pub(super) fn new(source: Reader, failure: UploadFailure) -> Self {
         Self {
             source: Some(source),
-            budget: BodyLimit(u64::MAX).streaming(),
+            budget: BodyBudget::streaming(BodyLimit(u64::MAX)),
             known: None,
             failure,
         }

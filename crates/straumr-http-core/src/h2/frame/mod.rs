@@ -14,7 +14,7 @@
 //! # Examples
 //!
 //! ```
-//! use straumr_http::h2::frame::{self, Decoded, Frame, StreamId};
+//! use straumr_http_core::h2::frame::{self, Decoded, Frame, StreamId};
 //!
 //! let stream = StreamId::new(1).unwrap();
 //! let mut wire = Vec::new();
@@ -29,7 +29,7 @@
 //!     }
 //!     other => panic!("{other:?}"),
 //! }
-//! # Ok::<(), straumr_http::h2::FrameError>(())
+//! # Ok::<(), straumr_http_core::h2::FrameError>(())
 //! ```
 
 mod settings;
@@ -79,7 +79,7 @@ pub mod flags {
 /// # Examples
 ///
 /// ```
-/// use straumr_http::h2::frame::FrameType;
+/// use straumr_http_core::h2::frame::FrameType;
 ///
 /// assert_eq!(FrameType::HEADERS.value(), 0x1);
 /// assert_eq!(FrameType::new(0x1).to_string(), "HEADERS");
@@ -164,7 +164,7 @@ impl fmt::Display for FrameType {
 /// # Examples
 ///
 /// ```
-/// use straumr_http::h2::frame::StreamId;
+/// use straumr_http_core::h2::frame::StreamId;
 ///
 /// let s = StreamId::new(3).unwrap();
 /// assert!(s.is_client_initiated());
@@ -227,7 +227,7 @@ impl fmt::Debug for StreamId {
 /// # Examples
 ///
 /// ```
-/// use straumr_http::h2::frame::{FrameHeader, FrameType};
+/// use straumr_http_core::h2::frame::{FrameHeader, FrameType};
 ///
 /// let h = FrameHeader::parse(&[0, 0, 5, 0x0, 0x1, 0x80, 0, 0, 1]).unwrap();
 /// assert_eq!(h.len, 5);
@@ -459,7 +459,7 @@ impl Frame<'_> {
     /// # Examples
     ///
     /// ```
-    /// use straumr_http::h2::frame::{Frame, StreamId};
+    /// use straumr_http_core::h2::frame::{Frame, StreamId};
     ///
     /// let f = Frame::Data {
     ///     stream: StreamId::new(1).unwrap(),
@@ -563,7 +563,7 @@ impl From<FrameError> for Fault {
 /// # Examples
 ///
 /// ```
-/// use straumr_http::h2::frame::{self, Decoded, Frame};
+/// use straumr_http_core::h2::frame::{self, Decoded, Frame};
 ///
 /// let ping = [0, 0, 8, 0x6, 0x1, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
 /// assert_eq!(
@@ -582,7 +582,7 @@ impl From<FrameError> for Fault {
 /// assert!(ack);
 /// assert_eq!(payload, [1, 2, 3, 4, 5, 6, 7, 8]);
 /// assert_eq!(len, 17);
-/// # Ok::<(), straumr_http::h2::FrameError>(())
+/// # Ok::<(), straumr_http_core::h2::FrameError>(())
 /// ```
 pub fn decode(input: &[u8], max_frame_size: u32) -> Result<Decoded<'_>, FrameError> {
     let Some(header) = FrameHeader::parse(input) else {
@@ -878,7 +878,7 @@ fn check(frame: &Frame<'_>, max_frame_size: u32) -> Result<(), FrameError> {
 /// # Examples
 ///
 /// ```
-/// use straumr_http::h2::{ErrorCode, frame::{self, Frame, StreamId}};
+/// use straumr_http_core::h2::{ErrorCode, frame::{self, Frame, StreamId}};
 ///
 /// let mut out = Vec::new();
 /// let rst = Frame::RstStream { stream: StreamId::new(5).unwrap(), code: ErrorCode::CANCEL };
@@ -887,7 +887,7 @@ fn check(frame: &Frame<'_>, max_frame_size: u32) -> Result<(), FrameError> {
 ///
 /// let bad = Frame::RstStream { stream: StreamId::ZERO, code: ErrorCode::CANCEL };
 /// assert!(frame::encode(&bad, 16_384, &mut out).is_err());
-/// # Ok::<(), straumr_http::h2::FrameError>(())
+/// # Ok::<(), straumr_http_core::h2::FrameError>(())
 /// ```
 pub fn encode(frame: &Frame<'_>, max_frame_size: u32, out: &mut Vec<u8>) -> Result<(), FrameError> {
     check(frame, max_frame_size)?;

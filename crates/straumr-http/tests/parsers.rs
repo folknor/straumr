@@ -1,7 +1,7 @@
 //! Deterministic boundaries and randomized payloads. No native fuzz runtime.
 use proptest::prelude::*;
-use straumr_http::{
-    h1,
+use straumr_http_core::{
+    self as h1,
     h2::{conn, frame, hpack},
 };
 

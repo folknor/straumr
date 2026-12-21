@@ -7,7 +7,8 @@ mod common;
 
 use common::{Ev, Opts, drive_client_opts};
 use straumr_http_core::{
-    ClientConn, ClientEvent, HttpError, Limits, Request, Response, ServerConn, ServerEvent,
+    ClientConn, ClientEvent, Limits, PeerError, Request, Response, ServerConn, ServerEvent,
+    UsageError,
 };
 
 const INFORMATIONAL: Opts = Opts {
@@ -73,7 +74,7 @@ fn test_server_send_informational_wrong_status_is_invalid_status() {
         let mut out = Vec::new();
         assert_eq!(
             conn.send_informational(&Response::new(status), &mut out),
-            Err(HttpError::InvalidStatus),
+            Err(UsageError::InvalidStatus),
             "{status}"
         );
         assert!(out.is_empty());
@@ -88,7 +89,7 @@ fn test_server_send_informational_refusals() {
     let mut conn = server_at_request_end(b"GET / HTTP/1.0\r\n\r\n");
     assert_eq!(
         conn.send_informational(&Response::new(103), &mut out),
-        Err(HttpError::InterimNotAllowed)
+        Err(UsageError::InterimNotAllowed)
     );
 
     let mut conn = server_at_request_end(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
@@ -97,35 +98,35 @@ fn test_server_send_informational_refusals() {
     out.clear();
     assert_eq!(
         conn.send_informational(&Response::new(103), &mut out),
-        Err(HttpError::InterimNotAllowed)
+        Err(UsageError::InterimNotAllowed)
     );
     assert!(out.is_empty());
 
     let mut conn = server_at_request_end(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     assert_eq!(
         conn.send_informational(&Response::new(103).body(&b"x"[..]), &mut out),
-        Err(HttpError::BodyNotAllowed)
+        Err(UsageError::BodyNotAllowed)
     );
     assert_eq!(
         conn.send_informational(&Response::new(103).chunked(), &mut out),
-        Err(HttpError::BodyNotAllowed)
+        Err(UsageError::BodyNotAllowed)
     );
     // A builder error comes first.
     assert_eq!(
         conn.send_informational(&Response::new(103).header("upgrade", "x"), &mut out),
-        Err(HttpError::ReservedHeader)
+        Err(UsageError::ReservedHeader)
     );
 
     let mut conn = ServerConn::new();
     assert!(matches!(
         conn.send_informational(&Response::new(103), &mut out),
-        Err(HttpError::InvalidState(_))
+        Err(UsageError::InvalidState(_))
     ));
     let _feed_result = conn.feed(b"GET / HTTP/1.1\r\n\r\n");
     assert!(conn.poll().is_err());
     assert!(matches!(
         conn.send_informational(&Response::new(103), &mut out),
-        Err(HttpError::InvalidState(_))
+        Err(UsageError::InvalidState(_))
     ));
 }
 
@@ -176,7 +177,7 @@ fn test_client_interim_over_count_with_report_on_is_too_many_interim() {
     over.extend_from_slice(b"HTTP/1.1 204 No Content\r\n\r\n");
     for opts in [INFORMATIONAL, Opts::default()] {
         let events = drive_client_opts(&request, &[&over], limits, opts);
-        assert_eq!(events.last(), Some(&Ev::Err(HttpError::TooManyInterim)));
+        assert_eq!(events.last(), Some(&Ev::Err(PeerError::TooManyInterim)));
     }
 }
 
@@ -263,15 +264,15 @@ fn test_client_expect_continue_final_status_refuses_the_body() {
     let before = out.len();
     assert!(matches!(
         conn.send_body(token, b"data", &mut out),
-        Err(HttpError::InvalidState(_))
+        Err(UsageError::InvalidState(_))
     ));
     assert!(matches!(
         conn.end_body(token, &mut out),
-        Err(HttpError::InvalidState(_))
+        Err(UsageError::InvalidState(_))
     ));
     assert!(matches!(
         conn.end_body_with_trailers(token, &[("x", b"1")], &mut out),
-        Err(HttpError::InvalidState(_))
+        Err(UsageError::InvalidState(_))
     ));
     assert_eq!(out.len(), before);
     assert!(matches!(conn.poll().unwrap(), ClientEvent::ResponseEnd));
@@ -294,7 +295,7 @@ fn test_client_expect_continue_full_body_is_invalid_state() {
         let mut out = Vec::new();
         assert!(matches!(
             conn.send_request(&request, &mut out),
-            Err(HttpError::InvalidState(_))
+            Err(UsageError::InvalidState(_))
         ));
         assert!(out.is_empty());
         assert!(conn.is_reusable());
@@ -351,6 +352,6 @@ fn test_server_send_continue_after_body_began_is_interim_not_allowed() {
     assert!(matches!(conn.poll().unwrap(), ServerEvent::Body(b"ab")));
     assert_eq!(
         conn.send_continue(&mut Vec::new()),
-        Err(HttpError::InterimNotAllowed)
+        Err(UsageError::InterimNotAllowed)
     );
 }

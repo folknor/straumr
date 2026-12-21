@@ -9,8 +9,8 @@ mod common;
 
 use common::{Ev, drive_server};
 use straumr_http_core::{
-    BodyFraming, ClientConn, ClientEvent, ClientLeniency, HttpError, Limits, Request, Response,
-    ServerConn, ServerEvent, is_hop_by_hop,
+    BodyFraming, ClientConn, ClientEvent, ClientLeniency, Limits, PeerError, Request, Response,
+    ServerConn, ServerEvent, UsageError, is_hop_by_hop,
 };
 
 /// A response's head fields, or the error, as a client with `lenient`
@@ -19,7 +19,7 @@ use straumr_http_core::{
     clippy::unwrap_in_result,
     reason = "The fixture request must encode before the response parser is exercised"
 )]
-fn client_head(pieces: &[&[u8]], lenient: bool) -> Result<Vec<(String, Vec<u8>)>, HttpError> {
+fn client_head(pieces: &[&[u8]], lenient: bool) -> Result<Vec<(String, Vec<u8>)>, PeerError> {
     let mut conn = ClientConn::new();
     conn.set_leniency(ClientLeniency::new().with_obs_fold_in_responses(lenient));
     conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())
@@ -49,7 +49,7 @@ fn client_head(pieces: &[&[u8]], lenient: bool) -> Result<Vec<(String, Vec<u8>)>
 fn client_head_every_split(
     input: &[u8],
     lenient: bool,
-) -> Result<Vec<(String, Vec<u8>)>, HttpError> {
+) -> Result<Vec<(String, Vec<u8>)>, PeerError> {
     let whole = client_head(&[input], lenient);
     let bytes: Vec<&[u8]> = input.chunks(1).collect();
     assert_eq!(
@@ -80,7 +80,7 @@ fn test_obs_fold_in_response_refused_by_default_replaced_when_lenient() {
         b"HTTP/1.1 200 OK\r\nX-Long: one,\r\n two,\r\n\tthree\r\nContent-Length: 0\r\n\r\n";
     assert_eq!(
         client_head_every_split(folded, false),
-        Err(HttpError::ObsFold)
+        Err(PeerError::ObsFold)
     );
     let fields = client_head_every_split(folded, true).expect("lenient");
     // Each fold's CR LF becomes two spaces; the continuation's own leading
@@ -94,22 +94,22 @@ fn test_obs_fold_in_response_refused_by_default_replaced_when_lenient() {
 /// T-6, T-8), and whitespace before the first field is still refused.
 #[test]
 fn test_obs_fold_leniency_tolerates_nothing_else() {
-    let cases: &[(&[u8], HttpError)] = &[
-        (b"HTTP/1.1 200 OK\r\n X: a\r\n\r\n", HttpError::ObsFold),
-        (b"HTTP/1.1 200 OK\r\nX: a\nY: b\r\n\r\n", HttpError::BareLf),
-        (b"HTTP/1.1 200 OK\r\nX: a\rb\r\n\r\n", HttpError::BareCr),
+    let cases: &[(&[u8], PeerError)] = &[
+        (b"HTTP/1.1 200 OK\r\n X: a\r\n\r\n", PeerError::ObsFold),
+        (b"HTTP/1.1 200 OK\r\nX: a\nY: b\r\n\r\n", PeerError::BareLf),
+        (b"HTTP/1.1 200 OK\r\nX: a\rb\r\n\r\n", PeerError::BareCr),
         (
             b"HTTP/1.1 200 OK\r\nX : a\r\n\r\n",
-            HttpError::WhitespaceBeforeColon,
+            PeerError::WhitespaceBeforeColon,
         ),
         (
             b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
-            HttpError::ConflictingFraming,
+            PeerError::ConflictingFraming,
         ),
         // A fold cannot hide a second Content-Length line from the check.
         (
             b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n x\r\nContent-Length: 2\r\n\r\n",
-            HttpError::InvalidContentLength,
+            PeerError::InvalidContentLength,
         ),
     ];
     for &(input, err) in cases {
@@ -131,7 +131,7 @@ fn test_obs_fold_leniency_keeps_the_field_line_budget() {
     conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())
         .unwrap();
     let _feed_result = conn.feed(b"HTTP/1.1 200 OK\r\nX: aaaaaa\r\n bbbbbbbb\r\n\r\n");
-    assert_eq!(conn.poll().unwrap_err(), HttpError::FieldLineTooLong);
+    assert_eq!(conn.poll().unwrap_err(), PeerError::FieldLineTooLong);
 }
 
 /// Requests are never parsed leniently: the server refuses every fold.
@@ -141,7 +141,7 @@ fn test_server_never_tolerates_obs_fold() {
         &[b"GET / HTTP/1.1\r\nHost: a\r\nX: a\r\n b\r\n\r\n"],
         Limits::new(),
     );
-    assert_eq!(events.last(), Some(&Ev::Err(HttpError::ObsFold)));
+    assert_eq!(events.last(), Some(&Ev::Err(PeerError::ObsFold)));
 }
 
 /// Interim heads are unfolded too, and the next head starts fresh.
@@ -166,11 +166,11 @@ fn test_h2_preface_at_connection_start_at_every_split() {
         let events = drive_server(&[a, b], Limits::new());
         assert_eq!(
             events.last(),
-            Some(&Ev::Err(HttpError::Http2Preface)),
+            Some(&Ev::Err(PeerError::Http2Preface)),
             "cut {cut}"
         );
     }
-    assert_eq!(HttpError::Http2Preface.status(), Some(505));
+    assert_eq!(PeerError::Http2Preface.status(), 505);
     // Below 24 bytes the connection waits rather than deciding.
     let mut conn = ServerConn::new();
     let _feed_result = conn.feed(&PREFACE[..20]);
@@ -195,10 +195,10 @@ fn test_h2_preface_only_at_connection_start() {
         matches!(events.first(), Some(Ev::Head { .. })),
         "{events:?}"
     );
-    assert_eq!(events.last(), Some(&Ev::Err(HttpError::UnsupportedVersion)));
+    assert_eq!(events.last(), Some(&Ev::Err(PeerError::UnsupportedVersion)));
     // A connection that ends inside a preface prefix is a normal EOF case.
     let events = drive_server(&[&PREFACE[..5]], Limits::new());
-    assert_eq!(events.last(), Some(&Ev::Err(HttpError::UnexpectedEof)));
+    assert_eq!(events.last(), Some(&Ev::Err(PeerError::UnexpectedEof)));
     // Empty input still closes cleanly.
     assert_eq!(drive_server(&[], Limits::new()).last(), Some(&Ev::Closed));
 }
@@ -297,12 +297,12 @@ fn test_forward_from_refuses_upgrades_and_reports_builder_errors() {
     );
     assert!(matches!(
         ClientConn::new().send_request(&req, &mut Vec::new()),
-        Err(HttpError::InvalidState(_))
+        Err(UsageError::InvalidState(_))
     ));
     let (_, req) = received(b"GET / HTTP/1.0\r\n\r\n");
     assert_eq!(
         ClientConn::new().send_request(&req, &mut Vec::new()),
-        Err(HttpError::MissingHost)
+        Err(UsageError::MissingHost)
     );
     let (_, req) = received(b"GET / HTTP/1.0\r\n\r\n");
     assert!(

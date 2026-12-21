@@ -1,8 +1,8 @@
 //! Body decoding (Content-Length, chunked, read-until-close) and encoding.
 
 use crate::{
-    BodyFraming,
-    error::HttpError,
+    BodyFraming, UsageError,
+    error::PeerError,
     grammar::{hex_value, is_ows, is_tchar, skip_ows, skip_value},
     limits::Limits,
     parse::scanner::{HeadKind, HeadScanner, Scan, find_line},
@@ -21,8 +21,9 @@ impl BodyToken {
     // A connection can move, be reset, or be replaced by another with
     // the same request count. Issue IDs only for streamed bodies and
     // refuse exhaustion before writing the head. Never recycle an ID.
-    pub(crate) fn issue() -> Result<Self, HttpError> {
-        const EXHAUSTED: HttpError = HttpError::InvalidState("body token space exhausted");
+    pub(crate) fn issue() -> Result<Self, UsageError> {
+        const EXHAUSTED: UsageError =
+            UsageError::InvalidState(crate::InvalidState::BodyTokenExhausted);
         #[cfg(target_has_atomic = "64")]
         {
             use core::sync::atomic::{AtomicU64, Ordering};
@@ -169,7 +170,7 @@ impl Decoder {
         trailers: &mut HeadScanner,
         report: bool,
         consume: &mut usize,
-    ) -> Result<Step, HttpError> {
+    ) -> Result<Step, PeerError> {
         let mode = if report {
             TrailerMode::Store
         } else {
@@ -191,7 +192,7 @@ impl Decoder {
         trailers: &mut HeadScanner,
         mode: TrailerMode,
         consume: &mut usize,
-    ) -> Result<Step, HttpError> {
+    ) -> Result<Step, PeerError> {
         let store = mode == TrailerMode::Store;
         loop {
             let input = unread.get(*consume..).unwrap_or(&[]);
@@ -205,7 +206,7 @@ impl Decoder {
                 State::Length { remaining } | State::ChunkData { remaining } => {
                     if input.is_empty() {
                         return if eof {
-                            Err(HttpError::UnexpectedEof)
+                            Err(PeerError::UnexpectedEof)
                         } else {
                             Ok(Step::NeedMore)
                         };
@@ -233,9 +234,9 @@ impl Decoder {
                     // Deliver up to the budget and refuse only the byte
                     // past it, so the events do not depend on how the input
                     // was split into reads.
-                    let room = limits.max_body().saturating_sub(self.total);
+                    let room = limits.max_body().0.saturating_sub(self.total);
                     if room == 0 {
-                        return Err(HttpError::BodyTooLarge);
+                        return Err(PeerError::BodyTooLarge);
                     }
                     let n = usize::try_from(room).unwrap_or(usize::MAX).min(input.len());
                     self.total += n as u64;
@@ -260,11 +261,11 @@ impl Decoder {
                             0,
                             &mut self.scan,
                             limits.max_chunk_line(),
-                            HttpError::ChunkLineTooLong,
+                            PeerError::ChunkLineTooLong,
                         )?
                         else {
                             return if eof {
-                                Err(HttpError::UnexpectedEof)
+                                Err(PeerError::UnexpectedEof)
                             } else {
                                 Ok(Step::NeedMore)
                             };
@@ -272,7 +273,7 @@ impl Decoder {
                         let (size, ext_len) = parse_chunk_line(&input[..end])?;
                         self.ext_bytes += ext_len;
                         if self.ext_bytes > limits.max_chunk_extension_bytes() {
-                            return Err(HttpError::ChunkExtensionsTooLarge);
+                            return Err(PeerError::ChunkExtensionsTooLarge);
                         }
                         *consume += self.scan;
                         size
@@ -288,8 +289,8 @@ impl Decoder {
                     self.total = self
                         .total
                         .checked_add(size)
-                        .filter(|&t| t <= limits.max_body())
-                        .ok_or(HttpError::BodyTooLarge)?;
+                        .filter(|&t| t <= limits.max_body().0)
+                        .ok_or(PeerError::BodyTooLarge)?;
                     self.state = State::ChunkData { remaining: size };
                 }
                 State::ChunkDataEnd => match input {
@@ -299,12 +300,12 @@ impl Decoder {
                     }
                     [] | [b'\r'] => {
                         return if eof {
-                            Err(HttpError::UnexpectedEof)
+                            Err(PeerError::UnexpectedEof)
                         } else {
                             Ok(Step::NeedMore)
                         };
                     }
-                    _ => return Err(HttpError::InvalidChunkTerminator),
+                    _ => return Err(PeerError::InvalidChunkTerminator),
                 },
                 State::Trailers => {
                     match trailers.advance(input, limits, HeadKind::Trailer, store)? {
@@ -323,7 +324,7 @@ impl Decoder {
                         }
                         Scan::Partial => {
                             return if eof {
-                                Err(HttpError::UnexpectedEof)
+                                Err(PeerError::UnexpectedEof)
                             } else {
                                 Ok(Step::NeedMore)
                             };
@@ -360,42 +361,42 @@ fn fast_chunk_size(input: &[u8]) -> Option<(u64, usize)> {
     None
 }
 
-pub(crate) fn parse_chunk_line(line: &[u8]) -> Result<(u64, usize), HttpError> {
+pub(crate) fn parse_chunk_line(line: &[u8]) -> Result<(u64, usize), PeerError> {
     let digits = line.iter().take_while(|b| b.is_ascii_hexdigit()).count();
     if digits == 0 || digits > MAX_CHUNK_DIGITS {
-        return Err(HttpError::InvalidChunkSize);
+        return Err(PeerError::InvalidChunkSize);
     }
     let mut size: u64 = 0;
     for &b in &line[..digits] {
-        let d = hex_value(b).ok_or(HttpError::InvalidChunkSize)?;
+        let d = hex_value(b).ok_or(PeerError::InvalidChunkSize)?;
         size = size
             .checked_mul(16)
             .and_then(|s| s.checked_add(u64::from(d)))
-            .ok_or(HttpError::InvalidChunkSize)?;
+            .ok_or(PeerError::InvalidChunkSize)?;
     }
     let mut rest = &line[digits..];
     if rest.first().is_some_and(|&b| b != b';' && !is_ows(b)) {
-        return Err(HttpError::InvalidChunkSize);
+        return Err(PeerError::InvalidChunkSize);
     }
     while !rest.is_empty() {
         rest = skip_ows(rest);
         let [b';', after @ ..] = rest else {
-            return Err(HttpError::InvalidChunkExtension);
+            return Err(PeerError::InvalidChunkExtension);
         };
         rest = skip_ows(after);
         let name_len = rest.iter().take_while(|&&b| is_tchar(b)).count();
         if name_len == 0 {
-            return Err(HttpError::InvalidChunkExtension);
+            return Err(PeerError::InvalidChunkExtension);
         }
         rest = &rest[name_len..];
         let after_bws = skip_ows(rest);
         if let [b'=', value @ ..] = after_bws {
-            rest = skip_value(skip_ows(value)).ok_or(HttpError::InvalidChunkExtension)?;
+            rest = skip_value(skip_ows(value)).ok_or(PeerError::InvalidChunkExtension)?;
         }
         // Whitespace that is not followed by another extension is not part
         // of the grammar.
         if !rest.is_empty() && skip_ows(rest).is_empty() {
-            return Err(HttpError::InvalidChunkExtension);
+            return Err(PeerError::InvalidChunkExtension);
         }
     }
     Ok((size, line.len() - digits))
@@ -423,12 +424,12 @@ impl BodyLength {
     ///
     /// # Errors
     ///
-    /// Returns [`HttpError::BodyLengthMismatch`] if the block exceeds the bytes left.
-    pub fn consume(&mut self, bytes: usize) -> Result<(), HttpError> {
+    /// Returns [`UsageError::BodyLengthMismatch`] if the block exceeds the bytes left.
+    pub fn consume(&mut self, bytes: usize) -> Result<(), UsageError> {
         self.0 = self
             .0
             .checked_sub(bytes as u64)
-            .ok_or(HttpError::BodyLengthMismatch)?;
+            .ok_or(UsageError::BodyLengthMismatch)?;
         Ok(())
     }
 
@@ -436,12 +437,12 @@ impl BodyLength {
     ///
     /// # Errors
     ///
-    /// Returns [`HttpError::BodyLengthMismatch`] if bytes are still owed.
-    pub fn finish(self) -> Result<(), HttpError> {
+    /// Returns [`UsageError::BodyLengthMismatch`] if bytes are still owed.
+    pub fn finish(self) -> Result<(), UsageError> {
         if self.0 == 0 {
             Ok(())
         } else {
-            Err(HttpError::BodyLengthMismatch)
+            Err(UsageError::BodyLengthMismatch)
         }
     }
 }
@@ -464,7 +465,7 @@ impl Encoder {
         &mut self,
         data: &[u8],
         out: &mut O,
-    ) -> Result<(), HttpError> {
+    ) -> Result<(), UsageError> {
         match self {
             Self::Length(length) => {
                 length.consume(data.len())?;
@@ -486,7 +487,7 @@ impl Encoder {
         Ok(())
     }
 
-    pub(crate) fn finish<O: Output + ?Sized>(&mut self, out: &mut O) -> Result<(), HttpError> {
+    pub(crate) fn finish<O: Output + ?Sized>(&mut self, out: &mut O) -> Result<(), UsageError> {
         match self {
             Self::Length(length) => length.finish(),
             Self::Chunked => {
@@ -537,7 +538,7 @@ mod tests {
             };
             fast += 1;
             let mut scan = 0;
-            let end = find_line(&line, 0, &mut scan, 8192, HttpError::ChunkLineTooLong)
+            let end = find_line(&line, 0, &mut scan, 8192, PeerError::ChunkLineTooLong)
                 .expect("an accepted line ends")
                 .expect("an accepted line is complete");
             assert_eq!(scan, len, "{line:?}");
@@ -560,7 +561,7 @@ mod tests {
         framing: BodyFraming,
         input: &[u8],
         limits: &Limits,
-    ) -> Result<Vec<u8>, HttpError> {
+    ) -> Result<Vec<u8>, PeerError> {
         let mut d = Decoder::new();
         d.start(framing);
         let mut trailers = HeadScanner::new();
@@ -585,7 +586,7 @@ mod tests {
                 // Reported trailers are consumed on the next step.
                 Step::Trailers => assert!(!trailers.fields.is_empty()),
                 Step::Done => return Ok(body),
-                Step::NeedMore => return Err(HttpError::UnexpectedEof),
+                Step::NeedMore => return Err(PeerError::UnexpectedEof),
             }
         }
     }
@@ -603,43 +604,43 @@ mod tests {
         assert_eq!(parse_chunk_line(b"0000000000000001"), Ok((1, 0)));
         assert_eq!(
             parse_chunk_line(b"00000000000000001"),
-            Err(HttpError::InvalidChunkSize)
+            Err(PeerError::InvalidChunkSize)
         );
         assert_eq!(parse_chunk_line(b"ffffffffffffffff"), Ok((u64::MAX, 0)));
-        assert_eq!(parse_chunk_line(b""), Err(HttpError::InvalidChunkSize));
-        assert_eq!(parse_chunk_line(b" 5"), Err(HttpError::InvalidChunkSize));
-        assert_eq!(parse_chunk_line(b"5x"), Err(HttpError::InvalidChunkSize));
-        assert_eq!(parse_chunk_line(b"0x5"), Err(HttpError::InvalidChunkSize));
+        assert_eq!(parse_chunk_line(b""), Err(PeerError::InvalidChunkSize));
+        assert_eq!(parse_chunk_line(b" 5"), Err(PeerError::InvalidChunkSize));
+        assert_eq!(parse_chunk_line(b"5x"), Err(PeerError::InvalidChunkSize));
+        assert_eq!(parse_chunk_line(b"0x5"), Err(PeerError::InvalidChunkSize));
         assert_eq!(
             parse_chunk_line(b"5 "),
-            Err(HttpError::InvalidChunkExtension)
+            Err(PeerError::InvalidChunkExtension)
         );
         assert_eq!(
             parse_chunk_line(b"5;"),
-            Err(HttpError::InvalidChunkExtension)
+            Err(PeerError::InvalidChunkExtension)
         );
         assert_eq!(
             parse_chunk_line(b"5;a="),
-            Err(HttpError::InvalidChunkExtension)
+            Err(PeerError::InvalidChunkExtension)
         );
         assert_eq!(
             parse_chunk_line(b"5;a=\"x"),
-            Err(HttpError::InvalidChunkExtension)
+            Err(PeerError::InvalidChunkExtension)
         );
         assert_eq!(
             parse_chunk_line(b"5;a b"),
-            Err(HttpError::InvalidChunkExtension)
+            Err(PeerError::InvalidChunkExtension)
         );
         assert_eq!(parse_chunk_line(b"5 ;a = b ;c"), Ok((5, 10)));
     }
 
     #[test]
     fn test_chunk_budget_checked_before_data() {
-        let limits = Limits::new().with_max_body(10);
+        let limits = Limits::new().with_max_body(crate::BodyLimit(10));
         let r = decode_all(BodyFraming::Chunked, b"b\r\n", &limits);
-        assert_eq!(r, Err(HttpError::BodyTooLarge));
+        assert_eq!(r, Err(PeerError::BodyTooLarge));
         let r = decode_all(BodyFraming::Chunked, b"5\r\n12345\r\n6\r\n", &limits);
-        assert_eq!(r, Err(HttpError::BodyTooLarge));
+        assert_eq!(r, Err(PeerError::BodyTooLarge));
         let r = decode_all(
             BodyFraming::Chunked,
             b"5\r\n12345\r\n5\r\n12345\r\n0\r\n\r\n",
@@ -651,19 +652,19 @@ mod tests {
     #[test]
     fn test_chunk_terminator_and_eof_errors() {
         let r = decode_all(BodyFraming::Chunked, b"1\r\naXY", &Limits::new());
-        assert_eq!(r, Err(HttpError::InvalidChunkTerminator));
+        assert_eq!(r, Err(PeerError::InvalidChunkTerminator));
         let r = decode_all(BodyFraming::Chunked, b"1\r\na\r", &Limits::new());
-        assert_eq!(r, Err(HttpError::UnexpectedEof));
+        assert_eq!(r, Err(PeerError::UnexpectedEof));
         let r = decode_all(BodyFraming::Length(5), b"abc", &Limits::new());
-        assert_eq!(r, Err(HttpError::UnexpectedEof));
+        assert_eq!(r, Err(PeerError::UnexpectedEof));
         let r = decode_all(BodyFraming::UntilClose, b"abc", &Limits::new());
         assert_eq!(r.as_deref(), Ok(&b"abc"[..]));
         let r = decode_all(
             BodyFraming::UntilClose,
             b"abc",
-            &Limits::new().with_max_body(2),
+            &Limits::new().with_max_body(crate::BodyLimit(2)),
         );
-        assert_eq!(r, Err(HttpError::BodyTooLarge));
+        assert_eq!(r, Err(PeerError::BodyTooLarge));
     }
 
     #[test]
@@ -682,10 +683,10 @@ mod tests {
         let mut e = Encoder::Length(BodyLength::new(3));
         assert_eq!(
             e.write(b"abcd", &mut out),
-            Err(HttpError::BodyLengthMismatch)
+            Err(UsageError::BodyLengthMismatch)
         );
         e.write(b"ab", &mut out).unwrap();
-        assert_eq!(e.finish(&mut out), Err(HttpError::BodyLengthMismatch));
+        assert_eq!(e.finish(&mut out), Err(UsageError::BodyLengthMismatch));
         e.write(b"c", &mut out).unwrap();
         assert_eq!(e.finish(&mut out), Ok(()));
     }

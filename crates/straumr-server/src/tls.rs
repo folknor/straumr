@@ -53,7 +53,6 @@ pub use stream::Stream;
 #[cfg(feature = "tokio")]
 pub type AsyncStream = straumr_tls::TlsStream<tokio::net::TcpStream>;
 
-use straumr_tls::ALPN_HTTP_11;
 const DAY: u64 = 86400;
 
 fn invalid(error: impl Into<Box<dyn Error + Send + Sync>>) -> io::Error {
@@ -326,13 +325,9 @@ fn prepare(builder: ConfigBuilder) -> io::Result<Arc<Config>> {
     if config.has_handshake_signer() {
         return Err(invalid("external signers are not supported"));
     }
-    if config.alpn_protocols().iter().any(|p| p != ALPN_HTTP_11) {
-        return Err(invalid("this server only speaks http/1.1"));
-    }
-    let mut builder = config.to_builder();
-    if config.alpn_protocols().is_empty() {
-        builder = builder.alpn(vec![ALPN_HTTP_11.to_vec()]);
-    }
+    let builder = config
+        .to_builder()
+        .alpn(crate::exchange::listener_alpn(config.alpn_protocols())?);
     // The streams never read early data. Accepting it would lose requests.
     let config = builder.max_early_data(0).build().map_err(invalid)?;
     Connection::server(&config).map_err(invalid)?;

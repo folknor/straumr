@@ -18,7 +18,7 @@
 //!                 head: Duration::from_secs(10),
 //!                 idle: None,
 //!             },
-//!             limits: Limits::new().with_max_body(u64::MAX),
+//!             limits: Limits::new().with_max_body(BodyLimit(u64::MAX)),
 //!             ..Default::default()
 //!         },
 //!         transport: straumr_server::TransportConfig {
@@ -76,6 +76,18 @@
 //! a body callback without running it.
 
 use crate::time::Deadline;
+
+/// The blocking handler returned a streaming or informational response.
+#[derive(Debug)]
+pub struct BufferedFinalRequired;
+
+impl std::fmt::Display for BufferedFinalRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("blocking driver requires a buffered final response")
+    }
+}
+impl std::error::Error for BufferedFinalRequired {}
+
 use crate::{
     BodyFraming, BodyLimit, RequestHead, Response, ServerConn,
     exchange::{
@@ -160,7 +172,7 @@ impl Default for Config {
                 max_pending: 0,
                 ..crate::Admission::default()
             },
-            collection_limit: BodyLimit(crate::Limits::new().max_body()),
+            collection_limit: crate::Limits::new().max_body(),
             body_timeout: crate::DEFAULT_UPLOAD_TIMEOUT,
             cancel_on_disconnect: false,
             disconnect_poll_interval: crate::NonZeroDuration::new(Duration::from_millis(5))
@@ -182,7 +194,7 @@ pub enum Decision<F = fn(Result<Vec<u8>, BodyError>) -> Response> {
 pub enum BodyError {
     Timeout,
     TooLarge,
-    Malformed(crate::HttpError),
+    Malformed(crate::PeerError),
     Io(io::Error),
     Invariant,
 }
@@ -376,9 +388,7 @@ impl Driver {
         let candidate = if response.body_bytes().is_none() || response.status() < 200 {
             Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                crate::HttpError::InvalidState(
-                    "blocking driver requires a buffered final response",
-                ),
+                BufferedFinalRequired,
             ))
         } else {
             Ok(response)
@@ -428,7 +438,7 @@ impl Driver {
         let start = self.io.now();
         let deadline = Deadline::new(start, config.body_timeout);
         self.io.phase(Phase::Body);
-        let budget = config.collection_limit.collection();
+        let budget = BodyBudget::collection(config.collection_limit);
         let body = if budget.admit(framing, None).is_err() {
             Err(BodyError::TooLarge)
         } else {

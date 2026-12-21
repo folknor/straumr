@@ -11,7 +11,7 @@
 //! # Examples
 //!
 //! ```
-//! use straumr_http::h2::hpack::huffman;
+//! use straumr_http_core::h2::hpack::huffman;
 //!
 //! let mut wire = Vec::new();
 //! huffman::encode(b"www.example.com", &mut wire);
@@ -22,7 +22,7 @@
 //! let mut text = Vec::new();
 //! huffman::decode(&wire, &mut text)?;
 //! assert_eq!(text, b"www.example.com");
-//! # Ok::<(), straumr_http::h2::HpackError>(())
+//! # Ok::<(), straumr_http_core::h2::HpackError>(())
 //! ```
 
 use alloc::vec::Vec;

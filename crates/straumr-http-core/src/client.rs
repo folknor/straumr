@@ -3,8 +3,8 @@
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 
 use crate::{
-    CloseReason, HandOff, Headers, HttpError, Limits, Method, Persistence, Progress, Request,
-    ResponseHead, TargetForm,
+    CloseReason, HandOff, Headers, Limits, Method, PeerError, Persistence, Progress, Request,
+    ResponseHead, TargetForm, UsageError,
     body::{BodyLength, BodyToken, Decoder, Encoder, Step},
     buffer::Buffer,
     fields::check_trailers,
@@ -59,10 +59,7 @@ impl UpgradeOffer {
 
 /// The error for sending a body the server declined (a final status in
 /// answer to `Expect: 100-continue`).
-const REFUSED: HttpError = HttpError::InvalidState(
-    "the server answered with a final status instead of 100 Continue; \
-     the body must not be sent",
-);
+const REFUSED: UsageError = UsageError::InvalidState(crate::InvalidState::UploadRefused);
 
 /// What a [`ClientConn`] has for the caller after [`poll`](ClientConn::poll).
 ///
@@ -180,13 +177,13 @@ impl core::fmt::Debug for ClientEvent<'_> {
 /// let _ = conn.feed(b"HTTP/1.1 200 OK\r\nX-Long: part one,\r\n part two\r\nContent-Length: 0\r\n\r\n");
 /// let ClientEvent::Response(resp) = conn.poll()? else { panic!() };
 /// assert_eq!(resp.header("x-long"), Some(&b"part one,   part two"[..]));
-/// # Ok::<(), straumr_http_core::HttpError>(())
+/// # Ok::<(), std::io::Error>(())
 /// ```
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ClientLeniency {
     /// Replace obs-folds in response fields with spaces instead of refusing
-    /// them with [`HttpError::ObsFold`].
+    /// them with [`PeerError::ObsFold`].
     pub obs_fold_in_responses: bool,
 }
 
@@ -326,14 +323,14 @@ struct InterimBudget {
 }
 
 impl InterimBudget {
-    fn charge(&mut self, len: usize, limits: &Limits) -> Result<(), HttpError> {
+    fn charge(&mut self, len: usize, limits: &Limits) -> Result<(), PeerError> {
         if self.count == limits.max_interim() {
-            return Err(HttpError::TooManyInterim);
+            return Err(PeerError::TooManyInterim);
         }
         self.count += 1;
         self.bytes = self.bytes.saturating_add(len);
         if self.bytes > limits.max_interim_bytes() {
-            return Err(HttpError::HeadersTooLarge);
+            return Err(PeerError::HeadersTooLarge);
         }
         Ok(())
     }
@@ -354,8 +351,7 @@ enum ReqWrite {
     Sent,
 }
 
-const INACTIVE_UPLOAD: HttpError =
-    HttpError::InvalidState("token does not identify an active request body");
+const INACTIVE_UPLOAD: UsageError = UsageError::InvalidState(crate::InvalidState::InactiveUpload);
 
 impl ReqWrite {
     fn resume(&mut self) -> bool {
@@ -367,7 +363,7 @@ impl ReqWrite {
         }
     }
 
-    fn encoder(&mut self, token: BodyToken) -> Result<&mut Encoder, HttpError> {
+    fn encoder(&mut self, token: BodyToken) -> Result<&mut Encoder, UsageError> {
         match self {
             Self::WaitingContinue(current, encoder) | Self::Streaming(current, encoder)
                 if *current == token =>
@@ -460,13 +456,13 @@ fn write_request(
     request: &Request,
     admission: Admission,
     out: &mut Vec<u8>,
-) -> Result<RequestPlan, HttpError> {
+) -> Result<RequestPlan, UsageError> {
     if !request.has_host {
-        return Err(HttpError::MissingHost);
+        return Err(UsageError::MissingHost);
     }
     if request.expect_continue && matches!(request.body, OutBody::Full(_)) {
-        return Err(HttpError::InvalidState(
-            "expect_continue needs a streamed body (content_length or chunked), sent after ClientEvent::Continue",
+        return Err(UsageError::InvalidState(
+            crate::InvalidState::ExpectNeedsStream,
         ));
     }
     let method = request.method_kind;
@@ -498,8 +494,8 @@ fn write_request(
         upload,
     };
     if matches!(admission, Admission::Pipeline) && !plan.pipelinable() {
-        return Err(HttpError::InvalidState(
-            "only idempotent requests with a full body and no CONNECT, upgrade or expectation can be pipelined",
+        return Err(UsageError::InvalidState(
+            crate::InvalidState::NotPipelinable,
         ));
     }
     out.extend_from_slice(request.method().as_bytes());
@@ -553,8 +549,8 @@ impl ClientConn {
     /// # Examples
     ///
     /// ```
-    /// let conn = straumr_http_core::ClientConn::with_limits(straumr_http_core::Limits::new().with_max_body(1 << 24));
-    /// assert_eq!(conn.limits().max_body(), 1 << 24);
+    /// let conn = straumr_http_core::ClientConn::with_limits(straumr_http_core::Limits::new().with_max_body(straumr_http_core::BodyLimit(1 << 24)));
+    /// assert_eq!(conn.limits().max_body().0, 1 << 24);
     /// ```
     #[must_use]
     pub fn with_limits(limits: Limits) -> Self {
@@ -659,7 +655,7 @@ impl ClientConn {
     }
 
     /// Records that the server closed its sending side: ends a body that
-    /// runs until close, or reports [`HttpError::UnexpectedEof`] mid-message.
+    /// runs until close, or reports [`PeerError::UnexpectedEof`] mid-message.
     /// No further requests can be sent. Keep polling for buffered responses
     /// to requests already sent.
     ///
@@ -703,24 +699,24 @@ impl ClientConn {
     /// # Errors
     ///
     /// - the first error recorded by the [`Request`] builder;
-    /// - [`HttpError::MissingHost`] when the request has no `host` header;
-    /// - [`HttpError::InvalidState`] when a request is outstanding and this
+    /// - [`UsageError::MissingHost`] when the request has no `host` header;
+    /// - [`UsageError::InvalidState`] when a request is outstanding and this
     ///   one cannot be pipelined (depth 1, depth full, or not idempotent with
     ///   a full body; see [`can_send`](Self::can_send)), when the connection
     ///   has reached EOF, closed or upgraded, when body tokens are exhausted,
     ///   or when an `expect_continue` request has a full body (it needs
     ///   `content_length` or `chunked`);
-    /// - [`HttpError::UnexpectedData`] when response bytes nobody asked for
+    /// - [`UsageError::UnexpectedData`] when response bytes nobody asked for
     ///   are buffered.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{ClientConn, HttpError, Request};
+    /// use straumr_http_core::{ClientConn, UsageError, Request};
     ///
     /// let mut conn = ClientConn::new();
     /// let mut out = Vec::new();
-    /// assert_eq!(conn.send_request(&Request::get("/"), &mut out), Err(HttpError::MissingHost));
+    /// assert_eq!(conn.send_request(&Request::get("/"), &mut out), Err(UsageError::MissingHost));
     /// conn.send_request(&Request::post("/f").header("host", "a").body(&b"xyz"[..]), &mut out).unwrap();
     /// assert_eq!(out, b"POST /f HTTP/1.1\r\nhost: a\r\ncontent-length: 3\r\n\r\nxyz");
     /// ```
@@ -728,7 +724,7 @@ impl ClientConn {
         &mut self,
         request: &Request,
         out: &mut Vec<u8>,
-    ) -> Result<Option<BodyToken>, HttpError> {
+    ) -> Result<Option<BodyToken>, UsageError> {
         if let Some(e) = request.error() {
             return Err(e);
         }
@@ -767,7 +763,7 @@ impl ClientConn {
     /// conn.send_request(&get("/1"), &mut out)?;
     /// conn.send_request(&get("/2"), &mut out)?;
     /// assert_eq!(conn.outstanding(), 2);
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     #[must_use]
     pub fn outstanding(&self) -> usize {
@@ -803,7 +799,7 @@ impl ClientConn {
     /// assert!(conn.can_send());
     /// conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())?;
     /// assert!(!conn.can_send());
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     #[must_use]
     pub fn can_send(&self) -> bool {
@@ -812,37 +808,34 @@ impl ClientConn {
 
     /// Classify a new request before considering its method or body.
     /// Unread bytes are only solicited while a response is outstanding.
-    fn admission(&self) -> Result<Admission, HttpError> {
+    fn admission(&self) -> Result<Admission, UsageError> {
         let idle = matches!(self.state, State::Idle) || self.settled();
         if idle && !self.buf.unread().is_empty() {
-            return Err(HttpError::UnexpectedData);
+            return Err(UsageError::UnexpectedData);
         }
         if self.buf.is_eof() {
-            return Err(HttpError::InvalidState("the connection has reached EOF"));
+            return Err(UsageError::InvalidState(crate::InvalidState::ReachedEof));
         }
         if idle {
             return Ok(Admission::Idle);
         }
         let State::Active(current, _) = &self.state else {
-            return Err(HttpError::InvalidState(
-                "the connection is closed or upgraded",
+            return Err(UsageError::InvalidState(
+                crate::InvalidState::ConnectionGone,
             ));
         };
-        if self.outstanding() >= usize::from(self.limits.pipeline_depth())
-            || !current.pipelinable()
+        if self.outstanding() >= usize::from(self.limits.pipeline_depth()) {
+            return Err(UsageError::InvalidState(crate::InvalidState::PipelineFull));
+        }
+        if !current.pipelinable()
             || !current.persistence.is_keep_alive()
             || self
                 .queue
                 .back()
                 .is_some_and(|tail| !tail.persistence.is_keep_alive())
         {
-            return Err(HttpError::InvalidState(
-                if self.limits.pipeline_depth() <= 1 {
-                    "a request is already outstanding (raise Limits::try_with_pipeline_depth to pipeline)"
-                } else {
-                    "pipelining needs room in the pipeline depth, idempotent requests, \
-                 every earlier body sent, and no close, upgrade, CONNECT, or expectation"
-                },
+            return Err(UsageError::InvalidState(
+                crate::InvalidState::NotPipelinable,
             ));
         }
         Ok(Admission::Pipeline)
@@ -862,7 +855,7 @@ impl ClientConn {
     /// conn.reset();
     /// assert_eq!(conn.progress(), Progress::Idle);
     /// assert!(conn.can_send());
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn reset(&mut self) {
         self.buf.reset();
@@ -898,7 +891,7 @@ impl ClientConn {
     /// let _ = conn.feed(b"HTTP/1.1 204 No Content\r\n\r\n");
     /// while !matches!(conn.poll()?, ClientEvent::Idle) {}
     /// assert!(conn.shrink_idle());
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn shrink_idle(&mut self) -> bool {
         if !matches!(self.state, State::Idle) {
@@ -913,7 +906,7 @@ impl ClientConn {
         freed
     }
 
-    fn upload(&mut self) -> Result<&mut ReqWrite, HttpError> {
+    fn upload(&mut self) -> Result<&mut ReqWrite, UsageError> {
         match &mut self.state {
             State::Active(current, _) => Ok(&mut current.upload),
             State::ReadClosed(upload) => Ok(upload),
@@ -927,8 +920,8 @@ impl ClientConn {
     ///
     /// # Errors
     ///
-    /// [`HttpError::BodyLengthMismatch`] past the declared length;
-    /// [`HttpError::InvalidState`] when the token is stale or foreign,
+    /// [`UsageError::BodyLengthMismatch`] past the declared length;
+    /// [`UsageError::InvalidState`] when the token is stale or foreign,
     /// or when the server answered an `expect_continue` request with a final
     /// status (the body must not be sent then).
     ///
@@ -950,7 +943,7 @@ impl ClientConn {
         token: BodyToken,
         data: &[u8],
         out: &mut Vec<u8>,
-    ) -> Result<(), HttpError> {
+    ) -> Result<(), UsageError> {
         let upload = self.upload()?;
         upload.encoder(token)?.write(data, out)?;
         upload.resume();
@@ -961,8 +954,8 @@ impl ClientConn {
     ///
     /// # Errors
     ///
-    /// [`HttpError::BodyLengthMismatch`] when fewer bytes than declared were
-    /// sent; [`HttpError::InvalidState`] when the token is stale or
+    /// [`UsageError::BodyLengthMismatch`] when fewer bytes than declared were
+    /// sent; [`UsageError::InvalidState`] when the token is stale or
     /// foreign, or when the server answered an `expect_continue` request
     /// with a final status (the body must not be sent then).
     ///
@@ -979,7 +972,7 @@ impl ClientConn {
     /// conn.end_body(token, &mut out).unwrap();
     /// assert!(out.ends_with(b"\r\n\r\nok"));
     /// ```
-    pub fn end_body(&mut self, token: BodyToken, out: &mut Vec<u8>) -> Result<(), HttpError> {
+    pub fn end_body(&mut self, token: BodyToken, out: &mut Vec<u8>) -> Result<(), UsageError> {
         self.end_body_with_trailers(token, &[], out)
     }
 
@@ -989,7 +982,7 @@ impl ClientConn {
     ///
     /// # Errors
     ///
-    /// [`HttpError::TrailerNotAllowed`] for a forbidden field or a body
+    /// [`UsageError::TrailerNotAllowed`] for a forbidden field or a body
     /// that is not chunked; the field errors of
     /// [`Request::header`]; otherwise as [`end_body`](Self::end_body).
     ///
@@ -1004,18 +997,18 @@ impl ClientConn {
     /// conn.send_body(token, b"data", &mut out)?;
     /// conn.end_body_with_trailers(token, &[("content-digest", b"sha-256=:x:")], &mut out)?;
     /// assert!(out.ends_with(b"0\r\ncontent-digest: sha-256=:x:\r\n\r\n"));
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn end_body_with_trailers(
         &mut self,
         token: BodyToken,
         trailers: &[(&str, &[u8])],
         out: &mut Vec<u8>,
-    ) -> Result<(), HttpError> {
+    ) -> Result<(), UsageError> {
         let upload = self.upload()?;
         let encoder = upload.encoder(token)?;
         if !trailers.is_empty() && *encoder != Encoder::Chunked {
-            return Err(HttpError::TrailerNotAllowed);
+            return Err(UsageError::TrailerNotAllowed);
         }
         if *encoder == Encoder::Chunked {
             push_last_chunk_with_trailers(out, trailers)?;
@@ -1031,26 +1024,26 @@ impl ClientConn {
     ///
     /// # Errors
     ///
-    /// Any [`HttpError`] parse error; the connection is then closed and must
+    /// Any [`PeerError`] parse error; the connection is then closed and must
     /// not be reused.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{ClientConn, HttpError, Request};
+    /// use straumr_http_core::{ClientConn, PeerError, Request};
     ///
     /// let mut conn = ClientConn::new();
     /// conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new()).unwrap();
     /// let _ = conn.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx");
-    /// assert_eq!(conn.poll().unwrap_err(), HttpError::DuplicateContentLength);
+    /// assert_eq!(conn.poll().unwrap_err(), PeerError::DuplicateContentLength);
     /// ```
-    pub fn poll(&mut self) -> Result<ClientEvent<'_>, HttpError> {
+    pub fn poll(&mut self) -> Result<ClientEvent<'_>, PeerError> {
         loop {
             match self.state {
                 State::Idle => {
                     if !self.buf.unread().is_empty() {
                         self.state = State::Closed;
-                        return Err(HttpError::UnexpectedData);
+                        return Err(PeerError::UnexpectedData);
                     }
                     if self.buf.is_eof() {
                         self.state = State::Closed;
@@ -1086,7 +1079,7 @@ impl ClientConn {
         }
     }
 
-    fn poll_head(&mut self) -> Result<ClientEvent<'_>, HttpError> {
+    fn poll_head(&mut self) -> Result<ClientEvent<'_>, PeerError> {
         loop {
             let start = self.buf.pin();
             let visible = if self.leniency.obs_fold_in_responses {
@@ -1107,7 +1100,7 @@ impl ClientConn {
                 .map_err(|e| self.fail(e))?;
             let len = match progress {
                 Scan::Partial if self.buf.is_eof() => {
-                    return Err(self.fail(HttpError::UnexpectedEof));
+                    return Err(self.fail(PeerError::UnexpectedEof));
                 }
                 Scan::Partial => return Ok(self.need_input()),
                 Scan::Done(len) => len,
@@ -1136,7 +1129,7 @@ impl ClientConn {
                 // have been offered. A handoff retires the HTTP upload.
                 let head = ResponseHead::new(self.buf.from(start), &self.scanner.fields, &info);
                 if kind == HandOff::Upgrade && !current.offer.switches_to_offered(head) {
-                    return Err(self.fail(HttpError::UnexpectedUpgrade));
+                    return Err(self.fail(PeerError::UnexpectedUpgrade));
                 }
                 self.state = State::Upgraded(info);
             } else if (100..200).contains(&info.status) {
@@ -1194,7 +1187,7 @@ impl ClientConn {
             State::Active(current, ResponsePhase::Complete(_)) if current.permits_next_response())
     }
 
-    fn poll_body(&mut self) -> Result<ClientEvent<'_>, HttpError> {
+    fn poll_body(&mut self) -> Result<ClientEvent<'_>, PeerError> {
         // A loop, not a recursive call, so the body path stays inlinable.
         loop {
             let mut framing_bytes = 0;
@@ -1243,7 +1236,7 @@ impl ClientConn {
         }
     }
 
-    fn fail(&mut self, e: HttpError) -> HttpError {
+    fn fail(&mut self, e: PeerError) -> PeerError {
         self.state = State::Failed;
         e
     }
@@ -1339,7 +1332,7 @@ impl ClientConn {
     /// assert_eq!(hints.status(), 103);
     /// assert_eq!(hints.header("link"), Some(&b"</a.css>; rel=preload"[..]));
     /// assert!(matches!(conn.poll()?, ClientEvent::Response(r) if r.status() == 204));
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn set_report_informational(&mut self, report: bool) {
         self.report_interim = report;
@@ -1368,7 +1361,7 @@ impl ClientConn {
     ///     }
     /// }
     /// assert!(saw);
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn set_report_trailers(&mut self, report: bool) {
         self.report_trailers = report;
@@ -1398,20 +1391,20 @@ impl ClientConn {
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{ClientConn, ClientLeniency, HttpError, Request};
+    /// use straumr_http_core::{ClientConn, ClientLeniency, PeerError, Request};
     ///
     /// let folded = b"HTTP/1.1 200 OK\r\nX: a\r\n b\r\nContent-Length: 0\r\n\r\n";
     /// let mut strict = ClientConn::new();
     /// strict.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())?;
     /// let _ = strict.feed(folded);
-    /// assert_eq!(strict.poll().unwrap_err(), HttpError::ObsFold);
+    /// assert_eq!(strict.poll().unwrap_err(), PeerError::ObsFold);
     ///
     /// let mut lenient = ClientConn::new();
     /// lenient.set_leniency(ClientLeniency::new().with_obs_fold_in_responses(true));
     /// lenient.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())?;
     /// let _ = lenient.feed(folded);
     /// assert!(lenient.poll().is_ok());
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn set_leniency(&mut self, leniency: ClientLeniency) {
         self.leniency = leniency;
@@ -1438,7 +1431,7 @@ impl ClientConn {
     /// assert!(!conn.is_waiting_for_continue());
     /// conn.send_body(token, b"data", &mut out)?;
     /// conn.end_body(token, &mut out)?;
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     #[must_use]
     pub fn is_waiting_for_continue(&self) -> bool {
@@ -1462,7 +1455,7 @@ impl ClientConn {
     /// let _ = conn.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
     /// while !matches!(conn.poll()?, ClientEvent::ResponseEnd) {}
     /// assert!(conn.is_reusable());
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     #[must_use]
     pub fn is_reusable(&self) -> bool {
@@ -1484,7 +1477,7 @@ impl ClientConn {
     /// assert_eq!(conn.progress(), Progress::Idle);
     /// conn.send_request(&Request::get("/").header("host", "a"), &mut Vec::new())?;
     /// assert_eq!(conn.progress(), Progress::AwaitingResponse);
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     #[must_use]
     pub fn progress(&self) -> Progress {
@@ -1567,18 +1560,18 @@ mod tests {
                 assert_eq!(conn.outstanding(), 0);
             } else {
                 conn.feed_eof();
-                assert_eq!(conn.poll().unwrap_err(), HttpError::UnexpectedEof);
+                assert_eq!(conn.poll().unwrap_err(), PeerError::UnexpectedEof);
                 assert_eq!(conn.outstanding(), 1);
             }
             assert!(!conn.is_waiting_for_continue());
             out.clear();
             assert!(matches!(
                 conn.send_body(token, b"x", &mut out),
-                Err(HttpError::InvalidState(_))
+                Err(UsageError::InvalidState(_))
             ));
             assert!(matches!(
                 conn.end_body(token, &mut out),
-                Err(HttpError::InvalidState(_))
+                Err(UsageError::InvalidState(_))
             ));
             assert!(out.is_empty());
         }
@@ -1604,11 +1597,11 @@ mod tests {
         conn.send_request(&get(), &mut Vec::new()).unwrap();
         let _taken = conn
             .feed(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: upgrade\r\n\r\n");
-        assert_eq!(conn.poll().unwrap_err(), HttpError::UnexpectedUpgrade);
+        assert_eq!(conn.poll().unwrap_err(), PeerError::UnexpectedUpgrade);
 
         let mut conn = ClientConn::new();
         let _taken = conn.feed(b"HTTP/1.1 200 OK\r\n\r\n");
-        assert_eq!(conn.poll().unwrap_err(), HttpError::UnexpectedData);
+        assert_eq!(conn.poll().unwrap_err(), PeerError::UnexpectedData);
     }
 
     /// T-21: a `101` switches only to a protocol the request offered (RFC
@@ -1633,7 +1626,7 @@ mod tests {
                     matches!(conn.poll(), Ok(ClientEvent::Upgraded))
                 }
                 Err(e) => {
-                    assert_eq!(e, HttpError::UnexpectedUpgrade);
+                    assert_eq!(e, PeerError::UnexpectedUpgrade);
                     false
                 }
                 other => panic!("unexpected {other:?}"),
@@ -1677,7 +1670,7 @@ mod tests {
         conn.send_request(&get(), &mut Vec::new()).unwrap();
         assert!(matches!(
             conn.send_request(&get(), &mut Vec::new()),
-            Err(HttpError::InvalidState(_))
+            Err(UsageError::InvalidState(_))
         ));
     }
 
@@ -1703,7 +1696,7 @@ mod tests {
         assert!(matches!(conn.end_body(token, &mut out), Ok(())));
         assert!(matches!(
             conn.end_body(token, &mut out),
-            Err(HttpError::InvalidState(_))
+            Err(UsageError::InvalidState(_))
         ));
     }
 
@@ -1712,6 +1705,6 @@ mod tests {
         let mut conn = ClientConn::new();
         conn.send_request(&get(), &mut Vec::new()).unwrap();
         conn.feed_eof();
-        assert_eq!(conn.poll().unwrap_err(), HttpError::UnexpectedEof);
+        assert_eq!(conn.poll().unwrap_err(), PeerError::UnexpectedEof);
     }
 }

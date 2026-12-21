@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 
 use proptest::prelude::*;
-use straumr_http_core::{HttpError, ServerConn, ServerEvent, Version};
+use straumr_http_core::{PeerError, ServerConn, ServerEvent, Version};
 
 #[derive(Debug, PartialEq, Eq)]
 struct Head {
@@ -29,7 +29,7 @@ struct Head {
 
 enum Ours {
     Head(Head),
-    Refused(HttpError),
+    Refused(PeerError),
     Incomplete,
 }
 
@@ -123,37 +123,37 @@ fn has_later_minor_version(input: &[u8]) -> bool {
 /// Refusals where http-net is stricter than httparse on purpose, each with
 /// the rule it enforces. An httparse-accepted input refused for any other
 /// reason is a failure.
-fn stricter_reason(e: HttpError) -> Option<&'static str> {
+fn stricter_reason(e: PeerError) -> Option<&'static str> {
     Some(match e {
-        HttpError::BareLf => {
+        PeerError::BareLf => {
             "LF must follow CR (RFC 9112 2.2 MAY accept; refused so every hop agrees on line ends)"
         }
-        HttpError::BareCr => "bare CR refused (RFC 9112 2.2)",
-        HttpError::MissingHost => "HTTP/1.1 requires Host (RFC 9112 3.2)",
-        HttpError::InvalidHost => "one valid Host (RFC 9112 3.2)",
-        HttpError::InvalidTarget => {
+        PeerError::BareCr => "bare CR refused (RFC 9112 2.2)",
+        PeerError::MissingHost => "HTTP/1.1 requires Host (RFC 9112 3.2)",
+        PeerError::InvalidHost => "one valid Host (RFC 9112 3.2)",
+        PeerError::InvalidTarget => {
             "target characters, %XX escapes, and the form the method allows (RFC 9112 3.2)"
         }
-        HttpError::InvalidContentLength => "Content-Length is 1*DIGIT (RFC 9112 6.3)",
-        HttpError::DuplicateContentLength => "a second Content-Length refused even when equal",
-        HttpError::ConflictingFraming => {
+        PeerError::InvalidContentLength => "Content-Length is 1*DIGIT (RFC 9112 6.3)",
+        PeerError::DuplicateContentLength => "a second Content-Length refused even when equal",
+        PeerError::ConflictingFraming => {
             "Content-Length with Transfer-Encoding refused (RFC 9112 6.1)"
         }
-        HttpError::InvalidTransferEncoding => {
+        PeerError::InvalidTransferEncoding => {
             "Transfer-Encoding must end in one chunked (RFC 9112 6.3)"
         }
-        HttpError::UnsupportedTransferEncoding => {
+        PeerError::UnsupportedTransferEncoding => {
             "codings other than chunked are not implemented (501)"
         }
-        HttpError::TransferEncodingInHttp10 => {
+        PeerError::TransferEncodingInHttp10 => {
             "Transfer-Encoding in HTTP/1.0 is faulty framing (RFC 9112 6.1)"
         }
-        HttpError::ObsFold => {
+        PeerError::ObsFold => {
             "obs-fold and whitespace before the first field refused (RFC 9112 5.2, 2.2)"
         }
-        HttpError::WhitespaceBeforeColon => "whitespace before the colon (RFC 9112 5.1 MUST)",
-        HttpError::BodyTooLarge => "declared body above max_body, refused on the header line",
-        HttpError::StartLineTooLong | HttpError::HeadersTooLarge | HttpError::TooManyHeaders => {
+        PeerError::WhitespaceBeforeColon => "whitespace before the colon (RFC 9112 5.1 MUST)",
+        PeerError::BodyTooLarge => "declared body above max_body, refused on the header line",
+        PeerError::StartLineTooLong | PeerError::HeadersTooLarge | PeerError::TooManyHeaders => {
             "configured budgets"
         }
         _ => return None,
@@ -165,7 +165,7 @@ enum Outcome {
     /// Both accepted the same head.
     Agreed,
     /// http-net refused a head httparse accepted, for a documented reason.
-    Stricter(HttpError),
+    Stricter(PeerError),
     /// http-net processed HTTP/1.2..1.9 as 1.1; httparse refused it.
     LaterMinor,
     /// Neither accepted a complete head.

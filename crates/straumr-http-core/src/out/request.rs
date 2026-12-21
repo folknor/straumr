@@ -10,7 +10,7 @@ use core::fmt;
 
 use super::{OutBody, body_debug};
 use crate::{
-    BodyFraming, HeaderValues, HttpError, ListElements, Method, RequestHead,
+    BodyFraming, HeaderValues, ListElements, Method, RequestHead, UsageError,
     fields::{check_request_field, check_upgrade_protocol},
     forward::ForwardPolicy,
     grammar::is_token,
@@ -48,7 +48,7 @@ pub struct Request {
     pub(crate) upgrade: bool,
     pub(crate) has_host: bool,
     pub(crate) expect_continue: bool,
-    error: Option<HttpError>,
+    error: Option<UsageError>,
 }
 
 impl Request {
@@ -68,9 +68,9 @@ impl Request {
         let method_kind = Method::from_bytes(method.as_bytes());
         let mut error = None;
         if !is_token(method.as_bytes()) {
-            error = Some(HttpError::InvalidMethod);
-        } else if let Err(e) = check_target(method_kind, target.as_bytes()) {
-            error = Some(e);
+            error = Some(UsageError::InvalidMethod);
+        } else if check_target(method_kind, target.as_bytes()).is_err() {
+            error = Some(UsageError::InvalidTarget);
         }
         Self {
             method: match method_kind.as_str() {
@@ -201,7 +201,7 @@ impl Request {
     ///
     /// Recorded and returned by
     /// [`ClientConn::send_request`](crate::ClientConn::send_request):
-    /// [`HttpError::InvalidState`] for an upgrade request (the upgrade is
+    /// [`UsageError::InvalidState`] for an upgrade request (the upgrade is
     /// hop-by-hop; a proxy tunnels it instead), and the builder errors of
     /// [`Request::new`] and [`Request::header`] (for example a missing or
     /// second `host` surfaces at send).
@@ -224,15 +224,15 @@ impl Request {
     /// upstream.send_body(token, bytes, &mut out)?;
     /// upstream.end_body(token, &mut out)?;
     /// assert!(out.ends_with(b"\r\n\r\nhi"));
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     #[must_use]
     pub fn forward_from(head: &RequestHead<'_>) -> Self {
         let mut request = Self::new(head.method_str(), head.target());
         if head.is_upgrade() {
             if request.error.is_none() {
-                request.error = Some(HttpError::InvalidState(
-                    "an upgrade request is hop-by-hop; tunnel it instead of forwarding it",
+                request.error = Some(UsageError::InvalidState(
+                    crate::InvalidState::UpgradeNotForwardable,
                 ));
             }
             return request;
@@ -255,7 +255,7 @@ impl Request {
 
     /// Adds a header field, validated as for [`crate::Response::header`], except
     /// that `te` is allowed on a request. A second `host`, or a `host` value
-    /// that is not `host[:port]`, is refused with [`HttpError::InvalidHost`].
+    /// that is not `host[:port]`, is refused with [`UsageError::InvalidHost`].
     ///
     /// # Examples
     ///
@@ -347,7 +347,7 @@ impl Request {
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{ClientConn, ClientEvent, HttpError, Request};
+    /// use straumr_http_core::{ClientConn, ClientEvent, UsageError, Request};
     ///
     /// let mut conn = ClientConn::new();
     /// let mut out = Vec::new();
@@ -356,10 +356,10 @@ impl Request {
     /// assert!(out.ends_with(b"expect: 100-continue\r\ncontent-length: 9\r\n\r\n"));
     /// let _ = conn.feed(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n");
     /// assert!(matches!(conn.poll()?, ClientEvent::Response(r) if r.status() == 413));
-    /// assert!(matches!(conn.send_body(token, b"too large", &mut out), Err(HttpError::InvalidState(_))));
+    /// assert!(matches!(conn.send_body(token, b"too large", &mut out), Err(UsageError::InvalidState(_))));
     /// assert!(matches!(conn.poll()?, ClientEvent::ResponseEnd));
     /// assert!(matches!(conn.poll()?, ClientEvent::Closed));
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     #[must_use]
     pub fn expect_continue(mut self) -> Self {
@@ -379,14 +379,14 @@ impl Request {
     /// [`ClientEvent::Upgraded`](crate::ClientEvent::Upgraded).
     ///
     /// `protocol` is a token or a `name/version` product token; anything
-    /// else is refused with [`HttpError::InvalidHeaderValue`]. `h2c` is
-    /// refused with [`HttpError::UpgradeNotOffered`]: RFC 9113 section 3.1
+    /// else is refused with [`UsageError::InvalidHeaderValue`]. `h2c` is
+    /// refused with [`UsageError::UpgradeNotOffered`]: RFC 9113 section 3.1
     /// deprecates the HTTP/2 upgrade.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{ClientConn, HttpError, Request};
+    /// use straumr_http_core::{ClientConn, UsageError, Request};
     ///
     /// let r = Request::get("/rpc").header("host", "a").upgrade("websocket");
     /// assert_eq!(r.header_value("upgrade"), Some(&b"websocket"[..]));
@@ -394,7 +394,7 @@ impl Request {
     /// let h2c = Request::get("/").header("host", "a").upgrade("h2c");
     /// assert_eq!(
     ///     ClientConn::new().send_request(&h2c, &mut Vec::new()),
-    ///     Err(HttpError::UpgradeNotOffered)
+    ///     Err(UsageError::UpgradeNotOffered)
     /// );
     /// ```
     #[must_use]
@@ -475,7 +475,7 @@ impl Request {
         self.fields.list(name)
     }
 
-    pub(crate) fn error(&self) -> Option<HttpError> {
+    pub(crate) fn error(&self) -> Option<UsageError> {
         self.error
     }
 
@@ -506,27 +506,27 @@ mod tests {
     fn test_request_validates_method_target_and_host() {
         assert_eq!(
             Request::new("G T", "/").error(),
-            Some(HttpError::InvalidMethod)
+            Some(UsageError::InvalidMethod)
         );
         assert_eq!(
             Request::get("no-slash").error(),
-            Some(HttpError::InvalidTarget)
+            Some(UsageError::InvalidTarget)
         );
         assert_eq!(
             Request::get("/")
                 .header("host", "a")
                 .header("Host", "b")
                 .error(),
-            Some(HttpError::InvalidHost)
+            Some(UsageError::InvalidHost)
         );
         assert_eq!(
             Request::get("/").header("host", "a b").error(),
-            Some(HttpError::InvalidHost)
+            Some(UsageError::InvalidHost)
         );
         assert!(Request::get("/").header("host", "a").has_host);
         assert_eq!(
             Request::get("/").upgrade("a b").error(),
-            Some(HttpError::InvalidHeaderValue)
+            Some(UsageError::InvalidHeaderValue)
         );
     }
 
@@ -541,7 +541,7 @@ mod tests {
             assert_eq!(r.method(), m);
             assert_eq!(r.error(), None);
         }
-        assert_eq!(Request::put("*").error(), Some(HttpError::InvalidTarget));
+        assert_eq!(Request::put("*").error(), Some(UsageError::InvalidTarget));
         assert_eq!(Request::head("/").method_kind, Method::Head);
     }
 
@@ -549,7 +549,7 @@ mod tests {
     fn test_upgrade_refuses_h2c_and_takes_product_tokens() {
         assert_eq!(
             Request::get("/").upgrade("h2c").error(),
-            Some(HttpError::UpgradeNotOffered)
+            Some(UsageError::UpgradeNotOffered)
         );
         assert!(Request::get("/").upgrade("websocket/13").upgrade);
     }

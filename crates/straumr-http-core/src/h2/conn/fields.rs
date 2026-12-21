@@ -11,7 +11,7 @@
 
 use alloc::vec::Vec;
 
-use crate::h1::{
+use crate::{
     FieldSpan, Limits, Method, OwnedRequestHead, Parsed, parse_request_head,
     status::{ResponseKind, response_kind},
 };
@@ -19,7 +19,7 @@ use crate::h1::{
 use super::error::Malformed;
 use crate::h2::hpack::{HeaderField, HeaderList};
 
-pub(crate) use straumr_http_core::fields::is_h2_connection_specific as is_connection_specific;
+pub(crate) use crate::fields::is_h2_connection_specific as is_connection_specific;
 
 /// The request's scheme.
 #[non_exhaustive]
@@ -260,7 +260,7 @@ pub(crate) fn map_request(
     slots.resize(list.len() + 2, FieldSpan::default());
     let parsed = match parse_request_head(synth, limits, slots) {
         Ok(Parsed::Complete { head, .. }) => head,
-        Ok(_) => return Err(Malformed::Http(crate::h1::HttpError::InvalidState("head"))),
+        Ok(_) => return Err(Malformed::Http(crate::PeerError::UnexpectedEof)),
         Err(e) => return Err(Malformed::Http(e)),
     };
     let view = parsed.view();
@@ -341,8 +341,7 @@ pub(super) fn check_response(
         check_regular(&f)?;
         // RFC 9110 section 9.3.6 ignores Content-Length on a tunnel.
         if f.name == b"content-length" && !matches!(status, Some((_, ResponseKind::HandOff(_)))) {
-            let n = straumr_http_core::grammar::parse_decimal(f.value)
-                .ok_or(Malformed::ContentLength)?;
+            let n = crate::grammar::parse_decimal(f.value).ok_or(Malformed::ContentLength)?;
             if content_length.replace(n).is_some() {
                 return Err(Malformed::ContentLength);
             }
@@ -406,7 +405,7 @@ mod tests {
         assert_eq!(h.query(), Some("b=c"));
         assert_eq!(h.host(), Some("example.com"));
         assert_eq!(h.header_str("accept"), Some("*/*"));
-        assert_eq!(h.framing(), crate::h1::BodyFraming::None);
+        assert_eq!(h.framing(), crate::BodyFraming::None);
         assert_eq!(m.scheme, Some(Scheme::Https));
         assert_eq!(m.method, Method::Get);
     }
@@ -414,9 +413,9 @@ mod tests {
     #[test]
     fn test_body_framing_is_truthful() {
         let m = map(&with(&[]), false).unwrap();
-        assert_eq!(m.head.view().framing(), crate::h1::BodyFraming::Chunked);
+        assert_eq!(m.head.view().framing(), crate::BodyFraming::Chunked);
         let m = map(&with(&[(b"content-length", b"5")]), false).unwrap();
-        assert_eq!(m.head.view().framing(), crate::h1::BodyFraming::Length(5));
+        assert_eq!(m.head.view().framing(), crate::BodyFraming::Length(5));
         assert_eq!(m.content_length, Some(5));
         assert_eq!(
             map(&with(&[(b"content-length", b"5")]), true).err(),

@@ -11,7 +11,7 @@ pub const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 ///
 /// [`ServerConn`](crate::ServerConn) checks this at the start of every
 /// connection and refuses the preface with
-/// [`HttpError::Http2Preface`](crate::HttpError::Http2Preface); a driver
+/// [`PeerError::Http2Preface`](crate::PeerError::Http2Preface); a driver
 /// that accepts prior-knowledge HTTP/2 (behind a trusted proxy only) checks
 /// it first and routes the connection to an HTTP/2 engine.
 ///

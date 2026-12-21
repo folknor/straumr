@@ -469,7 +469,7 @@ impl<W: Wire> io::Write for Sink<'_, W> {
 }
 /// For a producer that announced an empty body.
 struct Nothing {
-    error: Option<crate::HttpError>,
+    error: Option<crate::UsageError>,
 }
 impl io::Write for Nothing {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {

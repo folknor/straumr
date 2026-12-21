@@ -241,7 +241,7 @@ impl Connection<Client> {
                 return Err(SendError::Field(e));
             }
             if lower == b"content-length" {
-                let length = straumr_http_core::grammar::parse_decimal(value);
+                let length = crate::grammar::parse_decimal(value);
                 if send_length.is_some() || length.is_none() {
                     self.scratch_fields = names;
                     self.scratch_spans = spans;
@@ -308,7 +308,7 @@ impl Connection<Client> {
 /// # Examples
 ///
 /// ```
-/// use straumr_http::h2::{conn::{RequestParts, Scheme}, hpack::HeaderField};
+/// use straumr_http_core::h2::{conn::{RequestParts, Scheme}, hpack::HeaderField};
 ///
 /// let head = RequestParts {
 ///     method: "GET",

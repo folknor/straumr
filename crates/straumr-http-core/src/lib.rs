@@ -1,3 +1,5 @@
+//! HTTP/2 framing, HPACK and connection engines live in [`h2`].
+//!
 //! The HTTP/1.1 message layer straumr's server and client share, without
 //! I/O: the RFC 9110 field grammar, methods, status codes, versions, header
 //! and limit types, head parsing and framing (RFC 9112), chunked bodies,
@@ -25,17 +27,18 @@
 //!     }
 //! }
 //! assert!(out.starts_with(b"HTTP/1.1 200 OK\r\n"));
-//! # Ok::<(), straumr_http_core::HttpError>(())
+//! # Ok::<(), std::io::Error>(())
 //! ```
 #![forbid(unsafe_code)]
 extern crate alloc;
 
-/// Default TCP keepalive idle interval used by HTTP-family drivers.
-pub const DEFAULT_TCP_KEEPALIVE: core::time::Duration = core::time::Duration::from_secs(60);
+pub mod h2;
 
 mod body;
 mod buffer;
 mod chunked;
+mod coding;
+pub use coding::ContentCoding;
 #[cfg(feature = "client")]
 mod client;
 mod date;
@@ -54,6 +57,8 @@ mod raw;
 mod redact;
 mod server;
 pub mod status;
+#[cfg(all(test, feature = "client"))]
+mod wipe_growth;
 mod wire;
 mod write;
 
@@ -61,11 +66,11 @@ pub use body::{BodyLength, BodyToken};
 pub use chunked::{ChunkStep, ChunkedDecoder};
 #[cfg(feature = "client")]
 pub use client::{ClientConn, ClientEvent, ClientLeniency};
-pub use date::{DateCache, HttpDate};
-pub use error::HttpError;
+pub use date::{DateCache, HttpDate, RetryAfter};
+pub use error::{InvalidState, PeerError, UsageError};
 pub use forward::is_hop_by_hop;
 pub use headers::{HeaderValues, Headers, ListElements};
-pub use limits::{InvalidLimit, Limits};
+pub use limits::{BodyLimit, InvalidLimit, LimitKind, Limits};
 pub use method::{Method, MethodSet};
 #[cfg(feature = "client")]
 pub use out::request::Request;
@@ -98,7 +103,8 @@ const _: () = {
     assert::<Headers<'_>>();
     assert::<HeaderValues<'_, '_>>();
     assert::<ChunkedDecoder>();
-    assert::<HttpError>();
+    assert::<PeerError>();
+    assert::<UsageError>();
     assert::<Limits>();
     assert::<Method>();
     assert::<MethodSet>();

@@ -121,7 +121,7 @@ impl Default for ClientLimits {
             request_field_bytes: MAX_REQUEST_FIELD_BYTES,
             h1_response_head_bytes: MAX_H1_RESPONSE_HEAD_BYTES,
             h1_response_fields: 100,
-            interim: crate::h1::Limits::new().max_interim(),
+            interim: straumr_http_core::Limits::new().max_interim(),
             h2_response_header_list_size: MAX_H2_RESPONSE_HEADER_LIST_SIZE,
             h1_read_ahead: H1_READ_AHEAD,
             h2_streams: 32,

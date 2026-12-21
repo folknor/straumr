@@ -3,7 +3,7 @@
 
 use super::scanner::Span;
 use crate::headers::FieldBlock;
-use crate::{HttpError, Limits, ParsedRequest, fields::validate_field, grammar::is_token};
+use crate::{Limits, ParsedRequest, PeerError, fields::check_field_parts, grammar::is_token};
 #[cfg(feature = "client")]
 use crate::{Method, ParsedResponse};
 
@@ -29,9 +29,9 @@ impl HeadBuffer {
         target: &str,
         headers: impl IntoIterator<Item = (&'h str, &'h [u8])>,
         max_bytes: usize,
-    ) -> Result<ParsedRequest<'_>, HttpError> {
+    ) -> Result<ParsedRequest<'_>, PeerError> {
         if !is_token(method.as_bytes()) {
-            return Err(HttpError::InvalidMethod);
+            return Err(PeerError::InvalidMethod);
         }
         let start = self.build(
             &[method.as_bytes(), b" ", target.as_bytes(), b" HTTP/1.1"],
@@ -42,7 +42,7 @@ impl HeadBuffer {
             &self.block.bytes,
             start,
             &self.block.fields,
-            &Limits::new().with_max_body(u64::MAX),
+            &Limits::new().with_max_body(crate::BodyLimit(u64::MAX)),
         )
     }
 
@@ -59,14 +59,14 @@ impl HeadBuffer {
         status: u16,
         headers: impl IntoIterator<Item = (&'h str, &'h [u8])>,
         max_bytes: usize,
-    ) -> Result<ParsedResponse<'_>, HttpError> {
+    ) -> Result<ParsedResponse<'_>, PeerError> {
         let line = format!("HTTP/1.1 {status} ");
         let start = self.build(&[line.as_bytes()], headers, max_bytes)?;
         ParsedResponse::interpret(
             &self.block.bytes,
             start,
             &self.block.fields,
-            &Limits::new().with_max_body(u64::MAX),
+            &Limits::new().with_max_body(crate::BodyLimit(u64::MAX)),
             method,
         )
     }
@@ -76,24 +76,26 @@ impl HeadBuffer {
         line: &[&[u8]],
         headers: impl IntoIterator<Item = (&'h str, &'h [u8])>,
         max_bytes: usize,
-    ) -> Result<Span, HttpError> {
+    ) -> Result<Span, PeerError> {
         self.block.clear();
         // Keep all offsets representable, including the terminating CRLF.
         let limit = max_bytes.min(2 * crate::limits::HARD_CAP);
         for part in line {
             if part.len() > limit - self.block.bytes.len() {
-                return Err(HttpError::HeadersTooLarge);
+                return Err(PeerError::HeadersTooLarge);
             }
             self.block.bytes.extend_from_slice(part);
         }
         let end = self.block.bytes.len();
         if limit - end < 4 {
-            return Err(HttpError::HeadersTooLarge);
+            return Err(PeerError::HeadersTooLarge);
         }
         self.block.bytes.extend_from_slice(b"\r\n");
         for (name, value) in headers {
-            validate_field(name, value)?;
-            self.block.push(name, value, limit - 2)?;
+            check_field_parts(name, value)?;
+            self.block
+                .push(name, value, limit - 2)
+                .map_err(|_| PeerError::HeadersTooLarge)?;
         }
         self.block.bytes.extend_from_slice(b"\r\n");
         Ok(Span::new(0, end))

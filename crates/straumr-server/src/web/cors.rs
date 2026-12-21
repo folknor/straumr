@@ -2,7 +2,7 @@
 use super::headers::{invalid, unique};
 use crate::{RequestHead, Response};
 use std::io;
-use straumr_http_core::grammar::is_token;
+use straumr_http_core::grammar::{is_token, list_members};
 
 pub(super) fn preflight(h: &RequestHead<'_>) -> Option<Response> {
     if h.method_str() != "OPTIONS"
@@ -16,7 +16,7 @@ pub(super) fn preflight(h: &RequestHead<'_>) -> Option<Response> {
         let headers = unique(h, "access-control-request-headers")?;
         if !is_token(method.as_bytes())
             || unique(h, "origin")?.is_none_or(str::is_empty)
-            || headers.is_some_and(|v| !v.split(',').all(|v| is_token(v.trim_ascii().as_bytes())))
+            || headers.is_some_and(|v| !list_members(v.as_bytes()).all(is_token))
         {
             return Err(invalid());
         }

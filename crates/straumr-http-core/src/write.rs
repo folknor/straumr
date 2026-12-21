@@ -14,7 +14,7 @@ use crate::{
     Response,
     body::BodyToken,
     date::HttpDate,
-    error::HttpError,
+    error::UsageError,
     redact::{FieldName, FieldValue},
     server::ServerConn,
 };
@@ -257,10 +257,10 @@ impl ServerConn {
     /// As [`respond`](Self::respond), with the field errors of
     /// [`Response::header`] for `fields` and those of
     /// [`Response::switching_protocols`] for `upgrade`
-    /// ([`HttpError::InvalidHeaderValue`] when it is not a protocol token,
-    /// [`HttpError::UpgradeNotOffered`] for `h2c` or a protocol the request
+    /// ([`UsageError::InvalidHeaderValue`] when it is not a protocol token,
+    /// [`UsageError::UpgradeNotOffered`] for `h2c` or a protocol the request
     /// did not offer). An `upgrade` on a status other than `101`, or a
-    /// `101` without one, is [`HttpError::InvalidState`]. Nothing is written
+    /// `101` without one, is [`UsageError::InvalidState`]. Nothing is written
     /// on error.
     ///
     /// # Examples
@@ -280,7 +280,7 @@ impl ServerConn {
     /// assert_eq!(plan, BodyPlan::Raw);
     /// assert_eq!(out, b"HTTP/1.1 200 OK\r\ncontent-length: 14\r\ncontent-type: text/javascript\r\n\r\n");
     /// out.extend_from_slice(body); // or one vectored write of both
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     ///
     /// ```
@@ -295,14 +295,14 @@ impl ServerConn {
     /// conn.send_body(token, b"line\n", &mut out)?;
     /// conn.end_body_with_trailers(token, &[], &mut out)?;
     /// assert!(out.ends_with(b"5\r\nline\n\r\n0\r\n\r\n"));
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn write_head<O: Output + ?Sized>(
         &mut self,
         head: &ResponseHeadRef<'_>,
         date: Option<&HttpDate>,
         out: &mut O,
-    ) -> Result<BodyPlan, HttpError> {
+    ) -> Result<BodyPlan, UsageError> {
         self.start_response(head, date.map(HttpDate::as_bytes).map(|d| &d[..]), out)
     }
 
@@ -344,14 +344,14 @@ impl ServerConn {
     /// conn.respond_into(&Response::text(200, "hi"), None, &mut slab)?;
     /// assert!(!slab.overflow);
     /// assert!(slab.buf[..slab.len].ends_with(b"\r\n\r\nhi"));
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn respond_into<O: Output + ?Sized>(
         &mut self,
         response: &Response,
         date: Option<&HttpDate>,
         out: &mut O,
-    ) -> Result<BodyPlan, HttpError> {
+    ) -> Result<BodyPlan, UsageError> {
         self.respond_dated(response, date.map(|d| &d.as_bytes()[..]), out)
     }
 }
@@ -361,7 +361,7 @@ mod tests {
     use alloc::vec;
 
     use super::*;
-    use crate::{HttpError, ServerEvent};
+    use crate::{ServerEvent, UsageError};
 
     fn conn_after(request: &[u8]) -> ServerConn {
         let mut conn = ServerConn::new();
@@ -404,7 +404,7 @@ mod tests {
         let head = ResponseHeadRef::new(304, &[], OutgoingBody::Full(1));
         assert_eq!(
             conn.write_head(&head, None, &mut Vec::new()),
-            Err(HttpError::BodyNotAllowed)
+            Err(UsageError::BodyNotAllowed)
         );
     }
 
@@ -413,12 +413,15 @@ mod tests {
         for (fields, err) in [
             (
                 &[("content-length", &b"5"[..])][..],
-                HttpError::ReservedHeader,
+                UsageError::ReservedHeader,
             ),
-            (&[("bad name", &b"x"[..])][..], HttpError::InvalidHeaderName),
-            (&[("x", &b"a\r\nb"[..])][..], HttpError::BareCr),
-            (&[("x", &b" pad"[..])][..], HttpError::InvalidHeaderValue),
-            (&[("te", &b"trailers"[..])][..], HttpError::ReservedHeader),
+            (
+                &[("bad name", &b"x"[..])][..],
+                UsageError::InvalidHeaderName,
+            ),
+            (&[("x", &b"a\r\nb"[..])][..], UsageError::BareCr),
+            (&[("x", &b" pad"[..])][..], UsageError::InvalidHeaderValue),
+            (&[("te", &b"trailers"[..])][..], UsageError::ReservedHeader),
         ] {
             let mut conn = conn_after(GET);
             let mut out = Vec::new();
@@ -443,28 +446,28 @@ mod tests {
         let mut head = ResponseHeadRef::new(101, &[], OutgoingBody::Empty);
         assert!(matches!(
             conn.write_head(&head, None, &mut out),
-            Err(HttpError::InvalidState(_))
+            Err(UsageError::InvalidState(_))
         ));
         head.upgrade = Some("irc");
         assert_eq!(
             conn.write_head(&head, None, &mut out),
-            Err(HttpError::UpgradeNotOffered)
+            Err(UsageError::UpgradeNotOffered)
         );
         head.upgrade = Some("h2c");
         assert_eq!(
             conn.write_head(&head, None, &mut out),
-            Err(HttpError::UpgradeNotOffered)
+            Err(UsageError::UpgradeNotOffered)
         );
         head.upgrade = Some("a b");
         assert_eq!(
             conn.write_head(&head, None, &mut out),
-            Err(HttpError::InvalidHeaderValue)
+            Err(UsageError::InvalidHeaderValue)
         );
         let mut on_200 = ResponseHeadRef::new(200, &[], OutgoingBody::Empty);
         on_200.upgrade = Some("websocket");
         assert!(matches!(
             conn.write_head(&on_200, None, &mut out),
-            Err(HttpError::InvalidState(_))
+            Err(UsageError::InvalidState(_))
         ));
         assert!(out.is_empty());
         head.upgrade = Some("WebSocket");
@@ -523,15 +526,15 @@ mod tests {
         out.clear();
         assert!(matches!(
             conn.send_body(first, b"late", &mut out),
-            Err(HttpError::InvalidState(_))
+            Err(UsageError::InvalidState(_))
         ));
         assert!(matches!(
             conn.end_body(first, &mut out),
-            Err(HttpError::InvalidState(_))
+            Err(UsageError::InvalidState(_))
         ));
         assert!(matches!(
             conn.end_body_with_trailers(first, &[("x-late", b"1")], &mut out),
-            Err(HttpError::InvalidState(_))
+            Err(UsageError::InvalidState(_))
         ));
         assert!(out.is_empty());
         assert_eq!(conn.requests_served(), 1);
@@ -553,8 +556,8 @@ mod tests {
         };
         let mut pending = conn.response_body_length().unwrap();
         pending.consume(2).unwrap();
-        assert_eq!(pending.finish(), Err(HttpError::BodyLengthMismatch));
-        assert_eq!(pending.consume(2), Err(HttpError::BodyLengthMismatch));
+        assert_eq!(pending.finish(), Err(UsageError::BodyLengthMismatch));
+        assert_eq!(pending.consume(2), Err(UsageError::BodyLengthMismatch));
         assert_eq!(pending.remaining(), 1);
         assert_eq!(conn.response_body_length().unwrap().remaining(), 3);
         conn.send_body(token, b"ab", &mut out).unwrap();
@@ -588,7 +591,7 @@ mod tests {
         for token in [old, foreign] {
             assert!(matches!(
                 conn.send_body(token, b"x", &mut out),
-                Err(HttpError::InvalidState(_))
+                Err(UsageError::InvalidState(_))
             ));
             assert!(!conn.length_reached());
         }
@@ -596,7 +599,7 @@ mod tests {
         for token in [old, foreign] {
             assert!(matches!(
                 conn.end_body(token, &mut out),
-                Err(HttpError::InvalidState(_))
+                Err(UsageError::InvalidState(_))
             ));
         }
         conn.end_body(current, &mut out).unwrap();
@@ -615,7 +618,7 @@ mod tests {
         };
         assert!(matches!(
             conn.send_body(token, b"x", &mut out),
-            Err(HttpError::InvalidState(_))
+            Err(UsageError::InvalidState(_))
         ));
         let head = ResponseHeadRef::new(200, &[], OutgoingBody::Length(3));
         let BodyPlan::Stream(token) = conn.write_head(&head, None, &mut out).unwrap() else {
@@ -623,17 +626,17 @@ mod tests {
         };
         assert!(matches!(
             conn.write_head(&head, None, &mut out),
-            Err(HttpError::InvalidState(_))
+            Err(UsageError::InvalidState(_))
         ));
         conn.send_body(token, b"ab", &mut out).unwrap();
         assert_eq!(
             conn.end_body_with_trailers(token, &[], &mut out),
-            Err(HttpError::BodyLengthMismatch)
+            Err(UsageError::BodyLengthMismatch)
         );
         conn.send_body(token, b"c", &mut out).unwrap();
         assert_eq!(
             conn.end_body_with_trailers(token, &[("x", b"1")], &mut out),
-            Err(HttpError::TrailerNotAllowed)
+            Err(UsageError::TrailerNotAllowed)
         );
         conn.end_body_with_trailers(token, &[], &mut out).unwrap();
         assert!(out.ends_with(b"\r\n\r\nabc"));

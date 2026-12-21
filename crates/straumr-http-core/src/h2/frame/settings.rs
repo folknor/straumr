@@ -15,7 +15,7 @@ use crate::h2::error::FrameError;
 /// # Examples
 ///
 /// ```
-/// use straumr_http::h2::frame::SettingId;
+/// use straumr_http_core::h2::frame::SettingId;
 ///
 /// assert_eq!(SettingId::MAX_FRAME_SIZE.value(), 0x5);
 /// assert_eq!(format!("{:?}", SettingId::new(0x5)), "MAX_FRAME_SIZE");
@@ -64,7 +64,7 @@ impl SettingId {
     /// # Examples
     ///
     /// ```
-    /// use straumr_http::h2::frame::SettingId;
+    /// use straumr_http_core::h2::frame::SettingId;
     ///
     /// assert!(SettingId::MAX_FRAME_SIZE.check(16_384).is_ok());
     /// assert!(SettingId::MAX_FRAME_SIZE.check(16_383).is_err());
@@ -112,7 +112,7 @@ impl fmt::Debug for SettingId {
 /// # Examples
 ///
 /// ```
-/// use straumr_http::h2::frame::{SettingId, Settings};
+/// use straumr_http_core::h2::frame::{SettingId, Settings};
 ///
 /// let payload = [0, 0x3, 0, 0, 0, 100, 0, 0x4, 0, 1, 0, 0];
 /// let s = Settings::from_payload(&payload)?;
@@ -122,7 +122,7 @@ impl fmt::Debug for SettingId {
 ///     [(SettingId::MAX_CONCURRENT_STREAMS, 100), (SettingId::INITIAL_WINDOW_SIZE, 65_536)]
 /// );
 /// assert!(Settings::from_payload(&payload[..5]).is_err());
-/// # Ok::<(), straumr_http::h2::FrameError>(())
+/// # Ok::<(), straumr_http_core::h2::FrameError>(())
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Settings<'a> {
@@ -242,7 +242,7 @@ impl ExactSizeIterator for SettingsIter<'_> {}
 /// # Examples
 ///
 /// ```
-/// use straumr_http::h2::frame::{self, Decoded, Frame, SettingId};
+/// use straumr_http_core::h2::frame::{self, Decoded, Frame, SettingId};
 ///
 /// let mut out = Vec::new();
 /// frame::settings_frame(&[(SettingId::MAX_CONCURRENT_STREAMS, 100)], 16_384, &mut out)?;
@@ -250,7 +250,7 @@ impl ExactSizeIterator for SettingsIter<'_> {}
 ///     panic!()
 /// };
 /// assert_eq!(s.iter().next(), Some((SettingId::MAX_CONCURRENT_STREAMS, 100)));
-/// # Ok::<(), straumr_http::h2::FrameError>(())
+/// # Ok::<(), straumr_http_core::h2::FrameError>(())
 /// ```
 pub fn settings_frame(
     params: &[(SettingId, u32)],
@@ -292,13 +292,13 @@ pub fn settings_frame(
 /// # Examples
 ///
 /// ```
-/// use straumr_http::h2::frame::{SettingValues, Settings};
+/// use straumr_http_core::h2::frame::{SettingValues, Settings};
 ///
 /// let mut peer = SettingValues::default();
 /// assert_eq!(peer.initial_window_size, 65_535);
 /// peer.apply(&Settings::from_payload(&[0, 0x4, 0, 0, 0x10, 0])?);
 /// assert_eq!(peer.initial_window_size, 4096);
-/// # Ok::<(), straumr_http::h2::FrameError>(())
+/// # Ok::<(), straumr_http_core::h2::FrameError>(())
 /// ```
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -15,8 +15,8 @@ use std::{
 };
 
 use straumr_http_core::{
-    BodyPlan, ChunkStep, ChunkedDecoder, ClientConn, ClientEvent, FieldSpan, HttpDate, HttpError,
-    Limits, Method, OutgoingBody, Parsed, Request, Response, ResponseHeadRef, ServerConn,
+    BodyPlan, ChunkStep, ChunkedDecoder, ClientConn, ClientEvent, FieldSpan, HttpDate, Limits,
+    Method, OutgoingBody, Parsed, PeerError, Request, Response, ResponseHeadRef, ServerConn,
     ServerEvent, parse_request_head, parse_response_head,
 };
 
@@ -330,7 +330,7 @@ fn hostile_stream(
     head: &[u8],
     filler: &[u8],
     total: usize,
-) -> (Option<HttpError>, Measured) {
+) -> (Option<PeerError>, Measured) {
     // The read buffer is prepared before measuring, so only the connection's
     // own memory is counted.
     let mut read = Vec::with_capacity(16 * 1024 + filler.len());
@@ -388,7 +388,7 @@ fn test_endless_header_lines_stay_bounded_and_end_headers_too_large() {
     let limits = Limits::new();
     let line = [b"X-Filler: ".as_slice(), &[b'a'; 188], b"\r\n"].concat();
     let (err, m) = hostile_stream(limits, b"GET / HTTP/1.1\r\nHost: a\r\n", &line, TEN_MIB);
-    assert_eq!(err, Some(HttpError::HeadersTooLarge));
+    assert_eq!(err, Some(PeerError::HeadersTooLarge));
     assert_bounded(&limits, &m);
 }
 
@@ -396,7 +396,7 @@ fn test_endless_header_lines_stay_bounded_and_end_headers_too_large() {
 fn test_endless_start_line_stays_bounded_and_ends_start_line_too_long() {
     let limits = Limits::new();
     let (err, m) = hostile_stream(limits, b"GET /", b"aaaaaaaaaaaaaaaa", TEN_MIB);
-    assert_eq!(err, Some(HttpError::StartLineTooLong));
+    assert_eq!(err, Some(PeerError::StartLineTooLong));
     assert_bounded(&limits, &m);
 }
 
@@ -410,7 +410,7 @@ fn test_endless_chunk_extensions_stay_bounded_and_end_extensions_too_large() {
         &chunk,
         TEN_MIB,
     );
-    assert_eq!(err, Some(HttpError::ChunkExtensionsTooLarge));
+    assert_eq!(err, Some(PeerError::ChunkExtensionsTooLarge));
     assert_bounded(&limits, &m);
 }
 
@@ -427,7 +427,7 @@ fn test_endless_chunk_line_stays_bounded_and_ends_chunk_line_too_long() {
         b"aaaaaaaaaaaaaaaa",
         TEN_MIB,
     );
-    assert_eq!(err, Some(HttpError::ChunkLineTooLong));
+    assert_eq!(err, Some(PeerError::ChunkLineTooLong));
     assert_bounded(&limits, &m);
 }
 
@@ -440,7 +440,7 @@ fn test_huge_declared_body_is_refused_on_the_header_line() {
         b"zzzzzzzzzzzzzzzz",
         TEN_MIB,
     );
-    assert_eq!(err, Some(HttpError::BodyTooLarge));
+    assert_eq!(err, Some(PeerError::BodyTooLarge));
     assert_bounded(&limits, &m);
 }
 
@@ -448,7 +448,7 @@ fn test_huge_declared_body_is_refused_on_the_header_line() {
 fn test_huge_allowed_body_streams_ten_mib_without_growth() {
     // With an unlimited body budget the 10 MiB stream is accepted as body
     // events; memory still stays at the buffer's capacity.
-    let limits = Limits::new().with_max_body(u64::MAX);
+    let limits = Limits::new().with_max_body(straumr_http_core::BodyLimit(u64::MAX));
     let (err, m) = hostile_stream(
         limits,
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10995116277760\r\n\r\n",
@@ -461,7 +461,7 @@ fn test_huge_allowed_body_streams_ten_mib_without_growth() {
 
 #[test]
 fn test_endless_chunks_stay_bounded_under_a_large_body_budget() {
-    let limits = Limits::new().with_max_body(u64::MAX);
+    let limits = Limits::new().with_max_body(straumr_http_core::BodyLimit(u64::MAX));
     let (err, m) = hostile_stream(
         limits,
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -780,7 +780,7 @@ fn test_stateless_parsers_allocate_nothing_ever() {
                 parse_request_head(b"GET / HTTP/1.1\r\nHost: a\r\nX: 1", &limits, &mut fields);
             assert!(matches!(parsed, Ok(Parsed::Partial)));
             let refused = parse_request_head(b"GET / HTTP/1.1\r\n\r\n", &limits, &mut fields);
-            assert_eq!(refused.err(), Some(HttpError::MissingHost));
+            assert_eq!(refused.err(), Some(PeerError::MissingHost));
             let response =
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok";
             let parsed = parse_response_head(response, &limits, Method::Get, &mut fields);

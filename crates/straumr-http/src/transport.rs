@@ -11,6 +11,31 @@ pub enum Protocol {
     Http2,
 }
 
+impl Protocol {
+    const fn alpn(self) -> &'static [u8] {
+        match self {
+            Self::Http1 => straumr_tls::ALPN_HTTP_11,
+            Self::Http2 => b"h2",
+        }
+    }
+    fn offers(self) -> &'static [Self] {
+        match self {
+            Self::Http1 => &[Self::Http1],
+            Self::Http2 => &[Self::Http2, Self::Http1],
+        }
+    }
+    fn negotiated(self, selection: Option<&[u8]>) -> io::Result<Self> {
+        let Some(selected) = selection else {
+            return Ok(Self::Http1);
+        };
+        self.offers()
+            .iter()
+            .copied()
+            .find(|protocol| protocol.alpn() == selected)
+            .ok_or_else(|| io::ErrorKind::InvalidData.into())
+    }
+}
+
 #[derive(Clone)]
 pub struct Target {
     pub url: Url,
@@ -310,16 +335,15 @@ impl Target {
         if self.url.scheme() == "http" {
             return Ok(Transport::origin(io, self.protocol));
         }
-        let offer: &[&[u8]] = match self.protocol {
-            Protocol::Http1 => &[straumr_tls::ALPN_HTTP_11],
-            Protocol::Http2 => &[b"h2", straumr_tls::ALPN_HTTP_11],
-        };
-        let tls = policy.connect(io, self.host(), offer).await?;
-        let protocol = match tls.protocol() {
-            Some(b"h2") => Protocol::Http2,
-            Some(straumr_tls::ALPN_HTTP_11) | None => Protocol::Http1,
-            _ => return Err(io::ErrorKind::InvalidData.into()),
-        };
+        let offer: Vec<_> = self
+            .protocol
+            .offers()
+            .iter()
+            .copied()
+            .map(Protocol::alpn)
+            .collect();
+        let tls = policy.connect(io, self.host(), &offer).await?;
+        let protocol = self.protocol.negotiated(tls.protocol())?;
         Ok(Transport::origin(tls, protocol))
     }
 }
@@ -328,6 +352,22 @@ impl Target {
 mod tests {
     use crate::*;
     use futures_lite::future;
+    #[test]
+    fn alpn_selection_follows_the_protocol_offer() {
+        for protocol in [Protocol::Http1, Protocol::Http2] {
+            assert_eq!(protocol.negotiated(None).unwrap(), Protocol::Http1);
+            for &offered in protocol.offers() {
+                assert_eq!(protocol.negotiated(Some(offered.alpn())).unwrap(), offered);
+            }
+            assert!(protocol.negotiated(Some(b"h3")).is_err());
+        }
+        assert!(Protocol::Http1.negotiated(Some(b"h2")).is_err());
+        assert_eq!(
+            Protocol::Http2.offers(),
+            &[Protocol::Http2, Protocol::Http1]
+        );
+    }
+
     fn run(connector: &dyn Connector, target: Target) -> Result<Transport> {
         future::block_on(connector.connect_until(
             target,

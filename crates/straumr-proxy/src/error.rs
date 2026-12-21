@@ -1,5 +1,5 @@
 use std::{fmt, io};
-use straumr_http::h1::HttpError;
+use straumr_http_core::{InvalidLimit, PeerError, UsageError};
 
 /// Why a lookup or a connection failed. A message never quotes a URL, a
 /// credential, a script or anything a proxy sent. A source is the error of
@@ -15,7 +15,8 @@ pub enum Error {
     /// A setting, a target or a credential that cannot be used.
     Invalid(InvalidInput),
     /// The CONNECT authority or a field cannot be written.
-    InvalidConnect(HttpError),
+    InvalidConnect(UsageError),
+    InvalidLimit(InvalidLimit),
     Unsupported(UnsupportedFeature),
     /// Resolving or reaching the origin failed before sending a request.
     OriginDial(io::Error),
@@ -94,6 +95,7 @@ impl Error {
             Self::ProxyTls { certificate, .. } => !certificate,
             Self::Invalid(_)
             | Self::InvalidConnect(_)
+            | Self::InvalidLimit(_)
             | Self::Unsupported(_)
             | Self::InvalidEnvironment(_)
             | Self::InvalidSystemSettings(_)
@@ -190,7 +192,6 @@ reasons! {
         RequestUri => "request URI",
         EmptyRouteList => "empty route list",
         DuplicateProxyAuthorization => "duplicate proxy authorization",
-        HeadLimit => "proxy head limit",
         TotalLimit => "proxy total limit",
         LoginLimit => "proxy login limit",
         UnresolvedSocks4Target => "unresolved target for a socks4 proxy",
@@ -234,7 +235,7 @@ pub enum ProxyViolation {
     /// protocol.
     ReplyTooLong,
     Http(HttpViolation),
-    HttpResponse(HttpError),
+    HttpResponse(PeerError),
     Socks(SocksViolation),
     Ntlm(NtlmViolation),
 }
@@ -253,8 +254,6 @@ impl fmt::Display for ProxyViolation {
 reasons! {
     /// An HTTP proxy's reply to CONNECT, or its login exchange.
     HttpViolation {
-        MalformedResponse => "malformed proxy response",
-        UnaskedUpgrade => "upgrade that was not asked for",
         TooManyLoginRequests => "login took too many requests",
         ClosedDuringLogin => "connection closed during the login",
         LoginToken => "login token",
@@ -405,6 +404,7 @@ impl fmt::Display for Error {
             Self::InvalidSystemSettings(origin) => {
                 write!(f, "invalid system proxy settings ({origin:?})")
             }
+            Self::InvalidLimit(why) => why.fmt(f),
             Self::InvalidConnect(why) => write!(f, "invalid CONNECT request: {why}"),
             Self::Invalid(what) => write!(f, "invalid {what}"),
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
@@ -443,12 +443,9 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::InvalidConnect(error) | Self::Protocol(ProxyViolation::HttpResponse(error)) => {
-                Some(error)
-            }
-            Self::Protocol(ProxyViolation::Http(HttpViolation::UnaskedUpgrade)) => {
-                Some(&HttpError::UnexpectedUpgrade)
-            }
+            Self::InvalidConnect(error) => Some(error),
+            Self::InvalidLimit(error) => Some(error),
+            Self::Protocol(ProxyViolation::HttpResponse(error)) => Some(error),
             Self::SystemRead(error) => Some(error.as_ref()),
             Self::Entropy(error) => Some(error),
             Self::PacLookup { cause, .. } => Some(cause),
@@ -492,6 +489,7 @@ impl From<Error> for io::Error {
             Error::Closed => io::ErrorKind::UnexpectedEof,
             Error::Invalid(_)
             | Error::InvalidConnect(_)
+            | Error::InvalidLimit(_)
             | Error::InvalidEnvironment(_)
             | Error::InvalidSystemSettings(_)
             | Error::Misuse(_) => io::ErrorKind::InvalidInput,
@@ -552,7 +550,7 @@ mod tests {
             (Error::Refused { status: 502 }, false),
             (Error::Socks(3), false),
             (Error::Protocol(ProxyViolation::ReplyTooLong), false),
-            (Error::InvalidConnect(HttpError::ReservedHeader), false),
+            (Error::InvalidConnect(UsageError::ReservedHeader), false),
             (Error::InvalidEnvironment(crate::ProxyVariable::Http), false),
         ] {
             assert_eq!(error.unreachable(), unreachable, "{error:?}");

@@ -206,19 +206,19 @@ impl Proxy {
     pub fn with_header(mut self, name: &str, value: impl AsRef<[u8]>) -> Result<Self> {
         use http::header::{EXPECT, HOST, PROXY_AUTHORIZATION};
         use straumr_http_core::{
-            HttpError,
+            UsageError,
             fields::{is_h1_managed_field, validate_field},
         };
 
         let value = value.as_ref();
         validate_field(name, value).map_err(Error::InvalidConnect)?;
         let name = http::HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| Error::InvalidConnect(HttpError::InvalidHeaderName))?;
+            .map_err(|_| Error::InvalidConnect(UsageError::InvalidHeaderName))?;
         if name == HOST || name == EXPECT || is_h1_managed_field(name.as_str()) {
-            return Err(Error::InvalidConnect(HttpError::ReservedHeader));
+            return Err(Error::InvalidConnect(UsageError::ReservedHeader));
         }
         let mut value = http::HeaderValue::from_bytes(value)
-            .map_err(|_| Error::InvalidConnect(HttpError::InvalidHeaderValue))?;
+            .map_err(|_| Error::InvalidConnect(UsageError::InvalidHeaderValue))?;
         value.set_sensitive(true);
         if name == PROXY_AUTHORIZATION {
             if self.authorization.is_some() {
@@ -401,7 +401,7 @@ mod tests {
 
     #[test]
     fn connect_fields_reserve_routing_framing_and_connection_control() {
-        use straumr_http::h1::HttpError;
+        use straumr_http_core::UsageError;
         let proxy = Proxy::parse("p").unwrap();
         for name in [
             "Host",
@@ -418,7 +418,7 @@ mod tests {
             assert!(
                 matches!(
                     proxy.clone().with_header(name, "x"),
-                    Err(Error::InvalidConnect(HttpError::ReservedHeader))
+                    Err(Error::InvalidConnect(UsageError::ReservedHeader))
                 ),
                 "{name}"
             );

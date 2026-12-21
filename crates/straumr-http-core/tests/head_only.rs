@@ -5,7 +5,7 @@
 //! `respond` writes, and it leaves the connection in the same state.
 
 use proptest::prelude::*;
-use straumr_http_core::{BodyPlan, HttpError, Response, ServerConn, ServerEvent};
+use straumr_http_core::{BodyPlan, Response, ServerConn, ServerEvent, UsageError};
 
 /// A connection that has read `request` to its end.
 fn ready(request: &[u8]) -> ServerConn {
@@ -154,7 +154,7 @@ fn test_head_only_errors_write_nothing() {
     let mut out = Vec::new();
     assert!(matches!(
         conn.respond_head_only(&Response::new(200), &mut out),
-        Err(HttpError::InvalidState(_))
+        Err(UsageError::InvalidState(_))
     ));
     assert!(out.is_empty());
 
@@ -162,7 +162,7 @@ fn test_head_only_errors_write_nothing() {
     let mut conn = ready(REQUESTS[0]);
     assert_eq!(
         conn.respond_head_only(&Response::new(204).body(&b"x"[..]), &mut out),
-        Err(HttpError::BodyNotAllowed)
+        Err(UsageError::BodyNotAllowed)
     );
     assert!(out.is_empty());
     assert_eq!(
@@ -172,7 +172,7 @@ fn test_head_only_errors_write_nothing() {
     let len = out.len();
     assert!(matches!(
         conn.respond_head_only(&Response::new(200), &mut out),
-        Err(HttpError::InvalidState(_))
+        Err(UsageError::InvalidState(_))
     ));
     assert_eq!(out.len(), len);
 }

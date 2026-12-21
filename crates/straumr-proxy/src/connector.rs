@@ -798,7 +798,7 @@ fn route_failure(proxied: bool, error: &Error) -> straumr_diagnostics::Event {
         Error::Socks(code) => Cause::SocksRefusal(*code),
         Error::Closed => Cause::Closed,
         Error::Protocol(_) => Cause::Protocol,
-        Error::Invalid(_) | Error::InvalidConnect(_) => Cause::Invalid,
+        Error::Invalid(_) | Error::InvalidConnect(_) | Error::InvalidLimit(_) => Cause::Invalid,
         Error::Unsupported(_) => Cause::Unsupported,
         Error::LoginCapacity => Cause::LoginCapacity,
         Error::Entropy(_) => Cause::Entropy,

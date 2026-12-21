@@ -10,7 +10,7 @@
 use alloc::vec::Vec;
 
 use crate::{
-    HttpError, Limits,
+    Limits, PeerError,
     grammar::{check_field_value, is_ows, is_tchar, is_token, printable_run, trim_ows},
     memchr::find_byte,
 };
@@ -155,12 +155,12 @@ pub(crate) fn drop_forbidden_trailers(head: &[u8], fields: &mut Vec<Field>) {
 /// caller's slice (the stateless parsers, which allocate nothing), or
 /// nowhere (trailers that are validated and discarded).
 pub(crate) trait FieldSink {
-    fn put(&mut self, field: Field) -> Result<(), HttpError>;
+    fn put(&mut self, field: Field) -> Result<(), PeerError>;
 }
 
 impl FieldSink for Vec<Field> {
     #[inline]
-    fn put(&mut self, field: Field) -> Result<(), HttpError> {
+    fn put(&mut self, field: Field) -> Result<(), PeerError> {
         self.push(field);
         Ok(())
     }
@@ -171,7 +171,7 @@ pub(crate) struct Discard;
 
 impl FieldSink for Discard {
     #[inline]
-    fn put(&mut self, _field: Field) -> Result<(), HttpError> {
+    fn put(&mut self, _field: Field) -> Result<(), PeerError> {
         Ok(())
     }
 }
@@ -195,11 +195,11 @@ impl<'s> SliceSink<'s> {
 
 impl FieldSink for SliceSink<'_> {
     #[inline]
-    fn put(&mut self, field: Field) -> Result<(), HttpError> {
+    fn put(&mut self, field: Field) -> Result<(), PeerError> {
         let slot = self
             .slots
             .get_mut(self.len)
-            .ok_or(HttpError::TooManyHeaders)?;
+            .ok_or(PeerError::TooManyHeaders)?;
         *slot = field;
         self.len += 1;
         Ok(())
@@ -230,8 +230,8 @@ pub(crate) fn find_line(
     line_start: usize,
     scan: &mut usize,
     budget: usize,
-    too_long: HttpError,
-) -> Result<Option<usize>, HttpError> {
+    too_long: PeerError,
+) -> Result<Option<usize>, PeerError> {
     let from = (*scan).max(line_start);
     let hay = msg.get(from..).unwrap_or(&[]);
     match find_byte(b'\n', hay) {
@@ -241,7 +241,7 @@ pub(crate) fn find_line(
                 return Err(too_long);
             }
             if lf == line_start || msg.get(lf - 1) != Some(&b'\r') {
-                return Err(HttpError::BareLf);
+                return Err(PeerError::BareLf);
             }
             *scan = lf + 1;
             Ok(Some(lf - 1))
@@ -297,7 +297,7 @@ impl HeadScanner {
         limits: &Limits,
         kind: HeadKind,
         store: bool,
-    ) -> Result<Scan, HttpError> {
+    ) -> Result<Scan, PeerError> {
         if store {
             self.lines.advance(msg, limits, kind, &mut self.fields)
         } else {
@@ -343,7 +343,7 @@ impl LineScan {
         limits: &Limits,
         kind: HeadKind,
         sink: &mut S,
-    ) -> Result<Scan, HttpError> {
+    ) -> Result<Scan, PeerError> {
         let (section_bytes, section_fields) = if kind == HeadKind::Trailer {
             (limits.max_trailer_bytes(), limits.max_trailer_fields())
         } else {
@@ -354,16 +354,16 @@ impl LineScan {
             let (budget, too_long) = if in_start {
                 (
                     limits.max_start_line().saturating_sub(self.skipped),
-                    HttpError::StartLineTooLong,
+                    PeerError::StartLineTooLong,
                 )
             } else {
                 // One line may not exceed the field-line budget, nor what is
                 // left of the section; whichever is smaller decides the error.
                 let section = section_bytes.saturating_sub(self.field_bytes);
                 if limits.max_field_line() < section {
-                    (limits.max_field_line(), HttpError::FieldLineTooLong)
+                    (limits.max_field_line(), PeerError::FieldLineTooLong)
                 } else {
-                    (section, HttpError::HeadersTooLarge)
+                    (section, PeerError::HeadersTooLarge)
                 }
             };
             // Count from the start of this message, including skipped CRLFs.
@@ -374,7 +374,7 @@ impl LineScan {
                 let left = cap.saturating_sub(self.line_start);
                 let msg = &msg[..msg.len().min(cap)];
                 if left < budget {
-                    (left, HttpError::HeadersTooLarge, msg)
+                    (left, PeerError::HeadersTooLarge, msg)
                 } else {
                     (budget, too_long, msg)
                 }
@@ -394,10 +394,10 @@ impl LineScan {
                     self.line_start = next;
                     self.field_bytes += line_len;
                     if self.field_bytes + 2 > section_bytes {
-                        return Err(HttpError::HeadersTooLarge);
+                        return Err(PeerError::HeadersTooLarge);
                     }
                     if self.count >= section_fields {
-                        return Err(HttpError::TooManyHeaders);
+                        return Err(PeerError::TooManyHeaders);
                     }
                     self.count += 1;
                     sink.put(field)?;
@@ -421,10 +421,10 @@ impl LineScan {
                         self.skipped += line_len;
                         continue;
                     }
-                    return Err(HttpError::InvalidStartLine);
+                    return Err(PeerError::InvalidStartLine);
                 }
                 if find_byte(b'\r', line).is_some() {
-                    return Err(HttpError::BareCr);
+                    return Err(PeerError::BareCr);
                 }
                 self.start_line = Some(Span::new(start, end));
                 continue;
@@ -436,10 +436,10 @@ impl LineScan {
             // Every field line must leave room for the blank line that ends
             // the section, so the section as a whole fits the budget.
             if self.field_bytes + 2 > section_bytes {
-                return Err(HttpError::HeadersTooLarge);
+                return Err(PeerError::HeadersTooLarge);
             }
             if self.count >= section_fields {
-                return Err(HttpError::TooManyHeaders);
+                return Err(PeerError::TooManyHeaders);
             }
             let field = parse_field(line, start)?;
             self.count += 1;
@@ -467,7 +467,7 @@ struct UpgradeFields {
 }
 
 impl FieldSink for UpgradeFields {
-    fn put(&mut self, field: Field) -> Result<(), HttpError> {
+    fn put(&mut self, field: Field) -> Result<(), PeerError> {
         if let Some(slot) = self.inline.get_mut(self.len) {
             *slot = field;
         } else {
@@ -498,7 +498,7 @@ impl UpgradeHeadScan {
         &'a mut self,
         bytes: &'a [u8],
         max_bytes: usize,
-    ) -> Result<crate::Parsed<crate::ParsedRequest<'a>>, HttpError> {
+    ) -> Result<crate::Parsed<crate::ParsedRequest<'a>>, PeerError> {
         let Some((len, limits)) = self.scan(bytes, max_bytes)? else {
             return Ok(crate::Parsed::Partial);
         };
@@ -523,7 +523,7 @@ impl UpgradeHeadScan {
         bytes: &'a [u8],
         max_bytes: usize,
         method: crate::Method,
-    ) -> Result<crate::Parsed<crate::ParsedResponse<'a>>, HttpError> {
+    ) -> Result<crate::Parsed<crate::ParsedResponse<'a>>, PeerError> {
         let Some((len, limits)) = self.scan(bytes, max_bytes)? else {
             return Ok(crate::Parsed::Partial);
         };
@@ -541,15 +541,15 @@ impl UpgradeHeadScan {
         &mut self,
         bytes: &[u8],
         max_bytes: usize,
-    ) -> Result<Option<(usize, Limits)>, HttpError> {
+    ) -> Result<Option<(usize, Limits)>, PeerError> {
         if max_bytes == 0 || bytes.len().min(max_bytes) < self.lines.scan {
-            return Err(HttpError::HeadersTooLarge);
+            return Err(PeerError::HeadersTooLarge);
         }
         // The request parser has room for the HTTP/2 preface. An upgrade
         // caller can specify a smaller budget, enforced by the input slice.
         let parser_budget = max_bytes.clamp(24, crate::limits::HARD_CAP);
         let limits = Limits::new()
-            .with_max_body(u64::MAX)
+            .with_max_body(crate::BodyLimit(u64::MAX))
             .try_with_max_start_line(parser_budget)
             .and_then(|limits| limits.try_with_max_header_bytes(parser_budget))
             .and_then(|limits| limits.try_with_max_field_line(parser_budget))
@@ -557,7 +557,7 @@ impl UpgradeHeadScan {
             .and_then(|limits| {
                 limits.try_with_max_head_bytes(max_bytes.clamp(24, 2 * crate::limits::HARD_CAP))
             })
-            .map_err(|_| HttpError::HeadersTooLarge)?;
+            .map_err(|_| PeerError::HeadersTooLarge)?;
         let at_budget = bytes.len() >= max_bytes;
         let bytes = &bytes[..bytes.len().min(max_bytes)];
         let from = self.lines.scan.saturating_sub(1);
@@ -574,10 +574,10 @@ impl UpgradeHeadScan {
                     .windows(2)
                     .any(|w| w[0] == b'\r' && w[1] != b'\n')
                 {
-                    return Err(HttpError::BareCr);
+                    return Err(PeerError::BareCr);
                 }
                 if at_budget {
-                    return Err(HttpError::HeadersTooLarge);
+                    return Err(PeerError::HeadersTooLarge);
                 }
                 Ok(None)
             }
@@ -615,7 +615,7 @@ fn test_upgrade_scanner_respects_a_budget_below_the_h2_preface_size() {
     let mut scan = UpgradeHeadScan::default();
     assert_eq!(
         scan.scan(wire, boundary - 1),
-        Err(HttpError::HeadersTooLarge)
+        Err(PeerError::HeadersTooLarge)
     );
 }
 
@@ -624,26 +624,26 @@ fn test_upgrade_scanner_respects_a_budget_below_the_h2_preface_size() {
 // it this per-field call stays out of line (about 8% on the head
 // benchmark, 12% on client response parsing).
 #[inline(always)]
-fn parse_field(line: &[u8], base: usize) -> Result<Field, HttpError> {
+fn parse_field(line: &[u8], base: usize) -> Result<Field, PeerError> {
     if line.first().is_some_and(|&b| is_ows(b)) {
-        return Err(HttpError::ObsFold);
+        return Err(PeerError::ObsFold);
     }
     let Some(colon) = find_byte(b':', line) else {
         return Err(if find_byte(b'\r', line).is_some() {
-            HttpError::BareCr
+            PeerError::BareCr
         } else {
-            HttpError::InvalidHeaderName
+            PeerError::InvalidHeaderName
         });
     };
     let name = &line[..colon];
     if name.last().is_some_and(|&b| is_ows(b)) {
-        return Err(HttpError::WhitespaceBeforeColon);
+        return Err(PeerError::WhitespaceBeforeColon);
     }
     if !is_token(name) {
         return Err(if find_byte(b'\r', name).is_some() {
-            HttpError::BareCr
+            PeerError::BareCr
         } else {
-            HttpError::InvalidHeaderName
+            PeerError::InvalidHeaderName
         });
     }
     let raw = &line[colon + 1..];
@@ -807,11 +807,11 @@ mod tests {
         }
     }
 
-    fn scan(msg: &[u8], kind: HeadKind) -> Result<(HeadScanner, usize), HttpError> {
+    fn scan(msg: &[u8], kind: HeadKind) -> Result<(HeadScanner, usize), PeerError> {
         let mut s = HeadScanner::new();
         match s.advance(msg, &Limits::new(), kind, true)? {
             Scan::Done(n) => Ok((s, n)),
-            Scan::Partial => Err(HttpError::UnexpectedEof),
+            Scan::Partial => Err(PeerError::UnexpectedEof),
         }
     }
 
@@ -834,27 +834,27 @@ mod tests {
 
     #[test]
     fn test_scanner_rejects_line_shapes() {
-        let cases: &[(&[u8], HttpError)] = &[
-            (b"GET / HTTP/1.1\nHost: a\r\n\r\n", HttpError::BareLf),
-            (b"GET / HTTP/1.1\r\n Host: a\r\n\r\n", HttpError::ObsFold),
+        let cases: &[(&[u8], PeerError)] = &[
+            (b"GET / HTTP/1.1\nHost: a\r\n\r\n", PeerError::BareLf),
+            (b"GET / HTTP/1.1\r\n Host: a\r\n\r\n", PeerError::ObsFold),
             (
                 b"GET / HTTP/1.1\r\nHost : a\r\n\r\n",
-                HttpError::WhitespaceBeforeColon,
+                PeerError::WhitespaceBeforeColon,
             ),
             (
                 b"GET / HTTP/1.1\r\nHost\r\n\r\n",
-                HttpError::InvalidHeaderName,
+                PeerError::InvalidHeaderName,
             ),
             (
                 b"GET / HTTP/1.1\r\n: a\r\n\r\n",
-                HttpError::InvalidHeaderName,
+                PeerError::InvalidHeaderName,
             ),
-            (b"GET / HTTP/1.1\r\nHo\rst: a\r\n\r\n", HttpError::BareCr),
-            (b"GET / HTTP/1.1\r\nHost: a\rb\r\n\r\n", HttpError::BareCr),
-            (b"GET /\r HTTP/1.1\r\n\r\n", HttpError::BareCr),
+            (b"GET / HTTP/1.1\r\nHo\rst: a\r\n\r\n", PeerError::BareCr),
+            (b"GET / HTTP/1.1\r\nHost: a\rb\r\n\r\n", PeerError::BareCr),
+            (b"GET /\r HTTP/1.1\r\n\r\n", PeerError::BareCr),
             (
                 b"GET / HTTP/1.1\r\nHost: a\x00\r\n\r\n",
-                HttpError::InvalidHeaderValue,
+                PeerError::InvalidHeaderValue,
             ),
         ];
         for (msg, err) in cases {
@@ -867,7 +867,7 @@ mod tests {
         assert!(scan(b"\r\n\r\nGET / HTTP/1.1\r\n\r\n", HeadKind::Request).is_ok());
         assert_eq!(
             scan(b"\r\nHTTP/1.1 200 OK\r\n\r\n", HeadKind::Response).err(),
-            Some(HttpError::InvalidStartLine)
+            Some(PeerError::InvalidStartLine)
         );
     }
 
@@ -884,14 +884,14 @@ mod tests {
         assert_eq!(
             s.advance(b"GET /a HTTP/1.1\r\n\r\n", &limits, HeadKind::Request, true)
                 .err(),
-            Some(HttpError::StartLineTooLong)
+            Some(PeerError::StartLineTooLong)
         );
         // Partial input already at the budget fails without waiting for LF.
         let mut s = HeadScanner::new();
         assert_eq!(
             s.advance(b"GET /aaaaaaaaaaaa", &limits, HeadKind::Request, true)
                 .err(),
-            Some(HttpError::StartLineTooLong)
+            Some(PeerError::StartLineTooLong)
         );
 
         let limits = Limits::new().try_with_max_headers(1).unwrap();
@@ -904,7 +904,7 @@ mod tests {
                 true
             )
             .err(),
-            Some(HttpError::TooManyHeaders)
+            Some(PeerError::TooManyHeaders)
         );
 
         // "A: 1\r\n" is 6 bytes; with 8 the final CRLF still fits.
@@ -928,7 +928,7 @@ mod tests {
                 true
             )
             .err(),
-            Some(HttpError::HeadersTooLarge)
+            Some(PeerError::HeadersTooLarge)
         );
     }
 }

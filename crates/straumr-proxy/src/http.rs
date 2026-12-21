@@ -141,6 +141,7 @@ fn http_kind(error: &Error) -> ErrorKind {
         Error::Timeout => ErrorKind::ConnectTimeout,
         Error::Invalid(_)
         | Error::InvalidConnect(_)
+        | Error::InvalidLimit(_)
         | Error::InvalidEnvironment(_)
         | Error::InvalidSystemSettings(_)
         | Error::Unsupported(_)

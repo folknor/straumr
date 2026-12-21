@@ -114,6 +114,21 @@ fn streaming_and_admission() {
         "OPTIONS /deny HTTP/1.1\r\nHost: a\r\nOrigin: https://a\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: Authorization, Content-Type\r\n\r\n",
     );
     assert!(pre.starts_with("HTTP/1.1 204") && pre.contains("Authorization, Content-Type"));
+    for value in [
+        "",
+        ",X",
+        "X,",
+        "X, \t ,Y",
+        "X\r\nAccess-Control-Request-Headers: Y",
+    ] {
+        let pre = wire(
+            &app,
+            &format!(
+                "OPTIONS /deny HTTP/1.1\r\nHost: a\r\nOrigin: https://a\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: {value}\r\n\r\n"
+            ),
+        );
+        assert!(pre.starts_with("HTTP/1.1 400"), "{value:?}: {pre}");
+    }
     assert!(
         wire(
             &app,
@@ -324,7 +339,7 @@ fn validators_before_ranges() {
             "text/plain",
             &[Asset {
                 data: b"abcdef",
-                encoding: coding::ContentCoding::Identity,
+                encoding: straumr_http_core::ContentCoding::Identity,
                 etag: "\"v1\"",
             }],
         )
@@ -853,8 +868,8 @@ fn expectation_policy_applies_before_preflight_and_can_route() {
 #[cfg(all(feature = "files", feature = "compression"))]
 #[test]
 fn coding_aliases_exclusions_and_ties_agree() {
-    use coding::ContentCoding::*;
     use files::{Asset, embedded};
+    use straumr_http_core::ContentCoding::*;
     let mut variants = [
         Asset {
             encoding: Zstd,

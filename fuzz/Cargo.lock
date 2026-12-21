@@ -498,7 +498,7 @@ name = "straumr-fuzz"
 version = "0.0.0"
 dependencies = [
  "straumr-fuzz-engine",
- "straumr-http",
+ "straumr-http-core",
  "straumr-proxy",
  "straumr-tls",
 ]
@@ -542,6 +542,7 @@ dependencies = [
  "percent-encoding",
  "straumr-diagnostics",
  "straumr-http",
+ "straumr-http-core",
  "straumr-tls",
  "url",
  "windows-sys 0.101.0",

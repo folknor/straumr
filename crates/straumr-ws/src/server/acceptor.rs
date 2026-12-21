@@ -29,12 +29,9 @@ pub fn write_refusal(
     retry_after_seconds: Option<u32>,
     out: &mut Vec<u8>,
 ) -> Result<(), ConfigError> {
-    if !(400..=599).contains(&status) {
-        return Err(ConfigError::InvalidStatus);
-    }
-    // budget: fixed: the status line and optional retry delay.
-    write_refusal_head(status, out);
-    out.extend_from_slice(REFUSAL_FIELDS);
+    // budget: fixed status and framing plus at most ten decimal digits.
+    straumr_http_core::status::write_refusal_head(out, status)
+        .map_err(|_| ConfigError::InvalidStatus)?;
     if let Some(secs) = retry_after_seconds {
         out.extend_from_slice(std::format!("retry-after: {secs}\r\n").as_bytes());
     }
@@ -214,18 +211,4 @@ impl Acceptor {
             handshake,
         }))
     }
-}
-
-pub(crate) const REFUSAL_FIELDS: &[u8] = b"content-length: 0\r\nconnection: close\r\n";
-
-pub(crate) fn write_refusal_head(status: u16, out: &mut Vec<u8>) {
-    let reason = match straumr_http_core::reason_phrase(status) {
-        "" if status < 500 => "Client Error",
-        "" => "Server Error",
-        known => known,
-    };
-    // budget: fixed
-    out.extend_from_slice(b"HTTP/1.1 ");
-    out.extend_from_slice(std::format!("{status} {reason}").as_bytes());
-    out.extend_from_slice(b"\r\n");
 }

@@ -3,13 +3,14 @@
 //! siblings together. Disk access is blocking, use a sync route or offload.
 use super::{
     Reply,
-    coding::{ContentCoding, unavailable},
+    coding::{ranked, unavailable},
     conditional::{self, ByteRange, EntityTag, Plan},
 };
 use crate::{Method, MethodSet, RequestHead, Response};
 #[cfg(any(unix, windows))]
 use std::io::{self, Read, Seek};
 use std::time::{SystemTime, UNIX_EPOCH};
+use straumr_http_core::ContentCoding;
 
 struct Meta<'a> {
     len: u64,
@@ -89,8 +90,7 @@ pub struct Asset {
     pub etag: &'static str,
 }
 pub fn embedded(h: &RequestHead<'_>, mime: &str, variants: &[Asset]) -> Reply {
-    let Some(asset) =
-        ContentCoding::ranked(h).find_map(|coding| variants.iter().find(|a| a.encoding == coding))
+    let Some(asset) = ranked(h).find_map(|coding| variants.iter().find(|a| a.encoding == coding))
     else {
         return unavailable();
     };
@@ -286,12 +286,17 @@ mod disk {
             // timestamps require publishing the representations together.
             let original = meta.modified().ok();
             let mut chosen = None;
-            for enc in ContentCoding::ranked(h) {
+            for enc in ranked(h) {
                 if enc == ContentCoding::Identity {
                     chosen = Some(enc);
                     break;
                 }
-                let ext = enc.suffix();
+                let ext = match enc {
+                    ContentCoding::Br => ".br",
+                    ContentCoding::Zstd => ".zst",
+                    ContentCoding::Gzip => ".gz",
+                    ContentCoding::Identity => "",
+                };
                 let (candidate, m) = match open(ext) {
                     Ok(file) => file,
                     Err(error) if missing(&error) => continue,

@@ -115,7 +115,7 @@ impl<'a> RequestHead<'a> {
     /// let ServerEvent::Request(req) = conn.poll()? else { panic!() };
     /// let names: Vec<&str> = req.end_to_end_headers().map(|(name, _)| name).collect();
     /// assert_eq!(names, ["Host", "Accept"]);
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn end_to_end_headers(&self) -> impl Iterator<Item = (&'a str, &'a [u8])> + use<'a> {
         end_to_end(

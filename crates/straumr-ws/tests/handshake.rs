@@ -186,8 +186,8 @@ fn test_refusal_each_status_written() {
     RequestRefusal::UnsupportedVersion.write_response(&mut out);
     assert_eq!(
         out,
-        b"HTTP/1.1 426 Upgrade Required\r\nsec-websocket-version: 13\r\n\
-content-length: 0\r\nconnection: close\r\n\r\n"
+        b"HTTP/1.1 426 Upgrade Required\r\ncontent-length: 0\r\nconnection: close\r\n\
+sec-websocket-version: 13\r\n\r\n"
     );
     out.clear();
     RequestRefusal::InvalidKey.write_response(&mut out);

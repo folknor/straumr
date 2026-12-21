@@ -2,8 +2,7 @@
 use crate::Clock;
 use futures_lite::{AsyncRead, AsyncWrite, FutureExt};
 mod tuning;
-pub use straumr_http_core::DEFAULT_TCP_KEEPALIVE;
-pub use tuning::{DEFAULT_ATTEMPT_DELAY, DEFAULT_CONNECT_TIMEOUT, DnsPool};
+pub use tuning::{DEFAULT_ATTEMPT_DELAY, DEFAULT_CONNECT_TIMEOUT, DEFAULT_TCP_KEEPALIVE, DnsPool};
 
 use std::io::Result;
 use std::{

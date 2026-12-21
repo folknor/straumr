@@ -19,8 +19,8 @@ use crate::h2::hpack::HpackError;
 /// # Examples
 ///
 /// ```
-/// use straumr_http::h2::ErrorCode;
-/// use straumr_http::h2::conn::{Config, ConnErrorKind, ServerConn};
+/// use straumr_http_core::h2::ErrorCode;
+/// use straumr_http_core::h2::conn::{Config, ConnErrorKind, ServerConn};
 ///
 /// let mut conn = ServerConn::new(Config::new());
 /// let _ = conn.feed(b"GET / HTTP/1.1\r\n\r\n");
@@ -266,7 +266,7 @@ pub enum Malformed {
     /// `content-length` is forbidden, invalid, repeated or inconsistent with the body.
     ContentLength,
     /// The head, written as HTTP/1.1, was refused by http-net.
-    Http(crate::h1::HttpError),
+    Http(crate::PeerError),
     /// A response without one `:status` of three digits, `101`, or an
     /// informational head that ends the stream.
     Status,

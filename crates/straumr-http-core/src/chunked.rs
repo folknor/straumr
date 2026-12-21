@@ -9,7 +9,7 @@
 use crate::{
     BodyFraming,
     body::{Decoder, Step, TrailerMode},
-    error::HttpError,
+    error::PeerError,
     limits::Limits,
     parse::scanner::HeadScanner,
 };
@@ -97,7 +97,7 @@ pub enum ChunkStep {
 /// assert_eq!(&wire[pos..], b"NEXT");
 /// assert!(decoder.is_done());
 /// assert_eq!(decoder.total(), 9);
-/// # Ok::<(), straumr_http_core::HttpError>(())
+/// # Ok::<(), std::io::Error>(())
 /// ```
 pub struct ChunkedDecoder {
     decoder: Decoder,
@@ -129,7 +129,7 @@ impl ChunkedDecoder {
     /// # Examples
     ///
     /// ```
-    /// let decoder = straumr_http_core::ChunkedDecoder::new(&straumr_http_core::Limits::new().with_max_body(64));
+    /// let decoder = straumr_http_core::ChunkedDecoder::new(&straumr_http_core::Limits::new().with_max_body(straumr_http_core::BodyLimit(64)));
     /// assert!(!decoder.is_done());
     /// ```
     #[must_use]
@@ -150,29 +150,29 @@ impl ChunkedDecoder {
     ///
     /// # Errors
     ///
-    /// Every chunk error of the connections: [`HttpError::InvalidChunkSize`],
-    /// [`HttpError::InvalidChunkExtension`],
-    /// [`HttpError::InvalidChunkTerminator`], [`HttpError::ChunkLineTooLong`],
-    /// [`HttpError::ChunkExtensionsTooLarge`], [`HttpError::BareLf`],
-    /// [`HttpError::BodyTooLarge`]; the field errors of the trailer section;
-    /// [`HttpError::UnexpectedEof`] when `eof` comes before the end. After an
+    /// Every chunk error of the connections: [`PeerError::InvalidChunkSize`],
+    /// [`PeerError::InvalidChunkExtension`],
+    /// [`PeerError::InvalidChunkTerminator`], [`PeerError::ChunkLineTooLong`],
+    /// [`PeerError::ChunkExtensionsTooLarge`], [`PeerError::BareLf`],
+    /// [`PeerError::BodyTooLarge`]; the field errors of the trailer section;
+    /// [`PeerError::UnexpectedEof`] when `eof` comes before the end. After an
     /// error the body cannot be resynchronised: drop the connection.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{ChunkStep, ChunkedDecoder, HttpError, Limits};
+    /// use straumr_http_core::{ChunkStep, ChunkedDecoder, PeerError, Limits};
     ///
     /// let mut d = ChunkedDecoder::new(&Limits::new());
     /// // A partial chunk-size line: nothing consumed, more needed.
     /// assert_eq!(d.decode(b"1", false)?, ChunkStep::NeedMore { consumed: 0 });
-    /// assert_eq!(d.decode(b"1", true), Err(HttpError::UnexpectedEof));
+    /// assert_eq!(d.decode(b"1", true), Err(PeerError::UnexpectedEof));
     ///
     /// let mut d = ChunkedDecoder::new(&Limits::new());
-    /// assert_eq!(d.decode(b"5\nhello", false), Err(HttpError::BareLf));
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// assert_eq!(d.decode(b"5\nhello", false), Err(PeerError::BareLf));
+    /// # Ok::<(), std::io::Error>(())
     /// ```
-    pub fn decode(&mut self, input: &[u8], eof: bool) -> Result<ChunkStep, HttpError> {
+    pub fn decode(&mut self, input: &[u8], eof: bool) -> Result<ChunkStep, PeerError> {
         if self.trailers_handed {
             self.trailers_handed = false;
             self.decoder.take_trailers();
@@ -223,7 +223,7 @@ impl ChunkedDecoder {
     /// let mut d = ChunkedDecoder::new(&Limits::new());
     /// assert_eq!(d.decode(b"0\r\n\r\n", false)?, ChunkStep::Done { consumed: 5 });
     /// assert!(d.is_done());
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     #[must_use]
     pub fn is_done(&self) -> bool {
@@ -240,7 +240,7 @@ impl ChunkedDecoder {
     /// let mut d = ChunkedDecoder::new(&Limits::new());
     /// let _ = d.decode(b"3\r\nabc\r\n", false)?;
     /// assert_eq!(d.total(), 3);
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     #[must_use]
     pub fn total(&self) -> u64 {
@@ -259,7 +259,7 @@ mod tests {
 
     /// Feeds `wire` in `piece`-sized appends, as a caller with its own buffer
     /// would.
-    fn run(wire: &[u8], piece: usize, limits: &Limits) -> Result<Decoded, HttpError> {
+    fn run(wire: &[u8], piece: usize, limits: &Limits) -> Result<Decoded, PeerError> {
         let mut d = ChunkedDecoder::new(limits);
         let mut buf: Vec<u8> = Vec::new();
         let mut fed = 0;
@@ -312,15 +312,15 @@ mod tests {
 
     #[test]
     fn test_decode_errors_match_the_connection_grammar() {
-        let cases: &[(&[u8], HttpError)] = &[
-            (b"x\r\n", HttpError::InvalidChunkSize),
-            (b"00000000000000001\r\n", HttpError::InvalidChunkSize),
-            (b"5;\r\n", HttpError::InvalidChunkExtension),
-            (b"1\r\naX", HttpError::InvalidChunkTerminator),
-            (b"5;a=b\nX", HttpError::BareLf),
-            (b"0\r\nBad Name: x\r\n\r\n", HttpError::InvalidHeaderName),
-            (b"0\r\n folded\r\n\r\n", HttpError::ObsFold),
-            (b"3\r\nab", HttpError::UnexpectedEof),
+        let cases: &[(&[u8], PeerError)] = &[
+            (b"x\r\n", PeerError::InvalidChunkSize),
+            (b"00000000000000001\r\n", PeerError::InvalidChunkSize),
+            (b"5;\r\n", PeerError::InvalidChunkExtension),
+            (b"1\r\naX", PeerError::InvalidChunkTerminator),
+            (b"5;a=b\nX", PeerError::BareLf),
+            (b"0\r\nBad Name: x\r\n\r\n", PeerError::InvalidHeaderName),
+            (b"0\r\n folded\r\n\r\n", PeerError::ObsFold),
+            (b"3\r\nab", PeerError::UnexpectedEof),
         ];
         for (wire, err) in cases {
             assert_eq!(
@@ -329,15 +329,15 @@ mod tests {
                 "{wire:?}"
             );
         }
-        let limits = Limits::new().with_max_body(4);
+        let limits = Limits::new().with_max_body(crate::BodyLimit(4));
         assert_eq!(
             run(b"5\r\nhello\r\n0\r\n\r\n", 64, &limits).err(),
-            Some(HttpError::BodyTooLarge)
+            Some(PeerError::BodyTooLarge)
         );
         let limits = Limits::new().try_with_max_trailer_fields(1).unwrap();
         assert_eq!(
             run(b"0\r\nA: 1\r\nB: 2\r\n\r\n", 64, &limits).err(),
-            Some(HttpError::TooManyHeaders)
+            Some(PeerError::TooManyHeaders)
         );
     }
 

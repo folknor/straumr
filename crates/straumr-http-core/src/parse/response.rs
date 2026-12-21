@@ -4,7 +4,7 @@ use super::{
     scanner::{Field, HeadKind, LineScan, Scan, SliceSink},
 };
 use crate::{
-    BodyFraming, FieldSpan, HeaderValues, Headers, HttpError, Limits, ListElements, Method,
+    BodyFraming, FieldSpan, HeaderValues, Headers, Limits, ListElements, Method, PeerError,
     Persistence, Span, Version,
     forward::{ForwardPolicy, end_to_end},
     headers::{find_header, header_values},
@@ -323,7 +323,7 @@ impl<'a> ResponseHead<'a> {
     /// let ClientEvent::Response(resp) = conn.poll()? else { panic!() };
     /// let names: Vec<&str> = resp.end_to_end_headers().map(|(name, _)| name).collect();
     /// assert_eq!(names, ["ETag", "Content-Length"]);
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn end_to_end_headers(&self) -> impl Iterator<Item = (&'a str, &'a [u8])> + use<'a> {
         end_to_end(
@@ -368,12 +368,12 @@ impl fmt::Debug for ParsedResponse<'_> {
 /// except when [`ResponseHead::persistence`] indicates a protocol switch.
 /// Only CONNECT implies a proxy here, since no target is provided.
 /// No [`ClientLeniency`](crate::ClientLeniency) applies, so obsolete line
-/// folding is always [`HttpError::ObsFold`]. Allocates nothing.
+/// folding is always [`PeerError::ObsFold`]. Allocates nothing.
 ///
 /// # Errors
 ///
 /// Every response parse error `ClientConn::poll` can return for a head
-/// (`UnexpectedEof` aside), and [`HttpError::TooManyHeaders`] when the head
+/// (`UnexpectedEof` aside), and [`PeerError::TooManyHeaders`] when the head
 /// has more fields than `fields` holds.
 ///
 /// # Examples
@@ -389,14 +389,14 @@ impl fmt::Debug for ParsedResponse<'_> {
 /// // A response to HEAD has no body, whatever its fields say.
 /// assert_eq!(head.view().framing(), BodyFraming::None);
 /// assert_eq!(head.view().content_length(), Some(100));
-/// # Ok::<(), straumr_http_core::HttpError>(())
+/// # Ok::<(), std::io::Error>(())
 /// ```
 pub fn parse_response_head<'a>(
     input: &'a [u8],
     limits: &Limits,
     request_method: Method,
     fields: &'a mut [FieldSpan],
-) -> Result<Parsed<ParsedResponse<'a>>, HttpError> {
+) -> Result<Parsed<ParsedResponse<'a>>, PeerError> {
     let mut lines = LineScan::new();
     let mut sink = SliceSink::new(fields);
     let len = match lines.advance(input, limits, HeadKind::Response, &mut sink)? {
@@ -419,7 +419,7 @@ impl<'a> ParsedResponse<'a> {
         fields: &'a [FieldSpan],
         limits: &Limits,
         request_method: Method,
-    ) -> Result<Self, HttpError> {
+    ) -> Result<Self, PeerError> {
         let info = interpret_response(
             bytes,
             start,
@@ -442,7 +442,7 @@ mod tests {
 
     use super::*;
 
-    fn response(line: &[u8]) -> Result<ResponseInfo, HttpError> {
+    fn response(line: &[u8]) -> Result<ResponseInfo, PeerError> {
         let mut msg = line.to_vec();
         msg.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
         let mut lines = LineScan::new();
@@ -501,13 +501,13 @@ mod tests {
             );
             assert_eq!(
                 parse_response_head(msg.as_bytes(), &limits, method, &mut fields).err(),
-                Some(HttpError::ConflictingFraming)
+                Some(PeerError::ConflictingFraming)
             );
         }
         let msg = b"HTTP/1.1 204 Empty\r\nTransfer-Encoding: chunked\r\n\r\n";
         assert_eq!(
             parse_response_head(msg, &limits, Method::Get, &mut fields).err(),
-            Some(HttpError::InvalidTransferEncoding)
+            Some(PeerError::InvalidTransferEncoding)
         );
         let msg = b"HTTP/1.1 204 Empty\r\nContent-Length: 9\r\n\r\nnext";
         let Parsed::Complete { head, len } =
@@ -529,19 +529,19 @@ mod tests {
         assert_eq!(response(b"HTTP/1.1 204 No Content").unwrap().status, 204);
         assert_eq!(
             response(b"HTTP/1.1 20").err(),
-            Some(HttpError::InvalidStartLine)
+            Some(PeerError::InvalidStartLine)
         );
         assert_eq!(
             response(b"HTTP/1.1 2000").err(),
-            Some(HttpError::InvalidStartLine)
+            Some(PeerError::InvalidStartLine)
         );
         assert_eq!(
             response(b"HTTP/1.1200 OK").err(),
-            Some(HttpError::InvalidStartLine)
+            Some(PeerError::InvalidStartLine)
         );
         assert_eq!(
             response(b"HTTP/1.1 600").err(),
-            Some(HttpError::InvalidStatus)
+            Some(PeerError::InvalidStatus)
         );
     }
 
@@ -576,7 +576,7 @@ mod tests {
                 &mut fields
             )
             .err(),
-            Some(HttpError::InvalidStartLine)
+            Some(PeerError::InvalidStartLine)
         );
         let mut fields = [FieldSpan::default(); 4];
         assert!(matches!(

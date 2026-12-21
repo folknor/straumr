@@ -31,7 +31,7 @@ enum Src {
 /// # Examples
 ///
 /// ```
-/// use straumr_http::h2::hpack::{Decoder, HeaderList};
+/// use straumr_http_core::h2::hpack::{Decoder, HeaderList};
 ///
 /// let mut decoder = Decoder::new(256);
 /// let mut list = HeaderList::new(4096);
@@ -42,7 +42,7 @@ enum Src {
 /// // Index 62 is now that entry.
 /// decoder.decode(b"\xbe", &mut list)?;
 /// assert_eq!(list.get("custom-key"), Some(&b"custom-header"[..]));
-/// # Ok::<(), straumr_http::h2::HpackError>(())
+/// # Ok::<(), straumr_http_core::h2::HpackError>(())
 /// ```
 #[derive(Clone, Debug)]
 pub struct Decoder {

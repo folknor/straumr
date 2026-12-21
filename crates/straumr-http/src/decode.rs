@@ -8,7 +8,81 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-pub(crate) const ACCEPTED_CODINGS: &str = "gzip, br, zstd";
+use straumr_http_core::ContentCoding;
+
+// Every non-identity coding has a decoder in the exhaustive match below.
+pub(crate) static ACCEPTED_CODINGS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    ContentCoding::ALL
+        .into_iter()
+        .rev()
+        .filter(|c| *c != ContentCoding::Identity)
+        .map(ContentCoding::token)
+        .collect::<Vec<_>>()
+        .join(", ")
+});
+
+/// One decision per hop, taken before the outgoing header budget is charged.
+#[derive(Clone)]
+pub(super) enum Plan {
+    Automatic,
+    PassThrough,
+    Range { inserted_identity: bool },
+    Resume(resume::Download),
+}
+
+impl Plan {
+    pub(super) fn prepare(req: &mut Request, enabled: bool) -> Result<Self> {
+        if let Some(pin) = req.resume.take() {
+            pin.validate(req)?;
+            return Ok(Self::Resume(pin));
+        }
+        let headers = &mut req.headers;
+        let missing = !headers.contains_key(ACCEPT_ENCODING);
+        let (plan, offer) = if headers.contains_key(RANGE) {
+            (
+                Self::Range {
+                    inserted_identity: missing,
+                },
+                ContentCoding::Identity.token(),
+            )
+        } else if enabled && req.method != Method::HEAD {
+            (Self::Automatic, ACCEPTED_CODINGS.as_str())
+        } else {
+            return Ok(Self::PassThrough);
+        };
+        if missing {
+            headers
+                .try_insert(ACCEPT_ENCODING, HeaderValue::from_static(offer))
+                .map_err(|_| Error::new(ErrorKind::Limit))?;
+        }
+        Ok(plan)
+    }
+
+    pub(super) fn redirect(&self, headers: &mut HeaderMap) {
+        // Recompute generated identity on every hop. A later cross-origin
+        // redirect can drop Range even after several same-origin hops.
+        if matches!(
+            self,
+            Self::Range {
+                inserted_identity: true
+            }
+        ) {
+            headers.remove(ACCEPT_ENCODING);
+        }
+    }
+
+    pub(super) fn automatic(&self, status: StatusCode) -> bool {
+        matches!(self, Self::Automatic)
+            && straumr_http_core::status::has_complete_representation(status.as_u16())
+    }
+
+    pub(super) fn expected(&self, status: StatusCode, headers: &HeaderMap) -> Result<Option<u64>> {
+        match self {
+            Self::Resume(pin) => pin.expected(status.as_u16(), headers).map(Some),
+            _ => Ok(None),
+        }
+    }
+}
 
 /// The one coding to undo, or None to hand the body over as it came. Every
 /// field and every list element counts alike (RFC 9110 section 8.4), and
@@ -16,17 +90,14 @@ pub(crate) const ACCEPTED_CODINGS: &str = "gzip, br, zstd";
 /// client does not know, or a field it cannot read is passed on undecoded
 /// with its headers intact, so the caller sees what happened instead of
 /// losing the response; `x-gzip` is `gzip` (RFC 9110 section 8.4.1.3).
-fn coding(headers: &HeaderMap) -> Option<&'static str> {
+fn coding(headers: &HeaderMap) -> Option<ContentCoding> {
     let mut found = None;
     for value in headers.get_all(CONTENT_ENCODING) {
-        for token in value.to_str().ok()?.split(',').map(str::trim) {
-            let known = match token.to_ascii_lowercase().as_str() {
-                "" | "identity" => continue,
-                "gzip" | "x-gzip" => "gzip",
-                "br" => "br",
-                "zstd" => "zstd",
-                _ => return None,
-            };
+        for token in straumr_http_core::grammar::list_elements(value.as_bytes()) {
+            let known = ContentCoding::parse(std::str::from_utf8(token).ok()?)?;
+            if known == ContentCoding::Identity {
+                continue;
+            }
             if found.replace(known).is_some() {
                 return None;
             }
@@ -44,13 +115,13 @@ pub fn reader(headers: &mut HeaderMap, source: Reader) -> Result<Reader> {
     };
     let input = BufReader::with_capacity(crate::limits::DECODE_BUFFER, source);
     let decoded: Reader = match coding {
-        "gzip" => {
+        ContentCoding::Gzip => {
             let mut gzip = GzipDecoder::new(input);
             gzip.multiple_members(true);
             Box::new(gzip)
         }
-        "br" => Box::new(Brotli(BrotliDecoder::new(input))),
-        "zstd" => {
+        ContentCoding::Br => Box::new(Brotli(BrotliDecoder::new(input))),
+        ContentCoding::Zstd => {
             let limits = DecodeLimits::default()
                 .with_max_window_log(24)
                 .map_err(|_| Error::new(ErrorKind::Decode))?;
@@ -62,7 +133,7 @@ pub fn reader(headers: &mut HeaderMap, source: Reader) -> Result<Reader> {
                 finished: false,
             })
         }
-        _ => return Ok(input.into_inner()),
+        ContentCoding::Identity => return Ok(input.into_inner()),
     };
     headers.remove(CONTENT_LENGTH);
     headers.remove(CONTENT_ENCODING);
@@ -213,12 +284,12 @@ mod tests {
             assert!(!headers.contains_key(CONTENT_ENCODING), "{advertised}");
         }
         for (fields, expected) in [
-            (&["gzip"][..], Some("gzip")),
-            (&["X-GZIP"], Some("gzip")),
-            (&[" br "], Some("br")),
-            (&["zstd"], Some("zstd")),
-            (&["identity, gzip"], Some("gzip")),
-            (&["gzip,"], Some("gzip")),
+            (&["gzip"][..], Some(ContentCoding::Gzip)),
+            (&["X-GZIP"], Some(ContentCoding::Gzip)),
+            (&[" br "], Some(ContentCoding::Br)),
+            (&["zstd"], Some(ContentCoding::Zstd)),
+            (&["identity, gzip"], Some(ContentCoding::Gzip)),
+            (&["gzip,"], Some(ContentCoding::Gzip)),
             (&["identity"], None),
             (&["gzip, br"], None),
             (&["gzip", "br"], None),

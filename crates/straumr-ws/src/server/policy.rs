@@ -931,7 +931,7 @@ mod tests {
         assert!(out.starts_with(b"HTTP/1.1 429 Too Many Requests\r\n"));
         out.clear();
         write_refusal(499, None, &mut out).unwrap();
-        assert!(out.starts_with(b"HTTP/1.1 499 Client Error\r\n"));
+        assert!(out.starts_with(b"HTTP/1.1 499 \r\n"));
         for error in [
             RequestRefusal::MissingUpgrade,
             RequestRefusal::OriginRefused,

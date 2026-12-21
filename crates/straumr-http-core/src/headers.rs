@@ -1,6 +1,6 @@
 //! Field storage and iteration over indexed HTTP heads.
 use crate::{
-    HttpError, Span,
+    Span, UsageError,
     grammar::{ListSplit, is_h2c, list_elements},
     parse::scanner::Field,
     redact::{FieldName, FieldValue},
@@ -24,16 +24,21 @@ impl FieldBlock {
     }
 
     /// The caller validates the field and any message-specific rules.
-    pub(crate) fn push(&mut self, name: &str, value: &[u8], limit: usize) -> Result<(), HttpError> {
+    pub(crate) fn push(
+        &mut self,
+        name: &str,
+        value: &[u8],
+        limit: usize,
+    ) -> Result<(), UsageError> {
         let start = self.bytes.len();
         let length = name
             .len()
             .checked_add(value.len())
             .and_then(|n| n.checked_add(4))
-            .ok_or(HttpError::HeadersTooLarge)?;
+            .ok_or(UsageError::HeadersTooLarge)?;
         // Outgoing messages have no parser budget but still need u32 offsets.
         if length > limit.min(u32::MAX as usize).saturating_sub(start) {
-            return Err(HttpError::HeadersTooLarge);
+            return Err(UsageError::HeadersTooLarge);
         }
         write_field(&mut self.bytes, name, value);
         self.fields.push(Field {
@@ -43,7 +48,7 @@ impl FieldBlock {
         Ok(())
     }
 
-    pub(crate) fn push_upgrade(&mut self, protocol: &str) -> Result<(), HttpError> {
+    pub(crate) fn push_upgrade(&mut self, protocol: &str) -> Result<(), UsageError> {
         self.push("connection", b"upgrade", usize::MAX)?;
         self.push("upgrade", protocol.as_bytes(), usize::MAX)
     }
@@ -332,7 +337,7 @@ mod tests {
     fn field_limit_covers_the_whole_line_before_writing() {
         let mut block = FieldBlock::default();
         block.push("x", b"1", 6).unwrap();
-        assert_eq!(block.push("y", b"", 10), Err(HttpError::HeadersTooLarge));
+        assert_eq!(block.push("y", b"", 10), Err(UsageError::HeadersTooLarge));
         assert_eq!(block.bytes, b"x: 1\r\n");
         assert_eq!(block.iter().len(), 1);
     }

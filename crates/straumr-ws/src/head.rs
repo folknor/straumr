@@ -2,7 +2,7 @@
 //! HTTP core owns scanning, field spans and framing.
 
 use crate::{HeadReadError, RequestRefusal, ResponseRejected};
-use straumr_http_core::{HttpError, UpgradeHeadScan as Scan};
+use straumr_http_core::{PeerError, UpgradeHeadScan as Scan};
 
 /// The largest head accepted, request line and fields together.
 pub(crate) const MAX_HEAD: usize = 16 * 1024;
@@ -110,32 +110,32 @@ impl<E> HeadReader<E> {
 // a separate allowance for field names, separators and unretained fields.
 pub(crate) const MAX_PARTS: usize = 2 * MAX_HEAD;
 
-fn exceeds_budget(error: HttpError) -> bool {
+fn exceeds_budget(error: PeerError) -> bool {
     matches!(
         error,
-        HttpError::HeadersTooLarge
-            | HttpError::StartLineTooLong
-            | HttpError::FieldLineTooLong
-            | HttpError::TooManyHeaders
+        PeerError::HeadersTooLarge
+            | PeerError::StartLineTooLong
+            | PeerError::FieldLineTooLong
+            | PeerError::TooManyHeaders
     )
 }
 
-pub(crate) fn request_error(error: HttpError) -> RequestRefusal {
+pub(crate) fn request_error(error: PeerError) -> RequestRefusal {
     match error {
-        HttpError::MissingHost | HttpError::InvalidHost => RequestRefusal::InvalidHost,
-        HttpError::DuplicateContentLength
-        | HttpError::InvalidContentLength
-        | HttpError::ConflictingFraming
-        | HttpError::InvalidTransferEncoding
-        | HttpError::UnsupportedTransferEncoding
-        | HttpError::TransferEncodingInHttp10
-        | HttpError::BodyTooLarge => RequestRefusal::UnexpectedBody,
+        PeerError::MissingHost | PeerError::InvalidHost => RequestRefusal::InvalidHost,
+        PeerError::DuplicateContentLength
+        | PeerError::InvalidContentLength
+        | PeerError::ConflictingFraming
+        | PeerError::InvalidTransferEncoding
+        | PeerError::UnsupportedTransferEncoding
+        | PeerError::TransferEncodingInHttp10
+        | PeerError::BodyTooLarge => RequestRefusal::UnexpectedBody,
         e if exceeds_budget(e) => RequestRefusal::HeadTooLarge,
         _ => RequestRefusal::MalformedHead,
     }
 }
 
-pub(crate) fn response_error(error: HttpError) -> ResponseRejected {
+pub(crate) fn response_error(error: PeerError) -> ResponseRejected {
     if exceeds_budget(error) {
         ResponseRejected::HeadTooLarge
     } else {

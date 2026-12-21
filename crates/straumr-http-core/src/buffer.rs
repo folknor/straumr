@@ -57,6 +57,8 @@ impl Drop for Buffer {
         if self.wipe {
             zero(&mut self.data);
         }
+        #[cfg(all(test, feature = "client"))]
+        crate::wipe_growth::inspect(&self.data);
     }
 }
 
@@ -278,8 +280,16 @@ impl Buffer {
                     next.extend_from_slice(&self.data);
                     next.resize(grown, 0);
                     zero(&mut self.data);
+                    #[cfg(all(test, feature = "client"))]
+                    if !self.data.is_empty() {
+                        crate::wipe_growth::inspect(&self.data);
+                    }
                     self.data = next;
                 } else {
+                    #[cfg(all(test, feature = "client"))]
+                    if !self.data.is_empty() && grown > self.data.capacity() {
+                        crate::wipe_growth::inspect(&self.data);
+                    }
                     self.data.resize(grown, 0);
                 }
             } else if reclaimable > 0 && self.awaiting {

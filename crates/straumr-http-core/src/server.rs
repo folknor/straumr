@@ -3,8 +3,8 @@
 use alloc::vec::Vec;
 
 use crate::{
-    CloseReason, Headers, HttpDate, HttpError, Limits, Method, Persistence, RequestHead, Response,
-    Version,
+    CloseReason, Headers, HttpDate, Limits, Method, PeerError, Persistence, RequestHead, Response,
+    UsageError, Version,
     body::{BodyLength, BodyToken, Decoder, Encoder, Step},
     buffer::Buffer,
     fields::{check_response_field, check_trailers, check_upgrade_protocol},
@@ -322,11 +322,11 @@ impl ServerConn {
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{HttpError, Limits, ServerConn};
+    /// use straumr_http_core::{PeerError, Limits, ServerConn};
     ///
-    /// let mut conn = ServerConn::with_limits(Limits::new().with_max_body(4));
+    /// let mut conn = ServerConn::with_limits(Limits::new().with_max_body(straumr_http_core::BodyLimit(4)));
     /// let _ = conn.feed(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n");
-    /// assert_eq!(conn.poll().unwrap_err(), HttpError::BodyTooLarge);
+    /// assert_eq!(conn.poll().unwrap_err(), PeerError::BodyTooLarge);
     /// ```
     #[must_use]
     pub fn with_limits(limits: Limits) -> Self {
@@ -445,7 +445,7 @@ impl ServerConn {
 
     /// Records that the peer closed its sending side. A connection idle
     /// between requests then reports [`ServerEvent::Closed`]; one in the
-    /// middle of a request reports [`HttpError::UnexpectedEof`].
+    /// middle of a request reports [`PeerError::UnexpectedEof`].
     ///
     /// # Examples
     ///
@@ -464,8 +464,8 @@ impl ServerConn {
     ///
     /// # Errors
     ///
-    /// Any [`HttpError`] parse error. The connection is then finished: send
-    /// one error response (see [`HttpError::status`]) with
+    /// Any [`PeerError`] parse error. The connection is then finished: send
+    /// one error response (see [`PeerError::status`]) with
     /// [`respond`](Self::respond), flush, and close. It is written as an
     /// answer to a `GET`, or, once a `HEAD` request line has been read, to a
     /// `HEAD`, without content.
@@ -473,13 +473,13 @@ impl ServerConn {
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{HttpError, ServerConn};
+    /// use straumr_http_core::{PeerError, ServerConn};
     ///
     /// let mut conn = ServerConn::new();
     /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n");
-    /// assert_eq!(conn.poll().unwrap_err(), HttpError::ObsFold);
+    /// assert_eq!(conn.poll().unwrap_err(), PeerError::ObsFold);
     /// ```
-    pub fn poll(&mut self) -> Result<ServerEvent<'_>, HttpError> {
+    pub fn poll(&mut self) -> Result<ServerEvent<'_>, PeerError> {
         loop {
             match (&self.state, self.resp) {
                 (RequestPhase::Preface | RequestPhase::Head, _) => return self.poll_head(),
@@ -518,7 +518,7 @@ impl ServerConn {
         ServerEvent::NeedInput
     }
 
-    fn poll_head(&mut self) -> Result<ServerEvent<'_>, HttpError> {
+    fn poll_head(&mut self) -> Result<ServerEvent<'_>, PeerError> {
         let start = self.buf.pin();
         if matches!(self.state, RequestPhase::Preface) {
             // RFC 9113 section 3.4: prior-knowledge HTTP/2 starts the
@@ -527,7 +527,7 @@ impl ServerConn {
             // head), and wait while the input could still be the preface, so
             // the answer does not depend on how the bytes arrived.
             match is_h2_preface(self.buf.from(start)) {
-                Some(true) => return Err(self.fail(HttpError::Http2Preface)),
+                Some(true) => return Err(self.fail(PeerError::Http2Preface)),
                 Some(false) => self.state = RequestPhase::Head,
                 None if self.buf.is_eof() => self.state = RequestPhase::Head,
                 None => return Ok(self.need_input()),
@@ -544,7 +544,7 @@ impl ServerConn {
                     self.state = RequestPhase::Closed(Persistence::CloseAfter(CloseReason::Eof));
                     return Ok(ServerEvent::Closed);
                 }
-                return Err(self.fail(HttpError::UnexpectedEof));
+                return Err(self.fail(PeerError::UnexpectedEof));
             }
             Scan::Partial => return Ok(self.need_input()),
             Scan::Done(len) => len,
@@ -564,7 +564,7 @@ impl ServerConn {
         ))
     }
 
-    fn poll_body(&mut self) -> Result<ServerEvent<'_>, HttpError> {
+    fn poll_body(&mut self) -> Result<ServerEvent<'_>, PeerError> {
         // A loop, not a recursive call, so the body path stays inlinable.
         loop {
             let mut framing_bytes = 0;
@@ -614,7 +614,7 @@ impl ServerConn {
         }
     }
 
-    fn fail(&mut self, e: HttpError) -> HttpError {
+    fn fail(&mut self, e: PeerError) -> PeerError {
         // Save the request-line decision while the failed head is pinned.
         let request_line_is_head = match &self.state {
             RequestPhase::Active(exchange) => exchange.info.method == Method::Head,
@@ -718,13 +718,13 @@ impl ServerConn {
     /// # Errors
     ///
     /// - the first error recorded by the [`Response`] builder;
-    /// - [`HttpError::InvalidStatus`] for a status outside `100..=599`, or a
+    /// - [`UsageError::InvalidStatus`] for a status outside `100..=599`, or a
     ///   1xx other than 101;
-    /// - [`HttpError::BodyNotAllowed`] for a body on 1xx, 204, 304, 101, or a
+    /// - [`UsageError::BodyNotAllowed`] for a body on 1xx, 204, 304, 101, or a
     ///   2xx to `CONNECT`;
-    /// - [`HttpError::UpgradeNotOffered`] for a 101 whose protocol the
+    /// - [`UsageError::UpgradeNotOffered`] for a 101 whose protocol the
     ///   request's `Upgrade` field did not offer;
-    /// - [`HttpError::InvalidState`] when there is no request to answer, a
+    /// - [`UsageError::InvalidState`] when there is no request to answer, a
     ///   response was already started, or a 101 does not answer a complete
     ///   upgrade request.
     ///
@@ -746,7 +746,7 @@ impl ServerConn {
         &mut self,
         response: &Response,
         out: &mut Vec<u8>,
-    ) -> Result<BodyPlan, HttpError> {
+    ) -> Result<BodyPlan, UsageError> {
         self.respond_dated(response, None, out)
     }
 
@@ -772,14 +772,14 @@ impl ServerConn {
     /// let mut out = Vec::new();
     /// conn.respond_with_date(&Response::new(204), dates.update(784_111_777), &mut out)?;
     /// assert!(out.windows(35).any(|w| w == b"date: Sun, 06 Nov 1994 08:49:37 GMT"));
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn respond_with_date(
         &mut self,
         response: &Response,
         date: &HttpDate,
         out: &mut Vec<u8>,
-    ) -> Result<BodyPlan, HttpError> {
+    ) -> Result<BodyPlan, UsageError> {
         self.respond_dated(response, Some(date.as_bytes()), out)
     }
 
@@ -817,13 +817,13 @@ impl ServerConn {
     /// // Send `head` and `response.body_bytes()` together, e.g. with
     /// // `std::io::Write::write_vectored`.
     /// assert_eq!(response.body_bytes().map(<[u8]>::len), Some(64 * 1024));
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn respond_head_only(
         &mut self,
         response: &Response,
         out: &mut Vec<u8>,
-    ) -> Result<BodyPlan, HttpError> {
+    ) -> Result<BodyPlan, UsageError> {
         self.start_response(response, None, out)
     }
 
@@ -839,7 +839,7 @@ impl ServerConn {
         response: &Response,
         date: Option<&crate::HttpDate>,
         out: &mut Vec<u8>,
-    ) -> Result<BodyPlan, HttpError> {
+    ) -> Result<BodyPlan, UsageError> {
         self.start_response(response, date.map(|d| &d.as_bytes()[..]), out)
     }
 
@@ -853,10 +853,10 @@ impl ServerConn {
     ///
     /// # Errors
     ///
-    /// The first error recorded by the builder; [`HttpError::InvalidStatus`]
-    /// unless the status is in `102..=199`; [`HttpError::BodyNotAllowed`]
-    /// for a body; [`HttpError::InterimNotAllowed`] for an HTTP/1.0 request
-    /// or once the final response has started; [`HttpError::InvalidState`]
+    /// The first error recorded by the builder; [`UsageError::InvalidStatus`]
+    /// unless the status is in `102..=199`; [`UsageError::BodyNotAllowed`]
+    /// for a body; [`UsageError::InterimNotAllowed`] for an HTTP/1.0 request
+    /// or once the final response has started; [`UsageError::InvalidState`]
     /// when there is no request (or after a parse error, an upgrade, or the
     /// end of the connection).
     ///
@@ -873,30 +873,30 @@ impl ServerConn {
     /// conn.send_informational(&hints, &mut out)?;
     /// conn.respond(&Response::text(200, "page"), &mut out)?;
     /// assert!(out.starts_with(b"HTTP/1.1 103 Early Hints\r\nlink: </style.css>"));
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn send_informational(
         &mut self,
         interim: &Response,
         out: &mut Vec<u8>,
-    ) -> Result<(), HttpError> {
+    ) -> Result<(), UsageError> {
         if let Some(e) = interim.error() {
             return Err(e);
         }
         let status = interim.status();
         if !(102..=199).contains(&status) {
-            return Err(HttpError::InvalidStatus);
+            return Err(UsageError::InvalidStatus);
         }
         if !matches!(&interim.body, OutBody::Full(b) if b.is_empty()) {
-            return Err(HttpError::BodyNotAllowed);
+            return Err(UsageError::BodyNotAllowed);
         }
         let RequestPhase::Active(exchange) = &mut self.state else {
-            return Err(HttpError::InvalidState(
-                "an interim response needs a request to answer",
+            return Err(UsageError::InvalidState(
+                crate::InvalidState::InterimNeedsRequest,
             ));
         };
         if exchange.info.version != Version::Http11 || self.resp != ResponsePhase::Idle {
-            return Err(HttpError::InterimNotAllowed);
+            return Err(UsageError::InterimNotAllowed);
         }
         write_status_line(out, status);
         out.extend_from_slice(interim.fields());
@@ -1184,7 +1184,7 @@ impl ServerConn {
         response: &Response,
         date: Option<&[u8]>,
         out: &mut O,
-    ) -> Result<BodyPlan, HttpError> {
+    ) -> Result<BodyPlan, UsageError> {
         let plan = self.start_response(response, date, out)?;
         if plan == BodyPlan::Raw {
             if let OutBody::Full(body) = &response.body {
@@ -1232,17 +1232,19 @@ impl ServerConn {
         }
     }
 
-    fn response_version(&self) -> Result<Version, HttpError> {
+    fn response_version(&self) -> Result<Version, UsageError> {
         match (&self.state, self.resp) {
             (RequestPhase::Active(exchange), ResponsePhase::Idle) => Ok(exchange.info.version),
             (RequestPhase::Failed { .. }, ResponsePhase::Idle) => Ok(Version::Http11),
             (RequestPhase::Head | RequestPhase::Preface, _) => {
-                Err(HttpError::InvalidState("no request to respond to"))
+                Err(UsageError::InvalidState(crate::InvalidState::NoRequest))
             }
             (RequestPhase::Upgraded(..) | RequestPhase::Closed(_), _) => Err(
-                HttpError::InvalidState("the connection is closed or upgraded"),
+                UsageError::InvalidState(crate::InvalidState::ConnectionGone),
             ),
-            _ => Err(HttpError::InvalidState("a response was already started")),
+            _ => Err(UsageError::InvalidState(
+                crate::InvalidState::AlreadyResponding,
+            )),
         }
     }
 
@@ -1251,19 +1253,19 @@ impl ServerConn {
         kind: ResponseKind,
         upgrade: Option<&[u8]>,
         close: bool,
-    ) -> Result<Persistence, HttpError> {
+    ) -> Result<Persistence, UsageError> {
         if let ResponseKind::HandOff(transition) = kind {
             let complete = matches!(&self.state, RequestPhase::Active(exchange)
                 if exchange.read() && (exchange.info.upgrade || exchange.info.method == Method::Connect));
             if !complete || (transition == HandOff::Upgrade && upgrade.is_none()) {
-                return Err(HttpError::InvalidState(
-                    "101 (or 2xx to CONNECT) must answer a complete upgrade request; build it with Response::switching_protocols",
+                return Err(UsageError::InvalidState(
+                    crate::InvalidState::IncompleteUpgrade,
                 ));
             }
             if transition == HandOff::Upgrade
                 && !upgrade.is_some_and(|p| self.request().is_some_and(|r| r.offers(p)))
             {
-                return Err(HttpError::UpgradeNotOffered);
+                return Err(UsageError::UpgradeNotOffered);
             }
             Ok(Persistence::HandOff(transition))
         } else if close {
@@ -1286,24 +1288,24 @@ impl ServerConn {
         spec: &S,
         date: Option<&[u8]>,
         out: &mut O,
-    ) -> Result<BodyPlan, HttpError> {
+    ) -> Result<BodyPlan, UsageError> {
         // Builder errors (a Response) or field errors (a borrowed head)
         // come first, as when a Response is written.
         let has_date = spec.check()?;
         let version = self.response_version()?;
         let (status, body, upgrade) = (spec.status(), spec.body(), spec.upgrade());
         if !(100..=599).contains(&status) || ((100..200).contains(&status) && status != 101) {
-            return Err(HttpError::InvalidStatus);
+            return Err(UsageError::InvalidStatus);
         }
         if upgrade.is_some() && status != 101 {
-            return Err(HttpError::InvalidState(
-                "an upgrade protocol needs status 101",
+            return Err(UsageError::InvalidState(
+                crate::InvalidState::UpgradeNeeds101,
             ));
         }
         let kind = response_kind(self.answer_method(), status);
         let send_framing = matches!(kind, ResponseKind::Body | ResponseKind::Head);
         if !send_framing && !matches!(body, OutgoingBody::Empty | OutgoingBody::Full(0)) {
-            return Err(HttpError::BodyNotAllowed);
+            return Err(UsageError::BodyNotAllowed);
         }
         let mut persistence = self.response_persistence(kind, upgrade, spec.close())?;
         let encoder = match body {
@@ -1369,14 +1371,14 @@ impl ServerConn {
         Ok(plan)
     }
 
-    fn encoder(&mut self, token: BodyToken) -> Result<&mut Encoder, HttpError> {
+    fn encoder(&mut self, token: BodyToken) -> Result<&mut Encoder, UsageError> {
         match &mut self.resp {
             ResponsePhase::Streaming {
                 token: active,
                 encoder,
             } if *active == token => Ok(encoder),
-            _ => Err(HttpError::InvalidState(
-                "no matching streamed response in progress",
+            _ => Err(UsageError::InvalidState(
+                crate::InvalidState::InactiveResponse,
             )),
         }
     }
@@ -1393,11 +1395,11 @@ impl ServerConn {
     ///
     /// # Errors
     ///
-    /// [`HttpError::InterimNotAllowed`] for an HTTP/1.0 request (RFC 9110
+    /// [`UsageError::InterimNotAllowed`] for an HTTP/1.0 request (RFC 9110
     /// section 15.2 forbids any 1xx to an HTTP/1.0 client), once a body byte
     /// has been read or the whole body has arrived, once a response has
     /// started, or when `100 Continue` was already sent for this request;
-    /// [`HttpError::InvalidState`] when no request is waiting for its body
+    /// [`UsageError::InvalidState`] when no request is waiting for its body
     /// (none has arrived, or the connection failed, closed, or upgraded).
     ///
     /// # Examples
@@ -1412,23 +1414,23 @@ impl ServerConn {
     /// let mut out = Vec::new();
     /// conn.send_continue(&mut out)?;
     /// assert_eq!(out, b"HTTP/1.1 100 Continue\r\n\r\n");
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
-    pub fn send_continue(&mut self, out: &mut Vec<u8>) -> Result<(), HttpError> {
+    pub fn send_continue(&mut self, out: &mut Vec<u8>) -> Result<(), UsageError> {
         let RequestPhase::Active(exchange) = &mut self.state else {
-            return Err(HttpError::InvalidState(
-                "100 Continue needs a request whose body is still to come",
+            return Err(UsageError::InvalidState(
+                crate::InvalidState::ContinueNeedsBody,
             ));
         };
         let BodyRead::Reading { decoder, interim } = &mut exchange.body else {
-            return Err(HttpError::InterimNotAllowed);
+            return Err(UsageError::InterimNotAllowed);
         };
         if decoder.is_read()
             || *interim != ContinueState::Available
             || self.resp != ResponsePhase::Idle
             || exchange.info.version != Version::Http11
         {
-            return Err(HttpError::InterimNotAllowed);
+            return Err(UsageError::InterimNotAllowed);
         }
         *interim = ContinueState::Sent;
         out.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
@@ -1440,8 +1442,8 @@ impl ServerConn {
     ///
     /// # Errors
     ///
-    /// [`HttpError::BodyLengthMismatch`] past the declared
-    /// [`Response::content_length`], or [`HttpError::InvalidState`] when
+    /// [`UsageError::BodyLengthMismatch`] past the declared
+    /// [`Response::content_length`], or [`UsageError::InvalidState`] when
     /// `token` does not identify the active stream.
     ///
     /// # Examples
@@ -1464,7 +1466,7 @@ impl ServerConn {
         token: BodyToken,
         data: &[u8],
         out: &mut O,
-    ) -> Result<(), HttpError> {
+    ) -> Result<(), UsageError> {
         self.encoder(token)?.write(data, out)
     }
 
@@ -1472,14 +1474,14 @@ impl ServerConn {
     ///
     /// # Errors
     ///
-    /// [`HttpError::BodyLengthMismatch`] when fewer bytes than the declared
-    /// length were sent, or [`HttpError::InvalidState`] when `token` does
+    /// [`UsageError::BodyLengthMismatch`] when fewer bytes than the declared
+    /// length were sent, or [`UsageError::InvalidState`] when `token` does
     /// not identify the active stream. A failed end leaves it active.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{BodyPlan, HttpError, Response, ServerConn, ServerEvent};
+    /// use straumr_http_core::{BodyPlan, UsageError, Response, ServerConn, ServerEvent};
     ///
     /// let mut conn = ServerConn::new();
     /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
@@ -1488,13 +1490,13 @@ impl ServerConn {
     /// let plan = conn.respond(&Response::new(200).content_length(3), &mut out).unwrap();
     /// let BodyPlan::Stream(token) = plan else { panic!("expected stream") };
     /// conn.send_body(token, b"ab", &mut out).unwrap();
-    /// assert_eq!(conn.end_body(token, &mut out), Err(HttpError::BodyLengthMismatch));
+    /// assert_eq!(conn.end_body(token, &mut out), Err(UsageError::BodyLengthMismatch));
     /// ```
     pub fn end_body<O: Output + ?Sized>(
         &mut self,
         token: BodyToken,
         out: &mut O,
-    ) -> Result<(), HttpError> {
+    ) -> Result<(), UsageError> {
         self.end_body_with_trailers(token, &[], out)
     }
 
@@ -1510,19 +1512,19 @@ impl ServerConn {
     ///
     /// # Errors
     ///
-    /// [`HttpError::TrailerNotAllowed`] for a field RFC 9110 section 6.5.1
+    /// [`UsageError::TrailerNotAllowed`] for a field RFC 9110 section 6.5.1
     /// keeps out of trailers (framing, routing, authentication, request
     /// modifiers, response control, content handling: `content-length`,
     /// `host`, `authorization`, `set-cookie`, `content-type`, `date`, and
     /// others of those kinds) or for a body declared with
     /// [`Response::content_length`]; the field errors of
-    /// [`Response::header`]; [`HttpError::BodyLengthMismatch`] and
-    /// [`HttpError::InvalidState`] as for [`end_body`](Self::end_body).
+    /// [`Response::header`]; [`UsageError::BodyLengthMismatch`] and
+    /// [`UsageError::InvalidState`] as for [`end_body`](Self::end_body).
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{BodyPlan, HttpError, Response, ServerConn, ServerEvent};
+    /// use straumr_http_core::{BodyPlan, UsageError, Response, ServerConn, ServerEvent};
     ///
     /// let mut conn = ServerConn::new();
     /// let _ = conn.feed(b"GET /data HTTP/1.1\r\nHost: a\r\nTE: trailers\r\n\r\n");
@@ -1533,21 +1535,21 @@ impl ServerConn {
     /// conn.send_body(token, b"rows", &mut out)?;
     /// assert_eq!(
     ///     conn.end_body_with_trailers(token, &[("content-type", b"text/csv")], &mut out),
-    ///     Err(HttpError::TrailerNotAllowed)
+    ///     Err(UsageError::TrailerNotAllowed)
     /// );
     /// conn.end_body_with_trailers(token, &[("server-timing", b"db;dur=53")], &mut out)?;
     /// assert!(out.ends_with(b"4\r\nrows\r\n0\r\nserver-timing: db;dur=53\r\n\r\n"));
-    /// # Ok::<(), straumr_http_core::HttpError>(())
+    /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn end_body_with_trailers<O: Output + ?Sized>(
         &mut self,
         token: BodyToken,
         trailers: &[(&str, &[u8])],
         out: &mut O,
-    ) -> Result<(), HttpError> {
+    ) -> Result<(), UsageError> {
         let encoder = self.encoder(token)?;
         if !trailers.is_empty() && !matches!(encoder, Encoder::Chunked | Encoder::CloseDelimited) {
-            return Err(HttpError::TrailerNotAllowed);
+            return Err(UsageError::TrailerNotAllowed);
         }
         match encoder {
             Encoder::Chunked => push_last_chunk_with_trailers(out, trailers)?,
@@ -1575,7 +1577,7 @@ pub(crate) trait HeadSource {
     fn upgrade(&self) -> Option<&[u8]>;
     /// Validates what the builder did not: returns whether a `date` field
     /// is set.
-    fn check(&self) -> Result<bool, HttpError>;
+    fn check(&self) -> Result<bool, UsageError>;
     fn write_fields<O: Output + ?Sized>(&self, out: &mut O);
 }
 
@@ -1605,7 +1607,7 @@ impl HeadSource for Response {
     }
 
     #[inline]
-    fn check(&self) -> Result<bool, HttpError> {
+    fn check(&self) -> Result<bool, UsageError> {
         match self.error() {
             Some(e) => Err(e),
             None => Ok(self.has_date),
@@ -1639,7 +1641,7 @@ impl HeadSource for ResponseHeadRef<'_> {
         self.upgrade.map(str::as_bytes)
     }
 
-    fn check(&self) -> Result<bool, HttpError> {
+    fn check(&self) -> Result<bool, UsageError> {
         if let Some(protocol) = self.upgrade {
             check_upgrade_protocol(protocol.as_bytes())?;
         }
@@ -1737,7 +1739,7 @@ mod tests {
             // A refused end leaves the response unfinished.
             assert_eq!(
                 conn.end_body(token, &mut out),
-                Err(HttpError::BodyLengthMismatch)
+                Err(UsageError::BodyLengthMismatch)
             );
             assert!(matches!(conn.poll(), Ok(ServerEvent::AwaitingResponse)));
             conn.send_body(token, b"o", &mut out).unwrap();
@@ -1803,7 +1805,7 @@ mod tests {
     fn test_streamed_error_response_is_awaited_before_closing() {
         let mut conn = ServerConn::new();
         let _taken = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n");
-        assert_eq!(conn.poll().unwrap_err(), HttpError::ObsFold);
+        assert_eq!(conn.poll().unwrap_err(), PeerError::ObsFold);
         let mut out = Vec::new();
         let BodyPlan::Stream(token) = conn
             .respond(&Response::new(400).chunked(), &mut out)
@@ -1990,7 +1992,7 @@ mod tests {
     fn test_respond_after_failure_is_once_and_closes() {
         let mut conn = ServerConn::new();
         let _taken = conn.feed(b"GET / HTTP/1.1\r\n\r\n");
-        assert_eq!(conn.poll().unwrap_err(), HttpError::MissingHost);
+        assert_eq!(conn.poll().unwrap_err(), PeerError::MissingHost);
         let mut out = Vec::new();
         conn.respond(&Response::new(400), &mut out).unwrap();
         assert!(out.starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
@@ -2005,38 +2007,38 @@ mod tests {
         let mut out = Vec::new();
         assert!(matches!(
             conn.respond(&Response::new(200), &mut out),
-            Err(HttpError::InvalidState(_))
+            Err(UsageError::InvalidState(_))
         ));
         assert!(matches!(
             conn.send_body(token, b"x", &mut out),
-            Err(HttpError::InvalidState(_))
+            Err(UsageError::InvalidState(_))
         ));
         assert!(matches!(
             conn.end_body(token, &mut out),
-            Err(HttpError::InvalidState(_))
+            Err(UsageError::InvalidState(_))
         ));
         let _taken = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
         assert_eq!(events(&mut conn), vec!["req /", "end"]);
         assert_eq!(
             conn.respond(&Response::new(99), &mut out),
-            Err(HttpError::InvalidStatus)
+            Err(UsageError::InvalidStatus)
         );
         assert_eq!(
             conn.respond(&Response::new(100), &mut out),
-            Err(HttpError::InvalidStatus)
+            Err(UsageError::InvalidStatus)
         );
         assert_eq!(
             conn.respond(&Response::new(204).body(&b"x"[..]), &mut out),
-            Err(HttpError::BodyNotAllowed)
+            Err(UsageError::BodyNotAllowed)
         );
         assert!(matches!(
             conn.respond(&Response::switching_protocols("x"), &mut out),
-            Err(HttpError::InvalidState(_))
+            Err(UsageError::InvalidState(_))
         ));
         conn.respond(&Response::new(204), &mut out).unwrap();
         assert!(matches!(
             conn.respond(&Response::new(200), &mut out),
-            Err(HttpError::InvalidState(_))
+            Err(UsageError::InvalidState(_))
         ));
     }
 
@@ -2083,7 +2085,7 @@ mod tests {
             let response = Response::switching_protocols("x").without_header(name);
             assert!(matches!(
                 conn.respond(&response, &mut out),
-                Err(HttpError::InvalidState(_))
+                Err(UsageError::InvalidState(_))
             ));
             assert!(!conn.is_upgraded());
             assert!(out.is_empty());
@@ -2106,7 +2108,7 @@ mod tests {
         for refused in ["ftp", "foo/3", "websocket/12", "h2c"] {
             assert_eq!(
                 conn.respond(&Response::switching_protocols(refused), &mut out),
-                Err(HttpError::UpgradeNotOffered),
+                Err(UsageError::UpgradeNotOffered),
                 "{refused}"
             );
             assert!(out.is_empty());
@@ -2125,7 +2127,7 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(
             conn.respond(&Response::switching_protocols("irc"), &mut out),
-            Err(HttpError::UpgradeNotOffered)
+            Err(UsageError::UpgradeNotOffered)
         );
         conn.respond(&Response::new(426), &mut out).unwrap();
         assert!(out.starts_with(b"HTTP/1.1 426 Upgrade Required\r\n"));
@@ -2143,7 +2145,7 @@ mod tests {
         let mut out = Vec::new();
         assert!(matches!(
             conn.respond(&Response::switching_protocols("websocket"), &mut out),
-            Err(HttpError::InvalidState(_))
+            Err(UsageError::InvalidState(_))
         ));
         conn.respond(&Response::new(200), &mut out).unwrap();
         assert!(matches!(conn.poll(), Ok(ServerEvent::NeedInput)));

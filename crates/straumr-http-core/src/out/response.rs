@@ -8,11 +8,11 @@
 
 use super::{OutBody, body_debug};
 use crate::{
-    HeaderValues, HttpError, ListElements, OutgoingBody,
+    HeaderValues, ListElements, OutgoingBody, PeerError, UsageError,
     fields::{check_response_field, check_upgrade_protocol},
     headers::FieldBlock,
 };
-use alloc::{borrow::Cow, format};
+use alloc::borrow::Cow;
 use core::fmt;
 
 /// A response for a [`ServerConn`](crate::ServerConn) to send.
@@ -45,7 +45,7 @@ pub struct Response {
     pub(crate) close: bool,
     pub(crate) upgrade: bool,
     pub(crate) has_date: bool,
-    error: Option<HttpError>,
+    error: Option<UsageError>,
 }
 
 impl Response {
@@ -89,17 +89,16 @@ impl Response {
     }
 
     /// The response a server sends after [`ServerConn::poll`](crate::ServerConn::poll)
-    /// returned a parse error: the status from [`HttpError::status`] (400
-    /// when it has none), a short `text/plain` body with the error's
+    /// returned a parse error: the status from [`PeerError::status`], a short `text/plain` body with the error's
     /// one-line description, and [`close`](Self::close). The text is static
     /// and never includes the bytes that were refused.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{HttpError, Response, ServerConn};
+    /// use straumr_http_core::{PeerError, Response, ServerConn};
     ///
-    /// let r = Response::from_error(&HttpError::HeadersTooLarge);
+    /// let r = Response::from_error(&PeerError::HeadersTooLarge);
     /// assert_eq!(r.status(), 431);
     /// assert!(r.closes());
     ///
@@ -111,15 +110,8 @@ impl Response {
     /// assert!(out.starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
     /// ```
     #[must_use]
-    pub fn from_error(error: &HttpError) -> Self {
-        let body = match error {
-            HttpError::InvalidState(_) => b"invalid call order".to_vec(),
-            _ => format!("{error}").into_bytes(),
-        };
-        Self::new(error.status().unwrap_or(400))
-            .header("content-type", "text/plain; charset=utf-8")
-            .body(body)
-            .close()
+    pub fn from_error(error: &PeerError) -> Self {
+        Self::text(error.status(), error.message()).close()
     }
 
     /// A `101 Switching Protocols` response handing the connection to
@@ -132,11 +124,11 @@ impl Response {
     /// compared ASCII case-insensitively; a name without a version matches
     /// an offer of that name with any version. Otherwise, and always for
     /// `h2c` (RFC 9113 section 3.1), writing it fails with
-    /// [`HttpError::UpgradeNotOffered`]. Writing it fails with
-    /// [`HttpError::InvalidState`] when the request is not a complete
+    /// [`UsageError::UpgradeNotOffered`]. Writing it fails with
+    /// [`UsageError::InvalidState`] when the request is not a complete
     /// upgrade request ([`RequestHead::is_upgrade`](crate::RequestHead::is_upgrade)
     /// false, or its body not yet read), and with
-    /// [`HttpError::InvalidHeaderValue`] when `protocol` is not a token.
+    /// [`UsageError::InvalidHeaderValue`] when `protocol` is not a token.
     ///
     /// # Examples
     ///
@@ -163,19 +155,19 @@ impl Response {
     /// whitespace. The framing and hop-by-hop fields (`content-length`,
     /// `transfer-encoding`, `connection`, `upgrade`, `trailer`, `keep-alive`,
     /// `proxy-connection`, and `te`) are refused with
-    /// [`HttpError::ReservedHeader`]; the first problem is reported when the
+    /// [`UsageError::ReservedHeader`]; the first problem is reported when the
     /// response is written.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_http_core::{HttpError, Response, ServerConn};
+    /// use straumr_http_core::{UsageError, Response, ServerConn};
     ///
     /// let bad = Response::new(200).header("content-length", "5");
     /// let mut conn = ServerConn::new();
     /// let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     /// let _ = conn.poll();
-    /// assert_eq!(conn.respond(&bad, &mut Vec::new()), Err(HttpError::ReservedHeader));
+    /// assert_eq!(conn.respond(&bad, &mut Vec::new()), Err(UsageError::ReservedHeader));
     /// ```
     #[must_use]
     pub fn header(mut self, name: &str, value: impl AsRef<[u8]>) -> Self {
@@ -229,7 +221,7 @@ impl Response {
     }
 
     /// Streams a body of exactly `len` bytes, sent with `content-length`;
-    /// sending more or fewer is [`HttpError::BodyLengthMismatch`].
+    /// sending more or fewer is [`UsageError::BodyLengthMismatch`].
     ///
     /// # Examples
     ///
@@ -438,7 +430,7 @@ impl Response {
         }
     }
 
-    pub(crate) fn error(&self) -> Option<HttpError> {
+    pub(crate) fn error(&self) -> Option<UsageError> {
         self.error
     }
 
@@ -483,30 +475,30 @@ mod tests {
             Response::new(200)
                 .header("Transfer-Encoding", "chunked")
                 .error(),
-            Some(HttpError::ReservedHeader)
+            Some(UsageError::ReservedHeader)
         );
         assert_eq!(
             Response::new(200).header("bad name", "x").error(),
-            Some(HttpError::InvalidHeaderName)
+            Some(UsageError::InvalidHeaderName)
         );
         assert_eq!(
             Response::new(200).header("x", "a\r\nInjected: 1").error(),
-            Some(HttpError::BareCr)
+            Some(UsageError::BareCr)
         );
         assert_eq!(
             Response::new(200).header("x", " padded").error(),
-            Some(HttpError::InvalidHeaderValue)
+            Some(UsageError::InvalidHeaderValue)
         );
         // The first error sticks.
         let r = Response::new(200)
             .header("a b", "1")
             .header("connection", "close");
-        assert_eq!(r.error(), Some(HttpError::InvalidHeaderName));
+        assert_eq!(r.error(), Some(UsageError::InvalidHeaderName));
     }
 
     #[test]
     fn test_from_error_uses_status_text_and_close() {
-        let r = Response::from_error(&HttpError::UnsupportedTransferEncoding);
+        let r = Response::from_error(&PeerError::UnsupportedTransferEncoding);
         assert_eq!(r.status(), 501);
         assert!(r.closes());
         assert_eq!(
@@ -516,19 +508,15 @@ mod tests {
         assert_eq!(
             r.body_bytes(),
             Some(
-                HttpError::UnsupportedTransferEncoding
+                PeerError::UnsupportedTransferEncoding
                     .to_string()
                     .as_bytes()
             )
         );
-        // Errors without a request status still get a well-formed 400.
+        // A truncated message is a bad request.
         assert_eq!(
-            Response::from_error(&HttpError::UnexpectedEof).status(),
+            Response::from_error(&PeerError::UnexpectedEof).status(),
             400
-        );
-        assert_eq!(
-            Response::from_error(&HttpError::InvalidState("x")).error(),
-            None
         );
     }
     #[test]
@@ -538,15 +526,15 @@ mod tests {
         assert_eq!(r.upgrade_protocol(), Some(&b"foo/2"[..]));
         assert_eq!(
             Response::switching_protocols("h2c").error(),
-            Some(HttpError::UpgradeNotOffered)
+            Some(UsageError::UpgradeNotOffered)
         );
         assert_eq!(
             Response::switching_protocols("H2C").error(),
-            Some(HttpError::UpgradeNotOffered)
+            Some(UsageError::UpgradeNotOffered)
         );
         assert_eq!(
             Response::switching_protocols("foo/").error(),
-            Some(HttpError::InvalidHeaderValue)
+            Some(UsageError::InvalidHeaderValue)
         );
         assert_eq!(Response::new(200).upgrade_protocol(), None);
     }
@@ -575,7 +563,7 @@ mod tests {
         assert!(alloc::format!("{r:?}").contains("Response"));
         assert_eq!(
             Response::switching_protocols("a b").error(),
-            Some(HttpError::InvalidHeaderValue)
+            Some(UsageError::InvalidHeaderValue)
         );
     }
 }

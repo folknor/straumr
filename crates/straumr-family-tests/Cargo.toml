@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dev-dependencies]
+straumr-http-core = { workspace = true, features = ["client"] }
 straumr-http = { workspace = true, features = ["high-level-client", "tokio"] }
 straumr-proxy = { workspace = true, features = ["http-connector", "tokio"] }
 straumr-server = { workspace = true, features = ["tls", "tokio", "web"] }

@@ -1,7 +1,8 @@
 # straumr-http-core
 
-The HTTP/1.1 message layer that straumr-server and straumr-http share, with
-no I/O and no dependencies: the RFC 9110 field grammar (`grammar`), methods,
+Shared sans-IO HTTP engines for clients and servers. The `h2` module contains
+HTTP/2 connections, framing and HPACK. The HTTP/1.1 engine includes
+the RFC 9110 field grammar (`grammar`), methods,
 status codes, versions, header and limit types, head parsing and message
 framing (RFC 9112), chunked bodies, HTTP dates, and the sans-IO connection
 state machines.
@@ -19,7 +20,7 @@ let _ = conn.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
 let mut out = Vec::new();
 while !matches!(conn.poll()?, ServerEvent::RequestEnd) {}
 conn.respond(&Response::text(200, "ok"), &mut out)?;
-# Ok::<(), straumr_http_core::HttpError>(())
+# Ok::<(), std::io::Error>(())
 ```
 
 The protocol conformance and property suites run directly against the core
@@ -28,5 +29,5 @@ that use these engines.
 
 ## Borrowed code
 
-The engine comes from http-net and the byte grammar from parse-net; see
+The HTTP engines use code from http-net, h2-net, rama and parse-net. See
 [NOTICE](NOTICE).

@@ -5,8 +5,8 @@
 
 use proptest::prelude::*;
 use straumr_http_core::{
-    BodyFraming, ClientConn, ClientEvent, CloseReason, HttpError, Limits, Persistence, Progress,
-    Request, Response, ServerConn, ServerEvent,
+    BodyFraming, ClientConn, ClientEvent, CloseReason, Limits, PeerError, Persistence, Progress,
+    Request, Response, ServerConn, ServerEvent, UsageError,
 };
 
 fn get(path: &str) -> Request {
@@ -62,7 +62,9 @@ fn test_pipelined_gets_responses_match_requests_in_order() {
     assert!(!conn.can_send(), "the depth is full");
     assert!(matches!(
         conn.send_request(&get("/8"), &mut out),
-        Err(HttpError::InvalidState(_))
+        Err(UsageError::InvalidState(
+            straumr_http_core::InvalidState::PipelineFull
+        ))
     ));
     let wire: Vec<u8> = (0..8).flat_map(|i| response(&format!("r{i}"))).collect();
     let (bodies, last) = read_responses(&mut conn, &wire, &[]);
@@ -96,7 +98,9 @@ fn test_pipelining_refuses_unsafe_requests() {
     conn.send_request(&get("/"), &mut out).unwrap();
     assert!(matches!(
         conn.send_request(&get("/2"), &mut out),
-        Err(HttpError::InvalidState(_))
+        Err(UsageError::InvalidState(
+            straumr_http_core::InvalidState::PipelineFull
+        ))
     ));
 
     let limits = Limits::new().try_with_pipeline_depth(4).unwrap();
@@ -106,7 +110,9 @@ fn test_pipelining_refuses_unsafe_requests() {
     let post = Request::post("/").header("host", "a").body(&b"x"[..]);
     assert!(matches!(
         conn.send_request(&post, &mut out),
-        Err(HttpError::InvalidState(_))
+        Err(UsageError::InvalidState(
+            straumr_http_core::InvalidState::NotPipelinable
+        ))
     ));
     let mut conn = ClientConn::with_limits(limits);
     conn.send_request(&post, &mut out).unwrap();
@@ -125,7 +131,9 @@ fn test_pipelining_refuses_unsafe_requests() {
     let streamed = Request::put("/2").header("host", "a").content_length(1);
     assert!(matches!(
         conn.send_request(&streamed, &mut out),
-        Err(HttpError::InvalidState(_))
+        Err(UsageError::InvalidState(
+            straumr_http_core::InvalidState::NotPipelinable
+        ))
     ));
 
     // After a request that asked to close, nothing more is sent.
@@ -260,7 +268,7 @@ fn test_server_reset_checks_the_http2_preface_again() {
     assert!(matches!(conn.poll(), Ok(ServerEvent::Request(_))));
     conn.reset();
     let _feed_result = conn.feed(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
-    assert_eq!(conn.poll().unwrap_err(), HttpError::Http2Preface);
+    assert_eq!(conn.poll().unwrap_err(), PeerError::Http2Preface);
 }
 
 #[test]
@@ -466,7 +474,7 @@ fn test_no_pipelining_after_a_response_that_closes() {
         let before = out.len();
         assert!(matches!(
             conn.send_request(&get("/2"), &mut out),
-            Err(HttpError::InvalidState(_))
+            Err(UsageError::InvalidState(_))
         ));
         assert_eq!(out.len(), before, "nothing written");
         assert_eq!(conn.outstanding(), 1);
@@ -515,21 +523,21 @@ fn test_outstanding_counts_the_response_that_failed() {
         (error, conn.outstanding())
     };
     // EOF before any response: all three are unanswered.
-    assert_eq!(three(b"", true), (Some(HttpError::UnexpectedEof), 3));
+    assert_eq!(three(b"", true), (Some(PeerError::UnexpectedEof), 3));
     // A bad head: the same.
     assert_eq!(
         three(b"junk\r\n\r\n", false),
-        (Some(HttpError::InvalidStartLine), 3)
+        (Some(PeerError::InvalidStartLine), 3)
     );
     // One answered, EOF in the middle of the next body.
     let mut wire = response("first");
     wire.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsec");
-    assert_eq!(three(&wire, true), (Some(HttpError::UnexpectedEof), 2));
+    assert_eq!(three(&wire, true), (Some(PeerError::UnexpectedEof), 2));
     // One request alone.
     let mut conn = ClientConn::new();
     conn.send_request(&get("/"), &mut Vec::new()).unwrap();
     conn.feed_eof();
-    assert_eq!(conn.poll().err(), Some(HttpError::UnexpectedEof));
+    assert_eq!(conn.poll().err(), Some(PeerError::UnexpectedEof));
     assert_eq!(conn.outstanding(), 1);
     // `reset` forgets it.
     conn.reset();
@@ -587,7 +595,7 @@ fn test_reuse_queries_agree_with_send_request_at_response_end() {
     assert!(!conn.is_reusable() && !conn.can_send());
     assert_eq!(
         conn.send_request(&get("/"), &mut Vec::new()),
-        Err(HttpError::UnexpectedData)
+        Err(UsageError::UnexpectedData)
     );
 }
 
@@ -674,15 +682,15 @@ fn late_upload_calls_cannot_affect_the_next_request() {
     let before = out.clone();
     assert!(matches!(
         conn.send_body(first, b"late", &mut out),
-        Err(HttpError::InvalidState(_))
+        Err(UsageError::InvalidState(_))
     ));
     assert!(matches!(
         conn.end_body(first, &mut out),
-        Err(HttpError::InvalidState(_))
+        Err(UsageError::InvalidState(_))
     ));
     assert!(matches!(
         conn.end_body_with_trailers(first, &[("x-late", b"1")], &mut out),
-        Err(HttpError::InvalidState(_))
+        Err(UsageError::InvalidState(_))
     ));
     assert_eq!(out, before);
     assert!(conn.is_waiting_for_continue());
@@ -714,16 +722,16 @@ fn upload_tokens_are_distinct_across_connections_and_resets() {
     for stale in [foreign, abandoned] {
         assert!(matches!(
             conn.send_body(stale, b"x", &mut out),
-            Err(HttpError::InvalidState(_))
+            Err(UsageError::InvalidState(_))
         ));
     }
     assert_eq!(
         conn.send_body(current, b"xxx", &mut out),
-        Err(HttpError::BodyLengthMismatch)
+        Err(UsageError::BodyLengthMismatch)
     );
     assert_eq!(
         conn.end_body(current, &mut out),
-        Err(HttpError::BodyLengthMismatch)
+        Err(UsageError::BodyLengthMismatch)
     );
     assert!(conn.is_waiting_for_continue());
     assert!(out.is_empty());
@@ -731,7 +739,7 @@ fn upload_tokens_are_distinct_across_connections_and_resets() {
     for stale in [foreign, abandoned] {
         assert!(matches!(
             conn.end_body(stale, &mut out),
-            Err(HttpError::InvalidState(_))
+            Err(UsageError::InvalidState(_))
         ));
     }
     conn.end_body(current, &mut out).unwrap();
@@ -745,7 +753,7 @@ fn assert_no_admission(conn: &mut ClientConn) {
     let mut out = Vec::new();
     assert!(matches!(
         conn.send_request(&get("/late"), &mut out),
-        Err(HttpError::InvalidState(_))
+        Err(UsageError::InvalidState(_))
     ));
     assert!(out.is_empty());
     assert_eq!(conn.outstanding(), outstanding);
@@ -793,7 +801,7 @@ fn eof_allows_buffered_pipeline_responses_but_no_more_requests() {
         let expected = if truncated { &b"o"[..] } else { b"ok" };
         assert!(matches!(conn.poll(), Ok(ClientEvent::Body(bytes)) if bytes == expected));
         if truncated {
-            assert_eq!(conn.poll().err(), Some(HttpError::UnexpectedEof));
+            assert_eq!(conn.poll().err(), Some(PeerError::UnexpectedEof));
             assert_eq!(conn.outstanding(), 1);
         } else {
             assert!(matches!(conn.poll(), Ok(ClientEvent::ResponseEnd)));
@@ -854,7 +862,7 @@ fn rejected_pipeline_candidates_leave_the_wire_and_queue_untouched() {
     ] {
         assert!(matches!(
             conn.send_request(&request, &mut out),
-            Err(HttpError::InvalidState(_))
+            Err(UsageError::InvalidState(_))
         ));
         assert_eq!(out, first);
         assert_eq!(conn.outstanding(), 1);

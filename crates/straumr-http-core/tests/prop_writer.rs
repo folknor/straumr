@@ -12,7 +12,7 @@
 
 use proptest::prelude::*;
 use straumr_http_core::{
-    BodyPlan, ChunkStep, ChunkedDecoder, HttpDate, HttpError, Limits, OutgoingBody, Response,
+    BodyPlan, ChunkStep, ChunkedDecoder, HttpDate, Limits, OutgoingBody, PeerError, Response,
     ResponseHeadRef, ServerConn, ServerEvent,
 };
 
@@ -223,7 +223,7 @@ struct Decoded {
 
 const HEAD: &[u8] = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
 
-fn by_connection(chunked: &[u8], limits: Limits, cuts: &[usize]) -> Result<Decoded, HttpError> {
+fn by_connection(chunked: &[u8], limits: Limits, cuts: &[usize]) -> Result<Decoded, PeerError> {
     let mut conn = ServerConn::with_limits(limits);
     conn.set_report_trailers(true);
     let mut wire = HEAD.to_vec();
@@ -266,7 +266,7 @@ fn by_connection(chunked: &[u8], limits: Limits, cuts: &[usize]) -> Result<Decod
     }
 }
 
-fn by_decoder(chunked: &[u8], limits: Limits, cuts: &[usize]) -> Result<Decoded, HttpError> {
+fn by_decoder(chunked: &[u8], limits: Limits, cuts: &[usize]) -> Result<Decoded, PeerError> {
     let mut d = ChunkedDecoder::new(&limits);
     let pieces = split(chunked, cuts);
     let mut next = 0;
@@ -361,7 +361,7 @@ proptest! {
         small in any::<bool>(),
     ) {
         let limits = if small {
-            Limits::new().with_max_body(32).try_with_max_trailer_fields(1).unwrap()
+            Limits::new().with_max_body(straumr_http_core::BodyLimit(32)).try_with_max_trailer_fields(1).unwrap()
         } else {
             Limits::new()
         };

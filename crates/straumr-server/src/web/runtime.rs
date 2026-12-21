@@ -430,10 +430,7 @@ impl Server {
             app: Arc::new(app),
             config: Config {
                 transport: crate::TransportConfig {
-                    tcp: crate::TcpOptions {
-                        keepalive: Some(straumr_http_core::DEFAULT_TCP_KEEPALIVE),
-                        user_timeout_floor: Some(Duration::from_secs(90)),
-                    },
+                    tcp: crate::TcpOptions::RUNTIME,
                     ..Default::default()
                 },
                 ..Config::default()

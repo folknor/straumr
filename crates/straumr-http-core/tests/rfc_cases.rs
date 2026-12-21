@@ -9,7 +9,7 @@ mod common;
 
 use common::{Ev, drive_client, drive_server};
 use straumr_http_core::{
-    BodyFraming, ClientConn, ClientEvent, HttpError, Limits, Request, Response, ServerConn,
+    BodyFraming, ClientConn, ClientEvent, Limits, PeerError, Request, Response, ServerConn,
     ServerEvent, TargetForm, Version,
 };
 
@@ -266,350 +266,350 @@ fn test_header_values_are_trimmed_and_kept_as_bytes() {
     );
 }
 
-const REJECT: &[(&str, &[u8], HttpError)] = &[
+const REJECT: &[(&str, &[u8], PeerError)] = &[
     (
         "HTTP/1.1 without Host",
         b"GET / HTTP/1.1\r\n\r\n",
-        HttpError::MissingHost,
+        PeerError::MissingHost,
     ),
     (
         "two Host fields",
         b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
-        HttpError::InvalidHost,
+        PeerError::InvalidHost,
     ),
     (
         "Host with a space",
         b"GET / HTTP/1.1\r\nHost: a b\r\n\r\n",
-        HttpError::InvalidHost,
+        PeerError::InvalidHost,
     ),
     (
         "Host with a path",
         b"GET / HTTP/1.1\r\nHost: a/b\r\n\r\n",
-        HttpError::InvalidHost,
+        PeerError::InvalidHost,
     ),
     (
         "double space before target",
         b"GET  / HTTP/1.1\r\nHost: a\r\n\r\n",
-        HttpError::InvalidTarget,
+        PeerError::InvalidTarget,
     ),
     (
         "space inside target",
         b"GET /a b HTTP/1.1\r\nHost: a\r\n\r\n",
-        HttpError::InvalidTarget,
+        PeerError::InvalidTarget,
     ),
     (
         "trailing space after version",
         b"GET / HTTP/1.1 \r\nHost: a\r\n\r\n",
-        HttpError::InvalidVersion,
+        PeerError::InvalidVersion,
     ),
     (
         "tab as separator",
         b"GET\t/ HTTP/1.1\r\nHost: a\r\n\r\n",
-        HttpError::InvalidStartLine,
+        PeerError::InvalidStartLine,
     ),
     (
         "asterisk with an extension method",
         b"M-SEARCH * HTTP/1.1\r\nHost: a\r\n\r\n",
-        HttpError::InvalidTarget,
+        PeerError::InvalidTarget,
     ),
     (
         "HTTP/0.9 request line",
         b"GET /\r\n\r\n",
-        HttpError::InvalidStartLine,
+        PeerError::InvalidStartLine,
     ),
     (
         "HTTP/2.0",
         b"GET / HTTP/2.0\r\nHost: a\r\n\r\n",
-        HttpError::UnsupportedVersion,
+        PeerError::UnsupportedVersion,
     ),
     (
         "lowercase protocol name",
         b"GET / http/1.1\r\nHost: a\r\n\r\n",
-        HttpError::InvalidVersion,
+        PeerError::InvalidVersion,
     ),
     (
         "two-digit minor",
         b"GET / HTTP/1.10\r\nHost: a\r\n\r\n",
-        HttpError::InvalidVersion,
+        PeerError::InvalidVersion,
     ),
     (
         "non-token method",
         b"G(T / HTTP/1.1\r\nHost: a\r\n\r\n",
-        HttpError::InvalidMethod,
+        PeerError::InvalidMethod,
     ),
     (
         "asterisk outside OPTIONS",
         b"GET * HTTP/1.1\r\nHost: a\r\n\r\n",
-        HttpError::InvalidTarget,
+        PeerError::InvalidTarget,
     ),
     (
         "fragment in target",
         b"GET /a#b HTTP/1.1\r\nHost: a\r\n\r\n",
-        HttpError::InvalidTarget,
+        PeerError::InvalidTarget,
     ),
     (
         "bad percent-encoding",
         b"GET /%zz HTTP/1.1\r\nHost: a\r\n\r\n",
-        HttpError::InvalidTarget,
+        PeerError::InvalidTarget,
     ),
     (
         "non-ASCII target",
         b"GET /\xc3\xa9 HTTP/1.1\r\nHost: a\r\n\r\n",
-        HttpError::InvalidTarget,
+        PeerError::InvalidTarget,
     ),
     (
         "CONNECT with origin-form",
         b"CONNECT / HTTP/1.1\r\nHost: a\r\n\r\n",
-        HttpError::InvalidTarget,
+        PeerError::InvalidTarget,
     ),
     (
         "CONNECT without port",
         b"CONNECT example.com HTTP/1.1\r\nHost: a\r\n\r\n",
-        HttpError::InvalidTarget,
+        PeerError::InvalidTarget,
     ),
     (
         "RFC 9112 5.2 obs-fold",
         b"GET / HTTP/1.1\r\nHost: a\r\nX: 1\r\n 2\r\n\r\n",
-        HttpError::ObsFold,
+        PeerError::ObsFold,
     ),
     (
         "whitespace before first field",
         b"GET / HTTP/1.1\r\n Host: a\r\n\r\n",
-        HttpError::ObsFold,
+        PeerError::ObsFold,
     ),
     (
         "RFC 9112 5.1 space before colon",
         b"GET / HTTP/1.1\r\nHost : a\r\n\r\n",
-        HttpError::WhitespaceBeforeColon,
+        PeerError::WhitespaceBeforeColon,
     ),
     (
         "tab before colon",
         b"GET / HTTP/1.1\r\nHost\t: a\r\n\r\n",
-        HttpError::WhitespaceBeforeColon,
+        PeerError::WhitespaceBeforeColon,
     ),
     (
         "space inside field name",
         b"GET / HTTP/1.1\r\nHo st: a\r\n\r\n",
-        HttpError::InvalidHeaderName,
+        PeerError::InvalidHeaderName,
     ),
     (
         "field line without colon",
         b"GET / HTTP/1.1\r\nHost a\r\n\r\n",
-        HttpError::InvalidHeaderName,
+        PeerError::InvalidHeaderName,
     ),
     (
         "empty field name",
         b"GET / HTTP/1.1\r\n: a\r\nHost: a\r\n\r\n",
-        HttpError::InvalidHeaderName,
+        PeerError::InvalidHeaderName,
     ),
     (
         "obs-text in field name",
         b"GET / HTTP/1.1\r\nH\xe9: a\r\nHost: a\r\n\r\n",
-        HttpError::InvalidHeaderName,
+        PeerError::InvalidHeaderName,
     ),
     (
         "NUL in field value",
         b"GET / HTTP/1.1\r\nHost: a\r\nX: a\x00b\r\n\r\n",
-        HttpError::InvalidHeaderValue,
+        PeerError::InvalidHeaderValue,
     ),
     (
         "DEL in field value",
         b"GET / HTTP/1.1\r\nHost: a\r\nX: a\x7fb\r\n\r\n",
-        HttpError::InvalidHeaderValue,
+        PeerError::InvalidHeaderValue,
     ),
     (
         "vertical tab in field value",
         b"GET / HTTP/1.1\r\nHost: a\r\nX: \x0ba\r\n\r\n",
-        HttpError::InvalidHeaderValue,
+        PeerError::InvalidHeaderValue,
     ),
     (
         "bare LF ends the request line",
         b"GET / HTTP/1.1\nHost: a\r\n\r\n",
-        HttpError::BareLf,
+        PeerError::BareLf,
     ),
     (
         "bare LF ends a field",
         b"GET / HTTP/1.1\r\nHost: a\n\r\n",
-        HttpError::BareLf,
+        PeerError::BareLf,
     ),
     (
         "bare LF ends the head",
         b"GET / HTTP/1.1\r\nHost: a\r\n\n",
-        HttpError::BareLf,
+        PeerError::BareLf,
     ),
     (
         "bare CR in a field value",
         b"GET / HTTP/1.1\r\nHost: a\r\nX: 1\r2\r\n\r\n",
-        HttpError::BareCr,
+        PeerError::BareCr,
     ),
     (
         "bare CR in the request line",
         b"GET /\rx HTTP/1.1\r\nHost: a\r\n\r\n",
-        HttpError::BareCr,
+        PeerError::BareCr,
     ),
     (
         "negative Content-Length",
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -1\r\n\r\n",
-        HttpError::InvalidContentLength,
+        PeerError::InvalidContentLength,
     ),
     (
         "signed Content-Length",
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +1\r\n\r\n",
-        HttpError::InvalidContentLength,
+        PeerError::InvalidContentLength,
     ),
     (
         "Content-Length list",
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1, 1\r\n\r\nx",
-        HttpError::InvalidContentLength,
+        PeerError::InvalidContentLength,
     ),
     (
         "Content-Length with inner space",
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1 1\r\n\r\n",
-        HttpError::InvalidContentLength,
+        PeerError::InvalidContentLength,
     ),
     (
         "empty Content-Length",
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length:\r\n\r\n",
-        HttpError::InvalidContentLength,
+        PeerError::InvalidContentLength,
     ),
     (
         "Content-Length overflow",
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 18446744073709551616\r\n\r\n",
-        HttpError::InvalidContentLength,
+        PeerError::InvalidContentLength,
     ),
     (
         "duplicate Content-Length",
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx",
-        HttpError::DuplicateContentLength,
+        PeerError::DuplicateContentLength,
     ),
     (
         "Content-Length and Transfer-Encoding",
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n",
-        HttpError::ConflictingFraming,
+        PeerError::ConflictingFraming,
     ),
     (
         "empty elements in request Transfer-Encoding",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: , Chunked ,\r\n\r\n1\r\nx\r\n0\r\n\r\n",
-        HttpError::InvalidTransferEncoding,
+        PeerError::InvalidTransferEncoding,
     ),
     (
         "chunked not final",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n",
-        HttpError::InvalidTransferEncoding,
+        PeerError::InvalidTransferEncoding,
     ),
     (
         "only gzip",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n",
-        HttpError::InvalidTransferEncoding,
+        PeerError::InvalidTransferEncoding,
     ),
     (
         "chunked twice",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n",
-        HttpError::InvalidTransferEncoding,
+        PeerError::InvalidTransferEncoding,
     ),
     (
         "chunked with parameters",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked;q=1\r\n\r\n",
-        HttpError::InvalidTransferEncoding,
+        PeerError::InvalidTransferEncoding,
     ),
     (
         "empty Transfer-Encoding",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding:\r\n\r\n",
-        HttpError::InvalidTransferEncoding,
+        PeerError::InvalidTransferEncoding,
     ),
     (
         "gzip then chunked",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
-        HttpError::UnsupportedTransferEncoding,
+        PeerError::UnsupportedTransferEncoding,
     ),
     (
         "RFC 9112 6.1 TE in HTTP/1.0",
         b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n",
-        HttpError::TransferEncodingInHttp10,
+        PeerError::TransferEncodingInHttp10,
     ),
     (
         "chunk size with 0x prefix",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0x5\r\n",
-        HttpError::InvalidChunkSize,
+        PeerError::InvalidChunkSize,
     ),
     (
         "chunk size with leading space",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n 5\r\n",
-        HttpError::InvalidChunkSize,
+        PeerError::InvalidChunkSize,
     ),
     (
         "empty chunk size",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n\r\n",
-        HttpError::InvalidChunkSize,
+        PeerError::InvalidChunkSize,
     ),
     (
         "chunk size overflow",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\n",
-        HttpError::InvalidChunkSize,
+        PeerError::InvalidChunkSize,
     ),
     (
         "chunk size with trailing space",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5 \r\n",
-        HttpError::InvalidChunkExtension,
+        PeerError::InvalidChunkExtension,
     ),
     (
         "chunk extension without name",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5;\r\n",
-        HttpError::InvalidChunkExtension,
+        PeerError::InvalidChunkExtension,
     ),
     (
         "chunk data without CRLF",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabc\r\n",
-        HttpError::InvalidChunkTerminator,
+        PeerError::InvalidChunkTerminator,
     ),
     (
         "chunk data ended by LF",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\n0\r\n\r\n",
-        HttpError::InvalidChunkTerminator,
+        PeerError::InvalidChunkTerminator,
     ),
     (
         "chunk-size line ended by LF",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\nab\r\n",
-        HttpError::BareLf,
+        PeerError::BareLf,
     ),
     (
         "obs-fold in trailer",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nT: 1\r\n 2\r\n\r\n",
-        HttpError::ObsFold,
+        PeerError::ObsFold,
     ),
     (
         "Content-Length over the body limit",
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1048577\r\n\r\n",
-        HttpError::BodyTooLarge,
+        PeerError::BodyTooLarge,
     ),
     (
         "chunk over the body limit",
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n100001\r\n",
-        HttpError::BodyTooLarge,
+        PeerError::BodyTooLarge,
     ),
     (
         "body cut short",
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nshort",
-        HttpError::UnexpectedEof,
+        PeerError::UnexpectedEof,
     ),
     (
         "head cut short",
         b"GET / HTTP/1.1\r\nHost: a\r\n",
-        HttpError::UnexpectedEof,
+        PeerError::UnexpectedEof,
     ),
     (
         // E-18, T-42: prior-knowledge HTTP/2 to an HTTP/1.1-only listener,
         // recognised before version parsing from 0.5 (505 either way).
         "HTTP/2 connection preface",
         b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
-        HttpError::Http2Preface,
+        PeerError::Http2Preface,
     ),
     (
         // The preface's first 18 bytes alone are an HTTP/1.1-shaped head
         // with version 2.0; without the rest it is that, not the preface.
         "HTTP/2.0 request line without the rest of the preface",
         b"PRI * HTTP/2.0\r\n\r\n",
-        HttpError::UnsupportedVersion,
+        PeerError::UnsupportedVersion,
     ),
 ];
 
@@ -621,10 +621,7 @@ fn test_rfc_reject_cases_produce_exact_errors() {
         let bytewise = drive_server(&bytes, Limits::new());
         assert_eq!(whole, bytewise, "{name}: split changed the result");
         assert_eq!(whole.last(), Some(&Ev::Err(*expected)), "{name}: {whole:?}");
-        assert!(
-            expected.status().is_some() || *expected == HttpError::UnexpectedEof,
-            "{name}"
-        );
+        assert!((400..600).contains(&expected.status()), "{name}");
     }
 }
 
@@ -644,7 +641,7 @@ fn test_limit_cases_at_the_boundary() {
     ));
     assert_eq!(
         common::server_error(&too_many),
-        Some(HttpError::TooManyHeaders)
+        Some(PeerError::TooManyHeaders)
     );
 
     // A request line of exactly 8 KiB passes; one byte more does not.
@@ -661,7 +658,7 @@ fn test_limit_cases_at_the_boundary() {
     ));
     assert_eq!(
         common::server_error(&line(fit + 1)),
-        Some(HttpError::StartLineTooLong)
+        Some(PeerError::StartLineTooLong)
     );
 
     // A header section of exactly 16 KiB (fields plus the final CRLF) passes.
@@ -681,22 +678,22 @@ fn test_limit_cases_at_the_boundary() {
         Ev::Head { .. }
     ));
     let over = drive_server(&[&section(16 * 1024 + 1)], long_lines);
-    assert_eq!(over.last(), Some(&Ev::Err(HttpError::HeadersTooLarge)));
+    assert_eq!(over.last(), Some(&Ev::Err(PeerError::HeadersTooLarge)));
     // With the default 8 KiB field-line budget the same line is refused as a
     // line, before the section budget is reached (E-46).
     assert_eq!(
         common::server_error(&section(16 * 1024)),
-        Some(HttpError::FieldLineTooLong)
+        Some(PeerError::FieldLineTooLong)
     );
 
     // Body: exactly the limit passes.
-    let limits = Limits::new().with_max_body(5);
+    let limits = Limits::new().with_max_body(straumr_http_core::BodyLimit(5));
     let at = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n12345";
     assert!(drive_server(&[at], limits).contains(&Ev::Body(b"12345".to_vec())));
     let over = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\n\r\n123456";
     assert_eq!(
         drive_server(&[over], limits).last(),
-        Some(&Ev::Err(HttpError::BodyTooLarge))
+        Some(&Ev::Err(PeerError::BodyTooLarge))
     );
 }
 
@@ -704,7 +701,7 @@ struct ResponseCase {
     name: &'static str,
     request: fn() -> Request,
     input: &'static [u8],
-    expect: Result<(u16, BodyFraming, &'static [u8]), HttpError>,
+    expect: Result<(u16, BodyFraming, &'static [u8]), PeerError>,
 }
 
 fn get() -> Request {
@@ -777,61 +774,61 @@ const RESPONSES: &[ResponseCase] = &[
         name: "status code of two digits and no reason",
         request: get,
         input: b"HTTP/1.1 20\r\nContent-Length: 0\r\n\r\n",
-        expect: Err(HttpError::InvalidStartLine),
+        expect: Err(PeerError::InvalidStartLine),
     },
     ResponseCase {
         name: "status code glued to the version",
         request: get,
         input: b"HTTP/1.1200 OK\r\nContent-Length: 0\r\n\r\n",
-        expect: Err(HttpError::InvalidStartLine),
+        expect: Err(PeerError::InvalidStartLine),
     },
     ResponseCase {
         name: "four-digit status",
         request: get,
         input: b"HTTP/1.1 2000 OK\r\n\r\n",
-        expect: Err(HttpError::InvalidStartLine),
+        expect: Err(PeerError::InvalidStartLine),
     },
     ResponseCase {
         name: "status above 599",
         request: get,
         input: b"HTTP/1.1 600 Odd\r\n\r\n",
-        expect: Err(HttpError::InvalidStatus),
+        expect: Err(PeerError::InvalidStatus),
     },
     ResponseCase {
         name: "non-digit status",
         request: get,
         input: b"HTTP/1.1 2x0 OK\r\n\r\n",
-        expect: Err(HttpError::InvalidStatus),
+        expect: Err(PeerError::InvalidStatus),
     },
     ResponseCase {
         name: "control character in reason",
         request: get,
         input: b"HTTP/1.1 200 O\x01K\r\n\r\n",
-        expect: Err(HttpError::InvalidStartLine),
+        expect: Err(PeerError::InvalidStartLine),
     },
     ResponseCase {
         name: "response smuggling: CL and TE",
         request: get,
         input: b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n",
-        expect: Err(HttpError::ConflictingFraming),
+        expect: Err(PeerError::ConflictingFraming),
     },
     ResponseCase {
         name: "response obs-fold",
         request: get,
         input: b"HTTP/1.1 200 OK\r\nX: 1\r\n\t2\r\n\r\n",
-        expect: Err(HttpError::ObsFold),
+        expect: Err(PeerError::ObsFold),
     },
     ResponseCase {
         name: "response bare LF",
         request: get,
         input: b"HTTP/1.1 200 OK\nContent-Length: 0\r\n\r\n",
-        expect: Err(HttpError::BareLf),
+        expect: Err(PeerError::BareLf),
     },
     ResponseCase {
         name: "response over the body limit",
         request: get,
         input: b"HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\n\r\n",
-        expect: Err(HttpError::BodyTooLarge),
+        expect: Err(PeerError::BodyTooLarge),
     },
 ];
 
@@ -877,8 +874,8 @@ fn test_response_cases() {
 #[test]
 fn test_http09_response_to_the_client_is_refused() {
     for (input, expected) in [
-        (&b"<html>hi</html>\r\n\r\n"[..], HttpError::InvalidStartLine),
-        (b"HTTP/0.9 200 OK\r\n\r\n", HttpError::UnsupportedVersion),
+        (&b"<html>hi</html>\r\n\r\n"[..], PeerError::InvalidStartLine),
+        (b"HTTP/0.9 200 OK\r\n\r\n", PeerError::UnsupportedVersion),
     ] {
         let name = String::from_utf8_lossy(input);
         let whole = drive_client(&get(), &[input], Limits::new());
@@ -916,7 +913,7 @@ fn test_method_of_eight_kib_is_start_line_too_long() {
     input.extend_from_slice(b" / HTTP/1.1\r\nHost: a\r\n\r\n");
     assert_eq!(
         common::server_error(&input),
-        Some(HttpError::StartLineTooLong)
+        Some(PeerError::StartLineTooLong)
     );
 }
 
@@ -999,7 +996,7 @@ fn test_target_of_exactly_the_remaining_budget_is_accepted() {
     with_head(&line(fit), limits, |r| assert_eq!(r.target().len(), fit));
     assert_eq!(
         drive_server(&[&line(fit + 1)], limits).last(),
-        Some(&Ev::Err(HttpError::StartLineTooLong))
+        Some(&Ev::Err(PeerError::StartLineTooLong))
     );
 }
 
@@ -1012,7 +1009,7 @@ fn test_zero_header_budget_accepts_fieldless_http10_only() {
     });
     assert_eq!(
         drive_server(&[b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"], limits).last(),
-        Some(&Ev::Err(HttpError::TooManyHeaders))
+        Some(&Ev::Err(PeerError::TooManyHeaders))
     );
 }
 
@@ -1149,7 +1146,7 @@ fn test_unregistered_status_keeps_the_space_before_an_empty_reason() {
 /// Feeds `input` (then EOF) until the first error and answers it with
 /// `Response::from_error`, as every driver does. Returns the error and the
 /// bytes written.
-fn error_answer(input: &[u8]) -> (HttpError, Vec<u8>) {
+fn error_answer(input: &[u8]) -> (PeerError, Vec<u8>) {
     let mut conn = ServerConn::new();
     let _feed_result = conn.feed(input);
     conn.feed_eof();
@@ -1176,20 +1173,20 @@ fn test_error_answer_to_head_has_no_content() {
     for (input, error) in [
         (
             &b"HEAD / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"[..],
-            HttpError::InvalidChunkSize,
+            PeerError::InvalidChunkSize,
         ),
         (
             b"HEAD / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nab",
-            HttpError::UnexpectedEof,
+            PeerError::UnexpectedEof,
         ),
         (
             b"HEAD / HTTP/1.1\r\nHost: a\r\nContent-Length: x\r\n\r\n",
-            HttpError::InvalidContentLength,
+            PeerError::InvalidContentLength,
         ),
-        (b"HEAD / HTTP/1.1\r\n\r\n", HttpError::MissingHost),
+        (b"HEAD / HTTP/1.1\r\n\r\n", PeerError::MissingHost),
         (
             b"HEAD / HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n",
-            HttpError::ObsFold,
+            PeerError::ObsFold,
         ),
     ] {
         let (e, out) = error_answer(input);
@@ -1217,6 +1214,6 @@ fn test_error_answer_to_head_has_no_content() {
     let mut long = b"HEAD /".to_vec();
     long.resize(Limits::new().max_start_line() + 64, b'a');
     let (e, out) = error_answer(&long);
-    assert_eq!(e, HttpError::StartLineTooLong);
+    assert_eq!(e, PeerError::StartLineTooLong);
     assert!(!out.ends_with(b"\r\n\r\n"), "{out:?}");
 }

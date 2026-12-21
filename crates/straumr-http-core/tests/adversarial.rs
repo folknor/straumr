@@ -13,16 +13,16 @@ mod common;
 
 use common::{Ev, drive_client, drive_server, server_error};
 use straumr_http_core::{
-    BodyFraming, BodyPlan, ClientConn, ClientEvent, HttpError, Limits, Progress, Request, Response,
-    ServerConn, ServerEvent,
+    BodyFraming, BodyPlan, ClientConn, ClientEvent, Limits, PeerError, Progress, Request, Response,
+    ServerConn, ServerEvent, UsageError,
 };
 
 /// Polls once and expects the request head (the whole head is always fed
 /// in one piece by these tests).
-fn first_request(conn: &mut ServerConn) -> Result<(), HttpError> {
+fn first_request(conn: &mut ServerConn) -> Result<(), PeerError> {
     match conn.poll()? {
         ServerEvent::Request(_) => Ok(()),
-        ServerEvent::NeedInput => Err(HttpError::UnexpectedEof),
+        ServerEvent::NeedInput => Err(PeerError::UnexpectedEof),
         other => panic!("unexpected {other:?}"),
     }
 }
@@ -92,7 +92,7 @@ fn test_absolute_form_shapes_that_name_no_authority_are_refused() {
         input.extend_from_slice(b" HTTP/1.1\r\nHost: a\r\n\r\n");
         assert_eq!(
             server_error(&input),
-            Some(HttpError::InvalidTarget),
+            Some(PeerError::InvalidTarget),
             "{}",
             String::from_utf8_lossy(target)
         );
@@ -105,11 +105,11 @@ fn test_absolute_form_still_requires_host_in_http11() {
     // whatever the target form.
     assert_eq!(
         server_error(b"GET http://example.com/ HTTP/1.1\r\n\r\n"),
-        Some(HttpError::MissingHost)
+        Some(PeerError::MissingHost)
     );
     assert_eq!(
         server_error(b"GET http://example.com/ HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n"),
-        Some(HttpError::InvalidHost)
+        Some(PeerError::InvalidHost)
     );
 }
 
@@ -117,18 +117,18 @@ fn test_absolute_form_still_requires_host_in_http11() {
 fn test_host_name_case_and_duplicates() {
     assert_eq!(
         server_error(b"GET / HTTP/1.1\r\nHOST: a\r\nhost: a\r\n\r\n"),
-        Some(HttpError::InvalidHost)
+        Some(PeerError::InvalidHost)
     );
     assert_eq!(
         server_error(b"GET / HTTP/1.1\r\nhOsT: a b\r\n\r\n"),
-        Some(HttpError::InvalidHost)
+        Some(PeerError::InvalidHost)
     );
     assert_eq!(server_error(b"GET / HTTP/1.1\r\nhOsT: a\r\n\r\n"), None);
     assert_eq!(
         server_error(
             b"GET / HTTP/1.1\r\nHost: a\r\ncontent-length: 1\r\nCONTENT-LENGTH: 1\r\n\r\nx"
         ),
-        Some(HttpError::DuplicateContentLength)
+        Some(PeerError::DuplicateContentLength)
     );
 }
 
@@ -137,43 +137,43 @@ fn test_request_line_whitespace_and_controls() {
     for (input, err) in [
         (
             &b"GET  / HTTP/1.1\r\nHost: a\r\n\r\n"[..],
-            HttpError::InvalidTarget,
+            PeerError::InvalidTarget,
         ),
         (
             b"GET / HTTP/1.1 \r\nHost: a\r\n\r\n",
-            HttpError::InvalidVersion,
+            PeerError::InvalidVersion,
         ),
         (
             b"GET\t/ HTTP/1.1\r\nHost: a\r\n\r\n",
-            HttpError::InvalidStartLine,
+            PeerError::InvalidStartLine,
         ),
         (
             b" GET / HTTP/1.1\r\nHost: a\r\n\r\n",
-            HttpError::InvalidMethod,
+            PeerError::InvalidMethod,
         ),
         (
             b"G(T / HTTP/1.1\r\nHost: a\r\n\r\n",
-            HttpError::InvalidMethod,
+            PeerError::InvalidMethod,
         ),
         (
             b"GET /\x00 HTTP/1.1\r\nHost: a\r\n\r\n",
-            HttpError::InvalidTarget,
+            PeerError::InvalidTarget,
         ),
         (
             b"GET /\x7f HTTP/1.1\r\nHost: a\r\n\r\n",
-            HttpError::InvalidTarget,
+            PeerError::InvalidTarget,
         ),
         (
             b"GET /\xff HTTP/1.1\r\nHost: a\r\n\r\n",
-            HttpError::InvalidTarget,
+            PeerError::InvalidTarget,
         ),
         (
             b"GET / HTTP/1.1\r\nHost: a\x00\r\n\r\n",
-            HttpError::InvalidHeaderValue,
+            PeerError::InvalidHeaderValue,
         ),
         (
             b"GET / HTTP/1.1\r\nHost: a\r\nX\x00: 1\r\n\r\n",
-            HttpError::InvalidHeaderName,
+            PeerError::InvalidHeaderName,
         ),
     ] {
         assert_eq!(
@@ -243,7 +243,7 @@ fn test_send_continue_then_body_then_final_response() {
     // Only once per request.
     assert_eq!(
         conn.send_continue(&mut out),
-        Err(HttpError::InterimNotAllowed)
+        Err(UsageError::InterimNotAllowed)
     );
     assert!(matches!(conn.poll().unwrap(), ServerEvent::NeedInput));
     let _feed_result = conn.feed(b"abc");
@@ -262,14 +262,14 @@ fn test_send_continue_refused_out_of_place() {
     let mut conn = ServerConn::new();
     assert!(matches!(
         conn.send_continue(&mut out),
-        Err(HttpError::InvalidState(_))
+        Err(UsageError::InvalidState(_))
     ));
     // HTTP/1.0 clients must never get a 1xx (RFC 9110 section 15.2).
     let _feed_result = conn.feed(b"POST / HTTP/1.0\r\nContent-Length: 1\r\n\r\n");
     first_request(&mut conn).unwrap();
     assert_eq!(
         conn.send_continue(&mut out),
-        Err(HttpError::InterimNotAllowed)
+        Err(UsageError::InterimNotAllowed)
     );
     // After the final response has started.
     let mut conn = ServerConn::new();
@@ -279,7 +279,7 @@ fn test_send_continue_refused_out_of_place() {
     out.clear();
     assert_eq!(
         conn.send_continue(&mut out),
-        Err(HttpError::InterimNotAllowed)
+        Err(UsageError::InterimNotAllowed)
     );
     assert!(out.is_empty());
 }
@@ -356,9 +356,9 @@ fn test_chunk_extensions_are_budgeted_across_the_message() {
     input.extend_from_slice(b"0\r\n\r\n");
     assert_eq!(
         server_error(&input),
-        Some(HttpError::ChunkExtensionsTooLarge)
+        Some(PeerError::ChunkExtensionsTooLarge)
     );
-    assert_eq!(HttpError::ChunkExtensionsTooLarge.status(), Some(400));
+    assert_eq!(PeerError::ChunkExtensionsTooLarge.status(), 400);
 
     // Just under the budget is fine.
     let mut input = chunked_head();
@@ -371,26 +371,26 @@ fn test_chunk_extensions_are_budgeted_across_the_message() {
 
 #[test]
 fn test_chunk_size_edges() {
-    let cases: &[(&[u8], HttpError)] = &[
-        (b"1ffffffffffffffff\r\n", HttpError::InvalidChunkSize),
-        (b"ffffffffffffffff\r\n", HttpError::BodyTooLarge),
-        (b"-1\r\n", HttpError::InvalidChunkSize),
-        (b"\r\n", HttpError::InvalidChunkSize),
-        (b" 1\r\nz\r\n0\r\n\r\n", HttpError::InvalidChunkSize),
-        (b"1\nz\r\n0\r\n\r\n", HttpError::BareLf),
-        (b"1\rz\r\n0\r\n\r\n", HttpError::InvalidChunkSize),
-        (b"1\r\nz\n0\r\n\r\n", HttpError::InvalidChunkTerminator),
-        (b"1\r\nzz\r\n0\r\n\r\n", HttpError::InvalidChunkTerminator),
-        (b"1\r\nz\r\n0\r\nX: 1\n\r\n", HttpError::BareLf),
-        (b"1\r\nz\r\n0\r\n folded\r\n\r\n", HttpError::ObsFold),
+    let cases: &[(&[u8], PeerError)] = &[
+        (b"1ffffffffffffffff\r\n", PeerError::InvalidChunkSize),
+        (b"ffffffffffffffff\r\n", PeerError::BodyTooLarge),
+        (b"-1\r\n", PeerError::InvalidChunkSize),
+        (b"\r\n", PeerError::InvalidChunkSize),
+        (b" 1\r\nz\r\n0\r\n\r\n", PeerError::InvalidChunkSize),
+        (b"1\nz\r\n0\r\n\r\n", PeerError::BareLf),
+        (b"1\rz\r\n0\r\n\r\n", PeerError::InvalidChunkSize),
+        (b"1\r\nz\n0\r\n\r\n", PeerError::InvalidChunkTerminator),
+        (b"1\r\nzz\r\n0\r\n\r\n", PeerError::InvalidChunkTerminator),
+        (b"1\r\nz\r\n0\r\nX: 1\n\r\n", PeerError::BareLf),
+        (b"1\r\nz\r\n0\r\n folded\r\n\r\n", PeerError::ObsFold),
         (
             b"1\r\nz\r\n0\r\nX\x00: 1\r\n\r\n",
-            HttpError::InvalidHeaderName,
+            PeerError::InvalidHeaderName,
         ),
         // Missing the CRLF that ends the trailer section.
-        (b"1\r\nz\r\n0\r\n", HttpError::UnexpectedEof),
-        (b"1\r\nz\r\n0\r\nX: 1\r\n", HttpError::UnexpectedEof),
-        (b"1\r\nz\r\n0", HttpError::UnexpectedEof),
+        (b"1\r\nz\r\n0\r\n", PeerError::UnexpectedEof),
+        (b"1\r\nz\r\n0\r\nX: 1\r\n", PeerError::UnexpectedEof),
+        (b"1\r\nz\r\n0", PeerError::UnexpectedEof),
     ];
     for (body, err) in cases {
         let mut input = chunked_head();
@@ -432,7 +432,7 @@ fn test_trailer_count_and_size_are_limited() {
     input.extend_from_slice(b"0\r\nA: 1\r\nB: 1\r\nC: 1\r\nD: 1\r\n\r\n");
     assert_eq!(
         drive_server(&[&input], limits).last(),
-        Some(&Ev::Err(HttpError::TooManyHeaders))
+        Some(&Ev::Err(PeerError::TooManyHeaders))
     );
     let limits = Limits::new().try_with_max_header_bytes(64).unwrap();
     let mut input = chunked_head();
@@ -441,7 +441,7 @@ fn test_trailer_count_and_size_are_limited() {
     input.extend_from_slice(b"\r\n\r\n");
     assert_eq!(
         drive_server(&[&input], limits).last(),
-        Some(&Ev::Err(HttpError::HeadersTooLarge))
+        Some(&Ev::Err(PeerError::HeadersTooLarge))
     );
 }
 
@@ -461,13 +461,13 @@ fn test_client_interim_flood_is_budgeted() {
         &[&flood],
         Limits::new(),
     );
-    assert_eq!(events.last(), Some(&Ev::Err(HttpError::TooManyInterim)));
+    assert_eq!(events.last(), Some(&Ev::Err(PeerError::TooManyInterim)));
     let events = drive_client(
         &Request::get("/").header("host", "a"),
         &[&flood],
         Limits::new().with_max_interim(u16::MAX),
     );
-    assert_eq!(events.last(), Some(&Ev::Err(HttpError::HeadersTooLarge)));
+    assert_eq!(events.last(), Some(&Ev::Err(PeerError::HeadersTooLarge)));
     // Exactly `max_interim` interim responses are fine; one more is not.
     let mut at = one.repeat(16);
     at.extend_from_slice(b"HTTP/1.1 204 No Content\r\n\r\n");
@@ -484,7 +484,7 @@ fn test_client_interim_flood_is_budgeted() {
         &[&over],
         Limits::new(),
     );
-    assert_eq!(events.last(), Some(&Ev::Err(HttpError::TooManyInterim)));
+    assert_eq!(events.last(), Some(&Ev::Err(PeerError::TooManyInterim)));
 
     // A handful of interim responses is normal (100, 103) and still works.
     let mut ok = one.repeat(3);
@@ -505,23 +505,23 @@ fn test_client_refuses_response_smuggling_shapes() {
     for (input, err) in [
         (
             &b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
-            HttpError::ConflictingFraming,
+            PeerError::ConflictingFraming,
         ),
         (
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n",
-            HttpError::InvalidTransferEncoding,
+            PeerError::InvalidTransferEncoding,
         ),
         (
             b"HTTP/1.1 200 OK\r\nContent-Length: +1\r\n\r\nz",
-            HttpError::InvalidContentLength,
+            PeerError::InvalidContentLength,
         ),
         (
             b"HTTP/1.1 200 OK\nContent-Length: 0\r\n\r\n",
-            HttpError::BareLf,
+            PeerError::BareLf,
         ),
-        (b"HTTP/1.1 2000 OK\r\n\r\n", HttpError::InvalidStartLine),
-        (b"HTTP/1.1 099 X\r\n\r\n", HttpError::InvalidStatus),
-        (b"HTTP/1.1 200 O\x00K\r\n\r\n", HttpError::InvalidStartLine),
+        (b"HTTP/1.1 2000 OK\r\n\r\n", PeerError::InvalidStartLine),
+        (b"HTTP/1.1 099 X\r\n\r\n", PeerError::InvalidStatus),
+        (b"HTTP/1.1 200 O\x00K\r\n\r\n", PeerError::InvalidStartLine),
     ] {
         let events = drive_client(&get, &[input], Limits::new());
         assert_eq!(
@@ -538,7 +538,7 @@ fn test_client_refuses_response_smuggling_shapes() {
     let _feed_result =
         conn.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nzHTTP/1.1 200 OK\r\n\r\n");
     while !matches!(conn.poll().unwrap(), ClientEvent::ResponseEnd) {}
-    assert_eq!(conn.poll().unwrap_err(), HttpError::UnexpectedData);
+    assert_eq!(conn.poll().unwrap_err(), PeerError::UnexpectedData);
 }
 
 // ---------------------------------------------------------------------------
@@ -549,7 +549,7 @@ fn test_client_refuses_response_smuggling_shapes() {
 fn test_content_length_integer_edges() {
     let at = |n: &str| {
         let input = format!("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {n}\r\n\r\n");
-        let limits = Limits::new().with_max_body(u64::MAX);
+        let limits = Limits::new().with_max_body(straumr_http_core::BodyLimit(u64::MAX));
         let mut conn = ServerConn::with_limits(limits);
         let _feed_result = conn.feed(input.as_bytes());
         conn.poll().map(|e| match e {
@@ -563,24 +563,24 @@ fn test_content_length_integer_edges() {
     );
     assert_eq!(
         at("18446744073709551616"),
-        Err(HttpError::InvalidContentLength)
+        Err(PeerError::InvalidContentLength)
     );
     assert_eq!(
         at("99999999999999999999999"),
-        Err(HttpError::InvalidContentLength)
+        Err(PeerError::InvalidContentLength)
     );
     assert_eq!(at("00000000000000000000001"), Ok(BodyFraming::Length(1)));
-    assert_eq!(at("-0"), Err(HttpError::InvalidContentLength));
+    assert_eq!(at("-0"), Err(PeerError::InvalidContentLength));
 }
 
 #[test]
 fn test_chunk_sizes_cannot_overflow_the_running_total() {
-    let limits = Limits::new().with_max_body(u64::MAX);
+    let limits = Limits::new().with_max_body(straumr_http_core::BodyLimit(u64::MAX));
     let mut input = chunked_head();
     input.extend_from_slice(b"1\r\nz\r\nffffffffffffffff\r\n");
     assert_eq!(
         drive_server(&[&input], limits).last(),
-        Some(&Ev::Err(HttpError::BodyTooLarge))
+        Some(&Ev::Err(PeerError::BodyTooLarge))
     );
 }
 
@@ -708,7 +708,7 @@ fn test_host_percent_escapes_and_empty_host_with_port() {
         let input = format!("GET / HTTP/1.1\r\nHost: {bad}\r\n\r\n");
         assert_eq!(
             server_error(input.as_bytes()),
-            Some(HttpError::InvalidHost),
+            Some(PeerError::InvalidHost),
             "Host: {bad}"
         );
     }
@@ -731,7 +731,7 @@ fn test_host_percent_escapes_and_empty_host_with_port() {
         let input = format!("CONNECT {target} HTTP/1.1\r\nHost: a:443\r\n\r\n");
         assert_eq!(
             server_error(input.as_bytes()),
-            Some(HttpError::InvalidTarget),
+            Some(PeerError::InvalidTarget),
             "CONNECT {target}"
         );
     }
@@ -739,7 +739,7 @@ fn test_host_percent_escapes_and_empty_host_with_port() {
         let input = format!("GET {target} HTTP/1.1\r\nHost: a\r\n\r\n");
         assert_eq!(
             server_error(input.as_bytes()),
-            Some(HttpError::InvalidTarget),
+            Some(PeerError::InvalidTarget),
             "{target}"
         );
     }
@@ -748,7 +748,7 @@ fn test_host_percent_escapes_and_empty_host_with_port() {
         let request = Request::get("/").header("host", bad);
         assert_eq!(
             conn.send_request(&request, &mut Vec::new()),
-            Err(HttpError::InvalidHost),
+            Err(UsageError::InvalidHost),
             "host {bad}"
         );
     }
@@ -774,7 +774,7 @@ fn test_h2c_upgrade_is_served_as_http11() {
     let mut out = Vec::new();
     assert_eq!(
         conn.respond(&Response::switching_protocols("h2c"), &mut out),
-        Err(HttpError::UpgradeNotOffered)
+        Err(UsageError::UpgradeNotOffered)
     );
     conn.respond(&Response::new(200), &mut out).unwrap();
     assert!(out.starts_with(b"HTTP/1.1 200 OK\r\n"));
@@ -799,7 +799,7 @@ fn test_h2c_beside_websocket_offers_websocket_only() {
     let mut out = Vec::new();
     assert_eq!(
         conn.respond(&Response::switching_protocols("h2c"), &mut out),
-        Err(HttpError::UpgradeNotOffered)
+        Err(UsageError::UpgradeNotOffered)
     );
     assert!(out.is_empty());
     conn.respond(&Response::switching_protocols("websocket"), &mut out)
@@ -815,7 +815,7 @@ fn test_client_refuses_to_offer_h2c() {
         let request = Request::get("/").header("host", "a").upgrade(protocol);
         assert_eq!(
             conn.send_request(&request, &mut Vec::new()),
-            Err(HttpError::UpgradeNotOffered),
+            Err(UsageError::UpgradeNotOffered),
             "{protocol}"
         );
     }
@@ -829,7 +829,7 @@ fn test_client_refuses_to_offer_h2c() {
 /// the connection in HTTP, able to send a normal response.
 #[test]
 fn test_switching_protocols_must_name_an_offered_protocol() {
-    fn answer(offer: &str, protocol: &str) -> (Result<BodyPlan, HttpError>, ServerConn) {
+    fn answer(offer: &str, protocol: &str) -> (Result<BodyPlan, UsageError>, ServerConn) {
         let mut conn = ServerConn::new();
         let input =
             format!("GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: {offer}\r\n\r\n");
@@ -842,7 +842,7 @@ fn test_switching_protocols_must_name_an_offered_protocol() {
     }
 
     let (result, mut conn) = answer("websocket", "ftp");
-    assert_eq!(result, Err(HttpError::UpgradeNotOffered));
+    assert_eq!(result, Err(UsageError::UpgradeNotOffered));
     assert!(!conn.is_upgraded());
     let mut out = Vec::new();
     conn.respond(&Response::new(426), &mut out).unwrap();
@@ -868,7 +868,7 @@ fn test_switching_protocols_must_name_an_offered_protocol() {
         );
         assert_eq!(conn.is_upgraded(), ok);
         if !ok {
-            assert_eq!(result, Err(HttpError::UpgradeNotOffered));
+            assert_eq!(result, Err(UsageError::UpgradeNotOffered));
         }
     }
 }
@@ -949,7 +949,7 @@ fn test_client_101_without_an_upgrade_protocol_is_unexpected_upgrade() {
     ] {
         let shown = String::from_utf8_lossy(answer);
         let events = drive_client(&upgrade_request(), &[answer], Limits::new());
-        assert_eq!(events, [Ev::Err(HttpError::UnexpectedUpgrade)], "{shown}");
+        assert_eq!(events, [Ev::Err(PeerError::UnexpectedUpgrade)], "{shown}");
 
         let mut conn = ClientConn::new();
         conn.send_request(&upgrade_request(), &mut Vec::new())
@@ -957,7 +957,7 @@ fn test_client_101_without_an_upgrade_protocol_is_unexpected_upgrade() {
         let _feed_result = conn.feed(answer);
         assert_eq!(
             conn.poll().unwrap_err(),
-            HttpError::UnexpectedUpgrade,
+            PeerError::UnexpectedUpgrade,
             "{shown}"
         );
         assert!(!conn.is_upgraded(), "{shown}");
@@ -983,7 +983,7 @@ fn test_server_101_before_the_upgrade_request_body_is_read_is_refused() {
     let mut out = Vec::new();
     assert!(matches!(
         conn.respond(&Response::switching_protocols("websocket"), &mut out),
-        Err(HttpError::InvalidState(_))
+        Err(UsageError::InvalidState(_))
     ));
     assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
     assert!(!conn.is_upgraded());
@@ -1018,13 +1018,13 @@ fn test_chunk_line_over_the_line_budget_is_chunk_line_too_long() {
     let events = whole_and_split(&chunk_line_request(8200));
     assert_eq!(
         events.last(),
-        Some(&Ev::Err(HttpError::ChunkLineTooLong)),
+        Some(&Ev::Err(PeerError::ChunkLineTooLong)),
         "{:?}",
         events.first()
     );
     assert_eq!(targets(&events), ["/"]);
     assert!(!events.iter().any(|e| matches!(e, Ev::Body(_))));
-    assert_eq!(HttpError::ChunkLineTooLong.status(), Some(400));
+    assert_eq!(PeerError::ChunkLineTooLong.status(), 400);
 }
 
 /// T-11 / T-27: the chunk-line budget counts the whole line with its CRLF
@@ -1044,7 +1044,7 @@ fn test_chunk_line_of_exactly_the_budget_is_accepted_one_more_is_refused() {
     let over = whole_and_split(&chunk_line_request(budget - 5));
     assert_eq!(
         over.last(),
-        Some(&Ev::Err(HttpError::ChunkLineTooLong)),
+        Some(&Ev::Err(PeerError::ChunkLineTooLong)),
         "{over:?}"
     );
     assert!(!over.iter().any(|e| matches!(e, Ev::Body(_))));
@@ -1093,78 +1093,57 @@ fn test_unanswered_pipelining_flood_stays_in_the_bounded_buffer() {
     assert!(matches!(conn.poll(), Ok(ServerEvent::Request(r)) if r.path() == "/"));
 }
 
-/// Every variant of `HttpError`, for the `from_error` checks below. The
+/// Every variant of `PeerError`, for the `from_error` checks below. The
 /// enum is `#[non_exhaustive]`, so a new variant must be added here by hand.
-const ALL_ERRORS: &[HttpError] = &[
-    HttpError::InvalidStartLine,
-    HttpError::InvalidMethod,
-    HttpError::InvalidTarget,
-    HttpError::InvalidVersion,
-    HttpError::UnsupportedVersion,
-    HttpError::Http2Preface,
-    HttpError::InvalidStatus,
-    HttpError::StartLineTooLong,
-    HttpError::HeadersTooLarge,
-    HttpError::TooManyHeaders,
-    HttpError::FieldLineTooLong,
-    HttpError::BareCr,
-    HttpError::BareLf,
-    HttpError::ObsFold,
-    HttpError::InvalidHeaderName,
-    HttpError::WhitespaceBeforeColon,
-    HttpError::InvalidHeaderValue,
-    HttpError::MissingHost,
-    HttpError::InvalidHost,
-    HttpError::InvalidContentLength,
-    HttpError::DuplicateContentLength,
-    HttpError::ConflictingFraming,
-    HttpError::InvalidTransferEncoding,
-    HttpError::UnsupportedTransferEncoding,
-    HttpError::TransferEncodingInHttp10,
-    HttpError::InvalidChunkSize,
-    HttpError::InvalidChunkExtension,
-    HttpError::InvalidChunkTerminator,
-    HttpError::ChunkLineTooLong,
-    HttpError::ChunkExtensionsTooLarge,
-    HttpError::BodyTooLarge,
-    HttpError::UnexpectedEof,
-    HttpError::UnexpectedData,
-    HttpError::UnexpectedUpgrade,
-    HttpError::TooManyInterim,
-    HttpError::ReservedHeader,
-    HttpError::BodyNotAllowed,
-    HttpError::BodyLengthMismatch,
-    HttpError::UpgradeNotOffered,
-    HttpError::InterimNotAllowed,
-    HttpError::TrailerNotAllowed,
-    HttpError::InvalidState("private application detail"),
+const ALL_ERRORS: &[PeerError] = &[
+    PeerError::InvalidStartLine,
+    PeerError::InvalidMethod,
+    PeerError::InvalidTarget,
+    PeerError::InvalidVersion,
+    PeerError::UnsupportedVersion,
+    PeerError::Http2Preface,
+    PeerError::InvalidStatus,
+    PeerError::StartLineTooLong,
+    PeerError::HeadersTooLarge,
+    PeerError::TooManyHeaders,
+    PeerError::FieldLineTooLong,
+    PeerError::BareCr,
+    PeerError::BareLf,
+    PeerError::ObsFold,
+    PeerError::InvalidHeaderName,
+    PeerError::WhitespaceBeforeColon,
+    PeerError::InvalidHeaderValue,
+    PeerError::MissingHost,
+    PeerError::InvalidHost,
+    PeerError::InvalidContentLength,
+    PeerError::DuplicateContentLength,
+    PeerError::ConflictingFraming,
+    PeerError::InvalidTransferEncoding,
+    PeerError::UnsupportedTransferEncoding,
+    PeerError::TransferEncodingInHttp10,
+    PeerError::InvalidChunkSize,
+    PeerError::InvalidChunkExtension,
+    PeerError::InvalidChunkTerminator,
+    PeerError::ChunkLineTooLong,
+    PeerError::ChunkExtensionsTooLarge,
+    PeerError::BodyTooLarge,
+    PeerError::UnexpectedEof,
+    PeerError::UnexpectedData,
+    PeerError::UnexpectedUpgrade,
+    PeerError::TooManyInterim,
 ];
 
-/// T-37, error text reflecting attacker bytes: for every peer error that
-/// has a status, `Response::from_error` answers with exactly that status,
-/// the error's static `Display` text as the whole body, and `close`; the
-/// errors without a status get 400 the same way.
+/// Every refusal carries its exact status and static description.
 #[test]
 fn test_from_error_uses_the_status_and_static_text_of_every_variant() {
-    let mut with_status = 0;
+    assert_eq!(ALL_ERRORS.len(), 35);
     for e in ALL_ERRORS {
         let r = Response::from_error(e);
-        if let Some(status) = e.status() {
-            assert!(e.is_peer_error(), "{e:?}");
-            with_status += 1;
-            assert_eq!(r.status(), status, "{e:?}");
-        } else {
-            assert_eq!(r.status(), 400, "{e:?}");
-        }
-        let detail = if matches!(e, HttpError::InvalidState(_)) {
-            "invalid call order".to_owned()
-        } else {
-            e.to_string()
-        };
+        assert_eq!(r.status(), e.status(), "{e:?}");
+        let detail = e.to_string();
         assert_eq!(r.body_bytes(), Some(detail.as_bytes()), "{e:?}");
         assert!(r.closes(), "{e:?}");
     }
-    assert_eq!(with_status, 30, "peer errors with a status");
 }
 
 /// T-37: the answer to a refused request carries none of the refused
@@ -1174,15 +1153,15 @@ fn test_error_answer_never_reflects_the_refused_bytes() {
     for (input, expected) in [
         (
             &b"GET / HTTP/1.1\r\nHost: a\r\nX-ATTACKER\x00: 1\r\n\r\n"[..],
-            HttpError::InvalidHeaderName,
+            PeerError::InvalidHeaderName,
         ),
         (
             b"GET /<script>ATTACKER</script> HTTP/1.1\r\nHost: a\r\n\r\n",
-            HttpError::InvalidTarget,
+            PeerError::InvalidTarget,
         ),
         (
             b"GET / HTTP/1.1\r\nHost: ATTACKER host\r\n\r\n",
-            HttpError::InvalidHost,
+            PeerError::InvalidHost,
         ),
     ] {
         let mut conn = ServerConn::new();

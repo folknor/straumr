@@ -20,7 +20,7 @@ pub use straumr_diagnostics::ServerPhase as Phase;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FailureCause {
     Timeout,
-    Malformed(crate::HttpError),
+    Malformed(crate::PeerError),
     Cancelled(Cancelled),
     Transport,
     Limit,
@@ -34,13 +34,24 @@ impl FailureCause {
         }
         if let Some(e) = error
             .get_ref()
-            .and_then(|e| e.downcast_ref::<crate::HttpError>())
+            .and_then(|e| e.downcast_ref::<crate::PeerError>())
         {
-            return if matches!(phase, Phase::Head | Phase::Body) && e.is_peer_error() {
+            return if matches!(phase, Phase::Head | Phase::Body) {
                 Self::Malformed(*e)
             } else {
                 Self::Internal
             };
+        }
+        if error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<crate::UsageError>())
+            .is_some()
+            || error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<BufferedFinalRequired>())
+                .is_some()
+        {
+            return Self::Internal;
         }
         if error.kind() == io::ErrorKind::TimedOut {
             Self::Timeout

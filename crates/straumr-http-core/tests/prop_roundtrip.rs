@@ -279,7 +279,7 @@ fn tiny_limits() -> impl Strategy<Value = Limits> {
             .unwrap()
             .try_with_max_headers(count)
             .unwrap()
-            .with_max_body(body)
+            .with_max_body(straumr_http_core::BodyLimit(body))
     })
 }
 

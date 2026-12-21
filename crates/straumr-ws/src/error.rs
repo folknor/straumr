@@ -373,13 +373,13 @@ impl RequestRefusal {
     /// ```
     pub fn write_response(&self, out: &mut Vec<u8>) {
         let status = self.status();
-        crate::server::write_refusal_head(status, out);
+        straumr_http_core::status::write_refusal_head(out, status)
+            .expect("request refusals are 4xx or 5xx");
         if status == 426 {
             // budget: fixed
             out.extend_from_slice(b"sec-websocket-version: 13\r\n");
         }
         // budget: fixed
-        out.extend_from_slice(crate::server::REFUSAL_FIELDS);
         out.extend_from_slice(b"\r\n");
     }
 }

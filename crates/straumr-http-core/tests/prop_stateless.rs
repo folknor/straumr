@@ -9,7 +9,7 @@
 
 use proptest::prelude::*;
 use straumr_http_core::{
-    ClientConn, ClientEvent, FieldSpan, HttpError, Limits, Method, Parsed, Request, RequestHead,
+    ClientConn, ClientEvent, FieldSpan, Limits, Method, Parsed, PeerError, Request, RequestHead,
     ResponseHead, ServerConn, ServerEvent, parse_request_head, parse_response_head,
 };
 
@@ -168,7 +168,7 @@ fn response_facts(r: &ResponseHead<'_>) -> String {
 }
 
 /// What the server connection makes of `input`, fed whole.
-fn server_outcome(input: &[u8], limits: Limits) -> Result<Option<String>, HttpError> {
+fn server_outcome(input: &[u8], limits: Limits) -> Result<Option<String>, PeerError> {
     let mut conn = ServerConn::with_limits(limits);
     let taken = conn.feed(input);
     assert_eq!(taken, input.len(), "test inputs fit the buffer");
@@ -179,7 +179,7 @@ fn server_outcome(input: &[u8], limits: Limits) -> Result<Option<String>, HttpEr
     }
 }
 
-fn stateless_request(input: &[u8], limits: Limits) -> Result<Option<String>, HttpError> {
+fn stateless_request(input: &[u8], limits: Limits) -> Result<Option<String>, PeerError> {
     let mut fields = [FieldSpan::default(); 64];
     match parse_request_head(input, &limits, &mut fields)? {
         Parsed::Complete { head, len } => {

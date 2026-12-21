@@ -1,8 +1,6 @@
-use crate::{
-    StatusCode,
-    h2::{self, frame::StreamId},
-};
+use crate::StatusCode;
 use std::{io, sync::Arc};
+use straumr_http_core::h2::{self, frame::StreamId};
 
 /// The phase in which a connection attempt failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

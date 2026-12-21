@@ -25,9 +25,9 @@
 //! # Examples
 //!
 //! ```
-//! use straumr_http::h2::conn::{Config, Event, ServerConn};
-//! use straumr_http::h2::frame::{self, Frame, StreamId};
-//! use straumr_http::h2::hpack::{Encoder, HeaderField};
+//! use straumr_http_core::h2::conn::{Config, Event, ServerConn};
+//! use straumr_http_core::h2::frame::{self, Frame, StreamId};
+//! use straumr_http_core::h2::hpack::{Encoder, HeaderField};
 //!
 //! // What a client sends: the preface, its SETTINGS, and one request.
 //! let mut wire = frame::PREFACE.to_vec();
@@ -79,7 +79,7 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
-use crate::h1::{FieldSpan, Limits, Method, OwnedRequestHead, status::response_kind};
+use crate::{FieldSpan, Limits, Method, OwnedRequestHead, status::response_kind};
 pub use error::{ConnError, ConnErrorKind, Malformed, Rejection, Violation};
 use fields::ResponseFraming;
 pub use fields::Scheme;
@@ -97,7 +97,7 @@ use crate::h2::hpack::{Decoder, Encoder, HeaderField, HeaderList};
 /// # Examples
 ///
 /// ```
-/// use straumr_http::h2::conn::Config;
+/// use straumr_http_core::h2::conn::Config;
 ///
 /// let config = Config::new().max_concurrent_streams(50).stream_window(1 << 20);
 /// assert_eq!(config.get_max_concurrent_streams(), 50);
@@ -142,7 +142,7 @@ impl Config {
             max_frame_size: frame::DEFAULT_MAX_FRAME_SIZE,
             header_table_size: 4096,
             max_header_list_size: 16 * 1024,
-            max_interim: crate::h1::Limits::new().max_interim(),
+            max_interim: crate::Limits::new().max_interim(),
             max_header_block: 64 * 1024,
             max_continuations: 32,
             encoder_table_size: 4096,
@@ -759,7 +759,7 @@ impl<R: Role> Connection<R> {
                 .unwrap()
                 .try_with_max_headers(synthetic_fields)
                 .unwrap()
-                .with_max_body(u64::MAX),
+                .with_max_body(crate::BodyLimit(u64::MAX)),
             scratch_fields: Vec::new(),
             scratch_spans: Vec::new(),
             streams: BTreeMap::new(),
@@ -1196,7 +1196,7 @@ impl<R: Role> Connection<R> {
             State::Closed => return Ok(None),
             State::Preface => {
                 let have = self.input.get(self.start..).unwrap_or_default();
-                return match crate::h1::is_h2_preface(have) {
+                return match crate::is_h2_preface(have) {
                     None => Ok(None),
                     Some(false) => Err(ConnErrorKind::Preface),
                     Some(true) => {

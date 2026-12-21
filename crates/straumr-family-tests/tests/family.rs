@@ -466,7 +466,9 @@ mod asynchronous {
 
 #[test]
 fn websocket_request_corpus_agrees_at_the_http_handoff() {
-    use http::h1::{FieldSpan, Limits, Parsed, ServerConn, ServerEvent, parse_request_head};
+    use straumr_http_core::{
+        FieldSpan, Limits, Parsed, ServerConn, ServerEvent, parse_request_head,
+    };
     use ws::{AcceptPolicy, ServerHandshake};
 
     for (line, extra, valid_http, valid_ws) in [
@@ -545,12 +547,12 @@ fn websocket_request_corpus_agrees_at_the_http_handoff() {
 
 #[test]
 fn websocket_response_corpus_matches_http_client_heads() {
-    use http::h1::{
+    use straumr_http_core::{
         ClientConn, ClientEvent, FieldSpan, Limits, Parsed, Request as HttpRequest,
         parse_response_head,
     };
 
-    use straumr_proxy::{Error, Handshake, HttpViolation, Proxy, ProxyViolation, Step, Target};
+    use straumr_proxy::{Error, Handshake, Proxy, ProxyViolation, Step, Target};
 
     let proxy = Proxy::parse("http://proxy.example:8080").unwrap();
     let target = Target::new("https", "example.com", 443).unwrap();
@@ -587,17 +589,24 @@ fn websocket_response_corpus_matches_http_client_heads() {
             .iter()
             .try_for_each(|byte| tunnel.received(std::slice::from_ref(byte)))
             .unwrap_err();
-        let Error::Protocol(ProxyViolation::Http(why)) = error else {
-            panic!("{error:?}")
+        use std::error::Error as _;
+        use straumr_http_core::PeerError;
+        let expected = if valid_http {
+            PeerError::UnexpectedUpgrade
+        } else if extra.starts_with("Transfer-Encoding") {
+            PeerError::InvalidTransferEncoding
+        } else if extra.starts_with("Sec-WebSocket-Accept ") {
+            PeerError::WhitespaceBeforeColon
+        } else {
+            PeerError::InvalidStatus
         };
+        assert!(
+            matches!(error,Error::Protocol(ProxyViolation::HttpResponse(why)) if why==expected),
+            "{text:?}: {error:?}"
+        );
         assert_eq!(
-            why,
-            if valid_http {
-                HttpViolation::UnaskedUpgrade
-            } else {
-                HttpViolation::MalformedResponse
-            },
-            "{text:?}"
+            error.source().unwrap().downcast_ref::<PeerError>(),
+            Some(&expected)
         );
         let standalone = handshake.verify_head(wire);
         assert_eq!(
@@ -609,7 +618,12 @@ fn websocket_response_corpus_matches_http_client_heads() {
             "{text:?}"
         );
         let mut fields = [FieldSpan::default(); 8];
-        let result = parse_response_head(wire, &Limits::new(), http::h1::Method::Get, &mut fields);
+        let result = parse_response_head(
+            wire,
+            &Limits::new(),
+            straumr_http_core::Method::Get,
+            &mut fields,
+        );
         let mut client = ClientConn::new();
         let request = HttpRequest::get("/")
             .header("host", "x")
