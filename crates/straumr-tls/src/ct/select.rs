@@ -68,21 +68,28 @@ pub(crate) fn limb_mask(choice: Choice) -> u64 {
     super::barrier::mask_from_bit(u64::from(choice.unwrap_u8()))
 }
 
-/// `out[i] ← a[i]` when `choice` is true, else `b[i]`, over the common
-/// length of the three slices, with one opaque mask for the whole select.
-/// (The slice forms serve the runtime-sized bignums, hence the gate.)
+/// `out[i] ← a[i]` when `choice` is true, else `b[i]`, with one opaque mask for
+/// the whole select.
+///
+/// # Panics
+/// Panics if the three slices have different lengths.
 #[inline]
 pub(crate) fn select_limbs_into(a: &[u64], b: &[u64], choice: Choice, out: &mut [u64]) {
+    assert_eq!(out.len(), a.len());
+    assert_eq!(out.len(), b.len());
     let mask = limb_mask(choice);
     for ((o, &x), &y) in out.iter_mut().zip(a).zip(b) {
         *o = y ^ (mask & (x ^ y));
     }
 }
 
-/// `dst[i] ← src[i]` when `choice` is true, else unchanged, over the common
-/// length, with one opaque mask.
+/// `dst[i] ← src[i]` when `choice` is true, else unchanged, with one opaque mask.
+///
+/// # Panics
+/// Panics if the slices have different lengths.
 #[inline]
 pub(crate) fn assign_limbs(dst: &mut [u64], src: &[u64], choice: Choice) {
+    assert_eq!(dst.len(), src.len());
     let mask = limb_mask(choice);
     for (d, &s) in dst.iter_mut().zip(src) {
         *d ^= mask & (*d ^ s);
@@ -234,10 +241,31 @@ mod tests {
         assert_eq!(d, a);
         assign_limbs(&mut d, &b, t());
         assert_eq!(d, b);
-        // Shorter slices select over the common prefix only.
-        let mut d = a;
-        assign_limbs(&mut d[..2], &b, t());
-        assert_eq!(d, [9, 8, 3, 0]);
+    }
+
+    #[test]
+    fn mismatched_limb_lengths_panic_before_writing() {
+        for choice in [t(), f()] {
+            for (a_len, b_len, out_len) in [(1, 2, 2), (2, 1, 2), (2, 2, 1)] {
+                let mut out = [0; 2];
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    select_limbs_into(
+                        &[1; 2][..a_len],
+                        &[2; 2][..b_len],
+                        choice,
+                        &mut out[..out_len],
+                    );
+                }));
+                assert!(result.is_err());
+                assert_eq!(out, [0; 2]);
+            }
+            let mut dst = [0; 2];
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assign_limbs(&mut dst, &[1], choice);
+            }));
+            assert!(result.is_err());
+            assert_eq!(dst, [0; 2]);
+        }
     }
 
     #[test]
