@@ -77,7 +77,7 @@ impl PacScript {
     /// Load a script that defines `FindProxyForURL`. The timeout holds for
     /// loading and for each call.
     pub fn new(text: &str, timeout: Duration) -> Result<Self> {
-        Self::load(text, timeout, Budget::new(timeout), Runtime::default())
+        Self::load_inline(text, timeout, Runtime::default())
     }
 
     /// Supplies a clock and cache lifetimes for a standalone PAC script.
@@ -87,18 +87,18 @@ impl PacScript {
         clock: Arc<dyn straumr_http::Clock>,
         tuning: crate::PacTuning,
     ) -> Result<Self> {
-        Self::load(
-            text,
-            timeout,
-            Budget::new(timeout),
-            Runtime { clock, tuning },
-        )
+        Self::load_inline(text, timeout, Runtime { clock, tuning })
     }
 
-    fn load(text: &str, timeout: Duration, budget: Budget, runtime: Runtime) -> Result<Self> {
+    fn load_inline(text: &str, timeout: Duration, runtime: Runtime) -> Result<Self> {
         if text.len() > limits::SCRIPT_BYTES {
             return Err(Error::Pac("the script is too long"));
         }
+        Self::load(text, timeout, Budget::new(timeout), runtime)
+    }
+
+    // Callers bound the input in bytes before any character decoding.
+    fn load(text: &str, timeout: Duration, budget: Budget, runtime: Runtime) -> Result<Self> {
         let text: Arc<str> = text.into();
         let worker = Mutex::new(Worker::Running(start(
             Arc::clone(&text),
@@ -684,6 +684,9 @@ fn fetch(location: &str, budget: Budget) -> std::result::Result<Option<Vec<u8>>,
         file.take(limits::SCRIPT_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| "the script file cannot be read")?;
+        if bytes.len() > limits::SCRIPT_BYTES {
+            return Err("the script is too long");
+        }
         return Ok(Some(bytes));
     }
     let unreachable = Arc::new(Mutex::new(false));
@@ -842,6 +845,30 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn file_size_is_checked_before_latin1_decoding() {
+        let scratch = straumr_test_support::Scratch::new("pac-latin1");
+        let path = scratch.path().join("proxy.pac");
+        let source = Source::Location(url::Url::from_file_path(&path).unwrap().into());
+        let timeout = Duration::from_millis(850);
+        let runtime = Runtime::default();
+        let target = Target::parse("http://a.x/").unwrap();
+        let mut bytes = b"function FindProxyForURL(u, h) { return 'DIRECT'; } //".to_vec();
+        bytes.resize(limits::SCRIPT_BYTES, 0xe9);
+        std::fs::write(&path, &bytes).unwrap();
+        let Loaded::Script(script) = load_source(&source, Budget::new(timeout), &runtime) else {
+            panic!("a Latin-1 PAC file at the byte limit should load");
+        };
+        assert_eq!(script.find_proxy(&target).unwrap(), "DIRECT");
+
+        bytes.push(0xe9);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            load_source(&source, Budget::new(timeout), &runtime),
+            Loaded::Failed(crate::PacFailureCause::Fetch("the script is too long"))
+        ));
+    }
+
     #[test]
     fn runaway_scripts_are_left_behind() {
         let target = Target::parse("http://a.x/").unwrap();
