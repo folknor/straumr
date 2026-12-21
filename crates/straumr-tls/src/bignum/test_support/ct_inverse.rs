@@ -24,7 +24,8 @@
 )]
 
 use crate::bignum::{LIMB_BITS, Uint};
-use crate::ct::{Choice, ConditionallySelectable, ConstantTimeEq, ConstantTimeLess, CtOption};
+use crate::ct::fixtures::CtOption;
+use crate::ct::{Choice, ConditionallySelectable, ConstantTimeEq, ConstantTimeLess};
 
 use crate::bignum::BoxedUint;
 use crate::bignum::boxed::{adc_limbs, sbb_limbs, select_limbs};

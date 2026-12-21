@@ -45,7 +45,6 @@ pub trait ConditionallySelectable: Copy {
         *self = Self::conditional_select(other, self, choice);
     }
 
-    #[cfg(test)]
     /// Swaps `a` and `b` if `choice` is true, otherwise leaves them unchanged.
     #[inline]
     fn conditional_swap(a: &mut Self, b: &mut Self, choice: Choice) {

@@ -45,15 +45,13 @@ impl MlKem768 {
     const CIPHERTEXT_BYTES: usize = Self::U_POLY_BYTES * Self::K + Self::V_POLY_BYTES;
 }
 
-/// Returned by the per-variant `EncapsKey::from_bytes_validated` constructor
-/// when the supplied encapsulation-key bytes contain off-modulus coefficients
-/// (FIPS 203 §7.2 "Encapsulation key check" failure).
+/// The embedded key hash or the encapsulation key coefficients failed validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EncapsKeyCheckError;
 
 impl core::fmt::Display for EncapsKeyCheckError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("ML-KEM encapsulation key has off-modulus coefficients (FIPS 203 §7.2)")
+        f.write_str("ML-KEM key failed validation")
     }
 }
 
@@ -61,11 +59,11 @@ impl core::error::Error for EncapsKeyCheckError {}
 
 use crate::rng::RngCore;
 
-/// Size in bytes of an ML-KEM-768 encapsulation key (kept for back-compat).
+/// Size in bytes of an ML-KEM-768 encapsulation key.
 pub const ENCAPS_KEY_BYTES: usize = MlKem768::ENCAPS_KEY_BYTES;
-/// Size in bytes of an ML-KEM-768 decapsulation key (kept for back-compat).
+/// Size in bytes of an ML-KEM-768 decapsulation key.
 pub const DECAPS_KEY_BYTES: usize = MlKem768::DECAPS_KEY_BYTES;
-/// Size in bytes of an ML-KEM-768 ciphertext (kept for back-compat).
+/// Size in bytes of an ML-KEM-768 ciphertext.
 pub const CIPHERTEXT_BYTES: usize = MlKem768::CIPHERTEXT_BYTES;
 /// Size in bytes of a shared secret (same across all ML-KEM sets).
 pub const SHARED_SECRET_BYTES: usize = 32;
@@ -102,34 +100,15 @@ pub struct MlKem768DecapsKey([u8; DECAPS_KEY_BYTES]);
 pub struct MlKem768Ciphertext([u8; CIPHERTEXT_BYTES]);
 
 impl MlKem768DecapsKey {
-    /// Encapsulation-key size in bytes.
-    #[cfg(test)]
-    pub const ENCAPS_KEY_BYTES: usize = ENCAPS_KEY_BYTES;
-    /// Decapsulation-key size in bytes.
-    #[cfg(test)]
-    pub const DECAPS_KEY_BYTES: usize = DECAPS_KEY_BYTES;
-    /// Ciphertext size in bytes.
-    #[cfg(test)]
-    pub const CIPHERTEXT_BYTES: usize = CIPHERTEXT_BYTES;
-
-    /// Generates a fresh key pair from `rng` (32 bytes each of `d` and `z`).
-    ///
-    /// `rng` SHOULD be a cryptographically secure CSPRNG (see
-    /// [`CryptoRng`](crate::rng::CryptoRng)). The bound is left at
-    /// [`RngCore`] only so the TLS handshake layers can
-    /// thread a single shared RNG type through hybrid key-share
-    /// generation; production callers should pass `OsRng` or an
-    /// HMAC-DRBG seeded from one.
-    #[cfg(test)]
-    pub fn generate<R: RngCore>(rng: &mut R) -> (MlKem768DecapsKey, MlKem768EncapsKey) {
-        let mut d = [0u8; 32];
-        let mut z = [0u8; 32];
-        rng.fill_bytes(&mut d);
-        rng.fill_bytes(&mut z);
-        let pair = Self::from_seeds(&d, &z);
-        crate::zeroize::Zeroize::zeroize(&mut d);
-        crate::zeroize::Zeroize::zeroize(&mut z);
-        pair
+    /// Generates a fresh key pair using a cryptographically secure RNG.
+    pub fn try_generate<R: RngCore + crate::rng::CryptoRng>(
+        rng: &mut R,
+    ) -> Result<(MlKem768DecapsKey, MlKem768EncapsKey), crate::rng::RngError> {
+        let mut d = crate::zeroize::Zeroizing::new([0; 32]);
+        let mut z = crate::zeroize::Zeroizing::new([0; 32]);
+        rng.try_fill_bytes(&mut d[..])?;
+        rng.try_fill_bytes(&mut z[..])?;
+        Ok(Self::from_seeds(&d, &z))
     }
 
     /// Deterministically derives a key pair from `(d, z)`
@@ -150,8 +129,6 @@ impl MlKem768DecapsKey {
         let pke_dk = MlKem768::PKE_SECRET_BYTES;
         let mut ek = [0u8; ENCAPS_KEY_BYTES];
         ek.copy_from_slice(&self.0[pke_dk..pke_dk + ENCAPS_KEY_BYTES]);
-        // Hashed afresh rather than copied from dk: an expanded dk
-        // imported with `from_bytes` is not checked for H(ek).
         MlKem768EncapsKey::from_array(ek)
     }
 
@@ -161,15 +138,6 @@ impl MlKem768DecapsKey {
     /// the sender.
     pub fn decapsulate(&self, ct: &MlKem768Ciphertext) -> [u8; SHARED_SECRET_BYTES] {
         kem::decaps(&self.0, &ct.0)
-    }
-
-    /// Restores a decapsulation key from its byte encoding.
-    /// **No validation.** Use
-    /// [`from_bytes_validated`](Self::from_bytes_validated) when
-    /// the bytes come from an untrusted source.
-    #[cfg(test)]
-    pub fn from_bytes(bytes: [u8; DECAPS_KEY_BYTES]) -> Self {
-        MlKem768DecapsKey(bytes)
     }
 
     /// FIPS 203 §7.3 "Decapsulation key check": confirms that the
@@ -183,10 +151,11 @@ impl MlKem768DecapsKey {
     /// [`encapsulation_key`](Self::encapsulation_key) one that the
     /// encapsulation key type's own `from_bytes_validated` would
     /// itself accept.
-    #[cfg(test)]
     pub fn from_bytes_validated(
         bytes: [u8; DECAPS_KEY_BYTES],
     ) -> Result<Self, crate::mlkem::EncapsKeyCheckError> {
+        let key = Self(bytes);
+        let bytes = &key.0;
         use crate::hash::Digest;
         let pke_dk = MlKem768::PKE_SECRET_BYTES;
         let ek_start = pke_dk;
@@ -212,11 +181,10 @@ impl MlKem768DecapsKey {
         // seed is opaque). A consistent H(ek) only proves the two
         // fields match, not that the ek is well-formed.
         MlKem768EncapsKey::check_modulus(ek)?;
-        Ok(MlKem768DecapsKey(bytes))
+        Ok(key)
     }
 
     /// The byte encoding.
-    #[cfg(test)]
     pub fn to_bytes(&self) -> [u8; DECAPS_KEY_BYTES] {
         self.0
     }
@@ -233,28 +201,6 @@ impl Drop for MlKem768DecapsKey {
 }
 
 impl MlKem768EncapsKey {
-    /// Encapsulation-key size in bytes.
-    #[cfg(test)]
-    pub const BYTES: usize = ENCAPS_KEY_BYTES;
-
-    /// Encapsulates to a fresh shared secret, returning `(ciphertext, secret)`.
-    ///
-    /// `rng` SHOULD be a cryptographically secure CSPRNG (see
-    /// [`CryptoRng`](crate::rng::CryptoRng)) - the shared secret
-    /// derives from `m`, so a predictable `rng` directly compromises
-    /// the secret. The bound is left at [`RngCore`] only so the TLS
-    /// handshake layers can thread a single shared RNG type;
-    /// production callers should pass `OsRng` or an HMAC-DRBG seeded
-    /// from one.
-    #[cfg(test)]
-    pub fn encapsulate<R: RngCore>(
-        &self,
-        rng: &mut R,
-    ) -> (MlKem768Ciphertext, [u8; SHARED_SECRET_BYTES]) {
-        self.try_encapsulate(rng)
-            .expect("encapsulation entropy failed")
-    }
-
     /// Encapsulates or reports the entropy source's error.
     pub fn try_encapsulate<R: RngCore>(
         &self,
@@ -274,18 +220,6 @@ impl MlKem768EncapsKey {
         let mut ct = [0u8; CIPHERTEXT_BYTES];
         let ss = kem::encaps(&self.0, &self.1, m, &mut ct);
         (MlKem768Ciphertext(ct), ss)
-    }
-
-    /// Restores an encapsulation key from its byte encoding.
-    ///
-    /// **No validation.** Use [`from_bytes_validated`](Self::from_bytes_validated)
-    /// when the bytes come from an untrusted source - FIPS 203 §7.2
-    /// requires verifying that every 12-bit coefficient is in `[0, q)`
-    /// (re-encoding round-trip), otherwise an attacker can supply
-    /// off-modulus EKs as an oracle into the encapsulator's noise.
-    #[cfg(test)]
-    pub fn from_bytes(bytes: [u8; ENCAPS_KEY_BYTES]) -> Self {
-        MlKem768EncapsKey::from_array(bytes)
     }
 
     fn from_array(ek: [u8; ENCAPS_KEY_BYTES]) -> Self {
@@ -377,7 +311,7 @@ mod tests {
                     let m: [u8; 32] = unhex(it.next().unwrap()).try_into().unwrap();
                     let c_exp = unhex(it.next().unwrap());
                     let k_exp = unhex(it.next().unwrap());
-                    let ek = <$ek_ty>::from_bytes(ek_bytes.try_into().unwrap());
+                    let ek = <$ek_ty>::from_bytes_validated(ek_bytes.try_into().unwrap()).unwrap();
                     let (ct, k) = ek.encapsulate_deterministic(&m);
                     assert_eq!(ct.to_bytes()[..], c_exp[..], "ciphertext");
                     assert_eq!(k[..], k_exp[..], "shared secret");
@@ -392,7 +326,7 @@ mod tests {
                     let dk_bytes = unhex(it.next().unwrap());
                     let ct_bytes = unhex(it.next().unwrap());
                     let k_exp = unhex(it.next().unwrap());
-                    let dk = <$dk_ty>::from_bytes(dk_bytes.try_into().unwrap());
+                    let dk = <$dk_ty>::from_bytes_validated(dk_bytes.try_into().unwrap()).unwrap();
                     let k = dk.decapsulate(&<$ct_ty>::from_bytes(ct_bytes.try_into().unwrap()));
                     assert_eq!(k[..], k_exp[..], "shared secret");
                 }
@@ -425,15 +359,14 @@ mod tests {
                 let mut seen = (0usize, 0usize);
                 for line in include_str!($ekf).lines() {
                     let mut it = line.split_whitespace();
-                    let ek: [u8; <$ek_ty>::BYTES] = unhex(it.next().unwrap()).try_into().unwrap();
+                    let ek: [u8; ENCAPS_KEY_BYTES] = unhex(it.next().unwrap()).try_into().unwrap();
                     let want = it.next().unwrap() == "1";
                     assert_eq!(<$ek_ty>::from_bytes_validated(ek).is_ok(), want, "ek check");
                     seen.0 += 1;
                 }
                 for line in include_str!($dkf).lines() {
                     let mut it = line.split_whitespace();
-                    let dk: [u8; <$dk_ty>::DECAPS_KEY_BYTES] =
-                        unhex(it.next().unwrap()).try_into().unwrap();
+                    let dk: [u8; DECAPS_KEY_BYTES] = unhex(it.next().unwrap()).try_into().unwrap();
                     let want = it.next().unwrap() == "1";
                     assert_eq!(<$dk_ty>::from_bytes_validated(dk).is_ok(), want, "dk check");
                     seen.1 += 1;
@@ -496,11 +429,7 @@ mod tests {
     fn fips203_sizes() {
         // FIPS 203 §8.
         assert_eq!(
-            (
-                MlKem768DecapsKey::ENCAPS_KEY_BYTES,
-                MlKem768DecapsKey::DECAPS_KEY_BYTES,
-                MlKem768DecapsKey::CIPHERTEXT_BYTES,
-            ),
+            (ENCAPS_KEY_BYTES, DECAPS_KEY_BYTES, CIPHERTEXT_BYTES,),
             (1184, 2400, 1088)
         );
     }
@@ -508,8 +437,8 @@ mod tests {
     #[test]
     fn roundtrip_768() {
         let mut rng = HmacDrbg::<Sha256>::new(b"mlkem-768", b"nonce", &[]);
-        let (dk, ek) = MlKem768DecapsKey::generate(&mut rng);
-        let (ct, ss_a) = ek.encapsulate(&mut rng);
+        let (dk, ek) = MlKem768DecapsKey::try_generate(&mut rng).unwrap();
+        let (ct, ss_a) = ek.try_encapsulate(&mut rng).unwrap();
         let ss_b = dk.decapsulate(&ct);
         assert_eq!(ss_a, ss_b);
     }
@@ -529,7 +458,7 @@ mod tests {
         );
 
         let ct_bytes = from_hex_vec(include_str!("../../testdata/mlkem768_openssl_ct.hex"));
-        let mut ct = [0u8; MlKem768DecapsKey::CIPHERTEXT_BYTES];
+        let mut ct = [0u8; CIPHERTEXT_BYTES];
         ct.copy_from_slice(&ct_bytes);
         let ss = dk.decapsulate(&MlKem768Ciphertext::from_bytes(ct));
         assert_eq!(
@@ -538,14 +467,11 @@ mod tests {
         );
     }
 
-    /// FIPS 203 §7.3 - the decapsulation key embeds `H(ek)` so a future
-    /// decap can short-circuit a key that's been corrupted on disk. The
-    /// trusted-input fast path `from_bytes` accepts anything; the strict
-    /// path `from_bytes_validated` rejects a byte-flipped key.
+    /// The validated loader rejects corruption in the embedded key hash.
     #[test]
     fn decaps_key_from_bytes_validated_catches_corruption() {
         let mut rng = HmacDrbg::<Sha256>::new(b"validated", b"nonce", &[]);
-        let (dk, _) = MlKem768DecapsKey::generate(&mut rng);
+        let (dk, _) = MlKem768DecapsKey::try_generate(&mut rng).unwrap();
         let good = dk.to_bytes();
         assert!(MlKem768DecapsKey::from_bytes_validated(good).is_ok());
         let mut bad = good;
@@ -553,9 +479,6 @@ mod tests {
         // pke_dk = 384 * 3 = 1152, ek_size = 1184, H starts at 2336,
         // 32 bytes long.
         bad[2338] ^= 1;
-        // Trusted-input fast path: no check.
-        let _trusted = MlKem768DecapsKey::from_bytes(bad);
-        // Strict path: must reject.
         assert!(MlKem768DecapsKey::from_bytes_validated(bad).is_err());
     }
 
@@ -568,7 +491,7 @@ mod tests {
         use crate::hash::Digest;
         let mut rng = HmacDrbg::<Sha256>::new(b"dk-modulus", b"nonce", &[]);
 
-        let (dk, _) = MlKem768DecapsKey::generate(&mut rng);
+        let (dk, _) = MlKem768DecapsKey::try_generate(&mut rng).unwrap();
         let mut bad = dk.to_bytes();
         let pke_dk = MlKem768::PKE_SECRET_BYTES;
         // Force the first 12-bit coefficient of the embedded ek to
