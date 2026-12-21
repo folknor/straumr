@@ -48,6 +48,7 @@ pub use select::ConditionallySelectable;
 pub(crate) use select::limb_mask;
 pub(crate) use select::{assign_limbs, select_limbs_into};
 
+use crate::zeroize::DefaultIsZeroes;
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not};
 
 /// A boolean that can be combined and consumed without secret-dependent
@@ -59,6 +60,12 @@ use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, 
 /// that conversion is **not** constant time.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Choice(u8);
+
+/// A [`Choice`] derived from secret data (a ladder's
+/// previous scalar bit, a comparison result) is as sensitive as the data, so
+/// it wipes like any primitive. Its `Default` is `false`, and the default
+/// per-element volatile store needs no `unsafe`.
+impl DefaultIsZeroes for Choice {}
 
 impl Choice {
     /// Returns the inner `0`/`1` byte.
@@ -310,6 +317,18 @@ impl<T: ConditionallySelectable> CtOption<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn choice_zeroize() {
+        use crate::zeroize::Zeroize;
+
+        let mut c = Choice::from(1);
+        c.zeroize();
+        assert_eq!(c.unwrap_u8(), 0);
+        let mut cs = [Choice::from(1); 3];
+        cs.zeroize();
+        assert!(cs.iter().all(|c| c.unwrap_u8() == 0));
+    }
 
     fn truthy(c: Choice) -> bool {
         c.into()

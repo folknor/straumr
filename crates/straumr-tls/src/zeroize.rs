@@ -111,28 +111,6 @@ impl_default_is_zeroes!(
     u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, bool, char, f32, f64
 );
 
-/// A fixed-width big integer is a plain array of limbs whose `Default` is
-/// zero, so it wipes through the blanket impl below. Secret scalars (EC
-/// private keys, ECDSA nonces) are `Uint`s, and their `Drop` impls want a
-/// volatile wipe rather than a plain assignment.
-impl<const LIMBS: usize> DefaultIsZeroes for crate::bignum::Uint<LIMBS> {
-    // Scoped opt-in, as above.
-    #[allow(unsafe_code)]
-    #[inline]
-    fn zeroize_slice_impl(slice: &mut [Self]) {
-        // SAFETY: `Uint<LIMBS>` is a `#[repr(transparent)]` wrapper over
-        // `[Limb; LIMBS]`, i.e. plain integers, so the all-zero bit pattern is
-        // a valid value and is its `Default` (the zero integer).
-        unsafe { volatile::zero_bytes_of(slice) }
-    }
-}
-
-/// A [`Choice`](crate::ct::Choice) derived from secret data (a ladder's
-/// previous scalar bit, a comparison result) is as sensitive as the data, so
-/// it wipes like any primitive. Its `Default` is `false`, and the default
-/// per-element volatile store needs no `unsafe`.
-impl DefaultIsZeroes for crate::ct::Choice {}
-
 impl<Z: DefaultIsZeroes> Zeroize for Z {
     #[inline]
     fn zeroize(&mut self) {
@@ -328,7 +306,7 @@ impl<Z: Zeroize> core::fmt::Debug for Zeroizing<Z> {
 /// [`core::ptr::read_volatile`]) through references that safe Rust has
 /// already proven valid. The `#![allow(unsafe_code)]` scope is local, matching
 /// the crate's `unsafe_code = "deny"` policy of scoped opt-ins.
-mod volatile {
+pub(crate) mod volatile {
     #![allow(unsafe_code)]
 
     use core::mem::MaybeUninit;
@@ -378,7 +356,7 @@ mod volatile {
     /// enum without a zero discriminant), where it would be undefined
     /// behaviour.
     #[inline]
-    pub(super) unsafe fn zero_bytes_of<T>(slice: &mut [T]) {
+    pub(crate) unsafe fn zero_bytes_of<T>(slice: &mut [T]) {
         const W: usize = core::mem::size_of::<usize>();
 
         let len = core::mem::size_of_val(slice);
@@ -498,16 +476,6 @@ mod tests {
             i32 => -7, i64 => i64::MIN, i128 => -1, isize => isize::MIN,
             bool => true, char => 'x', f32 => 1.5, f64 => -2.25,
         );
-    }
-
-    #[test]
-    fn choice() {
-        let mut c = crate::ct::Choice::from(1);
-        c.zeroize();
-        assert_eq!(c.unwrap_u8(), 0);
-        let mut cs = [crate::ct::Choice::from(1); 3];
-        cs.zeroize();
-        assert!(cs.iter().all(|c| c.unwrap_u8() == 0));
     }
 
     #[test]

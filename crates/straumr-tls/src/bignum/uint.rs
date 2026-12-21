@@ -8,6 +8,8 @@ use crate::ct::{
     Choice, ConditionallySelectable, ConstantTimeEq, ConstantTimeGreater, ConstantTimeLess,
 };
 
+use crate::zeroize::{DefaultIsZeroes, volatile};
+
 /// A single limb of a [`Uint`].
 pub type Limb = u64;
 
@@ -20,13 +22,25 @@ pub const LIMB_BITS: usize = 64;
 /// `==` and the derived comparisons are **not** constant time; use the
 /// [`ConstantTimeEq`] / [`ConstantTimeGreater`] / [`ConstantTimeLess`] methods
 /// when comparing secret values.
-// `repr(transparent)`: the `DefaultIsZeroes` impl in `crate::zeroize` wipes a
-// `[Uint<LIMBS>]` as raw bytes on the strength of this being exactly a
-// `[Limb; LIMBS]` in memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct Uint<const LIMBS: usize> {
     limbs: [Limb; LIMBS],
+}
+
+/// A fixed-width big integer is a plain array of limbs whose `Default` is
+/// zero, so it wipes through the blanket `Zeroize` impl. Secret scalars (EC
+/// private keys, ECDSA nonces) are `Uint`s, and their `Drop` impls want a
+/// volatile wipe rather than a plain assignment.
+impl<const LIMBS: usize> DefaultIsZeroes for Uint<LIMBS> {
+    #[allow(unsafe_code)]
+    #[inline]
+    fn zeroize_slice_impl(slice: &mut [Self]) {
+        // SAFETY: `Uint<LIMBS>` is a `#[repr(transparent)]` wrapper over
+        // `[Limb; LIMBS]`, i.e. plain integers, so the all-zero bit pattern is
+        // a valid value and is its `Default` (the zero integer).
+        unsafe { volatile::zero_bytes_of(slice) }
+    }
 }
 
 #[cfg(test)]
