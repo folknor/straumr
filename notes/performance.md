@@ -28,9 +28,6 @@ says how they measure), with calibration figures from this host noted:
 |---|---|---|
 | PERF-001 | `tls-bulk`, `tls-handshake`, `digest`, `mlkem` | under the sandybridge build and mask, ChaCha20-Poly1305 257 MB/s against AES-GCM 3.3 GB/s; SHA-256 270 MB/s; the kernel report says `kernel_chacha20=scalar` under the sandybridge mask |
 | PERF-002 | `ct-eq` | 13 ns per 48-byte compare |
-| PERF-003 | `crl-ingest`, `crl-verify` | 7.8 ms per verify against a 100k-entry CRL, 0.26 ms against 1k |
-| PERF-004 | `chain-verify` | `alternate`: the fixture's manifest says one memo revisit per verify |
-| PERF-005 | `rsa-public-key` | 9.5 us per `public_key()` at 2048 bits, 34 us at 4096 |
 | PERF-006 | `http-send` | 15 us per h1 request, 17 us per h2 |
 | PERF-007 | `http-idle` | one timer armed per idle connection per second, none fired |
 | PERF-008 | `sftp-decode` | straddled 32 KiB replies: `planned_surviving_bytes_moved` / `bytes` = 0.45 |
@@ -74,38 +71,6 @@ Reported by the tls-crypto-sym hunter.
 48 barriers and 48 byte-wise and-folds. The hunter proposes the standard shape:
 OR-accumulate `a ^ b` over `u64` words and run one barrier at the end. It is no
 less constant-time.
-
-## PERF-003 - CRL lookup re-parses every entry, per certificate, per path edge
-
-Reported by the tls-pki hunter.
-
-`CertificateRevocationList::is_revoked` re-parses `entries()` on every call
-(`x509/crl.rs`), and so does `contains_serial`. That is O(entries) parsing per
-certificate per handshake. With a 100k-entry CRL configured on a busy listener,
-every entry is re-decoded on every path edge. Fix proposed: pre-index the
-serials as a sorted `Vec<SerialNumber>` at `CrlStore::add_der`
-(`tls/pki/crls.rs`), which already calls `entries()` once as a validation check
-and throws the result away.
-
-## PERF-004 - The chain search re-encodes the key for every signature memo
-
-Reported by the tls-pki hunter.
-
-`Work::signature` (`tls/pki/search.rs`) hashes `key.to_spki_der()` on every
-call, re-encoding a key whose SPKI bytes the certificate already holds. The
-same re-encoding happens elsewhere in `search.rs` and in
-`tls/pki/revocation.rs`.
-
-## PERF-005 - `BoxedRsaPrivateKey::public_key()` rebuilds a Montgomery context on every call
-
-Reported by the tls-crypto-asym hunter.
-
-At the hunt it went through `BoxedRsaPublicKey::new`, which rebuilt a
-`BoxedMontModulus` (R² mod n, quoted at 16-34 µs for a 2048-bit key) on every
-call. It now lives in `rsa/key.rs` and calls
-`BoxedRsaPublicKey::from_checked_components`; whether that still builds the
-context per call is unverified. Read it before acting. The private key already
-holds `n`'s context, or could.
 
 ## PERF-006 - Per-request allocations on the HTTP client's h2 send path
 
