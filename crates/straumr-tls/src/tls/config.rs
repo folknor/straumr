@@ -427,7 +427,7 @@ pub struct Config {
     /// connection. Installed via [`ConfigBuilder::resumption_session`]; a
     /// session whose TLS version doesn't match the negotiated engine is
     /// ignored. `None` (default) starts a full handshake.
-    pub(crate) resumption: Option<super::connection::ResumptionSession>,
+    pub(crate) resumption: Option<super::ResumptionSession>,
 
     // ---- TLS 1.3 pre-shared keys (RFC 8446 §4.2.9, §4.2.11) ----
     /// The key-exchange modes a TLS 1.3 PSK - a resumption ticket or an
@@ -768,14 +768,28 @@ impl Config {
         // range, or nothing implemented at all, fails closed.
         let suites = self.cipher_suites.as_deref();
         let usable = Versions::from_flags(
-            tls12 && super::connection::restriction_allows_tls12(suites),
-            tls13 && super::connection::restriction_allows_tls13(suites),
+            tls12 && super::connection::translate::restriction_allows_tls12(suites),
+            tls13 && super::connection::translate::restriction_allows_tls13(suites),
         )
         .ok_or(ConfigError::NoUsableCipherSuites)?;
         Ok(VersionPlan {
             admitted: Versions::from_flags(tls12, tls13).ok_or(ConfigError::UnsupportedVersion)?,
             usable,
         })
+    }
+
+    /// Whether a server could be trusted through something other than an
+    /// X.509 chain checked by the built-in or platform verifier: a
+    /// server-certificate preference beyond X.509, pinned raw public keys,
+    /// external PSKs or a caller verifier. Configured inputs, whether or not
+    /// a handshake ever negotiates them. Platform mode is not among them: it
+    /// is what the platform conflict check and resumption ask about
+    /// separately.
+    pub(crate) fn server_trust_has_alternates(&self) -> bool {
+        self.server_cert_type_preference != [0]
+            || !self.expected_raw_public_keys.is_empty()
+            || !self.external_psks.is_empty()
+            || self.certificate_verifier.is_some()
     }
 
     /// Checks every rule that holds for this configuration whatever role it
@@ -806,10 +820,7 @@ impl Config {
             return Err(ConfigError::TicketLifetime);
         }
         if matches!(self.server_auth, ServerAuth::Platform(_))
-            && (self.server_cert_type_preference != [0]
-                || !self.expected_raw_public_keys.is_empty()
-                || !self.external_psks.is_empty()
-                || self.certificate_verifier.is_some()
+            && (self.server_trust_has_alternates()
                 || !self.roots.is_empty()
                 || self.roots.distrust_identities().next().is_some()
                 || !self.crls.is_empty()
@@ -1023,23 +1034,52 @@ impl ConfigBuilder {
     /// after a full round trip. This unchecked form exists for callers that
     /// already validated the pair (or hold a
     /// [`SigningKey::External`], which cannot be checked here).
-    pub fn identity(mut self, chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
-        self.inner.identity = Some(Identity {
-            cert_chain: chain,
-            key,
-        });
-        self
+    ///
+    /// Installing over an existing identity (a second call, or a builder
+    /// from [`Config::to_builder`]) drops what was bound to the old one, as
+    /// [`replace_identity`](Self::replace_identity) does; set the new
+    /// identity's staples and raw public key after this call. A first
+    /// install keeps those set earlier in the chain. Any
+    /// [`private_key`](Self::private_key) signer always goes: this identity
+    /// signs with `key`.
+    pub fn identity(self, chain: Vec<Vec<u8>>, key: SigningKey) -> Self {
+        self.install_identity(
+            Identity {
+                cert_chain: chain,
+                key,
+            },
+            None,
+        )
     }
     /// Swap in `identity` and drop what was bound to the one it replaces:
     /// the stapled OCSP response, the stapled CRL, the raw public key and
-    /// any [`private_key`](Self::private_key) signer.
+    /// any [`private_key`](Self::private_key) signer. Unlike
+    /// [`identity`](Self::identity) it drops them even when no identity was
+    /// installed, since nothing says the fields inherited from the
+    /// configuration belong to the new one (an identity-less PSK server's
+    /// first reload, say).
     pub fn replace_identity(mut self, identity: Identity) -> Self {
+        self.drop_identity_bindings();
+        self.install_identity(identity, None)
+    }
+    /// The one place an identity is installed, with the signer that signs
+    /// for it (`None` for an in-process key).
+    fn install_identity(
+        mut self,
+        identity: Identity,
+        signer: Option<Arc<dyn super::signer::HandshakeSigner>>,
+    ) -> Self {
+        if self.inner.identity.is_some() {
+            self.drop_identity_bindings();
+        }
         self.inner.identity = Some(identity);
-        self.inner.signer = None;
+        self.inner.signer = signer;
+        self
+    }
+    fn drop_identity_bindings(&mut self) {
         self.inner.stapled_ocsp_response = None;
         self.inner.stapled_crl = None;
         self.inner.raw_public_key_spki = None;
-        self
     }
     /// Install a cert chain + signing key, first verifying that `key` is the
     /// key `chain[0]` certifies.
@@ -1067,19 +1107,21 @@ impl ConfigBuilder {
     ///
     /// Performs no key/certificate consistency check; see
     /// [`try_private_key`](Self::try_private_key).
+    ///
+    /// Installing over an existing identity drops what was bound to the old
+    /// one, as [`identity`](Self::identity) does.
     pub fn private_key(
-        mut self,
+        self,
         chain: Vec<Vec<u8>>,
         key: Arc<dyn super::signer::HandshakeSigner>,
     ) -> Self {
-        self.inner.identity = Some(Identity {
+        let identity = Identity {
             cert_chain: chain,
             key: SigningKey::External {
                 schemes: key.schemes(),
             },
-        });
-        self.inner.signer = Some(key);
-        self
+        };
+        self.install_identity(identity, Some(key))
     }
     /// [`private_key`](Self::private_key) plus an up-front check that the
     /// signer's key is the one `chain[0]` certifies.
@@ -1359,7 +1401,7 @@ impl ConfigBuilder {
     /// PSK (RFC 8446 §2.2); TLS 1.2 via an RFC 5077 ticket. A session whose
     /// version does not match the negotiated engine is ignored, so this is safe
     /// to set even when the version is not pinned.
-    pub fn resumption_session(mut self, session: super::connection::ResumptionSession) -> Self {
+    pub fn resumption_session(mut self, session: super::ResumptionSession) -> Self {
         self.inner.resumption = Some(session);
         self
     }
@@ -1690,5 +1732,48 @@ mod tests {
             .build()
             .unwrap();
         assert!(cfg.signer.is_some());
+    }
+
+    /// An identity installed without a plugin never keeps the plugin of the
+    /// one it replaces, on a fresh builder or one cloned from a config, and
+    /// a replacement drops the state bound to the old identity.
+    #[test]
+    fn identity_replacement_drops_the_old_signer_and_bindings() {
+        use super::super::signer::{HandshakeSigner, LocalSigner};
+        let first = Ed25519PrivateKey::from_bytes([0x33; 32]);
+        let second = Ed25519PrivateKey::from_bytes([0x44; 32]);
+        let plugin: Arc<dyn HandshakeSigner> = Arc::new(LocalSigner::new(SigningKey::Ed25519(
+            Ed25519PrivateKey::from_bytes([0x33; 32]),
+        )));
+        let with_plugin = || {
+            Config::builder()
+                .min_version(ProtocolVersion::TLSv1_3)
+                .private_key(chain_for(&first), Arc::clone(&plugin))
+                .stapled_ocsp_response(vec![1, 2, 3])
+        };
+        let external = SigningKey::External {
+            schemes: vec![0x0807],
+        };
+        let by_identity = with_plugin().identity(chain_for(&second), external.clone());
+        assert!(by_identity.inner.signer.is_none());
+        assert!(by_identity.inner.stapled_ocsp_response.is_none());
+
+        let by_try = with_plugin()
+            .try_identity(chain_for(&second), SigningKey::Ed25519(second.clone()))
+            .unwrap();
+        assert!(by_try.inner.signer.is_none());
+        assert!(by_try.inner.stapled_ocsp_response.is_none());
+
+        let cfg = with_plugin().build().unwrap();
+        assert!(cfg.has_handshake_signer());
+        let cloned = cfg.to_builder().identity(chain_for(&second), external);
+        assert!(cloned.inner.signer.is_none());
+        assert!(cloned.inner.stapled_ocsp_response.is_none());
+
+        // A first install keeps what was set before it.
+        let first_install = Config::builder()
+            .stapled_ocsp_response(vec![1, 2, 3])
+            .identity(chain_for(&second), SigningKey::Ed25519(second));
+        assert!(first_install.inner.stapled_ocsp_response.is_some());
     }
 }

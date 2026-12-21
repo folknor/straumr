@@ -152,21 +152,39 @@ impl Readiness {
     /// `std` only (it blocks on `poll(2)` and returns [`std::io::Result`]). On
     /// non-unix `std` it is a no-op (device keys there report no readiness).
     pub fn wait(&self) -> std::io::Result<()> {
+        while !self.wait_timeout(None)? {}
+        Ok(())
+    }
+
+    /// [`wait`](Self::wait) for at most `limit` (`None`: no limit). Whether
+    /// the descriptor became ready. The limit bounds the whole call, `EINTR`
+    /// retries included: each retry polls only for the time that is left.
+    pub fn wait_timeout(&self, limit: Option<core::time::Duration>) -> std::io::Result<bool> {
         #[cfg(unix)]
         {
             // Wait for readability OR an error/hangup; the SignOp interprets
             // what actually happened on the next resume().
             let want = sys::POLLIN | sys::POLLPRI | sys::POLLERR | sys::POLLHUP;
+            let deadline = limit.map(|l| std::time::Instant::now() + l);
             loop {
+                let timeout = match deadline {
+                    None => -1,
+                    Some(at) => {
+                        let left = at.saturating_duration_since(std::time::Instant::now());
+                        // Round up so a sub-millisecond remainder still waits.
+                        i32::try_from(left.as_micros().div_ceil(1000)).unwrap_or(i32::MAX)
+                    }
+                };
                 let mut pfd = sys::Pollfd {
                     fd: std::os::fd::AsRawFd::as_raw_fd(&*self.fd),
                     events: want,
                     revents: 0,
                 };
-                // SAFETY: `pfd` is a single valid pollfd; nfds = 1; timeout = -1
-                // (block indefinitely). `poll` only writes `revents`.
+                // SAFETY: `pfd` is a single valid pollfd; nfds = 1; `timeout`
+                // is -1 (block) or a non-negative millisecond count. `poll`
+                // only writes `revents`.
                 #[allow(unsafe_code)]
-                let rc = unsafe { sys::poll(&mut pfd as *mut sys::Pollfd, 1, -1) };
+                let rc = unsafe { sys::poll(&mut pfd as *mut sys::Pollfd, 1, timeout) };
                 if rc < 0 {
                     let err = std::io::Error::last_os_error();
                     if err.kind() == std::io::ErrorKind::Interrupted {
@@ -174,12 +192,13 @@ impl Readiness {
                     }
                     return Err(err);
                 }
-                return Ok(());
+                return Ok(rc > 0);
             }
         }
         #[cfg(not(unix))]
         {
-            Ok(())
+            let _ = limit;
+            Ok(true)
         }
     }
 }

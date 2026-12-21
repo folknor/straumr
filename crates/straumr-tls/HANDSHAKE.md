@@ -8,14 +8,22 @@ for either driver. With the optional `tokio` feature, upgrade an existing
 `TlsStream::new_async(transport, connection).await?`. For STARTTLS, finish
 the cleartext exchange first. Pass through any buffered TLS bytes in order.
 Apply the application deadline to the entire upgrade. If the upgrade fails
-or is cancelled, discard the transport. An external signer that needs a
-readiness descriptor requires a caller-driven `Connection::drive` loop.
+or is cancelled, discard the transport. An external signer's readiness
+descriptor is waited on by either driver: the asynchronous one waits on a
+thread of the handshake's own, which a cancelled handshake releases within
+one poll slice.
 
 Use `AsyncWriteExt::flush` before waiting for a response and
 `AsyncWriteExt::shutdown` for orderly closure. The blocking equivalents
 are `Write::flush` and `TlsStream::close`. The drivers treat transport EOF
 without close_notify as truncation. TLS 1.3 allows the two write sides to
 close independently. The blocking reader replies automatically on EOF.
+
+A write that returns a count has handed that many bytes to the session,
+even when pushing their records to the transport then failed: the peer may
+have them. That failure is kept and reported, with its original kind, by
+every later operation (write, flush, close, shutdown, or a read before the
+end of the stream).
 
 ## Extended Master Secret
 
@@ -63,10 +71,10 @@ examples and the code responsible for each rule.
 | --- | --- | --- |
 | [TLS 1.3 negotiation](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.1), retry, PSK identity order and transcript | `conn/client.rs`, `conn/server.rs`, `codec/extension.rs` | `retry_keeps_unknown_extensions_and_psk_order`, `empty_retry_cookie_is_not_a_valid_change`, `psk_resumption_survives_hello_retry_request` |
 | TLS 1.3 key transitions, Finished, authentication and alerts | `conn/common.rs`, both role engines, `crypto/sign.rs` | `client_rejects_handshake_bytes_trailing_finished_across_key_change`, `finished_mismatch_is_decrypt_error`, `signature_lists_have_distinct_scopes` |
-| [Record layer](https://www.rfc-editor.org/rfc/rfc8446.html#section-5), fragmentation, nonce limits and closure | `crypto/aead.rs`, `crypto/aead12.rs`, `conn/common.rs`, `connection.rs` | `inner_plaintext_limit_includes_padding`, `per_aead_record_caps_and_the_closing_alert_exception`, `capacity_and_terminal_alert_slot`, `legacy_record_version_is_ignored_but_authenticated`, `receive_limits_and_progress`, `no_alert_follows_our_close_notify` |
+| [Record layer](https://www.rfc-editor.org/rfc/rfc8446.html#section-5), fragmentation, nonce limits and closure | `crypto/aead.rs`, `crypto/aead12.rs`, `conn/common.rs`, `connection/` | `inner_plaintext_limit_includes_padding`, `per_aead_record_caps_and_the_closing_alert_exception`, `capacity_and_terminal_alert_slot`, `legacy_record_version_is_ignored_but_authenticated`, `receive_limits_and_progress`, `no_alert_follows_our_close_notify` |
 | [TLS 1.2 state transitions](https://www.rfc-editor.org/rfc/rfc5246.html#section-7.4), downgrade protection and EMS | `conn/client12.rs`, `conn/server12.rs`, `crypto/prf.rs` | `tls12_client_rejects_handshake_fragment_spanning_ccs`, `tls12_server_writes_downgrade_sentinel`, `tls12_no_ems_is_full_handshake_only` |
 | [ECC groups, signing keys and point formats](https://www.rfc-editor.org/rfc/rfc8422.html#section-5) | Both TLS 1.2 roles, `crypto/kex.rs` and `crypto/sign.rs` | `tls12_optional_ec_extensions_and_explicit_versions`, `tls12_group_policy_covers_exchange_and_signing_curve`, `shares_are_an_ordered_subset_of_supported_groups` |
-| Resumption and issuer continuity | `connection.rs`, `conn/resume/`, both client engines and `pki/ocsp.rs` | `pki_ticket_revalidates_original_chain`, `client12_session_scoping`, `tls12_ticket_expiry_uses_live_time_with_pinned_cert_time`, `stapled_ocsp_good` |
+| Resumption and issuer continuity | `connection/resumption.rs`, `conn/peer.rs`, `conn/resume/`, both client engines and `pki/ocsp.rs` | `pki_ticket_revalidates_original_chain`, `client12_session_scoping`, `tls12_ticket_expiry_uses_live_time_with_pinned_cert_time`, `stapled_ocsp_good` |
 
 Run `brokkr test -p straumr-tls openssl_` with an installed OpenSSL that
 supports X25519MLKEM768 and the EMS switch. The local peers exchange data

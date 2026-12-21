@@ -3,12 +3,11 @@
 mod client;
 mod client12;
 mod common;
+pub(crate) mod peer;
 mod record12;
 mod resume;
 mod server;
 mod server12;
-#[cfg(test)]
-mod stream;
 
 pub(crate) use client::ClientConfig;
 // `Connection::ech_accepted` reads the client
@@ -10661,7 +10660,7 @@ mod conformance {
         assert!(ext::parse_supported_groups(&[0, 0]).is_err());
         assert!(ext::parse_signature_algorithms(&[0, 0]).is_err());
         assert!(
-            common::parse_certificate_request_13(&[
+            crate::tls::conn::peer::parse_certificate_request_13(&[
                 0, 0, 16, 0, 13, 0, 4, 0, 2, 4, 3, 0xff, 5, 0, 0, 0xff, 5, 0, 0
             ])
             .is_err()

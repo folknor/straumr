@@ -122,9 +122,7 @@ impl TicketPolicy<'_> {
                 self.verification_time
                     .unwrap_or(&Time::from_unix(clock.now)),
             ),
-            None => {
-                crate::tls::conn::common::check_raw_public_key(true, self.raw_keys, leaf).is_ok()
-            }
+            None => crate::tls::conn::peer::check_raw_public_key(true, self.raw_keys, leaf).is_ok(),
         }
     }
 }

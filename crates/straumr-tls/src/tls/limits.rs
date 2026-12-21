@@ -215,6 +215,26 @@ pub(crate) const REPLAY_WINDOW_DEFAULT_CAPACITY: usize = 16 * 1024;
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
 pub(crate) const ASYNC_POLL_BUDGET: usize = 32;
 
+/// Largest slice of caller input `Connection::feed` hands the engine at
+/// once, so a large caller buffer never lands whole in the record and
+/// version-selection buffers.
+pub(crate) const FEED_CHUNK: usize = 32 * 1024;
+
+/// Bytes a driver asks the transport for per read: one full plaintext
+/// fragment's worth.
+pub(crate) const DRIVER_READ_CHUNK: usize = MAX_PLAINTEXT_FRAGMENT;
+
+/// Plaintext a driver accepts per write call: one record, so a slow peer
+/// holds the writer back after at most one record of new output.
+pub(crate) const DRIVER_WRITE_CHUNK: usize = MAX_PLAINTEXT_FRAGMENT;
+
+/// How long one readiness poll of an asynchronous driver's signer wait
+/// lasts before it looks again whether the handshake was dropped: the
+/// bound on how long a cancelled handshake keeps the waiting thread and
+/// its descriptor.
+#[cfg(any(feature = "tokio", feature = "futures-io"))]
+pub(crate) const SIGNER_WAIT_SLICE: core::time::Duration = core::time::Duration::from_millis(50);
+
 // A whole handshake flight (several messages, each up to the reassembly cap)
 // fits inside the driver's quiet budget.
 const _: () = assert!(MAX_QUIET_BYTES >= 4 * MAX_HANDSHAKE_REASSEMBLY);

@@ -727,6 +727,7 @@ impl<R: RngCore> ServerConnection12<R> {
     }
 
     /// Removes and returns bytes queued for transmission.
+    #[cfg(test)]
     pub fn write_tls(&mut self) -> Vec<u8> {
         self.rec.io.write_tls()
     }
@@ -805,6 +806,7 @@ impl<R: RngCore> ServerConnection12<R> {
     }
 
     /// Removes and returns any received application plaintext.
+    #[cfg(test)]
     pub fn take_received_plaintext(&mut self) -> Vec<u8> {
         self.rec.io.take_received()
     }
@@ -1523,13 +1525,12 @@ impl<R: RngCore> ServerConnection12<R> {
             // `RawPublicKey` with an empty allowlist, so `verify` is
             // unconditionally on.
             let spki = &chain[0];
-            super::common::check_raw_public_key(
+            super::peer::check_raw_public_key(
                 true,
                 &self.config.expected_client_raw_public_keys,
                 spki,
             )?;
-            let leaf_key = crate::tls::pki::spki_key(spki, &self.config.signature_policy)
-                .map_err(|_| Error::BadCertificate)?;
+            let leaf_key = super::peer::peer_key(spki, &self.config.signature_policy)?;
             self.transcript.update(raw);
             self.client_cert_chain = chain;
             self.client_leaf_key = Some(leaf_key);
@@ -1543,14 +1544,14 @@ impl<R: RngCore> ServerConnection12<R> {
             self.config.verification_time.as_ref(),
             &*self.config.clock,
         )?;
-        let leaf_key = crate::tls::pki::verify_client_chain(
+        let leaf_key = super::peer::verify_client(
             &policy.roots,
             &self.config.crls,
             &chain,
             &now,
             &self.config.signature_policy,
         )?;
-        super::common::run_certificate_verifier(
+        super::peer::run_certificate_verifier(
             &self.config.certificate_verifier,
             &chain,
             None,
@@ -2012,34 +2013,6 @@ impl<R: RngCore> Engine12 for ServerConnection12<R> {
 
     fn close(&mut self, reason: CloseReason) {
         ServerConnection12::close(self, reason);
-    }
-}
-
-#[cfg(test)]
-impl<R: RngCore> super::stream::ConnectionIo for ServerConnection12<R> {
-    fn read_tls(&mut self, bytes: &[u8]) {
-        ServerConnection12::read_tls(self, bytes);
-    }
-    fn write_tls(&mut self) -> Vec<u8> {
-        ServerConnection12::write_tls(self)
-    }
-    fn process_new_packets(&mut self) -> Result<(), Error> {
-        ServerConnection12::process_new_packets(self)
-    }
-    fn is_handshaking(&self) -> bool {
-        ServerConnection12::is_handshaking(self)
-    }
-    fn is_handshake_complete(&self) -> bool {
-        ServerConnection12::is_handshake_complete(self)
-    }
-    fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
-        ServerConnection12::send_application_data(self, data)
-    }
-    fn take_received_plaintext(&mut self) -> Vec<u8> {
-        ServerConnection12::take_received_plaintext(self)
-    }
-    fn received_close_notify(&self) -> bool {
-        ServerConnection12::received_close_notify(self)
     }
 }
 

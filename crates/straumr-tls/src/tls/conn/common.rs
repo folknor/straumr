@@ -146,6 +146,7 @@ impl RecordBuffers {
         self.hs_pending.clear();
     }
 
+    #[cfg(test)]
     pub(super) fn write_tls(&mut self) -> Vec<u8> {
         core::mem::take(&mut self.outbuf)
     }
@@ -162,6 +163,7 @@ impl RecordBuffers {
         self.outbuf.len()
     }
 
+    #[cfg(test)]
     pub(super) fn take_received(&mut self) -> Vec<u8> {
         core::mem::take(&mut self.app_in)
     }
@@ -706,6 +708,7 @@ impl ConnectionCore {
     }
 
     /// Removes and returns all bytes queued for transmission.
+    #[cfg(test)]
     pub(crate) fn write_tls(&mut self) -> Vec<u8> {
         self.io.write_tls()
     }
@@ -758,6 +761,7 @@ impl ConnectionCore {
     /// Drains any received application plaintext. Never includes 0-RTT
     /// early data - that is quarantined in its own buffer (see
     /// [`Self::take_early_data`]).
+    #[cfg(test)]
     pub(crate) fn take_received(&mut self) -> Vec<u8> {
         self.io.take_received()
     }
@@ -1528,118 +1532,6 @@ impl HandshakeReassembly {
     pub(crate) fn clear(&mut self) {
         self.0.clear();
     }
-}
-
-/// What a (D)TLS 1.3 client takes from a `CertificateRequest` (RFC 8446
-/// §4.3.2), as parsed by [`parse_certificate_request_13`].
-pub(crate) struct CertificateRequest13 {
-    /// The `signature_algorithms` the client's `CertificateVerify` scheme is
-    /// chosen from (§4.4.3).
-    pub(crate) signature_algorithms: Vec<super::super::codec::SignatureScheme>,
-}
-
-/// Parses a TLS 1.3 `CertificateRequest` body received during the
-/// handshake (RFC 8446 §4.3.2).
-///
-/// `certificate_request_context` MUST be empty in handshake authentication
-/// (a non-empty one belongs to post-handshake authentication, which no
-/// client of this crate opts into via `post_handshake_auth`), and "the
-/// signature_algorithms extension MUST be specified"; a missing list is
-/// [`Error::MissingExtension`]. "There MUST NOT be more than one extension
-/// of the same type" (§4.2): a duplicated `signature_algorithms` or
-/// `compress_certificate` is [`Error::IllegalParameter`]. Other extensions
-/// (`certificate_authorities`, `oid_filters`, ...) are advisory and skipped.
-pub(crate) fn parse_certificate_request_13(body: &[u8]) -> Result<CertificateRequest13, Error> {
-    use super::super::codec::{ExtensionType, ReadCursor, extension as ext};
-    let mut c = ReadCursor::new(body);
-    if !c.vec_u8()?.is_empty() {
-        return Err(Error::IllegalParameter);
-    }
-    let exts = c.vec_u16()?;
-    c.expect_empty()?;
-    let mut sig_algs = None;
-    for (ty, body) in crate::tls::codec::parse_extensions(exts)? {
-        if ty == ExtensionType::SIGNATURE_ALGORITHMS {
-            sig_algs = Some(ext::parse_signature_algorithms(&body)?);
-        } else if ty == ExtensionType::SIGNATURE_ALGORITHMS_CERT {
-            ext::parse_signature_algorithms(&body)?;
-        }
-    }
-    Ok(CertificateRequest13 {
-        signature_algorithms: sig_algs.ok_or(Error::MissingExtension)?,
-    })
-}
-
-/// RFC 7250 trust decision for a peer's raw public key, shared by every
-/// engine that negotiates `RawPublicKey`: `spki` is the bare
-/// `SubjectPublicKeyInfo` DER the peer put in its `Certificate`, `allowlist`
-/// the operator-configured pins. A raw key has no chain to validate, so the
-/// allowlist is the entire trust root:
-///
-/// * a non-empty allowlist must contain `spki` - checked in constant time
-///   over every entry so the match position does not leak (lengths are
-///   public), and enforced whether or not X.509 verification is on, since a
-///   configured pin is the out-of-band authentication that
-///   `verify_certificates(false)` defers to;
-/// * an empty allowlist with verification on has nothing to establish trust
-///   against, so the key is refused;
-/// * an empty allowlist with verification off accepts the key unverified,
-///   exactly as an X.509 leaf is accepted in that mode.
-///
-/// Errors with [`Error::BadCertificate`].
-pub(crate) fn check_raw_public_key(
-    verify_certificates: bool,
-    allowlist: &[Vec<u8>],
-    spki: &[u8],
-) -> Result<(), Error> {
-    use crate::ct::ConstantTimeEq;
-    if allowlist.is_empty() {
-        return if verify_certificates {
-            Err(Error::BadCertificate)
-        } else {
-            Ok(())
-        };
-    }
-    let mut matched = crate::ct::Choice::from(0u8);
-    for accepted in allowlist {
-        if accepted.len() == spki.len() {
-            matched |= accepted.as_slice().ct_eq(spki);
-        }
-    }
-    if bool::from(matched) {
-        Ok(())
-    } else {
-        Err(Error::BadCertificate)
-    }
-}
-
-/// Runs the caller's [`CertificateVerifier`](crate::tls::CertificateVerifier)
-/// (when one is installed) on the peer's X.509 `chain`; a rejection becomes
-/// [`Error::CertificateRejected`], which the engines answer with the alert
-/// the verifier chose unless it is a closure code (see `Error::alert`).
-/// `verified` says whether the built-in chain
-/// verification ran (and passed) before this call. `verification_time` is
-/// the time the engine resolved with `pki::verification_time`.
-pub(crate) fn run_certificate_verifier(
-    verifier: &Option<alloc::sync::Arc<dyn crate::tls::CertificateVerifier>>,
-    chain: &[Vec<u8>],
-    server_name: Option<&str>,
-    verified: bool,
-    peer_is_server: bool,
-    ocsp_response: Option<&[u8]>,
-    verification_time: Option<&crate::x509::Time>,
-) -> Result<(), Error> {
-    let Some(verifier) = verifier else {
-        return Ok(());
-    };
-    verifier.check(&crate::tls::PeerCertificates {
-        chain,
-        server_name,
-        verified,
-        peer_is_server,
-        ocsp_response,
-        verification_time,
-    })
 }
 
 #[cfg(test)]

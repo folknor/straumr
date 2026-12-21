@@ -33,10 +33,10 @@ use crate::tls::crypto::{
     finished_verify_data, kex, lookup_suite, psk_from_resumption, tls_exporter, verify_signature,
 };
 use crate::tls::keylog::KeyLog;
-use crate::tls::pki::{CrlStore, RootCertStore, verify_chain_with_crls_verified, verify_hostname};
+use crate::tls::pki::{CrlStore, RootCertStore};
 use crate::tls::psk::{ExternalPsk, PskKeyExchangeMode, modes_wire};
 use crate::tls::{AlertDescription, Error, ProtocolVersion, SigningKey};
-use crate::x509::{AnyPublicKey, Certificate, Time};
+use crate::x509::{AnyPublicKey, Time};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -1437,6 +1437,7 @@ impl ClientConnection {
     }
 
     /// Removes and returns bytes queued for transmission.
+    #[cfg(test)]
     pub fn write_tls(&mut self) -> Vec<u8> {
         self.core.write_tls()
     }
@@ -1560,6 +1561,7 @@ impl ClientConnection {
     }
 
     /// Removes and returns any received application plaintext.
+    #[cfg(test)]
     pub fn take_received_plaintext(&mut self) -> Vec<u8> {
         self.core.take_received()
     }
@@ -2496,7 +2498,7 @@ impl ClientConnection {
             if self.cert_request_received {
                 return Err(Error::UnexpectedMessage);
             }
-            let cr = super::common::parse_certificate_request_13(body)?;
+            let cr = super::peer::parse_certificate_request_13(body)?;
             self.cr_signature_algorithms = cr.signature_algorithms;
             // RFC 8879 §3: the algorithms the server can decompress our
             // Certificate under.
@@ -2604,12 +2606,11 @@ impl ClientConnection {
         // apply.
         if self.negotiated_server_cert_type == crate::tls::codec::cert_type::RAW_PUBLIC_KEY {
             let spki = self.cert_chain.first().ok_or(Error::BadCertificate)?;
-            let leaf_key = crate::tls::pki::spki_key(spki, &self.config.signature_policy)
-                .map_err(|_| Error::BadCertificate)?;
+            let leaf_key = super::peer::peer_key(spki, &self.config.signature_policy)?;
             // The allowlist decision is shared with the TLS 1.2 engine
             // (`check_raw_public_key`): a configured pin is always
             // enforced, and verification-on with no pin is refused.
-            super::common::check_raw_public_key(
+            super::peer::check_raw_public_key(
                 self.config.verify_certificates,
                 &self.config.expected_raw_public_keys,
                 spki,
@@ -2631,10 +2632,7 @@ impl ClientConnection {
         }
 
         // Always reject a malformed leaf certificate, regardless of policy.
-        let leaf =
-            Certificate::from_der(self.cert_chain[0].clone()).map_err(|_| Error::BadCertificate)?;
-        leaf.check_well_formed()
-            .map_err(|_| Error::BadCertificate)?;
+        let leaf = super::peer::parse_leaf(&self.cert_chain)?;
 
         // Recover the leaf key, verifying the chain, validity, and host name
         // unless the configuration disables certificate verification. The
@@ -2644,40 +2642,27 @@ impl ClientConnection {
             &*self.config.clock,
         );
         let leaf_key = if self.config.verify_certificates {
-            let now = Some(now.as_ref().map_err(Clone::clone)?);
+            let now = now.as_ref().map_err(Clone::clone)?;
+            // The peer's stapled CRLs count beside the configured ones.
             let crls = self.config.crls.merged_with(&self.stapled_crls);
-            let key = verify_chain_with_crls_verified(
-                &self.config.roots,
-                &crls,
-                &self.cert_chain,
-                now,
-                &self.config.signature_policy,
-            )?;
-            verify_hostname(&leaf, &self.server_name)?;
+            let trust = super::peer::Trust {
+                roots: &self.config.roots,
+                crls: &crls,
+                policy: &self.config.signature_policy,
+            };
+            let verified =
+                super::peer::verify_server(&trust, &self.cert_chain, leaf, &self.server_name, now)?;
             // RFC 6066 §8 / RFC 6960: a stapled OCSP response is only
-            // meaningful once the chain is trusted. Validate now against the
-            // leaf's ACTUAL issuer within the validated path - the matched
-            // trust anchor when the leaf anchors directly, else the in-chain
-            // signer - never `cert_chain[1]`, which is peer-chosen and
-            // unvalidated when the path closed at the leaf. Rejects
-            // `revoked` or `unknown` outright.
+            // meaningful once the chain is trusted.
             if let Some(ocsp) = self.peer_ocsp_response.as_deref() {
-                crate::tls::pki::check_stapled_ocsp_for_issuer(
-                    &self.config.roots,
-                    &crls,
-                    &key.leaf_issuer,
-                    &leaf,
-                    ocsp,
-                    &self.config.signature_policy,
-                    now,
-                )?;
+                verified.check_staple(&trust, ocsp, now)?;
             }
-            key.leaf_key
+            verified.key
         } else {
-            crate::tls::pki::cert_key(&leaf, &self.config.signature_policy)
-                .map_err(|_| Error::BadCertificate)?
+            let spki = leaf.spki_der().map_err(|_| Error::BadCertificate)?;
+            super::peer::peer_key(spki, &self.config.signature_policy)?
         };
-        super::common::run_certificate_verifier(
+        super::peer::run_certificate_verifier(
             &self.config.certificate_verifier,
             &self.cert_chain,
             Some(&self.server_name),

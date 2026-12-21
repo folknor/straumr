@@ -83,6 +83,38 @@ fn drivers_close_and_truncation() {
         }
     }
 }
+/// A close_notify injected before the handshake completes fails the
+/// blocking constructor as a protocol error, while the peer still holds the
+/// connection open, so the failure cannot be an ordinary transport EOF.
+#[test]
+fn drivers_close_notify_mid_handshake_fails_the_constructor() {
+    let (listener, _, roots) = local();
+    let addr = listener.local_addr().unwrap();
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let attacker = thread::spawn(move || {
+        let mut socket = limited(listener.accept().unwrap().0);
+        let _ = socket.read(&mut [0; 4096]).unwrap();
+        // A plaintext warning-level close_notify record.
+        socket.write_all(&[21, 0x03, 0x03, 0, 2, 1, 0]).unwrap();
+        socket.flush().unwrap();
+        // Keep the socket open until the client has decided.
+        finished.recv_timeout(Duration::from_secs(5)).ok();
+    });
+    let cfg = Config::builder()
+        .os_rng()
+        .roots(roots)
+        .server_name("localhost")
+        .build()
+        .unwrap();
+    let err = TlsStream::new(
+        limited(TcpStream::connect(addr).unwrap()),
+        Connection::client(&cfg).unwrap(),
+    )
+    .expect_err("an injected close_notify must fail the handshake");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err:?}");
+    done.send(()).unwrap();
+    attacker.join().unwrap();
+}
 #[test]
 fn drivers_reject_bad_name_and_dates() {
     use straumr_tls::x509::Time;
@@ -870,6 +902,12 @@ fn drivers_end_at_close_notify_when_the_peer_is_gone() {
         let mut out = Vec::new();
         assert_eq!(s.read_to_end(&mut out).unwrap(), 1000, "{version:?}");
         assert_eq!(s.read(&mut [0]).unwrap(), 0);
+        // TLS 1.3 leaves our side open, so the engine takes the bytes and
+        // the write counts them; the transport's refusal comes back on the
+        // next call. TLS 1.2 ended our side with its (undeliverable) answer.
+        if version == TLSv1_3 {
+            assert_eq!(s.write(b"late").unwrap(), 4);
+        }
         assert_eq!(
             s.write(b"late").unwrap_err().kind(),
             io::ErrorKind::BrokenPipe
@@ -926,4 +964,179 @@ fn drivers_end_at_close_notify_when_the_peer_is_gone() {
             .unwrap();
         });
     }
+}
+
+/// A transport that takes every byte and, once told to, fails the flush
+/// that follows a write: the peer has the whole record, yet the writer sees
+/// an error.
+struct FailingFlush<S> {
+    inner: S,
+    fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    written: bool,
+}
+impl<S> FailingFlush<S> {
+    fn new(inner: S, fail: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            inner,
+            fail: std::sync::Arc::clone(fail),
+            written: false,
+        }
+    }
+    /// Whether this flush fails: one after a write, once failing.
+    fn failing(&mut self) -> bool {
+        core::mem::take(&mut self.written) && self.fail.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+fn flush_failure() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionReset, "flush failed")
+}
+impl<S: Read> Read for FailingFlush<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+impl<S: Write> Write for FailingFlush<S> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.written = true;
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()?;
+        if self.failing() {
+            return Err(flush_failure());
+        }
+        Ok(())
+    }
+}
+
+/// A write whose plaintext the engine accepted reports it written, even when
+/// pushing the record out then fails; the failure, with its original kind,
+/// comes back on the next write and on an explicit flush.
+#[test]
+fn drivers_count_accepted_bytes_when_the_flush_fails() {
+    let (listener, cfg, roots) = local();
+    let addr = listener.local_addr().unwrap();
+    let peer = thread::spawn(move || {
+        let mut s = TlsStream::new(
+            limited(listener.accept().unwrap().0),
+            Connection::server(&cfg).unwrap(),
+        )
+        .unwrap();
+        let mut got = [0; 5];
+        s.read_exact(&mut got).unwrap();
+        got
+    });
+    let cfg = Config::builder()
+        .os_rng()
+        .roots(roots)
+        .server_name("localhost")
+        .build()
+        .unwrap();
+    let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let io = FailingFlush::new(limited(TcpStream::connect(addr).unwrap()), &fail);
+    let mut s = TlsStream::new(io, Connection::client(&cfg).unwrap()).unwrap();
+    fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(s.write(b"hello").unwrap(), 5);
+    assert_eq!(&peer.join().unwrap(), b"hello");
+    let again = s.write(b"more").unwrap_err();
+    assert_eq!(again.kind(), io::ErrorKind::ConnectionReset, "{again:?}");
+    assert_eq!(
+        s.flush().unwrap_err().kind(),
+        io::ErrorKind::ConnectionReset
+    );
+}
+
+#[cfg(feature = "tokio")]
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for FailingFlush<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+#[cfg(feature = "tokio")]
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for FailingFlush<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        self.written = true;
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::ready!(std::pin::Pin::new(&mut self.inner).poll_flush(cx))?;
+        if self.failing() {
+            return std::task::Poll::Ready(Err(flush_failure()));
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// The asynchronous writer's form of the rule above: shutdown still closes
+/// the transport and then reports the latched failure.
+#[cfg(feature = "tokio")]
+#[test]
+fn tokio_counts_accepted_bytes_when_the_flush_fails() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (key, cert, _, roots) = support::identity("ed");
+            let server = Config::builder()
+                .os_rng()
+                .identity(vec![cert.to_der().to_vec()], key)
+                .build()
+                .unwrap();
+            let client = Config::builder()
+                .os_rng()
+                .roots(roots)
+                .server_name("localhost")
+                .build()
+                .unwrap();
+            let (a, b) = duplex(1 << 16);
+            let peer = tokio::spawn(async move {
+                let mut tls = TlsStream::new_async(a, Connection::server(&server).unwrap())
+                    .await
+                    .unwrap();
+                let mut got = [0; 5];
+                tls.read_exact(&mut got).await.unwrap();
+                got
+            });
+            let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let io = FailingFlush::new(b, &fail);
+            let mut tls = TlsStream::new_async(io, Connection::client(&client).unwrap())
+                .await
+                .unwrap();
+            fail.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(tls.write(b"hello").await.unwrap(), 5);
+            assert_eq!(&peer.await.unwrap(), b"hello");
+            let again = tls.write(b"more").await.unwrap_err();
+            assert_eq!(again.kind(), io::ErrorKind::ConnectionReset, "{again:?}");
+            assert_eq!(
+                tls.flush().await.unwrap_err().kind(),
+                io::ErrorKind::ConnectionReset
+            );
+            assert_eq!(
+                tls.shutdown().await.unwrap_err().kind(),
+                io::ErrorKind::ConnectionReset
+            );
+        })
+        .await
+        .unwrap();
+    });
 }

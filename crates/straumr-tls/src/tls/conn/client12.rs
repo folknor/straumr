@@ -72,9 +72,9 @@ use crate::tls::crypto::sign::key_fits_ecdhe_ecdsa;
 
 use crate::tls::crypto::{AeadAlg, Transcript, verify_signature_tls12};
 use crate::tls::keylog::KeyLog;
-use crate::tls::pki::{CrlStore, RootCertStore, verify_chain_with_crls_verified, verify_hostname};
+use crate::tls::pki::{CrlStore, RootCertStore};
 use crate::tls::{Alert, AlertDescription, ContentType, Error, ProtocolVersion};
-use crate::x509::{AnyPublicKey, Certificate, Time};
+use crate::x509::{AnyPublicKey, Time};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -167,7 +167,7 @@ pub(crate) struct ClientConfig12 {
     /// Allowlist of bare `SubjectPublicKeyInfo` DER blobs accepted as the
     /// server's raw public key once `RawPublicKey` is negotiated. There is
     /// no chain behind a raw key, so this list is the entire trust root; see
-    /// [`super::common::check_raw_public_key`] for how it combines with
+    /// [`super::peer::check_raw_public_key`] for how it combines with
     /// `verify_certificates`.
     pub expected_raw_public_keys: Vec<Vec<u8>>,
     /// The bare `SubjectPublicKeyInfo` DER this client sends as its
@@ -593,7 +593,7 @@ pub struct ClientConnection12 {
     cert_chain: Vec<Vec<u8>>,
     /// Peer leaf public key, extracted from the leaf cert (verified or raw).
     leaf_key: Option<AnyPublicKey>,
-    leaf_issuer: Option<crate::tls::pki::LeafIssuer>,
+    verified_server: Option<super::peer::VerifiedServer>,
     /// The `SignatureScheme` the peer's handshake signature carried and
     /// verified under, for the negotiated-parameter report. `None` until
     /// then.
@@ -769,7 +769,7 @@ impl ClientConnection12 {
 
             cert_chain: Vec::new(),
             leaf_key: None,
-            leaf_issuer: None,
+            verified_server: None,
             peer_signature_scheme: None,
             offered_sig_schemes,
             peer_share: None,
@@ -896,7 +896,7 @@ impl ClientConnection12 {
 
             cert_chain: Vec::new(),
             leaf_key: None,
-            leaf_issuer: None,
+            verified_server: None,
             peer_signature_scheme: None,
             offered_sig_schemes,
             peer_share: None,
@@ -1182,6 +1182,7 @@ impl ClientConnection12 {
     }
 
     /// Removes and returns all bytes queued for transmission.
+    #[cfg(test)]
     pub fn write_tls(&mut self) -> Vec<u8> {
         self.rec.io.write_tls()
     }
@@ -1260,6 +1261,7 @@ impl ClientConnection12 {
     }
 
     /// Removes and returns any received application plaintext.
+    #[cfg(test)]
     pub fn take_received_plaintext(&mut self) -> Vec<u8> {
         self.rec.io.take_received()
     }
@@ -1693,9 +1695,8 @@ impl ClientConnection12 {
             if spki.is_empty() {
                 return Err(Error::BadCertificate);
             }
-            let key = crate::tls::pki::spki_key(&spki, &self.config.signature_policy)
-                .map_err(|_| Error::BadCertificate)?;
-            super::common::check_raw_public_key(
+            let key = super::peer::peer_key(&spki, &self.config.signature_policy)?;
+            super::peer::check_raw_public_key(
                 self.config.verify_certificates,
                 &self.config.expected_raw_public_keys,
                 &spki,
@@ -1708,29 +1709,26 @@ impl ClientConnection12 {
             }
 
             // Reject malformed leaves regardless of policy.
-            let leaf =
-                Certificate::from_der(chain[0].clone()).map_err(|_| Error::BadCertificate)?;
-            leaf.check_well_formed()
-                .map_err(|_| Error::BadCertificate)?;
+            let leaf = super::peer::parse_leaf(&chain)?;
 
             let key = if self.config.verify_certificates {
                 let now = crate::tls::pki::verification_time(
                     self.config.verification_time.as_ref(),
                     &*self.config.clock,
                 )?;
-                let key = verify_chain_with_crls_verified(
-                    &self.config.roots,
-                    &self.config.crls,
-                    &chain,
-                    Some(&now),
-                    &self.config.signature_policy,
-                )?;
-                verify_hostname(&leaf, &self.server_name)?;
-                self.leaf_issuer = Some(key.leaf_issuer);
-                key.leaf_key
+                let trust = super::peer::Trust {
+                    roots: &self.config.roots,
+                    crls: &self.config.crls,
+                    policy: &self.config.signature_policy,
+                };
+                let verified =
+                    super::peer::verify_server(&trust, &chain, leaf, &self.server_name, &now)?;
+                let key = verified.key.clone();
+                self.verified_server = Some(verified);
+                key
             } else {
-                crate::tls::pki::cert_key(&leaf, &self.config.signature_policy)
-                    .map_err(|_| Error::BadCertificate)?
+                let spki = leaf.spki_der().map_err(|_| Error::BadCertificate)?;
+                super::peer::peer_key(spki, &self.config.signature_policy)?
             };
             (chain, key)
         };
@@ -1767,7 +1765,7 @@ impl ClientConnection12 {
             self.config.verification_time.as_ref(),
             &*self.config.clock,
         );
-        super::common::run_certificate_verifier(
+        super::peer::run_certificate_verifier(
             &self.config.certificate_verifier,
             &self.cert_chain,
             Some(&self.server_name),
@@ -1825,22 +1823,20 @@ impl ClientConnection12 {
             return Ok(());
         }
         if self.config.verify_certificates {
-            let leaf_der = self.cert_chain.first().ok_or(Error::BadCertificate)?;
-            let leaf = crate::x509::Certificate::from_der(leaf_der.clone())
-                .map_err(|_| Error::BadCertificate)?;
+            // The staple is judged when it arrives, not when the chain did.
             let now = crate::tls::pki::verification_time(
                 self.config.verification_time.as_ref(),
                 &*self.config.clock,
             )?;
-            crate::tls::pki::check_stapled_ocsp_for_issuer(
-                &self.config.roots,
-                &self.config.crls,
-                &self.leaf_issuer.take().ok_or(Error::BadCertificate)?,
-                &leaf,
-                &ocsp,
-                &self.config.signature_policy,
-                Some(&now),
-            )?;
+            let trust = super::peer::Trust {
+                roots: &self.config.roots,
+                crls: &self.config.crls,
+                policy: &self.config.signature_policy,
+            };
+            self.verified_server
+                .take()
+                .ok_or(Error::BadCertificate)?
+                .check_staple(&trust, &ocsp, &now)?;
         }
         self.peer_ocsp_response = Some(ocsp);
         self.run_verifier()?;
@@ -2268,34 +2264,6 @@ fn build_finished(verify_data: &[u8; 12]) -> Vec<u8> {
     out.extend_from_slice(&[0, 0, 12]); // u24 length
     out.extend_from_slice(verify_data);
     out
-}
-
-#[cfg(test)]
-impl super::stream::ConnectionIo for ClientConnection12 {
-    fn read_tls(&mut self, bytes: &[u8]) {
-        ClientConnection12::read_tls(self, bytes);
-    }
-    fn write_tls(&mut self) -> Vec<u8> {
-        ClientConnection12::write_tls(self)
-    }
-    fn process_new_packets(&mut self) -> Result<(), Error> {
-        ClientConnection12::process_new_packets(self)
-    }
-    fn is_handshaking(&self) -> bool {
-        ClientConnection12::is_handshaking(self)
-    }
-    fn is_handshake_complete(&self) -> bool {
-        ClientConnection12::is_handshake_complete(self)
-    }
-    fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
-        ClientConnection12::send_application_data(self, data)
-    }
-    fn take_received_plaintext(&mut self) -> Vec<u8> {
-        ClientConnection12::take_received_plaintext(self)
-    }
-    fn received_close_notify(&self) -> bool {
-        ClientConnection12::received_close_notify(self)
-    }
 }
 
 #[cfg(test)]

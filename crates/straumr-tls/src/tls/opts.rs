@@ -24,7 +24,7 @@ use crate::signature_registry::SignaturePolicy;
 use crate::x509::Time;
 
 use super::config::{CertificateVerifier, ClientAuth, Clock, Config, EntropySource, Identity};
-use super::connection::ResumptionSession;
+use super::connection::resumption::ResumptionSession;
 use super::groups::NamedGroup;
 use super::keylog::KeyLog;
 use super::pki::{CrlStore, RootCertStore};

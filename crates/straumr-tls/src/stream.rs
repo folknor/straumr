@@ -1,4 +1,4 @@
-use crate::tls::codec::MAX_PLAINTEXT_FRAGMENT;
+use crate::tls::limits::{DRIVER_READ_CHUNK, DRIVER_WRITE_CHUNK};
 use crate::tls::{Connection, Error, Step};
 use alloc::vec::Vec;
 use core::fmt;
@@ -28,19 +28,67 @@ pub struct TlsStream<S> {
     /// The peer's close_notify was reached after the last of its data: every
     /// later read is the end of the stream.
     eof: bool,
-    /// The stream's own failure latch. It cannot be read off the
-    /// connection's lifecycle instead: transport I/O errors, an EOF without
-    /// close_notify and the quiet-traffic limit all fail the stream before,
-    /// or without, the `Connection` seeing any error.
-    failed: bool,
+    /// The stream's own failure latch, holding the first cause. It cannot
+    /// be read off the connection's lifecycle instead: transport I/O
+    /// errors, an EOF without close_notify and the quiet-traffic limit all
+    /// fail the stream before, or without, the `Connection` seeing any
+    /// error.
+    failed: Option<Failure>,
     /// Bytes taken in since the last application data came out.
     quiet: usize,
-    /// Ciphertext on its way to the transport. It trades places with the
-    /// engine's output buffer on every flush (`Connection::pop_into`), so
-    /// neither is freed and allocated again per record.
-    wire: Vec<u8>,
-    #[cfg(any(feature = "tokio", feature = "futures-io"))]
+    /// Ciphertext on its way to the transport.
+    wire: WireQueue,
+}
+
+/// The first error that failed a stream. `io::Error` is not `Clone`, so
+/// every later operation reports a new error of the same kind and message.
+struct Failure {
+    kind: ErrorKind,
+    message: alloc::string::String,
+}
+
+impl Failure {
+    fn error(&self) -> io::Error {
+        io::Error::new(
+            self.kind,
+            alloc::format!("TLS stream failed earlier: {}", self.message),
+        )
+    }
+}
+
+/// Ciphertext the engine queued, and how much of it the transport has
+/// taken. One rule for both drivers: the unsent suffix `buf[written..]`
+/// stays here until the transport accepts it, across a blocking error and
+/// an async `Pending` alike.
+#[derive(Default)]
+struct WireQueue {
+    buf: Vec<u8>,
     written: usize,
+}
+
+impl WireQueue {
+    /// Whether every queued byte reached the transport.
+    fn drained(&self) -> bool {
+        self.written == self.buf.len()
+    }
+    /// The bytes the transport has not taken yet.
+    fn pending(&self) -> &[u8] {
+        &self.buf[self.written..]
+    }
+    fn advance(&mut self, n: usize) {
+        self.written += n;
+    }
+    /// Takes what the engine queued. A spent buffer goes back to the engine
+    /// for the next records and its output buffer comes out (the two trade
+    /// places, so neither is freed and allocated again per record); an
+    /// unspent suffix stays first, with the new records appended behind it.
+    fn refill(&mut self, conn: &mut Connection) -> Result<(), Error> {
+        if self.drained() {
+            self.buf.clear();
+            self.written = 0;
+        }
+        conn.pop_into(&mut self.buf).map(drop)
+    }
 }
 
 impl<S> fmt::Debug for TlsStream<S> {
@@ -58,11 +106,9 @@ impl<S> TlsStream<S> {
             offset: 0,
             closed: false,
             eof: false,
-            failed: false,
+            failed: None,
             quiet: 0,
-            wire: Vec::new(),
-            #[cfg(any(feature = "tokio", feature = "futures-io"))]
-            written: 0,
+            wire: WireQueue::default(),
         }
     }
     fn fill(&mut self) -> io::Result<bool> {
@@ -81,11 +127,18 @@ impl<S> TlsStream<S> {
     /// Runs `step`, failing the stream for good if it errs: a step that
     /// stopped half way (a record fed, part of a record written) leaves
     /// nothing sound to resume. Nothing ever clears `failed`, so whatever
-    /// order the steps run in, an error is never forgotten.
+    /// order the steps run in, an error is never forgotten, and the first
+    /// cause is the one every later operation reports.
     fn poisoning<T>(&mut self, step: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<T> {
         let result = step(self);
-        if result.is_err() {
-            self.failed = true; // stream-poison-site
+        if let Err(e) = &result
+            && self.failed.is_none()
+        {
+            let failure = Failure {
+                kind: e.kind(),
+                message: alloc::string::ToString::to_string(e),
+            };
+            self.failed = Some(failure); // stream-poison-site
         }
         result
     }
@@ -132,14 +185,12 @@ impl<S> TlsStream<S> {
     }
     /// The transport, the session and the decrypted bytes nobody has read,
     /// to carry the session on over another driver, such as a blocking one.
-    /// Fails while ciphertext is still queued for the transport.
+    /// Fails while ciphertext is still queued for the transport. Success
+    /// means the transport accepted every byte of ciphertext, not that it
+    /// flushed them: flush first if that matters.
     pub fn into_parts(mut self) -> io::Result<(S, Connection, Vec<u8>)> {
         self.check()?;
-        #[cfg(any(feature = "tokio", feature = "futures-io"))]
-        let queued = self.written < self.wire.len();
-        #[cfg(not(any(feature = "tokio", feature = "futures-io")))]
-        let queued = false;
-        if queued || !self.conn.pop().map_err(invalid)?.is_empty() {
+        if !self.wire.drained() || self.conn.pending_output() != 0 {
             return Err(io::Error::other("TLS output is still queued"));
         }
         self.plain.drain(..self.offset);
@@ -149,10 +200,9 @@ impl<S> TlsStream<S> {
         self.conn.take_session()
     }
     fn check(&self) -> io::Result<()> {
-        if self.failed {
-            Err(ErrorKind::BrokenPipe.into())
-        } else {
-            Ok(())
+        match &self.failed {
+            Some(failure) => Err(failure.error()),
+            None => Ok(()),
         }
     }
     /// Whether the peer's close_notify ends our write side too. TLS 1.3
@@ -240,16 +290,32 @@ impl<S: Read + Write> TlsStream<S> {
         self.check()?;
         // Never resume a connection after losing part of an encrypted record.
         self.poisoning(|s| {
-            s.wire.clear();
-            s.conn.pop_into(&mut s.wire).map_err(invalid)?;
-            let any = !s.wire.is_empty();
-            s.io.write_all(&s.wire)?;
-            s.wire.clear();
+            s.wire.refill(&mut s.conn).map_err(invalid)?;
+            let any = !s.wire.drained();
+            while !s.wire.drained() {
+                match s.io.write(s.wire.pending()) {
+                    Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                    Ok(n) => s.wire.advance(n),
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
             Ok(any)
         })
     }
+    /// Flushes the transport, retrying an interrupted flush.
+    fn flush_transport(&mut self) -> io::Result<()> {
+        self.poisoning(|s| {
+            loop {
+                match s.io.flush() {
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    result => return result,
+                }
+            }
+        })
+    }
     fn receive(&mut self) -> io::Result<()> {
-        let mut buf = [0; MAX_PLAINTEXT_FRAGMENT];
+        let mut buf = [0; DRIVER_READ_CHUNK];
         let n = loop {
             match self.io.read(&mut buf) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -259,10 +325,14 @@ impl<S: Read + Write> TlsStream<S> {
         if let Err(error) = self.feed(&buf[..n]) {
             // The engine may have queued a fatal alert. Preserve the
             // original protocol error even if the peer has gone away.
-            if let Ok(alert) = self.conn.pop()
-                && !alert.is_empty()
-            {
-                drop(self.io.write_all(&alert).and_then(|()| self.io.flush()));
+            // It goes behind any unsent suffix, so the peer never sees a
+            // record cut short.
+            if self.wire.refill(&mut self.conn).is_ok() {
+                drop(
+                    self.io
+                        .write_all(self.wire.pending())
+                        .and_then(|()| self.io.flush()),
+                );
             }
             return Err(error);
         }
@@ -283,14 +353,21 @@ impl<S: Read + Write> Write for TlsStream<S> {
     fn flush(&mut self) -> io::Result<()> {
         self.check()?;
         self.send_queued()?;
-        self.poisoning(|s| s.io.flush())
+        self.flush_transport()
     }
+    /// Once the engine has accepted the bytes they are written: the count
+    /// is returned even when pushing their records to the transport then
+    /// fails, since the peer may already hold them. That failure is
+    /// latched and reported by the next write, flush, close or read.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.writable()?;
-        let n = buf.len().min(MAX_PLAINTEXT_FRAGMENT);
+        // Earlier output that cannot be delivered fails this call before
+        // any of `buf` is taken.
+        self.send_queued()?;
+        let n = buf.len().min(DRIVER_WRITE_CHUNK);
         if n > 0 {
             self.conn.send(&buf[..n]).map_err(invalid)?;
-            self.flush()?;
+            drop(self.flush());
         }
         Ok(n)
     }
@@ -322,3 +399,5 @@ impl<S: Read + Write> Read for TlsStream<S> {
 
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
 mod asynchronous;
+#[cfg(any(feature = "tokio", feature = "futures-io"))]
+mod reactorless;
