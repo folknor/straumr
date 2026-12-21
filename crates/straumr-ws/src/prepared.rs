@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use crate::{
-    frame::{FrameHeader, Opcode},
+    frame::{Fragments, Opcode},
     limits::Limits,
 };
 
@@ -105,19 +105,11 @@ impl PreparedMessage {
     }
 
     fn encode(opcode: Opcode, data: &[u8], limits: &Limits) -> Self {
-        let max = usize::try_from(limits.send_frame())
-            .unwrap_or(usize::MAX)
-            .max(1);
-        let count = data.len().div_ceil(max).max(1);
-        // budget: caller: the caller's message
-        let mut frames = Vec::with_capacity(data.len() + count * 10);
-        let mut pieces = data.chunks(max);
-        for i in 0..count {
-            let piece = pieces.next().unwrap_or(&[]);
-            let op = if i == 0 { opcode } else { Opcode::Continuation };
-            // Data frames of any length up to 2^63 - 1 encode; a slice is
-            // never longer.
-            FrameHeader::new(op, i + 1 == count, piece.len() as u64)
+        let fragments = Fragments::new(opcode, true, data, limits);
+        // budget: caller: the caller's message with its exact frame overhead
+        let mut frames = Vec::with_capacity(fragments.encoded_len(false));
+        for (header, piece) in fragments {
+            header
                 .encode(&mut frames)
                 .expect("data frame payload length fits in 63 bits");
             frames.extend_from_slice(piece);

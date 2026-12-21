@@ -4,6 +4,7 @@
 mod common;
 
 use common::{client_frame, decode_frames, drive};
+use straumr_ws::frame::ControlPayload;
 use straumr_ws::{
     CloseCode, Connection, Event, Limits, Message, MessageKind, PreparedMessage, State, WsError,
     frame::Opcode,
@@ -219,8 +220,8 @@ fn test_send_owned_messages_and_to_message() {
     for m in [
         Message::from("t"),
         Message::from(&[1u8][..]),
-        Message::Ping(vec![2]),
-        Message::Pong(vec![3]),
+        Message::Ping(ControlPayload::new(&[2]).unwrap()),
+        Message::Pong(ControlPayload::new(&[3]).unwrap()),
         Message::Close(Some((CloseCode::NORMAL, "bye".into()))),
     ] {
         conn.send(&m).unwrap();
@@ -349,4 +350,108 @@ fn test_input_buffer_limit_bounds_feed() {
     let ping = client_frame(0x9, true, &[1; 125]);
     let (events, _) = drive(&mut conn, &[&ping], false);
     assert_eq!(events, [common::Ev::Ping(vec![1; 125])]);
+}
+
+#[test]
+fn exact_fragment_budgets_match_prepared_and_masked_wire() {
+    // Independent wire sizes at both extended-length boundaries, an
+    // exact multiple, an empty message, and a short final fragment.
+    for (max, len, headers, count) in [
+        (125, 0, 2, 1),
+        (125, 250, 4, 2),
+        (126, 251, 6, 2),
+        (126, 252, 8, 2),
+        (65_535, 65_535, 4, 1),
+        (65_536, 65_662, 14, 2),
+    ] {
+        let payload = vec![9; len];
+        let limits = Limits::new().with_send_frame(max);
+        let prepared = PreparedMessage::binary_with(&payload, &limits);
+        assert_eq!(prepared.len(), len + headers);
+        for masked in [false, true] {
+            let expected = len + headers + if masked { count * 4 } else { 0 };
+            let endpoint = || {
+                if masked {
+                    Connection::client_with_seed([4; 32])
+                } else {
+                    Connection::server()
+                }
+            };
+            let mut short = endpoint().with_limits(limits.with_max_output(expected as u64 - 1));
+            assert_eq!(short.send_binary(&payload), Err(WsError::OutputFull));
+            assert!(short.output().is_empty());
+            let mut exact = endpoint().with_limits(limits.with_max_output(expected as u64));
+            exact.send_binary(&payload).unwrap();
+            assert_eq!(exact.output().len(), expected);
+            if !masked {
+                assert_eq!(exact.output(), prepared.as_bytes());
+            }
+            let frames = decode_frames(exact.output());
+            assert_eq!(frames.len(), count);
+            for (i, (opcode, fin, _)) in frames.iter().enumerate() {
+                assert_eq!(
+                    *opcode,
+                    if i == 0 {
+                        Opcode::Binary
+                    } else {
+                        Opcode::Continuation
+                    }
+                );
+                assert_eq!(*fin, i + 1 == count);
+            }
+        }
+    }
+}
+
+#[test]
+fn control_payload_checks_the_wire_limit_before_queueing() {
+    use straumr_ws::CallRefusal;
+    let max = ControlPayload::new(&[7; 125]).unwrap();
+    assert_eq!(max.as_ref(), &[7; 125]);
+    assert_eq!(
+        ControlPayload::new(&[0; 126]),
+        Err(WsError::Refused(CallRefusal::ControlTooLong))
+    );
+    assert_eq!(Event::Ping(&[0; 126]).to_message(), None);
+    assert_eq!(Event::Pong(&[0; 126]).to_message(), None);
+    let mut server = Connection::server();
+    for message in [Message::Ping(max.clone()), Message::Pong(max)] {
+        server.send(&message).unwrap();
+    }
+    assert_eq!(server.buffered_output(), 254);
+}
+
+#[test]
+fn failed_mask_refill_rolls_back_fragments_and_keeps_pong_replaceable() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let draws = AtomicUsize::new(0);
+    let mut client = Connection::try_client_with_entropy(move |bytes| {
+        if draws.fetch_add(1, Ordering::Relaxed) == 1 {
+            return Err(WsError::RandomUnavailable);
+        }
+        bytes.fill(7);
+        Ok(())
+    })
+    .unwrap()
+    .with_limits(Limits::new().with_send_frame(125));
+
+    client.feed_all(&common::server_frame(0x9, true, b"first"));
+    assert!(matches!(client.poll(), Ok(Event::Ping(b"first"))));
+    let before = client.output().to_vec();
+    // The first Pong took one key. A 256-frame send exhausts the first
+    // batch while writing, after 255 fragments are already in the queue.
+    assert_eq!(
+        client.send_binary(&[0; 256 * 125]),
+        Err(WsError::RandomUnavailable)
+    );
+    assert_eq!(client.output(), before);
+    assert_eq!(client.stats().messages_out, 0);
+
+    client.feed_all(&common::server_frame(0x9, true, b"second"));
+    assert!(matches!(client.poll(), Ok(Event::Ping(b"second"))));
+    assert_eq!(
+        decode_frames(client.output()),
+        [(Opcode::Pong, true, b"second".to_vec())]
+    );
 }

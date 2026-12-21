@@ -63,7 +63,7 @@ const GROWTH: &[&str] = &[
 /// Whether `line` starts a function.
 fn starts_fn(line: &str) -> bool {
     let mut rest = line.trim_start();
-    for prefix in ["pub(crate) ", "pub ", "const ", "unsafe "] {
+    for prefix in ["pub(crate) ", "pub(super) ", "pub ", "const ", "unsafe "] {
         rest = rest.strip_prefix(prefix).unwrap_or(rest);
     }
     rest.starts_with("fn ")
@@ -79,11 +79,23 @@ fn note(line: &str) -> Option<&str> {
 #[test]
 fn test_budget_audit_every_growth_site_names_its_guard() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files: Vec<_> = fs::read_dir(&src)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
-        .collect();
+    let mut files = Vec::new();
+    let mut directories = vec![src.clone()];
+    while let Some(dir) = directories.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            // conn/tests.rs is the connection's out-of-line #[cfg(test)] module.
+            if entry.file_type().unwrap().is_dir() {
+                directories.push(path);
+            } else if path.extension().is_some_and(|x| x == "rs")
+                && path != src.join("conn/tests.rs")
+            {
+                files.push(path);
+            }
+        }
+    }
+    assert!(files.contains(&src.join("conn/memory.rs")));
     files.sort();
     let mut missing = Vec::new();
     let mut unknown = Vec::new();
@@ -93,7 +105,7 @@ fn test_budget_audit_every_growth_site_names_its_guard() {
         .iter()
         .map(|f| {
             (
-                f.file_name().unwrap().to_string_lossy().into_owned(),
+                f.strip_prefix(&src).unwrap().to_string_lossy().into_owned(),
                 fs::read_to_string(f).unwrap(),
             )
         })

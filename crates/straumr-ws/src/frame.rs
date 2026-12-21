@@ -123,6 +123,47 @@ pub const MAX_HEADER_LEN: usize = 14;
 /// ```
 pub const MAX_CONTROL_PAYLOAD: usize = 125;
 
+/// Owned Ping or Pong bytes, bounded by [`MAX_CONTROL_PAYLOAD`].
+/// The payload is immutable so it stays valid after construction.
+///
+/// # Examples
+///
+/// ```
+/// use straumr_ws::{Message, frame::ControlPayload};
+///
+/// let ping = Message::Ping(ControlPayload::new(b"hi")?);
+/// assert!(ControlPayload::new(&[0; 126]).is_err());
+/// # Ok::<(), straumr_ws::WsError>(())
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ControlPayload(Box<[u8]>);
+
+impl ControlPayload {
+    /// Copies a payload after checking its wire length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WsError::Refused`] with [`CallRefusal::ControlTooLong`]
+    /// for more than 125 bytes.
+    ///
+    /// # Examples
+    ///
+    /// See [`ControlPayload`].
+    pub fn new(bytes: &[u8]) -> Result<Self, WsError> {
+        if bytes.len() > MAX_CONTROL_PAYLOAD {
+            return Err(WsError::Refused(CallRefusal::ControlTooLong));
+        }
+        // budget: fixed: at most MAX_CONTROL_PAYLOAD bytes
+        Ok(Self(bytes.into()))
+    }
+}
+
+impl AsRef<[u8]> for ControlPayload {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// The largest payload length a header can carry: the most significant bit
 /// of the 64-bit length must be 0 (RFC 6455 section 5.2).
 ///
@@ -171,9 +212,66 @@ pub struct FrameHeader {
     pub payload_len: u64,
 }
 
-/// The largest payload length the protocol can express (the 64-bit length
-/// field's most significant bit must be zero).
-const MAX_PAYLOAD: u64 = MAX_PAYLOAD_LEN;
+/// Width of the shortest encoding, including the optional masking key.
+pub(crate) const fn header_len(len: u64, masked: bool) -> usize {
+    let base = match len {
+        0..=125 => 2,
+        126..=65535 => 4,
+        _ => 10,
+    };
+    base + if masked { 4 } else { 0 }
+}
+
+/// The remaining frames of a data send. Even an empty send has one frame.
+/// The caller supplies the first opcode and whether the last piece ends the
+/// message, so this also represents part of an explicitly fragmented send.
+pub(crate) struct Fragments<'a> {
+    rest: Option<&'a [u8]>,
+    max: usize,
+    opcode: Opcode,
+    fin: bool,
+}
+
+impl<'a> Fragments<'a> {
+    pub(crate) fn new(opcode: Opcode, fin: bool, data: &'a [u8], limits: &crate::Limits) -> Self {
+        Self {
+            rest: Some(data),
+            max: usize::try_from(limits.send_frame()).unwrap_or(usize::MAX),
+            opcode,
+            fin,
+        }
+    }
+
+    /// Constant-time admission even for a huge send with tiny fragments.
+    pub(crate) fn encoded_len(&self, masked: bool) -> usize {
+        let Some(data) = self.rest else { return 0 };
+        let len = data.len();
+        if len <= self.max {
+            return len + header_len(len as u64, masked);
+        }
+        let preceding = (len - 1) / self.max;
+        let last = len - preceding * self.max;
+        len.saturating_add(preceding.saturating_mul(header_len(self.max as u64, masked)))
+            .saturating_add(header_len(last as u64, masked))
+    }
+}
+
+impl<'a> Iterator for Fragments<'a> {
+    type Item = (FrameHeader, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let data = self.rest.take()?;
+        let (piece, rest) = data.split_at(data.len().min(self.max));
+        let opcode = core::mem::replace(&mut self.opcode, Opcode::Continuation);
+        if !rest.is_empty() {
+            self.rest = Some(rest);
+        }
+        Some((
+            FrameHeader::new(opcode, self.fin && rest.is_empty(), piece.len() as u64),
+            piece,
+        ))
+    }
+}
 
 impl FrameHeader {
     /// A header with no RSV bits and no mask.
@@ -284,7 +382,7 @@ impl FrameHeader {
                 let mut be = [0u8; 8];
                 be.copy_from_slice(&header[2..10]);
                 let n = u64::from_be_bytes(be);
-                if n <= u64::from(u16::MAX) || n > MAX_PAYLOAD {
+                if n <= u64::from(u16::MAX) || n > MAX_PAYLOAD_LEN {
                     return Err(WsError::InvalidLength);
                 }
                 n
@@ -318,14 +416,7 @@ impl FrameHeader {
     /// ```
     #[must_use]
     pub const fn encoded_len(&self) -> usize {
-        let ext = if self.payload_len < 126 {
-            0
-        } else if self.payload_len <= u16::MAX as u64 {
-            2
-        } else {
-            8
-        };
-        2 + ext + if self.mask.is_some() { 4 } else { 0 }
+        header_len(self.payload_len, self.mask.is_some())
     }
 
     /// Appends the header to `out`, with the payload length in its shortest
@@ -390,35 +481,43 @@ impl FrameHeader {
                 return Err(WsError::ControlTooLong);
             }
         }
-        if self.payload_len > MAX_PAYLOAD {
+        if self.payload_len > MAX_PAYLOAD_LEN {
             return Err(WsError::InvalidLength);
         }
         let len = self.encoded_len();
         let Some(out) = out.get_mut(..len) else {
             return Err(WsError::Refused(CallRefusal::HeaderBufferShort));
         };
-        let b0 = (u8::from(self.fin) << 7) | (self.rsv << 4) | self.opcode.as_u8();
-        let mask_bit = if self.mask.is_some() { 0x80 } else { 0 };
         let mut header = [0u8; MAX_HEADER_LEN];
-        header[0] = b0;
-        let at = if self.payload_len < 126 {
-            header[1] =
-                mask_bit | u8::try_from(self.payload_len).map_err(|_| WsError::FrameTooLarge)?;
-            2
-        } else if let Ok(n) = u16::try_from(self.payload_len) {
-            header[1] = mask_bit | 126;
-            header[2..4].copy_from_slice(&n.to_be_bytes());
-            4
-        } else {
-            header[1] = mask_bit | 127;
-            header[2..10].copy_from_slice(&self.payload_len.to_be_bytes());
-            10
-        };
+        self.encode_header_into(&mut header);
+        out.copy_from_slice(&header[..len]);
+        Ok(len)
+    }
+
+    /// Write a validated header. The connection constructs only valid
+    /// headers and can write straight into its stack buffer.
+    pub(crate) fn encode_header_into(&self, header: &mut [u8; MAX_HEADER_LEN]) -> usize {
+        header[0] = (u8::from(self.fin) << 7) | (self.rsv << 4) | self.opcode.as_u8();
+        let mask_bit = if self.mask.is_some() { 0x80 } else { 0 };
+        let at = header_len(self.payload_len, false);
+        let bytes = self.payload_len.to_be_bytes();
+        match at {
+            2 => header[1] = mask_bit | bytes[7],
+            4 => {
+                header[1] = mask_bit | 126;
+                header[2..4].copy_from_slice(&bytes[6..]);
+            }
+            _ => {
+                header[1] = mask_bit | 127;
+                header[2..10].copy_from_slice(&bytes);
+            }
+        }
         if let Some(key) = self.mask {
             header[at..at + 4].copy_from_slice(&key);
+            at + 4
+        } else {
+            at
         }
-        out.copy_from_slice(header.get(..len).unwrap_or(&[]));
-        Ok(len)
     }
 }
 
@@ -529,7 +628,7 @@ mod tests {
         let mut out = Vec::new();
         let mut h = FrameHeader::new(Opcode::Close, false, 0);
         assert_eq!(h.encode(&mut out), Err(WsError::FragmentedControl));
-        h = FrameHeader::new(Opcode::Binary, true, MAX_PAYLOAD + 1);
+        h = FrameHeader::new(Opcode::Binary, true, MAX_PAYLOAD_LEN + 1);
         assert_eq!(h.encode(&mut out), Err(WsError::InvalidLength));
         h = FrameHeader::new(Opcode::Binary, true, 0);
         h.rsv = 8;

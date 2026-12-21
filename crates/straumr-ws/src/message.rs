@@ -3,7 +3,7 @@
 
 use std::{string::String, vec::Vec};
 
-use crate::close::CloseCode;
+use crate::{close::CloseCode, frame::ControlPayload};
 
 /// An owned message, as the drivers send and receive it.
 /// [`Event`](crate::Event) is the borrowed, zero-copy form.
@@ -26,9 +26,9 @@ pub enum Message {
     /// A binary message.
     Binary(Vec<u8>),
     /// A Ping, payload at most 125 bytes.
-    Ping(Vec<u8>),
+    Ping(ControlPayload),
     /// A Pong, payload at most 125 bytes.
-    Pong(Vec<u8>),
+    Pong(ControlPayload),
     /// A Close, with its status code and reason (`None`: no status code).
     Close(Option<(CloseCode, String)>),
 }
@@ -40,7 +40,7 @@ impl Message {
     ///
     /// ```
     /// assert!(straumr_ws::Message::from("x").is_data());
-    /// assert!(!straumr_ws::Message::Ping(vec![]).is_data());
+    /// assert!(!straumr_ws::Message::Ping(Default::default()).is_data());
     /// ```
     #[must_use]
     pub const fn is_data(&self) -> bool {

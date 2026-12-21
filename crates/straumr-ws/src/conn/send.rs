@@ -1,0 +1,836 @@
+//! Output admission, frame encoding, automatic replies and split sends.
+
+use super::{
+    Connection, Endpoint, Masks, Role,
+    lifecycle::{ClosedBy, InputEnd, Phase},
+    memory::WipedVec,
+};
+use crate::{
+    CallRefusal, CloseCode, Limits, Message, MessageKind, PreparedMessage, WsError,
+    frame::{
+        Fragments, FrameHeader, MAX_CONTROL_PAYLOAD, MAX_HEADER_LEN, Opcode, apply_mask, header_len,
+    },
+};
+use core::{fmt, num::NonZeroUsize};
+
+/// Output already written beyond this is compacted away eagerly.
+const OUT_COMPACT: usize = 64 * 1024;
+/// The largest control frame: 2 header bytes, a 4-byte mask for a client, 125
+/// bytes of payload.
+pub(super) const CONTROL_MAX: usize =
+    header_len(MAX_CONTROL_PAYLOAD as u64, true) + MAX_CONTROL_PAYLOAD;
+/// The most bytes of automatic frames that may follow the last frame the
+/// caller queued: a Pong partly written, a keepalive Ping, and the latest
+/// Pong. They are not counted against the caller's budget, so an item that
+/// fits an empty queue fits whatever the connection queued by itself since.
+const AUTOMATIC: usize = CONTROL_MAX + MAX_HEADER_LEN + CONTROL_MAX;
+/// Output allowed above `max_output`: the automatic frames, then a Close, so
+/// a full queue can still answer and close.
+pub(crate) const CONTROL_HEADROOM: u64 = (AUTOMATIC + CONTROL_MAX) as u64;
+
+impl MessageKind {
+    const fn opcode(self) -> Opcode {
+        match self {
+            Self::Text => Opcode::Text,
+            Self::Binary => Opcode::Binary,
+        }
+    }
+}
+
+/// The endpoint determines the masking cost and supplies the keys.
+/// All positions are offsets into this queue, adjusted together on advance.
+struct OutputQueue {
+    endpoint: Endpoint,
+    out: WipedVec,
+    out_pos: usize,
+    /// Where the last automatic Pong starts in `out`, while it is the last
+    /// frame queued and none of it has been written. Stores the offset plus one.
+    pong_at: Option<NonZeroUsize>,
+    /// Where the last frame the caller queued ends in `out`: what follows is
+    /// automatic (Pongs, keepalive Pings).
+    data_end: usize,
+    /// The pending-output budget, copied from the limits.
+    max_output: u64,
+    bytes_out: u64,
+}
+
+impl OutputQueue {
+    /// Bytes waiting for the transport, a pending automatic Pong included.
+    fn pending(&self) -> usize {
+        self.out.len() - self.out_pos
+    }
+
+    /// Unwritten bytes of automatic frames behind the caller's last one, in
+    /// the first `len` bytes of `out`.
+    fn automatic(&self, len: usize) -> usize {
+        len.saturating_sub(self.data_end.max(self.out_pos))
+    }
+
+    fn frame_size(&self, len: usize) -> usize {
+        len + header_len(len as u64, self.endpoint.role() == Role::Client)
+    }
+
+    fn check_data_room(&self, extra: usize) -> Result<(), WsError> {
+        let counted = self.pending() - self.automatic(self.out.len());
+        if (counted as u64).saturating_add(extra as u64) <= self.max_output {
+            Ok(())
+        } else {
+            Err(WsError::OutputFull)
+        }
+    }
+
+    /// Writes `data` as one or more frames of at most `send_frame` bytes;
+    /// the first uses `first`, the rest are continuations; `fin` marks the
+    /// last. Refused whole, with nothing written, if it does not fit.
+    fn write_fragments(
+        &mut self,
+        limits: &Limits,
+        first: Opcode,
+        data: &[u8],
+        fin: bool,
+    ) -> Result<(), WsError> {
+        let fragments = Fragments::new(first, fin, data, limits);
+        self.check_data_room(fragments.encoded_len(self.endpoint.role() == Role::Client))?;
+        let before = self.out.len();
+        for (header, piece) in fragments {
+            if let Err(e) = self.raw_frame(header, piece) {
+                // A key refill failed. Keep the previous Pong replaceable
+                // and roll back every frame of this send.
+                self.out.truncate(before);
+                return Err(e);
+            }
+        }
+        self.commit_data();
+        Ok(())
+    }
+
+    fn commit_data(&mut self) {
+        self.pong_at = None;
+        self.data_end = self.out.len();
+    }
+
+    fn prepared(&mut self, frames: &[u8]) -> Result<(), WsError> {
+        self.check_data_room(frames.len())?;
+        self.make_room(frames.len());
+        // budget: max_output: `check_data_room` above
+        self.out.extend_from_slice(frames);
+        self.commit_data();
+        Ok(())
+    }
+
+    /// Queues the keepalive's Ping, if there is room for it in the budget and
+    /// among the automatic frames.
+    fn queue_ping(&mut self, payload: &[u8]) -> bool {
+        let size = self.frame_size(payload.len());
+        let total = (self.pending() as u64).saturating_add(size as u64);
+        if total > self.max_output || self.automatic(self.out.len()) + size > AUTOMATIC {
+            return false;
+        }
+        if self.raw_control(Opcode::Ping, payload).is_err() {
+            return false;
+        }
+        self.pong_at = None;
+        true
+    }
+
+    fn control(&mut self, opcode: Opcode, payload: &[u8]) -> Result<(), WsError> {
+        self.raw_control(opcode, payload)?;
+        self.commit_data();
+        Ok(())
+    }
+
+    fn raw_control(&mut self, opcode: Opcode, payload: &[u8]) -> Result<(), WsError> {
+        self.raw_frame(
+            FrameHeader::new(opcode, true, payload.len() as u64),
+            payload,
+        )
+    }
+
+    fn raw_frame(&mut self, mut frame: FrameHeader, payload: &[u8]) -> Result<(), WsError> {
+        // A client without a key source never sends: an unmasked client
+        // frame is a protocol error, and a predictable key defeats masking.
+        let key = match &mut self.endpoint {
+            Endpoint::Client(Masks::Ready(m)) => {
+                Some(m.next_key().ok_or(WsError::RandomUnavailable)?)
+            }
+            Endpoint::Client(Masks::Unavailable) => return Err(WsError::RandomUnavailable),
+            Endpoint::Server => None,
+        };
+        let len = payload.len();
+        frame.mask = key;
+        let mut header = [0u8; MAX_HEADER_LEN];
+        let n = frame.encode_header_into(&mut header);
+        // One capacity check for the whole frame, not one per append.
+        self.make_room(n + len);
+        // budget: max_output: every caller checked the frame against it,
+        // plus `CONTROL_HEADROOM` for the automatic Pong and Close.
+        self.out.extend_from_slice(header.get(..n).unwrap_or(&[]));
+        let start = self.out.len();
+        self.out.extend_from_slice(payload);
+        if let (Some(k), Some(body)) = (key, self.out.get_mut(start..)) {
+            apply_mask(body, k, 0);
+        }
+        Ok(())
+    }
+
+    /// Makes room for `n` more output bytes, doubling as `Vec` does, through
+    /// [`WipedVec::move_to`] so the old allocation is zeroed before it is freed. Once
+    /// the next doubling would pass the budget (with the headroom and the
+    /// bytes already written) it goes straight there, so the old buffer,
+    /// held until it is copied and zeroed, is at most half of it.
+    fn make_room(&mut self, n: usize) {
+        if self.out.capacity() - self.out.len() < n {
+            let wanted = self.out.len().saturating_add(n);
+            let limit = usize::try_from(self.max_output.saturating_add(CONTROL_HEADROOM))
+                .unwrap_or(usize::MAX)
+                .saturating_add(self.out_pos);
+            let mut target = self.out.capacity().saturating_mul(2).max(wanted);
+            if target.saturating_mul(2) > limit {
+                target = limit;
+            }
+            let target = target.max(wanted);
+            // budget: max_output: every caller checked what it adds against
+            // it, plus `CONTROL_HEADROOM` for the automatic Pong and Close.
+            self.out.move_to(Vec::with_capacity(target));
+        }
+    }
+
+    /// Queues the automatic Pong for a received Ping.
+    fn queue_pong(&mut self, payload: &[u8]) {
+        // An earlier automatic Pong that is still last in the queue and
+        // unwritten is replaced, not followed. RFC 6455 section 5.5.3
+        // allows answering only the latest Ping, and it keeps a peer that
+        // pings but never reads from growing the queue without bound.
+        let start = self
+            .pong_at
+            .map(|offset| offset.get() - 1)
+            .filter(|&start| start >= self.out_pos)
+            .unwrap_or(self.out.len());
+        let size = self.frame_size(payload.len());
+        let total = (start - self.out_pos + size) as u64;
+        // A queue full to its headroom means the peer is not reading: the
+        // Pong is dropped (a later Ping is answered).
+        if self.automatic(start) + size > AUTOMATIC
+            || total > self.max_output.saturating_add(AUTOMATIC as u64)
+        {
+            straumr_diagnostics::report!(straumr_diagnostics::Event::WsPongSuppressed);
+            return;
+        }
+        self.out.truncate(start);
+        self.pong_at = None;
+        // A Pong of at most 125 bytes always encodes; the result can only
+        // be `Ok`, or `RandomUnavailable` for a client that cannot send.
+        if self.raw_control(Opcode::Pong, payload).is_ok() {
+            self.pong_at = NonZeroUsize::new(start + 1);
+        }
+    }
+
+    fn reset(&mut self, retain: usize) {
+        if self.out.capacity() > retain {
+            self.out = WipedVec::default();
+        } else {
+            self.out.clear();
+        }
+        self.out_pos = 0;
+        self.data_end = 0;
+        self.pong_at = None;
+    }
+
+    fn advance(&mut self, n: usize, retain: usize) {
+        let before = self.out_pos;
+        self.out_pos = self.out_pos.saturating_add(n).min(self.out.len());
+        self.bytes_out = self
+            .bytes_out
+            .saturating_add((self.out_pos - before) as u64);
+        if self
+            .pong_at
+            .is_some_and(|offset| offset.get() <= self.out_pos)
+        {
+            // Part of the Pong is on the wire: it can no longer be replaced.
+            self.pong_at = None;
+        }
+        if self.out_pos == self.out.len() {
+            self.reset(retain);
+        } else if self.out_pos > OUT_COMPACT && self.out_pos > self.out.len() / 2 {
+            self.out.discard_prefix(self.out_pos);
+            self.pong_at = self
+                .pong_at
+                .and_then(|offset| NonZeroUsize::new(offset.get() - self.out_pos));
+            self.data_end = self.data_end.saturating_sub(self.out_pos);
+            self.out_pos = 0;
+        }
+    }
+}
+
+/// Output side and connection phase, shared with a split sender so it can
+/// queue a Close while the reader lends an event.
+pub(super) struct Writer {
+    pub(super) phase: Phase,
+    queue: OutputQueue,
+    pub(super) sending: Option<MessageKind>,
+    pub(super) messages_out: u64,
+}
+
+impl Writer {
+    pub(super) fn new(endpoint: Endpoint) -> Self {
+        Self {
+            phase: Phase::Open(InputEnd::Reading),
+            sending: None,
+            messages_out: 0,
+            queue: OutputQueue {
+                endpoint,
+                out: WipedVec::default(),
+                out_pos: 0,
+                pong_at: None,
+                data_end: 0,
+                max_output: Limits::DEFAULT_MAX_OUTPUT,
+                bytes_out: 0,
+            },
+        }
+    }
+
+    pub(super) fn role(&self) -> Role {
+        self.queue.endpoint.role()
+    }
+
+    pub(super) fn set_limit(&mut self, limit: u64) {
+        self.queue.max_output = limit;
+    }
+
+    pub(super) fn bytes_out(&self) -> u64 {
+        self.queue.bytes_out
+    }
+
+    pub(super) fn memory_in_use(&self) -> usize {
+        self.queue.out.capacity()
+            + match &self.queue.endpoint {
+                Endpoint::Client(Masks::Ready(masks)) => masks.heap(),
+                _ => 0,
+            }
+    }
+
+    pub(super) fn release_idle(&mut self) {
+        if self.queue.pending() == 0 {
+            self.queue.reset(0);
+        }
+    }
+
+    pub(super) fn release_masks(&mut self) {
+        if let Endpoint::Client(Masks::Ready(masks)) = &mut self.queue.endpoint {
+            masks.release();
+        }
+    }
+
+    pub(super) fn queue_ping(&mut self, payload: &[u8]) -> bool {
+        self.check_can_send().is_ok() && self.queue.queue_ping(payload)
+    }
+
+    pub(super) fn queue_pong(&mut self, payload: &[u8]) {
+        self.queue.queue_pong(payload);
+    }
+
+    fn send_message(
+        &mut self,
+        limits: &Limits,
+        kind: MessageKind,
+        data: &[u8],
+    ) -> Result<(), WsError> {
+        self.check_can_send()?;
+        if let Some(kind) = self.sending {
+            return Err(WsError::Refused(CallRefusal::FragmentInProgress { kind }));
+        }
+        self.queue
+            .write_fragments(limits, kind.opcode(), data, true)?;
+        self.messages_out = self.messages_out.saturating_add(1);
+        Ok(())
+    }
+
+    fn send_fragment(
+        &mut self,
+        limits: &Limits,
+        kind: MessageKind,
+        data: &[u8],
+        fin: bool,
+    ) -> Result<(), WsError> {
+        self.check_can_send()?;
+        let opcode = match self.sending {
+            None => kind.opcode(),
+            Some(k) if k == kind => Opcode::Continuation,
+            Some(_) => {
+                return Err(WsError::Refused(CallRefusal::OtherKindInProgress));
+            }
+        };
+        self.queue.write_fragments(limits, opcode, data, fin)?;
+        self.sending = if fin { None } else { Some(kind) };
+        if fin {
+            self.messages_out = self.messages_out.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn send_control(&mut self, opcode: Opcode, payload: &[u8]) -> Result<(), WsError> {
+        self.check_can_send()?;
+        if payload.len() > MAX_CONTROL_PAYLOAD {
+            return Err(WsError::Refused(CallRefusal::ControlTooLong));
+        }
+        self.queue
+            .check_data_room(self.queue.frame_size(payload.len()))?;
+        self.queue.control(opcode, payload)
+    }
+
+    fn close(&mut self, code: Option<CloseCode>, reason: &str) -> Result<(), WsError> {
+        self.check_can_send()?;
+        if let Some(code) = code {
+            if !code.is_sendable() {
+                return Err(WsError::Refused(CallRefusal::CloseCodeNotSendable));
+            }
+        } else if !reason.is_empty() {
+            return Err(WsError::Refused(CallRefusal::ReasonWithoutCode));
+        }
+        if reason.len() > 123 {
+            return Err(WsError::Refused(CallRefusal::ReasonTooLong));
+        }
+        self.queue_close(code, reason)?;
+        self.phase.sent_close();
+        Ok(())
+    }
+
+    fn send_prepared(&mut self, message: &PreparedMessage) -> Result<(), WsError> {
+        if self.queue.endpoint.role() == Role::Client {
+            return Err(WsError::Refused(CallRefusal::ClientCannotSendPrepared));
+        }
+        self.check_can_send()?;
+        if let Some(kind) = self.sending {
+            return Err(WsError::Refused(CallRefusal::FragmentInProgress { kind }));
+        }
+        self.queue.prepared(message.as_bytes())?;
+        self.messages_out = self.messages_out.saturating_add(1);
+        Ok(())
+    }
+
+    /// Zeroes everything this writer holds that the peer did not see.
+    pub(super) fn wipe(&mut self) {
+        self.queue.reset(0);
+        if let Endpoint::Client(Masks::Ready(masks)) = &mut self.queue.endpoint {
+            masks.wipe();
+        }
+        self.phase.close(ClosedBy::Wiped);
+    }
+
+    pub(super) fn queue_close(
+        &mut self,
+        code: Option<CloseCode>,
+        reason: &str,
+    ) -> Result<(), WsError> {
+        let mut payload = [0u8; MAX_CONTROL_PAYLOAD];
+        let len = match code {
+            Some(c) => {
+                payload[..2].copy_from_slice(&c.as_u16().to_be_bytes());
+                let n = reason.len().min(123);
+                payload[2..2 + n].copy_from_slice(&reason.as_bytes()[..n]);
+                2 + n
+            }
+            None => 0,
+        };
+        self.queue.control(Opcode::Close, &payload[..len])
+    }
+
+    /// Fails the connection (RFC 6455 section 7.1.7): queue a Close with the
+    /// error's code unless one was sent or the transport is already gone.
+    pub(super) fn fail(&mut self, e: WsError) -> WsError {
+        // A client may fail to obtain a mask for the error Close. Discard
+        // the queue in that case and preserve the original failure.
+        if let Some(code) = e.close_code()
+            && code != CloseCode::ABNORMAL
+            && matches!(self.phase, Phase::Open(_))
+            && self.queue_close(Some(code), "").is_err()
+        {
+            self.queue.reset(0);
+        }
+        self.phase.close(ClosedBy::Failed);
+        e
+    }
+
+    fn check_can_send(&self) -> Result<(), WsError> {
+        if matches!(self.queue.endpoint, Endpoint::Client(Masks::Unavailable)) {
+            return Err(WsError::RandomUnavailable);
+        }
+        self.phase.check_can_send()
+    }
+}
+
+impl Connection {
+    /// Sends a text message (split into frames of at most
+    /// [`Limits::send_frame`] bytes when larger).
+    ///
+    /// # Errors
+    ///
+    /// [`WsError::Refused`] after a Close frame was sent, or while a
+    /// fragmented message is being sent.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut conn = straumr_ws::Connection::server();
+    /// conn.send_text("hi").unwrap();
+    /// assert_eq!(conn.output(), [0x81, 0x02, b'h', b'i']);
+    /// ```
+    pub fn send_text(&mut self, text: &str) -> Result<(), WsError> {
+        self.writer
+            .send_message(&self.limits, MessageKind::Text, text.as_bytes())
+    }
+
+    /// Sends a binary message (split like [`send_text`](Self::send_text)).
+    ///
+    /// # Errors
+    ///
+    /// As [`send_text`](Self::send_text).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut conn = straumr_ws::Connection::server();
+    /// conn.send_binary(&[1, 2, 3]).unwrap();
+    /// assert_eq!(conn.output(), [0x82, 0x03, 1, 2, 3]);
+    /// ```
+    pub fn send_binary(&mut self, data: &[u8]) -> Result<(), WsError> {
+        self.writer
+            .send_message(&self.limits, MessageKind::Binary, data)
+    }
+
+    /// Sends one fragment of a text message; `fin` ends the message. Each
+    /// fragment is a `&str`, so the message is valid UTF-8 whole. Control
+    /// frames may be sent between fragments; other messages may not.
+    ///
+    /// # Errors
+    ///
+    /// [`WsError::Refused`] after a Close frame was sent, or while a
+    /// fragmented binary message is being sent.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut conn = straumr_ws::Connection::server();
+    /// conn.send_text_fragment("Hel", false).unwrap();
+    /// conn.send_text_fragment("lo", true).unwrap();
+    /// // RFC 6455 section 5.7: a fragmented unmasked "Hello".
+    /// assert_eq!(conn.output(), [0x01, 0x03, b'H', b'e', b'l', 0x80, 0x02, b'l', b'o']);
+    /// ```
+    pub fn send_text_fragment(&mut self, text: &str, fin: bool) -> Result<(), WsError> {
+        self.writer
+            .send_fragment(&self.limits, MessageKind::Text, text.as_bytes(), fin)
+    }
+
+    /// Sends one fragment of a binary message; `fin` ends the message.
+    ///
+    /// # Errors
+    ///
+    /// As [`send_text_fragment`](Self::send_text_fragment).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut conn = straumr_ws::Connection::server();
+    /// conn.send_binary_fragment(&[1], false).unwrap();
+    /// conn.send_ping(b"").unwrap();
+    /// conn.send_binary_fragment(&[2], true).unwrap();
+    /// assert_eq!(conn.output(), [0x02, 0x01, 1, 0x89, 0x00, 0x80, 0x01, 2]);
+    /// ```
+    pub fn send_binary_fragment(&mut self, data: &[u8], fin: bool) -> Result<(), WsError> {
+        self.writer
+            .send_fragment(&self.limits, MessageKind::Binary, data, fin)
+    }
+
+    /// Sends a Ping (payload at most 125 bytes).
+    ///
+    /// # Errors
+    ///
+    /// [`WsError::Refused`] for a payload over 125 bytes;
+    /// [`WsError::Refused`] after a Close frame was sent.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut conn = straumr_ws::Connection::server();
+    /// conn.send_ping(b"t=1").unwrap();
+    /// assert_eq!(conn.output(), [0x89, 0x03, b't', b'=', b'1']);
+    /// assert!(conn.send_ping(&[0; 126]).is_err());
+    /// ```
+    pub fn send_ping(&mut self, payload: &[u8]) -> Result<(), WsError> {
+        self.writer.send_control(Opcode::Ping, payload)
+    }
+
+    /// Sends an unsolicited Pong (a one-way heartbeat). Replies to Pings
+    /// are automatic.
+    ///
+    /// # Errors
+    ///
+    /// As [`send_ping`](Self::send_ping).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut conn = straumr_ws::Connection::server();
+    /// conn.send_pong(b"").unwrap();
+    /// assert_eq!(conn.output(), [0x8A, 0x00]);
+    /// ```
+    pub fn send_pong(&mut self, payload: &[u8]) -> Result<(), WsError> {
+        self.writer.send_control(Opcode::Pong, payload)
+    }
+
+    /// Starts the closing handshake with `code` and `reason` (at most 123
+    /// bytes of UTF-8). Keep polling: the peer's Close completes the
+    /// handshake ([`crate::Event::Close`], then [`crate::State::Closed`]).
+    ///
+    /// # Errors
+    ///
+    /// [`WsError::Refused`] for a code that may not be sent (1005,
+    /// 1006, 1015, unassigned codes; see [`CloseCode::is_sendable`]) or a
+    /// reason over 123 bytes; [`WsError::Refused`] if a Close frame was
+    /// already sent. A refused call sends nothing.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_ws::{CloseCode, Connection};
+    ///
+    /// let mut conn = Connection::server();
+    /// conn.close(CloseCode::NORMAL, "done").unwrap();
+    /// assert_eq!(conn.output(), [0x88, 0x06, 0x03, 0xE8, b'd', b'o', b'n', b'e']);
+    /// assert!(conn.send_text("late").is_err());
+    /// ```
+    pub fn close(&mut self, code: CloseCode, reason: &str) -> Result<(), WsError> {
+        self.writer.close(Some(code), reason)
+    }
+
+    /// The bytes waiting to be written to the transport (including queued
+    /// Pong and Close replies).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut conn = straumr_ws::Connection::server();
+    /// assert!(conn.output().is_empty());
+    /// conn.send_text("x").unwrap();
+    /// assert_eq!(conn.output().len(), 3);
+    /// ```
+    pub fn output(&mut self) -> &[u8] {
+        let queue = &self.writer.queue;
+        &queue.out[queue.out_pos..]
+    }
+
+    /// Marks `n` bytes of [`output`](Self::output) as written.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut conn = straumr_ws::Connection::server();
+    /// conn.send_text("abc").unwrap(); // 2 header bytes + "abc"
+    /// conn.advance_output(3);
+    /// assert_eq!(conn.output(), b"bc");
+    /// ```
+    pub fn advance_output(&mut self, n: usize) {
+        self.writer.queue.advance(n, self.limits.retain());
+    }
+
+    /// Bytes waiting for the transport.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut conn = straumr_ws::Connection::server();
+    /// conn.send_text("abc")?;
+    /// assert_eq!(conn.buffered_output(), 5);
+    /// # Ok::<(), straumr_ws::WsError>(())
+    /// ```
+    #[must_use]
+    pub fn buffered_output(&self) -> usize {
+        self.writer.queue.pending()
+    }
+
+    /// Sends an owned [`Message`]: text, binary, Ping, Pong, or Close (a
+    /// `Close(None)` sends a Close with no status code).
+    ///
+    /// # Errors
+    ///
+    /// As the matching call ([`send_text`](Self::send_text),
+    /// [`send_ping`](Self::send_ping), [`close`](Self::close), ...).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_ws::{Connection, Message};
+    ///
+    /// let mut conn = Connection::server();
+    /// conn.send(&Message::from("hi"))?;
+    /// conn.send(&Message::Close(None))?;
+    /// assert_eq!(conn.output(), [0x81, 0x02, b'h', b'i', 0x88, 0x00]);
+    /// # Ok::<(), straumr_ws::WsError>(())
+    /// ```
+    pub fn send(&mut self, message: &Message) -> Result<(), WsError> {
+        match message {
+            Message::Text(text) => self.send_text(text),
+            Message::Binary(data) => self.send_binary(data),
+            Message::Ping(payload) => self.send_ping(payload.as_ref()),
+            Message::Pong(payload) => self.send_pong(payload.as_ref()),
+            Message::Close(Some((code, reason))) => self.close(*code, reason),
+            Message::Close(None) => self.writer.close(None, ""),
+        }
+    }
+
+    /// Appends a [`PreparedMessage`]: one copy of frames encoded once, for
+    /// broadcast.
+    ///
+    /// # Errors
+    ///
+    /// [`WsError::Refused`] for the client role (a client masks each
+    /// frame with a fresh key), after a Close was sent, or while a
+    /// fragmented message is being sent; [`WsError::OutputFull`].
+    ///
+    /// # Examples
+    ///
+    /// See [`PreparedMessage`].
+    pub fn send_prepared(&mut self, message: &PreparedMessage) -> Result<(), WsError> {
+        self.writer.send_prepared(message)
+    }
+}
+
+/// The output side of a [`Connection`], from
+/// [`poll_split`](Connection::poll_split): the same send rules and the same
+/// output budget, while the event still borrows the input side.
+///
+/// # Examples
+///
+/// See [`Connection::poll_split`].
+pub struct Sender<'a> {
+    pub(super) writer: &'a mut Writer,
+    pub(super) limits: &'a Limits,
+}
+
+impl fmt::Debug for Sender<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sender")
+            .field("pending_output", &self.writer.queue.pending())
+            .finish()
+    }
+}
+
+impl Sender<'_> {
+    /// As [`Connection::send_text`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::send_text`].
+    ///
+    /// # Examples
+    ///
+    /// See [`Connection::poll_split`].
+    pub fn send_text(&mut self, text: &str) -> Result<(), WsError> {
+        self.writer
+            .send_message(self.limits, MessageKind::Text, text.as_bytes())
+    }
+
+    /// As [`Connection::send_binary`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::send_binary`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_ws::{Connection, Event};
+    ///
+    /// let mut conn = Connection::server();
+    /// assert_eq!(conn.feed(&[0x82, 0x81, 0, 0, 0, 0, 9]), 7); // masked binary [9]
+    /// let (event, mut sender) = conn.poll_split()?;
+    /// if let Event::Binary(data) = event {
+    ///     sender.send_binary(data)?;
+    /// }
+    /// assert_eq!(conn.output(), [0x82, 0x01, 9]);
+    /// # Ok::<(), straumr_ws::WsError>(())
+    /// ```
+    pub fn send_binary(&mut self, data: &[u8]) -> Result<(), WsError> {
+        self.writer
+            .send_message(self.limits, MessageKind::Binary, data)
+    }
+
+    /// As [`Connection::send_ping`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::send_ping`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut conn = straumr_ws::Connection::server();
+    /// let (_, mut sender) = conn.poll_split()?;
+    /// sender.send_ping(b"t")?;
+    /// assert_eq!(conn.output(), [0x89, 0x01, b't']);
+    /// # Ok::<(), straumr_ws::WsError>(())
+    /// ```
+    pub fn send_ping(&mut self, payload: &[u8]) -> Result<(), WsError> {
+        self.writer.send_control(Opcode::Ping, payload)
+    }
+
+    /// As [`Connection::send_pong`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::send_pong`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut conn = straumr_ws::Connection::server();
+    /// let (_, mut sender) = conn.poll_split()?;
+    /// sender.send_pong(b"")?;
+    /// assert_eq!(conn.output(), [0x8A, 0x00]);
+    /// # Ok::<(), straumr_ws::WsError>(())
+    /// ```
+    pub fn send_pong(&mut self, payload: &[u8]) -> Result<(), WsError> {
+        self.writer.send_control(Opcode::Pong, payload)
+    }
+
+    /// As [`Connection::close`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::close`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_ws::CloseCode;
+    ///
+    /// let mut conn = straumr_ws::Connection::server();
+    /// let (_, mut sender) = conn.poll_split()?;
+    /// sender.close(CloseCode::POLICY_VIOLATION, "session ended")?;
+    /// assert_eq!(conn.state(), straumr_ws::State::Closing);
+    /// # Ok::<(), straumr_ws::WsError>(())
+    /// ```
+    pub fn close(&mut self, code: CloseCode, reason: &str) -> Result<(), WsError> {
+        self.writer.close(Some(code), reason)
+    }
+
+    /// As [`Connection::send_prepared`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::send_prepared`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let update = straumr_ws::PreparedMessage::text("tick");
+    /// let mut conn = straumr_ws::Connection::server();
+    /// let (_, mut sender) = conn.poll_split()?;
+    /// sender.send_prepared(&update)?;
+    /// assert_eq!(conn.output(), update.as_bytes());
+    /// # Ok::<(), straumr_ws::WsError>(())
+    /// ```
+    pub fn send_prepared(&mut self, message: &PreparedMessage) -> Result<(), WsError> {
+        self.writer.send_prepared(message)
+    }
+}

@@ -20,6 +20,7 @@ use std::{
 
 use common::{client_frame, close_payload, raw, server_frame};
 use futures_util::{SinkExt, StreamExt, stream};
+use straumr_ws::frame::ControlPayload;
 use straumr_ws::{
     AcceptPolicy, ClientHandshake, CloseCode, Connection, Error, HandshakeError, Keepalive, Limits,
     Message, PreparedMessage, WsError,
@@ -89,8 +90,13 @@ async fn test_async_tcp_echo_and_close_both_roles() {
         ws.send(vec![7u8; len]).await.unwrap();
         assert_eq!(next(&mut ws).await, Message::Binary(vec![7; len]));
     }
-    ws.send(Message::Ping(b"p".to_vec())).await.unwrap();
-    assert_eq!(next(&mut ws).await, Message::Pong(b"p".to_vec()));
+    ws.send(Message::Ping(ControlPayload::new(b"p").unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(
+        next(&mut ws).await,
+        Message::Pong(ControlPayload::new(b"p").unwrap())
+    );
     ws.close(CloseCode::NORMAL, "done").await.unwrap();
     assert!(matches!(ws.send("late").await, Err(Error::Closed)));
     assert_eq!(next(&mut ws).await, normal());
@@ -101,7 +107,7 @@ async fn test_async_tcp_echo_and_close_both_roles() {
     assert_eq!(
         control,
         [
-            Message::Ping(b"p".to_vec()),
+            Message::Ping(ControlPayload::new(b"p").unwrap()),
             Message::Close(Some((CloseCode::NORMAL, "done".into())))
         ]
     );
@@ -157,8 +163,8 @@ fn transcript(frame: Frame) -> (Vec<u8>, Vec<Message>) {
     .concat();
     let messages = vec![
         Message::text("κόσμε"),
-        Message::Ping(b"ping".to_vec()),
-        Message::Pong(vec![]),
+        Message::Ping(ControlPayload::new(b"ping").unwrap()),
+        Message::Pong(ControlPayload::default()),
         Message::Binary(vec![1, 2, 3, 4]),
         Message::Text("a".repeat(200)),
         Message::Close(Some((CloseCode::NORMAL, "bye".into()))),
@@ -235,9 +241,11 @@ async fn test_async_split_both_ways_through_a_small_pipe() {
     ) -> Vec<Message> {
         let sender = tokio::spawn(async move {
             for i in 0..100usize {
-                send.send(Message::Ping(vec![u8::try_from(i).unwrap()]))
-                    .await
-                    .unwrap();
+                send.send(Message::Ping(
+                    ControlPayload::new(&[u8::try_from(i).unwrap()]).unwrap(),
+                ))
+                .await
+                .unwrap();
                 send.send("x".repeat(i * 37)).await.unwrap();
             }
             send
@@ -285,7 +293,7 @@ async fn test_async_reader_writing_a_pong_does_not_strand_the_sender() {
     let reader = tokio::spawn(async move {
         assert_eq!(
             recv.recv().await.unwrap().unwrap(),
-            Message::Ping(b"p".to_vec())
+            Message::Ping(ControlPayload::new(b"p").unwrap())
         );
         // Dropped while the sender still waits.
         drop(recv);
@@ -948,7 +956,7 @@ async fn test_async_sink_readiness_survives_a_pong() {
     stream.set(|s| s.input = client_frame(0x9, true, b"p"));
     assert_eq!(
         recv.recv().await.unwrap().unwrap(),
-        Message::Ping(b"p".to_vec())
+        Message::Ping(ControlPayload::new(b"p").unwrap())
     );
     SinkExt::start_send_unpin(&mut send, Message::text("ab")).unwrap();
 }
@@ -1211,13 +1219,13 @@ async fn test_async_sink_readiness_survives_a_keepalive_ping() {
         .unwrap();
     assert_eq!(
         recv.recv().await.unwrap().unwrap(),
-        Message::Ping(b"a".to_vec())
+        Message::Ping(ControlPayload::new(b"a").unwrap())
     );
     assert!(timeout(Duration::from_secs(2), recv.recv()).await.is_err());
     stream.set(|s| s.input = client_frame(0x9, true, b"b"));
     assert_eq!(
         recv.recv().await.unwrap().unwrap(),
-        Message::Ping(b"b".to_vec())
+        Message::Ping(ControlPayload::new(b"b").unwrap())
     );
     SinkExt::start_send_unpin(&mut send, Message::text("x".repeat(18))).unwrap();
     stream.set(|s| s.stuck_write = false);
@@ -1583,4 +1591,30 @@ fn test_async_types_are_send() {
         assert_send(ws.finish());
     }
     let _ = futures;
+}
+
+#[tokio::test]
+async fn feed_admits_exact_wire_size_without_writing() {
+    for masked in [false, true] {
+        let (stream, _peer) = duplex(1);
+        let conn = if masked {
+            Connection::client_with_seed([5; 32])
+        } else {
+            Connection::server()
+        };
+        // Empty data, two 125-byte pieces and an empty Pong, plus client masks.
+        let limit = 2 + 2 * 127 + 2 + if masked { 4 * 4 } else { 0 };
+        let limits = Limits::new().with_send_frame(125).with_send_ahead(limit);
+        let mut ws = WebSocket::from_upgraded(stream, &[], conn.with_limits(limits));
+        ws.feed("").await.unwrap();
+        assert!(matches!(
+            once(pin!(ws.feed(vec![7; 250]))).await,
+            Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            once(pin!(ws.feed(Message::Pong(ControlPayload::default())))).await,
+            Poll::Ready(Ok(()))
+        ));
+        assert!(once(pin!(ws.feed(""))).await.is_pending());
+    }
 }

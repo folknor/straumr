@@ -1,0 +1,271 @@
+use super::lifecycle::{Phase, TransportEnd};
+use crate::{
+    CallRefusal, CloseCode, Keepalive, MessageKind, Millis, Tick,
+    frame::{FrameHeader, Opcode, apply_mask},
+};
+use core::time::Duration;
+use std::vec;
+
+use super::*;
+
+fn masked(opcode: u8, fin: bool, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let opcode = Opcode::from_u8(opcode).unwrap();
+    FrameHeader::new(opcode, fin, payload.len() as u64)
+        .with_mask([1, 2, 3, 4])
+        .encode(&mut out)
+        .unwrap();
+    let start = out.len();
+    out.extend_from_slice(payload);
+    apply_mask(&mut out[start..], [1, 2, 3, 4], 0);
+    out
+}
+
+#[test]
+fn test_ending_starts_once_and_rounds_up() {
+    let mut conn = Connection::server()
+        .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_millis(100)));
+    conn.close(CloseCode::NORMAL, "").unwrap();
+    assert_eq!(conn.close_deadline(), None);
+    assert!(!conn.ending_expired(Duration::MAX));
+    conn.start_ending(Duration::from_micros(1_500));
+    conn.start_ending(Duration::from_millis(50));
+    conn = conn.with_keepalive(Keepalive::new());
+    assert_eq!(conn.close_deadline(), Some(Millis(102)));
+    assert_eq!(conn.next_deadline(), Some(Millis(102)));
+    assert!(!conn.ending_expired(Duration::from_micros(101_999)));
+    assert!(conn.ending_expired(Duration::from_millis(102)));
+    // Observation alone must leave the late search possible.
+    conn.expire_transport();
+    assert_eq!(conn.state(), State::Closing);
+    assert!(!conn.transport_end(Drain::Abandoned));
+    conn.give_up(GiveUp::CloseTimeout);
+    assert_eq!(conn.state(), State::Closed);
+    assert!(conn.should_close_transport());
+    assert_eq!(conn.next_deadline(), None);
+    assert!(matches!(conn.poll(), Ok(Event::Closed)));
+}
+
+#[test]
+fn test_ending_without_a_timeout_never_expires() {
+    let mut conn =
+        Connection::server().with_keepalive(Keepalive::new().with_close_timeout(Duration::MAX));
+    conn.close(CloseCode::NORMAL, "").unwrap();
+    conn.start_ending(Duration::ZERO);
+    assert_eq!(conn.close_deadline(), None);
+    assert_eq!(conn.next_deadline(), None);
+    assert!(!conn.ending_expired(Duration::MAX));
+}
+
+#[test]
+fn test_ending_retains_a_saturated_deadline() {
+    let mut conn = Connection::server()
+        .with_keepalive(Keepalive::new().with_close_timeout(Duration::from_millis(1)));
+    conn.start_ending(Duration::from_millis(u64::MAX));
+    conn.start_ending(Duration::ZERO);
+    assert_eq!(conn.close_deadline(), Some(Millis(u64::MAX)));
+    assert!(conn.ending_expired(Duration::from_millis(u64::MAX)));
+}
+
+#[test]
+fn test_transport_end_distinguishes_handoff_flush_and_abandonment() {
+    let mut server = Connection::server();
+    let wire = masked(8, true, b"");
+    assert_eq!(server.feed(&wire), wire.len());
+    assert!(matches!(server.poll(), Ok(Event::Close(None))));
+    server.start_ending(Duration::ZERO);
+    assert!(!server.should_close_transport());
+    server.advance_output(usize::MAX);
+    assert!(server.should_close_transport());
+    assert_eq!(server.next_deadline(), None);
+    assert_eq!(server.close_deadline(), Some(Millis(5000)));
+    assert!(!server.transport_end(Drain::Pending));
+    assert!(server.transport_end(Drain::Drained));
+
+    let mut client = Connection::client_with_seed([1; 32]);
+    assert_eq!(client.feed(&[0x88, 0]), 2);
+    assert!(matches!(client.poll(), Ok(Event::Close(None))));
+    client.advance_output(usize::MAX);
+    assert!(!client.transport_end(Drain::Drained));
+    assert!(client.transport_end(Drain::Abandoned));
+    assert_eq!(client.on_time(Millis(7)), Ok(Tick::Nothing));
+    assert_eq!(client.on_time(Millis(5007)), Ok(Tick::Nothing));
+    assert!(client.transport_end(Drain::Drained));
+    assert!(client.should_close_transport());
+}
+
+#[test]
+fn test_write_failure_deadline_while_parsing_buffered_input() {
+    let mut conn = Connection::client_with_seed([1; 32]);
+    conn.send_text("queued").unwrap();
+    assert_eq!(conn.feed(&[0x81, 1, b'x']), 3);
+    conn.start_ending(Duration::from_millis(42));
+    assert_eq!(conn.next_deadline(), Some(Millis(5042)));
+    assert!(matches!(conn.poll(), Ok(Event::Text("x"))));
+    assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+    conn.give_up(GiveUp::Transport);
+    assert_eq!(conn.state(), State::Closed);
+    assert!(conn.should_close_transport());
+    assert_eq!(conn.next_deadline(), None);
+    assert_eq!(
+        conn.send_text("y"),
+        Err(WsError::Refused(CallRefusal::ConnectionFailed))
+    );
+    assert!(matches!(
+        conn.writer.phase,
+        Phase::Closed {
+            transport: TransportEnd::Broken,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn test_receive_streamed_and_fast_path_same_events() {
+    let frame = masked(0x1, true, "κόσμε".as_bytes());
+    let mut whole = Connection::server();
+    assert_eq!(whole.feed(&frame), frame.len());
+    assert!(matches!(whole.poll().unwrap(), Event::Text("κόσμε")));
+    let mut bytewise = Connection::server();
+    let mut got = None;
+    for b in &frame {
+        assert_eq!(bytewise.feed(core::slice::from_ref(b)), 1);
+        if let Event::Text(t) = bytewise.poll().unwrap() {
+            got = Some(std::string::String::from(t));
+        }
+    }
+    assert_eq!(got.as_deref(), Some("κόσμε"));
+}
+
+#[test]
+fn test_fragments_empty_pieces_delivered() {
+    let mut conn = Connection::server();
+    let mut wire = masked(0x1, false, b"");
+    wire.extend(masked(0x0, false, b""));
+    wire.extend(masked(0x0, true, b""));
+    wire.extend(masked(0x2, true, b""));
+    assert_eq!(conn.feed(&wire), wire.len());
+    assert!(matches!(conn.poll().unwrap(), Event::Text("")));
+    assert!(matches!(conn.poll().unwrap(), Event::Binary(b"")));
+    assert!(matches!(conn.poll().unwrap(), Event::NeedInput));
+}
+
+#[test]
+fn send_after_eof_reports_failure_without_a_close_frame() {
+    let mut conn = Connection::server();
+    conn.feed_eof();
+    assert_eq!(conn.poll().unwrap_err(), WsError::UnexpectedEof);
+    assert!(conn.output().is_empty());
+    assert_eq!(
+        conn.send_text("x"),
+        Err(WsError::Refused(CallRefusal::ConnectionFailed))
+    );
+}
+
+#[test]
+fn test_send_wrong_state_refused() {
+    let mut conn = Connection::server();
+    conn.send_text_fragment("a", false).unwrap();
+    assert!(matches!(
+        conn.send_text("b"),
+        Err(WsError::Refused(CallRefusal::FragmentInProgress {
+            kind: MessageKind::Text
+        }))
+    ));
+    assert!(matches!(
+        conn.send_binary_fragment(b"b", true),
+        Err(WsError::Refused(CallRefusal::OtherKindInProgress))
+    ));
+    conn.send_text_fragment("c", true).unwrap();
+    assert!(matches!(
+        conn.close(CloseCode::NO_STATUS, ""),
+        Err(WsError::Refused(CallRefusal::CloseCodeNotSendable))
+    ));
+    let long = "x".repeat(124);
+    assert!(matches!(
+        conn.close(CloseCode::NORMAL, &long),
+        Err(WsError::Refused(CallRefusal::ReasonTooLong))
+    ));
+    conn.close(CloseCode::NORMAL, "").unwrap();
+    assert!(matches!(
+        conn.close(CloseCode::NORMAL, ""),
+        Err(WsError::Refused(CallRefusal::CloseAlreadySent))
+    ));
+    assert!(matches!(
+        conn.send_ping(b""),
+        Err(WsError::Refused(CallRefusal::CloseAlreadySent))
+    ));
+}
+
+#[test]
+fn test_send_over_send_frame_split_into_frames() {
+    let mut conn = Connection::server().with_limits(Limits::new().with_send_frame(200));
+    conn.send_binary(&vec![7u8; 450]).unwrap();
+    let out = conn.output().to_vec();
+    let (h1, n1) = FrameHeader::decode(&out).unwrap().unwrap();
+    assert_eq!(
+        (h1.opcode, h1.fin, h1.payload_len),
+        (Opcode::Binary, false, 200)
+    );
+    let rest = &out[n1 + 200..];
+    let (h2, n2) = FrameHeader::decode(rest).unwrap().unwrap();
+    assert_eq!(
+        (h2.opcode, h2.fin, h2.payload_len),
+        (Opcode::Continuation, false, 200)
+    );
+    let (h3, _) = FrameHeader::decode(&rest[n2 + 200..]).unwrap().unwrap();
+    assert_eq!(
+        (h3.opcode, h3.fin, h3.payload_len),
+        (Opcode::Continuation, true, 50)
+    );
+}
+
+#[test]
+fn test_output_advance_compacts_written_prefix() {
+    let mut conn = Connection::server();
+    for _ in 0..100 {
+        conn.send_binary(&[0u8; 1000]).unwrap();
+    }
+    let total = conn.output().len();
+    conn.advance_output(70_000);
+    assert_eq!(conn.output().len(), total - 70_000);
+    conn.advance_output(usize::MAX);
+    assert!(conn.output().is_empty());
+}
+
+#[test]
+fn test_pong_unwritten_replaced_by_latest() {
+    let mut conn = Connection::server();
+    let mut wire = masked(0x9, true, b"one");
+    wire.extend(masked(0x9, true, b"two"));
+    assert_eq!(conn.feed(&wire), wire.len());
+    assert!(matches!(conn.poll().unwrap(), Event::Ping(b"one")));
+    assert!(matches!(conn.poll().unwrap(), Event::Ping(b"two")));
+    assert_eq!(conn.output(), [0x8A, 0x03, b't', b'w', b'o']);
+}
+
+#[test]
+fn test_reassembly_large_buffer_released_after_delivery() {
+    let mut conn = Connection::server();
+    // Two 1 MiB fragments plus one byte: the reassembly buffer grows
+    // past Limits::DEFAULT_RETAIN and must be released after delivery.
+    let payload = vec![b'a'; Limits::DEFAULT_RETAIN];
+    let mut wire = masked(0x2, false, &payload);
+    wire.extend(masked(0x0, false, &payload));
+    wire.extend(masked(0x0, true, b"z"));
+    let mut fed = 0;
+    let mut seen = false;
+    while !seen {
+        fed += conn.feed(&wire[fed..]);
+        match conn.poll().unwrap() {
+            Event::Binary(b) => {
+                assert_eq!(b.len(), 2 * payload.len() + 1);
+                seen = true;
+            }
+            Event::NeedInput => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(matches!(conn.poll().unwrap(), Event::NeedInput));
+    assert_eq!(conn.reader.msg.capacity(), 0);
+}

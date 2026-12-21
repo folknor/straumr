@@ -597,17 +597,25 @@ enum Item<'a> {
 }
 
 impl Item<'_> {
-    /// The most bytes it can take in the output queue.
+    /// Exact output space for an accepted item, including client masks.
     fn size(&self, conn: &Connection) -> usize {
-        let payload = match self {
-            Self::Prepared(m) => return m.len(),
-            Self::Message(Message::Text(t)) => t.len(),
-            Self::Message(Message::Binary(b)) => b.len(),
-            Self::Message(_) => 125,
-        };
-        let frame = usize::try_from(conn.limits().send_frame()).unwrap_or(usize::MAX);
-        let headers = (payload / frame + 1).saturating_mul(crate::frame::MAX_HEADER_LEN);
-        payload.saturating_add(headers)
+        use crate::frame::{Fragments, Opcode, header_len};
+
+        let masked = conn.role() == crate::Role::Client;
+        let control = |len: usize| len.saturating_add(header_len(len as u64, masked));
+        match self {
+            Self::Prepared(m) => m.len(),
+            Self::Message(Message::Text(t)) => {
+                Fragments::new(Opcode::Text, true, t.as_bytes(), conn.limits()).encoded_len(masked)
+            }
+            Self::Message(Message::Binary(b)) => {
+                Fragments::new(Opcode::Binary, true, b, conn.limits()).encoded_len(masked)
+            }
+            Self::Message(Message::Ping(b) | Message::Pong(b)) => control(b.as_ref().len()),
+            Self::Message(Message::Close(frame)) => {
+                control(frame.as_ref().map_or(0, |(_, reason)| 2 + reason.len()))
+            }
+        }
     }
 
     fn queue(&self, conn: &mut Connection, now: Duration) -> Result<(), WsError> {

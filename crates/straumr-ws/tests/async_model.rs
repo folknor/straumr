@@ -18,6 +18,7 @@ use std::{
     task::{Context, Poll, Wake, Waker},
 };
 
+use straumr_ws::frame::ControlPayload;
 use straumr_ws::{
     CloseCode, Connection, Event, Message, State,
     tokio::{RecvHalf, SendHalf, WebSocket},
@@ -161,7 +162,9 @@ fn run(seed: u64) {
     let outgoing: Vec<Message> = (0..rng.below(8)).map(|_| text(&mut rng)).collect();
     let mut script: VecDeque<Message> = (0..rng.below(10))
         .map(|i| match rng.below(2) {
-            0 => Message::Ping(vec![i.to_le_bytes()[0]; rng.below(126)]),
+            0 => Message::Ping(
+                ControlPayload::new(&[i.to_le_bytes()[0]; 125][..rng.below(126)]).unwrap(),
+            ),
             _ => text(&mut rng),
         })
         .collect();

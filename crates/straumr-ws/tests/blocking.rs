@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use straumr_ws::frame::ControlPayload;
 use straumr_ws::{
     AcceptPolicy, ClientHandshake, CloseCode, Connection, Error, HandshakeError, Keepalive,
     Message, OriginPolicy, WsError, blocking,
@@ -47,7 +48,10 @@ fn test_blocking_echo_round_trip_and_close() {
     ws.send_binary(&[1, 2, 3]).unwrap();
     assert_eq!(ws.read().unwrap(), Message::from(vec![1, 2, 3]));
     ws.ping(b"p").unwrap();
-    assert_eq!(ws.read().unwrap(), Message::Pong(b"p".to_vec()));
+    assert_eq!(
+        ws.read().unwrap(),
+        Message::Pong(ControlPayload::new(b"p").unwrap())
+    );
     let big = "x".repeat(300_000);
     ws.send_text(&big).unwrap();
     assert_eq!(ws.read().unwrap(), Message::Text(big));
@@ -58,7 +62,7 @@ fn test_blocking_echo_round_trip_and_close() {
     );
     assert!(matches!(ws.read(), Err(Error::Closed)));
     let seen = server.join().unwrap();
-    assert!(seen.contains(&Message::Ping(b"p".to_vec())));
+    assert!(seen.contains(&Message::Ping(ControlPayload::new(b"p").unwrap())));
     assert!(seen.contains(&Message::Close(Some((CloseCode::NORMAL, "done".into())))));
 }
 

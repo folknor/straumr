@@ -1,0 +1,427 @@
+//! Monotonic clock state, timer observations and deadline projection.
+
+use super::{Connection, GiveUp, State, recv::Reader};
+use crate::{Keepalive, Millis, Tick, WsError};
+use core::{num::NonZeroU64, time::Duration};
+
+/// Milliseconds stored offset by one so optional clock values fit in a
+/// word. Values above the representable range saturate at its endpoint.
+#[derive(Clone, Copy, Debug)]
+struct ClockMillis(NonZeroU64);
+
+impl ClockMillis {
+    fn new(time: Millis) -> Self {
+        Self(NonZeroU64::new(time.0.saturating_add(1)).expect("offset is nonzero"))
+    }
+
+    fn millis(self) -> Millis {
+        Millis(self.0.get() - 1)
+    }
+}
+
+/// A configured delay in milliseconds.
+#[derive(Clone, Copy, Debug)]
+enum Timeout {
+    Off,
+    After(ClockMillis),
+}
+
+impl Timeout {
+    fn from_duration(duration: Option<Duration>) -> Self {
+        match duration {
+            None | Some(Duration::MAX) => Self::Off,
+            Some(duration) => Self::After(ClockMillis::new(Millis::from_duration(duration))),
+        }
+    }
+
+    fn deadline(self, start: Millis) -> Option<Millis> {
+        match self {
+            Self::Off => None,
+            Self::After(delay) => Some(Millis(start.0.saturating_add(delay.millis().0))),
+        }
+    }
+}
+
+/// Once armed, the absolute deadline replaces the configured delay. It
+/// survives both a change of keepalive and a change of connection phase.
+#[derive(Clone, Copy, Debug)]
+enum CloseTimer {
+    Waiting(Timeout),
+    Running(Millis),
+}
+
+/// The connection's clock state in the caller's milliseconds. A driver
+/// can also supply the instant of a Close or failure between ticks.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Clock {
+    ping: Timeout,
+    idle: Timeout,
+    close: CloseTimer,
+    message: Timeout,
+    /// The last tick that saw new input bytes (or the first tick).
+    last_rx: Option<ClockMillis>,
+    /// Whether a keepalive Ping went out since the last input.
+    ping_sent: bool,
+    /// The message in progress, keyed by the messages received before it.
+    message_timer: ProgressTimer,
+    /// An incomplete frame header or control frame, keyed by the frames
+    /// received before it.
+    partial_timer: ProgressTimer,
+    /// The latest time seen; a clock that goes backwards is treated as no
+    /// time passing.
+    now: Millis,
+}
+
+/// A connection's timers start as [`Keepalive::new`]'s: no Ping, no idle
+/// timeout, the 5 s close timeout and the 60 s message timeout, so a
+/// connection whose peer never answers its Close, or never finishes a
+/// message, is released without any configuration.
+impl Default for Clock {
+    fn default() -> Self {
+        Self {
+            ping: Timeout::Off,
+            idle: Timeout::Off,
+            close: CloseTimer::Waiting(Timeout::from_duration(Keepalive::new().close_timeout())),
+            message: Timeout::from_duration(Keepalive::new().message_timeout()),
+            last_rx: None,
+            ping_sent: false,
+            message_timer: ProgressTimer::default(),
+            partial_timer: ProgressTimer::default(),
+            now: Millis(0),
+        }
+    }
+}
+
+impl Clock {
+    fn start_ending(&mut self, now: Duration) {
+        if let CloseTimer::Waiting(delay) = self.close {
+            // Round the start up and observations down so a fraction of a
+            // millisecond at the transition cannot shorten the wait.
+            let ms = u64::try_from(now.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX);
+            if let Some(at) = delay.deadline(Millis(ms).max(self.now)) {
+                self.close = CloseTimer::Running(at);
+            }
+        }
+    }
+
+    fn close_deadline(&self) -> Option<Millis> {
+        match self.close {
+            CloseTimer::Waiting(_) => None,
+            CloseTimer::Running(at) => Some(at),
+        }
+    }
+
+    /// Before the first tick after a sans-IO Close, project from the
+    /// latest observation without starting the timer.
+    fn next_close(&self) -> Option<Millis> {
+        match self.close {
+            CloseTimer::Waiting(delay) => delay.deadline(self.now),
+            CloseTimer::Running(at) => Some(at),
+        }
+    }
+
+    fn set(&mut self, k: Keepalive) {
+        self.ping = Timeout::from_duration(k.ping_interval());
+        self.idle = Timeout::from_duration(k.idle_timeout());
+        if let CloseTimer::Waiting(delay) = &mut self.close {
+            *delay = Timeout::from_duration(k.close_timeout());
+        }
+        self.message = Timeout::from_duration(k.message_timeout());
+    }
+}
+
+/// How long one unit of input has been in progress: a message, or a frame
+/// header or control frame. `seq` counts the units completed before it, so a
+/// unit that completes and is followed by another starts the time over.
+///
+/// [`observe`](Self::observe) is the only place the start moves, and
+/// [`deadline`](Self::deadline) asks the same question without moving it, so
+/// the tick and the deadline cannot disagree on when a unit started.
+#[derive(Clone, Copy, Debug, Default)]
+struct ProgressTimer {
+    started: Option<ClockMillis>,
+    seq: u64,
+}
+
+impl ProgressTimer {
+    /// Whether a unit that is `active`, `seq` units in, would start its time
+    /// at the next observation rather than keep the one it has.
+    const fn starts_over(&self, seq: u64) -> bool {
+        self.started.is_none() || self.seq != seq
+    }
+
+    /// Records what is in progress at `now` and tells whether it is overdue.
+    fn observe(&mut self, active: bool, seq: u64, now: Millis, limit: Timeout) -> bool {
+        if !active {
+            self.started = None;
+            return false;
+        }
+        if self.starts_over(seq) {
+            self.started = Some(ClockMillis::new(now));
+            self.seq = seq;
+        }
+        due(self.started, limit).is_some_and(|d| d <= now)
+    }
+
+    /// When the unit in progress becomes overdue, as [`observe`](Self::observe)
+    /// at `now` would start it, without recording anything.
+    fn deadline(&self, active: bool, seq: u64, now: Millis, limit: Timeout) -> Option<Millis> {
+        if !active {
+            return None;
+        }
+        let since = match self.started {
+            Some(started) if !self.starts_over(seq) => started.millis(),
+            _ => now,
+        };
+        limit.deadline(since)
+    }
+}
+
+/// The deadline of an armed timer.
+fn due(at: Option<ClockMillis>, timeout: Timeout) -> Option<Millis> {
+    timeout.deadline(at?.millis())
+}
+
+impl Connection {
+    /// Sets the keepalive and timeout rules (see [`Keepalive`]); they take
+    /// effect at the next [`on_time`](Self::on_time). A running close
+    /// deadline stays fixed.
+    ///
+    /// # Examples
+    ///
+    /// See [`on_time`](Self::on_time).
+    #[must_use]
+    pub fn with_keepalive(mut self, keepalive: Keepalive) -> Self {
+        self.clock.set(keepalive);
+        self
+    }
+
+    /// Applies the keepalive rules at `now`, the caller's monotonic time.
+    /// Call it after each read and at [`next_deadline`](Self::next_deadline);
+    /// with nothing due it does almost nothing. Any input byte since the
+    /// last call counts as activity.
+    ///
+    /// Order within one tick: a close timeout, then the idle timeout, then
+    /// the message timeout, then a keepalive Ping. Poll the input you have
+    /// before ticking: a message that completes in the buffered bytes is
+    /// not timed out.
+    ///
+    /// # Errors
+    ///
+    /// [`WsError::IdleTimeout`] (Close 1001 queued),
+    /// [`WsError::CloseTimeout`] (nothing more sent; close the transport),
+    /// [`WsError::MessageTimeout`] (Close 1008 queued). Each is returned
+    /// once; the connection is then [`State::Closed`] and later ticks
+    /// return `Ok(Tick::Nothing)`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use core::time::Duration;
+    /// use straumr_ws::{Connection, Keepalive, Millis, Tick, WsError};
+    ///
+    /// let keepalive = Keepalive::new()
+    ///     .with_ping_interval(Duration::from_secs(30))
+    ///     .with_idle_timeout(Duration::from_secs(75));
+    /// let mut conn = Connection::server().with_keepalive(keepalive);
+    /// assert_eq!(conn.on_time(Millis(0))?, Tick::Nothing);
+    /// assert_eq!(conn.next_deadline(), Some(Millis(30_000)));
+    ///
+    /// // Silence: a Ping carrying the time goes out at 30 s...
+    /// assert_eq!(conn.on_time(Millis(30_000))?, Tick::PingQueued);
+    /// assert_eq!(conn.output()[..2], [0x89, 0x08]);
+    /// // ...and at 75 s the connection gives up, queuing Close 1001.
+    /// assert_eq!(conn.on_time(Millis(75_000)), Err(WsError::IdleTimeout));
+    /// # Ok::<(), WsError>(())
+    /// ```
+    pub fn on_time(&mut self, now: Millis) -> Result<Tick, WsError> {
+        self.tick(Duration::from_millis(now.0))
+    }
+
+    /// Establish the idle baseline without judging the peer. Even a zero
+    /// timeout has to let the driver poll buffered input before it ticks.
+    pub(crate) fn start_driver(&mut self) {
+        self.clock
+            .last_rx
+            .get_or_insert(ClockMillis::new(self.clock.now));
+        if !self.is_open() {
+            self.start_ending(Duration::ZERO);
+        }
+    }
+
+    /// Drivers keep the fractional millisecond for a failure on this tick.
+    /// They check expiry against the same sample before calling this, so
+    /// the parser stays live for their late search.
+    pub(crate) fn tick(&mut self, elapsed: Duration) -> Result<Tick, WsError> {
+        let now = Millis::from_duration(elapsed).max(self.clock.now);
+        self.clock.now = now;
+        if !self.is_open() && !self.should_close_transport() {
+            self.start_ending(elapsed);
+            if self.ending_expired(elapsed) {
+                if self.state() == State::Closing {
+                    self.give_up(GiveUp::CloseTimeout);
+                    return Err(WsError::CloseTimeout);
+                }
+                // Only draining or waiting for EOF. The protocol outcome
+                // was already delivered, so there is no second error.
+                self.expire_transport();
+                straumr_diagnostics::report!(straumr_diagnostics::Event::WsCloseTimeout);
+            }
+        }
+        if self.state() == State::Closed {
+            return Ok(Tick::Nothing);
+        }
+        let clock = &mut self.clock;
+        let reader = &mut self.reader;
+        let writer = &mut self.writer;
+        if reader.arrived || clock.last_rx.is_none() {
+            reader.arrived = false;
+            clock.last_rx = Some(ClockMillis::new(now));
+            clock.ping_sent = false;
+        }
+        let is_due = |at, after| due(at, after).is_some_and(|d| d <= now);
+        if is_due(clock.last_rx, clock.idle) {
+            clock.start_ending(elapsed);
+            straumr_diagnostics::report!(straumr_diagnostics::Event::WsIdleTimeout);
+            return Err(writer.fail(WsError::IdleTimeout));
+        }
+        if progress_overdue(clock, reader, now) {
+            clock.start_ending(elapsed);
+            return Err(writer.fail(WsError::MessageTimeout));
+        }
+        if !clock.ping_sent
+            && writer.phase.state() == State::Open
+            && is_due(clock.last_rx, clock.ping)
+        {
+            // Marked as sent even when the output is full, so the deadline
+            // moves on instead of firing on every tick.
+            clock.ping_sent = true;
+            if writer.queue_ping(&now.as_u64().to_be_bytes()) {
+                return Ok(Tick::PingQueued);
+            }
+        }
+        Ok(Tick::Nothing)
+    }
+
+    /// Runs only the clocks that bound an unfinished message and an
+    /// unfinished frame header or control frame. A driver calls it
+    /// after an event, where [`on_time`](Self::on_time) would be wrong: an
+    /// application that was slow between two buffered events is not an idle
+    /// peer.
+    pub(crate) fn check_progress(&mut self, elapsed: Duration) -> Result<(), WsError> {
+        if self.state() == State::Closed || self.ending_expired(elapsed) {
+            return Ok(());
+        }
+        let now = Millis::from_duration(elapsed).max(self.clock.now);
+        self.clock.now = now;
+        if progress_overdue(&mut self.clock, &self.reader, now) {
+            self.start_ending(elapsed);
+            return Err(self.writer.fail(WsError::MessageTimeout));
+        }
+        Ok(())
+    }
+
+    /// The first Close or failure starts one deadline, including a write
+    /// failure while buffered input is still being delivered.
+    pub(crate) fn start_ending(&mut self, now: Duration) {
+        self.clock.start_ending(now);
+    }
+
+    /// Stays available to a driver through flush and shutdown, even when
+    /// there is no more work for `on_time`.
+    pub(crate) fn close_deadline(&self) -> Option<Millis> {
+        self.clock.close_deadline()
+    }
+
+    pub(crate) fn ending_expired(&self, now: Duration) -> bool {
+        self.close_deadline()
+            .is_some_and(|at| at <= Millis::from_duration(now).max(self.clock.now))
+    }
+
+    /// The earliest time at which [`on_time`](Self::on_time) has work, or
+    /// `None` when no timer is armed: sleep until then, and an idle
+    /// connection costs no CPU. A fresh connection has no deadline. Call
+    /// `on_time` after a Close or failure to start the close timer. Until
+    /// then its deadline is projected from the latest tick.
+    ///
+    /// # Examples
+    ///
+    /// See [`on_time`](Self::on_time).
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<Millis> {
+        let c = &self.clock;
+        if self.should_close_transport() {
+            return None;
+        }
+        let close = if self.is_open() {
+            c.close_deadline()
+        } else {
+            c.next_close()
+        };
+        if self.state() == State::Closed {
+            return close;
+        }
+        let ping = if !c.ping_sent && self.is_open() {
+            due(c.last_rx, c.ping)
+        } else {
+            None
+        };
+        let idle = due(c.last_rx, c.idle);
+        let r = &self.reader;
+        let message = c
+            .message_timer
+            .deadline(r.in_message(), r.messages_in, c.now, c.message);
+        let partial = c
+            .partial_timer
+            .deadline(r.in_partial(), r.frames_in, c.now, c.message);
+        [ping, idle, close, message, partial]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+}
+
+/// Whether the message in progress, or an incomplete frame header or control
+/// frame, has been so for longer than the message timeout. The message's
+/// clock runs from its first frame to its last, whatever comes between. The
+/// other starts over with every frame completed, so it catches a peer that
+/// trickles one frame and not one that keeps sending whole ones.
+fn progress_overdue(clock: &mut Clock, reader: &Reader, now: Millis) -> bool {
+    let limit = clock.message;
+    // Both are observed: each records its start even when the other is due.
+    let message = clock
+        .message_timer
+        .observe(reader.in_message(), reader.messages_in, now, limit);
+    let partial = clock
+        .partial_timer
+        .observe(reader.in_partial(), reader.frames_in, now, limit);
+    message || partial
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_progress_timer_deadline_matches_observe() {
+        let limit = Timeout::After(ClockMillis::new(Millis(10)));
+        let mut t = ProgressTimer::default();
+        // Inactive: nothing armed, and observing clears it.
+        assert_eq!(t.deadline(false, 0, Millis(5), limit), None);
+        assert!(!t.observe(false, 0, Millis(5), limit));
+        // Not yet observed: the deadline runs from now, as observe would start it.
+        assert_eq!(t.deadline(true, 0, Millis(5), limit), Some(Millis(15)));
+        assert!(!t.observe(true, 0, Millis(5), limit));
+        // Same unit: the start stays.
+        assert_eq!(t.deadline(true, 0, Millis(9), limit), Some(Millis(15)));
+        assert!(!t.observe(true, 0, Millis(14), limit));
+        assert!(t.observe(true, 0, Millis(15), limit));
+        // The next unit starts over.
+        assert_eq!(t.deadline(true, 1, Millis(20), limit), Some(Millis(30)));
+        assert!(!t.observe(true, 1, Millis(20), limit));
+        assert_eq!(t.deadline(true, 1, Millis(25), limit), Some(Millis(30)));
+        // Off never fires.
+        assert_eq!(t.deadline(true, 1, Millis(25), Timeout::Off), None);
+        assert!(!t.observe(true, 1, Millis(u64::MAX), Timeout::Off));
+    }
+}

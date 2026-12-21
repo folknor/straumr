@@ -1,0 +1,880 @@
+//! Input, incremental UTF-8 validation, borrowed and owned delivery.
+
+use super::{
+    Connection, Event, Polled, Role, Sender, State,
+    memory::{Claim, WipedText, WipedVec},
+    owned_close,
+    send::{CONTROL_MAX, Writer},
+};
+use crate::{
+    CloseCode, CloseFrame, Limits, Message, MessageKind, Received, WsError,
+    frame::{ControlPayload, FrameHeader, MAX_HEADER_LEN, Opcode, apply_mask},
+};
+
+/// Smallest input allocation.
+const INPUT_MIN: usize = 4096;
+/// Data messages at least this long are moved out of the reader by
+/// `poll_message`; shorter ones are copied, and their buffer reused.
+const MOVE_MIN: usize = 4096;
+/// A data frame whose payload is being read.
+#[derive(Clone, Copy, Debug)]
+struct Streaming {
+    kind: MessageKind,
+    fin: bool,
+    remaining: u64,
+    mask: Option<[u8; 4]>,
+    /// Position of the next payload byte within the masking key (0 to 3).
+    phase: usize,
+}
+
+/// Where the last data event's bytes are, for `detach_message`.
+#[derive(Clone, Copy, Debug)]
+enum Lent {
+    /// In the reassembly buffer.
+    Reassembled(MessageKind),
+    /// In the input buffer, at this range (single-frame fast path).
+    Input(MessageKind, usize, usize),
+}
+
+/// Input side: buffer, frame in progress, message reassembly.
+#[derive(Default)]
+pub(super) struct Reader {
+    input: WipedVec,
+    pos: usize,
+    filled: usize,
+    frame: Option<Streaming>,
+    message: Option<MessageKind>,
+    pub(super) msg: WipedVec,
+    /// A text message being reassembled: every byte in it was validated
+    /// once, as it arrived, so delivering it needs no second pass.
+    text: WipedText,
+    utf8: Utf8Stream,
+    delivered: bool,
+    /// Input arrived since the last `on_time`.
+    pub(super) arrived: bool,
+    lent: Option<Lent>,
+    pub(super) bytes_in: u64,
+    pub(super) frames_in: u64,
+    pub(super) messages_in: u64,
+    pub(super) pings_in: u64,
+    pub(super) pongs_in: u64,
+    pub(super) closes_in: u64,
+}
+
+impl Reader {
+    fn spare(&mut self, cap: usize) -> &mut [u8] {
+        if self.input.len() > cap {
+            // Grown by `feed_all`: back to the input buffer once what is
+            // unread fits it, and no more input until then.
+            let unread = self.filled - self.pos;
+            if unread > cap {
+                return &mut [];
+            }
+            // budget: input_buffer
+            let mut fresh = Vec::with_capacity(cap);
+            fresh.extend_from_slice(self.input.get(self.pos..self.filled).unwrap_or(&[]));
+            // budget: input_buffer: within the capacity just allocated
+            fresh.resize(cap, 0);
+            self.input.replace(fresh);
+            self.filled = unread;
+            self.pos = 0;
+            self.lent = None;
+        }
+        if self.filled == self.input.len() {
+            let len = self.input.len();
+            // Compacting copies the unread bytes, so it waits until half
+            // the buffer is read, or until a full buffer holds too little
+            // to parse: then input is needed and must fit. A full buffer
+            // with more unread is parsed first, never copied per event.
+            let unread = self.filled - self.pos;
+            if self.pos > 0
+                && (self.pos >= len / 2
+                    || (len >= cap && unread <= CONTROL_MAX.max(MAX_HEADER_LEN)))
+            {
+                self.input.copy_within(self.pos..self.filled, 0);
+                self.filled -= self.pos;
+                self.pos = 0;
+                // Bytes lent by the last event have moved.
+                self.lent = None;
+            } else if len < cap {
+                let grown = len.saturating_mul(2).clamp(INPUT_MIN.min(cap), cap);
+                // budget: input_buffer
+                self.input.move_to(Vec::with_capacity(grown));
+                // budget: input_buffer: within the capacity just allocated
+                self.input.fill_to(grown);
+            }
+        }
+        let filled = self.filled;
+        self.input.get_mut(filled..).unwrap_or(&mut [])
+    }
+
+    /// Moves the unread input and then `rest` into a buffer that holds
+    /// exactly them, past the input buffer's size (`feed_all`).
+    fn hold(&mut self, rest: &[u8]) {
+        let unread = self.input.get(self.pos..self.filled).unwrap_or(&[]);
+        let size = unread.len().saturating_add(rest.len());
+        // budget: caller: the slice passed to `feed_all`, held until read
+        let mut fresh = Vec::with_capacity(size);
+        fresh.extend_from_slice(unread);
+        fresh.extend_from_slice(rest);
+        self.input.replace(fresh);
+        self.filled = size;
+        self.pos = 0;
+        self.lent = None;
+        self.arrived = true;
+        self.bytes_in = self.bytes_in.saturating_add(rest.len() as u64);
+    }
+
+    /// Bytes of the message in progress.
+    fn message_len(&self) -> usize {
+        self.msg.len() + self.text.len() + usize::from(self.utf8.len)
+    }
+
+    /// Ends a text message's reassembly: its allocation goes back to `msg`
+    /// for reuse (the smaller of the two is zeroed and freed).
+    fn reclaim_text(&mut self) {
+        self.text.reclaim_into(&mut self.msg);
+        self.utf8 = Utf8Stream::default();
+    }
+    /// Whether a data message is partly received.
+    pub(super) fn in_message(&self) -> bool {
+        self.message.is_some() || self.frame.is_some()
+    }
+
+    /// Whether input is held that is not yet a whole frame header or control
+    /// frame (once everything parseable was polled).
+    pub(super) fn in_partial(&self) -> bool {
+        self.pos < self.filled
+    }
+
+    pub(super) fn buffered(&self) -> usize {
+        self.filled - self.pos
+    }
+
+    fn release_input(&mut self) {
+        self.input = WipedVec::default();
+        self.pos = 0;
+        self.filled = 0;
+        self.lent = None;
+    }
+
+    fn release_message(&mut self) {
+        self.msg = WipedVec::default();
+        self.text = WipedText::default();
+        self.utf8 = Utf8Stream::default();
+        self.delivered = false;
+        self.lent = None;
+    }
+
+    pub(super) fn release_idle(&mut self) {
+        if self.pos == self.filled {
+            self.release_input();
+        }
+        if !self.in_message() {
+            self.release_message();
+        }
+    }
+
+    pub(super) fn memory_in_use(&self) -> usize {
+        self.input.capacity() + self.msg.capacity() + self.text.capacity()
+    }
+
+    pub(super) fn wipe(&mut self) {
+        self.frame = None;
+        self.message = None;
+        self.release_input();
+        self.release_message();
+    }
+}
+
+#[derive(Default)]
+struct Utf8Stream {
+    carry: [u8; 4],
+    len: u8,
+}
+
+impl Utf8Stream {
+    /// Appends the unmasked bytes of a text message, validating each byte
+    /// once. A sequence cut at the end of `chunk` waits in `carry` for the
+    /// next chunk; it is checked as a prefix right away, so an invalid byte
+    /// fails the moment it arrives. With `complete`, nothing follows, so a
+    /// cut sequence is an error too.
+    fn push_text(
+        &mut self,
+        text: &mut WipedText,
+        chunk: &[u8],
+        complete: bool,
+    ) -> Result<(), WsError> {
+        let mut rest = chunk;
+        if self.len > 0 {
+            let have = usize::from(self.len);
+            let width = utf8_width(self.carry[0]);
+            let take = width.saturating_sub(have).min(rest.len());
+            let (head, tail) = rest.split_at(take);
+            if let Some(dst) = self.carry.get_mut(have..have + take) {
+                dst.copy_from_slice(head);
+            }
+            rest = tail;
+            let have = have + take;
+            let seq = self.carry.get(..have).unwrap_or(&[]);
+            if have < width {
+                self.len = u8::try_from(have).map_err(|_| WsError::InvalidUtf8)?;
+                return match core::str::from_utf8(seq) {
+                    Err(e) if e.error_len().is_none() && !complete => Ok(()),
+                    _ => Err(WsError::InvalidUtf8),
+                };
+            }
+            let c = core::str::from_utf8(seq).map_err(|_| WsError::InvalidUtf8)?;
+            // budget: max_message: `WipedText::grow` made the room first
+            text.push_str(c);
+            self.len = 0;
+        }
+        let cut = incomplete_tail(rest);
+        let (body, tail) = rest.split_at(rest.len() - cut);
+        let valid = core::str::from_utf8(body).map_err(|_| WsError::InvalidUtf8)?;
+        text.push_str(valid);
+        if cut > 0 {
+            match core::str::from_utf8(tail) {
+                Err(e) if e.error_len().is_none() && !complete => {}
+                _ => return Err(WsError::InvalidUtf8),
+            }
+            if let Some(dst) = self.carry.get_mut(..cut) {
+                dst.copy_from_slice(tail);
+            }
+            self.len = u8::try_from(cut).map_err(|_| WsError::InvalidUtf8)?;
+        } else if complete && self.len > 0 {
+            return Err(WsError::InvalidUtf8);
+        }
+        Ok(())
+    }
+}
+
+/// The length of the UTF-8 sequence that `lead` starts, or 0 when `lead`
+/// cannot start one.
+const fn utf8_width(lead: u8) -> usize {
+    match lead {
+        0x00..=0x7F => 1,
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => 0,
+    }
+}
+
+/// How many bytes at the end of `bytes` begin a sequence that needs more
+/// bytes than are there (0 to 3). Only the last three bytes are looked at,
+/// so the cost is constant; whether they are valid is checked separately.
+fn incomplete_tail(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    for back in 1..=len.min(3) {
+        let b = bytes.get(len - back).copied().unwrap_or(0);
+        if b & 0xC0 != 0x80 {
+            return if utf8_width(b) > back { back } else { 0 };
+        }
+    }
+    0
+}
+
+impl Connection {
+    /// Whether an input buffer is allocated, or will be needed for the rest
+    /// of a message.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn holds_input(&self) -> bool {
+        self.reader.in_message() || !self.reader.input.is_empty()
+    }
+
+    /// Copies as much of `bytes` into the input buffer as fits (at most
+    /// [`Limits::input_buffer`] bytes are buffered) and returns how many
+    /// were taken. Poll, then feed the rest: bytes past the count are not
+    /// buffered, and dropping them loses them. To hand over a whole slice
+    /// at once, use [`feed_all`](Self::feed_all).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut conn = straumr_ws::Connection::server();
+    /// assert_eq!(conn.feed(&[0x81]), 1);
+    /// ```
+    ///
+    /// A read of any size, fed in a loop with polls between:
+    ///
+    /// ```
+    /// use straumr_ws::{Connection, Event};
+    ///
+    /// // Two masked messages, 70 KiB in one read: more than the input
+    /// // buffer (64 KiB) takes at once.
+    /// let mut read = vec![0x82, 0xFF, 0, 0, 0, 0, 0, 1, 0x18, 0, 0, 0, 0, 0];
+    /// read.resize(read.len() + 70 * 1024, 7); // 70 KiB of payload
+    /// read.extend_from_slice(&[0x81, 0x82, 0, 0, 0, 0, b'h', b'i']);
+    ///
+    /// let mut conn = Connection::server();
+    /// let mut messages = 0;
+    /// let mut rest = &read[..];
+    /// while !rest.is_empty() {
+    ///     let n = conn.feed(rest);
+    ///     rest = &rest[n..];
+    ///     loop {
+    ///         match conn.poll()? {
+    ///             Event::Text(_) | Event::Binary(_) => messages += 1,
+    ///             Event::NeedInput => break,
+    ///             _ => {}
+    ///         }
+    ///     }
+    /// }
+    /// assert_eq!(messages, 2);
+    /// # Ok::<(), straumr_ws::WsError>(())
+    /// ```
+    #[must_use = "bytes beyond the returned count were not taken"]
+    pub fn feed(&mut self, mut bytes: &[u8]) -> usize {
+        let mut taken = 0;
+        let cap = self.limits.input_buffer();
+        while !bytes.is_empty() {
+            let spare = self.reader.spare(cap);
+            if spare.is_empty() {
+                break;
+            }
+            let n = spare.len().min(bytes.len());
+            spare[..n].copy_from_slice(&bytes[..n]);
+            self.reader.filled += n;
+            taken += n;
+            bytes = &bytes[n..];
+        }
+        if taken > 0 {
+            self.reader.arrived = true;
+            self.reader.bytes_in = self.reader.bytes_in.saturating_add(taken as u64);
+            // `detach_message` gives nothing once input was fed.
+            self.reader.lent = None;
+        }
+        taken
+    }
+
+    /// Takes all of `bytes`, however many: the simple way to hand over a
+    /// read. What does not fit the input buffer is held in a buffer grown
+    /// to fit it, which goes back to [`Limits::input_buffer`] once it is
+    /// read. Poll until [`Event::NeedInput`] before the next read.
+    ///
+    /// The growth is what the caller hands over, never what the peer
+    /// claims; for a hard bound on input memory, read at most
+    /// `input_buffer` bytes per read, or use [`feed`](Self::feed), which
+    /// takes only what fits. Once a Close was received or the connection
+    /// failed, nothing more is read, and the bytes are dropped.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_ws::{Connection, Event};
+    ///
+    /// // Two masked messages in one 70 KiB read: more than the input
+    /// // buffer (64 KiB).
+    /// let mut read = vec![0x82, 0xFF, 0, 0, 0, 0, 0, 1, 0x18, 0, 0, 0, 0, 0];
+    /// read.resize(read.len() + 70 * 1024, 7); // 70 KiB of payload
+    /// read.extend_from_slice(&[0x81, 0x82, 0, 0, 0, 0, b'h', b'i']);
+    ///
+    /// let mut conn = Connection::server();
+    /// conn.feed_all(&read);
+    /// let mut messages = 0;
+    /// loop {
+    ///     match conn.poll()? {
+    ///         Event::Text(_) | Event::Binary(_) => messages += 1,
+    ///         Event::NeedInput => break,
+    ///         _ => {}
+    ///     }
+    /// }
+    /// assert_eq!(messages, 2);
+    /// # Ok::<(), straumr_ws::WsError>(())
+    /// ```
+    pub fn feed_all(&mut self, bytes: &[u8]) {
+        if self.state() == State::Closed {
+            return;
+        }
+        let taken = self.feed(bytes);
+        if let Some(rest) = bytes.get(taken..).filter(|r| !r.is_empty()) {
+            self.reader.hold(rest);
+        }
+    }
+
+    /// Spare space at the end of the input buffer, for reading from a
+    /// socket without an intermediate copy; follow with
+    /// [`commit`](Self::commit). Never empty while the connection is waiting
+    /// for input.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut conn = straumr_ws::Connection::server();
+    /// let frame = [0x89, 0x80, 0, 0, 0, 0]; // masked empty Ping
+    /// conn.read_buf()[..6].copy_from_slice(&frame);
+    /// conn.commit(6);
+    /// assert!(matches!(conn.poll().unwrap(), straumr_ws::Event::Ping(b"")));
+    /// ```
+    pub fn read_buf(&mut self) -> &mut [u8] {
+        self.reader.spare(self.limits.input_buffer())
+    }
+
+    /// Records that `n` bytes were written into [`read_buf`](Self::read_buf).
+    ///
+    /// # Examples
+    ///
+    /// See [`read_buf`](Self::read_buf).
+    pub fn commit(&mut self, n: usize) {
+        let before = self.reader.filled;
+        self.reader.filled = before.saturating_add(n).min(self.reader.input.len());
+        let added = self.reader.filled - before;
+        if added > 0 {
+            self.reader.arrived = true;
+            self.reader.bytes_in = self.reader.bytes_in.saturating_add(added as u64);
+            self.reader.lent = None;
+        }
+    }
+
+    /// Records that the transport closed. Before the closing handshake
+    /// completed this is [`WsError::UnexpectedEof`] (close code 1006).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let mut conn = straumr_ws::Connection::server();
+    /// conn.feed_eof();
+    /// assert_eq!(conn.poll().unwrap_err(), straumr_ws::WsError::UnexpectedEof);
+    /// ```
+    pub fn feed_eof(&mut self) {
+        self.writer.phase.feed_eof();
+    }
+
+    /// Advances the parser and reports the next message, control frame, or
+    /// what it needs.
+    ///
+    /// # Errors
+    ///
+    /// A protocol violation fails the connection: a Close frame with the
+    /// error's [`close_code`](WsError::close_code) is queued in the output,
+    /// the error is returned once, and later polls report
+    /// [`Event::Closed`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_ws::{CloseCode, Connection, WsError};
+    ///
+    /// let mut conn = Connection::server();
+    /// // Masked text frame whose payload is the invalid byte 0xFF.
+    /// assert_eq!(conn.feed(&[0x81, 0x81, 0, 0, 0, 0, 0xFF]), 7);
+    /// assert_eq!(conn.poll().unwrap_err(), WsError::InvalidUtf8);
+    /// // The Close frame with code 1007 is ready to send.
+    /// assert_eq!(conn.output(), [0x88, 0x02, 0x03, 0xEF]);
+    /// ```
+    pub fn poll(&mut self) -> Result<Event<'_>, WsError> {
+        poll_inner(&mut self.reader, &mut self.writer, &self.limits)
+    }
+
+    /// As [`poll`](Self::poll), also returning a [`Sender`] that borrows
+    /// only the output side, so a handler can reply while it still holds
+    /// the message.
+    ///
+    /// # Errors
+    ///
+    /// As [`poll`](Self::poll).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_ws::{Connection, Event};
+    ///
+    /// let mut conn = Connection::server();
+    /// assert_eq!(conn.feed(&[0x81, 0x82, 0, 0, 0, 0, b'h', b'i']), 8); // masked "hi"
+    /// let (event, mut sender) = conn.poll_split()?;
+    /// if let Event::Text(text) = event {
+    ///     sender.send_text(text)?; // no copy of the message needed
+    /// }
+    /// assert_eq!(conn.output(), [0x81, 0x02, b'h', b'i']);
+    /// # Ok::<(), straumr_ws::WsError>(())
+    /// ```
+    pub fn poll_split(&mut self) -> Result<(Event<'_>, Sender<'_>), WsError> {
+        let Self {
+            reader,
+            writer,
+            limits,
+            ..
+        } = self;
+        let event = poll_inner(reader, writer, limits)?;
+        Ok((event, Sender { writer, limits }))
+    }
+}
+
+/// The receive state machine, over the two halves so that a [`Sender`] can
+/// borrow the writer while the event borrows the reader.
+fn poll_inner<'r>(
+    reader: &'r mut Reader,
+    writer: &mut Writer,
+    limits: &Limits,
+) -> Result<Event<'r>, WsError> {
+    reader.lent = None;
+    if reader.delivered {
+        reader.delivered = false;
+        reader.reclaim_text();
+        if reader.msg.capacity() > limits.retain() {
+            reader.msg = WipedVec::default();
+        } else {
+            reader.msg.clear();
+        }
+    }
+    if reader.pos == reader.filled {
+        // Nothing buffered: start the next read at the front, so the buffer
+        // never needs compacting. (The input buffer is bounded by its own
+        // limit and kept for the next read; `release_memory` frees it.)
+        reader.pos = 0;
+        reader.filled = 0;
+    }
+    if writer.phase.state() == State::Closed {
+        return Ok(Event::Closed);
+    }
+    {
+        loop {
+            if let Some(mut f) = reader.frame.take() {
+                let avail = reader.filled - reader.pos;
+                if f.remaining > 0 && avail == 0 {
+                    reader.frame = Some(f);
+                    if writer.phase.eof() {
+                        return Err(writer.fail(WsError::UnexpectedEof));
+                    }
+                    return Ok(Event::NeedInput);
+                }
+                let n = usize::try_from(f.remaining)
+                    .unwrap_or(usize::MAX)
+                    .min(avail);
+                let start = reader.pos;
+                f.remaining -= n as u64;
+                let complete = f.remaining == 0 && f.fin;
+                if let Some(chunk) = reader.input.get_mut(start..start + n) {
+                    if let Some(key) = f.mask {
+                        apply_mask(chunk, key, f.phase);
+                    }
+                    let claim = Claim {
+                        ahead: usize::try_from(f.remaining).unwrap_or(usize::MAX),
+                        last: f.fin,
+                        floor: limits.input_buffer(),
+                    };
+                    let max = limits.max_message();
+                    match f.kind {
+                        MessageKind::Binary => {
+                            reader
+                                .msg
+                                .grow(chunk.len(), max, claim)
+                                .map_err(|e| writer.fail(e))?;
+                            // budget: max_message: grow made room first
+                            reader.msg.extend_from_slice(chunk);
+                        }
+                        MessageKind::Text => {
+                            let need = chunk.len() + usize::from(reader.utf8.len);
+                            reader
+                                .text
+                                .grow(need, max, claim)
+                                .map_err(|e| writer.fail(e))?;
+                            reader
+                                .utf8
+                                .push_text(&mut reader.text, chunk, complete)
+                                .map_err(|e| writer.fail(e))?;
+                        }
+                    }
+                }
+                reader.pos += n;
+                f.phase = (f.phase + n) % 4;
+                if f.remaining > 0 {
+                    reader.frame = Some(f);
+                    continue;
+                }
+                if !f.fin {
+                    continue;
+                }
+                reader.message = None;
+                reader.delivered = true;
+                reader.messages_in = reader.messages_in.saturating_add(1);
+                reader.lent = Some(Lent::Reassembled(f.kind));
+                return Ok(match f.kind {
+                    MessageKind::Text => Event::Text(&reader.text),
+                    MessageKind::Binary => Event::Binary(&reader.msg),
+                });
+            }
+
+            let unread = reader.input.get(reader.pos..reader.filled).unwrap_or(&[]);
+            let (header, header_len) = match FrameHeader::decode(unread) {
+                Ok(Some(h)) => h,
+                Ok(None) if writer.phase.eof() => return Err(writer.fail(WsError::UnexpectedEof)),
+                Ok(None) => return Ok(Event::NeedInput),
+                Err(e) => return Err(writer.fail(e)),
+            };
+            // No extension is ever negotiated, so every reserved bit is an
+            // error: a compressed frame is refused from its header.
+            if header.rsv != 0 {
+                return Err(writer.fail(WsError::ReservedBits));
+            }
+            match (writer.role(), header.mask) {
+                (Role::Server, None) => return Err(writer.fail(WsError::UnmaskedFrame)),
+                (Role::Client, Some(_)) => return Err(writer.fail(WsError::MaskedFrame)),
+                _ => {}
+            }
+            if header.payload_len > limits.max_frame() {
+                return Err(writer.fail(WsError::FrameTooLarge));
+            }
+            let available = unread.len() - header_len;
+
+            if header.opcode.is_control() {
+                // At most 125 bytes: wait until the whole frame is here.
+                let len = usize::try_from(header.payload_len)
+                    .map_err(|_| writer.fail(WsError::FrameTooLarge))?;
+                if available < len {
+                    if writer.phase.eof() {
+                        return Err(writer.fail(WsError::UnexpectedEof));
+                    }
+                    return Ok(Event::NeedInput);
+                }
+                // Counted once whole: the header is decoded again on every
+                // poll until the payload is here.
+                reader.frames_in = reader.frames_in.saturating_add(1);
+                let start = reader.pos + header_len;
+                reader.pos = start + len;
+                let payload = reader.input.get_mut(start..start + len).unwrap_or(&mut []);
+                if let Some(key) = header.mask {
+                    apply_mask(payload, key, 0);
+                }
+                let payload = reader.input.get(start..start + len).unwrap_or(&[]);
+                match header.opcode {
+                    Opcode::Ping => {
+                        reader.pings_in = reader.pings_in.saturating_add(1);
+                        if writer.phase.state() == State::Open {
+                            writer.queue_pong(payload);
+                        }
+                        return Ok(Event::Ping(payload));
+                    }
+                    Opcode::Pong => {
+                        reader.pongs_in = reader.pongs_in.saturating_add(1);
+                        return Ok(Event::Pong(payload));
+                    }
+                    _ => {
+                        reader.closes_in = reader.closes_in.saturating_add(1);
+                        let frame = match parse_close(payload) {
+                            Ok(frame) => frame,
+                            Err(e) => return Err(writer.fail(e)),
+                        };
+                        writer.peer_close(frame.map(|f| f.code))?;
+                        return Ok(Event::Close(frame));
+                    }
+                }
+            }
+
+            reader.frames_in = reader.frames_in.saturating_add(1);
+            let kind = match (header.opcode, reader.message) {
+                (Opcode::Continuation, Some(kind)) => kind,
+                (Opcode::Continuation, None) => {
+                    return Err(writer.fail(WsError::UnexpectedContinuation));
+                }
+                (_, Some(_)) => return Err(writer.fail(WsError::ExpectedContinuation)),
+                (Opcode::Text, None) => MessageKind::Text,
+                (_, None) => MessageKind::Binary,
+            };
+            let total = (reader.message_len() as u64).saturating_add(header.payload_len);
+            if total > limits.max_message() {
+                return Err(writer.fail(WsError::MessageTooLarge));
+            }
+
+            if header.opcode != Opcode::Continuation
+                && header.fin
+                && available as u64 >= header.payload_len
+            {
+                // The whole single-frame message is buffered: unmask it in
+                // place and hand out a slice of the input, no copy.
+                let start = reader.pos + header_len;
+                let len = usize::try_from(header.payload_len)
+                    .map_err(|_| writer.fail(WsError::FrameTooLarge))?;
+                let end = start + len;
+                reader.pos = end;
+                let payload = reader.input.get_mut(start..end).unwrap_or(&mut []);
+                if let Some(key) = header.mask {
+                    apply_mask(payload, key, 0);
+                }
+                let payload = reader.input.get(start..end).unwrap_or(&[]);
+                // Validated once; counted and lent (for `detach_message`)
+                // only once it is valid.
+                let event = match kind {
+                    MessageKind::Text => match core::str::from_utf8(payload) {
+                        Ok(text) => Event::Text(text),
+                        Err(_) => return Err(writer.fail(WsError::InvalidUtf8)),
+                    },
+                    MessageKind::Binary => Event::Binary(payload),
+                };
+                reader.messages_in = reader.messages_in.saturating_add(1);
+                reader.lent = Some(Lent::Input(kind, start, end));
+                return Ok(event);
+            }
+
+            reader.pos += header_len;
+            if reader.message.is_none() && kind == MessageKind::Text {
+                // Reuse the binary buffer's allocation; it is empty here, so
+                // the conversion checks nothing.
+                reader.text.reuse(reader.msg.take());
+            }
+            reader.message = Some(kind);
+            // Nothing is reserved for the announced length: it is the
+            // peer's claim, so 14 bytes of header could hold a frame budget
+            // of memory. The buffer grows as payload bytes arrive, to at
+            // most eight times what arrived (see `room`).
+            let streaming = Streaming {
+                kind,
+                fin: header.fin,
+                remaining: header.payload_len,
+                mask: header.mask,
+                phase: 0,
+            };
+            // The streaming step at the top of the loop reads the payload
+            // (an empty fragment completes at once there, and may end the
+            // message).
+            reader.frame = Some(streaming);
+        }
+    }
+}
+
+/// Parses and validates a Close payload (RFC 6455 section 5.5.1).
+fn parse_close(payload: &[u8]) -> Result<Option<CloseFrame<'_>>, WsError> {
+    match payload {
+        [] => Ok(None),
+        [_] => Err(WsError::InvalidClosePayload),
+        [hi, lo, reason @ ..] => {
+            let code = CloseCode::new(u16::from_be_bytes([*hi, *lo]));
+            if !code.is_sendable() {
+                return Err(WsError::InvalidCloseCode);
+            }
+            let reason = core::str::from_utf8(reason).map_err(|_| WsError::InvalidUtf8)?;
+            Ok(Some(CloseFrame { code, reason }))
+        }
+    }
+}
+
+impl Connection {
+    /// Polls for a message, moving large allocations out of the reader.
+    pub(crate) fn poll_message(&mut self) -> Result<Polled<Message>, WsError> {
+        let event = self.poll()?;
+        match event {
+            Event::NeedInput => return Ok(Polled::NeedInput),
+            Event::Close(frame) => return Ok(Polled::Close(owned_close(frame))),
+            Event::Closed => return Ok(Polled::Closed),
+            // Large data is taken from the reader below.
+            Event::Text(t) if t.len() >= MOVE_MIN => {}
+            Event::Binary(b) if b.len() >= MOVE_MIN => {}
+            event => {
+                if let Some(message) = event.to_message() {
+                    return Ok(Polled::Message(message));
+                }
+            }
+        }
+        let r = &mut self.reader;
+        // A buffer more than half empty is copied: moving it would hand the
+        // caller memory for what the peer claimed, not for what it sent.
+        let tight = |len: usize, capacity: usize| capacity / 2 <= len;
+        let message = match r.lent.take() {
+            Some(Lent::Reassembled(MessageKind::Text)) => {
+                Message::Text(if tight(r.text.len(), r.text.capacity()) {
+                    r.text.take()
+                } else {
+                    // budget: max_message: copy only live bytes
+                    r.text.to_string()
+                })
+            }
+            Some(Lent::Reassembled(MessageKind::Binary)) => {
+                Message::Binary(if tight(r.msg.len(), r.msg.capacity()) {
+                    r.msg.take()
+                } else {
+                    // budget: max_message: copy only live bytes
+                    r.msg.to_vec()
+                })
+            }
+            Some(Lent::Input(kind, start, end)) => {
+                // budget: max_message: the delivered message, owned
+                let bytes = r.input.get(start..end).unwrap_or(&[]).to_vec();
+                match kind {
+                    // `poll` validated it, so this cannot fail.
+                    MessageKind::Text => {
+                        Message::Text(String::from_utf8(bytes).map_err(|_| WsError::InvalidUtf8)?)
+                    }
+                    MessageKind::Binary => Message::Binary(bytes),
+                }
+            }
+            None => return Ok(Polled::NeedInput),
+        };
+        Ok(Polled::Message(message))
+    }
+
+    pub(crate) fn poll_into(&mut self, into: &mut Vec<u8>) -> Result<Polled<Received>, WsError> {
+        Ok(match self.poll()? {
+            Event::Text(_) | Event::Binary(_) => match self.detach_message(into) {
+                Some(kind) => Polled::Message(Received::Data(kind)),
+                None => Polled::NeedInput,
+            },
+            Event::Close(frame) => Polled::Close(owned_close(frame)),
+            Event::NeedInput => Polled::NeedInput,
+            Event::Closed => Polled::Closed,
+            Event::Ping(data) => {
+                Polled::Message(Received::Control(Message::Ping(ControlPayload::new(data)?)))
+            }
+            Event::Pong(data) => {
+                Polled::Message(Received::Control(Message::Pong(ControlPayload::new(data)?)))
+            }
+        })
+    }
+
+    pub(crate) fn poll_close_search<T>(&mut self) -> Result<Polled<T>, WsError> {
+        Ok(match self.poll()? {
+            Event::Close(frame) => Polled::Close(owned_close(frame)),
+            Event::NeedInput => Polled::NeedInput,
+            Event::Closed => Polled::Closed,
+            _ => Polled::Discarded,
+        })
+    }
+
+    /// Moves the message the last [`poll`](Self::poll) returned
+    /// ([`Event::Text`] or [`Event::Binary`]) into `into`, clearing `into`
+    /// first, and returns its kind. A reassembled message is moved by
+    /// swapping buffers, with no copy (the connection keeps `into`'s old
+    /// allocation for the next message); a single-frame message lent from
+    /// the input buffer is copied (at most the input buffer size).
+    ///
+    /// Returns `None`, changing nothing, when the last poll returned no data
+    /// message, or when input was fed since.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use straumr_ws::{Connection, Event, MessageKind};
+    ///
+    /// let mut conn = Connection::server();
+    /// assert_eq!(conn.feed(&[0x81, 0x82, 0, 0, 0, 0, b'h', b'i']), 8); // masked "hi"
+    /// assert!(matches!(conn.poll()?, Event::Text(_)));
+    /// let mut owned = Vec::new();
+    /// assert_eq!(conn.detach_message(&mut owned), Some(MessageKind::Text));
+    /// assert_eq!(owned, b"hi");
+    /// assert_eq!(conn.detach_message(&mut owned), None); // already taken
+    /// # Ok::<(), straumr_ws::WsError>(())
+    /// ```
+    pub fn detach_message(&mut self, into: &mut Vec<u8>) -> Option<MessageKind> {
+        let r = &mut self.reader;
+        let lent = r.lent.take()?;
+        into.clear();
+        match lent {
+            Lent::Reassembled(MessageKind::Text) => {
+                let text = r.text.take().into_bytes();
+                // `into` was cleared, so it is valid UTF-8 and the text
+                // buffer goes on in the caller's allocation.
+                r.text.reuse(core::mem::replace(into, text));
+                Some(MessageKind::Text)
+            }
+            Lent::Reassembled(kind) => {
+                r.msg.swap(into);
+                Some(kind)
+            }
+            Lent::Input(kind, start, end) => {
+                // budget: max_message: the delivered message, into the caller's buffer
+                into.extend_from_slice(r.input.get(start..end).unwrap_or(&[]));
+                Some(kind)
+            }
+        }
+    }
+}

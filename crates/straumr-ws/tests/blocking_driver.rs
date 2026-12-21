@@ -13,6 +13,7 @@ use std::{
 };
 
 use common::{client_frame, close_payload, server_frame};
+use straumr_ws::frame::ControlPayload;
 use straumr_ws::{
     ClientHandshake, CloseCode, Connection, Error, Keepalive, Limits, Message, WsError, WsUrl,
     blocking::{self, WebSocket},
@@ -111,7 +112,7 @@ fn test_blocking_every_cut_of_a_transcript() {
                 got,
                 [
                     Message::text("κόσμε"),
-                    Message::Ping(b"ping".to_vec()),
+                    Message::Ping(ControlPayload::new(b"ping").unwrap()),
                     Message::Binary(vec![1, 2, 3, 4]),
                     Message::Close(Some((CloseCode::NORMAL, "bye".into()))),
                 ],
@@ -219,7 +220,10 @@ fn test_blocking_failed_reply_does_not_cost_a_message() {
     let mut script = Script::reads([wire]);
     script.then = Some(io::ErrorKind::BrokenPipe);
     let mut ws = server(script);
-    assert_eq!(ws.read().unwrap(), Message::Ping(b"p".to_vec()));
+    assert_eq!(
+        ws.read().unwrap(),
+        Message::Ping(ControlPayload::new(b"p").unwrap())
+    );
     assert_eq!(ws.read().unwrap(), Message::text("last words"));
     assert!(ws.read().unwrap().is_close());
     match ws.read().unwrap_err() {
@@ -236,7 +240,10 @@ fn test_blocking_failed_reply_does_not_cost_a_message() {
         .reads
         .push_back(Err(io::Error::other("read after the failure")));
     let mut ws = server(script);
-    assert_eq!(ws.read().unwrap(), Message::Ping(b"p".to_vec()));
+    assert_eq!(
+        ws.read().unwrap(),
+        Message::Ping(ControlPayload::new(b"p").unwrap())
+    );
     match ws.read().unwrap_err() {
         Error::Io(e) => assert_eq!(e.kind(), io::ErrorKind::BrokenPipe),
         e => panic!("{e}"),
@@ -254,7 +261,10 @@ fn test_blocking_timed_out_write_resumes() {
     let error = ws.send_text(&"w".repeat(50)).unwrap_err();
     assert!(error.is_timeout());
     // A reply that cannot be written yet does not hold back the Ping.
-    assert_eq!(ws.read().unwrap(), Message::Ping(b"p".to_vec()));
+    assert_eq!(
+        ws.read().unwrap(),
+        Message::Ping(ControlPayload::new(b"p").unwrap())
+    );
     ws.get_mut().then = None;
     ws.flush().unwrap();
     assert_eq!(

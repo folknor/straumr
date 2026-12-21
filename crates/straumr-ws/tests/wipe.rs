@@ -122,6 +122,18 @@ fn test_freed_buffers_hold_no_message_bytes() {
     conn.wipe();
     drop(conn);
 
+    // Dropping a live connection also wipes the input, pending output,
+    // and a reassembled message, even without an explicit wipe.
+    let mut live = Connection::server();
+    live.feed_all(&fragmented);
+    assert!(matches!(live.poll(), Ok(Event::Text(text)) if text == big));
+    live.send_text(&small).unwrap();
+    drop(live);
+    let mut live = Connection::server();
+    live.feed_all(&single);
+    assert!(matches!(live.poll(), Ok(Event::Text(_))));
+    drop(live);
+
     ARMED.store(false, Ordering::SeqCst);
     assert_eq!(
         FOUND.load(Ordering::SeqCst),
