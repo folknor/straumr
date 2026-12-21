@@ -309,6 +309,9 @@ fn timeouts() {
         }
     });
     let silent = serve(|_s| thread::sleep(LIMIT));
+    // Roots of the test's own, so no host trust store (Windows has no root
+    // bundle file) decides the outcome before the proxy is reached.
+    let (_, policy) = identity(&[]);
     for route in [
         format!("http://{slow}"),
         format!("http://{silent}"),
@@ -316,7 +319,9 @@ fn timeouts() {
         format!("https://{silent}"),
     ] {
         let start = Instant::now();
-        let c = through(&[&route]).with_timeout(Duration::from_millis(400));
+        let c = through(&[&route])
+            .with_proxy_tls(policy.clone())
+            .with_timeout(Duration::from_millis(400));
         let e = c.connect_blocking(&at(origin)).unwrap_err();
         assert!(matches!(e, Error::Timeout), "{route} {e:?}");
         assert!(start.elapsed() < Duration::from_secs(4));
@@ -367,6 +372,8 @@ fn bytes_after_the_reply_belong_to_the_tunnel() {
 #[test]
 fn a_proxy_that_fails_tls_after_answering_is_final() {
     let origin = greeter();
+    // As in `timeouts`: the handshake must be what fails, not the host's roots.
+    let (_, policy) = identity(&[]);
     for reply in [
         &[21, 3, 3, 0, 2, 2, 40][..],
         &[22, 3],
@@ -377,7 +384,7 @@ fn a_proxy_that_fails_tls_after_answering_is_final() {
             drop(s.read(&mut hello));
             drop(s.write_all(reply));
         });
-        let c = through(&[&format!("https://{addr}"), "direct"]);
+        let c = through(&[&format!("https://{addr}"), "direct"]).with_proxy_tls(policy.clone());
         let e = c.connect_blocking(&at(origin)).unwrap_err();
         let expected = matches!(
             e,

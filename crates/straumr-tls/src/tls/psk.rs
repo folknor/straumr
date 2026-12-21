@@ -108,8 +108,7 @@ use super::limits::{MAX_EXTERNAL_PSK_IDENTITY_LEN, MAX_EXTERNAL_PSK_LEN, MIN_EXT
 /// let psk = ExternalPsk::new(b"device-17".to_vec(), vec![0x5au8; 32]).unwrap();
 /// assert_eq!(psk.identity(), b"device-17");
 /// assert_eq!(psk.hash(), HashAlg::Sha256);
-/// let cfg = Config::builder().external_psk(psk).build().unwrap();
-/// assert_eq!(cfg.external_psks.len(), 1);
+/// let _cfg = Config::builder().external_psk(psk).build().unwrap();
 /// // Too short to hold 128 bits of entropy (RFC 9257 §6):
 /// assert!(ExternalPsk::new(b"device-17".to_vec(), b"hunter2".to_vec()).is_err());
 /// ```

@@ -207,6 +207,14 @@ impl Server {
                 poller.stopping();
             }
         });
+        // An evicted connection that waits on the poller runs again and sees
+        // that it is closing, whether or not its shut socket reads as ready.
+        let told = Arc::downgrade(&poller);
+        self.events.stop.on_evict(move |id| {
+            if let Some(poller) = told.upgrade() {
+                poller.notify(id);
+            }
+        });
         let worker = Arc::new(Worker {
             poller: std::sync::Arc::<_>::clone(&poller),
             app: self.app,

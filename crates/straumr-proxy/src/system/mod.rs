@@ -9,7 +9,8 @@ pub(crate) mod cfnetwork;
 mod macos;
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
 mod posix;
-#[cfg(any(unix, test, all(feature = "pac", not(windows))))]
+// The Windows test build needs it only for the WPAD tests.
+#[cfg(any(unix, all(feature = "pac", any(test, not(windows)))))]
 pub(crate) mod process;
 #[cfg(windows)]
 pub(crate) mod winhttp;

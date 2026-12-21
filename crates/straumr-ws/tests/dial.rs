@@ -421,7 +421,9 @@ fn test_deadline_at_each_stage() {
     let secure = format!("wss://{silent}/");
     for (url, dialer, stage) in [
         (&local, Dialer::new(), Stage::Upgrade),
-        (&secure, Dialer::new(), Stage::Tls),
+        // Roots of the test's own, so that no host trust store (Windows has
+        // no root bundle file) fails the dial before the handshake waits.
+        (&secure, Dialer::new().with_tls(policy.clone()), Stage::Tls),
         (
             &local,
             Dialer::new().with_connector(Arc::new(Stuck)),

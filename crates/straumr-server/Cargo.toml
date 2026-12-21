@@ -12,6 +12,7 @@ straumr-diagnostics = { workspace = true, features = ["observer"] }
 straumr-test-support.workspace = true
 straumr-ws = { workspace = true, features = ["tokio"] }
 straumr-tls = { workspace = true }
+socket2.workspace = true
 
 [features]
 default = []

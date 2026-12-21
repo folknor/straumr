@@ -446,6 +446,10 @@ mod arm {
             // `inc32` advances only the rightmost 32 bits, so counter `i` is
             // `hi ‖ (lo + i mod 2³²)` - no serial dependency chain.
             let ctr_hi = ctr & !0xffff_ffffu128;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "inc32 keeps the low 32 bits"
+            )]
             let ctr_lo = ctr as u32;
             let mut blk: u32 = 0;
 
@@ -456,7 +460,7 @@ mod arm {
             // group's raw keystream.
             let mut b = [vdupq_n_u8(0); 8];
             while off < n {
-                for bj in b.iter_mut() {
+                for bj in &mut b {
                     let cb = (ctr_hi | ctr_lo.wrapping_add(blk) as u128).to_be_bytes();
                     *bj = vld1q_u8(cb.as_ptr());
                     blk = blk.wrapping_add(1);
@@ -474,7 +478,7 @@ mod arm {
                 let mut hi = zero;
                 for r in 0..NR - 1 {
                     let k = rk(round_keys, r);
-                    for bj in b.iter_mut() {
+                    for bj in &mut b {
                         *bj = vaesmcq_u8(vaeseq_u8(*bj, k));
                     }
                     // One PMULL pair of the aggregated 8-block GHASH per AES
@@ -490,7 +494,7 @@ mod arm {
                 }
                 let k = rk(round_keys, NR - 1);
                 let last = rk(round_keys, NR);
-                for bj in b.iter_mut() {
+                for bj in &mut b {
                     *bj = veorq_u8(vaeseq_u8(*bj, k), last);
                 }
                 if hash {
@@ -505,7 +509,7 @@ mod arm {
             }
             // Flush the lag: the last output group is still unhashed.
             if encrypt && n != 0 {
-                acc = ghash_group8::<true>(acc, &h, base.add(n - 128));
+                acc = ghash_group8(acc, &h, base.add(n - 128));
             }
 
             let mut out = [0u8; 16];

@@ -93,7 +93,8 @@ mod tests {
             "NOTICE revision"
         );
         assert!(notice.contains(digest), "NOTICE digest");
-        let generator = include_str!("public_suffix_list.py");
+        // A checkout may turn the line ends into CRLF (Git on Windows does).
+        let generator = include_str!("public_suffix_list.py").replace("\r\n", "\n");
         let pin = format!("\"{digest}\":\n        \"{revision}\"");
         assert!(generator.contains(&pin), "generator pin");
     }

@@ -11,6 +11,9 @@ use std::{
 use straumr_tls::{TlsStream, tls::Connection};
 
 const LONG: Duration = crate::clock::MAX_OS_TIMEOUT;
+/// How often a TLS head read on Windows looks for a stop or an eviction: the
+/// default of the plain head reads' `head_read_slice`.
+const WOKEN_POLL: Duration = Duration::from_millis(100);
 
 /// One TLS operation can take many socket operations, and a read can write.
 /// They all share the deadline `end`, so a trickling peer gains nothing.
@@ -52,6 +55,24 @@ impl Read for Wire {
                 #[cfg(not(any(unix, windows)))]
                 let received = (&*self.socket).read(buf);
                 received?
+            }
+            // A stop or an eviction shuts no socket of a TLS head reader on
+            // Windows (see `Entry::wake`), so the read wakes up now and then
+            // to look.
+            None if cfg!(windows) && self.slot.as_ref().is_some_and(|s| s.reading_head()) => {
+                let slot = self.slot.as_ref();
+                crate::clock::socket_attempt(
+                    || {
+                        if slot.is_some_and(|s| s.woken()) {
+                            return Err(ErrorKind::ConnectionAborted.into());
+                        }
+                        Ok(self.end.left((self.clock)())?.min(WOKEN_POLL))
+                    },
+                    |budget| {
+                        self.socket.set_read_timeout(Some(budget))?;
+                        Ok((&*self.socket).read(buf))
+                    },
+                )?
             }
             None => self.bounded(TcpStream::set_read_timeout, |mut s| s.read(buf))?,
         };

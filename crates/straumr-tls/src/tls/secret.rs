@@ -19,11 +19,13 @@ use crate::zeroize::{Zeroize, ZeroizeOnDrop};
 /// use straumr_tls::tls::{Config, Secret32};
 ///
 /// let key: Secret32 = [0x42u8; 32].into();
-/// let cfg = Config::builder().ticket_key(key.clone()).build().unwrap();
-/// assert_eq!(cfg.ticket_key, Some(key));
+/// assert_eq!(key, Secret32::new([0x42u8; 32]));
+/// assert_eq!(format!("{key:?}"), "Secret32([REDACTED])");
+/// let cfg = Config::builder().ticket_key(key).build().unwrap();
+/// assert!(cfg.has_ticket_key());
 /// // Or straight from the array:
 /// let cfg = Config::builder().ticket_key([0x42u8; 32]).build().unwrap();
-/// assert_eq!(format!("{:?}", cfg.ticket_key), "Some(Secret32([REDACTED]))");
+/// assert!(cfg.has_ticket_key());
 /// ```
 ///
 /// Passing an array literal or a stack array copies it: the caller's copy is

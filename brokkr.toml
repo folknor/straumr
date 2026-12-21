@@ -56,6 +56,48 @@ parallel = { budget = "cores" }
 # straumr-tls's `build_stays_within_sandy_bridge` holds them to it.
 env = { STRAUMR_NATIVE_BUILD = "1" }
 
+# The parallel lane above cannot run doctests (they live in cargo's `--doc`
+# pseudo-target), so this entry runs them, with the same build as "all":
+# a doctest that stops compiling fails the gate rather than CI.
+[[check]]
+name = "doctests"
+doc_only = true
+packages = [
+    "straumr-diagnostics",
+    "straumr-family-tests",
+    "straumr-http",
+    "straumr-http-core",
+    "straumr-proxy",
+    "straumr-server",
+    "straumr-sftp",
+    "straumr-test-support",
+    "straumr-tls",
+    "straumr-ws",
+]
+features = [
+    "straumr-diagnostics/observer", "straumr-diagnostics/log",
+    "straumr-http/blocking", "straumr-http/high-level-client", "straumr-http/webpki-roots",
+    "straumr-http/native-roots", "straumr-http/system-trust",
+    "straumr-http/tokio", "straumr-http/public-suffix",
+    "straumr-http-core/client",
+    "straumr-proxy/http-connector", "straumr-proxy/tokio", "straumr-proxy/pac",
+    "straumr-proxy/webpki-roots", "straumr-proxy/native-roots",
+    "straumr-proxy/system-trust", "straumr-proxy/public-suffix",
+    "straumr-server/web", "straumr-server/tokio", "straumr-server/tls",
+    "straumr-server/json", "straumr-server/form", "straumr-server/multipart",
+    "straumr-server/files", "straumr-server/compression",
+    "straumr-server/stub",
+    "straumr-sftp/tokio",
+    "straumr-tls/ureq",
+    "straumr-tls/webpki-roots", "straumr-tls/native-roots",
+    "straumr-tls/system-trust", "straumr-tls/tokio",
+    "straumr-tls/futures-io", "straumr-tls/public-suffix",
+    "straumr-ws/tokio", "straumr-ws/dial", "straumr-ws/webpki-roots",
+    "straumr-ws/native-roots", "straumr-ws/system-trust",
+    "straumr-ws/public-suffix",
+]
+env = { STRAUMR_NATIVE_BUILD = "1" }
+
 # Exercise dispatch and record round trips under both runtime masks on the host.
 [[check]]
 name = "tls-portable-cpu"
@@ -231,9 +273,59 @@ packages = ["straumr-tls"]
 features = ["ureq"]
 no_default_features = true
 
-# No sweep for other targets (Windows, AArch64, macOS): the owner does not
-# want them checked on every run. Type-check them by hand when that code
-# changes.
+# Other targets are not checked on every run: the owner does not want them
+# there. They are `when = "off"` so `brokkr clippy --sweep NAME` type-checks
+# them by hand when that code changes. AArch64 uses the musl target because
+# that is the one installed here; the code under test is the same.
+[[lint_sweep]]
+name = "windows"
+target = "x86_64-pc-windows-msvc"
+when = "off"
+
+# Windows with every feature of "all", the shape its CI tests run.
+[[lint_sweep]]
+name = "windows-all"
+target = "x86_64-pc-windows-msvc"
+when = "off"
+packages = [
+    "straumr-diagnostics",
+    "straumr-family-tests",
+    "straumr-http",
+    "straumr-http-core",
+    "straumr-proxy",
+    "straumr-server",
+    "straumr-sftp",
+    "straumr-test-support",
+    "straumr-tls",
+    "straumr-ws",
+]
+features = [
+    "straumr-diagnostics/observer", "straumr-diagnostics/log",
+    "straumr-http/blocking", "straumr-http/high-level-client", "straumr-http/webpki-roots",
+    "straumr-http/native-roots", "straumr-http/system-trust",
+    "straumr-http/tokio", "straumr-http/public-suffix",
+    "straumr-http-core/client",
+    "straumr-proxy/http-connector", "straumr-proxy/tokio", "straumr-proxy/pac",
+    "straumr-proxy/webpki-roots", "straumr-proxy/native-roots",
+    "straumr-proxy/system-trust", "straumr-proxy/public-suffix",
+    "straumr-server/web", "straumr-server/tokio", "straumr-server/tls",
+    "straumr-server/json", "straumr-server/form", "straumr-server/multipart",
+    "straumr-server/files", "straumr-server/compression",
+    "straumr-server/stub",
+    "straumr-sftp/tokio",
+    "straumr-tls/ureq",
+    "straumr-tls/webpki-roots", "straumr-tls/native-roots",
+    "straumr-tls/system-trust", "straumr-tls/tokio",
+    "straumr-tls/futures-io", "straumr-tls/public-suffix",
+    "straumr-ws/tokio", "straumr-ws/dial", "straumr-ws/webpki-roots",
+    "straumr-ws/native-roots", "straumr-ws/system-trust",
+    "straumr-ws/public-suffix",
+]
+
+[[lint_sweep]]
+name = "aarch64"
+target = "aarch64-unknown-linux-musl"
+when = "off"
 
 [[script_check]]
 name = "workspace"

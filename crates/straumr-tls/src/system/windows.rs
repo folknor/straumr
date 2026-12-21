@@ -8,7 +8,9 @@ use super::{
     Extra,
     decide::{self, Report, code, trust},
 };
+use crate::signature_registry::SignaturePolicy;
 use crate::tls::{AlertDescription, CertificateVerifier, PeerCertificates};
+use crate::x509::{Certificate, OcspCertStatus, OcspCheckOptions, OcspResponse, Time};
 use alloc::vec::Vec;
 use core::{
     ffi::c_void,
@@ -115,8 +117,36 @@ pub(super) fn check(
             policy: report.policy,
             status: report.status,
         });
+        return verdict;
+    }
+    // CryptoAPI need not consult the stapled response at all: a revoked one
+    // has been seen to pass. So a staple that the leaf's issuer on the path
+    // Windows chose signed, and that says revoked, refuses here. It can only
+    // turn an accept into a refusal; anything it cannot read is Windows' call.
+    if let Some(staple) = staple
+        && let Some(issuer) = path.leaf_issuer()
+        && stapled_revoked(&chain[0], &issuer, staple, time)
+    {
+        return Err(AlertDescription::CERTIFICATE_REVOKED);
     }
     verdict
+}
+
+/// Whether `staple`, signed for `issuer`, says `leaf` is revoked.
+fn stapled_revoked(leaf: &[u8], issuer: &[u8], staple: &[u8], time: Option<&Time>) -> bool {
+    let (Ok(leaf), Ok(issuer), Ok(response)) = (
+        Certificate::from_der(leaf.to_vec()),
+        Certificate::from_der(issuer.to_vec()),
+        OcspResponse::from_der(staple.to_vec()),
+    ) else {
+        return false;
+    };
+    let policy = SignaturePolicy::default();
+    let options = OcspCheckOptions::new(&policy).with_time(time);
+    matches!(
+        response.check_for_cert_with_options(&leaf, &issuer, &options),
+        Ok(OcspCertStatus::Revoked { .. })
+    )
 }
 
 fn size_u32<T>() -> u32 {
@@ -294,6 +324,29 @@ impl Path {
             Err(FAILED)
         } else {
             Ok(status.dwError)
+        }
+    }
+
+    /// The certificate that issued the leaf on the first path, if there is
+    /// one.
+    fn leaf_issuer(&self) -> Option<Vec<u8>> {
+        // SAFETY: as in `report`: the context lives as long as `self`, every
+        // pointer is null-checked and the counts belong to their arrays.
+        unsafe {
+            let context = self.0.as_ref();
+            if context.rgpChain.is_null() || context.cChain == 0 {
+                return None;
+            }
+            let simple = (*context.rgpChain).as_ref()?;
+            if simple.rgpElement.is_null() || simple.cElement < 2 {
+                return None;
+            }
+            let element = (*simple.rgpElement.add(1)).as_ref()?;
+            let cert = element.pCertContext.as_ref()?;
+            if cert.pbCertEncoded.is_null() {
+                return None;
+            }
+            Some(slice::from_raw_parts(cert.pbCertEncoded, cert.cbCertEncoded as usize).to_vec())
         }
     }
 

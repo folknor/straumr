@@ -62,7 +62,7 @@ pub(super) unsafe fn compress256_blocks(h: &mut [u32; 8], data: &[u8]) {
     }
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        arm::compress256_blocks(h, data)
+        arm::compress256_blocks(h, data);
     }
 }
 
@@ -135,7 +135,7 @@ pub(super) unsafe fn compress_sha1_blocks(h: &mut [u32; 5], data: &[u8]) {
     }
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        arm::compress_sha1_blocks(h, data)
+        arm::compress_sha1_blocks(h, data);
     }
 }
 

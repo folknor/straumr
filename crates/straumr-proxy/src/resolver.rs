@@ -594,11 +594,17 @@ mod tests {
                 "http://a.x/",
                 "http://p:1",
             ),
-            // Uppercase first, and an empty value is no value.
+            // Uppercase first, and an empty value is no value. Windows names
+            // are case-insensitive, so there the first spelling listed wins
+            // (its own environment block cannot hold both).
             (
                 &[("http_proxy", "low:1"), ("HTTP_PROXY", "up:1")],
                 "http://a.x/",
-                "http://up:1",
+                if cfg!(windows) {
+                    "http://low:1"
+                } else {
+                    "http://up:1"
+                },
             ),
             (
                 &[("http_proxy", "low:1"), ("HTTP_PROXY", "")],
@@ -606,7 +612,9 @@ mod tests {
                 "http://low:1",
             ),
             (&[("HTTP_PROXY", "  ")], "http://a.x/", "direct"),
-            // A request header cannot choose the proxy of a CGI program.
+            // A request header cannot choose the proxy of a CGI program. On
+            // Windows `http_proxy` is the same variable as the header's, so
+            // a CGI program there takes neither.
             (
                 &[("HTTP_PROXY", "evil:1"), ("REQUEST_METHOD", "GET")],
                 "http://a.x/",
@@ -619,7 +627,11 @@ mod tests {
                     ("REQUEST_METHOD", "GET"),
                 ],
                 "http://a.x/",
-                "http://ok:1",
+                if cfg!(windows) {
+                    "direct"
+                } else {
+                    "http://ok:1"
+                },
             ),
             (
                 &[("HTTPS_PROXY", "p:1"), ("no_proxy", "a.x,10.0.0.0/8")],

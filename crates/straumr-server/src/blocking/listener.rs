@@ -64,9 +64,13 @@ struct Entry {
 impl Entry {
     fn wake(&self, force: bool) {
         // Wake a TLS reader but let it send close_notify. Blocking head
-        // reads also recheck the registry between timed slices. Winsock
-        // uses a full shutdown because half shutdown can fail there.
-        let how = if self.tls && !force && !cfg!(windows) {
+        // reads also recheck the registry between timed slices. A shutdown
+        // wakes no reader on Winsock, and a full one would forbid the
+        // goodbye, so there a TLS head read finds out between its slices.
+        let how = if self.tls && !force {
+            if cfg!(windows) {
+                return;
+            }
             Shutdown::Read
         } else {
             Shutdown::Both
@@ -92,7 +96,15 @@ struct Shared {
     /// Told of every stop, outside the registry lock.
     #[cfg(feature = "web")]
     on_stop: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Told of every eviction by connection id, outside the registry lock.
+    /// A shut socket wakes no readiness wait on Windows, so a connection
+    /// parked there has to be handed back by the one who parked it.
+    #[cfg(feature = "web")]
+    on_evict: Mutex<Option<EvictHook>>,
 }
+
+#[cfg(feature = "web")]
+type EvictHook = Arc<dyn Fn(u64) + Send + Sync>;
 
 /// May outlive the server, including after a fatal accept error.
 #[derive(Clone, Default)]
@@ -194,24 +206,50 @@ impl ShutdownHandle {
             .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
     }
 
+    /// Run `hook` with the id of every evicted connection, after its socket
+    /// has been woken.
+    #[cfg(feature = "web")]
+    pub(crate) fn on_evict(&self, hook: impl Fn(u64) + Send + Sync + 'static) {
+        *self
+            .0
+            .on_evict
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
+    }
+
     /// Make sure that `wanted` connections between requests are closing.
     fn evict(&self, wanted: usize) -> usize {
-        let mut count = 0;
+        let mut evicted = Vec::new();
         let mut state = self.lock();
         let leaving = state.active.values().filter(|e| e.evicted).count();
         for _ in leaving..wanted {
-            let idle = state.active.values_mut().filter(|e| !e.evicted);
-            let Some(entry) = idle
-                .filter(|e| e.idle.is_some())
-                .min_by_key(|entry| entry.idle)
+            let idle = state.active.iter_mut().filter(|(_, e)| !e.evicted);
+            let Some((&id, entry)) = idle
+                .filter(|(_, e)| e.idle.is_some())
+                .min_by_key(|(_, entry)| entry.idle)
             else {
                 break;
             };
             entry.evicted = true;
             entry.wake(false);
-            count += 1;
+            evicted.push(id);
         }
-        count
+        drop(state);
+        #[cfg(feature = "web")]
+        {
+            let hook = self
+                .0
+                .on_evict
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                for &id in &evicted {
+                    hook(id);
+                }
+            }
+        }
+        evicted.len()
     }
 
     pub fn active(&self) -> usize {

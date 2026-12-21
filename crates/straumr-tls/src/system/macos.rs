@@ -204,7 +204,7 @@ impl CertificateVerifier for Verifier {
             // Security.framework reports the primary failure as an OSStatus.
             Err(match error.map(|error| CFErrorGetCode(error.0)) {
                 Ok(-67818 | -67819) => AlertDescription::CertificateExpired,
-                Ok(-67820) => AlertDescription::CertificateRevoked,
+                Ok(-67820) => AlertDescription::CERTIFICATE_REVOKED,
                 Ok(-67843 | -25318) => AlertDescription::UNKNOWN_CA,
                 _ => FAILED,
             })

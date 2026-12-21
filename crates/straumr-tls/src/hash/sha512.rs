@@ -985,7 +985,7 @@ mod tests {
             }
             let sw = hw;
             let mut block = [0u8; 128];
-            for b in block.iter_mut() {
+            for b in &mut block {
                 *b = (next() >> 24) as u8;
             }
             let mut a = sw;

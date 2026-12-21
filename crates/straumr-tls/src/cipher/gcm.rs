@@ -579,6 +579,8 @@ pub type Aes256Gcm = Gcm<super::Aes256>;
 mod tests {
     use super::*;
     use crate::cipher::Aes128;
+    // Only the x86 wide-kernel tests name it unqualified.
+    #[cfg(target_arch = "x86_64")]
     use crate::cipher::Aes256;
     use crate::test_util::from_hex;
 

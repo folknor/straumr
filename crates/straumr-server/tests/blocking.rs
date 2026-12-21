@@ -364,7 +364,16 @@ fn test_tcp_backpressure_ends_the_response_write() {
             })
             .unwrap();
     });
-    let mut stream = connect(addr);
+    // A small, fixed receive window. Windows tunes its own up to 16 MiB,
+    // which with the sender's backlog takes the whole body in, and then the
+    // write never waits at all.
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    socket.set_recv_buffer_size(64 * 1024).unwrap();
+    socket.connect(&addr.into()).unwrap();
+    let mut stream = TcpStream::from(socket);
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
     stream.write_all(GET).unwrap();
     // Require actual body progress before withholding further window space.
     assert!(head(&mut stream).starts_with(b"HTTP/1.1 200 "));

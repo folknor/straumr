@@ -41,6 +41,9 @@ fn accept_addr(peer: &mut Peer) -> std::net::SocketAddr {
     }
 }
 fn bound(s: TcpStream) -> TcpStream {
+    // A socket accepted from the non-blocking listener is non-blocking too
+    // on Windows (Unix does not pass the mode on).
+    s.set_nonblocking(false).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
     s.set_write_timeout(Some(Duration::from_secs(4))).unwrap();
     s

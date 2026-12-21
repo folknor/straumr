@@ -291,10 +291,27 @@ fn interop_curl_and_node() {
     if !straumr_test_support::has_peer("node") || !straumr_test_support::has_peer("curl") {
         return;
     }
+    // A curl without nghttp2 (the one Windows ships, for one) refuses
+    // `--http2-prior-knowledge`; its `Features:` line says so up front.
+    let version = straumr_test_support::require_peer("curl")
+        .arg("--version")
+        .output()
+        .unwrap();
+    let curl_h2 = String::from_utf8_lossy(&version.stdout)
+        .lines()
+        .any(|line| line.starts_with("Features:") && line.split_whitespace().any(|f| f == "HTTP2"));
     for (protocol, option) in [
         (Protocol::Http1, "--http1.1"),
         (Protocol::Http2, "--http2-prior-knowledge"),
     ] {
+        if protocol == Protocol::Http2 && !curl_h2 {
+            use std::io::Write;
+            drop(writeln!(
+                std::io::stderr(),
+                "SKIPPED: curl has no HTTP/2 support"
+            ));
+            continue;
+        }
         let peer = Peer::new(protocol);
         let output = straumr_test_support::require_peer("curl")
             .args([

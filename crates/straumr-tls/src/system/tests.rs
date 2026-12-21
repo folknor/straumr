@@ -311,9 +311,13 @@ impl Pki {
 
 /// What the machine says about a chain below a private root, through the same
 /// `check` a handshake uses on Windows and the built-in verifier elsewhere.
-#[expect(
-    clippy::unwrap_in_result,
-    reason = "The fixture anchors must load before the platform verdict is compared"
+// The Windows arm unwraps inside a closure, where the lint does not look.
+#[cfg_attr(
+    not(windows),
+    expect(
+        clippy::unwrap_in_result,
+        reason = "The fixture anchors must load before the platform verdict is compared"
+    )
 )]
 fn ask(chain: &[Vec<u8>], name: &str, extras: &[&Certificate]) -> Result<(), Option<Alert>> {
     let ders = extras.iter().map(|c| c.to_der().to_vec());

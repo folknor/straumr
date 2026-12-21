@@ -337,6 +337,11 @@ fn h2_peer(f: impl FnOnce(&mut TcpStream) + Send + 'static) -> (String, thread::
 fn h2_result(data: Vec<u8>) -> Result<Vec<u8>> {
     let (url, t) = h2_peer(move |s| {
         drop(s.write_all(&data));
+        // Drain until the client hangs up. Closing with the client's frames
+        // still unread makes Windows reset the connection, and a reset there
+        // discards what the client had not read yet: the frame under test.
+        drop(s.shutdown(std::net::Shutdown::Write));
+        drop(std::io::copy(s, &mut std::io::sink()));
     });
     let result = BlockingClient::new(Config {
         protocol: Protocol::Http2,

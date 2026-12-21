@@ -231,7 +231,7 @@ impl Zeroize for Box<str> {
 /// [`ct::ConstantTimeEq`](crate::ct::ConstantTimeEq) instead.
 ///
 /// ```
-/// use straumr_tls::zeroize::Zeroizing;
+/// use straumr_tls::Zeroizing;
 ///
 /// let mut buf: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(64));
 /// buf.extend_from_slice(b"shared secret");

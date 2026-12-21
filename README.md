@@ -14,6 +14,12 @@ needs.
 | [straumr-proxy](crates/straumr-proxy) | Proxy discovery, HTTP CONNECT, and SOCKS tunnels |
 | [straumr-sftp](crates/straumr-sftp) | SFTP over an OpenSSH subprocess |
 
+## Platforms
+
+For now, straumr is tested and verified on Linux only. Some parts are also
+compiled and tested on Windows. Code for other platforms, macOS included, is
+written but not verified.
+
 ## Diagnostics
 
 All networking crates report through `straumr-diagnostics`. The default build
@@ -69,3 +75,30 @@ Omit `--features FEATURES` when the example has no required features.
 | `sftp_upload` | `straumr-sftp` | None | Takes `HOST USER KNOWN_HOSTS LOCAL REMOTE`, checks the host key, and uploads a local file. |
 
 Run the cross-crate loopback suite with `brokkr check -p straumr-family-tests`.
+
+## Acknowledgements
+
+Straumr builds on code and data from these projects. Each crate's `NOTICE`
+file says exactly what was taken, from which commit, and what was changed;
+the upstream licence texts are in each crate's `LICENSES/`.
+
+| Project | Licence | Used in |
+| --- | --- | --- |
+| [purecrypto](https://github.com/KarpelesLab/purecrypto), Karpelès Lab Inc. | MIT | straumr-tls: the crypto, TLS and X.509 base |
+| [ureq](https://github.com/algesten/ureq), Martin Algesten | MIT | straumr-tls: the ureq connector |
+| [rustls-platform-verifier](https://github.com/rustls/rustls-platform-verifier), 1Password | MIT | straumr-tls: Windows certificate verification |
+| [http-net](https://github.com/jamesgober/http-net), [parse-net](https://github.com/jamesgober/parse-net), [h2-net](https://github.com/jamesgober/h2-net), James Gober | MIT OR Apache-2.0 | straumr-http-core, straumr-http, straumr-ws |
+| [serve-net](https://github.com/jamesgober/serve-net), [web-net](https://github.com/jamesgober/web-net), [net-io](https://github.com/jamesgober/net-io), [compress-lib](https://github.com/jamesgober/compress-lib), James Gober | MIT | straumr-server |
+| [rama](https://github.com/plabayo/rama), Glen Henri J. De Cauwsemaecker (and hyper, Sean McArthur) | MIT | straumr-http, straumr-proxy, straumr-server |
+| [coqui-proxy](https://github.com/Boriken-Dev/coqui-proxy), jose-pr | MIT OR Apache-2.0 | straumr-proxy |
+| [plainwire](https://github.com/duh-vcs/plainwire), Dan Habot | MIT OR Apache-2.0 | straumr-sftp: wire protocol |
+
+Test data and embedded data, all in straumr-tls:
+
+- [Wycheproof](https://github.com/C2SP/wycheproof) test vectors, Google Inc. and
+  Wycheproof contributors (Apache-2.0).
+- [x509-limbo](https://github.com/C2SP/x509-limbo) case identifiers, the
+  x509-limbo contributors (Apache-2.0).
+- The [Public Suffix List](https://publicsuffix.org/), ICANN section, the
+  Public Suffix List contributors (MPL-2.0), behind the `public-suffix`
+  feature.
