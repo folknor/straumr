@@ -159,6 +159,8 @@ authentication error directly. Treat ambiguous failures as potentially processed
 
 `resume::download` sends an identity range with a strong validator and
 requires a matching 206, ETag, Content-Range and byte count.
+Setting `If-Range` manually leaves response handling to you, including
+a possible 200 with the entire representation.
 Pass the complete URL including signed query parameters. Changing it after
 construction invalidates the request. Prefer `resume::download_sized` to
 also pin the original total length. Stage bytes until EOF confirms the size. On a resume

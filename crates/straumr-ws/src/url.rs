@@ -86,7 +86,7 @@ impl Scheme {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct WsUrl {
     scheme: Scheme,
-    host: String,
+    host_len: usize,
     port: u16,
     authority: String,
     target: String,
@@ -145,17 +145,14 @@ impl WsUrl {
         let default = scheme.default_port();
         // budget: caller: parts of the URL the caller passes
         let port = parsed.port.unwrap_or(default);
-        let (host, name) = match parsed.host {
-            Host::Name(name) => {
-                let name = std::str::from_utf8(name).ok()?.to_owned();
-                (name.clone(), name)
-            }
-            Host::V4(a) => (a.to_string(), a.to_string()),
-            Host::V6(a) => (a.to_string(), format!("[{a}]")),
+        let name = match parsed.host {
+            Host::Name(name) => std::str::from_utf8(name).ok()?.to_owned(),
+            Host::V4(a) => a.to_string(),
+            Host::V6(a) => format!("[{a}]"),
         };
         Some(Self {
             scheme,
-            host,
+            host_len: name.len(),
             port,
             // RFC 6455 section 4.1: the port only when it is not the default.
             authority: if port == default {
@@ -169,6 +166,32 @@ impl WsUrl {
                 format!("/{target}")
             },
         })
+    }
+
+    /// Project the validated components into the connector's HTTP URL.
+    /// HostPort excludes escaped names and noncanonical numeric hosts.
+    /// Set the port separately so no path or query can change the authority.
+    /// Only the routing view normalizes dot segments and query escapes.
+    #[cfg(feature = "dial")]
+    pub(crate) fn connector_url(&self) -> Result<straumr_http::Url, UrlError> {
+        let base = match self.scheme {
+            Scheme::Ws => "http://example.invalid/",
+            Scheme::Wss => "https://example.invalid/",
+        };
+        let mut url = straumr_http::Url::parse(base).map_err(|_| UrlError::InvalidUrl)?;
+        url.set_host(Some(&self.authority[..self.host_len]))
+            .map_err(|_| UrlError::InvalidUrl)?;
+        url.set_port(Some(self.port))
+            .map_err(|()| UrlError::InvalidUrl)?;
+        let (path, query) = self
+            .target
+            .split_once('?')
+            .map_or((self.target.as_str(), None), |(path, query)| {
+                (path, Some(query))
+            });
+        url.set_path(path);
+        url.set_query(query);
+        Ok(url)
     }
 
     /// The WebSocket scheme.
@@ -189,7 +212,7 @@ impl WsUrl {
     /// See [`WsUrl`].
     #[must_use]
     pub fn host(&self) -> &str {
-        &self.host
+        self.authority[..self.host_len].trim_matches(['[', ']'])
     }
 
     /// The port, 80 or 443 when the URL has none.

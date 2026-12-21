@@ -197,13 +197,13 @@ impl ClientOpening {
 }
 
 #[derive(Default)]
-pub(crate) struct ResponseBuffer {
+struct ResponseBuffer {
     bytes: Vec<u8>,
     reader: HeadReader<ResponseRejected>,
 }
 
 impl ResponseBuffer {
-    pub(crate) fn feed<'c, 'a>(
+    fn feed<'c, 'a>(
         &mut self,
         handshake: &'c ClientHandshake,
         chunk: &'a [u8],

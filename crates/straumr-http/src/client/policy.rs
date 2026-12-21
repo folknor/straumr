@@ -173,12 +173,10 @@ impl Admitted {
 
 impl Sent {
     pub fn expected(&self, head: &session::Head) -> Result<Option<u64>> {
-        resume::check(
-            self.resume.as_ref(),
-            &head.request_headers,
-            head.status.as_u16(),
-            &head.headers,
-        )
+        self.resume
+            .as_ref()
+            .map(|pin| pin.expected(head.status.as_u16(), &head.headers))
+            .transpose()
     }
 
     pub fn decode(&self, status: StatusCode) -> bool {

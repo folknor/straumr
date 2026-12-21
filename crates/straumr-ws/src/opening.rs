@@ -5,9 +5,6 @@ use std::io;
 
 use crate::{AcceptPolicy, Accepted, Acceptor, ClientHandshake, ClientOpening, Connection, Error};
 
-#[cfg(feature = "dial")]
-use crate::{OpeningResponse, Refusal, ResponseRejected, client::ResponseBuffer};
-
 pub(crate) trait OpeningIo {
     async fn read(&mut self, chunk: &mut [u8]) -> io::Result<usize>;
     async fn send(&mut self, bytes: &[u8]) -> io::Result<()>;
@@ -60,26 +57,19 @@ pub(crate) async fn accept(
     }
 }
 
-#[cfg(feature = "dial")]
-pub(crate) enum ClientError {
-    Io(io::Error),
-    Refused(Refusal),
-    Rejected(ResponseRejected),
-}
-
-#[cfg(feature = "dial")]
-pub(crate) struct Opened {
-    pub(crate) protocol: Option<String>,
-    pub(crate) leftover: Vec<u8>,
-}
-
 pub(crate) async fn connect(
     io: &mut impl OpeningIo,
     host: &str,
     path: &str,
     handshake: &ClientHandshake,
 ) -> Result<(Connection, Option<String>), Error> {
-    let mut opening = ClientOpening::new(handshake.clone(), host, path)?;
+    drive_client(io, ClientOpening::new(handshake.clone(), host, path)?).await
+}
+
+pub(crate) async fn drive_client(
+    io: &mut impl OpeningIo,
+    mut opening: ClientOpening,
+) -> Result<(Connection, Option<String>), Error> {
     io.send(opening.request()).await?;
     receive(io, |chunk| {
         let answer = opening.feed(chunk).transpose()?;
@@ -89,31 +79,6 @@ pub(crate) async fn connect(
         }))
     })
     .await?
-}
-
-/// Dialers validate and serialize before making a network connection.
-#[cfg(feature = "dial")]
-pub(crate) async fn upgrade(
-    io: &mut impl OpeningIo,
-    request: &[u8],
-    handshake: &ClientHandshake,
-) -> Result<Opened, ClientError> {
-    io.send(request).await.map_err(ClientError::Io)?;
-    let mut response = ResponseBuffer::default();
-    receive(io, |chunk| {
-        let answer = response.feed(handshake, chunk).transpose()?;
-        Some(match answer {
-            Err(e) => Err(ClientError::Rejected(e)),
-            Ok((OpeningResponse::Refused(r), _)) => Err(ClientError::Refused(r)),
-            // budget: max_head: the selected protocol and at most one read of frames.
-            Ok((OpeningResponse::Opened { protocol }, leftover)) => Ok(Opened {
-                protocol: protocol.map(str::to_owned),
-                leftover: leftover.to_vec(),
-            }),
-        })
-    })
-    .await
-    .map_err(ClientError::Io)?
 }
 
 #[cfg(any(feature = "dial", feature = "tokio"))]

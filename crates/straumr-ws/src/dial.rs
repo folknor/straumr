@@ -5,7 +5,7 @@ use std::{
     fmt,
     future::poll_fn,
     io,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -15,15 +15,15 @@ use std::{
 use futures_lite::{AsyncRead, AsyncWrite, future};
 use straumr_http::{
     ClientLimits, Clock, ConnectStage, Connector, Direct, Driver, Duplex, Error as HttpError,
-    ErrorKind, Protocol, SystemClock, Target, TlsPolicy, Transport, Url, tls,
+    ErrorKind, Protocol, SystemClock, Target, TlsPolicy, tls,
 };
 
 use crate::{
-    ClientHandshake, Refusal, WsError,
+    ClientHandshake, ClientOpening, Error, Refusal, WsError,
     conn::Connection,
     error::{ConfigError, ResponseRejected, UrlError},
     keys::Entropy,
-    opening::{self, ClientError, OpeningIo},
+    opening::{self, OpeningIo},
     url::WsUrl,
 };
 
@@ -216,26 +216,23 @@ impl Dialer {
             .ok_or(DialError::DeadlineOverflow)?;
         // All that can be wrong with the request, before anything is dialled.
         let url = WsUrl::parse(url).map_err(DialError::Url)?;
-        let handshake = handshake
-            .renewed(self.entropy.as_deref())
-            .map_err(DialError::ConnectionSetup)?;
         // It is for a proxy, and this request goes to the server.
         if handshake.has_header("proxy-authorization") {
             return Err(DialError::Config(ConfigError::ProxyCredentialToServer));
         }
-        let mut request = Vec::new();
-        handshake
-            .write_request(url.authority(), url.target(), &mut request)
-            .map_err(DialError::Config)?;
-        let connection = if let Some(fill) = self.entropy.clone() {
-            handshake.connection_with_entropy(move |dest| fill(dest))
+        let client = if let Some(fill) = self.entropy.clone() {
+            ClientOpening::with_entropy(handshake, url.authority(), url.target(), move |dest| {
+                fill(dest)
+            })
         } else {
-            handshake.connection()
+            let fresh = handshake
+                .renewed(None)
+                .map_err(DialError::ConnectionSetup)?;
+            ClientOpening::new(fresh, url.authority(), url.target())
         }
-        .map_err(DialError::ConnectionSetup)?;
-
+        .map_err(opening_error)?;
         let target = Target {
-            url: http_url(&url).ok_or(DialError::Url(UrlError::ParserDisagreement))?,
+            url: url.connector_url().map_err(DialError::Url)?,
             address: self.address,
             protocol: Protocol::Http1,
             keepalive: self.keepalive,
@@ -243,12 +240,7 @@ impl Dialer {
             deadline: end,
             tunnel: true,
         };
-        Ok(Opening {
-            target,
-            request,
-            handshake,
-            connection,
-        })
+        Ok(Opening { target, client })
     }
 
     fn open_blocking(&self, url: &str, handshake: &ClientHandshake) -> Result<Opened, DialError> {
@@ -263,44 +255,28 @@ impl Dialer {
     }
 
     async fn establish(&self, opening: Opening) -> Result<Opened, DialError> {
+        let Opening { target, client } = opening;
+        let clock = self.clock();
+        let driver = target.driver;
+        let deadline = target.deadline;
         let transport = self
             .connector
-            .connect_until(
-                opening.target.clone(),
-                self.clock(),
-                None,
-                &ClientLimits::default(),
-            )
+            .connect_until(target, clock, None, &ClientLimits::default())
             .await?;
-        opening.upgrade(transport, self.clock()).await
-    }
-}
-
-struct Opening {
-    target: Target,
-    request: Vec<u8>,
-    handshake: ClientHandshake,
-    connection: Connection,
-}
-
-impl Opening {
-    async fn upgrade(self, transport: Transport, clock: &dyn Clock) -> Result<Opened, DialError> {
         if transport.forward.is_some() || transport.protocol != Protocol::Http1 {
             return Err(DialError::Connector(HttpError::new(
                 straumr_http::ErrorKind::Protocol,
             )));
         }
         let mut io = DialIo(transport.io);
-        let driver = self.target.driver;
-        let deadline = self.target.deadline;
         if clock.now_on(driver) >= deadline {
             return Err(DialError::Timeout(Stage::Upgrade));
         }
-        let opening::Opened { protocol, leftover } = future::or(
+        let (connection, protocol) = future::or(
             async {
-                opening::upgrade(&mut io, &self.request, &self.handshake)
+                opening::drive_client(&mut io, client)
                     .await
-                    .map_err(DialError::from)
+                    .map_err(opening_error)
             },
             async {
                 clock.sleep_on(deadline, driver).await;
@@ -310,8 +286,7 @@ impl Opening {
         .await?;
         Ok(Opened {
             io: io.0,
-            leftover,
-            connection: self.connection,
+            connection,
             protocol,
         })
     }
@@ -343,26 +318,9 @@ impl From<HttpError> for DialError {
     }
 }
 
-/// The URL as the connector and the proxy rules see it. `None` if `Url` reads
-/// another host out of it than [`WsUrl`] did: the route would be chosen for
-/// one server and the credentials meant for the other. The connector API
-/// takes a WHATWG URL, while the upgrade request uses the original target
-/// bytes, including dot segments and percent-encoding.
-fn http_url(url: &WsUrl) -> Option<Url> {
-    let scheme = match url.scheme() {
-        crate::Scheme::Ws => "http",
-        crate::Scheme::Wss => "https",
-    };
-    // budget: caller: the caller's URL
-    let text = format!("{scheme}://{}{}", url.authority(), url.target());
-    let mapped = Url::parse(&text).ok()?;
-    let host = mapped.host_str()?.trim_matches(['[', ']']);
-    let same = match (host.parse::<IpAddr>(), url.host().parse::<IpAddr>()) {
-        (Ok(a), Ok(b)) => a == b,
-        (Err(_), Err(_)) => host.eq_ignore_ascii_case(url.host()),
-        _ => false,
-    };
-    (same && mapped.port_or_known_default() == Some(url.port())).then_some(mapped)
+struct Opening {
+    target: Target,
+    client: ClientOpening,
 }
 
 struct DialIo(Box<dyn Duplex>);
@@ -383,19 +341,21 @@ impl OpeningIo for DialIo {
     }
 }
 
-impl From<ClientError> for DialError {
-    fn from(error: ClientError) -> Self {
-        match error {
-            ClientError::Io(e) => Self::Io(e),
-            ClientError::Refused(r) => Self::Refused(r),
-            ClientError::Rejected(e) => Self::Response(e),
+fn opening_error(error: Error) -> DialError {
+    match error {
+        Error::Io(e) => DialError::Io(e),
+        Error::Refused(r) => DialError::Refused(r),
+        Error::Response(e) => DialError::Response(e),
+        Error::Protocol(e) => DialError::ConnectionSetup(e),
+        Error::Config(e) => DialError::Config(e),
+        Error::Request(_) | Error::Closed => {
+            unreachable!("a fresh client opening stops at its first final response")
         }
     }
 }
 
 struct Opened {
     io: Box<dyn Duplex>,
-    leftover: Vec<u8>,
     connection: Connection,
     protocol: Option<String>,
 }
@@ -554,14 +514,9 @@ pub(crate) mod blocking {
             write_timeout: None,
         };
         let ws = if let Some(clock) = dialer.clock.clone() {
-            WebSocket::from_upgraded_with_clock(
-                stream,
-                &opened.leftover,
-                opened.connection,
-                move || clock.now(),
-            )
+            WebSocket::from_upgraded_with_clock(stream, &[], opened.connection, move || clock.now())
         } else {
-            WebSocket::from_upgraded(stream, &opened.leftover, opened.connection)
+            WebSocket::from_upgraded(stream, &[], opened.connection)
         };
         Ok((ws, opened.protocol))
     }
@@ -729,7 +684,7 @@ pub(crate) mod tokio {
     ) -> Result<(WebSocket<Stream>, Option<String>), DialError> {
         let opened = dialer.open(url, handshake).await?;
         let stream = Stream(opened.io);
-        let ws = WebSocket::from_upgraded(stream, &opened.leftover, opened.connection);
+        let ws = WebSocket::from_upgraded(stream, &[], opened.connection);
         Ok((ws, opened.protocol))
     }
 
@@ -788,15 +743,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_http_url_names_the_same_server() {
+    fn connector_receives_normalized_http_components() {
         for (ws, http) in [
             ("ws://A.example/x?y", "http://a.example/x?y"),
             ("wss://a.example:8443", "https://a.example:8443/"),
             ("ws://a.example:443/", "http://a.example:443/"),
             ("wss://[::ffff:1.2.3.4]/", "https://[::ffff:102:304]/"),
             ("ws://127.0.0.1:9222/d", "http://127.0.0.1:9222/d"),
+            (
+                "WS://A.example:80//other.example/?",
+                "http://a.example//other.example/?",
+            ),
+            (
+                "wss://a.example:443/x/%2e%2e/y?x=1?2",
+                "https://a.example/y?x=1?2",
+            ),
+            ("wss://[::1]:80?next=//b", "https://[::1]:80/?next=//b"),
         ] {
-            let mapped = http_url(&WsUrl::parse(ws).unwrap());
+            let mapped = WsUrl::parse(ws).unwrap().connector_url();
             assert_eq!(mapped.unwrap().as_str(), http);
         }
     }
@@ -811,7 +775,7 @@ mod tests {
             ("ws://127.0.0.1:8888//x", "//x"),
         ] {
             let ws = WsUrl::parse(input).unwrap();
-            let mapped = http_url(&ws).unwrap();
+            let mapped = ws.connector_url().unwrap();
             assert_eq!(mapped.port_or_known_default(), Some(ws.port()));
             assert!(
                 mapped
@@ -853,7 +817,11 @@ mod tests {
         let prepare = || dialer.prepare("ws://example.test/", &template, Driver::Blocking);
         let first = prepare().unwrap();
         let second = prepare().unwrap();
-        assert_ne!(first.handshake.key(), second.handshake.key());
+        for (opening, nonce) in [(first, [0; 16]), (second, [2; 16])] {
+            let expected = ClientHandshake::with_nonce(nonce);
+            let request = std::str::from_utf8(opening.client.request()).unwrap();
+            assert!(request.contains(&format!("\r\nsec-websocket-key: {}\r\n", expected.key())));
+        }
         assert_eq!(draws.load(Ordering::Relaxed), expected.len());
     }
 

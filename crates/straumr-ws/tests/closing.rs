@@ -245,3 +245,21 @@ fn protocol_failures_emit_their_close_code() {
         assert_eq!(conn.state(), State::Closed);
     }
 }
+
+#[test]
+fn test_usage_errors_no_close_code() {
+    // A refused call leaves the connection open, so it must not look like
+    // a connection failure to a caller that checks `close_code()`.
+    let mut conn = Connection::server();
+    let err = conn.send_ping(&[0; 126]).unwrap_err();
+    assert_eq!(err.close_code(), None, "{err:?}");
+    let err = conn.send_pong(&[0; 126]).unwrap_err();
+    assert_eq!(err.close_code(), None, "{err:?}");
+    let err = conn.close(CloseCode::NO_STATUS, "").unwrap_err();
+    assert_eq!(err.close_code(), None, "{err:?}");
+    let err = conn.close(CloseCode::NORMAL, &"x".repeat(124)).unwrap_err();
+    assert_eq!(err.close_code(), None, "{err:?}");
+    assert_eq!(conn.state(), State::Open);
+    assert!(conn.output().is_empty());
+    conn.send_text("still open").unwrap();
+}

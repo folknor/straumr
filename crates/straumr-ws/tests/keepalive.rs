@@ -8,7 +8,7 @@ use core::time::Duration;
 
 use common::{client_frame, decode_frames};
 use straumr_ws::{
-    CloseCode, Connection, Event, Keepalive, Millis, State, Tick, WsError, frame::Opcode,
+    CloseCode, Connection, Event, Keepalive, Limits, Millis, State, Tick, WsError, frame::Opcode,
 };
 
 fn secs(s: u64) -> Duration {
@@ -177,4 +177,110 @@ fn test_should_close_transport_client_waits_for_eof() {
     assert!(!conn.should_close_transport());
     conn.feed_eof();
     assert!(conn.should_close_transport());
+}
+
+/// No default timer ended a message that stopped arriving, so the
+/// peer held its reassembly buffer for as long as the TCP connection
+/// lived. The default `Keepalive` now times a message out after 60 s.
+#[test]
+fn test_stalled_message_times_out_by_default() {
+    assert_eq!(
+        Keepalive::new().message_timeout(),
+        Some(Duration::from_secs(60))
+    );
+    let mut conn = Connection::server();
+    let part = client_frame(0x2, false, b"part of a message");
+    assert_eq!(conn.feed(&part), part.len());
+    assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+    assert!(conn.on_time(Millis(1_000)).is_ok());
+    assert_eq!(conn.next_deadline(), Some(Millis(61_000)));
+    assert!(conn.on_time(Millis(60_999)).is_ok());
+    assert_eq!(conn.on_time(Millis(61_000)), Err(WsError::MessageTimeout));
+    // Close 1008 is queued.
+    assert_eq!(conn.output(), [0x88, 0x02, 0x03, 0xF0]);
+
+    // `Duration::MAX` turns it off.
+    let mut conn =
+        Connection::server().with_keepalive(Keepalive::new().with_message_timeout(Duration::MAX));
+    assert_eq!(conn.feed(&part), part.len());
+    assert!(matches!(conn.poll(), Ok(Event::NeedInput)));
+    assert!(conn.on_time(Millis(0)).is_ok());
+    assert!(conn.on_time(Millis(u64::MAX / 2)).is_ok());
+}
+
+#[test]
+fn test_close_timeout_bounds_unwritten_output_after_idle_timeout() {
+    // After an idle timeout the Close 1001 is queued; a peer that never
+    // reads it must not keep the transport open forever.
+    let k = Keepalive::new().with_idle_timeout(Duration::from_secs(75));
+    let mut conn = Connection::server().with_keepalive(k);
+    assert_eq!(conn.on_time(Millis(0)), Ok(Tick::Nothing));
+    assert_eq!(conn.on_time(Millis(75_000)), Err(WsError::IdleTimeout));
+    assert!(!conn.should_close_transport());
+    assert_eq!(conn.next_deadline(), Some(Millis(80_000)));
+    assert_eq!(conn.on_time(Millis(79_999)), Ok(Tick::Nothing));
+    assert!(!conn.should_close_transport());
+    assert_eq!(conn.on_time(Millis(80_000)), Ok(Tick::Nothing));
+    assert!(conn.should_close_transport());
+    assert_eq!(conn.next_deadline(), None);
+}
+
+#[test]
+fn test_keepalive_ping_refused_by_full_output_moves_deadline_on() {
+    // A Ping that does not fit must not leave the deadline in the past,
+    // which would make a timer loop spin.
+    let k = Keepalive::new()
+        .with_ping_interval(Duration::from_secs(30))
+        .with_idle_timeout(Duration::from_secs(75));
+    let mut conn = Connection::server()
+        .with_limits(Limits::new().with_max_output(100))
+        .with_keepalive(k);
+    conn.send_binary(&[0; 98]).unwrap();
+    assert_eq!(conn.buffered_output(), 100);
+    assert_eq!(conn.on_time(Millis(0)), Ok(Tick::Nothing));
+    assert_eq!(conn.on_time(Millis(30_000)), Ok(Tick::Nothing));
+    assert_eq!(conn.next_deadline(), Some(Millis(75_000)));
+}
+
+#[test]
+fn test_close_wait_after_failed_read_starts_at_next_tick() {
+    // A read that fails after a quiet period must still give the peer the
+    // whole close timeout to read the Close, not one measured from the
+    // last tick before the read.
+    let mut conn = Connection::server().with_keepalive(Keepalive::new());
+    assert_eq!(conn.on_time(Millis(0)), Ok(Tick::Nothing));
+    let _feed_result = conn.feed(&[0x81, 0x00]); // unmasked: a protocol error
+    assert!(conn.poll().is_err());
+    assert!(conn.buffered_output() > 0); // Close 1002 queued
+    assert_eq!(conn.on_time(Millis(20_000)), Ok(Tick::Nothing));
+    assert!(!conn.should_close_transport());
+    assert_eq!(conn.next_deadline(), Some(Millis(25_000)));
+    assert_eq!(conn.on_time(Millis(25_000)), Ok(Tick::Nothing));
+    assert!(conn.should_close_transport());
+}
+
+/// A connection with no keepalive set still has the 5 s close
+/// timeout, so a peer that never answers the Close releases the transport.
+#[test]
+fn test_close_timeout_without_keepalive() {
+    let mut conn = Connection::server();
+    conn.close(CloseCode::NORMAL, "").unwrap();
+    let n = conn.output().len();
+    conn.advance_output(n);
+    assert_eq!(conn.on_time(Millis(0)), Ok(straumr_ws::Tick::Nothing));
+    assert_eq!(conn.next_deadline(), Some(Millis(5_000)));
+    assert_eq!(conn.on_time(Millis(5_000)), Err(WsError::CloseTimeout));
+    assert!(conn.should_close_transport());
+    // An open connection with nothing armed costs no wake-ups.
+    let idle = Connection::server();
+    assert_eq!(idle.next_deadline(), None);
+}
+
+/// The largest time does not switch the idle timeout off.
+#[test]
+fn test_idle_timeout_at_largest_time() {
+    let mut conn = Connection::server()
+        .with_keepalive(Keepalive::new().with_idle_timeout(Duration::from_secs(1)));
+    assert!(conn.on_time(Millis(0)).is_ok());
+    assert_eq!(conn.on_time(Millis(u64::MAX)), Err(WsError::IdleTimeout));
 }

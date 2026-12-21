@@ -577,6 +577,27 @@ fn driver_pool_expiry_and_unread_drop() {
 }
 
 #[test]
+fn manual_if_range_allows_a_full_response() {
+    let (url, t) = server(|mut s| {
+        let h = head(&mut s);
+        assert!(h.contains("range: bytes=3-\r\n"));
+        assert!(h.contains("if-range: \"one\"\r\n"));
+        s.write_all(b"HTTP/1.1 200 OK\r\nETag: \"two\"\r\nContent-Length: 6\r\n\r\nabcdef")
+            .unwrap();
+    });
+    let request = Request::get(&url)
+        .unwrap()
+        .range(3, None)
+        .unwrap()
+        .header("if-range", "\"one\"")
+        .unwrap();
+    let response = BlockingClient::new(setup()).send(request).unwrap();
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(&response.bytes().unwrap()[..], b"abcdef");
+    t.join().unwrap();
+}
+
+#[test]
 fn driver_resume_rejects_unverified_responses() {
     for (status, tag, range, body) in [
         (200, "\"one\"", "3-5/6", "abc"),

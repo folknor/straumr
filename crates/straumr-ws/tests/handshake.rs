@@ -5,8 +5,8 @@
 
 use proptest::prelude::*;
 use straumr_ws::{
-    AcceptPolicy, ClientHandshake, ConfigError, OriginPolicy, RequestRefusal, ResponseRejected,
-    ServerHandshake, accept_key,
+    AcceptPolicy, ClientHandshake, ConfigError, HeadReader, OriginPolicy, RequestRefusal,
+    ResponseRejected, ServerHandshake, accept_key,
 };
 
 /// RFC 6455 section 1.2's request.
@@ -573,4 +573,108 @@ fn core_target_rules_apply_to_urls_writers_and_external_headers() {
             expected
         );
     }
+}
+
+const REQUEST: &str = "GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n";
+
+fn request(target: &str, extra: &str) -> Vec<u8> {
+    let mut head = REQUEST.replacen("/chat", target, 1);
+    if !extra.is_empty() {
+        head.push_str(extra);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    head.into_bytes()
+}
+
+#[test]
+fn test_server_target_origin_form_only() {
+    // An absolute-form target carries its own authority, which would
+    // override the Host the policy checked.
+    for target in [
+        "http://evil.example/chat",
+        "//evil.example/chat",
+        "*",
+        "chat",
+    ] {
+        let head = request(target, "");
+        assert_eq!(
+            ServerHandshake::from_head(&head).err(),
+            Some(RequestRefusal::MalformedHead),
+            "{target}"
+        );
+    }
+    assert!(
+        ServerHandshake::from_head(&request("/chat?x=1", ""))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn test_debug_omits_query_and_header_values() {
+    let (h, _) = ServerHandshake::from_head(&request(
+        "/chat?token=s3cret",
+        "Cookie: id=s3cret\r\nAuthorization: Bearer s3cret",
+    ))
+    .unwrap()
+    .unwrap();
+    let text = format!("{h:?}");
+    assert!(text.contains("/chat") && !text.contains("s3cret"), "{text}");
+
+    let c = ClientHandshake::with_nonce([7; 16])
+        .with_header("Authorization", b"Bearer s3cret")
+        .unwrap()
+        .with_header("Cookie", b"id=s3cret")
+        .unwrap();
+    let text = format!("{c:?}");
+    assert!(
+        text.contains("Authorization") && !text.contains("s3cret"),
+        "{text}"
+    );
+}
+
+#[test]
+fn test_head_reader_error_sticky_until_reset() {
+    // After an error the reader must not resume scanning mid-stream and
+    // parse what follows as a fresh head.
+    let mut reader = HeadReader::new();
+    let bad = request("http://evil.example/", "");
+    assert_eq!(
+        reader.server(&bad).err(),
+        Some(straumr_ws::HeadReadError::Rejected(
+            RequestRefusal::MalformedHead
+        ))
+    );
+    let good = request("/chat", "");
+    assert_eq!(
+        reader.server(&good).err(),
+        Some(straumr_ws::HeadReadError::Rejected(
+            RequestRefusal::MalformedHead
+        ))
+    );
+    reader.reset();
+    assert!(reader.server(&good).unwrap().is_some());
+}
+
+/// A client fails a response whose `Upgrade` names more than
+/// `websocket` (RFC 6455 section 4.1).
+#[test]
+fn test_client_upgrade_must_be_websocket_alone() {
+    let client = ClientHandshake::with_nonce(*b"the sample nonce");
+    let fields = |upgrade: &'static [u8]| {
+        [
+            ("Upgrade", upgrade),
+            ("Connection", &b"Upgrade"[..]),
+            ("Sec-WebSocket-Accept", b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        ]
+    };
+    assert_eq!(
+        client.verify(101, fields(b"WebSocket")),
+        Ok(Some(straumr_ws::OpeningResponse::Opened { protocol: None }))
+    );
+    assert_eq!(
+        client.verify(101, fields(b"websocket, h2c")),
+        Err(ResponseRejected::MissingUpgrade)
+    );
 }

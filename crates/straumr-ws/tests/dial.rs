@@ -110,9 +110,12 @@ fn secure_echo() -> (SocketAddr, TlsPolicy) {
     // Prefers HTTP/2, which a client must not have offered.
     let (config, policy) = identity(&[b"h2", b"http/1.1"]);
     let addr = serve(move |s| {
-        if let Ok(s) = TlsStream::new(s, Connection::server(&config).unwrap()) {
+        if let Ok(mut s) = TlsStream::new(s, Connection::server(&config).unwrap()) {
             assert_eq!(s.connection().alpn_selected(), Some(&b"http/1.1"[..]));
-            echo(s);
+            echo(&mut s);
+            // The WebSocket Close completes the upgrade protocol. The TLS
+            // peer also needs close_notify before the TCP stream goes away.
+            s.close().unwrap();
         }
     });
     (addr, policy)
@@ -313,6 +316,14 @@ fn test_interim_responses_precede_the_answer() {
     let url = format!("ws://{addr}/");
     let (mut ws, _) = blocking::dial(&url, &request(), &Dialer::new()).unwrap();
     assert_eq!(ws.read().unwrap(), Message::text("hi"));
+    runtime().block_on(async {
+        let (mut socket, protocol) = ws::dial(&url, &request(), &Dialer::new()).await.unwrap();
+        assert_eq!(protocol.as_deref(), Some("jmap"));
+        assert_eq!(
+            socket.recv().await.transpose().unwrap(),
+            Some(Message::text("hi"))
+        );
+    });
     // Without end, they hit the budget of a head.
     let addr = serve(|mut s| {
         read_head(&mut s);
@@ -517,6 +528,10 @@ fn test_invalid_requests_dial_nothing() {
         ("http://a.example/", plain.clone()),
         ("ws://u:p@a.example/", plain.clone()),
         ("ws://xn--a/", plain.clone()),
+        ("ws://%61.example/", plain.clone()),
+        ("ws://0x7f.1/", plain.clone()),
+        ("ws://127.0.0.1./", plain.clone()),
+        ("ws://a.example\\@b.example/", plain.clone()),
         (
             good,
             plain
@@ -532,6 +547,35 @@ fn test_invalid_requests_dial_nothing() {
                 assert!(matches!(e, DialError::Url(_)), "{url} {e:?}");
             }
         });
+    }
+    assert!(asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn nonce_and_mask_failures_precede_connect() {
+    use straumr_ws::WsError;
+    let wrong = Wrong::default();
+    let asked = Arc::clone(&wrong.0);
+    let dialer = Dialer::new().with_connector(Arc::new(wrong));
+    for fail_at in [16, 1024] {
+        let dialer = dialer.clone().with_entropy(move |bytes| {
+            if bytes.len() == fail_at {
+                return Err(WsError::RandomUnavailable);
+            }
+            bytes.fill(1);
+            Ok(())
+        });
+        fails(
+            "ws://a.example/",
+            &ClientHandshake::template(),
+            &dialer,
+            |e| {
+                assert!(
+                    matches!(e, DialError::ConnectionSetup(WsError::RandomUnavailable)),
+                    "{e:?}"
+                );
+            },
+        );
     }
     assert!(asked.lock().unwrap().is_empty());
 }

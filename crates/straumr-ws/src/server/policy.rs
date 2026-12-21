@@ -544,9 +544,9 @@ impl AcceptPolicy {
     /// address, sends the attacker's name as `Host`). Each entry is an RFC
     /// 3986 authority, a host and an optional port, compared ASCII
     /// case-insensitively, IP literals by value. An entry without a port
-    /// matches the endpoint's default port (443 with
-    /// [`with_secure(true)`](Self::with_secure), 80 with `false`; a request
-    /// without a port only, when unknown).
+    /// matches the default port for the public transport selected by
+    /// [`with_endpoint`](Self::with_endpoint). With [`Endpoint::BehindProxy`]
+    /// it only matches a request without a port.
     ///
     /// # Errors
     ///
@@ -578,17 +578,15 @@ impl AcceptPolicy {
         Ok(self)
     }
 
-    /// Tells the policy whether this endpoint is reached over TLS (`wss`).
-    /// The same-origin rule then also requires the page's scheme to match
-    /// (`https` for `true`, `http` for `false`), and a port-less `Host`
-    /// entry means 443 or 80. Without it only the authority is compared,
-    /// since this crate cannot see whether a proxy in front speaks TLS: a
-    /// server that knows should say so.
+    /// Sets the public endpoint. With a known transport, same-origin
+    /// requires an HTTPS page for TLS or an HTTP page for plain WebSocket.
+    /// Use [`Endpoint::BehindProxy`] when the public scheme is unknown
+    /// and same-origin can only compare authorities.
     ///
     /// # Examples
     ///
     /// ```
-    /// use straumr_ws::{AcceptPolicy, RequestRefusal, ServerHandshake};
+    /// use straumr_ws::{AcceptPolicy, Endpoint, RequestRefusal, ServerHandshake, Transport};
     ///
     /// let h = ServerHandshake::from_request("GET", "/", [
     ///     ("Host", &b"chat.example"[..]), ("Upgrade", b"websocket"), ("Connection", b"Upgrade"),
@@ -596,17 +594,13 @@ impl AcceptPolicy {
     ///     ("Origin", b"http://chat.example"),
     /// ])?;
     /// assert!(AcceptPolicy::new().check(&h).is_ok()); // scheme not compared
-    /// let wss = AcceptPolicy::new().with_secure(true);
+    /// let wss = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Tls));
     /// assert_eq!(wss.check(&h), Err(RequestRefusal::OriginRefused)); // an http page
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     #[must_use]
-    pub fn with_secure(mut self, secure: bool) -> Self {
-        self.endpoint = Endpoint::Known(if secure {
-            Transport::Tls
-        } else {
-            Transport::Plain
-        });
+    pub fn with_endpoint(mut self, endpoint: Endpoint) -> Self {
+        self.endpoint = endpoint;
         self
     }
 
@@ -867,10 +861,10 @@ mod tests {
         }
         assert_eq!(RequestRefusal::HostRefused.status(), 403);
         // With the endpoint's scheme known, a port-less entry means its default.
-        let tls = p.clone().with_secure(true);
+        let tls = p.clone().with_endpoint(Endpoint::Known(Transport::Tls));
         assert!(tls.check(&handshake("chat.example:443", None)).is_ok());
         assert!(tls.check(&handshake("chat.example:80", None)).is_err());
-        let plain = p.with_secure(false);
+        let plain = p.with_endpoint(Endpoint::Known(Transport::Plain));
         assert!(plain.check(&handshake("chat.example:80", None)).is_ok());
     }
 
@@ -878,14 +872,18 @@ mod tests {
     fn test_secure_same_origin_pins_scheme() {
         assert_eq!(AcceptPolicy::new().endpoint(), Endpoint::BehindProxy);
         assert_eq!(
-            AcceptPolicy::new().with_secure(true).endpoint(),
+            AcceptPolicy::new()
+                .with_endpoint(Endpoint::Known(Transport::Tls))
+                .endpoint(),
             Endpoint::Known(Transport::Tls)
         );
         assert_eq!(
-            AcceptPolicy::new().with_secure(false).endpoint(),
+            AcceptPolicy::new()
+                .with_endpoint(Endpoint::Known(Transport::Plain))
+                .endpoint(),
             Endpoint::Known(Transport::Plain)
         );
-        let wss = AcceptPolicy::new().with_secure(true);
+        let wss = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Tls));
         assert!(
             wss.check(&handshake("a.example", Some("HTTPS://a.example")))
                 .is_ok()
@@ -894,7 +892,14 @@ mod tests {
             wss.check(&handshake("a.example", Some("http://a.example"))),
             Err(RequestRefusal::OriginRefused)
         );
-        let ws = AcceptPolicy::new().with_secure(false);
+        let proxy = wss.clone().with_endpoint(Endpoint::BehindProxy);
+        assert_eq!(proxy.endpoint(), Endpoint::BehindProxy);
+        assert!(
+            proxy
+                .check(&handshake("a.example", Some("http://a.example")))
+                .is_ok()
+        );
+        let ws = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
         assert!(
             ws.check(&handshake("a.example", Some("http://a.example")))
                 .is_ok()
@@ -906,7 +911,7 @@ mod tests {
     #[test]
     fn test_allow_list_pins_its_own_scheme() {
         let policy = AcceptPolicy::new()
-            .with_secure(true)
+            .with_endpoint(Endpoint::Known(Transport::Tls))
             .with_origins(OriginPolicy::allow(&["http://a.example"]).unwrap());
         assert!(
             policy

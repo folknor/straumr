@@ -69,55 +69,40 @@ impl Download {
         }
         Ok(())
     }
-}
-pub(super) fn check(
-    pin: Option<&Download>,
-    sent: &HeaderMap,
-    status: u16,
-    h: &HeaderMap,
-) -> Result<Option<u64>> {
-    if pin.is_none() && !sent.contains_key(IF_RANGE) {
-        return Ok(None);
+    pub(super) fn expected(&self, status: u16, h: &HeaderMap) -> Result<u64> {
+        if status != 206
+            || single(h, ETAG)? != self.etag
+            || h.contains_key(CONTENT_ENCODING)
+                && !single(h, CONTENT_ENCODING)?.eq_ignore_ascii_case("identity")
+        {
+            return Err(Error::new(ErrorKind::Resume));
+        }
+        let (range, total) = single(h, CONTENT_RANGE)?
+            .strip_prefix("bytes ")
+            .and_then(|s| s.split_once('/'))
+            .ok_or(Error::new(ErrorKind::Resume))?;
+        let (a, b) = range.split_once('-').ok_or(Error::new(ErrorKind::Resume))?;
+        let (a, b, total) = (decimal(a)?, decimal(b)?, decimal(total)?);
+        if a != self.offset || a > b || b.checked_add(1) != Some(total) {
+            return Err(Error::new(ErrorKind::Resume));
+        }
+        if self.total.is_some_and(|n| n != total)
+            || h.contains_key(CONTENT_TYPE)
+                && single(h, CONTENT_TYPE)?
+                    .split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .eq_ignore_ascii_case("multipart/byteranges")
+        {
+            return Err(Error::new(ErrorKind::Resume));
+        }
+        let len = total - a;
+        if h.contains_key(CONTENT_LENGTH) && decimal(single(h, CONTENT_LENGTH)?)? != len {
+            return Err(Error::new(ErrorKind::Resume));
+        }
+        Ok(len)
     }
-    let etag = single(sent, IF_RANGE)?;
-    let offset = single(sent, RANGE)?
-        .strip_prefix("bytes=")
-        .and_then(|s| s.strip_suffix('-'))
-        .ok_or(Error::new(ErrorKind::Resume))?;
-    if status != 206
-        || !tag(etag.as_bytes())
-        || single(h, ETAG)? != etag
-        || h.contains_key(CONTENT_ENCODING)
-            && !single(h, CONTENT_ENCODING)?.eq_ignore_ascii_case("identity")
-    {
-        return Err(Error::new(ErrorKind::Resume));
-    }
-    let (range, total) = single(h, CONTENT_RANGE)?
-        .strip_prefix("bytes ")
-        .and_then(|s| s.split_once('/'))
-        .ok_or(Error::new(ErrorKind::Resume))?;
-    let (a, b) = range.split_once('-').ok_or(Error::new(ErrorKind::Resume))?;
-    let (a, b, total) = (decimal(a)?, decimal(b)?, decimal(total)?);
-    if a != decimal(offset)? || a > b || b.checked_add(1) != Some(total) {
-        return Err(Error::new(ErrorKind::Resume));
-    }
-    if pin.is_some_and(|pin| {
-        pin.offset != a || pin.etag != etag || pin.total.is_some_and(|n| n != total)
-    }) || h.contains_key(CONTENT_TYPE)
-        && single(h, CONTENT_TYPE)?
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .eq_ignore_ascii_case("multipart/byteranges")
-    {
-        return Err(Error::new(ErrorKind::Resume));
-    }
-    let len = total - a;
-    if h.contains_key(CONTENT_LENGTH) && decimal(single(h, CONTENT_LENGTH)?)? != len {
-        return Err(Error::new(ErrorKind::Resume));
-    }
-    Ok(Some(len))
 }
 
 fn put(url: &str, range: String, body: Body) -> Result<Request> {
@@ -186,14 +171,15 @@ mod tests {
         fn intervals_require_exact_coverage(a in 0u64..u64::MAX, b in proptest::num::u64::ANY,
             total in proptest::num::u64::ANY, offset in proptest::num::u64::ANY) {
             let req = download("https://a/",offset,"\"one\"").unwrap();
+            let pin = req.resume.unwrap();
             let mut h = HeaderMap::new();
             h.insert(ETAG,HeaderValue::from_static("\"one\""));
             h.insert(CONTENT_RANGE,format!("bytes {a}-{b}/{total}").parse().unwrap());
-            let got = check(req.resume.as_ref(),&req.headers,206,&h);
+            let got = pin.expected(206,&h);
             proptest::prop_assert_eq!(got.is_ok(),a==offset && a<=b && b.checked_add(1)==Some(total));
             let end = offset.saturating_add(1);
             h.insert(CONTENT_RANGE,format!("bytes {offset}-{offset}/{end}").parse().unwrap());
-            proptest::prop_assert_eq!(check(req.resume.as_ref(),&req.headers,206,&h).is_ok(),offset<u64::MAX);
+            proptest::prop_assert_eq!(pin.expected(206,&h).is_ok(),offset<u64::MAX);
         }
     }
 }

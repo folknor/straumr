@@ -480,8 +480,6 @@ pub enum UrlError {
     InvalidScheme,
     /// The WebSocket URL contains an invalid authority or request target.
     InvalidUrl,
-    /// WebSocket URL could not be represented as an HTTP target.
-    ParserDisagreement,
 }
 
 impl fmt::Display for UrlError {
@@ -489,9 +487,6 @@ impl fmt::Display for UrlError {
         match self {
             Self::InvalidScheme => f.write_str("URL scheme must be ws or wss"),
             Self::InvalidUrl => f.write_str("invalid WebSocket URL"),
-            Self::ParserDisagreement => {
-                f.write_str("WebSocket URL could not be represented as an HTTP target")
-            }
         }
     }
 }

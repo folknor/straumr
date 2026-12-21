@@ -15,6 +15,10 @@
 //! - `caller`: sized by the caller's own arguments or configuration, never
 //!   by the peer.
 //!
+//! This stays a separate test because the rule covers every allocation in
+//! the crate, including the handshake and drivers. Runtime bounds on frame
+//! buffering and reassembly are exercised in tests/reassembly.rs.
+//!
 //! The scan is textual (the growth calls of `Vec` and `String`, `vec!`,
 //! `format!`, `to_vec`, `to_string`, `collect`) over `src/`, up to each
 //! file's test module.

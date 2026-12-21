@@ -461,3 +461,93 @@ fn failed_mask_refill_rolls_back_fragments_and_keeps_pong_replaceable() {
         [(Opcode::Pong, true, b"second".to_vec())]
     );
 }
+
+#[test]
+fn test_commit_and_advance_huge_counts_saturate() {
+    let mut conn = Connection::server();
+    let _ = conn.read_buf();
+    conn.commit(1);
+    conn.commit(usize::MAX);
+    assert!(conn.read_buf().is_empty() || conn.state() == State::Open);
+
+    let mut conn = Connection::server();
+    conn.send_text("abc").unwrap();
+    conn.advance_output(1);
+    conn.advance_output(usize::MAX);
+    assert!(conn.output().is_empty());
+}
+
+#[test]
+fn test_ping_flood_unread_output_bounded() {
+    // A peer that sends Pings but never reads our output must not make the
+    // output queue grow: only the latest automatic Pong stays unsent.
+    let mut conn = Connection::server();
+    let ping = client_frame(0x9, true, &[0xab; 125]);
+    for _ in 0..1000 {
+        assert_eq!(conn.feed(&ping), ping.len());
+        assert!(matches!(conn.poll().unwrap(), Event::Ping(_)));
+        // The caller looks at the output (as an I/O loop does) but the
+        // socket accepts nothing.
+        let _ = conn.output();
+    }
+    assert_eq!(conn.output().len(), 2 + 125);
+}
+
+#[test]
+fn test_pong_behind_user_frame_kept() {
+    // Replacing an unsent Pong is only allowed while it is the last thing
+    // queued; a Pong behind a data frame must stay in order.
+    let mut conn = Connection::server();
+    let _feed_result = conn.feed(&client_frame(0x9, true, b"1"));
+    assert!(matches!(conn.poll().unwrap(), Event::Ping(b"1")));
+    let _ = conn.output();
+    conn.send_text("x").unwrap();
+    let _feed_result = conn.feed(&client_frame(0x9, true, b"2"));
+    assert!(matches!(conn.poll().unwrap(), Event::Ping(b"2")));
+    assert_eq!(
+        conn.output(),
+        [0x8A, 0x01, b'1', 0x81, 0x01, b'x', 0x8A, 0x01, b'2']
+    );
+    // A partly written Pong is never rewritten either.
+    conn.advance_output(7);
+    let _feed_result = conn.feed(&client_frame(0x9, true, b"3"));
+    assert!(matches!(conn.poll().unwrap(), Event::Ping(b"3")));
+    assert_eq!(conn.output(), [0x01, b'2', 0x8A, 0x01, b'3']);
+}
+
+#[test]
+fn test_client_full_output_fits_masked_pong_and_close() {
+    // A client's masked Pong and Close are 131 bytes each: both must fit
+    // above a full output budget.
+    let mut conn =
+        Connection::client_with_seed([7; 32]).with_limits(Limits::new().with_max_output(1000));
+    conn.send_binary(&[0; 992]).unwrap();
+    assert_eq!(conn.buffered_output(), 1000);
+    let mut ping = vec![0x89, 125];
+    ping.extend_from_slice(&[0xab; 125]);
+    let _feed_result = conn.feed(&ping);
+    let _ = conn.poll().unwrap();
+    assert_eq!(conn.buffered_output(), 1131);
+    conn.close(CloseCode::NORMAL, &"x".repeat(123)).unwrap();
+    assert_eq!(conn.buffered_output(), 1262);
+}
+
+#[test]
+fn test_control_frame_split_counted_once() {
+    // A control frame waits for its whole payload, decoding its header on
+    // every poll; each wait counted it again in `frames_in`.
+    let mut wire = client_frame(0x9, true, b"ping payload");
+    wire.extend(client_frame(0x2, false, b"ab"));
+    wire.extend(client_frame(0x0, true, b"cd"));
+    let mut conn = Connection::server();
+    for byte in &wire {
+        assert_eq!(conn.feed(core::slice::from_ref(byte)), 1);
+        while !matches!(conn.poll(), Ok(Event::NeedInput)) {}
+    }
+    let stats = conn.stats();
+    assert_eq!(
+        (stats.frames_in, stats.pings_in, stats.messages_in),
+        (3, 1, 1)
+    );
+    assert_eq!(stats.data_frames_in(), 2);
+}

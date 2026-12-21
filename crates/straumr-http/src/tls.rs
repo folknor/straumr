@@ -1,5 +1,10 @@
 //! How TLS peers are authenticated, for the proxy and for the origin. The
 //! stream itself is straumr-tls's, which speaks tokio and futures-io alike.
+//!
+//! The HTTP drivers share this policy with the proxy and WebSocket dialers.
+//! It lives here because lazy root loading uses the driver's blocking pool
+//! and connect reports HTTP diagnostics and enforces the offered ALPN list.
+//! The TLS crate owns trust configuration and certificate verification.
 use futures_lite::{AsyncRead, AsyncWrite};
 use std::{fmt, io, sync::Arc};
 pub use straumr_tls::TlsStream;

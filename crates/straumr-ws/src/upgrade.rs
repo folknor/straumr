@@ -26,10 +26,11 @@ impl AcceptPolicy {
     ///
     /// ```
     /// use straumr_http_core::{RequestHead, Response};
-    /// use straumr_ws::{AcceptPolicy, Connection};
+    /// use straumr_ws::{AcceptPolicy, Connection, Endpoint, Transport};
     ///
     /// fn route(head: &RequestHead<'_>) -> (Response, Option<Connection>) {
-    ///     match AcceptPolicy::new().with_secure(false).upgrade(head) {
+    ///     let policy = AcceptPolicy::new().with_endpoint(Endpoint::Known(Transport::Plain));
+    ///     match policy.upgrade(head) {
     ///         Ok(upgrade) => {
     ///             let (response, connection) = upgrade.into_parts();
     ///             (response, Some(connection))
